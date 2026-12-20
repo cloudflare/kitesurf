@@ -15,6 +15,7 @@ use crate::parser::ast::*;
 use crate::value::Value;
 
 mod call;
+pub(crate) mod super_ops;
 
 fn binary_opcode(op: BinaryOp) -> Option<Opcode> {
     Some(match op {
@@ -227,9 +228,13 @@ impl<'a> Compiler<'a> {
                 self.emit_tagged_template(dst, *tag, *parts, span)
             }
             ExprKind::Function(func) | ExprKind::Arrow(func) => {
-                self.compile_closure_into(*func, dst, span)
+                self.compile_closure_into(*func, dst, span)?;
+                self.emit_closure_default_name(expr, dst, span)
             }
-            ExprKind::Class(class) => self.compile_class_into(*class, dst, span),
+            ExprKind::Class(class) => {
+                self.compile_class_into(*class, dst, span)?;
+                self.emit_closure_default_name(expr, dst, span)
+            }
             ExprKind::Unary { op, arg } => {
                 let (op, arg) = (*op, *arg);
                 if let Some(folded) = self.fold_expr(expr) {
@@ -279,10 +284,17 @@ impl<'a> Compiler<'a> {
                     self.emit_optional_chain(expr, dst)
                 } else if let ExprKind::Member {
                     object,
+                    property,
+                    optional: false,
+                } = self.arena.expr(*callee).kind
+                    && matches!(self.arena.expr(object).kind, ExprKind::Super)
+                {
+                    self.emit_super_call_method(dst, property, *args, span)
+                } else if let ExprKind::Member {
+                    object,
                     property: MemberProp::Expr(key_expr),
                     optional: false,
                 } = self.arena.expr(*callee).kind
-                    && !matches!(self.arena.expr(object).kind, ExprKind::Super)
                     && !self.args_have_spread(*args)
                 {
                     self.emit_computed_method_call(dst, object, key_expr, *args, span)
@@ -438,6 +450,13 @@ impl<'a> Compiler<'a> {
     fn emit_delete(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
         let node = self.arena.expr(arg);
         match &node.kind {
+            ExprKind::Member {
+                object,
+                property,
+                optional: false,
+            } if matches!(self.arena.expr(*object).kind, ExprKind::Super) => {
+                self.emit_delete_super(dst, *property, span)
+            }
             ExprKind::Member {
                 object, property, ..
             } => {
@@ -704,7 +723,7 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         if matches!(self.arena.expr(object).kind, ExprKind::Super) {
-            return self.emit_super_prop(dst, property, span);
+            return self.emit_super_member_expr(dst, property, span);
         }
         match property {
             MemberProp::Ident(atom) => {
@@ -747,37 +766,6 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
         }
-    }
-
-    fn emit_super_prop(
-        &mut self,
-        dst: u8,
-        property: MemberProp,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let recv = self.alloc_temp(span)?;
-        self.emit_this(recv, span)?;
-        let result = match property {
-            MemberProp::Ident(atom) => {
-                let idx = self.chunk_atom_idx(atom)?;
-                let payload = recv as u32 | ((idx as u32) << 8);
-                self.emit_ext(ExtOp::GetSuperProp, dst as u16, payload, span);
-                Ok(())
-            }
-            MemberProp::Expr(key_expr) => {
-                let key = self.alloc_temp(span)?;
-                self.compile_expr_to(key_expr, key)?;
-                self.emit_abc(Opcode::GetElem, dst, recv, key, span);
-                Ok(())
-            }
-            MemberProp::Private(_) => {
-                self.emit_undefined(dst, span);
-                Ok(())
-            }
-        };
-        self.free_temps(mark);
-        result
     }
 
     fn emit_yield(
@@ -922,6 +910,53 @@ pub(crate) fn unwrap_paren(arena: &AstArena, mut expr: ExprId) -> ExprId {
         expr = inner;
     }
     expr
+}
+
+pub(crate) enum LValue {
+    Local { reg: u8, constant: bool },
+    Upval { index: u16, constant: bool },
+    Global { atom: Atom, constant: bool },
+    Prop { obj: u8, ic: Option<u8>, atom: Atom },
+    Elem { obj: u8, key: u8 },
+    Private { obj: u8, atom: Atom, constant: bool },
+}
+
+pub(crate) fn is_pure_leaf(arena: &AstArena, expr: ExprId) -> bool {
+    if expr.is_none() {
+        return true;
+    }
+    let id = unwrap_paren(arena, expr);
+    matches!(
+        arena.expr(id).kind,
+        ExprKind::Identifier(_)
+            | ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::Null
+            | ExprKind::This
+            | ExprKind::BigInt(_)
+            | ExprKind::RegExp { .. }
+            | ExprKind::Function(_)
+            | ExprKind::Arrow(_)
+    )
+}
+
+pub(crate) fn compound_binary(op: AssignOp) -> Option<BinaryOp> {
+    Some(match op {
+        AssignOp::Add => BinaryOp::Add,
+        AssignOp::Sub => BinaryOp::Sub,
+        AssignOp::Mul => BinaryOp::Mul,
+        AssignOp::Div => BinaryOp::Div,
+        AssignOp::Mod => BinaryOp::Mod,
+        AssignOp::Exp => BinaryOp::Exp,
+        AssignOp::Shl => BinaryOp::Shl,
+        AssignOp::Shr => BinaryOp::Shr,
+        AssignOp::Ushr => BinaryOp::Ushr,
+        AssignOp::BitAnd => BinaryOp::BitAnd,
+        AssignOp::BitOr => BinaryOp::BitOr,
+        AssignOp::BitXor => BinaryOp::BitXor,
+        _ => return None,
+    })
 }
 
 fn expr_has_effects(arena: &AstArena, expr: ExprId) -> bool {

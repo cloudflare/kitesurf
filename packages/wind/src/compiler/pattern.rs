@@ -8,9 +8,10 @@ use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
-use crate::compiler::emit::{Compiler, FixupKind};
-use crate::compiler::expr::unwrap_paren;
-use crate::compiler::scope::Resolved;
+use crate::compiler::emit::{Compiler, PendingHandler};
+use crate::compiler::expr::super_ops::ExcludedKey;
+use crate::compiler::expr::{compound_binary, is_pure_leaf, unwrap_paren};
+use crate::compiler::scope::{BindingKind, Resolved};
 use crate::parser::PError as JsError;
 use crate::error::Span;
 use crate::parser::ast::*;
@@ -22,7 +23,13 @@ struct IterState {
 }
 
 impl<'a> Compiler<'a> {
-    fn get_prop_ic(&mut self, dst: u8, obj: u8, atom: Atom, span: Span) -> Result<(), JsError> {
+    pub(crate) fn get_prop_ic(
+        &mut self,
+        dst: u8,
+        obj: u8,
+        atom: Atom,
+        span: Span,
+    ) -> Result<(), JsError> {
         let slot = self.ic_slot(atom).ok_or_else(|| {
             JsError::new(
                 crate::error::ErrorKind::InternalError,
@@ -72,12 +79,7 @@ impl<'a> Compiler<'a> {
         self.emit_jmp_if_false_label(cmp, skip, span);
         self.compile_expr_to(init, value_reg)?;
         if let Some(atom) = name {
-            let name_reg = self.alloc_temp(span)?;
-            self.emit_atom_key_const(atom, name_reg, span)?;
-            let name_atom = self.atoms.intern("name");
-            let name_idx = self.chunk_atom_idx(name_atom)?;
-            let payload = value_reg as u32 | ((name_reg as u32) << 8) | ((name_idx as u32) << 16);
-            self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
+            self.emit_define_function_name(value_reg, atom, span)?;
         }
         self.bind_label(skip);
         self.free_temps(mark);
@@ -127,6 +129,7 @@ impl<'a> Compiler<'a> {
         let arena = self.arena;
         let items = arena.pat_items(elems);
         let iter = self.emit_get_iterator(value_reg, span)?;
+        let handler = self.emit_iter_open(span)?;
         let mut rest: Option<PatId> = None;
         for &item in items {
             if !item.is_none() && matches!(self.arena.pat(item).kind, PatKind::Rest(_)) {
@@ -153,7 +156,39 @@ impl<'a> Compiler<'a> {
             self.bind_pattern_from_reg(inner, array, span)?;
             self.free_temps(mark);
         }
-        self.emit_iter_close(&iter, span)?;
+        self.emit_iter_guard(&iter, handler, span)
+    }
+
+    fn emit_iter_open(&mut self, span: Span) -> Result<(u8, usize, usize, usize), JsError> {
+        let catch_reg = self.alloc_hidden_local(span)?;
+        let try_start = self.new_label();
+        let try_end = self.new_label();
+        let handler = self.new_label();
+        self.bind_label(try_start);
+        Ok((catch_reg, try_start, try_end, handler))
+    }
+
+    fn emit_iter_guard(
+        &mut self,
+        iter: &IterState,
+        handler: (u8, usize, usize, usize),
+        span: Span,
+    ) -> Result<(), JsError> {
+        let (catch_reg, try_start, try_end, handler_label) = handler;
+        self.bind_label(try_end);
+        self.ctx_mut().handlers_pending.push(PendingHandler {
+            try_start,
+            try_end,
+            handler: handler_label,
+            catch_reg,
+            is_finally: false,
+        });
+        self.emit_iter_close(iter, span)?;
+        let after = self.new_label();
+        self.emit_jmp_label(after, span);
+        self.bind_label(handler_label);
+        self.emit_iter_close_on_throw(iter, catch_reg, span)?;
+        self.bind_label(after);
         Ok(())
     }
 
@@ -184,6 +219,12 @@ impl<'a> Compiler<'a> {
         let skip = self.new_label();
         self.emit_jmp_if_true_label(iter.done, skip, span);
         let mark = self.temp_mark();
+        let catch_reg = self.alloc_hidden_local(span)?;
+        let try_start = self.new_label();
+        let try_end = self.new_label();
+        let handler = self.new_label();
+        let after = self.new_label();
+        self.bind_label(try_start);
         let step = self.alloc_temp(span)?;
         self.call0_into(iter.next, iter.iter, step, span)?;
         let done_atom = self.atoms.intern("done");
@@ -198,6 +239,19 @@ impl<'a> Compiler<'a> {
         let value_atom = self.atoms.intern("value");
         self.get_prop_ic(val_reg, step, value_atom, span)?;
         self.bind_label(finished);
+        self.bind_label(try_end);
+        self.ctx_mut().handlers_pending.push(PendingHandler {
+            try_start,
+            try_end,
+            handler,
+            catch_reg,
+            is_finally: false,
+        });
+        self.emit_jmp_label(after, span);
+        self.bind_label(handler);
+        self.emit_bool(true, iter.done, span);
+        self.emit_ext(ExtOp::Throw, catch_reg as u16, 0, span);
+        self.bind_label(after);
         self.free_temps(mark);
         self.bind_label(skip);
         Ok(())
@@ -212,11 +266,52 @@ impl<'a> Compiler<'a> {
         self.get_prop_ic(ret, iter.iter, return_atom, span)?;
         let skip_call = self.new_label();
         self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, ret, skip_call, span);
-        self.call0_into(ret, iter.iter, ret, span)?;
+        let result = self.alloc_temp(span)?;
+        self.call0_into(ret, iter.iter, result, span)?;
+        self.emit_check_object(result, span)?;
         self.bind_label(skip_call);
         self.emit_bool(true, iter.done, span);
         self.free_temps(mark);
         self.bind_label(skip);
+        Ok(())
+    }
+
+    fn emit_iter_close_on_throw(
+        &mut self,
+        iter: &IterState,
+        error_reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let rethrow = self.new_label();
+        self.emit_jmp_if_true_label(iter.done, rethrow, span);
+        let try_start = self.new_label();
+        let try_end = self.new_label();
+        let swallow = self.new_label();
+        let dummy = self.alloc_hidden_local(span)?;
+        self.bind_label(try_start);
+        let return_atom = self.atoms.intern("return");
+        let ret = self.alloc_temp(span)?;
+        self.get_prop_ic(ret, iter.iter, return_atom, span)?;
+        let skip_call = self.new_label();
+        self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, ret, skip_call, span);
+        let result = self.alloc_temp(span)?;
+        self.call0_into(ret, iter.iter, result, span)?;
+        self.bind_label(skip_call);
+        self.bind_label(try_end);
+        self.ctx_mut().handlers_pending.push(PendingHandler {
+            try_start,
+            try_end,
+            handler: swallow,
+            catch_reg: dummy,
+            is_finally: false,
+        });
+        self.emit_bool(true, iter.done, span);
+        self.emit_jmp_label(rethrow, span);
+        self.bind_label(swallow);
+        self.bind_label(rethrow);
+        self.emit_ext(ExtOp::Throw, error_reg as u16, 0, span);
+        self.free_temps(mark);
         Ok(())
     }
 
@@ -267,103 +362,40 @@ impl<'a> Compiler<'a> {
         self.emit_require_object_coercible(value_reg, span)?;
         let arena = self.arena;
         let entries = arena.pat_props(props);
-        let mut excluded: SmallVec<[Atom; 4]> = SmallVec::new();
+        let mut excluded: SmallVec<[ExcludedKey; 4]> = SmallVec::new();
         for prop in entries {
             match prop {
                 PatProp::KeyValue { key, value } => {
                     let (key, value) = (*key, *value);
-                    if let Some(atom) = self.pat_key_atom(key)? {
-                        excluded.push(atom);
-                    }
-                    let out = self.pat_get_into_temp(value_reg, key, span)?;
+                    let key = self.resolve_prop_key(key, span)?;
+                    excluded.push(key);
+                    let mark = self.temp_mark();
+                    let out = self.alloc_temp(span)?;
+                    self.get_keyed_value(out, value_reg, key, span)?;
                     self.bind_pattern_from_reg(value, out, span)?;
+                    self.free_temps(mark);
                 }
                 PatProp::Shorthand { name, init } => {
                     let (name, init) = (*name, *init);
-                    excluded.push(name);
-                    let out = self.pat_get_into_temp(value_reg, PropKey::Ident(name), span)?;
+                    let key = ExcludedKey::Atom(name);
+                    excluded.push(key);
+                    let mark = self.temp_mark();
+                    let out = self.alloc_temp(span)?;
+                    self.get_keyed_value(out, value_reg, key, span)?;
                     if !init.is_none() {
                         self.emit_default_if_undefined(init, out, Some(name), span)?;
                     }
                     self.store_ident_value(name, out, span)?;
+                    self.free_temps(mark);
                 }
                 PatProp::Rest(rest) => {
                     let rest = *rest;
-                    let rest_obj = self.pat_object_rest(value_reg, &excluded, span)?;
+                    let rest_obj = self.emit_object_rest(value_reg, &excluded, span)?;
                     self.bind_pattern_from_reg(rest, rest_obj, span)?;
                 }
             }
         }
         Ok(())
-    }
-
-    fn pat_get_into_temp(&mut self, obj: u8, key: PropKey, span: Span) -> Result<u8, JsError> {
-        let _ = self.temp_mark();
-        let out = self.alloc_temp(span)?;
-        match key {
-            PropKey::Computed(expr) => {
-                let key_reg = self.alloc_temp(span)?;
-                self.compile_expr_to(expr, key_reg)?;
-                self.emit_abc(Opcode::GetElem, out, obj, key_reg, span);
-            }
-            other => {
-                let atom = self
-                    .pat_key_atom(other)?
-                    .ok_or_else(|| JsError::new(crate::error::ErrorKind::InternalError, "key"))?;
-                self.get_prop_ic(out, obj, atom, span)?;
-            }
-        }
-        Ok(out)
-    }
-
-    fn pat_object_rest(&mut self, obj: u8, excluded: &[Atom], span: Span) -> Result<u8, JsError> {
-        let mark = self.temp_mark();
-        let rest = self.alloc_temp(span)?;
-        self.emit_abx(Opcode::NewObject, rest, 0, span);
-        let iter = self.alloc_hidden_local(span)?;
-        self.emit_ext(ExtOp::ForInStart, iter as u16, obj as u32, span);
-        let loop_label = self.new_label();
-        let done = self.new_label();
-        self.bind_label(loop_label);
-        let key = self.alloc_temp(span)?;
-        let pc = self.ctx().code.len();
-        self.emit_ext(
-            ExtOp::ForInNext,
-            (key as u16) | ((iter as u16) << 8),
-            0,
-            span,
-        );
-        self.add_fixup(pc, done, FixupKind::ExtRel24);
-        let skip = self.new_label();
-        for atom in excluded {
-            let mark2 = self.temp_mark();
-            let lit = self.alloc_temp(span)?;
-            self.emit_atom_key_const(*atom, lit, span)?;
-            let cmp = self.alloc_temp(span)?;
-            self.emit_abc(Opcode::StrictEq, cmp, key, lit, span);
-            self.emit_jmp_if_true_label(cmp, skip, span);
-            self.free_temps(mark2);
-        }
-        let val = self.alloc_temp(span)?;
-        self.emit_abc(Opcode::GetElem, val, obj, key, span);
-        self.emit_abc(Opcode::SetElem, rest, key, val, span);
-        self.bind_label(skip);
-        self.emit_jmp_label(loop_label, span);
-        self.bind_label(done);
-        let _ = mark;
-        Ok(rest)
-    }
-
-    fn pat_key_atom(&mut self, key: PropKey) -> Result<Option<Atom>, JsError> {
-        Ok(match key {
-            PropKey::Ident(atom) | PropKey::Private(atom) => Some(atom),
-            PropKey::String(id) => {
-                let text = self.strings.to_lossy_string(id);
-                Some(self.atoms.intern(&text))
-            }
-            PropKey::Number(n) => Some(self.atoms.intern(&format!("{}", n))),
-            PropKey::Computed(_) => None,
-        })
     }
 
     /// Destructuring assignment to an Array/Object expression target.
@@ -387,6 +419,13 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn is_pattern_target(&self, target: ExprId) -> bool {
+        matches!(
+            self.arena.expr(unwrap_paren(self.arena, target)).kind,
+            ExprKind::Array { .. } | ExprKind::Object { .. }
+        )
+    }
+
     fn assign_array_pattern(
         &mut self,
         elems: Range,
@@ -403,6 +442,7 @@ impl<'a> Compiler<'a> {
             })
             .collect();
         let iter = self.emit_get_iterator(value_reg, span)?;
+        let handler = self.emit_iter_open(span)?;
         for item in items {
             let mark = self.temp_mark();
             let val = self.alloc_temp(span)?;
@@ -414,31 +454,49 @@ impl<'a> Compiler<'a> {
             if let ExprKind::Spread { arg } = self.arena.expr(elem).kind {
                 let array = self.alloc_temp(span)?;
                 self.emit_ext(ExtOp::NewArray, array as u16, 0, span);
+                let lv = if self.is_pattern_target(arg) {
+                    None
+                } else {
+                    Some(self.prepare_lvalue(arg, span, false)?)
+                };
                 self.collect_iter_rest(array, &iter, span)?;
-                self.assign_target_value(arg, array, span)?;
+                match lv {
+                    Some(lv) => self.store_lvalue(&lv, array, span)?,
+                    None => self.assign_target_value(arg, array, span)?,
+                }
                 self.free_temps(mark);
                 break;
             }
-            self.emit_iter_step(&iter, val, span)?;
-            if let ExprKind::Assign {
+            let (target, default_init) = if let ExprKind::Assign {
                 op: AssignOp::Assign,
                 target,
                 value,
             } = self.arena.expr(elem).kind
             {
-                let name = match self.arena.expr(unwrap_paren(self.arena, target)).kind {
-                    ExprKind::Identifier(atom) => Some(atom),
-                    _ => None,
-                };
-                self.emit_default_if_undefined(value, val, name, span)?;
-                self.assign_target_value(target, val, span)?;
+                (target, Some(value))
             } else {
-                self.assign_target_value(elem, val, span)?;
+                (elem, None)
+            };
+            let inferred = match self.arena.expr(target).kind {
+                ExprKind::Identifier(atom) => Some(atom),
+                _ => None,
+            };
+            let lv = if self.is_pattern_target(target) {
+                None
+            } else {
+                Some(self.prepare_lvalue(target, span, false)?)
+            };
+            self.emit_iter_step(&iter, val, span)?;
+            if let Some(init) = default_init {
+                self.emit_default_if_undefined(init, val, inferred, span)?;
+            }
+            match lv {
+                Some(lv) => self.store_lvalue(&lv, val, span)?,
+                None => self.assign_target_value(target, val, span)?,
             }
             self.free_temps(mark);
         }
-        self.emit_iter_close(&iter, span)?;
-        Ok(())
+        self.emit_iter_guard(&iter, handler, span)
     }
 
     fn assign_object_pattern(
@@ -450,8 +508,9 @@ impl<'a> Compiler<'a> {
         self.emit_require_object_coercible(value_reg, span)?;
         let arena = self.arena;
         let entries = arena.prop_items(props);
+        let mut excluded: SmallVec<[ExcludedKey; 4]> = SmallVec::new();
         for &prop_id in entries {
-            self.assign_prop_item(prop_id, value_reg, span)?;
+            self.assign_prop_item(prop_id, value_reg, &mut excluded, span)?;
         }
         Ok(())
     }
@@ -460,6 +519,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         prop_id: PropId,
         value_reg: u8,
+        excluded: &mut SmallVec<[ExcludedKey; 4]>,
         span: Span,
     ) -> Result<(), JsError> {
         enum Action {
@@ -476,29 +536,46 @@ impl<'a> Compiler<'a> {
         };
         match action {
             Action::Value(key, value) => {
-                let mark = self.temp_mark();
-                let val = self.pat_get_into_temp(value_reg, key, span)?;
-                if let ExprKind::Assign {
+                let key = self.resolve_prop_key(key, span)?;
+                excluded.push(key);
+                let (target, default_init) = if let ExprKind::Assign {
                     op: AssignOp::Assign,
                     target,
                     value: init,
                 } = self.arena.expr(value).kind
                 {
-                    let name = match self.arena.expr(unwrap_paren(self.arena, target)).kind {
-                        ExprKind::Identifier(atom) => Some(atom),
-                        _ => None,
-                    };
-                    self.emit_default_if_undefined(init, val, name, span)?;
-                    self.assign_target_value(target, val, span)?;
+                    (target, Some(init))
                 } else {
-                    self.assign_target_value(value, val, span)?;
+                    (value, None)
+                };
+                let inferred = match self.arena.expr(target).kind {
+                    ExprKind::Identifier(atom) => Some(atom),
+                    _ => None,
+                };
+                let mark = self.temp_mark();
+                let lv = if self.is_pattern_target(target) {
+                    None
+                } else {
+                    Some(self.prepare_lvalue(target, span, false)?)
+                };
+                let val = self.alloc_temp(span)?;
+                self.get_keyed_value(val, value_reg, key, span)?;
+                if let Some(init) = default_init {
+                    self.emit_default_if_undefined(init, val, inferred, span)?;
+                }
+                match lv {
+                    Some(lv) => self.store_lvalue(&lv, val, span)?,
+                    None => self.assign_target_value(target, val, span)?,
                 }
                 self.free_temps(mark);
                 Ok(())
             }
             Action::Cover(name, init) => {
+                let key = ExcludedKey::Atom(name);
+                excluded.push(key);
                 let mark = self.temp_mark();
-                let val = self.pat_get_into_temp(value_reg, PropKey::Ident(name), span)?;
+                let val = self.alloc_temp(span)?;
+                self.get_keyed_value(val, value_reg, key, span)?;
                 self.emit_default_if_undefined(init, val, Some(name), span)?;
                 self.store_ident_value(name, val, span)?;
                 self.free_temps(mark);
@@ -506,8 +583,16 @@ impl<'a> Compiler<'a> {
             }
             Action::Spread(arg) => {
                 let mark = self.temp_mark();
-                let rest = self.pat_object_rest(value_reg, &[], span)?;
-                self.assign_target_value(arg, rest, span)?;
+                let lv = if self.is_pattern_target(arg) {
+                    None
+                } else {
+                    Some(self.prepare_lvalue(arg, span, false)?)
+                };
+                let rest = self.emit_object_rest(value_reg, excluded, span)?;
+                match lv {
+                    Some(lv) => self.store_lvalue(&lv, rest, span)?,
+                    None => self.assign_target_value(arg, rest, span)?,
+                }
                 self.free_temps(mark);
                 Ok(())
             }
@@ -529,54 +614,6 @@ impl<'a> Compiler<'a> {
     }
 }
 
-/// Prepared left-hand-side target with any receiver/key temporaries live.
-enum LValue {
-    Local { reg: u8 },
-    Upval { index: u16 },
-    Global { atom: Atom },
-    Prop { obj: u8, ic: Option<u8>, atom: Atom },
-    Elem { obj: u8, key: u8 },
-    Private { obj: u8, atom: Atom },
-}
-
-fn is_pure_leaf(arena: &AstArena, expr: ExprId) -> bool {
-    if expr.is_none() {
-        return true;
-    }
-    let id = unwrap_paren(arena, expr);
-    matches!(
-        arena.expr(id).kind,
-        ExprKind::Identifier(_)
-            | ExprKind::Number(_)
-            | ExprKind::String(_)
-            | ExprKind::Boolean(_)
-            | ExprKind::Null
-            | ExprKind::This
-            | ExprKind::BigInt(_)
-            | ExprKind::RegExp { .. }
-            | ExprKind::Function(_)
-            | ExprKind::Arrow(_)
-    )
-}
-
-fn compound_binary(op: AssignOp) -> Option<BinaryOp> {
-    Some(match op {
-        AssignOp::Add => BinaryOp::Add,
-        AssignOp::Sub => BinaryOp::Sub,
-        AssignOp::Mul => BinaryOp::Mul,
-        AssignOp::Div => BinaryOp::Div,
-        AssignOp::Mod => BinaryOp::Mod,
-        AssignOp::Exp => BinaryOp::Exp,
-        AssignOp::Shl => BinaryOp::Shl,
-        AssignOp::Shr => BinaryOp::Shr,
-        AssignOp::Ushr => BinaryOp::Ushr,
-        AssignOp::BitAnd => BinaryOp::BitAnd,
-        AssignOp::BitOr => BinaryOp::BitOr,
-        AssignOp::BitXor => BinaryOp::BitXor,
-        _ => return None,
-    })
-}
-
 impl<'a> Compiler<'a> {
     pub(crate) fn emit_assign(
         &mut self,
@@ -586,7 +623,19 @@ impl<'a> Compiler<'a> {
         value: ExprId,
         span: Span,
     ) -> Result<(), JsError> {
+        let raw_target = target;
+        let inferred = match self.arena.expr(raw_target).kind {
+            ExprKind::Identifier(atom) => Some(atom),
+            _ => None,
+        };
         let target = unwrap_paren(self.arena, target);
+        if let ExprKind::Member {
+            object, property, ..
+        } = self.arena.expr(target).kind
+            && matches!(self.arena.expr(object).kind, ExprKind::Super)
+        {
+            return self.emit_super_assign(dst, op, property, value, span);
+        }
         if matches!(
             self.arena.expr(target).kind,
             ExprKind::Array { .. } | ExprKind::Object { .. }
@@ -602,7 +651,7 @@ impl<'a> Compiler<'a> {
             return result;
         }
         if op == AssignOp::Assign {
-            return self.emit_plain_assign(dst, target, value, span);
+            return self.emit_plain_assign(dst, target, value, inferred, span);
         }
         if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) {
             return self.emit_logical_assign(dst, op, target, value, span);
@@ -648,7 +697,19 @@ impl<'a> Compiler<'a> {
         value: ExprId,
         span: Span,
     ) -> Result<(), JsError> {
+        let raw_target = target;
         let target = unwrap_paren(self.arena, target);
+        if let ExprKind::Member {
+            object, property, ..
+        } = self.arena.expr(target).kind
+            && matches!(self.arena.expr(object).kind, ExprKind::Super)
+        {
+            let mark = self.temp_mark();
+            let tmp = self.alloc_temp(span)?;
+            let result = self.emit_super_assign(tmp, op, property, value, span);
+            self.free_temps(mark);
+            return result;
+        }
         if matches!(
             self.arena.expr(target).kind,
             ExprKind::Array { .. } | ExprKind::Object { .. }
@@ -661,10 +722,27 @@ impl<'a> Compiler<'a> {
             return result;
         }
         if let ExprKind::Identifier(atom) = self.arena.expr(target).kind
-            && let Resolved::Local { reg, .. } = self.resolve_name(atom)?
+            && let Resolved::Local {
+                reg,
+                kind,
+                init_pos,
+                needs_tdz,
+            } = self.resolve_name(atom)?
         {
             if op == AssignOp::Assign {
-                return self.compile_expr_to(value, reg);
+                if kind == BindingKind::Const
+                    && !(needs_tdz && self.arena.expr(target).span.start < init_pos)
+                {
+                    self.compile_expr_to(value, reg)?;
+                    return self.emit_raise_type_error(span);
+                }
+                self.compile_expr_to(value, reg)?;
+                if matches!(self.arena.expr(raw_target).kind, ExprKind::Identifier(_))
+                    && self.is_anonymous_function_definition(value)
+                {
+                    self.emit_define_function_name(reg, atom, span)?;
+                }
+                return Ok(());
             }
             if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) {
                 return self.emit_logical_assign(reg, op, target, value, span);
@@ -680,6 +758,18 @@ impl<'a> Compiler<'a> {
                 self.free_temps(mark);
                 return Ok(());
             }
+        }
+        if op == AssignOp::Assign && matches!(self.arena.expr(target).kind, ExprKind::Identifier(_))
+        {
+            let inferred = match self.arena.expr(raw_target).kind {
+                ExprKind::Identifier(atom) => Some(atom),
+                _ => None,
+            };
+            let mark = self.temp_mark();
+            let tmp = self.alloc_temp(span)?;
+            let result = self.emit_plain_assign(tmp, target, value, inferred, span);
+            self.free_temps(mark);
+            return result;
         }
         if op == AssignOp::Assign {
             let mark = self.temp_mark();
@@ -728,8 +818,10 @@ impl<'a> Compiler<'a> {
         dst: u8,
         target: ExprId,
         value: ExprId,
+        inferred: Option<Atom>,
         span: Span,
     ) -> Result<(), JsError> {
+        let name = inferred.filter(|_| self.is_anonymous_function_definition(value));
         if let ExprKind::Identifier(atom) = self.arena.expr(target).kind {
             match self.resolve_name(atom)? {
                 Resolved::Local {
@@ -742,17 +834,43 @@ impl<'a> Compiler<'a> {
                     if needs_tdz && kind.is_lexical() && at < init_pos {
                         self.emit_check_tdz(reg, span);
                     }
+                    if kind == BindingKind::Const {
+                        self.compile_expr_to(value, dst)?;
+                        return self.emit_raise_type_error(span);
+                    }
                     self.compile_expr_to(value, reg)?;
+                    if let Some(name) = name {
+                        self.emit_define_function_name(reg, name, span)?;
+                    }
                     self.emit_mov(dst, reg, span);
                     return Ok(());
                 }
-                Resolved::Upval { index, .. } => {
+                Resolved::Upval { index, kind, .. } => {
                     self.compile_expr_to(value, dst)?;
+                    if kind == BindingKind::Const {
+                        return self.emit_raise_type_error(span);
+                    }
+                    if let Some(name) = name {
+                        self.emit_define_function_name(dst, name, span)?;
+                    }
                     self.emit_abx(Opcode::SetUpval, dst, index, span);
                     return Ok(());
                 }
                 Resolved::Global => {
+                    let at = self.arena.expr(target).span.start;
+                    if self.global_lexical_tdz(atom, at) {
+                        return self.emit_throw_reference_error(span);
+                    }
+                    let constant = self
+                        .lookup_binding_info(atom)
+                        .is_some_and(|binding| binding.kind == BindingKind::Const);
                     self.compile_expr_to(value, dst)?;
+                    if constant {
+                        return self.emit_raise_type_error(span);
+                    }
+                    if let Some(name) = name {
+                        self.emit_define_function_name(dst, name, span)?;
+                    }
                     let atom_idx = self.chunk_atom_idx(atom)?;
                     self.emit_ext(ExtOp::SetGlobalIc, dst as u16, atom_idx as u32, span);
                     return Ok(());
@@ -763,6 +881,9 @@ impl<'a> Compiler<'a> {
         let lv = self.prepare_lvalue(target, span, is_pure_leaf(self.arena, value))?;
         let result = self.compile_expr_to(value, dst);
         if result.is_ok() {
+            if let Some(name) = name {
+                self.emit_define_function_name(dst, name, span)?;
+            }
             self.store_lvalue(&lv, dst, span)?;
         }
         self.free_temps(mark);
@@ -793,89 +914,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(crate) fn assign_target_from_reg(
-        &mut self,
-        target: ExprId,
-        value_reg: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span, false)?;
-        let result = self.store_lvalue(&lv, value_reg, span);
-        self.free_temps(mark);
-        result
-    }
-
-    fn prepare_lvalue(
-        &mut self,
-        target: ExprId,
-        span: Span,
-        allow_direct: bool,
-    ) -> Result<LValue, JsError> {
-        let node = self.arena.expr(target);
-        match &node.kind {
-            ExprKind::Identifier(atom) => match self.resolve_name(*atom)? {
-                Resolved::Local { reg, .. } => Ok(LValue::Local { reg }),
-                Resolved::Upval { index, .. } => Ok(LValue::Upval { index }),
-                Resolved::Global => Ok(LValue::Global { atom: *atom }),
-            },
-            ExprKind::Member {
-                object, property, ..
-            } => {
-                let immutable_object = (self.ctx().flags & ChunkFlags::DERIVED_CTOR) == 0
-                    && matches!(
-                        self.arena.expr(unwrap_paren(self.arena, *object)).kind,
-                        ExprKind::This
-                    );
-                let obj = match allow_direct || immutable_object {
-                    true => self.try_direct_local(*object)?,
-                    false => None,
-                };
-                let obj = match obj {
-                    Some(reg) => reg,
-                    None => {
-                        let tmp = self.alloc_temp(span)?;
-                        self.compile_expr_to(*object, tmp)?;
-                        tmp
-                    }
-                };
-                match property {
-                    MemberProp::Ident(atom) => {
-                        if let Some(slot) = self.ic_slot(*atom) {
-                            Ok(LValue::Prop {
-                                obj,
-                                ic: Some(slot),
-                                atom: *atom,
-                            })
-                        } else {
-                            let key = self.alloc_temp(span)?;
-                            self.emit_atom_key_const(*atom, key, span)?;
-                            Ok(LValue::Elem { obj, key })
-                        }
-                    }
-                    MemberProp::Private(atom) => Ok(LValue::Private { obj, atom: *atom }),
-                    MemberProp::Expr(key_expr) => {
-                        let key_allow = allow_direct && is_pure_leaf(self.arena, *key_expr);
-                        let key = match key_allow {
-                            true => self.try_direct_local(*key_expr)?,
-                            false => None,
-                        };
-                        let key = match key {
-                            Some(reg) => reg,
-                            None => {
-                                let tmp = self.alloc_temp(span)?;
-                                self.compile_expr_to(*key_expr, tmp)?;
-                                tmp
-                            }
-                        };
-                        Ok(LValue::Elem { obj, key })
-                    }
-                }
-            }
-            _ => Err(JsError::syntax("invalid assignment target", node.span)),
-        }
-    }
-
     pub(crate) fn emit_atom_key_const(
         &mut self,
         atom: Atom,
@@ -887,57 +925,6 @@ impl<'a> Compiler<'a> {
         units.extend(text.encode_utf16());
         let value = self.string_const_value(&units);
         self.emit_const_value(dst, value, span)
-    }
-
-    fn load_lvalue(&mut self, lv: &LValue, dst: u8, span: Span) -> Result<(), JsError> {
-        match lv {
-            LValue::Local { reg } => self.emit_mov(dst, *reg, span),
-            LValue::Upval { index } => self.emit_abx(Opcode::GetUpval, dst, *index, span),
-            LValue::Global { atom } => {
-                let idx = self.chunk_atom_idx(*atom)?;
-                self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
-            }
-            LValue::Prop { obj, ic, .. } => match ic {
-                Some(slot) => self.emit_abc(Opcode::GetPropIc, dst, *obj, *slot, span),
-                None => {
-                    return Err(JsError::new(
-                        crate::error::ErrorKind::InternalError,
-                        "missing ic slot for property load",
-                    ));
-                }
-            },
-            LValue::Elem { obj, key } => self.emit_abc(Opcode::GetElem, dst, *obj, *key, span),
-            LValue::Private { obj, atom } => {
-                let idx = self.chunk_atom_idx(*atom)?;
-                let payload = *obj as u32 | ((idx as u32) << 8);
-                self.emit_ext(ExtOp::GetPrivate, dst as u16, payload, span);
-            }
-        }
-        Ok(())
-    }
-
-    fn store_lvalue(&mut self, lv: &LValue, value: u8, span: Span) -> Result<(), JsError> {
-        match lv {
-            LValue::Local { reg } => self.emit_mov(*reg, value, span),
-            LValue::Upval { index } => self.emit_abx(Opcode::SetUpval, value, *index, span),
-            LValue::Global { atom } => {
-                let idx = self.chunk_atom_idx(*atom)?;
-                self.emit_ext(ExtOp::SetGlobalIc, value as u16, idx as u32, span);
-            }
-            LValue::Prop { obj, ic, atom } => match ic {
-                Some(slot) => self.emit_abc(Opcode::SetPropIc, *obj, value, *slot, span),
-                None => return self.emit_set_prop_dynamic(*obj, value, *atom, span),
-            },
-            LValue::Elem { obj, key } => {
-                self.emit_abc(Opcode::SetElem, *obj, *key, value, span);
-            }
-            LValue::Private { obj, atom } => {
-                let idx = self.chunk_atom_idx(*atom)?;
-                let payload = *obj as u32 | ((value as u32) << 8) | ((idx as u32) << 16);
-                self.emit_ext(ExtOp::SetPrivate, 0, payload, span);
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn emit_update(
@@ -953,6 +940,13 @@ impl<'a> Compiler<'a> {
             UpdateOp::Decrement => -1,
         };
         let target = unwrap_paren(self.arena, arg);
+        if let ExprKind::Member {
+            object, property, ..
+        } = self.arena.expr(target).kind
+            && matches!(self.arena.expr(object).kind, ExprKind::Super)
+        {
+            return self.emit_super_update(dst, op, prefix, property, span);
+        }
         if let ExprKind::Identifier(atom) = self.arena.expr(target).kind
             && let Resolved::Local { reg, .. } = self.resolve_name(atom)?
         {
