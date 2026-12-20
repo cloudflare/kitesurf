@@ -272,7 +272,7 @@ fn resolve_dv(vm: &Vm, this: Value) -> R<(ObjectId, TypedArrayData)> {
     Ok((buf, view))
 }
 /// Converts a value to a JS integer index in `0..=u32::MAX` or throws RangeError.
-pub(super) fn to_index(vm: &Vm, value: Value) -> R<u32> {
+pub(super) fn to_index(vm: &mut Vm, value: Value) -> R<u32> {
     let number = to_num(vm, value)?;
     if number.is_nan() {
         return Ok(0);
@@ -284,7 +284,7 @@ pub(super) fn to_index(vm: &Vm, value: Value) -> R<u32> {
     Ok(trunc as u32)
 }
 /// Normalizes a relative slice/fill index into `0..=len`.
-pub(super) fn norm_rel(vm: &Vm, value: Value, len: u32, default: u32) -> R<u32> {
+pub(super) fn norm_rel(vm: &mut Vm, value: Value, len: u32, default: u32) -> R<u32> {
     if value.is_undefined() {
         return Ok(default);
     }
@@ -304,7 +304,7 @@ pub(super) fn norm_rel(vm: &Vm, value: Value, len: u32, default: u32) -> R<u32> 
     Ok(index as u32)
 }
 /// Resolves a possibly negative index for `at`/`with`; `None` when out of range.
-pub(super) fn relative_index(vm: &Vm, value: Value, len: u32) -> R<Option<u32>> {
+pub(super) fn relative_index(vm: &mut Vm, value: Value, len: u32) -> R<Option<u32>> {
     let number = to_num(vm, value)?;
     let trunc = if number.is_nan() { 0.0 } else { number.trunc() };
     let limit = f64::from(len);
@@ -315,14 +315,14 @@ pub(super) fn relative_index(vm: &Vm, value: Value, len: u32) -> R<Option<u32>> 
     Ok(Some(index as u32))
 }
 /// Resolves the starting index for `indexOf`/`includes`.
-pub(super) fn from_start(vm: &Vm, value: Value, len: u32) -> R<u32> {
+pub(super) fn from_start(vm: &mut Vm, value: Value, len: u32) -> R<u32> {
     if value.is_undefined() {
         return Ok(0);
     }
     norm_rel(vm, value, len, 0)
 }
 /// Resolves the starting index for `lastIndexOf`.
-pub(super) fn from_end(vm: &Vm, value: Value, len: u32) -> R<Option<u32>> {
+pub(super) fn from_end(vm: &mut Vm, value: Value, len: u32) -> R<Option<u32>> {
     if value.is_undefined() {
         return Ok(len.checked_sub(1));
     }
@@ -345,7 +345,7 @@ pub(super) fn from_end(vm: &Vm, value: Value, len: u32) -> R<Option<u32>> {
     Ok(Some(trunc as u32))
 }
 /// Converts a JS value into a typed array element of `kind`.
-pub(super) fn value_to_element(vm: &Vm, kind: Kind, value: Value) -> R<TypedElement> {
+pub(super) fn value_to_element(vm: &mut Vm, kind: Kind, value: Value) -> R<TypedElement> {
     if kind.is_bigint() {
         let Some(id) = value.as_bigint() else {
             return Err(te("cannot convert non-BigInt to BigInt"));
@@ -764,13 +764,16 @@ pub(super) fn ab_slice(
     args: &[Value],
 ) -> R<Value> {
     let id = buffer_receiver(vm, this, false)?;
-    let data = buffer_ref(vm, id)?;
-    if data.detached {
+    let (detached, total) = {
+        let data = buffer_ref(vm, id)?;
+        (data.detached, data.bytes.len() as u32)
+    };
+    if detached {
         return Err(te("detached ArrayBuffer"));
     }
-    let total = data.bytes.len() as u32;
     let start = norm_rel(vm, arg(args, 0), total, 0)?;
     let end = norm_rel(vm, arg(args, 1), total, total)?.max(start);
+    let data = buffer_ref(vm, id)?;
     let bytes = data.bytes[start as usize..end as usize].to_vec();
     let proto = vm.intrinsics.array_buffer_proto;
     let id = alloc_buffer_parts(vm, bytes, end - start, false, false, false, proto);
@@ -851,10 +854,10 @@ pub(super) fn sab_slice(
     args: &[Value],
 ) -> R<Value> {
     let id = buffer_receiver(vm, this, true)?;
-    let data = buffer_ref(vm, id)?;
-    let total = data.bytes.len() as u32;
+    let total = buffer_ref(vm, id)?.bytes.len() as u32;
     let start = norm_rel(vm, arg(args, 0), total, 0)?;
     let end = norm_rel(vm, arg(args, 1), total, total)?.max(start);
+    let data = buffer_ref(vm, id)?;
     let bytes = data.bytes[start as usize..end as usize].to_vec();
     let proto = named_proto(vm, host, "SharedArrayBuffer");
     let id = alloc_buffer_parts(vm, bytes, end - start, false, true, false, proto);

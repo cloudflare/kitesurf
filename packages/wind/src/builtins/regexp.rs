@@ -337,7 +337,7 @@ fn regexp_to_string(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
     })
 }
 
-fn to_length(vm: &Vm, value: V) -> R<u64> {
+fn to_length(vm: &mut Vm, value: V) -> R<u64> {
     let number = to_num(vm, value)?;
     if number.is_nan() || number <= 0.0 {
         return Ok(0);

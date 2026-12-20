@@ -12,6 +12,8 @@ pub mod bigint_ops;
 pub mod bootstrap;
 pub mod collections;
 pub mod collections_ops;
+pub mod console;
+mod convert;
 pub mod date;
 pub mod date_math;
 pub mod error;
@@ -64,15 +66,19 @@ pub(crate) fn to_bool(vm: &Vm, value: Value) -> bool {
     ops::to_boolean(vm, value)
 }
 
-pub(crate) fn to_num(vm: &Vm, value: Value) -> R<f64> {
-    ops::to_number(vm, value)
+pub(crate) fn to_num(vm: &mut Vm, value: Value) -> R<f64> {
+    convert::to_number(vm, value)
 }
 
-pub(crate) fn to_i32(vm: &Vm, value: Value) -> R<i32> {
-    ops::to_int32(vm, value)
+pub(crate) fn to_i32(vm: &mut Vm, value: Value) -> R<i32> {
+    if let Some(int) = value.as_i32() {
+        return Ok(int);
+    }
+    let number = convert::to_number(vm, value)?;
+    Ok(number_ops::to_int32(number))
 }
 
-fn arg_i32(vm: &Vm, value: Value) -> R<i32> {
+fn arg_i32(vm: &mut Vm, value: Value) -> R<i32> {
     match value.as_i32() {
         Some(int) => Ok(int),
         None => to_i32(vm, value),
@@ -80,7 +86,7 @@ fn arg_i32(vm: &Vm, value: Value) -> R<i32> {
 }
 
 pub(crate) fn to_str(vm: &mut Vm, value: Value) -> R<StringId> {
-    let text = ops::to_string_value(vm, value)?;
+    let text = convert::to_string_value(vm, value)?;
     text.as_string()
         .ok_or_else(|| err(ErrorKind::TypeError, "string conversion failed"))
 }
@@ -732,10 +738,13 @@ fn string_ctor(
     if args.is_empty() {
         return Ok(Value::from_string(StringId::EMPTY));
     }
+    if let Some(symbol) = args[0].as_symbol() {
+        return symbol::descriptive_string(vm, symbol);
+    }
     Ok(Value::from_string(to_str(vm, args[0])?))
 }
 
-fn char_code_unit(vm: &Vm, value: Value) -> R<u16> {
+fn char_code_unit(vm: &mut Vm, value: Value) -> R<u16> {
     if let Some(int) = value.as_i32() {
         return Ok((int as u32 & 0xFFFF) as u16);
     }

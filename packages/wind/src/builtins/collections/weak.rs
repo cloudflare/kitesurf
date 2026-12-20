@@ -17,7 +17,7 @@ use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_element, get_property, set_property};
 
-pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
+pub(crate) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;
 
 pub(super) const SYMBOL_ITERATOR: SymbolId = SymbolId(0);
@@ -405,7 +405,7 @@ pub(super) fn for_each_iterator(
     outcome
 }
 
-pub(super) fn for_each_iterable(
+pub(crate) fn for_each_iterable(
     vm: &mut Vm,
     host: Host<'_>,
     iterable: Value,

@@ -8,7 +8,10 @@ pub mod view;
 
 use core::cmp::Ordering;
 
+use super::object::define_data;
 use super::typed_array_ops::{TypedArrayKind as Kind, TypedElement};
+use crate::atom::Atom;
+use crate::shape::PropertyFlags;
 use crate::builtins::{
     FALSE, R, TRUE, arg, array_len, ctor, make_array_owned, method, set_prop, sval, to_bool,
     to_text, with_roots,
@@ -668,6 +671,12 @@ ta_callbacks! {
     ta_reduce_right => ReduceRight;
 }
 
+fn tag_proto(vm: &mut Vm, proto: ObjectId, name: &str) {
+    let atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
+    let tag = sval(vm, name);
+    let _ = define_data(vm, proto, atom, tag, PropertyFlags::CONFIGURABLE);
+}
+
 fn install_ta_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -677,6 +686,7 @@ fn install_ta_ctor(
     ta_proto: ObjectId,
 ) -> ObjectId {
     let proto = dict_proto(vm, Some(ta_proto));
+    tag_proto(vm, proto, name);
     let size = Value::from_i32(kind.elem_size() as i32);
     set_prop(
         vm,
@@ -700,6 +710,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
     let object_proto = vm.intrinsics.object_proto;
 
     let ab_proto = dict_proto(vm, object_proto);
+    tag_proto(vm, ab_proto, "ArrayBuffer");
     let ab_value = Value::from_object(ab_proto);
     define_getter(vm, ab_proto, "byteLength", ab_byte_length);
     define_getter(vm, ab_proto, "maxByteLength", ab_max_byte_length);
@@ -720,6 +731,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
     method(vm, &mut host, ab_ctor_value, "isView", ab_is_view);
 
     let sab_proto = dict_proto(vm, object_proto);
+    tag_proto(vm, sab_proto, "SharedArrayBuffer");
     let sab_value = Value::from_object(sab_proto);
     define_getter(vm, sab_proto, "byteLength", sab_byte_length);
     define_getter(vm, sab_proto, "maxByteLength", sab_max_byte_length);
@@ -801,6 +813,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
     }
 
     let dv_proto = install_data_view(vm, &mut host, object_proto);
+    tag_proto(vm, dv_proto, "DataView");
     let mut intrinsics = realm.intrinsics;
     intrinsics.array_buffer_proto = Some(ab_proto);
     intrinsics.typed_array_proto = Some(ta_proto);

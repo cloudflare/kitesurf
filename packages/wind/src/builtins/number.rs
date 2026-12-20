@@ -24,7 +24,7 @@ fn bigint_f64(vm: &Vm, value: Value) -> f64 {
         .map_or(f64::NAN, bigint_ops::to_f64)
 }
 
-fn to_number_arg(vm: &Vm, value: Value) -> R<f64> {
+fn to_number_arg(vm: &mut Vm, value: Value) -> R<f64> {
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         return Ok(number_ops::string_to_number(&text));
@@ -32,7 +32,7 @@ fn to_number_arg(vm: &Vm, value: Value) -> R<f64> {
     super::to_num(vm, value)
 }
 
-fn to_integer_arg(vm: &Vm, value: Value) -> R<f64> {
+fn to_integer_arg(vm: &mut Vm, value: Value) -> R<f64> {
     let number = to_number_arg(vm, value)?;
     Ok(number_ops::to_integer_or_infinity(number))
 }

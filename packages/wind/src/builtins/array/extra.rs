@@ -423,7 +423,7 @@ fn array_reduce_right(
     })
 }
 
-fn flat_depth(vm: &Vm, value: Value) -> R<u32> {
+fn flat_depth(vm: &mut Vm, value: Value) -> R<u32> {
     if value.is_undefined() {
         return Ok(1);
     }

@@ -208,7 +208,7 @@ pub(super) fn splice(
     })
 }
 
-fn splice_delete_count(vm: &Vm, args: &[Value], len: u32, start: u32) -> R<u32> {
+fn splice_delete_count(vm: &mut Vm, args: &[Value], len: u32, start: u32) -> R<u32> {
     let remaining = len - start;
     if args.len() < 2 || arg(args, 1).is_undefined() {
         return Ok(remaining);
@@ -463,7 +463,7 @@ pub(super) fn slice_to_array(
     })
 }
 
-fn from_index(vm: &Vm, value: Value, len: u32) -> R<u32> {
+fn from_index(vm: &mut Vm, value: Value, len: u32) -> R<u32> {
     let relative = relative_index(vm, value, len)?;
     Ok(relative.clamp(0, i64::from(len)) as u32)
 }

@@ -44,7 +44,7 @@ fn key_string(vm: &mut Vm, key: Value) -> R<Value> {
     if key.is_string() {
         Ok(key)
     } else {
-        ops::to_string_value(vm, key)
+        Ok(Value::from_string(super::to_str(vm, key)?))
     }
 }
 
@@ -303,7 +303,7 @@ fn build_property_list(
         let key = if item.is_string() {
             item
         } else if item.is_number() {
-            ops::to_string_value(vm, item)?
+            Value::from_string(super::to_str(vm, item)?)
         } else {
             continue;
         };

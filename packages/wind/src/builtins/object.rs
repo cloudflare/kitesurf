@@ -168,17 +168,13 @@ pub(crate) fn key_value(vm: &mut Vm, key: KeyKind) -> Value {
 pub(crate) fn own_keys(vm: &Vm, id: ObjectId) -> Vec<KeyKind> {
     let h = vm.heap.header(id);
     if h.kind == ObjectKind::Host { return Vec::new(); }
-    let mut keys: Vec<KeyKind> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
     if let Some(kind) = h.elements.and_then(|e| vm.heap.elements.get(e)) {
         match kind {
-            ElementsKind::PackedI32(data) => keys.extend((0..data.len() as u32).map(KeyKind::Index)),
-            ElementsKind::PackedF64(data) => keys.extend((0..data.len() as u32).map(KeyKind::Index)),
-            ElementsKind::PackedValues(values) => { for (i, v) in values.iter().enumerate() { if !v.is_empty() { keys.push(KeyKind::Index(i as u32)); } } }
-            ElementsKind::Sparse(map) => {
-                let mut indices: Vec<u32> = map.keys().copied().collect();
-                indices.sort_unstable();
-                keys.extend(indices.into_iter().map(KeyKind::Index));
-            }
+            ElementsKind::PackedI32(data) => indices.extend(0..data.len() as u32),
+            ElementsKind::PackedF64(data) => indices.extend(0..data.len() as u32),
+            ElementsKind::PackedValues(values) => { for (i, v) in values.iter().enumerate() { if !v.is_empty() { indices.push(i as u32); } } }
+            ElementsKind::Sparse(map) => indices.extend(map.keys().copied()),
             ElementsKind::Empty => {}
         }
     }
@@ -187,7 +183,24 @@ pub(crate) fn own_keys(vm: &Vm, id: ObjectId) -> Vec<KeyKind> {
     } else {
         shape_props(vm, h.shape).into_iter().map(|(a, _, _)| a).collect()
     };
-    keys.extend(atoms.into_iter().map(KeyKind::Atom));
+    let mut strings: Vec<KeyKind> = Vec::new();
+    let mut symbols: Vec<KeyKind> = Vec::new();
+    for atom in atoms {
+        if atom.is_symbol() {
+            symbols.push(KeyKind::Atom(atom));
+            continue;
+        }
+        let index = vm.atoms.resolve(atom).and_then(parse_index_string);
+        match index {
+            Some(index) => indices.push(index),
+            None => strings.push(KeyKind::Atom(atom)),
+        }
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    let mut keys: Vec<KeyKind> = indices.into_iter().map(KeyKind::Index).collect();
+    keys.extend(strings);
+    keys.extend(symbols);
     keys
 }
 fn own_key_entry(vm: &mut Vm, id: ObjectId, key: KeyKind) -> Option<OwnEntry> {
@@ -480,24 +493,23 @@ fn object_define_properties(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[V
 }
 fn object_from_entries(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let iterable = arg(args, 0);
-    let iter_id = require_object(iterable, "fromEntries requires an iterable")?;
+    let _ = require_object(iterable, "fromEntries requires an iterable")?;
     with_roots(vm, |vm| {
         vm.root_temp(iterable);
-        let len_atom = vm.atoms.intern("length");
-        let len_value = get_property(vm, host, iterable, len_atom)?;
-        let len = match len_value.as_f64() { Some(n) if n > 0.0 => n.trunc() as u32, Some(_) => 0, None => super::array_len(vm, iter_id) };
         let id = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, vm.intrinsics.object_proto);
         let result = Value::from_object(id);
         vm.root_temp(result);
-        for index in 0..len {
-            let entry = crate::vm::get_element(vm, host, iterable, Value::from_i32(index as i32))?;
+        crate::builtins::collections::for_each_iterable(vm, &mut *host, iterable, |vm, host, entry| {
             vm.root_temp(entry);
             if !entry.is_object() { return Err(err(ErrorKind::TypeError, "Iterator value is not an entry object")); }
             let key_value = crate::vm::get_element(vm, host, entry, Value::from_i32(0))?;
+            vm.root_temp(key_value);
             let item = crate::vm::get_element(vm, host, entry, Value::from_i32(1))?;
+            vm.root_temp(item);
             let key = key_kind(vm, key_value)?;
             if !define_own(vm, id, key, &Desc::data(item, DATA_DEFAULT))? { return Err(err(ErrorKind::TypeError, "Cannot define property")); }
-        }
+            Ok(())
+        })?;
         Ok(result)
     })
 }

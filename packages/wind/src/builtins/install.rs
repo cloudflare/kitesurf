@@ -50,6 +50,7 @@ pub fn install_all(
     super::regexp::install_regexp_builtins_core(vm);
     super::proxy::install_proxy_builtins(vm, host);
     super::reflect::install_reflect_builtins(vm, host);
+    super::console::install_console_builtins(vm, &mut realm);
     realm.intrinsics
 }
 

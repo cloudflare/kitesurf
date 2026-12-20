@@ -184,6 +184,35 @@ fn blank(vm: &mut Vm) -> Value {
     Value::from_object(id)
 }
 
+fn named_groups_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    input: StringId,
+    matched: &RegExpMatch,
+) -> R<Value> {
+    if matched.named_groups.is_empty() {
+        return Ok(Value::UNDEFINED);
+    }
+    with_roots(vm, |vm| {
+        vm.root_temp(sv(input));
+        let id = fresh_object(
+            vm,
+            ObjectKind::Ordinary,
+            SlabClass::Class3,
+            ShapeId::EMPTY,
+            None,
+        );
+        let groups = Value::from_object(id);
+        vm.root_temp(groups);
+        for (name, capture) in matched.named_groups.iter() {
+            let range = matched.group_range(*capture as usize);
+            let value = range.map_or(Value::UNDEFINED, |r| slice_range(&mut vm.heap, input, &r));
+            set_prop(vm, &mut *host, groups, name, value);
+        }
+        Ok(groups)
+    })
+}
+
 fn build_match(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -206,7 +235,9 @@ fn build_match(
         let start = vnum(matched.range.start);
         set_prop(vm, h, array, "index", start);
         set_prop(vm, h, array, "input", sv(input));
-        set_prop(vm, h, array, "groups", Value::UNDEFINED);
+        let groups = named_groups_object(vm, h, input, matched)?;
+        vm.root_temp(groups);
+        set_prop(vm, h, array, "groups", groups);
         Ok(array)
     })
 }
@@ -463,6 +494,21 @@ fn expand_tmpl(template: &[u16], input: &[u16], matched: &RegExpMatch, out: &mut
                 out.extend_from_slice(&input[suffix..]);
                 consumed = 2;
             }
+            0x3C => {
+                if !matched.named_groups.is_empty()
+                    && let Some(rel) = template[index + 2..]
+                        .iter()
+                        .position(|&unit| unit == u16::from(b'>'))
+                {
+                    let name = String::from_utf16_lossy(&template[index + 2..index + 2 + rel]);
+                    if let Some(range) = matched.named_group_range(&name) {
+                        push_range(out, input, &range);
+                    }
+                    consumed = 2 + rel + 1;
+                } else {
+                    out.push(0x24);
+                }
+            }
             0x30..=0x39 => {
                 let first = usize::from(next - 0x30);
                 let two = template
@@ -508,6 +554,11 @@ fn call_repl(
                 .map_or(Value::UNDEFINED, |r| slice_range(&mut vm.heap, input, r));
             vm.root_temp(value);
             args.push(value);
+        }
+        if !matched.named_groups.is_empty() {
+            let groups = named_groups_object(vm, &mut *host, input, matched)?;
+            vm.root_temp(groups);
+            args.push(groups);
         }
         args.push(vnum(matched.range.start));
         let input_value = sv(input);

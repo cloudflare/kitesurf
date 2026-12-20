@@ -195,13 +195,7 @@ fn symbol_key_for(
     Ok(Value::UNDEFINED)
 }
 
-fn symbol_to_string(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    let id = symbol_this(this)?;
+pub(crate) fn descriptive_string(vm: &mut Vm, id: SymbolId) -> R<Value> {
     let text = match description_value(vm, id).as_string() {
         Some(desc) => {
             let desc = vm.heap.strings.to_rust_string_lossy(desc);
@@ -210,6 +204,16 @@ fn symbol_to_string(
         None => "Symbol()".to_owned(),
     };
     Ok(sval(vm, &text))
+}
+
+fn symbol_to_string(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> R<Value> {
+    let id = symbol_this(this)?;
+    descriptive_string(vm, id)
 }
 
 fn symbol_value_of(

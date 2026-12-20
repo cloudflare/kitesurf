@@ -6,6 +6,8 @@
 
 mod weak;
 
+pub(crate) use weak::for_each_iterable;
+
 use crate::atom::Atom;
 use crate::builtins::collections_ops::{MapOps, SetOps};
 use crate::builtins::{
@@ -20,10 +22,10 @@ use crate::vm::{NativeFnPtr, Vm, get_element, get_property, set_element};
 use weak::{
     ACCESSOR_FLAGS, HIDDEN_INDEX, HIDDEN_ITER_PROTO, HIDDEN_TARGET, Host, MAP_ENTRIES, MAP_KEYS,
     MAP_VALUES, METHOD_FLAGS, SET_ENTRIES, SET_VALUES, canonical_key, create_dict_proto,
-    current_iterator_symbol, define_method, for_each_iterable, get_dict_value, global_proto,
-    is_callable_value, iter_result, map_find_index, map_live_count, map_remove, map_store,
-    require_new, set_add_value, set_dict_entry, set_find_index, set_live_count, set_live_values,
-    set_remove_value, this_payload, update_dict_value,
+    current_iterator_symbol, define_method, get_dict_value, global_proto, is_callable_value,
+    iter_result, map_find_index, map_live_count, map_remove, map_store, require_new, set_add_value,
+    set_dict_entry, set_find_index, set_live_count, set_live_values, set_remove_value,
+    this_payload, update_dict_value,
 };
 
 fn bool_value(flag: bool) -> Value {

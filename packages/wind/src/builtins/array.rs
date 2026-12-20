@@ -281,7 +281,7 @@ pub(super) fn index_key(index: u32) -> Value {
     }
 }
 
-pub(super) fn to_length(vm: &Vm, value: Value) -> R<u32> {
+pub(super) fn to_length(vm: &mut Vm, value: Value) -> R<u32> {
     if value.is_undefined() {
         return Ok(0);
     }
@@ -440,7 +440,7 @@ fn set_hole(kind: &mut ElementsKind, index: u32) {
     }
 }
 
-pub(super) fn relative_index(vm: &Vm, value: Value, len: u32) -> R<i64> {
+pub(super) fn relative_index(vm: &mut Vm, value: Value, len: u32) -> R<i64> {
     let number = if value.is_undefined() {
         0.0
     } else if let Some(int) = value.as_i32() {

@@ -25,6 +25,9 @@ use crate::vm::Vm;
 
 pub use crate::realm::{Intrinsics, Realm, RealmSnapshot as Snapshot};
 
+/// Upper bound on microtasks drained after one standalone script evaluation.
+const MAX_MICROTASK_STEPS: usize = 4096;
+
 /// Default embedder hooks for standalone execution.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultHost;
@@ -62,6 +65,11 @@ impl Engine {
     /// Evaluates `src` and formats its completion value with ECMAScript `ToString`.
     pub fn eval_script(&mut self, src: &str) -> Result<String, JsError> {
         let value = self.eval_value(src)?;
+        crate::builtins::promise::drain_microtasks(
+            &mut self.realm.vm,
+            &mut self.host,
+            MAX_MICROTASK_STEPS,
+        )?;
         if let Some(int) = value.as_i32() {
             return Ok(int.to_string());
         }

@@ -28,7 +28,7 @@ const CONSTANTS: [(&str, f64); 8] = [
 struct BuiltinHost;
 impl HostHooks<Vm> for BuiltinHost {}
 
-fn to_number_arg(vm: &Vm, value: Value) -> R<f64> {
+fn to_number_arg(vm: &mut Vm, value: Value) -> R<f64> {
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         return Ok(number_ops::string_to_number(&text));
@@ -36,7 +36,7 @@ fn to_number_arg(vm: &Vm, value: Value) -> R<f64> {
     super::to_num(vm, value)
 }
 
-fn collect_numbers(vm: &Vm, args: &[Value]) -> R<Vec<f64>> {
+fn collect_numbers(vm: &mut Vm, args: &[Value]) -> R<Vec<f64>> {
     let mut values = Vec::with_capacity(args.len());
     for &value in args {
         values.push(to_number_arg(vm, value)?);

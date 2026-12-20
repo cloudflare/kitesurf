@@ -23,7 +23,7 @@ fn range_error(message: &'static str) -> crate::error::JsError {
     err(ErrorKind::RangeError, message)
 }
 
-fn to_number_arg(vm: &Vm, value: Value) -> R<f64> {
+fn to_number_arg(vm: &mut Vm, value: Value) -> R<f64> {
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         return Ok(number_ops::string_to_number(&text));
@@ -72,7 +72,7 @@ fn to_bigint_arg(vm: &Vm, value: Value) -> R<BigInt> {
     Err(err(ErrorKind::TypeError, "cannot convert value to BigInt"))
 }
 
-fn to_index_arg(vm: &Vm, value: Value) -> R<f64> {
+fn to_index_arg(vm: &mut Vm, value: Value) -> R<f64> {
     let number = to_number_arg(vm, value)?;
     Ok(number_ops::to_integer_or_infinity(number))
 }
@@ -120,7 +120,7 @@ fn bigint_ctor(
     Err(err(ErrorKind::TypeError, "cannot convert value to BigInt"))
 }
 
-fn parse_as_n_args(vm: &Vm, args: &[Value]) -> R<(u32, BigInt)> {
+fn parse_as_n_args(vm: &mut Vm, args: &[Value]) -> R<(u32, BigInt)> {
     let bits = to_index_arg(vm, arg(args, 0))?;
     if !(0.0..=MAX_SAFE_INTEGER).contains(&bits) {
         return Err(range_error(
