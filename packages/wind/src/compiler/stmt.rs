@@ -17,6 +17,9 @@ use crate::parser::ast::*;
 #[path = "for_await.rs"]
 mod for_await;
 
+#[path = "stmt_with.rs"]
+mod stmt_with;
+
 type R = Result<(), JsError>;
 
 struct BlockExit {
@@ -41,6 +44,7 @@ struct FinalizerFrame {
 #[derive(Default)]
 struct Ctx {
     finalizers: Vec<FinalizerFrame>,
+    with_stack: Vec<u8>,
 }
 
 fn stmt_terminates(a: &AstArena, s: StmtId) -> bool {
@@ -859,18 +863,6 @@ impl<'a> Compiler<'a> {
             .map(|(index, _)| index)
             .ok_or_else(|| JsError::syntax("illegal break or continue target", span))?;
         self.emit_finalizer_jump(ctx, stack_index, is_cont, span)
-    }
-
-    fn compile_with(&mut self, object: ExprId, body: StmtId, span: Span, ctx: &mut Ctx) -> R {
-        let mark = self.temp_mark();
-        let obj = self.alloc_temp(span)?;
-        self.compile_expr_to(object, obj)?;
-        self.emit_ext(ExtOp::PushWith, obj as u16, 0, span);
-        self.ctx_mut().flags |= ChunkFlags::HAS_DYNAMIC_ENV;
-        let result = self.compile_stmt_with(body, ctx);
-        self.emit_ext(ExtOp::PopWith, 0, 0, span);
-        self.free_temps(mark);
-        result
     }
 
     fn compile_labeled(&mut self, label: Atom, body: StmtId, span: Span, ctx: &mut Ctx) -> R {

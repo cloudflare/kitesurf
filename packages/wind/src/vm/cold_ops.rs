@@ -22,6 +22,9 @@ use super::{
 #[path = "direct_eval.rs"]
 mod direct_eval;
 
+#[path = "with_env.rs"]
+mod with_env;
+
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 
 fn private_atom(atom: Atom) -> Atom {
@@ -583,6 +586,7 @@ fn run_ext(
             let frame_index = vm.frames.len().saturating_sub(1);
             match upvalue::create_closure(vm, frame_index, usize::from(args.atom16())) {
                 Ok(object) => {
+                    with_env::capture_closure_env(vm, base, payload, object);
                     set_dest(
                         vm,
                         base + usize::from(args.reg0()),
@@ -843,6 +847,9 @@ fn run_ext(
             ExtOutcome::Continue
         }
         ExtOp::PopWith => {
+            if with_env::is_with_op(payload) {
+                return with_env::with_op(vm, host, base, args, payload, instr_pc, pc);
+            }
             if let Some(frame) = vm.frames.last().copied()
                 && frame.has_flag(FRAME_HAS_COLD)
                 && let Some(cold) = vm.cold_frames.get_mut(frame.cold_idx as usize)
@@ -940,15 +947,12 @@ fn run_ext(
         }
         ExtOp::ToObject => {
             let value = read_reg(vm, base, args.b0());
-            if value.is_object() {
-                set_dest(vm, base + usize::from(args.reg0()), value);
-                ExtOutcome::Continue
-            } else {
-                error_outcome(
-                    vm,
-                    instr_pc,
-                    JsError::new(ErrorKind::TypeError, "cannot convert primitive to object"),
-                )
+            match with_env::to_object(vm, host, value) {
+                Ok(object) => {
+                    set_dest(vm, base + usize::from(args.reg0()), object);
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
         ExtOp::TemplateConcat => {
