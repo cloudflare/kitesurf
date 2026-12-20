@@ -543,8 +543,112 @@ fn invoke_proto_setter(
     Ok(false)
 }
 
-/// Implements `[[Delete]]` for a string key.
-pub fn delete_property(
+fn current_frame_strict(vm: &Vm) -> bool {
+    vm.frames
+        .last()
+        .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT))
+}
+
+fn throw_if_strict_delete_failed(vm: &Vm, result: bool) -> Result<bool, JsError> {
+    if !result && current_frame_strict(vm) {
+        return Err(type_error("Cannot delete property"));
+    }
+    Ok(result)
+}
+
+fn delete_dense_element(kind: &mut crate::heap::ElementsKind, index: u32) {
+    if matches!(kind, crate::heap::ElementsKind::Sparse(_)) {
+        if let crate::heap::ElementsKind::Sparse(map) = kind {
+            map.remove(&index);
+        }
+        return;
+    }
+    if matches!(kind, crate::heap::ElementsKind::Empty) {
+        return;
+    }
+    kind.promote_to_values();
+    if let crate::heap::ElementsKind::PackedValues(values) = kind
+        && let Some(slot) = values.get_mut(index as usize)
+    {
+        *slot = Value::EMPTY;
+    }
+}
+
+fn remove_dense_element(vm: &mut Vm, id: ObjectId, index: u32) -> Result<bool, JsError> {
+    let header = vm.heap.header(id);
+    let Some(elements_id) = header.elements else {
+        return Ok(true);
+    };
+    let present = vm
+        .heap
+        .elements
+        .get_elem(elements_id, index)
+        .is_some_and(|value| !value.is_empty());
+    if !present {
+        return Ok(true);
+    }
+    if !element_flags(header).contains(PropertyFlags::CONFIGURABLE) {
+        return Ok(false);
+    }
+    if let Some(kind) = vm.heap.elements.get_mut(elements_id) {
+        delete_dense_element(kind, index);
+    }
+    bump_proto_if_needed(vm, id);
+    Ok(true)
+}
+
+fn named_own_configurable(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<bool> {
+    if header.shape == ShapeId::DICT {
+        let dict = vm.heap.dicts.get_raw(header.aux)?;
+        let entry = dict.get(atom)?;
+        Some(entry.flags.contains(PropertyFlags::CONFIGURABLE))
+    } else {
+        let slot = vm.heap.shapes.lookup(header.shape, atom)?;
+        Some(slot.flags.contains(PropertyFlags::CONFIGURABLE))
+    }
+}
+
+fn delete_own_key(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<bool, JsError> {
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
+        return Ok(false);
+    }
+    if named_own_configurable(vm, header, atom) == Some(false) {
+        return Ok(false);
+    }
+    if let Some(index) = atom_index(vm, atom)
+        && header.kind != ObjectKind::TypedArray
+        && !remove_dense_element(vm, id, index)?
+    {
+        return Ok(false);
+    }
+    let header = vm.heap.header(id);
+    if named_own_configurable(vm, header, atom).is_none() {
+        return Ok(true);
+    }
+    if header.shape == ShapeId::DICT {
+        if let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux) {
+            dict.remove(atom);
+        }
+    } else {
+        let new_shape = vm.heap.shapes.delete_property(header.shape, atom);
+        if new_shape == ShapeId::DICT {
+            convert_to_dict(vm, id)?;
+            let raw = vm.heap.header(id).aux;
+            if let Some(dict) = vm.heap.dicts.get_raw_mut(raw) {
+                dict.remove(atom);
+            }
+        } else {
+            let mut next = header;
+            next.shape = new_shape;
+            vm.heap.set_header(id, &next);
+        }
+    }
+    bump_proto_if_needed(vm, id);
+    Ok(true)
+}
+
+fn delete_property_raw(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
@@ -566,63 +670,18 @@ pub fn delete_property(
         normalize_proxy(vm, id, header);
         return proxy::proxy_delete_property(vm, host, id, atom);
     }
-    if header.shape == ShapeId::DICT {
-        if let Some(dict) = vm.heap.dicts.get_raw(header.aux)
-            && let Some(entry) = dict.get(atom)
-            && !entry.flags.contains(PropertyFlags::CONFIGURABLE)
-        {
-            return Ok(false);
-        }
-        if let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux) {
-            dict.remove(atom);
-        }
-        bump_proto_if_needed(vm, id);
-        return Ok(true);
-    }
-    let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else {
-        return Ok(true);
-    };
-    if !slot.flags.contains(PropertyFlags::CONFIGURABLE) {
-        return Ok(false);
-    }
-    let new_shape = vm.heap.shapes.delete_property(header.shape, atom);
-    if new_shape == ShapeId::DICT {
-        convert_to_dict(vm, id)?;
-        let raw = vm.heap.header(id).aux;
-        if let Some(dict) = vm.heap.dicts.get_raw_mut(raw) {
-            dict.remove(atom);
-        }
-    } else {
-        let mut next = header;
-        next.shape = new_shape;
-        vm.heap.set_header(id, &next);
-    }
-    bump_proto_if_needed(vm, id);
-    Ok(true)
+    delete_own_key(vm, id, atom)
 }
 
-fn delete_dense_element(kind: &mut crate::heap::ElementsKind, index: u32) {
-    match kind {
-        crate::heap::ElementsKind::PackedI32(data) => {
-            if let Some(slot) = data.get_mut(index as usize) {
-                *slot = 0;
-            }
-        }
-        crate::heap::ElementsKind::PackedF64(data) => {
-            if let Some(slot) = data.get_mut(index as usize) {
-                *slot = 0.0;
-            }
-        }
-        crate::heap::ElementsKind::PackedValues(data) => {
-            if let Some(slot) = data.get_mut(index as usize) {
-                *slot = Value::EMPTY;
-            }
-        }
-        crate::heap::ElementsKind::Sparse(map) => {
-            map.remove(&index);
-        }
-        crate::heap::ElementsKind::Empty => {}
-    }
+/// Implements `[[Delete]]` for a string key, throwing in strict mode on failure.
+pub fn delete_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    atom: Atom,
+) -> Result<bool, JsError> {
+    let result = delete_property_raw(vm, host, value, atom)?;
+    throw_if_strict_delete_failed(vm, result)
 }
 
 /// Deletes an indexed element, returning the boolean delete result.
@@ -632,15 +691,25 @@ pub(crate) fn delete_index(
     target: Value,
     key: Value,
 ) -> Result<bool, JsError> {
+    let result = delete_index_raw(vm, host, target, key)?;
+    throw_if_strict_delete_failed(vm, result)
+}
+
+fn delete_index_raw(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+) -> Result<bool, JsError> {
     if let Some(id) = target.as_object()
         && is_proxy_object(vm.heap.header(id))
     {
         let atom = super::ops::value_to_atom(vm, key)?;
-        return delete_property(vm, host, target, atom);
+        return delete_property_raw(vm, host, target, atom);
     }
     let Some(index) = super::property::index_of_key(vm, key) else {
         let atom = super::ops::value_to_atom(vm, key)?;
-        return delete_property(vm, host, target, atom);
+        return delete_property_raw(vm, host, target, atom);
     };
     let Some(id) = target.as_object() else {
         return Ok(true);
@@ -649,12 +718,8 @@ pub(crate) fn delete_index(
     if header.kind == ObjectKind::Host {
         return host.host_delete_prop(vm, header.host_handle(), key);
     }
-    if let Some(elements_id) = header.elements
-        && let Some(kind) = vm.heap.elements.get_mut(elements_id)
-    {
-        delete_dense_element(kind, index);
-    }
-    Ok(true)
+    let atom = vm.atoms.intern(&index.to_string());
+    delete_own_key(vm, id, atom)
 }
 
 /// Enumerates own enumerable string keys in spec order (dense indices, then names).
@@ -693,7 +758,9 @@ pub fn own_enumerable_keys(
         if let Some(value) = vm.heap.elements.get_elem(elements_id, index)
             && !value.is_empty()
         {
-            keys.push(Value::from_i32(index as i32));
+            let text = index.to_string();
+            let id = vm.heap.strings.intern_latin1(text.as_bytes());
+            keys.push(Value::from_string(id));
         }
     }
     let props = if header.shape == ShapeId::DICT {

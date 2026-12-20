@@ -283,25 +283,65 @@ pub(crate) fn array_length(vm: &Vm, id: ObjectId) -> u32 {
         .unwrap_or(0)
 }
 
+fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) {
+    if length == 0 {
+        return;
+    }
+    let holes = vm
+        .heap
+        .alloc_elements(crate::heap::ElementsKind::PackedValues(vec![
+            Value::EMPTY;
+            length as usize
+        ]));
+    let mut header = vm.heap.header(id);
+    header.elements = Some(holes);
+    vm.heap.set_header(id, &header);
+}
+
 fn set_array_length(vm: &mut Vm, id: ObjectId, value: Value) -> Result<bool, JsError> {
     let number = super::ops::to_number(vm, value)?;
-    if !number.is_finite() || number < 0.0 || number.fract() != 0.0 {
+    if !number.is_finite() || number < 0.0 || number.fract() != 0.0 || number > f64::from(u32::MAX)
+    {
         return Err(JsError::new(ErrorKind::RangeError, "invalid array length"));
     }
     let length = number as u32;
     let header = vm.heap.header(id);
     let Some(elements_id) = header.elements else {
+        attach_hole_elements(vm, id, length);
         return Ok(true);
     };
     let Some(kind) = vm.heap.elements.get_mut(elements_id) else {
         return Ok(true);
     };
     match kind {
-        crate::heap::ElementsKind::PackedI32(data) => data.resize(length as usize, 0),
-        crate::heap::ElementsKind::PackedF64(data) => data.resize(length as usize, 0.0),
+        crate::heap::ElementsKind::PackedI32(data) => {
+            if length as usize <= data.len() {
+                data.truncate(length as usize);
+            } else {
+                kind.promote_to_values();
+                if let crate::heap::ElementsKind::PackedValues(values) = kind {
+                    values.resize(length as usize, Value::EMPTY);
+                }
+            }
+        }
+        crate::heap::ElementsKind::PackedF64(data) => {
+            if length as usize <= data.len() {
+                data.truncate(length as usize);
+            } else {
+                kind.promote_to_values();
+                if let crate::heap::ElementsKind::PackedValues(values) = kind {
+                    values.resize(length as usize, Value::EMPTY);
+                }
+            }
+        }
         crate::heap::ElementsKind::PackedValues(data) => data.resize(length as usize, Value::EMPTY),
         crate::heap::ElementsKind::Sparse(map) => map.retain(|key, _| *key < length),
-        crate::heap::ElementsKind::Empty => {}
+        crate::heap::ElementsKind::Empty => {
+            if length > 0 {
+                *kind =
+                    crate::heap::ElementsKind::PackedValues(vec![Value::EMPTY; length as usize]);
+            }
+        }
     }
     Ok(true)
 }
@@ -759,6 +799,141 @@ mod tests {
             "TypeError"
         );
         assert_eq!(eval("new Array(2).length"), "2");
+    }
+
+    #[test]
+    fn delete_dense_element_leaves_a_hole() {
+        let packed_i32 = r#"(() => {
+          const a = [1, 2];
+          const ok = delete a[0];
+          return [ok, 0 in a, 1 in a, a[0] === undefined, a[1], a.length].join();
+        })()"#;
+        assert_eq!(eval(packed_i32), "true,false,true,true,2,2");
+        let packed_f64 = r#"(() => {
+          const a = [1.5, 2.5];
+          const ok = delete a[1];
+          return [ok, 0 in a, 1 in a, a[0], a.length].join();
+        })()"#;
+        assert_eq!(eval(packed_f64), "true,true,false,1.5,2");
+        let string_key = r#"(() => {
+          const a = [1, 2];
+          const ok = delete a["0"];
+          return [ok, 0 in a, a[1]].join();
+        })()"#;
+        assert_eq!(eval(string_key), "true,false,2");
+        let absent = r#"(() => {
+          const a = [1, 2];
+          const ok = delete a[5];
+          return [ok, a.length, 5 in a].join();
+        })()"#;
+        assert_eq!(eval(absent), "true,2,false");
+        let sealed = r#"(() => {
+          const a = [1, 2];
+          Object.freeze(a);
+          return [delete a[0], 0 in a, a[0]].join();
+        })()"#;
+        assert_eq!(eval(sealed), "false,true,1");
+    }
+
+    #[test]
+    fn extending_array_length_creates_holes() {
+        let i32_source = r#"(() => {
+          const b = [1];
+          b.length = 3;
+          return [b.length, 0 in b, 1 in b, 2 in b, b[0], b[1] === undefined].join();
+        })()"#;
+        assert_eq!(eval(i32_source), "3,true,false,false,1,true");
+        let f64_source = r#"(() => {
+          const b = [1.5];
+          b.length = 2;
+          return [b.length, 1 in b, b[0], b[1] === undefined].join();
+        })()"#;
+        assert_eq!(eval(f64_source), "2,false,1.5,true");
+        let empty_source = r#"(() => {
+          const b = [];
+          b.length = 2;
+          return [b.length, 0 in b, 1 in b, b[0] === undefined].join();
+        })()"#;
+        assert_eq!(eval(empty_source), "2,false,false,true");
+        let shrink = r#"(() => {
+          const b = [1, 2, 3];
+          b.length = 1;
+          return [b.length, 0 in b, 1 in b, b[0]].join();
+        })()"#;
+        assert_eq!(eval(shrink), "1,true,false,1");
+        let error = crate::eval_fresh("[1].length = 4294967296;").expect_err("too large");
+        assert_eq!(error.kind, ErrorKind::RangeError);
+    }
+
+    #[test]
+    fn delete_index_removes_named_properties() {
+        let configurable = r#"(() => {
+          const o = {};
+          Object.defineProperty(o, "0", { value: 7, writable: true, enumerable: true, configurable: true });
+          const ok = delete o[0];
+          return [ok, 0 in o, o[0] === undefined].join();
+        })()"#;
+        assert_eq!(eval(configurable), "true,false,true");
+        let non_configurable = r#"(() => {
+          const o = {};
+          Object.defineProperty(o, "0", { value: 7, writable: true, enumerable: true, configurable: false });
+          const ok = delete o[0];
+          return [ok, 0 in o, o[0]].join();
+        })()"#;
+        assert_eq!(eval(non_configurable), "false,true,7");
+        let unchanged = r#"(() => {
+          const o = { a: 1 };
+          return [delete o.a, "a" in o, delete o.missing].join();
+        })()"#;
+        assert_eq!(eval(unchanged), "true,false,true");
+    }
+
+    #[test]
+    fn strict_delete_of_non_configurable_property_throws() {
+        let error = crate::eval_fresh(r#""use strict"; delete Boolean.prototype;"#)
+            .expect_err("strict delete throws");
+        assert_eq!(error.kind, ErrorKind::TypeError);
+        let sloppy = crate::eval_fresh(
+            r#"(() => { const ok = delete Boolean.prototype; return [ok, typeof Boolean.prototype].join(); })()"#,
+        )
+        .expect("sloppy delete returns false");
+        assert_eq!(sloppy, "false,object");
+        let configurable =
+            eval(r#""use strict"; (() => { const o = { a: 1 }; return delete o.a; })()"#);
+        assert_eq!(configurable, "true");
+        let array_length =
+            crate::eval_fresh(r#""use strict"; delete [].length;"#).expect_err("length throws");
+        assert_eq!(array_length.kind, ErrorKind::TypeError);
+    }
+
+    #[test]
+    fn for_in_keys_are_strings() {
+        let array_keys = eval(
+            r#"(() => {
+              const keys = [];
+              for (const k in [10, 20]) keys.push(typeof k + ":" + k);
+              return keys.join();
+            })()"#,
+        );
+        assert_eq!(array_keys, "string:0,string:1");
+        let object_keys = eval(
+            r#"(() => {
+              const keys = [];
+              for (const k in { a: 1 }) keys.push(typeof k + ":" + k);
+              return keys.join();
+            })()"#,
+        );
+        assert_eq!(object_keys, "string:a");
+        let holes = eval(
+            r#"(() => {
+              const a = [1, 2, 3];
+              delete a[0];
+              const keys = [];
+              for (const k in a) keys.push(typeof k + ":" + k);
+              return keys.join();
+            })()"#,
+        );
+        assert_eq!(holes, "string:1,string:2");
     }
 
     #[test]
