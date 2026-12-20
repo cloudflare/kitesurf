@@ -345,7 +345,7 @@ fn append_text(doc: &mut Document, parent: NodeId, text: &str) {
         return;
     }
     let node = doc.create_text(text);
-    doc.append_child(parent, node);
+    doc.append_fresh_child(parent, node);
 }
 
 fn insert_text_before(doc: &mut Document, sibling: NodeId, text: &str) {
@@ -562,7 +562,7 @@ impl FastTreeSink for WaveTreeSink<'_> {
             let value = buf.get(*start as usize..*end as usize).unwrap_or("");
             set_attr_with_style(doc, id, local, NamespaceId::None, None, value, true);
         }
-        doc.append_child(parent.id, id);
+        doc.append_fresh_child(parent.id, id);
         WaveHandle {
             id,
             ns: ns!(html),

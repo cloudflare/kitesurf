@@ -709,6 +709,44 @@ impl Document {
         self.damage.insert(Damage::ALL);
     }
 
+    /// Append a freshly created `child` at `parent`'s tail without detach or damage.
+    pub(crate) fn append_fresh_child(&mut self, parent: NodeId, child: NodeId) {
+        debug_assert!(self.links(child).is_some_and(|l| l.parent.is_none()));
+        let Some(first) = self
+            .nodes
+            .get(parent.index())
+            .map(|links| links.first_child)
+        else {
+            return;
+        };
+        if let Some(first) = first {
+            let last = self
+                .links(first)
+                .and_then(|links| links.prev_sibling_raw)
+                .unwrap_or(first);
+            if let Some(last_links) = self.links_mut(last) {
+                last_links.next_sibling = Some(child);
+            }
+            if let Some(first_links) = self.links_mut(first) {
+                first_links.prev_sibling_raw = Some(child);
+            }
+            if let Some(child_links) = self.links_mut(child) {
+                child_links.parent = Some(parent);
+                child_links.prev_sibling_raw = Some(last);
+                child_links.next_sibling = None;
+            }
+            return;
+        }
+        if let Some(parent_links) = self.links_mut(parent) {
+            parent_links.first_child = Some(child);
+        }
+        if let Some(child_links) = self.links_mut(child) {
+            child_links.parent = Some(parent);
+            child_links.prev_sibling_raw = Some(child);
+            child_links.next_sibling = None;
+        }
+    }
+
     /// Insert `child` immediately before `reference` under `reference`'s parent.
     pub fn insert_before(&mut self, reference: NodeId, child: NodeId) {
         if reference == child {
@@ -1074,8 +1112,7 @@ mod tests {
         assert_eq!(doc.attr(div, &LocalName::from("id")), Some("hero"));
         assert_eq!(
             doc.element(div)
-                .and_then(|e| e.id.as_ref())
-                .map(|a| a.as_ref()),
+                .and_then(|e| e.id_str(&doc.attr_pool, &doc.strings)),
             Some("hero")
         );
         assert_eq!(
@@ -1224,6 +1261,19 @@ mod tests {
         assert_children(&doc, root, &[nodes[1]]);
         doc.remove_node(nodes[1]);
         assert_children(&doc, root, &[]);
+    }
+
+    #[test]
+    fn append_fresh_child_keeps_circular_links_without_damage() {
+        let mut doc = Document::new();
+        let root = doc.root();
+        let nodes: Vec<NodeId> = (0..3).map(|_| doc.create_node(NodeKind::Element)).collect();
+        doc.take_damage();
+        for &node in &nodes {
+            doc.append_fresh_child(root, node);
+        }
+        assert_children(&doc, root, &nodes);
+        assert!(doc.damage().is_empty());
     }
 
     #[test]

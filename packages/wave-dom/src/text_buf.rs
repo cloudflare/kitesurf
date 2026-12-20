@@ -114,9 +114,19 @@ impl TextBuffer {
     fn append_to_current_chunk(&mut self, text: &str) -> Option<TextSpan> {
         let chunk_index = self.chunks.len().checked_sub(1)?;
         let chunk_u16 = u16::try_from(chunk_index).ok()?;
+        let grows_first_chunk = self.chunks.len() == 1;
         let chunk = &mut self.chunks[chunk_index];
         let offset = u16::try_from(chunk.len()).ok()?;
-        if chunk.capacity() - chunk.len() < text.len() {
+        let needed = chunk.len().checked_add(text.len())?;
+        if grows_first_chunk && chunk.capacity() < TEXT_CHUNK_BYTES {
+            if needed > TEXT_CHUNK_BYTES {
+                return None;
+            }
+            if needed > chunk.capacity() {
+                let capacity = needed.next_power_of_two().min(TEXT_CHUNK_BYTES);
+                chunk.reserve_exact(capacity - chunk.len());
+            }
+        } else if chunk.capacity() - chunk.len() < text.len() {
             return None;
         }
         let len = u32::try_from(text.len()).expect("text length exceeds u32");
@@ -131,7 +141,12 @@ impl TextBuffer {
     fn push_new_chunk(&mut self, text: &str) -> TextSpan {
         let chunk = u16::try_from(self.chunks.len()).expect("text chunk index exceeds u16");
         let len = u32::try_from(text.len()).expect("text length exceeds u32");
-        let mut buffer = String::with_capacity(text.len().max(TEXT_CHUNK_BYTES));
+        let capacity = if self.chunks.is_empty() && text.len() <= TEXT_CHUNK_BYTES {
+            text.len().next_power_of_two().clamp(256, TEXT_CHUNK_BYTES)
+        } else {
+            text.len().max(TEXT_CHUNK_BYTES)
+        };
+        let mut buffer = String::with_capacity(capacity);
         buffer.push_str(text);
         self.chunks.push(buffer);
         TextSpan {
@@ -142,10 +157,23 @@ impl TextBuffer {
     }
 
     fn extend_tail_in_place(&mut self, span: TextSpan, extra: &str) -> Option<TextSpan> {
+        let grows_first_chunk = self.chunks.len() == 1;
         let chunk = self.chunks.get_mut(span.chunk as usize)?;
         let start = span.offset as usize;
         let end = start.checked_add(span.len as usize)?;
-        if end != chunk.len() || chunk.capacity() - chunk.len() < extra.len() {
+        if end != chunk.len() {
+            return None;
+        }
+        let needed = chunk.len().checked_add(extra.len())?;
+        if grows_first_chunk && chunk.capacity() < TEXT_CHUNK_BYTES {
+            if needed > TEXT_CHUNK_BYTES {
+                return None;
+            }
+            if needed > chunk.capacity() {
+                let capacity = needed.next_power_of_two().min(TEXT_CHUNK_BYTES);
+                chunk.reserve_exact(capacity - chunk.len());
+            }
+        } else if chunk.capacity() - chunk.len() < extra.len() {
             return None;
         }
         let extra_len = u32::try_from(extra.len()).ok()?;
@@ -356,6 +384,38 @@ mod tests {
         let reused = buffer.push("again");
         assert_eq!(reused.chunk, 0);
         assert_eq!(buffer.get(reused), "again");
+    }
+
+    #[test]
+    fn small_first_chunk_grows_progressively() {
+        let mut buffer = TextBuffer::new();
+        let texts: Vec<String> = (0..5).map(|i| format!("{i:020}")).collect();
+        let spans: Vec<TextSpan> = texts.iter().map(|text| buffer.push(text)).collect();
+        assert_eq!(buffer.chunk_count(), 1);
+        assert!(buffer.chunks[0].capacity() <= 1024);
+        assert_eq!(buffer.total_bytes(), 100);
+        for (span, text) in spans.iter().zip(&texts) {
+            assert_eq!(buffer.get(*span), text);
+        }
+    }
+
+    #[test]
+    fn first_chunk_grows_to_full_before_opening_next_chunk() {
+        let mut buffer = TextBuffer::new();
+        let first_text = "a".repeat(1024);
+        let second_text = "b".repeat(TEXT_CHUNK_BYTES - 1024);
+        let first = buffer.push(&first_text);
+        assert_eq!(buffer.chunks[0].capacity(), 1024);
+        let second = buffer.push(&second_text);
+        assert_eq!(second.chunk, 0);
+        assert_eq!(second.offset, 1024);
+        assert_eq!(buffer.chunks[0].capacity(), TEXT_CHUNK_BYTES);
+        let third = buffer.push("c");
+        assert_eq!(third.chunk, 1);
+        assert_eq!(buffer.chunks[1].capacity(), TEXT_CHUNK_BYTES);
+        assert_eq!(buffer.get(first), first_text);
+        assert_eq!(buffer.get(second), second_text);
+        assert_eq!(buffer.get(third), "c");
     }
 
     #[test]

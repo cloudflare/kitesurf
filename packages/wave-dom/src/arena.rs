@@ -13,7 +13,7 @@ enum Slot<T> {
     Vacant { next_free: Option<u32> },
 }
 
-/// Fixed-size chunked arena with an O(1) intrusive free list.
+/// Chunked arena with an O(1) intrusive free list; the first chunk grows progressively.
 #[derive(Debug)]
 pub struct ChunkedArena<T> {
     chunks: Vec<Vec<Slot<T>>>,
@@ -153,10 +153,19 @@ impl<T> ChunkedArena<T> {
         let chunk_index = self.slots_allocated >> Self::CHUNK_SHIFT;
         let offset = self.slots_allocated & Self::CHUNK_MASK;
         if offset == 0 {
-            self.chunks.push(Vec::with_capacity(Self::CHUNK_LEN));
+            let capacity = if self.chunks.is_empty() {
+                Self::CHUNK_LEN.min(32)
+            } else {
+                Self::CHUNK_LEN
+            };
+            self.chunks.push(Vec::with_capacity(capacity));
         }
         let chunk = &mut self.chunks[chunk_index];
         debug_assert!(chunk.len() < Self::CHUNK_LEN);
+        if chunk_index == 0 && chunk.len() == chunk.capacity() && chunk.len() < Self::CHUNK_LEN {
+            let target = chunk.capacity().saturating_mul(2).min(Self::CHUNK_LEN);
+            chunk.reserve_exact(target - chunk.len());
+        }
         chunk.push(Slot::Occupied(value));
         self.slots_allocated += 1;
         self.live_count += 1;
@@ -173,6 +182,39 @@ impl<T> Default for ChunkedArena<T> {
 #[cfg(test)]
 mod tests {
     use super::ChunkedArena;
+
+    #[test]
+    fn first_chunk_starts_small_for_small_arenas() {
+        let mut arena = ChunkedArena::<u32>::new();
+        for value in 0..10 {
+            let index = arena.alloc(value);
+            assert_eq!(index, value);
+        }
+        assert_eq!(arena.chunk_count(), 1);
+        assert!(arena.chunks[0].capacity() <= 32);
+        assert!(arena.chunks[0].capacity() < ChunkedArena::<u32>::CHUNK_LEN);
+        assert_eq!(arena.get(9), Some(&9));
+    }
+
+    #[test]
+    fn first_chunk_grows_to_full_and_transitions_across_chunks() {
+        let mut arena = ChunkedArena::<u32>::new();
+        let chunk_len = ChunkedArena::<u32>::CHUNK_LEN;
+        let total = chunk_len * 2 + 5;
+        for value in 0..total {
+            let index = arena.alloc(value as u32);
+            assert_eq!(index as usize, value);
+        }
+        assert_eq!(arena.chunk_count(), 3);
+        assert_eq!(arena.chunks[0].len(), chunk_len);
+        assert_eq!(arena.chunks[1].len(), chunk_len);
+        assert_eq!(arena.chunks[2].len(), 5);
+        assert_eq!(arena.chunks[1].capacity(), chunk_len);
+        assert_eq!(arena.chunks[2].capacity(), chunk_len);
+        for value in [0, chunk_len - 1, chunk_len, chunk_len * 2 - 1, total - 1] {
+            assert_eq!(arena.get(value as u32), Some(&(value as u32)));
+        }
+    }
 
     #[test]
     fn allocates_across_multiple_chunks() {

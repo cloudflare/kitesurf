@@ -664,11 +664,10 @@ fn real_pages_compare() {
         let mut exact_2px = 0usize;
         let mut size_2px = 0usize;
         for nid in ids_el.iter().take(60) {
-            let Some(id_val) = ks
-                .dom
-                .element(*nid)
-                .and_then(|e| e.id.as_ref().map(|a| a.to_string()))
-            else {
+            let Some(id_val) = ks.dom.element(*nid).and_then(|e| {
+                e.id_str(ks.dom.attr_pool(), ks.dom.strings())
+                    .map(str::to_string)
+            }) else {
                 continue;
             };
             if id_val.is_empty()

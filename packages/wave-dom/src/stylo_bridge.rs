@@ -494,19 +494,25 @@ impl<'a> selectors::Element for WaveNode<'a> {
         self.element().is_some_and(|el| el.ns.is_html() && &*el.local_name == "slot")
     }
     fn has_id(&self, id: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {
-        let Some(atom) = self.element().and_then(|el| el.id.as_ref()) else { return false; };
+        let doc = self.doc();
+        let Some(el_id) = self
+            .element()
+            .and_then(|el| el.id_str(&doc.attr_pool, &doc.strings))
+        else {
+            return false;
+        };
         let expected: &str = &id.0;
-        match case_sensitivity {
-            CaseSensitivity::CaseSensitive => atom.as_str() == expected,
-            CaseSensitivity::AsciiCaseInsensitive => atom.as_str().eq_ignore_ascii_case(expected),
-        }
+        case_sensitivity.eq(el_id.as_bytes(), expected.as_bytes())
     }
     fn has_class(&self, search_name: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {
         let Some(el) = self.element() else { return false; };
         let expected: &str = &search_name.0;
-        el.classes(&self.doc().attr_pool).iter().any(|class| match case_sensitivity {
-            CaseSensitivity::CaseSensitive => class.as_str() == expected,
-            CaseSensitivity::AsciiCaseInsensitive => class.as_str().eq_ignore_ascii_case(expected),
+        el.classes(&self.doc().attr_pool).iter().any(|class| {
+            let class_str: &str = &class.0;
+            match case_sensitivity {
+                CaseSensitivity::CaseSensitive => class_str == expected,
+                CaseSensitivity::AsciiCaseInsensitive => class_str.eq_ignore_ascii_case(expected),
+            }
         })
     }
     fn has_custom_state(&self, _name: &AtomIdent) -> bool { false }
@@ -574,10 +580,19 @@ impl<'doc> TElement for WaveNode<'doc> {
     }
     #[inline] fn has_part_attr(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_PART != 0) }
     #[inline] fn exports_any_part(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_EXPORTPARTS != 0) }
-    #[inline] fn id(&self) -> Option<&Atom> { self.element().and_then(|el| el.id.as_ref()) }
+    #[inline] fn id(&self) -> Option<&Atom> { None }
+    #[inline] fn id_str(&self) -> Option<&str> {
+        let el = self.element()?;
+        let doc = self.doc();
+        el.id_str(&doc.attr_pool, &doc.strings)
+    }
+    #[inline] fn class_slice(&self) -> Option<&[AtomIdent]> {
+        let el = self.element()?;
+        Some(el.classes(&self.doc().attr_pool))
+    }
     fn each_class<F>(&self, mut callback: F) where F: FnMut(&AtomIdent) {
         if let Some(el) = self.element() {
-            for class in el.classes(&self.doc().attr_pool) { callback(AtomIdent::cast(class)); }
+            for class in el.classes(&self.doc().attr_pool) { callback(class); }
         }
     }
     fn each_custom_state<F>(&self, _callback: F) where F: FnMut(&AtomIdent) {}
@@ -929,6 +944,41 @@ mod tests {
             doc.set_attr(id, LocalName::from(*name), NamespaceId::None, None, value);
         }
         id
+    }
+
+    #[test]
+    fn id_selectors_isolate_style_sharing_and_honor_quirks() {
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        let hit = create(&mut doc, "div", &[("id", "hit")]);
+        let miss = create(&mut doc, "div", &[("id", "miss")]);
+        let plain = create(&mut doc, "div", &[]);
+        doc.append_child(doc.root(), body);
+        doc.append_child(body, hit);
+        doc.append_child(body, miss);
+        doc.append_child(body, plain);
+        doc.add_author_stylesheet("div { color: blue; } #hit { color: red; }");
+        resolve_styles(&mut doc);
+        let color = |node| *computed_style(&doc, node).expect("style").get_color();
+        assert_eq!(color(hit), AbsoluteColor::srgb_legacy(255, 0, 0, 1.0));
+        assert_eq!(color(miss), AbsoluteColor::srgb_legacy(0, 0, 255, 1.0));
+        assert_eq!(color(plain), AbsoluteColor::srgb_legacy(0, 0, 255, 1.0));
+        let root = doc.root();
+        assert_eq!(query_selector(&doc, root, "#hit"), Ok(Some(hit)));
+        assert_eq!(query_selector(&doc, root, "#miss"), Ok(Some(miss)));
+        assert_eq!(matches_selector(&doc, hit, "#hit"), Ok(true));
+        assert_eq!(matches_selector(&doc, miss, "#hit"), Ok(false));
+
+        let mut quirks = Document::new();
+        quirks.set_quirks_mode(style::context::QuirksMode::Quirks);
+        let el = create(&mut quirks, "div", &[("id", "FOO")]);
+        quirks.append_child(quirks.root(), el);
+        quirks.add_author_stylesheet("#foo { color: green; }");
+        resolve_styles(&mut quirks);
+        let quirks_color = *computed_style(&quirks, el).expect("style").get_color();
+        assert_eq!(quirks_color, AbsoluteColor::srgb_legacy(0, 128, 0, 1.0));
+        let root = quirks.root();
+        assert_eq!(query_selector(&quirks, root, "#foo"), Ok(Some(el)));
     }
 
     #[test]

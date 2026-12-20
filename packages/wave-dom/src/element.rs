@@ -12,7 +12,7 @@ use servo_arc::Arc;
 use style::data::ElementDataWrapper;
 use style::properties::PropertyDeclarationBlock;
 use style::shared_lock::Locked;
-use stylo_atoms::Atom;
+use style::values::AtomIdent;
 use stylo_dom::ElementState;
 
 use crate::text_buf::{InternedStr, StringInterner};
@@ -20,8 +20,10 @@ use crate::NodeId;
 
 const _: () = assert!(size_of::<NamespaceId>() == 1);
 const _: () = assert!(size_of::<AttrEntry>() <= 16);
-#[cfg(not(debug_assertions))]
-const _: () = assert!(size_of::<ElementData>() <= 72);
+#[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
+const _: () = assert!(size_of::<ElementData>() == 64);
+#[cfg(all(not(debug_assertions), target_pointer_width = "32"))]
+const _: () = assert!(size_of::<ElementData>() <= 56);
 
 /// Attribute-name fast flags maintained on [`ElementData::flags`].
 pub const EL_HAS_STYLE_ATTR: u8 = 1 << 0;
@@ -29,6 +31,7 @@ pub const EL_HAS_PRES_HINTS: u8 = 1 << 1;
 pub const EL_HAS_PART: u8 = 1 << 2;
 pub const EL_HAS_EXPORTPARTS: u8 = 1 << 3;
 pub const EL_IS_LINK: u8 = 1 << 4;
+pub const EL_HAS_ID: u8 = 1 << 5;
 
 /// Compact element and attribute namespace identifier.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -118,7 +121,7 @@ pub struct AttrEntry {
 #[derive(Debug, Default)]
 pub struct AttrPool {
     pub(crate) attrs: Vec<AttrEntry>,
-    pub(crate) classes: Vec<Atom>,
+    pub(crate) classes: Vec<AtomIdent>,
     pub(crate) prefixes: FxHashMap<u32, Prefix>,
 }
 
@@ -141,7 +144,7 @@ impl AttrPool {
     }
 
     /// Return the parsed class-token slice for `el`.
-    pub fn classes(&self, el: &ElementData) -> &[Atom] {
+    pub fn classes(&self, el: &ElementData) -> &[AtomIdent] {
         let start = el.class_start as usize;
         let end = start + el.class_len as usize;
         &self.classes[start..end]
@@ -167,7 +170,7 @@ impl AttrPool {
     fn push_classes(&mut self, el: &mut ElementData, value: &str) {
         let start = u32::try_from(self.classes.len()).expect("class pool exceeded u32");
         for part in value.split_ascii_whitespace() {
-            self.classes.push(Atom::from(part));
+            self.classes.push(AtomIdent::from(part));
         }
         let len = self.classes.len() - start as usize;
         el.class_start = start;
@@ -291,10 +294,9 @@ pub struct RareElementData {
     pub replaced: Option<Box<ReplacedData>>,
 }
 
-/// Compact element node data (<= 72 B) backed by [`AttrPool`] and cold [`RareElementData`].
+/// Compact element data (one cache line) backed by [`AttrPool`] and cold [`RareElementData`].
 pub struct ElementData {
     pub local_name: LocalName,
-    pub id: Option<Atom>,
     pub stylo_data: ElementDataWrapper,
     pub state: ElementState,
     pub rare: Option<Box<RareElementData>>,
@@ -317,7 +319,6 @@ impl ElementData {
         });
         Self {
             local_name,
-            id: None,
             stylo_data: ElementDataWrapper::default(),
             state: ElementState::empty(),
             rare,
@@ -374,8 +375,21 @@ impl ElementData {
     }
 
     /// Return cached class atoms from `pool`.
-    pub fn classes<'a>(&self, pool: &'a AttrPool) -> &'a [Atom] {
+    pub fn classes<'a>(&self, pool: &'a AttrPool) -> &'a [AtomIdent] {
         pool.classes(self)
+    }
+
+    /// Return the non-empty `id` attribute value resolved through `pool` and `strings`.
+    #[inline]
+    pub fn id_str<'a>(&self, pool: &'a AttrPool, strings: &'a StringInterner) -> Option<&'a str> {
+        if self.flags & EL_HAS_ID == 0 {
+            return None;
+        }
+        pool.attrs(self)
+            .iter()
+            .find(|a| is_id_attr(&a.local, a.ns))
+            .map(|a| strings.get(a.value))
+            .filter(|s| !s.is_empty())
     }
 
     /// Insert or replace an attribute value, syncing cached `id` and `class`.
@@ -429,7 +443,11 @@ impl ElementData {
             self.flags |= EL_IS_LINK;
         }
         if affects_id {
-            self.id = Some(Atom::from(value));
+            if value.is_empty() {
+                self.flags &= !EL_HAS_ID;
+            } else {
+                self.flags |= EL_HAS_ID;
+            }
         } else if affects_class {
             pool.push_classes(self, value);
         }
@@ -470,8 +488,8 @@ impl ElementData {
         if sets_link {
             self.flags |= EL_IS_LINK;
         }
-        if affects_id && self.id.is_none() {
-            self.id = Some(Atom::from(value));
+        if affects_id && !value.is_empty() {
+            self.flags |= EL_HAS_ID;
         } else if affects_class && self.class_len == 0 {
             pool.push_classes(self, value);
         }
@@ -554,7 +572,13 @@ impl ElementData {
             }
         }
         if affects_id {
-            self.id = None;
+            let still_present = pool
+                .attrs(self)
+                .iter()
+                .any(|attr| is_id_attr(&attr.local, attr.ns));
+            if !still_present {
+                self.flags &= !EL_HAS_ID;
+            }
         }
         if affects_class {
             self.class_len = 0;
@@ -594,14 +618,18 @@ impl ElementData {
 
     /// Rebuild cached `id` and `classes` atoms from the attribute list.
     pub fn sync_id_and_classes(&mut self, pool: &mut AttrPool, interner: &StringInterner) {
-        self.id = None;
+        self.flags &= !EL_HAS_ID;
         self.class_len = 0;
         let start = self.attr_start as usize;
         let len = self.attr_len as usize;
         let mut class_val: Option<InternedStr> = None;
         for attr in &pool.attrs[start..start + len] {
             if is_id_attr(&attr.local, attr.ns) {
-                self.id = Some(Atom::from(interner.get(attr.value)));
+                if interner.get(attr.value).is_empty() {
+                    self.flags &= !EL_HAS_ID;
+                } else {
+                    self.flags |= EL_HAS_ID;
+                }
             } else if is_class_attr(&attr.local, attr.ns) {
                 class_val = Some(attr.value);
             }
@@ -661,13 +689,60 @@ fn attr_flag(local: &LocalName, ns: NamespaceId) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::{
-        ElementData, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_PART, EL_HAS_PRES_HINTS,
+        ElementData, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_ID, EL_HAS_PART, EL_HAS_PRES_HINTS,
         EL_HAS_STYLE_ATTR,
     };
     use crate::text_buf::StringInterner;
     use markup5ever::{local_name, ns, LocalName, Namespace, Prefix};
     use std::mem::size_of;
-    use stylo_atoms::Atom;
+    use style::values::AtomIdent;
+
+    #[test]
+    fn element_data_fits_one_cache_line() {
+        #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
+        assert_eq!(size_of::<ElementData>(), 64);
+        #[cfg(all(not(debug_assertions), target_pointer_width = "32"))]
+        assert!(size_of::<ElementData>() <= 56);
+        #[cfg(all(debug_assertions, target_pointer_width = "64"))]
+        assert!(size_of::<ElementData>() <= 72);
+    }
+
+    #[test]
+    fn empty_id_clears_flag_and_does_not_match() {
+        let mut pool = super::AttrPool::new();
+        let mut interner = StringInterner::new();
+        let mut element = ElementData::new(local_name!("div"), NamespaceId::Html, None);
+        element.set_attr(
+            &mut pool,
+            &mut interner,
+            local_name!("id"),
+            NamespaceId::None,
+            None,
+            "",
+        );
+        assert_eq!(element.flags & EL_HAS_ID, 0);
+        assert!(element.id_str(&pool, &interner).is_none());
+        element.set_attr(
+            &mut pool,
+            &mut interner,
+            local_name!("id"),
+            NamespaceId::None,
+            None,
+            "x",
+        );
+        assert_ne!(element.flags & EL_HAS_ID, 0);
+        assert_eq!(element.id_str(&pool, &interner), Some("x"));
+        element.set_attr(
+            &mut pool,
+            &mut interner,
+            local_name!("id"),
+            NamespaceId::None,
+            None,
+            "",
+        );
+        assert_eq!(element.flags & EL_HAS_ID, 0);
+        assert!(element.id_str(&pool, &interner).is_none());
+    }
 
     #[test]
     fn namespace_id_round_trips() {
@@ -726,7 +801,7 @@ mod tests {
         let mut pool = super::AttrPool::new();
         let mut interner = StringInterner::new();
         let mut element = ElementData::new(local_name!("div"), NamespaceId::Html, None);
-        assert!(element.id.is_none());
+        assert!(element.id_str(&pool, &interner).is_none());
         assert!(element.classes(&pool).is_empty());
         assert!(element.attrs(&pool).is_empty());
 
@@ -746,10 +821,14 @@ mod tests {
             None,
             "alpha  beta\tgamma",
         );
-        assert_eq!(element.id, Some(Atom::from("main")));
+        assert_eq!(element.id_str(&pool, &interner), Some("main"));
         assert_eq!(
             element.classes(&pool),
-            &[Atom::from("alpha"), Atom::from("beta"), Atom::from("gamma")]
+            &[
+                AtomIdent::from("alpha"),
+                AtomIdent::from("beta"),
+                AtomIdent::from("gamma")
+            ]
         );
         assert_eq!(element.attrs(&pool).len(), 2);
         assert_eq!(
@@ -774,7 +853,7 @@ mod tests {
             "secondary",
         );
         assert_eq!(element.attrs(&pool).len(), 2);
-        assert_eq!(element.id, Some(Atom::from("secondary")));
+        assert_eq!(element.id_str(&pool, &interner), Some("secondary"));
         assert_eq!(
             element.attr(&pool, &interner, &local_name!("id")),
             Some("secondary")
@@ -788,7 +867,7 @@ mod tests {
             None,
             "only",
         );
-        assert_eq!(element.classes(&pool), &[Atom::from("only")]);
+        assert_eq!(element.classes(&pool), &[AtomIdent::from("only")]);
 
         let xlink = Prefix::from("xlink");
         element.set_attr(
@@ -818,12 +897,12 @@ mod tests {
         );
 
         element.remove_attr(&mut pool, &local_name!("id"), NamespaceId::Html);
-        assert_eq!(element.id, Some(Atom::from("secondary")));
+        assert_eq!(element.id_str(&pool, &interner), Some("secondary"));
         element.remove_attr(&mut pool, &local_name!("id"), NamespaceId::None);
-        assert!(element.id.is_none());
+        assert!(element.id_str(&pool, &interner).is_none());
         assert_eq!(element.attr(&pool, &interner, &local_name!("id")), None);
         assert!(!element.has_attr(&pool, &local_name!("id")));
-        assert_eq!(element.classes(&pool), &[Atom::from("only")]);
+        assert_eq!(element.classes(&pool), &[AtomIdent::from("only")]);
 
         element.remove_attr(&mut pool, &local_name!("class"), NamespaceId::None);
         assert!(element.classes(&pool).is_empty());
@@ -838,7 +917,7 @@ mod tests {
             "keep",
         );
         element.remove_attr(&mut pool, &local_name!("title"), NamespaceId::None);
-        assert_eq!(element.id, Some(Atom::from("keep")));
+        assert_eq!(element.id_str(&pool, &interner), Some("keep"));
         assert_eq!(element.attrs(&pool).len(), 2);
     }
 
@@ -882,10 +961,13 @@ mod tests {
             element.attr(&pool, &interner, &local_name!("id")),
             Some("hero")
         );
+        assert_ne!(element.flags & EL_HAS_ID, 0);
 
         for name in ["style", "width", "part", "exportparts"] {
             element.remove_attr(&mut pool, &LocalName::from(name), NamespaceId::None);
         }
+        assert_eq!(element.flags, EL_HAS_ID);
+        element.remove_attr(&mut pool, &local_name!("id"), NamespaceId::None);
         assert_eq!(element.flags, 0);
     }
 
