@@ -1,0 +1,211 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! `Array.from` and `Array.of` constructors over iterables and array-likes.
+
+use super::*;
+use crate::vm::construct_value_inner;
+
+pub(super) fn array_of(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    with_roots(vm, |vm| {
+        root_args(vm, args);
+        let len = args.len() as u64;
+        let target = if is_constructor(vm, this) {
+            construct_value_inner(vm, host, this, &[Value::from_number(len as f64)])?
+        } else {
+            array_with_len(
+                vm,
+                u32::try_from(len)
+                    .map_err(|_| err(ErrorKind::RangeError, "invalid array length"))?,
+            )?
+        };
+        vm.root_temp(target);
+        for (index, &item) in args.iter().enumerate() {
+            create_data_property_or_throw(vm, host, target, index as u64, item)?;
+        }
+        let length_atom = vm.atoms.intern("length");
+        if !set_property(
+            vm,
+            host,
+            target,
+            length_atom,
+            Value::from_number(len as f64),
+            true,
+        )? {
+            return Err(err(ErrorKind::TypeError, "cannot set array length"));
+        }
+        Ok(target)
+    })
+}
+
+pub(super) fn array_from(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let items = arg(args, 0);
+    if items.is_nullish() {
+        return Err(err(
+            ErrorKind::TypeError,
+            "Array.from requires an array-like or iterable object",
+        ));
+    }
+    let mapfn = arg(args, 1);
+    if !mapfn.is_undefined() && !is_callable(vm, mapfn) {
+        return Err(err(
+            ErrorKind::TypeError,
+            "Array.from mapfn is not callable",
+        ));
+    }
+    let this_arg = arg(args, 2);
+    with_roots(vm, |vm| {
+        vm.root_temp(items);
+        vm.root_temp(mapfn);
+        vm.root_temp(this_arg);
+        vm.root_temp(this);
+        let iterator_atom = symbol_property_atom(vm, host, "iterator", SYMBOL_ITERATOR.0);
+        let method = get_property(vm, host, items, iterator_atom)?;
+        if !method.is_nullish() && !is_callable(vm, method) {
+            return Err(err(
+                ErrorKind::TypeError,
+                "iterator method is not a function",
+            ));
+        }
+        if !method.is_nullish() {
+            let iterator = vm.call_value(method, items, &[], host)?;
+            vm.root_temp(iterator);
+            let target = if is_constructor(vm, this) {
+                construct_value_inner(vm, host, this, &[])?
+            } else {
+                array_with_len(vm, 0)?
+            };
+            vm.root_temp(target);
+            from_iterable(vm, host, iterator, mapfn, this_arg, target)?;
+            return Ok(target);
+        }
+        from_array_like(vm, host, items, mapfn, this_arg, this)
+    })
+}
+
+fn close_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) {
+    let return_atom = vm.atoms.intern("return");
+    if let Ok(method) = get_property(vm, host, iterator, return_atom)
+        && is_callable(vm, method)
+    {
+        let _ = vm.call_value(method, iterator, &[], host);
+    }
+}
+
+fn from_iterable(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+    mapfn: Value,
+    this_arg: Value,
+    target: Value,
+) -> R<()> {
+    if !iterator.is_object() {
+        return Err(err(ErrorKind::TypeError, "iterator is not an object"));
+    }
+    let next_atom = vm.atoms.intern("next");
+    let next = get_property(vm, host, iterator, next_atom)?;
+    if !is_callable(vm, next) {
+        return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
+    }
+    vm.root_temp(next);
+    let done_atom = vm.atoms.intern("done");
+    let value_atom = vm.atoms.intern("value");
+    let mut index = 0u64;
+    loop {
+        let step = vm.call_value(next, iterator, &[], host)?;
+        if !step.is_object() {
+            return Err(err(
+                ErrorKind::TypeError,
+                "iterator result is not an object",
+            ));
+        }
+        vm.root_temp(step);
+        let done = get_property(vm, host, step, done_atom)?;
+        if to_bool(vm, done) {
+            let length_atom = vm.atoms.intern("length");
+            if !set_property(
+                vm,
+                host,
+                target,
+                length_atom,
+                Value::from_number(index as f64),
+                true,
+            )? {
+                return Err(err(ErrorKind::TypeError, "cannot set array length"));
+            }
+            return Ok(());
+        }
+        let value = get_property(vm, host, step, value_atom)?;
+        vm.root_temp(value);
+        let mapped = match map_argument(vm, host, mapfn, this_arg, value, index) {
+            Ok(value) => value,
+            Err(error) => {
+                close_iterator(vm, host, iterator);
+                return Err(error);
+            }
+        };
+        vm.root_temp(mapped);
+        if let Err(error) = create_data_property_or_throw(vm, host, target, index, mapped) {
+            close_iterator(vm, host, iterator);
+            return Err(error);
+        }
+        index = index
+            .checked_add(1)
+            .ok_or_else(|| err(ErrorKind::RangeError, "invalid array length"))?;
+    }
+}
+
+fn from_array_like(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    items: Value,
+    mapfn: Value,
+    this_arg: Value,
+    this: Value,
+) -> R<Value> {
+    let len = length_of(vm, host, items)?;
+    let target = if is_constructor(vm, this) {
+        construct_value_inner(vm, host, this, &[Value::from_number(len as f64)])?
+    } else {
+        array_with_len(
+            vm,
+            u32::try_from(len).map_err(|_| err(ErrorKind::RangeError, "invalid array length"))?,
+        )?
+    };
+    vm.root_temp(target);
+    for index in 0..len {
+        let value = get_at(vm, host, items, index)?;
+        vm.root_temp(value);
+        let mapped = map_argument(vm, host, mapfn, this_arg, value, index)?;
+        vm.root_temp(mapped);
+        create_data_property_or_throw(vm, host, target, index, mapped)?;
+    }
+    Ok(target)
+}
+
+fn map_argument(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    mapfn: Value,
+    this_arg: Value,
+    value: Value,
+    index: u64,
+) -> R<Value> {
+    if mapfn.is_undefined() {
+        return Ok(value);
+    }
+    let key = index_key(index);
+    vm.call_value(mapfn, this_arg, &[value, key], host)
+}

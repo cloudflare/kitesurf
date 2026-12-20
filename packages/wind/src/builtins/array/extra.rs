@@ -4,9 +4,9 @@
 
 //! Extended ES2025 `Array.prototype` methods, iterators, and change-by-copy APIs.
 
+use super::format::{array_to_locale_string, array_to_string};
 use super::ops;
 use super::*;
-use crate::builtins::{append_string_utf8, sval};
 
 const FLAT_MAX_DEPTH: u32 = 256;
 
@@ -58,10 +58,19 @@ pub(super) fn install_extra(
     method(vm, host, proto_value, "with", ops::with_index);
     method(vm, host, proto_value, "keys", ops::keys);
     method(vm, host, proto_value, "entries", ops::entries);
+    method(vm, host, proto_value, "values", ops::values);
     let values_atom = vm.atoms.intern("values");
-    let values_fn = vm.register_native(values_atom, ops::values);
-    let _ = set_property(vm, host, proto_value, values_atom, values_fn, false);
-    let _ = set_property(vm, host, proto_value, iterator_atom, values_fn, false);
+    let values_fn = match get_property(vm, host, proto_value, values_atom) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+    let _ = crate::builtins::object::define_data(
+        vm,
+        array_proto,
+        iterator_atom,
+        values_fn,
+        PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE,
+    );
 
     let iterator_proto = fresh_object(
         vm,
@@ -74,15 +83,22 @@ pub(super) fn install_extra(
     vm.root_temp(iterator_proto_value);
     let next_atom = vm.atoms.intern("next");
     let next_fn = vm.register_native(next_atom, ops::iter_next);
-    let _ = set_property(vm, host, iterator_proto_value, next_atom, next_fn, false);
-    let self_fn = vm.register_native(iterator_atom, ops::iter_self);
-    let _ = set_property(
+    crate::builtins::object::set_function_meta(vm, next_fn, "next", 0);
+    let _ = crate::builtins::object::define_data(
         vm,
-        host,
-        iterator_proto_value,
+        iterator_proto,
+        next_atom,
+        next_fn,
+        PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE,
+    );
+    let self_fn = vm.register_native(iterator_atom, ops::iter_self);
+    crate::builtins::object::set_function_meta(vm, self_fn, "[Symbol.iterator]", 0);
+    let _ = crate::builtins::object::define_data(
+        vm,
+        iterator_proto,
         iterator_atom,
         self_fn,
-        false,
+        PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE,
     );
     let proto_slot = Atom::from_symbol(ITER_PROTO_SLOT);
     let _ = set_property(
@@ -101,7 +117,7 @@ fn find_match(
     callback: Value,
     this_arg: Value,
     this: Value,
-    index: u32,
+    index: u64,
 ) -> R<Option<Value>> {
     let value = get_at(vm, host, this, index)?;
     vm.root_temp(value);
@@ -121,18 +137,19 @@ fn find_impl(
     from_end: bool,
     return_index: bool,
 ) -> R<Value> {
+    let this = to_object(vm, host, this)?;
     let callback = arg(args, 0);
-    require_callable(vm, callback)?;
     let this_arg = arg(args, 1);
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(callback);
         vm.root_temp(this_arg);
         let len = length_of(vm, host, this)?;
-        let mut cursor: i64 = if from_end { i64::from(len) - 1 } else { 0 };
+        require_callable(vm, callback)?;
+        let mut cursor: i64 = if from_end { len as i64 - 1 } else { 0 };
         let step: i64 = if from_end { -1 } else { 1 };
-        while cursor >= 0 && cursor < i64::from(len) {
-            let index = cursor as u32;
+        while cursor >= 0 && cursor < len as i64 {
+            let index = cursor as u64;
             if let Some(value) = find_match(vm, host, callback, this_arg, this, index)? {
                 if return_index {
                     return Ok(index_key(index));
@@ -187,7 +204,7 @@ fn invoke_callback(
     this_arg: Value,
     this: Value,
     value: Value,
-    index: u32,
+    index: u64,
 ) -> R<Value> {
     let key = index_key(index);
     vm.call_value(callback, this_arg, &[value, key, this], host)
@@ -199,14 +216,15 @@ fn array_for_each(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
+    let this = to_object(vm, host, this)?;
     let callback = arg(args, 0);
-    require_callable(vm, callback)?;
     let this_arg = arg(args, 1);
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(callback);
         vm.root_temp(this_arg);
         let len = length_of(vm, host, this)?;
+        require_callable(vm, callback)?;
         for index in 0..len {
             if !has_at(vm, host, this, index)? {
                 continue;
@@ -220,15 +238,28 @@ fn array_for_each(
 }
 
 fn array_map(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let this = to_object(vm, host, this)?;
     let callback = arg(args, 0);
-    require_callable(vm, callback)?;
     let this_arg = arg(args, 1);
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(callback);
         vm.root_temp(this_arg);
         let len = length_of(vm, host, this)?;
-        let mut results = vec![Value::EMPTY; len as usize];
+        require_callable(vm, callback)?;
+        let species = species_info(vm, host, this)?;
+        let target = construct_species(vm, host, species, len)?;
+        if let Some(value) = target {
+            vm.root_temp(value);
+        }
+        let mut results = if target.is_none() {
+            if len > u64::from(u32::MAX) {
+                return Err(err(ErrorKind::RangeError, "invalid array length"));
+            }
+            vec![Value::EMPTY; len as usize]
+        } else {
+            Vec::new()
+        };
         for index in 0..len {
             if !has_at(vm, host, this, index)? {
                 continue;
@@ -237,9 +268,17 @@ fn array_map(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
             vm.root_temp(value);
             let mapped = invoke_callback(vm, host, callback, this_arg, this, value, index)?;
             vm.root_temp(mapped);
-            results[index as usize] = mapped;
+            match target {
+                Some(result) => {
+                    create_data_property_or_throw(vm, host, result, index, mapped)?;
+                }
+                None => results[index as usize] = mapped,
+            }
         }
-        make_array_owned(vm, results)
+        match target {
+            Some(result) => Ok(result),
+            None => make_array_owned(vm, results),
+        }
     })
 }
 
@@ -249,15 +288,22 @@ fn array_filter(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
+    let this = to_object(vm, host, this)?;
     let callback = arg(args, 0);
-    require_callable(vm, callback)?;
     let this_arg = arg(args, 1);
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(callback);
         vm.root_temp(this_arg);
         let len = length_of(vm, host, this)?;
+        require_callable(vm, callback)?;
+        let species = species_info(vm, host, this)?;
+        let target = construct_species(vm, host, species, 0)?;
+        if let Some(value) = target {
+            vm.root_temp(value);
+        }
         let mut results: Vec<Value> = Vec::new();
+        let mut count = 0u64;
         for index in 0..len {
             if !has_at(vm, host, this, index)? {
                 continue;
@@ -266,22 +312,32 @@ fn array_filter(
             vm.root_temp(value);
             let keep = invoke_callback(vm, host, callback, this_arg, this, value, index)?;
             if to_bool(vm, keep) {
-                results.push(value);
+                match target {
+                    Some(result) => {
+                        create_data_property_or_throw(vm, host, result, count, value)?;
+                        count += 1;
+                    }
+                    None => results.push(value),
+                }
             }
         }
-        make_array_owned(vm, results)
+        match target {
+            Some(result) => Ok(result),
+            None => make_array_owned(vm, results),
+        }
     })
 }
 
 fn array_every(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let this = to_object(vm, host, this)?;
     let callback = arg(args, 0);
-    require_callable(vm, callback)?;
     let this_arg = arg(args, 1);
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(callback);
         vm.root_temp(this_arg);
         let len = length_of(vm, host, this)?;
+        require_callable(vm, callback)?;
         for index in 0..len {
             if !has_at(vm, host, this, index)? {
                 continue;
@@ -298,14 +354,15 @@ fn array_every(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
 }
 
 fn array_some(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let this = to_object(vm, host, this)?;
     let callback = arg(args, 0);
-    require_callable(vm, callback)?;
     let this_arg = arg(args, 1);
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(callback);
         vm.root_temp(this_arg);
         let len = length_of(vm, host, this)?;
+        require_callable(vm, callback)?;
         for index in 0..len {
             if !has_at(vm, host, this, index)? {
                 continue;
@@ -326,12 +383,12 @@ fn reduce_initial(
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
-    len: u32,
-) -> R<(Value, u32)> {
+    len: u64,
+) -> R<(Value, u64)> {
     if args.len() > 1 {
         return Ok((args[1], 0));
     }
-    let mut cursor = 0u32;
+    let mut cursor = 0u64;
     while cursor < len && !has_at(vm, host, this, cursor)? {
         cursor += 1;
     }
@@ -349,8 +406,8 @@ fn reduce_right_initial(
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
-    len: u32,
-) -> R<(Value, u32)> {
+    len: u64,
+) -> R<(Value, u64)> {
     if args.len() > 1 {
         return Ok((args[1], len));
     }
@@ -373,12 +430,13 @@ fn array_reduce(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
+    let this = to_object(vm, host, this)?;
     let callback = arg(args, 0);
-    require_callable(vm, callback)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(callback);
         let len = length_of(vm, host, this)?;
+        require_callable(vm, callback)?;
         let (mut acc, mut cursor) = reduce_initial(vm, host, this, args, len)?;
         vm.root_temp(acc);
         while cursor < len {
@@ -401,12 +459,13 @@ fn array_reduce_right(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
+    let this = to_object(vm, host, this)?;
     let callback = arg(args, 0);
-    require_callable(vm, callback)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(callback);
         let len = length_of(vm, host, this)?;
+        require_callable(vm, callback)?;
         let (mut acc, mut cursor) = reduce_right_initial(vm, host, this, args, len)?;
         vm.root_temp(acc);
         while cursor > 0 {
@@ -445,6 +504,7 @@ fn flatten_into(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     source: Value,
+    len: u64,
     depth: u32,
     level: u32,
     out: &mut Vec<Value>,
@@ -455,16 +515,16 @@ fn flatten_into(
             "Maximum call stack size exceeded",
         ));
     }
-    let len = length_of(vm, host, source)?;
     for index in 0..len {
         if !has_at(vm, host, source, index)? {
             continue;
         }
         let value = get_at(vm, host, source, index)?;
         vm.root_temp(value);
-        let nested = depth > 0 && is_array_object(vm, value);
+        let nested = depth > 0 && is_array_value(vm, value)?;
         if nested {
-            flatten_into(vm, host, value, depth - 1, level + 1, out)?;
+            let nested_len = length_of(vm, host, value)?;
+            flatten_into(vm, host, value, nested_len, depth - 1, level + 1, out)?;
         } else {
             out.push(value);
         }
@@ -473,12 +533,25 @@ fn flatten_into(
 }
 
 fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let this = to_object(vm, host, this)?;
     let depth = flat_depth(vm, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        let len = length_of(vm, host, this)?;
+        let species = species_info(vm, host, this)?;
+        let target = construct_species(vm, host, species, 0)?;
+        if let Some(value) = target {
+            vm.root_temp(value);
+        }
         let mut out: Vec<Value> = Vec::new();
-        flatten_into(vm, host, this, depth, 0, &mut out)?;
-        make_array_owned(vm, out)
+        flatten_into(vm, host, this, len, depth, 0, &mut out)?;
+        match target {
+            Some(result) => {
+                define_values(vm, host, result, &out, 0)?;
+                Ok(result)
+            }
+            None => make_array_owned(vm, out),
+        }
     })
 }
 
@@ -488,14 +561,20 @@ fn array_flat_map(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
+    let this = to_object(vm, host, this)?;
     let callback = arg(args, 0);
-    require_callable(vm, callback)?;
     let this_arg = arg(args, 1);
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(callback);
         vm.root_temp(this_arg);
         let len = length_of(vm, host, this)?;
+        require_callable(vm, callback)?;
+        let species = species_info(vm, host, this)?;
+        let target = construct_species(vm, host, species, 0)?;
+        if let Some(value) = target {
+            vm.root_temp(value);
+        }
         let mut out: Vec<Value> = Vec::new();
         for index in 0..len {
             if !has_at(vm, host, this, index)? {
@@ -505,135 +584,121 @@ fn array_flat_map(
             vm.root_temp(value);
             let mapped = invoke_callback(vm, host, callback, this_arg, this, value, index)?;
             vm.root_temp(mapped);
-            if is_array_object(vm, mapped) {
-                flatten_into(vm, host, mapped, 0, 0, &mut out)?;
+            if is_array_value(vm, mapped)? {
+                let mapped_len = length_of(vm, host, mapped)?;
+                flatten_into(vm, host, mapped, mapped_len, 0, 0, &mut out)?;
             } else {
                 out.push(mapped);
             }
         }
-        make_array_owned(vm, out)
+        match target {
+            Some(result) => {
+                define_values(vm, host, result, &out, 0)?;
+                Ok(result)
+            }
+            None => make_array_owned(vm, out),
+        }
     })
 }
 
 fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let this = to_object(vm, host, this)?;
     let len = length_of(vm, host, this)?;
-    let start = normalize_index(vm, arg(args, 0), len, 0)?;
-    let end = normalize_index(vm, arg(args, 1), len, len)?;
-    ops::slice_to_array(vm, host, this, start, end)
+    let start = normalize_index_u64(vm, arg(args, 0), len, 0)?;
+    let end = normalize_index_u64(vm, arg(args, 1), len, len)?;
+    let count = end.saturating_sub(start);
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        let species = species_info(vm, host, this)?;
+        let target = construct_species(vm, host, species, count)?;
+        if let Some(result) = target {
+            vm.root_temp(result);
+            for index in start..end {
+                if !has_at(vm, host, this, index)? {
+                    continue;
+                }
+                let element = get_at(vm, host, this, index)?;
+                vm.root_temp(element);
+                create_data_property_or_throw(vm, host, result, index - start, element)?;
+            }
+            return Ok(result);
+        }
+        if count > u64::from(u32::MAX) {
+            return Err(err(ErrorKind::RangeError, "invalid array length"));
+        }
+        ops::slice_to_array(vm, host, this, start, end)
+    })
 }
 
 fn array_join(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let this = to_object(vm, host, this)?;
     let separator = arg(args, 0);
     ops::join_to_value(vm, host, this, separator)
 }
 
-fn array_to_string(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    if this.is_object() {
-        let join_atom = vm.atoms.intern("join");
-        let join_method = get_property(vm, host, this, join_atom)?;
-        if is_callable(vm, join_method) {
-            return vm.call_value(join_method, this, &[], host);
-        }
-    }
-    Ok(sval(vm, object_tag(vm, this)))
-}
-
-fn object_tag(vm: &Vm, value: Value) -> &'static str {
-    if is_array_object(vm, value) {
-        return "[object Array]";
-    }
-    if value.is_string() {
-        return "[object String]";
-    }
-    if value.is_number() {
-        return "[object Number]";
-    }
-    if value.is_bool() {
-        return "[object Boolean]";
-    }
-    "[object Object]"
-}
-
-fn array_to_locale_string(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        let len = length_of(vm, host, this)?;
-        let locale_atom = vm.atoms.intern("toLocaleString");
-        let mut out = String::new();
-        for index in 0..len {
-            if index > 0 {
-                out.push(',');
-            }
-            let value = get_at(vm, host, this, index)?;
-            vm.root_temp(value);
-            if value.is_nullish() {
-                continue;
-            }
-            if value.is_object() {
-                let method = get_property(vm, host, value, locale_atom)?;
-                if is_callable(vm, method) {
-                    let result = vm.call_value(method, value, &[], host)?;
-                    vm.root_temp(result);
-                    let text = ops::to_string_id_value(vm, host, result)?;
-                    append_string_utf8(&vm.heap.strings, text, &mut out);
-                    continue;
-                }
-            }
-            let mut active = Vec::new();
-            ops::append_join_element(vm, host, value, &mut out, &mut active)?;
-        }
-        Ok(sval(vm, &out))
-    })
-}
-
 fn is_concat_spreadable(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, item: Value) -> R<bool> {
-    let Some(id) = item.as_object() else {
+    if !item.is_object() {
         return Ok(false);
-    };
-    let is_array = vm.heap.kind_of(id) == ObjectKind::Array;
+    }
     let atom = symbol_property_atom(vm, host, "isConcatSpreadable", SYMBOL_CONCAT_SPREADABLE.0);
     let spread = get_property(vm, host, item, atom)?;
-    if spread.is_undefined() {
-        return Ok(is_array);
+    if !spread.is_undefined() {
+        return Ok(to_bool(vm, spread));
     }
-    Ok(to_bool(vm, spread))
+    is_array_value(vm, item)
+}
+
+fn concat_store(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Option<Value>,
+    values: &mut Vec<Value>,
+    next: &mut u64,
+    value: Value,
+    hole: bool,
+) -> R<()> {
+    match target {
+        Some(result) => {
+            if !hole {
+                vm.root_temp(value);
+                create_data_property_or_throw(vm, host, result, *next, value)?;
+            }
+        }
+        None => {
+            if hole {
+                values.push(Value::EMPTY);
+            } else {
+                values.push(value);
+            }
+        }
+    }
+    *next = next
+        .checked_add(1)
+        .ok_or_else(|| err(ErrorKind::TypeError, "invalid array length"))?;
+    Ok(())
 }
 
 fn concat_item_into(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     item: Value,
+    target: Option<Value>,
     values: &mut Vec<Value>,
+    next: &mut u64,
 ) -> R<()> {
     if !is_concat_spreadable(vm, host, item)? {
-        if values.len() >= u32::MAX as usize {
-            return Err(err(ErrorKind::RangeError, "invalid array length"));
-        }
-        values.push(item);
-        return Ok(());
+        return concat_store(vm, host, target, values, next, item, false);
     }
     let len = length_of(vm, host, item)?;
-    let total = values.len() as u64 + u64::from(len);
-    if total > u64::from(u32::MAX) {
-        return Err(err(ErrorKind::RangeError, "invalid array length"));
+    if u128::from(*next) + u128::from(len) > u128::from(MAX_SAFE_LENGTH_U64) {
+        return Err(err(ErrorKind::TypeError, "invalid array length"));
     }
     for index in 0..len {
         if has_at(vm, host, item, index)? {
             let value = get_at(vm, host, item, index)?;
-            vm.root_temp(value);
-            values.push(value);
+            concat_store(vm, host, target, values, next, value, false)?;
         } else {
-            values.push(Value::EMPTY);
+            concat_store(vm, host, target, values, next, Value::EMPTY, true)?;
         }
     }
     Ok(())
@@ -645,15 +710,28 @@ fn array_concat(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
+    let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         root_args(vm, args);
-        let mut values: Vec<Value> = Vec::new();
-        concat_item_into(vm, host, this, &mut values)?;
-        for &item in args {
-            concat_item_into(vm, host, item, &mut values)?;
+        let species = species_info(vm, host, this)?;
+        let target = construct_species(vm, host, species, 0)?;
+        if let Some(value) = target {
+            vm.root_temp(value);
         }
-        make_array_owned(vm, values)
+        let mut values: Vec<Value> = Vec::new();
+        let mut next = 0u64;
+        concat_item_into(vm, host, this, target, &mut values, &mut next)?;
+        for &item in args {
+            concat_item_into(vm, host, item, target, &mut values, &mut next)?;
+        }
+        match target {
+            Some(result) => {
+                write_length(vm, host, result, next)?;
+                Ok(result)
+            }
+            None => make_array_owned(vm, values),
+        }
     })
 }
 
@@ -753,7 +831,7 @@ mod tests {
             eval(
                 "(function(){var a=[1,,3]; var r=a.toReversed(); var s=[3,1,2].toSorted(function(x,y){return x-y}); var p=a.toSpliced(1,1,9); var w=a.with(1,8); return [a.length,a.hasOwnProperty(1),r.hasOwnProperty(0),r.hasOwnProperty(1),r.join(','),s.join(','),p.join(','),w.hasOwnProperty(1),w.join(',')].join('|')})()"
             ),
-            "3|false|true|false|3,,1|1,2,3|1,9,3|true|1,8,3"
+            "3|false|true|true|3,,1|1,2,3|1,9,3|true|1,8,3"
         );
         assert_eq!(eval("[10,2,1].toSorted().join(',')"), "1,10,2");
     }

@@ -1,0 +1,600 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Generic helpers shared by `Array.prototype` methods: `ToObject`,
+//! index-aware `[[HasProperty]]`, strict `[[Set]]`/`[[Delete]]`, and species.
+
+use crate::atom::Atom;
+use crate::builtins::object::{define_data, get_global, own_entry};
+use crate::builtins::proxy;
+use crate::builtins::symbol::SYMBOL_SPECIES;
+use crate::builtins::{R, array_len, ensure_elements, err, fresh_object};
+use crate::error::ErrorKind;
+use crate::heap::{ElementsKind, FLAG_CTOR, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHeader, SlabClass};
+use crate::host::{HostHooks, PropDesc};
+use crate::shape::PropertyFlags;
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::{Vm, construct_value_inner, get_property};
+
+use super::index_key;
+
+/// Returns true when `value` is callable, unwrapping live proxies.
+/// Mirrors `vm::property::is_callable`, which is not reachable from builtins.
+pub(super) fn is_callable(vm: &Vm, value: Value) -> bool {
+    let Some(id) = value.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
+        return vm
+            .heap
+            .proxies
+            .get_raw(header.payload as u32)
+            .is_some_and(|data| !data.revoked && is_callable(vm, data.target));
+    }
+    matches!(
+        header.kind,
+        ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
+    ) || (header.kind == ObjectKind::Host && header.flags & crate::heap::FLAG_CALLABLE != 0)
+}
+
+/// ECMA-262 `IsConstructor`.
+pub(super) fn is_constructor(vm: &Vm, value: Value) -> bool {
+    let Some(mut id) = value.as_object() else {
+        return false;
+    };
+    loop {
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
+            let Some(data) = vm.heap.proxies.get_raw(header.payload as u32) else {
+                return false;
+            };
+            if data.revoked {
+                return false;
+            }
+            let Some(target) = data.target.as_object() else {
+                return false;
+            };
+            id = target;
+            continue;
+        }
+        return match header.kind {
+            ObjectKind::Closure => true,
+            ObjectKind::NativeFn => {
+                header.flags & FLAG_CTOR != 0
+                    && header.flags & crate::builtins::meta::FLAG_NON_CONSTRUCTIBLE == 0
+            }
+            ObjectKind::Host => header.flags & crate::heap::FLAG_CALLABLE != 0,
+            _ => false,
+        };
+    }
+}
+
+/// Interns an array index as its property key atom.
+pub(super) fn index_atom<T: Into<u64>>(vm: &mut Vm, index: T) -> Atom {
+    vm.atoms.intern(&index.into().to_string())
+}
+
+fn wrapper_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<Option<ObjectId>> {
+    if value.is_string() {
+        return Ok(vm.intrinsics.string_proto);
+    }
+    if value.is_number() {
+        return Ok(vm.intrinsics.number_proto);
+    }
+    if value.is_bool() {
+        return Ok(vm.intrinsics.boolean_proto);
+    }
+    if value.is_bigint() {
+        return Ok(vm.intrinsics.bigint_proto);
+    }
+    let Some(symbol_ctor) = get_global(vm, "Symbol") else {
+        return Ok(None);
+    };
+    let atom = vm.atoms.intern("prototype");
+    let proto = get_property(vm, host, symbol_ctor, atom)?;
+    Ok(proto.as_object())
+}
+
+/// ECMA-262 `ToObject`: wraps primitives in an ordinary object with the
+/// matching intrinsic prototype, and rejects `null`/`undefined`.
+pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<Value> {
+    if value.is_nullish() {
+        return Err(err(
+            ErrorKind::TypeError,
+            "cannot convert null or undefined to object",
+        ));
+    }
+    if value.is_object() {
+        return Ok(value);
+    }
+    let proto = wrapper_proto(vm, host, value)?;
+    let source_string = value.as_string();
+    let length = source_string.map(|id| vm.heap.strings.len(id));
+    let id = fresh_object(
+        vm,
+        ObjectKind::Ordinary,
+        SlabClass::Class3,
+        ShapeId::EMPTY,
+        proto,
+    );
+    let object = Value::from_object(id);
+    if let Some(string_id) = source_string {
+        let units = vm.heap.strings.code_units(string_id);
+        let mut chars: Vec<Value> = Vec::with_capacity(units.len());
+        for unit in units {
+            let char_id = if unit <= 0xFF {
+                vm.heap.strings.intern_latin1(&[unit as u8])
+            } else {
+                vm.heap.strings.intern_utf16(&[unit])
+            };
+            chars.push(Value::from_string(char_id));
+        }
+        let kind = if chars.is_empty() {
+            ElementsKind::Empty
+        } else {
+            ElementsKind::PackedValues(chars)
+        };
+        let elements = vm.heap.alloc_elements(kind);
+        let mut header = vm.heap.header(id);
+        header.elements = Some(elements);
+        vm.heap.set_header(id, &header);
+        let length_atom = vm.atoms.intern("length");
+        let len = length.unwrap_or(0);
+        let _ = define_data(
+            vm,
+            id,
+            length_atom,
+            Value::from_i32(len as i32),
+            PropertyFlags::NONE,
+        );
+    }
+    Ok(object)
+}
+
+fn is_proxy_header(header: ObjHeader) -> bool {
+    header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
+}
+
+fn normalize_proxy(vm: &mut Vm, id: ObjectId, header: ObjHeader) {
+    if header.shape != ShapeId::PROXY {
+        return;
+    }
+    let mut next = header;
+    next.shape = ShapeId::EMPTY;
+    vm.heap.set_header(id, &next);
+}
+
+fn own_has_atom(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
+    if header.shape == ShapeId::DICT {
+        return vm
+            .heap
+            .dicts
+            .get_raw(header.aux)
+            .is_some_and(|dict| dict.contains_key(atom));
+    }
+    vm.heap.shapes.lookup(header.shape, atom).is_some()
+}
+
+fn own_has_element(vm: &Vm, header: ObjHeader, index: u64) -> bool {
+    let Ok(index) = u32::try_from(index) else {
+        return false;
+    };
+    header
+        .elements
+        .and_then(|elements| vm.heap.elements.get_elem(elements, index))
+        .is_some_and(|value| !value.is_empty())
+}
+
+/// Implements `HasProperty` for an array index, including dense elements,
+/// dictionary/shape slots, proxies, typed arrays, and the prototype chain.
+pub(super) fn has_at(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    index: u64,
+) -> R<bool> {
+    if let Some(string_id) = target.as_string() {
+        return Ok(index < u64::from(vm.heap.strings.len(string_id)));
+    }
+    let Some(start) = target.as_object() else {
+        return Ok(false);
+    };
+    let mut cursor = Some(start);
+    while let Some(id) = cursor {
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Host {
+            let atom = index_atom(vm, index);
+            return crate::vm::has_property(vm, host, Value::from_object(id), atom);
+        }
+        if is_proxy_header(header) {
+            normalize_proxy(vm, id, header);
+            let atom = index_atom(vm, index);
+            return proxy::proxy_has(vm, host, id, atom);
+        }
+        if header.kind == ObjectKind::TypedArray {
+            let length_atom = vm.atoms.intern("length");
+            let value = get_property(vm, host, Value::from_object(id), length_atom)?;
+            if let Some(length) = value.as_f64()
+                && (index as f64) < length
+            {
+                return Ok(true);
+            }
+            cursor = header.proto;
+            continue;
+        }
+        if own_has_element(vm, header, index) {
+            return Ok(true);
+        }
+        let atom = index_atom(vm, index);
+        if own_has_atom(vm, header, atom) {
+            return Ok(true);
+        }
+        cursor = header.proto;
+    }
+    Ok(false)
+}
+
+fn proto_set_chain(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    target: Value,
+    index: u64,
+    atom: Atom,
+    value: Value,
+) -> R<bool> {
+    let mut cursor = vm.heap.header(id).proto;
+    while let Some(proto) = cursor {
+        let header = vm.heap.header(proto);
+        if header.kind == ObjectKind::Host {
+            return Ok(false);
+        }
+        if is_proxy_header(header) {
+            normalize_proxy(vm, proto, header);
+            let allowed = proxy::proxy_set(vm, host, proto, atom, value, target)?;
+            if !allowed {
+                return Err(err(ErrorKind::TypeError, "proxy set trap returned false"));
+            }
+            return Ok(true);
+        }
+        if let Some(entry) = own_entry(vm, proto, atom) {
+            if entry.flags.is_accessor() {
+                if !is_callable(vm, entry.setter) {
+                    return Err(err(ErrorKind::TypeError, "property has no setter"));
+                }
+                vm.call_value(entry.setter, target, &[value], host)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if own_has_element(vm, header, index) {
+            if header.flags & FLAG_FROZEN != 0 {
+                return Err(err(
+                    ErrorKind::TypeError,
+                    "inherited property is not writable",
+                ));
+            }
+            return Ok(false);
+        }
+        cursor = header.proto;
+    }
+    Ok(false)
+}
+
+/// Returns whether an array's `length` property is currently writable.
+pub(super) fn array_length_writable(vm: &mut Vm, id: ObjectId) -> bool {
+    let header = vm.heap.header(id);
+    if header.flags & FLAG_FROZEN != 0 {
+        return false;
+    }
+    let atom = vm.atoms.intern("length");
+    own_entry(vm, id, atom).is_none_or(|entry| entry.flags.is_writable())
+}
+
+/// Returns true when an array can take dense-storage mutations directly.
+pub(super) fn dense_mutable(vm: &mut Vm, id: ObjectId) -> bool {
+    let header = vm.heap.header(id);
+    header.kind == ObjectKind::Array
+        && header.shape != ShapeId::DICT
+        && header.flags & FLAG_FROZEN == 0
+        && header.flags & FLAG_SEALED == 0
+        && header.is_extensible()
+        && array_length_writable(vm, id)
+}
+
+/// Returns true when an array's elements storage contains a hole.
+pub(super) fn elements_have_holes(vm: &Vm, id: ObjectId) -> bool {
+    let Some(kind) = vm
+        .heap
+        .elements_of(id)
+        .and_then(|elements| vm.heap.elements.get(elements))
+    else {
+        return false;
+    };
+    match kind {
+        ElementsKind::Sparse(_) => true,
+        ElementsKind::PackedValues(data) => data.iter().any(|value| value.is_empty()),
+        _ => false,
+    }
+}
+
+/// Returns true when no prototype in `target`'s chain has an own property at
+/// `index`, so a dense write can skip `[[Set]]` prototype interception.
+pub(super) fn proto_index_clear(vm: &mut Vm, id: ObjectId, index: u64) -> bool {
+    let atom = index_atom(vm, index);
+    let mut cursor = vm.heap.header(id).proto;
+    while let Some(proto) = cursor {
+        let header = vm.heap.header(proto);
+        if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy)
+            || header.shape == ShapeId::PROXY
+        {
+            return false;
+        }
+        if own_has_element(vm, header, index) || own_has_atom(vm, header, atom) {
+            return false;
+        }
+        cursor = header.proto;
+    }
+    true
+}
+
+/// Returns true when every index in `[start, start + count)` has no prototype
+/// property that would intercept a dense element creation.
+pub(super) fn proto_range_clear(vm: &mut Vm, id: ObjectId, start: u32, count: u32) -> bool {
+    for offset in 0..count {
+        let Some(index) = start.checked_add(offset) else {
+            return false;
+        };
+        if !proto_index_clear(vm, id, u64::from(index)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Implements `Set(O, Pk, V, true)` for an array index.
+pub(super) fn put_at(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    index: u64,
+    value: Value,
+) -> R<()> {
+    let Some(id) = target.as_object() else {
+        return Err(err(ErrorKind::TypeError, "cannot set array element"));
+    };
+    let header = vm.heap.header(id);
+    if matches!(header.kind, ObjectKind::Host | ObjectKind::TypedArray) || is_proxy_header(header) {
+        return match crate::vm::set_element(vm, host, target, index_key(index), value, true)? {
+            true => Ok(()),
+            false => Err(err(ErrorKind::TypeError, "cannot set array element")),
+        };
+    }
+    let atom = index_atom(vm, index);
+    let element_slot = u32::try_from(index)
+        .ok()
+        .filter(|_| !(header.kind == ObjectKind::Array && index >= u64::from(u32::MAX)));
+    if header.kind == ObjectKind::Array && index >= u64::from(u32::MAX) {
+        if own_entry(vm, id, atom).is_none() && !header.is_extensible() {
+            return Err(err(
+                ErrorKind::TypeError,
+                "cannot add property to non-extensible object",
+            ));
+        }
+        if !crate::vm::set_property(vm, host, target, atom, value, true)? {
+            return Err(err(ErrorKind::TypeError, "cannot set array element"));
+        }
+        return Ok(());
+    }
+    if own_has_element(vm, header, index) {
+        if header.flags & FLAG_FROZEN != 0 {
+            return Err(err(ErrorKind::TypeError, "property is not writable"));
+        }
+        if let (Some(slot), Some(elements)) = (element_slot, header.elements) {
+            vm.heap.elements.set_elem(elements, slot, value);
+        }
+        return Ok(());
+    }
+    if own_entry(vm, id, atom).is_some() {
+        if crate::vm::set_property(vm, host, target, atom, value, true)? {
+            return Ok(());
+        }
+        return Err(err(ErrorKind::TypeError, "cannot set array element"));
+    }
+    if proto_set_chain(vm, host, id, target, index, atom, value)? {
+        return Ok(());
+    }
+    if !header.is_extensible() {
+        return Err(err(
+            ErrorKind::TypeError,
+            "cannot add property to non-extensible object",
+        ));
+    }
+    if header.kind == ObjectKind::Array {
+        if index >= u64::from(array_len(vm, id)) && !array_length_writable(vm, id) {
+            return Err(err(ErrorKind::TypeError, "cannot set array length"));
+        }
+        if let Some(slot) = element_slot
+            && let Some(elements) = ensure_elements(vm, id)
+        {
+            vm.heap.elements.set_elem(elements, slot, value);
+            return Ok(());
+        }
+    }
+    if crate::vm::set_property(vm, host, target, atom, value, true)? {
+        return Ok(());
+    }
+    Err(err(ErrorKind::TypeError, "cannot set array element"))
+}
+
+fn clear_element(kind: &mut ElementsKind, index: u32) {
+    if matches!(
+        kind,
+        ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_)
+    ) {
+        let _ = kind.promote_to_values();
+    }
+    match kind {
+        ElementsKind::PackedValues(data) => {
+            if let Some(slot) = data.get_mut(index as usize) {
+                *slot = Value::EMPTY;
+            }
+        }
+        ElementsKind::Sparse(map) => {
+            map.remove(&index);
+        }
+        _ => {}
+    }
+}
+
+/// Implements `DeletePropertyOrThrow(O, Pk)` for an array index.
+pub(super) fn delete_at(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    index: u64,
+) -> R<()> {
+    let Some(id) = target.as_object() else {
+        return Ok(());
+    };
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Host || is_proxy_header(header) {
+        let atom = index_atom(vm, index);
+        if crate::vm::delete_property(vm, host, target, atom)? {
+            return Ok(());
+        }
+        return Err(err(ErrorKind::TypeError, "cannot delete property"));
+    }
+    if header.kind == ObjectKind::TypedArray {
+        return Ok(());
+    }
+    let atom = index_atom(vm, index);
+    if own_entry(vm, id, atom).is_some() {
+        if crate::vm::delete_property(vm, host, target, atom)? {
+            return Ok(());
+        }
+        return Err(err(ErrorKind::TypeError, "cannot delete property"));
+    }
+    if own_has_element(vm, header, index) {
+        if header.flags & (FLAG_SEALED | FLAG_FROZEN) != 0 {
+            return Err(err(ErrorKind::TypeError, "cannot delete property"));
+        }
+        if let Ok(slot) = u32::try_from(index)
+            && let Some(elements) = header.elements
+            && let Some(kind) = vm.heap.elements.get_mut(elements)
+        {
+            clear_element(kind, slot);
+        }
+    }
+    Ok(())
+}
+
+/// Implements `CreateDataPropertyOrThrow(O, Pk, V)` for an array index.
+pub(super) fn create_data_property_or_throw(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    index: u64,
+    value: Value,
+) -> R<()> {
+    let Some(id) = target.as_object() else {
+        return Err(err(ErrorKind::TypeError, "result is not an object"));
+    };
+    let atom = index_atom(vm, index);
+    let header = vm.heap.header(id);
+    if !is_proxy_header(header)
+        && header.kind == ObjectKind::Array
+        && header.shape != ShapeId::DICT
+        && header.flags & (FLAG_FROZEN | FLAG_SEALED) == 0
+        && header.is_extensible()
+        && index < u64::from(u32::MAX)
+        && !own_has_atom(vm, header, atom)
+        && let Ok(slot) = u32::try_from(index)
+        && let Some(elements) = ensure_elements(vm, id)
+    {
+        vm.heap.elements.set_elem(elements, slot, value);
+        return Ok(());
+    }
+    let defined = if is_proxy_header(header) {
+        normalize_proxy(vm, id, header);
+        let desc = PropDesc::data(value, true, true, true);
+        proxy::proxy_define_own_property(vm, host, id, atom, &desc)?
+    } else {
+        define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?
+    };
+    if defined {
+        return Ok(());
+    }
+    Err(err(
+        ErrorKind::TypeError,
+        "cannot define array result property",
+    ))
+}
+
+/// Result of `ArraySpeciesCreate` before the result object is constructed.
+pub(super) enum Species {
+    /// Default `ArrayCreate(len)`.
+    Array,
+    /// `Construct(C, [len])`.
+    Constructor(Value),
+}
+
+/// Computes the `ArraySpeciesCreate(original, len)` constructor decision.
+pub(super) fn species_info(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    original: Value,
+) -> R<Species> {
+    if !super::is_array_value(vm, original)? {
+        return Ok(Species::Array);
+    }
+    let constructor_atom = vm.atoms.intern("constructor");
+    let mut ctor = get_property(vm, host, original, constructor_atom)?;
+    if ctor.is_object() {
+        let species_atom = Atom::from_symbol(SYMBOL_SPECIES);
+        ctor = get_property(vm, host, ctor, species_atom)?;
+        if ctor.is_null() {
+            ctor = Value::UNDEFINED;
+        }
+    }
+    if ctor.is_undefined() {
+        return Ok(Species::Array);
+    }
+    Ok(Species::Constructor(ctor))
+}
+
+/// Constructs the custom species object when [`Species::Constructor`] is used,
+/// or returns `None` so the caller can build a plain Array.
+pub(super) fn construct_species(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    species: Species,
+    len: u64,
+) -> R<Option<Value>> {
+    match species {
+        Species::Array => Ok(None),
+        Species::Constructor(ctor) => {
+            let target = construct_value_inner(vm, host, ctor, &[Value::from_number(len as f64)])?;
+            Ok(Some(target))
+        }
+    }
+}
+
+/// Defines sequential own data properties starting at `start`, skipping holes.
+pub(super) fn define_values(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    values: &[Value],
+    start: u64,
+) -> R<()> {
+    for (offset, &value) in values.iter().enumerate() {
+        if value.is_empty() {
+            continue;
+        }
+        create_data_property_or_throw(vm, host, target, start + offset as u64, value)?;
+    }
+    Ok(())
+}
