@@ -461,6 +461,9 @@ import {
   ks_code_stats,
   ks_swap_alloc_stats,
   ks_swap_alloc_reset_peak_window,
+  ks_topology_header,
+  ks_topology_dir,
+  ks_topology_view,
 } from "./wasm-glue.js";
 import {
   buildDocument,
@@ -4440,6 +4443,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         },
         percentEncodeAfterEncoding: ks_percent_encode_after_encoding,
         encodeHtml: ks_encode_html,
+        topologyHeader: () => ks_topology_header(navigateDom),
+        topologyDir: () => ks_topology_dir(navigateDom),
+        topologyView: () => ks_topology_view(navigateDom),
         getCurrentUrl: () => state.pageUrl,
         // History and origin checks use the committed document URL, not the
         // page URL a cross-document navigation may already have advanced.

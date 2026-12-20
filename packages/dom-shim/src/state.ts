@@ -173,6 +173,9 @@ export interface BuildDocumentOpts {
     spaceAsPlus: boolean,
   ) => string;
   encodeHtml?: (encoding: string, input: string) => Uint8Array;
+  topologyHeader?: () => Uint32Array;
+  topologyDir?: () => Uint32Array;
+  topologyView?: () => Uint32Array | undefined;
 }
 
 export let dom!: DomHandle;

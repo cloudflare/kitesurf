@@ -5,6 +5,13 @@
 // Provides bounded wasm-tree checks for document attachment and current child counts.
 
 import { dom } from "../state.js";
+import {
+  TOPO_FALLBACK,
+  readChildCount,
+  readParentId,
+  topoParentId,
+  topoPrevSibling,
+} from "../topology.js";
 
 const MAX_DOCUMENT_ATTACHMENT_ANCESTOR_HOPS = 64;
 let cachedDocId: number = -1;
@@ -31,7 +38,7 @@ export function isAttachedToDocument(nodeId: number): boolean {
   for (let hops = 0; hops < MAX_DOCUMENT_ATTACHMENT_ANCESTOR_HOPS; hops++) {
     let parent: number;
     try {
-      parent = dom.parentId(cur);
+      parent = readParentId(cur);
     } catch {
       return false;
     }
@@ -45,7 +52,7 @@ export function isAttachedToDocument(nodeId: number): boolean {
 export function safeChildNodeCount(parentId: number): number {
   if (typeof parentId !== "number" || parentId < 0) return 0;
   try {
-    return dom.childCount(parentId);
+    return readChildCount(parentId);
   } catch {
     return 0;
   }
@@ -57,6 +64,13 @@ export function safeChildNodeCount(parentId: number): number {
 export function previousSiblingNodeId(parentId: number, childId: number): number {
   if (typeof parentId !== "number" || parentId < 0) return 0;
   if (typeof childId !== "number" || childId < 0) return 0;
+  const prev = topoPrevSibling(childId);
+  if (prev !== TOPO_FALLBACK) {
+    const parent = topoParentId(childId);
+    if (parent !== TOPO_FALLBACK) {
+      return parent === parentId && prev >= 0 ? prev : 0;
+    }
+  }
   try {
     const ids = dom.childIds(parentId);
     if (!ids) return 0;

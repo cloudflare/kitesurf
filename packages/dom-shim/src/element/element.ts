@@ -8,6 +8,14 @@ import type { KsAttributeNamespace } from "../../../core/pkg/kitesurf_core";
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { makeStyleDeclaration, type StyleDeclarationBackend } from "../style-declaration.js";
+import {
+  TOPO_FALLBACK,
+  readParentId,
+  topoChildElementCount,
+  topoFirstElementChild,
+  topoHasAttrs,
+  topoLastElementChild,
+} from "../topology.js";
 import type { EventHandlerName } from "../event-handler-names.js";
 import type { AttrCls as AttrImpl, DOMTokenListCls, DocumentFragmentImpl } from "../collections.js";
 import {
@@ -1149,6 +1157,11 @@ class Element extends NodeBase implements Idl.Element {
       return this._attrFlatCache;
     }
     this._attrFlatCache = null;
+    if (topoHasAttrs(this._id) === false && !attrNs.has(this._id)) {
+      this._attrFlatCache = NO_ATTRIBUTES;
+      this._attrFlatCacheSeq = curSeqEarly;
+      return NO_ATTRIBUTES;
+    }
     // attributeList, not nodeInfo: _info stays the identity record nodeFor shares between
     // elements of one name, rather than a full per-element record.
     try {
@@ -2075,15 +2088,18 @@ class Element extends NodeBase implements Idl.Element {
   }
 
   get firstElementChild(): Element | null {
-    const cid = dom.firstElementChildId(this._id);
+    const topoId = topoFirstElementChild(this._id);
+    const cid = topoId !== TOPO_FALLBACK ? topoId : dom.firstElementChildId(this._id);
     return cid >= 0 ? elementFor(cid) : null;
   }
   get lastElementChild(): Element | null {
-    const cid = dom.lastElementChildId(this._id);
+    const topoId = topoLastElementChild(this._id);
+    const cid = topoId !== TOPO_FALLBACK ? topoId : dom.lastElementChildId(this._id);
     return cid >= 0 ? elementFor(cid) : null;
   }
   get childElementCount() {
-    return dom.childElementCount(this._id);
+    const count = topoChildElementCount(this._id);
+    return count !== TOPO_FALLBACK ? count : dom.childElementCount(this._id);
   }
 
   querySelector(selector: string) {
@@ -2325,7 +2341,7 @@ class Element extends NodeBase implements Idl.Element {
     let cur = this._id;
     let safety = 0;
     try {
-      cur = dom.parentId(cur);
+      cur = readParentId(cur);
     } catch {
       cur = -1;
     }

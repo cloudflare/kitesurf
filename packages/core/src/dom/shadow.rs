@@ -32,9 +32,19 @@ impl DomHandle {
         if !is_element {
             return -1;
         }
+        let had_shadow = doc
+            .get_node(host_id)
+            .and_then(|n| n.attached_shadow_root_id())
+            .is_some();
         let mut mutr = doc.mutate();
         let id = mutr.attach_shadow(host_id, mode);
         drop(mutr);
+        drop(doc);
+        if !had_shadow {
+            self.topo_on_attach_shadow();
+        } else {
+            self.topo_mark_dirty();
+        }
         self.layout_dirty.set(true);
         self.external_node_id_i32(id)
     }

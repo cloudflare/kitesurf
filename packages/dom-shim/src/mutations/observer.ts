@@ -6,6 +6,7 @@
 
 import type * as Idl from "../idl/types.generated.js";
 import { ksGlobal, dom, nodeFor } from "../state.js";
+import { readParentId, topoSubtreeNeedsResourceScan } from "../topology.js";
 import { hostIdToDoc, moPendingObservers, linkLoadFired } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import { KsEvent } from "../events/event.js";
@@ -235,7 +236,7 @@ function forEachMatchingTransientSource(
     if (sources) for (const source of sources) visit(source);
     let parent;
     try {
-      parent = dom.parentId(cur);
+      parent = readParentId(cur);
     } catch {
       return;
     }
@@ -282,7 +283,7 @@ function targetMatchesRegistration(
   while (safety < OBSERVER_ANCESTOR_HOP_LIMIT) {
     let parent;
     try {
-      parent = dom.parentId(cur);
+      parent = readParentId(cur);
     } catch {
       return false;
     }
@@ -668,7 +669,8 @@ export function notifySubtreeInserts(insertedNode: LinkishNode): void {
   if (
     insertedNode.nodeType === 1 &&
     typeof insertedNode._id === "number" &&
-    insertedNode._id >= 0
+    insertedNode._id >= 0 &&
+    topoSubtreeNeedsResourceScan(insertedNode._id) !== false
   ) {
     const resources = dom.insertedResourceDescendants(insertedNode._id);
     for (let i = 0; i < resources.length; i += 2) {

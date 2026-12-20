@@ -372,41 +372,57 @@ console.log("[build-wasm] post-pass: capture typed-array copy intrinsics");
 {
   const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
   const original = readFileSync(gluePath, "utf8");
-  if (original.includes("// TYPED-COPY-MARKER-v1")) {
+  if (original.includes("// TYPED-COPY-MARKER-v2")) {
     console.log("[build-wasm]   marker present; skipping");
   } else {
     const preamble =
-      "// TYPED-COPY-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
+      "// TYPED-COPY-MARKER-v2 — see scripts/build-wasm.mjs post-pass\n" +
       "// Module-private captures: page JS must not be able to observe the bytes copied into\n" +
-      "// wasm memory, nor supply the view they are copied through.\n" +
+      "// wasm memory, supply the view they are copied through, or intercept linear-memory views.\n" +
       "const __ksReflectApply = Reflect.apply;\n" +
       "const __ksUint8Array = Uint8Array;\n" +
-      "const __ksUint8ArraySet = Uint8Array.prototype.set;\n";
-    const VIEW = "cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);";
-    const COPY = "getUint8ArrayMemory0().set(arg, ptr / 1);";
-    if (
-      !original.includes(VIEW) ||
-      original.indexOf(VIEW) !== original.lastIndexOf(VIEW) ||
-      !original.includes(COPY) ||
-      original.indexOf(COPY) !== original.lastIndexOf(COPY)
-    ) {
-      console.error(
-        "[build-wasm] FATAL: expected one " +
-          JSON.stringify(VIEW) +
-          " and one " +
-          JSON.stringify(COPY) +
-          "; wasm-bindgen's typed-array copy path changed, revisit the post-pass.",
-      );
-      process.exit(1);
-    }
+      "const __ksUint8ArraySet = Uint8Array.prototype.set;\n" +
+      "const __ksUint32Array = Uint32Array;\n" +
+      "const __ksUint32ArraySubarray = Uint32Array.prototype.subarray;\n" +
+      'const __ksTypedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint32Array.prototype), "byteLength").get;\n';
+    const VIEW8 = "cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);";
+    const COPY8 = "getUint8ArrayMemory0().set(arg, ptr / 1);";
+    const VIEW32_CHECK =
+      "if (cachedUint32ArrayMemory0 === null || cachedUint32ArrayMemory0.byteLength === 0) {";
+    const VIEW32 = "cachedUint32ArrayMemory0 = new Uint32Array(wasm.memory.buffer);";
+    const SUBARRAY32 = "return getUint32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);";
+    const checkUnique = (needle) => {
+      if (!original.includes(needle) || original.indexOf(needle) !== original.lastIndexOf(needle)) {
+        console.error(
+          "[build-wasm] FATAL: expected one " +
+            JSON.stringify(needle) +
+            "; wasm-bindgen's typed-array view/copy path changed, revisit the post-pass.",
+        );
+        process.exit(1);
+      }
+    };
+    checkUnique(VIEW8);
+    checkUnique(COPY8);
+    checkUnique(VIEW32_CHECK);
+    checkUnique(VIEW32);
+    checkUnique(SUBARRAY32);
     const replaced = original
-      .replace(VIEW, "cachedUint8ArrayMemory0 = new __ksUint8Array(wasm.memory.buffer);")
+      .replace(VIEW8, "cachedUint8ArrayMemory0 = new __ksUint8Array(wasm.memory.buffer);")
       .replace(
-        COPY,
+        COPY8,
         "__ksReflectApply(__ksUint8ArraySet, getUint8ArrayMemory0(), [arg, ptr / 1]);",
+      )
+      .replace(
+        VIEW32_CHECK,
+        "if (cachedUint32ArrayMemory0 === null || __ksReflectApply(__ksTypedArrayByteLength, cachedUint32ArrayMemory0, []) === 0) {",
+      )
+      .replace(VIEW32, "cachedUint32ArrayMemory0 = new __ksUint32Array(wasm.memory.buffer);")
+      .replace(
+        SUBARRAY32,
+        "return __ksReflectApply(__ksUint32ArraySubarray, getUint32ArrayMemory0(), [ptr / 4, ptr / 4 + len]);",
       );
     writeFileSync(gluePath, preamble + replaced);
-    console.log("[build-wasm]   captured Uint8Array + set for passArray8ToWasm0");
+    console.log("[build-wasm]   captured Uint8Array + Uint32Array view/copy intrinsics");
   }
 }
 

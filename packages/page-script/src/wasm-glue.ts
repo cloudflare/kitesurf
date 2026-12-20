@@ -69,6 +69,11 @@ export declare function ks_bridge_buffer_bytes(v: unknown): Uint8Array | undefin
 export declare function ks_bridge_ever_minted(): boolean;
 export declare function ks_snapshot_v8_intrinsics(): void;
 export { DomHandle, XmlDocument } from "../../core/pkg/kitesurf_core";
+import type { DomHandle as WasmDomHandle } from "../../core/pkg/kitesurf_core";
+
+export declare function ks_topology_header(dom: WasmDomHandle): Uint32Array;
+export declare function ks_topology_dir(dom: WasmDomHandle): Uint32Array;
+export declare function ks_topology_view(dom: WasmDomHandle): Uint32Array | undefined;
 
 export declare function ks_parse_stylesheet_structured(css: string): {
   rules: Array<{

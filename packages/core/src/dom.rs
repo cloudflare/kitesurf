@@ -13,6 +13,7 @@ pub(crate) mod xml;
 pub(crate) mod xml_document;
 pub(crate) mod mutate;
 pub(crate) mod shadow;
+pub(crate) mod topology;
 pub(crate) mod input;
 pub(crate) mod cdp;
 pub(crate) mod accessibility;
