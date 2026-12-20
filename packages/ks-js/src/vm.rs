@@ -2,4 +2,635 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Slim register VM module (populated by Wave 1 Lane 4).
+//! Slim register VM: state, execution entrypoints, roots, and tier-up trampoline.
+
+mod call;
+mod cold_ops;
+mod dispatch;
+mod exception;
+mod frame;
+mod ic;
+mod iter;
+mod ops;
+mod property;
+mod upvalue;
+#[cfg(test)]
+mod tests;
+
+pub use frame::{
+    CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY,
+    FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_STRICT, MAX_CALL_DEPTH, PendingCompletion,
+};
+pub use property::{
+    delete_property, get_element, get_own_property_desc, get_property, has_property,
+    own_enumerable_keys, set_element, set_property,
+};
+pub use upvalue::OpenUpvalue;
+
+use core::panic::AssertUnwindSafe;
+use rustc_hash::FxHashMap;
+
+use crate::atom::{Atom, AtomTable};
+use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, encode_abx};
+use crate::error::JsError;
+use crate::gc::GcStats;
+use crate::heap::{ClosureData, Heap, ObjectKind, ObjHeader, SlabClass};
+use crate::host::{HostHandle, HostHooks};
+use crate::value::{ChunkId, ObjectId, ShapeId, Value};
+
+/// Back-edge count before the first tier-up yield.
+pub const TIER_UP_BACK_EDGES: u32 = 4096;
+/// Maximum Liftoff to TurboFan re-entry yields per VM.
+pub const MAX_TIER_UP_REENTRIES: u32 = 4;
+
+/// Encodes a two-word `Opcode::Ext` instruction matching the compiler emitter.
+pub fn encode_ext(op: ExtOp, arg0: u16, payload: u32) -> [u32; 2] {
+    [encode_abx(Opcode::Ext, op as u8, arg0), payload]
+}
+
+/// Encodes a `NewObject` immediate from a slab class and template shape.
+pub fn encode_new_object(class: SlabClass, shape: ShapeId) -> u16 {
+    ((class as u16) << 14) | (shape.0 as u16 & 0x3FFF)
+}
+
+/// Decodes the cold sub-opcode byte from an `Opcode::Ext` header.
+pub(crate) fn decode_extop(byte: u8) -> Option<ExtOp> {
+    Some(match byte {
+        0 => ExtOp::Nop,
+        1 => ExtOp::Pow,
+        2 => ExtOp::BitNot,
+        3 => ExtOp::Pos,
+        4 => ExtOp::TypeOf,
+        5 => ExtOp::TypeOfGlobal,
+        6 => ExtOp::Eq,
+        7 => ExtOp::NotEq,
+        8 => ExtOp::StrictNotEq,
+        9 => ExtOp::Gt,
+        10 => ExtOp::Ge,
+        11 => ExtOp::In,
+        12 => ExtOp::InstanceOf,
+        13 => ExtOp::DeleteProp,
+        14 => ExtOp::DeleteElem,
+        15 => ExtOp::SetGlobalIc,
+        16 => ExtOp::DeclareGlobalVar,
+        17 => ExtOp::DeclareGlobalLex,
+        18 => ExtOp::NewClosure,
+        19 => ExtOp::NewArray,
+        20 => ExtOp::NewArrayWithSpread,
+        21 => ExtOp::NewRegExp,
+        22 => ExtOp::Throw,
+        23 => ExtOp::CheckTdz,
+        24 => ExtOp::CloseUpvals,
+        25 => ExtOp::GetIter,
+        26 => ExtOp::IterNext,
+        27 => ExtOp::IterClose,
+        28 => ExtOp::ForInStart,
+        29 => ExtOp::ForInNext,
+        30 => ExtOp::DefineDataProp,
+        31 => ExtOp::DefineGetter,
+        32 => ExtOp::DefineSetter,
+        33 => ExtOp::DefineComputedProp,
+        34 => ExtOp::SetProto,
+        35 => ExtOp::CopyDataProps,
+        36 => ExtOp::CreateClass,
+        37 => ExtOp::GetSuperProp,
+        38 => ExtOp::SetSuperProp,
+        39 => ExtOp::SuperConstruct,
+        40 => ExtOp::GetPrivate,
+        41 => ExtOp::SetPrivate,
+        42 => ExtOp::HasPrivate,
+        43 => ExtOp::CallSpread,
+        44 => ExtOp::ConstructSpread,
+        45 => ExtOp::CallDirectEval,
+        46 => ExtOp::PushWith,
+        47 => ExtOp::PopWith,
+        48 => ExtOp::Yield,
+        49 => ExtOp::YieldStar,
+        50 => ExtOp::Await,
+        51 => ExtOp::GetNewTarget,
+        52 => ExtOp::GetImportMeta,
+        53 => ExtOp::DynamicImport,
+        54 => ExtOp::CreateArguments,
+        55 => ExtOp::RestParams,
+        56 => ExtOp::Debugger,
+        57 => ExtOp::JmpIfNullish,
+        58 => ExtOp::JmpIfNotNullish,
+        59 => ExtOp::ToPropertyKey,
+        60 => ExtOp::ToObject,
+        61 => ExtOp::TemplateConcat,
+        _ => return None,
+    })
+}
+
+/// Sign-extends a 24-bit jump payload.
+pub(crate) fn sign_extend_24(value: u32) -> i64 {
+    let raw = (value & 0x00FF_FFFF) as i32;
+    i64::from((raw << 8) >> 8)
+}
+
+pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> OpResult {
+    let class = SlabClass::from_u8((bx >> 14) as u8).unwrap_or(SlabClass::Class0);
+    let shape = ShapeId(u32::from(bx & 0x3FFF));
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.shape = shape;
+    let id = vm.rooted_alloc_object(class, header);
+    OpResult::Value(Value::from_object(id))
+}
+
+/// Result of one `run_u32` invocation.
+#[derive(Clone, Copy, Debug)]
+pub enum RunStep {
+    Return(Value),
+    TierUpYield,
+}
+
+/// Bounded tier-up yield state (doubling threshold, capped re-entries).
+#[derive(Clone, Copy, Debug)]
+pub struct TierUpState {
+    pub threshold: u32,
+    pub remaining: u32,
+}
+
+impl Default for TierUpState {
+    fn default() -> Self {
+        Self {
+            threshold: TIER_UP_BACK_EDGES,
+            remaining: MAX_TIER_UP_REENTRIES,
+        }
+    }
+}
+
+impl TierUpState {
+    #[inline]
+    pub(crate) fn note_threshold(&mut self) -> bool {
+        if self.remaining == 0 {
+            return false;
+        }
+        self.remaining -= 1;
+        self.threshold = self.threshold.saturating_mul(2);
+        true
+    }
+}
+
+/// Copy result of a slow helper that may throw and unwind.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OpResult {
+    Value(Value),
+    Caught,
+    Unhandled,
+}
+
+/// Copy result of an extended opcode handler.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ExtOutcome {
+    Continue,
+    Pushed,
+    Caught,
+    Unhandled,
+}
+
+/// Copy result of an in-loop call attempt.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CallOutcome {
+    Pushed,
+    Value(Value),
+    Caught,
+    Unhandled,
+}
+
+/// Copy result of a frame return.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReturnOutcome {
+    Finished(Value),
+    Invoked(Value),
+    Resumed,
+}
+
+/// Native function signature registered in the VM native table.
+pub type NativeFnPtr =
+    fn(&mut Vm, &mut dyn HostHooks<Vm>, Value, &[Value]) -> Result<Value, JsError>;
+
+/// One entry in the VM native function table.
+#[derive(Clone, Copy)]
+pub struct NativeFn {
+    pub name: Atom,
+    pub func: NativeFnPtr,
+}
+
+/// One global environment binding.
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalBinding {
+    pub atom: Atom,
+    pub value: Value,
+    pub defined: bool,
+}
+
+/// Owned VM state for one isolate.
+pub struct Vm {
+    pub heap: Heap,
+    pub atoms: AtomTable,
+    pub chunks: ChunkArena,
+    pub regs: Vec<Value>,
+    pub frames: Vec<CallFrame>,
+    pub cold_frames: Vec<CallFrameCold>,
+    pub handle_stack: Vec<Value>,
+    pub global_object: Option<ObjectId>,
+    pub globals: Vec<GlobalBinding>,
+    pub global_index: FxHashMap<Atom, u32>,
+    pub open_upvals: Vec<OpenUpvalue>,
+    pub open_upvals_top: u32,
+    pub open_by_upval: Vec<u32>,
+    pub natives: Vec<NativeFn>,
+    pub native_objects: Vec<Value>,
+    pub pending_error: Option<JsError>,
+    pub pending_throw: Option<Value>,
+    pub fuel: u64,
+    pub tier_up: TierUpState,
+    pub active_frames: u32,
+    pub tier_up_yields: u32,
+    pub(crate) iterators: Vec<Option<iter::IteratorState>>,
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Vm {
+    /// Creates an empty VM.
+    pub fn new() -> Self {
+        Self {
+            heap: Heap::new(),
+            atoms: AtomTable::new(),
+            chunks: ChunkArena::new(),
+            regs: Vec::new(),
+            frames: Vec::new(),
+            cold_frames: Vec::new(),
+            handle_stack: Vec::new(),
+            global_object: None,
+            globals: Vec::new(),
+            global_index: FxHashMap::default(),
+            open_upvals: Vec::new(),
+            open_upvals_top: 0,
+            open_by_upval: Vec::new(),
+            natives: Vec::new(),
+            native_objects: Vec::new(),
+            pending_error: None,
+            pending_throw: None,
+            fuel: u64::MAX,
+            tier_up: TierUpState::default(),
+            active_frames: 0,
+            tier_up_yields: 0,
+            iterators: Vec::new(),
+        }
+    }
+
+    /// Interns a source identifier into an atom.
+    pub fn intern(&mut self, name: &str) -> Atom {
+        self.atoms.intern(name)
+    }
+
+    /// Registers a compiled chunk and returns its id.
+    pub fn register_chunk(&mut self, body: ChunkBody) -> ChunkId {
+        self.chunks.push(body)
+    }
+
+    /// Registers a native function and returns its callable object value.
+    pub fn register_native(&mut self, name: Atom, func: NativeFnPtr) -> Value {
+        let index = self.natives.len() as u32;
+        self.natives.push(NativeFn { name, func });
+        let mut header = ObjHeader::new(ObjectKind::NativeFn);
+        header.aux = index;
+        header.flags |= crate::heap::FLAG_CALLABLE | crate::heap::FLAG_CTOR;
+        let id = self.rooted_alloc_object(SlabClass::Class0, header);
+        let value = Value::from_object(id);
+        self.native_objects.push(value);
+        value
+    }
+
+    /// Allocates a native V8 host object or callable host function wrapper.
+    pub fn alloc_host_object(&mut self, handle: HostHandle, callable: bool) -> Value {
+        let mut header = ObjHeader::new(ObjectKind::Host);
+        header.payload = u64::from(handle.raw());
+        if callable {
+            header.shape = ShapeId::HOST_FN;
+            header.flags |= crate::heap::FLAG_CALLABLE | crate::heap::FLAG_CTOR;
+        } else {
+            header.shape = ShapeId::HOST_OBJ;
+        }
+        let id = self.rooted_alloc_object(SlabClass::Class0, header);
+        Value::from_object(id)
+    }
+
+    /// Allocates an ordinary object with `class` and template `shape`.
+    pub fn alloc_plain_object(&mut self, class: SlabClass, shape: ShapeId) -> Value {
+        let mut header = ObjHeader::new(ObjectKind::Ordinary);
+        header.shape = shape;
+        let id = self.rooted_alloc_object(class, header);
+        Value::from_object(id)
+    }
+
+    /// Allocates an object cell after snapshotting VM roots for `gc_zeal`.
+    pub(crate) fn rooted_alloc_object(&mut self, class: SlabClass, header: ObjHeader) -> ObjectId {
+        let base = self.enter_roots();
+        let id = self.heap.alloc_object(class, header);
+        self.exit_roots(base);
+        id
+    }
+
+    /// Opens a root frame holding a snapshot of all live VM roots.
+    pub(crate) fn enter_roots(&mut self) -> usize {
+        let base = self.heap.roots.push_frame();
+        self.push_vm_roots();
+        base
+    }
+
+    /// Closes the root frame opened by `enter_roots`.
+    pub(crate) fn exit_roots(&mut self, base: usize) {
+        self.heap.roots.pop_frame(base);
+    }
+
+    /// Roots a temporary value in the current heap root frame.
+    pub(crate) fn root_temp(&mut self, value: Value) {
+        self.heap.roots.push(value);
+    }
+
+    fn push_vm_roots(&mut self) {
+        for index in 0..self.regs.len() {
+            let value = self.regs[index];
+            self.heap.roots.push(value);
+        }
+        for index in 0..self.frames.len() {
+            let closure = self.frames[index].closure;
+            self.heap.roots.push(Value::from_object(closure));
+        }
+        for index in 0..self.handle_stack.len() {
+            let value = self.handle_stack[index];
+            self.heap.roots.push(value);
+        }
+        if let Some(global) = self.global_object {
+            self.heap.roots.push(Value::from_object(global));
+        }
+        for index in 0..self.globals.len() {
+            let value = self.globals[index].value;
+            self.heap.roots.push(value);
+        }
+        for index in 0..self.native_objects.len() {
+            let value = self.native_objects[index];
+            self.heap.roots.push(value);
+        }
+        for index in 0..self.open_upvals.len() {
+            let slot = self.open_upvals[index].slot as usize;
+            if let Some(&value) = self.regs.get(slot) {
+                self.heap.roots.push(value);
+            }
+        }
+        for index in 1..=self.chunks.len() {
+            let Some(nz) = core::num::NonZeroU32::new(index as u32) else {
+                continue;
+            };
+            let chunk = ChunkId::new(nz);
+            let Some(body) = self.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
+                continue;
+            };
+            for const_index in 0..body.consts.len() {
+                let value = body.consts[const_index];
+                self.heap.roots.push(value);
+            }
+        }
+    }
+
+    /// Collects all VM roots for an explicit GC pass.
+    pub fn collect_roots(&self) -> Vec<Value> {
+        let mut roots = Vec::with_capacity(
+            self.regs.len() + self.frames.len() + self.handle_stack.len() + self.globals.len(),
+        );
+        roots.extend_from_slice(&self.regs);
+        roots.extend(
+            self.frames
+                .iter()
+                .map(|frame| Value::from_object(frame.closure)),
+        );
+        roots.extend_from_slice(&self.handle_stack);
+        if let Some(global) = self.global_object {
+            roots.push(Value::from_object(global));
+        }
+        roots.extend(self.globals.iter().map(|binding| binding.value));
+        roots.extend_from_slice(&self.native_objects);
+        for upvalue in &self.open_upvals {
+            if let Some(&value) = self.regs.get(upvalue.slot as usize) {
+                roots.push(value);
+            }
+        }
+        for index in 1..=self.chunks.len() {
+            let Some(nz) = core::num::NonZeroU32::new(index as u32) else {
+                continue;
+            };
+            let chunk = ChunkId::new(nz);
+            if let Some(body) = self.chunks.get(chunk).and_then(|entry| entry.as_resident()) {
+                roots.extend_from_slice(&body.consts);
+            }
+        }
+        roots
+    }
+
+    /// Runs a full mark-sweep collection rooted at VM state.
+    pub fn collect_garbage(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
+        let roots = self.collect_roots();
+        crate::gc::collect(&mut self.heap, &roots, host)
+    }
+
+    /// Creates or updates a global binding.
+    pub fn declare_global(&mut self, atom: Atom, value: Value, defined: bool) {
+        if let Some(&slot) = self.global_index.get(&atom) {
+            let binding = &mut self.globals[slot as usize];
+            binding.value = value;
+            binding.defined = defined;
+            return;
+        }
+        let slot = self.globals.len() as u32;
+        self.globals.push(GlobalBinding {
+            atom,
+            value,
+            defined,
+        });
+        self.global_index.insert(atom, slot);
+    }
+
+    /// Looks up a global binding by atom.
+    pub fn global_binding(&self, atom: Atom) -> Option<GlobalBinding> {
+        let slot = *self.global_index.get(&atom)? as usize;
+        self.globals.get(slot).copied()
+    }
+
+    /// Runs an entry chunk with `this` and `args` until it returns.
+    pub fn execute_chunk(
+        &mut self,
+        chunk: ChunkId,
+        this: Value,
+        args: &[Value],
+        host: &mut dyn HostHooks<Vm>,
+    ) -> Result<Value, JsError> {
+        let base = self.enter_roots();
+        self.root_temp(this);
+        for &arg in args {
+            self.root_temp(arg);
+        }
+        call::push_entry_frame(self, chunk, this, args)?;
+        self.exit_roots(base);
+        self.run_to_completion(host)
+    }
+
+    /// Calls any callable value from Rust, running JS callees to completion.
+    pub fn call_value(
+        &mut self,
+        callee: Value,
+        this: Value,
+        args: &[Value],
+        host: &mut dyn HostHooks<Vm>,
+    ) -> Result<Value, JsError> {
+        let base = self.enter_roots();
+        self.root_temp(callee);
+        self.root_temp(this);
+        for &arg in args {
+            self.root_temp(arg);
+        }
+        let outcome = call::call_value_inner(self, host, callee, this, args);
+        self.exit_roots(base);
+        outcome
+    }
+
+    /// Runs the tier-up trampoline until the current entry completes.
+    pub fn run_to_completion(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        let mut guard = VmRunGuard::new(self);
+        let run = std::panic::catch_unwind(AssertUnwindSafe(|| guard.run_loop(host)));
+        match run {
+            Ok(result) => {
+                guard.armed = false;
+                result
+            }
+            Err(payload) => {
+                drop(guard);
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+
+    /// Returns the top frame or `None` when no frame is active.
+    #[inline]
+    pub(crate) fn top_frame(&self) -> Option<&CallFrame> {
+        self.frames.last()
+    }
+
+    /// Returns the register base of the top frame.
+    #[inline]
+    pub(crate) fn top_reg_base(&self) -> usize {
+        self.top_frame().map_or(0, |frame| frame.reg_base as usize)
+    }
+
+    /// Clears pending exception state.
+    pub(crate) fn clear_pending(&mut self) {
+        self.pending_error = None;
+        self.pending_throw = None;
+    }
+
+    /// Takes the pending engine error, if any.
+    pub fn take_pending_error(&mut self) -> Option<JsError> {
+        self.pending_error.take()
+    }
+}
+
+/// Unwind-safety guard restoring frame and root state on a Rust panic.
+pub struct VmRunGuard<'a> {
+    vm: &'a mut Vm,
+    frames_len: usize,
+    handle_len: usize,
+    armed: bool,
+}
+
+impl<'a> VmRunGuard<'a> {
+    fn new(vm: &'a mut Vm) -> Self {
+        let frames_len = vm.frames.len();
+        let handle_len = vm.handle_stack.len();
+        Self {
+            vm,
+            frames_len,
+            handle_len,
+            armed: true,
+        }
+    }
+
+    fn run_loop(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        loop {
+            match self.vm.run_u32(host) {
+                RunStep::Return(value) => {
+                    if let Some(error) = self.vm.pending_error.take() {
+                        self.vm.pending_throw = None;
+                        return Err(error);
+                    }
+                    if let Some(thrown) = self.vm.pending_throw.take() {
+                        return Err(exception::thrown_to_error(self.vm, thrown));
+                    }
+                    return Ok(value);
+                }
+                RunStep::TierUpYield => continue,
+            }
+        }
+    }
+}
+
+impl Drop for VmRunGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        while self.vm.frames.len() > self.frames_len {
+            call::pop_frame_after_panic(self.vm);
+        }
+        while let Some(frame) = self.vm.frames.last().copied()
+            && (frame.is_entry() || frame.is_invoke())
+        {
+            call::pop_frame_after_panic(self.vm);
+        }
+        if let Some(caller) = self.vm.frames.last().copied() {
+            let top = call::caller_top(self.vm, caller);
+            self.vm.regs.truncate(top);
+        } else {
+            self.vm.regs.clear();
+        }
+        self.vm.handle_stack.truncate(self.handle_len);
+        self.vm.active_frames = self.vm.frames.len() as u32;
+        self.vm.clear_pending();
+    }
+}
+
+pub(crate) fn make_closure_value(vm: &mut Vm, chunk: ChunkId) -> ObjectId {
+    let data = ClosureData {
+        chunk: Some(chunk),
+        env: None,
+        upvalues: Vec::new(),
+    };
+    let mut header = ObjHeader::new(ObjectKind::Closure);
+    header.flags |= crate::heap::FLAG_CALLABLE;
+    vm.alloc_object_with_closure(&header, data)
+}
+
+impl Vm {
+    /// Allocates a closure object and its arena payload while keeping it rooted.
+    pub(crate) fn alloc_object_with_closure(
+        &mut self,
+        header: &ObjHeader,
+        data: ClosureData,
+    ) -> ObjectId {
+        let base = self.enter_roots();
+        let id = self.heap.alloc_object(SlabClass::Class0, *header);
+        self.heap.roots.push(Value::from_object(id));
+        let index = self.heap.alloc_closure(data);
+        let mut patched = self.heap.header(id);
+        patched.payload = u64::from(index);
+        self.heap.set_header(id, &patched);
+        self.exit_roots(base);
+        id
+    }
+}

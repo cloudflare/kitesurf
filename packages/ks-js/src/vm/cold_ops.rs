@@ -1,0 +1,885 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Cold extended opcodes executed behind `Opcode::Ext` (two-word encoding).
+
+use crate::atom::Atom;
+use crate::compiler::bytecode::ExtOp;
+use crate::error::{ErrorKind, JsError};
+use crate::heap::FLAG_IS_PROTO;
+use crate::host::HostHooks;
+use crate::shape::PropertyFlags;
+use crate::value::{ChunkId, Value};
+
+use super::frame::{FRAME_HAS_COLD};
+use super::{
+    decode_extop, exception, iter, ops, property, sign_extend_24, upvalue, ExtOutcome, OpResult, Vm,
+};
+
+#[derive(Clone, Copy)]
+struct ExtArgs {
+    arg0: u16,
+    payload: u32,
+}
+
+impl ExtArgs {
+    fn reg0(self) -> u8 {
+        self.arg0 as u8
+    }
+
+    fn b0(self) -> u8 {
+        self.payload as u8
+    }
+
+    fn b1(self) -> u8 {
+        (self.payload >> 8) as u8
+    }
+
+    fn b2(self) -> u8 {
+        (self.payload >> 16) as u8
+    }
+
+    fn atom16(self) -> u16 {
+        (self.payload & 0xFFFF) as u16
+    }
+
+    fn atom_hi16(self) -> u16 {
+        (self.payload >> 16) as u16
+    }
+}
+
+fn bool_value(value: bool) -> Value {
+    if value { Value::TRUE } else { Value::FALSE }
+}
+
+fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> ExtOutcome {
+    match exception::raise_error(vm, instr_pc, error) {
+        OpResult::Caught => ExtOutcome::Caught,
+        _ => ExtOutcome::Unhandled,
+    }
+}
+
+fn from_op_result(result: OpResult) -> ExtOutcome {
+    match result {
+        OpResult::Value(_) => ExtOutcome::Continue,
+        OpResult::Caught => ExtOutcome::Caught,
+        OpResult::Unhandled => ExtOutcome::Unhandled,
+    }
+}
+
+fn set_dest(vm: &mut Vm, dest: usize, value: Value) {
+    if let Some(slot) = vm.regs.get_mut(dest) {
+        *slot = value;
+    }
+}
+
+fn read_reg(vm: &Vm, base: usize, index: u8) -> Value {
+    vm.regs
+        .get(base + usize::from(index))
+        .copied()
+        .unwrap_or(Value::UNDEFINED)
+}
+
+fn write_reg(vm: &mut Vm, base: usize, index: u8, value: Value) {
+    if let Some(slot) = vm.regs.get_mut(base + usize::from(index)) {
+        *slot = value;
+    }
+}
+
+fn top_chunk(vm: &Vm) -> Option<ChunkId> {
+    vm.frames.last().map(|frame| frame.chunk)
+}
+
+fn chunk_atom(vm: &Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
+    vm.chunks
+        .get(chunk)
+        .and_then(|entry| entry.as_resident())
+        .and_then(|body| body.atoms.get(usize::from(index)).copied())
+        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "atom index out of range"))
+}
+
+fn define_data_prop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    instr_pc: u32,
+) -> ExtOutcome {
+    let chunk = match top_chunk(vm) {
+        Some(chunk) => chunk,
+        None => return ExtOutcome::Unhandled,
+    };
+    let target = read_reg(vm, base, args.b0());
+    let value = read_reg(vm, base, args.b1());
+    let atom = match chunk_atom(vm, chunk, args.atom_hi16()) {
+        Ok(atom) => atom,
+        Err(error) => return error_outcome(vm, instr_pc, error),
+    };
+    let Some(id) = target.as_object() else {
+        return error_outcome(
+            vm,
+            instr_pc,
+            JsError::new(ErrorKind::TypeError, "not an object"),
+        );
+    };
+    match property::define_data_property(vm, host, id, atom, value, PropertyFlags::DEFAULT) {
+        Ok(_) => ExtOutcome::Continue,
+        Err(error) => error_outcome(vm, instr_pc, error),
+    }
+}
+
+fn define_accessor_prop(
+    vm: &mut Vm,
+    base: usize,
+    args: ExtArgs,
+    getter: bool,
+    instr_pc: u32,
+) -> ExtOutcome {
+    let chunk = match top_chunk(vm) {
+        Some(chunk) => chunk,
+        None => return ExtOutcome::Unhandled,
+    };
+    let target = read_reg(vm, base, args.b0());
+    let accessor = read_reg(vm, base, args.b1());
+    let atom = match chunk_atom(vm, chunk, args.atom_hi16()) {
+        Ok(atom) => atom,
+        Err(error) => return error_outcome(vm, instr_pc, error),
+    };
+    let Some(id) = target.as_object() else {
+        return error_outcome(
+            vm,
+            instr_pc,
+            JsError::new(ErrorKind::TypeError, "not an object"),
+        );
+    };
+    let (get, set) = if getter {
+        (accessor, Value::UNDEFINED)
+    } else {
+        (Value::UNDEFINED, accessor)
+    };
+    match property::define_accessor_property(vm, id, atom, get, set) {
+        Ok(_) => ExtOutcome::Continue,
+        Err(error) => error_outcome(vm, instr_pc, error),
+    }
+}
+
+fn define_computed_prop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    instr_pc: u32,
+) -> ExtOutcome {
+    let target = read_reg(vm, base, args.b0());
+    let key = read_reg(vm, base, args.b1());
+    let value = read_reg(vm, base, args.b2());
+    let Some(id) = target.as_object() else {
+        return error_outcome(
+            vm,
+            instr_pc,
+            JsError::new(ErrorKind::TypeError, "not an object"),
+        );
+    };
+    let atom = match ops::value_to_atom(vm, key) {
+        Ok(atom) => atom,
+        Err(error) => return error_outcome(vm, instr_pc, error),
+    };
+    match property::define_data_property(vm, host, id, atom, value, PropertyFlags::DEFAULT) {
+        Ok(_) => ExtOutcome::Continue,
+        Err(error) => error_outcome(vm, instr_pc, error),
+    }
+}
+
+fn copy_data_props(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    instr_pc: u32,
+) -> ExtOutcome {
+    let dest = read_reg(vm, base, args.reg0());
+    let source = read_reg(vm, base, args.b0());
+    let Some(dest_id) = dest.as_object() else {
+        return error_outcome(
+            vm,
+            instr_pc,
+            JsError::new(ErrorKind::TypeError, "not an object"),
+        );
+    };
+    let keys = match property::own_enumerable_keys(vm, host, source) {
+        Ok(keys) => keys,
+        Err(error) => return error_outcome(vm, instr_pc, error),
+    };
+    for key in keys {
+        vm.root_temp(key);
+        let value = match property::get_element(vm, host, source, key) {
+            Ok(value) => value,
+            Err(error) => return error_outcome(vm, instr_pc, error),
+        };
+        let atom = match ops::value_to_atom(vm, key) {
+            Ok(atom) => atom,
+            Err(error) => return error_outcome(vm, instr_pc, error),
+        };
+        if let Err(error) =
+            property::define_data_property(vm, host, dest_id, atom, value, PropertyFlags::DEFAULT)
+        {
+            return error_outcome(vm, instr_pc, error);
+        }
+    }
+    ExtOutcome::Continue
+}
+
+fn call_spread(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    construct: bool,
+    instr_pc: u32,
+) -> ExtOutcome {
+    let callee = read_reg(vm, base, args.reg0());
+    let flattened = match iter::spread_arguments(vm, host, base, args.b0(), args.b1()) {
+        Ok(values) => values,
+        Err(error) => return error_outcome(vm, instr_pc, error),
+    };
+    let result = if construct {
+        super::call::construct_value(vm, host, callee, &flattened)
+    } else {
+        vm.call_value(callee, Value::UNDEFINED, &flattened, host)
+    };
+    match result {
+        Ok(value) => {
+            set_dest(vm, base + usize::from(args.reg0()), value);
+            ExtOutcome::Continue
+        }
+        Err(error) => error_outcome(vm, instr_pc, error),
+    }
+}
+
+/// Executes one extended opcode whose operand word follows `instr_pc`.
+#[cold]
+#[inline(never)]
+pub(crate) fn exec_ext(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    instr_pc: u32,
+    pc: &mut u32,
+) -> ExtOutcome {
+    let Some(chunk) = top_chunk(vm) else {
+        return ExtOutcome::Unhandled;
+    };
+    let Some((header, payload)) = read_ext_words(vm, chunk, instr_pc) else {
+        return error_outcome(
+            vm,
+            instr_pc,
+            JsError::new(ErrorKind::InternalError, "truncated ext instruction"),
+        );
+    };
+    *pc = instr_pc + 2;
+    let op_byte = (header >> 8) as u8;
+    let Some(op) = decode_extop(op_byte) else {
+        return error_outcome(
+            vm,
+            instr_pc,
+            JsError::new(ErrorKind::InternalError, "unknown ext opcode"),
+        );
+    };
+    let args = ExtArgs {
+        arg0: (header >> 16) as u16,
+        payload,
+    };
+    let base_roots = vm.enter_roots();
+    let base = vm.top_reg_base();
+    let outcome = run_ext(vm, host, op, args, payload, instr_pc, pc, base);
+    vm.exit_roots(base_roots);
+    outcome
+}
+
+fn read_ext_words(vm: &Vm, chunk: ChunkId, instr_pc: u32) -> Option<(u32, u32)> {
+    let body = vm.chunks.get(chunk)?.as_resident()?;
+    let header = *body.code.get(instr_pc as usize)?;
+    let payload = *body.code.get(instr_pc as usize + 1)?;
+    Some((header, payload))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ext(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    op: ExtOp,
+    args: ExtArgs,
+    payload: u32,
+    instr_pc: u32,
+    pc: &mut u32,
+    base: usize,
+) -> ExtOutcome {
+    match op {
+        ExtOp::Nop | ExtOp::Debugger => ExtOutcome::Continue,
+        ExtOp::Pow => {
+            let left = read_reg(vm, base, args.b0());
+            let right = read_reg(vm, base, args.b1());
+            let result = ops::pow_slow(vm, left, right, instr_pc);
+            apply_result(vm, result, base, args.reg0())
+        }
+        ExtOp::BitNot => {
+            let value = read_reg(vm, base, args.b0());
+            match ops::to_int32(vm, value) {
+                Ok(int) => {
+                    set_dest(vm, base + usize::from(args.reg0()), Value::from_i32(!int));
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::Pos => {
+            let value = read_reg(vm, base, args.b0());
+            match ops::to_number(vm, value) {
+                Ok(number) => {
+                    set_dest(
+                        vm,
+                        base + usize::from(args.reg0()),
+                        Value::from_number(number),
+                    );
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::TypeOf => {
+            let value = read_reg(vm, base, args.b0());
+            let text = ops::typeof_value(vm, value);
+            set_dest(vm, base + usize::from(args.reg0()), text);
+            ExtOutcome::Continue
+        }
+        ExtOp::TypeOfGlobal => {
+            let chunk = match top_chunk(vm) {
+                Some(chunk) => chunk,
+                None => return ExtOutcome::Unhandled,
+            };
+            let atom = match chunk_atom(vm, chunk, args.atom16()) {
+                Ok(atom) => atom,
+                Err(error) => return error_outcome(vm, instr_pc, error),
+            };
+            let text = match vm.global_binding(atom) {
+                Some(binding) if binding.defined => ops::typeof_value(vm, binding.value),
+                Some(_) => {
+                    return error_outcome(
+                        vm,
+                        instr_pc,
+                        JsError::new(
+                            ErrorKind::ReferenceError,
+                            "Cannot access before initialization",
+                        ),
+                    );
+                }
+                None => {
+                    let id = vm.heap.strings.intern_latin1(b"undefined");
+                    Value::from_string(id)
+                }
+            };
+            set_dest(vm, base + usize::from(args.reg0()), text);
+            ExtOutcome::Continue
+        }
+        ExtOp::Eq | ExtOp::NotEq => {
+            let left = read_reg(vm, base, args.b0());
+            let right = read_reg(vm, base, args.b1());
+            let equal = ops::loose_eq(vm, left, right);
+            let result = if op == ExtOp::Eq { equal } else { !equal };
+            set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
+            ExtOutcome::Continue
+        }
+        ExtOp::StrictNotEq => {
+            let left = read_reg(vm, base, args.b0());
+            let right = read_reg(vm, base, args.b1());
+            let equal = ops::strict_eq_value(vm, left, right);
+            set_dest(vm, base + usize::from(args.reg0()), bool_value(!equal));
+            ExtOutcome::Continue
+        }
+        ExtOp::Gt | ExtOp::Ge => {
+            let left = read_reg(vm, base, args.b0());
+            let right = read_reg(vm, base, args.b1());
+            let result = if op == ExtOp::Gt {
+                ops::gt_slow(vm, left, right, instr_pc)
+            } else {
+                ops::ge_slow(vm, left, right, instr_pc)
+            };
+            apply_result(vm, result, base, args.reg0())
+        }
+        ExtOp::In => {
+            let key = read_reg(vm, base, args.b0());
+            let target = read_reg(vm, base, args.b1());
+            let atom = match ops::value_to_atom(vm, key) {
+                Ok(atom) => atom,
+                Err(error) => return error_outcome(vm, instr_pc, error),
+            };
+            match property::has_property(vm, host, target, atom) {
+                Ok(result) => {
+                    set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::InstanceOf => {
+            let left = read_reg(vm, base, args.b0());
+            let right = read_reg(vm, base, args.b1());
+            match ops::instance_of(vm, host, left, right) {
+                Ok(result) => {
+                    set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::DeleteProp => {
+            let chunk = match top_chunk(vm) {
+                Some(chunk) => chunk,
+                None => return ExtOutcome::Unhandled,
+            };
+            let target = read_reg(vm, base, args.b0());
+            let atom = match chunk_atom(vm, chunk, (payload >> 8) as u16) {
+                Ok(atom) => atom,
+                Err(error) => return error_outcome(vm, instr_pc, error),
+            };
+            match property::delete_property(vm, host, target, atom) {
+                Ok(result) => {
+                    set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::DeleteElem => {
+            let target = read_reg(vm, base, args.b0());
+            let key = read_reg(vm, base, args.b1());
+            match property::delete_index(vm, host, target, key) {
+                Ok(result) => {
+                    set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::SetGlobalIc => {
+            let chunk = match top_chunk(vm) {
+                Some(chunk) => chunk,
+                None => return ExtOutcome::Unhandled,
+            };
+            let value = read_reg(vm, base, args.reg0());
+            let atom = match chunk_atom(vm, chunk, args.atom16()) {
+                Ok(atom) => atom,
+                Err(error) => return error_outcome(vm, instr_pc, error),
+            };
+            vm.declare_global(atom, value, true);
+            ExtOutcome::Continue
+        }
+        ExtOp::DeclareGlobalVar | ExtOp::DeclareGlobalLex => {
+            let chunk = match top_chunk(vm) {
+                Some(chunk) => chunk,
+                None => return ExtOutcome::Unhandled,
+            };
+            let atom = match chunk_atom(vm, chunk, args.atom16()) {
+                Ok(atom) => atom,
+                Err(error) => return error_outcome(vm, instr_pc, error),
+            };
+            let defined = op == ExtOp::DeclareGlobalVar;
+            if vm.global_binding(atom).is_none() {
+                vm.declare_global(atom, Value::UNDEFINED, defined);
+            } else if defined
+                && let Some(binding) = vm.global_binding(atom)
+                && !binding.defined
+            {
+                vm.declare_global(atom, Value::UNDEFINED, true);
+            }
+            ExtOutcome::Continue
+        }
+        ExtOp::NewClosure => {
+            let frame_index = vm.frames.len().saturating_sub(1);
+            match upvalue::create_closure(vm, frame_index, usize::from(args.atom16())) {
+                Ok(object) => {
+                    set_dest(
+                        vm,
+                        base + usize::from(args.reg0()),
+                        Value::from_object(object),
+                    );
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::NewArray | ExtOp::NewArrayWithSpread => {
+            let count = (payload >> 8) as u8;
+            let final_values = if op == ExtOp::NewArrayWithSpread {
+                match iter::spread_arguments(vm, host, base, args.b0(), count) {
+                    Ok(values) => values,
+                    Err(error) => return error_outcome(vm, instr_pc, error),
+                }
+            } else {
+                iter::collect_window_values(vm, base, args.b0(), count)
+            };
+            let value = iter::array_from_values(vm, &final_values);
+            set_dest(vm, base + usize::from(args.reg0()), value);
+            ExtOutcome::Continue
+        }
+        ExtOp::NewRegExp => {
+            let chunk = match top_chunk(vm) {
+                Some(chunk) => chunk,
+                None => return ExtOutcome::Unhandled,
+            };
+            match ops::new_regexp_object(vm, chunk, args.atom16(), args.atom_hi16()) {
+                Ok(id) => {
+                    set_dest(vm, base + usize::from(args.reg0()), Value::from_object(id));
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::Throw => {
+            let value = read_reg(vm, base, args.reg0());
+            let result = exception::throw_from_finally(vm, instr_pc, value);
+            from_op_result(result)
+        }
+        ExtOp::CheckTdz => {
+            let value = read_reg(vm, base, args.reg0());
+            if value.is_empty() {
+                error_outcome(
+                    vm,
+                    instr_pc,
+                    JsError::new(
+                        ErrorKind::ReferenceError,
+                        "Cannot access before initialization",
+                    ),
+                )
+            } else {
+                ExtOutcome::Continue
+            }
+        }
+        ExtOp::CloseUpvals => {
+            let frame = vm.frames.last().copied();
+            let Some(frame) = frame else {
+                return ExtOutcome::Unhandled;
+            };
+            let down_to = frame.reg_base.saturating_add(u32::from(args.reg0()));
+            upvalue::close_upvalues(vm, down_to);
+            ExtOutcome::Continue
+        }
+        ExtOp::GetIter | ExtOp::ForInStart => {
+            let source = read_reg(vm, base, args.b0());
+            let created = if op == ExtOp::GetIter {
+                iter::get_iter(vm, host, source, instr_pc)
+            } else {
+                iter::for_in_start(vm, host, source, instr_pc)
+            };
+            match created {
+                Ok(token) => {
+                    write_reg(vm, base, args.reg0(), token);
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::IterNext | ExtOp::ForInNext => {
+            let site = iter::IterSite {
+                base,
+                val_reg: args.reg0(),
+                iter_reg: (args.arg0 >> 8) as u8,
+                payload,
+                instr_pc,
+            };
+            match iter::iter_next_register(vm, host, site, pc) {
+                Ok(()) => ExtOutcome::Continue,
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::IterClose => {
+            let token = read_reg(vm, base, args.reg0());
+            iter::iter_close(vm, token);
+            write_reg(vm, base, args.reg0(), Value::UNDEFINED);
+            ExtOutcome::Continue
+        }
+        ExtOp::DefineDataProp => define_data_prop(vm, host, base, args, instr_pc),
+        ExtOp::DefineGetter => define_accessor_prop(vm, base, args, true, instr_pc),
+        ExtOp::DefineSetter => define_accessor_prop(vm, base, args, false, instr_pc),
+        ExtOp::DefineComputedProp => define_computed_prop(vm, host, base, args, instr_pc),
+        ExtOp::SetProto => {
+            let target = read_reg(vm, base, args.b0());
+            let proto = read_reg(vm, base, args.b1());
+            let result = set_proto(vm, target, proto, instr_pc);
+            match result {
+                Ok(result) => {
+                    set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::CopyDataProps => copy_data_props(vm, host, base, args, instr_pc),
+        ExtOp::CreateClass => {
+            let heritage = (payload >> 16) as u16;
+            match super::call::create_class(vm, host, base, args.reg0(), args.atom16(), heritage) {
+                Ok(()) => ExtOutcome::Continue,
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::GetSuperProp => {
+            let chunk = match top_chunk(vm) {
+                Some(chunk) => chunk,
+                None => return ExtOutcome::Unhandled,
+            };
+            let recv = read_reg(vm, base, args.b0());
+            let atom = match chunk_atom(vm, chunk, (payload >> 8) as u16) {
+                Ok(atom) => atom,
+                Err(error) => return error_outcome(vm, instr_pc, error),
+            };
+            let Some(target) = super::call::super_proto_target(vm, recv) else {
+                set_dest(vm, base + usize::from(args.reg0()), Value::UNDEFINED);
+                return ExtOutcome::Continue;
+            };
+            match property::get_property(vm, host, Value::from_object(target), atom) {
+                Ok(value) => {
+                    set_dest(vm, base + usize::from(args.reg0()), value);
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::SetSuperProp | ExtOp::SetPrivate => {
+            let chunk = match top_chunk(vm) {
+                Some(chunk) => chunk,
+                None => return ExtOutcome::Unhandled,
+            };
+            let target = read_reg(vm, base, args.b0());
+            let value = read_reg(vm, base, args.b1());
+            let atom = match chunk_atom(vm, chunk, args.atom_hi16()) {
+                Ok(atom) => atom,
+                Err(error) => return error_outcome(vm, instr_pc, error),
+            };
+            let strict = vm
+                .frames
+                .last()
+                .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT));
+            match property::set_property(vm, host, target, atom, value, strict) {
+                Ok(_) => ExtOutcome::Continue,
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::SuperConstruct => {
+            let Some(frame) = vm.frames.last().copied() else {
+                return ExtOutcome::Unhandled;
+            };
+            let values = iter::collect_window_values(vm, base, args.b0(), args.b1());
+            match super::call::super_construct(vm, host, frame.closure, &values) {
+                Ok(value) => {
+                    set_dest(vm, base + usize::from(args.reg0()), value);
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::GetPrivate | ExtOp::HasPrivate => {
+            let chunk = match top_chunk(vm) {
+                Some(chunk) => chunk,
+                None => return ExtOutcome::Unhandled,
+            };
+            let target = read_reg(vm, base, args.b0());
+            let atom = match chunk_atom(vm, chunk, (payload >> 8) as u16) {
+                Ok(atom) => atom,
+                Err(error) => return error_outcome(vm, instr_pc, error),
+            };
+            if op == ExtOp::GetPrivate {
+                match property::get_property(vm, host, target, atom) {
+                    Ok(value) => {
+                        set_dest(vm, base + usize::from(args.reg0()), value);
+                        ExtOutcome::Continue
+                    }
+                    Err(error) => error_outcome(vm, instr_pc, error),
+                }
+            } else {
+                match property::has_property(vm, host, target, atom) {
+                    Ok(result) => {
+                        set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
+                        ExtOutcome::Continue
+                    }
+                    Err(error) => error_outcome(vm, instr_pc, error),
+                }
+            }
+        }
+        ExtOp::CallSpread => call_spread(vm, host, base, args, false, instr_pc),
+        ExtOp::ConstructSpread => call_spread(vm, host, base, args, true, instr_pc),
+        ExtOp::CallDirectEval => {
+            let outcome =
+                super::call::call_ic(vm, host, args.reg0(), args.b1(), instr_pc, instr_pc + 2);
+            match outcome {
+                super::CallOutcome::Pushed => ExtOutcome::Pushed,
+                super::CallOutcome::Value(_) => ExtOutcome::Continue,
+                super::CallOutcome::Caught => ExtOutcome::Caught,
+                super::CallOutcome::Unhandled => ExtOutcome::Unhandled,
+            }
+        }
+        ExtOp::PushWith => {
+            let value = read_reg(vm, base, args.reg0());
+            let cold_idx = super::call::ensure_cold_frame_for_init(vm) as usize;
+            if let Some(cold) = vm.cold_frames.get_mut(cold_idx) {
+                cold.dynamic_env = value.as_object();
+            }
+            ExtOutcome::Continue
+        }
+        ExtOp::PopWith => {
+            if let Some(frame) = vm.frames.last().copied()
+                && frame.has_flag(FRAME_HAS_COLD)
+                && let Some(cold) = vm.cold_frames.get_mut(frame.cold_idx as usize)
+            {
+                cold.dynamic_env = None;
+            }
+            ExtOutcome::Continue
+        }
+        ExtOp::GetNewTarget => {
+            let frame = vm.frames.last().copied();
+            let value = frame
+                .filter(|frame| frame.has_flag(FRAME_HAS_COLD))
+                .and_then(|frame| vm.cold_frames.get(frame.cold_idx as usize))
+                .map_or(Value::UNDEFINED, |cold| cold.new_target);
+            set_dest(vm, base + usize::from(args.reg0()), value);
+            ExtOutcome::Continue
+        }
+        ExtOp::GetImportMeta => error_outcome(
+            vm,
+            instr_pc,
+            JsError::new(ErrorKind::InternalError, "import.meta is not supported yet"),
+        ),
+        ExtOp::DynamicImport => {
+            let spec = read_reg(vm, base, args.b0());
+            let opts = if args.b1() > 1 {
+                read_reg(vm, base, args.b0().saturating_add(1))
+            } else {
+                Value::UNDEFINED
+            };
+            match host.host_import_dynamic(vm, spec, None, opts) {
+                Ok(object) => {
+                    set_dest(
+                        vm,
+                        base + usize::from(args.reg0()),
+                        Value::from_object(object),
+                    );
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::CreateArguments => {
+            let Some(frame) = vm.frames.last().copied() else {
+                return ExtOutcome::Unhandled;
+            };
+            let argc = usize::from(frame.argc);
+            let mut values = Vec::with_capacity(argc);
+            for index in 0..argc {
+                values.push(read_reg(vm, base, (index + 1) as u8));
+            }
+            let value = iter::array_from_values(vm, &values);
+            set_dest(vm, base + usize::from(args.reg0()), value);
+            ExtOutcome::Continue
+        }
+        ExtOp::RestParams => {
+            let Some(frame) = vm.frames.last().copied() else {
+                return ExtOutcome::Unhandled;
+            };
+            let leading = args.payload as usize;
+            let argc = usize::from(frame.argc);
+            let mut values = Vec::new();
+            for index in leading..argc {
+                values.push(read_reg(vm, base, (index + 1) as u8));
+            }
+            let value = iter::array_from_values(vm, &values);
+            set_dest(vm, base + usize::from(args.reg0()), value);
+            ExtOutcome::Continue
+        }
+        ExtOp::JmpIfNullish | ExtOp::JmpIfNotNullish => {
+            let value = read_reg(vm, base, args.reg0());
+            let take = if op == ExtOp::JmpIfNullish {
+                value.is_nullish()
+            } else {
+                !value.is_nullish()
+            };
+            if take {
+                let delta = sign_extend_24(payload);
+                *pc = (i64::from(instr_pc) + 2 + delta) as u32;
+            }
+            ExtOutcome::Continue
+        }
+        ExtOp::ToPropertyKey => {
+            let value = read_reg(vm, base, args.b0());
+            if value.is_string() || value.is_symbol() {
+                set_dest(vm, base + usize::from(args.reg0()), value);
+                ExtOutcome::Continue
+            } else {
+                match ops::to_string_value(vm, value) {
+                    Ok(text) => {
+                        set_dest(vm, base + usize::from(args.reg0()), text);
+                        ExtOutcome::Continue
+                    }
+                    Err(error) => error_outcome(vm, instr_pc, error),
+                }
+            }
+        }
+        ExtOp::ToObject => {
+            let value = read_reg(vm, base, args.b0());
+            if value.is_object() {
+                set_dest(vm, base + usize::from(args.reg0()), value);
+                ExtOutcome::Continue
+            } else {
+                error_outcome(
+                    vm,
+                    instr_pc,
+                    JsError::new(ErrorKind::TypeError, "cannot convert primitive to object"),
+                )
+            }
+        }
+        ExtOp::TemplateConcat => {
+            let values = iter::collect_window_values(vm, base, args.b0(), args.b1());
+            match iter::template_concat_values(vm, values) {
+                Ok(value) => {
+                    set_dest(vm, base + usize::from(args.reg0()), value);
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        _ => error_outcome(
+            vm,
+            instr_pc,
+            JsError::new(
+                ErrorKind::InternalError,
+                "extended opcode is not supported yet",
+            ),
+        ),
+    }
+}
+
+fn apply_result(vm: &mut Vm, result: OpResult, base: usize, dest: u8) -> ExtOutcome {
+    match result {
+        OpResult::Value(value) => {
+            set_dest(vm, base + usize::from(dest), value);
+            ExtOutcome::Continue
+        }
+        OpResult::Caught => ExtOutcome::Caught,
+        OpResult::Unhandled => ExtOutcome::Unhandled,
+    }
+}
+
+fn set_proto(vm: &mut Vm, target: Value, proto: Value, instr_pc: u32) -> Result<bool, JsError> {
+    let Some(id) = target.as_object() else {
+        let _ = instr_pc;
+        return Err(JsError::new(ErrorKind::TypeError, "not an object"));
+    };
+    if !proto.is_object() && !proto.is_null() {
+        return Err(JsError::new(ErrorKind::TypeError, "invalid prototype"));
+    }
+    let mut header = vm.heap.header(id);
+    header.proto = proto.as_object();
+    vm.heap.set_header(id, &header);
+    if header.flags & FLAG_IS_PROTO != 0 {
+        vm.heap.shapes.bump_proto_for_object(id);
+    }
+    Ok(true)
+}

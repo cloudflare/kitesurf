@@ -1,0 +1,197 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Lua-style open and closed upvalues with stack-slot indirection.
+
+use crate::compiler::bytecode::ChunkBody;
+use crate::error::{ErrorKind, JsError};
+use crate::heap::{ClosureData, ObjectKind, ObjHeader, SlabClass, UpvalueCell};
+use crate::value::{ChunkId, ObjectId, UpvalId, Value};
+
+use super::Vm;
+
+const CLOSED_SLOT: u32 = u32::MAX;
+
+/// One open upvalue cell pointing at a live register slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenUpvalue {
+    pub upval: UpvalId,
+    pub slot: u32,
+}
+
+fn slot_for_raw(vm: &Vm, raw: u32) -> Option<u32> {
+    let &slot = vm.open_by_upval.get(raw as usize)?;
+    if slot == CLOSED_SLOT {
+        None
+    } else {
+        Some(slot)
+    }
+}
+
+fn mark_closed(vm: &mut Vm, raw: u32) {
+    if let Some(slot) = vm.open_by_upval.get_mut(raw as usize) {
+        *slot = CLOSED_SLOT;
+    }
+}
+
+fn register_open(vm: &mut Vm, raw: u32, slot: u32) {
+    let index = raw as usize;
+    if vm.open_by_upval.len() <= index {
+        vm.open_by_upval.resize(index + 1, CLOSED_SLOT);
+    }
+    vm.open_by_upval[index] = slot;
+}
+
+/// Captures register `slot`, reusing an existing open cell when present.
+pub(crate) fn capture_upvalue(vm: &mut Vm, slot: u32) -> UpvalId {
+    if let Some(existing) = vm.open_upvals.iter().find(|entry| entry.slot == slot) {
+        return existing.upval;
+    }
+    let value = vm
+        .regs
+        .get(slot as usize)
+        .copied()
+        .unwrap_or(Value::UNDEFINED);
+    let upval = vm.heap.alloc_upvalue(UpvalueCell { value });
+    let raw = upval.raw();
+    register_open(vm, raw, slot);
+    vm.open_upvals.push(OpenUpvalue { upval, slot });
+    if slot >= vm.open_upvals_top {
+        vm.open_upvals_top = slot.saturating_add(1);
+    }
+    upval
+}
+
+/// Reads upvalue `index` of frame `frame_index`.
+pub(crate) fn read_upval(vm: &Vm, frame_index: usize, index: usize) -> Option<Value> {
+    let upval = closure_upvalue(vm, frame_index, index)?;
+    let raw = upval.raw();
+    if let Some(slot) = slot_for_raw(vm, raw) {
+        return Some(
+            vm.regs
+                .get(slot as usize)
+                .copied()
+                .unwrap_or(Value::UNDEFINED),
+        );
+    }
+    vm.heap.upvalues.get_raw(raw).map(|cell| cell.value)
+}
+
+/// Writes `value` into upvalue `index` of frame `frame_index`.
+pub(crate) fn write_upval(vm: &mut Vm, frame_index: usize, index: usize, value: Value) -> bool {
+    let Some(upval) = closure_upvalue(vm, frame_index, index) else {
+        return false;
+    };
+    let raw = upval.raw();
+    if let Some(slot) = slot_for_raw(vm, raw) {
+        if let Some(reg) = vm.regs.get_mut(slot as usize) {
+            *reg = value;
+        }
+        return true;
+    }
+    if let Some(cell) = vm.heap.upvalues.get_raw_mut(raw) {
+        cell.value = value;
+        return true;
+    }
+    false
+}
+
+fn closure_upvalue(vm: &Vm, frame_index: usize, index: usize) -> Option<UpvalId> {
+    let frame = vm.frames.get(frame_index)?;
+    let header = vm.heap.header(frame.closure);
+    let closure = vm.heap.closures.get_raw(header.payload as u32)?;
+    closure.upvalues.get(index).copied()
+}
+
+/// Closes every open upvalue at or above register `down_to`.
+pub(crate) fn close_upvalues(vm: &mut Vm, down_to: u32) {
+    if vm.open_upvals_top <= down_to || vm.open_upvals.is_empty() {
+        return;
+    }
+    let mut top = 0u32;
+    let mut cursor = 0usize;
+    while cursor < vm.open_upvals.len() {
+        let entry = vm.open_upvals[cursor];
+        if entry.slot < down_to {
+            top = top.max(entry.slot.saturating_add(1));
+            cursor += 1;
+            continue;
+        }
+        let value = vm
+            .regs
+            .get(entry.slot as usize)
+            .copied()
+            .unwrap_or(Value::UNDEFINED);
+        if let Some(cell) = vm.heap.upvalues.get_raw_mut(entry.upval.raw()) {
+            cell.value = value;
+        }
+        mark_closed(vm, entry.upval.raw());
+        vm.open_upvals.swap_remove(cursor);
+    }
+    vm.open_upvals_top = top;
+}
+
+/// Creates a closure for child chunk `child_index` of the active chunk.
+pub(crate) fn create_closure(
+    vm: &mut Vm,
+    frame_index: usize,
+    child_index: usize,
+) -> Result<ObjectId, JsError> {
+    let frame = vm
+        .frames
+        .get(frame_index)
+        .copied()
+        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "no active frame for closure"))?;
+    let parent_body = resident_body(vm, frame.chunk)?;
+    let child_chunk = parent_body
+        .child_chunks
+        .get(child_index)
+        .copied()
+        .ok_or_else(|| {
+            JsError::new(ErrorKind::InternalError, "closure child index out of range")
+        })?;
+    let descriptors = resident_body(vm, child_chunk)?.upvalues.clone();
+    let base = vm.enter_roots();
+    let mut header = ObjHeader::new(ObjectKind::Closure);
+    header.flags |= crate::heap::FLAG_CALLABLE;
+    let object = vm.heap.alloc_object(SlabClass::Class0, header);
+    vm.heap.roots.push(Value::from_object(object));
+    let upvalues = resolve_upvalues(vm, frame_index, frame.reg_base, &descriptors);
+    let data = ClosureData {
+        chunk: Some(child_chunk),
+        env: None,
+        upvalues,
+    };
+    let index = vm.heap.alloc_closure(data);
+    let mut patched = vm.heap.header(object);
+    patched.payload = u64::from(index);
+    vm.heap.set_header(object, &patched);
+    vm.exit_roots(base);
+    Ok(object)
+}
+
+fn resolve_upvalues(
+    vm: &mut Vm,
+    frame_index: usize,
+    reg_base: u32,
+    descriptors: &[crate::compiler::bytecode::UpvalueDesc],
+) -> Vec<UpvalId> {
+    let mut upvalues = Vec::with_capacity(descriptors.len());
+    for descriptor in descriptors {
+        if descriptor.is_local {
+            let slot = reg_base.saturating_add(u32::from(descriptor.index));
+            upvalues.push(capture_upvalue(vm, slot));
+        } else if let Some(upval) = closure_upvalue(vm, frame_index, descriptor.index as usize) {
+            upvalues.push(upval);
+        }
+    }
+    upvalues
+}
+
+fn resident_body(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
+    vm.chunks
+        .get(chunk)
+        .and_then(|entry| entry.as_resident())
+        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
+}
