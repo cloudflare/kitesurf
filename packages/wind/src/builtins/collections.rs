@@ -9,14 +9,17 @@ mod weak;
 pub(crate) use weak::for_each_iterable;
 
 use crate::atom::Atom;
-use crate::builtins::collections_ops::{MapOps, SetOps, same_value_zero};
+use crate::builtins::collections_ops::{SetOps, same_value_zero};
+use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::{
-    FALSE, R, TRUE, arg, ctor, err, make_array_owned, method, to_bool, to_num, with_roots,
+    FALSE, R, TRUE, arg, ctor, err, fresh_object, make_array_owned, method, to_bool, to_num,
+    with_roots,
 };
+use crate::compiler::bytecode::ChunkFlags;
 use crate::error::ErrorKind;
-use crate::heap::{MapData, ObjHeader, ObjectKind, SetData, SlabClass};
+use crate::heap::{FLAG_CTOR, MapData, ObjHeader, ObjectKind, SetData, SlabClass};
 use crate::realm::Realm;
-use crate::shape::DictObject;
+use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_element, get_property, set_element};
 use weak::{
@@ -52,23 +55,40 @@ fn map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
     require_new(vm, this, "Map")?;
     let proto = global_proto(vm, host, "Map")?;
     let base = vm.enter_roots();
-    let mut ops = MapOps::new();
-    let outcome = for_each_iterable(vm, host, arg(args, 0), |vm, host, entry| {
-        if entry.as_object().is_none() {
-            return Err(err(
-                ErrorKind::TypeError,
-                "Iterator value is not an entry object",
-            ));
+    let map = alloc_map_instance(vm, proto, Vec::new());
+    vm.root_temp(map);
+    let outcome = (|| -> R<()> {
+        let iterable = arg(args, 0);
+        if iterable.is_undefined() || iterable.is_null() {
+            return Ok(());
         }
-        let key = get_element(vm, host, entry, Value::from_i32(0))?;
-        let value = get_element(vm, host, entry, Value::from_i32(1))?;
-        vm.root_temp(key);
-        vm.root_temp(value);
-        ops.set(canonical_key(key), value, &vm.heap);
-        Ok(())
-    });
+        let adder_atom = vm.atoms.intern("set");
+        let adder = get_property(vm, host, map, adder_atom)?;
+        if !is_callable_value(vm, adder) {
+            return Err(err(ErrorKind::TypeError, "Map set method is not callable"));
+        }
+        for_each_iterable(vm, host, iterable, |vm, host, entry| {
+            if entry.as_object().is_none() {
+                return Err(err(
+                    ErrorKind::TypeError,
+                    "Iterator value is not an entry object",
+                ));
+            }
+            let inner = vm.enter_roots();
+            let step = (|| -> R<()> {
+                let key = get_element(vm, host, entry, Value::from_i32(0))?;
+                vm.root_temp(key);
+                let value = get_element(vm, host, entry, Value::from_i32(1))?;
+                vm.root_temp(value);
+                vm.call_value(adder, map, &[key, value], host)?;
+                Ok(())
+            })();
+            vm.exit_roots(inner);
+            step
+        })
+    })();
     let result = match outcome {
-        Ok(()) => Ok(alloc_map_instance(vm, proto, ops.iter().collect())),
+        Ok(()) => Ok(map),
         Err(error) => Err(error),
     };
     vm.exit_roots(base);
@@ -79,40 +99,41 @@ fn set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
     require_new(vm, this, "Set")?;
     let proto = global_proto(vm, host, "Set")?;
     let base = vm.enter_roots();
-    let mut ops = SetOps::new();
-    let outcome = for_each_iterable(vm, host, arg(args, 0), |vm, _, value| {
-        let key = canonical_key(value);
-        vm.root_temp(key);
-        ops.add(key, &vm.heap);
-        Ok(())
-    });
+    let set = alloc_set_instance(vm, proto, Vec::new());
+    vm.root_temp(set);
+    let outcome = (|| -> R<()> {
+        let iterable = arg(args, 0);
+        if iterable.is_undefined() || iterable.is_null() {
+            return Ok(());
+        }
+        let adder_atom = vm.atoms.intern("add");
+        let adder = get_property(vm, host, set, adder_atom)?;
+        if !is_callable_value(vm, adder) {
+            return Err(err(ErrorKind::TypeError, "Set add method is not callable"));
+        }
+        for_each_iterable(vm, host, iterable, |vm, host, value| {
+            vm.call_value(adder, set, &[value], host)?;
+            Ok(())
+        })
+    })();
     let result = match outcome {
-        Ok(()) => Ok(alloc_set_instance(vm, proto, ops.iter().collect())),
+        Ok(()) => Ok(set),
         Err(error) => Err(error),
     };
     vm.exit_roots(base);
     result
 }
 
-fn collection_size_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let Some(id) = this.as_object() else {
-        return Err(err(
-            ErrorKind::TypeError,
-            "size called on incompatible receiver",
-        ));
-    };
-    let payload = vm.heap.header(id).payload as u32;
-    let size = match vm.heap.kind_of(id) {
-        ObjectKind::Map => map_live_count(vm, payload),
-        ObjectKind::Set => set_live_count(vm, payload),
-        _ => {
-            return Err(err(
-                ErrorKind::TypeError,
-                "size called on incompatible receiver",
-            ));
-        }
-    };
-    Ok(Value::from_i32(size as i32))
+#[rustfmt::skip]
+fn map_size_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let p = this_payload(vm, this, ObjectKind::Map, "size called on incompatible receiver")?;
+    Ok(Value::from_i32(map_live_count(vm, p) as i32))
+}
+
+#[rustfmt::skip]
+fn set_size_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let p = this_payload(vm, this, ObjectKind::Set, "size called on incompatible receiver")?;
+    Ok(Value::from_i32(set_live_count(vm, p) as i32))
 }
 
 #[rustfmt::skip]
@@ -246,58 +267,35 @@ fn set_clear(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value
     Ok(Value::UNDEFINED)
 }
 
-fn collection_for_each(
-    vm: &mut Vm,
-    host: Host<'_>,
-    this: Value,
-    args: &[Value],
-    is_map: bool,
-    message: &'static str,
-) -> R<Value> {
-    let kind = if is_map {
-        ObjectKind::Map
-    } else {
-        ObjectKind::Set
-    };
+#[rustfmt::skip]
+fn callback_this(vm: &Vm, callback: Value, this_arg: Value) -> Value {
+    if !this_arg.is_undefined() && !this_arg.is_null() { return this_arg; }
+    let Some(id) = callback.as_object() else { return this_arg; };
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Closure { return this_arg; }
+    let Some(chunk) = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk) else { return this_arg; };
+    let Some(body) = vm.chunks.get(chunk).and_then(|c| c.as_resident()) else { return this_arg; };
+    if body.flags.has(ChunkFlags::ARROW) || body.flags.has(ChunkFlags::STRICT) { return this_arg; }
+    vm.global_object.map_or(this_arg, Value::from_object)
+}
+
+#[rustfmt::skip]
+fn collection_for_each(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], is_map: bool, message: &'static str) -> R<Value> {
+    let kind = if is_map { ObjectKind::Map } else { ObjectKind::Set };
     let payload = this_payload(vm, this, kind, message)?;
     let callback = arg(args, 0);
-    if !is_callable_value(vm, callback) {
-        return Err(err(
-            ErrorKind::TypeError,
-            "forEach callback is not callable",
-        ));
-    }
-    let this_arg = arg(args, 1);
+    if !is_callable_value(vm, callback) { return Err(err(ErrorKind::TypeError, "forEach callback is not callable")); }
+    let this_arg = callback_this(vm, callback, arg(args, 1));
     let mut index = 0usize;
     loop {
         if is_map {
-            let entry = vm
-                .heap
-                .maps
-                .get_raw(payload)
-                .and_then(|d| d.entries.get(index))
-                .copied();
-            let Some((key, value)) = entry else {
-                return Ok(Value::UNDEFINED);
-            };
+            let Some((key, value)) = vm.heap.maps.get_raw(payload).and_then(|d| d.entries.get(index)).copied() else { return Ok(Value::UNDEFINED); };
             index += 1;
-            if !key.is_empty() {
-                vm.call_value(callback, this_arg, &[value, key, this], host)?;
-            }
+            if !key.is_empty() { vm.call_value(callback, this_arg, &[value, key, this], host)?; }
         } else {
-            let entry = vm
-                .heap
-                .sets
-                .get_raw(payload)
-                .and_then(|d| d.entries.get(index))
-                .copied();
-            let Some(value) = entry else {
-                return Ok(Value::UNDEFINED);
-            };
+            let Some(value) = vm.heap.sets.get_raw(payload).and_then(|d| d.entries.get(index)).copied() else { return Ok(Value::UNDEFINED); };
             index += 1;
-            if !value.is_empty() {
-                vm.call_value(callback, this_arg, &[value, value, this], host)?;
-            }
+            if !value.is_empty() { vm.call_value(callback, this_arg, &[value, value, this], host)?; }
         }
     }
 }
@@ -310,42 +308,24 @@ fn set_for_each(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<V
     collection_for_each(vm, host, this, args, false, "Set method on non-Set")
 }
 
-fn create_iterator(
-    vm: &mut Vm,
-    host: Host<'_>,
-    target: Value,
-    ctor_name: &str,
-    kind: u32,
-) -> R<Value> {
+#[rustfmt::skip]
+fn create_iterator(vm: &mut Vm, host: Host<'_>, target: Value, ctor_name: &str, kind: u32) -> R<Value> {
     let proto = global_proto(vm, host, ctor_name)?;
     let hidden_atom = vm.atoms.intern(HIDDEN_ITER_PROTO);
     let iter_proto = get_property(vm, host, Value::from_object(proto), hidden_atom)?;
-    let Some(iter_proto) = iter_proto.as_object() else {
-        return Err(err(ErrorKind::TypeError, "iterator prototype missing"));
-    };
+    let Some(iter_proto) = iter_proto.as_object() else { return Err(err(ErrorKind::TypeError, "iterator prototype missing")); };
     let mut dict = DictObject::new();
     let target_atom = vm.atoms.intern(HIDDEN_TARGET);
     let index_atom = vm.atoms.intern(HIDDEN_INDEX);
-    dict.insert(
-        target_atom,
-        crate::shape::PropertyFlags::NONE,
-        target,
-        Value::UNDEFINED,
-    );
-    dict.insert(
-        index_atom,
-        crate::shape::PropertyFlags::NONE,
-        Value::from_i32(0),
-        Value::UNDEFINED,
-    );
+    dict.insert(target_atom, PropertyFlags::NONE, target, Value::UNDEFINED);
+    dict.insert(index_atom, PropertyFlags::NONE, Value::from_i32(0), Value::UNDEFINED);
     let raw = vm.heap.dicts.alloc_raw(dict);
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = ShapeId::DICT;
     header.aux = raw;
     header.proto = Some(iter_proto);
     header.aux_u32 = kind;
-    let id = vm.rooted_alloc_object(SlabClass::Class3, header);
-    Ok(Value::from_object(id))
+    Ok(Value::from_object(vm.rooted_alloc_object(SlabClass::Class3, header)))
 }
 
 fn map_keys(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
@@ -412,77 +392,44 @@ fn collection_iter_next(
     } else {
         next_set_iteration(vm, payload, index, kind)?
     };
-    update_dict_value(vm, id, index_atom, Value::from_i32(new_index as i32));
+    let stored_index = if item.is_some() {
+        new_index as i32
+    } else {
+        i32::MAX
+    };
+    update_dict_value(vm, id, index_atom, Value::from_i32(stored_index));
     match item {
         Some(value) => iter_result(vm, host, value, false),
         None => iter_result(vm, host, Value::UNDEFINED, true),
     }
 }
 
-fn next_map_iteration(
-    vm: &mut Vm,
-    payload: u32,
-    mut index: usize,
-    kind: u32,
-) -> R<(usize, Option<Value>)> {
+#[rustfmt::skip]
+fn next_map_iteration(vm: &mut Vm, payload: u32, mut index: usize, kind: u32) -> R<(usize, Option<Value>)> {
     loop {
-        let entry = vm
-            .heap
-            .maps
-            .get_raw(payload)
-            .and_then(|d| d.entries.get(index))
-            .copied();
+        let entry = vm.heap.maps.get_raw(payload).and_then(|d| d.entries.get(index)).copied();
         let Some((key, value)) = entry else {
-            let len = vm
-                .heap
-                .maps
-                .get_raw(payload)
-                .map_or(index, |d| d.entries.len());
+            let len = vm.heap.maps.get_raw(payload).map_or(index, |d| d.entries.len());
             return Ok((len, None));
         };
         index += 1;
-        if key.is_empty() {
-            continue;
-        }
-        let item = match kind {
-            MAP_KEYS => key,
-            MAP_VALUES => value,
-            _ => make_array_owned(vm, vec![key, value])?,
-        };
+        if key.is_empty() { continue; }
+        let item = match kind { MAP_KEYS => key, MAP_VALUES => value, _ => make_array_owned(vm, vec![key, value])? };
         return Ok((index, Some(item)));
     }
 }
 
-fn next_set_iteration(
-    vm: &mut Vm,
-    payload: u32,
-    mut index: usize,
-    kind: u32,
-) -> R<(usize, Option<Value>)> {
+#[rustfmt::skip]
+fn next_set_iteration(vm: &mut Vm, payload: u32, mut index: usize, kind: u32) -> R<(usize, Option<Value>)> {
     loop {
-        let value = vm
-            .heap
-            .sets
-            .get_raw(payload)
-            .and_then(|d| d.entries.get(index))
-            .copied();
+        let value = vm.heap.sets.get_raw(payload).and_then(|d| d.entries.get(index)).copied();
         let Some(value) = value else {
-            let len = vm
-                .heap
-                .sets
-                .get_raw(payload)
-                .map_or(index, |d| d.entries.len());
+            let len = vm.heap.sets.get_raw(payload).map_or(index, |d| d.entries.len());
             return Ok((len, None));
         };
         index += 1;
-        if value.is_empty() {
-            continue;
-        }
-        let item = if kind == SET_VALUES {
-            value
-        } else {
-            make_array_owned(vm, vec![value, value])?
-        };
+        if value.is_empty() { continue; }
+        let item = if kind == SET_VALUES { value } else { make_array_owned(vm, vec![value, value])? };
         return Ok((index, Some(item)));
     }
 }
@@ -586,203 +533,209 @@ struct SetRecord {
     keys: Value,
 }
 
+#[rustfmt::skip]
 fn set_record(vm: &mut Vm, host: Host<'_>, value: Value) -> R<SetRecord> {
-    if value.as_object().is_none() {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Set operation argument is not an object",
-        ));
-    }
+    if value.as_object().is_none() { return Err(err(ErrorKind::TypeError, "Set operation argument is not an object")); }
     let size_atom = vm.atoms.intern("size");
     let raw_size = get_property(vm, host, value, size_atom)?;
     let num_size = to_num(vm, raw_size)?;
-    if num_size.is_nan() {
-        return Err(err(ErrorKind::TypeError, "Set-like object size is NaN"));
-    }
+    if num_size.is_nan() { return Err(err(ErrorKind::TypeError, "Set-like object size is NaN")); }
     let int_size = num_size.trunc();
-    if int_size < 0.0 {
-        return Err(err(
-            ErrorKind::RangeError,
-            "Set-like object size is negative",
-        ));
-    }
+    if int_size < 0.0 { return Err(err(ErrorKind::RangeError, "Set-like object size is negative")); }
     let has_atom = vm.atoms.intern("has");
     let has = get_property(vm, host, value, has_atom)?;
-    if !is_callable_value(vm, has) {
-        return Err(err(ErrorKind::TypeError, "Set-like has is not callable"));
-    }
+    if !is_callable_value(vm, has) { return Err(err(ErrorKind::TypeError, "Set-like has is not callable")); }
     let keys_atom = vm.atoms.intern("keys");
     let keys = get_property(vm, host, value, keys_atom)?;
-    if !is_callable_value(vm, keys) {
-        return Err(err(ErrorKind::TypeError, "Set-like keys is not callable"));
-    }
-    Ok(SetRecord {
-        object: value,
-        size: int_size,
-        has,
-        keys,
-    })
+    if !is_callable_value(vm, keys) { return Err(err(ErrorKind::TypeError, "Set-like keys is not callable")); }
+    Ok(SetRecord { object: value, size: int_size, has, keys })
 }
 
+#[rustfmt::skip]
 fn record_has(vm: &mut Vm, host: Host<'_>, record: &SetRecord, value: Value) -> R<bool> {
     let result = vm.call_value(record.has, record.object, &[value], host)?;
     Ok(to_bool(vm, result))
 }
 
-fn for_each_record_key(
-    vm: &mut Vm,
-    host: Host<'_>,
-    record: &SetRecord,
-    mut f: impl FnMut(&mut Vm, Host<'_>, Value) -> R<()>,
-) -> R<()> {
-    let iterator = vm.call_value(record.keys, record.object, &[], host)?;
-    weak::for_each_iterator(vm, host, iterator, &mut f)
-}
-
+#[rustfmt::skip]
 fn finish_set_ops(vm: &mut Vm, host: Host<'_>, ops: &SetOps) -> R<Value> {
     let proto = global_proto(vm, host, "Set")?;
     let entries: Vec<Value> = ops.iter().collect();
     let base = vm.enter_roots();
-    for &value in &entries {
-        vm.root_temp(value);
-    }
+    for &value in &entries { vm.root_temp(value); }
     let result = alloc_set_instance(vm, proto, entries);
     vm.root_temp(result);
     vm.exit_roots(base);
     Ok(result)
 }
 
+#[rustfmt::skip]
 fn set_this_payload(vm: &Vm, this: Value) -> R<u32> {
     this_payload(vm, this, ObjectKind::Set, "Set method on non-Set")
 }
 
+#[rustfmt::skip]
 fn root_values(vm: &mut Vm, payload: u32) -> Vec<Value> {
     let values = set_live_values(vm, payload);
-    for &value in &values {
-        vm.root_temp(value);
-    }
+    for &value in &values { vm.root_temp(value); }
     values
 }
 
+#[rustfmt::skip]
+fn for_each_live_set(vm: &mut Vm, payload: u32, mut f: impl FnMut(&mut Vm, Value) -> R<bool>) -> R<bool> {
+    let mut index = 0usize;
+    loop {
+        let Some(value) = vm.heap.sets.get_raw(payload).and_then(|d| d.entries.get(index)).copied() else { return Ok(true); };
+        index += 1;
+        if value.is_empty() { continue; }
+        if !f(vm, value)? { return Ok(false); }
+    }
+}
+
+#[rustfmt::skip]
+fn scan_record_keys(vm: &mut Vm, host: Host<'_>, record: &SetRecord, mut f: impl FnMut(&mut Vm, Host<'_>, Value) -> R<bool>) -> R<()> {
+    let iterator = vm.call_value(record.keys, record.object, &[], host)?;
+    if iterator.as_object().is_none() { return Err(err(ErrorKind::TypeError, "Set-like keys did not return an object")); }
+    with_roots(vm, |vm| {
+        vm.root_temp(iterator);
+        let next = weak::iterator_next(vm, host, iterator)?;
+        loop {
+            let Some(value) = weak::iterator_step_value(vm, host, iterator, next)? else { return Ok(()); };
+            let base = vm.enter_roots();
+            vm.root_temp(value);
+            let stop = f(vm, host, value);
+            vm.exit_roots(base);
+            if !stop? { weak::close_iterator(vm, host, iterator)?; return Ok(()); }
+        }
+    })
+}
+
+#[rustfmt::skip]
 fn set_union(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this)?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let mut ops = SetOps::new();
-        for value in set_live_values(vm, payload) {
-            vm.root_temp(value);
-            ops.add(value, &vm.heap);
-        }
-        for_each_record_key(vm, host, &record, |vm, _, value| {
+        for &value in &root_values(vm, payload) { ops.add(value, &vm.heap); }
+        scan_record_keys(vm, host, &record, |vm, _, value| {
             let key = canonical_key(value);
             vm.root_temp(key);
             ops.add(key, &vm.heap);
-            Ok(())
+            Ok(true)
         })?;
         finish_set_ops(vm, host, &ops)
     })
 }
 
-fn set_filter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], keep: bool) -> R<Value> {
+#[rustfmt::skip]
+fn set_intersection(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this)?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let mut ops = SetOps::new();
-        for value in root_values(vm, payload) {
-            if record_has(vm, host, &record, value)? == keep {
-                ops.add(value, &vm.heap);
+        if (set_live_count(vm, payload) as f64) <= record.size {
+            for &value in &root_values(vm, payload) {
+                if record_has(vm, host, &record, value)? { ops.add(value, &vm.heap); }
             }
+        } else {
+            scan_record_keys(vm, host, &record, |vm, _, value| {
+                let key = canonical_key(value);
+                vm.root_temp(key);
+                if set_find_index(vm, payload, key).is_some() { ops.add(key, &vm.heap); }
+                Ok(true)
+            })?;
         }
         finish_set_ops(vm, host, &ops)
     })
 }
 
-fn set_intersection(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    set_filter(vm, host, this, args, true)
-}
-
+#[rustfmt::skip]
 fn set_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    set_filter(vm, host, this, args, false)
+    let payload = set_this_payload(vm, this)?;
+    let record = set_record(vm, host, arg(args, 0))?;
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        let mut ops = SetOps::new();
+        if (set_live_count(vm, payload) as f64) <= record.size {
+            for &value in &root_values(vm, payload) {
+                if !record_has(vm, host, &record, value)? { ops.add(value, &vm.heap); }
+            }
+        } else {
+            for &value in &root_values(vm, payload) { ops.add(value, &vm.heap); }
+            scan_record_keys(vm, host, &record, |vm, _, value| {
+                let key = canonical_key(value);
+                ops.delete(key, &vm.heap);
+                Ok(true)
+            })?;
+        }
+        finish_set_ops(vm, host, &ops)
+    })
 }
 
+#[rustfmt::skip]
 fn set_symmetric_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this)?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let values = root_values(vm, payload);
-        let mut own = SetOps::new();
-        for &value in &values {
-            own.add(value, &vm.heap);
-        }
-        let mut result = SetOps::new();
-        for &value in &values {
-            if !record_has(vm, host, &record, value)? {
-                result.add(value, &vm.heap);
-            }
-        }
-        for_each_record_key(vm, host, &record, |vm, _, value| {
+        let mut ops = SetOps::new();
+        for &value in &root_values(vm, payload) { ops.add(value, &vm.heap); }
+        scan_record_keys(vm, host, &record, |vm, _, value| {
             let key = canonical_key(value);
             vm.root_temp(key);
-            if !own.has(key, &vm.heap) {
-                result.add(key, &vm.heap);
-            }
-            Ok(())
+            if set_find_index(vm, payload, key).is_some() { ops.delete(key, &vm.heap); } else { ops.add(key, &vm.heap); }
+            Ok(true)
         })?;
-        finish_set_ops(vm, host, &result)
+        finish_set_ops(vm, host, &ops)
     })
 }
 
+#[rustfmt::skip]
 fn set_is_subset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this)?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let values = root_values(vm, payload);
-        if values.len() as f64 > record.size {
-            return Ok(FALSE);
-        }
-        for &value in &values {
-            if !record_has(vm, host, &record, value)? {
-                return Ok(FALSE);
-            }
-        }
-        Ok(TRUE)
+        if (set_live_count(vm, payload) as f64) > record.size { return Ok(FALSE); }
+        let subset = for_each_live_set(vm, payload, |vm, value| record_has(vm, host, &record, value))?;
+        Ok(bool_value(subset))
     })
 }
 
+#[rustfmt::skip]
 fn set_is_superset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this)?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        if (set_live_values(vm, payload).len() as f64) < record.size {
-            return Ok(FALSE);
-        }
+        if (set_live_count(vm, payload) as f64) < record.size { return Ok(FALSE); }
         let mut result = TRUE;
-        for_each_record_key(vm, host, &record, |vm, _, value| {
-            if set_find_index(vm, payload, canonical_key(value)).is_none() {
-                result = FALSE;
-            }
-            Ok(())
+        scan_record_keys(vm, host, &record, |vm, _, value| {
+            if set_find_index(vm, payload, canonical_key(value)).is_none() { result = FALSE; return Ok(false); }
+            Ok(true)
         })?;
         Ok(result)
     })
 }
 
+#[rustfmt::skip]
 fn set_is_disjoint_from(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this)?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        for value in root_values(vm, payload) {
-            if record_has(vm, host, &record, value)? {
-                return Ok(FALSE);
-            }
+        if (set_live_count(vm, payload) as f64) <= record.size {
+            let disjoint = for_each_live_set(vm, payload, |vm, value| Ok(!record_has(vm, host, &record, value)?))?;
+            return Ok(bool_value(disjoint));
         }
-        Ok(TRUE)
+        let mut disjoint = TRUE;
+        scan_record_keys(vm, host, &record, |vm, _, value| {
+            if set_find_index(vm, payload, canonical_key(value)).is_some() { disjoint = FALSE; return Ok(false); }
+            Ok(true)
+        })?;
+        Ok(disjoint)
     })
 }
 
@@ -810,7 +763,15 @@ fn install_proto(
         set_dict_entry(vm, proto, symbol_atom, METHOD_FLAGS, native);
     }
     let atom = vm.atoms.intern(accessor.0);
-    let getter = vm.register_native(atom, accessor.1);
+    let get_name = format!("get {}", accessor.0);
+    let get_atom = vm.atoms.intern(&get_name);
+    let getter = vm.register_native(get_atom, accessor.1);
+    crate::builtins::object::set_function_meta(vm, getter, &get_name, 0);
+    if let Some(id) = getter.as_object() {
+        let mut header = vm.heap.header(id);
+        header.flags &= !FLAG_CTOR;
+        vm.heap.set_header(id, &header);
+    }
     set_dict_entry(vm, proto, atom, ACCESSOR_FLAGS, getter);
     let hidden = vm.atoms.intern(HIDDEN_ITER_PROTO);
     set_dict_entry(
@@ -822,6 +783,31 @@ fn install_proto(
     );
     let ctor_atom = vm.atoms.intern("constructor");
     set_dict_entry(vm, proto, ctor_atom, METHOD_FLAGS, ctor_value);
+}
+
+#[rustfmt::skip]
+fn species_get(_vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> { Ok(this) }
+
+#[rustfmt::skip]
+fn install_species(vm: &mut Vm, host: Host<'_>, ctor: Value, proto: ObjectId) {
+    let Some(id) = ctor.as_object() else { return; };
+    let name_atom = vm.atoms.intern("get [Symbol.species]");
+    let getter = vm.register_native(name_atom, species_get);
+    crate::builtins::object::set_function_meta(vm, getter, "get [Symbol.species]", 0);
+    if let Some(gid) = getter.as_object() { let mut header = vm.heap.header(gid); header.flags &= !FLAG_CTOR; vm.heap.set_header(gid, &header); }
+    let desc_id = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class0, ShapeId::EMPTY, vm.intrinsics.object_proto);
+    let get_atom = vm.atoms.intern("get");
+    let _ = crate::builtins::object::define_data(vm, desc_id, get_atom, getter, PropertyFlags::DEFAULT);
+    let conf_atom = vm.atoms.intern("configurable");
+    let _ = crate::builtins::object::define_data(vm, desc_id, conf_atom, TRUE, PropertyFlags::DEFAULT);
+    if let Some(obj) = crate::builtins::object::get_global(vm, "Object") {
+        let dp_atom = vm.atoms.intern("defineProperty");
+        if let Ok(dp) = get_property(vm, host, obj, dp_atom) {
+            let _ = vm.call_value(dp, obj, &[ctor, Value::from_symbol(SYMBOL_SPECIES), Value::from_object(desc_id)], host);
+        }
+    }
+    let proto_atom = vm.atoms.intern("prototype");
+    let _ = crate::builtins::object::define_data(vm, id, proto_atom, Value::from_object(proto), PropertyFlags::NONE);
 }
 
 fn install_iter_proto(
@@ -882,9 +868,10 @@ fn install_all(vm: &mut Vm) {
             ("values", map_values),
         ],
         Some((&["entries"], map_entries, symbol)),
-        ("size", collection_size_getter),
+        ("size", map_size_getter),
         map_iter_proto,
     );
+    install_species(vm, &mut host, map_ctor_value, map_proto);
     install_proto(
         vm,
         set_proto,
@@ -905,9 +892,10 @@ fn install_all(vm: &mut Vm) {
             ("isDisjointFrom", set_is_disjoint_from),
         ],
         Some((&["values", "keys"], set_values, symbol)),
-        ("size", collection_size_getter),
+        ("size", set_size_getter),
         set_iter_proto,
     );
+    install_species(vm, &mut host, set_ctor_value, set_proto);
     install_iter_proto(vm, map_iter_proto, map_iter_next, sym);
     install_iter_proto(vm, set_iter_proto, set_iter_next, sym);
     add_named_method(vm, map_proto, "getOrInsert", map_get_or_insert, 2);
@@ -949,6 +937,7 @@ mod tests {
     #[rustfmt::skip]
     fn iterators_observe_later_mutations() {
         assert_eq!(eval_i32("(() => { const m = new Map([['a', 1], ['b', 2], ['c', 3]]); const it = m.entries(); it.next(); m.delete('a'); m.set('d', 4); const out = []; let s = it.next(); while (!s.done) { out.push(s.value[0]); s = it.next(); } const set = new Set([1, 2, 3]); const si = set.values(); si.next(); set.delete(2); set.add(4); const sout = []; let t = si.next(); while (!t.done) { sout.push(t.value); t = si.next(); } return out.join(',') === 'b,c,d' && sout.join(',') === '3,4' ? 1 : 0; })()"), 1);
+        assert_eq!(eval_i32("(() => { const s = new Set([1]); const it = s.values(); it.next(); const done = it.next(); s.add(2); const again = it.next(); return done.done && again.done && again.value === undefined ? 1 : 0; })()"), 1);
     }
 
     #[test]
@@ -958,6 +947,8 @@ mod tests {
         assert_eq!(eval_i32("(() => { const a = new Set([1, 2, 3]); const b = new Set([2, 3, 4]); return a.union(b).size === 4 && a.intersection(b).size === 2 && a.difference(b).size === 1 && a.symmetricDifference(b).size === 2 && a.isSubsetOf(new Set([1, 2, 3, 4])) && a.isSupersetOf(new Set([1, 2])) && a.isDisjointFrom(new Set([5])) ? 1 : 0; })()"), 1);
         assert_eq!(eval_i32("(() => { const g = Map.groupBy([1, 2, 3, 4], function (v) { return v % 2 === 0 ? 'even' : 'odd'; }); const e = g.get('even'); return g.size === 2 && e.length === 2 && e[0] === 2 ? 1 : 0; })()"), 1);
         assert_eq!(eval("new Map([1])").expect_err("non-entry").kind, ErrorKind::TypeError);
+        assert_eq!(eval_i32("(() => { const s = new Set([1]); const it = { size: 1, has() { throw new Error('x'); }, keys() { return [1, 2].values(); } }; return [...s.symmetricDifference(it)].join(',') === '2' ? 1 : 0; })()"), 1);
+        assert_eq!(eval_i32("(() => { let n = 0; const it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { n++; return {}; } }; } }; const add = Set.prototype.add; Set.prototype.add = function () { throw 7; }; let threw = false; try { new Set(it); } catch (e) { threw = e === 7; } Set.prototype.add = add; return threw && n === 1 ? 1 : 0; })()"), 1);
     }
 
     #[test]

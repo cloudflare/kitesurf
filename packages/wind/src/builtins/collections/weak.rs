@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::builtins::collections_ops::same_value_zero;
 use crate::builtins::{FALSE, R, TRUE, arg, ctor, err, fresh_object, make_array_owned, to_bool};
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, JsError};
 use crate::heap::{
     FinalizationRegistration, FinalizationRegistryData, FLAG_IS_PROTO, ObjHeader, ObjectKind,
     SlabClass, WeakMapData, WeakRefData, WeakSetData,
@@ -364,41 +364,59 @@ fn for_each_live(
     }
 }
 
-pub(super) fn for_each_iterator(
-    vm: &mut Vm,
-    host: Host<'_>,
-    iterator: Value,
-    f: &mut Sink<'_, '_>,
-) -> R<()> {
-    if iterator.as_object().is_none() {
-        return Err(err(ErrorKind::TypeError, "iterator is not an object"));
-    }
-    let next_atom = vm.atoms.intern("next");
+#[rustfmt::skip]
+pub(super) fn close_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<()> {
+    if iterator.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator is not an object")); }
+    let atom = vm.atoms.intern("return");
+    let ret = get_property(vm, host, iterator, atom)?;
+    if ret.is_undefined() || ret.is_null() { return Ok(()); }
+    if !is_callable_value(vm, ret) { return Err(err(ErrorKind::TypeError, "iterator return is not callable")); }
+    let result = vm.call_value(ret, iterator, &[], host)?;
+    if result.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator return result is not object")); }
+    Ok(())
+}
+#[rustfmt::skip]
+fn close_on_error(vm: &mut Vm, host: Host<'_>, iterator: Value, error: JsError) -> JsError {
+    let thrown = vm.take_thrown_value(&error);
+    let base = vm.enter_roots();
+    if let Some(value) = thrown { vm.root_temp(value); }
+    let _ = close_iterator(vm, host, iterator);
+    vm.clear_pending_thrown();
+    if let Some(value) = thrown { vm.record_thrown_value(error.clone(), value); }
+    vm.exit_roots(base);
+    error
+}
+#[rustfmt::skip]
+pub(super) fn iterator_next(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<Value> {
+    let atom = vm.atoms.intern("next");
+    let next = get_property(vm, host, iterator, atom)?;
+    if !is_callable_value(vm, next) { return Err(err(ErrorKind::TypeError, "iterator next is not callable")); }
+    Ok(next)
+}
+#[rustfmt::skip]
+pub(super) fn iterator_step_value(vm: &mut Vm, host: Host<'_>, iterator: Value, next: Value) -> R<Option<Value>> {
+    let result = vm.call_value(next, iterator, &[], host)?;
+    if result.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator result is not object")); }
     let done_atom = vm.atoms.intern("done");
+    let done = get_property(vm, host, result, done_atom)?;
+    if to_bool(vm, done) { return Ok(None); }
     let value_atom = vm.atoms.intern("value");
+    Ok(Some(get_property(vm, host, result, value_atom)?))
+}
+#[rustfmt::skip]
+pub(super) fn for_each_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value, f: &mut Sink<'_, '_>) -> R<()> {
+    if iterator.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator is not an object")); }
     let base = vm.enter_roots();
     vm.root_temp(iterator);
     let outcome = (|| -> R<()> {
+        let next = iterator_next(vm, host, iterator)?;
         loop {
-            let next = get_property(vm, host, iterator, next_atom)?;
-            if !is_callable_value(vm, next) {
-                return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
-            }
-            let result = vm.call_value(next, iterator, &[], host)?;
-            if result.as_object().is_none() {
-                return Err(err(ErrorKind::TypeError, "iterator result is not object"));
-            }
-            let done = get_property(vm, host, result, done_atom)?;
-            if to_bool(vm, done) {
-                return Ok(());
-            }
-            let value = get_property(vm, host, result, value_atom)?;
+            let Some(value) = iterator_step_value(vm, host, iterator, next)? else { return Ok(()); };
             let item_base = vm.enter_roots();
-            vm.root_temp(result);
             vm.root_temp(value);
             let step = f(vm, host, value);
             vm.exit_roots(item_base);
-            step?;
+            if let Err(error) = step { return Err(close_on_error(vm, host, iterator, error)); }
         }
     })();
     vm.exit_roots(base);
@@ -493,50 +511,15 @@ fn weak_key_error() -> crate::error::JsError {
     )
 }
 
+#[rustfmt::skip]
 fn prune_weak_map(vm: &mut Vm, payload: u32) {
-    let dead: Vec<usize> = vm
-        .heap
-        .weak_maps
-        .get_raw(payload)
-        .map_or_else(Vec::new, |data| {
-            data.entries
-                .iter()
-                .enumerate()
-                .filter(|(_, (key, _))| !weak_key_live(vm, *key))
-                .map(|(index, _)| index)
-                .collect()
-        });
-    if dead.is_empty() {
-        return;
-    }
-    if let Some(data) = vm.heap.weak_maps.get_raw_mut(payload) {
-        for &index in dead.iter().rev() {
-            data.entries.remove(index);
-        }
-    }
+    let dead: Vec<usize> = vm.heap.weak_maps.get_raw(payload).map_or_else(Vec::new, |d| d.entries.iter().enumerate().filter(|(_, (k, _))| !weak_key_live(vm, *k)).map(|(i, _)| i).collect());
+    if let Some(d) = vm.heap.weak_maps.get_raw_mut(payload) { for &i in dead.iter().rev() { d.entries.remove(i); } }
 }
-
+#[rustfmt::skip]
 fn prune_weak_set(vm: &mut Vm, payload: u32) {
-    let dead: Vec<usize> = vm
-        .heap
-        .weak_sets
-        .get_raw(payload)
-        .map_or_else(Vec::new, |data| {
-            data.entries
-                .iter()
-                .enumerate()
-                .filter(|(_, value)| !weak_key_live(vm, **value))
-                .map(|(index, _)| index)
-                .collect()
-        });
-    if dead.is_empty() {
-        return;
-    }
-    if let Some(data) = vm.heap.weak_sets.get_raw_mut(payload) {
-        for &index in dead.iter().rev() {
-            data.entries.remove(index);
-        }
-    }
+    let dead: Vec<usize> = vm.heap.weak_sets.get_raw(payload).map_or_else(Vec::new, |d| d.entries.iter().enumerate().filter(|(_, v)| !weak_key_live(vm, **v)).map(|(i, _)| i).collect());
+    if let Some(d) = vm.heap.weak_sets.get_raw_mut(payload) { for &i in dead.iter().rev() { d.entries.remove(i); } }
 }
 
 fn weak_map_find(vm: &Vm, payload: u32, key: Value) -> Option<usize> {
