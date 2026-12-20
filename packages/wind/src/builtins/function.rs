@@ -22,7 +22,7 @@ use crate::vm::{NativeFn, Vm, encode_ext, get_property};
 
 use super::install::evaluate_script_source;
 use super::object::{add_method, define_data, get_global, is_callable, set_function_meta};
-use super::{R, arg, array_get, array_len, ctor, err, make_array, sval, to_text, with_roots};
+use super::{R, arg, array_get, array_len, ctor, err, make_array, sval, to_bool, to_text, with_roots};
 
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 const META_FLAGS: PropertyFlags = PropertyFlags::CONFIGURABLE;
@@ -272,7 +272,9 @@ fn bound_call_trampoline(
     let target = arg(args, 0);
     let bound_this = arg(args, 1);
     let bound_args = arg(args, 2);
-    let call_args = arg(args, 3);
+    let bound_fn = arg(args, 3);
+    let new_target = arg(args, 4);
+    let call_args = arg(args, 5);
     let mut combined = Vec::new();
     for value in [bound_args, call_args] {
         if let Some(id) = value.as_object() {
@@ -282,24 +284,36 @@ fn bound_call_trampoline(
             }
         }
     }
-    vm.call_value(target, bound_this, &combined, host)
+    if new_target.is_undefined() {
+        let this_arg = coerce_this_argument(vm, host, target, bound_this)?;
+        return vm.call_value(target, this_arg, &combined, host);
+    }
+    let effective = if new_target.to_bits() == bound_fn.to_bits() {
+        target
+    } else {
+        new_target
+    };
+    vm.construct_value_with_target(host, target, &combined, effective)
 }
 
 fn bound_chunk(vm: &mut Vm) -> crate::value::ChunkId {
     let mut body = ChunkBody {
         flags: ChunkFlags(BOUND_CHUNK_FLAG),
-        max_regs: 7,
+        max_regs: 10,
         ..ChunkBody::default()
     };
     body.code
-        .extend_from_slice(&encode_ext(ExtOp::CreateArguments, 5, 0));
+        .extend_from_slice(&encode_ext(ExtOp::CreateArguments, 7, 0));
     body.code.push(encode_abx(Opcode::GetUpval, 0, 3));
     body.code.push(encode_abx(Opcode::GetUpval, 2, 0));
     body.code.push(encode_abx(Opcode::GetUpval, 3, 1));
     body.code.push(encode_abx(Opcode::GetUpval, 4, 2));
+    body.code.push(encode_abx(Opcode::GetUpval, 5, 4));
+    body.code
+        .extend_from_slice(&encode_ext(ExtOp::GetNewTarget, 6, 0));
     body.code
         .push(encode_abx(Opcode::LoadPrim, 1, PrimKind::Undefined as u16));
-    body.code.push(encode_abc(Opcode::Call, 0, 4, 0));
+    body.code.push(encode_abc(Opcode::Call, 0, 6, 0));
     body.code.push(encode_abx(Opcode::Return, 0, 0));
     vm.register_chunk(body)
 }
@@ -320,10 +334,14 @@ fn alloc_bound_closure(
         let object = vm.rooted_alloc_object(SlabClass::Class2, header);
         let object_value = Value::from_object(object);
         vm.root_temp(object_value);
-        let upvalues: Vec<UpvalId> = values
+        let mut upvalues: Vec<UpvalId> = values
             .iter()
             .map(|&value| vm.heap.alloc_upvalue(UpvalueCell { value }))
             .collect();
+        let self_upvalue = vm.heap.alloc_upvalue(UpvalueCell {
+            value: Value::UNDEFINED,
+        });
+        upvalues.push(self_upvalue);
         let index = vm.heap.alloc_closure(ClosureData {
             chunk: Some(chunk),
             env: None,
@@ -332,6 +350,9 @@ fn alloc_bound_closure(
         let mut patched = vm.heap.header(object);
         patched.payload = u64::from(index);
         vm.heap.set_header(object, &patched);
+        if let Some(cell) = vm.heap.upvalues.get_raw_mut(self_upvalue.raw()) {
+            cell.value = object_value;
+        }
         Ok(object_value)
     })
 }
@@ -348,24 +369,21 @@ fn to_integer_or_infinity(number: f64) -> f64 {
 
 fn target_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<f64> {
     let atom = vm.atoms.intern("length");
-    if let Some(desc) = crate::builtins::reflect::object_get_own_descriptor(vm, host, target, atom)?
-    {
-        let value = match desc.value {
-            Some(v) => v,
-            None => get_property(vm, host, target, atom)?,
-        };
-        return Ok(match value.as_f64() {
-            Some(number) => to_integer_or_infinity(number),
-            None => 0.0,
-        });
-    }
-    let Some(id) = target.as_object() else {
+    let Some(desc) = crate::builtins::reflect::object_get_own_descriptor(vm, host, target, atom)?
+    else {
         return Ok(0.0);
     };
-    if vm.heap.kind_of(id) == ObjectKind::Closure {
-        return Ok(f64::from(closure_param_count(vm, target)));
-    }
-    Ok(0.0)
+    let is_proxy = target
+        .as_object()
+        .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Proxy);
+    let value = match desc.value {
+        Some(v) if !is_proxy => v,
+        _ => get_property(vm, host, target, atom)?,
+    };
+    Ok(match value.as_f64() {
+        Some(number) => to_integer_or_infinity(number),
+        None => 0.0,
+    })
 }
 
 fn target_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<String> {
@@ -478,6 +496,42 @@ fn function_to_string(
     Ok(sval(vm, &text))
 }
 
+fn instance_of_operator(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    constructor: Value,
+) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(value);
+        vm.root_temp(constructor);
+        let handler_atom = Atom::from_symbol(super::symbol::SYMBOL_HAS_INSTANCE);
+        let handler = get_property(vm, host, constructor, handler_atom)?;
+        vm.root_temp(handler);
+        if !handler.is_nullish() {
+            if !is_callable(vm, handler) {
+                return Err(err(
+                    ErrorKind::TypeError,
+                    "Symbol.hasInstance is not callable",
+                ));
+            }
+            let result = vm.call_value(handler, constructor, &[value], host)?;
+            return Ok(if to_bool(vm, result) {
+                super::TRUE
+            } else {
+                super::FALSE
+            });
+        }
+        if !is_callable(vm, constructor) {
+            return Err(err(
+                ErrorKind::TypeError,
+                "Right-hand side of instanceof is not callable",
+            ));
+        }
+        ordinary_has_instance(vm, host, constructor, value)
+    })
+}
+
 fn ordinary_has_instance(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -488,7 +542,7 @@ fn ordinary_has_instance(
         return Ok(super::FALSE);
     }
     if let Some(target) = bound_target(vm, constructor) {
-        return ordinary_has_instance(vm, host, target, value);
+        return instance_of_operator(vm, host, value, target);
     }
     let Some(mut current) = value.as_object() else {
         return Ok(super::FALSE);
@@ -772,12 +826,50 @@ mod tests {
             ),
             "1"
         );
+        assert_eq!(
+            eval(
+                "var global = this; function f() { return this === global; } (function () { 'use strict'; return f.bind()(); })()"
+            ),
+            "true"
+        );
     }
 
     #[test]
     fn bound_function_delegates_has_instance() {
         assert_eq!(
             eval("function C() {}; var c = new C(); C.bind(null)[Symbol.hasInstance](c)"),
+            "true"
+        );
+        assert_eq!(
+            eval(
+                "function C() {}; C[Symbol.hasInstance] = function() { return 7; }; C.bind(null)[Symbol.hasInstance]({})"
+            ),
+            "true"
+        );
+        assert_eq!(
+            eval(
+                "function C() {}; C[Symbol.hasInstance] = function() { return 0; }; C.bind(null)[Symbol.hasInstance]({})"
+            ),
+            "false"
+        );
+    }
+
+    #[test]
+    fn bound_function_constructs_target_and_forwards_new_target() {
+        assert_eq!(
+            eval(
+                "function C(x) { this.x = x; } var B = C.bind(null, 4); var c = new B(); (c.x + ',' + (c instanceof C))"
+            ),
+            "4,true"
+        );
+        assert_eq!(
+            eval("Object.prototype.toString.call(new (Date.bind(null))(1957, 4, 27))"),
+            "[object Date]"
+        );
+        assert_eq!(
+            eval(
+                "var seen; function A() { seen = new.target; } var B = A.bind(); var C = B.bind(); new C(); seen === A"
+            ),
             "true"
         );
     }
