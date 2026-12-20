@@ -7,6 +7,7 @@
 use std::fmt;
 use std::mem::size_of;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use linebender_resource_handle::Blob;
 use skrifa::attribute::Style as SkrifaStyle;
@@ -27,6 +28,9 @@ const STYLE_TIER_SCALE: f32 = 1_000.0;
 const WEIGHT_TIER_SCALE: f32 = 10_000.0;
 const FALLBACK_UNITS_PER_EM: u16 = 1000;
 const GENERIC_COUNT: usize = 7;
+const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_FONT_BYTES: usize = 32 * 1024 * 1024;
+const SYNTHETIC_BOLD_THRESHOLD: f32 = 600.0;
 
 /// Identifier of a registered font face.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -174,7 +178,8 @@ pub struct RegisteredFont {
     weight_max: f32,
     style: FontStyle,
     stretch: f32,
-    unicode_ranges: Vec<UnicodeRange>,
+    unicode_ranges: Arc<[(u32, u32)]>,
+    ascii_mask: [u64; 2],
     unit_metrics: FontMetrics,
     #[allow(dead_code)]
     generation: u32,
@@ -183,13 +188,39 @@ pub struct RegisteredFont {
 impl RegisteredFont {
     fn covers_char(&self, ch: Option<char>) -> bool {
         let Some(ch) = ch else { return true };
+        let code = ch as u32;
         if !self.unicode_ranges.is_empty()
-            && !self.unicode_ranges.iter().any(|range| range.contains(ch))
+            && !self
+                .unicode_ranges
+                .iter()
+                .any(|&(start, end)| start <= code && code <= end)
         {
             return false;
         }
+        if code < 128 {
+            return self.ascii_mask[(code >> 6) as usize] & (1u64 << (code & 63)) != 0;
+        }
         FontRef::from_index(self.blob.data(), self.face_index)
             .is_ok_and(|font| font.charmap().map(ch).is_some())
+    }
+}
+
+/// One entry of a CSS font-family list in source order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FontFamilyRef<'a> {
+    Named(&'a str),
+    Generic(GenericFamily),
+}
+
+impl<'a> From<&'a str> for FontFamilyRef<'a> {
+    fn from(name: &'a str) -> Self {
+        Self::Named(name)
+    }
+}
+
+impl From<GenericFamily> for FontFamilyRef<'_> {
+    fn from(generic: GenericFamily) -> Self {
+        Self::Generic(generic)
     }
 }
 
@@ -198,6 +229,7 @@ impl RegisteredFont {
 pub struct FontRegistry {
     fonts: Vec<RegisteredFont>,
     generic_families: [Option<String>; GENERIC_COUNT],
+    total_font_bytes: usize,
     generation: u32,
 }
 
@@ -227,7 +259,6 @@ impl FontRegistry {
         bytes: Vec<u8>,
         desc: FontFaceDescriptors,
     ) -> Result<Vec<FontId>, FontError> {
-        const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
         const MAX_TTC_FACES: u32 = 256;
         const MAX_TOTAL_FONTS: usize = 512;
         if bytes.len() > MAX_FONT_BYTES {
@@ -237,12 +268,20 @@ impl FontRegistry {
             validate_woff1_bounds(&bytes, MAX_FONT_BYTES)?;
             wuff::decompress_woff1(&bytes).map_err(|_| FontError::DecompressFailed)?
         } else if bytes.starts_with(b"wOF2") {
+            validate_woff2_bounds(&bytes)?;
             wuff::decompress_woff2(&bytes).map_err(|_| FontError::DecompressFailed)?
         } else {
             bytes
         };
         if sfnt.len() > MAX_FONT_BYTES {
             return Err(FontError::DecompressFailed);
+        }
+        let new_total = self
+            .total_font_bytes
+            .checked_add(sfnt.len())
+            .ok_or(FontError::TooManyFonts)?;
+        if new_total > MAX_TOTAL_FONT_BYTES {
+            return Err(FontError::TooManyFonts);
         }
         let face_count = if sfnt.starts_with(b"ttcf") {
             if sfnt.len() < 12 {
@@ -266,6 +305,12 @@ impl FontRegistry {
         u32::try_from(end).map_err(|_| FontError::TooManyFonts)?;
 
         let generation = self.generation.wrapping_add(1);
+        let unicode_ranges: Arc<[(u32, u32)]> = desc
+            .unicode_ranges
+            .iter()
+            .map(|range| (range.start, range.end))
+            .collect::<Vec<_>>()
+            .into();
         let blob = Blob::from(sfnt);
         let mut ids = Vec::with_capacity(face_count as usize);
         let mut new_fonts = Vec::with_capacity(face_count as usize);
@@ -316,6 +361,7 @@ impl FontRegistry {
             let index = start + face_index as usize;
             ids.push(FontId::from_index(index as u32).ok_or(FontError::TooManyFonts)?);
             let unit_metrics = unit_metrics_for(&font);
+            let ascii_mask = ascii_coverage_mask(&font);
             new_fonts.push(RegisteredFont {
                 blob: blob.clone(),
                 face_index,
@@ -324,12 +370,14 @@ impl FontRegistry {
                 weight_max,
                 style,
                 stretch,
-                unicode_ranges: desc.unicode_ranges.clone(),
+                unicode_ranges: Arc::clone(&unicode_ranges),
+                ascii_mask,
                 unit_metrics,
                 generation,
             });
         }
         self.fonts.extend(new_fonts);
+        self.total_font_bytes = new_total;
         self.generation = generation;
         Ok(ids)
     }
@@ -365,6 +413,9 @@ impl FontRegistry {
         if self.fonts.is_empty() {
             return None;
         }
+        if self.fonts.len() == 1 {
+            return self.single_font_resolved(weight, style, ch);
+        }
         let mut selected = families
             .iter()
             .find_map(|family| self.best_in_family(family, weight, style, stretch, ch));
@@ -374,10 +425,67 @@ impl FontRegistry {
             }
         }
         let id = selected.or_else(|| self.best_across_registered(weight, style, stretch, ch))?;
+        self.resolved_from_id(id, weight, style)
+    }
+
+    /// Resolve an ordered CSS family list mixing named families and generic families.
+    pub fn resolve_ordered_detailed(
+        &self,
+        families: &[FontFamilyRef<'_>],
+        weight: f32,
+        style: FontStyle,
+        stretch: f32,
+        ch: Option<char>,
+    ) -> Option<ResolvedFont> {
+        if self.fonts.is_empty() {
+            return None;
+        }
+        if self.fonts.len() == 1 {
+            return self.single_font_resolved(weight, style, ch);
+        }
+        let mut selected = None;
+        for family in families {
+            let name = match family {
+                FontFamilyRef::Named(name) => Some(*name),
+                FontFamilyRef::Generic(generic) => {
+                    self.generic_families[*generic as usize].as_deref()
+                }
+            };
+            let Some(name) = name else { continue };
+            if let Some(id) = self.best_in_family(name, weight, style, stretch, ch) {
+                selected = Some(id);
+                break;
+            }
+        }
+        let id = selected.or_else(|| self.best_across_registered(weight, style, stretch, ch))?;
+        self.resolved_from_id(id, weight, style)
+    }
+
+    fn single_font_resolved(
+        &self,
+        weight: f32,
+        style: FontStyle,
+        ch: Option<char>,
+    ) -> Option<ResolvedFont> {
+        let face = self.fonts.first()?;
+        if !face.covers_char(ch) {
+            return None;
+        }
+        let id = FontId::from_index(0)?;
+        Some(ResolvedFont {
+            id,
+            synthetic_bold: weight >= SYNTHETIC_BOLD_THRESHOLD
+                && face.weight_max < SYNTHETIC_BOLD_THRESHOLD,
+            synthetic_oblique: style != FontStyle::Normal && face.style == FontStyle::Normal,
+        })
+    }
+
+    fn resolved_from_id(&self, id: FontId, weight: f32, style: FontStyle) -> Option<ResolvedFont> {
         let face = self.fonts.get(id.index() as usize)?;
         Some(ResolvedFont {
             id,
-            synthetic_bold: weight >= 600.0 && face.weight_max < 550.0,
+            synthetic_bold: weight >= SYNTHETIC_BOLD_THRESHOLD
+                && face.weight_max < SYNTHETIC_BOLD_THRESHOLD,
             synthetic_oblique: style != FontStyle::Normal && face.style == FontStyle::Normal,
         })
     }
@@ -424,6 +532,9 @@ impl FontRegistry {
 
     pub fn generation(&self) -> u32 {
         self.generation
+    }
+    pub fn total_font_bytes(&self) -> usize {
+        self.total_font_bytes
     }
     pub fn len(&self) -> usize {
         self.fonts.len()
@@ -517,6 +628,97 @@ fn sanitize_stretch(value: f32) -> f32 {
     } else {
         100.0
     }
+}
+
+fn ascii_coverage_mask(font: &FontRef<'_>) -> [u64; 2] {
+    let charmap = font.charmap();
+    let mut mask = [0u64; 2];
+    for code in 0u32..128 {
+        let Some(ch) = char::from_u32(code) else {
+            continue;
+        };
+        if charmap.map(ch).is_some() {
+            mask[(code >> 6) as usize] |= 1u64 << (code & 63);
+        }
+    }
+    mask
+}
+
+fn read_base128_u32(bytes: &[u8], offset: &mut usize) -> Result<u32, FontError> {
+    let mut result: u32 = 0;
+    for i in 0..5 {
+        let code = *bytes.get(*offset).ok_or(FontError::DecompressFailed)?;
+        *offset += 1;
+        if i == 0 && code == 0x80 {
+            return Err(FontError::DecompressFailed);
+        }
+        if (result & 0xfe00_0000) != 0 {
+            return Err(FontError::DecompressFailed);
+        }
+        result = (result << 7) | u32::from(code & 0x7f);
+        if (code & 0x80) == 0 {
+            return Ok(result);
+        }
+    }
+    Err(FontError::DecompressFailed)
+}
+
+fn validate_woff2_bounds(bytes: &[u8]) -> Result<(), FontError> {
+    const HEADER_LEN: usize = 48;
+    if bytes.len() < HEADER_LEN || &bytes[0..4] != b"wOF2" {
+        return Err(FontError::DecompressFailed);
+    }
+    let num_tables = usize::from(u16::from_be_bytes([bytes[12], bytes[13]]));
+    if num_tables == 0 {
+        return Err(FontError::DecompressFailed);
+    }
+    let total_sfnt_size = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    if total_sfnt_size == 0 || total_sfnt_size > MAX_FONT_BYTES {
+        return Err(FontError::DecompressFailed);
+    }
+    let total_compressed_size =
+        u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+    if total_compressed_size > bytes.len() {
+        return Err(FontError::DecompressFailed);
+    }
+    let mut offset = HEADER_LEN;
+    let mut sum_orig = 0usize;
+    let mut sum_data = 0usize;
+    for _ in 0..num_tables {
+        let flags = *bytes.get(offset).ok_or(FontError::DecompressFailed)?;
+        offset += 1;
+        let tag_index = flags & 0x3f;
+        let format = flags >> 6;
+        let mut is_glyf_or_loca = tag_index == 10 || tag_index == 11;
+        if tag_index == 63 {
+            let raw = bytes
+                .get(offset..offset + 4)
+                .ok_or(FontError::DecompressFailed)?;
+            offset += 4;
+            is_glyf_or_loca = raw == b"glyf" || raw == b"loca";
+        }
+        let orig_length = read_base128_u32(bytes, &mut offset)? as usize;
+        let transformed = if is_glyf_or_loca {
+            format == 0
+        } else {
+            format != 0
+        };
+        let data_length = if transformed {
+            read_base128_u32(bytes, &mut offset)? as usize
+        } else {
+            orig_length
+        };
+        sum_orig = sum_orig
+            .checked_add(orig_length)
+            .ok_or(FontError::DecompressFailed)?;
+        sum_data = sum_data
+            .checked_add(data_length)
+            .ok_or(FontError::DecompressFailed)?;
+        if sum_orig > MAX_FONT_BYTES || sum_data > MAX_FONT_BYTES {
+            return Err(FontError::DecompressFailed);
+        }
+    }
+    Ok(())
 }
 
 fn validate_woff1_bounds(bytes: &[u8], max_sfnt: usize) -> Result<(), FontError> {
@@ -694,19 +896,19 @@ fn style_match_score(requested: FontStyle, candidate: FontStyle) -> f32 {
             FontStyle::Oblique(angle) => (4, -angle),
         },
         FontStyle::Oblique(angle) => match candidate {
-            FontStyle::Oblique(other) => oblique_candidate_rank(angle, other),
-            FontStyle::Italic => (4, 0.0),
-            FontStyle::Normal => (5, 0.0),
+            FontStyle::Oblique(other) => oblique_candidate_rank(angle, other, false),
+            FontStyle::Italic => oblique_candidate_rank(angle, DEFAULT_OBLIQUE_DEG, true),
+            FontStyle::Normal => oblique_candidate_rank(angle, 0.0, false),
         },
     };
     tier as f32 * STYLE_TIER_SCALE + distance
 }
-fn oblique_candidate_rank(requested: f32, candidate: f32) -> (u8, f32) {
+fn oblique_candidate_rank(requested: f32, candidate: f32, is_italic: bool) -> (u8, f32) {
     if candidate == requested {
-        return (0, 0.0);
+        return (if is_italic { 1 } else { 0 }, 0.0);
     }
     let direction = if requested >= 0.0 { 1.0 } else { -1.0 };
-    let same_side = candidate * direction > 0.0;
+    let same_side = candidate * direction >= 0.0;
     let beyond = (candidate - requested) * direction >= 0.0;
     let prefer_beyond = requested.abs() >= OBLIQUE_THRESHOLD_DEG;
     if same_side && beyond == prefer_beyond {
@@ -722,10 +924,10 @@ fn oblique_candidate_rank(requested: f32, candidate: f32) -> (u8, f32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        metrics_from_skrifa, sanitize_size, style_match_score, weight_match_score, FontError,
-        FontFaceDescriptors, FontId, FontRegistry,
+        metrics_from_skrifa, sanitize_size, style_match_score, validate_woff2_bounds,
+        weight_match_score, FontError, FontFaceDescriptors, FontFamilyRef, FontId, FontRegistry,
         FontStyle::{Italic, Normal, Oblique},
-        FontWeight, GenericFamily, UnicodeRange,
+        FontWeight, GenericFamily, UnicodeRange, MAX_FONT_BYTES, MAX_TOTAL_FONT_BYTES,
     };
     use skrifa::instance::{LocationRef, Size};
     use skrifa::metrics::Metrics;
@@ -1090,6 +1292,311 @@ mod tests {
             ),
             Some(cjk)
         );
+    }
+
+    fn encode_base128(mut value: u32) -> Vec<u8> {
+        let mut bytes = vec![(value & 0x7f) as u8];
+        value >>= 7;
+        while value > 0 {
+            bytes.push(((value & 0x7f) as u8) | 0x80);
+            value >>= 7;
+        }
+        bytes.reverse();
+        bytes
+    }
+
+    fn woff2_header(num_tables: u16, total_sfnt: u32, total_compressed: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 48];
+        bytes[0..4].copy_from_slice(b"wOF2");
+        bytes[12..14].copy_from_slice(&num_tables.to_be_bytes());
+        bytes[16..20].copy_from_slice(&total_sfnt.to_be_bytes());
+        bytes[20..24].copy_from_slice(&total_compressed.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn woff2_precheck_rejects_oversized_header_and_table_sums() {
+        let mut header_bomb = woff2_header(1, 128 * 1024 * 1024, 0);
+        header_bomb.push(0x01);
+        header_bomb.extend(encode_base128(1024));
+        assert_eq!(
+            validate_woff2_bounds(&header_bomb),
+            Err(FontError::DecompressFailed)
+        );
+        let mut registry = FontRegistry::new();
+        assert!(matches!(
+            registry.register_font_bytes(header_bomb, None, Vec::new()),
+            Err(FontError::DecompressFailed)
+        ));
+        assert!(registry.is_empty() && registry.total_font_bytes() == 0);
+
+        let mut table_bomb = woff2_header(1, 1024, 0);
+        table_bomb.push(0x01);
+        table_bomb.extend(encode_base128(MAX_FONT_BYTES as u32 + 1));
+        assert_eq!(
+            validate_woff2_bounds(&table_bomb),
+            Err(FontError::DecompressFailed)
+        );
+
+        let mut transform_bomb = woff2_header(1, 1024, 0);
+        transform_bomb.push(0x0a);
+        transform_bomb.extend(encode_base128(16));
+        transform_bomb.extend(encode_base128(MAX_FONT_BYTES as u32 + 1));
+        assert_eq!(
+            validate_woff2_bounds(&transform_bomb),
+            Err(FontError::DecompressFailed)
+        );
+    }
+
+    #[test]
+    fn real_woff2_font_still_registers() {
+        let Some(bytes) = real_font_bytes("inter-latin-variable.woff2") else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        let ids = registry
+            .register_font_bytes(bytes, Some("Inter"), Vec::new())
+            .expect("real woff2 registers");
+        assert_eq!(ids.len(), 1);
+        assert!(registry.total_font_bytes() > 0);
+    }
+
+    #[test]
+    fn registry_rejects_registration_past_total_font_byte_budget() {
+        let Some(bytes) = real_font_bytes("NotoSans.ttf") else {
+            return;
+        };
+        let per_font = bytes.len();
+        let capacity = MAX_TOTAL_FONT_BYTES / per_font;
+        assert!(capacity > 0 && capacity < 512);
+        let mut registry = FontRegistry::new();
+        for _ in 0..capacity {
+            assert!(registry
+                .register_font_bytes(bytes.clone(), Some("Cap"), Vec::new())
+                .is_ok());
+        }
+        assert_eq!(registry.total_font_bytes(), capacity * per_font);
+        assert_eq!(
+            registry
+                .register_font_bytes(bytes, Some("Cap"), Vec::new())
+                .unwrap_err(),
+            FontError::TooManyFonts
+        );
+        assert_eq!(registry.total_font_bytes(), capacity * per_font);
+    }
+
+    fn build_two_face_ttc(sfnt: &[u8]) -> Vec<u8> {
+        let num_tables = usize::from(u16::from_be_bytes([sfnt[4], sfnt[5]]));
+        let records_start = 12usize;
+        let records_len = num_tables * 16;
+        let dir_len = 12 + records_len;
+        let header_len = 12 + 4 * 2;
+        let mut table_offsets = Vec::with_capacity(num_tables);
+        let mut data = Vec::new();
+        for index in 0..num_tables {
+            let off = records_start + index * 16;
+            let offset =
+                u32::from_be_bytes([sfnt[off + 8], sfnt[off + 9], sfnt[off + 10], sfnt[off + 11]])
+                    as usize;
+            let length = u32::from_be_bytes([
+                sfnt[off + 12],
+                sfnt[off + 13],
+                sfnt[off + 14],
+                sfnt[off + 15],
+            ]) as usize;
+            let table = &sfnt[offset..offset + length];
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            table_offsets.push((header_len + 2 * dir_len + data.len()) as u32);
+            data.extend_from_slice(table);
+        }
+        let mut out = Vec::with_capacity(header_len + 2 * dir_len + data.len());
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&2u32.to_be_bytes());
+        out.extend_from_slice(&(header_len as u32).to_be_bytes());
+        out.extend_from_slice(&((header_len + dir_len) as u32).to_be_bytes());
+        for _ in 0..2 {
+            out.extend_from_slice(&sfnt[0..12]);
+            for (index, &table_offset) in table_offsets.iter().enumerate() {
+                let off = records_start + index * 16;
+                out.extend_from_slice(&sfnt[off..off + 8]);
+                out.extend_from_slice(&table_offset.to_be_bytes());
+                out.extend_from_slice(&sfnt[off + 12..off + 16]);
+            }
+        }
+        out.extend_from_slice(&data);
+        out
+    }
+
+    #[test]
+    fn ttc_faces_share_blob_byte_budget_and_unicode_ranges() {
+        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
+            return;
+        };
+        let ttc = build_two_face_ttc(&bytes);
+        let mut registry = FontRegistry::new();
+        let ids = registry
+            .register_font_with_descriptors(
+                ttc.clone(),
+                FontFaceDescriptors {
+                    family: Some("TTC".into()),
+                    unicode_ranges: vec![UnicodeRange {
+                        start: 0x41,
+                        end: 0x5a,
+                    }],
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("ttc registers");
+        assert_eq!(ids.len(), 2);
+        assert_eq!(registry.total_font_bytes(), ttc.len());
+        assert_eq!(registry.fonts[0].blob, registry.fonts[1].blob);
+        assert!(std::sync::Arc::ptr_eq(
+            &registry.fonts[0].unicode_ranges,
+            &registry.fonts[1].unicode_ranges
+        ));
+        assert!(registry.fonts[0].covers_char(Some('A')));
+        assert!(!registry.fonts[0].covers_char(Some('a')));
+    }
+
+    #[test]
+    fn synthetic_bold_threshold_matches_600_boundary() {
+        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        registry
+            .register_font_with_descriptors(
+                bytes.clone(),
+                FontFaceDescriptors {
+                    family: Some("Under".into()),
+                    weight_min: Some(400.0),
+                    weight_max: Some(599.0),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("under registers");
+        registry
+            .register_font_with_descriptors(
+                bytes,
+                FontFaceDescriptors {
+                    family: Some("At".into()),
+                    weight_min: Some(400.0),
+                    weight_max: Some(600.0),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("at registers");
+        let under = registry
+            .resolve_detailed(
+                &["Under"],
+                GenericFamily::SansSerif,
+                600.0,
+                Normal,
+                100.0,
+                None,
+            )
+            .expect("under resolves");
+        assert!(under.synthetic_bold);
+        let at = registry
+            .resolve_detailed(
+                &["At"],
+                GenericFamily::SansSerif,
+                600.0,
+                Normal,
+                100.0,
+                None,
+            )
+            .expect("at resolves");
+        assert!(!at.synthetic_bold);
+        let below = registry
+            .resolve_detailed(
+                &["At"],
+                GenericFamily::SansSerif,
+                599.0,
+                Normal,
+                100.0,
+                None,
+            )
+            .expect("below resolves");
+        assert!(!below.synthetic_bold);
+    }
+
+    #[test]
+    fn oblique_request_matching_follows_chrome_order() {
+        let style = style_match_score;
+        assert!(style(Oblique(14.0), Italic) < style(Oblique(14.0), Oblique(10.0)));
+        assert!(style(Oblique(5.0), Normal) < style(Oblique(5.0), Oblique(10.0)));
+        assert!(style(Oblique(20.0), Italic) < style(Oblique(20.0), Oblique(10.0)));
+        assert!(style(Oblique(-20.0), Oblique(10.0)) < style(Oblique(-20.0), Italic));
+        assert!(style(Oblique(14.0), Oblique(14.0)) < style(Oblique(14.0), Italic));
+    }
+
+    #[test]
+    fn resolve_ordered_detailed_respects_interleaved_css_order() {
+        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        let first = registry
+            .register_font_bytes(bytes.clone(), Some("First"), Vec::new())
+            .expect("first registers")[0];
+        let generic = registry
+            .register_font_bytes(bytes, Some("Generic"), Vec::new())
+            .expect("generic registers")[0];
+        registry.set_generic_family(GenericFamily::Serif, "Generic");
+        let list = [
+            FontFamilyRef::Named("Missing"),
+            FontFamilyRef::Generic(GenericFamily::Serif),
+            FontFamilyRef::Named("First"),
+        ];
+        let resolved = registry
+            .resolve_ordered_detailed(&list, 400.0, Normal, 100.0, Some('a'))
+            .expect("ordered resolves");
+        assert_eq!(resolved.id, generic);
+        let list = [
+            FontFamilyRef::Named("First"),
+            FontFamilyRef::Generic(GenericFamily::Serif),
+        ];
+        let resolved = registry
+            .resolve_ordered_detailed(&list, 400.0, Normal, 100.0, Some('a'))
+            .expect("ordered resolves");
+        assert_eq!(resolved.id, first);
+    }
+
+    #[test]
+    fn single_font_fast_path_checks_ascii_mask_and_synthesis() {
+        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        let id = registry
+            .register_font_bytes(bytes, Some("Only"), Vec::new())
+            .expect("font registers")[0];
+        let resolved = registry
+            .resolve_detailed(
+                &[],
+                GenericFamily::SansSerif,
+                700.0,
+                Italic,
+                100.0,
+                Some('A'),
+            )
+            .expect("single font resolves");
+        assert_eq!(resolved.id, id);
+        assert!(resolved.synthetic_bold && resolved.synthetic_oblique);
+        assert!(registry
+            .resolve_detailed(
+                &[],
+                GenericFamily::SansSerif,
+                400.0,
+                Normal,
+                100.0,
+                Some('\u{4f60}')
+            )
+            .is_none());
     }
 
     #[test]

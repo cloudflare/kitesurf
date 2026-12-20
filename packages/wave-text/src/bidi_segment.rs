@@ -195,6 +195,7 @@ fn collapse_preserving_newlines(input: &str, trim_leading_space: bool, out: &mut
         i = find_next_collapse_point(bytes, i);
         out.push_str(&input[run_start..i]);
     }
+    flush_pending_space_text(out, start_len, trim_leading_space, &mut pending);
 }
 
 fn flush_pending_space_text(
@@ -327,7 +328,7 @@ fn find_next_of_six<
     {
         use core::arch::wasm32::{u64x2, u8x16_bitmask, u8x16_eq, u8x16_splat, v128_or};
         let mut offset = 0usize;
-        for chunk in rest.chunks_exact(16) {
+        for chunk in rest.as_chunks::<16>().0 {
             let low = u64::from_le_bytes(chunk[..8].try_into().unwrap());
             let high = u64::from_le_bytes(chunk[8..].try_into().unwrap());
             let value = u64x2(low, high);
@@ -365,8 +366,8 @@ fn find_next_of_six<
         let s5 = u64::from(N5) * LOW_BITS;
         let zero_mask = |word: u64| word.wrapping_sub(LOW_BITS) & !word & HIGH_BITS;
         let mut offset = 0usize;
-        for chunk in rest.chunks_exact(8) {
-            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        for chunk in rest.as_chunks::<8>().0 {
+            let word = u64::from_le_bytes(*chunk);
             let mask = zero_mask(word ^ s0)
                 | zero_mask(word ^ s1)
                 | zero_mask(word ^ s2)
@@ -421,6 +422,7 @@ fn collapse_spaces(
     trim_leading_space: bool,
     out: &mut CollapsedText,
 ) {
+    let chunk_start = out.text.len();
     let mut chars = input.char_indices().peekable();
     let mut pending_space = None;
     let mut suppress_line_start = false;
@@ -438,20 +440,22 @@ fn collapse_spaces(
             continue;
         }
         suppress_line_start = false;
-        flush_pending_space(out, &mut pending_space, trim_leading_space);
+        flush_pending_space(out, &mut pending_space, trim_leading_space, chunk_start);
         push_mapped(out, ch, offset);
     }
+    flush_pending_space(out, &mut pending_space, trim_leading_space, chunk_start);
 }
 
 fn flush_pending_space(
     out: &mut CollapsedText,
     pending_space: &mut Option<usize>,
     trim_leading_space: bool,
+    chunk_start: usize,
 ) {
     let Some(offset) = pending_space.take() else {
         return;
     };
-    if trim_leading_space && out.text.is_empty() {
+    if trim_leading_space && out.text.len() == chunk_start {
         return;
     }
     push_mapped(out, ' ', offset);
@@ -815,6 +819,7 @@ pub struct LineBreakConfig {
     pub overflow_wrap: OverflowWrap,
     pub line_break: LineBreakStrictnessMode,
     pub white_space: WhiteSpaceMode,
+    pub ja_zh_locale: bool,
 }
 
 /// A line break opportunity at a byte offset in the source text.
@@ -909,6 +914,13 @@ fn line_segmenter_for(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
         } else {
             LineBreakWordOption::Normal
         };
+    if cfg.ja_zh_locale && word_option == LineBreakWordOption::Normal {
+        match strictness {
+            LineBreakStrictness::Loose => return ja_zh_segmenter(LineBreakStrictness::Loose),
+            LineBreakStrictness::Normal => return ja_zh_segmenter(LineBreakStrictness::Normal),
+            _ => {}
+        }
+    }
     let strictness_index = match strictness {
         LineBreakStrictness::Loose => 0,
         LineBreakStrictness::Normal => 1,
@@ -944,6 +956,23 @@ fn line_segmenter_for(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
         built
     });
     segmenters[strictness_index * 3 + word_index]
+}
+
+fn ja_zh_segmenter(strictness: LineBreakStrictness) -> LineSegmenterBorrowed<'static> {
+    static JA_NORMAL: OnceLock<LineSegmenterBorrowed<'static>> = OnceLock::new();
+    static JA_LOOSE: OnceLock<LineSegmenterBorrowed<'static>> = OnceLock::new();
+    let cell = match strictness {
+        LineBreakStrictness::Loose => &JA_LOOSE,
+        _ => &JA_NORMAL,
+    };
+    *cell.get_or_init(|| {
+        let mut options = LineBreakOptions::default();
+        options.strictness = Some(strictness);
+        options.word_option = Some(LineBreakWordOption::Normal);
+        let locale = icu_locale_core::langid!("ja");
+        options.content_locale = Some(&locale);
+        LineSegmenter::new_auto(options)
+    })
 }
 
 fn is_anywhere_breaking(cfg: LineBreakConfig) -> bool {
@@ -1059,13 +1088,16 @@ fn ascii_line_breaks_configured(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
                 i += 1;
             }
             b'-' => {
-                if i + 1 < len && (bytes[i + 1].is_ascii_alphanumeric() || bytes[i + 1] == b'-') {
+                if i + 1 < len && allows_break_after_hyphen(bytes[i + 1]) {
                     out.push(BreakOpportunity::new(saturating_u32(i + 1), false));
                 }
                 i += 1;
             }
             b'?' => {
-                if i + 1 < len && !is_ascii_whitespace_byte(bytes[i + 1]) {
+                if i + 1 < len
+                    && !is_ascii_whitespace_byte(bytes[i + 1])
+                    && !forbids_break_after_question(bytes[i + 1])
+                {
                     out.push(BreakOpportunity::new(saturating_u32(i + 1), false));
                 }
                 i += 1;
@@ -1074,6 +1106,21 @@ fn ascii_line_breaks_configured(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
         }
         i = find_next_ascii_break_byte(bytes, i);
     }
+}
+
+fn allows_break_after_hyphen(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'(' | b'[' | b'{' | b'"' | b'\'' | b'+' | b'=' | b'*'
+        )
+}
+
+fn forbids_break_after_question(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'!' | b'?' | b')' | b']' | b'}' | b'.' | b',' | b';' | b':' | b'/' | b'"' | b'\''
+    )
 }
 
 #[cfg(test)]
@@ -1151,14 +1198,14 @@ mod tests {
     fn collapse_whitespace_modes() {
         let input = "  a \t  b\r\nc  ";
         let normal = collapse_whitespace(input, WhiteSpaceMode::Normal, true);
-        assert_eq!(normal.text, "a b c");
+        assert_eq!(normal.text, "a b c ");
         assert_eq!(
             collapse_whitespace(input, WhiteSpaceMode::Normal, false).text,
-            " a b c"
+            " a b c "
         );
         assert_eq!(
             collapse_whitespace(input, WhiteSpaceMode::Nowrap, true).text,
-            "a b c"
+            "a b c "
         );
         assert_eq!(
             collapse_whitespace(input, WhiteSpaceMode::Pre, true).text,
@@ -1170,7 +1217,7 @@ mod tests {
         );
         assert_eq!(
             collapse_whitespace(input, WhiteSpaceMode::PreLine, true).text,
-            "a b\nc"
+            "a b\nc "
         );
         assert_eq!(
             collapse_whitespace(input, WhiteSpaceMode::BreakSpaces, true).text,
@@ -1635,7 +1682,7 @@ mod tests {
             pending = false;
             out.push(ch);
         }
-        if !mode.preserves_newlines() && pending && !(trim && out.is_empty()) {
+        if pending && !(trim && out.is_empty()) {
             out.push(' ');
         }
         out
@@ -1824,14 +1871,35 @@ mod tests {
                     i += 1;
                 }
                 b'-' => {
-                    if i + 1 < len && (bytes[i + 1].is_ascii_alphanumeric() || bytes[i + 1] == b'-')
+                    if i + 1 < len
+                        && (bytes[i + 1].is_ascii_alphanumeric()
+                            || matches!(
+                                bytes[i + 1],
+                                b'-' | b'(' | b'[' | b'{' | b'"' | b'\'' | b'+' | b'=' | b'*'
+                            ))
                     {
                         out.push(br((i + 1) as u32, false));
                     }
                     i += 1;
                 }
                 b'?' => {
-                    if i + 1 < len && !matches!(bytes[i + 1], b' ' | b'\t' | b'\n' | b'\r') {
+                    if i + 1 < len
+                        && !matches!(bytes[i + 1], b' ' | b'\t' | b'\n' | b'\r')
+                        && !matches!(
+                            bytes[i + 1],
+                            b'!' | b'?'
+                                | b')'
+                                | b']'
+                                | b'}'
+                                | b'.'
+                                | b','
+                                | b';'
+                                | b':'
+                                | b'/'
+                                | b'"'
+                                | b'\''
+                        )
+                    {
                         out.push(br((i + 1) as u32, false));
                     }
                     i += 1;
@@ -1887,13 +1955,18 @@ mod tests {
 
     #[test]
     fn pre_line_collapses_spaces_adjacent_to_newlines() {
-        let cases = ["a \n b", "a\n b", "a \nb", "  a  \n  b  "];
-        for input in cases {
+        let cases = [
+            ("a \n b", "a\nb"),
+            ("a\n b", "a\nb"),
+            ("a \nb", "a\nb"),
+            ("  a  \n  b  ", "a\nb "),
+        ];
+        for (input, expected) in cases {
             let mapped = collapse_whitespace(input, WhiteSpaceMode::PreLine, true);
-            assert_eq!(mapped.text, "a\nb", "mapped {input:?}");
+            assert_eq!(mapped.text, expected, "mapped {input:?}");
             let mut fast = String::new();
             collapse_whitespace_into_ascii_flag(input, WhiteSpaceMode::PreLine, true, &mut fast);
-            assert_eq!(fast, "a\nb", "fast {input:?}");
+            assert_eq!(fast, expected, "fast {input:?}");
         }
         let prewrap = collapse_whitespace("a \n b", WhiteSpaceMode::PreWrap, true);
         assert_eq!(prewrap.text, "a \n b");
@@ -1905,6 +1978,82 @@ mod tests {
             &mut prewrap_fast,
         );
         assert_eq!(prewrap_fast, "a \n b");
+    }
+
+    #[test]
+    fn pre_line_preserves_trailing_space_for_inline_continuation() {
+        let mapped = collapse_whitespace("a ", WhiteSpaceMode::PreLine, true);
+        assert_eq!(mapped.text, "a ");
+        let mut fast = String::new();
+        collapse_whitespace_into_ascii_flag("a ", WhiteSpaceMode::PreLine, true, &mut fast);
+        assert_eq!(fast, "a ");
+        assert_eq!(
+            collapse_whitespace("a \n", WhiteSpaceMode::PreLine, true).text,
+            "a\n"
+        );
+        let mut fast_newline = String::new();
+        collapse_whitespace_into_ascii_flag(
+            "a \n",
+            WhiteSpaceMode::PreLine,
+            true,
+            &mut fast_newline,
+        );
+        assert_eq!(fast_newline, "a\n");
+        let mut out = String::from("X");
+        collapse_whitespace_into(" a", WhiteSpaceMode::PreLine, true, &mut out, None);
+        assert_eq!(out, "Xa");
+    }
+
+    #[test]
+    fn ascii_question_and_hyphen_breaks_match_chrome_punctuation() {
+        assert_eq!(line_break_opportunities("What?!"), Vec::new());
+        assert_eq!(line_break_opportunities("aaa?)"), Vec::new());
+        assert_eq!(line_break_opportunities("aaa?."), Vec::new());
+        assert_eq!(line_break_opportunities("aaa?/"), Vec::new());
+        assert_eq!(line_break_opportunities("aaa?\""), Vec::new());
+        assert_eq!(line_break_opportunities("aaa?b"), vec![br(4, false)]);
+        assert_eq!(line_break_opportunities("aaa-("), vec![br(4, false)]);
+        assert_eq!(line_break_opportunities("aaa-["), vec![br(4, false)]);
+        assert_eq!(line_break_opportunities("aaa-+"), vec![br(4, false)]);
+        assert_eq!(line_break_opportunities("aaa-\""), vec![br(4, false)]);
+        assert_eq!(line_break_opportunities("aaa-)"), Vec::new());
+        assert_eq!(line_break_opportunities("aaa-,"), Vec::new());
+    }
+
+    #[test]
+    fn ja_zh_locale_allows_wave_dash_and_middle_dot_breaks() {
+        for strictness in [
+            LineBreakStrictnessMode::Normal,
+            LineBreakStrictnessMode::Loose,
+        ] {
+            let cfg = LineBreakConfig {
+                line_break: strictness,
+                ja_zh_locale: true,
+                ..LineBreakConfig::default()
+            };
+            let mut breaks = Vec::new();
+            line_break_opportunities_configured(
+                "\u{3042}\u{301c}\u{3044}",
+                false,
+                cfg,
+                &mut breaks,
+            );
+            assert!(
+                breaks.iter().any(|item| item.byte_offset == 3),
+                "{strictness:?} wave dash breaks={breaks:?}"
+            );
+        }
+        let loose = LineBreakConfig {
+            line_break: LineBreakStrictnessMode::Loose,
+            ja_zh_locale: true,
+            ..LineBreakConfig::default()
+        };
+        let mut breaks = Vec::new();
+        line_break_opportunities_configured("\u{3042}\u{30fb}\u{3044}", false, loose, &mut breaks);
+        assert!(
+            breaks.iter().any(|item| item.byte_offset == 3),
+            "loose middle dot breaks={breaks:?}"
+        );
     }
 
     #[test]

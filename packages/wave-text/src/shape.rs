@@ -236,12 +236,17 @@ impl WordShapeCache {
     }
 
     #[inline]
-    fn lookup(&self, key: WordShapeKey, params: &ShapeRunParams<'_>) -> Option<WordShapeEntry> {
+    fn lookup(
+        &self,
+        key: WordShapeKey,
+        params: &ShapeRunParams<'_>,
+        variation: u64,
+    ) -> Option<WordShapeEntry> {
         let entry = *self.entries.get(&key)?;
         if entry.font_id != params.font_id
             || entry.font_generation != params.font_generation
             || entry.flags != word_shape_flags(params)
-            || entry.variation_key != variation_key(params)
+            || entry.variation_key != variation
             || self.word_str(entry) != params.text
         {
             return None;
@@ -255,6 +260,7 @@ impl WordShapeCache {
         params: &ShapeRunParams<'_>,
         glyphs: &[ShapedGlyph],
         advance: f32,
+        variation: u64,
     ) {
         let word = params.text;
         let (Ok(word_len), Ok(glyph_len)) =
@@ -289,7 +295,7 @@ impl WordShapeCache {
             word_len,
             glyph_len,
             flags: word_shape_flags(params),
-            variation_key: variation_key(params),
+            variation_key: variation,
         };
         if let std::collections::hash_map::Entry::Occupied(mut occupied) = self.entries.entry(key) {
             occupied.insert(entry);
@@ -358,12 +364,13 @@ impl WordAdvanceCache {
         key: WordShapeKey,
         params: &ShapeRunParams<'_>,
         trim_local_offset: usize,
+        variation: u64,
     ) -> Option<(f32, f32)> {
         let entry = *self.entries.get(&key)?;
         if entry.font_id != params.font_id
             || entry.font_generation != params.font_generation
             || entry.flags != word_shape_flags(params)
-            || entry.variation_key != variation_key(params)
+            || entry.variation_key != variation
             || self.word_str(entry) != params.text
         {
             return None;
@@ -384,6 +391,7 @@ impl WordAdvanceCache {
         trim_local_offset: usize,
         unit_advance: f32,
         unit_trailing: f32,
+        variation: u64,
     ) {
         let word = params.text;
         let Ok(word_len) = u16::try_from(word.len()) else {
@@ -406,7 +414,7 @@ impl WordAdvanceCache {
             word_len,
             trim_len,
             flags: word_shape_flags(params),
-            variation_key: variation_key(params),
+            variation_key: variation,
         };
         self.entries.insert(key, entry);
     }
@@ -417,11 +425,18 @@ impl WordAdvanceCache {
     }
 }
 
+struct BaseFontEntry {
+    font: Option<Font>,
+    has_wght: bool,
+    has_opsz: bool,
+}
+
 /// Stateful text shaper with a bounded global word-shape cache.
 pub struct Shaper {
     cache: WordShapeCache,
     advance_cache: WordAdvanceCache,
     buffer: Buffer,
+    base_font_cache: FxHashMap<(u32, u32, u32), BaseFontEntry>,
     font_cache: FxHashMap<(u32, u32, u32, u64), Font>,
     plan_cache: FxHashMap<PlanKey, ShapePlan>,
 }
@@ -454,6 +469,7 @@ impl Shaper {
             cache: WordShapeCache::new(max_entries),
             advance_cache: WordAdvanceCache::new(),
             buffer: Buffer::new(),
+            base_font_cache: FxHashMap::default(),
             font_cache: FxHashMap::default(),
             plan_cache: FxHashMap::default(),
         }
@@ -464,9 +480,9 @@ impl Shaper {
         let Ok(glyph_start) = u32::try_from(out.glyphs.len()) else {
             return;
         };
-        let cache_key = self.cache_key_for(&params);
-        if let Some(key) = cache_key {
-            if let Some(entry) = self.cache.lookup(key, &params) {
+        let cache_entry = self.cache_entry_params(&params, false);
+        if let Some((key, variation)) = cache_entry {
+            if let Some(entry) = self.cache.lookup(key, &params, variation) {
                 let advance = append_cached_glyphs(out, self.cache.glyph_slice(entry), params);
                 self.cache.hits = self.cache.hits.saturating_add(1);
                 out.runs.push(build_run(params, glyph_start, advance, out));
@@ -475,9 +491,10 @@ impl Shaper {
             self.cache.misses = self.cache.misses.saturating_add(1);
         }
         let unit_advance = self.shape_unit_glyphs(&params, out);
-        if let Some(key) = cache_key {
+        if let Some((key, variation)) = cache_entry {
             let added = out.glyphs.get(glyph_start as usize..).unwrap_or(&[]);
-            self.cache.insert(key, &params, added, unit_advance);
+            self.cache
+                .insert(key, &params, added, unit_advance, variation);
         }
         let advance = scale_glyphs(&mut out.glyphs[glyph_start as usize..], params);
         out.runs.push(build_run(params, glyph_start, advance, out));
@@ -542,17 +559,18 @@ impl Shaper {
         if params.font_bytes.is_empty() {
             return measure_fallback_advance(&params, trim_local_offset);
         }
-        let Some(key) = self.cache_key_for_inner(&params, known_single_word) else {
+        let Some((key, variation)) = self.cache_entry_params(&params, known_single_word) else {
             return self.measure_uncached_advance(params, trim_local_offset, scratch);
         };
         if let Some((unit_advance, unit_trailing)) =
-            self.advance_cache.lookup(key, &params, trim_local_offset)
+            self.advance_cache
+                .lookup(key, &params, trim_local_offset, variation)
         {
             self.advance_cache.hits = self.advance_cache.hits.saturating_add(1);
             let scale = params.font_size_px;
             return (unit_advance * scale, unit_trailing * scale);
         }
-        if let Some(entry) = self.cache.lookup(key, &params) {
+        if let Some(entry) = self.cache.lookup(key, &params, variation) {
             self.cache.hits = self.cache.hits.saturating_add(1);
             let unit_trailing = if trim_local_offset >= params.text.len() {
                 0.0
@@ -569,6 +587,7 @@ impl Shaper {
                 trim_local_offset,
                 entry.advance,
                 unit_trailing,
+                variation,
             );
             let scale = params.font_size_px;
             return (entry.advance * scale, unit_trailing * scale);
@@ -586,8 +605,14 @@ impl Shaper {
         );
         scratch.glyphs.truncate(mark);
         scratch.runs.truncate(run_mark);
-        self.advance_cache
-            .insert(key, &params, trim_local_offset, unit_advance, unit_trailing);
+        self.advance_cache.insert(
+            key,
+            &params,
+            trim_local_offset,
+            unit_advance,
+            unit_trailing,
+            variation,
+        );
         let scale = params.font_size_px;
         (unit_advance * scale, unit_trailing * scale)
     }
@@ -624,6 +649,8 @@ impl Shaper {
         self.cache.clear();
         self.advance_cache.clear();
         self.plan_cache.clear();
+        self.font_cache.clear();
+        self.base_font_cache.clear();
         self.buffer = Buffer::new();
     }
 
@@ -640,17 +667,29 @@ impl Shaper {
         self.cache.misses.saturating_add(self.advance_cache.misses)
     }
 
+    #[cfg(test)]
     #[inline]
-    fn cache_key_for(&self, params: &ShapeRunParams<'_>) -> Option<WordShapeKey> {
+    fn cache_key_for(&mut self, params: &ShapeRunParams<'_>) -> Option<WordShapeKey> {
         self.cache_key_for_inner(params, false)
     }
 
+    #[cfg(test)]
     #[inline]
     fn cache_key_for_inner(
-        &self,
+        &mut self,
         params: &ShapeRunParams<'_>,
         known_single_word: bool,
     ) -> Option<WordShapeKey> {
+        self.cache_entry_params(params, known_single_word)
+            .map(|(key, _)| key)
+    }
+
+    #[inline]
+    fn cache_entry_params(
+        &mut self,
+        params: &ShapeRunParams<'_>,
+        known_single_word: bool,
+    ) -> Option<(WordShapeKey, u64)> {
         let text = params.text;
         if self.cache.max_entries == 0
             || text.is_empty()
@@ -666,14 +705,63 @@ impl Shaper {
                 return None;
             }
         }
-        Some(word_shape_key(params, text, variation_key(params)))
+        let variation = self.variation_key(params);
+        Some((word_shape_key(params, text, variation), variation))
+    }
+
+    fn base_font_for(&mut self, params: &ShapeRunParams<'_>) -> &BaseFontEntry {
+        let key = (params.font_id, params.font_generation, params.face_index);
+        if !self.base_font_cache.contains_key(&key) {
+            if self.base_font_cache.len() >= 16 {
+                self.base_font_cache.clear();
+                self.font_cache.clear();
+            }
+            let entry = match Font::new(params.font_bytes.to_vec(), params.face_index) {
+                Some(font) => {
+                    let axes = font.axes();
+                    let has_wght = axes.get_by_tag(WGHT_TAG).is_some();
+                    let has_opsz = axes.get_by_tag(OPSZ_TAG).is_some();
+                    BaseFontEntry {
+                        font: Some(font),
+                        has_wght,
+                        has_opsz,
+                    }
+                }
+                None => BaseFontEntry {
+                    font: None,
+                    has_wght: false,
+                    has_opsz: false,
+                },
+            };
+            self.base_font_cache.insert(key, entry);
+        }
+        self.base_font_cache
+            .get(&key)
+            .expect("base font cache entry")
+    }
+
+    fn variation_key(&mut self, params: &ShapeRunParams<'_>) -> u64 {
+        if params.font_bytes.is_empty() {
+            return 0;
+        }
+        let entry = self.base_font_for(params);
+        let (has_wght, has_opsz) = (entry.has_wght, entry.has_opsz);
+        variation_key_for(params, has_wght, has_opsz)
     }
 
     fn shape_unit_glyphs(&mut self, params: &ShapeRunParams<'_>, out: &mut ShapedBuffer) -> f32 {
         if params.font_bytes.is_empty() {
             return shape_fallback_units(params, out);
         }
-        let variation = variation_key(params);
+        let base_key = (params.font_id, params.font_generation, params.face_index);
+        let (has_wght, has_opsz, has_base) = {
+            let entry = self.base_font_for(params);
+            (entry.has_wght, entry.has_opsz, entry.font.is_some())
+        };
+        if !has_base {
+            return shape_fallback_units(params, out);
+        }
+        let variation = variation_key_for(params, has_wght, has_opsz);
         let font_key = (
             params.font_id,
             params.font_generation,
@@ -684,11 +772,15 @@ impl Shaper {
             if self.font_cache.len() >= 16 {
                 self.font_cache.clear();
             }
-            let Some(base) = Font::new(params.font_bytes.to_vec(), params.face_index) else {
+            let Some(base) = self
+                .base_font_cache
+                .get(&base_key)
+                .and_then(|entry| entry.font.as_ref())
+            else {
                 return shape_fallback_units(params, out);
             };
-            self.font_cache
-                .insert(font_key, apply_variations(base, params));
+            let instance = apply_variations(base, params, has_wght, has_opsz);
+            self.font_cache.insert(font_key, instance);
         }
         let Some(font) = self.font_cache.get(&font_key) else {
             return shape_fallback_units(params, out);
@@ -794,90 +886,55 @@ fn shape_features(params: &ShapeRunParams<'_>) -> SmallVec<[Feature; 3]> {
     features
 }
 
-fn apply_variations(font: Font, params: &ShapeRunParams<'_>) -> Font {
-    let axes = font.axes();
+fn apply_variations(
+    font: &Font,
+    params: &ShapeRunParams<'_>,
+    has_wght: bool,
+    has_opsz: bool,
+) -> Font {
     let mut variations: SmallVec<[(Tag, f32); 2]> = SmallVec::new();
-    if axes.get_by_tag(WGHT_TAG).is_some() && params.options.weight.is_finite() {
+    if has_wght && params.options.weight.is_finite() {
         variations.push((WGHT_TAG, params.options.weight));
     }
-    if params.options.optical_size
-        && axes.get_by_tag(OPSZ_TAG).is_some()
-        && params.font_size_px.is_finite()
-    {
+    if has_opsz && params.options.optical_size && params.font_size_px.is_finite() {
         variations.push((OPSZ_TAG, params.font_size_px));
     }
     if variations.is_empty() {
-        return font;
+        return font.clone();
     }
     font.instance_builder().variations(variations).build()
 }
 
-fn variation_key(params: &ShapeRunParams<'_>) -> u64 {
-    if !has_fvar_table(params.font_bytes, params.face_index) {
+fn variation_key_for(params: &ShapeRunParams<'_>, has_wght: bool, has_opsz: bool) -> u64 {
+    if !has_wght && !has_opsz {
         return 0;
     }
-    let weight = if params.options.weight.is_finite() {
-        params.options.weight
-    } else {
-        DEFAULT_WEIGHT
-    };
-    let opsz = if params.options.optical_size && params.font_size_px.is_finite() {
-        params.font_size_px
-    } else {
-        0.0
-    };
-    (u64::from(weight.to_bits()) << 32) | u64::from(opsz.to_bits())
-}
-
-fn has_fvar_table(bytes: &[u8], face_index: u32) -> bool {
-    if bytes.len() < 12 {
-        return false;
-    }
-    let sfnt_offset = if bytes.starts_with(b"ttcf") {
-        let count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if face_index >= count {
-            return false;
-        }
-        let Some(pos) = 12usize.checked_add((face_index as usize).saturating_mul(4)) else {
-            return false;
+    let weight_bits = if has_wght {
+        let weight = if params.options.weight.is_finite() {
+            params.options.weight
+        } else {
+            DEFAULT_WEIGHT
         };
-        let Some(raw) = bytes.get(pos..pos.saturating_add(4)) else {
-            return false;
-        };
-        u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize
+        weight.to_bits()
     } else {
         0
     };
-    let Some(header) = bytes.get(sfnt_offset..sfnt_offset.saturating_add(12)) else {
-        return false;
+    let opsz_bits = if has_opsz && params.options.optical_size && params.font_size_px.is_finite() {
+        params.font_size_px.to_bits()
+    } else {
+        0
     };
-    let num_tables = u16::from_be_bytes([header[4], header[5]]) as usize;
-    let Some(records_start) = sfnt_offset.checked_add(12) else {
-        return false;
-    };
-    let Some(records_len) = num_tables.checked_mul(16) else {
-        return false;
-    };
-    let Some(records_end) = records_start.checked_add(records_len) else {
-        return false;
-    };
-    let Some(records) = bytes.get(records_start..records_end) else {
-        return false;
-    };
-    records
-        .chunks_exact(16)
-        .any(|record| &record[..4] == b"fvar")
+    (u64::from(weight_bits) << 32) | u64::from(opsz_bits)
 }
 
 fn hash_word(text: &str) -> u64 {
     let bytes = text.as_bytes();
     let mut hash = 0u64;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
         hash = (hash.rotate_left(5) ^ word).wrapping_mul(WORD_KEY_MIX);
     }
-    let remainder = chunks.remainder();
     if !remainder.is_empty() {
         let mut tail = [0u8; 8];
         tail[..remainder.len()].copy_from_slice(remainder);
@@ -955,7 +1012,7 @@ fn build_unit_glyph(
         x_advance: position.x_advance as f32 * unit_scale,
         y_advance,
         x_offset: position.x_offset as f32 * unit_scale,
-        y_offset: position.y_offset as f32 * unit_scale,
+        y_offset: -(position.y_offset as f32) * unit_scale,
         flags,
     }
 }
@@ -1186,9 +1243,13 @@ fn push_fallback_unit_glyph(
 #[cfg(test)]
 mod tests {
     use super::{
-        contains_whitespace, ShapedBuffer, ShapedGlyph, ShapeRunOptions, ShapeRunParams, Shaper,
+        build_unit_glyph, contains_whitespace, ShapedBuffer, ShapedGlyph, ShapeRunOptions,
+        ShapeRunParams, Shaper,
     };
-    use harfrust::{shape, Buffer, Direction, Font, ShapeOptions, ShapePlan, ShaperFont};
+    use harfrust::{
+        shape, Buffer, Direction, Font, GlyphInfo, GlyphPosition, ShapeOptions, ShapePlan,
+        ShaperFont,
+    };
     use std::mem::size_of;
 
     fn params<'a>(text: &'a str) -> ShapeRunParams<'a> {
@@ -1523,14 +1584,28 @@ mod tests {
             shaper.shape_run(variant, &mut out);
         }
         assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (5, 5));
-        assert!(shaper.cache.lookup(base_key, &base).is_some());
+        let base_variation = shaper.variation_key(&base);
+        assert!(shaper
+            .cache
+            .lookup(base_key, &base, base_variation)
+            .is_some());
         for &variant in &variants {
-            assert!(shaper.cache.lookup(base_key, &variant).is_none());
+            let variation = shaper.variation_key(&variant);
+            assert!(shaper.cache.lookup(base_key, &variant, variation).is_none());
         }
-        shaper.advance_cache.insert(base_key, &base, 0, 1.0, 0.5);
-        assert!(shaper.advance_cache.lookup(base_key, &base, 0).is_some());
+        shaper
+            .advance_cache
+            .insert(base_key, &base, 0, 1.0, 0.5, base_variation);
+        assert!(shaper
+            .advance_cache
+            .lookup(base_key, &base, 0, base_variation)
+            .is_some());
         for &variant in &variants {
-            assert!(shaper.advance_cache.lookup(base_key, &variant, 0).is_none());
+            let variation = shaper.variation_key(&variant);
+            assert!(shaper
+                .advance_cache
+                .lookup(base_key, &variant, 0, variation)
+                .is_none());
         }
     }
 
@@ -1768,6 +1843,97 @@ mod tests {
         ascii.word_spacing = 3.0;
         let out = shape_one(&mut shaper, ascii);
         assert_eq!(out.runs[0].advance, 21.0);
+    }
+
+    #[test]
+    fn build_unit_glyph_negates_harfrust_y_offset_for_both_directions() {
+        let info = GlyphInfo::default();
+        let mut position = GlyphPosition::default();
+        position.x_advance = 500;
+        position.y_advance = -1000;
+        position.x_offset = 100;
+        position.y_offset = 250;
+        for is_vertical in [false, true] {
+            let mut p = params("a");
+            p.is_vertical = is_vertical;
+            let glyph = build_unit_glyph(&info, &position, 0.001, &p);
+            assert!((glyph.x_offset - 0.1).abs() < 1e-5);
+            assert!((glyph.y_offset + 0.25).abs() < 1e-5, "{is_vertical}");
+            let expected_advance = if is_vertical { 1.0 } else { -1.0 };
+            assert!((glyph.y_advance - expected_advance).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn combining_acute_shapes_above_baseline_with_negative_y_offset() {
+        let Some(font_bytes) =
+            real_font_bytes("Arimo.ttf").or_else(|| real_font_bytes("NotoSans.ttf"))
+        else {
+            return;
+        };
+        let mut shaper = Shaper::new();
+        for is_vertical in [false, true] {
+            let mut p = params("a\u{0301}");
+            p.font_id = 7;
+            p.font_bytes = &font_bytes;
+            p.font_size_px = 16.0;
+            p.is_vertical = is_vertical;
+            let out = shape_one(&mut shaper, p);
+            let mark = out
+                .glyphs
+                .iter()
+                .find(|glyph| glyph.cluster == 1)
+                .expect("combining mark glyph");
+            assert!(
+                mark.y_offset < 0.0,
+                "vertical={is_vertical} y_offset={}",
+                mark.y_offset
+            );
+        }
+    }
+
+    #[test]
+    fn variation_key_ignores_absent_opsz_axis() {
+        let Some(font_bytes) =
+            real_font_bytes("NotoSans.ttf").or_else(|| real_font_bytes("Arimo.ttf"))
+        else {
+            return;
+        };
+        let base = Font::new(font_bytes.clone(), 0).expect("font parses");
+        let axes = base.axes();
+        let has_wght = axes.get_by_tag(harfrust::Tag::new(b"wght")).is_some();
+        let has_opsz = axes.get_by_tag(harfrust::Tag::new(b"opsz")).is_some();
+        assert!(has_wght && !has_opsz, "expected wght-only variable font");
+        let mut shaper = Shaper::new();
+        let mut keys = Vec::new();
+        for size in [12.0_f32, 16.0, 24.0] {
+            let mut p = params("hello");
+            p.font_id = 7;
+            p.font_bytes = &font_bytes;
+            p.font_size_px = size;
+            keys.push(shaper.variation_key(&p));
+        }
+        assert_eq!(keys[0], keys[1]);
+        assert_eq!(keys[1], keys[2]);
+    }
+
+    #[test]
+    fn release_scratch_clears_cached_fonts() {
+        let Some(font_bytes) =
+            real_font_bytes("NotoSans.ttf").or_else(|| real_font_bytes("Arimo.ttf"))
+        else {
+            return;
+        };
+        let mut shaper = Shaper::new();
+        let mut p = params("hello");
+        p.font_id = 7;
+        p.font_bytes = &font_bytes;
+        p.font_size_px = 16.0;
+        shape_one(&mut shaper, p);
+        assert!(!shaper.font_cache.is_empty() && !shaper.base_font_cache.is_empty());
+        shaper.release_scratch();
+        assert!(shaper.font_cache.is_empty());
+        assert!(shaper.base_font_cache.is_empty());
     }
 
     #[test]

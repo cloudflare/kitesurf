@@ -78,7 +78,9 @@ impl ReplayState {
     }
 
     fn push(&mut self, segment: &BreakSegment, max_width: f32) {
-        if self.line_open && self.line_width + segment.width > max_width + FIT_SLACK {
+        if self.line_open
+            && self.line_width + segment.width - segment.trailing_ws_width > max_width + FIT_SLACK
+        {
             self.finish_line();
         }
         if self.line_open {
@@ -482,6 +484,18 @@ mod tests {
                 .expect("segments summarize");
         assert_eq!(summary.replay_line_breaks(99.9995).line_count, 1);
         assert_eq!(summary.replay_line_breaks(99.998).line_count, 2);
+    }
+
+    #[test]
+    fn replay_ignores_trailing_whitespace_when_fitting_line_end() {
+        let segments = [word(0, 4, 60.0, 10.0, false), word(4, 8, 50.0, 10.0, false)];
+        let summary =
+            SummarizedInline::build_summary(&segments, 0.0, LINE_HEIGHT, ASCENT, DESCENT, 8, false)
+                .expect("segments summarize");
+        let replayed = summary.replay_line_breaks(100.0);
+        assert_eq!(replayed.line_count, 1);
+        assert_eq!(replayed.max_line_width, 100.0);
+        assert_eq!(summary.replay_line_breaks(99.0).line_count, 2);
     }
 
     #[test]
