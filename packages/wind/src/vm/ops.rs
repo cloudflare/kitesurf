@@ -238,20 +238,7 @@ pub(crate) fn to_string_value(vm: &mut Vm, value: Value) -> Result<Value, JsErro
 }
 
 fn format_number(number: f64) -> String {
-    if number.is_nan() {
-        return "NaN".to_owned();
-    }
-    if number == 0.0 {
-        return "0".to_owned();
-    }
-    if number.is_infinite() {
-        return if number.is_sign_negative() {
-            "-Infinity".to_owned()
-        } else {
-            "Infinity".to_owned()
-        };
-    }
-    format!("{number}")
+    crate::builtins::number_ops::number_to_string(number, 10)
 }
 
 /// Converts a runtime property key value into an interned atom.
