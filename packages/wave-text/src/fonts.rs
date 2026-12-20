@@ -179,7 +179,9 @@ pub struct RegisteredFont {
     weight_min: f32,
     weight_max: f32,
     style: FontStyle,
-    stretch: f32,
+    stretch_min: f32,
+    stretch_max: f32,
+    slant_range: Option<(f32, f32)>,
     unicode_ranges: Arc<[(u32, u32)]>,
     ascii_mask: [u64; 2],
     unit_metrics: FontMetrics,
@@ -338,7 +340,17 @@ impl FontRegistry {
                     .ok_or(FontError::MissingFamilyName)?,
             };
             let attributes = font.attributes();
+            let wght_axis = variation_axis(&font, Tag::new(b"wght"));
+            let slnt_axis = if explicit_face && desc.style.is_none() {
+                variation_axis(&font, Tag::new(b"slnt"))
+            } else {
+                None
+            };
+            let slant_range = slnt_axis.and_then(|(min, max)| slant_range_from_slnt(min, max));
             let style = desc.style.unwrap_or_else(|| {
+                if let Some((_, max)) = slant_range {
+                    return FontStyle::Oblique(max);
+                }
                 if explicit_face {
                     return FontStyle::Normal;
                 }
@@ -350,13 +362,6 @@ impl FontRegistry {
                     }
                 }
             });
-            let mut wght_axis = None;
-            for axis in font.axes().iter() {
-                if axis.tag() == Tag::new(b"wght") {
-                    wght_axis = Some((axis.min_value(), axis.max_value()));
-                    break;
-                }
-            }
             let default_weight = if explicit_face {
                 wght_axis.unwrap_or((400.0, 400.0))
             } else {
@@ -375,13 +380,24 @@ impl FontRegistry {
             } else {
                 (weight_max, weight_min)
             };
-            let stretch = sanitize_stretch(desc.stretch.unwrap_or_else(|| {
-                if explicit_face {
-                    100.0
-                } else {
-                    attributes.stretch.percentage()
+            let wdth_axis = if explicit_face && desc.stretch.is_none() {
+                variation_axis(&font, Tag::new(b"wdth")).filter(|&(min, max)| min < max)
+            } else {
+                None
+            };
+            let (stretch_min, stretch_max) = match wdth_axis {
+                Some((min, max)) => (sanitize_stretch(min), sanitize_stretch(max)),
+                None => {
+                    let stretch = sanitize_stretch(desc.stretch.unwrap_or_else(|| {
+                        if explicit_face {
+                            100.0
+                        } else {
+                            attributes.stretch.percentage()
+                        }
+                    }));
+                    (stretch, stretch)
                 }
-            }));
+            };
             let index = start + face_index as usize;
             ids.push(FontId::from_index(index as u32).ok_or(FontError::TooManyFonts)?);
             let unit_metrics = unit_metrics_for(&font);
@@ -393,7 +409,9 @@ impl FontRegistry {
                 weight_min,
                 weight_max,
                 style,
-                stretch,
+                stretch_min,
+                stretch_max,
+                slant_range,
                 unicode_ranges: Arc::clone(&unicode_ranges),
                 ascii_mask,
                 unit_metrics,
@@ -501,7 +519,7 @@ impl FontRegistry {
             weight: sanitize_weight(weight).clamp(face.weight_min, face.weight_max),
             synthetic_bold: weight >= SYNTHETIC_BOLD_THRESHOLD
                 && face.weight_max < SYNTHETIC_BOLD_THRESHOLD,
-            synthetic_oblique: style != FontStyle::Normal && face.style == FontStyle::Normal,
+            synthetic_oblique: synthetic_oblique_for(face, style),
         })
     }
 
@@ -512,7 +530,7 @@ impl FontRegistry {
             weight: sanitize_weight(weight).clamp(face.weight_min, face.weight_max),
             synthetic_bold: weight >= SYNTHETIC_BOLD_THRESHOLD
                 && face.weight_max < SYNTHETIC_BOLD_THRESHOLD,
-            synthetic_oblique: style != FontStyle::Normal && face.style == FontStyle::Normal,
+            synthetic_oblique: synthetic_oblique_for(face, style),
         })
     }
 
@@ -628,10 +646,40 @@ fn face_match_scores(
     stretch: f32,
 ) -> (f32, f32, f32) {
     (
-        stretch_match_score(stretch, font.stretch),
-        style_match_score(style, font.style),
+        stretch_match_score_range(stretch, font.stretch_min, font.stretch_max),
+        font_style_match_score(style, font),
         weight_match_score_range(weight, font.weight_min, font.weight_max),
     )
+}
+
+fn variation_axis(font: &FontRef<'_>, tag: Tag) -> Option<(f32, f32)> {
+    font.axes()
+        .iter()
+        .find(|axis| axis.tag() == tag)
+        .map(|axis| (axis.min_value(), axis.max_value()))
+}
+
+fn slant_range_from_slnt(min: f32, max: f32) -> Option<(f32, f32)> {
+    if !min.is_finite() || !max.is_finite() || min >= max {
+        return None;
+    }
+    let css_min = (-max).clamp(-MAX_OBLIQUE_DEG, MAX_OBLIQUE_DEG);
+    let css_max = (-min).clamp(-MAX_OBLIQUE_DEG, MAX_OBLIQUE_DEG);
+    (css_min < css_max).then_some((css_min, css_max))
+}
+
+fn synthetic_oblique_for(font: &RegisteredFont, requested: FontStyle) -> bool {
+    if requested == FontStyle::Normal {
+        return false;
+    }
+    match font.slant_range {
+        Some((min, max)) => match normalize_style(requested) {
+            FontStyle::Oblique(angle) => angle < min || angle > max,
+            FontStyle::Italic => max <= 0.0,
+            FontStyle::Normal => false,
+        },
+        None => font.style == FontStyle::Normal,
+    }
 }
 
 fn score_order(a: (f32, f32, f32), b: (f32, f32, f32)) -> std::cmp::Ordering {
@@ -866,16 +914,16 @@ fn weight_match_score_range(requested: f32, min: f32, max: f32) -> f32 {
         weight_match_score(requested, max)
     }
 }
+fn normalize_stretch(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(50.0, 200.0)
+    } else {
+        100.0
+    }
+}
 fn stretch_match_score(requested: f32, candidate: f32) -> f32 {
-    let normalize = |value: f32| {
-        if value.is_finite() && value > 0.0 {
-            value.clamp(50.0, 200.0)
-        } else {
-            100.0
-        }
-    };
-    let requested = normalize(requested);
-    let candidate = normalize(candidate);
+    let requested = normalize_stretch(requested);
+    let candidate = normalize_stretch(candidate);
     if candidate == requested {
         return 0.0;
     }
@@ -892,16 +940,51 @@ fn stretch_match_score(requested: f32, candidate: f32) -> f32 {
     };
     tier as f32 * STRETCH_TIER_SCALE + distance
 }
-fn style_match_score(requested: FontStyle, candidate: FontStyle) -> f32 {
-    let normalize = |style| match style {
+fn stretch_match_score_range(requested: f32, min: f32, max: f32) -> f32 {
+    let requested = normalize_stretch(requested);
+    if min <= requested && requested <= max {
+        return 0.0;
+    }
+    if requested < min {
+        stretch_match_score(requested, min)
+    } else {
+        stretch_match_score(requested, max)
+    }
+}
+fn normalize_style(style: FontStyle) -> FontStyle {
+    match style {
         FontStyle::Oblique(angle) if angle.is_finite() => {
             FontStyle::Oblique(angle.clamp(-MAX_OBLIQUE_DEG, MAX_OBLIQUE_DEG))
         }
         FontStyle::Oblique(_) => FontStyle::Oblique(0.0),
         other => other,
-    };
-    let requested = normalize(requested);
-    let candidate = normalize(candidate);
+    }
+}
+fn font_style_match_score(requested: FontStyle, font: &RegisteredFont) -> f32 {
+    match font.slant_range {
+        Some((min, max)) => variable_style_match_score(requested, min, max),
+        None => style_match_score(requested, font.style),
+    }
+}
+fn variable_style_match_score(requested: FontStyle, min: f32, max: f32) -> f32 {
+    let requested = normalize_style(requested);
+    match requested {
+        FontStyle::Normal if min <= 0.0 && 0.0 <= max => 0.0,
+        FontStyle::Normal => {
+            style_match_score(requested, FontStyle::Oblique(0.0_f32.clamp(min, max)))
+        }
+        FontStyle::Oblique(angle) => {
+            style_match_score(requested, FontStyle::Oblique(angle.clamp(min, max)))
+        }
+        FontStyle::Italic => style_match_score(
+            requested,
+            FontStyle::Oblique(DEFAULT_OBLIQUE_DEG.clamp(min, max)),
+        ),
+    }
+}
+fn style_match_score(requested: FontStyle, candidate: FontStyle) -> f32 {
+    let requested = normalize_style(requested);
+    let candidate = normalize_style(candidate);
     if requested == candidate {
         return 0.0;
     }
@@ -950,8 +1033,9 @@ fn oblique_candidate_rank(requested: f32, candidate: f32, is_italic: bool) -> (u
 #[cfg(test)]
 mod tests {
     use super::{
-        metrics_from_skrifa, sanitize_size, style_match_score, validate_woff2_bounds,
-        weight_match_score, FontError, FontFaceDescriptors, FontFamilyRef, FontId, FontRegistry,
+        font_style_match_score, metrics_from_skrifa, sanitize_size, stretch_match_score_range,
+        style_match_score, validate_woff2_bounds, weight_match_score, FontError,
+        FontFaceDescriptors, FontFamilyRef, FontId, FontRegistry,
         FontStyle::{Italic, Normal, Oblique},
         FontWeight, GenericFamily, UnicodeRange, MAX_FONT_BYTES, MAX_TOTAL_FONT_BYTES,
     };
@@ -1135,7 +1219,7 @@ mod tests {
             .expect("explicit italic-named face registers");
         let face = &registry.fonts[0];
         assert_eq!(face.style, Normal);
-        assert_eq!(face.stretch, 100.0);
+        assert_eq!((face.stretch_min, face.stretch_max), (100.0, 100.0));
         assert_eq!((face.weight_min, face.weight_max), (400.0, 400.0));
 
         let Some(variable_bytes) = real_font_bytes("InterVariable.ttf") else {
@@ -1146,7 +1230,7 @@ mod tests {
             .expect("variable face registers");
         let variable = &registry.fonts[1];
         assert_eq!(variable.style, Normal);
-        assert_eq!(variable.stretch, 100.0);
+        assert_eq!((variable.stretch_min, variable.stretch_max), (100.0, 100.0));
         assert_eq!((variable.weight_min, variable.weight_max), (100.0, 900.0));
 
         let mut system = FontRegistry::new();
@@ -1155,7 +1239,10 @@ mod tests {
             .expect("system face registers");
         let system_face = &system.fonts[0];
         assert_eq!(system_face.style, Italic);
-        assert_eq!(system_face.stretch, 100.0);
+        assert_eq!(
+            (system_face.stretch_min, system_face.stretch_max),
+            (100.0, 100.0)
+        );
         assert_eq!(
             (system_face.weight_min, system_face.weight_max),
             (400.0, 400.0)
@@ -1811,5 +1898,217 @@ mod tests {
             )
             .expect("native resolves");
         assert!(!native.synthetic_bold && !native.synthetic_oblique);
+    }
+
+    fn encode_fixed(value: f32) -> [u8; 4] {
+        ((value * 65536.0).round() as i32).to_be_bytes()
+    }
+
+    fn build_variable_font(axes: &[(&[u8; 4], f32, f32, f32)]) -> Vec<u8> {
+        let fvar_len = 16 + axes.len() * 20;
+        let table_offset = 28usize;
+        let mut out = Vec::with_capacity(table_offset + fvar_len);
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&[0u8; 6]);
+        out.extend_from_slice(b"fvar");
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(table_offset as u32).to_be_bytes());
+        out.extend_from_slice(&(fvar_len as u32).to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&16u16.to_be_bytes());
+        out.extend_from_slice(&2u16.to_be_bytes());
+        out.extend_from_slice(&(axes.len() as u16).to_be_bytes());
+        out.extend_from_slice(&20u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        for (tag, min, default, max) in axes {
+            out.extend_from_slice(*tag);
+            out.extend_from_slice(&encode_fixed(*min));
+            out.extend_from_slice(&encode_fixed(*default));
+            out.extend_from_slice(&encode_fixed(*max));
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+        }
+        out
+    }
+
+    fn build_static_font() -> Vec<u8> {
+        let mut out = Vec::with_capacity(12);
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&[0u8; 6]);
+        out
+    }
+
+    #[test]
+    fn explicit_font_face_reads_variable_slant_and_width_axes() {
+        let bytes =
+            build_variable_font(&[(b"slnt", -10.0, 0.0, 0.0), (b"wdth", 75.0, 100.0, 125.0)]);
+        let mut registry = FontRegistry::new();
+        let ids = registry
+            .register_font_with_descriptors(
+                bytes,
+                FontFaceDescriptors {
+                    family: Some("Variable".into()),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("variable face registers");
+        let face = &registry.fonts[0];
+        assert_eq!(face.style, Oblique(10.0));
+        assert_eq!(face.slant_range, Some((0.0, 10.0)));
+        assert_eq!((face.stretch_min, face.stretch_max), (75.0, 125.0));
+        assert_eq!((face.weight_min, face.weight_max), (400.0, 400.0));
+        assert_eq!(font_style_match_score(Normal, face), 0.0);
+        assert_eq!(font_style_match_score(Oblique(5.0), face), 0.0);
+        assert_eq!(font_style_match_score(Oblique(10.0), face), 0.0);
+        assert!(font_style_match_score(Oblique(20.0), face) > 0.0);
+        assert!(font_style_match_score(Italic, face) < style_match_score(Italic, Normal));
+        let resolve = |style, stretch| {
+            registry
+                .resolve_detailed(
+                    &["Variable"],
+                    GenericFamily::SansSerif,
+                    400.0,
+                    style,
+                    stretch,
+                    None,
+                )
+                .expect("variable face resolves")
+        };
+        assert_eq!(resolve(Normal, 100.0).id, ids[0]);
+        assert!(!resolve(Normal, 100.0).synthetic_oblique);
+        assert!(!resolve(Oblique(5.0), 80.0).synthetic_oblique);
+        assert!(!resolve(Oblique(10.0), 125.0).synthetic_oblique);
+        assert!(resolve(Oblique(20.0), 100.0).synthetic_oblique);
+        assert!(!resolve(Italic, 100.0).synthetic_oblique);
+    }
+
+    #[test]
+    fn variable_width_and_slant_ranges_drive_matching() {
+        assert_eq!(stretch_match_score_range(100.0, 75.0, 125.0), 0.0);
+        assert_eq!(stretch_match_score_range(75.0, 75.0, 125.0), 0.0);
+        assert_eq!(stretch_match_score_range(125.0, 75.0, 125.0), 0.0);
+        assert!(stretch_match_score_range(60.0, 75.0, 125.0) > 0.0);
+        assert!(stretch_match_score_range(140.0, 75.0, 125.0) > 0.0);
+
+        let variable =
+            build_variable_font(&[(b"slnt", -10.0, 0.0, 0.0), (b"wdth", 75.0, 100.0, 125.0)]);
+        let mut registry = FontRegistry::new();
+        let variable_id = registry
+            .register_font_with_descriptors(
+                variable,
+                FontFaceDescriptors {
+                    family: Some("Match".into()),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("variable face registers")[0];
+        let static_id = registry
+            .register_font_with_descriptors(
+                build_static_font(),
+                FontFaceDescriptors {
+                    family: Some("Match".into()),
+                    style: Some(Oblique(20.0)),
+                    stretch: Some(100.0),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("static face registers")[0];
+        let select = |style, stretch| {
+            registry
+                .resolve_detailed(
+                    &["Match"],
+                    GenericFamily::SansSerif,
+                    400.0,
+                    style,
+                    stretch,
+                    None,
+                )
+                .expect("face resolves")
+                .id
+        };
+        assert_eq!(select(Normal, 80.0), variable_id);
+        assert_eq!(select(Oblique(5.0), 80.0), variable_id);
+        assert_eq!(select(Oblique(5.0), 125.0), variable_id);
+        assert_eq!(select(Oblique(20.0), 100.0), static_id);
+    }
+
+    #[test]
+    fn explicit_descriptors_and_system_fonts_ignore_variation_axes() {
+        let variable =
+            build_variable_font(&[(b"slnt", -10.0, 0.0, 0.0), (b"wdth", 75.0, 100.0, 125.0)]);
+        let mut overridden = FontRegistry::new();
+        overridden
+            .register_font_with_descriptors(
+                variable.clone(),
+                FontFaceDescriptors {
+                    family: Some("Override".into()),
+                    style: Some(Italic),
+                    stretch: Some(75.0),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("overridden face registers");
+        let face = &overridden.fonts[0];
+        assert_eq!(face.style, Italic);
+        assert_eq!(face.slant_range, None);
+        assert_eq!((face.stretch_min, face.stretch_max), (75.0, 75.0));
+
+        let mut system = FontRegistry::new();
+        system
+            .register_font_inner(
+                variable.clone(),
+                FontFaceDescriptors {
+                    family: Some("System".into()),
+                    ..FontFaceDescriptors::default()
+                },
+                false,
+            )
+            .expect("system face registers");
+        let system_face = &system.fonts[0];
+        assert_eq!(system_face.style, Normal);
+        assert_eq!(system_face.slant_range, None);
+        assert_eq!(
+            (system_face.stretch_min, system_face.stretch_max),
+            (100.0, 100.0)
+        );
+
+        let mut static_face = FontRegistry::new();
+        static_face
+            .register_font_with_descriptors(
+                build_static_font(),
+                FontFaceDescriptors {
+                    family: Some("Static".into()),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("static face registers");
+        let face = &static_face.fonts[0];
+        assert_eq!(face.style, Normal);
+        assert_eq!(face.slant_range, None);
+        assert_eq!((face.stretch_min, face.stretch_max), (100.0, 100.0));
+        assert_eq!((face.weight_min, face.weight_max), (400.0, 400.0));
+
+        let degenerate = build_variable_font(&[
+            (b"slnt", -10.0, -10.0, -10.0),
+            (b"wdth", 100.0, 100.0, 100.0),
+        ]);
+        let mut degenerate_registry = FontRegistry::new();
+        degenerate_registry
+            .register_font_with_descriptors(
+                degenerate,
+                FontFaceDescriptors {
+                    family: Some("Degenerate".into()),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("degenerate face registers");
+        let face = &degenerate_registry.fonts[0];
+        assert_eq!(face.style, Normal);
+        assert_eq!(face.slant_range, None);
+        assert_eq!((face.stretch_min, face.stretch_max), (100.0, 100.0));
     }
 }
