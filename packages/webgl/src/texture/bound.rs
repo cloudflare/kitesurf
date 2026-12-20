@@ -847,6 +847,10 @@ impl TextureSampler for CoarseLodSampler<'_> {
         self.inner.fast_shadow_unit(sampler)
     }
 
+    fn is_missing_2d(&self, sampler: u8) -> bool {
+        self.inner.is_missing_2d(sampler)
+    }
+
     fn sample_2d_16(
         &self,
         sampler: u8,
@@ -1101,6 +1105,10 @@ impl TextureSampler for Grad2DLodSampler<'_> {
 
     fn fast_shadow_unit(&self, sampler: u8) -> Option<crate::shader::ir::FastShadowUnit<'_>> {
         self.inner.fast_shadow_unit(sampler)
+    }
+
+    fn is_missing_2d(&self, sampler: u8) -> bool {
+        self.inner.is_missing_2d(sampler)
     }
 
     #[allow(clippy::too_many_arguments)]

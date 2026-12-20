@@ -297,6 +297,174 @@ pub(super) fn write_sampled_quad_strip(
 }
 
 impl<'a> Raster<'a> {
+    /// Direct scanline blit for a 2-triangle axis-aligned affine `Sampled2D` opaque rect,
+    /// bypassing 32x32 tile load/store and per-quad tap recomputation.
+    #[inline(never)]
+    pub(super) fn try_sampled_opaque_rect_blit(&mut self) -> bool {
+        let Some(TrivialFragment::Sampled2D {
+            sampler_slot,
+            uv_varying_slot,
+        }) = self.ctx.fast_color
+        else {
+            return false;
+        };
+        let [t0, t1] = self.tris else {
+            return false;
+        };
+        if t0.inv_inv_w <= 0.0 || t1.inv_inv_w <= 0.0 {
+            return false;
+        }
+        let mut xmin = f32::INFINITY;
+        let mut xmax = f32::NEG_INFINITY;
+        let mut ymin = f32::INFINITY;
+        let mut ymax = f32::NEG_INFINITY;
+        for p in t0.pos.iter().chain(t1.pos.iter()) {
+            if !p[0].is_finite()
+                || !p[1].is_finite()
+                || p[0].abs() > 16_777_216.0
+                || p[1].abs() > 16_777_216.0
+            {
+                return false;
+            }
+            xmin = xmin.min(p[0]);
+            xmax = xmax.max(p[0]);
+            ymin = ymin.min(p[1]);
+            ymax = ymax.max(p[1]);
+        }
+        if xmin >= xmax
+            || ymin >= ymax
+            || xmin.fract() != 0.0
+            || xmax.fract() != 0.0
+            || ymin.fract() != 0.0
+            || ymax.fract() != 0.0
+        {
+            return false;
+        }
+        let corner_mask = |pts: &[[f32; 2]; 3]| -> Option<u8> {
+            let mut m = 0u8;
+            for p in pts {
+                let cx = if p[0] == xmax {
+                    1u8
+                } else if p[0] == xmin {
+                    0
+                } else {
+                    return None;
+                };
+                let cy = if p[1] == ymax {
+                    1u8
+                } else if p[1] == ymin {
+                    0
+                } else {
+                    return None;
+                };
+                m |= 1u8 << ((cy << 1) | cx);
+            }
+            (m.count_ones() == 3).then_some(m)
+        };
+        let (Some(m0), Some(m1)) = (corner_mask(&t0.pos), corner_mask(&t1.pos)) else {
+            return false;
+        };
+        let shared = m0 & m1;
+        if (m0 | m1) != 0b1111 || (shared != 0b1001 && shared != 0b0110) {
+            return false;
+        }
+        let clip = self.ctx.clip;
+        let x0 = (xmin as i32).max(clip.x).max(0);
+        let y0 = (ymin as i32).max(clip.y).max(0);
+        let x1 = (xmax as i32)
+            .min(clip.x + clip.w)
+            .min(self.target.width as i32);
+        let y1 = (ymax as i32)
+            .min(clip.y + clip.h)
+            .min(self.target.height as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return true;
+        }
+        let width = self.target.width as usize;
+        if self.ctx.samplers.is_missing_2d(sampler_slot) {
+            let ok = match self.target.colors[0].as_mut() {
+                Some(ColorPlane::Rgba8(plane)) if !plane.srgb => {
+                    let row_bytes = width * 4;
+                    let x_byte = (x0 as usize) * 4;
+                    let span_px = (x1 - x0) as usize;
+                    let span_bytes = span_px * 4;
+                    for y in y0..y1 {
+                        let off = (y as usize) * row_bytes + x_byte;
+                        let Some(row) = plane.bytes.get_mut(off..off + span_bytes) else {
+                            return false;
+                        };
+                        for px in row.as_chunks_mut::<4>().0 {
+                            *px = [0, 0, 0, 255];
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if ok {
+                self.target.mark_color0_dirty(Rect {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                });
+            }
+            return ok;
+        }
+        let s = uv_varying_slot as usize;
+        zless_tri(&mut self.zless, t0, x0, y0, x1, y1);
+        let u0_tri = vary_triple(self.vary, t0.vary_base, s);
+        let v0_tri = vary_triple(self.vary, t0.vary_base, s + 1);
+        let (gux0, guy0, guc0, gvx0, gvy0, gvc0) =
+            Self::affine_uv_grads(&self.zless, Lane4::splat_f32(t0.inv_inv_w), u0_tri, v0_tri);
+        zless_tri(&mut self.zless, t1, x0, y0, x1, y1);
+        let u1_tri = vary_triple(self.vary, t1.vary_base, s);
+        let v1_tri = vary_triple(self.vary, t1.vary_base, s + 1);
+        let (gux1, guy1, guc1, gvx1, gvy1, gvc1) =
+            Self::affine_uv_grads(&self.zless, Lane4::splat_f32(t1.inv_inv_w), u1_tri, v1_tri);
+        let lane0 = |v: Lane4| v.to_f32s()[0];
+        if lane0(guy0).abs() > 1e-7
+            || lane0(gvx0).abs() > 1e-7
+            || lane0(guy1).abs() > 1e-7
+            || lane0(gvx1).abs() > 1e-7
+            || (lane0(gux0) - lane0(gux1)).abs() > 1e-6
+            || (lane0(gvy0) - lane0(gvy1)).abs() > 1e-6
+            || (lane0(guc0) - lane0(guc1)).abs() > 1e-5
+            || (lane0(gvc0) - lane0(gvc1)).abs() > 1e-5
+        {
+            return false;
+        }
+        let Some(unit) = self.ctx.samplers.fast_2d_unit(sampler_slot) else {
+            return false;
+        };
+        let alpha_byte = if self.ctx.force_opaque_alpha { 0xFF } else { 0 };
+        let ok = match self.target.colors[0].as_mut() {
+            Some(ColorPlane::Rgba8(plane)) if !plane.srgb => unit.blit_axis_aligned_rgba8_rows(
+                &mut plane.bytes,
+                width,
+                x0,
+                y0,
+                x1,
+                y1,
+                gux0,
+                guc0,
+                gvy0,
+                gvc0,
+                alpha_byte,
+            ),
+            _ => false,
+        };
+        if ok {
+            self.target.mark_color0_dirty(Rect {
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            });
+        }
+        ok
+    }
+
     /// Specialized opaque `Sampled2D` tile loop: edge coverage, one texture sample per quad,
     /// and a direct packed byte write, with no depth, stencil, blend, or VM work.
     #[inline(never)]

@@ -1446,6 +1446,12 @@ pub trait TextureSampler {
         None
     }
 
+    /// True when sampling `sampler` as a 2D texture is guaranteed to yield opaque black
+    /// `[0, 0, 0, 1]` (unbound unit, wrong target, or no base level).
+    fn is_missing_2d(&self, _sampler: u8) -> bool {
+        false
+    }
+
     /// `sample_2d_16` with `bias` added to every implicit LOD before its clamp, so a caller
     /// that packs 2-pixel-spaced super-quad centres recovers the true screen-space level.
     fn sample_2d_16_biased(

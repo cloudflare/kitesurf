@@ -2047,6 +2047,255 @@ impl Fast2DUnit<'_> {
             true
         }
     }
+
+    /// Direct scanline blit for an axis-aligned affine POT bilinear rect (`guy == 0, gvx == 0`),
+    /// precomputing X taps once per span and writing directly into `dst` (RGBA8, `dst_stride` px).
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_axis_aligned_rgba8_rows(
+        &self,
+        dst: &mut [u8],
+        dst_stride: usize,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        gux: Lane4,
+        guc: Lane4,
+        gvy: Lane4,
+        gvc: Lane4,
+        alpha_byte: u8,
+    ) -> bool {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            if self.nearest
+                || self.y_flipped
+                || self.pixels.is_empty()
+                || x0 < 0
+                || y0 < 0
+                || x1 <= x0
+                || y1 <= y0
+                || self.w > 65535
+                || self.h > 65535
+            {
+                return false;
+            }
+            let (Some((xr, xb)), Some((yr, yb))) =
+                (plain_pot_rule(self.ws), plain_pot_rule(self.wt))
+            else {
+                return false;
+            };
+            let span_w = (x1 - x0) as usize;
+            if span_w < 4 || (span_w & 3) != 0 {
+                return false;
+            }
+            let w_shift = self.w.trailing_zeros();
+            let alpha_mask = i32x4_shl(i32x4_splat(alpha_byte as i32), 24);
+            let x_size = Lane4::splat_f32((xb + 1) as f32);
+            let y_size = Lane4::splat_f32((yb + 1) as f32);
+            match (xr, yr) {
+                (true, true) => blit_axis_aligned_pot_impl::<true, true>(
+                    self.pixels,
+                    xb,
+                    yb,
+                    w_shift,
+                    x_size,
+                    y_size,
+                    dst,
+                    dst_stride,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    gux,
+                    guc,
+                    gvy,
+                    gvc,
+                    alpha_mask,
+                ),
+                (true, false) => blit_axis_aligned_pot_impl::<true, false>(
+                    self.pixels,
+                    xb,
+                    yb,
+                    w_shift,
+                    x_size,
+                    y_size,
+                    dst,
+                    dst_stride,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    gux,
+                    guc,
+                    gvy,
+                    gvc,
+                    alpha_mask,
+                ),
+                (false, true) => blit_axis_aligned_pot_impl::<false, true>(
+                    self.pixels,
+                    xb,
+                    yb,
+                    w_shift,
+                    x_size,
+                    y_size,
+                    dst,
+                    dst_stride,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    gux,
+                    guc,
+                    gvy,
+                    gvc,
+                    alpha_mask,
+                ),
+                (false, false) => blit_axis_aligned_pot_impl::<false, false>(
+                    self.pixels,
+                    xb,
+                    yb,
+                    w_shift,
+                    x_size,
+                    y_size,
+                    dst,
+                    dst_stride,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    gux,
+                    guc,
+                    gvy,
+                    gvc,
+                    alpha_mask,
+                ),
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let _ = (
+                dst, dst_stride, x0, y0, x1, y1, gux, guc, gvy, gvc, alpha_byte,
+            );
+            false
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blit_axis_aligned_pot_impl<const XR: bool, const YR: bool>(
+    pix: &[[u8; 4]],
+    x_bound: i32,
+    y_bound: i32,
+    w_shift: u32,
+    x_size: Lane4,
+    y_size: Lane4,
+    dst: &mut [u8],
+    dst_stride: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    gux: Lane4,
+    guc: Lane4,
+    gvy: Lane4,
+    gvc: Lane4,
+    alpha_mask: v128,
+) -> bool {
+    let tex_w = x_bound as usize + 1;
+    let span_w = (x1 - x0) as usize;
+    let chunks4 = span_w / 4;
+    let x_hi = i32x4_splat(x_bound);
+    let y_hi = i32x4_splat(y_bound);
+    let mut xab_table = Vec::with_capacity(chunks4);
+    let mut wx_table = Vec::with_capacity(chunks4);
+    let mut mixed_x01 = Vec::new();
+    let offsets = Lane4::from_f32s(0.5, 1.5, 2.5, 3.5);
+    for c in 0..chunks4 {
+        let xs = Lane4::splat_f32((x0 + (c as i32) * 4) as f32).add(offsets);
+        let u = gux.mul_add(xs, guc);
+        let Some((tx0, tx1, wx)) = pot_rows_x_taps::<XR>(u, x_hi, x_size) else {
+            return false;
+        };
+        if x_taps_uniform(tx0, tx1) && tex_w <= 32768 {
+            let xa = tap_lane::<0>(tx0) as u32;
+            let xb = tap_lane::<0>(tx1) as u32;
+            xab_table.push(xa | (xb << 15));
+        } else {
+            let idx = mixed_x01.len() as u32;
+            mixed_x01.push((tx0, tx1));
+            xab_table.push(0x8000_0000 | idx);
+        }
+        wx_table.push(wx);
+    }
+    let row_bytes = dst_stride * 4;
+    let x_byte = (x0 as usize) * 4;
+    let span_bytes = span_w * 4;
+    let tex_mask = tex_w - 1;
+    let mut prev_key = u64::MAX;
+    let mut prev_off = 0usize;
+    for y in y0..y1 {
+        let v = gvy.mul_add(Lane4::splat_f32(y as f32 + 0.5), gvc);
+        let Some((ty0, ty1, wy)) = pot_rows_x_taps::<YR>(v, y_hi, y_size) else {
+            return false;
+        };
+        let sy0 = tap_lane::<0>(ty0);
+        let sy1 = tap_lane::<0>(ty1);
+        let wy_s = i32x4_extract_lane::<0>(wy) as u32;
+        let row_key = (sy0 as u64) | ((sy1 as u64) << 20) | ((wy_s as u64) << 40);
+        let dst_off = (y as usize) * row_bytes + x_byte;
+        if dst_off + span_bytes > dst.len() {
+            return false;
+        }
+        if row_key == prev_key {
+            dst.copy_within(prev_off..prev_off + span_bytes, dst_off);
+            continue;
+        }
+        let r0 = sy0 << w_shift;
+        let r1 = sy1 << w_shift;
+        let (Some(r0_row), Some(r1_row)) = (pix.get(r0..r0 + tex_w), pix.get(r1..r1 + tex_w))
+        else {
+            return false;
+        };
+        let wydup = v128_or(wy, i32x4_shl(wy, 16));
+        let dst_row = &mut dst[dst_off..dst_off + span_bytes];
+        let (dst_chunks, _) = dst_row.as_chunks_mut::<16>();
+        let mut cached_xab = u32::MAX;
+        let mut col_a = i32x4_splat(0);
+        let mut col_b = i32x4_splat(0);
+        for ((dst_slot, &xab), &wx) in dst_chunks
+            .iter_mut()
+            .zip(xab_table.iter())
+            .zip(wx_table.iter())
+        {
+            let px = if (xab & 0x8000_0000) == 0 {
+                if xab != cached_xab {
+                    let xa = (xab & 0x7FFF) as usize & tex_mask;
+                    let xb = ((xab >> 15) & 0x7FFF) as usize & tex_mask;
+                    let t0a = u32::from_le_bytes(r0_row[xa]) as i32;
+                    let t1a = u32::from_le_bytes(r1_row[xa]) as i32;
+                    let t0b = u32::from_le_bytes(r0_row[xb]) as i32;
+                    let t1b = u32::from_le_bytes(r1_row[xb]) as i32;
+                    col_a = pot_vertical_col(i32x4_splat(t0a), i32x4_splat(t1a), wydup);
+                    col_b = pot_vertical_col(i32x4_splat(t0b), i32x4_splat(t1b), wydup);
+                    cached_xab = xab;
+                }
+                blend_uniform_cols_pack_pot(col_a, col_b, wx, alpha_mask)
+            } else {
+                let (tx0, tx1) = mixed_x01[(xab & 0x7FFF_FFFF) as usize];
+                let c = masked_taps_rows_same_v(r0_row, r1_row, tx0, tx1);
+                bilerp_pack_quad_pot(c[0], c[1], c[2], c[3], wx, wy, alpha_mask)
+            };
+            let lo = core::arch::wasm32::u64x2_extract_lane::<0>(px).to_le_bytes();
+            let hi = core::arch::wasm32::u64x2_extract_lane::<1>(px).to_le_bytes();
+            dst_slot[0..8].copy_from_slice(&lo);
+            dst_slot[8..16].copy_from_slice(&hi);
+        }
+        prev_key = row_key;
+        prev_off = dst_off;
+    }
+    true
 }
 
 #[cfg(test)]

@@ -455,6 +455,15 @@ impl TextureSampler for BoundSamplers<'_> {
         Some((tex.level_ref(0, 0)?, state))
     }
 
+    fn is_missing_2d(&self, sampler: u8) -> bool {
+        match self.get(sampler) {
+            None => true,
+            Some((tex, state)) => {
+                tex.target != TextureTarget::Tex2D || tex.level_window(0, state).is_none()
+            }
+        }
+    }
+
     fn sample_2d_16_biased(
         &self,
         sampler: u8,

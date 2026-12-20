@@ -727,6 +727,13 @@ impl<'a> Raster<'a> {
             return;
         }
         let mode = TileMode::new(self);
+        if mode.has(TileMode::SAMPLED_OPAQUE)
+            && mode.has(TileMode::COLOR_ONLY)
+            && self.ctx.state.sample_offset == [0.0, 0.0]
+            && self.try_sampled_opaque_rect_blit()
+        {
+            return;
+        }
         let mut tx = 0;
         let mut ty = 0;
         for pair in bin_offsets.windows(2) {
