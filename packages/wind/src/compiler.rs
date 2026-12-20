@@ -10,6 +10,7 @@ mod class;
 mod emit;
 mod expr;
 mod function;
+pub mod lazy;
 mod module;
 mod pattern;
 mod scope;

@@ -8,6 +8,7 @@ pub mod ast;
 mod class;
 mod expr;
 mod import_scripts;
+pub mod lazy;
 mod lexer;
 mod module;
 mod pattern;
