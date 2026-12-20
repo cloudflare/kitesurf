@@ -176,7 +176,23 @@ pub(crate) const IMAGE_FORMAT_QUAD2X2: u8 = 5;
 // Internal markers for raw inline RGBA awaiting encoding in `finish_framed`; never on the wire.
 const IMAGE_FORMAT_QOI_PENDING: u8 = 0x7f;
 const IMAGE_FORMAT_QUAD2X2_PENDING: u8 = 0x7e;
-const QUAD2X2_HEADER_BYTES: usize = 12;
+
+/// How a recording scene encodes inline image resources.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageEncoding {
+    /// Compress large images with WebP; small ones stay inline raw RGBA8.
+    Webp,
+    /// Inline large images as raw RGBA8 awaiting QOI encoding.
+    Qoi,
+    /// Inline large images as `KSQ2` when dimensions allow, otherwise QOI.
+    Quad2x2,
+}
+
+impl ImageEncoding {
+    fn is_raw(self) -> bool {
+        self != Self::Webp
+    }
+}
 
 // Reserve bit 63 for engine keys; peniko Blob IDs count upward from zero.
 pub(crate) const ENGINE_KEY_MARKER: u64 = 1u64 << 63;
@@ -243,8 +259,7 @@ pub struct RecordingScene {
     /// The next glyph run's text from `glyph_text`, rebased to `pending_text`.
     pending_text: String,
     pending_text_ranges: Vec<(u32, u32)>,
-    pub(crate) raw_images: bool,
-    pub(crate) use_quad2x2: bool,
+    pub(crate) image_encoding: ImageEncoding,
     raw_image_bytes: usize,
 }
 
@@ -296,8 +311,7 @@ impl RecordingScene {
             emit_glyph_text: false,
             pending_text: String::new(),
             pending_text_ranges: Vec::new(),
-            raw_images: false,
-            use_quad2x2: false,
+            image_encoding: ImageEncoding::Webp,
             raw_image_bytes: 0,
         }
     }
@@ -344,7 +358,7 @@ impl RecordingScene {
                     info.wire_bytes.data().len() / 4 * 3 + QOI_END_MARKER_BYTES
                 }
                 IMAGE_FORMAT_QUAD2X2_PENDING => {
-                    info.wire_bytes.data().len() / 2 + QUAD2X2_HEADER_BYTES
+                    info.wire_bytes.data().len() / 2 + super::quad2x2::WIRE_HEADER_BYTES
                 }
                 2 => 8,
                 _ => 0,
@@ -1383,10 +1397,13 @@ impl RecordingScene {
         }
         if !self.images.contains_key(&hash) {
             self.image_rgba_bytes_total += rgba.len();
-            let raw = self.raw_images
+            let raw = self.image_encoding.is_raw()
                 && rgba.len() <= MAX_RAW_IMAGE_BYTES.saturating_sub(self.raw_image_bytes);
             let (wire_bytes, format_u8) = if raw && rgba.len() >= MIN_QOI_IMAGE_BYTES {
-                let pending = if self.use_quad2x2 && img.width >= 2 && img.height >= 2 {
+                let pending = if self.image_encoding == ImageEncoding::Quad2x2
+                    && img.width >= 2
+                    && img.height >= 2
+                {
                     IMAGE_FORMAT_QUAD2X2_PENDING
                 } else {
                     IMAGE_FORMAT_QOI_PENDING
@@ -2169,7 +2186,7 @@ fn write_image_entry(out: &mut Vec<u8>, hash: u64, info: &ImageInfo) {
         );
         let rgba = info.wire_bytes.data();
         let ok = if target_format == IMAGE_FORMAT_QUAD2X2 {
-            encode_quad2x2_rgba_into(rgba, info.width, info.height, out)
+            super::quad2x2::encode_rgba_into(rgba, info.width, info.height, out)
         } else {
             encode_qoi_rgba_into(rgba, info.width, info.height, out)
         };
@@ -2599,220 +2616,6 @@ pub(crate) fn encode_qoi_rgba(rgba: &[u8], width: u32, height: u32) -> Option<Ve
     } else {
         None
     }
-}
-
-#[inline]
-fn row_all_equal_px(row: &[u8], px: u32) -> bool {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::{i32x4_all_true, u32x4_eq, u32x4_splat, v128_load};
-        let target = u32x4_splat(px);
-        let chunks = row.len() / 16;
-        let ptr = row.as_ptr();
-        for i in 0..chunks {
-            // SAFETY: i * 16 + 16 <= row.len().
-            let v = unsafe { v128_load(ptr.add(i * 16).cast()) };
-            if !i32x4_all_true(u32x4_eq(v, target)) {
-                return false;
-            }
-        }
-        let px_bytes = px.to_ne_bytes();
-        for c in row[chunks * 16..].chunks_exact(4) {
-            if c != px_bytes {
-                return false;
-            }
-        }
-        true
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let px_bytes = px.to_ne_bytes();
-        row.chunks_exact(4).all(|c| c == px_bytes)
-    }
-}
-
-/// Encodes RGBA8 as 2x2 quad-dedup with solid 2-row band shortcut (`KSQ2`).
-/// Returns `false` and restores `out` when output exceeds 75% of raw size.
-#[inline(never)]
-pub(crate) fn encode_quad2x2_rgba_into(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-    out: &mut Vec<u8>,
-) -> bool {
-    let w = width as usize;
-    let h = height as usize;
-    if w < 2 || h < 2 {
-        return false;
-    }
-    let expected = match w.checked_mul(h).and_then(|p| p.checked_mul(4)) {
-        Some(n) => n,
-        None => return false,
-    };
-    if rgba.len() != expected {
-        return false;
-    }
-    let max_encoded = expected / 4 * 3;
-    let start = out.len();
-    out.extend_from_slice(b"KSQ2");
-    out.extend_from_slice(&width.to_le_bytes());
-    out.extend_from_slice(&height.to_le_bytes());
-
-    let row_stride = w * 4;
-    let quad_rows = h / 2;
-    let quad_cols = w / 2;
-    let full_mask_bytes = quad_cols / 8;
-    let tail_quads = quad_cols % 8;
-    let mask_bytes = quad_cols.div_ceil(8);
-    let odd_w = (w & 1) != 0;
-
-    for qy in 0..quad_rows {
-        let row0 = &rgba[(qy * 2) * row_stride..(qy * 2 + 1) * row_stride];
-        let row1 = &rgba[(qy * 2 + 1) * row_stride..(qy * 2 + 2) * row_stride];
-        let first_px = u32::from_ne_bytes([row0[0], row0[1], row0[2], row0[3]]);
-        if row_all_equal_px(row0, first_px) && row_all_equal_px(row1, first_px) {
-            out.push(0x00);
-            out.extend_from_slice(&row0[0..4]);
-            if out.len() - start > max_encoded {
-                out.truncate(start);
-                return false;
-            }
-            continue;
-        }
-        out.push(0x01);
-        let mask_pos = out.len();
-        out.resize(mask_pos + mask_bytes, 0);
-
-        for mb in 0..full_mask_bytes {
-            let x_base = mb * 64;
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            {
-                use core::arch::wasm32::{
-                    i32x4_bitmask, i32x4_shuffle, i64x2_shuffle, u32x4_eq, v128, v128_and,
-                    v128_load, v128_store,
-                };
-                #[inline(always)]
-                fn pair_mask(t: v128, b: v128) -> u8 {
-                    let eq_v = u32x4_eq(t, b);
-                    let eq_h = u32x4_eq(t, i32x4_shuffle::<1, 0, 3, 2>(t, t));
-                    let m = i32x4_bitmask(v128_and(eq_v, eq_h));
-                    ((m & 0b0011 == 0b0011) as u8) | (((m & 0b1100 == 0b1100) as u8) << 1)
-                }
-                // SAFETY: x_base + 64 <= full_mask_bytes * 64 <= quad_cols * 8 <= row_stride.
-                let (t0, t1, t2, t3, b0, b1, b2, b3) = unsafe {
-                    let p0 = row0.as_ptr().add(x_base);
-                    let p1 = row1.as_ptr().add(x_base);
-                    (
-                        v128_load(p0.cast()),
-                        v128_load(p0.add(16).cast()),
-                        v128_load(p0.add(32).cast()),
-                        v128_load(p0.add(48).cast()),
-                        v128_load(p1.cast()),
-                        v128_load(p1.add(16).cast()),
-                        v128_load(p1.add(32).cast()),
-                        v128_load(p1.add(48).cast()),
-                    )
-                };
-                let mask = pair_mask(t0, b0)
-                    | (pair_mask(t1, b1) << 2)
-                    | (pair_mask(t2, b2) << 4)
-                    | (pair_mask(t3, b3) << 6);
-                out[mask_pos + mb] = mask;
-                if mask == 0xFF {
-                    let p0 = i32x4_shuffle::<0, 2, 4, 6>(t0, t1);
-                    let p1 = i32x4_shuffle::<0, 2, 4, 6>(t2, t3);
-                    out.reserve(32);
-                    let cur = out.len();
-                    // SAFETY: reserved 32 bytes; both v128_store writes initialize cur..cur+32.
-                    unsafe {
-                        let dst = out.as_mut_ptr().add(cur);
-                        v128_store(dst.cast(), p0);
-                        v128_store(dst.add(16).cast(), p1);
-                        out.set_len(cur + 32);
-                    }
-                    continue;
-                }
-                if mask == 0x00 {
-                    out.reserve(128);
-                    let cur = out.len();
-                    // SAFETY: reserved 128 bytes; 8 v128_store writes initialize cur..cur+128.
-                    unsafe {
-                        let dst = out.as_mut_ptr().add(cur);
-                        v128_store(dst.cast(), i64x2_shuffle::<0, 2>(t0, b0));
-                        v128_store(dst.add(16).cast(), i64x2_shuffle::<1, 3>(t0, b0));
-                        v128_store(dst.add(32).cast(), i64x2_shuffle::<0, 2>(t1, b1));
-                        v128_store(dst.add(48).cast(), i64x2_shuffle::<1, 3>(t1, b1));
-                        v128_store(dst.add(64).cast(), i64x2_shuffle::<0, 2>(t2, b2));
-                        v128_store(dst.add(80).cast(), i64x2_shuffle::<1, 3>(t2, b2));
-                        v128_store(dst.add(96).cast(), i64x2_shuffle::<0, 2>(t3, b3));
-                        v128_store(dst.add(112).cast(), i64x2_shuffle::<1, 3>(t3, b3));
-                        out.set_len(cur + 128);
-                    }
-                    continue;
-                }
-                for k in 0..8 {
-                    let x = x_base + k * 8;
-                    if (mask >> k) & 1 != 0 {
-                        out.extend_from_slice(&row0[x..x + 4]);
-                    } else {
-                        out.extend_from_slice(&row0[x..x + 8]);
-                        out.extend_from_slice(&row1[x..x + 8]);
-                    }
-                }
-            }
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-            {
-                let mut mask = 0u8;
-                for k in 0..8 {
-                    let x = x_base + k * 8;
-                    let tl = &row0[x..x + 4];
-                    if tl == &row0[x + 4..x + 8]
-                        && tl == &row1[x..x + 4]
-                        && tl == &row1[x + 4..x + 8]
-                    {
-                        mask |= 1u8 << k;
-                        out.extend_from_slice(tl);
-                    } else {
-                        out.extend_from_slice(&row0[x..x + 8]);
-                        out.extend_from_slice(&row1[x..x + 8]);
-                    }
-                }
-                out[mask_pos + mb] = mask;
-            }
-        }
-        if tail_quads > 0 {
-            let x_base = full_mask_bytes * 64;
-            let mut mask = 0u8;
-            for k in 0..tail_quads {
-                let x = x_base + k * 8;
-                let tl = &row0[x..x + 4];
-                if tl == &row0[x + 4..x + 8] && tl == &row1[x..x + 4] && tl == &row1[x + 4..x + 8] {
-                    mask |= 1u8 << k;
-                    out.extend_from_slice(tl);
-                } else {
-                    out.extend_from_slice(&row0[x..x + 8]);
-                    out.extend_from_slice(&row1[x..x + 8]);
-                }
-            }
-            out[mask_pos + full_mask_bytes] = mask;
-        }
-        if odd_w {
-            out.extend_from_slice(&row0[row_stride - 4..row_stride]);
-            out.extend_from_slice(&row1[row_stride - 4..row_stride]);
-        }
-        if out.len() - start > max_encoded {
-            out.truncate(start);
-            return false;
-        }
-    }
-    if (h & 1) != 0 {
-        out.extend_from_slice(&rgba[(h - 1) * row_stride..]);
-        if out.len() - start > max_encoded {
-            out.truncate(start);
-            return false;
-        }
-    }
-    true
 }
 
 fn extract_glyph_outline(
@@ -3421,7 +3224,7 @@ mod tests {
     fn raw_image_transport_falls_back_to_webp_before_the_rpc_limit() {
         for sides in [vec![3072], vec![2048, 2048, 2048]] {
             let mut scene = RecordingScene::for_replay();
-            scene.raw_images = true;
+            scene.image_encoding = ImageEncoding::Qoi;
             scene.set_viewport(64, 64, 0, 0);
             for (i, side) in sides.iter().enumerate() {
                 let pixels = [i as u8, 80, 160, 255].repeat((*side * *side) as usize);
@@ -4111,7 +3914,7 @@ mod tests {
 
     fn record_inline_image(pixels: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
         let mut scene = RecordingScene::for_replay();
-        scene.raw_images = true;
+        scene.image_encoding = ImageEncoding::Qoi;
         scene.set_viewport(64, 64, 0, 0);
         let image = peniko::ImageData {
             data: Blob::from(pixels),

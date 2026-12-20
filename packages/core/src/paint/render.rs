@@ -18,7 +18,7 @@ use wasm_bindgen::prelude::*;
 use crate::{DomHandle, LayoutMode};
 use crate::layout::geometry::{bounding_rect_for_node, composed_transform_for_node, doc_position};
 use crate::layout::scroll::overflow_clips;
-use crate::paint::scene_record::{RecordingScene, IMAGE_FORMAT_ENGINE_REF};
+use crate::paint::scene_record::{ImageEncoding, RecordingScene, IMAGE_FORMAT_ENGINE_REF};
 
 // Mirrors blitz-dom's private DAMAGE_SUMMARY_CAP: past it a list reads as overflow,
 // which the screencast's partial-frame gate already turns into a full frame.
@@ -411,7 +411,7 @@ impl DomHandle {
             },
             omit_background,
             client_wire,
-            false,
+            ImageEncoding::Webp,
             document_crop,
         )
     }
@@ -440,7 +440,7 @@ impl DomHandle {
             },
             omit_background,
             client_wire,
-            true,
+            ImageEncoding::Qoi,
             document_crop,
         )
     }
@@ -450,7 +450,7 @@ impl DomHandle {
         clip: SceneClip,
         omit_background: bool,
         client_wire: bool,
-        raw_images: bool,
+        image_encoding: ImageEncoding,
         document_crop: bool,
     ) -> Vec<u8> {
         use anyrender::PaintScene as _;
@@ -515,7 +515,7 @@ impl DomHandle {
                 RecordingScene::for_replay()
             };
             scene.set_viewport(w, h, sx, sy);
-            scene.raw_images = raw_images;
+            scene.image_encoding = image_encoding;
             scene.set_render_region(sy, h);
             if !omit_background {
                 use blitz_dom::util::Color;
@@ -843,8 +843,7 @@ impl DomHandle {
             overdraw_bottom,
             omit_background,
             client_wire,
-            false,
-            false,
+            ImageEncoding::Webp,
         )
     }
 
@@ -864,8 +863,7 @@ impl DomHandle {
             overdraw_bottom,
             omit_background,
             client_wire,
-            true,
-            false,
+            ImageEncoding::Qoi,
         )
     }
 
@@ -882,14 +880,18 @@ impl DomHandle {
         omit_background: bool,
         client_wire: bool,
     ) -> u32 {
+        let image_encoding = if client_wire {
+            ImageEncoding::Qoi
+        } else {
+            ImageEncoding::Quad2x2
+        };
         let scene = self.render_scene_inner(
             (scroll_x, scroll_y),
             overdraw_top,
             overdraw_bottom,
             omit_background,
             client_wire,
-            true,
-            !client_wire,
+            image_encoding,
         );
         let len = scene.len() as u32;
         *self.staged_scene.borrow_mut() = scene;
@@ -911,8 +913,7 @@ impl DomHandle {
         overdraw_bottom: u32,
         omit_background: bool,
         client_wire: bool,
-        raw_images: bool,
-        use_quad2x2: bool,
+        image_encoding: ImageEncoding,
     ) -> Vec<u8> {
         use anyrender::PaintScene as _;
         let (scroll_x, scroll_y) = scroll;
@@ -974,8 +975,7 @@ impl DomHandle {
                 RecordingScene::for_replay()
             };
             scene.set_viewport(w, h, sx, sy);
-            scene.raw_images = raw_images;
-            scene.use_quad2x2 = use_quad2x2;
+            scene.image_encoding = image_encoding;
             scene.set_render_region(render_top_y, render_h);
             fn harvest_glyphs(
                 scene: &mut RecordingScene,

@@ -580,7 +580,7 @@ fn mip_dims(header_w: u32, header_h: u32, hint_w: u32, hint_h: u32, ceiling: u32
 
 const DECODE_SRC_RGBA_BUDGET: u64 = 128 * 1024 * 1024;
 
-fn decoded_size_ok(w: u32, h: u32) -> bool {
+pub(crate) fn decoded_size_ok(w: u32, h: u32) -> bool {
     (w as u64) * (h as u64) <= DECODE_SRC_RGBA_BUDGET / 4
 }
 
@@ -750,235 +750,6 @@ fn decode_qoi_rgba_into(
     Some(all_opaque)
 }
 
-const QUAD2X2_HEADER_BYTES: usize = 12;
-
-fn quad2x2_header_matches(bytes: &[u8], expected_w: u32, expected_h: u32) -> bool {
-    let Some(header) = bytes.get(..QUAD2X2_HEADER_BYTES) else {
-        return false;
-    };
-    &header[0..4] == b"KSQ2"
-        && u32::from_le_bytes([header[4], header[5], header[6], header[7]]) == expected_w
-        && u32::from_le_bytes([header[8], header[9], header[10], header[11]]) == expected_h
-}
-
-#[inline(never)]
-pub(crate) fn decode_quad2x2_rgba(
-    bytes: &[u8],
-    expected_w: u32,
-    expected_h: u32,
-) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    decode_quad2x2_rgba_into(bytes, expected_w, expected_h, &mut out)?;
-    Some(out)
-}
-
-#[inline]
-fn fill_row_px(row: &mut [u8], px: [u8; 4]) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::{i32x4_splat, v128_store};
-        let v = i32x4_splat(i32::from_ne_bytes(px));
-        let chunks = row.len() / 16;
-        let ptr = row.as_mut_ptr();
-        for i in 0..chunks {
-            // SAFETY: i * 16 + 16 <= row.len().
-            unsafe { v128_store(ptr.add(i * 16).cast(), v) };
-        }
-        for c in row[chunks * 16..].chunks_exact_mut(4) {
-            c.copy_from_slice(&px);
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for c in row.chunks_exact_mut(4) {
-            c.copy_from_slice(&px);
-        }
-    }
-}
-
-/// Decodes a `KSQ2` payload directly into `out`, reusing its allocation, and returns whether
-/// every decoded pixel is fully opaque (`alpha == 255`). Returns `None` on invalid streams.
-#[inline(never)]
-fn decode_quad2x2_rgba_into(
-    bytes: &[u8],
-    expected_w: u32,
-    expected_h: u32,
-    out: &mut Vec<u8>,
-) -> Option<bool> {
-    if !quad2x2_header_matches(bytes, expected_w, expected_h) {
-        return None;
-    }
-    let w = usize::try_from(expected_w).ok()?;
-    let h = usize::try_from(expected_h).ok()?;
-    if w < 2 || h < 2 || !decoded_size_ok(expected_w, expected_h) {
-        return None;
-    }
-    let out_len = w.checked_mul(h)?.checked_mul(4)?;
-    out.resize(out_len, 0);
-
-    let row_stride = w * 4;
-    let quad_rows = h / 2;
-    let quad_cols = w / 2;
-    let full_mask_bytes = quad_cols / 8;
-    let tail_quads = quad_cols % 8;
-    let mask_bytes = quad_cols.div_ceil(8);
-    let odd_w = (w & 1) != 0;
-
-    let mut pos = QUAD2X2_HEADER_BYTES;
-    let mut alpha_and = 0xFFu8;
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let mut alpha_v = core::arch::wasm32::u8x16_splat(0xFF);
-
-    for qy in 0..quad_rows {
-        let tag = *bytes.get(pos)?;
-        pos += 1;
-        let band_start = (qy * 2) * row_stride;
-        let (row0, row1) = out[band_start..band_start + row_stride * 2].split_at_mut(row_stride);
-
-        if tag == 0x00 {
-            let px_slice = bytes.get(pos..pos + 4)?;
-            pos += 4;
-            let px = [px_slice[0], px_slice[1], px_slice[2], px_slice[3]];
-            alpha_and &= px[3];
-            fill_row_px(row0, px);
-            fill_row_px(row1, px);
-            continue;
-        }
-        if tag != 0x01 {
-            return None;
-        }
-        let mask_slice = bytes.get(pos..pos + mask_bytes)?;
-        pos += mask_bytes;
-
-        for (mb, &mask) in mask_slice[..full_mask_bytes].iter().enumerate() {
-            let x_base = mb * 64;
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            {
-                use core::arch::wasm32::{
-                    i32x4_shuffle, i64x2_shuffle, v128_and, v128_load, v128_store,
-                };
-                if mask == 0xFF {
-                    if pos.checked_add(32)? > bytes.len() {
-                        return None;
-                    }
-                    // SAFETY: pos + 32 <= bytes.len(); x_base + 64 <= row_stride.
-                    unsafe {
-                        let src = bytes.as_ptr().add(pos);
-                        let p0 = v128_load(src.cast());
-                        let p1 = v128_load(src.add(16).cast());
-                        alpha_v = v128_and(alpha_v, v128_and(p0, p1));
-                        let w0 = i32x4_shuffle::<0, 0, 1, 1>(p0, p0);
-                        let w1 = i32x4_shuffle::<2, 2, 3, 3>(p0, p0);
-                        let w2 = i32x4_shuffle::<0, 0, 1, 1>(p1, p1);
-                        let w3 = i32x4_shuffle::<2, 2, 3, 3>(p1, p1);
-                        let d0 = row0.as_mut_ptr().add(x_base);
-                        let d1 = row1.as_mut_ptr().add(x_base);
-                        v128_store(d0.cast(), w0);
-                        v128_store(d0.add(16).cast(), w1);
-                        v128_store(d0.add(32).cast(), w2);
-                        v128_store(d0.add(48).cast(), w3);
-                        v128_store(d1.cast(), w0);
-                        v128_store(d1.add(16).cast(), w1);
-                        v128_store(d1.add(32).cast(), w2);
-                        v128_store(d1.add(48).cast(), w3);
-                    }
-                    pos += 32;
-                    continue;
-                }
-                if mask == 0x00 {
-                    if pos.checked_add(128)? > bytes.len() {
-                        return None;
-                    }
-                    // SAFETY: pos + 128 <= bytes.len(); x_base + 64 <= row_stride.
-                    unsafe {
-                        let src = bytes.as_ptr().add(pos);
-                        let d0 = row0.as_mut_ptr().add(x_base);
-                        let d1 = row1.as_mut_ptr().add(x_base);
-                        for i in 0..4 {
-                            let q0 = v128_load(src.add(i * 32).cast());
-                            let q1 = v128_load(src.add(i * 32 + 16).cast());
-                            alpha_v = v128_and(alpha_v, v128_and(q0, q1));
-                            let top = i64x2_shuffle::<0, 2>(q0, q1);
-                            let bot = i64x2_shuffle::<1, 3>(q0, q1);
-                            v128_store(d0.add(i * 16).cast(), top);
-                            v128_store(d1.add(i * 16).cast(), bot);
-                        }
-                    }
-                    pos += 128;
-                    continue;
-                }
-            }
-            for k in 0..8 {
-                let x = x_base + k * 8;
-                if (mask >> k) & 1 != 0 {
-                    let px = bytes.get(pos..pos + 4)?;
-                    pos += 4;
-                    alpha_and &= px[3];
-                    row0[x..x + 4].copy_from_slice(px);
-                    row0[x + 4..x + 8].copy_from_slice(px);
-                    row1[x..x + 4].copy_from_slice(px);
-                    row1[x + 4..x + 8].copy_from_slice(px);
-                } else {
-                    let q = bytes.get(pos..pos + 16)?;
-                    pos += 16;
-                    alpha_and &= q[3] & q[7] & q[11] & q[15];
-                    row0[x..x + 8].copy_from_slice(&q[0..8]);
-                    row1[x..x + 8].copy_from_slice(&q[8..16]);
-                }
-            }
-        }
-        if tail_quads > 0 {
-            let x_base = full_mask_bytes * 64;
-            let mask = mask_slice[full_mask_bytes];
-            for k in 0..tail_quads {
-                let x = x_base + k * 8;
-                if (mask >> k) & 1 != 0 {
-                    let px = bytes.get(pos..pos + 4)?;
-                    pos += 4;
-                    alpha_and &= px[3];
-                    row0[x..x + 4].copy_from_slice(px);
-                    row0[x + 4..x + 8].copy_from_slice(px);
-                    row1[x..x + 4].copy_from_slice(px);
-                    row1[x + 4..x + 8].copy_from_slice(px);
-                } else {
-                    let q = bytes.get(pos..pos + 16)?;
-                    pos += 16;
-                    alpha_and &= q[3] & q[7] & q[11] & q[15];
-                    row0[x..x + 8].copy_from_slice(&q[0..8]);
-                    row1[x..x + 8].copy_from_slice(&q[8..16]);
-                }
-            }
-        }
-        if odd_w {
-            let col = bytes.get(pos..pos + 8)?;
-            pos += 8;
-            alpha_and &= col[3] & col[7];
-            row0[row_stride - 4..row_stride].copy_from_slice(&col[0..4]);
-            row1[row_stride - 4..row_stride].copy_from_slice(&col[4..8]);
-        }
-    }
-    if (h & 1) != 0 {
-        let last_row = bytes.get(pos..pos + row_stride)?;
-        pos += row_stride;
-        for px in last_row.chunks_exact(4) {
-            alpha_and &= px[3];
-        }
-        out[(h - 1) * row_stride..].copy_from_slice(last_row);
-    }
-    if pos != bytes.len() {
-        return None;
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let simd_opaque = {
-        use core::arch::wasm32::{i32x4_all_true, u32x4_eq, u32x4_splat, v128_and};
-        let amask = u32x4_splat(0xFF00_0000);
-        i32x4_all_true(u32x4_eq(v128_and(alpha_v, amask), amask))
-    };
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    let simd_opaque = true;
-    Some(alpha_and == 0xFF && simd_opaque)
-}
-
 /// Decodes the heavyweight encoded formats off the QOI/raw dispatch path so their
 /// large shadow frame and unwind tables do not sit on every replay image decode.
 #[cold]
@@ -1071,7 +842,7 @@ pub(crate) fn decode_image_payload(
             (bytes.into_owned(), w, h)
         }
         IMAGE_FORMAT_QOI => (decode_qoi_rgba(&bytes, w, h)?, w, h),
-        IMAGE_FORMAT_QUAD2X2 => (decode_quad2x2_rgba(&bytes, w, h)?, w, h),
+        IMAGE_FORMAT_QUAD2X2 => (super::quad2x2::decode_rgba(&bytes, w, h)?, w, h),
         _ => decode_encoded_image_payload(w, h, format, hint, &bytes)?,
     };
     Some(ImageData {
@@ -1099,7 +870,7 @@ fn inline_rgba_len(w: u32, h: u32, format: u8, bytes: &[u8]) -> Option<usize> {
     if format == IMAGE_FORMAT_QOI && !qoi_header_matches(bytes, w, h) {
         return None;
     }
-    if format == IMAGE_FORMAT_QUAD2X2 && !quad2x2_header_matches(bytes, w, h) {
+    if format == IMAGE_FORMAT_QUAD2X2 && !super::quad2x2::header_matches(bytes, w, h) {
         return None;
     }
     let len = usize::try_from(w)
@@ -3824,7 +3595,7 @@ fn try_fast_full_viewport_image(
             && res.height == h
         {
             if res.format == IMAGE_FORMAT_QUAD2X2 {
-                if decode_quad2x2_rgba_into(res.data, w, h, buffer) != Some(true) {
+                if super::quad2x2::decode_rgba_into(res.data, w, h, buffer) != Some(true) {
                     return None;
                 }
                 decoded_direct = true;
@@ -3843,10 +3614,8 @@ fn try_fast_full_viewport_image(
     }
     if decoded_direct && overlay_rect.is_none() {
         return Some(ReplayStats {
-            missing_fonts: 0,
-            missing_images: 0,
-            text_runs: 0,
             opaque: true,
+            ..Default::default()
         });
     }
     let ctx = ReplayContext::new_skipping_image(
@@ -3874,10 +3643,8 @@ fn try_fast_full_viewport_image(
     }
     let Some((ox0, oy0, ow, oh)) = overlay_rect else {
         return Some(ReplayStats {
-            missing_fonts: 0,
-            missing_images: 0,
-            text_runs: 0,
             opaque: true,
+            ..Default::default()
         });
     };
     let overlay_len = (ow as usize) * (oh as usize) * 4;

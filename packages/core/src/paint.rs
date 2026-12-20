@@ -6,6 +6,7 @@
 //! output.
 
 pub(crate) mod scene_record;
+pub(crate) mod quad2x2;
 pub(crate) mod scene_decode;
 pub(crate) mod scene_replay;
 pub(crate) mod font_container;
