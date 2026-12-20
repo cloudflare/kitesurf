@@ -27,6 +27,7 @@ pub mod proxy;
 pub mod reflect;
 pub mod regexp_cache;
 pub mod string_ops;
+pub mod typed_array;
 pub mod typed_array_ops;
 pub mod uri;
 

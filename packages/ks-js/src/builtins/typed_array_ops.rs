@@ -37,9 +37,9 @@ pub enum TypedArrayKind {
     Uint16 = 4,
     Int32 = 5,
     Uint32 = 6,
-    Float16 = 7,
-    Float32 = 8,
-    Float64 = 9,
+    Float32 = 7,
+    Float64 = 8,
+    Float16 = 9,
     BigInt64 = 10,
     BigUint64 = 11,
 }
@@ -55,9 +55,9 @@ impl TypedArrayKind {
             4 => Some(Self::Uint16),
             5 => Some(Self::Int32),
             6 => Some(Self::Uint32),
-            7 => Some(Self::Float16),
-            8 => Some(Self::Float32),
-            9 => Some(Self::Float64),
+            7 => Some(Self::Float32),
+            8 => Some(Self::Float64),
+            9 => Some(Self::Float16),
             10 => Some(Self::BigInt64),
             11 => Some(Self::BigUint64),
             _ => None,
@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn kind_codes_and_sizes_cover_all_twelve_kinds() {
-        let sizes = [1u32, 1, 1, 2, 2, 4, 4, 2, 4, 8, 8, 8];
+        let sizes = [1u32, 1, 1, 2, 2, 4, 4, 4, 8, 2, 8, 8];
         for code in 0u8..12 {
             let kind = K::from_code(code).expect("valid kind code");
             assert_eq!(kind.code(), code);
