@@ -34,6 +34,7 @@ import {
   type NodeListSeqKey,
 } from "./state.js";
 import { recordOp } from "./record.js";
+import { topoElementChildIds } from "./topology.js";
 import {
   elemNs,
   elementOwnerIsHtml,
@@ -1111,7 +1112,7 @@ function hasShadowProp(s: HtmlCollectionState, prop: PropertyKey): boolean {
 }
 
 function elementChildrenList(parentId: number): Element[] {
-  const ids = dom.elementChildIds(parentId);
+  const ids = topoElementChildIds(parentId) ?? dom.elementChildIds(parentId);
   const out: Element[] = [];
   for (let i = 0; i < ids.length; i++) {
     const n = elementFor(ids[i]);

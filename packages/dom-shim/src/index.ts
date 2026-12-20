@@ -20,6 +20,7 @@ import {
 import { dispatchTrustedEvent } from "./events/dispatch.js";
 import { installCurrentScriptHook } from "./current-script.js";
 import { initState } from "./state.js";
+import { readParentId } from "./topology.js";
 import { installFastpath } from "./fastpath.js";
 import { fileInputFiles, fileInputLists } from "./file-input.js";
 
@@ -431,7 +432,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       }
       if (nodeId === DOCUMENT_ID) return cached;
       try {
-        if (dom.parentId(nodeId) >= 0) return cached;
+        if (readParentId(nodeId) >= 0) return cached;
       } catch {}
     }
     let info;

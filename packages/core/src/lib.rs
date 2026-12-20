@@ -794,6 +794,8 @@ pub struct DomHandle {
     /// Maps blitz node IDs to the stable IDs JavaScript and CDP see. Shared with the Boa fast
     /// path, which mints IDs for nodes it returns.
     node_handles: Rc<RefCell<NodeHandleMap>>,
+    /// Flat linear-memory mirror of tree links and flags exposed to JS without Wasm crossings.
+    topology: RefCell<dom::topology::TopologyTable>,
     /// Elements whose aria-hidden the accessibility tree dropped because they held focus. Chrome
     /// keeps such an element exposed after focus moves on, for as long as the document lives.
     pub(crate) ax_discarded_aria_hidden: RefCell<HashSet<u32>>,
@@ -1037,6 +1039,7 @@ impl DomHandle {
         DomHandle {
             doc: Rc::new(RefCell::new(doc)),
             node_handles: Rc::new(RefCell::new(node_handles)),
+            topology: RefCell::new(dom::topology::TopologyTable::new()),
             ax_discarded_aria_hidden: RefCell::default(),
             base_url: resolved_base,
             scripting,

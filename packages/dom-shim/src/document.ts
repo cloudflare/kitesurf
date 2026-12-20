@@ -39,6 +39,14 @@ import {
 } from "./state.js";
 import { applyDeclarativeShadowRoots } from "./element/shadow.js";
 import {
+  TOPO_FALLBACK,
+  readParentId,
+  topoChildElementCount,
+  topoChildIds,
+  topoFirstElementChild,
+  topoLastElementChild,
+} from "./topology.js";
+import {
   elemNs,
   xmlOwned,
   hostIdToDoc,
@@ -644,7 +652,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       const self = this;
       const id = this._id;
       const list = makeNodeList(() => {
-        const ids = Array.from(dom.childIds(id));
+        const ids = topoChildIds(id) ?? Array.from(dom.childIds(id));
         const wasmKids = ids.map((cid) => nodeFor(cid)).filter((n): n is NodeBase => n !== null);
         // Keep the marker at its source position; leading comments alter Blitz's XHTML sniff.
         let doctypeIdx = self._doctypeMarker
@@ -823,15 +831,18 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   get firstElementChild(): Idl.Element | null {
     const docEl = this.documentElement;
     if (docEl) return docEl;
-    const cid = dom.firstElementChildId(this._id);
+    const topoId = topoFirstElementChild(this._id);
+    const cid = topoId !== TOPO_FALLBACK ? topoId : dom.firstElementChildId(this._id);
     return cid >= 0 ? elementFor(cid) : null;
   }
   get lastElementChild(): Idl.Element | null {
-    const cid = dom.lastElementChildId(this._id);
+    const topoId = topoLastElementChild(this._id);
+    const cid = topoId !== TOPO_FALLBACK ? topoId : dom.lastElementChildId(this._id);
     return cid >= 0 ? elementFor(cid) : null;
   }
   get childElementCount(): number {
-    return dom.childElementCount(this._id);
+    const count = topoChildElementCount(this._id);
+    return count !== TOPO_FALLBACK ? count : dom.childElementCount(this._id);
   }
   // document.forms is a live, tree-ordered collection with indexed and
   // named access by id or name.
@@ -1370,7 +1381,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     if (this._doctypeMarker) {
       const marker = this._doctypeMarker;
       try {
-        for (const cid of dom.childIds(this._id)) {
+        for (const cid of topoChildIds(this._id) ?? dom.childIds(this._id)) {
           const n = nodeFor(cid);
           if (n && n.nodeType === COMMENT_NODE && n.nodeValue === marker) {
             dom.removeNode(cid);
@@ -2484,7 +2495,7 @@ class DetachedDocument implements Idl.Document {
       while (safety < MAX_NODE_ANCESTOR_HOPS) {
         let p;
         try {
-          p = dom.parentId(cur);
+          p = readParentId(cur);
         } catch {
           return false;
         }
