@@ -60,6 +60,13 @@ pub enum PaintPartKind {
     Svg = 4,
     FormControl = 5,
     Canvas = 6,
+    TextDecoration = 7,
+    Checkbox { checked: bool } = 8,
+    Radio { checked: bool } = 9,
+    Outline = 10,
+    TableBorder = 11,
+    TableRowBackground = 12,
+    Marker = 13,
 }
 
 /// Clip geometry pushed onto a [`PaintSink`].
@@ -90,6 +97,14 @@ pub enum BlendModeKind {
     Lighten = 5,
     Difference = 6,
     Exclusion = 7,
+    ColorDodge = 8,
+    ColorBurn = 9,
+    HardLight = 10,
+    SoftLight = 11,
+    Hue = 12,
+    Saturation = 13,
+    Color = 14,
+    Luminosity = 15,
 }
 
 /// Filter primitive applied to an isolated layer or backdrop-filter root.
@@ -287,8 +302,38 @@ pub trait PaintSink {
             self.fill_rect(rect, stop.color);
         }
     }
+    fn draw_linear_gradient_repeating(
+        &mut self,
+        rect: PhysicalRect,
+        start: [f32; 2],
+        end: [f32; 2],
+        stops: &[GradientStop],
+    ) {
+        self.draw_linear_gradient(rect, start, end, stops);
+    }
+    fn draw_radial_gradient_repeating(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        radii: [f32; 2],
+        stops: &[GradientStop],
+    ) {
+        self.draw_radial_gradient(rect, center, radii, stops);
+    }
+    fn draw_conic_gradient_repeating(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        angle_deg: f32,
+        stops: &[GradientStop],
+    ) {
+        self.draw_conic_gradient(rect, center, angle_deg, stops);
+    }
     fn draw_image_ref(&mut self, rect: PhysicalRect, image_hash: u64) {
         let _ = (rect, image_hash);
+    }
+    fn draw_form_control_text(&mut self, rect: PhysicalRect, text: &str, color: Rgba8) {
+        let _ = (rect, text, color);
     }
     fn begin_part(&mut self, node: NodeId, part: PaintPartKind);
     fn end_part(&mut self);
@@ -355,25 +400,31 @@ impl DisplayListBuilder {
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
     ) -> stacking::StackingPlan {
-        let clip_radii = |id: wave_layout::FragmentId| {
-            fragments
-                .get(id)
-                .and_then(|frag| frag.node_id)
-                .and_then(|node| doc.computed_style(node))
-                .map_or([0.0; 4], |cv| {
-                    let rect = fragments
-                        .get(id)
-                        .map_or(PhysicalRect::default(), |frag| frag.border_rect);
-                    style_extract::padding_clip_radii(&cv, rect)
-                })
+        let clip_radii = |id: wave_layout::FragmentId| -> [borders_shadows::CornerRadius; 4] {
+            let Some(frag) = fragments.get(id) else {
+                return [borders_shadows::CornerRadius::ZERO; 4];
+            };
+            let Some(node) = frag.node_id else {
+                return [borders_shadows::CornerRadius::ZERO; 4];
+            };
+            let rect = frag.border_rect;
+            doc.with_computed_style(node, |cv| {
+                style_extract::padding_clip_elliptical_radii(cv, rect)
+            })
+            .unwrap_or([borders_shadows::CornerRadius::ZERO; 4])
         };
-        let plan =
-            stacking::build_stacking_plan_with_radii(fragments, scroll, viewport_clip, &clip_radii);
-        if let Some(root) = fragments.root() {
-            let root_scroll = scroll.get(root);
-            sink.set_viewport_scroll(root_scroll.x, root_scroll.y);
-        }
-        let canvas = canvas_background(doc, viewport_clip, resources);
+        let root_scroll = fragments
+            .root()
+            .map_or(PhysicalPoint::default(), |root| scroll.get(root));
+        let plan = stacking::build_stacking_plan_with_elliptical_radii(
+            fragments,
+            scroll,
+            viewport_clip,
+            Some(doc),
+            &clip_radii,
+        );
+        sink.set_viewport_scroll(root_scroll.x, root_scroll.y);
+        let canvas = canvas_background(doc, fragments, viewport_clip, root_scroll, resources);
         if let Some((node, layers)) = &canvas {
             if !layers.is_empty() {
                 backgrounds_text::paint_backgrounds(
@@ -389,68 +440,49 @@ impl DisplayListBuilder {
         let propagated_node = canvas.as_ref().map(|(node, _)| *node);
         self.glyph_scratch.clear();
         let mut layer_budget = self.max_layers;
-        let mut scopes: Vec<(wave_layout::FragmentId, ActiveScope)> = Vec::new();
-        for entry in &plan.entries {
-            while let Some((scope_id, _)) = scopes.last() {
-                if is_descendant_or_self(fragments, entry.fragment_id, *scope_id) {
-                    break;
-                }
-                if let Some((_, ActiveScope::Applied(guard))) = scopes.pop() {
-                    effects_replaced::pop_effects(sink, guard, &mut layer_budget);
-                }
+        let mut frames: Vec<ActiveFrame> = Vec::new();
+        let mut suppressed_depth: u32 = 0;
+        let mut marker_index = 0usize;
+        for (index, entry) in plan.entries.iter().enumerate() {
+            while marker_index < plan.scope_markers.len()
+                && plan.scope_markers[marker_index].entry_index as usize <= index
+            {
+                apply_scope_marker(
+                    plan.scope_markers[marker_index],
+                    doc,
+                    fragments,
+                    sink,
+                    &mut layer_budget,
+                    &mut frames,
+                    &mut suppressed_depth,
+                );
+                marker_index += 1;
+            }
+            if suppressed_depth > 0 {
+                continue;
             }
             let Some(frag) = fragments.get(entry.fragment_id) else {
                 continue;
             };
-            let suppressed = scopes
-                .iter()
-                .any(|(_, scope)| matches!(scope, ActiveScope::Suppressed));
             let style = frag.node_id.and_then(|nid| doc.computed_style(nid));
-            if !suppressed
-                && frag.is_stacking_context()
-                && scopes.last().map(|(id, _)| *id) != Some(entry.fragment_id)
-            {
-                let scope = if let Some(cv) = style.as_deref() {
-                    let spec =
-                        style_extract::extract_effect_spec(cv, fragments, frag, entry.abs_origin);
-                    let singular = spec
-                        .transform
-                        .is_some_and(style_extract::transform_is_singular);
-                    if spec.opacity <= 0.0 || singular {
-                        ActiveScope::Suppressed
-                    } else {
-                        ActiveScope::Applied(effects_replaced::push_effects(
-                            sink,
-                            &spec,
-                            &mut layer_budget,
-                        ))
-                    }
-                } else {
-                    ActiveScope::Applied(effects_replaced::ActiveEffectGuard::default())
-                };
-                scopes.push((entry.fragment_id, scope));
-            }
-            if suppressed || matches!(scopes.last(), Some((_, ActiveScope::Suppressed))) {
-                continue;
-            }
             let bounds = PhysicalRect {
                 x: entry.abs_origin.x,
                 y: entry.abs_origin.y,
                 width: frag.border_rect.width,
                 height: frag.border_rect.height,
             };
-            let clip = entry.clip_rect.unwrap_or(viewport_clip);
-            let pushed_clip = entry.clip_rect.is_some();
-            if let Some(c) = entry.clip_rect {
-                let shape = if entry.clip_radii.iter().any(|&r| r > 0.0) {
-                    ClipShape::RoundedRect {
-                        rect: c,
-                        radii: entry.clip_radii,
-                    }
-                } else {
-                    ClipShape::Rect(c)
+            let mut clip = entry.clip_rect.unwrap_or(viewport_clip);
+            if entry.transformed {
+                let x0 = clip.x.min(bounds.x);
+                let y0 = clip.y.min(bounds.y);
+                let x1 = (clip.x + clip.width).max(bounds.x + bounds.width);
+                let y1 = (clip.y + clip.height).max(bounds.y + bounds.height);
+                clip = PhysicalRect {
+                    x: x0,
+                    y: y0,
+                    width: (x1 - x0).max(0.0),
+                    height: (y1 - y0).max(0.0),
                 };
-                sink.push_clip(shape);
             }
             paint_fragment_entry(
                 sink,
@@ -465,15 +497,20 @@ impl DisplayListBuilder {
                 resources,
                 &mut self.glyph_scratch,
             );
-            if pushed_clip {
-                sink.pop_clip();
-            }
         }
-        while let Some((_, scope)) = scopes.pop() {
-            if let ActiveScope::Applied(guard) = scope {
-                effects_replaced::pop_effects(sink, guard, &mut layer_budget);
-            }
+        while marker_index < plan.scope_markers.len() {
+            apply_scope_marker(
+                plan.scope_markers[marker_index],
+                doc,
+                fragments,
+                sink,
+                &mut layer_budget,
+                &mut frames,
+                &mut suppressed_depth,
+            );
+            marker_index += 1;
         }
+        debug_assert!(frames.is_empty());
         plan
     }
 
@@ -483,24 +520,106 @@ impl DisplayListBuilder {
     }
 }
 
-enum ActiveScope {
-    Applied(effects_replaced::ActiveEffectGuard),
-    Suppressed,
+enum ActiveFrame {
+    EffectApplied(effects_replaced::ActiveEffectGuard),
+    EffectSuppressed,
+    Clip,
 }
 
-fn is_descendant_or_self(
-    tree: &FragmentTree,
-    node: wave_layout::FragmentId,
-    ancestor: wave_layout::FragmentId,
-) -> bool {
-    let mut current = Some(node);
-    while let Some(id) = current {
-        if id == ancestor {
-            return true;
-        }
-        current = tree.get(id).and_then(|frag| frag.parent);
+fn clip_shape_for_radii(
+    rect: PhysicalRect,
+    radii: [borders_shadows::CornerRadius; 4],
+) -> ClipShape {
+    if radii.iter().all(|radius| radius.is_zero()) {
+        return ClipShape::Rect(rect);
     }
-    false
+    if radii
+        .iter()
+        .all(|radius| (radius.rx - radius.ry).abs() <= f32::EPSILON)
+    {
+        return ClipShape::RoundedRect {
+            rect,
+            radii: radii.map(|radius| radius.rx.max(0.0)),
+        };
+    }
+    ClipShape::RoundedRectElliptical { rect, radii }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_scope_marker<S: PaintSink>(
+    marker: stacking::ScopeMarker,
+    doc: &Document,
+    fragments: &FragmentTree,
+    sink: &mut S,
+    layer_budget: &mut u32,
+    frames: &mut Vec<ActiveFrame>,
+    suppressed_depth: &mut u32,
+) {
+    match marker.kind {
+        stacking::ScopeMarkerKind::BeginEffectScope {
+            fragment_id,
+            abs_origin,
+        } => {
+            if *suppressed_depth > 0 {
+                frames.push(ActiveFrame::EffectSuppressed);
+                *suppressed_depth += 1;
+                return;
+            }
+            match begin_effect_scope(doc, fragments, fragment_id, abs_origin, sink, layer_budget) {
+                Some(guard) => frames.push(ActiveFrame::EffectApplied(guard)),
+                None => {
+                    frames.push(ActiveFrame::EffectSuppressed);
+                    *suppressed_depth += 1;
+                }
+            }
+        }
+        stacking::ScopeMarkerKind::EndEffectScope { .. } => match frames.pop() {
+            Some(ActiveFrame::EffectApplied(guard)) => {
+                effects_replaced::pop_effects(sink, guard, layer_budget);
+            }
+            Some(ActiveFrame::EffectSuppressed) => {
+                *suppressed_depth = suppressed_depth.saturating_sub(1);
+            }
+            Some(ActiveFrame::Clip) | None => {}
+        },
+        stacking::ScopeMarkerKind::BeginClip { rect, radii, .. } => {
+            sink.push_clip(clip_shape_for_radii(rect, radii));
+            frames.push(ActiveFrame::Clip);
+        }
+        stacking::ScopeMarkerKind::EndClip { .. } => {
+            if matches!(frames.pop(), Some(ActiveFrame::Clip)) {
+                sink.pop_clip();
+            }
+        }
+    }
+}
+
+fn begin_effect_scope<S: PaintSink>(
+    doc: &Document,
+    fragments: &FragmentTree,
+    fragment_id: wave_layout::FragmentId,
+    abs_origin: PhysicalPoint,
+    sink: &mut S,
+    layer_budget: &mut u32,
+) -> Option<effects_replaced::ActiveEffectGuard> {
+    let Some(frag) = fragments.get(fragment_id) else {
+        return Some(effects_replaced::ActiveEffectGuard::default());
+    };
+    let Some(node) = frag.node_id else {
+        return Some(effects_replaced::ActiveEffectGuard::default());
+    };
+    doc.with_computed_style(node, |cv| {
+        let spec = style_extract::extract_effect_spec(cv, fragments, fragment_id, frag, abs_origin);
+        let singular = spec
+            .transform
+            .is_some_and(style_extract::transform_is_singular);
+        if spec.opacity <= 0.0 || singular {
+            None
+        } else {
+            Some(effects_replaced::push_effects(sink, &spec, layer_budget))
+        }
+    })
+    .unwrap_or(Some(effects_replaced::ActiveEffectGuard::default()))
 }
 
 fn element_child(doc: &Document, parent: NodeId, name: &str) -> Option<NodeId> {
@@ -517,44 +636,146 @@ fn element_child(doc: &Document, parent: NodeId, name: &str) -> Option<NodeId> {
     None
 }
 
+fn fragment_document_origin(
+    fragments: &FragmentTree,
+    root: wave_layout::FragmentId,
+    fragment_id: wave_layout::FragmentId,
+) -> Option<PhysicalPoint> {
+    let root_fragment = fragments.get(root)?;
+    let mut x = root_fragment.border_rect.x;
+    let mut y = root_fragment.border_rect.y;
+    let mut current = fragment_id;
+    while current != root {
+        let fragment = fragments.get(current)?;
+        x += fragment.border_rect.x;
+        y += fragment.border_rect.y;
+        current = fragment.parent?;
+    }
+    Some(PhysicalPoint { x, y })
+}
+
+fn shift_rect(rect: PhysicalRect, dx: f32, dy: f32) -> PhysicalRect {
+    PhysicalRect {
+        x: rect.x + dx,
+        y: rect.y + dy,
+        width: rect.width,
+        height: rect.height,
+    }
+}
+
+fn canvas_layers_for(
+    doc: &Document,
+    fragments: &FragmentTree,
+    node: NodeId,
+    viewport_clip: PhysicalRect,
+    root_scroll: PhysicalPoint,
+    resources: Option<&dyn PaintResourceProvider>,
+) -> Option<Vec<backgrounds_text::BackgroundLayer>> {
+    doc.with_computed_style(node, |cv| {
+        if !style_extract::has_background(cv) {
+            return None;
+        }
+        let fixed = style_extract::background_attachment_fixed(cv, 0);
+        let (dx, dy) = if fixed {
+            (0.0, 0.0)
+        } else {
+            (-root_scroll.x, -root_scroll.y)
+        };
+        let (border, padding, content, border_edges, padding_edges, radii) =
+            match canvas_fragment_rects(doc, fragments, node) {
+                Some((border, padding, content, border_edges, padding_edges, radii)) => (
+                    shift_rect(border, dx, dy),
+                    shift_rect(padding, dx, dy),
+                    shift_rect(content, dx, dy),
+                    border_edges,
+                    padding_edges,
+                    radii,
+                ),
+                None => {
+                    let rect = shift_rect(viewport_clip, dx, dy);
+                    (
+                        rect,
+                        rect,
+                        rect,
+                        PhysicalEdges::default(),
+                        PhysicalEdges::default(),
+                        [borders_shadows::CornerRadius::ZERO; 4],
+                    )
+                }
+            };
+        Some(style_extract::extract_background_layers(
+            cv,
+            Some(node),
+            border,
+            padding,
+            content,
+            radii,
+            border_edges,
+            padding_edges,
+            resources,
+        ))
+    })
+    .flatten()
+}
+
+fn canvas_fragment_rects(
+    doc: &Document,
+    fragments: &FragmentTree,
+    node: NodeId,
+) -> Option<(
+    PhysicalRect,
+    PhysicalRect,
+    PhysicalRect,
+    PhysicalEdges,
+    PhysicalEdges,
+    [borders_shadows::CornerRadius; 4],
+)> {
+    let root = fragments.root()?;
+    let fragment_id = *fragments.fragments_for_node(node).first()?;
+    let fragment = fragments.get(fragment_id)?;
+    let origin = fragment_document_origin(fragments, root, fragment_id)?;
+    let border = PhysicalRect {
+        x: origin.x,
+        y: origin.y,
+        width: fragment.border_rect.width,
+        height: fragment.border_rect.height,
+    };
+    let padding = local_to_abs(
+        fragment.padding_rect(fragments),
+        fragment.border_rect,
+        origin,
+    );
+    let content = local_to_abs(
+        fragment.content_rect(fragments),
+        fragment.border_rect,
+        origin,
+    );
+    let radii = doc.with_computed_style(node, |cv| style_extract::border_radii(cv, border))?;
+    Some((
+        border,
+        padding,
+        content,
+        fragment.border(fragments),
+        fragment.padding(fragments),
+        radii,
+    ))
+}
+
 fn canvas_background(
     doc: &Document,
+    fragments: &FragmentTree,
     viewport_clip: PhysicalRect,
+    root_scroll: PhysicalPoint,
     resources: Option<&dyn PaintResourceProvider>,
 ) -> Option<(NodeId, Vec<backgrounds_text::BackgroundLayer>)> {
     let html = element_child(doc, doc.root(), "html")?;
-    if let Some(cv) = doc.computed_style(html) {
-        if style_extract::has_background(&cv) {
-            let layers = style_extract::extract_background_layers(
-                &cv,
-                Some(html),
-                viewport_clip,
-                viewport_clip,
-                viewport_clip,
-                [borders_shadows::CornerRadius::ZERO; 4],
-                PhysicalEdges::default(),
-                PhysicalEdges::default(),
-                resources,
-            );
-            return Some((html, layers));
-        }
+    if let Some(layers) =
+        canvas_layers_for(doc, fragments, html, viewport_clip, root_scroll, resources)
+    {
+        return Some((html, layers));
     }
     let body = element_child(doc, html, "body")?;
-    let cv = doc.computed_style(body)?;
-    if !style_extract::has_background(&cv) {
-        return None;
-    }
-    let layers = style_extract::extract_background_layers(
-        &cv,
-        Some(body),
-        viewport_clip,
-        viewport_clip,
-        viewport_clip,
-        [borders_shadows::CornerRadius::ZERO; 4],
-        PhysicalEdges::default(),
-        PhysicalEdges::default(),
-        resources,
-    );
+    let layers = canvas_layers_for(doc, fragments, body, viewport_clip, root_scroll, resources)?;
     Some((body, layers))
 }
 
@@ -612,11 +833,16 @@ fn paint_fragment_entry<S: PaintSink>(
         style_extract::border_radii(cv, bounds)
     });
     let circular_radii = borders_shadows::shadow_radii(radii);
-    let shadows = style.map_or_else(Vec::new, |cv| {
-        style_extract::extract_box_shadows(cv, bounds, radii)
-    });
-    let outset: Vec<_> = shadows.iter().copied().filter(|s| !s.inset).collect();
-    if !outset.is_empty() {
+    let has_shadows = style.is_some_and(|cv| !cv.get_effects().box_shadow.0.is_empty());
+    let shadows = if has_shadows {
+        style.map_or_else(Vec::new, |cv| {
+            style_extract::extract_box_shadows(cv, bounds, radii)
+        })
+    } else {
+        Vec::new()
+    };
+    if shadows.iter().any(|shadow| !shadow.inset) {
+        let outset: Vec<_> = shadows.iter().copied().filter(|s| !s.inset).collect();
         borders_shadows::paint_box_shadows(
             sink,
             bounds,
@@ -654,12 +880,18 @@ fn paint_fragment_entry<S: PaintSink>(
             }
         }
     }
-    let inset: Vec<_> = shadows.iter().copied().filter(|s| s.inset).collect();
-    if !inset.is_empty() {
+    if shadows.iter().any(|shadow| shadow.inset) {
+        let inset: Vec<_> = shadows.iter().copied().filter(|s| s.inset).collect();
+        let padding_local = frag.padding_rect(fragments);
+        let padding_abs = local_to_abs(padding_local, frag.border_rect, entry.abs_origin);
+        let padding_radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
+            style_extract::padding_clip_elliptical_radii(cv, bounds)
+        });
+        let padding_circular = borders_shadows::shadow_radii(padding_radii);
         borders_shadows::paint_box_shadows(
             sink,
-            bounds,
-            circular_radii,
+            padding_abs,
+            padding_circular,
             borders_shadows::CornerShape::Round,
             &inset,
         );
@@ -744,17 +976,30 @@ fn paint_replaced_content<S: PaintSink>(
     let fit = style.map_or(effects_replaced::ObjectFit::Fill, |cv| {
         style_extract::object_fit(cv)
     });
+    let object_position = style.map_or_else(
+        effects_replaced::default_object_position,
+        style_extract::extract_object_position,
+    );
+    let radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
+        style_extract::border_radii(cv, bounds)
+    });
+    let clip = effects_replaced::replaced_clip_shape(bounds, radii);
+    let clipped = clip.is_some();
+    if let Some(clip) = clip {
+        sink.push_clip(clip);
+    }
     if let Some(resource) = resource {
         match resource {
             ReplacedResource::Image(image) => {
                 let fit = image.object_fit.unwrap_or(fit);
-                effects_replaced::paint_replaced_image(
+                effects_replaced::paint_replaced_image_with_position(
                     sink,
                     Some(node),
                     content_box,
                     image.natural_width,
                     image.natural_height,
                     fit,
+                    object_position,
                     image.image_hash,
                 );
             }
@@ -767,33 +1012,37 @@ fn paint_replaced_content<S: PaintSink>(
                 sink.end_part();
             }
         }
-        return;
+    } else {
+        match replaced {
+            Some(ReplacedData::Image(state)) => {
+                let natural_w = state.natural_width as f32;
+                let natural_h = state.natural_height as f32;
+                let (w, h) = if natural_w > 0.0 && natural_h > 0.0 {
+                    (natural_w, natural_h)
+                } else {
+                    (content_box.width, content_box.height)
+                };
+                effects_replaced::paint_replaced_image_with_position(
+                    sink,
+                    Some(node),
+                    content_box,
+                    w,
+                    h,
+                    fit,
+                    object_position,
+                    hash_str(&state.src),
+                );
+            }
+            Some(ReplacedData::FormControl(state)) => {
+                let accent = style.map_or(Rgba8::new(0, 95, 204, 255), style_extract::accent_color);
+                let spec = form_control_spec(state, accent);
+                backgrounds_text::paint_form_control(sink, Some(node), bounds, &spec);
+            }
+            _ => {}
+        }
     }
-    match replaced {
-        Some(ReplacedData::Image(state)) => {
-            let natural_w = state.natural_width as f32;
-            let natural_h = state.natural_height as f32;
-            let (w, h) = if natural_w > 0.0 && natural_h > 0.0 {
-                (natural_w, natural_h)
-            } else {
-                (content_box.width, content_box.height)
-            };
-            effects_replaced::paint_replaced_image(
-                sink,
-                Some(node),
-                content_box,
-                w,
-                h,
-                fit,
-                hash_str(&state.src),
-            );
-        }
-        Some(ReplacedData::FormControl(state)) => {
-            let accent = style.map_or(Rgba8::new(0, 95, 204, 255), style_extract::accent_color);
-            let spec = form_control_spec(state, accent);
-            backgrounds_text::paint_form_control(sink, Some(node), bounds, &spec);
-        }
-        _ => {}
+    if clipped {
+        sink.pop_clip();
     }
 }
 
@@ -1499,6 +1748,223 @@ mod tests {
         assert!(sink.parts.contains(&PaintPartKind::Image));
         assert!(sink.parts.contains(&PaintPartKind::Canvas));
         assert!(sink.parts.contains(&PaintPartKind::Svg));
-        assert!(sink.parts.contains(&PaintPartKind::FormControl));
+        assert!(sink
+            .parts
+            .contains(&PaintPartKind::Checkbox { checked: true }));
+    }
+
+    #[test]
+    fn replaced_images_svg_and_canvas_clip_to_elliptical_border_radius() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><head><style>body{margin:0}
+             .r{border-radius:10px / 5px;width:40px;height:20px}</style></head><body>
+             <img id='pic' class='r' src='a.png'>
+             <canvas id='cv' class='r' width='40' height='20'></canvas>
+             <svg id='svg' class='r' width='40' height='20'></svg>
+             </body></html>",
+        );
+        let pic = doc.query_selector(doc.root(), "#pic").unwrap().unwrap();
+        let cv = doc.query_selector(doc.root(), "#cv").unwrap().unwrap();
+        let svg = doc.query_selector(doc.root(), "#svg").unwrap().unwrap();
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut layout = LayoutEngine::new();
+        layout.layout_document(&doc, &mut text);
+        let mut resources = HashMap::new();
+        resources.insert(
+            pic,
+            ReplacedResource::Image(ImageResource {
+                image_hash: 111,
+                natural_width: 40.0,
+                natural_height: 20.0,
+                object_fit: None,
+            }),
+        );
+        resources.insert(
+            cv,
+            ReplacedResource::Canvas(CanvasResource { image_hash: 222 }),
+        );
+        resources.insert(
+            svg,
+            ReplacedResource::Svg(SvgResource {
+                commands: Vec::new(),
+                natural_width: 40.0,
+                natural_height: 20.0,
+            }),
+        );
+        let provider = TestProvider { resources };
+        let mut builder = DisplayListBuilder::new();
+        let mut sink = RecordingSink::default();
+        builder.paint_document_with_resources(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut sink,
+            Some(&provider),
+        );
+        let elliptical = sink
+            .clips
+            .iter()
+            .filter(|clip| {
+                matches!(clip, ClipShape::RoundedRectElliptical { radii, .. }
+                    if (radii[0].rx - 10.0).abs() < 1e-3 && (radii[0].ry - 5.0).abs() < 1e-3)
+            })
+            .count();
+        assert_eq!(
+            elliptical, 3,
+            "image, canvas and svg each get a rounded clip"
+        );
+    }
+
+    #[test]
+    fn transformed_child_is_clipped_in_ancestor_space() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='width:50px;height:50px;overflow:hidden'>\
+               <div style='width:20px;height:20px;transform:translateX(10px);background:rgb(255,0,0)'></div>\
+             </div></body></html>",
+            viewport(),
+        );
+        let clip_pos = index_of(&sink, "clip").expect("clip");
+        let transform_pos = index_of(&sink, "transform").expect("transform");
+        let pop_transform = index_of(&sink, "/transform").expect("pop transform");
+        let pop_clip = index_of(&sink, "/clip").expect("pop clip");
+        assert!(clip_pos < transform_pos);
+        assert!(pop_transform < pop_clip);
+    }
+
+    #[test]
+    fn oof_child_inside_opacity_parent_stays_in_layer() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='position:relative;width:100px;height:100px'>\
+               <div style='opacity:0.5;width:40px;height:40px'>\
+                 <div style='position:absolute;left:10px;top:10px;width:20px;height:20px;background:rgb(255,0,0)'></div>\
+               </div>\
+             </div></body></html>",
+            viewport(),
+        );
+        let layer = index_of(&sink, "layer:0.5").expect("opacity layer");
+        let fill = index_of(&sink, "fill:[255, 0, 0, 255]").expect("red fill");
+        let pop = index_of(&sink, "/layer").expect("pop layer");
+        assert!(layer < fill && fill < pop);
+    }
+
+    #[test]
+    fn culled_opacity_parent_still_wraps_visible_child() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='width:0;height:0;opacity:0.5'>\
+               <div style='width:20px;height:20px;background:rgb(255,0,0)'></div>\
+             </div></body></html>",
+            viewport(),
+        );
+        let layer = index_of(&sink, "layer:0.5").expect("opacity layer");
+        let fill = index_of(&sink, "fill:[255, 0, 0, 255]").expect("red fill");
+        let pop = index_of(&sink, "/layer").expect("pop layer");
+        assert!(layer < fill && fill < pop);
+    }
+
+    #[test]
+    fn overflow_hidden_clips_own_text() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='width:40px;height:20px;overflow:hidden;white-space:nowrap;color:rgb(0,0,0)'>Long overflow text</div>\
+             </body></html>",
+            viewport(),
+        );
+        let clip = index_of(&sink, "clip").expect("own clip");
+        let glyph = index_of(&sink, "glyph:").expect("glyph");
+        let pop = index_of(&sink, "/clip").expect("pop clip");
+        assert!(clip < glyph && glyph < pop);
+    }
+
+    #[test]
+    fn transformed_offscreen_element_is_painted() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='position:absolute;left:500px;top:10px;width:20px;height:20px;\
+             transform:translateX(-500px);background:rgb(255,0,0)'></div>\
+             </body></html>",
+            viewport(),
+        );
+        assert!(index_of(&sink, "fill:[255, 0, 0, 255]").is_some());
+    }
+
+    #[test]
+    fn inset_box_shadow_uses_padding_box_and_radii() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='box-sizing:border-box;width:100px;height:60px;border:10px solid rgb(0,0,0);\
+             padding:5px;border-radius:20px;box-shadow:inset 0 0 4px rgb(255,0,0)'></div>\
+             </body></html>",
+            viewport(),
+        );
+        let inset = sink
+            .shadows
+            .iter()
+            .find(|shadow| shadow.inset)
+            .expect("inset shadow");
+        assert!((inset.rect.x - 10.0).abs() < 1e-3);
+        assert!((inset.rect.y - 10.0).abs() < 1e-3);
+        assert!((inset.rect.width - 80.0).abs() < 1e-3);
+        assert!((inset.rect.height - 40.0).abs() < 1e-3);
+        assert!(inset
+            .radii
+            .iter()
+            .all(|radius| (*radius - 10.0).abs() < 1e-3));
+    }
+
+    #[test]
+    fn elliptical_overflow_clip_emits_elliptical_shape() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='width:60px;height:40px;border-radius:10px / 5px;overflow:hidden'>\
+               <div style='width:20px;height:20px;background:rgb(255,0,0)'></div>\
+             </div></body></html>",
+            viewport(),
+        );
+        assert!(sink.clips.iter().any(|clip| matches!(
+            clip,
+            ClipShape::RoundedRectElliptical { radii, .. }
+                if (radii[0].rx - 10.0).abs() < 1e-3 && (radii[0].ry - 5.0).abs() < 1e-3
+        )));
+    }
+
+    #[test]
+    fn canvas_background_uses_root_rects_and_attachment_scroll() {
+        let paint_with_scroll = |attachment: &str| -> PhysicalRect {
+            let html = format!(
+                "<!doctype html><html><head><style>\
+                 body{{margin:10px;width:80px;height:40px;\
+                 background-image:linear-gradient(rgb(255,0,0), rgb(0,0,255));\
+                 background-attachment:{attachment}}}\
+                 </style></head><body></body></html>"
+            );
+            let (doc, mut layout) = layout_html(&html);
+            let root = layout.fragments().root().expect("root");
+            layout
+                .scroll_mut()
+                .set(root, PhysicalPoint { x: 0.0, y: 20.0 });
+            let mut builder = DisplayListBuilder::new();
+            let mut sink = RecordingSink::default();
+            builder.paint_document(
+                &doc,
+                layout.fragments(),
+                layout.scroll(),
+                viewport(),
+                &mut sink,
+            );
+            sink.gradients
+                .iter()
+                .find(|(kind, _)| *kind == "linear")
+                .map(|(_, rect)| *rect)
+                .expect("canvas gradient")
+        };
+        let scroll = paint_with_scroll("scroll");
+        let fixed = paint_with_scroll("fixed");
+        assert!((scroll.y - (fixed.y - 20.0)).abs() < 1e-3);
+        assert!((scroll.x - fixed.x).abs() < 1e-3);
     }
 }

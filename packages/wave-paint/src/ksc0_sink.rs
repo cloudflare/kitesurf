@@ -98,6 +98,7 @@ pub struct Ksc0Sink {
     emit_parts: bool,
     transform_stack: Vec<[f64; 6]>,
     path_scratch: BezPath,
+    part_markers: Vec<bool>,
     last_emitted_transform: Option<[f32; 6]>,
     last_solid_paint: Option<Rgba8>,
 }
@@ -121,6 +122,7 @@ impl Ksc0Sink {
             emit_parts,
             transform_stack: Vec::with_capacity(8),
             path_scratch: BezPath::new(),
+            part_markers: Vec::with_capacity(8),
             last_emitted_transform: None,
             last_solid_paint: None,
         };
@@ -192,6 +194,7 @@ impl Ksc0Sink {
         self.emit_parts = emit_parts;
         self.transform_stack.clear();
         self.path_scratch.truncate(0);
+        self.part_markers.clear();
         self.last_emitted_transform = None;
         self.last_solid_paint = None;
         self.init_buffer();
@@ -452,6 +455,110 @@ impl Ksc0Sink {
             }
         }
     }
+
+    fn write_brush_transform(&mut self, matrix: Option<[f32; 6]>) {
+        match matrix {
+            None => self.buf.push(0),
+            Some(values) => {
+                self.buf.push(1);
+                for value in values {
+                    self.push_f32(value);
+                }
+            }
+        }
+    }
+
+    fn draw_linear_gradient_impl(
+        &mut self,
+        rect: PhysicalRect,
+        start: [f32; 2],
+        end: [f32; 2],
+        stops: &[GradientStop],
+        repeating: bool,
+    ) {
+        let repeating = repeating || stops_look_repeating(stops);
+        let m = self.current_transform();
+        self.buf.push(TAG_FILL);
+        self.buf.push(0);
+        self.write_transform(m);
+        self.write_brush_transform(None);
+        self.buf.push(PAINT_GRADIENT);
+        self.buf
+            .extend_from_slice(&[0, u8::from(repeating), 0, 0, 0]);
+        self.push_f32(start[0]);
+        self.push_f32(start[1]);
+        self.push_f32(end[0]);
+        self.push_f32(end[1]);
+        self.write_gradient_stops(stops);
+        self.last_solid_paint = None;
+        self.write_rect(rect);
+        self.op_count = self.op_count.saturating_add(1);
+    }
+
+    fn draw_radial_gradient_impl(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        radii: [f32; 2],
+        stops: &[GradientStop],
+        repeating: bool,
+    ) {
+        let rx = radii[0].max(0.0);
+        let ry = radii[1].max(0.0);
+        let repeating = repeating || stops_look_repeating(stops);
+        let elliptical = rx > 0.0 && ry > 0.0 && (rx - ry).abs() > f32::EPSILON;
+        let radius = if elliptical { rx } else { rx.max(ry) };
+        let brush = elliptical.then(|| {
+            let scale_y = ry / rx;
+            [1.0, 0.0, 0.0, scale_y, 0.0, center[1] * (1.0 - scale_y)]
+        });
+        let m = self.current_transform();
+        self.buf.push(TAG_FILL);
+        self.buf.push(0);
+        self.write_transform(m);
+        self.write_brush_transform(brush);
+        self.buf.push(PAINT_GRADIENT);
+        self.buf
+            .extend_from_slice(&[1, u8::from(repeating), 0, 0, 0]);
+        self.push_f32(center[0]);
+        self.push_f32(center[1]);
+        self.push_f32(0.0);
+        self.push_f32(center[0]);
+        self.push_f32(center[1]);
+        self.push_f32(radius);
+        self.write_gradient_stops(stops);
+        self.last_solid_paint = None;
+        self.write_rect(rect);
+        self.op_count = self.op_count.saturating_add(1);
+    }
+
+    fn draw_conic_gradient_impl(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        angle_deg: f32,
+        stops: &[GradientStop],
+        repeating: bool,
+    ) {
+        let repeating = repeating || stops_look_repeating(stops);
+        let m = self.current_transform();
+        self.buf.push(TAG_FILL);
+        self.buf.push(0);
+        self.write_transform(m);
+        self.write_brush_transform(None);
+        self.buf.push(PAINT_GRADIENT);
+        self.buf
+            .extend_from_slice(&[2, u8::from(repeating), 0, 0, 0]);
+        let start_angle = angle_deg.to_radians() - core::f32::consts::FRAC_PI_2;
+        self.push_f32(center[0]);
+        self.push_f32(center[1]);
+        self.push_f32(start_angle);
+        self.push_f32(start_angle + core::f32::consts::TAU);
+        self.write_gradient_stops(stops);
+        self.last_solid_paint = None;
+        self.write_rect(rect);
+        self.op_count = self.op_count.saturating_add(1);
+    }
 }
 
 impl PaintSink for Ksc0Sink {
@@ -680,21 +787,7 @@ impl PaintSink for Ksc0Sink {
         end: [f32; 2],
         stops: &[GradientStop],
     ) {
-        let m = self.current_transform();
-        self.buf.push(TAG_FILL);
-        self.buf.push(0);
-        self.write_transform(m);
-        self.buf.push(0);
-        self.buf.push(PAINT_GRADIENT);
-        self.buf.extend_from_slice(&[0, 0, 0, 0, 0]);
-        self.push_f32(start[0]);
-        self.push_f32(start[1]);
-        self.push_f32(end[0]);
-        self.push_f32(end[1]);
-        self.write_gradient_stops(stops);
-        self.last_solid_paint = None;
-        self.write_rect(rect);
-        self.op_count = self.op_count.saturating_add(1);
+        self.draw_linear_gradient_impl(rect, start, end, stops, false);
     }
 
     fn draw_radial_gradient(
@@ -704,23 +797,7 @@ impl PaintSink for Ksc0Sink {
         radii: [f32; 2],
         stops: &[GradientStop],
     ) {
-        let m = self.current_transform();
-        self.buf.push(TAG_FILL);
-        self.buf.push(0);
-        self.write_transform(m);
-        self.buf.push(0);
-        self.buf.push(PAINT_GRADIENT);
-        self.buf.extend_from_slice(&[1, 0, 0, 0, 0]);
-        self.push_f32(center[0]);
-        self.push_f32(center[1]);
-        self.push_f32(0.0);
-        self.push_f32(center[0]);
-        self.push_f32(center[1]);
-        self.push_f32(radii[0].max(radii[1]).max(0.0));
-        self.write_gradient_stops(stops);
-        self.last_solid_paint = None;
-        self.write_rect(rect);
-        self.op_count = self.op_count.saturating_add(1);
+        self.draw_radial_gradient_impl(rect, center, radii, stops, false);
     }
 
     fn draw_conic_gradient(
@@ -730,22 +807,37 @@ impl PaintSink for Ksc0Sink {
         angle_deg: f32,
         stops: &[GradientStop],
     ) {
-        let m = self.current_transform();
-        self.buf.push(TAG_FILL);
-        self.buf.push(0);
-        self.write_transform(m);
-        self.buf.push(0);
-        self.buf.push(PAINT_GRADIENT);
-        self.buf.extend_from_slice(&[2, 0, 0, 0, 0]);
-        let start_angle = angle_deg.to_radians();
-        self.push_f32(center[0]);
-        self.push_f32(center[1]);
-        self.push_f32(start_angle);
-        self.push_f32(start_angle + std::f32::consts::TAU);
-        self.write_gradient_stops(stops);
-        self.last_solid_paint = None;
-        self.write_rect(rect);
-        self.op_count = self.op_count.saturating_add(1);
+        self.draw_conic_gradient_impl(rect, center, angle_deg, stops, false);
+    }
+
+    fn draw_linear_gradient_repeating(
+        &mut self,
+        rect: PhysicalRect,
+        start: [f32; 2],
+        end: [f32; 2],
+        stops: &[GradientStop],
+    ) {
+        self.draw_linear_gradient_impl(rect, start, end, stops, true);
+    }
+
+    fn draw_radial_gradient_repeating(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        radii: [f32; 2],
+        stops: &[GradientStop],
+    ) {
+        self.draw_radial_gradient_impl(rect, center, radii, stops, true);
+    }
+
+    fn draw_conic_gradient_repeating(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        angle_deg: f32,
+        stops: &[GradientStop],
+    ) {
+        self.draw_conic_gradient_impl(rect, center, angle_deg, stops, true);
     }
 
     fn draw_image_ref(&mut self, rect: PhysicalRect, image_hash: u64) {
@@ -765,19 +857,70 @@ impl PaintSink for Ksc0Sink {
         if !self.emit_parts {
             return;
         }
+        let Some(code) = part_kind_to_scene_code(part) else {
+            self.part_markers.push(false);
+            return;
+        };
         self.buf.push(TAG_PART);
         self.buf.push(1);
         self.push_u64(u64::from(node.raw()));
-        self.buf.push(part_kind_to_scene_code(part));
+        self.buf.push(code);
+        self.part_markers.push(true);
     }
 
     fn end_part(&mut self) {
         if !self.emit_parts {
             return;
         }
-        self.buf.push(TAG_PART);
-        self.buf.push(0);
+        if self.part_markers.pop().unwrap_or(false) {
+            self.buf.push(TAG_PART);
+            self.buf.push(0);
+        }
     }
+}
+
+fn stops_look_repeating(stops: &[GradientStop]) -> bool {
+    if stops.len() < 3 {
+        return false;
+    }
+    let first = stops[0];
+    let last = stops[stops.len() - 1];
+    if first.offset.abs() > 1e-3 || (last.offset - 1.0).abs() > 1e-3 {
+        return false;
+    }
+    if stops_periodic_any(stops) {
+        return true;
+    }
+    let body = &stops[..stops.len() - 1];
+    body.len() >= 3 && body[body.len() - 1].offset < 1.0 - 1e-3 && stops_periodic_any(body)
+}
+
+fn stops_periodic_any(stops: &[GradientStop]) -> bool {
+    for period in 1..stops.len() {
+        if stops_periodic(stops, period) {
+            return true;
+        }
+    }
+    false
+}
+
+fn stops_periodic(stops: &[GradientStop], period: usize) -> bool {
+    let mut delta: Option<f32> = None;
+    for index in period..stops.len() {
+        if stops[index].color != stops[index - period].color {
+            return false;
+        }
+        let step = stops[index].offset - stops[index - period].offset;
+        if !step.is_finite() || step <= 0.0 {
+            return false;
+        }
+        match delta {
+            None => delta = Some(step),
+            Some(expected) if (expected - step).abs() > 1e-3 => return false,
+            Some(_) => {}
+        }
+    }
+    true
 }
 
 #[inline]
@@ -789,20 +932,38 @@ fn blend_mode_to_peniko_mix(blend: BlendModeKind) -> u8 {
         BlendModeKind::Overlay => 3,
         BlendModeKind::Darken => 4,
         BlendModeKind::Lighten => 5,
+        BlendModeKind::ColorDodge => 6,
+        BlendModeKind::ColorBurn => 7,
+        BlendModeKind::HardLight => 8,
+        BlendModeKind::SoftLight => 9,
         BlendModeKind::Difference => 10,
         BlendModeKind::Exclusion => 11,
+        BlendModeKind::Hue => 12,
+        BlendModeKind::Saturation => 13,
+        BlendModeKind::Color => 14,
+        BlendModeKind::Luminosity => 15,
     }
 }
 
 #[inline]
-fn part_kind_to_scene_code(part: PaintPartKind) -> u8 {
+fn part_kind_to_scene_code(part: PaintPartKind) -> Option<u8> {
     match part {
-        PaintPartKind::Background => 0,
-        PaintPartKind::Border => 1,
-        // ScenePart codes: 5 TextDecoration, 6 Marker, 7 Checkbox.
-        PaintPartKind::Text => 5,
-        PaintPartKind::Image | PaintPartKind::Svg | PaintPartKind::Canvas => 6,
-        PaintPartKind::FormControl => 7,
+        PaintPartKind::Background => Some(0),
+        PaintPartKind::Border => Some(1),
+        PaintPartKind::Outline => Some(2),
+        PaintPartKind::TableBorder => Some(3),
+        PaintPartKind::TableRowBackground => Some(4),
+        PaintPartKind::TextDecoration => Some(5),
+        PaintPartKind::Marker => Some(6),
+        PaintPartKind::Checkbox { checked: false } => Some(7),
+        PaintPartKind::Checkbox { checked: true } => Some(8),
+        PaintPartKind::Radio { checked: false } => Some(9),
+        PaintPartKind::Radio { checked: true } => Some(10),
+        PaintPartKind::Text
+        | PaintPartKind::Image
+        | PaintPartKind::Svg
+        | PaintPartKind::Canvas
+        | PaintPartKind::FormControl => None,
     }
 }
 
@@ -867,6 +1028,7 @@ fn multiply_affine(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
 mod tests {
     use super::*;
     use crate::PaintGlyph;
+    use wave_dom::NodeId;
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
         PhysicalRect {
@@ -969,20 +1131,148 @@ mod tests {
     }
 
     #[test]
-    fn all_part_kinds_map_to_valid_scene_codes() {
-        for part in [
-            PaintPartKind::Background,
-            PaintPartKind::Border,
-            PaintPartKind::Text,
-            PaintPartKind::Image,
-            PaintPartKind::Svg,
-            PaintPartKind::FormControl,
-            PaintPartKind::Canvas,
-        ] {
-            let code = part_kind_to_scene_code(part);
-            assert!(code <= 10, "{part:?} -> {code}");
-            assert_ne!(code, 0xff, "{part:?}");
+    fn part_kinds_map_to_exact_scene_part_codes() {
+        let expected = [
+            (PaintPartKind::Background, Some(0)),
+            (PaintPartKind::Border, Some(1)),
+            (PaintPartKind::Outline, Some(2)),
+            (PaintPartKind::TableBorder, Some(3)),
+            (PaintPartKind::TableRowBackground, Some(4)),
+            (PaintPartKind::TextDecoration, Some(5)),
+            (PaintPartKind::Marker, Some(6)),
+            (PaintPartKind::Checkbox { checked: false }, Some(7)),
+            (PaintPartKind::Checkbox { checked: true }, Some(8)),
+            (PaintPartKind::Radio { checked: false }, Some(9)),
+            (PaintPartKind::Radio { checked: true }, Some(10)),
+            (PaintPartKind::Text, None),
+            (PaintPartKind::Image, None),
+            (PaintPartKind::Svg, None),
+            (PaintPartKind::Canvas, None),
+            (PaintPartKind::FormControl, None),
+        ];
+        for (part, code) in expected {
+            assert_eq!(part_kind_to_scene_code(part), code, "{part:?}");
         }
+    }
+
+    #[test]
+    fn non_scene_part_kinds_emit_no_part_markers() {
+        let node = NodeId::from_index(1).expect("node id");
+        let mut sink = Ksc0Sink::new(100, 100, true);
+        sink.begin_part(node, PaintPartKind::Text);
+        sink.end_part();
+        sink.begin_part(node, PaintPartKind::Image);
+        sink.end_part();
+        let bytes = sink.finish();
+        assert_eq!(bytes[HEADER_SIZE], TAG_SCENE_META);
+        assert_eq!(bytes.len(), HEADER_SIZE + 5);
+    }
+
+    fn f32_at(bytes: &[u8], offset: usize) -> f32 {
+        f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn conic_gradient_starts_at_top_and_encodes_repeat_extend() {
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.draw_conic_gradient(rect(0.0, 0.0, 50.0, 50.0), [25.0, 25.0], 0.0, &[]);
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert_eq!(bytes[start], TAG_FILL);
+        assert_eq!(bytes[start + 4], PAINT_GRADIENT);
+        assert_eq!(bytes[start + 5], 2);
+        assert_eq!(bytes[start + 6], 0);
+        let start_angle = f32_at(&bytes, start + 18);
+        let end_angle = f32_at(&bytes, start + 22);
+        assert!((start_angle + core::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!((end_angle - start_angle - core::f32::consts::TAU).abs() < 1e-5);
+        let mut repeat = Ksc0Sink::new(100, 100, false);
+        repeat.draw_conic_gradient_repeating(rect(0.0, 0.0, 50.0, 50.0), [25.0, 25.0], 90.0, &[]);
+        let repeat_bytes = repeat.finish().to_vec();
+        assert_eq!(repeat_bytes[start + 6], 1);
+    }
+
+    #[test]
+    fn expanded_repeating_stops_encode_repeat_extend() {
+        let red = Rgba8::new(255, 0, 0, 255);
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let expanded = [
+            GradientStop {
+                offset: 0.0,
+                color: red,
+            },
+            GradientStop {
+                offset: 0.25,
+                color: blue,
+            },
+            GradientStop {
+                offset: 0.5,
+                color: red,
+            },
+            GradientStop {
+                offset: 0.75,
+                color: blue,
+            },
+            GradientStop {
+                offset: 1.0,
+                color: red,
+            },
+        ];
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.draw_linear_gradient(
+            rect(0.0, 0.0, 50.0, 50.0),
+            [0.0, 0.0],
+            [50.0, 0.0],
+            &expanded,
+        );
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert_eq!(bytes[start + 6], 1);
+        let plain = [
+            GradientStop {
+                offset: 0.0,
+                color: red,
+            },
+            GradientStop {
+                offset: 1.0,
+                color: blue,
+            },
+        ];
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.draw_linear_gradient(rect(0.0, 0.0, 50.0, 50.0), [0.0, 0.0], [50.0, 0.0], &plain);
+        let bytes = sink.finish().to_vec();
+        assert_eq!(bytes[start + 6], 0);
+    }
+
+    #[test]
+    fn elliptical_radial_gradient_uses_scaled_brush_transform() {
+        let mut sink = Ksc0Sink::new(200, 100, false);
+        sink.draw_radial_gradient(
+            rect(0.0, 0.0, 200.0, 100.0),
+            [100.0, 50.0],
+            [100.0, 50.0],
+            &[],
+        );
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert_eq!(bytes[start], TAG_FILL);
+        assert_eq!(bytes[start + 3], 1, "brush transform flag");
+        assert!((f32_at(&bytes, start + 4) - 1.0).abs() < 1e-5);
+        assert!((f32_at(&bytes, start + 16) - 0.5).abs() < 1e-5);
+        assert!((f32_at(&bytes, start + 24) - 25.0).abs() < 1e-5);
+        assert_eq!(bytes[start + 28], PAINT_GRADIENT);
+        assert_eq!(bytes[start + 29], 1);
+        assert_eq!(bytes[start + 30], 0);
+        assert!((f32_at(&bytes, start + 54) - 100.0).abs() < 1e-5);
+        let mut repeat = Ksc0Sink::new(200, 100, false);
+        repeat.draw_radial_gradient_repeating(
+            rect(0.0, 0.0, 200.0, 100.0),
+            [100.0, 50.0],
+            [100.0, 50.0],
+            &[],
+        );
+        let repeat_bytes = repeat.finish().to_vec();
+        assert_eq!(repeat_bytes[start + 30], 1);
     }
 
     #[test]

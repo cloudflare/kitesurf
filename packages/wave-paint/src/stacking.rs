@@ -6,10 +6,14 @@
 
 use std::cmp::Ordering;
 
+use rustc_hash::FxHashMap;
+use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::{compute_sticky_offset, ScrollState};
 use wave_layout::FragmentId;
+
+use crate::borders_shadows::CornerRadius;
 
 /// Paint phase within one stacking context.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,15 +34,59 @@ pub struct PaintEntry {
     pub fragment_id: FragmentId,
     pub abs_origin: PhysicalPoint,
     pub clip_rect: Option<PhysicalRect>,
-    pub clip_radii: [f32; 4],
+    pub clip_radii: [CornerRadius; 4],
     pub phase: PaintPhase,
     pub z_index: i32,
+    pub transformed: bool,
 }
 
-/// Ordered paint entries and culling count for a fragment tree.
+/// Effective clip inherited from overflow-clipping ancestors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipInfo {
+    pub rect: PhysicalRect,
+    pub radii: [CornerRadius; 4],
+}
+
+impl ClipInfo {
+    fn intersect(self, other: ClipInfo) -> Self {
+        let rect = intersect_rect(self.rect, other.rect);
+        let radii = intersect_corner_radii(self, other, rect);
+        Self { rect, radii }
+    }
+}
+
+/// Explicit effect and clip scope boundaries interleaved with paint entries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScopeMarkerKind {
+    BeginEffectScope {
+        fragment_id: FragmentId,
+        abs_origin: PhysicalPoint,
+    },
+    EndEffectScope {
+        fragment_id: FragmentId,
+    },
+    BeginClip {
+        fragment_id: FragmentId,
+        rect: PhysicalRect,
+        radii: [CornerRadius; 4],
+    },
+    EndClip {
+        fragment_id: FragmentId,
+    },
+}
+
+/// One scope boundary positioned before `entries[entry_index]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScopeMarker {
+    pub entry_index: u32,
+    pub kind: ScopeMarkerKind,
+}
+
+/// Ordered paint entries, scope markers, and culling count for a fragment tree.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StackingPlan {
     pub entries: Vec<PaintEntry>,
+    pub scope_markers: Vec<ScopeMarker>,
     pub culled_count: u32,
 }
 
@@ -48,68 +96,123 @@ pub fn build_stacking_plan(
     scroll: &ScrollState,
     viewport_clip: PhysicalRect,
 ) -> StackingPlan {
-    build_stacking_plan_with_radii(tree, scroll, viewport_clip, &|_| [0.0; 4])
+    let no_radii = |_: FragmentId| [CornerRadius::ZERO; 4];
+    build_stacking_plan_with_context(tree, scroll, viewport_clip, None, &no_radii)
 }
 
-/// Build a stacking plan with per-fragment padding-box corner radii for clips.
+/// Build a stacking plan with per-fragment circular padding-box radii for clips.
 pub fn build_stacking_plan_with_radii(
     tree: &FragmentTree,
     scroll: &ScrollState,
     viewport_clip: PhysicalRect,
     clip_radii: &dyn Fn(FragmentId) -> [f32; 4],
 ) -> StackingPlan {
+    let elliptical = |id: FragmentId| clip_radii(id).map(CornerRadius::circular);
+    build_stacking_plan_with_context(tree, scroll, viewport_clip, None, &elliptical)
+}
+
+/// Build a stacking plan preserving elliptical padding-box clip radii.
+pub fn build_stacking_plan_with_elliptical_radii(
+    tree: &FragmentTree,
+    scroll: &ScrollState,
+    viewport_clip: PhysicalRect,
+    doc: Option<&Document>,
+    clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
+) -> StackingPlan {
+    build_stacking_plan_with_context(tree, scroll, viewport_clip, doc, clip_radii)
+}
+
+fn build_stacking_plan_with_context(
+    tree: &FragmentTree,
+    scroll: &ScrollState,
+    viewport_clip: PhysicalRect,
+    doc: Option<&Document>,
+    clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
+) -> StackingPlan {
     let Some(root) = tree.root() else {
         return StackingPlan::default();
     };
-    let Some(root_fragment) = tree.get(root) else {
+    let Some(root_fragment) = tree.get(root).copied() else {
         return StackingPlan::default();
     };
-    let sticky = sticky_offset_for(tree, root, root_fragment, scroll);
+    let sticky = sticky_offset_for(tree, root, &root_fragment, scroll);
     let root_scroll = scroll.get(root);
-    let origin = PhysicalPoint {
+    let root_origin = PhysicalPoint {
         x: root_fragment.border_rect.x - root_scroll.x + sticky.x,
         y: root_fragment.border_rect.y - root_scroll.y + sticky.y,
     };
-    let builder = PlanBuilder {
+    let mut builder = PlanBuilder::new(
         tree,
         scroll,
         viewport_clip,
+        doc,
         clip_radii,
-    };
+        root,
+        root_origin,
+        root_scroll,
+    );
     let mut plan = StackingPlan::default();
-    let mut buckets = Vec::new();
-    let mut pending = Vec::new();
+    let mut scratch = PlanScratch::default();
+    builder.prepare_root(root, &root_fragment);
     builder.emit_context(
         root,
-        origin,
+        root_origin,
         None,
         PaintPhase::BackgroundAndBorders,
         &mut plan,
-        &mut buckets,
-        &mut pending,
+        &mut scratch,
     );
+    builder.finish_scopes(&mut plan);
     plan
 }
 
-#[derive(Clone, Copy)]
-struct ClipInfo {
-    rect: PhysicalRect,
-    radii: [f32; 4],
+const NO_PSEUDO_GROUP: u32 = u32::MAX;
+const MAX_STACKING_SCRATCH_DEPTH: usize = 16;
+const CORNER_EPSILON: f32 = 1e-4;
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() <= CORNER_EPSILON
 }
 
-impl ClipInfo {
-    fn intersect(self, other: ClipInfo) -> Self {
-        let rect = intersect_rect(self.rect, other.rect);
-        let radii = if other.radii.iter().any(|&r| r > 0.0) {
-            other.radii
-        } else {
-            self.radii
-        };
-        Self { rect, radii }
+fn rect_edges(r: PhysicalRect) -> (f32, f32, f32, f32) {
+    (r.x, r.y, r.x + r.width, r.y + r.height)
+}
+
+fn active_corner(
+    clip: ClipInfo,
+    corner: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) -> CornerRadius {
+    let (cx0, cy0, cx1, cy1) = rect_edges(clip.rect);
+    let active = match corner {
+        0 => near(x0, cx0) && near(y0, cy0),
+        1 => near(x1, cx1) && near(y0, cy0),
+        2 => near(x1, cx1) && near(y1, cy1),
+        _ => near(x0, cx0) && near(y1, cy1),
+    };
+    if active {
+        clip.radii[corner]
+    } else {
+        CornerRadius::ZERO
     }
 }
 
-const NO_PSEUDO_GROUP: u32 = u32::MAX;
+fn intersect_corner_radii(a: ClipInfo, b: ClipInfo, rect: PhysicalRect) -> [CornerRadius; 4] {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return [CornerRadius::ZERO; 4];
+    }
+    let (x0, y0, x1, y1) = rect_edges(rect);
+    let mut out = [CornerRadius::ZERO; 4];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let ca = active_corner(a, index, x0, y0, x1, y1);
+        let cb = active_corner(b, index, x0, y0, x1, y1);
+        *slot = CornerRadius::new(ca.rx.max(cb.rx), ca.ry.max(cb.ry));
+    }
+    out
+}
 
 #[derive(Clone, Copy)]
 struct ContextItem {
@@ -120,6 +223,8 @@ struct ContextItem {
     phase: PaintPhase,
     is_stacking_context: bool,
     pseudo_group: u32,
+    visible: bool,
+    transformed: bool,
 }
 
 #[derive(Default)]
@@ -132,145 +237,497 @@ struct ContextBuckets {
     positive: Vec<ContextItem>,
 }
 
+impl ContextBuckets {
+    fn clear(&mut self) {
+        self.negative.clear();
+        self.blocks.clear();
+        self.floats.clear();
+        self.foreground.clear();
+        self.zero.clear();
+        self.positive.clear();
+    }
+}
+
+#[derive(Default)]
+struct PlanScratch {
+    pending: Vec<PendingFragment>,
+    bucket_pool: Vec<ContextBuckets>,
+    groups: Vec<ContextBuckets>,
+    free_groups: Vec<usize>,
+}
+
+impl PlanScratch {
+    fn take_buckets(&mut self) -> ContextBuckets {
+        let mut buckets = self.bucket_pool.pop().unwrap_or_default();
+        buckets.clear();
+        buckets
+    }
+
+    fn return_buckets(&mut self, mut buckets: ContextBuckets) {
+        if self.bucket_pool.len() < MAX_STACKING_SCRATCH_DEPTH {
+            buckets.clear();
+            self.bucket_pool.push(buckets);
+        }
+    }
+
+    fn alloc_group(&mut self) -> usize {
+        if let Some(index) = self.free_groups.pop() {
+            self.groups[index].clear();
+            index
+        } else {
+            let index = self.groups.len();
+            self.groups.push(ContextBuckets::default());
+            index
+        }
+    }
+
+    fn take_group(&mut self, index: usize) -> ContextBuckets {
+        std::mem::take(&mut self.groups[index])
+    }
+
+    fn return_group(&mut self, index: usize, mut buckets: ContextBuckets) {
+        buckets.clear();
+        self.groups[index] = buckets;
+        self.free_groups.push(index);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PendingFragment {
     id: FragmentId,
     parent_id: FragmentId,
     parent_origin: PhysicalPoint,
     parent_clip: Option<ClipInfo>,
+    clip_ancestor: Option<FragmentId>,
+    ancestor_in_fixed: bool,
+    ancestor_transformed: bool,
+    group: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FrameSpec {
+    Effect(FragmentId),
+    Clip(FragmentId),
 }
 
 struct PlanBuilder<'a> {
     tree: &'a FragmentTree,
     scroll: &'a ScrollState,
     viewport_clip: PhysicalRect,
-    clip_radii: &'a dyn Fn(FragmentId) -> [f32; 4],
+    doc: Option<&'a Document>,
+    clip_radii: &'a dyn Fn(FragmentId) -> [CornerRadius; 4],
+    root: FragmentId,
+    root_origin: PhysicalPoint,
+    root_scroll: PhysicalPoint,
+    origins: FxHashMap<FragmentId, PhysicalPoint>,
+    clip_info: FxHashMap<FragmentId, ClipInfo>,
+    clip_parent: FxHashMap<FragmentId, Option<FragmentId>>,
+    flags: FxHashMap<FragmentId, (bool, bool)>,
+    base_frames: FxHashMap<FragmentId, Vec<FrameSpec>>,
+    dom_scope_cache: FxHashMap<NodeId, Option<FragmentId>>,
+    dom_path_scratch: Vec<NodeId>,
+    dom_chain_scratch: Vec<FragmentId>,
+    active_frames: Vec<FrameSpec>,
 }
 
-impl PlanBuilder<'_> {
+impl<'a> PlanBuilder<'a> {
     #[allow(clippy::too_many_arguments)]
+    fn new(
+        tree: &'a FragmentTree,
+        scroll: &'a ScrollState,
+        viewport_clip: PhysicalRect,
+        doc: Option<&'a Document>,
+        clip_radii: &'a dyn Fn(FragmentId) -> [CornerRadius; 4],
+        root: FragmentId,
+        root_origin: PhysicalPoint,
+        root_scroll: PhysicalPoint,
+    ) -> Self {
+        Self {
+            tree,
+            scroll,
+            viewport_clip,
+            doc,
+            clip_radii,
+            root,
+            root_origin,
+            root_scroll,
+            origins: FxHashMap::default(),
+            clip_info: FxHashMap::default(),
+            clip_parent: FxHashMap::default(),
+            flags: FxHashMap::default(),
+            base_frames: FxHashMap::default(),
+            dom_scope_cache: FxHashMap::default(),
+            dom_path_scratch: Vec::new(),
+            dom_chain_scratch: Vec::new(),
+            active_frames: Vec::new(),
+        }
+    }
+
+    fn prepare_root(&mut self, root: FragmentId, fragment: &Fragment) {
+        let transformed = self.tree.transform(root).is_some();
+        let in_fixed = fragment.is_fixed_position();
+        self.record_fragment(root, self.root_origin, None, in_fixed, transformed);
+        let mut frames = Vec::new();
+        if fragment.is_stacking_context() {
+            frames.push(FrameSpec::Effect(root));
+        }
+        self.base_frames.insert(root, frames);
+    }
+
+    fn record_fragment(
+        &mut self,
+        id: FragmentId,
+        origin: PhysicalPoint,
+        clip_ancestor: Option<FragmentId>,
+        in_fixed: bool,
+        transformed: bool,
+    ) {
+        self.origins.entry(id).or_insert(origin);
+        self.clip_parent.insert(id, clip_ancestor);
+        self.flags.insert(id, (in_fixed, transformed));
+    }
+
+    fn build_base_frames(
+        &mut self,
+        child_id: FragmentId,
+        parent_id: FragmentId,
+        parent_clips: bool,
+        child: &Fragment,
+    ) {
+        let mut frames = self
+            .base_frames
+            .get(&parent_id)
+            .cloned()
+            .unwrap_or_default();
+        if parent_clips {
+            frames.push(FrameSpec::Clip(parent_id));
+        }
+        self.append_missing_dom_effects(child_id, &mut frames);
+        if child.is_stacking_context() {
+            frames.push(FrameSpec::Effect(child_id));
+        }
+        self.base_frames.insert(child_id, frames);
+    }
+
+    fn append_missing_dom_effects(&mut self, child_id: FragmentId, frames: &mut Vec<FrameSpec>) {
+        if self.doc.is_none() {
+            return;
+        }
+        let Some(node) = self
+            .tree
+            .get(child_id)
+            .and_then(|fragment| fragment.node_id)
+        else {
+            return;
+        };
+        let Some(first) = self.nearest_dom_stacking_ancestor(node) else {
+            return;
+        };
+        self.dom_chain_scratch.clear();
+        let mut current = Some(first);
+        while let Some(ancestor) = current {
+            if ancestor == child_id {
+                break;
+            }
+            self.dom_chain_scratch.push(ancestor);
+            current = self.nearest_dom_stacking_ancestor_of_fragment(ancestor);
+        }
+        for ancestor in self.dom_chain_scratch.iter().rev().copied() {
+            let already = frames
+                .iter()
+                .any(|frame| matches!(frame, FrameSpec::Effect(id) if *id == ancestor));
+            if !already {
+                frames.push(FrameSpec::Effect(ancestor));
+            }
+        }
+    }
+
+    fn nearest_dom_stacking_ancestor_of_fragment(
+        &mut self,
+        fragment_id: FragmentId,
+    ) -> Option<FragmentId> {
+        let node = self
+            .tree
+            .get(fragment_id)
+            .and_then(|fragment| fragment.node_id)?;
+        self.nearest_dom_stacking_ancestor(node)
+    }
+
+    fn nearest_dom_stacking_ancestor(&mut self, node: NodeId) -> Option<FragmentId> {
+        if let Some(cached) = self.dom_scope_cache.get(&node) {
+            return *cached;
+        }
+        let doc = self.doc?;
+        let mut path = std::mem::take(&mut self.dom_path_scratch);
+        path.clear();
+        let mut current = node;
+        let result = loop {
+            if let Some(cached) = self.dom_scope_cache.get(&current) {
+                break *cached;
+            }
+            path.push(current);
+            let Some(parent) = doc.links(current).and_then(|links| links.parent) else {
+                break None;
+            };
+            if let Some(fragment) = self.stacking_fragment_for_node(parent) {
+                break Some(fragment);
+            }
+            current = parent;
+        };
+        for visited in path.drain(..) {
+            self.dom_scope_cache.insert(visited, result);
+        }
+        self.dom_path_scratch = path;
+        result
+    }
+
+    fn stacking_fragment_for_node(&self, node: NodeId) -> Option<FragmentId> {
+        self.tree
+            .fragments_for_node(node)
+            .iter()
+            .copied()
+            .find(|id| self.tree.get(*id).is_some_and(|f| f.is_stacking_context()))
+    }
+
+    fn origin_for(&mut self, id: FragmentId) -> PhysicalPoint {
+        if let Some(origin) = self.origins.get(&id) {
+            return *origin;
+        }
+        let origin = self.compute_origin_uncached(id);
+        self.origins.insert(id, origin);
+        origin
+    }
+
+    fn compute_origin_uncached(&self, id: FragmentId) -> PhysicalPoint {
+        let Some(fragment) = self.tree.get(id).copied() else {
+            return PhysicalPoint::default();
+        };
+        if id == self.root {
+            return self.root_origin;
+        }
+        let Some(parent_id) = fragment.parent else {
+            return PhysicalPoint {
+                x: fragment.border_rect.x,
+                y: fragment.border_rect.y,
+            };
+        };
+        let parent_origin = self
+            .origins
+            .get(&parent_id)
+            .copied()
+            .unwrap_or_else(|| self.compute_origin_uncached(parent_id));
+        let parent_clips = self
+            .tree
+            .get(parent_id)
+            .is_some_and(|parent| parent.clips_overflow());
+        let scroll_offset = if parent_clips && parent_id != self.root {
+            self.scroll.get(parent_id)
+        } else {
+            PhysicalPoint::default()
+        };
+        let sticky = sticky_offset_for(self.tree, id, &fragment, self.scroll);
+        let mut origin = PhysicalPoint {
+            x: parent_origin.x + fragment.border_rect.x - scroll_offset.x + sticky.x,
+            y: parent_origin.y + fragment.border_rect.y - scroll_offset.y + sticky.y,
+        };
+        if fragment.is_fixed_position() && parent_id == self.root {
+            origin.x += self.root_scroll.x;
+            origin.y += self.root_scroll.y;
+        }
+        origin
+    }
+
+    fn clip_info_for(&mut self, id: FragmentId, origin: PhysicalPoint) -> ClipInfo {
+        if let Some(info) = self.clip_info.get(&id) {
+            return *info;
+        }
+        let rect = self
+            .tree
+            .get(id)
+            .map_or_else(PhysicalRect::default, |fragment| {
+                absolute_padding_rect(self.tree, fragment, origin)
+            });
+        let radii = (self.clip_radii)(id);
+        let info = ClipInfo { rect, radii };
+        self.clip_info.insert(id, info);
+        info
+    }
+
+    fn foreground_clip(
+        &mut self,
+        clip: Option<ClipInfo>,
+        id: FragmentId,
+        origin: PhysicalPoint,
+    ) -> Option<ClipInfo> {
+        let clips = self
+            .tree
+            .get(id)
+            .is_some_and(|fragment| fragment.clips_overflow());
+        if !clips {
+            return clip;
+        }
+        let own = self.clip_info_for(id, origin);
+        Some(match clip {
+            Some(outer) => outer.intersect(own),
+            None => own,
+        })
+    }
+
+    fn has_lines(&self, fragment: &Fragment) -> bool {
+        !self.tree.lines_for(fragment).is_empty()
+            || matches!(fragment.payload(), FragmentPayload::LineRange { .. })
+    }
+
     fn emit_context(
-        &self,
+        &mut self,
         id: FragmentId,
         origin: PhysicalPoint,
         clip: Option<ClipInfo>,
         root_phase: PaintPhase,
         plan: &mut StackingPlan,
-        buckets: &mut Vec<ContextBuckets>,
-        pending: &mut Vec<PendingFragment>,
+        scratch: &mut PlanScratch,
     ) {
-        let Some(fragment) = self.tree.get(id) else {
+        let Some(fragment) = self.tree.get(id).copied() else {
             return;
         };
-        if is_visible(self.tree, fragment, origin, self.viewport_clip) {
-            plan.entries.push(PaintEntry {
+        let (in_fixed, transformed) = self.flags.get(&id).copied().unwrap_or((
+            fragment.is_fixed_position(),
+            self.tree.transform(id).is_some(),
+        ));
+        let visible = transformed || is_visible(self.tree, &fragment, origin, self.viewport_clip);
+        if visible {
+            let entry = PaintEntry {
                 fragment_id: id,
                 abs_origin: origin,
-                clip_rect: clip.map(|c| c.rect),
-                clip_radii: clip.map_or([0.0; 4], |c| c.radii),
+                clip_rect: clip.map(|info| info.rect),
+                clip_radii: clip.map_or([CornerRadius::ZERO; 4], |info| info.radii),
                 phase: root_phase,
                 z_index: fragment.z_index(self.tree).unwrap_or(0),
-            });
+                transformed,
+            };
+            self.push_paint_entry(plan, entry);
         } else {
             plan.culled_count += 1;
             if fragment.clips_overflow() {
                 return;
             }
         }
-        let context_bucket = buckets.len();
-        buckets.push(ContextBuckets::default());
-        if self.has_lines(fragment) {
-            buckets[context_bucket].foreground.push(ContextItem {
+        let mut buckets = scratch.take_buckets();
+        if self.has_lines(&fragment) {
+            let fg_clip = self.foreground_clip(clip, id, origin);
+            buckets.foreground.push(ContextItem {
                 id,
                 origin,
-                clip,
+                clip: fg_clip,
                 z_index: fragment.z_index(self.tree).unwrap_or(0),
                 phase: PaintPhase::ForegroundAndLines,
                 is_stacking_context: false,
                 pseudo_group: NO_PSEUDO_GROUP,
+                visible: true,
+                transformed,
             });
         }
         if let Some(first) = fragment.first_child {
-            let first = PendingFragment {
+            let clip_ancestor = if fragment.clips_overflow() {
+                Some(id)
+            } else {
+                self.clip_parent.get(&id).copied().flatten()
+            };
+            scratch.pending.clear();
+            scratch.pending.push(PendingFragment {
                 id: first,
                 parent_id: id,
                 parent_origin: origin,
                 parent_clip: clip,
-            };
-            self.collect_scope(
-                first,
-                context_bucket,
-                context_bucket,
-                false,
-                plan,
-                buckets,
-                pending,
-            );
+                clip_ancestor,
+                ancestor_in_fixed: in_fixed,
+                ancestor_transformed: transformed,
+                group: None,
+            });
+            self.collect_scope(&mut buckets, plan, scratch);
         }
-        self.emit_buckets(context_bucket, plan, buckets);
+        self.emit_buckets(buckets, plan, scratch);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn collect_scope(
-        &self,
-        first: PendingFragment,
-        real_bucket: usize,
-        local_bucket: usize,
-        pseudo_scope: bool,
+        &mut self,
+        main: &mut ContextBuckets,
         plan: &mut StackingPlan,
-        buckets: &mut Vec<ContextBuckets>,
-        pending_stack: &mut Vec<PendingFragment>,
+        scratch: &mut PlanScratch,
     ) {
-        pending_stack.clear();
-        pending_stack.push(first);
-        while let Some(pending) = pending_stack.pop() {
-            let Some(child) = self.tree.get(pending.id) else {
+        while let Some(pending) = scratch.pending.pop() {
+            let Some(child) = self.tree.get(pending.id).copied() else {
                 continue;
             };
-            let (origin, clip) = self.child_state(&pending, child);
+            let (origin, clip) = self.child_state(&pending, &child);
+            let transformed =
+                pending.ancestor_transformed || self.tree.transform(pending.id).is_some();
+            let in_fixed = pending.ancestor_in_fixed || child.is_fixed_position();
+            self.record_fragment(
+                pending.id,
+                origin,
+                pending.clip_ancestor,
+                in_fixed,
+                transformed,
+            );
+            let parent_clips = self
+                .tree
+                .get(pending.parent_id)
+                .is_some_and(|parent| parent.clips_overflow());
+            self.build_base_frames(pending.id, pending.parent_id, parent_clips, &child);
             if let Some(sibling) = child.next_sibling {
-                pending_stack.push(PendingFragment {
+                scratch.pending.push(PendingFragment {
                     id: sibling,
                     parent_id: pending.parent_id,
                     parent_origin: pending.parent_origin,
                     parent_clip: pending.parent_clip,
+                    clip_ancestor: pending.clip_ancestor,
+                    ancestor_in_fixed: pending.ancestor_in_fixed,
+                    ancestor_transformed: pending.ancestor_transformed,
+                    group: pending.group,
                 });
             }
-            let z_index = child.z_index(self.tree);
-            if child.is_stacking_context() || z_index.is_some() {
-                let z = z_index.unwrap_or(0);
+            let visible = transformed || is_visible(self.tree, &child, origin, self.viewport_clip);
+            if child.is_stacking_context() {
+                let z = child.z_index(self.tree).unwrap_or(0);
                 let item = ContextItem {
                     id: pending.id,
                     origin,
                     clip,
                     z_index: z,
-                    phase: stacking_context_phase(self.tree, child),
+                    phase: stacking_context_phase(self.tree, &child),
                     is_stacking_context: true,
                     pseudo_group: NO_PSEUDO_GROUP,
+                    visible: true,
+                    transformed,
                 };
-                push_stacking_item(&mut buckets[real_bucket], z, item);
+                push_stacking_item(main, z, item);
                 continue;
             }
-            let visible = is_visible(self.tree, child, origin, self.viewport_clip);
             if !visible {
                 plan.culled_count += 1;
                 if child.clips_overflow() {
                     continue;
                 }
             }
+            let child_clip_ancestor = if child.clips_overflow() {
+                Some(pending.id)
+            } else {
+                pending.clip_ancestor
+            };
             if child.is_positioned() || child.is_float() {
                 self.collect_pseudo_child(
                     pending.id,
-                    child,
+                    &child,
                     origin,
                     clip,
                     visible,
-                    real_bucket,
-                    local_bucket,
-                    pseudo_scope,
-                    plan,
-                    buckets,
-                    pending_stack,
+                    in_fixed,
+                    transformed,
+                    pending.group,
+                    child_clip_ancestor,
+                    main,
+                    scratch,
                 );
                 continue;
             }
@@ -283,50 +740,76 @@ impl PlanBuilder<'_> {
                     phase: PaintPhase::BackgroundAndBorders,
                     is_stacking_context: false,
                     pseudo_group: NO_PSEUDO_GROUP,
+                    visible: true,
+                    transformed,
                 };
-                buckets[local_bucket].blocks.push(background);
-                if self.has_lines(child) {
-                    buckets[local_bucket].foreground.push(ContextItem {
+                let lines = if self.has_lines(&child) {
+                    let fg_clip = self.foreground_clip(clip, pending.id, origin);
+                    Some(ContextItem {
+                        id: pending.id,
+                        origin,
+                        clip: fg_clip,
+                        z_index: 0,
                         phase: PaintPhase::ForegroundAndLines,
-                        ..background
-                    });
-                }
+                        is_stacking_context: false,
+                        pseudo_group: NO_PSEUDO_GROUP,
+                        visible: true,
+                        transformed,
+                    })
+                } else {
+                    None
+                };
+                self.push_local_item(
+                    main,
+                    scratch,
+                    pending.group,
+                    child.is_inline_level(),
+                    background,
+                    lines,
+                );
             }
-            let Some(first_child) = child.first_child else {
-                continue;
-            };
-            pending_stack.push(PendingFragment {
-                id: first_child,
-                parent_id: pending.id,
-                parent_origin: origin,
-                parent_clip: clip,
-            });
+            if let Some(first_child) = child.first_child {
+                scratch.pending.push(PendingFragment {
+                    id: first_child,
+                    parent_id: pending.id,
+                    parent_origin: origin,
+                    parent_clip: clip,
+                    clip_ancestor: child_clip_ancestor,
+                    ancestor_in_fixed: in_fixed,
+                    ancestor_transformed: transformed,
+                    group: pending.group,
+                });
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn collect_pseudo_child(
-        &self,
+        &mut self,
         id: FragmentId,
         child: &Fragment,
         origin: PhysicalPoint,
         clip: Option<ClipInfo>,
         visible: bool,
-        real_bucket: usize,
-        local_bucket: usize,
-        pseudo_scope: bool,
-        plan: &mut StackingPlan,
-        buckets: &mut Vec<ContextBuckets>,
-        pending_stack: &mut Vec<PendingFragment>,
+        in_fixed: bool,
+        transformed: bool,
+        parent_group: Option<usize>,
+        clip_ancestor: Option<FragmentId>,
+        main: &mut ContextBuckets,
+        scratch: &mut PlanScratch,
     ) {
-        let group_bucket = buckets.len();
-        buckets.push(ContextBuckets::default());
-        let phase = if child.is_positioned() {
-            PaintPhase::Positioned
+        let needs_group = child.first_child.is_some() || (visible && self.has_lines(child));
+        let group_index = if needs_group {
+            Some(scratch.alloc_group())
         } else {
-            PaintPhase::Floats
+            None
         };
-        if visible {
+        if visible || group_index.is_some() {
+            let phase = if child.is_positioned() {
+                PaintPhase::Positioned
+            } else {
+                PaintPhase::Floats
+            };
             let item = ContextItem {
                 id,
                 origin,
@@ -334,143 +817,247 @@ impl PlanBuilder<'_> {
                 z_index: 0,
                 phase,
                 is_stacking_context: false,
-                pseudo_group: group_bucket as u32,
+                pseudo_group: group_index.map_or(NO_PSEUDO_GROUP, |index| index as u32),
+                visible,
+                transformed,
             };
             if child.is_positioned() {
-                buckets[real_bucket].zero.push(item);
-            } else if pseudo_scope {
-                buckets[local_bucket].floats.push(item);
+                main.zero.push(item);
+            } else if let Some(group) = parent_group {
+                scratch.groups[group].floats.push(item);
             } else {
-                buckets[real_bucket].floats.push(item);
-            }
-            if self.has_lines(child) {
-                buckets[group_bucket].foreground.push(ContextItem {
-                    id,
-                    origin,
-                    clip,
-                    z_index: 0,
-                    phase: PaintPhase::ForegroundAndLines,
-                    is_stacking_context: false,
-                    pseudo_group: NO_PSEUDO_GROUP,
-                });
+                main.floats.push(item);
             }
         }
+        let Some(group_index) = group_index else {
+            return;
+        };
+        if visible && self.has_lines(child) {
+            let fg_clip = self.foreground_clip(clip, id, origin);
+            scratch.groups[group_index].foreground.push(ContextItem {
+                id,
+                origin,
+                clip: fg_clip,
+                z_index: 0,
+                phase: PaintPhase::ForegroundAndLines,
+                is_stacking_context: false,
+                pseudo_group: NO_PSEUDO_GROUP,
+                visible: true,
+                transformed,
+            });
+        }
         if let Some(first_child) = child.first_child {
-            let first = PendingFragment {
+            scratch.pending.push(PendingFragment {
                 id: first_child,
                 parent_id: id,
                 parent_origin: origin,
                 parent_clip: clip,
-            };
-            let mut local_pending = Vec::new();
-            self.collect_scope(
-                first,
-                real_bucket,
-                group_bucket,
-                true,
-                plan,
-                buckets,
-                &mut local_pending,
-            );
+                clip_ancestor,
+                ancestor_in_fixed: in_fixed,
+                ancestor_transformed: transformed,
+                group: Some(group_index),
+            });
         }
-        let _ = pending_stack;
+    }
+
+    fn push_local_item(
+        &self,
+        main: &mut ContextBuckets,
+        scratch: &mut PlanScratch,
+        group: Option<usize>,
+        inline_level: bool,
+        background: ContextItem,
+        lines: Option<ContextItem>,
+    ) {
+        let bucket = match group {
+            Some(index) => &mut scratch.groups[index],
+            None => main,
+        };
+        if inline_level {
+            bucket.foreground.push(background);
+        } else {
+            bucket.blocks.push(background);
+        }
+        if let Some(lines) = lines {
+            bucket.foreground.push(lines);
+        }
     }
 
     fn emit_buckets(
-        &self,
-        bucket_index: usize,
+        &mut self,
+        mut buckets: ContextBuckets,
         plan: &mut StackingPlan,
-        buckets: &mut Vec<ContextBuckets>,
+        scratch: &mut PlanScratch,
     ) {
-        let mut context = std::mem::take(&mut buckets[bucket_index]);
-        context.negative.sort_by_key(|item| item.z_index);
-        self.emit_items(&mut context.negative, plan, buckets);
-        self.emit_items(&mut context.blocks, plan, buckets);
-        self.emit_items(&mut context.floats, plan, buckets);
-        self.emit_items(&mut context.foreground, plan, buckets);
-        self.emit_items(&mut context.zero, plan, buckets);
-        context.positive.sort_by_key(|item| item.z_index);
-        self.emit_items(&mut context.positive, plan, buckets);
+        buckets.negative.sort_by_key(|item| item.z_index);
+        self.emit_items(&mut buckets.negative, plan, scratch);
+        self.emit_items(&mut buckets.blocks, plan, scratch);
+        self.emit_items(&mut buckets.floats, plan, scratch);
+        self.emit_items(&mut buckets.foreground, plan, scratch);
+        self.emit_items(&mut buckets.zero, plan, scratch);
+        buckets.positive.sort_by_key(|item| item.z_index);
+        self.emit_items(&mut buckets.positive, plan, scratch);
+        scratch.return_buckets(buckets);
     }
 
     fn emit_items(
-        &self,
+        &mut self,
         items: &mut Vec<ContextItem>,
         plan: &mut StackingPlan,
-        buckets: &mut Vec<ContextBuckets>,
+        scratch: &mut PlanScratch,
     ) {
         for item in items.iter().copied() {
             if item.is_stacking_context {
-                self.emit_context(
-                    item.id,
-                    item.origin,
-                    item.clip,
-                    item.phase,
-                    plan,
-                    buckets,
-                    &mut Vec::new(),
-                );
+                self.emit_context(item.id, item.origin, item.clip, item.phase, plan, scratch);
             } else if item.pseudo_group != NO_PSEUDO_GROUP {
-                self.emit_pseudo_context(item, plan, buckets);
+                self.emit_pseudo_context(item, plan, scratch);
             } else {
-                plan.entries.push(entry_from_item(item));
+                self.push_paint_entry(plan, entry_from_item(item));
             }
         }
         items.clear();
     }
 
     fn emit_pseudo_context(
-        &self,
+        &mut self,
         item: ContextItem,
         plan: &mut StackingPlan,
-        buckets: &mut Vec<ContextBuckets>,
+        scratch: &mut PlanScratch,
     ) {
-        plan.entries.push(entry_from_item(item));
-        let group = item.pseudo_group as usize;
-        let mut context = std::mem::take(&mut buckets[group]);
-        self.emit_items(&mut context.blocks, plan, buckets);
-        self.emit_items(&mut context.floats, plan, buckets);
-        self.emit_items(&mut context.foreground, plan, buckets);
+        if item.visible {
+            self.push_paint_entry(plan, entry_from_item(item));
+        }
+        let group_index = item.pseudo_group as usize;
+        let mut group = scratch.take_group(group_index);
+        self.emit_items(&mut group.blocks, plan, scratch);
+        self.emit_items(&mut group.floats, plan, scratch);
+        self.emit_items(&mut group.foreground, plan, scratch);
+        scratch.return_group(group_index, group);
+    }
+
+    fn push_paint_entry(&mut self, plan: &mut StackingPlan, entry: PaintEntry) {
+        let id = entry.fragment_id;
+        let base = self.base_frames.remove(&id).unwrap_or_default();
+        let extra_clip = entry.phase == PaintPhase::ForegroundAndLines
+            && self
+                .tree
+                .get(id)
+                .is_some_and(|fragment| fragment.clips_overflow());
+        let desired_len = base.len() + usize::from(extra_clip);
+        let common = self.common_frame_prefix(&base, id, extra_clip, desired_len);
+        while self.active_frames.len() > common {
+            let frame = self.active_frames.pop().expect("active frame");
+            self.emit_end_marker(plan, frame);
+        }
+        for index in common..desired_len {
+            let frame = if index < base.len() {
+                base[index]
+            } else {
+                FrameSpec::Clip(id)
+            };
+            self.emit_begin_marker(plan, frame);
+            self.active_frames.push(frame);
+        }
+        plan.entries.push(entry);
+        self.base_frames.insert(id, base);
+    }
+
+    fn common_frame_prefix(
+        &self,
+        base: &[FrameSpec],
+        id: FragmentId,
+        extra_clip: bool,
+        desired_len: usize,
+    ) -> usize {
+        let mut common = 0;
+        while common < self.active_frames.len() && common < desired_len {
+            let desired = if common < base.len() {
+                base[common]
+            } else if extra_clip {
+                FrameSpec::Clip(id)
+            } else {
+                break;
+            };
+            if self.active_frames[common] != desired {
+                break;
+            }
+            common += 1;
+        }
+        common
+    }
+
+    fn emit_begin_marker(&mut self, plan: &mut StackingPlan, frame: FrameSpec) {
+        let entry_index = plan.entries.len() as u32;
+        let kind = match frame {
+            FrameSpec::Effect(fragment_id) => {
+                let abs_origin = self.origin_for(fragment_id);
+                ScopeMarkerKind::BeginEffectScope {
+                    fragment_id,
+                    abs_origin,
+                }
+            }
+            FrameSpec::Clip(fragment_id) => {
+                let origin = self.origin_for(fragment_id);
+                let info = self.clip_info_for(fragment_id, origin);
+                ScopeMarkerKind::BeginClip {
+                    fragment_id,
+                    rect: info.rect,
+                    radii: info.radii,
+                }
+            }
+        };
+        plan.scope_markers.push(ScopeMarker { entry_index, kind });
+    }
+
+    fn emit_end_marker(&mut self, plan: &mut StackingPlan, frame: FrameSpec) {
+        let entry_index = plan.entries.len() as u32;
+        let kind = match frame {
+            FrameSpec::Effect(fragment_id) => ScopeMarkerKind::EndEffectScope { fragment_id },
+            FrameSpec::Clip(fragment_id) => ScopeMarkerKind::EndClip { fragment_id },
+        };
+        plan.scope_markers.push(ScopeMarker { entry_index, kind });
+    }
+
+    fn finish_scopes(&mut self, plan: &mut StackingPlan) {
+        while let Some(frame) = self.active_frames.pop() {
+            self.emit_end_marker(plan, frame);
+        }
     }
 
     fn child_state(
-        &self,
+        &mut self,
         pending: &PendingFragment,
         child: &Fragment,
     ) -> (PhysicalPoint, Option<ClipInfo>) {
-        let parent = self.tree.get(pending.parent_id);
-        let clips = parent.is_some_and(|p| p.clips_overflow());
-        let scroll_offset = if clips {
-            self.scroll.get(pending.parent_id)
+        let parent_id = pending.parent_id;
+        let parent_clips = self
+            .tree
+            .get(parent_id)
+            .is_some_and(|parent| parent.clips_overflow());
+        let scroll_offset = if parent_clips && parent_id != self.root {
+            self.scroll.get(parent_id)
         } else {
             PhysicalPoint::default()
         };
         let sticky = sticky_offset_for(self.tree, pending.id, child, self.scroll);
-        let origin = PhysicalPoint {
+        let mut origin = PhysicalPoint {
             x: pending.parent_origin.x + child.border_rect.x - scroll_offset.x + sticky.x,
             y: pending.parent_origin.y + child.border_rect.y - scroll_offset.y + sticky.y,
         };
-        let clip = match parent {
-            Some(p) if p.clips_overflow() => {
-                let padding = absolute_padding_rect(self.tree, p, pending.parent_origin);
-                let radii = (self.clip_radii)(pending.parent_id);
-                let inner = ClipInfo {
-                    rect: padding,
-                    radii,
-                };
-                Some(match pending.parent_clip {
-                    Some(outer) => outer.intersect(inner),
-                    None => inner,
-                })
-            }
-            _ => pending.parent_clip,
+        if child.is_fixed_position() && parent_id == self.root {
+            origin.x += self.root_scroll.x;
+            origin.y += self.root_scroll.y;
+        }
+        let clip = if parent_clips {
+            let inner = self.clip_info_for(parent_id, pending.parent_origin);
+            Some(match pending.parent_clip {
+                Some(outer) => outer.intersect(inner),
+                None => inner,
+            })
+        } else {
+            pending.parent_clip
         };
         (origin, clip)
-    }
-
-    fn has_lines(&self, fragment: &Fragment) -> bool {
-        !self.tree.lines_for(fragment).is_empty()
-            || matches!(fragment.payload(), FragmentPayload::LineRange { .. })
     }
 }
 
@@ -478,10 +1065,11 @@ fn entry_from_item(item: ContextItem) -> PaintEntry {
     PaintEntry {
         fragment_id: item.id,
         abs_origin: item.origin,
-        clip_rect: item.clip.map(|c| c.rect),
-        clip_radii: item.clip.map_or([0.0; 4], |c| c.radii),
+        clip_rect: item.clip.map(|info| info.rect),
+        clip_radii: item.clip.map_or([CornerRadius::ZERO; 4], |info| info.radii),
         phase: item.phase,
         z_index: item.z_index,
+        transformed: item.transformed,
     }
 }
 
@@ -583,11 +1171,17 @@ fn rects_intersect(a: PhysicalRect, b: PhysicalRect) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_stacking_plan, PaintPhase, StackingPlan};
+    use super::{
+        build_stacking_plan, build_stacking_plan_with_elliptical_radii, ClipInfo, PaintPhase,
+        ScopeMarkerKind, StackingPlan,
+    };
+    use crate::borders_shadows::CornerRadius;
+    use wave_dom::Document;
     use wave_layout::fragment::{Fragment, FragmentInit, FragmentTree};
     use wave_layout::geometry::PhysicalRect;
     use wave_layout::query::ScrollState;
     use wave_layout::{BoxId, FragmentId};
+    use wave_text::TextContext;
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
         PhysicalRect {
@@ -635,6 +1229,15 @@ mod tests {
 
     fn ids(plan: &StackingPlan) -> Vec<FragmentId> {
         plan.entries.iter().map(|entry| entry.fragment_id).collect()
+    }
+
+    fn layout_html(html: &str) -> (Document, wave_layout::LayoutEngine) {
+        let mut doc = Document::from_html(html);
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut layout = wave_layout::LayoutEngine::new();
+        layout.layout_document(&doc, &mut text);
+        (doc, layout)
     }
 
     #[test]
@@ -794,5 +1397,331 @@ mod tests {
             .find(|entry| entry.fragment_id == child_id)
             .expect("child entry");
         assert_eq!(entry.abs_origin.y, 30.0);
+    }
+
+    #[test]
+    fn fixed_child_ignores_root_scroll() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, rect(0.0, 0.0, 200.0, 200.0));
+        tree.set_root(root);
+        let fixed = child(&mut tree, root, rect(0.0, 20.0, 40.0, 40.0));
+        edit(&mut tree, fixed).set_fixed_position(true);
+        edit(&mut tree, fixed).set_positioned(true);
+        edit(&mut tree, fixed).set_stacking_context(true);
+        let normal = child(&mut tree, root, rect(0.0, 50.0, 40.0, 40.0));
+        let mut scroll = ScrollState::default();
+        scroll.set(
+            root,
+            wave_layout::geometry::PhysicalPoint { x: 0.0, y: 20.0 },
+        );
+        let plan = build_stacking_plan(&tree, &scroll, viewport());
+        let fixed_entry = plan
+            .entries
+            .iter()
+            .find(|entry| entry.fragment_id == fixed)
+            .expect("fixed entry");
+        let normal_entry = plan
+            .entries
+            .iter()
+            .find(|entry| entry.fragment_id == normal)
+            .expect("normal entry");
+        assert_eq!(fixed_entry.abs_origin.y, 20.0);
+        assert_eq!(normal_entry.abs_origin.y, 30.0);
+    }
+
+    #[test]
+    fn transformed_child_clip_opens_before_effect_scope() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, rect(0.0, 0.0, 400.0, 400.0));
+        tree.set_root(root);
+        let clipper = child(&mut tree, root, rect(20.0, 30.0, 100.0, 80.0));
+        edit(&mut tree, clipper).set_clips_overflow(true);
+        let transformed = stacking_child(&mut tree, clipper, rect(5.0, 5.0, 50.0, 50.0), 2);
+        tree.set_transform(
+            transformed,
+            Some([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
+            [0.5, 0.5],
+        );
+        let plan = build_stacking_plan(&tree, &ScrollState::default(), viewport());
+        let markers: Vec<_> = plan
+            .scope_markers
+            .iter()
+            .map(|marker| marker.kind)
+            .collect();
+        let begin_clip = markers
+            .iter()
+            .position(|kind| matches!(kind, ScopeMarkerKind::BeginClip { fragment_id, .. } if *fragment_id == clipper))
+            .expect("clip begin");
+        let begin_effect = markers
+            .iter()
+            .position(|kind| matches!(kind, ScopeMarkerKind::BeginEffectScope { fragment_id, .. } if *fragment_id == transformed))
+            .expect("effect begin");
+        let end_effect = markers
+            .iter()
+            .position(|kind| matches!(kind, ScopeMarkerKind::EndEffectScope { fragment_id } if *fragment_id == transformed))
+            .expect("effect end");
+        let end_clip = markers
+            .iter()
+            .position(|kind| matches!(kind, ScopeMarkerKind::EndClip { fragment_id } if *fragment_id == clipper))
+            .expect("clip end");
+        assert!(begin_clip < begin_effect);
+        assert!(end_effect < end_clip);
+    }
+
+    #[test]
+    fn static_z_index_does_not_hoist_above_positioned_z_index() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, rect(0.0, 0.0, 400.0, 400.0));
+        tree.set_root(root);
+        let static_high = child(&mut tree, root, rect(0.0, 0.0, 50.0, 50.0));
+        tree.set_z_index(static_high, Some(999));
+        let positioned = child(&mut tree, root, rect(10.0, 10.0, 50.0, 50.0));
+        edit(&mut tree, positioned).set_positioned(true);
+        edit(&mut tree, positioned).set_stacking_context(true);
+        tree.set_z_index(positioned, Some(1));
+        let plan = build_stacking_plan(&tree, &ScrollState::default(), viewport());
+        assert_eq!(ids(&plan), vec![root, static_high, positioned]);
+        let static_entry = plan
+            .entries
+            .iter()
+            .find(|entry| entry.fragment_id == static_high)
+            .expect("static entry");
+        assert_eq!(static_entry.z_index, 0);
+    }
+
+    #[test]
+    fn inline_level_paints_after_floats() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, rect(0.0, 0.0, 400.0, 400.0));
+        tree.set_root(root);
+        let inline = child(&mut tree, root, rect(0.0, 0.0, 50.0, 50.0));
+        edit(&mut tree, inline).set_inline_level(true);
+        let float = child(&mut tree, root, rect(60.0, 0.0, 50.0, 50.0));
+        edit(&mut tree, float).set_float(true);
+        let plan = build_stacking_plan(&tree, &ScrollState::default(), viewport());
+        assert_eq!(ids(&plan), vec![root, float, inline]);
+    }
+
+    #[test]
+    fn transformed_offscreen_fragment_is_not_culled() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, rect(0.0, 0.0, 200.0, 200.0));
+        tree.set_root(root);
+        let transformed = child(&mut tree, root, rect(1000.0, 1000.0, 40.0, 40.0));
+        tree.set_transform(
+            transformed,
+            Some([1.0, 0.0, 0.0, 1.0, -1000.0, -1000.0]),
+            [0.5, 0.5],
+        );
+        let nested = child(&mut tree, transformed, rect(0.0, 0.0, 10.0, 10.0));
+        let plan = build_stacking_plan(&tree, &ScrollState::default(), viewport());
+        assert_eq!(plan.culled_count, 0);
+        assert_eq!(ids(&plan), vec![root, transformed, nested]);
+    }
+
+    #[test]
+    fn elliptical_overflow_clip_radii_survive_into_entries_and_markers() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, rect(0.0, 0.0, 200.0, 200.0));
+        tree.set_root(root);
+        let clipper = child(&mut tree, root, rect(10.0, 10.0, 100.0, 50.0));
+        edit(&mut tree, clipper).set_clips_overflow(true);
+        let inside = child(&mut tree, clipper, rect(5.0, 5.0, 20.0, 20.0));
+        let radii = [CornerRadius::new(18.0, 8.0); 4];
+        let callback = |id: FragmentId| {
+            if id == clipper {
+                radii
+            } else {
+                [CornerRadius::ZERO; 4]
+            }
+        };
+        let plan = build_stacking_plan_with_elliptical_radii(
+            &tree,
+            &ScrollState::default(),
+            viewport(),
+            None,
+            &callback,
+        );
+        let entry = plan
+            .entries
+            .iter()
+            .find(|entry| entry.fragment_id == inside)
+            .expect("inside entry");
+        assert_eq!(entry.clip_radii, radii);
+        assert!(plan.scope_markers.iter().any(|marker| matches!(
+            marker.kind,
+            ScopeMarkerKind::BeginClip { fragment_id, radii: marker_radii, .. }
+                if fragment_id == clipper && marker_radii == radii
+        )));
+    }
+
+    #[test]
+    fn nested_rounded_clips_intersect_corner_radii() {
+        let outer = ClipInfo {
+            rect: rect(0.0, 0.0, 100.0, 100.0),
+            radii: [CornerRadius::new(10.0, 6.0); 4],
+        };
+        let inner = ClipInfo {
+            rect: rect(0.0, 0.0, 100.0, 100.0),
+            radii: [CornerRadius::new(4.0, 12.0); 4],
+        };
+        let both = outer.intersect(inner);
+        assert_eq!(both.radii, [CornerRadius::new(10.0, 12.0); 4]);
+        let contained = ClipInfo {
+            rect: rect(10.0, 10.0, 50.0, 50.0),
+            radii: [CornerRadius::new(5.0, 3.0); 4],
+        };
+        let nested = outer.intersect(contained);
+        assert_eq!(nested.rect, contained.rect);
+        assert_eq!(nested.radii, contained.radii);
+    }
+
+    #[test]
+    fn own_overflow_clips_foreground_line_entry() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, rect(0.0, 0.0, 200.0, 200.0));
+        tree.set_root(root);
+        let block = child(&mut tree, root, rect(10.0, 10.0, 60.0, 30.0));
+        edit(&mut tree, block).set_clips_overflow(true);
+        let (start, len) = tree.push_lines(std::iter::empty());
+        edit(&mut tree, block).set_payload(wave_layout::fragment::FragmentPayload::LineRange {
+            start,
+            len: len + 1,
+        });
+        let radii = [CornerRadius::new(6.0, 3.0); 4];
+        let callback = |id: FragmentId| {
+            if id == block {
+                radii
+            } else {
+                [CornerRadius::ZERO; 4]
+            }
+        };
+        let plan = build_stacking_plan_with_elliptical_radii(
+            &tree,
+            &ScrollState::default(),
+            viewport(),
+            None,
+            &callback,
+        );
+        let foreground = plan
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.fragment_id == block && entry.phase == PaintPhase::ForegroundAndLines
+            })
+            .expect("foreground entry");
+        assert_eq!(foreground.clip_rect, Some(rect(10.0, 10.0, 60.0, 30.0)));
+        assert_eq!(foreground.clip_radii, radii);
+    }
+
+    #[test]
+    fn culled_opacity_context_opens_scope_for_visible_child() {
+        let (doc, layout) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='width:0;height:0;opacity:0.5'>\
+               <div style='width:20px;height:20px;background:rgb(255,0,0)'></div>\
+             </div></body></html>",
+        );
+        let plan = build_stacking_plan_with_elliptical_radii(
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            Some(&doc),
+            &|_| [CornerRadius::ZERO; 4],
+        );
+        let opacity_scope = plan
+            .scope_markers
+            .iter()
+            .position(|marker| matches!(marker.kind, ScopeMarkerKind::BeginEffectScope { .. }))
+            .expect("opacity scope begin");
+        let child_entry = plan
+            .entries
+            .iter()
+            .position(|entry| entry.fragment_id != layout.fragments().root().unwrap())
+            .expect("child entry");
+        let end_scope = plan
+            .scope_markers
+            .iter()
+            .position(|marker| matches!(marker.kind, ScopeMarkerKind::EndEffectScope { .. }))
+            .expect("opacity scope end");
+        assert!(opacity_scope <= child_entry);
+        assert!(child_entry <= end_scope);
+    }
+
+    #[test]
+    fn oof_child_inherits_dom_opacity_scope() {
+        let (doc, layout) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='position:relative;width:100px;height:100px'>\
+               <div style='opacity:0.5;width:40px;height:40px'>\
+                 <div id='abs' style='position:absolute;left:10px;top:10px;width:20px;height:20px;background:rgb(255,0,0)'></div>\
+               </div>\
+             </div></body></html>",
+        );
+        let abs_node = doc.query_selector(doc.root(), "#abs").unwrap().unwrap();
+        let abs_fragment = layout.fragments().fragments_for_node(abs_node)[0];
+        let plan = build_stacking_plan_with_elliptical_radii(
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            Some(&doc),
+            &|_| [CornerRadius::ZERO; 4],
+        );
+        let abs_index = plan
+            .entries
+            .iter()
+            .position(|entry| entry.fragment_id == abs_fragment)
+            .expect("abs entry");
+        let opacity_begin = plan
+            .scope_markers
+            .iter()
+            .position(|marker| {
+                matches!(marker.kind, ScopeMarkerKind::BeginEffectScope { fragment_id, .. }
+                    if fragment_id != abs_fragment)
+            })
+            .expect("opacity scope begin");
+        let opacity_fragment = match plan.scope_markers[opacity_begin].kind {
+            ScopeMarkerKind::BeginEffectScope { fragment_id, .. } => fragment_id,
+            _ => unreachable!(),
+        };
+        let opacity_end = plan
+            .scope_markers
+            .iter()
+            .position(|marker| {
+                matches!(marker.kind, ScopeMarkerKind::EndEffectScope { fragment_id }
+                    if fragment_id == opacity_fragment)
+            })
+            .expect("opacity scope end");
+        let begin_index = plan.scope_markers[opacity_begin].entry_index as usize;
+        let end_index = plan.scope_markers[opacity_end].entry_index as usize;
+        assert!(begin_index <= abs_index);
+        assert!(abs_index < end_index, "opacity scope must wrap OOF entry");
+    }
+
+    #[test]
+    fn clipping_parent_radii_computed_once_for_many_children() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, rect(0.0, 0.0, 200.0, 200.0));
+        tree.set_root(root);
+        let clipper = child(&mut tree, root, rect(10.0, 10.0, 100.0, 100.0));
+        edit(&mut tree, clipper).set_clips_overflow(true);
+        for index in 0..4 {
+            child(&mut tree, clipper, rect(index as f32 * 10.0, 0.0, 8.0, 8.0));
+        }
+        let calls = std::cell::Cell::new(0u32);
+        let callback = |id: FragmentId| {
+            if id == clipper {
+                calls.set(calls.get() + 1);
+            }
+            [CornerRadius::ZERO; 4]
+        };
+        let _ = build_stacking_plan_with_elliptical_radii(
+            &tree,
+            &ScrollState::default(),
+            viewport(),
+            None,
+            &callback,
+        );
+        assert_eq!(calls.get(), 1);
     }
 }

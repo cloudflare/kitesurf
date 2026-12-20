@@ -4,7 +4,9 @@
 
 //! CSS compositing effects and replaced-element painting.
 
+use crate::borders_shadows::CornerRadius;
 use crate::{BlendModeKind, ClipShape, FilterOp, PaintPartKind, PaintSink};
+use style::values::computed::{Length, LengthPercentage, Percentage};
 use wave_dom::NodeId;
 use wave_layout::geometry::PhysicalRect;
 
@@ -166,13 +168,30 @@ pub enum ObjectFit {
     ScaleDown,
 }
 
-/// Compute the concrete object rectangle for `object-fit` inside `content_box`.
+/// Default `object-position` of 50% 50%.
 #[must_use]
-pub fn compute_object_fit_rect(
+pub fn default_object_position() -> [LengthPercentage; 2] {
+    let center = LengthPercentage::new_percent(Percentage(0.5));
+    [center.clone(), center]
+}
+
+fn resolve_object_axis(position: &LengthPercentage, basis: f32) -> f32 {
+    let value = position.resolve(Length::new(basis)).px();
+    if value.is_finite() {
+        value
+    } else {
+        basis * 0.5
+    }
+}
+
+/// Compute the concrete object rectangle for `object-fit` and `object-position`.
+#[must_use]
+pub fn compute_object_fit_rect_with_position(
     content_box: PhysicalRect,
     natural_w: f32,
     natural_h: f32,
     fit: ObjectFit,
+    object_position: [LengthPercentage; 2],
 ) -> PhysicalRect {
     if !natural_w.is_finite() || !natural_h.is_finite() || natural_w <= 0.0 || natural_h <= 0.0 {
         return content_box;
@@ -181,20 +200,62 @@ pub fn compute_object_fit_rect(
     let scale_y = content_box.height / natural_h;
     let contain_scale = scale_x.min(scale_y);
     let scale = match fit {
-        ObjectFit::Fill => return content_box,
+        ObjectFit::Fill => 0.0,
         ObjectFit::Contain => contain_scale,
         ObjectFit::Cover => scale_x.max(scale_y),
         ObjectFit::None => 1.0,
         ObjectFit::ScaleDown => contain_scale.min(1.0),
     };
-    let width = natural_w * scale;
-    let height = natural_h * scale;
+    let (width, height) = match fit {
+        ObjectFit::Fill => (content_box.width, content_box.height),
+        _ => (natural_w * scale, natural_h * scale),
+    };
+    let free_x = content_box.width - width;
+    let free_y = content_box.height - height;
     PhysicalRect {
-        x: content_box.x + (content_box.width - width) * 0.5,
-        y: content_box.y + (content_box.height - height) * 0.5,
+        x: content_box.x + resolve_object_axis(&object_position[0], free_x),
+        y: content_box.y + resolve_object_axis(&object_position[1], free_y),
         width,
         height,
     }
+}
+
+/// Compute the concrete object rectangle for `object-fit` inside `content_box`.
+#[must_use]
+pub fn compute_object_fit_rect(
+    content_box: PhysicalRect,
+    natural_w: f32,
+    natural_h: f32,
+    fit: ObjectFit,
+) -> PhysicalRect {
+    compute_object_fit_rect_with_position(
+        content_box,
+        natural_w,
+        natural_h,
+        fit,
+        default_object_position(),
+    )
+}
+
+/// Build the rounded clip for replaced content when `border-radius` is non-zero.
+#[must_use]
+pub fn replaced_clip_shape(
+    border_rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+) -> Option<ClipShape> {
+    if radii.iter().all(|r| r.is_zero()) {
+        return None;
+    }
+    if radii.iter().all(|r| (r.rx - r.ry).abs() <= f32::EPSILON) {
+        return Some(ClipShape::RoundedRect {
+            rect: border_rect,
+            radii: radii.map(|r| r.rx.max(0.0)),
+        });
+    }
+    Some(ClipShape::RoundedRectElliptical {
+        rect: border_rect,
+        radii,
+    })
 }
 
 fn rect_overflows(rect: PhysicalRect, bounds: PhysicalRect) -> bool {
@@ -204,17 +265,25 @@ fn rect_overflows(rect: PhysicalRect, bounds: PhysicalRect) -> bool {
         || rect.y + rect.height > bounds.y + bounds.height
 }
 
-/// Paint a replaced image with `object-fit` geometry and part markers.
-pub fn paint_replaced_image<S: PaintSink>(
+/// Paint a replaced image with `object-fit` and `object-position` geometry.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_replaced_image_with_position<S: PaintSink>(
     sink: &mut S,
     node: Option<NodeId>,
     content_box: PhysicalRect,
     natural_w: f32,
     natural_h: f32,
     fit: ObjectFit,
+    object_position: [LengthPercentage; 2],
     image_hash: u64,
 ) {
-    let dest_rect = compute_object_fit_rect(content_box, natural_w, natural_h, fit);
+    let dest_rect = compute_object_fit_rect_with_position(
+        content_box,
+        natural_w,
+        natural_h,
+        fit,
+        object_position,
+    );
     let needs_clip =
         matches!(fit, ObjectFit::Cover | ObjectFit::None) && rect_overflows(dest_rect, content_box);
     if needs_clip {
@@ -232,13 +301,39 @@ pub fn paint_replaced_image<S: PaintSink>(
     }
 }
 
+/// Paint a replaced image with `object-fit` geometry and part markers.
+pub fn paint_replaced_image<S: PaintSink>(
+    sink: &mut S,
+    node: Option<NodeId>,
+    content_box: PhysicalRect,
+    natural_w: f32,
+    natural_h: f32,
+    fit: ObjectFit,
+    image_hash: u64,
+) {
+    paint_replaced_image_with_position(
+        sink,
+        node,
+        content_box,
+        natural_w,
+        natural_h,
+        fit,
+        default_object_position(),
+        image_hash,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        color_matrix_is_identity, compute_object_fit_rect, paint_replaced_image, pop_effects,
-        project_matrix3d_to_affine, push_effects, EffectLayerSpec, ObjectFit,
+        color_matrix_is_identity, compute_object_fit_rect, compute_object_fit_rect_with_position,
+        default_object_position, paint_replaced_image, paint_replaced_image_with_position,
+        pop_effects, project_matrix3d_to_affine, push_effects, replaced_clip_shape,
+        EffectLayerSpec, ObjectFit,
     };
+    use crate::borders_shadows::CornerRadius;
     use crate::{BlendModeKind, ClipShape, FilterOp, PaintPartKind, PaintSink, Rgba8};
+    use style::values::computed::{Length, LengthPercentage, Percentage};
     use wave_dom::NodeId;
     use wave_layout::geometry::PhysicalRect;
 
@@ -441,6 +536,112 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[test]
+    fn compute_object_fit_rect_honors_object_position() {
+        let content_box = rect(0.0, 0.0, 400.0, 400.0);
+        let top_left = [
+            LengthPercentage::new_percent(Percentage(0.0)),
+            LengthPercentage::new_percent(Percentage(0.0)),
+        ];
+        let bottom_left = [
+            LengthPercentage::new_percent(Percentage(0.0)),
+            LengthPercentage::new_percent(Percentage(1.0)),
+        ];
+        assert_rect_close(
+            compute_object_fit_rect_with_position(
+                content_box,
+                200.0,
+                100.0,
+                ObjectFit::Contain,
+                top_left,
+            ),
+            rect(0.0, 0.0, 400.0, 200.0),
+        );
+        assert_rect_close(
+            compute_object_fit_rect_with_position(
+                content_box,
+                200.0,
+                100.0,
+                ObjectFit::Contain,
+                bottom_left,
+            ),
+            rect(0.0, 200.0, 400.0, 200.0),
+        );
+        let lengths = [
+            LengthPercentage::new_length(Length::new(10.0)),
+            LengthPercentage::new_length(Length::new(20.0)),
+        ];
+        assert_rect_close(
+            compute_object_fit_rect_with_position(
+                content_box,
+                200.0,
+                100.0,
+                ObjectFit::Contain,
+                lengths,
+            ),
+            rect(10.0, 20.0, 400.0, 200.0),
+        );
+        let default = default_object_position();
+        assert_rect_close(
+            compute_object_fit_rect_with_position(
+                content_box,
+                200.0,
+                100.0,
+                ObjectFit::Contain,
+                default,
+            ),
+            rect(0.0, 100.0, 400.0, 200.0),
+        );
+    }
+
+    #[test]
+    fn replaced_clip_shape_preserves_elliptical_radii() {
+        let bounds = rect(10.0, 20.0, 100.0, 80.0);
+        assert!(replaced_clip_shape(bounds, [CornerRadius::ZERO; 4]).is_none());
+        let circular = replaced_clip_shape(bounds, [CornerRadius::circular(6.0); 4]);
+        assert!(matches!(
+            circular,
+            Some(ClipShape::RoundedRect { radii, .. }) if radii.iter().all(|r| (*r - 6.0).abs() < 1e-6)
+        ));
+        let elliptical_radii = [
+            CornerRadius::new(10.0, 5.0),
+            CornerRadius::new(8.0, 4.0),
+            CornerRadius::new(6.0, 3.0),
+            CornerRadius::new(4.0, 2.0),
+        ];
+        let elliptical = replaced_clip_shape(bounds, elliptical_radii);
+        match elliptical {
+            Some(ClipShape::RoundedRectElliptical { rect: r, radii }) => {
+                assert_rect_close(r, bounds);
+                assert_eq!(radii, elliptical_radii);
+            }
+            other => panic!("expected elliptical clip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn paint_replaced_image_with_position_shifts_rect_and_marks_part() {
+        let content_box = rect(0.0, 0.0, 400.0, 400.0);
+        let node = NodeId::from_index(0).expect("zero index fits in NodeId");
+        let position = [
+            LengthPercentage::new_percent(Percentage(0.0)),
+            LengthPercentage::new_percent(Percentage(1.0)),
+        ];
+        let mut sink = RecordingSink::default();
+        paint_replaced_image_with_position(
+            &mut sink,
+            Some(node),
+            content_box,
+            200.0,
+            100.0,
+            ObjectFit::Contain,
+            position,
+            77,
+        );
+        assert_eq!(sink.ops, ["begin", "image", "end"]);
+        assert_eq!(sink.image, Some(rect(0.0, 200.0, 400.0, 200.0)));
     }
 
     #[test]

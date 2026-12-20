@@ -13,7 +13,9 @@ use style::values::computed::{
     ColorOrAuto, Filter, Image, Length, LengthPercentage, NonNegativeLengthPercentage, ObjectFit,
     OutlineStyle, PositionOrAuto, TextDecorationLine, TextDecorationStyle,
 };
-use style::values::generics::image::{Circle, Ellipse, EndingShape, GradientItem, ShapeExtent};
+use style::values::generics::image::{
+    Circle, Ellipse, EndingShape, GradientFlags, GradientItem, ShapeExtent,
+};
 use style::values::generics::length::GenericLengthPercentageOrAuto;
 use style::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
 use wave_dom::{Document, NodeId};
@@ -55,7 +57,7 @@ pub fn current_color(cv: &ComputedValues) -> AbsoluteColor {
 pub fn resolve_element_node(doc: &Document, node: NodeId) -> Option<NodeId> {
     let mut current = Some(node);
     while let Some(id) = current {
-        if doc.computed_style(id).is_some() {
+        if doc.with_computed_style(id, |_| ()).is_some() {
             return Some(id);
         }
         current = doc.links(id).and_then(|links| links.parent);
@@ -137,16 +139,32 @@ fn inset_radii(
     [tl, tr, br, bl].map(|r| CornerRadius::new(r.rx.max(0.0), r.ry.max(0.0)))
 }
 
+fn rounded_clip_shape(rect: PhysicalRect, radii: [CornerRadius; 4]) -> ClipShape {
+    if radii.iter().all(|r| r.is_zero()) {
+        return ClipShape::Rect(rect);
+    }
+    if radii.iter().all(|r| (r.rx - r.ry).abs() <= f32::EPSILON) {
+        return ClipShape::RoundedRect {
+            rect,
+            radii: radii.map(|r| r.rx.max(0.0)),
+        };
+    }
+    ClipShape::RoundedRectElliptical { rect, radii }
+}
+
+/// Padding-box elliptical radii preserving horizontal and vertical axes.
+pub fn padding_clip_elliptical_radii(
+    cv: &ComputedValues,
+    border_rect: PhysicalRect,
+) -> [CornerRadius; 4] {
+    let radii = border_radii(cv, border_rect);
+    let border = computed_border_widths(cv);
+    inset_radii(radii, border, PhysicalEdges::default(), false)
+}
+
 /// Padding-box radii used for overflow clipping.
 pub fn padding_clip_radii(cv: &ComputedValues, border_rect: PhysicalRect) -> [f32; 4] {
-    let radii = border_radii(cv, border_rect);
-    let border = PhysicalEdges {
-        top: cv.get_border().border_top_width.0.to_f32_px(),
-        right: cv.get_border().border_right_width.0.to_f32_px(),
-        bottom: cv.get_border().border_bottom_width.0.to_f32_px(),
-        left: cv.get_border().border_left_width.0.to_f32_px(),
-    };
-    inset_radii(radii, border, PhysicalEdges::default(), false).map(|r| r.rx.max(r.ry).max(0.0))
+    padding_clip_elliptical_radii(cv, border_rect).map(|r| r.rx.max(r.ry).max(0.0))
 }
 
 fn stylo_border_style(kind: style::values::specified::BorderStyle) -> BorderStyleKind {
@@ -280,6 +298,14 @@ pub fn blend_mode(cv: &ComputedValues) -> BlendModeKind {
         Blend::Lighten => BlendModeKind::Lighten,
         Blend::Difference => BlendModeKind::Difference,
         Blend::Exclusion => BlendModeKind::Exclusion,
+        Blend::ColorDodge => BlendModeKind::ColorDodge,
+        Blend::ColorBurn => BlendModeKind::ColorBurn,
+        Blend::HardLight => BlendModeKind::HardLight,
+        Blend::SoftLight => BlendModeKind::SoftLight,
+        Blend::Hue => BlendModeKind::Hue,
+        Blend::Saturation => BlendModeKind::Saturation,
+        Blend::Color => BlendModeKind::Color,
+        Blend::Luminosity => BlendModeKind::Luminosity,
         _ => BlendModeKind::Normal,
     }
 }
@@ -668,6 +694,7 @@ fn bake_transform_origin(matrix: [f64; 6], origin_x: f32, origin_y: f32) -> [f64
 pub fn extract_effect_spec(
     cv: &ComputedValues,
     tree: &FragmentTree,
+    fragment_id: wave_layout::FragmentId,
     fragment: &Fragment,
     abs_origin: wave_layout::geometry::PhysicalPoint,
 ) -> EffectLayerSpec {
@@ -698,9 +725,9 @@ pub fn extract_effect_spec(
         width: border_rect.width + margin.left + margin.right,
         height: border_rect.height + margin.top + margin.bottom,
     };
-    let transform = fragment.transform(tree).map(|m| {
+    let transform = tree.transform(fragment_id).map(|m| {
         let matrix = m.map(f64::from);
-        let pct = fragment.transform_origin_pct(tree);
+        let pct = tree.transform_origin_pct(fragment_id);
         let ox = abs_origin.x + pct[0] * border_rect.width;
         let oy = abs_origin.y + pct[1] * border_rect.height;
         bake_transform_origin(matrix, ox, oy)
@@ -766,7 +793,8 @@ fn normalize_stops(raw: Vec<(Option<f32>, Rgba8)>) -> Vec<GradientStop> {
 }
 
 fn resolve_position_lp(lp: &LengthPercentage, basis: f32) -> f32 {
-    let value = lp.resolve(Length::new(basis.max(0.0))).px();
+    let basis = if basis.is_finite() { basis } else { 0.0 };
+    let value = lp.resolve(Length::new(basis)).px();
     if value.is_finite() {
         value
     } else {
@@ -830,22 +858,7 @@ fn layer_geometry(
         BackgroundClip::ContentBox => inset_radii(radii, border, padding, true),
         _ => radii,
     };
-    let clip = if clip_radii.iter().all(|r| r.is_zero()) {
-        ClipShape::Rect(clip_rect)
-    } else if clip_radii
-        .iter()
-        .all(|r| (r.rx - r.ry).abs() <= f32::EPSILON)
-    {
-        ClipShape::RoundedRect {
-            rect: clip_rect,
-            radii: clip_radii.map(|r| r.rx.max(0.0)),
-        }
-    } else {
-        ClipShape::RoundedRectElliptical {
-            rect: clip_rect,
-            radii: clip_radii,
-        }
-    };
+    let clip = rounded_clip_shape(clip_rect, clip_radii);
     let size_kind = nth_layer(bg.size, index)
         .cloned()
         .unwrap_or_else(BackgroundSize::auto);
@@ -899,9 +912,10 @@ fn layer_geometry(
         height = origin_rect.height.max(0.0);
     }
     let pos_x = nth_layer(bg.position_x, index)
-        .map_or(0.0, |lp| resolve_position_lp(lp, origin_rect.width));
-    let pos_y = nth_layer(bg.position_y, index)
-        .map_or(0.0, |lp| resolve_position_lp(lp, origin_rect.height));
+        .map_or(0.0, |lp| resolve_position_lp(lp, origin_rect.width - width));
+    let pos_y = nth_layer(bg.position_y, index).map_or(0.0, |lp| {
+        resolve_position_lp(lp, origin_rect.height - height)
+    });
     let tile_position = [origin_rect.x + pos_x, origin_rect.y + pos_y];
     let repeat_kind = nth_layer(bg.repeat, index)
         .cloned()
@@ -1014,50 +1028,73 @@ fn line_direction_degrees(direction: LineDirection, width: f32, height: f32) -> 
         LineDirection::Vertical(VerticalPositionKeyword::Top) => 0.0,
         LineDirection::Vertical(VerticalPositionKeyword::Bottom) => 180.0,
         LineDirection::Corner(x, y) => {
-            let dx = if matches!(x, HorizontalPositionKeyword::Right) {
-                width
+            let hx = if matches!(x, HorizontalPositionKeyword::Right) {
+                1.0
             } else {
-                -width
+                -1.0
             };
-            let dy = if matches!(y, VerticalPositionKeyword::Bottom) {
-                height
+            let vy = if matches!(y, VerticalPositionKeyword::Bottom) {
+                1.0
             } else {
-                -height
+                -1.0
             };
-            dx.atan2(-dy).to_degrees()
+            (hx * height)
+                .atan2(-vy * width)
+                .to_degrees()
+                .rem_euclid(360.0)
         }
     }
 }
 
-fn extent_radii(extent: ShapeExtent, center: [f32; 2], rect: PhysicalRect) -> [f32; 2] {
+fn extent_radii(
+    extent: ShapeExtent,
+    center: [f32; 2],
+    rect: PhysicalRect,
+    circle: bool,
+) -> [f32; 2] {
     let cx = center[0] - rect.x;
     let cy = center[1] - rect.y;
     let left = cx.max(0.0);
     let right = (rect.width - cx).max(0.0);
     let top = cy.max(0.0);
     let bottom = (rect.height - cy).max(0.0);
-    let corners = [
-        left.hypot(top),
-        right.hypot(top),
-        right.hypot(bottom),
-        left.hypot(bottom),
-    ];
-    let closest = corners.into_iter().fold(f32::INFINITY, f32::min);
-    let farthest = corners.into_iter().fold(0.0_f32, f32::max);
+    let near_x = left.min(right);
+    let near_y = top.min(bottom);
+    let far_x = left.max(right);
+    let far_y = top.max(bottom);
+    let sqrt2 = std::f32::consts::SQRT_2;
     match extent {
-        ShapeExtent::ClosestSide | ShapeExtent::Contain => [left.min(right), top.min(bottom)],
-        ShapeExtent::FarthestSide | ShapeExtent::Cover => [left.max(right), top.max(bottom)],
+        ShapeExtent::ClosestSide | ShapeExtent::Contain => {
+            if circle {
+                let r = near_x.min(near_y);
+                [r, r]
+            } else {
+                [near_x, near_y]
+            }
+        }
+        ShapeExtent::FarthestSide | ShapeExtent::Cover => {
+            if circle {
+                let r = far_x.max(far_y);
+                [r, r]
+            } else {
+                [far_x, far_y]
+            }
+        }
         ShapeExtent::ClosestCorner => {
-            let corner = corners
-                .into_iter()
-                .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                .unwrap_or(0.0);
-            let _ = closest;
-            [corner, corner]
+            if circle {
+                let r = near_x.hypot(near_y);
+                [r, r]
+            } else {
+                [near_x * sqrt2, near_y * sqrt2]
+            }
         }
         ShapeExtent::FarthestCorner => {
-            let _ = farthest;
-            [farthest, farthest]
+            if circle {
+                let r = far_x.hypot(far_y);
+                [r, r]
+            } else {
+                [far_x * sqrt2, far_y * sqrt2]
+            }
         }
     }
 }
@@ -1133,7 +1170,10 @@ fn extract_image_layer(
             let _ = natural_for_url;
             match gradient.as_ref() {
                 style::values::computed::Gradient::Linear {
-                    direction, items, ..
+                    direction,
+                    items,
+                    flags,
+                    ..
                 } => {
                     let angle_deg =
                         line_direction_degrees(*direction, g.paint_rect.width, g.paint_rect.height);
@@ -1145,6 +1185,8 @@ fn extract_image_layer(
                         rect: g.paint_rect,
                         angle_deg,
                         stops,
+                        repeating: flags.contains(GradientFlags::REPEATING),
+                        repeat: g.repeat,
                         clip: Some(g.clip),
                     })
                 }
@@ -1152,6 +1194,7 @@ fn extract_image_layer(
                     shape,
                     position,
                     items,
+                    flags,
                     ..
                 } => {
                     let center = [
@@ -1166,18 +1209,17 @@ fn extract_image_layer(
                             [r, r]
                         }
                         EndingShape::Circle(Circle::Extent(extent)) => {
-                            let r = extent_radii(*extent, center, g.paint_rect)[0];
-                            [r, r]
+                            extent_radii(*extent, center, g.paint_rect, true)
                         }
                         EndingShape::Ellipse(Ellipse::Radii(rx, ry)) => [
                             rx.0.resolve(Length::new(g.paint_rect.width)).px().max(0.0),
                             ry.0.resolve(Length::new(g.paint_rect.height)).px().max(0.0),
                         ],
                         EndingShape::Ellipse(Ellipse::Extent(extent)) => {
-                            extent_radii(*extent, center, g.paint_rect)
+                            extent_radii(*extent, center, g.paint_rect, false)
                         }
                     };
-                    let max_radius = rx.max(ry);
+                    let ray = rx;
                     let raw = items
                         .iter()
                         .filter_map(|item| match item {
@@ -1185,12 +1227,8 @@ fn extract_image_layer(
                                 Some((None, resolve_color(color, current)))
                             }
                             GradientItem::ComplexColorStop { color, position } => {
-                                let p = resolve_position_lp(position, max_radius);
-                                let offset = if max_radius > 0.0 {
-                                    p / max_radius
-                                } else {
-                                    0.0
-                                };
+                                let p = resolve_position_lp(position, ray);
+                                let offset = if ray > 0.0 { p / ray } else { 0.0 };
                                 Some((Some(offset), resolve_color(color, current)))
                             }
                             GradientItem::InterpolationHint(_) => None,
@@ -1201,6 +1239,8 @@ fn extract_image_layer(
                         center,
                         radii: [rx, ry],
                         stops: normalize_stops(raw),
+                        repeating: flags.contains(GradientFlags::REPEATING),
+                        repeat: g.repeat,
                         clip: Some(g.clip),
                     })
                 }
@@ -1208,6 +1248,7 @@ fn extract_image_layer(
                     angle,
                     position,
                     items,
+                    flags,
                     ..
                 } => {
                     let center = [
@@ -1221,6 +1262,8 @@ fn extract_image_layer(
                         center,
                         angle_deg: angle.degrees(),
                         stops: gradient_stops_conic(items, current),
+                        repeating: flags.contains(GradientFlags::REPEATING),
+                        repeat: g.repeat,
                         clip: Some(g.clip),
                     })
                 }
@@ -1260,8 +1303,14 @@ pub fn extract_background_layers(
             .unwrap_or(BackgroundClip::BorderBox);
         let clip = match clip_kind {
             BackgroundClip::BorderBox => None,
-            BackgroundClip::PaddingBox => Some(ClipShape::Rect(padding_rect)),
-            BackgroundClip::ContentBox => Some(ClipShape::Rect(content_rect)),
+            BackgroundClip::PaddingBox => Some(rounded_clip_shape(
+                padding_rect,
+                inset_radii(radii, border, padding, false),
+            )),
+            BackgroundClip::ContentBox => Some(rounded_clip_shape(
+                content_rect,
+                inset_radii(radii, border, padding, true),
+            )),
             _ => None,
         };
         layers.push(BackgroundLayer::Solid { color: solid, clip });
@@ -1339,6 +1388,23 @@ pub fn extract_text_shadows(cv: &ComputedValues) -> Vec<TextShadowSpec> {
         .collect()
 }
 
+/// Extract `object-position` as horizontal and vertical length-percentage pairs.
+pub fn extract_object_position(cv: &ComputedValues) -> [LengthPercentage; 2] {
+    let position = &cv.get_position().object_position;
+    [position.horizontal.clone(), position.vertical.clone()]
+}
+
+/// Whether the background layer at `index` uses fixed attachment.
+pub fn background_attachment_fixed(cv: &ComputedValues, index: usize) -> bool {
+    let attachments = &cv.get_background().background_attachment.0;
+    nth_layer(attachments, index).is_some_and(|attachment| {
+        matches!(
+            attachment,
+            style::values::computed::ImageLayerAttachment::Fixed
+        )
+    })
+}
+
 /// Extract `object-fit` from computed style.
 pub fn object_fit(cv: &ComputedValues) -> crate::effects_replaced::ObjectFit {
     use crate::effects_replaced::ObjectFit as Fit;
@@ -1358,5 +1424,384 @@ pub fn accent_color(cv: &ComputedValues) -> Rgba8 {
     match &cv.get_inherited_ui().accent_color {
         ColorOrAuto::Color(color) => resolve_color(color, &current),
         ColorOrAuto::Auto => Rgba8::new(0, 95, 204, 255),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backgrounds_text::BackgroundLayer;
+    use crate::borders_shadows::CornerRadius;
+    use crate::ClipShape;
+    use wave_dom::{Document, NodeId};
+
+    fn style_of(css: &str) -> (Document, NodeId) {
+        let html = format!(
+            "<!doctype html><html><head><style>#t{{{css}}}</style></head><body><div id='t'></div></body></html>"
+        );
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        let node = doc
+            .query_selector(doc.root(), "#t")
+            .expect("selector")
+            .expect("node");
+        (doc, node)
+    }
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    fn layers_for(css: &str, rect: PhysicalRect) -> Vec<BackgroundLayer> {
+        let (doc, node) = style_of(css);
+        doc.with_computed_style(node, |cv| {
+            let radii = border_radii(cv, rect);
+            let border = computed_border_widths(cv);
+            let padding = PhysicalEdges::default();
+            extract_background_layers(
+                cv,
+                Some(node),
+                rect,
+                rect,
+                rect,
+                radii,
+                border,
+                padding,
+                None,
+            )
+        })
+        .expect("computed style")
+    }
+
+    #[test]
+    fn background_position_percentages_use_free_space_basis() {
+        let rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let layers = layers_for(
+            "background-image: linear-gradient(red, blue); background-size: 20px 20px; \
+             background-position: 50% 50%; background-repeat: no-repeat",
+            rect,
+        );
+        let BackgroundLayer::LinearGradient {
+            rect: layer_rect, ..
+        } = &layers[0]
+        else {
+            panic!("expected linear gradient");
+        };
+        assert_close(layer_rect.x, 40.0);
+        assert_close(layer_rect.y, 40.0);
+        assert_close(layer_rect.width, 20.0);
+        assert_close(layer_rect.height, 20.0);
+    }
+
+    #[test]
+    fn corner_linear_gradient_angles_use_css_perpendicular_direction() {
+        let rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        let expected = 100.0_f32.atan2(200.0).to_degrees();
+        let cases = [
+            ("to top right", expected),
+            ("to bottom right", 180.0 - expected),
+            ("to bottom left", 180.0 + expected),
+            ("to top left", 360.0 - expected),
+        ];
+        for (direction, angle) in cases {
+            let css = format!("background-image: linear-gradient({direction}, red, blue)");
+            let layers = layers_for(&css, rect);
+            let BackgroundLayer::LinearGradient { angle_deg, .. } = &layers[0] else {
+                panic!("expected linear gradient for {direction}");
+            };
+            assert_close(*angle_deg, angle);
+        }
+    }
+
+    #[test]
+    fn repeating_gradients_and_background_repeat_flags_are_extracted() {
+        let rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let layers = layers_for(
+            "background-image: repeating-linear-gradient(red 0px, blue 20px); \
+             background-size: 20px 20px; background-repeat: no-repeat",
+            rect,
+        );
+        let BackgroundLayer::LinearGradient {
+            repeating, repeat, ..
+        } = &layers[0]
+        else {
+            panic!("expected linear gradient");
+        };
+        assert!(*repeating);
+        assert_eq!(*repeat, [false, false]);
+        let plain = layers_for("background-image: linear-gradient(red, blue)", rect);
+        let BackgroundLayer::LinearGradient {
+            repeating, repeat, ..
+        } = &plain[0]
+        else {
+            panic!("expected linear gradient");
+        };
+        assert!(!*repeating);
+        assert_eq!(*repeat, [true, true]);
+        let radial = layers_for(
+            "background-image: repeating-radial-gradient(red 0px, blue 20px)",
+            rect,
+        );
+        let BackgroundLayer::RadialGradient { repeating, .. } = &radial[0] else {
+            panic!("expected radial gradient");
+        };
+        assert!(*repeating);
+        let conic = layers_for(
+            "background-image: repeating-conic-gradient(red 0deg, blue 90deg)",
+            rect,
+        );
+        let BackgroundLayer::ConicGradient { repeating, .. } = &conic[0] else {
+            panic!("expected conic gradient");
+        };
+        assert!(*repeating);
+    }
+
+    #[test]
+    fn elliptical_radial_gradient_extents_and_stop_ray() {
+        let rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        let radii_of = |css: &str| -> [f32; 2] {
+            let layers = layers_for(css, rect);
+            let BackgroundLayer::RadialGradient { radii, .. } = &layers[0] else {
+                panic!("expected radial gradient");
+            };
+            *radii
+        };
+        let sqrt2 = std::f32::consts::SQRT_2;
+        let cases: [(&str, [f32; 2]); 8] = [
+            ("ellipse farthest-side at 25% 50%", [150.0, 50.0]),
+            ("ellipse closest-side at 25% 50%", [50.0, 50.0]),
+            (
+                "ellipse farthest-corner at 25% 50%",
+                [150.0 * sqrt2, 50.0 * sqrt2],
+            ),
+            (
+                "ellipse closest-corner at 25% 50%",
+                [50.0 * sqrt2, 50.0 * sqrt2],
+            ),
+            ("circle farthest-side at 25% 50%", [150.0, 150.0]),
+            ("circle closest-side at 25% 50%", [50.0, 50.0]),
+            (
+                "circle farthest-corner at 25% 50%",
+                [150.0_f32.hypot(50.0); 2],
+            ),
+            (
+                "circle closest-corner at 25% 50%",
+                [50.0_f32.hypot(50.0); 2],
+            ),
+        ];
+        for (shape, expected) in cases {
+            let css = format!("background-image: radial-gradient({shape}, red, blue)");
+            let radii = radii_of(&css);
+            assert_close(radii[0], expected[0]);
+            assert_close(radii[1], expected[1]);
+        }
+        let layers = layers_for(
+            "background-image: radial-gradient(ellipse 50px 100px at center, red 25px, blue 50px)",
+            rect,
+        );
+        let BackgroundLayer::RadialGradient { stops, .. } = &layers[0] else {
+            panic!("expected radial gradient");
+        };
+        assert_eq!(stops.len(), 2);
+        assert_close(stops[0].offset, 0.5);
+        assert_close(stops[1].offset, 1.0);
+    }
+
+    #[test]
+    fn solid_background_clip_uses_rounded_padding_and_content_clips() {
+        let rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let (doc, node) = style_of(
+            "background: red; border: 10px solid transparent; border-radius: 20px; \
+             background-clip: padding-box",
+        );
+        let layers = doc
+            .with_computed_style(node, |cv| {
+                let radii = border_radii(cv, rect);
+                let border = computed_border_widths(cv);
+                let padding_rect = PhysicalRect {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 80.0,
+                    height: 80.0,
+                };
+                extract_background_layers(
+                    cv,
+                    Some(node),
+                    rect,
+                    padding_rect,
+                    padding_rect,
+                    radii,
+                    border,
+                    PhysicalEdges::default(),
+                    None,
+                )
+            })
+            .expect("computed style");
+        let BackgroundLayer::Solid {
+            clip:
+                Some(ClipShape::RoundedRect {
+                    rect: clip_rect,
+                    radii,
+                }),
+            ..
+        } = &layers[0]
+        else {
+            panic!("expected rounded padding clip, got {:?}", layers[0]);
+        };
+        assert_close(clip_rect.x, 10.0);
+        assert_close(clip_rect.width, 80.0);
+        assert!(radii.iter().all(|r| (*r - 10.0).abs() < 1e-3));
+
+        let (doc, node) = style_of(
+            "background: red; border: 10px solid transparent; padding: 5px; \
+             border-radius: 20px; background-clip: content-box",
+        );
+        let layers = doc
+            .with_computed_style(node, |cv| {
+                let radii = border_radii(cv, rect);
+                let border = computed_border_widths(cv);
+                let padding_edges = PhysicalEdges {
+                    top: 5.0,
+                    right: 5.0,
+                    bottom: 5.0,
+                    left: 5.0,
+                };
+                let content_rect = PhysicalRect {
+                    x: 15.0,
+                    y: 15.0,
+                    width: 70.0,
+                    height: 70.0,
+                };
+                extract_background_layers(
+                    cv,
+                    Some(node),
+                    rect,
+                    content_rect,
+                    content_rect,
+                    radii,
+                    border,
+                    padding_edges,
+                    None,
+                )
+            })
+            .expect("computed style");
+        let BackgroundLayer::Solid {
+            clip:
+                Some(ClipShape::RoundedRect {
+                    rect: clip_rect,
+                    radii,
+                }),
+            ..
+        } = &layers[0]
+        else {
+            panic!("expected rounded content clip, got {:?}", layers[0]);
+        };
+        assert_close(clip_rect.x, 15.0);
+        assert_close(clip_rect.width, 70.0);
+        assert!(radii.iter().all(|r| (*r - 5.0).abs() < 1e-3));
+    }
+
+    #[test]
+    fn padding_clip_elliptical_radii_preserve_both_axes() {
+        let rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let (doc, node) = style_of("border-radius: 20px / 10px; border: 2px solid black");
+        let (elliptical, circular) = doc
+            .with_computed_style(node, |cv| {
+                (
+                    padding_clip_elliptical_radii(cv, rect),
+                    padding_clip_radii(cv, rect),
+                )
+            })
+            .expect("computed style");
+        assert_eq!(elliptical, [CornerRadius::new(18.0, 8.0); 4]);
+        assert!(circular.iter().all(|r| (*r - 18.0).abs() < 1e-3));
+    }
+
+    #[test]
+    fn blend_mode_maps_all_eight_extended_values() {
+        let cases = [
+            ("color-dodge", crate::BlendModeKind::ColorDodge),
+            ("color-burn", crate::BlendModeKind::ColorBurn),
+            ("hard-light", crate::BlendModeKind::HardLight),
+            ("soft-light", crate::BlendModeKind::SoftLight),
+            ("hue", crate::BlendModeKind::Hue),
+            ("saturation", crate::BlendModeKind::Saturation),
+            ("color", crate::BlendModeKind::Color),
+            ("luminosity", crate::BlendModeKind::Luminosity),
+        ];
+        for (keyword, expected) in cases {
+            let (doc, node) = style_of(&format!("mix-blend-mode: {keyword}"));
+            let mode = doc
+                .with_computed_style(node, blend_mode)
+                .expect("computed style");
+            assert_eq!(mode, expected, "{keyword}");
+        }
+    }
+
+    #[test]
+    fn object_position_and_background_attachment_are_extracted() {
+        let (doc, node) = style_of("object-position: 25% 75%; background-attachment: fixed");
+        let (position, fixed) = doc
+            .with_computed_style(node, |cv| {
+                (
+                    extract_object_position(cv),
+                    background_attachment_fixed(cv, 0),
+                )
+            })
+            .expect("computed style");
+        assert_close(position[0].resolve(Length::new(100.0)).px(), 25.0);
+        assert_close(position[1].resolve(Length::new(100.0)).px(), 75.0);
+        assert!(fixed);
+        let (doc, node) = style_of("background-attachment: scroll");
+        let fixed = doc
+            .with_computed_style(node, |cv| background_attachment_fixed(cv, 0))
+            .expect("computed style");
+        assert!(!fixed);
+        let (doc, node) = style_of(
+            "background-image: linear-gradient(red, blue), linear-gradient(blue, red); \
+             background-attachment: fixed, scroll",
+        );
+        let flags = doc
+            .with_computed_style(node, |cv| {
+                (
+                    background_attachment_fixed(cv, 0),
+                    background_attachment_fixed(cv, 1),
+                )
+            })
+            .expect("computed style");
+        assert_eq!(flags, (true, false));
     }
 }
