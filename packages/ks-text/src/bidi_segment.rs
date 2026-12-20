@@ -58,6 +58,135 @@ pub struct CollapsedText {
     pub is_bidi_control_only: bool,
 }
 
+/// Append CSS Text 3 white-space collapsed bytes of `input` into caller-owned buffers.
+/// Returns `true` when the appended slice is non-empty and contains only bidi controls.
+pub fn collapse_whitespace_into(
+    input: &str,
+    mode: WhiteSpaceMode,
+    trim_leading_space: bool,
+    out_text: &mut String,
+    out_map: Option<&mut Vec<u32>>,
+) -> bool {
+    let start_len = out_text.len();
+    if let Some(map) = out_map {
+        let mut tmp = CollapsedText {
+            text: std::mem::take(out_text),
+            source_map: std::mem::take(map),
+            is_bidi_control_only: false,
+        };
+        if mode.collapses_spaces() {
+            collapse_spaces(input, mode, trim_leading_space, &mut tmp);
+        } else {
+            preserve_whitespace(input, &mut tmp);
+        }
+        *out_text = tmp.text;
+        *map = tmp.source_map;
+        return is_bidi_control_only(&out_text[start_len..]);
+    }
+    if input.is_ascii() {
+        collapse_ascii_no_map(input.as_bytes(), mode, trim_leading_space, out_text);
+        return false;
+    }
+    collapse_unicode_no_map(input, mode, trim_leading_space, out_text);
+    is_bidi_control_only(&out_text[start_len..])
+}
+
+fn collapse_ascii_no_map(
+    bytes: &[u8],
+    mode: WhiteSpaceMode,
+    trim_leading_space: bool,
+    out: &mut String,
+) {
+    let start_len = out.len();
+    out.reserve(bytes.len());
+    if !mode.collapses_spaces() {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\r' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 1;
+                }
+                out.push('\n');
+            } else {
+                out.push(b as char);
+            }
+            i += 1;
+        }
+        return;
+    }
+    let preserve_nl = mode.preserves_newlines();
+    let mut pending = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut b = bytes[i];
+        if b == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 1;
+            }
+            b = b'\n';
+        }
+        if b == b'\n' && preserve_nl {
+            if pending && !(trim_leading_space && out.len() == start_len) {
+                out.push(' ');
+            }
+            pending = false;
+            out.push('\n');
+        } else if matches!(b, b' ' | b'\t' | b'\n') {
+            pending = true;
+        } else {
+            if pending && !(trim_leading_space && out.len() == start_len) {
+                out.push(' ');
+            }
+            pending = false;
+            out.push(b as char);
+        }
+        i += 1;
+    }
+    if pending && !(trim_leading_space && out.len() == start_len) {
+        out.push(' ');
+    }
+}
+
+fn collapse_unicode_no_map(
+    input: &str,
+    mode: WhiteSpaceMode,
+    trim_leading_space: bool,
+    out: &mut String,
+) {
+    let start_len = out.len();
+    out.reserve(input.len());
+    let mut chars = input.char_indices().peekable();
+    if !mode.collapses_spaces() {
+        while let Some((_, ch)) = next_normalized_char(&mut chars) {
+            out.push(ch);
+        }
+        return;
+    }
+    let preserve_nl = mode.preserves_newlines();
+    let mut pending = false;
+    while let Some((_, ch)) = next_normalized_char(&mut chars) {
+        if ch == '\n' && preserve_nl {
+            if pending && !(trim_leading_space && out.len() == start_len) {
+                out.push(' ');
+            }
+            pending = false;
+            out.push('\n');
+        } else if is_collapsible_space(ch) {
+            pending = true;
+        } else {
+            if pending && !(trim_leading_space && out.len() == start_len) {
+                out.push(' ');
+            }
+            pending = false;
+            out.push(ch);
+        }
+    }
+    if pending && !(trim_leading_space && out.len() == start_len) {
+        out.push(' ');
+    }
+}
+
 /// Apply CSS Text 3 white-space collapsing to `input`.
 pub fn collapse_whitespace(
     input: &str,
@@ -199,28 +328,36 @@ impl BidiRun {
     }
 }
 
-/// Resolve UAX #9 bidi runs for `text` under the requested base direction.
-pub fn resolve_bidi_runs(text: &str, base_rtl: bool) -> Vec<BidiRun> {
+/// Resolve UAX #9 bidi runs into a caller-owned scratch buffer.
+pub fn resolve_bidi_runs_into(text: &str, base_rtl: bool, out: &mut Vec<BidiRun>) {
+    out.clear();
     if text.is_empty() {
-        return Vec::new();
+        return;
     }
     if text.is_ascii() && !base_rtl {
-        return vec![BidiRun {
+        out.push(BidiRun {
             start: 0,
             end: saturating_u32(text.len()),
             level: 0,
-        }];
+        });
+        return;
     }
     let base_level = if base_rtl { Level::rtl() } else { Level::ltr() };
     let bidi = BidiInfo::new(text, Some(base_level));
-    runs_from_levels(&bidi.levels, text.len())
+    runs_from_levels_into(&bidi.levels, text.len(), out);
 }
 
-fn runs_from_levels(levels: &[Level], text_len: usize) -> Vec<BidiRun> {
+/// Resolve UAX #9 bidi runs for `text` under the requested base direction.
+pub fn resolve_bidi_runs(text: &str, base_rtl: bool) -> Vec<BidiRun> {
+    let mut out = Vec::new();
+    resolve_bidi_runs_into(text, base_rtl, &mut out);
+    out
+}
+
+fn runs_from_levels_into(levels: &[Level], text_len: usize, runs: &mut Vec<BidiRun>) {
     let Some(first) = levels.first() else {
-        return Vec::new();
+        return;
     };
-    let mut runs = Vec::new();
     let mut run_start = 0usize;
     let mut run_level = first.number();
     for (index, level) in levels.iter().enumerate().skip(1) {
@@ -241,19 +378,25 @@ fn runs_from_levels(levels: &[Level], text_len: usize) -> Vec<BidiRun> {
         end: saturating_u32(text_len),
         level: run_level,
     });
-    runs
+}
+
+/// Reorder run indices on a line into `order` using UAX #9 rule L2.
+pub fn visual_reorder_levels_into(levels: &[u8], order: &mut Vec<usize>) {
+    order.clear();
+    order.extend(0..levels.len());
+    let Some(lowest_odd) = levels.iter().copied().filter(|level| *level & 1 == 1).min() else {
+        return;
+    };
+    let max_level = levels.iter().copied().max().unwrap_or(lowest_odd);
+    for level in (lowest_odd..=max_level).rev() {
+        reverse_runs_at_or_above(order, levels, level);
+    }
 }
 
 /// Reorder run indices on a line using UAX #9 rule L2.
 pub fn visual_reorder_levels(levels: &[u8]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..levels.len()).collect();
-    let Some(lowest_odd) = levels.iter().copied().filter(|level| *level & 1 == 1).min() else {
-        return order;
-    };
-    let max_level = levels.iter().copied().max().unwrap_or(lowest_odd);
-    for level in (lowest_odd..=max_level).rev() {
-        reverse_runs_at_or_above(&mut order, levels, level);
-    }
+    let mut order = Vec::with_capacity(levels.len());
+    visual_reorder_levels_into(levels, &mut order);
     order
 }
 
@@ -280,16 +423,20 @@ pub struct BreakOpportunity {
     pub mandatory: bool,
 }
 
-/// Find UAX #14 line break opportunities inside `text`.
-pub fn line_break_opportunities(text: &str) -> Vec<BreakOpportunity> {
+/// Find UAX #14 line break opportunities into a caller-owned scratch buffer.
+pub fn line_break_opportunities_into(text: &str, out: &mut Vec<BreakOpportunity>) {
+    out.clear();
     if text.is_empty() {
-        return Vec::new();
+        return;
+    }
+    if text.is_ascii() {
+        ascii_line_breaks(text.as_bytes(), out);
+        return;
     }
     thread_local! {
         static SEGMENTER: icu_segmenter::LineSegmenterBorrowed<'static> =
             LineSegmenter::new_auto(LineBreakOptions::default());
     }
-    let mut opportunities = Vec::new();
     SEGMENTER.with(|segmenter| {
         for offset in segmenter.segment_str(text) {
             if offset == 0 || offset >= text.len() {
@@ -299,12 +446,56 @@ pub fn line_break_opportunities(text: &str) -> Vec<BreakOpportunity> {
                 .chars()
                 .next_back()
                 .is_some_and(is_mandatory_line_break);
-            opportunities.push(BreakOpportunity {
+            out.push(BreakOpportunity {
                 byte_offset: saturating_u32(offset),
                 mandatory,
             });
         }
     });
+}
+
+fn ascii_line_breaks(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            if i + 1 < len {
+                out.push(BreakOpportunity {
+                    byte_offset: saturating_u32(i + 1),
+                    mandatory: true,
+                });
+            }
+            i += 1;
+            continue;
+        }
+        if b == b' ' || b == b'\t' {
+            while i + 1 < len && (bytes[i + 1] == b' ' || bytes[i + 1] == b'\t') {
+                i += 1;
+            }
+            if i + 1 < len && bytes[i + 1] != b'\n' {
+                out.push(BreakOpportunity {
+                    byte_offset: saturating_u32(i + 1),
+                    mandatory: false,
+                });
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_alphabetic() {
+            out.push(BreakOpportunity {
+                byte_offset: saturating_u32(i + 1),
+                mandatory: false,
+            });
+        }
+        i += 1;
+    }
+}
+
+/// Find UAX #14 line break opportunities inside `text`.
+pub fn line_break_opportunities(text: &str) -> Vec<BreakOpportunity> {
+    let mut opportunities = Vec::new();
+    line_break_opportunities_into(text, &mut opportunities);
     opportunities
 }
 
