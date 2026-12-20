@@ -2,14 +2,14 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! `ks_test262` CLI: `--eval <code>` and the Test262 JSON reporter.
+//! `wind_test262` CLI: `--eval <code>` and the Test262 JSON reporter.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use ks_js::error::{ErrorKind, JsError};
-use ks_js::eval_fresh;
+use wind::error::{ErrorKind, JsError};
+use wind::eval_fresh;
 
 #[derive(Default)]
 struct Meta {
@@ -43,7 +43,9 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("usage: ks_test262 --eval <code> | run --test262-path <dir> --output <dir>");
+            eprintln!(
+                "usage: wind_test262 --eval <code> | run --test262-path <dir> --output <dir>"
+            );
             ExitCode::FAILURE
         }
     }

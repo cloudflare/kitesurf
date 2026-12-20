@@ -15,11 +15,11 @@ cargo_toml_env_vars(
 )
 
 rust_library(
-    name = "ks_js",
+    name = "wind",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
     crate_features = ["annex-b"],
-    crate_name = "ks_js",
+    crate_name = "wind",
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
@@ -28,7 +28,7 @@ rust_library(
 )
 
 rust_test(
-    name = "ks_js_test",
+    name = "wind_test",
     size = "medium",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(
@@ -38,7 +38,7 @@ rust_test(
         proc_macro_dev = True,
     ),
     crate_features = ["annex-b"],
-    crate_name = "ks_js",
+    crate_name = "wind",
     crate_root = "src/lib.rs",
     edition = "2024",
     exec_properties = RUST,
@@ -48,7 +48,7 @@ rust_test(
 )
 
 rust_test(
-    name = "ks_js_gc_zeal_test",
+    name = "wind_gc_zeal_test",
     size = "medium",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(
@@ -58,7 +58,7 @@ rust_test(
         proc_macro_dev = True,
     ),
     crate_features = ["annex-b", "gc_zeal"],
-    crate_name = "ks_js",
+    crate_name = "wind",
     crate_root = "src/lib.rs",
     edition = "2024",
     exec_properties = RUST,
@@ -79,8 +79,8 @@ rust_comments_test(
 
 rust_lint_tests(
     targets = [
-        "ks_js",
-        "ks_js_gc_zeal_test",
-        "ks_js_test",
+        "wind",
+        "wind_gc_zeal_test",
+        "wind_test",
     ],
 )
