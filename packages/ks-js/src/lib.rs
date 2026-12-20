@@ -5,6 +5,7 @@
 //! Kitesurf-native pure-Rust ECMAScript engine.
 
 pub mod atom;
+pub mod builtins;
 pub mod compiler;
 pub mod error;
 pub mod gc;
