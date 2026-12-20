@@ -9,14 +9,19 @@ use super::{
     R, alloc_proto, arg, ctor, err, fresh_object, method, sval, set_prop, to_num, to_text,
     with_roots,
 };
+use crate::atom::Atom;
+use crate::builtins::object::{define_data, set_function_meta};
+use crate::builtins::symbol::SYMBOL_TO_PRIMITIVE;
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_CALLABLE, ObjectKind, SlabClass};
+use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::realm::Realm;
+use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, get_property};
 
 const NOT_DATE: &str = "this is not a Date object";
+const TO_PRIMITIVE_NAME: &str = "[Symbol.toPrimitive]";
 
 fn require_date(vm: &Vm, this: Value) -> R<ObjectId> {
     this.as_object()
@@ -48,11 +53,18 @@ fn is_callable(vm: &Vm, value: Value) -> bool {
     ) || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
 }
 
-fn primitive_number(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<Value> {
-    if !value.is_object() {
-        return Ok(value);
-    }
-    for name in ["valueOf", "toString"] {
+fn ordinary_to_primitive(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    hint_string: bool,
+) -> R<Value> {
+    let order = if hint_string {
+        ["toString", "valueOf"]
+    } else {
+        ["valueOf", "toString"]
+    };
+    for name in order {
         let atom = vm.atoms.intern(name);
         let method = get_property(vm, host, value, atom)?;
         if !is_callable(vm, method) {
@@ -67,6 +79,36 @@ fn primitive_number(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> 
         ErrorKind::TypeError,
         "cannot convert object to primitive value",
     ))
+}
+
+fn primitive_number(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<Value> {
+    if !value.is_object() {
+        return Ok(value);
+    }
+    ordinary_to_primitive(vm, host, value, false)
+}
+
+fn date_to_primitive(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    if !this.is_object() {
+        return Err(err(
+            ErrorKind::TypeError,
+            "Date.prototype[Symbol.toPrimitive] called on non-object",
+        ));
+    }
+    let Some(hint_id) = arg(args, 0).as_string() else {
+        return Err(err(ErrorKind::TypeError, "invalid hint"));
+    };
+    let hint = vm.heap.strings.to_rust_string_lossy(hint_id);
+    match hint.as_str() {
+        "number" => ordinary_to_primitive(vm, host, this, false),
+        "string" | "default" => ordinary_to_primitive(vm, host, this, true),
+        _ => Err(err(ErrorKind::TypeError, "invalid hint")),
+    }
 }
 
 fn local_from_utc(host: &dyn HostHooks<Vm>, t: f64) -> f64 {
@@ -561,6 +603,19 @@ fn to_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Valu
     vm.call_value(method, this, &[], host)
 }
 
+fn install_to_primitive(vm: &mut Vm, date_proto: ObjectId) {
+    let name_atom = vm.atoms.intern(TO_PRIMITIVE_NAME);
+    let native = vm.register_native(name_atom, date_to_primitive);
+    if let Some(id) = native.as_object() {
+        let mut header = vm.heap.header(id);
+        header.flags &= !FLAG_CTOR;
+        vm.heap.set_header(id, &header);
+    }
+    set_function_meta(vm, native, TO_PRIMITIVE_NAME, 1);
+    let atom = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
+    let _ = define_data(vm, date_proto, atom, native, PropertyFlags::CONFIGURABLE);
+}
+
 /// Installs `Date` and its prototype methods into the realm.
 pub fn install_date_builtins(vm: &mut Vm, realm: &mut Realm) {
     let base = vm.enter_roots();
@@ -621,6 +676,7 @@ pub fn install_date_builtins(vm: &mut Vm, realm: &mut Realm) {
     for (name, function) in methods {
         method(vm, &mut host, proto, name, function);
     }
+    install_to_primitive(vm, date_proto);
     vm.exit_roots(base);
 }
 
@@ -637,6 +693,19 @@ mod tests {
         crate::eval_fresh(source)
             .expect_err(source)
             .kind
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn symbol_to_primitive_hint_dispatch() {
+        assert_eq!(eval("var d = new Date(0); var f = d[Symbol.toPrimitive]; [typeof f, f.call(d, 'number'), f.call(d, 'string').length > 0, f.call(d, 'default').length > 0].join('|')"), "function|0|true|true");
+        assert_eq!(eval("var o = { toString: function() { return 's'; }, valueOf: function() { return 7; } }; var f = Date.prototype[Symbol.toPrimitive]; [f.call(o, 'string'), f.call(o, 'default'), f.call(o, 'number')].join('|')"), "s|s|7");
+        assert_eq!(eval("var read = 0; var o = { get valueOf() { read += 1; }, toString: function() { return 't'; } }; Date.prototype[Symbol.toPrimitive].call(o, 'default') + ':' + read"), "t:0");
+        assert_eq!(eval("var d = Object.getOwnPropertyDescriptor(Date.prototype, Symbol.toPrimitive); [d.writable, d.enumerable, d.configurable, Date.prototype[Symbol.toPrimitive].name, Date.prototype[Symbol.toPrimitive].length].join('|')"), "false|false|true|[Symbol.toPrimitive]|1");
+        assert_eq!(eval_err("Date.prototype[Symbol.toPrimitive].call(undefined, 'string')"), ErrorKind::TypeError);
+        assert_eq!(eval_err("Date.prototype[Symbol.toPrimitive].call(new Date(0), { toString: function () { return 'number'; } })"), ErrorKind::TypeError);
+        assert_eq!(eval_err("Date.prototype[Symbol.toPrimitive].call(new Date(0), 'String')"), ErrorKind::TypeError);
+        assert_eq!(eval_err("Date.prototype[Symbol.toPrimitive].call({ valueOf: null, toString: null }, 'number')"), ErrorKind::TypeError);
     }
 
     struct ClockHost {

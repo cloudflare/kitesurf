@@ -18,13 +18,16 @@ use super::{
     sval, to_bool, to_num, to_str, to_text, with_roots,
 };
 use crate::atom::Atom;
+use crate::builtins::symbol::{
+    SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPLIT,
+};
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_CALLABLE, ObjectKind, ObjHeader, RegExpData, SlabClass};
 use crate::host::HostHooks;
 use crate::parser::RegExpFlags as Flags;
 use crate::realm::Realm;
 use crate::shape::{DictObject, PropertyFlags as PFlags};
-use crate::value::{ObjectId as Oid, ShapeId, StringId as Sid, Value as V};
+use crate::value::{ObjectId as Oid, ShapeId, StringId as Sid, SymbolId, Value as V};
 use crate::vm::{NativeFnPtr as NFn, Vm, get_element, get_property, set_element, set_property};
 
 type H<'a> = &'a mut dyn HostHooks<Vm>;
@@ -95,6 +98,15 @@ fn install_into_vm(vm: &mut Vm) -> R<()> {
         add_native(vm, proto, name, func, ACCESSOR);
     }
     for (name, func) in [("exec", regexp_exec as NFn), ("test", regexp_test), ("toString", regexp_to_string)] { add_native(vm, proto, name, func, METHOD); }
+    for (symbol, name, func, length) in [
+        (SYMBOL_MATCH, "[Symbol.match]", regexp_match as NFn, 1),
+        (SYMBOL_MATCH_ALL, "[Symbol.matchAll]", regexp_match_all, 1),
+        (SYMBOL_REPLACE, "[Symbol.replace]", regexp_replace, 2),
+        (SYMBOL_SEARCH, "[Symbol.search]", regexp_search, 1),
+        (SYMBOL_SPLIT, "[Symbol.split]", regexp_split, 2),
+    ] {
+        add_symbol_native(vm, proto, symbol, name, func, length);
+    }
     let atom = vm.atoms.intern("RegExp");
     let ctor = vm.register_native(atom, regexp_ctor);
     vm.declare_global(atom, ctor, true);
@@ -121,6 +133,10 @@ fn ensure_dict(vm: &mut Vm, id: Oid) {
 
 fn dict_put(vm: &mut Vm, id: Oid, name: &str, flags: PFlags, value: V) {
     let atom = vm.atoms.intern(name);
+    dict_put_atom(vm, id, atom, flags, value);
+}
+
+fn dict_put_atom(vm: &mut Vm, id: Oid, atom: Atom, flags: PFlags, value: V) {
     let raw = vm.heap.header(id).aux;
     if let Some(dict) = vm.heap.dicts.get_raw_mut(raw) {
         dict.insert(atom, flags, value, V::UNDEFINED);
@@ -131,6 +147,16 @@ fn add_native(vm: &mut Vm, id: Oid, name: &str, func: NFn, flags: PFlags) {
     let atom = vm.atoms.intern(name);
     let native = vm.register_native(atom, func);
     dict_put(vm, id, name, flags, native);
+}
+
+#[rustfmt::skip]
+fn add_symbol_native(vm: &mut Vm, id: Oid, symbol: SymbolId, name: &str, func: NFn, length: u32) {
+    let key = Atom::from_symbol(symbol);
+    let name_atom = vm.atoms.intern(name);
+    let native = vm.register_native(name_atom, func);
+    if let Some(fn_id) = native.as_object() { let mut header = vm.heap.header(fn_id); header.flags &= !crate::heap::FLAG_CTOR; vm.heap.set_header(fn_id, &header); }
+    crate::builtins::object::set_function_meta(vm, native, name, length);
+    dict_put_atom(vm, id, key, METHOD, native);
 }
 
 fn compiled_for(vm: &mut Vm, source: Sid, flags: Flags) -> R<Rc<CompiledRegExp>> {
@@ -934,5 +960,17 @@ mod tests {
     #[test]
     fn boa_regexp_style_workload() {
         check("(function(){var text='id=10 name=alpha; id=20 name=beta; id=30 name=gamma';var itemRe=new RegExp('id=(\\\\d+)\\\\s+name=(\\\\w+)','g');var wordRe=new RegExp('^[a-z]+$');var count=0,sum=0,tags='';var m;while((m=itemRe.exec(text))!==null){count++;sum+=Number(m[1]);if(wordRe.test(m[2]))tags=tags+m[2].slice(0,1);if(m.index<0)sum=-1;}var dup=/(?<key>\\w+)=(\\d+)/d.exec('port=8080');return count+'|'+sum+'|'+tags+'|'+itemRe.lastIndex+'|'+dup.groups.key+'|'+dup.indices[2][0]+','+dup.indices[2][1]+'|'+wordRe.test('no')+'|'+dup.index;})()", "3|60|abg|0|port|5,9|true|0");
+    }
+    #[test]
+    #[rustfmt::skip]
+    fn symbol_methods_installed_and_dispatch() {
+        check("[Symbol.match, Symbol.matchAll, Symbol.replace, Symbol.search, Symbol.split].map(function(s) { return typeof RegExp.prototype[s]; }).join('|')", "function|function|function|function|function");
+        check("var r = /a(b)?/g; var m = RegExp.prototype[Symbol.match].call(r, 'ab a'); [m.length, m[0], m[1]].join('|')", "2|ab|a");
+        check("var r = /b/; [RegExp.prototype[Symbol.search].call(r, 'abc'), RegExp.prototype[Symbol.replace].call(r, 'abc', 'X')].join('|')", "1|aXc");
+        check("var s = /[, ]+/; RegExp.prototype[Symbol.split].call(s, 'a, b c').join('|')", "a|b|c");
+        check("var t = /a/g; var it = RegExp.prototype[Symbol.matchAll].call(t, 'aa'); var out = []; var step = it.next(); while (!step.done) { out.push(step.value[0]); step = it.next(); } out.join('|')", "a|a");
+        check("var fn = function(m, d, o) { return d + ':' + o; }; RegExp.prototype[Symbol.replace].call(/(\\d+)/, 'x12', fn)", "x12:1");
+        check("var d = Object.getOwnPropertyDescriptor(RegExp.prototype, Symbol.replace); [d.writable, d.enumerable, d.configurable, RegExp.prototype[Symbol.replace].name, RegExp.prototype[Symbol.replace].length].join('|')", "true|false|true|[Symbol.replace]|2");
+        check("var d = Object.getOwnPropertyDescriptor(RegExp.prototype, Symbol.match); [d.writable, d.enumerable, d.configurable, RegExp.prototype[Symbol.match].name, RegExp.prototype[Symbol.match].length].join('|')", "true|false|true|[Symbol.match]|1");
     }
 }

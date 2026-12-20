@@ -154,9 +154,6 @@ fn s_from_cp(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, _this: Value, args: &[Valu
             return Err(err(ErrorKind::RangeError, "invalid code point"));
         }
         let code = number as u32;
-        if (0xD800..=0xDFFF).contains(&code) {
-            return Err(err(ErrorKind::RangeError, "invalid code point"));
-        }
         if code <= 0xFFFF {
             units.push(code as u16);
         } else {
@@ -763,6 +760,19 @@ mod tests {
                 "55296",
             ),
             ("String.fromCodePoint(0x1F600, 65)", "😀A"),
+            (
+                "String.fromCodePoint(0xD800).length + ':' + String.fromCodePoint(0xD800).charCodeAt(0)",
+                "1:55296",
+            ),
+            (
+                "String.fromCodePoint(0xDFFF).codePointAt(0) + ':' + String.fromCodePoint(0x10FFFF).codePointAt(0)",
+                "57343:1114111",
+            ),
+            (
+                "String.fromCodePoint(0xD83D, 0xDE00).length + ':' + String.fromCodePoint(0xD83D, 0xDE00).codePointAt(0)",
+                "2:128512",
+            ),
+            ("String.fromCodePoint(0, -0).length", "2"),
             ("String.raw({ raw: ['a', 'b'] }, 1)", "a1b"),
             ("'café'.toUpperCase() + '  x\\u00A0'.trim()", "CAFÉx"),
             ("'a😀b'.length", "4"),
@@ -773,8 +783,15 @@ mod tests {
                 "65533",
             ),
         ]);
+        assert_eq!(err_kind("String.fromCodePoint(-1)"), ErrorKind::RangeError);
         assert_eq!(
-            err_kind("String.fromCodePoint(0xD800)"),
+            err_kind("String.fromCodePoint(0x110000)"),
+            ErrorKind::RangeError
+        );
+        assert_eq!(err_kind("String.fromCodePoint(1.5)"), ErrorKind::RangeError);
+        assert_eq!(err_kind("String.fromCodePoint(NaN)"), ErrorKind::RangeError);
+        assert_eq!(
+            err_kind("String.fromCodePoint(Infinity)"),
             ErrorKind::RangeError
         );
     }

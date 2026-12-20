@@ -9,7 +9,7 @@ mod weak;
 pub(crate) use weak::for_each_iterable;
 
 use crate::atom::Atom;
-use crate::builtins::collections_ops::{MapOps, SetOps};
+use crate::builtins::collections_ops::{MapOps, SetOps, same_value_zero};
 use crate::builtins::{
     FALSE, R, TRUE, arg, ctor, err, make_array_owned, method, to_bool, to_num, with_roots,
 };
@@ -115,17 +115,15 @@ fn collection_size_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Va
     Ok(Value::from_i32(size as i32))
 }
 
+#[rustfmt::skip]
+fn map_value_at(vm: &Vm, p: u32, pos: usize) -> Value {
+    vm.heap.maps.get_raw(p).and_then(|d| d.entries.get(pos)).map_or(Value::UNDEFINED, |&(_, value)| value)
+}
+
+#[rustfmt::skip]
 fn map_get(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
-    let Some(pos) = map_find_index(vm, p, arg(args, 0)) else {
-        return Ok(Value::UNDEFINED);
-    };
-    Ok(vm
-        .heap
-        .maps
-        .get_raw(p)
-        .and_then(|d| d.entries.get(pos))
-        .map_or(Value::UNDEFINED, |&(_, value)| value))
+    Ok(map_find_index(vm, p, arg(args, 0)).map_or(Value::UNDEFINED, |pos| map_value_at(vm, p, pos)))
 }
 
 fn map_set(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -150,6 +148,78 @@ fn map_clear(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value
         data.entries.fill((Value::EMPTY, Value::EMPTY));
     }
     Ok(Value::UNDEFINED)
+}
+
+#[rustfmt::skip]
+fn map_get_or_insert(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
+    let key = canonical_key(arg(args, 0)); let value = arg(args, 1);
+    if let Some(pos) = map_find_index(vm, p, key) { return Ok(map_value_at(vm, p, pos)); }
+    map_store(vm, p, key, value); Ok(value)
+}
+
+#[rustfmt::skip]
+fn map_get_or_insert_computed(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
+    let callback = arg(args, 1);
+    if !is_callable_value(vm, callback) { return Err(err(ErrorKind::TypeError, "getOrInsertComputed callback is not callable")); }
+    let key = canonical_key(arg(args, 0));
+    if let Some(pos) = map_find_index(vm, p, key) { return Ok(map_value_at(vm, p, pos)); }
+    with_roots(vm, |vm| { vm.root_temp(key); let value = vm.call_value(callback, Value::UNDEFINED, &[key], host)?; vm.root_temp(value); map_store(vm, p, key, value); Ok(value) })
+}
+
+#[rustfmt::skip]
+fn weak_key_ok(vm: &Vm, value: Value) -> bool {
+    if value.as_object().is_some() { return true; }
+    let Some(id) = value.as_symbol() else { return false; };
+    match vm.heap.symbol(id) { Some(data) => !data.registered, None => id.is_well_known() }
+}
+
+#[rustfmt::skip]
+fn weak_key_live(vm: &Vm, value: Value) -> bool {
+    if let Some(id) = value.as_object() { return vm.heap.is_live(id); }
+    match value.as_symbol() { Some(id) if id.is_gc_managed() => vm.heap.symbol(id).is_some(), Some(_) => true, None => false }
+}
+
+#[rustfmt::skip]
+fn weak_map_prune(vm: &mut Vm, p: u32) {
+    let dead: Vec<usize> = vm.heap.weak_maps.get_raw(p).map_or_else(Vec::new, |d| d.entries.iter().enumerate().filter(|(_, (k, _))| !weak_key_live(vm, *k)).map(|(i, _)| i).collect());
+    if let Some(data) = vm.heap.weak_maps.get_raw_mut(p) { for &i in dead.iter().rev() { data.entries.remove(i); } }
+}
+
+#[rustfmt::skip]
+fn weak_map_get_value(vm: &Vm, p: u32, key: Value) -> Option<Value> {
+    let data = vm.heap.weak_maps.get_raw(p)?;
+    data.entries.iter().find(|&&(k, _)| same_value_zero(k, key, &vm.heap)).map(|&(_, v)| v)
+}
+
+#[rustfmt::skip]
+fn weak_map_set_value(vm: &mut Vm, p: u32, key: Value, value: Value) {
+    let pos = vm.heap.weak_maps.get_raw(p).and_then(|d| d.entries.iter().position(|&(k, _)| same_value_zero(k, key, &vm.heap)));
+    if let Some(data) = vm.heap.weak_maps.get_raw_mut(p) {
+        if let Some(pos) = pos { data.entries[pos].1 = value; } else { data.entries.push((key, value)); }
+    }
+}
+
+#[rustfmt::skip]
+fn weak_map_get_or_insert(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let p = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap method on non-WeakMap")?;
+    let key = arg(args, 0); let value = arg(args, 1);
+    if !weak_key_ok(vm, key) { return Err(err(ErrorKind::TypeError, "Invalid value used as weak collection key")); }
+    weak_map_prune(vm, p);
+    if let Some(found) = weak_map_get_value(vm, p, key) { return Ok(found); }
+    weak_map_set_value(vm, p, key, value); Ok(value)
+}
+
+#[rustfmt::skip]
+fn weak_map_get_or_insert_computed(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let p = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap method on non-WeakMap")?;
+    let key = arg(args, 0); let callback = arg(args, 1);
+    if !weak_key_ok(vm, key) { return Err(err(ErrorKind::TypeError, "Invalid value used as weak collection key")); }
+    if !is_callable_value(vm, callback) { return Err(err(ErrorKind::TypeError, "getOrInsertComputed callback is not callable")); }
+    weak_map_prune(vm, p);
+    if let Some(found) = weak_map_get_value(vm, p, key) { return Ok(found); }
+    with_roots(vm, |vm| { vm.root_temp(key); let value = vm.call_value(callback, Value::UNDEFINED, &[key], host)?; vm.root_temp(value); weak_map_set_value(vm, p, key, value); Ok(value) })
 }
 
 fn set_add(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -767,6 +837,15 @@ fn install_iter_proto(
     set_dict_entry(vm, proto, Atom::from_symbol(sym), METHOD_FLAGS, self_fn);
 }
 
+#[rustfmt::skip]
+fn add_named_method(vm: &mut Vm, proto: ObjectId, name: &str, func: NativeFnPtr, length: u32) {
+    let atom = vm.atoms.intern(name);
+    let native = weak::define_method(vm, proto, atom, func);
+    if let Some(id) = native.as_object() { let mut header = vm.heap.header(id); header.flags &= !crate::heap::FLAG_CTOR; vm.heap.set_header(id, &header); }
+    crate::builtins::object::set_function_meta(vm, native, name, length);
+}
+
+#[rustfmt::skip]
 fn install_all(vm: &mut Vm) {
     let base = vm.enter_roots();
     let mut host = crate::DefaultHost;
@@ -831,8 +910,14 @@ fn install_all(vm: &mut Vm) {
     );
     install_iter_proto(vm, map_iter_proto, map_iter_next, sym);
     install_iter_proto(vm, set_iter_proto, set_iter_next, sym);
+    add_named_method(vm, map_proto, "getOrInsert", map_get_or_insert, 2);
+    add_named_method(vm, map_proto, "getOrInsertComputed", map_get_or_insert_computed, 2);
     method(vm, &mut host, map_ctor_value, "groupBy", map_group_by);
     weak::install(vm, &mut host);
+    if let Ok(proto) = global_proto(vm, &mut host, "WeakMap") {
+        add_named_method(vm, proto, "getOrInsert", weak_map_get_or_insert, 2);
+        add_named_method(vm, proto, "getOrInsertComputed", weak_map_get_or_insert_computed, 2);
+    }
     vm.heap.shapes.bump_all_proto_epochs();
     vm.exit_roots(base);
 }
@@ -847,122 +932,46 @@ mod tests {
     use super::*;
     use crate::realm::Realm;
 
-    fn eval(src: &str) -> Result<Value, crate::error::JsError> {
-        let mut realm = Realm::new().expect("realm");
-        install_all(&mut realm.vm);
-        let mut host = crate::DefaultHost;
-        realm.eval_value(src, &mut host)
-    }
+    #[rustfmt::skip]
+    fn eval(src: &str) -> Result<Value, crate::error::JsError> { let mut realm = Realm::new().expect("realm"); install_all(&mut realm.vm); let mut host = crate::DefaultHost; realm.eval_value(src, &mut host) }
 
-    fn eval_i32(src: &str) -> i32 {
-        let v = eval(src).unwrap_or_else(|e| panic!("eval failed for {src}: {e}"));
-        v.as_i32().unwrap_or_else(|| panic!("not i32: {src}"))
-    }
+    #[rustfmt::skip]
+    fn eval_i32(src: &str) -> i32 { let v = eval(src).unwrap_or_else(|e| panic!("eval failed for {src}: {e}")); v.as_i32().unwrap_or_else(|| panic!("not i32: {src}")) }
 
     #[test]
+    #[rustfmt::skip]
     fn map_order_and_same_value_zero() {
-        assert_eq!(
-            eval_i32(
-                "(() => { const m = new Map([['a', 1], ['b', 2]]); m.delete('a'); m.set('a', 3); \
-             const out = []; const it = m.keys(); let s = it.next(); \
-             while (!s.done) { out.push(s.value); s = it.next(); } \
-             return m.size === 2 && out.join(',') === 'b,a' && m.get('b') === 2 ? 1 : 0; })()"
-            ),
-            1
-        );
-        assert_eq!(
-            eval_i32(
-                "(() => { const m = new Map(); m.set(-0, 1); m.set(NaN, 2); \
-             const k = m.keys().next().value; \
-             return m.has(0) && m.has(NaN) && m.size === 2 && k === 0 && 1 / k === Infinity ? 1 : 0; })()"
-            ),
-            1
-        );
+        assert_eq!(eval_i32("(() => { const m = new Map([['a', 1], ['b', 2]]); m.delete('a'); m.set('a', 3); const out = []; const it = m.keys(); let s = it.next(); while (!s.done) { out.push(s.value); s = it.next(); } return m.size === 2 && out.join(',') === 'b,a' && m.get('b') === 2 ? 1 : 0; })()"), 1);
+        assert_eq!(eval_i32("(() => { const m = new Map(); m.set(-0, 1); m.set(NaN, 2); const k = m.keys().next().value; return m.has(0) && m.has(NaN) && m.size === 2 && k === 0 && 1 / k === Infinity ? 1 : 0; })()"), 1);
     }
 
     #[test]
+    #[rustfmt::skip]
     fn iterators_observe_later_mutations() {
-        assert_eq!(
-            eval_i32(
-                "(() => { const m = new Map([['a', 1], ['b', 2], ['c', 3]]); \
-             const it = m.entries(); it.next(); m.delete('a'); m.set('d', 4); \
-             const out = []; let s = it.next(); \
-             while (!s.done) { out.push(s.value[0]); s = it.next(); } \
-             const set = new Set([1, 2, 3]); const si = set.values(); si.next(); \
-             set.delete(2); set.add(4); const sout = []; let t = si.next(); \
-             while (!t.done) { sout.push(t.value); t = si.next(); } \
-             return out.join(',') === 'b,c,d' && sout.join(',') === '3,4' ? 1 : 0; })()"
-            ),
-            1
-        );
+        assert_eq!(eval_i32("(() => { const m = new Map([['a', 1], ['b', 2], ['c', 3]]); const it = m.entries(); it.next(); m.delete('a'); m.set('d', 4); const out = []; let s = it.next(); while (!s.done) { out.push(s.value[0]); s = it.next(); } const set = new Set([1, 2, 3]); const si = set.values(); si.next(); set.delete(2); set.add(4); const sout = []; let t = si.next(); while (!t.done) { sout.push(t.value); t = si.next(); } return out.join(',') === 'b,c,d' && sout.join(',') === '3,4' ? 1 : 0; })()"), 1);
     }
 
     #[test]
+    #[rustfmt::skip]
     fn set_algebra_group_by_and_errors() {
-        assert_eq!(
-            eval_i32(
-                "(() => { const s = new Set([1, 2, 2, -0, 0, NaN, NaN]); \
-             return s.size === 4 && s.has(0) && s.has(NaN) && s.delete(2) ? 1 : 0; })()"
-            ),
-            1
-        );
-        assert_eq!(
-            eval_i32(
-                "(() => { const a = new Set([1, 2, 3]); const b = new Set([2, 3, 4]); \
-             return a.union(b).size === 4 && a.intersection(b).size === 2 \
-             && a.difference(b).size === 1 && a.symmetricDifference(b).size === 2 \
-             && a.isSubsetOf(new Set([1, 2, 3, 4])) && a.isSupersetOf(new Set([1, 2])) \
-             && a.isDisjointFrom(new Set([5])) ? 1 : 0; })()"
-            ),
-            1
-        );
-        assert_eq!(
-            eval_i32(
-                "(() => { const g = Map.groupBy([1, 2, 3, 4], function (v) { \
-             return v % 2 === 0 ? 'even' : 'odd'; }); \
-             const e = g.get('even'); return g.size === 2 && e.length === 2 && e[0] === 2 ? 1 : 0; })()"
-            ),
-            1
-        );
-        assert_eq!(
-            eval("new Map([1])").expect_err("non-entry").kind,
-            ErrorKind::TypeError
-        );
+        assert_eq!(eval_i32("(() => { const s = new Set([1, 2, 2, -0, 0, NaN, NaN]); return s.size === 4 && s.has(0) && s.has(NaN) && s.delete(2) ? 1 : 0; })()"), 1);
+        assert_eq!(eval_i32("(() => { const a = new Set([1, 2, 3]); const b = new Set([2, 3, 4]); return a.union(b).size === 4 && a.intersection(b).size === 2 && a.difference(b).size === 1 && a.symmetricDifference(b).size === 2 && a.isSubsetOf(new Set([1, 2, 3, 4])) && a.isSupersetOf(new Set([1, 2])) && a.isDisjointFrom(new Set([5])) ? 1 : 0; })()"), 1);
+        assert_eq!(eval_i32("(() => { const g = Map.groupBy([1, 2, 3, 4], function (v) { return v % 2 === 0 ? 'even' : 'odd'; }); const e = g.get('even'); return g.size === 2 && e.length === 2 && e[0] === 2 ? 1 : 0; })()"), 1);
+        assert_eq!(eval("new Map([1])").expect_err("non-entry").kind, ErrorKind::TypeError);
     }
 
     #[test]
+    #[rustfmt::skip]
     fn weak_collections_reject_primitive_keys() {
-        assert_eq!(
-            eval("new WeakMap().set(1, 2)").expect_err("primitive").kind,
-            ErrorKind::TypeError
-        );
-        assert_eq!(
-            eval("new WeakSet().add('x')").expect_err("string").kind,
-            ErrorKind::TypeError
-        );
-        assert_eq!(
-            eval_i32(
-                "(() => { const k = {}; const wm = new WeakMap(); wm.set(k, 7); \
-             const ws = new WeakSet(); ws.add(k); const wr = new WeakRef(k); \
-             const fr = new FinalizationRegistry(function () {}); fr.register(k, 7, k); \
-             return wm.get(k) === 7 && wm.has(k) && ws.has(k) && wr.deref() === k \
-             && fr.unregister(k) && wm.get(1) === undefined ? 1 : 0; })()"
-            ),
-            1
-        );
+        assert_eq!(eval("new WeakMap().set(1, 2)").expect_err("primitive").kind, ErrorKind::TypeError);
+        assert_eq!(eval("new WeakSet().add('x')").expect_err("string").kind, ErrorKind::TypeError);
+        assert_eq!(eval_i32("(() => { const k = {}; const wm = new WeakMap(); wm.set(k, 7); const ws = new WeakSet(); ws.add(k); const wr = new WeakRef(k); const fr = new FinalizationRegistry(function () {}); fr.register(k, 7, k); return wm.get(k) === 7 && wm.has(k) && ws.has(k) && wr.deref() === k && fr.unregister(k) && wm.get(1) === undefined ? 1 : 0; })()"), 1);
     }
 
     #[test]
+    #[rustfmt::skip]
     fn iterator_results_and_symbol_iterator_alias() {
-        assert_eq!(
-            eval_i32(
-                "(() => { const m = new Map([[1, 2]]); const it = m.values(); \
-             const first = it.next(); const second = it.next(); \
-             return first.value === 2 && first.done === false && second.done === true \
-             && second.value === undefined ? 1 : 0; })()"
-            ),
-            1
-        );
+        assert_eq!(eval_i32("(() => { const m = new Map([[1, 2]]); const it = m.values(); const first = it.next(); const second = it.next(); return first.value === 2 && first.done === false && second.done === true && second.value === undefined ? 1 : 0; })()"), 1);
         let realm = Realm::new().expect("realm");
         let mut vm = realm.vm;
         install_all(&mut vm);
@@ -971,13 +980,18 @@ mod tests {
         let map_ctor = vm.global_binding(map_atom).expect("Map binding").value;
         let proto_atom = vm.atoms.intern("prototype");
         let proto = get_property(&mut vm, &mut host, map_ctor, proto_atom).expect("Map.prototype");
-        let symbol_iter = get_property(
-            &mut vm,
-            &mut host,
-            proto,
-            Atom::from_symbol(weak::SYMBOL_ITERATOR),
-        )
-        .expect("symbol iterator");
+        let symbol_iter = get_property(&mut vm, &mut host, proto, Atom::from_symbol(weak::SYMBOL_ITERATOR)).expect("symbol iterator");
         assert!(is_callable_value(&vm, symbol_iter));
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn map_and_weakmap_upsert_methods() {
+        assert_eq!(eval_i32("(() => { const m = new Map([['a', 1]]); const added = m.getOrInsert('b', 2); const existing = m.getOrInsert('a', 9); const zero = m.getOrInsert(-0, 3); const computed = m.getOrInsertComputed('c', function (k) { return k + '!'; }); const skip = m.getOrInsertComputed('a', function () { return 0; }); let threw = false; try { m.getOrInsertComputed(1, 1); } catch (e) { threw = e instanceof TypeError; } let calls = 0; m.getOrInsertComputed('d', function () { m.set('d', 0); calls += 1; return 4; }); return added === 2 && existing === 1 && m.get(0) === 3 && zero === 3 && computed === 'c!' && skip === 1 && threw && m.get('d') === 4 && calls === 1 && m.size === 5 ? 1 : 0; })()"), 1);
+        assert_eq!(eval_i32("(() => { const k = {}; const wm = new WeakMap(); const added = wm.getOrInsert(k, 5); const existing = wm.getOrInsert(k, 9); const computed = wm.getOrInsertComputed({}, function () { return 7; }); let keyArg; const sym = Symbol('s'); wm.getOrInsertComputed(sym, function (x) { keyArg = x; return 8; }); const s2 = Symbol('t'); wm.getOrInsert(s2, 9); const d = Object.getOwnPropertyDescriptor(Map.prototype, 'getOrInsert'); const wd = Object.getOwnPropertyDescriptor(WeakMap.prototype, 'getOrInsertComputed'); return added === 5 && existing === 5 && computed === 7 && keyArg === sym && wm.get(sym) === 8 && wm.get(s2) === 9 && d.writable && !d.enumerable && d.configurable && Map.prototype.getOrInsert.name === 'getOrInsert' && Map.prototype.getOrInsert.length === 2 && WeakMap.prototype.getOrInsertComputed.name === 'getOrInsertComputed' && WeakMap.prototype.getOrInsertComputed.length === 2 && wd.writable && !wd.enumerable && wd.configurable ? 1 : 0; })()"), 1);
+        assert_eq!(eval("new Map().getOrInsertComputed(1, 1)").expect_err("callback").kind, ErrorKind::TypeError);
+        assert_eq!(eval("new Map().getOrInsert.call(new WeakMap(), 1, 2)").expect_err("receiver").kind, ErrorKind::TypeError);
+        assert_eq!(eval("new WeakMap().getOrInsert(1, 2)").expect_err("weak key").kind, ErrorKind::TypeError);
+        assert_eq!(eval("new WeakMap().getOrInsertComputed(Symbol.for('x'), function () {})").expect_err("registered").kind, ErrorKind::TypeError);
     }
 }
