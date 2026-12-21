@@ -19,7 +19,7 @@ fn should_process_descendants_tolerates_missing_primary() {
 }
 
 #[test]
-fn clear_style_snapshots_resets_pending_snapshots() {
+fn clear_style_snapshots_keeps_pending_style_dirty() {
     let html = r##"<!DOCTYPE html>
 <html><head><style>.x { color: rgb(1, 2, 3); }</style></head>
 <body><div id="a" class="x">hi</div></body></html>"##;
@@ -29,29 +29,28 @@ fn clear_style_snapshots_resets_pending_snapshots() {
     let id = dom.query_selector("#a").expect("query ok");
     assert!(id >= 0, "#a found");
     let id = id as u32;
+    let internal = crate::wave_node_id(id);
 
     assert!(dom.set_attribute(id, "class", "y"));
     {
-        let doc = dom.doc.borrow();
+        let doc = dom.doc_for_test().borrow();
         assert!(
-            doc.get_node(crate::blitz_node_id(id))
-                .expect("node")
-                .has_snapshot(),
-            "set_attribute on a styled element must mint a snapshot"
+            doc.links(internal)
+                .is_some_and(|links| links.flags & wave_dom::NODE_STYLE_DIRTY != 0),
+            "set_attribute on a styled element must mark it style dirty"
         );
     }
 
     {
-        let mut doc = dom.doc.borrow_mut();
-        doc.as_mut().clear_style_snapshots();
+        let mut doc = dom.doc_for_test().borrow_mut();
+        doc.clear_style_snapshots();
     }
     {
-        let doc = dom.doc.borrow();
+        let doc = dom.doc_for_test().borrow();
         assert!(
-            !doc.get_node(crate::blitz_node_id(id))
-                .expect("node")
-                .has_snapshot(),
-            "clear_style_snapshots must reset per-node has_snapshot flags"
+            doc.links(internal)
+                .is_some_and(|links| links.flags & wave_dom::NODE_STYLE_DIRTY != 0),
+            "clear_style_snapshots must not drop pending style invalidation"
         );
     }
 

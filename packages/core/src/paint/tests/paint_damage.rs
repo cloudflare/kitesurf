@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Marked damage reads share blitz's one summary with the screencast's
+//! Marked damage reads share the document's one summary with the screencast's
 //! partial frames: neither reader may take damage the other still needs.
 
 #![cfg(test)]

@@ -5,20 +5,15 @@
 //! Host resource delivery: fetched bytes, font upgrades, and pending images.
 
 use wasm_bindgen::prelude::*;
+use wave_layout::geometry::PhysicalPoint;
 
 use crate::DomHandle;
-use crate::layout::geometry::svg_natural_dimensions;
 
 #[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "pendingAuthorFontUpgrades")]
     pub fn pending_author_font_upgrades(&self) -> Vec<String> {
-        let Ok(mut d) = self.doc.try_borrow_mut() else {
-            return Vec::new();
-        };
-        let regs = d.as_mut().take_author_font_registrations();
-        drop(d);
-        crate::resources::fonts::stash_author_upgrades(regs)
+        crate::resources::fonts::take_pending_author_upgrades()
     }
 
     /// Registers a face the page created with `new FontFace(...)` and relayouts.
@@ -35,7 +30,7 @@ impl DomHandle {
             crate::resources::fonts::register_author_face(family, weight, style, bytes);
         if registered {
             if let Ok(mut d) = self.doc.try_borrow_mut() {
-                d.as_mut().fonts_upgraded();
+                d.fonts_upgraded();
             }
             self.layout_dirty.set(true);
         }
@@ -45,7 +40,7 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "fontsUpgraded")]
     pub fn fonts_upgraded(&self) {
         if let Ok(mut d) = self.doc.try_borrow_mut() {
-            d.as_mut().fonts_upgraded();
+            d.fonts_upgraded();
         }
         self.layout_dirty.set(true);
     }
@@ -54,14 +49,14 @@ impl DomHandle {
     pub fn non_latin_text_writes(&self) -> u32 {
         self.doc
             .try_borrow()
-            .map_or(0, |d| d.as_ref().non_latin_text_writes())
+            .map_or(0, |d| d.non_latin_text_writes())
     }
 
     #[wasm_bindgen(js_name = "svgNonLatinTextWrites")]
     pub fn svg_non_latin_text_writes(&self) -> u32 {
         self.doc
             .try_borrow()
-            .map_or(0, |d| d.as_ref().svg_non_latin_text_writes())
+            .map_or(0, |d| d.svg_non_latin_text_writes())
     }
 
     #[wasm_bindgen(js_name = "textUsesCodepoints")]
@@ -74,7 +69,7 @@ impl DomHandle {
             .collect();
         self.doc
             .try_borrow_mut()
-            .is_ok_and(|mut d| d.as_mut().text_uses_codepoints(&pairs))
+            .is_ok_and(|mut d| d.text_uses_codepoints(&pairs))
     }
 
     #[wasm_bindgen(js_name = "deliverResource")]
@@ -121,7 +116,7 @@ impl DomHandle {
             crate::resources::net::deliver_bytes(&self.net_provider, request_id, bytes, key, dims);
         if dispatched {
             if let Ok(mut d) = self.doc.try_borrow_mut() {
-                self.drain_document_messages(d.as_mut());
+                self.drain_document_messages(&mut *d);
             }
             self.layout_dirty.set(true);
         }
@@ -129,35 +124,16 @@ impl DomHandle {
     }
 
     /// Resolve `:hover` against the pointer's page position, as a browser does
-    /// on every pointer move. Returns whether hover changed and any rule
-    /// depends on `:hover` (so pages without `:hover` rules skip restyle).
+    /// on every pointer move. Returns whether hover changed.
     /// https://drafts.csswg.org/selectors-4/#the-hover-pseudo
     #[wasm_bindgen(js_name = "setHoverAt")]
     pub fn set_hover_at(&self, x: f32, y: f32) -> bool {
         let needs_restyle = self.doc.try_borrow_mut().is_ok_and(|mut d| {
-            let prev = d.as_ref().get_hover_node_id();
-            if !d.as_mut().set_hover_to(x, y) {
-                return false;
-            }
-            let next = d.as_ref().get_hover_node_id();
-            // `set_hover_to` only snapshots nodes when a stylesheet rule depends
-            // on `:hover`. Walking ancestors catches descendant selectors like
-            // `div:hover button` while skipping pages with no `:hover` rules.
-            let doc = d.as_ref();
-            let has_snapshotted_ancestor = |start| {
-                let mut cur = Some(start);
-                while let Some(id) = cur {
-                    let Some(node) = doc.get_node(id) else {
-                        break;
-                    };
-                    if node.has_snapshot() {
-                        return true;
-                    }
-                    cur = node.parent_id();
-                }
-                false
-            };
-            prev.is_some_and(has_snapshotted_ancestor) || next.is_some_and(has_snapshotted_ancestor)
+            let hit = d
+                .layout
+                .hit_test(PhysicalPoint { x, y })
+                .and_then(|result| result.node_id);
+            d.dom.set_hover_node(hit)
         });
         if needs_restyle {
             self.layout_dirty.set(true);
@@ -174,15 +150,15 @@ impl DomHandle {
         };
         let (unblocked_critical, font_invalidated) = match self.doc.try_borrow_mut() {
             Ok(mut d) => {
-                let was_blocked = d.as_ref().has_pending_critical_resources();
-                self.drain_document_messages(d.as_mut());
+                let was_blocked = d.has_pending_critical_resources();
+                self.drain_document_messages(&mut *d);
                 if kind == "Font" {
-                    d.as_mut().flush_needed_font_faces();
-                    self.drain_document_messages(d.as_mut());
+                    d.flush_needed_font_faces();
+                    self.drain_document_messages(&mut *d);
                 }
                 (
-                    was_blocked && !d.as_ref().has_pending_critical_resources(),
-                    d.as_ref().has_pending_font_invalidation(),
+                    was_blocked && !d.has_pending_critical_resources(),
+                    d.has_pending_font_invalidation(),
                 )
             }
             Err(_) => (false, false),
@@ -213,7 +189,7 @@ impl DomHandle {
             return;
         }
         if let Ok(mut d) = self.doc.try_borrow_mut() {
-            self.drain_document_messages(d.as_mut());
+            self.drain_document_messages(&mut *d);
             self.layout_dirty.set(true);
         }
     }
@@ -223,8 +199,8 @@ impl DomHandle {
         match self.doc.try_borrow() {
             Ok(d) => d
                 .pending_image_nodes(url)
-                .into_iter()
-                .map(|id| self.external_node_id(id))
+                .iter()
+                .map(|&id| self.external_node_id(id))
                 .collect(),
             Err(_) => Vec::new(),
         }
@@ -236,7 +212,7 @@ impl DomHandle {
             self.resolve_until_images_settle();
         }
         match self.doc.try_borrow() {
-            Ok(d) => d.as_ref().pending_images_count() as u32,
+            Ok(d) => d.pending_images_count() as u32,
             Err(_) => 0,
         }
     }
@@ -244,7 +220,7 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "pendingImagesCount")]
     pub fn pending_images_count(&self) -> u32 {
         match self.doc.try_borrow() {
-            Ok(d) => d.as_ref().pending_images_count() as u32,
+            Ok(d) => d.pending_images_count() as u32,
             Err(_) => 0,
         }
     }
@@ -270,7 +246,6 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "imageNaturalSize")]
     pub fn image_natural_size(&self, node_id: u32) -> Vec<u32> {
-        use blitz_dom::node::{ImageData, SpecialElementData};
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return Vec::new();
         };
@@ -278,26 +253,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Vec::new(),
         };
-        let Some(node) = doc.get_node(node_id) else {
-            return Vec::new();
-        };
-        let Some(elem) = node.element_data() else {
-            return Vec::new();
-        };
-        match elem.special_data() {
-            SpecialElementData::Image(data) => match &**data {
-                ImageData::Raster(raster) => vec![raster.width, raster.height],
-                ImageData::Svg(svg) => {
-                    let (w, h) = svg_natural_dimensions(
-                        svg.intrinsic_width(),
-                        svg.intrinsic_height(),
-                        svg.viewbox_aspect_ratio(),
-                    );
-                    vec![w.round().max(0.0) as u32, h.round().max(0.0) as u32]
-                }
-                ImageData::None => Vec::new(),
-            },
-            _ => Vec::new(),
-        }
+        doc.image_natural_size(node_id)
+            .map_or_else(Vec::new, |(width, height)| vec![width, height])
     }
 }

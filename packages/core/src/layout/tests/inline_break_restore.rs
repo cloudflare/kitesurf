@@ -21,7 +21,6 @@ const PAGE: &str = r#"<!DOCTYPE html>
 fn setup() -> DomHandle {
     let dom = DomHandle::new(PAGE, "https://test.example/");
     dom.set_viewport(800, 600);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     dom.resolve_layout();
     dom
 }
@@ -31,13 +30,32 @@ fn rect(dom: &DomHandle, sel: &str) -> (f32, f32, f32, f32) {
     dom.test_get_inline_aware_rect(id)
 }
 
+fn line_count(dom: &DomHandle, sel: &str) -> usize {
+    let doc = dom.doc_for_test().borrow();
+    let node = doc
+        .dom
+        .query_selector(doc.dom.root(), sel)
+        .expect("selector parses")
+        .expect("element exists");
+    let tree = doc.layout.fragments();
+    let Some(&frag_id) = tree.fragments_for_node(node).first() else {
+        return 0;
+    };
+    tree.get(frag_id)
+        .map_or(0, |fragment| tree.lines_for(fragment).len())
+}
+
 #[test]
 fn construct_damage_under_a_warm_ancestor_keeps_its_lines() {
     let dom = setup();
     let before = rect(&dom, "#tail");
     assert!(
         before.2 > 0.0 && before.3 > 0.0,
-        "precondition: inline span should have a bbox from parley span fragments, got {before:?}"
+        "precondition: inline span should have a bbox from span decorations, got {before:?}"
+    );
+    assert!(
+        line_count(&dom, "#para") > 0,
+        "precondition: paragraph has lines"
     );
 
     let root = dom.query_selector("#root").unwrap() as u32;
@@ -49,6 +67,10 @@ fn construct_damage_under_a_warm_ancestor_keeps_its_lines() {
         after.2 > 0.0 && after.3 > 0.0,
         "inline span lost its lines after a construct-only rebuild; \
          the paragraph is sized but blank (got {after:?}, was {before:?})"
+    );
+    assert!(
+        line_count(&dom, "#para") > 0,
+        "paragraph lost its line boxes after a construct-only rebuild"
     );
 }
 
@@ -72,25 +94,13 @@ fn construct_damage_under_a_warm_ancestor_keeps_its_height() {
 #[test]
 fn panic_recovery_rebuilds_a_stranded_inline_root() {
     let dom = setup();
-    let para = dom
-        .resolve_node_id(dom.query_selector("#para").unwrap() as u32)
-        .expect("node handle is live");
     let before = rect(&dom, "#para").3;
+    assert!(
+        line_count(&dom, "#para") > 0,
+        "precondition: inline layout exists"
+    );
 
-    {
-        let mut doc = dom.doc.borrow_mut();
-        let node = doc.as_mut().get_node_mut(para).unwrap();
-        assert!(node.flags.is_inline_root());
-        assert!(
-            node.data
-                .downcast_element_mut()
-                .unwrap()
-                .take_inline_layout_data()
-                .is_some(),
-            "precondition: inline layout exists before the simulated unwind"
-        );
-        doc.as_mut().recover_from_layout_panic();
-    }
+    dom.doc_for_test().borrow_mut().recover_from_layout_panic();
     dom.layout_dirty.set(true);
     dom.resolve_layout();
 
@@ -98,5 +108,9 @@ fn panic_recovery_rebuilds_a_stranded_inline_root() {
     assert!(
         after > 0.0 && (after - before).abs() < 0.5,
         "stranded inline root was not reconstructed: {before} -> {after}"
+    );
+    assert!(
+        line_count(&dom, "#para") > 0,
+        "recovered paragraph has no line boxes"
     );
 }

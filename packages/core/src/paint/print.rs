@@ -8,17 +8,19 @@ use std::panic;
 
 use wasm_bindgen::prelude::*;
 
-use crate::{emulated_color_scheme, DomHandle, LayoutMode};
 use crate::paint::pdf::{
     compute_page_bands, evict_recorded_page_layouts, max_printed_height, record_doc_pdf_page,
 };
 use crate::paint::scene_replay::content_box;
+use crate::wave_doc::WaveDoc;
+use crate::{emulated_color_scheme, DomHandle, LayoutMode};
 
 #[wasm_bindgen]
 pub struct PdfSceneStream {
     bands: Vec<(f64, f64)>,
     content_width: u32,
     next: usize,
+    entry_print: bool,
 }
 
 #[wasm_bindgen]
@@ -31,12 +33,16 @@ impl PdfSceneStream {
     #[wasm_bindgen(js_name = "nextPage")]
     pub fn next_page(&mut self, dom: &DomHandle) -> Result<Vec<u8>, JsError> {
         let Some(&band) = self.bands.get(self.next) else {
-            // A stream that records no page never reaches `record_stream_page`'s clear.
             dom.release_inline_keep_extent();
+            dom.restore_print_media(self.entry_print);
             return Ok(Vec::new());
         };
         let page = record_stream_page(dom, self.content_width, band)?;
         self.next += 1;
+        if self.next >= self.bands.len() {
+            dom.release_inline_keep_extent();
+            dom.restore_print_media(self.entry_print);
+        }
         Ok(page)
     }
 }
@@ -73,7 +79,7 @@ fn record_stream_page(
     }));
     drop(images);
     drop(fonts);
-    doc.set_inline_keep_extent(None);
+    doc.layout.set_inline_keep_extent(None);
     let cleanup = cleanup_stream_page(&mut doc);
     drop(doc);
     if let Ok(mut recency) = dom.rbi_image_recency.try_borrow_mut() {
@@ -86,10 +92,15 @@ fn record_stream_page(
 
 // Keep cleanup separate for the same pinned-toolchain WebAssemblyCFGStackify SIGBUS workaround.
 #[inline(never)]
-fn cleanup_stream_page(doc: &mut blitz_dom::BaseDocument) -> std::thread::Result<()> {
+fn cleanup_stream_page(doc: &mut WaveDoc) -> std::thread::Result<()> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         evict_recorded_page_layouts(doc);
     }))
+}
+
+fn viewport_matches(doc: &WaveDoc, content_w: u32, content_h: u32) -> bool {
+    let viewport = doc.dom.viewport();
+    viewport.width == content_w as f32 && viewport.height == content_h as f32
 }
 
 #[wasm_bindgen]
@@ -117,19 +128,24 @@ impl DomHandle {
         );
         // Set before the layout passes it protects: the resolve below and the print-viewport
         // `ensure_layout` end with an eviction scan.
-        let mut doc = self.doc.try_borrow_mut().ok()?;
-        doc.set_inline_keep_extent(Some((0.0, max_printed_height(content_height))));
-        drop(doc);
+        let entry_print = {
+            let mut doc = self.doc.try_borrow_mut().ok()?;
+            let entry_print = doc.dom.is_print_media();
+            doc.dom.set_media_type(true);
+            doc.layout
+                .set_inline_keep_extent(Some((0.0, max_printed_height(content_height) as f32)));
+            doc.layout.set_inline_eviction_enabled(false);
+            entry_print
+        };
         self.resolve_until_images_settle();
         let mut doc = self.doc.try_borrow_mut().ok()?;
-        let viewport = doc.viewport();
-        if viewport.window_size.0 != content_width || viewport.window_size.1 != content_height {
-            doc.set_viewport(blitz_traits::shell::Viewport::new(
-                content_width,
-                content_height,
+        if !viewport_matches(&doc, content_width, content_height) {
+            doc.set_viewport_with_scale(
+                content_width as f32,
+                content_height as f32,
                 1.0,
                 emulated_color_scheme(),
-            ));
+            );
             drop(doc);
             self.layout_dirty.set(true);
             self.ensure_layout();
@@ -141,6 +157,7 @@ impl DomHandle {
             bands,
             content_width,
             next: 0,
+            entry_print,
         })
     }
 
@@ -169,12 +186,17 @@ impl DomHandle {
 
         // Set before the layout passes it protects: both the resolve below and the
         // print-viewport layout end with an eviction scan.
+        let Some(entry_print) = self.set_print_media(true) else {
+            return Vec::new();
+        };
         if !self.hold_inline_keep_extent(content_h) {
+            self.restore_print_media(entry_print);
             return Vec::new();
         }
         let scenes = self.record_pdf_scenes_at(content_w, content_h);
         self.release_inline_keep_extent();
         let released = self.release_print_only_layouts();
+        self.restore_print_media(entry_print);
 
         match scenes {
             Some(env)
@@ -231,21 +253,18 @@ impl DomHandle {
     /// Lays the document out at the paper box. Returns false when the document is
     /// already borrowed.
     fn fit_print_viewport(&self, content_w: u32, content_h: u32) -> bool {
-        use blitz_traits::shell::Viewport;
-
         let Ok(mut doc) = self.doc.try_borrow_mut() else {
             return false;
         };
-        if doc.viewport().window_size == (content_w, content_h) {
+        if viewport_matches(&doc, content_w, content_h) {
             return true;
         }
-
-        doc.set_viewport(Viewport::new(
-            content_w,
-            content_h,
+        doc.set_viewport_with_scale(
+            content_w as f32,
+            content_h as f32,
             1.0,
             emulated_color_scheme(),
-        ));
+        );
         drop(doc);
         self.layout_dirty.set(true);
         self.ensure_layout();
@@ -259,35 +278,55 @@ impl DomHandle {
         let Ok(mut doc) = self.doc.try_borrow_mut() else {
             return false;
         };
-        doc.set_inline_keep_extent(Some((
+        doc.layout.set_inline_keep_extent(Some((
             0.0,
-            crate::paint::pdf::max_printed_height(content_h),
+            crate::paint::pdf::max_printed_height(content_h) as f32,
         )));
+        doc.layout.set_inline_eviction_enabled(false);
         true
     }
 
     fn release_inline_keep_extent(&self) {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
-            doc.set_inline_keep_extent(None);
+            doc.layout.set_inline_keep_extent(None);
+            doc.layout.set_inline_eviction_enabled(true);
+        }
+    }
+
+    fn set_print_media(&self, print: bool) -> Option<bool> {
+        let mut doc = self.doc.try_borrow_mut().ok()?;
+        let entry = doc.dom.is_print_media();
+        doc.dom.set_media_type(print);
+        Some(entry)
+    }
+
+    fn restore_print_media(&self, entry: bool) {
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return;
+        };
+        if doc.dom.is_print_media() != entry {
+            doc.dom.set_media_type(entry);
+            drop(doc);
+            self.layout_dirty.set(true);
         }
     }
 
     #[wasm_bindgen(js_name = "setMediaType")]
     pub fn set_media_type(&self, media: &str) {
-        use ::style::media_queries::MediaType;
-        let mt = match media {
-            "print" => MediaType::print(),
-            "" | "screen" => MediaType::screen(),
+        let print = match media {
+            "print" => true,
+            "" | "screen" => false,
             _ => return,
         };
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(d) => d,
             Err(_) => return,
         };
-        if doc.media_type() == &mt {
+        if doc.dom.is_print_media() == print {
             return;
         }
-        doc.set_media_type(mt);
+        doc.dom.set_media_type(print);
+        drop(doc);
         self.layout_dirty.set(true);
     }
 
@@ -296,27 +335,15 @@ impl DomHandle {
     // https://drafts.csswg.org/mediaqueries-5/#prefers-color-scheme
     #[wasm_bindgen(js_name = "setColorScheme")]
     pub fn set_color_scheme(&self, dark: bool) {
-        use blitz_traits::shell::{ColorScheme, Viewport};
-        let scheme = if dark {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        };
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(d) => d,
             Err(_) => return,
         };
-        let current = doc.viewport();
-        if current.color_scheme == scheme {
+        if doc.dom.is_dark_color_scheme() == dark {
             return;
         }
-        let next = Viewport::new(
-            current.window_size.0,
-            current.window_size.1,
-            current.hidpi_scale,
-            scheme,
-        );
-        doc.set_viewport(next);
+        doc.dom.set_color_scheme(dark);
+        drop(doc);
         self.layout_dirty.set(true);
     }
 
@@ -382,7 +409,7 @@ impl DomHandle {
         let mut had_size = false;
         let mut had_margin = false;
 
-        let guard = doc.guard().read();
+        let guard = doc.dom.shared_lock().read();
         {
             let mut apply_declaration = |decl: &PropertyDeclaration| match decl {
                 PropertyDeclaration::Size(size) => match size {
@@ -450,7 +477,7 @@ impl DomHandle {
                 _ => {}
             };
 
-            for (extra_data, origin) in doc.stylist.iter_extra_data_origins() {
+            for (extra_data, origin) in doc.dom.stylist().iter_extra_data_origins() {
                 if origin != Origin::Author {
                     continue;
                 }

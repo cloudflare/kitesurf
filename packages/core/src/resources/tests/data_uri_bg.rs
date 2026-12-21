@@ -83,10 +83,6 @@ fn data_uri_background_paints() {
 
 #[test]
 fn data_uri_bg_step_by_step() {
-    use blitz_dom::DocumentConfig;
-    use blitz_html::{HtmlDocument, HtmlProvider};
-    use blitz_traits::shell::{ColorScheme, Viewport};
-    use std::sync::Arc;
     let html = r##"<!DOCTYPE html>
 <html><head><style>
   body { margin: 0; }
@@ -94,43 +90,23 @@ fn data_uri_bg_step_by_step() {
        background-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR4nGM8ISfHAANMDEgANwcANHYBDK9qubUAAAAASUVORK5CYII=);
        background-size: cover; }
 </style></head><body><div class="d"></div></body></html>"##;
-    let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
-    let mut document = HtmlDocument::from_html(
-        html,
-        DocumentConfig {
-            base_url: Some("https://test.example/".to_string()),
-            html_parser_provider: Some(Arc::new(HtmlProvider)),
-            net_provider: Some(net_provider),
-            viewport: Some(Viewport::new(200, 200, 1.0, ColorScheme::Light)),
-            ..Default::default()
-        },
-    );
-    let dump = |doc: &blitz_dom::BaseDocument, tag: &str| {
-        let mut n_some = 0;
-        let mut n_none = 0;
-        for (_, node) in doc.tree().iter() {
-            let Some(el) = node.element_data() else {
-                continue;
-            };
-            for d in el.background_images().iter().flatten() {
-                if matches!(d.image, blitz_dom::node::ImageData::None) {
-                    n_none += 1
-                } else {
-                    n_some += 1
-                }
-            }
-        }
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(200, 200);
+    let dump = |dom: &DomHandle, tag: &str| {
+        let report = dom.debug_dump_background_images();
+        let n_some = report.matches("Some").count();
+        let n_none = report.matches("None").count();
         eprintln!("[{tag}] bg slots: {n_some} LOADED / {n_none} placeholder");
         n_some
     };
-    document.as_mut().handle_messages();
-    dump(document.as_ref(), "after parse+drain");
-    document.as_mut().resolve(0.0);
-    dump(document.as_ref(), "after resolve 1");
-    document.as_mut().handle_messages();
-    dump(document.as_ref(), "after drain 2");
-    document.as_mut().resolve(0.0);
-    let n = dump(document.as_ref(), "after resolve 2");
+    dom.doc_for_test().borrow_mut().handle_messages();
+    dump(&dom, "after parse+drain");
+    dom.resolve_layout();
+    dump(&dom, "after resolve 1");
+    dom.doc_for_test().borrow_mut().handle_messages();
+    dump(&dom, "after drain 2");
+    dom.resolve_layout();
+    let n = dump(&dom, "after resolve 2");
     assert!(n > 0, "no background image slot filled");
 }
 
@@ -173,17 +149,14 @@ fn data_uri_img_lays_out_after_clean_settle_pass() {
     let pending = dom.discover_pending_images();
     assert_eq!(pending, 0, "data: image remained pending after discovery");
     let img = dom.query_selector("#i").expect("img") as u32;
+    let internal = dom.resolve_node_id(img).expect("img node");
     let doc = dom.doc_for_test().borrow();
-    let node = doc
-        .as_ref()
-        .get_node(crate::blitz_node_id(img))
-        .expect("img node");
-    let layout = node.final_layout();
+    let layout = doc.layout.bounding_client_rect(internal).expect("img box");
     assert!(
-        (layout.size.width - 60.0).abs() < 0.5 && (layout.size.height - 40.0).abs() < 0.5,
+        (layout.width - 60.0).abs() < 0.5 && (layout.height - 40.0).abs() < 0.5,
         "data: SVG img box was {}x{}",
-        layout.size.width,
-        layout.size.height
+        layout.width,
+        layout.height
     );
 }
 

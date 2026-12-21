@@ -7,7 +7,6 @@ use crate::dom::xml_document::{
     ENTITY_DEPTH_LIMIT, MAX_NESTING,
 };
 use crate::DomHandle;
-use blitz_dom::NodeData;
 
 fn well_formed(text: &str) -> bool {
     parse_tree(text, leading_doctype(text).as_ref()).is_some()
@@ -23,18 +22,17 @@ fn parse(text: &str) -> DomHandle {
 fn element_names(dom: &DomHandle) -> Vec<String> {
     let doc = dom.doc.borrow();
     let mut names = Vec::new();
-    let mut pending = vec![doc.root_node().id()];
+    let mut pending = vec![doc.root()];
     while let Some(id) = pending.pop() {
-        let node = doc.get_node(id).expect("node");
-        if let NodeData::Element(data) = &node.data {
+        if let Some(data) = doc.element(id) {
             let prefix = data.prefix().map_or(String::new(), |p| format!("{p}:"));
-            names.push(format!(
-                "{prefix}{{{}}}{}",
-                data.namespace(),
-                data.name.local
-            ));
+            let namespace = doc
+                .element_namespace(id)
+                .map(|ns| ns.to_string())
+                .unwrap_or_default();
+            names.push(format!("{prefix}{{{namespace}}}{}", data.local_name));
         }
-        pending.extend(node.children().iter().rev());
+        pending.extend(doc.children(id).into_iter().rev());
     }
     drop(doc);
     names

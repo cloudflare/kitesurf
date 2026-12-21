@@ -270,25 +270,28 @@ fn blitz_parent_links_cover_children_and_shadow_roots() {
     assert!(dom.append_child_node(shadow_root, shadow_child));
 
     let doc = dom.doc.borrow();
-    let mut pending = vec![doc.root_node().id()];
+    let mut pending = vec![doc.root()];
     while let Some(parent_id) = pending.pop() {
-        let parent = doc.get_node(parent_id).unwrap();
-        for child_id in parent.children() {
-            let child = doc.get_node(child_id).unwrap();
-            assert_eq!(child.parent_id(), Some(parent_id), "child {child_id:?}");
+        for child_id in doc.children(parent_id) {
+            assert_eq!(
+                doc.links(child_id).and_then(|links| links.parent),
+                Some(parent_id),
+                "child {child_id:?}"
+            );
             pending.push(child_id);
         }
-        if let Some(shadow_id) = parent.attached_shadow_root_id() {
-            let shadow = doc.get_node(shadow_id).unwrap();
-            assert_eq!(shadow.parent_id(), Some(parent_id));
-            let blitz_dom::NodeData::ShadowRoot(data) = &shadow.data else {
-                panic!("attached shadow root has ShadowRoot data");
-            };
+        if let Some(shadow_id) = doc.attached_shadow_root_id(parent_id) {
+            assert_eq!(
+                doc.links(shadow_id).and_then(|links| links.parent),
+                Some(parent_id)
+            );
+            let data = doc
+                .shadow_root_data(shadow_id)
+                .expect("attached shadow root has ShadowRoot data");
             assert_eq!(data.host, parent_id);
-            for child_id in shadow.children() {
-                let child = doc.get_node(child_id).unwrap();
+            for child_id in doc.children(shadow_id) {
                 assert_eq!(
-                    child.parent_id(),
+                    doc.links(child_id).and_then(|links| links.parent),
                     Some(shadow_id),
                     "shadow child {child_id:?}"
                 );
@@ -296,6 +299,7 @@ fn blitz_parent_links_cover_children_and_shadow_roots() {
             }
         }
     }
+    drop(doc);
     assert!(dom.resolve_node_id(shadow_child).is_some());
 }
 

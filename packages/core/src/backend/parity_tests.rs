@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Differential parity, KSC0 v19 decoder round-trip, and head-to-head benchmarks
-//! comparing `engine-wave` (`wave-*`) against `engine-blitz` (`DomHandle`).
+//! comparing the raw `wave-*` crates against the core `DomHandle` integration.
 
 use std::time::Instant;
 

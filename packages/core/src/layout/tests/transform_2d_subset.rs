@@ -4,7 +4,23 @@
 
 #![cfg(test)]
 
+use wave_dom::NodeId;
+use wave_layout::box_tree::BoxTree;
+use wave_layout::BoxId;
+
 use crate::DomHandle;
+
+fn find_box(tree: &BoxTree, node: NodeId) -> Option<BoxId> {
+    let root = tree.root()?;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree.get(id).is_some_and(|b| b.node_id == Some(node)) {
+            return Some(id);
+        }
+        stack.extend(tree.children(id));
+    }
+    None
+}
 
 fn icon_transform(css_transform: &str) -> Option<kurbo::Affine> {
     let html = format!(
@@ -21,10 +37,14 @@ fn icon_transform(css_transform: &str) -> Option<kurbo::Affine> {
     dom.resolve_layout();
     let id = dom.query_selector(".icon").unwrap_or(-1);
     assert!(id > 0, ".icon must match");
-    let doc = dom.doc.borrow();
-    doc.get_node(crate::blitz_node_id(id as u32))
-        .expect("node")
-        .transform()
+    let node = dom.resolve_node_id(id as u32).expect("node");
+    let doc = dom.doc_for_test().borrow();
+    let boxes = doc.layout.boxes();
+    let box_id = find_box(boxes, node).expect("box");
+    boxes
+        .style(box_id)
+        .and_then(|style| style.transform())
+        .map(|matrix| kurbo::Affine::new(matrix.map(f64::from)))
 }
 
 #[test]
@@ -74,18 +94,15 @@ fn transformed_ancestor_moves_inline_client_rect() {
             "https://example.com/",
         );
         dom.set_viewport(800, 600);
+        dom.resolve_layout();
         let scroller = dom
             .query_selector("#scroller")
             .expect("scroller must match");
-        let scroller = dom
-            .resolve_node_id(scroller as u32)
-            .expect("scroller handle must resolve");
-        dom.doc
-            .borrow_mut()
-            .get_node_mut(scroller)
-            .expect("scroller node")
-            .scroll_offset_mut()
-            .x = 20.0;
+        assert!(
+            dom.write_scroll_offset(scroller as u32, 20.0, 0.0)
+                .is_some(),
+            "scroller must accept the scroll offset"
+        );
         let id = dom.query_selector("#t").expect("target must match");
         dom.test_get_inline_aware_rect(id as u32)
     };

@@ -8,8 +8,7 @@
 
 #![cfg(test)]
 
-use ::style::properties::LonghandId;
-
+use crate::test_support::query_selector_id;
 use crate::DomHandle;
 
 const PAGE: &str = concat!(
@@ -26,18 +25,9 @@ fn laid_out() -> DomHandle {
 }
 
 fn computed_display(dom: &DomHandle, selector: &str) -> String {
-    let id = dom.query_selector(selector).unwrap_or(-1);
-    assert!(id > 0, "selector must match: {selector}");
-    let doc = dom.doc.borrow();
-    let node = doc
-        .get_node(crate::blitz_node_id(id as u32))
-        .expect("node exists");
-    let styles = node.primary_styles().expect("node has primary styles");
-    let mut out = String::new();
-    styles
-        .computed_or_resolved_value(LonghandId::Display, None, &mut out)
-        .expect("longhand serializes");
-    out
+    let id = query_selector_id(dom, selector);
+    dom.computed_style_value(id, "display")
+        .expect("display longhand serializes")
 }
 
 #[test]

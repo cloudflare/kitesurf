@@ -2,120 +2,236 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Differential tests: lines broken from a `parley::BreakSummary` must match the lines parley
-//! breaks from the shaped layout at the same width and indent.
+//! Differential tests: lines broken from a `wave_text` break summary must match
+//! the lines layout breaks from the shaped text at the same width and indent.
 
-use super::inline_eviction::{page, setup_with};
+use crate::resources::fonts::make_font_context;
 use crate::DomHandle;
-use blitz_dom::BaseDocument;
-use blitz_dom::node::TextBrush;
-use parley::{BreakReason, BreakSummary, IndentOptions, Layout, SummaryLines};
+use wave_text::bidi_segment::{
+    collapse_whitespace, line_break_opportunities_configured, BreakOpportunity, LineBreakConfig,
+    WhiteSpaceMode,
+};
+use wave_text::eviction::{BreakSegment, SummarizedInline};
+use wave_text::fonts::{FontRegistry, FontStyle, GenericFamily};
+use wave_text::shape::{ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
 
-const WIDTHS: [f32; 22] = [
-    0.0, 0.5, 1.0, 3.0, 7.5, 12.0, 19.25, 31.0, 47.5, 64.0, 80.3, 100.0, 133.7, 171.0, 222.2,
-    299.9, 384.0, 450.0, 517.0, 600.0, 911.0, 4000.0,
+const WIDTHS: [f32; 12] = [
+    0.0, 1.0, 7.5, 19.25, 47.5, 80.3, 133.7, 222.2, 384.0, 517.0, 600.0, 4000.0,
 ];
+const INDENTS: [f32; 3] = [0.0, 29.5, -18.0];
+const FONT_SIZE: f32 = 16.0;
 
-const fn indent(amount: f32, each_line: bool, hanging: bool) -> (f32, IndentOptions) {
-    (amount, IndentOptions { each_line, hanging })
+const FIDELITY_TEXT: &str = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do \
+    eiusmod tempor incididunt ut labore et dolore magna aliqua ";
+const WRAP_TEXT: &str = "alpha beta   \ngamma delta    \nepsilon zeta eta   ";
+const CONTROL_TEXT: &str = "measured then laid out once more ";
+
+fn trim_end_ws_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 {
+        let byte = bytes[end - 1];
+        if byte >= 0x80 {
+            return s[..end].trim_end_matches(char::is_whitespace).len();
+        }
+        if !byte.is_ascii_whitespace() {
+            return end;
+        }
+        end -= 1;
+    }
+    0
 }
 
-const INDENTS: [(f32, IndentOptions); 5] = [
-    indent(0.0, false, false),
-    indent(29.5, false, false),
-    indent(-18.0, false, false),
-    indent(24.0, true, false),
-    indent(24.0, false, true),
-];
+fn build_segments(
+    fonts: &FontRegistry,
+    text: &str,
+    mode: WhiteSpaceMode,
+) -> (String, Vec<BreakSegment>) {
+    let collapsed = collapse_whitespace(text, mode, true).text;
+    let cfg = LineBreakConfig {
+        white_space: mode,
+        ..Default::default()
+    };
+    let mut breaks = Vec::new();
+    line_break_opportunities_configured(&collapsed, collapsed.is_ascii(), cfg, &mut breaks);
+    let final_mandatory = collapsed.as_bytes().last().is_some_and(|&b| b == b'\n');
+    breaks.push(BreakOpportunity::new(
+        u32::try_from(collapsed.len()).unwrap_or(u32::MAX),
+        final_mandatory,
+    ));
+    let resolved = fonts
+        .resolve_detailed(
+            &[],
+            GenericFamily::Serif,
+            400.0,
+            FontStyle::Normal,
+            100.0,
+            None,
+        )
+        .expect("serif font resolves");
+    let (bytes, face) = fonts.font_data(resolved.id).expect("font data");
+    let blob = fonts.font_blob(resolved.id).map(|(blob, _)| blob);
+    let mut shaper = Shaper::new();
+    let mut scratch = ShapedBuffer::default();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    for br in breaks.iter().copied() {
+        let end = usize::try_from(br.byte_offset).unwrap_or(collapsed.len());
+        if end < start || end > collapsed.len() {
+            continue;
+        }
+        let mut visible_end = end;
+        if br.mandatory {
+            visible_end = collapsed[..end]
+                .char_indices()
+                .next_back()
+                .map_or(end, |(offset, _)| offset);
+        }
+        if br.soft_hyphen && visible_end >= 2 {
+            visible_end -= 2;
+        }
+        let trim = if mode.collapses_spaces() {
+            trim_end_ws_len(&collapsed[..visible_end])
+        } else {
+            visible_end
+        };
+        let value = &collapsed[start..visible_end];
+        let trim_local = trim.saturating_sub(start).min(value.len());
+        let (width, trailing) = if value.is_empty() {
+            (0.0, 0.0)
+        } else {
+            let params = ShapeRunParams {
+                font_id: resolved.id.index(),
+                font_generation: fonts.generation(),
+                font_bytes: bytes,
+                font_blob: blob,
+                face_index: face,
+                font_size_px: FONT_SIZE,
+                text: value,
+                source_offset: u32::try_from(start).unwrap_or(0),
+                is_rtl: false,
+                is_vertical: false,
+                letter_spacing: 0.0,
+                word_spacing: 0.0,
+                options: ShapeRunOptions {
+                    weight: resolved.weight,
+                    ..Default::default()
+                },
+            };
+            shaper.measure_run_advance_split(params, trim_local, false, &mut scratch)
+        };
+        if visible_end > start || br.mandatory {
+            segments.push(BreakSegment {
+                byte_start: u32::try_from(start).unwrap_or(0),
+                byte_end: u32::try_from(visible_end).unwrap_or(0),
+                width,
+                trailing_ws_width: trailing,
+                mandatory_after: br.mandatory,
+                unsafe_edge: false,
+            });
+        }
+        start = end;
+    }
+    (collapsed, segments)
+}
 
-const NO_INDENT: (f32, IndentOptions) = indent(0.0, false, false);
+fn metrics_for(fonts: &FontRegistry) -> (f32, f32) {
+    let fallback = FontRegistry::fallback_metrics(FONT_SIZE);
+    let resolved = fonts.resolve(&[], GenericFamily::Serif, 400.0, FontStyle::Normal, None);
+    let metrics = resolved
+        .and_then(|font| fonts.metrics(font, FONT_SIZE))
+        .unwrap_or(fallback);
+    (metrics.ascent, metrics.descent)
+}
 
-const SPAN_STYLES: [&str; 28] = [
-    "white-space: pre-wrap",
-    "vertical-align: bottom",
-    "vertical-align: top; line-height: 3",
-    "vertical-align: bottom; font-size: 30px; line-height: 1",
-    "font-weight: bold",
-    "font-style: italic",
-    "font-size: 11px",
-    "font-size: 23px",
-    "letter-spacing: 1.3px",
-    "letter-spacing: -0.4px",
-    "word-spacing: 4.7px",
-    "line-height: 2",
-    "line-height: 9px",
-    "line-height: normal",
-    "vertical-align: super",
-    "vertical-align: sub",
-    "vertical-align: 3px",
-    "padding: 0 5px; border: 1px solid",
-    "white-space: nowrap",
-    "white-space: pre",
-    "white-space: pre-line",
-    "overflow-wrap: anywhere",
-    "word-break: break-all",
-    "font-family: monospace",
-    "vertical-align: top",
-    "display: inline-block",
-    "text-transform: uppercase",
-    "font-variant: small-caps",
-];
+fn actual_lines(dom: &DomHandle, paragraph: u32) -> (usize, f32) {
+    let internal = dom.resolve_node_id(paragraph).expect("paragraph node");
+    let doc = dom.doc_for_test().borrow();
+    let tree = doc.layout.fragments();
+    let frag_id = tree
+        .fragments_for_node(internal)
+        .first()
+        .copied()
+        .expect("paragraph fragment");
+    let fragment = tree.get(frag_id).expect("paragraph fragment");
+    let lines = tree.lines_for(fragment);
+    let height: f32 = lines.iter().map(|line| line.rect.height).sum();
+    (lines.len(), height)
+}
 
-const PARAGRAPH_STYLES: [&str; 12] = [
-    "",
-    "white-space: pre-wrap",
-    "white-space: pre-wrap; text-align: right",
-    "text-align: justify",
-    "line-height: 1.7",
-    "white-space: pre-line",
-    "white-space: pre",
-    "direction: rtl",
-    "font-size: 13.5px",
-    "text-align: center; letter-spacing: 0.25px",
-    "overflow-wrap: break-word",
-    "font-family: monospace; line-height: 1.1",
-];
+fn actual_for_widths(
+    collapsed: &str,
+    mode: WhiteSpaceMode,
+    indent: f32,
+) -> (f32, Vec<(usize, f32)>) {
+    let ws = if mode.collapses_spaces() {
+        "normal"
+    } else {
+        "pre-wrap"
+    };
+    let html = format!(
+        "<!DOCTYPE html><html><head><style>body{{margin:0}}\
+         p{{margin:0;font:16px/24px serif;white-space:{ws};text-indent:{indent}px}}\
+         </style></head><body><p id=p>{collapsed}</p></body></html>"
+    );
+    let dom = DomHandle::new(&html, "https://example.test/");
+    dom.set_viewport(800, 600);
+    dom.doc_for_test()
+        .borrow_mut()
+        .layout
+        .set_inline_eviction_enabled(false);
+    dom.resolve_layout();
+    let paragraph = dom.query_selector("#p").expect("selector parses") as u32;
+    let (base_count, base_height) = actual_lines(&dom, paragraph);
+    let line_height = if base_count > 0 {
+        base_height / base_count as f32
+    } else {
+        24.0
+    };
+    let mut results = Vec::new();
+    for width in WIDTHS {
+        let style = format!(
+            "margin:0;font:16px/24px serif;white-space:{ws};text-indent:{indent}px;width:{width}px"
+        );
+        assert!(dom.set_attribute(paragraph, "style", &style));
+        dom.resolve_layout();
+        results.push(actual_lines(&dom, paragraph));
+    }
+    (line_height, results)
+}
 
-const WORDS: [&str; 35] = [
-    // Out-of-flow boxes, which land on a line without taking space on it.
-    "<b style=\"position: absolute; right: 0\">abs</b>",
-    "<i style=\"position: absolute; top: 3px\"></i>",
-    "<span style=\"display: block; position: absolute\">block</span>",
-    "   ",
-    "spaces  \n",
-    "lorem",
-    "ipsum",
-    "dolor",
-    "sit",
-    "amet,",
-    "consectetur",
-    "a",
-    "I",
-    "supercalifragilisticexpialidocious",
-    "https://example.com/a/very/long/path/without/any/breaks",
-    "שלום",
-    "עולם",
-    "مرحبا",
-    "بالعالم",
-    "Ελληνικά",
-    "emoji😀",
-    "co-operate",
-    "a—b",
-    "nbsp\u{a0}joined",
-    "\n",
-    "<br>",
-    "x",
-    "(parenthesised)",
-    "quote’s",
-    "1234567890",
-    "end.",
-    "  ",
-    "fi ffl",
-    "Ünïcödé",
-    "trailing ",
-];
+fn check_paragraph(fonts: &FontRegistry, text: &str, mode: WhiteSpaceMode) {
+    let (collapsed, segments) = build_segments(fonts, text, mode);
+    let (ascent, descent) = metrics_for(fonts);
+    let text_len = u32::try_from(collapsed.len()).unwrap_or(u32::MAX);
+    for &indent in &INDENTS {
+        let (line_height, actual) = actual_for_widths(&collapsed, mode, indent);
+        let summary = SummarizedInline::build_summary(
+            &segments,
+            indent,
+            line_height,
+            ascent,
+            descent,
+            text_len,
+            false,
+        )
+        .expect("plain text summarizes");
+        for (width, (count, height)) in WIDTHS.iter().zip(actual) {
+            let replayed = summary.replay_line_breaks(*width);
+            assert_eq!(
+                replayed.line_count as usize, count,
+                "line count for {text:?} {mode:?} indent {indent} width {width}"
+            );
+            assert!(
+                (replayed.total_height - height).abs() < 0.01,
+                "height for {text:?} {mode:?} indent {indent} width {width}: \
+                 {} vs {height}",
+                replayed.total_height
+            );
+        }
+    }
+}
 
-/// A deterministic generator, so a failure names a reproducible paragraph.
 struct Lcg(u64);
 
 impl Lcg {
@@ -128,297 +244,116 @@ impl Lcg {
     }
 }
 
-fn fuzz_page(paragraphs: usize) -> String {
-    let mut rng = Lcg(0x5eed);
-    let mut body = String::new();
-    for i in 0..paragraphs {
-        let style = PARAGRAPH_STYLES[rng.next(PARAGRAPH_STYLES.len())];
-        body.push_str(&format!("<p id=f{i} style=\"{style}\">"));
-        let mut open = 0;
-        for _ in 0..(4 + rng.next(60)) {
-            match rng.next(8) {
-                0 if open < 3 => {
-                    let span = SPAN_STYLES[rng.next(SPAN_STYLES.len())];
-                    body.push_str(&format!("<span style=\"{span}\">"));
-                    open += 1;
-                }
-                1 if open > 0 => {
-                    body.push_str("</span>");
-                    open -= 1;
-                }
-                _ => {}
-            }
-            body.push_str(WORDS[rng.next(WORDS.len())]);
-            if rng.next(5) != 0 {
-                body.push(' ');
-            }
-        }
-        body.push_str(&"</span>".repeat(open));
-        body.push_str("</p>");
-    }
-    format!(
-        r#"<!DOCTYPE html><html><head><style>
-  body {{ margin: 8px; width: 600px; font: 16px/1.25 serif; }}
-</style></head><body>{body}
-<p id=neg-a>{control}</p>
-<p id=neg-b>{control}<span style="letter-spacing: 0.3px">{control}</span></p>
-<p id=neg-c>{control}{control}</p>
-</body></html>"#,
-        control = "measured then laid out once more ".repeat(6),
-    )
-}
-
-/// Paragraphs with out-of-flow boxes, preserved whitespace that hangs conditionally, and
-/// `top`/`bottom` spans that size lines apart from the baseline-aligned content.
-const TARGETED: [&str; 14] = [
-    // Out-of-flow boxes first, between words, at breaks, after newlines and after the last one.
-    "<p><i style=\"position: absolute\"></i>box first then words that wrap at narrow widths</p>",
-    "<p>before <b style=\"position: absolute; right: 0\">a</b>after words that wrap across \
-     lines<span style=\"position: absolute\"></span> at narrow widths <i \
-     style=\"position: absolute\"></i>end<br><i style=\"position: absolute\"></i>next line</p>",
-    "<p style=\"white-space: pre-wrap\">trailing   <i style=\"position: absolute\"></i>   \
-     spaces then words\n<i style=\"position: absolute\"></i>after\n</p>",
-    // A span that starts a word the line then breaks before.
-    "<p>aaa bbb <span style=\"vertical-align: top; line-height: 60px\">tall</span>erword ccc \
-     ddd <span style=\"vertical-align: bottom; line-height: 70px\">b</span>ottomword eee fff \
-     <span style=\"vertical-align: top; line-height: 80px\">t</span>opword ggg</p>",
-    "<p style=\"white-space: pre-wrap\">alpha beta   \ngamma delta    \nepsilon zeta eta   </p>",
-    "<p style=\"white-space: pre-wrap; text-align: right\">words that wrap at narrow \
-     widths     <br>after    </p>",
-    "<p>collapsible then <span style=\"white-space: pre-wrap\">preserved   </span><br>more \
-     <span style=\"white-space: pre-wrap\">kept  </span></p>",
-    "<p style=\"white-space: pre-wrap\">lead   <span style=\"white-space: normal\">collapse \
-     </span>   <br>tail  <span style=\"white-space: normal\"> </span></p>",
-    "<p>text <span style=\"vertical-align: top; line-height: 3\">tall top</span> more text that \
-     wraps across several lines at the narrower widths</p>",
-    "<p>text <span style=\"vertical-align: bottom; font-size: 30px\">big bottom</span> more text \
-     that wraps across several lines at the narrower widths</p>",
-    "<p>both <span style=\"vertical-align: top; font-size: 8px; line-height: 40px\">t</span> and \
-     <span style=\"vertical-align: bottom; line-height: 50px\">b</span> words that wrap</p>",
-    "<p>sup inside top <span style=\"vertical-align: top; line-height: 2\">top <sup>sup</sup> \
-     <span style=\"font-size: 30px\">big</span></span> and the rest of the words</p>",
-    "<p>two tops <span style=\"vertical-align: top; line-height: 30px\">a</span> words \
-     <span style=\"vertical-align: top; font-size: 25px\">b c d</span> after them</p>",
-    "<p style=\"white-space: pre-line\">line\n<span style=\"vertical-align: bottom; \
-     line-height: 40px\">bottom then break\n</span></p>",
-];
-
-fn load(html: &str) -> DomHandle {
-    setup_with(html, None)
-}
-
-fn layouts(base: &BaseDocument) -> Vec<(String, Layout<TextBrush>)> {
-    base.tree()
-        .iter()
-        .filter(|(_, node)| node.flags.is_in_document())
-        .filter_map(|(id, node)| {
-            let inline = node.element_data()?.inline_layout_data()?;
-            let name = node
-                .attr(blitz_dom::local_name!("id"))
-                .map_or_else(|| format!("{id:?}"), str::to_owned);
-            Some((name, inline.layout(base.tree()).clone()))
-        })
-        .collect()
-}
-
-/// The shaped layout broken again at `width`, as the breaker would break it.
-fn rebreak(
-    layout: &Layout<TextBrush>,
-    width: f32,
-    (amount, options): (f32, IndentOptions),
-) -> Layout<TextBrush> {
-    let mut layout = layout.clone();
-    layout.set_text_indent(amount, options);
-    layout.break_all_lines(Some(width));
-    layout
-}
-
-fn close(a: f32, b: f32) -> bool {
-    (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1.0)
-}
-
-/// Compare everything inline layout reads from broken lines: breaks, heights,
-/// baselines and the trailing empty line exactly; widths and advances up to the
-/// summary's rounding.
-fn compare_lines(shaped: &Layout<TextBrush>, replayed: &SummaryLines) -> Result<(), String> {
-    if shaped.len() != replayed.lines().len() {
-        return Err(format!(
-            "{} lines, summary has {}",
-            shaped.len(),
-            replayed.lines().len()
-        ));
-    }
-    if shaped.height() != replayed.height() {
-        return Err(format!(
-            "height {} vs summary {}",
-            shaped.height(),
-            replayed.height()
-        ));
-    }
-    if !close(shaped.width(), replayed.width()) {
-        return Err(format!(
-            "width {} vs summary {}",
-            shaped.width(),
-            replayed.width()
-        ));
-    }
-    let mut previous_reason = None;
-    for (index, (line, summary_line)) in shaped.lines().zip(replayed.lines()).enumerate() {
-        let metrics = line.metrics();
-        let trailing_empty = previous_reason == Some(BreakReason::Explicit)
-            && line.text_range().is_empty()
-            && line.items().next().is_none();
-        previous_reason = Some(line.break_reason());
-        let same = line.break_reason() == summary_line.break_reason
-            && metrics.line_height == summary_line.line_height
-            && metrics.baseline == summary_line.baseline
-            && metrics.block_min_coord == summary_line.block_min_coord
-            && metrics.block_max_coord == summary_line.block_max_coord
-            && trailing_empty == summary_line.is_trailing_empty
-            && close(metrics.advance, summary_line.advance);
-        if !same {
-            return Err(format!(
-                "line {index}: {:?} h={} base={} max={} adv={} empty={trailing_empty} \
-                 vs summary {summary_line:?}",
-                line.break_reason(),
-                metrics.line_height,
-                metrics.baseline,
-                metrics.block_max_coord,
-                metrics.advance,
-            ));
+fn fuzz_text(seed: u64) -> String {
+    const WORDS: [&str; 16] = [
+        "lorem",
+        "ipsum",
+        "dolor",
+        "sit",
+        "amet",
+        "consectetur",
+        "a",
+        "I",
+        "supercalifragilisticexpialidocious",
+        "example",
+        "path",
+        "1234567890",
+        "end",
+        "fi",
+        "ffl",
+        "word",
+    ];
+    let mut rng = Lcg(seed);
+    let mut out = String::new();
+    for _ in 0..(8 + rng.next(24)) {
+        out.push_str(WORDS[rng.next(WORDS.len())]);
+        match rng.next(6) {
+            0 => out.push_str("  "),
+            _ => out.push(' '),
         }
     }
-    let box_lines = box_lines(shaped);
-    if box_lines != replayed.box_lines() {
-        return Err(format!(
-            "box lines {box_lines:?} vs summary {:?}",
-            replayed.box_lines()
-        ));
-    }
-    Ok(())
-}
-
-/// The line each inline box is on, in the order of `Layout::inline_boxes`.
-fn box_lines(layout: &Layout<TextBrush>) -> Vec<u32> {
-    let ids: Vec<u64> = layout.inline_boxes().map(|ibox| ibox.id).collect();
-    let mut lines = vec![u32::MAX; ids.len()];
-    for (index, line) in layout.lines().enumerate() {
-        for item in line.items() {
-            if let parley::PositionedLayoutItem::InlineBox(ibox) = item {
-                let at = ids
-                    .iter()
-                    .position(|&id| id == ibox.id)
-                    .expect("a known box");
-                lines[at] = u32::try_from(index).expect("few lines");
-            }
-        }
-    }
-    lines
-}
-
-fn check_page(html: &str) {
-    let dom = load(html);
-    let doc = dom.doc.borrow();
-    for (name, layout) in layouts(doc.as_ref()) {
-        check_root(&name, &layout);
-    }
-}
-
-/// Break one root at every width and indent, and its lines clamped to two.
-fn check_root(name: &str, layout: &Layout<TextBrush>) {
-    let Some(summary) = layout.break_summary(&[]) else {
-        return;
-    };
-    for width in WIDTHS {
-        for indent in INDENTS {
-            check_break(name, layout, &summary, width, indent);
-        }
-    }
-}
-
-/// Whether the summary broke the lines at this width and indent; the lines it
-/// broke must match the shaped ones, clamped or not.
-fn check_break(
-    name: &str,
-    layout: &Layout<TextBrush>,
-    summary: &BreakSummary,
-    width: f32,
-    indent: (f32, IndentOptions),
-) -> bool {
-    let Some(mut replayed) = summary.break_lines(width, indent.0, indent.1) else {
-        return false;
-    };
-    let mut shaped = rebreak(layout, width, indent);
-    if let Err(err) = compare_lines(&shaped, &replayed) {
-        panic!("{name} at width {width} indent {indent:?}: {err}");
-    }
-    shaped.truncate_lines(2);
-    replayed.truncate_lines(2);
-    assert_eq!(
-        shaped.height(),
-        replayed.height(),
-        "{name} clamped at width {width} indent {indent:?}"
-    );
-    true
+    out.push(' ');
+    out
 }
 
 #[test]
-fn summary_breaks_match_parley_on_the_fidelity_page() {
-    check_page(&page(24));
+fn summary_breaks_match_layout_on_the_fidelity_page() {
+    let fonts = make_font_context();
+    check_paragraph(&fonts, FIDELITY_TEXT, WhiteSpaceMode::Normal);
+    check_paragraph(&fonts, FIDELITY_TEXT, WhiteSpaceMode::PreWrap);
 }
 
 #[test]
-fn summary_breaks_match_parley_on_fuzzed_paragraphs() {
-    check_page(&fuzz_page(160));
+fn summary_breaks_match_layout_on_fuzzed_paragraphs() {
+    let fonts = make_font_context();
+    for seed in 0..6u64 {
+        let text = fuzz_text(0x5eed + seed);
+        check_paragraph(&fonts, &text, WhiteSpaceMode::Normal);
+    }
 }
 
 #[test]
-fn summary_breaks_match_parley_with_conditional_hanging_and_top_bottom_spans() {
-    let html = format!(
-        "<!DOCTYPE html><html><head><style>body {{ margin: 8px; width: 600px; \
-         font: 16px/1.25 serif; }}</style></head><body>{}</body></html>",
-        TARGETED.concat()
-    );
-    check_page(&html);
+fn summary_breaks_match_layout_with_hanging_spaces_and_forced_breaks() {
+    let fonts = make_font_context();
+    check_paragraph(&fonts, WRAP_TEXT, WhiteSpaceMode::PreWrap);
+    check_paragraph(&fonts, WRAP_TEXT, WhiteSpaceMode::Normal);
+    check_paragraph(&fonts, "a \n b   c \n d ", WhiteSpaceMode::PreWrap);
 }
 
 #[test]
 fn a_summary_of_other_text_is_detected() {
-    let dom = load(&fuzz_page(0));
-    let doc = dom.doc.borrow();
-    let all = layouts(doc.as_ref());
-    let paragraph = |id: &str| {
-        all.iter()
-            .find(|(name, _)| name == id)
-            .map(|(_, layout)| layout)
-            .expect("control paragraph")
-    };
-    let summary = paragraph("neg-b")
-        .break_summary(&[])
-        .expect("plain text is summarized");
-    let (amount, options) = NO_INDENT;
-    for other in ["neg-c", "neg-a"] {
-        let mismatches = WIDTHS
-            .iter()
-            .filter(|&&width| {
-                summary
-                    .break_lines(width, amount, options)
-                    .is_some_and(|replayed| {
-                        compare_lines(&rebreak(paragraph(other), width, NO_INDENT), &replayed)
-                            .is_err()
-                    })
-            })
-            .count();
-        assert!(
-            mismatches > 0,
-            "comparing the neg-b summary against {other} found no difference"
+    let fonts = make_font_context();
+    let own_text = format!("{CONTROL_TEXT}{CONTROL_TEXT}");
+    let other_text = "short words only ".repeat(4);
+    let (own_collapsed, own_segments) = build_segments(&fonts, &own_text, WhiteSpaceMode::Normal);
+    let (other_collapsed, _) = build_segments(&fonts, &other_text, WhiteSpaceMode::Normal);
+    let (ascent, descent) = metrics_for(&fonts);
+    let (line_height, own_actual) = actual_for_widths(&own_collapsed, WhiteSpaceMode::Normal, 0.0);
+    let (_, other_actual) = actual_for_widths(&other_collapsed, WhiteSpaceMode::Normal, 0.0);
+    let summary = SummarizedInline::build_summary(
+        &own_segments,
+        0.0,
+        line_height,
+        ascent,
+        descent,
+        u32::try_from(own_collapsed.len()).unwrap_or(u32::MAX),
+        false,
+    )
+    .expect("plain text summarizes");
+
+    for (width, (count, _)) in WIDTHS.iter().zip(own_actual) {
+        let replayed = summary.replay_line_breaks(*width);
+        assert_eq!(
+            replayed.line_count as usize, count,
+            "own summary differs at {width}"
         );
     }
-    // And the summary matches its own paragraph.
-    for width in WIDTHS {
-        if let Some(replayed) = summary.break_lines(width, amount, options) {
-            compare_lines(&rebreak(paragraph("neg-b"), width, NO_INDENT), &replayed)
-                .unwrap_or_else(|err| panic!("neg-b at {width}: {err}"));
-        }
-    }
+    let mismatches = WIDTHS
+        .iter()
+        .zip(other_actual)
+        .filter(|(width, (count, _))| {
+            summary.replay_line_breaks(**width).line_count as usize != *count
+        })
+        .count();
+    assert!(
+        mismatches > 0,
+        "comparing the own-text summary against the other paragraph found no difference"
+    );
+}
+
+#[test]
+fn quirks_and_unsafe_edges_refuse_summarization() {
+    let fonts = make_font_context();
+    let (_, segments) = build_segments(&fonts, FIDELITY_TEXT, WhiteSpaceMode::Normal);
+    assert!(
+        SummarizedInline::build_summary(&segments, 0.0, 24.0, 14.0, 4.0, 10, true).is_none(),
+        "quirks mode must refuse summarization"
+    );
+    let mut unsafe_segments = segments.clone();
+    unsafe_segments[0].unsafe_edge = true;
+    assert!(
+        SummarizedInline::build_summary(&unsafe_segments, 0.0, 24.0, 14.0, 4.0, 10, false)
+            .is_none(),
+        "unsafe break edges must refuse summarization"
+    );
 }

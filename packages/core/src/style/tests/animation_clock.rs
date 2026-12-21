@@ -10,11 +10,10 @@ use crate::style::transitions::{occurrence_ordinals, AnimationEvent, TransitionE
 use crate::DomHandle;
 
 fn computed(dom: &DomHandle, node_id: u32, longhand: LonghandId) -> String {
-    let doc = dom.doc.borrow();
-    let node = doc
-        .get_node(crate::blitz_node_id(node_id))
-        .expect("node exists");
-    let styles = node.primary_styles().expect("node has primary styles");
+    let doc = dom.doc_for_test().borrow();
+    let styles = doc
+        .primary_styles(crate::wave_node_id(node_id))
+        .expect("node has primary styles");
     let mut out = String::new();
     styles
         .computed_or_resolved_value(longhand, None, &mut out)
@@ -251,13 +250,11 @@ fn transition_events_mint_handle_for_internal_inner_html_descendant() {
     dom.resolve_layout();
     let host = dom.query_selector("#host").expect("query ok") as u32;
     let stale_children: Vec<_> = {
-        let doc = dom.doc.borrow();
+        let doc = dom.doc_for_test().borrow();
         let handles = dom.node_handles.borrow();
         let host_internal = dom.resolve_node_id(host).expect("mapped host");
-        doc.get_node(host_internal)
-            .expect("live host")
-            .children()
-            .iter()
+        doc.children(host_internal)
+            .into_iter()
             .map(|id| {
                 (
                     id,
@@ -276,17 +273,16 @@ fn transition_events_mint_handle_for_internal_inner_html_descendant() {
     drain_events(&dom);
 
     let new_internal = {
-        let doc = dom.doc.borrow();
+        let doc = dom.doc_for_test().borrow();
         let host_internal = dom.resolve_node_id(host).expect("mapped host");
-        doc.get_node(host_internal)
-            .expect("live host")
-            .children()
+        doc.children(host_internal)
             .first()
-            .unwrap()
+            .copied()
+            .expect("live child")
     };
     let (stale_internal, stale_child) = stale_children
         .into_iter()
-        .find(|(id, _)| id.as_u64() as u32 == new_internal.as_u64() as u32)
+        .find(|(id, _)| id.index() == new_internal.index())
         .expect("setInnerHtml should reuse an explicitly dropped child slot");
     assert_ne!(stale_internal, new_internal);
     assert!(
@@ -323,20 +319,25 @@ fn opaque_node_of_a_reused_slot_resolves_to_its_current_id() {
     let ops = format!(r#"[{{"kind":"setInnerHtml","node":{host},"html":"<span>new</span>"}}]"#);
     assert_eq!(dom.apply_ops(&ops).expect("innerHTML applied"), 1);
 
-    let doc = dom.doc.borrow();
+    let doc = dom.doc_for_test().borrow();
     let host_internal = dom.resolve_node_id(host).expect("mapped host");
     let span = doc
-        .get_node(host_internal)
-        .expect("live host")
-        .children()
+        .children(host_internal)
         .first()
-        .unwrap();
-    assert_ne!(span.as_u64() >> 32, 1, "the span must sit in a reused slot");
-    let wasm32_opaque = span.as_u64() as u32 as usize;
-    assert_eq!(doc.tree().id_from_opaque(wasm32_opaque), Some(span));
+        .copied()
+        .expect("live child");
+    assert_ne!(span.generation(), 1, "the span must sit in a reused slot");
+    let wasm32_opaque = span.raw() as usize;
+    assert_eq!(wave_dom::NodeId::from_raw(wasm32_opaque as u32), Some(span));
     assert_eq!(
-        doc.tree().id_from_opaque(span.as_u64() as usize),
+        wave_dom::NodeId::from_raw(span.raw() as usize as u32),
         Some(span)
+    );
+    assert!(doc.links(span).is_some());
+    assert!(
+        doc.links(wave_dom::NodeId::from_index(span.index()).expect("slot"))
+            .is_none(),
+        "a stale version-1 id must not alias a reused slot"
     );
 }
 

@@ -8,6 +8,10 @@
 // own line above the following inline content.
 // https://drafts.csswg.org/css2/#anonymous-block-level
 
+use wave_layout::box_tree::{BoxKind, BoxTree};
+use wave_layout::fragment::FragmentTree;
+use wave_layout::{BoxId, FragmentId};
+
 use crate::DomHandle;
 
 fn rect(dom: &DomHandle, selector: &str) -> (f32, f32, f32, f32) {
@@ -41,31 +45,61 @@ fn block_before_pseudo_in_inline_pushes_text_to_next_line() {
     );
 }
 
-/// The width of `owner`'s `display: block` pseudo inline box in `root`'s inline layout.
-fn block_pseudo_box_width(dom: &DomHandle, root_selector: &str, owner_selector: &str) -> f32 {
+fn find_box(tree: &BoxTree, node: wave_dom::NodeId) -> Option<BoxId> {
+    let root = tree.root()?;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree.get(id).is_some_and(|b| b.node_id == Some(node)) {
+            return Some(id);
+        }
+        stack.extend(tree.children(id));
+    }
+    None
+}
+
+fn find_block_pseudo(tree: &BoxTree, root: BoxId) -> Option<BoxId> {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree
+            .get(id)
+            .is_some_and(|b| b.node_id.is_none() && b.kind == BoxKind::Block)
+        {
+            return Some(id);
+        }
+        stack.extend(tree.children(id));
+    }
+    None
+}
+
+fn find_fragment_for_box(tree: &FragmentTree, box_id: BoxId) -> Option<FragmentId> {
+    let root = tree.root()?;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree
+            .get(id)
+            .is_some_and(|fragment| fragment.box_id == box_id)
+        {
+            return Some(id);
+        }
+        stack.extend(tree.children(id));
+    }
+    None
+}
+
+/// The width of the generated `display: block` pseudo box inside `root`.
+fn block_pseudo_box_width(dom: &DomHandle, root_selector: &str) -> f32 {
     let root_id = dom.query_selector(root_selector).expect(root_selector) as u32;
-    let owner_id = dom.query_selector(owner_selector).expect(owner_selector) as u32;
-    let doc = dom.doc.borrow();
-    let root = doc
-        .as_ref()
-        .get_node(crate::blitz_node_id(root_id))
-        .expect("root node");
-    let owner = doc
-        .as_ref()
-        .get_node(crate::blitz_node_id(owner_id))
-        .expect("owner node");
-    let pseudo_id = owner.before().or_else(|| owner.after()).expect("pseudo");
-    let inline = root
-        .element_data()
-        .and_then(|el| el.inline_layout_data())
-        .expect("inline layout");
-    let layout = inline.layout(root.tree());
-    let width = layout
-        .inline_boxes()
-        .find(|ibox| ibox.id == pseudo_id.as_u64())
-        .map(|ibox| ibox.width)
-        .expect("pseudo inline box");
-    width
+    let root_node = dom.resolve_node_id(root_id).expect("root node");
+    let doc = dom.doc_for_test().borrow();
+    let boxes = doc.layout.boxes();
+    let root_box = find_box(boxes, root_node).expect("root box");
+    let pseudo_box = find_block_pseudo(boxes, root_box).expect("block pseudo box");
+    let tree = doc.layout.fragments();
+    let frag_id = find_fragment_for_box(tree, pseudo_box).expect("pseudo fragment");
+    tree.get(frag_id)
+        .expect("pseudo fragment")
+        .border_rect
+        .width
 }
 
 /// A shrink-to-fit container measures the block pseudo at its own content width
@@ -154,7 +188,7 @@ fn definite_width_container_still_stretches_block_pseudo() {
     dom.set_viewport(800, 600);
     dom.resolve_layout();
 
-    let width = block_pseudo_box_width(&dom, "#wrap", "#link");
+    let width = block_pseudo_box_width(&dom, "#wrap");
     assert!(
         (width - 300.0).abs() < 1.0,
         "a definite-width container must stretch the auto-width block pseudo to 300px: got {width}"

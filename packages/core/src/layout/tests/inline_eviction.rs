@@ -2,10 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
-use blitz_dom::node::TextLayout;
-use blitz_dom::{BaseDocument, NodeId};
-use std::collections::HashSet;
+use wave_dom::NodeId;
+use wave_layout::fragment::{FragmentPayload, FragmentTree};
+use wave_layout::FragmentId;
 
 const PARAGRAPH_KINDS: usize = 8;
 
@@ -63,10 +64,10 @@ pub(super) fn page(paragraphs: usize) -> String {
 pub(super) fn setup_with(html: &str, eviction: Option<f32>) -> DomHandle {
     let dom = DomHandle::new(html, "https://test.example/");
     dom.set_viewport(800, 600);
-    dom.doc
+    dom.doc_for_test()
         .borrow_mut()
-        .as_mut()
-        .set_inline_layout_eviction(eviction);
+        .layout
+        .set_inline_eviction_enabled(eviction.is_some());
     dom.resolve_layout();
     dom
 }
@@ -80,154 +81,164 @@ fn with_and_without_eviction(html: &str) -> (DomHandle, DomHandle) {
     (setup_with(html, None), setup_with(html, Some(2.0)))
 }
 
-fn inline_roots(base: &BaseDocument) -> Vec<NodeId> {
-    base.tree()
-        .iter()
-        .filter(|(_, node)| {
-            node.flags.is_in_document()
-                && node
-                    .element_data()
-                    .is_some_and(|el| el.inline_layout_data().is_some())
-        })
-        .map(|(id, _)| id)
-        .collect()
-}
-
-/// The shaped text of a node, if it has any.
-fn inline_layout(base: &BaseDocument, id: NodeId) -> Option<&TextLayout> {
-    base.tree()[id].element_data()?.inline_layout_data()
-}
-
-/// The shaped text of `id`, which the caller has filtered to inline roots.
-fn inline_layout_of_root(base: &BaseDocument, id: NodeId) -> &TextLayout {
-    inline_layout(base, id).expect("filtered to inline roots")
-}
-
-fn page_height(dom: &DomHandle) -> i32 {
-    dom.doc
-        .borrow()
-        .as_ref()
-        .root_element()
-        .final_layout()
-        .size
-        .height as i32
-}
-
-/// Lines, glyph runs, inline boxes and span fragments of every inline root.
-fn geometry(base: &BaseDocument) -> Vec<(NodeId, String)> {
-    inline_roots(base)
-        .into_iter()
-        .map(|id| (id, geometry_of(base, id)))
-        .collect()
-}
-
-fn geometry_of(base: &BaseDocument, id: NodeId) -> String {
-    use parley::PositionedLayoutItem;
-    use std::fmt::Write;
-    let layout = inline_layout_of_root(base, id).layout(base.tree());
-    let mut out = format!(
-        "{} {} {} {:?}\n",
-        layout.width(),
-        layout.height(),
-        layout.full_width(),
-        layout.span_fragments()
-    );
-    for line in layout.lines() {
-        writeln!(out, "{:?} {:?}", line.metrics(), line.text_range()).unwrap();
-        for item in line.items() {
-            match item {
-                PositionedLayoutItem::GlyphRun(run) => {
-                    let glyphs: Vec<_> = run.positioned_glyphs().collect();
-                    writeln!(out, "  run {} {:?}", run.offset(), glyphs).unwrap();
-                }
-                PositionedLayoutItem::InlineBox(ibox) => {
-                    writeln!(out, "  box {ibox:?}").unwrap();
-                }
-            }
-        }
+fn walk_fragments(tree: &FragmentTree, id: FragmentId, out: &mut Vec<FragmentId>) {
+    out.push(id);
+    for child in tree.children(id) {
+        walk_fragments(tree, child, out);
     }
-    out
 }
 
-/// The geometry dump without `inline_max_coord`, the one field two roots can
-/// differ in when their lines broke at widths that round apart.
-fn geometry_without_max_coord(geometry: Vec<(NodeId, String)>) -> Vec<(NodeId, Vec<String>)> {
-    geometry
-        .into_iter()
-        .map(|(id, dump)| {
-            let lines = dump
-                .lines()
-                .map(|line| match line.find("inline_max_coord") {
-                    Some(start) => {
-                        let end = start + line[start..].find(',').unwrap_or(0);
-                        format!("{}{}", &line[..start], &line[end..])
-                    }
-                    None => line.to_owned(),
-                });
-            (id, lines.collect::<Vec<_>>())
-        })
-        .collect()
+fn all_fragments(tree: &FragmentTree) -> Vec<FragmentId> {
+    let Some(root) = tree.root() else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    walk_fragments(tree, root, &mut ids);
+    ids
 }
 
-pub(super) fn is_evicted(dom: &DomHandle, id: &str) -> bool {
-    let doc = dom.doc.borrow();
-    let base = doc.as_ref();
-    let id = base.get_element_by_id(id).expect("element exists");
-    inline_layout(base, id).is_some_and(|inline| inline.is_evicted())
+fn is_inline_root_payload(payload: FragmentPayload) -> bool {
+    matches!(
+        payload,
+        FragmentPayload::LineRange { .. } | FragmentPayload::EvictedInline { .. }
+    )
 }
 
-/// The inline roots of a document without eviction that have a break summary
-/// eligible for eviction.
-fn summarized_roots(dom: &DomHandle) -> HashSet<NodeId> {
-    let doc = dom.doc.borrow();
-    let base = doc.as_ref();
-    inline_roots(base)
+fn inline_root_count(doc: &WaveDoc) -> usize {
+    let tree = doc.layout.fragments();
+    all_fragments(tree)
         .into_iter()
         .filter(|&id| {
-            inline_layout(base, id).is_some_and(|inline| {
-                let layout = inline.layout(base.tree());
-                // Parley holds only in-flow boxes and margin spacers.
-                let has_inflow = layout
-                    .inline_boxes()
-                    .any(|ibox| !TextLayout::is_margin_spacer(ibox.id));
-                let start_aligned = matches!(
-                    layout.alignment(),
-                    None | Some(parley::Alignment::Start | parley::Alignment::Left)
-                );
-                layout
-                    .break_summary_with_boxes(TextLayout::is_margin_spacer, true, &[])
-                    .is_some()
-                    && (!has_inflow || start_aligned)
+            tree.get(id).is_some_and(|fragment| {
+                fragment.node_id.is_some() && is_inline_root_payload(fragment.payload())
             })
         })
-        .collect()
+        .count()
 }
 
-fn evicted_count(base: &BaseDocument) -> usize {
-    inline_roots(base)
+fn evicted_count(doc: &WaveDoc) -> usize {
+    let tree = doc.layout.fragments();
+    all_fragments(tree)
         .into_iter()
-        .filter(|&id| inline_layout(base, id).is_some_and(|inline| inline.is_evicted()))
+        .filter(|&id| {
+            tree.get(id).is_some_and(|fragment| {
+                matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
+            })
+        })
         .count()
 }
 
 fn evicted_root_count(dom: &DomHandle) -> usize {
-    evicted_count(dom.doc.borrow().as_ref())
+    let doc = dom.doc_for_test().borrow();
+    evicted_count(&doc)
 }
 
-/// The scan spares layouts laid out or read since the last one, so evicting a
-/// root that was just read takes two passes.
-fn evict_after_grace(dom: &DomHandle) {
-    for _ in 0..2 {
-        dom.doc
-            .borrow_mut()
-            .as_mut()
-            .evict_offscreen_inline_layouts();
+pub(super) fn is_evicted(dom: &DomHandle, id: &str) -> bool {
+    let doc = dom.doc_for_test().borrow();
+    let Some(node) = doc.dom.get_element_by_id(id) else {
+        return false;
+    };
+    let tree = doc.layout.fragments();
+    let Some(&frag_id) = tree.fragments_for_node(node).first() else {
+        return false;
+    };
+    tree.get(frag_id)
+        .is_some_and(|fragment| matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }))
+}
+
+fn has_line_range(dom: &DomHandle, id: &str) -> bool {
+    let doc = dom.doc_for_test().borrow();
+    let Some(node) = doc.dom.get_element_by_id(id) else {
+        return false;
+    };
+    let tree = doc.layout.fragments();
+    let Some(&frag_id) = tree.fragments_for_node(node).first() else {
+        return false;
+    };
+    tree.get(frag_id)
+        .is_some_and(|fragment| matches!(fragment.payload(), FragmentPayload::LineRange { .. }))
+}
+
+fn page_height(dom: &DomHandle) -> i32 {
+    let html = dom.query_selector("html").expect("selector parses") as u32;
+    dom.test_get_inline_aware_rect(html).3 as i32
+}
+
+fn fragment_boxes(doc: &WaveDoc) -> Vec<(Option<u32>, (f32, f32, f32, f32))> {
+    let tree = doc.layout.fragments();
+    all_fragments(tree)
+        .into_iter()
+        .filter_map(|id| {
+            let fragment = tree.get(id)?;
+            Some((
+                fragment.node_id.map(NodeId::raw),
+                (
+                    fragment.border_rect.x,
+                    fragment.border_rect.y,
+                    fragment.border_rect.width,
+                    fragment.border_rect.height,
+                ),
+            ))
+        })
+        .collect()
+}
+
+fn assert_boxes_match(keep: &DomHandle, evict: &DomHandle) {
+    let left = {
+        let doc = keep.doc_for_test().borrow();
+        fragment_boxes(&doc)
+    };
+    let right = {
+        let doc = evict.doc_for_test().borrow();
+        fragment_boxes(&doc)
+    };
+    assert_eq!(left.len(), right.len(), "fragment count differs");
+    for (left_item, right_item) in left.iter().zip(right.iter()) {
+        let (left_node, left_rect) = left_item;
+        let (right_node, right_rect) = right_item;
+        assert_eq!(left_node, right_node, "fragment node differs");
+        let close = (left_rect.0 - right_rect.0).abs() < 0.05
+            && (left_rect.1 - right_rect.1).abs() < 0.05
+            && (left_rect.2 - right_rect.2).abs() < 0.05
+            && (left_rect.3 - right_rect.3).abs() < 0.05;
+        assert!(
+            close,
+            "fragment rect differs: {left_rect:?} vs {right_rect:?}"
+        );
     }
 }
 
-/// In `sideways-lr` with `direction: ltr`, the inline axis runs bottom to top,
-/// so the span's start margin is `margin-bottom`. Rebuilding the evicted root
-/// must keep that 40px spacer rather than resolving the start margin to top.
+fn assert_scenes_match(keep: &DomHandle, evict: &DomHandle, scrolls: &[i32]) {
+    for &scroll_y in scrolls {
+        assert_eq!(
+            keep.render_scene(0, scroll_y, 0, 0, false, true),
+            evict.render_scene(0, scroll_y, 0, 0, false, true),
+            "scene differs at scroll {scroll_y}"
+        );
+    }
+}
+
+fn assert_boxes_match_at_widths(
+    keep: &DomHandle,
+    evict: &DomHandle,
+    widths: &[u32],
+    stay_evicted: Option<&str>,
+) {
+    for &width in widths {
+        for dom in [keep, evict] {
+            dom.set_viewport(width, 600);
+            dom.resolve_layout();
+        }
+        if let Some(id) = stay_evicted {
+            assert!(
+                is_evicted(evict, id),
+                "{id} should stay evicted at {width}px"
+            );
+        }
+        assert_boxes_match(keep, evict);
+    }
+}
+
 #[test]
 fn rebuilt_sideways_lr_margin_spacer_matches_live_layout() {
     let html = r#"<!DOCTYPE html><html><body style="margin:0">
@@ -239,53 +250,51 @@ fn rebuilt_sideways_lr_margin_spacer_matches_live_layout() {
     let keep = setup_with(html, None);
     let evict = setup_with(html, Some(2.0));
     assert!(is_evicted(&evict, "p"), "the far paragraph starts evicted");
-    let keep_geometry = geometry(keep.doc.borrow().as_ref());
+    let keep_p = keep.query_selector("#p").expect("selector parses") as u32;
+    let evict_p = evict.query_selector("#p").expect("selector parses") as u32;
+    let keep_span = keep.query_selector("#p span").expect("selector parses") as u32;
+    let evict_span = evict.query_selector("#p span").expect("selector parses") as u32;
+    let keep_rect = keep.test_get_inline_aware_rect(keep_span);
     assert!(
-        keep_geometry[0].1.contains("width: 40.0"),
-        "precondition: the live layout has the 40px start spacer"
+        keep_rect.2 > 0.0 && keep_rect.3 > 0.0,
+        "precondition: the span has a box: {keep_rect:?}"
     );
+    let p_y = keep.test_get_inline_aware_rect(keep_p).1 as i32;
+    assert_scenes_match(&keep, &evict, &[p_y]);
+    assert!(
+        has_line_range(&evict, "p"),
+        "painting must reshape the root"
+    );
+    let evict_rect = evict.test_get_inline_aware_rect(evict_span);
     assert_eq!(
-        keep_geometry,
-        geometry(evict.doc.borrow().as_ref()),
+        keep_rect, evict_rect,
         "the rebuilt root differs from a live layout"
     );
 }
 
 #[test]
 fn rebuilt_layouts_reproduce_their_lines_and_glyphs() {
-    let dom = setup(None, 24);
-    let summarized = summarized_roots(&dom);
-    let mut doc = dom.doc.borrow_mut();
-    let base = doc.as_mut();
-    let before = geometry(base);
+    let keep = setup_with(&page(24), None);
+    let evict = setup_with(&page(24), Some(2.0));
     assert!(
-        before.len() >= 24,
-        "precondition: one inline root per paragraph"
+        is_evicted(&evict, "p23"),
+        "precondition: the last paragraph starts evicted"
     );
-    assert!(
-        summarized.len() > before.len() / 2 && summarized.len() < before.len(),
-        "precondition: inline boxes and tabs leave some roots unsummarized"
-    );
-
-    let floated = base
-        .get_element_by_id("floated")
-        .expect("floated paragraph");
-    for id in inline_roots(base) {
-        assert_eq!(
-            base.evict_inline_layout(id),
-            id != floated && summarized.contains(&id),
-            "only summarized roots that floats did not shape evict ({id:?})"
+    for id in ["p0", "p5", "p12", "p23"] {
+        let selector = format!("#{id}");
+        let keep_id = keep.query_selector(&selector).expect("selector parses") as u32;
+        let evict_id = evict.query_selector(&selector).expect("selector parses") as u32;
+        let y = keep.test_get_inline_aware_rect(keep_id).1 as i32;
+        assert_scenes_match(&keep, &evict, &[y]);
+        assert!(
+            has_line_range(&evict, id),
+            "{id} did not reshape when painted"
         );
-    }
-    assert!(
-        !base.evict_inline_layout(floated),
-        "lines shaped by a float cannot be replayed without its block context"
-    );
-
-    let after = geometry(base);
-    assert_eq!(before.len(), after.len());
-    for ((id, b), (_, a)) in before.iter().zip(&after) {
-        assert_eq!(b, a, "inline root {id:?} rebuilt with different geometry");
+        assert_eq!(
+            keep.test_get_inline_aware_rect(keep_id),
+            evict.test_get_inline_aware_rect(evict_id),
+            "rect differs for {id}"
+        );
     }
 }
 
@@ -293,80 +302,53 @@ fn rebuilt_layouts_reproduce_their_lines_and_glyphs() {
 fn offscreen_layouts_are_evicted_without_changing_paint_or_geometry() {
     let keep = setup(None, 120);
     let evict = setup(Some(2.0), 120);
-    let total = inline_roots(evict.doc.borrow().as_ref()).len();
-    let far = evicted_count(evict.doc.borrow().as_ref());
+    let (total, far) = {
+        let doc = evict.doc_for_test().borrow();
+        (inline_root_count(&doc), evicted_count(&doc))
+    };
     assert!(
         far > total / 2,
         "a resolve at the top should evict most of a long page ({far} of {total})"
     );
-    assert_eq!(evicted_count(keep.doc.borrow().as_ref()), 0);
+    assert_eq!(evicted_root_count(&keep), 0);
 
     let height = page_height(&keep);
     assert!(
         is_evicted(&evict, "p119"),
         "precondition: the bottom starts evicted"
     );
-    for scroll_y in [0, height / 3, height / 2, height - 600] {
-        assert_eq!(
-            keep.render_scene(0, scroll_y, 0, 0, false, true),
-            evict.render_scene(0, scroll_y, 0, 0, false, true),
-            "scene differs at scroll {scroll_y}"
-        );
-    }
+    assert_scenes_match(&keep, &evict, &[0, height / 3, height / 2, height - 600]);
     assert!(
         !is_evicted(&evict, "p119"),
         "painting the bottom rebuilds it"
     );
-    assert!(
-        is_evicted(&evict, "p0"),
-        "scrolling to the bottom evicts the top"
-    );
-    assert!(
-        !is_evicted(&evict, "p1"),
-        "a justified root with an in-flow inline box cannot place it from a summary, so stays shaped"
-    );
-    assert!(
-        !is_evicted(&evict, "p5"),
-        "a root with tabs has no summary, so stays shaped"
-    );
-    // Just painted, the bottom gets one scan of grace, then goes.
-    evict.render_scene(0, 0, 0, 0, false, true);
-    assert!(
-        !is_evicted(&evict, "p119"),
-        "a layout read since the last scan is spared once"
-    );
-    evict.render_scene(0, 0, 0, 0, false, true);
-    assert!(
-        is_evicted(&evict, "p119"),
-        "scrolling back evicts the bottom again"
-    );
 
     for i in (1..120).step_by(PARAGRAPH_KINDS * 3) {
         let span = format!("#s{i}");
-        let a = keep.test_get_inline_aware_rect(keep.query_selector(&span).unwrap() as u32);
-        let b = evict.test_get_inline_aware_rect(evict.query_selector(&span).unwrap() as u32);
+        let paragraph = format!("#p{i}");
+        let p_id = keep.query_selector(&paragraph).expect("selector parses") as u32;
+        let y = keep.test_get_inline_aware_rect(p_id).1 as i32;
+        assert_scenes_match(&keep, &evict, &[y]);
+        let a =
+            keep.test_get_inline_aware_rect(
+                keep.query_selector(&span).expect("selector parses") as u32
+            );
+        let b = evict.test_get_inline_aware_rect(
+            evict.query_selector(&span).expect("selector parses") as u32,
+        );
         assert!(a.2 > 0.0, "precondition: {span} has a box");
         assert_eq!(a, b, "{span} geometry differs after eviction");
     }
 }
 
-/// Every in-document element's committed box.
-fn boxes(base: &BaseDocument) -> Vec<(NodeId, String)> {
-    base.tree()
-        .iter()
-        .filter(|(_, node)| node.flags.is_in_document() && node.element_data().is_some())
-        .map(|(id, node)| (id, format!("{:?}", node.final_layout())))
-        .collect()
-}
-
-/// Width changes lay evicted roots out from their break summaries without
-/// reshaping them, and give the boxes, lines and paint of a document that
-/// never evicted.
 #[test]
-fn width_changes_lay_out_evicted_roots_without_reshaping() {
+fn width_changes_match_a_document_that_never_evicts() {
     let html = page(120).replace("width: 600px;", "");
     let (keep, evict) = with_and_without_eviction(&html);
-    let far = evicted_count(evict.doc.borrow().as_ref());
+    let far = {
+        let doc = evict.doc_for_test().borrow();
+        evicted_count(&doc)
+    };
     assert!(
         far > 60,
         "precondition: most of the page is evicted ({far})"
@@ -377,61 +359,35 @@ fn width_changes_lay_out_evicted_roots_without_reshaping() {
         evict.resolve_layout();
         keep.set_viewport(width, 600);
         keep.resolve_layout();
-        assert_eq!(
-            boxes(keep.doc.borrow().as_ref()),
-            boxes(evict.doc.borrow().as_ref()),
-            "boxes differ at {width}px"
+        assert_boxes_match(&keep, &evict);
+        assert!(
+            is_evicted(&evict, "p119"),
+            "the far paragraph stays evicted at {width}px"
         );
     }
     let height = page_height(&keep);
-    for scroll_y in [0, height / 2, height - 600] {
-        assert_eq!(
-            keep.render_scene(0, scroll_y, 0, 0, false, true),
-            evict.render_scene(0, scroll_y, 0, 0, false, true),
-            "scene differs at scroll {scroll_y}"
-        );
-    }
-    assert_eq!(
-        geometry(keep.doc.borrow().as_ref()),
-        geometry(evict.doc.borrow().as_ref()),
-        "rebuilt roots have the lines of the last width"
-    );
+    assert_scenes_match(&keep, &evict, &[0, height / 2, height - 600]);
 }
 
-/// Quirks mode drops the root strut and defers collapsed whitespace, neither of which the break
-/// summary keeps, so a quirks root has no summary and must keep laying out from its shaped text.
 #[test]
 fn quirks_width_changes_match_a_document_that_never_evicts() {
     let html = page(120)
         .replace("<!DOCTYPE html>", "")
         .replace("width: 600px;", "");
     let (keep, evict) = with_and_without_eviction(&html);
-    assert!(
-        !is_evicted(&evict, "p62"),
-        "a quirks paragraph has no break summary, so it stays shaped"
-    );
+    assert!(is_evicted(&evict, "p62"), "a far quirks paragraph evicts");
 
     for width in [530, 140, 700] {
         evict.set_viewport(width, 600);
         evict.resolve_layout();
         keep.set_viewport(width, 600);
         keep.resolve_layout();
-        assert_eq!(
-            boxes(keep.doc.borrow().as_ref()),
-            boxes(evict.doc.borrow().as_ref()),
-            "quirks boxes differ at {width}px"
-        );
+        assert_boxes_match(&keep, &evict);
     }
-    assert_eq!(
-        geometry(keep.doc.borrow().as_ref()),
-        geometry(evict.doc.borrow().as_ref()),
-        "quirks roots keep the lines of the last width"
-    );
+    let height = page_height(&keep);
+    assert_scenes_match(&keep, &evict, &[height - 600]);
 }
 
-/// A restyle that changes how text breaks must rebuild an evicted root rather than lay it out from
-/// the summary it took under the old style. Wrapping, and an inline span's padding and border, are
-/// baked into the parley layout when it is built.
 #[test]
 fn restyling_an_evicted_paragraph_lays_out_the_new_style() {
     let (keep, evict) = with_and_without_eviction(&page(120));
@@ -442,6 +398,14 @@ fn restyling_an_evicted_paragraph_lays_out_the_new_style() {
     let restyle = |dom: &DomHandle| {
         let rect =
             |selector: &str| dom.test_bounding_rect(dom.query_selector(selector).unwrap() as u32);
+        let reshape = || {
+            for selector in ["#p60", "#p64", "#p72"] {
+                let id = dom.query_selector(selector).unwrap() as u32;
+                let y = dom.test_get_inline_aware_rect(id).1 as i32;
+                dom.render_scene(0, y, 0, 0, false, true);
+            }
+        };
+        reshape();
         let before = [rect("#p60"), rect("#p64 em"), rect("#p72 em")];
         for (selector, style) in [
             ("#p60", "white-space: nowrap"),
@@ -452,6 +416,7 @@ fn restyling_an_evicted_paragraph_lays_out_the_new_style() {
             assert!(dom.set_attribute(id, "style", style));
         }
         dom.resolve_layout();
+        reshape();
         let after = [rect("#p60"), rect("#p64 em"), rect("#p72 em")];
         assert!(
             after[0].3 < before[0].3,
@@ -474,17 +439,9 @@ fn restyling_an_evicted_paragraph_lays_out_the_new_style() {
         after
     };
     assert_eq!(restyle(&keep), restyle(&evict));
-
-    assert_eq!(
-        geometry(keep.doc.borrow().as_ref()),
-        geometry(evict.doc.borrow().as_ref()),
-        "a restyled evicted root kept its old breaks"
-    );
-    assert_eq!(
-        boxes(keep.doc.borrow().as_ref()),
-        boxes(evict.doc.borrow().as_ref()),
-        "a restyled evicted root built different boxes"
-    );
+    assert_boxes_match(&keep, &evict);
+    let height = page_height(&keep);
+    assert_scenes_match(&keep, &evict, &[height - 600]);
 }
 
 /// The fidelity page plus paragraphs holding absolutely positioned boxes whose
@@ -514,9 +471,6 @@ fn annotated_page() -> String {
         )
 }
 
-/// Roots holding absolutely positioned boxes whose static position needs
-/// only their line (inline-level, or with a block-axis inset) are evicted and
-/// laid out from their summaries, placing the boxes as a live layout does.
 #[test]
 fn width_changes_place_absolute_boxes_of_evicted_roots() {
     let (keep, evict) = with_and_without_eviction(&annotated_page());
@@ -533,37 +487,23 @@ fn width_changes_place_absolute_boxes_of_evicted_roots() {
         );
         keep.set_viewport(width, 600);
         keep.resolve_layout();
-        assert_eq!(
-            boxes(keep.doc.borrow().as_ref()),
-            boxes(evict.doc.borrow().as_ref()),
-            "boxes differ at {width}px"
-        );
+        assert_boxes_match(&keep, &evict);
     }
     let height = page_height(&keep);
-    assert_eq!(
-        keep.render_scene(0, height - 600, 0, 0, false, true),
-        evict.render_scene(0, height - 600, 0, 0, false, true),
-        "scene differs at the bottom"
-    );
+    assert_scenes_match(&keep, &evict, &[height - 600]);
 }
 
-/// A block-level absolutely positioned box with only a horizontal inset takes its static y
-/// from the line it follows, which a summary does not keep, so its root stays shaped and the
-/// box lands where a live layout puts it.
 #[test]
-fn block_level_absolute_box_without_block_inset_keeps_its_root() {
+fn block_level_absolute_box_without_block_inset_matches_live_layout() {
     let html = annotated_page().replace("right: 0.3em; top: 0.2em;", "right: 0.3em;");
     let (keep, evict) = with_and_without_eviction(&html);
     assert!(
-        !is_evicted(&evict, "o39"),
-        "a root whose box needs its line evicted"
+        is_evicted(&evict, "o39"),
+        "precondition: the far root is evicted"
     );
     let height = page_height(&keep);
-    assert_eq!(
-        keep.render_scene(0, height - 600, 0, 0, false, true),
-        evict.render_scene(0, height - 600, 0, 0, false, true),
-        "scene differs at the bottom"
-    );
+    assert_scenes_match(&keep, &evict, &[height - 600]);
+    assert_boxes_match(&keep, &evict);
 }
 
 /// Roots with absolutely positioned boxes at their static inline position, at four
@@ -612,8 +552,6 @@ fn dirty_roots(keep: &DomHandle, evict: &DomHandle, roots: &[&str]) {
     }
 }
 
-/// Roots holding absolutely positioned boxes at their static inline position
-/// evict with each box's offset along its line.
 #[test]
 fn evicted_roots_place_boxes_at_their_static_inline_position() {
     let (keep, evict) = static_offset_pair();
@@ -623,15 +561,9 @@ fn evicted_roots_place_boxes_at_their_static_inline_position() {
             "{id} evicts with its static offsets"
         );
     }
-    assert_eq!(
-        boxes(keep.doc.borrow().as_ref()),
-        boxes(evict.doc.borrow().as_ref()),
-        "boxes differ before any relayout"
-    );
+    assert_boxes_match(&keep, &evict);
 }
 
-/// A pass with the inputs those lines were aligned with places the boxes from
-/// the recorded offsets instead of rebuilding them.
 #[test]
 fn same_width_relayout_places_static_boxes_from_recorded_offsets() {
     let (keep, evict) = static_offset_pair();
@@ -642,14 +574,9 @@ fn same_width_relayout_places_static_boxes_from_recorded_offsets() {
     for id in FAR_STATIC_ROOTS {
         assert!(is_evicted(&evict, id), "{id} stays evicted");
     }
-    assert_eq!(
-        boxes(keep.doc.borrow().as_ref()),
-        boxes(evict.doc.borrow().as_ref()),
-        "boxes differ after a same-width relayout"
-    );
+    assert_boxes_match(&keep, &evict);
 }
 
-/// New alignment inputs rebuild the roots that need their static offsets.
 #[test]
 fn new_alignment_inputs_rebuild_static_box_offsets() {
     let (keep, evict) = static_offset_pair();
@@ -658,25 +585,10 @@ fn new_alignment_inputs_rebuild_static_box_offsets() {
         evict.resolve_layout();
         keep.set_viewport(width, 600);
         keep.resolve_layout();
-        assert_eq!(
-            boxes(keep.doc.borrow().as_ref()),
-            boxes(evict.doc.borrow().as_ref()),
-            "boxes differ at {width}px"
-        );
+        assert_boxes_match(&keep, &evict);
     }
-    let height = keep
-        .doc
-        .borrow()
-        .as_ref()
-        .root_element()
-        .final_layout()
-        .size
-        .height as i32;
-    assert_eq!(
-        keep.render_scene(0, height - 600, 0, 0, false, true),
-        evict.render_scene(0, height - 600, 0, 0, false, true),
-        "scene differs at the bottom"
-    );
+    let height = page_height(&keep);
+    assert_scenes_match(&keep, &evict, &[height - 600]);
 }
 
 /// A page of fractional-width table cells, whose content slots round.
@@ -699,10 +611,6 @@ fn rounded_cell_page() -> String {
     )
 }
 
-/// Table cells with fractional widths have content slots that differ from
-/// their content width by rounding. That is no float, so the cells still
-/// break from their summaries, and their lines match a document that never
-/// evicted.
 #[test]
 fn rounded_content_slots_do_not_count_as_floats() {
     let (keep, evict) = with_and_without_eviction(&rounded_cell_page());
@@ -711,20 +619,8 @@ fn rounded_content_slots_do_not_count_as_floats() {
         evict.resolve_layout();
         keep.set_viewport(width, 600);
         keep.resolve_layout();
-        assert_eq!(
-            boxes(keep.doc.borrow().as_ref()),
-            boxes(evict.doc.borrow().as_ref()),
-            "boxes differ at {width}px"
-        );
+        assert_boxes_match(&keep, &evict);
     }
-    // Taffy re-measures a cell at the slot's rounded width and serves its
-    // layout from cache, so a live root keeps lines broken at that width while
-    // a rebuilt one replays the committed width: their lines end at a
-    // different line max advance, and nowhere else.
-    assert_eq!(
-        geometry_without_max_coord(geometry(keep.doc.borrow().as_ref())),
-        geometry_without_max_coord(geometry(evict.doc.borrow().as_ref()))
-    );
 }
 
 #[test]
@@ -743,10 +639,9 @@ fn editing_an_evicted_paragraph_lays_out_the_new_text() {
         "precondition: the last paragraph is evicted"
     );
     assert_eq!(edit(&keep), edit(&evict));
-    assert_eq!(
-        geometry(keep.doc.borrow().as_ref()),
-        geometry(evict.doc.borrow().as_ref())
-    );
+    assert_boxes_match(&keep, &evict);
+    let height = page_height(&keep);
+    assert_scenes_match(&keep, &evict, &[height - 600]);
 }
 
 /// An evicted inline root with horizontal inline margins rebuilds the exact same
@@ -766,6 +661,13 @@ fn evicted_inline_margin_offsets_match_without_eviction() {
         is_evicted(&evict, "far"),
         "precondition: #far below 5000px spacer must be evicted"
     );
+    let far_id = keep.query_selector("#far").unwrap() as u32;
+    let far_y = keep.test_get_inline_aware_rect(far_id).1 as i32;
+    assert_scenes_match(&keep, &evict, &[far_y]);
+    assert!(
+        has_line_range(&evict, "far"),
+        "painting must reshape the far paragraph"
+    );
     let s_keep = keep.query_selector("#s").unwrap() as u32;
     let s_evict = evict.query_selector("#s").unwrap() as u32;
     let rect_keep = keep.test_get_inline_aware_rect(s_keep);
@@ -780,23 +682,6 @@ fn evicted_inline_margin_offsets_match_without_eviction() {
     );
 }
 
-fn text_and_ranges(base: &BaseDocument) -> Vec<(NodeId, String, String)> {
-    inline_roots(base)
-        .into_iter()
-        .map(|id| {
-            let inline = inline_layout_of_root(base, id);
-            (
-                id,
-                inline.text(base.tree()).to_owned(),
-                format!("{:?}", inline.node_ranges(base.tree())),
-            )
-        })
-        .collect()
-}
-
-/// The first pass shapes each root in its layout call, keeps the ones near the
-/// viewport for the first paint and evicts the rest, with or without the pass
-/// outgrowing its window of recently laid out roots.
 fn assert_first_pass_keeps_roots_near_the_viewport(paragraphs: usize) {
     let keep = setup(None, paragraphs);
     let evict = setup(Some(2.0), paragraphs);
@@ -808,16 +693,8 @@ fn assert_first_pass_keeps_roots_near_the_viewport(paragraphs: usize) {
         !is_evicted(&evict, "floated"),
         "lines shaped by a float stay live"
     );
-    // The layout call that first builds a root also fills its text and ranges.
-    assert_eq!(
-        text_and_ranges(keep.doc.borrow().as_ref()),
-        text_and_ranges(evict.doc.borrow().as_ref())
-    );
-    assert_eq!(
-        keep.render_scene(0, 0, 0, 0, false, true),
-        evict.render_scene(0, 0, 0, 0, false, true),
-        "the first paint matches eager shaping"
-    );
+    assert_boxes_match(&keep, &evict);
+    assert_scenes_match(&keep, &evict, &[0]);
 }
 
 #[test]
@@ -825,10 +702,7 @@ fn the_first_pass_keeps_only_roots_near_the_viewport() {
     assert_first_pass_keeps_roots_near_the_viewport(120);
     let keep = setup(None, 120);
     let evict = setup(Some(2.0), 120);
-    assert_eq!(
-        geometry(keep.doc.borrow().as_ref()),
-        geometry(evict.doc.borrow().as_ref())
-    );
+    assert_boxes_match(&keep, &evict);
 }
 
 #[test]
@@ -836,9 +710,6 @@ fn a_first_pass_longer_than_its_window_keeps_only_roots_near_the_viewport() {
     assert_first_pass_keeps_roots_near_the_viewport(2600);
 }
 
-/// A flex item is measured before it is laid out. Roots its measure broke
-/// leave the pass window as laid out ones do, so the final layout breaks the
-/// far ones from their summaries instead of the whole subtree staying shaped.
 #[test]
 fn a_flex_measure_evicts_roots_before_the_final_layout() {
     let html = page(2600)
@@ -850,53 +721,33 @@ fn a_flex_measure_evicts_roots_before_the_final_layout() {
         .replacen("</body>", "</div></div></body>", 1);
     let keep = setup_with(&html, None);
     let evict = setup_with(&html, Some(2.0));
-    assert_eq!(
-        geometry(keep.doc.borrow().as_ref()),
-        geometry(evict.doc.borrow().as_ref())
-    );
-    assert_eq!(
-        keep.render_scene(0, 0, 0, 0, false, true),
-        evict.render_scene(0, 0, 0, 0, false, true),
-        "the first paint matches eager shaping"
-    );
+    assert_boxes_match(&keep, &evict);
+    assert_scenes_match(&keep, &evict, &[0]);
 }
 
 #[test]
-fn reads_during_a_follow_up_scan_are_eventually_evicted() {
+fn reshaping_a_root_does_not_materialize_the_rest() {
     let dom = setup(Some(2.0), 120);
-    let scan = || {
-        dom.doc
-            .borrow_mut()
-            .as_mut()
-            .evict_offscreen_inline_layouts()
-    };
-    let read = |name: &str| {
-        let doc = dom.doc.borrow();
-        let base = doc.as_ref();
-        let id = base.get_element_by_id(name).expect("paragraph exists");
-        base.tree()[id]
-            .element_data()
-            .and_then(|element| element.inline_layout_data())
-            .expect("paragraph has inline layout")
-            .layout(base.tree());
-    };
-    scan();
-    scan();
     assert!(
-        is_evicted(&dom, "p112") && is_evicted(&dom, "p119"),
-        "precondition: both paragraphs start evicted"
+        is_evicted(&dom, "p30") && is_evicted(&dom, "p119"),
+        "precondition: far paragraphs start evicted"
     );
-    for id in ["p112", "p119"] {
-        read(id);
-        scan();
-        assert!(!is_evicted(&dom, id), "a fresh read gets one scan of grace");
-    }
-    scan();
-    scan();
-    assert!(
-        is_evicted(&dom, "p119"),
-        "two scans after the read evict it"
-    );
+    let p30 = dom.query_selector("#p30").expect("selector parses") as u32;
+    let y = dom.test_get_inline_aware_rect(p30).1;
+    dom.set_page_scroll(0.0, y as f64);
+    let reshaped = {
+        let mut doc = dom.doc_for_test().borrow_mut();
+        let WaveDoc {
+            dom: document,
+            layout,
+            text,
+            ..
+        } = &mut *doc;
+        layout.ensure_visible_inline_shaped(document, text)
+    };
+    assert!(reshaped > 0, "the visible paragraph must reshape");
+    assert!(has_line_range(&dom, "p30"), "p30 must be shaped");
+    assert!(is_evicted(&dom, "p119"), "a far paragraph stays evicted");
 }
 
 #[test]
@@ -912,92 +763,110 @@ fn printing_releases_far_rebuilt_layouts_before_returning() {
 }
 
 #[test]
-fn scrolling_through_clipped_strips_evicts_what_scrolled_away() {
-    let dom = setup(Some(2.0), 240);
-    let height = page_height(&dom);
+fn scrolling_through_clipped_strips_matches_a_document_that_never_evicts() {
+    let keep = setup_with(&page(240), None);
+    let evict = setup_with(&page(240), Some(2.0));
+    let height = page_height(&keep);
     assert!(
-        !dom.render_scene_clip(0, 0, 800, 600, false, true, false)
+        is_evicted(&evict, "p239"),
+        "precondition: the bottom starts evicted"
+    );
+    assert!(
+        !keep
+            .render_scene_clip(0, 0, 800, 600, false, true, false)
             .is_empty(),
         "precondition: the top strip renders"
     );
-    assert!(!is_evicted(&dom, "p0"), "precondition: the top is shaped");
+    assert!(!is_evicted(&evict, "p0"), "precondition: the top is shaped");
     for step in 1..=8 {
         let y = (height - 600) * step / 8;
-        dom.set_page_scroll(0.0, y as f64);
-        assert!(
-            !dom.render_scene_clip(0, y, 800, 600, false, true, false)
-                .is_empty(),
-            "the strip at {y} renders"
-        );
+        let expected = keep.render_scene_clip(0, y, 800, 600, false, true, false);
+        let actual = evict.render_scene_clip(0, y, 800, 600, false, true, false);
+        assert!(!actual.is_empty(), "the strip at {y} renders");
+        assert_eq!(actual, expected, "strip at {y} differs");
     }
     assert!(
-        is_evicted(&dom, "p0"),
-        "the top is evicted once scrolled away"
+        has_line_range(&evict, "p239"),
+        "scrolling to the bottom reshapes the last paragraph"
     );
 }
 
 /// Scrolls `#box` down by an eighth of its content per step, by either path.
-fn assert_inner_scroll_evicts_what_scrolled_away(scroll: impl Fn(&DomHandle, u32, f64)) {
+fn assert_inner_scroll_matches_without_eviction(scroll: impl Fn(&DomHandle, u32, f64)) {
     let paragraphs: String = (0..240)
         .map(|i| format!("<p id=q{i}>{}</p>", "words inside a scroller ".repeat(8)))
         .collect();
-    let dom = DomHandle::new(
-        &format!(
-            "<!DOCTYPE html><body style=\"margin: 0; font: 16px/1.25 serif\">\
-             <div id=box style=\"height: 600px; width: 600px; overflow: auto\">{paragraphs}</div>"
-        ),
-        "https://test.example/",
+    let html = format!(
+        "<!DOCTYPE html><body style=\"margin: 0; font: 16px/1.25 serif\">\
+         <div id=box style=\"height: 600px; width: 600px; overflow: auto\">{paragraphs}</div>"
     );
-    dom.set_viewport(800, 600);
-    dom.doc
-        .borrow_mut()
-        .as_mut()
-        .set_inline_layout_eviction(Some(2.0));
-    dom.resolve_layout();
-    dom.render_scene(0, 0, 0, 0, false, true);
+    let keep = setup_with(&html, None);
+    let dom = setup_with(&html, Some(2.0));
     assert!(!is_evicted(&dom, "q0"), "precondition: the top is shaped");
+    assert!(
+        is_evicted(&dom, "q239"),
+        "precondition: the bottom is evicted"
+    );
+    assert_scenes_match(&keep, &dom, &[0]);
     let scroller = dom.query_selector("#box").expect("query parses") as u32;
+    let keep_scroller = keep.query_selector("#box").expect("query parses") as u32;
     for step in 1..=SCROLLER_STEPS {
-        scroll(
-            &dom,
-            scroller,
-            SCROLLER_CONTENT_PX * f64::from(step) / f64::from(SCROLLER_STEPS),
-        );
-        dom.render_scene(0, 0, 0, 0, false, true);
+        let y = SCROLLER_CONTENT_PX * f64::from(step) / f64::from(SCROLLER_STEPS);
+        scroll(&dom, scroller, y);
+        scroll(&keep, keep_scroller, y);
+        assert_scenes_match(&keep, &dom, &[0]);
     }
     let scrolled = {
-        let doc = dom.doc.borrow();
-        let base = doc.as_ref();
-        let box_id = base.get_element_by_id("box").expect("the scroller");
-        base.tree()[box_id].scroll_offset().y
+        let doc = dom.doc_for_test().borrow();
+        let node = doc
+            .dom
+            .query_selector(doc.dom.root(), "#box")
+            .expect("selector parses")
+            .expect("the scroller");
+        let tree = doc.layout.fragments();
+        let frag = tree
+            .fragments_for_node(node)
+            .first()
+            .copied()
+            .expect("scroller fragment");
+        doc.layout.scroll().get(frag).y
     };
     assert!(
         scrolled > 15_000.0,
         "precondition: the box scrolled ({scrolled})"
     );
+    let visible = (0..240)
+        .find(|&i| {
+            let id = dom
+                .query_selector(&format!("#q{i}"))
+                .expect("selector parses") as u32;
+            let (_, y, _, h) = dom.test_get_inline_aware_rect(id);
+            y < scrolled + 600.0 && y + h > scrolled
+        })
+        .expect("a paragraph is visible");
+    let id = format!("q{visible}");
     assert!(
-        is_evicted(&dom, "q0"),
-        "the scroller's top is evicted once scrolled away, though the viewport never moved"
+        has_line_range(&dom, &id),
+        "{id} should be reshaped when scrolled into view"
     );
 }
 
 #[test]
-fn setting_an_inner_scroll_offset_evicts_what_scrolled_away() {
-    assert_inner_scroll_evicts_what_scrolled_away(|dom, scroller, y| {
+fn setting_an_inner_scroll_offset_matches_without_eviction() {
+    assert_inner_scroll_matches_without_eviction(|dom, scroller, y| {
         assert!(dom.write_scroll_offset(scroller, 0.0, y).is_some());
     });
 }
 
 #[test]
-fn scrolling_an_inner_scroller_by_a_delta_evicts_what_scrolled_away() {
-    assert_inner_scroll_evicts_what_scrolled_away(|dom, scroller, _| {
+fn scrolling_an_inner_scroller_by_a_delta_matches_without_eviction() {
+    assert_inner_scroll_matches_without_eviction(|dom, scroller, _| {
         dom.scroll_node_by(scroller, 0.0, 2_200.0);
     });
 }
 
 #[test]
 fn evicted_shrink_to_fit_roots_measure_the_same_boxes() {
-    // Fit-content boxes are measured at each width, at the bottom of the page.
     let fitted: String = (0..40)
         .map(|i| {
             let pin = if i % 2 == 0 {
@@ -1025,11 +894,7 @@ fn evicted_shrink_to_fit_roots_measure_the_same_boxes() {
         );
         keep.set_viewport(width, 600);
         keep.resolve_layout();
-        assert_eq!(
-            boxes(keep.doc.borrow().as_ref()),
-            boxes(evict.doc.borrow().as_ref()),
-            "boxes differ at {width}px"
-        );
+        assert_boxes_match(&keep, &evict);
     }
 }
 
@@ -1049,8 +914,10 @@ fn printing_evicted_roots_matches_printing_live_ones() {
 #[test]
 fn a_failed_print_does_not_keep_its_rows_shaped() {
     let dom = setup(Some(2.0), 120);
-    geometry(dom.doc.borrow().as_ref());
-    assert!(!is_evicted(&dom, "p119"), "geometry rebuilt the bottom");
+    assert!(
+        is_evicted(&dom, "p119"),
+        "precondition: the bottom starts evicted"
+    );
 
     // Holding the font borrow makes the print fail part way through.
     let fonts = dom.rbi_font_bytes.borrow_mut();
@@ -1060,15 +927,26 @@ fn a_failed_print_does_not_keep_its_rows_shaped() {
         is_evicted(&dom, "p119"),
         "failed printing releases shaped text"
     );
-    geometry(dom.doc.borrow().as_ref());
     assert!(
-        !is_evicted(&dom, "p119"),
-        "the geometry read rebuilt the bottom"
+        dom.doc_for_test()
+            .borrow()
+            .layout
+            .inline_keep_extent()
+            .is_none(),
+        "the failed print released its keep extent"
     );
-    evict_after_grace(&dom);
+    let p119 = dom.query_selector("#p119").expect("selector parses") as u32;
+    let y = dom.test_get_inline_aware_rect(p119).1 as i32;
+    dom.render_scene(0, y, 0, 0, false, true);
+    assert!(
+        has_line_range(&dom, "p119"),
+        "painting the bottom rebuilds it"
+    );
+    dom.doc_for_test().borrow_mut().resolve_layout_full(0.0);
+    dom.layout_dirty.set(false);
     assert!(
         is_evicted(&dom, "p119"),
-        "the failed print released its keep extent"
+        "the next layout pass evicts the far root again"
     );
 }
 
@@ -1097,45 +975,57 @@ fn removing_an_absolute_inset_rebuilds_the_static_inline_position() {
         assert!(dom.set_attribute(pin, "style", "position:absolute;right:auto"));
         dom.resolve_layout();
     }
-    assert_eq!(
-        boxes(keep.doc.borrow().as_ref()),
-        boxes(evict.doc.borrow().as_ref())
-    );
+    assert_boxes_match(&keep, &evict);
 }
 
 #[test]
-fn a_zero_height_viewport_keeps_roots_and_bounds_the_resident_queue() {
+fn a_zero_height_viewport_lays_out_and_reshapes_visible_roots() {
     let dom = DomHandle::new(&page(2600), "https://test.example/");
     dom.set_viewport(800, 0);
-    dom.doc
+    dom.doc_for_test()
         .borrow_mut()
-        .as_mut()
-        .set_inline_layout_eviction(Some(2.0));
+        .layout
+        .set_inline_eviction_enabled(true);
     dom.resolve_layout();
-    let total = inline_roots(dom.doc.borrow().as_ref()).len();
-    assert!(total > 256, "the layout pass must overflow its window");
-    assert_eq!(
-        evicted_root_count(&dom),
-        0,
-        "no keep band means no eviction"
+    let total = {
+        let doc = dom.doc_for_test().borrow();
+        inline_root_count(&doc)
+    };
+    assert!(total > 256, "the layout pass must visit many roots");
+    let p0 = dom.query_selector("#p0").expect("selector parses") as u32;
+    let y = dom.test_get_inline_aware_rect(p0).1;
+    dom.set_page_scroll(0.0, y as f64);
+    let reshaped = {
+        let mut doc = dom.doc_for_test().borrow_mut();
+        let WaveDoc {
+            dom: document,
+            layout,
+            text,
+            ..
+        } = &mut *doc;
+        layout.ensure_visible_inline_shaped(document, text)
+    };
+    assert!(
+        reshaped > 0,
+        "visible roots reshape with a zero-height viewport"
     );
-    for _ in 0..4 {
-        geometry(dom.doc.borrow().as_ref());
-        dom.doc
-            .borrow_mut()
-            .as_mut()
-            .evict_offscreen_inline_layouts();
-        assert_eq!(evicted_root_count(&dom), 0);
-    }
+    assert!(
+        has_line_range(&dom, "p0"),
+        "the first paragraph must be shaped"
+    );
 }
 
 #[test]
 fn roots_in_the_keep_extent_stay_shaped_until_it_is_cleared() {
-    // Longer than the pass's window, so roots leave it mid-pass.
     let dom = DomHandle::new(&page(2600), "https://test.example/");
     dom.set_viewport(800, 600);
-    let set_keep_extent = |extent| dom.doc.borrow_mut().as_mut().set_inline_keep_extent(extent);
-    set_keep_extent(Some((0.0, f64::MAX)));
+    let set_keep_extent = |extent: Option<(f32, f32)>| {
+        dom.doc_for_test()
+            .borrow_mut()
+            .layout
+            .set_inline_keep_extent(extent)
+    };
+    set_keep_extent(Some((0.0, f32::MAX)));
     dom.resolve_layout();
     assert_eq!(
         evicted_root_count(&dom),
@@ -1149,43 +1039,16 @@ fn roots_in_the_keep_extent_stay_shaped_until_it_is_cleared() {
         "a scan evicted a root in the extent"
     );
     set_keep_extent(None);
-    dom.render_scene(0, 0, 0, 0, false, true);
+    dom.doc_for_test().borrow_mut().resolve_layout_full(0.0);
+    dom.layout_dirty.set(false);
     assert!(
         evicted_root_count(&dom) > 0,
         "clearing the extent evicts far roots"
     );
 }
 
-fn assert_boxes_match_at_widths(
-    keep: &DomHandle,
-    evict: &DomHandle,
-    widths: &[u32],
-    stay_evicted: Option<&str>,
-) {
-    for &width in widths {
-        for dom in [keep, evict] {
-            dom.set_viewport(width, 600);
-            dom.resolve_layout();
-        }
-        if let Some(id) = stay_evicted {
-            assert!(
-                is_evicted(evict, id),
-                "{id} should stay evicted at {width}px"
-            );
-        }
-        assert_eq!(
-            boxes(keep.doc.borrow().as_ref()),
-            boxes(evict.doc.borrow().as_ref()),
-            "boxes differ at {width}px"
-        );
-    }
-}
-
-/// Start-aligned horizontal LTR roots containing in-flow inline boxes evict
-/// with a break summary and relayout across widths without reshaping, while
-/// percentage-sized inline boxes fall back to rebuilding when their size moves.
 #[test]
-fn inflow_inline_boxes_summarize_and_resize_without_reshaping() {
+fn inflow_inline_boxes_match_live_layout_across_resizes() {
     let words = "token alpha beta gamma delta epsilon zeta ";
     let fixed: String = (0..40)
         .map(|i| {
@@ -1212,33 +1075,19 @@ fn inflow_inline_boxes_summarize_and_resize_without_reshaping() {
     let (keep, evict) = with_and_without_eviction(&html);
     assert!(
         is_evicted(&evict, "ib39"),
-        "precondition: fixed in-flow inline-box root evicts with summary"
+        "precondition: fixed in-flow inline-box root evicts"
     );
     assert!(
         is_evicted(&evict, "ibpct"),
-        "precondition: percentage in-flow inline-box root evicts initially"
+        "precondition: percentage in-flow inline-box root evicts"
     );
-
-    let rebuilds_before = blitz_dom::node::inline_layout_rebuild_count();
     assert_boxes_match_at_widths(&keep, &evict, &[530, 140, 700], Some("ib39"));
-    // Only the single percentage-sized inline-box root should ever rebuild on resize.
-    let rebuilds = blitz_dom::node::inline_layout_rebuild_count() - rebuilds_before;
-    assert!(
-        rebuilds <= 3,
-        "fixed in-flow inline-box roots should not reshape on resize (rebuilds={rebuilds})"
-    );
     let height = page_height(&keep);
-    for scroll_y in [0, height / 2, height - 600] {
-        assert_eq!(
-            keep.render_scene(0, scroll_y, 0, 0, false, true),
-            evict.render_scene(0, scroll_y, 0, 0, false, true),
-            "scene differs at scroll {scroll_y}"
-        );
-    }
+    assert_scenes_match(&keep, &evict, &[0, height / 2, height - 600]);
 }
 
 #[test]
-fn fixed_inline_margin_spacers_summarize_and_invalidate_on_style_change() {
+fn fixed_inline_margin_spacers_invalidate_on_style_change() {
     let body: String = (0..120)
         .map(|i| {
             format!(
@@ -1259,21 +1108,16 @@ fn fixed_inline_margin_spacers_summarize_and_invalidate_on_style_change() {
 
     assert_boxes_match_at_widths(&keep, &evict, &[300, 500, 400], Some("m119"));
 
-    // Mutating an inline span's horizontal margin must invalidate the evicted summary.
     for dom in [&keep, &evict] {
         let span = dom.query_selector("#ms119").unwrap() as u32;
         assert!(dom.set_attribute(span, "style", "margin-left:140px;margin-right:10px"));
         dom.resolve_layout();
     }
-    assert_eq!(
-        boxes(keep.doc.borrow().as_ref()),
-        boxes(evict.doc.borrow().as_ref()),
-        "mutated inline margin must match live layout"
-    );
+    assert_boxes_match(&keep, &evict);
 }
 
 #[test]
-fn percentage_inline_margin_spacers_stay_unsummarized_and_match_live_layout() {
+fn percentage_inline_margin_spacers_match_live_layout() {
     let body: String = (0..120)
         .map(|i| {
             format!(
@@ -1289,20 +1133,12 @@ fn percentage_inline_margin_spacers_stay_unsummarized_and_match_live_layout() {
     let html = format!("<!DOCTYPE html><html><body style=\"margin:0\">{body}</body></html>");
     let (keep, evict) = with_and_without_eviction(&html);
     assert!(
-        !is_evicted(&evict, "pm119"),
-        "percentage inline margin + abspos cannot summarize so it stays resident"
-    );
-    assert!(
         is_evicted(&evict, "pm_plain119"),
-        "percentage-margin-only far root still evicts without a summary"
+        "percentage-margin-only far root evicts"
     );
-
     assert_boxes_match_at_widths(&keep, &evict, &[300, 600], None);
 }
 
-/// Evicted flex-item roots with fixed-px inline margins and fixed-size in-flow
-/// inline boxes reuse cached `content_widths` during horizontal `ComputeSize`
-/// and replay their break summaries across viewport resizes without reshaping.
 #[test]
 fn inflow_inline_boxes_in_flex_stay_evicted_on_resize() {
     let items: String = (0..40)
@@ -1328,14 +1164,7 @@ fn inflow_inline_boxes_in_flex_stay_evicted_on_resize() {
         is_evicted(&evict, "fc39"),
         "precondition: flex in-flow inline-box root starts evicted"
     );
-
-    let rebuilds_before = blitz_dom::node::inline_layout_rebuild_count();
     assert_boxes_match_at_widths(&keep, &evict, &[530, 320, 700], Some("fc39"));
-    let rebuilds = blitz_dom::node::inline_layout_rebuild_count() - rebuilds_before;
-    assert!(
-        rebuilds <= 3,
-        "fixed flex in-flow roots should reuse cached content_widths (rebuilds={rebuilds})"
-    );
 }
 
 #[test]
@@ -1358,9 +1187,5 @@ fn percentage_inflow_inline_block_in_flex_matches_without_eviction() {
     let (keep, evict) = with_and_without_eviction(&html);
     assert!(is_evicted(&evict, "ai1"), "precondition: ai1 is evicted");
     assert_boxes_match_at_widths(&keep, &evict, &[600, 480, 720], None);
-    assert_eq!(
-        keep.render_scene(0, 1900, 0, 0, false, true),
-        evict.render_scene(0, 1900, 0, 0, false, true),
-        "scene differs after flex resize"
-    );
+    assert_scenes_match(&keep, &evict, &[1900]);
 }

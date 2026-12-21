@@ -5,12 +5,13 @@
 //! Builds rendered text from DOM nodes using computed visibility and whitespace.
 //! Applies computed text transforms when collecting text runs.
 
-use blitz_dom::CopyStyleGetters as _;
 use ::style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use ::style::properties::generated::longhands::visibility::computed_value::T as Visibility;
 use ::style::values::computed::TextTransform;
 use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
-use blitz_dom::{local_name, ns, BaseDocument, ElementData, LocalName, NodeId};
+use html5ever::{local_name, LocalName};
+use wave_dom::element::ElementData;
+use wave_dom::{Document, NamespaceId, NodeId, NodeKind};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -46,19 +47,19 @@ struct Ctx {
     visible: bool,
 }
 
-pub(crate) fn inner_text(doc: &BaseDocument, node_id: NodeId) -> Option<String> {
-    let node = doc.get_node(node_id)?;
-    if !node.is_element() {
+pub(crate) fn inner_text(doc: &Document, node_id: NodeId) -> Option<String> {
+    doc.links(node_id)?;
+    if !doc.is_element(node_id) {
         return None;
     }
-    let root_id = doc.root_node().id();
+    let root_id = doc.root();
     let mut cur = Some(node_id);
     let mut connected = false;
     while let Some(id) = cur {
-        let n = doc.get_node(id)?;
-        if n.is_element() {
-            if let Some(styles) = n.primary_styles() {
-                let display = styles.clone_display();
+        let links = doc.links(id)?;
+        if doc.is_element(id) {
+            if let Some(styles) = doc.primary_styles(id) {
+                let display = *styles.get_box().get_display();
                 if display.outside() == DisplayOutside::None
                     && display.inside() == DisplayInside::None
                 {
@@ -69,12 +70,12 @@ pub(crate) fn inner_text(doc: &BaseDocument, node_id: NodeId) -> Option<String> 
         if id == root_id {
             connected = true;
         }
-        cur = n.parent_id();
+        cur = links.parent;
     }
     if !connected {
         return None;
     }
-    if let Some(name) = node.element_data().map(|e| e.name.local.clone()) {
+    if let Some(name) = doc.element(node_id).map(|e| e.local_name.clone()) {
         if is_replaced_host(&name) {
             return Some(String::new());
         }
@@ -93,11 +94,8 @@ pub(crate) fn inner_text(doc: &BaseDocument, node_id: NodeId) -> Option<String> 
     Some(resolve(&items))
 }
 
-fn element_ctx(doc: &BaseDocument, id: NodeId, inherited: Ctx) -> Ctx {
-    let Some(node) = doc.get_node(id) else {
-        return inherited;
-    };
-    let Some(styles) = node.primary_styles() else {
+fn element_ctx(doc: &Document, id: NodeId, inherited: Ctx) -> Ctx {
+    let Some(styles) = doc.primary_styles(id) else {
         return inherited;
     };
     let text = styles.get_inherited_text();
@@ -107,7 +105,7 @@ fn element_ctx(doc: &BaseDocument, id: NodeId, inherited: Ctx) -> Ctx {
         WhiteSpaceCollapse::PreserveBreaks => Mode::PreserveBreaks,
         WhiteSpaceCollapse::BreakSpaces | WhiteSpaceCollapse::PreserveSpaces => Mode::Preserve,
     };
-    let tt = styles.clone_text_transform();
+    let tt = text.text_transform;
     let case = if tt.intersects(TextTransform::UPPERCASE) {
         Case::Upper
     } else if tt.intersects(TextTransform::LOWERCASE) {
@@ -142,20 +140,20 @@ fn is_replaced_host(name: &LocalName) -> bool {
         || *name == local_name!("template")
 }
 
-fn collect_children(doc: &BaseDocument, id: NodeId, ctx: Ctx, out: &mut Vec<Item>) {
-    let Some(node) = doc.get_node(id) else {
+fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>) {
+    if doc.links(id).is_none() {
         return;
-    };
-    let own_name = node.element_data().map(|e| e.name.local.clone());
+    }
+    let own_name = doc.element(id).map(|e| e.local_name.clone());
     let drop_text = own_name
         .as_ref()
         .map(|n| *n == local_name!("select"))
         .unwrap_or(false)
-        || node
-            .primary_styles()
+        || doc
+            .primary_styles(id)
             .map(|s| {
                 matches!(
-                    s.clone_display().inside(),
+                    s.get_box().get_display().inside(),
                     DisplayInside::Table
                         | DisplayInside::TableRowGroup
                         | DisplayInside::TableHeaderGroup
@@ -167,48 +165,45 @@ fn collect_children(doc: &BaseDocument, id: NodeId, ctx: Ctx, out: &mut Vec<Item
     // A closed <details> renders only its first <summary>. The UA sheet hides the other element
     // children, but bare text has no box of its own and would inherit the details' visibility.
     let is_html =
-        |e: &ElementData, name: LocalName| e.name.local == name && *e.namespace() == ns!(html);
-    let closed_details_summary = node
-        .element_data()
+        |e: &ElementData, name: LocalName| e.local_name == name && e.ns == NamespaceId::Html;
+    let closed_details_summary = doc
+        .element(id)
         .filter(|e| is_html(e, local_name!("details")))
-        .filter(|e| {
-            !e.attrs()
-                .iter()
-                .any(|a| a.name.local == local_name!("open") && a.namespace().is_empty())
-        })
+        .filter(|_| doc.attr(id, &local_name!("open")).is_none())
         .map(|_| {
-            node.children().iter().find(|&c| {
-                doc.get_node(c)
-                    .and_then(|n| n.element_data())
+            doc.children(id).into_iter().find(|&c| {
+                doc.element(c)
                     .is_some_and(|e| is_html(e, local_name!("summary")))
             })
         });
     let mut saw_cell = false;
     let mut saw_row = false;
-    for cid in node.children().iter() {
+    for cid in doc.children(id) {
         if closed_details_summary.is_some_and(|summary| summary != Some(cid)) {
             continue;
         }
-        let Some(child) = doc.get_node(cid) else {
+        let Some(links) = doc.links(cid) else {
             continue;
         };
-        if let Some(text) = child.text_data() {
+        if links.kind == NodeKind::Text {
             if ctx.visible && !drop_text {
-                out.push(Item::Text {
-                    data: text.content.to_string(),
-                    mode: ctx.mode,
-                    case: ctx.case,
-                });
+                if let Some(text) = doc.text(cid) {
+                    out.push(Item::Text {
+                        data: text.to_string(),
+                        mode: ctx.mode,
+                        case: ctx.case,
+                    });
+                }
             }
             continue;
         }
-        if !child.is_element() {
+        if links.kind != NodeKind::Element {
             continue;
         }
         let child_ctx = element_ctx(doc, cid, ctx);
-        let name = child
-            .element_data()
-            .map(|e| e.name.local.clone())
+        let name = doc
+            .element(cid)
+            .map(|e| e.local_name.clone())
             .unwrap_or_else(|| local_name!("div"));
         if name == local_name!("option") || name == local_name!("optgroup") {
             out.push(Item::Required(1));
@@ -216,8 +211,8 @@ fn collect_children(doc: &BaseDocument, id: NodeId, ctx: Ctx, out: &mut Vec<Item
             out.push(Item::Required(1));
             continue;
         }
-        let styles = child.primary_styles();
-        let display = styles.as_ref().map(|s| s.clone_display());
+        let styles = doc.primary_styles(cid);
+        let display = styles.map(|s| *s.get_box().get_display());
         let (outside, inside) = display
             .map(|d| (d.outside(), d.inside()))
             .unwrap_or((DisplayOutside::Inline, DisplayInside::Flow));

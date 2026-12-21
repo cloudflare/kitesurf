@@ -7,16 +7,26 @@
 
 #![cfg(test)]
 
+use wave_dom::NodeId;
+use wave_layout::box_tree::{BoxKind, BoxTree};
+use wave_layout::fragment::FragmentTree;
+use wave_layout::style_extract::PositionKind;
+use wave_layout::{BoxId, FragmentId};
+
+use crate::test_support::query_selector_id;
 use crate::DomHandle;
 
 const FULL_PAGE: &str = include_str!("../../../tests_data/radar-page.html");
 
-fn oof_containing_blocks(inc: bool, resolves: usize) -> Vec<(u32, u32)> {
+fn oof_containing_blocks(full: bool, resolves: usize) -> Vec<(u32, u32)> {
     let dom = DomHandle::new(FULL_PAGE, "https://radar.cloudflare.com/");
     dom.set_viewport(1436, 900);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(inc);
     for _ in 0..resolves {
-        dom.resolve_layout();
+        if full {
+            dom.doc_for_test().borrow_mut().resolve_layout_full(0.0);
+        } else {
+            dom.resolve_layout();
+        }
     }
     dom.test_oof_containing_blocks()
 }
@@ -33,7 +43,6 @@ const TOGGLE_PAGE: &str = r#"<!doctype html><html><head><style>
 fn unfixing_a_hoisted_box_detaches_it_from_the_root() {
     let dom = DomHandle::new(TOGGLE_PAGE, "https://example.test/");
     dom.set_viewport(1200, 800);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     let root = dom.query_selector("html").unwrap_or(-1) as u32;
     let nav = dom.query_selector("#nav").unwrap_or(-1) as u32;
     let wrap = dom.query_selector("#wrap").unwrap_or(-1) as u32;
@@ -65,8 +74,8 @@ fn unfixing_a_hoisted_box_detaches_it_from_the_root() {
 
 #[test]
 fn hoisted_boxes_stay_attached_when_their_parent_is_skipped() {
-    let base = oof_containing_blocks(false, 3);
-    let inc = oof_containing_blocks(true, 3);
+    let base = oof_containing_blocks(true, 3);
+    let inc = oof_containing_blocks(false, 3);
 
     assert!(!base.is_empty(), "radar should carry hoisted chrome");
     assert_eq!(
@@ -90,7 +99,6 @@ const SCROLL_ANCHOR_PAGE: &str = r#"<!doctype html><html><head><style>
 fn a_skipped_fixed_box_does_not_take_the_scroll_twice() {
     let dom = DomHandle::new(SCROLL_ANCHOR_PAGE, "https://example.test/");
     dom.set_viewport(600, 300);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     let bar = dom.query_selector("#bar").unwrap_or(-1) as u32;
     let outside = dom.query_selector("#outside").unwrap_or(-1) as u32;
 
@@ -130,20 +138,9 @@ fn a_z_indexed_fixed_box_paints_pinned_to_the_viewport() {
     dom.resolve_layout();
     dom.set_page_scroll(0.0, 700.0);
     dom.resolve_layout();
-    let f = crate::blitz_node_id(dom.query_selector("#f").unwrap() as u32);
-    let doc = dom.doc.borrow();
-    let base = doc.as_ref();
-    let root = base.root_element();
-    let position = root
-        .stacking_context()
-        .and_then(|sc| {
-            sc.children
-                .iter()
-                .find(|child| child.node_id == f)
-                .map(|child| child.position(base.tree(), root.id()))
-        })
-        .expect("the z-indexed fixed box is hoisted into the root's stacking context");
-    assert_eq!(position.y, 700.0);
+    let f = dom.query_selector("#f").unwrap() as u32;
+    let (_, y, ..) = dom.test_get_inline_aware_rect(f);
+    assert_eq!(y, 700.0);
 }
 
 const INSET_PAGE: &str = r#"<!doctype html><html><head><style>
@@ -162,7 +159,6 @@ const INSET_PAGE: &str = r#"<!doctype html><html><head><style>
 fn an_abspos_that_loses_an_inset_falls_back_to_its_static_position() {
     let dom = DomHandle::new(INSET_PAGE, "https://example.test/");
     dom.set_viewport(1200, 800);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     let cb = dom.query_selector("#cb").unwrap_or(-1) as u32;
     let sib = dom.query_selector("#sib").unwrap_or(-1) as u32;
     let b = dom.query_selector("#box").unwrap_or(-1) as u32;
@@ -201,7 +197,6 @@ const ZINDEX_PAGE: &str = r#"<!doctype html><html><head><style>
 fn a_hoisted_abspos_that_grows_a_z_index_loses_its_paint_override() {
     let dom = DomHandle::new(ZINDEX_PAGE, "https://example.test/");
     dom.set_viewport(1200, 800);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     let host = dom.query_selector("#host").unwrap_or(-1) as u32;
     let b = dom.query_selector("#box").unwrap_or(-1) as u32;
 
@@ -229,38 +224,88 @@ const PSEUDO_PAGE: &str = r#"<!doctype html><html><head><style>
 </style></head><body><div id="spacer"></div>
 <div id="cb"><p id="para">text</p></div></body></html>"#;
 
+fn find_box(tree: &BoxTree, node: NodeId) -> Option<BoxId> {
+    let root = tree.root()?;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree.get(id).is_some_and(|b| b.node_id == Some(node)) {
+            return Some(id);
+        }
+        stack.extend(tree.children(id));
+    }
+    None
+}
+
+fn find_fragment_for_box(tree: &FragmentTree, box_id: BoxId) -> Option<FragmentId> {
+    let root = tree.root()?;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree
+            .get(id)
+            .is_some_and(|fragment| fragment.box_id == box_id)
+        {
+            return Some(id);
+        }
+        stack.extend(tree.children(id));
+    }
+    None
+}
+
+/// Position of `#para`'s abspos `::before` pseudo box after checking its containing block.
+fn pseudo_rect(dom: &DomHandle) -> (f32, f32) {
+    let para = dom
+        .resolve_node_id(query_selector_id(dom, "#para"))
+        .expect("para node");
+    let cb = dom
+        .resolve_node_id(query_selector_id(dom, "#cb"))
+        .expect("cb node");
+    let doc = dom.doc_for_test().borrow();
+    let boxes = doc.layout.boxes();
+    let para_box = find_box(boxes, para).expect("para box");
+    let pseudo_box = boxes
+        .children(para_box)
+        .find(|&id| {
+            boxes
+                .get(id)
+                .is_some_and(|b| b.node_id.is_none() && b.kind != BoxKind::Text)
+                && boxes
+                    .style(id)
+                    .is_some_and(|style| style.position == PositionKind::Absolute)
+        })
+        .expect("abspos pseudo box");
+    let tree = doc.layout.fragments();
+    let frag_id = find_fragment_for_box(tree, pseudo_box).expect("pseudo fragment");
+    let parent = tree
+        .get(frag_id)
+        .and_then(|fragment| fragment.parent)
+        .and_then(|parent| tree.get(parent))
+        .and_then(|fragment| fragment.node_id)
+        .expect("pseudo fragment parent");
+    assert_eq!(
+        parent, cb,
+        "abspos pseudo was not hoisted to its containing block"
+    );
+    let rect = wave_layout::query::absolute_layout_rect(tree, frag_id).expect("pseudo layout rect");
+    (rect.x, rect.y)
+}
+
 /// An abspos inline-root child must retain its containing-block claim and root offset.
 /// TodoMVC's quote marks exposed the double-counted root offset.
 #[test]
 fn an_inline_rebuild_does_not_steal_a_hoisted_pseudo() {
     let dom = DomHandle::new(PSEUDO_PAGE, "https://example.test/");
     dom.set_viewport(1200, 800);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
-    let cb = dom.query_selector("#cb").unwrap_or(-1) as u32;
     let para = dom.query_selector("#para").unwrap_or(-1) as u32;
     dom.resolve_layout();
-    let pseudo = dom
-        .doc
-        .borrow()
-        .as_ref()
-        .get_node(crate::blitz_node_id(para))
-        .and_then(|n| n.before())
-        .map(crate::wasm_node_id)
-        .expect("::before must be generated");
 
     let expected = (3.0, 30.0);
-    // Also hands the pseudo an external handle, which the rect reads need.
-    assert!(
-        dom.test_oof_containing_blocks().contains(&(pseudo, cb)),
-        "abspos pseudo was not hoisted to its containing block"
-    );
-    let (x, y, ..) = dom.test_get_inline_aware_rect(pseudo);
-    assert_eq!((x, y), expected, "wrong on the resolve that constructs it");
+    let pos = pseudo_rect(&dom);
+    assert_eq!(pos, expected, "wrong on the resolve that constructs it");
 
     dom.set_attribute(para, "style", "font-weight:bold");
     dom.resolve_layout();
-    let (x, y, ..) = dom.test_get_inline_aware_rect(pseudo);
-    assert_eq!((x, y), expected, "wrong after an inline reconstruction");
+    let pos = pseudo_rect(&dom);
+    assert_eq!(pos, expected, "wrong after an inline reconstruction");
 }
 
 /// Structural churn elsewhere makes the root re-collect while #wrap, the
@@ -269,7 +314,6 @@ fn an_inline_rebuild_does_not_steal_a_hoisted_pseudo() {
 fn clean_owner_still_reoffers_its_hoist_when_the_target_recollects() {
     let dom = DomHandle::new(TOGGLE_PAGE, "https://example.test/");
     dom.set_viewport(1200, 800);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     let root = dom.query_selector("html").unwrap_or(-1) as u32;
     let nav = dom.query_selector("#nav").unwrap_or(-1) as u32;
     let body = dom.query_selector("body").unwrap_or(-1) as u32;

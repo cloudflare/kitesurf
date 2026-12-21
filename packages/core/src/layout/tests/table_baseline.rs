@@ -9,9 +9,11 @@
 
 #![cfg(test)]
 
-use blitz_dom::CopyStyleGetters as _;
-use blitz_dom::node::SpecialElementData;
-use blitz_dom::NodeId;
+use wave_dom::NodeId;
+use wave_layout::box_tree::{BoxKind, BoxTree};
+use wave_layout::fragment::FragmentTree;
+use wave_layout::style_extract::DisplayMode;
+use wave_layout::{BoxId, FragmentId};
 
 use crate::{DomHandle, test_support::query_selector_id};
 
@@ -35,6 +37,82 @@ fn close(got: f32, want: f32) -> bool {
     (got - want).abs() < 0.5
 }
 
+fn computed(dom: &DomHandle, selector: &str, property: &str) -> String {
+    dom.computed_style_value(query_selector_id(dom, selector), property)
+        .unwrap_or_else(|| panic!("{property} has no computed value for {selector}"))
+}
+
+fn find_box(tree: &BoxTree, node: NodeId) -> Option<BoxId> {
+    let root = tree.root()?;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree.get(id).is_some_and(|b| b.node_id == Some(node)) {
+            return Some(id);
+        }
+        stack.extend(tree.children(id));
+    }
+    None
+}
+
+fn find_fragment_for_box(tree: &FragmentTree, box_id: BoxId) -> Option<FragmentId> {
+    let root = tree.root()?;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree
+            .get(id)
+            .is_some_and(|fragment| fragment.box_id == box_id)
+        {
+            return Some(id);
+        }
+        stack.extend(tree.children(id));
+    }
+    None
+}
+
+fn collect_kind(tree: &BoxTree, root: BoxId, kind: BoxKind, out: &mut Vec<BoxId>) {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree.get(id).is_some_and(|b| b.kind == kind) {
+            out.push(id);
+        }
+        let mut children: Vec<BoxId> = tree.children(id).collect();
+        children.reverse();
+        stack.extend(children);
+    }
+}
+
+fn boxes_of_kind(dom: &DomHandle, selector: &str, kind: BoxKind) -> Vec<BoxId> {
+    let node = node_id(dom, selector);
+    let doc = dom.doc_for_test().borrow();
+    let tree = doc.layout.boxes();
+    let root = find_box(tree, node).expect("selector box");
+    let mut out = Vec::new();
+    collect_kind(tree, root, kind, &mut out);
+    out
+}
+
+fn box_abs_rect(dom: &DomHandle, box_id: BoxId) -> (f32, f32, f32, f32) {
+    let doc = dom.doc_for_test().borrow();
+    let tree = doc.layout.fragments();
+    let frag_id = find_fragment_for_box(tree, box_id).expect("box fragment");
+    let layout = wave_layout::query::absolute_layout_rect(tree, frag_id).expect("box layout rect");
+    (layout.x, layout.y, layout.width, layout.height)
+}
+
+fn fragment_border(dom: &DomHandle, selector: &str) -> (f32, f32, f32, f32) {
+    let node = node_id(dom, selector);
+    let doc = dom.doc_for_test().borrow();
+    let tree = doc.layout.fragments();
+    let frag_id = tree
+        .fragments_for_node(node)
+        .first()
+        .copied()
+        .expect("fragment");
+    let fragment = tree.get(frag_id).expect("fragment");
+    let border = fragment.border(tree);
+    (border.top, border.right, border.bottom, border.left)
+}
+
 const RESET: &str = "body { margin: 0 } table { border-spacing: 0 } td { padding: 0 }";
 
 // CSS 2.1 §17.6.2.1: on equal width, style and owner, the box further left and further
@@ -51,32 +129,27 @@ fn collapsed_border_ties_go_to_the_left_and_top_cell() {
          </table></body>"
     ));
 
-    let doc = dom.doc.borrow();
-    let table = doc.get_node(node_id(&dom, "#t")).unwrap();
-    let SpecialElementData::TableRoot(context) = table.element_data().unwrap().special_data()
-    else {
-        panic!("table root context");
-    };
-
-    let left = doc.get_node(node_id(&dom, "#tl")).unwrap();
-    let left_style = left.primary_styles().unwrap();
-    let green = left_style
-        .clone_border()
-        .border_right_color
-        .resolve_to_absolute(&left_style.clone_color());
-    let green_bottom = left_style
-        .clone_border()
-        .border_bottom_color
-        .resolve_to_absolute(&left_style.clone_color());
-
+    let left = fragment_border(&dom, "#tl");
+    let right = fragment_border(&dom, "#tr");
+    let bottom = fragment_border(&dom, "#bl");
     assert_eq!(
-        context.collapsed_borders.vertical(0, 1).color,
-        green,
+        left.1 + right.3,
+        10.0,
+        "the shared vertical line keeps the 10px collapsed width"
+    );
+    assert_eq!(
+        left.2 + bottom.0,
+        10.0,
+        "the shared horizontal line keeps the 10px collapsed width"
+    );
+    assert_eq!(
+        computed(&dom, "#tl", "border-right-color"),
+        "rgb(0, 128, 0)",
         "the left cell's right border wins the shared vertical line"
     );
     assert_eq!(
-        context.collapsed_borders.horizontal(1, 0).color,
-        green_bottom,
+        computed(&dom, "#tl", "border-bottom-color"),
+        "rgb(0, 128, 0)",
         "the top cell's bottom border wins the shared horizontal line"
     );
 }
@@ -93,22 +166,18 @@ fn a_wider_collapsed_border_beats_position() {
          </tr></table></body>"
     ));
 
-    let doc = dom.doc.borrow();
-    let table = doc.get_node(node_id(&dom, "#t")).unwrap();
-    let SpecialElementData::TableRoot(context) = table.element_data().unwrap().special_data()
-    else {
-        panic!("table root context");
-    };
-    let right = doc.get_node(node_id(&dom, "#right")).unwrap();
-    let right_style = right.primary_styles().unwrap();
-    let red = right_style
-        .clone_border()
-        .border_left_color
-        .resolve_to_absolute(&right_style.clone_color());
-
-    let border = context.collapsed_borders.vertical(0, 1);
-    assert_eq!(border.width, 20.0, "the wider border wins");
-    assert_eq!(border.color, red, "the wider border's color wins");
+    let left = fragment_border(&dom, "#left");
+    let right = fragment_border(&dom, "#right");
+    assert_eq!(
+        left.1 + right.3,
+        20.0,
+        "the wider border wins the shared vertical line"
+    );
+    assert_eq!(
+        computed(&dom, "#right", "border-left-color"),
+        "rgb(255, 0, 0)",
+        "the wider border's color wins"
+    );
 }
 
 // CSS 2.1 §17.6.2: a table has no padding in the collapsed borders model.
@@ -272,8 +341,7 @@ fn stray_cells_and_anonymous_content_share_one_row() {
     assert!(a.0 + a.2 <= b.0 + 0.5, "B follows A: {a:?} {b:?}");
     assert!(b.0 + b.2 <= c.0 + 0.5, "C follows B: {b:?} {c:?}");
     assert_eq!(
-        dom.test_layout_children(query_selector_id(&dom, "#t"))
-            .len(),
+        boxes_of_kind(&dom, "#t", BoxKind::TableCell).len(),
         3,
         "three cells, not one row per child"
     );
@@ -302,8 +370,7 @@ fn consecutive_inline_siblings_share_one_anonymous_cell() {
         "C3 follows C2: {cell:?} {nested:?}"
     );
     assert_eq!(
-        dom.test_layout_children(query_selector_id(&dom, "#t"))
-            .len(),
+        boxes_of_kind(&dom, "#t", BoxKind::TableCell).len(),
         3,
         "the two leading spans make one cell, not two"
     );
@@ -337,14 +404,12 @@ fn text_between_cells_becomes_an_anonymous_cell() {
         "C follows text: {text:?} {c2:?}"
     );
 
-    let doc = dom.doc.borrow();
-    let table = doc.get_node(node_id(&dom, "#t")).unwrap();
-    let SpecialElementData::TableRoot(context) = table.element_data().unwrap().special_data()
-    else {
-        panic!("table root context");
-    };
-    assert_eq!(context.rows.len(), 3, "row A, the implicit row, row D");
-    assert_eq!(context.cells.len(), 5);
+    assert_eq!(
+        boxes_of_kind(&dom, "#t", BoxKind::TableRow).len(),
+        3,
+        "row A, the implicit row, row D"
+    );
+    assert_eq!(boxes_of_kind(&dom, "#t", BoxKind::TableCell).len(), 5);
 }
 
 // CSS 2.1 §17.2.1 / css-display-3: a replaced element cannot be a table cell, so it and
@@ -373,28 +438,30 @@ fn a_replaced_table_cell_is_wrapped_in_an_anonymous_cell() {
         "the canvas sits vertically inside the real cell's row: {replaced:?} {real:?}"
     );
 
-    let doc = dom.doc.borrow();
-    let canvas = doc.get_node(node_id(&dom, "#replaced")).unwrap();
-    let parent = doc
-        .get_node(
-            canvas
-                .layout_parent_id()
-                .expect("canvas has a layout parent"),
-        )
-        .unwrap();
+    let replaced_node = node_id(&dom, "#replaced");
+    let parent = {
+        let doc = dom.doc_for_test().borrow();
+        let boxes = doc.layout.boxes();
+        let canvas = find_box(boxes, replaced_node).expect("canvas box");
+        let parent = boxes
+            .get(canvas)
+            .and_then(|b| b.parent)
+            .expect("canvas has a layout parent");
+        assert!(
+            boxes.get(parent).is_some_and(|b| b.node_id.is_none()),
+            "the canvas is wrapped in an anonymous cell"
+        );
+        assert_eq!(
+            boxes.style(parent).expect("wrapper style").display,
+            DisplayMode::TableCell,
+            "the wrapper is a cell box"
+        );
+        parent
+    };
+    let (_, parent_y, _, _) = box_abs_rect(&dom, parent);
     assert!(
-        parent.is_anonymous(),
-        "the canvas is wrapped in an anonymous cell"
-    );
-    assert!(
-        close(parent.final_layout().location.y, real.1),
-        "the anonymous cell starts at the same row top as the real cell: {:?} {real:?}",
-        parent.final_layout().location.y
-    );
-    assert_eq!(
-        parent.primary_styles().unwrap().clone_display().inside(),
-        ::style::values::specified::box_::DisplayInside::TableCell,
-        "the wrapper is a cell box"
+        close(parent_y, real.1),
+        "the anonymous cell starts at the same row top as the real cell: {parent_y} {real:?}"
     );
 }
 
@@ -405,17 +472,20 @@ fn a_replaced_element_inside_a_normal_cell_keeps_the_cell() {
         "<!DOCTYPE html><body style='margin:0'>\
          <table id=t><tr><td id=cell><canvas width=10 height=10></canvas></td></tr></table></body>",
     );
-    let children = dom.test_layout_children(query_selector_id(&dom, "#t"));
-    assert_eq!(children.len(), 1, "one cell");
+    let cells = boxes_of_kind(&dom, "#t", BoxKind::TableCell);
+    assert_eq!(cells.len(), 1, "one cell");
+    let cell_node = node_id(&dom, "#cell");
+    let doc = dom.doc_for_test().borrow();
+    let boxes = doc.layout.boxes();
     assert_eq!(
-        children[0],
-        query_selector_id(&dom, "#cell"),
+        boxes.get(cells[0]).and_then(|b| b.node_id),
+        Some(cell_node),
         "the cell itself"
     );
-
-    let doc = dom.doc.borrow();
-    let cell = doc.get_node(node_id(&dom, "#cell")).unwrap();
-    assert!(!cell.is_anonymous(), "a real `<td>` is not anonymous");
+    assert!(
+        boxes.get(cells[0]).is_some_and(|b| b.node_id.is_some()),
+        "a real `<td>` is not anonymous"
+    );
 }
 
 // Negative control: collapsible whitespace between cells generates no anonymous cell.
@@ -429,8 +499,7 @@ fn whitespace_between_cells_creates_no_cell() {
     let a = rect(&dom, "#a");
     let b = rect(&dom, "#b");
     assert_eq!(
-        dom.test_layout_children(query_selector_id(&dom, "#t"))
-            .len(),
+        boxes_of_kind(&dom, "#t", BoxKind::TableCell).len(),
         2,
         "whitespace makes no third cell"
     );
@@ -497,8 +566,8 @@ fn a_collapsed_caption_spans_the_tables_outer_border_box() {
     );
 }
 
-// blitz-paint's collapsed borders fallback reads the first content cell's border, so a
-// caption ahead of the row must not supply it: the cell's green border wins instead.
+// A caption ahead of the row must not supply the content border: the cell's own green
+// border wins instead.
 #[test]
 fn a_caption_does_not_supply_the_collapsed_border_style() {
     let dom = laid_out(
@@ -506,34 +575,20 @@ fn a_caption_does_not_supply_the_collapsed_border_style() {
          <tr><td id=c style='border: 2px solid green'>x</td></tr></table></body>",
     );
 
-    let doc = dom.doc.borrow();
-    let table = doc.get_node(node_id(&dom, "#t")).unwrap();
-    let SpecialElementData::TableRoot(context) = table.element_data().unwrap().special_data()
-    else {
-        panic!("table root context");
-    };
-    let border = context
-        .border_style
-        .as_ref()
-        .expect("the first content cell supplies the fallback border");
-
-    let cell = doc.get_node(node_id(&dom, "#c")).unwrap();
-    let cell_style = cell.primary_styles().unwrap();
-    let green = cell_style
-        .clone_border()
-        .border_top_color
-        .resolve_to_absolute(&cell_style.clone_color());
     assert_eq!(
-        border
-            .border_top_color
-            .resolve_to_absolute(&cell_style.clone_color()),
-        green,
-        "the fallback border is the content cell's green, not the caption's"
+        computed(&dom, "#c", "border-top-color"),
+        "rgb(0, 128, 0)",
+        "the content cell supplies the border, not the caption"
     );
     assert_eq!(
-        border.border_top_width.0.to_f32_px(),
+        fragment_border(&dom, "#c").0,
         2.0,
-        "the fallback border keeps the cell's 2px width"
+        "the content cell keeps its 2px border width"
+    );
+    assert_eq!(
+        computed(&dom, "caption", "border-top-width"),
+        "0px",
+        "the caption supplies no border"
     );
 }
 
@@ -600,35 +655,34 @@ fn replaced_table_cell_with_preserved_whitespace_does_not_recurse() {
         "the real cell sits to the right of the anonymous cell: {b:?} {real:?}"
     );
 
-    let cells = dom.test_layout_children(query_selector_id(&dom, "#t"));
+    let cells = boxes_of_kind(&dom, "#t", BoxKind::TableCell);
     assert_eq!(cells.len(), 2, "one anonymous cell and one real cell");
-    let first_cell = cells[0];
-
-    let doc = dom.doc.borrow();
-    let a_cell = doc
-        .get_node(node_id(&dom, "#a"))
-        .unwrap()
-        .layout_parent_id()
+    let a_node = node_id(&dom, "#a");
+    let b_node = node_id(&dom, "#b");
+    let doc = dom.doc_for_test().borrow();
+    let boxes = doc.layout.boxes();
+    let a_box = find_box(boxes, a_node).expect("image a box");
+    let b_box = find_box(boxes, b_node).expect("image b box");
+    let a_cell = boxes
+        .get(a_box)
+        .and_then(|b| b.parent)
         .expect("image a has a layout parent");
-    let b_cell = doc
-        .get_node(node_id(&dom, "#b"))
-        .unwrap()
-        .layout_parent_id()
+    let b_cell = boxes
+        .get(b_box)
+        .and_then(|b| b.parent)
         .expect("image b has a layout parent");
     assert_eq!(a_cell, b_cell, "both images share one anonymous cell");
     assert_eq!(
-        dom.external_node_id(a_cell),
-        first_cell,
+        cells[0], a_cell,
         "the shared cell is the table's first cell"
     );
-    let wrapper = doc.get_node(a_cell).unwrap();
     assert!(
-        wrapper.is_anonymous(),
+        boxes.get(a_cell).is_some_and(|b| b.node_id.is_none()),
         "the preserved run is wrapped in an anonymous cell"
     );
     assert_eq!(
-        wrapper.primary_styles().unwrap().clone_display().inside(),
-        ::style::values::specified::box_::DisplayInside::TableCell,
+        boxes.style(a_cell).expect("wrapper style").display,
+        DisplayMode::TableCell,
         "the wrapper is a cell box"
     );
 }
@@ -639,64 +693,45 @@ fn replaced_table_cell_with_preserved_whitespace_does_not_recurse() {
 // larger font size or longer text never widened the column.
 #[test]
 fn a_cell_reshapes_after_a_font_size_change() {
-    let widths = |incremental: bool| {
-        let dom = laid_out(&format!(
-            "<!doctype html><style>{RESET}</style><body>\
-             <table><tr><td id=c style='font-size:16px'>123</td></tr></table></body>"
-        ));
-        dom.doc
-            .borrow_mut()
-            .as_mut()
-            .set_incremental_layout(incremental);
-        let before = rect(&dom, "#c").2;
-        dom.set_attribute(query_selector_id(&dom, "#c"), "style", "font-size:40px");
-        dom.resolve_layout();
-        (before, rect(&dom, "#c").2)
-    };
-    for incremental in [false, true] {
-        let (before, after) = widths(incremental);
-        assert!(
-            after > before + 10.0,
-            "the cell's text must reshape at the larger font size \
-             (incremental={incremental}): {before} -> {after}"
-        );
-    }
+    let dom = laid_out(&format!(
+        "<!doctype html><style>{RESET}</style><body>\
+         <table><tr><td id=c style='font-size:16px'>123</td></tr></table></body>"
+    ));
+    let before = rect(&dom, "#c").2;
+    dom.set_attribute(query_selector_id(&dom, "#c"), "style", "font-size:40px");
+    dom.resolve_layout();
+    let after = rect(&dom, "#c").2;
+    assert!(
+        after > before + 10.0,
+        "the cell's text must reshape at the larger font size: {before} -> {after}"
+    );
 }
 
 // Same gate, reached through the text child instead of the cell's own style.
 #[test]
 fn a_cell_reshapes_after_its_text_grows() {
-    let widths = |incremental: bool| {
-        let dom = laid_out(&format!(
-            "<!doctype html><style>{RESET}</style><body>\
-             <table><tr><td id=c>1</td></tr></table></body>"
-        ));
-        dom.doc
-            .borrow_mut()
-            .as_mut()
-            .set_incremental_layout(incremental);
-        let before = rect(&dom, "#c").2;
-        let cell = node_id(&dom, "#c");
-        let text = {
-            let doc = dom.doc.borrow();
-            let children = doc.get_node(cell).expect("cell exists").children().to_vec();
-            *children.first().expect("the cell has a text child")
-        };
-        assert!(
-            dom.set_node_text(dom.external_node_id(text), "123456"),
-            "the text child is replaced"
-        );
-        dom.resolve_layout();
-        (before, rect(&dom, "#c").2)
+    let dom = laid_out(&format!(
+        "<!doctype html><style>{RESET}</style><body>\
+         <table><tr><td id=c>1</td></tr></table></body>"
+    ));
+    let before = rect(&dom, "#c").2;
+    let cell = node_id(&dom, "#c");
+    let text = {
+        let doc = dom.doc_for_test().borrow();
+        let children = doc.children(cell);
+        let text = *children.first().expect("the cell has a text child");
+        dom.external_node_id(text)
     };
-    for incremental in [false, true] {
-        let (before, after) = widths(incremental);
-        assert!(
-            after > before + 10.0,
-            "the cell must re-measure its longer text \
-             (incremental={incremental}): {before} -> {after}"
-        );
-    }
+    assert!(
+        dom.set_node_text(text, "123456"),
+        "the text child is replaced"
+    );
+    dom.resolve_layout();
+    let after = rect(&dom, "#c").2;
+    assert!(
+        after > before + 10.0,
+        "the cell must re-measure its longer text: {before} -> {after}"
+    );
 }
 
 #[test]
@@ -743,14 +778,17 @@ table {{ margin: 30px; border-collapse: collapse; }}
         assert!(dom.set_attribute(node, "style", "border-width: 20px;"));
         dom.prepare_for_paint(w, h);
         dom.resolve_layout();
-        let actual_png = crate::paint::screenshot::paint_document_to_image(
-            dom.doc.borrow_mut().as_mut(),
-            w,
-            h,
-            crate::paint::screenshot::ImageFormat::Png,
-            80,
-        )
-        .expect("png");
+        let actual_png = {
+            let mut guard = dom.doc_for_test().borrow_mut();
+            crate::paint::screenshot::paint_document_to_image(
+                &mut guard,
+                w,
+                h,
+                crate::paint::screenshot::ImageFormat::Png,
+                80,
+            )
+            .expect("png")
+        };
         let actual = decode(&actual_png);
         let diffs: usize = actual
             .chunks_exact(4)

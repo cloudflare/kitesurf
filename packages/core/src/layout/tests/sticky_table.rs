@@ -19,13 +19,8 @@ fn laid_out(html: &str) -> DomHandle {
 
 fn pin(dom: &DomHandle, selector: &str) -> (f32, f32) {
     let id = query_selector_id(dom, selector);
-    let doc = dom.doc.borrow();
-    let pin = doc
-        .as_ref()
-        .get_node(crate::blitz_node_id(id))
-        .expect("node exists")
-        .pin_offset();
-    (pin.x, pin.y)
+    let shift = dom.sticky_shift(id);
+    (shift[0], shift[1])
 }
 
 const STICKY_TD: &str = r#"<!DOCTYPE html><style>
@@ -78,11 +73,6 @@ fn a_sticky_row_shifts_its_cells_inside_the_row_group() {
     );
     dom.resolve_layout();
     let cell = query_selector_id(&dom, "#s td");
-    let doc = dom.doc.borrow();
-    let pin = doc
-        .as_ref()
-        .get_node(crate::blitz_node_id(cell))
-        .expect("cell exists")
-        .pin_offset();
-    assert_eq!(pin.y, 150.0);
+    let shift = dom.sticky_shift(cell);
+    assert_eq!(shift[1], 150.0);
 }

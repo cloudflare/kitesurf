@@ -259,25 +259,25 @@ fn html_fast_attr_paths_many_attrs_bare_amps_and_large_entities() {
         let html = format!("<!DOCTYPE html><div id=\"d\"{attrs}></div>");
         let dom = DomHandle::new(&html, "https://test.example/");
         let handle = query_selector_id(&dom, "#d");
-        let d = dom.node_handles.borrow().resolve(handle).expect("node id");
-        let doc = dom.doc.borrow();
-        let node = doc.as_ref().get_node(d).expect("node");
-        assert_eq!(node.attr(blitz_dom::local_name!("id")), Some("d"));
-        let el = node.element_data().expect("element");
+        let d = dom.resolve_node_id(handle).expect("node id");
+        let doc = dom.doc_for_test().borrow();
+        assert_eq!(doc.attr(d, &html5ever::local_name!("id")), Some("d"));
+        let el = doc.element(d).expect("element");
+        let attrs = el.attrs(doc.attr_pool());
         assert_eq!(
-            el.attrs
+            attrs
                 .iter()
-                .find(|a| &*a.name.local == "data-k0")
-                .map(|a| a.value.as_str()),
+                .find(|a| &*a.local == "data-k0")
+                .map(|a| doc.strings().get(a.value)),
             Some("v0")
         );
         let last_name = format!("data-k{}", count - 1);
         let last_val = format!("v{}", count - 1);
         assert_eq!(
-            el.attrs
+            attrs
                 .iter()
-                .find(|a| &*a.name.local == last_name.as_str())
-                .map(|a| a.value.as_str()),
+                .find(|a| &*a.local == last_name.as_str())
+                .map(|a| doc.strings().get(a.value)),
             Some(last_val.as_str()),
             "count={count}"
         );
@@ -292,13 +292,10 @@ fn html_fast_attr_paths_many_attrs_bare_amps_and_large_entities() {
     );
     let dom = DomHandle::new(url_html, "https://test.example/");
     let u_handle = query_selector_id(&dom, "#u");
-    let u = dom.node_handles.borrow().resolve(u_handle).expect("a id");
-    let doc = dom.doc.borrow();
+    let u = dom.resolve_node_id(u_handle).expect("a id");
+    let doc = dom.doc_for_test().borrow();
     let href = doc
-        .as_ref()
-        .get_node(u)
-        .expect("a")
-        .attr(blitz_dom::local_name!("href"))
+        .attr(u, &html5ever::local_name!("href"))
         .expect("href")
         .to_string();
     drop(doc);
@@ -316,20 +313,16 @@ fn html_fast_attr_paths_many_attrs_bare_amps_and_large_entities() {
     big.push_str("line1\r\nline2\0end\"></div>");
     let dom = DomHandle::new(&big, "https://test.example/");
     let b_handle = query_selector_id(&dom, "#big");
-    let b = dom.node_handles.borrow().resolve(b_handle).expect("big id");
-    let doc = dom.doc.borrow();
-    let val = doc
-        .as_ref()
-        .get_node(b)
-        .expect("big")
-        .element_data()
-        .expect("el")
-        .attrs
+    let b = dom.resolve_node_id(b_handle).expect("big id");
+    let doc = dom.doc_for_test().borrow();
+    let el = doc.element(b).expect("big");
+    let val = el
+        .attrs(doc.attr_pool())
         .iter()
-        .find(|a| &*a.name.local == "data-p")
+        .find(|a| &*a.local == "data-p")
+        .map(|a| doc.strings().get(a.value))
         .expect("data-p")
-        .value
-        .clone();
+        .to_string();
     drop(doc);
     assert!(val.starts_with(r#"{"k":"https://x/?a=1&W=2&b=3"},"#));
     assert!(val.ends_with("line1\nline2\u{FFFD}end"));
@@ -359,20 +352,16 @@ fn html_crlf_and_svg_cdata_fast_paths() {
     assert_eq!(dom.text_content(t), "hi\nthere\nend");
     assert_eq!(dom.text_content(sc), "var a = 1;\nvar b = 2;\nvar c = 3;");
     assert_eq!(dom.text_content(svgsc), "a]b]]c\nd\ne\u{FFFD}f");
-    let t_id = dom.node_handles.borrow().resolve(t).expect("p id");
-    let doc = dom.doc.borrow();
-    let dm = doc
-        .as_ref()
-        .get_node(t_id)
-        .expect("p")
-        .element_data()
-        .expect("el")
-        .attrs
+    let t_id = dom.resolve_node_id(t).expect("p id");
+    let doc = dom.doc_for_test().borrow();
+    let el = doc.element(t_id).expect("p");
+    let dm = el
+        .attrs(doc.attr_pool())
         .iter()
-        .find(|a| &*a.name.local == "data-m")
+        .find(|a| &*a.local == "data-m")
+        .map(|a| doc.strings().get(a.value))
         .expect("data-m")
-        .value
-        .clone();
+        .to_string();
     drop(doc);
     assert_eq!(dm, "x\ny\nz");
 }

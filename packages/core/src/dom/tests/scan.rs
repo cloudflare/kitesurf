@@ -4,26 +4,31 @@
 
 #![cfg(test)]
 
-use blitz_dom::node::NodeData;
-use blitz_dom::{BaseDocument, DocumentConfig, NodeId};
-use blitz_html::HtmlDocument;
+use crate::wave_doc::WaveDoc;
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{BufferQueue, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
+use wave_dom::{Document, NodeId};
 
 // The scan feeds the page document, which parses with scripting on; compare against that parse.
 // With scripting off, <noscript> content would come up as live elements the scan never reports.
-fn parse_full(html: &str) -> HtmlDocument {
-    crate::parse_html_document(
-        html,
-        DocumentConfig {
-            base_url: Some("https://example.com/".to_string()),
-            ..Default::default()
+fn parse_full(html: &str) -> WaveDoc {
+    crate::style::cssom::init_style_prefs();
+    let base = url::Url::parse("https://example.com/").expect("base url parses");
+    let dom = Document::parse_html_parts_deferred(
+        &[html],
+        base,
+        wave_dom::Viewport {
+            width: 1280.0,
+            height: 720.0,
+            hidpi_scale: 1.0,
         },
         true,
-    )
+    );
+    let fonts = wave_text::fonts::FontRegistry::new();
+    WaveDoc::from_document(dom, fonts)
 }
 
 fn scan_value(html: &str) -> Value {
@@ -89,42 +94,41 @@ fn xhtml_scan_is_the_same_whatever_the_input_chunking() {
     }
 }
 
-fn element_local(doc: &BaseDocument, id: NodeId) -> Option<&str> {
-    match &doc.get_node(id)?.data {
-        NodeData::Element(d) => Some(&*d.name.local),
-        _ => None,
-    }
+fn element_local(doc: &Document, id: NodeId) -> Option<&str> {
+    doc.element(id).map(|element| &*element.local_name)
 }
 
-fn element_is_html_ns(doc: &BaseDocument, id: NodeId) -> bool {
-    match &doc.get_node(id).map(|n| &n.data) {
-        Some(NodeData::Element(d)) => &**d.namespace() == "http://www.w3.org/1999/xhtml",
-        _ => false,
-    }
+fn element_is_html_ns(doc: &Document, id: NodeId) -> bool {
+    doc.element(id).is_some_and(|element| element.ns.is_html())
 }
 
-fn has_ancestor_in(doc: &BaseDocument, id: NodeId, names: &[&str]) -> bool {
-    let mut cur = doc.get_node(id).and_then(|n| n.parent_id());
+fn has_ancestor_in(doc: &Document, id: NodeId, names: &[&str]) -> bool {
+    let mut cur = doc.links(id).and_then(|links| links.parent);
     while let Some(pid) = cur {
         if let Some(local) = element_local(doc, pid) {
             if names.contains(&local) {
                 return true;
             }
         }
-        cur = doc.get_node(pid).and_then(|n| n.parent_id());
+        cur = doc.links(pid).and_then(|links| links.parent);
     }
     false
 }
 
-fn attrs_of(doc: &BaseDocument, id: NodeId) -> Vec<(String, String)> {
-    match &doc.get_node(id).map(|n| &n.data) {
-        Some(NodeData::Element(d)) => d
-            .attrs
-            .iter()
-            .map(|a| (str::to_ascii_lowercase(&a.name.local), a.value.to_string()))
-            .collect(),
-        _ => Vec::new(),
-    }
+fn attrs_of(doc: &Document, id: NodeId) -> Vec<(String, String)> {
+    let Some(element) = doc.element(id) else {
+        return Vec::new();
+    };
+    element
+        .attrs(doc.attr_pool())
+        .iter()
+        .map(|a| {
+            (
+                a.local.to_string().to_ascii_lowercase(),
+                doc.strings().get(a.value).to_string(),
+            )
+        })
+        .collect()
 }
 
 fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -136,12 +140,9 @@ fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 
 fn ground_truth(html: &str) -> Value {
     let document = parse_full(html);
-    let doc: &BaseDocument = &document;
-    let sel = |s: &str| -> Vec<NodeId> {
-        doc.query_selector_all(s)
-            .map(|ids| ids.into_iter().collect())
-            .unwrap_or_default()
-    };
+    let doc: &Document = &document;
+    let sel =
+        |s: &str| -> Vec<NodeId> { doc.query_selector_all(doc.root(), s).unwrap_or_default() };
     let script_ids = sel("script");
     let iframe_ids = sel("iframe");
     let link_ids = sel("link");
@@ -164,10 +165,7 @@ fn ground_truth(html: &str) -> Value {
             .trim()
             .to_ascii_lowercase();
         if raw_type == "importmap" {
-            let body = doc
-                .get_node(id)
-                .map(|n| n.text_content())
-                .unwrap_or_default();
+            let body = doc.text_content(id);
             if attr(&attrs, "src").is_none() && !body.trim().is_empty() {
                 import_maps.push(json!({
                     "body": body,
@@ -193,9 +191,7 @@ fn ground_truth(html: &str) -> Value {
         }
         let src = attr(&attrs, "src").map(str::trim).unwrap_or("");
         let body = if src.is_empty() {
-            doc.get_node(id)
-                .map(|n| n.text_content())
-                .unwrap_or_default()
+            doc.text_content(id)
         } else {
             String::new()
         };
@@ -263,11 +259,7 @@ fn ground_truth(html: &str) -> Value {
         .iter()
         .copied()
         .find(|&id| element_is_html_ns(doc, id) && !has_ancestor_in(doc, id, &hidden))
-        .map(|id| {
-            doc.get_node(id)
-                .map(|n| n.text_content())
-                .unwrap_or_default()
-        })
+        .map(|id| doc.text_content(id))
         .unwrap_or_default();
 
     let base_href = base_ids
@@ -460,7 +452,13 @@ fn nested_template_scripts_are_skipped() {
     );
     check(html);
     let document = parse_full(html);
-    assert_eq!(document.query_selector_all("script").unwrap().len(), 3);
+    assert_eq!(
+        document
+            .query_selector_all(document.root(), "script")
+            .unwrap()
+            .len(),
+        3
+    );
     let v = scan_value(html);
     assert_eq!(v["scripts"].as_array().unwrap().len(), 1);
     assert_eq!(v["scripts"][0]["body"], "live()");
@@ -477,8 +475,20 @@ fn noscript_content_is_inert() {
     );
     check(html);
     let document = parse_full(html);
-    assert_eq!(document.query_selector_all("script").unwrap().len(), 1);
-    assert_eq!(document.query_selector_all("iframe").unwrap().len(), 0);
+    assert_eq!(
+        document
+            .query_selector_all(document.root(), "script")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        document
+            .query_selector_all(document.root(), "iframe")
+            .unwrap()
+            .len(),
+        0
+    );
     let v = scan_value(html);
     assert_eq!(v["scripts"].as_array().unwrap().len(), 1);
     assert_eq!(v["scripts"][0]["body"], "runs()");
@@ -493,8 +503,16 @@ fn noscript_in_head_stays_raw_text() {
     let v = scan_value(html);
     assert_eq!(v["scripts"].as_array().unwrap().len(), 0);
     let document = parse_full(html);
-    assert_eq!(document.query_selector_all("script").unwrap().len(), 0);
-    let in_head = document.query_selector_all("head > noscript").unwrap();
+    assert_eq!(
+        document
+            .query_selector_all(document.root(), "script")
+            .unwrap()
+            .len(),
+        0
+    );
+    let in_head = document
+        .query_selector_all(document.root(), "head > noscript")
+        .unwrap();
     assert_eq!(in_head.len(), 1);
 }
 
@@ -584,9 +602,9 @@ fn html_doctype_with_xhtml_later_on_its_line_parses_as_html() {
     );
     check(html);
     let document = parse_full(html);
-    let doc: &BaseDocument = &document;
-    let title = doc.query_selector_all("title").unwrap()[0];
-    let parent = doc.get_node(title).and_then(|n| n.parent_id()).unwrap();
+    let doc: &Document = &document;
+    let title = doc.query_selector_all(doc.root(), "title").unwrap()[0];
+    let parent = doc.links(title).and_then(|links| links.parent).unwrap();
     assert_eq!(
         element_local(doc, parent),
         Some("head"),

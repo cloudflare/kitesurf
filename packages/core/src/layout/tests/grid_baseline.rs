@@ -14,38 +14,26 @@ use crate::DomHandle;
 
 /// Border box of `selector` after layout, as `(x, y, width, height)`.
 fn border_box(dom: &DomHandle, selector: &str) -> (f32, f32, f32, f32) {
-    let id = query_selector_id(dom, selector);
-    let doc = dom.doc_for_test().borrow();
-    let layout = doc
-        .get_node(crate::blitz_node_id(id))
-        .expect("node exists")
-        .final_layout();
-    (
-        layout.location.x,
-        layout.location.y,
-        layout.size.width,
-        layout.size.height,
-    )
+    dom.test_get_inline_aware_rect(query_selector_id(dom, selector))
 }
 
 /// First-line baseline of `selector`'s inline content, measured from its border-box top edge.
 fn first_line_baseline(dom: &DomHandle, selector: &str) -> f32 {
     let id = query_selector_id(dom, selector);
+    let node = dom.resolve_node_id(id).expect("node exists");
     let doc = dom.doc_for_test().borrow();
-    let node = doc.get_node(crate::blitz_node_id(id)).expect("node exists");
-    let text = node
-        .element_data()
-        .and_then(|element| element.inline_layout_data())
+    let tree = doc.layout.fragments();
+    let frag_id = tree
+        .fragments_for_node(node)
+        .first()
+        .copied()
+        .expect("a layout fragment");
+    let fragment = tree.get(frag_id).expect("a layout fragment");
+    let line = tree
+        .lines_for(fragment)
+        .first()
         .expect("an inline formatting context");
-    let line_baseline = text
-        .layout(node.tree())
-        .lines()
-        .next()
-        .expect("a line box")
-        .metrics()
-        .baseline;
-    let layout = node.final_layout();
-    layout.border.top + layout.padding.top + line_baseline
+    line.rect.y + line.baseline
 }
 
 /// An 8x16 opaque raster image, used to give an `<img>` an intrinsic size without a CSS size.

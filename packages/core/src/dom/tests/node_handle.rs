@@ -9,9 +9,7 @@ use crate::{DomHandle, NodeHandleMap, NodeId};
 fn remove_and_drop(dom: &DomHandle, id: NodeId) -> bool {
     dom.doc
         .borrow_mut()
-        .mutate()
-        .remove_and_drop_node(id)
-        .is_some()
+        .remove_and_drop_node_with(id, &mut |_: NodeId| {})
 }
 
 #[test]
@@ -28,13 +26,13 @@ fn external_handle_does_not_alias_a_reused_slot() {
         .resolve_node_id(live_handle)
         .expect("mapped replacement");
 
-    assert_eq!(stale_id.as_u64() as u32, live_id.as_u64() as u32);
+    assert_eq!(stale_id.index(), live_id.index());
     assert_ne!(stale_id, live_id);
     assert!(live_handle > stale_handle);
     assert_eq!(
         dom.node_handles
             .borrow()
-            .external_for_opaque(live_id.as_u64() as usize),
+            .external_for_opaque(live_id.raw() as usize),
         Some(live_handle)
     );
 
@@ -52,32 +50,21 @@ fn external_handle_does_not_alias_a_reused_slot() {
     assert_eq!(handles.existing_external(stale_id), Some(stale_handle));
     assert_eq!(handles.external_for(stale_id), stale_handle);
     assert_eq!(
-        handles.external_for_opaque(live_id.as_u64() as usize),
+        handles.external_for_opaque(live_id.raw() as usize),
         Some(live_handle)
     );
-    // An opaque key carries the generation on 64-bit, and only the slot on wasm32.
-    if usize::BITS == 64 {
-        assert_eq!(
-            handles.external_for_opaque(live_id.as_u64() as u32 as usize),
-            None
-        );
-    }
+    // An opaque key carries the generation, so a slot-only key names nothing.
+    assert_eq!(handles.external_for_opaque(live_id.index() as usize), None);
     handles.retire(live_id);
     assert_eq!(handles.resolve(live_handle), None);
     assert_eq!(handles.resolve(stale_handle), Some(stale_id));
     assert_eq!(handles.existing_external(stale_id), Some(stale_handle));
-    assert_eq!(handles.external_for_opaque(live_id.as_u64() as usize), None);
-    if usize::BITS == 32 {
-        assert_eq!(
-            handles.external_for_opaque(stale_id.as_u64() as usize),
-            None
-        );
-    } else {
-        assert_eq!(
-            handles.external_for_opaque(stale_id.as_u64() as usize),
-            Some(stale_handle)
-        );
-    }
+    assert_eq!(handles.external_for_opaque(live_id.raw() as usize), None);
+    assert_eq!(handles.external_for_opaque(stale_id.index() as usize), None);
+    assert_eq!(
+        handles.external_for_opaque(stale_id.raw() as usize),
+        Some(stale_handle)
+    );
     handles.retire(stale_id);
     assert_eq!(handles.resolve(stale_handle), None);
 }
@@ -91,7 +78,7 @@ fn retiring_a_displaced_generation_keeps_the_latest_handle_registered() {
 
     let live = dom.create_element("span");
     let live_id = dom.resolve_node_id(live).expect("mapped replacement");
-    assert_eq!(old_id.as_u64() as u32, live_id.as_u64() as u32);
+    assert_eq!(old_id.index(), live_id.index());
 
     let mut handles = dom.node_handles.borrow_mut();
     handles.retire(old_id);
@@ -99,7 +86,7 @@ fn retiring_a_displaced_generation_keeps_the_latest_handle_registered() {
     assert_eq!(handles.resolve(live), Some(live_id));
     assert_eq!(handles.existing_external(live_id), Some(live));
     assert_eq!(
-        handles.external_for_opaque(live_id.as_u64() as usize),
+        handles.external_for_opaque(live_id.raw() as usize),
         Some(live)
     );
 }
@@ -110,16 +97,16 @@ fn seeded_handles_keep_tree_iteration_order_with_dense_storage() {
     let dom = DomHandle::new(&html, "https://example.test/");
     let doc = dom.doc.borrow();
     let handles = dom.node_handles.borrow();
-    let root = doc.root_node().id();
+    let root = doc.root();
     let expected: Vec<_> = std::iter::once(root)
-        .chain(doc.tree().iter().map(|(id, _)| id).filter(|&id| id != root))
+        .chain(doc.iter_nodes().map(|(id, _)| id).filter(|&id| id != root))
         .collect();
 
     for (external, id) in expected.into_iter().enumerate() {
         assert_eq!(handles.resolve(external as u32), Some(id));
         assert_eq!(handles.existing_external(id), Some(external as u32));
     }
-    assert_eq!(handles.seeded_versions.len(), doc.tree().len());
+    assert_eq!(handles.seeded_versions.len(), doc.node_count());
     assert!(handles.latest_beyond.is_empty() && handles.sparse_latest.is_empty());
 }
 
@@ -130,12 +117,8 @@ fn seeded_handles_name_their_slots_across_freed_slots() {
     let gap = dom.query_selector("#gap").expect("gap node") as u32;
     assert!(dom.drop_node(gap));
     let doc = dom.doc.borrow();
-    let slots = doc
-        .tree()
-        .iter()
-        .map(|(id, _)| id.as_u64() as u32 as usize)
-        .max();
-    assert!(slots.expect("document root") > doc.tree().len());
+    let slots = doc.iter_nodes().map(|(id, _)| id.index() as usize).max();
+    assert!(slots.expect("document root") + 1 > doc.node_count());
 
     let handles = NodeHandleMap::seeded(&doc);
     assert_eq!(
@@ -143,9 +126,9 @@ fn seeded_handles_name_their_slots_across_freed_slots() {
         None,
         "the freed slot's handle names nothing"
     );
-    for (id, _) in doc.tree().iter() {
+    for (id, _) in doc.iter_nodes() {
         let external = handles.existing_external(id).expect("seeded node");
-        assert_eq!(external, (id.as_u64() as u32) - 1);
+        assert_eq!(external, id.index());
         assert_eq!(handles.resolve(external), Some(id));
     }
     assert!(handles.next_external as usize >= handles.seeded_versions.len());
@@ -162,18 +145,14 @@ fn seeding_a_slot_past_its_first_version_names_that_version() {
     assert!(dom.drop_node(gap));
     let reused = dom.create_element("b");
     let reused_id = dom.resolve_node_id(reused).expect("mapped node");
-    assert_eq!(
-        gap_id.as_u64() as u32,
-        reused_id.as_u64() as u32,
-        "the slot is reused"
-    );
+    assert_eq!(gap_id.index(), reused_id.index(), "the slot is reused");
     assert_ne!(gap_id, reused_id, "at a later version");
 
     let doc = dom.doc.borrow();
     let mut handles = NodeHandleMap::seeded(&doc);
-    for (id, _) in doc.tree().iter() {
+    for (id, _) in doc.iter_nodes() {
         let external = handles.existing_external(id).expect("seeded node");
-        assert_eq!(external, (id.as_u64() as u32) - 1);
+        assert_eq!(external, id.index());
         assert_eq!(handles.resolve(external), Some(id));
     }
     assert_eq!(
@@ -186,12 +165,11 @@ fn seeding_a_slot_past_its_first_version_names_that_version() {
     assert_eq!(handles.resolve(gap), None);
     assert!(handles.seeded_versions.other.is_empty());
     let next = doc
-        .tree()
-        .iter()
+        .iter_nodes()
         .map(|(id, _)| id)
-        .find(|&id| id != reused_id && id != doc.root_node().id());
+        .find(|&id| id != reused_id && id != doc.root());
     let next = next.expect("another node");
-    assert_eq!(handles.resolve((next.as_u64() as u32) - 1), Some(next));
+    assert_eq!(handles.resolve(next.index()), Some(next));
     drop(doc);
 }
 
@@ -204,18 +182,14 @@ fn a_reused_seeded_slot_keeps_both_generations_apart() {
     assert!(remove_and_drop(&dom, old_id));
     let live = dom.create_element("div");
     let live_id = dom.resolve_node_id(live).expect("mapped replacement");
-    assert_eq!(
-        old_id.as_u64() as u32,
-        live_id.as_u64() as u32,
-        "the slot is reused"
-    );
+    assert_eq!(old_id.index(), live_id.index(), "the slot is reused");
     assert_ne!(old, live);
 
     let mut handles = dom.node_handles.borrow_mut();
     assert_eq!(handles.existing_external(old_id), Some(old));
     assert_eq!(handles.existing_external(live_id), Some(live));
     assert_eq!(
-        handles.external_for_opaque(live_id.as_u64() as usize),
+        handles.external_for_opaque(live_id.raw() as usize),
         Some(live)
     );
 
@@ -224,7 +198,7 @@ fn a_reused_seeded_slot_keeps_both_generations_apart() {
     assert_eq!(handles.resolve(old), Some(old_id));
     assert_eq!(handles.existing_external(old_id), Some(old));
     assert_eq!(
-        handles.latest(old_id.as_u64() as u32 as usize),
+        handles.latest(old_id.index() as usize),
         None,
         "the displaced seeded handle does not become the slot's latest again"
     );
@@ -244,7 +218,7 @@ fn new_slots_past_the_seeded_range_grow_a_small_reverse_vector() {
     assert!(handles.latest_beyond.capacity() < seeded / 4);
     for external in created {
         let id = handles.resolve(external).expect("created node");
-        assert!(id.as_u64() as u32 as usize > seeded);
+        assert!(id.index() as usize >= seeded);
         assert_eq!(handles.existing_external(id), Some(external));
     }
 }
@@ -259,7 +233,7 @@ fn reverse_vector_consumes_headroom_before_growing_again() {
     for _ in 0..1024 {
         let len = handles.latest_beyond.len();
         let capacity = handles.latest_beyond.capacity();
-        let id = NodeId::from_u64((1u64 << 32) | (seeded + len + 1) as u64);
+        let id = NodeId::from_parts((seeded + len) as u32, 1).expect("node id");
         let external = handles.external_for(id);
         assert_eq!(handles.resolve(external), Some(id));
         if len < capacity {
@@ -278,11 +252,11 @@ fn reverse_vector_consumes_headroom_before_growing_again() {
 }
 
 #[test]
-fn zero_internal_id_is_a_dynamic_mapping_not_a_seed_tombstone() {
+fn unseeded_internal_id_is_a_dynamic_mapping_not_a_seed_tombstone() {
     let dom = DomHandle::new("", "https://example.test/");
     let mut handles = dom.node_handles.borrow_mut();
-    let invalid = NodeId::default();
-    assert_eq!(invalid.as_u64(), 0);
+    let invalid = NodeId::from_raw(1).expect("raw id");
+    assert_eq!(invalid.raw(), 1);
 
     let external = handles.external_for(invalid);
     assert_eq!(handles.resolve(external), Some(invalid));
@@ -297,9 +271,9 @@ fn out_of_range_slots_do_not_expand_the_dense_reverse_index() {
     let dom = DomHandle::new("", "https://example.test/");
     let mut handles = dom.node_handles.borrow_mut();
     let dense_len = handles.latest_beyond.len();
-    let slot = u32::MAX - 1;
-    let older = NodeId::from_u64((1u64 << 32) | u64::from(slot));
-    let newer = NodeId::from_u64((2u64 << 32) | u64::from(slot));
+    let slot = (1u32 << 24) - 2;
+    let older = NodeId::from_parts(slot, 1).expect("older node id");
+    let newer = NodeId::from_parts(slot, 2).expect("newer node id");
 
     let old_external = handles.external_for(older);
     let new_external = handles.external_for(newer);
@@ -310,9 +284,7 @@ fn out_of_range_slots_do_not_expand_the_dense_reverse_index() {
 
     handles.retire(newer);
     assert_eq!(handles.resolve(old_external), Some(older));
-    if usize::BITS == 32 {
-        assert_eq!(handles.external_for_opaque(slot as usize), None);
-    }
+    assert_eq!(handles.external_for_opaque(slot as usize), None);
     handles.retire(older);
     assert!(handles.sparse_latest.is_empty());
     assert!(handles.displaced.is_empty());
@@ -369,7 +341,7 @@ fn stale_checkbox_handle_returns_false_before_snapshot() {
     let replacement_id = dom
         .resolve_node_id(replacement)
         .expect("mapped replacement");
-    assert_eq!(stale_id.as_u64() as u32, replacement_id.as_u64() as u32);
+    assert_eq!(stale_id.index(), replacement_id.index());
     assert_ne!(stale_id, replacement_id);
     assert!(!dom.set_checkbox_checked(stale_handle, true));
     assert!(dom.set_checkbox_checked(replacement, true));
@@ -423,14 +395,8 @@ fn dropping_a_subtree_retires_descendant_handle_metadata() {
     let handles = dom.node_handles.borrow();
     assert_eq!(handles.existing_external(parent_id), None);
     assert_eq!(handles.existing_external(child_id), None);
-    assert_eq!(
-        handles.external_for_opaque(parent_id.as_u64() as usize),
-        None
-    );
-    assert_eq!(
-        handles.external_for_opaque(child_id.as_u64() as usize),
-        None
-    );
+    assert_eq!(handles.external_for_opaque(parent_id.raw() as usize), None);
+    assert_eq!(handles.external_for_opaque(child_id.raw() as usize), None);
 }
 
 #[test]
@@ -501,7 +467,7 @@ fn dropping_a_resolved_subtree_keeps_no_link_to_a_freed_slot() {
 #[test]
 fn appending_to_a_text_node_that_set_node_text_dropped_returns_false() {
     // set_node_text replaces a non-text node's children, which drops its old text node without
-    // retiring the handle, so resolve still yields an id Blitz no longer holds.
+    // retiring the handle, so resolve still yields an id the tree no longer holds.
     let dom = DomHandle::new(
         "<!doctype html><style id=s>a{}</style>",
         "https://example.test/",
@@ -532,18 +498,6 @@ fn leaf_parent_mutations_return_false_without_panicking_or_orphaning() {
     assert_eq!(dom.parent_id(bold), body as i32);
     assert_eq!(dom.query_selector("#b").unwrap(), bold as i32);
 
-    // Direct DocumentMutator leaf-parent calls must also be no-ops without detaching children.
-    let text_id = dom.resolve_node_id(text).expect("text");
-    let bold_id = dom.resolve_node_id(bold).expect("bold");
-    let body_id = dom.resolve_node_id(body).expect("body");
-    {
-        let mut doc = dom.doc.borrow_mut();
-        let mut mutr = doc.mutate();
-        mutr.append_children(text_id, &[bold_id]);
-        mutr.prepend_nodes(text_id, &[bold_id]);
-        mutr.replace_children(text_id, &[bold_id]);
-        mutr.reparent_children(body_id, text_id);
-    }
     assert_eq!(dom.parent_id(bold), body as i32);
     assert_eq!(dom.query_selector("#b").unwrap(), bold as i32);
 }

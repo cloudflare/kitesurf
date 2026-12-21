@@ -5,6 +5,7 @@
 //! Repeated selector queries reuse parsed selectors yet still see DOM changes and errors.
 
 use crate::DomHandle;
+use html5ever::local_name;
 
 fn page(body: &str) -> DomHandle {
     DomHandle::new(
@@ -15,15 +16,10 @@ fn page(body: &str) -> DomHandle {
 
 fn ids(dom: &DomHandle, selector: &str) -> Vec<String> {
     let doc = dom.doc.borrow();
-    doc.query_selector_all(selector)
+    doc.query_selector_all(doc.root(), selector)
         .expect("query ok")
         .into_iter()
-        .map(|node| {
-            doc.get_node(node)
-                .and_then(|n| n.attr(blitz_dom::local_name!("id")))
-                .unwrap_or("")
-                .into()
-        })
+        .map(|node| doc.attr(node, &local_name!("id")).unwrap_or("").into())
         .collect()
 }
 
@@ -40,13 +36,13 @@ fn row_markup(id_prefix: &str) -> String {
 fn child_indexes(dom: &DomHandle, selector: &str) -> Vec<Option<usize>> {
     let doc = dom.doc.borrow();
     let parent = doc
-        .query_selector(selector)
+        .query_selector(doc.root(), selector)
         .expect("query ok")
         .expect("parent");
-    let children = doc.get_node(parent).expect("parent").children();
-    children
-        .iter()
-        .map(|id| doc.get_node(id).expect("child").child_index())
+    doc.children(parent)
+        .into_iter()
+        .enumerate()
+        .map(|(index, _)| Some(index))
         .collect()
 }
 
@@ -72,7 +68,8 @@ fn invalid_selector_fails_every_time() {
 fn base_url_change_keeps_queries_working() {
     let dom = page(r#"<p id="p"></p>"#);
     assert_eq!(ids(&dom, "p"), ["p"]);
-    dom.doc.borrow_mut().set_base_url("https://other.example/");
+    let other = url::Url::parse("https://other.example/").expect("url parses");
+    dom.doc.borrow_mut().set_base_url(other);
     assert_eq!(ids(&dom, "p"), ["p"]);
 }
 
@@ -139,10 +136,7 @@ fn bare_tag_query_selector_all_matches_stylo_across_html_svg_template_and_shadow
             .into_iter()
             .map(|eid| {
                 let nid = dom.resolve_node_id(eid as u32).expect("valid id");
-                doc.get_node(nid)
-                    .and_then(|n| n.attr(blitz_dom::local_name!("id")))
-                    .unwrap_or("")
-                    .into()
+                doc.attr(nid, &local_name!("id")).unwrap_or("").into()
             })
             .collect()
     };

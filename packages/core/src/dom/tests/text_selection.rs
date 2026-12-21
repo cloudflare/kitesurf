@@ -23,5 +23,10 @@ fn dom_selection_uses_text_after_dropped_leading_whitespace() {
     assert!(dom.set_dom_selection(text_id, 0, text_id, 1));
 
     let doc = dom.doc.borrow();
-    assert_eq!(doc.get_selected_text().as_deref(), Some("x"));
+    let selection = doc.text_selection().expect("selection is set");
+    let anchor_text = doc.text(selection.anchor).expect("anchor text");
+    assert_eq!(
+        &anchor_text[selection.anchor_offset..selection.focus_offset],
+        "x"
+    );
 }

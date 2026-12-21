@@ -9,13 +9,12 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 
-use blitz_dom::{BaseDocument, Node, NodeData};
-use blitz_traits::NodeId;
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
+use wave_dom::{Document, NodeKind};
 
 use crate::dom::tree::{OuterHtmlBytes, OutputHasher, output_hash_key, output_hasher};
-use crate::{DomHandle, NodeHandleMap};
+use crate::{DomHandle, NodeHandleMap, NodeId};
 
 // The protocol's integer role id for RootWebArea.
 const ROOT_WEB_AREA_ROLE_ID: u32 = 144;
@@ -507,7 +506,7 @@ struct AxIndex {
 }
 
 struct Context<'a> {
-    doc: &'a BaseDocument,
+    doc: &'a Document,
     req: &'a Request,
     handles: RefCell<&'a mut NodeHandleMap>,
     index: &'a AxIndex,
@@ -516,28 +515,34 @@ struct Context<'a> {
     discarded_aria_hidden: &'a RefCell<HashSet<u32>>,
 }
 
-fn tag(node: &Node) -> String {
-    match &node.data {
-        NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.name.local.to_lowercase(),
-        NodeData::Document(_) => "#document".into(),
-        NodeData::ShadowRoot(_) => "#document-fragment".into(),
-        NodeData::Text(_) => "#text".into(),
-        NodeData::Comment { .. } => "#comment".into(),
+fn tag(doc: &Document, id: NodeId) -> String {
+    match doc.links(id).map(|links| links.kind) {
+        Some(NodeKind::Element) => doc
+            .element(id)
+            .map_or_else(String::new, |data| data.local_name.to_lowercase()),
+        Some(NodeKind::Document) => "#document".into(),
+        Some(NodeKind::ShadowRoot) => "#document-fragment".into(),
+        Some(NodeKind::Text) => "#text".into(),
+        Some(NodeKind::Comment) => "#comment".into(),
+        Some(NodeKind::DocumentType) => "#document-type".into(),
+        Some(NodeKind::ProcessingInstruction) => "#processing-instruction".into(),
+        None => String::new(),
     }
 }
 
-fn attr<'a>(node: &'a Node, wanted: &str) -> Option<&'a str> {
-    let data = match &node.data {
-        NodeData::Element(data) | NodeData::AnonymousBlock(data) => data,
-        _ => return None,
-    };
-    data.attrs.iter().rev().find_map(|attribute| {
-        let name = match attribute.prefix() {
-            Some(prefix) => format!("{}:{}", prefix, attribute.name.local),
-            None => attribute.name.local.to_string(),
+fn attr<'a>(doc: &'a Document, id: NodeId, wanted: &str) -> Option<&'a str> {
+    let data = doc.element(id)?;
+    let attrs = data.attrs(doc.attr_pool());
+    for (index, attribute) in attrs.iter().enumerate().rev() {
+        let name = match doc.attr_prefix(id, index) {
+            Some(prefix) => format!("{}:{}", prefix, attribute.local),
+            None => attribute.local.to_string(),
         };
-        (name.to_lowercase() == wanted).then_some(attribute.value.as_str())
-    })
+        if name.to_lowercase() == wanted {
+            return Some(doc.strings().get(attribute.value));
+        }
+    }
+    None
 }
 
 fn is_skipped_tag(tag: &str) -> bool {
@@ -547,17 +552,17 @@ fn is_skipped_tag(tag: &str) -> bool {
     )
 }
 
-fn is_buildable(node: &Node) -> bool {
-    match &node.data {
-        NodeData::Text(text) => !collapse(&text.content).is_empty(),
-        NodeData::Element(_) | NodeData::AnonymousBlock(_) => !is_skipped_tag(&tag(node)),
+fn is_buildable(doc: &Document, id: NodeId) -> bool {
+    match doc.links(id).map(|links| links.kind) {
+        Some(NodeKind::Text) => doc.text(id).is_some_and(|text| !collapse(text).is_empty()),
+        Some(NodeKind::Element) => !is_skipped_tag(&tag(doc, id)),
         _ => false,
     }
 }
 
 impl AxIndex {
     fn new(
-        doc: &BaseDocument,
+        doc: &Document,
         req: &Request,
         display_none: HashSet<u32>,
         invisible: HashSet<u32>,
@@ -581,36 +586,35 @@ impl AxIndex {
         };
         index.walk(doc);
         index.root_ax = doc
-            .root_node()
-            .children()
-            .iter()
-            .find(|id| doc.get_node(*id).is_some_and(is_buildable));
+            .children(doc.root())
+            .into_iter()
+            .find(|&id| is_buildable(doc, id));
         index
     }
 
     /// Visits every node and its attached shadow root depth first, in document order.
-    fn walk(&mut self, doc: &BaseDocument) {
+    fn walk(&mut self, doc: &Document) {
         let mut saw_base = false;
-        let mut stack = vec![IndexFrame::new(doc.root_node().id())];
+        let mut stack = vec![IndexFrame::new(doc.root())];
         while let Some(frame) = stack.last_mut() {
-            let Some(node) = doc.get_node(frame.id) else {
+            if doc.links(frame.id).is_none() {
                 stack.pop();
                 continue;
-            };
+            }
             if !frame.entered {
                 frame.entered = true;
                 let id = frame.id;
-                self.record(node, id, &mut saw_base);
+                self.record(doc, id, &mut saw_base);
                 continue;
             }
-            if let Some(child) = node.children().get(frame.next_child_index) {
+            if let Some(child) = doc.child_at(frame.id, frame.next_child_index) {
                 frame.next_child_index += 1;
                 stack.push(IndexFrame::new(child));
                 continue;
             }
             if frame.shadow_pending {
                 frame.shadow_pending = false;
-                if let Some(shadow) = node.attached_shadow_root_id() {
+                if let Some(shadow) = doc.attached_shadow_root_id(frame.id) {
                     stack.push(IndexFrame::new(shadow));
                     continue;
                 }
@@ -620,18 +624,18 @@ impl AxIndex {
     }
 
     /// Collects the ids, label targets and document base URL the name computation needs.
-    fn record(&mut self, node: &Node, id: NodeId, saw_base: &mut bool) {
-        let name = tag(node);
-        if let Some(id_attr) = attr(node, "id").filter(|value| !value.is_empty()) {
+    fn record(&mut self, doc: &Document, id: NodeId, saw_base: &mut bool) {
+        let name = tag(doc, id);
+        if let Some(id_attr) = attr(doc, id, "id").filter(|value| !value.is_empty()) {
             self.id_to_node.insert(id_attr.into(), id);
         }
         if name == "label" {
-            if let Some(for_id) = attr(node, "for").filter(|value| !value.is_empty()) {
+            if let Some(for_id) = attr(doc, id, "for").filter(|value| !value.is_empty()) {
                 self.label_for.entry(for_id.into()).or_insert(id);
             }
         }
         if name == "base" && !*saw_base {
-            let Some(href) = attr(node, "href").filter(|value| !value.is_empty()) else {
+            let Some(href) = attr(doc, id, "href").filter(|value| !value.is_empty()) else {
                 return;
             };
             *saw_base = true;
@@ -663,7 +667,7 @@ impl IndexFrame {
 
 impl<'a> Context<'a> {
     fn new(
-        doc: &'a BaseDocument,
+        doc: &'a Document,
         req: &'a Request,
         handles: &'a mut NodeHandleMap,
         index: &'a AxIndex,
@@ -687,64 +691,61 @@ impl<'a> Context<'a> {
     }
 
     fn parent(&self, id: NodeId) -> Option<NodeId> {
-        self.doc.get_node(id)?.parent_id()
+        self.doc.links(id)?.parent
     }
 
-    fn children(&self, node: &Node) -> Vec<NodeId> {
+    fn children(&self, id: NodeId) -> Vec<NodeId> {
         let mut children = Vec::new();
-        if let Some(shadow) = node
-            .attached_shadow_root_id()
-            .and_then(|id| self.doc.get_node(id))
-        {
-            children.extend(shadow.children());
+        if let Some(shadow) = self.doc.attached_shadow_root_id(id) {
+            children.extend(self.doc.children(shadow));
         }
-        children.extend(node.children());
-        children.retain(|id| self.doc.get_node(*id).is_some_and(is_buildable));
+        children.extend(self.doc.children(id));
+        children.retain(|&child| is_buildable(self.doc, child));
         children
     }
 
-    fn child_at(&self, node: &Node, index: usize) -> Option<NodeId> {
-        let shadow_children = node
-            .attached_shadow_root_id()
-            .and_then(|id| self.doc.get_node(id))
-            .map(|shadow| shadow.children());
-        let shadow_len = shadow_children.map_or(0, |children| children.len());
-        shadow_children
-            .and_then(|children| children.get(index))
-            .or_else(|| node.children().get(index.checked_sub(shadow_len)?))
+    fn child_at(&self, id: NodeId, index: usize) -> Option<NodeId> {
+        let shadow_children = self
+            .doc
+            .attached_shadow_root_id(id)
+            .map(|shadow| self.doc.children(shadow));
+        let shadow_len = shadow_children
+            .as_ref()
+            .map_or(0, |children| children.len());
+        if let Some(children) = shadow_children {
+            if let Some(child) = children.get(index) {
+                return Some(*child);
+            }
+        }
+        self.doc.child_at(id, index.checked_sub(shadow_len)?)
     }
 
     fn next_buildable_child(&self, parent: NodeId, index: &mut usize) -> Option<NodeId> {
-        let node = self.doc.get_node(parent)?;
+        self.doc.links(parent)?;
         loop {
-            let child = self.child_at(node, *index)?;
+            let child = self.child_at(parent, *index)?;
             *index += 1;
-            if self.doc.get_node(child).is_some_and(is_buildable) {
+            if is_buildable(self.doc, child) {
                 return Some(child);
             }
         }
     }
 
     fn descendant_inherited(&self, frame: BuildFrame) -> Option<Inherited> {
-        let node = self.doc.get_node(frame.id)?;
-        if matches!(node.data, NodeData::Text(_)) {
+        let links = self.doc.links(frame.id)?;
+        if links.kind == NodeKind::Text {
             return None;
         }
-        let status = self.element_status(node, frame.inherited);
+        let status = self.element_status(frame.id, frame.inherited);
         (!status.no_box).then_some(status.next)
     }
 
     fn in_select(&self, id: NodeId) -> bool {
         let mut parent = self.parent(id);
-        if parent
-            .and_then(|id| self.doc.get_node(id))
-            .is_some_and(|node| tag(node) == "optgroup")
-        {
+        if parent.is_some_and(|id| tag(self.doc, id) == "optgroup") {
             parent = parent.and_then(|id| self.parent(id));
         }
-        parent
-            .and_then(|id| self.doc.get_node(id))
-            .is_some_and(|node| tag(node) == "select")
+        parent.is_some_and(|id| tag(self.doc, id) == "select")
     }
 }
 
@@ -763,13 +764,13 @@ pub(crate) fn build_json(dom: &DomHandle, request_json: &str) -> Result<String, 
     };
     let mut handles = dom.node_handles.borrow_mut();
     let index = AxIndex::new(
-        doc.as_ref(),
+        &doc,
         &request,
         visibility.display_none.into_iter().collect(),
         visibility.invisible.into_iter().collect(),
     );
     let context = Context::new(
-        doc.as_ref(),
+        &doc,
         &request,
         &mut handles,
         &index,
@@ -898,7 +899,7 @@ impl AxJsonStream {
         };
         let mut handles = dom.node_handles.borrow_mut();
         let context = Context::new(
-            doc.as_ref(),
+            &doc,
             &self.request,
             &mut handles,
             &self.index,
@@ -1041,13 +1042,13 @@ impl ChildCursor {
         }
     }
 
-    fn root(doc: &BaseDocument) -> Self {
-        Self::new(doc.root_node().id(), Inherited::default())
+    fn root(doc: &Document) -> Self {
+        Self::new(doc.root(), Inherited::default())
     }
 }
 
 /// A depth limit of zero keeps only the root node.
-fn initial_stack(doc: &BaseDocument, depth_limit: Option<u32>) -> Vec<ChildCursor> {
+fn initial_stack(doc: &Document, depth_limit: Option<u32>) -> Vec<ChildCursor> {
     if depth_limit == Some(0) {
         Vec::new()
     } else {
@@ -1075,13 +1076,13 @@ fn advance_cursor(
         if let Some(id) = context.next_buildable_child(parent, &mut cursor.next_child_index) {
             return Ok(Some(BuildFrame {
                 id,
-                parent: (parent != context.doc.root_node().id()).then_some(parent),
+                parent: (parent != context.doc.root()).then_some(parent),
                 inherited,
                 depth,
             }));
         }
         stack.pop();
-        if context.doc.get_node(parent).is_none() {
+        if context.doc.links(parent).is_none() {
             return Err(ParentGone);
         }
     }
@@ -1154,7 +1155,7 @@ impl AxTraversal {
             Ok(None) => return Pending::Finished,
             Err(ParentGone) => return Pending::Failed,
         };
-        if context.doc.get_node(frame.id).is_none() {
+        if context.doc.links(frame.id).is_none() {
             return Pending::Failed;
         }
         if self.full || context.query_matches(frame) {
@@ -1180,15 +1181,15 @@ impl AxTraversal {
                 if !self.first {
                     sink.push_str(",");
                 }
-                let Some(node) = context.doc.get_node(frame.id) else {
+                if context.doc.links(frame.id).is_none() {
                     return false;
-                };
+                }
                 let (has_children, inherited) =
-                    context.write_node(sink, node, frame.parent, frame.inherited);
+                    context.write_node(sink, frame.id, frame.parent, frame.inherited);
                 if has_children
                     && (!self.full || depth_limit.is_none_or(|limit| frame.depth < limit))
                 {
-                    self.stack.push(ChildCursor::new(node.id(), inherited));
+                    self.stack.push(ChildCursor::new(frame.id, inherited));
                 }
             }
         }
@@ -1244,14 +1245,14 @@ pub(crate) fn start_accessibility_with_budget(
         Err(_) => return empty_start(budget),
     };
     let index = AxIndex::new(
-        doc.as_ref(),
+        &doc,
         &request,
         visibility.display_none.into_iter().collect(),
         visibility.invisible.into_iter().collect(),
     );
     let mut handles = dom.node_handles.borrow_mut();
     let context = Context::new(
-        doc.as_ref(),
+        &doc,
         &request,
         &mut handles,
         &index,
@@ -1476,23 +1477,23 @@ fn write_property<S: JsonSink>(out: &mut S, property: &Property) {
 }
 
 /// The first token of the `role` attribute, or an empty string when it has none.
-fn role_attribute(node: &Node) -> &str {
-    attr(node, "role")
+fn role_attribute<'a>(doc: &'a Document, id: NodeId) -> &'a str {
+    attr(doc, id, "role")
         .and_then(|value| split_js_ws(value).next())
         .unwrap_or("")
 }
 
-fn input_type(node: &Node) -> String {
-    attr(node, "type")
+fn input_type(doc: &Document, id: NodeId) -> String {
+    attr(doc, id, "type")
         .filter(|v| !v.is_empty())
         .unwrap_or("text")
         .to_lowercase()
 }
 
-fn implicit_role(node: &Node, name: &str) -> &'static str {
+fn implicit_role(doc: &Document, id: NodeId, name: &str) -> &'static str {
     match name {
         "a" | "area" => {
-            if attr(node, "href").is_some() {
+            if attr(doc, id, "href").is_some() {
                 "link"
             } else {
                 "generic"
@@ -1521,13 +1522,13 @@ fn implicit_role(node: &Node, name: &str) -> &'static str {
         "html" => "document",
         "iframe" => "Iframe",
         "img" => {
-            if attr(node, "alt") == Some("") {
+            if attr(doc, id, "alt") == Some("") {
                 "presentation"
             } else {
                 "image"
             }
         }
-        "input" => match input_type(node).as_str() {
+        "input" => match input_type(doc, id).as_str() {
             "button" | "submit" | "reset" | "image" => "button",
             "checkbox" => "checkbox",
             "radio" => "radio",
@@ -1550,15 +1551,15 @@ fn implicit_role(node: &Node, name: &str) -> &'static str {
         "progress" => "progressbar",
         "search" => "search",
         "section" => {
-            if attr(node, "aria-label").is_some() || attr(node, "aria-labelledby").is_some() {
+            if attr(doc, id, "aria-label").is_some() || attr(doc, id, "aria-labelledby").is_some() {
                 "region"
             } else {
                 "generic"
             }
         }
         "select" => {
-            if attr(node, "multiple").is_some()
-                || js_number(attr(node, "size").unwrap_or("0")) > 1.0
+            if attr(doc, id, "multiple").is_some()
+                || js_number(attr(doc, id, "size").unwrap_or("0")) > 1.0
             {
                 "listbox"
             } else {
@@ -1574,7 +1575,7 @@ fn implicit_role(node: &Node, name: &str) -> &'static str {
         "tbody" | "thead" | "tfoot" => "rowgroup",
         "td" => "cell",
         "th" => {
-            if attr(node, "scope") == Some("row") {
+            if attr(doc, id, "scope") == Some("row") {
                 "rowheader"
             } else {
                 "columnheader"
@@ -1595,47 +1596,50 @@ fn takes_disabled(name: &str) -> bool {
     )
 }
 
-fn focusable(node: &Node, name: &str) -> bool {
-    if attr(node, "disabled").is_some() {
+fn focusable(doc: &Document, id: NodeId, name: &str) -> bool {
+    if attr(doc, id, "disabled").is_some() {
         return false;
     }
-    if attr(node, "tabindex").is_some() {
+    if attr(doc, id, "tabindex").is_some() {
         return true;
     }
-    if attr(node, "contenteditable").is_some_and(|v| v != "false") {
+    if attr(doc, id, "contenteditable").is_some_and(|v| v != "false") {
         return true;
     }
     match name {
-        "a" | "area" => attr(node, "href").is_some(),
+        "a" | "area" => attr(doc, id, "href").is_some(),
         "button" | "input" | "select" | "textarea" | "summary" | "iframe" => true,
-        "audio" | "video" => attr(node, "controls").is_some(),
+        "audio" | "video" => attr(doc, id, "controls").is_some(),
         _ => false,
     }
 }
 
 impl Context<'_> {
-    fn text_from_subtree(&self, node: &Node, exclude: Option<NodeId>) -> String {
+    fn text_from_subtree(&self, node: NodeId, exclude: Option<NodeId>) -> String {
+        let doc = self.doc;
         let mut parts = Vec::new();
-        let mut stack: Vec<NodeId> = node.children().iter().rev().collect();
+        let mut stack: Vec<NodeId> = doc.children(node).into_iter().rev().collect();
         while let Some(id) = stack.pop() {
             if Some(id) == exclude {
                 continue;
             }
-            let Some(node) = self.doc.get_node(id) else {
+            let Some(kind) = doc.links(id).map(|links| links.kind) else {
                 continue;
             };
-            match &node.data {
-                NodeData::Text(text) => {
-                    if !text.content.is_empty() {
-                        parts.push(text.content.as_str());
+            match kind {
+                NodeKind::Text => {
+                    if let Some(text) = doc.text(id) {
+                        if !text.is_empty() {
+                            parts.push(text);
+                        }
                     }
                 }
-                NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
-                    let name = tag(node);
-                    if is_skipped_tag(&name) || attr(node, "aria-hidden") == Some("true") {
+                NodeKind::Element => {
+                    let name = tag(doc, id);
+                    if is_skipped_tag(&name) || attr(doc, id, "aria-hidden") == Some("true") {
                         continue;
                     }
-                    if let Some(label) = attr(node, "aria-label")
+                    if let Some(label) = attr(doc, id, "aria-label")
                         .map(js_trim)
                         .filter(|v| !v.is_empty())
                     {
@@ -1643,12 +1647,12 @@ impl Context<'_> {
                         continue;
                     }
                     if name == "img" {
-                        if let Some(alt) = attr(node, "alt").filter(|v| !v.is_empty()) {
+                        if let Some(alt) = attr(doc, id, "alt").filter(|v| !v.is_empty()) {
                             parts.push(alt);
                         }
                         continue;
                     }
-                    stack.extend(node.children().iter().rev());
+                    stack.extend(doc.children(id).into_iter().rev());
                 }
                 _ => {}
             }
@@ -1659,26 +1663,26 @@ impl Context<'_> {
     fn referenced_text(&self, value: &str) -> String {
         let parts: Vec<String> = split_js_ws(value)
             .filter_map(|id| self.index.id_to_node.get(id))
-            .filter_map(|id| self.doc.get_node(*id))
-            .map(|node| self.text_from_subtree(node, None))
+            .filter(|id| self.doc.links(**id).is_some())
+            .map(|&id| self.text_from_subtree(id, None))
             .collect();
         js_trim(&parts.join(" ")).to_string()
     }
 
-    fn wrapping_label(&self, node: &Node) -> String {
-        let mut parent = self.parent(node.id());
+    fn wrapping_label(&self, node_id: NodeId) -> String {
+        let mut parent = self.parent(node_id);
         for _ in 0..8 {
             let Some(id) = parent else { break };
-            let Some(current) = self.doc.get_node(id) else {
+            let Some(links) = self.doc.links(id) else {
                 break;
             };
             // A shadow root's parent is its host, but a label outside the shadow
             // tree does not name a control inside it.
-            if matches!(current.data, NodeData::ShadowRoot(_)) {
+            if links.kind == NodeKind::ShadowRoot {
                 break;
             }
-            if tag(current) == "label" {
-                return self.text_from_subtree(current, Some(node.id()));
+            if tag(self.doc, id) == "label" {
+                return self.text_from_subtree(id, Some(node_id));
             }
             parent = self.parent(id);
         }
@@ -1686,11 +1690,11 @@ impl Context<'_> {
     }
 
     /// The accessible name, in the precedence the protocol expects.
-    fn name(&self, node: &Node, name: &str) -> String {
+    fn name(&self, node: NodeId, name: &str) -> String {
         if let Some(text) = self.labelledby_name(node) {
             return text;
         }
-        if let Some(label) = attr(node, "aria-label")
+        if let Some(label) = attr(self.doc, node, "aria-label")
             .map(js_trim)
             .filter(|v| !v.is_empty())
         {
@@ -1708,28 +1712,31 @@ impl Context<'_> {
         if let Some(text) = self.content_name(node, name) {
             return text;
         }
-        attr(node, "title").map(js_trim).unwrap_or("").into()
+        attr(self.doc, node, "title")
+            .map(js_trim)
+            .unwrap_or("")
+            .into()
     }
 
-    fn labelledby_name(&self, node: &Node) -> Option<String> {
-        let ids = attr(node, "aria-labelledby").filter(|value| !value.is_empty())?;
+    fn labelledby_name(&self, node: NodeId) -> Option<String> {
+        let ids = attr(self.doc, node, "aria-labelledby").filter(|value| !value.is_empty())?;
         let text = self.referenced_text(ids);
         (!text.is_empty()).then_some(text)
     }
 
     /// Names that come from the element's own attributes.
-    fn markup_name(&self, node: &Node, name: &str) -> Option<String> {
+    fn markup_name(&self, node: NodeId, name: &str) -> Option<String> {
         if matches!(name, "img" | "area") {
-            if let Some(alt) = attr(node, "alt").filter(|value| !value.is_empty()) {
+            if let Some(alt) = attr(self.doc, node, "alt").filter(|value| !value.is_empty()) {
                 return Some(alt.into());
             }
         }
         if name != "input" {
             return None;
         }
-        let kind = input_type(node);
+        let kind = input_type(self.doc, node);
         if matches!(kind.as_str(), "button" | "submit" | "reset") {
-            if let Some(value) = attr(node, "value").filter(|value| !value.is_empty()) {
+            if let Some(value) = attr(self.doc, node, "value").filter(|value| !value.is_empty()) {
                 return Some(value.into());
             }
             if kind == "submit" {
@@ -1740,7 +1747,7 @@ impl Context<'_> {
             }
         }
         if kind == "image" {
-            if let Some(alt) = attr(node, "alt").filter(|value| !value.is_empty()) {
+            if let Some(alt) = attr(self.doc, node, "alt").filter(|value| !value.is_empty()) {
                 return Some(alt.into());
             }
         }
@@ -1748,13 +1755,13 @@ impl Context<'_> {
     }
 
     /// Labels a form control: `<label for>`, an ancestor `<label>`, then placeholder text.
-    fn control_label(&self, node: &Node, name: &str) -> Option<String> {
+    fn control_label(&self, node: NodeId, name: &str) -> Option<String> {
         if !matches!(name, "input" | "textarea" | "select") {
             return None;
         }
-        let labelled = attr(node, "id")
+        let labelled = attr(self.doc, node, "id")
             .and_then(|id| self.index.label_for.get(id))
-            .and_then(|id| self.doc.get_node(*id));
+            .copied();
         if let Some(label) = labelled {
             let text = self.text_from_subtree(label, None);
             if !text.is_empty() {
@@ -1768,13 +1775,13 @@ impl Context<'_> {
         if name == "select" {
             return None;
         }
-        attr(node, "placeholder")
+        attr(self.doc, node, "placeholder")
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     }
 
     /// `<legend>`, `<caption>`, `<figcaption>` and `<title>` name their parent.
-    fn child_caption_name(&self, node: &Node, name: &str) -> Option<String> {
+    fn child_caption_name(&self, node: NodeId, name: &str) -> Option<String> {
         let child_name = match name {
             "fieldset" => "legend",
             "table" => "caption",
@@ -1782,16 +1789,16 @@ impl Context<'_> {
             "svg" => "title",
             _ => return None,
         };
-        let child = node
-            .children()
-            .iter()
-            .filter_map(|id| self.doc.get_node(id))
-            .find(|child| tag(child) == child_name)?;
+        let child = self
+            .doc
+            .children(node)
+            .into_iter()
+            .find(|&child| tag(self.doc, child) == child_name)?;
         Some(self.text_from_subtree(child, None))
     }
 
     /// Roles whose name may be taken from their subtree.
-    fn content_name(&self, node: &Node, name: &str) -> Option<String> {
+    fn content_name(&self, node: NodeId, name: &str) -> Option<String> {
         let names_from_contents = matches!(
             name,
             "a" | "button"
@@ -1809,7 +1816,7 @@ impl Context<'_> {
                 | "label"
                 | "legend"
         ) || matches!(
-            role_attribute(node),
+            role_attribute(self.doc, node),
             "button"
                 | "cell"
                 | "checkbox"
@@ -1836,21 +1843,21 @@ impl Context<'_> {
         (!text.is_empty()).then_some(text)
     }
 
-    fn description(&self, node: &Node) -> String {
-        if let Some(value) = attr(node, "aria-describedby").filter(|v| !v.is_empty()) {
+    fn description(&self, node: NodeId) -> String {
+        if let Some(value) = attr(self.doc, node, "aria-describedby").filter(|v| !v.is_empty()) {
             let text = self.referenced_text(value);
             if !text.is_empty() {
                 return text;
             }
         }
-        attr(node, "aria-description")
+        attr(self.doc, node, "aria-description")
             .map(js_trim)
             .unwrap_or("")
             .into()
     }
 
     /// The label of the option a closed `<select>` shows: live state first, then markup.
-    fn selected_option(&self, select: &Node) -> Option<String> {
+    fn selected_option(&self, select: NodeId) -> Option<String> {
         let options = self.select_options(select);
         let chosen = match self.live_selection(&options) {
             Some(live) => live,
@@ -1862,21 +1869,16 @@ impl Context<'_> {
     }
 
     /// Every `<option>` in the select, including the ones inside `<optgroup>`s.
-    fn select_options<'s>(&'s self, select: &Node) -> Vec<&'s Node> {
+    fn select_options(&self, select: NodeId) -> Vec<NodeId> {
         let mut options = Vec::new();
-        for child in select
-            .children()
-            .iter()
-            .filter_map(|id| self.doc.get_node(id))
-        {
-            match tag(child).as_str() {
+        for child in self.doc.children(select) {
+            match tag(self.doc, child).as_str() {
                 "option" => options.push(child),
                 "optgroup" => options.extend(
-                    child
-                        .children()
-                        .iter()
-                        .filter_map(|id| self.doc.get_node(id))
-                        .filter(|node| tag(node) == "option"),
+                    self.doc
+                        .children(child)
+                        .into_iter()
+                        .filter(|&node| tag(self.doc, node) == "option"),
                 ),
                 _ => {}
             }
@@ -1886,10 +1888,10 @@ impl Context<'_> {
 
     /// The live selection. `None` means the request carried no state for these options;
     /// `Some(None)` means it did, and nothing was selected.
-    fn live_selection<'s>(&'s self, options: &[&'s Node]) -> Option<Option<&'s Node>> {
+    fn live_selection(&self, options: &[NodeId]) -> Option<Option<NodeId>> {
         let tracked = options
             .iter()
-            .any(|node| self.index.selected.contains_key(&self.id(node.id())));
+            .any(|&node| self.index.selected.contains_key(&self.id(node)));
         if !tracked {
             return None;
         }
@@ -1897,39 +1899,34 @@ impl Context<'_> {
             options
                 .iter()
                 .copied()
-                .find(|node| self.index.selected.get(&self.id(node.id())) == Some(&true)),
+                .find(|&node| self.index.selected.get(&self.id(node)) == Some(&true)),
         )
     }
 
-    fn marked_option<'s>(&self, options: &[&'s Node]) -> Option<&'s Node> {
+    fn marked_option(&self, options: &[NodeId]) -> Option<NodeId> {
         options
             .iter()
             .rev()
             .copied()
-            .find(|node| attr(node, "selected").is_some())
+            .find(|&node| attr(self.doc, node, "selected").is_some())
     }
 
     /// A dropdown with no selection shows its first enabled option; a listbox shows none.
-    fn default_selected_option<'s>(&'s self, select: &Node) -> Option<&'s Node> {
-        if js_parse_int(attr(select, "size").unwrap_or("")) > 1.0 {
+    fn default_selected_option(&self, select: NodeId) -> Option<NodeId> {
+        if js_parse_int(attr(self.doc, select, "size").unwrap_or("")) > 1.0 {
             return None;
         }
-        for child in select
-            .children()
-            .iter()
-            .filter_map(|id| self.doc.get_node(id))
-        {
-            if attr(child, "disabled").is_some() {
+        for child in self.doc.children(select) {
+            if attr(self.doc, child, "disabled").is_some() {
                 continue;
             }
-            match tag(child).as_str() {
+            match tag(self.doc, child).as_str() {
                 "option" => return Some(child),
                 "optgroup" => {
-                    let option = child
-                        .children()
-                        .iter()
-                        .filter_map(|id| self.doc.get_node(id))
-                        .find(|node| tag(node) == "option" && attr(node, "disabled").is_none());
+                    let option = self.doc.children(child).into_iter().find(|&node| {
+                        tag(self.doc, node) == "option"
+                            && attr(self.doc, node, "disabled").is_none()
+                    });
                     if option.is_some() {
                         return option;
                     }
@@ -1940,35 +1937,35 @@ impl Context<'_> {
         None
     }
 
-    fn option_label(&self, option: &Node) -> String {
-        attr(option, "label")
+    fn option_label(&self, option: NodeId) -> String {
+        attr(self.doc, option, "label")
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| self.text_from_subtree(option, None))
     }
 
-    fn value(&self, node: &Node, name: &str) -> Option<Value> {
-        let live = self.index.values.get(&self.id(node.id()));
+    fn value(&self, node: NodeId, name: &str) -> Option<Value> {
+        let live = self.index.values.get(&self.id(node));
         if name == "input" {
-            if matches!(input_type(node).as_str(), "range" | "number") {
+            if matches!(input_type(self.doc, node).as_str(), "range" | "number") {
                 let value = live
                     .map(FormValue::as_lossy_str)
-                    .or_else(|| attr(node, "value").map(Cow::Borrowed));
+                    .or_else(|| attr(self.doc, node, "value").map(Cow::Borrowed));
                 if let Some(value) = value.filter(|value| !value.is_empty()) {
                     return Some(number_value("number", js_number(&value)));
                 }
             } else if let Some(value) = live {
                 return Some(form_string_value("string", value));
-            } else if let Some(value) = attr(node, "value") {
+            } else if let Some(value) = attr(self.doc, node, "value") {
                 return Some(string_value("string", value));
             }
         }
-        if name == "select" && attr(node, "multiple").is_none() {
+        if name == "select" && attr(self.doc, node, "multiple").is_none() {
             if let Some(label) = self.selected_option(node) {
                 return Some(string_value("string", label));
             }
         }
-        if attr(node, "contenteditable").is_some_and(|v| v.to_lowercase() != "false") {
+        if attr(self.doc, node, "contenteditable").is_some_and(|v| v.to_lowercase() != "false") {
             return Some(string_value("string", self.text_from_subtree(node, None)));
         }
         if name == "textarea" {
@@ -1980,20 +1977,20 @@ impl Context<'_> {
                 return Some(string_value("string", text));
             }
         }
-        if let Some(value) = attr(node, "aria-valuenow")
+        if let Some(value) = attr(self.doc, node, "aria-valuenow")
             .map(js_number)
             .filter(|n| n.is_finite())
         {
             return Some(number_value("number", value));
         }
-        attr(node, "aria-valuetext")
+        attr(self.doc, node, "aria-valuetext")
             .filter(|v| !v.is_empty())
             .map(|v| string_value("string", v))
     }
 
     fn properties(
         &self,
-        node: &Node,
+        node: NodeId,
         name: &str,
         role: &str,
         inherited: Inherited,
@@ -2010,7 +2007,7 @@ impl Context<'_> {
     fn identity_properties(
         &self,
         out: &mut Vec<Property>,
-        node: &Node,
+        node: NodeId,
         name: &str,
         role: &str,
         inherited: Inherited,
@@ -2024,7 +2021,7 @@ impl Context<'_> {
                 ));
             }
         }
-        let aria_level = attr(node, "aria-level");
+        let aria_level = attr(self.doc, node, "aria-level");
         if let Some(level) = aria_level.map(js_number).filter(|level| level.is_finite()) {
             out.push(Property::new("level", number_value("integer", level)));
         }
@@ -2040,7 +2037,7 @@ impl Context<'_> {
             _ if name == "img" => Some("src"),
             _ => None,
         };
-        if let Some(raw) = url_attribute.and_then(|attribute| attr(node, attribute)) {
+        if let Some(raw) = url_attribute.and_then(|attribute| attr(self.doc, node, attribute)) {
             let resolved = abs_url(raw, &self.index.base_url);
             let url = if resolved.is_empty() {
                 raw.to_string()
@@ -2054,7 +2051,7 @@ impl Context<'_> {
         // option keeps the focusability its own select decides (option_focusable).
         let is_focusable = match name {
             "option" => self.option_focusable(node),
-            _ => inherited.disabled_fieldsets == 0 && focusable(node, name),
+            _ => inherited.disabled_fieldsets == 0 && focusable(self.doc, node, name),
         };
         if is_focusable {
             out.push(Property::new(
@@ -2064,12 +2061,12 @@ impl Context<'_> {
         }
         // html and body are skipped: pages hang delegated listeners there, and a clickable root
         // claims every click. A framework's root container (React's div#root) is still flagged.
-        if !matches!(name, "html" | "body") && self.index.clickable.contains(&self.id(node.id())) {
+        if !matches!(name, "html" | "body") && self.index.clickable.contains(&self.id(node)) {
             out.push(Property::new("clickable", bool_value("boolean", true)));
         }
 
-        if let Some(key) = attr(node, "accesskey").filter(|value| !value.is_empty()) {
-            if attr(node, "aria-keyshortcuts").is_none_or(str::is_empty) {
+        if let Some(key) = attr(self.doc, node, "accesskey").filter(|value| !value.is_empty()) {
+            if attr(self.doc, node, "aria-keyshortcuts").is_none_or(str::is_empty) {
                 out.push(Property::new(
                     "keyshortcuts",
                     string_value("string", format!("Ctrl+Alt+{key}")),
@@ -2082,7 +2079,7 @@ impl Context<'_> {
     fn state_properties(
         &self,
         out: &mut Vec<Property>,
-        node: &Node,
+        node: NodeId,
         name: &str,
         inherited: Inherited,
     ) {
@@ -2098,21 +2095,21 @@ impl Context<'_> {
             ("atomic", "aria-atomic"),
             ("busy", "aria-busy"),
         ] {
-            match attr(node, aria) {
+            match attr(self.doc, node, aria) {
                 Some("true") => out.push(Property::new(property, bool_value("boolean", true))),
                 Some("false") => out.push(Property::new(property, bool_value("boolean", false))),
                 _ => {}
             }
         }
         for (property, aria) in [("checked", "aria-checked"), ("pressed", "aria-pressed")] {
-            if let Some(value @ ("true" | "false" | "mixed")) = attr(node, aria) {
+            if let Some(value @ ("true" | "false" | "mixed")) = attr(self.doc, node, aria) {
                 out.push(Property::new(property, string_value("tristate", value)));
             }
         }
 
         if matches!(name, "input" | "textarea" | "select" | "button") {
             for property in ["disabled", "required", "readonly"] {
-                if attr(node, property).is_some() {
+                if attr(self.doc, node, property).is_some() {
                     out.push(Property::new(property, bool_value("boolean", true)));
                 }
             }
@@ -2122,31 +2119,32 @@ impl Context<'_> {
         let inherited_disabled = inherited.disabled_fieldsets > 0
             || (inherited.disabled_choice && matches!(name, "option" | "optgroup"))
             || inherited.aria_disabled;
-        if inherited_disabled && attr(node, "disabled").is_none() && takes_disabled(name) {
+        if inherited_disabled && attr(self.doc, node, "disabled").is_none() && takes_disabled(name)
+        {
             out.push(Property::new("disabled", bool_value("boolean", true)));
         }
-        if name == "option" && attr(node, "disabled").is_some() {
+        if name == "option" && attr(self.doc, node, "disabled").is_some() {
             out.push(Property::new("disabled", bool_value("boolean", true)));
         }
-        if name == "input" && matches!(input_type(node).as_str(), "checkbox" | "radio") {
-            let checked = self.index.checked.get(&self.id(node.id())).copied();
-            let checked = checked.unwrap_or_else(|| attr(node, "checked").is_some());
+        if name == "input" && matches!(input_type(self.doc, node).as_str(), "checkbox" | "radio") {
+            let checked = self.index.checked.get(&self.id(node)).copied();
+            let checked = checked.unwrap_or_else(|| attr(self.doc, node, "checked").is_some());
             out.push(Property::new(
                 "checked",
                 string_value("tristate", if checked { "true" } else { "false" }),
             ));
         }
         if name == "option"
-            && attr(node, "aria-selected").is_none()
+            && attr(self.doc, node, "aria-selected").is_none()
             && self.option_is_selected(node)
         {
             out.push(Property::new("selected", bool_value("boolean", true)));
         }
-        if name == "details" && attr(node, "open").is_some() {
+        if name == "details" && attr(self.doc, node, "open").is_some() {
             out.push(Property::new("expanded", bool_value("boolean", true)));
         }
-        if let Some(value) =
-            attr(node, "aria-haspopup").filter(|value| !value.is_empty() && *value != "false")
+        if let Some(value) = attr(self.doc, node, "aria-haspopup")
+            .filter(|value| !value.is_empty() && *value != "false")
         {
             out.push(Property::new(
                 "hasPopup",
@@ -2156,7 +2154,7 @@ impl Context<'_> {
     }
 
     /// ARIA value and position attributes, then a range input's own bounds.
-    fn value_properties(&self, out: &mut Vec<Property>, node: &Node, name: &str) {
+    fn value_properties(&self, out: &mut Vec<Property>, node: NodeId, name: &str) {
         for (property, aria) in [
             ("keyshortcuts", "aria-keyshortcuts"),
             ("roledescription", "aria-roledescription"),
@@ -2167,7 +2165,7 @@ impl Context<'_> {
             ("placeholder", "aria-placeholder"),
             ("valuetext", "aria-valuetext"),
         ] {
-            if let Some(value) = attr(node, aria).filter(|value| !value.is_empty()) {
+            if let Some(value) = attr(self.doc, node, aria).filter(|value| !value.is_empty()) {
                 out.push(Property::new(property, string_value("string", value)));
             }
         }
@@ -2185,7 +2183,7 @@ impl Context<'_> {
             ("colspan", "aria-colspan"),
             ("rowspan", "aria-rowspan"),
         ] {
-            if let Some(value) = attr(node, aria)
+            if let Some(value) = attr(self.doc, node, aria)
                 .map(js_number)
                 .filter(|value| value.is_finite())
             {
@@ -2193,7 +2191,7 @@ impl Context<'_> {
             }
         }
 
-        if name == "input" && matches!(input_type(node).as_str(), "range" | "number") {
+        if name == "input" && matches!(input_type(self.doc, node).as_str(), "range" | "number") {
             // HTML-AAM declares no conflict for these, so Core-AAM keeps the ARIA value: Chrome
             // reports aria-valuemin over min, where native checked wins over aria-checked.
             for (property, attribute, aria) in [
@@ -2201,10 +2199,10 @@ impl Context<'_> {
                 ("valuemax", "max", "aria-valuemax"),
                 ("valuenow", "value", ""),
             ] {
-                if !aria.is_empty() && attr(node, aria).is_some() {
+                if !aria.is_empty() && attr(self.doc, node, aria).is_some() {
                     continue;
                 }
-                if let Some(value) = attr(node, attribute)
+                if let Some(value) = attr(self.doc, node, attribute)
                     .map(js_number)
                     .filter(|value| value.is_finite())
                 {
@@ -2214,24 +2212,25 @@ impl Context<'_> {
         }
     }
 
-    fn option_is_selected(&self, node: &Node) -> bool {
+    fn option_is_selected(&self, node: NodeId) -> bool {
         self.index
             .selected
-            .get(&self.id(node.id()))
+            .get(&self.id(node))
             .copied()
-            .unwrap_or_else(|| attr(node, "selected").is_some())
+            .unwrap_or_else(|| attr(self.doc, node, "selected").is_some())
     }
 
     /// An option of a select is focusable in the tree though the DOM never focuses it. A disabled
     /// option or optgroup takes that away, even with a tabindex; a disabled select does not.
-    fn option_focusable(&self, node: &Node) -> bool {
-        let parent = self.parent(node.id()).and_then(|id| self.doc.get_node(id));
-        let group_disabled = parent
-            .is_some_and(|group| tag(group) == "optgroup" && attr(group, "disabled").is_some());
-        if group_disabled || attr(node, "disabled").is_some() {
+    fn option_focusable(&self, node: NodeId) -> bool {
+        let parent = self.parent(node);
+        let group_disabled = parent.is_some_and(|group| {
+            tag(self.doc, group) == "optgroup" && attr(self.doc, group, "disabled").is_some()
+        });
+        if group_disabled || attr(self.doc, node, "disabled").is_some() {
             return false;
         }
-        self.in_select(node.id()) || focusable(node, "option")
+        self.in_select(node) || focusable(self.doc, node, "option")
     }
 }
 
@@ -2264,15 +2263,15 @@ fn inline_display_none(style: Option<&str>) -> bool {
 }
 
 /// A caption, a header cell, or a cell carrying header attributes marks a data table.
-fn marks_data_table(node: &Node, name: &str) -> bool {
+fn marks_data_table(doc: &Document, id: NodeId, name: &str) -> bool {
     matches!(name, "caption" | "th")
         || (name == "td"
             && ["scope", "headers", "abbr"]
                 .iter()
-                .any(|attribute| attr(node, attribute).is_some()))
+                .any(|attribute| attr(doc, id, attribute).is_some()))
 }
 
-impl Context<'_> {
+impl<'a> Context<'a> {
     // True for an element on the focus path, and for one that was on it when an earlier tree of
     // this document was built: the mark is discarded once, not for as long as focus stays.
     fn drops_aria_hidden(&self, id: u32) -> bool {
@@ -2283,25 +2282,26 @@ impl Context<'_> {
         discarded.contains(&id)
     }
 
-    fn element_status<'a>(&self, node: &'a Node, inherited: Inherited) -> ElementStatus<'a> {
-        let id = self.id(node.id());
-        let name = tag(node);
+    fn element_status(&self, node: NodeId, inherited: Inherited) -> ElementStatus<'a> {
+        let doc = self.doc;
+        let external = self.id(node);
+        let name = tag(doc, node);
 
         // Chrome drops aria-hidden on the focused element and its ancestors for good: a modal
         // inside an app root its modal manager marks aria-hidden stays exposed from then on.
-        let marked = attr(node, "aria-hidden") == Some("true");
-        let self_aria = marked && !self.drops_aria_hidden(id);
+        let marked = attr(doc, node, "aria-hidden") == Some("true");
+        let self_aria = marked && !self.drops_aria_hidden(external);
         if !marked {
-            self.discarded_aria_hidden.borrow_mut().remove(&id); // a later mark counts anew
+            self.discarded_aria_hidden.borrow_mut().remove(&external); // a later mark counts anew
         }
         let aria_hidden = inherited.aria_hidden || self_aria;
-        let no_box = self.has_no_box(node, &name, id);
+        let no_box = self.has_no_box(node, &name, external);
         let subtree_hidden = inherited.hidden || aria_hidden || no_box;
-        let hidden = subtree_hidden || self.index.invisible.contains(&id);
+        let hidden = subtree_hidden || self.index.invisible.contains(&external);
 
-        let explicit = role_attribute(node);
+        let explicit = role_attribute(doc, node);
         let role = if explicit.is_empty() {
-            implicit_role(node, &name)
+            implicit_role(doc, node, &name)
         } else {
             explicit
         };
@@ -2337,13 +2337,13 @@ impl Context<'_> {
             next.layout_table = layout_table;
         }
         next.list_depth += usize::from(name == "ul" || name == "ol");
-        let self_disabled = attr(node, "disabled").is_some();
+        let self_disabled = attr(doc, node, "disabled").is_some();
         next.disabled_fieldsets += u32::from(name == "fieldset" && self_disabled);
         if name == "legend" && self.escapes_disabled_fieldset(node) {
             next.disabled_fieldsets = next.disabled_fieldsets.saturating_sub(1);
         }
         next.disabled_choice |= matches!(name.as_str(), "select" | "optgroup") && self_disabled;
-        match attr(node, "aria-disabled") {
+        match attr(doc, node, "aria-disabled") {
             Some("true") => next.aria_disabled = true,
             Some("false") => next.aria_disabled = false,
             _ => {}
@@ -2360,64 +2360,60 @@ impl Context<'_> {
     }
 
     /// HTML disables a `<fieldset disabled>`'s descendants except those in its first `<legend>`.
-    fn escapes_disabled_fieldset(&self, node: &Node) -> bool {
-        let Some(parent) = node.parent_id().and_then(|id| self.doc.get_node(id)) else {
+    fn escapes_disabled_fieldset(&self, node: NodeId) -> bool {
+        let Some(parent) = self.parent(node) else {
             return false;
         };
-        if tag(parent).as_str() != "fieldset" || attr(parent, "disabled").is_none() {
+        if tag(self.doc, parent) != "fieldset" || attr(self.doc, parent, "disabled").is_none() {
             return false;
         }
-        parent
-            .children()
-            .iter()
-            .filter_map(|id| self.doc.get_node(id))
-            .find(|child| tag(child).as_str() == "legend")
-            .is_some_and(|first| first.id() == node.id())
+        self.doc
+            .children(parent)
+            .into_iter()
+            .find(|&child| tag(self.doc, child) == "legend")
+            .is_some_and(|first| first == node)
     }
 
     /// Whether the element lays out no box of its own.
-    fn has_no_box(&self, node: &Node, name: &str, id: u32) -> bool {
+    fn has_no_box(&self, node: NodeId, name: &str, id: u32) -> bool {
         // An option inside a `<select>` still has an AX node when CSS hides it.
         let hidden_option = name == "option"
-            && self.in_select(node.id())
-            && !inline_display_none(attr(node, "style"));
+            && self.in_select(node)
+            && !inline_display_none(attr(self.doc, node, "style"));
         let hidden_input = name == "input"
-            && attr(node, "type").is_some_and(|value| js_trim(value).to_lowercase() == "hidden");
+            && attr(self.doc, node, "type")
+                .is_some_and(|value| js_trim(value).to_lowercase() == "hidden");
         (self.index.display_none.contains(&id) && !hidden_option)
             || hidden_input
-            || attr(node, "hidden").is_some()
+            || attr(self.doc, node, "hidden").is_some()
     }
 
     /// A table is a layout table unless something below marks it as real data.
-    fn is_layout_table(&self, node: &Node) -> bool {
-        if attr(node, "summary").is_some() {
+    fn is_layout_table(&self, node: NodeId) -> bool {
+        if attr(self.doc, node, "summary").is_some() {
             return false;
         }
-        let mut stack = vec![(node.id(), 0)];
+        let mut stack = vec![(node, 0)];
         while let Some((id, depth)) = stack.pop() {
             if depth > LAYOUT_TABLE_MAX_DEPTH {
                 continue;
             }
-            let Some(current) = self.doc.get_node(id) else {
+            if self.doc.links(id).is_none() {
                 continue;
-            };
-            for child in current
-                .children()
-                .iter()
-                .filter_map(|id| self.doc.get_node(id))
-            {
-                if !matches!(
-                    child.data,
-                    NodeData::Element(_) | NodeData::AnonymousBlock(_)
-                ) {
+            }
+            for child in self.doc.children(id) {
+                let Some(links) = self.doc.links(child) else {
+                    continue;
+                };
+                if links.kind != NodeKind::Element {
                     continue;
                 }
-                let name = tag(child);
-                if marks_data_table(child, &name) {
+                let name = tag(self.doc, child);
+                if marks_data_table(self.doc, child, &name) {
                     return false;
                 }
                 if name != "table" {
-                    stack.push((child.id(), depth + 1));
+                    stack.push((child, depth + 1));
                 }
             }
         }
@@ -2435,7 +2431,7 @@ impl Context<'_> {
         out.push_str(",\"value\":");
         write_value(out, &string_value("string", &self.req.url));
         out.push_str(",\"backendDOMNodeId\":");
-        out.push_str(&self.id(self.doc.root_node().id()).to_string());
+        out.push_str(&self.id(self.doc.root()).to_string());
         out.push_str(",\"frameId\":");
         write_string(out, &self.req.frame_id);
         out.push_str(",\"childIds\":[");
@@ -2473,14 +2469,14 @@ impl Context<'_> {
         let depth_limit = self.req.depth_limit();
         let mut stack = initial_stack(self.doc, depth_limit);
         while let Some(frame) = self.next_cursor_frame(&mut stack) {
-            let Some(node) = self.doc.get_node(frame.id) else {
+            if self.doc.links(frame.id).is_none() {
                 continue;
-            };
+            }
             out.push_str(",");
             let (has_children, inherited) =
-                self.write_node(out, node, frame.parent, frame.inherited);
+                self.write_node(out, frame.id, frame.parent, frame.inherited);
             if has_children && depth_limit.is_none_or(|limit| frame.depth < limit) {
-                stack.push(ChildCursor::new(node.id(), inherited));
+                stack.push(ChildCursor::new(frame.id, inherited));
             }
         }
         out.push_str("]}");
@@ -2488,14 +2484,17 @@ impl Context<'_> {
 
     fn build_parent(&self, id: NodeId) -> Option<NodeId> {
         let parent = self.parent(id)?;
-        if parent == self.doc.root_node().id() {
+        if parent == self.doc.root() {
             return None;
         }
-        let parent_node = self.doc.get_node(parent)?;
-        Some(match &parent_node.data {
-            NodeData::ShadowRoot(shadow) => shadow.host,
-            _ => parent,
-        })
+        if self.doc.links(parent).is_none() {
+            return None;
+        }
+        Some(
+            self.doc
+                .shadow_root_data(parent)
+                .map_or(parent, |shadow| shadow.host),
+        )
     }
 
     fn frames_for(&self, external: u32) -> Option<Vec<BuildFrame>> {
@@ -2508,7 +2507,7 @@ impl Context<'_> {
             if blocked {
                 return None;
             }
-            let node = self.doc.get_node(id)?;
+            self.doc.links(id)?;
             frames.push(BuildFrame {
                 id,
                 parent,
@@ -2517,10 +2516,10 @@ impl Context<'_> {
                     .unwrap_or(u32::MAX)
                     .saturating_add(1),
             });
-            if matches!(node.data, NodeData::Text(_)) {
+            if self.doc.is_text_node(id) {
                 blocked = true;
             } else {
-                let status = self.element_status(node, inherited);
+                let status = self.element_status(id, inherited);
                 blocked = status.no_box;
                 inherited = status.next;
             }
@@ -2534,8 +2533,8 @@ impl Context<'_> {
         let mut id = self.resolve(external)?;
         let mut path = Vec::new();
         loop {
-            let node = self.doc.get_node(id)?;
-            if !is_buildable(node) {
+            self.doc.links(id)?;
+            if !is_buildable(self.doc, id) {
                 return None;
             }
             path.push(id);
@@ -2544,24 +2543,24 @@ impl Context<'_> {
             };
             id = parent;
         }
-        if !self.doc.root_node().children().contains(id) {
+        if !self.doc.children(self.doc.root()).contains(&id) {
             return None;
         }
         Some(path)
     }
 
     fn child_frames(&self, frame: BuildFrame) -> Vec<BuildFrame> {
-        let Some(node) = self.doc.get_node(frame.id) else {
-            return Vec::new();
-        };
-        if matches!(node.data, NodeData::Text(_)) {
+        if self.doc.links(frame.id).is_none() {
             return Vec::new();
         }
-        let status = self.element_status(node, frame.inherited);
+        if self.doc.is_text_node(frame.id) {
+            return Vec::new();
+        }
+        let status = self.element_status(frame.id, frame.inherited);
         if status.no_box {
             return Vec::new();
         }
-        self.children(node)
+        self.children(frame.id)
             .into_iter()
             .map(|id| BuildFrame {
                 id,
@@ -2573,20 +2572,21 @@ impl Context<'_> {
     }
 
     fn query_matches(&self, frame: BuildFrame) -> bool {
-        let Some(node) = self.doc.get_node(frame.id) else {
+        if self.doc.links(frame.id).is_none() {
             return false;
-        };
-        let (role, name) = if let NodeData::Text(text) = &node.data {
+        }
+        let (role, name) = if self.doc.is_text_node(frame.id) {
             if frame.inherited.hidden || frame.inherited.text_hidden {
                 return false;
             }
-            ("StaticText", collapse(&text.content))
+            let text = self.doc.text(frame.id).unwrap_or("");
+            ("StaticText", collapse(text))
         } else {
-            let status = self.element_status(node, frame.inherited);
+            let status = self.element_status(frame.id, frame.inherited);
             if status.reason.is_some() {
                 return false;
             }
-            (status.role, self.name(node, &status.tag_name))
+            (status.role, self.name(frame.id, &status.tag_name))
         };
         self.req
             .role
@@ -2711,11 +2711,11 @@ impl Context<'_> {
     }
 
     fn emit_frame<S: JsonSink>(&self, out: &mut S, first: &mut bool, frame: BuildFrame) {
-        if let Some(node) = self.doc.get_node(frame.id) {
+        if self.doc.links(frame.id).is_some() {
             if !*first {
                 out.push_str(",");
             }
-            self.write_node(out, node, frame.parent, frame.inherited);
+            self.write_node(out, frame.id, frame.parent, frame.inherited);
             *first = false;
         }
     }
@@ -2773,17 +2773,18 @@ impl Context<'_> {
     fn write_node<S: JsonSink>(
         &self,
         out: &mut S,
-        node: &Node,
+        node: NodeId,
         parent: Option<NodeId>,
         inherited: Inherited,
     ) -> (bool, Inherited) {
         out.node();
-        let id = self.id(node.id());
+        let id = self.id(node);
         out.push_str("{\"nodeId\":");
         write_string(out, &id.to_string());
 
-        if let NodeData::Text(text) = &node.data {
-            self.write_text_node(out, node.id(), parent, inherited, id, &text.content);
+        if self.doc.is_text_node(node) {
+            let content = self.doc.text(node).unwrap_or("");
+            self.write_text_node(out, node, parent, inherited, id, content);
             out.push_str("}");
             return (false, inherited);
         }
@@ -2791,8 +2792,8 @@ impl Context<'_> {
         let status = self.element_status(node, inherited);
         self.write_element_node(out, node, parent, id, &status, inherited);
         let has_children = self.write_child_ids(out, node, status.no_box);
-        if self.index.root_ax == Some(node.id()) {
-            self.write_parent(out, node.id(), parent);
+        if self.index.root_ax == Some(node) {
+            self.write_parent(out, node, parent);
         }
         out.push_str("}");
         (has_children, status.next)
@@ -2836,7 +2837,7 @@ impl Context<'_> {
     fn write_element_node<S: JsonSink>(
         &self,
         out: &mut S,
-        node: &Node,
+        node: NodeId,
         parent: Option<NodeId>,
         id: u32,
         status: &ElementStatus<'_>,
@@ -2855,8 +2856,8 @@ impl Context<'_> {
             Some(reason) => self.write_ignored(out, reason),
             None => self.write_element_ax(out, node, status, inherited),
         }
-        if self.index.root_ax != Some(node.id()) {
-            self.write_parent(out, node.id(), parent);
+        if self.index.root_ax != Some(node) {
+            self.write_parent(out, node, parent);
         }
     }
 
@@ -2864,7 +2865,7 @@ impl Context<'_> {
     fn write_element_ax<S: JsonSink>(
         &self,
         out: &mut S,
-        node: &Node,
+        node: NodeId,
         status: &ElementStatus<'_>,
         inherited: Inherited,
     ) {
@@ -2905,19 +2906,19 @@ impl Context<'_> {
     }
 
     /// Writes the child id list and reports whether the node has any.
-    fn write_child_ids<S: JsonSink>(&self, out: &mut S, node: &Node, no_box: bool) -> bool {
+    fn write_child_ids<S: JsonSink>(&self, out: &mut S, node: NodeId, no_box: bool) -> bool {
         let mut child_index = 0;
         let first_child = if no_box {
             None
         } else {
-            self.next_buildable_child(node.id(), &mut child_index)
+            self.next_buildable_child(node, &mut child_index)
         };
         let Some(first_child) = first_child else {
             return false;
         };
         out.push_str(",\"childIds\":[");
         write_string(out, &self.id(first_child).to_string());
-        while let Some(child) = self.next_buildable_child(node.id(), &mut child_index) {
+        while let Some(child) = self.next_buildable_child(node, &mut child_index) {
             out.push_str(",");
             write_string(out, &self.id(child).to_string());
         }

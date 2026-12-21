@@ -14,15 +14,20 @@ fn insert_before_an_unregistered_anchor_appends() {
 <html><head><style>.a { color: red; }</style></head><body><p class="a">x</p></body></html>"##;
     let dom = DomHandle::new(html, "https://test.example/");
     dom.resolve_layout();
-    let mut doc = dom.doc.borrow_mut();
-    let doc = doc.as_mut();
-    let before = doc.stylist.sheet_count(Origin::Author);
-    let ghost = doc.make_stylesheet(".ghost { color: blue; }", Origin::Author);
-    let sheet = doc.make_stylesheet(".b { color: green; }", Origin::Author);
-    let lock = sheet.0.shared_lock.clone();
-    doc.stylist
-        .insert_stylesheet_before(sheet, ghost, &lock.read());
-    assert_eq!(doc.stylist.sheet_count(Origin::Author), before + 1);
+    let mut doc = dom.doc_for_test().borrow_mut();
+    let before = doc.dom.stylist().sheet_count(Origin::Author);
+    let root = doc.dom.root();
+    let head = doc
+        .dom
+        .query_selector(root, "head")
+        .expect("selector parses")
+        .expect("head exists");
+    // An out-of-range index is WaveDoc's unregistered anchor: the sheet appends.
+    assert!(doc
+        .dom
+        .insert_stylesheet_at(head, ".b { color: green; }", None, usize::MAX));
+    assert_eq!(doc.dom.stylist().sheet_count(Origin::Author), before + 1);
+    assert_eq!(doc.dom.author_stylesheets().count(), before + 1);
 }
 
 #[test]

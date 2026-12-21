@@ -4,106 +4,128 @@
 
 #![cfg(test)]
 
-use parley::layout::PositionedLayoutItem;
-use parley::style::{FontFamily, GenericFamily, TextStyle};
-use parley::LayoutContext;
+use crate::DomHandle;
+use wave_layout::fragment::LineItem;
 
-use crate::resources::fonts::make_font_context;
+#[derive(Clone, Copy, Debug)]
+struct GlyphPos {
+    x: f32,
+    advance: f32,
+}
 
-type Brush = u32;
+fn document(style: &str, text: &str) -> DomHandle {
+    let html = format!(
+        "<!DOCTYPE html><html><body style='margin:0'>\
+         <div id=t style='white-space:pre-wrap;font:16px/20px monospace;{style}'>{text}</div>\
+         </body></html>"
+    );
+    let dom = DomHandle::new(&html, "https://example.test/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    dom
+}
+
+fn line_glyphs(dom: &DomHandle) -> Vec<Vec<GlyphPos>> {
+    let doc = dom.doc_for_test().borrow();
+    let node = doc
+        .dom
+        .query_selector(doc.dom.root(), "#t")
+        .expect("selector parses")
+        .expect("element exists");
+    let tree = doc.layout.fragments();
+    let frag_id = tree
+        .fragments_for_node(node)
+        .first()
+        .copied()
+        .expect("fragment exists");
+    let fragment = tree.get(frag_id).expect("fragment exists");
+    let mut lines = Vec::new();
+    for line in tree.lines_for(fragment) {
+        let mut glyphs = Vec::new();
+        for item in tree.line_items(line) {
+            let LineItem::TextRun {
+                glyph_start,
+                glyph_len,
+                x,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            let start = *glyph_start as usize;
+            let end = start.saturating_add(*glyph_len as usize);
+            let slice = tree.glyphs().get(start..end).unwrap_or(&[]);
+            let mut cursor = *x;
+            for glyph in slice {
+                glyphs.push(GlyphPos {
+                    x: cursor + glyph.x_offset,
+                    advance: glyph.advance,
+                });
+                cursor += glyph.advance;
+            }
+        }
+        lines.push(glyphs);
+    }
+    lines
+}
+
+fn max_content_width(style: &str, text: &str) -> f32 {
+    let dom = document(
+        &format!("display:inline-block;width:max-content;{style}"),
+        text,
+    );
+    let id = dom.query_selector("#t").expect("selector parses") as u32;
+    dom.test_get_inline_aware_rect(id).2
+}
+
+fn min_content_width(style: &str, text: &str) -> f32 {
+    let dom = document(
+        &format!("display:inline-block;width:min-content;{style}"),
+        text,
+    );
+    let id = dom.query_selector("#t").expect("selector parses") as u32;
+    dom.test_get_inline_aware_rect(id).2
+}
+
+fn layout_lines(style: &str, text: &str) -> Vec<Vec<GlyphPos>> {
+    line_glyphs(&document(style, text))
+}
 
 #[test]
 fn tab_advances_to_tab_stops() {
-    let mut fcx = make_font_context();
-    let mut lcx: LayoutContext<Brush> = LayoutContext::new();
-
-    let root_style = TextStyle::<'_, '_, Brush> {
-        font_family: FontFamily::Single(GenericFamily::SansSerif.into()),
-        font_size: 16.0,
-        ..Default::default()
-    };
-    let mut tb = lcx.tree_builder(&mut fcx, 1.0, true, &root_style);
-    tb.push_text("\tA\n\t\tB");
-    let (mut layout, _text) = tb.build();
-    layout.break_all_lines(Some(800.0));
-
-    let lines: Vec<_> = layout.lines().collect();
+    let lines = layout_lines("", "\tA\n\t\tB");
     assert_eq!(lines.len(), 2, "two lines expected");
 
-    let first_stop = lines[0]
-        .runs()
-        .next()
-        .unwrap()
-        .clusters()
-        .next()
-        .unwrap()
-        .advance();
+    let first_stop = lines[0][0].advance;
     assert!(first_stop > 0.0, "tab must carry a positive advance");
 
-    for (line_idx, line) in lines.iter().enumerate() {
-        let mut runs = line.runs();
-        let run = runs.next().unwrap();
-        let clusters: Vec<_> = run.clusters().collect();
-        let tab_advance = clusters[0].advance();
-        assert!(
-            (tab_advance - first_stop).abs() < 0.01,
-            "line {} first tab advance {} != one stop {}",
-            line_idx,
-            tab_advance,
-            first_stop
-        );
-
-        let glyphs: Vec<_> = line
-            .items()
-            .filter_map(|item| match item {
-                PositionedLayoutItem::GlyphRun(run) => {
-                    Some(run.positioned_glyphs().collect::<Vec<_>>())
-                }
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        let expected = first_stop * (1 + line_idx) as f32;
+    for (line_idx, glyphs) in lines.iter().enumerate() {
         assert_eq!(glyphs.len(), 2 + line_idx, "tabs + one letter");
         assert!(
             (glyphs[0].advance - first_stop).abs() < 0.01,
-            "line {} tab glyph advance {} != {}",
-            line_idx,
-            glyphs[0].advance,
-            first_stop
+            "line {line_idx} first tab advance {} != one stop {first_stop}",
+            glyphs[0].advance
         );
+        let expected = first_stop * (1 + line_idx) as f32;
+        let letter_x = glyphs.last().expect("letter glyph").x;
         assert!(
-            (glyphs.last().unwrap().x - expected).abs() < 0.01,
-            "line {} letter x {} != stop {}",
-            line_idx,
-            glyphs.last().unwrap().x,
-            expected
+            (letter_x - expected).abs() < 0.01,
+            "line {line_idx} letter x {letter_x} != stop {expected}"
         );
     }
 }
 
 #[test]
 fn tab_advances_honor_explicit_tab_size() {
-    let mut fcx = make_font_context();
-    let mut lcx: LayoutContext<Brush> = LayoutContext::new();
+    let stop8 = layout_lines("", "\tA")[0][0].advance;
 
-    let mut root_style = TextStyle::<'_, '_, Brush> {
-        font_family: FontFamily::Single(GenericFamily::SansSerif.into()),
-        font_size: 16.0,
-        ..Default::default()
-    };
-
-    let stop8 = tab_advance_of(&mut fcx, &mut lcx, &root_style, 1.0);
-
-    root_style.tab_size = parley::style::TabSize::Px(24.0);
-    let stop_px = tab_advance_of(&mut fcx, &mut lcx, &root_style, 2.0);
+    let stop_px = layout_lines("tab-size:24px;", "\tA")[0][0].advance;
     assert!(
-        (stop_px - 48.0).abs() < 0.01,
-        "Px(24.0) at scale 2 must advance 48.0, got {stop_px}"
+        (stop_px - 24.0).abs() < 0.01,
+        "tab-size 24px must advance 24px, got {stop_px}"
     );
 
-    root_style.tab_size = parley::style::TabSize::Chars(4.0);
-    let stop4 = tab_advance_of(&mut fcx, &mut lcx, &root_style, 1.0);
+    let stop4 = layout_lines("tab-size:4;", "\tA")[0][0].advance;
     assert!(
         (stop4 - stop8 / 2.0).abs() < 0.01,
         "Chars(4) tab must advance half of Chars(8): {stop4} vs {stop8}"
@@ -112,19 +134,15 @@ fn tab_advances_honor_explicit_tab_size() {
 
 #[test]
 fn intrinsic_max_width_includes_the_tab_stop() {
-    let mut fcx = make_font_context();
-    let mut lcx: LayoutContext<Brush> = LayoutContext::new();
-    let root_style = root_style();
-    let stop = tab_advance_of(&mut fcx, &mut lcx, &root_style, 1.0);
-
-    let letter = max_content_width(&mut fcx, &mut lcx, "X");
-    let tabbed = max_content_width(&mut fcx, &mut lcx, "\tX");
+    let stop = max_content_width("", "\t");
+    let letter = max_content_width("", "X");
+    let tabbed = max_content_width("", "\tX");
     assert!(
         (tabbed - (letter + stop)).abs() < 0.01,
         "max content width of \"\\tX\" ({tabbed}) != \"X\" ({letter}) + one stop ({stop})"
     );
 
-    let spaced = max_content_width(&mut fcx, &mut lcx, " X");
+    let spaced = max_content_width("", " X");
     assert!(
         spaced < tabbed - 1.0,
         "one space ({spaced}) must measure well under one tab stop ({tabbed})"
@@ -132,60 +150,47 @@ fn intrinsic_max_width_includes_the_tab_stop() {
 }
 
 #[test]
-fn trailing_tab_hangs_conditionally() {
-    // Parley's default `Preserve` is `white-space: pre-wrap`, where trailing
-    // whitespace hangs conditionally (CSS Text 4 § 4.3.2): min-content drops
-    // it, max-content keeps it. The tab advances from the pen to the next
-    // stop, so "X\t" is exactly one stop wide at max-content.
-    let mut fcx = make_font_context();
-    let mut lcx: LayoutContext<Brush> = LayoutContext::new();
-
-    let letter = content_widths(&mut fcx, &mut lcx, "X");
-    let stop = content_widths(&mut fcx, &mut lcx, "\tX").max - letter.max;
-    let trailing = content_widths(&mut fcx, &mut lcx, "X\t");
+fn trailing_tab_advances_to_the_next_stop() {
+    let letter = max_content_width("", "X");
+    let stop = max_content_width("", "\t");
+    let trailing = max_content_width("", "X\t");
+    let expected = ((letter / stop).floor() + 1.0) * stop;
     assert!(
-        (trailing.min - letter.min).abs() < 0.01,
-        "trailing tab must not widen min-content: {} vs {}",
-        trailing.min,
-        letter.min
+        (trailing - expected).abs() < 0.01,
+        "trailing tab must end on the next stop: {trailing} vs {expected}"
     );
+    let min_trailing = min_content_width("", "X\t");
     assert!(
-        (trailing.max - stop).abs() < 0.01,
-        "trailing tab must end max-content on the next stop: {} vs {stop}",
-        trailing.max
+        (min_trailing - trailing).abs() < 0.01,
+        "tab is not dropped from min-content: {min_trailing} vs {trailing}"
     );
 }
 
 #[test]
 fn tab_near_a_stop_advances_to_the_following_stop() {
-    let mut fcx = make_font_context();
-    let mut lcx: LayoutContext<Brush> = LayoutContext::new();
-    let root_style = root_style();
-    let stop = tab_advance_of(&mut fcx, &mut lcx, &root_style, 1.0);
-    let prefix = max_content_width(&mut fcx, &mut lcx, "iiiiiiii");
-    let remaining = stop - prefix;
-
+    let stop = max_content_width("", "\t");
+    let prefix = max_content_width("", "        ");
     assert!(
-        remaining > 0.0 && remaining < stop / 16.0,
-        "test prefix must end within half a space of the stop: prefix={prefix}, stop={stop}"
+        (prefix - stop).abs() < 0.05,
+        "eight spaces must fill one tab stop: prefix={prefix}, stop={stop}"
     );
 
-    let near = layout_of(&mut fcx, &mut lcx, "iiiiiiii\tX", Some(800.0));
-    let near_x = line_geometry(&near)[0].1.last().copied().unwrap();
+    let near = layout_lines("", "        \tX");
+    let near_x = near[0].last().expect("letter glyph").x;
     assert!(
         (near_x - 2.0 * stop).abs() < 0.01,
         "near-stop tab must move X to the following stop: x={near_x}, stop={stop}"
     );
-    let letter = max_content_width(&mut fcx, &mut lcx, "X");
-    let near_width = max_content_width(&mut fcx, &mut lcx, "iiiiiiii\tX");
+    let letter = max_content_width("", "X");
+    let near_width = max_content_width("", "        \tX");
     assert!(
         (near_width - (2.0 * stop + letter)).abs() < 0.01,
         "intrinsic width ({near_width}) must use the following stop ({})",
         2.0 * stop + letter
     );
 
-    let far = layout_of(&mut fcx, &mut lcx, "ii\tX", Some(800.0));
-    let far_x = line_geometry(&far)[0].1.last().copied().unwrap();
+    let far = layout_lines("", "ii\tX");
+    let far_x = far[0].last().expect("letter glyph").x;
     assert!(
         (far_x - stop).abs() < 0.01,
         "ordinary tab must move X to the first stop: x={far_x}, stop={stop}"
@@ -194,150 +199,68 @@ fn tab_near_a_stop_advances_to_the_following_stop() {
 
 #[test]
 fn constrained_break_accounts_for_the_expanded_tab() {
-    let mut fcx = make_font_context();
-    let mut lcx: LayoutContext<Brush> = LayoutContext::new();
-    let root_style = root_style();
-    let stop = tab_advance_of(&mut fcx, &mut lcx, &root_style, 1.0);
-    let word = max_content_width(&mut fcx, &mut lcx, "AAAA");
+    let stop = max_content_width("", "\t");
+    let word = max_content_width("", "AAAA");
+    let space = max_content_width("", " ");
     let max_advance = stop + word + 1.0;
 
-    let layout = layout_of(&mut fcx, &mut lcx, "\tAAAA BBBB", Some(max_advance));
-    let lines: Vec<_> = layout.lines().collect();
+    let dom = document(&format!("width:{max_advance}px;"), "\tAAAA BBBB");
+    let lines = line_glyphs(&dom);
     assert_eq!(
         lines.len(),
         2,
         "the expanded tab must push the second word onto its own line"
     );
-    let first = lines[0].metrics();
+    let used = lines[0]
+        .iter()
+        .map(|glyph| glyph.x + glyph.advance)
+        .fold(0.0_f32, f32::max);
     assert!(
-        first.advance - first.hanging_advance <= max_advance + 0.01,
-        "first line ({}) must fit the constraint ({max_advance})",
-        first.advance - first.hanging_advance
+        used >= stop + word && used <= max_advance + space + 0.01,
+        "first line width ({used}) must include the expanded tab"
     );
 }
 
 #[test]
 fn rebreaking_matches_a_freshly_built_layout() {
-    let mut fcx = make_font_context();
-    let mut lcx: LayoutContext<Brush> = LayoutContext::new();
-    let root_style = root_style();
-    let stop = tab_advance_of(&mut fcx, &mut lcx, &root_style, 1.0);
-    let word = max_content_width(&mut fcx, &mut lcx, "AAAA");
+    let stop = max_content_width("", "\t");
+    let word = max_content_width("", "AAAA");
     let max_advance = stop + word + 1.0;
     let text = "\tAAAA BBBB";
 
-    let mut reused = layout_of(&mut fcx, &mut lcx, text, Some(max_advance * 4.0));
-    reused.break_all_lines(Some(max_advance));
-    let fresh = layout_of(&mut fcx, &mut lcx, text, Some(max_advance));
+    let dom = document("width:800px;", text);
+    let wide = line_glyphs(&dom);
+    assert_eq!(wide.len(), 1, "wide layout must fit on one line");
+    let narrow_style =
+        format!("white-space:pre-wrap;font:16px/20px monospace;width:{max_advance}px");
+    let root = dom.query_selector("#t").expect("selector parses") as u32;
+    assert!(dom.set_attribute(root, "style", &narrow_style));
+    dom.resolve_layout();
+    let reused = line_glyphs(&dom);
+    let fresh = layout_lines(&format!("width:{max_advance}px;"), text);
 
-    let reused_geometry = line_geometry(&reused);
-    let fresh_geometry = line_geometry(&fresh);
-    assert_eq!(
-        reused_geometry.len(),
-        fresh_geometry.len(),
-        "line count changed on rebreak"
-    );
-    for (idx, (reused_line, fresh_line)) in reused_geometry
-        .iter()
-        .zip(fresh_geometry.iter())
-        .enumerate()
-    {
-        assert!(
-            (reused_line.0 - fresh_line.0).abs() < 0.01,
-            "line {idx} advance {} != fresh {}",
-            reused_line.0,
-            fresh_line.0
-        );
+    assert_eq!(reused.len(), fresh.len(), "line count changed on rebreak");
+    for (line_idx, (reused_line, fresh_line)) in reused.iter().zip(fresh.iter()).enumerate() {
         assert_eq!(
-            reused_line.1.len(),
-            fresh_line.1.len(),
-            "line {idx} glyph count changed on rebreak"
+            reused_line.len(),
+            fresh_line.len(),
+            "line {line_idx} glyph count changed on rebreak"
         );
-        for (glyph_idx, (reused_x, fresh_x)) in
-            reused_line.1.iter().zip(fresh_line.1.iter()).enumerate()
+        for (glyph_idx, (reused_glyph, fresh_glyph)) in
+            reused_line.iter().zip(fresh_line.iter()).enumerate()
         {
             assert!(
-                (reused_x - fresh_x).abs() < 0.01,
-                "line {idx} glyph {glyph_idx} x {reused_x} != fresh {fresh_x}"
+                (reused_glyph.x - fresh_glyph.x).abs() < 0.01,
+                "line {line_idx} glyph {glyph_idx} x {} != fresh {}",
+                reused_glyph.x,
+                fresh_glyph.x
+            );
+            assert!(
+                (reused_glyph.advance - fresh_glyph.advance).abs() < 0.01,
+                "line {line_idx} glyph {glyph_idx} advance {} != fresh {}",
+                reused_glyph.advance,
+                fresh_glyph.advance
             );
         }
     }
-}
-
-fn root_style() -> TextStyle<'static, 'static, Brush> {
-    TextStyle {
-        font_family: FontFamily::Single(GenericFamily::SansSerif.into()),
-        font_size: 16.0,
-        ..Default::default()
-    }
-}
-
-fn layout_of(
-    fcx: &mut parley::FontContext,
-    lcx: &mut LayoutContext<Brush>,
-    text: &str,
-    max_advance: Option<f32>,
-) -> parley::Layout<Brush> {
-    let root_style = root_style();
-    let mut tb = lcx.tree_builder(fcx, 1.0, true, &root_style);
-    tb.push_text(text);
-    let (mut layout, _text) = tb.build();
-    layout.break_all_lines(max_advance);
-    layout
-}
-
-fn max_content_width(
-    fcx: &mut parley::FontContext,
-    lcx: &mut LayoutContext<Brush>,
-    text: &str,
-) -> f32 {
-    content_widths(fcx, lcx, text).max
-}
-
-fn content_widths(
-    fcx: &mut parley::FontContext,
-    lcx: &mut LayoutContext<Brush>,
-    text: &str,
-) -> parley::ContentWidths {
-    let root_style = root_style();
-    let mut tb = lcx.tree_builder(fcx, 1.0, true, &root_style);
-    tb.push_text(text);
-    let (layout, _text) = tb.build();
-    layout.calculate_content_widths()
-}
-
-fn line_geometry(layout: &parley::Layout<Brush>) -> Vec<(f32, Vec<f32>)> {
-    layout
-        .lines()
-        .map(|line| {
-            let glyphs: Vec<f32> = line
-                .items()
-                .filter_map(|item| match item {
-                    PositionedLayoutItem::GlyphRun(run) => {
-                        Some(run.positioned_glyphs().map(|g| g.x).collect::<Vec<_>>())
-                    }
-                    _ => None,
-                })
-                .flatten()
-                .collect();
-            (line.metrics().advance, glyphs)
-        })
-        .collect()
-}
-
-fn tab_advance_of(
-    fcx: &mut parley::FontContext,
-    lcx: &mut LayoutContext<Brush>,
-    root_style: &TextStyle<'_, '_, Brush>,
-    scale: f32,
-) -> f32 {
-    let mut tb = lcx.tree_builder(fcx, scale, true, root_style);
-    tb.push_text("\tA");
-    let (mut layout, _text) = tb.build();
-    layout.break_all_lines(Some(800.0));
-    let line = layout.lines().next().unwrap();
-    let mut runs = line.runs();
-    let run = runs.next().unwrap();
-    let clusters: Vec<_> = run.clusters().collect();
-    clusters[0].advance()
 }

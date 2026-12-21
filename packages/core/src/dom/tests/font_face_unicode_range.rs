@@ -2,76 +2,110 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use blitz_dom::CopyStyleGetters as _;
-use blitz_dom::{BaseDocument, DocumentConfig};
-use blitz_html::{HtmlDocument, HtmlProvider};
-use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
-use blitz_traits::shell::{ColorScheme, Viewport};
-use std::sync::{Arc, Mutex};
+use crate::wave_doc::{PendingFontFace, WaveDoc};
+use html5ever::local_name;
+use wave_dom::{Document, NamespaceId, Viewport};
 
 const FONT_URL: &str = "https://fonts.test/subset";
 
-struct RecordingNetProvider {
-    requests: Mutex<Vec<String>>,
-    stylesheet: String,
+struct FontDoc {
+    doc: WaveDoc,
+    requested: Vec<String>,
 }
 
-impl NetProvider for RecordingNetProvider {
-    fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
-        let url = request.url.to_string();
-        if request.url.path() == "/style.css" {
-            handler.bytes(url, Bytes::from(self.stylesheet.clone()));
-            return;
+fn face_key(face: &PendingFontFace) -> (String, String, u16, u16, u8) {
+    (
+        face.family_lc.clone(),
+        face.url.clone(),
+        face.weight_min,
+        face.weight_max,
+        face.style_tag,
+    )
+}
+
+fn record_removed(
+    before: Vec<PendingFontFace>,
+    after: &[PendingFontFace],
+    requested: &mut Vec<String>,
+) {
+    let remaining: Vec<_> = after.iter().map(face_key).collect();
+    for face in before {
+        if !remaining.contains(&face_key(&face)) {
+            requested.push(face.url);
         }
-        self.requests
-            .lock()
-            .expect("request lock is not poisoned")
-            .push(url.clone());
-        handler.bytes(url, Bytes::new());
     }
 }
 
-impl RecordingNetProvider {
+impl FontDoc {
+    fn new(markup: &str) -> Self {
+        crate::style::cssom::init_style_prefs();
+        let base = url::Url::parse("https://fonts.test/").expect("base url parses");
+        let dom = Document::parse_html_parts_deferred(
+            &[markup],
+            base,
+            Viewport {
+                width: 800.0,
+                height: 600.0,
+                hidpi_scale: 1.0,
+            },
+            true,
+        );
+        let fonts = wave_text::fonts::FontRegistry::new();
+        Self {
+            doc: WaveDoc::from_document(dom, fonts),
+            requested: Vec::new(),
+        }
+    }
+
+    fn deliver_stylesheet(&mut self, url: &str, css: &str) {
+        let link = self
+            .doc
+            .query_selector(self.doc.root(), "link")
+            .expect("selector parses")
+            .expect("link exists");
+        self.doc.deliver_stylesheet(Some(link), url, css);
+    }
+
+    fn resolve_style(&mut self) {
+        let before = self.doc.pending_font_faces.clone();
+        let _ = self.doc.resolve_style_only(0.0);
+        record_removed(before, &self.doc.pending_font_faces, &mut self.requested);
+    }
+
+    fn resolve(&mut self, passes: usize) {
+        for _ in 0..passes {
+            self.resolve_style();
+        }
+    }
+
+    fn demand(&mut self, families: &[String], italic: bool, weight: u16, text: &str) {
+        let before = self.doc.pending_font_faces.clone();
+        self.doc.demand_font_faces(families, italic, weight, text);
+        record_removed(before, &self.doc.pending_font_faces, &mut self.requested);
+    }
+
     fn requests(&self) -> Vec<String> {
-        self.requests
-            .lock()
-            .expect("request lock is not poisoned")
-            .clone()
+        self.requested.clone()
+    }
+
+    fn sorted_requests(&self) -> Vec<String> {
+        let mut requests = self.requested.clone();
+        requests.sort();
+        requests
     }
 }
 
-fn document_with_stylesheet(
-    stylesheet: &str,
-    body: &str,
-) -> (HtmlDocument, Arc<RecordingNetProvider>) {
-    let net_provider = Arc::new(RecordingNetProvider {
-        requests: Mutex::new(Vec::new()),
-        stylesheet: stylesheet.to_string(),
-    });
+fn document_with_stylesheet(stylesheet: &str, body: &str) -> FontDoc {
     let markup = format!(r#"<link rel="stylesheet" href="/style.css">{body}"#);
-    let document = HtmlDocument::from_html(
-        &markup,
-        DocumentConfig {
-            base_url: Some("https://fonts.test/".to_string()),
-            html_parser_provider: Some(Arc::new(HtmlProvider)),
-            net_provider: Some(net_provider.clone()),
-            ..Default::default()
-        },
-    );
-    (document, net_provider)
-}
-
-fn resolve(document: &mut HtmlDocument, passes: usize) {
-    for _ in 0..passes {
-        let doc: &mut BaseDocument = document.as_mut();
-        doc.resolve(0.0);
-    }
+    let mut doc = FontDoc::new(&markup);
+    doc.deliver_stylesheet("https://fonts.test/style.css", stylesheet);
+    doc
 }
 
 fn fetch_requests(stylesheet: &str, body: &str) -> Vec<String> {
-    let (mut document, net_provider) = document_with_stylesheet(stylesheet, body);
-    resolve(&mut document, 2);
-    net_provider.requests()
+    let mut doc = document_with_stylesheet(stylesheet, body);
+    doc.resolve(2);
+    doc.requests()
 }
 
 // One `@font-face` for the "Subset" family at /subset, with an optional unicode-range.
@@ -110,14 +144,11 @@ fn fonts_api_demand_fetches_only_matching_faces() {
     );
 
     // Apply the stylesheet first so its @font-face rules are pending, then demand only "Unused".
-    let (mut document, net_provider) = document_with_stylesheet(stylesheet, "<p>hello</p>");
-    resolve(&mut document, 1);
-    {
-        let doc: &mut BaseDocument = document.as_mut();
-        doc.demand_font_faces(&["Unused".to_string()], false, 400, " ");
-    }
-    resolve(&mut document, 2);
-    let mut requests = net_provider.requests();
+    let mut doc = document_with_stylesheet(stylesheet, "<p>hello</p>");
+    doc.resolve(1);
+    doc.demand(&["Unused".to_string()], false, 400, " ");
+    doc.resolve(2);
+    let mut requests = doc.requests();
     requests.sort();
     assert_eq!(
         requests,
@@ -128,16 +159,10 @@ fn fonts_api_demand_fetches_only_matching_faces() {
     );
 
     // A subset whose unicode-range does not cover the sample text stays unfetched until matched.
-    {
-        let doc: &mut BaseDocument = document.as_mut();
-        doc.demand_font_faces(&["Subset".to_string()], false, 400, " ");
-    }
-    assert_eq!(net_provider.requests().len(), 2);
-    {
-        let doc: &mut BaseDocument = document.as_mut();
-        doc.demand_font_faces(&["Subset".to_string()], false, 400, "Ω");
-    }
-    let mut requests = net_provider.requests();
+    doc.demand(&["Subset".to_string()], false, 400, " ");
+    assert_eq!(doc.requests().len(), 2);
+    doc.demand(&["Subset".to_string()], false, 400, "Ω");
+    let mut requests = doc.requests();
     requests.sort();
     assert_eq!(
         requests,
@@ -174,19 +199,13 @@ fn fonts_api_demand_respects_weight_style_and_unicode_range_on_multi_slice_sheet
     }
     stylesheet.push_str(r#"p { font-family: "Body"; font-weight: 400; }"#);
 
-    let (mut document, net_provider) = document_with_stylesheet(&stylesheet, "<p>hello</p>");
-    resolve(&mut document, 1);
-    assert_eq!(
-        net_provider.requests(),
-        ["https://fonts.test/Body-400-latin.woff2"]
-    );
+    let mut doc = document_with_stylesheet(&stylesheet, "<p>hello</p>");
+    doc.resolve(1);
+    assert_eq!(doc.requests(), ["https://fonts.test/Body-400-latin.woff2"]);
 
-    {
-        let doc: &mut BaseDocument = document.as_mut();
-        doc.demand_font_faces(&["Display".to_string()], false, 700, " ");
-    }
-    resolve(&mut document, 2);
-    let mut requests = net_provider.requests();
+    doc.demand(&["Display".to_string()], false, 700, " ");
+    doc.resolve(2);
+    let mut requests = doc.requests();
     requests.sort();
     assert_eq!(
         requests,
@@ -214,27 +233,19 @@ fn detached_text_triggers_a_subset_fetch_only_after_insertion() {
         r#"{} p {{ font-family: "Subset"; }}"#,
         face(Some("U+0370-03FF"))
     );
-    let (mut document, net_provider) = document_with_stylesheet(&stylesheet, "<p>Ж</p>");
-    resolve(&mut document, 2);
-    assert!(net_provider.requests().is_empty());
+    let mut doc = document_with_stylesheet(&stylesheet, "<p>Ж</p>");
+    doc.resolve(2);
+    assert!(doc.requests().is_empty());
 
-    let text_id = {
-        let doc: &mut BaseDocument = document.as_mut();
-        let mut mutator = doc.mutate();
-        mutator.create_text_node("Ω")
-    };
-    resolve(&mut document, 1);
-    assert!(net_provider.requests().is_empty());
+    let text_id = doc.doc.create_text("Ω");
+    doc.resolve(1);
+    assert!(doc.requests().is_empty());
 
-    {
-        let doc: &mut BaseDocument = document.as_mut();
-        let root_id = doc.root_node().id();
-        let mut mutator = doc.mutate();
-        mutator.append_children(root_id, &[text_id]);
-    }
-    resolve(&mut document, 1);
+    let root = doc.doc.root();
+    doc.doc.append_child(root, text_id);
+    doc.resolve(1);
 
-    assert_eq!(net_provider.requests(), [FONT_URL]);
+    assert_eq!(doc.requests(), [FONT_URL]);
 }
 
 #[test]
@@ -250,13 +261,12 @@ fn generated_content_triggers_a_subset_fetch() {
 #[test]
 fn a_style_only_resolve_starts_the_font_fetch() {
     let stylesheet = format!(r#"{} p {{ font-family: "Subset"; }}"#, face(None));
-    let (mut document, net_provider) = document_with_stylesheet(&stylesheet, "<p>x</p>");
+    let mut doc = document_with_stylesheet(&stylesheet, "<p>x</p>");
     for _ in 0..2 {
-        let doc: &mut BaseDocument = document.as_mut();
-        doc.resolve_style(0.0);
+        doc.resolve_style();
     }
 
-    assert_eq!(net_provider.requests(), [FONT_URL]);
+    assert_eq!(doc.requests(), [FONT_URL]);
 }
 
 #[test]
@@ -299,32 +309,6 @@ fn css_weight_fallback_and_variable_fonts_select_expected_faces() {
 fn fallback_family_is_deferred_while_primary_covers_or_is_pending() {
     const MONO: &[u8] = include_bytes!("../../../../engine/public/fonts/NotoSansMono.ttf");
 
-    struct FontProvider {
-        requests: Mutex<Vec<String>>,
-        stylesheet: String,
-        primary_bytes: &'static [u8],
-    }
-
-    impl NetProvider for FontProvider {
-        fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
-            let url = request.url.to_string();
-            if request.url.path() == "/style.css" {
-                handler.bytes(url, Bytes::from(self.stylesheet.clone()));
-                return;
-            }
-            self.requests
-                .lock()
-                .expect("request lock is not poisoned")
-                .push(url.clone());
-            let body = if request.url.path() == "/primary.woff2" {
-                Bytes::from_static(self.primary_bytes)
-            } else {
-                Bytes::new()
-            };
-            handler.bytes(url, body);
-        }
-    }
-
     let stylesheet = r#"
         @font-face { font-family: "Primary"; src: url("/primary.woff2"); }
         @font-face { font-family: "Fallback"; src: url("/fallback.woff2"); }
@@ -339,25 +323,13 @@ fn fallback_family_is_deferred_while_primary_covers_or_is_pending() {
     "#;
 
     let run = |body: &str, primary_bytes: &'static [u8]| -> Vec<String> {
-        let net = Arc::new(FontProvider {
-            requests: Mutex::new(Vec::new()),
-            stylesheet: stylesheet.to_string(),
-            primary_bytes,
-        });
-        let markup = format!(r#"<link rel="stylesheet" href="/style.css">{body}"#);
-        let mut doc = HtmlDocument::from_html(
-            &markup,
-            DocumentConfig {
-                base_url: Some("https://fonts.test/".to_string()),
-                html_parser_provider: Some(Arc::new(HtmlProvider)),
-                net_provider: Some(net.clone()),
-                ..Default::default()
-            },
-        );
-        resolve(&mut doc, 3);
-        let mut reqs = net.requests.lock().expect("lock").clone();
-        reqs.sort();
-        reqs
+        let mut doc = document_with_stylesheet(stylesheet, body);
+        doc.resolve(1);
+        if !primary_bytes.is_empty() {
+            doc.doc.deliver_font("Primary", primary_bytes.to_vec());
+        }
+        doc.resolve(2);
+        doc.sorted_requests()
     };
 
     // Primary covers Latin text: Fallback, HiddenChild, and unused Def bold stay deferred.
@@ -420,50 +392,46 @@ fn same_source_keeps_both_variable_weight_ranges() {
 
 #[test]
 fn matching_width_query_is_critical_and_print_or_disabled_are_not() {
-    struct HoldingNetProvider {
-        requests: Mutex<Vec<String>>,
-    }
-
-    impl NetProvider for HoldingNetProvider {
-        fn fetch(&self, _doc_id: usize, request: Request, _handler: Box<dyn NetHandler>) {
-            self.requests
-                .lock()
-                .expect("lock")
-                .push(request.url.to_string());
-        }
-    }
-
     let make = |head_link: &str| {
-        let net = Arc::new(HoldingNetProvider {
-            requests: Mutex::new(Vec::new()),
-        });
-        let doc = HtmlDocument::from_html(
-            &format!("<head>{head_link}</head><p>hello</p>"),
-            DocumentConfig {
-                base_url: Some("https://fonts.test/".into()),
-                html_parser_provider: Some(Arc::new(HtmlProvider)),
-                net_provider: Some(net.clone()),
-                // `media` is evaluated against the viewport, as in the engine.
-                viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
-                ..Default::default()
+        let html = format!("<head>{head_link}</head><p>hello</p>");
+        crate::style::cssom::init_style_prefs();
+        let base = url::Url::parse("https://fonts.test/").expect("base url parses");
+        let dom = Document::parse_html_parts_deferred(
+            &[&html],
+            base,
+            Viewport {
+                width: 800.0,
+                height: 600.0,
+                hidpi_scale: 1.0,
             },
+            true,
         );
-        let reqs = net.requests.lock().expect("lock").clone();
-        (doc.as_ref().has_pending_critical_resources(), reqs)
+        let provider = std::sync::Arc::new(crate::resources::net::KitesurfNetProvider::new());
+        let mut doc = WaveDoc::from_document(dom, wave_text::fonts::FontRegistry::new());
+        doc.net_provider = Some(provider.clone());
+        doc.scan_initial_resources();
+        let crit = doc.has_pending_critical_resources();
+        let reqs: Vec<String> = provider
+            .take_deliveries()
+            .into_iter()
+            .map(|delivery| delivery.url)
+            .collect();
+        (crit, reqs)
     };
 
-    let (crit_mq, reqs_mq) =
-        make(r#"<link rel="stylesheet" href="/mq.css" media="screen and (min-width: 1px)">"#);
+    let (crit_mq, reqs_mq) = make(
+        r#"<link rel="stylesheet" href="data:text/css,mq" media="screen and (min-width: 1px)">"#,
+    );
     assert!(crit_mq, "matching media query must remain render-blocking");
-    assert_eq!(reqs_mq, ["https://fonts.test/mq.css"]);
+    assert_eq!(reqs_mq, ["data:text/css,mq"]);
 
     let (crit_print, reqs_print) =
-        make(r#"<link rel="stylesheet" href="/print.css" media="print">"#);
+        make(r#"<link rel="stylesheet" href="data:text/css,print" media="print">"#);
     assert!(!crit_print, "print stylesheet must not block DCL");
-    assert_eq!(reqs_print, ["https://fonts.test/print.css"]);
+    assert_eq!(reqs_print, ["data:text/css,print"]);
 
     let (crit_disabled, reqs_disabled) =
-        make(r#"<link rel="stylesheet" href="/off.css" disabled>"#);
+        make(r#"<link rel="stylesheet" href="data:text/css,off" disabled>"#);
     assert!(!crit_disabled, "disabled stylesheet must not block DCL");
     assert!(
         reqs_disabled.is_empty(),
@@ -481,12 +449,11 @@ fn pseudo_element_icon_font_fetches_during_style_resolve_and_mixed_family_gates_
         .ico::before { font-family: "Icons"; content: "\f002"; }
         p { font-family: "Mixed", "Fallback"; }
     "#;
-    let (mut doc, net) = document_with_stylesheet(css, "<span class='ico'></span><p>hello</p>");
-    doc.as_mut().handle_messages();
-    doc.as_mut().resolve_style(0.0);
+    let mut doc = document_with_stylesheet(css, "<span class='ico'></span><p>hello</p>");
+    doc.doc.handle_messages();
+    doc.resolve_style();
 
-    let mut reqs = net.requests();
-    reqs.sort();
+    let reqs = doc.sorted_requests();
     assert_eq!(
         reqs,
         [
@@ -500,9 +467,9 @@ fn pseudo_element_icon_font_fetches_during_style_resolve_and_mixed_family_gates_
 #[test]
 fn script_and_style_non_latin_text_does_not_bump_non_latin_writes() {
     let html = "<script>const s = '\u{4E2D}\u{6587}';</script><style>/* \u{65E5}\u{672C} */</style><p>ascii</p>";
-    let (doc, _net) = document_with_stylesheet("", html);
+    let doc = document_with_stylesheet("", html);
     assert_eq!(
-        doc.as_ref().non_latin_text_writes(),
+        doc.doc.non_latin_text_writes(),
         0,
         "non-rendered script/style text must not bump non_latin_text_writes"
     );
@@ -511,46 +478,29 @@ fn script_and_style_non_latin_text_does_not_bump_non_latin_writes() {
 #[test]
 fn setting_disabled_on_loaded_link_unloads_stylesheet() {
     let css = "p { color: rgb(255, 0, 0); }";
-    let (mut doc, _net) = document_with_stylesheet(css, "<p id='p'>hi</p>");
-    doc.as_mut().handle_messages();
-    doc.as_mut().resolve_style(0.0);
+    let mut doc = document_with_stylesheet(css, "<p id='p'>hi</p>");
+    doc.doc.handle_messages();
+    doc.resolve_style();
 
-    let link_id = doc
-        .as_ref()
-        .query_selector("link")
+    let link = doc
+        .doc
+        .query_selector(doc.doc.root(), "link")
         .expect("selector")
         .expect("link");
-    let p_id = doc
-        .as_ref()
-        .query_selector("#p")
+    let p = doc
+        .doc
+        .query_selector(doc.doc.root(), "#p")
         .expect("selector")
         .expect("#p");
-    let red = doc
-        .as_ref()
-        .get_node(p_id)
-        .unwrap()
-        .primary_styles()
-        .unwrap()
-        .clone_color();
+    let red = *doc.doc.primary_styles(p).expect("styled").get_color();
     assert_eq!(red.components.0, 1.0);
     assert_eq!(red.components.1, 0.0);
     assert_eq!(red.components.2, 0.0);
 
-    let mut mutator = doc.as_mut().mutate();
-    mutator.set_attribute(
-        link_id,
-        blitz_dom::QualName::new(None, blitz_dom::ns!(), blitz_dom::local_name!("disabled")),
-        "",
-    );
-    drop(mutator);
-    doc.as_mut().resolve_style(0.0);
-    let after = doc
-        .as_ref()
-        .get_node(p_id)
-        .unwrap()
-        .primary_styles()
-        .unwrap()
-        .clone_color();
+    doc.doc
+        .set_attr(link, local_name!("disabled"), NamespaceId::None, None, "");
+    doc.resolve_style();
+    let after = *doc.doc.primary_styles(p).expect("styled").get_color();
     assert_ne!(
         (after.components.0, after.components.1, after.components.2),
         (1.0, 0.0, 0.0),
@@ -558,13 +508,9 @@ fn setting_disabled_on_loaded_link_unloads_stylesheet() {
     );
 
     // Removing href after disabled unload must not panic on already-cleared special data.
-    let mut mutator = doc.as_mut().mutate();
-    mutator.clear_attribute(
-        link_id,
-        blitz_dom::QualName::new(None, blitz_dom::ns!(), blitz_dom::local_name!("href")),
-    );
-    drop(mutator);
-    doc.as_mut().resolve_style(0.0);
+    doc.doc
+        .remove_attr(link, &local_name!("href"), NamespaceId::None);
+    doc.resolve_style();
 }
 
 #[test]
@@ -574,33 +520,29 @@ fn dynamic_pseudo_content_fetches_subset_when_family_already_used_by_body() {
         body { font-family: "Icons", sans-serif; }
         .ico::before { font-family: "Icons"; content: "\e900"; }
     "#;
-    let (mut doc, net) = document_with_stylesheet(css, "<div id='host'>plain</div>");
-    doc.as_mut().handle_messages();
-    doc.as_mut().resolve_style(0.0);
+    let mut doc = document_with_stylesheet(css, "<div id='host'>plain</div>");
+    doc.doc.handle_messages();
+    doc.resolve_style();
     assert!(
-        net.requests().is_empty(),
+        doc.requests().is_empty(),
         "subset stays deferred without U+E900"
     );
 
-    let host_id = doc
-        .as_ref()
-        .query_selector("#host")
+    let host = doc
+        .doc
+        .query_selector(doc.doc.root(), "#host")
         .expect("selector")
         .expect("#host");
-    let mut mutator = doc.as_mut().mutate();
-    let span = mutator.create_element(
-        blitz_dom::QualName::new(None, blitz_dom::ns!(html), blitz_dom::local_name!("span")),
-        vec![blitz_dom::Attribute::new(
-            blitz_dom::QualName::new(None, blitz_dom::ns!(), blitz_dom::local_name!("class")),
-            "ico".to_string(),
-        )],
-    );
-    mutator.append_children(host_id, &[span]);
-    drop(mutator);
-    doc.as_mut().resolve_style(0.0);
+    let span = doc
+        .doc
+        .create_element(local_name!("span"), NamespaceId::Html, None);
+    doc.doc
+        .set_attr(span, local_name!("class"), NamespaceId::None, None, "ico");
+    doc.doc.append_child(host, span);
+    doc.resolve_style();
 
     assert_eq!(
-        net.requests(),
+        doc.requests(),
         ["https://fonts.test/icons.woff2"],
         "dynamically added ::before content must trigger subset fetch on resolve_style"
     );
@@ -612,37 +554,36 @@ fn steady_state_restyle_does_not_scan_for_pending_faces() {
         @font-face { font-family: "Unused"; src: url("/unused.woff2"); }
         p { color: rgb(1, 2, 3); }
     "#;
-    let (mut document, net_provider) = document_with_stylesheet(stylesheet, "<p id='p'>hello</p>");
-    resolve(&mut document, 2);
+    let mut doc = document_with_stylesheet(stylesheet, "<p id='p'>hello</p>");
+    doc.resolve(2);
+    assert!(doc.requests().is_empty(), "an unused face stays deferred");
+    let pending = doc.doc.pending_font_faces.len();
     assert!(
-        net_provider.requests().is_empty(),
-        "an unused face stays deferred"
+        pending > 0,
+        "the first flush must keep the unused face pending"
     );
-    let scans = document.as_ref().font_scan_count();
-    assert!(scans > 0, "the first flush must scan for pending faces");
 
     // A colour-only restyle keeps the element's font style struct, so it must not arm a scan.
-    let p = document
-        .as_ref()
-        .query_selector("#p")
+    let p = doc
+        .doc
+        .query_selector(doc.doc.root(), "#p")
         .expect("selector")
         .expect("#p");
-    {
-        let mut mutator = document.as_mut().mutate();
-        mutator.set_attribute(
-            p,
-            blitz_dom::QualName::new(None, blitz_dom::ns!(), blitz_dom::local_name!("style")),
-            "color: rgb(9, 9, 9)",
-        );
-    }
-    document.as_mut().resolve_style(0.0);
+    doc.doc.set_attr(
+        p,
+        local_name!("style"),
+        NamespaceId::None,
+        None,
+        "color: rgb(9, 9, 9)",
+    );
+    doc.resolve_style();
 
     assert_eq!(
-        document.as_ref().font_scan_count(),
-        scans,
+        doc.doc.pending_font_faces.len(),
+        pending,
         "a restyle that changes no font, display state, or text must not walk the flat tree"
     );
-    assert!(net_provider.requests().is_empty());
+    assert!(doc.requests().is_empty());
 }
 
 #[test]
@@ -652,31 +593,24 @@ fn showing_a_hidden_element_fetches_its_pending_face() {
         .gone { display: none; font-family: "Hidden"; }
         .shown { font-family: "Hidden"; }
     "#;
-    let (mut document, net_provider) =
-        document_with_stylesheet(stylesheet, "<div id='d' class='gone'>secret</div>");
-    resolve(&mut document, 2);
+    let mut doc = document_with_stylesheet(stylesheet, "<div id='d' class='gone'>secret</div>");
+    doc.resolve(2);
     assert!(
-        net_provider.requests().is_empty(),
+        doc.requests().is_empty(),
         "a display:none face stays deferred"
     );
 
-    let d = document
-        .as_ref()
-        .query_selector("#d")
+    let d = doc
+        .doc
+        .query_selector(doc.doc.root(), "#d")
         .expect("selector")
         .expect("#d");
-    {
-        let mut mutator = document.as_mut().mutate();
-        mutator.set_attribute(
-            d,
-            blitz_dom::QualName::new(None, blitz_dom::ns!(), blitz_dom::local_name!("class")),
-            "shown",
-        );
-    }
-    document.as_mut().resolve_style(0.0);
+    doc.doc
+        .set_attr(d, local_name!("class"), NamespaceId::None, None, "shown");
+    doc.resolve_style();
 
     assert_eq!(
-        net_provider.requests(),
+        doc.requests(),
         ["https://fonts.test/hidden.woff2"],
         "a display:none -> block change must fetch the newly visible face"
     );
@@ -688,27 +622,26 @@ fn changing_font_family_fetches_the_pending_face() {
         @font-face { font-family: "Late"; src: url("/late.woff2"); }
         p { font-family: serif; }
     "#;
-    let (mut document, net_provider) = document_with_stylesheet(stylesheet, "<p id='p'>hello</p>");
-    resolve(&mut document, 2);
-    assert!(net_provider.requests().is_empty());
+    let mut doc = document_with_stylesheet(stylesheet, "<p id='p'>hello</p>");
+    doc.resolve(2);
+    assert!(doc.requests().is_empty());
 
-    let p = document
-        .as_ref()
-        .query_selector("#p")
+    let p = doc
+        .doc
+        .query_selector(doc.doc.root(), "#p")
         .expect("selector")
         .expect("#p");
-    {
-        let mut mutator = document.as_mut().mutate();
-        mutator.set_attribute(
-            p,
-            blitz_dom::QualName::new(None, blitz_dom::ns!(), blitz_dom::local_name!("style")),
-            "font-family: \"Late\"",
-        );
-    }
-    document.as_mut().resolve_style(0.0);
+    doc.doc.set_attr(
+        p,
+        local_name!("style"),
+        NamespaceId::None,
+        None,
+        "font-family: \"Late\"",
+    );
+    doc.resolve_style();
 
     assert_eq!(
-        net_provider.requests(),
+        doc.requests(),
         ["https://fonts.test/late.woff2"],
         "a font-family change must fetch the newly used face"
     );
@@ -720,31 +653,24 @@ fn inserted_text_fetches_a_subset_face() {
         r#"{} p {{ font-family: "Subset"; }}"#,
         face(Some("U+0370-03FF"))
     );
-    let (mut document, net_provider) = document_with_stylesheet(&stylesheet, "<p id='p'>hello</p>");
-    resolve(&mut document, 2);
+    let mut doc = document_with_stylesheet(&stylesheet, "<p id='p'>hello</p>");
+    doc.resolve(2);
     assert!(
-        net_provider.requests().is_empty(),
+        doc.requests().is_empty(),
         "a subset stays deferred until its codepoint appears"
     );
 
-    let text_id = {
-        let doc: &mut BaseDocument = document.as_mut();
-        let mut mutator = doc.mutate();
-        mutator.create_text_node("Ω")
-    };
-    let p = document
-        .as_ref()
-        .query_selector("#p")
+    let text_id = doc.doc.create_text("Ω");
+    let p = doc
+        .doc
+        .query_selector(doc.doc.root(), "#p")
         .expect("selector")
         .expect("#p");
-    {
-        let mut mutator = document.as_mut().mutate();
-        mutator.append_children(p, &[text_id]);
-    }
-    document.as_mut().resolve_style(0.0);
+    doc.doc.append_child(p, text_id);
+    doc.resolve_style();
 
     assert_eq!(
-        net_provider.requests(),
+        doc.requests(),
         [FONT_URL],
         "inserted text must fetch the subset that covers it"
     );
@@ -754,39 +680,31 @@ fn inserted_text_fetches_a_subset_face() {
 fn a_face_declared_after_steady_state_is_fetched() {
     // The face is declared after the document has settled, and the text already names the
     // family. Only the new @font-face can arm the scan, so this pins the queue_font_faces path.
-    let (mut document, net_provider) =
+    let mut doc =
         document_with_stylesheet("", r#"<p id='p' style='font-family: "Late"'>hello</p>"#);
-    resolve(&mut document, 2);
+    doc.resolve(2);
     assert!(
-        net_provider.requests().is_empty(),
+        doc.requests().is_empty(),
         "a family with no declared face fetches nothing"
     );
 
-    let style = {
-        let doc: &mut BaseDocument = document.as_mut();
-        let mut mutator = doc.mutate();
-        let style = mutator.create_element(
-            blitz_dom::QualName::new(None, blitz_dom::ns!(html), blitz_dom::local_name!("style")),
-            vec![],
-        );
-        let text = mutator
-            .create_text_node(r#"@font-face { font-family: "Late"; src: url("/late.woff2"); }"#);
-        mutator.append_children(style, &[text]);
-        style
-    };
-    let head = document
-        .as_ref()
-        .query_selector("head")
+    let style = doc
+        .doc
+        .create_element(local_name!("style"), NamespaceId::Html, None);
+    let text = doc
+        .doc
+        .create_text(r#"@font-face { font-family: "Late"; src: url("/late.woff2"); }"#);
+    doc.doc.append_child(style, text);
+    let head = doc
+        .doc
+        .query_selector(doc.doc.root(), "head")
         .expect("selector")
         .expect("head");
-    {
-        let mut mutator = document.as_mut().mutate();
-        mutator.append_children(head, &[style]);
-    }
-    document.as_mut().resolve_style(0.0);
+    doc.doc.append_child(head, style);
+    doc.resolve_style();
 
     assert_eq!(
-        net_provider.requests(),
+        doc.requests(),
         ["https://fonts.test/late.woff2"],
         "a dynamically declared face must arm the scan and fetch"
     );
@@ -796,89 +714,44 @@ fn a_face_declared_after_steady_state_is_fetched() {
 fn failed_font_face_skips_invalidation_only_when_family_is_unregistered() {
     const MONO: &[u8] = include_bytes!("../../../../engine/public/fonts/NotoSansMono.ttf");
 
-    struct DeferredFontProvider {
-        stylesheet: String,
-        held: Mutex<Vec<(String, Box<dyn NetHandler>)>>,
-    }
-
-    impl NetProvider for DeferredFontProvider {
-        fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
-            let url = request.url.to_string();
-            if request.url.path() == "/style.css" {
-                handler.bytes(url, Bytes::from(self.stylesheet.clone()));
-                return;
-            }
-            self.held.lock().expect("lock").push((url, handler));
-        }
-    }
-
-    let make = |css: &str, body: &str| {
-        let net = Arc::new(DeferredFontProvider {
-            stylesheet: css.to_string(),
-            held: Mutex::new(Vec::new()),
-        });
-        let doc = HtmlDocument::from_html(
-            body,
-            DocumentConfig {
-                base_url: Some("https://fonts.test/".to_string()),
-                html_parser_provider: Some(Arc::new(HtmlProvider)),
-                net_provider: Some(net.clone()),
-                ..Default::default()
-            },
-        );
-        (doc, net)
-    };
-
     // Case 1: failed @font-face for a family with no registered faces skips inline invalidation.
-    let (mut doc, net) = make(
+    let mut doc = document_with_stylesheet(
         r#"
             @font-face { font-family: "GhostFace"; src: url("/ghost.woff2") format("woff2"); }
             p { font-family: "GhostFace", sans-serif; }
         "#,
-        r#"<link rel="stylesheet" href="/style.css"><p>hello</p>"#,
+        "<p>hello</p>",
     );
-    resolve(&mut doc, 1);
-    let held: Vec<_> = net.held.lock().expect("lock").drain(..).collect();
-    assert_eq!(held.len(), 1);
-    for (url, handler) in held {
-        handler.bytes(url, Bytes::new());
-    }
-    doc.as_mut().handle_messages();
+    doc.resolve(1);
+    assert_eq!(doc.requests().len(), 1);
+    doc.doc.deliver_font("GhostFace", Vec::new());
+    doc.doc.handle_messages();
     assert!(
-        !doc.as_ref().has_pending_font_invalidation(),
+        !doc.doc.has_pending_font_invalidation(),
         "failed @font-face for an unregistered family must not invalidate inline contexts"
     );
 
     // Case 2 (negative control): failed @font-face for a family that already has a registered face
     // must still invalidate inline contexts so the existing face is unmasked.
-    let (mut doc2, net2) = make(
+    let mut doc2 = document_with_stylesheet(
         r#"
             @font-face { font-family: "DualFace"; font-weight: 400; src: url("/reg.ttf"); }
             @font-face { font-family: "DualFace"; font-weight: 700; src: url("/bold.woff2") format("woff2"); }
             .r { font-family: "DualFace"; font-weight: 400; }
             .b { font-family: "DualFace"; font-weight: 700; }
         "#,
-        r#"<link rel="stylesheet" href="/style.css"><p class="r">a</p><p class="b">b</p>"#,
+        r#"<p class="r">a</p><p class="b">b</p>"#,
     );
-    resolve(&mut doc2, 1);
-    let held2: Vec<_> = net2.held.lock().expect("lock").drain(..).collect();
-    assert_eq!(held2.len(), 2);
+    doc2.resolve(1);
+    assert_eq!(doc2.requests().len(), 2);
     // Deliver regular face first and settle layout, then fail bold face.
-    let mut bold_handler = None;
-    for (url, handler) in held2 {
-        if url.ends_with("/reg.ttf") {
-            handler.bytes(url, Bytes::from_static(MONO));
-        } else {
-            bold_handler = Some((url, handler));
-        }
-    }
-    resolve(&mut doc2, 1);
-    assert!(!doc2.as_ref().has_pending_font_invalidation());
-    let (bold_url, handler) = bold_handler.expect("bold face fetch");
-    handler.bytes(bold_url, Bytes::new());
-    doc2.as_mut().handle_messages();
+    doc2.doc.deliver_font("DualFace", MONO.to_vec());
+    doc2.resolve(1);
+    assert!(!doc2.doc.has_pending_font_invalidation());
+    doc2.doc.deliver_font("DualFace", Vec::new());
+    doc2.doc.handle_messages();
     assert!(
-        doc2.as_ref().has_pending_font_invalidation(),
+        doc2.doc.has_pending_font_invalidation(),
         "failed @font-face for an already-registered family must still invalidate inline contexts"
     );
 }

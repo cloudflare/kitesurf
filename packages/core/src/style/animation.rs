@@ -43,7 +43,7 @@ impl DomHandle {
             .map_err(|_| JsError::new("document is busy"))?;
         self.waapi
             .borrow_mut()
-            .set_effect(doc.as_ref(), id, target, keyframes_json, timing)
+            .set_effect(&doc, id, target, keyframes_json, timing)
             .map_err(|e| JsError::new(&e))?;
         drop(doc);
         self.layout_dirty.set(true);
@@ -121,7 +121,7 @@ impl DomHandle {
                 self.doc.try_borrow(),
                 self.animation_states.try_borrow_mut(),
             ) {
-                crate::style::transitions::refresh_tracked_ranks(doc.as_ref(), &mut states);
+                crate::style::transitions::refresh_tracked_ranks(&doc, &mut states);
             }
         } else if !requested {
             self.animation_events.borrow_mut().clear();

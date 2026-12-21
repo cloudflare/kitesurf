@@ -5,10 +5,14 @@
 //! Wave 9 list markers: inline list items, bidi direction, pseudo-element
 //! list items, and `::marker` content.
 
+use wave_dom::NodeId;
+use wave_layout::box_tree::{BoxKind, BoxTree};
+use wave_layout::fragment::{FragmentTree, LineItem};
+use wave_layout::style_extract::{DisplayMode, PositionKind};
+use wave_layout::{BoxId, FragmentId};
+
+use crate::test_support::query_selector_id;
 use crate::DomHandle;
-use blitz_dom::node::{ListItemLayout, Marker};
-use blitz_dom::{BaseDocument, NodeId};
-use parley::layout::PositionedLayoutItem;
 
 fn page_with_head(head: &str, body: &str) -> DomHandle {
     let dom = DomHandle::new(
@@ -27,24 +31,63 @@ fn page(body: &str) -> DomHandle {
 }
 
 fn node_id(dom: &DomHandle, selector: &str) -> NodeId {
-    let external = dom.query_selector(selector).expect("query parses") as u32;
+    let external = query_selector_id(dom, selector);
     dom.resolve_node_id(external).expect("mapped node")
 }
 
-fn list_item_data<'a>(
-    dom: &DomHandle,
-    doc: &'a BaseDocument,
-    selector: &str,
-) -> Option<&'a ListItemLayout> {
-    let id = node_id(dom, selector);
-    doc.get_node(id)?.element_data()?.list_item_data()
+fn find_box(tree: &BoxTree, node: NodeId) -> Option<BoxId> {
+    let root = tree.root()?;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree.get(id).is_some_and(|b| b.node_id == Some(node)) {
+            return Some(id);
+        }
+        stack.extend(tree.children(id));
+    }
+    None
 }
 
-fn marker(dom: &DomHandle, doc: &BaseDocument, selector: &str) -> Marker {
-    list_item_data(dom, doc, selector)
-        .expect("list item has a marker")
-        .marker
-        .clone()
+fn find_fragment_for_box(tree: &FragmentTree, box_id: BoxId) -> Option<FragmentId> {
+    let root = tree.root()?;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree
+            .get(id)
+            .is_some_and(|fragment| fragment.box_id == box_id)
+        {
+            return Some(id);
+        }
+        stack.extend(tree.children(id));
+    }
+    None
+}
+
+fn marker_box(tree: &BoxTree, node: NodeId) -> Option<BoxId> {
+    let item = find_box(tree, node)?;
+    tree.children(item).find(|&id| {
+        tree.get(id)
+            .is_some_and(|b| b.kind == BoxKind::Text && tree.synthetic_text_of(b).is_some())
+    })
+}
+
+fn marker_text(dom: &DomHandle, selector: &str) -> String {
+    let node = node_id(dom, selector);
+    let doc = dom.doc_for_test().borrow();
+    let boxes = doc.layout.boxes();
+    let marker = marker_box(boxes, node).expect("list item has a marker");
+    let node_ref = boxes.get(marker).expect("marker box");
+    boxes
+        .synthetic_text_of(node_ref)
+        .expect("marker text")
+        .to_string()
+}
+
+fn pseudo_box(tree: &BoxTree, node: NodeId) -> Option<BoxId> {
+    let item = find_box(tree, node)?;
+    tree.children(item).find(|&id| {
+        tree.get(id)
+            .is_some_and(|b| b.node_id.is_none() && b.kind != BoxKind::Text)
+    })
 }
 
 #[test]
@@ -55,38 +98,43 @@ fn an_inline_list_item_has_an_inside_marker() {
            <li id=block>block</li>\
          </ul>",
     );
-    let doc = dom.doc.borrow();
+    let doc = dom.doc_for_test().borrow();
+    let boxes = doc.layout.boxes();
     let inline_id = node_id(&dom, "#inline");
-    let inline = list_item_data(&dom, doc.as_ref(), "#inline").expect("inline item is collected");
-    assert!(
-        inline
-            .outside_marker_layout(doc.tree(), inline_id)
-            .is_none(),
+    let inline = marker_box(boxes, inline_id).expect("inline item is collected");
+    let inline_style = boxes.style(inline).expect("inline marker style");
+    assert_ne!(
+        inline_style.position,
+        PositionKind::Absolute,
         "an inline list item's marker is inside its own content"
     );
 
     // Negative control: a block list item keeps its outside marker.
     let block_id = node_id(&dom, "#block");
-    let block = list_item_data(&dom, doc.as_ref(), "#block").expect("block item is collected");
-    assert!(
-        block.outside_marker_layout(doc.tree(), block_id).is_some(),
+    let block = marker_box(boxes, block_id).expect("block item is collected");
+    let block_style = boxes.style(block).expect("block marker style");
+    assert_eq!(
+        block_style.position,
+        PositionKind::Absolute,
         "a block list item with list-style-position: outside has an outside marker"
     );
 }
 
 /// `(is_rtl, x offset)` for each glyph run of an outside marker.
-fn marker_runs(dom: &DomHandle, doc: &BaseDocument, selector: &str) -> Vec<(bool, f32)> {
-    let id = node_id(dom, selector);
-    let item = list_item_data(dom, doc, selector).expect("outside list item");
-    let layout = item
-        .outside_marker_layout(doc.tree(), id)
-        .expect("outside marker");
-    layout
-        .lines()
-        .flat_map(|line| line.items())
+fn marker_runs(dom: &DomHandle, selector: &str) -> Vec<(bool, f32)> {
+    let node = node_id(dom, selector);
+    let doc = dom.doc_for_test().borrow();
+    let boxes = doc.layout.boxes();
+    let marker = marker_box(boxes, node).expect("outside list item");
+    let tree = doc.layout.fragments();
+    let frag_id = find_fragment_for_box(tree, marker).expect("marker fragment");
+    let fragment = tree.get(frag_id).expect("marker fragment");
+    tree.lines_for(fragment)
+        .iter()
+        .flat_map(|line| tree.line_items(line))
         .filter_map(|item| match item {
-            PositionedLayoutItem::GlyphRun(run) => Some((run.run().is_rtl(), run.offset())),
-            PositionedLayoutItem::InlineBox(_) => None,
+            LineItem::TextRun { is_rtl, x, .. } => Some((*is_rtl, *x)),
+            LineItem::InlineBoxDecoration { .. } | LineItem::AtomicBox { .. } => None,
         })
         .collect()
 }
@@ -113,9 +161,8 @@ fn an_outside_marker_uses_its_items_direction() {
            <li id=rtl>x</li>\
          </ul>",
     );
-    let doc = dom.doc.borrow();
-    let ltr = marker_runs(&dom, doc.as_ref(), "#ltr");
-    let rtl = marker_runs(&dom, doc.as_ref(), "#rtl");
+    let ltr = marker_runs(&dom, "#ltr");
+    let rtl = marker_runs(&dom, "#rtl");
 
     // In an LTR paragraph the Hebrew run comes first visually; in an RTL
     // paragraph the Latin run is placed to its left, so the Hebrew run moves
@@ -136,18 +183,14 @@ fn a_before_pseudo_with_display_list_item_is_collected() {
         "<style>#item::before { content: 'p'; display: list-item; list-style-type: decimal }</style>",
         "<ul><li id=item>x</li></ul>",
     );
-    let doc = dom.doc.borrow();
+    let doc = dom.doc_for_test().borrow();
+    let boxes = doc.layout.boxes();
     let item = node_id(&dom, "#item");
-    let before = doc
-        .get_node(item)
-        .and_then(|node| node.before())
-        .expect("::before pseudo node exists");
-    let data = doc
-        .get_node(before)
-        .and_then(|node| node.element_data())
-        .and_then(|element| element.list_item_data());
-    assert!(
-        data.is_some(),
+    let before = pseudo_box(boxes, item).expect("::before pseudo box exists");
+    let display = boxes.style(before).expect("pseudo style").display;
+    assert_eq!(
+        display,
+        DisplayMode::ListItem,
         "a ::before with display:list-item is a list item of its originating element"
     );
 }
@@ -158,18 +201,14 @@ fn an_inline_before_pseudo_is_not_collected() {
         "<style>#item::before { content: 'p' }</style>",
         "<ul><li id=item>x</li></ul>",
     );
-    let doc = dom.doc.borrow();
+    let doc = dom.doc_for_test().borrow();
+    let boxes = doc.layout.boxes();
     let item = node_id(&dom, "#item");
-    let before = doc
-        .get_node(item)
-        .and_then(|node| node.before())
-        .expect("::before pseudo node exists");
-    let data = doc
-        .get_node(before)
-        .and_then(|node| node.element_data())
-        .and_then(|element| element.list_item_data());
-    assert!(
-        data.is_none(),
+    let before = pseudo_box(boxes, item).expect("::before pseudo box exists");
+    let display = boxes.style(before).expect("pseudo style").display;
+    assert_ne!(
+        display,
+        DisplayMode::ListItem,
         "a default ::before is inline and is not a list item"
     );
 }
@@ -180,11 +219,7 @@ fn marker_content_overrides_the_list_style() {
         "<style>::marker { content: '→ ' }</style>",
         "<ul><li id=item>x</li></ul>",
     );
-    let doc = dom.doc.borrow();
-    assert_eq!(
-        marker(&dom, doc.as_ref(), "#item"),
-        Marker::String("→ ".to_string())
-    );
+    assert_eq!(marker_text(&dom, "#item"), "→ ");
 }
 
 #[test]
@@ -193,9 +228,11 @@ fn marker_content_none_suppresses_the_marker() {
         "<style>::marker { content: none }</style>",
         "<ul><li id=item>x</li></ul>",
     );
-    let doc = dom.doc.borrow();
+    let node = node_id(&dom, "#item");
+    let doc = dom.doc_for_test().borrow();
+    let boxes = doc.layout.boxes();
     assert!(
-        list_item_data(&dom, doc.as_ref(), "#item").is_none(),
+        marker_box(boxes, node).is_none(),
         "content: none removes the marker box"
     );
 }
@@ -206,11 +243,7 @@ fn marker_counter_uses_the_list_item_value() {
         "<style>::marker { content: counter(list-item) ') ' }</style>",
         "<ul><li>one</li><li id=item>two</li></ul>",
     );
-    let doc = dom.doc.borrow();
-    assert_eq!(
-        marker(&dom, doc.as_ref(), "#item"),
-        Marker::String("2) ".to_string())
-    );
+    assert_eq!(marker_text(&dom, "#item"), "2) ");
 }
 
 #[test]
@@ -219,11 +252,7 @@ fn marker_counters_uses_the_list_item_scope() {
         "<style>::marker { content: counters(list-item, '.') ' ' }</style>",
         "<ul><li>one</li><li id=item>two</li></ul>",
     );
-    let doc = dom.doc.borrow();
-    assert_eq!(
-        marker(&dom, doc.as_ref(), "#item"),
-        Marker::String("2 ".to_string())
-    );
+    assert_eq!(marker_text(&dom, "#item"), "2 ");
 }
 
 #[test]
@@ -233,28 +262,17 @@ fn armenian_georgian_and_lower_greek_markers() {
          <ul style='list-style-type:georgian'><li id=georgian>x</li></ul>\
          <ul style='list-style-type:lower-greek'><li id=greek>x</li></ul>",
     );
-    let doc = dom.doc.borrow();
-    assert_eq!(
-        marker(&dom, doc.as_ref(), "#armenian"),
-        Marker::String("Ա. ".to_string())
-    );
-    assert_eq!(
-        marker(&dom, doc.as_ref(), "#georgian"),
-        Marker::String("ა. ".to_string())
-    );
-    assert_eq!(
-        marker(&dom, doc.as_ref(), "#greek"),
-        Marker::String("α. ".to_string())
-    );
+    assert_eq!(marker_text(&dom, "#armenian"), "Ա. ");
+    assert_eq!(marker_text(&dom, "#georgian"), "ა. ");
+    assert_eq!(marker_text(&dom, "#greek"), "α. ");
 }
 
 #[test]
 fn an_unknown_list_style_keeps_the_fallback_glyph() {
     let dom = page("<ul style='list-style-type:not-a-counter-style'><li id=item>x</li></ul>");
-    let doc = dom.doc.borrow();
     assert_eq!(
-        marker(&dom, doc.as_ref(), "#item"),
-        Marker::Char('□'),
+        marker_text(&dom, "#item"),
+        "□",
         "an unknown named style with no @counter-style rule keeps the old fallback"
     );
 }

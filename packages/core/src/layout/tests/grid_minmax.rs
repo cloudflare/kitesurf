@@ -3,23 +3,29 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use wave_layout::fragment::FragmentPayload;
+
 use crate::DomHandle;
 
 fn used_columns(html: &str) -> Vec<f32> {
     let dom = DomHandle::new(html, "https://test.example/");
     dom.resolve_layout();
-    let doc = dom.doc_for_test();
-    let doc = doc.borrow();
-    let base: &blitz_dom::BaseDocument = doc.as_ref();
-    for (id, _) in base.tree().iter() {
-        if let Some(info) = base.grid_track_info(id) {
-            return info
-                .columns
-                .positions
-                .iter()
-                .map(|track| track.end - track.start)
-                .collect();
+    let doc = dom.doc_for_test().borrow();
+    let tree = doc.layout.fragments();
+    let Some(root) = tree.root() else {
+        return Vec::new();
+    };
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let Some(fragment) = tree.get(id) else {
+            continue;
+        };
+        if let FragmentPayload::Grid(index) = fragment.payload() {
+            if let Some(info) = tree.grid_info(index) {
+                return info.col_sizes.clone();
+            }
         }
+        stack.extend(tree.children(id));
     }
     Vec::new()
 }

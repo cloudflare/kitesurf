@@ -9,17 +9,44 @@
 // https://drafts.csswg.org/css2/#inline-box-dimensions
 
 use crate::DomHandle;
-use blitz_dom::node::TextBrush;
+use wave_layout::fragment::LineItem;
+use wave_layout::geometry::PhysicalPoint;
 
-/// `(offset, advance)` of each glyph run on `line`, in layout order. Inline
-/// boxes (including margin spacers) are skipped.
-fn run_spans(line: &parley::layout::Line<'_, TextBrush>) -> Vec<(f32, f32)> {
-    line.items()
-        .filter_map(|item| match item {
-            parley::layout::PositionedLayoutItem::GlyphRun(run) => {
-                Some((run.offset(), run.advance()))
-            }
-            _ => None,
+#[derive(Debug, Clone, PartialEq)]
+struct Run {
+    x: f32,
+    width: f32,
+}
+
+/// Text runs on each line of `selector`'s inline formatting context.
+fn lines_of(dom: &DomHandle, selector: &str) -> Vec<Vec<Run>> {
+    let doc = dom.doc_for_test().borrow();
+    let node = doc
+        .dom
+        .query_selector(doc.dom.root(), selector)
+        .expect("selector parses")
+        .expect("element exists");
+    let tree = doc.layout.fragments();
+    let frag_id = tree
+        .fragments_for_node(node)
+        .first()
+        .copied()
+        .or_else(|| tree.inline_fragment_for_node(node))
+        .expect("fragment exists");
+    let fragment = tree.get(frag_id).expect("fragment exists");
+    tree.lines_for(fragment)
+        .iter()
+        .map(|line| {
+            tree.line_items(line)
+                .iter()
+                .filter_map(|item| match item {
+                    LineItem::TextRun { x, width, .. } => Some(Run {
+                        x: *x,
+                        width: *width,
+                    }),
+                    _ => None,
+                })
+                .collect()
         })
         .collect()
 }
@@ -103,25 +130,21 @@ fn text_after_inline_margin_span_shifts_without_overlapping() {
     let (p_left, _p_top, p_width, _p_height) = dom.test_get_inline_aware_rect(p_id);
     let (b_left, _b_top, b_width, _b_height) = dom.test_get_inline_aware_rect(b_id);
 
-    // The span's margin is a Parley spacer, so the glyph runs after it are
-    // positioned by the line breaker and no separate offset is applied.
-    let doc = dom.doc.borrow();
-    let p_node = doc.as_ref().get_node(crate::blitz_node_id(p_id)).unwrap();
-    let inline = p_node.element_data().unwrap().inline_layout_data().unwrap();
-    let layout = inline.layout(p_node.tree());
-    let lines: Vec<_> = layout.lines().collect();
+    // The span's margin is an inline edge, so the line breaker positions the
+    // glyph runs after it and no separate offset is applied.
+    let lines = lines_of(&dom, "#p");
     assert_eq!(lines.len(), 1, "single line expected");
-    let spans = run_spans(&lines[0]);
+    let spans = &lines[0];
     assert_eq!(spans.len(), 3, "expected 3 runs: {spans:?}");
-    assert_eq!(spans[0].0, 0.0, "text before span must stay at x=0");
-    let expected_second = spans[0].0 + spans[0].1 + 80.0;
+    assert_eq!(spans[0].x, 0.0, "text before span must stay at x=0");
+    let expected_second = spans[0].x + spans[0].width + 80.0;
     assert!(
-        (spans[1].0 - expected_second).abs() < 0.5,
+        (spans[1].x - expected_second).abs() < 0.5,
         "span run must start after the preceding text plus 80px: {spans:?}"
     );
-    let expected_third = spans[1].0 + spans[1].1;
+    let expected_third = spans[1].x + spans[1].width;
     assert!(
-        (spans[2].0 - expected_third).abs() < 0.5,
+        (spans[2].x - expected_third).abs() < 0.5,
         "trailing text must continue after the span: {spans:?}"
     );
     assert!(
@@ -140,31 +163,28 @@ fn wrapped_inline_span_applies_start_margin_only_on_first_fragment_and_end_margi
     dom.set_viewport(800, 600);
     dom.resolve_layout();
 
-    let p_id = dom.query_selector("#p").expect("#p") as u32;
-    let doc = dom.doc.borrow();
-    let p_node = doc.as_ref().get_node(crate::blitz_node_id(p_id)).unwrap();
-    let inline = p_node.element_data().unwrap().inline_layout_data().unwrap();
-    let layout = inline.layout(p_node.tree());
-    let lines: Vec<_> = layout.lines().collect();
+    let lines = lines_of(&dom, "#p");
     assert_eq!(lines.len(), 2, "expected 2 lines");
     // Line 0: "AA " at 0, "first" after the 40px start margin.
-    let line0 = run_spans(&lines[0]);
-    assert_eq!(line0[0].0, 0.0);
-    let expected_first = line0[0].0 + line0[0].1 + 40.0;
+    let line0 = &lines[0];
+    assert!(line0.len() >= 2, "line 0 runs: {line0:?}");
+    assert_eq!(line0[0].x, 0.0);
+    let expected_first = line0[0].x + line0[0].width + 40.0;
     assert!(
-        (line0[1].0 - expected_first).abs() < 0.5,
+        (line0[1].x - expected_first).abs() < 0.5,
         "line 0: {line0:?}"
     );
     // Line 1: "second" starts at 0 (no repeated margin-left); the next run
     // begins after the 30px end margin.
-    let line1 = run_spans(&lines[1]);
+    let line1 = &lines[1];
+    assert!(line1.len() >= 2, "line 1 runs: {line1:?}");
     assert_eq!(
-        line1[0].0, 0.0,
+        line1[0].x, 0.0,
         "wrapped fragment must not re-apply margin-left: {line1:?}"
     );
-    let expected_after = line1[0].0 + line1[0].1 + 30.0;
+    let expected_after = line1[0].x + line1[0].width + 30.0;
     assert!(
-        (line1[1].0 - expected_after).abs() < 0.5,
+        (line1[1].x - expected_after).abs() < 0.5,
         "text after the last fragment must start after margin-right: {line1:?}"
     );
 }
@@ -195,14 +215,14 @@ fn wrapped_line_accounts_for_inline_start_margin() {
         s_left + s_width
     );
 
-    let doc = dom.doc.borrow();
-    let node = doc.as_ref().get_node(crate::blitz_node_id(box_id)).unwrap();
-    let inline = node.element_data().unwrap().inline_layout_data().unwrap();
-    let layout = inline.layout(node.tree());
+    let lines = lines_of(&dom, "#box");
+    let max_right = lines
+        .iter()
+        .flat_map(|runs| runs.iter().map(|run| run.x + run.width))
+        .fold(0.0_f32, f32::max);
     assert!(
-        layout.width() <= 240.5,
-        "line breaking must include the 60px margin: width={}",
-        layout.width()
+        max_right <= 240.5,
+        "line breaking must include the 60px margin: max right={max_right}"
     );
 }
 
@@ -254,16 +274,11 @@ fn scrolled_clip_path_container_hits_visible_descendant() {
 
     let scroller = dom.query_selector("#scroller").expect("#scroller") as u32;
     let btn = dom.query_selector("#btn").expect("#btn");
-    dom.doc
-        .borrow_mut()
-        .as_mut()
-        .get_node_mut(crate::blitz_node_id(scroller))
-        .expect("#scroller node")
-        .set_scroll_offset(blitz_dom::Point { x: 0.0, y: 400.0 });
+    assert!(dom.write_scroll_offset(scroller, 0.0, 300.0).is_some());
 
-    // Point (50, 50) is inside inset(20px) on the 200x200 scroller and lands on #btn.
+    // Point (50, 150) is inside inset(20px) on the 200x200 scroller and lands on #btn.
     assert_eq!(
-        dom.element_from_point(50.0, 50.0),
+        dom.element_from_point(50.0, 150.0),
         btn,
         "visible button inside scrolled clip-path must be hittable"
     );
@@ -297,12 +312,7 @@ fn scrolled_and_transformed_clip_path_keeps_hits() {
 
     let scroller = dom.query_selector("#scroller").expect("#scroller") as u32;
     let tall = dom.query_selector("#tall").expect("#tall");
-    dom.doc
-        .borrow_mut()
-        .as_mut()
-        .get_node_mut(crate::blitz_node_id(scroller))
-        .expect("#scroller node")
-        .set_scroll_offset(blitz_dom::Point { x: 0.0, y: 100.0 });
+    assert!(dom.write_scroll_offset(scroller, 0.0, 100.0).is_some());
 
     // (30, 30) maps through scale(2)^-1 to border-box (15, 15), inside inset(10px).
     let hit = dom.element_from_point(30.0, 30.0);
@@ -343,15 +353,21 @@ fn caret_from_point_lands_on_shifted_inline_span() {
 
     let b = dom.query_selector("#b").expect("#b") as u32;
     let (b_left, b_top, b_width, b_height) = dom.test_get_inline_aware_rect(b);
-    let doc = dom.doc.borrow();
+    let doc = dom.doc_for_test().borrow();
     // Click the center of the shifted span's text ("BB"), between 'B' and 'B'.
+    let point = PhysicalPoint {
+        x: b_left + b_width / 2.0,
+        y: b_top + b_height / 2.0,
+    };
     let (text_node, offset) = doc
-        .dom_caret_from_point(b_left + b_width / 2.0, b_top + b_height / 2.0)
+        .layout
+        .caret_from_point(&doc.dom, point)
         .expect("caret from point");
-    let text = doc.get_node(text_node).expect("text node");
+    let b_node = dom.resolve_node_id(b).expect("span node");
+    let parent = doc.dom.links(text_node).and_then(|links| links.parent);
     assert_eq!(
-        text.parent_id(),
-        Some(crate::blitz_node_id(b)),
+        parent,
+        Some(b_node),
         "clicking shifted span must place caret in span's text node"
     );
     assert_eq!(offset, 1);
@@ -368,17 +384,12 @@ fn percentage_inline_margin_resolves_against_content_box_width() {
     dom.set_viewport(800, 600);
     dom.resolve_layout();
 
-    let box_id = dom.query_selector("#box").expect("#box") as u32;
-    let doc = dom.doc.borrow();
-    let node = doc.as_ref().get_node(crate::blitz_node_id(box_id)).unwrap();
-    let inline = node.element_data().unwrap().inline_layout_data().unwrap();
-    let layout = inline.layout(node.tree());
-    let lines: Vec<_> = layout.lines().collect();
+    let lines = lines_of(&dom, "#box");
     assert_eq!(lines.len(), 1);
-    let spans = run_spans(&lines[0]);
+    let spans = &lines[0];
     // 10% of 200px content-box width = 20px (not 30px from 300px border-box width).
     assert!(
-        (spans[0].0 - 20.0).abs() < 0.5,
+        (spans[0].x - 20.0).abs() < 0.5,
         "expected 20px margin from content box width, got {spans:?}"
     );
 }

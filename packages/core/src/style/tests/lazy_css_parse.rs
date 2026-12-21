@@ -22,19 +22,17 @@ fn computed(html: &str, selector: &str, prop: &str) -> Option<String> {
 fn inline_style_pending(dom: &DomHandle, node: u32) -> bool {
     let internal = dom.resolve_node_id(node).expect("live node");
     let doc = dom.doc_for_test().borrow();
-    doc.get_node(internal)
-        .expect("node exists")
-        .flags
-        .contains(blitz_dom::node::NodeFlags::INLINE_STYLE_PENDING)
+    doc.element(internal).is_some_and(|element| {
+        element.flags & wave_dom::element::EL_HAS_STYLE_ATTR != 0
+            && element.inline_style().is_none()
+    })
 }
 
 fn inline_style_parsed(dom: &DomHandle, node: u32) -> bool {
     let internal = dom.resolve_node_id(node).expect("live node");
     let doc = dom.doc_for_test().borrow();
-    doc.get_node(internal)
-        .expect("node exists")
-        .element_data()
-        .is_some_and(|element| element.style_attribute().is_some())
+    doc.element(internal)
+        .is_some_and(|element| element.inline_style().is_some())
 }
 
 #[test]

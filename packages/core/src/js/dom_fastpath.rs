@@ -9,9 +9,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Weak;
 use std::str;
 
-use blitz_dom::{ns, BlitzNode, NodeData, SelectorList};
-use blitz_html::HtmlDocument;
-use blitz_traits::NodeId;
+use html5ever::local_name;
+use wave_dom::{Document, NodeId, SelectorList};
 use boa_engine::{
     js_string,
     native_function::NativeFunction,
@@ -21,11 +20,11 @@ use boa_engine::{
 
 use js_sys::{Array, Function};
 use rustc_hash::{FxHashMap, FxHashSet};
-use style::dom_apis::{MayUseInvalidation, SelectorQuery, query_selector};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 
 use crate::js::boa_bridge::{boa_to_v8, get_v8, v8_node_to_boa, v8_to_boa, with_v8, with_v8_quiet};
+use crate::wave_doc::WaveDoc;
 use crate::NodeHandleMap;
 
 const OP_GET_ATTRIBUTE: u8 = 0;
@@ -114,7 +113,7 @@ fn op_for_key(key: &str) -> Option<u8> {
 }
 
 struct Binding {
-    doc: Weak<RefCell<HtmlDocument>>,
+    doc: Weak<RefCell<WaveDoc>>,
     node_handles: Weak<RefCell<NodeHandleMap>>,
     brand: Function,
     revalidate: Function,
@@ -134,7 +133,7 @@ thread_local! {
     // op is trusted only in the epoch it was last revalidated in; 0 = never.
     static V8_EPOCH: Cell<u64> = const { Cell::new(1) };
     static OP_EPOCH: RefCell<[u64; OP_COUNT]> = const { RefCell::new([0; OP_COUNT]) };
-    // Node ids whose shim-side state diverges from blitz truth
+    // Node ids whose shim-side state diverges from wave-dom truth
     // (createElementNS entries, NS-mangled attrs, detached-doc hosts).
     static SPECIAL: RefCell<FxHashSet<u32>> = RefCell::new(FxHashSet::default());
     static NID_BY_HANDLE: RefCell<FxHashMap<u64, i32>> = RefCell::new(FxHashMap::default());
@@ -153,7 +152,7 @@ thread_local! {
 }
 
 pub(crate) fn bind(
-    doc: Weak<RefCell<HtmlDocument>>,
+    doc: Weak<RefCell<WaveDoc>>,
     node_handles: Weak<RefCell<NodeHandleMap>>,
     brand: Function,
     revalidate: Function,
@@ -320,20 +319,19 @@ fn is_special(nid: u32) -> bool {
 // namespace sidecar. Match the qualified name that Element.getAttribute exposes
 // (prefix:local when prefixed), preserving the parser's attribute order. Like
 // Element.getAttribute, only an HTML element lowercases the name.
-fn attr_lookup(doc: &HtmlDocument, nid: NodeId, name: &str) -> Option<Option<String>> {
-    let node = doc.get_node(nid)?;
-    let NodeData::Element(data) = &node.data else {
-        return None;
-    };
-    let html = *data.namespace() == ns!(html);
-    for a in data.attrs.iter() {
-        let local = &*a.name.local;
-        let matches = match a.prefix() {
+fn attr_lookup(doc: &Document, nid: NodeId, name: &str) -> Option<Option<String>> {
+    let data = doc.element(nid)?;
+    let html = data.ns.is_html();
+    let attrs = doc.attr_pool().attrs(data);
+    for (index, a) in attrs.iter().enumerate() {
+        let local = &*a.local;
+        let prefix = doc.attr_prefix(nid, index).map(|p| &**p);
+        let matches = match prefix {
             Some(prefix) => qualified_matches(name, prefix, local, html),
             None => name_matches(name, local, html),
         };
         if matches {
-            return Some(Some(a.value.to_string()));
+            return Some(Some(doc.strings().get(a.value).to_string()));
         }
     }
     Some(None)
@@ -372,14 +370,11 @@ const NODE_NAME_BUF: usize = 64;
 
 // tagName/nodeName repeat per element, so an ASCII name is built in a stack
 // buffer and HTML uppercases it in place; longer or wider names allocate.
-fn node_name(doc: &HtmlDocument, nid: NodeId) -> Option<JsString> {
-    let node = doc.get_node(nid)?;
-    let NodeData::Element(data) = &node.data else {
-        return None;
-    };
-    let local = &*data.name.local;
+fn node_name(doc: &Document, nid: NodeId) -> Option<JsString> {
+    let data = doc.element(nid)?;
+    let local = &*data.local_name;
     let prefix = data.prefix().map(|p| &**p);
-    let html = *data.namespace() == ns!(html);
+    let html = data.ns.is_html();
     let len = prefix.map_or(0, |p| p.len() + 1) + local.len();
     if len <= NODE_NAME_BUF && local.is_ascii() && prefix.is_none_or(str::is_ascii) {
         let mut buf = [0u8; NODE_NAME_BUF];
@@ -407,24 +402,23 @@ fn node_name(doc: &HtmlDocument, nid: NodeId) -> Option<JsString> {
     })
 }
 
-fn parent_of(doc: &HtmlDocument, nid: NodeId) -> Option<Option<NodeId>> {
-    Some(doc.get_node(nid)?.parent_id())
+fn parent_of(doc: &Document, nid: NodeId) -> Option<Option<NodeId>> {
+    Some(doc.links(nid)?.parent)
 }
 
-fn is_element(doc: &HtmlDocument, nid: NodeId) -> bool {
-    matches!(
-        doc.get_node(nid).map(|n| &n.data),
-        Some(NodeData::Element(_))
-    )
+fn is_element(doc: &Document, nid: NodeId) -> bool {
+    doc.element(nid).is_some()
 }
 
-fn node_type(doc: &HtmlDocument, nid: NodeId) -> Option<u8> {
-    Some(match &doc.get_node(nid)?.data {
-        NodeData::Document(_) => 9,
-        NodeData::ShadowRoot(_) => 11,
-        NodeData::Comment { .. } => 8,
-        NodeData::Text(_) => 3,
-        NodeData::Element(_) | NodeData::AnonymousBlock(_) => 1,
+fn node_type(doc: &Document, nid: NodeId) -> Option<u8> {
+    Some(match doc.links(nid)?.kind {
+        wave_dom::NodeKind::Document => 9,
+        wave_dom::NodeKind::ShadowRoot => 11,
+        wave_dom::NodeKind::Comment => 8,
+        wave_dom::NodeKind::Text => 3,
+        wave_dom::NodeKind::Element => 1,
+        wave_dom::NodeKind::DocumentType => 10,
+        wave_dom::NodeKind::ProcessingInstruction => 7,
     })
 }
 
@@ -463,7 +457,7 @@ fn handle_of_boa_value(v: &BoaValue, ctx: &mut Context) -> Option<u64> {
     crate::js::boa_bridge::bridged_v8_handle(&obj, ctx)
 }
 
-fn with_doc<R>(f: impl FnOnce(&HtmlDocument) -> Option<R>) -> Option<R> {
+fn with_doc<R>(f: impl FnOnce(&Document) -> Option<R>) -> Option<R> {
     BINDING.with(|b| {
         let b = b.borrow();
         let doc = b.as_ref()?.doc.upgrade()?;
@@ -493,7 +487,7 @@ fn external_node_id(internal: NodeId) -> Option<u32> {
     })
 }
 
-fn with_node<R>(external: u32, f: impl FnOnce(&HtmlDocument, NodeId) -> Option<R>) -> Option<R> {
+fn with_node<R>(external: u32, f: impl FnOnce(&Document, NodeId) -> Option<R>) -> Option<R> {
     let internal = resolve_node_id(external)?;
     with_doc(|doc| f(doc, internal))
 }
@@ -778,120 +772,65 @@ fn flush_query_slots() -> Option<()> {
     })
 }
 
-// Document-rooted queries go through blitz's own entry points, as the
+// Document-rooted queries go through wave-dom's entry points, as the
 // shim's document methods do (dom.querySelector / querySelectorAll).
 #[inline(never)]
 fn query_first_in_doc(
-    doc: &HtmlDocument,
+    doc: &Document,
     internal: NodeId,
     is_root: bool,
     sel: &str,
     list: Option<&SelectorList>,
 ) -> Option<QueryOut<NodeId>> {
     if is_root {
-        doc.query_selector(sel).ok().map(QueryOut::Node)
+        doc.query_selector(doc.root(), sel).ok().map(QueryOut::Node)
     } else {
         Some(QueryOut::Node(doc.query_selector_in_raw(internal, list?)))
     }
 }
 
-// Blitz's querySelectorAll returns a 260 B `SmallVec` by value, which forces a stack slot in
-// these frames; collect ids straight into a `Vec` instead.
-struct QueryAllIds;
-
-impl<'a> SelectorQuery<BlitzNode<'a>> for QueryAllIds {
-    type Output = Vec<NodeId>;
-
-    fn should_stop_after_first_match() -> bool {
-        false
-    }
-
-    fn append_element(output: &mut Vec<NodeId>, element: BlitzNode<'a>) {
-        output.push(element.id());
-    }
-
-    fn is_empty(output: &Vec<NodeId>) -> bool {
-        output.is_empty()
-    }
-}
-
-// Same blitz entry points as `query_selector_all_in_raw`, with `QueryAllIds` so no 260 B
-// `SmallVec` is returned by value.
-#[inline(never)]
-fn query_all_raw(doc: &HtmlDocument, scope: NodeId, list: &SelectorList) -> Option<Vec<NodeId>> {
-    let node = doc.get_node(scope)?;
-    let mut ids = Vec::new();
-    let invalidation = if scope == doc.root_node().id() {
-        MayUseInvalidation::Yes
-    } else {
-        MayUseInvalidation::No
-    };
-    query_selector::<BlitzNode, QueryAllIds>(BlitzNode(node), list, &mut ids, invalidation);
-    Some(ids)
-}
-
-#[inline(never)]
-fn query_all_root_in_doc(doc: &HtmlDocument, sel: &str) -> Option<QueryOut<NodeId>> {
-    let list = doc.try_parse_selector_list(sel).ok()?;
-    Some(QueryOut::Nodes(query_all_raw(
-        doc,
-        doc.root_node().id(),
-        &list,
-    )?))
-}
-
-#[inline(never)]
-fn query_all_scoped_in_doc(
-    doc: &HtmlDocument,
-    internal: NodeId,
-    list: Option<&SelectorList>,
-) -> Option<QueryOut<NodeId>> {
-    Some(QueryOut::Nodes(query_all_raw(doc, internal, list?)?))
-}
-
 #[inline(never)]
 fn query_all_in_doc(
-    doc: &HtmlDocument,
+    doc: &Document,
     internal: NodeId,
     is_root: bool,
     sel: &str,
     list: Option<&SelectorList>,
 ) -> Option<QueryOut<NodeId>> {
-    // Opaque calls keep wasm-opt's one-caller inline from merging both
-    // SmallVec frames back into this function.
     if is_root {
-        let f: fn(&HtmlDocument, &str) -> Option<QueryOut<NodeId>> = query_all_root_in_doc;
-        std::hint::black_box(f)(doc, sel)
+        doc.query_selector_all(doc.root(), sel)
+            .ok()
+            .map(QueryOut::Nodes)
     } else {
-        let f: fn(&HtmlDocument, NodeId, Option<&SelectorList>) -> Option<QueryOut<NodeId>> =
-            query_all_scoped_in_doc;
-        std::hint::black_box(f)(doc, internal, list)
+        Some(QueryOut::Nodes(
+            doc.query_selector_all_in_raw(internal, list?),
+        ))
     }
 }
 
 #[inline(never)]
 fn query_matches_in_doc(
-    doc: &HtmlDocument,
+    doc: &Document,
     internal: NodeId,
     list: Option<&SelectorList>,
 ) -> Option<QueryOut<NodeId>> {
-    let node = doc.get_node(internal)?;
-    Some(QueryOut::Bool(node.matches_selector_raw(list?)))
+    doc.links(internal)?;
+    Some(QueryOut::Bool(doc.matches_selector_raw(internal, list?)))
 }
 
 #[inline(never)]
 fn query_closest_in_doc(
-    doc: &HtmlDocument,
+    doc: &Document,
     internal: NodeId,
     list: Option<&SelectorList>,
 ) -> Option<QueryOut<NodeId>> {
-    let node = doc.get_node(internal)?;
-    Some(QueryOut::Node(node.closest_raw(list?)))
+    doc.links(internal)?;
+    Some(QueryOut::Node(doc.closest_raw(internal, list?)))
 }
 
 #[inline(never)]
 fn dispatch_query(
-    doc: &HtmlDocument,
+    doc: &Document,
     internal: NodeId,
     is_root: bool,
     sel: &str,
@@ -906,19 +845,19 @@ fn dispatch_query(
     }
 }
 
-// The same blitz-dom entry points DomHandle's querySelector*/matches/closest use.
+// The same wave-dom entry points DomHandle's querySelector*/matches/closest use.
 // None (bad selector, dropped node, matcher panic) leaves the answer to the shim.
 #[inline(never)]
 fn run_query_in_doc(
-    doc: &HtmlDocument,
+    doc: &Document,
     internal: NodeId,
     sel: &str,
     q: Query,
 ) -> Option<QueryOut<NodeId>> {
-    doc.get_node(internal)?;
-    let is_root = internal == doc.root_node().id();
-    let blitz_parses = is_root && matches!(q, Query::First | Query::All);
-    let parsed = (!blitz_parses).then(|| doc.try_parse_selector_list(sel));
+    doc.links(internal)?;
+    let is_root = internal == doc.root();
+    let root_parses = is_root && matches!(q, Query::First | Query::All);
+    let parsed = (!root_parses).then(|| doc.try_parse_selector_list(sel));
     let list = match parsed {
         Some(Ok(list)) => Some(list),
         Some(Err(_)) => return None,
@@ -984,8 +923,8 @@ fn run_get_element_by_id(arg: &str, ctx: &mut Context) -> Option<BoaValue> {
         return Some(BoaValue::null());
     }
     let hit = with_doc(|doc| {
-        let node = doc.get_node(doc.get_element_by_id(arg)?)?;
-        Some((node.attr(blitz_dom::local_name!("id")) == Some(arg)).then_some(node.id()))
+        let node = doc.get_element_by_id(arg)?;
+        Some((doc.attr(node, &local_name!("id")) == Some(arg)).then_some(node))
     })
     .flatten();
     node_or_null(
@@ -1153,9 +1092,9 @@ fn fast_get_sibling(nid: u32, op: u8, ctx: &mut Context) -> Option<BoaValue> {
                 None
             } else {
                 let found = with_doc(|doc| {
-                    let parent = doc.get_node(pid)?;
-                    let kids = parent.children();
-                    let index = kids.position(internal)?;
+                    doc.links(pid)?;
+                    let kids = doc.children(pid);
+                    let index = kids.iter().position(|&id| id == internal)?;
                     let fwd = op == OP_NEXT_SIBLING || op == OP_NEXT_ELEM_SIBLING;
                     let elems_only = op == OP_NEXT_ELEM_SIBLING || op == OP_PREV_ELEM_SIBLING;
                     let step = |cid: NodeId| -> Option<NodeId> {
@@ -1166,13 +1105,13 @@ fn fast_get_sibling(nid: u32, op: u8, ctx: &mut Context) -> Option<BoaValue> {
                         }
                     };
                     if fwd {
-                        for cid in kids.iter().skip(index + 1) {
+                        for &cid in kids.iter().skip(index + 1) {
                             if let Some(hit) = step(cid) {
                                 return Some(Some(hit));
                             }
                         }
                     } else {
-                        for cid in kids.iter().take(index).rev() {
+                        for &cid in kids.iter().take(index).rev() {
                             if let Some(hit) = step(cid) {
                                 return Some(Some(hit));
                             }
@@ -1211,8 +1150,8 @@ fn try_fast_get_cold_prop(nid: u32, op: u8, ctx: &mut Context) -> Option<BoaValu
         }
         OP_LAST_CHILD => {
             let pick = with_node(nid, |doc, internal| {
-                let node = doc.get_node(internal)?;
-                Some(node.children().last())
+                doc.links(internal)?;
+                Some(doc.last_child(internal))
             })?;
             match pick {
                 None => Some(BoaValue::null()),
@@ -1235,10 +1174,10 @@ fn try_fast_get_cold_prop(nid: u32, op: u8, ctx: &mut Context) -> Option<BoaValu
     }
 }
 
-// Answers a host_trap_get from blitz or the method cache, or returns None for the slow path.
+// Answers a host_trap_get from wave-dom or the method cache, or returns None for the slow path.
 // `receiver` is the node proxy's target. Minted methods capture it, so a method boa keeps
 // also keeps the node's V8 pin, and with it the node. Never inlined: its 26-op dispatch and
-// the blitz borrows were most of the get trap's frame once LLVM pulled them in.
+// the DOM borrows were most of the get trap's frame once LLVM pulled them in.
 #[inline(never)]
 pub(crate) fn try_fast_get(
     verdict: Option<i32>,
@@ -1295,10 +1234,7 @@ pub(crate) fn try_fast_get(
             }
         }
         OP_FIRST_CHILD => {
-            let pick = with_node(nid, |doc, internal| {
-                let node = doc.get_node(internal)?;
-                Some(node.children().first())
-            })?;
+            let pick = with_node(nid, |doc, internal| Some(doc.links(internal)?.first_child))?;
             match pick {
                 None => Some(BoaValue::null()),
                 Some(cid) => mint_node(external_node_id(cid)?, ctx),

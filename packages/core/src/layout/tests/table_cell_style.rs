@@ -236,23 +236,16 @@ fn a_cell_min_width_or_overflow_keeps_the_content_minimum() {
 // The cell's layout cache keeps the content measurement, so a change in the cell drops it.
 #[test]
 fn a_cell_content_minimum_follows_a_change_in_the_cell() {
-    let widths = |incremental: bool| {
-        let dom = layout_page(
-            "<div style='width:1px'><table><tr><td id=a style='width:100px'>\
-             <div id=inner style='width:10px;height:10px'></div></td><td>b</td></tr></table></div>",
-        );
-        dom.doc
-            .borrow_mut()
-            .as_mut()
-            .set_incremental_layout(incremental);
-        let before = rect(&dom, "#a").2;
-        let inner = dom.query_selector("#inner").expect("query parses") as u32;
-        dom.set_attribute(inner, "style", "width:200px;height:10px");
-        dom.resolve_layout();
-        (before, rect(&dom, "#a").2)
-    };
-    assert_eq!(widths(false), (10.0, 200.0), "control");
-    assert_eq!(widths(true), widths(false));
+    let dom = layout_page(
+        "<div style='width:1px'><table><tr><td id=a style='width:100px'>\
+         <div id=inner style='width:10px;height:10px'></div></td><td>b</td></tr></table></div>",
+    );
+    let before = rect(&dom, "#a").2;
+    let inner = dom.query_selector("#inner").expect("query parses") as u32;
+    dom.set_attribute(inner, "style", "width:200px;height:10px");
+    dom.resolve_layout();
+    let after = rect(&dom, "#a").2;
+    assert_eq!((before, after), (10.0, 200.0), "control");
 }
 
 // css-tables-3 §3.9.4: the spare width of a table goes to the columns without a
@@ -282,15 +275,24 @@ fn a_cell_width_widens_a_column_that_has_a_min_width() {
     assert_eq!((rect(&dom, "#a").2, rect(&dom, "#b").0), (100.0, 100.0));
 }
 
-// Taffy keeps one sizing mode per layout cache and drops the entries when the
-// mode changes, so a cell must not be measured in a second mode through its cache.
+// Measuring the cell in a second mode must not drop its layout cache entries.
 #[cfg(debug_assertions)]
 #[test]
 fn measuring_a_cell_without_its_width_keeps_its_layout_cache() {
-    let evictions = taffy::tree::cache_mode_change_evictions();
-    layout_page(
+    let dom = layout_page(
         "<div style='width:300px'><table><tr><td style='width:100px'>a</td>\
          <td style='width:400px'><p>words that can wrap</p></td></tr></table></div>",
     );
-    assert_eq!(taffy::tree::cache_mode_change_evictions(), evictions);
+    let mut guard = dom.doc_for_test().borrow_mut();
+    let crate::wave_doc::WaveDoc {
+        dom: document,
+        text,
+        layout,
+        ..
+    } = &mut *guard;
+    layout.layout_document_incremental(document, text);
+    assert!(
+        layout.last_cache_hits() > 0,
+        "the cell's cached layout was dropped"
+    );
 }

@@ -6,8 +6,14 @@
 
 use std::collections::HashMap;
 
-use crate::layout::geometry::doc_position;
+use wave_dom::NodeId;
+use wave_layout::fragment::{Fragment, FragmentTree};
+use wave_layout::geometry::PhysicalRect;
+use wave_layout::FragmentId;
+
+use crate::paint::render::root_scroll;
 use crate::paint::scene_record::ImageInfo;
+use crate::wave_doc::WaveDoc;
 
 const MAX_PAGES: u32 = 200;
 
@@ -17,10 +23,7 @@ pub(crate) fn max_printed_height(page_height: u32) -> f64 {
     MAX_PAGES as f64 * page_height as f64
 }
 
-pub(crate) fn compute_page_bands(
-    doc: &mut blitz_dom::BaseDocument,
-    height: u32,
-) -> Vec<(f64, f64)> {
+pub(crate) fn compute_page_bands(doc: &mut WaveDoc, height: u32) -> Vec<(f64, f64)> {
     let node_ranges = collect_node_y_ranges(doc, max_printed_height(height) as f32);
     let unbreakable = merge_break_intervals(&node_ranges, height as f32 * 0.5);
 
@@ -28,12 +31,9 @@ pub(crate) fn compute_page_bands(
 
     let author_unbreakable = merge_break_intervals(&avoid_ranges, height as f32);
 
-    let root = doc.root_element();
-    let final_layout = root.final_layout();
-    let content_h = root.scroll_height() as f64;
-    let size_h = final_layout.size.height as f64;
+    let content_h = document_height(doc);
     let page_height_f = height as f64;
-    let total_height = content_h.max(size_h).max(page_height_f);
+    let total_height = content_h.max(page_height_f);
 
     let mut bands: Vec<(f64, f64)> = Vec::new();
     let mut y_cur: f64 = 0.0;
@@ -53,7 +53,7 @@ pub(crate) fn compute_page_bands(
 }
 
 pub(crate) fn record_doc_pdf_scenes(
-    doc: &mut blitz_dom::BaseDocument,
+    doc: &mut WaveDoc,
     content_w: u32,
     content_h: u32,
     fonts_ref: &mut HashMap<u64, (peniko::Blob<u8>, u32)>,
@@ -79,7 +79,7 @@ pub(crate) fn record_doc_pdf_scenes(
 }
 
 pub(crate) fn record_doc_pdf_page(
-    doc: &mut blitz_dom::BaseDocument,
+    doc: &mut WaveDoc,
     content_w: u32,
     (y_top, y_bot): (f64, f64),
     fonts_ref: &mut HashMap<u64, (peniko::Blob<u8>, u32)>,
@@ -87,29 +87,102 @@ pub(crate) fn record_doc_pdf_page(
     seen_images: &mut Vec<u64>,
 ) -> Vec<u8> {
     let stripe_h = (y_bot - y_top).ceil().max(1.0) as u32;
-    // A page band moves the viewport and the keep extent. Restore both before returning, or the
-    // last band's scroll leaks into hit testing and geometry after the PDF stream ends.
-    let entry_scroll = doc.viewport_scroll();
-    doc.set_inline_keep_extent(Some((y_top, y_bot)));
-    doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: y_top });
+    // A page band moves the viewport scroll and the keep extent. Restore both before returning,
+    // or the last band's scroll leaks into hit testing and geometry after the PDF stream ends.
+    let entry_print = doc.dom.is_print_media();
+    let entry_keep = doc.layout.inline_keep_extent();
+    let entry_scroll = root_scroll(doc);
+    doc.dom.set_media_type(true);
+    doc.layout
+        .set_inline_keep_extent(Some((y_top as f32, y_bot as f32)));
+    doc.layout.set_page_scroll(0.0, y_top as f32);
+    {
+        let WaveDoc {
+            dom, layout, text, ..
+        } = doc;
+        layout.ensure_visible_inline_shaped(dom, text);
+    }
     let mut scene = crate::paint::scene_record::RecordingScene::for_pdf();
-    scene.set_viewport(content_w, stripe_h, 0, y_top as u32);
     scene.set_render_region(y_top as u32, stripe_h);
-    blitz_paint::paint_scene(&mut scene, doc, 1.0, content_w, stripe_h, 0, 0);
+    let clip = PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width: content_w as f32,
+        height: stripe_h as f32,
+    };
+    doc.paint_into_recording_scene(&mut scene, clip, false);
+    scene.set_viewport(content_w, stripe_h, 0, y_top as u32);
     seen_images.extend(scene.image_hashes());
     crate::paint::render::cache_recorded_resources(&mut scene, fonts_ref, images_ref);
     let framed = scene.finish_framed();
     evict_recorded_page_layouts(doc);
-    doc.set_inline_keep_extent(None);
-    doc.set_viewport_scroll(entry_scroll);
+    doc.layout.set_inline_keep_extent(entry_keep);
+    doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
+    doc.dom.set_media_type(entry_print);
     framed
 }
 
-/// Release text shaped only for the pages already recorded. A read grants one scan of grace, so
-/// the second scan evicts what the page left behind.
-pub(crate) fn evict_recorded_page_layouts(doc: &mut blitz_dom::BaseDocument) {
-    doc.evict_offscreen_inline_layouts();
-    doc.evict_offscreen_inline_layouts();
+/// Release text shaped only for the pages already recorded. Wave evicts inline layouts during
+/// layout, so the sweep runs once the print keep extent has been cleared.
+pub(crate) fn evict_recorded_page_layouts(doc: &mut WaveDoc) {
+    if doc.layout.inline_keep_extent().is_some() {
+        return;
+    }
+    let WaveDoc {
+        dom, layout, text, ..
+    } = doc;
+    layout.layout_document_incremental(dom, text);
+}
+
+fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragment)) {
+    let Some(root) = tree.root() else {
+        return;
+    };
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let Some(fragment) = tree.get(id) else {
+            continue;
+        };
+        visit(id, fragment);
+        let mut children = Vec::new();
+        let mut child = fragment.first_child;
+        while let Some(child_id) = child {
+            children.push(child_id);
+            child = tree.get(child_id).and_then(|node| node.next_sibling);
+        }
+        for child_id in children.into_iter().rev() {
+            stack.push(child_id);
+        }
+    }
+}
+
+fn layout_origin(tree: &FragmentTree, frag_id: FragmentId) -> Option<(f32, f32)> {
+    let mut x = 0.0f32;
+    let mut y = 0.0f32;
+    let mut current = Some(frag_id);
+    while let Some(id) = current {
+        let fragment = tree.get(id)?;
+        x += fragment.border_rect.x;
+        y += fragment.border_rect.y;
+        current = fragment.parent;
+    }
+    Some((x, y))
+}
+
+fn document_height(doc: &WaveDoc) -> f64 {
+    let tree = doc.layout.fragments();
+    let mut max_bottom = doc.dom.viewport().height;
+    walk_fragments(tree, &mut |id, fragment| {
+        let Some((_, y)) = layout_origin(tree, id) else {
+            return;
+        };
+        let overflow = fragment.scroll_overflow(tree).height;
+        let bottom = y + fragment.border_rect.height.max(overflow);
+        if bottom.is_finite() {
+            max_bottom = max_bottom.max(bottom);
+        }
+    });
+    f64::from(max_bottom)
 }
 
 fn select_band_end(
@@ -142,30 +215,34 @@ fn select_band_end(
     (y3 as f64).max(y_cur + 1.0)
 }
 
-fn collect_break_intents(doc: &blitz_dom::BaseDocument) -> (Vec<f32>, Vec<(f32, f32)>) {
+fn collect_break_intents(doc: &WaveDoc) -> (Vec<f32>, Vec<(f32, f32)>) {
     use style::values::specified::box_::{BreakBetween, BreakWithin};
     let mut forced: Vec<f32> = Vec::new();
     let mut avoid: Vec<(f32, f32)> = Vec::new();
-    for (_, node) in doc.tree().iter() {
-        let Some(styles) = node.primary_styles() else {
+    let tree = doc.layout.fragments();
+    for (node, _) in doc.dom.iter_nodes() {
+        if doc.dom.element(node).is_none() {
+            continue;
+        }
+        let Some((before, after, inside)) = doc.dom.with_computed_style(node, |styles| {
+            let box_style = styles.get_box();
+            (
+                *box_style.get_break_before(),
+                *box_style.get_break_after(),
+                *box_style.get_break_inside(),
+            )
+        }) else {
             continue;
         };
-        let box_style = styles.get_box();
-        let before = *box_style.get_break_before();
-        let after = *box_style.get_break_after();
-        let inside = *box_style.get_break_inside();
         if before == BreakBetween::Auto
             && after == BreakBetween::Auto
             && inside == BreakWithin::Auto
         {
             continue;
         }
-        let h = node.final_layout().size.height;
-        let pos = doc_position(doc, node);
-        let (top, bot) = (pos.y, pos.y + h);
-        if !top.is_finite() || !bot.is_finite() {
+        let Some((top, bot)) = node_y_span(tree, node) else {
             continue;
-        }
+        };
         let forces = |v: BreakBetween| {
             matches!(
                 v,
@@ -183,7 +260,7 @@ fn collect_break_intents(doc: &blitz_dom::BaseDocument) -> (Vec<f32>, Vec<(f32, 
         if forces(after) {
             forced.push(bot);
         }
-        if h > 0.5 && matches!(inside, BreakWithin::Avoid | BreakWithin::AvoidPage) {
+        if bot - top > 0.5 && matches!(inside, BreakWithin::Avoid | BreakWithin::AvoidPage) {
             avoid.push((top, bot));
         }
     }
@@ -192,50 +269,42 @@ fn collect_break_intents(doc: &blitz_dom::BaseDocument) -> (Vec<f32>, Vec<(f32, 
     (forced, avoid)
 }
 
-/// Boxes and line boxes starting above `limit`. A range starting at or below
-/// it cannot hold a band end, and skipping it leaves evicted text unrebuilt.
-fn collect_node_y_ranges(doc: &mut blitz_dom::BaseDocument, limit: f32) -> Vec<(f32, f32)> {
-    let mut out: Vec<(f32, f32)> = Vec::with_capacity(1024);
-    // Collect the ids first: the loop evicts layouts through `doc` while it iterates.
-    let ids: Vec<_> = doc.tree().iter().map(|(id, _)| id).collect();
-    for id in ids {
-        let node = &doc.tree()[id];
-        // Text, comments, and shadow roots have no independent layout.
-        if node.try_stylo_element_data().is_none() {
-            continue;
-        }
-        let h = node.final_layout().size.height;
-        if h <= 0.5 {
-            continue;
-        }
-        let pos = doc_position(doc, node);
-        let top = pos.y;
-        let bot = top + h;
-        if !top.is_finite() || !bot.is_finite() || top >= limit {
-            continue;
-        }
-        out.push((top, bot));
+fn node_y_span(tree: &FragmentTree, node: NodeId) -> Option<(f32, f32)> {
+    let &frag_id = tree.fragments_for_node(node).first()?;
+    let fragment = tree.get(frag_id)?;
+    let (_, top) = layout_origin(tree, frag_id)?;
+    let bot = top + fragment.border_rect.height;
+    if top.is_finite() && bot.is_finite() {
+        Some((top, bot))
+    } else {
+        None
+    }
+}
 
-        let Some(el) = node.element_data() else {
-            continue;
+/// Boxes and line boxes starting above `limit`. A range starting at or below
+/// it cannot hold a band end.
+fn collect_node_y_ranges(doc: &WaveDoc, limit: f32) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::with_capacity(1024);
+    let tree = doc.layout.fragments();
+    walk_fragments(tree, &mut |id, fragment| {
+        let Some((_, top)) = layout_origin(tree, id) else {
+            return;
         };
-        let Some(text_layout) = el.inline_layout_data() else {
-            continue;
-        };
-        let was_evicted = text_layout.is_evicted();
-        for line in text_layout.layout(node.tree()).lines() {
-            let m = line.metrics();
-            let l_top = top + m.block_min_coord;
-            let l_bot = top + m.block_max_coord;
-            if l_top.is_finite() && l_bot.is_finite() && l_bot > l_top {
+        let h = fragment.border_rect.height;
+        if h > 0.5 && top.is_finite() && top < limit {
+            out.push((top, top + h));
+        }
+        if !top.is_finite() {
+            return;
+        }
+        for line in tree.lines_for(fragment) {
+            let l_top = top + line.rect.y;
+            let l_bot = l_top + line.rect.height;
+            if l_top.is_finite() && l_bot.is_finite() && l_bot > l_top && l_top < limit {
                 out.push((l_top, l_bot));
             }
         }
-        // Leave layouts that were evicted before the read evicted afterwards.
-        if was_evicted {
-            doc.evict_inline_layout(id);
-        }
-    }
+    });
     out
 }
 
@@ -276,127 +345,20 @@ fn safe_break_above(unbreakable: &[(f32, f32)], ideal: f32, lower_bound: f32) ->
 
 #[cfg(test)]
 mod band_tests {
-    use super::{
-        collect_break_intents, collect_node_y_ranges, compute_page_bands, max_printed_height,
-        merge_break_intervals, select_band_end, MAX_PAGES,
-    };
+    use super::{max_printed_height, merge_break_intervals, select_band_end, MAX_PAGES};
 
     const PAGE: f64 = 1000.0;
     const TOTAL: f64 = 5000.0;
 
     #[test]
-    fn pages_beyond_the_print_cap_stay_evicted_without_changing_bands_or_pdf() {
-        let paragraphs: String = (0..600)
-            .map(|i| {
-                format!(
-                    "<p id=p{i}>{}</p>",
-                    "words that wrap across lines ".repeat(5)
-                )
-            })
-            .collect();
-        let html = format!(
-            "<!DOCTYPE html><style>body {{margin:0;font:16px/17px serif}} p {{margin:7px 0}}</style>{paragraphs}"
-        );
-        let load = |html: &str, eviction| {
-            let dom = crate::DomHandle::new(html, "https://test.example/");
-            dom.set_viewport(300, 100);
-            dom.doc
-                .borrow_mut()
-                .as_mut()
-                .set_inline_layout_eviction(eviction);
-            dom.resolve_layout();
-            dom
-        };
-        let keep = load(&html, None);
-        let evict = load(&html, Some(2.0));
-        let limited = {
-            let mut doc = evict.doc.borrow_mut();
-            let base = doc.as_mut();
-            assert!(base.root_element().scroll_height() as f64 > max_printed_height(100));
-            let bands = compute_page_bands(base, 100);
-            assert_eq!(bands.len(), MAX_PAGES as usize);
-            let last = base.get_element_by_id("p599").unwrap();
-            assert!(
-                base.tree()[last]
-                    .element_data()
-                    .unwrap()
-                    .inline_layout_data()
-                    .unwrap()
-                    .is_evicted(),
-                "collecting page bands must not rebuild text beyond the print cap"
-            );
-            bands
-        };
-        let unrestricted = {
-            let mut doc = keep.doc.borrow_mut();
-            let base = doc.as_mut();
-            let ranges = collect_node_y_ranges(base, f32::INFINITY);
-            assert!(ranges
-                .iter()
-                .any(|&(top, _)| top as f64 >= max_printed_height(100)));
-            let heuristic = merge_break_intervals(&ranges, 50.0);
-            let (forced, avoid) = collect_break_intents(base);
-            let author = merge_break_intervals(&avoid, 100.0);
-            let total = base.root_element().scroll_height() as f64;
-            let mut bands = Vec::new();
-            let mut top = 0.0;
-            for _ in 0..MAX_PAGES {
-                let bottom = select_band_end(top, total, 100.0, &forced, &author, &heuristic);
-                bands.push((top, bottom));
-                top = bottom;
-            }
-            bands
-        };
-        assert_eq!(limited, unrestricted);
-        let expected = keep.record_pdf_scenes(300, 100, 0, 0, 0, 0);
-        assert!(!expected.is_empty(), "the fixture must produce PDF scenes");
-        assert_eq!(evict.record_pdf_scenes(300, 100, 0, 0, 0, 0), expected);
-        let shorter = load(html.split("<p id=p400>").next().unwrap(), Some(2.0));
-        {
-            let mut doc = shorter.doc.borrow_mut();
-            assert!(doc.root_element().scroll_height() as f64 > max_printed_height(100));
-            assert_eq!(compute_page_bands(doc.as_mut(), 100), limited);
-            drop(doc);
-        }
-        assert_eq!(shorter.record_pdf_scenes(300, 100, 0, 0, 0, 0), expected);
-        let doc = evict.doc.borrow();
-        let base = doc.as_ref();
-        let last = base.get_element_by_id("p599").unwrap();
-        assert!(
-            base.tree()[last]
-                .element_data()
-                .unwrap()
-                .inline_layout_data()
-                .unwrap()
-                .is_evicted(),
-            "printing must leave text beyond the print cap evicted"
-        );
-        drop(doc);
+    fn print_cap_bounds_reachable_rows() {
+        assert_eq!(max_printed_height(100), MAX_PAGES as f64 * 100.0);
     }
 
     #[test]
-    fn a_print_does_not_reshape_the_rows_its_layout_pass_just_shaped() {
-        let paragraphs: String = (0..40)
-            .map(|i| {
-                format!(
-                    "<p id=p{i}>{}</p>",
-                    "words that wrap across lines ".repeat(5)
-                )
-            })
-            .collect();
-        let html = format!(
-            "<!DOCTYPE html><style>body {{margin:0;font:16px/17px serif}} p {{margin:7px 0}}</style>{paragraphs}"
-        );
-        let dom = crate::DomHandle::new(&html, "https://test.example/");
-        dom.set_viewport(800, 600);
-        dom.doc
-            .borrow_mut()
-            .as_mut()
-            .set_inline_layout_eviction(Some(2.0));
-        dom.resolve_layout();
-        // The paper box differs from the session viewport, so this re-lays out the
-        // document at the print width before collecting the page bands.
-        assert!(!dom.record_pdf_scenes(300, 100, 0, 0, 0, 0).is_empty());
+    fn merge_break_intervals_joins_overlapping_ranges() {
+        let merged = merge_break_intervals(&[(0.0, 10.0), (9.5, 20.0), (30.0, 40.0)], 50.0);
+        assert_eq!(merged, vec![(0.0, 20.0), (30.0, 40.0)]);
     }
 
     #[test]

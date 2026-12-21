@@ -9,14 +9,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use blitz_dom::{
-    BaseDocument, DocumentConfig, NodeData, UserAgentStylesheet, DEFAULT_CSS as BLITZ_DEFAULT_CSS,
-};
-use blitz_html::{HtmlDocument, HtmlProvider, ScriptingHtmlProvider};
-use blitz_traits::NodeId;
 use wasm_bindgen::prelude::*;
+pub(crate) use wave_dom::NodeId;
+use wave_dom::{Damage, Document, NodeKind};
 
 use paint::render::{DamageFanout, RbiImageRecency};
 use style::transitions::{
@@ -55,12 +52,12 @@ mod zlib_text;
 type HandleMap<K, V> = rustc_hash::FxHashMap<K, V>;
 
 /// Stable `u32` handles for nodes, as given out to JS. Seeded nodes take handle
-/// `slot - 1` (the root is handle 0), so only their versions are stored.
+/// `slot` (the root is handle 0), so only their versions are stored.
 /// `sparse_latest` and `latest_beyond` track later generations; older ones that
 /// still resolve stay in `displaced`.
 pub(crate) struct NodeHandleMap {
     next_external: u32,
-    /// The version seeded handle `e` was given for slot `e + 1`; 0 for a slot
+    /// The version seeded handle `e` was given for slot `e`; 0 for a slot
     /// that was free when seeded, or once the handle is retired.
     seeded_versions: SeededVersions,
     dynamic_forward: HandleMap<u32, NodeId>,
@@ -106,23 +103,6 @@ impl SeededVersions {
             }
         }
         seeded
-    }
-
-    fn dense_first(len: usize) -> Self {
-        let words = len.div_ceil(32);
-        let mut live = vec![u32::MAX; words];
-        let rem = len % 32;
-        if rem != 0 {
-            if let Some(last) = live.last_mut() {
-                *last = (1u32 << rem) - 1;
-            }
-        }
-        Self {
-            len,
-            live: live.into_boxed_slice(),
-            has_other: vec![0u32; words].into_boxed_slice(),
-            other: HandleMap::default(),
-        }
     }
 
     #[inline]
@@ -178,35 +158,33 @@ impl SeededVersions {
 
 #[inline]
 fn slot_of(id: NodeId) -> usize {
-    id.as_u64() as u32 as usize
+    id.index() as usize
+}
+
+#[inline]
+fn version_of(id: NodeId) -> u32 {
+    u32::from(id.generation())
 }
 
 impl NodeHandleMap {
     const NO_EXTERNAL: u32 = u32::MAX;
 
-    fn seeded(doc: &BaseDocument) -> Self {
-        let root = doc.root_node().id();
-        assert_eq!(slot_of(root), 1, "the document root must be handle 0");
-        let (slots, seeded_versions) = if let Some(count) = doc.tree().dense_initial_count() {
-            (count, SeededVersions::dense_first(count))
-        } else {
-            let slots = doc
-                .tree()
-                .iter()
-                .map(|(id, _)| slot_of(id))
-                .max()
-                .unwrap_or(0);
-            let versions = SeededVersions::new(
-                slots,
-                doc.tree()
-                    .iter()
-                    .map(|(id, _)| (slot_of(id) - 1, (id.as_u64() >> 32) as u32)),
-            );
-            (slots, versions)
-        };
+    fn seeded(doc: &crate::wave_doc::WaveDoc) -> Self {
+        let root = doc.root();
+        assert_eq!(slot_of(root), 0, "the document root must be handle 0");
+        let slots = doc
+            .iter_nodes()
+            .map(|(id, _)| slot_of(id))
+            .max()
+            .map_or(1, |max| max + 1);
+        let versions = SeededVersions::new(
+            slots,
+            doc.iter_nodes()
+                .map(|(id, _)| (slot_of(id), version_of(id))),
+        );
         Self {
             next_external: u32::try_from(slots).expect("external node handle space exhausted"),
-            seeded_versions,
+            seeded_versions: versions,
             dynamic_forward: HandleMap::default(),
             latest_beyond: Vec::new(),
             sparse_latest: HandleMap::default(),
@@ -214,11 +192,10 @@ impl NodeHandleMap {
         }
     }
 
-    /// The live seeded handle for `slot`, if any (slot 0 is the node tree's sentinel).
+    /// The live seeded handle for `slot`, if any.
     #[inline]
     fn seeded_external(&self, slot: usize) -> Option<u32> {
-        let index = slot.checked_sub(1)?;
-        (self.seeded_versions.get(index)? != SeededVersions::RETIRED).then_some(index as u32)
+        (self.seeded_versions.get(slot)? != SeededVersions::RETIRED).then_some(slot as u32)
     }
 
     #[inline]
@@ -226,7 +203,7 @@ impl NodeHandleMap {
         let seeded = self.seeded_versions.len();
         let latest = match self.sparse_latest.get(&(slot as u32)) {
             Some(&external) => external,
-            None if slot > seeded => *self.latest_beyond.get(slot - seeded - 1)?,
+            None if slot >= seeded => *self.latest_beyond.get(slot - seeded)?,
             None => return self.seeded_external(slot),
         };
         (latest != Self::NO_EXTERNAL).then_some(latest)
@@ -237,18 +214,15 @@ impl NodeHandleMap {
         let Some(version) = self.seeded_versions.get(external as usize) else {
             return self.dynamic_forward.get(&external).copied();
         };
-        (version != SeededVersions::RETIRED)
-            .then(|| NodeId::from_u64((u64::from(version) << 32) | u64::from(external + 1)))
+        if version == SeededVersions::RETIRED {
+            return None;
+        }
+        NodeId::from_parts(external, version as u8)
     }
 
     #[inline]
     pub(crate) fn external_for_opaque(&self, opaque: usize) -> Option<u32> {
-        let id = NodeId::from_u64(opaque as u64);
-        // An opaque ID carries the generation on 64-bit, but not on wasm32, where
-        // the slot's latest handle is the only answer available.
-        if usize::BITS == 32 {
-            return self.latest(slot_of(id));
-        }
+        let id = NodeId::from_raw(opaque as u32)?;
         self.existing_external(id)
     }
 
@@ -259,20 +233,21 @@ impl NodeHandleMap {
             .or_else(|| self.displaced.get(&id).copied())
     }
 
-    fn external_for_live_opaque(&mut self, doc: &BaseDocument, opaque: usize) -> Option<u32> {
-        // OpaqueNode omits the NodeId generation on wasm32; check its slot against the live tree.
+    fn external_for_live_opaque(
+        &mut self,
+        doc: &crate::wave_doc::WaveDoc,
+        opaque: usize,
+    ) -> Option<u32> {
         if let Some(external) = self.external_for_opaque(opaque) {
             if self.resolve(external).is_some_and(|internal| {
-                internal.as_u64() as usize == opaque && doc.get_node(internal).is_some()
+                internal.raw() as usize == opaque && doc.links(internal).is_some()
             }) {
                 return Some(external);
             }
         }
-
         let internal = doc
-            .tree()
-            .iter()
-            .find_map(|(id, _)| (id.as_u64() as usize == opaque).then_some(id))?;
+            .iter_nodes()
+            .find_map(|(id, _)| (id.raw() as usize == opaque).then_some(id))?;
         Some(self.external_for(internal))
     }
 
@@ -299,7 +274,7 @@ impl NodeHandleMap {
 
     /// Make `external` the latest handle of `slot` and return the one it replaced.
     fn set_latest(&mut self, slot: usize, external: u32) -> Option<u32> {
-        if slot <= self.seeded_versions.len() {
+        if slot < self.seeded_versions.len() {
             // Slots are reused rarely, so the seeded range keeps its other handles sparse.
             self.sparse_latest
                 .insert(slot as u32, external)
@@ -315,7 +290,7 @@ impl NodeHandleMap {
 
     /// Store `external` in the dense reverse index, growing it to cover the slot.
     fn set_latest_beyond(&mut self, slot: usize, external: u32) -> Option<u32> {
-        let index = slot - self.seeded_versions.len() - 1;
+        let index = slot - self.seeded_versions.len();
         if index >= self.latest_beyond.len() {
             self.grow_latest_beyond(index);
         }
@@ -375,7 +350,7 @@ impl NodeHandleMap {
 
         let seeded = self.seeded_versions.len();
         if let Some(current) = slot
-            .checked_sub(seeded + 1)
+            .checked_sub(seeded)
             .and_then(|index| self.latest_beyond.get_mut(index))
         {
             if *current == external {
@@ -386,13 +361,13 @@ impl NodeHandleMap {
 }
 
 #[cfg(test)]
-fn blitz_node_id(external: u32) -> NodeId {
-    NodeId::from_u64((1u64 << 32) | u64::from(external + 1))
+fn wave_node_id(external: u32) -> NodeId {
+    NodeId::from_parts(external, 1).expect("test handle fits")
 }
 
 #[cfg(test)]
 fn wasm_node_id(internal: NodeId) -> u32 {
-    (internal.as_u64() as u32) - 1
+    internal.index()
 }
 
 #[wasm_bindgen(start)]
@@ -493,8 +468,7 @@ pub(crate) static STYLE_CASCADE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mut
 static DIMS_ONLY_IMAGES: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    static TTY_UA_SHEET: RefCell<Option<UserAgentStylesheet>> =
-        const { RefCell::new(None) };
+    static TTY_UA_SHEET: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 #[wasm_bindgen(js_name = "setTtyUaCss")]
@@ -503,7 +477,7 @@ pub fn set_tty_ua_css(css: String) {
         *c.borrow_mut() = if css.trim().is_empty() {
             None
         } else {
-            Some(UserAgentStylesheet::parse(&css))
+            Some(css)
         };
     });
 }
@@ -518,47 +492,35 @@ pub fn set_tty_cell_grid(w: f32, h: f32) {
     TTY_CELL.with(|c| c.set(if ok(w) && ok(h) { Some((w, h)) } else { None }));
 }
 
-fn tty_ua_sheet() -> Option<UserAgentStylesheet> {
+fn tty_ua_sheet() -> Option<String> {
     TTY_UA_SHEET.with(|c| c.borrow().clone())
 }
 
-// Blitz hides <noscript> only under `@media (scripting)`, a feature servo's stylo build lacks,
-// so a document whose scripts run needs its own rule or every fallback paints over the page.
-static SCRIPTING_UA_SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
-    UserAgentStylesheet::parse(
-        "@namespace url(http://www.w3.org/1999/xhtml);\n\
-         noscript { display: none !important; }\n",
-    )
-});
-
-fn configure_html_parser(config: &mut DocumentConfig, scripting: bool) {
-    if scripting {
-        config.html_parser_provider = Some(Arc::new(ScriptingHtmlProvider));
-        config.ua_stylesheets.push(SCRIPTING_UA_SHEET.clone());
-    } else {
-        config.html_parser_provider = Some(Arc::new(HtmlProvider));
-    }
-}
-
-/// Parses `html` with the parser's scripting flag set to `scripting`, for the whole document and
-/// every later fragment parse; with it on, `<noscript>` holds raw text and generates no box.
+/// Parse `html` into a wave document with the requested scripting flag and viewport.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(crate) fn parse_html_document(
     html: &str,
-    mut config: DocumentConfig,
+    base_url: &str,
     scripting: bool,
-) -> HtmlDocument {
-    configure_html_parser(&mut config, scripting);
-    HtmlDocument::from_html_with_scripting(html, config, scripting)
-}
-
-fn parse_html_parts_deferred(
-    parts: &[&str],
-    mut config: DocumentConfig,
-    scripting: bool,
-) -> HtmlDocument {
-    configure_html_parser(&mut config, scripting);
-    HtmlDocument::from_html_parts_with_scripting_deferred(parts, config, scripting)
+    width: u32,
+    height: u32,
+    dark: bool,
+) -> crate::wave_doc::WaveDoc {
+    let fonts = crate::resources::fonts::clone_wave_font_registry();
+    let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
+    let pending_redraw = Arc::new(AtomicBool::new(false));
+    crate::wave_doc::WaveDoc::parse_html_parts(
+        &[html],
+        base_url,
+        scripting,
+        width,
+        height,
+        dark,
+        fonts,
+        net_provider,
+        pending_redraw,
+        renderer_mode(),
+    )
 }
 
 const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
@@ -693,13 +655,8 @@ pub(crate) fn dark_color_scheme() -> bool {
     DARK_COLOR_SCHEME.load(Ordering::Relaxed)
 }
 
-pub(crate) fn emulated_color_scheme() -> blitz_traits::shell::ColorScheme {
-    use blitz_traits::shell::ColorScheme;
-    if dark_color_scheme() {
-        ColorScheme::Dark
-    } else {
-        ColorScheme::Light
-    }
+pub(crate) fn emulated_color_scheme() -> bool {
+    dark_color_scheme()
 }
 
 #[wasm_bindgen(js_name = "setDimsOnlyImages")]
@@ -787,7 +744,7 @@ type PinnedCandidatesCacheEntry = (u32, Option<Rc<[NodeId]>>);
 pub struct DomHandle {
     // Rc so the boa→blitz fast path (dom_fastpath.rs) can hold a Weak
     // and never dangle if JS frees the handle: upgrade fails → slow path.
-    doc: Rc<RefCell<HtmlDocument>>,
+    doc: Rc<RefCell<crate::wave_doc::WaveDoc>>,
     /// Maps blitz node IDs to the stable IDs JavaScript and CDP see. Shared with the Boa fast
     /// path, which mints IDs for nodes it returns.
     node_handles: Rc<RefCell<NodeHandleMap>>,
@@ -888,16 +845,6 @@ pub struct DomHandle {
     damage_fanout: RefCell<DamageFanout>,
 }
 
-// Pairs with blitz-dom's net/iframe ResourceLoad and NavigateIframe sends, which call
-// `request_redraw` after enqueuing; PendingFontFaces is drained on the next handle_messages.
-struct RedrawTrackingShellProvider(Arc<AtomicBool>);
-
-impl blitz_traits::shell::ShellProvider for RedrawTrackingShellProvider {
-    fn request_redraw(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
 // wasm-bindgen requires this marker for exported receivers. The handle is
 // isolate-local, unwinding drops its RefCell guards, and layout recovery clears
 // style snapshots and rebuilds inline trees stranded by a panic.
@@ -943,43 +890,11 @@ impl DomHandle {
         Self::build_parts(&[html], base_url, scripting, viewport_w, viewport_h)
     }
 
-    fn document_config(
-        base_url: &str,
-        viewport_w: u32,
-        viewport_h: u32,
-    ) -> (
-        DocumentConfig,
-        String,
-        Arc<crate::resources::net::KitesurfNetProvider>,
-        Arc<AtomicBool>,
-    ) {
-        crate::style::cssom::init_style_prefs();
-        use blitz_traits::shell::Viewport;
-        let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
-        let pending_redraw = Arc::new(AtomicBool::new(false));
-        let shell_provider: Arc<dyn blitz_traits::shell::ShellProvider> =
-            Arc::new(RedrawTrackingShellProvider(pending_redraw.clone()));
-
-        let resolved_base = match url::Url::parse(base_url) {
-            Ok(u) if !u.cannot_be_a_base() => base_url.to_string(),
+    fn resolve_base_url(base_url: &str) -> String {
+        match url::Url::parse(base_url) {
+            Ok(url) if !url.cannot_be_a_base() => base_url.to_string(),
             _ => "https://kitesurf.local/".to_string(),
-        };
-
-        let config = DocumentConfig {
-            base_url: Some(resolved_base.clone()),
-            net_provider: Some(net_provider.clone()),
-            shell_provider: Some(shell_provider),
-            viewport: Some(Viewport::new(
-                viewport_w.max(1),
-                viewport_h.max(1),
-                1.0,
-                emulated_color_scheme(),
-            )),
-            font_ctx: Some(crate::resources::fonts::get_or_init_font_context()),
-            dims_only_images: DIMS_ONLY_IMAGES.load(Ordering::Relaxed),
-            ..Default::default()
-        };
-        (config, resolved_base, net_provider, pending_redraw)
+        }
     }
 
     /// A handle for the document `parse` builds from the handle's configuration, out of a
@@ -991,13 +906,31 @@ impl DomHandle {
         scripting: bool,
         viewport_w: u32,
         viewport_h: u32,
-        parse: impl FnOnce(DocumentConfig) -> HtmlDocument,
+        parse: impl FnOnce(&str, bool, u32, u32) -> Document,
     ) -> DomHandle {
         let _ks_span =
             tracing::info_span!("wasm.parse_document", html_bytes = source_len).entered();
-        let (config, resolved_base, net_provider, pending_redraw) =
-            Self::document_config(base_url, viewport_w, viewport_h);
-        let doc = parse(config);
+        crate::style::cssom::init_style_prefs();
+        let resolved_base = Self::resolve_base_url(base_url);
+        let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
+        let pending_redraw = Arc::new(AtomicBool::new(false));
+        let dom = parse(&resolved_base, scripting, viewport_w, viewport_h);
+        let fonts = crate::resources::fonts::clone_wave_font_registry();
+        let mut doc = crate::wave_doc::WaveDoc::from_document_with(
+            dom,
+            fonts,
+            net_provider.clone(),
+            pending_redraw.clone(),
+            DIMS_ONLY_IMAGES.load(Ordering::Relaxed),
+        );
+        doc.set_viewport_with_scale(
+            viewport_w.max(1) as f32,
+            viewport_h.max(1) as f32,
+            1.0,
+            emulated_color_scheme(),
+        );
+        doc.scan_initial_resources();
+        doc.handle_messages();
         Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
     }
 
@@ -1009,34 +942,47 @@ impl DomHandle {
         viewport_w: u32,
         viewport_h: u32,
     ) -> (
-        HtmlDocument,
+        crate::wave_doc::WaveDoc,
         String,
         Arc<crate::resources::net::KitesurfNetProvider>,
         Arc<AtomicBool>,
     ) {
         let html_bytes: usize = parts.iter().map(|s| s.len()).sum();
         let _ks_span = tracing::info_span!("wasm.parse_document", html_bytes).entered();
-        let (config, resolved_base, net_provider, pending_redraw) =
-            Self::document_config(base_url, viewport_w, viewport_h);
-        let doc = parse_html_parts_deferred(parts, config, scripting);
+        crate::style::cssom::init_style_prefs();
+        let resolved_base = Self::resolve_base_url(base_url);
+        let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
+        let pending_redraw = Arc::new(AtomicBool::new(false));
+        let fonts = crate::resources::fonts::clone_wave_font_registry();
+        let doc = crate::wave_doc::WaveDoc::parse_html_parts(
+            parts,
+            &resolved_base,
+            scripting,
+            viewport_w,
+            viewport_h,
+            emulated_color_scheme(),
+            fonts,
+            net_provider.clone(),
+            pending_redraw.clone(),
+            DIMS_ONLY_IMAGES.load(Ordering::Relaxed),
+        );
         (doc, resolved_base, net_provider, pending_redraw)
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn finish_build_doc(
-        mut doc: HtmlDocument,
+        mut doc: crate::wave_doc::WaveDoc,
         resolved_base: String,
         net_provider: Arc<crate::resources::net::KitesurfNetProvider>,
         pending_redraw: Arc<AtomicBool>,
         scripting: bool,
     ) -> DomHandle {
-        doc.shrink_node_storage();
+        doc.dom.compact_pools();
         if let Some(sheet) = tty_ua_sheet() {
-            doc.add_user_agent_stylesheet(sheet);
+            doc.add_ua_stylesheet(&sheet);
         }
         if let Some((cw, ch)) = TTY_CELL.with(|c| c.get()) {
-            let base: &mut BaseDocument = doc.as_mut();
-            base.set_round_grid(cw, ch);
+            doc.set_round_grid(cw, ch);
         }
         let node_handles = NodeHandleMap::seeded(&doc);
         DomHandle {
@@ -1188,7 +1134,7 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "nodeCount")]
     pub fn node_count(&self) -> usize {
         match self.doc.try_borrow() {
-            Ok(d) => d.tree().len(),
+            Ok(d) => d.node_count(),
             Err(_) => 0,
         }
     }
@@ -1224,25 +1170,22 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return 0,
         };
-        let root_id = doc.root_node().id();
-        let count = Cell::new(0u32);
-        let count_ref = &count;
-        doc.iter_subtree_mut(root_id, move |node_id, d| {
-            if let Some(node) = d.get_node_mut(node_id) {
-                if node
-                    .try_stylo_element_data()
-                    .is_some_and(|data| data.get().is_some())
-                {
-                    node.set_restyle_hint(
-                        ::style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(
-                        ),
-                    );
-                    count_ref.set(count_ref.get().saturating_add(1));
-                }
+        let nodes: Vec<NodeId> = doc
+            .iter_nodes()
+            .filter_map(|(id, links)| (links.kind == NodeKind::Element).then_some(id))
+            .collect();
+        let mut count = 0u32;
+        for id in nodes {
+            if doc.primary_styles(id).is_some() {
+                doc.set_restyle_hint(
+                    id,
+                    ::style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
+                );
+                count = count.saturating_add(1);
             }
-        });
+        }
         self.layout_dirty.set(true);
-        count.get()
+        count
     }
 
     #[wasm_bindgen(js_name = "documentNodeId")]
@@ -1252,17 +1195,18 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "prepareForPaint")]
     pub fn prepare_for_paint(&self, width: u32, height: u32) -> u32 {
-        use blitz_traits::shell::Viewport;
         let _ks_span = tracing::info_span!("wasm.prepare_for_paint", width, height).entered();
 
         let Ok(mut doc) = self.doc.try_borrow_mut() else {
             return 0;
         };
         let mut changed = false;
-        let current = doc.as_ref().viewport();
-        if current.window_size != (width, height) || current.scale_f64() != 1.0 {
-            doc.as_mut()
-                .set_viewport(Viewport::new(width, height, 1.0, emulated_color_scheme()));
+        let current = doc.viewport();
+        if current.width != width as f32
+            || current.height != height as f32
+            || current.hidpi_scale != 1.0
+        {
+            doc.set_viewport_with_scale(width as f32, height as f32, 1.0, emulated_color_scheme());
             changed = true;
         }
         if self.layout_mode.get() != LayoutMode::Full {
@@ -1283,7 +1227,7 @@ impl DomHandle {
 
     fn flush_slot_assignments(&self) {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
-            doc.flush_slot_assignments();
+            doc.dom.flush_slot_assignments();
         }
     }
 
@@ -1298,10 +1242,10 @@ impl DomHandle {
                 // mask layers do not. Check waiters before draining, which consumes them.
                 layout_image_applied = sync_image_urls
                     .iter()
-                    .any(|url| !d.as_ref().pending_image_nodes(url).is_empty());
+                    .any(|url| !d.pending_image_nodes(url).is_empty());
                 // Drain synchronous data: URI responses queued during resolve or before a clean
                 // ensure_layout that returned without draining them.
-                self.drain_document_messages(d.as_mut());
+                self.drain_document_messages(&mut *d);
             }
             if !layout_image_applied && !self.net_provider.take_sync_layout_resource_delivered() {
                 break;
@@ -1310,8 +1254,8 @@ impl DomHandle {
         }
     }
 
-    /// Clear the redraw flag and drain blitz's document message queue as one atomic step.
-    pub(crate) fn drain_document_messages(&self, doc: &mut blitz_dom::BaseDocument) {
+    /// Clear the redraw flag and drain queued resource deliveries as one atomic step.
+    pub(crate) fn drain_document_messages(&self, doc: &mut crate::wave_doc::WaveDoc) {
         self.pending_redraw.store(false, Ordering::Relaxed);
         doc.handle_messages();
     }
@@ -1367,81 +1311,70 @@ impl DomHandle {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let waapi_running = {
                 let mut waapi = self.waapi.borrow_mut();
-                !waapi.is_empty() && waapi.sample(doc.as_mut(), now * 1000.0)
+                !waapi.is_empty() && waapi.sample(&mut doc.dom, now * 1000.0)
             };
-            // blitz's resolve_style and resolve both call handle_messages() at entry.
             self.pending_redraw.store(false, Ordering::Relaxed);
-            let laid_out = !style_only || !doc.as_mut().resolve_style(now);
+            let style_done = doc.resolve_style_only(now);
+            let laid_out = !style_only || !style_done;
             if laid_out {
                 if style_only {
                     self.count_resolve(false);
                 }
                 self.pending_redraw.store(false, Ordering::Relaxed);
-                doc.as_mut().resolve(now);
+                doc.layout_only();
             }
-            // Inside the same borrow: stylo retires a finished
-            // transition during resolve, so the diff has to run before
-            // anything else can touch the document.
-            let animating = doc.as_ref().has_active_animations() || waapi_running;
+            // Inside the same borrow: stylo retires a finished transition
+            // during resolve, so the diff has to run before anything else.
+            let animating = doc.dom.has_active_animations() || waapi_running;
             // Mint the external handle while the target's live generation is
-            // still available. TransitionStates then keeps that handle if the
-            // slot is removed and reused before the event is drained.
+            // still available, so removed slots keep their event handles.
             let mut states = self.transition_states.borrow_mut();
             let mut events = self.transition_events.borrow_mut();
             let mut node_handles = self.node_handles.borrow_mut();
-            style::transitions::collect_events(
-                doc.as_ref(),
-                now,
-                &mut states,
-                &mut events,
-                |opaque| node_handles.external_for_live_opaque(doc.as_ref(), opaque),
-            );
+            style::transitions::collect_events(&doc.dom, now, &mut states, &mut events, |opaque| {
+                node_handles.external_for_live_opaque(&doc, opaque)
+            });
             struct ResolveOutcome {
                 animating: bool,
                 laid_out: bool,
-                damage: ::style::selector_parser::RestyleDamage,
+                damage: Damage,
                 layout_changed: bool,
                 had_construct_damage: bool,
                 bg_attachment_changed: bool,
             }
             let (damage, layout_changed, had_construct_damage, bg_attachment_changed) = if laid_out
             {
-                let doc_ref = doc.as_ref();
-                let damage = doc_ref.last_resolve_damage();
-                let layout_changed = doc_ref.last_resolve_layout_changed();
-                let construct = doc_ref.last_resolve_had_construct_damage();
-                let bg_att = doc.as_mut().take_background_attachment_changed();
-                (damage, layout_changed, construct, bg_att)
-            } else {
                 (
-                    ::style::selector_parser::RestyleDamage::empty(),
-                    false,
-                    false,
-                    false,
+                    doc.last_resolve_damage,
+                    doc.last_resolve_layout_changed,
+                    doc.last_resolve_had_construct_damage,
+                    doc.take_background_attachment_changed(),
                 )
+            } else {
+                (Damage::NONE, false, false, false)
             };
             let mut animation_states = self.animation_states.borrow_mut();
             if self.animation_events_requested.get() {
                 let mut animation_events = self.animation_events.borrow_mut();
                 collect_animation_events(
-                    doc.as_ref(),
+                    &doc.dom,
                     now,
                     &mut animation_states,
                     true,
                     had_construct_damage || !laid_out,
                     &mut animation_events,
-                    |opaque| node_handles.external_for_live_opaque(doc.as_ref(), opaque),
+                    |opaque| node_handles.external_for_live_opaque(&doc, opaque),
                 );
             } else {
                 let mut discard = Vec::new();
                 collect_animation_events(
-                    doc.as_ref(),
+                    &doc.dom,
                     now,
                     &mut animation_states,
                     false,
                     false,
                     &mut discard,
-                    |opaque| node_handles.external_for_live_opaque(doc.as_ref(), opaque),
+                    |opaque| node_handles.external_for_live_opaque(&doc, opaque),
                 );
             }
             ResolveOutcome {
@@ -1469,8 +1402,10 @@ impl DomHandle {
                 self.layout_dirty.set(false);
                 self.animating.set(outcome.animating);
                 self.last_resolve_now.set(now);
-                let repaint_bits = ::style::selector_parser::RestyleDamage::REPAINT.bits();
-                let has_non_repaint = (outcome.damage.bits() & !repaint_bits) != 0;
+                let has_non_repaint = outcome.damage.contains(Damage::LAYOUT)
+                    || outcome.damage.contains(Damage::CONSTRUCT_BOX)
+                    || outcome.damage.contains(Damage::SLOTS)
+                    || outcome.damage.contains(Damage::COUNTERS);
                 let initial_resolve = self.layout_epoch.get() == 0;
                 if initial_resolve || outcome.had_construct_damage || outcome.bg_attachment_changed
                 {
@@ -1503,8 +1438,8 @@ impl DomHandle {
             Err(_) => {
                 self.cascade_panicked.set(true);
                 if let Ok(mut d) = self.doc.try_borrow_mut() {
-                    d.as_mut().clear_style_snapshots();
-                    d.as_mut().recover_from_layout_panic();
+                    d.clear_style_snapshots();
+                    d.recover_from_layout_panic();
                 }
             }
         }
@@ -1523,13 +1458,13 @@ impl DomHandle {
         let Ok(doc) = self.doc.try_borrow() else {
             return None;
         };
-        let root_id = doc.root_node().id();
+        let root_id = doc.root();
         let mut current = Some(internal_id);
         while let Some(id) = current {
             if id == root_id {
                 return Some(internal_id);
             }
-            current = doc.get_node(id).and_then(|node| node.parent_id());
+            current = doc.links(id).and_then(|links| links.parent);
         }
         None
     }
@@ -1548,8 +1483,7 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "loadFontFaces")]
     pub fn load_font_faces(&self, families: Vec<String>, italic: bool, weight: u16, text: &str) {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
-            doc.as_mut()
-                .demand_font_faces(&families, italic, weight, text);
+            doc.demand_font_faces(&families, italic, weight, text);
         }
     }
 
@@ -1583,40 +1517,29 @@ impl DomHandle {
     }
 
     #[cfg(test)]
-    pub(crate) fn doc_for_test(&self) -> &RefCell<HtmlDocument> {
+    pub(crate) fn doc_for_test(&self) -> &RefCell<crate::wave_doc::WaveDoc> {
         &self.doc
     }
 }
 
-fn clear_unstyled_cascade(doc: &mut BaseDocument) -> u32 {
-    let root_id = doc.root_node().id();
-    let count = Cell::new(0u32);
-    let count_ref = &count;
-    doc.iter_subtree_mut(root_id, move |node_id, d| {
-        if node_id == root_id {
-            return;
-        }
-        let Some(node) = d.get_node(node_id) else {
-            return;
-        };
-        if !matches!(
-            node.data,
-            NodeData::Element(_) | NodeData::AnonymousBlock(_)
-        ) {
-            return;
-        }
-        let unstyled = node.stylo_element_data().has_data()
-            && node.stylo_element_data().primary_styles().is_none();
+fn clear_unstyled_cascade(doc: &mut crate::wave_doc::WaveDoc) -> u32 {
+    let nodes: Vec<NodeId> = doc
+        .iter_nodes()
+        .filter_map(|(id, links)| (links.kind == NodeKind::Element).then_some(id))
+        .collect();
+    let mut count = 0u32;
+    for id in nodes {
+        let unstyled = doc
+            .element(id)
+            .is_some_and(|element| element.stylo_data.borrow().styles.primary.is_none());
         if !unstyled {
-            return;
+            continue;
         }
-        // SAFETY: we hold a &mut BaseDocument, and stylo's traversal
-        // is not active — callers run BEFORE the next scene record.
-        unsafe {
-            node.stylo_element_data().clear();
+        if let Some(element) = doc.element_mut(id) {
+            *element.stylo_data.borrow_mut() = Default::default();
         }
-        node.mark_ancestors_dirty();
-        count_ref.set(count_ref.get().saturating_add(1));
-    });
-    count.get()
+        doc.mark_node_dirty(id, true, true);
+        count = count.saturating_add(1);
+    }
+    count
 }

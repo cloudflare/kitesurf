@@ -646,7 +646,7 @@ pub fn ks_stylo_smoke() -> String {
 
 #[wasm_bindgen]
 pub fn ks_ua_stylesheet() -> String {
-    crate::BLITZ_DEFAULT_CSS.to_string()
+    wave_dom::ua_css::HTML_UA_CSS.to_string()
 }
 
 #[wasm_bindgen]

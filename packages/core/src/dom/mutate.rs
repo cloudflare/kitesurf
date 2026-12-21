@@ -4,14 +4,13 @@
 
 //! DOM writes: batched ops, node creation, and attribute and text edits.
 
-use std::sync::Arc;
-
-use blitz_dom::{local_name, ns, Attribute, BaseDocument, LocalName, Namespace, NodeData, QualName};
-use blitz_html::HtmlProvider;
-use blitz_traits::NodeId;
+use html5ever::{local_name, ns, LocalName, Namespace, Prefix, QualName};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
+use wave_dom::element::{AttrEntry, NamespaceId};
+use wave_dom::{Document, NodeId, NodeKind};
 
+use crate::wave_doc::WaveDoc;
 use crate::{DomHandle, NodeHandleMap};
 
 #[derive(Deserialize)]
@@ -47,38 +46,40 @@ enum Op {
     AppendChildHtml { parent: u32, html: String },
 }
 
-fn apply_one(
-    mutr: &mut blitz_dom::DocumentMutator<'_>,
-    node_handles: &NodeHandleMap,
-    op: Op,
-) -> Result<(), String> {
+fn apply_one(doc: &mut WaveDoc, node_handles: &NodeHandleMap, op: Op) -> Result<(), String> {
     match op {
         Op::SetAttribute { node, name, value } => {
             let node_id = resolve_op_target(node_handles, node, "setAttribute")?;
-            let qname = attr_name_for_key(&*mutr.doc, node_id, &name);
-            mutr.set_attribute(node_id, qname, &value);
+            let qname = attr_name_for_key(doc, node_id, &name);
+            let svg = svg_ancestors(doc, node_id);
+            doc.set_attribute_by_qname(node_id, &qname, &value);
+            refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
         Op::RemoveAttribute { node, name } => {
             let node_id = resolve_op_target(node_handles, node, "removeAttribute")?;
-            let qname = attr_name_for_key(&*mutr.doc, node_id, &name);
-            mutr.clear_attribute(node_id, qname);
+            let qname = attr_name_for_key(doc, node_id, &name);
+            let svg = svg_ancestors(doc, node_id);
+            doc.clear_attribute_by_qname(node_id, &qname);
+            refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
         Op::SetTextContent { node, text } => {
             let nid = node_handles.resolve(node).unwrap();
-            let child_ids = mutr.child_ids(nid);
-            for cid in child_ids {
-                mutr.remove_node(cid);
+            let svg = svg_ancestors(doc, nid);
+            remove_all_children(doc, nid);
+            if !text.is_empty() && can_have_children(doc, nid) {
+                let tid = doc.create_text(&text);
+                doc.append_child(nid, tid);
             }
-            if !text.is_empty() {
-                let tid = mutr.create_text_node(&text);
-                mutr.append_children(nid, &[tid]);
-            }
+            refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
         Op::SetNodeText { node, text } => {
-            mutr.set_node_text(node_handles.resolve(node).unwrap(), &text);
+            let nid = node_handles.resolve(node).unwrap();
+            let svg = svg_ancestors(doc, nid);
+            doc.set_text(nid, &text);
+            refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
         Op::SetInnerHtml {
@@ -87,25 +88,36 @@ fn apply_one(
             scripting_off,
         } => {
             let node_id = node_handles.resolve(node).unwrap();
+            let svg = svg_ancestors(doc, node_id);
             if scripting_off {
-                let own =
-                    std::mem::replace(&mut mutr.doc.html_parser_provider, Arc::new(HtmlProvider));
-                mutr.set_inner_html(node_id, &html);
-                mutr.doc.html_parser_provider = own;
+                doc.set_inner_html_with_scripting(node_id, &html, false);
             } else {
-                mutr.set_inner_html(node_id, &html);
+                doc.set_inner_html(node_id, &html);
             }
+            refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
         Op::AppendChildHtml { parent, html } => {
-            let tmp_qname = QualName::new(None, ns!(html), local_name!("div"));
-            let tmp = mutr.create_element(tmp_qname, Vec::new());
-            mutr.set_inner_html(tmp, &html);
-            let child_ids = mutr.child_ids(tmp);
-            mutr.append_children(node_handles.resolve(parent).unwrap(), &child_ids);
-            mutr.remove_and_drop_node(tmp);
+            let parent_id = node_handles.resolve(parent).unwrap();
+            let svg = svg_ancestors(doc, parent_id);
+            let tmp = doc.create_element(local_name!("div"), NamespaceId::Html, None);
+            doc.set_inner_html(tmp, &html);
+            if can_have_children(doc, parent_id) {
+                let child_ids = doc.children(tmp);
+                for child_id in child_ids {
+                    doc.append_child(parent_id, child_id);
+                }
+            }
+            doc.remove_node(tmp);
+            refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
+    }
+}
+
+fn remove_all_children(doc: &mut Document, node: NodeId) {
+    while let Some(child) = doc.links(node).and_then(|links| links.first_child) {
+        doc.detach_node(child);
     }
 }
 
@@ -119,11 +131,7 @@ fn resolve_op_target(
         .ok_or_else(|| format!("{op_name}: node id {node} does not exist (stale or never created)"))
 }
 
-fn check_op_targets(
-    doc: &BaseDocument,
-    node_handles: &NodeHandleMap,
-    op: &Op,
-) -> Result<(), String> {
+fn check_op_targets(doc: &Document, node_handles: &NodeHandleMap, op: &Op) -> Result<(), String> {
     let (target, op_name): (u32, &'static str) = match op {
         Op::SetAttribute { node, .. } => (*node, "setAttribute"),
         Op::RemoveAttribute { node, .. } => (*node, "removeAttribute"),
@@ -134,8 +142,7 @@ fn check_op_targets(
     };
     if node_handles
         .resolve(target)
-        .and_then(|id| doc.get_node(id))
-        .is_some()
+        .is_some_and(|id| doc.links(id).is_some())
     {
         Ok(())
     } else {
@@ -174,7 +181,7 @@ fn namespace_atom(namespace_uri: &str) -> Namespace {
 /// namespace the caller supplied.
 fn qual_name_for(namespace_uri: &str, qualified_name: &str) -> QualName {
     let (prefix, local) = match qualified_name.split_once(':') {
-        Some((p, l)) if !p.is_empty() && !l.is_empty() => (Some(blitz_dom::Prefix::from(p)), l),
+        Some((p, l)) if !p.is_empty() && !l.is_empty() => (Some(Prefix::from(p)), l),
         _ => (None, qualified_name),
     };
     QualName::new(
@@ -184,24 +191,95 @@ fn qual_name_for(namespace_uri: &str, qualified_name: &str) -> QualName {
     )
 }
 
+fn create_element_from_qname(doc: &mut Document, qname: QualName) -> NodeId {
+    let ns = NamespaceId::from_markup5ever(&qname.ns);
+    let custom = (ns == NamespaceId::Custom).then_some(qname.ns);
+    let id = doc.create_element(qname.local, ns, qname.prefix);
+    if let Some(custom) = custom {
+        doc.set_element_custom_namespace(id, custom);
+    }
+    id
+}
+
 /// Match shim keys against stored qualified names (`prefix:local` or `local`).
 /// `crate::js::dom_fastpath::attr_lookup` uses the same prefix rule after HTML lowercasing.
-fn attr_matches_key(attr: &Attribute, key: &str) -> bool {
-    match attr.prefix() {
-        None => &*attr.name.local == key,
+fn attr_matches_key(attr: &AttrEntry, prefix: Option<&Prefix>, key: &str) -> bool {
+    match prefix {
+        None => &*attr.local == key,
         Some(prefix) => key
             .strip_prefix(&**prefix)
             .and_then(|rest| rest.strip_prefix(':'))
-            .is_some_and(|local| local == &*attr.name.local),
+            .is_some_and(|local| local == &*attr.local),
     }
 }
 
-fn attr_name_for_key(doc: &BaseDocument, node_id: NodeId, key: &str) -> QualName {
-    doc.get_node(node_id)
-        .and_then(|node| node.element_data())
-        .and_then(|data| data.attrs.iter().find(|attr| attr_matches_key(attr, key)))
-        .map(Attribute::qual_name)
-        .unwrap_or_else(|| attr_qname(key))
+fn attr_qname_for_entry(
+    doc: &Document,
+    node_id: NodeId,
+    attr_index: usize,
+    attr: &AttrEntry,
+) -> QualName {
+    let prefix = doc.attr_prefix(node_id, attr_index).cloned();
+    let ns = if attr.ns == NamespaceId::Custom {
+        let Some(el) = doc.element(node_id) else {
+            return QualName::new(prefix, Namespace::from(""), attr.local.clone());
+        };
+        let slot = el.attr_start.saturating_add(attr_index as u32);
+        doc.attr_pool()
+            .custom_attr_ns(slot)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        attr.ns.to_markup5ever()
+    };
+    QualName::new(prefix, ns, attr.local.clone())
+}
+
+fn attr_name_for_key(doc: &Document, node_id: NodeId, key: &str) -> QualName {
+    let Some(el) = doc.element(node_id) else {
+        return attr_qname(key);
+    };
+    let attrs = doc.attr_pool().attrs(el);
+    for (index, attr) in attrs.iter().enumerate() {
+        let prefix = doc.attr_prefix(node_id, index);
+        if attr_matches_key(attr, prefix, key) {
+            return attr_qname_for_entry(doc, node_id, index, attr);
+        }
+    }
+    attr_qname(key)
+}
+
+/// Every `<svg>` element on the ancestor-or-self chain of `node`, nearest first.
+fn svg_ancestors(doc: &Document, node: NodeId) -> Vec<NodeId> {
+    let mut found = Vec::new();
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if let Some(el) = doc.element(id) {
+            if el.ns.is_svg() && &*el.local_name == "svg" {
+                found.push(id);
+            }
+        }
+        current = doc.links(id).and_then(|links| links.parent);
+    }
+    found
+}
+
+fn refresh_svg_ancestors(doc: &mut WaveDoc, svg_roots: &[NodeId]) {
+    for (index, &svg) in svg_roots.iter().enumerate() {
+        if svg_roots[..index].contains(&svg) {
+            continue;
+        }
+        doc.refresh_svg_snapshot(svg);
+    }
+}
+
+fn can_have_children(doc: &Document, node: NodeId) -> bool {
+    doc.links(node).is_some_and(|links| {
+        matches!(
+            links.kind,
+            NodeKind::Document | NodeKind::Element | NodeKind::ShadowRoot
+        )
+    })
 }
 
 #[wasm_bindgen]
@@ -224,16 +302,9 @@ impl DomHandle {
                 errors.push(e);
                 continue;
             }
-            let mut mutr = doc.mutate();
-            match apply_one(&mut mutr, &self.node_handles.borrow(), op) {
-                Ok(()) => {
-                    applied += 1;
-                    drop(mutr);
-                }
-                Err(e) => {
-                    errors.push(e);
-                    drop(mutr);
-                }
+            match apply_one(&mut doc, &self.node_handles.borrow(), op) {
+                Ok(()) => applied += 1,
+                Err(e) => errors.push(e),
             }
         }
 
@@ -258,13 +329,13 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(node_id).is_none() {
+        if doc.links(node_id).is_none() {
             return false;
         }
         let qname = attr_name_for_key(&doc, node_id, name);
-        let mut mutr = doc.mutate();
-        mutr.set_attribute(node_id, qname, value);
-        drop(mutr);
+        let svg = svg_ancestors(&doc, node_id);
+        doc.set_attribute_by_qname(node_id, &qname, value);
+        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -288,13 +359,13 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(node_id).is_none() {
+        if doc.links(node_id).is_none() {
             return false;
         }
         let qname = qual_name_for(namespace_uri, qualified_name);
-        let mut mutr = doc.mutate();
-        mutr.set_attribute(node_id, qname, value);
-        drop(mutr);
+        let svg = svg_ancestors(&doc, node_id);
+        doc.set_attribute_by_qname(node_id, &qname, value);
+        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -308,13 +379,13 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(node_id).is_none() {
+        if doc.links(node_id).is_none() {
             return false;
         }
         let qname = attr_name_for_key(&doc, node_id, name);
-        let mut mutr = doc.mutate();
-        mutr.clear_attribute(node_id, qname);
-        drop(mutr);
+        let svg = svg_ancestors(&doc, node_id);
+        doc.clear_attribute_by_qname(node_id, &qname);
+        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -328,12 +399,10 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(node_id).is_none() {
+        if doc.links(node_id).is_none() {
             return false;
         }
-        let mut mutr = doc.mutate();
-        mutr.set_select_label(node_id, text.as_deref());
-        drop(mutr);
+        doc.set_select_label(node_id, text.as_deref());
         self.layout_dirty.set(true);
         true
     }
@@ -349,25 +418,21 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return 0,
         };
-        let mut mutr = doc.mutate();
-        let id = mutr.create_element(qname, Vec::new());
-        drop(mutr);
+        let id = create_element_from_qname(&mut doc, qname);
         self.external_node_id(id)
     }
+
     #[wasm_bindgen(js_name = "createElement")]
     pub fn create_element(&self, tag_name: &str) -> u32 {
-        let qname = QualName::new(
-            None,
-            ns!(html),
-            LocalName::from(tag_name.to_lowercase().as_str()),
-        );
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(d) => d,
             Err(_) => return 0,
         };
-        let mut mutr = doc.mutate();
-        let id = mutr.create_element(qname, Vec::new());
-        drop(mutr);
+        let id = doc.create_element(
+            LocalName::from(tag_name.to_lowercase().as_str()),
+            NamespaceId::Html,
+            None,
+        );
         self.external_node_id(id)
     }
 
@@ -378,9 +443,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return 0,
         };
-        let mut mutr = doc.mutate();
-        let id = mutr.create_element(qname, Vec::new());
-        drop(mutr);
+        let id = create_element_from_qname(&mut doc, qname);
         self.external_node_id(id)
     }
 
@@ -390,9 +453,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return 0,
         };
-        let mut mutr = doc.mutate();
-        let id = mutr.create_text_node(text);
-        drop(mutr);
+        let id = doc.create_text(text);
         self.external_node_id(id)
     }
 
@@ -402,9 +463,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return 0,
         };
-        let mut mutr = doc.mutate();
-        let id = mutr.create_comment_node(text);
-        drop(mutr);
+        let id = doc.create_comment(text);
         self.external_node_id(id)
     }
 
@@ -416,15 +475,13 @@ impl DomHandle {
         let Ok(mut doc) = self.doc.try_borrow_mut() else {
             return false;
         };
-        let Some(node) = doc.get_node_mut(internal_id) else {
+        if !doc
+            .links(internal_id)
+            .is_some_and(|links| links.kind == NodeKind::Comment)
+        {
             return false;
-        };
-        let NodeData::Comment { contents } = &mut node.data else {
-            return false;
-        };
-        contents.clear();
-        contents.push_str(text);
-        true
+        }
+        doc.set_text(internal_id, text)
     }
 
     #[wasm_bindgen(js_name = "getCommentData")]
@@ -435,10 +492,13 @@ impl DomHandle {
         let Ok(doc) = self.doc.try_borrow() else {
             return String::new();
         };
-        match doc.get_node(internal_id).map(|node| &node.data) {
-            Some(NodeData::Comment { contents }) => String::clone(contents),
-            _ => String::new(),
+        if !doc
+            .links(internal_id)
+            .is_some_and(|links| links.kind == NodeKind::Comment)
+        {
+            return String::new();
         }
+        doc.text(internal_id).unwrap_or_default().to_owned()
     }
 
     /// Copies the subtree at `source_id` in `source` into this document, unattached, with every
@@ -452,41 +512,44 @@ impl DomHandle {
         let (Ok(from), Ok(mut to)) = (source.doc.try_borrow(), self.doc.try_borrow_mut()) else {
             return Vec::new();
         };
-        if !matches!(
-            from.get_node(source_root).map(|n| &n.data),
-            Some(NodeData::Element(_))
-        ) {
+        if !from
+            .links(source_root)
+            .is_some_and(|links| links.kind == NodeKind::Element)
+        {
             return Vec::new();
         }
-        let mut mutr = to.mutate();
         let mut elements = Vec::new();
         // An explicit stack, so a deeply nested subtree cannot overflow the wasm stack.
         let mut pending: Vec<(NodeId, Option<NodeId>)> = vec![(source_root, None)];
         while let Some((from_id, parent)) = pending.pop() {
-            let Some(node) = from.get_node(from_id) else {
+            let Some(kind) = from.links(from_id).map(|links| links.kind) else {
                 continue;
             };
-            let id = match &node.data {
-                NodeData::Element(data) => {
-                    let name = QualName::new(
+            let id = match kind {
+                NodeKind::Element => {
+                    let Some(data) = from.element(from_id) else {
+                        continue;
+                    };
+                    let qname = QualName::new(
                         data.prefix().cloned(),
-                        data.namespace().clone(),
-                        data.name.local.clone(),
+                        from.element_namespace(from_id).unwrap_or_default(),
+                        data.local_name.clone(),
                     );
-                    let id = mutr.create_element(name, data.attrs().to_vec());
+                    let id = create_element_from_qname(&mut to, qname);
+                    copy_attributes(&from, &mut to, from_id, id);
                     elements.push(id);
                     id
                 }
-                NodeData::Text(text) => mutr.create_text_node(&text.content),
-                NodeData::Comment { contents } => mutr.create_comment_node(contents),
+                NodeKind::Text => to.create_text(from.text(from_id).unwrap_or_default()),
+                NodeKind::Comment => to.create_comment(from.text(from_id).unwrap_or_default()),
                 _ => continue,
             };
             if let Some(parent) = parent {
-                mutr.append_children(parent, &[id]);
+                to.append_child(parent, id);
             }
-            pending.extend(node.children().iter().rev().map(|child| (child, Some(id))));
+            let children = from.children(from_id);
+            pending.extend(children.into_iter().rev().map(|child| (child, Some(id))));
         }
-        drop(mutr);
         drop(to);
         drop(from);
         elements
@@ -504,12 +567,10 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return 0,
         };
-        if doc.get_node(source_id).is_none() {
+        if doc.links(source_id).is_none() {
             return 0;
         }
-        let mut mutr = doc.mutate();
-        let id = mutr.deep_clone_node(source_id);
-        drop(mutr);
+        let id = doc.deep_clone_node(source_id);
         self.external_node_id(id)
     }
 
@@ -525,16 +586,13 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if !doc
-            .get_node(parent_id)
-            .is_some_and(|n| n.can_have_children())
-            || doc.get_node(child_id).is_none()
-        {
+        if !can_have_children(&doc, parent_id) || doc.links(child_id).is_none() {
             return false;
         }
-        let mut mutr = doc.mutate();
-        mutr.append_children(parent_id, &[child_id]);
-        drop(mutr);
+        let mut svg = svg_ancestors(&doc, parent_id);
+        svg.extend(svg_ancestors(&doc, child_id));
+        doc.append_child(parent_id, child_id);
+        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -554,21 +612,20 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if !doc
-            .get_node(parent_id)
-            .is_some_and(|n| n.can_have_children())
-            || doc.get_node(new_child_id).is_none()
-            || (ref_child_id != 0 && ref_node_id.is_none_or(|id| doc.get_node(id).is_none()))
+        if !can_have_children(&doc, parent_id)
+            || doc.links(new_child_id).is_none()
+            || (ref_child_id != 0 && ref_node_id.is_none_or(|id| doc.links(id).is_none()))
         {
             return false;
         }
-        let mut mutr = doc.mutate();
+        let mut svg = svg_ancestors(&doc, parent_id);
+        svg.extend(svg_ancestors(&doc, new_child_id));
         if ref_child_id == 0 {
-            mutr.append_children(parent_id, &[new_child_id]);
+            doc.append_child(parent_id, new_child_id);
         } else {
-            mutr.insert_nodes_before(ref_node_id.unwrap(), &[new_child_id]);
+            doc.insert_before(ref_node_id.unwrap(), new_child_id);
         }
-        drop(mutr);
+        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -598,12 +655,12 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(node_id).is_none() {
+        if doc.links(node_id).is_none() {
             return false;
         }
-        let mut mutr = doc.mutate();
-        mutr.remove_node(node_id);
-        drop(mutr);
+        let svg = svg_ancestors(&doc, node_id);
+        doc.detach_node(node_id);
+        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -625,17 +682,19 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if node_id == root_id || doc.get_node(node_id).is_none() {
+        if node_id == root_id || doc.links(node_id).is_none() {
             return false;
         }
+        let svg = svg_ancestors(&doc, node_id);
         let mut node_handles = self.node_handles.borrow_mut();
         let mut template_contents = self.template_contents.borrow_mut();
-        let mut mutr = doc.mutate();
-        mutr.remove_and_drop_node_with(node_id, &mut |dropped| {
+        doc.remove_and_drop_node_with(node_id, &mut |dropped| {
             node_handles.retire(dropped);
             template_contents.remove(&dropped);
         });
-        drop(mutr);
+        drop(node_handles);
+        drop(template_contents);
+        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -652,12 +711,16 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(new_child_id).is_none() || doc.get_node(old_child_id).is_none() {
+        if doc.links(new_child_id).is_none() || doc.links(old_child_id).is_none() {
             return false;
         }
-        let mut mutr = doc.mutate();
-        mutr.replace_node_with(old_child_id, &[new_child_id]);
-        drop(mutr);
+        let mut svg = svg_ancestors(&doc, old_child_id);
+        svg.extend(svg_ancestors(&doc, new_child_id));
+        if new_child_id != old_child_id {
+            doc.insert_before(old_child_id, new_child_id);
+            doc.detach_node(old_child_id);
+        }
+        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -677,26 +740,25 @@ impl DomHandle {
             Err(_) => return false,
         };
 
-        let node = match doc.get_node(nid) {
-            Some(n) => n,
-            None => return false,
+        let Some(kind) = doc.links(nid).map(|links| links.kind) else {
+            return false;
         };
-        let is_text = matches!(node.data, NodeData::Text(_));
-
-        let mut mutr = doc.mutate();
-        if is_text {
-            mutr.set_node_text(nid, text);
-            drop(mutr);
+        let svg = svg_ancestors(&doc, nid);
+        if kind == NodeKind::Text {
+            doc.set_text(nid, text);
+            refresh_svg_ancestors(&mut doc, &svg);
             self.layout_dirty.set(true);
             return true;
         }
 
-        mutr.remove_and_drop_all_children(nid);
-        if !text.is_empty() {
-            let tid = mutr.create_text_node(text);
-            mutr.append_children(nid, &[tid]);
+        while let Some(child) = doc.links(nid).and_then(|links| links.first_child) {
+            doc.remove_node(child);
         }
-        drop(mutr);
+        if !text.is_empty() && can_have_children(&doc, nid) {
+            let tid = doc.create_text(text);
+            doc.append_child(nid, tid);
+        }
+        refresh_svg_ancestors(&mut doc, &svg);
         self.forget_dropped_templates(&doc);
         self.layout_dirty.set(true);
         true
@@ -712,14 +774,14 @@ impl DomHandle {
             Err(_) => return false,
         };
         // A text node that `set_node_text` dropped keeps its handle, so resolve
-        // can still return an id that Blitz no longer holds; check before mutate.
-        if doc.get_node(nid).is_none() {
+        // can still return an id that the tree no longer holds; check before mutate.
+        if doc.links(nid).is_none() {
             return false;
         }
-        let mut mutr = doc.mutate();
-        let ok = mutr.append_text_to_node(nid, text).is_ok();
-        drop(mutr);
+        let svg = svg_ancestors(&doc, nid);
+        let ok = doc.append_text_in_place(nid, text);
         if ok {
+            refresh_svg_ancestors(&mut doc, &svg);
             self.layout_dirty.set(true);
         }
         ok
@@ -729,7 +791,7 @@ impl DomHandle {
     pub fn style_text_epoch(&self) -> u32 {
         self.doc
             .try_borrow()
-            .map(|doc| doc.style_text_epoch)
+            .map(|doc| doc.style_text_epoch())
             .unwrap_or(0)
     }
 }
@@ -737,12 +799,38 @@ impl DomHandle {
 impl DomHandle {
     // Dropping an element's children for its text reports none of the nodes, so a template among
     // them leaves its entry behind; drop the entries whose template or content no longer exists.
-    fn forget_dropped_templates(&self, doc: &blitz_dom::BaseDocument) {
+    fn forget_dropped_templates(&self, doc: &Document) {
         let mut template_contents = self.template_contents.borrow_mut();
         if !template_contents.is_empty() {
             template_contents.retain(|&template, &mut contents| {
-                doc.get_node(template).is_some() && doc.get_node(contents).is_some()
+                doc.links(template).is_some() && doc.links(contents).is_some()
             });
+        }
+    }
+}
+
+/// Copy every attribute of `from_id` onto the freshly created `to_id` with its namespace.
+fn copy_attributes(from: &Document, to: &mut Document, from_id: NodeId, to_id: NodeId) {
+    let Some(source) = from.element(from_id) else {
+        return;
+    };
+    let attrs = from.attr_pool().attrs(source);
+    for (index, attr) in attrs.iter().enumerate() {
+        let value = from.strings().get(attr.value);
+        let prefix = from.attr_prefix(from_id, index).cloned();
+        if attr.ns == NamespaceId::Custom {
+            let slot = source.attr_start.saturating_add(index as u32);
+            let custom = from.attr_pool().custom_attr_ns(slot).cloned();
+            to.set_attr_with_custom_ns_public(
+                to_id,
+                attr.local.clone(),
+                attr.ns,
+                prefix,
+                custom.as_ref(),
+                value,
+            );
+        } else {
+            to.set_attr(to_id, attr.local.clone(), attr.ns, prefix, value);
         }
     }
 }

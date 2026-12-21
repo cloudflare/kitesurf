@@ -87,31 +87,14 @@ foldhash = "0.2"
 # html5ever/markup5ever (the blitz-dom re-export comment near the blitz block
 # still holds — one QualName universe per build).
 html5ever = "=0.40.1"
-blitz-traits = { version = "=0.3.0-beta.7", default-features = false }
-blitz-dom = { version = "=0.3.0-beta.7", default-features = false, features = [
-  "svg",
-  "floats",
-  "woff",
-  "writing-mode",
-] }
-blitz-html = { version = "=0.3.0-beta.7", default-features = false }
-blitz-paint = { version = "=0.3.0-beta.7", default-features = false, features = ["svg"] }
 # Direct dep so getBoundingClientRect can read a shape's bbox out of
-# the inline-svg snapshot blitz-dom already holds (svg_canvas_bbox);
-# the crate is in the artifact through blitz-dom either way.
+# the inline-svg snapshot WaveDoc holds.
 usvg = { version = "0.51.0", default-features = false }
 anyrender = { workspace = true }
 anyrender_vello_cpu = { workspace = true }
 vello_cpu = { workspace = true }
 peniko = { workspace = true }
 kurbo = { workspace = true }
-parley = { version = "0.14.0", default-features = false, features = ["std"] }
-# Already in-tree via blitz-dom. computed_style reads CoreStyle::is_replaced
-# off blitz's lazy taffy style, and the layout-cache test plants a taffy
-# cache entry to see whether a resolve cleared it.
-taffy = { version = "0.16.1", default-features = false }
-# Casts parley's F2Dot14 normalized coords to the i16 slice vello_cpu's
-# glyph runs take (canvas2d.rs), as blitz-paint does. Already transitive.
 bytemuck = "1"
 linebender_resource_handle = "0.1"
 

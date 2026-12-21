@@ -6,10 +6,12 @@
 
 use std::panic;
 
-use blitz_dom::node::{ChildIds, ElementData};
-use blitz_dom::{local_name, ns, BaseDocument, LocalName, Namespace, Node, NodeData};
-use blitz_traits::NodeId;
+use html5ever::{local_name, LocalName};
 use wasm_bindgen::prelude::*;
+use wave_dom::element::{ElementData, FormControlState, NamespaceId};
+use wave_dom::{Document, NodeKind};
+
+use crate::NodeId;
 
 use crate::{DomHandle, LayoutMode, NodeHandleMap};
 use crate::dom::cdp::{
@@ -28,11 +30,16 @@ pub(crate) enum NodeRead<T> {
 }
 
 /// Matches `describe_node_identity` (`nodeType === ELEMENT_NODE`).
-fn is_dom_element(node: &Node) -> bool {
-    matches!(
-        node.data,
-        NodeData::Element(_) | NodeData::AnonymousBlock(_)
-    )
+fn is_dom_element(doc: &Document, id: NodeId) -> bool {
+    doc.element(id).is_some()
+}
+
+fn push_children_rev(doc: &Document, parent: NodeId, stack: &mut Vec<NodeId>) {
+    let mut child = doc.last_child(parent);
+    while let Some(id) = child {
+        child = doc.prev_sibling(id);
+        stack.push(id);
+    }
 }
 
 fn simple_ascii_tag_selector(selector: &str) -> Option<&str> {
@@ -52,10 +59,10 @@ fn simple_ascii_tag_selector(selector: &str) -> Option<&str> {
     }
 }
 
-fn query_selector_all_by_tag(doc: &BaseDocument, root: NodeId, tag: &str) -> Vec<NodeId> {
-    let Some(root_node) = doc.get_node(root) else {
+fn query_selector_all_by_tag(doc: &Document, root: NodeId, tag: &str) -> Vec<NodeId> {
+    if doc.links(root).is_none() {
         return Vec::new();
-    };
+    }
     let exact_atom = LocalName::from(tag);
     // HTML elements match the lowercased tag, foreign (SVG/MathML) ones the exact case. A tag with
     // no ASCII uppercase lowercases to itself, so one atom serves both without a second allocation.
@@ -65,24 +72,21 @@ fn query_selector_all_by_tag(doc: &BaseDocument, root: NodeId, tag: &str) -> Vec
         None
     };
     let html_atom = lower_atom.as_ref().unwrap_or(&exact_atom);
-    let html_ns = ns!(html);
-    let mut stack: Vec<NodeId> = root_node.children().iter().rev().collect();
+    let mut stack: Vec<NodeId> = Vec::new();
+    push_children_rev(doc, root, &mut stack);
     let mut out = Vec::new();
     while let Some(id) = stack.pop() {
-        let Some(node) = doc.get_node(id) else {
-            continue;
-        };
-        if let NodeData::Element(ref el) = node.data {
-            let target = if *el.namespace() == html_ns {
+        if let Some(el) = doc.element(id) {
+            let target = if el.ns.is_html() {
                 html_atom
             } else {
                 &exact_atom
             };
-            if &el.name.local == target {
+            if &el.local_name == target {
                 out.push(id);
             }
         }
-        stack.extend(node.children().iter().rev());
+        push_children_rev(doc, id, &mut stack);
     }
     out
 }
@@ -119,49 +123,45 @@ fn node_budget_error(dom: &DomHandle, root: NodeId) -> Option<SubtreeBudgetError
     error
 }
 
-fn find_html_title(doc: &BaseDocument) -> Option<&Node> {
-    let mut stack = vec![doc.root_node().id()];
+fn find_html_title(doc: &Document) -> Option<NodeId> {
+    let mut stack = vec![doc.root()];
     while let Some(id) = stack.pop() {
-        let Some(node) = doc.get_node(id) else {
-            continue;
-        };
-        if let Some(el) = node.element_data() {
-            if el.name.local == local_name!("title") && *el.namespace() == ns!(html) {
-                return Some(node);
+        if let Some(el) = doc.element(id) {
+            if &*el.local_name == "title" && el.ns.is_html() {
+                return Some(id);
             }
         }
-        stack.extend(node.children().iter().rev());
+        push_children_rev(doc, id, &mut stack);
     }
     None
 }
 
-fn find_title<'a>(doc: &'a BaseDocument) -> Option<&'a Node> {
-    let is = |n: &Node, local: LocalName, ns: Namespace| {
-        n.element_data()
-            .is_some_and(|el| el.name.local == local && *el.namespace() == ns)
+fn find_title(doc: &Document) -> Option<NodeId> {
+    let is_tag = |id: NodeId, local: &str, ns: NamespaceId| {
+        doc.element(id)
+            .is_some_and(|el| &*el.local_name == local && el.ns == ns)
     };
-    let elements = |n: &Node| -> Vec<&'a Node> {
-        n.children()
-            .iter()
-            .filter_map(|id| doc.get_node(id))
-            .filter(|c| c.element_data().is_some())
+    let elements = |id: NodeId| -> Vec<NodeId> {
+        doc.children(id)
+            .into_iter()
+            .filter(|&child| doc.element(child).is_some())
             .collect()
     };
-    let svg_title = |svg: &Node| -> Option<&'a Node> {
+    let svg_title = |svg: NodeId| -> Option<NodeId> {
         elements(svg)
             .into_iter()
-            .find(|n| is(n, local_name!("title"), ns!(svg)))
+            .find(|&id| is_tag(id, "title", NamespaceId::Svg))
     };
-    let root = elements(doc.root_node()).into_iter().next()?;
-    if is(root, local_name!("svg"), ns!(svg)) {
+    let root = elements(doc.root()).into_iter().next()?;
+    if is_tag(root, "svg", NamespaceId::Svg) {
         return svg_title(root);
     }
     find_html_title(doc).or_else(|| {
         let body = elements(root)
             .into_iter()
-            .find(|n| is(n, local_name!("body"), ns!(html)))?;
+            .find(|&id| is_tag(id, "body", NamespaceId::Html))?;
         match elements(body).as_slice() {
-            [only] if is(only, local_name!("svg"), ns!(svg)) => svg_title(only),
+            [only] if is_tag(*only, "svg", NamespaceId::Svg) => svg_title(*only),
             _ => None,
         }
     })
@@ -170,7 +170,7 @@ fn find_title<'a>(doc: &'a BaseDocument) -> Option<&'a Node> {
 // Pre-order with an explicit stack, as write_outer_html: page-chosen depth must not
 // overflow the wasm call stack.
 fn collect_preorder(
-    doc: &BaseDocument,
+    doc: &Document,
     start: NodeId,
     out: &mut Vec<u32>,
     node_handles: &mut NodeHandleMap,
@@ -178,21 +178,21 @@ fn collect_preorder(
 ) {
     let mut stack: Vec<NodeId> = Vec::new();
     let push_children = |id: NodeId, stack: &mut Vec<NodeId>| {
-        let Some(node) = doc.get_node(id) else {
+        if doc.links(id).is_none() {
             return;
-        };
+        }
         let after = if with_pseudos {
-            node.pe_by_index(0)
+            doc.pe_by_index(id, 0)
         } else {
             None
         };
         let before = if with_pseudos {
-            node.pe_by_index(1)
+            doc.pe_by_index(id, 1)
         } else {
             None
         };
         stack.extend(after);
-        stack.extend(node.children().into_iter().rev());
+        push_children_rev(doc, id, stack);
         stack.extend(before);
     };
     push_children(start, &mut stack);
@@ -203,7 +203,7 @@ fn collect_preorder(
 }
 
 pub(crate) fn collect_descendants(
-    doc: &BaseDocument,
+    doc: &Document,
     start: NodeId,
     out: &mut Vec<u32>,
     node_handles: &mut NodeHandleMap,
@@ -212,7 +212,7 @@ pub(crate) fn collect_descendants(
 }
 
 pub(crate) fn collect_descendants_with_pseudos(
-    doc: &BaseDocument,
+    doc: &Document,
     start: NodeId,
     out: &mut Vec<u32>,
     node_handles: &mut NodeHandleMap,
@@ -234,44 +234,8 @@ fn is_raw_text_element(local: &str, scripting: bool) -> bool {
     ) || (scripting && local == "noscript")
 }
 
-pub(crate) fn has_layout_data(node: &Node) -> bool {
-    matches!(
-        node.data,
-        NodeData::Element(_) | NodeData::AnonymousBlock(_) | NodeData::Document(_)
-    )
-}
-
-/// The node and every ancestor generate a box, and the chain reaches the document root.
-/// display_constructed_as persists from the style flush, so it stays valid mid-measure
-/// (unlike primary_styles).
-pub(crate) fn generates_box(doc: &BaseDocument, node: &Node) -> bool {
-    let no_box = |d: ::style::values::specified::box_::Display| {
-        use style::values::specified::box_::{DisplayInside, DisplayOutside};
-        d.outside() == DisplayOutside::None && d.inside() == DisplayInside::None
-    };
-    if no_box(node.display_constructed_as()) {
-        return false;
-    }
-    let root_id = doc.root_node().id();
-    if node.id() == root_id {
-        return true;
-    }
-    let mut cur = node.parent_id();
-    while let Some(pid) = cur {
-        let Some(p) = doc.get_node(pid) else { break };
-        if p.is_element() && no_box(p.display_constructed_as()) {
-            return false;
-        }
-        if pid == root_id {
-            return true;
-        }
-        cur = p.parent_id();
-    }
-    false
-}
-
 enum SerializeStep<'a> {
-    Open(&'a Node),
+    Open(NodeId),
     RawText(&'a str),
     Close(&'a str),
 }
@@ -287,22 +251,22 @@ enum StreamStep {
 
 /// Where [`write_node_open`] queues the children and end tag still to write.
 trait StepStack<'a> {
-    fn open(&mut self, node: &'a Node);
+    fn open(&mut self, node: NodeId);
     /// A text child of a raw-text element, written as it is rather than escaped.
-    fn raw_text(&mut self, node: &'a Node, text: &'a str);
-    fn close(&mut self, node: &'a Node, local: &'a str);
+    fn raw_text(&mut self, node: NodeId, text: &'a str);
+    fn close(&mut self, node: NodeId, local: &'a str);
     /// Fixed markup that belongs to no node, such as a declarative shadow root's template tags.
     fn markup(&mut self, s: &'static str);
 }
 
 impl<'a> StepStack<'a> for Vec<SerializeStep<'a>> {
-    fn open(&mut self, node: &'a Node) {
+    fn open(&mut self, node: NodeId) {
         self.push(SerializeStep::Open(node));
     }
-    fn raw_text(&mut self, _node: &'a Node, text: &'a str) {
+    fn raw_text(&mut self, _node: NodeId, text: &'a str) {
         self.push(SerializeStep::RawText(text));
     }
-    fn close(&mut self, _node: &'a Node, local: &'a str) {
+    fn close(&mut self, _node: NodeId, local: &'a str) {
         self.push(SerializeStep::Close(local));
     }
     fn markup(&mut self, s: &'static str) {
@@ -311,14 +275,14 @@ impl<'a> StepStack<'a> for Vec<SerializeStep<'a>> {
 }
 
 impl<'a> StepStack<'a> for Vec<StreamStep> {
-    fn open(&mut self, node: &'a Node) {
-        self.push(StreamStep::Open(node.id()));
+    fn open(&mut self, node: NodeId) {
+        self.push(StreamStep::Open(node));
     }
-    fn raw_text(&mut self, node: &'a Node, _text: &'a str) {
-        self.push(StreamStep::RawText(node.id()));
+    fn raw_text(&mut self, node: NodeId, _text: &'a str) {
+        self.push(StreamStep::RawText(node));
     }
-    fn close(&mut self, node: &'a Node, _local: &'a str) {
-        self.push(StreamStep::Close(node.id()));
+    fn close(&mut self, node: NodeId, _local: &'a str) {
+        self.push(StreamStep::Close(node));
     }
     fn markup(&mut self, s: &'static str) {
         self.push(StreamStep::Markup(s));
@@ -335,7 +299,7 @@ enum HtmlForm {
 
 #[derive(Clone, Copy)]
 struct HtmlContext<'a> {
-    doc: &'a BaseDocument,
+    doc: &'a Document,
     form: HtmlForm,
     scripting: bool,
     templates: &'a TemplateContents,
@@ -385,38 +349,43 @@ impl ShadowRootMarkup {
 /// The shadow root of `host` that this serialization writes, if any.
 fn shadow_root_to_write<'a>(
     cx: HtmlContext<'a>,
-    host: &Node,
-) -> Option<(&'a Node, ShadowRootMarkup)> {
+    host: NodeId,
+) -> Option<(NodeId, ShadowRootMarkup)> {
     let roots = cx.shadow_roots?;
-    let id = host.attached_shadow_root_id()?;
-    Some((cx.doc.get_node(id)?, *roots.get(&id)?))
+    let id = cx.doc.attached_shadow_root_id(host)?;
+    cx.doc.links(id)?;
+    Some((id, *roots.get(&id)?))
 }
 
 pub(crate) type TemplateContents = std::collections::HashMap<NodeId, NodeId>;
 
-/// The children to write for `node`: a moved template's content, or none for a template this
+/// The node whose children to write: a moved template's content, or none for a template this
 /// walk already entered (in `entered`), which means the content holds its own template.
-pub(crate) fn serialized_children<'a>(
-    doc: &'a BaseDocument,
+pub(crate) fn serialized_children(
+    doc: &Document,
     templates: &TemplateContents,
-    node: &'a Node,
+    node: NodeId,
     entered: &mut Vec<NodeId>,
-) -> Option<ChildIds<'a>> {
+) -> Option<NodeId> {
     let is_template = || {
-        node.element_data()
-            .is_some_and(|data| data.name.local == local_name!("template"))
+        doc.element(node)
+            .is_some_and(|data| &*data.local_name == "template")
     };
     if templates.is_empty() || !is_template() {
-        return Some(node.children());
+        return Some(node);
     }
-    let Some(contents) = templates.get(&node.id()).and_then(|&id| doc.get_node(id)) else {
-        return Some(node.children());
+    let Some(contents) = templates
+        .get(&node)
+        .copied()
+        .filter(|&id| doc.links(id).is_some())
+    else {
+        return Some(node);
     };
-    if entered.contains(&node.id()) {
+    if entered.contains(&node) {
         return None;
     }
-    entered.push(node.id());
-    Some(contents.children())
+    entered.push(node);
+    Some(contents)
 }
 
 /// Serializer output. A [`ByteCount`] pass sizes the `String` exactly, because growing a
@@ -453,45 +422,58 @@ impl HtmlSink for ByteCount {
 }
 
 /// `outerHTML` of `node`; a document serializes its children.
-fn write_node_outer_html<'a, S: HtmlSink>(cx: HtmlContext<'a>, node: &'a Node, out: &mut S) {
+fn write_node_outer_html<'a, S: HtmlSink>(cx: HtmlContext<'a>, node: NodeId, out: &mut S) {
     let mut entered = Vec::new();
-    if matches!(node.data, NodeData::Document(_)) {
-        for cid in node.children() {
-            if let Some(c) = cx.doc.get_node(cid) {
-                write_outer_html(cx, c, out, &mut entered);
-            }
+    if cx
+        .doc
+        .links(node)
+        .is_some_and(|links| links.kind == NodeKind::Document)
+    {
+        let mut cid = cx.doc.links(node).and_then(|links| links.first_child);
+        while let Some(id) = cid {
+            cid = cx.doc.links(id).and_then(|links| links.next_sibling);
+            write_outer_html(cx, id, out, &mut entered);
         }
     } else {
         write_outer_html(cx, node, out, &mut entered);
     }
 }
 
-fn write_inner_html<'a, S: HtmlSink>(cx: HtmlContext<'a>, node: &'a Node, out: &mut S) {
-    let raw_text = match &node.data {
-        NodeData::Element(data) => is_raw_text_element(&data.name.local, cx.scripting),
-        _ => false,
-    };
+fn write_inner_html<'a, S: HtmlSink>(cx: HtmlContext<'a>, node: NodeId, out: &mut S) {
+    let raw_text = cx
+        .doc
+        .element(node)
+        .is_some_and(|data| is_raw_text_element(&data.local_name, cx.scripting));
     let mut entered = Vec::new();
     if let Some((root, markup)) = shadow_root_to_write(cx, node) {
         for part in markup.start_tag() {
             out.push_str(part);
         }
-        for cid in root.children() {
-            if let Some(c) = cx.doc.get_node(cid) {
-                write_outer_html(cx, c, out, &mut entered);
-            }
+        let mut cid = cx.doc.links(root).and_then(|links| links.first_child);
+        while let Some(id) = cid {
+            cid = cx.doc.links(id).and_then(|links| links.next_sibling);
+            write_outer_html(cx, id, out, &mut entered);
         }
         out.push_str("</template>");
     }
-    let Some(children) = serialized_children(cx.doc, cx.templates, node, &mut entered) else {
+    let Some(children_parent) = serialized_children(cx.doc, cx.templates, node, &mut entered)
+    else {
         return;
     };
-    for cid in children {
-        if let Some(c) = cx.doc.get_node(cid) {
-            match &c.data {
-                NodeData::Text(t) if raw_text => out.push_str(&t.content),
-                _ => write_outer_html(cx, c, out, &mut entered),
-            }
+    let mut cid = cx
+        .doc
+        .links(children_parent)
+        .and_then(|links| links.first_child);
+    while let Some(id) = cid {
+        cid = cx.doc.links(id).and_then(|links| links.next_sibling);
+        let is_text = cx
+            .doc
+            .links(id)
+            .is_some_and(|links| links.kind == NodeKind::Text);
+        if raw_text && is_text {
+            out.push_str(cx.doc.text(id).unwrap_or(""));
+        } else {
+            write_outer_html(cx, id, out, &mut entered);
         }
     }
 }
@@ -500,9 +482,9 @@ fn write_inner_html<'a, S: HtmlSink>(cx: HtmlContext<'a>, node: &'a Node, out: &
 /// plus `spare` bytes.
 fn serialize_exact<'a>(
     cx: HtmlContext<'a>,
-    node: &'a Node,
-    count: fn(HtmlContext<'a>, &'a Node, &mut ByteCount),
-    write: fn(HtmlContext<'a>, &'a Node, &mut String),
+    node: NodeId,
+    count: fn(HtmlContext<'a>, NodeId, &mut ByteCount),
+    write: fn(HtmlContext<'a>, NodeId, &mut String),
     spare: usize,
 ) -> String {
     let mut bytes = ByteCount(0);
@@ -575,7 +557,7 @@ fn is_js_whitespace(ch: char) -> bool {
 // An explicit stack, not recursion: a deeply nested DOM overflowed the wasm call stack.
 fn write_outer_html<'a, S: HtmlSink>(
     cx: HtmlContext<'a>,
-    node: &'a Node,
+    node: NodeId,
     out: &mut S,
     entered: &mut Vec<NodeId>,
 ) {
@@ -594,73 +576,87 @@ fn write_outer_html<'a, S: HtmlSink>(
 }
 
 fn push_children<'a>(
-    doc: &'a BaseDocument,
-    children: ChildIds<'a>,
+    doc: &'a Document,
+    parent: NodeId,
     raw_text: bool,
     stack: &mut impl StepStack<'a>,
 ) {
-    for cid in children.iter().rev() {
-        if let Some(c) = doc.get_node(cid) {
-            match &c.data {
-                NodeData::Text(text) if raw_text => stack.raw_text(c, &text.content),
-                _ => stack.open(c),
+    let mut cid = doc.last_child(parent);
+    while let Some(id) = cid {
+        cid = doc.prev_sibling(id);
+        let is_text = doc
+            .links(id)
+            .is_some_and(|links| links.kind == NodeKind::Text);
+        if raw_text && is_text {
+            if let Some(text) = doc.text(id) {
+                stack.raw_text(id, text);
             }
+        } else if doc.links(id).is_some() {
+            stack.open(id);
         }
     }
 }
 
 fn write_node_open<'a, S: HtmlSink>(
     cx: HtmlContext<'a>,
-    node: &'a Node,
+    node: NodeId,
     out: &mut S,
     stack: &mut impl StepStack<'a>,
     entered: &mut Vec<NodeId>,
 ) {
-    use blitz_dom::node::{Attribute, SpecialElementData};
     let doc = cx.doc;
-    match &node.data {
-        NodeData::Document(_) | NodeData::ShadowRoot(_) => {
-            push_children(doc, node.children(), false, stack)
+    let kind = doc.links(node).map(|links| links.kind);
+    match kind {
+        Some(NodeKind::Document) | Some(NodeKind::ShadowRoot) => {
+            push_children(doc, node, false, stack);
         }
-        NodeData::Comment { contents } => {
+        Some(NodeKind::Comment) => {
             out.push_str("<!--");
-            out.push_str(contents);
+            out.push_str(doc.text(node).unwrap_or(""));
             out.push_str("-->");
         }
-        NodeData::Text(data) => {
-            escape_text_content(&data.content, out);
+        Some(NodeKind::Text) => {
+            escape_text_content(doc.text(node).unwrap_or(""), out);
         }
-        NodeData::Element(data) | NodeData::AnonymousBlock(data) => {
-            let local: &str = &data.name.local;
+        Some(NodeKind::Element) => {
+            let Some(data) = doc.element(node) else {
+                return;
+            };
+            let local: &'a str = &data.local_name;
             out.push('<');
             out.push_str(local);
             // Checkedness lives outside the attributes, so a snapshot writes it as one and
             // drops the attribute it replaces; outerHTML never reflects it, as in a browser.
             let live_checked = match cx.form {
                 HtmlForm::Markup => None,
-                HtmlForm::Snapshot => match data.special_data() {
-                    SpecialElementData::CheckboxInput(checked) => Some(*checked),
+                HtmlForm::Snapshot => match doc.form_control_state(node) {
+                    Some(FormControlState::Checkbox { checked, .. }) => Some(*checked),
+                    Some(FormControlState::Radio { checked }) => Some(*checked),
                     _ => None,
                 },
             };
             if live_checked == Some(true) {
                 out.push_str(" checked=\"\"");
             }
-            for attr in data.attrs.iter() {
-                let Attribute { name, value, .. } = attr;
-                if live_checked.is_some() && &*name.local == "checked" {
+            let attrs = doc.attr_pool().attrs(data);
+            for (index, attr) in attrs.iter().enumerate() {
+                if live_checked.is_some() && &*attr.local == "checked" {
                     continue;
                 }
                 out.push(' ');
                 // A foreign attribute keeps its prefix: xlink:href is not href. The parser gives a
                 // bare xmlns the empty prefix, which must not become ":xmlns".
-                if let Some(prefix) = attr.prefix().map(|p| &**p).filter(|p| !p.is_empty()) {
+                if let Some(prefix) = doc
+                    .attr_prefix(node, index)
+                    .map(|p| &**p)
+                    .filter(|p| !p.is_empty())
+                {
                     out.push_str(prefix);
                     out.push(':');
                 }
-                out.push_str(&name.local);
+                out.push_str(&attr.local);
                 out.push_str("=\"");
-                escape_attr_value(value, out);
+                escape_attr_value(doc.strings().get(attr.value), out);
                 out.push('"');
             }
             out.push('>');
@@ -672,13 +668,13 @@ fn write_node_open<'a, S: HtmlSink>(
 
             stack.close(node, local);
             let raw_text = is_raw_text_element(local, cx.scripting);
-            if let Some(children) = serialized_children(doc, cx.templates, node, entered) {
-                push_children(doc, children, raw_text, stack);
+            if let Some(children_parent) = serialized_children(doc, cx.templates, node, entered) {
+                push_children(doc, children_parent, raw_text, stack);
             }
             // A host's declarative template comes before its children; the stack runs backwards.
             if let Some((root, markup)) = shadow_root_to_write(cx, node) {
                 stack.markup("</template>");
-                push_children(doc, root.children(), false, stack);
+                push_children(doc, root, false, stack);
                 for &part in markup.start_tag().iter().rev() {
                     if !part.is_empty() {
                         stack.markup(part);
@@ -686,6 +682,7 @@ fn write_node_open<'a, S: HtmlSink>(
                 }
             }
         }
+        _ => {}
     }
 }
 
@@ -979,41 +976,44 @@ pub struct OuterHtmlStream {
 
 impl OuterHtmlStream {
     /// Runs serialization steps until `max` bytes are pending or the tree is done.
-    fn fill(&mut self, doc: &BaseDocument, templates: &TemplateContents, max: usize) {
+    fn fill(&mut self, doc: &Document, templates: &TemplateContents, max: usize) {
         while self.sink.unread() < max {
             let Some(step) = self.stack.pop() else {
                 return;
             };
             match step {
-                StreamStep::Open(id) => match doc.get_node(id) {
-                    Some(node) => {
-                        let cx = HtmlContext {
-                            doc,
-                            form: HtmlForm::Markup,
-                            scripting: self.scripting,
-                            templates,
-                            shadow_roots: None,
-                        };
-                        let (sink, stack) = (&mut self.sink, &mut self.stack);
-                        write_node_open(cx, node, sink, stack, &mut self.entered)
-                    }
-                    None => {
+                StreamStep::Open(id) => {
+                    if doc.links(id).is_none() {
                         self.torn = true;
                         return;
                     }
-                },
-                StreamStep::RawText(id) => match doc.get_node(id).map(|n| &n.data) {
-                    Some(NodeData::Text(text)) => self.sink.push_str(&text.content),
-                    _ => {
-                        self.torn = true;
-                        return;
+                    let cx = HtmlContext {
+                        doc,
+                        form: HtmlForm::Markup,
+                        scripting: self.scripting,
+                        templates,
+                        shadow_roots: None,
+                    };
+                    let (sink, stack) = (&mut self.sink, &mut self.stack);
+                    write_node_open(cx, id, sink, stack, &mut self.entered);
+                }
+                StreamStep::RawText(id) => {
+                    let is_text = doc
+                        .links(id)
+                        .is_some_and(|links| links.kind == NodeKind::Text);
+                    match doc.text(id).filter(|_| is_text) {
+                        Some(text) => self.sink.push_str(text),
+                        None => {
+                            self.torn = true;
+                            return;
+                        }
                     }
-                },
+                }
                 StreamStep::Markup(s) => self.sink.push_str(s),
-                StreamStep::Close(id) => match doc.get_node(id).and_then(|n| n.element_data()) {
+                StreamStep::Close(id) => match doc.element(id) {
                     Some(data) => {
                         self.sink.push_str("</");
-                        self.sink.push_str(&data.name.local);
+                        self.sink.push_str(&data.local_name);
                         self.sink.push('>');
                     }
                     None => {
@@ -1114,7 +1114,7 @@ impl DomHandle {
     ) -> Option<OuterHtmlStream> {
         let internal_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
-        let node = doc.get_node(internal_id)?;
+        doc.links(internal_id)?;
 
         // First pass: the output's length, keyed hash, first marker offset and its start.
         let key = output_hash_key().ok()?;
@@ -1127,7 +1127,7 @@ impl DomHandle {
             templates: &templates,
             shadow_roots: None,
         };
-        write_node_outer_html(cx, node, &mut probe);
+        write_node_outer_html(cx, internal_id, &mut probe);
         drop(doc);
 
         let (at, cut, insert) = marker_edit(&probe, marker, doctype)?;
@@ -1183,7 +1183,9 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "title")]
     pub fn title(&self) -> String {
         match self.doc.try_borrow() {
-            Ok(d) => find_title(&d).map(|n| n.text_content()).unwrap_or_default(),
+            Ok(d) => find_title(&d)
+                .map(|id| d.text_content(id))
+                .unwrap_or_default(),
             Err(_) => String::new(),
         }
     }
@@ -1217,9 +1219,8 @@ impl DomHandle {
     pub fn document_base_url(&self) -> String {
         match self.doc.try_borrow_mut() {
             Ok(mut d) => {
-                let doc: &mut BaseDocument = d.as_mut();
-                doc.sync_base_url();
-                let url = doc.base_url().to_string();
+                d.refresh_base_url();
+                let url = d.base_url().to_string();
                 drop(d);
                 url
             }
@@ -1233,8 +1234,7 @@ impl DomHandle {
     pub fn linked_stylesheet_url(&self, node_id: u32) -> Option<String> {
         let internal_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
-        let base: &BaseDocument = doc.as_ref();
-        let url = base.linked_stylesheet_url(internal_id).map(str::to_string);
+        let url = doc.linked_stylesheet_url(internal_id).map(str::to_string);
         drop(doc);
         url
     }
@@ -1249,7 +1249,7 @@ impl DomHandle {
         let Ok(doc) = self.doc.try_borrow() else {
             return false;
         };
-        doc.as_ref().stylesheet_disabled(internal_id)
+        doc.stylesheet_disabled(internal_id)
     }
 
     /// Set the disabled flag of the stylesheet owned by `node_id`. A disabled sheet stays
@@ -1264,8 +1264,8 @@ impl DomHandle {
             let Ok(mut doc) = self.doc.try_borrow_mut() else {
                 return false;
             };
-            let changed = doc.as_ref().stylesheet_disabled(internal_id) != disabled;
-            if !doc.as_mut().set_stylesheet_disabled(internal_id, disabled) {
+            let changed = doc.stylesheet_disabled(internal_id) != disabled;
+            if !doc.set_stylesheet_disabled(internal_id, disabled) {
                 return false;
             }
             changed
@@ -1285,7 +1285,7 @@ impl DomHandle {
     pub fn base_epoch(&self) -> f64 {
         self.doc
             .try_borrow()
-            .map_or(-1.0, |d| f64::from(d.base_epoch))
+            .map_or(-1.0, |d| f64::from(d.base_epoch()))
     }
 
     /// The document described as CDP `DOM.getDocument` with `depth` (negative for the whole
@@ -1296,7 +1296,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Ok(JsValue::NULL),
         };
-        let doc_id = doc.root_node().id();
+        let doc_id = doc.root();
         let subtree = Subtree { depth, pierce };
         let mut node_handles = self.node_handles.borrow_mut();
         let cdp = describe_node(
@@ -1322,7 +1322,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Ok(JsValue::NULL),
         };
-        if doc.get_node(internal_id).is_none() {
+        if doc.links(internal_id).is_none() {
             drop(doc);
             return Ok(JsValue::NULL);
         }
@@ -1354,7 +1354,7 @@ impl DomHandle {
             Ok(doc) => doc,
             Err(_) => return Ok(JsValue::NULL),
         };
-        let root = doc.root_node().id();
+        let root = doc.root();
         drop(doc);
         budget_error_json(subtree_budget_error(self, root, Subtree { depth, pierce }))
     }
@@ -1427,11 +1427,13 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Ok(-1),
         };
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| doc.query_selector(selector)));
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            doc.query_selector(doc.root(), selector)
+        }));
         match result {
             Ok(Ok(Some(id))) => Ok(self.external_node_id_i32(id)),
             Ok(Ok(None)) => Ok(-1),
-            Ok(Err(e)) => Err(JsError::new(&format!("{e:?}"))),
+            Ok(Err(e)) => Err(JsError::new(&format!("{e}"))),
             Err(_) => Ok(-1),
         }
     }
@@ -1442,9 +1444,9 @@ impl DomHandle {
         let Ok(doc) = self.doc.try_borrow() else {
             return -1;
         };
-        match doc.get_element_by_id(id).and_then(|nid| doc.get_node(nid)) {
-            Some(node) if node.attr(local_name!("id")) == Some(id) => {
-                self.external_node_id_i32(node.id())
+        match doc.get_element_by_id(id) {
+            Some(nid) if doc.attr(nid, &local_name!("id")) == Some(id) => {
+                self.external_node_id_i32(nid)
             }
             _ => -1,
         }
@@ -1504,20 +1506,21 @@ impl DomHandle {
             Err(_) => return Ok(Vec::new()),
         };
         if let Some(tag) = simple_ascii_tag_selector(selector) {
-            let ids = query_selector_all_by_tag(&doc, doc.root_node().id(), tag);
+            let ids = query_selector_all_by_tag(&doc, doc.root(), tag);
             return Ok(ids
                 .into_iter()
                 .map(|id| self.external_node_id_i32(id))
                 .collect());
         }
-        let result =
-            panic::catch_unwind(panic::AssertUnwindSafe(|| doc.query_selector_all(selector)));
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            doc.query_selector_all(doc.root(), selector)
+        }));
         match result {
             Ok(Ok(ids)) => Ok(ids
                 .into_iter()
                 .map(|id| self.external_node_id_i32(id))
                 .collect()),
-            Ok(Err(e)) => Err(JsError::new(&format!("{e:?}"))),
+            Ok(Err(e)) => Err(JsError::new(&format!("{e}"))),
             Err(_) => Ok(Vec::new()),
         }
     }
@@ -1538,12 +1541,12 @@ impl DomHandle {
             Some(_) => None,
             None => Some(
                 doc.try_parse_selector_list(selector)
-                    .map_err(|e| JsError::new(&format!("{e:?}")))?,
+                    .map_err(|e| JsError::new(&format!("{e}")))?,
             ),
         };
         let Some(root) = self
             .resolve_node_id(root_id)
-            .filter(|id| doc.get_node(*id).is_some())
+            .filter(|id| doc.links(*id).is_some())
         else {
             return Ok(Vec::new());
         };
@@ -1559,7 +1562,7 @@ impl DomHandle {
             let Ok(results) = matched else {
                 return Ok(Vec::new());
             };
-            results.into_vec()
+            results
         };
         Ok(results
             .into_iter()
@@ -1592,16 +1595,16 @@ impl DomHandle {
         };
         let selector_list = doc
             .try_parse_selector_list(selector)
-            .map_err(|e| JsError::new(&format!("{e:?}")))?;
+            .map_err(|e| JsError::new(&format!("{e}")))?;
         let Some(node) = self
             .resolve_node_id(node_id)
-            .and_then(|id| doc.get_node(id))
+            .filter(|id| doc.links(*id).is_some())
         else {
             return Ok(false);
         };
 
         let m = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            node.matches_selector_raw(&selector_list)
+            doc.matches_selector_raw(node, &selector_list)
         }));
         Ok(m.unwrap_or(false))
     }
@@ -1615,15 +1618,17 @@ impl DomHandle {
         };
         let selector_list = doc
             .try_parse_selector_list(selector)
-            .map_err(|e| JsError::new(&format!("{e:?}")))?;
+            .map_err(|e| JsError::new(&format!("{e}")))?;
         let Some(node) = self
             .resolve_node_id(node_id)
-            .and_then(|id| doc.get_node(id))
+            .filter(|id| doc.links(*id).is_some())
         else {
             return Ok(-1);
         };
 
-        let r = panic::catch_unwind(panic::AssertUnwindSafe(|| node.closest_raw(&selector_list)));
+        let r = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            doc.closest_raw(node, &selector_list)
+        }));
         match r {
             Ok(Some(matched)) => Ok(self.external_node_id_i32(matched)),
             _ => Ok(-1),
@@ -1657,9 +1662,9 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return String::new(),
         };
-        let Some(n) = doc.get_node(internal_id) else {
+        if doc.links(internal_id).is_none() {
             return String::new();
-        };
+        }
         let templates = self.template_contents.borrow();
         let cx = HtmlContext {
             doc: &doc,
@@ -1668,7 +1673,13 @@ impl DomHandle {
             templates: &templates,
             shadow_roots: None,
         };
-        serialize_exact(cx, n, write_node_outer_html, write_node_outer_html, 0)
+        serialize_exact(
+            cx,
+            internal_id,
+            write_node_outer_html,
+            write_node_outer_html,
+            0,
+        )
     }
 
     /// `outerHTML` as UTF-8 that JS reads in chunks, so the page never holds a whole copy.
@@ -1688,9 +1699,9 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Vec::new(),
         };
-        let Some(n) = doc.get_node(internal_id) else {
+        if doc.links(internal_id).is_none() {
             return Vec::new();
-        };
+        }
         let templates = self.template_contents.borrow();
         let cx = HtmlContext {
             doc: &doc,
@@ -1701,7 +1712,7 @@ impl DomHandle {
         };
         let mut out = serialize_exact(
             cx,
-            n,
+            internal_id,
             write_node_outer_html,
             write_node_outer_html,
             doctype.len(),
@@ -1736,9 +1747,9 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return String::new(),
         };
-        let Some(node) = doc.get_node(internal_id) else {
+        if doc.links(internal_id).is_none() {
             return String::new();
-        };
+        }
         let templates = self.template_contents.borrow();
         let cx = HtmlContext {
             doc: &doc,
@@ -1747,7 +1758,7 @@ impl DomHandle {
             templates: &templates,
             shadow_roots: None,
         };
-        serialize_exact(cx, node, write_inner_html, write_inner_html, 0)
+        serialize_exact(cx, internal_id, write_inner_html, write_inner_html, 0)
     }
 
     /// `getHTML()`: innerHTML that also writes the listed shadow roots as declarative templates.
@@ -1762,9 +1773,9 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return String::new(),
         };
-        let Some(node) = doc.get_node(internal_id) else {
+        if doc.links(internal_id).is_none() {
             return String::new();
-        };
+        }
         let shadow_roots: ShadowRootsMarkup = roots
             .iter()
             .zip(flags)
@@ -1783,7 +1794,7 @@ impl DomHandle {
             templates: &templates,
             shadow_roots: Some(&shadow_roots),
         };
-        serialize_exact(cx, node, write_inner_html, write_inner_html, 0)
+        serialize_exact(cx, internal_id, write_inner_html, write_inner_html, 0)
     }
 
     #[wasm_bindgen(js_name = "textContent")]
@@ -1795,10 +1806,10 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return String::new(),
         };
-        match doc.get_node(internal_id) {
-            Some(n) => n.text_content(),
-            None => String::new(),
+        if doc.links(internal_id).is_none() {
+            return String::new();
         }
+        doc.text_content(internal_id)
     }
 
     #[wasm_bindgen(js_name = "nodeInfo", unchecked_return_type = "KsNodeInfo | null")]
@@ -1844,7 +1855,7 @@ impl DomHandle {
         let Ok(doc) = self.doc.try_borrow() else {
             return NodeRead::Busy;
         };
-        let list = doc.get_node(internal_id).map(describe_attributes);
+        let list = describe_attributes(&doc, internal_id);
         drop(doc);
         match list {
             Some(list) => NodeRead::Read(list),
@@ -1859,11 +1870,10 @@ impl DomHandle {
     pub fn id_attribute(&self, node_id: u32) -> Option<String> {
         let internal_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
-        let value = match &doc.get_node(internal_id)?.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => {
-                unprefixed_id(data).map(str::to_owned)
-            }
-            _ => None,
+        let value = if doc.element(internal_id).is_some() {
+            unprefixed_id(&doc, internal_id).map(str::to_owned)
+        } else {
+            None
         };
         drop(doc);
         value
@@ -1884,23 +1894,24 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return out,
         };
+        let doc_ref: &Document = &doc;
         let mut handles = self.node_handles.borrow_mut();
         let mut seen_ids: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
-        let mut stack: Vec<(NodeId, bool, bool)> = doc
-            .root_node()
-            .children()
-            .into_iter()
-            .rev()
-            .map(|id| (id, false, false))
-            .collect();
+        let mut stack: Vec<(NodeId, bool, bool)> = Vec::new();
+        let mut child = doc_ref.last_child(doc_ref.root());
+        while let Some(id) = child {
+            child = doc_ref.prev_sibling(id);
+            stack.push((id, false, false));
+        }
         while let Some((id, in_svg, in_template)) = stack.pop() {
-            let Some(node) = doc.get_node(id) else {
+            if doc_ref.links(id).is_none() {
                 continue;
-            };
+            }
             let mut child_in_svg = in_svg;
             let mut child_in_template = in_template;
-            if let Some(data) = node.element_data() {
+            if let Some(data) = doc_ref.element(id) {
                 let state = scan_startup_element(
+                    doc_ref,
                     data,
                     id,
                     in_svg,
@@ -1912,15 +1923,17 @@ impl DomHandle {
                 child_in_svg = state.0;
                 child_in_template = state.1;
             }
-            // Most nodes are leaves, so skip building the child iterator for them.
-            let children = node.children();
-            if !children.is_empty() {
-                stack.extend(
-                    children
-                        .into_iter()
-                        .rev()
-                        .map(|child| (child, child_in_svg, child_in_template)),
-                );
+            // Most nodes are leaves, so skip walking children for them.
+            if doc_ref
+                .links(id)
+                .is_none_or(|links| links.first_child.is_none())
+            {
+                continue;
+            }
+            let mut child = doc_ref.last_child(id);
+            while let Some(child_id) = child {
+                child = doc_ref.prev_sibling(child_id);
+                stack.push((child_id, child_in_svg, child_in_template));
             }
         }
         drop(handles);
@@ -1941,7 +1954,7 @@ impl DomHandle {
             Ok(doc) => doc,
             Err(_) => return Ok(JsValue::NULL),
         };
-        let info = doc.get_node(internal_id).map(describe_node_identity);
+        let info = describe_node_identity(&doc, internal_id);
         drop(doc);
         let info = info.ok_or_else(|| JsError::new("node not found"))?;
         serde_wasm_bindgen::to_value(&info).map_err(|e| JsError::new(&e.to_string()))
@@ -1953,14 +1966,14 @@ impl DomHandle {
     pub fn element_name(&self, node_id: u32) -> Option<Vec<String>> {
         let internal_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
-        let name = match &doc.get_node(internal_id)?.data {
-            NodeData::Element(data) => vec![
-                data.namespace().to_string(),
-                data.prefix().map_or_else(String::new, |p| p.to_string()),
-                data.name.local.to_string(),
-            ],
-            _ => return None,
-        };
+        let el = doc.element(internal_id)?;
+        let name = vec![
+            doc.element_namespace(internal_id)
+                .unwrap_or_default()
+                .to_string(),
+            el.prefix().map_or_else(String::new, |p| p.to_string()),
+            el.local_name.to_string(),
+        ];
         drop(doc);
         Some(name)
     }
@@ -1974,14 +1987,13 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Vec::new(),
         };
-        match doc.get_node(internal_id) {
-            Some(n) => n
-                .children()
-                .iter()
-                .map(|id| self.external_node_id(id))
-                .collect(),
-            None => Vec::new(),
+        if doc.links(internal_id).is_none() {
+            return Vec::new();
         }
+        doc.children(internal_id)
+            .into_iter()
+            .map(|id| self.external_node_id(id))
+            .collect()
     }
 
     /// The number of children of `node_id`, or 0 for an unknown node.
@@ -1994,7 +2006,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return 0,
         };
-        let count = doc.get_node(internal_id).map_or(0, |n| n.children().len());
+        let count = doc.child_count(internal_id);
         drop(doc);
         u32::try_from(count).unwrap_or(u32::MAX)
     }
@@ -2010,9 +2022,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -1,
         };
-        let child = doc
-            .get_node(internal_id)
-            .and_then(|n| n.children().get(index as usize));
+        let child = doc.child_at(internal_id, index as usize);
         drop(doc);
         child.map_or(-1, |id| self.external_node_id_i32(id))
     }
@@ -2037,17 +2047,14 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -1,
         };
-        let found = doc.get_node(internal_id).and_then(|n| {
-            let kids = n.children();
-            if from_end {
-                kids.iter()
-                    .rev()
-                    .find(|&cid| doc.get_node(cid).is_some_and(is_dom_element))
-            } else {
-                kids.iter()
-                    .find(|&cid| doc.get_node(cid).is_some_and(is_dom_element))
-            }
-        });
+        let kids = doc.children(internal_id);
+        let found = if from_end {
+            kids.into_iter()
+                .rev()
+                .find(|&cid| is_dom_element(&doc, cid))
+        } else {
+            kids.into_iter().find(|&cid| is_dom_element(&doc, cid))
+        };
         drop(doc);
         found.map_or(-1, |id| self.external_node_id_i32(id))
     }
@@ -2062,12 +2069,11 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return 0,
         };
-        let count = doc.get_node(internal_id).map_or(0, |n| {
-            n.children()
-                .iter()
-                .filter(|&cid| doc.get_node(cid).is_some_and(is_dom_element))
-                .count()
-        });
+        let count = doc
+            .children(internal_id)
+            .into_iter()
+            .filter(|&cid| is_dom_element(&doc, cid))
+            .count();
         drop(doc);
         u32::try_from(count).unwrap_or(u32::MAX)
     }
@@ -2082,15 +2088,12 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Vec::new(),
         };
-        let ids = match doc.get_node(internal_id) {
-            Some(n) => n
-                .children()
-                .iter()
-                .filter(|&cid| doc.get_node(cid).is_some_and(is_dom_element))
-                .map(|cid| self.external_node_id(cid))
-                .collect(),
-            None => Vec::new(),
-        };
+        let ids: Vec<u32> = doc
+            .children(internal_id)
+            .into_iter()
+            .filter(|&cid| is_dom_element(&doc, cid))
+            .map(|cid| self.external_node_id(cid))
+            .collect();
         drop(doc);
         ids
     }
@@ -2107,19 +2110,18 @@ impl DomHandle {
             Err(_) => return -1,
         };
         let found = doc
-            .get_node(internal_id)
-            .and_then(|n| n.parent_id())
-            .and_then(|pid| doc.get_node(pid))
-            .and_then(|parent| {
-                let kids = parent.children();
+            .links(internal_id)
+            .and_then(|links| links.parent)
+            .and_then(|pid| {
+                let kids = doc.children(pid);
                 if forward {
-                    let mut iter = kids.iter();
+                    let mut iter = kids.into_iter();
                     iter.position(|id| id == internal_id)?;
-                    iter.find(|&cid| doc.get_node(cid).is_some_and(is_dom_element))
+                    iter.find(|&cid| is_dom_element(&doc, cid))
                 } else {
-                    let mut iter = kids.iter().rev();
+                    let mut iter = kids.into_iter().rev();
                     iter.position(|id| id == internal_id)?;
-                    iter.find(|&cid| doc.get_node(cid).is_some_and(is_dom_element))
+                    iter.find(|&cid| is_dom_element(&doc, cid))
                 }
             });
         drop(doc);
@@ -2135,7 +2137,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -1,
         };
-        match doc.get_node(internal_id).and_then(|n| n.parent_id()) {
+        match doc.links(internal_id).and_then(|links| links.parent) {
             Some(p) => self.external_node_id_i32(p),
             None => -1,
         }
@@ -2153,14 +2155,14 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(ancestor).is_none() {
+        if doc.links(ancestor).is_none() {
             return false;
         }
         for _ in 0..4096 {
             if cur == ancestor {
                 return true;
             }
-            match doc.get_node(cur).and_then(|n| n.parent_id()) {
+            match doc.links(cur).and_then(|links| links.parent) {
                 Some(p) if p != cur => cur = p,
                 _ => return false,
             }
@@ -2207,11 +2209,11 @@ impl DomHandle {
         let mut out = Vec::new();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
-            let Some(node) = doc.get_node(id) else {
+            if doc.links(id).is_none() {
                 continue;
-            };
-            if let Some(data) = node.element_data().filter(|d| *d.namespace() == ns!(html)) {
-                let local = &*data.name.local;
+            }
+            if let Some(data) = doc.element(id).filter(|d| d.ns.is_html()) {
+                let local = &*data.local_name;
                 let matches = if local_name.is_empty() {
                     local.contains('-')
                 } else {
@@ -2220,12 +2222,16 @@ impl DomHandle {
                 if matches && (include_root || id != root) {
                     out.push(handles.external_for(id));
                 }
-                if data.name.local == local_name!("template") {
+                if local == "template" {
                     continue;
                 }
             }
-            stack.extend(node.children().into_iter().rev());
-            stack.extend(node.attached_shadow_root_id());
+            let mut child = doc.last_child(id);
+            while let Some(cid) = child {
+                child = doc.prev_sibling(cid);
+                stack.push(cid);
+            }
+            stack.extend(doc.attached_shadow_root_id(id));
         }
         drop(handles);
         drop(doc);
@@ -2246,16 +2252,16 @@ impl DomHandle {
         let mut ancestor = root;
         let mut connected = false;
         for _ in 0..MAX_DEPTH {
-            if ancestor == doc.root_node().id() {
+            if ancestor == doc.root() {
                 connected = true;
                 break;
             }
-            let Some(node) = doc.get_node(ancestor) else {
+            let Some(links) = doc.links(ancestor) else {
                 break;
             };
-            match node
-                .parent_id()
-                .or_else(|| node.shadow_root_data().map(|data| data.host))
+            match links
+                .parent
+                .or_else(|| doc.shadow_root_data(ancestor).map(|data| data.host))
             {
                 Some(parent) if parent != ancestor => ancestor = parent,
                 _ => break,
@@ -2268,14 +2274,11 @@ impl DomHandle {
         let mut out = Vec::new();
         let mut stack = vec![(root, 0)];
         while let Some((id, depth)) = stack.pop() {
-            let Some(node) = doc.get_node(id) else {
+            if doc.links(id).is_none() {
                 continue;
-            };
-            if let Some(data) = node
-                .element_data()
-                .filter(|data| *data.namespace() == ns!(html))
-            {
-                let local = &*data.name.local;
+            }
+            if let Some(data) = doc.element(id).filter(|data| data.ns.is_html()) {
+                let local = &*data.local_name;
                 let kind = match local {
                     "iframe" => 0,
                     "script" => 1,
@@ -2291,14 +2294,13 @@ impl DomHandle {
                 }
             }
             if depth < MAX_DEPTH {
+                let mut child = doc.last_child(id);
+                while let Some(cid) = child {
+                    child = doc.prev_sibling(cid);
+                    stack.push((cid, depth + 1));
+                }
                 stack.extend(
-                    node.children()
-                        .into_iter()
-                        .rev()
-                        .map(|child| (child, depth + 1)),
-                );
-                stack.extend(
-                    node.attached_shadow_root_id()
+                    doc.attached_shadow_root_id(id)
                         .map(|child| (child, depth + 1)),
                 );
             }
@@ -2338,7 +2340,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Ok(Vec::new()),
         };
-        Ok(doc.root_node().outer_html().into_bytes())
+        Ok(doc.outer_html(doc.root()).into_bytes())
     }
 
     #[wasm_bindgen(js_name = "fromSerialized")]
@@ -2350,7 +2352,8 @@ impl DomHandle {
 }
 
 fn scan_startup_element<'a>(
-    data: &'a ElementData,
+    doc: &'a Document,
+    data: &ElementData,
     id: NodeId,
     in_svg: bool,
     in_template: bool,
@@ -2358,12 +2361,12 @@ fn scan_startup_element<'a>(
     seen_ids: &mut rustc_hash::FxHashSet<&'a str>,
     out: &mut StartupScanResult,
 ) -> (bool, bool) {
-    if !in_template && !data.attrs.is_empty() {
-        record_named_id(data, seen_ids, out);
+    if !in_template && data.attr_len > 0 {
+        record_named_id(doc, id, seen_ids, out);
     }
-    let local = &data.name.local;
-    if *local == local_name!("template") {
-        if has_unprefixed_attr(data, &local_name!("shadowrootmode")) {
+    let local = &*data.local_name;
+    if local == "template" {
+        if has_unprefixed_attr(doc, id, data, &local_name!("shadowrootmode")) {
             out.shadow_templates.push(handles.external_for(id));
         }
         // Template contents stay inert for document buckets, but declarative
@@ -2374,17 +2377,17 @@ fn scan_startup_element<'a>(
         return (in_svg, true);
     }
     let mut child_in_svg = in_svg;
-    if *local == local_name!("svg") {
+    if local == "svg" {
         child_in_svg = true;
-    } else if in_svg && *local == local_name!("use") {
+    } else if in_svg && local == "use" {
         out.svg_uses.push(handles.external_for(id));
-    } else if *local == local_name!("link") {
-        if has_preload_rel(data) {
+    } else if local == "link" {
+        if has_preload_rel(doc, id, data) {
             out.preload_links.push(handles.external_for(id));
         }
-    } else if *local == local_name!("iframe") {
+    } else if local == "iframe" {
         out.iframes.push(handles.external_for(id));
-    } else if *local == local_name!("script") {
+    } else if local == "script" {
         out.scripts.push(handles.external_for(id));
     }
     (child_in_svg, false)
@@ -2401,24 +2404,44 @@ pub(crate) struct StartupScanResult {
     pub(crate) scripts: Vec<u32>,
 }
 
-fn unprefixed_id(data: &ElementData) -> Option<&str> {
-    data.attrs
-        .iter()
-        .find(|a| a.prefix().is_none() && a.name.local == local_name!("id") && !a.value.is_empty())
-        .map(|a| a.value.as_str())
+fn unprefixed_id<'a>(doc: &'a Document, node: NodeId) -> Option<&'a str> {
+    let el = doc.element(node)?;
+    let attrs = doc.attr_pool().attrs(el);
+    for (index, attr) in attrs.iter().enumerate() {
+        if doc.attr_prefix(node, index).is_none()
+            && attr.ns == NamespaceId::None
+            && attr.local == local_name!("id")
+        {
+            let value = doc.strings().get(attr.value);
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
 }
 
-fn has_unprefixed_attr(data: &ElementData, local: &LocalName) -> bool {
-    data.attrs
+fn has_unprefixed_attr(
+    doc: &Document,
+    node: NodeId,
+    data: &ElementData,
+    local: &LocalName,
+) -> bool {
+    let attrs = doc.attr_pool().attrs(data);
+    attrs
         .iter()
-        .any(|a| a.prefix().is_none() && a.name.local == *local)
+        .enumerate()
+        .any(|(index, attr)| doc.attr_prefix(node, index).is_none() && attr.local == *local)
 }
 
-fn has_preload_rel(data: &ElementData) -> bool {
-    data.attrs.iter().any(|a| {
-        a.prefix().is_none()
-            && a.name.local == local_name!("rel")
-            && a.value
+fn has_preload_rel(doc: &Document, node: NodeId, data: &ElementData) -> bool {
+    let attrs = doc.attr_pool().attrs(data);
+    attrs.iter().enumerate().any(|(index, attr)| {
+        doc.attr_prefix(node, index).is_none()
+            && attr.local == local_name!("rel")
+            && doc
+                .strings()
+                .get(attr.value)
                 .split_ascii_whitespace()
                 .any(|t| t.eq_ignore_ascii_case("preload"))
     })
@@ -2426,11 +2449,12 @@ fn has_preload_rel(data: &ElementData) -> bool {
 
 // Every non-empty id is a named property, not only valid JS identifiers.
 fn record_named_id<'a>(
-    data: &'a ElementData,
+    doc: &'a Document,
+    node: NodeId,
     seen: &mut rustc_hash::FxHashSet<&'a str>,
     out: &mut StartupScanResult,
 ) {
-    let Some(id_val) = unprefixed_id(data) else {
+    let Some(id_val) = unprefixed_id(doc, node) else {
         return;
     };
     if !seen.insert(id_val) {

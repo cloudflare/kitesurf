@@ -9,9 +9,9 @@ use std::collections::{HashMap, HashSet};
 
 use ::style::animation::{AnimationState, KeyframesIterationState};
 use ::style::properties::OwnedPropertyDeclarationId;
-use blitz_dom::BaseDocument;
-use blitz_traits::NodeId;
 use stylo_atoms::Atom;
+use wave_dom::flat_tree;
+use wave_dom::{Document, NodeId};
 
 pub(crate) type TransitionKey = (usize, OwnedPropertyDeclarationId);
 
@@ -107,7 +107,7 @@ pub(crate) struct AnimationEvent {
 }
 
 fn live_animations(
-    doc: &BaseDocument,
+    doc: &Document,
     now: f64,
     prev: &AnimationStates,
     need_ranks: bool,
@@ -209,16 +209,16 @@ fn live_animations(
     (live, ranks)
 }
 
-fn tree_ranks(doc: &BaseDocument, needed: &HashSet<usize>) -> HashMap<usize, usize> {
+fn tree_ranks(doc: &Document, needed: &HashSet<usize>) -> HashMap<usize, usize> {
     let mut ranks = HashMap::new();
     if needed.is_empty() {
         return ranks;
     }
     let mut counter = 0usize;
     let mut found = 0usize;
-    let mut stack: Vec<NodeId> = vec![doc.root_node().id()];
+    let mut stack: Vec<NodeId> = vec![doc.root()];
     while let Some(id) = stack.pop() {
-        let opaque = id.as_u64() as usize;
+        let opaque = id.raw() as usize;
         if needed.contains(&opaque) {
             ranks.insert(opaque, counter);
             found += 1;
@@ -227,15 +227,14 @@ fn tree_ranks(doc: &BaseDocument, needed: &HashSet<usize>) -> HashMap<usize, usi
             }
         }
         counter += 1;
-        let node = &doc.tree()[id];
-        for child in node.flat_children().iter().rev() {
+        for child in flat_tree::flat_children(doc, id).into_iter().rev() {
             stack.push(child);
         }
     }
     ranks
 }
 
-pub(crate) fn refresh_tracked_ranks(doc: &BaseDocument, states: &mut AnimationStates) {
+pub(crate) fn refresh_tracked_ranks(doc: &Document, states: &mut AnimationStates) {
     if states.is_empty() {
         return;
     }
@@ -332,7 +331,7 @@ fn retire_animation(
 }
 
 pub(crate) fn collect_animation_events(
-    doc: &BaseDocument,
+    doc: &Document,
     now: f64,
     prev: &mut AnimationStates,
     need_ranks: bool,
@@ -431,7 +430,7 @@ fn emit_span(
 }
 
 fn live_transitions(
-    doc: &BaseDocument,
+    doc: &Document,
     mut external_node_id: impl FnMut(usize) -> Option<u32>,
 ) -> HashMap<TransitionKey, (u32, f64, f64)> {
     let sets = doc.animations().sets.read();
@@ -465,7 +464,7 @@ fn live_transitions(
 }
 
 pub(crate) fn collect_events(
-    doc: &BaseDocument,
+    doc: &Document,
     now: f64,
     prev: &mut TransitionStates,
     out: &mut Vec<TransitionEvent>,

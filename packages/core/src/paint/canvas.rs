@@ -5,13 +5,50 @@
 //! The `<canvas>` 2D API on `DomHandle`.
 
 use std::panic;
-use std::sync::Arc;
 
-use blitz_dom::local_name;
+use html5ever::local_name;
+use peniko::Blob;
 use wasm_bindgen::prelude::*;
+use wave_dom::Damage;
 
 use crate::DomHandle;
 use crate::paint::canvas2d::ResolvedImage;
+use crate::paint::scene_record::{image_hash_u64, mix64};
+use crate::wave_doc::CoreImageData;
+
+pub(crate) fn raster_hash(width: u32, height: u32, rgba: &[u8]) -> u64 {
+    mix64(image_hash_u64(rgba) ^ ((u64::from(width)) << 32), height)
+}
+
+fn is_canvas(doc: &crate::wave_doc::WaveDoc, node: crate::NodeId) -> bool {
+    doc.element(node)
+        .is_some_and(|el| el.local_name == local_name!("canvas"))
+}
+
+fn store_canvas_pixels(
+    doc: &mut crate::wave_doc::WaveDoc,
+    node: crate::NodeId,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+) -> i32 {
+    if !is_canvas(doc, node) {
+        return -1;
+    }
+    let size_changed = doc
+        .canvas_images
+        .get(&node)
+        .is_none_or(|image| image.width != width || image.height != height);
+    let hash = raster_hash(width, height, &rgba);
+    doc.set_canvas_image(node, hash, width, height, rgba);
+    if size_changed {
+        doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        1
+    } else {
+        doc.mark_damage(Damage::PAINT);
+        0
+    }
+}
 
 #[wasm_bindgen]
 impl DomHandle {
@@ -32,7 +69,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -2,
         };
-        let rc = doc.kitesurf_set_canvas_image(internal_id, width, height, Arc::new(rgba.to_vec()));
+        let rc = store_canvas_pixels(&mut doc, internal_id, width, height, rgba.to_vec());
         drop(doc);
         if rc == 1 {
             self.layout_dirty.set(true);
@@ -45,9 +82,11 @@ impl DomHandle {
         let internal_id = self.resolve_node_id(node_id);
         if let Ok(mut d) = self.doc.try_borrow_mut() {
             if let Some(internal_id) = internal_id {
-                d.kitesurf_clear_canvas_image(internal_id);
-                drop(d);
-                self.layout_dirty.set(true);
+                if is_canvas(&d, internal_id) && d.canvas_images.remove(&internal_id).is_some() {
+                    d.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+                    drop(d);
+                    self.layout_dirty.set(true);
+                }
             }
         }
         if let Ok(mut reg) = self.canvas2d.try_borrow_mut() {
@@ -67,19 +106,12 @@ impl DomHandle {
             Ok(doc) => doc,
             Err(_) => return Ok(JsValue::NULL),
         };
-        let Some(element) = doc
-            .get_node(internal_id)
-            .and_then(|node| node.element_data())
-        else {
+        let Some(element) = doc.element(internal_id) else {
             return Ok(JsValue::NULL);
         };
-        let kind = if element
-            .name
-            .local
-            .eq_ignore_ascii_case(&local_name!("canvas"))
-        {
+        let kind = if element.local_name == local_name!("canvas") {
             "canvas"
-        } else if element.name.local.eq_ignore_ascii_case(&local_name!("img")) {
+        } else if element.local_name == local_name!("img") {
             "img"
         } else {
             return Ok(JsValue::NULL);
@@ -89,17 +121,7 @@ impl DomHandle {
             kind: &'static str,
             src: &'a str,
         }
-        let src = element
-            .attrs
-            .iter()
-            .find(|attribute| {
-                attribute
-                    .name
-                    .local
-                    .eq_ignore_ascii_case(&local_name!("src"))
-            })
-            .map(|attribute| attribute.value.as_str())
-            .unwrap_or("");
+        let src = doc.attr(internal_id, &local_name!("src")).unwrap_or("");
         let result = serde_wasm_bindgen::to_value(&SourceInfo { kind, src })
             .map_err(|error| JsError::new(&error.to_string()));
         drop(doc);
@@ -116,40 +138,26 @@ impl DomHandle {
         let node_handles = &self.node_handles;
         // The ops come from the page realm, so a drawImage can name any node. Only an <img> is
         // an image source: an <iframe> also holds a raster, its cross-origin child's frame.
-        let is_img = |el: &&blitz_dom::node::ElementData| {
-            el.name.local.eq_ignore_ascii_case(&local_name!("img"))
-        };
         let mut resolve = |id: u32| -> Option<ResolvedImage> {
             let internal_id = node_handles.borrow().resolve(id)?;
-            {
-                let needs_decode = {
-                    let doc = doc_cell.try_borrow().ok()?;
-                    doc.get_node(internal_id)
-                        .and_then(|n| n.element_data())
-                        .filter(is_img)
-                        .and_then(|el| el.raster_image_data())
-                        .is_some_and(|img| img.encoded)
-                };
-                if needs_decode {
-                    let mut doc = doc_cell.try_borrow_mut().ok()?;
-                    doc.kitesurf_materialize_node_image(
-                        internal_id,
-                        crate::paint::canvas2d::MAX_CANVAS_DIM,
-                    );
-                }
-            }
             let doc = doc_cell.try_borrow().ok()?;
-            let node = doc.get_node(internal_id)?;
-            let el = node.element_data().filter(is_img)?;
-            let img = el.raster_image_data()?;
-            if img.encoded {
+            let element = doc.element(internal_id)?;
+            if element.local_name != local_name!("img") {
                 return None;
             }
-            Some(ResolvedImage {
-                width: img.width,
-                height: img.height,
-                rgba: img.data.clone(),
-            })
+            match doc.images.get(&internal_id)? {
+                CoreImageData::Raster {
+                    width,
+                    height,
+                    rgba,
+                    ..
+                } if !rgba.is_empty() => Some(ResolvedImage {
+                    width: *width,
+                    height: *height,
+                    rgba: Blob::new(rgba.clone()),
+                }),
+                _ => None,
+            }
         };
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             reg.apply_ops(node_id, ops_json, &mut resolve)
@@ -186,7 +194,8 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -2,
         };
-        let rc = doc.kitesurf_set_canvas_image(internal_id, w, h, rgba);
+        let rgba = std::sync::Arc::try_unwrap(rgba).unwrap_or_else(|arc| (*arc).clone());
+        let rc = store_canvas_pixels(&mut doc, internal_id, w, h, rgba);
         drop(doc);
         if rc == 1 {
             self.layout_dirty.set(true);

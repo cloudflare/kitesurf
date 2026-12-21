@@ -4,6 +4,7 @@
 
 //! Form-control state, focus, and the DOM selection.
 
+use html5ever::local_name;
 use wasm_bindgen::prelude::*;
 
 use crate::DomHandle;
@@ -22,59 +23,12 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(nid).is_none() {
-            return false;
-        }
-
-        doc.snapshot_node_state_only(nid);
-
-        {
-            use blitz_dom::local_name;
-            use blitz_dom::node::SpecialElementData;
-            let Some(node) = doc.get_node_mut(nid) else {
-                return false;
-            };
-            let Some(elem) = node.element_data_mut() else {
-                return false;
-            };
-            if elem.name.local != local_name!("input") {
-                return false;
-            }
-            match elem.special_data_mut() {
-                Some(SpecialElementData::CheckboxInput(slot)) => {
-                    *slot = checked;
-                }
-                // `special_data_mut` yields `None` for `SpecialElementData::None`.
-                None => {
-                    elem.set_special_data(SpecialElementData::CheckboxInput(checked));
-                }
-                Some(_) => return false,
-            }
-        }
-
-        {
-            use ::style::invalidation::element::restyle_hints::RestyleHint;
-            let parent_id = doc.get_node(nid).and_then(|n| n.parent_id());
-            if let Some(node) = doc.get_node_mut(nid) {
-                if let Some(mut data) = node.stylo_element_data_mut().get_mut() {
-                    data.hint |= RestyleHint::restyle_subtree();
-                }
-            }
-            if let Some(pid) = parent_id {
-                if let Some(parent) = doc.get_node_mut(pid) {
-                    if let Some(mut data) = parent.stylo_element_data_mut().get_mut() {
-                        data.hint |= RestyleHint::restyle_subtree();
-                    }
-                }
-            }
-            if let Some(node) = doc.get_node(nid) {
-                node.mark_ancestors_dirty();
-            }
-        }
-
+        let changed = doc.set_checkbox_checked(nid, checked);
         drop(doc);
-        self.layout_dirty.set(true);
-        true
+        if changed {
+            self.layout_dirty.set(true);
+        }
+        changed
     }
 
     #[wasm_bindgen(js_name = "setInputText")]
@@ -86,33 +40,27 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        {
-            use blitz_dom::node::SpecialElementData;
-            let is_range = doc
-                .get_node(nid)
-                .and_then(|n| n.element_data())
-                .map(|e| matches!(e.special_data(), SpecialElementData::RangeInput(_)))
-                .unwrap_or(false);
-            if is_range {
-                let Ok(v) = value.parse::<f64>() else {
-                    return false;
-                };
-                if !v.is_finite() {
-                    return false;
-                }
-                doc.snapshot_node_state_only(nid);
-                if let Some(elem) = doc.get_node_mut(nid).and_then(|n| n.element_data_mut()) {
-                    elem.set_special_data(SpecialElementData::RangeInput(Box::new(v)));
-                }
-                if let Some(node) = doc.get_node(nid) {
-                    node.mark_ancestors_dirty();
-                }
-                drop(doc);
-                self.layout_dirty.set(true);
-                return true;
+        let is_range = doc.element(nid).is_some_and(|el| {
+            el.local_name == local_name!("input")
+                && doc
+                    .attr(nid, &local_name!("type"))
+                    .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("range"))
+        });
+        if is_range {
+            let Ok(parsed) = value.parse::<f64>() else {
+                return false;
+            };
+            if !parsed.is_finite() {
+                return false;
             }
+            let changed = doc.set_range_input_value(nid, parsed);
+            drop(doc);
+            if changed {
+                self.layout_dirty.set(true);
+            }
+            return changed;
         }
-        let changed = doc.mutate().set_text_input_value(nid, value);
+        let changed = doc.set_text_input_value(nid, value);
         drop(doc);
         if changed {
             self.layout_dirty.set(true);
@@ -129,9 +77,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        let changed = doc
-            .mutate()
-            .set_text_input_selection(nid, start as usize, end as usize);
+        let changed = doc.set_text_input_selection(nid, start as usize, end as usize);
         drop(doc);
         if changed {
             self.layout_dirty.set(true);
@@ -148,7 +94,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(node_id).is_none() {
+        if doc.links(node_id).is_none() {
             return false;
         }
         let changed = doc.set_focus_to(node_id);

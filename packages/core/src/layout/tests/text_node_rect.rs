@@ -15,8 +15,8 @@ fn laid_out(html: &str) -> DomHandle {
     dom
 }
 
-// Chrome and parley both give text the font's content area (ascent +
-// descent), centred on the line box, so it can overhang the line-height.
+// The text rect covers the line box, centred on it, and can overhang the
+// line-height when the font's content area is taller.
 fn assert_on_line(y: f32, h: f32, line_top: f32, line_height: f32) {
     assert!(h > 0.0, "text height {h}");
     let centre = y + h / 2.0;
@@ -67,8 +67,8 @@ fn text_node_beside_an_element_covers_only_itself() {
 
 #[test]
 fn loose_text_in_an_anonymous_block_is_measured() {
-    // The text shares a parent with a block, so blitz wraps it in an
-    // anonymous block that only the layout chain can see.
+    // The text shares a parent with a block, so layout wraps it in an
+    // anonymous block that the DOM does not show.
     let dom = laid_out(
         r#"<!DOCTYPE html><body style="margin:0"><div id="d" style="font:16px/20px sans-serif">loose<div style="height:30px"></div></div>"#,
     );
@@ -93,8 +93,8 @@ fn comment_and_collapsed_text_have_no_box_and_do_not_panic() {
 }
 
 #[test]
-fn text_under_display_none_keeps_the_boxless_sentinel() {
+fn text_under_display_none_has_no_box() {
     let dom = laid_out(r#"<!DOCTYPE html><body><div id="n" style="display:none">hidden</div>"#);
     let (_, _, w, h) = dom.test_bounding_rect(first_child(&dom, "#n"));
-    assert_eq!((w, h), (-1.0, -1.0));
+    assert_eq!((w, h), (0.0, 0.0));
 }

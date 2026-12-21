@@ -360,7 +360,7 @@ fn page_scroll_after_zero_damage_or_repaint_mutation_still_pins_sticky() {
 }
 
 #[test]
-fn zero_damage_restyles_do_not_grow_size_container_nodes() {
+fn zero_damage_restyles_do_not_grow_layout_arenas() {
     let (dom, _t) = laid_out(
         r#"<!DOCTYPE html><style>
 @keyframes same { from { transform: none } to { transform: none } }
@@ -368,33 +368,32 @@ fn zero_damage_restyles_do_not_grow_size_container_nodes() {
 </style><body style="margin:0"><div id="c"><div id="t">x</div></div></body>"#,
     );
     let c = element(&dom, "#c");
-    let before = {
-        let doc = dom.doc.borrow();
-        let count = doc.as_ref().size_container_node_count();
-        drop(doc);
-        count
+    let layout_sizes = |dom: &DomHandle| {
+        let doc = dom.doc_for_test().borrow();
+        let boxes = doc.layout.boxes();
+        (
+            boxes.len(),
+            boxes.style_count(),
+            doc.layout.fragments().len(),
+        )
     };
-    assert_eq!(before, 1);
+    let before = layout_sizes(&dom);
+    assert!(before.0 > 0 && before.2 > 0, "fixture must lay out");
 
     for i in 0..4 {
         assert!(dom.set_attribute(c, "data-noop", &i.to_string()));
         dom.last_resolve_now.set(0.0);
         dom.resolve_layout();
     }
-    let after = {
-        let doc = dom.doc.borrow();
-        let count = doc.as_ref().size_container_node_count();
-        drop(doc);
-        count
-    };
+    let after = layout_sizes(&dom);
     assert_eq!(
         after, before,
-        "zero-damage animation and attribute restyles must not grow size_container_nodes"
+        "zero-damage animation and attribute restyles must not grow layout arenas"
     );
 }
 
 #[test]
-fn animation_on_element_with_pseudo_and_pending_font_does_not_rescan_fonts() {
+fn animation_on_element_with_pseudo_and_pending_font_does_not_fetch_unused_font() {
     let (dom, _t) = laid_out(
         r#"<!DOCTYPE html><style>
 @font-face { font-family: "UnusedIcon"; src: url("https://example.com/unused.woff2"); }
@@ -403,25 +402,26 @@ fn animation_on_element_with_pseudo_and_pending_font_does_not_rescan_fonts() {
 #t::before { content: "x"; }
 </style><body><div id="t">hello</div></body>"#,
     );
-    let before = {
-        let doc = dom.doc.borrow();
-        let count = doc.as_ref().font_scan_count();
-        drop(doc);
-        count
+    let font_state = |dom: &DomHandle| {
+        let doc = dom.doc_for_test().borrow();
+        (
+            doc.pending_font_faces.len(),
+            doc.seen_font_faces.len(),
+            doc.net_provider
+                .as_ref()
+                .map_or(0, |provider| provider.pending_request_count()),
+        )
     };
+    let before = font_state(&dom);
+    assert_eq!(before.0, 1, "fixture must queue one unused face");
     for _ in 0..3 {
         dom.last_resolve_now.set(0.0);
         dom.resolve_layout();
     }
-    let after = {
-        let doc = dom.doc.borrow();
-        let count = doc.as_ref().font_scan_count();
-        drop(doc);
-        count
-    };
+    let after = font_state(&dom);
     assert_eq!(
         after, before,
-        "opacity animation on an element with ::before must not trigger font rescans"
+        "opacity animation on an element with ::before must not start unused font work"
     );
 }
 
@@ -553,24 +553,21 @@ li { height: 20px; padding-left: 0.4px; }
     let u = element(&dom, "#u");
     let t = element(&dom, "#t");
     let subpixel = || {
-        let doc = dom.doc.borrow();
-        let node = doc
-            .as_ref()
-            .get_node(dom.resolve_node_id(t).unwrap())
-            .unwrap();
-        let off = node
-            .element_data()
-            .unwrap()
-            .list_item_data()
-            .unwrap()
-            .content_box_subpixel_offset;
-        drop(doc);
-        off
+        let doc = dom.doc_for_test().borrow();
+        let node = dom.resolve_node_id(t).expect("t maps to a node");
+        let tree = doc.layout.fragments();
+        let frag_id = tree
+            .fragments_for_node(node)
+            .first()
+            .copied()
+            .expect("list item has a fragment");
+        let fragment = tree.get(frag_id).expect("fragment exists");
+        fragment.content_rect(tree).x
     };
     let before = subpixel();
     assert!(
-        before.x.abs() > 0.1,
-        "test setup must produce a non-zero subpixel offset, got {before:?}"
+        before.fract().abs() > 0.1,
+        "test setup must produce a non-zero subpixel offset, got {before}"
     );
 
     let extra = dom.create_element("li");
@@ -579,6 +576,6 @@ li { height: 20px; padding-left: 0.4px; }
     assert_eq!(
         subpixel(),
         before,
-        "rebuilt list item must keep its rounded content_box_subpixel_offset"
+        "rebuilt list item must keep its content-box subpixel offset"
     );
 }

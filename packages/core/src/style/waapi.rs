@@ -6,8 +6,6 @@
 
 use std::collections::BTreeMap;
 
-use blitz_dom::BaseDocument;
-use blitz_traits::NodeId;
 use cssparser::{Parser, SourceLocation};
 use servo_arc::Arc;
 use style::animation::{AnimationSetKey, ScriptAnimation};
@@ -25,6 +23,7 @@ use style::values::computed::TimingFunction as ComputedTimingFunction;
 use style::values::generics::easing::BeforeFlag;
 use style::values::specified::TimingFunction;
 use style_traits::ParsingMode;
+use wave_dom::{Document, NodeId};
 
 /// Blink's kBezierEpsilon. Solving tighter or looser than Blink shifts the digits pages
 /// read back, and pages expect Blink's exact output.
@@ -227,10 +226,10 @@ pub(crate) struct KeyframeIn {
 
 /// Keyframes arrive with computed offsets, in order. Each value parses on its own, as a
 /// property in a keyframe block would, so a bad value drops alone and can't inject others.
-fn parse_keyframes(doc: &BaseDocument, json: &str) -> Result<Arc<KeyframesAnimation>, String> {
+fn parse_keyframes(doc: &Document, json: &str) -> Result<Arc<KeyframesAnimation>, String> {
     let frames: Vec<KeyframeIn> = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let url = UrlExtraData::from(doc.url().clone());
-    let lock = doc.guard();
+    let url = UrlExtraData::from(doc.base_url().clone());
+    let lock = doc.shared_lock();
     let mut keyframes = Vec::with_capacity(frames.len());
     for frame in &frames {
         let mut block = PropertyDeclarationBlock::new();
@@ -312,13 +311,13 @@ pub(crate) struct Waapi {
 }
 
 fn set_key(node: NodeId) -> AnimationSetKey {
-    AnimationSetKey::new_for_non_pseudo(OpaqueNode(node.as_u64() as usize))
+    AnimationSetKey::new_for_non_pseudo(OpaqueNode(node.raw() as usize))
 }
 
 impl Waapi {
     pub(crate) fn set_effect(
         &mut self,
-        doc: &BaseDocument,
+        doc: &Document,
         id: u32,
         target: Option<NodeId>,
         keyframes_json: &str,
@@ -373,7 +372,7 @@ impl Waapi {
 
     /// Push every effect's progress at `now_ms` into stylo and restyle the targets whose
     /// output changed. Returns whether any effect will change as the clock advances.
-    pub(crate) fn sample(&mut self, doc: &mut BaseDocument, now_ms: f64) -> bool {
+    pub(crate) fn sample(&mut self, doc: &mut Document, now_ms: f64) -> bool {
         let mut restyle = Vec::new();
         let mut running = false;
         {
@@ -390,10 +389,7 @@ impl Waapi {
                 else {
                     continue;
                 };
-                if !doc
-                    .get_node(target)
-                    .is_some_and(|n| n.flags.is_in_document())
-                {
+                if !doc.is_in_document(target) {
                     continue;
                 }
                 let local = effect.playback.local_time(now_ms);
@@ -442,11 +438,11 @@ impl Waapi {
             }
         }
         for node in restyle {
-            if let Some(node) = doc.get_node_mut(node) {
-                // Stylo skips the animation sets of an element without this mark.
-                node.set_may_have_animations();
-                node.set_restyle_hint(RestyleHint::RESTYLE_SELF);
+            // Stylo skips the animation sets of an element without this mark.
+            if let Some(el) = doc.element_mut(node) {
+                el.set_may_have_animations();
             }
+            doc.set_restyle_hint(node, RestyleHint::RESTYLE_SELF);
         }
         running
     }
@@ -543,46 +539,28 @@ mod tests {
     }
 
     #[test]
-    fn script_animation_does_not_reach_a_reused_wasm32_slot() {
-        let (dom, old) = animated_dom(
-            "<div id=host><div id=old></div><div id=dummy></div></div>",
-            "#old",
-        );
+    fn script_animation_does_not_reach_a_reused_slot() {
+        let (dom, old) = animated_dom("<div id=host><div id=old></div></div>", "#old");
         let host = query_selector_id(&dom, "#host");
-        let dummy = query_selector_id(&dom, "#dummy");
         assert_eq!(opacity(&dom, old), "0.25");
 
         let old_internal = dom.resolve_node_id(old).expect("mapped old child");
-        // wasm32's OpaqueNode is the slot index alone; forge that key form on the 64-bit host.
-        let truncated_key =
-            AnimationSetKey::new_for_non_pseudo(OpaqueNode(old_internal.as_u64() as u32 as usize));
-        let doc = dom.doc.borrow();
-        let mut sets = doc.animations().sets.write();
-        let old_set = sets
-            .remove(&set_key(old_internal))
-            .expect("old child has an animation set");
-        assert_eq!(old_set.script_animations.len(), 1);
-        sets.insert(truncated_key.clone(), old_set);
-        drop(sets);
-        drop(doc);
+        {
+            let doc = dom.doc.borrow();
+            let sets = doc.animations().sets.read();
+            let old_set = sets
+                .get(&set_key(old_internal))
+                .expect("old child has an animation set");
+            assert_eq!(old_set.script_animations.len(), 1);
+        }
 
         assert!(dom.drop_node(old), "old child dropped explicitly");
-        let doc = dom.doc.borrow();
-        assert!(
-            !doc.animations().sets.read().contains_key(&truncated_key),
-            "the truncated animation set must be gone before the slot is reused"
-        );
-        drop(doc);
-        assert!(dom.drop_node(dummy), "reuse spacer dropped explicitly");
-        let ops =
-            format!(r#"[{{"kind":"setInnerHtml","node":{host},"html":"<div id=new></div>"}}]"#);
-        assert_eq!(dom.apply_ops(&ops).expect("innerHTML applied"), 1);
-        dom.resolve_layout();
-
-        let new = query_selector_id(&dom, "#new");
-        let new_internal = dom.resolve_node_id(new).expect("mapped new child");
+        let fresh = dom.create_element("div");
+        let new_internal = dom.resolve_node_id(fresh).expect("mapped fresh element");
         assert_ne!(old_internal, new_internal);
-        assert_eq!(old_internal.as_u64() as u32, new_internal.as_u64() as u32);
-        assert_eq!(opacity(&dom, new), "1");
+        assert_eq!(old_internal.index(), new_internal.index());
+        assert!(dom.append_child_node(host, fresh));
+        dom.resolve_layout();
+        assert_eq!(opacity(&dom, fresh), "1");
     }
 }

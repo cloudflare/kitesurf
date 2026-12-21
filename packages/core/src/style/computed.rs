@@ -4,42 +4,43 @@
 
 //! Computed and resolved style values for `getComputedStyle` and CDP.
 
-use blitz_dom::CopyStyleGetters as _;
 use std::panic;
 
-use blitz_dom::BaseDocument;
-use blitz_traits::NodeId;
-use serde::Serialize;
 use ::style::logical_geometry::{LogicalSide, PhysicalSide, WritingMode};
 use ::style::properties::{property_counts, LonghandId, NonCustomPropertyId, ShorthandId};
-use taffy::CoreStyle;
+use serde::Serialize;
 use wasm_bindgen::prelude::*;
+use wave_dom::flat_tree;
+use wave_dom::{Document, NodeId};
+use wave_layout::fragment::FragmentPayload;
+use wave_layout::style_extract::{BoxStyle, DisplayMode, GridTrackList};
 
 use crate::style::cssom::cssom_property_name;
+use crate::wave_doc::WaveDoc;
 use crate::{DomHandle, LayoutMode};
 
 /// The style traversal culls `display: none` subtrees, so their elements store no styles;
 /// `getComputedStyle` still reports them, resolved on demand and not stored.
 fn element_styles(
-    doc: &BaseDocument,
-    node: &blitz_dom::Node,
+    doc: &Document,
+    node: NodeId,
 ) -> Option<::style::servo_arc::Arc<::style::properties::ComputedValues>> {
     // A node outside the document tree has no computed style, even if it kept
     // styles from before it was removed.
     if !connected_to_document(doc, node) {
         return None;
     }
-    match node.primary_styles() {
-        Some(styles) => Some(::style::servo_arc::Arc::clone(&styles)),
-        None if in_undisplayed_subtree(doc, node) => doc.resolve_undisplayed_style(node.id()),
+    match doc.primary_styles(node) {
+        Some(styles) => Some(styles),
+        None if in_undisplayed_subtree(doc, node) => doc.resolve_undisplayed_style(node),
         None => None,
     }
 }
 
 /// Whether the node's flat-tree parent chain reaches the document root.
-fn connected_to_document(doc: &BaseDocument, node: &blitz_dom::Node) -> bool {
-    let root_id = doc.root_node().id();
-    let mut current = Some(node.id());
+fn connected_to_document(doc: &Document, node: NodeId) -> bool {
+    let root_id = doc.root();
+    let mut current = Some(node);
     for _ in 0..4096 {
         let Some(id) = current else {
             return false;
@@ -47,7 +48,7 @@ fn connected_to_document(doc: &BaseDocument, node: &blitz_dom::Node) -> bool {
         if id == root_id {
             return true;
         }
-        current = doc.get_node(id).and_then(flat_tree_parent);
+        current = flat_tree::flat_parent(doc, id);
     }
     false
 }
@@ -55,46 +56,68 @@ fn connected_to_document(doc: &BaseDocument, node: &blitz_dom::Node) -> bool {
 /// Whether an unstyled element's nearest styled ancestor is `display: none`. Otherwise it is
 /// outside the flat tree (a slot's fallback beside assigned nodes, or an unassigned host child),
 /// which browsers give no computed style.
-fn in_undisplayed_subtree(doc: &BaseDocument, node: &blitz_dom::Node) -> bool {
-    let mut cur = flat_tree_parent(node);
+fn in_undisplayed_subtree(doc: &Document, node: NodeId) -> bool {
+    let mut cur = flat_tree::flat_parent(doc, node);
     while let Some(id) = cur {
-        let Some(ancestor) = doc.get_node(id) else {
-            return false;
-        };
-        if let Some(styles) = ancestor.primary_styles() {
+        if let Some(styles) = doc.primary_styles(id) {
             return styles.get_box().get_display().is_none();
         }
-        cur = flat_tree_parent(ancestor);
+        cur = flat_tree::flat_parent(doc, id);
     }
     false
 }
 
-/// The assigned slot of a slotted node, the host of a shadow root, else the DOM parent.
-fn flat_tree_parent(node: &blitz_dom::Node) -> Option<NodeId> {
-    node.assigned_slot()
-        .or_else(|| node.shadow_root_data().map(|root| root.host))
-        .or_else(|| node.parent_id())
-}
-
-fn grid_template_resolved(doc: &BaseDocument, node_id: NodeId, columns: bool) -> Option<String> {
-    let info = doc.grid_track_info(node_id)?;
-    let mut tracks = if columns {
-        info.columns.clone()
-    } else {
-        info.rows.clone()
+fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Option<String> {
+    let tree = doc.layout.fragments();
+    let frag_id = tree
+        .fragments_for_node(node_id)
+        .iter()
+        .copied()
+        .find(|&id| {
+            tree.get(id)
+                .is_some_and(|f| matches!(f.payload(), FragmentPayload::Grid(_)))
+        })?;
+    let fragment = tree.get(frag_id)?;
+    let FragmentPayload::Grid(index) = fragment.payload() else {
+        return None;
     };
-    let total = tracks.positions.len();
-    let neg = tracks.negative_implicit_tracks as usize;
-    let expl = tracks.explicit_tracks as usize;
-    if total > neg + expl && tracks.positions[total - 1].start == tracks.positions[total - 1].end {
-        tracks.positions.pop();
+    let info = tree.grid_info(index)?;
+    let sizes = if columns {
+        &info.col_sizes
+    } else {
+        &info.row_sizes
+    };
+    let explicit = explicit_grid_tracks(doc.layout.boxes().style(fragment.box_id), columns);
+    let mut len = sizes.len();
+    if explicit.is_some_and(|explicit| len > explicit) && sizes[len - 1] == 0.0 {
+        len -= 1;
     }
-    if tracks.positions.is_empty() {
+    if len == 0 {
         return None;
     }
     let mut out = String::new();
-    tracks.write_track_list(&mut out, 1.0).ok()?;
+    for (index, &size) in sizes[..len].iter().enumerate() {
+        if index != 0 {
+            out.push(' ');
+        }
+        let snapped = (size * 60.0).round() / 60.0;
+        let snapped = if snapped == 0.0 { 0.0 } else { snapped };
+        out.push_str(&format!("{snapped}px"));
+    }
     Some(out)
+}
+
+fn explicit_grid_tracks(style: Option<&BoxStyle>, columns: bool) -> Option<usize> {
+    let style = style?;
+    let list = if columns {
+        &style.grid_template_columns
+    } else {
+        &style.grid_template_rows
+    };
+    match list {
+        GridTrackList::Tracks(tracks) => Some(tracks.len()),
+        _ => None,
+    }
 }
 
 /// Per-element facts that decide whether a longhand reports a used value from layout.
@@ -107,15 +130,11 @@ struct LonghandContext {
 }
 
 impl LonghandContext {
-    fn new(
-        doc: &blitz_dom::BaseDocument,
-        node: &blitz_dom::Node,
-        styles: &::style::properties::ComputedValues,
-    ) -> Self {
+    fn new(doc: &WaveDoc, node: NodeId, styles: &::style::properties::ComputedValues) -> Self {
         Self {
             has_box: has_own_box(styles),
             rendered_layout_box: rendered_layout_box(doc, node, styles),
-            width_applies: width_applies(node, styles),
+            width_applies: width_applies(doc, node, styles),
             layout_margin_available: layout_margin_available(styles),
         }
     }
@@ -151,8 +170,8 @@ fn content_replaces_element(styles: &::style::properties::ComputedValues) -> boo
 
 /// Whether the element has a layout box connected to the document, not only a computed display.
 fn rendered_layout_box(
-    doc: &blitz_dom::BaseDocument,
-    node: &blitz_dom::Node,
+    doc: &Document,
+    node: NodeId,
     styles: &::style::properties::ComputedValues,
 ) -> bool {
     use ::style::values::specified::box_::DisplayOutside;
@@ -160,50 +179,58 @@ fn rendered_layout_box(
         use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
         d.outside() == DisplayOutside::None && d.inside() == DisplayInside::None
     };
-    let root_id = doc.root_node().id();
-    let mut connected = node.id() == root_id;
-    let mut has_box = if node.id() == root_id {
-        node.display_constructed_as().outside() != DisplayOutside::None
-    } else {
-        styles.clone_display().outside() != DisplayOutside::None
-    };
-    let mut cur = node.parent_id();
+    let root_id = doc.root();
+    let mut connected = node == root_id;
+    let mut has_box = styles.get_box().get_display().outside() != DisplayOutside::None;
+    let mut cur = doc.links(node).and_then(|links| links.parent);
     while has_box {
         let Some(pid) = cur else { break };
-        let Some(parent) = doc.get_node(pid) else {
-            break;
-        };
-        if parent.is_element() {
-            if no_box(parent.display_constructed_as()) {
-                has_box = false;
-                break;
-            }
-            if parent
-                .primary_styles()
-                .is_some_and(|styles| content_replaces_element(&styles))
-            {
-                has_box = false;
-                break;
+        if doc.is_element(pid) {
+            let parent_styles = doc.primary_styles(pid);
+            if let Some(parent_styles) = parent_styles.as_ref() {
+                if no_box(*parent_styles.get_box().get_display()) {
+                    has_box = false;
+                    break;
+                }
+                if content_replaces_element(parent_styles) {
+                    has_box = false;
+                    break;
+                }
             }
         }
         if pid == root_id {
             connected = true;
             break;
         }
-        cur = parent.parent_id();
+        cur = doc.links(pid).and_then(|links| links.parent);
     }
     has_box && connected
 }
 
-/// Whether a width resolves here. An element styled on demand has no box, and `layout_style()`
-/// needs stored styles.
-fn width_applies(node: &blitz_dom::Node, styles: &::style::properties::ComputedValues) -> bool {
+/// Whether the element is replaced by tag, matching the layout engine's leaf boxes.
+fn is_replaced_element(doc: &Document, node: NodeId) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    matches!(
+        &*el.local_name,
+        "img" | "svg" | "canvas" | "video" | "embed" | "iframe"
+    )
+}
+
+/// Whether a width resolves here. An element styled on demand has no box, and layout needs
+/// stored styles.
+fn width_applies(
+    doc: &Document,
+    node: NodeId,
+    styles: &::style::properties::ComputedValues,
+) -> bool {
     use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
-    if node.primary_styles().is_none() {
+    if doc.primary_styles(node).is_none() {
         return false;
     }
-    let display = styles.clone_display();
-    CoreStyle::is_replaced(&node.layout_style())
+    let display = *styles.get_box().get_display();
+    is_replaced_element(doc, node)
         || display.outside() != DisplayOutside::Inline
         || display.inside() != DisplayInside::Flow
 }
@@ -211,9 +238,9 @@ fn width_applies(node: &blitz_dom::Node, styles: &::style::properties::ComputedV
 /// Whether layout resolves this element's margins: a floating or inline box has none of its own.
 fn layout_margin_available(styles: &::style::properties::ComputedValues) -> bool {
     use ::style::values::specified::box_::DisplayOutside;
-    !styles.clone_float().is_floating()
+    !(*styles.get_box().get_float()).is_floating()
         && !matches!(
-            styles.clone_display().outside(),
+            styles.get_box().get_display().outside(),
             DisplayOutside::Inline | DisplayOutside::InternalTable
         )
 }
@@ -425,7 +452,7 @@ impl DomHandle {
         let doc = self.doc.try_borrow().ok()?;
         let normalized = pseudo.trim().trim_start_matches(':').to_ascii_lowercase();
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let Some(node) = internal_id.and_then(|id| doc.get_node(id)) else {
+            let Some(node) = internal_id else {
                 return Vec::new();
             };
             let Some(primary) = element_styles(&doc, node) else {
@@ -443,11 +470,13 @@ impl DomHandle {
             let use_eager =
                 pseudo_enum.is_eager() && !pseudo_enum.is_lazy_painted_highlight_pseudo();
             let lazy = || {
-                let guard = doc.guard().read();
+                let lock = doc.shared_lock();
+                let guard = lock.read();
                 let guards = ::style::shared_lock::StylesheetGuards::same(&guard);
-                doc.stylist.lazily_compute_pseudo_element_style(
+                let _doc_guard = wave_dom::stylo_bridge::DocGuard::set(&doc);
+                doc.stylist().lazily_compute_pseudo_element_style(
                     &guards,
-                    blitz_dom::BlitzNode(node),
+                    wave_dom::stylo_bridge::WaveNode::new(node),
                     &pseudo_enum,
                     RuleInclusion::All,
                     &primary,
@@ -456,9 +485,10 @@ impl DomHandle {
                 )
             };
             let stored = if use_eager {
-                node.stylo_element_data()
-                    .get()
-                    .and_then(|d| d.styles.pseudos.get(&pseudo_enum).cloned())
+                doc.element(node).and_then(|el| {
+                    let data = el.stylo_data.borrow();
+                    data.styles.pseudos.get(&pseudo_enum).cloned()
+                })
             } else {
                 None
             };
@@ -529,7 +559,7 @@ impl DomHandle {
         let internal_id = self.resolve_node_id(node_id);
         let doc = self.doc.try_borrow().ok()?;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let Some(node) = internal_id.and_then(|id| doc.get_node(id)) else {
+            let Some(node) = internal_id else {
                 return Vec::new();
             };
             let Some(styles) = element_styles(&doc, node) else {
@@ -553,8 +583,8 @@ impl DomHandle {
     /// up-to-date layout: sizes, margins, paddings and transforms read used values.
     fn resolved_longhand(
         &self,
-        doc: &blitz_dom::BaseDocument,
-        node: &blitz_dom::Node,
+        doc: &WaveDoc,
+        node: NodeId,
         styles: &::style::properties::ComputedValues,
         cx: &LonghandContext,
         id: LonghandId,
@@ -570,7 +600,7 @@ impl DomHandle {
         }
 
         let mut value = resolved_value(styles, id)?;
-        if let Some(used) = used_box_metric(node, styles, id, &value, cx) {
+        if let Some(used) = used_box_metric(doc, node, styles, id, &value, cx) {
             value = used;
         }
         if let Some(used) = min_size_used_value(doc, node, id, &value, cx) {
@@ -592,7 +622,7 @@ impl DomHandle {
     /// A sticky element's inset reports the offset layout actually applied to it.
     fn sticky_inset_used_value(
         &self,
-        node: &blitz_dom::Node,
+        node: NodeId,
         styles: &::style::properties::ComputedValues,
         id: LonghandId,
         cx: &LonghandContext,
@@ -605,7 +635,7 @@ impl DomHandle {
         if *styles.get_box().get_position() != Position::Sticky {
             return None;
         }
-        let insets = self.sticky_resolved_insets(node.id())?;
+        let insets = self.sticky_resolved_insets(node)?;
         let wm = WritingMode::new(styles.get_inherited_box());
         let physical = match id {
             LonghandId::Top => PhysicalSide::Top,
@@ -640,7 +670,7 @@ impl DomHandle {
         let doc = self.doc.try_borrow().ok()?;
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
             use style_traits::ToCss as _;
-            let styles = element_styles(&doc, doc.get_node(internal_id)?)?;
+            let styles = element_styles(&doc, internal_id)?;
             let atom = ::stylo_atoms::Atom::from(name);
             Some(match styles.custom_properties().get_for_cssom(&atom) {
                 // An unset, guaranteed-invalid (`initial`) or cyclic property
@@ -685,10 +715,12 @@ impl DomHandle {
             let internal_id = self.resolve_node_id(node_id)?;
             let doc = self.doc.try_borrow().ok()?;
             return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let node = doc.get_node(internal_id)?;
-                let styles = element_styles(&doc, node)?;
-                let cx = LonghandContext::new(&doc, node, &styles);
-                Some(self.resolved_longhand(&doc, node, &styles, &cx, id)?.value)
+                let styles = element_styles(&doc, internal_id)?;
+                let cx = LonghandContext::new(&doc, internal_id, &styles);
+                Some(
+                    self.resolved_longhand(&doc, internal_id, &styles, &cx, id)?
+                        .value,
+                )
             }))
             .ok()
             .flatten();
@@ -697,7 +729,7 @@ impl DomHandle {
         let internal_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let styles = element_styles(&doc, doc.get_node(internal_id)?)?;
+            let styles = element_styles(&doc, internal_id)?;
             let mut value = String::new();
             let mut ctx = ::style::values::resolved::Context {
                 style: &styles,
@@ -731,28 +763,40 @@ fn is_inset_longhand(id: LonghandId) -> bool {
 
 /// A longhand whose value comes from the box or transform rather than Stylo's resolved value.
 fn own_value_longhand(
-    doc: &BaseDocument,
-    node: &blitz_dom::Node,
+    doc: &WaveDoc,
+    node: NodeId,
     styles: &::style::properties::ComputedValues,
     id: LonghandId,
 ) -> Option<(&'static str, String)> {
     match id {
         LonghandId::GridTemplateColumns | LonghandId::GridTemplateRows => {
             let columns = id == LonghandId::GridTemplateColumns;
-            let value = grid_template_resolved(doc, node.id(), columns)?;
+            let value = grid_template_resolved(doc, node, columns)?;
             Some((NonCustomPropertyId::from(id).name(), value))
         }
-        LonghandId::Transform => Some(("transform", transform_value(node, styles))),
+        LonghandId::Transform => Some(("transform", transform_value(doc, node, styles))),
         LonghandId::TransformOrigin | LonghandId::PerspectiveOrigin => {
-            let value = origin_value(node, styles, id);
+            let value = origin_value(doc, node, styles, id);
             Some((NonCustomPropertyId::from(id).name(), value))
         }
         _ => None,
     }
 }
 
+fn node_layout_size(doc: &WaveDoc, node: NodeId) -> (f32, f32) {
+    let tree = doc.layout.fragments();
+    tree.fragments_for_node(node)
+        .first()
+        .and_then(|&id| tree.get(id))
+        .map_or((0.0, 0.0), |f| (f.border_rect.width, f.border_rect.height))
+}
+
 /// Blink's resolved `transform`: `none` without a box, else the matrix of the used size.
-fn transform_value(node: &blitz_dom::Node, styles: &::style::properties::ComputedValues) -> String {
+fn transform_value(
+    doc: &WaveDoc,
+    node: NodeId,
+    styles: &::style::properties::ComputedValues,
+) -> String {
     use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
     let display = *styles.get_box().get_display();
     let boxless = (display.outside() == DisplayOutside::None
@@ -761,25 +805,26 @@ fn transform_value(node: &blitz_dom::Node, styles: &::style::properties::Compute
     if boxless {
         return "none".to_string();
     }
-    let size = node.final_layout().size;
-    resolved_transform(styles.get_box().get_transform(), size.width, size.height)
+    let (width, height) = node_layout_size(doc, node);
+    resolved_transform(styles.get_box().get_transform(), width, height)
 }
 
 /// `transform-origin` or `perspective-origin` resolved against the used border box.
 fn origin_value(
-    node: &blitz_dom::Node,
+    doc: &WaveDoc,
+    node: NodeId,
     styles: &::style::properties::ComputedValues,
     id: LonghandId,
 ) -> String {
     use style_traits::ToCss as _;
     type CLen = ::style::values::computed::Length;
-    let size = node.final_layout().size;
+    let (width, height) = node_layout_size(doc, node);
     let box_style = styles.get_box();
     let px = |l: CLen| l.to_css_string();
     if id == LonghandId::TransformOrigin {
         let origin = box_style.get_transform_origin().clone();
-        let x = origin.horizontal.resolve(CLen::new(size.width));
-        let y = origin.vertical.resolve(CLen::new(size.height));
+        let x = origin.horizontal.resolve(CLen::new(width));
+        let y = origin.vertical.resolve(CLen::new(height));
         return if origin.depth.px() == 0.0 {
             format!("{} {}", px(x), px(y))
         } else {
@@ -787,8 +832,8 @@ fn origin_value(
         };
     }
     let origin = box_style.get_perspective_origin().clone();
-    let x = origin.horizontal.resolve(CLen::new(size.width));
-    let y = origin.vertical.resolve(CLen::new(size.height));
+    let x = origin.horizontal.resolve(CLen::new(width));
+    let y = origin.vertical.resolve(CLen::new(height));
     format!("{} {}", px(x), px(y))
 }
 
@@ -835,7 +880,8 @@ fn is_used_box_metric(id: LonghandId) -> bool {
 
 /// The used size, margin, or padding this longhand reports from layout, when it has one.
 fn used_box_metric(
-    node: &blitz_dom::Node,
+    doc: &WaveDoc,
+    node: NodeId,
     styles: &::style::properties::ComputedValues,
     id: LonghandId,
     value: &str,
@@ -872,29 +918,25 @@ fn used_box_metric(
     use style_traits::ToCss as _;
     type CLen = ::style::values::computed::Length;
     let px = |v: f32| CLen::new(v).to_css_string();
-    let layout = node.unrounded_layout();
+    let tree = doc.layout.fragments();
+    let &frag_id = tree.fragments_for_node(node).first()?;
+    let fragment = tree.get(frag_id)?;
+    let border_rect = fragment.border_rect;
+    let padding = fragment.padding(tree);
+    let border = fragment.border(tree);
+    let margin = fragment.margin(tree);
     let wm = WritingMode::new(styles.get_inherited_box());
     let logical_vertical = wm.is_vertical();
-    let margin = layout.margin;
-    let padding = layout.padding;
-    let border_box = styles.clone_box_sizing()
+    let border_box = *styles.get_box_sizing()
         == ::style::properties::generated::longhands::box_sizing::computed_value::T::BorderBox;
-    let (used_width, used_height) = if node.layout_is_vertical() {
-        let width = if border_box {
-            layout.size.height
-        } else {
-            layout.content_box_height()
-        };
-        let height = if border_box {
-            layout.size.width
-        } else {
-            layout.content_box_width()
-        };
-        (width, height)
-    } else if border_box {
-        (layout.size.width, layout.size.height)
+    let content_width =
+        border_rect.width - padding.left - padding.right - border.left - border.right;
+    let content_height =
+        border_rect.height - padding.top - padding.bottom - border.top - border.bottom;
+    let (used_width, used_height) = if border_box {
+        (border_rect.width, border_rect.height)
     } else {
-        (layout.content_box_width(), layout.content_box_height())
+        (content_width, content_height)
     };
     let margin_at = |side: LogicalSide| -> f32 {
         match side.to_physical(wm) {
@@ -947,8 +989,8 @@ fn used_box_metric(
 
 /// `min-*: auto` reads as `0px` outside a flex or grid item, where Stylo leaves it unresolved.
 fn min_size_used_value(
-    doc: &BaseDocument,
-    node: &blitz_dom::Node,
+    doc: &WaveDoc,
+    node: NodeId,
     id: LonghandId,
     value: &str,
     cx: &LonghandContext,
@@ -965,21 +1007,33 @@ fn min_size_used_value(
     ) {
         return None;
     }
-    use ::style::values::specified::box_::DisplayInside;
-    let is_flex_or_grid_item = node
-        .layout_parent_id()
-        .and_then(|p| doc.get_node(p))
-        .and_then(|p| p.primary_styles())
-        .is_some_and(|s| {
-            matches!(
-                s.get_box().get_display().inside(),
-                DisplayInside::Flex | DisplayInside::Grid
-            )
-        });
-    if is_flex_or_grid_item {
+    if layout_parent_is_flex_or_grid(doc, node) {
         return None;
     }
     Some("0px".to_string())
+}
+
+fn layout_parent_is_flex_or_grid(doc: &WaveDoc, node: NodeId) -> bool {
+    let tree = doc.layout.fragments();
+    let Some(&frag_id) = tree.fragments_for_node(node).first() else {
+        return false;
+    };
+    let Some(fragment) = tree.get(frag_id) else {
+        return false;
+    };
+    let boxes = doc.layout.boxes();
+    let Some(parent) = boxes.get(fragment.box_id).and_then(|b| b.parent) else {
+        return false;
+    };
+    boxes.style(parent).is_some_and(|style| {
+        matches!(
+            style.display,
+            DisplayMode::Flex
+                | DisplayMode::InlineFlex
+                | DisplayMode::Grid
+                | DisplayMode::InlineGrid
+        )
+    })
 }
 
 /// Typed OM's `computed` alternative for `text-decoration-color`, when the shorthand differs.

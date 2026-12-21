@@ -4,20 +4,20 @@
 
 //! The document an XMLHttpRequest XML response parses into. The response's bytes are decoded,
 //! parsed by roxmltree, which rejects markup that is not well-formed, and its tree is copied into
-//! a Blitz document with each name's namespace and prefix, so the page never holds the body.
+//! a wave document with each name's namespace and prefix, so the page never holds the body.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
-use blitz_dom::node::Attribute;
-use blitz_dom::{BaseDocument, DocumentConfig, LocalName, Namespace, NodeId, Prefix, QualName};
-use blitz_html::{HtmlDocument, HtmlProvider};
 use encoding_rs::{Encoding, UTF_8};
+use html5ever::interface::Attribute;
+use html5ever::tendril::StrTendril;
+use html5ever::{LocalName, Namespace, Prefix, QualName};
 use usvg::roxmltree;
 use wasm_bindgen::prelude::*;
+use wave_dom::{Document, Viewport};
 
 use crate::dom::xml::{XMLNS_NS, XML_NS};
-use crate::DomHandle;
+use crate::{DomHandle, NodeId};
 
 /// A well-formed XML response: its document, the encoding the body was decoded with and the
 /// document's leading doctype.
@@ -53,10 +53,16 @@ impl XmlDocument {
         let doctype = leading_doctype(&text);
         let (handle, exact_names) = match parse_tree(&text, doctype.as_ref())? {
             Parsed::Tree(tree) => {
-                let handle =
-                    DomHandle::build_with(text.len(), base_url, false, 1280, 720, |config| {
-                        build_document(&tree, config)
-                    });
+                let handle = DomHandle::build_with(
+                    text.len(),
+                    base_url,
+                    false,
+                    1280,
+                    720,
+                    |resolved_base, scripting, viewport_w, viewport_h| {
+                        build_document(&tree, resolved_base, scripting, viewport_w, viewport_h)
+                    },
+                );
                 (handle, true)
             }
             Parsed::Unchecked => (DomHandle::new(&text, base_url), false),
@@ -301,14 +307,26 @@ fn doctype_extent(bytes: &[u8], start: usize) -> (usize, usize) {
     (bytes.len(), deepest)
 }
 
-/// Copies roxmltree's tree into a new document. Processing instructions are dropped: Blitz
+/// Copies roxmltree's tree into a new document. Processing instructions are dropped: the DOM
 /// has no node for them. Text outside the root element is only whitespace, which XML drops.
-fn build_document(tree: &roxmltree::Document, mut config: DocumentConfig) -> HtmlDocument {
-    // Markup set later through innerHTML still parses as HTML, as in a DOMParser XML document.
-    config.html_parser_provider = Some(Arc::new(HtmlProvider));
-    let mut doc = BaseDocument::new(config);
-    let mut mutr = doc.mutate();
-    let document_id = mutr.doc.root_node().id();
+fn build_document(
+    tree: &roxmltree::Document,
+    base_url: &str,
+    scripting: bool,
+    viewport_w: u32,
+    viewport_h: u32,
+) -> Document {
+    let base = url::Url::parse(base_url)
+        .unwrap_or_else(|_| url::Url::parse("https://kitesurf.local/").expect("valid url"));
+    let viewport = Viewport {
+        width: viewport_w.max(1) as f32,
+        height: viewport_h.max(1) as f32,
+        hidpi_scale: 1.0,
+    };
+    let mut doc = Document::with_base_url(base, viewport);
+    doc.set_scripting(scripting);
+    doc.set_xml(true);
+    let document_id = doc.root();
     let source = tree.input_text();
     // An explicit stack, so a deeply nested document cannot overflow the wasm stack.
     let mut pending: Vec<(roxmltree::Node, NodeId)> = tree
@@ -321,21 +339,18 @@ fn build_document(tree: &roxmltree::Document, mut config: DocumentConfig) -> Htm
         let id = match node.node_type() {
             roxmltree::NodeType::Element => {
                 let name = element_name(source, &node);
-                mutr.create_element(name, element_attributes(source, &node))
+                doc.create_element_with_attrs(name, element_attributes(source, &node))
             }
             roxmltree::NodeType::Text if parent_id != document_id => {
-                mutr.create_text_node(node.text().unwrap_or_default())
+                doc.create_text(node.text().unwrap_or_default())
             }
-            roxmltree::NodeType::Comment => {
-                mutr.create_comment_node(node.text().unwrap_or_default())
-            }
+            roxmltree::NodeType::Comment => doc.create_comment(node.text().unwrap_or_default()),
             _ => continue,
         };
-        mutr.append_children(parent_id, &[id]);
+        doc.append_child(parent_id, id);
         pending.extend(node.children().rev().map(|child| (child, id)));
     }
-    drop(mutr);
-    HtmlDocument::from(doc)
+    doc
 }
 
 fn namespace(uri: Option<&str>) -> Namespace {
@@ -388,7 +403,13 @@ fn element_attributes(source: &str, node: &roxmltree::Node) -> Vec<Attribute> {
                 namespace(attr.namespace()),
                 LocalName::from(attr.name()),
             );
-            (at, Attribute::new(name, attr.value()))
+            (
+                at,
+                Attribute {
+                    name,
+                    value: StrTendril::from_slice(attr.value()),
+                },
+            )
         })
         .collect();
     for (at, prefix) in namespace_declarations(source, node.range().start) {
@@ -405,7 +426,13 @@ fn element_attributes(source: &str, node: &roxmltree::Node) -> Vec<Attribute> {
             ),
             None => QualName::new(None, Namespace::from(XMLNS_NS), LocalName::from("xmlns")),
         };
-        attributes.push((at, Attribute::new(name, value)));
+        attributes.push((
+            at,
+            Attribute {
+                name,
+                value: StrTendril::from_slice(value),
+            },
+        ));
     }
     attributes.sort_by_key(|(at, _)| *at);
     attributes.into_iter().map(|(_, attr)| attr).collect()

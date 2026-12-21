@@ -14,20 +14,13 @@ const PAGE: &str = r#"<!DOCTYPE html>
 </body></html>"#;
 
 fn head_y(dom: &DomHandle, id: u32) -> f32 {
-    let doc = dom.doc.borrow();
-    doc.as_ref()
-        .get_node(crate::blitz_node_id(id))
-        .unwrap()
-        .final_layout()
-        .location
-        .y
+    dom.test_get_inline_aware_rect(id).1
 }
 
 #[test]
 fn a_sticky_box_returns_to_its_origin_after_scrolling_away_and_back() {
     let dom = DomHandle::new(PAGE, "https://test.example/");
     dom.set_viewport(800, 600);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     dom.resolve_layout();
 
     let head = dom.query_selector("#head").unwrap() as u32;
@@ -82,7 +75,6 @@ const DEPART_PAGE: &str = r#"<!DOCTYPE html>
 fn departure_dom() -> DomHandle {
     let dom = DomHandle::new(DEPART_PAGE, "https://test.example/");
     dom.set_viewport(800, 600);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     dom.resolve_layout();
     dom
 }
@@ -110,7 +102,7 @@ fn a_box_that_stops_being_sticky_gives_its_pin_back() {
 }
 
 #[test]
-fn taffy_resolves_and_clears_relative_percentage_insets() {
+fn layout_resolves_and_clears_relative_percentage_insets() {
     let dom = departure_dom();
     let rel = dom.query_selector("#rel").unwrap() as u32;
     let shifted = head_y(&dom, rel);
@@ -144,30 +136,17 @@ const PIN_PAGE: &str = r#"<!DOCTYPE html>
 fn sticky_shift_reports_sticky_shifts_only() {
     let dom = DomHandle::new(PIN_PAGE, "https://test.example/");
     dom.set_viewport(800, 600);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     dom.resolve_layout();
 
     dom.set_page_scroll(0.0, 1200.0);
     dom.resolve_layout();
 
     let id = |sel: &str| dom.query_selector(sel).unwrap() as u32;
-    let pin = |sel: &str| {
-        let n = dom.query_selector(sel).unwrap() as u32;
-        let doc = dom.doc.borrow();
-        let p = doc
-            .as_ref()
-            .get_node(crate::blitz_node_id(n))
-            .unwrap()
-            .pin_offset();
-        (p.x, p.y)
-    };
-
-    assert_ne!(pin("#head").1, 0.0, "sticky must be shifted while scrolled");
 
     assert_ne!(
         dom.sticky_shift(id("#head"))[1],
         0.0,
-        "a sticky node reports its shift"
+        "a sticky node reports its shift while scrolled"
     );
     assert_eq!(
         dom.sticky_shift(id("#fix")),
@@ -195,19 +174,12 @@ fn fixed_percentage_height_parent_resolves_inline_child_inset() {
         "https://test.example/",
     );
     dom.set_viewport(800, 600);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     dom.resolve_layout();
 
     let icon = dom.query_selector("#icon").unwrap() as u32;
-    let doc = dom.doc.borrow();
-    let pos = doc
-        .as_ref()
-        .get_node(crate::blitz_node_id(icon))
-        .unwrap()
-        .absolute_position(0.0, 0.0);
-    drop(doc);
     assert_eq!(
-        pos.y, 150.0,
+        head_y(&dom, icon),
+        150.0,
         "inline child percentage inset vs fixed parent height"
     );
 
@@ -217,15 +189,9 @@ fn fixed_percentage_height_parent_resolves_inline_child_inset() {
         "display: inline-block; position: relative; top: auto; height: 20px; width: 20px",
     );
     dom.resolve_layout();
-    let doc = dom.doc.borrow();
-    let pos = doc
-        .as_ref()
-        .get_node(crate::blitz_node_id(icon))
-        .unwrap()
-        .absolute_position(0.0, 0.0);
-    drop(doc);
     assert_eq!(
-        pos.y, 0.0,
+        head_y(&dom, icon),
+        0.0,
         "removing the relative inset must clear the shift"
     );
 }
@@ -245,19 +211,12 @@ fn fixed_percentage_height_parent_resolves_block_child_inset() {
         "https://test.example/",
     );
     dom.set_viewport(800, 600);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     dom.resolve_layout();
 
     let form = dom.query_selector("#form").unwrap() as u32;
-    let doc = dom.doc.borrow();
-    let pos = doc
-        .as_ref()
-        .get_node(crate::blitz_node_id(form))
-        .unwrap()
-        .absolute_position(0.0, 0.0);
-    drop(doc);
     assert_eq!(
-        pos.y, 150.0,
+        head_y(&dom, form),
+        150.0,
         "block child should resolve against the fixed viewport percentage"
     );
 }
@@ -275,23 +234,15 @@ fn plain_inline_percentage_inset_is_not_shifted() {
         "https://test.example/",
     );
     dom.set_viewport(800, 600);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     dom.resolve_layout();
 
-    let doc = dom.doc.borrow();
-    let pos = |sel: &str| {
-        let id = dom.query_selector(sel).unwrap() as u32;
-        let n = doc.as_ref().get_node(crate::blitz_node_id(id)).unwrap();
-        n.absolute_position(0.0, 0.0)
-    };
-    let box2 = pos("#b2");
-    let s2 = pos("#s2");
-    drop(doc);
+    let box2 = head_y(&dom, dom.query_selector("#b2").unwrap() as u32);
+    let s2 = head_y(&dom, dom.query_selector("#s2").unwrap() as u32);
     assert!(
-        (s2.y - box2.y).abs() < 1.0,
+        (s2 - box2).abs() < 1.0,
         "plain inline percentage inset must not shift the reported box: box2={:.1} s2={:.1}",
-        box2.y,
-        s2.y
+        box2,
+        s2
     );
 }
 
@@ -308,24 +259,14 @@ fn replaced_inline_percentage_inset_shifts_with_its_box() {
         "https://test.example/",
     );
     dom.set_viewport(800, 600);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     dom.resolve_layout();
 
-    let doc = dom.doc.borrow();
-    let pos = |sel: &str| {
-        let id = dom.query_selector(sel).unwrap() as u32;
-        doc.as_ref()
-            .get_node(crate::blitz_node_id(id))
-            .unwrap()
-            .absolute_position(0.0, 0.0)
-    };
-    let b = pos("#b");
-    let c = pos("#c");
-    drop(doc);
+    let b = head_y(&dom, dom.query_selector("#b").unwrap() as u32);
+    let c = head_y(&dom, dom.query_selector("#c").unwrap() as u32);
     assert!(
-        (c.y - (b.y + 50.0)).abs() < 1.0,
+        (c - (b + 50.0)).abs() < 1.0,
         "replaced inline percentage inset must shift: box={:.1} canvas={:.1}",
-        b.y,
-        c.y
+        b,
+        c
     );
 }

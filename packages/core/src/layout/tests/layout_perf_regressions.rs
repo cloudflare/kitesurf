@@ -29,18 +29,21 @@ fn empty_table_positions_abspos_children_and_clears_removed_hoisted_rows() {
     assert_eq!((x, y, w, h), (2.0, 1.0, 52.0, 10.0));
 
     let row_id = query_selector_id(&dom, "#r");
+    let cell_id = dom.child_ids(row_id)[0];
     dom.remove_node(row_id);
     dom.resolve_layout();
 
-    let table_id = crate::blitz_node_id(query_selector_id(&dom, "#t"));
-    let doc = dom.doc.borrow();
-    let hoisted_empty = doc
-        .get_node(table_id)
-        .and_then(|n| n.hoisted_children())
-        .is_none_or(|list| list.is_empty());
+    let table_id = query_selector_id(&dom, "#t");
+    let children = dom.test_layout_children(table_id);
     assert!(
-        hoisted_empty,
-        "removed abspos row remained hoisted on table"
+        !children.contains(&row_id) && !children.contains(&cell_id),
+        "removed abspos row remained a layout child of table"
+    );
+    let cell = dom.resolve_node_id(cell_id).expect("cell node");
+    let doc = dom.doc_for_test().borrow();
+    assert!(
+        doc.layout.fragments().fragments_for_node(cell).is_empty(),
+        "removed abspos cell kept a layout fragment"
     );
 }
 
@@ -62,70 +65,57 @@ fn collapsed_border_table_inline_root_cells_preserve_width() {
 
 #[test]
 fn multi_doc_font_marker_clearing_is_doc_scoped() {
-    use blitz_dom::DocumentConfig;
-    use blitz_dom::net::face_pending_for_style;
-    use blitz_html::{HtmlDocument, HtmlProvider};
-    use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
-    use std::sync::{Arc, Mutex};
+    use crate::resources::fonts::make_font_context;
+    use crate::wave_doc::WaveDoc;
+    use wave_dom::Document;
+    use wave_text::fonts::{FontStyle, GenericFamily};
 
     const MONO: &[u8] = include_bytes!("../../../../engine/public/fonts/NotoSansMono.ttf");
-    type HeldRequests = Mutex<Vec<(usize, String, Box<dyn NetHandler>)>>;
-    struct Hold {
-        css: String,
-        held: HeldRequests,
-    }
-    impl NetProvider for Hold {
-        fn fetch(&self, doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
-            let url = request.url.to_string();
-            if request.url.path() == "/s.css" {
-                handler.bytes(url, Bytes::from(self.css.clone()));
-            } else {
-                self.held.lock().unwrap().push((doc_id, url, handler));
-            }
-        }
-    }
-
     let css = r#"@font-face { font-family: "repro-f8-fam"; src: url("/f"); }
         p { font-family: "repro-f8-fam", serif; }"#;
-    let html = r#"<!DOCTYPE html><link rel="stylesheet" href="/s.css"><p>hi</p>"#;
-    let net = Arc::new(Hold {
-        css: css.to_string(),
-        held: Mutex::default(),
-    });
+    let html = r#"<!DOCTYPE html><p>hi</p>"#;
     let make_doc = || {
-        let mut doc = HtmlDocument::from_html(
-            html,
-            DocumentConfig {
-                base_url: Some("https://test.example/".to_string()),
-                net_provider: Some(net.clone()),
-                html_parser_provider: Some(Arc::new(HtmlProvider)),
-                ..Default::default()
-            },
-        );
-        doc.resolve(0.0);
-        doc
+        let mut doc = Document::from_html(html);
+        doc.add_author_stylesheet(css);
+        let mut wave = WaveDoc::from_document(doc, make_font_context());
+        wave.scan_initial_resources();
+        wave
     };
 
     let mut doc1 = make_doc();
     let mut doc2 = make_doc();
-    let held = std::mem::take(&mut *net.held.lock().unwrap());
-    assert_eq!(held.len(), 2);
-    let mut it = held.into_iter();
-    let (_, url1, h1) = it.next().unwrap();
-    let (_, url2, h2) = it.next().unwrap();
+    assert_eq!(doc1.pending_font_faces.len(), 1, "doc1 queues one face");
+    assert_eq!(doc2.pending_font_faces.len(), 1, "doc2 queues one face");
 
-    // Doc 2 receives unsniffable bytes (`FontFaceSourceFormatKeyword::None`),
-    // then doc 1 gets a valid font.
-    h2.bytes(url2, Bytes::from_static(b"<html>404</html>"));
-    h1.bytes(url1, Bytes::from_static(MONO));
-    doc1.resolve(0.0);
-    doc2.resolve(0.0);
+    // Doc 2 receives unsniffable bytes, then doc 1 gets a valid font.
+    doc2.deliver_font("repro-f8-fam", b"<html>404</html>".to_vec());
+    doc1.deliver_font("repro-f8-fam", MONO.to_vec());
 
     assert!(
-        !face_pending_for_style("repro-f8-fam", parley::fontique::FontStyle::Normal),
-        "doc 2 parse failure must not clear doc 1's marker and leak doc 2's marker"
+        doc1.has_pending_font_invalidation(),
+        "valid delivery must upgrade doc 1"
     );
-    drop((doc1, doc2));
+    assert!(
+        !doc2.has_pending_font_invalidation(),
+        "failed delivery must not upgrade doc 2"
+    );
+    let resolve = |doc: &WaveDoc| {
+        doc.text.fonts.resolve(
+            &["repro-f8-fam"],
+            GenericFamily::Serif,
+            400.0,
+            FontStyle::Normal,
+            None,
+        )
+    };
+    assert!(resolve(&doc1).is_some(), "doc 1 resolves its face");
+    assert!(resolve(&doc2).is_none(), "doc 2 must not see doc 1's face");
+    assert!(
+        doc2.pending_font_faces
+            .iter()
+            .any(|face| face.family == "repro-f8-fam"),
+        "doc 2 parse failure must not clear its own pending marker"
+    );
 }
 
 #[test]
@@ -161,12 +151,12 @@ fn table_row_and_row_group_display_none_releases_cell_layout_state() {
     dom.resolve_layout();
 
     for cell_sel in ["#c1", "#c2", "#c3", "#c4"] {
-        let cell_id = crate::blitz_node_id(query_selector_id(&dom, cell_sel));
-        let doc = dom.doc.borrow();
-        let cell = doc.get_node(cell_id).unwrap().element_data().unwrap();
+        let cell_ext = query_selector_id(&dom, cell_sel);
+        let cell = dom.resolve_node_id(cell_ext).expect("cell node");
+        let doc = dom.doc_for_test().borrow();
         assert!(
-            cell.layout_data.get().is_some(),
-            "{cell_sel} should have layout before hiding"
+            !doc.layout.fragments().fragments_for_node(cell).is_empty(),
+            "{cell_sel} should have a fragment before hiding"
         );
     }
 
@@ -177,17 +167,20 @@ fn table_row_and_row_group_display_none_releases_cell_layout_state() {
         ("#dc_tb", "#c4"),
     ] {
         let target = query_selector_id(&dom, hide_sel);
-        let cell_id = crate::blitz_node_id(query_selector_id(&dom, cell_sel));
+        let cell_ext = query_selector_id(&dom, cell_sel);
+        let cell = dom.resolve_node_id(cell_ext).expect("cell node");
         dom.set_attribute(target, "style", "display:none");
         dom.resolve_layout();
-        let doc = dom.doc.borrow();
-        let cell = doc.get_node(cell_id).unwrap().element_data().unwrap();
+        let doc = dom.doc_for_test().borrow();
         assert!(
-            cell.layout_data.get().is_none(),
-            "hiding {hide_sel} kept {cell_sel} layout_data"
+            doc.layout.fragments().fragments_for_node(cell).is_empty(),
+            "hiding {hide_sel} kept {cell_sel} fragment"
         );
         assert!(
-            cell.inline_layout_data().is_none(),
+            doc.layout
+                .fragments()
+                .inline_fragment_for_node(cell)
+                .is_none(),
             "hiding {hide_sel} kept {cell_sel} inline layout"
         );
     }
@@ -1043,18 +1036,19 @@ fn table_internal_body_margin_logical_sides_match_horizontal_axes() {
 
 #[test]
 fn ascii_line_break_matches_icu4x_exhaustively() {
-    // Representative for every UAX #14 class handled by `parley_engine::ascii_lb`.
+    use wave_text::bidi_segment::line_break_opportunities_known_ascii;
+
+    // Representative for every UAX #14 class handled by the ASCII fast path.
     const REPS: &[char] = &[
         '\n', ' ', 'a', '5', '.', '!', '}', ')', '(', '-', '/', '|', '$', '%', '"', '\u{00A0}',
     ];
     let mut fast = Vec::new();
     let mut icu = Vec::new();
     let mut buf = String::with_capacity(16);
-    let mut icu_buf = String::with_capacity(20);
     let mut mismatches = 0usize;
     let mut first = Vec::new();
 
-    // Check all 1..=4 token combinations (69,904 cases) against ICU4X via a `\n—` sentinel.
+    // Check all 1..=4 token combinations against the ICU4X-backed breaker.
     for len in 1..=4usize {
         let total = REPS.len().pow(len as u32);
         for mut code in 0..total {
@@ -1063,15 +1057,12 @@ fn ascii_line_break_matches_icu4x_exhaustively() {
                 buf.push(REPS[code % REPS.len()]);
                 code /= REPS.len();
             }
-            parley::fill_ascii_soft_wraps(&buf, &mut fast);
-            icu_buf.clear();
-            icu_buf.push_str(&buf);
-            icu_buf.push_str("\n\u{2014}");
-            parley::fill_ascii_soft_wraps(&icu_buf, &mut icu);
-            if fast.as_slice() != &icu[..buf.len()] {
+            line_break_opportunities_known_ascii(&buf, buf.is_ascii(), &mut fast);
+            line_break_opportunities_known_ascii(&buf, false, &mut icu);
+            if fast != icu {
                 mismatches += 1;
                 if first.len() < 15 {
-                    first.push((buf.clone(), fast.clone(), icu[..buf.len()].to_vec()));
+                    first.push((buf.clone(), fast.clone(), icu.clone()));
                 }
             }
         }

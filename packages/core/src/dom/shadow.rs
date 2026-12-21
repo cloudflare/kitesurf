@@ -4,8 +4,8 @@
 
 //! Shadow roots and slot assignment.
 
-use blitz_dom::node::ShadowRootMode;
 use wasm_bindgen::prelude::*;
+use wave_dom::ShadowRootMode;
 
 use crate::DomHandle;
 
@@ -25,16 +25,16 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -1,
         };
-        let is_element = doc
-            .get_node(host_id)
-            .map(|n| n.element_data().is_some())
-            .unwrap_or(false);
-        if !is_element {
+        if doc.element(host_id).is_none() {
             return -1;
         }
-        let mut mutr = doc.mutate();
-        let id = mutr.attach_shadow(host_id, mode);
-        drop(mutr);
+        if let Some(existing) = doc.attached_shadow_root_id(host_id) {
+            return self.external_node_id_i32(existing);
+        }
+        let Some(id) = doc.attach_shadow(host_id, mode) else {
+            return -1;
+        };
+        drop(doc);
         self.layout_dirty.set(true);
         self.external_node_id_i32(id)
     }
@@ -48,8 +48,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -1,
         };
-        doc.get_node(host_id)
-            .and_then(|n| n.attached_shadow_root_id())
+        doc.attached_shadow_root_id(host_id)
             .map(|id| self.external_node_id_i32(id))
             .unwrap_or(-1)
     }
@@ -70,17 +69,18 @@ impl DomHandle {
         let mut roots = Vec::new();
         let mut stack = vec![start];
         while let Some(id) = stack.pop() {
-            let Some(node) = doc.get_node(id) else {
+            if doc.links(id).is_none() {
                 continue;
-            };
-            if let Some(root) = node.attached_shadow_root_id() {
+            }
+            if let Some(root) = doc.attached_shadow_root_id(id) {
                 roots.push(root);
                 stack.push(root);
             }
             let contents = templates
                 .get(&id)
-                .and_then(|&contents| doc.get_node(contents));
-            stack.extend(contents.map_or(node.children(), |c| c.children()).iter());
+                .copied()
+                .filter(|&contents| doc.links(contents).is_some());
+            stack.extend(doc.children(contents.unwrap_or(id)));
         }
         drop(templates);
         drop(doc);
@@ -100,8 +100,7 @@ impl DomHandle {
             Err(_) => return Vec::new(),
         };
         doc.flush_slot_assignments();
-        doc.get_node(slot_id)
-            .and_then(|n| n.assigned_nodes())
+        doc.assigned_nodes(slot_id)
             .map(|v| {
                 v.iter()
                     .copied()
@@ -121,8 +120,7 @@ impl DomHandle {
             Err(_) => return -1,
         };
         doc.flush_slot_assignments();
-        doc.get_node(node_id)
-            .and_then(|n| n.assigned_slot())
+        doc.assigned_slot(node_id)
             .map(|id| self.external_node_id_i32(id))
             .unwrap_or(-1)
     }
@@ -136,8 +134,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -1,
         };
-        doc.get_node(node_id)
-            .and_then(|n| n.containing_shadow_root_id())
+        doc.containing_shadow_root_id(node_id)
             .map(|id| self.external_node_id_i32(id))
             .unwrap_or(-1)
     }
@@ -148,22 +145,24 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return vec![-1; node_ids.len()],
         };
-        let root = doc.root_node().id();
+        let root = doc.root();
         let mut out = Vec::with_capacity(node_ids.len());
         for external in node_ids {
             let Some(mut cur) = self.resolve_node_id(external) else {
                 out.push(-2);
                 continue;
             };
-            if doc.get_node(cur).is_none() {
+            if doc.links(cur).is_none() {
                 out.push(-2);
                 continue;
             }
             for _ in 0..100_000 {
-                let Some(node) = doc.get_node(cur) else { break };
-                if let Some(p) = node.parent_id() {
+                let Some(links) = doc.links(cur).copied() else {
+                    break;
+                };
+                if let Some(p) = links.parent {
                     cur = p;
-                } else if let Some(d) = node.shadow_root_data() {
+                } else if let Some(d) = doc.shadow_root_data(cur) {
                     cur = d.host;
                 } else {
                     break;
@@ -188,8 +187,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -1,
         };
-        doc.get_node(node_id)
-            .and_then(|n| n.shadow_root_data())
+        doc.shadow_root_data(node_id)
             .map(|d| self.external_node_id_i32(d.host))
             .unwrap_or(-1)
     }

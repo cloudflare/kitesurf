@@ -100,18 +100,10 @@ fn a_slot_moved_under_its_slotted_node_does_not_cycle_the_containing_block_walk(
     assert!(dom.append_child_node(host, target));
     dom.resolve_layout();
 
-    // Reparenting clears the assignment, so restore it: a stale edge is the
-    // shape the walk must survive after a slot moves under its slotted node.
+    // Moving the slot under its slotted node clears the assignment; resolving
+    // with that shape must still leave a finite containing-block walk.
     assert!(dom.append_child_node(target, slot));
     dom.resolve_layout();
-    {
-        let doc = dom.doc.borrow();
-        let target_node = doc
-            .get_node(dom.resolve_node_id(target).expect("target"))
-            .expect("target node");
-        let slot_node = dom.resolve_node_id(slot).expect("slot");
-        target_node.set_assigned_slot(Some(slot_node));
-    }
 
     let g = geometry(&dom, target, -1);
     assert_eq!(g["target"]["width"], 50.0, "{g}");

@@ -8,10 +8,9 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use blitz_dom::node::{Attribute, ChildIds};
-use blitz_dom::{BaseDocument, Node, NodeData};
-use blitz_traits::NodeId;
 use wasm_bindgen::prelude::*;
+use wave_dom::element::{AttrEntry, ElementData, NamespaceId};
+use wave_dom::{Document, NodeId, NodeKind};
 
 use crate::dom::tree::{serialized_children, TemplateContents};
 use crate::DomHandle;
@@ -41,7 +40,7 @@ struct AttrName<'a> {
 type ScriptedNames<'a> = HashMap<(NodeId, &'a str), AttrName<'a>>;
 
 enum Step<'a> {
-    Open(&'a Node),
+    Open(NodeId),
     Close {
         prefix: Cow<'a, str>,
         local: &'a str,
@@ -50,7 +49,7 @@ enum Step<'a> {
 }
 
 struct XmlWriter<'a> {
-    doc: &'a BaseDocument,
+    doc: &'a Document,
     templates: &'a TemplateContents,
     scripted: &'a ScriptedNames<'a>,
     // Each prefix in scope with its namespace, innermost last; "" is the default namespace.
@@ -63,10 +62,40 @@ struct XmlWriter<'a> {
     out: String,
 }
 
+fn builtin_ns_str(ns: NamespaceId) -> &'static str {
+    match ns {
+        NamespaceId::Html => XHTML_NS,
+        NamespaceId::Svg => "http://www.w3.org/2000/svg",
+        NamespaceId::MathMl => "http://www.w3.org/1998/Math/MathML",
+        NamespaceId::XLink => "http://www.w3.org/1999/xlink",
+        NamespaceId::Xml => XML_NS,
+        NamespaceId::Xmlns => XMLNS_NS,
+        NamespaceId::None | NamespaceId::Custom => "",
+    }
+}
+
+fn element_ns<'a>(data: &'a ElementData) -> &'a str {
+    match data.ns {
+        NamespaceId::Custom => data.custom_namespace().map_or("", |ns| &**ns),
+        other => builtin_ns_str(other),
+    }
+}
+
+fn attr_ns<'a>(doc: &'a Document, node: NodeId, attr_index: usize, attr: &AttrEntry) -> &'a str {
+    if attr.ns != NamespaceId::Custom {
+        return builtin_ns_str(attr.ns);
+    }
+    let Some(el) = doc.element(node) else {
+        return "";
+    };
+    let slot = el.attr_start.saturating_add(attr_index as u32);
+    doc.attr_pool().custom_attr_ns(slot).map_or("", |ns| &**ns)
+}
+
 impl<'a> XmlWriter<'a> {
     // An explicit stack, not recursion, as in the HTML writer: a deeply nested DOM overflows
     // the wasm call stack.
-    fn write(mut self, node: &'a Node) -> String {
+    fn write(mut self, node: NodeId) -> String {
         let mut stack = vec![Step::Open(node)];
         while let Some(step) = stack.pop() {
             match step {
@@ -86,10 +115,13 @@ impl<'a> XmlWriter<'a> {
         self.out
     }
 
-    fn attr_name(&self, node: NodeId, attr: &'a Attribute) -> AttrName<'a> {
-        let local: &str = &attr.name.local;
-        let ns: &str = attr.namespace();
-        let prefix = attr.prefix().map_or("", |prefix| &**prefix);
+    fn attr_name(&self, node: NodeId, attr_index: usize, attr: &'a AttrEntry) -> AttrName<'a> {
+        let local: &'a str = &attr.local;
+        let ns: &'a str = attr_ns(self.doc, node, attr_index, attr);
+        let prefix = self
+            .doc
+            .attr_prefix(node, attr_index)
+            .map_or("", |prefix| &**prefix);
         if prefix.is_empty() && ns.is_empty() {
             if let Some(&scripted) = self.scripted.get(&(node, local)) {
                 return scripted;
@@ -175,39 +207,56 @@ impl<'a> XmlWriter<'a> {
         }
     }
 
-    fn push_children(&self, children: ChildIds<'a>, stack: &mut Vec<Step<'a>>) {
-        for id in children.iter().rev() {
-            if let Some(child) = self.doc.get_node(id) {
-                stack.push(Step::Open(child));
-            }
+    fn push_children(&self, parent: NodeId, stack: &mut Vec<Step<'a>>) {
+        let mut child = self.doc.last_child(parent);
+        while let Some(id) = child {
+            child = self.doc.prev_sibling(id);
+            stack.push(Step::Open(id));
         }
     }
 
-    fn open(&mut self, node: &'a Node, stack: &mut Vec<Step<'a>>) {
-        let data = match &node.data {
-            NodeData::Document(_) | NodeData::ShadowRoot(_) => {
-                return self.push_children(node.children(), stack);
+    fn open(&mut self, node: NodeId, stack: &mut Vec<Step<'a>>) {
+        let doc = self.doc;
+        let Some(links) = doc.links(node) else {
+            return;
+        };
+        match links.kind {
+            NodeKind::Document | NodeKind::ShadowRoot => {
+                return self.push_children(node, stack);
             }
-            NodeData::Comment { contents } => {
+            NodeKind::Comment => {
+                let Some(text) = doc.text(node) else {
+                    return;
+                };
                 self.out.push_str("<!--");
-                self.out.push_str(contents);
+                self.out.push_str(text);
                 return self.out.push_str("-->");
             }
-            NodeData::Text(text) => return escape_text(&text.content, &mut self.out),
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data,
+            NodeKind::Text => {
+                let Some(text) = doc.text(node) else {
+                    return;
+                };
+                return escape_text(text, &mut self.out);
+            }
+            NodeKind::Element => {}
+            _ => return,
+        }
+        let Some(data) = doc.element(node) else {
+            return;
         };
-        let ns: &'a str = data.namespace();
-        let local: &'a str = &data.name.local;
+        let ns: &'a str = element_ns(data);
+        let local: &'a str = &data.local_name;
         let saved = self.bindings.len();
-        let id = node.id();
+        let id = node;
+        let attrs = doc.attr_pool().attrs(data);
 
         // A carried prefixed declaration always binds; a default one, or a plain xmlns attribute,
         // binds only when it names the element's own namespace.
         let mut default_carried = false;
         let mut own_prefixed: Vec<(&'a str, &'a str)> = Vec::new();
-        for attr in data.attrs.iter() {
-            let name = self.attr_name(id, attr);
-            let value = attr.value.as_str();
+        for (index, attr) in attrs.iter().enumerate() {
+            let name = self.attr_name(id, index, attr);
+            let value = doc.strings().get(attr.value);
             if name.ns == XMLNS_NS && name.prefix == "xmlns" {
                 self.bindings.push((Cow::Borrowed(name.local), value));
                 own_prefixed.push((name.local, value));
@@ -261,9 +310,9 @@ impl<'a> XmlWriter<'a> {
             }
         }
 
-        for attr in data.attrs.iter() {
-            let name = self.attr_name(id, attr);
-            let value = attr.value.as_str();
+        for (index, attr) in attrs.iter().enumerate() {
+            let name = self.attr_name(id, index, attr);
+            let value = doc.strings().get(attr.value);
             let written: Cow<'a, str> = if name.ns == XMLNS_NS {
                 if name.prefix.is_empty() && value != ns {
                     continue; // Chrome drops a default declaration that names another namespace.
@@ -283,8 +332,12 @@ impl<'a> XmlWriter<'a> {
             self.out.push('"');
         }
 
-        let children = serialized_children(self.doc, self.templates, node, &mut self.entered);
-        let Some(children) = children.filter(|children| !children.is_empty()) else {
+        let children =
+            serialized_children(doc, self.templates, node, &mut self.entered).filter(|&parent| {
+                doc.links(parent)
+                    .is_some_and(|links| links.first_child.is_some())
+            });
+        let Some(children_parent) = children else {
             if ns != XHTML_NS {
                 self.out.push_str("/>");
             } else if SELF_CLOSING.contains(&local) {
@@ -303,7 +356,7 @@ impl<'a> XmlWriter<'a> {
             local,
             bindings: saved,
         });
-        self.push_children(children, stack);
+        self.push_children(children_parent, stack);
     }
 }
 
@@ -346,9 +399,9 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return String::new(),
         };
-        let Some(node) = doc.get_node(internal_id) else {
+        if doc.links(internal_id).is_none() {
             return String::new();
-        };
+        }
         let scripted: ScriptedNames = scripted_names
             .lines()
             .filter_map(|line| {
@@ -373,6 +426,6 @@ impl DomHandle {
             entered: Vec::new(),
             out: String::new(),
         };
-        writer.write(node)
+        writer.write(internal_id)
     }
 }

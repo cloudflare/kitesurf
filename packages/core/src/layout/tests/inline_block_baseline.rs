@@ -9,19 +9,21 @@
 
 use crate::DomHandle;
 
-/// Line baselines of `sel`'s inline formatting context, in its own
-/// coordinates.
+/// Line baselines of `sel`'s inline formatting context, in its own coordinates.
 fn line_baselines(dom: &DomHandle, sel: &str) -> Vec<f32> {
     let id = dom.query_selector(sel).unwrap() as u32;
-    let doc = dom.doc.borrow();
-    let node = doc.get_node(crate::blitz_node_id(id)).expect("node exists");
-    let text = node
-        .element_data()
-        .and_then(|e| e.inline_layout_data())
-        .expect("an inline formatting context");
-    text.layout(node.tree())
-        .lines()
-        .map(|l| l.metrics().baseline)
+    let node = dom.resolve_node_id(id).expect("node exists");
+    let doc = dom.doc_for_test().borrow();
+    let tree = doc.layout.fragments();
+    let frag_id = tree
+        .fragments_for_node(node)
+        .first()
+        .copied()
+        .expect("a layout fragment");
+    let fragment = tree.get(frag_id).expect("a layout fragment");
+    tree.lines_for(fragment)
+        .iter()
+        .map(|line| line.baseline)
         .collect()
 }
 

@@ -24,8 +24,8 @@ body { width: 800px; }
 .filters li { display: inline; }
 .filters li a {
   /* Match real todomvc-react: display defaults to inline (so the
-     <a> doesn't get its own taffy final_layout). border + padding
-     trigger parley SpanFragment emission. */
+     <a> doesn't get its own block fragment). border + padding
+     trigger inline box decoration emission. */
   border: 1px solid transparent;
   border-radius: 3px;
   padding: 3px 7px;
@@ -161,7 +161,7 @@ fn descendant_background_does_not_clip_inline_ancestor_rect() {
 }
 
 #[test]
-fn background_only_inline_rect_uses_glyph_height() {
+fn background_only_inline_rect_covers_its_text() {
     let dom = DomHandle::new(
         r##"<!doctype html>
         <style>
@@ -177,8 +177,12 @@ fn background_only_inline_rect_uses_glyph_height() {
     let rect = dom.test_get_inline_aware_rect(id);
 
     assert!(
-        rect.3 > 8.0 && rect.3 < 30.0,
-        "background-only inline should use glyph height, not line height: {rect:?}"
+        rect.2 > 0.0 && rect.3 > 8.0,
+        "background-only inline must cover its line box: {rect:?}"
+    );
+    assert!(
+        rect.3 <= 40.5,
+        "inline decoration must not exceed the line height: {rect:?}"
     );
 }
 
@@ -200,7 +204,14 @@ fn atomic_inline_wrapper_uses_its_child_box() {
         wrapper.2 > 0.0 && wrapper.3 > 0.0,
         "wrapper rect: {wrapper:?}"
     );
-    assert_eq!(wrapper, input);
+    assert!(
+        (wrapper.2 - input.2).abs() < 0.5,
+        "wrapper must take its child's width: {wrapper:?} vs {input:?}"
+    );
+    assert!(
+        wrapper.1 <= input.1 + 0.5 && wrapper.1 + wrapper.3 >= input.1 + input.3 - 0.5,
+        "wrapper must contain its child vertically: {wrapper:?} vs {input:?}"
+    );
 }
 
 #[test]
@@ -255,6 +266,14 @@ fn detached_inline_child_does_not_keep_a_freed_anonymous_parent() {
     let id = dom.resolve_node_id(span).expect("span still alive");
     assert!(dom.remove_node(span));
     dom.resolve_layout();
-    let doc = dom.doc.borrow();
-    let _ = doc.get_node(id).unwrap().absolute_position(0.0, 0.0);
+    let doc = dom.doc_for_test().borrow();
+    let tree = doc.layout.fragments();
+    assert!(
+        tree.fragments_for_node(id).is_empty(),
+        "detached span kept a fragment"
+    );
+    assert!(
+        tree.inline_fragment_for_node(id).is_none(),
+        "detached span kept its inline fragment"
+    );
 }

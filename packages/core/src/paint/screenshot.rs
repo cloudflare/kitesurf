@@ -7,10 +7,11 @@
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use std::ops::Range;
 #[cfg(feature = "blitz")]
-use wasm_bindgen::prelude::*;
-
+use anyrender::PaintScene as _;
 #[cfg(feature = "blitz")]
-use crate::resources::fonts::get_or_init_font_context;
+use kurbo::Shape as _;
+#[cfg(feature = "blitz")]
+use wasm_bindgen::prelude::*;
 
 const JPEG_444_QUALITY_THRESHOLD: u8 = 90;
 const JPEG_420_MCU_EDGE_PIXELS: u32 = 16;
@@ -44,7 +45,7 @@ impl ImageFormat {
 
 #[cfg(feature = "blitz")]
 pub(crate) fn paint_document_to_image(
-    document: &mut blitz_dom::BaseDocument,
+    document: &mut crate::wave_doc::WaveDoc,
     width: u32,
     height: u32,
     format: ImageFormat,
@@ -55,11 +56,10 @@ pub(crate) fn paint_document_to_image(
 
 /// Paint a viewport-sized slice of a resolved document.
 /// Scroll offsets are document-space CSS pixels; the painter translates the root
-/// by their negatives. Use `set_viewport_scroll` because `paint_scene_bounded`
-/// offsets move content the other way. Over-budget SVG layers are skipped, not errors.
+/// by their negatives. Over-budget SVG layers are skipped, not errors.
 #[cfg(feature = "blitz")]
 pub(crate) fn paint_document_to_image_scrolled(
-    document: &mut blitz_dom::BaseDocument,
+    document: &mut crate::wave_doc::WaveDoc,
     width: u32,
     height: u32,
     format: ImageFormat,
@@ -67,43 +67,63 @@ pub(crate) fn paint_document_to_image_scrolled(
     scroll: (u32, u32),
     omit_background: bool,
 ) -> Result<Vec<u8>, String> {
-    use anyrender::{ImageRenderer as _, PaintScene as _};
+    use anyrender::ImageRenderer as _;
     use anyrender_vello_cpu::VelloCpuImageRenderer;
-    use blitz_dom::util::Color;
-    use blitz_paint::paint_scene_bounded;
-    use peniko::kurbo::Rect;
-    use peniko::Fill;
+    use kurbo::Affine;
+    use wave_layout::geometry::PhysicalRect;
 
-    let scale: f64 = 1.0;
+    use crate::paint::render::{has_evicted_inline, root_scroll};
+    use crate::paint::scene_record::RecordingScene;
+    use crate::wave_doc::WaveDoc;
+
     let render_w = width;
     let render_h = height;
     let (scroll_x, scroll_y) = scroll;
-
-    document.set_viewport_scroll(blitz_dom::Point {
-        x: scroll_x as f64,
-        y: scroll_y as f64,
-    });
-
     let effective_omit_bg =
         omit_background && matches!(format, ImageFormat::Png | ImageFormat::Webp);
 
+    let entry_scroll = root_scroll(document);
+    let entry_keep = document.layout.inline_keep_extent();
+    document
+        .layout
+        .set_inline_keep_extent(Some((0.0, f32::INFINITY)));
+    document
+        .layout
+        .set_page_scroll(scroll_x as f32, scroll_y as f32);
+    {
+        let WaveDoc {
+            dom, layout, text, ..
+        } = document;
+        if has_evicted_inline(layout.fragments()) {
+            layout.layout_document_incremental(dom, text);
+        }
+        layout.ensure_visible_inline_shaped(dom, text);
+    }
+
+    let mut recording = RecordingScene::for_replay();
+    let clip = PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width: render_w as f32,
+        height: render_h as f32,
+    };
+    document.paint_into_recording_scene(&mut recording, clip, effective_omit_bg);
+    recording.set_viewport(render_w, render_h, scroll_x, scroll_y);
+    recording.set_render_region(scroll_y, render_h);
+    let fonts = recording.drain_font_bytes();
+    let framed = recording.finish_framed();
+
+    document
+        .layout
+        .set_page_scroll(entry_scroll.x, entry_scroll.y);
+    document.layout.set_inline_keep_extent(entry_keep);
+
+    let scene = build_screenshot_scene(&framed, &fonts)?;
     let buffer_size = (render_w as usize) * (render_h as usize) * 4;
     let mut buffer = vec![0u8; buffer_size];
     let mut renderer = VelloCpuImageRenderer::new(render_w, render_h);
     renderer.render(
-        |scene| {
-            if !effective_omit_bg {
-                scene.fill(
-                    Fill::NonZero,
-                    Default::default(),
-                    Color::WHITE,
-                    Default::default(),
-                    &Rect::new(0.0, 0.0, render_w as f64, render_h as f64),
-                    anyrender::AntiAliasing::Enabled,
-                );
-            }
-            paint_scene_bounded(scene, document, scale, render_w, render_h, 0, 0);
-        },
+        |painter| scene.replay(painter, Affine::IDENTITY),
         &mut buffer,
     );
 
@@ -113,6 +133,620 @@ pub(crate) fn paint_document_to_image_scrolled(
         ImageFormat::Webp => encode_webp(&buffer, render_w, render_h),
         ImageFormat::Rgba => encode_png(&buffer, render_w, render_h),
     }
+}
+
+#[cfg(feature = "blitz")]
+fn build_screenshot_scene(
+    framed: &[u8],
+    fonts: &[(u64, peniko::Blob<u8>, u32)],
+) -> Result<anyrender::Scene, String> {
+    use peniko::FontData;
+
+    use crate::paint::scene_decode;
+    use crate::paint::scene_replay::decode_inline_images;
+
+    let header = scene_decode::parse_header(framed).map_err(|e| e.to_string())?;
+    let mut resources =
+        scene_decode::parse_resources(framed, &header).map_err(|e| e.to_string())?;
+    let images = decode_inline_images(&mut resources);
+    let font_map: std::collections::HashMap<u64, FontData> = fonts
+        .iter()
+        .map(|(key, blob, index)| (*key, FontData::new(blob.clone(), *index)))
+        .collect();
+    let mut scene = anyrender::Scene::new();
+    let mut visitor = ScreenshotReplay {
+        scene: &mut scene,
+        images: &images,
+        fonts: &font_map,
+        font_meta: &resources.font_meta,
+        path: kurbo::BezPath::new(),
+        pending_filter: None,
+        pending_backdrop: None,
+        aliased: false,
+    };
+    scene_decode::decode(framed, &mut visitor).map_err(|e| e.to_string())?;
+    Ok(scene)
+}
+
+#[cfg(feature = "blitz")]
+struct ScreenshotReplay<'a> {
+    scene: &'a mut anyrender::Scene,
+    images: &'a std::collections::HashMap<u64, peniko::ImageData>,
+    fonts: &'a std::collections::HashMap<u64, peniko::FontData>,
+    font_meta: &'a std::collections::HashMap<u32, crate::paint::scene_decode::DecodedFontMeta>,
+    path: kurbo::BezPath,
+    pending_filter: Option<Vec<crate::paint::scene_decode::DecodedFilterEffect>>,
+    pending_backdrop: Option<Vec<crate::paint::scene_decode::DecodedFilterEffect>>,
+    aliased: bool,
+}
+
+#[cfg(feature = "blitz")]
+impl ScreenshotReplay<'_> {
+    fn take_aa(&mut self) -> anyrender::AntiAliasing {
+        if std::mem::take(&mut self.aliased) {
+            anyrender::AntiAliasing::Disabled
+        } else {
+            anyrender::AntiAliasing::Enabled
+        }
+    }
+
+    fn fill_with_paint(
+        &mut self,
+        rule: peniko::Fill,
+        t: kurbo::Affine,
+        brush_transform: Option<kurbo::Affine>,
+        paint: &crate::paint::scene_decode::DecodedPaint,
+        path: &impl kurbo::Shape,
+        aa: anyrender::AntiAliasing,
+    ) {
+        use crate::paint::scene_decode::DecodedPaint;
+        use peniko::ImageBrush;
+        match paint {
+            DecodedPaint::Solid { r, g, b, a } => {
+                self.scene.fill(
+                    rule,
+                    t,
+                    peniko::Color::from_rgba8(*r, *g, *b, *a),
+                    None,
+                    path,
+                    aa,
+                );
+            }
+            DecodedPaint::Gradient(g) => {
+                let gradient = decoded_gradient(g);
+                self.scene
+                    .fill(rule, t, &gradient, brush_transform, path, aa);
+            }
+            DecodedPaint::Image { content_hash } => {
+                if let Some(image) = self.images.get(content_hash) {
+                    let brush = ImageBrush {
+                        image: image.clone(),
+                        sampler: image_sampler(),
+                    };
+                    self.scene
+                        .fill(rule, t, brush.as_ref(), brush_transform, path, aa);
+                }
+            }
+            DecodedPaint::Pattern { .. } => {}
+        }
+    }
+}
+
+#[cfg(feature = "blitz")]
+impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
+    fn on_layer_filter(&mut self, effects: &[crate::paint::scene_decode::DecodedFilterEffect]) {
+        self.pending_filter = Some(effects.to_vec());
+    }
+
+    fn on_backdrop_filter(&mut self, effects: &[crate::paint::scene_decode::DecodedFilterEffect]) {
+        self.pending_backdrop = Some(effects.to_vec());
+    }
+
+    fn on_push_layer(
+        &mut self,
+        blend_mix: u8,
+        blend_compose: u8,
+        alpha: f32,
+        transform: crate::paint::scene_decode::DecodedTransform,
+        clip_path: &[crate::paint::scene_decode::DecodedPathEl],
+    ) {
+        use peniko::{BlendMode, Fill};
+        let blend = BlendMode::new(mix_from_u8(blend_mix), compose_from_u8(blend_compose));
+        fill_bez_path(&mut self.path, clip_path);
+        let bounds = self.path.bounding_box();
+        let filter = self
+            .pending_filter
+            .take()
+            .and_then(|effects| build_filter(&effects, bounds))
+            .map(std::sync::Arc::new);
+        let backdrop = self
+            .pending_backdrop
+            .take()
+            .and_then(|effects| build_filter(&effects, bounds))
+            .map(std::sync::Arc::new);
+        self.scene.push_layer(
+            Fill::NonZero,
+            blend,
+            alpha,
+            affine(transform),
+            &self.path,
+            filter,
+            backdrop,
+        );
+    }
+
+    fn on_push_clip_layer(
+        &mut self,
+        transform: crate::paint::scene_decode::DecodedTransform,
+        clip_path: &[crate::paint::scene_decode::DecodedPathEl],
+    ) {
+        use peniko::Fill;
+        fill_bez_path(&mut self.path, clip_path);
+        self.scene
+            .push_clip_layer(Fill::NonZero, affine(transform), &self.path);
+    }
+
+    fn on_pop_layer(&mut self) {
+        self.scene.pop_layer();
+    }
+
+    fn on_fill(
+        &mut self,
+        fill_rule: crate::paint::scene_decode::DecodedFillRule,
+        transform: crate::paint::scene_decode::DecodedTransform,
+        brush_transform: Option<crate::paint::scene_decode::DecodedTransform>,
+        paint: crate::paint::scene_decode::DecodedPaint,
+        path: &[crate::paint::scene_decode::DecodedPathEl],
+    ) {
+        use crate::paint::scene_decode::DecodedFillRule;
+        use peniko::Fill;
+        let rule = match fill_rule {
+            DecodedFillRule::NonZero => Fill::NonZero,
+            DecodedFillRule::EvenOdd => Fill::EvenOdd,
+        };
+        let aa = self.take_aa();
+        let mut p = std::mem::take(&mut self.path);
+        fill_bez_path(&mut p, path);
+        self.fill_with_paint(
+            rule,
+            affine(transform),
+            brush_transform.map(affine),
+            &paint,
+            &p,
+            aa,
+        );
+        self.path = p;
+    }
+
+    fn on_stroke(
+        &mut self,
+        width: f32,
+        miter_limit: f32,
+        cap: crate::paint::scene_decode::DecodedCap,
+        join: crate::paint::scene_decode::DecodedJoin,
+        dash_offset: f32,
+        dashes: &[f32],
+        transform: crate::paint::scene_decode::DecodedTransform,
+        brush_transform: Option<crate::paint::scene_decode::DecodedTransform>,
+        paint: crate::paint::scene_decode::DecodedPaint,
+        path: &[crate::paint::scene_decode::DecodedPathEl],
+    ) {
+        use crate::paint::scene_decode::{DecodedCap, DecodedJoin, DecodedPaint};
+        use peniko::ImageBrush;
+        let kcap = match cap {
+            DecodedCap::Butt => kurbo::Cap::Butt,
+            DecodedCap::Round => kurbo::Cap::Round,
+            DecodedCap::Square => kurbo::Cap::Square,
+        };
+        let kjoin = match join {
+            DecodedJoin::Miter => kurbo::Join::Miter,
+            DecodedJoin::Round => kurbo::Join::Round,
+            DecodedJoin::Bevel => kurbo::Join::Bevel,
+        };
+        let mut style = kurbo::Stroke::new(f64::from(width))
+            .with_caps(kcap)
+            .with_join(kjoin)
+            .with_miter_limit(f64::from(miter_limit));
+        if !dashes.is_empty() {
+            style = style.with_dashes(f64::from(dash_offset), dashes.iter().map(|d| f64::from(*d)));
+        }
+        fill_bez_path(&mut self.path, path);
+        let t = affine(transform);
+        let bt = brush_transform.map(affine);
+        let aa = self.take_aa();
+        match &paint {
+            DecodedPaint::Solid { r, g, b, a } => {
+                self.scene.stroke(
+                    &style,
+                    t,
+                    peniko::Color::from_rgba8(*r, *g, *b, *a),
+                    None,
+                    &self.path,
+                    aa,
+                );
+            }
+            DecodedPaint::Gradient(g) => {
+                let gradient = decoded_gradient(g);
+                self.scene.stroke(&style, t, &gradient, bt, &self.path, aa);
+            }
+            DecodedPaint::Image { content_hash } => {
+                if let Some(image) = self.images.get(content_hash) {
+                    let brush = ImageBrush {
+                        image: image.clone(),
+                        sampler: image_sampler(),
+                    };
+                    self.scene
+                        .stroke(&style, t, brush.as_ref(), bt, &self.path, aa);
+                }
+            }
+            DecodedPaint::Pattern { .. } => {}
+        }
+    }
+
+    fn on_glyph_run(
+        &mut self,
+        font_id: u32,
+        font_size: f32,
+        normalized_coords: &[i16],
+        transform: crate::paint::scene_decode::DecodedTransform,
+        paint: crate::paint::scene_decode::DecodedPaint,
+        glyphs: &[(u32, f32, f32)],
+    ) {
+        use crate::paint::scene_decode::DecodedPaint;
+        use crate::paint::scene_record::font_data_key;
+        use anyrender::GlyphPixelSnap;
+        use peniko::Fill;
+        let Some(meta) = self.font_meta.get(&font_id) else {
+            return;
+        };
+        let Some(font) = self
+            .fonts
+            .get(&font_data_key(meta.blob_hash, meta.face_index))
+        else {
+            return;
+        };
+        let glyph_iter = glyphs.iter().map(|(id, x, y)| anyrender::Glyph {
+            id: *id,
+            x: *x,
+            y: *y,
+        });
+        let t = affine(transform);
+        let DecodedPaint::Solid { r, g, b, a } = paint else {
+            return;
+        };
+        self.scene.draw_glyphs(
+            font,
+            font_size,
+            GlyphPixelSnap::Hinted,
+            normalized_coords,
+            kurbo::Vec2::ZERO,
+            Fill::NonZero,
+            peniko::Color::from_rgba8(r, g, b, a),
+            1.0,
+            t,
+            None,
+            glyph_iter,
+            anyrender::AntiAliasing::Enabled,
+        );
+    }
+
+    fn on_box_shadow(
+        &mut self,
+        transform: crate::paint::scene_decode::DecodedTransform,
+        shadow: &crate::paint::scene_decode::DecodedBoxShadow,
+    ) {
+        use crate::paint::scene_decode::DecodedBoxShadowKind;
+        use anyrender::{BoxShadowKind, NonUniformRoundedRect, NonUniformRoundedRectRadii};
+        let [x0, y0, x1, y1] = shadow.rect.map(f64::from);
+        let r = shadow.radii.map(f64::from);
+        let box_shape = NonUniformRoundedRect::new(
+            kurbo::Rect::new(x0, y0, x1, y1),
+            NonUniformRoundedRectRadii {
+                top_left: kurbo::Vec2::new(r[0], r[1]),
+                top_right: kurbo::Vec2::new(r[2], r[3]),
+                bottom_right: kurbo::Vec2::new(r[4], r[5]),
+                bottom_left: kurbo::Vec2::new(r[6], r[7]),
+            },
+        );
+        let (cr, cg, cb, ca) = shadow.rgba;
+        self.scene.draw_box_shadow(
+            affine(transform),
+            &box_shape,
+            kurbo::Vec2::new(f64::from(shadow.offset.0), f64::from(shadow.offset.1)),
+            f64::from(shadow.spread),
+            f64::from(shadow.std_dev),
+            peniko::Color::from_rgba8(cr, cg, cb, ca),
+            match shadow.kind {
+                DecodedBoxShadowKind::Outset => BoxShadowKind::Outset,
+                DecodedBoxShadowKind::OutsetUnclipped => BoxShadowKind::OutsetUnclipped,
+                DecodedBoxShadowKind::Inset => BoxShadowKind::Inset,
+            },
+        );
+    }
+
+    fn on_push_mask_layer(
+        &mut self,
+        mode: crate::paint::scene_decode::DecodedMaskMode,
+        transform: crate::paint::scene_decode::DecodedTransform,
+        clip_path: &[crate::paint::scene_decode::DecodedPathEl],
+    ) {
+        use crate::paint::scene_decode::DecodedMaskMode;
+        use peniko::Fill;
+        let mode = match mode {
+            DecodedMaskMode::Alpha => anyrender::MaskMode::Alpha,
+            DecodedMaskMode::Luminance => anyrender::MaskMode::Luminance,
+        };
+        fill_bez_path(&mut self.path, clip_path);
+        self.scene
+            .push_mask_layer(Fill::NonZero, mode, affine(transform), &self.path);
+    }
+
+    fn on_aliased(&mut self) {
+        self.aliased = true;
+    }
+
+    fn on_glyph_text(&mut self, _text: &str, _glyph_ranges: &[core::ops::Range<usize>]) {}
+}
+
+#[cfg(feature = "blitz")]
+fn affine(t: crate::paint::scene_decode::DecodedTransform) -> kurbo::Affine {
+    let c = t.0;
+    kurbo::Affine::new([
+        f64::from(c[0]),
+        f64::from(c[1]),
+        f64::from(c[2]),
+        f64::from(c[3]),
+        f64::from(c[4]),
+        f64::from(c[5]),
+    ])
+}
+
+#[cfg(feature = "blitz")]
+fn fill_bez_path(path: &mut kurbo::BezPath, els: &[crate::paint::scene_decode::DecodedPathEl]) {
+    use crate::paint::scene_decode::DecodedPathEl;
+    path.truncate(0);
+    for el in els {
+        match *el {
+            DecodedPathEl::Move { x, y } => {
+                path.move_to(kurbo::Point::new(f64::from(x), f64::from(y)));
+            }
+            DecodedPathEl::Line { x, y } => {
+                path.line_to(kurbo::Point::new(f64::from(x), f64::from(y)));
+            }
+            DecodedPathEl::Quad { cx, cy, x, y } => {
+                path.quad_to(
+                    kurbo::Point::new(f64::from(cx), f64::from(cy)),
+                    kurbo::Point::new(f64::from(x), f64::from(y)),
+                );
+            }
+            DecodedPathEl::Curve {
+                c1x,
+                c1y,
+                c2x,
+                c2y,
+                x,
+                y,
+            } => {
+                path.curve_to(
+                    kurbo::Point::new(f64::from(c1x), f64::from(c1y)),
+                    kurbo::Point::new(f64::from(c2x), f64::from(c2y)),
+                    kurbo::Point::new(f64::from(x), f64::from(y)),
+                );
+            }
+            DecodedPathEl::Close => path.close_path(),
+        }
+    }
+}
+
+#[cfg(feature = "blitz")]
+fn mix_from_u8(v: u8) -> peniko::Mix {
+    use peniko::Mix::*;
+    match v {
+        1 => Multiply,
+        2 => Screen,
+        3 => Overlay,
+        4 => Darken,
+        5 => Lighten,
+        6 => ColorDodge,
+        7 => ColorBurn,
+        8 => HardLight,
+        9 => SoftLight,
+        10 => Difference,
+        11 => Exclusion,
+        12 => Hue,
+        13 => Saturation,
+        14 => Color,
+        15 => Luminosity,
+        _ => Normal,
+    }
+}
+
+#[cfg(feature = "blitz")]
+fn compose_from_u8(v: u8) -> peniko::Compose {
+    use peniko::Compose::*;
+    match v {
+        0 => Clear,
+        1 => Copy,
+        2 => Dest,
+        4 => DestOver,
+        5 => SrcIn,
+        6 => DestIn,
+        7 => SrcOut,
+        8 => DestOut,
+        9 => SrcAtop,
+        10 => DestAtop,
+        11 => Xor,
+        12 => Plus,
+        13 => PlusLighter,
+        _ => SrcOver,
+    }
+}
+
+#[cfg(feature = "blitz")]
+fn image_sampler() -> peniko::ImageSampler {
+    peniko::ImageSampler {
+        x_extend: peniko::Extend::Repeat,
+        y_extend: peniko::Extend::Repeat,
+        quality: peniko::ImageQuality::Medium,
+        alpha: 1.0,
+    }
+}
+
+#[cfg(feature = "blitz")]
+fn decoded_gradient(g: &crate::paint::scene_decode::DecodedGradient) -> peniko::Gradient {
+    use crate::paint::scene_decode::DecodedGradientKind;
+    use peniko::color::HueDirection;
+    use peniko::{
+        Extend, Gradient, GradientKind, InterpolationAlphaSpace, LinearGradientPosition,
+        RadialGradientPosition, SweepGradientPosition,
+    };
+    let kind = match g.kind {
+        DecodedGradientKind::Linear { start, end } => {
+            GradientKind::Linear(LinearGradientPosition {
+                start: kurbo::Point::new(f64::from(start.0), f64::from(start.1)),
+                end: kurbo::Point::new(f64::from(end.0), f64::from(end.1)),
+            })
+        }
+        DecodedGradientKind::Radial {
+            start_center,
+            start_radius,
+            end_center,
+            end_radius,
+        } => GradientKind::Radial(RadialGradientPosition {
+            start_center: kurbo::Point::new(f64::from(start_center.0), f64::from(start_center.1)),
+            start_radius,
+            end_center: kurbo::Point::new(f64::from(end_center.0), f64::from(end_center.1)),
+            end_radius,
+        }),
+        DecodedGradientKind::Sweep {
+            center,
+            start_angle,
+            end_angle,
+        } => GradientKind::Sweep(SweepGradientPosition {
+            center: kurbo::Point::new(f64::from(center.0), f64::from(center.1)),
+            start_angle,
+            end_angle,
+        }),
+    };
+    let extend = match g.extend {
+        1 => Extend::Repeat,
+        2 => Extend::Reflect,
+        _ => Extend::Pad,
+    };
+    let hue_direction = match g.hue_direction {
+        1 => HueDirection::Longer,
+        2 => HueDirection::Increasing,
+        3 => HueDirection::Decreasing,
+        _ => HueDirection::Shorter,
+    };
+    let interpolation_alpha_space = match g.interpolation_alpha_space {
+        1 => InterpolationAlphaSpace::Unpremultiplied,
+        _ => InterpolationAlphaSpace::Premultiplied,
+    };
+    let mut gradient = Gradient {
+        kind,
+        extend,
+        interpolation_cs: color_space_tag(g.interpolation_cs),
+        hue_direction,
+        interpolation_alpha_space,
+        stops: Default::default(),
+    };
+    gradient.stops.0.reserve(g.stops.len());
+    for stop in g.stops.iter() {
+        gradient.stops.0.push(peniko::ColorStop {
+            offset: stop.offset,
+            color: peniko::color::DynamicColor {
+                cs: color_space_tag(stop.cs),
+                flags: peniko::color::Flags::default(),
+                components: stop.components,
+            },
+        });
+    }
+    gradient
+}
+
+#[cfg(feature = "blitz")]
+fn color_space_tag(v: u8) -> peniko::color::ColorSpaceTag {
+    use peniko::color::ColorSpaceTag;
+    match v {
+        1 => ColorSpaceTag::LinearSrgb,
+        2 => ColorSpaceTag::Lab,
+        3 => ColorSpaceTag::Lch,
+        4 => ColorSpaceTag::Hsl,
+        5 => ColorSpaceTag::Hwb,
+        6 => ColorSpaceTag::Oklab,
+        7 => ColorSpaceTag::Oklch,
+        8 => ColorSpaceTag::DisplayP3,
+        9 => ColorSpaceTag::A98Rgb,
+        10 => ColorSpaceTag::ProphotoRgb,
+        11 => ColorSpaceTag::Rec2020,
+        12 => ColorSpaceTag::AcesCg,
+        13 => ColorSpaceTag::XyzD50,
+        14 => ColorSpaceTag::XyzD65,
+        15 => ColorSpaceTag::Aces2065_1,
+        _ => ColorSpaceTag::Srgb,
+    }
+}
+
+#[cfg(feature = "blitz")]
+fn build_filter(
+    effects: &[crate::paint::scene_decode::DecodedFilterEffect],
+    bounds: kurbo::Rect,
+) -> Option<anyrender::Filter> {
+    use crate::paint::scene_decode::DecodedFilterEffect;
+    use anyrender::filters::{EdgeMode, FilterEffect};
+    if effects.is_empty() {
+        return None;
+    }
+    let decode_edge = |mode: u8| -> EdgeMode {
+        match mode {
+            1 => EdgeMode::Wrap,
+            2 => EdgeMode::Mirror,
+            3 => EdgeMode::None,
+            _ => EdgeMode::Duplicate,
+        }
+    };
+    Some(anyrender::Filter::linear_list(
+        effects.iter().map(|effect| match *effect {
+            DecodedFilterEffect::GaussianBlur {
+                std_deviation,
+                edge_mode,
+            } => {
+                let mut e = FilterEffect::blur(std_deviation);
+                if let FilterEffect::GaussianBlur(ref mut b) = e {
+                    b.edge_mode = decode_edge(edge_mode);
+                }
+                e
+            }
+            DecodedFilterEffect::ColorMatrix { matrix } => {
+                let mut e = FilterEffect::opacity(1.0);
+                if let FilterEffect::ColorMatrix(ref mut cm) = e {
+                    cm.0 = matrix;
+                }
+                e
+            }
+            DecodedFilterEffect::DropShadow {
+                dx,
+                dy,
+                std_deviation,
+                rgba,
+                edge_mode,
+            } => {
+                let color = peniko::Color::from_rgba8(
+                    (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                );
+                let mut e = FilterEffect::drop_shadow(dx, dy, std_deviation, color);
+                if let FilterEffect::DropShadow(ref mut s) = e {
+                    s.edge_mode = decode_edge(edge_mode);
+                }
+                e
+            }
+        }),
+        bounds,
+    ))
 }
 
 #[cfg(feature = "blitz")]
@@ -150,43 +784,25 @@ fn try_render(
     format: ImageFormat,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
-    use blitz_dom::DocumentConfig;
-    use blitz_traits::shell::{ColorScheme, Viewport};
-    use std::sync::Arc;
-
-    let scale: f32 = 1.0;
-
     let resolved_base = match url::Url::parse(base_url) {
         Ok(u) if !u.cannot_be_a_base() => base_url.to_string(),
         _ => "https://kitesurf.local/".to_string(),
     };
 
-    let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
-
     // The HTML comes from a page DOM whose scripts ran, so its <noscript> content is text
     // and must stay inert when it is parsed again here.
-    let mut document = crate::parse_html_document(
-        html,
-        DocumentConfig {
-            base_url: Some(resolved_base),
-            net_provider: Some(net_provider),
-            viewport: Some(Viewport::new(width, height, scale, ColorScheme::Light)),
-            font_ctx: Some(get_or_init_font_context()),
-            ..Default::default()
-        },
-        true,
-    );
+    let mut document = crate::parse_html_document(html, &resolved_base, true, width, height, false);
 
-    document.as_mut().handle_messages();
+    document.handle_messages();
     #[cfg(test)]
     let _cascade_guard = crate::STYLE_CASCADE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    document.as_mut().resolve(0.0);
-    document.as_mut().handle_messages();
-    document.as_mut().resolve(0.0);
+    document.resolve_layout(0.0);
+    document.handle_messages();
+    document.resolve_layout(0.0);
 
-    paint_document_to_image(document.as_mut(), width, height, format, quality)
+    paint_document_to_image(&mut document, width, height, format, quality)
 }
 
 pub(crate) fn encode_webp(buffer: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {

@@ -40,9 +40,8 @@ fn setup(html: &str) -> (DomHandle, u32, u32) {
 /// means the element really was recascaded.
 fn style_ptr(dom: &DomHandle, id: u32) -> *const () {
     let kept = {
-        let doc = dom.doc.borrow();
-        let node = doc.get_node(crate::blitz_node_id(id)).expect("node exists");
-        node.primary_styles().map(|styles| (*styles).clone())
+        let doc = dom.doc_for_test().borrow();
+        doc.primary_styles(crate::wave_node_id(id))
     };
     match kept {
         Some(styles) => {

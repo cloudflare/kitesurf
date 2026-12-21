@@ -1571,7 +1571,7 @@ impl DocScanner {
         if pending.len() < self.next_sniff {
             return;
         }
-        match blitz_html::is_xhtml_document_prefix(pending) {
+        match wave_dom::is_xhtml_document_prefix(pending) {
             Some(is_xhtml) => self.start(is_xhtml),
             None => self.next_sniff = pending.len() * 2,
         }
@@ -1586,7 +1586,7 @@ impl DocScanner {
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn finish_scan(mut self) -> ScanResult {
         if let Some(pending) = &self.pending {
-            let is_xhtml = blitz_html::is_xhtml_document(pending);
+            let is_xhtml = wave_dom::is_xhtml_document(pending);
             self.start(is_xhtml);
         }
         self.tokenizer.end();
