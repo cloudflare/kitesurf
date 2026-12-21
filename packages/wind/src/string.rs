@@ -80,14 +80,11 @@ enum Pending {
     Rope(StringId, StringId),
 }
 
-impl Pending {
-    fn children(&self) -> [Option<StringId>; 2] {
-        match self {
-            Self::None => [None, None],
-            Self::Slice(parent) => [Some(*parent), None],
-            Self::Rope(left, right) => [Some(*left), Some(*right)],
-        }
-    }
+/// Work left while reading a rope. `Repeat` copies what was written since `start`, so a string
+/// doubled many times over is copied instead of being walked once for every repetition.
+enum Piece {
+    Text(StringId),
+    Repeat(usize),
 }
 
 /// String storage owning static ASCII ids and GC-managed dynamic strings.
@@ -284,71 +281,21 @@ impl StringArena {
         }
     }
 
-    /// Flattens a slice or rope in place, narrowing to Latin-1 whenever possible.
+    /// Flattens a slice or rope in place, narrowing to Latin-1 whenever possible. Only `id` gets
+    /// a flat copy: one for each inner rope takes quadratic memory when text grows by appending.
     pub fn flatten(&mut self, id: StringId) {
-        if !id.is_gc_managed() || self.get(id).is_none() {
+        if matches!(self.pending_of(id), Pending::None) {
             return;
         }
-        let mut stack = vec![(id, false)];
-        while let Some((current, expanded)) = stack.pop() {
-            let pending = self.pending_of(current);
-            if matches!(pending, Pending::None) {
-                continue;
-            }
-            if !expanded {
-                stack.push((current, true));
-                for child in pending.children().into_iter().flatten() {
-                    stack.push((child, false));
-                }
-                continue;
-            }
-            let Some(kind) = self.materialize(current, &pending) else {
-                continue;
-            };
-            let new_bytes = payload_bytes(&kind);
-            let mut old_bytes = 0usize;
-            if let Some(data) = self.get_mut(current) {
-                old_bytes = payload_bytes(&data.kind);
-                data.kind = kind;
-                data.hash = 0;
-            }
-            self.live_bytes = self.live_bytes.saturating_sub(old_bytes) + new_bytes;
+        let kind = kind_from_units(&self.code_units(id));
+        let new_bytes = payload_bytes(&kind);
+        let mut old_bytes = 0usize;
+        if let Some(data) = self.get_mut(id) {
+            old_bytes = payload_bytes(&data.kind);
+            data.kind = kind;
+            data.hash = 0;
         }
-    }
-
-    fn materialize(&self, id: StringId, pending: &Pending) -> Option<StringKind> {
-        match pending {
-            Pending::None => None,
-            Pending::Slice(parent) => {
-                let start_len = match self.get(id).map(|data| &data.kind) {
-                    Some(StringKind::Slice { start, len, .. }) => (*start, *len),
-                    _ => return None,
-                };
-                let units = self.flat_units(*parent)?;
-                let start = (start_len.0 as usize).min(units.len());
-                let end = start.saturating_add(start_len.1 as usize).min(units.len());
-                Some(kind_from_units(&units[start..end]))
-            }
-            Pending::Rope(left, right) => {
-                let left_units = self.flat_units(*left)?;
-                let right_units = self.flat_units(*right)?;
-                let mut units = Vec::with_capacity(left_units.len() + right_units.len());
-                units.extend_from_slice(&left_units);
-                units.extend_from_slice(&right_units);
-                Some(kind_from_units(&units))
-            }
-        }
-    }
-
-    fn flat_units(&self, id: StringId) -> Option<Vec<u16>> {
-        if !id.is_gc_managed() {
-            return Some(static_units(id));
-        }
-        match self.get(id).map(|data| &data.kind)? {
-            StringKind::Latin1(bytes) => Some(bytes.iter().map(|&byte| u16::from(byte)).collect()),
-            StringKind::Utf16(units) => Some(units.to_vec()),
-            _ => Some(self.code_units(id)),
-        }
+        self.live_bytes = self.live_bytes.saturating_sub(old_bytes) + new_bytes;
     }
 
     pub(crate) fn code_unit_at(&self, mut id: StringId, mut index: u32) -> Option<u16> {
@@ -403,8 +350,15 @@ impl StringArena {
     /// Resolves `id` into UTF-16 code units without mutating the arena.
     pub fn code_units(&self, id: StringId) -> Vec<u16> {
         let mut out = Vec::with_capacity(self.len(id) as usize);
-        let mut stack = vec![id];
-        while let Some(current) = stack.pop() {
+        let mut stack = vec![Piece::Text(id)];
+        while let Some(piece) = stack.pop() {
+            let current = match piece {
+                Piece::Text(current) => current,
+                Piece::Repeat(start) => {
+                    out.extend_from_within(start..);
+                    continue;
+                }
+            };
             if !current.is_gc_managed() {
                 out.extend(static_units(current));
                 continue;
@@ -420,9 +374,13 @@ impl StringArena {
                 StringKind::Slice { parent, start, len } => {
                     self.append_slice(&mut out, *parent, *start, *len);
                 }
+                StringKind::Rope { left, right, .. } if left == right => {
+                    stack.push(Piece::Repeat(out.len()));
+                    stack.push(Piece::Text(*left));
+                }
                 StringKind::Rope { left, right, .. } => {
-                    stack.push(*right);
-                    stack.push(*left);
+                    stack.push(Piece::Text(*right));
+                    stack.push(Piece::Text(*left));
                 }
             }
         }
@@ -519,7 +477,9 @@ fn payload_bytes(kind: &StringKind) -> usize {
     match kind {
         StringKind::Latin1(bytes) => bytes.len(),
         StringKind::Utf16(units) => units.len() * 2,
-        StringKind::Slice { .. } | StringKind::Rope { .. } => 0,
+        // Appending in a loop allocates only these. Left uncounted, they fill the memory
+        // before anything asks for a collection.
+        StringKind::Slice { .. } | StringKind::Rope { .. } => size_of::<JsStringData>(),
     }
 }
 
@@ -741,6 +701,39 @@ mod tests {
         assert_eq!(arena.children(joined), [Some(base), Some(cut)]);
         assert_eq!(arena.children(base), [None, None]);
         assert_eq!(arena.children(StringId(5)), [None, None]);
+    }
+
+    #[test]
+    fn text_built_by_appending_flattens_in_linear_memory() {
+        let mut arena = StringArena::new();
+        let mut text = arena.intern_latin1(b"start");
+        for index in 0..20_000u32 {
+            let piece = StringId(1 + 97 + index % 26);
+            text = arena.rope(text, piece);
+        }
+        let ropes = arena.live_bytes();
+        assert!(ropes >= 20_000 * size_of::<JsStringData>());
+        let units = arena.code_units(text);
+        arena.flatten(text);
+        assert!(arena.live_bytes() <= ropes + 20_005);
+        assert_eq!(arena.code_units(text), units);
+        assert_eq!((units.len(), units[5], units[30]), (20_005, 97, 122));
+        assert_eq!(arena.as_latin1(text).map(<[u8]>::len), Some(20_005));
+    }
+
+    #[test]
+    fn doubled_ropes_keep_their_order() {
+        let mut arena = StringArena::new();
+        let ab = arena.intern_latin1(b"ab");
+        let twice = arena.rope(ab, ab);
+        let tail = arena.rope(twice, StringId(1 + 99));
+        let nested = arena.rope(tail, tail);
+        let whole = arena.rope(twice, nested);
+        let expected = "ababababcababc";
+        assert_eq!(arena.to_rust_string_lossy(whole), expected);
+        arena.flatten(whole);
+        assert_eq!(arena.to_rust_string_lossy(whole), expected);
+        assert_eq!(arena.children(nested), [Some(tail), Some(tail)]);
     }
 
     #[test]
