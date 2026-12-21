@@ -1449,7 +1449,7 @@ fn apply_replaced_constraints(
     }
 }
 
-fn shrink_inline_size(
+pub(super) fn shrink_inline_size(
     ctx: &mut LayoutCtx<'_>,
     box_id: BoxId,
     cb_w: f32,
@@ -1475,7 +1475,7 @@ fn shrink_inline_size(
     size.max(intrinsic.min_content).max(0.0)
 }
 
-fn child_constraint_space(
+pub(super) fn child_constraint_space(
     cb: PhysicalRect,
     style: &BoxStyle,
     content_w: Option<f32>,

@@ -35,6 +35,8 @@ thread_local! {
     static PROBE_HEIGHTS: RefCell<
         FxHashMap<(BoxId, u32, u32, u32), (f32, Option<f32>, Option<f32>)>,
     > = RefCell::new(FxHashMap::default());
+    static OOF_SIZES: RefCell<FxHashMap<(BoxId, u32, u32), PhysicalSize>> =
+        RefCell::new(FxHashMap::default());
     static SUBGRID_NAMES: RefCell<FxHashMap<(BoxId, bool), Vec<Vec<String>>>> =
         RefCell::new(FxHashMap::default());
 }
@@ -47,6 +49,7 @@ impl GridDepthGuard {
             let value = depth.get();
             if value == 0 {
                 PROBE_HEIGHTS.with(|cache| cache.borrow_mut().clear());
+                OOF_SIZES.with(|cache| cache.borrow_mut().clear());
             }
             depth.set(value.saturating_add(1));
         });
@@ -3835,7 +3838,8 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
         let Some(node) = ctx.boxes.get(i.id) else {
             continue;
         };
-        let child_style = ctx.boxes.style_by_id(node.style_id);
+        let kind = node.kind;
+        let child_style = ctx.boxes.style_by_id(node.style_id).clone();
         let child_mode = child_style.writing_mode;
         let replaced = alignment_replaced(ctx, i.id);
         let (ja, ja_safe) = effective_safe(
@@ -3855,7 +3859,7 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
         let fixed = child_style.position == PositionKind::Fixed;
         let is_cb = if fixed { grid.fixed_cb } else { grid.abs_cb };
         let col_lines = oof_axis_lines(
-            child_style,
+            &child_style,
             Axis::Columns,
             grid.col_names,
             grid.explicit_cols,
@@ -3863,7 +3867,7 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
             grid.col_offset,
         );
         let row_lines = oof_axis_lines(
-            child_style,
+            &child_style,
             Axis::Rows,
             grid.row_names,
             grid.explicit_rows,
@@ -3927,8 +3931,8 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
         let (child_i, child_b) = oof_child_size(
             ctx,
             i.id,
-            child_style,
-            node.kind,
+            &child_style,
+            kind,
             grid.mode,
             grid.direction,
             cb_rect,
@@ -4058,9 +4062,10 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
         let Some(node) = ctx.boxes.get(candidate.box_id) else {
             continue;
         };
-        let s = ctx.boxes.style_by_id(node.style_id);
+        let kind = node.kind;
+        let s = ctx.boxes.style_by_id(node.style_id).clone();
         let col_lines = oof_axis_lines(
-            s,
+            &s,
             Axis::Columns,
             grid.col_names,
             grid.explicit_cols,
@@ -4068,7 +4073,7 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
             grid.col_offset,
         );
         let row_lines = oof_axis_lines(
-            s,
+            &s,
             Axis::Rows,
             grid.row_names,
             grid.explicit_rows,
@@ -4144,8 +4149,8 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
         let (child_i, child_b) = oof_child_size(
             ctx,
             candidate.box_id,
-            s,
-            node.kind,
+            &s,
+            kind,
             grid.mode,
             grid.direction,
             cb_rect,
@@ -4247,7 +4252,7 @@ fn containing_direction(ctx: &LayoutCtx<'_>, container: BoxId, fixed: bool) -> D
 
 #[allow(clippy::too_many_arguments)]
 fn oof_child_size(
-    ctx: &LayoutCtx<'_>,
+    ctx: &mut LayoutCtx<'_>,
     id: BoxId,
     style: &BoxStyle,
     kind: BoxKind,
@@ -4270,10 +4275,76 @@ fn oof_child_size(
         let logical = size.to_logical(mode);
         return (Some(logical.inline), Some(logical.block));
     }
-    (
-        oof_axis_size(style, mode, dir, Axis::Columns, area_i),
-        oof_axis_size(style, mode, dir, Axis::Rows, area_b),
-    )
+    let mut inline = oof_axis_size(style, mode, dir, Axis::Columns, area_i);
+    let mut block = oof_axis_size(style, mode, dir, Axis::Rows, area_b);
+    // Each nested grid measures its child before layout, so an uncached size costs 2^depth.
+    let key = (id, cb.width.to_bits(), cb.height.to_bits());
+    let cached = OOF_SIZES.with(|cache| cache.borrow().get(&key).copied());
+    if let Some(size) = cached {
+        let logical = size.to_logical(mode);
+        inline = inline.or(Some(logical.inline));
+        block = block.or(Some(logical.block));
+    } else if inline.is_none() || block.is_none() {
+        let basis = if style.writing_mode.is_vertical() {
+            cb.height
+        } else {
+            cb.width
+        };
+        let padding = style
+            .padding
+            .map(|v| v.resolve_or_zero(Some(basis)).max(0.0));
+        let border = style.border.map(|v| v.max(0.0));
+        let [pt, pr, pb, pl] = padding;
+        let [bt, br, bb, bl] = border;
+        let (extra_w, extra_h) = (pl + pr + bl + br, pt + pb + bt + bb);
+        let margin = style.margin.map(|v| {
+            v.resolve(Some(basis))
+                .filter(|n| n.is_finite())
+                .unwrap_or(0.0)
+        });
+        let [mt, mr, mb, ml] = margin;
+        let mut content_w = inline.map(|v| (v - extra_w).max(0.0));
+        let mut content_h = block.map(|v| (v - extra_h).max(0.0));
+        if style.writing_mode.is_vertical() {
+            if content_h.is_none() {
+                let available = (cb.height - mt - mb - extra_h).max(0.0);
+                content_h = Some(super::replaced_oof::shrink_inline_size(
+                    ctx, id, cb.width, cb.height, style, available,
+                ));
+            }
+        } else if content_w.is_none() {
+            let available = (cb.width - ml - mr - extra_w).max(0.0);
+            content_w = Some(super::replaced_oof::shrink_inline_size(
+                ctx, id, cb.width, cb.height, style, available,
+            ));
+        }
+        let space = super::replaced_oof::child_constraint_space(
+            cb,
+            style,
+            content_w,
+            content_h,
+            content_h.is_some(),
+        );
+        let mark = ctx.fragments.mark();
+        let oof_mark = ctx.oof_candidates.len();
+        let prev_suppress = ctx.suppress_cache;
+        ctx.suppress_cache = true;
+        let frag = ctx.layout_child(id, &space, &mut ExclusionSpace::new());
+        let size = ctx.fragments.get(frag).map(|f| PhysicalSize {
+            width: f.border_rect.width,
+            height: f.border_rect.height,
+        });
+        ctx.fragments.rollback(mark);
+        ctx.oof_candidates.truncate(oof_mark);
+        ctx.suppress_cache = prev_suppress;
+        if let Some(size) = size {
+            OOF_SIZES.with(|cache| cache.borrow_mut().insert(key, size));
+            let logical = size.to_logical(mode);
+            inline = inline.or(Some(logical.inline));
+            block = block.or(Some(logical.block));
+        }
+    }
+    (inline, block)
 }
 
 fn oof_axis_size(

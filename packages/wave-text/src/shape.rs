@@ -1200,6 +1200,7 @@ impl Shaper {
             return shape_fallback_units(params, out);
         }
         let unit_scale = 1.0 / f32::from(units_per_em);
+        let metrics = font.glyph_metrics();
         let mut advance = 0.0;
         for (info, position) in self
             .buffer
@@ -1207,7 +1208,12 @@ impl Shaper {
             .iter()
             .zip(self.buffer.glyph_positions().iter())
         {
-            let glyph = build_unit_glyph(info, position, unit_scale, params);
+            let mut glyph = build_unit_glyph(info, position, unit_scale, params);
+            if params.is_vertical {
+                // Rotated glyphs advance by their horizontal metric, not the font's vertical one.
+                glyph.y_advance =
+                    metrics.h_advance(harfrust::GlyphId::new(info.glyph_id)) * unit_scale;
+            }
             advance += primary_advance(&glyph, params.is_vertical);
             out.glyphs.push(glyph);
         }

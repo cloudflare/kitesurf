@@ -1,0 +1,95 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Vertical text advances and orthogonal static positions for out-of-flow boxes.
+
+use crate::DomHandle;
+
+fn rect(html: &str, selector: &str) -> (f32, f32, f32, f32) {
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let id = dom.query_selector(selector).expect("valid selector");
+    assert!(id > 0, "selector must match: {selector}");
+    dom.test_get_inline_aware_rect(id as u32)
+}
+
+#[test]
+fn vertical_inline_block_advances_by_horizontal_metrics() {
+    let html = "<!DOCTYPE html><body style='margin:0;font:20px/30px monospace'>\
+                <i id='v' style='writing-mode:vertical-lr;display:inline-block'>First item</i>\
+                <i id='h' style='display:inline-block'>First item</i>";
+    let (_, _, vw, vh) = rect(html, "#v");
+    let (_, _, hw, _) = rect(html, "#h");
+    assert!(
+        (vh - hw).abs() < 0.6,
+        "vertical height {vh} vs horizontal width {hw}"
+    );
+    assert!(
+        (vw - 30.0).abs() < 0.6,
+        "vertical width {vw} should be the line height"
+    );
+}
+
+#[test]
+fn vertical_grid_swaps_parent_offsets_for_horizontal_child() {
+    let html = "<!DOCTYPE html><style>body{margin:0}\
+                .c{display:grid;writing-mode:vertical-rl;padding:2px 1px;border:1px solid black;\
+                width:30px;height:22px;grid:2px 20px 2px/3px 14px 3px;margin:10px 0 0 50px}\
+                .c>*{position:absolute;grid-area:2/2/3/3;width:6px;height:8px;background:teal}\
+                </style><div class=c id=c><i id=i style='align-self:normal'></i></div>";
+    let (cx, cy, _, _) = rect(html, "#c");
+    let (ix, iy, _, _) = rect(html, "#i");
+    assert!(
+        (cx - 50.0).abs() < 0.6 && (cy - 10.0).abs() < 0.6,
+        "container at {cx},{cy}"
+    );
+    assert!(
+        ((ix - cx) - 26.0).abs() < 0.6 && ((iy - cy) - 3.0).abs() < 0.6,
+        "item offset {},{}",
+        ix - cx,
+        iy - cy
+    );
+}
+
+#[test]
+fn vertical_grid_static_position_subtracts_child_size() {
+    let html = "<!DOCTYPE html><style>body{margin:0}\
+                .g{display:grid;grid:25px 50px/100px 60px;padding:6px 3px 9px 12px;\
+                border:solid;border-width:8px 2px 4px 6px;inline-size:200px;block-size:100px;\
+                position:relative;writing-mode:vertical-rl}\
+                .g>*{position:absolute}.n{position:static!important}.k{width:20px;height:100px}\
+                </style><div class=g id=g><div id=ref class=n style='grid-column:1/2;grid-row:1/2'>\
+                </div><i id=i style='grid-column:1/2;grid-row:1/2'><div class=k></div></i></div>";
+    let (x, y, w, h) = rect(html, "#i");
+    assert!(
+        (x - 98.0).abs() < 0.6 && (y - 14.0).abs() < 0.6,
+        "item at {x},{y}"
+    );
+    assert!(
+        (w - 20.0).abs() < 0.6 && (h - 100.0).abs() < 0.6,
+        "item size {w}x{h}"
+    );
+}
+
+#[test]
+fn horizontal_grid_keeps_same_orientation_offsets() {
+    let html = "<!DOCTYPE html><style>body{margin:0}\
+                .c{display:grid;padding:2px 1px;border:1px solid black;\
+                width:30px;height:22px;grid:2px 20px 2px/3px 14px 3px;margin:48px 0 0 50px}\
+                .c>*{position:absolute;grid-area:2/2/3/3;width:6px;height:8px;background:teal}\
+                </style><div class=c id=c><i id=i style='align-self:normal'></i></div>";
+    let (cx, cy, _, _) = rect(html, "#c");
+    let (ix, iy, _, _) = rect(html, "#i");
+    assert!(
+        (cx - 50.0).abs() < 0.6 && (cy - 48.0).abs() < 0.6,
+        "container at {cx},{cy}"
+    );
+    assert!(
+        ((ix - cx) - 2.0).abs() < 0.6 && ((iy - cy) - 3.0).abs() < 0.6,
+        "item offset {},{}",
+        ix - cx,
+        iy - cy
+    );
+}
