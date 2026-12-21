@@ -51,6 +51,9 @@ pub enum CoreImageData {
         tree: Arc<usvg::Tree>,
         width: f32,
         height: f32,
+        natural_width: Option<f32>,
+        natural_height: Option<f32>,
+        aspect_ratio: Option<f32>,
     },
 }
 
@@ -132,6 +135,8 @@ pub struct WaveDoc {
     pub canvas_images: FxHashMap<NodeId, CoreRasterImage>,
     pub iframe_images: FxHashMap<NodeId, CoreRasterImage>,
     pub svg_snapshots: FxHashMap<NodeId, Arc<usvg::Tree>>,
+    pub svg_snapshot_hashes: FxHashMap<NodeId, u64>,
+    pub svg_id_prefixes: FxHashMap<NodeId, String>,
     pub pending_images: FxHashMap<String, Vec<NodeId>>,
     pub pending_background_images: FxHashSet<String>,
     pub requested_stylesheets: FxHashSet<String>,
@@ -232,6 +237,8 @@ impl WaveDoc {
             canvas_images: FxHashMap::default(),
             iframe_images: FxHashMap::default(),
             svg_snapshots: FxHashMap::default(),
+            svg_snapshot_hashes: FxHashMap::default(),
+            svg_id_prefixes: FxHashMap::default(),
             pending_images: FxHashMap::default(),
             pending_background_images: FxHashSet::default(),
             requested_stylesheets: FxHashSet::default(),
@@ -397,6 +404,7 @@ impl WaveDoc {
     /// Resolve styles at timeline time `now` and record layout damage flags.
     pub fn resolve_style(&mut self, now: f64) -> bool {
         self.dom.resolve_styles_at(now);
+        self.refresh_inline_svg_snapshots();
         let damage = self.dom.damage();
         let construct = damage.contains(Damage::CONSTRUCT_BOX);
         let root = self.dom.root();
@@ -505,6 +513,15 @@ impl WaveDoc {
     /// Store an inline SVG snapshot keyed by its DOM node.
     pub fn set_svg_snapshot(&mut self, node: NodeId, tree: Arc<usvg::Tree>) {
         self.svg_snapshots.insert(node, tree);
+    }
+
+    /// Synthetic id stamped on `node` inside the inline SVG rooted at `host`.
+    pub fn svg_synthetic_id(&self, host: NodeId, node: NodeId) -> String {
+        let prefix = self
+            .svg_id_prefixes
+            .get(&host)
+            .map_or(crate::svg_snapshot::SYNTHETIC_ID_PREFIX, String::as_str);
+        crate::svg_snapshot::synthetic_id(prefix, node)
     }
 
     /// Request a stylesheet for a link node (or `None` for an `@import`).
@@ -729,23 +746,34 @@ impl WaveDoc {
 
     /// Serialize and re-parse an inline `<svg>` snapshot.
     pub fn refresh_svg_snapshot(&mut self, node: NodeId) {
-        let xml = self.dom.outer_html(node);
-        let options = usvg::Options::default();
-        let resolvers = usvg::Resolvers::default();
-        let Ok(tree) = usvg::Tree::from_str(&xml, &options, &resolvers) else {
-            return;
+        self.refresh_svg_snapshot_inner(node, true);
+    }
+
+    fn refresh_svg_snapshot_inner(&mut self, node: NodeId, force: bool) -> bool {
+        let Some(element) = self.dom.element(node) else {
+            return false;
         };
-        let width = tree.size().width();
-        let height = tree.size().height();
-        let hash = crate::paint::scene_record::fx_hash_u64(xml.as_bytes());
-        let tree = Arc::new(tree);
+        if !element.ns.is_svg() || &*element.local_name != "svg" {
+            return false;
+        }
+        let prefix = crate::svg_snapshot::choose_id_prefix(&self.dom);
+        let source = crate::svg_snapshot::serialize_inline_svg(&self.dom, node, &prefix);
+        let hash = crate::paint::scene_record::fx_hash_u64(source.as_bytes());
+        if !force && self.svg_snapshot_hashes.get(&node).copied() == Some(hash) {
+            return false;
+        }
+        let Ok(parsed) = crate::svg_snapshot::parse_svg_data(source.as_bytes()) else {
+            return false;
+        };
+        self.svg_id_prefixes.insert(node, prefix);
+        self.svg_snapshot_hashes.insert(node, hash);
+        let tree = parsed.tree;
         self.svg_snapshots.insert(node, tree.clone());
-        let aspect = (width > 0.0 && height > 0.0).then_some(width / height);
         let snapshot = SvgSnapshot {
             tree: Some((*tree).clone()),
-            natural_width: Some(width),
-            natural_height: Some(height),
-            aspect_ratio: aspect,
+            natural_width: parsed.natural_width,
+            natural_height: parsed.natural_height,
+            aspect_ratio: parsed.aspect_ratio,
             source_hash: hash,
         };
         if let Some(slot) = self.dom.replaced_mut(node) {
@@ -754,6 +782,23 @@ impl WaveDoc {
         self.dom.mark_node_dirty(node, false, true);
         self.dom
             .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        true
+    }
+
+    fn refresh_inline_svg_snapshots(&mut self) {
+        let roots: Vec<NodeId> = self
+            .dom
+            .iter_nodes()
+            .filter_map(|(id, links)| {
+                if links.kind != NodeKind::Element {
+                    return None;
+                }
+                crate::svg_snapshot::is_inline_svg_root(&self.dom, id).then_some(id)
+            })
+            .collect();
+        for root in roots {
+            self.refresh_svg_snapshot_inner(root, false);
+        }
     }
 
     /// Deliver a fetched stylesheet and queue its imports and font faces.
@@ -811,16 +856,17 @@ impl WaveDoc {
             return;
         }
         if looks_like_svg(url, bytes) {
-            let options = usvg::Options::default();
-            let resolvers = usvg::Resolvers::default();
-            if let Ok(tree) = usvg::Tree::from_data(bytes, &options, &resolvers) {
-                let width = tree.size().width();
-                let height = tree.size().height();
+            if let Ok(parsed) = crate::svg_snapshot::parse_svg_data(bytes) {
+                let width = parsed.tree.size().width();
+                let height = parsed.tree.size().height();
                 let data = CoreImageData::Svg {
                     hash,
-                    tree: Arc::new(tree),
+                    tree: parsed.tree,
                     width,
                     height,
+                    natural_width: parsed.natural_width,
+                    natural_height: parsed.natural_height,
+                    aspect_ratio: parsed.aspect_ratio,
                 };
                 self.apply_image_data(url, node_id, data, resource_key);
                 return;
@@ -989,7 +1035,10 @@ impl WaveDoc {
                 self.scan_link_node(node);
             } else if element.ns.is_html() && &*element.local_name == "img" {
                 self.scan_img_node(node);
-            } else if element.ns.is_svg() && &*element.local_name == "svg" {
+            } else if element.ns.is_svg()
+                && &*element.local_name == "svg"
+                && crate::svg_snapshot::is_inline_svg_root(&self.dom, node)
+            {
                 self.refresh_svg_snapshot(node);
             }
         }
@@ -1114,21 +1163,43 @@ impl WaveDoc {
                 height.round().max(0.0) as u32,
             ),
         };
+        let svg_snapshot = match &data {
+            CoreImageData::Svg {
+                hash,
+                natural_width,
+                natural_height,
+                aspect_ratio,
+                ..
+            } => Some(SvgSnapshot {
+                tree: None,
+                natural_width: *natural_width,
+                natural_height: *natural_height,
+                aspect_ratio: *aspect_ratio,
+                source_hash: *hash,
+            }),
+            CoreImageData::Raster { .. } => None,
+        };
         self.clear_pending_image_waiters(url);
         self.image_cache_urls.insert(url.to_string());
         self.image_cache.insert(url.to_string(), data.clone());
         if let Some(node) = node_id {
             self.images.insert(node, data);
-            let state = ImageResourceState {
-                src: url.to_string(),
-                natural_width: natural_w,
-                natural_height: natural_h,
-                loaded: true,
-                dims_only: self.dims_only_images,
-                request_id: resource_key as u32,
-            };
-            if let Some(slot) = self.dom.replaced_mut(node) {
-                *slot = Some(Box::new(ReplacedData::Image(state)));
+            if let Some(snapshot) = svg_snapshot {
+                if let Some(slot) = self.dom.replaced_mut(node) {
+                    *slot = Some(Box::new(ReplacedData::Svg(Box::new(snapshot))));
+                }
+            } else {
+                let state = ImageResourceState {
+                    src: url.to_string(),
+                    natural_width: natural_w,
+                    natural_height: natural_h,
+                    loaded: true,
+                    dims_only: self.dims_only_images,
+                    request_id: resource_key as u32,
+                };
+                if let Some(slot) = self.dom.replaced_mut(node) {
+                    *slot = Some(Box::new(ReplacedData::Image(state)));
+                }
             }
             self.dom.mark_node_dirty(node, false, true);
         } else {

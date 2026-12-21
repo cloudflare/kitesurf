@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::panic;
 
-use kurbo::{Affine, Shape};
+use kurbo::Affine;
 use serde::Serialize;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
@@ -377,6 +377,13 @@ fn svg_host_of(doc: &WaveDoc, node: NodeId) -> Option<NodeId> {
     None
 }
 
+fn svg_lookup_key(doc: &WaveDoc, host: NodeId, node: NodeId) -> String {
+    match attr_value(doc, node, "id").filter(|id| !id.is_empty()) {
+        Some(id) => id.to_string(),
+        None => doc.svg_synthetic_id(host, node),
+    }
+}
+
 fn svg_node_bbox(
     doc: &WaveDoc,
     tree: &usvg::Tree,
@@ -389,16 +396,15 @@ fn svg_node_bbox(
     if !element.ns.is_svg() {
         return None;
     }
-    if let Some(key) = attr_value(doc, node, "id").filter(|id| !id.is_empty()) {
-        if let Some(unode) = tree.node_by_id(key) {
-            let bbox = unode.abs_bounding_box().or_else(|| {
-                usvg::Rect::from_xywh(0.0, 0.0, 0.0, 0.0)?.transform(unode.abs_transform())
-            })?;
-            return match clipped {
-                true => svg_apply_ancestor_clips(doc, tree, host, node, bbox),
-                false => Some(bbox),
-            };
-        }
+    let key = svg_lookup_key(doc, host, node);
+    if let Some(unode) = tree.node_by_id(&key) {
+        let bbox = unode.abs_bounding_box().or_else(|| {
+            usvg::Rect::from_xywh(0.0, 0.0, 0.0, 0.0)?.transform(unode.abs_transform())
+        })?;
+        return match clipped {
+            true => svg_apply_ancestor_clips(doc, tree, host, node, bbox),
+            false => Some(bbox),
+        };
     }
     if depth >= 32 {
         return None;
@@ -462,10 +468,8 @@ fn svg_apply_ancestor_clips(
         if !element.ns.is_svg() {
             break;
         }
-        let key = attr_value(doc, id, "id")
-            .filter(|id| !id.is_empty())
-            .map(str::to_string);
-        if let Some(key) = key {
+        if id != host {
+            let key = svg_lookup_key(doc, host, id);
             if let Some(usvg::Node::Group(group)) = tree.node_by_id(&key) {
                 if let Some(clip) = group.clip_path() {
                     let clip_box = svg_clip_path_bbox(clip)?.transform(group.abs_transform())?;

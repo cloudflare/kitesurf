@@ -465,6 +465,18 @@ impl DomHandle {
                 }
             }
         }
+        let boxes = doc.layout.boxes();
+        for index in 0..boxes.len() as u32 {
+            let Some(id) = wave_layout::BoxId::from_index(index) else {
+                continue;
+            };
+            let Some(node) = boxes.get(id) else {
+                continue;
+            };
+            if let Some(text) = boxes.synthetic_text_of(node) {
+                let _ = writeln!(out, "synthetic text: {:?}", text);
+            }
+        }
         out
     }
 }

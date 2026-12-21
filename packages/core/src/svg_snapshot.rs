@@ -1,0 +1,1214 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Inline SVG serialization, CSS stamping, sprite hoisting, and intrinsic dimensions.
+
+use std::io::Read;
+use std::sync::Arc;
+
+use kurbo::{Affine, Vec2};
+use style::color::ColorSpace;
+use style::computed_values::visibility::T as Visibility;
+use style::properties::ComputedValues;
+use style::properties::declaration_block::parse_style_attribute;
+use style::values::computed::url::ComputedUrl;
+use style::values::computed::{Blend, CSSPixelLength, Rotate, Scale, Translate};
+use style::values::generics::color::GenericColor;
+use style::values::generics::svg::{SVGPaintKind, SVGOpacity};
+use style::context::QuirksMode;
+use style::stylesheets::{CssRuleType, UrlExtraData};
+use style_traits::ToCss as _;
+use usvg::roxmltree;
+use wave_dom::element::{ElementData, NamespaceId};
+use wave_dom::{Document, NodeId, NodeKind};
+
+/// Default prefix for synthetic SVG descendant ids used by geometry lookups.
+pub(crate) const SYNTHETIC_ID_PREFIX: &str = "__ks_n_";
+
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+const SVG_SNAPSHOT_SEED: &str = "__ks_n_";
+const MAX_HOIST_BYTES: usize = 512 * 1024;
+
+const SVG_COLOR_ATTRS: [&str; 5] = [
+    "fill",
+    "stroke",
+    "stop-color",
+    "flood-color",
+    "lighting-color",
+];
+
+const SVG_GEOMETRY_ATTRS: [&str; 12] = [
+    "x",
+    "y",
+    "width",
+    "height",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "dx",
+    "dy",
+    "stroke-width",
+];
+
+const FRAGMENT_REF_ELEMENTS: [&str; 4] = ["<use", "<image", "<feImage", "<feimage"];
+
+/// Parsed SVG tree plus the CSS intrinsic dimensions of its root.
+pub(crate) struct ParsedSvg {
+    pub tree: Arc<usvg::Tree>,
+    pub natural_width: Option<f32>,
+    pub natural_height: Option<f32>,
+    pub aspect_ratio: Option<f32>,
+}
+
+/// Choose a synthetic id prefix that no author id in `doc` starts with.
+pub(crate) fn choose_id_prefix(doc: &Document) -> String {
+    let mut occupied = false;
+    let pool = doc.attr_pool();
+    let strings = doc.strings();
+    for (node, links) in doc.iter_nodes() {
+        if links.kind != NodeKind::Element {
+            continue;
+        }
+        let Some(element) = doc.element(node) else {
+            continue;
+        };
+        if element.attrs(pool).iter().any(|attr| {
+            attr.ns == NamespaceId::None
+                && &*attr.local == "id"
+                && strings.get(attr.value).starts_with(SVG_SNAPSHOT_SEED)
+        }) {
+            occupied = true;
+            break;
+        }
+    }
+    if !occupied {
+        return SYNTHETIC_ID_PREFIX.to_string();
+    }
+    for suffix in 1u32.. {
+        let candidate = format!("__ks_n{suffix}_");
+        let collides = doc.iter_nodes().any(|(node, links)| {
+            if links.kind != NodeKind::Element {
+                return false;
+            }
+            let Some(element) = doc.element(node) else {
+                return false;
+            };
+            element.attrs(pool).iter().any(|attr| {
+                attr.ns == NamespaceId::None
+                    && &*attr.local == "id"
+                    && strings.get(attr.value).starts_with(&candidate)
+            })
+        });
+        if !collides {
+            return candidate;
+        }
+    }
+    SYNTHETIC_ID_PREFIX.to_string()
+}
+
+/// The synthetic id stamped on an SVG descendant that has no author id.
+pub(crate) fn synthetic_id(prefix: &str, node: NodeId) -> String {
+    format!("{prefix}{}", node.raw())
+}
+
+/// Whether `node` is an `<svg>` root rather than a nested SVG element.
+pub(crate) fn is_inline_svg_root(doc: &Document, node: NodeId) -> bool {
+    let Some(element) = doc.element(node) else {
+        return false;
+    };
+    if !element.ns.is_svg() || &*element.local_name != "svg" {
+        return false;
+    }
+    let mut current = doc.links(node).and_then(|links| links.parent);
+    while let Some(id) = current {
+        if let Some(ancestor) = doc.element(id) {
+            if ancestor.ns.is_svg() {
+                return false;
+            }
+        }
+        current = doc.links(id).and_then(|links| links.parent);
+    }
+    true
+}
+
+/// Serialize an inline `<svg>` subtree for usvg, with CSS baked in and ids stamped.
+pub(crate) fn serialize_inline_svg(doc: &Document, host: NodeId, prefix: &str) -> String {
+    let mut writer = SvgWriter {
+        doc,
+        out: String::new(),
+        prefix,
+        verbatim: false,
+    };
+    writer.write_element(host, 0);
+    let mut source = writer.out;
+    hoist_external_refs(doc, &mut source);
+    source
+}
+
+/// Parse an SVG image (or serialized inline subtree), normalizing its root size.
+pub(crate) fn parse_svg_data(data: &[u8]) -> Result<ParsedSvg, usvg::Error> {
+    let decompressed = if data.starts_with(&[0x1f, 0x8b]) {
+        let mut decoder = flate2::read::GzDecoder::new(data);
+        let mut decoded = Vec::with_capacity(data.len() * 2);
+        decoder
+            .read_to_end(&mut decoded)
+            .map_err(|_| usvg::Error::MalformedGZip)?;
+        Some(decoded)
+    } else {
+        None
+    };
+    let bytes = decompressed.as_deref().unwrap_or(data);
+    let text = std::str::from_utf8(bytes).map_err(|_| usvg::Error::NotAnUtf8Str)?;
+    parse_svg_text(text)
+}
+
+struct SvgWriter<'a> {
+    doc: &'a Document,
+    out: String,
+    prefix: &'a str,
+    verbatim: bool,
+}
+
+impl SvgWriter<'_> {
+    fn write_element(&mut self, node: NodeId, nesting: usize) {
+        let Some(element) = self.doc.element(node) else {
+            return;
+        };
+        let styles = if self.verbatim {
+            None
+        } else {
+            self.doc.primary_styles(node)
+        };
+        let mut stamps: Vec<(&'static str, String)> = Vec::new();
+        let mut style_stamp: Option<String> = None;
+        let mut transform_stamped = false;
+        if let Some(style) = styles.as_deref() {
+            collect_stamps(
+                self.doc,
+                node,
+                element,
+                nesting,
+                style,
+                &mut stamps,
+                &mut style_stamp,
+                &mut transform_stamped,
+            );
+        }
+        let stamp_id = if !self.verbatim && nesting > 0 {
+            let has_id = element.attrs(self.doc.attr_pool()).iter().any(|attr| {
+                attr.ns == NamespaceId::None
+                    && &*attr.local == "id"
+                    && !self.doc.strings().get(attr.value).is_empty()
+            });
+            (!has_id).then(|| synthetic_id(self.prefix, node))
+        } else {
+            None
+        };
+        self.out.push('<');
+        self.out.push_str(&element.local_name);
+        if nesting == 0 && !self.verbatim {
+            self.out.push_str(" xmlns=\"");
+            self.out.push_str(SVG_NS);
+            self.out.push_str("\" xmlns:xlink=\"");
+            self.out.push_str(XLINK_NS);
+            self.out.push('"');
+        }
+        self.write_attrs(
+            element,
+            nesting,
+            &stamps,
+            style_stamp,
+            transform_stamped,
+            stamp_id.as_deref(),
+        );
+        let children: Vec<NodeId> = self
+            .doc
+            .children(node)
+            .into_iter()
+            .filter(|id| {
+                self.doc
+                    .links(*id)
+                    .is_some_and(|links| matches!(links.kind, NodeKind::Element | NodeKind::Text))
+            })
+            .collect();
+        if children.is_empty() && nesting > 0 {
+            self.out.push_str(" />");
+            return;
+        }
+        self.out.push('>');
+        for child in children {
+            match self.doc.links(child).map(|links| links.kind) {
+                Some(NodeKind::Element) => self.write_element(child, nesting + 1),
+                Some(NodeKind::Text) => {
+                    if let Some(text) = self.doc.text(child) {
+                        escape_text(text, &mut self.out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.out.push_str("</");
+        self.out.push_str(&element.local_name);
+        self.out.push('>');
+    }
+
+    fn write_attrs(
+        &mut self,
+        element: &ElementData,
+        nesting: usize,
+        stamps: &[(&'static str, String)],
+        mut style_stamp: Option<String>,
+        transform_stamped: bool,
+        stamp_id: Option<&str>,
+    ) {
+        let viewport = self.doc.viewport();
+        let viewport = (viewport.width, viewport.height);
+        let mut has_style_attr = false;
+        for attr in element.attrs(self.doc.attr_pool()) {
+            let local = &*attr.local;
+            if attr.ns == NamespaceId::Xmlns || local == "xmlns" || local.starts_with("xmlns:") {
+                continue;
+            }
+            if stamps.iter().any(|(name, _)| *name == local) {
+                continue;
+            }
+            if stamp_id.is_some() && local == "id" {
+                continue;
+            }
+            if attr.ns == NamespaceId::Custom {
+                continue;
+            }
+            let prefix = match attr.ns {
+                NamespaceId::XLink => "xlink:",
+                NamespaceId::Xml => "xml:",
+                _ => "",
+            };
+            let mut value = self.doc.strings().get(attr.value).to_string();
+            if local == "style" {
+                has_style_attr = true;
+                if transform_stamped {
+                    value = strip_transform_declarations(&value);
+                }
+                if let Some(stamp) = style_stamp.take() {
+                    if !value.is_empty() {
+                        value.push(';');
+                    }
+                    value.push_str(&stamp);
+                }
+                if nesting == 0 && !self.verbatim {
+                    if !value.is_empty() {
+                        value.push(';');
+                    }
+                    value.push_str("background-color:initial!important");
+                }
+            } else if local == "id" && self.verbatim {
+                // Hoisted targets keep their authored ids verbatim.
+            }
+            if SVG_COLOR_ATTRS.contains(&local) {
+                value = normalize_color_attr(&value);
+            } else if SVG_GEOMETRY_ATTRS.contains(&local) {
+                if let Some(px) = resolve_viewport_unit(&value, viewport) {
+                    value = format!("{px}");
+                }
+            }
+            self.out.push(' ');
+            self.out.push_str(prefix);
+            self.out.push_str(local);
+            self.out.push_str("=\"");
+            escape_attr(&value, &mut self.out);
+            self.out.push('"');
+        }
+        if nesting == 0 && !self.verbatim && !has_style_attr {
+            self.out
+                .push_str(" style=\"background-color:initial!important\"");
+        }
+        if let Some(stamp) = style_stamp.take() {
+            self.out.push_str(" style=\"");
+            escape_attr(&stamp, &mut self.out);
+            self.out.push('"');
+        }
+        for (name, value) in stamps {
+            self.out.push(' ');
+            self.out.push_str(name);
+            self.out.push_str("=\"");
+            escape_attr(value, &mut self.out);
+            self.out.push('"');
+        }
+        if let Some(id) = stamp_id {
+            self.out.push_str(" id=\"");
+            escape_attr(id, &mut self.out);
+            self.out.push('"');
+        }
+    }
+}
+
+fn collect_stamps(
+    doc: &Document,
+    node: NodeId,
+    element: &ElementData,
+    nesting: usize,
+    style: &ComputedValues,
+    stamps: &mut Vec<(&'static str, String)>,
+    style_stamp: &mut Option<String>,
+    transform_stamped: &mut bool,
+) {
+    let local: &str = &element.local_name;
+    if matches!(local, "text" | "tspan" | "textPath") {
+        let size = style.get_font().font_size.computed_size().px();
+        stamps.push(("font-size", format!("{size}")));
+    }
+    if nesting > 0 {
+        let effects = style.get_effects();
+        if effects.opacity != 1.0 {
+            stamps.push(("opacity", format!("{}", effects.opacity)));
+        }
+        if effects.mix_blend_mode != Blend::Normal {
+            *style_stamp = Some(format!(
+                "mix-blend-mode:{}",
+                effects.mix_blend_mode.to_css_string()
+            ));
+        }
+    }
+    let display_none = style.get_box().get_display().is_none();
+    if display_none {
+        stamps.push(("display", "none".to_string()));
+    }
+    let visibility = *style.get_visibility();
+    if nesting == 0 && visibility != Visibility::Visible {
+        stamps.push(("visibility", "hidden".to_string()));
+    } else if nesting > 0 {
+        let parent_visibility = doc
+            .links(node)
+            .and_then(|links| links.parent)
+            .and_then(|parent| doc.primary_styles(parent))
+            .map(|parent_style| *parent_style.get_visibility());
+        if parent_visibility != Some(visibility) {
+            let value = if visibility == Visibility::Visible {
+                "visible"
+            } else {
+                "hidden"
+            };
+            stamps.push(("visibility", value.to_string()));
+        }
+    }
+    if nesting > 0 && element.ns.is_svg() {
+        if let Some(matrix) = svg_transform_attr(style) {
+            stamps.push(("transform", matrix));
+            *transform_stamped = true;
+        }
+    }
+    if !is_paint_element(local) {
+        return;
+    }
+    let parent_style = doc
+        .links(node)
+        .and_then(|links| links.parent)
+        .and_then(|parent| doc.primary_styles(parent));
+    let has_own_attr = |name: &str| {
+        element
+            .attrs(doc.attr_pool())
+            .iter()
+            .any(|attr| attr.ns == NamespaceId::None && &*attr.local == name)
+    };
+    let has_own_fill = has_own_attr("fill");
+    let has_own_stroke = has_own_attr("stroke");
+    let has_own_color = has_own_attr("color");
+    let fill_kind = &style.get_fill().kind;
+    let stroke_kind = &style.get_stroke().kind;
+    let fill_is_initial = is_initial_fill(fill_kind);
+    let stroke_is_none = matches!(stroke_kind, SVGPaintKind::None);
+    let root_inherits_fill = nesting == 0
+        && parent_style.as_deref().is_some_and(|parent| {
+            same_paint_as_parent(fill_kind, &parent.get_fill().kind, style, parent)
+        });
+    let should_stamp_fill = if nesting == 0 {
+        if root_inherits_fill {
+            !has_own_fill && !fill_is_initial
+        } else {
+            !fill_is_initial || has_own_fill
+        }
+    } else {
+        match parent_style.as_deref() {
+            Some(parent) => {
+                !same_paint_as_parent(fill_kind, &parent.get_fill().kind, style, parent)
+            }
+            None => !fill_is_initial,
+        }
+    };
+    if should_stamp_fill {
+        if let Some(fill) = paint_attr_for(fill_kind, style, nesting) {
+            stamps.push(("fill", fill));
+        }
+    }
+    let root_inherits_stroke = nesting == 0
+        && parent_style.as_deref().is_some_and(|parent| {
+            same_paint_as_parent(stroke_kind, &parent.get_stroke().kind, style, parent)
+        });
+    let should_stamp_stroke = if nesting == 0 {
+        if root_inherits_stroke {
+            !has_own_stroke && !stroke_is_none
+        } else {
+            !stroke_is_none || has_own_stroke
+        }
+    } else {
+        match parent_style.as_deref() {
+            Some(parent) => {
+                !same_paint_as_parent(stroke_kind, &parent.get_stroke().kind, style, parent)
+            }
+            None => !stroke_is_none,
+        }
+    };
+    if should_stamp_stroke {
+        if let Some(stroke) = paint_attr_for(stroke_kind, style, nesting) {
+            stamps.push(("stroke", stroke));
+        }
+    }
+    if nesting == 0 && !has_own_color {
+        let color = srgb_color_attr(style.get_color());
+        stamps.push(("color", color));
+    } else if nesting > 0 {
+        let parent_color = parent_style.as_deref().map(|parent| *parent.get_color());
+        if parent_color != Some(*style.get_color()) {
+            stamps.push(("color", srgb_color_attr(style.get_color())));
+        }
+    }
+    let fill_opacity = svg_opacity_value(style.get_fill_opacity());
+    let parent_fill_opacity = parent_style
+        .as_deref()
+        .map(|parent| svg_opacity_value(parent.get_fill_opacity()));
+    if parent_fill_opacity != Some(fill_opacity) || (nesting == 0 && fill_opacity != 1.0) {
+        if fill_opacity != 1.0 || has_own_attr("fill-opacity") {
+            stamps.push(("fill-opacity", format!("{fill_opacity}")));
+        }
+    }
+    let stroke_opacity = svg_opacity_value(style.get_stroke_opacity());
+    let parent_stroke_opacity = parent_style
+        .as_deref()
+        .map(|parent| svg_opacity_value(parent.get_stroke_opacity()));
+    if parent_stroke_opacity != Some(stroke_opacity) || (nesting == 0 && stroke_opacity != 1.0) {
+        if stroke_opacity != 1.0 || has_own_attr("stroke-opacity") {
+            stamps.push(("stroke-opacity", format!("{stroke_opacity}")));
+        }
+    }
+}
+
+fn is_paint_element(local: &str) -> bool {
+    matches!(
+        local,
+        "svg"
+            | "g"
+            | "path"
+            | "rect"
+            | "circle"
+            | "ellipse"
+            | "line"
+            | "polyline"
+            | "polygon"
+            | "text"
+            | "tspan"
+            | "textPath"
+            | "use"
+    )
+}
+
+fn same_paint_as_parent(
+    kind: &SVGPaintKind<style::values::computed::Color, ComputedUrl>,
+    parent_kind: &SVGPaintKind<style::values::computed::Color, ComputedUrl>,
+    style: &ComputedValues,
+    parent: &ComputedValues,
+) -> bool {
+    parent_kind == kind
+        && (!matches!(kind, SVGPaintKind::Color(GenericColor::CurrentColor))
+            || style.get_color() == parent.get_color())
+}
+
+fn is_initial_fill(kind: &SVGPaintKind<style::values::computed::Color, ComputedUrl>) -> bool {
+    matches!(
+        kind,
+        SVGPaintKind::Color(GenericColor::Absolute(abs))
+            if *abs.to_color_space(ColorSpace::Srgb).raw_components() == [0.0, 0.0, 0.0, 1.0]
+    )
+}
+
+fn paint_attr_for(
+    kind: &SVGPaintKind<style::values::computed::Color, ComputedUrl>,
+    computed: &ComputedValues,
+    nesting: usize,
+) -> Option<String> {
+    if nesting == 0 && matches!(kind, SVGPaintKind::Color(GenericColor::CurrentColor)) {
+        return Some("currentColor".to_string());
+    }
+    paint_attr(kind, computed)
+}
+
+fn paint_attr(
+    kind: &SVGPaintKind<style::values::computed::Color, ComputedUrl>,
+    computed: &ComputedValues,
+) -> Option<String> {
+    match kind {
+        SVGPaintKind::None => Some("none".to_string()),
+        SVGPaintKind::ContextFill | SVGPaintKind::ContextStroke => None,
+        SVGPaintKind::PaintServer(url) => {
+            let css = url.to_css_string();
+            let inner = css
+                .trim_start_matches("url(")
+                .trim_end_matches(')')
+                .trim_matches('"')
+                .trim_matches('\'');
+            inner.rfind('#').map(|at| format!("url({})", &inner[at..]))
+        }
+        SVGPaintKind::Color(GenericColor::CurrentColor) => {
+            Some(srgb_color_attr(computed.get_color()))
+        }
+        SVGPaintKind::Color(color) => {
+            let absolute = color.resolve_to_absolute(computed.get_color());
+            Some(srgb_color_attr(&absolute))
+        }
+    }
+}
+
+fn srgb_color_attr(color: &style::color::AbsoluteColor) -> String {
+    let srgb = color.to_color_space(ColorSpace::Srgb);
+    let to_u8 = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let (r, g, b) = (
+        to_u8(srgb.components.0),
+        to_u8(srgb.components.1),
+        to_u8(srgb.components.2),
+    );
+    let alpha = if srgb.alpha.is_nan() {
+        1.0
+    } else {
+        srgb.alpha.clamp(0.0, 1.0)
+    };
+    if alpha >= 1.0 {
+        format!("rgb({r},{g},{b})")
+    } else {
+        format!("rgba({r},{g},{b},{alpha})")
+    }
+}
+
+fn svg_opacity_value(opacity: &style::values::computed::SVGOpacity) -> f32 {
+    match opacity {
+        SVGOpacity::Opacity(value) => *value,
+        _ => 1.0,
+    }
+}
+
+fn svg_transform_attr(style: &ComputedValues) -> Option<String> {
+    let box_style = style.get_box();
+    let reference_box = euclid::default::Rect::new(
+        euclid::default::Point2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
+        euclid::default::Size2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
+    );
+    let translate = match &box_style.translate {
+        Translate::None => None,
+        Translate::Translate(x, y, _z) => Some(Vec2::new(
+            x.resolve(reference_box.width()).px() as f64,
+            y.resolve(reference_box.height()).px() as f64,
+        )),
+    };
+    let rotate = match &box_style.rotate {
+        Rotate::None => None,
+        Rotate::Rotate(angle) => Some(angle.radians64()),
+        Rotate::Rotate3D(x, y, z, angle) if *x == 0.0 && *y == 0.0 && *z != 0.0 => {
+            Some(angle.radians64() * z.signum() as f64)
+        }
+        Rotate::Rotate3D(..) => None,
+    };
+    let scale = match &box_style.scale {
+        Scale::None => None,
+        Scale::Scale(x, y, _z) => Some(Vec2::new(*x as f64, *y as f64)),
+    };
+    let transform = if box_style.transform.0.is_empty() {
+        None
+    } else {
+        box_style
+            .transform
+            .to_transform_3d_matrix(Some(&reference_box))
+            .ok()
+            .and_then(|(matrix, _)| {
+                if matrix.m14 == 0.0 && matrix.m24 == 0.0 && matrix.m44 == 1.0 {
+                    Some(Affine::new(
+                        [
+                            matrix.m11, matrix.m12, matrix.m21, matrix.m22, matrix.m41, matrix.m42,
+                        ]
+                        .map(|value| value as f64),
+                    ))
+                } else {
+                    None
+                }
+            })
+    };
+    if translate.is_none() && rotate.is_none() && scale.is_none() && transform.is_none() {
+        return None;
+    }
+    let origin = &box_style.transform_origin;
+    let origin_translation = Affine::translate(Vec2::new(
+        origin.horizontal.resolve(reference_box.width()).px() as f64,
+        origin.vertical.resolve(reference_box.height()).px() as f64,
+    ));
+    let mut resolved = Affine::IDENTITY;
+    if let Some(translation) = translate {
+        resolved *= Affine::translate(translation);
+    }
+    if let Some(rotation) = rotate {
+        resolved *= Affine::rotate(rotation);
+    }
+    if let Some(scale) = scale {
+        resolved *= Affine::scale_non_uniform(scale.x, scale.y);
+    }
+    if let Some(transform) = transform {
+        resolved *= transform;
+    }
+    resolved = origin_translation * resolved * origin_translation.inverse();
+    if resolved == Affine::IDENTITY {
+        return None;
+    }
+    let [a, b, c, d, e, f] = resolved.as_coeffs();
+    Some(format!("matrix({a} {b} {c} {d} {e} {f})"))
+}
+
+fn strip_transform_declarations(style: &str) -> String {
+    style
+        .split(';')
+        .filter(|declaration| {
+            let property = declaration
+                .split_once(':')
+                .map_or("", |(name, _)| name)
+                .trim();
+            !property.eq_ignore_ascii_case("transform")
+                && !property.eq_ignore_ascii_case("transform-origin")
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn resolve_viewport_unit(value: &str, viewport: (f32, f32)) -> Option<f32> {
+    let value = value.trim();
+    let number_len = value
+        .trim_end_matches(|ch: char| ch.is_ascii_alphabetic())
+        .len();
+    let (number, unit) = value.split_at(number_len);
+    let number: f32 = number.trim().parse().ok()?;
+    let (width, height) = viewport;
+    let basis = match unit {
+        "vh" => height,
+        "vw" => width,
+        "vmin" => width.min(height),
+        "vmax" => width.max(height),
+        _ => return None,
+    };
+    Some(number * basis / 100.0)
+}
+
+fn needs_css_resolution(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value == "none" || value.eq_ignore_ascii_case("currentcolor") {
+        return false;
+    }
+    if value.starts_with("url(") {
+        return false;
+    }
+    value.contains("var(")
+        || value.contains("color-mix(")
+        || value.contains("light-dark(")
+        || value.contains("oklch(")
+        || value.contains("oklab(")
+        || value.contains("lch(")
+        || value.contains("lab(")
+        || value.contains("color(")
+}
+
+fn normalize_color_attr(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("currentcolor") {
+        return "currentColor".to_string();
+    }
+    if !needs_css_resolution(trimmed) {
+        return value.to_string();
+    }
+    parse_css_color(trimmed).unwrap_or_else(|| value.to_string())
+}
+
+fn parse_css_color(value: &str) -> Option<String> {
+    use style::properties::PropertyDeclaration;
+    let url = UrlExtraData::from(url::Url::parse("about:kitesurf-svg").ok()?);
+    let block = parse_style_attribute(
+        &format!("color: {value}"),
+        &url,
+        None,
+        QuirksMode::NoQuirks,
+        CssRuleType::Style,
+    );
+    for (declaration, _) in block.declaration_importance_iter() {
+        let PropertyDeclaration::Color(color) = declaration else {
+            continue;
+        };
+        let computed = color.0.to_computed_color(None).ok()?;
+        return match computed {
+            GenericColor::Absolute(abs) => Some(srgb_color_attr(&abs)),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn escape_attr(value: &str, out: &mut String) {
+    let mut start = 0;
+    for (index, ch) in value.char_indices() {
+        let entity = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            _ => continue,
+        };
+        out.push_str(&value[start..index]);
+        out.push_str(entity);
+        start = index + ch.len_utf8();
+    }
+    out.push_str(&value[start..]);
+}
+
+fn escape_text(value: &str, out: &mut String) {
+    let mut start = 0;
+    for (index, ch) in value.char_indices() {
+        let entity = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            _ => continue,
+        };
+        out.push_str(&value[start..index]);
+        out.push_str(entity);
+        start = index + ch.len_utf8();
+    }
+    out.push_str(&value[start..]);
+}
+
+fn collect_fragment_refs(html: &str, out: &mut Vec<String>) {
+    for tag in FRAGMENT_REF_ELEMENTS {
+        let mut rest = html;
+        while let Some(position) = rest.find(tag) {
+            rest = &rest[position + tag.len()..];
+            let at_boundary = match rest.chars().next() {
+                Some(ch) => ch.is_whitespace() || ch == '>' || ch == '/',
+                None => false,
+            };
+            let Some(tag_end) = rest.find('>') else {
+                break;
+            };
+            if at_boundary {
+                if let Some(href) = rest[..tag_end].find("href=\"#") {
+                    let after = &rest[href + 7..tag_end];
+                    if let Some(end) = after.find('"') {
+                        if end > 0 && end <= 256 {
+                            out.push(after[..end].to_string());
+                        }
+                    }
+                }
+            }
+            rest = &rest[tag_end..];
+        }
+    }
+}
+
+fn collect_ids(html: &str, out: &mut std::collections::HashSet<String>) {
+    let mut rest = html;
+    while let Some(position) = rest.find(" id=\"") {
+        rest = &rest[position + 5..];
+        let Some(end) = rest.find('"') else {
+            break;
+        };
+        out.insert(rest[..end].to_string());
+        rest = &rest[end..];
+    }
+}
+
+fn hoist_external_refs(doc: &Document, outer_html: &mut String) {
+    if !outer_html.contains("href=\"#") {
+        return;
+    }
+    let mut queue = Vec::new();
+    collect_fragment_refs(outer_html, &mut queue);
+    if queue.is_empty() {
+        return;
+    }
+    let mut present = std::collections::HashSet::new();
+    collect_ids(outer_html, &mut present);
+    let mut seen = std::collections::HashSet::new();
+    let mut defs = String::new();
+    while let Some(id) = queue.pop() {
+        if defs.len() > MAX_HOIST_BYTES {
+            break;
+        }
+        if !seen.insert(id.clone()) || present.contains(&id) {
+            continue;
+        }
+        let Some(target_id) = doc.get_element_by_id(&id) else {
+            continue;
+        };
+        let before = defs.len();
+        let mut writer = SvgWriter {
+            doc,
+            out: String::new(),
+            prefix: SYNTHETIC_ID_PREFIX,
+            verbatim: true,
+        };
+        writer.write_element(target_id, 0);
+        defs.push_str(&writer.out);
+        collect_fragment_refs(&defs[before..], &mut queue);
+        collect_ids(&defs[before..], &mut present);
+    }
+    if defs.is_empty() {
+        return;
+    }
+    if let Some(open_end) = outer_html.find('>') {
+        outer_html.insert_str(open_end + 1, &format!("<defs>{defs}</defs>"));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LengthUnit {
+    Px,
+    In,
+    Cm,
+    Mm,
+    Pt,
+    Pc,
+    Em,
+    Ex,
+    Percent,
+}
+
+#[derive(Clone, Copy)]
+struct DeclaredLength {
+    number: f32,
+    unit: LengthUnit,
+}
+
+impl DeclaredLength {
+    fn intrinsic(self, resolved: f32) -> Option<f32> {
+        if self.unit == LengthUnit::Percent || !self.number.is_finite() || self.number < 0.0 {
+            return None;
+        }
+        let value = match self.unit {
+            LengthUnit::Px => self.number,
+            LengthUnit::In => self.number * 96.0,
+            LengthUnit::Cm => self.number * 96.0 / 2.54,
+            LengthUnit::Mm => self.number * 96.0 / 25.4,
+            LengthUnit::Pt => self.number * 96.0 / 72.0,
+            LengthUnit::Pc => self.number * 16.0,
+            LengthUnit::Em | LengthUnit::Ex => resolved,
+            LengthUnit::Percent => return None,
+        };
+        Some(value)
+    }
+
+    fn strips_for_invalid_size(self) -> bool {
+        self.number <= 0.0
+    }
+}
+
+fn parse_length(raw: &str) -> Option<DeclaredLength> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+        index += 1;
+    }
+    while index < bytes.len() && (bytes[index].is_ascii_digit() || bytes[index] == b'.') {
+        index += 1;
+    }
+    if index < bytes.len() && (bytes[index] == b'e' || bytes[index] == b'E') {
+        let mut exponent = index + 1;
+        if exponent < bytes.len() && (bytes[exponent] == b'+' || bytes[exponent] == b'-') {
+            exponent += 1;
+        }
+        if exponent < bytes.len() && bytes[exponent].is_ascii_digit() {
+            index = exponent;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+        }
+    }
+    let number: f32 = raw[..index].parse().ok()?;
+    if !number.is_finite() {
+        return None;
+    }
+    let unit = match raw[index..].trim().to_ascii_lowercase().as_str() {
+        "" | "px" => LengthUnit::Px,
+        "in" => LengthUnit::In,
+        "cm" => LengthUnit::Cm,
+        "mm" => LengthUnit::Mm,
+        "pt" => LengthUnit::Pt,
+        "pc" => LengthUnit::Pc,
+        "em" => LengthUnit::Em,
+        "ex" => LengthUnit::Ex,
+        "%" => LengthUnit::Percent,
+        _ => return None,
+    };
+    Some(DeclaredLength { number, unit })
+}
+
+fn parse_viewbox(raw: &str) -> Option<[f32; 4]> {
+    let mut numbers = Vec::new();
+    let mut rest = raw.trim();
+    while !rest.is_empty() {
+        let end = rest
+            .find(|ch: char| ch.is_ascii_whitespace() || ch == ',')
+            .unwrap_or(rest.len());
+        let token = &rest[..end];
+        if token.is_empty() {
+            return None;
+        }
+        let value: f32 = token.parse().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        numbers.push(value);
+        rest = &rest[end..];
+        let mut saw_separator = false;
+        while let Some(ch) = rest.chars().next() {
+            if ch.is_ascii_whitespace() {
+                rest = &rest[ch.len_utf8()..];
+                saw_separator = true;
+            } else if ch == ',' {
+                rest = &rest[ch.len_utf8()..];
+                saw_separator = true;
+                while let Some(next) = rest.chars().next() {
+                    if next.is_ascii_whitespace() {
+                        rest = &rest[next.len_utf8()..];
+                    } else {
+                        break;
+                    }
+                }
+                if rest.starts_with(',') {
+                    return None;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        if rest.is_empty() {
+            break;
+        }
+        if !saw_separator {
+            return None;
+        }
+    }
+    (numbers.len() == 4).then(|| [numbers[0], numbers[1], numbers[2], numbers[3]])
+}
+
+fn root_declared_length(root: &roxmltree::Node, name: &str) -> Option<DeclaredLength> {
+    let from_style = root.attribute("style").and_then(|style| {
+        style.split(';').rev().find_map(|declaration| {
+            let (property, value) = declaration.split_once(':')?;
+            property
+                .trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| parse_length(value.trim()))
+                .flatten()
+        })
+    });
+    from_style.or_else(|| root.attribute(name).and_then(parse_length))
+}
+
+fn root_tag_bounds(source: &str) -> Option<(usize, usize)> {
+    let start = source.find("<svg")?;
+    let after = start + 4;
+    let next = source[after..].chars().next()?;
+    if !(next.is_whitespace() || next == '>' || next == '/') {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut index = after;
+    let mut quote = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(active) => {
+                if byte == active {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'>' => return Some((start, index)),
+                _ => {}
+            },
+        }
+        index += 1;
+    }
+    None
+}
+
+fn rewrite_root_tag(source: &str, remove: &[&str], add: &[(&str, String)]) -> String {
+    let Some((start, end)) = root_tag_bounds(source) else {
+        return source.to_string();
+    };
+    let inner = &source[start + 4..end];
+    let self_closing = inner.trim_end().ends_with('/');
+    let body = inner.trim_end().trim_end_matches('/');
+    let mut attrs: Vec<&str> = Vec::new();
+    let bytes = body.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let attr_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && bytes[index] != b'='
+            && bytes[index] != b'/'
+        {
+            index += 1;
+        }
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index < bytes.len() && bytes[index] == b'=' {
+            index += 1;
+            while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            if index < bytes.len() && (bytes[index] == b'"' || bytes[index] == b'\'') {
+                let active = bytes[index];
+                index += 1;
+                while index < bytes.len() && bytes[index] != active {
+                    index += 1;
+                }
+                if index < bytes.len() {
+                    index += 1;
+                }
+            } else {
+                while index < bytes.len() && !bytes[index].is_ascii_whitespace() {
+                    index += 1;
+                }
+            }
+        }
+        let attr = &body[attr_start..index];
+        let name = attr
+            .split(|ch: char| ch.is_whitespace() || ch == '=')
+            .next()
+            .unwrap_or("");
+        let removed = remove.iter().any(|item| item.eq_ignore_ascii_case(name))
+            || add.iter().any(|(item, _)| item.eq_ignore_ascii_case(name));
+        if !removed {
+            attrs.push(attr);
+        }
+    }
+    let mut out = String::with_capacity(source.len() + 64);
+    out.push_str(&source[..start]);
+    out.push_str("<svg");
+    for attr in attrs {
+        out.push(' ');
+        out.push_str(attr);
+    }
+    for (name, value) in add {
+        out.push(' ');
+        out.push_str(name);
+        out.push_str("=\"");
+        escape_attr(value, &mut out);
+        out.push('"');
+    }
+    out.push_str(if self_closing { " />" } else { ">" });
+    out.push_str(&source[end + 1..]);
+    out
+}
+
+fn parse_usvg(
+    source: &str,
+    options: &usvg::Options,
+    resolvers: &usvg::Resolvers,
+) -> Result<usvg::Tree, usvg::Error> {
+    usvg::Tree::from_str(source, options, resolvers)
+}
+
+fn parse_svg_text(text: &str) -> Result<ParsedSvg, usvg::Error> {
+    let xml_options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(text, xml_options)
+        .map_err(usvg::Error::ParsingFailed)?;
+    let root = doc.root_element();
+    let declared_width = root_declared_length(&root, "width");
+    let declared_height = root_declared_length(&root, "height");
+    let viewbox = root.attribute("viewBox").and_then(parse_viewbox);
+    let viewbox_ratio = viewbox
+        .and_then(|[_, _, width, height]| (width > 0.0 && height > 0.0).then_some(width / height));
+    let degenerate_view_box = viewbox.is_some_and(|[_, _, width, height]| {
+        width >= 0.0 && height >= 0.0 && (width == 0.0 || height == 0.0)
+    });
+    let mut source = text.to_string();
+    if degenerate_view_box {
+        source = rewrite_root_tag(&source, &["display"], &[("display", "none".to_string())]);
+    }
+    let options = usvg::Options::default();
+    let resolvers = usvg::Resolvers::default();
+    let tree = match parse_usvg(&source, &options, &resolvers) {
+        Ok(tree) => tree,
+        Err(usvg::Error::InvalidSize) => {
+            let mut remove = Vec::new();
+            if declared_width.is_some_and(DeclaredLength::strips_for_invalid_size) {
+                remove.push("width");
+            }
+            if declared_height.is_some_and(DeclaredLength::strips_for_invalid_size) {
+                remove.push("height");
+            }
+            source = rewrite_root_tag(&source, &remove, &[]);
+            parse_usvg(&source, &options, &resolvers)?
+        }
+        Err(error) => return Err(error),
+    };
+    let tree_size = tree.size();
+    let intrinsic_width = declared_width.and_then(|len| len.intrinsic(tree_size.width()));
+    let intrinsic_height = declared_height.and_then(|len| len.intrinsic(tree_size.height()));
+    let normalized = match (intrinsic_width, intrinsic_height, viewbox_ratio) {
+        (Some(width), None, None) if width > 0.0 => Some((width, 150.0)),
+        (None, Some(height), None) if height > 0.0 => Some((300.0, height)),
+        (Some(width), None, Some(ratio)) if width > 0.0 => Some((width, width / ratio)),
+        (None, Some(height), Some(ratio)) if height > 0.0 => Some((height * ratio, height)),
+        (None, None, None) => Some((300.0, 150.0)),
+        _ => None,
+    };
+    let tree = if let Some((width, height)) = normalized {
+        let normalized_source = rewrite_root_tag(
+            &source,
+            &["width", "height"],
+            &[
+                ("width", format!("{width}")),
+                ("height", format!("{height}")),
+            ],
+        );
+        parse_usvg(&normalized_source, &options, &resolvers)?
+    } else {
+        tree
+    };
+    let natural_width = intrinsic_width;
+    let natural_height = intrinsic_height;
+    let aspect_ratio = natural_width
+        .zip(natural_height)
+        .map(|(width, height)| width / height)
+        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+        .or(viewbox_ratio);
+    Ok(ParsedSvg {
+        tree: Arc::new(tree),
+        natural_width,
+        natural_height,
+        aspect_ratio,
+    })
+}

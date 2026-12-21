@@ -17,7 +17,7 @@ use wave_layout::query;
 use wave_layout::FragmentId;
 
 use crate::wave_doc::WaveDoc;
-use crate::{DomHandle, LayoutMode};
+use crate::DomHandle;
 
 pub(crate) fn is_body_element(doc: &Document, node: NodeId) -> bool {
     doc.element(node)
@@ -65,7 +65,7 @@ pub(crate) fn generates_box(doc: &Document, node: NodeId) -> bool {
         if id == root {
             return true;
         }
-        cur = doc.links(id).and_then(|links| links.parent);
+        cur = flat_tree_parent(doc, id);
     }
     false
 }

@@ -82,6 +82,7 @@ struct DamageSummary {
 pub(crate) struct DamageFanout {
     owed: Option<DamageSummary>,
     marked: Option<(Vec<NodeId>, bool)>,
+    style_ptrs: HashMap<NodeId, usize>,
 }
 
 fn merge_damage_ids(into: &mut Vec<NodeId>, overflow: &mut bool, from: &[NodeId], cap: usize) {
@@ -218,58 +219,68 @@ fn ink_rect_for_node(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
 
 const SHADOW_BLUR_REACH: f64 = 2.5;
 
+fn outset_reach(styles: &::style::properties::ComputedValues) -> Option<f64> {
+    let effects = styles.get_effects();
+    if !effects.filter.0.is_empty() {
+        return None;
+    }
+    let shadow = |dx: f32, dy: f32, blur: f32, spread: f32| {
+        (dx.hypot(dy) + spread.max(0.0)) as f64 + SHADOW_BLUR_REACH * blur as f64
+    };
+    let mut own: f64 = 0.0;
+    for s in effects.box_shadow.0.iter().filter(|s| !s.inset) {
+        let b = &s.base;
+        own = own.max(shadow(
+            b.horizontal.px(),
+            b.vertical.px(),
+            b.blur.px(),
+            s.spread.px(),
+        ));
+    }
+    for b in styles.get_inherited_text().text_shadow.0.iter() {
+        own = own.max(shadow(b.horizontal.px(), b.vertical.px(), b.blur.px(), 0.0));
+    }
+    let outline = styles.get_outline();
+    if !outline.outline_style.none_or_hidden() {
+        let width = outline.outline_width.0.to_f64_px();
+        let offset = match outline.outline_offset {
+            ::style::values::computed::BorderSideOffset::Length(offset) => offset.to_f64_px(),
+            // `inset` draws the outline inside the border box.
+            ::style::values::computed::BorderSideOffset::Inset => 0.0,
+        };
+        own = own.max(width + offset);
+    }
+    Some(own)
+}
+
+fn pseudo_outset_reach(
+    doc: &WaveDoc,
+    node_id: NodeId,
+    pseudo: ::style::selector_parser::PseudoElement,
+) -> Option<Option<f64>> {
+    let element = doc.dom.element(node_id)?;
+    let data = element.stylo_data.borrow();
+    let style = data.styles.pseudos.get(&pseudo)?;
+    Some(outset_reach(style))
+}
+
 fn paint_outset(doc: &WaveDoc, node_id: NodeId) -> Option<f64> {
     let mut reach: f64 = 0.0;
     let mut stack = vec![node_id];
     while let Some(id) = stack.pop() {
-        let mut children = doc.dom.children(id);
-        if let Some(before) = doc.dom.pe_by_index(id, 1) {
-            children.push(before);
-        }
-        if let Some(after) = doc.dom.pe_by_index(id, 0) {
-            children.push(after);
-        }
-        stack.extend(children);
-        let Some(computed) = doc.dom.with_computed_style(id, |styles| {
-            let effects = styles.get_effects();
-            if !effects.filter.0.is_empty() {
-                return None;
-            }
-            let shadow = |dx: f32, dy: f32, blur: f32, spread: f32| {
-                (dx.hypot(dy) + spread.max(0.0)) as f64 + SHADOW_BLUR_REACH * blur as f64
-            };
-            let mut own: f64 = 0.0;
-            for s in effects.box_shadow.0.iter().filter(|s| !s.inset) {
-                let b = &s.base;
-                own = own.max(shadow(
-                    b.horizontal.px(),
-                    b.vertical.px(),
-                    b.blur.px(),
-                    s.spread.px(),
-                ));
-            }
-            for b in styles.get_inherited_text().text_shadow.0.iter() {
-                own = own.max(shadow(b.horizontal.px(), b.vertical.px(), b.blur.px(), 0.0));
-            }
-            let outline = styles.get_outline();
-            if !outline.outline_style.none_or_hidden() {
-                let width = outline.outline_width.0.to_f64_px();
-                let offset = match outline.outline_offset {
-                    ::style::values::computed::BorderSideOffset::Length(offset) => {
-                        offset.to_f64_px()
-                    }
-                    // `inset` draws the outline inside the border box.
-                    ::style::values::computed::BorderSideOffset::Inset => 0.0,
-                };
-                own = own.max(width + offset);
-            }
-            Some(own)
-        }) else {
+        stack.extend(doc.dom.children(id));
+        let Some(computed) = doc.dom.with_computed_style(id, outset_reach) else {
             continue;
         };
-        let Some(own) = computed else {
-            return None;
-        };
+        let mut own = computed?;
+        for pseudo in [
+            ::style::selector_parser::PseudoElement::Before,
+            ::style::selector_parser::PseudoElement::After,
+        ] {
+            if let Some(pseudo_reach) = pseudo_outset_reach(doc, id, pseudo) {
+                own = own.max(pseudo_reach?);
+            }
+        }
         if own > 0.0 {
             let scale = node_affine(doc, id).map_or(1.0, max_linear_scale);
             reach = reach.max(own * scale);
@@ -304,13 +315,23 @@ fn walk_fragment_subtree(
     }
 }
 
-fn fragment_affine(tree: &FragmentTree, frag_id: FragmentId) -> Affine {
+fn fragment_document_affine(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: &wave_layout::query::ScrollState,
+) -> Affine {
+    let root = tree.root();
+    let root_offset = root.map_or(PhysicalPoint::default(), |id| scroll.get(id));
     let mut affine = Affine::IDENTITY;
     let mut current = Some(frag_id);
+    let mut fixed_below = false;
     while let Some(id) = current {
         let Some(fragment) = tree.get(id) else {
             break;
         };
+        if fragment.is_fixed_position() {
+            fixed_below = true;
+        }
         if let Some(t) = tree.transform(id) {
             let origin = tree.transform_origin_pct(id);
             let ox = f64::from(fragment.border_rect.width * origin[0]);
@@ -323,9 +344,35 @@ fn fragment_affine(tree: &FragmentTree, frag_id: FragmentId) -> Affine {
             f64::from(fragment.border_rect.x),
             f64::from(fragment.border_rect.y),
         )) * affine;
+        if id == frag_id && root == Some(id) && !fixed_below {
+            let offset = scroll.get(id);
+            affine = Affine::translate((-f64::from(offset.x), -f64::from(offset.y))) * affine;
+        }
+        current = fragment.parent;
+        if let Some(parent_id) = current {
+            if let Some(parent) = tree.get(parent_id) {
+                if (parent.clips_overflow() || root == Some(parent_id)) && !fixed_below {
+                    let offset = scroll.get(parent_id);
+                    affine =
+                        Affine::translate((-f64::from(offset.x), -f64::from(offset.y))) * affine;
+                }
+            }
+        }
+    }
+    let mut current = Some(frag_id);
+    while let Some(id) = current {
+        let Some(fragment) = tree.get(id) else {
+            break;
+        };
+        if matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
+            let shift = wave_layout::query::compute_sticky_offset(tree, id, scroll);
+            if shift.x != 0.0 || shift.y != 0.0 {
+                affine = Affine::translate((f64::from(shift.x), f64::from(shift.y))) * affine;
+            }
+        }
         current = fragment.parent;
     }
-    affine
+    Affine::translate((f64::from(root_offset.x), f64::from(root_offset.y))) * affine
 }
 
 fn node_affine(doc: &WaveDoc, node_id: NodeId) -> Option<Affine> {
@@ -335,7 +382,7 @@ fn node_affine(doc: &WaveDoc, node_id: NodeId) -> Option<Affine> {
         .first()
         .copied()
         .or_else(|| tree.inline_fragment_for_node(node_id))?;
-    Some(fragment_affine(tree, frag_id))
+    Some(fragment_document_affine(tree, frag_id, doc.layout.scroll()))
 }
 
 fn transform_local_rect(affine: Affine, local: PhysicalRect) -> kurbo::Rect {
@@ -348,9 +395,50 @@ fn transform_local_rect(affine: Affine, local: PhysicalRect) -> kurbo::Rect {
     affine.transform_rect_bbox(rect)
 }
 
+fn fragment_local_ink(fragment: &Fragment, tree: &FragmentTree) -> PhysicalRect {
+    let ink = fragment.ink_overflow(tree);
+    let border_local = PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width: fragment.border_rect.width,
+        height: fragment.border_rect.height,
+    };
+    // Out-of-flow fragments may carry their parent-relative box as ink;
+    // treat that as the border box so the fragment affine does not add it twice.
+    if ink == fragment.border_rect {
+        border_local
+    } else {
+        ink
+    }
+}
+
+fn clamped_root_scroll(doc: &WaveDoc, tree: &FragmentTree) -> wave_layout::query::ScrollState {
+    let mut scroll = doc.layout.scroll().clone();
+    let Some(root) = tree.root() else {
+        return scroll;
+    };
+    let Some(root_fragment) = tree.get(root) else {
+        return scroll;
+    };
+    let raw = scroll.get(root);
+    let viewport = doc.dom.viewport();
+    let overflow = root_fragment.scroll_overflow(tree);
+    let max_x = (overflow.width - viewport.width).max(0.0);
+    let max_y = (overflow.height - viewport.height).max(0.0);
+    scroll.set(
+        root,
+        PhysicalPoint {
+            x: raw.x.clamp(0.0, max_x),
+            y: raw.y.clamp(0.0, max_y),
+        },
+    );
+    scroll
+}
+
 fn ink_bounds(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
     use ::style::values::computed::Overflow;
     let tree = doc.layout.fragments();
+    let scroll = clamped_root_scroll(doc, tree);
     let mut roots: Vec<FragmentId> = tree.fragments_for_node(node_id).to_vec();
     if roots.is_empty() {
         if let Some(id) = tree.inline_fragment_for_node(node_id) {
@@ -361,14 +449,50 @@ fn ink_bounds(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
         return None;
     }
     let mut bounds: Option<kurbo::Rect> = None;
+    let mut add_rect = |rect: kurbo::Rect| {
+        bounds = Some(match bounds {
+            Some(existing) => existing.union(rect),
+            None => rect,
+        });
+    };
     for root in &roots {
         walk_fragment_subtree(tree, *root, &mut |id, fragment| {
-            let local = fragment.ink_overflow(tree);
-            let rect = transform_local_rect(fragment_affine(tree, id), local);
-            bounds = Some(match bounds {
-                Some(existing) => existing.union(rect),
-                None => rect,
-            });
+            let affine = fragment_document_affine(tree, id, &scroll);
+            add_rect(transform_local_rect(
+                affine,
+                fragment_local_ink(fragment, tree),
+            ));
+            for line in tree.lines_for(fragment) {
+                add_rect(transform_local_rect(affine, line.rect));
+                for item in tree.line_items(line) {
+                    if let wave_layout::fragment::LineItem::TextRun {
+                        x,
+                        y,
+                        width,
+                        is_vertical,
+                        ..
+                    } = item
+                    {
+                        let (x, y, width, is_vertical) = (*x, *y, *width, *is_vertical);
+                        let run = if is_vertical {
+                            PhysicalRect {
+                                x,
+                                y,
+                                width: line.rect.width,
+                                height: width,
+                            }
+                        } else {
+                            PhysicalRect {
+                                x,
+                                y,
+                                width,
+                                height: line.rect.height,
+                            }
+                        };
+                        add_rect(transform_local_rect(affine, run));
+                    }
+                }
+            }
         });
     }
     let mut local = bounds?;
@@ -386,7 +510,7 @@ fn ink_bounds(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
         let first = roots[0];
         if let Some(fragment) = tree.get(first) {
             let border = transform_local_rect(
-                fragment_affine(tree, first),
+                fragment_document_affine(tree, first, &scroll),
                 PhysicalRect {
                     x: 0.0,
                     y: 0.0,
@@ -498,24 +622,40 @@ pub(crate) fn has_evicted_inline(tree: &FragmentTree) -> bool {
     found
 }
 
-fn wave_damage_summary(doc: &mut WaveDoc) -> DamageSummary {
+fn wave_damage_summary(doc: &mut WaveDoc, fan: &mut DamageFanout) -> DamageSummary {
     let flags = doc.last_resolve_damage | doc.dom.take_damage();
     doc.last_resolve_damage = Damage::NONE;
     if flags.is_empty() {
         return DamageSummary::default();
     }
     let mut ids = Vec::new();
+    let mut changed_ids = Vec::new();
     let mut overflow = false;
+    let mut changed_overflow = false;
+    let mut style_ptrs = HashMap::new();
     for (id, _) in doc.dom.iter_nodes() {
         if doc.dom.element(id).is_none() {
             continue;
         }
-        if ids.len() >= SCREENCAST_DAMAGE_CAP {
+        let ptr = doc
+            .computed_style(id)
+            .map_or(0, |style| &*style as *const _ as usize);
+        let changed = fan.style_ptrs.get(&id).is_none_or(|old| *old != ptr);
+        style_ptrs.insert(id, ptr);
+        if ids.len() < SCREENCAST_DAMAGE_CAP {
+            ids.push(id);
+        } else {
             overflow = true;
-            break;
         }
-        ids.push(id);
+        if changed {
+            if changed_ids.len() < SCREENCAST_DAMAGE_CAP {
+                changed_ids.push(id);
+            } else {
+                changed_overflow = true;
+            }
+        }
     }
+    fan.style_ptrs = style_ptrs;
     let mut summary = DamageSummary::default();
     let layout = flags.contains(Damage::CONSTRUCT_BOX)
         || flags.contains(Damage::LAYOUT)
@@ -523,8 +663,13 @@ fn wave_damage_summary(doc: &mut WaveDoc) -> DamageSummary {
         || flags.contains(Damage::COUNTERS)
         || flags.contains(Damage::SLOTS);
     if layout {
-        summary.layout_nodes = ids;
-        summary.layout_overflow = overflow;
+        if changed_ids.is_empty() {
+            summary.layout_nodes = ids;
+            summary.layout_overflow = overflow;
+        } else {
+            summary.layout_nodes = changed_ids;
+            summary.layout_overflow = changed_overflow;
+        }
     } else if flags.contains(Damage::PAINT) {
         summary.paint_nodes = ids;
         summary.paint_overflow = overflow;
@@ -761,8 +906,8 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return String::new(),
         };
-        let mut s = wave_damage_summary(&mut doc);
         let mut fan = self.damage_fanout.borrow_mut();
+        let mut s = wave_damage_summary(&mut doc, &mut fan);
         fan.feed_marked(&s);
         if let Some(mut owed) = fan.owed.take() {
             merge_damage(&mut owed, &s);
@@ -800,9 +945,9 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return,
         };
-        let s = wave_damage_summary(&mut doc);
-        drop(doc);
         let mut fan = self.damage_fanout.borrow_mut();
+        let s = wave_damage_summary(&mut doc, &mut fan);
+        drop(doc);
         fan.owe(&s);
         fan.marked = Some((Vec::new(), false));
     }
@@ -816,8 +961,8 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return String::new(),
         };
-        let s = wave_damage_summary(&mut doc);
         let mut fan = self.damage_fanout.borrow_mut();
+        let s = wave_damage_summary(&mut doc, &mut fan);
         fan.owe(&s);
         fan.feed_marked(&s);
         let Some((ids, overflow)) = fan.marked.replace((Vec::new(), false)) else {
