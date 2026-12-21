@@ -13,4 +13,6 @@ pub mod runtime;
 pub mod tla;
 
 #[cfg(test)]
+mod evaluation_tests;
+#[cfg(test)]
 mod runtime_tests;

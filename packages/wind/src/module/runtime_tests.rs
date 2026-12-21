@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 type Res<T> = Result<T, JsError>;
 
 #[derive(Default)]
-struct Loader {
+pub(super) struct Loader {
     sources: FxHashMap<(String, Option<String>), ModuleSource>,
     loads: Vec<(String, Option<String>)>,
 }
@@ -22,13 +22,13 @@ impl Loader {
         self.sources
             .insert((spec.to_owned(), mt.map(str::to_owned)), source);
     }
-    fn source(&mut self, spec: &str, text: &str) {
+    pub(super) fn source(&mut self, spec: &str, text: &str) {
         self.add(spec, None, ModuleSource::Source(text.to_owned()));
     }
     fn typed(&mut self, spec: &str, mt: &str, source: ModuleSource) {
         self.add(spec, Some(mt), source);
     }
-    fn loads_of(&self, spec: &str) -> usize {
+    pub(super) fn loads_of(&self, spec: &str) -> usize {
         self.loads.iter().filter(|(url, _)| url == spec).count()
     }
 }
@@ -60,7 +60,7 @@ impl ModuleSourceLoader for Loader {
     }
 }
 
-fn realm() -> Realm {
+pub(super) fn realm() -> Realm {
     Realm::new().expect("realm")
 }
 
@@ -93,7 +93,7 @@ fn call(vm: &mut Vm, function: Value) -> Value {
         .expect("call")
 }
 
-fn as_text(vm: &Vm, value: Value) -> String {
+pub(super) fn as_text(vm: &Vm, value: Value) -> String {
     let id = value.as_string().expect("string value");
     vm.heap.strings.to_rust_string_lossy(id)
 }
