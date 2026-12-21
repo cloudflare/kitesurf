@@ -299,6 +299,7 @@ pub struct WindBridgeHost<B: V8HostCallbacks> {
     key_ids_reclaim_gen: u64,
     index_leases: IndexLeases,
     index_backoff: HashMap<u32, u32>,
+    reflection_job: u64,
     own_keys: OwnKeysCache,
     own_desc: OwnDescCache,
     dom: DomFast,
@@ -318,6 +319,7 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             key_ids_reclaim_gen: 0,
             index_leases: IndexLeases::new(),
             index_backoff: HashMap::new(),
+            reflection_job: 0,
             own_keys: OwnKeysCache::new(),
             own_desc: OwnDescCache::new(),
             dom: DomFast::new(),
@@ -516,10 +518,11 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         self.epoch = if next == 0 { 1 } else { next };
     }
 
-    #[inline]
-    fn root_value(vm: &mut Vm, value: Value) {
-        if value.is_gc_managed() {
-            vm.heap.keep_alive_until_job_end(value);
+    fn sync_reflection_job(&mut self, vm: &Vm) {
+        if self.reflection_job != vm.job_epoch() {
+            self.own_keys.clear();
+            self.own_desc.clear();
+            self.reflection_job = vm.job_epoch();
         }
     }
 
@@ -814,8 +817,8 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
 
     fn host_own_keys(&mut self, vm: &mut Vm, h: HostHandle) -> Result<Vec<Value>, JsError> {
         let slot = h.raw();
-        let epoch = self.epoch;
-        if let Some(keys) = self.own_keys.lookup(slot, epoch) {
+        self.sync_reflection_job(vm);
+        if let Some(keys) = self.own_keys.lookup(slot, self.epoch) {
             return Ok(keys);
         }
         self.flush_dirty_leases(vm)?;
@@ -826,7 +829,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
                     self.finish_v8(vm, Ok(()))?;
                 } else {
                     for &key in &keys.keys {
-                        Self::root_value(vm, key);
+                        vm.keep_for_job(key);
                     }
                     self.own_keys.insert(slot, self.epoch, keys.keys.clone());
                 }
@@ -849,8 +852,8 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
     ) -> Result<Option<PropDesc>, JsError> {
         let slot = h.raw();
         let key_bits = key.to_bits();
-        let epoch = self.epoch;
-        if let Some(desc) = self.own_desc.lookup(slot, key_bits, epoch) {
+        self.sync_reflection_job(vm);
+        if let Some(desc) = self.own_desc.lookup(slot, key_bits, self.epoch) {
             return Ok(desc);
         }
         self.flush_dirty_leases(vm)?;
@@ -862,14 +865,11 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
                     self.linear.invalidate_mirrors();
                     self.invalidate_leases();
                 } else {
-                    for value in [
-                        desc.desc.and_then(|d| d.value),
-                        desc.desc.and_then(|d| d.get),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        Self::root_value(vm, value);
+                    vm.keep_for_job(key);
+                    if let Some(prop) = desc.desc {
+                        for value in [prop.value, prop.get, prop.set].into_iter().flatten() {
+                            vm.keep_for_job(value);
+                        }
                     }
                     self.own_desc.insert(slot, key_bits, self.epoch, desc.desc);
                 }

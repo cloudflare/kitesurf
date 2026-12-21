@@ -298,9 +298,10 @@ pub struct Vm {
     pub frames: Vec<CallFrame>,
     pub cold_frames: Vec<CallFrameCold>,
     pub handle_stack: Vec<Value>,
-    // Module and bridge handles use the heap's keep-alive list across checkpoints.
-    // Releasing WeakRef targets must not invalidate those handles.
-    pub(crate) kept_targets: FxHashSet<Value>,
+    // Module namespaces use the heap's longer-lived keep-alive list.
+    // WeakRef and host cache roots expire together at a completed checkpoint.
+    kept_targets: FxHashSet<Value>,
+    job_epoch: u64,
     pub global_object: Option<ObjectId>,
     pub globals: Vec<GlobalBinding>,
     pub global_index: FxHashMap<Atom, u32>,
@@ -352,6 +353,7 @@ impl Vm {
             cold_frames: Vec::new(),
             handle_stack: Vec::new(),
             kept_targets: FxHashSet::default(),
+            job_epoch: 0,
             global_object: None,
             globals: Vec::new(),
             global_index: FxHashMap::default(),
@@ -399,6 +401,25 @@ impl Vm {
         let value = Value::from_object(id);
         self.native_objects.push(value);
         value
+    }
+
+    /// Hosts can cache values through a microtask checkpoint, but not across it.
+    /// Compare this epoch before reusing values retained by keep_for_job.
+    pub fn job_epoch(&self) -> u64 {
+        self.job_epoch
+    }
+
+    /// The value may be needed by another microtask in the same checkpoint.
+    /// A set prevents repeated reads from accumulating duplicate roots.
+    pub fn keep_for_job(&mut self, value: Value) {
+        if value.is_gc_managed() {
+            self.kept_targets.insert(value);
+        }
+    }
+
+    pub(crate) fn end_job(&mut self) {
+        self.kept_targets.clear();
+        self.job_epoch = self.job_epoch.wrapping_add(1);
     }
 
     /// Allocates a native V8 host object or callable host function wrapper.
