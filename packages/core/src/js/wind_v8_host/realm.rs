@@ -38,7 +38,8 @@ pub(crate) struct RealmHandle {
 
 /// Builds a page or frame realm and parks its Vm for V8 callbacks.
 pub(crate) fn build_realm(target: JsValue) -> Result<RealmHandle, RuntimeError> {
-    let snapshot = RealmSnapshot::shared().map_err(|error| RuntimeError::from_js(&error, None))?;
+    let snapshot =
+        RealmSnapshot::shared().map_err(|error| RuntimeError::from_js(&error, None, None))?;
     let mut realm = snapshot.instantiate();
     let backend = V8Host::new(target);
     let shared = backend.shared().clone();
@@ -75,12 +76,20 @@ pub(crate) fn with_realm<T>(
     if let Ok(mut realm) = handle.inner.try_borrow_mut() {
         let V8Realm { host, shared, code } = &mut *realm;
         let mut lease = VmLease::take(shared).ok_or_else(RuntimeError::busy)?;
-        return run(lease.vm(), host, shared, Some(code));
+        let result = run(lease.vm(), host, shared, Some(code));
+        if result.is_ok() {
+            shared.borrow_mut().clear_v8_errors();
+        }
+        return result;
     }
     let shared = handle.shared.clone();
     let mut lease = VmLease::take(&shared).ok_or_else(RuntimeError::busy)?;
     let mut host = WindBridgeHost::new(V8Host::from_shared(shared.clone()));
-    run(lease.vm(), &mut host, &shared, None)
+    let result = run(lease.vm(), &mut host, &shared, None);
+    if result.is_ok() {
+        shared.borrow_mut().clear_v8_errors();
+    }
+    result
 }
 
 /// Compiles and runs `source` in `vm`, falling back to direct compilation.
@@ -158,7 +167,7 @@ pub(crate) fn marshal_in(
         let _swap = VmSwap::enter(vm, shared.clone());
         js_sys::JSON::stringify(&v8)
     }
-    .map_err(|error| RuntimeError::from_v8(&error))?;
+    .map_err(|error| RuntimeError::from_v8(shared, &error))?;
     let text = JsValue::from(json).as_string();
     Ok(JsValue::from_str(&by_value_envelope(text.as_deref())))
 }

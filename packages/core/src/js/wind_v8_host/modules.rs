@@ -96,7 +96,7 @@ pub(crate) fn call_v8_import(
         let _swap = VmSwap::enter(vm, shared.clone());
         Reflect::apply(&hook, &JsValue::UNDEFINED, &args)
     };
-    result.map_err(|error| v8_error_to_wind(&error))
+    result.map_err(|error| v8_error_to_wind(vm, shared, &error))
 }
 
 fn internal_hook(name: &'static str) -> Option<Function> {

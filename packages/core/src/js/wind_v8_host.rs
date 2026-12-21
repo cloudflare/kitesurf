@@ -21,6 +21,8 @@ mod backend;
 mod dom;
 #[path = "wind_v8_host/modules.rs"]
 mod modules;
+#[path = "wind_v8_host/error.rs"]
+mod error;
 #[path = "wind_v8_host/runtime.rs"]
 mod runtime;
 

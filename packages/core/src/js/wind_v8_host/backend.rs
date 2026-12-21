@@ -65,10 +65,28 @@ fn error_field(error: &JsValue, field: &str) -> Option<String> {
         .and_then(|value| value.as_string())
 }
 
-pub(crate) fn v8_error_to_wind(error: &JsValue) -> JsError {
+/// Builds the Wind error for a V8 exception without linking its V8 object.
+pub(crate) fn js_error_from_v8(error: &JsValue) -> JsError {
     let name = error_field(error, "name").unwrap_or_else(|| "Error".to_owned());
-    let message = error_field(error, "message").unwrap_or_else(|| format!("{error:?}"));
+    let raw = error_field(error, "message")
+        .or_else(|| error.as_string())
+        .unwrap_or_else(|| format!("{error:?}"));
+    // V8 names and messages stay separate; drop a leading `Name: ` carried from boa errors.
+    let prefix = format!("{name}: ");
+    let message = raw.strip_prefix(&prefix).unwrap_or(&raw).to_owned();
     JsError::new(error_kind(&name), message)
+}
+
+pub(crate) fn v8_error_to_wind(vm: &mut Vm, shared: &SharedRef, error: &JsValue) -> JsError {
+    let converted = js_error_from_v8(error);
+    shared
+        .borrow_mut()
+        .record_v8_error(converted.clone(), error);
+    if error.is_object() || error.is_function() {
+        let thrown = v8_to_wind(vm, shared, error);
+        vm.record_thrown_value(converted.clone(), thrown);
+    }
+    converted
 }
 
 fn type_error(message: &str) -> JsError {
@@ -152,7 +170,7 @@ fn get_v8_property(
         Err(_) if !crate::js::wind_wasm_exports::boa_strict_enabled() => {
             Ok((JsValue::UNDEFINED, desc))
         }
-        Err(error) => Err(v8_error_to_wind(&error)),
+        Err(error) => Err(v8_error_to_wind(vm, shared, &error)),
     }
 }
 
@@ -250,7 +268,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::set(&target, &key_js, &value_js)
         };
-        result.map_err(|error| v8_error_to_wind(&error))
+        result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
     fn get_elem(&mut self, vm: &mut Vm, slot: u32, idx: u32) -> Result<Value, JsError> {
@@ -279,7 +297,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::set(&target, &key, &value_js)
         };
-        result.map_err(|error| v8_error_to_wind(&error))
+        result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
     fn call(
@@ -313,7 +331,7 @@ impl V8HostCallbacks for V8Host {
         };
         match result {
             Ok(value) => Ok(v8_to_wind(vm, &self.shared, &value)),
-            Err(error) => Err(v8_error_to_wind(&error)),
+            Err(error) => Err(v8_error_to_wind(vm, &self.shared, &error)),
         }
     }
 
@@ -335,7 +353,7 @@ impl V8HostCallbacks for V8Host {
         };
         match result {
             Ok(value) => Ok(v8_to_wind(vm, &self.shared, &value)),
-            Err(error) => Err(v8_error_to_wind(&error)),
+            Err(error) => Err(v8_error_to_wind(vm, &self.shared, &error)),
         }
     }
 
@@ -349,45 +367,59 @@ impl V8HostCallbacks for V8Host {
             return None;
         };
         let lhs_js = wind_to_v8(vm, &self.shared, lhs);
-        let _swap = VmSwap::enter(vm, self.shared.clone());
-        let has_instance_key: JsValue = js_sys::Symbol::has_instance().into();
-        if let Ok(has_inst) = Reflect::get(&ctor, &has_instance_key) {
-            if !has_inst.is_undefined() && !has_inst.is_null() {
-                if !has_inst.is_function() {
-                    return Some(Err(type_error("Symbol.hasInstance is not callable")));
+        let has_instance = {
+            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let has_instance_key: JsValue = js_sys::Symbol::has_instance().into();
+            match Reflect::get(&ctor, &has_instance_key) {
+                Ok(has_inst) if !has_inst.is_undefined() && !has_inst.is_null() => {
+                    if !has_inst.is_function() {
+                        return Some(Err(type_error("Symbol.hasInstance is not callable")));
+                    }
+                    let args = Array::of1(&lhs_js);
+                    Reflect::apply(has_inst.unchecked_ref::<Function>(), &ctor, &args)
+                        .map(|value| Some(value.is_truthy()))
                 }
-                let args = Array::of1(&lhs_js);
-                let result = Reflect::apply(has_inst.unchecked_ref::<Function>(), &ctor, &args);
-                return Some(
-                    result
-                        .map(|value| value.is_truthy())
-                        .map_err(|error| v8_error_to_wind(&error)),
-                );
+                _ => Ok(None),
             }
+        };
+        match has_instance {
+            Err(error) => return Some(Err(v8_error_to_wind(vm, &self.shared, &error))),
+            Ok(Some(result)) => return Some(Ok(result)),
+            Ok(None) => {}
         }
         if !lhs_js.is_object() && !lhs_js.is_function() {
             return Some(Ok(false));
         }
-        let ctor_proto = match Reflect::get(&ctor, &JsValue::from_str("prototype")) {
+        let ctor_proto = {
+            let _swap = VmSwap::enter(vm, self.shared.clone());
+            Reflect::get(&ctor, &JsValue::from_str("prototype"))
+        };
+        let ctor_proto = match ctor_proto {
             Ok(value) => value,
-            Err(error) => return Some(Err(v8_error_to_wind(&error))),
+            Err(error) => return Some(Err(v8_error_to_wind(vm, &self.shared, &error))),
         };
         if !ctor_proto.is_object() && !ctor_proto.is_function() {
             return Some(Err(type_error(
                 "Function has non-object prototype in instanceof check",
             )));
         }
-        let mut cur = Object::get_prototype_of(&lhs_js);
-        for _ in 0..256 {
-            if cur.is_null() || cur.is_undefined() {
-                break;
+        let found = {
+            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let mut cur = Object::get_prototype_of(&lhs_js);
+            let mut found = false;
+            for _ in 0..256 {
+                if cur.is_null() || cur.is_undefined() {
+                    break;
+                }
+                if Object::is(&cur, &ctor_proto) {
+                    found = true;
+                    break;
+                }
+                cur = Object::get_prototype_of(&cur);
             }
-            if Object::is(&cur, &ctor_proto) {
-                return Some(Ok(true));
-            }
-            cur = Object::get_prototype_of(&cur);
-        }
-        Some(Ok(false))
+            found
+        };
+        Some(Ok(found))
     }
 
     fn has_key(&mut self, vm: &mut Vm, slot: u32, key: Value) -> Result<bool, JsError> {
@@ -406,7 +438,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::has(&target, &key_js)
         };
-        result.map_err(|error| v8_error_to_wind(&error))
+        result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
     fn delete_key(&mut self, vm: &mut Vm, slot: u32, key: Value) -> Result<bool, JsError> {
@@ -421,7 +453,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::delete_property(object, &key_js)
         };
-        result.map_err(|error| v8_error_to_wind(&error))
+        result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
     fn own_keys(&mut self, vm: &mut Vm, slot: u32) -> Result<HostOwnKeys, JsError> {
@@ -435,7 +467,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::own_keys(&target)
         };
-        let keys = keys.map_err(|error| v8_error_to_wind(&error))?;
+        let keys = keys.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))?;
         let kept = {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             let mut kept = Vec::new();
@@ -519,7 +551,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::define_property(object, &key_js, &descriptor)
         };
-        result.map_err(|error| v8_error_to_wind(&error))
+        result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
     fn get_proto(&mut self, vm: &mut Vm, slot: u32) -> Result<Option<ObjectId>, JsError> {
@@ -530,7 +562,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::get_prototype_of(&target)
         };
-        let proto = proto.map_err(|error| v8_error_to_wind(&error))?;
+        let proto = proto.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))?;
         let shared = self.shared.clone();
         let value = v8_to_wind(vm, &shared, &JsValue::from(proto));
         Ok(value.as_object())
@@ -555,7 +587,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::set_prototype_of(object, &proto_js)
         };
-        result.map_err(|error| v8_error_to_wind(&error))
+        result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
     fn is_extensible(&mut self, vm: &mut Vm, slot: u32) -> Result<bool, JsError> {
@@ -569,11 +601,11 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::is_extensible(object)
         };
-        result.map_err(|error| v8_error_to_wind(&error))
+        result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
     fn on_swept(&mut self, slot: u32) {
-        self.shared.borrow_mut().remove(slot);
+        self.shared.borrow_mut().release_v8_handle(slot);
         crate::js::wind_dom_fastpath::evict_handle(HostHandle::new(slot));
     }
 

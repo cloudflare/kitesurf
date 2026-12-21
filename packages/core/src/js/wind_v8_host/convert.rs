@@ -70,15 +70,37 @@ fn well_known_symbol(raw: u32) -> Option<JsValue> {
     Some(symbol.into())
 }
 
-fn wind_symbol_to_v8(vm: &mut Vm, id: SymbolId) -> JsValue {
+fn fresh_v8_symbol(description: &str) -> JsValue {
+    let ctor = Reflect::get(&js_sys::global(), &JsValue::from_str("Symbol"))
+        .ok()
+        .and_then(|value| value.dyn_into::<js_sys::Function>().ok());
+    if let Some(ctor) = ctor {
+        let args = Array::of1(&JsValue::from_str(description));
+        if let Ok(symbol) = Reflect::construct(&ctor, &args) {
+            return symbol;
+        }
+    }
+    js_sys::Symbol::for_(description).into()
+}
+
+fn wind_symbol_to_v8(vm: &mut Vm, shared: &SharedRef, id: SymbolId) -> JsValue {
     if let Some(symbol) = well_known_symbol(id.0) {
         return symbol;
     }
     if let Some(key) = wind::builtins::symbol::key_for_symbol(vm, id) {
         return js_sys::Symbol::for_(&key).into();
     }
-    let key = format!("__ks_wind_symbol_{}", id.0);
-    js_sys::Symbol::for_(&key).into()
+    if let Some(existing) = shared.borrow().wind_sym_to_v8.get(&id.0).cloned() {
+        return existing;
+    }
+    let description = format!("__ks_wind_symbol_{}", id.0);
+    let symbol = fresh_v8_symbol(&description);
+    let mut state = shared.borrow_mut();
+    state.wind_sym_to_v8.insert(id.0, symbol.clone());
+    state
+        .v8_sym_to_wind
+        .set(&symbol, &JsValue::from_f64(f64::from(id.0)));
+    symbol
 }
 
 fn v8_symbol_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value {
@@ -95,15 +117,16 @@ fn v8_symbol_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value 
             return Value::from_symbol(id);
         }
     }
-    let hit = shared.borrow().v8_symbols.get(value);
-    if let Some(raw) = hit.as_f64() {
+    let existing = shared.borrow().v8_sym_to_wind.get(value).as_f64();
+    if let Some(raw) = existing {
         return Value::from_symbol(SymbolId(raw as u32));
     }
     let id = vm.heap.alloc_symbol(None, false);
-    shared
-        .borrow()
-        .v8_symbols
+    let mut state = shared.borrow_mut();
+    state
+        .v8_sym_to_wind
         .set(value, &JsValue::from_f64(f64::from(id.0)));
+    state.wind_sym_to_v8.insert(id.0, value.clone());
     Value::from_symbol(id)
 }
 
@@ -257,6 +280,108 @@ fn wind_bytes(
     read_wind_bytes(vm, host, view)
 }
 
+#[derive(Clone, Copy)]
+enum V8TypedArray {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+    Float16,
+    BigInt64,
+    BigUint64,
+}
+
+impl V8TypedArray {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "Int8Array" => Self::Int8,
+            "Uint8Array" => Self::Uint8,
+            "Uint8ClampedArray" => Self::Uint8Clamped,
+            "Int16Array" => Self::Int16,
+            "Uint16Array" => Self::Uint16,
+            "Int32Array" => Self::Int32,
+            "Uint32Array" => Self::Uint32,
+            "Float32Array" => Self::Float32,
+            "Float64Array" => Self::Float64,
+            "Float16Array" => Self::Float16,
+            "BigInt64Array" => Self::BigInt64,
+            "BigUint64Array" => Self::BigUint64,
+            _ => return None,
+        })
+    }
+
+    fn elem_size(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
+        }
+    }
+
+    fn view(self, buffer: &JsValue, length: u32) -> JsValue {
+        match self {
+            Self::Int8 => {
+                js_sys::Int8Array::new_with_byte_offset_and_length(buffer, 0, length).into()
+            }
+            Self::Uint8 => {
+                js_sys::Uint8Array::new_with_byte_offset_and_length(buffer, 0, length).into()
+            }
+            Self::Uint8Clamped => {
+                js_sys::Uint8ClampedArray::new_with_byte_offset_and_length(buffer, 0, length).into()
+            }
+            Self::Int16 => {
+                js_sys::Int16Array::new_with_byte_offset_and_length(buffer, 0, length).into()
+            }
+            Self::Uint16 => {
+                js_sys::Uint16Array::new_with_byte_offset_and_length(buffer, 0, length).into()
+            }
+            Self::Int32 => {
+                js_sys::Int32Array::new_with_byte_offset_and_length(buffer, 0, length).into()
+            }
+            Self::Uint32 => {
+                js_sys::Uint32Array::new_with_byte_offset_and_length(buffer, 0, length).into()
+            }
+            Self::Float32 => {
+                js_sys::Float32Array::new_with_byte_offset_and_length(buffer, 0, length).into()
+            }
+            Self::Float64 => {
+                js_sys::Float64Array::new_with_byte_offset_and_length(buffer, 0, length).into()
+            }
+            Self::Float16 => {
+                js_sys::Float16Array::new_with_byte_offset_and_length(buffer, 0, length).into()
+            }
+            Self::BigInt64 => {
+                js_sys::BigInt64Array::new_with_byte_offset_and_length(buffer, 0, length).into()
+            }
+            Self::BigUint64 => {
+                js_sys::BigUint64Array::new_with_byte_offset_and_length(buffer, 0, length).into()
+            }
+        }
+    }
+}
+
+fn wind_string_lossy(vm: &Vm, value: Value) -> Option<String> {
+    let id = value.as_string()?;
+    Some(String::from_utf16_lossy(&vm.heap.string_code_units(id)))
+}
+
+fn wind_typed_array_kind(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Option<V8TypedArray> {
+    let ctor = prop_named(vm, host, value, "constructor")?;
+    let name_value = prop_named(vm, host, ctor, "name")?;
+    let name = wind_string_lossy(vm, name_value)?;
+    V8TypedArray::from_name(&name)
+}
+
 fn wind_uint8_to_v8(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -264,11 +389,18 @@ fn wind_uint8_to_v8(
     id: ObjectId,
 ) -> Option<JsValue> {
     let bytes = wind_bytes(vm, host, value, id)?;
-    let view = js_sys::Uint8Array::new_from_slice(&bytes);
+    let byte_len = u32::try_from(bytes.len()).ok()?;
+    let buffer_js: JsValue = js_sys::ArrayBuffer::new(byte_len).into();
+    let bytes_view = js_sys::Uint8Array::new(&buffer_js);
+    bytes_view.copy_from(&bytes);
     if vm.heap.kind_of(id) == wind::heap::ObjectKind::ArrayBuffer {
-        return Some(js_sys::Uint8Array::buffer(&view).into());
+        return Some(buffer_js);
     }
-    Some(view.into())
+    let Some(kind) = wind_typed_array_kind(vm, host, value) else {
+        return Some(bytes_view.into());
+    };
+    let length = u32::try_from(bytes.len() / kind.elem_size()).ok()?;
+    Some(kind.view(&buffer_js, length))
 }
 
 fn wind_bytes_to_wind(
@@ -300,6 +432,7 @@ fn wind_bytes_to_wind(
 }
 
 pub(crate) fn v8_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value {
+    super::handles::drain_pending_proxy_drops(vm, shared);
     let mut host = nested_host(shared.clone());
     v8_to_wind_in(vm, &mut host, shared, value, 0)
 }
@@ -354,6 +487,7 @@ pub(super) fn v8_to_wind_in(
 }
 
 pub(crate) fn wind_to_v8(vm: &mut Vm, shared: &SharedRef, value: Value) -> JsValue {
+    super::handles::drain_pending_proxy_drops(vm, shared);
     let mut host = nested_host(shared.clone());
     wind_to_v8_in(vm, &mut host, shared, value, 0)
 }
@@ -381,7 +515,7 @@ pub(super) fn wind_to_v8_in(
         return wind_string_to_v8(vm, id);
     }
     if let Some(id) = value.as_symbol() {
-        return wind_symbol_to_v8(vm, id);
+        return wind_symbol_to_v8(vm, shared, id);
     }
     if let Some(id) = value.as_bigint() {
         return wind_bigint_to_v8(vm, id);
@@ -415,8 +549,19 @@ fn proxy_for_value(
     kind: wind::heap::ObjectKind,
 ) -> JsValue {
     let bits = value.to_bits();
-    if let Some(existing) = shared.borrow().proxy_by_value.get(&bits).cloned() {
-        return existing;
+    let dead = {
+        let state = shared.borrow();
+        if let Some(slot) = state.proxy_by_value.get(&bits) {
+            if let Some(existing) = slot.weak.deref() {
+                return existing;
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if dead {
+        shared.borrow_mut().proxy_by_value.remove(&bits);
     }
     let handler = ensure_proxy_handler(shared);
     let target = proxy_target_value(kind);
@@ -550,6 +695,26 @@ fn v8_intrinsic_constructor(vm: &Vm, value: Value) -> Option<JsValue> {
     candidate.is_function().then_some(candidate)
 }
 
+fn ensure_closure_meta(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    key: &JsValue,
+    key_wind: Value,
+) {
+    if !matches!(key.as_string().as_deref(), Some("length" | "name")) {
+        return;
+    }
+    let Some(id) = value.as_object() else {
+        return;
+    };
+    if vm.heap.kind_of(id) != wind::heap::ObjectKind::Closure {
+        return;
+    }
+    // Wind installs closure length and name lazily; an empty define triggers that setup.
+    let _ = wind::vm::define_own_property(vm, host, value, key_wind, &PropDesc::default());
+}
+
 fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue) -> JsValue {
     let Some(value) = proxy_value_for_target(shared, target) else {
         return JsValue::UNDEFINED;
@@ -557,8 +722,9 @@ fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue) -> JsValue {
     let constructor_key = key.as_string().as_deref() == Some("constructor");
     crate::js::wind_v8_host::handles::with_active_vm(shared, JsValue::UNDEFINED, |vm| {
         let mut host = nested_host(shared.clone());
-        let key = key_to_wind(vm, &mut host, shared, key);
-        let out = get_element(vm, &mut host, value, key).unwrap_or(Value::UNDEFINED);
+        let key_wind = key_to_wind(vm, &mut host, shared, key);
+        ensure_closure_meta(vm, &mut host, value, key, key_wind);
+        let out = get_element(vm, &mut host, value, key_wind).unwrap_or(Value::UNDEFINED);
         if constructor_key {
             if let Some(intrinsic) = v8_intrinsic_constructor(vm, out) {
                 return intrinsic;
@@ -666,9 +832,12 @@ fn proxy_apply(
         let out = vm.call_value(value, this_wind, &args_wind, &mut host);
         let _ = wind::builtins::promise::drain_microtasks(vm, &mut host, 4096);
         match out {
-            Ok(v) => Ok(wind_to_v8_in(vm, &mut host, shared, v, 0)),
+            Ok(v) => {
+                shared.borrow_mut().clear_v8_errors();
+                Ok(wind_to_v8_in(vm, &mut host, shared, v, 0))
+            }
             Err(error) => {
-                let rt = super::runtime::RuntimeError::from_js(&error, None);
+                let rt = super::runtime::RuntimeError::from_js(&error, None, Some(shared));
                 Err(super::runtime::error_to_js(&rt))
             }
         }
@@ -685,6 +854,7 @@ fn proxy_construct(shared: &SharedRef, target: &JsValue, args: &JsValue) -> JsVa
         let out = vm
             .construct_value(&mut host, value, &args_wind)
             .unwrap_or(Value::UNDEFINED);
+        shared.borrow_mut().clear_v8_errors();
         wind_to_v8_in(vm, &mut host, shared, out, 0)
     })
 }

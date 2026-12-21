@@ -6,9 +6,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
-use wasm_bindgen::JsValue;
+use js_sys::{Array, Function, Reflect};
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, JsValue};
+use wind::error::JsError;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
@@ -24,6 +27,50 @@ pub(crate) struct ProxyEntry {
     pub value: Value,
 }
 
+pub(crate) struct ProxySlot {
+    pub id: u32,
+    pub weak: js_sys::WeakRef<JsValue>,
+}
+
+struct Finalizer {
+    registry: JsValue,
+    register: Function,
+}
+
+impl Finalizer {
+    fn new(shared: Weak<RefCell<Shared>>) -> Option<Self> {
+        let callback = Closure::<dyn Fn(JsValue)>::own_aborting(move |held: JsValue| {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let Some(raw) = held.as_f64().filter(|id| id.is_finite()) else {
+                return;
+            };
+            if raw < 0.0 || raw > f64::from(u32::MAX) {
+                return;
+            }
+            release_proxy(&shared, raw as u32);
+        });
+        let callback_js = callback.into_js_value();
+        let ctor = Reflect::get(
+            &js_sys::global(),
+            &JsValue::from_str("FinalizationRegistry"),
+        )
+        .ok()?;
+        let ctor: Function = ctor.dyn_into().ok()?;
+        let args = Array::of1(&callback_js);
+        let registry = Reflect::construct(&ctor, &args).ok()?;
+        let register = Reflect::get(&registry, &JsValue::from_str("register")).ok()?;
+        let register: Function = register.dyn_into().ok()?;
+        Some(Self { registry, register })
+    }
+
+    fn track(&self, target: &JsValue, id: u32) {
+        let held = JsValue::from_f64(f64::from(id));
+        let _ = self.register.call2(&self.registry, target, &held);
+    }
+}
+
 /// Per-realm V8 bridge state shared by every backend clone and callback in it.
 pub(crate) struct Shared {
     pub _hash_seed: u64,
@@ -37,9 +84,16 @@ pub(crate) struct Shared {
     pub proxy_handles: Vec<Option<ProxyEntry>>,
     pub proxy_by_target: js_sys::WeakMap<JsValue, JsValue>,
     proxy_ids: js_sys::WeakMap<JsValue, JsValue>,
-    pub proxy_by_value: HashMap<u64, JsValue>,
+    pub proxy_by_value: HashMap<u64, ProxySlot>,
     pub proxy_handler: Option<JsValue>,
-    pub v8_symbols: js_sys::Map<JsValue, JsValue>,
+    finalizer: Option<Finalizer>,
+    pub wind_sym_to_v8: HashMap<u32, JsValue>,
+    pub v8_sym_to_wind: js_sys::Map<JsValue, JsValue>,
+    pub v8_pins: u64,
+    pub boa_pins: u64,
+    pub released_v8: u64,
+    pub released_boa: u64,
+    pending_proxy_drops: Vec<Value>,
     pub v8_object_ctor: JsValue,
     pub v8_array_ctor: JsValue,
     pub v8_function_ctor: JsValue,
@@ -52,7 +106,10 @@ pub(crate) struct Shared {
     pub v8_array_keys: JsValue,
     pub v8_array_values: JsValue,
     pub v8_array_for_each: JsValue,
+    pub v8_errors: Vec<(JsError, JsValue)>,
 }
+
+const V8_ERROR_LIMIT: usize = 16;
 
 #[derive(Clone)]
 struct V8IntrinsicSnapshot {
@@ -139,6 +196,8 @@ impl Shared {
     /// Builds the state for a realm whose global fallback is `target`.
     pub(crate) fn new(target: JsValue) -> SharedRef {
         let shared = Rc::new(RefCell::new(Self::empty()));
+        let finalizer = Finalizer::new(Rc::downgrade(&shared));
+        shared.borrow_mut().finalizer = finalizer;
         let handle = shared.borrow_mut().intern(&target);
         shared.borrow_mut().global_handle = handle;
         shared
@@ -160,7 +219,14 @@ impl Shared {
             proxy_ids: js_sys::WeakMap::new_typed(),
             proxy_by_value: HashMap::new(),
             proxy_handler: None,
-            v8_symbols: js_sys::Map::new_typed(),
+            finalizer: None,
+            wind_sym_to_v8: HashMap::new(),
+            v8_sym_to_wind: js_sys::Map::new_typed(),
+            v8_pins: 0,
+            boa_pins: 0,
+            released_v8: 0,
+            released_boa: 0,
+            pending_proxy_drops: Vec::new(),
             v8_object_ctor: snap.object_ctor,
             v8_array_ctor: snap.array_ctor,
             v8_function_ctor: snap.function_ctor,
@@ -173,7 +239,31 @@ impl Shared {
             v8_array_keys: snap.array_keys,
             v8_array_values: snap.array_values,
             v8_array_for_each: snap.array_for_each,
+            v8_errors: Vec::new(),
         }
+    }
+
+    /// Bundles a converted V8 exception with the original V8 object.
+    pub(crate) fn record_v8_error(&mut self, error: JsError, value: &JsValue) {
+        self.v8_errors.retain(|(pending, _)| *pending != error);
+        if self.v8_errors.len() >= V8_ERROR_LIMIT {
+            self.v8_errors.remove(0);
+        }
+        self.v8_errors.push((error, value.clone()));
+    }
+
+    /// Returns the original V8 error object behind a converted engine error.
+    pub(crate) fn take_v8_error(&mut self, error: &JsError) -> Option<JsValue> {
+        let index = self
+            .v8_errors
+            .iter()
+            .position(|(pending, _)| pending == error)?;
+        Some(self.v8_errors.remove(index).1)
+    }
+
+    /// Drops recorded V8 errors once the enclosing Wind call completed.
+    pub(crate) fn clear_v8_errors(&mut self) {
+        self.v8_errors.clear();
     }
 
     fn alloc_slot(&mut self) -> u32 {
@@ -201,6 +291,7 @@ impl Shared {
         self.entries[raw as usize] = Some(HandleEntry {
             value: value.clone(),
         });
+        self.v8_pins += 1;
         if object_like {
             self.objects.set(value, &JsValue::from_f64(f64::from(raw)));
         }
@@ -215,8 +306,8 @@ impl Shared {
             .map(|entry| entry.value.clone())
     }
 
-    /// Frees a swept handle slot.
-    pub(crate) fn remove(&mut self, raw: u32) {
+    /// Releases a V8 handle slot swept by wind's collector.
+    pub(crate) fn release_v8_handle(&mut self, raw: u32) {
         let slot = raw as usize;
         if slot == 0 || slot >= self.entries.len() {
             return;
@@ -226,6 +317,8 @@ impl Shared {
                 self.objects.delete(&entry.value);
             }
             self.free.push(raw);
+            self.v8_pins = self.v8_pins.saturating_sub(1);
+            self.released_v8 += 1;
         }
         self.wind_objs.remove(&raw);
     }
@@ -255,7 +348,13 @@ impl Shared {
         let id_js = JsValue::from_f64(f64::from(id));
         self.proxy_by_target.set(target, &id_js);
         self.proxy_ids.set(proxy, &id_js);
-        self.proxy_by_value.insert(value.to_bits(), proxy.clone());
+        let weak: js_sys::WeakRef<JsValue> = js_sys::WeakRef::new(proxy);
+        self.proxy_by_value
+            .insert(value.to_bits(), ProxySlot { id, weak });
+        self.boa_pins += 1;
+        if let Some(finalizer) = &self.finalizer {
+            finalizer.track(proxy, id);
+        }
         id
     }
 
@@ -271,6 +370,78 @@ impl Shared {
             .get(id as usize)?
             .as_ref()
             .map(|entry| entry.value)
+    }
+
+    /// Returns the live and released pin counters.
+    pub(crate) fn pin_counts(&self) -> (u64, u64, u64, u64) {
+        (
+            self.v8_pins,
+            self.boa_pins,
+            self.released_v8,
+            self.released_boa,
+        )
+    }
+}
+
+/// Releases one finalized V8 proxy and drops its Wind value root.
+fn release_proxy(shared: &SharedRef, id: u32) {
+    let dropped = {
+        let Ok(mut state) = shared.try_borrow_mut() else {
+            return;
+        };
+        let Some(slot) = state.proxy_handles.get_mut(id as usize) else {
+            return;
+        };
+        let Some(entry) = slot.take() else {
+            return;
+        };
+        let bits = entry.value.to_bits();
+        if state
+            .proxy_by_value
+            .get(&bits)
+            .is_some_and(|proxy| proxy.id == id)
+        {
+            state.proxy_by_value.remove(&bits);
+        }
+        state.boa_pins = state.boa_pins.saturating_sub(1);
+        state.released_boa += 1;
+        entry.value
+    };
+    let removed = with_active_vm(shared, false, |vm| {
+        remove_native_object(vm, dropped);
+        drain_pending_proxy_drops(vm, shared);
+        true
+    });
+    if !removed {
+        if let Ok(mut state) = shared.try_borrow_mut() {
+            state.pending_proxy_drops.push(dropped);
+        }
+    }
+}
+
+/// Drops finalized proxy values from the VM's native object roots.
+pub(crate) fn drain_pending_proxy_drops(vm: &mut Vm, shared: &SharedRef) {
+    let dropped = {
+        let Ok(mut state) = shared.try_borrow_mut() else {
+            return;
+        };
+        if state.pending_proxy_drops.is_empty() {
+            return;
+        }
+        std::mem::take(&mut state.pending_proxy_drops)
+    };
+    for value in dropped {
+        remove_native_object(vm, value);
+    }
+}
+
+fn remove_native_object(vm: &mut Vm, value: Value) {
+    if let Some(index) = vm
+        .native_objects
+        .iter()
+        .position(|root| root.to_bits() == value.to_bits())
+    {
+        vm.native_objects.swap_remove(index);
     }
 }
 

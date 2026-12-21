@@ -63,10 +63,14 @@ pub fn ks_bridge_pins() -> String {
         interner_len,
         interner_reclaims,
         pending_mods,
+        v8_pins,
+        boa_pins,
+        released_v8,
+        released_boa,
         ..
     } = stats;
     format!(
-        "{{\"v8Pins\":0,\"boaPins\":0,\"wrappers\":0,\"weakBoa\":0,\"releasedV8\":0,\"releasedBoa\":0,\"boaHeapBytes\":{heap_bytes},\"boaGcThreshold\":{gc_threshold},\"internerLen\":{interner_len},\"internerReclaims\":{interner_reclaims},\"internerPendingMods\":{pending_mods},\"internerQueueIdle\":{queue_idle},\"ctxReentryDepth\":{depth},\"ctxReentryMax\":{max},\"ctxUnchaperoned\":{unchap},\"pumpPromiseJobs\":0,\"pumpFutures\":0,\"pumpDrainBusy\":false,\"pumpTicketWaiters\":0,\"bgTicks\":0,\"bgProgress\":0,\"bgLastTickMs\":0,\"healedAtEntry\":false,{cycle_fields}}}"
+        "{{\"v8Pins\":{v8_pins},\"boaPins\":{boa_pins},\"wrappers\":0,\"weakBoa\":0,\"releasedV8\":{released_v8},\"releasedBoa\":{released_boa},\"boaHeapBytes\":{heap_bytes},\"boaGcThreshold\":{gc_threshold},\"internerLen\":{interner_len},\"internerReclaims\":{interner_reclaims},\"internerPendingMods\":{pending_mods},\"internerQueueIdle\":{queue_idle},\"ctxReentryDepth\":{depth},\"ctxReentryMax\":{max},\"ctxUnchaperoned\":{unchap},\"pumpPromiseJobs\":0,\"pumpFutures\":0,\"pumpDrainBusy\":false,\"pumpTicketWaiters\":0,\"bgTicks\":0,\"bgProgress\":0,\"bgLastTickMs\":0,\"healedAtEntry\":false,{cycle_fields}}}"
     )
 }
 
