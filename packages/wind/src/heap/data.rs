@@ -34,6 +34,9 @@ pub struct ClosureData {
 pub struct UpvalueCell {
     /// Captured value.
     pub value: Value,
+    /// The cell still aliases a live register. The VM hands it to the next closure that
+    /// captures the register, so it has to outlive the closures that hold it now.
+    pub open: bool,
 }
 
 /// ArrayBuffer backing storage.
