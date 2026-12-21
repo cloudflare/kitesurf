@@ -1097,6 +1097,113 @@ fn layer_geometry(
     }
 }
 
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_data_url(payload: &str) -> Option<String> {
+    let bytes = payload.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_value(*bytes.get(index + 1)?)?;
+            let low = hex_value(*bytes.get(index + 2)?)?;
+            out.push((high << 4) | low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn skip_markup_special(xml: &str, start: usize) -> Option<usize> {
+    let rest = &xml[start..];
+    if rest.starts_with("<!--") {
+        return rest[4..].find("-->").map(|offset| start + 4 + offset + 3);
+    }
+    if rest.starts_with("<![CDATA[") {
+        return rest[9..].find("]]>").map(|offset| start + 9 + offset + 3);
+    }
+    None
+}
+
+fn svg_markup_work(xml: &str) -> u64 {
+    let bytes = xml.as_bytes();
+    let mut work = 1u64;
+    let mut index = 0usize;
+    let mut in_text = false;
+    while index < bytes.len() {
+        if bytes[index] != b'<' {
+            if in_text {
+                let ch = xml[index..].chars().next().unwrap_or('\0');
+                if !ch.is_whitespace() {
+                    work += 1;
+                }
+                index += ch.len_utf8();
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(next) = skip_markup_special(xml, index) {
+            index = next;
+            continue;
+        }
+        let Some(end) = xml[index..].find('>').map(|offset| index + offset) else {
+            break;
+        };
+        let tag = &xml[index + 1..end];
+        index = end + 1;
+        if tag.starts_with('!') || tag.starts_with('?') {
+            continue;
+        }
+        if let Some(name) = tag.strip_prefix('/') {
+            if name.trim_start().starts_with("text") {
+                in_text = false;
+            }
+            continue;
+        }
+        let name = tag
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        work += 1;
+        if name.eq_ignore_ascii_case("text") {
+            work += 1;
+            in_text = true;
+        }
+    }
+    work
+}
+
+/// Estimate the per-tile paint work of a data-URL SVG when the provider has no count.
+fn data_svg_work(url: &str) -> Option<u64> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mime = meta.split(';').next().unwrap_or("");
+    if !mime.eq_ignore_ascii_case("image/svg+xml") {
+        return None;
+    }
+    if meta
+        .split(';')
+        .any(|part| part.eq_ignore_ascii_case("base64"))
+    {
+        return None;
+    }
+    Some(svg_markup_work(&decode_data_url(payload)?))
+}
+
 struct BackgroundLists<'a> {
     images: &'a [Image],
     position_x: &'a [LengthPercentage],
@@ -1304,6 +1411,9 @@ fn extract_image_layer(
             if natural[0] <= 0.0 || natural[1] <= 0.0 {
                 return None;
             }
+            let work = provider
+                .and_then(|p| node.and_then(|n| p.background_image_work(n, url_str)))
+                .or_else(|| data_svg_work(url_str));
             let g = geometry(Some(natural));
             Some(BackgroundLayer::TiledImage {
                 image_hash: hash,
@@ -1318,6 +1428,7 @@ fn extract_image_layer(
                 repeat_x: g.repeat[0],
                 repeat_y: g.repeat[1],
                 clip: Some(g.clip),
+                work,
             })
         }
         Image::Gradient(gradient) => {

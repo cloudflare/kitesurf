@@ -219,6 +219,11 @@ pub trait PaintResourceProvider {
     fn background_image(&self, _node: NodeId, _url: &str) -> Option<(u64, f32, f32)> {
         None
     }
+
+    /// Paint-work units for one tile of a background image, when known.
+    fn background_image_work(&self, _node: NodeId, _url: &str) -> Option<u64> {
+        None
+    }
 }
 
 /// Direct paint sink bypassing `anyrender` translation layers.
@@ -387,6 +392,7 @@ pub struct DisplayListBuilder {
     pub max_layers: u32,
     omit_background: bool,
     glyph_scratch: Vec<PaintGlyph>,
+    work_budget: Option<u64>,
 }
 
 impl DisplayListBuilder {
@@ -396,6 +402,7 @@ impl DisplayListBuilder {
             max_layers: DEFAULT_MAX_LAYERS,
             omit_background: false,
             glyph_scratch: Vec::new(),
+            work_budget: Some(backgrounds_text::PAINT_WORK_BUDGET),
         }
     }
 
@@ -454,20 +461,49 @@ impl DisplayListBuilder {
         if !self.omit_background {
             sink.fill_rect(viewport_clip, Rgba8::WHITE);
         }
-        let canvas = canvas_background(doc, fragments, viewport_clip, root_scroll, resources);
-        if let Some((node, layers)) = &canvas {
-            if !layers.is_empty() {
-                backgrounds_text::paint_backgrounds(
-                    sink,
-                    Some(*node),
-                    viewport_clip,
-                    [borders_shadows::CornerRadius::ZERO; 4],
-                    viewport_clip,
-                    layers,
-                );
-            }
-        }
+        let mut canvas = canvas_background(doc, fragments, viewport_clip, root_scroll, resources);
         let propagated_node = canvas.as_ref().map(|(node, _)| *node);
+        let html_fragment = element_child(doc, doc.root(), "html")
+            .and_then(|html| fragments.fragments_for_node(html).first().copied());
+        let canvas_entry = html_fragment.and_then(|fragment| {
+            plan.scope_markers
+                .iter()
+                .find_map(|marker| match marker.kind {
+                    stacking::ScopeMarkerKind::BeginEffectScope {
+                        fragment_id,
+                        node_id: None,
+                        ..
+                    } if fragment_id == fragment => Some(marker.entry_index as usize),
+                    _ => None,
+                })
+        });
+        let mut work_budget = self
+            .work_budget
+            .map(|_| backgrounds_text::PAINT_WORK_BUDGET);
+        let paint_canvas =
+            |sink: &mut S,
+             canvas: &mut Option<(NodeId, Vec<backgrounds_text::BackgroundLayer>)>,
+             work_budget: &mut Option<u64>| {
+                let Some((node, layers)) = canvas.take() else {
+                    return;
+                };
+                if !layers.is_empty() {
+                    backgrounds_text::paint_backgrounds_bounded(
+                        sink,
+                        Some(node),
+                        viewport_clip,
+                        [borders_shadows::CornerRadius::ZERO; 4],
+                        viewport_clip,
+                        &layers,
+                        work_budget,
+                    );
+                }
+            };
+        let mut canvas_painted = false;
+        if canvas_entry.is_none() {
+            paint_canvas(sink, &mut canvas, &mut work_budget);
+            canvas_painted = true;
+        }
         self.glyph_scratch.clear();
         let mut layer_budget = self.max_layers as usize;
         let mut frames: Vec<ActiveFrame> = Vec::new();
@@ -487,6 +523,12 @@ impl DisplayListBuilder {
                     &mut suppressed_depth,
                 );
                 marker_index += 1;
+            }
+            if !canvas_painted && canvas_entry == Some(index) {
+                canvas_painted = true;
+                if suppressed_depth == 0 {
+                    paint_canvas(sink, &mut canvas, &mut work_budget);
+                }
             }
             if suppressed_depth > 0 {
                 continue;
@@ -527,6 +569,7 @@ impl DisplayListBuilder {
                 resources,
                 &mut layer_budget,
                 &mut self.glyph_scratch,
+                &mut work_budget,
             );
         }
         while marker_index < plan.scope_markers.len() {
@@ -540,6 +583,9 @@ impl DisplayListBuilder {
                 &mut suppressed_depth,
             );
             marker_index += 1;
+        }
+        if !canvas_painted {
+            paint_canvas(sink, &mut canvas, &mut work_budget);
         }
         debug_assert!(frames.is_empty());
         plan
@@ -755,22 +801,40 @@ fn canvas_position_box(
             y: root_rect.1 - root_scroll.y + html_frag.border_rect.y,
         }
     };
+    let width = canvas_axis_size(
+        doc,
+        html,
+        viewport_clip.width,
+        html_frag.border_rect.width,
+        true,
+    );
+    let height = canvas_axis_size(
+        doc,
+        html,
+        viewport_clip.height,
+        html_frag.border_rect.height,
+        false,
+    );
+    let border = html_frag.border(fragments);
+    let padding = html_frag.padding(fragments);
     let border_rect = PhysicalRect {
         x: origin.x,
         y: origin.y,
-        width: html_frag.border_rect.width,
-        height: html_frag.border_rect.height,
+        width,
+        height,
     };
-    let padding_rect = local_to_abs(
-        html_frag.padding_rect(fragments),
-        html_frag.border_rect,
-        origin,
-    );
-    let content_rect = local_to_abs(
-        html_frag.content_rect(fragments),
-        html_frag.border_rect,
-        origin,
-    );
+    let padding_rect = PhysicalRect {
+        x: border_rect.x + border.left,
+        y: border_rect.y + border.top,
+        width: (width - border.left - border.right).max(0.0),
+        height: (height - border.top - border.bottom).max(0.0),
+    };
+    let content_rect = PhysicalRect {
+        x: padding_rect.x + padding.left,
+        y: padding_rect.y + padding.top,
+        width: (padding_rect.width - padding.left - padding.right).max(0.0),
+        height: (padding_rect.height - padding.top - padding.bottom).max(0.0),
+    };
     let radii = doc
         .with_computed_style(html, |cv| style_extract::border_radii(cv, border_rect))
         .unwrap_or([borders_shadows::CornerRadius::ZERO; 4]);
@@ -779,9 +843,37 @@ fn canvas_position_box(
         padding_rect,
         content_rect,
         radii,
-        border: html_frag.border(fragments),
-        padding: html_frag.padding(fragments),
+        border,
+        padding,
     }
+}
+
+fn canvas_axis_size(
+    doc: &Document,
+    html: NodeId,
+    viewport: f32,
+    layout: f32,
+    horizontal: bool,
+) -> f32 {
+    use style::values::computed::{Length, Size};
+    let styled = doc
+        .with_computed_style(html, |cv| {
+            let position = cv.get_position();
+            let size = if horizontal {
+                &position.width
+            } else {
+                &position.height
+            };
+            match size {
+                Size::LengthPercentage(lp) => {
+                    let resolved = lp.0.resolve(Length::new(viewport.max(0.0))).px();
+                    resolved.is_finite().then_some(resolved.max(0.0))
+                }
+                _ => None,
+            }
+        })
+        .flatten();
+    styled.unwrap_or(layout)
 }
 
 fn canvas_layers_for(
@@ -846,6 +938,7 @@ fn paint_fragment_entry<S: PaintSink>(
     resources: Option<&dyn PaintResourceProvider>,
     layer_budget: &mut usize,
     glyph_scratch: &mut Vec<PaintGlyph>,
+    work_budget: &mut Option<u64>,
 ) {
     let hidden = frag.visibility_hidden()
         || style.is_some_and(|cv| {
@@ -976,13 +1069,14 @@ fn paint_fragment_entry<S: PaintSink>(
                 Some(viewport_clip),
             );
             if !layers.is_empty() {
-                backgrounds_text::paint_backgrounds(
+                backgrounds_text::paint_backgrounds_bounded(
                     sink,
                     frag.node_id,
                     bounds,
                     radii,
                     viewport_clip,
                     &layers,
+                    work_budget,
                 );
             }
         }

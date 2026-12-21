@@ -28,6 +28,9 @@ pub const MAX_TOTAL_TILES: usize = 4096;
 /// Hard cap on `tiles * stops` emitted for one tiled gradient layer.
 pub const MAX_GRADIENT_TILE_STOPS: usize = 65_536;
 
+/// Paint-work units one metered scene may spend on repeated SVG background tiles.
+pub const PAINT_WORK_BUDGET: u64 = 4096 * 128;
+
 const BORDER_WIDTH: f32 = 1.0;
 const CONTROL_INSET: f32 = 0.25;
 const DEFAULT_THICKNESS: f32 = 1.0;
@@ -48,6 +51,8 @@ pub enum BackgroundLayer {
         repeat_x: bool,
         repeat_y: bool,
         clip: Option<ClipShape>,
+        /// Node-visit cost of one SVG tile, or `None` for raster and unmetered layers.
+        work: Option<u64>,
     },
 }
 
@@ -212,7 +217,7 @@ fn fill_rounded_shape<S: PaintSink>(
     sink.fill_path(&path, color);
 }
 
-/// Paint clipped background layers for `node`.
+/// Paint clipped background layers for `node` without a work meter.
 pub fn paint_backgrounds<S: PaintSink>(
     sink: &mut S,
     node: Option<NodeId>,
@@ -220,6 +225,29 @@ pub fn paint_backgrounds<S: PaintSink>(
     radii: [CornerRadius; 4],
     viewport_clip: PhysicalRect,
     layers: &[BackgroundLayer],
+) {
+    let mut work_budget = None;
+    paint_backgrounds_bounded(
+        sink,
+        node,
+        border_rect,
+        radii,
+        viewport_clip,
+        layers,
+        &mut work_budget,
+    );
+}
+
+/// Paint clipped background layers, charging repeated SVG tiles against `work_budget`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_backgrounds_bounded<S: PaintSink>(
+    sink: &mut S,
+    node: Option<NodeId>,
+    border_rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+    viewport_clip: PhysicalRect,
+    layers: &[BackgroundLayer],
+    work_budget: &mut Option<u64>,
 ) {
     if let Some(node) = node {
         sink.begin_part(node, PaintPartKind::Background);
@@ -335,6 +363,7 @@ pub fn paint_backgrounds<S: PaintSink>(
                     repeat_x,
                     repeat_y,
                     clip,
+                    work,
                 } => {
                     let clip_rect = clip.as_ref().map_or(border_rect, clip_bounds);
                     let visible_clip = intersect_rects(clip_rect, viewport_clip);
@@ -358,6 +387,8 @@ pub fn paint_backgrounds<S: PaintSink>(
                         *image_hash,
                         *tile_size,
                         [*repeat_x, *repeat_y],
+                        *work,
+                        work_budget,
                     );
                     if pushed {
                         sink.pop_clip();
@@ -480,10 +511,32 @@ fn paint_tiled_image<S: PaintSink>(
     image_hash: u64,
     tile: PhysicalSize,
     repeat: [bool; 2],
+    work: Option<u64>,
+    work_budget: &mut Option<u64>,
 ) {
     let Some(grid) = tile_grid(tile_position, tile, visible, repeat, MAX_TOTAL_TILES) else {
         return;
     };
+    if let Some(work) = work {
+        let tiles = u64::from(grid.col_count).saturating_mul(u64::from(grid.row_count));
+        if tiles == 0 {
+            return;
+        }
+        let affordable = work_budget.map_or(u64::MAX, |left| left / tiles);
+        if work > affordable {
+            if let Some(left) = work_budget.as_mut() {
+                *left = left.saturating_sub(work);
+            }
+            return;
+        }
+        let cost = tiles.saturating_mul(work);
+        if let Some(left) = work_budget.as_mut() {
+            if cost > *left {
+                return;
+            }
+            *left -= cost;
+        }
+    }
     for_each_tile(grid, tile_position, tile, |tile_rect, _, _| {
         sink.draw_image_ref(tile_rect, image_hash);
     });
@@ -1576,7 +1629,7 @@ mod tests {
         let tiled = |image_hash, size| BackgroundLayer::TiledImage {
             image_hash, tile_size: PhysicalSize { width: size, height: size },
             tile_position: PhysicalPoint { x: 0.0, y: 0.0 },
-            repeat_x: true, repeat_y: true, clip: None,
+            repeat_x: true, repeat_y: true, clip: None, work: None,
         };
         let mut sink = RecordingSink::default();
         let border = rect(0.0, 0.0, 1000.0, 1000.0);
