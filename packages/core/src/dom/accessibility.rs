@@ -534,11 +534,13 @@ fn attr<'a>(doc: &'a Document, id: NodeId, wanted: &str) -> Option<&'a str> {
     let data = doc.element(id)?;
     let attrs = data.attrs(doc.attr_pool());
     for (index, attribute) in attrs.iter().enumerate().rev() {
-        let name = match doc.attr_prefix(id, index) {
-            Some(prefix) => format!("{}:{}", prefix, attribute.local),
-            None => attribute.local.to_string(),
+        let local = &*attribute.local;
+        let matches = match doc.attr_prefix(id, index) {
+            Some(prefix) => format!("{prefix}:{local}").to_lowercase() == wanted,
+            None if local.is_ascii() => local.eq_ignore_ascii_case(wanted),
+            None => local.to_lowercase() == wanted,
         };
-        if name.to_lowercase() == wanted {
+        if matches {
             return Some(doc.strings().get(attribute.value));
         }
     }
