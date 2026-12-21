@@ -990,6 +990,20 @@ mod tests {
     }
 
     #[test]
+    fn a_final_forced_break_finishes_a_line_without_starting_another() {
+        for content in ["x<br>", "<br>", "x\n", "x<br><br>", "x\n\n", "x<br>y"] {
+            let html = format!(
+                r#"<!doctype html><div id="inner"
+                style="display:inline-block;white-space:pre;line-height:24px">{content}</div>"#
+            );
+            let (doc, engine) = layout_html(&html);
+            let height = rect_of(&doc, &engine, "inner").height;
+            let two_lines = matches!(content, "x<br><br>" | "x\n\n" | "x<br>y");
+            assert_eq!(height, if two_lines { 48.0 } else { 24.0 }, "{content:?}");
+        }
+    }
+
+    #[test]
     fn block_level_image_auto_margins_center() {
         let (doc, engine) = layout_html(
             "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
