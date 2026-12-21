@@ -370,34 +370,28 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let node = self.arena.pat(pat);
         if let PatKind::Ident(atom) = node.kind {
-            match self.resolve_name(atom)? {
-                Resolved::Local { reg, .. } => {
-                    let at = span.start;
-                    if matches!(kind, VarKind::Let | VarKind::Const) && at < node.span.end {
-                        // Direct destination advance preserves zero-Mov initializers.
-                    }
-                    return self.compile_expr_to(init, reg);
+            let name = self.is_anonymous_function_definition(init).then_some(atom);
+            if let Resolved::Local { reg, needs_tdz, .. } = self.resolve_name(atom)? {
+                // Code that runs before the initializer ends can read a `var`, or a `let` that
+                // is named earlier, so those keep their old value until it does.
+                if kind == VarKind::Var || needs_tdz {
+                    return self.compile_local_store(init, reg, name, span);
                 }
-                Resolved::WideLocal { slot, .. } => {
-                    let mark = self.temp_mark();
-                    let tmp = self.alloc_temp(span)?;
-                    let result = self.compile_expr_to(init, tmp);
-                    if result.is_ok() {
-                        self.emit_set_wide_local(tmp, slot, span);
-                    }
-                    self.free_temps(mark);
-                    return result;
-                }
-                _ => {}
+                self.compile_expr_to(init, reg)?;
+                return match name {
+                    Some(name) => self.emit_define_function_name(reg, name, span),
+                    None => Ok(()),
+                };
             }
             let mark = self.temp_mark();
             let tmp = self.alloc_temp(span)?;
-            let result = self.compile_expr_to(init, tmp);
-            if result.is_ok() {
-                self.store_ident_or_binding(atom, tmp, span)?;
+            self.compile_expr_to(init, tmp)?;
+            if let Some(name) = name {
+                self.emit_define_function_name(tmp, name, span)?;
             }
+            self.store_ident_or_binding(atom, tmp, span)?;
             self.free_temps(mark);
-            return result;
+            return Ok(());
         }
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;

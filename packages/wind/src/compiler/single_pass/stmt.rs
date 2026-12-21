@@ -106,7 +106,7 @@ impl<'a> SinglePass<'a> {
                 self.free_temps(mark);
                 continue;
             }
-            let (_terminated, is_decl) = self.parse_statement()?;
+            let (_terminated, is_decl) = self.parse_list_statement()?;
             if saw_code && is_decl {
                 return Err(());
             }
@@ -123,7 +123,16 @@ impl<'a> SinglePass<'a> {
     }
 
     /// Parses one statement, returning `(terminates, is_declaration)`.
-    pub(super) fn parse_statement(&mut self) -> R<(bool, bool)> {
+    fn parse_statement(&mut self) -> R<(bool, bool)> {
+        self.parse_statement_in(false)
+    }
+
+    /// Parses one statement of a statement list.
+    pub(super) fn parse_list_statement(&mut self) -> R<(bool, bool)> {
+        self.parse_statement_in(true)
+    }
+
+    fn parse_statement_in(&mut self, in_list: bool) -> R<(bool, bool)> {
         match self.cur.kind {
             Tk::Punct(P::LBrace) => {
                 let terminated = self.parse_block()?;
@@ -134,7 +143,7 @@ impl<'a> SinglePass<'a> {
                 Ok((false, false))
             }
             Tk::Keyword(Kw::Var | Kw::Let | Kw::Const) => {
-                self.parse_var_decl_no_semi()?;
+                self.parse_var_decl_no_semi(in_list)?;
                 self.expect_semicolon()?;
                 Ok((false, true))
             }
@@ -150,7 +159,7 @@ impl<'a> SinglePass<'a> {
             Tk::Keyword(Kw::If) => self.parse_if(),
             Tk::Keyword(Kw::While) => self.parse_while(),
             Tk::Keyword(Kw::Do) => self.parse_do_while(),
-            Tk::Keyword(Kw::For) => self.parse_for(),
+            Tk::Keyword(Kw::For) => self.parse_for(in_list),
             Tk::Keyword(Kw::Return) => self.parse_return(),
             Tk::Keyword(Kw::Throw) => self.parse_throw(),
             Tk::Keyword(Kw::Break | Kw::Continue) => {
@@ -181,7 +190,7 @@ impl<'a> SinglePass<'a> {
             if self.at_eof() {
                 return Err(());
             }
-            terminated = self.parse_statement()?.0;
+            terminated = self.parse_list_statement()?.0;
             any = true;
         }
         let close = self.expect_p(P::RBrace)?;
@@ -197,7 +206,7 @@ impl<'a> SinglePass<'a> {
         Ok(any && terminated)
     }
 
-    pub(super) fn parse_var_decl_no_semi(&mut self) -> R<()> {
+    fn parse_var_decl_no_semi(&mut self, in_list: bool) -> R<()> {
         let kind = match self.cur.kind {
             Tk::Keyword(Kw::Var) => 0,
             Tk::Keyword(Kw::Let) => 1,
@@ -210,117 +219,62 @@ impl<'a> SinglePass<'a> {
             if atom == self.atom_this || atom == self.atom_arguments {
                 return Err(());
             }
-            let mut local_reg: Option<u8> = None;
-            let mut fresh_local = false;
-            let mut pending_init: Option<Atom> = None;
-            let mut const_id = 0u32;
             if kind == 0 {
-                (local_reg, fresh_local) = self.resolve_var_decl(atom, span)?;
+                self.parse_var_binding(atom, span, in_list)?;
             } else {
-                let func_idx = self.cur_func;
-                let scope_idx = self.funcs[func_idx].scopes.len() - 1;
-                if self.funcs[func_idx].scopes[scope_idx].find(atom).is_some() {
-                    return Err(());
-                }
-                let binding_kind = if kind == 2 {
-                    BindingKind::Const
-                } else {
-                    BindingKind::Let
-                };
-                let global = self.is_script_top();
-                let reg = if global {
-                    0
-                } else {
-                    self.alloc_hidden_local()?
-                };
-                const_id = self.bind_new_binding(
-                    func_idx,
-                    scope_idx,
-                    atom,
-                    binding_kind,
-                    reg,
-                    u32::MAX,
-                    false,
-                    global,
-                )?;
-                if global {
-                    let idx = self.chunk_atom_idx(atom)?;
-                    self.emit_ext(ExtOp::DeclareGlobalLex, 0, u32::from(idx), span);
-                } else {
-                    local_reg = Some(reg);
-                    fresh_local = true;
-                }
-                pending_init = Some(atom);
+                self.parse_lexical_binding(kind, atom, span)?;
             }
-            if self.at_p(P::Assign) {
-                self.bump()?;
-                self.parse_decl_init(kind, local_reg, fresh_local, const_id, atom, span)?;
-            } else if kind == 2 {
-                return Err(());
+            if !self.eat_p(P::Comma)? {
+                return Ok(());
             }
-            if let Some(atom) = pending_init {
-                self.set_binding_init_pos(atom, self.cur.start);
-            }
-            if self.eat_p(P::Comma)? {
-                continue;
-            }
-            break;
         }
+    }
+
+    fn parse_lexical_binding(&mut self, kind: u8, atom: Atom, span: Span) -> R<()> {
+        let func_idx = self.cur_func;
+        let scope_idx = self.funcs[func_idx].scopes.len() - 1;
+        if self.funcs[func_idx].scopes[scope_idx].find(atom).is_some() {
+            return Err(());
+        }
+        let binding_kind = if kind == 2 {
+            BindingKind::Const
+        } else {
+            BindingKind::Let
+        };
+        let global = self.is_script_top();
+        let reg = if global {
+            0
+        } else {
+            self.alloc_hidden_local()?
+        };
+        let const_id = self.bind_new_binding(
+            func_idx,
+            scope_idx,
+            atom,
+            binding_kind,
+            reg,
+            u32::MAX,
+            false,
+            global,
+        )?;
+        if global {
+            let idx = self.chunk_atom_idx(atom)?;
+            self.emit_ext(ExtOp::DeclareGlobalLex, 0, u32::from(idx), span);
+        }
+        let local_reg = (!global).then_some(reg);
+        if self.at_p(P::Assign) {
+            self.bump()?;
+            self.parse_decl_init(kind, local_reg, !global, const_id, atom, span)?;
+        } else if kind == 2 {
+            return Err(());
+        } else if let Some(reg) = local_reg {
+            self.emit_undefined(reg, span);
+        }
+        self.set_binding_init_pos(atom, self.cur.start);
         Ok(())
     }
 
-    fn resolve_var_decl(&mut self, atom: Atom, span: Span) -> R<(Option<u8>, bool)> {
-        let func_idx = self.cur_func;
-        let func_scope = self.funcs[func_idx].func_scope;
-        let Some(found) = self.local_binding(atom) else {
-            if self.is_root_frame() {
-                self.bind_new_binding(
-                    func_idx,
-                    func_scope,
-                    atom,
-                    BindingKind::Var,
-                    0,
-                    0,
-                    false,
-                    true,
-                )?;
-                let idx = self.chunk_atom_idx(atom)?;
-                self.emit_ext(ExtOp::DeclareGlobalVar, 0, u32::from(idx), span);
-                return Ok((None, false));
-            }
-            let reg = self.alloc_hidden_local()?;
-            self.bind_new_binding(
-                func_idx,
-                func_scope,
-                atom,
-                BindingKind::Var,
-                reg,
-                0,
-                false,
-                false,
-            )?;
-            return Ok((Some(reg), true));
-        };
-        let f = &self.funcs[func_idx];
-        let scope_idx = f
-            .scopes
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, frame)| frame.bindings.iter().any(|b| b.atom == atom))
-            .map_or(func_scope, |(i, _)| i);
-        if scope_idx != func_scope
-            || !matches!(
-                found.kind,
-                BindingKind::Var | BindingKind::Param | BindingKind::Function
-            )
-        {
-            return Err(());
-        }
-        Ok(((!found.global).then_some(found.reg), false))
-    }
-
-    fn parse_decl_init(
+    pub(super) fn parse_decl_init(
         &mut self,
         kind: u8,
         local_reg: Option<u8>,
@@ -502,7 +456,7 @@ impl<'a> SinglePass<'a> {
         }
     }
 
-    fn parse_for(&mut self) -> R<(bool, bool)> {
+    fn parse_for(&mut self, in_list: bool) -> R<(bool, bool)> {
         let span = self.cur_span();
         self.expect_kw(Kw::For)?;
         if self.at_kw(Kw::Await) {
@@ -515,7 +469,7 @@ impl<'a> SinglePass<'a> {
                 self.bump()?;
             }
             Tk::Keyword(Kw::Var) => {
-                self.parse_var_decl_no_semi()?;
+                self.parse_var_decl_no_semi(in_list)?;
                 self.expect_p(P::Semicolon)?;
             }
             Tk::Keyword(Kw::Let | Kw::Const) => {
@@ -523,7 +477,7 @@ impl<'a> SinglePass<'a> {
                 let scope_idx = self.enter_scope(start_reg);
                 lexical_scope = Some((scope_idx, start_reg));
                 let _ = scope_idx;
-                self.parse_var_decl_no_semi()?;
+                self.parse_var_decl_no_semi(in_list)?;
                 self.expect_p(P::Semicolon)?;
             }
             _ => {

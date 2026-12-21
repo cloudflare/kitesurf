@@ -335,3 +335,82 @@ fn changing_another_local_adds_no_copy() {
         assert_eq!(movs("g"), movs("h"), "{prefix:?}");
     }
 }
+
+#[test]
+fn declarations_keep_the_old_value_until_initialized() {
+    let cases = [
+        ("var x=1; var x=(0||null)||x; return x", "1"),
+        ("var x={n:1}; var x={p:x}; return x.p.n", "1"),
+        (
+            "let r=[]; for(let i=0;i<3;i++){ var w=(i==1?5:0)||w; r.push(w) } return r.join()",
+            ",5,5",
+        ),
+        (
+            "let r=[]; for(let i=0;i<2;i++){ let x; r.push(x); x=i } return r.join()",
+            ",",
+        ),
+        (
+            "try{ var o={a:1,b:(()=>{throw 1})()} }catch{} return typeof o",
+            "undefined",
+        ),
+        (
+            "try{ const x=(()=>x)(); return 'no' }catch(e){ return e.name }",
+            "ReferenceError",
+        ),
+        (
+            "try{ let x={g:(()=>typeof x)()}; return 'no' }catch(e){ return e.name }",
+            "ReferenceError",
+        ),
+    ];
+    check_both_compilers(&cases);
+}
+
+#[test]
+fn var_is_undefined_until_assigned_and_outlives_its_block() {
+    let cases = [
+        (
+            "let q=[1,2].map(x=>x+1); var b; return typeof b",
+            "undefined",
+        ),
+        ("{ let a=1 } if(0){ var o=1 } return typeof o", "undefined"),
+        ("{ let a=1 } if(0) var o=1; return typeof o", "undefined"),
+        ("if(1){ var v=4 } var v; return v", "4"),
+        ("if(1){ var v=4 } else { var v=5 } return v", "4"),
+        ("if(1){ var v=4; v++; } if(0){ var v=6 } return v", "5"),
+        ("{ let q=9 } var f=(()=>typeof f)(); return f", "undefined"),
+        (
+            "var f=function(n){ return n?n*f(n-1):1 }; return f(5)",
+            "120",
+        ),
+        (
+            "let r=[]; for(let i=0;i<3;i++){ { let a=i+10 } var b; r.push(b); b=i } return r.join()",
+            ",0,1",
+        ),
+        (
+            "let r=[]; for(let i=0;i<3;i++){ let y=i; var x=i; r.push(()=>x+y) } return r.map(f=>f()).join()",
+            "2,3,4",
+        ),
+    ];
+    check_both_compilers(&cases);
+}
+
+#[test]
+fn declared_functions_take_the_variable_name() {
+    let cases = [
+        ("var f=(a,b=1)=>a; return f.name", "f"),
+        (
+            "const C=class{}; let g=function(){}; return C.name+g.name",
+            "Cg",
+        ),
+        ("const C=class{ static name='z' }; return C.name", "z"),
+        ("let g=(0,()=>1); return g.name", ""),
+    ];
+    for (body, expected) in cases {
+        let source = format!("[...[]]; (() => {{ {body} }})()");
+        assert_eq!(
+            crate::eval_fresh(&source).expect("eval"),
+            expected,
+            "{body}"
+        );
+    }
+}

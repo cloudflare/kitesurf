@@ -17,6 +17,7 @@ pub(super) mod ops;
 pub(super) mod primary;
 mod reject;
 pub(super) mod stmt;
+mod var_scope;
 #[cfg(test)]
 mod tests;
 
@@ -88,6 +89,7 @@ pub(super) struct SinglePass<'a> {
     dst_stack: Vec<Option<u8>>,
     fresh_stack: Vec<Option<u8>>,
     const_values: FxHashMap<u32, ops::CV>,
+    block_vars: Vec<var_scope::BlockVar>,
     depth: u16,
 }
 
@@ -137,6 +139,7 @@ impl<'a> SinglePass<'a> {
             dst_stack: Vec::new(),
             fresh_stack: Vec::new(),
             const_values: FxHashMap::default(),
+            block_vars: Vec::new(),
             depth: 0,
         })
     }
@@ -330,6 +333,7 @@ impl<'a> SinglePass<'a> {
     }
 
     pub(super) fn exit_scope(&mut self) {
+        self.close_block_vars();
         self.funcs[self.cur_func].scopes.pop();
         if let Some(list) = self.unresolved.last_mut() {
             list.pop();
@@ -497,7 +501,7 @@ impl<'a> SinglePass<'a> {
             if binding.global {
                 return Ok((Resolved::Global, false, 0));
             }
-            if binding.kind.is_lexical() && binding.init_pos != 0 && at < binding.init_pos {
+            if at < binding.init_pos {
                 return Err(());
             }
             return Ok((
@@ -517,7 +521,7 @@ impl<'a> SinglePass<'a> {
                 if binding.global {
                     return Ok((Resolved::Global, false, 0));
                 }
-                if binding.kind.is_lexical() && binding.init_pos != 0 && at < binding.init_pos {
+                if at < binding.init_pos || self.is_block_var(owner, atom) {
                     return Err(());
                 }
                 let index =

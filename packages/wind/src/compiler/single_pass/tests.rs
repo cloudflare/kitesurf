@@ -409,3 +409,21 @@ fn single_pass_bailout_falls_back_to_ast_cleanly() {
     assert!(run_single(source).is_none());
     assert!(run_ast(source).is_ok());
 }
+
+#[test]
+fn block_vars_stay_in_single_pass_until_read_outside_the_block() {
+    assert_parity(
+        "(() => { var s = 0; for (var i = 0; i < 3; i++) { var t = i * 2; s += t; } return s + i; })()",
+    );
+    assert_parity(
+        "(() => { var s = 0; if (s == 0) { var a = 1; s += a; } else { var a = 2; s += a; } return s; })()",
+    );
+    for source in [
+        "(() => { if (0) { var a = 1; } return a; })()",
+        "(() => { if (0) var a = 1; return 1; })()",
+        "(() => { if (1) { var a = 1; } var a; return a; })()",
+        "(() => { if (1) { var a = 1; let f = () => a; } return 1; })()",
+    ] {
+        assert!(run_single(source).is_none(), "{source}");
+    }
+}
