@@ -19,6 +19,7 @@ const ERR_NOT_FUNCTION: &str = "value is not a function";
 const ERR_NOT_CONSTRUCTOR: &str = "value is not a constructor";
 const ERR_NATIVE_MISSING: &str = "native function is missing";
 const ERR_MAX_STACK: &str = "Maximum call stack size exceeded";
+const ERR_NO_CHUNK: &str = "closure has no chunk";
 pub(super) fn body_of(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
     vm.chunks
         .get(chunk)
@@ -755,10 +756,7 @@ pub(super) fn push_invoke_frame(
     args: &[Value],
 ) -> Result<(), JsError> {
     if vm.frames.len() >= MAX_CALL_DEPTH {
-        return Err(JsError::new(
-            ErrorKind::RangeError,
-            "Maximum call stack size exceeded",
-        ));
+        return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
     }
     let base = vm.regs.len();
     vm.regs
@@ -794,10 +792,7 @@ fn invoke_closure_frame(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let Some(chunk) = closure_chunk(vm, callee) else {
-        return Err(JsError::new(
-            ErrorKind::InternalError,
-            "closure has no chunk",
-        ));
+        return Err(JsError::new(ErrorKind::InternalError, ERR_NO_CHUNK));
     };
     if vm.heap.header(callee).flags & FLAG_CTOR != 0 {
         return Err(JsError::new(
@@ -829,6 +824,10 @@ pub(crate) fn call_value_inner(
     let Some(id) = callee.as_object() else {
         return Err(JsError::new(ErrorKind::TypeError, ERR_NOT_FUNCTION));
     };
+    let Some(guard) = super::NativeCallGuard::enter(vm) else {
+        return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+    };
+    let vm = &mut *guard.vm;
     let header = vm.heap.header(id);
     match header.kind {
         ObjectKind::Closure => invoke_closure_frame(vm, host, id, this, args),

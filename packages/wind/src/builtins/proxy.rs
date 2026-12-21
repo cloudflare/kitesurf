@@ -10,7 +10,7 @@ use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, ProxyData, Sl
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{Vm, ops};
+use crate::vm::{Vm, ops, unwrap_proxy};
 use super::reflect::{
     atom_key, bool_value, complete_descriptor, desc_is_accessor, desc_is_data, desc_is_generic,
     ensure_dict, object_define_own, object_delete, object_get, object_get_own_descriptor,
@@ -58,10 +58,9 @@ fn closure_constructible(vm: &Vm, header: ObjHeader) -> bool {
     header.flags & FLAG_NON_CONSTRUCTIBLE == 0 && body.is_some_and(|b| b.flags.0 & non_ctor == 0)
 }
 fn callable_target(vm: &Vm, value: Value, construct: bool) -> bool {
-    let Some(id) = value.as_object() else {
+    let Some(header) = unwrap_proxy(vm, value) else {
         return false;
     };
-    let header = vm.heap.header(id);
     match header.kind {
         ObjectKind::Closure => !construct || closure_constructible(vm, header),
         ObjectKind::NativeFn => !construct || header.flags & CTOR_FLAGS == FLAG_CTOR,
@@ -69,11 +68,6 @@ fn callable_target(vm: &Vm, value: Value, construct: bool) -> bool {
             let callable = header.flags & FLAG_CALLABLE != 0;
             callable && (!construct || header.flags & FLAG_CTOR != 0)
         }
-        ObjectKind::Proxy => vm
-            .heap
-            .proxies
-            .get_raw(header.payload as u32)
-            .is_some_and(|data| callable_target(vm, data.target, construct)),
         _ => !construct && header.flags & FLAG_CALLABLE != 0,
     }
 }

@@ -4,9 +4,12 @@
 
 //! JavaScript strings: static ASCII, Latin-1, UTF-16, slices, ropes, and cached hashes.
 
+use crate::error::{ErrorKind, JsError};
 use crate::heap::Arena;
 use crate::value::StringId;
 
+/// Maximum combined UTF-16 length of one rope allocation.
+pub(crate) const MAX_STRING_UNITS: u32 = 1 << 28;
 /// Total pre-allocated static string ids (`0` is empty, `1..=128` are ASCII bytes).
 pub const STATIC_STRING_COUNT: u32 = 129;
 const STATIC_LAST_ID: u32 = 128;
@@ -223,6 +226,16 @@ impl StringArena {
         })
     }
 
+    fn alloc_rope(&mut self, left: StringId, right: StringId, len: u32) -> StringId {
+        let is_utf16 = self.is_utf16(left) || self.is_utf16(right);
+        self.alloc(StringKind::Rope {
+            left,
+            right,
+            len,
+            is_utf16,
+        })
+    }
+
     /// Creates a rope concatenating `left` and `right`.
     pub fn rope(&mut self, left: StringId, right: StringId) -> StringId {
         let left_len = self.len(left);
@@ -233,13 +246,26 @@ impl StringArena {
         if right_len == 0 {
             return left;
         }
-        let is_utf16 = self.is_utf16(left) || self.is_utf16(right);
-        self.alloc(StringKind::Rope {
-            left,
-            right,
-            len: left_len + right_len,
-            is_utf16,
-        })
+        self.alloc_rope(left, right, left_len.saturating_add(right_len))
+    }
+
+    /// Creates a rope, rejecting lengths past `MAX_STRING_UNITS`.
+    pub fn try_rope(&mut self, left: StringId, right: StringId) -> Result<StringId, JsError> {
+        let left_len = self.len(left);
+        let right_len = self.len(right);
+        if left_len == 0 {
+            return Ok(right);
+        }
+        if right_len == 0 {
+            return Ok(left);
+        }
+        let Some(len) = left_len
+            .checked_add(right_len)
+            .filter(|&len| len <= MAX_STRING_UNITS)
+        else {
+            return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
+        };
+        Ok(self.alloc_rope(left, right, len))
     }
 
     fn pending_of(&self, id: StringId) -> Pending {
@@ -470,6 +496,7 @@ fn hash_units(units: &[u16]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorKind;
 
     #[test]
     fn static_strings_cover_empty_and_single_ascii_bytes() {
@@ -597,6 +624,18 @@ mod tests {
         arena.flatten(rope);
         assert_eq!(arena.hash_of(rope), rope_hash);
         assert_ne!(arena.hash_of(StringId::EMPTY), 0);
+    }
+
+    #[test]
+    fn try_rope_rejects_lengths_past_the_cap() {
+        let mut arena = StringArena::new();
+        let mut id = arena.intern_latin1(b"aa");
+        for _ in 0..27 {
+            id = arena.try_rope(id, id).expect("rope grows");
+        }
+        assert_eq!(arena.len(id), MAX_STRING_UNITS);
+        let error = arena.try_rope(id, id).expect_err("overflow");
+        assert_eq!(error.kind, ErrorKind::RangeError);
     }
 
     #[test]

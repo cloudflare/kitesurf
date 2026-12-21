@@ -34,7 +34,33 @@ pub use upvalue::OpenUpvalue;
 
 /// Returns whether `value` is callable through the canonical property helper.
 pub fn is_callable(vm: &Vm, value: Value) -> bool {
-    property::is_callable(vm, value)
+    is_callable_inner(vm, value)
+}
+
+/// Follows a Proxy chain iteratively up to `MAX_PROXY_HOPS`.
+pub(crate) fn unwrap_proxy(vm: &Vm, value: Value) -> Option<ObjHeader> {
+    let mut current = value;
+    for _ in 0..MAX_PROXY_HOPS {
+        let id = current.as_object()?;
+        let header = vm.heap.header(id);
+        if header.kind != ObjectKind::Proxy {
+            return Some(header);
+        }
+        let data = vm.heap.proxies.get_raw(header.payload as u32)?;
+        if data.revoked {
+            return None;
+        }
+        current = data.target;
+    }
+    None
+}
+
+pub(crate) fn is_callable_inner(vm: &Vm, value: Value) -> bool {
+    let Some(header) = unwrap_proxy(vm, value) else {
+        return false;
+    };
+    matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn)
+        || (header.kind == ObjectKind::Host && header.flags & crate::heap::FLAG_CALLABLE != 0)
 }
 
 use core::panic::AssertUnwindSafe;
@@ -53,6 +79,12 @@ use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 pub const TIER_UP_BACK_EDGES: u32 = 4096;
 /// Maximum Liftoff to TurboFan re-entry yields per VM.
 pub const MAX_TIER_UP_REENTRIES: u32 = 4;
+/// Maximum Proxy hops followed by one iterative property or callability walk.
+pub(crate) const MAX_PROXY_HOPS: usize = 1024;
+/// Maximum dense element slots materialized by array length growth.
+pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = 65_536;
+/// Maximum nested native or Rust-entry calls before `RangeError`.
+pub(crate) const MAX_NATIVE_DEPTH: u32 = 256;
 
 /// Encodes a two-word `Opcode::Ext` instruction matching the compiler emitter.
 pub fn encode_ext(op: ExtOp, arg0: u16, payload: u32) -> [u32; 2] {
@@ -264,6 +296,7 @@ pub struct Vm {
     pub fuel: u64,
     pub tier_up: TierUpState,
     pub active_frames: u32,
+    pub(crate) native_depth: u32,
     pub tier_up_yields: u32,
     pub(crate) iterators: Vec<Option<iter::IteratorState>>,
     pub(crate) proto_cache: [ic::ProtoCacheEntry; ic::PROTO_CACHE_LEN],
@@ -305,6 +338,7 @@ impl Vm {
             fuel: u64::MAX,
             tier_up: TierUpState::default(),
             active_frames: 0,
+            native_depth: 0,
             tier_up_yields: 0,
             iterators: Vec::new(),
             proto_cache: [ic::ProtoCacheEntry::EMPTY; ic::PROTO_CACHE_LEN],
@@ -390,54 +424,21 @@ impl Vm {
         self.heap.roots.push(value);
     }
 
+    /// Runs `f` with `value` rooted in its own heap root frame.
+    pub(crate) fn with_root<T>(&mut self, value: Value, f: impl FnOnce(&mut Vm) -> T) -> T {
+        let base = self.enter_roots();
+        self.root_temp(value);
+        let result = f(self);
+        self.exit_roots(base);
+        result
+    }
+
     fn push_vm_roots(&mut self) {
         #[cfg(feature = "gc_zeal")]
         {
-            for index in 0..self.regs.len() {
-                let value = self.regs[index];
+            let roots = self.collect_roots();
+            for value in roots {
                 self.heap.roots.push(value);
-            }
-            for index in 0..self.frames.len() {
-                let closure = self.frames[index].closure;
-                self.heap.roots.push(Value::from_object(closure));
-            }
-            for index in 0..self.handle_stack.len() {
-                let value = self.handle_stack[index];
-                self.heap.roots.push(value);
-            }
-            if let Some(value) = self.pending_thrown_value {
-                self.heap.roots.push(value);
-            }
-            if let Some(global) = self.global_object {
-                self.heap.roots.push(Value::from_object(global));
-            }
-            for index in 0..self.globals.len() {
-                let value = self.globals[index].value;
-                self.heap.roots.push(value);
-            }
-            for index in 0..self.native_objects.len() {
-                let value = self.native_objects[index];
-                self.heap.roots.push(value);
-            }
-            for index in 0..self.open_upvals.len() {
-                let slot = self.open_upvals[index].slot as usize;
-                if let Some(&value) = self.regs.get(slot) {
-                    self.heap.roots.push(value);
-                }
-            }
-            for index in 1..=self.chunks.len() {
-                let Some(nz) = core::num::NonZeroU32::new(index as u32) else {
-                    continue;
-                };
-                let chunk = ChunkId::new(nz);
-                let Some(body) = self.chunks.get(chunk).and_then(|entry| entry.as_resident())
-                else {
-                    continue;
-                };
-                for const_index in 0..body.consts.len() {
-                    let value = body.consts[const_index];
-                    self.heap.roots.push(value);
-                }
             }
         }
         #[cfg(not(feature = "gc_zeal"))]
@@ -446,30 +447,78 @@ impl Vm {
         }
     }
 
-    /// Collects all VM roots for an explicit GC pass.
-    pub fn collect_roots(&self) -> Vec<Value> {
-        let mut roots = Vec::with_capacity(
-            self.regs.len() + self.frames.len() + self.handle_stack.len() + self.globals.len(),
-        );
-        roots.extend_from_slice(&self.regs);
-        roots.extend(
-            self.frames
-                .iter()
-                .map(|frame| Value::from_object(frame.closure)),
-        );
-        roots.extend_from_slice(&self.handle_stack);
+    fn visit_roots(&self, visit: &mut impl FnMut(Value)) {
+        for &value in &self.regs {
+            visit(value);
+        }
+        for frame in &self.frames {
+            visit(Value::from_object(frame.closure));
+        }
+        for &value in &self.handle_stack {
+            visit(value);
+        }
+        for cold in &self.cold_frames {
+            visit(cold.new_target);
+            if let Some(id) = cold.arguments_obj {
+                visit(Value::from_object(id));
+            }
+            if let Some(id) = cold.dynamic_env {
+                visit(Value::from_object(id));
+            }
+            if let Some(PendingCompletion::Throw(value) | PendingCompletion::Return(value)) =
+                &cold.pending_completion
+            {
+                visit(*value);
+            }
+        }
         if let Some(value) = self.pending_thrown_value {
-            roots.push(value);
+            visit(value);
+        }
+        if let Some(value) = self.pending_throw {
+            visit(value);
         }
         if let Some(global) = self.global_object {
-            roots.push(Value::from_object(global));
+            visit(Value::from_object(global));
         }
-        roots.extend(self.globals.iter().map(|binding| binding.value));
-        roots.extend_from_slice(&self.native_objects);
+        for binding in &self.globals {
+            visit(binding.value);
+        }
+        for &value in &self.native_objects {
+            visit(value);
+        }
         for upvalue in &self.open_upvals {
             if let Some(&value) = self.regs.get(upvalue.slot as usize) {
-                roots.push(value);
+                visit(value);
             }
+        }
+        for id in [
+            self.intrinsics.object_proto,
+            self.intrinsics.function_proto,
+            self.intrinsics.array_proto,
+            self.intrinsics.string_proto,
+            self.intrinsics.number_proto,
+            self.intrinsics.boolean_proto,
+            self.intrinsics.error_proto,
+            self.intrinsics.type_error_proto,
+            self.intrinsics.range_error_proto,
+            self.intrinsics.reference_error_proto,
+            self.intrinsics.syntax_error_proto,
+            self.intrinsics.eval_error_proto,
+            self.intrinsics.uri_error_proto,
+            self.intrinsics.regexp_proto,
+            self.intrinsics.bigint_proto,
+            self.intrinsics.array_buffer_proto,
+            self.intrinsics.typed_array_proto,
+            self.intrinsics.uint8_array_proto,
+            self.intrinsics.uint32_array_proto,
+            self.intrinsics.int32_array_proto,
+            self.intrinsics.float64_array_proto,
+            self.intrinsics.data_view_proto,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            visit(Value::from_object(id));
         }
         for index in 1..=self.chunks.len() {
             let Some(nz) = core::num::NonZeroU32::new(index as u32) else {
@@ -477,9 +526,19 @@ impl Vm {
             };
             let chunk = ChunkId::new(nz);
             if let Some(body) = self.chunks.get(chunk).and_then(|entry| entry.as_resident()) {
-                roots.extend_from_slice(&body.consts);
+                for &value in &body.consts {
+                    visit(value);
+                }
             }
         }
+    }
+
+    /// Collects all VM roots for an explicit GC pass.
+    pub fn collect_roots(&self) -> Vec<Value> {
+        let mut roots = Vec::with_capacity(
+            self.regs.len() + self.frames.len() + self.handle_stack.len() + self.globals.len(),
+        );
+        self.visit_roots(&mut |value| roots.push(value));
         roots
     }
 
@@ -753,5 +812,96 @@ impl Vm {
         self.heap.set_header(id, &patched);
         self.exit_roots(base);
         id
+    }
+}
+
+/// RAII guard counting one nested native or Rust-entry call on a VM.
+pub(crate) struct NativeCallGuard<'a> {
+    pub(crate) vm: &'a mut Vm,
+}
+
+impl<'a> NativeCallGuard<'a> {
+    pub(crate) fn enter(vm: &'a mut Vm) -> Option<Self> {
+        if vm.native_depth >= MAX_NATIVE_DEPTH {
+            return None;
+        }
+        vm.native_depth = vm.native_depth.saturating_add(1);
+        Some(Self { vm })
+    }
+}
+
+impl Drop for NativeCallGuard<'_> {
+    fn drop(&mut self) {
+        self.vm.native_depth = self.vm.native_depth.saturating_sub(1);
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use crate::error::ErrorKind;
+
+    #[test]
+    fn fused_compare_reloads_after_value_of_allocates() {
+        let source = r#"
+            var count = 0, o;
+            var x = { valueOf: function () {
+                for (var i = 0; i < 5000; i++) { o = { v: i }; }
+                count++;
+                return 10;
+            } };
+            var loops = 0;
+            while (x < 5) { loops++; }
+            [loops, count, o.v].join();
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("fused compare"),
+            "0,1,4999"
+        );
+    }
+
+    #[test]
+    fn native_call_reentry_hits_the_depth_limit() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let source = r#"
+            var apply = Function.prototype.apply;
+            var list = [apply];
+            list.push(list);
+            apply.apply(apply, list);
+        "#;
+        let error = engine
+            .eval_script(source)
+            .expect_err("unbounded native recursion");
+        assert_eq!(error.kind, ErrorKind::RangeError, "{}", error.message);
+        assert_eq!(error.message, "Maximum call stack size exceeded");
+        assert_eq!(engine.eval_script("1 + 1").expect("recovers"), "2");
+    }
+
+    #[test]
+    fn huge_array_length_does_not_materialize_dense_elements() {
+        let source = r#"
+            var a = [];
+            a.length = 4294967295;
+            [a.length, 0 in a, a[0] === undefined].join();
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("huge array length"),
+            "4294967295,false,true"
+        );
+    }
+
+    #[test]
+    fn sloppy_eval_bindings_survive_collection() {
+        let value = crate::eval_fresh("eval('var x = 77'); x").expect("sloppy eval");
+        assert_eq!(value, "77");
+    }
+
+    #[test]
+    fn string_doubling_rejects_rope_overflow() {
+        let source = r#"
+            var s = "aa";
+            for (let i = 0; i < 32; i++) s = s + s;
+        "#;
+        let error = crate::eval_fresh(source).expect_err("rope overflow");
+        assert_eq!(error.kind, ErrorKind::RangeError);
     }
 }

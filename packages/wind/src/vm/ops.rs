@@ -326,15 +326,17 @@ pub(crate) fn loose_eq(vm: &mut Vm, left: Value, right: Value) -> bool {
     }
     if left.is_object() {
         return match to_primitive(vm, left, PrimitiveHint::Default) {
-            Ok(primitive) => loose_eq(vm, primitive, right),
+            Ok(primitive) => vm.with_root(primitive, |vm| loose_eq(vm, primitive, right)),
             Err(_) => false,
         };
     }
     if right.is_object() {
-        return match to_primitive(vm, right, PrimitiveHint::Default) {
-            Ok(primitive) => loose_eq(vm, left, primitive),
-            Err(_) => false,
-        };
+        return vm.with_root(left, |vm| {
+            match to_primitive(vm, right, PrimitiveHint::Default) {
+                Ok(primitive) => loose_eq(vm, left, primitive),
+                Err(_) => false,
+            }
+        });
     }
     if let Some(flag) = left.as_bool() {
         let number = Value::from_number(if flag { 1.0 } else { 0.0 });
@@ -392,7 +394,7 @@ fn compare_order(
     inclusive: bool,
 ) -> Result<Option<bool>, JsError> {
     let left = to_primitive(vm, left, PrimitiveHint::Number)?;
-    let right = to_primitive(vm, right, PrimitiveHint::Number)?;
+    let right = vm.with_root(left, |vm| to_primitive(vm, right, PrimitiveHint::Number))?;
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         let order = string_compare(vm, a, b);
         return Ok(Some(if inclusive {
@@ -476,7 +478,7 @@ fn primitive_pair(
     instr_pc: u32,
 ) -> Result<(Value, Value), OpResult> {
     let left = primitive_arg(vm, left, hint, instr_pc)?;
-    let right = primitive_arg(vm, right, hint, instr_pc)?;
+    let right = vm.with_root(left, |vm| primitive_arg(vm, right, hint, instr_pc))?;
     Ok((left, right))
 }
 
@@ -529,7 +531,10 @@ pub(crate) fn add_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) ->
             Ok(id) => id,
             Err(result) => return result,
         };
-        let id = vm.heap.strings.rope(a, b);
+        let id = match vm.heap.strings.try_rope(a, b) {
+            Ok(id) => id,
+            Err(error) => return exception::raise_error(vm, instr_pc, error),
+        };
         return OpResult::Value(Value::from_string(id));
     }
     if left.is_bigint() || right.is_bigint() {

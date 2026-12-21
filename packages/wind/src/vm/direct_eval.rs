@@ -587,23 +587,24 @@ fn make_eval_closure(vm: &mut Vm, chunk: ChunkId, frame: CallFrame) -> Result<Va
         .and_then(|entry| entry.as_resident())
         .map(|body| body.upvalues.clone())
         .unwrap_or_default();
-    let mut upvalues = Vec::with_capacity(descriptors.len());
-    for descriptor in descriptors {
-        if !descriptor.is_local {
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "eval upvalue must be local",
-            ));
-        }
-        let slot = frame.reg_base.saturating_add(u32::from(descriptor.index));
-        upvalues.push(upvalue::capture_upvalue(vm, slot));
+    if descriptors.iter().any(|descriptor| !descriptor.is_local) {
+        return Err(JsError::new(
+            ErrorKind::InternalError,
+            "eval upvalue must be local",
+        ));
     }
+    let base = vm.enter_roots();
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
     header.flags |= FLAG_CALLABLE;
-    let object = vm.rooted_alloc_object(SlabClass::Class2, header);
+    let object = vm.heap.alloc_object(SlabClass::Class2, header);
     let value = Value::from_object(object);
-    vm.root_temp(value);
+    vm.heap.roots.push(value);
+    let mut upvalues = Vec::with_capacity(descriptors.len());
+    for descriptor in descriptors {
+        let slot = frame.reg_base.saturating_add(u32::from(descriptor.index));
+        upvalues.push(upvalue::capture_upvalue(vm, slot));
+    }
     let index = vm.heap.alloc_closure(ClosureData {
         chunk: Some(chunk),
         env: None,
@@ -612,6 +613,7 @@ fn make_eval_closure(vm: &mut Vm, chunk: ChunkId, frame: CallFrame) -> Result<Va
     let mut patched = vm.heap.header(object);
     patched.payload = u64::from(index);
     vm.heap.set_header(object, &patched);
+    vm.exit_roots(base);
     Ok(value)
 }
 

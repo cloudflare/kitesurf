@@ -28,6 +28,11 @@ pub(crate) fn collect_window_values(vm: &Vm, base: usize, start: u8, count: u8) 
     values
 }
 
+fn push_rooted(vm: &mut Vm, out: &mut Vec<Value>, value: Value) {
+    vm.root_temp(value);
+    out.push(value);
+}
+
 fn flatten_array(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -43,10 +48,11 @@ fn flatten_array(
             && let Some(element) = vm.heap.elements.get_elem(elements, index)
             && element.is_empty()
         {
-            out.push(Value::UNDEFINED);
+            push_rooted(vm, out, Value::UNDEFINED);
             continue;
         }
-        out.push(property::get_element(vm, host, value, key)?);
+        let item = property::get_element(vm, host, value, key)?;
+        push_rooted(vm, out, item);
     }
     Ok(())
 }
@@ -56,7 +62,7 @@ fn flatten_string(vm: &mut Vm, id: StringId, out: &mut Vec<Value>) {
     let mut cursor = 0;
     while cursor < length {
         let (value, next_cursor) = string_step(vm, id, cursor);
-        out.push(value);
+        push_rooted(vm, out, value);
         cursor = next_cursor;
     }
 }
@@ -73,11 +79,25 @@ fn flatten_iterator(
         if done {
             return Ok(());
         }
-        out.push(item);
+        push_rooted(vm, out, item);
     }
 }
 
 pub(crate) fn flatten_values(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    values: Vec<Value>,
+) -> Result<Vec<Value>, JsError> {
+    let base = vm.enter_roots();
+    for &value in &values {
+        vm.root_temp(value);
+    }
+    let outcome = flatten_values_inner(vm, host, values);
+    vm.exit_roots(base);
+    outcome
+}
+
+fn flatten_values_inner(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     values: Vec<Value>,
@@ -98,7 +118,7 @@ pub(crate) fn flatten_values(
                 continue;
             }
         }
-        out.push(value);
+        push_rooted(vm, &mut out, value);
     }
     Ok(out)
 }
@@ -123,6 +143,9 @@ pub(crate) fn array_from_values(vm: &mut Vm, values: &[Value]) -> Value {
     header.shape = ShapeId::DENSE_ARRAY;
     header.proto = vm.intrinsics.array_proto;
     let base_roots = vm.enter_roots();
+    for &value in values {
+        vm.root_temp(value);
+    }
     let object = vm.heap.alloc_object(SlabClass::Class0, header);
     vm.root_temp(Value::from_object(object));
     let elements = if values.is_empty() {
@@ -140,7 +163,14 @@ pub(crate) fn array_from_values(vm: &mut Vm, values: &[Value]) -> Value {
 pub(crate) fn template_concat_values(vm: &mut Vm, values: Vec<Value>) -> Result<Value, JsError> {
     let mut result: Option<StringId> = None;
     for value in values {
-        let text = ops::to_string_value(vm, value)?;
+        let base = vm.enter_roots();
+        vm.root_temp(value);
+        if let Some(left) = result {
+            vm.root_temp(Value::from_string(left));
+        }
+        let converted = ops::to_string_value(vm, value);
+        vm.exit_roots(base);
+        let text = converted?;
         let Some(id) = text.as_string() else {
             return Err(JsError::new(
                 ErrorKind::TypeError,
@@ -148,7 +178,7 @@ pub(crate) fn template_concat_values(vm: &mut Vm, values: Vec<Value>) -> Result<
             ));
         };
         result = Some(match result {
-            Some(left) => vm.heap.strings.rope(left, id),
+            Some(left) => vm.heap.strings.try_rope(left, id)?,
             None => id,
         });
     }

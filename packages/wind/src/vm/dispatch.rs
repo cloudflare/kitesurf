@@ -200,24 +200,27 @@ macro_rules! fused_cmp_arm {
         let left = $pin.reg($base + usize::from(decode_a($word)));
         let right = $pin.reg($base + usize::from(decode_b($word)));
         match compare_verdict($vm, $cmp, left, right, $instr_pc) {
-            CompareVerdict::Bool(true) => {}
-            CompareVerdict::Bool(false) => {
-                let imm = i32::from(decode_imm8($word));
-                let target = ($pc as i32).wrapping_add(imm) as u32;
-                if imm < 0 {
-                    backward_jump!(
-                        $vm,
-                        $pin,
-                        $instr_pc,
-                        target,
-                        $pc,
-                        $chunk,
-                        $base,
-                        $back_edges,
-                        $threshold
-                    );
-                } else {
-                    $pc = target;
+            CompareVerdict::Bool(result) => {
+                $pin.reload_regs($vm);
+                $pin.reload_cells($vm);
+                if !result {
+                    let imm = i32::from(decode_imm8($word));
+                    let target = ($pc as i32).wrapping_add(imm) as u32;
+                    if imm < 0 {
+                        backward_jump!(
+                            $vm,
+                            $pin,
+                            $instr_pc,
+                            target,
+                            $pc,
+                            $chunk,
+                            $base,
+                            $back_edges,
+                            $threshold
+                        );
+                    } else {
+                        $pc = target;
+                    }
                 }
             }
             CompareVerdict::Caught => reload_top!($vm, $pin, $pc, $chunk, $base),
@@ -237,23 +240,26 @@ macro_rules! imm_cmp_arm {
         let delta = super::sign_extend_24(payload) as i32;
         $pc = $instr_pc + 2;
         match compare_verdict($vm, $cmp, left, Value::from_i32(imm), $instr_pc) {
-            CompareVerdict::Bool(true) => {}
-            CompareVerdict::Bool(false) => {
-                let target = ($pc as i32).wrapping_add(delta) as u32;
-                if delta < 0 {
-                    backward_jump!(
-                        $vm,
-                        $pin,
-                        $instr_pc,
-                        target,
-                        $pc,
-                        $chunk,
-                        $base,
-                        $back_edges,
-                        $threshold
-                    );
-                } else {
-                    $pc = target;
+            CompareVerdict::Bool(result) => {
+                $pin.reload_regs($vm);
+                $pin.reload_cells($vm);
+                if !result {
+                    let target = ($pc as i32).wrapping_add(delta) as u32;
+                    if delta < 0 {
+                        backward_jump!(
+                            $vm,
+                            $pin,
+                            $instr_pc,
+                            target,
+                            $pc,
+                            $chunk,
+                            $base,
+                            $back_edges,
+                            $threshold
+                        );
+                    } else {
+                        $pc = target;
+                    }
                 }
             }
             CompareVerdict::Caught => reload_top!($vm, $pin, $pc, $chunk, $base),
@@ -317,21 +323,13 @@ impl Vm {
                 }
                 Opcode::LoadPrim => {
                     let a = decode_a(word);
-                    let which = decode_bx(word);
-                    let value = if which == 1 {
-                        Value::NULL
-                    } else if which == 5 {
-                        pin.reg(reg_base)
-                    } else if which == 0 {
-                        Value::UNDEFINED
-                    } else if which == 2 {
-                        Value::FALSE
-                    } else if which == 3 {
-                        Value::TRUE
-                    } else if which == 4 {
-                        Value::EMPTY
-                    } else {
-                        Value::UNDEFINED
+                    let value = match decode_bx(word) {
+                        1 => Value::NULL,
+                        5 => pin.reg(reg_base),
+                        2 => Value::FALSE,
+                        3 => Value::TRUE,
+                        4 => Value::EMPTY,
+                        _ => Value::UNDEFINED,
                     };
                     pin.set_reg(reg_base + usize::from(a), value);
                 }

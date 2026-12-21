@@ -110,18 +110,7 @@ pub(crate) fn read_own_slot(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u1
         .and_then(|values| values.get(overflow as usize).copied())
         .unwrap_or(Value::UNDEFINED)
 }
-pub(crate) fn is_callable(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Proxy {
-        let data = vm.heap.proxies.get_raw(header.payload as u32);
-        return data.is_some_and(|d| !d.revoked && is_callable(vm, d.target));
-    }
-    matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn)
-        || (header.kind == ObjectKind::Host && header.flags & crate::heap::FLAG_CALLABLE != 0)
-}
+pub(crate) use super::is_callable_inner as is_callable;
 /// Returns the numeric value when `atom` is a canonical numeric index string.
 pub(crate) fn canonical_numeric_index(vm: &Vm, atom: Atom) -> Option<f64> {
     let text = vm.atoms.resolve(atom)?;
@@ -392,7 +381,7 @@ pub(crate) fn array_length(vm: &Vm, id: ObjectId) -> u32 {
         .unwrap_or(0)
 }
 fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) {
-    if length == 0 {
+    if length == 0 || length > super::MAX_DENSE_ARRAY_LEN {
         return;
     }
     let holes = vm
@@ -413,6 +402,16 @@ fn set_array_length(vm: &mut Vm, id: ObjectId, value: Value) -> Result<bool, JsE
     }
     let length = number as u32;
     let header = vm.heap.header(id);
+    if length > super::MAX_DENSE_ARRAY_LEN || header.shape == ShapeId::DICT {
+        let aux = crate::builtins::reflect::ensure_dict(vm, id)?;
+        let atom = vm.atoms.intern("length");
+        if let Some(dict) = vm.heap.dicts.get_raw_mut(aux) {
+            let flags = dict.get(atom).map_or(PropertyFlags::WRITABLE, |e| e.flags);
+            let value = Value::from_number(f64::from(length));
+            dict.insert(atom, flags, value, Value::UNDEFINED);
+        }
+        bump_proto_if_needed(vm, id);
+    }
     let Some(elements_id) = header.elements else {
         attach_hole_elements(vm, id, length);
         return Ok(true);
@@ -424,7 +423,7 @@ fn set_array_length(vm: &mut Vm, id: ObjectId, value: Value) -> Result<bool, JsE
         crate::heap::ElementsKind::PackedI32(data) => {
             if length as usize <= data.len() {
                 data.truncate(length as usize);
-            } else {
+            } else if length <= super::MAX_DENSE_ARRAY_LEN {
                 kind.promote_to_values();
                 if let crate::heap::ElementsKind::PackedValues(values) = kind {
                     values.resize(length as usize, Value::EMPTY);
@@ -434,17 +433,20 @@ fn set_array_length(vm: &mut Vm, id: ObjectId, value: Value) -> Result<bool, JsE
         crate::heap::ElementsKind::PackedF64(data) => {
             if length as usize <= data.len() {
                 data.truncate(length as usize);
-            } else {
+            } else if length <= super::MAX_DENSE_ARRAY_LEN {
                 kind.promote_to_values();
                 if let crate::heap::ElementsKind::PackedValues(values) = kind {
                     values.resize(length as usize, Value::EMPTY);
                 }
             }
         }
-        crate::heap::ElementsKind::PackedValues(data) => data.resize(length as usize, Value::EMPTY),
+        crate::heap::ElementsKind::PackedValues(data) if length <= super::MAX_DENSE_ARRAY_LEN => {
+            data.resize(length as usize, Value::EMPTY)
+        }
+        crate::heap::ElementsKind::PackedValues(data) => data.truncate(length as usize),
         crate::heap::ElementsKind::Sparse(map) => map.retain(|key, _| *key < length),
         crate::heap::ElementsKind::Empty => {
-            if length > 0 {
+            if length > 0 && length <= super::MAX_DENSE_ARRAY_LEN {
                 *kind =
                     crate::heap::ElementsKind::PackedValues(vec![Value::EMPTY; length as usize]);
             }

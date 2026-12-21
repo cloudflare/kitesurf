@@ -235,11 +235,15 @@ pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHoo
     let mut context = MarkWork::default();
     drain_worklist(heap, &mut marks, &mut work, &mut context);
     process_ephemerons(heap, &mut marks, &mut work, &mut context);
+    prune_weak_collections(heap, &marks);
     clear_weak_refs(heap, &marks);
     expire_finalization_registries(heap, &marks);
     let mut stats = GcStats::default();
     let poison = cfg!(feature = "gc_zeal");
     sweep_objects(heap, &marks, host, &mut stats, poison);
+    if stats.objects_freed > 0 {
+        heap.shapes.bump_all_proto_epochs();
+    }
     stats.strings_freed = sweep_strings(heap, &marks);
     stats.symbols_freed = sweep_arena(&mut heap.symbols, &marks.symbols);
     stats.bigints_freed = sweep_arena(&mut heap.bigints, &marks.bigints);
@@ -424,6 +428,15 @@ fn mark_ephemeron_map(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, raw
         if value.is_gc_managed() {
             work.push(value);
         }
+    }
+}
+
+fn prune_weak_collections(heap: &mut Heap, marks: &Marks) {
+    for (_, data) in heap.weak_maps.iter_live_mut() {
+        data.entries.retain(|&(key, _)| is_marked_value(marks, key));
+    }
+    for (_, data) in heap.weak_sets.iter_live_mut() {
+        data.entries.retain(|&value| is_marked_value(marks, value));
     }
 }
 
@@ -697,3 +710,57 @@ impl GrayBuilder {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod regression_tests {
+    use super::{RootScope, collect};
+    use crate::heap::{Heap, ObjHeader, ObjectKind, SlabClass, WeakMapData};
+    use crate::host::NoopHostHooks;
+    use crate::value::Value;
+
+    #[test]
+    fn weak_map_dead_key_does_not_alias_recycled_object() {
+        let mut heap = Heap::new();
+        let mut hooks = NoopHostHooks;
+        let (map, key) = {
+            let mut scope = RootScope::new(&mut heap);
+            let key = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+            scope.root_obj(key);
+            let value = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+            scope.root_obj(value);
+            let raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
+                entries: vec![(Value::from_object(key), Value::from_object(value))],
+            });
+            let mut header = ObjHeader::new(ObjectKind::WeakMap);
+            header.payload = u64::from(raw);
+            let map = scope.heap_mut().alloc_object(SlabClass::Class0, header);
+            scope.root_obj(map);
+            (map, key)
+        };
+        collect(&mut heap, &[Value::from_object(map)], &mut hooks);
+        let raw = heap.header(map).payload as u32;
+        assert!(!heap.is_live(key));
+        let entries = heap
+            .weak_maps
+            .get_raw(raw)
+            .map_or(0, |data| data.entries.len());
+        assert_eq!(entries, 0);
+        let recycled = {
+            let mut scope = RootScope::new(&mut heap);
+            scope.root_obj(map);
+            scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary))
+        };
+        let aliased = heap.weak_maps.get_raw(raw).is_some_and(|data| {
+            data.entries
+                .iter()
+                .any(|(entry_key, _)| *entry_key == Value::from_object(recycled))
+        });
+        assert!(!aliased);
+    }
+}
