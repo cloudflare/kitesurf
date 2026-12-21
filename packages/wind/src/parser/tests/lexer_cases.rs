@@ -199,6 +199,14 @@ fn identifiers_unicode_and_escapes() {
     parse_ok("obj.if; ({if: 1}); ({default: 2});");
     parse_err("var \\u0030abc = 1;");
     parse_ok("var a\u{0062} = 1;");
+    parse_ok("var ゛ = 1; var ゜ = 2;");
+    parse_ok("var a゛ = 1; var a゜ = 2;");
+    parse_ok(r"var \u309B = 1;");
+    parse_ok(r"var \u037A = 1;");
+    parse_ok(r"var \uFC5E = 1;");
+    parse_err(r"var \u00B7 = 1;");
+    parse_err("var · = 1;");
+    parse_err(r"var a\u200B = 1;");
 }
 
 #[test]

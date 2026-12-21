@@ -16,22 +16,69 @@ pub(super) fn is_ascii_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
 }
 
-/// Returns `true` for a code point allowed in `IdentifierStart`.
+/// Code points in `ID_Start` but not in `XID_Start`.
+#[inline]
+fn is_id_only_start(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{037A}'
+            | '\u{0E33}'
+            | '\u{0EB3}'
+            | '\u{309B}'
+            | '\u{309C}'
+            | '\u{FC5E}'..='\u{FC63}'
+            | '\u{FDFA}'..='\u{FDFB}'
+            | '\u{FE70}'
+            | '\u{FE72}'
+            | '\u{FE74}'
+            | '\u{FE76}'
+            | '\u{FE78}'
+            | '\u{FE7A}'
+            | '\u{FE7C}'
+            | '\u{FE7E}'
+            | '\u{FF9E}'
+            | '\u{FF9F}'
+    )
+}
+
+/// Code points in `ID_Continue` but not in `XID_Continue`.
+#[inline]
+fn is_id_only_continue(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{037A}'
+            | '\u{309B}'
+            | '\u{309C}'
+            | '\u{FC5E}'..='\u{FC63}'
+            | '\u{FDFA}'..='\u{FDFB}'
+            | '\u{FE70}'
+            | '\u{FE72}'
+            | '\u{FE74}'
+            | '\u{FE76}'
+            | '\u{FE78}'
+            | '\u{FE7A}'
+            | '\u{FE7C}'
+            | '\u{FE7E}'
+    )
+}
+
 #[inline]
 pub(super) fn is_ident_start_char(ch: char) -> bool {
     if ch.is_ascii() {
         return is_ascii_ident_start(ch as u8);
     }
-    unicode_ident::is_xid_start(ch)
+    is_id_only_start(ch) || unicode_ident::is_xid_start(ch)
 }
 
-/// Returns `true` for a code point allowed in `IdentifierPart`.
 #[inline]
 pub(super) fn is_ident_continue_char(ch: char) -> bool {
     if ch.is_ascii() {
         return ch.is_ascii_alphanumeric() || ch == '_' || ch == '$';
     }
-    ch == '\u{200C}' || ch == '\u{200D}' || unicode_ident::is_xid_continue(ch)
+    ch == '\u{200C}'
+        || ch == '\u{200D}'
+        || is_id_only_continue(ch)
+        || unicode_ident::is_xid_continue(ch)
 }
 
 #[inline]
