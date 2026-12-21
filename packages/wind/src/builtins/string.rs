@@ -115,7 +115,7 @@ fn code_unit_at(heap: &mut Heap, id: StringId, index: usize) -> Option<u16> {
     if let Some(bytes) = heap.strings.as_latin1(id) {
         return bytes.get(index).map(|&byte| u16::from(byte));
     }
-    heap.strings.code_units(id).get(index).copied()
+    heap.strings.code_unit_at(id, u32::try_from(index).ok()?)
 }
 
 fn reject_regexp(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<()> {

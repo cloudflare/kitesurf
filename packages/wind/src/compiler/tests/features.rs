@@ -264,6 +264,21 @@ fn constant_folding_handles_numeric_boolean_and_string_literals() {
 }
 
 #[test]
+fn primitive_string_keys_use_utf16_indices_before_the_prototype() {
+    let source = r#"
+        String.prototype[0] = "wrong";
+        String.prototype["01"] = "inherited";
+        var { 0: first, ...r } = "abc";
+        var s = "A😀Z";
+        [first, r[1], s["0"], s["1"].charCodeAt(0), s["2"].charCodeAt(0), s["01"]].join()
+    "#;
+    assert_eq!(
+        crate::eval_fresh(source).unwrap(),
+        "a,b,A,55357,56832,inherited"
+    );
+}
+
+#[test]
 fn tdz_check_only_on_use_before_init() {
     let (chunks, atoms) = compile_chunks("function ok() { let x = 1; return x; }");
     let ok = body_named(&chunks, &atoms, "ok");

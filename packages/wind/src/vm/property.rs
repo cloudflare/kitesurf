@@ -624,15 +624,7 @@ fn get_index(
     if let Some(id) = recv.as_string() {
         let length = vm.heap.strings.len(id);
         if index < length {
-            let units = vm.heap.strings.code_units(id);
-            let unit = units.get(index as usize).copied().unwrap_or(0);
-            let bytes = [u8::try_from(unit).unwrap_or(0)];
-            let text = if unit <= 0xFF {
-                vm.heap.strings.intern_latin1(&bytes)
-            } else {
-                vm.heap.strings.intern_utf16(&[unit])
-            };
-            return Ok(Value::from_string(text));
+            return Ok(crate::builtins::object::str_idx(vm, id, index));
         }
     }
     let atom = vm.atoms.intern(&index.to_string());
