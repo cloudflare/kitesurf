@@ -37,6 +37,28 @@ fn lists_descendants_of_a_tree_deeper_than_the_call_stack() {
 }
 
 #[test]
+fn element_walks_skip_non_elements_and_stop_at_each_edge() {
+    let dom = DomHandle::new(
+        "<div>start<i></i>gap<!--comment--><b></b>end</div>",
+        "https://example.test/",
+    );
+    let parent = id(&dom, "div");
+    let first = id(&dom, "i");
+    let last = id(&dom, "b");
+    let gap = dom.child_id_at(parent, 2) as u32;
+    assert_eq!(dom.first_element_child_id(parent), first as i32);
+    assert_eq!(dom.last_element_child_id(parent), last as i32);
+    assert_eq!(dom.adjacent_element_sibling_id(first, false), -1);
+    assert_eq!(dom.adjacent_element_sibling_id(first, true), last as i32);
+    assert_eq!(dom.adjacent_element_sibling_id(gap, true), last as i32);
+    assert_eq!(dom.adjacent_element_sibling_id(last, false), first as i32);
+    assert_eq!(dom.adjacent_element_sibling_id(last, true), -1);
+    assert!(dom.remove_node(first));
+    assert_eq!(dom.adjacent_element_sibling_id(first, true), -1);
+    assert_eq!(dom.adjacent_element_sibling_id(last, false), -1);
+}
+
+#[test]
 fn lists_descendants_in_document_order() {
     let dom = DomHandle::new(
         "<body><p id=a><b id=b></b><i id=c></i></p><span id=d></span></body>",

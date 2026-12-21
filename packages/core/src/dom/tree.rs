@@ -34,6 +34,36 @@ fn is_dom_element(doc: &Document, id: NodeId) -> bool {
     doc.element(id).is_some()
 }
 
+fn sibling(doc: &Document, id: NodeId, forward: bool) -> Option<NodeId> {
+    if forward {
+        doc.links(id)?.next_sibling
+    } else {
+        doc.prev_sibling(id)
+    }
+}
+
+fn element_from(doc: &Document, start: Option<NodeId>, forward: bool) -> Option<NodeId> {
+    let mut current = start?;
+    while !is_dom_element(doc, current) {
+        current = sibling(doc, current, forward)?;
+    }
+    Some(current)
+}
+
+pub(crate) fn adjacent_sibling(
+    doc: &Document,
+    id: NodeId,
+    forward: bool,
+    elements_only: bool,
+) -> Option<NodeId> {
+    let next = sibling(doc, id, forward);
+    if elements_only {
+        element_from(doc, next, forward)
+    } else {
+        next
+    }
+}
+
 fn push_children_rev(doc: &Document, parent: NodeId, stack: &mut Vec<NodeId>) {
     let mut child = doc.last_child(parent);
     while let Some(id) = child {
@@ -2144,14 +2174,13 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -1,
         };
-        let kids = doc.children(children_parent(&doc, internal_id));
-        let found = if from_end {
-            kids.into_iter()
-                .rev()
-                .find(|&cid| is_dom_element(&doc, cid))
+        let parent = children_parent(&doc, internal_id);
+        let edge = if from_end {
+            doc.last_child(parent)
         } else {
-            kids.into_iter().find(|&cid| is_dom_element(&doc, cid))
+            doc.links(parent).and_then(|links| links.first_child)
         };
+        let found = element_from(&doc, edge, !from_end);
         drop(doc);
         found.map_or(-1, |id| self.external_node_id_i32(id))
     }
@@ -2206,21 +2235,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -1,
         };
-        let found = doc
-            .links(internal_id)
-            .and_then(|links| links.parent)
-            .and_then(|pid| {
-                let kids = doc.children(pid);
-                if forward {
-                    let mut iter = kids.into_iter();
-                    iter.position(|id| id == internal_id)?;
-                    iter.find(|&cid| is_dom_element(&doc, cid))
-                } else {
-                    let mut iter = kids.into_iter().rev();
-                    iter.position(|id| id == internal_id)?;
-                    iter.find(|&cid| is_dom_element(&doc, cid))
-                }
-            });
+        let found = adjacent_sibling(&doc, internal_id, forward, true);
         drop(doc);
         found.map_or(-1, |id| self.external_node_id_i32(id))
     }

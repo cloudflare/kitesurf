@@ -1093,31 +1093,14 @@ fn fast_get_sibling(nid: u32, op: u8, ctx: &mut Context) -> Option<BoaValue> {
             } else {
                 let found = with_doc(|doc| {
                     doc.links(pid)?;
-                    let kids = doc.children(pid);
-                    let index = kids.iter().position(|&id| id == internal)?;
-                    let fwd = op == OP_NEXT_SIBLING || op == OP_NEXT_ELEM_SIBLING;
-                    let elems_only = op == OP_NEXT_ELEM_SIBLING || op == OP_PREV_ELEM_SIBLING;
-                    let step = |cid: NodeId| -> Option<NodeId> {
-                        if !elems_only || is_element(doc, cid) {
-                            Some(cid)
-                        } else {
-                            None
-                        }
-                    };
-                    if fwd {
-                        for &cid in kids.iter().skip(index + 1) {
-                            if let Some(hit) = step(cid) {
-                                return Some(Some(hit));
-                            }
-                        }
-                    } else {
-                        for &cid in kids.iter().take(index).rev() {
-                            if let Some(hit) = step(cid) {
-                                return Some(Some(hit));
-                            }
-                        }
+                    if doc.links(internal)?.kind == wave_dom::NodeKind::ShadowRoot {
+                        return None;
                     }
-                    Some(None)
+                    let forward = op == OP_NEXT_SIBLING || op == OP_NEXT_ELEM_SIBLING;
+                    let elements_only = op == OP_NEXT_ELEM_SIBLING || op == OP_PREV_ELEM_SIBLING;
+                    Some(crate::dom::tree::adjacent_sibling(
+                        doc, internal, forward, elements_only,
+                    ))
                 })?;
                 match found {
                     None => Some(BoaValue::null()),
