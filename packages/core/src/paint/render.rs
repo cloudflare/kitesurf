@@ -557,8 +557,32 @@ fn pinned_candidates(doc: &WaveDoc) -> Option<Rc<[NodeId]>> {
         if pinned {
             ids.push(id);
         }
+        if has_pinned_pseudo(doc, id) {
+            return None;
+        }
     }
     Some(Rc::from(ids))
+}
+
+/// Whether the `::before` or `::after` of `id` stays put while the page scrolls. A pinned rect
+/// names a node and measures its box, which a pseudo-element lacks, so its page cannot shift.
+fn has_pinned_pseudo(doc: &WaveDoc, id: NodeId) -> bool {
+    use ::style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
+    use ::style::properties::generated::longhands::position::computed_value::T as Position;
+    use ::style::selector_parser::PseudoElement;
+    let Some(element) = doc.dom.element(id) else {
+        return false;
+    };
+    let data = element.stylo_data.borrow();
+    [PseudoElement::Before, PseudoElement::After]
+        .iter()
+        .filter_map(|pseudo| data.styles.pseudos.get(pseudo))
+        .any(|styles| {
+            let attachments = &styles.get_background().background_attachment.0;
+            let position = *styles.get_box().get_position();
+            attachments.contains(&Attachment::Fixed)
+                || matches!(position, Position::Fixed | Position::Sticky)
+        })
 }
 
 // PageScript keeps at most this many pinned scroll rects and drops the whole set past it

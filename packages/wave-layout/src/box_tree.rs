@@ -358,13 +358,19 @@ impl BoxTree {
             .insert(id, PseudoSource { origin, pseudo });
     }
 
-    /// The element that a hit on generated box `id` targets. Bare text boxes (markers, and text
-    /// of a `display: contents` pseudo) have none: a hit on them resolves through their parent.
-    #[inline]
-    pub fn pseudo_origin(&self, id: BoxId) -> Option<NodeId> {
+    /// The pseudo-element whose principal box is `id`. Bare text boxes (markers, and text of a
+    /// `display: contents` pseudo) are not one: they have no background, border or effects.
+    pub fn pseudo_box(&self, id: BoxId) -> Option<PseudoSource> {
         let source = self.pseudo_sources.get(&id)?;
         let is_text = self.get(id)?.kind == BoxKind::Text;
-        (!is_text).then_some(source.origin)
+        (!is_text).then_some(*source)
+    }
+
+    /// The element that a hit on generated box `id` targets. A hit on bare generated text has
+    /// none and resolves through the box's parent instead.
+    #[inline]
+    pub fn pseudo_origin(&self, id: BoxId) -> Option<NodeId> {
+        Some(self.pseudo_box(id)?.origin)
     }
 
     /// The pseudo-element that generated box `id` or the pseudo box around it. The nearest DOM

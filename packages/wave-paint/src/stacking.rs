@@ -7,6 +7,7 @@
 use std::cmp::Ordering;
 
 use rustc_hash::FxHashMap;
+use style::properties::ComputedValues;
 use style::values::computed::{LengthOrAuto, Overflow};
 use style::values::generics::ClipRectOrAuto;
 use wave_dom::{Document, NodeId};
@@ -16,6 +17,7 @@ use wave_layout::query::{compute_sticky_offset, ScrollState};
 use wave_layout::FragmentId;
 
 use crate::borders_shadows::CornerRadius;
+use crate::box_styles::BoxStyles;
 
 /// Paint phase within one stacking context.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,17 +124,17 @@ pub fn build_stacking_plan_with_elliptical_radii(
     tree: &FragmentTree,
     scroll: &ScrollState,
     viewport_clip: PhysicalRect,
-    doc: Option<&Document>,
+    styles: Option<BoxStyles<'_>>,
     clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
 ) -> StackingPlan {
-    build_stacking_plan_with_context(tree, scroll, viewport_clip, doc, clip_radii)
+    build_stacking_plan_with_context(tree, scroll, viewport_clip, styles, clip_radii)
 }
 
 fn build_stacking_plan_with_context(
     tree: &FragmentTree,
     scroll: &ScrollState,
     viewport_clip: PhysicalRect,
-    doc: Option<&Document>,
+    styles: Option<BoxStyles<'_>>,
     clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
 ) -> StackingPlan {
     let Some(root) = tree.root() else {
@@ -151,7 +153,7 @@ fn build_stacking_plan_with_context(
         tree,
         scroll,
         viewport_clip,
-        doc,
+        styles,
         clip_radii,
         root,
         root_origin,
@@ -509,7 +511,7 @@ struct PlanBuilder<'a> {
     tree: &'a FragmentTree,
     scroll: &'a ScrollState,
     viewport_clip: PhysicalRect,
-    doc: Option<&'a Document>,
+    styles: Option<BoxStyles<'a>>,
     clip_radii: &'a dyn Fn(FragmentId) -> [CornerRadius; 4],
     root: FragmentId,
     root_origin: PhysicalPoint,
@@ -526,7 +528,7 @@ impl<'a> PlanBuilder<'a> {
         tree: &'a FragmentTree,
         scroll: &'a ScrollState,
         viewport_clip: PhysicalRect,
-        doc: Option<&'a Document>,
+        styles: Option<BoxStyles<'a>>,
         clip_radii: &'a dyn Fn(FragmentId) -> [CornerRadius; 4],
         root: FragmentId,
         root_origin: PhysicalPoint,
@@ -536,7 +538,7 @@ impl<'a> PlanBuilder<'a> {
             tree,
             scroll,
             viewport_clip,
-            doc,
+            styles,
             clip_radii,
             root,
             root_origin,
@@ -612,18 +614,20 @@ impl<'a> PlanBuilder<'a> {
         mut head: Option<u32>,
         scratch: &mut PlanScratch,
     ) -> Option<u32> {
-        if self.doc.is_none() {
-            return head;
-        }
-        let Some(node) = self
-            .tree
-            .get(child_id)
-            .and_then(|fragment| fragment.node_id)
-        else {
+        let Some((styles, fragment)) = self.styles.zip(self.tree.get(child_id)) else {
             return head;
         };
+        // A pseudo-element's box is a child of its element, whose own effects reach it even
+        // when its containing block, and so its parent fragment, is further out.
+        let nearest = match fragment.node_id {
+            Some(node) => self.nearest_dom_scope_ancestor(node),
+            None => styles.pseudo(self.tree, fragment).and_then(|pseudo| {
+                self.dom_scope_for_node(pseudo.origin)
+                    .or_else(|| self.nearest_dom_scope_ancestor(pseudo.origin))
+            }),
+        };
         self.dom_chain_scratch.clear();
-        let mut current = self.nearest_dom_scope_ancestor(node);
+        let mut current = nearest;
         while let Some(scope) = current {
             if scope.node.is_none() && scope.fragment == child_id {
                 break;
@@ -667,7 +671,7 @@ impl<'a> PlanBuilder<'a> {
         if let Some(cached) = self.dom_scope_cache.get(&node) {
             return *cached;
         }
-        let doc = self.doc?;
+        let doc = self.styles?.doc;
         let mut path = std::mem::take(&mut self.dom_path_scratch);
         path.clear();
         let mut current = node;
@@ -698,7 +702,7 @@ impl<'a> PlanBuilder<'a> {
                 node: None,
             });
         }
-        let doc = self.doc?;
+        let doc = self.styles?.doc;
         if !inline_ancestor_has_effects(doc, node) {
             return None;
         }
@@ -779,10 +783,8 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn resolve_legacy_clip(&self, id: FragmentId, origin: PhysicalPoint) -> Option<PhysicalRect> {
-        let doc = self.doc?;
         let fragment = self.tree.get(id)?;
-        let node = fragment.node_id?;
-        doc.with_computed_style(node, |cv| {
+        let clip = self.styles?.with_style(self.tree, fragment, |cv| {
             if !cv.get_box().position.is_absolutely_positioned() {
                 return None;
             }
@@ -805,8 +807,8 @@ impl<'a> PlanBuilder<'a> {
                 width: right - left,
                 height: bottom - top,
             })
-        })
-        .flatten()
+        });
+        clip.flatten()
     }
 
     fn legacy_clip_for(
@@ -829,13 +831,10 @@ impl<'a> PlanBuilder<'a> {
         if !fragment.clips_overflow() {
             return (false, false);
         }
-        let Some(doc) = self.doc else {
+        let Some(styles) = self.styles else {
             return (true, true);
         };
-        let Some(node) = fragment.node_id else {
-            return (true, true);
-        };
-        doc.with_computed_style(node, |cv| {
+        let axes = styles.with_style(self.tree, fragment, |cv| {
             let clip_x = *cv.get_overflow_x() != Overflow::Visible;
             let clip_y = *cv.get_overflow_y() != Overflow::Visible;
             if !clip_x && !clip_y {
@@ -843,8 +842,8 @@ impl<'a> PlanBuilder<'a> {
             } else {
                 (clip_x, clip_y)
             }
-        })
-        .unwrap_or((true, true))
+        });
+        axes.unwrap_or((true, true))
     }
 
     fn clips_both_axes(&self, fragment: &Fragment) -> bool {
@@ -946,8 +945,7 @@ impl<'a> PlanBuilder<'a> {
             return;
         }
         let entry_clip = with_legacy_clip(clip, legacy_clip);
-        let visible =
-            transformed || is_visible(self.tree, self.doc, &fragment, origin, self.viewport_clip);
+        let visible = transformed || self.is_visible(&fragment, origin);
         let outline_base = scratch.outline_entries.len();
         if visible {
             let entry = PaintEntry {
@@ -1050,8 +1048,7 @@ impl<'a> PlanBuilder<'a> {
                 .is_some_and(|parent| parent.clips_overflow());
             self.build_base_frames(pending.id, pending.parent_id, parent_clips, &child, scratch);
             let clip = with_legacy_clip(clip, legacy_clip);
-            let visible =
-                transformed || is_visible(self.tree, self.doc, &child, origin, self.viewport_clip);
+            let visible = transformed || self.is_visible(&child, origin);
             if child.is_stacking_context() {
                 let z = child.z_index(self.tree).unwrap_or(0);
                 let item = ContextItem {
@@ -1350,29 +1347,40 @@ impl<'a> PlanBuilder<'a> {
         plan.entries.push(entry);
     }
 
+    fn style_is(&self, fragment: &Fragment, test: impl FnOnce(&ComputedValues) -> bool) -> bool {
+        self.styles
+            .and_then(|styles| styles.with_style(self.tree, fragment, test))
+            .unwrap_or(false)
+    }
+
+    fn is_visible(&self, fragment: &Fragment, origin: PhysicalPoint) -> bool {
+        let reaches_out = self.style_is(fragment, |cv| {
+            !cv.get_effects().box_shadow.0.is_empty()
+                || !cv.get_effects().filter.0.is_empty()
+                || crate::style_extract::extract_outline(cv).is_some()
+        });
+        reaches_out
+            || rects_intersect(
+                absolute_ink_rect(self.tree, fragment, origin),
+                self.viewport_clip,
+            )
+    }
+
     fn has_outline(&self, id: FragmentId) -> bool {
-        let Some(doc) = self.doc else {
-            return false;
-        };
-        let Some(node) = self.tree.get(id).and_then(|fragment| fragment.node_id) else {
-            return false;
-        };
-        doc.with_computed_style(node, |cv| {
-            crate::style_extract::extract_outline(cv).is_some()
+        self.tree.get(id).is_some_and(|fragment| {
+            self.style_is(fragment, |cv| {
+                crate::style_extract::extract_outline(cv).is_some()
+            })
         })
-        .unwrap_or(false)
     }
 
     fn has_clip_path(&self, id: FragmentId) -> bool {
         use style::values::computed::basic_shape::ClipPath;
-        let Some(doc) = self.doc else {
-            return false;
-        };
-        let Some(node) = self.tree.get(id).and_then(|fragment| fragment.node_id) else {
-            return false;
-        };
-        doc.with_computed_style(node, |cv| !matches!(cv.get_svg().clip_path, ClipPath::None))
-            .unwrap_or(false)
+        self.tree.get(id).is_some_and(|fragment| {
+            self.style_is(fragment, |cv| {
+                !matches!(cv.get_svg().clip_path, ClipPath::None)
+            })
+        })
     }
 
     fn schedule_outline(&self, entry: &PaintEntry, scratch: &mut PlanScratch) {
@@ -1648,31 +1656,6 @@ fn inline_ancestor_has_effects(doc: &Document, node: NodeId) -> bool {
     .unwrap_or(false)
 }
 
-fn has_viewport_reaching_effects(doc: &Document, fragment: &Fragment) -> bool {
-    let Some(node) = fragment.node_id else {
-        return false;
-    };
-    doc.with_computed_style(node, |cv| {
-        !cv.get_effects().box_shadow.0.is_empty()
-            || !cv.get_effects().filter.0.is_empty()
-            || crate::style_extract::extract_outline(cv).is_some()
-    })
-    .unwrap_or(false)
-}
-
-fn is_visible(
-    tree: &FragmentTree,
-    doc: Option<&Document>,
-    fragment: &Fragment,
-    origin: PhysicalPoint,
-    viewport: PhysicalRect,
-) -> bool {
-    if doc.is_some_and(|doc| has_viewport_reaching_effects(doc, fragment)) {
-        return true;
-    }
-    rects_intersect(absolute_ink_rect(tree, fragment, origin), viewport)
-}
-
 fn absolute_ink_rect(
     tree: &FragmentTree,
     fragment: &Fragment,
@@ -1787,6 +1770,7 @@ mod tests {
         ScopeMarkerKind, StackingPlan,
     };
     use crate::borders_shadows::CornerRadius;
+    use crate::box_styles::BoxStyles;
     use wave_dom::Document;
     use wave_layout::fragment::{Fragment, FragmentInit, FragmentTree};
     use wave_layout::geometry::PhysicalRect;
@@ -2237,7 +2221,7 @@ mod tests {
             layout.fragments(),
             layout.scroll(),
             viewport(),
-            Some(&doc),
+            Some(BoxStyles::new(&doc, None)),
             &|_| [CornerRadius::ZERO; 4],
         );
         let opacity_scope = plan
@@ -2275,7 +2259,7 @@ mod tests {
             layout.fragments(),
             layout.scroll(),
             viewport(),
-            Some(&doc),
+            Some(BoxStyles::new(&doc, None)),
             &|_| [CornerRadius::ZERO; 4],
         );
         let abs_index = plan
@@ -2359,7 +2343,7 @@ mod tests {
             layout.fragments(),
             layout.scroll(),
             viewport(),
-            Some(&doc),
+            Some(BoxStyles::new(&doc, None)),
             &|_| [CornerRadius::ZERO; 4],
         );
         assert!(

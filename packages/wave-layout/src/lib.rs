@@ -1938,4 +1938,49 @@ mod tests {
             assert_eq!(top, Some(node_id(&doc, link)), "{card}");
         }
     }
+
+    #[test]
+    fn inline_pseudo_boxes_decorate_without_becoming_element_geometry() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body,p{margin:0} a{padding:0 5px}\
+             a::before{content:'x';padding:0 20px}</style></head><body>\
+             <p id='p'>1 <a id='a'>2</a></p></body></html>",
+        );
+        let fragments = engine.fragments();
+        let paragraph = fragments.fragments_for_node(node_id(&doc, "p"))[0];
+        let paragraph = fragments.get(paragraph).expect("paragraph");
+        let mut elements = Vec::new();
+        let mut pseudos = Vec::new();
+        for item in fragments.line_items(&fragments.lines_for(paragraph)[0]) {
+            if let crate::fragment::LineItem::InlineBoxDecoration {
+                node_id,
+                generated_by,
+                rect,
+                ..
+            } = item
+            {
+                match node_id {
+                    Some(node) => elements.push((*node, *rect)),
+                    None => pseudos.push((generated_by.expect("pseudo box"), *rect)),
+                }
+            }
+        }
+        let link = node_id(&doc, "a");
+        assert_eq!(elements.len(), 1, "elements={elements:?}");
+        assert_eq!(elements[0].0, link);
+        assert_eq!(pseudos.len(), 1, "pseudos={pseudos:?}");
+        let (id, rect) = pseudos[0];
+        let source = engine.boxes().pseudo_box(id).expect("pseudo source");
+        assert_eq!(source.origin, link);
+        assert!(rect.width >= 40.0, "padding widens the box: {rect:?}");
+        let outer = elements[0].1;
+        assert!(rect.x >= outer.x + 5.0 && rect.x + rect.width < outer.x + outer.width);
+        assert_eq!(engine.client_rects(link).len(), 1);
+        let point = crate::geometry::PhysicalPoint {
+            x: rect.x + 1.0,
+            y: rect.y + 1.0,
+        };
+        let hit = engine.hit_test(point).and_then(|hit| hit.node_id);
+        assert_eq!(hit, Some(link));
+    }
 }
