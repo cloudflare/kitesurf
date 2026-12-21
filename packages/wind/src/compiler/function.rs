@@ -909,7 +909,7 @@ impl<'a> Compiler<'a> {
             self.emit_ext(ExtOp::DeclareGlobalLex, 0, idx as u32, span);
         }
         let mut func_decls: SmallVec<[(Atom, FnId); 8]> = SmallVec::new();
-        for &stmt in stmts {
+        for &stmt in stmts.iter().rev() {
             if let StmtKind::FunctionDecl { func } = &arena.stmt(stmt).kind {
                 let node = &arena.functions[func.0 as usize];
                 if let Some(atom) = node.name
@@ -919,7 +919,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        for (atom, func_id) in func_decls {
+        for (atom, func_id) in func_decls.into_iter().rev() {
             self.emit_hoisted_global_function(atom, func_id, span)?;
         }
         let count = stmts.len();
