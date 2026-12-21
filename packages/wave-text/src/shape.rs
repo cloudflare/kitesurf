@@ -12,7 +12,7 @@ use harfrust::{
     shape, Buffer, Direction, Feature, Font, GlyphInfo, GlyphPosition, Language, ShapeOptions,
     ShapePlan, ShaperFont, Tag,
 };
-use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory};
+use icu_properties::props::{DefaultIgnorableCodePoint, EmojiPresentation, GeneralCategory};
 use icu_properties::{CodePointMapData, CodePointSetData};
 use linebender_resource_handle::Blob;
 use rustc_hash::FxHashMap;
@@ -36,6 +36,23 @@ const WGHT_TAG: Tag = Tag::new(b"wght");
 const OPSZ_TAG: Tag = Tag::new(b"opsz");
 const SMCP_TAG: Tag = Tag::new(b"smcp");
 const _: () = assert!(size_of::<ShapedGlyph>() <= 28);
+
+/// Whether a cluster asks for emoji presentation: VS16, or a default-emoji base without VS15.
+pub fn emoji_presentation_for_text(text: &str) -> bool {
+    let mut has_emoji = false;
+    for ch in text.chars() {
+        match ch {
+            '\u{FE0E}' => return false,
+            '\u{FE0F}' => return true,
+            _ => {
+                if CodePointSetData::new::<EmojiPresentation>().contains(ch) {
+                    has_emoji = true;
+                }
+            }
+        }
+    }
+    has_emoji
+}
 
 /// One positioned glyph in a shaped run.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

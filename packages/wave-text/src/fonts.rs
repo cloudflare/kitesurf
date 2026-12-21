@@ -103,6 +103,13 @@ pub struct FontFaceDescriptors {
     pub unicode_ranges: Vec<UnicodeRange>,
 }
 
+/// Extra context for resolving a face for one character or cluster.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FontResolveOptions<'a> {
+    pub language: Option<&'a str>,
+    pub emoji_presentation: Option<bool>,
+}
+
 /// Resolved face id plus CSS font synthesis flags.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedFont {
@@ -242,8 +249,16 @@ pub struct FamilySummary {
     pub name: String,
     pub face_count: usize,
     pub weights: Vec<f32>,
+    pub styles: Vec<FontStyle>,
     pub has_italic: bool,
     pub has_variable_wght: bool,
+}
+
+#[derive(Debug)]
+struct FamilyAlias {
+    alias_lower: String,
+    alias: String,
+    target: String,
 }
 
 /// Registry of loaded font faces with family and generic fallback resolution.
@@ -251,9 +266,10 @@ pub struct FamilySummary {
 pub struct FontRegistry {
     fonts: Vec<RegisteredFont>,
     generic_families: [Option<String>; GENERIC_COUNT],
-    family_aliases: Vec<(String, String)>,
+    family_aliases: Vec<FamilyAlias>,
     fallback_families: Vec<String>,
     script_fallbacks: Vec<(String, Vec<String>)>,
+    language_fallbacks: Vec<(String, String, Vec<String>)>,
     total_font_bytes: usize,
     generation: u32,
 }
@@ -443,14 +459,19 @@ impl FontRegistry {
     /// Map an alias family name to a registered family name.
     pub fn register_family_alias(&mut self, alias: &str, target: &str) {
         let alias_lower = alias.to_lowercase();
-        if let Some((_, existing)) = self
+        if let Some(existing) = self
             .family_aliases
             .iter_mut()
-            .find(|(name, _)| *name == alias_lower)
+            .find(|entry| entry.alias_lower == alias_lower)
         {
-            *existing = target.to_owned();
+            existing.alias = alias.to_owned();
+            existing.target = target.to_owned();
         } else {
-            self.family_aliases.push((alias_lower, target.to_owned()));
+            self.family_aliases.push(FamilyAlias {
+                alias_lower,
+                alias: alias.to_owned(),
+                target: target.to_owned(),
+            });
         }
         self.generation = self.generation.wrapping_add(1);
     }
@@ -468,6 +489,22 @@ impl FontRegistry {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    /// Replace the ordered fallback chain consulted after explicit and generic families.
+    pub fn set_fallback_families(&mut self, families: &[&str]) {
+        self.fallback_families.clear();
+        for family in families {
+            if !family.is_empty()
+                && !self
+                    .fallback_families
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(family))
+            {
+                self.fallback_families.push((*family).to_owned());
+            }
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     /// Set fallback families for one Unicode script.
     pub fn set_script_fallbacks(&mut self, script: &str, families: &[&str]) {
         let script_lower = script.to_lowercase();
@@ -480,6 +517,31 @@ impl FontRegistry {
             *existing = values;
         } else {
             self.script_fallbacks.push((script_lower, values));
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Set language-specific fallback families for one Unicode script.
+    pub fn set_script_fallbacks_for_language(
+        &mut self,
+        script: &str,
+        language: &str,
+        families: &[&str],
+    ) {
+        let script_lower = script.to_lowercase();
+        let language_lower = language.to_ascii_lowercase().replace('_', "-");
+        let values: Vec<String> = families.iter().map(|name| (*name).to_owned()).collect();
+        if let Some((_, _, existing)) =
+            self.language_fallbacks
+                .iter_mut()
+                .find(|(script_key, lang_key, _)| {
+                    *script_key == script_lower && *lang_key == language_lower
+                })
+        {
+            *existing = values;
+        } else {
+            self.language_fallbacks
+                .push((script_lower, language_lower, values));
         }
         self.generation = self.generation.wrapping_add(1);
     }
@@ -549,7 +611,7 @@ impl FontRegistry {
         true
     }
 
-    /// Summarize active families in registration order.
+    /// Summarize active families in registration order, including platform aliases.
     pub fn families_summary(&self) -> Vec<FamilySummary> {
         let mut grouped: Vec<(String, FamilySummary)> = Vec::new();
         for face in self.fonts.iter().filter(|face| face.active) {
@@ -559,6 +621,7 @@ impl FontRegistry {
             if let Some((_, summary)) = existing {
                 summary.face_count += 1;
                 summary.weights.push(face.weight_min);
+                summary.styles.push(face.style);
                 summary.has_italic |= face_is_italic(face);
                 summary.has_variable_wght |= face.has_variable_wght;
                 continue;
@@ -569,10 +632,33 @@ impl FontRegistry {
                     name: face.family.clone(),
                     face_count: 1,
                     weights: vec![face.weight_min],
+                    styles: vec![face.style],
                     has_italic: face_is_italic(face),
                     has_variable_wght: face.has_variable_wght,
                 },
             ));
+        }
+        let aliases: Vec<(String, String)> = self
+            .family_aliases
+            .iter()
+            .map(|entry| (entry.alias.clone(), entry.alias_lower.clone()))
+            .collect();
+        for (alias, alias_lower) in aliases {
+            if grouped.iter().any(|(key, _)| *key == alias_lower) {
+                continue;
+            }
+            let Some(target) = self.resolve_family_alias(&alias_lower).map(str::to_owned) else {
+                continue;
+            };
+            let Some((_, target_summary)) = grouped
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(&target))
+            else {
+                continue;
+            };
+            let mut summary = target_summary.clone();
+            summary.name = alias;
+            grouped.push((alias_lower, summary));
         }
         grouped.into_iter().map(|(_, summary)| summary).collect()
     }
@@ -678,6 +764,28 @@ impl FontRegistry {
         stretch: f32,
         ch: Option<char>,
     ) -> Option<ResolvedFont> {
+        self.resolve_detailed_with_options(
+            families,
+            generic,
+            weight,
+            style,
+            stretch,
+            ch,
+            FontResolveOptions::default(),
+        )
+    }
+
+    /// Resolve a face with language and emoji-presentation context.
+    pub fn resolve_detailed_with_options(
+        &self,
+        families: &[&str],
+        generic: GenericFamily,
+        weight: f32,
+        style: FontStyle,
+        stretch: f32,
+        ch: Option<char>,
+        options: FontResolveOptions<'_>,
+    ) -> Option<ResolvedFont> {
         let count = self.len();
         if count == 0 {
             return None;
@@ -685,21 +793,23 @@ impl FontRegistry {
         if count == 1 {
             return self.single_font_resolved(weight, style, ch);
         }
-        let mut selected = families
-            .iter()
-            .find_map(|family| self.best_in_family(family, weight, style, stretch, ch));
+        let mut selected = None;
+        if options.emoji_presentation == Some(true) {
+            if let Some(name) = self.generic_families[GenericFamily::Emoji as usize].as_deref() {
+                selected = self.best_in_family(name, weight, style, stretch, ch);
+            }
+        }
+        if selected.is_none() {
+            selected = families
+                .iter()
+                .find_map(|family| self.best_in_family(family, weight, style, stretch, ch));
+        }
         if selected.is_none() {
             if let Some(name) = self.generic_families[generic as usize].as_deref() {
                 selected = self.best_in_family(name, weight, style, stretch, ch);
             }
         }
-        if selected.is_none() {
-            selected = self.fallback_in_list(&self.fallback_families, weight, style, stretch, ch);
-        }
-        if selected.is_none() {
-            let families = self.script_fallback_families(ch);
-            selected = self.fallback_in_list(families, weight, style, stretch, ch);
-        }
+        selected = selected.or_else(|| self.implicit_fallback(ch, weight, style, stretch, options));
         let id = selected.or_else(|| self.best_across_registered(weight, style, stretch, ch))?;
         self.resolved_from_id(id, weight, style)
     }
@@ -713,6 +823,26 @@ impl FontRegistry {
         stretch: f32,
         ch: Option<char>,
     ) -> Option<ResolvedFont> {
+        self.resolve_ordered_detailed_with_options(
+            families,
+            weight,
+            style,
+            stretch,
+            ch,
+            FontResolveOptions::default(),
+        )
+    }
+
+    /// Resolve an ordered family list with language and emoji-presentation context.
+    pub fn resolve_ordered_detailed_with_options(
+        &self,
+        families: &[FontFamilyRef<'_>],
+        weight: f32,
+        style: FontStyle,
+        stretch: f32,
+        ch: Option<char>,
+        options: FontResolveOptions<'_>,
+    ) -> Option<ResolvedFont> {
         let count = self.len();
         if count == 0 {
             return None;
@@ -721,28 +851,87 @@ impl FontRegistry {
             return self.single_font_resolved(weight, style, ch);
         }
         let mut selected = None;
-        for family in families {
-            let name = match family {
-                FontFamilyRef::Named(name) => Some(*name),
-                FontFamilyRef::Generic(generic) => {
-                    self.generic_families[*generic as usize].as_deref()
-                }
-            };
-            let Some(name) = name else { continue };
-            if let Some(id) = self.best_in_family(name, weight, style, stretch, ch) {
-                selected = Some(id);
-                break;
+        if options.emoji_presentation == Some(true) {
+            if let Some(name) = self.generic_families[GenericFamily::Emoji as usize].as_deref() {
+                selected = self.best_in_family(name, weight, style, stretch, ch);
             }
         }
         if selected.is_none() {
-            selected = self.fallback_in_list(&self.fallback_families, weight, style, stretch, ch);
+            for family in families {
+                let name = match family {
+                    FontFamilyRef::Named(name) => Some(*name),
+                    FontFamilyRef::Generic(generic) => {
+                        self.generic_families[*generic as usize].as_deref()
+                    }
+                };
+                let Some(name) = name else { continue };
+                if let Some(id) = self.best_in_family(name, weight, style, stretch, ch) {
+                    selected = Some(id);
+                    break;
+                }
+            }
         }
-        if selected.is_none() {
-            let families = self.script_fallback_families(ch);
-            selected = self.fallback_in_list(families, weight, style, stretch, ch);
-        }
+        selected = selected.or_else(|| self.implicit_fallback(ch, weight, style, stretch, options));
         let id = selected.or_else(|| self.best_across_registered(weight, style, stretch, ch))?;
         self.resolved_from_id(id, weight, style)
+    }
+
+    /// Resolve an ordered family list for one grapheme cluster of `text`.
+    pub fn resolve_ordered_detailed_cluster(
+        &self,
+        families: &[FontFamilyRef<'_>],
+        weight: f32,
+        style: FontStyle,
+        stretch: f32,
+        text: &str,
+        options: FontResolveOptions<'_>,
+    ) -> Option<ResolvedFont> {
+        let mut ch = text
+            .chars()
+            .find(|ch| !matches!(*ch, '\u{FE0E}' | '\u{FE0F}'));
+        let mut options = options;
+        if text.is_empty() {
+            ch = None;
+        } else {
+            options.emoji_presentation = Some(crate::shape::emoji_presentation_for_text(text));
+        }
+        self.resolve_ordered_detailed_with_options(families, weight, style, stretch, ch, options)
+    }
+
+    fn implicit_fallback(
+        &self,
+        ch: Option<char>,
+        weight: f32,
+        style: FontStyle,
+        stretch: f32,
+        options: FontResolveOptions<'_>,
+    ) -> Option<FontId> {
+        let language_families = self.language_fallback_families(ch, options.language);
+        if let Some(id) = self.fallback_in_list(language_families, weight, style, stretch, ch) {
+            return Some(id);
+        }
+        let script_families = self.script_fallback_families(ch);
+        let latin = ch.is_some_and(is_latin_script);
+        if !latin {
+            if let Some(id) = self.fallback_in_list(script_families, weight, style, stretch, ch) {
+                return Some(id);
+            }
+        }
+        let skip_emoji = options.emoji_presentation == Some(false);
+        if let Some(id) = self.fallback_in_list_filtered(
+            &self.fallback_families,
+            weight,
+            style,
+            stretch,
+            ch,
+            skip_emoji,
+        ) {
+            return Some(id);
+        }
+        if latin {
+            return self.fallback_in_list(script_families, weight, style, stretch, ch);
+        }
+        None
     }
 
     fn single_font_resolved(
@@ -804,8 +993,29 @@ impl FontRegistry {
         stretch: f32,
         ch: Option<char>,
     ) -> Option<FontId> {
+        self.fallback_in_list_filtered(families, weight, style, stretch, ch, false)
+    }
+
+    fn fallback_in_list_filtered(
+        &self,
+        families: &[String],
+        weight: f32,
+        style: FontStyle,
+        stretch: f32,
+        ch: Option<char>,
+        skip_emoji: bool,
+    ) -> Option<FontId> {
+        let emoji_family = skip_emoji
+            .then(|| self.generic_families[GenericFamily::Emoji as usize].as_deref())
+            .flatten()
+            .filter(|emoji| {
+                self.generic_families[GenericFamily::SansSerif as usize]
+                    .as_deref()
+                    .is_none_or(|sans| !emoji.eq_ignore_ascii_case(sans))
+            });
         families
             .iter()
+            .filter(|name| !emoji_family.is_some_and(|emoji| name.eq_ignore_ascii_case(emoji)))
             .find_map(|name| self.best_in_family(name, weight, style, stretch, ch))
     }
 
@@ -824,20 +1034,46 @@ impl FontRegistry {
         &[]
     }
 
+    fn language_fallback_families(&self, ch: Option<char>, language: Option<&str>) -> &[String] {
+        let (Some(ch), Some(language)) = (ch, language) else {
+            return &[];
+        };
+        let language = language.trim().to_ascii_lowercase().replace('_', "-");
+        if language.is_empty() {
+            return &[];
+        }
+        let script = CodePointMapData::<Script>::new().get(ch);
+        let short = PropertyNamesShort::new().get(script).unwrap_or("");
+        let long = PropertyNamesLong::new().get(script).unwrap_or("");
+        for (script_key, lang_key, families) in &self.language_fallbacks {
+            if !(script_key.eq_ignore_ascii_case(short) || script_key.eq_ignore_ascii_case(long)) {
+                continue;
+            }
+            if language == *lang_key
+                || language
+                    .strip_prefix(lang_key.as_str())
+                    .is_some_and(|rest| rest.starts_with('-'))
+            {
+                return families;
+            }
+        }
+        &[]
+    }
+
     fn resolve_family_alias<'a>(&'a self, family: &str) -> Option<&'a str> {
         let mut current = self
             .family_aliases
             .iter()
             .rev()
-            .find(|(alias, _)| alias.eq_ignore_ascii_case(family))
-            .map(|(_, target)| target.as_str())?;
+            .find(|entry| entry.alias_lower.eq_ignore_ascii_case(family))
+            .map(|entry| entry.target.as_str())?;
         for _ in 0..16 {
             let next = self
                 .family_aliases
                 .iter()
                 .rev()
-                .find(|(alias, _)| alias.eq_ignore_ascii_case(current))
-                .map(|(_, target)| target.as_str());
+                .find(|entry| entry.alias_lower.eq_ignore_ascii_case(current))
+                .map(|entry| entry.target.as_str());
             let Some(next) = next else {
                 break;
             };
@@ -1000,6 +1236,13 @@ fn mono_advance_for_font(font: &FontRef<'_>) -> Option<f32> {
         return None;
     }
     Some(advance / f32::from(upem))
+}
+
+fn is_latin_script(ch: char) -> bool {
+    let script = CodePointMapData::<Script>::new().get(ch);
+    let short = PropertyNamesShort::new().get(script).unwrap_or("");
+    let long = PropertyNamesLong::new().get(script).unwrap_or("");
+    short.eq_ignore_ascii_case("Latn") || long.eq_ignore_ascii_case("Latin")
 }
 
 fn face_is_italic(face: &RegisteredFont) -> bool {
