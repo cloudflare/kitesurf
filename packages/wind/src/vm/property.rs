@@ -18,6 +18,7 @@ pub use super::property_cold::{delete_property, get_own_property_desc, own_enume
 pub(crate) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
+pub(crate) use super::ic::element_value_to_index as index_of_key;
 use super::reflect_api::nullish_error;
 pub(crate) fn atom_text_is(vm: &Vm, atom: Atom, name: &str) -> bool {
     vm.atoms.resolve(atom).is_some_and(|text| text == name)
@@ -448,20 +449,6 @@ fn set_array_length(vm: &mut Vm, id: ObjectId, number: f64) -> Result<bool, JsEr
         }
     }
     Ok(true)
-}
-pub(crate) fn index_of_key(vm: &Vm, key: Value) -> Option<u32> {
-    if let Some(index) = key.as_i32() {
-        return u32::try_from(index).ok();
-    }
-    if key.is_f64() {
-        let number = key.as_f64_unchecked();
-        if number.is_finite() && number >= 0.0 && number.fract() == 0.0 && number <= u32::MAX as f64
-        {
-            return Some(number as u32);
-        }
-    }
-    let _ = vm;
-    None
 }
 /// Implements `[[Get]]` for a runtime key value.
 pub fn get_element(
