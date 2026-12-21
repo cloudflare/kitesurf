@@ -7,7 +7,6 @@
 //! that is not certain, the function goes to the AST compiler, which hoists.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::ExtOp;
 use crate::compiler::scope::BindingKind;
 use crate::error::Span;
 
@@ -99,8 +98,7 @@ impl SinglePass<'_> {
             global,
         )?;
         if global {
-            let idx = self.chunk_atom_idx(atom)?;
-            self.emit_ext(ExtOp::DeclareGlobalVar, 0, u32::from(idx), span);
+            self.hoist_var(atom, span)?;
             return Ok((None, false));
         }
         self.track_block_var(atom, in_list)?;

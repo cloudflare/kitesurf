@@ -27,13 +27,6 @@ pub(super) fn fast_reject(source: &str) -> bool {
                     && b.get(i + 5) == Some(&b'l')
                     && b.get(i + 6) == Some(&b'y')
             }
-            b's' => {
-                b.get(i + 1) == Some(&b'w')
-                    && b.get(i + 2) == Some(&b'i')
-                    && b.get(i + 3) == Some(&b't')
-                    && b.get(i + 4) == Some(&b'c')
-                    && b.get(i + 5) == Some(&b'h')
-            }
             b'w' => {
                 b.get(i + 1) == Some(&b'i')
                     && b.get(i + 2) == Some(&b't')

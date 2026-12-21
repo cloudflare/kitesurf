@@ -498,7 +498,7 @@ impl SinglePass<'_> {
         Ok(Ev::Temp(res))
     }
 
-    fn emit_fused_compare(
+    pub(super) fn emit_fused_compare(
         &mut self,
         left: Ev,
         op: Op,

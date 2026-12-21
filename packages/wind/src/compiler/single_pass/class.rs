@@ -35,8 +35,7 @@ impl SinglePass<'_> {
             root,
         )?;
         if root {
-            let idx = self.chunk_atom_idx(name)?;
-            self.emit_ext(ExtOp::DeclareGlobalLex, 0, u32::from(idx), span);
+            self.hoist_lexical(name, span)?;
         }
         let mark = self.temp_mark();
         let dst = if root { self.alloc_temp()? } else { target_reg };
