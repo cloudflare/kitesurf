@@ -404,10 +404,10 @@ pub fn evict_chunk(
     if chunk.active_frames > 0 {
         return Ok(false);
     }
-    let bytes = match &chunk.storage {
-        ChunkStorage::Resident(body) => serialize_chunk(body),
-        ChunkStorage::Swapped(_) => return Ok(false),
+    let ChunkStorage::Resident(body) = &chunk.storage else {
+        return Ok(false);
     };
+    let bytes = serialize_chunk(body);
     if bytes.len() < store.min_bytes() {
         return Ok(false);
     }
@@ -416,11 +416,18 @@ pub fn evict_chunk(
     };
     let checksum = crc32(&bytes);
     let byte_len = bytes.len() as u32;
-    chunk.storage = ChunkStorage::Swapped(SwappedChunk {
+    chunk.storage = ChunkStorage::Swapped(Box::new(SwappedChunk {
         key: u64::from(key),
         byte_len,
         crc32: checksum,
-    });
+        roots: body
+            .consts
+            .iter()
+            .copied()
+            .filter(|v| v.is_gc_managed())
+            .collect(),
+        atoms: body.referenced_atoms().collect(),
+    }));
     Ok(true)
 }
 

@@ -507,6 +507,14 @@ pub struct ChunkBody {
     pub ctor_samples: u8,
 }
 
+impl ChunkBody {
+    pub(crate) fn referenced_atoms(&self) -> impl Iterator<Item = Atom> + '_ {
+        core::iter::once(self.name)
+            .chain(self.atoms.iter().copied())
+            .chain(self.ics.iter().map(|ic| ic.atom))
+    }
+}
+
 impl Default for ChunkBody {
     fn default() -> Self {
         Self {
@@ -536,13 +544,17 @@ pub struct SwappedChunk {
     pub key: u64,
     pub byte_len: u32,
     pub crc32: u32,
+    // Swap bytes contain arena IDs, not copies of their referents. The collector and atom
+    // reclaimer must see those IDs even when the store cannot restore the chunk yet.
+    pub(crate) roots: Box<[Value]>,
+    pub(crate) atoms: Box<[Atom]>,
 }
 
 /// Resident or swapped storage state (illegal mixed states unrepresentable).
 #[derive(Clone, Debug)]
 pub enum ChunkStorage {
     Resident(Box<ChunkBody>),
-    Swapped(SwappedChunk),
+    Swapped(Box<SwappedChunk>),
 }
 
 /// Arena slot holding a compiled chunk and its active frame pin count.
@@ -649,6 +661,27 @@ impl ChunkArena {
         self.chunks.is_empty()
     }
 
+    pub(crate) fn visit_constants(&self, visit: &mut impl FnMut(Value)) {
+        for chunk in &self.chunks {
+            let values: &[Value] = match &chunk.storage {
+                ChunkStorage::Resident(body) => &body.consts,
+                ChunkStorage::Swapped(meta) => &meta.roots,
+            };
+            for &value in values {
+                visit(value);
+            }
+        }
+    }
+
+    pub(crate) fn visit_atoms(&self, mut visit: impl FnMut(Atom)) {
+        for chunk in &self.chunks {
+            match &chunk.storage {
+                ChunkStorage::Resident(body) => body.referenced_atoms().for_each(&mut visit),
+                ChunkStorage::Swapped(meta) => meta.atoms.iter().copied().for_each(&mut visit),
+            }
+        }
+    }
+
     /// Aggregates resident bytecode and metadata counters across all chunks.
     pub fn code_stats(&self) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
         let mut blocks_run = 0usize;
@@ -659,8 +692,14 @@ impl ChunkArena {
         let mut source_map_bytes = 0usize;
         let mut other_bytes = 0usize;
         for chunk in &self.chunks {
-            let Some(body) = chunk.as_resident() else {
-                continue;
+            let body = match &chunk.storage {
+                ChunkStorage::Resident(body) => body,
+                ChunkStorage::Swapped(meta) => {
+                    other_bytes += core::mem::size_of::<SwappedChunk>()
+                        + core::mem::size_of_val(&*meta.roots)
+                        + core::mem::size_of_val(&*meta.atoms);
+                    continue;
+                }
             };
             let code_bytes = body.code.len() * core::mem::size_of::<u32>();
             if body.flags.has(ChunkFlags::HAS_RUN) {

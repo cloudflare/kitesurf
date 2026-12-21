@@ -6,7 +6,6 @@
 
 use super::Vm;
 use crate::atom::Atom;
-use crate::value::ChunkId;
 
 fn mark(live: &mut [bool], atom: Atom) {
     if atom.is_string()
@@ -55,21 +54,7 @@ impl Vm {
                 mark(&mut live, entry.atom);
             }
         }
-        for index in 1..=self.chunks.len() {
-            let Some(raw) = core::num::NonZeroU32::new(index as u32) else {
-                continue;
-            };
-            let chunk = ChunkId::new(raw);
-            if let Some(body) = self.chunks.get(chunk).and_then(|entry| entry.as_resident()) {
-                mark(&mut live, body.name);
-                for &atom in &body.atoms {
-                    mark(&mut live, atom);
-                }
-                for ic in &body.ics {
-                    mark(&mut live, ic.atom);
-                }
-            }
-        }
+        self.chunks.visit_atoms(|atom| mark(&mut live, atom));
         let freed = self.atoms.reclaim(&live);
         if freed == 0 && (min_growth == 0 || live_len != self.atoms_watermark) {
             self.atoms.note_reclaim_pass();
