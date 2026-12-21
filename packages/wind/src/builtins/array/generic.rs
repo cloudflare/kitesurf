@@ -6,7 +6,7 @@
 //! index-aware `[[HasProperty]]`, strict `[[Set]]`/`[[Delete]]`, and species.
 
 use crate::atom::Atom;
-use crate::builtins::object::{define_data, get_global, own_entry};
+use crate::builtins::object::{Desc, KeyKind, define_data, define_own, get_global, own_entry};
 use crate::builtins::proxy;
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::{R, array_len, ensure_elements, err, fresh_object};
@@ -640,6 +640,18 @@ pub(super) fn create_data_property_or_throw(
         normalize_proxy(vm, id, header);
         let desc = PropDesc::data(value, true, true, true);
         proxy::proxy_define_own_property(vm, host, id, atom, &desc)?
+    } else if let Ok(slot) = u32::try_from(index) {
+        if own_entry(vm, id, atom).is_some() {
+            define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?
+        } else {
+            define_own(
+                vm,
+                host,
+                id,
+                KeyKind::Index(slot),
+                &Desc::data(value, PropertyFlags::DEFAULT),
+            )?
+        }
     } else {
         define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?
     };

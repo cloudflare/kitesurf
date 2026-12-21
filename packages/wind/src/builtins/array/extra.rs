@@ -249,11 +249,11 @@ fn array_map(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
         vm.root_temp(this_arg);
         let len = length_of(vm, host, this)?;
         require_callable(vm, callback)?;
-        if len > MAX_ARRAY_MATERIALIZE_LEN {
-            return Err(err(ErrorKind::RangeError, "invalid array length"));
-        }
         let species = species_info(vm, host, this)?;
         let target = construct_species(vm, host, species, len)?;
+        if target.is_none() && len > MAX_ARRAY_MATERIALIZE_LEN {
+            return Err(err(ErrorKind::RangeError, "invalid array length"));
+        }
         if let Some(value) = target {
             vm.root_temp(value);
         }

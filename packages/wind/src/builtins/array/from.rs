@@ -217,6 +217,17 @@ fn from_array_like(
         vm.exit_roots(base);
         outcome?;
     }
+    let length_atom = vm.atoms.intern("length");
+    if !set_property(
+        vm,
+        host,
+        target,
+        length_atom,
+        Value::from_number(len as f64),
+        true,
+    )? {
+        return Err(err(ErrorKind::TypeError, "cannot set array length"));
+    }
     Ok(target)
 }
 
@@ -259,6 +270,80 @@ mod tests {
                 .expect("define length"),
             "4294967295"
         );
+    }
+
+    #[test]
+    fn from_array_like_sets_result_length() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "function C(arg){ this.args = arguments } C.from = Array.from; var c = C.from({length: 1, 0: \"zero\"}); c.args[0] + \":\" + c.length + \":\" + c[0]",
+                "1:1:zero",
+            ),
+            (
+                "var o = Array.from.call(Object, {length: 0}); Object.getOwnPropertyNames(o).join(\",\") + \":\" + o.length",
+                "length:0",
+            ),
+            (
+                "var d = Array.from.call(Date, [\"A\", \"B\"]); [d.length, d[0], d[1]].join(\",\")",
+                "2,A,B",
+            ),
+            (
+                "function C(){ Object.preventExtensions(this) } C.from = Array.from; try { C.from({length: 1, 0: 1}); \"no\" } catch (e) { e.constructor.name }",
+                "TypeError",
+            ),
+            (
+                "var a = Array.from({length: 2, 0: 10, 1: 20}); a.join(\",\") + \":\" + a.length",
+                "10,20:2",
+            ),
+            (
+                "var o = Array.from({length: 1, 0: \"x\"}); Object.getOwnPropertyDescriptor(o, \"length\").writable",
+                "true",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(
+                crate::eval_fresh(source).expect("eval"),
+                *expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_data_property_or_throw_overwrites_own_indices() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "function C(){ this[0] = 0; this[1] = 0 } C.from = Array.from; var c = C.from([10, 20]); [c[0], c[1], c.length].join(\",\")",
+                "10,20,2",
+            ),
+            (
+                "function C(){ this[0] = 0; this[1] = 0 } C.from = Array.from; var c = C.from({length: 2, 0: 10, 1: 20}); [c[0], c[1], c.length].join(\",\")",
+                "10,20,2",
+            ),
+            (
+                "var obj; function C2(){ obj = this; this[0]=this[1]=this[2]=this[3]=0; Object.preventExtensions(this) } C2.from = Array.from; try { C2.from([0,10,20,30]); \"no\" } catch (e) { [0,1,2,3].map(function(i){ return obj[i] }).join(\",\") + \" \" + e.constructor.name }",
+                "0,10,20,30 TypeError",
+            ),
+            (
+                "function C(){} C.from = Array.from; var c = C.from([1,2]); [c[0], c[1], c.length].join(\",\")",
+                "1,2,2",
+            ),
+            (
+                "function C(){ Object.defineProperty(this, \"0\", {value: 0, writable: false}) } C.from = Array.from; try { C.from([1]); \"no\" } catch (e) { e.constructor.name }",
+                "TypeError",
+            ),
+            (
+                "[1, , 3].map(function(x){ return x * 2 }).join(\",\")",
+                "2,,6",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(
+                crate::eval_fresh(source).expect("eval"),
+                *expected,
+                "{source}"
+            );
+        }
     }
 
     #[test]

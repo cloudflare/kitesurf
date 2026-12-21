@@ -12,6 +12,8 @@ mod generic;
 mod join;
 mod ops;
 #[cfg(test)]
+mod extra_tests;
+#[cfg(test)]
 mod ops_tests;
 
 use super::array_ops;
