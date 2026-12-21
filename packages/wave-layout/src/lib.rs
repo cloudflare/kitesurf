@@ -16,6 +16,8 @@ pub mod geometry;
 pub mod query;
 mod query_ext;
 pub mod round_grid;
+#[cfg(test)]
+mod sibling_visits;
 pub mod style_extract;
 
 use std::collections::HashMap;

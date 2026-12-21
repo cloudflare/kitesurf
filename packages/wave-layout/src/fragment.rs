@@ -611,6 +611,8 @@ impl Iterator for FragmentChildren<'_> {
     type Item = FragmentId;
     fn next(&mut self) -> Option<Self::Item> {
         let current = self.next?;
+        #[cfg(test)]
+        crate::sibling_visits::record();
         self.next = self
             .tree
             .get(current)
@@ -633,7 +635,7 @@ pub struct FragmentTree {
     node_first_fragment: FxHashMap<NodeId, FragmentId>,
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
     inline_node_fragment: FxHashMap<NodeId, FragmentId>,
-    inline_node_version: u64,
+    inline_node_log: Vec<NodeId>,
     alloc_order: Vec<FragmentId>,
 }
 
@@ -883,7 +885,7 @@ impl FragmentTree {
 
     pub fn register_inline_node(&mut self, node: NodeId, fragment: FragmentId) {
         self.inline_node_fragment.insert(node, fragment);
-        self.inline_node_version = self.inline_node_version.wrapping_add(1);
+        self.inline_node_log.push(node);
     }
 
     pub fn inline_fragment_for_node(&self, node: NodeId) -> Option<FragmentId> {
@@ -899,8 +901,7 @@ impl FragmentTree {
             glyphs: self.shaped_glyphs.len(),
             sticky: self.sticky_constraints.len(),
             grid: self.grid_infos.len(),
-            inline_nodes: self.inline_node_fragment.len(),
-            inline_version: self.inline_node_version,
+            inline_log: self.inline_node_log.len(),
         }
     }
 
@@ -921,19 +922,16 @@ impl FragmentTree {
         self.shaped_glyphs.truncate(mark.glyphs);
         self.sticky_constraints.truncate(mark.sticky);
         self.grid_infos.truncate(mark.grid);
-        let unchanged = self.inline_node_fragment.len() == mark.inline_nodes
-            && self.inline_node_version == mark.inline_version;
-        if unchanged {
-            return;
-        }
-        let stale: Vec<NodeId> = self
-            .inline_node_fragment
-            .iter()
-            .filter(|(_, frag)| self.fragments.get(frag.index()).is_none())
-            .map(|(node, _)| *node)
-            .collect();
-        for node in stale {
-            self.inline_node_fragment.remove(&node);
+        // Only a node registered since the mark can point at a freed fragment. A flex container
+        // probes each absolute child, so a scan of the whole map here is one per child.
+        for node in self.inline_node_log.drain(mark.inline_log..) {
+            let stale = self
+                .inline_node_fragment
+                .get(&node)
+                .is_some_and(|frag| self.fragments.get(frag.index()).is_none());
+            if stale {
+                self.inline_node_fragment.remove(&node);
+            }
         }
     }
 
@@ -1032,6 +1030,10 @@ impl FragmentTree {
                 }
             }
             FragmentPayload::LineRange { start, len } => {
+                // Atomic boxes are children of the fragment that owns their line. Pairing the
+                // child lists avoids searching the whole copied subtree for each of them.
+                let atoms: FxHashMap<FragmentId, FragmentId> =
+                    src.children(src_id).zip(self.children(new_id)).collect();
                 let start = start as usize;
                 let lines = src
                     .lines
@@ -1049,7 +1051,8 @@ impl FragmentTree {
                     let mut new_items: SmallVec<[LineItem; 4]> =
                         SmallVec::with_capacity(items.len());
                     for item in items {
-                        new_items.push(self.remap_line_item(src, item, mapping, &mut nodes));
+                        let copy = self.remap_line_item(src, item, &atoms, mapping, &mut nodes);
+                        new_items.push(copy);
                     }
                     let (item_start, item_len) = self.push_line_items(&new_items);
                     copied.item_start = item_start;
@@ -1066,7 +1069,6 @@ impl FragmentTree {
                 for node in nodes {
                     self.register_inline_node(node, new_id);
                 }
-                let _ = src_id;
             }
         }
     }
@@ -1075,6 +1077,7 @@ impl FragmentTree {
         &mut self,
         src: &FragmentTree,
         item: &LineItem,
+        atoms: &FxHashMap<FragmentId, FragmentId>,
         mapping: &[(FragmentId, FragmentId)],
         nodes: &mut SmallVec<[NodeId; 4]>,
     ) -> LineItem {
@@ -1107,7 +1110,8 @@ impl FragmentTree {
                 if let Some(node) = src.get(*fragment_id).and_then(|f| f.node_id) {
                     nodes.push(node);
                 }
-                if let Some(mapped) = map_fragment(mapping, *fragment_id) {
+                let mapped = atoms.get(fragment_id).copied();
+                if let Some(mapped) = mapped.or_else(|| map_fragment(mapping, *fragment_id)) {
                     *fragment_id = mapped;
                 }
             }
@@ -1318,6 +1322,17 @@ impl FragmentTree {
             parent_fragment.last_child = Some(child);
         }
     }
+    /// Relink `parent` to exactly `children`, so a caller that merges fragments between its
+    /// siblings pays one pass instead of a search through the list for each of them.
+    pub fn set_children(&mut self, parent: FragmentId, children: &[FragmentId]) {
+        if let Some(fragment) = self.get_mut(parent) {
+            fragment.first_child = None;
+            fragment.last_child = None;
+        }
+        for &child in children {
+            self.append_child(parent, child);
+        }
+    }
     #[inline]
     pub fn get(&self, id: FragmentId) -> Option<&Fragment> {
         self.fragments.get(id.index())
@@ -1474,8 +1489,7 @@ pub struct FragmentMark {
     glyphs: usize,
     sticky: usize,
     grid: usize,
-    inline_nodes: usize,
-    inline_version: u64,
+    inline_log: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1630,7 +1644,7 @@ impl LayoutCache {
 mod tests {
     use super::{
         CachedRare, DetailedGridInfo, Fragment, FragmentGlyph, FragmentInit, FragmentPayload,
-        FragmentTree, LayoutCache, LineBox, StickyConstraint, DEFAULT_CACHE_CAP,
+        FragmentTree, LayoutCache, LineBox, LineItem, StickyConstraint, DEFAULT_CACHE_CAP,
     };
     use crate::geometry::{PhysicalEdges, PhysicalRect};
     use crate::{BoxId, FragmentId, LayoutCacheEntry};
@@ -1858,6 +1872,34 @@ mod tests {
         assert!(copy.has_transforms());
         copy.set_transform(new_child, None, [0.5, 0.5]);
         assert!(!copy.has_transforms());
+    }
+    #[test]
+    fn copied_lines_point_at_the_copied_atomic_boxes() {
+        let atom = |fragment_id| LineItem::AtomicBox {
+            fragment_id,
+            x: 0.0,
+            y: 0.0,
+        };
+        let mut tree = FragmentTree::new();
+        let root = tree.alloc_fragment(empty_fragment(0, None));
+        let first = tree.alloc_fragment(empty_fragment(1, None));
+        let second = tree.alloc_fragment(empty_fragment(2, None));
+        tree.set_children(root, &[first, second]);
+        let (item_start, item_len) = tree.push_line_items(&[atom(second), atom(first)]);
+        let (start, len) = tree.push_lines([LineBox {
+            item_start,
+            item_len,
+            ..Default::default()
+        }]);
+        let fragment = tree.get_mut(root).expect("root");
+        fragment.set_payload(FragmentPayload::LineRange { start, len });
+        let mut copy = FragmentTree::new();
+        copy.alloc_fragment(empty_fragment(9, None));
+        let (new_root, _) = copy.copy_subtree_from(&tree, root).expect("copy");
+        let children: Vec<FragmentId> = copy.children(new_root).collect();
+        let lines = copy.lines_for(copy.get(new_root).expect("copied root"));
+        let items = copy.line_items(&lines[0]);
+        assert_eq!(items, &[atom(children[1]), atom(children[0])]);
     }
     #[test]
     fn replace_fragment_content_detaches_old_children() {

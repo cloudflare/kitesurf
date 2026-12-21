@@ -508,6 +508,8 @@ impl Iterator for BoxChildren<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let current = self.next?;
+        #[cfg(test)]
+        crate::sibling_visits::record();
         self.next = self.tree.get(current).and_then(|b| b.next_sibling);
         Some(current)
     }

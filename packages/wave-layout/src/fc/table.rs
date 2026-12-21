@@ -7,6 +7,7 @@
 use crate::box_tree::{BoxKind, BoxNode, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::block::{ratio_border_box, solve_auto_margins};
+use crate::fc::replaced_oof::{attach_in_tree_order, place_oof_candidates, PlacedOof};
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, LayoutCache};
 use crate::geometry::{
@@ -18,6 +19,7 @@ use crate::style_extract::{
     OverflowMode, PositionKind, TableLayoutMode, VerticalAlign,
 };
 use crate::{BoxId, FragmentId};
+use rustc_hash::FxHashMap;
 use style::values::computed::{BorderSideWidth, BorderStyle as StyloBorderStyle, Visibility};
 use wave_dom::{Document, NodeId};
 type Ctx<'a> = LayoutCtx<'a>;
@@ -629,18 +631,19 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         let frag = temp_ctx.layout_child(temp_cell, child, &mut exclusions);
         let temp_oofs = std::mem::take(&mut temp_ctx.oof_candidates);
         drop(temp_ctx);
+        let sources: FxHashMap<BoxId, BoxId> = map.into_iter().map(|(src, temp)| (temp, src)).collect();
         let mut stack = vec![frag];
         while let Some(id) = stack.pop() {
             let children: Vec<FragmentId> = self.ctx.fragments.children(id).collect();
             if let Some(fragment) = self.ctx.fragments.get_mut(id) {
-                if let Some((src, _)) = map.iter().find(|(_, temp)| *temp == fragment.box_id) {
+                if let Some(src) = sources.get(&fragment.box_id) {
                     fragment.box_id = *src;
                 }
             }
             stack.extend(children);
         }
         for mut candidate in temp_oofs {
-            if let Some((src, _)) = map.iter().find(|(_, temp)| *temp == candidate.box_id) {
+            if let Some(src) = sources.get(&candidate.box_id) {
                 candidate.box_id = *src;
             }
             self.ctx.oof_candidates.push(candidate);
@@ -1302,6 +1305,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     };
     let parts = allocate_part_fragments(run.ctx, boxes, &st, grid_frag, &cell_rects, top_total, sy);
     let mut table_baseline: Option<f32> = None;
+    // Every positioned row and group puts its boxes in this one table fragment, so ordering
+    // them per row would scan all the other rows once for each.
+    let mut claimed = Vec::new();
     let mut row_idx = 0;
     while row_idx < st.rows.len() {
         let gid = st.rows[row_idx].1;
@@ -1407,17 +1413,18 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 }
             }
             if row_style.is_some_and(|s| s.is_abs_cb()) {
-                claim_oof(&mut run, row_oof_mark, table_frag, parts.row_rects[r], space);
+                claim_oof(&mut run, &mut claimed, row_oof_mark, table_frag, parts.row_rects[r], space);
             }
         }
         if let Some(gid) = gid {
             if style_of(boxes, gid).is_some_and(|s| s.is_abs_cb()) {
                 let area = parts.group_rects.get(row_idx).copied().unwrap_or_default();
-                claim_oof(&mut run, group_oof_mark, table_frag, area, space);
+                claim_oof(&mut run, &mut claimed, group_oof_mark, table_frag, area, space);
             }
         }
         row_idx = end;
     }
+    attach_in_tree_order(run.ctx, table_frag, &claimed);
     let grid_border_bottom = grid_border_top + grid_border_h;
     let height = grid_border_bottom + bottom_total;
     place_captions(run.ctx, table_frag, &top_caps, 0.0, 0.0);
@@ -1768,11 +1775,11 @@ fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, g
     out
 }
 #[rustfmt::skip]
-fn claim_oof(run: &mut Run<'_, '_, '_>, mark: usize, cb_frag: FragmentId, area: PhysicalRect, space: &ConstraintSpace) {
+fn claim_oof(run: &mut Run<'_, '_, '_>, claimed: &mut Vec<PlacedOof>, mark: usize, cb_frag: FragmentId, area: PhysicalRect, space: &ConstraintSpace) {
     if mark >= run.ctx.oof_candidates.len() { return; }
     let viewport = run.ctx.doc.map_or(PhysicalSize { width: space.available.inline, height: space.available.block }, |d| PhysicalSize { width: d.viewport().width, height: d.viewport().height });
     let owned: Vec<_> = run.ctx.oof_candidates.drain(mark..).collect();
-    crate::fc::replaced_oof::layout_oof_candidates(run.ctx, cb_frag, area, viewport, owned);
+    claimed.extend(place_oof_candidates(run.ctx, cb_frag, area, viewport, owned));
 }
 #[rustfmt::skip]
 fn record_sticky(ctx: &mut Ctx<'_>, frag: FragmentId, style: &BoxStyle, cb_frag: FragmentId, cb_rect: PhysicalRect, scroll: Option<FragmentId>) {

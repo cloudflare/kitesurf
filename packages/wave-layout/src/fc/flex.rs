@@ -960,15 +960,7 @@ mod helpers {
         let root = ctx.boxes.root() == Some(box_id);
         if !style.is_abs_cb() && !root { return false; }
         let fixed_cb = style.is_fixed_cb() || root;
-        let mut owned = Vec::new();
-        let mut idx = oof_mark;
-        while idx < ctx.oof_candidates.len() {
-            if !ctx.oof_candidates[idx].is_fixed || fixed_cb {
-                owned.push(ctx.oof_candidates.remove(idx));
-            } else {
-                idx += 1;
-            }
-        }
+        let owned = ctx.take_oof_candidates(oof_mark, fixed_cb);
         if owned.is_empty() { return false; }
         let cb_padding_rect = PhysicalRect {
             x: border[3], y: border[0],
