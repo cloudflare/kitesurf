@@ -4,7 +4,10 @@
 
 //! CSS Lists and Counters Level 3 scoping, formatting, and list markers.
 
-use wave_dom::NodeId;
+use rustc_hash::FxHashMap;
+use wave_dom::{Document, NodeId};
+
+const MAX_ALIAS_CHAIN: usize = 8;
 
 /// A single counter operation applied to an element in tree order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +101,54 @@ pub fn format_marker(style: &MarkerStyle, ordinal: i32) -> Option<String> {
         MarkerStyle::BuiltIn(CounterStyleKind::DisclosureOpen) => Some("\u{25BE} ".to_owned()),
         MarkerStyle::BuiltIn(CounterStyleKind::DisclosureClosed) => Some("\u{25B8} ".to_owned()),
         MarkerStyle::BuiltIn(kind) => Some(format!("{}. ", format_counter_value(ordinal, *kind))),
+    }
+}
+
+/// Author `@counter-style` rules whose only descriptor is `system: extends`, folded from the
+/// per-sheet aliases wave-dom keeps because Stylo's Servo build drops the at-rule.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CounterStyleAliases {
+    bases: FxHashMap<String, String>,
+}
+
+impl CounterStyleAliases {
+    /// Fold the document's alias rules in cascade order, so a later rule or tombstone replaces
+    /// an earlier rule of the same name.
+    pub(crate) fn from_document(doc: &Document) -> Self {
+        let mut aliases = Self::default();
+        doc.for_each_counter_style_alias(|name, base| aliases.set(name, base));
+        aliases
+    }
+
+    fn set(&mut self, name: &str, base: Option<&str>) {
+        if let Some(base) = base {
+            self.bases.insert(name.to_owned(), style_name_key(base));
+        } else {
+            self.bases.remove(name);
+        }
+    }
+
+    /// The built-in style `name` extends through at most `MAX_ALIAS_CHAIN` aliases; `None` when
+    /// the chain is longer, cycles, or ends at a style Wave does not implement.
+    pub(crate) fn resolve(&self, name: &str) -> Option<CounterStyleKind> {
+        let mut base = self.bases.get(name)?;
+        for _ in 0..MAX_ALIAS_CHAIN {
+            let Some(next) = self.bases.get(base) else {
+                let kind = CounterStyleKind::from_name(base)?;
+                return (kind != CounterStyleKind::None).then_some(kind);
+            };
+            base = next;
+        }
+        None
+    }
+}
+
+/// Lowercase a predefined `extends` target as Stylo lowercases predefined names, so a target
+/// written in any case meets the rule names and `list-style-type` values Stylo produced.
+fn style_name_key(name: &str) -> String {
+    match CounterStyleKind::from_name(name) {
+        Some(_) => name.to_ascii_lowercase(),
+        None => name.to_owned(),
     }
 }
 
@@ -525,7 +576,7 @@ fn alpha(value: i32, base: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::CounterStyleKind as Style;
-    use super::{format_counter_value, MarkerStyle};
+    use super::{format_counter_value, CounterStyleAliases, MarkerStyle};
 
     #[test]
     fn predefined_styles_and_ranges() {
@@ -547,5 +598,24 @@ mod tests {
     fn marker_fallback_for_unknown_name() {
         let style = MarkerStyle::from_name("not-a-counter-style");
         assert_eq!(super::format_marker(&style, 1).as_deref(), Some("□"));
+    }
+
+    #[test]
+    fn extends_aliases_resolve_through_bounded_chains() {
+        let mut aliases = CounterStyleAliases::default();
+        aliases.set("my-circle", Some("Circle"));
+        aliases.set("outer", Some("my-circle"));
+        aliases.set("lower-roman", Some("Upper-Roman"));
+        aliases.set("loop-a", Some("loop-b"));
+        aliases.set("loop-b", Some("loop-a"));
+        aliases.set("unimplemented", Some("hebrew"));
+        aliases.set("dropped", Some("disc"));
+        aliases.set("dropped", None);
+        assert_eq!(aliases.resolve("my-circle"), Some(Style::Circle));
+        assert_eq!(aliases.resolve("outer"), Some(Style::Circle));
+        assert_eq!(aliases.resolve("lower-roman"), Some(Style::UpperRoman));
+        for name in ["loop-a", "unimplemented", "dropped", "undefined"] {
+            assert_eq!(aliases.resolve(name), None, "{name}");
+        }
     }
 }
