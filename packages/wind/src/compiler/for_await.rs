@@ -479,7 +479,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_get_prop_atom(
+    pub(crate) fn emit_get_prop_atom(
         &mut self,
         dst: u8,
         object: u8,

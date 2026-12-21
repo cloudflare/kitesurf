@@ -24,22 +24,6 @@ pub(super) struct IterState {
 }
 
 impl<'a> Compiler<'a> {
-    pub(crate) fn get_prop_ic(
-        &mut self,
-        dst: u8,
-        obj: u8,
-        atom: Atom,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let slot = self.ic_slot(atom).ok_or_else(|| {
-            JsError::new(
-                crate::error::ErrorKind::InternalError,
-                "missing inline cache slot",
-            )
-        })?;
-        self.emit_abc(Opcode::GetPropIc, dst, obj, slot, span);
-        Ok(())
-    }
     fn call0_into(&mut self, callee: u8, receiver: u8, dst: u8, span: Span) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(2, span)?;
@@ -207,12 +191,12 @@ impl<'a> Compiler<'a> {
         self.emit_abx(Opcode::GetGlobalIc, global, symbol_idx, span);
         let sym = self.alloc_temp(span)?;
         let iter_atom = self.atoms.intern("iterator");
-        self.get_prop_ic(sym, global, iter_atom, span)?;
+        self.emit_get_prop_atom(sym, global, iter_atom, span)?;
         let method = self.alloc_temp(span)?;
         self.emit_abc(Opcode::GetElem, method, source, sym, span);
         self.call0_into(method, source, iter, span)?;
         let next_atom = self.atoms.intern("next");
-        self.get_prop_ic(next, iter, next_atom, span)?;
+        self.emit_get_prop_atom(next, iter, next_atom, span)?;
         self.free_temps(mark);
         let state = IterState { iter, next, done };
         self.push_yield_cleanup(super::stmt::YieldCleanup::Iterator(state));
@@ -234,7 +218,7 @@ impl<'a> Compiler<'a> {
         self.call0_into(iter.next, iter.iter, step, span)?;
         let done_atom = self.atoms.intern("done");
         let done_val = self.alloc_temp(span)?;
-        self.get_prop_ic(done_val, step, done_atom, span)?;
+        self.emit_get_prop_atom(done_val, step, done_atom, span)?;
         let not_done = self.new_label();
         let finished = self.new_label();
         self.emit_jmp_if_false_label(done_val, not_done, span);
@@ -242,7 +226,7 @@ impl<'a> Compiler<'a> {
         self.emit_jmp_label(finished, span);
         self.bind_label(not_done);
         let value_atom = self.atoms.intern("value");
-        self.get_prop_ic(val_reg, step, value_atom, span)?;
+        self.emit_get_prop_atom(val_reg, step, value_atom, span)?;
         self.bind_label(finished);
         self.bind_label(try_end);
         self.ctx_mut().handlers_pending.push(PendingHandler {
@@ -271,7 +255,7 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let return_atom = self.atoms.intern("return");
         let ret = self.alloc_temp(span)?;
-        self.get_prop_ic(ret, iter.iter, return_atom, span)?;
+        self.emit_get_prop_atom(ret, iter.iter, return_atom, span)?;
         let skip_call = self.new_label();
         self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, ret, skip_call, span);
         let result = self.alloc_temp(span)?;
@@ -299,7 +283,7 @@ impl<'a> Compiler<'a> {
         self.bind_label(try_start);
         let return_atom = self.atoms.intern("return");
         let ret = self.alloc_temp(span)?;
-        self.get_prop_ic(ret, iter.iter, return_atom, span)?;
+        self.emit_get_prop_atom(ret, iter.iter, return_atom, span)?;
         let skip_call = self.new_label();
         self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, ret, skip_call, span);
         let result = self.alloc_temp(span)?;

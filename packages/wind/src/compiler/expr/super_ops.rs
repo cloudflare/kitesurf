@@ -578,7 +578,7 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         match key {
-            ExcludedKey::Atom(atom) => self.get_prop_ic(dst, obj, atom, span),
+            ExcludedKey::Atom(atom) => self.emit_get_prop_atom(dst, obj, atom, span),
             ExcludedKey::Reg(reg) => {
                 self.emit_abc(Opcode::GetElem, dst, obj, reg, span);
                 Ok(())
