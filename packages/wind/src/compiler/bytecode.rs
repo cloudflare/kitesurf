@@ -152,6 +152,9 @@ pub enum BinaryConstOp {
     StrictEq = 11,
     Lt = 12,
     Le = 13,
+    /// `ToNumeric(left) - right` for `++`/`--`, which must not concatenate strings or mix
+    /// BigInts like `+`; subtracting 0 is ToNumeric alone and keeps -0.
+    NumericSub = 14,
 }
 
 /// Header flag marking a `BinaryConst` whose constant is the left operand.
@@ -176,6 +179,7 @@ impl BinaryConstOp {
             11 => Self::StrictEq,
             12 => Self::Lt,
             13 => Self::Le,
+            14 => Self::NumericSub,
             _ => return None,
         })
     }

@@ -1,0 +1,80 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use crate::error::ErrorKind;
+
+fn eval(source: &str) -> String {
+    crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+#[test]
+fn bigint_member_updates_step_by_one_n() {
+    let source = "var o = { p: 1n }, k = 'p'; \
+        var r = [o.p++, o.p, ++o.p, o.p--, --o.p, o[k]++, ++o[k], o[k]--, --o[k], o.p]; \
+        r.join() + ':' + typeof r[0] + typeof o.p";
+    assert_eq!(eval(source), "1,2,3,3,1,1,3,3,1,1:bigintbigint");
+    let source = "class C { #x = 1n; run() { return [this.#x++, ++this.#x, this.#x--]; } } \
+        new C().run().join()";
+    assert_eq!(eval(source), "1,3,3");
+}
+
+#[test]
+fn bigint_super_updates_step_by_one_n_and_convert_keys_once() {
+    let source = "class A { get x() { this.log.push('get'); return this.v; } \
+            set x(v) { this.log.push('set'); this.v = v; } } \
+        class B extends A { run(k) { return [super.x++, ++super.x, super[k]--, --super[k]]; } } \
+        var b = new B(); b.log = []; b.v = 1n; \
+        var r = b.run({ toString() { b.log.push('key'); return 'x'; } }); \
+        r.join() + ':' + b.v + ':' + typeof b.v + ':' + b.log.join()";
+    assert_eq!(
+        eval(source),
+        "1,3,3,1:1:bigint:get,set,get,set,key,get,set,key,get,set"
+    );
+}
+
+#[test]
+fn member_updates_convert_old_value_with_to_numeric_once() {
+    let source = "var calls = 0; \
+        var o = { s: '5', t: '5', d: new Date(5), n: null, u: undefined, b: true, z: -0, \
+            v: { valueOf() { calls++; return 41n; } } }; \
+        var r = [o.s++, typeof o.s, o.s, ++o.t, o.d++, o.d, o.n++, o.u--, o.b++, \
+            Object.is(o.z--, -0), o.z, o.v++, typeof o.v, o.v, calls]; \
+        r.join()";
+    assert_eq!(
+        eval(source),
+        "5,number,6,6,5,6,0,NaN,1,true,-1,41,bigint,42,1"
+    );
+    let error = crate::eval_fresh("var o = { v: Symbol(), w: 1n }; o.v++").expect_err("symbol");
+    assert_eq!(error.kind, ErrorKind::TypeError);
+}
+
+#[test]
+fn member_updates_evaluate_object_key_and_accessors_once() {
+    let source = "var log = [], v = 10n; \
+        var o = { get p() { log.push('get'); return v; }, set p(x) { log.push('set'); v = x; } }; \
+        function obj() { log.push('obj'); return o; } \
+        var key = { toString() { log.push('key'); return 'p'; } }; \
+        var r = [obj()[key]++, --obj()[key]]; \
+        r.join() + ':' + v + ':' + log.join()";
+    assert_eq!(eval(source), "10,10:10:obj,key,get,set,obj,key,get,set");
+}
+
+#[test]
+fn with_rewrite_skips_numeric_update_operands() {
+    for count in 28..=40 {
+        let keys = (0..count).map(|i| format!("'k{i}'")).collect::<Vec<_>>();
+        let script = format!(
+            "var keys = [{}], box = {{ n: 1n }}; with (box) {{ n++; }} String(box.n)",
+            keys.join(",")
+        );
+        assert_eq!(eval(&script), "2");
+    }
+}
+
+#[test]
+fn compound_member_addition_keeps_plus_semantics() {
+    assert_eq!(eval("var o = { s: '5', b: 1n }; o.s += 1; o.s"), "51");
+    let error = crate::eval_fresh("var o = { b: 1n }; o.b += 1").expect_err("mixed add");
+    assert_eq!(error.kind, ErrorKind::TypeError);
+}

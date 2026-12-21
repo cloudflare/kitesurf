@@ -571,6 +571,37 @@ pub(crate) fn sub_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
     OpResult::Value(Value::from_number(a - b))
 }
 
+pub(crate) fn numeric_sub_slow(
+    vm: &mut Vm,
+    host: Host<'_>,
+    left: Value,
+    right: Value,
+    pc: u32,
+) -> Op {
+    let left = match primitive_arg(vm, host, left, PrimitiveHint::Number, pc) {
+        Ok(value) => value,
+        Err(result) => return result,
+    };
+    if let Some(id) = left.as_bigint() {
+        let Some(step) = right.as_i32() else {
+            return bigint_mix_error(vm, pc);
+        };
+        if step == 0 {
+            return OpResult::Value(left);
+        }
+        let Some(big) = vm.heap.bigint(id) else {
+            return bigint_mix_error(vm, pc);
+        };
+        let result = big - step;
+        return OpResult::Value(store_bigint(vm, result));
+    }
+    let (a, b) = match number_pair(vm, host, left, right, pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
+    };
+    OpResult::Value(Value::from_number(a - b))
+}
+
 pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
     let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,

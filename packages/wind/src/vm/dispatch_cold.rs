@@ -586,7 +586,7 @@ pub(super) fn fast_mul_imm(left: Value, imm: i32) -> Option<Value> {
 pub(super) fn fast_binary_const(op: BinaryConstOp, left: Value, right: Value) -> Option<Value> {
     match op {
         BinaryConstOp::Add => fast_add(left, right),
-        BinaryConstOp::Sub => fast_sub(left, right),
+        BinaryConstOp::Sub | BinaryConstOp::NumericSub => fast_sub(left, right),
         BinaryConstOp::Mul => fast_mul(left, right),
         BinaryConstOp::Div => {
             if left.is_number() && right.is_number() {
@@ -622,6 +622,7 @@ pub(super) fn binary_const_slow(
     match op {
         BinaryConstOp::Add => ops::add_slow(vm, host, left, right, pc),
         BinaryConstOp::Sub => ops::sub_slow(vm, host, left, right, pc),
+        BinaryConstOp::NumericSub => ops::numeric_sub_slow(vm, host, left, right, pc),
         BinaryConstOp::Mul => ops::mul_slow(vm, host, left, right, pc),
         BinaryConstOp::Div => ops::div_slow(vm, host, left, right, pc),
         BinaryConstOp::Mod => ops::mod_slow(vm, host, left, right, pc),
