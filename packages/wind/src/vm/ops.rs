@@ -717,24 +717,7 @@ pub(crate) fn pow_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         Ok(pair) => pair,
         Err(result) => return result,
     };
-    let result = js_pow(a, b);
-    OpResult::Value(Value::from_number(result))
-}
-
-fn js_pow(base: f64, exponent: f64) -> f64 {
-    if exponent.is_nan() {
-        return f64::NAN;
-    }
-    if exponent == 0.0 {
-        return 1.0;
-    }
-    if base.is_nan() {
-        return f64::NAN;
-    }
-    if exponent.abs() % 2.0 == 1.0 && base == 0.0 {
-        return if base.is_sign_negative() { -0.0 } else { 0.0 };
-    }
-    base.powf(exponent)
+    OpResult::Value(Value::from_number(crate::builtins::math_ops::pow(a, b)))
 }
 
 pub(crate) fn lt_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {

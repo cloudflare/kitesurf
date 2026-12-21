@@ -4,6 +4,7 @@
 
 //! Compile-time constant folding helpers shared by the destination emitter.
 
+use crate::builtins::number_ops::to_int32;
 use crate::parser::ast::{BinaryOp, UnaryOp};
 use crate::value::Value;
 
@@ -21,12 +22,26 @@ fn const_to_i32(value: Value) -> Option<i32> {
     if value.is_i32() {
         return Some(value.as_i32_unchecked());
     }
-    let number = const_number(value)?;
-    if !number.is_finite() || number == 0.0 {
-        return Some(0);
+    const_number(value).map(to_int32)
+}
+
+/// Whether two constants that are not strings are equal under `==`, or `===` when `strict`.
+pub(crate) fn const_equals(left: Value, right: Value, strict: bool) -> bool {
+    if left.is_nullish() || right.is_nullish() {
+        return if strict {
+            left == right
+        } else {
+            left.is_nullish() && right.is_nullish()
+        };
     }
-    let modulo = number.trunc().rem_euclid(4_294_967_296.0);
-    Some(modulo as u32 as i32)
+    if strict && left.as_bool().is_some() != right.as_bool().is_some() {
+        return false;
+    }
+    let number = |value: Value| match value.as_bool() {
+        Some(flag) => Some(f64::from(u8::from(flag))),
+        None => const_number(value),
+    };
+    number(left) == number(right)
 }
 
 pub(crate) fn eval_const_unary(op: UnaryOp, value: Value) -> Option<Value> {
@@ -73,9 +88,9 @@ pub(crate) fn eval_const_binary(op: BinaryOp, left: Value, right: Value) -> Opti
             )),
             BinaryOp::Ushr => {
                 let shift = const_to_i32(right)? as u32 & 31;
-                Some(Value::from_i32(
-                    ((const_to_i32(left)? as u32) >> shift) as i32,
-                ))
+                Some(Value::from_number(f64::from(
+                    (const_to_i32(left)? as u32) >> shift,
+                )))
             }
             BinaryOp::BitAnd => Some(Value::from_i32(const_to_i32(left)? & const_to_i32(right)?)),
             BinaryOp::BitOr => Some(Value::from_i32(const_to_i32(left)? | const_to_i32(right)?)),
@@ -90,11 +105,26 @@ pub(crate) fn eval_const_binary(op: BinaryOp, left: Value, right: Value) -> Opti
         };
     }
     if op == BinaryOp::StrictEq {
-        return Some(if left.to_bits() == right.to_bits() {
+        return Some(if const_equals(left, right, true) {
             Value::TRUE
         } else {
             Value::FALSE
         });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn folded_operators_match_the_language() {
+        let source = "[0==null, null==undefined, 0===false, 1===true, 1==true, null!==0, \
+            NaN===NaN, -1>>>0, -1>>>28, 0**-1, (-0)**-1, (-0)**-2, 1**(1/0), 2**10].join()";
+        let expected = "false,true,false,false,true,true,false,4294967295,15,\
+            Infinity,-Infinity,Infinity,NaN,1024";
+        for prefix in ["", "[...[]]; "] {
+            let got = crate::eval_fresh(&format!("{prefix}{source}")).expect("eval");
+            assert_eq!(got, expected, "{prefix:?}");
+        }
+    }
 }

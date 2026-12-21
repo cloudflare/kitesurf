@@ -935,7 +935,7 @@ math_unary_fn!(math_round, round);
 fn math_pow(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let base = to_num(vm, arg(args, 0))?;
     let exponent = to_num(vm, arg(args, 1))?;
-    Ok(Value::from_number(base.powf(exponent)))
+    Ok(Value::from_number(math_ops::pow(base, exponent)))
 }
 
 fn math_minmax(vm: &mut Vm, args: &[Value], min: bool) -> R<Value> {

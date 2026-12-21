@@ -4,7 +4,9 @@
 
 //! Constant values, operator mapping, folding, and arrow lookahead helpers.
 
+use crate::builtins::{math_ops, number_ops::to_int32};
 use crate::compiler::bytecode::{BINARY_CONST_LEFT, BinaryConstOp, Opcode};
+use crate::compiler::const_fold::const_equals;
 use crate::value::Value;
 
 use super::lexer::P;
@@ -174,14 +176,6 @@ fn cv_number(cv: &CV) -> Option<f64> {
     }
 }
 
-fn to_int32(number: f64) -> i32 {
-    if !number.is_finite() || number == 0.0 {
-        return 0;
-    }
-    let wrapped = number.trunc().rem_euclid(4_294_967_296.0);
-    wrapped as u32 as i32
-}
-
 fn truthy(cv: &CV) -> bool {
     match cv {
         CV::Num(n) => *n != 0.0 && !n.is_nan(),
@@ -224,6 +218,11 @@ pub(super) fn fold_binary(op: Op, left: &CV, right: &CV) -> Option<CV> {
             _ => return None,
         });
     }
+    if matches!(op, Op::Eq | Op::Neq | Op::StrictEq | Op::StrictNeq) {
+        let strict = matches!(op, Op::StrictEq | Op::StrictNeq);
+        let equal = const_equals(cv_value(left)?, cv_value(right)?, strict);
+        return Some(CV::Bool(equal == matches!(op, Op::Eq | Op::StrictEq)));
+    }
     let (a, b) = (cv_number(left)?, cv_number(right)?);
     Some(match op {
         Op::Add => CV::Num(a + b),
@@ -231,15 +230,13 @@ pub(super) fn fold_binary(op: Op, left: &CV, right: &CV) -> Option<CV> {
         Op::Mul => CV::Num(a * b),
         Op::Div => CV::Num(a / b),
         Op::Mod => CV::Num(a % b),
-        Op::Exp => CV::Num(a.powf(b)),
+        Op::Exp => CV::Num(math_ops::pow(a, b)),
         Op::Shl => CV::Num(to_int32(a).wrapping_shl(to_int32(b) as u32 & 31) as f64),
         Op::Shr => CV::Num(to_int32(a).wrapping_shr(to_int32(b) as u32 & 31) as f64),
-        Op::Ushr => CV::Num(((to_int32(a) as u32) >> (to_int32(b) as u32 & 31)) as i32 as f64),
+        Op::Ushr => CV::Num(f64::from((to_int32(a) as u32) >> (to_int32(b) as u32 & 31))),
         Op::BitAnd => CV::Num((to_int32(a) & to_int32(b)) as f64),
         Op::BitOr => CV::Num((to_int32(a) | to_int32(b)) as f64),
         Op::BitXor => CV::Num((to_int32(a) ^ to_int32(b)) as f64),
-        Op::StrictEq | Op::Eq => CV::Bool(a == b),
-        Op::StrictNeq | Op::Neq => CV::Bool(a != b),
         Op::Lt => CV::Bool(a < b),
         Op::Le => CV::Bool(a <= b),
         Op::Gt => CV::Bool(a > b),

@@ -921,7 +921,8 @@ pub(crate) const COMPUTED_FROZEN_DATA: u32 = 3;
 
 mod fold;
 pub(crate) use fold::Folded;
-use fold::{apply_binary_const, const_number, regexp_flag_units, to_int32};
+use crate::builtins::number_ops::to_int32;
+use fold::{apply_binary_const, const_number, regexp_flag_units};
 
 #[cfg(test)]
 mod tests {

@@ -6,7 +6,10 @@
 
 use smallvec::SmallVec;
 
+use crate::builtins::{math_ops, number_ops::to_int32};
+use crate::compiler::const_fold::const_equals;
 use crate::parser::ast::{BinaryOp, RegExpFlags};
+use crate::value::Value;
 
 pub(crate) enum Folded {
     Number(f64),
@@ -16,13 +19,15 @@ pub(crate) enum Folded {
     Str(SmallVec<[u16; 16]>),
 }
 
-pub(super) fn to_int32(number: f64) -> i32 {
-    if !number.is_finite() || number == 0.0 {
-        return 0;
-    }
-    let truncated = number.trunc();
-    let wrapped = truncated.rem_euclid(4294967296.0);
-    wrapped as u32 as i32
+fn const_value(value: &Folded) -> Option<Value> {
+    Some(match value {
+        Folded::Number(n) => Value::from_number(*n),
+        Folded::Bool(true) => Value::TRUE,
+        Folded::Bool(false) => Value::FALSE,
+        Folded::Null => Value::NULL,
+        Folded::Undefined => Value::UNDEFINED,
+        Folded::Str(_) => return None,
+    })
 }
 
 pub(super) fn const_number(value: &Folded) -> Option<f64> {
@@ -53,6 +58,11 @@ pub(super) fn apply_binary_const(op: BinaryOp, left: &Folded, right: &Folded) ->
             _ => None,
         };
     }
+    if matches!(op, Eq | Neq | StrictEq | StrictNeq) {
+        let strict = matches!(op, StrictEq | StrictNeq);
+        let equal = const_equals(const_value(left)?, const_value(right)?, strict);
+        return Some(Folded::Bool(equal == matches!(op, Eq | StrictEq)));
+    }
     let (Some(a), Some(b)) = (const_number(left), const_number(right)) else {
         return None;
     };
@@ -62,20 +72,18 @@ pub(super) fn apply_binary_const(op: BinaryOp, left: &Folded, right: &Folded) ->
         Mul => a * b,
         Div => a / b,
         Mod => a % b,
-        Exp => a.powf(b),
+        Exp => math_ops::pow(a, b),
         Shl => (to_int32(a).wrapping_shl(to_int32(b) as u32 & 31)) as f64,
         Shr => (to_int32(a).wrapping_shr(to_int32(b) as u32 & 31)) as f64,
         Ushr => ((to_int32(a) as u32).wrapping_shr(to_int32(b) as u32 & 31)) as f64,
         BitAnd => (to_int32(a) & to_int32(b)) as f64,
         BitOr => (to_int32(a) | to_int32(b)) as f64,
         BitXor => (to_int32(a) ^ to_int32(b)) as f64,
-        StrictEq | Eq => return Some(Folded::Bool(a == b)),
-        StrictNeq | Neq => return Some(Folded::Bool(a != b)),
         Lt => return Some(Folded::Bool(a < b)),
         Le => return Some(Folded::Bool(a <= b)),
         Gt => return Some(Folded::Bool(a > b)),
         Ge => return Some(Folded::Bool(a >= b)),
-        In | Instanceof => return None,
+        Eq | Neq | StrictEq | StrictNeq | In | Instanceof => return None,
     };
     Some(Folded::Number(value))
 }
