@@ -1346,6 +1346,7 @@ fn paint_text_run<S: PaintSink>(
         glyph_len,
         source_end,
         x,
+        y,
         width,
         is_rtl,
         is_vertical,
@@ -1357,11 +1358,18 @@ fn paint_text_run<S: PaintSink>(
     let start = *glyph_start as usize;
     let end = start.saturating_add(*glyph_len as usize);
     let source = tree.glyphs().get(start..end).unwrap_or(&[]);
-    let (bx, by) = (
-        ctx.abs_origin.x + *x,
-        ctx.abs_origin.y + line.rect.y + line.baseline,
-    );
     let vert = *is_vertical;
+    let (bx, by) = if vert {
+        (
+            ctx.abs_origin.x + *x + line.rect.width * 0.5,
+            ctx.abs_origin.y + *y,
+        )
+    } else {
+        (
+            ctx.abs_origin.x + *x,
+            ctx.abs_origin.y + line.rect.y + line.baseline,
+        )
+    };
     let se = *source_end;
     let rtl_override = text_run_rtl_override(ctx, *node_id);
     let rtl = *is_rtl || rtl_override;
@@ -1403,7 +1411,14 @@ fn paint_text_run<S: PaintSink>(
                 &mut sel_hi,
             );
         }
-        let (ox, oy) = if vert { (pen, 0.0) } else { (bx + pen, by) };
+        // Vertical shaping places the origin at the top centre of the advance cell.
+        // Rotate around its centre, not the line's horizontal baseline.
+        let (ox, oy) = if vert {
+            let half = glyph.advance * 0.5;
+            (pen + half, -half)
+        } else {
+            (bx + pen, by)
+        };
         glyph_scratch.push(PaintGlyph {
             glyph_id: glyph.glyph_id,
             x: ox + glyph.x_offset,
@@ -1419,7 +1434,14 @@ fn paint_text_run<S: PaintSink>(
         bx,
         by,
         ctx.abs_origin.y + line.rect.y,
-        positive_or(line.rect.height, positive_or(*font_size_px, 16.0)),
+        positive_or(
+            if vert {
+                line.rect.width
+            } else {
+                line.rect.height
+            },
+            positive_or(*font_size_px, 16.0),
+        ),
         vert,
         sel_lo,
         sel_hi,
@@ -2433,7 +2455,7 @@ mod tests {
         let first = ShapedGlyph { x_advance: 8.0, x_offset: 0.5, y_offset: -0.5, ..glyph(5, 0) };
         let second = ShapedGlyph { x_advance: 7.0, ..glyph(6, 1) };
         let (glyph_start, glyph_len) = tree.push_shaped_glyphs(&[first, second], false);
-        let vertical = ShapedGlyph { y_advance: 10.0, ..glyph(9, 0) };
+        let vertical = ShapedGlyph { y_advance: 10.0, x_offset: -3.0, y_offset: 8.0, ..glyph(9, 0) };
         let (vertical_start, vertical_len) = tree.push_shaped_glyphs(&[vertical], true);
         let lines = [
             line(&mut tree, 12.0, &[
@@ -2443,7 +2465,10 @@ mod tests {
                 },
                 text_run(3, glyph_start, glyph_len, 2, false),
             ]),
-            line(&mut tree, 12.0, &[text_run(1, vertical_start, vertical_len, 4, true)]),
+            LineBox {
+                rect: rect(5.0, 0.0, 16.0, 60.0),
+                ..line(&mut tree, 12.0, &[text_run(1, vertical_start, vertical_len, 4, true)])
+            },
         ];
         let (start, len) = tree.push_lines(lines);
         let frag = fragment(FragmentPayload::LineRange { start, len });
@@ -2465,7 +2490,11 @@ mod tests {
         assert_rect_close(sink.fills[1].0, rect(105.0, 213.6, 15.0, 2.0));
         assert_eq!(sink.fills[1].1, spec.color.with_opacity(0.5));
         assert_rect_close(sink.fills[2].0, rect(105.0, 207.2, 15.0, 2.0));
-        assert_eq!(sink.transforms, [[0.0, 1.0, -1.0, 0.0, 105.0, 212.0]]); assert!(sink.glyph_runs[1].2);
+        assert_eq!(sink.transforms, [[0.0, 1.0, -1.0, 0.0, 113.0, 200.0]]);
+        assert!(sink.glyph_runs[1].2);
+        let glyph = &sink.glyph_runs[1].3[0];
+        assert_close(glyph.x, 2.0);
+        assert_close(glyph.y, 3.0);
         assert!(sink.events.iter().position(|e| *e == "fill").unwrap() < sink.events.iter().position(|e| *e == "glyph").unwrap());
     }
 
