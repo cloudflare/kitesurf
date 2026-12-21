@@ -7,7 +7,7 @@
 /// Compact standards-mode HTML UA stylesheet for Stylo cascade resolution.
 pub const HTML_UA_CSS: &str = r#"
 @namespace url(http://www.w3.org/1999/xhtml);
-head, title, base, link, meta, style, script, template, param, source, track, datalist {
+head, title, base, link, meta, style, script, template, param, source, track, datalist, area {
   display: none;
 }
 [hidden]:not([hidden="until-found" i]) {
