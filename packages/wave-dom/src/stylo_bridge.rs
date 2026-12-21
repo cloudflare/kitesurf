@@ -478,35 +478,8 @@ impl<'a> WaveNode<'a> {
                 }
             }
         }
-        if matches!(
-            name,
-            "p" | "div"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "h4"
-                | "h5"
-                | "h6"
-                | "table"
-                | "tr"
-                | "td"
-                | "th"
-                | "thead"
-                | "tbody"
-                | "tfoot"
-                | "col"
-                | "colgroup"
-                | "caption"
-                | "hr"
-        ) {
-            if let Some(value) = doc.attr(node, &local_name!("align")) {
-                let lower = value.trim().to_ascii_lowercase();
-                if matches!(lower.as_str(), "left" | "right" | "center" | "justify") {
-                    css.push_str("text-align:");
-                    css.push_str(&lower);
-                    css.push(';');
-                }
-            }
+        if let Some(value) = doc.attr(node, &local_name!("align")) {
+            push_align_hint(&mut css, name, value);
         }
         if matches!(
             name,
@@ -553,13 +526,6 @@ impl<'a> WaveNode<'a> {
                 }
             }
         }
-        if name == "table" {
-            if let Some(value) = doc.attr(node, &local_name!("align")) {
-                if value.trim().eq_ignore_ascii_case("center") {
-                    css.push_str("margin-left:auto;margin-right:auto;");
-                }
-            }
-        }
         if matches!(name, "td" | "th") && doc.attr(node, &local_name!("nowrap")).is_some() {
             css.push_str("white-space:nowrap;");
         }
@@ -597,6 +563,52 @@ impl<'a> WaveNode<'a> {
         }
         (!css.is_empty()).then_some(css)
     }
+}
+
+/// Append the presentational declarations an HTML `align` attribute maps to.
+/// https://html.spec.whatwg.org/multipage/rendering.html#the-align-attribute
+fn push_align_hint(css: &mut String, name: &str, value: &str) {
+    let lower = value.trim().to_ascii_lowercase();
+    if name == "table" {
+        match lower.as_str() {
+            "left" => css.push_str("float:left;"),
+            "right" => css.push_str("float:right;text-align:start;"),
+            "center" => css.push_str("margin-left:auto;margin-right:auto;"),
+            _ => {}
+        }
+        return;
+    }
+    let text_align = match lower.as_str() {
+        "left" => "-moz-left",
+        "right" => "-moz-right",
+        "center" => "-moz-center",
+        "justify" => "justify",
+        _ => return,
+    };
+    if !matches!(
+        name,
+        "p" | "div"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "tr"
+            | "td"
+            | "th"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "col"
+            | "colgroup"
+            | "caption"
+    ) {
+        return;
+    }
+    css.push_str("text-align:");
+    css.push_str(text_align);
+    css.push(';');
 }
 
 fn html_aspect_ratio_attrs(doc: &Document, node: NodeId) -> Option<(u64, u64)> {

@@ -36,8 +36,9 @@ h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, pre, hr, center, dir, menu, listing,
 summary { display: list-item; }
 details:not([open]) > :not(summary) { display: none; }
 body { display: block; margin: 8px; }
-p, blockquote, figure, ul, ol, dl, pre { margin-block: 1em; }
+p, blockquote, figure, ul, ol, dl, pre, listing, plaintext, xmp { margin-block: 1em; }
 blockquote, figure { margin-inline: 40px; }
+center { text-align: -moz-center; }
 dd { margin-inline-start: 40px; }
 h1 { font-size: 2em; font-weight: bold; margin-block: 0.67em; }
 h2 { font-size: 1.5em; font-weight: bold; margin-block: 0.83em; }
@@ -57,8 +58,8 @@ u, ins { text-decoration: underline; }
 s, strike, del { text-decoration: line-through; }
 a:any-link { color: #0000EE; text-decoration: underline; }
 mark { background-color: yellow; color: black; }
-pre, code, kbd, samp, tt { font-family: monospace; }
-pre { white-space: pre; }
+pre, code, kbd, samp, tt, listing, plaintext, xmp { font-family: monospace; }
+pre, listing, plaintext, xmp { white-space: pre; }
 small { font-size: smaller; }
 sub { vertical-align: sub; font-size: smaller; }
 sup { vertical-align: super; font-size: smaller; }
