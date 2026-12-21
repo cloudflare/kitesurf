@@ -553,6 +553,18 @@ impl BoxTree {
         visited == self.len()
     }
 
+    /// The boxes whose generated text differs in `other`, which must have the `same_structure`.
+    /// That comparison skips text, because rebuilding every layout for one number costs too much.
+    pub fn changed_generated_text<'a>(
+        &'a self,
+        other: &'a BoxTree,
+    ) -> impl Iterator<Item = BoxId> + 'a {
+        let text = |tree: &'a BoxTree, id| tree.synthetic_text_of(tree.get(id)?);
+        (0..self.len() as u32)
+            .filter_map(BoxId::from_index)
+            .filter(move |&id| text(self, id) != text(other, id))
+    }
+
     /// Iterate direct children of `parent` without allocating.
     pub fn children(&self, parent: BoxId) -> BoxChildren<'_> {
         let next = self.get(parent).and_then(|b| b.first_child);

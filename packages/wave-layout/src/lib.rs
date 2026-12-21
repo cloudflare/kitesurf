@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::num::NonZeroU32;
 
+use rustc_hash::FxHashSet;
 use style::selector_parser::PseudoElement;
 use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
@@ -219,6 +220,9 @@ impl LayoutEngine {
             if reuse_allowed && (!self.boxes.same_structure(&new_boxes) || metadata_changed) {
                 reuse_allowed = false;
             }
+            if reuse_allowed {
+                self.forget_layouts_around_changed_text(&new_boxes);
+            }
             self.boxes = new_boxes;
             if !reuse_allowed {
                 self.cache.clear();
@@ -279,6 +283,19 @@ impl LayoutEngine {
         self.last_viewport = viewport_key;
         self.last_quirks = quirks;
         &self.fragments
+    }
+
+    /// A counter or quote can change generated text far from the restyled element, where every
+    /// node is clean. Drop the cached layouts that contain such text, or it keeps its old value.
+    fn forget_layouts_around_changed_text(&mut self, new_boxes: &BoxTree) {
+        let mut visited = FxHashSet::default();
+        for text in self.boxes.changed_generated_text(new_boxes) {
+            let mut current = Some(text);
+            while let Some(id) = current.filter(|&id| visited.insert(id)) {
+                self.cache.invalidate_box(id);
+                current = new_boxes.get(id).and_then(|node| node.parent);
+            }
+        }
     }
 
     fn capture_scroll_offsets(&mut self) {
@@ -1814,6 +1831,33 @@ mod tests {
             "height={}",
             incremental.height
         );
+    }
+
+    #[test]
+    fn renumbered_text_in_clean_subtrees_drops_only_the_layouts_around_it() {
+        let (mut doc, mut text, mut engine) = incremental_layout(
+            "<!doctype html><html><head><style>body{margin:0;counter-reset:n}\
+             #first{counter-increment:n} #first.on{counter-increment:n 1000}\
+             #second{width:max-content} #second::before{content:counter(n)}</style></head>\
+             <body><div id='first'></div><div><div id='second'>x</div></div>\
+             <div id='third'>x</div></body></html>",
+        );
+        let before = rect_of(&doc, &engine, "second");
+        assert!(doc.set_attr(
+            node_id(&doc, "first"),
+            markup5ever::LocalName::from("class"),
+            wave_dom::element::NamespaceId::None,
+            None,
+            "on"
+        ));
+        doc.resolve_styles();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let mut fresh = LayoutEngine::new();
+        let _ = fresh.layout_document(&doc, &mut TextContext::new());
+        let after = rect_of(&doc, &engine, "second");
+        assert_eq!(after, rect_of(&doc, &fresh, "second"));
+        assert!(after.width > before.width, "{before:?} -> {after:?}");
+        assert_eq!(engine.last_cache_hits(), 1, "the third block is reused");
     }
 
     #[test]
