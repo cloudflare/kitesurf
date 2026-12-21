@@ -8,6 +8,7 @@
 
 pub mod arena;
 pub mod counters;
+mod css_compat;
 pub mod element;
 pub mod flat_tree;
 pub mod parse;
@@ -306,6 +307,11 @@ pub(crate) struct RareDocumentData {
     pub url_target_dirty: bool,
     pub print_media: bool,
     pub dark_color_scheme: bool,
+    pub preserve_damage: bool,
+    pub has_size_container: bool,
+    pub size_container_nodes: Vec<NodeId>,
+    pub container_sizes: FxHashMap<NodeId, (f32, f32)>,
+    pub background_attachment_changed: bool,
 }
 
 impl Default for RareDocumentData {
@@ -342,6 +348,11 @@ impl Default for RareDocumentData {
             url_target_dirty: false,
             print_media: false,
             dark_color_scheme: false,
+            preserve_damage: false,
+            has_size_container: false,
+            size_container_nodes: Vec::new(),
+            container_sizes: FxHashMap::default(),
+            background_attachment_changed: false,
         }
     }
 }
@@ -667,6 +678,15 @@ impl Document {
         if self.quirks_mode != mode {
             self.quirks_mode = mode;
             self.stylist.set_quirks_mode(mode);
+            let sheet = DocumentStyleSheet(cached_ua_sheets().quirks.clone());
+            let guard = self.shared_lock.read();
+            if mode == QuirksMode::Quirks {
+                self.stylist.append_stylesheet(sheet, &guard);
+            } else {
+                self.stylist.remove_stylesheet(sheet, &guard);
+            }
+            drop(guard);
+            self.rare_doc_mut().preserve_damage = true;
             self.full_restyle_needed = true;
             self.damage.insert(Damage::STYLE | Damage::LAYOUT);
         }
@@ -1079,6 +1099,7 @@ impl Document {
             return;
         }
         self.viewport = viewport;
+        self.rare_doc_mut().preserve_damage = true;
         self.rebuild_device_and_dirty_styles();
     }
 
@@ -1289,6 +1310,7 @@ impl Document {
         if let Some(el) = self.elements.get_mut(host_payload) {
             el.ensure_rare().shadow_root = Some(shadow_id);
         }
+        self.mark_preserve_damage();
         self.full_restyle_needed = true;
         self.mark_node_dirty(host, true, true);
         self.damage
@@ -1453,6 +1475,9 @@ impl Document {
         }
         let mut ancestor = self.next_ancestor_for_dirty(node);
         while let Some(id) = ancestor {
+            if let Some(&slot) = self.assigned_slot.get(&id) {
+                self.mark_slot_style_path_dirty(slot);
+            }
             self.mark_node_dirty(id, true, false);
             if sibling_selector {
                 if self.is_auto_dir_scope(id) {
@@ -2052,6 +2077,7 @@ impl Document {
             return false;
         };
         *span = self.text_buf.replace(*span, text);
+        self.mark_preserve_damage();
         self.mark_node_dirty(node, true, true);
         self.damage
             .insert(Damage::STYLE | Damage::COUNTERS | Damage::LAYOUT | Damage::PAINT);
@@ -2083,6 +2109,7 @@ impl Document {
         if let Some(span) = self.text_spans.get_mut(idx) {
             *span = new_span;
         }
+        self.mark_preserve_damage();
         self.mark_node_dirty(node, true, true);
         self.damage
             .insert(Damage::STYLE | Damage::COUNTERS | Damage::LAYOUT | Damage::PAINT);
@@ -2160,14 +2187,126 @@ impl Document {
     pub fn set_attribute_by_qname(&mut self, node: NodeId, name: &QualName, value: &str) -> bool {
         let ns = NamespaceId::from_markup5ever(&name.ns);
         let custom = (ns == NamespaceId::Custom).then_some(&name.ns);
-        self.set_attr_inner(
+        let is_style = ns == NamespaceId::None && name.local == local_name!("style");
+        let changed = self.set_attr_inner(
             node,
             name.local.clone(),
             ns,
             name.prefix.clone(),
             custom,
             value,
-        )
+        );
+        if changed && is_style {
+            self.flush_pending_inline_style(node);
+        }
+        changed
+    }
+
+    /// Parse a pending inline `style` attribute on `node`, if any.
+    pub(crate) fn flush_pending_inline_style(&mut self, node: NodeId) {
+        stylo_bridge::flush_pending_inline_style(self, node);
+    }
+
+    /// Record that the style pass saw these elements as size containers.
+    pub(crate) fn note_size_containers(&mut self, nodes: &[NodeId]) {
+        if nodes.is_empty() {
+            return;
+        }
+        let rare = self.rare_doc_mut();
+        rare.has_size_container = true;
+        for &node in nodes {
+            if !rare.size_container_nodes.contains(&node) {
+                rare.size_container_nodes.push(node);
+            }
+        }
+    }
+
+    /// Whether any element has been styled as a size query container.
+    pub fn has_size_container(&self) -> bool {
+        self.rare_doc
+            .as_deref()
+            .is_some_and(|rare| rare.has_size_container)
+    }
+
+    /// Live size container nodes whose computed style is still a size container.
+    pub fn size_container_nodes(&self) -> Vec<NodeId> {
+        let Some(rare) = self.rare_doc.as_deref() else {
+            return Vec::new();
+        };
+        rare.size_container_nodes
+            .iter()
+            .copied()
+            .filter(|&node| {
+                self.primary_styles(node).is_some_and(|style| {
+                    style
+                        .get_box()
+                        .get_container_type()
+                        .is_size_container_type()
+                })
+            })
+            .collect()
+    }
+
+    /// Update the laid-out sizes of query containers, returning nodes whose size changed.
+    pub fn set_container_sizes(&mut self, sizes: &[(NodeId, f32, f32)]) -> Vec<NodeId> {
+        let mut next: FxHashMap<NodeId, (f32, f32)> =
+            sizes.iter().map(|&(node, w, h)| (node, (w, h))).collect();
+        let Some(rare) = self.rare_doc.as_deref_mut() else {
+            return Vec::new();
+        };
+        let mut changed = Vec::new();
+        for (&node, &size) in &next {
+            if rare.container_sizes.get(&node) != Some(&size) {
+                changed.push(node);
+            }
+        }
+        for &node in rare.container_sizes.keys() {
+            if !next.contains_key(&node) {
+                changed.push(node);
+            }
+        }
+        std::mem::swap(&mut rare.container_sizes, &mut next);
+        changed
+    }
+
+    /// Laid-out content size recorded for query container `node`.
+    pub fn container_size(&self, node: NodeId) -> Option<(f32, f32)> {
+        self.rare_doc
+            .as_deref()
+            .and_then(|rare| rare.container_sizes.get(&node).copied())
+    }
+
+    /// Consume whether any element's fixed background attachment presence changed.
+    pub fn take_background_attachment_changed(&mut self) -> bool {
+        self.rare_doc
+            .as_deref_mut()
+            .is_some_and(|rare| std::mem::take(&mut rare.background_attachment_changed))
+    }
+
+    pub(crate) fn set_background_attachment_changed(&mut self, changed: bool) {
+        if changed {
+            self.rare_doc_mut().background_attachment_changed = true;
+        }
+    }
+
+    pub(crate) fn take_preserve_damage(&mut self) -> bool {
+        self.rare_doc
+            .as_deref_mut()
+            .is_some_and(|rare| std::mem::take(&mut rare.preserve_damage))
+    }
+
+    fn mark_preserve_damage(&mut self) {
+        self.rare_doc_mut().preserve_damage = true;
+    }
+
+    fn sync_url_target_if_dirty(&mut self) {
+        if self
+            .rare_doc
+            .as_deref()
+            .is_some_and(|rare| rare.url_target_dirty)
+        {
+            self.sync_url_target();
+        }
     }
 
     /// Remove an attribute identified by a qualified name.
@@ -2312,6 +2451,7 @@ impl Document {
                 rare.linked_stylesheet_urls.remove(&node);
             }
         }
+        self.sync_url_target_if_dirty();
         true
     }
 
@@ -2421,6 +2561,7 @@ impl Document {
                 rare.linked_stylesheet_urls.remove(&node);
             }
         }
+        self.sync_url_target_if_dirty();
         true
     }
 
@@ -2630,6 +2771,7 @@ impl Document {
             focus,
             focus_offset,
         });
+        self.mark_preserve_damage();
         self.damage.insert(Damage::LAYOUT | Damage::PAINT);
         true
     }
@@ -2832,6 +2974,7 @@ impl Document {
         self.refresh_element_state(node);
         self.mark_node_dirty(node, true, true);
         self.mark_style_change_at(node);
+        self.mark_preserve_damage();
         self.damage
             .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
     }
@@ -2873,6 +3016,7 @@ impl Document {
             FormControlState::Range { value: live, .. } => *live = value,
             _ => return false,
         }
+        self.mark_preserve_damage();
         self.mark_node_dirty(node, true, true);
         self.damage.insert(Damage::LAYOUT | Damage::PAINT);
         true
@@ -2932,6 +3076,7 @@ impl Document {
             }
             _ => return false,
         }
+        self.mark_preserve_damage();
         self.mark_node_dirty(node, true, true);
         self.damage.insert(Damage::LAYOUT | Damage::PAINT);
         true
@@ -2951,6 +3096,7 @@ impl Document {
             }
             _ => return false,
         }
+        self.mark_preserve_damage();
         self.mark_node_dirty(node, true, true);
         self.damage.insert(Damage::LAYOUT | Damage::PAINT);
         true
@@ -3808,6 +3954,8 @@ impl Document {
     }
 
     fn build_stylesheet(&self, css: &str, media: Option<&str>) -> ServoArc<Stylesheet> {
+        let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css);
+        let css = rewritten.as_deref().unwrap_or(css);
         let sheet = Stylesheet::from_str(
             css,
             self.url_extra_data.clone(),
@@ -4036,6 +4184,7 @@ impl Document {
             return false;
         }
         let mut removed = false;
+        let mut removed_shadow = false;
         let guard = self.shared_lock.read();
         let mut index = 0;
         while index < self.author_stylesheets.len() {
@@ -4063,6 +4212,7 @@ impl Document {
                         .remove_stylesheet(None, &custom_media, sheet, &guard);
                     data.author_styles_dirty = true;
                     removed = true;
+                    removed_shadow = true;
                 } else {
                     pos += 1;
                 }
@@ -4075,7 +4225,9 @@ impl Document {
             }
             self.recompute_selector_features();
             self.set_element_has_stylesheet(node, false);
-            self.full_restyle_needed = true;
+            if removed_shadow {
+                self.full_restyle_needed = true;
+            }
             self.damage
                 .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
             self.bump_style_epoch();
@@ -4501,7 +4653,9 @@ impl Document {
             self.update_control_after_child_remove(old, child);
         }
         self.maybe_refresh_base_after_insert(child, true);
+        self.mark_preserve_damage();
         self.damage.insert(Damage::ALL);
+        self.sync_url_target_if_dirty();
         true
     }
 
@@ -4626,7 +4780,9 @@ impl Document {
             self.update_control_after_child_remove(old, child);
         }
         self.maybe_refresh_base_after_insert(child, false);
+        self.mark_preserve_damage();
         self.damage.insert(Damage::ALL);
+        self.sync_url_target_if_dirty();
         true
     }
 
@@ -4688,6 +4844,7 @@ impl Document {
         if node == self.root || self.links(node).is_none() {
             return;
         }
+        self.flush_pending_inline_style(node);
         let old_parent = self.links(node).and_then(|links| links.parent);
         let old_range = old_parent.map(|old| self.child_list_range_for_removal(old, node));
         self.invalidate_relative_selectors_for_removal(node);
@@ -4713,7 +4870,9 @@ impl Document {
             self.update_control_after_child_remove(parent, node);
         }
         self.maybe_refresh_base_after_removal(node);
+        self.mark_preserve_damage();
         self.damage.insert(Damage::ALL);
+        self.sync_url_target_if_dirty();
     }
 
     /// Detach `node` and free its entire subtree from the arenas.
@@ -4762,7 +4921,9 @@ impl Document {
                 self.update_style_element(parent);
             }
         }
+        self.mark_preserve_damage();
         self.damage.insert(Damage::ALL);
+        self.sync_url_target_if_dirty();
         true
     }
 
@@ -4775,6 +4936,11 @@ impl Document {
     /// Record additional damage flags.
     #[inline]
     pub fn mark_damage(&mut self, damage: Damage) {
+        if damage
+            .contains(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::COUNTERS | Damage::SLOTS)
+        {
+            self.mark_preserve_damage();
+        }
         self.damage.insert(damage);
     }
 
@@ -5154,10 +5320,15 @@ impl Document {
     /// Return the nodes assigned to `slot`, if any.
     #[inline]
     pub fn assigned_nodes(&self, slot: NodeId) -> Option<&[NodeId]> {
-        self.slot_assignments
-            .get(&slot)
-            .filter(|nodes| !nodes.is_empty())
-            .map(Vec::as_slice)
+        if let Some(nodes) = self.slot_assignments.get(&slot) {
+            if !nodes.is_empty() {
+                return Some(nodes.as_slice());
+            }
+        }
+        let is_slot = self
+            .element(slot)
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "slot");
+        is_slot.then_some(&[][..])
     }
 
     /// Reassign all dirty shadow-root slots.
@@ -5377,6 +5548,7 @@ impl Document {
         parse::parse_fragment_into(self, target, html, context_local, context_ns, scripting);
         self.mark_node_dirty(target, true, true);
         self.mark_style_change_at(target);
+        self.mark_preserve_damage();
         self.damage.insert(Damage::ALL);
         true
     }
@@ -6182,6 +6354,7 @@ struct CachedUaSheets {
     lock: SharedRwLock,
     base: ServoArc<Stylesheet>,
     scripting: ServoArc<Stylesheet>,
+    quirks: ServoArc<Stylesheet>,
 }
 
 fn cached_ua_sheets() -> &'static CachedUaSheets {
@@ -6205,10 +6378,12 @@ fn cached_ua_sheets() -> &'static CachedUaSheets {
         };
         let base = build(ua_css::HTML_UA_CSS);
         let scripting = build(ua_css::SCRIPTING_UA_CSS);
+        let quirks = build(ua_css::QUIRKS_UA_CSS);
         CachedUaSheets {
             lock,
             base,
             scripting,
+            quirks,
         }
     })
 }
@@ -7770,6 +7945,7 @@ mod tests {
             crate::stylo_bridge::matches_selector(&doc, host, ":target"),
             Ok(true)
         );
+        doc.resolve_styles();
         let clone = doc.deep_clone_node(host);
         assert_ne!(clone, host);
         assert!(doc.is_in_document(host));

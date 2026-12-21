@@ -78,6 +78,11 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static PART_COLLECTION_DEPTH: Cell<u32> = const { Cell::new(0) };
     static RESTYLED_LAYOUT_DIRTY: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
+    static RESTYLE_LAYOUT_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static RESTYLE_CONSTRUCT_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static RESTYLE_PAINT_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static BACKGROUND_ATTACHMENT_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static SIZE_CONTAINER_NODES: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
     static AUTO_DIR_CACHE: RefCell<FxHashMap<NodeId, Option<&'static str>>> =
         RefCell::new(FxHashMap::default());
     static AUTO_DIR_STACK: RefCell<Vec<AutoFrame>> = const { RefCell::new(Vec::new()) };
@@ -243,16 +248,20 @@ fn attr_local_matches(
 ) -> bool {
     let stored: &str = stored;
     let expected: &str = expected;
-    if doc.is_xml()
-        || !matches!(
-            el.ns,
-            NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl
-        )
-    {
+    if doc.is_xml() || !el.ns.is_html() {
         stored == expected
     } else {
         stored.eq_ignore_ascii_case(expected)
     }
+}
+
+fn has_fixed_background_attachment(style: &ComputedValues) -> bool {
+    use style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
+    style
+        .get_background()
+        .background_attachment
+        .0
+        .contains(&Attachment::Fixed)
 }
 
 fn lang_tag_matches(lang: &str, arg: &str) -> bool {
@@ -1550,9 +1559,16 @@ impl<'doc> TElement for WaveNode<'doc> {
     }
     fn query_container_size(
         &self,
-        _display: &style::values::specified::Display,
+        display: &style::values::specified::Display,
     ) -> euclid::default::Size2D<Option<app_units::Au>> {
-        euclid::default::Size2D::new(None, None)
+        if display.is_contents() {
+            return euclid::default::Size2D::new(None, None);
+        }
+        let (width, height) = self.doc().container_size(self.node_id()).unwrap_or((0.0, 0.0));
+        euclid::default::Size2D::new(
+            Some(app_units::Au::from_f32_px(width.max(0.0))),
+            Some(app_units::Au::from_f32_px(height.max(0.0))),
+        )
     }
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {
         self.element()
@@ -1602,18 +1618,59 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let Some(element) = node.as_element() else {
             return;
         };
-        let had_style = element
-            .borrow_data()
-            .is_some_and(|data| data.styles.get_primary().is_some());
+        let (had_style, old_display, old_position, old_float, old_fixed_bg) =
+            match element.borrow_data() {
+                Some(data) => match data.styles.get_primary() {
+                    Some(style) => (
+                        true,
+                        Some(*style.get_box().get_display()),
+                        Some(*style.get_box().get_position()),
+                        Some(*style.get_box().get_float()),
+                        has_fixed_background_attachment(style),
+                    ),
+                    None => (false, None, None, None, false),
+                },
+                None => (false, None, None, None, false),
+            };
         // SAFETY: the single-threaded traversal owns exclusive access to each node.
         let mut data = unsafe { element.ensure_data() };
         recalc_style_at(self, context, element, &mut data, note_child);
-        let layout_changed =
-            !had_style || (data.damage.bits() & !ServoRestyleDamage::REPAINT.bits()) != 0;
+        let bits = data.damage.bits();
+        let layout_changed = !had_style || (bits & !ServoRestyleDamage::REPAINT.bits()) != 0;
+        let primary = data.styles.get_primary();
+        let new_display = primary.map(|style| *style.get_box().get_display());
+        let new_position = primary.map(|style| *style.get_box().get_position());
+        let new_float = primary.map(|style| *style.get_box().get_float());
+        let new_fixed_bg = primary.is_some_and(|style| has_fixed_background_attachment(style));
+        let is_container = primary.is_some_and(|style| {
+            style
+                .get_box()
+                .get_container_type()
+                .is_size_container_type()
+        });
+        let construct_changed = !had_style
+            || old_display != new_display
+            || old_position != new_position
+            || old_float != new_float;
+        let paint_changed = bits != 0 || !had_style || old_fixed_bg != new_fixed_bg;
+        let node_id = element.node_id();
         data.clear_restyle_flags_and_damage();
         drop(data);
         if layout_changed {
-            RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(element.node_id()));
+            RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(node_id));
+            RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(true));
+        }
+        if construct_changed {
+            RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(true));
+        }
+        if paint_changed {
+            RESTYLE_PAINT_CHANGED.with(|flag| flag.set(true));
+        }
+        if old_fixed_bg != new_fixed_bg {
+            BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.set(true));
+        }
+        if is_container {
+            SIZE_CONTAINER_NODES.with(|nodes| nodes.borrow_mut().push(node_id));
         }
     }
 
@@ -1661,6 +1718,30 @@ impl Drop for ThreadStateGuard {
     }
 }
 
+pub(crate) fn flush_pending_inline_style(doc: &mut Document, node: NodeId) {
+    let Some(el) = doc.element(node) else {
+        return;
+    };
+    if el.flags & EL_HAS_STYLE_ATTR == 0 || el.inline_style().is_some() {
+        return;
+    }
+    let css = el
+        .attrs(&doc.attr_pool)
+        .iter()
+        .find(|attr| attr.ns == NamespaceId::None && attr.local == local_name!("style"))
+        .map(|attr| doc.strings.get(attr.value).to_owned());
+    let Some(css) = css else {
+        return;
+    };
+    let quirks = doc.quirks_mode();
+    let url_data = doc.url_extra_data.clone();
+    let lock = doc.shared_lock.clone();
+    let block = parse_style_attribute(&css, &url_data, None, quirks, CssRuleType::Style);
+    if let Some(el) = doc.element_mut(node) {
+        el.set_inline_style(Some(ServoArc::new(lock.wrap(block))));
+    }
+}
+
 fn prepare_inline_styles(doc: &mut Document) {
     if !doc.inline_styles_dirty {
         return;
@@ -1705,11 +1786,15 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     let _auto_dir_guard = AutoDirCacheGuard::enter();
     HINT_BLOCKS.with(|blocks| blocks.borrow_mut().clear());
     RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().clear());
+    RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(false));
+    RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(false));
+    RESTYLE_PAINT_CHANGED.with(|flag| flag.set(false));
+    BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.set(false));
+    SIZE_CONTAINER_NODES.with(|nodes| nodes.borrow_mut().clear());
     prepare_inline_styles(doc);
     let root_id = document_element(doc);
-    let damage = doc.take_damage();
-    let mut remaining = damage;
-    remaining.remove(Damage::STYLE);
+    let prior_damage = doc.take_damage();
+    let preserve_damage = doc.take_preserve_damage();
     let full_restyle = doc.full_restyle_needed;
     let sets = doc.animations().sets.clone();
     {
@@ -1772,15 +1857,25 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
                 != 0
         })
     });
-    let should_traverse =
+    let mut should_traverse =
         root_id.is_some() && (full_restyle || !dirty_elements.is_empty() || root_dirty);
-    if should_traverse {
-        let root_id = root_id.expect("root id checked above");
-        {
+    if let Some(root_id) = root_id {
+        let invalidations = {
             let guard = doc.shared_lock.read();
             let guards = StylesheetGuards::same(&guard);
-            doc.stylist.flush(&guards);
+            doc.stylist.flush(&guards)
+        };
+        if !invalidations.is_empty() {
+            let doc_ref: &Document = doc;
+            let _doc_guard = DocGuard::set(doc_ref);
+            let root = handle(root_id);
+            if invalidations.process_style(root, None) {
+                should_traverse = true;
+            }
         }
+    }
+    if should_traverse {
+        let root_id = root_id.expect("root id checked above");
         // All `&mut Document` mutations are complete; derive the shared pointer strictly
         // from `&*doc` for the immutable Stylo traversal so Stacked/Tree Borrows hold.
         let doc_ref: &Document = doc;
@@ -1816,6 +1911,15 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     for id in restyled {
         doc.mark_layout_dirty(id);
     }
+    let any_layout = RESTYLE_LAYOUT_CHANGED.with(|flag| flag.replace(false));
+    if should_traverse && !preserve_damage && !any_layout {
+        doc.clear_all_layout_dirty();
+    }
+    let any_construct = RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.replace(false));
+    let any_paint = RESTYLE_PAINT_CHANGED.with(|flag| flag.replace(false));
+    let bg_changed = BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.replace(false));
+    let containers = SIZE_CONTAINER_NODES.with(|nodes| std::mem::take(&mut *nodes.borrow_mut()));
+    doc.note_size_containers(&containers);
     {
         let mut sets = sets.write();
         for set in sets.values_mut() {
@@ -1847,7 +1951,28 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     }
     doc.clear_style_dirty();
     doc.full_restyle_needed = false;
-    doc.mark_damage(remaining);
+    let mut remaining = prior_damage;
+    remaining.remove(Damage::STYLE);
+    if should_traverse && !preserve_damage {
+        remaining.remove(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::COUNTERS | Damage::SLOTS);
+    }
+    if any_construct || (preserve_damage && prior_damage.contains(Damage::CONSTRUCT_BOX)) {
+        remaining.insert(Damage::CONSTRUCT_BOX);
+    }
+    if any_layout || (preserve_damage && prior_damage.contains(Damage::LAYOUT)) {
+        remaining.insert(Damage::LAYOUT);
+    }
+    if preserve_damage && prior_damage.contains(Damage::COUNTERS) {
+        remaining.insert(Damage::COUNTERS);
+    }
+    if preserve_damage && prior_damage.contains(Damage::SLOTS) {
+        remaining.insert(Damage::SLOTS);
+    }
+    if any_paint || prior_damage.contains(Damage::PAINT) {
+        remaining.insert(Damage::PAINT);
+    }
+    doc.set_background_attachment_changed(bg_changed);
+    doc.damage.insert(remaining);
 }
 
 /// Return the resolved computed style for `node`.
@@ -2792,10 +2917,14 @@ mod tests {
         assert_eq!(matches_selector(&doc, grad, "lineargradient"), Ok(true));
         assert_eq!(matches_selector(&doc, grad, "linearGradient"), Ok(true));
         assert_eq!(
-            matches_selector(&doc, grad, "[viewbox=\"0 0 10 10\"]"),
+            matches_selector(&doc, grad, "[viewBox=\"0 0 10 10\"]"),
             Ok(true)
         );
-        assert_eq!(matches_selector(&doc, grad, "[VIEWBOX]"), Ok(true));
+        assert_eq!(
+            matches_selector(&doc, grad, "[viewbox=\"0 0 10 10\"]"),
+            Ok(false)
+        );
+        assert_eq!(matches_selector(&doc, grad, "[VIEWBOX]"), Ok(false));
 
         let mut xml = Document::new();
         xml.set_xml(true);

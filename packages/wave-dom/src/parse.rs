@@ -622,6 +622,31 @@ impl ParsedAttrName {
     }
 }
 
+fn style_attr_needs_eager_parse(style: &str) -> bool {
+    let bytes = style.as_bytes();
+    if bytes.contains(&b'\\') {
+        return true;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        let lo = b | 0x20;
+        if lo == b'u'
+            && bytes
+                .get(i + 1..i + 3)
+                .is_some_and(|rest| rest.eq_ignore_ascii_case(b"rl"))
+        {
+            return true;
+        }
+        if lo == b'i'
+            && bytes
+                .get(i + 1..i + 5)
+                .is_some_and(|rest| rest.eq_ignore_ascii_case(b"mage"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn set_attr_with_style(
     doc: &mut Document,
     node: NodeId,
@@ -648,6 +673,10 @@ fn set_attr_with_style(
         doc.set_attr(node, name.local, name.ns, name.prefix, value);
     }
     if is_style {
+        if !style_attr_needs_eager_parse(value) {
+            doc.inline_styles_dirty = true;
+            return;
+        }
         let url = &doc.url_extra_data;
         let quirks = doc.quirks_mode;
         let block = parse_style(value, url, None, quirks, Rule::Style);
@@ -1464,7 +1493,7 @@ mod tests {
     fn parses_html5_document_with_style_attributes_and_doctype() {
         let html = "<!doctype html><html><head><style>div { color: red; }</style></head>\
                     <body><div id=\"a\" class=\"x y\" style=\"width:10px\">hello</div></body></html>";
-        let doc = parse(html);
+        let mut doc = parse(html);
         assert!(!doc.is_xml());
         assert_eq!(doc.quirks_mode(), StyleQuirksMode::NoQuirks);
         let doctype = doc.doctype_node().expect("doctype node exists");
@@ -1476,8 +1505,11 @@ mod tests {
         let div = find_element(&doc, "div").expect("div exists");
         let el = doc.element(div).expect("element data");
         assert_eq!(el.classes(doc.attr_pool()).len(), 2);
-        assert!(el.inline_style().is_some());
+        assert!(el.inline_style().is_none());
         assert_eq!(doc.attr(div, &local_name!("style")), Some("width:10px"));
+        doc.resolve_styles();
+        let el = doc.element(div).expect("element data");
+        assert!(el.inline_style().is_some());
         let child = first_child(&doc, div);
         assert_eq!(doc.text(child), Some("hello"));
         let quirks = parse("<html><body><p>x</p></body></html>");

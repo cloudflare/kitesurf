@@ -93,3 +93,8 @@ input[type="email" i][dir="auto" i] {
 pub const SCRIPTING_UA_CSS: &str = r#"
 noscript { display: none !important; }
 "#;
+
+/// Extra UA rule applied in quirks mode: table text inherits from the body.
+pub const QUIRKS_UA_CSS: &str = r#"
+table { color: -moz-inherit-from-body; }
+"#;
