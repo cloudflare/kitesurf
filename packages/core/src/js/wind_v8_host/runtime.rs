@@ -265,7 +265,8 @@ pub(crate) fn run_page_jobs() -> Result<usize, RuntimeError> {
     let mut steps = 0;
     for handle in handles {
         let drained = with_realm(&handle, |vm, host, shared, _code| {
-            drain_in(vm, host).map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))
+            drain_in(vm, host, Value::UNDEFINED)
+                .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))
         });
         steps += drained?;
     }
@@ -435,7 +436,8 @@ fn prepare_call(request: &CallRequest) -> Result<Prepared, RuntimeError> {
         let value = vm
             .call_value(callee, this_wind, &args, host)
             .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-        drain_in(vm, host).map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
+        drain_in(vm, host, value)
+            .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
         let prepared = prepare_result(
             vm,
             host,
@@ -474,7 +476,7 @@ fn start_wind_wait(
     vm.native_objects.push(value);
     vm.call_value(then_w, value, &[resolve_w, reject_w], host)
         .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-    let _ = drain_in(vm, host);
+    let _ = drain_in(vm, host, value);
     Ok(WindWait { key, promise })
 }
 

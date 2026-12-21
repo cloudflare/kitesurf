@@ -24,7 +24,6 @@ pub(super) const SYMBOL_ITERATOR: SymbolId = SymbolId(0);
 pub(super) const HIDDEN_TARGET: &str = "__ksCollTarget";
 pub(super) const HIDDEN_INDEX: &str = "__ksCollIndex";
 pub(super) const HIDDEN_ITER_PROTO: &str = "__ksCollIterProto";
-const HIDDEN_CLEANUP: &str = "__ksCollCleanup";
 pub(super) const METHOD_FLAGS: PropertyFlags =
     PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 pub(super) const ACCESSOR_FLAGS: PropertyFlags =
@@ -820,25 +819,17 @@ fn finalization_registry_ctor(
     let proto = global_proto(vm, host, "FinalizationRegistry")?;
     let base = vm.enter_roots();
     vm.root_temp(callback);
-    let mut dict = DictObject::new();
-    let cleanup_atom = vm.atoms.intern(HIDDEN_CLEANUP);
-    dict.insert(
-        cleanup_atom,
-        PropertyFlags::NONE,
-        callback,
-        Value::UNDEFINED,
-    );
-    let dict_raw = vm.heap.dicts.alloc_raw(dict);
     let payload_raw = vm
         .heap
         .finalization_registries
-        .alloc_raw(FinalizationRegistryData::default());
+        .alloc_raw(FinalizationRegistryData {
+            cleanup: callback,
+            ..FinalizationRegistryData::default()
+        });
     let mut header = ObjHeader::new(ObjectKind::FinalizationRegistry);
-    header.shape = ShapeId::DICT;
-    header.aux = dict_raw;
     header.payload = u64::from(payload_raw);
     header.proto = Some(proto);
-    let id = vm.rooted_alloc_object(SlabClass::Class3, header);
+    let id = vm.rooted_alloc_object(SlabClass::Class0, header);
     vm.exit_roots(base);
     Ok(Value::from_object(id))
 }
@@ -889,10 +880,13 @@ fn finalization_unregister(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value
     let Some(data) = vm.heap.finalization_registries.get_raw_mut(payload) else {
         return Ok(FALSE);
     };
-    let before = data.registrations.len();
-    data.registrations
-        .retain(|r| !Value::same_value_zero(r.unregister_token, token));
-    Ok(bool_value(data.registrations.len() < before))
+    let before = data.registrations.len() + data.ready.len();
+    let keep = |r: &FinalizationRegistration| !Value::same_value_zero(r.unregister_token, token);
+    data.registrations.retain(keep);
+    data.ready.retain(keep);
+    Ok(bool_value(
+        data.registrations.len() + data.ready.len() < before,
+    ))
 }
 
 fn install_proto_methods(
@@ -967,6 +961,7 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
         &[
             ("register", finalization_register),
             ("unregister", finalization_unregister),
+            ("cleanupSome", super::finalization::cleanup_some),
         ],
     );
 }

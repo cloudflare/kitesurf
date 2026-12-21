@@ -75,6 +75,16 @@ function makeCycles(n: number): void {
   }
 }
 
+test("collected Wind holdings reach the page at a job boundary", async ({ page }) => {
+  await setContent(page, "<p>cleanup</p>");
+  await page.evaluate(`var cleaned = [];
+    var registry = new FinalizationRegistry(held => cleaned.push(held));
+    (function () { registry.register({}, "collected"); })()`);
+  await collectBoa(page);
+  await page.evaluate("0");
+  expect(await page.evaluate("cleaned.join()")).toBe("collected");
+});
+
 test("the collector weakens an unheld boa<->V8 cycle", async ({ page }) => {
   await setContent(page, PAGE);
   await collectBoa(page);

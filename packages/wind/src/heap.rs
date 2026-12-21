@@ -821,7 +821,8 @@ impl Heap {
             ObjectKind::Set => self.visit_set_values(index, visit),
             ObjectKind::FinalizationRegistry => {
                 if let Some(registry) = self.finalization_registries.get_raw(index) {
-                    for registration in &registry.registrations {
+                    visit(registry.cleanup);
+                    for registration in registry.registrations.iter().chain(&registry.ready) {
                         visit(registration.held);
                     }
                 }
