@@ -17,13 +17,11 @@ use crate::vm::sign_extend_24;
 
 use super::Ctx;
 
-const WITH_SRC_CLOSURE: u8 = 0xFE;
 const WITH_CLOSURE_MAGIC: u8 = 0x5A;
 const WITH_PUSH: u8 = 0xA0;
 const WITH_GET: u8 = 0xA1;
 const WITH_SET: u8 = 0xA2;
 const WITH_TYPEOF: u8 = 0xA3;
-const WITH_DELETE: u8 = 0xA4;
 const WITH_THIS: u8 = 0xA5;
 const WITH_GET_REF: u8 = 0xA6;
 const WITH_SET_REF: u8 = 0xA7;
@@ -120,19 +118,6 @@ fn capture_plan(
     plan
 }
 
-fn is_delete_follow(id_span: Span, code: &[u32], spans: &[Span], next: usize) -> bool {
-    let Some(&word) = code.get(next) else {
-        return false;
-    };
-    if decode_op(word) != Opcode::LoadPrim || decode_bx(word) != PrimKind::True as u16 {
-        return false;
-    }
-    let nspan = spans.get(next).copied().unwrap_or_default();
-    nspan.start <= id_span.start
-        && nspan.end >= id_span.end
-        && (nspan.start != id_span.start || nspan.end != id_span.end)
-}
-
 fn is_undefined_receiver(code: &[u32], next: usize, dst: u8) -> bool {
     let Some(&word) = code.get(next) else {
         return false;
@@ -203,6 +188,29 @@ fn typeof_fallback_words(resolved: Resolved, dst: u8) -> (u8, Vec<u32>) {
 }
 
 impl<'a> Compiler<'a> {
+    pub(crate) fn emit_delete_name(
+        &mut self,
+        atom: Atom,
+        dst: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if !matches!(self.resolve_name(atom)?, Resolved::Global) {
+            self.emit_bool(false, dst, span);
+            return Ok(());
+        }
+        // A with object may shadow a non-deletable binding. Resolving its
+        // fallback must not read the value or trigger a getter or TDZ check.
+        let sub = match self.resolve_with_fallback(atom)? {
+            Resolved::Global => WITH_DELETE,
+            _ => WITH_DELETE_LOCAL,
+        };
+        let idx = self.chunk_atom_idx(atom)?;
+        let [header, payload] = with_custom(sub, WITH_SRC_CLOSURE, 0, dst, idx);
+        self.emit(header, span);
+        self.emit(payload, span);
+        Ok(())
+    }
+
     pub(super) fn compile_with(
         &mut self,
         object: ExprId,
@@ -363,16 +371,6 @@ impl<'a> Compiler<'a> {
             if op == Opcode::GetGlobalIc {
                 let dst = decode_a(word);
                 let atom_idx = decode_bx(word);
-                if pc + 1 < end
-                    && is_delete_follow(span, &self.funcs[cur].code, &self.funcs[cur].spans, pc + 1)
-                {
-                    let custom = with_custom(WITH_DELETE, source, 0, dst, atom_idx);
-                    self.funcs[cur].code[pc] = custom[0];
-                    self.insert_cur_words(pc + 1, &[custom[1]], span);
-                    end += 1;
-                    pc += 2;
-                    continue;
-                }
                 let call_this =
                     if pc + 1 < end && is_undefined_receiver(&self.funcs[cur].code, pc + 1, dst) {
                         Some(dst + 1)
@@ -414,6 +412,12 @@ impl<'a> Compiler<'a> {
             if op == Opcode::Ext {
                 let payload = self.funcs[cur].code.get(pc + 1).copied().unwrap_or(0);
                 let subop = decode_a(word);
+                if subop == ExtOp::PopWith as u8
+                    && decode_bx(word) == u16::from(WITH_SRC_CLOSURE)
+                    && matches!((payload >> 24) as u8, WITH_DELETE | WITH_DELETE_LOCAL)
+                {
+                    self.funcs[cur].code[pc] = encode_abx(op, subop, u16::from(source));
+                }
                 if subop == ExtOp::SetGlobalIc as u8 {
                     let value_reg = decode_bx(word) as u8;
                     let atom_idx = payload as u16;
@@ -544,41 +548,27 @@ impl<'a> Compiler<'a> {
             if op == Opcode::GetGlobalIc {
                 let dst = decode_a(word);
                 let atom_idx = decode_bx(word);
-                let is_delete =
-                    i + 1 < old_len && is_delete_follow(span, &old_code, &old_spans, i + 1);
-                let is_lvalue = !is_delete && lvalue_spans.contains(&(span.start, span.end));
+                let is_lvalue = lvalue_spans.contains(&(span.start, span.end));
                 if is_lvalue {
                     pending_ref = Some(atom_idx);
                 }
-                let sub = if is_delete {
-                    WITH_DELETE
-                } else if is_lvalue {
-                    WITH_GET_REF
-                } else {
-                    WITH_GET
-                };
+                let sub = if is_lvalue { WITH_GET_REF } else { WITH_GET };
                 let atom = body
                     .atoms
                     .get(usize::from(atom_idx))
                     .copied()
                     .unwrap_or(Atom::INVALID);
                 let resolved = fallbacks.get(&atom).copied().unwrap_or(Resolved::Global);
-                let (skip, fallback) = if is_delete {
-                    (0, Vec::new())
-                } else {
-                    read_fallback_words(resolved, dst)
-                };
+                let (skip, fallback) = read_fallback_words(resolved, dst);
                 let custom = with_custom(sub, WITH_SRC_CLOSURE, skip, dst, atom_idx);
                 new_code.push(custom[0]);
                 new_spans.push(span);
                 new_code.push(custom[1]);
                 new_spans.push(span);
                 push_fallback_words(&mut new_code, &mut new_spans, &fallback, span);
-                if !is_delete {
-                    bumped = true;
-                    if is_undefined_receiver(&old_code, i + 1, dst) {
-                        pending_this = Some(i + 1);
-                    }
+                bumped = true;
+                if is_undefined_receiver(&old_code, i + 1, dst) {
+                    pending_this = Some(i + 1);
                 }
                 i += 1;
                 continue;

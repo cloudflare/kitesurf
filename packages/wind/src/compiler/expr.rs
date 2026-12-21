@@ -516,6 +516,7 @@ impl<'a> Compiler<'a> {
                 self.free_temps(mark);
                 result
             }
+            ExprKind::Identifier(atom) => self.emit_delete_name(*atom, dst, span),
             ExprKind::Paren { inner } => self.emit_delete(dst, *inner, span),
             _ => {
                 self.emit_discard_expr(arg)?;
