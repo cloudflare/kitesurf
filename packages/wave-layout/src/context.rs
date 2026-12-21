@@ -64,6 +64,9 @@ pub struct ExclusionSpace {
     closed_max_block_start: f32,
     /// Greatest block start of the floats from `open_from` on.
     open_max_block_start: f32,
+    /// Where offsets in the mirrored view start, counting back from there. It lies past the
+    /// context's end edge when the mirrored block overflows it.
+    mirror: Option<f32>,
 }
 
 impl Default for ExclusionSpace {
@@ -75,6 +78,7 @@ impl Default for ExclusionSpace {
             max_block_start: f32::NEG_INFINITY,
             closed_max_block_start: f32::NEG_INFINITY,
             open_max_block_start: f32::NEG_INFINITY,
+            mirror: None,
         }
     }
 }
@@ -92,8 +96,38 @@ impl ExclusionSpace {
     pub fn len(&self) -> usize {
         self.floats.len()
     }
+    /// Switch callers between offsets from the context's own start edge and from the opposite one.
+    /// Floats stay stored from the start edge, so nested direction changes add no rounding error.
+    pub fn toggle_mirror(&mut self, axis: f32) {
+        self.mirror = match self.mirror {
+            Some(_) => None,
+            None => Some(axis),
+        };
+    }
+    pub(crate) fn is_mirrored(&self) -> bool {
+        self.mirror.is_some()
+    }
+    fn unmirror_float(&self, mut exclusion: FloatExclusion) -> FloatExclusion {
+        if let Some(axis) = self.mirror {
+            let rect = &mut exclusion.rect;
+            rect.origin.inline = axis - rect.origin.inline - rect.size.inline;
+            exclusion.side = match exclusion.side {
+                FloatBandSide::Left => FloatBandSide::Right,
+                FloatBandSide::Right => FloatBandSide::Left,
+            };
+        }
+        exclusion
+    }
+    fn unmirror_sides(&self, left: bool, right: bool) -> (bool, bool) {
+        if self.is_mirrored() {
+            (right, left)
+        } else {
+            (left, right)
+        }
+    }
     /// Record one float exclusion.
     pub fn add_float(&mut self, exclusion: FloatExclusion) {
+        let exclusion = self.unmirror_float(exclusion);
         self.floats.push(exclusion);
         self.open_from = self.floats.len();
         self.closed_max_block_start = self.max_block_start.max(exclusion.rect.origin.block);
@@ -103,6 +137,7 @@ impl ExclusionSpace {
     /// Record a float that a later margin can still move, placed with `margin` counted.
     pub fn add_open_float(&mut self, exclusion: FloatExclusion, margin: f32) {
         self.move_open_floats(margin);
+        let exclusion = self.unmirror_float(exclusion);
         self.floats.push(exclusion);
         self.open_max_block_start = self.open_max_block_start.max(exclusion.rect.origin.block);
         self.max_block_start = self.closed_max_block_start.max(self.open_max_block_start);
@@ -118,12 +153,7 @@ impl ExclusionSpace {
     }
     /// Whether clearing the given sides clears a float that is still open.
     pub fn clears_open_float(&self, clear_left: bool, clear_right: bool) -> bool {
-        self.floats[self.open_from..]
-            .iter()
-            .any(|exclusion| match exclusion.side {
-                FloatBandSide::Left => clear_left,
-                FloatBandSide::Right => clear_right,
-            })
+        self.clears_open_float_before(clear_left, clear_right, self.floats.len())
     }
     /// Move the open floats to where they sit if their block's top margin sums to `margin`.
     pub fn move_open_floats(&mut self, margin: f32) {
@@ -144,8 +174,10 @@ impl ExclusionSpace {
     ) -> (f32, f32) {
         let container = container_inline.max(0.0);
         let band_end = block_start + block_size;
-        let mut inline_start = 0.0f32;
-        let mut inline_end = container;
+        let (mut inline_start, mut inline_end) = match self.mirror {
+            Some(axis) => (axis - container, axis),
+            None => (0.0f32, container),
+        };
         for exclusion in &self.floats {
             if !overlaps_band(exclusion, block_start, band_end) {
                 continue;
@@ -159,6 +191,9 @@ impl ExclusionSpace {
                     inline_end = inline_end.min(exclusion.rect.origin.inline);
                 }
             }
+        }
+        if let Some(axis) = self.mirror {
+            (inline_start, inline_end) = (axis - inline_end, axis - inline_start);
         }
         let start = inline_start.clamp(0.0, container);
         let end = inline_end.clamp(0.0, container).max(start);
@@ -210,6 +245,7 @@ impl ExclusionSpace {
         current_block: f32,
         limit: usize,
     ) -> f32 {
+        let (clear_left, clear_right) = self.unmirror_sides(clear_left, clear_right);
         let mut result = current_block;
         for exclusion in &self.floats[..limit.min(self.floats.len())] {
             let cleared = match exclusion.side {
@@ -230,6 +266,7 @@ impl ExclusionSpace {
         clear_right: bool,
         limit: usize,
     ) -> bool {
+        let (clear_left, clear_right) = self.unmirror_sides(clear_left, clear_right);
         let limit = limit.min(self.floats.len());
         self.floats[self.open_from.min(limit)..limit]
             .iter()
@@ -645,6 +682,29 @@ mod tests {
         let band = space.find_band_for_box(0.0, 400.0, 20.0, 300.0);
         assert_band(band, (70.0, 0.0, 300.0));
         assert_eq!(space.max_float_block_end(), 70.0);
+    }
+
+    #[test]
+    fn open_floats_added_in_the_mirrored_view_move_and_clear_in_both_views() {
+        let mut space = ExclusionSpace::new();
+        space.toggle_mirror(300.0);
+        let float = exclusion(220.0, 0.0, 80.0, 40.0, FloatBandSide::Right);
+        space.add_open_float(float, 0.0);
+        assert!(space.clears_open_float(false, true));
+        assert!(!space.clears_open_float(true, false));
+        assert_eq!(space.available_band(0.0, 10.0, 300.0), (0.0, 220.0));
+
+        space.toggle_mirror(300.0);
+        assert!(space.clears_open_float(true, false));
+        assert!(!space.clears_open_float(false, true));
+        assert!(space.settle(20.0));
+        assert_eq!(space.available_band(0.0, 10.0, 300.0), (0.0, 300.0));
+        assert_eq!(space.available_band(50.0, 10.0, 300.0), (80.0, 300.0));
+        assert_eq!(space.clearance_offset(true, false, 0.0), 60.0);
+
+        space.toggle_mirror(300.0);
+        assert_eq!(space.available_band(50.0, 10.0, 300.0), (0.0, 220.0));
+        assert_eq!(space.clearance_offset(false, true, 0.0), 60.0);
     }
 
     #[test]
