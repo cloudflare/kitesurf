@@ -415,19 +415,23 @@ pub(super) fn get_on_object(
     if let Some(value) = dense_element(vm, header, atom) {
         return Ok(Some((Some(value), None)));
     }
+    if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
+        // Very long arrays keep their length only in the dictionary, and an element written
+        // past the end updates only the elements, so the larger one is current.
+        let dict = (header.shape == ShapeId::DICT).then_some(header.aux);
+        let stored = dict
+            .and_then(|raw| vm.heap.dicts.get_raw(raw)?.get(atom)?.value.as_f64())
+            .unwrap_or(0.0);
+        let length = f64::from(array_length(vm, id)).max(stored);
+        return Ok(Some((Some(Value::from_number(length)), None)));
+    }
     if header.shape == ShapeId::DICT {
-        // Conversion leaves an implicit length out of the dictionary, so a miss still
-        // has to reach the checks below instead of the zero on Array.prototype.
         if let Some(value) = get_dict_property(vm, host, header.aux, recv, atom)? {
             return Ok(Some((Some(value), None)));
         }
     } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
         let value = read_own_slot(vm, id, header, slot.offset);
         return Ok(Some((Some(value), None)));
-    }
-    if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
-        let length = array_length(vm, id);
-        return Ok(Some((Some(Value::from_number(f64::from(length))), None)));
     }
     if header.kind == ObjectKind::TypedArray
         && atom_text_is(vm, atom, "length")

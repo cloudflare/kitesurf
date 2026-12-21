@@ -7,6 +7,7 @@
 
 pub(super) mod assign;
 pub(super) mod class;
+mod completion;
 pub(super) mod emit;
 pub(super) mod expr;
 pub(super) mod func;
@@ -16,7 +17,9 @@ mod operand_scan;
 pub(super) mod ops;
 pub(super) mod primary;
 mod reject;
+mod root;
 pub(super) mod stmt;
+mod switch;
 mod var_scope;
 #[cfg(test)]
 mod tests;
@@ -93,6 +96,8 @@ pub(super) struct SinglePass<'a> {
     fresh_stack: Vec<Option<u8>>,
     const_values: FxHashMap<u32, ops::CV>,
     block_vars: Vec<var_scope::BlockVar>,
+    completion: completion::Completion,
+    hoisted: root::Hoisted,
     depth: u16,
     last_closure: Option<(u32, u32)>,
 }
@@ -145,6 +150,8 @@ impl<'a> SinglePass<'a> {
             fresh_stack: Vec::new(),
             const_values: FxHashMap::default(),
             block_vars: Vec::new(),
+            completion: completion::Completion::default(),
+            hoisted: root::Hoisted::default(),
             depth: 0,
             last_closure: None,
         })

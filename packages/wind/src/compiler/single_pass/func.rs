@@ -48,7 +48,7 @@ impl SinglePass<'_> {
             if self.at_eof() {
                 return Err(());
             }
-            terminated = self.parse_list_statement()?.0;
+            terminated = self.parse_list_statement()?;
             any = true;
         }
         self.expect_p(P::RBrace)?;

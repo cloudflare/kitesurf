@@ -8,7 +8,6 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::scope::BindingKind;
 use crate::error::Span;
-use crate::value::ChunkId;
 
 use super::lexer::{Kw, Lexer, P, Tk, Token};
 use super::{R, SinglePass};
@@ -36,7 +35,7 @@ impl<'a> SinglePass<'a> {
         Err(())
     }
 
-    fn is_expr_stmt_start(&self) -> bool {
+    pub(super) fn is_expr_stmt_start(&self) -> bool {
         match self.cur.kind {
             Tk::Number(_)
             | Tk::Str
@@ -68,120 +67,64 @@ impl<'a> SinglePass<'a> {
         }
     }
 
-    pub(super) fn compile_root_script(&mut self) -> R<ChunkId> {
-        let name = self.atoms.intern("script");
-        self.push_func(None, false, name);
-        self.ctx_mut().source_span = Span::new(0, u32::MAX);
-        let scope_idx = self.enter_scope(0);
-        self.ctx_mut().func_scope = scope_idx;
-        let atom_this = self.atom_this;
-        let cur = self.cur_func;
-        self.bind_new_binding(
-            cur,
-            scope_idx,
-            atom_this,
-            BindingKind::Param,
-            0,
-            0,
-            false,
-            false,
-        )?;
-        if matches!(self.cur.kind, Tk::Str) {
-            return Err(());
-        }
-        let mut saw_code = false;
-        while !self.at_eof() {
-            if self.is_expr_stmt_start() {
-                let mark = self.temp_mark();
-                let dst = self.alloc_temp()?;
-                let span = self.cur_span();
-                self.parse_expr_to(Some(dst))?;
-                self.expect_semicolon()?;
-                saw_code = true;
-                if self.at_eof() {
-                    self.emit_abx(Opcode::Return, dst, 0, span);
-                    self.free_temps(mark);
-                    return self.finalize_frame();
-                }
-                self.free_temps(mark);
-                continue;
-            }
-            let (_terminated, is_decl) = self.parse_list_statement()?;
-            if saw_code && is_decl {
-                return Err(());
-            }
-            if !is_decl {
-                saw_code = true;
-            }
-        }
-        // Only a trailing expression's completion value is tracked here; the AST compiler
-        // carries it through blocks, branches and loops for the rest.
-        if saw_code {
-            return Err(());
-        }
-        let mark = self.temp_mark();
-        let dst = self.alloc_temp()?;
-        self.emit_undefined(dst, Span::default());
-        self.emit_abx(Opcode::Return, dst, 0, Span::default());
-        self.free_temps(mark);
-        self.finalize_frame()
-    }
-
-    /// Parses one statement, returning `(terminates, is_declaration)`.
-    fn parse_statement(&mut self) -> R<(bool, bool)> {
-        self.parse_statement_in(false)
+    /// Parses the body of an `if` or a loop, which may not run after the code before it.
+    /// Returns whether it always leaves the function.
+    fn parse_statement(&mut self) -> R<bool> {
+        let outer = self.open_completion_list();
+        let terminated = self.parse_statement_in(false)?;
+        self.close_completion_list(outer);
+        Ok(terminated)
     }
 
     /// Parses one statement of a statement list.
-    pub(super) fn parse_list_statement(&mut self) -> R<(bool, bool)> {
+    pub(super) fn parse_list_statement(&mut self) -> R<bool> {
         self.parse_statement_in(true)
     }
 
-    fn parse_statement_in(&mut self, in_list: bool) -> R<(bool, bool)> {
+    fn parse_statement_in(&mut self, in_list: bool) -> R<bool> {
+        self.reset_completion();
         match self.cur.kind {
-            Tk::Punct(P::LBrace) => {
-                let terminated = self.parse_block()?;
-                Ok((terminated, false))
-            }
+            Tk::Punct(P::LBrace) => return self.parse_block(),
             Tk::Punct(P::Semicolon) => {
                 self.bump()?;
-                Ok((false, false))
+            }
+            // A lone function here is an Annex B extension that binds its name only when the
+            // branch runs, and the others are errors. Neither can be hoisted.
+            Tk::Keyword(Kw::Let | Kw::Const | Kw::Function | Kw::Class) if !in_list => {
+                return Err(());
             }
             Tk::Keyword(Kw::Var | Kw::Let | Kw::Const) => {
                 self.parse_var_decl_no_semi(in_list)?;
                 self.expect_semicolon()?;
-                Ok((false, true))
             }
-            Tk::Keyword(Kw::Function) => {
-                self.parse_function_decl()?;
-                Ok((false, true))
-            }
+            Tk::Keyword(Kw::Function) => self.parse_function_decl()?,
             Tk::Keyword(Kw::Class) => {
                 let span = self.cur_span();
                 self.compile_class_decl(span)?;
-                Ok((false, true))
             }
-            Tk::Keyword(Kw::If) => self.parse_if(),
-            Tk::Keyword(Kw::While) => self.parse_while(),
-            Tk::Keyword(Kw::Do) => self.parse_do_while(),
-            Tk::Keyword(Kw::For) => self.parse_for(in_list),
-            Tk::Keyword(Kw::Return) => self.parse_return(),
-            Tk::Keyword(Kw::Throw) => self.parse_throw(),
-            Tk::Keyword(Kw::Break | Kw::Continue) => {
-                self.parse_break_continue()?;
-                Ok((false, false))
+            Tk::Keyword(Kw::If) => return self.parse_if(),
+            Tk::Keyword(Kw::While) => self.parse_while()?,
+            Tk::Keyword(Kw::Do) => self.parse_do_while()?,
+            Tk::Keyword(Kw::For) => self.parse_for(in_list)?,
+            Tk::Keyword(Kw::Switch) => self.parse_switch()?,
+            Tk::Keyword(Kw::Return) => {
+                self.parse_return()?;
+                return Ok(true);
             }
+            Tk::Keyword(Kw::Throw) => {
+                self.parse_throw()?;
+                return Ok(true);
+            }
+            Tk::Keyword(Kw::Break | Kw::Continue) => self.parse_break_continue()?,
             _ => {
                 if !self.is_expr_stmt_start() {
                     return Err(());
                 }
-                let span = self.cur_span();
-                self.parse_expr_to(None)?;
-                let _ = span;
+                self.parse_expr_statement()?;
                 self.expect_semicolon()?;
-                Ok((false, false))
             }
         }
+        Ok(false)
     }
 
     fn parse_block(&mut self) -> R<bool> {
@@ -195,7 +138,7 @@ impl<'a> SinglePass<'a> {
             if self.at_eof() {
                 return Err(());
             }
-            terminated = self.parse_list_statement()?.0;
+            terminated = self.parse_list_statement()?;
             any = true;
         }
         let close = self.expect_p(P::RBrace)?;
@@ -263,8 +206,7 @@ impl<'a> SinglePass<'a> {
             global,
         )?;
         if global {
-            let idx = self.chunk_atom_idx(atom)?;
-            self.emit_ext(ExtOp::DeclareGlobalLex, 0, u32::from(idx), span);
+            self.hoist_lexical(atom, span)?;
         }
         let local_reg = (!global).then_some(reg);
         if self.at_p(P::Assign) {
@@ -274,6 +216,12 @@ impl<'a> SinglePass<'a> {
             return Err(());
         } else if let Some(reg) = local_reg {
             self.emit_undefined(reg, span);
+        } else {
+            let mark = self.temp_mark();
+            let tmp = self.alloc_temp()?;
+            self.emit_undefined(tmp, span);
+            self.store_ident_value(atom, tmp, span)?;
+            self.free_temps(mark);
         }
         self.set_binding_init_pos(atom, self.cur.start);
         Ok(())
@@ -324,70 +272,56 @@ impl<'a> SinglePass<'a> {
         let root = self.is_root_frame();
         let parent = self.cur_func;
         let func_scope = self.ctx().func_scope;
-        let mut target = 0u8;
+        let target = if root { 0 } else { self.alloc_hidden_local()? };
+        self.bind_new_binding(
+            parent,
+            func_scope,
+            name,
+            BindingKind::Function,
+            target,
+            0,
+            false,
+            root,
+        )?;
         if root {
-            self.bind_new_binding(
-                parent,
-                func_scope,
-                name,
-                BindingKind::Function,
-                0,
-                0,
-                false,
-                true,
-            )?;
-            let idx = self.chunk_atom_idx(name)?;
-            self.emit_ext(ExtOp::DeclareGlobalVar, 0, u32::from(idx), span);
-        } else {
-            target = self.alloc_hidden_local()?;
-            self.bind_new_binding(
-                parent,
-                func_scope,
-                name,
-                BindingKind::Function,
-                target,
-                0,
-                false,
-                false,
-            )?;
+            self.hoist_var(name, span)?;
+        }
+        let child = self.compile_function_chunk(parent, name, self.strict, 0, span)?;
+        let end = self.cur_span();
+        let closure_span = Span::new(span.start, end.end);
+        if root {
+            return self.hoist_function(name, child, closure_span);
         }
         let mark = self.temp_mark();
         let tmp = self.alloc_temp()?;
-        let child = self.compile_function_chunk(parent, name, self.strict, 0, span)?;
-        let end = self.cur_span();
-        self.emit_new_closure(parent, tmp, child, Span::new(span.start, end.end))?;
-        if root {
-            let idx = self.chunk_atom_idx(name)?;
-            self.emit_ext(ExtOp::SetGlobalIc, u16::from(tmp), u32::from(idx), span);
-        } else {
-            self.emit_mov(target, tmp, span);
-        }
+        self.emit_new_closure(parent, tmp, child, closure_span)?;
+        self.emit_mov(target, tmp, span);
         self.free_temps(mark);
         Ok(())
     }
 
-    fn parse_if(&mut self) -> R<(bool, bool)> {
+    fn parse_if(&mut self) -> R<bool> {
         let span = self.cur_span();
         self.expect_kw(Kw::If)?;
         self.expect_p(P::LParen)?;
         let else_label = self.new_label();
         self.parse_branch_false(else_label)?;
         self.expect_p(P::RParen)?;
-        let (cons_term, _) = self.parse_statement()?;
+        let cons_term = self.parse_statement()?;
         if !self.at_kw(Kw::Else) {
             self.bind_label(else_label);
-            return Ok((false, false));
+            return Ok(false);
         }
         self.bump()?;
         let end_label = self.new_label();
         self.emit_jmp_label(end_label, span);
         self.bind_label(else_label);
-        let (alt_term, _) = self.parse_statement()?;
+        let alt_term = self.parse_statement()?;
         self.bind_label(end_label);
-        Ok((cons_term && alt_term, false))
+        Ok(cons_term && alt_term)
     }
 
-    fn parse_while(&mut self) -> R<(bool, bool)> {
+    fn parse_while(&mut self) -> R<()> {
         let span = self.cur_span();
         self.expect_kw(Kw::While)?;
         let start = self.new_label();
@@ -402,10 +336,10 @@ impl<'a> SinglePass<'a> {
         result?;
         self.emit_jmp_label(start, span);
         self.bind_label(end);
-        Ok((false, false))
+        Ok(())
     }
 
-    fn parse_do_while(&mut self) -> R<(bool, bool)> {
+    fn parse_do_while(&mut self) -> R<()> {
         let span = self.cur_span();
         self.expect_kw(Kw::Do)?;
         let start = self.new_label();
@@ -424,7 +358,7 @@ impl<'a> SinglePass<'a> {
         self.expect_semicolon()?;
         self.emit_jmp_label(start, span);
         self.bind_label(end);
-        Ok((false, false))
+        Ok(())
     }
 
     fn scan_after_for_header(&mut self) -> R<(Lexer<'a>, Token, Option<Token>)> {
@@ -462,7 +396,7 @@ impl<'a> SinglePass<'a> {
         }
     }
 
-    fn parse_for(&mut self, in_list: bool) -> R<(bool, bool)> {
+    fn parse_for(&mut self, in_list: bool) -> R<()> {
         let span = self.cur_span();
         self.expect_kw(Kw::For)?;
         if self.at_kw(Kw::Await) {
@@ -529,10 +463,10 @@ impl<'a> SinglePass<'a> {
             }
             self.exit_scope();
         }
-        Ok((false, false))
+        Ok(())
     }
 
-    fn parse_return(&mut self) -> R<(bool, bool)> {
+    fn parse_return(&mut self) -> R<()> {
         let span = self.cur_span();
         self.expect_kw(Kw::Return)?;
         if self.ctx().parent.is_none() {
@@ -548,7 +482,7 @@ impl<'a> SinglePass<'a> {
             self.emit_abx(Opcode::Return, dst, 0, span);
             self.free_temps(mark);
             self.expect_semicolon()?;
-            return Ok((true, false));
+            return Ok(());
         }
         let simple = if matches!(self.cur.kind, Tk::Ident(_) | Tk::Keyword(Kw::This)) {
             let next = self.peek()?;
@@ -561,7 +495,7 @@ impl<'a> SinglePass<'a> {
             let reg = self.value_reg(ev, span)?;
             self.emit_abx(Opcode::Return, reg, 0, span);
             self.expect_semicolon()?;
-            return Ok((true, false));
+            return Ok(());
         }
         let mark = self.temp_mark();
         let dst = self.alloc_temp()?;
@@ -569,10 +503,10 @@ impl<'a> SinglePass<'a> {
         self.emit_abx(Opcode::Return, dst, 0, span);
         self.free_temps(mark);
         self.expect_semicolon()?;
-        Ok((true, false))
+        Ok(())
     }
 
-    fn parse_throw(&mut self) -> R<(bool, bool)> {
+    fn parse_throw(&mut self) -> R<()> {
         let span = self.cur_span();
         self.expect_kw(Kw::Throw)?;
         if self.cur.line_before {
@@ -584,7 +518,7 @@ impl<'a> SinglePass<'a> {
         self.emit_ext(ExtOp::Throw, u16::from(tmp), 0, span);
         self.free_temps(mark);
         self.expect_semicolon()?;
-        Ok((true, false))
+        Ok(())
     }
 
     fn parse_break_continue(&mut self) -> R<()> {
@@ -594,15 +528,15 @@ impl<'a> SinglePass<'a> {
         if self.at_ident() && !self.cur.line_before {
             return Err(());
         }
-        let target = self
+        let index = self
             .ctx()
             .break_stack
             .iter()
-            .rev()
-            .find(|(_, _, cont)| !is_continue || *cont != usize::MAX)
-            .map(|(_, brk, cont)| if is_continue { *cont } else { *brk })
+            .rposition(|&(_, _, cont)| !is_continue || cont != usize::MAX)
             .ok_or(())?;
-        self.emit_jmp_label(target, span);
+        let (_, end, cont) = self.ctx().break_stack[index];
+        self.escape_completion(index);
+        self.emit_jmp_label(if is_continue { cont } else { end }, span);
         self.expect_semicolon()?;
         Ok(())
     }

@@ -18,6 +18,8 @@ use crate::parser::parse_script;
 use crate::realm::Realm;
 use crate::value::{ChunkId, Value};
 
+mod root;
+
 fn verify_all(chunks: &ChunkArena) {
     for index in 1..=chunks.len() {
         let raw = NonZeroU32::new(index as u32).expect("nonzero");
@@ -391,14 +393,12 @@ fn single_pass_bails_cleanly_on_unsupported_or_complex_syntax() {
         "class A extends Object {}",
         "const f = ({ a }) => a;",
         "`hello`",
-        "switch (1) { case 1: break; }",
         "try { 1; } catch (e) { 2; }",
         "for (const x of [1, 2]) x;",
         "x; let x = 1;",
         "function f() { return g(); } function g() { return 1; } f()",
         "let g = new.target;",
         "let x = 1; delete x;",
-        "({ a: 1 }).a; let x = 1 / 0;",
     ] {
         assert_bails(source);
     }
