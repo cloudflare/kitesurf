@@ -11,22 +11,19 @@ use wasm_bindgen::{JsCast, JsValue};
 use wind::builtins::bigint_ops;
 use wind::host::{HostHandle, HostHooks, PropDesc};
 use wind::value::{ObjectId, StringId, SymbolId, Value};
-use wind::vm::{Vm, get_element, get_property, set_element};
+use wind::vm::{Vm, get_element, get_own_property_desc, get_property, set_element};
 
 use super::backend::V8Host;
-use super::handles::{SharedRef, VmSwap};
+use super::handles::SharedRef;
 use super::proxy_traps;
 use crate::js::wind_bridge::WindBridgeHost;
 
 const MAX_DEPTH: u32 = 32;
+const UTF16_CHUNK_UNITS: usize = 8192;
+const FAST_JS_STRING_UNITS: u32 = 1024;
 
 pub(super) fn nested_host(shared: SharedRef) -> WindBridgeHost<V8Host> {
     WindBridgeHost::new(V8Host::from_shared(shared))
-}
-
-fn park_v8<T>(vm: &mut Vm, shared: &SharedRef, run: impl FnOnce() -> T) -> T {
-    let _swap = VmSwap::enter(vm, shared.clone());
-    run()
 }
 
 pub(crate) fn global_value(vm: &mut Vm, name: &str) -> Option<Value> {
@@ -44,9 +41,30 @@ fn prop_named(
     get_property(vm, host, target, atom).ok()
 }
 
-pub(crate) fn wind_string_to_v8(vm: &Vm, id: StringId) -> JsValue {
+fn utf16_to_v8(units: &[u16]) -> JsValue {
+    if units.len() <= UTF16_CHUNK_UNITS {
+        return JsValue::from(js_sys::JsString::from_char_code(units));
+    }
+    let parts = Array::new();
+    for chunk in units.chunks(UTF16_CHUNK_UNITS) {
+        let part: JsValue = js_sys::JsString::from_char_code(chunk).into();
+        parts.push(&part);
+    }
+    parts.join("").into()
+}
+
+pub(crate) fn wind_string_to_v8(vm: &mut Vm, id: StringId) -> JsValue {
+    if let Some(bytes) = vm.heap.string_latin1_bytes(id) {
+        if bytes.is_ascii() {
+            if let Ok(text) = core::str::from_utf8(bytes) {
+                return JsValue::from_str(text);
+            }
+        }
+        let units: Vec<u16> = bytes.iter().map(|&byte| u16::from(byte)).collect();
+        return utf16_to_v8(&units);
+    }
     let units = vm.heap.string_code_units(id);
-    JsValue::from(js_sys::JsString::from_char_code(&units))
+    utf16_to_v8(&units)
 }
 
 fn well_known_symbol(raw: u32) -> Option<JsValue> {
@@ -182,12 +200,6 @@ pub(crate) fn host_object_value(
         shared.borrow_mut().wind_objs.insert(raw, id);
     }
     wrapper
-}
-
-fn is_typed_array_or_buffer(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> bool {
-    park_v8(vm, shared, || {
-        js_sys::ArrayBuffer::is_view(value) || value.is_instance_of::<js_sys::ArrayBuffer>()
-    })
 }
 
 fn v8_intrinsic_proto(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Option<Value> {
@@ -403,32 +415,15 @@ fn wind_uint8_to_v8(
     Some(kind.view(&buffer_js, length))
 }
 
-fn wind_bytes_to_wind(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    shared: &SharedRef,
-    value: &JsValue,
-) -> Option<Value> {
-    let (bytes, is_buffer) = park_v8(vm, shared, || {
-        let bytes = js_sys::Uint8Array::new(value).to_vec();
-        let is_buffer = value.is_instance_of::<js_sys::ArrayBuffer>();
-        (bytes, is_buffer)
-    });
-    let ctor = global_value(vm, "Uint8Array")?;
-    let array_ctor = global_value(vm, "Array")?;
-    let array = vm
-        .call_value(array_ctor, Value::UNDEFINED, &[], host)
-        .ok()?;
-    for (index, byte) in bytes.iter().enumerate() {
-        let key = Value::from_i32(index as i32);
-        let item = Value::from_i32(i32::from(*byte));
-        set_element(vm, host, array, key, item, false).ok()?;
-    }
-    let view = vm.construct_value(host, ctor, &[array]).ok()?;
-    if is_buffer {
-        return prop_named(vm, host, view, "buffer");
-    }
-    Some(view)
+fn js_has_surrogates(value: &JsValue) -> bool {
+    let regexp = js_sys::RegExp::new(r"[\uD800-\uDFFF]", "");
+    let Ok(test) = Reflect::get(&regexp, &JsValue::from_str("test")) else {
+        return true;
+    };
+    let Ok(test) = test.dyn_into::<js_sys::Function>() else {
+        return true;
+    };
+    Reflect::apply(&test, &regexp, &Array::of1(value)).map_or(true, |found| found.is_truthy())
 }
 
 pub(crate) fn v8_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value {
@@ -439,10 +434,10 @@ pub(crate) fn v8_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Va
 
 pub(super) fn v8_to_wind_in(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    _host: &mut dyn HostHooks<Vm>,
     shared: &SharedRef,
     value: &JsValue,
-    depth: u32,
+    _depth: u32,
 ) -> Value {
     if value.is_undefined() {
         return Value::UNDEFINED;
@@ -458,6 +453,14 @@ pub(super) fn v8_to_wind_in(
     }
     if value.is_string() {
         let js: &js_sys::JsString = value.unchecked_ref();
+        if js.length() >= FAST_JS_STRING_UNITS && !js_has_surrogates(value) {
+            if let Some(text) = value.as_string() {
+                let mut scratch = Vec::new();
+                let id =
+                    crate::js::wind_bridge::strings::intern_utf8(vm, text.as_bytes(), &mut scratch);
+                return Value::from_string(id);
+            }
+        }
         let units: Vec<u16> = js.iter().collect();
         let mut scratch = Vec::new();
         let id = crate::js::wind_bridge::strings::intern_units(vm, &units, &mut scratch);
@@ -477,11 +480,6 @@ pub(super) fn v8_to_wind_in(
     }
     if value.is_function() {
         return host_object_value(vm, shared, value, true);
-    }
-    if depth < MAX_DEPTH && is_typed_array_or_buffer(vm, shared, value) {
-        if let Some(bytes) = wind_bytes_to_wind(vm, host, shared, value) {
-            return bytes;
-        }
     }
     host_object_value(vm, shared, value, false)
 }
@@ -539,11 +537,25 @@ pub(super) fn wind_to_v8_in(
             return converted;
         }
     }
-    proxy_for_value(vm, shared, value, kind)
+    proxy_for_value(vm, host, shared, value, kind)
+}
+
+fn function_has_prototype(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shared: &SharedRef,
+    value: Value,
+) -> bool {
+    let key = key_to_wind(vm, host, shared, &JsValue::from_str("prototype"));
+    get_own_property_desc(vm, host, value, key)
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 fn proxy_for_value(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     shared: &SharedRef,
     value: Value,
     kind: wind::heap::ObjectKind,
@@ -564,7 +576,7 @@ fn proxy_for_value(
         shared.borrow_mut().proxy_by_value.remove(&bits);
     }
     let handler = ensure_proxy_handler(shared);
-    let target = proxy_target_value(kind);
+    let target = proxy_target_value(vm, host, shared, value, kind);
     let object: &Object = handler.unchecked_ref();
     let proxy = js_sys::Proxy::new(&target, object);
     let proxy_value: JsValue = proxy.into();
@@ -574,12 +586,20 @@ fn proxy_for_value(
     proxy_value
 }
 
-fn proxy_target_value(kind: wind::heap::ObjectKind) -> JsValue {
+fn proxy_target_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shared: &SharedRef,
+    value: Value,
+    kind: wind::heap::ObjectKind,
+) -> JsValue {
     match kind {
         wind::heap::ObjectKind::Array => JsValue::from(Array::new()),
         wind::heap::ObjectKind::Closure
         | wind::heap::ObjectKind::NativeFn
-        | wind::heap::ObjectKind::BoundFn => proxy_traps::function_proxy_target(),
+        | wind::heap::ObjectKind::BoundFn => {
+            proxy_traps::function_proxy_target(function_has_prototype(vm, host, shared, value))
+        }
         _ => JsValue::from(Object::new()),
     }
 }

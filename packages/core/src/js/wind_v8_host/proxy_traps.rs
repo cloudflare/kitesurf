@@ -19,7 +19,7 @@ use super::convert::{
 };
 use super::handles::{SharedRef, with_active_vm};
 
-pub(super) fn function_proxy_target() -> JsValue {
+fn constructible_function_target() -> JsValue {
     if let Some(wrap) =
         crate::js::internals::get("wrapBoaFunction").and_then(|v| v.dyn_into::<Function>().ok())
     {
@@ -45,6 +45,35 @@ pub(super) fn function_proxy_target() -> JsValue {
         })
         .filter(JsValue::is_function)
         .unwrap_or(JsValue::NULL)
+}
+
+fn bound_function_target() -> JsValue {
+    let function_proto = Reflect::get(&js_sys::global(), &JsValue::from_str("Function"))
+        .ok()
+        .and_then(|ctor| Reflect::get(&ctor, &JsValue::from_str("prototype")).ok())
+        .filter(JsValue::is_function);
+    if let Some(proto) = function_proto {
+        if let Some(bind) = Reflect::get(&proto, &JsValue::from_str("bind"))
+            .ok()
+            .and_then(|value| value.dyn_into::<Function>().ok())
+        {
+            let args = Array::of1(&JsValue::NULL);
+            if let Ok(target) = Reflect::apply(&bind, &proto, &args) {
+                if target.is_function() {
+                    return target;
+                }
+            }
+        }
+    }
+    constructible_function_target()
+}
+
+pub(super) fn function_proxy_target(constructible: bool) -> JsValue {
+    if constructible {
+        constructible_function_target()
+    } else {
+        bound_function_target()
+    }
 }
 
 fn desc_field(desc: &JsValue, name: &str) -> JsValue {
@@ -199,9 +228,14 @@ pub(super) fn proxy_has(shared: &SharedRef, target: &JsValue, key: &JsValue) -> 
         let mut host = nested_host(shared.clone());
         let key_wind = key_to_wind(vm, &mut host, shared, key);
         let found = has_element(vm, &mut host, value, key_wind).unwrap_or(false);
-        if !found {
-            if let Some(shell) = target.dyn_ref::<Object>() {
+        if let Some(shell) = target.dyn_ref::<Object>() {
+            if !found {
                 prune_stale_shell_key(shell, key);
+            }
+            let slot =
+                Reflect::get_own_property_descriptor(shell, key).unwrap_or(JsValue::UNDEFINED);
+            if slot.is_object() && !desc_field(&slot, "configurable").is_truthy() {
+                return JsValue::TRUE;
             }
         }
         JsValue::from_bool(found)

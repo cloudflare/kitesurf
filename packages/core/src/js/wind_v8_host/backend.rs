@@ -473,7 +473,9 @@ impl V8HostCallbacks for V8Host {
             let mut kept = Vec::new();
             for index in 0..keys.length() {
                 let key = keys.get(index);
-                if key.as_string().is_some() && own_descriptor(&target, &key).is_some() {
+                let enumerable = own_descriptor(&target, &key)
+                    .is_some_and(|desc| field_bool(&desc, "enumerable").unwrap_or(false));
+                if key.as_string().is_some() && enumerable {
                     kept.push(key);
                 }
             }
@@ -602,6 +604,14 @@ impl V8HostCallbacks for V8Host {
             Reflect::is_extensible(object)
         };
         result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
+    }
+
+    fn is_array(&mut self, vm: &mut Vm, slot: u32) -> Result<bool, JsError> {
+        let Some(target) = self.value(slot) else {
+            return Ok(false);
+        };
+        let _swap = VmSwap::enter(vm, self.shared.clone());
+        Ok(js_sys::Array::is_array(&target))
     }
 
     fn on_swept(&mut self, slot: u32) {

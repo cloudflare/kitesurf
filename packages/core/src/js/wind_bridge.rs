@@ -165,6 +165,10 @@ pub trait V8HostCallbacks {
     ) -> Result<bool, JsError>;
     /// Reports whether the V8 object is extensible.
     fn is_extensible(&mut self, vm: &mut Vm, slot: u32) -> Result<bool, JsError>;
+    /// Reports whether a V8 host object is an Array.
+    fn is_array(&mut self, _vm: &mut Vm, _slot: u32) -> Result<bool, JsError> {
+        Ok(false)
+    }
     /// Snapshots numeric V8 elements, or `None` when not leaseable.
     fn index_snapshot(&mut self, _vm: &mut Vm, _slot: u32) -> Option<IndexSnapshot> {
         None
@@ -902,6 +906,11 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
     fn host_is_extensible(&mut self, vm: &mut Vm, h: HostHandle) -> Result<bool, JsError> {
         self.flush_dirty_leases(vm)?;
         let result = self.backend.is_extensible(vm, h.raw());
+        self.finish_v8(vm, result)
+    }
+
+    fn host_is_array(&mut self, vm: &mut Vm, h: HostHandle) -> Result<bool, JsError> {
+        let result = self.backend.is_array(vm, h.raw());
         self.finish_v8(vm, result)
     }
 
