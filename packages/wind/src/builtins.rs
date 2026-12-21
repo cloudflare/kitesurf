@@ -14,7 +14,7 @@ pub mod bootstrap;
 pub mod collections;
 pub mod collections_ops;
 pub mod console;
-mod convert;
+pub(crate) mod convert;
 pub mod date;
 pub mod date_math;
 pub mod disposable;

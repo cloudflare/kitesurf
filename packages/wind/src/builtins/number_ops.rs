@@ -670,6 +670,25 @@ mod tests {
     }
 
     #[test]
+    fn unary_minus_of_i32_zero_yields_negative_zero() {
+        let rows: &[(&str, &str)] = &[
+            ("var x = 0; x = -x; 1 / x", "-Infinity"),
+            ("var x = -0; x = -x; 1 / x", "Infinity"),
+            ("var x = 5; x = -x; x", "-5"),
+            ("var x = -2147483648; x = -x; x", "2147483648"),
+            ("1 / (-(0))", "-Infinity"),
+            ("var x = 1; x = -x; 1 / x", "-1"),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(
+                crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}")),
+                *expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn number_to_string_decimal_matches_ecma() {
         assert_eq!(number_to_string(f64::NAN, 10), "NaN");
         assert_eq!(number_to_string(f64::INFINITY, 10), "Infinity");

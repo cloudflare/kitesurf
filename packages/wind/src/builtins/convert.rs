@@ -33,7 +33,7 @@ fn call_method(
     Ok(Some(result))
 }
 
-pub(super) fn to_primitive(
+pub(crate) fn to_primitive(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,

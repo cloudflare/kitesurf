@@ -451,6 +451,8 @@ impl Vm {
                         let value = source.as_i32_unchecked();
                         let result = if value == i32::MIN {
                             Value::from_f64(2_147_483_648.0)
+                        } else if value == 0 {
+                            Value::from_f64(-0.0)
                         } else {
                             Value::from_i32(-value)
                         };

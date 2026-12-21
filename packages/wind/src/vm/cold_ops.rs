@@ -364,6 +364,14 @@ fn run_ext(
         }
         ExtOp::BitNot => {
             let value = read_reg(vm, base, args.b0());
+            let value = if value.is_object() {
+                match crate::builtins::convert::to_primitive(vm, host, value, false) {
+                    Ok(primitive) => primitive,
+                    Err(error) => return error_outcome(vm, instr_pc, error),
+                }
+            } else {
+                value
+            };
             if let Some(id) = value.as_bigint() {
                 let result = vm.heap.bigint(id).map(bigint_ops::not);
                 let Some(result) = result else {

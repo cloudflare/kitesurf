@@ -291,6 +291,30 @@ mod tests {
     }
 
     #[test]
+    fn bitwise_not_uses_to_numeric() {
+        let rows: &[(&str, &str)] = &[
+            ("String(~Object(1n))", "-2"),
+            ("(~Object(1n) === -2n)", "true"),
+            ("(~{valueOf: function(){ return 5n }}) === -6n", "true"),
+            ("(~{toString: function(){ return 1n }}) === -2n", "true"),
+            (
+                "(~{ [Symbol.toPrimitive]: function(){ return 1n }, valueOf: function(){ throw new Error(\"x\") }, toString: function(){ throw new Error(\"x\") } }) === -2n",
+                "true",
+            ),
+            ("~Object(5)", "-6"),
+            ("~5", "-6"),
+            ("~\"5\"", "-6"),
+            (
+                "try { var s = Symbol(); ~s } catch (e) { e.constructor.name }",
+                "TypeError",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
+    }
+
+    #[test]
     fn bigint_constructor_conversions_are_exact() {
         assert_eq!(eval("typeof BigInt(1)"), "bigint");
         assert_eq!(eval("BigInt(42)"), "42");
