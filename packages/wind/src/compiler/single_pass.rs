@@ -282,6 +282,8 @@ impl<'a> SinglePass<'a> {
             yield_cleanups: Vec::new(),
             child_chunks: Vec::new(),
             labels: SmallVec::new(),
+            last_op: None,
+            last_label: None,
             fixups: SmallVec::new(),
             locals_next: 1,
             wide_locals_next: WIDE_SLOT_BASE,

@@ -35,29 +35,37 @@ impl<'a> SinglePass<'a> {
     }
 
     #[inline]
+    pub(super) fn emit_op(&mut self, word: u32, span: Span) {
+        let f = &mut self.funcs[self.cur_func];
+        f.last_op = Some(f.code.len());
+        f.code.push(word);
+        f.spans.push(span);
+    }
+
+    #[inline]
     pub(super) fn emit_abc(&mut self, op: Opcode, a: u8, b: u8, c: u8, span: Span) {
-        self.emit(encode_abc(op, a, b, c), span);
+        self.emit_op(encode_abc(op, a, b, c), span);
     }
 
     #[inline]
     pub(super) fn emit_abx(&mut self, op: Opcode, a: u8, bx: u16, span: Span) {
-        self.emit(encode_abx(op, a, bx), span);
+        self.emit_op(encode_abx(op, a, bx), span);
     }
 
     #[inline]
     pub(super) fn emit_abci(&mut self, op: Opcode, a: u8, b: u8, imm: i8, span: Span) {
-        self.emit(encode_abci(op, a, b, imm), span);
+        self.emit_op(encode_abci(op, a, b, imm), span);
     }
 
     #[inline]
     pub(super) fn emit_sjx(&mut self, op: Opcode, delta: i32, span: Span) {
-        self.emit(encode_sjx(op, delta), span);
+        self.emit_op(encode_sjx(op, delta), span);
     }
 
     #[inline]
     pub(super) fn emit_ext(&mut self, op: ExtOp, arg0: u16, payload: u32, span: Span) {
         let header = encode_abx(Opcode::Ext, op as u8, arg0);
-        self.emit(header, span);
+        self.emit_op(header, span);
         self.emit(payload, span);
     }
 
@@ -72,6 +80,7 @@ impl<'a> SinglePass<'a> {
         if let Some(slot) = self.ctx_mut().labels.get_mut(label) {
             *slot = Some(pos);
         }
+        self.ctx_mut().last_label = Some(pos);
         pos
     }
 

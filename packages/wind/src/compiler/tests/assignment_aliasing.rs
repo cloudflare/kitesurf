@@ -1,0 +1,230 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Assignment destination aliasing regressions.
+
+use super::compile_source;
+use crate::compiler::bytecode::{
+    ChunkArena, ChunkBody, Opcode, decode_a, decode_b, decode_bx, decode_c, decode_op,
+};
+use crate::compiler::instruction_words;
+use crate::value::{ChunkId, Value};
+
+fn bodies(chunks: &ChunkArena) -> Vec<&ChunkBody> {
+    let mut out = Vec::new();
+    for index in 1..=chunks.len() {
+        let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
+        let id = ChunkId::new(raw);
+        if let Some(body) = chunks.get(id).and_then(|chunk| chunk.as_resident()) {
+            out.push(body);
+        }
+    }
+    out
+}
+
+fn body_named<'a>(
+    chunks: &'a ChunkArena,
+    atoms: &crate::atom::AtomTable,
+    name: &str,
+) -> &'a ChunkBody {
+    bodies(chunks)
+        .into_iter()
+        .find(|body| atoms.resolve(body.name) == Some(name))
+        .unwrap_or_else(|| panic!("chunk named {name} not found"))
+}
+
+fn count_op(body: &ChunkBody, op: Opcode) -> usize {
+    let mut count = 0usize;
+    let mut pc = 0usize;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == op {
+            count += 1;
+        }
+        pc += instruction_words(word);
+    }
+    count
+}
+
+#[test]
+fn assignment_to_local_preserves_old_value() {
+    let cases = [
+        ("let e=1; const f=()=>null; e = f() || e; return e", "1"),
+        ("let e=1; const f=()=>null; e = f() ?? e; return e", "1"),
+        ("let e=3,a=0; e = a+0 || e; return e", "3"),
+        ("let e=3,a=1,b=2; e = a<b && e; return e", "3"),
+        (
+            "let e={a:1}; e = {b:2, ...e, c:e.a}; return JSON.stringify(e)",
+            "{\"b\":2,\"a\":1,\"c\":1}",
+        ),
+        (
+            "let e={k:1}; e = {k:e.k+1, p:e.k, get z(){return 1}, [e.k]:9}; return JSON.stringify([e.k,e.p,e.z,e[1]])",
+            "[2,1,1,9]",
+        ),
+        (
+            "let e={k:{j:null}}; e = e.k?.j?.x ?? e; return JSON.stringify(e)",
+            "{\"k\":{\"j\":null}}",
+        ),
+        (
+            "let e=3; const o={get p(){return e}}; e = o?.p; return e",
+            "3",
+        ),
+        ("let e=5; let q; q = e = (()=>null)() || e; return q", "5"),
+        ("let e=5; e ||= e; e &&= null || e; return e", "5"),
+        (
+            "let e=1; const b=()=>{throw 0},n=()=>null; try{ e = n() || b() }catch{} return e",
+            "1",
+        ),
+        (
+            "let e=1; const b=()=>{throw 0}; try{ e = {a:b()} }catch{} return e",
+            "1",
+        ),
+        (
+            "let e=1; const b=()=>{throw 0}; try{ e = class { static x = b() } }catch{} return e",
+            "1",
+        ),
+        (
+            "let e=1; const b=()=>{throw 0}; try{ e = [b()] }catch{} return e",
+            "1",
+        ),
+        (
+            "let e=5; e = await0(); function await0(){return null||e} return e",
+            "5",
+        ),
+        ("let s=\"x\"; s = false ? 1 : null || s; return s", "x"),
+        ("let x=1,y=2; x = (null || x) || y; return x", "1"),
+        ("let x=1,y=2; x = null || (y && x); return x", "1"),
+        ("let x=4,y=2; x = (y ? null : x) ?? x; return x", "4"),
+        ("let x=4,y=0; x = y ? 1 : (y || x); return x", "4"),
+        ("let x=4,y=0; x = y || 7; return x", "7"),
+        ("let x=4,y=3; x = x && y; return x", "3"),
+        (
+            "let x=4; const b=()=>{throw 0}; try{ x = b() || 7 }catch{} return x",
+            "4",
+        ),
+        (
+            "let x=4; const b=()=>{throw 0}; try{ x = x ? b() : 7 }catch{} return x",
+            "4",
+        ),
+        (
+            "let x=4; try{ x = null || y; let y = 1 }catch(e){ return x+e.name }",
+            "4ReferenceError",
+        ),
+        ("let f=1; f = () => 2; return f.name", "f"),
+        (
+            "const g=function*(){ let e=2; e = (yield 1) || e; return e }; const it=g(); it.next(); return it.next(null).value",
+            "2",
+        ),
+        (
+            "class R{closest(){return null} matches(){return false}} const r=n=>{let e=n; e=e.closest(\"b\")||e; if(!e.matches(\"q\")) return \"ok\"; return \"no\"}; return r(new R)",
+            "ok",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (body, expected) in cases {
+        let source = format!("[...[]]; (() => {{ {body} }})()");
+        match crate::eval_fresh(&source) {
+            Ok(got) if got == expected => {}
+            Ok(got) => failures.push(format!("{body}: got {got:?}, expected {expected:?}")),
+            Err(error) => failures.push(format!("{body}: error {error}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "assignment mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn local_assignment_retarget_keeps_bytecode_zero_extra_mov() {
+    let source = "[...[]]; function g(x,y,a,i){ x = x + 1; x = y; x = a[i]; x = x * y; return x }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let g = body_named(&chunks, &atoms, "g");
+    assert_eq!(
+        count_op(g, Opcode::Mov),
+        3,
+        "expected the Mov from x = y plus the two member temp Movs in {:?}",
+        g.code
+    );
+    let mut words = Vec::new();
+    let mut pc = 0usize;
+    while pc < g.code.len() {
+        words.push(g.code[pc]);
+        pc += instruction_words(g.code[pc]);
+    }
+    let ops: Vec<Opcode> = words.iter().map(|&word| decode_op(word)).collect();
+    assert_eq!(
+        ops,
+        vec![
+            Opcode::AddIntImm,
+            Opcode::Mov,
+            Opcode::Mov,
+            Opcode::Mov,
+            Opcode::GetElem,
+            Opcode::Mul,
+            Opcode::Return,
+        ],
+        "unexpected opcode sequence"
+    );
+    for index in [0usize, 1, 4, 5] {
+        assert_eq!(
+            decode_a(words[index]),
+            1,
+            "instruction {index} ({:?}) must target x in r1",
+            ops[index]
+        );
+    }
+}
+
+#[test]
+fn binary_const_retarget_patches_header_only() {
+    let source = "[...[]]; function h(){ let x=1,y=2; x = y * 1000; return x }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let h = body_named(&chunks, &atoms, "h");
+    let mut x_reg = None;
+    let mut y_reg = None;
+    let mut binary_pc = None;
+    let mut pc = 0usize;
+    while pc < h.code.len() {
+        let word = h.code[pc];
+        match decode_op(word) {
+            Opcode::LoadSmi if decode_bx(word) == 1 => x_reg = Some(decode_a(word)),
+            Opcode::LoadSmi if decode_bx(word) == 2 => y_reg = Some(decode_a(word)),
+            Opcode::BinaryConst => binary_pc = Some(pc),
+            _ => {}
+        }
+        pc += instruction_words(word);
+    }
+    let x_reg = x_reg.expect("x register");
+    let y_reg = y_reg.expect("y register");
+    let pc = binary_pc.expect("BinaryConst");
+    let header = h.code[pc];
+    let payload = h.code[pc + 1];
+    assert_eq!(decode_op(header), Opcode::BinaryConst);
+    assert_eq!(decode_a(header), x_reg);
+    assert_eq!(decode_b(header), y_reg);
+    assert_eq!(
+        decode_c(header),
+        crate::compiler::bytecode::BinaryConstOp::Mul as u8
+    );
+    let index = h
+        .consts
+        .iter()
+        .position(|value| value.as_f64() == Some(1000.0))
+        .expect("constant 1000");
+    assert_eq!(payload, index as u32);
+    assert_eq!(
+        h.consts[payload as usize],
+        Value::from_i32(1000),
+        "payload must index the original constant"
+    );
+    assert_eq!(
+        crate::eval_fresh(
+            "[...[]]; (() => { function h(){ let x=1,y=2; x = y * 1000; return x } return h() })()"
+        )
+        .expect("eval"),
+        "2000"
+    );
+}

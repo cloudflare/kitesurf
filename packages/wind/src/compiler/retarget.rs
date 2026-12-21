@@ -1,0 +1,180 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Retargeting the final instruction of an assignment into its destination register.
+
+use crate::atom::Atom;
+use crate::compiler::bytecode::*;
+use crate::compiler::emit::{Compiler, FuncCtx};
+use crate::compiler::expr::unwrap_paren;
+use crate::compiler::scope::Resolved;
+use crate::error::Span;
+use crate::parser::PError as JsError;
+use crate::parser::ast::{ExprId, ExprKind, LogicalOp};
+
+impl FuncCtx {
+    /// Makes the last instruction write `to` instead of the temp `from`.
+    /// Returns false when the caller must emit a `Mov`.
+    pub(crate) fn retarget_last(&mut self, start: usize, from: u8, to: u8) -> bool {
+        let end = self.code.len();
+        if self.last_label == Some(end) {
+            return false;
+        }
+        let Some(pc) = self.last_op else {
+            return false;
+        };
+        if pc < start {
+            return false;
+        }
+        let Some(&word) = self.code.get(pc) else {
+            return false;
+        };
+        let op = decode_op(word);
+        let width = match op {
+            Opcode::BinaryConst | Opcode::Ext => 2,
+            _ => 1,
+        };
+        if pc + width != end {
+            return false;
+        }
+        if op == Opcode::Ext {
+            let ext = decode_a(word);
+            let allowed = ext == ExtOp::Pow as u8
+                || ext == ExtOp::Eq as u8
+                || ext == ExtOp::NotEq as u8
+                || ext == ExtOp::StrictNotEq as u8
+                || ext == ExtOp::Gt as u8
+                || ext == ExtOp::Ge as u8
+                || ext == ExtOp::In as u8
+                || ext == ExtOp::InstanceOf as u8
+                || ext == ExtOp::Pos as u8
+                || ext == ExtOp::BitNot as u8;
+            if !allowed || decode_bx(word) != u16::from(from) {
+                return false;
+            }
+            self.code[pc] = encode_abx(Opcode::Ext, ext, u16::from(to));
+            return true;
+        }
+        let allowed = matches!(
+            op,
+            Opcode::Mov
+                | Opcode::LoadConst
+                | Opcode::LoadSmi
+                | Opcode::LoadPrim
+                | Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::Div
+                | Opcode::Mod
+                | Opcode::AddIntImm
+                | Opcode::BitAnd
+                | Opcode::BitOr
+                | Opcode::BitXor
+                | Opcode::Shl
+                | Opcode::Shr
+                | Opcode::Ushr
+                | Opcode::Neg
+                | Opcode::Not
+                | Opcode::StrictEq
+                | Opcode::Lt
+                | Opcode::Le
+                | Opcode::GetPropIc
+                | Opcode::GetElem
+                | Opcode::GetGlobalIc
+                | Opcode::GetUpval
+                | Opcode::NewObject
+                | Opcode::BitAndImm
+                | Opcode::BitOrImm
+                | Opcode::BitXorImm
+                | Opcode::ShlImm
+                | Opcode::ShrImm
+                | Opcode::UshrImm
+                | Opcode::MulImm
+                | Opcode::BinaryConst
+        );
+        if !allowed || decode_a(word) != from {
+            return false;
+        }
+        self.code[pc] = (word & !0xFF00) | (u32::from(to) << 8);
+        true
+    }
+}
+
+impl Compiler<'_> {
+    /// Assigns `value` to the live local `reg`, which keeps its old value until the end.
+    pub(crate) fn compile_local_store(
+        &mut self,
+        value: ExprId,
+        reg: u8,
+        name: Option<Atom>,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let arena = self.arena;
+        match arena.expr(unwrap_paren(arena, value)).kind {
+            // Each arm writes `reg` last, so neither needs a Mov after the join.
+            ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                let else_label = self.new_label();
+                let end_label = self.new_label();
+                self.emit_branch_false(test, else_label, span)?;
+                self.compile_local_store(consequent, reg, None, span)?;
+                self.emit_jmp_label(end_label, span);
+                self.bind_label(else_label);
+                self.compile_local_store(alternate, reg, None, span)?;
+                self.bind_label(end_label);
+                return Ok(());
+            }
+            // The right side cannot read `reg` or throw, so the early write is unobservable.
+            ExprKind::Logical { op, left, right } if self.is_inert_leaf(right, reg)? => {
+                let end_label = self.new_label();
+                self.compile_local_store(left, reg, None, span)?;
+                match op {
+                    LogicalOp::And => self.emit_jmp_if_false_label(reg, end_label, span),
+                    LogicalOp::Or => self.emit_jmp_if_true_label(reg, end_label, span),
+                    LogicalOp::Nullish => {
+                        self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, reg, end_label, span);
+                    }
+                }
+                self.compile_expr_to(right, reg)?;
+                self.bind_label(end_label);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let mark = self.temp_mark();
+        let tmp = self.alloc_temp(span)?;
+        let start = self.ctx().code.len();
+        self.compile_expr_to(value, tmp)?;
+        if let Some(name) = name {
+            self.emit_define_function_name(tmp, name, span)?;
+        }
+        if !self.ctx_mut().retarget_last(start, tmp, reg) {
+            self.emit_mov(reg, tmp, span);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn is_inert_leaf(&mut self, value: ExprId, reg: u8) -> Result<bool, JsError> {
+        let node = self.arena.expr(unwrap_paren(self.arena, value));
+        Ok(match node.kind {
+            ExprKind::Number(_) | ExprKind::String(_) | ExprKind::Boolean(_) | ExprKind::Null => {
+                true
+            }
+            ExprKind::Identifier(atom) => match self.resolve_name(atom)? {
+                Resolved::Local {
+                    reg: source,
+                    init_pos,
+                    needs_tdz,
+                    ..
+                } => source != reg && !(needs_tdz && node.span.start < init_pos),
+                _ => false,
+            },
+            _ => false,
+        })
+    }
+}

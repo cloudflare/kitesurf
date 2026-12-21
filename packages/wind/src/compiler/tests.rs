@@ -4,6 +4,7 @@
 
 //! Compiler, verifier, and swap tests.
 
+mod assignment_aliasing;
 mod boa_cases;
 mod features;
 mod super_home;

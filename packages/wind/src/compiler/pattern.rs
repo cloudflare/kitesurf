@@ -736,16 +736,17 @@ impl<'a> Compiler<'a> {
             && let Some(reg) = self.writable_local(target)?
         {
             if op == AssignOp::Assign {
-                self.compile_expr_to(value, reg)?;
-                if matches!(self.arena.expr(raw_target).kind, ExprKind::Identifier(_))
-                    && self.is_anonymous_function_definition(value)
-                {
-                    self.emit_define_function_name(reg, atom, span)?;
-                }
-                return Ok(());
+                let name = (matches!(self.arena.expr(raw_target).kind, ExprKind::Identifier(_))
+                    && self.is_anonymous_function_definition(value))
+                .then_some(atom);
+                return self.compile_local_store(value, reg, name, span);
             }
             if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) {
-                return self.emit_logical_assign(reg, op, raw_target, value, span);
+                let mark = self.temp_mark();
+                let tmp = self.alloc_temp(span)?;
+                let result = self.emit_logical_assign(tmp, op, raw_target, value, span);
+                self.free_temps(mark);
+                return result;
             }
             if let Some(binary) = compound_binary(op) {
                 if let Some(imm) = self.add_imm(binary, value) {
@@ -841,10 +842,7 @@ impl<'a> Compiler<'a> {
                         self.compile_expr_to(value, dst)?;
                         return self.emit_raise_type_error(span);
                     }
-                    self.compile_expr_to(value, reg)?;
-                    if let Some(name) = name {
-                        self.emit_define_function_name(reg, name, span)?;
-                    }
+                    self.compile_local_store(value, reg, name, span)?;
                     self.emit_mov(dst, reg, span);
                     return Ok(());
                 }
