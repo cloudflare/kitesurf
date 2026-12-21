@@ -144,6 +144,20 @@ fn brackets_allow_in_inside_for_heads() {
 }
 
 #[test]
+fn arrow_body_in_for_head() {
+    for source in [
+        "for (x => a;;) break;",
+        "for (x => { a in b };;) break;",
+        "for ((a = b in c) => 0;;) break;",
+    ] {
+        parse_ok(source);
+    }
+    for source in ["for (x => 0 in 1;;) break;", "for (x => a in b;;) break;"] {
+        parse_err(source);
+    }
+}
+
+#[test]
 fn optional_chaining_and_member_forms() {
     parse_ok("a?.b?.[c]?.(d);");
     parse_ok("a?.b?.c;");

@@ -246,6 +246,7 @@ impl Parser<'_> {
     ) -> Result<ExprId, JsError> {
         self.bump()?;
         self.enter_arrow_body_context(is_async);
+        self.allow_in = saved.allow_in;
         let (body_range, expr_body, body_end, had_use_strict) = self.parse_arrow_body()?;
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, true, had_use_strict)?;
@@ -275,7 +276,11 @@ impl Parser<'_> {
 
     fn parse_arrow_body(&mut self) -> Result<(Range, ExprId, u32, bool), JsError> {
         if self.at_punct(Punct::LBrace) {
-            let (range, had_use_strict, span) = self.parse_function_body_block()?;
+            let saved_allow_in = self.allow_in;
+            self.allow_in = true;
+            let parsed = self.parse_function_body_block();
+            self.allow_in = saved_allow_in;
+            let (range, had_use_strict, span) = parsed?;
             return Ok((range, ExprId::NONE, span.end, had_use_strict));
         }
         let expr = self.parse_assignment_expression()?;
