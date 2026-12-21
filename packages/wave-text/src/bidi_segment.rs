@@ -501,16 +501,18 @@ fn is_trivially_ltr_known_ascii(text: &str, is_ascii: bool) -> bool {
     !text.chars().any(char_may_trigger_bidi)
 }
 
-/// True when every scalar is ASCII whitespace or a strong RTL letter.
+/// True when every scalar is ASCII whitespace, a strong RTL letter or layout's placeholder for
+/// an atomic inline, a neutral that takes the level of such letters around it.
 fn is_trivially_rtl(text: &str) -> bool {
     text.chars().all(char_is_trivial_rtl)
 }
 
-/// Conservative subset of `{R, AL, WS, B, S}` for the base-RTL single-run path.
+/// Conservative subset of `{R, AL, WS, B, S}`, and of the neutrals only `*`, for the base-RTL
+/// single-run path.
 fn char_is_trivial_rtl(c: char) -> bool {
     matches!(
         c,
-        ' ' | '\t' | '\n'
+        ' ' | '\t' | '\n' | '*'
             | '\u{05D0}'..='\u{05EA}'
             | '\u{0621}'..='\u{063A}'
             | '\u{0641}'..='\u{064A}'
@@ -1410,10 +1412,11 @@ mod tests {
                 continue;
             }
             assert!(
-                matches!(
-                    bidi_class(c),
-                    BidiClass::R | BidiClass::AL | BidiClass::WS | BidiClass::B | BidiClass::S
-                ),
+                c == '*'
+                    || matches!(
+                        bidi_class(c),
+                        BidiClass::R | BidiClass::AL | BidiClass::WS | BidiClass::B | BidiClass::S
+                    ),
                 "unexpected bidi class {:?} for {c:?}",
                 bidi_class(c)
             );
@@ -1433,6 +1436,8 @@ mod tests {
             ("שלום עולם", true),
             ("مرحبا שלום", true),
             ("مرحبا\nשלום", true),
+            ("*שלום* עולם*\n*שלום", true),
+            ("مرحبا * 123", false),
             ("مرحبا 123", false),
             ("مرحبا ١٢٣", false),
             ("مرحبا ۱۲۳", false),
