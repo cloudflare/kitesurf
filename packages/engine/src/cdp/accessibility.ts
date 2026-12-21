@@ -523,10 +523,23 @@ function fullTreeFromResult(result: RawJsonResult): Pick<BuiltTree, "nodes" | "b
     throw new Error("buildTree: Rust accessibility tree returned an invalid JSON object");
   }
   const nodes: unknown = Reflect.get(parsed, "nodes");
-  if (!Array.isArray(nodes) || !nodes.every(isAxNode)) {
+  const byId = new Map<string, AxNode>();
+  const index = (node: unknown): node is AxNode => {
+    if (!isAxNode(node)) {
+      if (!node || typeof node !== "object" || "backendDOMNodeId" in node) return false;
+      const parentId = Reflect.get(node, "parentId");
+      const owner = typeof parentId === "string" ? byId.get(parentId) : undefined;
+      if (!owner || Reflect.get(node, "nodeId") !== `input-label-${owner.nodeId}`) return false;
+      // Embedded readers look up a DOM element for every AX node. Only this internal
+      // view associates generated text with its control; the CDP reply stays untouched.
+      Reflect.set(node, "backendDOMNodeId", owner.backendDOMNodeId);
+      if (!isAxNode(node)) return false;
+    }
+    byId.set(node.nodeId, node);
+    return true;
+  };
+  if (!Array.isArray(nodes) || !nodes.every(index)) {
     throw new Error("buildTree: Rust accessibility tree returned invalid nodes");
   }
-  const byId = new Map<string, AxNode>();
-  for (const node of nodes) byId.set(node.nodeId, node);
   return { nodes, byId };
 }

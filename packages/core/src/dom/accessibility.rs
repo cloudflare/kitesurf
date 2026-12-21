@@ -472,9 +472,32 @@ struct Inherited {
     aria_disabled: bool,
 }
 
+// A button input's rendered text belongs to the accessibility tree, not to the
+// light DOM. Its identity follows the control even when the value changes.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum AxNode {
+    Dom(NodeId),
+    InputLabel(NodeId),
+}
+
+impl AxNode {
+    fn owner(self) -> NodeId {
+        match self {
+            Self::Dom(id) | Self::InputLabel(id) => id,
+        }
+    }
+
+    fn ax_id(self, external: u32) -> String {
+        match self {
+            Self::Dom(_) => external.to_string(),
+            Self::InputLabel(_) => format!("input-label-{external}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BuildFrame {
-    id: NodeId,
+    node: AxNode,
     parent: Option<NodeId>,
     inherited: Inherited,
     depth: u32,
@@ -720,17 +743,36 @@ impl<'a> Context<'a> {
         self.doc.links(id)?.parent
     }
 
-    fn children(&self, id: NodeId) -> Vec<NodeId> {
-        let mut children = Vec::new();
-        if let Some(shadow) = self.doc.attached_shadow_root_id(id) {
-            children.extend(self.doc.children(shadow));
+    fn text_name(&self, node: AxNode) -> Option<String> {
+        match node {
+            AxNode::Dom(id) if self.doc.is_text_node(id) => {
+                Some(collapse(self.doc.text(id).unwrap_or("")))
+            }
+            AxNode::Dom(_) => None,
+            AxNode::InputLabel(id) => Some(self.input_label(id).unwrap_or("").to_owned()),
         }
-        children.extend(self.doc.children(id));
-        children.retain(|&child| is_buildable(self.doc, child));
-        children
     }
 
-    fn next_buildable_child(&self, parent: NodeId, walk: &mut ChildWalk) -> Option<NodeId> {
+    fn input_label(&self, id: NodeId) -> Option<&str> {
+        let element = self.doc.element(id)?;
+        if !element.ns.is_html() || &*element.local_name != "input" {
+            return None;
+        }
+        let kind = attr(self.doc, id, "type")?;
+        let default = if kind.eq_ignore_ascii_case("submit") {
+            "Submit"
+        } else if kind.eq_ignore_ascii_case("reset") {
+            "Reset"
+        } else if kind.eq_ignore_ascii_case("button") {
+            ""
+        } else {
+            return None;
+        };
+        let text = attr(self.doc, id, "value").unwrap_or(default);
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn next_buildable_child(&self, parent: NodeId, walk: &mut ChildWalk) -> Option<AxNode> {
         self.doc.links(parent)?;
         loop {
             match walk.stage {
@@ -741,12 +783,15 @@ impl<'a> Context<'a> {
                         .attached_shadow_root_id(parent)
                         .and_then(|shadow| self.doc.links(shadow))
                         .and_then(|links| links.first_child);
+                    if self.input_label(parent).is_some() {
+                        return Some(AxNode::InputLabel(parent));
+                    }
                 }
                 ChildStage::Shadow => {
                     if let Some(child) = walk.next {
                         walk.next = self.doc.links(child).and_then(|links| links.next_sibling);
                         if is_buildable(self.doc, child) {
-                            return Some(child);
+                            return Some(AxNode::Dom(child));
                         }
                     } else {
                         walk.stage = ChildStage::Light;
@@ -757,7 +802,7 @@ impl<'a> Context<'a> {
                     let child = walk.next?;
                     walk.next = self.doc.links(child).and_then(|links| links.next_sibling);
                     if is_buildable(self.doc, child) {
-                        return Some(child);
+                        return Some(AxNode::Dom(child));
                     }
                 }
                 ChildStage::Done => return None,
@@ -766,11 +811,13 @@ impl<'a> Context<'a> {
     }
 
     fn descendant_inherited(&self, frame: BuildFrame) -> Option<Inherited> {
-        let links = self.doc.links(frame.id)?;
-        if links.kind == NodeKind::Text {
+        let AxNode::Dom(id) = frame.node else {
+            return None;
+        };
+        if self.doc.links(id)?.kind == NodeKind::Text {
             return None;
         }
-        let status = self.element_status(frame.id, frame.inherited);
+        let status = self.element_status(id, frame.inherited);
         (!status.no_box).then_some(status.next)
     }
 
@@ -1107,9 +1154,9 @@ fn advance_cursor(
         };
         let parent = cursor.parent;
         let inherited = cursor.inherited;
-        if let Some(id) = context.next_buildable_child(parent, &mut cursor.walk) {
+        if let Some(node) = context.next_buildable_child(parent, &mut cursor.walk) {
             return Ok(Some(BuildFrame {
-                id,
+                node,
                 parent: (parent != context.doc.root()).then_some(parent),
                 inherited,
                 depth,
@@ -1189,7 +1236,7 @@ impl AxTraversal {
             Ok(None) => return Pending::Finished,
             Err(ParentGone) => return Pending::Failed,
         };
-        if context.doc.links(frame.id).is_none() {
+        if context.doc.links(frame.node.owner()).is_none() {
             return Pending::Failed;
         }
         if self.full || context.query_matches(frame) {
@@ -1215,15 +1262,15 @@ impl AxTraversal {
                 if !self.first {
                     sink.push_str(",");
                 }
-                if context.doc.links(frame.id).is_none() {
+                if context.doc.links(frame.node.owner()).is_none() {
                     return false;
                 }
                 let (has_children, inherited) =
-                    context.write_node(sink, frame.id, frame.parent, frame.inherited);
+                    context.write_node(sink, frame.node, frame.parent, frame.inherited);
                 if has_children
                     && (!self.full || depth_limit.is_none_or(|limit| frame.depth < limit))
                 {
-                    self.stack.push(ChildCursor::new(frame.id, inherited));
+                    self.stack.push(ChildCursor::new(frame.node.owner(), inherited));
                 }
             }
         }
@@ -1232,7 +1279,7 @@ impl AxTraversal {
 
     fn skip_unmatched(&mut self, context: &Context<'_>, frame: BuildFrame) {
         if let Some(inherited) = context.descendant_inherited(frame) {
-            self.stack.push(ChildCursor::new(frame.id, inherited));
+            self.stack.push(ChildCursor::new(frame.node.owner(), inherited));
         }
     }
 
@@ -2503,14 +2550,14 @@ impl<'a> Context<'a> {
         let depth_limit = self.req.depth_limit();
         let mut stack = initial_stack(self.doc, depth_limit);
         while let Some(frame) = self.next_cursor_frame(&mut stack) {
-            if self.doc.links(frame.id).is_none() {
+            if self.doc.links(frame.node.owner()).is_none() {
                 continue;
             }
             out.push_str(",");
             let (has_children, inherited) =
-                self.write_node(out, frame.id, frame.parent, frame.inherited);
+                self.write_node(out, frame.node, frame.parent, frame.inherited);
             if has_children && depth_limit.is_none_or(|limit| frame.depth < limit) {
-                stack.push(ChildCursor::new(frame.id, inherited));
+                stack.push(ChildCursor::new(frame.node.owner(), inherited));
             }
         }
         out.push_str("]}");
@@ -2543,7 +2590,7 @@ impl<'a> Context<'a> {
             }
             self.doc.links(id)?;
             frames.push(BuildFrame {
-                id,
+                node: AxNode::Dom(id),
                 parent,
                 inherited,
                 depth: u32::try_from(frames.len())
@@ -2584,43 +2631,37 @@ impl<'a> Context<'a> {
     }
 
     fn child_frames(&self, frame: BuildFrame) -> Vec<BuildFrame> {
-        if self.doc.links(frame.id).is_none() {
+        let Some(inherited) = self.descendant_inherited(frame) else {
             return Vec::new();
-        }
-        if self.doc.is_text_node(frame.id) {
-            return Vec::new();
-        }
-        let status = self.element_status(frame.id, frame.inherited);
-        if status.no_box {
-            return Vec::new();
-        }
-        self.children(frame.id)
-            .into_iter()
-            .map(|id| BuildFrame {
-                id,
-                parent: Some(frame.id),
-                inherited: status.next,
+        };
+        let parent = frame.node.owner();
+        let mut walk = ChildWalk::new();
+        std::iter::from_fn(|| self.next_buildable_child(parent, &mut walk))
+            .map(|node| BuildFrame {
+                node,
+                parent: Some(parent),
+                inherited,
                 depth: frame.depth.saturating_add(1),
             })
             .collect()
     }
 
     fn query_matches(&self, frame: BuildFrame) -> bool {
-        if self.doc.links(frame.id).is_none() {
+        let id = frame.node.owner();
+        if self.doc.links(id).is_none() {
             return false;
         }
-        let (role, name) = if self.doc.is_text_node(frame.id) {
+        let (role, name) = if let Some(text) = self.text_name(frame.node) {
             if frame.inherited.hidden || frame.inherited.text_hidden {
                 return false;
             }
-            let text = self.doc.text(frame.id).unwrap_or("");
-            ("StaticText", collapse(text))
+            ("StaticText", text)
         } else {
-            let status = self.element_status(frame.id, frame.inherited);
+            let status = self.element_status(id, frame.inherited);
             if status.reason.is_some() {
                 return false;
             }
-            (status.role, self.name(frame.id, &status.tag_name))
+            (status.role, self.name(id, &status.tag_name))
         };
         self.req
             .role
@@ -2734,22 +2775,22 @@ impl<'a> Context<'a> {
                 self.emit_frame(out, first, frame);
             }
             if let Some(inherited) = self.descendant_inherited(frame) {
-                cursors.push(ChildCursor::new(frame.id, inherited));
+                cursors.push(ChildCursor::new(frame.node.owner(), inherited));
             }
         }
     }
 
     fn path_reaches_root(&self, path: &[BuildFrame]) -> bool {
         path.first()
-            .is_some_and(|frame| self.index.root_ax == Some(frame.id))
+            .is_some_and(|frame| self.index.root_ax == Some(frame.node.owner()))
     }
 
     fn emit_frame<S: JsonSink>(&self, out: &mut S, first: &mut bool, frame: BuildFrame) {
-        if self.doc.links(frame.id).is_some() {
+        if self.doc.links(frame.node.owner()).is_some() {
             if !*first {
                 out.push_str(",");
             }
-            self.write_node(out, frame.id, frame.parent, frame.inherited);
+            self.write_node(out, frame.node, frame.parent, frame.inherited);
             *first = false;
         }
     }
@@ -2767,7 +2808,7 @@ impl<'a> Context<'a> {
         if let Some(frame) = path.last().copied() {
             let mut stack = vec![frame];
             while let Some(frame) = stack.pop() {
-                if !seen.insert(frame.id) {
+                if !seen.insert(frame.node) {
                     continue;
                 }
                 self.emit_frame(out, first, frame);
@@ -2776,7 +2817,7 @@ impl<'a> Context<'a> {
         }
         if self.req.fetch_relatives {
             for frame in path.iter().rev().skip(1) {
-                if seen.insert(frame.id) {
+                if seen.insert(frame.node) {
                     self.emit_frame(out, first, *frame);
                 }
             }
@@ -2807,18 +2848,18 @@ impl<'a> Context<'a> {
     fn write_node<S: JsonSink>(
         &self,
         out: &mut S,
-        node: NodeId,
+        ax: AxNode,
         parent: Option<NodeId>,
         inherited: Inherited,
     ) -> (bool, Inherited) {
         out.node();
+        let node = ax.owner();
         let id = self.id(node);
         out.push_str("{\"nodeId\":");
-        write_string(out, &id.to_string());
+        write_string(out, &ax.ax_id(id));
 
-        if self.doc.is_text_node(node) {
-            let content = self.doc.text(node).unwrap_or("");
-            self.write_text_node(out, node, parent, inherited, id, content);
+        if matches!(ax, AxNode::InputLabel(_)) || self.doc.is_text_node(node) {
+            self.write_text_node(out, ax, parent, inherited, id);
             out.push_str("}");
             return (false, inherited);
         }
@@ -2836,11 +2877,10 @@ impl<'a> Context<'a> {
     fn write_text_node<S: JsonSink>(
         &self,
         out: &mut S,
-        node: NodeId,
+        node: AxNode,
         parent: Option<NodeId>,
         inherited: Inherited,
         id: u32,
-        content: &str,
     ) {
         let hidden = inherited.hidden || inherited.text_hidden;
         out.push_str(if hidden {
@@ -2848,8 +2888,10 @@ impl<'a> Context<'a> {
         } else {
             ",\"ignored\":false"
         });
-        out.push_str(",\"backendDOMNodeId\":");
-        out.push_str(&id.to_string());
+        if matches!(node, AxNode::Dom(_)) {
+            out.push_str(",\"backendDOMNodeId\":");
+            out.push_str(&id.to_string());
+        }
         out.push_str(",\"frameId\":");
         write_string(out, &self.req.frame_id);
         if hidden {
@@ -2863,9 +2905,10 @@ impl<'a> Context<'a> {
             out.push_str(",\"role\":");
             write_value(out, &string_value("internalRole", "StaticText"));
             out.push_str(",\"name\":");
-            write_value(out, &string_value("computedString", collapse(content)));
+            let name = self.text_name(node).unwrap_or_default();
+            write_value(out, &string_value("computedString", name));
         }
-        self.write_parent(out, node, parent);
+        self.write_parent(out, node.owner(), parent);
     }
 
     fn write_element_node<S: JsonSink>(
@@ -2951,10 +2994,10 @@ impl<'a> Context<'a> {
             return false;
         };
         out.push_str(",\"childIds\":[");
-        write_string(out, &self.id(first_child).to_string());
+        write_string(out, &first_child.ax_id(self.id(first_child.owner())));
         while let Some(child) = self.next_buildable_child(node, &mut walk) {
             out.push_str(",");
-            write_string(out, &self.id(child).to_string());
+            write_string(out, &child.ax_id(self.id(child.owner())));
         }
         out.push_str("]");
         true
