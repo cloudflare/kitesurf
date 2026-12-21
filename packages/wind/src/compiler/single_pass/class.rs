@@ -41,6 +41,7 @@ impl SinglePass<'_> {
         let mark = self.temp_mark();
         let dst = if root { self.alloc_temp()? } else { target_reg };
         self.compile_class_into(dst, span)?;
+        self.emit_define_function_name(dst, name, span)?;
         if root {
             let idx = self.chunk_atom_idx(name)?;
             self.emit_ext(ExtOp::SetGlobalIc, u16::from(dst), u32::from(idx), span);

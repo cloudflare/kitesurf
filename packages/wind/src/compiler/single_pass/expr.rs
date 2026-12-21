@@ -200,9 +200,19 @@ impl SinglePass<'_> {
 
     pub(super) fn parse_assignment(&mut self) -> R<Ev> {
         self.enter_depth()?;
+        let (name, start) = (self.infer_name.take(), self.cur.start);
         let result = self.parse_assignment_inner();
         self.leave_depth();
-        result
+        let ev = result?;
+        // Only a value that is nothing but an anonymous function takes the binding's name,
+        // so the last closure, widened by its parentheses, must span the whole expression.
+        if let Some(name) = name
+            && let Ev::Temp(reg) = ev
+            && self.last_closure == Some((start, self.cur.start))
+        {
+            self.emit_define_function_name(reg, name, Span::new(start, self.cur.start))?;
+        }
+        Ok(ev)
     }
 
     fn parse_assignment_inner(&mut self) -> R<Ev> {
@@ -245,12 +255,16 @@ impl SinglePass<'_> {
                 return self.parse_arrow_with_params(smallvec![atom], span);
             }
         }
+        let target = self.ident_atom();
         let left = self.parse_unary()?;
         if let Tk::Punct(p) = self.cur.kind
             && is_assign_token(p)
         {
             let span = self.cur_span();
             self.bump()?;
+            if p == P::Assign && matches!(left, Ev::Local { .. } | Ev::Upval(_) | Ev::Global(_)) {
+                self.infer_name = target;
+            }
             return self.emit_assign(left, p, span);
         }
         let mut ev = self.parse_binary(left, 0, fuse, store)?;

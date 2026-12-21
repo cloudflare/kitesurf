@@ -85,12 +85,16 @@ pub(super) struct SinglePass<'a> {
     pending_dst: Option<u8>,
     /// Live local that receives the next assignment expression's value.
     store_dst: Option<u8>,
+    /// Name for the next assignment expression, which takes it before it parses any nested
+    /// one, so a function deeper inside the value cannot receive the binding's name.
+    infer_name: Option<Atom>,
     fresh_dst: Option<u8>,
     dst_stack: Vec<Option<u8>>,
     fresh_stack: Vec<Option<u8>>,
     const_values: FxHashMap<u32, ops::CV>,
     block_vars: Vec<var_scope::BlockVar>,
     depth: u16,
+    last_closure: Option<(u32, u32)>,
 }
 
 impl<'a> SinglePass<'a> {
@@ -135,12 +139,14 @@ impl<'a> SinglePass<'a> {
             ternary_labels: None,
             pending_dst: None,
             store_dst: None,
+            infer_name: None,
             fresh_dst: None,
             dst_stack: Vec::new(),
             fresh_stack: Vec::new(),
             const_values: FxHashMap::default(),
             block_vars: Vec::new(),
             depth: 0,
+            last_closure: None,
         })
     }
 
