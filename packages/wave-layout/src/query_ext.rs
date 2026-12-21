@@ -1,0 +1,1060 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Additional hit-test, caret, inline geometry, transform, scroll, and sticky queries.
+
+use wave_dom::NodeId;
+use wave_text::bidi_segment::{collapse_whitespace_into, WhiteSpaceMode};
+
+use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LineBox, LineItem};
+use crate::geometry::{PhysicalPoint, PhysicalRect};
+use crate::query::{
+    collect_stacking, fragment_to_viewport, mat_apply, mat_invert, origin,
+    point_in_clipping_ancestors, raw_fragment_to_viewport, rect, rect_contains, scroll_metrics,
+    sticky_offset, transform_local_rect, union_rects, HitTestResult, ScrollState, IDENTITY,
+};
+use crate::FragmentId;
+
+fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragment)) {
+    let Some(root) = tree.root() else {
+        return;
+    };
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let Some(fragment) = tree.get(id) else {
+            continue;
+        };
+        visit(id, fragment);
+        let mut children = Vec::new();
+        let mut child = fragment.first_child;
+        while let Some(child_id) = child {
+            children.push(child_id);
+            child = tree.get(child_id).and_then(|node| node.next_sibling);
+        }
+        for child_id in children.into_iter().rev() {
+            stack.push(child_id);
+        }
+    }
+}
+
+fn fragments_with_lines_for(tree: &FragmentTree, node: NodeId) -> Vec<FragmentId> {
+    let mut ids = Vec::new();
+    if let Some(id) = tree.inline_fragment_for_node(node) {
+        if tree.get(id).is_some_and(|f| !tree.lines_for(f).is_empty()) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        walk_fragments(tree, &mut |id, fragment| {
+            if !tree.lines_for(fragment).is_empty() {
+                ids.push(id);
+            }
+        });
+    }
+    ids
+}
+
+fn hit_in_fragment(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    hit_point: PhysicalPoint,
+    scroll: &ScrollState,
+) -> Option<HitTestResult> {
+    let fragment = tree.get(frag_id)?;
+    if fragment.visibility_hidden() || fragment.pointer_events_none() {
+        return None;
+    }
+    if !point_in_clipping_ancestors(tree, frag_id, hit_point, scroll) {
+        return None;
+    }
+    let matrix = fragment_to_viewport(tree, frag_id, Some(scroll))?;
+    let inv = mat_invert(matrix)?;
+    let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
+    let local = rect(
+        0.0,
+        0.0,
+        fragment.border_rect.width,
+        fragment.border_rect.height,
+    );
+    rect_contains(local, crate::query::point(lx, ly)).then_some(HitTestResult {
+        fragment_id: frag_id,
+        node_id: fragment.node_id,
+    })
+}
+
+/// Return every fragment under the point, topmost first in visual stacking order.
+pub fn hit_test_stack(
+    tree: &FragmentTree,
+    hit_point: PhysicalPoint,
+    scroll: &ScrollState,
+) -> Vec<HitTestResult> {
+    let Some(root) = tree.root() else {
+        return Vec::new();
+    };
+    let mut order = Vec::new();
+    collect_stacking(tree, root, &mut order);
+    let mut hits = Vec::new();
+    for &frag_id in order.iter().rev() {
+        if let Some(hit) = hit_in_fragment(tree, frag_id, hit_point, scroll) {
+            hits.push(hit);
+        }
+    }
+    hits
+}
+
+fn glyph_groups(
+    tree: &FragmentTree,
+    glyph_start: u32,
+    glyph_len: u32,
+    run_x: f32,
+) -> Vec<(usize, f32, f32)> {
+    let start = glyph_start as usize;
+    let Some(end) = start.checked_add(glyph_len as usize) else {
+        return Vec::new();
+    };
+    let Some(glyphs) = tree.glyphs().get(start..end) else {
+        return Vec::new();
+    };
+    let mut groups: Vec<(usize, f32, f32)> = Vec::new();
+    let mut cursor = run_x;
+    for glyph in glyphs {
+        let advance = glyph.advance.max(0.0);
+        let x0 = cursor;
+        let x1 = cursor + advance;
+        cursor = x1;
+        let cluster = glyph.cluster as usize;
+        match groups.iter_mut().find(|group| group.0 == cluster) {
+            Some(group) => {
+                group.1 = group.1.min(x0);
+                group.2 = group.2.max(x1);
+            }
+            None => groups.push((cluster, x0, x1)),
+        }
+    }
+    groups.sort_by_key(|group| group.0);
+    groups
+}
+
+#[allow(clippy::too_many_arguments)]
+fn offset_in_run(
+    tree: &FragmentTree,
+    glyph_start: u32,
+    glyph_len: u32,
+    run_x: f32,
+    run_width: f32,
+    source_start: usize,
+    source_end: usize,
+    is_rtl: bool,
+    local_x: f32,
+) -> usize {
+    let groups = glyph_groups(tree, glyph_start, glyph_len, run_x);
+    if groups.is_empty() {
+        let span = source_end.saturating_sub(source_start);
+        let ratio = if run_width > 0.0 {
+            ((local_x - run_x) / run_width).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        return source_start + (span as f32 * ratio).round() as usize;
+    }
+    let mut best_offset = source_start;
+    let mut best_dist = f32::INFINITY;
+    let mut consider = |x: f32, offset: usize| {
+        let dist = (x - local_x).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best_offset = offset;
+        }
+    };
+    for (cluster, x0, x1) in &groups {
+        if is_rtl {
+            consider(*x1, *cluster);
+        } else {
+            consider(*x0, *cluster);
+        }
+    }
+    let final_x = if is_rtl {
+        groups.last().map_or(run_x, |group| group.1)
+    } else {
+        groups.last().map_or(run_x + run_width, |group| group.2)
+    };
+    consider(final_x, source_end);
+    best_offset
+}
+
+fn node_utf16_offset(doc: &wave_dom::Document, node: NodeId, byte_offset: usize) -> usize {
+    let Some(raw) = doc.text(node) else {
+        return byte_offset;
+    };
+    let max_utf16 = raw.encode_utf16().count();
+    let mut collapsed = String::new();
+    collapse_whitespace_into(raw, WhiteSpaceMode::Normal, true, &mut collapsed, None);
+    let mut end = byte_offset.min(collapsed.len());
+    while end > 0 && !collapsed.is_char_boundary(end) {
+        end -= 1;
+    }
+    collapsed[..end].encode_utf16().count().min(max_utf16)
+}
+
+fn caret_in_fragment(
+    tree: &FragmentTree,
+    doc: &wave_dom::Document,
+    fragment: &Fragment,
+    lx: f32,
+    ly: f32,
+) -> Option<(NodeId, usize)> {
+    let line = tree
+        .lines_for(fragment)
+        .iter()
+        .find(|line| ly >= line.rect.y && ly < line.rect.y + line.rect.height)?;
+    let mut best: Option<(f32, NodeId, usize)> = None;
+    for item in tree.line_items(line) {
+        let LineItem::TextRun {
+            node_id: Some(node),
+            glyph_start,
+            glyph_len,
+            source_start,
+            source_end,
+            x,
+            width,
+            is_rtl,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        let clamped_x = lx.clamp(*x, *x + width);
+        let dist = (lx - clamped_x).abs();
+        let offset = offset_in_run(
+            tree,
+            *glyph_start,
+            *glyph_len,
+            *x,
+            *width,
+            *source_start as usize,
+            *source_end as usize,
+            *is_rtl,
+            clamped_x,
+        );
+        if best
+            .as_ref()
+            .is_none_or(|(best_dist, ..)| dist < *best_dist)
+        {
+            best = Some((dist, *node, offset));
+        }
+    }
+    let (_, node, byte_offset) = best?;
+    Some((node, node_utf16_offset(doc, node, byte_offset)))
+}
+
+/// Locate the text node and UTF-16 caret offset under a viewport point.
+pub fn caret_from_point(
+    tree: &FragmentTree,
+    doc: &wave_dom::Document,
+    hit_point: PhysicalPoint,
+    scroll: &ScrollState,
+) -> Option<(NodeId, usize)> {
+    let root = tree.root()?;
+    let mut order = Vec::new();
+    collect_stacking(tree, root, &mut order);
+    for &frag_id in order.iter().rev() {
+        let Some(fragment) = tree.get(frag_id) else {
+            continue;
+        };
+        if fragment.visibility_hidden() || fragment.pointer_events_none() {
+            continue;
+        }
+        if tree.lines_for(fragment).is_empty() {
+            continue;
+        }
+        if !point_in_clipping_ancestors(tree, frag_id, hit_point, scroll) {
+            continue;
+        }
+        let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
+            continue;
+        };
+        let Some(inv) = mat_invert(matrix) else {
+            continue;
+        };
+        let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
+        if let Some(caret) = caret_in_fragment(tree, doc, fragment, lx, ly) {
+            return Some(caret);
+        }
+    }
+    None
+}
+
+fn text_run_rects_for_line(
+    tree: &FragmentTree,
+    node: NodeId,
+    line: &LineBox,
+    out: &mut Vec<PhysicalRect>,
+) {
+    for item in tree.line_items(line) {
+        if let LineItem::TextRun {
+            node_id: Some(nid),
+            x,
+            y,
+            width,
+            ..
+        } = item
+        {
+            if *nid == node {
+                out.push(rect(*x, *y, *width, line.rect.height));
+            }
+        }
+    }
+}
+
+/// Union of the viewport-space text run rects belonging to one text node.
+pub fn text_node_rect(
+    tree: &FragmentTree,
+    node: NodeId,
+    scroll: &ScrollState,
+) -> Option<PhysicalRect> {
+    let mut rects = Vec::new();
+    for frag_id in fragments_with_lines_for(tree, node) {
+        let Some(fragment) = tree.get(frag_id) else {
+            continue;
+        };
+        let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
+            continue;
+        };
+        for line in tree.lines_for(fragment) {
+            let mut local = Vec::new();
+            text_run_rects_for_line(tree, node, line, &mut local);
+            rects.extend(local.into_iter().map(|r| transform_local_rect(matrix, r)));
+        }
+    }
+    union_rects(rects.into_iter())
+}
+
+fn union_optional(current: Option<PhysicalRect>, next: PhysicalRect) -> Option<PhysicalRect> {
+    let Some(bounds) = current else {
+        return Some(next);
+    };
+    let x0 = bounds.x.min(next.x);
+    let y0 = bounds.y.min(next.y);
+    let x1 = (bounds.x + bounds.width).max(next.x + next.width);
+    let y1 = (bounds.y + bounds.height).max(next.y + next.height);
+    Some(rect(x0, y0, x1 - x0, y1 - y0))
+}
+
+fn run_overlap_span(
+    tree: &FragmentTree,
+    glyph_start: u32,
+    glyph_len: u32,
+    run_x: f32,
+    run_width: f32,
+    source_end: usize,
+    range: (usize, usize),
+) -> Option<(f32, f32)> {
+    let groups = glyph_groups(tree, glyph_start, glyph_len, run_x);
+    if groups.is_empty() {
+        return Some((run_x, run_x + run_width.max(0.0)));
+    }
+    let (start, end) = range;
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for (index, group) in groups.iter().enumerate() {
+        let byte_start = group.0;
+        let byte_end = groups.get(index + 1).map_or(source_end, |next| next.0);
+        if byte_start < end && byte_end > start {
+            lo = lo.min(group.1);
+            hi = hi.max(group.2);
+        }
+    }
+    lo.is_finite().then_some((lo, hi))
+}
+
+fn run_overlap_rect(
+    tree: &FragmentTree,
+    node: NodeId,
+    item: &LineItem,
+    line_height: f32,
+    start: usize,
+    end: usize,
+) -> Option<PhysicalRect> {
+    let LineItem::TextRun {
+        node_id: Some(nid),
+        glyph_start,
+        glyph_len,
+        source_start,
+        source_end,
+        x,
+        y,
+        width,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    if *nid != node {
+        return None;
+    }
+    let source_start = *source_start as usize;
+    let source_end = *source_end as usize;
+    if source_end <= start || source_start >= end {
+        return None;
+    }
+    let (x0, x1) = run_overlap_span(
+        tree,
+        *glyph_start,
+        *glyph_len,
+        *x,
+        *width,
+        source_end,
+        (start, end),
+    )?;
+    Some(rect(x0, *y, (x1 - x0).max(0.0), line_height))
+}
+
+fn line_range_rect(
+    tree: &FragmentTree,
+    node: NodeId,
+    line: &LineBox,
+    start: usize,
+    end: usize,
+) -> Option<PhysicalRect> {
+    let mut bounds = None;
+    for item in tree.line_items(line) {
+        if let Some(rect) = run_overlap_rect(tree, node, item, line.rect.height, start, end) {
+            bounds = union_optional(bounds, rect);
+        }
+    }
+    bounds
+}
+
+/// Per-line viewport-space rects covering `[start_byte, end_byte)` in a text node.
+pub fn text_range_rects(
+    tree: &FragmentTree,
+    node: NodeId,
+    start_byte: usize,
+    end_byte: usize,
+    scroll: &ScrollState,
+) -> Vec<PhysicalRect> {
+    if start_byte >= end_byte {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for frag_id in fragments_with_lines_for(tree, node) {
+        let Some(fragment) = tree.get(frag_id) else {
+            continue;
+        };
+        let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
+            continue;
+        };
+        for line in tree.lines_for(fragment) {
+            if let Some(local) = line_range_rect(tree, node, line, start_byte, end_byte) {
+                out.push(transform_local_rect(matrix, local));
+            }
+        }
+    }
+    out
+}
+
+fn inline_line_rect(tree: &FragmentTree, node: NodeId, line: &LineBox) -> Option<PhysicalRect> {
+    let items = tree.line_items(line);
+    let mut bounds = None;
+    let mut decorations: Vec<(f32, f32)> = Vec::new();
+    for item in items {
+        match item {
+            LineItem::TextRun {
+                node_id: Some(nid),
+                x,
+                y,
+                width,
+                ..
+            } if *nid == node => {
+                bounds = union_optional(bounds, rect(*x, *y, *width, line.rect.height));
+            }
+            LineItem::InlineBoxDecoration {
+                node_id: Some(nid),
+                rect: local,
+                ..
+            } if *nid == node => {
+                bounds = union_optional(bounds, *local);
+                decorations.push((local.x, local.x + local.width));
+            }
+            LineItem::AtomicBox { fragment_id, x, y }
+                if tree.get(*fragment_id).and_then(|f| f.node_id) == Some(node) =>
+            {
+                let (width, height) = tree
+                    .get(*fragment_id)
+                    .map_or((0.0, 0.0), |f| (f.border_rect.width, f.border_rect.height));
+                bounds = union_optional(bounds, rect(*x, *y, width, height));
+            }
+            _ => {}
+        }
+    }
+    for item in items {
+        let LineItem::TextRun {
+            node_id: Some(nid),
+            x,
+            y,
+            width,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        if *nid == node {
+            continue;
+        }
+        let overlaps = decorations
+            .iter()
+            .any(|(dx0, dx1)| *x < *dx1 && *x + *width > *dx0);
+        if overlaps {
+            bounds = union_optional(bounds, rect(*x, *y, *width, line.rect.height));
+        }
+    }
+    bounds
+}
+
+/// Per-line viewport-space rects for an inline span's boxes and descendant text.
+pub fn inline_line_rects(
+    tree: &FragmentTree,
+    node: NodeId,
+    scroll: &ScrollState,
+) -> Vec<PhysicalRect> {
+    let mut out = Vec::new();
+    for frag_id in fragments_with_lines_for(tree, node) {
+        let Some(fragment) = tree.get(frag_id) else {
+            continue;
+        };
+        let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
+            continue;
+        };
+        for line in tree.lines_for(fragment) {
+            if let Some(local) = inline_line_rect(tree, node, line) {
+                out.push(transform_local_rect(matrix, local));
+            }
+        }
+    }
+    if out.is_empty() {
+        return crate::query::client_rects(tree, node, scroll);
+    }
+    out
+}
+
+/// ResizeObserver boxes `[content_w, content_h, border_w, border_h]`, untransformed.
+pub fn resize_observer_boxes(tree: &FragmentTree, node: NodeId) -> Option<[f32; 4]> {
+    let frag_id = *tree.fragments_for_node(node).first()?;
+    let fragment = tree.get(frag_id)?;
+    let border = fragment.border(tree);
+    let padding = fragment.padding(tree);
+    let border_w = fragment.border_rect.width;
+    let border_h = fragment.border_rect.height;
+    let content_w = (border_w - border.left - border.right - padding.left - padding.right).max(0.0);
+    let content_h = (border_h - border.top - border.bottom - padding.top - padding.bottom).max(0.0);
+    Some([content_w, content_h, border_w, border_h])
+}
+
+/// Composed 2D affine transform from the fragment root to `frag_id`.
+pub fn composed_transform(tree: &FragmentTree, frag_id: FragmentId) -> [f32; 6] {
+    raw_fragment_to_viewport(tree, frag_id, None).unwrap_or(IDENTITY)
+}
+
+/// Unscrolled document-space origin of a fragment.
+pub fn doc_position(tree: &FragmentTree, frag_id: FragmentId) -> Option<PhysicalPoint> {
+    origin(tree, frag_id, None)
+}
+
+/// Clamped scroll bounds `(min_x, max_x, min_y, max_y)` for a node.
+pub fn scroll_range(
+    tree: &FragmentTree,
+    node: NodeId,
+    scroll: &ScrollState,
+) -> Option<(f32, f32, f32, f32)> {
+    let metrics = scroll_metrics(tree, node, scroll)?;
+    let max_x = (metrics.scroll_width - metrics.client_width).max(0.0);
+    let max_y = (metrics.scroll_height - metrics.client_height).max(0.0);
+    Some((0.0, max_x, 0.0, max_y))
+}
+
+/// Every sticky fragment and its DOM node id.
+pub fn sticky_nodes(tree: &FragmentTree) -> Vec<(FragmentId, Option<NodeId>)> {
+    let mut out = Vec::new();
+    walk_fragments(tree, &mut |id, fragment| {
+        if matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
+            out.push((id, fragment.node_id));
+        }
+    });
+    out
+}
+
+fn sticky_fragment_for(tree: &FragmentTree, node: NodeId) -> Option<FragmentId> {
+    tree.fragments_for_node(node)
+        .iter()
+        .copied()
+        .find(|&id| {
+            tree.get(id)
+                .is_some_and(|f| matches!(f.payload(), FragmentPayload::Sticky(_)))
+        })
+        .or_else(|| {
+            let mut found = None;
+            walk_fragments(tree, &mut |id, fragment| {
+                if fragment.node_id == Some(node)
+                    && matches!(fragment.payload(), FragmentPayload::Sticky(_))
+                {
+                    found = Some(id);
+                }
+            });
+            found
+        })
+}
+
+/// Sticky pin shift for a node under the current scroll state.
+pub fn sticky_shift_for_node(
+    tree: &FragmentTree,
+    node: NodeId,
+    scroll: &ScrollState,
+) -> PhysicalPoint {
+    sticky_fragment_for(tree, node)
+        .and_then(|id| sticky_offset(tree, id, scroll))
+        .unwrap_or_default()
+}
+
+/// Resolved sticky insets `[top, right, bottom, left]` for a node.
+pub fn sticky_resolved_insets(tree: &FragmentTree, node: NodeId) -> Option<[Option<f32>; 4]> {
+    let frag_id = sticky_fragment_for(tree, node)?;
+    let fragment = tree.get(frag_id)?;
+    let FragmentPayload::Sticky(index) = fragment.payload() else {
+        return None;
+    };
+    let constraint = tree.sticky(index)?;
+    Some([
+        constraint.top,
+        constraint.right,
+        constraint.bottom,
+        constraint.left,
+    ])
+}
+
+fn push_fragment_y_ranges(
+    tree: &FragmentTree,
+    id: FragmentId,
+    fragment: &Fragment,
+    out: &mut Vec<(NodeId, f32, f32)>,
+) {
+    let Some(node) = fragment.node_id else {
+        return;
+    };
+    let Some(pos) = doc_position(tree, id) else {
+        return;
+    };
+    let height = fragment.border_rect.height;
+    if !pos.y.is_finite() || !height.is_finite() || height <= 0.0 {
+        return;
+    }
+    out.push((node, pos.y, pos.y + height));
+    for line in tree.lines_for(fragment) {
+        let top = pos.y + line.rect.y;
+        let bottom = top + line.rect.height;
+        if line.rect.height > 0.0 && top.is_finite() && bottom.is_finite() {
+            out.push((node, top, bottom));
+        }
+    }
+}
+
+/// Unscrolled document-space vertical ranges of every node fragment and line.
+pub fn node_y_ranges(tree: &FragmentTree) -> Vec<(NodeId, f32, f32)> {
+    let mut out = Vec::new();
+    walk_fragments(tree, &mut |id, fragment| {
+        push_fragment_y_ranges(tree, id, fragment, &mut out);
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fragment::{Fragment, FragmentInit, FragmentTree, StickyConstraint};
+    use crate::geometry::{PhysicalEdges, PhysicalSize};
+    use crate::query::{absolute_border_rect, bounding_client_rect};
+    use crate::{BoxId, LayoutEngine};
+    use wave_dom::Document;
+    use wave_text::TextContext;
+
+    fn node(index: u32) -> NodeId {
+        NodeId::from_index(index).expect("node id")
+    }
+
+    fn fragment(node_index: Option<u32>, border_rect: PhysicalRect) -> FragmentInit {
+        FragmentInit::new(
+            BoxId::from_index(0).expect("box id"),
+            node_index.map(node),
+            border_rect,
+        )
+    }
+
+    fn add(tree: &mut FragmentTree, node_index: Option<u32>, r: PhysicalRect) -> FragmentId {
+        tree.alloc_fragment(fragment(node_index, r))
+    }
+
+    fn edit(tree: &mut FragmentTree, id: FragmentId) -> &mut Fragment {
+        tree.get_mut(id).expect("fragment")
+    }
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
+        PhysicalRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn point(x: f32, y: f32) -> PhysicalPoint {
+        PhysicalPoint { x, y }
+    }
+
+    fn close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-2,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    fn layout_html(html: &str) -> (Document, LayoutEngine) {
+        let mut doc = Document::from_html(html);
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        engine.layout_document(&doc, &mut text);
+        (doc, engine)
+    }
+
+    fn query_node(doc: &Document, id: &str) -> NodeId {
+        doc.query_selector(doc.root(), &format!("#{id}"))
+            .expect("selector")
+            .expect("node")
+    }
+
+    fn first_text_child(doc: &Document, parent: NodeId) -> NodeId {
+        doc.links(parent)
+            .and_then(|links| links.first_child)
+            .expect("text child")
+    }
+
+    #[test]
+    fn hit_test_stack_returns_all_hits_topmost_first() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 100.0, 100.0));
+        let flow_a = add(&mut tree, Some(1), rect(0.0, 0.0, 80.0, 80.0));
+        let positive = add(&mut tree, Some(2), rect(0.0, 0.0, 10.0, 10.0));
+        edit(&mut tree, positive).set_positioned(true);
+        edit(&mut tree, positive).set_stacking_context(true);
+        tree.set_z_index(positive, Some(5));
+        let flow_b = add(&mut tree, Some(3), rect(0.0, 0.0, 70.0, 70.0));
+        let negative = add(&mut tree, Some(4), rect(0.0, 0.0, 90.0, 90.0));
+        edit(&mut tree, negative).set_stacking_context(true);
+        tree.set_z_index(negative, Some(-1));
+        let positioned = add(&mut tree, Some(5), rect(0.0, 0.0, 60.0, 60.0));
+        edit(&mut tree, positioned).set_positioned(true);
+        for child in [flow_a, positive, flow_b, negative, positioned] {
+            tree.append_child(root, child);
+        }
+        tree.set_root(root);
+        let scroll = ScrollState::default();
+        let hits = hit_test_stack(&tree, point(5.0, 5.0), &scroll);
+        let nodes: Vec<_> = hits.iter().map(|hit| hit.node_id).collect();
+        assert_eq!(
+            nodes,
+            vec![
+                Some(node(2)),
+                Some(node(5)),
+                Some(node(3)),
+                Some(node(1)),
+                Some(node(4)),
+                Some(node(0)),
+            ]
+        );
+        let partial = hit_test_stack(&tree, point(65.0, 65.0), &scroll);
+        let partial_nodes: Vec<_> = partial.iter().map(|hit| hit.node_id).collect();
+        assert_eq!(
+            partial_nodes,
+            vec![Some(node(3)), Some(node(1)), Some(node(4)), Some(node(0))]
+        );
+    }
+
+    #[test]
+    fn hit_test_stack_skips_hidden_and_pointer_none_fragments() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 100.0, 100.0));
+        let hidden = add(&mut tree, Some(1), rect(0.0, 0.0, 50.0, 50.0));
+        edit(&mut tree, hidden).set_visibility_hidden(true);
+        let none = add(&mut tree, Some(2), rect(0.0, 0.0, 50.0, 50.0));
+        edit(&mut tree, none).set_pointer_events_none(true);
+        let visible = add(&mut tree, Some(3), rect(0.0, 0.0, 50.0, 50.0));
+        for child in [hidden, none, visible] {
+            tree.append_child(root, child);
+        }
+        tree.set_root(root);
+        let scroll = ScrollState::default();
+        let hits = hit_test_stack(&tree, point(10.0, 10.0), &scroll);
+        let nodes: Vec<_> = hits.iter().map(|hit| hit.node_id).collect();
+        assert_eq!(nodes, vec![Some(node(3)), Some(node(0))]);
+    }
+
+    #[test]
+    fn text_node_rect_unions_text_runs_and_scrolls() {
+        let (doc, mut engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='width:300px'>hello world</div></body></html>",
+        );
+        let div = doc
+            .query_selector(doc.root(), "div")
+            .expect("selector")
+            .expect("div");
+        let text = first_text_child(&doc, div);
+        let bounds =
+            text_node_rect(engine.fragments(), text, engine.scroll()).expect("text node rect");
+        let client =
+            bounding_client_rect(engine.fragments(), text, engine.scroll()).expect("client rect");
+        close(bounds.x, client.x);
+        close(bounds.y, client.y);
+        close(bounds.width, client.width);
+        close(bounds.height, client.height);
+        assert!(bounds.width > 0.0 && bounds.height > 0.0);
+        let root = engine.fragments().root().expect("root");
+        engine.scroll_mut().set(root, point(0.0, 10.0));
+        let scrolled =
+            text_node_rect(engine.fragments(), text, engine.scroll()).expect("scrolled text rect");
+        close(scrolled.y, bounds.y - 10.0);
+    }
+
+    #[test]
+    fn text_range_rects_cover_subranges_per_line() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='width:300px'>hello world</div></body></html>",
+        );
+        let div = doc
+            .query_selector(doc.root(), "div")
+            .expect("selector")
+            .expect("div");
+        let text = first_text_child(&doc, div);
+        let full = text_range_rects(engine.fragments(), text, 0, 11, engine.scroll());
+        assert_eq!(full.len(), 1);
+        assert!(full[0].width > 0.0);
+        let first = text_range_rects(engine.fragments(), text, 0, 5, engine.scroll());
+        assert_eq!(first.len(), 1);
+        assert!(first[0].width > 0.0 && first[0].width < full[0].width);
+        let second = text_range_rects(engine.fragments(), text, 6, 11, engine.scroll());
+        assert_eq!(second.len(), 1);
+        assert!(second[0].x > first[0].x);
+        assert!(text_range_rects(engine.fragments(), text, 4, 4, engine.scroll()).is_empty());
+
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0;font-size:16px}</style></head><body>\
+             <div style='width:60px'>aaaa bbbb cccc dddd</div></body></html>",
+        );
+        let div = doc
+            .query_selector(doc.root(), "div")
+            .expect("selector")
+            .expect("div");
+        let text = first_text_child(&doc, div);
+        let len = doc.text(text).expect("text").len();
+        let wrapped = text_range_rects(engine.fragments(), text, 0, len, engine.scroll());
+        assert!(wrapped.len() >= 2, "rects={wrapped:?}");
+    }
+
+    #[test]
+    fn inline_line_rects_cover_span_and_descendant_text() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='width:300px'><span id='sp'>hello span</span></div></body></html>",
+        );
+        let span = query_node(&doc, "sp");
+        let rects = inline_line_rects(engine.fragments(), span, engine.scroll());
+        assert_eq!(rects.len(), 1);
+        assert!(rects[0].width > 0.0 && rects[0].height > 0.0);
+        let bounds =
+            bounding_client_rect(engine.fragments(), span, engine.scroll()).expect("span bounds");
+        close(rects[0].x, bounds.x);
+        close(rects[0].width, bounds.width);
+    }
+
+    #[test]
+    fn caret_from_point_maps_x_to_utf16_offset() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div id='root' style='width:300px'>hello world</div></body></html>",
+        );
+        let root = query_node(&doc, "root");
+        let text = first_text_child(&doc, root);
+        let bounds = text_node_rect(engine.fragments(), text, engine.scroll()).expect("text rect");
+        let left = caret_from_point(
+            engine.fragments(),
+            &doc,
+            point(bounds.x + 0.1, bounds.y + bounds.height * 0.5),
+            engine.scroll(),
+        );
+        assert_eq!(left, Some((text, 0)));
+        let right = caret_from_point(
+            engine.fragments(),
+            &doc,
+            point(
+                bounds.x + bounds.width - 0.1,
+                bounds.y + bounds.height * 0.5,
+            ),
+            engine.scroll(),
+        );
+        assert_eq!(right, Some((text, 11)));
+        let middle = caret_from_point(
+            engine.fragments(),
+            &doc,
+            point(
+                bounds.x + bounds.width * 0.5,
+                bounds.y + bounds.height * 0.5,
+            ),
+            engine.scroll(),
+        )
+        .expect("middle caret");
+        assert_eq!(middle.0, text);
+        assert!(middle.1 > 0 && middle.1 < 11, "offset={}", middle.1);
+
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div id='root' style='width:300px'>a😀b</div></body></html>",
+        );
+        let root = query_node(&doc, "root");
+        let text = first_text_child(&doc, root);
+        let bounds = text_node_rect(engine.fragments(), text, engine.scroll()).expect("text rect");
+        let end = caret_from_point(
+            engine.fragments(),
+            &doc,
+            point(
+                bounds.x + bounds.width - 0.1,
+                bounds.y + bounds.height * 0.5,
+            ),
+            engine.scroll(),
+        );
+        assert_eq!(end, Some((text, 4)));
+    }
+
+    #[test]
+    fn resize_observer_boxes_reads_fragment_edges() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div id='box' style='width:100px;height:80px;padding:10px;border:5px solid;\
+             box-sizing:border-box;transform:translateX(50px)'></div></body></html>",
+        );
+        let box_node = query_node(&doc, "box");
+        let boxes = resize_observer_boxes(engine.fragments(), box_node).expect("boxes");
+        assert_eq!(boxes, [70.0, 50.0, 100.0, 80.0]);
+    }
+
+    #[test]
+    fn composed_transform_and_doc_position_compose_ancestors() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div id='outer' style='position:absolute;left:20px;top:30px;transform:translateX(10px)'>\
+             <div id='inner' style='width:50px;height:40px;transform:translateY(5px)'></div></div></body></html>",
+        );
+        let inner = query_node(&doc, "inner");
+        let frag_id = *engine
+            .fragments()
+            .fragments_for_node(inner)
+            .first()
+            .expect("inner fragment");
+        let matrix = composed_transform(engine.fragments(), frag_id);
+        let (x, y) = mat_apply(matrix, 0.0, 0.0);
+        close(x, 30.0);
+        close(y, 35.0);
+        assert_eq!(
+            doc_position(engine.fragments(), frag_id),
+            Some(point(30.0, 35.0))
+        );
+    }
+
+    #[test]
+    fn scroll_range_clamps_to_overflow_excess() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 800.0, 600.0));
+        let parent = add(&mut tree, Some(1), rect(20.0, 30.0, 200.0, 100.0));
+        tree.set_border(
+            parent,
+            PhysicalEdges {
+                top: 3.0,
+                right: 2.0,
+                bottom: 3.0,
+                left: 2.0,
+            },
+        );
+        tree.set_scroll_overflow(
+            parent,
+            PhysicalSize {
+                width: 500.0,
+                height: 400.0,
+            },
+        );
+        tree.append_child(root, parent);
+        tree.set_root(root);
+        let scroll = ScrollState::default();
+        assert_eq!(
+            scroll_range(&tree, node(1), &scroll),
+            Some((0.0, 304.0, 0.0, 306.0))
+        );
+        assert_eq!(
+            scroll_range(&tree, node(0), &scroll),
+            Some((0.0, 0.0, 0.0, 0.0))
+        );
+        assert_eq!(scroll_range(&tree, node(99), &scroll), None);
+    }
+
+    #[test]
+    fn sticky_nodes_shift_and_resolved_insets() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 800.0, 600.0));
+        let scroller = add(&mut tree, Some(1), rect(0.0, 0.0, 300.0, 200.0));
+        edit(&mut tree, scroller).set_clips_overflow(true);
+        let index = tree.push_sticky(StickyConstraint {
+            top: Some(10.0),
+            right: Some(5.0),
+            bottom: Some(20.0),
+            left: Some(15.0),
+            containing_block: rect(0.0, 0.0, 300.0, 200.0),
+            scroll_container_fragment: Some(scroller),
+            ..Default::default()
+        });
+        let sticky = add(&mut tree, Some(2), rect(0.0, 50.0, 100.0, 40.0));
+        edit(&mut tree, sticky).set_payload(FragmentPayload::Sticky(index));
+        tree.append_child(root, scroller);
+        tree.append_child(scroller, sticky);
+        tree.set_root(root);
+        let mut scroll = ScrollState::default();
+        scroll.set(scroller, point(0.0, 100.0));
+        assert_eq!(sticky_nodes(&tree), vec![(sticky, Some(node(2)))]);
+        assert_eq!(
+            sticky_shift_for_node(&tree, node(2), &scroll),
+            point(15.0, 60.0)
+        );
+        assert_eq!(
+            sticky_shift_for_node(&tree, node(0), &scroll),
+            point(0.0, 0.0)
+        );
+        assert_eq!(
+            sticky_resolved_insets(&tree, node(2)),
+            Some([Some(10.0), Some(5.0), Some(20.0), Some(15.0)])
+        );
+        assert_eq!(sticky_resolved_insets(&tree, node(0)), None);
+        assert_eq!(
+            absolute_border_rect(&tree, sticky, &scroll),
+            Some(rect(15.0, 10.0, 100.0, 40.0))
+        );
+    }
+
+    #[test]
+    fn node_y_ranges_report_unscrolled_fragment_rows() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 100.0, 100.0));
+        let child = add(&mut tree, Some(1), rect(0.0, 50.0, 100.0, 20.0));
+        tree.append_child(root, child);
+        tree.set_root(root);
+        let ranges = node_y_ranges(&tree);
+        assert_eq!(ranges, vec![(node(0), 0.0, 100.0), (node(1), 50.0, 70.0)]);
+    }
+}

@@ -205,6 +205,7 @@ pub struct ConstraintSpace {
     pub used_inline: Option<f32>,
     pub used_block: Option<f32>,
     pub keep_inline_band: (f32, f32),
+    pub keep_inline_extent: Option<(f32, f32)>,
     pub definite_block: bool,
     pub subgrid_cols: Option<SubgridTracks>,
     pub subgrid_rows: Option<SubgridTracks>,
@@ -238,6 +239,7 @@ impl ConstraintSpace {
             used_inline: None,
             used_block: None,
             keep_inline_band: (f32::NEG_INFINITY, f32::INFINITY),
+            keep_inline_extent: None,
             definite_block: false,
             subgrid_cols: None,
             subgrid_rows: None,
@@ -257,6 +259,22 @@ impl ConstraintSpace {
         hasher.write_f32(self.bfc_inline_offset);
         hasher.write_f32(self.bfc_container_inline);
     }
+    /// Whether an inline block at `abs_block_y` must keep its shaped lines.
+    pub fn keeps_inline_block(&self, abs_block_y: f32, block_size: f32) -> bool {
+        let band = self.keep_inline_band;
+        let band_hit = abs_block_y + block_size >= band.0 && abs_block_y <= band.1;
+        let extent_hit = self
+            .keep_inline_extent
+            .is_some_and(|(top, bottom)| abs_block_y + block_size >= top && abs_block_y <= bottom);
+        band_hit || extent_hit
+    }
+    fn write_keep_extent(&self, hasher: &mut Fnv1a) {
+        hasher.write_bool(self.keep_inline_extent.is_some());
+        if let Some((top, bottom)) = self.keep_inline_extent {
+            hasher.write_f32(top);
+            hasher.write_f32(bottom);
+        }
+    }
     /// Hash constraints that affect local fragment geometry for incremental reuse.
     pub fn constraint_hash(&self) -> u64 {
         let mut hasher = Fnv1a::new();
@@ -264,6 +282,7 @@ impl ConstraintSpace {
         hasher.write_f32(self.fragmentainer_offset);
         hasher.write_f32(self.keep_inline_band.0);
         hasher.write_f32(self.keep_inline_band.1);
+        self.write_keep_extent(&mut hasher);
         hasher.write_bool(self.definite_block);
         hasher.write_option_f32(self.used_inline);
         hasher.write_option_f32(self.used_block);
@@ -284,6 +303,7 @@ impl ConstraintSpace {
         hasher.write_f32(offset);
         hasher.write_f32(self.keep_inline_band.0);
         hasher.write_f32(self.keep_inline_band.1);
+        self.write_keep_extent(&mut hasher);
         hasher.write_bool(self.definite_block);
         hasher.write_option_f32(self.used_inline);
         hasher.write_option_f32(self.used_block);

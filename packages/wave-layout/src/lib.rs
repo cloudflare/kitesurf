@@ -13,12 +13,13 @@ pub mod fc;
 pub mod fragment;
 pub mod geometry;
 pub mod query;
+mod query_ext;
 pub mod style_extract;
 
 use std::mem::size_of;
 use std::num::NonZeroU32;
 
-use wave_dom::{Damage, Document};
+use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use crate::box_builder::{build_box_tree, sync_dirty_styles};
@@ -26,7 +27,7 @@ use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentPayload, FragmentTree, LayoutCache};
-use crate::geometry::{Direction, LogicalSize, PhysicalRect, PhysicalSize, WritingMode};
+use crate::geometry::{Direction, LogicalSize, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query::ScrollState;
 
 const _: () = assert!(size_of::<BoxId>() == 4);
@@ -109,6 +110,30 @@ pub struct LayoutEngine {
     last_style_epoch: u32,
     cache_hits: u32,
     cache_misses: u32,
+    inline_keep_extent: Option<(f32, f32)>,
+    inline_eviction_disabled: bool,
+}
+
+fn intersects_range(y: f32, height: f32, range: (f32, f32)) -> bool {
+    y + height >= range.0 && y <= range.1
+}
+
+fn reshape_band_for(
+    band: (f32, f32),
+    keep: Option<(f32, f32)>,
+    accum_scroll: f32,
+    eviction_disabled: bool,
+) -> (f32, f32) {
+    if eviction_disabled {
+        return (f32::NEG_INFINITY, f32::INFINITY);
+    }
+    match keep {
+        Some((top, bottom)) => (
+            band.0.min(top - accum_scroll),
+            band.1.max(bottom - accum_scroll),
+        ),
+        None => band,
+    }
 }
 
 impl LayoutEngine {
@@ -185,8 +210,12 @@ impl LayoutEngine {
         let dir = root_style.map_or(Direction::Ltr, |s| s.direction);
         let mut space =
             ConstraintSpace::for_viewport(viewport.width, viewport.height, mode, dir, quirks);
-        let vh = viewport.height.max(1.0);
-        space.keep_inline_band = (-2.0 * vh, 3.0 * vh);
+        space.keep_inline_band = self.layout_keep_band(viewport.height);
+        space.keep_inline_extent = if self.inline_eviction_disabled {
+            None
+        } else {
+            self.inline_keep_extent
+        };
         let mut exclusions = ExclusionSpace::new();
         let (root_frag, hits, misses) = {
             let boxes = &self.boxes;
@@ -210,6 +239,36 @@ impl LayoutEngine {
         &self.fragments
     }
 
+    fn layout_keep_band(&self, viewport_height: f32) -> (f32, f32) {
+        if self.inline_eviction_disabled {
+            return (f32::NEG_INFINITY, f32::INFINITY);
+        }
+        let vh = viewport_height.max(1.0);
+        (-2.0 * vh, 3.0 * vh)
+    }
+
+    /// Keep inline roots overlapping the document rows `top..bottom` shaped.
+    pub fn set_inline_keep_extent(&mut self, extent: Option<(f32, f32)>) {
+        self.inline_keep_extent = extent;
+    }
+
+    /// Document rows whose inline roots layout must keep shaped.
+    pub fn inline_keep_extent(&self) -> Option<(f32, f32)> {
+        self.inline_keep_extent
+    }
+
+    /// Enable or disable offscreen inline text eviction during layout.
+    pub fn set_inline_eviction_enabled(&mut self, enabled: bool) {
+        self.inline_eviction_disabled = !enabled;
+    }
+
+    /// Set the root scroll offset used by geometry and hit-test queries.
+    pub fn set_page_scroll(&mut self, x: f32, y: f32) {
+        if let Some(root) = self.fragments.root() {
+            self.scroll.set(root, PhysicalPoint { x, y });
+        }
+    }
+
     /// Re-shape evicted inline blocks that intersect the current visible band.
     pub fn ensure_visible_inline_shaped(
         &mut self,
@@ -221,10 +280,15 @@ impl LayoutEngine {
         };
         let vh = doc.viewport().height.max(1.0);
         let band = (-2.0 * vh, 3.0 * vh);
-        let candidates = self.collect_reshape_candidates(root, band);
+        let candidates = self.collect_reshape_candidates(
+            root,
+            band,
+            self.inline_keep_extent,
+            self.inline_eviction_disabled,
+        );
         let mut reshaped = 0usize;
-        for (old_id, abs_y) in candidates {
-            if self.reshape_evicted_inline(doc, text, old_id, abs_y, band) {
+        for (old_id, abs_y, reshape_band) in candidates {
+            if self.reshape_evicted_inline(doc, text, old_id, abs_y, reshape_band) {
                 reshaped += 1;
             }
         }
@@ -235,7 +299,9 @@ impl LayoutEngine {
         &self,
         root: FragmentId,
         root_band: (f32, f32),
-    ) -> Vec<(FragmentId, f32)> {
+        keep: Option<(f32, f32)>,
+        eviction_disabled: bool,
+    ) -> Vec<(FragmentId, f32, (f32, f32))> {
         let mut candidates = Vec::new();
         let mut stack = vec![(root, 0.0f32, 0.0f32, root_band)];
         while let Some((id, parent_y, accum_scroll, band)) = stack.pop() {
@@ -245,9 +311,13 @@ impl LayoutEngine {
             let layout_y = parent_y + fragment.border_rect.y;
             let visual_y = layout_y - accum_scroll;
             let height = fragment.border_rect.height;
-            let visible = visual_y + height >= band.0 && visual_y <= band.1;
-            if visible && matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
-                candidates.push((id, visual_y));
+            let band_hit = eviction_disabled || intersects_range(visual_y, height, band);
+            let keep_hit = keep.is_some_and(|range| intersects_range(layout_y, height, range));
+            if (band_hit || keep_hit)
+                && matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
+            {
+                let reshape_band = reshape_band_for(band, keep, accum_scroll, eviction_disabled);
+                candidates.push((id, visual_y, reshape_band));
             }
             let is_root = Some(id) == self.fragments.root();
             let clips = fragment.clips_overflow() || is_root;
@@ -370,6 +440,7 @@ impl LayoutEngine {
         space.bfc_container_inline = basis_inline;
         space.fragmentainer_offset = 0.0;
         space.keep_inline_band = band;
+        space.keep_inline_extent = None;
         space.abs_block_y = abs_y;
         let mut exclusions = ExclusionSpace::new();
         let new_id = {
@@ -422,8 +493,42 @@ impl LayoutEngine {
     }
 
     /// Viewport-space bounding client rect for a DOM node.
-    pub fn bounding_client_rect(&self, node: wave_dom::NodeId) -> Option<PhysicalRect> {
+    pub fn bounding_client_rect(&self, node: NodeId) -> Option<PhysicalRect> {
         query::bounding_client_rect(&self.fragments, node, &self.scroll)
+    }
+
+    /// Topmost hit-test result at a viewport point.
+    pub fn hit_test(&self, hit_point: PhysicalPoint) -> Option<query::HitTestResult> {
+        query::hit_test(&self.fragments, hit_point, &self.scroll)
+    }
+
+    /// All hit-test results at a viewport point, topmost first.
+    pub fn hit_test_stack(&self, hit_point: PhysicalPoint) -> Vec<query::HitTestResult> {
+        query::hit_test_stack(&self.fragments, hit_point, &self.scroll)
+    }
+
+    /// Text node and UTF-16 caret offset under a viewport point.
+    pub fn caret_from_point(
+        &self,
+        doc: &Document,
+        hit_point: PhysicalPoint,
+    ) -> Option<(NodeId, usize)> {
+        query::caret_from_point(&self.fragments, doc, hit_point, &self.scroll)
+    }
+
+    /// Viewport-space client rects for a DOM node.
+    pub fn client_rects(&self, node: NodeId) -> Vec<PhysicalRect> {
+        query::client_rects(&self.fragments, node, &self.scroll)
+    }
+
+    /// Layout offset metrics for a DOM node.
+    pub fn offset_metrics(&self, node: NodeId) -> Option<query::OffsetMetrics> {
+        query::offset_metrics(&self.fragments, node)
+    }
+
+    /// Scroll metrics for a DOM node under the current scroll state.
+    pub fn scroll_metrics(&self, node: NodeId) -> Option<query::ScrollMetrics> {
+        query::scroll_metrics(&self.fragments, node, &self.scroll)
     }
 
     /// Release transient layout scratch storage.
@@ -1367,5 +1472,140 @@ mod tests {
         let b = rect_of(&doc, &engine, "b");
         close(a.x, 180.0);
         close(b.x, 160.0);
+    }
+    fn tall_paragraph_html() -> String {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>body{margin:0} p{margin:0;height:20px}</style></head><body>",
+        );
+        for i in 0..500 {
+            html.push_str(&format!("<p id='p{i}'>para {i}</p>"));
+        }
+        html.push_str("</body></html>");
+        html
+    }
+
+    #[test]
+    fn engine_inline_keep_extent_pins_and_reshapes_offscreen_text() {
+        let html = tall_paragraph_html();
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        engine.set_inline_keep_extent(Some((8000.0, 8100.0)));
+        assert_eq!(engine.inline_keep_extent(), Some((8000.0, 8100.0)));
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let frag_for = |eng: &LayoutEngine, node: NodeId| {
+            *eng.fragments()
+                .fragments_for_node(node)
+                .first()
+                .expect("fragment")
+        };
+        let p400 = node_id(&doc, "p400");
+        let p100 = node_id(&doc, "p100");
+        let p499 = node_id(&doc, "p499");
+        assert!(matches!(
+            engine
+                .fragments()
+                .get(frag_for(&engine, p400))
+                .expect("p400")
+                .payload(),
+            FragmentPayload::LineRange { .. }
+        ));
+        assert!(matches!(
+            engine
+                .fragments()
+                .get(frag_for(&engine, p100))
+                .expect("p100")
+                .payload(),
+            FragmentPayload::EvictedInline { .. }
+        ));
+        assert!(matches!(
+            engine
+                .fragments()
+                .get(frag_for(&engine, p499))
+                .expect("p499")
+                .payload(),
+            FragmentPayload::EvictedInline { .. }
+        ));
+
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let p400 = node_id(&doc, "p400");
+        let frag_for = |eng: &LayoutEngine, node: NodeId| {
+            *eng.fragments()
+                .fragments_for_node(node)
+                .first()
+                .expect("fragment")
+        };
+        assert!(matches!(
+            engine
+                .fragments()
+                .get(frag_for(&engine, p400))
+                .expect("p400")
+                .payload(),
+            FragmentPayload::EvictedInline { .. }
+        ));
+        engine.set_inline_keep_extent(Some((8000.0, 8100.0)));
+        assert!(engine.ensure_visible_inline_shaped(&doc, &mut text) > 0);
+        assert!(matches!(
+            engine
+                .fragments()
+                .get(frag_for(&engine, p400))
+                .expect("p400")
+                .payload(),
+            FragmentPayload::LineRange { .. }
+        ));
+    }
+
+    #[test]
+    fn engine_inline_eviction_disabled_keeps_all_inline_text() {
+        let html = tall_paragraph_html();
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        engine.set_inline_eviction_enabled(false);
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        for id in ["p0", "p400", "p499"] {
+            let node = node_id(&doc, id);
+            let frag = *engine
+                .fragments()
+                .fragments_for_node(node)
+                .first()
+                .expect("fragment");
+            assert!(matches!(
+                engine.fragments().get(frag).expect("frag").payload(),
+                FragmentPayload::LineRange { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn engine_page_scroll_and_query_wrappers() {
+        let (doc, mut engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div id='box' style='width:100px;height:50px;padding:5px;border:2px solid'>hi</div></body></html>",
+        );
+        let box_node = node_id(&doc, "box");
+        let point = crate::geometry::PhysicalPoint { x: 10.0, y: 10.0 };
+        assert!(engine.hit_test(point).is_some());
+        assert!(!engine.hit_test_stack(point).is_empty());
+        assert!(engine.caret_from_point(&doc, point).is_some());
+        let rects = engine.client_rects(box_node);
+        assert!(!rects.is_empty());
+        assert!(engine.offset_metrics(box_node).is_some());
+        assert!(engine.scroll_metrics(box_node).is_some());
+        let before = rects[0];
+        engine.set_page_scroll(0.0, 10.0);
+        let root = engine.fragments().root().expect("root");
+        assert_eq!(
+            engine.scroll().get(root),
+            crate::geometry::PhysicalPoint { x: 0.0, y: 10.0 }
+        );
+        let after = engine.client_rects(box_node);
+        close(after[0].y, before.y - 10.0);
     }
 }

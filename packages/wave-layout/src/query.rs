@@ -10,6 +10,8 @@ use crate::fragment::{FragmentPayload, FragmentTree, LineItem};
 use crate::geometry::{PhysicalPoint, PhysicalRect};
 use crate::FragmentId;
 
+pub use crate::query_ext::*;
+
 #[derive(Clone, Debug, Default)]
 pub struct ScrollState {
     offsets: FxHashMap<FragmentId, PhysicalPoint>,
@@ -50,8 +52,8 @@ pub struct HitTestResult {
     pub node_id: Option<NodeId>,
 }
 
-type Mat = [f32; 6];
-const IDENTITY: Mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+pub(crate) type Mat = [f32; 6];
+pub(crate) const IDENTITY: Mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 fn mat_mul(lhs: Mat, rhs: Mat) -> Mat {
     let [a1, b1, c1, d1, e1, f1] = lhs;
@@ -70,11 +72,11 @@ fn mat_translate(x: f32, y: f32) -> Mat {
     [1.0, 0.0, 0.0, 1.0, x, y]
 }
 
-fn mat_apply(m: Mat, x: f32, y: f32) -> (f32, f32) {
+pub(crate) fn mat_apply(m: Mat, x: f32, y: f32) -> (f32, f32) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
 }
 
-fn mat_invert(m: Mat) -> Option<Mat> {
+pub(crate) fn mat_invert(m: Mat) -> Option<Mat> {
     let det = m[0] * m[3] - m[1] * m[2];
     if det.abs() < 1e-9 {
         return None;
@@ -93,7 +95,7 @@ fn transform_about(t: Mat, ox: f32, oy: f32) -> Mat {
     mat_mul(mat_translate(ox, oy), mat_mul(t, mat_translate(-ox, -oy)))
 }
 
-fn transform_local_rect(m: Mat, local: PhysicalRect) -> PhysicalRect {
+pub(crate) fn transform_local_rect(m: Mat, local: PhysicalRect) -> PhysicalRect {
     let corners = [
         (local.x, local.y),
         (local.x + local.width, local.y),
@@ -119,7 +121,7 @@ fn transform_local_rect(m: Mat, local: PhysicalRect) -> PhysicalRect {
     )
 }
 
-fn raw_fragment_to_viewport(
+pub(crate) fn raw_fragment_to_viewport(
     tree: &FragmentTree,
     frag_id: FragmentId,
     scroll: Option<&ScrollState>,
@@ -160,7 +162,7 @@ fn raw_fragment_to_viewport(
     Some(m)
 }
 
-fn fragment_to_viewport(
+pub(crate) fn fragment_to_viewport(
     tree: &FragmentTree,
     frag_id: FragmentId,
     scroll: Option<&ScrollState>,
@@ -206,7 +208,7 @@ pub fn absolute_layout_rect(tree: &FragmentTree, frag_id: FragmentId) -> Option<
     ))
 }
 
-fn union_rects(rects: impl Iterator<Item = PhysicalRect>) -> Option<PhysicalRect> {
+pub(crate) fn union_rects(rects: impl Iterator<Item = PhysicalRect>) -> Option<PhysicalRect> {
     let mut rects = rects;
     let mut bounds = rects.next()?;
     for next in rects {
@@ -483,43 +485,10 @@ pub fn hit_test(
     hit_point: PhysicalPoint,
     scroll: &ScrollState,
 ) -> Option<HitTestResult> {
-    let root = tree.root()?;
-    let mut order = Vec::new();
-    collect_stacking(tree, root, &mut order);
-    for &frag_id in order.iter().rev() {
-        let Some(fragment) = tree.get(frag_id) else {
-            continue;
-        };
-        if fragment.visibility_hidden() || fragment.pointer_events_none() {
-            continue;
-        }
-        if !point_in_clipping_ancestors(tree, frag_id, hit_point, scroll) {
-            continue;
-        }
-        let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
-            continue;
-        };
-        let Some(inv) = mat_invert(matrix) else {
-            continue;
-        };
-        let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
-        let local = rect(
-            0.0,
-            0.0,
-            fragment.border_rect.width,
-            fragment.border_rect.height,
-        );
-        if rect_contains(local, point(lx, ly)) {
-            return Some(HitTestResult {
-                fragment_id: frag_id,
-                node_id: fragment.node_id,
-            });
-        }
-    }
-    None
+    hit_test_stack(tree, hit_point, scroll).into_iter().next()
 }
 
-fn point_in_clipping_ancestors(
+pub(crate) fn point_in_clipping_ancestors(
     tree: &FragmentTree,
     frag_id: FragmentId,
     hit_point: PhysicalPoint,
@@ -555,7 +524,7 @@ struct StackingBuckets {
     pos: Vec<(i32, usize, FragmentId)>,
 }
 
-fn collect_stacking(tree: &FragmentTree, root: FragmentId, out: &mut Vec<FragmentId>) {
+pub(crate) fn collect_stacking(tree: &FragmentTree, root: FragmentId, out: &mut Vec<FragmentId>) {
     out.push(root);
     let mut buckets = StackingBuckets {
         neg: Vec::new(),
@@ -616,7 +585,7 @@ fn collect_participants(
     }
 }
 
-fn origin(
+pub(crate) fn origin(
     tree: &FragmentTree,
     frag_id: FragmentId,
     scroll: Option<&ScrollState>,
@@ -625,7 +594,7 @@ fn origin(
     let (x, y) = mat_apply(matrix, 0.0, 0.0);
     Some(point(x, y))
 }
-fn sticky_offset(
+pub(crate) fn sticky_offset(
     tree: &FragmentTree,
     frag_id: FragmentId,
     scroll: &ScrollState,
@@ -704,12 +673,12 @@ fn axis_shift(
         (cb_end - (static_pos + size)).max(0.0),
     )
 }
-fn rect_contains(rect: PhysicalRect, point: PhysicalPoint) -> bool {
+pub(crate) fn rect_contains(rect: PhysicalRect, point: PhysicalPoint) -> bool {
     let inside_x = point.x >= rect.x && point.x < rect.x + rect.width;
     let inside_y = point.y >= rect.y && point.y < rect.y + rect.height;
     inside_x && inside_y
 }
-fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
+pub(crate) fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
     PhysicalRect {
         x,
         y,
@@ -717,7 +686,7 @@ fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
         height,
     }
 }
-fn point(x: f32, y: f32) -> PhysicalPoint {
+pub(crate) fn point(x: f32, y: f32) -> PhysicalPoint {
     PhysicalPoint { x, y }
 }
 #[cfg(test)]

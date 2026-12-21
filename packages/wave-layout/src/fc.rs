@@ -322,8 +322,7 @@ impl<'a> LayoutCtx<'a> {
     ) -> Option<FragmentId> {
         let reuse = entry.prev_frag_id.is_some_and(|prev_id| {
             let evicted_in_band = entry.flags & CACHE_FLAG_EVICTED != 0
-                && space.abs_block_y <= space.keep_inline_band.1
-                && space.abs_block_y + entry.height >= space.keep_inline_band.0;
+                && space.keeps_inline_block(space.abs_block_y, entry.height);
             prev.get(prev_id).is_some()
                 && !evicted_in_band
                 && entry.flags & CACHE_FLAG_UNRESOLVED_OOF == 0

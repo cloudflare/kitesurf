@@ -470,7 +470,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let mut s = ctx.inline_scratch.take().unwrap_or_else(new_inline_scratch);
     s.clear_for_pass();
     collect(ctx, box_id, &child_space, &mut s);
-    let definitely_below_band = space.abs_block_y > space.keep_inline_band.1;
+    let definitely_below_band = space.abs_block_y > space.keep_inline_band.1
+        && space.keep_inline_extent.is_none_or(|(_, bottom)| space.abs_block_y > bottom);
     shape_items(ctx, &mut s, definitely_below_band, Some(inline));
     for idx in 0..s.items.len() {
         let Item::Pending(id) = s.items[idx] else { continue };
@@ -573,9 +574,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let border_block = content_block + pb_block;
     let size = LogicalSize { inline: border_inline, block: border_block }.to_physical(mode);
     let container = PhysicalSize { width: size.width, height: size.height };
-    let retain_lines = (space.abs_block_y + border_block >= space.keep_inline_band.0
-        && space.abs_block_y <= space.keep_inline_band.1)
-        || !exclusions.is_empty();
+    let retain_lines =
+        space.keeps_inline_block(space.abs_block_y, border_block) || !exclusions.is_empty();
     let mut scroll = container;
     let mut ink = PhysicalRect { x: 0.0, y: 0.0, width: size.width, height: size.height };
     let mut first_baseline = None;
