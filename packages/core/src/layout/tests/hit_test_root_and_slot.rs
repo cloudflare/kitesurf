@@ -102,3 +102,35 @@ fn slotted_light_dom_text_targets_its_element() {
         "slotted light-DOM text must resolve to <span id=light>"
     );
 }
+
+#[test]
+fn hits_through_pseudos_of_hosts_and_slotted_elements_name_the_pseudo() {
+    let dom = DomHandle::new(
+        r##"<!DOCTYPE html><html><head><style>
+          body { margin: 0; }
+          #host { width: 100px; height: 100px; }
+          #host::before { content: "x"; display: block; height: 20px; }
+          #light { position: relative; height: 40px; }
+          #light::after { content: ""; position: absolute; inset: 20px 0 0; }
+          #light.hide::after { content: none; }
+        </style></head><body><div id="host"><div id="light"></div></div></body></html>"##,
+        "https://test.example/",
+    );
+    let host = dom.query_selector("#host").expect("query parses");
+    let light = dom.query_selector("#light").expect("query parses");
+    let root = dom.attach_shadow(host as u32, "open") as u32;
+    assert!(dom.append_child_node(root, dom.create_element("slot")));
+    let hit = |y: f32| {
+        (
+            dom.element_from_point(50.0, y),
+            dom.pseudo_kind_at_point(50.0, y),
+        )
+    };
+
+    assert_eq!(hit(10.0), (host, 1), "::before of the host");
+    assert_eq!(hit(30.0), (light, 0), "the slotted element itself");
+    assert_eq!(hit(50.0), (light, 2), "::after of the slotted element");
+    assert_eq!(hit(80.0), (host, 0), "the host itself");
+    assert!(dom.set_attribute(light as u32, "class", "hide"));
+    assert_eq!(hit(50.0), (light, 0), "a removed ::after is not hit");
+}

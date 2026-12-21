@@ -8,7 +8,7 @@ use markup5ever::{local_name, LocalName};
 use rustc_hash::FxHashMap;
 
 use crate::element::{ElementData, NamespaceId};
-use crate::{Document, NodeId, NodeKind, TreeLinks};
+use crate::{Damage, Document, NodeId, NodeKind, TreeLinks};
 
 const VOID_ELEMENTS: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
@@ -22,10 +22,19 @@ pub fn assign_slots(doc: &mut Document, shadow_root: NodeId) {
     };
     purge_stale_slot_assignments(doc);
     let slots = collect_slots(doc, shadow_root);
-    clear_assignments(doc, host, &slots);
+    let previous = clear_assignments(doc, host, &slots);
     let slot_map = first_slots_by_name(doc, &slots);
     assign_host_children(doc, host, &slot_map);
     mark_slots_clean(doc, shadow_root);
+    // A restyle only reports changed styles, and a node can change slots without one. Its box
+    // still moves, so this needs the same damage as moving the node in the DOM.
+    let reassigned = slots
+        .iter()
+        .zip(&previous)
+        .any(|(slot, assigned)| doc.slot_assignments.get(slot) != assigned.as_ref());
+    if reassigned {
+        doc.mark_damage(Damage::ALL);
+    }
 }
 
 /// Reassign every dirty shadow root in the document.
@@ -91,19 +100,25 @@ fn first_slots_by_name(doc: &Document, slots: &[NodeId]) -> FxHashMap<String, No
     map
 }
 
-fn clear_assignments(doc: &mut Document, host: NodeId, slots: &[NodeId]) {
-    for &slot in slots {
-        if let Some(assigned) = doc.slot_assignments.remove(&slot) {
-            for node in assigned {
-                doc.assigned_slot.remove(&node);
-            }
+fn clear_assignments(
+    doc: &mut Document,
+    host: NodeId,
+    slots: &[NodeId],
+) -> Vec<Option<Vec<NodeId>>> {
+    let mut previous = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let assigned = doc.slot_assignments.remove(slot);
+        for node in assigned.iter().flatten() {
+            doc.assigned_slot.remove(node);
         }
+        previous.push(assigned);
     }
     let mut child = doc.links(host).and_then(|links| links.first_child);
     while let Some(id) = child {
         child = doc.links(id).and_then(|links| links.next_sibling);
         doc.assigned_slot.remove(&id);
     }
+    previous
 }
 
 fn assign_host_children(doc: &mut Document, host: NodeId, slots: &FxHashMap<String, NodeId>) {
@@ -911,6 +926,72 @@ mod tests {
         assign_slots(&mut doc, shadow);
         assert!(!doc.assigned_slot.contains_key(&child));
         assert!(!doc.slot_assignments.contains_key(&named));
+    }
+
+    #[test]
+    fn only_a_changed_assignment_damages_boxes() {
+        let mut doc = Document::new();
+        let (host, shadow) = shadow_host(&mut doc);
+        let named = html_element(&mut doc, "slot");
+        set_attr(&mut doc, named, "name", "title");
+        let default = html_element(&mut doc, "slot");
+        doc.append_child(shadow, named);
+        doc.append_child(shadow, default);
+        let child = html_element(&mut doc, "span");
+        doc.append_child(host, child);
+        let mut damage_of = |node: NodeId, name: &str, value: &str| {
+            doc.resolve_styles();
+            doc.take_damage();
+            set_attr(&mut doc, node, name, value);
+            doc.resolve_styles();
+            (doc.assigned_slot(child), doc.damage())
+        };
+
+        let (slot, damage) = damage_of(child, "slot", "title");
+        assert_eq!(slot, Some(named));
+        assert!(damage.contains(Damage::CONSTRUCT_BOX | Damage::LAYOUT));
+        let (slot, damage) = damage_of(child, "title", "unrelated");
+        assert_eq!(slot, Some(named));
+        assert!(!damage.contains(Damage::CONSTRUCT_BOX));
+        assert!(!damage.contains(Damage::LAYOUT));
+        let (slot, damage) = damage_of(named, "name", "renamed");
+        assert_eq!(slot, None);
+        assert!(damage.contains(Damage::CONSTRUCT_BOX | Damage::LAYOUT));
+    }
+
+    #[test]
+    fn dirty_slotted_nodes_flag_the_shadow_elements_around_their_slots() {
+        let mut doc = Document::new();
+        let (host, shadow) = shadow_host(&mut doc);
+        let inner_host = html_element(&mut doc, "div");
+        doc.append_child(shadow, inner_host);
+        let slot = html_element(&mut doc, "slot");
+        doc.append_child(inner_host, slot);
+        let inner_shadow = doc
+            .attach_shadow(inner_host, ShadowRootMode::Open)
+            .expect("inner shadow root attaches");
+        let wrapper = html_element(&mut doc, "div");
+        doc.append_child(inner_shadow, wrapper);
+        let inner_slot = html_element(&mut doc, "slot");
+        doc.append_child(wrapper, inner_slot);
+        let unrelated = html_element(&mut doc, "div");
+        doc.append_child(inner_shadow, unrelated);
+        let child = html_element(&mut doc, "p");
+        doc.append_child(host, child);
+        doc.resolve_styles();
+        doc.clear_all_layout_dirty();
+        let flags_around = |doc: &Document| {
+            let around = [host, inner_host, slot, wrapper, inner_slot];
+            around.map(|id| doc.has_dirty_layout_descendants(id))
+        };
+        assert_eq!(flags_around(&doc), [false; 5]);
+
+        doc.mark_layout_dirty(child);
+        assert_eq!(flags_around(&doc), [true; 5]);
+        assert!(!doc.has_dirty_layout_descendants(unrelated));
+        doc.clear_all_layout_dirty();
+        assert_eq!(flags_around(&doc), [false; 5]);
+        assert!(!doc.is_layout_dirty(child));
     }
 
     #[test]

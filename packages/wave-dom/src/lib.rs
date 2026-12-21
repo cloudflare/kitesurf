@@ -1413,25 +1413,36 @@ impl Document {
         None
     }
 
+    /// Flag the ancestors of `from` in the DOM and in the flat tree. Layout descends the latter,
+    /// so a slotted node that only flagged its host stayed stale in a clean shadow wrapper.
     fn propagate_descendant_flags(&mut self, from: NodeId, needed: u8) {
         if needed == 0 {
             return;
         }
-        let mut current = self.next_ancestor_for_dirty(from);
+        let mut slots = Vec::new();
+        let mut current = Some(from);
         while let Some(id) = current {
-            let already = match self.links_mut(id) {
-                Some(links) => {
-                    let had = links.flags & needed == needed;
-                    links.flags |= needed;
-                    had
-                }
-                None => break,
-            };
-            if already {
-                break;
+            slots.extend(self.assigned_slot.get(&id).copied());
+            let parent = self.next_ancestor_for_dirty(id);
+            current = parent.filter(|&parent| self.add_descendant_flags(parent, needed));
+            while current.is_none() {
+                let Some(slot) = slots.pop() else {
+                    return;
+                };
+                current = Some(slot).filter(|&slot| self.add_descendant_flags(slot, needed));
             }
-            current = self.next_ancestor_for_dirty(id);
         }
+    }
+
+    /// Whether `node` lacked some of the `needed` flags. A node that had them all got them from
+    /// a walk that also flagged everything above it, so the caller can stop there.
+    fn add_descendant_flags(&mut self, node: NodeId, needed: u8) -> bool {
+        let Some(links) = self.links_mut(node) else {
+            return false;
+        };
+        let is_new = links.flags & needed != needed;
+        links.flags |= needed;
+        is_new
     }
 
     /// Mark `node` style/layout dirty and flag its ancestors with descendant dirty bits.
