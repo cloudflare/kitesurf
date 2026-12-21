@@ -280,6 +280,45 @@ fn compound_member_assignment_converts_key_once_before_rhs() {
     assert_eq!(run_ast(source).as_deref(), Ok("skr3"));
 }
 
+const RELATIONAL_SETUP: &str = "var log = ''; \
+    var a = { valueOf: function () { log += 'a'; return 1; } }; \
+    var b = { valueOf: function () { log += 'b'; return 2; } }; \
+    var l = { valueOf: function () { log += 'l'; throw 'L' + log; } }; \
+    var r = { valueOf: function () { log += 'r'; throw 'R' + log; } }; ";
+
+#[test]
+fn relational_order_converts_the_left_operand_first() {
+    let mut failures = Vec::new();
+    for (body, expected) in [
+        ("(a > b) + log", Ok("sfalseab")),
+        ("(a >= b) + log", Ok("sfalseab")),
+        ("(b > a) + log", Ok("strueba")),
+        ("(b >= a) + log", Ok("strueba")),
+        ("(a < b) + log", Ok("strueab")),
+        ("(b <= a) + log", Ok("sfalseba")),
+        ("(a > 1) + log", Ok("sfalsea")),
+        ("(2 >= b) + log", Ok("strueb")),
+        ("(a > b ? 'T' : 'F') + log", Ok("sFab")),
+        ("var x = 'F'; if (b >= a) x = 'T'; x + log", Ok("sTba")),
+        ("l > a", Err("Error:Ll")),
+        ("l >= a", Err("Error:Ll")),
+        ("a > r", Err("Error:Rar")),
+        ("a >= r", Err("Error:Rar")),
+        ("l > r", Err("Error:Ll")),
+        ("l < r", Err("Error:Ll")),
+        ("a <= r", Err("Error:Rar")),
+    ] {
+        let source = format!("{RELATIONAL_SETUP}{body}");
+        let expected = expected.map(str::to_string).map_err(str::to_string);
+        let single = run_single(&source);
+        let ast = run_ast(&source);
+        if single.as_ref() != Some(&expected) || ast != expected {
+            failures.push(format!("{body}: single {single:?}, ast {ast:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 #[track_caller]
 fn assert_bails(source: &str) {
     let mut atoms = AtomTable::new();
