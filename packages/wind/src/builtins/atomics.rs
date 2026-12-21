@@ -24,6 +24,8 @@ use crate::vm::{NativeFnPtr, Vm, get_property};
 
 /// Flag bit marking a SharedArrayBuffer, mirroring `typed_array/view.rs`.
 const AB_SHARED_FLAG: u16 = 1 << 9;
+/// Flag bit marking an immutable ArrayBuffer, mirroring `typed_array/view.rs`.
+const AB_IMMUTABLE_FLAG: u16 = 1 << 13;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const WAIT_HELPER_GLOBAL: &str = "__ks_atomics_wait_helpers";
 const WAIT_HELPER_PRELUDE: &str = r#"(function() {
@@ -81,7 +83,7 @@ fn range_error(message: &str) -> crate::error::JsError {
     err(ErrorKind::RangeError, message)
 }
 
-fn validate_target(vm: &Vm, value: Value, waitable: bool) -> R<Target> {
+fn validate_target(vm: &Vm, value: Value, waitable: bool, write: bool) -> R<Target> {
     let not_view = || type_error("Atomics requires an integer TypedArray");
     let id = value
         .as_object()
@@ -134,6 +136,9 @@ fn validate_target(vm: &Vm, value: Value, waitable: bool) -> R<Target> {
     let end = start.checked_add(span).ok_or_else(not_view)?;
     if end > data.bytes.len() {
         return Err(type_error("TypedArray view is out of bounds"));
+    }
+    if write && buffer_header.flags & AB_IMMUTABLE_FLAG != 0 {
+        return Err(type_error("immutable ArrayBuffer"));
     }
     Ok(Target {
         kind,
@@ -319,7 +324,7 @@ fn atomics_load(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = validate_target(vm, arg(args, 0), false)?;
+    let target = validate_target(vm, arg(args, 0), false, false)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let raw = read_raw(vm, &target, index)?;
     element_value(vm, target.kind, raw)
@@ -331,7 +336,7 @@ fn atomics_store(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = validate_target(vm, arg(args, 0), false)?;
+    let target = validate_target(vm, arg(args, 0), false, true)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let value = arg(args, 2);
     if target.kind.is_bigint() {
@@ -348,7 +353,7 @@ fn atomics_store(
 }
 
 fn atomic_modify(vm: &mut Vm, host: Host<'_>, args: &[Value], op: ModifyOp) -> R<Value> {
-    let target = validate_target(vm, arg(args, 0), false)?;
+    let target = validate_target(vm, arg(args, 0), false, true)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let mask = mask_for(target.kind);
     let operand = value_bits(vm, host, target.kind, arg(args, 2))?;
@@ -387,7 +392,7 @@ fn atomics_compare_exchange(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = validate_target(vm, arg(args, 0), false)?;
+    let target = validate_target(vm, arg(args, 0), false, true)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let expected = value_bits(vm, host, target.kind, arg(args, 2))?;
     let replacement = value_bits(vm, host, target.kind, arg(args, 3))?;
@@ -418,7 +423,7 @@ struct WaitParams {
 }
 
 fn prepare_wait(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<WaitParams> {
-    let target = validate_target(vm, arg(args, 0), true)?;
+    let target = validate_target(vm, arg(args, 0), true, false)?;
     require_shared(&target)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let expected = value_bits(vm, host, target.kind, arg(args, 2))?;
@@ -541,7 +546,7 @@ fn atomics_notify(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = validate_target(vm, arg(args, 0), true)?;
+    let target = validate_target(vm, arg(args, 0), true, false)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let count = notify_count(vm, host, arg(args, 2))?;
     if !target.shared {
@@ -910,5 +915,75 @@ mod tests {
             )
             .expect("timer");
         assert_eq!(engine.eval_script("timed").expect("timed"), "timed-out");
+    }
+
+    #[test]
+    fn atomics_write_methods_reject_immutable_buffers() {
+        let make = "var a=new Int32Array((new ArrayBuffer(8)).transferToImmutable());";
+        let writes = [
+            "Atomics.store(a,0,1)",
+            "Atomics.add(a,0,1)",
+            "Atomics.sub(a,0,1)",
+            "Atomics.and(a,0,1)",
+            "Atomics.or(a,0,1)",
+            "Atomics.xor(a,0,1)",
+            "Atomics.exchange(a,0,1)",
+            "Atomics.compareExchange(a,0,0,1)",
+        ];
+        let mut sources = Vec::new();
+        for call in writes {
+            sources.push(format!("{make}{call}"));
+        }
+        let coercion = [
+            "var calls=[];var a=new Int32Array((new ArrayBuffer(8)).transferToImmutable());\
+             try{Atomics.add(a,{valueOf(){calls.push('i');return 0}},\
+             {valueOf(){calls.push('v');return 1}})}catch(e){calls.push(e.constructor.name)}\
+             calls.join(',')",
+            "var calls=[];var a=new Int32Array((new ArrayBuffer(8)).transferToImmutable());\
+             try{Atomics.compareExchange(a,{valueOf(){calls.push('i');return 0}},\
+             {valueOf(){calls.push('e');return 0}},\
+             {valueOf(){calls.push('r');return 1}})}catch(e){calls.push(e.constructor.name)}\
+             calls.join(',')",
+            "var calls=[];var a=new Int32Array((new ArrayBuffer(8)).transferToImmutable());\
+             try{Atomics.store(a,{valueOf(){calls.push('i');return 0}},\
+             {valueOf(){calls.push('v');return 1}})}catch(e){calls.push(e.constructor.name)}\
+             calls.join(',')",
+            "var b=(new ArrayBuffer(8)).transferToImmutable();var a=new Int32Array(b);\
+             try{Atomics.store(a,0,1);'no'}catch(e){e.constructor.name}",
+        ];
+        for src in &coercion {
+            assert_eq!(eval(src), "TypeError", "{src}");
+        }
+        for src in &sources {
+            assert_eq!(failure(src), ErrorKind::TypeError, "{src}");
+        }
+        assert_eq!(
+            eval(
+                "var a=new Int32Array((new ArrayBuffer(8)).transferToImmutable());Atomics.load(a,0)"
+            ),
+            "0"
+        );
+        assert_eq!(
+            eval(
+                "var a=new Int32Array((new ArrayBuffer(8)).transferToImmutable());Atomics.notify(a,0)"
+            ),
+            "0"
+        );
+        assert_eq!(
+            eval(
+                "var calls=[];var a=new Int32Array((new ArrayBuffer(8)).transferToImmutable());\
+                  Atomics.notify(a,{valueOf(){calls.push('i');return 0}},\
+                  {valueOf(){calls.push('c');return 1}});calls.join(',')"
+            ),
+            "i,c"
+        );
+        assert_eq!(
+            eval("var a=new Int32Array(new ArrayBuffer(8));Atomics.store(a,0,5)"),
+            "5"
+        );
+        assert_eq!(
+            eval("var a=new Int32Array(new SharedArrayBuffer(8));Atomics.add(a,0,2)"),
+            "0"
+        );
     }
 }
