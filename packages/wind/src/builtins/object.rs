@@ -804,11 +804,18 @@ fn typed_array_integrity(vm: &Vm, id: ObjectId) -> (bool, bool) {
     let live = !vm.heap.array_buffers.get_raw(bh.payload as u32).is_some_and(|d| d.detached);
     (blocked, view.length > 0 && live)
 }
+pub(crate) fn typed_array_prevent_extensions_blocked(vm: &Vm, id: ObjectId) -> bool {
+    typed_array_integrity(vm, id).0
+}
 fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal: bool) -> R<Value> {
     let Some(id) = target.as_object() else { return Ok(target) };
     if vm.heap.header(id).kind == ObjectKind::TypedArray {
         let (blocked, indices) = typed_array_integrity(vm, id);
-        if blocked || ((freeze || seal) && indices) { return Err(err(ErrorKind::TypeError, "Cannot set integrity level on TypedArray")); }
+        if blocked { return Err(err(ErrorKind::TypeError, "Cannot set integrity level on TypedArray")); }
+        let mut h = vm.heap.header(id);
+        h.flags &= !FLAG_EXTENSIBLE;
+        vm.heap.set_header(id, &h);
+        if (freeze || seal) && indices { return Err(err(ErrorKind::TypeError, "Cannot set integrity level on TypedArray")); }
     }
     if is_proxy_header(vm.heap.header(id)) {
         if let Some(d) = vm.heap.proxies.get_raw(vm.heap.header(id).payload as u32).copied() && !d.revoked && let Some(t) = d.target.as_object() { materialize_elements(vm, t); }
@@ -984,7 +991,7 @@ pub use imp::install_object_builtins;
 pub(crate) use imp::{
     Desc, KeyKind, add_accessor, add_method, define_data, define_own, get_global,
     install_stdlib_tags, is_callable, key_kind, key_value, own_entry, own_keys, parse_index_string,
-    property_key_atom, set_function_meta, str_idx,
+    property_key_atom, set_function_meta, str_idx, typed_array_prevent_extensions_blocked,
 };
 #[cfg(test)]
 #[path = "object_tests.rs"]

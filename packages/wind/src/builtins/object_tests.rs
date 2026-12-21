@@ -600,3 +600,65 @@ ok ? "ok" : "fail";
 "#;
     assert_eq!(run(source), "ok");
 }
+
+#[test]
+fn typed_array_integrity_and_reflect_prevent_extensions() {
+    let rows = [
+        (
+            "(()=>{var ta=new Int32Array(0);Object.preventExtensions(ta);\
+             return [Object.isExtensible(ta),Object.isSealed(ta),Object.isFrozen(ta)].join(',')})()",
+            "false,true,true",
+        ),
+        (
+            "(()=>{var ta=new Int32Array(1);Object.preventExtensions(ta);\
+             return [Object.isExtensible(ta),Object.isSealed(ta),Object.isFrozen(ta)].join(',')})()",
+            "false,false,false",
+        ),
+        (
+            "(()=>{var ta=new Int32Array(2);var err;try{Object.seal(ta)}catch(e){err=e.constructor.name}\
+             return [err,Object.isExtensible(ta),Object.isSealed(ta)].join(',')})()",
+            "TypeError,false,false",
+        ),
+        (
+            "(()=>{var ta=new Int32Array(2);try{Object.seal(ta)}catch(e){};var err;\
+             try{(function(){'use strict';ta.c=15})()}catch(e){err=e.constructor.name}\
+             return [err,ta.c].join(',')})()",
+            "TypeError,",
+        ),
+        (
+            "(()=>{var rab=new ArrayBuffer(16,{maxByteLength:32});\
+             return [Reflect.preventExtensions(new Int32Array(rab,0,4)),\
+             Reflect.preventExtensions(new Int32Array(rab)),\
+             Reflect.preventExtensions(new Int32Array(rab,4,2))].join(',')})()",
+            "false,false,false",
+        ),
+        (
+            "(()=>{var g=new SharedArrayBuffer(16,{maxByteLength:32});\
+             return [Reflect.preventExtensions(new Int32Array(g,0,4)),\
+             Reflect.preventExtensions(new Int32Array(g))].join(',')})()",
+            "true,false",
+        ),
+        (
+            "(()=>{var rab=new ArrayBuffer(16,{maxByteLength:32});\
+             try{Object.preventExtensions(new Int32Array(rab,0,4));return 'no'}\
+             catch(e){return e.constructor.name}})()",
+            "TypeError",
+        ),
+        (
+            "(()=>{var ta=new Int32Array(0);Object.seal(ta);\
+             return [Object.isExtensible(ta),Object.isSealed(ta),Object.isFrozen(ta)].join(',')})()",
+            "false,true,true",
+        ),
+        (
+            "(()=>{var b=new ArrayBuffer(4);var ta=new Int32Array(b);b.transfer();Object.freeze(ta);\
+             return [Object.isExtensible(ta),Object.isSealed(ta),Object.isFrozen(ta)].join(',')})()",
+            "false,true,true",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(run(source), expected, "{source}");
+    }
+    let error = crate::eval_fresh("(()=>{var ta=new Int32Array(2);Object.seal(ta);return 'no'})()")
+        .expect_err("expected error");
+    assert_eq!(error.kind, crate::error::ErrorKind::TypeError);
+}

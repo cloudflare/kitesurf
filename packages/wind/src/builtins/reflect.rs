@@ -736,6 +736,11 @@ pub(crate) fn object_prevent_extensions(
     if is_proxy(vm, id) {
         return proxy::proxy_prevent_extensions(vm, host, id);
     }
+    if vm.heap.header(id).kind == ObjectKind::TypedArray
+        && super::object::typed_array_prevent_extensions_blocked(vm, id)
+    {
+        return Ok(false);
+    }
     let mut header = vm.heap.header(id);
     header.flags &= !FLAG_EXTENSIBLE;
     vm.heap.set_header(id, &header);
