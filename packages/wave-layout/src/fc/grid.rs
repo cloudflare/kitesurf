@@ -846,6 +846,12 @@ fn contribution(
     let mi = m.inline_start.unwrap_or(0.0) + m.inline_end.unwrap_or(0.0);
     let mb = m.block_start.unwrap_or(0.0) + m.block_end.unwrap_or(0.0);
     let intrinsic = ctx.measure_intrinsic(id, space);
+    let orthogonal = s.writing_mode.is_vertical() != mode.is_vertical();
+    let (intrinsic_i_min, intrinsic_i_max, intrinsic_b_min, intrinsic_b_max) = if orthogonal {
+        (0.0, 0.0, intrinsic.min_content, intrinsic.max_content)
+    } else {
+        (intrinsic.min_content, intrinsic.max_content, 0.0, 0.0)
+    };
     let ib = space.pct_inline.or(Some(space.available.inline));
     let inset_i = pb.inline_start + pb.inline_end;
     let preferred_i = axis_value(s, mode, Axis::Columns)
@@ -862,12 +868,8 @@ fn contribution(
         .map(|v| content_size(s, v.max(0.0), inset_i))
         .unwrap_or(f32::INFINITY)
         .max(min_i);
-    let minc = clamp(intrinsic.min_content.max(preferred_i), min_i, max_i);
-    let maxc = clamp(
-        intrinsic.max_content.max(preferred_i).max(minc),
-        min_i,
-        max_i,
-    );
+    let minc = clamp(intrinsic_i_min.max(preferred_i), min_i, max_i);
+    let maxc = clamp(intrinsic_i_max.max(preferred_i).max(minc), min_i, max_i);
     let ratio = ctx
         .boxes
         .meta(id)
@@ -880,6 +882,10 @@ fn contribution(
         .map(|v| content_size(s, v.max(0.0), inset_b));
     let (mut minb, mut maxb) = match preferred_b {
         Some(v) => (v, v),
+        None if orthogonal => (
+            intrinsic_b_min.max(0.0),
+            intrinsic_b_max.max(intrinsic_b_min).max(0.0),
+        ),
         None => ratio.map_or((0.0, 0.0), |r| {
             (
                 block_from_inline(minc, r, mode),
@@ -1884,6 +1890,9 @@ fn measure_auto_row_heights(
             continue;
         }
         let s = boxes.style_by_id(node.style_id);
+        if s.writing_mode.is_vertical() != mode.is_vertical() {
+            continue;
+        }
         if resolve_non_pct(axis_value(s, mode, Axis::Rows))
             .filter(|v| v.is_finite())
             .is_some()
@@ -1986,17 +1995,19 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         .boxes
         .get(i.id)
         .is_some_and(|n| n.kind == BoxKind::Replaced);
-    let ratio = ctx
-        .boxes
-        .meta(i.id)
+    let meta = ctx.boxes.meta(i.id);
+    let ratio = meta
         .aspect_ratio
         .or(s.aspect_ratio)
         .filter(|v| v.is_finite() && *v > 0.0);
+    let has_natural = meta.natural_width.is_some() || meta.natural_height.is_some();
     let ja = match s.justify_self {
-        AlignValue::Auto | AlignValue::Normal if replaced && ratio.is_some() => match ji {
-            AlignValue::Auto | AlignValue::Normal => AlignValue::Stretch,
-            value => value,
-        },
+        AlignValue::Auto | AlignValue::Normal if replaced && ratio.is_some() && !has_natural => {
+            match ji {
+                AlignValue::Auto | AlignValue::Normal => AlignValue::Stretch,
+                value => value,
+            }
+        }
         _ => effective(s.justify_self, ji, replaced),
     };
     let aa = effective(s.align_self, al, replaced);
@@ -2085,27 +2096,42 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         } else {
             align_offset(aa, fb)
         };
+    let orthogonal = s.writing_mode.is_vertical() != mode.is_vertical();
+    let width_definite = iw.is_some() || (ja == AlignValue::Stretch && ic == 0);
+    let stretched_block = bh.is_none() && aa == AlignValue::Stretch && bc == 0;
     let mut cs = parent.clone();
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
-    cs.available = LogicalSize {
-        inline: wi,
-        block: hb,
-    };
-    let stretched_block = bh.is_none() && aa == AlignValue::Stretch && bc == 0;
-    cs.pct_inline = Some(ai);
-    cs.pct_block = Some(if stretched_block { hb } else { ab });
-    cs.fixed_inline = Some(wi);
-    cs.fixed_block = Some(hb);
-    cs.used_inline = Some(wi);
-    cs.used_block = bh.map(|_| hb);
-    cs.definite_block = stretched_block;
+    if orthogonal {
+        cs.available = LogicalSize {
+            inline: hb,
+            block: wi,
+        };
+        cs.pct_inline = Some(if stretched_block { hb } else { ab });
+        cs.pct_block = Some(ai);
+        cs.fixed_inline = Some(hb);
+        cs.fixed_block = Some(wi);
+        cs.used_inline = Some(hb);
+        cs.used_block = width_definite.then_some(wi);
+        cs.definite_block = width_definite;
+    } else {
+        cs.available = LogicalSize {
+            inline: wi,
+            block: hb,
+        };
+        cs.pct_inline = Some(ai);
+        cs.pct_block = Some(if stretched_block { hb } else { ab });
+        cs.fixed_inline = Some(wi);
+        cs.fixed_block = Some(hb);
+        cs.used_inline = Some(wi);
+        cs.used_block = bh.map(|_| hb);
+        cs.definite_block = stretched_block;
+    }
     cs.is_new_bfc = true;
     cs.subgrid_cols = sub_c;
     cs.subgrid_rows = sub_r;
     cs.abs_block_y = parent.abs_block_y + y;
     let frag = ctx.layout_child(i.id, &cs, &mut ExclusionSpace::new());
-    let orthogonal = s.writing_mode.is_vertical() != mode.is_vertical();
     let baseline = if orthogonal {
         hb + ib
     } else {

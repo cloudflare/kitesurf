@@ -796,9 +796,8 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let mut run = Run { ctx, boxes, space, table_mode, table_dir, exclusions: ExclusionSpace::new() };
     let basis = run.basis();
     let (border, padding, sx, sy) = table_edges(style, collapsed.as_ref(), basis);
-    let layout_border = if collapse { [0.0; 4] } else { border };
-    let bp = layout_border[1] + layout_border[3] + padding[1] + padding[3];
-    let pb_block = layout_border[0] + layout_border[2] + padding[0] + padding[2];
+    let bp = border[1] + border[3] + padding[1] + padding[3];
+    let pb_block = border[0] + border[2] + padding[0] + padding[2];
     let min_h = style.min_height.resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(pb_block).max(pb_block);
     let max_h = style.max_height.resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(f32::INFINITY).max(min_h);
     let block_basis = style.height.resolve(space.pct_block).filter(|v| v.is_finite());
@@ -868,7 +867,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let table_frag = run.ctx.fragments.alloc_fragment(table_init);
     run.ctx.fragments.set_visibility_hidden(table_frag, style.visibility_hidden);
     run.ctx.fragments.set_pointer_events_none(table_frag, style.pointer_events_none);
-    let (left, top_inset) = (layout_border[3] + padding[3], layout_border[0] + padding[0]);
+    let (left, top_inset) = (border[3] + padding[3], border[0] + padding[0]);
     let total = |caps: &[CapPlan]| caps.iter().map(|c| c.margin[0] + c.height + c.margin[2]).sum::<f32>();
     let mut top_caps = run.plan_captions(&st.top_caps, border_box_width);
     run.layout_captions(&mut top_caps, 0.0);

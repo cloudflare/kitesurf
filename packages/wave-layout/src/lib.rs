@@ -15,6 +15,7 @@ pub mod fragment;
 pub mod geometry;
 pub mod query;
 mod query_ext;
+pub mod round_grid;
 pub mod style_extract;
 
 use std::collections::HashMap;
@@ -114,6 +115,8 @@ pub struct LayoutEngine {
     cache_misses: u32,
     inline_keep_extent: Option<(f32, f32)>,
     inline_eviction_disabled: bool,
+    round_grid: Option<(f32, f32)>,
+    round_backup: round_grid::RoundBackup,
     scroll_by_node: HashMap<NodeId, (BoxId, PhysicalPoint)>,
 }
 
@@ -193,6 +196,7 @@ impl LayoutEngine {
         let style_epoch_changed = self.has_laid_out && style_epoch != self.last_style_epoch;
         self.capture_scroll_offsets();
         std::mem::swap(&mut self.fragments, &mut self.prev_fragments);
+        self.round_backup.restore(&mut self.prev_fragments);
         self.fragments.clear();
         let mut reuse_allowed = self.has_laid_out && !viewport_changed && !style_epoch_changed;
         if style_epoch_changed {
@@ -248,6 +252,13 @@ impl LayoutEngine {
             (frag, ctx.cache_hits, ctx.cache_misses)
         };
         self.fragments.set_root(root_frag);
+        let grid = self.round_grid.unwrap_or((1.0, 1.0));
+        round_grid::round_tree(
+            &mut self.fragments,
+            &self.boxes,
+            grid,
+            &mut self.round_backup,
+        );
         self.restore_scroll_offsets();
         self.cache_hits = hits;
         self.cache_misses = misses;
@@ -310,6 +321,12 @@ impl LayoutEngine {
         }
         let vh = viewport_height.max(1.0);
         (-2.0 * vh, 3.0 * vh)
+    }
+
+    /// Set the fragment rounding grid, or `None` for whole-pixel rounding.
+    pub fn set_round_grid(&mut self, grid: Option<(f32, f32)>) {
+        let ok = |v: f32| v.is_finite() && v >= 1.0;
+        self.round_grid = grid.filter(|&(w, h)| ok(w) && ok(h));
     }
 
     /// Keep inline roots overlapping the document rows `top..bottom` shaped.
@@ -627,6 +644,7 @@ impl LayoutEngine {
     pub fn release_scratch(&mut self) {
         self.cache.clear();
         self.prev_fragments.clear();
+        self.round_backup.clear();
     }
 }
 

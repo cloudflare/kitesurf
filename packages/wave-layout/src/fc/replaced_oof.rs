@@ -544,7 +544,12 @@ fn effective_ratio(style: &BoxStyle, meta: &BoxMetadata) -> Option<f32> {
     let natural = meta.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
     let specified = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
     if style.aspect_ratio_auto() {
-        if meta.has_natural_size {
+        let zero_axis = meta.natural_width.is_some_and(|v| v <= 0.0)
+            || meta.natural_height.is_some_and(|v| v <= 0.0);
+        let ratio_only = meta.natural_width.is_none()
+            && meta.natural_height.is_none()
+            && meta.aspect_ratio.is_some();
+        if meta.has_natural_size || zero_axis || ratio_only {
             natural.or(specified)
         } else {
             specified
@@ -590,6 +595,10 @@ fn natural_replaced_size(
     let w = width.filter(|v| v.is_finite() && *v >= 0.0);
     let h = height.filter(|v| v.is_finite() && *v >= 0.0);
     let (w, h) = match (w, h) {
+        (Some(w), Some(h)) if h == 0.0 && w > 0.0 => match ratio {
+            Some(r) => (w, w / r),
+            None => (w, h),
+        },
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) => (w, ratio.map_or(DEFAULT_REPLACED_HEIGHT, |r| w / r)),
         (None, Some(h)) => (ratio.map_or(DEFAULT_REPLACED_WIDTH, |r| h * r), h),

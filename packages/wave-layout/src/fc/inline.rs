@@ -17,7 +17,7 @@ use wave_text::fonts::{FontFamilyRef, FontId};
 use wave_text::shape::{ShapedBuffer, ShapedGlyph, ShapedRun, ShapeRunOptions, ShapeRunParams};
 use crate::box_tree::{is_inline_level_box, BoxKind, BoxTree, StyleId};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
-use crate::fc::block::{ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, solve_auto_margins};
+use crate::fc::block::{logical_place, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, reproject_space, root_effective_mode_dir, solve_auto_margins};
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, LineBox, LineItem};
 use crate::geometry::{Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
@@ -411,9 +411,27 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
 pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> FragmentId {
     let boxes = ctx.boxes;
     let Some(root) = boxes.get(box_id) else { return ctx.layout_child(box_id, space, exclusions) };
-    let (style, node_id) = (boxes.style_by_id(root.style_id), root.node_id);
-    let mode = style.writing_mode;
-    let direction = style.direction;
+    let node_id = root.node_id;
+    let base_style = boxes.style_by_id(root.style_id);
+    let (mode, direction) = root_effective_mode_dir(ctx, box_id, base_style);
+    let effective_style;
+    let style = if mode != base_style.writing_mode || direction != base_style.direction {
+        effective_style = { let mut s = base_style.clone(); s.writing_mode = mode; s.direction = direction; s };
+        &effective_style
+    } else {
+        base_style
+    };
+    let is_root_box = ctx.boxes.root() == Some(box_id) || root.parent.is_none() || node_id
+        .and_then(|id| ctx.doc.and_then(|d| d.element(id)))
+        .is_some_and(|el| &*el.local_name == "html");
+    let cb_direction = if is_root_box { direction } else { space.direction };
+    let local_space;
+    let space = if space.writing_mode != mode || space.direction != direction {
+        local_space = reproject_space(space, mode, direction);
+        &local_space
+    } else {
+        space
+    };
     let vertical = mode.is_vertical();
     let establishes_bfc = establishes_inline_bfc(style);
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
@@ -427,7 +445,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         let m = style.margin.map(|v| v.resolve(Some(basis)));
         if vertical { (used.max(0.0), m[0].unwrap_or(0.0), m[2].unwrap_or(0.0)) } else { (used.max(0.0), m[3].unwrap_or(0.0), m[1].unwrap_or(0.0)) }
     } else {
-        root_inline_plan(style, available, basis, pb_inline, space.direction, measured_inline)
+        root_inline_plan(style, available, basis, pb_inline, cb_direction, measured_inline)
     };
     let block_basis = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block };
     let min_h = bound_inline_height(style.min_height, block_basis, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
@@ -448,7 +466,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 derived = derived.max(ctx.measure_intrinsic(box_id, space).min_content);
             }
             inline = derived.max(inline_min).min(inline_max).max(0.0);
-            let (first, second) = root_margins(style, available, basis, inline, pb_inline, space.direction);
+            let (first, second) = root_margins(style, available, basis, inline, pb_inline, cb_direction);
             margin_a = first;
             margin_b = second;
         } else if definite_block.is_none() && (inline_definite || !matches!(style.display, DisplayMode::InlineBlock | DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable)) {
@@ -458,7 +476,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 let clamped = inline.min(max_inline).max(min_inline).max(inline_min).min(inline_max).max(0.0);
                 if clamped != inline {
                     inline = clamped;
-                    let (first, second) = root_margins(style, available, basis, inline, pb_inline, space.direction);
+                    let (first, second) = root_margins(style, available, basis, inline, pb_inline, cb_direction);
                     margin_a = first;
                     margin_b = second;
                 }
@@ -479,6 +497,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     recompute_logical(&mut edges, mode, direction);
     let border_inline = inline + pb_inline;
     let mut child_space = space.clone();
+    child_space.writing_mode = mode;
+    child_space.direction = direction;
     child_space.available = LogicalSize { inline, block: definite_block.unwrap_or(space.available.block) };
     child_space.pct_inline = Some(inline);
     child_space.fixed_inline = Some(inline);
@@ -719,7 +739,19 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     } else {
         FragmentPayload::EvictedInline { line_count: visible_line_count }
     };
-    let rect = PhysicalRect { x: 0.0, y: 0.0, width: size.width, height: size.height };
+    let mut rect = PhysicalRect { x: 0.0, y: 0.0, width: size.width, height: size.height };
+    if is_root_box {
+        let containing = if space.writing_mode.is_vertical() {
+            PhysicalSize { width: space.available.block, height: space.available.inline }
+        } else {
+            PhysicalSize { width: space.available.inline, height: space.available.block }
+        };
+        let margins = edges.margin_logical;
+        let placed = logical_place(containing, (0.0, 0.0), mode, direction,
+            margins.inline_start, margins.block_start, border_inline, border_block);
+        rect.x = placed.x;
+        rect.y = placed.y;
+    }
     let stacking = ctx.creates_stacking_context(box_id);
     let fragment = ctx.fragments.alloc_fragment(
         FragmentInit::new(box_id, node_id, rect)
@@ -1169,7 +1201,7 @@ fn shape_text(
         if soft_hyphen {
             visible_end -= 2;
         }
-        let trim = if style.white_space.collapses_spaces() || (!br.mandatory && !is_sentinel) {
+        let trim = if style.white_space.collapses_spaces() {
             trim_end_ws_len(&source[..visible_end])
         } else {
             visible_end
@@ -2078,7 +2110,7 @@ fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, co
     }
     for index in 0..s.active_spans.len() {
         let span = s.active_spans[index];
-        if span.min_x <= span.max_x {
+        if span.max_x > span.min_x {
             emit_span_decoration(s, span, block, container, style, line_height);
         }
     }

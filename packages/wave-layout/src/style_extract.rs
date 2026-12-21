@@ -127,6 +127,8 @@ pub enum LengthPct {
     Px(f32),
     Percent(f32),
     Calc { px: f32, pct: f32 },
+    MinConstPct { px: f32, pct: f32 },
+    MaxConstPct { px: f32, pct: f32 },
 }
 
 impl Default for LengthPct {
@@ -142,6 +144,8 @@ impl LengthPct {
             Self::Px(px) => px,
             Self::Percent(pct) => basis * pct,
             Self::Calc { px, pct } => px + basis * pct,
+            Self::MinConstPct { px, pct } => px.min(basis * pct),
+            Self::MaxConstPct { px, pct } => px.max(basis * pct),
         }
     }
 
@@ -151,6 +155,9 @@ impl LengthPct {
             Self::Px(px) => px,
             Self::Percent(pct) => basis.map_or(0.0, |value| value * pct),
             Self::Calc { px, pct } => basis.map_or(0.0, |value| px + value * pct),
+            Self::MinConstPct { .. } | Self::MaxConstPct { .. } => {
+                basis.map_or(0.0, |value| self.resolve(value))
+            }
         }
     }
 }
@@ -163,6 +170,14 @@ pub enum LengthPctAuto {
     Px(f32),
     Percent(f32),
     Calc {
+        px: f32,
+        pct: f32,
+    },
+    MinConstPct {
+        px: f32,
+        pct: f32,
+    },
+    MaxConstPct {
         px: f32,
         pct: f32,
     },
@@ -179,6 +194,8 @@ impl LengthPctAuto {
             Self::Px(px) => Some(px),
             Self::Percent(pct) => basis.map(|value| value * pct),
             Self::Calc { px, pct } => basis.map(|value| value * pct + px),
+            Self::MinConstPct { px, pct } => basis.map(|value| px.min(value * pct)),
+            Self::MaxConstPct { px, pct } => basis.map(|value| px.max(value * pct)),
         }
     }
 
@@ -192,6 +209,8 @@ impl LengthPctAuto {
             LengthPct::Px(px) => Self::Px(px),
             LengthPct::Percent(pct) => Self::Percent(pct),
             LengthPct::Calc { px, pct } => Self::Calc { px, pct },
+            LengthPct::MinConstPct { px, pct } => Self::MinConstPct { px, pct },
+            LengthPct::MaxConstPct { px, pct } => Self::MaxConstPct { px, pct },
         }
     }
 }
@@ -982,6 +1001,16 @@ impl StyleHasher {
                 self.f32(px);
                 self.f32(pct);
             }
+            LengthPct::MinConstPct { px, pct } => {
+                self.u8(3);
+                self.f32(px);
+                self.f32(pct);
+            }
+            LengthPct::MaxConstPct { px, pct } => {
+                self.u8(4);
+                self.f32(px);
+                self.f32(pct);
+            }
         }
     }
 
@@ -998,6 +1027,16 @@ impl StyleHasher {
             }
             LengthPctAuto::Calc { px, pct } => {
                 self.u8(3);
+                self.f32(px);
+                self.f32(pct);
+            }
+            LengthPctAuto::MinConstPct { px, pct } => {
+                self.u8(7);
+                self.f32(px);
+                self.f32(pct);
+            }
+            LengthPctAuto::MaxConstPct { px, pct } => {
+                self.u8(8);
                 self.f32(px);
                 self.f32(pct);
             }
@@ -1640,6 +1679,9 @@ fn vertical_align(baseline: AlignmentBaseline, shift: &BaselineShift) -> Vertica
             LengthPct::Percent(pct) => VerticalAlign::Percent(pct),
             LengthPct::Calc { px: 0.0, pct } => VerticalAlign::Percent(pct),
             LengthPct::Calc { px, .. } => VerticalAlign::Length(px),
+            LengthPct::MinConstPct { .. } | LengthPct::MaxConstPct { .. } => {
+                VerticalAlign::Length(0.0)
+            }
         },
     }
 }
@@ -1897,14 +1939,14 @@ fn resolve_lp(lp: &LengthPercentage, basis: Option<f32>) -> Option<f32> {
     match lp.unpack() {
         Unpacked::Length(length) => Some(length.px()),
         Unpacked::Percentage(percentage) => basis.map(|basis| percentage.0 * basis),
-        Unpacked::Calc(calc) => {
-            let (px, pct) = calc_parts(calc);
-            if pct == 0.0 {
-                Some(px)
-            } else {
-                basis.map(|basis| px + pct * basis)
-            }
-        }
+        Unpacked::Calc(calc) => match calc_length_pct(calc) {
+            LengthPct::Px(px) => Some(px),
+            LengthPct::Percent(pct) => basis.map(|basis| pct * basis),
+            LengthPct::Calc { px, pct } if pct == 0.0 => Some(px),
+            LengthPct::Calc { px, pct } => basis.map(|basis| px + pct * basis),
+            LengthPct::MinConstPct { px, pct } => basis.map(|basis| px.min(pct * basis)),
+            LengthPct::MaxConstPct { px, pct } => basis.map(|basis| px.max(pct * basis)),
+        },
     }
 }
 
@@ -2079,6 +2121,9 @@ fn length_pct_nonzero(value: LengthPct) -> bool {
         LengthPct::Px(px) => px != 0.0,
         LengthPct::Percent(pct) => pct != 0.0,
         LengthPct::Calc { px, pct } => px != 0.0 || pct != 0.0,
+        LengthPct::MinConstPct { px, pct } | LengthPct::MaxConstPct { px, pct } => {
+            px != 0.0 || pct != 0.0
+        }
     }
 }
 
@@ -2095,10 +2140,50 @@ fn length_pct(lp: &LengthPercentage) -> LengthPct {
     match lp.unpack() {
         Unpacked::Length(length) => LengthPct::Px(length.px()),
         Unpacked::Percentage(percentage) => LengthPct::Percent(percentage.0),
-        Unpacked::Calc(calc) => {
-            let (px, pct) = calc_parts(calc);
-            LengthPct::Calc { px, pct }
-        }
+        Unpacked::Calc(calc) => calc_length_pct(calc),
+    }
+}
+
+#[cold]
+fn calc_length_pct(
+    calc: &style::values::computed::length_percentage::CalcLengthPercentage,
+) -> LengthPct {
+    let sample = |basis: f32| calc.resolve(Length::new(basis)).px();
+    let (px, pct) = calc_parts(calc);
+    let linear = |basis: f32| px + pct * basis;
+    let matches = |basis: f32| {
+        let actual = sample(basis);
+        let predicted = linear(basis);
+        let tolerance = 1.0e-3 * actual.abs().max(predicted.abs()).max(1.0);
+        (actual - predicted).abs() <= tolerance || (actual - predicted.max(0.0)).abs() <= tolerance
+    };
+    if [0.0, 1.0, 100.0, 1000.0, 1.0e6].into_iter().all(matches) {
+        return LengthPct::Calc { px, pct };
+    }
+    let eps = 1.0e-3;
+    let start = sample(0.0);
+    let near = sample(eps);
+    let (a_px, a_pct) = (start, (near - start) / eps);
+    let large = 1.0e6;
+    let far = sample(large);
+    let beyond = sample(large * 2.0);
+    let b_pct = (beyond - far) / large;
+    let b_px = far - b_pct * large;
+    let min = a_pct > b_pct;
+    let (const_px, pct_px, pct) = if a_pct.abs() <= 1.0e-6 {
+        (a_px, b_px, b_pct)
+    } else if b_pct.abs() <= 1.0e-6 {
+        (b_px, a_px, a_pct)
+    } else {
+        return LengthPct::Calc { px, pct };
+    };
+    if pct_px.abs() > 1.0e-3 {
+        return LengthPct::Calc { px, pct };
+    }
+    if min {
+        LengthPct::MinConstPct { px: const_px, pct }
+    } else {
+        LengthPct::MaxConstPct { px: const_px, pct }
     }
 }
 
@@ -2317,6 +2402,9 @@ fn track_breadth(value: &TrackBreadth<LengthPercentage>) -> TrackSize {
             LengthPct::Px(px) => TrackSize::Px(px),
             LengthPct::Percent(pct) => TrackSize::Percent(pct),
             LengthPct::Calc { px, pct } => TrackSize::Calc { px, pct },
+            LengthPct::MinConstPct { px, .. } | LengthPct::MaxConstPct { px, .. } => {
+                TrackSize::Px(px)
+            }
         },
         TrackBreadth::Flex(flex) => TrackSize::Fr(flex.0),
         TrackBreadth::Auto => TrackSize::Auto,

@@ -161,7 +161,10 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse),
         matches!(style.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse),
     );
-    let (cross_reverse, (mode, dir)) = (style.flex_wrap == FlexWrap::WrapReverse, (style.writing_mode, style.direction));
+    let (cross_reverse, (mode, dir)) = (
+        style.flex_wrap == FlexWrap::WrapReverse,
+        super::block::root_effective_mode_dir(ctx, box_id, style),
+    );
     let inline_basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
     let (padding, border) = (style.padding.map(|v| v.resolve(inline_basis).max(0.0)), style.border.map(|v| v.max(0.0)));
     let margin_raw = style.margin.map(|v| resolve_len(v, Some(inline_basis)));

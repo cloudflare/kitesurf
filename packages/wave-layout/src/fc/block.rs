@@ -549,6 +549,30 @@ mod inner {
             }
         }
 
+        fn local_float_band(&self, start_block: f32, outer_inline: f32, outer_block: f32) -> (f32, f32, f32) {
+            let container = (self.bfc_inline_offset + self.content_inline).max(0.0);
+            let max_end = self.exclusions.max_float_block_end();
+            let mut at = self.bfc_block_offset + start_block;
+            loop {
+                let (y, gs, ge) = self.exclusions.find_band_for_box(at, outer_inline, outer_block, container);
+                let local_start = (gs - self.bfc_inline_offset).clamp(0.0, self.content_inline);
+                let local_end = (ge - self.bfc_inline_offset).clamp(local_start, self.content_inline);
+                if local_end - local_start >= outer_inline - FIT_SLACK || outer_inline > self.content_inline || y >= max_end {
+                    return (y, local_start, local_end);
+                }
+                let width = (ge - gs).max(0.0);
+                let (next_y, _, _) = self.exclusions.find_band_for_box(y + FIT_SLACK, width + FIT_SLACK, outer_block, container);
+                if next_y <= y + FIT_SLACK {
+                    let (fallback, _, _) = self.exclusions.find_band_for_box(max_end, outer_inline, outer_block, container);
+                    let (fg_s, fg_e) = self.exclusions.available_band(fallback, outer_block, container);
+                    let fs = (fg_s - self.bfc_inline_offset).clamp(0.0, self.content_inline);
+                    let fe = (fg_e - self.bfc_inline_offset).clamp(fs, self.content_inline);
+                    return (fallback, fs, fe);
+                }
+                at = next_y;
+            }
+        }
+
         fn layout_float(&mut self, child: BoxId, style: &BoxStyle) {
             let boxes = self.ctx.boxes;
             let Some(node) = boxes.get(child) else { return };
@@ -591,10 +615,8 @@ mod inner {
             if clear_left || clear_right {
                 start_block = self.exclusions.clearance_offset(clear_left, clear_right, self.bfc_block_offset + start_block) - self.bfc_block_offset;
             }
-            let (band_y_bfc, band_start_bfc, band_end_bfc) = self.exclusions.find_band_for_box(self.bfc_block_offset + start_block, outer_inline, outer_block, self.bfc_container_inline);
+            let (band_y_bfc, local_start, local_end) = self.local_float_band(start_block, outer_inline, outer_block);
             let band_y = (band_y_bfc - self.bfc_block_offset).max(0.0);
-            let local_start = (band_start_bfc - self.bfc_inline_offset).clamp(0.0, self.content_inline);
-            let local_end = (band_end_bfc - self.bfc_inline_offset).clamp(local_start, self.content_inline);
             let side = if style.float == FloatSide::Right { FloatBandSide::Right } else { FloatBandSide::Left };
             let line_offset = if place_on_line { inline_line.map_or(0.0, |(_, used)| used) } else { 0.0 };
             let inline_pos = match side { FloatBandSide::Left => local_start.max(line_offset), FloatBandSide::Right => (local_end - outer_inline).max(local_start) };
@@ -706,9 +728,9 @@ mod inner {
             let mut inline_shift = 0.0;
             if avoid_floats {
                 let mb_top = border_top - margin_logical.block_start.unwrap_or(0.0);
-                let (band_y_bfc, band_start_bfc, _) = self.exclusions.find_band_for_box(self.bfc_block_offset + mb_top, outer_inline, outer_block, self.bfc_container_inline);
+                let (band_y_bfc, local_start, _) = self.local_float_band(mb_top, outer_inline, outer_block);
                 placed_border_top = (band_y_bfc - self.bfc_block_offset) + margin_logical.block_start.unwrap_or(0.0);
-                inline_shift = (band_start_bfc - self.bfc_inline_offset).max(0.0);
+                inline_shift = local_start;
             }
             let mut advance_cursor = true;
             if has_clearance {
