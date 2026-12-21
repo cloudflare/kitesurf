@@ -3,8 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Inline formatting, intrinsic sizing, line breaking, and glyph placement.
+mod baseline;
+
 #[rustfmt::skip]
 mod inner {
+use super::baseline::{BaselineShift, BoxExtents, LineExtents, ParentMetrics};
 use smallvec::SmallVec;
 use style::values::computed::UnicodeBidi;
 use wave_dom::flat_tree::{flat_parent, for_each_flat_child};
@@ -114,7 +117,10 @@ fn new_inline_scratch() -> Box<InlineScratch> {
 }
 
 #[derive(Clone, Copy)]
-struct ActiveSpan { node: Option<NodeId>, min_x: f32, max_x: f32, opacity: f32, offset_y: f32, ascent: f32, descent: f32, has_atomic: bool }
+struct ActiveSpan { node: Option<NodeId>, min_x: f32, max_x: f32, opacity: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift }
+/// A relative or filtered inline that contains positioned descendants.
+#[derive(Clone, Copy)]
+struct RelativeOwner { node: NodeId, style: StyleId, offset_y: f32, base: BaselineShift }
 
 /// Reusable scratch buffers shared across inline formatting contexts in one layout pass.
 #[derive(Default)]
@@ -149,7 +155,7 @@ pub struct InlineScratch {
     item_extents: Vec<(f32, f32)>,
     seen_nodes: Vec<NodeId>,
     active_spans: Vec<ActiveSpan>,
-    relative_owners: Vec<(NodeId, StyleId)>,
+    relative_owners: Vec<RelativeOwner>,
     relative_line_extents: Vec<(NodeId, f32, f32)>,
     relative_fragments: Vec<(NodeId, PhysicalRect)>,
     dom_styles: Vec<BoxStyle>,
@@ -223,21 +229,26 @@ struct Edge {
     rtl: bool,
     offset_x: f32,
     offset_y: f32,
+    /// Inline border on this side, between the border box and the padding box.
+    border: f32,
+    /// Border-box extents around the baseline.
     ascent: f32,
     descent: f32,
+    extents: BoxExtents,
+    base: BaselineShift,
 }
 impl Edge {
     #[inline]
     fn is_line_left(self) -> bool { self.start != self.rtl }
 }
 #[derive(Clone, Copy)]
-struct RawText { node_id: Option<NodeId>, start: u32, len: u32, style_id: StyleId, is_ascii: bool, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, parent: ParentMetrics }
+struct RawText { node_id: Option<NodeId>, start: u32, len: u32, style_id: StyleId, is_ascii: bool, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, base: BaselineShift }
 #[derive(Clone, Copy)]
-enum Raw { Text(RawText), Bidi { start: u32, len: u32, style_id: StyleId }, Edge(Edge, bool), Atomic(BoxId, Option<NodeId>), Oof(BoxId, bool, Option<NodeId>), OofBlock(BoxId, bool, Option<NodeId>), Break(StyleId) }
+enum Raw { Text(RawText), Bidi { start: u32, len: u32, style_id: StyleId }, Edge(Edge, bool), Atomic(BoxId, Option<NodeId>, BaselineShift), Oof(BoxId, bool, Option<NodeId>), OofBlock(BoxId, bool, Option<NodeId>), Break(StyleId) }
 #[derive(Clone, Copy)]
-enum Visit { Enter(BoxId, f32, f32), Exit(Edge, &'static str, StyleId) }
+enum Visit { Enter(BoxId, f32, f32, BaselineShift), Exit(Edge, &'static str, StyleId) }
 #[derive(Clone, Copy)]
-enum DomVisit { Enter(NodeId, StyleId, StyleId, f32, f32), Exit(Edge, &'static str, StyleId) }
+enum DomVisit { Enter(NodeId, StyleId, f32, f32, BaselineShift), Exit(Edge, &'static str, StyleId) }
 #[derive(Clone, Copy)]
 struct Tab { space: f32, size: f32, length: bool }
 #[derive(Clone, Copy)]
@@ -252,7 +263,7 @@ struct Part {
     line_height: f32,
     ascent: f32,
     descent: f32,
-    valign: VerticalAlign,
+    base: BaselineShift,
     offset_x: f32,
     offset_y: f32,
     soft_hyphen: bool,
@@ -260,14 +271,13 @@ struct Part {
     span_owner: Option<NodeId>,
     bidi_only: bool,
     hidden: bool,
-    parent: ParentMetrics,
 }
 #[derive(Clone, Copy)]
 struct TextAtom { part_start: u32, part_len: u16, trailing_width: f32, visible: bool, break_after: bool, mandatory: bool, conditional_hyphen: bool, break_metrics: (f32, f32) }
 #[derive(Clone, Copy)]
-struct Atomic { fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, break_after: bool, valign: VerticalAlign, font_size: f32, line_height: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, oof_start: u32, oof_end: u32, parent: ParentMetrics }
+struct Atomic { fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, break_after: bool, valign: VerticalAlign, line_height: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, oof_start: u32, oof_end: u32, parent: ParentMetrics, base: BaselineShift }
 #[derive(Clone, Copy)]
-enum Item { Text(TextAtom), Edge(Edge), Pending(BoxId, Option<NodeId>), Atomic(Atomic), Oof(BoxId, bool, Option<NodeId>), OofBlock(BoxId, bool, Option<NodeId>) }
+enum Item { Text(TextAtom), Edge(Edge), Pending(BoxId, Option<NodeId>, BaselineShift), Atomic(Atomic), Oof(BoxId, bool, Option<NodeId>), OofBlock(BoxId, bool, Option<NodeId>) }
 
 impl Part {
     #[inline]
@@ -299,7 +309,6 @@ fn bidi_part(
     text_base: u32,
     offset_x: f32,
     offset_y: f32,
-    parent: ParentMetrics,
 ) -> Part {
     Part {
         run: ShapedRun {
@@ -322,7 +331,7 @@ fn bidi_part(
         line_height: 0.0,
         ascent: 0.0,
         descent: 0.0,
-        valign: VerticalAlign::Baseline,
+        base: BaselineShift::default(),
         offset_x,
         offset_y,
         soft_hyphen: false,
@@ -330,7 +339,6 @@ fn bidi_part(
         span_owner: None,
         bidi_only: true,
         hidden: false,
-        parent,
     }
 }
 impl TextAtom {
@@ -361,7 +369,7 @@ impl Item {
             Self::Text(text) => text.width(x, pool),
             Self::Edge(edge) => edge.width,
             Self::Atomic(atomic) => atomic.inline + atomic.margin_start + atomic.margin_end,
-            Self::Pending(_, _) | Self::Oof(_, _, _) | Self::OofBlock(_, _, _) => 0.0,
+            Self::Pending(..) | Self::Oof(_, _, _) | Self::OofBlock(_, _, _) => 0.0,
         }
     }
     #[inline]
@@ -376,11 +384,11 @@ impl Item {
     fn trailing(&self) -> f32 { if let Self::Text(text) = self { text.trailing_width } else { 0.0 } }
     #[inline]
     fn visible(&self) -> bool {
-        match self { Self::Text(text) => text.visible, Self::Edge(edge) => edge.width != 0.0, Self::Atomic(_) | Self::Pending(_, _) => true, Self::Oof(_, _, _) | Self::OofBlock(_, _, _) => false }
+        match self { Self::Text(text) => text.visible, Self::Edge(edge) => edge.width != 0.0, Self::Atomic(_) | Self::Pending(..) => true, Self::Oof(_, _, _) | Self::OofBlock(_, _, _) => false }
     }
     #[inline]
     fn break_after(&self, wrap: bool) -> bool {
-        match self { Self::Text(text) => text.break_after, Self::Edge(edge) => edge.break_after, Self::Atomic(atom) => atom.break_after, Self::Pending(_, _) | Self::Oof(_, _, _) | Self::OofBlock(_, _, _) => wrap }
+        match self { Self::Text(text) => text.break_after, Self::Edge(edge) => edge.break_after, Self::Atomic(atom) => atom.break_after, Self::Pending(..) | Self::Oof(_, _, _) | Self::OofBlock(_, _, _) => wrap }
     }
     #[inline]
     fn mandatory(&self) -> bool { matches!(self, Self::Text(TextAtom { mandatory: true, .. })) }
@@ -418,7 +426,7 @@ struct ShapeInput<'a> {
     offset_y: f32,
     span_owner: Option<NodeId>,
     language: Option<&'a str>,
-    parent: ParentMetrics,
+    base: BaselineShift,
 }
 struct PlanInput<'a> {
     items: &'a [Item],
@@ -465,10 +473,8 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
     collect(ctx, box_id, space, &mut s);
     shape_items(ctx, &mut s, true, None, root_plaintext, direction == Direction::Rtl);
     for idx in 0..s.items.len() {
-        let Item::Pending(id, owner) = s.items[idx] else { continue };
-        let mut atom = atomic_dimensions(ctx, id, space, mode);
-        atom.span_owner = owner;
-        s.items[idx] = Item::Atomic(atom);
+        let Item::Pending(id, owner, base) = s.items[idx] else { continue };
+        s.items[idx] = Item::Atomic(Atomic { span_owner: owner, base, ..atomic_dimensions(ctx, id, space, mode) });
     }
     let mut result = measure_items(&s.items, &s.parts_pool, indent, allow_wrap);
     let min_w = bound_inline_height(min_width_value, space.pct_inline, pb_inline, sizing).unwrap_or(0.0).max(0.0);
@@ -599,9 +605,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     collect(ctx, box_id, &child_space, &mut s);
     shape_items(ctx, &mut s, false, Some(inline), root_plaintext, direction == Direction::Rtl);
     for idx in 0..s.items.len() {
-        let Item::Pending(id, owner) = s.items[idx] else { continue };
-        let mut atom = atomic_dimensions(ctx, id, &child_space, mode);
-        atom.span_owner = owner;
+        let Item::Pending(id, owner, base) = s.items[idx] else { continue };
+        let mut atom = Atomic { span_owner: owner, base, ..atomic_dimensions(ctx, id, &child_space, mode) };
         let (child_block_auto, kind, overflow_visible, child_vertical, child_mode, child_dir) = ctx.boxes.get(id).map_or((true, BoxKind::Block, true, false, mode, direction), |node| {
             let st = ctx.boxes.style_by_id(node.style_id);
             let vertical = st.writing_mode.is_vertical();
@@ -937,26 +942,25 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
     if let Some(root_node) = ctx.boxes.get(root) {
         if root_node.kind == BoxKind::Text {
             let node_style = ctx.boxes.style_by_id(root_node.style_id);
-            let parent = parent_metrics(&ctx.text.fonts, node_style);
             let (mut seen, mut prior_space) = (false, false);
-            push_collapsed_text(s, ctx.box_text(root), root_node.node_id, root_node.style_id, node_style.white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, parent);
+            push_collapsed_text(s, ctx.box_text(root), root_node.node_id, root_node.style_id, node_style.white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, BaselineShift::default());
             prune(ctx.boxes, s);
             return;
         }
     }
     s.child_buf.clear();
     s.child_buf.extend(ctx.boxes.children(root));
-    for &id in s.child_buf.iter().rev() { s.visit_stack.push(Visit::Enter(id, 0.0, 0.0)); }
+    for &id in s.child_buf.iter().rev() { s.visit_stack.push(Visit::Enter(id, 0.0, 0.0, BaselineShift::default())); }
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
     let (mut seen, mut prior_space) = (false, false);
     while let Some(visit) = s.visit_stack.pop() {
-        let (id, off_x, off_y) = match visit {
+        let (id, off_x, off_y, base) = match visit {
             Visit::Exit(edge, close, style_id) => {
                 push_bidi_marker(s, close, style_id);
                 s.raw.push(Raw::Edge(edge, false));
                 continue;
             }
-            Visit::Enter(id, x, y) => (id, x, y),
+            Visit::Enter(id, x, y, base) => (id, x, y, base),
         };
         let Some(node) = ctx.boxes.get(id) else { continue };
         let node_style = ctx.boxes.style_by_id(node.style_id);
@@ -970,8 +974,7 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
         match node.kind {
             BoxKind::Text => {
                 let owner = inline_cb_owner(ctx, node.node_id, root_node_id, false, s);
-                let parent = text_parent_metrics(ctx, id, node_style);
-                push_collapsed_text(s, ctx.box_text(id), node.node_id, node.style_id, node_style.white_space, &mut seen, &mut prior_space, off_x, off_y, owner, parent);
+                push_collapsed_text(s, ctx.box_text(id), node.node_id, node.style_id, node_style.white_space, &mut seen, &mut prior_space, off_x, off_y, owner, base);
             }
             BoxKind::Inline => {
                 if is_br_node(ctx, node.node_id) {
@@ -982,6 +985,12 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
                 }
                 let (rx, ry) = relative_inline_offset_plain(node_style, basis);
                 let (cur_x, cur_y) = (off_x + rx, off_y + ry);
+                let metrics = style_font_metrics(&ctx.text.fonts, node_style);
+                let extents = leading_extents(&metrics, node_style);
+                let base = base.child(node_style.vertical_align, extents, || {
+                    let parent = node.parent.and_then(|parent| ctx.boxes.get(parent)).map_or(node.style_id, |parent| parent.style_id);
+                    parent_metrics(&ctx.text.fonts, ctx.boxes.style_by_id(parent))
+                });
                 let skip_edges = !node_style.has_inline_edges()
                     && node.node_id.is_some_and(|nid| {
                         ctx.doc.is_some_and(|doc| {
@@ -990,9 +999,8 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
                         })
                     });
                 if !skip_edges {
-                    let metrics = style_font_metrics(&ctx.text.fonts, node_style);
-                    let start = inline_edge(node.node_id, node_style, basis, true, cur_x, cur_y, metrics.ascent, metrics.descent);
-                    let end = inline_edge(node.node_id, node_style, basis, false, cur_x, cur_y, metrics.ascent, metrics.descent);
+                    let edge = |start| Edge { extents, base, ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, metrics.ascent, metrics.descent) };
+                    let (start, end) = (edge(true), edge(false));
                     let (open, close) = inline_bidi_wrap(ctx.doc, node.node_id, node_style.direction);
                     s.raw.push(Raw::Edge(start, true));
                     s.visit_stack.push(Visit::Exit(end, close, node.style_id));
@@ -1000,11 +1008,11 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
                 }
                 s.child_buf.clear();
                 s.child_buf.extend(ctx.boxes.children(id));
-                for &cid in s.child_buf.iter().rev() { s.visit_stack.push(Visit::Enter(cid, cur_x, cur_y)); }
+                for &cid in s.child_buf.iter().rev() { s.visit_stack.push(Visit::Enter(cid, cur_x, cur_y, base)); }
             }
             _ if is_inline_level_box(node.kind, node_style.display) => {
                 let owner = inline_cb_owner(ctx, node.node_id, root_node_id, false, s);
-                s.raw.push(Raw::Atomic(id, owner));
+                s.raw.push(Raw::Atomic(id, owner, base));
                 seen = true;
                 prior_space = false;
             }
@@ -1032,9 +1040,9 @@ fn inline_cb_owner(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, root_node: Opti
         // Relative positioning alone only captures absolutely positioned descendants.
         let filtered = style.has_filter() || style.has_backdrop_filter();
         if !filtered && (fixed || style.position != PositionKind::Relative) { continue; }
-        if !s.relative_owners.iter().any(|(node, _)| *node == anc) {
+        if !s.relative_owners.iter().any(|owner| owner.node == anc) {
             let sid = resolve_dom_style(doc, ctx.boxes, s, anc).unwrap_or_else(|| s.push_dom_style(ctx.boxes, style));
-            s.relative_owners.push((anc, sid));
+            s.relative_owners.push(RelativeOwner { node: anc, style: sid, offset_y: 0.0, base: BaselineShift::default() });
         }
         return Some(anc);
     }
@@ -1074,27 +1082,6 @@ fn push_bidi_marker(s: &mut InlineScratch, text: &str, style_id: StyleId) {
     });
 }
 
-fn text_parent_metrics(ctx: &LayoutCtx<'_>, box_id: BoxId, own_style: &BoxStyle) -> ParentMetrics {
-    let boxes = ctx.boxes;
-    let Some(parent_id) = boxes.get(box_id).and_then(|node| node.parent) else {
-        return parent_metrics(&ctx.text.fonts, own_style);
-    };
-    let Some(parent_node) = boxes.get(parent_id) else {
-        return parent_metrics(&ctx.text.fonts, own_style);
-    };
-    let parent_style = boxes.style_by_id(parent_node.style_id);
-    let style = if parent_node.kind == BoxKind::Inline {
-        parent_node
-            .parent
-            .and_then(|grand| boxes.get(grand))
-            .map(|grand| boxes.style_by_id(grand.style_id))
-            .unwrap_or(parent_style)
-    } else {
-        parent_style
-    };
-    parent_metrics(&ctx.text.fonts, style)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn push_collapsed_text(
     s: &mut InlineScratch,
@@ -1107,7 +1094,7 @@ fn push_collapsed_text(
     offset_x: f32,
     offset_y: f32,
     span_owner: Option<NodeId>,
-    parent: ParentMetrics,
+    base: BaselineShift,
 ) {
     let start = s.collapsed_buf.len();
     let (bidi_only, is_ascii) = collapse_whitespace_into_ascii_flag(
@@ -1132,7 +1119,7 @@ fn push_collapsed_text(
             offset_x,
             offset_y,
             span_owner,
-            parent,
+            base,
         }));
     } else if len > 0 {
         s.raw.push(Raw::Bidi {
@@ -1154,16 +1141,16 @@ fn collect_direct_dom(
     block_basis: Option<f32>,
     s: &mut InlineScratch,
 ) {
-    push_dom_children_rev(doc, root_node, root_style, root_style, 0.0, 0.0, s);
+    push_dom_children_rev(doc, root_node, root_style, 0.0, 0.0, BaselineShift::default(), s);
     let (mut seen, mut prior_space) = (false, false);
     while let Some(visit) = s.dom_stack.pop() {
-        let (nid, parent_style, grandparent_style, off_x, off_y) = match visit {
+        let (nid, parent_style, off_x, off_y, base) = match visit {
             DomVisit::Exit(edge, close, style_id) => {
                 push_bidi_marker(s, close, style_id);
                 s.raw.push(Raw::Edge(edge, false));
                 continue;
             }
-            DomVisit::Enter(nid, parent, grandparent, x, y) => (nid, parent, grandparent, x, y),
+            DomVisit::Enter(nid, parent, x, y, base) => (nid, parent, x, y, base),
         };
         let Some(links) = doc.links(nid) else { continue };
         match links.kind {
@@ -1171,8 +1158,7 @@ fn collect_direct_dom(
                 if let Some(raw_text) = doc.text(nid) {
                     let text_style = dom_inline_text_style(ctx.boxes, s, parent_style);
                     let white_space = style_by_id(ctx.boxes, &s.dom_styles, text_style).white_space;
-                    let parent = parent_metrics(&ctx.text.fonts, style_by_id(ctx.boxes, &s.dom_styles, grandparent_style));
-                    push_collapsed_text(s, raw_text, Some(nid), text_style, white_space, &mut seen, &mut prior_space, off_x, off_y, None, parent);
+                    push_collapsed_text(s, raw_text, Some(nid), text_style, white_space, &mut seen, &mut prior_space, off_x, off_y, None, base);
                 }
             }
             NodeKind::Element => {
@@ -1184,13 +1170,16 @@ fn collect_direct_dom(
                     continue;
                 }
                 let is_li = doc.element(nid).is_some_and(|el| &*el.local_name == "li");
-                let (display, direction, rx, ry, start, end, skip_edges) = {
+                let (display, direction, rx, ry, base, start, end, skip_edges) = {
                     let st = style_by_id(ctx.boxes, &s.dom_styles, sid);
                     let metrics = style_font_metrics(&ctx.text.fonts, st);
                     let (rx, ry) = relative_inline_offset(st, basis, block_basis);
                     let (cur_x, cur_y) = (off_x + rx, off_y + ry);
                     let skip = is_li && !st.has_inline_edges();
-                    (st.display, st.direction, rx, ry, inline_edge(Some(nid), st, basis, true, cur_x, cur_y, metrics.ascent, metrics.descent), inline_edge(Some(nid), st, basis, false, cur_x, cur_y, metrics.ascent, metrics.descent), skip)
+                    let extents = leading_extents(&metrics, st);
+                    let base = base.child(st.vertical_align, extents, || parent_metrics(&ctx.text.fonts, style_by_id(ctx.boxes, &s.dom_styles, parent_style)));
+                    let edge = |start| Edge { extents, base, ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, metrics.ascent, metrics.descent) };
+                    (st.display, st.direction, rx, ry, base, edge(true), edge(false), skip)
                 };
                 if display == DisplayMode::None { continue; }
                 let (cur_x, cur_y) = (off_x + rx, off_y + ry);
@@ -1200,7 +1189,7 @@ fn collect_direct_dom(
                     s.dom_stack.push(DomVisit::Exit(end, close, sid));
                     push_bidi_marker(s, open, sid);
                 }
-                push_dom_children_rev(doc, nid, sid, parent_style, cur_x, cur_y, s);
+                push_dom_children_rev(doc, nid, sid, cur_x, cur_y, base, s);
             }
             NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {}
             NodeKind::Document | NodeKind::ShadowRoot => {}
@@ -1238,11 +1227,11 @@ fn dom_inline_text_style(boxes: &BoxTree, s: &mut InlineScratch, base_style: Sty
     id
 }
 
-fn push_dom_children_rev(doc: &wave_dom::Document, parent: NodeId, style: StyleId, parent_style: StyleId, off_x: f32, off_y: f32, s: &mut InlineScratch) {
+fn push_dom_children_rev(doc: &wave_dom::Document, parent: NodeId, style: StyleId, off_x: f32, off_y: f32, base: BaselineShift, s: &mut InlineScratch) {
     s.dom_child_buf.clear();
     for_each_flat_child(doc, parent, |child| s.dom_child_buf.push(child));
     for &cid in s.dom_child_buf.iter().rev() {
-        s.dom_stack.push(DomVisit::Enter(cid, style, parent_style, off_x, off_y));
+        s.dom_stack.push(DomVisit::Enter(cid, style, off_x, off_y, base));
     }
 }
 fn prune(boxes: &BoxTree, s: &mut InlineScratch) {
@@ -1255,7 +1244,7 @@ fn prune(boxes: &BoxTree, s: &mut InlineScratch) {
         match item {
             Raw::Edge(_, true) => s.prune_stack.push((i, false)),
             Raw::Edge(_, false) => if let Some((start, has)) = s.prune_stack.pop() {
-                let relative_edge = |edge: &Edge| edge.node_id.is_some_and(|node| s.relative_owners.iter().any(|(owner, _)| *owner == node));
+                let relative_edge = |edge: &Edge| edge.node_id.is_some_and(|node| s.relative_owners.iter().any(|owner| owner.node == node));
                 let start_visible = match s.raw.get(start) { Some(Raw::Edge(edge, _)) => edge.width != 0.0 || edge.margin != 0.0 || relative_edge(edge), _ => false };
                 let end_visible = match item { Raw::Edge(edge, _) => edge.width != 0.0 || edge.margin != 0.0 || relative_edge(edge), _ => false };
                 if !has && !start_visible && !end_visible { s.keep_buf[start] = false; s.keep_buf[i] = false; }
@@ -1267,7 +1256,7 @@ fn prune(boxes: &BoxTree, s: &mut InlineScratch) {
                     if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; }
                 }
             }
-            Raw::Atomic(_, _) => if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; },
+            Raw::Atomic(..) => if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; },
             Raw::Break(_) => if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; },
             _ => {}
         }
@@ -1365,10 +1354,10 @@ fn push_bidi_marker_parts(s: &mut InlineScratch, start: u32, len: u32, is_vertic
     let end = (start as usize).saturating_add(len as usize);
     clip_bidi_runs(para_bidi.as_slice(), start as usize, end, bidi);
     if bidi.is_empty() {
-        parts_pool.push(bidi_part(0, len, 0, is_vertical, start, 0.0, 0.0, ParentMetrics::default()));
+        parts_pool.push(bidi_part(0, len, 0, is_vertical, start, 0.0, 0.0));
     } else {
         for run in bidi.iter().copied() {
-            parts_pool.push(bidi_part(run.start, run.end, run.level, is_vertical, start, 0.0, 0.0, ParentMetrics::default()));
+            parts_pool.push(bidi_part(run.start, run.end, run.level, is_vertical, start, 0.0, 0.0));
         }
     }
     let part_len = u16::try_from(parts_pool.len().saturating_sub(part_start as usize)).unwrap_or(u16::MAX);
@@ -1418,8 +1407,13 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     break_metrics: (0.0, 0.0),
                 }));
             }
-            Raw::Edge(edge, _) => s.items.push(Item::Edge(edge)),
-            Raw::Atomic(id, owner) => s.items.push(Item::Pending(id, owner)),
+            Raw::Edge(edge, start) => {
+                s.items.push(Item::Edge(edge));
+                if let Some(owner) = s.relative_owners.iter_mut().find(|owner| start && Some(owner.node) == edge.node_id) {
+                    (owner.offset_y, owner.base) = (edge.offset_y, edge.base);
+                }
+            }
+            Raw::Atomic(id, owner, base) => s.items.push(Item::Pending(id, owner, base)),
             Raw::Oof(id, fixed, owner) => s.items.push(Item::Oof(id, fixed, owner)),
             Raw::OofBlock(id, fixed, owner) => s.items.push(Item::OofBlock(id, fixed, owner)),
             Raw::Break(style_id) => {
@@ -1613,7 +1607,7 @@ fn shape_text(
                     offset_y: text.offset_y,
                     span_owner: text.span_owner,
                     language,
-                    parent: text.parent,
+                    base: text.base,
                 }
             };
         }
@@ -1742,7 +1736,7 @@ fn shape_text(
                     line_height,
                     ascent,
                     descent,
-                    valign: style.vertical_align,
+                    base: text.base,
                     offset_x: text.offset_x,
                     offset_y: text.offset_y,
                     soft_hyphen: true,
@@ -1750,7 +1744,6 @@ fn shape_text(
                     span_owner: text.span_owner,
                     bidi_only: false,
                     hidden: style.visibility_hidden,
-                    parent: text.parent,
                 });
             }
             let hyphen_len = u16::try_from(parts_pool.len() - hyphen_part_start as usize).unwrap_or(u16::MAX);
@@ -1788,13 +1781,16 @@ fn part_metrics(
     font: Option<FontId>,
     style: &BoxStyle,
 ) -> (f32, f32, f32) {
-    let metrics = rounded_metrics(fonts, font, style.font_size);
+    let BoxExtents { over, under, line_height } = leading_extents(&rounded_metrics(fonts, font, style.font_size), style);
+    (over, under, line_height)
+}
+fn leading_extents(metrics: &wave_text::fonts::FontMetrics, style: &BoxStyle) -> BoxExtents {
     let (ascent, descent) = (metrics.ascent, metrics.descent);
     let normal = (ascent + descent + metrics.line_gap.round()).max(0.0);
     let line_height = style.line_height.unwrap_or(normal);
     let lead = ((line_height - (ascent + descent)) * 0.5).floor();
     let over = ascent + lead;
-    (over, line_height - over, line_height)
+    BoxExtents { over, under: line_height - over, line_height }
 }
 #[inline]
 fn trim_end_ws_len(s: &str) -> usize {
@@ -1836,7 +1832,6 @@ fn shape_range_with_bidi(input: &mut ShapeInput<'_>, start: usize, end: usize) {
                 input.text_base,
                 input.offset_x,
                 input.offset_y,
-                input.parent,
             );
             input.parts_pool.push(part);
             cursor = seg_end;
@@ -2102,7 +2097,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
             line_height,
             ascent,
             descent,
-            valign: style.vertical_align,
+            base: input.base,
             offset_x: input.offset_x,
             offset_y: input.offset_y,
             soft_hyphen: false,
@@ -2110,7 +2105,6 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
             span_owner: input.span_owner,
             bidi_only: false,
             hidden: style.visibility_hidden,
-            parent: input.parent,
         });
         return;
     }
@@ -2154,7 +2148,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         line_height,
         ascent,
         descent,
-        valign: style.vertical_align,
+        base: input.base,
         offset_x: input.offset_x,
         offset_y: input.offset_y,
         soft_hyphen: false,
@@ -2162,12 +2156,11 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         span_owner: input.span_owner,
         bidi_only: false,
         hidden: style.visibility_hidden,
-        parent: input.parent,
     });
 }
 fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace, parent_mode: WritingMode) -> Atomic {
     let boxes = ctx.boxes;
-    let Some(node) = boxes.get(id) else { return Atomic { fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, margin_before: 0.0, margin_after: 0.0, baseline: 0.0, level: 0, break_after: true, valign: VerticalAlign::Baseline, font_size: 16.0, line_height: 0.0, offset_x: 0.0, offset_y: 0.0, span_owner: None, oof_start: 0, oof_end: 0, parent: ParentMetrics::default() } };
+    let Some(node) = boxes.get(id) else { return Atomic { fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, margin_before: 0.0, margin_after: 0.0, baseline: 0.0, level: 0, break_after: true, valign: VerticalAlign::Baseline, line_height: 0.0, offset_x: 0.0, offset_y: 0.0, span_owner: None, oof_start: 0, oof_end: 0, parent: ParentMetrics::default(), base: BaselineShift::default() } };
     let (style, kind) = (boxes.style_by_id(node.style_id), node.kind);
     let meta = crate::fc::replaced_oof::control_metadata(ctx, node);
     let parent_style = node.parent.and_then(|parent| boxes.get(parent)).map(|parent| boxes.style_by_id(parent.style_id)).unwrap_or(style);
@@ -2241,7 +2234,7 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
     let (rx, ry) = relative_inline_offset(style, basis, block_basis);
     let (ox, oy) = if parent_mode.is_vertical() { (ry, rx) } else { (rx, ry) };
     let baseline = logical.block + margin_logical.block_end;
-    Atomic { fragment: None, size, padding, border, margin, inline: logical.inline, block: logical.block, margin_start: margin_logical.inline_start, margin_end: margin_logical.inline_end, margin_before: margin_logical.block_start, margin_after: margin_logical.block_end, baseline, level: u8::from(style.direction == Direction::Rtl), break_after, valign: style.vertical_align, font_size: style.font_size, line_height, offset_x: ox, offset_y: oy, span_owner: None, oof_start: 0, oof_end: 0, parent }
+    Atomic { fragment: None, size, padding, border, margin, inline: logical.inline, block: logical.block, margin_start: margin_logical.inline_start, margin_end: margin_logical.inline_end, margin_before: margin_logical.block_start, margin_after: margin_logical.block_end, baseline, level: u8::from(style.direction == Direction::Rtl), break_after, valign: style.vertical_align, line_height, offset_x: ox, offset_y: oy, span_owner: None, oof_start: 0, oof_end: 0, parent, base: BaselineShift::default() }
 }
 fn measure_items(items: &[Item], pool: &[Part], indent: f32, wrap: bool) -> IntrinsicSizes {
     let (mut min, mut max, mut segment, mut line, mut trailing) =
@@ -2290,6 +2283,19 @@ fn wrap_at_previous_break(
     (brk_index > start && brk_index <= index).then_some((brk_index, used, tail, height, shown))
 }
 
+/// Skip the end edges at a break: they stay on the line of the content they close.
+fn after_end_edges(items: &[Item], pool: &[Part], from: usize) -> (usize, f32) {
+    let (mut index, mut width) = (from, 0.0);
+    for (at, item) in items.iter().enumerate().skip(from) {
+        match item {
+            Item::Edge(edge) if !edge.start => { width += edge.width; index = at + 1; }
+            item if item.is_bidi_marker(pool) => {}
+            _ => break,
+        }
+    }
+    (index, width)
+}
+
 fn make_plans(input: PlanInput<'_>, plans: &mut Vec<Plan>) {
     let PlanInput { items, parts_pool, exclusions, fonts, style, inline, block_origin, exclusion_inline_origin, exclusion_container_inline, indent, strut_height, wrap, quirks } = input;
     plans.clear();
@@ -2308,6 +2314,8 @@ fn make_plans(input: PlanInput<'_>, plans: &mut Vec<Plan>) {
         let (mut shown, mut wrapped, mut forced) = (false, false, false);
         let mut prev_break_after = false;
         let mut last_break: Option<(usize, f32, f32, f32, bool)> = None;
+        // The first start edge after a break moves to the next line with the content it opens.
+        let mut open_edge: Option<(usize, f32, f32)> = None;
         let mut plan_height = line_strut.max(0.0);
         let first_indent = if count == 0 { indent } else { 0.0 };
         let mut retry_advance = None;
@@ -2325,18 +2333,26 @@ fn make_plans(input: PlanInput<'_>, plans: &mut Vec<Plan>) {
             let over = used + width - trailing_break > band_width - first_indent + FIT_SLACK;
             if shown && index > start && over {
                 if prev_break_after {
+                    (index, used, plan_height) = open_edge.unwrap_or((index, used, plan_height));
                     wrapped = true;
                     break;
                 }
                 if let Some((brk_index, brk_used, brk_tail, brk_height, brk_shown)) = wrap_at_previous_break(last_break, start, index) {
+                    let (brk_index, close_width) = after_end_edges(items, parts_pool, brk_index);
                     index = brk_index;
-                    used = brk_used;
+                    used = brk_used + close_width;
                     tail = brk_tail;
                     plan_height = brk_height;
                     shown = brk_shown;
                     wrapped = true;
                     break;
                 }
+            }
+            match item {
+                Item::Edge(edge) if edge.start && prev_break_after => { open_edge.get_or_insert((index, used, plan_height)); }
+                Item::Edge(_) => {}
+                item if item.is_bidi_marker(parts_pool) => {}
+                _ => open_edge = None,
             }
             used += width;
             plan_height = plan_height.max(item_line_height(item, parts_pool, 0.0, quirks));
@@ -2643,7 +2659,7 @@ fn emit_line_items(
             }
             Visual::Atomic(item) => {
                 if let Some(Item::Atomic(atom)) = s.items.get(item).copied() {
-                    let shift = vertical_shift(atom.valign, atom.ascent_metric(), atom.descent_metric(), atom.parent, atom.font_size, atom.line_height, line_ascent, line_descent);
+                    let shift = atom.shift().resolve(line_ascent, line_descent);
                     let start_margin = if atom.level & 1 == 1 { atom.margin_end } else { atom.margin_start };
                     let cursor_x = cursor + start_margin + atom.offset_x;
                     let block_y = block + line_ascent - atom.baseline + shift + atom.offset_y;
@@ -2659,6 +2675,7 @@ fn emit_line_items(
             }
         }
         if let Some((Some(owner), x0, x1)) = extent {
+            let (x0, x1) = inside_edge_border(s, entry, x0, x1);
             record_relative_line_extent(&mut s.relative_line_extents, owner, x0, x1);
         }
         previous_extra = entry.extra;
@@ -2670,9 +2687,9 @@ fn emit_line_items(
             cursor += shape.advance;
         }
     }
-    record_relative_fragments(s, ctx.boxes, &ctx.text.fonts, block, line_ascent, container, style);
+    record_relative_fragments(s, ctx.boxes, &ctx.text.fonts, block, line_ascent, line_descent, container, style);
     if retain_lines {
-        apply_line_span_decorations(s, plan, block, line_ascent, line_height, container, style);
+        apply_line_span_decorations(s, plan, block, line_ascent, line_descent, container, style);
     }
     if has_atomic_or_oof {
         collect_line_oofs(s, plan, origin, block, edges);
@@ -2830,7 +2847,7 @@ fn visual_item_extent(s: &InlineScratch, entry: VisualItem, cursor: f32, sideway
             } else {
                 (cursor + edge.offset_x, cursor + (entry.width - edge.margin).max(0.0) + edge.offset_x)
             };
-            let owner = edge.node_id.filter(|node| s.relative_owners.iter().any(|(owner, _)| owner == node));
+            let owner = edge.node_id.filter(|node| s.relative_owners.iter().any(|owner| owner.node == *node));
             Some((owner, x0, x1))
         }
         Visual::Atomic(item) => {
@@ -2840,6 +2857,13 @@ fn visual_item_extent(s: &InlineScratch, entry: VisualItem, cursor: f32, sideway
             Some((atom.span_owner, start, start + atom.inline))
         }
     }
+}
+
+/// Exclude an edge's border: containing blocks are padding boxes, decorations are border boxes.
+fn inside_edge_border(s: &InlineScratch, entry: VisualItem, x0: f32, x1: f32) -> (f32, f32) {
+    let Visual::Edge(item) = entry.item else { return (x0, x1) };
+    let Some(Item::Edge(edge)) = s.items.get(item) else { return (x0, x1) };
+    if edge.is_line_left() { (x0 + edge.border, x1) } else { (x0, x1 - edge.border) }
 }
 
 fn record_item_extent(s: &mut InlineScratch, plan: Plan, entry: VisualItem, x0: f32, x1: f32) {
@@ -2867,6 +2891,7 @@ fn record_relative_fragments(
     fonts: &wave_text::fonts::FontRegistry,
     block: f32,
     line_ascent: f32,
+    line_descent: f32,
     container: PhysicalSize,
     style: &BoxStyle,
 ) {
@@ -2874,18 +2899,17 @@ fn record_relative_fragments(
     while i < s.relative_line_extents.len() {
         let (owner, min_x, max_x) = s.relative_line_extents[i];
         i += 1;
-        let Some(sid) = s.relative_owners.iter().find(|(node, _)| *node == owner).map(|(_, sid)| *sid) else { continue };
+        let Some(entry) = s.relative_owners.iter().find(|entry| entry.node == owner).copied() else { continue };
         let (ascent, descent, pad) = {
-            let st = style_by_id(boxes, &s.dom_styles, sid);
+            let st = style_by_id(boxes, &s.dom_styles, entry.style);
             let fm = style_font_metrics(fonts, st);
             let basis = if style.writing_mode.is_vertical() { container.height } else { container.width };
             (fm.ascent, fm.descent, padding(st, Some(basis)))
         };
-        let x0 = min_x - pad.left;
-        let x1 = max_x + pad.right;
-        let y0 = block + line_ascent - ascent - pad.top;
-        let y1 = block + line_ascent + descent + pad.bottom;
-        s.relative_fragments.push((owner, PhysicalRect { x: x0, y: y0, width: (x1 - x0).max(0.0), height: (y1 - y0).max(0.0) }));
+        let baseline = block + line_ascent + entry.base.resolve(line_ascent, line_descent) + entry.offset_y;
+        let y0 = baseline - ascent - pad.top;
+        let y1 = baseline + descent + pad.bottom;
+        s.relative_fragments.push((owner, PhysicalRect { x: min_x, y: y0, width: (max_x - min_x).max(0.0), height: (y1 - y0).max(0.0) }));
     }
     s.relative_line_extents.clear();
 }
@@ -2918,7 +2942,7 @@ fn absorb_span_extents(spans: &mut [ActiveSpan], x0: f32, x1: f32) {
     }
 }
 
-fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, line_ascent: f32, line_height: f32, container: PhysicalSize, style: &BoxStyle) {
+fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, line_ascent: f32, line_descent: f32, container: PhysicalSize, style: &BoxStyle) {
     for index in 0..plan.end.saturating_sub(plan.start) {
         let (x0, x1) = s.item_extents[index];
         if x0 > x1 {
@@ -2928,7 +2952,7 @@ fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, li
             Some(Item::Edge(edge)) if edge.start => {
                 absorb_span_extents(&mut s.active_spans, x0, x1);
                 if let Some(node) = edge.node_id {
-                    s.active_spans.push(ActiveSpan { node: Some(node), min_x: x0, max_x: x1, opacity: edge.opacity, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, has_atomic: false });
+                    s.active_spans.push(ActiveSpan { node: Some(node), min_x: x0, max_x: x1, opacity: edge.opacity, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, base: edge.base });
                 }
             }
             Some(Item::Edge(edge)) => {
@@ -2936,13 +2960,7 @@ fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, li
                 let Some(node) = edge.node_id else { continue };
                 let Some(pos) = s.active_spans.iter().rposition(|span| span.node == Some(node)) else { continue };
                 let span = s.active_spans.remove(pos);
-                emit_span_decoration(s, span, block, line_ascent, line_height, container, style);
-            }
-            Some(Item::Atomic(_)) => {
-                absorb_span_extents(&mut s.active_spans, x0, x1);
-                for span in &mut s.active_spans {
-                    span.has_atomic = true;
-                }
+                emit_span_decoration(s, span, block, line_ascent, line_descent, container, style);
             }
             _ => absorb_span_extents(&mut s.active_spans, x0, x1),
         }
@@ -2950,7 +2968,7 @@ fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, li
     for index in 0..s.active_spans.len() {
         let span = s.active_spans[index];
         if span.max_x > span.min_x {
-            emit_span_decoration(s, span, block, line_ascent, line_height, container, style);
+            emit_span_decoration(s, span, block, line_ascent, line_descent, container, style);
         }
     }
 }
@@ -2960,18 +2978,15 @@ fn emit_span_decoration(
     span: ActiveSpan,
     block: f32,
     line_ascent: f32,
-    line_height: f32,
+    line_descent: f32,
     container: PhysicalSize,
     style: &BoxStyle,
 ) {
     let Some(node_id) = span.node else { return };
     let x = span.min_x;
     let width = (span.max_x - span.min_x).max(0.0);
-    let (top, height) = if span.has_atomic {
-        (block + span.offset_y, line_height)
-    } else {
-        (block + line_ascent - span.ascent + span.offset_y, (span.ascent + span.descent).max(0.0))
-    };
+    let baseline = block + line_ascent + span.base.resolve(line_ascent, line_descent) + span.offset_y;
+    let (top, height) = (baseline - span.ascent, (span.ascent + span.descent).max(0.0));
     let rect = physical_inline_rect(x, top, width, height, container, style.writing_mode, style.direction);
     s.line_items.push(LineItem::InlineBoxDecoration { node_id: Some(node_id), rect, margin_offset_x: 0.0, opacity: span.opacity });
     mark_seen(s, node_id);
@@ -2997,7 +3012,7 @@ fn emit_text_visual(
     let Some(Item::Text(atom)) = s.items.get(item) else { return };
     let part = atom.parts(&s.parts_pool)[part_idx];
     if part.hidden && part.node_id.is_none() { return; }
-    let shift = vertical_shift(part.valign, part.ascent, part.descent, part.parent, part.run.font_size_px, part.line_height, line_ascent, line_descent);
+    let shift = part.base.resolve(line_ascent, line_descent);
     let start = usize::try_from(part.run.glyph_start).unwrap_or(0);
     let end = start.saturating_add(part.run.glyph_len as usize);
     let src = s.shaped.glyphs.get(start..end).unwrap_or(&[]);
@@ -3096,6 +3111,10 @@ impl Atomic {
     fn ascent_metric(&self) -> f32 { self.margin_before + self.baseline }
     #[inline]
     fn descent_metric(&self) -> f32 { (self.block + self.margin_after - self.baseline).max(0.0) }
+    fn shift(&self) -> BaselineShift {
+        let extents = BoxExtents { over: self.ascent_metric(), under: self.descent_metric(), line_height: self.line_height };
+        self.base.child(self.valign, extents, || self.parent)
+    }
 }
 
 fn oof_cb_inside_atomic(ctx: &LayoutCtx<'_>, candidate: &OofCandidate, atomic: BoxId) -> bool {
@@ -3208,8 +3227,6 @@ fn build_visuals(items: &[Item], pool: &[Part], plan: Plan, align: TextAlign, ex
         }
     }
 }
-#[derive(Clone, Copy, Default)]
-struct ParentMetrics { ascent: f32, descent: f32, x_height: f32 }
 fn cluster_cache_key(style_id: StyleId, text: &str, language: Option<&str>) -> u64 {
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -3321,40 +3338,13 @@ fn style_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> (f
 }
 fn parent_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> ParentMetrics {
     let m = style_font_metrics(fonts, style);
-    ParentMetrics { ascent: m.ascent, descent: m.descent, x_height: m.x_height }
+    ParentMetrics { ascent: m.ascent, descent: m.descent, x_height: m.x_height, font_size: style.font_size }
 }
-#[allow(clippy::too_many_arguments)]
-fn vertical_shift(valign: VerticalAlign, ascent: f32, descent: f32, parent: ParentMetrics, font_size: f32, line_height: f32, line_ascent: f32, line_descent: f32) -> f32 {
-    match valign {
-        VerticalAlign::Baseline => 0.0,
-        VerticalAlign::Sub => 0.25 * font_size,
-        VerticalAlign::Super => -0.5 * (parent.ascent - parent.descent).max(0.0),
-        VerticalAlign::Length(px) => -px,
-        VerticalAlign::Percent(pct) => -pct * line_height,
-        VerticalAlign::Calc { px, pct } => -(px + pct * line_height),
-        VerticalAlign::Middle => -parent.x_height * 0.5 - (descent - ascent) * 0.5,
-        VerticalAlign::TextTop => ascent - parent.ascent,
-        VerticalAlign::TextBottom => parent.descent - descent,
-        VerticalAlign::Top => ascent - line_ascent,
-        VerticalAlign::Bottom => line_descent - descent,
-    }
-}
-fn merge_metrics(ascent: &mut f32, descent: &mut f32, has_metrics: &mut bool, candidate: (f32, f32)) {
-    if *has_metrics {
-        *ascent = ascent.max(candidate.0);
-        *descent = descent.max(candidate.1);
-    } else {
-        *ascent = candidate.0;
-        *descent = candidate.1;
-        *has_metrics = true;
-    }
-}
+
 fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[Part], plan: Plan, style: &BoxStyle, height: f32, quirks: bool) -> (f32, f32) {
     if quirks && plan.start == plan.end { return (0.0, 0.0); }
     let (base_ascent, base_descent, base_line_height) = if quirks { (0.0, 0.0, 0.0) } else { style_metrics(fonts, style) };
-    let (mut ascent, mut descent) = (base_ascent, base_descent);
-    let mut has_metrics = !quirks;
-    let (mut max_top, mut max_bottom) = (0.0f32, 0.0f32);
+    let mut extents = LineExtents::new((!quirks).then_some((base_ascent, base_descent)));
     let (mut has_visible, mut break_ascent, mut break_descent) = (false, 0.0f32, 0.0f32);
     let slice = items.get(plan.start..plan.end).unwrap_or(&[]);
     let last_visible = slice.iter().rposition(Item::visible);
@@ -3373,45 +3363,20 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
                 if quirks && !text.visible && !interior_ws { continue; }
                 for part in text.parts(pool) {
                     if part.bidi_only { continue; }
-                    if !quirks && matches!(part.valign, VerticalAlign::Baseline) && part.line_height <= base_line_height + FIT_SLACK { continue; }
-                    if matches!(part.valign, VerticalAlign::Top) {
-                        max_top = max_top.max(part.ascent + part.descent);
-                    } else if matches!(part.valign, VerticalAlign::Bottom) {
-                        max_bottom = max_bottom.max(part.ascent + part.descent);
-                    } else {
-                        let shift = vertical_shift(part.valign, part.ascent, part.descent, part.parent, part.run.font_size_px, part.line_height, 0.0, 0.0);
-                        merge_metrics(&mut ascent, &mut descent, &mut has_metrics, (part.ascent - shift, part.descent + shift));
-                    }
+                    if !quirks && part.base == BaselineShift::default() && part.line_height <= base_line_height + FIT_SLACK { continue; }
+                    extents.add(part.base, part.ascent, part.descent);
                 }
             }
-            Item::Atomic(atom) => {
-                let (a, d) = (atom.ascent_metric(), atom.descent_metric());
-                if matches!(atom.valign, VerticalAlign::Top) {
-                    max_top = max_top.max(a + d);
-                } else if matches!(atom.valign, VerticalAlign::Bottom) {
-                    max_bottom = max_bottom.max(a + d);
-                } else {
-                    let shift = vertical_shift(atom.valign, a, d, atom.parent, atom.font_size, atom.line_height, 0.0, 0.0);
-                    merge_metrics(&mut ascent, &mut descent, &mut has_metrics, (a - shift, d + shift));
-                }
-            }
+            Item::Atomic(atom) => extents.add(atom.shift(), atom.ascent_metric(), atom.descent_metric()),
+            // In standards mode an inline box has a strut, even when only its children have text.
+            Item::Edge(edge) if edge.start && !quirks => extents.add(edge.base, edge.extents.over, edge.extents.under),
             _ => {}
         }
     }
     if quirks && style.display != DisplayMode::ListItem && !has_visible && (break_ascent > 0.0 || break_descent > 0.0) {
         return (break_ascent, break_descent);
     }
-    if !has_metrics {
-        ascent = 0.0;
-        descent = 0.0;
-    }
-    let (mut ascent, mut descent) = (ascent, descent);
-    if max_top > ascent + descent {
-        descent = descent.max(max_top - ascent);
-    }
-    if max_bottom > ascent + descent {
-        ascent = ascent.max(max_bottom - descent);
-    }
+    let (ascent, descent) = extents.finish();
     let extra = (height - (ascent + descent)).max(0.0) * 0.5;
     (ascent + extra, descent + extra)
 }
@@ -3556,7 +3521,7 @@ fn inline_edge(node_id: Option<NodeId>, s: &BoxStyle, basis: f32, start: bool, o
     let b = phys(s.border).to_logical(s.writing_mode, s.direction);
     let m = margins(s, Some(basis)).to_logical(s.writing_mode, s.direction);
     let (width, margin) = if start { (p.inline_start + b.inline_start + m.inline_start, m.inline_start) } else { (p.inline_end + b.inline_end + m.inline_end, m.inline_end) };
-    Edge { node_id, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, ascent, descent }
+    Edge { node_id, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: ascent + p.block_start + b.block_start, descent: descent + p.block_end + b.block_end }
 }
 
 fn phys_extent(padding: PhysicalEdges, border: PhysicalEdges, mode: WritingMode, direction: Direction) -> LogicalEdges {
@@ -3601,6 +3566,11 @@ mod tests {
     use wave_text::bidi_segment::WhiteSpaceMode;
     use wave_text::TextContext;
     fn root(tree: &mut BoxTree, style: BoxStyle) -> BoxId { let id = tree.alloc_box_with_style(BoxKind::Block, None, style); tree.set_root(id); id }
+    fn aligned_text(tree: &mut BoxTree, parent: BoxId, value: &str, style: BoxStyle) {
+        let id = tree.alloc_box_with_style(BoxKind::Inline, None, style.clone());
+        tree.append_child(parent, id);
+        text(tree, id, value, BoxStyle { vertical_align: VerticalAlign::Baseline, ..style });
+    }
     fn text(tree: &mut BoxTree, parent: BoxId, value: &str, style: BoxStyle) { let sid = tree.push_style(style); let id = tree.alloc_synthetic_text(value.into(), sid); tree.append_child(parent, id); }
     fn run(tree: &BoxTree, root: BoxId, width: f32, ex: &mut ExclusionSpace) -> (FragmentTree, FragmentId) {
         let mut tx = TextContext::new();
@@ -3868,8 +3838,8 @@ mod tests {
     #[test] fn vertical_align_super_shifts_text_run() {
         let mut tree = BoxTree::new();
         let root_id = root(&mut tree, BoxStyle { font_size: 16.0, line_height: Some(20.0), ..BoxStyle::default() });
-        let sup_style = BoxStyle { font_size: 10.0, line_height: Some(12.0), vertical_align: VerticalAlign::Super, ..BoxStyle::default() };
-        text(&mut tree, root_id, "x", sup_style);
+        let sup_style = BoxStyle { display: DisplayMode::Inline, font_size: 10.0, line_height: Some(12.0), vertical_align: VerticalAlign::Super, ..BoxStyle::default() };
+        aligned_text(&mut tree, root_id, "x", sup_style);
         let (frags, _id) = run(&tree, root_id, 100.0, &mut ExclusionSpace::new());
         let glyph = frags.glyphs()[0];
         assert!(glyph.y_offset < 0.0, "y_offset={}", glyph.y_offset);
@@ -4238,7 +4208,7 @@ mod tests {
         let mut tree = BoxTree::new();
         let ws = WhiteSpaceMode::PreLine;
         let root_id = root(&mut tree, BoxStyle { font_size: 16.0, line_height: Some(20.0), white_space: ws, ..BoxStyle::default() });
-        text(&mut tree, root_id, "x\n", BoxStyle { font_size: 16.0, line_height: Some(20.0), white_space: ws, vertical_align: VerticalAlign::Super, ..BoxStyle::default() });
+        aligned_text(&mut tree, root_id, "x\n", BoxStyle { display: DisplayMode::Inline, font_size: 16.0, line_height: Some(20.0), white_space: ws, vertical_align: VerticalAlign::Super, ..BoxStyle::default() });
         text(&mut tree, root_id, "y", BoxStyle { font_size: 16.0, line_height: Some(20.0), white_space: ws, ..BoxStyle::default() });
         let (frags, id) = run(&tree, root_id, 200.0, &mut ExclusionSpace::new());
         let output = lines(&frags, id);

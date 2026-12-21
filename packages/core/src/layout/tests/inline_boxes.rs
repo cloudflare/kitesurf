@@ -1,0 +1,87 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Inline box geometry and `vertical-align`, with the values Chrome 159 gives in the same font.
+
+use crate::DomHandle;
+
+/// Border boxes of the elements with class `r`, in document order.
+fn assert_rects(html: &str, want: &[[f32; 4]]) {
+    let css = "body{margin:0;font-size:20px;line-height:30px}b{font-weight:400}\
+               i{display:inline-block;width:20px;height:60px}";
+    let dom = DomHandle::new(
+        &format!("<!DOCTYPE html><style>{css}</style><body>{html}"),
+        "https://test.example/",
+    );
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let ids = dom.query_selector_all(".r").expect("valid selector");
+    assert_eq!(ids.len(), want.len(), "elements of {html}");
+    for (id, want) in ids.iter().zip(want) {
+        let node = dom.resolve_node_id(*id as u32).expect("live element");
+        let doc = dom.doc_for_test();
+        let r = crate::layout::geometry::bounding_rect_for_node(&doc.borrow(), node);
+        let got = [r.x, r.y, r.width, r.height];
+        let close = got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.02);
+        assert!(close, "{html}: got {got:?}, want {want:?}");
+    }
+}
+
+#[test]
+fn block_padding_and_border_extend_the_box_but_not_the_line() {
+    assert_rects(
+        "<div class=r>a <b class=r style='border:3px solid;padding:2px 4px'>c</b></div>",
+        &[[0.0, 0.0, 800.0, 30.0], [16.46, -4.0, 23.84, 37.0]],
+    );
+}
+
+#[test]
+fn an_atomic_child_does_not_change_the_height_of_its_inline_parent() {
+    assert_rects(
+        "a <b class=r style='padding:4px'><i></i></b>",
+        &[[16.46, 35.0, 28.0, 35.0]],
+    );
+}
+
+#[test]
+fn superscript_applies_to_nested_inlines_and_grows_the_line() {
+    assert_rects(
+        "<div class=r>a<sup><b class=r>1</b></sup></div>",
+        &[[0.0, 0.0, 800.0, 36.667], [11.26, 3.0, 9.317, 23.0]],
+    );
+}
+
+#[test]
+fn subscript_uses_the_parent_font_size() {
+    assert_rects(
+        "<div class=r>a<sub class=r>1</sub></div>",
+        &[[0.0, 0.0, 800.0, 36.0], [11.26, 9.0, 9.317, 23.0]],
+    );
+}
+
+#[test]
+fn an_inline_box_has_its_own_strut_around_smaller_text() {
+    assert_rects(
+        "<div class=r>a<span style='font-size:40px;line-height:80px'>\
+         <b class=r style='font-size:10px;line-height:10px'>q</b></span></div>",
+        &[[0.0, 0.0, 800.0, 80.0], [11.26, 44.0, 6.14, 14.0]],
+    );
+}
+
+#[test]
+fn a_start_edge_wraps_with_the_text_it_opens() {
+    assert_rects(
+        "<div style='width:50px'>aaa <b class=r style='padding:4px'>bbbb</b></div>",
+        &[[0.0, 27.0, 57.12, 35.0]],
+    );
+}
+
+#[test]
+fn a_relative_inline_contains_descendants_in_its_padding_box() {
+    assert_rects(
+        "a<span style='position:relative;top:7px;left:3px;border:2px solid;padding:3px'>q\
+         <u class=r style='position:absolute;left:0;top:0;width:3px;height:3px'></u></span>",
+        &[[16.26, 5.0, 3.0, 3.0]],
+    );
+}

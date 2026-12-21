@@ -208,9 +208,9 @@ fn atomic_inline_wrapper_uses_its_child_box() {
         (wrapper.2 - input.2).abs() < 0.5,
         "wrapper must take its child's width: {wrapper:?} vs {input:?}"
     );
-    assert!(
-        wrapper.1 <= input.1 + 0.5 && wrapper.1 + wrapper.3 >= input.1 + input.3 - 0.5,
-        "wrapper must contain its child vertically: {wrapper:?} vs {input:?}"
+    assert_eq!(
+        wrapper.3, 22.0,
+        "an inline box is as tall as its font, whatever its child's height: {wrapper:?}"
     );
 }
 
