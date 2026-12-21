@@ -39,6 +39,18 @@ impl<'a> Compiler<'a> {
         dst: u8,
         span: Span,
     ) -> Result<(), JsError> {
+        self.compile_named_class_into(class_id, dst, None, span)
+    }
+
+    // NamedEvaluation names an anonymous class before its static elements run, so a static
+    // `name` member still overrides `fn_name` and static initializers already observe it.
+    pub(crate) fn compile_named_class_into(
+        &mut self,
+        class_id: ClassId,
+        dst: u8,
+        fn_name: Option<Atom>,
+        span: Span,
+    ) -> Result<(), JsError> {
         let parent = self.cur;
         let arena = self.arena;
         let node = &arena.classes[class_id.0 as usize];
@@ -191,8 +203,9 @@ impl<'a> Compiler<'a> {
             self.emit_class_prototype(proto_reg, dst, span)?;
             let is_module_root =
                 self.funcs.len() == 1 && self.atoms.resolve(self.funcs[0].name) == Some("module");
-            let metadata_name = if class_name.is_some() || !is_module_root {
-                let atom = class_name.unwrap_or_else(|| self.atoms.intern(""));
+            let named = class_name.or(fn_name);
+            let metadata_name = if named.is_some() || !is_module_root {
+                let atom = named.unwrap_or_else(|| self.atoms.intern(""));
                 Some(atom)
             } else {
                 None

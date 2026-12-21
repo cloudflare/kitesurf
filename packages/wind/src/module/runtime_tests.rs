@@ -329,3 +329,102 @@ fn module_class_computed_key_await_evaluates_eagerly_under_defer() {
     load_typed(&mut rt, &mut r, &mut l, "entry", None);
     assert_eq!(eval_text(&mut r, "order"), "dep:v;entry;");
 }
+
+fn default_export(
+    rt: &mut ModuleRuntime,
+    r: &mut Realm,
+    l: &mut Loader,
+    index: usize,
+    src: &str,
+    probe: &str,
+) -> String {
+    let url = format!("default{index}");
+    let text = format!(
+        "globalThis.out = 'not run'; export default {src};\n\
+        import('./{url}').then((ns) => {{ const d = ns.default; out = String({probe}); }},\
+        (e) => {{ out = 'error ' + e; }});"
+    );
+    l.source(&url, &text);
+    load_typed(rt, r, l, &url, None);
+    eval_text(r, "out")
+}
+
+#[test]
+fn anonymous_default_exports_are_named_default() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let cases = [
+        (
+            "class { valueOf() { return 45; } }",
+            "d.name + new d().valueOf()",
+            "default45",
+        ),
+        (
+            "(class { valueOf() { return 45; } })",
+            "d.name + new d().valueOf()",
+            "default45",
+        ),
+        (
+            "(function () { return 99; })",
+            "d.name + ':' + d()",
+            "default:99",
+        ),
+        (
+            "(function* () { return 24601; })",
+            "d.name + d().next().value",
+            "default24601",
+        ),
+        (
+            "(() => 1)",
+            "d.name + ':' + d() + ':' + typeof d",
+            "default:1:function",
+        ),
+        (
+            "(async function () {})",
+            "d.name + ':' + (d() instanceof Promise)",
+            "default:true",
+        ),
+        (
+            "class { static x = this.name; }",
+            "d.name + ':' + d.x",
+            "default:default",
+        ),
+        (
+            "(class { static x = this.name; })",
+            "d.name + ':' + d.x",
+            "default:default",
+        ),
+    ];
+    let mut got = Vec::new();
+    for (index, (src, probe, _)) in cases.iter().enumerate() {
+        got.push(default_export(&mut rt, &mut r, &mut l, index, src, probe));
+    }
+    let want: Vec<&str> = cases.iter().map(|case| case.2).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn default_exports_keep_explicit_and_static_names() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let cases = [
+        ("class cName {}", "cName"),
+        ("(class cName {})", "cName"),
+        ("(function fName() {})", "fName"),
+        ("(function* gName() {})", "gName"),
+        ("function fName() {}", "fName"),
+        ("class { static name() { return 'm'; } }", "m"),
+        ("(class { static name() { return 'm'; } })", "m"),
+        ("class { static ['name']() { return 'c'; } }", "c"),
+        ("(class { static ['name']() { return 'c'; } })", "c"),
+        ("(class cName { static name() { return 'm'; } })", "m"),
+        ("class { static name = 'f'; }", "f"),
+        ("(class { static name = 'f'; })", "f"),
+        ("(0, function () {})", ""),
+    ];
+    let probe = "typeof d.name === 'function' ? d.name() : d.name";
+    let mut got = Vec::new();
+    for (index, (src, _)) in cases.iter().enumerate() {
+        got.push(default_export(&mut rt, &mut r, &mut l, index, src, probe));
+    }
+    let want: Vec<&str> = cases.iter().map(|case| case.1).collect();
+    assert_eq!(got, want);
+}

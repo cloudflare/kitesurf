@@ -141,7 +141,7 @@ impl<'a> Compiler<'a> {
                 }
                 ModItem::DefaultClass(class, name) => {
                     let target = name.unwrap_or(default_atom);
-                    self.emit_module_class(*class, target, *name, span)?;
+                    self.emit_module_class(*class, target, span)?;
                 }
                 ModItem::DefaultFunction | ModItem::Skip => {}
             }
