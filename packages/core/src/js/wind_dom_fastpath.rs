@@ -424,7 +424,29 @@ fn read_property(vm: &mut Vm, nid: u32, op: u8) -> Option<Value> {
         OP_NEXT_SIBLING | OP_PREV_SIBLING => read_sibling(vm, nid, op),
         OP_NEXT_ELEM_SIBLING => read_element_sibling(vm, nid, Direction::Next),
         OP_PREV_ELEM_SIBLING => read_element_sibling(vm, nid, Direction::Previous),
+        OP_DOC_BODY | OP_DOC_HEAD => read_document_part(vm, op),
         _ => None,
+    }
+}
+
+fn read_document_part(vm: &mut Vm, op: u8) -> Option<Value> {
+    let tag = if op == OP_DOC_BODY { "BODY" } else { "HEAD" };
+    let found = with_source(|source| {
+        let mut accept = |source: &mut dyn FastPathSource, node: u32| -> Option<bool> {
+            if is_special(node) {
+                return None;
+            }
+            if source.node_type(node)? != 1 {
+                return Some(false);
+            }
+            Some(source.node_name(node)?.as_str() == tag)
+        };
+        find_descendant(source, DOCUMENT_NID, &mut accept)
+    })
+    .flatten()?;
+    match found {
+        Some(nid) => mint_node(vm, nid),
+        None => Some(Value::NULL),
     }
 }
 
@@ -486,6 +508,209 @@ fn attribute_has_inner(handle: HostHandle, name: &str) -> Option<bool> {
     let found = with_source(|source| source.attribute(nid, name)).flatten()?;
     count_hit(OP_HAS_ATTRIBUTE);
     Some(found.is_some())
+}
+
+const MAX_WALK_NODES: usize = 8192;
+
+fn find_descendant(
+    source: &mut dyn FastPathSource,
+    root: u32,
+    accept: &mut dyn FnMut(&mut dyn FastPathSource, u32) -> Option<bool>,
+) -> Option<Option<u32>> {
+    let mut node = match source.first_child(root)? {
+        Some(node) => node,
+        None => return Some(None),
+    };
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if steps > MAX_WALK_NODES {
+            return None;
+        }
+        if accept(source, node)? {
+            return Some(Some(node));
+        }
+        if let Some(child) = source.first_child(node)? {
+            node = child;
+            continue;
+        }
+        loop {
+            steps += 1;
+            if steps > MAX_WALK_NODES {
+                return None;
+            }
+            if let Some(sibling) = source.next_sibling(node)? {
+                node = sibling;
+                break;
+            }
+            let Some(parent) = source.parent(node)? else {
+                return Some(None);
+            };
+            if parent == root {
+                return Some(None);
+            }
+            if parent == node {
+                return None;
+            }
+            node = parent;
+        }
+    }
+}
+
+fn arg_string(vm: &Vm, args: &[Value]) -> Option<String> {
+    let id = args.first()?.as_string()?;
+    Some(String::from_utf16_lossy(&vm.heap.string_code_units(id)))
+}
+
+fn host_handle_of(vm: &Vm, value: Value) -> Option<HostHandle> {
+    let id = value.as_object()?;
+    if !vm.heap.is_live(id) {
+        return None;
+    }
+    let header = vm.heap.header(id);
+    (header.kind == wind::heap::ObjectKind::Host).then(|| header.host_handle())
+}
+
+fn contains_walk(source: &mut dyn FastPathSource, root: u32, start: u32) -> Option<bool> {
+    let mut node = start;
+    for _ in 0..MAX_WALK_NODES {
+        if node == root {
+            return Some(true);
+        }
+        let Some(parent) = source.parent(node)? else {
+            return Some(false);
+        };
+        if parent == node {
+            return Some(false);
+        }
+        node = parent;
+    }
+    None
+}
+
+fn read_contains(vm: &mut Vm, handle: HostHandle, args: &[Value]) -> Option<Value> {
+    let arg = *args.first()?;
+    let nid = resolve_node_op(handle, OP_CONTAINS)?;
+    if arg.is_nullish() {
+        count_hit(OP_CONTAINS);
+        return Some(Value::FALSE);
+    }
+    let other = host_handle_of(vm, arg)?;
+    let verdict = brand_verdict(other).unwrap_or_else(|| brand_check(other));
+    if verdict < 0 {
+        return None;
+    }
+    let other_nid = verdict as u32;
+    if is_special(other_nid) {
+        return None;
+    }
+    let found = with_source(|source| contains_walk(source, nid, other_nid)).flatten()?;
+    count_hit(OP_CONTAINS);
+    Some(if found { Value::TRUE } else { Value::FALSE })
+}
+
+fn read_get_element_by_id(vm: &mut Vm, handle: HostHandle, id: &str) -> Option<Value> {
+    if node_for(handle)? != DOCUMENT_NID {
+        return None;
+    }
+    ensure_valid(OP_DOC_GET_ELEMENT_BY_ID);
+    if deopted(OP_DOC_GET_ELEMENT_BY_ID) {
+        return None;
+    }
+    let found = if id.is_empty() {
+        None
+    } else {
+        with_source(|source| {
+            let mut accept = |source: &mut dyn FastPathSource, node: u32| -> Option<bool> {
+                if is_special(node) {
+                    return None;
+                }
+                if source.node_type(node)? != 1 {
+                    return Some(false);
+                }
+                Some(matches!(source.attribute(node, "id")?, Some(value) if value == id))
+            };
+            find_descendant(source, DOCUMENT_NID, &mut accept)
+        })
+        .flatten()?
+    };
+    let value = match found {
+        Some(nid) => mint_node(vm, nid)?,
+        None => Value::NULL,
+    };
+    count_hit(OP_DOC_GET_ELEMENT_BY_ID);
+    Some(value)
+}
+
+fn counted(f: impl FnOnce() -> Option<Value>) -> Option<Value> {
+    let out = f();
+    if out.is_none() {
+        count_fallback();
+    }
+    out
+}
+
+/// Calls a fast-path DOM method through the bound source.
+pub fn try_fast_call(vm: &mut Vm, handle: HostHandle, key: &str, args: &[Value]) -> Option<Value> {
+    match key {
+        "getAttribute" => match arg_string(vm, args) {
+            Some(name) => try_fast_get_attribute(vm, handle, &name),
+            None => {
+                count_fallback();
+                None
+            }
+        },
+        "hasAttribute" => match arg_string(vm, args) {
+            Some(name) => try_fast_has_attribute(handle, &name).map(|found| {
+                if found {
+                    Value::TRUE
+                } else {
+                    Value::FALSE
+                }
+            }),
+            None => {
+                count_fallback();
+                None
+            }
+        },
+        "contains" => counted(|| read_contains(vm, handle, args)),
+        "getElementById" => counted(|| {
+            let id = arg_string(vm, args)?;
+            read_get_element_by_id(vm, handle, &id)
+        }),
+        _ => None,
+    }
+}
+
+/// Returns the op for a selector method that the fast path gates and leaves to V8.
+pub fn fastpath_method_gate(handle: HostHandle, key: &str) -> Option<u8> {
+    if !matches!(
+        key,
+        "querySelector" | "querySelectorAll" | "matches" | "closest"
+    ) {
+        return None;
+    }
+    let nid = node_for(handle)?;
+    let op = if nid == DOCUMENT_NID {
+        doc_op_for_key(key)?
+    } else {
+        op_for_key(key)?
+    };
+    ensure_valid(op);
+    if deopted(op) || (nid != DOCUMENT_NID && is_special(nid)) {
+        return None;
+    }
+    Some(op)
+}
+
+/// Records a fast-path hit for `op` from a gated V8 method call.
+pub fn fastpath_record_hit(op: u8) {
+    count_hit(op);
+}
+
+/// Records a fast-path fallback from a gated V8 method call.
+pub fn fastpath_record_fallback() {
+    count_fallback();
 }
 
 #[cfg(test)]

@@ -227,6 +227,9 @@ impl V8HostCallbacks for V8Host {
         let shared = self.shared.clone();
         let (value_js, desc) = get_v8_property(vm, &shared, &target, &key_js)?;
         let info = prop_info(&shared, &value_js, &desc);
+        if info.ran_js {
+            crate::js::wind_dom_fastpath::arm_v8_ran();
+        }
         if info.is_fn && info.fn_slot != 0 && !self.is_global(slot) {
             shared
                 .borrow_mut()
@@ -274,6 +277,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::set(&target, &key_js, &value_js)
         };
+        crate::js::wind_dom_fastpath::arm_v8_ran();
         result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
@@ -303,6 +307,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::set(&target, &key, &value_js)
         };
+        crate::js::wind_dom_fastpath::arm_v8_ran();
         result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
@@ -340,6 +345,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::apply(&function, &this_js, &array)
         };
+        crate::js::wind_dom_fastpath::arm_v8_ran();
         match result {
             Ok(value) => Ok(v8_to_wind(vm, &self.shared, &value)),
             Err(error) => Err(v8_error_to_wind(vm, &self.shared, &error)),
@@ -380,6 +386,7 @@ impl V8HostCallbacks for V8Host {
                 None => Reflect::construct(&function, &array),
             }
         };
+        crate::js::wind_dom_fastpath::arm_v8_ran();
         match result {
             Ok(value) => Ok(v8_to_wind(vm, &self.shared, &value)),
             Err(error) => Err(v8_error_to_wind(vm, &self.shared, &error)),
@@ -482,6 +489,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::delete_property(object, &key_js)
         };
+        crate::js::wind_dom_fastpath::arm_v8_ran();
         result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
@@ -569,6 +577,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::define_property(object, &key_js, &descriptor)
         };
+        crate::js::wind_dom_fastpath::arm_v8_ran();
         result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
@@ -605,6 +614,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::set_prototype_of(object, &proto_js)
         };
+        crate::js::wind_dom_fastpath::arm_v8_ran();
         result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
@@ -644,6 +654,49 @@ impl V8HostCallbacks for V8Host {
         super::dom::with_shared(shared, || {
             crate::js::wind_dom_fastpath::try_fast_get(vm, HostHandle::new(slot), &key)
         })
+    }
+
+    fn dom_fast_call(
+        &mut self,
+        vm: &mut Vm,
+        key_id: u32,
+        recv: Value,
+        args: &[Value],
+    ) -> Option<Result<Value, JsError>> {
+        let key = {
+            let shared = self.shared.borrow();
+            let index = (key_id as usize).checked_sub(1)?;
+            let text = shared.keys.get(index)?;
+            if !crate::js::wind_dom_fastpath::is_fast_key(text) {
+                return None;
+            }
+            text.clone()
+        };
+        let id = recv.as_object()?;
+        if !vm.heap.is_live(id) {
+            return None;
+        }
+        let header = vm.heap.header(id);
+        if header.kind != wind::heap::ObjectKind::Host {
+            return None;
+        }
+        let slot = header.host_handle().raw();
+        let handle = HostHandle::new(slot);
+        let shared = self.shared.clone();
+        if let Some(value) = super::dom::with_shared(shared.clone(), || {
+            crate::js::wind_dom_fastpath::try_fast_call(vm, handle, &key, args)
+        }) {
+            return Some(Ok(value));
+        }
+        let op = super::dom::with_shared(shared, || {
+            crate::js::wind_dom_fastpath::fastpath_method_gate(handle, &key)
+        })?;
+        let result = V8HostCallbacks::call_method(self, vm, slot, key_id, recv, args);
+        match &result {
+            Ok(_) => crate::js::wind_dom_fastpath::fastpath_record_hit(op),
+            Err(_) => crate::js::wind_dom_fastpath::fastpath_record_fallback(),
+        }
+        Some(result)
     }
 
     fn on_promise_rejection(&mut self, vm: &mut Vm, promise: ObjectId, op: RejectionOp) {

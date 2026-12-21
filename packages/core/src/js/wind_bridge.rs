@@ -68,7 +68,7 @@ pub struct HostOwnDesc {
     pub desc: Option<PropDesc>,
     pub ran_js: bool,
 }
-
+type FastCall = Option<Result<Value, JsError>>;
 /// V8 host callbacks mapped one-to-one to Kitesurf's `__ks_v8_*` imports.
 /// Backends own V8 value conversion and host-object caching; the bridge owns
 /// key interning, lease records, writeback, and HostHooks routing.
@@ -193,6 +193,10 @@ pub trait V8HostCallbacks {
     fn on_swept(&mut self, _slot: u32) {}
     /// Optional branded DOM fast-path read wired by the core integration.
     fn dom_fast_get(&mut self, _vm: &mut Vm, _slot: u32, _key_id: u32) -> Option<Value> {
+        None
+    }
+    /// Answers a branded DOM fast-path method call, or returns `None` for the slow path.
+    fn dom_fast_call(&mut self, _v: &mut Vm, _key: u32, _rcv: Value, _args: &[Value]) -> FastCall {
         None
     }
     /// Forwards a promise rejection state change to the V8 host.
@@ -729,15 +733,15 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         args: &[Value],
     ) -> Option<Result<Value, JsError>> {
         let key_id = self.key_id_for(vm, key)?;
-        let slot = h.raw();
-        let cached = self.dom.lookup(slot, key_id, self.epoch);
-        let flushed = self.flush_dirty_leases(vm);
-        if let Err(error) = flushed {
+        if let Err(error) = self.flush_dirty_leases(vm) {
             return Some(Err(error));
         }
-        let result = match cached {
+        if let Some(fast) = self.backend.dom_fast_call(vm, key_id, recv, args) {
+            return Some(self.finish_v8(vm, fast));
+        }
+        let result = match self.dom.lookup(h.raw(), key_id, self.epoch) {
             Some(fn_slot) => self.backend.call(vm, fn_slot, recv, args),
-            None => match self.backend.get_prop(vm, slot, key_id) {
+            None => match self.backend.get_prop(vm, h.raw(), key_id) {
                 Err(error) => return Some(self.finish_v8(vm, Err(error))),
                 Ok((_, info)) if info.is_fn && info.fn_slot != 0 => {
                     self.backend.call(vm, info.fn_slot, recv, args)

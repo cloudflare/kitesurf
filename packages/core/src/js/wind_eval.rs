@@ -478,7 +478,7 @@ pub fn format_js_error_at(error: &JsError, source: &str, url: &str) -> String {
     FormattedError::at_source(error, source, url).stack
 }
 
-fn line_column(source: &str, offset: usize) -> (usize, usize) {
+pub(crate) fn line_column(source: &str, offset: usize) -> (usize, usize) {
     let bytes = source.as_bytes();
     let end = offset.min(bytes.len());
     let mut line = 1usize;

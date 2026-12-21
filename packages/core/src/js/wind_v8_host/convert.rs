@@ -11,7 +11,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wind::builtins::bigint_ops;
 use wind::host::{HostHandle, HostHooks, PropDesc};
 use wind::value::{ObjectId, StringId, SymbolId, Value};
-use wind::vm::{Vm, get_element, get_own_property_desc, get_property, set_element};
+use wind::vm::{Vm, get_element, get_property, set_element};
 
 use super::backend::V8Host;
 use super::handles::{wind_error_intrinsic, SharedRef, V8_ERROR_NAMES};
@@ -83,6 +83,11 @@ fn wind_intrinsic_to_v8(
     }
     if vm.intrinsics.regexp_proto == Some(id) {
         return v8_global_proto("RegExp");
+    }
+    if vm.heap.kind_of(id) == wind::heap::ObjectKind::NativeFn {
+        if let Some(method) = proxy_traps::function_prototype_method(vm, host, shared, id) {
+            return Some(method);
+        }
     }
     if vm.heap.header(id).flags & wind::heap::FLAG_IS_PROTO == 0 {
         return None;
@@ -617,19 +622,6 @@ pub(super) fn wind_to_v8_in(
     proxy_for_value(vm, host, shared, value, kind)
 }
 
-pub(super) fn function_has_prototype(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    shared: &SharedRef,
-    value: Value,
-) -> bool {
-    let key = key_to_wind(vm, host, shared, &JsValue::from_str("prototype"));
-    get_own_property_desc(vm, host, value, key)
-        .ok()
-        .flatten()
-        .is_some()
-}
-
 fn proxy_for_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -653,7 +645,15 @@ fn proxy_for_value(
         shared.borrow_mut().proxy_by_value.remove(&bits);
     }
     let handler = ensure_proxy_handler(shared);
-    let target = proxy_target_value(vm, host, shared, value, kind);
+    let target = proxy_target_value(kind);
+    if matches!(
+        kind,
+        wind::heap::ObjectKind::Closure
+            | wind::heap::ObjectKind::NativeFn
+            | wind::heap::ObjectKind::BoundFn
+    ) {
+        proxy_traps::sync_function_shell_meta(vm, host, shared, &target, value, None);
+    }
     let object: &Object = handler.unchecked_ref();
     let proxy = js_sys::Proxy::new(&target, object);
     let proxy_value: JsValue = proxy.into();
@@ -663,20 +663,12 @@ fn proxy_for_value(
     proxy_value
 }
 
-fn proxy_target_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    shared: &SharedRef,
-    value: Value,
-    kind: wind::heap::ObjectKind,
-) -> JsValue {
+fn proxy_target_value(kind: wind::heap::ObjectKind) -> JsValue {
     match kind {
         wind::heap::ObjectKind::Array => JsValue::from(Array::new()),
         wind::heap::ObjectKind::Closure
         | wind::heap::ObjectKind::NativeFn
-        | wind::heap::ObjectKind::BoundFn => {
-            proxy_traps::function_proxy_target(function_has_prototype(vm, host, shared, value))
-        }
+        | wind::heap::ObjectKind::BoundFn => proxy_traps::function_proxy_target(),
         _ => JsValue::from(Object::new()),
     }
 }
@@ -843,7 +835,21 @@ fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue, receiver: &JsV
             return wind_to_v8_in(vm, &mut host, shared, out, 0);
         }
         if proxy_traps::is_wind_callable(vm, out) {
-            return proxy_traps::bound_method(vm, &mut host, shared, value, out, target);
+            if let Some(id) = out.as_object() {
+                if let Some(intrinsic) = wind_intrinsic_to_v8(vm, &mut host, shared, out, id) {
+                    return intrinsic;
+                }
+            }
+            let name_hint = key.as_string();
+            return proxy_traps::bound_method(
+                vm,
+                &mut host,
+                shared,
+                value,
+                out,
+                target,
+                name_hint.as_deref(),
+            );
         }
         wind_to_v8_in(vm, &mut host, shared, out, 0)
     })
@@ -866,6 +872,31 @@ fn proxy_set(
         let receiver_wind = v8_to_wind_in(vm, &mut host, shared, receiver, 0);
         let ok = if receiver_wind.to_bits() == value.to_bits() {
             set_element(vm, &mut host, value, key_wind, val_wind, false).unwrap_or(false)
+        } else if receiver.is_object() || receiver.is_function() {
+            let bridge_receiver = shared.borrow().proxy_wind_value(receiver).is_some();
+            if bridge_receiver {
+                proxy_traps::reflect_call(
+                    vm,
+                    &mut host,
+                    "set",
+                    &[value, key_wind, val_wind, receiver_wind],
+                )
+                .and_then(|result| result.as_bool())
+                .unwrap_or(false)
+            } else {
+                proxy_traps::set_with_v8_receiver(
+                    vm,
+                    &mut host,
+                    shared,
+                    value,
+                    key,
+                    key_wind,
+                    val,
+                    val_wind,
+                    receiver,
+                    receiver_wind,
+                )
+            }
         } else {
             proxy_traps::reflect_call(
                 vm,
@@ -878,41 +909,6 @@ fn proxy_set(
         };
         JsValue::from_bool(ok)
     })
-}
-
-fn set_field(object: &Object, name: &str, value: &JsValue) {
-    let _ = Reflect::set(object, &JsValue::from_str(name), value);
-}
-
-pub(super) fn descriptor_to_v8(
-    desc: PropDesc,
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    shared: &SharedRef,
-) -> JsValue {
-    let object = Object::new();
-    if let Some(value) = desc.value {
-        let v8 = wind_to_v8_in(vm, host, shared, value, 0);
-        set_field(&object, "value", &v8);
-    }
-    if let Some(get) = desc.get {
-        let v8 = wind_to_v8_in(vm, host, shared, get, 0);
-        set_field(&object, "get", &v8);
-    }
-    if let Some(set) = desc.set {
-        let v8 = wind_to_v8_in(vm, host, shared, set, 0);
-        set_field(&object, "set", &v8);
-    }
-    if let Some(writable) = desc.writable {
-        set_field(&object, "writable", &JsValue::from_bool(writable));
-    }
-    if let Some(enumerable) = desc.enumerable {
-        set_field(&object, "enumerable", &JsValue::from_bool(enumerable));
-    }
-    if let Some(configurable) = desc.configurable {
-        set_field(&object, "configurable", &JsValue::from_bool(configurable));
-    }
-    object.into()
 }
 
 fn proxy_get_proto(shared: &SharedRef, target: &JsValue) -> JsValue {

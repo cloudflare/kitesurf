@@ -10,7 +10,7 @@ use wind::error::{ErrorKind, JsError};
 
 use super::backend::js_error_from_v8;
 use super::handles::SharedRef;
-use crate::js::wind_eval::FormattedError;
+use crate::js::wind_eval::{FormattedError, line_column};
 
 #[derive(Clone, Debug)]
 pub(crate) struct RuntimeError {
@@ -39,14 +39,32 @@ impl RuntimeError {
     }
 
     fn build(error: &JsError, source: Option<(&str, &str)>, v8_error: Option<JsValue>) -> Self {
+        let located = source.and_then(|(text, _)| {
+            error
+                .span
+                .map(|span| line_column(text, span.start as usize))
+        });
+        let message = match located {
+            Some((line, column)) if error.kind == ErrorKind::SyntaxError => {
+                format!("{} (line {line}, column {column})", error.message)
+            }
+            _ => error.message.clone(),
+        };
+        let described = JsError {
+            kind: error.kind,
+            message: message.clone(),
+            span: error.span,
+        };
         let stack = match source {
-            Some((source, url)) => FormattedError::at_source(error, source, url).stack,
-            None => FormattedError::from_js_error(error).stack,
+            Some((text, url)) if !url.is_empty() => {
+                FormattedError::at_source(&described, text, url).stack
+            }
+            _ => FormattedError::from_js_error(&described).stack,
         };
         Self {
             kind: error.kind,
             stack,
-            message: error.message.clone(),
+            message,
             v8_error,
         }
     }

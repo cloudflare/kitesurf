@@ -116,6 +116,19 @@ pub(crate) fn eval_source_in(
     source: &str,
     is_module: bool,
 ) -> Result<Value, JsError> {
+    eval_source_in_named(vm, host, code, source, is_module, None)
+}
+
+/// Compiles and runs `source` in `vm` with an optional script `url`.
+pub(crate) fn eval_source_in_named(
+    vm: &mut Vm,
+    host: &mut WindBridgeHost<V8Host>,
+    code: Option<&mut CodeStore>,
+    source: &str,
+    is_module: bool,
+    url: Option<&str>,
+) -> Result<Value, JsError> {
+    let first_chunk = vm.chunks.len();
     let cached = if let Some(store) = code {
         match store.get_or_compile(source, is_module) {
             Ok(bundle) => load_bundle_into_vm(&bundle, vm).ok(),
@@ -126,12 +139,15 @@ pub(crate) fn eval_source_in(
     };
     let value = match cached {
         Some(chunk) => {
+            if let Some(name) = url {
+                vm.chunks.set_source_url(first_chunk, name);
+            }
             let this = vm
                 .global_object
                 .map_or(Value::UNDEFINED, Value::from_object);
             vm.execute_chunk(chunk, this, &[], host)?
         }
-        None => eval_direct(vm, host, source, is_module)?,
+        None => eval_direct(vm, host, source, is_module, url)?,
     };
     drain_in(vm, host)?;
     Ok(value)
@@ -142,16 +158,21 @@ fn eval_direct(
     host: &mut WindBridgeHost<V8Host>,
     source: &str,
     is_module: bool,
+    url: Option<&str>,
 ) -> Result<Value, JsError> {
     if !is_module {
-        return vm.eval_source(source, host);
+        return vm.eval_source_named(host, source, url);
     }
+    let first_chunk = vm.chunks.len();
     let this = vm
         .global_object
         .map_or(Value::UNDEFINED, Value::from_object);
     let program = wind::parser::parse_module(source, &mut vm.atoms)?;
     let chunk =
         wind::compiler::compile_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?;
+    if let Some(name) = url {
+        vm.chunks.set_source_url(first_chunk, name);
+    }
     vm.execute_chunk(chunk, this, &[], host)
 }
 

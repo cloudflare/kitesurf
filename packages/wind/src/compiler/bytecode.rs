@@ -604,7 +604,7 @@ impl ChunkArena {
     }
 
     /// Assigns `url` to every chunk pushed at or after 0-based index `first`.
-    pub(crate) fn set_source_url(&mut self, first: usize, url: &str) {
+    pub fn set_source_url(&mut self, first: usize, url: &str) {
         for chunk in self.chunks.iter_mut().skip(first) {
             chunk.source_url = Some(url.to_owned());
         }

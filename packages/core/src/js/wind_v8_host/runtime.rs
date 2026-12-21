@@ -22,7 +22,7 @@ use super::backend::V8Host;
 use super::handles::{SharedRef, VmLease, VmSwap, discard_parked_vm, with_active_vm};
 use super::realm::{
     RealmHandle, V8Realm, build_realm, convert_in, convert_out, drain_in, eval_source_in,
-    marshal_in, with_realm,
+    eval_source_in_named, marshal_in, with_realm,
 };
 use crate::js::wind_bridge::WindBridgeHost;
 
@@ -260,9 +260,8 @@ pub(crate) fn set_promise_rejection_hook(hook: Option<JsValue>) {
 pub(crate) fn eval_page(src: &str, url: Option<&str>) -> Result<JsValue, RuntimeError> {
     let handle = with_runtime(|runtime| Ok(runtime.page.clone()))?;
     with_realm(&handle, |vm, host, shared, code| {
-        let value = eval_source_in(vm, host, code, src, false).map_err(|error| match url {
-            Some(url) => RuntimeError::from_js(&error, Some((src, url)), Some(shared)),
-            None => RuntimeError::from_js(&error, None, Some(shared)),
+        let value = eval_source_in_named(vm, host, code, src, false, url).map_err(|error| {
+            RuntimeError::from_js(&error, Some((src, url.unwrap_or(""))), Some(shared))
         })?;
         let out = convert_out(vm, shared, value);
         let _ = vm.reclaim_atoms(eval_reclaim_threshold());

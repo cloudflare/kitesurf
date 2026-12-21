@@ -9,18 +9,18 @@ use std::cell::RefCell;
 use js_sys::{Array, Function, Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 use wind::host::{HostHooks, PropDesc};
-use wind::value::Value;
+use wind::value::{ObjectId, Value};
 use wind::vm::{
     Vm, define_own_property, delete_element, get_own_property_desc, get_property, has_element,
     is_extensible, own_property_keys, prevent_extensions,
 };
 
 use super::convert::{
-    convert_args, descriptor_to_v8, ensure_closure_meta, function_has_prototype, global_value,
-    key_to_wind, make_closure, make_closure2, make_fallible_closure, nested_host, prop_named,
-    proxy_value_for_target, set_trap, v8_to_wind_in, wind_to_v8_in,
+    convert_args, ensure_closure_meta, global_value, key_to_wind, make_closure, make_closure2,
+    make_fallible_closure, nested_host, prop_named, proxy_value_for_target, set_trap,
+    v8_to_wind_in, wind_to_v8_in,
 };
-use super::handles::{SharedRef, with_active_vm};
+use super::handles::{SharedRef, VmSwap, with_active_vm};
 
 thread_local! {
     static METHOD_TRAMPOLINES: RefCell<js_sys::WeakMap<JsValue, JsValue>> =
@@ -84,7 +84,12 @@ fn cache_method_trampoline(target: &JsValue, fn_value: Value, wrapper: &JsValue)
     });
 }
 
-fn trampoline_get(shared: &SharedRef, fn_value: Value, key: &JsValue) -> JsValue {
+fn trampoline_get(
+    shared: &SharedRef,
+    fn_value: Value,
+    key: &JsValue,
+    name_hint: Option<&str>,
+) -> JsValue {
     if let Some(name) = key.as_string() {
         if matches!(name.as_str(), "call" | "apply" | "bind" | "toString") {
             let proto = shared.borrow().v8_function_proto.clone();
@@ -101,7 +106,15 @@ fn trampoline_get(shared: &SharedRef, fn_value: Value, key: &JsValue) -> JsValue
         ensure_closure_meta(vm, &mut host, fn_value, key, key_wind);
         let out =
             wind::vm::get_element(vm, &mut host, fn_value, key_wind).unwrap_or(Value::UNDEFINED);
-        wind_to_v8_in(vm, &mut host, shared, out, 0)
+        let converted = wind_to_v8_in(vm, &mut host, shared, out, 0);
+        if key.as_string().as_deref() == Some("name") {
+            if let Some(hint) = name_hint {
+                if converted.as_string().is_some_and(|value| value.is_empty()) {
+                    return JsValue::from_str(hint);
+                }
+            }
+        }
+        converted
     })
 }
 
@@ -147,6 +160,46 @@ fn trampoline_construct(shared: &SharedRef, fn_value: Value, args: &JsValue) -> 
     })
 }
 
+pub(super) fn sync_function_shell_meta(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shared: &SharedRef,
+    shell: &JsValue,
+    fn_value: Value,
+    name_hint: Option<&str>,
+) {
+    let Some(shell_obj) = shell.dyn_ref::<Object>() else {
+        return;
+    };
+    for key_name in ["length", "name"] {
+        let key_js = JsValue::from_str(key_name);
+        let key_wind = key_to_wind(vm, &mut *host, shared, &key_js);
+        ensure_closure_meta(vm, &mut *host, fn_value, &key_js, key_wind);
+        let Ok(Some(desc)) = get_own_property_desc(vm, &mut *host, fn_value, key_wind) else {
+            continue;
+        };
+        let mirror = descriptor_to_v8(desc, vm, &mut *host, shared);
+        if key_name == "name" {
+            if let Some(hint) = name_hint {
+                let current = Reflect::get(&mirror, &JsValue::from_str("value"))
+                    .unwrap_or(JsValue::UNDEFINED);
+                if current.is_undefined()
+                    || current.as_string().is_some_and(|value| value.is_empty())
+                {
+                    let _ = Reflect::set(
+                        &mirror,
+                        &JsValue::from_str("value"),
+                        &JsValue::from_str(hint),
+                    );
+                }
+            }
+        }
+        if let Some(mirror_obj) = mirror.dyn_ref::<Object>() {
+            let _ = Reflect::define_property(shell_obj, &key_js, mirror_obj);
+        }
+    }
+}
+
 pub(super) fn bound_method(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -154,15 +207,17 @@ pub(super) fn bound_method(
     holder: Value,
     fn_value: Value,
     target: &JsValue,
+    name_hint: Option<&str>,
 ) -> JsValue {
     if let Some(cached) = cached_method_trampoline(target, fn_value) {
         return cached;
     }
-    let constructible = function_has_prototype(vm, host, shared, fn_value);
-    let shell = function_proxy_target(constructible);
+    let shell = function_proxy_target();
+    sync_function_shell_meta(vm, host, shared, &shell, fn_value, name_hint);
     let handler = Object::new();
+    let hint = name_hint.map(str::to_owned);
     let s = shared.clone();
-    let get = make_closure(move |_t, k, _r| trampoline_get(&s, fn_value, &k));
+    let get = make_closure(move |_t, k, _r| trampoline_get(&s, fn_value, &k, hint.as_deref()));
     let s = shared.clone();
     let apply = make_fallible_closure(move |_t, this, args| {
         trampoline_apply(&s, fn_value, holder, &this, &args)
@@ -177,6 +232,31 @@ pub(super) fn bound_method(
     proxy
 }
 
+fn define_function_meta(target: &JsValue, length: f64, name: &str) {
+    let Some(object) = target.dyn_ref::<Object>() else {
+        return;
+    };
+    for (key_name, value) in [
+        ("length", JsValue::from_f64(length)),
+        ("name", JsValue::from_str(name)),
+    ] {
+        let descriptor = Object::new();
+        let _ = Reflect::set(&descriptor, &JsValue::from_str("value"), &value);
+        let _ = Reflect::set(&descriptor, &JsValue::from_str("writable"), &JsValue::FALSE);
+        let _ = Reflect::set(
+            &descriptor,
+            &JsValue::from_str("enumerable"),
+            &JsValue::FALSE,
+        );
+        let _ = Reflect::set(
+            &descriptor,
+            &JsValue::from_str("configurable"),
+            &JsValue::TRUE,
+        );
+        let _ = Reflect::define_property(object, &JsValue::from_str(key_name), &descriptor);
+    }
+}
+
 fn constructible_function_target() -> JsValue {
     if let Some(wrap) =
         crate::js::internals::get("wrapBoaFunction").and_then(|v| v.dyn_into::<Function>().ok())
@@ -187,12 +267,13 @@ fn constructible_function_target() -> JsValue {
             .unwrap_or(JsValue::UNDEFINED);
         if let Ok(target) = wrap.call3(&JsValue::UNDEFINED, &noop, &noop, &JsValue::from_f64(0.0)) {
             if target.is_function() {
+                define_function_meta(&target, 0.0, "");
                 return target;
             }
         }
     }
     let global = js_sys::global();
-    Reflect::get(&global, &JsValue::from_str("Array"))
+    let target = Reflect::get(&global, &JsValue::from_str("Array"))
         .ok()
         .and_then(|ctor| {
             let bind = Reflect::get(&ctor, &JsValue::from_str("bind")).ok()?;
@@ -202,36 +283,78 @@ fn constructible_function_target() -> JsValue {
             Reflect::apply(&bind, &ctor, &args).ok()
         })
         .filter(JsValue::is_function)
-        .unwrap_or(JsValue::NULL)
+        .unwrap_or(JsValue::NULL);
+    if target.is_function() {
+        define_function_meta(&target, 0.0, "");
+    }
+    target
 }
 
-fn bound_function_target() -> JsValue {
-    let function_proto = Reflect::get(&js_sys::global(), &JsValue::from_str("Function"))
-        .ok()
-        .and_then(|ctor| Reflect::get(&ctor, &JsValue::from_str("prototype")).ok())
-        .filter(JsValue::is_function);
-    if let Some(proto) = function_proto {
-        if let Some(bind) = Reflect::get(&proto, &JsValue::from_str("bind"))
-            .ok()
-            .and_then(|value| value.dyn_into::<Function>().ok())
-        {
-            let args = Array::of1(&JsValue::NULL);
-            if let Ok(target) = Reflect::apply(&bind, &proto, &args) {
-                if target.is_function() {
-                    return target;
-                }
-            }
-        }
-    }
+pub(super) fn function_proxy_target() -> JsValue {
     constructible_function_target()
 }
 
-pub(super) fn function_proxy_target(constructible: bool) -> JsValue {
-    if constructible {
-        constructible_function_target()
-    } else {
-        bound_function_target()
+pub(super) fn function_prototype_method(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shared: &SharedRef,
+    id: ObjectId,
+) -> Option<JsValue> {
+    let function_proto = vm.intrinsics.function_proto?;
+    let proto_value = Value::from_object(function_proto);
+    for (index, name) in ["call", "apply", "bind", "toString"].iter().enumerate() {
+        let atom = vm.atoms.intern(name);
+        let matched = wind::vm::get_property(vm, host, proto_value, atom)
+            .ok()
+            .and_then(|method| method.as_object())
+            == Some(id);
+        if !matched {
+            continue;
+        }
+        let state = shared.borrow();
+        return Some(match index {
+            0 => state.v8_function_call.clone(),
+            1 => state.v8_function_apply.clone(),
+            2 => state.v8_function_bind.clone(),
+            _ => state.v8_function_to_string.clone(),
+        });
     }
+    None
+}
+
+fn set_field(object: &Object, name: &str, value: &JsValue) {
+    let _ = Reflect::set(object, &JsValue::from_str(name), value);
+}
+
+pub(super) fn descriptor_to_v8(
+    desc: PropDesc,
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shared: &SharedRef,
+) -> JsValue {
+    let object = Object::new();
+    if let Some(value) = desc.value {
+        let v8 = wind_to_v8_in(vm, host, shared, value, 0);
+        set_field(&object, "value", &v8);
+    }
+    if let Some(get) = desc.get {
+        let v8 = wind_to_v8_in(vm, host, shared, get, 0);
+        set_field(&object, "get", &v8);
+    }
+    if let Some(set) = desc.set {
+        let v8 = wind_to_v8_in(vm, host, shared, set, 0);
+        set_field(&object, "set", &v8);
+    }
+    if let Some(writable) = desc.writable {
+        set_field(&object, "writable", &JsValue::from_bool(writable));
+    }
+    if let Some(enumerable) = desc.enumerable {
+        set_field(&object, "enumerable", &JsValue::from_bool(enumerable));
+    }
+    if let Some(configurable) = desc.configurable {
+        set_field(&object, "configurable", &JsValue::from_bool(configurable));
+    }
+    object.into()
 }
 
 fn desc_field(desc: &JsValue, name: &str) -> JsValue {
@@ -378,6 +501,155 @@ fn prune_stale_shell_key(shell: &Object, key: &JsValue) {
     }
 }
 
+fn v8_object(value: &JsValue) -> bool {
+    value.is_object() || value.is_function()
+}
+
+fn v8_desc_field(desc: &JsValue, name: &str) -> JsValue {
+    Reflect::get(desc, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
+}
+
+fn call_v8_setter(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    setter: &JsValue,
+    receiver: &JsValue,
+    val: &JsValue,
+) -> bool {
+    let Some(setter) = setter.dyn_ref::<Function>() else {
+        return false;
+    };
+    let args = Array::of1(val);
+    let result = {
+        let _swap = VmSwap::enter(vm, shared.clone());
+        Reflect::apply(setter, receiver, &args)
+    };
+    result.is_ok()
+}
+
+fn define_on_v8_receiver(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    receiver: &JsValue,
+    key: &JsValue,
+    val: &JsValue,
+) -> bool {
+    if !v8_object(receiver) {
+        return false;
+    }
+    let existing = {
+        let _swap = VmSwap::enter(vm, shared.clone());
+        let object: &Object = receiver.unchecked_ref();
+        Reflect::get_own_property_descriptor(object, key).unwrap_or(JsValue::UNDEFINED)
+    };
+    if existing.is_object() {
+        if Reflect::has(&existing, &JsValue::from_str("get")).unwrap_or(false)
+            || Reflect::has(&existing, &JsValue::from_str("set")).unwrap_or(false)
+        {
+            let setter = v8_desc_field(&existing, "set");
+            return call_v8_setter(vm, shared, &setter, receiver, val);
+        }
+        if !v8_desc_field(&existing, "writable").is_truthy() {
+            return false;
+        }
+        let result = {
+            let _swap = VmSwap::enter(vm, shared.clone());
+            Reflect::set(receiver, key, val)
+        };
+        return result.unwrap_or(false);
+    }
+    let descriptor = Object::new();
+    let _ = Reflect::set(&descriptor, &JsValue::from_str("value"), val);
+    let _ = Reflect::set(&descriptor, &JsValue::from_str("writable"), &JsValue::TRUE);
+    let _ = Reflect::set(
+        &descriptor,
+        &JsValue::from_str("enumerable"),
+        &JsValue::TRUE,
+    );
+    let _ = Reflect::set(
+        &descriptor,
+        &JsValue::from_str("configurable"),
+        &JsValue::TRUE,
+    );
+    let object: &Object = receiver.unchecked_ref();
+    let result = {
+        let _swap = VmSwap::enter(vm, shared.clone());
+        Reflect::define_property(object, key, &descriptor)
+    };
+    result.unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn set_with_v8_receiver(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shared: &SharedRef,
+    value: Value,
+    key: &JsValue,
+    key_wind: Value,
+    val: &JsValue,
+    val_wind: Value,
+    receiver: &JsValue,
+    receiver_wind: Value,
+) -> bool {
+    let mut current = value.as_object();
+    while let Some(id) = current {
+        if vm.heap.kind_of(id) == wind::heap::ObjectKind::Host {
+            let raw = vm.heap.header(id).host_handle().raw();
+            let v8_target = shared.borrow().lookup(raw);
+            let Some(v8_target) = v8_target else {
+                return false;
+            };
+            if !v8_object(&v8_target) {
+                return false;
+            }
+            let desc = {
+                let _swap = VmSwap::enter(vm, shared.clone());
+                let object: &Object = v8_target.unchecked_ref();
+                Reflect::get_own_property_descriptor(object, key).unwrap_or(JsValue::UNDEFINED)
+            };
+            if !desc.is_object() {
+                current = vm.heap.proto_of(id);
+                continue;
+            }
+            if Reflect::has(&desc, &JsValue::from_str("get")).unwrap_or(false)
+                || Reflect::has(&desc, &JsValue::from_str("set")).unwrap_or(false)
+            {
+                let setter = v8_desc_field(&desc, "set");
+                return call_v8_setter(vm, shared, &setter, receiver, val);
+            }
+            if !v8_desc_field(&desc, "writable").is_truthy() {
+                return false;
+            }
+            return define_on_v8_receiver(vm, shared, receiver, key, val);
+        }
+        match get_own_property_desc(vm, &mut *host, Value::from_object(id), key_wind)
+            .ok()
+            .flatten()
+        {
+            Some(desc) => {
+                if desc.get.is_some() || desc.set.is_some() {
+                    let Some(setter) = desc.set else {
+                        return false;
+                    };
+                    if !wind::vm::is_callable(vm, setter) {
+                        return false;
+                    }
+                    return vm
+                        .call_value(setter, receiver_wind, &[val_wind], &mut *host)
+                        .is_ok();
+                }
+                if desc.writable == Some(false) {
+                    return false;
+                }
+                return define_on_v8_receiver(vm, shared, receiver, key, val);
+            }
+            None => current = vm.heap.proto_of(id),
+        }
+    }
+    define_on_v8_receiver(vm, shared, receiver, key, val)
+}
+
 pub(super) fn proxy_has(shared: &SharedRef, target: &JsValue, key: &JsValue) -> JsValue {
     let Some(value) = proxy_value_for_target(shared, target) else {
         return JsValue::FALSE;
@@ -441,6 +713,48 @@ pub(super) fn proxy_own_keys(shared: &SharedRef, target: &JsValue) -> JsValue {
     })
 }
 
+fn prototype_descriptor_on_shell(
+    target: &JsValue,
+    desc: Option<PropDesc>,
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shared: &SharedRef,
+) -> JsValue {
+    let Some(shell) = target.dyn_ref::<Object>() else {
+        return JsValue::UNDEFINED;
+    };
+    let key = JsValue::from_str("prototype");
+    if let Some(desc) = desc {
+        let mirror = descriptor_to_v8(desc, vm, host, shared);
+        if let Some(mirror_obj) = mirror.dyn_ref::<Object>() {
+            let _ = Reflect::define_property(shell, &key, mirror_obj);
+        }
+        let updated =
+            Reflect::get_own_property_descriptor(shell, &key).unwrap_or(JsValue::UNDEFINED);
+        return if updated.is_object() { updated } else { mirror };
+    }
+    let slot = Reflect::get_own_property_descriptor(shell, &key).unwrap_or(JsValue::UNDEFINED);
+    if slot.is_object() && desc_field(&slot, "writable").is_truthy() {
+        let mirror = Object::new();
+        let _ = Reflect::set(&mirror, &JsValue::from_str("value"), &JsValue::UNDEFINED);
+        let _ = Reflect::set(&mirror, &JsValue::from_str("writable"), &JsValue::FALSE);
+        let _ = Reflect::set(&mirror, &JsValue::from_str("enumerable"), &JsValue::FALSE);
+        let _ = Reflect::set(&mirror, &JsValue::from_str("configurable"), &JsValue::FALSE);
+        let _ = Reflect::define_property(shell, &key, &mirror);
+        let updated =
+            Reflect::get_own_property_descriptor(shell, &key).unwrap_or(JsValue::UNDEFINED);
+        return if updated.is_object() {
+            updated
+        } else {
+            mirror.into()
+        };
+    }
+    if slot.is_object() {
+        return slot;
+    }
+    JsValue::UNDEFINED
+}
+
 pub(super) fn proxy_gopd(shared: &SharedRef, target: &JsValue, key: &JsValue) -> JsValue {
     let Some(value) = proxy_value_for_target(shared, target) else {
         return JsValue::UNDEFINED;
@@ -465,6 +779,9 @@ pub(super) fn proxy_gopd(shared: &SharedRef, target: &JsValue, key: &JsValue) ->
         let desc = get_own_property_desc(vm, &mut host, value, key_wind)
             .ok()
             .flatten();
+        if key.as_string().as_deref() == Some("prototype") && target.is_function() {
+            return prototype_descriptor_on_shell(target, desc, vm, &mut host, shared);
+        }
         let Some(desc) = desc else {
             if let Some(shell) = target.dyn_ref::<Object>() {
                 let slot =
