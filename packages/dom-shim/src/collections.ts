@@ -4736,9 +4736,46 @@ function filterByQualifiedName(candidates: Element[], qname: string): Element[] 
   return out;
 }
 
-function scopedQuerySelector(rootId: number, selector: unknown): Element | null {
-  const all = scopedQuerySelectorAll(rootId, selector);
-  return all.length > 0 ? all[0] : null;
+function selectorText(selectorArg: unknown): string {
+  if (typeof selectorArg === "string") return selectorArg;
+  try {
+    return String(selectorArg);
+  } catch {
+    throw new DOMException(
+      "Failed to execute 'querySelectorAll': selector argument is not a valid string",
+      "SyntaxError",
+    );
+  }
+}
+
+function invalidSelectorError(selector: string, err: unknown): DOMException {
+  // The wasm selector parser may throw any value, not just an Error, and the page must see the same
+  // SyntaxError for all of them.
+  const e = err as { message?: unknown } | null | undefined;
+  return new DOMException(
+    "Failed to execute 'querySelectorAll': '" +
+      selector +
+      "' is not a valid selector. " +
+      (e && e.message ? e.message : String(e)),
+    "SyntaxError",
+  );
+}
+
+function scopedQuerySelector(rootId: number, selectorArg: unknown): Element | null {
+  const selector = selectorText(selectorArg);
+  let id: number;
+  try {
+    id =
+      rootId === DOCUMENT_ID
+        ? dom.querySelector(selector)
+        : dom.querySelectorInSubtree(rootId, selector);
+  } catch (err) {
+    throw invalidSelectorError(selector, err);
+  }
+  // A selector with a pseudo-element names no element, but an invalid one must still throw, so
+  // this is checked only after the wasm parser has accepted it.
+  if (id < 0 || selectorHasPseudoElement(selector)) return null;
+  return elementFor(id);
 }
 
 const pseudoElementRegex =
@@ -4748,32 +4785,12 @@ export function selectorHasPseudoElement(selector: string): boolean {
 }
 
 function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListCls<Element> {
-  let selector: string;
-  if (typeof selectorArg === "string") {
-    selector = selectorArg;
-  } else {
-    try {
-      selector = String(selectorArg);
-    } catch {
-      throw new DOMException(
-        "Failed to execute 'querySelectorAll': selector argument is not a valid string",
-        "SyntaxError",
-      );
-    }
-  }
+  const selector = selectorText(selectorArg);
   if (selectorHasPseudoElement(selector)) {
     try {
       dom.querySelectorAll(selector);
     } catch (err) {
-      // The wasm selector parser may throw any value, not just an Error.
-      const e = err as { message?: unknown } | null | undefined;
-      throw new DOMException(
-        "Failed to execute 'querySelectorAll': '" +
-          selector +
-          "' is not a valid selector. " +
-          (e && e.message ? e.message : String(e)),
-        "SyntaxError",
-      );
+      throw invalidSelectorError(selector, err);
     }
     return makeStaticNodeList([]);
   }
@@ -4785,13 +4802,7 @@ function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListC
         : dom.querySelectorAllInSubtree(rootId, selector),
     );
   } catch (err) {
-    throw new DOMException(
-      "Failed to execute 'querySelectorAll': '" +
-        selector +
-        "' is not a valid selector. " +
-        (err && (err as Error).message ? (err as Error).message : String(err)),
-      "SyntaxError",
-    );
+    throw invalidSelectorError(selector, err);
   }
   const matches: Element[] = [];
   for (const id of ids) {

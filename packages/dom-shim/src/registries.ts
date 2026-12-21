@@ -149,6 +149,24 @@ export const elemNs = new Map<number, { qname: string; ns: string | null; viaNS?
 
 export const xmlOwned = new Set<number>();
 
+// XML fragments go through the HTML parser, and nodes from another document through createElement.
+// Both leave a prefix inside the wasm local name, which hides the local name the page sees.
+let wasmNamesHoldPrefix = false;
+
+export function noteWasmNameHoldsPrefix(): void {
+  wasmNamesHoldPrefix = true;
+}
+
+const PLAIN_TAG_NAME = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
+// A selector that finds every element the page may know by `name`, and possibly others. The wasm
+// node holds the name as given or in lower case, and `*` covers what a type selector cannot.
+export function tagNameSelector(name: string): string {
+  if (wasmNamesHoldPrefix || !PLAIN_TAG_NAME.test(name)) return "*";
+  const lower = name.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return lower === name ? name : name + "," + lower;
+}
+
 export const hostIdToDoc = new Map<number, DetachedDocument>();
 
 // Attrs hold their owner; wrapper keys preserve identity without rooting removed trees.
@@ -325,6 +343,7 @@ export function resetRegistries(): void {
   customValidity.clear();
   elemNs.clear();
   xmlOwned.clear();
+  wasmNamesHoldPrefix = false;
   hostIdToDoc.clear();
   elementOwnerIsHtml.clear();
   attrNs.clear();

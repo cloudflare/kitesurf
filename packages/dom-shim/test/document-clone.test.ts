@@ -195,6 +195,9 @@ class FakeDom {
     }
     return copyId;
   }
+  querySelectorInSubtree(): number {
+    return -1;
+  }
   querySelectorAllInSubtree(): number[] {
     return [];
   }

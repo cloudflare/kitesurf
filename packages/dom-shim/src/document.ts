@@ -40,6 +40,7 @@ import {
 import { applyDeclarativeShadowRoots } from "./element/shadow.js";
 import {
   elemNs,
+  tagNameSelector,
   xmlOwned,
   hostIdToDoc,
   elementOwnerIsHtml,
@@ -983,12 +984,14 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   getElementsByTagName(name: string): HtmlCollectionCls {
     const foreign = foreignDocumentMethod(this, "getElementsByTagName");
     if (foreign) return foreign.call(this, name);
-    // Filter `*` in JS: the wasm case-insensitive selector is wrong for
-    // non-ASCII tags (see Element.getElementsByTagName).
+    // The query only narrows the candidates: the name the page sees, with its prefix and case, is
+    // in elemNs rather than in the wasm node, so the filter still decides.
     const qname = String(name);
     return makeHtmlCollection(() => {
       try {
-        const cand = Array.from<Element>(scopedQuerySelectorAll(DOCUMENT_ID, "*"));
+        const cand = Array.from<Element>(
+          scopedQuerySelectorAll(DOCUMENT_ID, tagNameSelector(qname)),
+        );
         if (qname === "*") return cand;
         return filterByQualifiedName(cand, qname);
       } catch {
@@ -1003,7 +1006,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const ln = String(localName);
     return makeHtmlCollection(() => {
       try {
-        const cand = Array.from(scopedQuerySelectorAll(DOCUMENT_ID, "*"));
+        const cand = Array.from(scopedQuerySelectorAll(DOCUMENT_ID, tagNameSelector(ln)));
         return cand.filter((el) => {
           const elNs = el.namespaceURI || null;
           if (ns !== "*" && elNs !== ns) return false;

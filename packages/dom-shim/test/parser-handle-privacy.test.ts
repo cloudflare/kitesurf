@@ -60,6 +60,9 @@ const fake = vi.hoisted(() => {
     querySelectorAll(selector: string): number[] {
       return selector === "body" ? [2] : [];
     }
+    querySelectorInSubtree(_id: number, selector: string): number {
+      return selector === "b" ? 3 : -1;
+    }
     querySelectorAllInSubtree(_id: number, selector: string): number[] {
       return selector === "b" ? [3] : [];
     }

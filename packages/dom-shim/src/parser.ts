@@ -211,6 +211,36 @@ function normalizeParsedSubtree(parent: unknown): void {
   }
 }
 
+// Runs `query` with the selector's text and turns a wasm parse error into the DOMException the
+// page expects; a pseudo-element names no element, so it answers `none`.
+function runParsedQuery<T>(selectorArg: unknown, none: T, query: (selector: string) => T): T {
+  let selector: string;
+  if (typeof selectorArg === "string") {
+    selector = selectorArg;
+  } else {
+    try {
+      selector = String(selectorArg);
+    } catch {
+      throw new DOMException(
+        "Failed to execute 'querySelector' on parsed document: selector argument is not a valid string",
+        "SyntaxError",
+      );
+    }
+  }
+  if (selectorHasPseudoElement(selector)) return none;
+  try {
+    return query(selector);
+  } catch (err) {
+    throw new DOMException(
+      "Failed to execute 'querySelector' on parsed document: '" +
+        selector +
+        "' is not a valid selector. " +
+        (err && (err as Error).message ? (err as Error).message : String(err)),
+      "SyntaxError",
+    );
+  }
+}
+
 class ParsedElement {
   declare _id: number;
   declare __ks_isParsedElement: true;
@@ -481,16 +511,21 @@ class ParsedElement {
     if (arguments.length === 0) {
       throw new TypeError("querySelector: 1 argument required");
     }
-    const ids = this._scopedQS(selector);
-    return ids.length > 0
-      ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this.ownerDocument)
+    const id = runParsedQuery<number>(selector, -1, (text) =>
+      requireParsedHandle(this).querySelectorInSubtree(this._id, text),
+    );
+    return id >= 0
+      ? getOrCreateParsedNode(requireParsedHandle(this), id, this.ownerDocument)
       : null;
   }
   querySelectorAll(selector: unknown): ReadonlyArray<ParsedElement | null> {
     if (arguments.length === 0) {
       throw new TypeError("querySelectorAll: 1 argument required");
     }
-    const arr = this._scopedQS(selector).map((id) =>
+    const ids = runParsedQuery<number[]>(selector, [], (text) =>
+      Array.from(requireParsedHandle(this).querySelectorAllInSubtree(this._id, text)),
+    );
+    const arr = ids.map((id) =>
       getOrCreateParsedNode(requireParsedHandle(this), id, this.ownerDocument),
     );
     Object.setPrototypeOf(arr, NodeListCls.prototype);
@@ -537,35 +572,6 @@ class ParsedElement {
       return false;
     }
     return descendants.indexOf(other._id) >= 0;
-  }
-  _scopedQS(selectorArg: unknown): number[] {
-    let selector: string;
-    if (typeof selectorArg === "string") {
-      selector = selectorArg;
-    } else {
-      try {
-        selector = String(selectorArg);
-      } catch {
-        throw new DOMException(
-          "Failed to execute 'querySelector' on parsed document: selector argument is not a valid string",
-          "SyntaxError",
-        );
-      }
-    }
-    if (selectorHasPseudoElement(selector)) return [];
-    try {
-      return Array.from<number>(
-        requireParsedHandle(this).querySelectorAllInSubtree(this._id, selector),
-      );
-    } catch (err) {
-      throw new DOMException(
-        "Failed to execute 'querySelector' on parsed document: '" +
-          selector +
-          "' is not a valid selector. " +
-          (err && (err as Error).message ? (err as Error).message : String(err)),
-        "SyntaxError",
-      );
-    }
   }
   // Page-owned wrappers use dynamic slots across live and parser-owned handles.
   appendChild<T extends AdoptableNode | null | undefined>(child: T): T {
@@ -795,9 +801,9 @@ class ParsedFragment {
     }
     const sel = String(selector);
     if (selectorHasPseudoElement(sel)) return null;
-    let ids;
+    let id;
     try {
-      ids = Array.from(requireParsedHandle(this).querySelectorAllInSubtree(this._id, sel));
+      id = requireParsedHandle(this).querySelectorInSubtree(this._id, sel);
     } catch (err) {
       throw new DOMException(
         "Failed to execute 'querySelector' on DocumentFragment: '" +
@@ -807,8 +813,8 @@ class ParsedFragment {
         "SyntaxError",
       );
     }
-    return ids.length > 0
-      ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this.ownerDocument)
+    return id >= 0
+      ? getOrCreateParsedNode(requireParsedHandle(this), id, this.ownerDocument)
       : null;
   }
   querySelectorAll(selector: unknown): ReadonlyArray<ParsedElement | null> {
