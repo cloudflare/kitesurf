@@ -120,6 +120,7 @@ pub fn layout_replaced(
     } else {
         resolve_replaced_size(style, meta, space)
     };
+    style.resolve_deferred_transform(size.width, size.height);
     let stacking = ctx.creates_stacking_context(box_id);
     let border_rect = PhysicalRect {
         x: 0.0,
@@ -349,20 +350,40 @@ pub fn layout_oof_candidates(
             measure_space.pct_inline = Some(if mode.is_vertical() { cb_h } else { cb_w });
             measure_space.fixed_inline = Some(if mode.is_vertical() { cb_h } else { cb_w });
             let intrinsic = ctx.measure_intrinsic(candidate.box_id, &measure_space);
-            let available = (cb_w
-                - h_insets[0].unwrap_or(0.0)
-                - h_insets[1].unwrap_or(0.0)
-                - margin[3].unwrap_or(0.0)
-                - margin[1].unwrap_or(0.0)
-                - extra_w)
-                .max(0.0);
+            let available = if mode.is_vertical() {
+                (cb_h
+                    - v_insets[0].unwrap_or(0.0)
+                    - v_insets[1].unwrap_or(0.0)
+                    - margin[0].unwrap_or(0.0)
+                    - margin[2].unwrap_or(0.0)
+                    - extra_h)
+                    .max(0.0)
+            } else {
+                (cb_w
+                    - h_insets[0].unwrap_or(0.0)
+                    - h_insets[1].unwrap_or(0.0)
+                    - margin[3].unwrap_or(0.0)
+                    - margin[1].unwrap_or(0.0)
+                    - extra_w)
+                    .max(0.0)
+            };
             let shrink = intrinsic
                 .min_content
                 .max(intrinsic.max_content.min(available))
                 .max(0.0);
-            content_w = Some(shrink.clamp(eff_min_w, eff_max_w));
-            if let Some(r) = ratio {
-                if content_h.is_none() {
+            let vertical_ratio = mode.is_vertical() && ratio.is_some() && both_auto;
+            if vertical_ratio {
+                let h = shrink.clamp(eff_min_h, eff_max_h);
+                content_h = Some(h);
+                content_w = ratio.map(|r| {
+                    ratio_content_w_from_h(r, h, extra_w, extra_h, border_box)
+                        .clamp(eff_min_w, eff_max_w)
+                });
+            } else {
+                content_w = Some(shrink.clamp(eff_min_w, eff_max_w));
+            }
+            if !vertical_ratio && content_h.is_none() {
+                if let Some(r) = ratio {
                     content_h = content_w.map(|w| {
                         ratio_content_h_from_w(r, w, extra_w, extra_h, border_box)
                             .clamp(eff_min_h, eff_max_h)

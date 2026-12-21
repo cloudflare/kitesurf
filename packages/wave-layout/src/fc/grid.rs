@@ -95,6 +95,7 @@ enum Sizing {
 struct Track {
     base: f32,
     limit: f32,
+    open_limit: bool,
     min: Sizing,
     max: Sizing,
     fr: f32,
@@ -1461,6 +1462,7 @@ impl Track {
         Self {
             base,
             limit,
+            open_limit: matches!(max, Sizing::Auto | Sizing::MinContent | Sizing::MaxContent),
             min,
             max,
             fr,
@@ -1473,6 +1475,7 @@ fn fixed(value: f32) -> Track {
     Track {
         base: v,
         limit: v,
+        open_limit: false,
         min: Sizing::Fixed(v),
         max: Sizing::Fixed(v),
         fr: 0.0,
@@ -1589,39 +1592,29 @@ fn update(t: &mut Track, (min, max): (f32, f32), intrinsic: bool) {
     };
     if matches!(t.max, Sizing::Fr(_)) && !intrinsic {
         t.limit = f32::INFINITY;
+    } else if t.open_limit {
+        t.limit = limit.max(t.base);
+        t.open_limit = false;
     } else {
         t.limit = t.limit.max(limit).max(t.base);
     }
 }
-fn grow_base(ts: &mut [Track], required: f32) {
-    let extra = required - ts.iter().map(|t| t.base).sum::<f32>();
-    let count = ts
-        .iter()
-        .filter(|t| !matches!(t.min, Sizing::Fixed(_)))
-        .count();
-    if extra <= EPSILON || count == 0 {
-        return;
-    }
-    let share = extra / count as f32;
-    for t in ts.iter_mut().filter(|t| !matches!(t.min, Sizing::Fixed(_))) {
-        t.base += share;
-        t.limit = t.limit.max(t.base);
+fn base_room(t: &Track) -> f32 {
+    if t.open_limit || matches!(t.max, Sizing::Fr(_)) {
+        f32::INFINITY
+    } else {
+        (t.limit - t.base).max(0.0)
     }
 }
-fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool) {
-    let used = ts
-        .iter()
-        .filter(|t| t.fr == 0.0 || intrinsic)
-        .map(|t| t.limit)
-        .sum::<f32>();
-    let mut extra = required - used;
+fn grow_base(ts: &mut [Track], required: f32) {
+    let mut extra = required - ts.iter().map(|t| t.base).sum::<f32>();
     for _ in 0..ts.len() {
         if extra <= EPSILON {
             return;
         }
         let n = ts
             .iter()
-            .filter(|t| (t.fr == 0.0 || intrinsic) && growth_cap(t, intrinsic) > t.limit)
+            .filter(|t| !matches!(t.min, Sizing::Fixed(_)) && base_room(t) > EPSILON)
             .count();
         if n == 0 {
             return;
@@ -1630,7 +1623,56 @@ fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool) {
         let mut distributed = 0.0;
         for t in ts
             .iter_mut()
-            .filter(|t| (t.fr == 0.0 || intrinsic) && growth_cap(t, intrinsic) > t.limit)
+            .filter(|t| !matches!(t.min, Sizing::Fixed(_)) && base_room(t) > EPSILON)
+        {
+            let amount = share.min(base_room(t));
+            t.base += amount;
+            if !t.open_limit {
+                t.limit = t.limit.max(t.base);
+            }
+            distributed += amount;
+        }
+        if distributed <= EPSILON {
+            return;
+        }
+        extra -= distributed;
+    }
+}
+fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool) {
+    let eligible = |t: &Track| t.fr == 0.0 || intrinsic;
+    let used = ts
+        .iter()
+        .filter(|t| eligible(t))
+        .map(|t| if t.open_limit { t.base } else { t.limit })
+        .sum::<f32>();
+    let mut extra = required - used;
+    if extra > EPSILON {
+        let open = ts.iter().filter(|t| eligible(t) && t.open_limit).count();
+        if open > 0 {
+            let share = extra / open as f32;
+            for t in ts.iter_mut().filter(|t| eligible(t) && t.open_limit) {
+                t.limit = t.base + share;
+                t.open_limit = false;
+            }
+            extra = 0.0;
+        }
+    }
+    for _ in 0..ts.len() {
+        if extra <= EPSILON {
+            return;
+        }
+        let n = ts
+            .iter()
+            .filter(|t| eligible(t) && growth_cap(t, intrinsic) > t.limit)
+            .count();
+        if n == 0 {
+            return;
+        }
+        let share = extra / n as f32;
+        let mut distributed = 0.0;
+        for t in ts
+            .iter_mut()
+            .filter(|t| eligible(t) && growth_cap(t, intrinsic) > t.limit)
         {
             let amount = share.min((growth_cap(t, intrinsic) - t.limit).max(0.0));
             t.limit += amount;
@@ -1944,7 +1986,19 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         .boxes
         .get(i.id)
         .is_some_and(|n| n.kind == BoxKind::Replaced);
-    let ja = effective(s.justify_self, ji, replaced);
+    let ratio = ctx
+        .boxes
+        .meta(i.id)
+        .aspect_ratio
+        .or(s.aspect_ratio)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let ja = match s.justify_self {
+        AlignValue::Auto | AlignValue::Normal if replaced && ratio.is_some() => match ji {
+            AlignValue::Auto | AlignValue::Normal => AlignValue::Stretch,
+            value => value,
+        },
+        _ => effective(s.justify_self, ji, replaced),
+    };
     let aa = effective(s.align_self, al, replaced);
     let iw = axis_value(s, mode, Axis::Columns)
         .resolve(Some(ai))
@@ -1954,12 +2008,6 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         .resolve(Some(ab))
         .filter(|v| v.is_finite())
         .map(|v| content_size(s, v.max(0.0), ib));
-    let ratio = ctx
-        .boxes
-        .meta(i.id)
-        .aspect_ratio
-        .or(s.aspect_ratio)
-        .filter(|v| v.is_finite() && *v > 0.0);
     let (mut wi, mut hb) = match (iw, bh, ratio) {
         (Some(w), Some(h), _) => (w, h),
         (Some(w), None, Some(r)) => (w, block_from_inline(w, r, mode)),
@@ -1980,6 +2028,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
             },
             h,
         ),
+        (None, None, Some(_)) if ja == AlignValue::Stretch && aa == AlignValue::Stretch => (ia, ba),
         (None, None, Some(r)) if ja == AlignValue::Stretch => (ia, block_from_inline(ia, r, mode)),
         (None, None, Some(r)) if aa == AlignValue::Stretch => (inline_from_block(ba, r, mode), ba),
         (None, None, Some(r)) => {

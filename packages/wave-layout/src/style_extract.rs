@@ -4,10 +4,11 @@
 
 //! Concrete CSS layout style extraction from Stylo computed values.
 
+use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashMap, FxHasher};
 
 pub use wave_text::bidi_segment::{LineBreakStrictnessMode, OverflowWrap, WordBreak};
 use wave_text::bidi_segment::WhiteSpaceMode;
@@ -102,22 +103,23 @@ pub enum VerticalAlign {
 }
 
 /// Bit flags packing boolean layout triggers on [`BoxStyle`].
-pub const FLAG_HAS_INLINE_EDGES: u16 = 1 << 0;
-pub const FLAG_HAS_TRANSFORM: u16 = 1 << 1;
-pub const FLAG_HAS_BACKDROP_FILTER: u16 = 1 << 2;
-pub const FLAG_HAS_FILTER: u16 = 1 << 3;
-pub const FLAG_HAS_ISOLATION: u16 = 1 << 4;
-pub const FLAG_HAS_MIX_BLEND_MODE: u16 = 1 << 5;
-pub const FLAG_HAS_CLIP_PATH: u16 = 1 << 6;
-pub const FLAG_HAS_MASK: u16 = 1 << 7;
-pub const FLAG_HAS_PERSPECTIVE: u16 = 1 << 8;
-pub const FLAG_HAS_WILL_CHANGE_CB: u16 = 1 << 9;
-pub const FLAG_HAS_CONTAIN_CB: u16 = 1 << 10;
-pub const FLAG_HAS_WILL_CHANGE_STACKING: u16 = 1 << 11;
-pub const FLAG_CLIPS_PAINT_CONTAIN: u16 = 1 << 12;
-pub const FLAG_ASPECT_RATIO_AUTO: u16 = 1 << 13;
-pub const FLAG_INLINE_LIST_ITEM: u16 = 1 << 14;
-pub const FLAG_ORIGINAL_INLINE_LEVEL: u16 = 1 << 15;
+pub const FLAG_HAS_INLINE_EDGES: u32 = 1 << 0;
+pub const FLAG_HAS_TRANSFORM: u32 = 1 << 1;
+pub const FLAG_HAS_BACKDROP_FILTER: u32 = 1 << 2;
+pub const FLAG_HAS_FILTER: u32 = 1 << 3;
+pub const FLAG_HAS_ISOLATION: u32 = 1 << 4;
+pub const FLAG_HAS_MIX_BLEND_MODE: u32 = 1 << 5;
+pub const FLAG_HAS_CLIP_PATH: u32 = 1 << 6;
+pub const FLAG_HAS_MASK: u32 = 1 << 7;
+pub const FLAG_HAS_PERSPECTIVE: u32 = 1 << 8;
+pub const FLAG_HAS_WILL_CHANGE_CB: u32 = 1 << 9;
+pub const FLAG_HAS_CONTAIN_CB: u32 = 1 << 10;
+pub const FLAG_HAS_WILL_CHANGE_STACKING: u32 = 1 << 11;
+pub const FLAG_CLIPS_PAINT_CONTAIN: u32 = 1 << 12;
+pub const FLAG_ASPECT_RATIO_AUTO: u32 = 1 << 13;
+pub const FLAG_INLINE_LIST_ITEM: u32 = 1 << 14;
+pub const FLAG_ORIGINAL_INLINE_LEVEL: u32 = 1 << 15;
+pub const FLAG_IS_SIZE_CONTAINER: u32 = 1 << 16;
 
 /// Length or percentage resolved against an optional percentage basis.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -277,6 +279,37 @@ pub struct RareBoxStyle {
     pub content_none: bool,
 }
 
+/// Deferred transform coefficients in border-box width and height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeferredTransform {
+    c: [f32; 16],
+    w: [f32; 16],
+    h: [f32; 16],
+    is_3d: bool,
+    origin_pct: [f32; 2],
+}
+
+/// Resolved state for a transform deferred until the used box size is known.
+struct TransformState {
+    deferred: DeferredTransform,
+    resolved: Cell<Option<[f32; 6]>>,
+    origin_pct: Cell<[f32; 2]>,
+}
+
+thread_local! {
+    static DEFERRED_TRANSFORMS: RefCell<FxHashMap<usize, TransformState>> =
+        RefCell::new(FxHashMap::default());
+}
+
+impl Drop for RareBoxStyle {
+    fn drop(&mut self) {
+        let key = self as *const RareBoxStyle as usize;
+        let _ = DEFERRED_TRANSFORMS.try_with(|map| {
+            map.borrow_mut().remove(&key);
+        });
+    }
+}
+
 /// Concrete layout style values for one box.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoxStyle {
@@ -302,7 +335,7 @@ pub struct BoxStyle {
     pub overflow_y: OverflowMode,
     pub z_index: Option<i32>,
     pub opacity: f32,
-    pub flags: u16,
+    pub flags: u32,
     pub order: i32,
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
@@ -447,7 +480,7 @@ impl Default for BoxStyle {
 
 impl BoxStyle {
     #[inline]
-    fn flag(&self, bit: u16) -> bool {
+    fn flag(&self, bit: u32) -> bool {
         self.flags & bit != 0
     }
 
@@ -541,6 +574,12 @@ impl BoxStyle {
         self.flag(FLAG_ASPECT_RATIO_AUTO)
     }
 
+    /// Whether this box is a size container for container queries.
+    #[inline]
+    pub fn is_size_container(&self) -> bool {
+        self.flag(FLAG_IS_SIZE_CONTAINER)
+    }
+
     /// Whether this box is an inline-level list item.
     #[inline]
     pub fn is_inline_list_item(&self) -> bool {
@@ -576,15 +615,70 @@ impl BoxStyle {
     /// CSS transform matrix, if the element has one.
     #[inline]
     pub fn transform(&self) -> Option<[f32; 6]> {
-        self.rare.as_ref().and_then(|rare| rare.transform)
+        if let Some(rare) = &self.rare {
+            let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
+            if let Some(resolved) = DEFERRED_TRANSFORMS
+                .try_with(|map| map.borrow().get(&key).map(|state| state.resolved.get()))
+                .ok()
+                .flatten()
+            {
+                return resolved;
+            }
+            return rare.transform;
+        }
+        None
     }
 
     /// Transform origin as fractions of the border box.
     #[inline]
     pub fn transform_origin_pct(&self) -> [f32; 2] {
-        self.rare
-            .as_ref()
-            .map_or([0.5, 0.5], |rare| rare.transform_origin_pct)
+        if let Some(rare) = &self.rare {
+            let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
+            if let Some(origin) = DEFERRED_TRANSFORMS
+                .try_with(|map| map.borrow().get(&key).map(|state| state.origin_pct.get()))
+                .ok()
+                .flatten()
+            {
+                return origin;
+            }
+            return rare.transform_origin_pct;
+        }
+        [0.5, 0.5]
+    }
+
+    /// Resolve a deferred transform against the used border-box size.
+    pub fn resolve_deferred_transform(&self, width: f32, height: f32) {
+        let Some(rare) = &self.rare else {
+            return;
+        };
+        let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
+        let _ = DEFERRED_TRANSFORMS.try_with(|map| {
+            let mut map = map.borrow_mut();
+            let Some(state) = map.get_mut(&key) else {
+                return;
+            };
+            let deferred = state.deferred;
+            let mut matrix = [0.0f32; 16];
+            for i in 0..16 {
+                matrix[i] = deferred.c[i] + deferred.w[i] * width + deferred.h[i] * height;
+            }
+            let mut origin_pct = deferred.origin_pct;
+            let resolved = project_mat4(&matrix).map(|projected| {
+                if deferred.is_3d {
+                    let ox = origin_pct[0] * width;
+                    let oy = origin_pct[1] * height;
+                    origin_pct = [0.0, 0.0];
+                    mul_matrix(
+                        [1.0, 0.0, 0.0, 1.0, ox, oy],
+                        mul_matrix(projected, [1.0, 0.0, 0.0, 1.0, -ox, -oy]),
+                    )
+                } else {
+                    projected
+                }
+            });
+            state.resolved.set(resolved);
+            state.origin_pct.set(origin_pct);
+        });
     }
 
     /// Concatenated string content of a `content` property.
@@ -727,6 +821,30 @@ impl BoxStyle {
         h.hash(&self.list_style_type);
         h.bool(self.list_style_inside);
         h.rare(self.rare.as_deref());
+        let deferred = self.rare.as_ref().and_then(|rare| {
+            let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
+            DEFERRED_TRANSFORMS
+                .try_with(|map| map.borrow().get(&key).map(|state| state.deferred))
+                .ok()
+                .flatten()
+        });
+        match deferred {
+            Some(deferred) => {
+                h.u8(1);
+                for value in deferred
+                    .c
+                    .iter()
+                    .chain(deferred.w.iter())
+                    .chain(deferred.h.iter())
+                {
+                    h.f32(*value);
+                }
+                h.bool(deferred.is_3d);
+                h.f32(deferred.origin_pct[0]);
+                h.f32(deferred.origin_pct[1]);
+            }
+            None => h.u8(0),
+        }
         h.opt_u32(self.line_clamp);
         h.hash(&self.break_before);
         h.hash(&self.break_after);
@@ -1181,7 +1299,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || border_values.iter().any(|&width| width != 0.0)
         || margin_values.iter().any(|&value| margin_nonzero(value))
         || effects.opacity < 1.0;
-    let mut flags = 0u16;
+    let mut flags = 0u32;
     if has_inline_edges {
         flags |= FLAG_HAS_INLINE_EDGES;
     }
@@ -1240,6 +1358,9 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     if pos.aspect_ratio.auto && aspect_ratio_value.is_some() {
         flags |= FLAG_ASPECT_RATIO_AUTO;
     }
+    if box_style.get_container_type().is_size_container_type() {
+        flags |= FLAG_IS_SIZE_CONTAINER;
+    }
     if box_style.display.is_list_item() && box_style.display.outside() == DisplayOutside::Inline {
         flags |= FLAG_INLINE_LIST_ITEM;
     }
@@ -1250,25 +1371,93 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     {
         flags |= FLAG_ORIGINAL_INLINE_LEVEL;
     }
+    let reference_size = transform_reference_size(
+        size_value(&pos.width),
+        size_value(&pos.height),
+        &padding_values,
+        &border_values,
+        box_sizing(*cv.get_box_sizing()),
+    );
+    let transform_origin = &box_style.transform_origin;
+    let mut transform_origin_pct = [
+        origin_fraction(&transform_origin.horizontal),
+        origin_fraction(&transform_origin.vertical),
+    ];
+    let mut transform_state: Option<TransformState> = None;
     let transform = if transform_list_has {
-        static_transform_matrix(
+        compose_transform_mat4(
             &box_style.transform,
             &box_style.translate,
             &box_style.rotate,
             &box_style.scale,
+            (Some(0.0), Some(0.0)),
         )
+        .and_then(|(base, is_3d)| {
+            let (width_matrix, _) = compose_transform_mat4(
+                &box_style.transform,
+                &box_style.translate,
+                &box_style.rotate,
+                &box_style.scale,
+                (Some(1.0), Some(0.0)),
+            )?;
+            let (height_matrix, _) = compose_transform_mat4(
+                &box_style.transform,
+                &box_style.translate,
+                &box_style.rotate,
+                &box_style.scale,
+                (Some(0.0), Some(1.0)),
+            )?;
+            let mut coeff_w = [0.0f32; 16];
+            let mut coeff_h = [0.0f32; 16];
+            let mut has_percent = false;
+            for i in 0..16 {
+                coeff_w[i] = width_matrix[i] - base[i];
+                coeff_h[i] = height_matrix[i] - base[i];
+                if coeff_w[i] != 0.0 || coeff_h[i] != 0.0 {
+                    has_percent = true;
+                }
+            }
+            if let (Some(width), Some(height)) = reference_size {
+                let mut matrix = base;
+                for i in 0..16 {
+                    matrix[i] += coeff_w[i] * width + coeff_h[i] * height;
+                }
+                let projected = project_mat4(&matrix)?;
+                if is_3d {
+                    let ox = transform_origin_pct[0] * width;
+                    let oy = transform_origin_pct[1] * height;
+                    transform_origin_pct = [0.0, 0.0];
+                    return Some(mul_matrix(
+                        [1.0, 0.0, 0.0, 1.0, ox, oy],
+                        mul_matrix(projected, [1.0, 0.0, 0.0, 1.0, -ox, -oy]),
+                    ));
+                }
+                Some(projected)
+            } else if has_percent || is_3d {
+                transform_state = Some(TransformState {
+                    deferred: DeferredTransform {
+                        c: base,
+                        w: coeff_w,
+                        h: coeff_h,
+                        is_3d,
+                        origin_pct: transform_origin_pct,
+                    },
+                    resolved: Cell::new(None),
+                    origin_pct: Cell::new(transform_origin_pct),
+                });
+                None
+            } else {
+                project_mat4(&base)
+            }
+        })
     } else {
         None
     };
-    let transform_origin = &box_style.transform_origin;
-    let transform_origin_pct = [
-        origin_fraction(&transform_origin.horizontal),
-        origin_fraction(&transform_origin.vertical),
-    ];
     let content_none = matches!(cv.get_content(), Content::None);
     let content_text = content_text(cv.get_content());
     let content_pieces = content_pieces(cv.get_content());
     let has_rare = transform.is_some()
+        || transform_state.is_some()
         || transform_origin_pct != [0.5, 0.5]
         || content_text.is_some()
         || !content_pieces.is_empty()
@@ -1282,6 +1471,12 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             content_none,
         })
     });
+    if let (Some(state), Some(rare_ref)) = (transform_state, rare.as_ref()) {
+        let key = Arc::as_ptr(rare_ref) as *const RareBoxStyle as usize;
+        DEFERRED_TRANSFORMS.with(|map| {
+            map.borrow_mut().insert(key, state);
+        });
+    }
 
     BoxStyle {
         display: display_mode(box_style.display),
@@ -1568,8 +1763,6 @@ fn origin_fraction(lp: &LengthPercentage) -> f32 {
     }
 }
 
-const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-
 fn mul_matrix(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
     let [a1, b1, c1, d1, e1, f1] = lhs;
     let [a2, b2, c2, d2, e2, f2] = rhs;
@@ -1583,145 +1776,302 @@ fn mul_matrix(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
     ]
 }
 
-fn rotate_matrix(radians: f32) -> [f32; 6] {
-    let (sin, cos) = radians.sin_cos();
-    [cos, sin, -sin, cos, 0.0, 0.0]
+fn transform_reference_size(
+    width: LengthPctAuto,
+    height: LengthPctAuto,
+    padding: &[LengthPct; 4],
+    border: &[f32; 4],
+    sizing: BoxSizing,
+) -> (Option<f32>, Option<f32>) {
+    let px = |value: LengthPct| match value {
+        LengthPct::Px(px) => Some(px),
+        LengthPct::Calc { px, pct } if pct == 0.0 => Some(px),
+        _ => None,
+    };
+    let definite = |value: LengthPctAuto| match value {
+        LengthPctAuto::Px(px) => Some(px),
+        LengthPctAuto::Calc { px, pct } if pct == 0.0 => Some(px),
+        _ => None,
+    };
+    let (Some(width), Some(height)) = (definite(width), definite(height)) else {
+        return (None, None);
+    };
+    if sizing == BoxSizing::BorderBox {
+        return (Some(width), Some(height));
+    }
+    let (Some(pl), Some(pr)) = (px(padding[3]), px(padding[1])) else {
+        return (None, None);
+    };
+    let (Some(pt), Some(pb)) = (px(padding[0]), px(padding[2])) else {
+        return (None, None);
+    };
+    (
+        Some(width + pl + pr + border[3] + border[1]),
+        Some(height + pt + pb + border[0] + border[2]),
+    )
 }
 
-fn absolute_lp(lp: &LengthPercentage) -> Option<f32> {
+type Mat4 = [f32; 16];
+const IDENTITY4: Mat4 = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+fn mul_mat4(lhs: &Mat4, rhs: &Mat4) -> Mat4 {
+    let mut out = [0.0f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            let mut sum = 0.0f32;
+            for k in 0..4 {
+                sum += lhs[k * 4 + row] * rhs[col * 4 + k];
+            }
+            out[col * 4 + row] = sum;
+        }
+    }
+    out
+}
+
+fn project_mat4(matrix: &Mat4) -> Option<[f32; 6]> {
+    if matrix[3] != 0.0 || matrix[7] != 0.0 {
+        return None;
+    }
+    let w = matrix[15];
+    if !w.is_finite() || w == 0.0 {
+        return None;
+    }
+    let inv = 1.0 / w;
+    let affine = [
+        matrix[0] * inv,
+        matrix[1] * inv,
+        matrix[4] * inv,
+        matrix[5] * inv,
+        matrix[12] * inv,
+        matrix[13] * inv,
+    ];
+    affine
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some(affine)
+}
+
+fn translate_mat4(x: f32, y: f32, z: f32) -> Mat4 {
+    [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0,
+    ]
+}
+
+fn scale_mat4(x: f32, y: f32, z: f32) -> Mat4 {
+    [
+        x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+fn rotation_mat4(x: f32, y: f32, z: f32, radians: f32) -> Mat4 {
+    let length = (x * x + y * y + z * z).sqrt();
+    if length == 0.0 || !length.is_finite() {
+        return IDENTITY4;
+    }
+    let (x, y, z) = (x / length, y / length, z / length);
+    let (sin, cos) = radians.sin_cos();
+    let t = 1.0 - cos;
+    [
+        t * x * x + cos,
+        t * x * y + sin * z,
+        t * x * z - sin * y,
+        0.0,
+        t * x * y - sin * z,
+        t * y * y + cos,
+        t * y * z + sin * x,
+        0.0,
+        t * x * z + sin * y,
+        t * y * z - sin * x,
+        t * z * z + cos,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ]
+}
+
+fn resolve_lp(lp: &LengthPercentage, basis: Option<f32>) -> Option<f32> {
     match lp.unpack() {
         Unpacked::Length(length) => Some(length.px()),
-        Unpacked::Percentage(_) => None,
+        Unpacked::Percentage(percentage) => basis.map(|basis| percentage.0 * basis),
         Unpacked::Calc(calc) => {
             let (px, pct) = calc_parts(calc);
-            (pct == 0.0).then_some(px)
+            if pct == 0.0 {
+                Some(px)
+            } else {
+                basis.map(|basis| px + pct * basis)
+            }
         }
     }
 }
 
-fn absolute_length(length: &Length) -> Option<f32> {
-    Some(length.px())
+fn absolute_length(length: &Length) -> f32 {
+    length.px()
 }
 
-fn transform_op(op: &TransformOperation) -> Option<[f32; 6]> {
-    match op {
-        TransformOperation::Matrix(m) => Some([m.a, m.b, m.c, m.d, m.e, m.f]),
-        TransformOperation::Matrix3D(m) => {
-            let matrix = style::values::computed::transform::Matrix3D {
-                m11: m.m11,
-                m12: m.m12,
-                m13: m.m13,
-                m14: m.m14,
-                m21: m.m21,
-                m22: m.m22,
-                m23: m.m23,
-                m24: m.m24,
-                m31: m.m31,
-                m32: m.m32,
-                m33: m.m33,
-                m34: m.m34,
-                m41: m.m41,
-                m42: m.m42,
-                m43: m.m43,
-                m44: m.m44,
-            };
-            matrix
-                .into_2d()
-                .ok()
-                .map(|m| [m.a, m.b, m.c, m.d, m.e, m.f])
-        }
-        TransformOperation::Skew(ax, ay) => {
-            Some([1.0, ay.radians().tan(), ax.radians().tan(), 1.0, 0.0, 0.0])
-        }
-        TransformOperation::SkewX(ax) => Some([1.0, 0.0, ax.radians().tan(), 1.0, 0.0, 0.0]),
-        TransformOperation::SkewY(ay) => Some([1.0, ay.radians().tan(), 0.0, 1.0, 0.0, 0.0]),
+fn transform_op(
+    op: &TransformOperation,
+    reference: (Option<f32>, Option<f32>),
+) -> Option<(Mat4, bool)> {
+    let (width, height) = reference;
+    let matrix = match op {
+        TransformOperation::Matrix(m) => [
+            m.a, m.b, 0.0, 0.0, m.c, m.d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, m.e, m.f, 0.0, 1.0,
+        ],
+        TransformOperation::Matrix3D(m) => [
+            m.m11, m.m12, m.m13, m.m14, m.m21, m.m22, m.m23, m.m24, m.m31, m.m32, m.m33, m.m34,
+            m.m41, m.m42, m.m43, m.m44,
+        ],
+        TransformOperation::Skew(ax, ay) => [
+            1.0,
+            ay.radians().tan(),
+            0.0,
+            0.0,
+            ax.radians().tan(),
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ],
+        TransformOperation::SkewX(ax) => [
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            ax.radians().tan(),
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ],
+        TransformOperation::SkewY(ay) => [
+            1.0,
+            ay.radians().tan(),
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ],
         TransformOperation::Translate(x, y) => {
-            let (x, y) = (absolute_lp(x)?, absolute_lp(y)?);
-            Some([1.0, 0.0, 0.0, 1.0, x, y])
+            translate_mat4(resolve_lp(x, width)?, resolve_lp(y, height)?, 0.0)
         }
-        TransformOperation::TranslateX(x) => Some([1.0, 0.0, 0.0, 1.0, absolute_lp(x)?, 0.0]),
-        TransformOperation::TranslateY(y) => Some([1.0, 0.0, 0.0, 1.0, 0.0, absolute_lp(y)?]),
-        TransformOperation::TranslateZ(z) => (absolute_length(z)? == 0.0).then_some(IDENTITY),
-        TransformOperation::Translate3D(x, y, z) => {
-            if absolute_length(z)? != 0.0 {
-                return None;
-            }
-            let (x, y) = (absolute_lp(x)?, absolute_lp(y)?);
-            Some([1.0, 0.0, 0.0, 1.0, x, y])
-        }
-        TransformOperation::Scale(x, y) => Some([*x, 0.0, 0.0, *y, 0.0, 0.0]),
-        TransformOperation::ScaleX(x) => Some([*x, 0.0, 0.0, 1.0, 0.0, 0.0]),
-        TransformOperation::ScaleY(y) => Some([1.0, 0.0, 0.0, *y, 0.0, 0.0]),
-        TransformOperation::ScaleZ(z) => (*z == 1.0).then_some(IDENTITY),
-        TransformOperation::Scale3D(x, y, z) => (*z == 1.0).then_some([*x, 0.0, 0.0, *y, 0.0, 0.0]),
-        TransformOperation::Rotate(angle) => Some(rotate_matrix(angle.radians())),
-        TransformOperation::RotateZ(angle) => Some(rotate_matrix(angle.radians())),
-        TransformOperation::Rotate3D(x, y, z, angle) => {
-            if *x == 0.0 && *y == 0.0 && *z != 0.0 {
-                let sign = if *z < 0.0 { -1.0 } else { 1.0 };
-                Some(rotate_matrix(angle.radians() * sign))
-            } else if *x == 0.0 && *y == 0.0 && *z == 0.0 {
-                Some(IDENTITY)
-            } else {
-                None
-            }
-        }
-        TransformOperation::RotateX(angle) | TransformOperation::RotateY(angle) => {
-            (angle.radians() == 0.0).then_some(IDENTITY)
-        }
-        _ => None,
-    }
+        TransformOperation::TranslateX(x) => translate_mat4(resolve_lp(x, width)?, 0.0, 0.0),
+        TransformOperation::TranslateY(y) => translate_mat4(0.0, resolve_lp(y, height)?, 0.0),
+        TransformOperation::TranslateZ(z) => translate_mat4(0.0, 0.0, absolute_length(z)),
+        TransformOperation::Translate3D(x, y, z) => translate_mat4(
+            resolve_lp(x, width)?,
+            resolve_lp(y, height)?,
+            absolute_length(z),
+        ),
+        TransformOperation::Scale(x, y) => scale_mat4(*x, *y, 1.0),
+        TransformOperation::ScaleX(x) => scale_mat4(*x, 1.0, 1.0),
+        TransformOperation::ScaleY(y) => scale_mat4(1.0, *y, 1.0),
+        TransformOperation::ScaleZ(z) => scale_mat4(1.0, 1.0, *z),
+        TransformOperation::Scale3D(x, y, z) => scale_mat4(*x, *y, *z),
+        TransformOperation::Rotate(angle) => rotation_mat4(0.0, 0.0, 1.0, angle.radians()),
+        TransformOperation::RotateZ(angle) => rotation_mat4(0.0, 0.0, 1.0, angle.radians()),
+        TransformOperation::Rotate3D(x, y, z, angle) => rotation_mat4(*x, *y, *z, angle.radians()),
+        TransformOperation::RotateX(angle) => rotation_mat4(1.0, 0.0, 0.0, angle.radians()),
+        TransformOperation::RotateY(angle) => rotation_mat4(0.0, 1.0, 0.0, angle.radians()),
+        TransformOperation::Perspective(_) => return None,
+        _ => return None,
+    };
+    Some((matrix, transform_op_is_3d(op)))
 }
 
-fn translate_op(value: &Translate) -> Option<[f32; 6]> {
+fn transform_op_is_3d(op: &TransformOperation) -> bool {
+    matches!(
+        op,
+        TransformOperation::Matrix3D(_)
+            | TransformOperation::TranslateZ(_)
+            | TransformOperation::Translate3D(..)
+            | TransformOperation::ScaleZ(_)
+            | TransformOperation::Scale3D(..)
+            | TransformOperation::Rotate3D(..)
+            | TransformOperation::RotateX(_)
+            | TransformOperation::RotateY(_)
+            | TransformOperation::RotateZ(_)
+            | TransformOperation::Perspective(_)
+    )
+}
+
+fn translate_op(value: &Translate, reference: (Option<f32>, Option<f32>)) -> Option<(Mat4, bool)> {
     match value {
-        Translate::None => Some(IDENTITY),
+        Translate::None => Some((IDENTITY4, false)),
         Translate::Translate(x, y, z) => {
-            if absolute_length(z)? != 0.0 {
-                return None;
-            }
-            Some([1.0, 0.0, 0.0, 1.0, absolute_lp(x)?, absolute_lp(y)?])
+            let z = absolute_length(z);
+            Some((
+                translate_mat4(resolve_lp(x, reference.0)?, resolve_lp(y, reference.1)?, z),
+                z != 0.0,
+            ))
         }
     }
 }
 
-fn rotate_op(value: &Rotate) -> Option<[f32; 6]> {
+fn rotate_op(value: &Rotate) -> Option<(Mat4, bool)> {
     match value {
-        Rotate::None => Some(IDENTITY),
-        Rotate::Rotate(angle) => Some(rotate_matrix(angle.radians())),
+        Rotate::None => Some((IDENTITY4, false)),
+        Rotate::Rotate(angle) => Some((rotation_mat4(0.0, 0.0, 1.0, angle.radians()), false)),
         Rotate::Rotate3D(x, y, z, angle) => {
-            if *x == 0.0 && *y == 0.0 && *z != 0.0 {
-                let sign = if *z < 0.0 { -1.0 } else { 1.0 };
-                Some(rotate_matrix(angle.radians() * sign))
-            } else if *x == 0.0 && *y == 0.0 && *z == 0.0 {
-                Some(IDENTITY)
-            } else {
-                None
-            }
+            Some((rotation_mat4(*x, *y, *z, angle.radians()), true))
         }
     }
 }
 
-fn scale_op(value: &Scale) -> Option<[f32; 6]> {
+fn scale_op(value: &Scale) -> Option<(Mat4, bool)> {
     match value {
-        Scale::None => Some(IDENTITY),
-        Scale::Scale(x, y, z) => (*z == 1.0).then_some([*x, 0.0, 0.0, *y, 0.0, 0.0]),
+        Scale::None => Some((IDENTITY4, false)),
+        Scale::Scale(x, y, z) => Some((scale_mat4(*x, *y, *z), *z != 1.0)),
     }
 }
 
-fn static_transform_matrix(
+fn compose_transform_mat4(
     transform: &style::values::computed::Transform,
     translate: &Translate,
     rotate: &Rotate,
     scale: &Scale,
-) -> Option<[f32; 6]> {
-    let mut matrix = translate_op(translate)?;
-    matrix = mul_matrix(matrix, rotate_op(rotate)?);
-    matrix = mul_matrix(matrix, scale_op(scale)?);
+    reference: (Option<f32>, Option<f32>),
+) -> Option<(Mat4, bool)> {
+    let (mut matrix, mut is_3d) = translate_op(translate, reference)?;
+    let (rotation, rotate_3d) = rotate_op(rotate)?;
+    matrix = mul_mat4(&matrix, &rotation);
+    is_3d |= rotate_3d;
+    let (scale, scale_3d) = scale_op(scale)?;
+    matrix = mul_mat4(&matrix, &scale);
+    is_3d |= scale_3d;
     for op in transform.0.iter() {
-        matrix = mul_matrix(matrix, transform_op(op)?);
+        let (next, op_3d) = transform_op(op, reference)?;
+        matrix = mul_mat4(&matrix, &next);
+        is_3d |= op_3d;
     }
-    Some(matrix)
+    Some((matrix, is_3d))
 }
 
 fn length_pct_nonzero(value: LengthPct) -> bool {
@@ -2290,7 +2640,11 @@ mod tests {
             style.rare.as_ref().expect("rare"),
             cloned.rare.as_ref().expect("rare")
         ));
-        assert!(std::mem::size_of::<BoxStyle>() <= 672);
+        assert!(
+            std::mem::size_of::<BoxStyle>() <= 672,
+            "BoxStyle size {}",
+            std::mem::size_of::<BoxStyle>()
+        );
     }
 
     #[test]

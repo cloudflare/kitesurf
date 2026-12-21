@@ -12,18 +12,19 @@ use crate::context::{
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, LineItem};
 use crate::geometry::{
-    Direction, IntrinsicSizes, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect,
-    PhysicalSize,
+    Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
+    PhysicalRect, PhysicalSize, WritingMode,
 };
 use crate::style_extract::{
-    BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, LengthPctAuto, OverflowMode,
-    PositionKind, TextAlign,
+    AlignValue, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, LengthPctAuto,
+    OverflowMode, PositionKind, TextAlign,
 };
 use crate::{BoxId, FragmentId};
 
 pub use inner::{layout_block, measure_block};
 pub(crate) use inner::{
-    ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, solve_auto_margins,
+    logical_place, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block,
+    reproject_space, root_effective_mode_dir, solve_auto_margins,
 };
 
 #[rustfmt::skip]
@@ -31,10 +32,69 @@ mod inner {
     use super::*;
 
     #[derive(Clone, Copy, Debug, Default)]
-    struct ResolvedEdges { padding: [f32; 4], border: [f32; 4], margin: [Option<f32>; 4] }
+    struct LogicalMargins { inline_start: Option<f32>, inline_end: Option<f32>, block_start: Option<f32>, block_end: Option<f32> }
 
     #[derive(Clone, Copy, Debug, Default)]
-    struct InlinePlan { content: f32, margin_left: f32, margin_right: f32 }
+    struct LogicalResolved { padding: LogicalEdges, border: LogicalEdges, margin: LogicalMargins }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct ResolvedEdges { padding: [f32; 4], border: [f32; 4], logical: LogicalResolved }
+
+    fn margin_side_indices(mode: WritingMode, dir: Direction) -> (usize, usize, usize, usize) {
+        let probe = PhysicalEdges { top: 0.0, right: 1.0, bottom: 2.0, left: 3.0 }.to_logical(mode, dir);
+        (probe.inline_start as usize, probe.inline_end as usize, probe.block_start as usize, probe.block_end as usize)
+    }
+
+    fn physical_edges_to_logical(edges: PhysicalEdges, mode: WritingMode, dir: Direction) -> LogicalEdges {
+        edges.to_logical(mode, dir)
+    }
+
+    pub(crate) fn reproject_space(space: &ConstraintSpace, mode: WritingMode, dir: Direction) -> ConstraintSpace {
+        if space.writing_mode == mode && space.direction == dir { return space.clone(); }
+        let src = space.writing_mode;
+        let pick = |width: Option<f32>, height: Option<f32>| {
+            if mode.is_vertical() { (height, width) } else { (width, height) }
+        };
+        let src_phys = |inline: Option<f32>, block: Option<f32>| {
+            if src.is_vertical() { (block, inline) } else { (inline, block) }
+        };
+        let avail = if src.is_vertical() {
+            PhysicalSize { width: space.available.block, height: space.available.inline }
+        } else {
+            PhysicalSize { width: space.available.inline, height: space.available.block }
+        };
+        let mut out = space.clone();
+        out.writing_mode = mode;
+        out.direction = dir;
+        out.available = avail.to_logical(mode);
+        let (pw, ph) = src_phys(space.pct_inline, space.pct_block);
+        (out.pct_inline, out.pct_block) = pick(pw, ph);
+        let (fw, fh) = src_phys(space.fixed_inline, space.fixed_block);
+        (out.fixed_inline, out.fixed_block) = pick(fw, fh);
+        let (uw, uh) = src_phys(space.used_inline, space.used_block);
+        (out.used_inline, out.used_block) = pick(uw, uh);
+        out
+    }
+
+    pub(crate) fn logical_place(content_phys: PhysicalSize, origin: (f32, f32), mode: WritingMode, dir: Direction, inline_origin: f32, block_origin: f32, inline_size: f32, block_size: f32) -> PhysicalRect {
+        let logical = LogicalRect {
+            origin: LogicalPoint { inline: inline_origin, block: block_origin },
+            size: LogicalSize { inline: inline_size.max(0.0), block: block_size.max(0.0) },
+        };
+        let r = logical.to_physical(content_phys, mode, dir);
+        PhysicalRect { x: origin.0 + r.x, y: origin.1 + r.y, width: r.width, height: r.height }
+    }
+
+    fn physical_shift(block_delta: f32, mode: WritingMode) -> (f32, f32) {
+        match mode {
+            WritingMode::HorizontalTb => (0.0, block_delta),
+            WritingMode::VerticalRl | WritingMode::SidewaysRl => (-block_delta, 0.0),
+            WritingMode::VerticalLr | WritingMode::SidewaysLr => (block_delta, 0.0),
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct InlinePlan { content: f32, margin_inline_start: f32, margin_inline_end: f32 }
 
     const FIT_SLACK: f32 = 1e-3;
 
@@ -61,23 +121,29 @@ mod inner {
         let boxes = ctx.boxes;
         let Some(node) = boxes.get(box_id) else { return IntrinsicSizes::default() };
         let node_style = boxes.style_by_id(node.style_id);
+        let mode = node_style.writing_mode;
+        let dir = node_style.direction;
+        let local_space;
+        let space = if space.writing_mode != mode || space.direction != dir {
+            local_space = reproject_space(space, mode, dir); &local_space
+        } else { space };
         let basis = inline_basis(space);
-        let edges = resolve_edges(node_style, basis);
-        let pb_inline = inline_extent(&edges);
+        let edges = resolve_edges(node_style, basis, mode, dir);
+        let pb_inline = logical_inline_extent(&edges);
         let mut accum = IntrinsicAccum::default();
         for child in boxes.children(box_id) {
             let Some(child_node) = boxes.get(child) else { continue };
             let child_style = boxes.style_by_id(child_node.style_id);
             if is_oof(child_style) { continue; }
             let intrinsic = measure_box(ctx, child, space);
-            let child_edges = resolve_edges(child_style, basis);
-            let outer_pb = inline_extent(&child_edges);
-            let outer_m = child_edges.margin[1].unwrap_or(0.0) + child_edges.margin[3].unwrap_or(0.0);
+            let child_edges = resolve_edges(child_style, basis, mode, dir);
+            let outer_pb = logical_inline_extent(&child_edges);
+            let outer_m = child_edges.logical.margin.inline_start.unwrap_or(0.0) + child_edges.logical.margin.inline_end.unwrap_or(0.0);
             let min = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
             let max = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m;
             accum.add(child_style, min, max);
         }
-        finalize_intrinsic(node_style, space.pct_inline, pb_inline, accum)
+        finalize_intrinsic(node_style, space.pct_inline, pb_inline, accum, mode)
     }
 
     /// Lay out a block box in `space` and return its allocated fragment id.
@@ -90,27 +156,56 @@ mod inner {
         let Some(node) = boxes.get(box_id) else { return (ctx.alloc_empty_fragment(box_id), IntrinsicSizes::default()) };
         let style = boxes.style_by_id(node.style_id);
         let node_id = node.node_id;
-        let basis = inline_basis(space);
-        let edges = resolve_edges(style, basis);
-        let (padding, border) = (edges.padding, edges.border);
-        let (pb_inline, pb_block) = (inline_extent(&edges), block_extent(&edges));
-        let width_intrinsic = matches!(style.width, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
-        let intrinsic_inline = width_intrinsic.then(|| ctx.measure_intrinsic(box_id, space));
-        let (mut content_inline, mut margin_left, mut margin_right) = if let Some(used) = space.used_inline {
-            (used.max(0.0), edges.margin[3].unwrap_or(0.0), edges.margin[1].unwrap_or(0.0))
+        let is_root_box = ctx.boxes.root() == Some(box_id) || node.parent.is_none() || is_root_element_box(ctx, box_id, node_id);
+        let ignore_table_internal = matches!(
+            node.kind,
+            BoxKind::TableRowGroup
+                | BoxKind::TableHeaderGroup
+                | BoxKind::TableFooterGroup
+                | BoxKind::TableRow
+                | BoxKind::TableColumn
+                | BoxKind::TableColumnGroup
+        ) || (node.kind == BoxKind::TableCell && node.node_id.is_none());
+        let (mode, box_dir) = if ignore_table_internal {
+            (space.writing_mode, space.direction)
+        } else if is_root_box {
+            root_effective_mode_dir(ctx, box_id, style)
         } else {
-            let plan = resolve_inline(style, space, &edges, forced_inline, intrinsic_inline);
-            (plan.content, plan.margin_left, plan.margin_right)
+            (style.writing_mode, style.direction)
         };
-        let margin_top_initial = edges.margin[0].unwrap_or(0.0);
-        let margin_bottom_initial = edges.margin[2].unwrap_or(0.0);
+        let cb_dir = if is_root_box { box_dir } else { space.direction };
+        let local_space;
+        let space = if space.writing_mode != mode || space.direction != cb_dir {
+            local_space = reproject_space(space, mode, cb_dir); &local_space
+        } else { space };
+        let basis = inline_basis(space);
+        let edges = resolve_edges(style, basis, mode, cb_dir);
+        let (padding, border) = (edges.padding, edges.border);
+        let (pb_inline, pb_block) = (logical_inline_extent(&edges), logical_block_extent(&edges));
+        let inline_style = if mode.is_vertical() { style.height } else { style.width };
+        let block_style = if mode.is_vertical() { style.width } else { style.height };
+        let min_inline_style = if mode.is_vertical() { style.min_height } else { style.min_width };
+        let max_inline_style = if mode.is_vertical() { style.max_height } else { style.max_width };
+        let min_block_style = if mode.is_vertical() { style.min_width } else { style.min_height };
+        let max_block_style = if mode.is_vertical() { style.max_width } else { style.max_height };
+        let overflow_inline = if mode.is_vertical() { style.overflow_y } else { style.overflow_x };
+        let width_intrinsic = matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
+        let intrinsic_inline = width_intrinsic.then(|| ctx.measure_intrinsic(box_id, space));
+        let (mut content_inline, mut margin_inline_start, mut margin_inline_end) = if let Some(used) = space.used_inline {
+            (used.max(0.0), edges.logical.margin.inline_start.unwrap_or(0.0), edges.logical.margin.inline_end.unwrap_or(0.0))
+        } else {
+            let plan = resolve_inline(style, space, &edges, forced_inline, intrinsic_inline, mode);
+            (plan.content, plan.margin_inline_start, plan.margin_inline_end)
+        };
+        let margin_block_start_initial = edges.logical.margin.block_start.unwrap_or(0.0);
+        let margin_block_end_initial = edges.logical.margin.block_end.unwrap_or(0.0);
         let block_basis = height_basis(space);
         let (min_h, max_h, mut explicit_content) = if let Some(used) = space.used_block {
             (0.0, f32::INFINITY, Some(used.max(0.0)))
         } else {
-            let min_h = bound_content(style.min_height, block_basis, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
-            let max_h = bound_content(style.max_height, block_basis, pb_block, style.box_sizing).unwrap_or(f32::INFINITY).max(min_h);
-            let explicit = bound_content(style.height, block_basis, pb_block, style.box_sizing).map(|height| height.max(min_h).min(max_h));
+            let min_h = bound_content(min_block_style, block_basis, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
+            let max_h = bound_content(max_block_style, block_basis, pb_block, style.box_sizing).unwrap_or(f32::INFINITY).max(min_h);
+            let explicit = bound_content(block_style, block_basis, pb_block, style.box_sizing).map(|height| height.max(min_h).min(max_h));
             (min_h, max_h, explicit)
         };
         let elem_named = |name: &str| node_id.and_then(|id| ctx.doc.and_then(|d| d.element(id))).is_some_and(|el| &*el.local_name == name);
@@ -118,22 +213,22 @@ mod inner {
         let is_body = elem_named("body");
         let body_fill = is_body
             && space.quirks_mode
-            && style.height.is_auto()
+            && block_style.is_auto()
             && style.float == FloatSide::None
             && matches!(style.display, DisplayMode::Block | DisplayMode::FlowRoot)
             && matches!(style.position, PositionKind::Static | PositionKind::Relative);
-        let html_fill = is_html && space.quirks_mode && style.height.is_auto();
+        let html_fill = is_html && space.quirks_mode && block_style.is_auto();
         if (html_fill || body_fill) && space.used_block.is_none() && explicit_content.is_none() {
             let fill_basis = space.pct_block.or(space.fixed_block).unwrap_or(space.available.block);
-            let fill = (fill_basis - margin_top_initial - margin_bottom_initial - pb_block).max(0.0);
+            let fill = (fill_basis - margin_block_start_initial - margin_block_end_initial - pb_block).max(0.0);
             explicit_content = Some(fill.max(min_h).min(max_h));
         }
-        let vertical = style.writing_mode.is_vertical();
+        let vertical = mode.is_vertical();
         let width_definite = space.used_inline.is_some()
             || width_intrinsic
-            || bound_content(style.width, Some(basis), pb_inline, style.box_sizing).is_some();
-        let min_w = bound_content(style.min_width, Some(basis), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
-        let max_w = bound_content(style.max_width, Some(basis), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
+            || bound_content(inline_style, Some(basis), pb_inline, style.box_sizing).is_some();
+        let min_w = bound_content(min_inline_style, Some(basis), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
+        let max_w = bound_content(max_inline_style, Some(basis), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
         let mut ratio_derived_block = None;
         let mut inline_derived = false;
         if let Some(ratio) = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0) {
@@ -141,14 +236,14 @@ mod inner {
             if let Some(block_size) = explicit_content {
                 if !width_definite {
                     let mut derived = ratio_inline_from_block(ratio, block_size, pb_inline, pb_block, vertical, border_box);
-                    if style.min_width.is_auto() && matches!(style.overflow_x, OverflowMode::Visible | OverflowMode::Clip) {
+                    if min_inline_style.is_auto() && matches!(overflow_inline, OverflowMode::Visible | OverflowMode::Clip) {
                         derived = derived.max(ctx.measure_intrinsic(box_id, space).min_content);
                     }
                     content_inline = derived.max(min_w).min(max_w).max(0.0);
                     inline_derived = true;
                 }
             } else {
-                let inline_auto = matches!(style.width, LengthPctAuto::Auto | LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
+                let inline_auto = matches!(inline_style, LengthPctAuto::Auto | LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
                 if inline_auto {
                     let max_inline = if max_h.is_finite() { ratio_inline_from_block(ratio, max_h, pb_inline, pb_block, vertical, border_box) } else { f32::INFINITY };
                     let min_inline = if min_h > 0.0 { ratio_inline_from_block(ratio, min_h, pb_inline, pb_block, vertical, border_box) } else { 0.0 };
@@ -164,27 +259,30 @@ mod inner {
             }
         }
         if inline_derived && space.used_inline.is_none() {
-            let (left, right) = (edges.margin[3], edges.margin[1]);
-            let free = basis - (content_inline + pb_inline) - left.unwrap_or(0.0) - right.unwrap_or(0.0);
-            let (ml, mr) = solve_auto_margins(left, right, free, space.direction);
-            margin_left = ml;
-            margin_right = mr;
+            let (start, end) = (edges.logical.margin.inline_start, edges.logical.margin.inline_end);
+            let free = basis - (content_inline + pb_inline) - start.unwrap_or(0.0) - end.unwrap_or(0.0);
+            let (ms, me) = solve_logical_margins(start, end, free);
+            margin_inline_start = ms;
+            margin_inline_end = me;
         }
         let border_inline = content_inline + pb_inline;
-        let establishes = establishes_bfc(style) || space.is_new_bfc || is_root_element_box(ctx, box_id, node_id);
+        let establishes = establishes_bfc_ctx(ctx, box_id, style) || space.is_new_bfc || is_root_element_box(ctx, box_id, node_id);
         let mut local_exclusions = ExclusionSpace::new();
         let exclusions: &mut ExclusionSpace = if establishes { &mut local_exclusions } else { parent_exclusions };
         let (content_origin_x, content_origin_y) = (border[3] + padding[3], border[0] + padding[0]);
         let quirks_inherited = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { None };
         let definite_from_space = if space.definite_block { space.pct_block.or(space.fixed_block) } else { None };
         let child_pct_block = explicit_content.or(definite_from_space).or(quirks_inherited);
-        let margin = PhysicalEdges { top: margin_top_initial, right: margin_right, bottom: margin_bottom_initial, left: margin_left };
+        let margin = logical_to_physical_margins(LogicalMargins {
+            inline_start: Some(margin_inline_start), inline_end: Some(margin_inline_end),
+            block_start: Some(margin_block_start_initial), block_end: Some(margin_block_end_initial),
+        }, mode, cb_dir);
         let stacking = ctx.creates_stacking_context(box_id);
         let fragment_id = ctx.fragments.alloc_fragment(
             FragmentInit::new(
                 box_id,
                 node_id,
-                PhysicalRect { x: margin_left, y: margin_top_initial, width: border_inline, height: 0.0 },
+                PhysicalRect::default(),
             )
             .padding(edges_to_physical(padding))
             .border(edges_to_physical(border))
@@ -193,37 +291,42 @@ mod inner {
             .stacking_context(stacking)
             .positioned(style.position != PositionKind::Static)
             .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style))
-            .clips_overflow(clips_overflow(style)),
+            .clips_overflow(clips_overflow_ctx(ctx, box_id, style)),
         );
-        let collapse_top = !establishes && border[0] == 0.0 && padding[0] == 0.0;
-        let collapse_bottom = !establishes && border[2] == 0.0 && padding[2] == 0.0;
+        let collapse_top = !establishes && edges.logical.border.block_start == 0.0 && edges.logical.padding.block_start == 0.0;
+        let collapse_bottom = !establishes && edges.logical.border.block_end == 0.0 && edges.logical.padding.block_end == 0.0;
         let (bfc_inline_offset, bfc_block_offset, bfc_container_inline) = if establishes {
             (0.0, 0.0, content_inline)
         } else {
-            (space.bfc_inline_offset + content_origin_x, space.fragmentainer_offset + content_origin_y, if space.bfc_container_inline > 0.0 { space.bfc_container_inline } else { content_inline })
+            (space.bfc_inline_offset + edges.logical.border.inline_start + edges.logical.padding.inline_start, space.fragmentainer_offset + edges.logical.border.block_start + edges.logical.padding.block_start, if space.bfc_container_inline > 0.0 { space.bfc_container_inline } else { content_inline })
         };
         let mut collapsed_top = MarginStrut::default();
-        collapsed_top.append(margin_top_initial);
+        collapsed_top.append(margin_block_start_initial);
+        let oof_mark = ctx.oof_candidates.len();
+        let provisional_block = explicit_content.unwrap_or(0.0);
+        let provisional_phys = if vertical { PhysicalSize { width: provisional_block, height: content_inline } } else { PhysicalSize { width: content_inline, height: provisional_block } };
         let mut walker = Walker {
-            ctx, exclusions, space, content_inline, definite_content_block: explicit_content, child_pct_block,
-            content_origin_x, content_origin_y, padding_left: padding[3], padding_top: padding[0], padding_right: padding[1],
-            direction: style.direction, inline_line: None,
+            ctx, exclusions, space, content_inline, content_phys: provisional_phys,
+            definite_content_block: explicit_content, child_pct_block,
+            mode, dir: box_dir, content_origin_x, content_origin_y,
+            logical_padding: edges.logical.padding,
+            inline_line: None,
             container_frag: fragment_id, cursor: 0.0, pending: MarginStrut::default(),
             collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
-            parent_margin_bottom: margin_bottom_initial,
+            parent_margin_bottom: margin_block_end_initial,
             bfc_inline_offset, bfc_block_offset, bfc_container_inline,
             first_baseline: None, last_baseline: None,
-            ink: PhysicalRect { x: 0.0, y: 0.0, width: border_inline, height: 0.0 },
-            max_x: border_inline, max_y: 0.0, min_x: 0.0, intrinsic: IntrinsicAccum::default(),
+            ink: PhysicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+            max_x: 0.0, max_y: 0.0, min_x: 0.0, min_y: 0.0, intrinsic: IntrinsicAccum::default(),
         };
         walker.walk(box_id);
-        let Walker { ctx, exclusions, cursor, pending, first_baseline, last_baseline, ink, max_x, max_y, min_x, intrinsic, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, .. } = walker;
+        let Walker { ctx, exclusions, cursor, pending, first_baseline, last_baseline, ink, max_x, max_y, min_x, min_y, intrinsic, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, .. } = walker;
         let used_height_zero = explicit_content.unwrap_or(0.0).max(min_h).min(max_h).max(0.0) <= 0.0;
         let self_collapsing_parent = !establishes
-            && border[0] == 0.0 && padding[0] == 0.0 && border[2] == 0.0 && padding[2] == 0.0
+            && edges.logical.border.block_start == 0.0 && edges.logical.padding.block_start == 0.0 && edges.logical.border.block_end == 0.0 && edges.logical.padding.block_end == 0.0
             && used_height_zero && cursor <= 0.0
             && !matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable | DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid | DisplayMode::InlineBlock | DisplayMode::FlowRoot);
-        let collapse_bottom_allowed = collapse_bottom_allowed && style.height.is_auto() && explicit_content.is_none()
+        let collapse_bottom_allowed = collapse_bottom_allowed && block_style.is_auto() && explicit_content.is_none()
             && min_h <= cursor.max(0.0) + 1e-4;
         let (auto_content, effective_margin_top, effective_margin_bottom) = if self_collapsing_parent {
             let mut combined = collapsed_top;
@@ -246,8 +349,8 @@ mod inner {
             (auto, top, bottom)
         };
         let auto_min = if establishes { auto_content.max(exclusions.max_float_block_end()) } else { auto_content };
-        let ratio_auto_min = if style.min_height.is_auto() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_min } else { 0.0 };
-        let mut content_block = if style.height.is_auto() {
+        let ratio_auto_min = if min_block_style.is_auto() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_min } else { 0.0 };
+        let mut content_block = if block_style.is_auto() {
             ratio_derived_block.map_or_else(
                 || explicit_content.unwrap_or(auto_min),
                 |derived| derived.max(ratio_auto_min),
@@ -257,22 +360,81 @@ mod inner {
         };
         content_block = content_block.max(min_h).min(max_h).max(0.0);
         let border_block = content_block + pb_block;
-        let intrinsic = finalize_intrinsic(style, Some(basis), pb_inline, intrinsic);
+        let intrinsic = finalize_intrinsic(style, Some(basis), pb_inline, intrinsic, mode);
         let (rel_x, rel_y) = relative_offset(style, basis, height_basis(space));
-        let effective_margin = PhysicalEdges { top: effective_margin_top, right: margin_right, bottom: effective_margin_bottom, left: margin_left };
-        ctx.fragments.set_margin(fragment_id, effective_margin);
-        let border_rect = PhysicalRect { x: margin_left + rel_x, y: effective_margin_top + rel_y, width: border_inline, height: border_block };
-        let border_local = PhysicalRect { x: 0.0, y: 0.0, width: border_inline, height: border_block };
-        let ink_overflow = union_rect(border_local, ink);
-        let pad_end_inline = if style.direction == Direction::Rtl { padding[3] } else { padding[1] };
-        let scroll_width = if style.direction == Direction::Rtl {
-            max_x.max(border_inline) - min_x.min(0.0) + pad_end_inline
-        } else {
-            (max_x + pad_end_inline).max(border_inline)
+        let border_phys = if vertical { PhysicalSize { width: border_block, height: border_inline } } else { PhysicalSize { width: border_inline, height: border_block } };
+        let effective_logical_margins = LogicalMargins {
+            inline_start: Some(margin_inline_start), inline_end: Some(margin_inline_end),
+            block_start: Some(effective_margin_top), block_end: Some(effective_margin_bottom),
         };
-        let scroll_height = (max_y + padding[2]).max(border_block);
+        let effective_margin = logical_to_physical_margins(effective_logical_margins, mode, cb_dir);
+        ctx.fragments.set_margin(fragment_id, effective_margin);
+        let containing_phys = if space.writing_mode.is_vertical() {
+            PhysicalSize { width: space.available.block, height: space.available.inline }
+        } else {
+            PhysicalSize { width: space.available.inline, height: space.available.block }
+        };
+        let mut border_rect = if is_root_box {
+            let placed = logical_place(containing_phys, (0.0, 0.0), mode, cb_dir, margin_inline_start, effective_margin_top, border_inline, border_block);
+            PhysicalRect { x: placed.x + rel_x, y: placed.y + rel_y, width: placed.width, height: placed.height }
+        } else {
+            PhysicalRect { x: 0.0, y: 0.0, width: border_phys.width, height: border_phys.height }
+        };
+        if vertical && matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl) {
+            let delta = content_block - provisional_block;
+            if delta.abs() > 1e-4 {
+                let children: Vec<FragmentId> = ctx.fragments.children(fragment_id).collect();
+                for child in children {
+                    if let Some(fragment) = ctx.fragments.get_mut(child) {
+                        fragment.border_rect.x += delta;
+                    }
+                }
+            }
+        }
+        let align_shift = align_content_shift(style, content_block, border_block, pb_block, cursor.max(0.0));
+        if align_shift != 0.0 {
+            let (dx, dy) = physical_shift(align_shift, mode);
+            let children: Vec<FragmentId> = ctx.fragments.children(fragment_id).collect();
+            for child in children {
+                if let Some(fragment) = ctx.fragments.get_mut(child) {
+                    fragment.border_rect.x += dx;
+                    fragment.border_rect.y += dy;
+                }
+            }
+            for candidate in ctx.oof_candidates.iter_mut().skip(oof_mark) {
+                if candidate.inline_cb_owner.is_none() {
+                    candidate.static_pos.block_offset += align_shift;
+                }
+            }
+            border_rect.x += dx;
+            border_rect.y += dy;
+        }
+        let border_local = PhysicalRect { x: 0.0, y: 0.0, width: border_phys.width, height: border_phys.height };
+        let ink_overflow = union_rect(border_local, ink);
+        let (scroll_width, scroll_height) = if mode.is_vertical() {
+            let inline_end_pad = if box_dir == Direction::Rtl { padding[0] } else { padding[2] };
+            let height = if box_dir == Direction::Rtl {
+                max_y.max(border_phys.height) - min_y.min(0.0) + inline_end_pad
+            } else {
+                (max_y + inline_end_pad).max(border_phys.height)
+            };
+            let width = if matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl) {
+                max_x.max(border_phys.width) - min_x.min(0.0) + padding[3]
+            } else {
+                (max_x + padding[1]).max(border_phys.width)
+            };
+            (width, height)
+        } else {
+            let pad_end_inline = if box_dir == Direction::Rtl { padding[3] } else { padding[1] };
+            let width = if box_dir == Direction::Rtl {
+                max_x.max(border_phys.width) - min_x.min(0.0) + pad_end_inline
+            } else {
+                (max_x + pad_end_inline).max(border_phys.width)
+            };
+            (width, (max_y + padding[2]).max(border_phys.height))
+        };
         let scroll_overflow = if style.has_contain_cb() {
-            PhysicalSize { width: border_inline, height: border_block }
+            border_phys
         } else {
             PhysicalSize { width: scroll_width, height: scroll_height }
         };
@@ -294,15 +456,15 @@ mod inner {
 
     struct Walker<'a, 'b> {
         ctx: &'a mut LayoutCtx<'b>, exclusions: &'a mut ExclusionSpace, space: &'a ConstraintSpace,
-        content_inline: f32, definite_content_block: Option<f32>, child_pct_block: Option<f32>,
-        content_origin_x: f32, content_origin_y: f32, padding_left: f32, padding_top: f32, padding_right: f32,
-        direction: Direction, inline_line: Option<(f32, f32)>,
+        content_inline: f32, content_phys: PhysicalSize, definite_content_block: Option<f32>, child_pct_block: Option<f32>,
+        content_origin_x: f32, content_origin_y: f32, logical_padding: LogicalEdges,
+        mode: WritingMode, dir: Direction, inline_line: Option<(f32, f32)>,
         container_frag: FragmentId, cursor: f32, pending: MarginStrut,
         collapse_top_open: bool, collapse_bottom_allowed: bool, collapsed_top: MarginStrut,
         parent_margin_bottom: f32,
         bfc_inline_offset: f32, bfc_block_offset: f32, bfc_container_inline: f32,
         first_baseline: Option<f32>, last_baseline: Option<f32>,
-        ink: PhysicalRect, max_x: f32, max_y: f32, min_x: f32, intrinsic: IntrinsicAccum,
+        ink: PhysicalRect, max_x: f32, max_y: f32, min_x: f32, min_y: f32, intrinsic: IntrinsicAccum,
     }
 
     impl Walker<'_, '_> {
@@ -325,10 +487,10 @@ mod inner {
         }
 
         fn push_oof(&mut self, child: BoxId, style: &BoxStyle) {
-            let mut inline_offset = if self.direction == Direction::Rtl { self.padding_right } else { self.padding_left };
+            let mut inline_offset = self.logical_padding.inline_start;
             if style.original_inline_level() {
-                let bfc_y = self.bfc_block_offset + self.cursor + self.pending.sum();
-                let (band_start, band_end) = self.exclusions.available_band(bfc_y, 1.0, self.bfc_container_inline);
+                let bfc_block = self.bfc_block_offset + self.cursor + self.pending.sum();
+                let (band_start, band_end) = self.exclusions.available_band(bfc_block, 1.0, self.bfc_container_inline);
                 let local_start = (band_start - self.bfc_inline_offset).clamp(0.0, self.content_inline);
                 let local_end = (band_end - self.bfc_inline_offset).clamp(local_start, self.content_inline);
                 let indent = if self.cursor == 0.0 { style.text_indent.resolve_or_zero(Some(self.content_inline)) } else { 0.0 };
@@ -336,47 +498,41 @@ mod inner {
                 let align = match style.text_align {
                     TextAlign::Center => free * 0.5,
                     TextAlign::End => free,
-                    TextAlign::Left if self.direction == Direction::Rtl => free,
-                    TextAlign::Right if self.direction == Direction::Ltr => free,
+                    TextAlign::Left if self.dir == Direction::Rtl => free,
+                    TextAlign::Right if self.dir == Direction::Ltr => free,
                     _ => 0.0,
                 };
-                let content_x = local_start + indent + align;
-                inline_offset = if self.direction == Direction::Rtl {
-                    self.padding_right + (self.content_inline - content_x)
-                } else {
-                    self.padding_left + content_x
-                };
+                inline_offset = self.logical_padding.inline_start + local_start + indent + align;
             }
             let static_pos = OofStaticPosition {
                 inline_offset,
-                block_offset: self.padding_top + self.cursor + self.pending.sum(),
+                block_offset: self.logical_padding.block_start + self.cursor + self.pending.sum(),
                 inline_cb_rect: None,
             };
             self.ctx.oof_candidates.push(OofCandidate { box_id: child, static_pos, is_fixed: style.position == PositionKind::Fixed, inline_cb_owner: None });
         }
 
-        fn translate_oof_candidates(&mut self, mark: usize, border: PhysicalEdges, border_width: f32, x_rel_padding: f32, y_rel_padding: f32) {
+        fn translate_oof_candidates(&mut self, mark: usize, border: PhysicalEdges, inline_origin: f32, block_origin: f32, rel_inline: f32, rel_block: f32) {
             if mark >= self.ctx.oof_candidates.len() { return; }
-            let parent_padding_inline = self.content_inline + self.padding_left + self.padding_right;
-            let child_padding_left = x_rel_padding + border.left;
-            let child_padding_right = x_rel_padding + border_width - border.right;
-            let child_padding_top = y_rel_padding + border.top;
-            let ltr = self.direction == Direction::Ltr;
+            let border_logical = physical_edges_to_logical(border, self.mode, self.dir);
+            let inline_base = self.logical_padding.inline_start + inline_origin + rel_inline + border_logical.inline_start;
+            let block_base = self.logical_padding.block_start + block_origin + rel_block + border_logical.block_start;
             for candidate in self.ctx.oof_candidates.iter_mut().skip(mark) {
-                candidate.static_pos.inline_offset = if ltr {
-                    child_padding_left + candidate.static_pos.inline_offset
-                } else {
-                    (parent_padding_inline - child_padding_right) + candidate.static_pos.inline_offset
-                };
-                candidate.static_pos.block_offset += child_padding_top;
+                candidate.static_pos.inline_offset += inline_base;
+                candidate.static_pos.block_offset += block_base;
             }
         }
 
-        fn child_space(&self) -> ConstraintSpace {
+        fn child_space(&self, child_style: &BoxStyle) -> ConstraintSpace {
             let mut space = self.space.clone();
-            space.direction = self.direction;
+            space.writing_mode = self.mode;
+            space.direction = self.dir;
             space.available.inline = self.content_inline;
-            if let Some(block) = self.definite_content_block { space.available.block = block; }
+            if self.mode.is_vertical() {
+                space.available.block = self.definite_content_block.unwrap_or(self.content_phys.width);
+            } else if let Some(block) = self.definite_content_block {
+                space.available.block = block;
+            }
             space.pct_inline = Some(self.content_inline);
             space.fixed_inline = Some(self.content_inline);
             space.pct_block = self.child_pct_block;
@@ -385,63 +541,72 @@ mod inner {
             space.is_new_bfc = false;
             space.used_inline = None;
             space.used_block = None;
-            space.abs_block_y = self.space.abs_block_y + self.padding_top + self.cursor + self.pending.sum();
-            space
+            space.abs_block_y = self.space.abs_block_y + self.logical_padding.block_start + self.cursor + self.pending.sum();
+            if child_style.writing_mode != self.mode {
+                reproject_space(&space, child_style.writing_mode, self.dir)
+            } else {
+                space
+            }
         }
 
         fn layout_float(&mut self, child: BoxId, style: &BoxStyle) {
             let boxes = self.ctx.boxes;
             let Some(node) = boxes.get(child) else { return };
             let kind = node.kind;
-            let edges = resolve_edges(style, self.content_inline);
-            let margins = [edges.margin[0].unwrap_or(0.0), edges.margin[1].unwrap_or(0.0), edges.margin[2].unwrap_or(0.0), edges.margin[3].unwrap_or(0.0)];
-            let pb_inline = inline_extent(&edges);
-            let min_w = bound_content(style.min_width, Some(self.content_inline), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
-            let max_w = bound_content(style.max_width, Some(self.content_inline), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
-            let explicit = bound_content(style.width, Some(self.content_inline), pb_inline, style.box_sizing);
-            let space = self.child_space();
+            let edges = resolve_edges(style, self.content_inline, self.mode, self.dir);
+            let margins = edges.logical.margin;
+            let pb_inline = logical_inline_extent(&edges);
+            let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
+            let min_style = if self.mode.is_vertical() { style.min_height } else { style.min_width };
+            let max_style = if self.mode.is_vertical() { style.max_height } else { style.max_width };
+            let min_w = bound_content(min_style, Some(self.content_inline), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
+            let max_w = bound_content(max_style, Some(self.content_inline), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
+            let explicit = bound_content(inline_style, Some(self.content_inline), pb_inline, style.box_sizing);
+            let space = self.child_space(style);
             let content_width = match explicit {
                 Some(width) => width.max(min_w).min(max_w).max(0.0),
                 None => {
                     let intrinsic = measure_box(self.ctx, child, &space);
-                    let available = (self.content_inline - margins[1] - margins[3] - pb_inline).max(0.0);
+                    let available = (self.content_inline - margins.inline_start.unwrap_or(0.0) - margins.inline_end.unwrap_or(0.0) - pb_inline).max(0.0);
                     let shrink = intrinsic.max_content.max(intrinsic.min_content).min(available).max(intrinsic.min_content);
                     shrink.max(min_w).min(max_w).max(0.0)
                 }
             };
             let oof_mark = self.ctx.oof_candidates.len();
             let (fragment, intrinsic) = self.layout_float_box(child, kind, &space, content_width, pb_inline);
-            self.ctx.fragments.set_margin(
-                fragment,
-                PhysicalEdges { top: margins[0], right: margins[1], bottom: margins[2], left: margins[3] },
-            );
+            let physical_margin = logical_to_physical_margins(margins, self.mode, self.dir);
+            self.ctx.fragments.set_margin(fragment, physical_margin);
             if let Some(fragment) = self.ctx.fragments.get_mut(fragment) {
                 fragment.set_float(true);
             }
-            let Some((border_w, border_h, border_edges)) = self.ctx.fragments.get(fragment).map(|f| (f.border_rect.width, f.border_rect.height, f.border(self.ctx.fragments))) else { return };
-            let outer_w = (border_w + margins[1] + margins[3]).max(0.0);
-            let outer_h = (border_h + margins[0] + margins[2]).max(0.0);
+            let Some((border_rect, border_edges)) = self.ctx.fragments.get(fragment).map(|f| (f.border_rect, f.border(self.ctx.fragments))) else { return };
+            let child_inline = if self.mode.is_vertical() { border_rect.height } else { border_rect.width };
+            let child_block = if self.mode.is_vertical() { border_rect.width } else { border_rect.height };
+            let outer_inline = (child_inline + margins.inline_start.unwrap_or(0.0) + margins.inline_end.unwrap_or(0.0)).max(0.0);
+            let outer_block = (child_block + margins.block_start.unwrap_or(0.0) + margins.block_end.unwrap_or(0.0)).max(0.0);
             let inline_line = self.inline_line;
-            let place_on_line = inline_line.is_some_and(|(_, used)| style.clear == ClearSide::None && self.exclusions.is_empty() && used + outer_w <= self.content_inline + FIT_SLACK);
+            let place_on_line = inline_line.is_some_and(|(_, used)| style.clear == ClearSide::None && self.exclusions.is_empty() && used + outer_inline <= self.content_inline + FIT_SLACK);
             let mut start_block = if place_on_line { inline_line.map_or(self.cursor, |(top, _)| top) } else { self.cursor };
             let (clear_left, clear_right) = clear_flags(style.clear);
             if clear_left || clear_right {
                 start_block = self.exclusions.clearance_offset(clear_left, clear_right, self.bfc_block_offset + start_block) - self.bfc_block_offset;
             }
-            let (band_y_bfc, band_start_bfc, band_end_bfc) = self.exclusions.find_band_for_box(self.bfc_block_offset + start_block, outer_w, outer_h, self.bfc_container_inline);
+            let (band_y_bfc, band_start_bfc, band_end_bfc) = self.exclusions.find_band_for_box(self.bfc_block_offset + start_block, outer_inline, outer_block, self.bfc_container_inline);
             let band_y = (band_y_bfc - self.bfc_block_offset).max(0.0);
             let local_start = (band_start_bfc - self.bfc_inline_offset).clamp(0.0, self.content_inline);
             let local_end = (band_end_bfc - self.bfc_inline_offset).clamp(local_start, self.content_inline);
             let side = if style.float == FloatSide::Right { FloatBandSide::Right } else { FloatBandSide::Left };
             let line_offset = if place_on_line { inline_line.map_or(0.0, |(_, used)| used) } else { 0.0 };
-            let inline_pos = match side { FloatBandSide::Left => local_start.max(line_offset), FloatBandSide::Right => (local_end - outer_w).max(local_start) };
-            let rect = LogicalRect { origin: LogicalPoint { inline: self.bfc_inline_offset + inline_pos, block: band_y_bfc }, size: LogicalSize { inline: outer_w, block: outer_h } };
+            let inline_pos = match side { FloatBandSide::Left => local_start.max(line_offset), FloatBandSide::Right => (local_end - outer_inline).max(local_start) };
+            let rect = LogicalRect { origin: LogicalPoint { inline: self.bfc_inline_offset + inline_pos, block: band_y_bfc }, size: LogicalSize { inline: outer_inline, block: outer_block } };
             self.exclusions.add_float(FloatExclusion { rect, side });
             let (rel_x, rel_y) = relative_offset(style, self.content_inline, self.definite_content_block);
-            let (x, y) = (self.content_origin_x + inline_pos + margins[3] + rel_x, self.content_origin_y + band_y + margins[0] + rel_y);
-            let x_rel_padding = self.padding_left + inline_pos + margins[3] + rel_x;
-            let y_rel_padding = self.padding_top + band_y + margins[0] + rel_y;
-            self.translate_oof_candidates(oof_mark, border_edges, border_w, x_rel_padding, y_rel_padding);
+            let (rel_inline, rel_block) = physical_delta_to_logical(rel_x, rel_y, self.mode, self.dir);
+            let inline_origin = inline_pos + margins.inline_start.unwrap_or(0.0);
+            let block_origin = band_y + margins.block_start.unwrap_or(0.0);
+            let target = logical_place(self.content_phys, (self.content_origin_x, self.content_origin_y), self.mode, self.dir, inline_origin, block_origin, child_inline, child_block);
+            let (x, y) = (target.x + rel_x, target.y + rel_y);
+            self.translate_oof_candidates(oof_mark, border_edges, inline_origin, block_origin, rel_inline, rel_block);
             self.inline_line = None;
             place_fragment(self.ctx, fragment, x, y);
             self.ctx.fragments.append_child(self.container_frag, fragment);
@@ -450,8 +615,9 @@ mod inner {
                 let scroll = self.ctx.scroll_container_fragment(child);
                 crate::fc::replaced_oof::record_sticky_constraint_in(self.ctx, fragment, style, cb_rect, Some(self.container_frag), scroll);
             }
-            let cmin = intrinsic.min_content.max(0.0) + pb_inline + margins[1] + margins[3];
-            let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + pb_inline + margins[1] + margins[3];
+            let outer_m = margins.inline_start.unwrap_or(0.0) + margins.inline_end.unwrap_or(0.0);
+            let cmin = intrinsic.min_content.max(0.0) + pb_inline + outer_m;
+            let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + pb_inline + outer_m;
             self.intrinsic.add(style, cmin, cmax);
             self.include_child(fragment, style.direction);
         }
@@ -467,25 +633,26 @@ mod inner {
         }
 
         fn layout_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind) {
-            let edges = resolve_edges(style, self.content_inline);
-            let top_margin = edges.margin[0].unwrap_or(0.0);
-            let left_margin = edges.margin[3].unwrap_or(0.0);
-            let right_margin = edges.margin[1].unwrap_or(0.0);
+            let edges = resolve_edges(style, self.content_inline, self.mode, self.dir);
+            let margin_block_start = edges.logical.margin.block_start.unwrap_or(0.0);
+            let margin_inline_start = edges.logical.margin.inline_start.unwrap_or(0.0);
+            let margin_inline_end = edges.logical.margin.inline_end.unwrap_or(0.0);
             let base_pending = self.pending;
             let mut provisional = base_pending;
-            provisional.append(top_margin);
+            provisional.append(margin_block_start);
             let provisional_top = self.cursor + provisional.sum();
-            let mut space = self.child_space();
+            let mut space = self.child_space(style);
             space.fragmentainer_offset = self.bfc_block_offset + provisional_top;
-            space.bfc_inline_offset = self.bfc_inline_offset + left_margin;
+            space.bfc_inline_offset = self.bfc_inline_offset + margin_inline_start;
             space.bfc_container_inline = self.bfc_container_inline;
-            let avoid_floats = kind == BoxKind::Replaced || establishes_bfc(style);
-            if establishes_bfc(style) && !self.exclusions.is_empty() {
+            let child_bfc = establishes_bfc_ctx(self.ctx, child, style);
+            let avoid_floats = kind == BoxKind::Replaced || child_bfc;
+            if child_bfc && style.writing_mode == self.mode && !self.exclusions.is_empty() {
                 let mb_top = self.cursor + base_pending.sum();
                 let (band_start, band_end) = self.exclusions.available_band(self.bfc_block_offset + mb_top, 1.0, self.bfc_container_inline);
                 let local_start = (band_start - self.bfc_inline_offset).clamp(0.0, self.content_inline);
                 let local_end = (band_end - self.bfc_inline_offset).clamp(local_start, self.content_inline);
-                let available = (local_end - local_start - left_margin - right_margin).max(0.0);
+                let available = (local_end - local_start - margin_inline_start - margin_inline_end).max(0.0);
                 space.available.inline = available;
                 space.fixed_inline = Some(available);
                 space.pct_inline = Some(available);
@@ -496,27 +663,37 @@ mod inner {
             let mut margin = fragment_ref.margin(self.ctx.fragments);
             let border_rect = fragment_ref.border_rect;
             let border_edges = fragment_ref.border(self.ctx.fragments);
-            let has_auto_inline_margin = matches!(style.margin[3], LengthPctAuto::Auto) || matches!(style.margin[1], LengthPctAuto::Auto);
-            let width_definite = space.used_inline.is_some() || style.width.resolve(Some(self.content_inline)).filter(|v| v.is_finite()).is_some();
+            let orthogonal = style.writing_mode != self.mode;
+            let mut margin_logical = if orthogonal {
+                edges.logical.margin
+            } else {
+                logical_margins_from_physical([Some(margin.top), Some(margin.right), Some(margin.bottom), Some(margin.left)], self.mode, self.dir)
+            };
+            let child_inline = if self.mode.is_vertical() { border_rect.height } else { border_rect.width };
+            let child_block = if self.mode.is_vertical() { border_rect.width } else { border_rect.height };
+            let (is_idx, ie_idx, _, _) = margin_side_indices(self.mode, self.dir);
+            let has_auto_inline_margin = matches!(style.margin[is_idx], LengthPctAuto::Auto) || matches!(style.margin[ie_idx], LengthPctAuto::Auto);
+            let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
+            let width_definite = space.used_inline.is_some() || inline_style.resolve(Some(self.content_inline)).filter(|v| v.is_finite()).is_some();
             if has_auto_inline_margin && (kind == BoxKind::Replaced || width_definite) {
-                let left = edges.margin[3];
-                let right = edges.margin[1];
-                let top = edges.margin[0].unwrap_or(0.0);
-                let bottom = edges.margin[2].unwrap_or(0.0);
-                let (ml, mr) = match (left, right) {
-                    (Some(l), Some(r)) => (l, r),
+                let start = edges.logical.margin.inline_start;
+                let end = edges.logical.margin.inline_end;
+                let (ms, me) = match (start, end) {
+                    (Some(s), Some(e)) => (s, e),
                     _ => {
-                        let free = self.content_inline - border_rect.width - left.unwrap_or(0.0) - right.unwrap_or(0.0);
-                        solve_auto_margins(left, right, free, self.direction)
+                        let free = self.content_inline - child_inline - start.unwrap_or(0.0) - end.unwrap_or(0.0);
+                        solve_logical_margins(start, end, free)
                     }
                 };
-                margin = PhysicalEdges { top, right: mr, bottom, left: ml };
+                margin_logical.inline_start = Some(ms);
+                margin_logical.inline_end = Some(me);
+                margin = logical_to_physical_margins(margin_logical, self.mode, self.dir);
                 self.ctx.fragments.set_margin(fragment, margin);
             }
-            let outer_w = (border_rect.width + margin.left + margin.right).max(0.0);
-            let outer_h = (border_rect.height + margin.top + margin.bottom).max(0.0);
+            let outer_inline = (child_inline + margin_logical.inline_start.unwrap_or(0.0) + margin_logical.inline_end.unwrap_or(0.0)).max(0.0);
+            let outer_block = (child_block + margin_logical.block_start.unwrap_or(0.0) + margin_logical.block_end.unwrap_or(0.0)).max(0.0);
             let mut combined_pending = base_pending;
-            combined_pending.append(margin.top);
+            combined_pending.append(margin_logical.block_start.unwrap_or(0.0));
             let pre_clear_top = self.cursor + combined_pending.sum();
             let mut border_top = pre_clear_top;
             let (clear_left, clear_right) = clear_flags(style.clear);
@@ -524,13 +701,13 @@ mod inner {
                 border_top = self.exclusions.clearance_offset(clear_left, clear_right, self.bfc_block_offset + border_top) - self.bfc_block_offset;
             }
             let has_clearance = border_top > pre_clear_top;
-            let self_collapsing = matches!(kind, BoxKind::Block | BoxKind::AnonymousBlock) && is_self_collapsing(style, &border_rect, &edges);
+            let self_collapsing = matches!(kind, BoxKind::Block | BoxKind::AnonymousBlock) && !child_bfc && is_self_collapsing(style, &border_rect, &edges);
             let mut placed_border_top = border_top;
             let mut inline_shift = 0.0;
             if avoid_floats {
-                let mb_top = border_top - margin.top;
-                let (band_y_bfc, band_start_bfc, _) = self.exclusions.find_band_for_box(self.bfc_block_offset + mb_top, outer_w, outer_h, self.bfc_container_inline);
-                placed_border_top = (band_y_bfc - self.bfc_block_offset) + margin.top;
+                let mb_top = border_top - margin_logical.block_start.unwrap_or(0.0);
+                let (band_y_bfc, band_start_bfc, _) = self.exclusions.find_band_for_box(self.bfc_block_offset + mb_top, outer_inline, outer_block, self.bfc_container_inline);
+                placed_border_top = (band_y_bfc - self.bfc_block_offset) + margin_logical.block_start.unwrap_or(0.0);
                 inline_shift = (band_start_bfc - self.bfc_inline_offset).max(0.0);
             }
             let mut advance_cursor = true;
@@ -539,7 +716,7 @@ mod inner {
             } else if self.collapse_top_open {
                 if self_collapsing {
                     self.pending = combined_pending;
-                    self.pending.append(margin.bottom);
+                    self.pending.append(margin_logical.block_end.unwrap_or(0.0));
                     placed_border_top = 0.0;
                     advance_cursor = false;
                 } else {
@@ -549,25 +726,26 @@ mod inner {
                     if !avoid_floats {
                         placed_border_top = 0.0;
                     } else {
-                        placed_border_top -= margin.top;
+                        placed_border_top -= margin_logical.block_start.unwrap_or(0.0);
                     }
                 }
             }
             let (rel_x, rel_y) = relative_offset(style, self.content_inline, self.definite_content_block);
-            let (x, y) = (self.content_origin_x + inline_shift + margin.left + rel_x, self.content_origin_y + placed_border_top + rel_y);
-            let x_rel_padding = self.padding_left + inline_shift + margin.left + rel_x;
-            let y_rel_padding = self.padding_top + placed_border_top + rel_y;
-            self.translate_oof_candidates(oof_mark, border_edges, border_rect.width, x_rel_padding, y_rel_padding);
+            let (rel_inline, rel_block) = physical_delta_to_logical(rel_x, rel_y, self.mode, self.dir);
+            let inline_origin = inline_shift + margin_logical.inline_start.unwrap_or(0.0);
+            let target = logical_place(self.content_phys, (self.content_origin_x, self.content_origin_y), self.mode, self.dir, inline_origin, placed_border_top, child_inline, child_block);
+            let (x, y) = (target.x + rel_x, target.y + rel_y);
+            self.translate_oof_candidates(oof_mark, border_edges, inline_origin, placed_border_top, rel_inline, rel_block);
             place_fragment(self.ctx, fragment, x, y);
             self.ctx.fragments.append_child(self.container_frag, fragment);
             if advance_cursor {
                 if self_collapsing {
                     self.pending = combined_pending;
-                    self.pending.append(margin.bottom);
+                    self.pending.append(margin_logical.block_end.unwrap_or(0.0));
                 } else {
-                    self.cursor = placed_border_top + border_rect.height.max(0.0);
+                    self.cursor = placed_border_top + child_block.max(0.0);
                     self.pending = MarginStrut::default();
-                    self.pending.append(margin.bottom);
+                    self.pending.append(margin_logical.block_end.unwrap_or(0.0));
                 }
             }
             if style.position == PositionKind::Sticky {
@@ -583,8 +761,8 @@ mod inner {
             } else {
                 self.inline_line = None;
             }
-            let outer_pb = inline_extent(&edges);
-            let outer_m = margin.left + margin.right;
+            let outer_pb = logical_inline_extent(&edges);
+            let outer_m = margin_logical.inline_start.unwrap_or(0.0) + margin_logical.inline_end.unwrap_or(0.0);
             let cmin = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
             let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m;
             self.intrinsic.add(style, cmin, cmax);
@@ -602,18 +780,40 @@ mod inner {
 
         fn include_child(&mut self, fragment_id: FragmentId, direction: Direction) {
             let Some(fragment) = self.ctx.fragments.get(fragment_id) else { return };
-            let (border, margin, ink, scroll) = (fragment.border_rect, fragment.margin(self.ctx.fragments), fragment.ink_overflow(self.ctx.fragments), fragment.scroll_overflow(self.ctx.fragments));
+            let (border, margin, ink, scroll, clips) = (fragment.border_rect, fragment.margin(self.ctx.fragments), fragment.ink_overflow(self.ctx.fragments), fragment.scroll_overflow(self.ctx.fragments), fragment.clips_overflow());
             let ink_parent = if ink == border { border } else { PhysicalRect { x: border.x + ink.x, y: border.y + ink.y, width: ink.width, height: ink.height } };
             self.ink = union_rect(self.ink, ink_parent);
-            let (left, right) = if direction == Direction::Rtl {
-                let right = border.x + border.width;
-                (right - scroll.width, right)
+            let content_w = if clips { border.width } else { scroll.width };
+            let content_h = if clips { border.height } else { scroll.height };
+            if self.mode.is_vertical() {
+                let (left, right) = if matches!(self.mode, WritingMode::VerticalRl | WritingMode::SidewaysRl) {
+                    let right = border.x + border.width;
+                    (right - content_w, right)
+                } else {
+                    (border.x, border.x + content_w)
+                };
+                self.min_x = self.min_x.min(left);
+                self.max_x = self.max_x.max(right).max(border.x + border.width + margin.right);
+                let (top, bottom) = if direction == Direction::Rtl {
+                    let bottom = border.y + border.height;
+                    (bottom - content_h, bottom)
+                } else {
+                    (border.y, border.y + content_h)
+                };
+                self.min_y = self.min_y.min(top);
+                self.max_y = self.max_y.max(bottom).max(border.y + border.height + margin.bottom);
             } else {
-                (border.x, border.x + scroll.width)
-            };
-            self.min_x = self.min_x.min(left);
-            self.max_x = self.max_x.max(right).max(border.x + border.width + margin.right);
-            self.max_y = self.max_y.max(border.y + scroll.height).max(border.y + border.height + margin.bottom);
+                let (left, right) = if direction == Direction::Rtl {
+                    let right = border.x + border.width;
+                    (right - content_w, right)
+                } else {
+                    (border.x, border.x + content_w)
+                };
+                self.min_x = self.min_x.min(left);
+                self.max_x = self.max_x.max(right).max(border.x + border.width + margin.right);
+                self.min_y = self.min_y.min(border.y);
+                self.max_y = self.max_y.max(border.y + content_h).max(border.y + border.height + margin.bottom);
+            }
         }
     }
 
@@ -647,13 +847,16 @@ mod inner {
     }
 
     fn is_self_collapsing(style: &BoxStyle, border_rect: &PhysicalRect, edges: &ResolvedEdges) -> bool {
-        border_rect.height <= 0.0
-            && (style.height.is_auto() || matches!(style.height, LengthPctAuto::Px(px) if px == 0.0))
-            && (matches!(style.min_height, LengthPctAuto::Auto)
-                || matches!(style.min_height, LengthPctAuto::Px(px) if px == 0.0))
-            && edges.border[0] == 0.0 && edges.border[2] == 0.0
-            && edges.padding[0] == 0.0 && edges.padding[2] == 0.0
-            && !establishes_bfc(style)
+        let vertical = style.writing_mode.is_vertical();
+        let block_size = if vertical { border_rect.width } else { border_rect.height };
+        let block_style = if vertical { style.width } else { style.height };
+        let min_block = if vertical { style.min_width } else { style.min_height };
+        block_size <= 0.0
+            && (block_style.is_auto() || matches!(block_style, LengthPctAuto::Px(px) if px == 0.0))
+            && (matches!(min_block, LengthPctAuto::Auto)
+                || matches!(min_block, LengthPctAuto::Px(px) if px == 0.0))
+            && edges.logical.border.block_start == 0.0 && edges.logical.border.block_end == 0.0
+            && edges.logical.padding.block_start == 0.0 && edges.logical.padding.block_end == 0.0
             && !matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable | DisplayMode::TableRowGroup | DisplayMode::TableRow | DisplayMode::TableCell)
     }
 
@@ -689,10 +892,79 @@ mod inner {
         matches!(style.display, DisplayMode::InlineBlock | DisplayMode::FlowRoot | DisplayMode::TableCell | DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid | DisplayMode::Table | DisplayMode::InlineTable)
     }
 
+    fn body_overflow_propagates(ctx: &LayoutCtx<'_>, box_id: BoxId) -> bool {
+        let Some(node) = ctx.boxes.get(box_id) else { return false };
+        let (Some(node_id), Some(doc), Some(parent)) = (node.node_id, ctx.doc, node.parent) else { return false };
+        if !doc.element(node_id).is_some_and(|el| &*el.local_name == "body") { return false; }
+        let Some(parent_node) = ctx.boxes.get(parent) else { return false };
+        let parent_is_root = Some(parent) == ctx.boxes.root() || parent_node.node_id.and_then(|id| doc.element(id)).is_some_and(|el| &*el.local_name == "html");
+        if !parent_is_root { return false; }
+        let s = ctx.boxes.style_by_id(parent_node.style_id);
+        s.overflow_x == OverflowMode::Visible && s.overflow_y == OverflowMode::Visible
+    }
+
+    fn establishes_bfc_ctx(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle) -> bool {
+        if body_overflow_propagates(ctx, box_id) {
+            let mut effective = style.clone();
+            effective.overflow_x = OverflowMode::Visible;
+            effective.overflow_y = OverflowMode::Visible;
+            return establishes_bfc(&effective);
+        }
+        establishes_bfc(style)
+    }
+
+    fn clips_overflow_ctx(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle) -> bool {
+        if body_overflow_propagates(ctx, box_id) {
+            style.clips_paint_contain() || style.has_contain_cb()
+        } else {
+            clips_overflow(style)
+        }
+    }
+
     fn is_root_element_box(ctx: &LayoutCtx<'_>, box_id: BoxId, node_id: Option<wave_dom::NodeId>) -> bool {
         if Some(box_id) == ctx.boxes.root() { return true; }
         let Some(doc) = ctx.doc else { return false };
         node_id.and_then(|id| doc.element(id)).is_some_and(|el| &*el.local_name == "html")
+    }
+
+    fn is_table_internal_display(display: DisplayMode) -> bool {
+        matches!(
+            display,
+            DisplayMode::TableRowGroup
+                | DisplayMode::TableHeaderGroup
+                | DisplayMode::TableFooterGroup
+                | DisplayMode::TableRow
+                | DisplayMode::TableCell
+                | DisplayMode::TableColumn
+                | DisplayMode::TableColumnGroup
+                | DisplayMode::TableCaption
+        )
+    }
+
+    pub(crate) fn root_effective_mode_dir(ctx: &LayoutCtx<'_>, root_box: BoxId, root_style: &BoxStyle) -> (WritingMode, Direction) {
+        let mut mode = root_style.writing_mode;
+        let mut dir = root_style.direction;
+        let Some(root_node) = ctx.boxes.get(root_box) else { return (mode, dir) };
+        let (Some(root_node_id), Some(doc)) = (root_node.node_id, ctx.doc) else { return (mode, dir) };
+        if !doc.element(root_node_id).is_some_and(|el| &*el.local_name == "html") { return (mode, dir); }
+        let Ok(Some(body_node_id)) = doc.query_selector(doc.root(), "body") else { return (mode, dir) };
+        let mut stack = vec![root_box];
+        let mut body_box = None;
+        while let Some(id) = stack.pop() {
+            let Some(node) = ctx.boxes.get(id) else { continue };
+            if node.node_id == Some(body_node_id) { body_box = Some(id); break; }
+            stack.extend(ctx.boxes.children(id));
+        }
+        let Some(body_box) = body_box else { return (mode, dir) };
+        let Some(body_node) = ctx.boxes.get(body_box) else { return (mode, dir) };
+        let body_style = ctx.boxes.style_by_id(body_node.style_id);
+        if body_style.display == DisplayMode::None || body_style.display == DisplayMode::Contents { return (mode, dir); }
+        if root_style.is_size_container() || body_style.is_size_container() { return (mode, dir); }
+        dir = body_style.direction;
+        if !is_table_internal_display(body_style.display) {
+            mode = body_style.writing_mode;
+        }
+        (mode, dir)
     }
 
     fn is_oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) }
@@ -700,16 +972,79 @@ mod inner {
     fn inline_basis(space: &ConstraintSpace) -> f32 { space.pct_inline.unwrap_or(space.available.inline).max(0.0) }
     fn height_basis(space: &ConstraintSpace) -> Option<f32> { if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block } }
 
-    fn resolve_edges(style: &BoxStyle, basis: f32) -> ResolvedEdges {
+    fn resolve_edges(style: &BoxStyle, basis: f32, mode: WritingMode, dir: Direction) -> ResolvedEdges {
+        let padding = style.padding.map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
+        let border = style.border.map(|value| value.max(0.0));
+        let margin = style.margin.map(|value| value.resolve(Some(basis)));
+        let logical_padding = physical_edges_to_logical(edges_to_physical(padding), mode, dir);
+        let logical_border = physical_edges_to_logical(edges_to_physical(border), mode, dir);
+        let logical_margin = logical_margins_from_physical(margin, mode, dir);
         ResolvedEdges {
-            padding: style.padding.map(|value| value.resolve_or_zero(Some(basis)).max(0.0)),
-            border: style.border.map(|value| value.max(0.0)),
-            margin: style.margin.map(|value| value.resolve(Some(basis))),
+            padding,
+            border,
+            logical: LogicalResolved { padding: logical_padding, border: logical_border, margin: logical_margin },
         }
     }
 
-    fn inline_extent(edges: &ResolvedEdges) -> f32 { edges.padding[1] + edges.padding[3] + edges.border[1] + edges.border[3] }
-    fn block_extent(edges: &ResolvedEdges) -> f32 { edges.padding[0] + edges.padding[2] + edges.border[0] + edges.border[2] }
+    fn logical_margins_from_physical(values: [Option<f32>; 4], mode: WritingMode, dir: Direction) -> LogicalMargins {
+        let (is, ie, bs, be) = margin_side_indices(mode, dir);
+        LogicalMargins { inline_start: values[is], inline_end: values[ie], block_start: values[bs], block_end: values[be] }
+    }
+
+    fn logical_to_physical_margins(margins: LogicalMargins, mode: WritingMode, dir: Direction) -> PhysicalEdges {
+        let (is, ie, bs, be) = margin_side_indices(mode, dir);
+        let mut values = [0.0f32; 4];
+        values[is] = margins.inline_start.unwrap_or(0.0);
+        values[ie] = margins.inline_end.unwrap_or(0.0);
+        values[bs] = margins.block_start.unwrap_or(0.0);
+        values[be] = margins.block_end.unwrap_or(0.0);
+        PhysicalEdges { top: values[0], right: values[1], bottom: values[2], left: values[3] }
+    }
+
+    fn physical_delta_to_logical(dx: f32, dy: f32, mode: WritingMode, dir: Direction) -> (f32, f32) {
+        if mode.is_vertical() {
+            let block = match mode {
+                WritingMode::VerticalRl | WritingMode::SidewaysRl => -dx,
+                _ => dx,
+            };
+            let inline_start_top = match mode {
+                WritingMode::SidewaysLr => dir == Direction::Rtl,
+                _ => dir == Direction::Ltr,
+            };
+            let inline = if inline_start_top { dy } else { -dy };
+            (inline, block)
+        } else {
+            let inline = if dir == Direction::Ltr { dx } else { -dx };
+            (inline, dy)
+        }
+    }
+
+    fn logical_inline_extent(edges: &ResolvedEdges) -> f32 {
+        edges.logical.padding.inline_start + edges.logical.padding.inline_end + edges.logical.border.inline_start + edges.logical.border.inline_end
+    }
+    fn logical_block_extent(edges: &ResolvedEdges) -> f32 {
+        edges.logical.padding.block_start + edges.logical.padding.block_end + edges.logical.border.block_start + edges.logical.border.block_end
+    }
+
+    fn solve_logical_margins(start: Option<f32>, end: Option<f32>, free: f32) -> (f32, f32) {
+        match (start, end) {
+            (None, None) if free >= 0.0 => (free * 0.5, free * 0.5),
+            (None, None) => (0.0, free),
+            (None, Some(e)) => (free, e),
+            (Some(s), None) => (s, free),
+            (Some(s), Some(e)) => (s, e + free),
+        }
+    }
+
+    fn align_content_shift(style: &BoxStyle, content_block: f32, border_block: f32, pb_block: f32, cursor: f32) -> f32 {
+        let free = (border_block - pb_block - cursor).max(0.0);
+        let _ = content_block;
+        match style.align_content {
+            AlignValue::Center => free * 0.5,
+            AlignValue::End => free,
+            _ => 0.0,
+        }
+    }
 
     fn to_content_size(value: f32, extra: f32, sizing: BoxSizing) -> f32 {
         match sizing { BoxSizing::BorderBox => (value.max(0.0) - extra).max(0.0), BoxSizing::ContentBox => value.max(0.0) }
@@ -719,19 +1054,22 @@ mod inner {
         value.resolve(basis).map(|resolved| to_content_size(resolved, extra, sizing))
     }
 
-    fn resolve_inline(style: &BoxStyle, space: &ConstraintSpace, edges: &ResolvedEdges, forced: Option<f32>, intrinsic: Option<IntrinsicSizes>) -> InlinePlan {
+    fn resolve_inline(style: &BoxStyle, space: &ConstraintSpace, edges: &ResolvedEdges, forced: Option<f32>, intrinsic: Option<IntrinsicSizes>, mode: WritingMode) -> InlinePlan {
         let basis = inline_basis(space);
-        let pb_inline = inline_extent(edges);
-        let min = bound_content(style.min_width, Some(basis), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
-        let max = bound_content(style.max_width, Some(basis), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min);
+        let pb_inline = logical_inline_extent(edges);
+        let inline_style = if mode.is_vertical() { style.height } else { style.width };
+        let min_inline = if mode.is_vertical() { style.min_height } else { style.min_width };
+        let max_inline = if mode.is_vertical() { style.max_height } else { style.max_width };
+        let min = bound_content(min_inline, Some(basis), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
+        let max = bound_content(max_inline, Some(basis), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min);
+        let (start, end) = (edges.logical.margin.inline_start, edges.logical.margin.inline_end);
         if let Some(content) = forced {
-            return InlinePlan { content: content.max(min).min(max).max(0.0), margin_left: edges.margin[3].unwrap_or(0.0), margin_right: edges.margin[1].unwrap_or(0.0) };
+            return InlinePlan { content: content.max(min).min(max).max(0.0), margin_inline_start: start.unwrap_or(0.0), margin_inline_end: end.unwrap_or(0.0) };
         }
-        let (left, right) = (edges.margin[3], edges.margin[1]);
-        let intrinsic_keyword = matches!(style.width, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
-        let Some(explicit) = bound_content(style.width, Some(basis), pb_inline, style.box_sizing) else {
-            let available = (basis - left.unwrap_or(0.0) - right.unwrap_or(0.0) - pb_inline).max(0.0);
-            let content = match (style.width, intrinsic) {
+        let intrinsic_keyword = matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
+        let Some(explicit) = bound_content(inline_style, Some(basis), pb_inline, style.box_sizing) else {
+            let available = (basis - start.unwrap_or(0.0) - end.unwrap_or(0.0) - pb_inline).max(0.0);
+            let content = match (inline_style, intrinsic) {
                 (LengthPctAuto::MinContent, Some(sizes)) => sizes.min_content,
                 (LengthPctAuto::MaxContent, Some(sizes)) => sizes.max_content,
                 (LengthPctAuto::FitContent, Some(sizes)) => sizes.max_content.min(available).max(sizes.min_content),
@@ -739,16 +1077,16 @@ mod inner {
             };
             let content = content.max(min).min(max).max(0.0);
             if intrinsic_keyword {
-                let free = basis - (content + pb_inline) - left.unwrap_or(0.0) - right.unwrap_or(0.0);
-                let (margin_left, margin_right) = solve_auto_margins(left, right, free, space.direction);
-                return InlinePlan { content, margin_left, margin_right };
+                let free = basis - (content + pb_inline) - start.unwrap_or(0.0) - end.unwrap_or(0.0);
+                let (margin_inline_start, margin_inline_end) = solve_logical_margins(start, end, free);
+                return InlinePlan { content, margin_inline_start, margin_inline_end };
             }
-            return InlinePlan { content, margin_left: left.unwrap_or(0.0), margin_right: right.unwrap_or(0.0) };
+            return InlinePlan { content, margin_inline_start: start.unwrap_or(0.0), margin_inline_end: end.unwrap_or(0.0) };
         };
         let content = explicit.max(min).min(max).max(0.0);
-        let free = basis - (content + pb_inline) - left.unwrap_or(0.0) - right.unwrap_or(0.0);
-        let (margin_left, margin_right) = solve_auto_margins(left, right, free, space.direction);
-        InlinePlan { content, margin_left, margin_right }
+        let free = basis - (content + pb_inline) - start.unwrap_or(0.0) - end.unwrap_or(0.0);
+        let (margin_inline_start, margin_inline_end) = solve_logical_margins(start, end, free);
+        InlinePlan { content, margin_inline_start, margin_inline_end }
     }
 
     pub(crate) fn ratio_border_box(style: &BoxStyle) -> bool {
@@ -789,11 +1127,14 @@ mod inner {
         }
     }
 
-    fn finalize_intrinsic(style: &BoxStyle, basis: Option<f32>, pb_inline: f32, accum: IntrinsicAccum) -> IntrinsicSizes {
-        let explicit = bound_content(style.width, basis, pb_inline, style.box_sizing);
+    fn finalize_intrinsic(style: &BoxStyle, basis: Option<f32>, pb_inline: f32, accum: IntrinsicAccum, mode: WritingMode) -> IntrinsicSizes {
+        let inline_style = if mode.is_vertical() { style.height } else { style.width };
+        let min_inline = if mode.is_vertical() { style.min_height } else { style.min_width };
+        let max_inline = if mode.is_vertical() { style.max_height } else { style.max_width };
+        let explicit = bound_content(inline_style, basis, pb_inline, style.box_sizing);
         let (mut min, mut max) = match explicit { Some(width) => (width, width), None => (accum.min, accum.max.max(accum.min)) };
-        let min_w = bound_content(style.min_width, basis, pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
-        let max_w = bound_content(style.max_width, basis, pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
+        let min_w = bound_content(min_inline, basis, pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
+        let max_w = bound_content(max_inline, basis, pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
         min = min.max(min_w).min(max_w).max(0.0);
         max = max.max(min).max(min_w).min(max_w).max(min);
         IntrinsicSizes { min_content: min, max_content: max }

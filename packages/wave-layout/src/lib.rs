@@ -17,17 +17,18 @@ pub mod query;
 mod query_ext;
 pub mod style_extract;
 
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::num::NonZeroU32;
 
 use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
-use crate::box_builder::{build_box_tree, sync_dirty_styles};
+use crate::box_builder::{build_box_tree, form_control_metadata_changed, sync_dirty_styles};
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
-use crate::fragment::{FragmentPayload, FragmentTree, LayoutCache};
+use crate::fragment::{FragmentInit, FragmentPayload, FragmentTree, LayoutCache};
 use crate::geometry::{Direction, LogicalSize, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query::ScrollState;
 
@@ -113,6 +114,7 @@ pub struct LayoutEngine {
     cache_misses: u32,
     inline_keep_extent: Option<(f32, f32)>,
     inline_eviction_disabled: bool,
+    scroll_by_node: HashMap<NodeId, (BoxId, PhysicalPoint)>,
 }
 
 fn intersects_range(y: f32, height: f32, range: (f32, f32)) -> bool {
@@ -180,13 +182,16 @@ impl LayoutEngine {
         let viewport = doc.viewport();
         let viewport_key = (viewport.width, viewport.height);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
+        let metadata_changed = form_control_metadata_changed(&self.boxes, doc);
         let structural = doc.damage().contains(Damage::CONSTRUCT_BOX)
             || doc.damage().contains(Damage::COUNTERS)
-            || has_dirty_form_control(doc);
+            || has_dirty_form_control(doc)
+            || metadata_changed;
         let viewport_changed =
             !self.has_laid_out || self.last_viewport != viewport_key || self.last_quirks != quirks;
         let style_epoch = doc.style_epoch();
         let style_epoch_changed = self.has_laid_out && style_epoch != self.last_style_epoch;
+        self.capture_scroll_offsets();
         std::mem::swap(&mut self.fragments, &mut self.prev_fragments);
         self.fragments.clear();
         let mut reuse_allowed = self.has_laid_out && !viewport_changed && !style_epoch_changed;
@@ -195,7 +200,7 @@ impl LayoutEngine {
         }
         if structural || viewport_changed || style_epoch_changed || self.boxes.root().is_none() {
             let new_boxes = build_box_tree(doc);
-            if reuse_allowed && !self.boxes.same_structure(&new_boxes) {
+            if reuse_allowed && (!self.boxes.same_structure(&new_boxes) || metadata_changed) {
                 reuse_allowed = false;
             }
             self.boxes = new_boxes;
@@ -243,12 +248,60 @@ impl LayoutEngine {
             (frag, ctx.cache_hits, ctx.cache_misses)
         };
         self.fragments.set_root(root_frag);
+        self.restore_scroll_offsets();
         self.cache_hits = hits;
         self.cache_misses = misses;
         self.has_laid_out = true;
         self.last_viewport = viewport_key;
         self.last_quirks = quirks;
         &self.fragments
+    }
+
+    fn capture_scroll_offsets(&mut self) {
+        let Some(root) = self.fragments.root() else {
+            return;
+        };
+        let mut updates = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if let Some(fragment) = self.fragments.get(id) {
+                if let Some(node) = fragment.node_id {
+                    updates.push((node, fragment.box_id, self.scroll.get(id)));
+                }
+                stack.extend(self.fragments.children(id));
+            }
+        }
+        for (node, box_id, offset) in updates {
+            if offset.x != 0.0 || offset.y != 0.0 {
+                self.scroll_by_node.insert(node, (box_id, offset));
+            } else {
+                self.scroll_by_node.remove(&node);
+            }
+        }
+    }
+
+    fn restore_scroll_offsets(&mut self) {
+        let entries: Vec<(NodeId, BoxId, PhysicalPoint)> = self
+            .scroll_by_node
+            .iter()
+            .map(|(&node, &(box_id, offset))| (node, box_id, offset))
+            .collect();
+        for (node, box_id, offset) in entries {
+            let id = self
+                .fragments
+                .fragments_for_node(node)
+                .first()
+                .copied()
+                .or_else(|| self.fragments.inline_fragment_for_node(node))
+                .unwrap_or_else(|| {
+                    self.fragments.alloc_fragment(FragmentInit::new(
+                        box_id,
+                        Some(node),
+                        PhysicalRect::default(),
+                    ))
+                });
+            self.scroll.set(id, offset);
+        }
     }
 
     fn layout_keep_band(&self, viewport_height: f32) -> (f32, f32) {
@@ -512,7 +565,38 @@ impl LayoutEngine {
 
     /// All hit-test results at a viewport point, topmost first.
     pub fn hit_test_stack(&self, hit_point: PhysicalPoint) -> Vec<query::HitTestResult> {
-        query::hit_test_stack(&self.fragments, hit_point, &self.scroll)
+        let mut hits = query::hit_test_stack(&self.fragments, hit_point, &self.scroll);
+        for hit in &mut hits {
+            let Some(fragment) = self.fragments.get(hit.fragment_id) else {
+                continue;
+            };
+            if !matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
+                continue;
+            }
+            if let Some(node) = self.evicted_inline_hit_node(fragment.box_id) {
+                hit.node_id = Some(node);
+            }
+        }
+        hits
+    }
+
+    fn evicted_inline_hit_node(&self, box_id: BoxId) -> Option<NodeId> {
+        let mut stack = vec![box_id];
+        let mut fallback = None;
+        while let Some(id) = stack.pop() {
+            if let Some(box_node) = self.boxes.get(id) {
+                if box_node.kind == BoxKind::Text {
+                    if let Some(node) = box_node.node_id {
+                        return Some(node);
+                    }
+                }
+                if fallback.is_none() {
+                    fallback = box_node.node_id;
+                }
+            }
+            stack.extend(self.boxes.children(id));
+        }
+        fallback
     }
 
     /// Text node and UTF-16 caret offset under a viewport point.

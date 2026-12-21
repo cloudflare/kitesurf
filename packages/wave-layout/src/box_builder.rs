@@ -27,8 +27,9 @@ use crate::style_extract::{
 use crate::BoxId;
 
 const MAX_TABLE_SPAN: i64 = 1000;
-const CHECKBOX_SIZE: (f32, f32) = (13.0, 13.0);
-const RANGE_SIZE: (f32, f32) = (129.0, 16.0);
+const CHECKBOX_SIZE: (f32, f32) = (14.0, 14.0);
+const RANGE_WIDTH: f32 = 129.0;
+const RANGE_HEIGHT_EM: f32 = 1.3;
 const SELECT_SIZE: (f32, f32) = (120.0, 21.0);
 const BUTTON_SIZE: (f32, f32) = (60.0, 21.0);
 const MAX_BOX_DEPTH: usize = 256;
@@ -1117,7 +1118,7 @@ fn apply_default_form_control(
     }
     let size = match (&*el.local_name, input_type.as_str()) {
         ("input", "checkbox" | "radio") => CHECKBOX_SIZE,
-        ("input", "range") => RANGE_SIZE,
+        ("input", "range") => range_size(font_size),
         ("input", "button" | "submit" | "reset") => BUTTON_SIZE,
         ("input", _) => text_input_intrinsic(doc, node, font_size),
         ("textarea", _) => textarea_intrinsic(doc, node, font_size),
@@ -1139,10 +1140,14 @@ fn form_control_intrinsic(
         FormControlState::TextInput { .. } => text_input_intrinsic(doc, node, font_size),
         FormControlState::TextArea { .. } => textarea_intrinsic(doc, node, font_size),
         FormControlState::Checkbox { .. } | FormControlState::Radio { .. } => CHECKBOX_SIZE,
-        FormControlState::Range { .. } => RANGE_SIZE,
+        FormControlState::Range { .. } => range_size(font_size),
         FormControlState::Select { .. } => SELECT_SIZE,
         FormControlState::Button { .. } => BUTTON_SIZE,
     }
+}
+
+fn range_size(font_size: f32) -> (f32, f32) {
+    (RANGE_WIDTH, (font_size.max(0.0) * RANGE_HEIGHT_EM).round())
 }
 
 fn set_natural_dimensions(meta: &mut BoxMetadata, width: f32, height: f32) {
@@ -1838,14 +1843,54 @@ fn counter_style_name(name: &str) -> CounterStyleKind {
 }
 
 /// Refresh styles of layout-dirty boxes in place for incremental layout.
+/// Whether any laid-out form control's intrinsic metadata disagrees with the DOM.
+pub fn form_control_metadata_changed(tree: &BoxTree, doc: &Document) -> bool {
+    let Some(root) = tree.root() else {
+        return false;
+    };
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let Some(node) = tree.get(id) else {
+            continue;
+        };
+        stack.extend(tree.children(id));
+        if node.kind != BoxKind::Replaced || !tree.meta_of(node).is_form_control {
+            continue;
+        }
+        let Some(nid) = node.node_id else {
+            continue;
+        };
+        let Some(el) = doc.element(nid) else {
+            continue;
+        };
+        let font_size = tree.style_by_id(node.style_id).font_size;
+        let mut fresh = BoxMetadata {
+            col_span: 1,
+            row_span: 1,
+            ..BoxMetadata::default()
+        };
+        populate_replaced_metadata(doc, nid, el, &mut fresh, font_size);
+        let old = tree.meta_of(node);
+        if old.natural_width != fresh.natural_width
+            || old.natural_height != fresh.natural_height
+            || old.aspect_ratio != fresh.aspect_ratio
+            || old.has_natural_size != fresh.has_natural_size
+            || old.is_form_control != fresh.is_form_control
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) {
     tree.clear_computed_style_cache();
     let Some(root) = tree.root() else {
         return;
     };
     let mut updates: Vec<(BoxId, StyleId)> = Vec::new();
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
+    let mut stack = vec![(root, false)];
+    while let Some((id, ancestor_dirty)) = stack.pop() {
         let Some(node) = tree.get(id) else {
             continue;
         };
@@ -1854,11 +1899,13 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) {
         let parent_style = node.parent.and_then(|p| tree.get(p)).map(|p| p.style_id);
         let children: Vec<BoxId> = tree.children(id).collect();
         let mut descend = node_id.is_none();
+        let mut child_dirty = ancestor_dirty;
         if let Some(nid) = node_id {
             let dirty = doc.is_layout_dirty(nid);
             let dirty_desc = doc.has_dirty_layout_descendants(nid);
             descend |= dirty || dirty_desc;
-            if dirty && kind == BoxKind::Text {
+            child_dirty |= dirty;
+            if (dirty || ancestor_dirty) && kind == BoxKind::Text {
                 let base_id = flat_parent(doc, nid)
                     .and_then(|parent| computed_style_id(tree, doc, parent))
                     .or(parent_style);
@@ -1873,7 +1920,7 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) {
             }
         }
         if descend {
-            stack.extend(children);
+            stack.extend(children.into_iter().map(|child| (child, child_dirty)));
         }
     }
     for (id, sid) in updates {
@@ -2057,8 +2104,8 @@ mod tests {
         let txt = meta_for(&tree, &doc, "txt");
         assert!(txt.is_form_control);
         assert_eq!(dims("txt"), (Some(153.0), Some(21.0)));
-        assert_eq!(dims("box"), (Some(13.0), Some(13.0)));
-        assert_eq!(dims("range"), (Some(129.0), Some(16.0)));
+        assert_eq!(dims("box"), (Some(14.0), Some(14.0)));
+        assert_eq!(dims("range"), (Some(129.0), Some(21.0)));
         assert_eq!(meta_for(&tree, &doc, "icon").aspect_ratio, Some(2.0));
     }
 
