@@ -7,7 +7,9 @@
 use std::sync::Arc;
 
 use style::counter_style::CounterStyle;
+use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
+use style::values::computed::{Content, Quotes};
 use crate::counters::{format_marker, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle};
 use crate::geometry::Direction;
 use wave_dom::element::{ElementData, FormControlState, ReplacedData};
@@ -999,37 +1001,13 @@ impl Builder<'_> {
             return;
         };
         let mut ops = self.pseudo_counter_ops(node, pseudo);
-        {
-            let doc = self.doc;
-            let rules = &self.counter_rules;
-            let budget = &mut self.prescan_budget;
-            for op in &mut ops {
-                if let CounterOp::Reset {
-                    name,
-                    value,
-                    reversed,
-                } = op
-                {
-                    if *reversed && *value == i32::MIN {
-                        let is_list = name.as_str() == "list-item";
-                        *value = reversed_auto_start(
-                            doc,
-                            rules,
-                            node,
-                            name.as_str(),
-                            is_list,
-                            false,
-                            budget,
-                        );
-                    }
-                }
-            }
-        }
+        self.resolve_reversed_starts(node, &mut ops);
         self.counters.enter_pseudo(&ops);
-        let content = match self.eval_content(node, &style) {
+        let quotes = self.pseudo_quotes(node, pseudo);
+        let content = match self.eval_content(node, &style, &quotes) {
             Some(content) => Some(content),
             None => match raw.as_deref() {
-                Some(pieces) => Some(self.eval_pieces(node, pieces)),
+                Some(pieces) => Some(self.eval_pieces(node, pieces, &quotes)),
                 None => None,
             },
         };
@@ -1059,15 +1037,47 @@ impl Builder<'_> {
         counter_ops_from_computed(cv)
     }
 
-    fn eval_content(&mut self, node: NodeId, style: &BoxStyle) -> Option<String> {
+    fn resolve_reversed_starts(&mut self, node: NodeId, ops: &mut [CounterOp]) {
+        let doc = self.doc;
+        let rules = &self.counter_rules;
+        let budget = &mut self.prescan_budget;
+        for op in ops {
+            let CounterOp::Reset {
+                name,
+                value,
+                reversed,
+            } = op
+            else {
+                continue;
+            };
+            if *reversed && *value == i32::MIN {
+                let is_list = name.as_str() == "list-item";
+                *value =
+                    reversed_auto_start(doc, rules, node, name.as_str(), is_list, false, budget);
+            }
+        }
+    }
+
+    fn pseudo_quotes(&self, node: NodeId, pseudo: PseudoElement) -> Quotes {
+        let Some(el) = self.doc.element(node) else {
+            return Quotes::Auto;
+        };
+        let data = el.stylo_data.borrow();
+        let eager = data.styles.pseudos.get(&pseudo);
+        let quotes = eager.map(|cv| cv.get_quotes().clone());
+        drop(data);
+        quotes.unwrap_or_else(|| element_quotes(self.doc, node))
+    }
+
+    fn eval_content(&mut self, node: NodeId, style: &BoxStyle, quotes: &Quotes) -> Option<String> {
         let pieces = style.content_pieces();
         if !pieces.is_empty() {
-            return Some(self.eval_pieces(node, pieces));
+            return Some(self.eval_pieces(node, pieces, quotes));
         }
         style.content_text().map(str::to_string)
     }
 
-    fn eval_pieces(&mut self, node: NodeId, pieces: &[ContentPiece]) -> String {
+    fn eval_pieces(&mut self, node: NodeId, pieces: &[ContentPiece], quotes: &Quotes) -> String {
         let mut out = String::new();
         for piece in pieces {
             match piece {
@@ -1093,30 +1103,39 @@ impl Builder<'_> {
                 } => {
                     out.push_str(&self.counters.format_counters(name, separator, *style));
                 }
-                ContentPiece::OpenQuote => self.push_quote(&mut out, true),
-                ContentPiece::CloseQuote => self.push_quote(&mut out, false),
-                ContentPiece::NoOpenQuote | ContentPiece::NoCloseQuote => {}
+                ContentPiece::OpenQuote => self.push_quote(&mut out, true, quotes),
+                ContentPiece::CloseQuote => self.push_quote(&mut out, false, quotes),
+                ContentPiece::NoOpenQuote => self.quote_depth = self.quote_depth.saturating_add(1),
+                ContentPiece::NoCloseQuote => self.quote_depth = self.quote_depth.saturating_sub(1),
             }
         }
         out
     }
 
-    fn push_quote(&mut self, out: &mut String, open: bool) {
+    fn push_quote(&mut self, out: &mut String, open: bool, quotes: &Quotes) {
+        if !open {
+            if self.quote_depth == 0 {
+                return;
+            }
+            self.quote_depth -= 1;
+        }
+        let depth = self.quote_depth;
         if open {
-            let quote = if self.quote_depth.is_multiple_of(2) {
-                "\u{201C}"
-            } else {
-                "\u{2018}"
-            };
-            out.push_str(quote);
             self.quote_depth = self.quote_depth.saturating_add(1);
+        }
+        if let Quotes::QuoteList(list) = quotes {
+            let pairs = &list.0;
+            if let Some(pair) = pairs.get(depth as usize).or_else(|| pairs.last()) {
+                let quote = if open { &pair.opening } else { &pair.closing };
+                out.push_str(quote);
+            }
             return;
         }
-        self.quote_depth = self.quote_depth.saturating_sub(1);
-        let quote = if self.quote_depth.is_multiple_of(2) {
-            "\u{201D}"
-        } else {
-            "\u{2019}"
+        let quote = match (open, depth.is_multiple_of(2)) {
+            (true, true) => "\u{201C}",
+            (true, false) => "\u{2018}",
+            (false, true) => "\u{201D}",
+            (false, false) => "\u{2019}",
         };
         out.push_str(quote);
     }
@@ -1125,9 +1144,10 @@ impl Builder<'_> {
         let marker_style = self.marker_style_for_node(node, style);
         let style_data = self.tree.style_by_id(style);
         let inside = style_data.list_style_inside || style_data.is_inline_list_item();
+        let computed = self.doc.probe_pseudo_style(node, PseudoElement::Marker);
         let raw_marker = self.attr_marker(node);
-        let marker_pseudo = match self.pseudo_style(node, PseudoElement::Marker) {
-            Some(marker) => Some(marker),
+        let marker_pseudo = match computed.as_deref() {
+            Some(cv) => Some(extract_box_style(cv)),
             None => raw_marker.as_ref().map(|raw| {
                 let pieces = raw.pieces.clone().unwrap_or_else(|| Box::new([]));
                 let mut marker = self.default_pseudo_style(Some(style), pieces);
@@ -1141,27 +1161,36 @@ impl Builder<'_> {
         if marker_pseudo.as_ref().is_some_and(BoxStyle::content_none) {
             return;
         }
-        let content = marker_pseudo.as_ref().and_then(|marker| {
-            self.eval_content(node, marker).or_else(|| {
-                raw_marker
-                    .as_ref()
-                    .and_then(|raw| raw.pieces.as_ref())
-                    .map(|pieces| self.eval_pieces(node, pieces))
-            })
-        });
-        let text = match content {
-            Some(text) => text,
-            None => {
-                let ordinal = self.counters.value("list-item");
-                match format_marker(&marker_style, ordinal) {
-                    Some(text) => text,
-                    None => return,
-                }
-            }
-        };
-        if text.is_empty() {
-            return;
+        let mut ops = computed
+            .as_deref()
+            .map(marker_counter_ops)
+            .unwrap_or_default();
+        if !ops.is_empty() {
+            self.resolve_reversed_starts(node, &mut ops);
+            self.counters.enter_pseudo(&ops);
         }
+        // Stylo parses every raw content piece except attr(), so once it styles the marker,
+        // any other raw piece lost the cascade or was dropped as malformed.
+        let raw_pieces = raw_marker
+            .as_ref()
+            .and_then(|raw| raw.pieces.as_deref())
+            .filter(|pieces| computed.is_none() || has_attr_piece(pieces));
+        let content = marker_pseudo.as_ref().and_then(|marker| {
+            let quotes = computed
+                .as_deref()
+                .map(|cv| cv.get_quotes().clone())
+                .unwrap_or_else(|| element_quotes(self.doc, node));
+            self.eval_content(node, marker, &quotes)
+                .or_else(|| raw_pieces.map(|pieces| self.eval_pieces(node, pieces, &quotes)))
+        });
+        let ordinal = self.counters.value("list-item");
+        let text = content.or_else(|| format_marker(&marker_style, ordinal));
+        if !ops.is_empty() {
+            self.counters.exit_pseudo();
+        }
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            return;
+        };
         let base_style = match marker_pseudo {
             Some(marker) => self.tree.push_style(marker),
             None => style,
@@ -1752,10 +1781,14 @@ fn scan_pseudo_decls(
     name: &str,
     scan: &mut ReversedScan,
 ) {
-    let Some(el) = doc.element(node) else {
-        return;
-    };
-    let ops = {
+    let ops = if pseudo.is_marker() {
+        doc.probe_pseudo_style(node, pseudo)
+            .map(|cv| marker_counter_ops(&cv))
+            .unwrap_or_default()
+    } else {
+        let Some(el) = doc.element(node) else {
+            return;
+        };
         let data = el.stylo_data.borrow();
         let Some(cv) = data.styles.pseudos.get(&pseudo) else {
             return;
@@ -1818,6 +1851,9 @@ fn scan_element_decls(
         scan.set(value, incremented);
     }
     scan_pseudo_decls(doc, node, PseudoElement::Before, name, scan);
+    if is_list_item {
+        scan_pseudo_decls(doc, node, PseudoElement::Marker, name, scan);
+    }
 }
 
 fn scan_reversed(
@@ -1965,6 +2001,31 @@ fn counter_ops_from_computed(computed: &style::properties::ComputedValues) -> Ve
         });
     }
     ops
+}
+
+/// Counter operations of a `::marker` style, empty when the marker is not generated:
+/// `content: none`, or `content: normal` with no `list-style-type` to render.
+fn marker_counter_ops(marker: &ComputedValues) -> Vec<CounterOp> {
+    let generated = match marker.get_content() {
+        Content::None => false,
+        Content::Normal => !matches!(marker.get_list().list_style_type.0, CounterStyle::None),
+        Content::Items(_) => true,
+    };
+    if !generated {
+        return Vec::new();
+    }
+    counter_ops_from_computed(marker)
+}
+
+fn element_quotes(doc: &Document, node: NodeId) -> Quotes {
+    doc.with_computed_style(node, |cv| cv.get_quotes().clone())
+        .unwrap_or(Quotes::Auto)
+}
+
+fn has_attr_piece(pieces: &[ContentPiece]) -> bool {
+    pieces
+        .iter()
+        .any(|piece| matches!(piece, ContentPiece::Attr { .. }))
 }
 
 fn style_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
@@ -2713,6 +2774,30 @@ mod tests {
             .expect("child")
     }
 
+    fn marker_text(tree: &BoxTree, doc: &Document, id: &str) -> String {
+        let item = box_for(tree, doc, id);
+        tree.children(item)
+            .find_map(|child| tree.synthetic_text_of(tree.get(child)?))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn marker_texts(tree: &BoxTree, doc: &Document, ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| marker_text(tree, doc, id)).collect()
+    }
+
+    fn subtree_text(tree: &BoxTree, doc: &Document, id: &str) -> String {
+        let mut text = String::new();
+        let mut stack = vec![box_for(tree, doc, id)];
+        while let Some(current) = stack.pop() {
+            if let Some(value) = tree.text(current, doc) {
+                text.push_str(value);
+            }
+            stack.extend(tree.children(current));
+        }
+        text
+    }
+
     #[test]
     fn mixed_block_and_inline_children_get_anonymous_block_wrappers() {
         let doc = parse_resolved(
@@ -3157,6 +3242,88 @@ mod tests {
         let tree = build_box_tree(&doc);
         let x = box_for(&tree, &doc, "x");
         assert_eq!(child_texts(&tree, &doc, x), ["item"]);
+    }
+
+    #[test]
+    fn marker_counter_properties_scope_like_a_first_child() {
+        let doc = parse_resolved(
+            "<style>ol{counter-reset:n}\
+             ::marker{counter-increment:n;content:\"[\" counters(n, \":\") \"] \"}\
+             .set::marker{counter-set:n 10} .reset::marker{counter-reset:n}\
+             .reset::after{counter-increment:n;content:\" (\" counters(n, \":\") \")\"}</style>\
+             <ol><li id=\"a\">a</li><li id=\"b\">b</li><li id=\"c\" class=\"set\">c</li>\
+             <li id=\"d\">d</li><li id=\"e\" class=\"reset\">e</li><li id=\"f\">f</li></ol>",
+        );
+        let tree = build_box_tree(&doc);
+        assert_eq!(
+            marker_texts(&tree, &doc, &["a", "b", "c", "d", "e", "f"]),
+            ["[1] ", "[2] ", "[10] ", "[11] ", "[11:1] ", "[12] "]
+        );
+        let reset = subtree_text(&tree, &doc, "e");
+        assert!(reset.contains(" (11:2)"), "{reset}");
+    }
+
+    #[test]
+    fn marker_quotes_follow_the_marker_style() {
+        let doc = parse_resolved(
+            "<style>ol{quotes:\"\\2018\" \"\\2019\"}\
+             ::marker{content:open-quote counter(list-item) close-quote \" \"}\
+             #b::marker{quotes:\"«\" \"»\"} #c::marker{quotes:none}\
+             #d::marker{quotes:\"<\"}</style><ol><li id=\"a\">a</li><li id=\"b\">b</li>\
+             <li id=\"c\">c</li><li id=\"d\">d</li></ol>",
+        );
+        let tree = build_box_tree(&doc);
+        assert_eq!(
+            marker_texts(&tree, &doc, &["a", "b", "c", "d"]),
+            ["‘1’ ", "«2» ", "3 ", "‘4’ "]
+        );
+    }
+
+    #[test]
+    fn generated_quotes_follow_the_quotes_property() {
+        let doc = parse_resolved(
+            "<style>#q{quotes:\"<\" \">\" \"(\" \")\"}\
+             #q::before{content:close-quote open-quote no-open-quote open-quote}\
+             #q::after{content:close-quote no-close-quote close-quote}</style><div id=\"q\">x</div>",
+        );
+        let tree = build_box_tree(&doc);
+        let text = subtree_text(&tree, &doc, "q");
+        assert!(text.contains("<(") && text.contains(")>"), "{text}");
+    }
+
+    #[test]
+    fn marker_cascade_drops_malformed_declarations() {
+        let doc = parse_resolved(
+            "<style>ol{counter-reset:n} li{font-size:10px}\
+             #m::marker{font-size:2em;counter-increment:n 5 6;content:\"x\" bogus}\
+             #t::marker{content:attr(data-m)} li::marker{counter-increment:n 2}\
+             #m::after{content:\"(\" counter(n) \")\"}</style>\
+             <ol><li id=\"m\">m</li><li id=\"t\" data-m=\"* \">t</li></ol>",
+        );
+        let tree = build_box_tree(&doc);
+        assert_eq!(marker_texts(&tree, &doc, &["m", "t"]), ["1. ", "* "]);
+        let m = box_for(&tree, &doc, "m");
+        let marker = tree
+            .children(m)
+            .find(|&id| tree.get(id).is_some_and(|b| b.kind == BoxKind::Text))
+            .expect("marker text box");
+        assert_eq!(tree.style(marker).expect("marker style").font_size, 20.0);
+        let after = subtree_text(&tree, &doc, "m");
+        assert!(after.contains("(2)"), "{after}");
+    }
+
+    #[test]
+    fn reversed_counters_count_marker_increments() {
+        let doc = parse_resolved(
+            "<style>ol{counter-reset:reversed(n)}\
+             li::marker{counter-increment:n -1;content:counter(n) \". \"}</style>\
+             <ol><li id=\"a\">a</li><li id=\"b\">b</li><li id=\"c\">c</li></ol>",
+        );
+        let tree = build_box_tree(&doc);
+        assert_eq!(
+            marker_texts(&tree, &doc, &["a", "b", "c"]),
+            ["3. ", "2. ", "1. "]
+        );
     }
 
     #[test]
