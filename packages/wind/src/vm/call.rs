@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 //! In-loop JS call/construct dispatch, native and host calls, and frame teardown.
+mod wide;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, Opcode, decode_op};
@@ -158,7 +159,7 @@ pub(crate) fn push_closure_fast(
     argc: u8,
     resume_pc: u32,
 ) -> Option<(ChunkId, usize)> {
-    if vm.frames.is_empty() || vm.frames.len() >= MAX_CALL_DEPTH {
+    if vm.frames.is_empty() || vm.frames.len() >= MAX_CALL_DEPTH || wide::caller_is_wide(vm) {
         return None;
     }
     let (kind, _) = vm.heap.kind_payload_of(callee);
@@ -212,7 +213,7 @@ pub(crate) fn push_construct_fast(
     argc: u8,
     resume_pc: u32,
 ) -> Option<(ChunkId, usize)> {
-    if vm.frames.is_empty() || vm.frames.len() >= MAX_CALL_DEPTH {
+    if vm.frames.is_empty() || vm.frames.len() >= MAX_CALL_DEPTH || wide::caller_is_wide(vm) {
         return None;
     }
     let (kind, _) = vm.heap.kind_payload_of(callee);
@@ -436,12 +437,8 @@ fn push_js_frame(
             Err(error) => return fail_call(vm, instr_pc, error),
         }
     }
-    let new_base = if construct {
-        caller_base + usize::from(a)
-    } else {
-        caller_base + usize::from(a) + 1
-    };
-    ensure_regs(vm, new_base + max_regs);
+    let window_base = caller_base + usize::from(a) + usize::from(!construct);
+    let new_base = wide::place_call_window(vm, caller_base, window_base, argc, max_regs);
     let mut cold_idx = u16::MAX;
     let mut flags = 0u16;
     if strict {

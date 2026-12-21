@@ -8,6 +8,7 @@ mod boa_cases;
 mod features;
 mod super_home;
 mod updates;
+mod wide_local_calls;
 
 use super::*;
 use crate::atom::AtomTable;
