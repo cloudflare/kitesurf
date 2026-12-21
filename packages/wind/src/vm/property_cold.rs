@@ -477,70 +477,61 @@ pub(super) fn try_set_own(
             }
             return Ok(false);
         }
-        let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux) else {
-            return Ok(false);
-        };
-        if let Some(entry) = dict.get_mut(atom) {
-            entry.value = value;
-            bump_proto_if_needed(vm, id);
-        }
+        let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux) else { return Ok(false); };
+        if let Some(entry) = dict.get_mut(atom) { entry.value = value; bump_proto_if_needed(vm, id); }
         return Ok(true);
     }
-    let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else {
-        return Ok(false);
-    };
-    if slot.flags.is_accessor() {
-        return Ok(false);
-    }
-    if !slot.flags.is_writable() {
-        if strict {
-            return Err(type_error("property is not writable"));
-        }
-        return Ok(false);
-    }
+    let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else { return Ok(false); };
+    if slot.flags.is_accessor() { return Ok(false); }
+    if !slot.flags.is_writable() { return if strict { Err(type_error("property is not writable")) } else { Ok(false) }; }
     write_own_slot(vm, id, slot.offset, value)?;
     bump_proto_if_needed(vm, id);
     Ok(true)
 }
-pub(super) fn set_on_proto(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    id: ObjectId,
-    recv: Value,
-    atom: Atom,
-    value: Value,
-    strict: bool,
-) -> Result<bool, JsError> {
+#[rustfmt::skip]
+fn set_on_host_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, proto: ObjectId, recv: Value, atom: Atom, value: Value, strict: bool) -> Result<Option<bool>, JsError> {
+    let (handle, key) = (vm.heap.header(proto).host_handle(), atom_key_value(vm, atom));
+    if let Some(desc) = host.host_get_own_prop_desc(vm, handle, key)? {
+        if desc.get.is_some() || desc.set.is_some() {
+            if let Some(setter) = desc.set.filter(|&s| is_callable(vm, s)) { vm.call_value(setter, recv, &[value], host)?; return Ok(Some(true)); }
+            return if strict { Err(type_error("property has no setter")) } else { Ok(Some(true)) };
+        }
+        if !desc.writable.unwrap_or(true) {
+            return if strict { Err(type_error("inherited property is not writable")) } else { Ok(Some(true)) };
+        }
+        return Ok(Some(false));
+    }
+    if vm.global_object == Some(id) && vm.heap.header(id).proto == Some(proto) {
+        let ok = host.host_set_prop(vm, handle, Value::from_object(proto), atom, value)?;
+        return if !ok && strict { Err(type_error("cannot set property on host object")) } else { Ok(Some(true)) };
+    }
+    Ok(None)
+}
+#[rustfmt::skip]
+pub(super) fn set_on_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, recv: Value, atom: Atom, value: Value, strict: bool) -> Result<bool, JsError> {
     let mut current = vm.heap.header(id).proto;
     while let Some(proto) = current {
         let header = vm.heap.header(proto);
         if header.kind == ObjectKind::Host {
-            return Ok(false);
+            if let Some(handled) = set_on_host_proto(vm, host, id, proto, recv, atom, value, strict)? { return Ok(handled); }
+            current = host.host_get_proto(vm, header.host_handle())?;
+            continue;
         }
         if is_proxy_object(header) {
             normalize_proxy(vm, proto, header);
             let allowed = proxy::proxy_set(vm, host, proto, atom, value, recv)?;
-            if !allowed && strict {
-                return Err(type_error("proxy set trap returned false"));
-            }
+            if !allowed && strict { return Err(type_error("proxy set trap returned false")); }
             return Ok(true);
         }
-        if header.kind == ObjectKind::TypedArray
-            && is_integer_indexed(vm, proto)
-            && let Some(index) = canonical_numeric_index(vm, atom)
-        {
+        if header.kind == ObjectKind::TypedArray && is_integer_indexed(vm, proto) && let Some(index) = canonical_numeric_index(vm, atom) {
             return Ok(!typed_numeric_index_valid(vm, proto, index));
         }
         if header.shape == ShapeId::DICT {
-            if let Some(dict) = vm.heap.dicts.get_raw(header.aux)
-                && let Some(entry) = dict.get(atom).copied()
-            {
+            if let Some(dict) = vm.heap.dicts.get_raw(header.aux) && let Some(entry) = dict.get(atom).copied() {
                 return invoke_proto_setter(vm, host, entry, recv, value, strict);
             }
         } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
-            if !slot.flags.is_writable() && strict {
-                return Err(type_error("inherited property is not writable"));
-            }
+            if !slot.flags.is_writable() && strict { return Err(type_error("inherited property is not writable")); }
             return Ok(false);
         }
         current = header.proto;

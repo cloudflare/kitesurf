@@ -54,7 +54,7 @@ impl ModuleSourceLoader for Loader {
         self.sources.get(&key).cloned().ok_or_else(|| {
             JsError::new(
                 ErrorKind::TypeError,
-                &format!("module source missing for {url}"),
+                format!("module source missing for {url}"),
             )
         })
     }
