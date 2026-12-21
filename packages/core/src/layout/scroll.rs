@@ -513,12 +513,7 @@ impl DomHandle {
             crate::layout::sticky::apply_sticky_positions(doc_ref, &mut insets);
             self.sticky_collected.set(true);
         } else {
-            crate::layout::sticky::apply_sticky_offsets(
-                doc_ref,
-                nodes.as_slice(),
-                scroll,
-                &mut insets,
-            );
+            crate::layout::sticky::apply_sticky_offsets(doc_ref, nodes.as_slice(), &mut insets);
         }
         self.sticky_scroll_dirty.set(false);
     }

@@ -4,7 +4,7 @@
 
 //! Sticky positioning queries backed by the fragment tree.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use wave_dom::NodeId;
 use wave_layout::geometry::PhysicalPoint;
@@ -20,15 +20,12 @@ pub(crate) struct PageScroll {
 
 /// Sticky node ids in fragment-tree order.
 pub(crate) fn collect_sticky_nodes(doc: &WaveDoc) -> Vec<NodeId> {
-    let mut ids = Vec::new();
-    for (_, node_id) in query::sticky_nodes(doc.layout.fragments()) {
-        if let Some(node_id) = node_id {
-            if !ids.contains(&node_id) {
-                ids.push(node_id);
-            }
-        }
-    }
-    ids
+    let mut seen = HashSet::new();
+    query::sticky_nodes(doc.layout.fragments())
+        .into_iter()
+        .filter_map(|(_, node_id)| node_id)
+        .filter(|&node_id| seen.insert(node_id))
+        .collect()
 }
 
 /// Record resolved sticky insets for every sticky fragment in the tree.
@@ -47,26 +44,15 @@ pub(crate) fn apply_sticky_positions(
     }
 }
 
-/// Record resolved sticky insets for the listed sticky nodes under the current page scroll.
+/// Record resolved sticky insets for the listed sticky nodes. Insets do not depend on scroll, and
+/// a pin shift can scan every child of its scroller, so only paint and geometry compute those.
 pub(crate) fn apply_sticky_offsets(
     doc: &WaveDoc,
     sticky_ids: &[NodeId],
-    page_scroll: PageScroll,
     insets_out: &mut HashMap<NodeId, [Option<f32>; 4]>,
 ) {
     let tree = doc.layout.fragments();
-    let mut scroll = doc.layout.scroll().clone();
-    if let Some(root) = tree.root() {
-        scroll.set(
-            root,
-            PhysicalPoint {
-                x: page_scroll.x,
-                y: page_scroll.y,
-            },
-        );
-    }
     for &id in sticky_ids {
-        let _ = query::sticky_shift_for_node(tree, id, &scroll);
         if let Some(insets) = query::sticky_resolved_insets(tree, id) {
             insets_out.insert(id, insets);
         }
