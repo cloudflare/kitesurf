@@ -18,7 +18,7 @@ use style::stylesheets::CssRuleType as Rule;
 use url::Url;
 use xml5ever::driver::XmlParseOpts;
 
-use crate::element::{NamespaceId, ShadowRootMode};
+use crate::element::{NamespaceId, ShadowRootMode, ShadowRootOptions};
 use crate::{Document, NodeId, NodeKind, Viewport};
 
 const XHTML_NAMESPACE: &[u8] = b"http://www.w3.org/1999/xhtml";
@@ -794,17 +794,23 @@ fn declarative_shadow_mode_for_element(doc: &Document, node: NodeId) -> Option<S
     shadow_mode_from_value(value)
 }
 
+fn declared_shadow_options(has_attr: impl Fn(&LocalName) -> bool) -> ShadowRootOptions {
+    ShadowRootOptions {
+        delegates_focus: has_attr(&local_name!("shadowrootdelegatesfocus")),
+        serializable: has_attr(&local_name!("shadowrootserializable")),
+        clonable: has_attr(&local_name!("shadowrootclonable")),
+    }
+}
+
 fn try_attach_declarative_shadow(doc: &mut Document, node: NodeId, parent: NodeId) -> bool {
     let Some(mode) = declarative_shadow_mode_for_element(doc, node) else {
         return false;
     };
-    let clonable = doc.attr(node, &local_name!("shadowrootclonable")).is_some();
+    let options = declared_shadow_options(|name| doc.attr(node, name).is_some());
     let Some(shadow) = doc.attach_shadow(parent, mode) else {
         return false;
     };
-    if clonable {
-        doc.set_shadow_root_clonable(shadow, true);
-    }
+    doc.set_shadow_root_options(shadow, options);
     if let Some(contents) = doc.element(node).and_then(|el| el.template_contents()) {
         while let Some(child) = doc.links(contents).and_then(|links| links.first_child) {
             doc.append_child(shadow, child);
@@ -846,15 +852,11 @@ fn attach_pending_declarative_shadows(doc: &mut Document) {
         let Some(mode) = declarative_shadow_mode_for_element(doc, template) else {
             continue;
         };
-        let clonable = doc
-            .attr(template, &local_name!("shadowrootclonable"))
-            .is_some();
+        let options = declared_shadow_options(|name| doc.attr(template, name).is_some());
         let Some(shadow) = doc.attach_shadow(parent, mode) else {
             continue;
         };
-        if clonable {
-            doc.set_shadow_root_clonable(shadow, true);
-        }
+        doc.set_shadow_root_options(shadow, options);
         if let Some(contents) = doc.element(template).and_then(|el| el.template_contents()) {
             while let Some(child) = doc.links(contents).and_then(|links| links.first_child) {
                 doc.append_child(shadow, child);
@@ -1062,17 +1064,14 @@ impl TreeSink for WaveTreeSink<'_> {
         let Some(mode) = declarative_shadow_mode_from_attrs(attrs) else {
             return false;
         };
-        let clonable = attrs
-            .iter()
-            .any(|attr| attr.name.local == local_name!("shadowrootclonable"));
+        let options =
+            declared_shadow_options(|name| attrs.iter().any(|attr| attr.name.local == *name));
         let mut guard = self.doc.borrow_mut();
         let doc = &mut **guard;
         let Some(shadow) = doc.attach_shadow(location.id, mode) else {
             return false;
         };
-        if clonable {
-            doc.set_shadow_root_clonable(shadow, true);
-        }
+        doc.set_shadow_root_options(shadow, options);
         let Some(contents) = doc
             .element(template.id)
             .and_then(|el| el.template_contents())
@@ -1439,14 +1438,17 @@ fn push_clone_containers(
     let Some(shadow) = shadow else {
         return;
     };
-    if !doc.shadow_root_is_clonable(shadow) {
-        return;
-    }
-    let Some(mode) = doc.shadow_root_data(shadow).map(|data| data.mode) else {
+    let Some((mode, options)) = doc
+        .shadow_root_data(shadow)
+        .map(|data| (data.mode, data.options))
+    else {
         return;
     };
+    if !options.clonable {
+        return;
+    }
     if let Some(clone_shadow) = doc.attach_shadow(target, mode) {
-        doc.set_shadow_root_clonable(clone_shadow, true);
+        doc.set_shadow_root_options(clone_shadow, options);
         stack.push((shadow, clone_shadow));
     }
 }
@@ -1457,7 +1459,7 @@ mod tests {
         parse_html, parse_html_only, parse_with_options, parse_xml, sniff_xhtml, ParseMode,
         ParseOptions, WaveTreeSink,
     };
-    use crate::element::NamespaceId;
+    use crate::element::{NamespaceId, ShadowRootOptions};
     use crate::{Document, NodeId, NodeKind, Viewport};
     use html5ever::interface::{ElementFlags, NodeOrText, TreeSink};
     use html5ever::tendril::StrTendril;
@@ -1660,6 +1662,34 @@ mod tests {
             .expect("shadow child exists");
         assert_eq!(doc.attr(inner, &local_name!("id")), Some("inner"));
         assert_eq!(doc.links(inner).and_then(|l| l.parent), Some(shadow));
+    }
+
+    #[test]
+    fn declarative_shadow_root_keeps_its_declared_options() {
+        let doc = parse(
+            "<!doctype html><html><body>\
+             <div id=\"all\"><template shadowrootmode=\"open\" shadowrootdelegatesfocus \
+             shadowrootserializable shadowrootclonable></template></div>\
+             <div id=\"none\"><template shadowrootmode=\"open\"></template></div>\
+             </body></html>",
+        );
+        let options = |id: &str| {
+            let host = find_by_id(&doc, "div", id).expect("host exists");
+            let shadow = doc
+                .element(host)
+                .and_then(|el| el.shadow_root())
+                .expect("shadow root attached");
+            doc.shadow_root_data(shadow).expect("shadow data").options
+        };
+        assert_eq!(
+            options("all"),
+            ShadowRootOptions {
+                delegates_focus: true,
+                serializable: true,
+                clonable: true,
+            }
+        );
+        assert_eq!(options("none"), ShadowRootOptions::default());
     }
 
     fn find_by_id(doc: &Document, name: &str, id: &str) -> Option<NodeId> {
@@ -2280,7 +2310,9 @@ mod tests {
             .element(host)
             .and_then(|el| el.shadow_root())
             .expect("clonable shadow cloned");
-        assert!(doc.shadow_root_is_clonable(shadow));
+        assert!(doc
+            .shadow_root_data(shadow)
+            .is_some_and(|data| data.options.clonable));
         let shadow_inner = doc
             .query_selector(shadow, "#shadow_inner")
             .expect("query parses")

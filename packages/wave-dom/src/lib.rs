@@ -27,7 +27,7 @@ use arena::ChunkedArena;
 use cssparser::Parser as CssParser;
 pub use element::{
     AttrEntry, FormControlState, ImageResourceState, NamespaceId, ReplacedData, ShadowRootData,
-    ShadowRootMode, SvgSnapshot,
+    ShadowRootMode, ShadowRootOptions, SvgSnapshot,
 };
 use element::{AttrPool, AttrSpec, ElementData, EL_CONTENTEDITABLE, EL_HAS_STYLESHEET, EL_IS_LINK};
 use html5ever::{interface::Attribute as HtmlAttribute, QualName};
@@ -318,7 +318,6 @@ pub(crate) struct RareDocumentData {
     pub has_attr_content: bool,
     pub document_selector_flags: usize,
     pub fragment_scratch: Option<NodeId>,
-    pub clonable_shadow_roots: FxHashSet<NodeId>,
     pub shadow_sheet_features: Vec<(NodeId, Option<NodeId>, bool, bool)>,
     pub focus_node: Option<NodeId>,
     pub hover_node: Option<NodeId>,
@@ -360,7 +359,6 @@ impl Default for RareDocumentData {
             has_attr_content: false,
             document_selector_flags: 0,
             fragment_scratch: None,
-            clonable_shadow_roots: FxHashSet::default(),
             shadow_sheet_features: Vec::new(),
             focus_node: None,
             hover_node: None,
@@ -2046,21 +2044,16 @@ impl Document {
         Some(links.payload_idx)
     }
 
-    /// Mark whether `shadow` is a clonable shadow root.
-    pub(crate) fn set_shadow_root_clonable(&mut self, shadow: NodeId, clonable: bool) {
-        let rare = self.rare_doc_mut();
-        if clonable {
-            rare.clonable_shadow_roots.insert(shadow);
-        } else {
-            rare.clonable_shadow_roots.remove(&shadow);
+    pub(crate) fn set_shadow_root_options(&mut self, shadow: NodeId, options: ShadowRootOptions) {
+        let Some(links) = self.links(shadow).copied() else {
+            return;
+        };
+        if links.kind != NodeKind::ShadowRoot {
+            return;
         }
-    }
-
-    /// Whether `shadow` is a clonable shadow root.
-    pub(crate) fn shadow_root_is_clonable(&self, shadow: NodeId) -> bool {
-        self.rare_doc
-            .as_ref()
-            .is_some_and(|rare| rare.clonable_shadow_roots.contains(&shadow))
+        if let Some(data) = self.shadows.get_mut(links.payload_idx) {
+            data.options = options;
+        }
     }
 
     /// Borrow a shadow root's data by `NodeId`.
@@ -6385,7 +6378,6 @@ impl Document {
                 let host = self.shadows.get(links.payload_idx).map(|data| data.host);
                 let _ = self.shadows.free(links.payload_idx);
                 if let Some(rare) = self.rare_doc.as_mut() {
-                    rare.clonable_shadow_roots.remove(&node);
                     rare.shadow_sheet_features
                         .retain(|&(shadow, _, _, _)| shadow != node);
                 }
