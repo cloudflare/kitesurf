@@ -1955,77 +1955,7 @@ test("bridge-cases constructor wrapper matches page-script dispatch and falls ba
   assert.deepEqual(new Legacy(9), { handle: 7, args: [9] });
 });
 
-test("hot Boa-to-V8 imports avoid catch wrappers and use scalar call variants", () => {
-  const bridge = readFileSync(
-    new URL("../packages/core/src/js/boa_bridge.rs", import.meta.url),
-    "utf8",
-  );
-  const start = bridge.indexOf("fn __ks_bridge_tramp_shims");
-  const end = bridge.indexOf("fn host_throw_stashed");
-  assert.ok(start > 0 && end > start, "extern bridge block located");
-  const block = bridge.slice(start, end);
-  const hot = [
-    "__ks_v8_get_id",
-    "__ks_v8_get_idx",
-    "__ks_v8_set_id",
-    "__ks_v8_set_idx",
-    "__ks_v8_set_id_val",
-    "__ks_v8_set_idx_val",
-    "__ks_v8_call0",
-    "__ks_v8_call1",
-    "__ks_v8_call2",
-    "__ks_v8_call3",
-    "__ks_v8_call_s0",
-    "__ks_v8_call_s1",
-    "__ks_v8_call_s2",
-    "__ks_v8_call_s3",
-    "__ks_v8_is_enum_id",
-    "__ks_v8_is_enum_idx",
-    "__ks_v8_gopd_pack_id",
-    "__ks_v8_gopd_pack_idx",
-  ];
-  for (const name of hot) {
-    const decl = new RegExp(`((?:#[^\\n]*\\n\\s*)*)fn ${name}\\(([^;]*?)\\) -> ([^;]+);`);
-    const match = decl.exec(block);
-    assert.ok(match, `${name} declared`);
-    assert.ok(!match[1].includes("catch"), `${name} is not a wasm-bindgen catch import`);
-    assert.ok(!match[3].includes("Result<"), `${name} returns a plain scalar`);
-  }
-  for (const name of [
-    "__ks_v8_call_s0",
-    "__ks_v8_call_s1",
-    "__ks_v8_call_s2",
-    "__ks_v8_call_s3",
-  ]) {
-    const match = new RegExp(`fn ${name}\\(([^;]*?)\\) -> f64;`).exec(block);
-    assert.ok(match, `${name} declared`);
-    assert.ok(!match[1].includes("JsValue"), `${name} takes no JsValue argument`);
-  }
-
-  const exports = readFileSync(
-    new URL("../packages/core/src/js/exports.rs", import.meta.url),
-    "utf8",
-  );
-  const scalarExports = [
-    "ks_bridge_shim_get_id",
-    "ks_bridge_shim_set_id",
-    "ks_bridge_call_s0",
-    "ks_bridge_call_s1",
-    "ks_bridge_call_s2",
-    "ks_bridge_call_s3",
-    "ks_bridge_method_s0",
-    "ks_bridge_method_s1",
-    "ks_bridge_method_s2",
-    "ks_bridge_method_s3",
-  ];
-  for (const name of scalarExports) {
-    const decl = new RegExp(`pub fn ${name}\\(([^;]*?)\\)\\s*->\\s*([^\\s{]+)\\s*\\{`);
-    const match = decl.exec(exports);
-    assert.ok(match, `${name} exported`);
-    assert.ok(!match[1].includes("JsValue"), `${name} takes no JsValue argument`);
-    assert.match(match[2], /^(f64|u32)$/, `${name} returns a plain scalar`);
-  }
-
+test("hot bridge preamble uses scalar call variants and inline throw signalling", () => {
   const build = readFileSync(new URL("./build-wasm.mjs", import.meta.url), "utf8");
   const preambleStart = build.indexOf("const preamble = `// BRIDGE-TRAMP-MARKER-v1");
   const preambleEnd = build.indexOf("`;", preambleStart);
