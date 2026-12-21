@@ -595,7 +595,7 @@ impl AxIndex {
     /// Visits every node and its attached shadow root depth first, in document order.
     fn walk(&mut self, doc: &Document) {
         let mut saw_base = false;
-        let mut stack = vec![IndexFrame::new(doc.root())];
+        let mut stack = vec![IndexFrame::new(doc, doc.root())];
         while let Some(frame) = stack.last_mut() {
             if doc.links(frame.id).is_none() {
                 stack.pop();
@@ -607,15 +607,15 @@ impl AxIndex {
                 self.record(doc, id, &mut saw_base);
                 continue;
             }
-            if let Some(child) = doc.child_at(frame.id, frame.next_child_index) {
-                frame.next_child_index += 1;
-                stack.push(IndexFrame::new(child));
+            if let Some(child) = frame.next_child {
+                frame.next_child = doc.links(child).and_then(|links| links.next_sibling);
+                stack.push(IndexFrame::new(doc, child));
                 continue;
             }
             if frame.shadow_pending {
                 frame.shadow_pending = false;
                 if let Some(shadow) = doc.attached_shadow_root_id(frame.id) {
-                    stack.push(IndexFrame::new(shadow));
+                    stack.push(IndexFrame::new(doc, shadow));
                     continue;
                 }
             }
@@ -649,18 +649,42 @@ impl AxIndex {
 
 struct IndexFrame {
     id: NodeId,
-    next_child_index: usize,
+    next_child: Option<NodeId>,
     shadow_pending: bool,
     entered: bool,
 }
 
 impl IndexFrame {
-    fn new(id: NodeId) -> Self {
+    fn new(doc: &Document, id: NodeId) -> Self {
         Self {
             id,
-            next_child_index: 0,
+            next_child: doc.links(id).and_then(|links| links.first_child),
             shadow_pending: true,
             entered: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ChildStage {
+    Start,
+    Shadow,
+    Light,
+    Done,
+}
+
+/// A sibling cursor over a node's buildable children: shadow children first, then light ones.
+#[derive(Clone, Copy)]
+struct ChildWalk {
+    stage: ChildStage,
+    next: Option<NodeId>,
+}
+
+impl ChildWalk {
+    fn new() -> Self {
+        Self {
+            stage: ChildStage::Start,
+            next: None,
         }
     }
 }
@@ -704,29 +728,37 @@ impl<'a> Context<'a> {
         children
     }
 
-    fn child_at(&self, id: NodeId, index: usize) -> Option<NodeId> {
-        let shadow_children = self
-            .doc
-            .attached_shadow_root_id(id)
-            .map(|shadow| self.doc.children(shadow));
-        let shadow_len = shadow_children
-            .as_ref()
-            .map_or(0, |children| children.len());
-        if let Some(children) = shadow_children {
-            if let Some(child) = children.get(index) {
-                return Some(*child);
-            }
-        }
-        self.doc.child_at(id, index.checked_sub(shadow_len)?)
-    }
-
-    fn next_buildable_child(&self, parent: NodeId, index: &mut usize) -> Option<NodeId> {
+    fn next_buildable_child(&self, parent: NodeId, walk: &mut ChildWalk) -> Option<NodeId> {
         self.doc.links(parent)?;
         loop {
-            let child = self.child_at(parent, *index)?;
-            *index += 1;
-            if is_buildable(self.doc, child) {
-                return Some(child);
+            match walk.stage {
+                ChildStage::Start => {
+                    walk.stage = ChildStage::Shadow;
+                    walk.next = self
+                        .doc
+                        .attached_shadow_root_id(parent)
+                        .and_then(|shadow| self.doc.links(shadow))
+                        .and_then(|links| links.first_child);
+                }
+                ChildStage::Shadow => {
+                    if let Some(child) = walk.next {
+                        walk.next = self.doc.links(child).and_then(|links| links.next_sibling);
+                        if is_buildable(self.doc, child) {
+                            return Some(child);
+                        }
+                    } else {
+                        walk.stage = ChildStage::Light;
+                        walk.next = self.doc.links(parent).and_then(|links| links.first_child);
+                    }
+                }
+                ChildStage::Light => {
+                    let child = walk.next?;
+                    walk.next = self.doc.links(child).and_then(|links| links.next_sibling);
+                    if is_buildable(self.doc, child) {
+                        return Some(child);
+                    }
+                }
+                ChildStage::Done => return None,
             }
         }
     }
@@ -1029,7 +1061,7 @@ struct AxTraversal {
 #[derive(Clone, Copy)]
 struct ChildCursor {
     parent: NodeId,
-    next_child_index: usize,
+    walk: ChildWalk,
     inherited: Inherited,
 }
 
@@ -1037,7 +1069,7 @@ impl ChildCursor {
     fn new(parent: NodeId, inherited: Inherited) -> Self {
         Self {
             parent,
-            next_child_index: 0,
+            walk: ChildWalk::new(),
             inherited,
         }
     }
@@ -1073,7 +1105,7 @@ fn advance_cursor(
         };
         let parent = cursor.parent;
         let inherited = cursor.inherited;
-        if let Some(id) = context.next_buildable_child(parent, &mut cursor.next_child_index) {
+        if let Some(id) = context.next_buildable_child(parent, &mut cursor.walk) {
             return Ok(Some(BuildFrame {
                 id,
                 parent: (parent != context.doc.root()).then_some(parent),
@@ -2907,18 +2939,18 @@ impl<'a> Context<'a> {
 
     /// Writes the child id list and reports whether the node has any.
     fn write_child_ids<S: JsonSink>(&self, out: &mut S, node: NodeId, no_box: bool) -> bool {
-        let mut child_index = 0;
+        let mut walk = ChildWalk::new();
         let first_child = if no_box {
             None
         } else {
-            self.next_buildable_child(node, &mut child_index)
+            self.next_buildable_child(node, &mut walk)
         };
         let Some(first_child) = first_child else {
             return false;
         };
         out.push_str(",\"childIds\":[");
         write_string(out, &self.id(first_child).to_string());
-        while let Some(child) = self.next_buildable_child(node, &mut child_index) {
+        while let Some(child) = self.next_buildable_child(node, &mut walk) {
             out.push_str(",");
             write_string(out, &self.id(child).to_string());
         }

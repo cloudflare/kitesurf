@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use wave_dom::NodeId;
 use wave_layout::fragment::{Fragment, FragmentTree};
 use wave_layout::geometry::PhysicalRect;
+use wave_layout::query::absolute_layout_rect;
 use wave_layout::FragmentId;
 
 use crate::paint::render::root_scroll;
@@ -156,28 +157,15 @@ fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragm
     }
 }
 
-fn layout_origin(tree: &FragmentTree, frag_id: FragmentId) -> Option<(f32, f32)> {
-    let mut x = 0.0f32;
-    let mut y = 0.0f32;
-    let mut current = Some(frag_id);
-    while let Some(id) = current {
-        let fragment = tree.get(id)?;
-        x += fragment.border_rect.x;
-        y += fragment.border_rect.y;
-        current = fragment.parent;
-    }
-    Some((x, y))
-}
-
 fn document_height(doc: &WaveDoc) -> f64 {
     let tree = doc.layout.fragments();
     let mut max_bottom = doc.dom.viewport().height;
     walk_fragments(tree, &mut |id, fragment| {
-        let Some((_, y)) = layout_origin(tree, id) else {
+        let Some(rect) = absolute_layout_rect(tree, id) else {
             return;
         };
         let overflow = fragment.scroll_overflow(tree).height;
-        let bottom = y + fragment.border_rect.height.max(overflow);
+        let bottom = rect.y + rect.height.max(overflow);
         if bottom.is_finite() {
             max_bottom = max_bottom.max(bottom);
         }
@@ -270,15 +258,21 @@ fn collect_break_intents(doc: &WaveDoc) -> (Vec<f32>, Vec<(f32, f32)>) {
 }
 
 fn node_y_span(tree: &FragmentTree, node: NodeId) -> Option<(f32, f32)> {
-    let &frag_id = tree.fragments_for_node(node).first()?;
-    let fragment = tree.get(frag_id)?;
-    let (_, top) = layout_origin(tree, frag_id)?;
-    let bot = top + fragment.border_rect.height;
-    if top.is_finite() && bot.is_finite() {
-        Some((top, bot))
-    } else {
-        None
+    let mut span: Option<(f32, f32)> = None;
+    for &frag_id in tree.fragments_for_node(node) {
+        let Some(rect) = absolute_layout_rect(tree, frag_id) else {
+            continue;
+        };
+        let (top, bot) = (rect.y, rect.y + rect.height);
+        if !top.is_finite() || !bot.is_finite() {
+            continue;
+        }
+        span = Some(match span {
+            Some((start, end)) => (start.min(top), end.max(bot)),
+            None => (top, bot),
+        });
     }
+    span
 }
 
 /// Boxes and line boxes starting above `limit`. A range starting at or below
@@ -287,10 +281,10 @@ fn collect_node_y_ranges(doc: &WaveDoc, limit: f32) -> Vec<(f32, f32)> {
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(1024);
     let tree = doc.layout.fragments();
     walk_fragments(tree, &mut |id, fragment| {
-        let Some((_, top)) = layout_origin(tree, id) else {
+        let Some(rect) = absolute_layout_rect(tree, id) else {
             return;
         };
-        let h = fragment.border_rect.height;
+        let (top, h) = (rect.y, rect.height);
         if h > 0.5 && top.is_finite() && top < limit {
             out.push((top, top + h));
         }

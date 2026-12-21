@@ -6,10 +6,10 @@
 
 use std::panic;
 
-use html5ever::{local_name, LocalName};
+use html5ever::{local_name, LocalName, Namespace, QualName};
 use wasm_bindgen::prelude::*;
 use wave_dom::element::{ElementData, FormControlState, NamespaceId};
-use wave_dom::{Document, NodeKind};
+use wave_dom::{Document, NodeKind, ShadowRootMode};
 
 use crate::NodeId;
 
@@ -59,6 +59,27 @@ fn simple_ascii_tag_selector(selector: &str) -> Option<&str> {
     }
 }
 
+/// The node whose children a selector traversal descends into. Stylo's query traversal walks a
+/// template's contents fragment when scripting is on, and its own children otherwise.
+fn template_traversal_parent(doc: &Document, node: NodeId) -> NodeId {
+    if !doc.scripting() {
+        return node;
+    }
+    let is_template = doc
+        .element(node)
+        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "template");
+    if !is_template {
+        return node;
+    }
+    doc.template_contents(node)
+        .filter(|&contents| doc.links(contents).is_some())
+        .unwrap_or(node)
+}
+
+fn push_traversal_children_rev(doc: &Document, node: NodeId, stack: &mut Vec<NodeId>) {
+    push_children_rev(doc, template_traversal_parent(doc, node), stack);
+}
+
 fn query_selector_all_by_tag(doc: &Document, root: NodeId, tag: &str) -> Vec<NodeId> {
     if doc.links(root).is_none() {
         return Vec::new();
@@ -73,7 +94,7 @@ fn query_selector_all_by_tag(doc: &Document, root: NodeId, tag: &str) -> Vec<Nod
     };
     let html_atom = lower_atom.as_ref().unwrap_or(&exact_atom);
     let mut stack: Vec<NodeId> = Vec::new();
-    push_children_rev(doc, root, &mut stack);
+    push_traversal_children_rev(doc, root, &mut stack);
     let mut out = Vec::new();
     while let Some(id) = stack.pop() {
         if let Some(el) = doc.element(id) {
@@ -86,7 +107,7 @@ fn query_selector_all_by_tag(doc: &Document, root: NodeId, tag: &str) -> Vec<Nod
                 out.push(id);
             }
         }
-        push_children_rev(doc, id, &mut stack);
+        push_traversal_children_rev(doc, id, &mut stack);
     }
     out
 }
@@ -391,7 +412,8 @@ pub(crate) fn serialized_children(
     Some(contents)
 }
 
-/// The node whose light children DOM reads expose: a parsed template's contents fragment.
+/// The node whose light children DOM reads expose: a parsed template's contents fragment while
+/// it still holds the parsed children, then the template element's own children.
 fn children_parent(doc: &Document, node: NodeId) -> NodeId {
     let is_template = doc
         .element(node)
@@ -400,7 +422,10 @@ fn children_parent(doc: &Document, node: NodeId) -> NodeId {
         return node;
     }
     doc.template_contents(node)
-        .filter(|&id| doc.links(id).is_some())
+        .filter(|&id| {
+            doc.links(id)
+                .is_some_and(|links| links.first_child.is_some())
+        })
         .unwrap_or(node)
 }
 
@@ -1906,54 +1931,110 @@ impl DomHandle {
     pub(crate) fn collect_startup_scan(&self) -> StartupScanResult {
         self.flush_slot_assignments();
         let mut out = StartupScanResult::default();
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return out,
-        };
-        let doc_ref: &Document = &doc;
-        let mut handles = self.node_handles.borrow_mut();
-        let mut seen_ids: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
-        let mut stack: Vec<(NodeId, bool, bool)> = Vec::new();
-        let mut child = doc_ref.last_child(doc_ref.root());
-        while let Some(id) = child {
-            child = doc_ref.prev_sibling(id);
-            stack.push((id, false, false));
+        let mut entries: Vec<ShadowTemplateEntry> = Vec::new();
+        {
+            let doc = match self.doc.try_borrow() {
+                Ok(d) => d,
+                Err(_) => return out,
+            };
+            let doc_ref: &Document = &doc;
+            let mut handles = self.node_handles.borrow_mut();
+            let mut seen_ids: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
+            let mut stack: Vec<(NodeId, bool, bool, bool)> = Vec::new();
+            let mut child = doc_ref.last_child(doc_ref.root());
+            while let Some(id) = child {
+                child = doc_ref.prev_sibling(id);
+                stack.push((id, false, false, false));
+            }
+            while let Some((id, in_svg, in_template, in_shadow)) = stack.pop() {
+                if doc_ref.links(id).is_none() {
+                    continue;
+                }
+                let mut child_in_svg = in_svg;
+                let mut child_in_template = in_template;
+                let mut attached_shadow = None;
+                if let Some(data) = doc_ref.element(id) {
+                    attached_shadow = if doc_ref.scripting() {
+                        doc_ref.attached_shadow_root_id(id)
+                    } else {
+                        None
+                    };
+                    if let Some(shadow) = attached_shadow {
+                        entries.push(ShadowTemplateEntry::Declarative {
+                            host: id,
+                            root: shadow,
+                        });
+                    }
+                    let state = scan_startup_element(
+                        doc_ref,
+                        data,
+                        id,
+                        in_svg,
+                        in_template,
+                        in_shadow,
+                        &mut handles,
+                        &mut seen_ids,
+                        &mut out,
+                        &mut entries,
+                    );
+                    child_in_svg = state.0;
+                    child_in_template = state.1;
+                }
+                let is_template = doc_ref
+                    .element(id)
+                    .is_some_and(|el| el.ns.is_html() && &*el.local_name == "template");
+                let children_parent = if is_template && doc_ref.scripting() {
+                    doc_ref
+                        .template_contents(id)
+                        .filter(|&contents| doc_ref.links(contents).is_some())
+                        .unwrap_or(id)
+                } else {
+                    id
+                };
+                if is_template {
+                    child_in_template = true;
+                }
+                if let Some(shadow) = attached_shadow {
+                    stack.push((shadow, child_in_svg, child_in_template, true));
+                }
+                let mut child = doc_ref.last_child(children_parent);
+                while let Some(child_id) = child {
+                    child = doc_ref.prev_sibling(child_id);
+                    stack.push((child_id, child_in_svg, child_in_template, in_shadow));
+                }
+            }
+            drop(handles);
+            drop(doc);
         }
-        while let Some((id, in_svg, in_template)) = stack.pop() {
-            if doc_ref.links(id).is_none() {
-                continue;
+        let mut pending_roots = Vec::new();
+        match self.doc.try_borrow_mut() {
+            Ok(mut doc) => {
+                let mut handles = self.node_handles.borrow_mut();
+                for entry in entries {
+                    match entry {
+                        ShadowTemplateEntry::Existing(id) => {
+                            out.shadow_templates.push(handles.external_for(id));
+                        }
+                        ShadowTemplateEntry::Declarative { host, root } => {
+                            if let Some(template) = synthesize_shadow_template(&mut doc, host, root)
+                            {
+                                out.shadow_templates.push(handles.external_for(template));
+                                pending_roots.push(root);
+                            }
+                        }
+                    }
+                }
             }
-            let mut child_in_svg = in_svg;
-            let mut child_in_template = in_template;
-            if let Some(data) = doc_ref.element(id) {
-                let state = scan_startup_element(
-                    doc_ref,
-                    data,
-                    id,
-                    in_svg,
-                    in_template,
-                    &mut handles,
-                    &mut seen_ids,
-                    &mut out,
-                );
-                child_in_svg = state.0;
-                child_in_template = state.1;
-            }
-            // Most nodes are leaves, so skip walking children for them.
-            if doc_ref
-                .links(id)
-                .is_none_or(|links| links.first_child.is_none())
-            {
-                continue;
-            }
-            let mut child = doc_ref.last_child(id);
-            while let Some(child_id) = child {
-                child = doc_ref.prev_sibling(child_id);
-                stack.push((child_id, child_in_svg, child_in_template));
+            Err(_) => {
+                let mut handles = self.node_handles.borrow_mut();
+                for entry in entries {
+                    if let ShadowTemplateEntry::Existing(id) = entry {
+                        out.shadow_templates.push(handles.external_for(id));
+                    }
+                }
             }
         }
-        drop(handles);
-        drop(doc);
+        crate::dom::shadow::set_pending_declarative_roots(pending_roots);
         out
     }
 
@@ -2367,30 +2448,56 @@ impl DomHandle {
     }
 }
 
+enum ShadowTemplateEntry {
+    Existing(NodeId),
+    Declarative { host: NodeId, root: NodeId },
+}
+
+/// Adds a template child that lets the DOM shim claim a declarative shadow root the Wave parser
+/// already attached, and registers it before the host's own template children.
+fn synthesize_shadow_template(doc: &mut Document, host: NodeId, root: NodeId) -> Option<NodeId> {
+    let mode = doc.shadow_root_data(root)?.mode;
+    let template = doc.create_element(LocalName::from("template"), NamespaceId::Html, None);
+    let attr = QualName::new(None, Namespace::from(""), LocalName::from("shadowrootmode"));
+    let value = match mode {
+        ShadowRootMode::Open => "open",
+        ShadowRootMode::Closed => "closed",
+    };
+    doc.set_attribute_by_qname(template, &attr, value);
+    if let Some(first) = doc.links(host).and_then(|links| links.first_child) {
+        doc.insert_before(first, template);
+    } else {
+        doc.append_child(host, template);
+    }
+    Some(template)
+}
+
 fn scan_startup_element<'a>(
     doc: &'a Document,
     data: &ElementData,
     id: NodeId,
     in_svg: bool,
     in_template: bool,
+    in_shadow: bool,
     handles: &mut NodeHandleMap,
     seen_ids: &mut rustc_hash::FxHashSet<&'a str>,
     out: &mut StartupScanResult,
+    entries: &mut Vec<ShadowTemplateEntry>,
 ) -> (bool, bool) {
-    if !in_template && data.attr_len > 0 {
+    if !in_template && !in_shadow && data.attr_len > 0 {
         record_named_id(doc, id, seen_ids, out);
     }
     let local = &*data.local_name;
     if local == "template" {
-        if has_unprefixed_attr(doc, id, data, &local_name!("shadowrootmode")) {
-            out.shadow_templates.push(handles.external_for(id));
+        if !in_shadow && has_unprefixed_attr(doc, id, data, &local_name!("shadowrootmode")) {
+            entries.push(ShadowTemplateEntry::Existing(id));
         }
         // Template contents stay inert for document buckets, but declarative
         // shadow roots nested inside them still attach.
         return (in_svg, true);
     }
-    if in_template {
-        return (in_svg, true);
+    if in_template || in_shadow {
+        return (in_svg, in_template);
     }
     let mut child_in_svg = in_svg;
     if local == "svg" {

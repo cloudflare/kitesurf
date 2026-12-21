@@ -89,7 +89,7 @@ foldhash = "0.2"
 html5ever = "=0.40.1"
 # Direct dep so getBoundingClientRect can read a shape's bbox out of
 # the inline-svg snapshot WaveDoc holds.
-usvg = { version = "0.51.0", default-features = false }
+usvg = { version = "0.51.0", default-features = false, features = ["text"] }
 anyrender = { workspace = true }
 anyrender_vello_cpu = { workspace = true }
 vello_cpu = { workspace = true }

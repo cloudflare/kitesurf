@@ -64,6 +64,7 @@ fn apply_one(doc: &mut WaveDoc, node_handles: &NodeHandleMap, op: Op) -> Result<
             let svg = svg_ancestors(doc, node_id);
             remove_attribute_in_order(doc, node_id, &qname);
             refresh_link_attr(doc, node_id, &name);
+            refresh_image_attr(doc, node_id, &name);
             refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
@@ -82,6 +83,7 @@ fn apply_one(doc: &mut WaveDoc, node_handles: &NodeHandleMap, op: Op) -> Result<
             let nid = node_handles.resolve(node).unwrap();
             let svg = svg_ancestors(doc, nid);
             doc.set_text(nid, &text);
+            doc.dom.release_scratch();
             refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
@@ -128,20 +130,22 @@ fn refresh_link_attr(doc: &mut WaveDoc, node: NodeId, name: &str) {
 }
 
 fn refresh_image_attr(doc: &mut WaveDoc, node: NodeId, name: &str) {
-    if name != "src" {
+    let (is_img, is_source) =
+        doc.element(node)
+            .filter(|el| el.ns.is_html())
+            .map_or((false, false), |el| {
+                let local = &*el.local_name;
+                (
+                    local == "img" && matches!(name, "src" | "srcset" | "sizes"),
+                    local == "source" && matches!(name, "srcset" | "sizes" | "media" | "type"),
+                )
+            });
+    if is_img {
+        doc.load_image_for_node(node);
         return;
     }
-    let is_img = doc
-        .element(node)
-        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "img");
-    if !is_img {
-        return;
-    }
-    let Some(src) = doc.attr(node, &local_name!("src")).map(str::to_string) else {
-        return;
-    };
-    if !src.is_empty() {
-        doc.request_image_for_node(node, &src);
+    if is_source {
+        doc.reload_picture_for_source(node);
     }
 }
 
@@ -499,6 +503,7 @@ impl DomHandle {
         let svg = svg_ancestors(&doc, node_id);
         remove_attribute_in_order(&mut doc, node_id, &qname);
         refresh_link_attr(&mut doc, node_id, name);
+        refresh_image_attr(&mut doc, node_id, name);
         refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
@@ -809,6 +814,7 @@ impl DomHandle {
         });
         drop(node_handles);
         drop(template_contents);
+        doc.dom.release_scratch();
         refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
@@ -861,6 +867,7 @@ impl DomHandle {
         let svg = svg_ancestors(&doc, nid);
         if kind == NodeKind::Text {
             doc.set_text(nid, text);
+            doc.dom.release_scratch();
             refresh_svg_ancestors(&mut doc, &svg);
             self.layout_dirty.set(true);
             return true;
@@ -873,6 +880,7 @@ impl DomHandle {
             let tid = doc.create_text(text);
             doc.append_child(nid, tid);
         }
+        doc.dom.release_scratch();
         refresh_svg_ancestors(&mut doc, &svg);
         self.forget_dropped_templates(&doc);
         self.layout_dirty.set(true);
@@ -896,6 +904,7 @@ impl DomHandle {
         let svg = svg_ancestors(&doc, nid);
         let ok = doc.append_text_in_place(nid, text);
         if ok {
+            doc.dom.release_scratch();
             refresh_svg_ancestors(&mut doc, &svg);
             self.layout_dirty.set(true);
         }

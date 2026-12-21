@@ -129,9 +129,13 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "setHoverAt")]
     pub fn set_hover_at(&self, x: f32, y: f32) -> bool {
         let needs_restyle = self.doc.try_borrow_mut().is_ok_and(|mut d| {
+            let scroll = crate::layout::scroll::page_scroll(&d);
             let hit = d
                 .layout
-                .hit_test(PhysicalPoint { x, y })
+                .hit_test(PhysicalPoint {
+                    x: x - scroll.x,
+                    y: y - scroll.y,
+                })
                 .and_then(|result| result.node_id);
             d.dom.set_hover_node(hit)
         });

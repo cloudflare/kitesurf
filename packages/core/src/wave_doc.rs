@@ -18,7 +18,7 @@ use style::font_face::{
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::selector_parser::PseudoElement;
 use url::Url;
-use wave_dom::element::{ImageResourceState, ReplacedData, SvgSnapshot};
+use wave_dom::element::{ImageResourceState, NamespaceId, ReplacedData, SvgSnapshot};
 use wave_dom::{Damage, Document, NodeId, NodeKind, Viewport};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::style_extract::{
@@ -141,7 +141,11 @@ pub struct WaveDoc {
     pub svg_snapshot_hashes: FxHashMap<NodeId, u64>,
     pub svg_id_prefixes: FxHashMap<NodeId, String>,
     pub pending_images: FxHashMap<String, Vec<NodeId>>,
+    pub image_node_urls: FxHashMap<NodeId, String>,
     pub pending_background_images: FxHashSet<String>,
+    pub pending_svg_images: FxHashSet<String>,
+    pub svg_image_refs: FxHashMap<String, Vec<(NodeId, String)>>,
+    pub svg_image_cached_hrefs: FxHashSet<String>,
     pub requested_stylesheets: FxHashSet<String>,
     pub pending_redraw: Arc<AtomicBool>,
     pub last_resolve_layout_changed: bool,
@@ -156,6 +160,8 @@ pub struct WaveDoc {
     pub declared_font_faces: Vec<PendingFontFace>,
     pub seen_font_faces: FxHashSet<(String, String, u16, u16, u8)>,
     pub loaded_stylesheets: FxHashMap<NodeId, usize>,
+    pub loaded_stylesheet_css: FxHashMap<NodeId, String>,
+    pub loaded_stylesheet_media: FxHashMap<NodeId, Option<String>>,
     pub pending_link_stylesheets: FxHashMap<NodeId, (String, bool)>,
     pub last_font_face_style_epoch: u32,
     pub pending_font_invalidation: bool,
@@ -247,7 +253,11 @@ impl WaveDoc {
             svg_snapshot_hashes: FxHashMap::default(),
             svg_id_prefixes: FxHashMap::default(),
             pending_images: FxHashMap::default(),
+            image_node_urls: FxHashMap::default(),
             pending_background_images: FxHashSet::default(),
+            pending_svg_images: FxHashSet::default(),
+            svg_image_refs: FxHashMap::default(),
+            svg_image_cached_hrefs: FxHashSet::default(),
             requested_stylesheets: FxHashSet::default(),
             pending_redraw: Arc::new(AtomicBool::new(false)),
             last_resolve_layout_changed: false,
@@ -262,6 +272,8 @@ impl WaveDoc {
             declared_font_faces: Vec::new(),
             seen_font_faces: FxHashSet::default(),
             loaded_stylesheets: FxHashMap::default(),
+            loaded_stylesheet_css: FxHashMap::default(),
+            loaded_stylesheet_media: FxHashMap::default(),
             pending_link_stylesheets: FxHashMap::default(),
             last_font_face_style_epoch: style_epoch,
             pending_font_invalidation: false,
@@ -319,6 +331,24 @@ impl WaveDoc {
         ok
     }
 
+    /// Replace a node's text and record non-Latin writes for on-demand faces.
+    pub fn set_text(&mut self, node: NodeId, text: &str) -> bool {
+        let ok = self.dom.set_text(node, text);
+        if ok {
+            self.note_non_latin_text_if_needed(node, text);
+        }
+        ok
+    }
+
+    /// Append text to a text node and record non-Latin writes.
+    pub fn append_text_in_place(&mut self, node: NodeId, extra: &str) -> bool {
+        let ok = self.dom.append_text_in_place(node, extra);
+        if ok {
+            self.note_non_latin_text_if_needed(node, extra);
+        }
+        ok
+    }
+
     /// Detach `node` and drop resource state for its subtree.
     pub fn detach_node(&mut self, node: NodeId) {
         self.on_subtree_detached(node);
@@ -329,6 +359,7 @@ impl WaveDoc {
     pub fn remove_node(&mut self, node: NodeId) {
         self.on_subtree_detached(node);
         self.dom.remove_node(node);
+        self.dom.release_scratch();
     }
 
     /// Parse HTML parts, set the viewport, and enqueue initial subresources.
@@ -370,12 +401,17 @@ impl WaveDoc {
 
     /// Set viewport dimensions, device scale, and color scheme preference.
     pub fn set_viewport_with_scale(&mut self, width: f32, height: f32, scale: f32, dark: bool) {
+        let old = self.dom.viewport();
+        let old_dark = self.dom.is_dark_color_scheme();
         self.dom.set_viewport(Viewport {
             width,
             height,
             hidpi_scale: scale,
         });
         self.dom.set_color_scheme(dark);
+        if old.width != width || old.height != height || old_dark != dark {
+            self.refresh_responsive_images();
+        }
     }
 
     /// Store the terminal cell rounding grid.
@@ -419,6 +455,13 @@ impl WaveDoc {
                 count += 1;
             }
         }
+        for url in &self.pending_svg_images {
+            if !self.pending_images.contains_key(url)
+                && !self.pending_background_images.contains(url)
+            {
+                count += 1;
+            }
+        }
         count
     }
 
@@ -438,10 +481,19 @@ impl WaveDoc {
     pub fn image_natural_size(&self, node: NodeId) -> Option<(u32, u32)> {
         match self.images.get(&node)? {
             CoreImageData::Raster { width, height, .. } => Some((*width, *height)),
-            CoreImageData::Svg { width, height, .. } => Some((
-                width.round().max(0.0) as u32,
-                height.round().max(0.0) as u32,
-            )),
+            CoreImageData::Svg {
+                natural_width,
+                natural_height,
+                aspect_ratio,
+                ..
+            } => {
+                let (w, h) = crate::layout::geometry::svg_natural_dimensions(
+                    *natural_width,
+                    *natural_height,
+                    *aspect_ratio,
+                );
+                Some((to_u32(w), to_u32(h)))
+            }
         }
     }
 
@@ -562,12 +614,46 @@ impl WaveDoc {
 
     /// Update the document viewport dimensions.
     pub fn set_viewport(&mut self, width: f32, height: f32) {
-        let hidpi_scale = self.dom.viewport().hidpi_scale;
+        let old = self.dom.viewport();
+        let hidpi_scale = old.hidpi_scale;
         self.dom.set_viewport(Viewport {
             width,
             height,
             hidpi_scale,
         });
+        if old.width != width || old.height != height {
+            self.refresh_responsive_images();
+        }
+    }
+
+    fn refresh_responsive_images(&mut self) {
+        let nodes: Vec<NodeId> = self
+            .dom
+            .iter_nodes()
+            .filter_map(|(id, links)| {
+                if links.kind != NodeKind::Element {
+                    return None;
+                }
+                let el = self.dom.element(id)?;
+                if !(el.ns.is_html() && &*el.local_name == "img") {
+                    return None;
+                }
+                let has_srcset = self.dom.attr(id, &local_name!("srcset")).is_some();
+                let in_picture = self
+                    .dom
+                    .links(id)
+                    .and_then(|links| links.parent)
+                    .is_some_and(|parent| {
+                        self.dom
+                            .element(parent)
+                            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "picture")
+                    });
+                (has_srcset || in_picture).then_some(id)
+            })
+            .collect();
+        for node in nodes {
+            self.load_image_for_node(node);
+        }
     }
 
     /// Store a canvas bitmap keyed by its DOM node.
@@ -671,6 +757,10 @@ impl WaveDoc {
             };
             resolved
         };
+        if self.pending_svg_images.contains(&resolved) {
+            self.pending_background_images.insert(resolved);
+            return;
+        }
         if self.image_cache_urls.contains(&resolved)
             || self.bg_images.contains_key(&resolved)
             || self.pending_images.contains_key(&resolved)
@@ -688,28 +778,260 @@ impl WaveDoc {
         self.fetch_resource(resolved, "Image", None, None);
     }
 
-    /// Request an image for an `<img>` node, attaching it as a placeholder waiter.
-    pub fn request_image_for_node(&mut self, node: NodeId, url: &str) {
-        let Some(resolved) = self.resolve_url(url) else {
-            return;
-        };
-        if let Some(cached) = self.image_cache.get(&resolved).cloned() {
-            self.apply_image_data(&resolved, Some(node), cached, 0);
+    fn request_svg_image_url(&mut self, root: NodeId, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("data:") || trimmed.starts_with('#') {
             return;
         }
-        if self
-            .pending_images
-            .get(&resolved)
-            .is_some_and(|w| w.contains(&node))
+        let Some(resolved) = self.resolve_url(trimmed) else {
+            return;
+        };
+        self.svg_image_refs
+            .entry(resolved.clone())
+            .or_default()
+            .push((root, raw.to_string()));
+        if self.svg_image_cached_hrefs.contains(raw) {
+            return;
+        }
+        if self.pending_svg_images.contains(&resolved)
+            || self.pending_background_images.contains(&resolved)
+            || self.pending_images.contains_key(&resolved)
         {
             return;
         }
+        self.pending_svg_images.insert(resolved.clone());
+        self.fetch_resource(resolved, "Image", None, None);
+    }
+
+    fn refresh_svg_image_refs(&mut self, svg_root: NodeId) {
+        if !self.dom.is_in_document(svg_root)
+            || !crate::svg_snapshot::is_inline_svg_root(&self.dom, svg_root)
+        {
+            return;
+        }
+        self.svg_image_refs.retain(|_, refs| {
+            refs.retain(|(root, _)| *root != svg_root);
+            !refs.is_empty()
+        });
+        let mut hrefs = Vec::new();
+        let mut stack = vec![svg_root];
+        while let Some(id) = stack.pop() {
+            stack.extend(self.child_nodes(id));
+            let is_image = self
+                .dom
+                .element(id)
+                .is_some_and(|el| el.ns.is_svg() && &*el.local_name == "image");
+            if !is_image {
+                continue;
+            }
+            let href = self
+                .dom
+                .attr(id, &local_name!("href"))
+                .or_else(|| {
+                    self.dom
+                        .attr_ns(id, NamespaceId::XLink, &local_name!("href"))
+                })
+                .map(str::to_string);
+            if let Some(href) = href {
+                hrefs.push(href);
+            }
+        }
+        for href in hrefs {
+            self.request_svg_image_url(svg_root, &href);
+        }
+    }
+
+    /// Select and request the image source for an `<img>` node.
+    pub fn load_image_for_node(&mut self, node: NodeId) {
+        let is_img = self
+            .dom
+            .element(node)
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "img");
+        if !is_img {
+            return;
+        }
+        let resolved = self
+            .select_image_url(node)
+            .and_then(|raw| self.resolve_url(&raw));
+        let Some(resolved) = resolved else {
+            self.remove_pending_image_node(node);
+            self.clear_image_for_node(node);
+            return;
+        };
+        let same_url = self.image_node_urls.get(&node) == Some(&resolved);
+        let already_loaded = self.images.contains_key(&node);
+        let already_pending = self
+            .pending_images
+            .get(&resolved)
+            .is_some_and(|waiting| waiting.contains(&node));
+        if same_url && (already_loaded || already_pending) {
+            return;
+        }
+        self.remove_pending_image_node(node);
+        if let Some(cached) = self.image_cache.get(&resolved).cloned() {
+            self.image_node_urls.insert(node, resolved.clone());
+            self.apply_image_data(&resolved, Some(node), cached, 0);
+            return;
+        }
+        let pending_exists = self.pending_images.contains_key(&resolved);
+        self.image_node_urls.insert(node, resolved.clone());
+        self.images.remove(&node);
         self.pending_images
             .entry(resolved.clone())
             .or_default()
             .push(node);
         self.set_image_placeholder(node, &resolved);
-        self.fetch_resource(resolved, "Image", Some(node), None);
+        if !pending_exists {
+            self.fetch_resource(resolved, "Image", Some(node), None);
+        }
+    }
+
+    /// Reload the `<img>` owned by a `<picture>` when one of its `<source>`s changes.
+    pub(crate) fn reload_picture_for_source(&mut self, source: NodeId) {
+        let Some(parent) = self.dom.links(source).and_then(|links| links.parent) else {
+            return;
+        };
+        let is_picture = self
+            .dom
+            .element(parent)
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "picture");
+        if !is_picture {
+            return;
+        }
+        let mut child = self.dom.links(parent).and_then(|links| links.first_child);
+        while let Some(id) = child {
+            child = self.dom.links(id).and_then(|links| links.next_sibling);
+            let is_img = self
+                .dom
+                .element(id)
+                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "img");
+            if is_img {
+                self.load_image_for_node(id);
+                return;
+            }
+        }
+    }
+
+    fn remove_pending_image_node(&mut self, node: NodeId) {
+        self.pending_images.retain(|_, waiting| {
+            waiting.retain(|&id| id != node);
+            !waiting.is_empty()
+        });
+    }
+
+    fn clear_image_for_node(&mut self, node: NodeId) {
+        self.image_node_urls.remove(&node);
+        self.images.remove(&node);
+        if let Some(slot) = self.dom.replaced_mut(node) {
+            *slot = None;
+        }
+        self.dom.mark_node_dirty(node, false, true);
+        self.dom
+            .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+    }
+
+    fn select_image_url(&self, target: NodeId) -> Option<String> {
+        let viewport = self.dom.viewport();
+        let dpr = if viewport.hidpi_scale.is_finite() && viewport.hidpi_scale > 0.0 {
+            viewport.hidpi_scale
+        } else {
+            1.0
+        };
+        let width = if viewport.width > 0.0 {
+            viewport.width
+        } else {
+            1280.0
+        };
+        let height = if viewport.height > 0.0 {
+            viewport.height
+        } else {
+            720.0
+        };
+        let print_media = self.dom.is_print_media();
+        let dark = self.dom.is_dark_color_scheme();
+        if let Some(candidate) =
+            self.picture_source_candidate(target, width, height, print_media, dark, dpr)
+        {
+            return Some(candidate);
+        }
+        if let Some(srcset) = self.dom.attr(target, &local_name!("srcset")) {
+            let sizes = self.dom.attr(target, &local_name!("sizes"));
+            if let Some(candidate) = pick_srcset_candidate_for_viewport(
+                srcset,
+                sizes,
+                width,
+                height,
+                print_media,
+                dark,
+                dpr,
+            ) {
+                return Some(candidate);
+            }
+        }
+        self.dom
+            .attr(target, &local_name!("src"))
+            .filter(|src| !src.is_empty())
+            .map(str::to_string)
+    }
+
+    fn picture_source_candidate(
+        &self,
+        target: NodeId,
+        width: f32,
+        height: f32,
+        print_media: bool,
+        dark: bool,
+        dpr: f32,
+    ) -> Option<String> {
+        let parent = self.dom.links(target)?.parent?;
+        let is_picture = self
+            .dom
+            .element(parent)
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "picture");
+        if !is_picture {
+            return None;
+        }
+        let img_sizes = self.dom.attr(target, &local_name!("sizes"));
+        let mut child = self.dom.links(parent).and_then(|links| links.first_child);
+        while let Some(id) = child {
+            if id == target {
+                break;
+            }
+            child = self.dom.links(id).and_then(|links| links.next_sibling);
+            let is_source = self
+                .dom
+                .element(id)
+                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "source");
+            if !is_source {
+                continue;
+            }
+            if let Some(ty) = self.dom.attr(id, &local_name!("type")) {
+                if !is_supported_picture_source_type(ty) {
+                    continue;
+                }
+            }
+            if let Some(media) = self.dom.attr(id, &local_name!("media")) {
+                if !media_query_matches(Some(media), width, height, print_media, dark) {
+                    continue;
+                }
+            }
+            let Some(srcset) = self.dom.attr(id, &local_name!("srcset")) else {
+                continue;
+            };
+            let sizes = self.dom.attr(id, &local_name!("sizes")).or(img_sizes);
+            if let Some(candidate) = pick_srcset_candidate_for_viewport(
+                srcset,
+                sizes,
+                width,
+                height,
+                print_media,
+                dark,
+                dpr,
+            ) {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     /// Demand matching `@font-face` entries for `document.fonts.load`.
@@ -1036,15 +1358,34 @@ impl WaveDoc {
         self.text.fonts = crate::resources::fonts::clone_wave_font_registry();
         self.text.release_scratch();
         self.layout.release_scratch();
-        let root = self.dom.root();
-        self.dom
-            .set_restyle_hint(root, RestyleHint::restyle_subtree());
+        let nodes: Vec<NodeId> = self.dom.iter_nodes().map(|(id, _)| id).collect();
+        for node in nodes {
+            self.dom.mark_node_dirty(node, false, true);
+        }
+        if let Some(element) = self.document_element() {
+            self.dom
+                .set_restyle_hint(element, RestyleHint::restyle_subtree());
+        }
         self.dom
             .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         let svg_nodes: Vec<NodeId> = self.svg_snapshots.keys().copied().collect();
         for node in svg_nodes {
             self.refresh_svg_snapshot(node);
         }
+    }
+
+    fn document_element(&self) -> Option<NodeId> {
+        let mut current = self
+            .dom
+            .links(self.dom.root())
+            .and_then(|links| links.first_child);
+        while let Some(id) = current {
+            if self.dom.element(id).is_some() {
+                return Some(id);
+            }
+            current = self.dom.links(id).and_then(|links| links.next_sibling);
+        }
+        None
     }
 
     /// Count of non-Latin text writes observed so far.
@@ -1124,6 +1465,7 @@ impl WaveDoc {
         self.dom.mark_node_dirty(node, false, true);
         self.dom
             .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        self.refresh_svg_image_refs(node);
         true
     }
 
@@ -1154,6 +1496,8 @@ impl WaveDoc {
             self.dom.add_linked_stylesheet(node, css, media.as_deref());
             let index = self.dom.author_stylesheets().count().saturating_sub(1);
             self.loaded_stylesheets.insert(node, index);
+            self.loaded_stylesheet_css.insert(node, css.to_string());
+            self.loaded_stylesheet_media.insert(node, media);
         } else {
             self.dom.add_author_stylesheet(css);
         }
@@ -1177,53 +1521,96 @@ impl WaveDoc {
         resource_key: u64,
         dims: Option<(u32, u32)>,
     ) {
-        let hash = if resource_key != 0 {
+        let waiting = self.pending_images.remove(url).unwrap_or_default();
+        let background = self.pending_background_images.remove(url);
+        self.pending_svg_images.remove(url);
+        let svg_refs = self.svg_image_refs.get(url).cloned().unwrap_or_default();
+        if !svg_refs.is_empty() {
+            if !bytes.is_empty() {
+                self.cache_svg_image_delivery(url, &svg_refs, bytes);
+            }
+            let svg_only = !background && waiting.is_empty() && node_id.is_none();
+            if svg_only {
+                return;
+            }
+        }
+        let Some(data) = self.decode_image_data(url, bytes, resource_key, dims) else {
+            return;
+        };
+        self.image_cache_urls.insert(url.to_string());
+        self.image_cache.insert(url.to_string(), data.clone());
+        if waiting.is_empty() {
+            if node_id.is_none() {
+                self.bg_images.insert(url.to_string(), data);
+                self.dom
+                    .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+            }
+            return;
+        }
+        for node in waiting {
+            self.apply_image_to_node(url, node, data.clone(), resource_key);
+        }
+    }
+
+    fn cache_svg_image_delivery(&mut self, url: &str, refs: &[(NodeId, String)], bytes: &[u8]) {
+        crate::svg_snapshot::cache_svg_image_bytes(url, bytes);
+        self.svg_image_cached_hrefs.insert(url.to_string());
+        let mut roots = Vec::new();
+        for (root, raw) in refs {
+            crate::svg_snapshot::cache_svg_image_bytes(raw, bytes);
+            self.svg_image_cached_hrefs.insert(raw.clone());
+            if !roots.contains(root) {
+                roots.push(*root);
+            }
+        }
+        for root in roots {
+            if self.dom.is_in_document(root) {
+                self.refresh_svg_snapshot(root);
+            }
+        }
+    }
+
+    fn decode_image_data(
+        &self,
+        url: &str,
+        bytes: &[u8],
+        resource_key: u64,
+        dims: Option<(u32, u32)>,
+    ) -> Option<CoreImageData> {
+        let hash = if bytes.is_empty() && resource_key != 0 {
             resource_key
         } else {
             crate::paint::scene_record::fx_hash_u64(bytes)
         };
         if bytes.is_empty() {
-            let Some((width, height)) = dims else {
-                self.clear_pending_image_waiters(url);
-                return;
-            };
-            let data = CoreImageData::Raster {
+            let (width, height) = dims?;
+            return Some(CoreImageData::Raster {
                 hash,
                 width,
                 height,
                 rgba: Arc::new(Vec::new()),
-            };
-            self.apply_image_data(url, node_id, data, resource_key);
-            return;
+            });
         }
         if looks_like_svg(url, bytes) {
             if let Ok(parsed) = crate::svg_snapshot::parse_svg_data(bytes) {
-                let width = parsed.tree.size().width();
-                let height = parsed.tree.size().height();
-                let data = CoreImageData::Svg {
+                return Some(CoreImageData::Svg {
                     hash,
+                    width: parsed.tree.size().width(),
+                    height: parsed.tree.size().height(),
                     tree: parsed.tree,
-                    width,
-                    height,
                     natural_width: parsed.natural_width,
                     natural_height: parsed.natural_height,
                     aspect_ratio: parsed.aspect_ratio,
-                };
-                self.apply_image_data(url, node_id, data, resource_key);
-                return;
+                });
             }
         }
-        let Some((width, height, rgba)) = decode_raster(bytes) else {
-            self.clear_pending_image_waiters(url);
-            return;
-        };
-        let data = CoreImageData::Raster {
+        let (width, height, rgba) = decode_raster(bytes)?;
+        Some(CoreImageData::Raster {
             hash,
             width,
             height,
             rgba: Arc::new(rgba),
-        };
-        self.apply_image_data(url, node_id, data, resource_key);
+        })
     }
 
     /// Deliver and register a font face for `family`.
@@ -1284,9 +1671,17 @@ impl WaveDoc {
     fn apply_delivery(&mut self, delivery: Delivery) {
         match delivery.kind {
             "Stylesheet" => {
-                let pending = delivery
-                    .node_id
-                    .and_then(|node| self.pending_link_stylesheets.remove(&node));
+                let pending = delivery.node_id.and_then(|node| {
+                    let matches = self
+                        .pending_link_stylesheets
+                        .get(&node)
+                        .is_some_and(|(url, _)| url == &delivery.url);
+                    if matches {
+                        self.pending_link_stylesheets.remove(&node)
+                    } else {
+                        None
+                    }
+                });
                 if let Some(node) = delivery.node_id {
                     if !self.link_accepts_stylesheet(node, &delivery.url) {
                         if pending.is_some_and(|(_, critical)| critical) {
@@ -1365,15 +1760,15 @@ impl WaveDoc {
             return;
         };
         let mut request = Request::get(parsed);
-        request.content_type = Some(
-            match kind {
-                "Stylesheet" => "text/css",
-                "Image" => "image/*",
-                "Font" => "font/*",
-                _ => "application/octet-stream",
-            }
-            .to_string(),
-        );
+        let cors =
+            node_id.is_some_and(|node| self.dom.attr(node, &local_name!("crossorigin")).is_some());
+        let content_type = match kind {
+            "Stylesheet" => stylesheet_content_type(cors),
+            "Image" => "image/*".to_string(),
+            "Font" => "font/*".to_string(),
+            _ => "application/octet-stream".to_string(),
+        };
+        request.content_type = Some(content_type);
         if kind == "Stylesheet" {
             request.headers.insert("accept", "text/css,*/*;q=0.1");
         }
@@ -1447,6 +1842,7 @@ impl WaveDoc {
             viewport.width,
             viewport.height,
             self.dom.is_print_media(),
+            self.dom.is_dark_color_scheme(),
         )
     }
 
@@ -1454,10 +1850,7 @@ impl WaveDoc {
         if !self.link_wants_stylesheet(node) {
             return false;
         }
-        let Some(href) = self.dom.attr(node, &local_name!("href")) else {
-            return false;
-        };
-        self.resolve_url(href).as_deref() == Some(url)
+        self.dom.linked_stylesheet_url(node) == Some(url)
     }
 
     fn reconcile_link_stylesheets(&mut self) {
@@ -1468,46 +1861,91 @@ impl WaveDoc {
             if valid {
                 continue;
             }
-            self.dom.remove_stylesheet_for_node(node);
-            self.loaded_stylesheets.remove(&node);
+            self.clear_loaded_link(node);
+        }
+    }
+
+    fn clear_loaded_link(&mut self, node: NodeId) {
+        self.loaded_stylesheets.remove(&node);
+        self.loaded_stylesheet_css.remove(&node);
+        self.loaded_stylesheet_media.remove(&node);
+        self.dom.remove_stylesheet_for_node(node);
+    }
+
+    fn take_pending_link(&mut self, node: NodeId) {
+        if let Some((_, critical)) = self.pending_link_stylesheets.remove(&node) {
+            if critical {
+                self.pending_critical_resources = self.pending_critical_resources.saturating_sub(1);
+            }
         }
     }
 
     /// Remove resource state for a subtree leaving the document tree.
     pub fn on_subtree_detached(&mut self, root: NodeId) {
         let mut stack = vec![root];
+        let mut detached = FxHashSet::default();
         while let Some(id) = stack.pop() {
             let children = self.child_nodes(id);
             stack.extend(children);
-            if let Some((_, critical)) = self.pending_link_stylesheets.remove(&id) {
-                if critical {
-                    self.pending_critical_resources =
-                        self.pending_critical_resources.saturating_sub(1);
-                }
-            }
-            self.loaded_stylesheets.remove(&id);
-            self.dom.remove_stylesheet_for_node(id);
+            self.take_pending_link(id);
+            self.clear_loaded_link(id);
+            detached.insert(id);
         }
+        for &id in &detached {
+            self.images.remove(&id);
+            self.image_node_urls.remove(&id);
+            self.canvas_images.remove(&id);
+            self.iframe_images.remove(&id);
+            self.svg_snapshots.remove(&id);
+            self.svg_snapshot_hashes.remove(&id);
+            self.svg_id_prefixes.remove(&id);
+        }
+        self.pending_images.retain(|_, waiting| {
+            waiting.retain(|id| !detached.contains(id));
+            !waiting.is_empty()
+        });
+        self.svg_image_refs.retain(|_, refs| {
+            refs.retain(|(root, _)| !detached.contains(root));
+            !refs.is_empty()
+        });
     }
 
-    /// Scan link and image nodes in a subtree that just entered the document.
+    /// Scan link, image, SVG, and text nodes in a subtree that just entered the document.
     pub fn scan_inserted_subtree(&mut self, root: NodeId) {
         if !self.dom.is_in_document(root) {
             return;
         }
-        let mut stack = vec![root];
+        let root_in_svg = self.has_svg_ancestor(root);
+        let mut stack = vec![(root, root_in_svg)];
         let mut saw_style = false;
-        while let Some(id) = stack.pop() {
+        let mut saw_non_latin = false;
+        let mut saw_svg_non_latin = false;
+        while let Some((id, ancestor_svg)) = stack.pop() {
             let children = self.child_nodes(id);
             let tag = self
                 .dom
                 .element(id)
                 .map(|el| (el.ns.is_html(), el.ns.is_svg(), el.local_name.clone()));
+            let in_svg = ancestor_svg || tag.as_ref().is_some_and(|(_, svg, _)| *svg);
+            if self
+                .dom
+                .links(id)
+                .is_some_and(|links| links.kind == NodeKind::Text)
+                && self
+                    .dom
+                    .text(id)
+                    .is_some_and(|text| contains_non_latin(text))
+            {
+                saw_non_latin = true;
+                saw_svg_non_latin |= in_svg;
+            }
             if let Some((html, svg, name)) = tag {
                 if html && &*name == "link" {
                     self.scan_link_node(id);
                 } else if html && &*name == "img" {
                     self.scan_img_node(id);
+                } else if html && &*name == "source" {
+                    self.reload_picture_for_source(id);
                 } else if html && &*name == "style" {
                     saw_style = true;
                 } else if svg
@@ -1517,11 +1955,46 @@ impl WaveDoc {
                     self.refresh_svg_snapshot(id);
                 }
             }
-            stack.extend(children);
+            stack.extend(children.into_iter().map(|child| (child, in_svg)));
+        }
+        if saw_non_latin {
+            self.note_non_latin_text_write();
+        }
+        if saw_svg_non_latin {
+            self.note_svg_non_latin_write();
         }
         if saw_style {
             self.last_font_face_style_epoch = self.dom.style_text_epoch();
             self.queue_font_faces_from_document();
+        }
+    }
+
+    fn has_svg_ancestor(&self, node: NodeId) -> bool {
+        let mut current = self.dom.links(node).and_then(|links| links.parent);
+        while let Some(id) = current {
+            if self.dom.element(id).is_some_and(|el| el.ns.is_svg()) {
+                return true;
+            }
+            current = self.dom.links(id).and_then(|links| links.parent);
+        }
+        false
+    }
+
+    fn note_non_latin_text_if_needed(&mut self, node: NodeId, text: &str) {
+        if !contains_non_latin(text) {
+            return;
+        }
+        if !self
+            .dom
+            .links(node)
+            .is_some_and(|links| links.kind == NodeKind::Text)
+            || !self.dom.is_in_document(node)
+        {
+            return;
+        }
+        self.note_non_latin_text_write();
+        if self.has_svg_ancestor(node) {
+            self.note_svg_non_latin_write();
         }
     }
 
@@ -1542,14 +2015,9 @@ impl WaveDoc {
         if !(el.ns.is_html() && &*el.local_name == "link") {
             return;
         }
-        if let Some((_, critical)) = self.pending_link_stylesheets.remove(&node) {
-            if critical {
-                self.pending_critical_resources = self.pending_critical_resources.saturating_sub(1);
-            }
-        }
         if !self.link_wants_stylesheet(node) {
-            self.loaded_stylesheets.remove(&node);
-            self.dom.remove_stylesheet_for_node(node);
+            self.take_pending_link(node);
+            self.clear_loaded_link(node);
             return;
         }
         let Some(href) = self
@@ -1557,21 +2025,57 @@ impl WaveDoc {
             .attr(node, &local_name!("href"))
             .map(str::to_string)
         else {
-            self.loaded_stylesheets.remove(&node);
-            self.dom.remove_stylesheet_for_node(node);
+            self.take_pending_link(node);
+            self.clear_loaded_link(node);
             return;
         };
         let Some(resolved) = self.resolve_url(&href) else {
+            self.take_pending_link(node);
+            self.clear_loaded_link(node);
             return;
         };
+        let media = self
+            .dom
+            .attr(node, &local_name!("media"))
+            .map(str::to_string);
         if self.loaded_stylesheets.contains_key(&node) {
             if self.dom.linked_stylesheet_url(node) == Some(resolved.as_str()) {
+                self.refresh_loaded_link_media(node, media);
                 return;
             }
-            self.loaded_stylesheets.remove(&node);
-            self.dom.remove_stylesheet_for_node(node);
+            self.clear_loaded_link(node);
         }
+        let critical = self.link_media_matches(node);
+        if let Some((pending_url, pending_critical)) = self.pending_link_stylesheets.get_mut(&node)
+        {
+            if pending_url.as_str() == resolved.as_str() {
+                if *pending_critical != critical {
+                    *pending_critical = critical;
+                    if critical {
+                        self.pending_critical_resources += 1;
+                    } else {
+                        self.pending_critical_resources =
+                            self.pending_critical_resources.saturating_sub(1);
+                    }
+                }
+                return;
+            }
+        }
+        self.take_pending_link(node);
         self.request_stylesheet(Some(node), &href);
+    }
+
+    fn refresh_loaded_link_media(&mut self, node: NodeId, media: Option<String>) {
+        if self.loaded_stylesheet_media.get(&node) == Some(&media) {
+            return;
+        }
+        let Some(css) = self.loaded_stylesheet_css.get(&node).cloned() else {
+            return;
+        };
+        self.dom.add_linked_stylesheet(node, &css, media.as_deref());
+        let index = self.dom.author_stylesheets().count().saturating_sub(1);
+        self.loaded_stylesheets.insert(node, index);
+        self.loaded_stylesheet_media.insert(node, media);
     }
 
     fn discover_background_images(&mut self) {
@@ -1617,13 +2121,7 @@ impl WaveDoc {
     }
 
     fn scan_img_node(&mut self, node: NodeId) {
-        let Some(src) = self.dom.attr(node, &local_name!("src")).map(str::to_string) else {
-            return;
-        };
-        if src.is_empty() {
-            return;
-        }
-        self.request_image_for_node(node, &src);
+        self.load_image_for_node(node);
     }
 
     fn resolve_url(&self, raw: &str) -> Option<String> {
@@ -1701,15 +2199,28 @@ impl WaveDoc {
         self.dom.mark_damage(Damage::LAYOUT | Damage::PAINT);
     }
 
-    fn clear_pending_image_waiters(&mut self, url: &str) {
-        self.pending_images.remove(url);
-        self.pending_background_images.remove(url);
-    }
-
     fn apply_image_data(
         &mut self,
         url: &str,
         node_id: Option<NodeId>,
+        data: CoreImageData,
+        resource_key: u64,
+    ) {
+        self.image_cache_urls.insert(url.to_string());
+        self.image_cache.insert(url.to_string(), data.clone());
+        if let Some(node) = node_id {
+            self.apply_image_to_node(url, node, data, resource_key);
+        } else {
+            self.bg_images.insert(url.to_string(), data);
+            self.dom
+                .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
+    }
+
+    fn apply_image_to_node(
+        &mut self,
+        url: &str,
+        node: NodeId,
         data: CoreImageData,
         resource_key: u64,
     ) {
@@ -1736,32 +2247,25 @@ impl WaveDoc {
             }),
             CoreImageData::Raster { .. } => None,
         };
-        self.clear_pending_image_waiters(url);
-        self.image_cache_urls.insert(url.to_string());
-        self.image_cache.insert(url.to_string(), data.clone());
-        if let Some(node) = node_id {
-            self.images.insert(node, data);
-            if let Some(snapshot) = svg_snapshot {
-                if let Some(slot) = self.dom.replaced_mut(node) {
-                    *slot = Some(Box::new(ReplacedData::Svg(Box::new(snapshot))));
-                }
-            } else {
-                let state = ImageResourceState {
-                    src: url.to_string(),
-                    natural_width: natural_w,
-                    natural_height: natural_h,
-                    loaded: true,
-                    dims_only: self.dims_only_images,
-                    request_id: resource_key as u32,
-                };
-                if let Some(slot) = self.dom.replaced_mut(node) {
-                    *slot = Some(Box::new(ReplacedData::Image(state)));
-                }
+        self.images.insert(node, data);
+        if let Some(snapshot) = svg_snapshot {
+            if let Some(slot) = self.dom.replaced_mut(node) {
+                *slot = Some(Box::new(ReplacedData::Svg(Box::new(snapshot))));
             }
-            self.dom.mark_node_dirty(node, false, true);
         } else {
-            self.bg_images.insert(url.to_string(), data);
+            let state = ImageResourceState {
+                src: url.to_string(),
+                natural_width: natural_w,
+                natural_height: natural_h,
+                loaded: true,
+                dims_only: self.dims_only_images,
+                request_id: resource_key as u32,
+            };
+            if let Some(slot) = self.dom.replaced_mut(node) {
+                *slot = Some(Box::new(ReplacedData::Image(state)));
+            }
         }
+        self.dom.mark_node_dirty(node, false, true);
         self.dom
             .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
     }
@@ -1882,15 +2386,37 @@ fn merge_face_ranges(
     }
 }
 
-fn media_query_matches(media: Option<&str>, width: f32, height: f32, print_media: bool) -> bool {
+fn stylesheet_content_type(cors: bool) -> String {
+    let mode = if cors { "cors" } else { "no-cors" };
+    format!("text/css;ks-cors={mode}")
+}
+
+fn contains_non_latin(text: &str) -> bool {
+    text.chars()
+        .any(|ch| crate::dom::source_scan::is_non_latin_svg(ch as u32))
+}
+
+fn media_query_matches(
+    media: Option<&str>,
+    width: f32,
+    height: f32,
+    print_media: bool,
+    dark: bool,
+) -> bool {
     let Some(raw) = media.map(str::trim).filter(|value| !value.is_empty()) else {
         return true;
     };
     raw.split(',')
-        .any(|query| single_media_query_matches(query.trim(), width, height, print_media))
+        .any(|query| single_media_query_matches(query.trim(), width, height, print_media, dark))
 }
 
-fn single_media_query_matches(query: &str, width: f32, height: f32, print_media: bool) -> bool {
+fn single_media_query_matches(
+    query: &str,
+    width: f32,
+    height: f32,
+    print_media: bool,
+    dark: bool,
+) -> bool {
     let lower = query.to_ascii_lowercase();
     let mut rest = lower.as_str();
     let mut negate = false;
@@ -1903,17 +2429,18 @@ fn single_media_query_matches(query: &str, width: f32, height: f32, print_media:
     let mut parts = rest.split(" and ");
     let first = parts.next().unwrap_or_default().trim();
     let mut matched = if first.starts_with('(') {
-        media_condition_matches(first, width, height)
+        media_condition_matches(first, width, height, dark)
     } else {
         match first {
-            "all" | "screen" => !print_media,
+            "all" => true,
+            "screen" => !print_media,
             "print" => print_media,
             "" => true,
             _ => false,
         }
     };
     if matched {
-        matched = parts.all(|part| media_condition_matches(part.trim(), width, height));
+        matched = parts.all(|part| media_condition_matches(part.trim(), width, height, dark));
     }
     if negate {
         !matched
@@ -1922,7 +2449,7 @@ fn single_media_query_matches(query: &str, width: f32, height: f32, print_media:
     }
 }
 
-fn media_condition_matches(condition: &str, width: f32, height: f32) -> bool {
+fn media_condition_matches(condition: &str, width: f32, height: f32, dark: bool) -> bool {
     let inner = condition
         .trim()
         .trim_start_matches('(')
@@ -1931,25 +2458,379 @@ fn media_condition_matches(condition: &str, width: f32, height: f32) -> bool {
     let Some((name, value)) = inner.split_once(':') else {
         return true;
     };
-    let name = name.trim();
-    let value = value.trim();
-    let px = value
-        .strip_suffix("px")
-        .and_then(|number| number.trim().parse::<f32>().ok());
-    match name {
-        "min-width" => px.is_some_and(|limit| width >= limit),
-        "max-width" => px.is_some_and(|limit| width <= limit),
-        "width" => px.is_some_and(|limit| (width - limit).abs() < 0.01),
-        "min-height" => px.is_some_and(|limit| height >= limit),
-        "max-height" => px.is_some_and(|limit| height <= limit),
-        "height" => px.is_some_and(|limit| (height - limit).abs() < 0.01),
-        "orientation" => match value {
+    let name = name.trim().to_ascii_lowercase();
+    let value = value.trim().to_ascii_lowercase();
+    match name.as_str() {
+        "prefers-color-scheme" => match value.as_str() {
+            "dark" => dark,
+            "light" => !dark,
+            _ => false,
+        },
+        "orientation" => match value.as_str() {
             "portrait" => height >= width,
             "landscape" => width > height,
             _ => true,
         },
-        _ => true,
+        _ => {
+            let Some(px) = parse_css_length_px(&value, width) else {
+                return true;
+            };
+            match name.as_str() {
+                "min-width" => width >= px,
+                "max-width" => width <= px,
+                "width" => (width - px).abs() < 0.5,
+                "min-height" => height >= px,
+                "max-height" => height <= px,
+                "height" => (height - px).abs() < 0.5,
+                _ => true,
+            }
+        }
     }
+}
+
+fn is_supported_picture_source_type(type_hint: &str) -> bool {
+    let essence = type_hint.split(';').next().unwrap_or_default().trim();
+    if essence.is_empty() {
+        return true;
+    }
+    [
+        "image/png",
+        "image/x-png",
+        "image/apng",
+        "image/jpeg",
+        "image/jpg",
+        "image/pjpeg",
+        "image/gif",
+        "image/webp",
+        "image/svg+xml",
+    ]
+    .iter()
+    .any(|supported| essence.eq_ignore_ascii_case(supported))
+}
+
+#[derive(Clone, Copy)]
+enum SrcsetDescriptor<'a> {
+    Width(&'a str),
+    Density(f64),
+}
+
+fn parse_srcset_positive_integer(value: &str) -> Option<&str> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value = value.trim_start_matches('0');
+    (!value.is_empty()).then_some(value)
+}
+
+fn parse_srcset_density(value: &str) -> Option<f64> {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    if bytes
+        .first()
+        .is_some_and(|byte| matches!(*byte, b'+' | b'-'))
+    {
+        i += 1;
+    }
+    let integer_start = i;
+    while bytes.get(i).is_some_and(|byte| byte.is_ascii_digit()) {
+        i += 1;
+    }
+    let mut has_digits = i > integer_start;
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let fraction_start = i;
+        while bytes.get(i).is_some_and(|byte| byte.is_ascii_digit()) {
+            i += 1;
+        }
+        if i == fraction_start {
+            return None;
+        }
+        has_digits = true;
+    }
+    if !has_digits {
+        return None;
+    }
+    if bytes
+        .get(i)
+        .is_some_and(|byte| matches!(*byte, b'e' | b'E'))
+    {
+        i += 1;
+        if bytes
+            .get(i)
+            .is_some_and(|byte| matches!(*byte, b'+' | b'-'))
+        {
+            i += 1;
+        }
+        let exponent_start = i;
+        while bytes.get(i).is_some_and(|byte| byte.is_ascii_digit()) {
+            i += 1;
+        }
+        if i == exponent_start {
+            return None;
+        }
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    let value = value.parse::<f64>().ok()?;
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+fn parse_srcset_descriptor(descriptor: &str) -> Option<SrcsetDescriptor<'_>> {
+    let mut width = None;
+    let mut height = None;
+    let mut density = None;
+    for token in descriptor.split_ascii_whitespace() {
+        if let Some(value) = token.strip_suffix('w') {
+            let value = parse_srcset_positive_integer(value)?;
+            if width.replace(value).is_some() {
+                return None;
+            }
+        } else if let Some(value) = token.strip_suffix('h') {
+            let value = parse_srcset_positive_integer(value)?;
+            if height.replace(value).is_some() {
+                return None;
+            }
+        } else if let Some(value) = token.strip_suffix('x') {
+            let value = parse_srcset_density(value)?;
+            if density.replace(value).is_some() {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    match (width, height, density) {
+        (Some(width), None, None) | (Some(width), Some(_), None) => {
+            Some(SrcsetDescriptor::Width(width))
+        }
+        (None, None, Some(density)) => Some(SrcsetDescriptor::Density(density)),
+        (None, None, None) => Some(SrcsetDescriptor::Density(1.0)),
+        _ => None,
+    }
+}
+
+fn parse_srcset_entries(srcset: &str) -> Vec<(&str, Option<SrcsetDescriptor<'_>>)> {
+    let bytes = srcset.as_bytes();
+    let mut entries = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let url_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut url_end = i;
+        let mut had_trailing_comma = false;
+        if url_end > url_start && bytes[url_end - 1] == b',' {
+            url_end -= 1;
+            had_trailing_comma = true;
+        }
+        if url_end == url_start {
+            continue;
+        }
+        let url = &srcset[url_start..url_end];
+        let descriptor = if had_trailing_comma {
+            ""
+        } else {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            let desc_start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            srcset[desc_start..i].trim()
+        };
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+        }
+        entries.push((url, parse_srcset_descriptor(descriptor)));
+    }
+    entries
+}
+
+fn pick_srcset_candidate(srcset: &str) -> Option<String> {
+    let mut best: Option<(&str, SrcsetDescriptor)> = None;
+    for (url, descriptor) in parse_srcset_entries(srcset) {
+        let Some(descriptor) = descriptor else {
+            continue;
+        };
+        let take = match (&best, descriptor) {
+            (None, _) => true,
+            (Some((_, SrcsetDescriptor::Density(_))), SrcsetDescriptor::Width(_)) => true,
+            (Some((_, SrcsetDescriptor::Width(_))), SrcsetDescriptor::Density(_)) => false,
+            (Some((_, SrcsetDescriptor::Width(previous))), SrcsetDescriptor::Width(value)) => {
+                (value.len(), value) > (previous.len(), *previous)
+            }
+            (Some((_, SrcsetDescriptor::Density(previous))), SrcsetDescriptor::Density(value)) => {
+                value > *previous
+            }
+        };
+        if take {
+            best = Some((url, descriptor));
+        }
+    }
+    best.map(|(url, _)| url.to_string())
+}
+
+const MAX_CALC_NESTING: u32 = 8;
+
+fn parse_css_length_px(token: &str, viewport_width: f32) -> Option<f32> {
+    parse_css_length_px_depth(token, viewport_width, 0)
+}
+
+fn parse_css_length_px_depth(token: &str, viewport_width: f32, depth: u32) -> Option<f32> {
+    if depth > MAX_CALC_NESTING {
+        return None;
+    }
+    let trimmed = token.trim();
+    if trimmed == "0" {
+        return Some(0.0);
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("calc(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return eval_simple_calc_px(inner, viewport_width, depth + 1);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(num) = lower.strip_suffix("px") {
+        let value = num.trim().parse::<f32>().ok()?;
+        return value.is_finite().then_some(value);
+    }
+    if let Some(num) = lower.strip_suffix("vw") {
+        let value = num.trim().parse::<f32>().ok()?;
+        return value
+            .is_finite()
+            .then_some(viewport_width * (value / 100.0));
+    }
+    if let Some(num) = lower
+        .strip_suffix("rem")
+        .or_else(|| lower.strip_suffix("em"))
+    {
+        let value = num.trim().parse::<f32>().ok()?;
+        return value.is_finite().then_some(value * 16.0);
+    }
+    None
+}
+
+fn eval_simple_calc_px(expr: &str, viewport_width: f32, depth: u32) -> Option<f32> {
+    if depth > MAX_CALC_NESTING {
+        return None;
+    }
+    if let Some((lhs, rhs)) = expr.split_once(" - ") {
+        let a = parse_css_length_px_depth(lhs, viewport_width, depth)?;
+        let b = parse_css_length_px_depth(rhs, viewport_width, depth)?;
+        return Some((a - b).max(0.0));
+    }
+    if let Some((lhs, rhs)) = expr.split_once(" + ") {
+        let a = parse_css_length_px_depth(lhs, viewport_width, depth)?;
+        let b = parse_css_length_px_depth(rhs, viewport_width, depth)?;
+        return Some((a + b).max(0.0));
+    }
+    parse_css_length_px_depth(expr, viewport_width, depth)
+}
+
+fn find_media_condition_end(entry: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in entry.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    let tail = entry[idx + 1..].trim_start();
+                    if !tail.to_ascii_lowercase().starts_with("and ") {
+                        return Some(idx + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_sizes_attribute(
+    sizes: &str,
+    width: f32,
+    height: f32,
+    print_media: bool,
+    dark: bool,
+) -> f32 {
+    for raw in sizes.split(',') {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let lower = entry.to_ascii_lowercase();
+        let has_condition = entry.starts_with('(') || lower.starts_with("not ");
+        let (condition, length_str) = if has_condition {
+            match find_media_condition_end(entry) {
+                Some(split_pos) => (Some(entry[..split_pos].trim()), entry[split_pos..].trim()),
+                None => (None, entry),
+            }
+        } else {
+            (None, entry)
+        };
+        let Some(px) = parse_css_length_px(length_str, width) else {
+            continue;
+        };
+        if px < 0.0 {
+            continue;
+        }
+        let matches = condition
+            .is_none_or(|cond| media_query_matches(Some(cond), width, height, print_media, dark));
+        if matches {
+            return px;
+        }
+    }
+    width
+}
+
+fn pick_srcset_candidate_for_viewport(
+    srcset: &str,
+    sizes: Option<&str>,
+    width: f32,
+    height: f32,
+    print_media: bool,
+    dark: bool,
+    dpr: f32,
+) -> Option<String> {
+    let mut width_candidates: Vec<(&str, f64)> = Vec::new();
+    let mut has_width = false;
+    for (url, descriptor) in parse_srcset_entries(srcset) {
+        if let Some(SrcsetDescriptor::Width(width_str)) = descriptor {
+            has_width = true;
+            if let Ok(value) = width_str.parse::<f64>() {
+                width_candidates.push((url, value));
+            }
+        }
+    }
+    if !has_width || width_candidates.is_empty() {
+        return pick_srcset_candidate(srcset);
+    }
+    let source_size = sizes.map_or(width, |sizes| {
+        parse_sizes_attribute(sizes, width, height, print_media, dark)
+    });
+    let target_width = f64::from(source_size * dpr);
+    let best_ge = width_candidates
+        .iter()
+        .filter(|(_, value)| *value >= target_width)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((url, _)) = best_ge {
+        return Some((*url).to_string());
+    }
+    width_candidates
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(url, _)| (*url).to_string())
 }
 
 fn pending_font_face_from_descriptors(

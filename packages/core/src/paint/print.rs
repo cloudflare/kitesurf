@@ -137,6 +137,9 @@ impl DomHandle {
             doc.layout.set_inline_eviction_enabled(false);
             entry_print
         };
+        if !entry_print {
+            self.layout_dirty.set(true);
+        }
         self.resolve_until_images_settle();
         let mut doc = self.doc.try_borrow_mut().ok()?;
         if !viewport_matches(&doc, content_width, content_height) {
@@ -296,7 +299,11 @@ impl DomHandle {
     fn set_print_media(&self, print: bool) -> Option<bool> {
         let mut doc = self.doc.try_borrow_mut().ok()?;
         let entry = doc.dom.is_print_media();
-        doc.dom.set_media_type(print);
+        if entry != print {
+            doc.dom.set_media_type(print);
+            drop(doc);
+            self.layout_dirty.set(true);
+        }
         Some(entry)
     }
 

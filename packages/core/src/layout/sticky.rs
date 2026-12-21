@@ -47,15 +47,26 @@ pub(crate) fn apply_sticky_positions(
     }
 }
 
-/// Record resolved sticky insets for the listed sticky nodes.
+/// Record resolved sticky insets for the listed sticky nodes under the current page scroll.
 pub(crate) fn apply_sticky_offsets(
     doc: &WaveDoc,
     sticky_ids: &[NodeId],
-    _page_scroll: PageScroll,
+    page_scroll: PageScroll,
     insets_out: &mut HashMap<NodeId, [Option<f32>; 4]>,
 ) {
     let tree = doc.layout.fragments();
+    let mut scroll = doc.layout.scroll().clone();
+    if let Some(root) = tree.root() {
+        scroll.set(
+            root,
+            PhysicalPoint {
+                x: page_scroll.x,
+                y: page_scroll.y,
+            },
+        );
+    }
     for &id in sticky_ids {
+        let _ = query::sticky_shift_for_node(tree, id, &scroll);
         if let Some(insets) = query::sticky_resolved_insets(tree, id) {
             insets_out.insert(id, insets);
         }

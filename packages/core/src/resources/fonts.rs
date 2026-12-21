@@ -56,6 +56,11 @@ thread_local! {
     static WAVE_ALIAS_KEYS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static WAVE_CJK_CHAINS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
     static WAVE_EMOJI_FAMILY: RefCell<Option<String>> = const { RefCell::new(None) };
+    static WAVE_BASE_FAMILIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static WAVE_SYMBOL_FAMILIES: RefCell<[Vec<String>; 3]> =
+        const { RefCell::new([Vec::new(), Vec::new(), Vec::new()]) };
+    static WAVE_SCRIPT_FAMILIES: RefCell<HashMap<String, String>> =
+        RefCell::new(HashMap::new());
     static AUTHOR_LAZY: RefCell<Vec<(String, Vec<WaveAuthorKey>)>> =
         const { RefCell::new(Vec::new()) };
 }
@@ -79,11 +84,16 @@ enum WaveFontOp {
         alias: String,
         target: String,
     },
-    AppendFallback {
-        family: String,
+    SetFallbackFamilies {
+        families: Vec<String>,
     },
     SetScriptFallbacks {
         script: String,
+        families: Vec<String>,
+    },
+    SetLanguageFallbacks {
+        script: String,
+        language: String,
         families: Vec<String>,
     },
 }
@@ -157,14 +167,15 @@ fn wave_add_alias_into(
     });
 }
 
-fn wave_append_fallback_into(reg: &mut WaveFontRegistry, ops: &mut Vec<WaveFontOp>, family: &str) {
-    let before = reg.generation();
-    reg.append_fallback_family(family);
-    if reg.generation() != before {
-        ops.push(WaveFontOp::AppendFallback {
-            family: family.to_string(),
-        });
-    }
+fn wave_set_fallback_families_into(
+    reg: &mut WaveFontRegistry,
+    ops: &mut Vec<WaveFontOp>,
+    families: &[&str],
+) {
+    reg.set_fallback_families(families);
+    ops.push(WaveFontOp::SetFallbackFamilies {
+        families: families.iter().map(|name| (*name).to_string()).collect(),
+    });
 }
 
 fn wave_set_script_fallbacks_into(
@@ -176,6 +187,21 @@ fn wave_set_script_fallbacks_into(
     reg.set_script_fallbacks(script, families);
     ops.push(WaveFontOp::SetScriptFallbacks {
         script: script.to_string(),
+        families: families.iter().map(|name| (*name).to_string()).collect(),
+    });
+}
+
+fn wave_set_language_fallbacks_into(
+    reg: &mut WaveFontRegistry,
+    ops: &mut Vec<WaveFontOp>,
+    script: &str,
+    language: &str,
+    families: &[&str],
+) {
+    reg.set_script_fallbacks_for_language(script, language, families);
+    ops.push(WaveFontOp::SetLanguageFallbacks {
+        script: script.to_string(),
+        language: language.to_string(),
         families: families.iter().map(|name| (*name).to_string()).collect(),
     });
 }
@@ -223,6 +249,13 @@ fn reset_shared_wave_fonts() {
     WAVE_ALIAS_KEYS.with(|cell| cell.borrow_mut().clear());
     WAVE_CJK_CHAINS.with(|cell| cell.borrow_mut().clear());
     WAVE_EMOJI_FAMILY.with(|cell| *cell.borrow_mut() = None);
+    WAVE_BASE_FAMILIES.with(|cell| cell.borrow_mut().clear());
+    WAVE_SYMBOL_FAMILIES.with(|cell| {
+        for slot in cell.borrow_mut().iter_mut() {
+            slot.clear();
+        }
+    });
+    WAVE_SCRIPT_FAMILIES.with(|cell| cell.borrow_mut().clear());
     AUTHOR_LAZY.with(|cell| cell.borrow_mut().clear());
     AUTHOR_FACE_KEYS.with(|cell| cell.borrow_mut().clear());
     SCRIPT_FONTS_REGISTERED.with(|cell| cell.borrow_mut().clear());
@@ -318,9 +351,9 @@ fn populate_test_wave_fonts(reg: &mut WaveFontRegistry, ops: &mut Vec<WaveFontOp
             base.push(name.to_string());
         }
     }
-    for name in &base {
-        wave_append_fallback_into(reg, ops, name);
-    }
+    WAVE_BASE_FAMILIES.with(|cell| *cell.borrow_mut() = base.clone());
+    let refs: Vec<&str> = base.iter().map(String::as_str).collect();
+    wave_set_fallback_families_into(reg, ops, &refs);
 }
 
 fn wave_mirror_auto(
@@ -351,12 +384,18 @@ fn wave_add_alias(alias: &str, target: &str) {
     with_wave_cells(|reg, ops| wave_add_alias_into(reg, ops, alias, target));
 }
 
-fn wave_append_fallback(family: &str) {
-    with_wave_cells(|reg, ops| wave_append_fallback_into(reg, ops, family));
+fn wave_set_fallback_families(families: &[&str]) {
+    with_wave_cells(|reg, ops| wave_set_fallback_families_into(reg, ops, families));
 }
 
 fn wave_set_script_fallbacks(script: &str, families: &[&str]) {
     with_wave_cells(|reg, ops| wave_set_script_fallbacks_into(reg, ops, script, families));
+}
+
+fn wave_set_language_fallbacks(script: &str, language: &str, families: &[&str]) {
+    with_wave_cells(|reg, ops| {
+        wave_set_language_fallbacks_into(reg, ops, script, language, families)
+    });
 }
 
 fn wave_set_generic(generic: WaveGenericFamily, family: &str) {
@@ -452,9 +491,55 @@ fn wave_populate_ua_fonts(faces: UaFontBytes, profile: &UaFontProfile) {
             base.push(name.clone());
         }
     }
-    for name in &base {
-        wave_append_fallback(name);
-    }
+    WAVE_BASE_FAMILIES.with(|cell| *cell.borrow_mut() = base);
+    wave_rebuild_fallback_families();
+}
+
+fn wave_rebuild_fallback_families() {
+    let mut families: Vec<String> = Vec::new();
+    let mut push = |name: &str| {
+        if !name.is_empty()
+            && !families
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            families.push(name.to_string());
+        }
+    };
+    WAVE_BASE_FAMILIES.with(|cell| {
+        for name in cell.borrow().iter() {
+            push(name);
+        }
+    });
+    WAVE_SCRIPT_FAMILIES.with(|cell| {
+        if let Some(name) = cell.borrow().get("Latn") {
+            push(name);
+        }
+    });
+    WAVE_SYMBOL_FAMILIES.with(|cell| {
+        for slot in cell.borrow().iter() {
+            for name in slot {
+                push(name);
+            }
+        }
+    });
+    WAVE_EMOJI_FAMILY.with(|cell| {
+        if let Some(name) = cell.borrow().as_deref() {
+            push(name);
+        }
+    });
+    WAVE_CJK_CHAINS.with(|cell| {
+        if let Some(name) = cell
+            .borrow()
+            .iter()
+            .copied()
+            .find(|name| *name == "Kitesurf CJK SC")
+        {
+            push(name);
+        }
+    });
+    let refs: Vec<&str> = families.iter().map(String::as_str).collect();
+    wave_set_fallback_families(&refs);
 }
 
 fn wave_rebuild_cjk_script_fallbacks() {
@@ -467,15 +552,25 @@ fn wave_rebuild_cjk_script_fallbacks() {
     if !han.is_empty() {
         wave_set_script_fallbacks("Hani", &han);
     }
+    if let Some(jp) = jp {
+        wave_set_language_fallbacks("Hani", "ja", &[jp]);
+    }
+    if let Some(tc) = tc {
+        for language in ["zh-tw", "zh-hk", "zh-mo", "zh-hant"] {
+            wave_set_language_fallbacks("Hani", language, &[tc]);
+        }
+    }
     let kana: Vec<&str> = jp.into_iter().chain(sc).collect();
     if !kana.is_empty() {
         wave_set_script_fallbacks("Hira", &kana);
         wave_set_script_fallbacks("Kana", &kana);
     }
-    let hang: Vec<&str> = sc.into_iter().collect();
+    let hang_family = WAVE_SCRIPT_FAMILIES.with(|cell| cell.borrow().get("Hang").cloned());
+    let hang: Vec<&str> = hang_family.as_deref().into_iter().chain(sc).collect();
     if !hang.is_empty() {
         wave_set_script_fallbacks("Hang", &hang);
     }
+    wave_rebuild_fallback_families();
 }
 
 fn wave_mirror_cjk_region(bytes: Vec<u8>, region: CjkRegion) -> bool {
@@ -501,7 +596,6 @@ fn wave_mirror_cjk_region(bytes: Vec<u8>, region: CjkRegion) -> bool {
     for alias in region.aliases() {
         wave_add_alias(alias, chain_name);
     }
-    wave_append_fallback(chain_name);
     WAVE_CJK_CHAINS.with(|cell| {
         let mut chains = cell.borrow_mut();
         if !chains.contains(&chain_name) {
@@ -538,8 +632,8 @@ fn wave_mirror_emoji(bytes: Vec<u8>, aliases: &[&str]) -> bool {
         }
     }
     wave_set_generic(WaveGenericFamily::Emoji, chain_name);
-    wave_append_fallback(chain_name);
     WAVE_EMOJI_FAMILY.with(|cell| *cell.borrow_mut() = Some(chain_name.to_string()));
+    wave_rebuild_fallback_families();
     true
 }
 
@@ -548,9 +642,11 @@ fn wave_mirror_symbol_face(bytes: Vec<u8>, face: SymbolFace) {
     if ids.is_empty() {
         return;
     }
-    if let Some(family) = family {
-        wave_append_fallback(&family);
-    }
+    let Some(family) = family else { return };
+    WAVE_SYMBOL_FAMILIES.with(|cell| {
+        cell.borrow_mut()[face as usize] = vec![family];
+    });
+    wave_rebuild_fallback_families();
 }
 
 fn wave_mirror_script_font(bytes: Vec<u8>, script_tag: &str, path: &'static str, latin: bool) {
@@ -559,9 +655,15 @@ fn wave_mirror_script_font(bytes: Vec<u8>, script_tag: &str, path: &'static str,
         return;
     }
     let Some(family) = family else { return };
+    WAVE_SCRIPT_FAMILIES.with(|cell| {
+        cell.borrow_mut()
+            .insert(script_tag.to_string(), family.clone());
+    });
     if latin {
-        wave_append_fallback(&family);
         wave_set_script_fallbacks("Latn", &[family.as_str()]);
+        wave_rebuild_fallback_families();
+    } else if script_tag == "Hang" {
+        wave_rebuild_cjk_script_fallbacks();
     } else {
         wave_set_script_fallbacks(script_tag, &[family.as_str()]);
     }
@@ -672,12 +774,21 @@ fn clone_wave_registry_from(src: &WaveFontRegistry, ops: &[WaveFontOp]) -> WaveF
             WaveFontOp::Alias { alias, target } => {
                 reg.register_family_alias(alias, target);
             }
-            WaveFontOp::AppendFallback { family } => {
-                reg.append_fallback_family(family);
+            WaveFontOp::SetFallbackFamilies { families } => {
+                let refs: Vec<&str> = families.iter().map(String::as_str).collect();
+                reg.set_fallback_families(&refs);
             }
             WaveFontOp::SetScriptFallbacks { script, families } => {
                 let refs: Vec<&str> = families.iter().map(String::as_str).collect();
                 reg.set_script_fallbacks(script, &refs);
+            }
+            WaveFontOp::SetLanguageFallbacks {
+                script,
+                language,
+                families,
+            } => {
+                let refs: Vec<&str> = families.iter().map(String::as_str).collect();
+                reg.set_script_fallbacks_for_language(script, language, &refs);
             }
         }
     }
@@ -720,6 +831,7 @@ pub(crate) fn register_delivered_font(
         WaveFontStyle::Italic => 1,
         WaveFontStyle::Oblique(_) => 2,
     };
+    let is_alias = WAVE_ALIAS_KEYS.with(|cell| cell.borrow().contains(&family_lower));
     let ids = with_wave_cells(|reg, ops| {
         wave_register_descriptors_into(reg, ops, bytes.clone(), desc.clone())
     });
@@ -728,10 +840,16 @@ pub(crate) fn register_delivered_font(
         WAVE_AUTHOR_IDS.with(|cell| {
             cell.borrow_mut().entry(key).or_default().extend(ids);
         });
+        if is_alias {
+            wave_add_alias(family, family);
+        }
     }
     let doc_ok = doc_fonts
         .register_font_with_descriptors(bytes, desc)
         .is_ok();
+    if doc_ok && is_alias {
+        doc_fonts.register_family_alias(family, family);
+    }
     doc_ok
 }
 
@@ -1471,15 +1589,15 @@ pub fn font_families_json() -> String {
             .families_summary()
             .into_iter()
             .map(|summary| {
-                let style = if summary.has_italic {
-                    "Italic"
-                } else {
-                    "Normal"
-                };
                 let faces: Vec<serde_json::Value> = summary
                     .weights
                     .iter()
-                    .map(|weight| {
+                    .zip(summary.styles.iter())
+                    .map(|(weight, style)| {
+                        let style = match style {
+                            WaveFontStyle::Normal => "Normal",
+                            _ => "Italic",
+                        };
                         serde_json::json!({
                             "weight": weight,
                             "style": style,

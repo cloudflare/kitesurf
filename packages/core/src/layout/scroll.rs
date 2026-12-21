@@ -8,10 +8,12 @@ use std::panic;
 use std::sync::atomic::Ordering;
 
 use serde::Serialize;
-use style::values::computed::{Overflow, OverscrollBehavior};
+use style::properties::generated::longhands::position::computed_value::T as Position;
+use style::values::computed::{DirectionProperty, Overflow, OverscrollBehavior};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wasm_bindgen::prelude::*;
 use wave_dom::{Damage, Document, NodeId, NodeKind};
+use wave_layout::fragment::Fragment;
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint};
 use wave_layout::query;
 use wave_layout::FragmentId;
@@ -268,6 +270,111 @@ fn table_or_fallback_excess(
     })
 }
 
+fn fragment_is_fixed(doc: &Document, fragment: &Fragment) -> bool {
+    if fragment.is_fixed_position() {
+        return true;
+    }
+    fragment.node_id.is_some_and(|id| {
+        doc.primary_styles(id)
+            .is_some_and(|styles| *styles.get_box().get_position() == Position::Fixed)
+    })
+}
+
+fn document_is_rtl(doc: &Document, root: NodeId) -> bool {
+    let mut node = root;
+    for child in doc.children(root) {
+        if is_body_element(doc, child) {
+            node = child;
+            break;
+        }
+    }
+    let direction = doc
+        .primary_styles(node)
+        .map(|styles| *styles.get_inherited_box().get_direction());
+    matches!(direction, Some(DirectionProperty::Rtl))
+}
+
+fn transformed_box_bounds(matrix: [f32; 6], width: f32, height: f32) -> (f32, f32, f32, f32) {
+    let [a, b, c, d, e, f] = matrix;
+    let corners = [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)];
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (x, y) in corners {
+        let tx = a * x + c * y + e;
+        let ty = b * x + d * y + f;
+        min_x = min_x.min(tx);
+        min_y = min_y.min(ty);
+        max_x = max_x.max(tx);
+        max_y = max_y.max(ty);
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+/// Scrollable overflow excess of non-fixed fragments, including root-hoisted abspos boxes.
+fn document_scroll_excess(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
+    let tree = doc.layout.fragments();
+    let viewport = doc.viewport();
+    let start = node_fragment(doc, node).or_else(|| tree.root())?;
+    let root_origin = query::absolute_layout_rect(tree, start).map_or((0.0, 0.0), |r| (r.x, r.y));
+    let (mut max_x, mut max_y) = (viewport.width, viewport.height);
+    let mut min_x = 0.0f32;
+    let mut stack: Vec<FragmentId> = tree.children(start).collect();
+    let mut visited = 0usize;
+    while let Some(id) = stack.pop() {
+        visited += 1;
+        if visited > 100_000 {
+            break;
+        }
+        let Some(fragment) = tree.get(id) else {
+            continue;
+        };
+        if fragment_is_fixed(&doc.dom, fragment) {
+            continue;
+        }
+        let matrix = query::composed_transform(tree, id);
+        let (bx0, _, bx1, by1) = transformed_box_bounds(
+            matrix,
+            fragment.border_rect.width,
+            fragment.border_rect.height,
+        );
+        let has_transform = fragment
+            .node_id
+            .and_then(|n| doc.primary_styles(n))
+            .is_some_and(|cv| !cv.get_box().transform.0.is_empty());
+        if has_transform {
+            min_x = min_x.min(bx0 - root_origin.0);
+            max_x = max_x.max(bx1 - root_origin.0);
+            max_y = max_y.max(by1 - root_origin.1);
+        } else {
+            let margin = fragment.margin(tree);
+            min_x = min_x.min(bx0 - root_origin.0 - margin.left.max(0.0));
+            max_x = max_x.max(bx1 - root_origin.0 + margin.right.max(0.0));
+            max_y = max_y.max(by1 - root_origin.1 + margin.bottom.max(0.0));
+        }
+        if !fragment.clips_overflow() {
+            stack.extend(tree.children(id));
+        }
+    }
+    let excess_x = if document_is_rtl(&doc.dom, node) {
+        (max_x - viewport.width).max(0.0) + (-min_x).max(0.0)
+    } else {
+        (max_x - viewport.width).max(0.0)
+    };
+    Some((excess_x, (max_y - viewport.height).max(0.0)))
+}
+
+fn is_non_replaced_inline(doc: &Document, node: NodeId) -> bool {
+    let Some(styles) = doc.primary_styles(node) else {
+        return false;
+    };
+    let display = *styles.get_display();
+    if display.outside() != DisplayOutside::Inline || display.inside() != DisplayInside::Flow {
+        return false;
+    }
+    doc.element(node)
+        .is_some_and(|element| element.replaced().is_none())
+}
+
 fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
     let links = doc.links(node)?;
     if !matches!(links.kind, NodeKind::Element | NodeKind::Document) {
@@ -296,15 +403,42 @@ fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
         None => (PhysicalEdges::default(), PhysicalEdges::default(), 0.0, 0.0),
     };
     let table = is_table_box(&doc.dom, node);
-    let (scroll_width, scroll_height) =
-        match (metrics, query::scroll_overflow_excess(tree, node, scroll)) {
+    let is_root = root_element(&doc.dom) == Some(node);
+    let inline = is_non_replaced_inline(&doc.dom, node);
+    let viewport = doc.viewport();
+    let (scroll_width, scroll_height) = if is_root {
+        let base = match (metrics, query::scroll_overflow_excess(tree, node, scroll)) {
             (Some(_), Some((ex, ey))) if !table => (f64::from(ex), f64::from(ey)),
             _ => table_or_fallback_excess(metrics, border_w, border_h, border, table),
         };
-    let scroll_left = metrics.map_or(0.0, |m| f64::from(m.scroll_left));
-    let scroll_top = metrics.map_or(0.0, |m| f64::from(m.scroll_top));
+        let extra = document_scroll_excess(doc, node).unwrap_or((0.0, 0.0));
+        (
+            base.0.max(f64::from(extra.0)),
+            base.1.max(f64::from(extra.1)),
+        )
+    } else if inline {
+        (0.0, 0.0)
+    } else {
+        match (metrics, query::scroll_overflow_excess(tree, node, scroll)) {
+            (Some(_), Some((ex, ey))) if !table => (f64::from(ex), f64::from(ey)),
+            _ => table_or_fallback_excess(metrics, border_w, border_h, border, table),
+        }
+    };
+    let (scroll_left, scroll_top) = if is_root {
+        let page = page_scroll(doc);
+        (f64::from(page.x), f64::from(page.y))
+    } else {
+        (
+            metrics.map_or(0.0, |m| f64::from(m.scroll_left)),
+            metrics.map_or(0.0, |m| f64::from(m.scroll_top)),
+        )
+    };
     let single_line_input = is_single_line_input(&doc.dom, node);
-    let (client_width, client_height, client_top, client_left) = if table {
+    let (client_width, client_height, client_top, client_left) = if is_root {
+        (viewport.width, viewport.height, 0.0, 0.0)
+    } else if inline {
+        (0.0, 0.0, 0.0, 0.0)
+    } else if table {
         (border_w, border_h, 0.0, 0.0)
     } else if single_line_input {
         (

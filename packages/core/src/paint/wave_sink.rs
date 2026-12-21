@@ -30,6 +30,7 @@ use wave_text::fonts::{FontFamilyRef, FontId, FontStyle, GenericFamily};
 use wave_text::shape::{ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
 
 use crate::paint::scene_record::RecordingScene;
+use crate::svg_snapshot::decode_svg_raster;
 use crate::wave_doc::{CoreImageData, WaveDoc};
 
 const LAYER_CLIP_BOUND: f64 = 1.0e5;
@@ -129,10 +130,15 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
             } => Some((*hash, *width as f32, *height as f32)),
             CoreImageData::Svg {
                 hash,
-                width,
-                height,
+                natural_width,
+                natural_height,
+                aspect_ratio,
                 ..
-            } => Some((*hash, *width, *height)),
+            } => {
+                let (width, height) =
+                    svg_background_intrinsic(*natural_width, *natural_height, *aspect_ratio);
+                Some((*hash, width, height))
+            }
         }
     }
 
@@ -299,7 +305,11 @@ impl<'a> WaveRecordingSink<'a> {
                 if has_shadow && fallback != normal {
                     return fallback;
                 }
-                wave_paint::style_extract::resolve_color(&text._webkit_text_fill_color, &text.color)
+                let resolved = wave_paint::style_extract::resolve_color(
+                    &text._webkit_text_fill_color,
+                    &text.color,
+                );
+                apply_fallback_alpha(fallback, normal, resolved)
             }) {
                 return color;
             }
@@ -359,6 +369,27 @@ impl<'a> WaveRecordingSink<'a> {
     }
 
     fn paint_raster(&mut self, rect: PhysicalRect, width: u32, height: u32, rgba: &Arc<Vec<u8>>) {
+        let img_w = f64::from(width);
+        let img_h = f64::from(height);
+        if img_w <= 0.0 || img_h <= 0.0 {
+            return;
+        }
+        let transform = self.current_transform()
+            * Affine::translate((f64::from(rect.x), f64::from(rect.y)))
+            * Affine::scale_non_uniform(
+                f64::from(rect.width) / img_w,
+                f64::from(rect.height) / img_h,
+            );
+        self.paint_raster_transformed(transform, width, height, rgba);
+    }
+
+    fn paint_raster_transformed(
+        &mut self,
+        transform: Affine,
+        width: u32,
+        height: u32,
+        rgba: &Arc<Vec<u8>>,
+    ) {
         if width == 0 || height == 0 {
             return;
         }
@@ -377,16 +408,7 @@ impl<'a> WaveRecordingSink<'a> {
             height,
         };
         let brush = ImageBrush::new(image);
-        // Image pixels are brush space, so map [0..w, 0..h] onto the destination rect.
-        let img_w = f64::from(width);
-        let img_h = f64::from(height);
-        let transform = self.current_transform()
-            * Affine::translate((f64::from(rect.x), f64::from(rect.y)))
-            * Affine::scale_non_uniform(
-                f64::from(rect.width) / img_w,
-                f64::from(rect.height) / img_h,
-            );
-        let shape = Rect::new(0.0, 0.0, img_w, img_h);
+        let shape = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
         self.scene.fill(
             Fill::NonZero,
             transform,
@@ -415,53 +437,128 @@ impl<'a> WaveRecordingSink<'a> {
         self.paint_svg_group(tree.root(), base);
     }
 
+    fn push_svg_effect_layer(&mut self, blend: BlendModeKind, alpha: f32) {
+        let rect = Rect::new(
+            -LAYER_CLIP_BOUND,
+            -LAYER_CLIP_BOUND,
+            LAYER_CLIP_BOUND,
+            LAYER_CLIP_BOUND,
+        );
+        self.scene.push_layer(
+            Fill::NonZero,
+            blend_mode(blend),
+            alpha.clamp(0.0, 1.0),
+            Affine::IDENTITY,
+            &rect,
+            None,
+            None,
+        );
+    }
+
+    fn push_svg_clip_chain(&mut self, clip: &usvg::ClipPath, space: Affine) -> usize {
+        let mut count = 0usize;
+        let mut current = Some(clip);
+        while let Some(clip) = current {
+            if let Some(path) = svg_clip_path_shape(clip, space) {
+                self.scene
+                    .push_clip_layer(Fill::NonZero, Affine::IDENTITY, &path);
+                count += 1;
+            }
+            current = clip.clip_path();
+        }
+        count
+    }
+
     fn paint_svg_group(&mut self, group: &usvg::Group, base: Affine) {
         let opacity = group.opacity().get();
         if opacity <= 0.0 {
             return;
         }
-        let pushed = opacity < 1.0;
-        if pushed {
-            let transform = self.current_transform();
-            let clip = ResolvedClip::unbounded();
-            match clip {
-                ResolvedClip::Rect(rect) => {
-                    self.scene.push_layer(
-                        Fill::NonZero,
-                        BlendMode::default(),
-                        opacity,
-                        transform,
-                        &rect,
-                        None,
-                        None,
-                    );
-                }
-                ResolvedClip::Path(path) => {
-                    self.scene.push_layer(
-                        Fill::NonZero,
-                        BlendMode::default(),
-                        opacity,
-                        transform,
-                        &path,
-                        None,
-                        None,
-                    );
-                }
+        let group_transform = base * usvg_transform(group.abs_transform());
+        let clip_count = group
+            .clip_path()
+            .map_or(0, |clip| self.push_svg_clip_chain(clip, group_transform));
+        let blend = usvg_blend_mode(group.blend_mode());
+        let needs_layer = opacity < 1.0 || blend != BlendModeKind::Normal || group.isolate();
+        if needs_layer {
+            self.push_svg_effect_layer(blend, opacity);
+        }
+        if let Some(mask) = group.mask() {
+            self.push_svg_effect_layer(BlendModeKind::Normal, ISOLATION_ALPHA);
+            for child in group.children() {
+                self.paint_svg_node(child, base);
+            }
+            self.paint_svg_mask(mask, group_transform);
+            self.scene.pop_layer();
+        } else {
+            for child in group.children() {
+                self.paint_svg_node(child, base);
             }
         }
-        for child in group.children() {
-            self.paint_svg_node(child, base);
-        }
-        if pushed {
+        if needs_layer {
             self.scene.pop_layer();
         }
+        for _ in 0..clip_count {
+            self.scene.pop_layer();
+        }
+    }
+
+    fn paint_svg_mask(&mut self, mask: &usvg::Mask, space: Affine) {
+        let rect = mask.rect();
+        let shape = Rect::new(
+            f64::from(rect.x()),
+            f64::from(rect.y()),
+            f64::from(rect.right()),
+            f64::from(rect.bottom()),
+        );
+        let mode = match mask.kind() {
+            usvg::MaskType::Alpha => MaskMode::Alpha,
+            usvg::MaskType::Luminance => MaskMode::Luminance,
+        };
+        self.scene
+            .push_mask_layer(Fill::NonZero, mode, space, &shape);
+        self.paint_svg_group(mask.root(), space);
+        self.scene.pop_layer();
     }
 
     fn paint_svg_node(&mut self, node: &usvg::Node, base: Affine) {
         match node {
             usvg::Node::Group(group) => self.paint_svg_group(group, base),
             usvg::Node::Path(path) => self.paint_svg_path(path, base),
-            _ => {}
+            usvg::Node::Text(text) => self.paint_svg_group(text.flattened(), base),
+            usvg::Node::Image(image) => self.paint_svg_image(image, base),
+        }
+    }
+
+    fn paint_svg_image(&mut self, image: &usvg::Image, base: Affine) {
+        if !image.is_visible() {
+            return;
+        }
+        let image_transform = base * usvg_transform(image.abs_transform());
+        match image.kind() {
+            usvg::ImageKind::SVG(tree) => self.paint_svg_group(tree.root(), image_transform),
+            kind => {
+                let bytes = match kind {
+                    usvg::ImageKind::PNG(bytes)
+                    | usvg::ImageKind::JPEG(bytes)
+                    | usvg::ImageKind::GIF(bytes)
+                    | usvg::ImageKind::WEBP(bytes) => bytes,
+                    _ => return,
+                };
+                let Some((width, height, rgba)) = decode_svg_raster(bytes.as_slice()) else {
+                    return;
+                };
+                let size = image.size();
+                if size.width() <= 0.0 || size.height() <= 0.0 {
+                    return;
+                }
+                let scale = Affine::scale_non_uniform(
+                    f64::from(size.width()) / f64::from(width),
+                    f64::from(size.height()) / f64::from(height),
+                );
+                let rgba = Arc::new(rgba);
+                self.paint_raster_transformed(image_transform * scale, width, height, &rgba);
+            }
         }
     }
 
@@ -1518,6 +1615,19 @@ fn find_svg_by_hash(doc: &WaveDoc, hash: u64) -> Option<&usvg::Tree> {
     None
 }
 
+fn apply_fallback_alpha(fallback: Rgba8, normal: Rgba8, resolved: Rgba8) -> Rgba8 {
+    let normal_alpha = f32::from(normal.0[3]);
+    let factor = if normal_alpha > 0.0 {
+        f32::from(fallback.0[3]) / normal_alpha
+    } else {
+        1.0
+    };
+    let alpha = (f32::from(resolved.0[3]) * factor)
+        .clamp(0.0, 255.0)
+        .round() as u8;
+    Rgba8::new(resolved.0[0], resolved.0[1], resolved.0[2], alpha)
+}
+
 fn svg_coordinate_scale(affine: Affine) -> f64 {
     let c = affine.as_coeffs();
     let scale = c[0].hypot(c[1]).max(c[2].hypot(c[3]));
@@ -1525,6 +1635,81 @@ fn svg_coordinate_scale(affine: Affine) -> f64 {
         scale
     } else {
         1.0
+    }
+}
+
+fn svg_background_intrinsic(
+    natural_width: Option<f32>,
+    natural_height: Option<f32>,
+    aspect_ratio: Option<f32>,
+) -> (f32, f32) {
+    let width = natural_width.filter(|value| value.is_finite() && *value > 0.0);
+    let height = natural_height.filter(|value| value.is_finite() && *value > 0.0);
+    let ratio = aspect_ratio.filter(|value| value.is_finite() && *value > 0.0);
+    match (width, height) {
+        (Some(width), Some(height)) => (width, height),
+        (Some(width), None) => match ratio {
+            Some(ratio) => (width, width / ratio),
+            None => (width, 0.0),
+        },
+        (None, Some(height)) => match ratio {
+            Some(ratio) => (height * ratio, height),
+            None => (0.0, height),
+        },
+        (None, None) => match ratio {
+            Some(ratio) => (-ratio, 0.0),
+            None => (0.0, 0.0),
+        },
+    }
+}
+
+fn usvg_blend_mode(blend: usvg::BlendMode) -> BlendModeKind {
+    use usvg::BlendMode as U;
+    match blend {
+        U::Normal | U::PlusLighter => BlendModeKind::Normal,
+        U::Multiply => BlendModeKind::Multiply,
+        U::Screen => BlendModeKind::Screen,
+        U::Overlay => BlendModeKind::Overlay,
+        U::Darken => BlendModeKind::Darken,
+        U::Lighten => BlendModeKind::Lighten,
+        U::ColorDodge => BlendModeKind::ColorDodge,
+        U::ColorBurn => BlendModeKind::ColorBurn,
+        U::HardLight => BlendModeKind::HardLight,
+        U::SoftLight => BlendModeKind::SoftLight,
+        U::Difference => BlendModeKind::Difference,
+        U::Exclusion => BlendModeKind::Exclusion,
+        U::Hue => BlendModeKind::Hue,
+        U::Saturation => BlendModeKind::Saturation,
+        U::Color => BlendModeKind::Color,
+        U::Luminosity => BlendModeKind::Luminosity,
+    }
+}
+
+fn svg_clip_path_shape(clip: &usvg::ClipPath, space: Affine) -> Option<BezPath> {
+    let clip_space = space * usvg_transform(clip.transform());
+    let mut path = BezPath::new();
+    collect_svg_clip_group(clip.root(), clip_space, &mut path);
+    (!path.elements().is_empty()).then_some(path)
+}
+
+fn collect_svg_clip_group(group: &usvg::Group, base: Affine, out: &mut BezPath) {
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(child) => collect_svg_clip_group(child, base, out),
+            usvg::Node::Path(path) => {
+                if !path.is_visible() {
+                    continue;
+                }
+                let mut bez = usvg_path_to_bez(path.data());
+                if bez.elements().is_empty() {
+                    continue;
+                }
+                bez.apply_affine(base * usvg_transform(path.abs_transform()));
+                out.extend(bez.iter());
+            }
+            usvg::Node::Text(text) => collect_svg_clip_group(text.flattened(), base, out),
+            usvg::Node::Image(_) => {}
+        }
     }
 }
 

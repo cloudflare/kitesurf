@@ -4,10 +4,35 @@
 
 //! Shadow roots and slot assignment.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+
 use wasm_bindgen::prelude::*;
-use wave_dom::ShadowRootMode;
+use wave_dom::{NodeId, ShadowRootMode};
 
 use crate::DomHandle;
+
+// Shadow roots the Wave parser attached from declarative templates. The DOM shim owns the
+// declarative registry and must claim each one through attachShadow before pages see it.
+thread_local! {
+    static PENDING_DECLARATIVE_ROOTS: RefCell<HashSet<NodeId>> = RefCell::new(HashSet::new());
+}
+
+pub(crate) fn set_pending_declarative_roots(roots: Vec<NodeId>) {
+    PENDING_DECLARATIVE_ROOTS.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        pending.clear();
+        pending.extend(roots);
+    });
+}
+
+fn is_pending_declarative(root: NodeId) -> bool {
+    PENDING_DECLARATIVE_ROOTS.with(|pending| pending.borrow().contains(&root))
+}
+
+fn claim_pending_declarative(root: NodeId) -> bool {
+    PENDING_DECLARATIVE_ROOTS.with(|pending| pending.borrow_mut().remove(&root))
+}
 
 #[wasm_bindgen]
 impl DomHandle {
@@ -29,6 +54,14 @@ impl DomHandle {
             return -1;
         }
         if let Some(existing) = doc.attached_shadow_root_id(host_id) {
+            if is_pending_declarative(existing) {
+                let same_mode = doc
+                    .shadow_root_data(existing)
+                    .is_some_and(|data| data.mode == mode);
+                if !same_mode || !claim_pending_declarative(existing) {
+                    return -1;
+                }
+            }
             return self.external_node_id_i32(existing);
         }
         let Some(id) = doc.attach_shadow(host_id, mode) else {
@@ -49,6 +82,7 @@ impl DomHandle {
             Err(_) => return -1,
         };
         doc.attached_shadow_root_id(host_id)
+            .filter(|&id| !is_pending_declarative(id))
             .map(|id| self.external_node_id_i32(id))
             .unwrap_or(-1)
     }
@@ -79,7 +113,11 @@ impl DomHandle {
             let contents = templates
                 .get(&id)
                 .copied()
-                .filter(|&contents| doc.links(contents).is_some());
+                .filter(|&contents| doc.links(contents).is_some())
+                .or_else(|| {
+                    doc.template_contents(id)
+                        .filter(|&contents| doc.links(contents).is_some())
+                });
             stack.extend(doc.children(contents.unwrap_or(id)));
         }
         drop(templates);

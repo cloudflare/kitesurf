@@ -6,8 +6,24 @@
 
 use html5ever::local_name;
 use wasm_bindgen::prelude::*;
+use wave_dom::element::FormControlState;
 
 use crate::DomHandle;
+
+/// Converts a JS UTF-16 code unit offset into a UTF-8 byte offset, clamped to `value`.
+fn utf16_offset_to_byte(value: &str, offset: usize) -> usize {
+    let mut units = 0;
+    for (index, ch) in value.char_indices() {
+        if units >= offset {
+            return index;
+        }
+        units += ch.len_utf16();
+        if units > offset {
+            return index;
+        }
+    }
+    value.len()
+}
 
 #[wasm_bindgen]
 impl DomHandle {
@@ -77,7 +93,15 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        let changed = doc.set_text_input_selection(nid, start as usize, end as usize);
+        let (start, end) = match doc.form_control_state(nid) {
+            Some(FormControlState::TextInput { value, .. })
+            | Some(FormControlState::TextArea { value, .. }) => (
+                utf16_offset_to_byte(value, start as usize),
+                utf16_offset_to_byte(value, end as usize),
+            ),
+            _ => (start as usize, end as usize),
+        };
+        let changed = doc.set_text_input_selection(nid, start, end);
         drop(doc);
         if changed {
             self.layout_dirty.set(true);
@@ -150,13 +174,22 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
+        let anchor_offset = if doc.is_text_node(anchor_id) {
+            doc.text(anchor_id).map_or(anchor_offset as usize, |text| {
+                utf16_offset_to_byte(text, anchor_offset as usize)
+            })
+        } else {
+            anchor_offset as usize
+        };
+        let focus_offset = if doc.is_text_node(focus_id) {
+            doc.text(focus_id).map_or(focus_offset as usize, |text| {
+                utf16_offset_to_byte(text, focus_offset as usize)
+            })
+        } else {
+            focus_offset as usize
+        };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            doc.set_dom_selection(
-                anchor_id,
-                anchor_offset as usize,
-                focus_id,
-                focus_offset as usize,
-            )
+            doc.set_dom_selection(anchor_id, anchor_offset, focus_id, focus_offset)
         }));
         r.unwrap_or(false)
     }

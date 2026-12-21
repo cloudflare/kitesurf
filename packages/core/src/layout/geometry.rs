@@ -19,7 +19,7 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wasm_bindgen::prelude::*;
 use wave_dom::element::ReplacedData;
 use wave_dom::{Document, NodeId, NodeKind};
-use wave_layout::fragment::{FragmentPayload, FragmentTree};
+use wave_layout::fragment::{FragmentPayload, FragmentTree, LineBox, LineItem};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
 use wave_layout::query;
 use wave_layout::query::ScrollState;
@@ -587,7 +587,197 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
             return rect_from_viewport(union, page);
         }
     }
+    if let Some(origin) = phantom_inline_origin(doc, node) {
+        return Rect::resolved(origin.x, origin.y, 0.0, 0.0);
+    }
     Rect::ZERO
+}
+
+fn is_non_replaced_inline_element(doc: &Document, node: NodeId) -> bool {
+    let Some(styles) = doc.primary_styles(node) else {
+        return false;
+    };
+    let display = *styles.get_display();
+    if display.outside() != DisplayOutside::Inline || display.inside() != DisplayInside::Flow {
+        return false;
+    }
+    doc.element(node)
+        .is_some_and(|element| element.replaced().is_none())
+}
+
+/// An empty inline in a phantom line box has a zero-size rect at the line origin.
+fn phantom_inline_origin(doc: &WaveDoc, node: NodeId) -> Option<PhysicalPoint> {
+    if !is_non_replaced_inline_element(&doc.dom, node) {
+        return None;
+    }
+    let parent = flat_tree_parent(&doc.dom, node)?;
+    let tree = doc.layout.fragments();
+    let frag_id = tree
+        .fragments_for_node(parent)
+        .first()
+        .copied()
+        .or_else(|| tree.inline_fragment_for_node(parent))?;
+    let fragment = tree.get(frag_id)?;
+    let origin = layout_origin_untransformed(tree, frag_id)?;
+    for line in tree.lines_for(fragment) {
+        if tree.line_items(line).is_empty() {
+            return Some(PhysicalPoint {
+                x: origin.x + line.rect.x,
+                y: origin.y + line.rect.y,
+            });
+        }
+    }
+    if tree.lines_for(fragment).is_empty() {
+        let border = fragment.border(tree);
+        let padding = fragment.padding(tree);
+        return Some(PhysicalPoint {
+            x: origin.x + border.left + padding.left,
+            y: origin.y + border.top + padding.top,
+        });
+    }
+    None
+}
+
+fn layout_origin_untransformed(tree: &FragmentTree, frag_id: FragmentId) -> Option<PhysicalPoint> {
+    let mut x = 0.0f32;
+    let mut y = 0.0f32;
+    let mut current = Some(frag_id);
+    let mut seen = HashSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id) {
+            return None;
+        }
+        let fragment = tree.get(id)?;
+        x += fragment.border_rect.x;
+        y += fragment.border_rect.y;
+        current = fragment.parent;
+    }
+    Some(PhysicalPoint { x, y })
+}
+
+fn fragments_with_lines(tree: &FragmentTree, node: NodeId) -> Vec<FragmentId> {
+    if let Some(id) = tree.inline_fragment_for_node(node) {
+        if tree.get(id).is_some_and(|f| !tree.lines_for(f).is_empty()) {
+            return vec![id];
+        }
+    }
+    let mut ids = Vec::new();
+    let Some(root) = tree.root() else {
+        return ids;
+    };
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if let Some(fragment) = tree.get(id) {
+            if !tree.lines_for(fragment).is_empty() {
+                ids.push(id);
+            }
+        }
+        stack.extend(tree.children(id));
+    }
+    ids
+}
+
+fn inline_line_rect_local(
+    tree: &FragmentTree,
+    node: NodeId,
+    line: &LineBox,
+) -> Option<PhysicalRect> {
+    let items = tree.line_items(line);
+    let mut bounds = None;
+    let mut decorations: Vec<(f32, f32)> = Vec::new();
+    for item in items {
+        match item {
+            LineItem::TextRun {
+                node_id: Some(nid),
+                x,
+                y,
+                width,
+                ..
+            } if *nid == node => {
+                bounds = union_physical(bounds.into_iter().chain([physical_rect(
+                    *x,
+                    *y,
+                    *width,
+                    line.rect.height,
+                )]));
+            }
+            LineItem::InlineBoxDecoration {
+                node_id: Some(nid),
+                rect: local,
+                ..
+            } if *nid == node => {
+                bounds = union_physical(bounds.into_iter().chain([*local]));
+                decorations.push((local.x, local.x + local.width));
+            }
+            LineItem::AtomicBox { fragment_id, x, y }
+                if tree.get(*fragment_id).and_then(|f| f.node_id) == Some(node) =>
+            {
+                let (width, height) = tree
+                    .get(*fragment_id)
+                    .map_or((0.0, 0.0), |f| (f.border_rect.width, f.border_rect.height));
+                bounds = union_physical(
+                    bounds
+                        .into_iter()
+                        .chain([physical_rect(*x, *y, width, height)]),
+                );
+            }
+            _ => {}
+        }
+    }
+    for item in items {
+        let LineItem::TextRun {
+            node_id: Some(nid),
+            x,
+            y,
+            width,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        if *nid == node {
+            continue;
+        }
+        let overlaps = decorations
+            .iter()
+            .any(|(dx0, dx1)| *x < *dx1 && *x + *width > *dx0);
+        if overlaps {
+            bounds = union_physical(bounds.into_iter().chain([physical_rect(
+                *x,
+                *y,
+                *width,
+                line.rect.height,
+            )]));
+        }
+    }
+    bounds
+}
+
+fn untransformed_inline_rects(doc: &WaveDoc, node: NodeId) -> Vec<PhysicalRect> {
+    let tree = doc.layout.fragments();
+    let scroll = doc.layout.scroll();
+    let mut out = Vec::new();
+    for frag_id in fragments_with_lines(tree, node) {
+        let Some(fragment) = tree.get(frag_id) else {
+            continue;
+        };
+        let Some(origin) = layout_origin_untransformed(tree, frag_id) else {
+            continue;
+        };
+        let shift = sticky_shift_for(tree, frag_id, scroll);
+        let (ox, oy) = (origin.x + shift.x, origin.y + shift.y);
+        for line in tree.lines_for(fragment) {
+            if let Some(local) = inline_line_rect_local(tree, node, line) {
+                out.push(physical_rect(
+                    ox + local.x,
+                    oy + local.y,
+                    local.width,
+                    local.height,
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn attr_value<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> {
@@ -1075,35 +1265,68 @@ fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)
     let scroll = doc.layout.scroll();
     if let Some(&frag_id) = tree.fragments_for_node(node).first() {
         if let Some(fragment) = tree.get(frag_id) {
-            let mut origin = query::doc_position(tree, frag_id).unwrap_or_default();
+            let mut origin = layout_origin_untransformed(tree, frag_id).unwrap_or_default();
             let shift = sticky_shift_for(tree, frag_id, scroll);
             origin.x += shift.x;
             origin.y += shift.y;
             let width = fragment.border_rect.width;
             let height = fragment.border_rect.height;
-            if width > 0.0 && height > 0.0 {
-                return Some((origin.x, origin.y, width, height));
-            }
+            return Some((origin.x, origin.y, width, height));
         }
     }
-    let page = page_scroll(doc);
-    let rects: Vec<PhysicalRect> = if doc
+    if doc
         .links(node)
         .is_some_and(|links| links.kind == NodeKind::Text)
     {
-        query::text_node_rect(tree, node, scroll)
-            .into_iter()
-            .collect()
-    } else {
-        query::inline_line_rects(tree, node, scroll)
-    };
-    let union = union_physical(rects.into_iter())?;
-    Some((
-        union.x + page.x,
-        union.y + page.y,
-        union.width,
-        union.height,
-    ))
+        let page = page_scroll(doc);
+        let rects = query::text_node_rect(tree, node, scroll);
+        let union = union_physical(rects.into_iter())?;
+        return Some((
+            union.x + page.x,
+            union.y + page.y,
+            union.width,
+            union.height,
+        ));
+    }
+    let union = union_physical(untransformed_inline_rects(doc, node).into_iter())?;
+    Some((union.x, union.y, union.width, union.height))
+}
+
+/// Whether `node` is rendered in the flat tree, not an unassigned light child or slot fallback.
+fn in_rendered_flat_tree(doc: &Document, node: NodeId) -> bool {
+    let mut cur = Some(node);
+    for _ in 0..4096 {
+        let Some(id) = cur else {
+            return false;
+        };
+        if id == doc.root() {
+            return true;
+        }
+        let Some(links) = doc.links(id) else {
+            return false;
+        };
+        let Some(parent) = links.parent else {
+            return false;
+        };
+        if doc.element(parent).is_some() {
+            if doc.attached_shadow_root_id(parent).is_some() && doc.assigned_slot(id).is_none() {
+                return false;
+            }
+            let is_slot = doc
+                .element(parent)
+                .is_some_and(|element| &*element.local_name == "slot");
+            if is_slot
+                && doc
+                    .assigned_nodes(parent)
+                    .is_some_and(|nodes| !nodes.is_empty())
+                && doc.assigned_slot(id) != Some(parent)
+            {
+                return false;
+            }
+        }
+        cur = flat_tree_parent(doc, id);
+    }
+    false
 }
 
 fn has_layout_box(doc: &Document, node: NodeId) -> bool {
@@ -1143,6 +1366,9 @@ fn is_fixed_offset_parent(doc: &Document, node: NodeId) -> bool {
 }
 
 fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Option<NodeId> {
+    if !in_rendered_flat_tree(doc, node) {
+        return None;
+    }
     let mut ancestors = HashSet::new();
     let mut cur = doc.links(node).and_then(|links| links.parent);
     for _ in 0..4096 {
@@ -1579,7 +1805,7 @@ impl DomHandle {
         let boxless = doc.primary_styles(node).map_or(true, |styles| {
             (*styles.get_display()).outside() == DisplayOutside::None
         });
-        if boxless || !has_layout_box(&doc.dom, node) {
+        if boxless || !has_layout_box(&doc.dom, node) || !in_rendered_flat_tree(&doc.dom, node) {
             return Some(zero());
         }
         let geometry = node_box_geometry(doc, node);
@@ -1618,12 +1844,13 @@ impl DomHandle {
                 height: f64::from(height),
             });
         }
-        let (padding_x, padding_y) = if is_table_root(&doc.dom, op_id) {
-            (op_x, op_y)
-        } else {
-            let border = node_border(doc, op_id);
-            (op_x + border.left, op_y + border.top)
-        };
+        let (padding_x, padding_y) =
+            if is_table_root(&doc.dom, op_id) || is_non_replaced_inline_element(&doc.dom, op_id) {
+                (op_x, op_y)
+            } else {
+                let border = node_border(doc, op_id);
+                (op_x + border.left, op_y + border.top)
+            };
         Some(OffsetMetrics {
             parent: f64::from(self.external_node_id(op_id)),
             top: f64::from(node_y - padding_y),

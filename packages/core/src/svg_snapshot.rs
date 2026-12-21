@@ -4,10 +4,13 @@
 
 //! Inline SVG serialization, CSS stamping, sprite hoisting, and intrinsic dimensions.
 
-use std::io::Read;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{Cursor, Read};
 use std::sync::Arc;
 
 use kurbo::{Affine, Vec2};
+use wave_text::fonts::{FontFamilyRef, FontId, FontRegistry, FontStyle as WaveFontStyle, GenericFamily};
 use style::color::ColorSpace;
 use style::computed_values::visibility::T as Visibility;
 use style::properties::ComputedValues;
@@ -30,13 +33,18 @@ const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 const SVG_SNAPSHOT_SEED: &str = "__ks_n_";
 const MAX_HOIST_BYTES: usize = 512 * 1024;
+const MAX_SVG_RASTER_RGBA_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_SVG_RASTER_DECODE_BYTES: u64 = MAX_SVG_RASTER_RGBA_BYTES * 2;
+const SVG_RASTER_MAX_DIM: u32 = 600;
+const MAX_SVG_IMAGE_CACHE_ENTRIES: usize = 32;
 
-const SVG_COLOR_ATTRS: [&str; 5] = [
+const SVG_COLOR_ATTRS: [&str; 6] = [
     "fill",
     "stroke",
     "stop-color",
     "flood-color",
     "lighting-color",
+    "color",
 ];
 
 const SVG_GEOMETRY_ATTRS: [&str; 12] = [
@@ -55,6 +63,267 @@ const SVG_GEOMETRY_ATTRS: [&str; 12] = [
 ];
 
 const FRAGMENT_REF_ELEMENTS: [&str; 4] = ["<use", "<image", "<feImage", "<feimage"];
+
+thread_local! {
+    static SVG_IMAGE_CACHE: RefCell<HashMap<String, Arc<Vec<u8>>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Cache fetched bytes for an external SVG `<image>` reference.
+#[allow(dead_code)]
+pub(crate) fn cache_svg_image_bytes(url: &str, bytes: &[u8]) {
+    SVG_IMAGE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_SVG_IMAGE_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(url.to_string(), Arc::new(bytes.to_vec()));
+    });
+}
+
+fn cached_svg_image_bytes(url: &str) -> Option<Arc<Vec<u8>>> {
+    SVG_IMAGE_CACHE.with(|cache| cache.borrow().get(url).cloned())
+}
+
+/// Decode a raster with bounded dimensions and memory, downscaling large inputs.
+pub(crate) fn decode_svg_raster(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let dimensions = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    let pixels = u128::from(dimensions.0)
+        .checked_mul(u128::from(dimensions.1))?
+        .checked_mul(4)?;
+    if pixels > u128::from(MAX_SVG_RASTER_RGBA_BYTES) {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_SVG_RASTER_DECODE_BYTES);
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    let (width, height) = (decoded.width(), decoded.height());
+    let scaled = if width > SVG_RASTER_MAX_DIM || height > SVG_RASTER_MAX_DIM {
+        decoded.resize(
+            SVG_RASTER_MAX_DIM,
+            SVG_RASTER_MAX_DIM,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        decoded
+    };
+    Some((
+        scaled.width(),
+        scaled.height(),
+        scaled.into_rgba8().into_raw(),
+    ))
+}
+
+fn svg_font_families(families: &[usvg::FontFamily]) -> Vec<FontFamilyRef<'_>> {
+    families
+        .iter()
+        .map(|family| match family {
+            usvg::FontFamily::Serif => FontFamilyRef::Generic(GenericFamily::Serif),
+            usvg::FontFamily::SansSerif => FontFamilyRef::Generic(GenericFamily::SansSerif),
+            usvg::FontFamily::Cursive => FontFamilyRef::Generic(GenericFamily::Cursive),
+            usvg::FontFamily::Fantasy => FontFamilyRef::Generic(GenericFamily::Fantasy),
+            usvg::FontFamily::Monospace => FontFamilyRef::Generic(GenericFamily::Monospace),
+            usvg::FontFamily::Named(name) => FontFamilyRef::Named(name.as_str()),
+        })
+        .collect()
+}
+
+fn wave_font_style(style: usvg::FontStyle) -> WaveFontStyle {
+    match style {
+        usvg::FontStyle::Normal => WaveFontStyle::Normal,
+        usvg::FontStyle::Italic => WaveFontStyle::Italic,
+        usvg::FontStyle::Oblique => WaveFontStyle::Oblique(14.0),
+    }
+}
+
+fn wave_font_stretch(stretch: usvg::FontStretch) -> f32 {
+    match stretch {
+        usvg::FontStretch::UltraCondensed => 50.0,
+        usvg::FontStretch::ExtraCondensed => 62.5,
+        usvg::FontStretch::Condensed => 75.0,
+        usvg::FontStretch::SemiCondensed => 87.5,
+        usvg::FontStretch::Normal => 100.0,
+        usvg::FontStretch::SemiExpanded => 112.5,
+        usvg::FontStretch::Expanded => 125.0,
+        usvg::FontStretch::ExtraExpanded => 150.0,
+        usvg::FontStretch::UltraExpanded => 200.0,
+    }
+}
+
+struct SvgFontResolver<'a> {
+    registry: &'a FontRegistry,
+}
+
+impl usvg::FontResolver for SvgFontResolver<'_> {
+    fn select_font(&self, font: &usvg::Font) -> Option<usvg::FontKey> {
+        let families = svg_font_families(font.families());
+        let resolved = self.registry.resolve_ordered_detailed(
+            &families,
+            f32::from(font.weight()),
+            wave_font_style(font.style()),
+            wave_font_stretch(font.stretch()),
+            None,
+        )?;
+        Some(usvg::FontKey(u64::from(resolved.id.index())))
+    }
+
+    fn select_fallback(
+        &self,
+        ch: char,
+        font: &usvg::Font,
+        used: &[usvg::FontKey],
+    ) -> Option<usvg::FontKey> {
+        let families = svg_font_families(font.families());
+        let resolved = self.registry.resolve_ordered_detailed(
+            &families,
+            f32::from(font.weight()),
+            wave_font_style(font.style()),
+            wave_font_stretch(font.stretch()),
+            Some(ch),
+        )?;
+        let key = usvg::FontKey(u64::from(resolved.id.index()));
+        (!used.contains(&key)).then_some(key)
+    }
+
+    fn load(&self, key: usvg::FontKey) -> Option<usvg::FontData> {
+        let index = u32::try_from(key.0).ok()?;
+        let id = FontId::from_index(index)?;
+        let (blob, face_index) = self.registry.font_blob(id)?;
+        Some(usvg::FontData::new(blob.clone(), face_index))
+    }
+}
+
+fn validate_svg_image_kind(kind: usvg::ImageKind) -> Option<usvg::ImageKind> {
+    let valid = match &kind {
+        usvg::ImageKind::PNG(bytes)
+        | usvg::ImageKind::JPEG(bytes)
+        | usvg::ImageKind::GIF(bytes)
+        | usvg::ImageKind::WEBP(bytes) => decode_svg_raster(bytes.as_slice()).is_some(),
+        usvg::ImageKind::SVG(_) => true,
+    };
+    valid.then_some(kind)
+}
+
+fn svg_image_kind_from_bytes(
+    bytes: &[u8],
+    _options: &usvg::Options,
+    _resolvers: &usvg::Resolvers<'_>,
+) -> Option<usvg::ImageKind> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let trimmed = bytes.trim_ascii_start();
+    let is_svg = trimmed.starts_with(b"<svg")
+        || trimmed.starts_with(b"<?xml")
+        || bytes.starts_with(&[0x1f, 0x8b]);
+    if is_svg {
+        let parsed = parse_svg_data(bytes).ok()?;
+        return Some(usvg::ImageKind::SVG((*parsed.tree).clone()));
+    }
+    let format = image::guess_format(bytes).ok()?;
+    let data = Arc::new(bytes.to_vec());
+    let kind = match format {
+        image::ImageFormat::Png => usvg::ImageKind::PNG(data),
+        image::ImageFormat::Jpeg => usvg::ImageKind::JPEG(data),
+        image::ImageFormat::Gif => usvg::ImageKind::GIF(data),
+        image::ImageFormat::WebP => usvg::ImageKind::WEBP(data),
+        _ => return None,
+    };
+    validate_svg_image_kind(kind)
+}
+
+fn svg_image_href_resolver() -> usvg::ImageHrefResolver<'static> {
+    usvg::ImageHrefResolver {
+        resolve_data: Box::new(|mime, data, opts, resolvers| {
+            let kind =
+                usvg::ImageHrefResolver::default_data_resolver()(mime, data, opts, resolvers)?;
+            validate_svg_image_kind(kind)
+        }),
+        resolve_string: Box::new(|href, opts, resolvers| {
+            let bytes = cached_svg_image_bytes(href)?;
+            svg_image_kind_from_bytes(&bytes, opts, resolvers)
+        }),
+    }
+}
+
+fn custom_property_value(style: &ComputedValues, name: &str) -> Option<String> {
+    let name = name.strip_prefix("--")?;
+    let atom = style::Atom::from(name);
+    let value = style.custom_properties().get_for_cssom(&atom)?;
+    if let Some(universal) = value.as_universal() {
+        return Some(universal.css.clone());
+    }
+    Some(value.to_css_string())
+}
+
+fn find_closing_paren(input: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (index, ch) in input.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_var_arguments(input: &str) -> (&str, Option<&str>) {
+    let mut depth = 0usize;
+    for (index, ch) in input.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return (&input[..index], Some(&input[index + 1..])),
+            _ => {}
+        }
+    }
+    (input, None)
+}
+
+fn substitute_css_vars(input: &str, style: &ComputedValues) -> Option<String> {
+    if !input.contains("var(") {
+        return Some(input.to_string());
+    }
+    let mut out = String::new();
+    let mut rest = input;
+    while let Some(position) = rest.find("var(") {
+        out.push_str(&rest[..position]);
+        let after = &rest[position + 4..];
+        let end = find_closing_paren(after)?;
+        let inner = &after[..end];
+        let (name, fallback) = split_var_arguments(inner);
+        let resolved = custom_property_value(style, name.trim()).or_else(|| {
+            let fallback = fallback?.trim();
+            substitute_css_vars(fallback, style)
+        })?;
+        out.push_str(&resolved);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn resolve_font_size_attr(value: &str, root_font_px: f32) -> Option<f32> {
+    let trimmed = value.trim();
+    let number = trimmed.strip_suffix("rem")?;
+    let number: f32 = number.trim().parse().ok()?;
+    let px = number * root_font_px;
+    px.is_finite().then_some(px)
+}
 
 /// Parsed SVG tree plus the CSS intrinsic dimensions of its root.
 pub(crate) struct ParsedSvg {
@@ -137,11 +406,17 @@ pub(crate) fn is_inline_svg_root(doc: &Document, node: NodeId) -> bool {
 
 /// Serialize an inline `<svg>` subtree for usvg, with CSS baked in and ids stamped.
 pub(crate) fn serialize_inline_svg(doc: &Document, host: NodeId, prefix: &str) -> String {
+    let root_font_px = doc
+        .primary_styles(host)
+        .map(|style| style.get_font().font_size.computed_size().px())
+        .filter(|size| size.is_finite() && *size > 0.0)
+        .unwrap_or(16.0);
     let mut writer = SvgWriter {
         doc,
         out: String::new(),
         prefix,
         verbatim: false,
+        root_font_px,
     };
     writer.write_element(host, 0);
     let mut source = writer.out;
@@ -171,6 +446,7 @@ struct SvgWriter<'a> {
     out: String,
     prefix: &'a str,
     verbatim: bool,
+    root_font_px: f32,
 }
 
 impl SvgWriter<'_> {
@@ -225,6 +501,7 @@ impl SvgWriter<'_> {
         self.write_attrs(
             element,
             nesting,
+            styles.as_deref(),
             &stamps,
             style_stamp,
             transform_stamped,
@@ -261,10 +538,12 @@ impl SvgWriter<'_> {
         self.out.push('>');
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_attrs(
         &mut self,
         element: &ElementData,
         nesting: usize,
+        styles: Option<&ComputedValues>,
         stamps: &[(&'static str, String)],
         mut style_stamp: Option<String>,
         transform_stamped: bool,
@@ -296,6 +575,13 @@ impl SvgWriter<'_> {
                 _ => "",
             };
             let mut value = self.doc.strings().get(attr.value).to_string();
+            if value.contains("var(") {
+                if let Some(style) = styles {
+                    if let Some(resolved) = substitute_css_vars(&value, style) {
+                        value = resolved;
+                    }
+                }
+            }
             if local == "style" {
                 has_style_attr = true;
                 if transform_stamped {
@@ -318,8 +604,12 @@ impl SvgWriter<'_> {
             }
             if SVG_COLOR_ATTRS.contains(&local) {
                 value = normalize_color_attr(&value);
+            } else if local == "font-size" {
+                if let Some(px) = resolve_font_size_attr(&value, self.root_font_px) {
+                    value = format!("{px}");
+                }
             } else if SVG_GEOMETRY_ATTRS.contains(&local) {
-                if let Some(px) = resolve_viewport_unit(&value, viewport) {
+                if let Some(px) = resolve_viewport_unit(&value, viewport, self.root_font_px) {
                     value = format!("{px}");
                 }
             }
@@ -365,9 +655,31 @@ fn collect_stamps(
     transform_stamped: &mut bool,
 ) {
     let local: &str = &element.local_name;
-    if matches!(local, "text" | "tspan" | "textPath") {
-        let size = style.get_font().font_size.computed_size().px();
-        stamps.push(("font-size", format!("{size}")));
+    let parent_style = doc
+        .links(node)
+        .and_then(|links| links.parent)
+        .and_then(|parent| doc.primary_styles(parent));
+    let font_size = style.get_font().font_size.computed_size().px();
+    let has_font_size_attr = element
+        .attrs(doc.attr_pool())
+        .iter()
+        .any(|attr| attr.ns == NamespaceId::None && &*attr.local == "font-size");
+    let parent_font_size = parent_style
+        .as_deref()
+        .map(|parent| parent.get_font().font_size.computed_size().px());
+    let differs_from_parent = parent_font_size
+        .map_or((font_size - 16.0).abs() > f32::EPSILON, |parent| {
+            (font_size - parent).abs() > f32::EPSILON
+        });
+    let should_stamp_font_size = if has_font_size_attr {
+        differs_from_parent
+    } else if nesting == 0 {
+        (font_size - 16.0).abs() > f32::EPSILON
+    } else {
+        differs_from_parent
+    };
+    if should_stamp_font_size {
+        stamps.push(("font-size", format!("{font_size}")));
     }
     if nesting > 0 {
         let effects = style.get_effects();
@@ -412,10 +724,6 @@ fn collect_stamps(
     if !is_paint_element(local) {
         return;
     }
-    let parent_style = doc
-        .links(node)
-        .and_then(|links| links.parent)
-        .and_then(|parent| doc.primary_styles(parent));
     let has_own_attr = |name: &str| {
         element
             .attrs(doc.attr_pool())
@@ -695,13 +1003,16 @@ fn strip_transform_declarations(style: &str) -> String {
         .join(";")
 }
 
-fn resolve_viewport_unit(value: &str, viewport: (f32, f32)) -> Option<f32> {
+fn resolve_viewport_unit(value: &str, viewport: (f32, f32), root_font_px: f32) -> Option<f32> {
     let value = value.trim();
     let number_len = value
         .trim_end_matches(|ch: char| ch.is_ascii_alphabetic())
         .len();
     let (number, unit) = value.split_at(number_len);
     let number: f32 = number.trim().parse().ok()?;
+    if unit == "rem" {
+        return Some(number * root_font_px);
+    }
     let (width, height) = viewport;
     let basis = match unit {
         "vh" => height,
@@ -867,6 +1178,7 @@ fn hoist_external_refs(doc: &Document, outer_html: &mut String) {
             out: String::new(),
             prefix: SYNTHETIC_ID_PREFIX,
             verbatim: true,
+            root_font_px: 16.0,
         };
         writer.write_element(target_id, 0);
         defs.push_str(&writer.out);
@@ -1141,6 +1453,15 @@ fn parse_usvg(
 }
 
 fn parse_svg_text(text: &str) -> Result<ParsedSvg, usvg::Error> {
+    crate::resources::fonts::with_wave_font_registry(|registry| {
+        parse_svg_text_with_fonts(text, registry)
+    })
+}
+
+fn parse_svg_text_with_fonts(
+    text: &str,
+    registry: &FontRegistry,
+) -> Result<ParsedSvg, usvg::Error> {
     let xml_options = roxmltree::ParsingOptions {
         allow_dtd: true,
         ..Default::default()
@@ -1160,8 +1481,13 @@ fn parse_svg_text(text: &str) -> Result<ParsedSvg, usvg::Error> {
     if degenerate_view_box {
         source = rewrite_root_tag(&source, &["display"], &[("display", "none".to_string())]);
     }
-    let options = usvg::Options::default();
-    let resolvers = usvg::Resolvers::default();
+    let mut options = usvg::Options::default();
+    options.font_size = 16.0;
+    let font_resolver = SvgFontResolver { registry };
+    let resolvers = usvg::Resolvers {
+        image_href: svg_image_href_resolver(),
+        font: &font_resolver,
+    };
     let tree = match parse_usvg(&source, &options, &resolvers) {
         Ok(tree) => tree,
         Err(usvg::Error::InvalidSize) => {

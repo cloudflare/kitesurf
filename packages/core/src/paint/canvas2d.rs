@@ -2921,8 +2921,11 @@ fn resolve_raw_runs(
         let mut cursor = start;
         for ch in slice.chars() {
             let next = cursor + ch.len_utf8();
+            // A whitespace glyph uses the font's space advance, falling back to it when
+            // the face lacks the code point (for example U+3000 in a Latin-only font).
+            let probe = if ch.is_whitespace() { ' ' } else { ch };
             let resolved =
-                registry.resolve_ordered_detailed(families, font.weight, style, 100.0, Some(ch));
+                registry.resolve_ordered_detailed(families, font.weight, style, 100.0, Some(probe));
             let same = raw_runs.last_mut().filter(|run| {
                 run.level == bidi.level && run.end == cursor && run.resolved == resolved
             });

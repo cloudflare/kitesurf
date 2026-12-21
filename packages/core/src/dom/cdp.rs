@@ -24,7 +24,7 @@ pub(crate) struct NotRenderedIds {
 
 struct VisibilityCursor {
     id: NodeId,
-    next_child_index: usize,
+    next_child: Option<NodeId>,
     shadow_pending: bool,
 }
 
@@ -32,7 +32,7 @@ impl VisibilityCursor {
     fn new(doc: &Document, id: NodeId) -> Self {
         Self {
             id,
-            next_child_index: doc.child_count(id),
+            next_child: doc.last_child(id),
             shadow_pending: true,
         }
     }
@@ -45,9 +45,9 @@ fn next_visibility_node(doc: &Document, stack: &mut Vec<VisibilityCursor>) -> Op
             stack.pop();
             continue;
         }
-        if let Some(index) = cursor.next_child_index.checked_sub(1) {
-            cursor.next_child_index = index;
-            return doc.child_at(cursor.id, index);
+        if let Some(child) = cursor.next_child {
+            cursor.next_child = doc.prev_sibling(child);
+            return Some(child);
         }
         if cursor.shadow_pending {
             cursor.shadow_pending = false;
@@ -384,7 +384,7 @@ struct WalkStep {
 /// One open node in the walk, with the children it has not visited yet.
 struct WalkFrame {
     step: WalkStep,
-    next_child: usize,
+    next_child: Option<NodeId>,
     include_children: bool,
     shadow_pending: bool,
 }
@@ -451,7 +451,7 @@ fn walk_subtree(
         }
         stack.push(WalkFrame {
             step,
-            next_child: 0,
+            next_child: doc.links(step.id).and_then(|links| links.first_child),
             include_children: scope.include_children,
             shadow_pending: true,
         });
@@ -467,12 +467,16 @@ fn descend(doc: &Document, stack: &mut Vec<WalkFrame>, subtree: Subtree) -> Opti
             continue;
         }
         if frame.include_children {
-            if let Some(child) = take_next_live_child(doc, frame.step.id, frame) {
-                return Some(WalkStep {
-                    id: child,
-                    light_depth: frame.step.light_depth + 1,
-                    ..frame.step
-                });
+            let step = frame.step;
+            while let Some(child) = frame.next_child {
+                frame.next_child = doc.links(child).and_then(|links| links.next_sibling);
+                if doc.links(child).is_some() && !is_document_doctype_child(doc, step.id, child) {
+                    return Some(WalkStep {
+                        id: child,
+                        light_depth: step.light_depth + 1,
+                        ..step
+                    });
+                }
             }
         }
         if frame.shadow_pending {
@@ -497,38 +501,32 @@ fn is_document_doctype_child(doc: &Document, parent: NodeId, child: NodeId) -> b
             .is_some_and(|links| links.kind == NodeKind::DocumentType)
 }
 
-/// Advances `frame` past missing children and returns the next live one.
-fn take_next_live_child(doc: &Document, parent: NodeId, frame: &mut WalkFrame) -> Option<NodeId> {
-    loop {
-        let child = doc.child_at(parent, frame.next_child)?;
-        frame.next_child += 1;
-        if doc.links(child).is_some() && !is_document_doctype_child(doc, parent, child) {
-            return Some(child);
-        }
-    }
-}
-
 fn live_shadow_root(doc: &Document, id: NodeId) -> Option<NodeId> {
     doc.attached_shadow_root_id(id)
         .filter(|&shadow| doc.links(shadow).is_some())
 }
 
 fn live_child_count(doc: &Document, id: NodeId) -> usize {
-    doc.children(id)
-        .into_iter()
-        .filter(|&child| doc.links(child).is_some() && !is_document_doctype_child(doc, id, child))
-        .count()
+    let mut count = 0;
+    let mut child = doc.links(id).and_then(|links| links.first_child);
+    while let Some(child_id) = child {
+        child = doc.links(child_id).and_then(|links| links.next_sibling);
+        if doc.links(child_id).is_some() && !is_document_doctype_child(doc, id, child_id) {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// The node's only child, when it is a text node.
 fn lone_text_child(doc: &Document, id: NodeId) -> Option<NodeId> {
-    let children = doc.children(id);
-    let [only] = children.as_slice() else {
+    let only = doc.links(id)?.first_child?;
+    if doc.links(only)?.next_sibling.is_some() {
         return None;
-    };
-    doc.links(*only)
+    }
+    doc.links(only)
         .is_some_and(|links| links.kind == NodeKind::Text)
-        .then_some(*only)
+        .then_some(only)
 }
 
 pub(crate) fn subtree_size(

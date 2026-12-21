@@ -14,7 +14,9 @@ use wasm_bindgen::prelude::*;
 use wave_dom::flat_tree;
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::FragmentPayload;
-use wave_layout::style_extract::{BoxStyle, DisplayMode, GridTrackList};
+use wave_layout::style_extract::{
+    BoxStyle, DisplayMode, GridLine, GridLineNameList, GridTrackList, PositionKind, TrackSize,
+};
 
 use crate::style::cssom::cssom_property_name;
 use crate::wave_doc::WaveDoc;
@@ -68,6 +70,13 @@ fn in_undisplayed_subtree(doc: &Document, node: NodeId) -> bool {
     false
 }
 
+struct ExpandedAxis {
+    len: usize,
+    before: usize,
+    repeated: usize,
+    auto_count: usize,
+}
+
 fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Option<String> {
     let tree = doc.layout.fragments();
     let frag_id = tree
@@ -83,42 +92,297 @@ fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Opti
         return None;
     };
     let info = tree.grid_info(index)?;
-    let sizes = if columns {
-        &info.col_sizes
-    } else {
-        &info.row_sizes
-    };
-    let explicit = explicit_grid_tracks(doc.layout.boxes().style(fragment.box_id), columns);
-    let mut len = sizes.len();
-    if explicit.is_some_and(|explicit| len > explicit) && sizes[len - 1] == 0.0 {
-        len -= 1;
-    }
-    if len == 0 {
-        return None;
-    }
-    let mut out = String::new();
-    for (index, &size) in sizes[..len].iter().enumerate() {
-        if index != 0 {
-            out.push(' ');
-        }
-        let snapped = (size * 60.0).round() / 60.0;
-        let snapped = if snapped == 0.0 { 0.0 } else { snapped };
-        out.push_str(&format!("{snapped}px"));
-    }
-    Some(out)
-}
-
-fn explicit_grid_tracks(style: Option<&BoxStyle>, columns: bool) -> Option<usize> {
-    let style = style?;
+    let boxes = doc.layout.boxes();
+    let style = boxes.style(fragment.box_id)?;
     let list = if columns {
         &style.grid_template_columns
     } else {
         &style.grid_template_rows
     };
-    match list {
-        GridTrackList::Tracks(tracks) => Some(tracks.len()),
+    if matches!(list, GridTrackList::Subgrid) {
+        return None;
+    }
+    let sizes = if columns {
+        &info.col_sizes
+    } else {
+        &info.row_sizes
+    };
+    let content = if columns {
+        let width = fragment.border_rect.width;
+        let padding = style.padding[1].resolve_or_zero(Some(width))
+            + style.padding[3].resolve_or_zero(Some(width));
+        (width - padding - style.border[1] - style.border[3]).max(0.0)
+    } else {
+        let height = fragment.border_rect.height;
+        let padding = style.padding[0].resolve_or_zero(Some(height))
+            + style.padding[2].resolve_or_zero(Some(height));
+        (height - padding - style.border[0] - style.border[2]).max(0.0)
+    };
+    let gap = if columns {
+        style.column_gap.resolve(content).max(0.0)
+    } else {
+        style.row_gap.resolve(content).max(0.0)
+    };
+    let mut expanded = expand_axis(list, content, gap)?;
+    expanded.len = expanded.len.max(area_extent(style, columns));
+    let explicit_len = expanded.len;
+    let has_items = boxes.children(fragment.box_id).any(|child| {
+        boxes.style(child).is_some_and(|child_style| {
+            !matches!(
+                child_style.position,
+                PositionKind::Absolute | PositionKind::Fixed
+            )
+        })
+    });
+    if explicit_len == 0 && !has_items {
+        return None;
+    }
+    let mut least_start = 0isize;
+    for child in boxes.children(fragment.box_id) {
+        let Some(child_style) = boxes.style(child) else {
+            continue;
+        };
+        if matches!(
+            child_style.position,
+            PositionKind::Absolute | PositionKind::Fixed
+        ) {
+            continue;
+        }
+        let (start_line, end_line) = if columns {
+            child_style.grid_column
+        } else {
+            child_style.grid_row
+        };
+        let index = |line: GridLine| match line {
+            GridLine::Line(n) if n > 0 => Some(isize::from(n) - 1),
+            GridLine::Line(n) if n < 0 => Some(explicit_len as isize + 1 + isize::from(n)),
+            _ => None,
+        };
+        let start = index(start_line)
+            .or_else(|| index(end_line).map(|end| end - 1))
+            .unwrap_or(0);
+        least_start = least_start.min(start);
+    }
+    let total = sizes.len();
+    let leading = usize::try_from(least_start.saturating_neg())
+        .unwrap_or(0)
+        .min(total);
+    let kept_explicit = total - leading;
+    let kept_explicit_len = kept_explicit.min(explicit_len);
+    let explicit_sizes = build_explicit_sizes(&expanded, sizes, leading, kept_explicit_len);
+    let names = axis_names(style, columns, explicit_len, expanded.auto_count);
+    let mut tokens: Vec<String> = Vec::new();
+    for &size in &sizes[..leading] {
+        tokens.push(format_px(size));
+    }
+    for (idx, &size) in explicit_sizes.iter().enumerate() {
+        push_names(&mut tokens, names.get(idx));
+        tokens.push(format_px(size));
+    }
+    push_names(&mut tokens, names.get(explicit_sizes.len()));
+    for &size in sizes.iter().skip(leading + explicit_len) {
+        tokens.push(format_px(size));
+    }
+    Some(tokens.join(" "))
+}
+
+fn format_px(size: f32) -> String {
+    let snapped = (size * 60.0).round() / 60.0;
+    let snapped = if snapped == 0.0 { 0.0 } else { snapped };
+    format!("{snapped}px")
+}
+
+fn push_names(tokens: &mut Vec<String>, names: Option<&Vec<String>>) {
+    if let Some(names) = names {
+        if !names.is_empty() {
+            tokens.push(format!("[{}]", names.join(" ")));
+        }
+    }
+}
+
+fn area_extent(style: &BoxStyle, columns: bool) -> usize {
+    style.grid_rare().map_or(0, |grid| {
+        grid.areas
+            .iter()
+            .map(|area| {
+                if columns {
+                    area.col_end.saturating_sub(1) as usize
+                } else {
+                    area.row_end.saturating_sub(1) as usize
+                }
+            })
+            .max()
+            .unwrap_or(0)
+    })
+}
+
+fn fixed_track_px(track: &TrackSize, basis: Option<f32>) -> Option<f32> {
+    match track {
+        TrackSize::Px(px) => Some(*px),
+        TrackSize::Percent(pct) => basis.map(|basis| (basis * pct).max(0.0)),
+        TrackSize::Calc { px, pct } => Some((px + basis.unwrap_or(0.0) * pct).max(0.0)),
+        TrackSize::MinMax(min, _) => fixed_track_px(min, basis),
         _ => None,
     }
+}
+
+fn expand_axis(list: &GridTrackList, basis: f32, gap: f32) -> Option<ExpandedAxis> {
+    match list {
+        GridTrackList::Tracks(tracks) => Some(ExpandedAxis {
+            len: tracks.len(),
+            before: tracks.len(),
+            repeated: 0,
+            auto_count: 0,
+        }),
+        GridTrackList::AutoRepeat {
+            before,
+            repeated,
+            after,
+            ..
+        } => {
+            let repeat_sum: f32 = repeated
+                .iter()
+                .map(|track| fixed_track_px(track, Some(basis)).unwrap_or(0.0))
+                .sum();
+            let fixed_non_repeat: f32 = before
+                .iter()
+                .chain(after.iter())
+                .filter_map(|track| fixed_track_px(track, Some(basis)))
+                .sum();
+            let fixed_count = before.len() + after.len();
+            let denominator = repeat_sum + gap.max(0.0) * repeated.len() as f32;
+            let count = if repeated.is_empty() || denominator <= 0.0 {
+                1
+            } else {
+                let numerator =
+                    basis - fixed_non_repeat - gap.max(0.0) * fixed_count.saturating_sub(1) as f32;
+                let raw = (numerator / denominator).max(0.0);
+                (raw.floor() as usize).max(1).min(1024)
+            };
+            let repeated_len = repeated.len().saturating_mul(count);
+            Some(ExpandedAxis {
+                len: before.len() + repeated_len + after.len(),
+                before: before.len(),
+                repeated: repeated_len,
+                auto_count: count,
+            })
+        }
+        GridTrackList::Subgrid => None,
+    }
+}
+
+fn build_explicit_sizes(
+    expanded: &ExpandedAxis,
+    sizes: &[f32],
+    leading: usize,
+    kept_len: usize,
+) -> Vec<f32> {
+    let end = leading.saturating_add(kept_len).min(sizes.len());
+    let kept = &sizes[leading.min(end)..end];
+    if expanded.repeated == 0 {
+        let mut out = kept.to_vec();
+        out.resize(expanded.len, 0.0);
+        return out;
+    }
+    let after_len = expanded
+        .len
+        .saturating_sub(expanded.before + expanded.repeated);
+    let mut out = Vec::with_capacity(expanded.len);
+    let mut cursor = 0usize;
+    for _ in 0..expanded.before {
+        out.push(kept.get(cursor).copied().unwrap_or(0.0));
+        cursor += 1;
+    }
+    let kept_repeat = kept.len().saturating_sub(expanded.before + after_len);
+    for index in 0..expanded.repeated {
+        if index < kept_repeat {
+            out.push(kept.get(cursor).copied().unwrap_or(0.0));
+            cursor += 1;
+        } else {
+            out.push(0.0);
+        }
+    }
+    for _ in 0..after_len {
+        out.push(kept.get(cursor).copied().unwrap_or(0.0));
+        cursor += 1;
+    }
+    out
+}
+
+fn expand_names(raw: &GridLineNameList, auto_count: usize) -> Vec<Vec<String>> {
+    if !raw.auto_repeat {
+        return raw.before.clone();
+    }
+    let mut out = raw.before.clone();
+    if out.is_empty() {
+        out.push(Vec::new());
+    }
+    let rlen = raw.repeated.len().saturating_sub(1);
+    for _ in 0..auto_count {
+        if let Some(first) = raw.repeated.first() {
+            if let Some(last) = out.last_mut() {
+                last.extend(first.iter().cloned());
+            }
+        }
+        for index in 0..rlen {
+            out.push(raw.repeated.get(index + 1).cloned().unwrap_or_default());
+        }
+    }
+    if let Some(first) = raw.after.first() {
+        if let Some(last) = out.last_mut() {
+            last.extend(first.iter().cloned());
+        }
+    }
+    for boundary in raw.after.iter().skip(1) {
+        out.push(boundary.clone());
+    }
+    out
+}
+
+fn axis_names(
+    style: &BoxStyle,
+    columns: bool,
+    explicit_len: usize,
+    auto_count: usize,
+) -> Vec<Vec<String>> {
+    let mut names = style.grid_rare().map_or_else(
+        || vec![Vec::new(); explicit_len + 1],
+        |grid| {
+            let raw = if columns {
+                &grid.col_names
+            } else {
+                &grid.row_names
+            };
+            expand_names(raw, auto_count)
+        },
+    );
+    if names.len() < explicit_len + 1 {
+        names.resize_with(explicit_len + 1, Vec::new);
+    }
+    if let Some(grid) = style.grid_rare() {
+        for area in &grid.areas {
+            let (start, end) = if columns {
+                (area.col_start, area.col_end)
+            } else {
+                (area.row_start, area.row_end)
+            };
+            let start = start.saturating_sub(1) as usize;
+            let end = end.saturating_sub(1) as usize;
+            if start < names.len() {
+                let name = format!("{}-start", area.name);
+                if !names[start].contains(&name) {
+                    names[start].push(name);
+                }
+            }
+            if end < names.len() {
+                let name = format!("{}-end", area.name);
+                if !names[end].contains(&name) {
+                    names[end].push(name);
+                }
+            }
+        }
+    }
+    names
 }
 
 /// Per-element facts that decide whether a longhand reports a used value from layout.
