@@ -474,14 +474,7 @@ impl<'a> Compiler<'a> {
             .get_mut(chunk)
             .and_then(|entry| entry.as_resident_mut())
             .ok_or_else(|| JsError::new(ErrorKind::InternalError, "constructor chunk missing"))?;
-        if body.ics.len() >= 256 {
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "class chunk table overflow",
-            ));
-        }
-        let slot = body.ics.len() as u8;
-        body.ics.push(InlineCache::new(hidden));
+        let atom_idx = push_chunk_atom(body, hidden)?;
         let scratch1 = body.max_regs;
         let scratch2 = scratch1 + 1;
         let scratch3 = scratch1 + 2;
@@ -492,59 +485,32 @@ impl<'a> Compiler<'a> {
             ));
         }
         body.max_regs = scratch3 + 1;
-        if empty_derived {
-            let prefix: Vec<u32> = vec![
-                encode_abx(Opcode::Ext, ExtOp::SuperConstruct as u8, 0),
-                0,
-                encode_abc(Opcode::GetPropIc, scratch1 as u8, 0, slot),
-                encode_abx(Opcode::Mov, scratch2 as u8, 0),
-                encode_abc(Opcode::Call, scratch1 as u8, 0, 0),
-            ];
-            let shift = prefix.len() as u32;
-            body.code.splice(0..0, prefix.iter().copied());
-            body.spans
-                .splice(0..0, core::iter::repeat_n(span, prefix.len()));
-            for handler in &mut body.handlers {
-                handler.try_start += shift;
-                handler.try_end += shift;
-                handler.handler_pc += shift;
-            }
-            return Ok(());
-        }
-        let derived = body.flags.has(ChunkFlags::DERIVED_CTOR);
-        if !derived {
-            let prefix = [
-                encode_abc(Opcode::GetPropIc, scratch1 as u8, 0, slot),
-                encode_abx(Opcode::Mov, scratch2 as u8, 0),
-                encode_abc(Opcode::Call, scratch1 as u8, 0, 0),
-            ];
-            body.code.splice(0..0, prefix.iter().copied());
-            body.spans
-                .splice(0..0, core::iter::repeat_n(span, prefix.len()));
-            for handler in &mut body.handlers {
-                handler.try_start += prefix.len() as u32;
-                handler.try_end += prefix.len() as u32;
-                handler.handler_pc += prefix.len() as u32;
-            }
-            return Ok(());
-        }
-        // Explicit derived constructor: stash the fields closure at entry, then
-        // initialize fields immediately after every `super(...)` result binds `this`.
-        let prefix = [encode_abc(Opcode::GetPropIc, scratch3 as u8, 0, slot)];
-        body.code.splice(0..0, prefix.iter().copied());
-        body.spans
-            .splice(0..0, core::iter::repeat_n(span, prefix.len()));
-        for handler in &mut body.handlers {
-            handler.try_start += 1;
-            handler.try_end += 1;
-            handler.handler_pc += 1;
-        }
+        let load = hidden_field_load(scratch3 as u8, atom_idx);
         let insert = [
             encode_abx(Opcode::Mov, scratch1 as u8, scratch3),
             encode_abx(Opcode::Mov, scratch2 as u8, 0),
             encode_abc(Opcode::Call, scratch1 as u8, 0, 0),
         ];
-        insert_fields_after_super(body, &insert, span)
+        if empty_derived {
+            let prefix = [
+                load[0],
+                load[1],
+                encode_abx(Opcode::Ext, ExtOp::SuperConstruct as u8, 0),
+                0,
+                insert[0],
+                insert[1],
+                insert[2],
+            ];
+            prepend_code(body, &prefix, span);
+            return Ok(());
+        }
+        if body.flags.has(ChunkFlags::DERIVED_CTOR) {
+            prepend_code(body, &load, span);
+            return insert_fields_after_super(body, &insert, span);
+        }
+        let prefix = [load[0], load[1], insert[0], insert[1], insert[2]];
+        prepend_code(body, &prefix, span);
+        Ok(())
     }
 
     pub(super) fn emit_bind_receiver(
@@ -682,28 +648,27 @@ impl<'a> Compiler<'a> {
         value: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        let atom = match key {
-            FieldKey::Literal(key) => return self.define_field(obj, key, value, span),
-            FieldKey::Computed(atom) => atom,
-        };
-        let mark = self.temp_mark();
-        let key_reg = self.alloc_temp(span)?;
-        self.load_name_to(atom, key_reg, span)?;
-        let end = self.new_label();
-        let prototype_label = self.new_label();
-        let proto_atom = self.atoms.intern("prototype");
-        let proto_str = self.alloc_temp(span)?;
-        self.emit_atom_key_const(proto_atom, proto_str, span)?;
-        let cmp = self.alloc_temp(span)?;
-        self.emit_abc(Opcode::StrictEq, cmp, key_reg, proto_str, span);
-        self.emit_jmp_if_true_label(cmp, prototype_label, span);
-        self.emit_abc(Opcode::SetElem, obj, key_reg, value, span);
-        self.emit_jmp_label(end, span);
-        self.bind_label(prototype_label);
-        let result = self.js_define_data_property(obj, key_reg, value, span);
-        self.bind_label(end);
-        self.free_temps(mark);
-        result
+        if let FieldKey::Literal(prop_key) = key
+            && matches!(prop_key, PropKey::Private(_))
+        {
+            return self.define_field(obj, prop_key, value, span);
+        }
+        match key {
+            FieldKey::Computed(atom) => {
+                let key_reg = self.local_binding_reg(atom)?;
+                self.js_define_data_property(obj, key_reg, value, span)
+            }
+            FieldKey::Literal(prop_key) => {
+                let atom = self.key_atom(prop_key)?;
+                let mark = self.temp_mark();
+                let key_reg = self.alloc_temp(span)?;
+                let result = self
+                    .emit_atom_key_const(atom, key_reg, span)
+                    .and_then(|_| self.js_define_data_property(obj, key_reg, value, span));
+                self.free_temps(mark);
+                result
+            }
+        }
     }
 
     fn define_field(
@@ -826,6 +791,39 @@ impl<'a> Compiler<'a> {
                 "computed key reached key_atom",
             )),
         }
+    }
+}
+
+fn push_chunk_atom(body: &mut ChunkBody, atom: Atom) -> Result<u16, JsError> {
+    if let Some(index) = body.atoms.iter().position(|&entry| entry == atom) {
+        return Ok(index as u16);
+    }
+    if body.atoms.len() >= u16::MAX as usize {
+        return Err(JsError::new(
+            ErrorKind::InternalError,
+            "class chunk table overflow",
+        ));
+    }
+    body.atoms.push(atom);
+    Ok((body.atoms.len() - 1) as u16)
+}
+
+fn hidden_field_load(dst: u8, atom_idx: u16) -> [u32; 2] {
+    [
+        encode_abx(Opcode::Ext, ExtOp::GetPrivate as u8, u16::from(dst)),
+        (atom_idx as u32) << 8,
+    ]
+}
+
+fn prepend_code(body: &mut ChunkBody, prefix: &[u32], span: Span) {
+    body.code.splice(0..0, prefix.iter().copied());
+    body.spans
+        .splice(0..0, core::iter::repeat_n(span, prefix.len()));
+    let shift = prefix.len() as u32;
+    for handler in &mut body.handlers {
+        handler.try_start += shift;
+        handler.try_end += shift;
+        handler.handler_pc += shift;
     }
 }
 
@@ -969,4 +967,34 @@ fn insert_fields_after_super(
     body.code = new_code;
     body.spans = new_spans;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    fn run(source: &str) -> String {
+        crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn derived_fields_ignore_base_return_and_custom_new_target() {
+        let base = "class A { constructor() { return { base: 1 }; } } class B extends A { field = 2; } var b = new B(); [b.base, b.field].join(',')";
+        assert_eq!(run(base), "1,2");
+        let target = "class A { constructor(v) { this.v = v; } } class B extends A { field = 2; } function C() {} var o = Reflect.construct(B, [5], C); [o.v, o.field, Object.getPrototypeOf(o) === C.prototype].join(',')";
+        assert_eq!(run(target), "5,2,true");
+    }
+
+    #[test]
+    fn static_fields_use_create_data_property() {
+        let src = "var log = []; class Base { static set x(v) { log.push('setter'); } static ro = 1; } Object.defineProperty(Base, 'ro', { value: 1, writable: false, configurable: false }); class C extends Base { static x = 2; static ro = 3; static ['k'] = 4; } var dx = Object.getOwnPropertyDescriptor(C, 'x'); var dro = Object.getOwnPropertyDescriptor(C, 'ro'); [dx.value, dx.writable, dx.enumerable, dx.configurable, dro.value, C.k, log.length].join(',')";
+        assert_eq!(run(src), "2,true,true,true,3,4,0");
+    }
+
+    #[test]
+    fn boa_class_try_matches_expected_checksum() {
+        let text = include_str!("../../../../scripts/hotpath/boa-cases.mjs");
+        let marker = "const classTrySource = `";
+        let start = text.find(marker).expect("classTry marker") + marker.len();
+        let end = start + text[start..].find('`').expect("classTry end");
+        assert_eq!(run(&text[start..end]), "433786746");
+    }
 }

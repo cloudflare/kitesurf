@@ -28,6 +28,14 @@ const FROM_ASYNC_PRELUDE: &str = r#"(function() {
   var asyncIteratorSymbol = Symbol.asyncIterator;
   var iteratorSymbol = Symbol.iterator;
   var IntrinsicArray = Array;
+  var constructIntrinsic = __ks_array_from_async_construct;
+  var intrinsicPromise = null;
+  function promiseCtor() {
+    if (intrinsicPromise === null) {
+      intrinsicPromise = __ks_array_from_async_intrinsic_promise();
+    }
+    return intrinsicPromise;
+  }
   var ObjectCtor = Object;
   var objectDefineProperty = Object.defineProperty;
   var objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -101,7 +109,7 @@ const FROM_ASYNC_PRELUDE: &str = r#"(function() {
   }
   function fromAsync(asyncItems, mapfn, thisArg) {
     var C = this;
-    var PromiseCtor = Promise;
+    var PromiseCtor = promiseCtor();
     return new PromiseCtor(function(resolve, reject) {
       var mapping = false;
       if (mapfn !== undefined) {
@@ -151,21 +159,6 @@ const FROM_ASYNC_PRELUDE: &str = r#"(function() {
         if (typeof returnMethod !== "function") {
           reject(error);
           return;
-        }
-        if (usingSync) {
-          var throwMethod;
-          try {
-            throwMethod = iterator.throw;
-          } catch (ignored) {
-            throwMethod = undefined;
-          }
-          if (typeof throwMethod === "function") {
-            try {
-              invoke(throwMethod, iterator, error);
-            } catch (ignored) {}
-            reject(error);
-            return;
-          }
         }
         var closeResult;
         try {
@@ -420,7 +413,7 @@ const FROM_ASYNC_PRELUDE: &str = r#"(function() {
       if (isIterable) {
         try {
           if (isConstructor(C)) {
-            A = Reflect.construct(C, []);
+            A = constructIntrinsic(C);
           } else {
             A = new IntrinsicArray(0);
           }
@@ -452,7 +445,7 @@ const FROM_ASYNC_PRELUDE: &str = r#"(function() {
       try {
         len = arrayLikeLength(asyncItems);
         if (isConstructor(C)) {
-          A = Reflect.construct(C, [len]);
+          A = constructIntrinsic(C, len);
         } else {
           A = new IntrinsicArray(len);
         }
@@ -517,6 +510,72 @@ fn from_async_function_length(
     Ok(Value::from_i32(count))
 }
 
+fn from_async_noop(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> R<Value> {
+    Ok(Value::UNDEFINED)
+}
+
+fn from_async_construct(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let target = arg(args, 0);
+    with_roots(vm, |vm| {
+        vm.root_temp(target);
+        if args.len() > 1 {
+            let len = arg(args, 1);
+            vm.root_temp(len);
+            crate::vm::construct_value_inner(vm, host, target, &[len])
+        } else {
+            crate::vm::construct_value_inner(vm, host, target, &[])
+        }
+    })
+}
+
+fn from_async_intrinsic_promise(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> R<Value> {
+    let init_atom = vm.atoms.intern("\0ks_promise_ctor_impl");
+    let init = vm
+        .global_binding(init_atom)
+        .filter(|binding| binding.defined)
+        .map_or(Value::UNDEFINED, |binding| binding.value);
+    let noop_atom = vm.atoms.intern("__ks_array_from_async_noop");
+    let noop = vm
+        .global_binding(noop_atom)
+        .map_or(Value::UNDEFINED, |binding| binding.value);
+    if init.as_object().is_none() || noop.as_object().is_none() {
+        return Err(err(ErrorKind::TypeError, "Promise constructor is missing"));
+    }
+    with_roots(vm, |vm| {
+        vm.root_temp(init);
+        vm.root_temp(noop);
+        let promise = vm.call_value(init, Value::UNDEFINED, &[noop], host)?;
+        vm.root_temp(promise);
+        let Some(promise_id) = promise.as_object() else {
+            return Err(err(ErrorKind::TypeError, "Promise constructor is missing"));
+        };
+        let constructor_atom = vm.atoms.intern("constructor");
+        let Some(proto) = vm.heap.header(promise_id).proto else {
+            return Err(err(ErrorKind::TypeError, "Promise constructor is missing"));
+        };
+        let ctor = get_property(vm, host, Value::from_object(proto), constructor_atom)?;
+        if ctor.as_object().is_none() {
+            return Err(err(ErrorKind::TypeError, "Promise constructor is missing"));
+        }
+        Ok(ctor)
+    })
+}
+
 pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Value) {
     let base = vm.enter_roots();
     let helper_atom = vm.atoms.intern("__ks_array_from_async_is_constructor");
@@ -528,6 +587,15 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Val
     let length_atom = vm.atoms.intern("__ks_array_from_async_function_length");
     let length_helper = vm.register_native(length_atom, from_async_function_length);
     vm.declare_global(length_atom, length_helper, true);
+    let noop_atom = vm.atoms.intern("__ks_array_from_async_noop");
+    let noop = vm.register_native(noop_atom, from_async_noop);
+    vm.declare_global(noop_atom, noop, true);
+    let construct_atom = vm.atoms.intern("__ks_array_from_async_construct");
+    let construct = vm.register_native(construct_atom, from_async_construct);
+    vm.declare_global(construct_atom, construct, true);
+    let promise_atom = vm.atoms.intern("__ks_array_from_async_intrinsic_promise");
+    let promise = vm.register_native(promise_atom, from_async_intrinsic_promise);
+    vm.declare_global(promise_atom, promise, true);
     let impl_fn = vm
         .eval_source(FROM_ASYNC_PRELUDE, host)
         .expect("Array.fromAsync prelude compiles");
@@ -563,4 +631,62 @@ fn array_from_async(
         }
         vm.call_value(impl_fn, this, args, host)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Engine;
+
+    #[test]
+    fn from_async_closes_sync_iterator_with_return_and_captures_intrinsics() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                r#"
+                var closeCall = "none";
+                var iterable = {
+                  [Symbol.iterator]: function() {
+                    return {
+                      next: function() { return { done: false, value: 1 }; },
+                      throw: function() { closeCall = "throw"; return {}; },
+                      return: function() { closeCall = "return"; return {}; }
+                    };
+                  }
+                };
+                var rejectMessage = "";
+                Array.fromAsync(iterable, function() { throw new Error("boom"); })
+                  .catch(function(error) { rejectMessage = error.message; });
+            "#,
+            )
+            .expect("sync iterator close");
+        assert_eq!(
+            engine
+                .eval_script("closeCall + ':' + rejectMessage")
+                .expect("close result"),
+            "return:boom"
+        );
+        let mut poisoned = Engine::new().expect("engine");
+        poisoned
+            .eval_script(
+                r#"
+                var promiseResult = "pending";
+                globalThis.Promise = function() { throw new Error("poisoned Promise"); };
+                Reflect.construct = function() { throw new Error("poisoned Reflect"); };
+                class Sub extends Array {}
+                Array.fromAsync([1, 2]).then(function(items) {
+                  promiseResult = items.join(",");
+                });
+                Array.fromAsync.call(Sub, [3, 4]).then(function(items) {
+                  promiseResult += "|" + items.join(",");
+                });
+            "#,
+            )
+            .expect("poisoned intrinsics");
+        assert_eq!(
+            poisoned
+                .eval_script("promiseResult")
+                .expect("intrinsic results"),
+            "1,2|3,4"
+        );
+    }
 }

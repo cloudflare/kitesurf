@@ -15,7 +15,7 @@ use crate::error::Span;
 use crate::parser::ast::*;
 use crate::value::Value;
 
-enum ModItem {
+pub(super) enum ModItem {
     Stmt(StmtId),
     DefaultExpr(ExprId),
     DefaultClass(ClassId, Option<Atom>),
@@ -30,23 +30,7 @@ impl<'a> Compiler<'a> {
         self.hoist_module(program, span)?;
         let default_atom = self.atoms.intern("*default*");
         let items = self.collect_module_items(program);
-        for item in items {
-            match item {
-                ModItem::Stmt(stmt) => {
-                    if !self.emit_module_var_decl(stmt, span)? {
-                        self.compile_stmt(stmt)?;
-                    }
-                }
-                ModItem::DefaultExpr(expr) => {
-                    self.emit_module_default_expr(expr, default_atom, span)?;
-                }
-                ModItem::DefaultClass(class, name) => {
-                    let target = name.unwrap_or(default_atom);
-                    self.emit_module_class(class, target, name, span)?;
-                }
-                ModItem::DefaultFunction | ModItem::Skip => {}
-            }
-        }
+        self.compile_module_items_with_using(&items, default_atom)?;
         let mark = self.temp_mark();
         let dst = self.alloc_temp(span)?;
         self.emit_undefined(dst, span);
@@ -196,7 +180,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn emit_module_default_expr(
+    pub(crate) fn emit_module_default_expr(
         &mut self,
         expr: ExprId,
         target: Atom,
@@ -214,7 +198,11 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_module_var_decl(&mut self, stmt_id: StmtId, span: Span) -> Result<bool, JsError> {
+    pub(crate) fn emit_module_var_decl(
+        &mut self,
+        stmt_id: StmtId,
+        span: Span,
+    ) -> Result<bool, JsError> {
         if stmt_id.is_none() {
             return Ok(false);
         }
@@ -420,7 +408,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn emit_module_class(
+    pub(crate) fn emit_module_class(
         &mut self,
         class: ClassId,
         target: Atom,

@@ -424,7 +424,12 @@ impl<'a> Compiler<'a> {
         self.emit_super_base(base, recv, site, span)?;
         Ok((recv, base, key, computed))
     }
-
+    fn super_uses_home(&self) -> bool {
+        matches!(
+            self.classify_super_site(),
+            SuperSite::ClassInstance | SuperSite::ClassStatic
+        )
+    }
     fn emit_super_member_get(
         &mut self,
         dst: u8,
@@ -432,11 +437,21 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        let (recv, base, key, computed) = self.emit_super_lvalue(property, span)?;
-        if computed {
-            self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
+        if let MemberProp::Ident(atom) = property
+            && self.super_uses_home()
+        {
+            let recv = self.alloc_temp(span)?;
+            self.emit_super_receiver(recv, span)?;
+            let idx = self.chunk_atom_idx(atom)?;
+            let payload = recv as u32 | ((idx as u32) << 8);
+            self.emit_ext(ExtOp::GetSuperProp, dst as u16, payload, span);
+        } else {
+            let (recv, base, key, computed) = self.emit_super_lvalue(property, span)?;
+            if computed {
+                self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
+            }
+            self.emit_reflect("get", dst, &[base, key, recv], span)?;
         }
-        self.emit_reflect("get", dst, &[base, key, recv], span)?;
         self.free_temps(mark);
         Ok(())
     }
@@ -462,12 +477,19 @@ impl<'a> Compiler<'a> {
         let has_spread = self.args_have_spread(args);
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + argc, span)?;
-        let (recv, super_base, key, computed) = self.emit_super_lvalue(property, span)?;
-        self.emit_mov(base + 1, recv, span);
-        if computed {
-            self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
+        if let MemberProp::Ident(_) = property
+            && self.super_uses_home()
+        {
+            self.emit_super_member_get(base, property, span)?;
+            self.emit_super_receiver(base + 1, span)?;
+        } else {
+            let (recv, super_base, key, computed) = self.emit_super_lvalue(property, span)?;
+            self.emit_mov(base + 1, recv, span);
+            if computed {
+                self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
+            }
+            self.emit_reflect("get", base, &[super_base, key, base + 1], span)?;
         }
-        self.emit_reflect("get", base, &[super_base, key, base + 1], span)?;
         for (index, &arg) in arg_ids.iter().enumerate() {
             let reg = base + 2 + index as u8;
             if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {

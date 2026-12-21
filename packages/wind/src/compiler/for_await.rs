@@ -178,6 +178,7 @@ impl<'a> Compiler<'a> {
 
         self.bind_label(loop_label);
         self.reset_prepared_using(using.as_ref(), span);
+        self.bind_label(try_start);
         let iter_mark = self.temp_mark();
         let result = self.alloc_temp(span)?;
         if kind == IterKind::Await {
@@ -209,7 +210,6 @@ impl<'a> Compiler<'a> {
             self.emit_ext(ExtOp::Await, val as u16, val as u32, span);
         }
 
-        self.bind_label(try_start);
         let assigned = self.assign_for_of_head(left, val, span, ctx);
         self.free_temps(iter_mark);
         if let Err(err) = assigned {
@@ -715,6 +715,24 @@ mod tests {
             String(closes);
             "#);
         assert_eq!(result, "1");
+    }
+
+    #[test]
+    fn for_of_closes_iterator_on_throwing_next() {
+        let result = run(r#"
+            var closes = 0;
+            var iterable = {};
+            iterable[Symbol.iterator] = function () {
+              return {
+                next: function () { throw new Error("next"); },
+                return: function () { closes += 1; return {}; }
+              };
+            };
+            var message = "";
+            try { for (var x of iterable) {} } catch (error) { message = error.message; }
+            closes + ":" + message;
+            "#);
+        assert_eq!(result, "1:next");
     }
 
     #[test]

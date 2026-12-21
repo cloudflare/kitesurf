@@ -8,6 +8,7 @@ use crate::atom::Atom;
 use crate::builtins::symbol::{SYMBOL_ASYNC_DISPOSE, SYMBOL_DISPOSE};
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, PendingHandler};
+use crate::compiler::module::ModItem;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -89,6 +90,65 @@ pub(super) fn collect_using_range_entries(
 }
 
 impl<'a> Compiler<'a> {
+    pub(crate) fn compile_module_items_with_using(
+        &mut self,
+        items: &[ModItem],
+        default_atom: Atom,
+    ) -> Result<(), JsError> {
+        let stmts: Vec<StmtId> = items
+            .iter()
+            .filter_map(|item| match item {
+                ModItem::Stmt(stmt) => Some(*stmt),
+                _ => None,
+            })
+            .collect();
+        let entries = collect_using_stmt_entries(self.arena, &stmts);
+        let span = stmts
+            .first()
+            .map(|&stmt| self.arena.stmt(stmt).span)
+            .unwrap_or_default();
+        let mut ctx = Ctx::default();
+        let enter = if entries.is_empty() {
+            None
+        } else {
+            Some(self.enter_using_scope(&mut ctx, &entries, span)?)
+        };
+        let result = self.compile_module_items_with_ctx(items, default_atom, span, &mut ctx);
+        if result.is_ok()
+            && let Some(enter) = enter
+        {
+            self.finish_using_scope(&mut ctx, enter, span)?;
+        }
+        result
+    }
+
+    fn compile_module_items_with_ctx(
+        &mut self,
+        items: &[ModItem],
+        default_atom: Atom,
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> Result<(), JsError> {
+        for item in items {
+            match item {
+                ModItem::Stmt(stmt) => {
+                    if !self.emit_module_var_decl(*stmt, span)? {
+                        self.compile_stmt_with(*stmt, ctx)?;
+                    }
+                }
+                ModItem::DefaultExpr(expr) => {
+                    self.emit_module_default_expr(*expr, default_atom, span)?;
+                }
+                ModItem::DefaultClass(class, name) => {
+                    let target = name.unwrap_or(default_atom);
+                    self.emit_module_class(*class, target, *name, span)?;
+                }
+                ModItem::DefaultFunction | ModItem::Skip => {}
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare_using_scope(
         &mut self,
         ctx: &mut Ctx,
@@ -777,5 +837,70 @@ mod tests {
             result;
             "#);
         assert_eq!(result, "disposed");
+    }
+
+    struct SourceLoader {
+        source: String,
+    }
+
+    impl crate::module::runtime::ModuleSourceLoader for SourceLoader {
+        fn resolve_specifier(
+            &mut self,
+            specifier: &str,
+            _referrer: Option<&str>,
+            _mod_type: Option<&str>,
+        ) -> Result<String, crate::error::JsError> {
+            Ok(specifier.to_owned())
+        }
+
+        fn load_source(
+            &mut self,
+            _url: &str,
+            _mod_type: Option<&str>,
+        ) -> Result<crate::module::runtime::ModuleSource, crate::error::JsError> {
+            Ok(crate::module::runtime::ModuleSource::Source(
+                self.source.clone(),
+            ))
+        }
+    }
+
+    #[test]
+    fn module_root_using_disposes_on_exit() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let mut runtime = crate::module::runtime::ModuleRuntime::new();
+        let mut loader = SourceLoader {
+            source: r#"
+                globalThis.log = [];
+                using r = { [Symbol.dispose]() { globalThis.log.push("disposed"); } };
+                globalThis.log.push("body");
+            "#
+            .to_owned(),
+        };
+        runtime
+            .load_and_evaluate(engine.realm_mut(), &mut loader, "entry.js")
+            .expect("module");
+        assert_eq!(
+            engine.eval_script("globalThis.log.join(',')").expect("log"),
+            "body,disposed"
+        );
+    }
+
+    #[test]
+    fn module_root_await_using_compiles_and_verifies() {
+        let mut atoms = crate::AtomTable::new();
+        let program = crate::parser::parse_module(
+            "await using r = { async [Symbol.asyncDispose]() {} };",
+            &mut atoms,
+        )
+        .expect("parse module");
+        let mut heap = crate::heap::Heap::new();
+        let mut chunks = crate::compiler::bytecode::ChunkArena::new();
+        let id = crate::compiler::compile_module(&program, &mut heap, &mut atoms, &mut chunks)
+            .expect("compile module");
+        let body = chunks
+            .get(id)
+            .and_then(|entry| entry.as_resident())
+            .expect("module body");
+        crate::compiler::verify_chunk(body).expect("verify module");
     }
 }

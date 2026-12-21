@@ -9,10 +9,10 @@ use crate::builtins::symbol::{
     SYMBOL_ASYNC_DISPOSE, SYMBOL_ASYNC_ITERATOR, SYMBOL_DISPOSE, SYMBOL_ITERATOR,
 };
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, SlabClass};
+use crate::heap::{FLAG_CALLABLE, FLAG_CTOR};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
-use crate::value::{ShapeId, SymbolId, Value};
+use crate::value::{SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
 const METHOD_FLAGS: PropertyFlags =
@@ -216,33 +216,48 @@ fn create_ctor(
     Ok(native)
 }
 
-fn iterator_ctor(
+const ITERATOR_CTOR_SOURCE: &str = r#"(function(oldIterator) {
+  "use strict";
+  var proto = oldIterator.prototype;
+  function Iterator() {
+    if (new.target === undefined || new.target === Iterator) {
+      throw new TypeError("Iterator is not callable or constructible");
+    }
+  }
+  var define = Object.defineProperty;
+  define(Iterator, "prototype", { value: proto, writable: false, enumerable: false, configurable: false });
+  define(Iterator, "name", { value: "Iterator", writable: false, enumerable: false, configurable: true });
+  define(Iterator, "length", { value: 0, writable: false, enumerable: false, configurable: true });
+  return Iterator;
+})"#;
+
+fn create_iterator_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
+    old_iterator: Value,
 ) -> Result<Value, JsError> {
-    let ctor_atom = vm.atoms.intern("Iterator");
-    let is_iter_ctor = vm.global_binding(ctor_atom).is_some_and(|binding| {
-        this.as_object().is_some() && this.as_object() == binding.value.as_object()
-    });
-    if !is_iter_ctor {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "Iterator is not callable or constructible",
-        ));
-    }
-    let proto_atom = vm.atoms.intern("prototype");
-    let proto = crate::vm::get_property(vm, host, this, proto_atom)?;
-    let proto_id = proto.as_object().or(vm.intrinsics.object_proto);
-    let object = crate::builtins::fresh_object(
-        vm,
-        ObjectKind::Ordinary,
-        SlabClass::Class3,
-        ShapeId::EMPTY,
-        proto_id,
-    );
-    Ok(Value::from_object(object))
+    let factory = vm.eval_source(ITERATOR_CTOR_SOURCE, host)?;
+    let base = vm.enter_roots();
+    vm.root_temp(factory);
+    vm.root_temp(old_iterator);
+    let outcome = (|| -> Result<Value, JsError> {
+        let ctor = vm.call_value(factory, Value::UNDEFINED, &[old_iterator], host)?;
+        vm.root_temp(ctor);
+        let atom = vm.atoms.intern("Iterator");
+        vm.declare_global(atom, ctor, true);
+        if let Some(global) = vm.global_object {
+            crate::builtins::object::define_data(
+                vm,
+                global,
+                atom,
+                ctor,
+                PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE),
+            )?;
+        }
+        Ok(ctor)
+    })();
+    vm.exit_roots(base);
+    outcome
 }
 
 fn proto_of(vm: &Vm, value: Value) -> Option<Value> {
@@ -434,7 +449,7 @@ pub(super) fn install_iterator_natives(
             async_gen_func_ctor,
             PropertyFlags::CONFIGURABLE,
         )?;
-        let iter_native = create_ctor(vm, host, "Iterator", iterator_ctor, proto, 0, true)?;
+        let iter_native = create_iterator_ctor(vm, host, iterator)?;
         vm.root_temp(iter_native);
         for &(name, wrapper, length) in &static_methods {
             let key = vm.atoms.intern(name);
@@ -449,4 +464,24 @@ pub(super) fn install_iterator_natives(
     })();
     vm.exit_roots(base);
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn iterator_constructor_rejects_direct_calls_and_construction() {
+        let source = r#"(() => {
+          var thrown = [];
+          try { new Iterator(); } catch (e) { thrown.push(e instanceof TypeError); }
+          try { new Iterator(1); } catch (e) { thrown.push(e instanceof TypeError); }
+          try { Iterator(); } catch (e) { thrown.push(e instanceof TypeError); }
+          class Sub extends Iterator {}
+          var sub = new Sub();
+          return [thrown.join(","), sub instanceof Sub, sub instanceof Iterator].join("|");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("iterator ctor"),
+            "true,true,true|true|true"
+        );
+    }
 }
