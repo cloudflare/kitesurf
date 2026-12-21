@@ -198,6 +198,13 @@ impl SinglePass<'_> {
     }
 
     pub(super) fn parse_assignment(&mut self) -> R<Ev> {
+        self.enter_depth()?;
+        let result = self.parse_assignment_inner();
+        self.leave_depth();
+        result
+    }
+
+    fn parse_assignment_inner(&mut self) -> R<Ev> {
         let fuse = if self.cond_top {
             self.cond_top = false;
             self.cond_target

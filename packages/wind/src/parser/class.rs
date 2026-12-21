@@ -55,7 +55,10 @@ impl Parser<'_> {
         self.strict = true;
         let name = self.parse_class_name(require_name)?;
         let heritage = if self.eat_kw(Kw::Extends)? {
-            self.parse_lhs_expression()?
+            self.push_depth(self.cur.span)?;
+            let heritage = self.parse_lhs_expression();
+            self.pop_depth();
+            heritage?
         } else {
             ExprId::NONE
         };

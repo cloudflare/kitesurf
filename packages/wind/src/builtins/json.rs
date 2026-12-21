@@ -386,7 +386,9 @@ fn contains_special(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
     visited: &mut Vec<ObjectId>,
+    depth: usize,
 ) -> R<bool> {
+    super::check_json_depth(depth)?;
     let Some(id) = value.as_object() else {
         return Ok(value.is_bigint());
     };
@@ -412,7 +414,7 @@ fn contains_special(
         let mut index = 0u64;
         while index < length {
             let item = get_element(vm, host, value, Value::from_number(index as f64))?;
-            if contains_special(vm, host, item, visited)? {
+            if contains_special(vm, host, item, visited, depth + 1)? {
                 return Ok(true);
             }
             index += 1;
@@ -427,7 +429,7 @@ fn contains_special(
             return Ok(true);
         }
         let item = get_element(vm, host, value, key)?;
-        if contains_special(vm, host, item, visited)? {
+        if contains_special(vm, host, item, visited, depth + 1)? {
             return Ok(true);
         }
     }
@@ -564,6 +566,7 @@ fn serialize_property(
     holder: Value,
     depth: usize,
 ) -> R<Option<String>> {
+    super::check_json_depth(depth)?;
     let mut value = holder_get(vm, host, holder, key)?;
     vm.root_temp(value);
     if value.is_object() || value.is_bigint() {
@@ -638,6 +641,7 @@ fn serialize_array(
     value: Value,
     depth: usize,
 ) -> R<String> {
+    super::check_json_depth(depth)?;
     let length = length_of(vm, host, value)?;
     if length == 0 {
         return Ok("[]".to_owned());
@@ -670,6 +674,7 @@ fn serialize_object(
     value: Value,
     depth: usize,
 ) -> R<String> {
+    super::check_json_depth(depth)?;
     let keys = if let Some(list) = state.property_list.clone() {
         list
     } else {
@@ -730,7 +735,7 @@ fn stringify_native(
         };
         let fast = replacer_fn.is_none()
             && property_list.is_none()
-            && !contains_special(vm, host, value, &mut Vec::new())?;
+            && !contains_special(vm, host, value, &mut Vec::new(), 0)?;
         if fast {
             let space = if gap.is_empty() {
                 None
@@ -827,7 +832,6 @@ mod tests {
         assert_eq!(eval("JSON.stringify(function(){})"), "undefined");
         assert_eq!(eval("JSON.stringify({a:1,b:2})"), r#"{"a":1,"b":2}"#);
     }
-
     #[test]
     fn reviver_walks_objects_arrays_and_deletes() {
         assert_eq!(eval("JSON.parse('{\"a\":1,\"b\":2}', function(k, v){ return k === 'a' ? v + 10 : v; }).a"), "11");
@@ -875,7 +879,6 @@ mod tests {
             "{\n1234567890\"a\": 1\n}"
         );
     }
-
     #[test]
     fn to_json_raw_json_and_errors() {
         assert_eq!(eval("JSON.stringify({a:{toJSON:function(k){ return k; }}})"), r#"{"a":"a"}"#);
@@ -968,6 +971,11 @@ mod tests {
         for input in ["", "01", "-01", "1.", "1e", "[1,]", "{\"a\":1,}", "{\"a\" 1}", "tru", "\"unterminated", "\"\u{0001}\"", "\"\\x41\"", "\"\\u12\"", "1,2"] {
             let error = json_parse_into_heap(input, &mut f.heap, &mut f.atoms, None, None).expect_err(input); assert_eq!(error.kind, ErrorKind::SyntaxError, "{input}");
         }
+    }
+    #[test]
+    fn stringify_rejects_deep_acyclic_nesting_with_range_error() {
+        let source = "var a = 1; for (var i = 0; i < 2000; i++) a = [a]; JSON.stringify(a)";
+        assert_eq!(eval_err(source), ErrorKind::RangeError);
     }
     #[test]
     fn stringify_formats_and_rejects_cycles_and_bigint() {

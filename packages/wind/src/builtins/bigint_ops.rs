@@ -207,33 +207,39 @@ fn shr_by_magnitude(x: &BigInt, amount: &BigUint) -> Result<BigInt, JsError> {
 }
 
 /// Wraps a BigInt to the signed `bits`-wide integer range.
-pub fn as_int_n(bits: u32, value: &BigInt) -> BigInt {
+pub fn as_int_n(bits: u32, value: &BigInt) -> Result<BigInt, JsError> {
     if bits == 0 {
-        return BigInt::ZERO;
+        return Ok(BigInt::ZERO);
     }
     if value.bits() < u64::from(bits) {
-        return value.clone();
+        return Ok(value.clone());
+    }
+    if u64::from(bits) > MAX_BIGINT_BITS {
+        return Err(range_error("Maximum BigInt size exceeded"));
     }
     let modulus = BigInt::from(1u8) << bits;
     let remainder = nonnegative_mod(value, &modulus);
     let threshold = BigInt::from(1u8) << (bits - 1);
-    if remainder >= threshold {
+    Ok(if remainder >= threshold {
         remainder - modulus
     } else {
         remainder
-    }
+    })
 }
 
 /// Wraps a BigInt to the unsigned `bits`-wide integer range.
-pub fn as_uint_n(bits: u32, value: &BigInt) -> BigInt {
+pub fn as_uint_n(bits: u32, value: &BigInt) -> Result<BigInt, JsError> {
     if bits == 0 {
-        return BigInt::ZERO;
+        return Ok(BigInt::ZERO);
     }
     if value.sign() != Sign::Minus && value.bits() <= u64::from(bits) {
-        return value.clone();
+        return Ok(value.clone());
+    }
+    if u64::from(bits) > MAX_BIGINT_BITS {
+        return Err(range_error("Maximum BigInt size exceeded"));
     }
     let modulus = BigInt::from(1u8) << bits;
-    nonnegative_mod(value, &modulus)
+    Ok(nonnegative_mod(value, &modulus))
 }
 
 fn nonnegative_mod(value: &BigInt, modulus: &BigInt) -> BigInt {
@@ -475,49 +481,81 @@ mod tests {
 
     #[test]
     fn width_wrapping_matches_ecma() {
-        assert_eq!(as_int_n(0, &int("1")), int("0"));
-        assert_eq!(as_int_n(1, &int("1")), int("-1"));
-        assert_eq!(as_int_n(3, &int("10")), int("2"));
-        assert_eq!(as_int_n(2, &int("0")), int("0"));
-        assert_eq!(as_int_n(2, &int("-123456789012345678901")), int("-1"));
-        assert_eq!(as_int_n(2, &int("-123456789012345678900")), int("0"));
-        assert_eq!(as_int_n(2, &int("123456789012345678901")), int("1"));
-        assert_eq!(as_int_n(64, &int("18446744073709551615")), int("-1"));
+        assert_eq!(as_int_n(0, &int("1")).unwrap(), int("0"));
+        assert_eq!(as_int_n(1, &int("1")).unwrap(), int("-1"));
+        assert_eq!(as_int_n(3, &int("10")).unwrap(), int("2"));
+        assert_eq!(as_int_n(2, &int("0")).unwrap(), int("0"));
         assert_eq!(
-            as_int_n(64, &int("9223372036854775808")),
+            as_int_n(2, &int("-123456789012345678901")).unwrap(),
+            int("-1")
+        );
+        assert_eq!(
+            as_int_n(2, &int("-123456789012345678900")).unwrap(),
+            int("0")
+        );
+        assert_eq!(
+            as_int_n(2, &int("123456789012345678901")).unwrap(),
+            int("1")
+        );
+        assert_eq!(
+            as_int_n(64, &int("18446744073709551615")).unwrap(),
+            int("-1")
+        );
+        assert_eq!(
+            as_int_n(64, &int("9223372036854775808")).unwrap(),
             int("-9223372036854775808")
         );
         assert_eq!(
             as_int_n(
                 200,
                 &int("0xcffffffffffffffffffffffffffffffffffffffffffffffffff")
-            ),
+            )
+            .unwrap(),
             int("-1")
         );
         assert_eq!(
             as_int_n(
                 200,
                 &int("0xc89e081df68b65fedb32cffea660e55df9605650a603ad5fc54")
-            ),
+            )
+            .unwrap(),
             int("-741470203160010616172516490008037905920749803227695190508460")
         );
-        assert_eq!(as_uint_n(0, &int("-2")), int("0"));
-        assert_eq!(as_uint_n(1, &int("-3")), int("1"));
-        assert_eq!(as_uint_n(1, &int("-2")), int("0"));
-        assert_eq!(as_uint_n(1, &int("3")), int("1"));
-        assert_eq!(as_uint_n(64, &int("-1")), int("18446744073709551615"));
+        assert_eq!(as_uint_n(0, &int("-2")).unwrap(), int("0"));
+        assert_eq!(as_uint_n(1, &int("-3")).unwrap(), int("1"));
+        assert_eq!(as_uint_n(1, &int("-2")).unwrap(), int("0"));
+        assert_eq!(as_uint_n(1, &int("3")).unwrap(), int("1"));
         assert_eq!(
-            as_uint_n(64, &int("18446744073709551615")),
+            as_uint_n(64, &int("-1")).unwrap(),
             int("18446744073709551615")
         );
-        assert_eq!(as_uint_n(1, &int("-123456789012345678901")), int("1"));
+        assert_eq!(
+            as_uint_n(64, &int("18446744073709551615")).unwrap(),
+            int("18446744073709551615")
+        );
+        assert_eq!(
+            as_uint_n(1, &int("-123456789012345678901")).unwrap(),
+            int("1")
+        );
         assert_eq!(
             as_uint_n(
                 200,
                 &int("0xbffffffffffffffffffffffffffffffffffffffffffffffffff")
-            ),
+            )
+            .unwrap(),
             int("1606938044258990275541962092341162602522202993782792835301375")
         );
+    }
+
+    #[test]
+    fn width_ops_reject_oversized_bits() {
+        assert_eq!(
+            as_uint_n(u32::MAX, &int("-1")).unwrap_err().kind,
+            ErrorKind::RangeError
+        );
+        assert_eq!(as_int_n(u32::MAX, &int("-1")).unwrap(), int("-1"));
+        let error = crate::eval_fresh("BigInt.asUintN(4294967295, -1n)").expect_err("width");
+        assert_eq!(error.kind, ErrorKind::RangeError);
     }
 
     #[test]

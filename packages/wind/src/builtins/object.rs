@@ -7,7 +7,6 @@ use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{
     ElementsKind, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjHeader, ObjectKind, SlabClass,
-    SparseElements,
 };
 use crate::host::{HostHooks, PropDesc};
 use crate::realm::Realm;
@@ -283,17 +282,16 @@ fn sync_array_length(vm: &mut Vm, id: ObjectId, len: u32) {
     if h.shape != ShapeId::DICT { return; }
     if let Some(dict) = vm.heap.dicts.get_raw_mut(h.aux) && let Some(e) = dict.get_mut(atom) { e.value = Value::from_number(f64::from(len)); }
 }
-const MAX_ARRAY_LEN: u32 = 1_000_000;
+const MAX_ARRAY_LEN: u32 = crate::builtins::MAX_DENSE_ARRAY_LEN;
 fn sparse_for_length(vm: &mut Vm, id: ObjectId, len: u32) {
     let existing = vm.heap.elements_of(id);
-    let mut map = SparseElements::default();
-    for i in 0..len { map.insert(i, existing.and_then(|e| vm.heap.elements.get_elem(e, i)).unwrap_or(Value::EMPTY)); }
-    if let Some(e) = existing { if let Some(kind) = vm.heap.elements.get_mut(e) { *kind = ElementsKind::Sparse(map); } }
-    else { let e = vm.heap.alloc_elements(ElementsKind::Sparse(map)); let mut h = vm.heap.header(id); h.elements = Some(e); vm.heap.set_header(id, &h); }
+    if let Some(e) = existing { if let Some(kind) = vm.heap.elements.get_mut(e) { kind.make_sparse(len); } }
+    else { let e = vm.heap.alloc_elements(ElementsKind::Empty.into_sparse(len)); let mut h = vm.heap.header(id); h.elements = Some(e); vm.heap.set_header(id, &h); }
     bump_proto(vm, id);
 }
 fn fit_array_values(data: &mut Vec<Value>, len: u32) { if data.len() < len as usize { data.resize(len as usize, Value::EMPTY); } else { data.truncate(len as usize); } }
 fn size_array_storage(vm: &mut Vm, id: ObjectId, len: u32) {
+    if len > MAX_ARRAY_LEN { sparse_for_length(vm, id, len); return; }
     let mut h = vm.heap.header(id);
     let elements = match h.elements { Some(e) => e, None => { let e = vm.heap.alloc_elements(ElementsKind::PackedValues(vec![Value::EMPTY; len as usize])); h.elements = Some(e); vm.heap.set_header(id, &h); bump_proto(vm, id); return; } };
     if let Some(kind) = vm.heap.elements.get_mut(elements) {
@@ -335,6 +333,7 @@ fn define_array_length(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<
     let new_writable = merged.flags.is_writable();
     let flags = if new_writable { WRITE } else { PropertyFlags::NONE };
     if new_len > current_len && new_len > MAX_ARRAY_LEN {
+        sparse_for_length(vm, id, new_len);
         store_entry(vm, id, atom, OwnEntry { flags, value: Value::from_number(f64::from(new_len)), setter: Value::UNDEFINED })?;
         return Ok(true);
     }
@@ -348,7 +347,7 @@ fn define_array_length(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<
                     ElementsKind::PackedI32(data) => data.truncate(final_len as usize),
                     ElementsKind::PackedF64(data) => data.truncate(final_len as usize),
                     ElementsKind::PackedValues(data) => data.truncate(final_len as usize),
-                    ElementsKind::Sparse(map) => map.retain(|k, _| *k < final_len),
+                    ElementsKind::Sparse(map) => { map.retain(|k, _| *k < final_len); map.set_length(final_len); }
                     ElementsKind::Empty => {}
                 }
             }

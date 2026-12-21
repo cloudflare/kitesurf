@@ -478,9 +478,9 @@ fn write_sorted_values(
         .filter(|&id| dense_mutable(vm, id) && !elements_have_holes(vm, id))
         && let Ok(len32) = u32::try_from(len)
     {
-        let mut full: Vec<Value> = Vec::with_capacity(len32 as usize);
+        let mut full: Vec<Value> = Vec::with_capacity(len32.min(4096) as usize);
         full.extend_from_slice(values);
-        full.resize(len32 as usize, Value::EMPTY);
+        full.resize(len32.min(MAX_DENSE_ARRAY_LEN) as usize, Value::EMPTY);
         crate::builtins::set_array_values(vm, id, &full);
         return Ok(());
     }
@@ -523,6 +523,9 @@ pub(super) fn slice_to_array(
             })
     {
         return array_from_kind(vm, sliced);
+    }
+    if end.saturating_sub(start) > MAX_ARRAY_MATERIALIZE_LEN {
+        return Err(err(ErrorKind::RangeError, "invalid array length"));
     }
     with_roots(vm, |vm| {
         vm.root_temp(target);
@@ -720,10 +723,10 @@ pub(super) fn reversed(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let len = length_of(vm, host, this)?;
-        if len > u64::from(u32::MAX) {
+        if len > MAX_ARRAY_MATERIALIZE_LEN {
             return Err(err(ErrorKind::RangeError, "invalid array length"));
         }
-        let mut values: Vec<Value> = Vec::with_capacity(len as usize);
+        let mut values: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
         for offset in 0..len {
             let value = get_at(vm, host, this, len - 1 - offset)?;
             vm.root_temp(value);
@@ -748,10 +751,10 @@ pub(super) fn sorted(
         vm.root_temp(this);
         vm.root_temp(comparator);
         let len = length_of(vm, host, this)?;
-        if len > u64::from(u32::MAX) {
+        if len > MAX_ARRAY_MATERIALIZE_LEN {
             return Err(err(ErrorKind::RangeError, "invalid array length"));
         }
-        let mut values: Vec<Value> = Vec::with_capacity(len as usize);
+        let mut values: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
         for index in 0..len {
             let value = get_at(vm, host, this, index)?;
             vm.root_temp(value);
@@ -788,11 +791,11 @@ pub(super) fn spliced(
             return Err(err(ErrorKind::TypeError, "invalid array length"));
         }
         let new_len_u64 = new_len_u128 as u64;
-        if new_len_u64 > u64::from(u32::MAX) {
+        if new_len_u64 > MAX_ARRAY_MATERIALIZE_LEN {
             return Err(err(ErrorKind::RangeError, "invalid array length"));
         }
         let new_len = new_len_u64 as u32;
-        let mut values: Vec<Value> = Vec::with_capacity(new_len as usize);
+        let mut values: Vec<Value> = Vec::with_capacity(new_len.min(4096) as usize);
         for index in 0..start {
             let value = get_at(vm, host, this, index)?;
             vm.root_temp(value);
@@ -826,12 +829,12 @@ pub(super) fn with_index(
         if relative < 0 || relative >= len as i64 {
             return Err(err(ErrorKind::RangeError, "invalid array index"));
         }
-        if len > u64::from(u32::MAX) {
+        if len > MAX_ARRAY_MATERIALIZE_LEN {
             return Err(err(ErrorKind::RangeError, "invalid array length"));
         }
         let value = arg(args, 1);
         vm.root_temp(value);
-        let mut values: Vec<Value> = Vec::with_capacity(len as usize);
+        let mut values: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
         for index in 0..len {
             let element = if index == relative as u64 {
                 value

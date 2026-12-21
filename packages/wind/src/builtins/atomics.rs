@@ -243,10 +243,7 @@ fn element_value(vm: &mut Vm, kind: TypedArrayKind, raw: u64) -> R<Value> {
 
 fn low_bits(big: &BigInt) -> u64 {
     bigint_ops::as_uint_n(64, big)
-        .to_u64_digits()
-        .1
-        .first()
-        .copied()
+        .map(|masked| masked.to_u64_digits().1.first().copied().unwrap_or(0))
         .unwrap_or(0)
 }
 

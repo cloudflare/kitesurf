@@ -575,10 +575,7 @@ pub(crate) fn typed_array_set_numeric(
     let element = if kind.is_bigint() {
         let big = to_bigint_set(vm, host, value)?;
         let raw = crate::builtins::bigint_ops::as_uint_n(64, &big)
-            .to_u64_digits()
-            .1
-            .first()
-            .copied()
+            .map(|masked| masked.to_u64_digits().1.first().copied().unwrap_or(0))
             .unwrap_or(0);
         if kind == TypedArrayKind::BigInt64 {
             TypedElement::BigInt(raw as i64)

@@ -625,10 +625,7 @@ fn to_primitive_number(vm: &mut Vm, value: Value) -> R<Value> {
 
 fn bigint_element(kind: Kind, big: &BigInt) -> TypedElement {
     let raw = bigint_ops::as_uint_n(64, big)
-        .to_u64_digits()
-        .1
-        .first()
-        .copied()
+        .map(|masked| masked.to_u64_digits().1.first().copied().unwrap_or(0))
         .unwrap_or(0);
     if kind == Kind::BigInt64 {
         TypedElement::BigInt(raw as i64)

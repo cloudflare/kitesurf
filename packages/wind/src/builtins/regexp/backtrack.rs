@@ -15,6 +15,7 @@ use crate::value::StringId;
 
 const MAX_REPEAT: u32 = 64;
 const MAX_STEPS: usize = 2_000_000;
+const MAX_OWN_REGEX_INSTS: usize = 65_536;
 
 const FLAG_HAS_INDICES: u16 = RegExpFlags::HAS_INDICES;
 const FLAG_IGNORE_CASE: u16 = RegExpFlags::IGNORE_CASE;
@@ -96,7 +97,7 @@ impl OwnRegex {
         }
         let mut compiler = Compiler { insts: Vec::new() };
         compiler.emit(&root, &lookup)?;
-        compiler.insts.push(Inst::Match);
+        compiler.push(Inst::Match)?;
         let named_groups: Vec<(Box<str>, u32)> = parser
             .named
             .into_iter()
@@ -514,13 +515,21 @@ struct Compiler {
 }
 
 impl Compiler {
+    fn push(&mut self, inst: Inst) -> Option<()> {
+        if self.insts.len() >= MAX_OWN_REGEX_INSTS {
+            return None;
+        }
+        self.insts.push(inst);
+        Some(())
+    }
+
     fn emit(&mut self, node: &Node, lookup: &HashMap<&str, Vec<usize>>) -> Option<()> {
         match node {
             Node::Empty => {}
-            Node::Char(unit) => self.insts.push(Inst::Char(*unit)),
-            Node::Any => self.insts.push(Inst::Any),
-            Node::Start => self.insts.push(Inst::Start),
-            Node::End => self.insts.push(Inst::End),
+            Node::Char(unit) => self.push(Inst::Char(*unit))?,
+            Node::Any => self.push(Inst::Any)?,
+            Node::Start => self.push(Inst::Start)?,
+            Node::End => self.push(Inst::End)?,
             Node::Sequence(items) => {
                 for item in items {
                     self.emit(item, lookup)?;
@@ -534,11 +543,11 @@ impl Compiler {
                         break;
                     }
                     let split = self.insts.len();
-                    self.insts.push(Inst::Split(0, 0));
+                    self.push(Inst::Split(0, 0))?;
                     let first = self.insts.len();
                     self.emit(alternative, lookup)?;
                     let jump = self.insts.len();
-                    self.insts.push(Inst::Jmp(0));
+                    self.push(Inst::Jmp(0))?;
                     jumps.push(jump);
                     let second = self.insts.len();
                     self.insts[split] = Inst::Split(first, second);
@@ -550,11 +559,11 @@ impl Compiler {
             }
             Node::Group { index, body } => {
                 if let Some(group) = index {
-                    self.insts.push(Inst::SaveStart(*group));
+                    self.push(Inst::SaveStart(*group))?;
                 }
                 self.emit(body, lookup)?;
                 if let Some(group) = index {
-                    self.insts.push(Inst::SaveEnd(*group));
+                    self.push(Inst::SaveEnd(*group))?;
                 }
             }
             Node::Quantifier {
@@ -568,16 +577,16 @@ impl Compiler {
                     return None;
                 }
                 for _ in 0..*min {
-                    self.emit_clear(*clear);
+                    self.emit_clear(*clear)?;
                     self.emit(body, lookup)?;
                 }
                 match max {
                     Some(max) => {
                         for _ in *min..*max {
                             let split = self.insts.len();
-                            self.insts.push(Inst::Split(0, 0));
+                            self.push(Inst::Split(0, 0))?;
                             let body_start = self.insts.len();
-                            self.emit_clear(*clear);
+                            self.emit_clear(*clear)?;
                             self.emit(body, lookup)?;
                             let after = self.insts.len();
                             self.insts[split] = if *greedy {
@@ -589,11 +598,11 @@ impl Compiler {
                     }
                     None => {
                         let loop_start = self.insts.len();
-                        self.insts.push(Inst::Split(0, 0));
+                        self.push(Inst::Split(0, 0))?;
                         let body_start = self.insts.len();
-                        self.emit_clear(*clear);
+                        self.emit_clear(*clear)?;
                         self.emit(body, lookup)?;
-                        self.insts.push(Inst::Jmp(loop_start));
+                        self.push(Inst::Jmp(loop_start))?;
                         let after = self.insts.len();
                         self.insts[loop_start] = if *greedy {
                             Inst::Split(body_start, after)
@@ -605,15 +614,28 @@ impl Compiler {
             }
             Node::Backref(name) => {
                 let groups = lookup.get(name.as_str())?;
-                self.insts.push(Inst::Backref(groups.clone()));
+                self.push(Inst::Backref(groups.clone()))?;
             }
         }
         Some(())
     }
 
-    fn emit_clear(&mut self, clear: Option<(usize, usize)>) {
+    fn emit_clear(&mut self, clear: Option<(usize, usize)>) -> Option<()> {
         if let Some((first, last)) = clear {
-            self.insts.push(Inst::Clear(first, last));
+            self.push(Inst::Clear(first, last))?;
         }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_repeat_expansion_hits_instruction_budget() {
+        let pattern = "(((a{64}){64}){64}){64}(?:(?<x>a)|(?<x>b))\\k<x>";
+        let units: Vec<u16> = pattern.encode_utf16().collect();
+        assert!(OwnRegex::compile(&units, RegExpFlags(0)).is_none());
     }
 }

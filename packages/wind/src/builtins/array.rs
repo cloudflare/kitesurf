@@ -13,8 +13,9 @@ mod ops;
 
 use super::array_ops;
 use super::{
-    FALSE, R, TRUE, alloc_proto, arg, array_len, array_with_len, ctor, ensure_elements, err,
-    fresh_object, make_array, make_array_owned, method, to_bool, to_num, with_roots,
+    FALSE, MAX_ARRAY_MATERIALIZE_LEN, MAX_DENSE_ARRAY_LEN, R, TRUE, alloc_proto, arg, array_len,
+    array_with_len, ctor, ensure_elements, err, fresh_object, make_array, make_array_owned, method,
+    to_bool, to_num, with_roots,
 };
 use crate::atom::Atom;
 use crate::builtins::symbol::{
@@ -22,7 +23,7 @@ use crate::builtins::symbol::{
     SYMBOL_UNSCOPABLES,
 };
 use crate::error::ErrorKind;
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind, SlabClass};
+use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind, SlabClass, SparseElements};
 use crate::host::HostHooks;
 use crate::realm::Realm;
 use crate::shape::PropertyFlags;
@@ -437,18 +438,20 @@ pub(super) fn write_length(
         }
         let length = length as u32;
         let header = vm.heap.header(id);
-        let needs_holes = match header.elements {
+        let needs_elements = match header.elements {
             Some(elements) => match vm.heap.elements.get_mut(elements) {
                 Some(kind) => resize_array_kind(kind, length),
                 None => length > 0,
             },
             None => length > 0,
         };
-        if needs_holes {
-            let holes = vm.heap.alloc_elements(ElementsKind::PackedValues(vec![
-                Value::EMPTY;
-                length as usize
-            ]));
+        if needs_elements {
+            let kind = if length > MAX_DENSE_ARRAY_LEN {
+                ElementsKind::Sparse(SparseElements::with_len(length))
+            } else {
+                ElementsKind::PackedValues(vec![Value::EMPTY; length as usize])
+            };
+            let holes = vm.heap.alloc_elements(kind);
             let mut header = vm.heap.header(id);
             header.elements = Some(holes);
             vm.heap.set_header(id, &header);
@@ -470,6 +473,10 @@ pub(super) fn write_length(
 }
 
 fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
+    if length > MAX_DENSE_ARRAY_LEN {
+        kind.make_sparse(length);
+        return false;
+    }
     match kind {
         ElementsKind::PackedI32(data) => {
             if length as usize <= data.len() {
@@ -499,6 +506,7 @@ fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
         }
         ElementsKind::Sparse(map) => {
             map.retain(|key, _| *key < length);
+            map.set_length(length);
             false
         }
         ElementsKind::Empty => length > 0,
@@ -633,7 +641,10 @@ fn array_push(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
             && let Some(id) = this.as_object().filter(|&id| dense_mutable(vm, id))
         {
             let len = array_len(vm, id);
-            if proto_range_clear(vm, id, len, count32)
+            if len
+                .checked_add(count32)
+                .is_some_and(|total| total <= MAX_DENSE_ARRAY_LEN)
+                && proto_range_clear(vm, id, len, count32)
                 && let Some(elements) = ensure_elements(vm, id)
                 && let Some(kind) = vm.heap.elements.get_mut(elements)
                 && let Some(len) = array_ops::push_dense(kind, args)
@@ -738,6 +749,7 @@ fn array_unshift(
         {
             let len = array_len(vm, id);
             if let Some(total) = len.checked_add(count32)
+                && total <= MAX_DENSE_ARRAY_LEN
                 && proto_range_clear(vm, id, 0, total)
                 && let Some(elements) = ensure_elements(vm, id)
                 && let Some(kind) = vm.heap.elements.get_mut(elements)

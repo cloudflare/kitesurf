@@ -1,7 +1,6 @@
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
-
 //! Direct-to-heap JSON parsing and SWAR/SIMD-escaped JSON serialization.
 use memchr::memchr2;
 use crate::atom::{Atom, AtomTable};
@@ -22,8 +21,7 @@ pub struct JsonSource {
 #[rustfmt::skip]
 impl JsonSource {
     fn new(owner: ObjectId, key: String, value: Value, source: String) -> Self {
-        Self { owner, key, value, source }
-    }
+        Self { owner, key, value, source } }
 }
 /// Source text table collected by [`json_parse_into_heap_with_sources`].
 #[derive(Default)]
@@ -647,6 +645,7 @@ impl Serializer<'_> {
         self.newline_indent(depth + 1);
     }
     fn write_value(&mut self, value: Value, ctx: &Ctx<'_>, depth: usize) -> Result<bool, JsError> {
+        super::check_json_depth(depth)?;
         if value.is_undefined() || value.is_symbol() {
             return Ok(false);
         }
@@ -680,6 +679,7 @@ impl Serializer<'_> {
         }
     }
     fn write_object(&mut self, id: ObjectId, ctx: &Ctx<'_>, depth: usize) -> Result<bool, JsError> {
+        super::check_json_depth(depth)?;
         let header = ctx.heap.header(id);
         if is_callable(&header) {
             return Ok(false);

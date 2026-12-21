@@ -4,14 +4,55 @@
 
 //! Indexed elements storage with unboxed numeric fast paths and promotion.
 
+use core::ops::{Deref, DerefMut};
+
 use hashbrown::HashMap;
 use rustc_hash::FxBuildHasher;
 
 use super::arena::Arena;
+use crate::builtins::MAX_DENSE_ARRAY_LEN;
 use crate::value::{ElementsId, Value};
 
-/// Sparse elements map keyed by array index.
-pub type SparseElements = HashMap<u32, Value, FxBuildHasher>;
+/// Sparse elements map keyed by array index plus the logical array length.
+#[derive(Clone, Debug, Default)]
+pub struct SparseElements {
+    entries: HashMap<u32, Value, FxBuildHasher>,
+    length: u32,
+}
+
+impl SparseElements {
+    /// Creates an empty sparse map with a logical array length.
+    pub fn with_len(length: u32) -> Self {
+        Self {
+            entries: HashMap::default(),
+            length,
+        }
+    }
+
+    /// Returns the logical array length.
+    pub fn length(&self) -> u32 {
+        self.length
+    }
+
+    /// Updates the logical array length.
+    pub fn set_length(&mut self, length: u32) {
+        self.length = length;
+    }
+}
+
+impl Deref for SparseElements {
+    type Target = HashMap<u32, Value, FxBuildHasher>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl DerefMut for SparseElements {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
+    }
+}
 
 /// Indexed elements storage with unboxed numeric fast paths.
 #[derive(Clone, Debug)]
@@ -30,6 +71,10 @@ pub enum ElementsKind {
 
 fn insert_value_at(data: &mut Vec<Value>, index: u32, value: Value) {
     let position = index as usize;
+    debug_assert!(position < MAX_DENSE_ARRAY_LEN as usize);
+    if position >= MAX_DENSE_ARRAY_LEN as usize {
+        return;
+    }
     if let Some(slot) = data.get_mut(position) {
         *slot = value;
         return;
@@ -59,7 +104,7 @@ impl ElementsKind {
             Self::PackedI32(data) => data.len() as u32,
             Self::PackedF64(data) => data.len() as u32,
             Self::PackedValues(data) => data.len() as u32,
-            Self::Sparse(map) => map.len() as u32,
+            Self::Sparse(map) => map.length(),
         }
     }
 
@@ -85,16 +130,17 @@ impl ElementsKind {
     #[inline]
     pub fn set(&mut self, index: u32, value: Value) {
         let position = index as usize;
+        let in_dense = position < MAX_DENSE_ARRAY_LEN as usize;
         match self {
-            Self::PackedF64(data) if value.is_number() && position <= data.len() => {
+            Self::PackedF64(data) if in_dense && value.is_number() && position <= data.len() => {
                 Self::set_f64(data, index, value.as_f64().unwrap_or(f64::NAN));
                 return;
             }
-            Self::PackedI32(data) if value.is_i32() && position <= data.len() => {
+            Self::PackedI32(data) if in_dense && value.is_i32() && position <= data.len() => {
                 Self::set_i32(data, index, value.as_i32_unchecked());
                 return;
             }
-            Self::PackedValues(data) if position <= data.len() => {
+            Self::PackedValues(data) if in_dense && position <= data.len() => {
                 if position == data.len() {
                     data.push(value);
                 } else {
@@ -109,6 +155,10 @@ impl ElementsKind {
 
     #[inline(never)]
     fn set_slow(&mut self, index: u32, value: Value) {
+        if index >= MAX_DENSE_ARRAY_LEN {
+            self.set_sparse(index, value);
+            return;
+        }
         match self {
             Self::Empty => self.set_from_empty(index, value),
             Self::PackedI32(data) => {
@@ -138,8 +188,62 @@ impl ElementsKind {
             Self::PackedValues(data) => insert_value_at(data, index, value),
             Self::Sparse(map) => {
                 map.insert(index, value);
+                if index >= map.length() {
+                    map.set_length(index.saturating_add(1));
+                }
             }
         }
+    }
+
+    fn set_sparse(&mut self, index: u32, value: Value) {
+        let length = self.len().max(index.saturating_add(1));
+        let old = core::mem::replace(self, Self::Empty);
+        let mut next = old.into_sparse(length);
+        if let Self::Sparse(map) = &mut next {
+            map.insert(index, value);
+        }
+        *self = next;
+    }
+
+    /// Converts dense storage into a sparse map with a logical array length.
+    pub fn into_sparse(self, length: u32) -> Self {
+        let mut map = SparseElements::with_len(length);
+        match self {
+            Self::Empty => {}
+            Self::PackedI32(data) => {
+                for (index, value) in data.into_iter().enumerate() {
+                    if (index as u32) < length {
+                        map.entries.insert(index as u32, Value::from_i32(value));
+                    }
+                }
+            }
+            Self::PackedF64(data) => {
+                for (index, value) in data.into_iter().enumerate() {
+                    if (index as u32) < length {
+                        map.entries.insert(index as u32, Value::from_f64(value));
+                    }
+                }
+            }
+            Self::PackedValues(data) => {
+                for (index, value) in data.into_iter().enumerate() {
+                    if (index as u32) < length && !value.is_empty() {
+                        map.entries.insert(index as u32, value);
+                    }
+                }
+            }
+            Self::Sparse(mut old) => {
+                old.entries.retain(|key, _| *key < length);
+                old.length = length;
+                return Self::Sparse(old);
+            }
+        }
+        Self::Sparse(map)
+    }
+
+    /// Replaces dense storage with a sparse map preserving entries below `length`.
+    pub fn make_sparse(&mut self, length: u32) {
+        let old = core::mem::replace(self, Self::Empty);
+        *self = old.into_sparse(length);
     }
 
     fn set_i32(data: &mut Vec<i32>, index: u32, value: i32) {

@@ -197,6 +197,13 @@ impl Parser<'_> {
     }
 
     pub(crate) fn parse_new_expression(&mut self) -> Result<ExprId, JsError> {
+        self.push_depth(self.cur.span)?;
+        let res = self.parse_new_expression_inner();
+        self.pop_depth();
+        res
+    }
+
+    fn parse_new_expression_inner(&mut self) -> Result<ExprId, JsError> {
         let new_tok = self.bump()?;
         if self.at_punct(Punct::Dot) {
             self.bump()?;
@@ -285,5 +292,27 @@ mod tests {
             eval_fresh("({ x: { y: 3 } })?.x.y").expect("optional chain value"),
             "3"
         );
+    }
+
+    #[test]
+    fn parser_depth_guards_reject_deep_recursion() {
+        use crate::error::ErrorKind;
+        let new_source = format!("{}Object", "new ".repeat(5000));
+        let error = eval_fresh(&new_source).expect_err("new depth");
+        assert_eq!(error.kind, ErrorKind::SyntaxError);
+        let unary = "!".repeat(5000) + "1";
+        let eval_source = format!("(0, eval)({unary:?})");
+        let error = eval_fresh(&eval_source).expect_err("unary depth");
+        assert_eq!(error.kind, ErrorKind::SyntaxError);
+        let parens = format!("{}1{}", "(".repeat(5000), ")".repeat(5000));
+        let error = eval_fresh(&parens).expect_err("paren depth");
+        assert_eq!(error.kind, ErrorKind::SyntaxError);
+        let class_source = format!(
+            "var C = {}Object {};",
+            "class extends ".repeat(300),
+            "{}".repeat(300)
+        );
+        let error = eval_fresh(&class_source).expect_err("class heritage depth");
+        assert_eq!(error.kind, ErrorKind::SyntaxError);
     }
 }

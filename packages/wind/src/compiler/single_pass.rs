@@ -35,6 +35,9 @@ use lexer::{IdentCache, Kw, Lexer, P, Tk, Token};
 /// Internal bailout marker; any failure re-runs the full AST pipeline.
 pub(super) type R<T> = Result<T, ()>;
 
+/// Maximum recursive expression depth before the single-pass compiler bails.
+const MAX_SINGLE_PASS_DEPTH: u16 = 128;
+
 /// Compiles a sloppy script with the single-pass fast path, or returns `None`.
 pub fn try_compile_script_single_pass(
     source: &str,
@@ -82,6 +85,7 @@ pub(super) struct SinglePass<'a> {
     dst_stack: Vec<Option<u8>>,
     fresh_stack: Vec<Option<u8>>,
     const_values: FxHashMap<u32, ops::CV>,
+    depth: u16,
 }
 
 impl<'a> SinglePass<'a> {
@@ -129,6 +133,7 @@ impl<'a> SinglePass<'a> {
             dst_stack: Vec::new(),
             fresh_stack: Vec::new(),
             const_values: FxHashMap::default(),
+            depth: 0,
         })
     }
 
@@ -138,6 +143,18 @@ impl<'a> SinglePass<'a> {
             self.chunks.push(body);
         }
         Ok(root)
+    }
+
+    pub(super) fn enter_depth(&mut self) -> R<()> {
+        if self.depth >= MAX_SINGLE_PASS_DEPTH {
+            return Err(());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    pub(super) fn leave_depth(&mut self) {
+        self.depth -= 1;
     }
 
     pub(super) fn checkpoint(&self) -> (Lexer<'a>, Token, Option<Token>) {

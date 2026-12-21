@@ -249,16 +249,21 @@ fn array_map(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
         vm.root_temp(this_arg);
         let len = length_of(vm, host, this)?;
         require_callable(vm, callback)?;
+        if len > MAX_ARRAY_MATERIALIZE_LEN {
+            return Err(err(ErrorKind::RangeError, "invalid array length"));
+        }
         let species = species_info(vm, host, this)?;
         let target = construct_species(vm, host, species, len)?;
         if let Some(value) = target {
             vm.root_temp(value);
         }
         let mut results = if target.is_none() {
-            if len > u64::from(u32::MAX) {
-                return Err(err(ErrorKind::RangeError, "invalid array length"));
-            }
-            vec![Value::EMPTY; len as usize]
+            let mut results: Vec<Value> = Vec::new();
+            results
+                .try_reserve_exact(len as usize)
+                .map_err(|_| err(ErrorKind::RangeError, "invalid array length"))?;
+            results.resize(len as usize, Value::EMPTY);
+            results
         } else {
             Vec::new()
         };

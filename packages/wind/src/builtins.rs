@@ -48,7 +48,7 @@ pub mod uri;
 use num_bigint::BigInt;
 
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ElementsKind, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass};
+use crate::heap::{ElementsKind, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass, SparseElements};
 use crate::host::HostHooks;
 use crate::realm::{Intrinsics, TYPED_DATA_VIEW};
 use crate::string::{StringArena, StringKind};
@@ -60,10 +60,20 @@ pub(crate) use meta::FLAG_NON_CONSTRUCTIBLE;
 pub(crate) type R<T> = Result<T, JsError>;
 pub(crate) const TRUE: Value = Value::TRUE;
 pub(crate) const FALSE: Value = Value::FALSE;
+pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = 65_536;
+pub(crate) const MAX_ARRAY_MATERIALIZE_LEN: u64 = 1_048_576;
 const DATAVIEW_RECEIVER_ERROR: &str = "DataView method called on non-DataView";
+const JSON_DEPTH_ERROR: &str = "Maximum call stack size exceeded";
 
 pub(crate) fn err(kind: ErrorKind, message: &str) -> JsError {
     JsError::new(kind, message)
+}
+
+pub(crate) fn check_json_depth(depth: usize) -> R<()> {
+    if depth > crate::builtins::json_codec::MAX_JSON_DEPTH {
+        return Err(err(ErrorKind::RangeError, JSON_DEPTH_ERROR));
+    }
+    Ok(())
 }
 
 pub(crate) fn arg(args: &[Value], index: usize) -> Value {
@@ -395,6 +405,8 @@ pub(crate) fn array_with_len(vm: &mut Vm, len: u32) -> R<Value> {
         vm.root_temp(value);
         let kind = if len == 0 {
             ElementsKind::Empty
+        } else if len > MAX_DENSE_ARRAY_LEN {
+            ElementsKind::Sparse(SparseElements::with_len(len))
         } else {
             ElementsKind::PackedValues(vec![Value::EMPTY; len as usize])
         };

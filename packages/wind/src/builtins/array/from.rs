@@ -185,6 +185,9 @@ fn from_array_like(
     this: Value,
 ) -> R<Value> {
     let len = length_of(vm, host, items)?;
+    if len > MAX_ARRAY_MATERIALIZE_LEN {
+        return Err(err(ErrorKind::RangeError, "invalid array length"));
+    }
     let target = if is_constructor(vm, this) {
         construct_value_inner(vm, host, this, &[Value::from_number(len as f64)])?
     } else {
@@ -218,4 +221,37 @@ fn map_argument(
     let key = index_key(index);
     let this_arg = coerce_callback_this(vm, host, mapfn, this_arg)?;
     vm.call_value(mapfn, this_arg, &[value, key], host)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::error::ErrorKind;
+
+    #[test]
+    fn huge_array_lengths_and_indices_avoid_dense_allocation() {
+        assert_eq!(
+            crate::eval_fresh("new Array(4294967295).length").expect("length"),
+            "4294967295"
+        );
+        assert_eq!(
+            crate::eval_fresh("let a = []; a[4294967294] = 1; a[4294967294]").expect("index"),
+            "1"
+        );
+        assert_eq!(
+            crate::eval_fresh("let a = []; a[4294967294] = 1; a.length").expect("length"),
+            "4294967295"
+        );
+        assert_eq!(
+            crate::eval_fresh("Object.defineProperty([], 'length', { value: 4294967295 }).length")
+                .expect("define length"),
+            "4294967295"
+        );
+    }
+
+    #[test]
+    fn change_by_copy_rejects_huge_array_like_length() {
+        let error = crate::eval_fresh("Array.prototype.toReversed.call({ length: 4294967295 })")
+            .expect_err("huge length");
+        assert_eq!(error.kind, ErrorKind::RangeError);
+    }
 }

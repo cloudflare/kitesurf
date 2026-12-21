@@ -21,6 +21,13 @@ use super::{R, SinglePass};
 
 impl SinglePass<'_> {
     pub(super) fn parse_unary(&mut self) -> R<Ev> {
+        self.enter_depth()?;
+        let result = self.parse_unary_inner();
+        self.leave_depth();
+        result
+    }
+
+    fn parse_unary_inner(&mut self) -> R<Ev> {
         match self.cur.kind {
             Tk::Punct(p @ (P::Not | P::Minus | P::Plus | P::Tilde)) => {
                 let span = self.cur_span();
@@ -262,6 +269,13 @@ impl SinglePass<'_> {
     }
 
     pub(super) fn parse_primary(&mut self) -> R<Ev> {
+        self.enter_depth()?;
+        let result = self.parse_primary_inner();
+        self.leave_depth();
+        result
+    }
+
+    fn parse_primary_inner(&mut self) -> R<Ev> {
         let span = self.cur_span();
         match self.cur.kind {
             Tk::Number(n) => {

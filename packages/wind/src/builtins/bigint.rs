@@ -196,7 +196,7 @@ fn bigint_as_int_n(
     args: &[Value],
 ) -> R<Value> {
     let (width, value) = parse_as_n_args(vm, args)?;
-    let result = bigint_ops::as_int_n(width, &value);
+    let result = bigint_ops::as_int_n(width, &value)?;
     Ok(alloc_bigint(vm, result))
 }
 
@@ -207,7 +207,7 @@ fn bigint_as_uint_n(
     args: &[Value],
 ) -> R<Value> {
     let (width, value) = parse_as_n_args(vm, args)?;
-    let result = bigint_ops::as_uint_n(width, &value);
+    let result = bigint_ops::as_uint_n(width, &value)?;
     Ok(alloc_bigint(vm, result))
 }
 
