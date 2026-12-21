@@ -594,3 +594,18 @@ li { height: 20px; padding-left: 0.4px; }
         "rebuilt list item must keep its content-box subpixel offset"
     );
 }
+
+#[test]
+fn flushes_between_frames_log_each_restyled_node_once() {
+    let (dom, t) = laid_out(PLAIN_BOX);
+    for color in ["rgb(1, 2, 3)", "rgb(4, 5, 6)"] {
+        let style = format!("width:100px;height:10px;color:{color}");
+        assert!(dom.set_attribute(t, "style", &style));
+        let value = dom.computed_style_value(t, "color");
+        assert_eq!(value.as_deref(), Some(color));
+    }
+    let node = dom.resolve_node_id(t).expect("t maps to a node");
+    let doc = dom.doc_for_test().borrow();
+    let log = &doc.last_resolve_changed_nodes;
+    assert_eq!(log.iter().filter(|&&id| id == node).count(), 1);
+}

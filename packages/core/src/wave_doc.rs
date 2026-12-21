@@ -132,6 +132,37 @@ struct ScrollWatchEntry {
     offset: PhysicalPoint,
 }
 
+/// Distinct nodes in the order they were added. Damage piles up until a frame reads it, and a
+/// theme switch adds every element, so a membership test must not search the list.
+#[derive(Default)]
+pub struct NodeLog {
+    order: Vec<NodeId>,
+    seen: FxHashSet<NodeId>,
+}
+
+impl NodeLog {
+    fn extend(&mut self, nodes: Vec<NodeId>) {
+        for node in nodes {
+            if self.seen.insert(node) {
+                self.order.push(node);
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.order.clear();
+        self.seen.clear();
+    }
+}
+
+impl Deref for NodeLog {
+    type Target = [NodeId];
+
+    fn deref(&self) -> &Self::Target {
+        &self.order
+    }
+}
+
 /// Engine container bridging the wave crates to the recording paint scene.
 pub struct WaveDoc {
     pub dom: Document,
@@ -161,9 +192,9 @@ pub struct WaveDoc {
     pub round_grid: Option<(f32, f32)>,
     pub last_resolve_damage: Damage,
     pub pending_summary_damage: Damage,
-    pub last_resolve_changed_nodes: Vec<NodeId>,
-    pub last_resolve_paint_nodes: Vec<NodeId>,
-    pub last_resolve_ink_nodes: Vec<NodeId>,
+    pub last_resolve_changed_nodes: NodeLog,
+    pub last_resolve_paint_nodes: NodeLog,
+    pub last_resolve_ink_nodes: NodeLog,
     pub last_resolve_now: f64,
     pub replaced_layout_dirty: bool,
     pub scroll_damage_nodes: Vec<NodeId>,
@@ -281,9 +312,9 @@ impl WaveDoc {
             round_grid: None,
             last_resolve_damage: Damage::NONE,
             pending_summary_damage: Damage::NONE,
-            last_resolve_changed_nodes: Vec::new(),
-            last_resolve_paint_nodes: Vec::new(),
-            last_resolve_ink_nodes: Vec::new(),
+            last_resolve_changed_nodes: NodeLog::default(),
+            last_resolve_paint_nodes: NodeLog::default(),
+            last_resolve_ink_nodes: NodeLog::default(),
             last_resolve_now: 0.0,
             replaced_layout_dirty: false,
             scroll_damage_nodes: Vec::new(),
@@ -802,21 +833,9 @@ impl WaveDoc {
         self.last_resolve_had_construct_damage = construct;
         self.last_resolve_layout_changed = layout_changed;
         if !refined.is_empty() || !previous_had_damage {
-            for id in changed_nodes {
-                if !self.last_resolve_changed_nodes.contains(&id) {
-                    self.last_resolve_changed_nodes.push(id);
-                }
-            }
-            for id in paint_nodes {
-                if !self.last_resolve_paint_nodes.contains(&id) {
-                    self.last_resolve_paint_nodes.push(id);
-                }
-            }
-            for id in ink_nodes {
-                if !self.last_resolve_ink_nodes.contains(&id) {
-                    self.last_resolve_ink_nodes.push(id);
-                }
-            }
+            self.last_resolve_changed_nodes.extend(changed_nodes);
+            self.last_resolve_paint_nodes.extend(paint_nodes);
+            self.last_resolve_ink_nodes.extend(ink_nodes);
         }
         layout_changed || construct
     }
