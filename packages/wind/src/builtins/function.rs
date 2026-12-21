@@ -8,7 +8,8 @@
 use crate::atom::Atom;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{
-    ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, encode_abc, encode_abx,
+    ChunkBody, ChunkFlags, DEFINE_GETTER_KEY_NAME, DEFINE_KEY_NAME, DEFINE_SETTER_KEY_NAME, ExtOp,
+    Opcode, PrimKind, encode_abc, encode_abx,
 };
 use crate::error::ErrorKind;
 use crate::heap::{
@@ -448,6 +449,39 @@ fn function_bind(
         let bound_name = sval(vm, &format!("bound {name}"));
         let _ = define_data(vm, bound_id, name_atom, bound_name, META_FLAGS);
         Ok(bound)
+    })
+}
+
+// A computed key's name reads the symbol's description slot directly, so the
+// page's replaceable Symbol.prototype.description getter never observes it.
+pub(crate) fn define_function_name(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    key: Value,
+    mode: u16,
+) -> R<bool> {
+    let prefix = match mode {
+        DEFINE_KEY_NAME if key.is_string() => return define_data(vm, id, atom, key, META_FLAGS),
+        DEFINE_KEY_NAME => "",
+        DEFINE_GETTER_KEY_NAME => "get ",
+        DEFINE_SETTER_KEY_NAME => "set ",
+        _ => return define_data(vm, id, atom, key, META_FLAGS),
+    };
+    let mut units: Vec<u16> = prefix.encode_utf16().collect();
+    if let Some(symbol) = key.as_symbol() {
+        if let Some(text) = super::symbol::description_value(vm, symbol).as_string() {
+            units.push(u16::from(b'['));
+            units.extend(vm.heap.strings.code_units(text));
+            units.push(u16::from(b']'));
+        }
+    } else if let Some(text) = key.as_string() {
+        units.extend(vm.heap.strings.code_units(text));
+    }
+    let name = Value::from_string(vm.heap.strings.intern_utf16(&units));
+    with_roots(vm, |vm| {
+        vm.root_temp(name);
+        define_data(vm, id, atom, name, META_FLAGS)
     })
 }
 

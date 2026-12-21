@@ -6,7 +6,7 @@
 
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;
-use crate::compiler::bytecode::{DEFINE_FUNCTION_NAME, ExtOp};
+use crate::compiler::bytecode::ExtOp;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_IS_PROTO, ObjectKind};
 use crate::host::HostHooks;
@@ -135,13 +135,13 @@ fn define_data_prop(
     let Some(id) = read_reg(vm, base, args.b0()).as_object() else {
         return error_outcome(vm, instr_pc, property::type_error("not an object"));
     };
-    let result = if args.arg0 == DEFINE_FUNCTION_NAME {
-        crate::builtins::object::define_data(vm, id, atom, value, PropertyFlags::CONFIGURABLE)
+    let result = if args.arg0 != 0 {
+        crate::builtins::function::define_function_name(vm, id, atom, value, args.arg0)
     } else {
         property::define_data_property(vm, host, id, atom, value, member_flags(vm, id))
     };
     match result {
-        Ok(false) if args.arg0 == DEFINE_FUNCTION_NAME => {
+        Ok(false) if args.arg0 != 0 => {
             error_outcome(vm, instr_pc, property::type_error("cannot define name"))
         }
         Ok(_) => ExtOutcome::Continue,

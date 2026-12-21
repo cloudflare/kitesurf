@@ -315,6 +315,21 @@ fn single_pass_bails_cleanly_on_unsupported_or_complex_syntax() {
 }
 
 #[test]
+fn literal_names_name_function_values_like_the_ast_compiler() {
+    let source = "var k = 'c', o = { a: function () {}, b: x => x, [k]: () => 0, \
+        e: [function () {}][0], g: 1 || function () {}, h: 0 || function () {}, \
+        n: { m: function () {} } }; \
+        [o.a.name, o.b.name, o.c.name, o.e.name, o.g, o.h.name, o.n.m.name].join()";
+    assert_parity(source);
+    assert_eq!(run_ast(source).as_deref(), Ok("sa,b,c,,1,,m"));
+    let source = "var o = { f: (function () {}), g: ((x => x)), h: (0, function () {}), \
+        i: (function () { return function () {}; })(), j: (x => x, 1), k: ((x) => x) }; \
+        [o.f.name, o.g.name, o.h.name, o.i.name, o.j, o.k.name].join()";
+    assert_parity(source);
+    assert_eq!(run_ast(source).as_deref(), Ok("sf,g,,,1,k"));
+}
+
+#[test]
 fn single_pass_bailout_falls_back_to_ast_cleanly() {
     let source = "let a = 1; with ({ a: 2 }) { a; }";
     assert!(run_single(source).is_none());

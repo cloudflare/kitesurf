@@ -342,12 +342,17 @@ impl SinglePass<'_> {
                 if self.at_p(P::RParen) {
                     return Err(());
                 }
+                let inner = self.cur.start;
                 let tmp = match self.scratch_dst() {
                     Some(d) => d,
                     None => self.alloc_temp()?,
                 };
                 self.parse_expr_to(Some(tmp))?;
+                let wraps_closure = self.last_closure == Some((inner, self.cur.start));
                 self.expect_p(P::RParen)?;
+                if wraps_closure {
+                    self.last_closure = Some((span.start, self.cur.start));
+                }
                 Ok(Ev::Temp(tmp))
             }
             _ => Err(()),

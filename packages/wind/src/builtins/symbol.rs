@@ -100,7 +100,7 @@ fn well_known_name(id: SymbolId) -> Option<&'static str> {
         .map(|(_, _, name)| *name)
 }
 
-fn description_value(vm: &mut Vm, id: SymbolId) -> Value {
+pub(crate) fn description_value(vm: &mut Vm, id: SymbolId) -> Value {
     if id.is_well_known() {
         return match well_known_name(id) {
             Some(name) => sval(vm, name),

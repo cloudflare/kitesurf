@@ -710,6 +710,9 @@ impl<'a> Compiler<'a> {
             self.compile_expr_to(key_expr, key_reg)?;
             self.emit_ext(ExtOp::ToPropertyKey, key_reg as u16, key_reg as u32, span);
             self.compile_expr_to(value, value_reg)?;
+            if self.is_anonymous_function_definition(value) {
+                self.emit_define_key_name(value_reg, key_reg, MethodKind::Method, span)?;
+            }
             let payload = obj as u32 | ((key_reg as u32) << 8) | ((value_reg as u32) << 16);
             self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
             self.free_temps(mark);
@@ -733,6 +736,9 @@ impl<'a> Compiler<'a> {
             self.emit_ext(ExtOp::SetProto, u16::from(scratch), payload, span);
             Ok(())
         } else {
+            if self.is_anonymous_function_definition(value) {
+                self.emit_define_function_name(value_reg, atom, span)?;
+            }
             self.emit_literal_data(obj, value_reg, atom, span)
         };
         self.free_temps(mark);
@@ -751,6 +757,8 @@ impl<'a> Compiler<'a> {
             let mark = self.temp_mark();
             let key_reg = self.alloc_temp(span)?;
             self.compile_expr_to(key_expr, key_reg)?;
+            self.emit_ext(ExtOp::ToPropertyKey, key_reg as u16, key_reg as u32, span);
+            self.emit_define_key_name(value_reg, key_reg, kind, span)?;
             let result = if matches!(kind, MethodKind::Get | MethodKind::Set) {
                 self.emit_accessor(obj, key_reg, kind, value_reg, true, span)
             } else {
@@ -768,6 +776,7 @@ impl<'a> Compiler<'a> {
         let atom = self
             .prop_key_atom(key)?
             .ok_or_else(|| JsError::new(crate::error::ErrorKind::InternalError, "computed key"))?;
+        self.emit_define_method_name(value_reg, atom, kind, span)?;
         let op = match kind {
             MethodKind::Get => ExtOp::DefineGetter,
             MethodKind::Set => ExtOp::DefineSetter,

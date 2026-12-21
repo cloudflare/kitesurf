@@ -86,6 +86,7 @@ pub(super) struct SinglePass<'a> {
     fresh_stack: Vec<Option<u8>>,
     const_values: FxHashMap<u32, ops::CV>,
     depth: u16,
+    last_closure: Option<(u32, u32)>,
 }
 
 impl<'a> SinglePass<'a> {
@@ -134,6 +135,7 @@ impl<'a> SinglePass<'a> {
             fresh_stack: Vec::new(),
             const_values: FxHashMap::default(),
             depth: 0,
+            last_closure: None,
         })
     }
 

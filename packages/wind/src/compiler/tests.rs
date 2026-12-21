@@ -6,6 +6,7 @@
 
 mod boa_cases;
 mod features;
+mod literal_names;
 mod super_home;
 mod updates;
 

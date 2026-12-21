@@ -319,6 +319,7 @@ impl<'a> SinglePass<'a> {
         span: Span,
     ) -> R<()> {
         let idx = self.push_child_chunk(parent, child)?;
+        self.last_closure = Some((span.start, self.cur.start));
         let saved = self.cur_func;
         self.cur_func = parent;
         self.emit_ext(ExtOp::NewClosure, u16::from(dst), u32::from(idx), span);

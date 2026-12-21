@@ -192,8 +192,12 @@ impl SinglePass<'_> {
                     u32::from(key),
                     prop_span,
                 );
+                let start = self.cur.start;
                 let value = self.alloc_temp()?;
                 self.parse_assignment_into(value)?;
+                if self.is_closure_value(start) {
+                    self.emit_key_name(value, key, prop_span)?;
+                }
                 let payload = res as u32 | ((key as u32) << 8) | ((value as u32) << 16);
                 self.emit_ext(ExtOp::DefineComputedProp, 0, payload, prop_span);
             } else {
@@ -203,6 +207,7 @@ impl SinglePass<'_> {
                 }
                 if self.at_p(P::Colon) {
                     self.bump()?;
+                    let start = self.cur.start;
                     let simple = if matches!(
                         self.cur.kind,
                         Tk::Ident(_) | Tk::Keyword(super::lexer::Kw::This)
@@ -225,6 +230,7 @@ impl SinglePass<'_> {
                         let payload = u32::from(res) | (u32::from(value) << 8);
                         self.emit_ext(ExtOp::SetProto, u16::from(scratch), payload, prop_span);
                     } else {
+                        self.name_literal_value(start, value, atom, prop_span)?;
                         self.define_literal_data(res, atom, value, prop_span)?;
                     }
                 } else {
@@ -241,6 +247,32 @@ impl SinglePass<'_> {
         }
         self.expect_p(P::RBrace)?;
         Ok(Ev::Temp(res))
+    }
+
+    // Only a value that is nothing but an anonymous function takes the key as its name,
+    // so the last closure must span all of it. Parentheses around one widen its span.
+    fn is_closure_value(&self, start: u32) -> bool {
+        self.last_closure == Some((start, self.cur.start))
+    }
+
+    fn name_literal_value(&mut self, start: u32, value: u8, atom: Atom, span: Span) -> R<()> {
+        if !self.is_closure_value(start) {
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let key = self.alloc_temp()?;
+        self.emit_atom_key_const(atom, key, span)?;
+        self.emit_key_name(value, key, span)?;
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_key_name(&mut self, value: u8, key: u8, span: Span) -> R<()> {
+        let name = self.atoms.intern("name");
+        let index = self.chunk_atom_idx(name)?;
+        let payload = u32::from(value) | (u32::from(key) << 8) | (u32::from(index) << 16);
+        self.emit_ext(ExtOp::DefineDataProp, DEFINE_KEY_NAME, payload, span);
+        Ok(())
     }
 
     fn define_literal_data(&mut self, obj: u8, atom: Atom, value: u8, span: Span) -> R<()> {

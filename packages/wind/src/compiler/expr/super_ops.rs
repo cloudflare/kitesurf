@@ -127,6 +127,42 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    pub(crate) fn emit_define_key_name(
+        &mut self,
+        value_reg: u8,
+        key_reg: u8,
+        kind: MethodKind,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mode = match kind {
+            MethodKind::Get => DEFINE_GETTER_KEY_NAME,
+            MethodKind::Set => DEFINE_SETTER_KEY_NAME,
+            _ => DEFINE_KEY_NAME,
+        };
+        let key = self.atoms.intern("name");
+        let index = self.chunk_atom_idx(key)?;
+        let payload = u32::from(value_reg) | (u32::from(key_reg) << 8) | (u32::from(index) << 16);
+        self.emit_ext(ExtOp::DefineDataProp, mode, payload, span);
+        Ok(())
+    }
+
+    // The name is never stored on the chunk: scope lookup takes a chunk named "eval"
+    // or "script" for an eval frame, and a page can give a method either name.
+    pub(crate) fn emit_define_method_name(
+        &mut self,
+        value_reg: u8,
+        name: Atom,
+        kind: MethodKind,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let key_reg = self.alloc_temp(span)?;
+        self.emit_atom_key_const(name, key_reg, span)?;
+        self.emit_define_key_name(value_reg, key_reg, kind, span)?;
+        self.free_temps(mark);
+        Ok(())
+    }
+
     pub(crate) fn emit_closure_default_name(
         &mut self,
         expr: ExprId,

@@ -205,6 +205,11 @@ impl BinaryConstOp {
 pub(crate) const YIELD_RETURN_PATH: u16 = 1 << 8;
 pub(crate) const WIDE_SLOT_BASE: u16 = 256;
 pub(crate) const DEFINE_FUNCTION_NAME: u16 = 1;
+// A computed key is only known at run time, so these modes take the key itself
+// and build the name, with any accessor prefix, the way SetFunctionName does.
+pub(crate) const DEFINE_KEY_NAME: u16 = 2;
+pub(crate) const DEFINE_GETTER_KEY_NAME: u16 = 3;
+pub(crate) const DEFINE_SETTER_KEY_NAME: u16 = 4;
 
 /// Cold/extended sub-opcodes dispatched through `Opcode::Ext`.
 #[repr(u16)]
