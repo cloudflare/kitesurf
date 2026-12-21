@@ -1655,9 +1655,7 @@ impl WaveDoc {
         self.dom
             .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         let svg_nodes: Vec<NodeId> = self.svg_snapshots.keys().copied().collect();
-        for node in svg_nodes {
-            self.refresh_svg_snapshot(node);
-        }
+        self.refresh_svg_snapshots(svg_nodes, true);
     }
 
     /// Count of non-Latin text writes observed so far.
@@ -1701,18 +1699,31 @@ impl WaveDoc {
 
     /// Serialize and re-parse an inline `<svg>` snapshot.
     pub fn refresh_svg_snapshot(&mut self, node: NodeId) {
-        self.refresh_svg_snapshot_inner(node, true);
+        self.refresh_svg_snapshots(vec![node], true);
     }
 
-    fn refresh_svg_snapshot_inner(&mut self, node: NodeId, force: bool) -> bool {
+    /// Choosing the id prefix reads the whole document and refreshing a snapshot adds no ids to
+    /// it, so a page full of icons chooses one prefix for all of them on each resolve.
+    fn refresh_svg_snapshots(&mut self, nodes: Vec<NodeId>, force: bool) -> bool {
+        if nodes.is_empty() {
+            return false;
+        }
+        let prefix = crate::svg_snapshot::choose_id_prefix(&self.dom);
+        let mut changed = false;
+        for node in nodes {
+            changed |= self.refresh_svg_snapshot_inner(node, force, &prefix);
+        }
+        changed
+    }
+
+    fn refresh_svg_snapshot_inner(&mut self, node: NodeId, force: bool, prefix: &str) -> bool {
         let Some(element) = self.dom.element(node) else {
             return false;
         };
         if !element.ns.is_svg() || &*element.local_name != "svg" {
             return false;
         }
-        let prefix = crate::svg_snapshot::choose_id_prefix(&self.dom);
-        let source = crate::svg_snapshot::serialize_inline_svg(&self.dom, node, &prefix);
+        let source = crate::svg_snapshot::serialize_inline_svg(&self.dom, node, prefix);
         let hash = crate::paint::scene_record::fx_hash_u64(source.as_bytes());
         if !force && self.svg_snapshot_hashes.get(&node).copied() == Some(hash) {
             return false;
@@ -1720,7 +1731,7 @@ impl WaveDoc {
         let Ok(parsed) = crate::svg_snapshot::parse_svg_data(source.as_bytes()) else {
             return false;
         };
-        self.svg_id_prefixes.insert(node, prefix);
+        self.svg_id_prefixes.insert(node, prefix.to_string());
         self.svg_snapshot_hashes.insert(node, hash);
         let tree = parsed.tree;
         self.svg_snapshots.insert(node, tree.clone());
@@ -1752,11 +1763,7 @@ impl WaveDoc {
                 crate::svg_snapshot::is_inline_svg_root(&self.dom, id).then_some(id)
             })
             .collect();
-        let mut changed = false;
-        for root in roots {
-            changed |= self.refresh_svg_snapshot_inner(root, false);
-        }
-        changed
+        self.refresh_svg_snapshots(roots, false)
     }
 
     /// Deliver a fetched stylesheet and queue its imports and font faces.
