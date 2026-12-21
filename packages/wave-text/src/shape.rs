@@ -25,6 +25,7 @@ const PLAN_CACHE_MAX_ENTRIES: usize = 64;
 const CACHEABLE_WORD_MAX_BYTES: usize = 64;
 const ADVANCE_CACHE_MAX_ENTRIES: usize = 32_768;
 const ADVANCE_CACHE_WORD_BUF_MAX_BYTES: usize = 512 * 1024;
+const PAIR_CACHE_MAX_ENTRIES: usize = 2048;
 const FLAG_UNSAFE_TO_BREAK: u8 = 0x01;
 const FALLBACK_ADVANCE_RATIO: f32 = 0.6;
 const WORD_KEY_MIX: u64 = 0x517c_c1b7_2722_0a95;
@@ -35,6 +36,7 @@ const CLIG_TAG: Tag = Tag::new(b"clig");
 const WGHT_TAG: Tag = Tag::new(b"wght");
 const OPSZ_TAG: Tag = Tag::new(b"opsz");
 const SMCP_TAG: Tag = Tag::new(b"smcp");
+const CONTEXT_KEY_TAG: u64 = 0xc0de_c0de_0000_0000;
 const _: () = assert!(size_of::<ShapedGlyph>() <= 28);
 
 /// Whether a cluster asks for emoji presentation: VS16, or a default-emoji base without VS15.
@@ -180,6 +182,20 @@ pub struct ShapeFeatures {
     pub language: Option<Box<str>>,
 }
 
+/// Text of neighbouring nodes a run is shaped between; the run owns none of its glyphs.
+/// Lets kerning, ligature and joining decisions see across inline element boundaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShapeContext<'a> {
+    pub before: &'a str,
+    pub after: &'a str,
+}
+
+impl ShapeContext<'_> {
+    fn is_empty(&self) -> bool {
+        self.before.is_empty() && self.after.is_empty()
+    }
+}
+
 /// Parameters for shaping one run of text.
 #[derive(Clone, Copy, Debug)]
 pub struct ShapeRunParams<'a> {
@@ -201,6 +217,16 @@ pub struct ShapeRunParams<'a> {
 
 type WordShapeKey = u64;
 type PlanKey = (u32, u32, u32, u8, Option<u32>, u8, u64, u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PairKey {
+    font_id: u32,
+    font_generation: u32,
+    first: char,
+    second: char,
+    variation: u64,
+    flags: u8,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct WordShapeEntry {
@@ -473,6 +499,9 @@ pub struct Shaper {
     base_font_cache: FxHashMap<(u32, u32, u32), BaseFontEntry>,
     font_cache: FxHashMap<(u32, u32, u32, u64), Font>,
     plan_cache: FxHashMap<PlanKey, ShapePlan>,
+    pair_cache: FxHashMap<PairKey, bool>,
+    context_text: String,
+    context_runs: u64,
 }
 
 impl std::fmt::Debug for Shaper {
@@ -506,6 +535,9 @@ impl Shaper {
             base_font_cache: FxHashMap::default(),
             font_cache: FxHashMap::default(),
             plan_cache: FxHashMap::default(),
+            pair_cache: FxHashMap::default(),
+            context_text: String::new(),
+            context_runs: 0,
         }
     }
 
@@ -542,6 +574,234 @@ impl Shaper {
         }
         let advance = scale_glyphs(&mut out.glyphs[glyph_start as usize..], params);
         out.runs.push(build_run(params, glyph_start, advance, out));
+    }
+
+    /// Whether two adjacent graphemes shape differently together than apart under `params`.
+    /// Only single scalars get a cached verdict; a longer grapheme counts as interacting.
+    pub fn graphemes_interact(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        first: &str,
+        second: &str,
+    ) -> bool {
+        if !has_font_data(&params) {
+            return false;
+        }
+        let (Some(lead), Some(trail)) = (single_char(first), single_char(second)) else {
+            return true;
+        };
+        let key = PairKey {
+            font_id: params.font_id,
+            font_generation: params.font_generation,
+            first: lead,
+            second: trail,
+            variation: self.variation_key(&params),
+            flags: word_shape_flags(&params),
+        };
+        if let Some(&interacts) = self.pair_cache.get(&key) {
+            return interacts;
+        }
+        let interacts = self.shapes_differently_joined(&params, first, second);
+        if self.pair_cache.len() >= PAIR_CACHE_MAX_ENTRIES {
+            self.pair_cache.clear();
+        }
+        self.pair_cache.insert(key, interacts);
+        interacts
+    }
+
+    fn shapes_differently_joined(
+        &mut self,
+        params: &ShapeRunParams<'_>,
+        first: &str,
+        second: &str,
+    ) -> bool {
+        let features = ShapeFeatures::default();
+        let text = [first, second].concat();
+        let mut joined = ShapedBuffer::default();
+        let whole = ShapeRunParams {
+            text: &text,
+            source_offset: 0,
+            ..*params
+        };
+        self.shape_unit_glyphs(&whole, &features, &mut joined);
+        let split = u32::try_from(first.len()).unwrap_or(u32::MAX);
+        let mut halves = [(first, 0), (second, split)];
+        if params.is_rtl && !params.is_vertical {
+            halves.reverse();
+        }
+        let mut apart = ShapedBuffer::default();
+        for (text, source_offset) in halves {
+            let half = ShapeRunParams {
+                text,
+                source_offset,
+                ..*params
+            };
+            self.shape_unit_glyphs(&half, &features, &mut apart);
+        }
+        for glyph in joined.glyphs.iter_mut().chain(&mut apart.glyphs) {
+            glyph.flags = 0;
+        }
+        joined.glyphs != apart.glyphs
+    }
+
+    /// Shape one run between `context` text and append only the run's own glyphs to `out`.
+    /// A glyph cluster straddling either boundary falls back to shaping the run alone.
+    #[inline]
+    pub fn shape_run_in_context(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        context: ShapeContext<'_>,
+        out: &mut ShapedBuffer,
+    ) {
+        if context.is_empty() || params.text.is_empty() || !has_font_data(&params) {
+            self.shape_run(params, out);
+            return;
+        }
+        let joined = self.join_context(params.text, context);
+        self.shape_joined(params, context, &joined, out);
+        self.context_text = joined;
+    }
+
+    fn join_context(&mut self, text: &str, context: ShapeContext<'_>) -> String {
+        self.context_runs = self.context_runs.saturating_add(1);
+        let mut joined = std::mem::take(&mut self.context_text);
+        joined.clear();
+        joined.push_str(context.before);
+        joined.push_str(text);
+        joined.push_str(context.after);
+        joined
+    }
+
+    fn context_cache_entry(
+        &mut self,
+        joined: &ShapeRunParams<'_>,
+        context: ShapeContext<'_>,
+    ) -> Option<(WordShapeKey, u64)> {
+        let (key, variation) = self.cache_entry_params(joined, &ShapeFeatures::default(), false)?;
+        let tag = context_key(context);
+        Some(((key ^ tag).wrapping_mul(WORD_KEY_MIX), variation ^ tag))
+    }
+
+    fn shape_joined(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        context: ShapeContext<'_>,
+        joined: &str,
+        out: &mut ShapedBuffer,
+    ) {
+        let Ok(glyph_start) = u32::try_from(out.glyphs.len()) else {
+            return;
+        };
+        let joined_params = ShapeRunParams {
+            text: joined,
+            ..params
+        };
+        let cache_entry = self.context_cache_entry(&joined_params, context);
+        let cached = cache_entry
+            .and_then(|(key, variation)| self.cache.lookup(key, &joined_params, variation));
+        let advance = if let Some(entry) = cached {
+            self.cache.hits = self.cache.hits.saturating_add(1);
+            append_cached_glyphs(out, self.cache.glyph_slice(entry), params)
+        } else {
+            let unit_advance = self.shape_unit_glyphs_in_context(
+                &joined_params,
+                context.before.len(),
+                &params,
+                out,
+            );
+            if let Some((key, variation)) = cache_entry {
+                self.cache.misses = self.cache.misses.saturating_add(1);
+                let added = out.glyphs.get(glyph_start as usize..).unwrap_or(&[]);
+                self.cache
+                    .insert(key, &joined_params, added, unit_advance, variation);
+            }
+            scale_glyphs(&mut out.glyphs[glyph_start as usize..], params)
+        };
+        out.runs.push(build_run(params, glyph_start, advance, out));
+    }
+
+    /// Measure `(total_advance, trailing_advance)` of a run as [`Self::shape_run_in_context`]
+    /// places it; without context this is [`Self::measure_run_advance_split`].
+    #[inline]
+    pub fn measure_run_advance_in_context(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        context: ShapeContext<'_>,
+        trim_local_offset: usize,
+        known_single_word: bool,
+        scratch: &mut ShapedBuffer,
+    ) -> (f32, f32) {
+        if context.is_empty() || params.text.is_empty() || !has_font_data(&params) {
+            return self.measure_run_advance_split(
+                params,
+                trim_local_offset,
+                known_single_word,
+                scratch,
+            );
+        }
+        let joined = self.join_context(params.text, context);
+        let trim = trim_local_offset.min(params.text.len());
+        let measured = self.measure_joined(params, context, &joined, trim, scratch);
+        self.context_text = joined;
+        measured
+    }
+
+    /// Measure through the advance cache, filling the glyph cache on a miss: the layout pass
+    /// that follows a measurement needs the same glyphs, so the run is shaped only once.
+    fn measure_joined(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        context: ShapeContext<'_>,
+        joined: &str,
+        trim: usize,
+        scratch: &mut ShapedBuffer,
+    ) -> (f32, f32) {
+        let scale = params.font_size_px;
+        let joined_params = ShapeRunParams {
+            text: joined,
+            ..params
+        };
+        let cache_entry = self.context_cache_entry(&joined_params, context);
+        if let Some((key, variation)) = cache_entry {
+            if let Some((advance, trailing)) =
+                self.advance_cache
+                    .lookup(key, &joined_params, trim, variation)
+            {
+                self.advance_cache.hits = self.advance_cache.hits.saturating_add(1);
+                return (advance * scale, trailing * scale);
+            }
+        }
+        let mark = scratch.glyphs.len();
+        let run_mark = scratch.runs.len();
+        self.shape_joined(params, context, joined, scratch);
+        let advance = scratch.runs.get(run_mark).map_or(0.0, |run| run.advance);
+        let trailing = trailing_unit_advance(
+            &scratch.glyphs[mark..],
+            params.source_offset,
+            trim,
+            params.text.len(),
+            params.is_vertical,
+        );
+        scratch.glyphs.truncate(mark);
+        scratch.runs.truncate(run_mark);
+        let shaped = cache_entry.and_then(|(key, variation)| {
+            let entry = self.cache.lookup(key, &joined_params, variation)?;
+            Some((key, variation, entry))
+        });
+        let Some((key, variation, entry)) = shaped else {
+            return (advance, trailing);
+        };
+        let unit_trailing =
+            sum_trailing_advance(self.cache.glyph_slice(entry), trim, params.is_vertical);
+        self.advance_cache.insert(
+            key,
+            &joined_params,
+            trim,
+            entry.advance,
+            unit_trailing,
+            variation,
+        );
+        (entry.advance * scale, unit_trailing * scale)
     }
 
     /// Measure the advance of a visible hyphen shaped with `params`.
@@ -760,6 +1020,8 @@ impl Shaper {
         self.font_cache.clear();
         self.base_font_cache.clear();
         self.buffer = Buffer::new();
+        self.pair_cache = FxHashMap::default();
+        self.context_text = String::new();
     }
 
     /// Return the number of cached word shapes.
@@ -773,6 +1035,10 @@ impl Shaper {
     /// Return the number of word-shape cache misses.
     pub fn cache_misses(&self) -> u64 {
         self.cache.misses.saturating_add(self.advance_cache.misses)
+    }
+    /// Return the number of runs shaped or measured between neighbouring text.
+    pub fn context_runs(&self) -> u64 {
+        self.context_runs
     }
 
     #[cfg(test)]
@@ -947,6 +1213,63 @@ impl Shaper {
         }
         advance
     }
+
+    /// Shape `joined` and keep the unit glyphs of the `params.text` slice at `before_len`.
+    /// Clusters are rebased onto `params.source_offset`; returns the kept unit advance.
+    fn shape_unit_glyphs_in_context(
+        &mut self,
+        joined: &ShapeRunParams<'_>,
+        before_len: usize,
+        params: &ShapeRunParams<'_>,
+        out: &mut ShapedBuffer,
+    ) -> f32 {
+        let mark = out.glyphs.len();
+        let local = ShapeRunParams {
+            source_offset: 0,
+            ..*joined
+        };
+        self.shape_unit_glyphs(&local, &ShapeFeatures::default(), out);
+        let start = u32::try_from(before_len).unwrap_or(u32::MAX);
+        let end = start.saturating_add(u32::try_from(params.text.len()).unwrap_or(u32::MAX));
+        let joined_end = u32::try_from(joined.text.len()).unwrap_or(u32::MAX);
+        let has_cluster = |offset: u32| out.glyphs[mark..].iter().any(|g| g.cluster == offset);
+        let clean_start = start == 0 || has_cluster(start);
+        let clean_end = end >= joined_end || has_cluster(end);
+        if !clean_start || !clean_end {
+            out.glyphs.truncate(mark);
+            return self.shape_unit_glyphs(params, &ShapeFeatures::default(), out);
+        }
+        let mut advance = 0.0;
+        let mut write = mark;
+        for read in mark..out.glyphs.len() {
+            let glyph = out.glyphs[read];
+            if glyph.cluster < start || glyph.cluster >= end {
+                continue;
+            }
+            advance += primary_advance(&glyph, params.is_vertical);
+            out.glyphs[write] = ShapedGlyph {
+                cluster: params.source_offset.saturating_add(glyph.cluster - start),
+                ..glyph
+            };
+            write += 1;
+        }
+        out.glyphs.truncate(write);
+        advance
+    }
+}
+
+/// Keeps a context-shaped word cache entry apart from the same text shaped alone or split
+/// elsewhere: the joined text plus both context lengths determine the kept glyphs.
+fn context_key(context: ShapeContext<'_>) -> u64 {
+    let before = u64::from(u32::try_from(context.before.len()).unwrap_or(u32::MAX));
+    let after = u64::from(u32::try_from(context.after.len()).unwrap_or(u32::MAX));
+    (((before << 32) | after) ^ CONTEXT_KEY_TAG).wrapping_mul(WORD_KEY_MIX)
+}
+
+fn single_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    chars.next().is_none().then_some(first)
 }
 
 fn direction_code(direction: Direction) -> u8 {

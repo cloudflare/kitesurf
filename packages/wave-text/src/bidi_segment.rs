@@ -1127,6 +1127,31 @@ pub fn grapheme_boundaries(text: &str) -> Vec<u32> {
     boundaries
 }
 
+/// Return the first or last UAX #29 grapheme cluster of `text`, empty for empty text.
+/// Printable ASCII always splits from its like, so layout's common case skips the segmenter.
+pub fn edge_grapheme(text: &str, first: bool) -> &str {
+    let bytes = text.as_bytes();
+    let near = if first {
+        &bytes[..bytes.len().min(2)]
+    } else {
+        &bytes[bytes.len().saturating_sub(2)..]
+    };
+    if !near.is_empty() && near.iter().all(|byte| matches!(byte, b' '..=b'~')) {
+        return if first {
+            &text[..1]
+        } else {
+            &text[text.len() - 1..]
+        };
+    }
+    let mut graphemes = UnicodeSegmentation::graphemes(text, true);
+    let edge = if first {
+        graphemes.next()
+    } else {
+        graphemes.next_back()
+    };
+    edge.unwrap_or("")
+}
+
 fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
@@ -1874,6 +1899,20 @@ mod tests {
             grapheme_boundaries("👨\u{200D}👩\u{200D}👧\u{200D}👦x"),
             vec![0, 25, 26]
         );
+    }
+
+    #[test]
+    fn edge_grapheme_returns_whole_clusters() {
+        use super::edge_grapheme;
+        let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
+        let text = format!("{family}ae\u{0301}");
+        assert_eq!(edge_grapheme(&text, true), family);
+        assert_eq!(edge_grapheme(&text, false), "e\u{0301}");
+        assert_eq!(edge_grapheme("ab", true), "a");
+        assert_eq!(edge_grapheme("ab", false), "b");
+        assert_eq!(edge_grapheme("a", false), "a");
+        assert_eq!(edge_grapheme("e\u{0301}", true), "e\u{0301}");
+        assert_eq!(edge_grapheme("", true), "");
     }
 
     #[test]
