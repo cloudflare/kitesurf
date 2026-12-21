@@ -5,7 +5,7 @@
 //! Direct eval compilation: caller scope bindings, Annex B hoisting, and eval AST wrapping.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ChunkFlags, ExtOp, Opcode, UpvalueDesc};
+use crate::compiler::bytecode::{ChunkFlags, ExtOp, UpvalueDesc};
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::{
     analyze_lexicals, collect_block_lexicals, collect_function_vars, pattern_names, BindingKind,
@@ -355,21 +355,18 @@ fn bind_captured(c: &mut Compiler<'_>, atom: Atom) -> Result<Option<u32>, JsErro
     Ok(c.local_binding(atom).map(|binding| binding.id))
 }
 
-fn compile_eval_statements(
+fn hoist_annex(
     c: &mut Compiler<'_>,
     arena: &AstArena,
-    stmts: &[StmtId],
+    stmt: StmtId,
     parent_annex: &[Atom],
     span: Span,
 ) -> Result<(), JsError> {
-    for &stmt in stmts {
-        let mut contained: SmallVec<[(Atom, FnId); 8]> = SmallVec::new();
-        collect_nested_functions(arena, &[stmt], &mut contained);
-        c.compile_stmt(stmt)?;
-        for (atom, func) in contained {
-            if parent_annex.contains(&atom) {
-                c.emit_hoisted_function(atom, func, span)?;
-            }
+    let mut contained: SmallVec<[(Atom, FnId); 8]> = SmallVec::new();
+    collect_nested_functions(arena, &[stmt], &mut contained);
+    for (atom, func) in contained {
+        if parent_annex.contains(&atom) {
+            c.emit_hoisted_function(atom, func, span)?;
         }
     }
     Ok(())
@@ -533,24 +530,8 @@ impl Program {
                 c.emit_hoisted_function(atom, *func, span)?;
             }
         }
-        if let Some(&last) = stmts.last()
-            && let StmtKind::Expr { expr } = arena.stmt(last).kind
-        {
-            let leading = &stmts[..stmts.len().saturating_sub(1)];
-            compile_eval_statements(&mut c, arena, leading, &parent_annex, span)?;
-            let mark = c.temp_mark();
-            let dst = c.alloc_temp(arena.stmt(last).span)?;
-            c.compile_expr_to(expr, dst)?;
-            c.emit_abx(Opcode::Return, dst, 0, arena.stmt(last).span);
-            c.free_temps(mark);
-            return c.finalize_current();
-        }
-        compile_eval_statements(&mut c, arena, stmts, &parent_annex, span)?;
-        let mark = c.temp_mark();
-        let dst = c.alloc_temp(span)?;
-        c.emit_undefined(dst, span);
-        c.emit_abx(Opcode::Return, dst, 0, span);
-        c.free_temps(mark);
+        let annex = &parent_annex[..];
+        c.compile_completion_body(stmts, |c, stmt| hoist_annex(c, arena, stmt, annex, span))?;
         c.finalize_current()
     }
 }

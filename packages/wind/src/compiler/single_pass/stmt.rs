@@ -114,6 +114,11 @@ impl<'a> SinglePass<'a> {
                 saw_code = true;
             }
         }
+        // Only a trailing expression's completion value is tracked here; the AST compiler
+        // carries it through blocks, branches and loops for the rest.
+        if saw_code {
+            return Err(());
+        }
         let mark = self.temp_mark();
         let dst = self.alloc_temp()?;
         self.emit_undefined(dst, Span::default());
