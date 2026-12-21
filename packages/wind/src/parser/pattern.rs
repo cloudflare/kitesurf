@@ -217,7 +217,7 @@ impl Parser<'_> {
             return Ok(pat);
         }
         self.bump()?;
-        let init = self.parse_assignment_expression()?;
+        let init = self.with_in_allowed(|p| p.parse_assignment_expression())?;
         let start = self.arena.pat(pat).span.start;
         let end = self.arena.expr(init).span.end;
         Ok(self
@@ -227,6 +227,14 @@ impl Parser<'_> {
 
     fn parse_array_binding(&mut self, is_lexical: bool) -> Result<PatId, JsError> {
         let start = self.expect_punct(Punct::LBracket)?.start;
+        self.with_in_allowed(|p| p.parse_array_binding_elements(start, is_lexical))
+    }
+
+    fn parse_array_binding_elements(
+        &mut self,
+        start: u32,
+        is_lexical: bool,
+    ) -> Result<PatId, JsError> {
         let mut elems: SmallVec<[PatId; 8]> = SmallVec::new();
         while !self.at_punct(Punct::RBracket) {
             if self.at_punct(Punct::Comma) {
@@ -265,6 +273,14 @@ impl Parser<'_> {
 
     fn parse_object_binding(&mut self, is_lexical: bool) -> Result<PatId, JsError> {
         let start = self.expect_punct(Punct::LBrace)?.start;
+        self.with_in_allowed(|p| p.parse_object_binding_props(start, is_lexical))
+    }
+
+    fn parse_object_binding_props(
+        &mut self,
+        start: u32,
+        is_lexical: bool,
+    ) -> Result<PatId, JsError> {
         let mut props: SmallVec<[PatProp; 4]> = SmallVec::new();
         while !self.at_punct(Punct::RBrace) {
             if self.at_punct(Punct::Ellipsis) {
@@ -313,7 +329,7 @@ impl Parser<'_> {
         };
         self.check_binding_identifier(info.atom, info.span, is_lexical, info.has_escape)?;
         let init = if self.eat_punct(Punct::Assign)? {
-            self.parse_assignment_expression()?
+            self.with_in_allowed(|p| p.parse_assignment_expression())?
         } else {
             ExprId::NONE
         };

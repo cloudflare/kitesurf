@@ -96,6 +96,54 @@ fn destructuring_and_assignment_targets() {
 }
 
 #[test]
+fn for_head_nested_in() {
+    for source in [
+        "for ([x = 'x' in {}] of [[]]) {}",
+        "for ({ prop = 'x' in {} } of [{}]) {}",
+        "for ({ x: prop = 'x' in {} } of [{}]) {}",
+        "for ([a in b];;) break;",
+        "for ({ p: a in b };;) break;",
+        "for ([a = b in c];;) break;",
+        "for ({ a = 1 } in obj) {}",
+    ] {
+        parse_ok(source);
+    }
+    for source in ["for (a = b in c;;) break;", "for (a in b;;) break;"] {
+        parse_err(source);
+    }
+}
+
+#[test]
+fn brackets_allow_in_inside_for_heads() {
+    for source in [
+        "for ((a in b);;) break;",
+        "for (f(a in b);;) break;",
+        "for (new C(a in b);;) break;",
+        "for (a[b in c];;) break;",
+        "for (a?.[b in c];;) break;",
+        "for (`${a in b}`;;) break;",
+        "for (t`${a in b}`;;) break;",
+        "for (import(a in b);;) break;",
+        "for (var [x = \"x\" in {}] of [[]]) {}",
+        "for (var { x = \"x\" in {} } of [{}]) {}",
+        "for (let { [a in b]: x } of [{}]) {}",
+        "for (class { [a in b]() {} };;) break;",
+        "for (class { x = a in b };;) break;",
+        "for ((x = a in b) => 0;;) break;",
+    ] {
+        parse_ok(source);
+    }
+    for source in [
+        "for (var x = a in b;;) break;",
+        "for (var [x] = a in b;;) break;",
+        "for (a ? b : c in d;;) break;",
+        "for (x => a in b;;) break;",
+    ] {
+        parse_err(source);
+    }
+}
+
+#[test]
 fn optional_chaining_and_member_forms() {
     parse_ok("a?.b?.[c]?.(d);");
     parse_ok("a?.b?.c;");

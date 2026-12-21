@@ -25,6 +25,17 @@ enum LogicalMask {
 }
 
 impl Parser<'_> {
+    /// Brackets lift the `for` head's ban on `in`.
+    pub(crate) fn with_in_allowed<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, JsError>,
+    ) -> Result<T, JsError> {
+        let saved = std::mem::replace(&mut self.allow_in, true);
+        let result = parse(self);
+        self.allow_in = saved;
+        result
+    }
+
     pub(crate) fn parse_expression(&mut self) -> Result<ExprId, JsError> {
         let first = self.parse_assignment_expression()?;
         if !self.at_punct(Punct::Comma) {
@@ -129,11 +140,7 @@ impl Parser<'_> {
         }
         let start = self.arena.expr(test).span.start;
         self.bump()?;
-        let saved_allow_in = self.allow_in;
-        self.allow_in = true;
-        let consequent = self.parse_assignment_expression();
-        self.allow_in = saved_allow_in;
-        let consequent = consequent?;
+        let consequent = self.with_in_allowed(|p| p.parse_assignment_expression())?;
         self.expect_punct(Punct::Colon)?;
         let alternate = self.parse_assignment_expression()?;
         let end = self.arena.expr(alternate).span.end;

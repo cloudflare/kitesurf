@@ -191,7 +191,7 @@ impl Parser<'_> {
         if self.at_punct(Punct::RParen) {
             return Err(JsError::syntax("Unexpected token ')'", self.cur.span));
         }
-        let inner = self.parse_expression()?;
+        let inner = self.with_in_allowed(|p| p.parse_expression())?;
         let end = self.expect_punct(Punct::RParen)?.end;
         Ok(self
             .arena
@@ -200,6 +200,10 @@ impl Parser<'_> {
 
     fn parse_array_literal(&mut self) -> Result<ExprId, JsError> {
         let start = self.expect_punct(Punct::LBracket)?.start;
+        self.with_in_allowed(|p| p.parse_array_elements(start))
+    }
+
+    fn parse_array_elements(&mut self, start: u32) -> Result<ExprId, JsError> {
         let mut elems: SmallVec<[ArrayElem; 8]> = SmallVec::new();
         while !self.at_punct(Punct::RBracket) {
             if self.at_punct(Punct::Comma) {
@@ -252,7 +256,7 @@ impl Parser<'_> {
         let quasi = decode_template_quasi(&mut self.arena, self.source, head, tagged)?;
         parts.push(TemplatePart::Quasi(quasi));
         loop {
-            let expr = self.parse_expression()?;
+            let expr = self.with_in_allowed(|p| p.parse_expression())?;
             parts.push(TemplatePart::Expr(expr));
             if !self.at_punct(Punct::RBrace) {
                 return Err(JsError::syntax(
@@ -391,11 +395,7 @@ impl Parser<'_> {
         }
         // A for initializer excludes `in` to leave the loop delimiter unconsumed.
         // Both import arguments are nested expressions, so neither shares that restriction.
-        let saved = self.allow_in;
-        self.allow_in = true;
-        let arg = self.parse_assignment_expression();
-        self.allow_in = saved;
-        args.push(arg?);
+        args.push(self.with_in_allowed(|p| p.parse_assignment_expression())?);
         Ok(())
     }
 }

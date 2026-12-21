@@ -44,11 +44,7 @@ impl Parser<'_> {
         match token.kind {
             TokenKind::Punct(Punct::LBracket) => {
                 self.bump()?;
-                let saved = self.allow_in;
-                self.allow_in = true;
-                let inner = self.parse_assignment_expression();
-                self.allow_in = saved;
-                let inner = inner?;
+                let inner = self.with_in_allowed(|p| p.parse_assignment_expression())?;
                 let _ = self.expect_punct(Punct::RBracket)?;
                 Ok(ParsedKey {
                     key: PropKey::Computed(inner),
@@ -121,6 +117,10 @@ impl Parser<'_> {
 
     pub(crate) fn parse_object_literal(&mut self) -> Result<ExprId, JsError> {
         let start = self.expect_punct(Punct::LBrace)?.start;
+        self.with_in_allowed(|p| p.parse_object_properties(start))
+    }
+
+    fn parse_object_properties(&mut self, start: u32) -> Result<ExprId, JsError> {
         let mut props: SmallVec<[PropId; 8]> = SmallVec::new();
         let mut has_proto = false;
         while !self.at_punct(Punct::RBrace) {

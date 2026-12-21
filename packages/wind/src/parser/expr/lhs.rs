@@ -31,7 +31,7 @@ impl Parser<'_> {
                 }
                 TokenKind::Punct(Punct::LBracket) => {
                     self.bump()?;
-                    let index = self.parse_expression()?;
+                    let index = self.with_in_allowed(|p| p.parse_expression())?;
                     let end = self.expect_punct(Punct::RBracket)?.end;
                     expr = self.make_member(expr, MemberProp::Expr(index), false, end);
                     super_access = true;
@@ -95,7 +95,7 @@ impl Parser<'_> {
             }
             TokenKind::Punct(Punct::LBracket) => {
                 self.bump()?;
-                let index = self.parse_expression()?;
+                let index = self.with_in_allowed(|p| p.parse_expression())?;
                 let end = self.expect_punct(Punct::RBracket)?.end;
                 Ok(self.make_member(base, MemberProp::Expr(index), true, end))
             }
@@ -178,14 +178,14 @@ impl Parser<'_> {
         while !self.at_punct(Punct::RParen) {
             let arg = if self.at_punct(Punct::Ellipsis) {
                 let ellipsis = self.bump()?;
-                let inner = self.parse_assignment_expression()?;
+                let inner = self.with_in_allowed(|p| p.parse_assignment_expression())?;
                 let end = self.arena.expr(inner).span.end;
                 self.arena.push_expr(
                     ExprKind::Spread { arg: inner },
                     Span::new(ellipsis.start, end),
                 )
             } else {
-                self.parse_assignment_expression()?
+                self.with_in_allowed(|p| p.parse_assignment_expression())?
             };
             args.push(arg);
             if !self.eat_punct(Punct::Comma)? {
@@ -258,7 +258,7 @@ impl Parser<'_> {
                 }
                 TokenKind::Punct(Punct::LBracket) => {
                     self.bump()?;
-                    let index = self.parse_expression()?;
+                    let index = self.with_in_allowed(|p| p.parse_expression())?;
                     let end = self.expect_punct(Punct::RBracket)?.end;
                     expr = self.make_member(expr, MemberProp::Expr(index), false, end);
                 }

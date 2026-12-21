@@ -337,7 +337,7 @@ impl Parser<'_> {
             self.ctx.await_reserved = self.is_module;
             self.ctx.in_generator = false;
             self.ctx.yield_reserved = true;
-            let value = self.parse_assignment_expression();
+            let value = self.with_in_allowed(|p| p.parse_assignment_expression());
             self.ctx = outer;
             value?
         } else {
