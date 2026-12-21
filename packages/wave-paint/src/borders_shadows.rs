@@ -2474,14 +2474,8 @@ fn collapsed_cell_grid(
                 },
             ));
         }
-        let parent_is_table = fragment
-            .parent
-            .and_then(|parent| fragments.get(parent))
-            .is_some_and(|parent| parent.node_id == Some(table_node));
-        if !parent_is_table {
-            offset.x += fragment.border_rect.x;
-            offset.y += fragment.border_rect.y;
-        }
+        offset.x += fragment.border_rect.x;
+        offset.y += fragment.border_rect.y;
         current = fragment.parent?;
     }
     None
