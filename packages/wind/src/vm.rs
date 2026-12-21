@@ -70,7 +70,7 @@ pub(crate) fn is_callable_inner(vm: &Vm, value: Value) -> bool {
 }
 
 use core::panic::AssertUnwindSafe;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, encode_abx};
@@ -297,6 +297,9 @@ pub struct Vm {
     pub frames: Vec<CallFrame>,
     pub cold_frames: Vec<CallFrameCold>,
     pub handle_stack: Vec<Value>,
+    // Module and bridge handles use the heap's keep-alive list across checkpoints.
+    // Releasing WeakRef targets must not invalidate those handles.
+    pub(crate) kept_targets: FxHashSet<Value>,
     pub global_object: Option<ObjectId>,
     pub globals: Vec<GlobalBinding>,
     pub global_index: FxHashMap<Atom, u32>,
@@ -344,6 +347,7 @@ impl Vm {
             frames: Vec::new(),
             cold_frames: Vec::new(),
             handle_stack: Vec::new(),
+            kept_targets: FxHashSet::default(),
             global_object: None,
             globals: Vec::new(),
             global_index: FxHashMap::default(),
@@ -499,7 +503,7 @@ impl Vm {
         for frame in &self.frames {
             visit(Value::from_object(frame.closure));
         }
-        for &value in &self.handle_stack {
+        for &value in self.handle_stack.iter().chain(&self.kept_targets) {
             visit(value);
         }
         for cold in &self.cold_frames {

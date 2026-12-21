@@ -49,9 +49,14 @@ pub fn finish_job(
         if steps >= limit || !vm.frames.is_empty() {
             return Ok(steps);
         }
-        if !vm.heap.pending_finalizations.is_empty() {
-            builtins::collections::run_finalization_cleanup_jobs(vm, host)?;
-            return Ok(steps + builtins::promise::drain_microtasks(vm, host, limit - steps)?);
+        vm.kept_targets.clear();
+        if vm.heap.pending_finalizations.is_empty() {
+            return Ok(steps);
+        }
+        builtins::collections::run_finalization_cleanup_jobs(vm, host)?;
+        let steps = steps + builtins::promise::drain_microtasks(vm, host, limit - steps)?;
+        if steps < limit {
+            vm.kept_targets.clear();
         }
         Ok(steps)
     })
@@ -146,6 +151,23 @@ pub use value::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weak_ref_targets_live_through_the_checkpoint_not_forever() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_value(
+                "var ref = new WeakRef({ x: 7 }); var seen; \
+                 queueMicrotask(() => { seen = ref.deref().x; });",
+            )
+            .expect("setup");
+        engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+        engine.eval_script("0").expect("checkpoint");
+        assert_eq!(engine.eval_script("seen").expect("microtask"), "7");
+        engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+        let value = engine.eval_script("ref.deref()").expect("deref");
+        assert_eq!(value, "undefined");
+    }
 
     #[test]
     fn object_to_primitive_operators_and_result_formatting() {
