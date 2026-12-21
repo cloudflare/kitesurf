@@ -320,11 +320,14 @@ mod inner {
             let y = if reverse_y { padding[0] } else { padding[2] };
             crate::fc::ScrollEnd::new(style, x, y)
         };
+        // Children are placed from this box's own inline start; `edges` follow the parent's
+        // direction, which puts the inline-start padding on the wrong side when they differ.
+        let own_padding = physical_edges_to_logical(edges_to_physical(padding), mode, box_dir);
         let mut walker = Walker {
             ctx, exclusions, space, content_inline, content_phys: provisional_phys,
             definite_content_block: explicit_content, child_pct_block,
             mode, dir: box_dir, content_origin_x, content_origin_y,
-            logical_padding: edges.logical.padding,
+            logical_padding: own_padding,
             scroll_end, reverse_x, reverse_y,
             inline_line: None,
             container_frag: fragment_id, cursor: 0.0, pending: MarginStrut::default(),
@@ -511,8 +514,24 @@ mod inner {
                 inline_offset,
                 block_offset: self.logical_padding.block_start + self.cursor + self.pending.sum(),
                 inline_cb_rect: None,
+                inline_end: false,
             };
             self.ctx.oof_candidates.push(OofCandidate { box_id: child, static_pos, is_fixed: style.position == PositionKind::Fixed, inline_cb_owner: None });
+        }
+
+        fn mirror_oof_candidates(&mut self, mark: usize, child: &BoxStyle, border: PhysicalEdges, child_inline: f32) {
+            if child.direction == self.dir || child.writing_mode != self.mode { return; }
+            let border_logical = physical_edges_to_logical(border, self.mode, self.dir);
+            let padding_inline = child_inline - border_logical.inline_start - border_logical.inline_end;
+            let boxes = self.ctx.boxes;
+            for candidate in self.ctx.oof_candidates.iter_mut().skip(mark) {
+                // Grid writes its children's static positions in the containing block's direction
+                // already; every other producer measures from its own inline start.
+                let owner = candidate.inline_cb_owner.and_then(|owner| boxes.get(owner));
+                if owner.is_some_and(|node| node.kind == BoxKind::Grid) { continue; }
+                candidate.static_pos.inline_offset = padding_inline - candidate.static_pos.inline_offset;
+                candidate.static_pos.inline_end = !candidate.static_pos.inline_end;
+            }
         }
 
         fn translate_oof_candidates(&mut self, mark: usize, border: PhysicalEdges, inline_origin: f32, block_origin: f32, rel_inline: f32, rel_block: f32) {
@@ -632,6 +651,7 @@ mod inner {
             let block_origin = band_y + margins.block_start.unwrap_or(0.0);
             let target = logical_place(self.content_phys, (self.content_origin_x, self.content_origin_y), self.mode, self.dir, inline_origin, block_origin, child_inline, child_block);
             let (x, y) = (target.x + rel_x, target.y + rel_y);
+            self.mirror_oof_candidates(oof_mark, style, border_edges, child_inline);
             self.translate_oof_candidates(oof_mark, border_edges, inline_origin, block_origin, rel_inline, rel_block);
             self.inline_line = None;
             place_fragment(self.ctx, fragment, x, y);
@@ -773,6 +793,7 @@ mod inner {
             let inline_origin = inline_shift + margin_logical.inline_start.unwrap_or(0.0);
             let target = logical_place(self.content_phys, (self.content_origin_x, self.content_origin_y), self.mode, self.dir, inline_origin, placed_border_top, child_inline, child_block);
             let (x, y) = (target.x + rel_x, target.y + rel_y);
+            self.mirror_oof_candidates(oof_mark, style, border_edges, child_inline);
             self.translate_oof_candidates(oof_mark, border_edges, inline_origin, placed_border_top, rel_inline, rel_block);
             place_fragment(self.ctx, fragment, x, y);
             self.ctx.fragments.append_child(self.container_frag, fragment);
@@ -1550,6 +1571,39 @@ mod inner {
                 assert_eq!(result.oof.len(), 1);
                 close(result.oof[0].static_pos.inline_offset, expected);
             }
+        }
+
+        #[test]
+        fn oof_static_position_mirrors_across_direction_changes() {
+            let abs = || style! { position: PositionKind::Absolute, width: p(30.0), height: p(10.0) };
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(300.0) });
+            let rtl = alloc(&mut tree, Some(root), BoxKind::Block, style! {
+                direction: Direction::Rtl, width: p(200.0),
+                margin: [p(0.0), p(0.0), p(0.0), p(20.0)], padding: [lp(0.0), lp(10.0), lp(0.0), lp(0.0)]
+            });
+            alloc(&mut tree, Some(rtl), BoxKind::Block, abs());
+            let ltr = alloc(&mut tree, Some(rtl), BoxKind::Block, style! { padding: [lp(0.0), lp(0.0), lp(0.0), lp(7.0)] });
+            alloc(&mut tree, Some(ltr), BoxKind::Block, abs());
+            let result = run(&tree, root, &viewport());
+            assert_eq!(result.oof.len(), 2);
+            close(result.oof[0].static_pos.inline_offset, 220.0);
+            assert!(result.oof[0].static_pos.inline_end);
+            close(result.oof[1].static_pos.inline_offset, 27.0);
+            assert!(!result.oof[1].static_pos.inline_end);
+
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(320.0) });
+            alloc(&mut tree, Some(root), BoxKind::Block, style! { float: FloatSide::Left, width: p(150.0), height: p(10.0) });
+            let rtl_float = alloc(&mut tree, Some(root), BoxKind::Block, style! {
+                float: FloatSide::Left, direction: Direction::Rtl, width: p(50.0), height: p(10.0),
+                padding: [lp(0.0), lp(100.0), lp(0.0), lp(0.0)]
+            });
+            alloc(&mut tree, Some(rtl_float), BoxKind::Block, abs());
+            let result = run(&tree, root, &viewport());
+            assert_eq!(result.oof.len(), 1);
+            close(result.oof[0].static_pos.inline_offset, 200.0);
+            assert!(result.oof[0].static_pos.inline_end);
         }
 
         #[test]

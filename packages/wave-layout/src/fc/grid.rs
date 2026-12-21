@@ -3707,6 +3707,7 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
                 inline_offset,
                 block_offset,
                 inline_cb_rect: Some(cb_rect),
+                inline_end: false,
             },
         });
     }
@@ -3887,6 +3888,7 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
         candidate.static_pos.inline_cb_rect = Some(cb_rect);
         candidate.static_pos.inline_offset = inline_offset;
         candidate.static_pos.block_offset = block_offset;
+        candidate.static_pos.inline_end = false;
     }
 }
 
