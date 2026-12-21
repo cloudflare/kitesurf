@@ -288,6 +288,10 @@ impl StringArena {
             return;
         }
         let kind = kind_from_units(&self.code_units(id));
+        self.replace_kind(id, kind);
+    }
+
+    fn replace_kind(&mut self, id: StringId, kind: StringKind) {
         let new_bytes = payload_bytes(&kind);
         let mut old_bytes = 0usize;
         if let Some(data) = self.get_mut(id) {
@@ -430,16 +434,27 @@ impl StringArena {
         }
     }
 
-    /// Returns the cached content hash, computing and caching it on first use.
+    /// Hashing a rope or slice also flattens it, as the equality check that follows a hash match
+    /// would otherwise build its text again. Its parts stay as they are.
     pub fn hash_of(&mut self, id: StringId) -> u32 {
-        if !id.is_gc_managed() {
-            return hash_units(&static_units(id));
+        if let Some(bytes) = Self::static_latin1(id) {
+            return hash_latin1(bytes);
         }
-        let cached = self.get(id).map(|data| data.hash).unwrap_or(0);
-        if cached != 0 {
-            return cached;
+        let Some(data) = self.get(id) else {
+            return hash_latin1(&[]);
+        };
+        if data.hash != 0 {
+            return data.hash;
         }
-        let hash = hash_units(&self.code_units(id));
+        let hash = match &data.kind {
+            StringKind::Latin1(bytes) => hash_latin1(bytes),
+            StringKind::Utf16(units) => hash_units(units),
+            StringKind::Slice { .. } | StringKind::Rope { .. } => {
+                let units = self.code_units(id);
+                self.replace_kind(id, kind_from_units(&units));
+                hash_units(&units)
+            }
+        };
         if let Some(data) = self.get_mut(id) {
             data.hash = hash;
         }
@@ -514,6 +529,16 @@ fn latin1_from_str(text: &str) -> Option<Vec<u8>> {
         bytes.push(code as u8);
     }
     Some(bytes)
+}
+
+/// A Latin-1 unit has a zero high byte, so both multiplications of `hash_units` fold into one.
+/// The two functions must agree, because equal strings can have different representations.
+fn hash_latin1(bytes: &[u8]) -> u32 {
+    let mut hash = FNV_OFFSET;
+    for &byte in bytes {
+        hash = (hash ^ u32::from(byte)).wrapping_mul(FNV_PRIME.wrapping_mul(FNV_PRIME));
+    }
+    hash.max(1)
 }
 
 fn hash_units(units: &[u16]) -> u32 {

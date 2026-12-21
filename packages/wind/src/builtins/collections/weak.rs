@@ -4,9 +4,11 @@
 
 //! Shared collection helpers plus `WeakMap`, `WeakSet`, `WeakRef`, and `FinalizationRegistry`.
 
+use super::keyed::next_entry;
 use crate::atom::Atom;
-use crate::builtins::collections_ops::same_value_zero;
-use crate::builtins::{FALSE, R, TRUE, arg, ctor, err, fresh_object, make_array_owned, to_bool};
+use crate::builtins::{
+    FALSE, R, TRUE, arg, ctor, err, fresh_object, make_array_owned, to_bool, with_roots,
+};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{
     FinalizationRegistration, FinalizationRegistryData, FLAG_IS_PROTO, ObjHeader, ObjectKind,
@@ -187,101 +189,6 @@ fn iterator_method(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     get_property(vm, host, value, Atom::from_symbol(alt))
 }
 
-pub(super) fn canonical_key(key: Value) -> Value {
-    match key.as_f64() {
-        Some(number) if number == 0.0 && number.is_sign_negative() => Value::from_i32(0),
-        _ => key,
-    }
-}
-
-pub(super) fn map_find_index(vm: &Vm, payload: u32, key: Value) -> Option<usize> {
-    let data = vm.heap.maps.get_raw(payload)?;
-    data.entries
-        .iter()
-        .position(|&(stored, _)| !stored.is_empty() && same_value_zero(stored, key, &vm.heap))
-}
-
-pub(super) fn map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
-    let key = canonical_key(key);
-    if let Some(pos) = map_find_index(vm, payload, key) {
-        if let Some(data) = vm.heap.maps.get_raw_mut(payload)
-            && let Some(entry) = data.entries.get_mut(pos)
-        {
-            entry.1 = value;
-        }
-        return;
-    }
-    if let Some(data) = vm.heap.maps.get_raw_mut(payload) {
-        data.entries.push((key, value));
-    }
-}
-
-pub(super) fn map_remove(vm: &mut Vm, payload: u32, key: Value) -> bool {
-    let Some(pos) = map_find_index(vm, payload, key) else {
-        return false;
-    };
-    if let Some(data) = vm.heap.maps.get_raw_mut(payload)
-        && let Some(entry) = data.entries.get_mut(pos)
-    {
-        *entry = (Value::EMPTY, Value::EMPTY);
-    }
-    true
-}
-
-pub(super) fn map_live_count(vm: &Vm, payload: u32) -> usize {
-    vm.heap.maps.get_raw(payload).map_or(0, |d| {
-        d.entries
-            .iter()
-            .filter(|(stored, _)| !stored.is_empty())
-            .count()
-    })
-}
-
-pub(super) fn set_find_index(vm: &Vm, payload: u32, value: Value) -> Option<usize> {
-    let data = vm.heap.sets.get_raw(payload)?;
-    data.entries
-        .iter()
-        .position(|&stored| !stored.is_empty() && same_value_zero(stored, value, &vm.heap))
-}
-
-pub(super) fn set_add_value(vm: &mut Vm, payload: u32, value: Value) {
-    let value = canonical_key(value);
-    if set_find_index(vm, payload, value).is_some() {
-        return;
-    }
-    if let Some(data) = vm.heap.sets.get_raw_mut(payload) {
-        data.entries.push(value);
-    }
-}
-
-pub(super) fn set_remove_value(vm: &mut Vm, payload: u32, value: Value) -> bool {
-    let Some(pos) = set_find_index(vm, payload, value) else {
-        return false;
-    };
-    if let Some(data) = vm.heap.sets.get_raw_mut(payload)
-        && let Some(entry) = data.entries.get_mut(pos)
-    {
-        *entry = Value::EMPTY;
-    }
-    true
-}
-
-pub(super) fn set_live_count(vm: &Vm, payload: u32) -> usize {
-    vm.heap.sets.get_raw(payload).map_or(0, |d| {
-        d.entries.iter().filter(|value| !value.is_empty()).count()
-    })
-}
-
-pub(super) fn set_live_values(vm: &Vm, payload: u32) -> Vec<Value> {
-    vm.heap.sets.get_raw(payload).map_or_else(Vec::new, |d| {
-        d.entries
-            .iter()
-            .copied()
-            .filter(|value| !value.is_empty())
-            .collect()
-    })
-}
-
 fn apply_value(vm: &mut Vm, host: Host<'_>, value: Value, f: &mut Sink<'_, '_>) -> R<()> {
     let base = vm.enter_roots();
     vm.root_temp(value);
@@ -327,39 +234,20 @@ fn for_each_live(
     payload: u32,
     f: &mut Sink<'_, '_>,
 ) -> R<()> {
-    let mut index = 0usize;
+    let mut cursor = 0;
     loop {
         let value = if is_map {
-            let entry = vm
-                .heap
-                .maps
-                .get_raw(payload)
-                .and_then(|d| d.entries.get(index))
-                .copied();
-            match entry {
-                Some((key, value)) if !key.is_empty() => {
-                    Some(make_array_owned(vm, vec![key, value])?)
-                }
-                Some(_) => None,
-                None => return Ok(()),
-            }
+            let Some((key, value)) = next_entry(vm, payload, &mut cursor) else {
+                return Ok(());
+            };
+            make_array_owned(vm, vec![key, value])?
         } else {
-            match vm
-                .heap
-                .sets
-                .get_raw(payload)
-                .and_then(|d| d.entries.get(index))
-                .copied()
-            {
-                Some(value) if !value.is_empty() => Some(value),
-                Some(_) => None,
-                None => return Ok(()),
-            }
+            let Some(value) = next_entry(vm, payload, &mut cursor) else {
+                return Ok(());
+            };
+            value
         };
-        index += 1;
-        if let Some(value) = value {
-            apply_value(vm, host, value, f)?;
-        }
+        apply_value(vm, host, value, f)?;
     }
 }
 
@@ -490,19 +378,6 @@ fn can_be_held_weakly(vm: &Vm, value: Value) -> bool {
     }
 }
 
-fn weak_key_live(vm: &Vm, value: Value) -> bool {
-    if let Some(id) = value.as_object() {
-        return vm.heap.is_live(id);
-    }
-    if let Some(id) = value.as_symbol() {
-        if !id.is_gc_managed() {
-            return true;
-        }
-        return vm.heap.symbol(id).is_some();
-    }
-    false
-}
-
 fn weak_key_error() -> crate::error::JsError {
     err(
         ErrorKind::TypeError,
@@ -510,42 +385,9 @@ fn weak_key_error() -> crate::error::JsError {
     )
 }
 
-#[rustfmt::skip]
-fn prune_weak_map(vm: &mut Vm, payload: u32) {
-    let dead: Vec<usize> = vm.heap.weak_maps.get_raw(payload).map_or_else(Vec::new, |d| d.entries.iter().enumerate().filter(|(_, (k, _))| !weak_key_live(vm, *k)).map(|(i, _)| i).collect());
-    if let Some(d) = vm.heap.weak_maps.get_raw_mut(payload) { for &i in dead.iter().rev() { d.entries.remove(i); } }
-}
-#[rustfmt::skip]
-fn prune_weak_set(vm: &mut Vm, payload: u32) {
-    let dead: Vec<usize> = vm.heap.weak_sets.get_raw(payload).map_or_else(Vec::new, |d| d.entries.iter().enumerate().filter(|(_, v)| !weak_key_live(vm, **v)).map(|(i, _)| i).collect());
-    if let Some(d) = vm.heap.weak_sets.get_raw_mut(payload) { for &i in dead.iter().rev() { d.entries.remove(i); } }
-}
-
-fn weak_map_find(vm: &Vm, payload: u32, key: Value) -> Option<usize> {
-    let data = vm.heap.weak_maps.get_raw(payload)?;
-    data.entries
-        .iter()
-        .position(|&(stored, _)| same_value_zero(stored, key, &vm.heap))
-}
-
-fn weak_set_find(vm: &Vm, payload: u32, value: Value) -> Option<usize> {
-    let data = vm.heap.weak_sets.get_raw(payload)?;
-    data.entries
-        .iter()
-        .position(|&stored| same_value_zero(stored, value, &vm.heap))
-}
-
-fn weak_map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
-    if let Some(pos) = weak_map_find(vm, payload, key) {
-        if let Some(data) = vm.heap.weak_maps.get_raw_mut(payload)
-            && let Some(entry) = data.entries.get_mut(pos)
-        {
-            entry.1 = value;
-        }
-        return;
-    }
+pub(super) fn weak_map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
     if let Some(data) = vm.heap.weak_maps.get_raw_mut(payload) {
-        data.entries.push((key, value));
+        data.entries.insert(key, value);
     }
 }
 
@@ -583,17 +425,18 @@ fn weak_map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
                 "Iterator value is not an entry object",
             ));
         }
-        let key = get_element(vm, host, entry, Value::from_i32(0))?;
-        let value = get_element(vm, host, entry, Value::from_i32(1))?;
-        if !can_be_held_weakly(vm, key) {
-            return Err(weak_key_error());
-        }
-        let inner = vm.enter_roots();
-        vm.root_temp(key);
-        vm.root_temp(value);
-        weak_map_store(vm, payload, key, value);
-        vm.exit_roots(inner);
-        Ok(())
+        with_roots(vm, |vm| {
+            let key = get_element(vm, host, entry, Value::from_i32(0))?;
+            // Reading the value can run a getter that collects, and nothing else holds a key
+            // that its own getter has just created.
+            vm.root_temp(key);
+            let value = get_element(vm, host, entry, Value::from_i32(1))?;
+            if !can_be_held_weakly(vm, key) {
+                return Err(weak_key_error());
+            }
+            weak_map_store(vm, payload, key, value);
+            Ok(())
+        })
     });
     let result = match outcome {
         Ok(()) => Ok(map),
@@ -614,16 +457,9 @@ fn weak_map_get(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
     if !can_be_held_weakly(vm, key) {
         return Ok(Value::UNDEFINED);
     }
-    prune_weak_map(vm, payload);
-    let Some(pos) = weak_map_find(vm, payload, key) else {
-        return Ok(Value::UNDEFINED);
-    };
-    Ok(vm
-        .heap
-        .weak_maps
-        .get_raw(payload)
-        .and_then(|d| d.entries.get(pos))
-        .map_or(Value::UNDEFINED, |&(_, value)| value))
+    let data = vm.heap.weak_maps.get_raw(payload);
+    let value = data.and_then(|data| data.entries.get(&key).copied());
+    Ok(value.unwrap_or(Value::UNDEFINED))
 }
 
 fn weak_map_set(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -637,7 +473,6 @@ fn weak_map_set(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
     if !can_be_held_weakly(vm, key) {
         return Err(weak_key_error());
     }
-    prune_weak_map(vm, payload);
     weak_map_store(vm, payload, key, arg(args, 1));
     Ok(this)
 }
@@ -653,8 +488,10 @@ fn weak_map_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
     if !can_be_held_weakly(vm, key) {
         return Ok(FALSE);
     }
-    prune_weak_map(vm, payload);
-    Ok(bool_value(weak_map_find(vm, payload, key).is_some()))
+    let data = vm.heap.weak_maps.get_raw(payload);
+    Ok(bool_value(
+        data.is_some_and(|data| data.entries.contains_key(&key)),
+    ))
 }
 
 fn weak_map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -668,14 +505,9 @@ fn weak_map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<
     if !can_be_held_weakly(vm, key) {
         return Ok(FALSE);
     }
-    prune_weak_map(vm, payload);
-    let Some(pos) = weak_map_find(vm, payload, key) else {
-        return Ok(FALSE);
-    };
-    if let Some(data) = vm.heap.weak_maps.get_raw_mut(payload) {
-        data.entries.remove(pos);
-    }
-    Ok(TRUE)
+    let data = vm.heap.weak_maps.get_raw_mut(payload);
+    let removed = data.and_then(|data| data.entries.remove(&key));
+    Ok(bool_value(removed.is_some()))
 }
 
 fn weak_set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -708,12 +540,8 @@ fn weak_set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
 }
 
 fn add_weak_set_value(vm: &mut Vm, payload: u32, value: Value) {
-    prune_weak_set(vm, payload);
-    if weak_set_find(vm, payload, value).is_some() {
-        return;
-    }
     if let Some(data) = vm.heap.weak_sets.get_raw_mut(payload) {
-        data.entries.push(value);
+        data.entries.insert(value);
     }
 }
 
@@ -743,8 +571,10 @@ fn weak_set_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
     if !can_be_held_weakly(vm, value) {
         return Ok(FALSE);
     }
-    prune_weak_set(vm, payload);
-    Ok(bool_value(weak_set_find(vm, payload, value).is_some()))
+    let data = vm.heap.weak_sets.get_raw(payload);
+    Ok(bool_value(
+        data.is_some_and(|data| data.entries.contains(&value)),
+    ))
 }
 
 fn weak_set_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -758,14 +588,10 @@ fn weak_set_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<
     if !can_be_held_weakly(vm, value) {
         return Ok(FALSE);
     }
-    prune_weak_set(vm, payload);
-    let Some(pos) = weak_set_find(vm, payload, value) else {
-        return Ok(FALSE);
-    };
-    if let Some(data) = vm.heap.weak_sets.get_raw_mut(payload) {
-        data.entries.remove(pos);
-    }
-    Ok(TRUE)
+    let data = vm.heap.weak_sets.get_raw_mut(payload);
+    Ok(bool_value(
+        data.is_some_and(|data| data.entries.remove(&value)),
+    ))
 }
 
 fn weak_ref_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {

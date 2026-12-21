@@ -154,7 +154,9 @@ fn weak_map_ephemeron_keeps_value_only_while_key_is_marked() {
         let key = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
         let value = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
         let map_raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
-            entries: vec![(Value::from_object(key), Value::from_object(value))],
+            entries: [(Value::from_object(key), Value::from_object(value))]
+                .into_iter()
+                .collect(),
         });
         let mut header = ObjHeader::new(ObjectKind::WeakMap);
         header.payload = u64::from(map_raw);
@@ -173,7 +175,9 @@ fn weak_map_ephemeron_keeps_value_only_while_key_is_marked() {
         let key = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
         let value = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
         let map_raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
-            entries: vec![(Value::from_object(key), Value::from_object(value))],
+            entries: [(Value::from_object(key), Value::from_object(value))]
+                .into_iter()
+                .collect(),
         });
         let mut header = ObjHeader::new(ObjectKind::WeakMap);
         header.payload = u64::from(map_raw);

@@ -7,17 +7,18 @@
 mod arena;
 pub mod data;
 mod elements;
+mod ordered;
 #[cfg(test)]
 mod tests;
 
 pub use arena::Arena;
 pub use data::{
     ArrayBufferData, ClosureData, FinalizationRegistration, FinalizationRegistryData,
-    GeneratorData, GeneratorState, MapData, PromiseData, PromiseState, ProxyData, RegExpData,
-    SetData, StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData,
-    WeakSetData,
+    GeneratorData, GeneratorState, PromiseData, PromiseState, ProxyData, RegExpData,
+    StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
 };
 pub use elements::{ElementsArena, ElementsKind, SparseElements};
+pub(crate) use ordered::{Entry, MapData, SetData};
 
 use num_bigint::BigInt;
 
@@ -884,7 +885,7 @@ impl Heap {
         let Some(map) = self.maps.get_raw(index) else {
             return;
         };
-        for &(key, value) in &map.entries {
+        for &(key, value) in map.entries() {
             visit(key);
             visit(value);
         }
@@ -894,7 +895,7 @@ impl Heap {
         let Some(set) = self.sets.get_raw(index) else {
             return;
         };
-        for &value in &set.entries {
+        for &value in set.entries() {
             visit(value);
         }
     }

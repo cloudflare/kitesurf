@@ -5,13 +5,17 @@
 //! `Map`, `Set`, collection iterators, and ES2025 Set algebra builtins.
 
 mod finalization;
+#[cfg(test)]
+mod hashed_tests;
+mod keyed;
 mod weak;
+#[cfg(test)]
+mod weak_tests;
 
 pub use finalization::run_finalization_cleanup_jobs;
 pub(crate) use weak::for_each_iterable;
 
 use crate::atom::Atom;
-use crate::builtins::collections_ops::{SetOps, same_value_zero};
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::{
     FALSE, R, TRUE, arg, ctor, err, fresh_object, make_array_owned, method, to_bool, to_num,
@@ -19,33 +23,38 @@ use crate::builtins::{
 };
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_CTOR, MapData, ObjHeader, ObjectKind, SetData, SlabClass};
+use crate::heap::{Entry, FLAG_CTOR, MapData, ObjHeader, ObjectKind, SetData, SlabClass};
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_element, get_property, set_element};
+use keyed::{canonical_key, clear, lookup, map_store, next_entry, remove, set_add_value, size};
 use weak::{
     ACCESSOR_FLAGS, HIDDEN_INDEX, HIDDEN_ITER_PROTO, HIDDEN_TARGET, Host, MAP_ENTRIES, MAP_KEYS,
-    MAP_VALUES, METHOD_FLAGS, SET_ENTRIES, SET_VALUES, canonical_key, create_dict_proto,
-    current_iterator_symbol, define_method, get_dict_value, global_proto, is_callable_value,
-    iter_result, map_find_index, map_live_count, map_remove, map_store, require_new, set_add_value,
-    set_dict_entry, set_find_index, set_live_count, set_live_values, set_remove_value,
-    this_payload, update_dict_value,
+    MAP_VALUES, METHOD_FLAGS, SET_ENTRIES, SET_VALUES, create_dict_proto, current_iterator_symbol,
+    define_method, get_dict_value, global_proto, is_callable_value, iter_result, require_new,
+    set_dict_entry, this_payload, update_dict_value, weak_map_store,
 };
+
+type MapEntry = (Value, Value);
 
 fn bool_value(flag: bool) -> Value {
     if flag { TRUE } else { FALSE }
 }
 
-fn alloc_map_instance(vm: &mut Vm, proto: ObjectId, entries: Vec<(Value, Value)>) -> Value {
-    let raw = vm.heap.maps.alloc_raw(MapData { entries });
+fn has_entry<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
+    lookup::<E>(vm, payload, key).is_some()
+}
+
+fn alloc_map_instance(vm: &mut Vm, proto: ObjectId) -> Value {
+    let raw = vm.heap.maps.alloc_raw(MapData::default());
     let mut header = ObjHeader::new(ObjectKind::Map);
     header.proto = Some(proto);
     header.payload = u64::from(raw);
     Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header))
 }
 
-fn alloc_set_instance(vm: &mut Vm, proto: ObjectId, entries: Vec<Value>) -> Value {
-    let raw = vm.heap.sets.alloc_raw(SetData { entries });
+fn alloc_set_instance(vm: &mut Vm, proto: ObjectId, data: SetData) -> Value {
+    let raw = vm.heap.sets.alloc_raw(data);
     let mut header = ObjHeader::new(ObjectKind::Set);
     header.proto = Some(proto);
     header.payload = u64::from(raw);
@@ -56,7 +65,7 @@ fn map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
     require_new(vm, this, "Map")?;
     let proto = global_proto(vm, host, "Map")?;
     let base = vm.enter_roots();
-    let map = alloc_map_instance(vm, proto, Vec::new());
+    let map = alloc_map_instance(vm, proto);
     vm.root_temp(map);
     let outcome = (|| -> R<()> {
         let iterable = arg(args, 0);
@@ -100,7 +109,7 @@ fn set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
     require_new(vm, this, "Set")?;
     let proto = global_proto(vm, host, "Set")?;
     let base = vm.enter_roots();
-    let set = alloc_set_instance(vm, proto, Vec::new());
+    let set = alloc_set_instance(vm, proto, SetData::default());
     vm.root_temp(set);
     let outcome = (|| -> R<()> {
         let iterable = arg(args, 0);
@@ -128,24 +137,23 @@ fn set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
 #[rustfmt::skip]
 fn map_size_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Map, "size called on incompatible receiver")?;
-    Ok(Value::from_i32(map_live_count(vm, p) as i32))
+    Ok(Value::from_i32(size::<MapEntry>(vm, p) as i32))
 }
 
 #[rustfmt::skip]
 fn set_size_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Set, "size called on incompatible receiver")?;
-    Ok(Value::from_i32(set_live_count(vm, p) as i32))
+    Ok(Value::from_i32(size::<Value>(vm, p) as i32))
 }
 
-#[rustfmt::skip]
-fn map_value_at(vm: &Vm, p: u32, pos: usize) -> Value {
-    vm.heap.maps.get_raw(p).and_then(|d| d.entries.get(pos)).map_or(Value::UNDEFINED, |&(_, value)| value)
+fn map_value(vm: &mut Vm, p: u32, key: Value) -> Option<Value> {
+    lookup::<MapEntry>(vm, p, key).map(|(_, value)| value)
 }
 
 #[rustfmt::skip]
 fn map_get(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
-    Ok(map_find_index(vm, p, arg(args, 0)).map_or(Value::UNDEFINED, |pos| map_value_at(vm, p, pos)))
+    Ok(map_value(vm, p, arg(args, 0)).unwrap_or(Value::UNDEFINED))
 }
 
 fn map_set(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -156,19 +164,17 @@ fn map_set(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
 
 fn map_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
-    Ok(bool_value(map_find_index(vm, p, arg(args, 0)).is_some()))
+    Ok(bool_value(has_entry::<MapEntry>(vm, p, arg(args, 0))))
 }
 
 fn map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
-    Ok(bool_value(map_remove(vm, p, arg(args, 0))))
+    Ok(bool_value(remove::<MapEntry>(vm, p, arg(args, 0))))
 }
 
 fn map_clear(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
-    if let Some(data) = vm.heap.maps.get_raw_mut(p) {
-        data.entries.fill((Value::EMPTY, Value::EMPTY));
-    }
+    clear::<MapEntry>(vm, p);
     Ok(Value::UNDEFINED)
 }
 
@@ -176,7 +182,7 @@ fn map_clear(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value
 fn map_get_or_insert(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
     let key = canonical_key(arg(args, 0)); let value = arg(args, 1);
-    if let Some(pos) = map_find_index(vm, p, key) { return Ok(map_value_at(vm, p, pos)); }
+    if let Some(found) = map_value(vm, p, key) { return Ok(found); }
     map_store(vm, p, key, value); Ok(value)
 }
 
@@ -186,7 +192,7 @@ fn map_get_or_insert_computed(vm: &mut Vm, host: Host<'_>, this: Value, args: &[
     let callback = arg(args, 1);
     if !is_callable_value(vm, callback) { return Err(err(ErrorKind::TypeError, "getOrInsertComputed callback is not callable")); }
     let key = canonical_key(arg(args, 0));
-    if let Some(pos) = map_find_index(vm, p, key) { return Ok(map_value_at(vm, p, pos)); }
+    if let Some(found) = map_value(vm, p, key) { return Ok(found); }
     with_roots(vm, |vm| { vm.root_temp(key); let value = vm.call_value(callback, Value::UNDEFINED, &[key], host)?; vm.root_temp(value); map_store(vm, p, key, value); Ok(value) })
 }
 
@@ -197,30 +203,8 @@ fn weak_key_ok(vm: &Vm, value: Value) -> bool {
     match vm.heap.symbol(id) { Some(data) => !data.registered, None => id.is_well_known() }
 }
 
-#[rustfmt::skip]
-fn weak_key_live(vm: &Vm, value: Value) -> bool {
-    if let Some(id) = value.as_object() { return vm.heap.is_live(id); }
-    match value.as_symbol() { Some(id) if id.is_gc_managed() => vm.heap.symbol(id).is_some(), Some(_) => true, None => false }
-}
-
-#[rustfmt::skip]
-fn weak_map_prune(vm: &mut Vm, p: u32) {
-    let dead: Vec<usize> = vm.heap.weak_maps.get_raw(p).map_or_else(Vec::new, |d| d.entries.iter().enumerate().filter(|(_, (k, _))| !weak_key_live(vm, *k)).map(|(i, _)| i).collect());
-    if let Some(data) = vm.heap.weak_maps.get_raw_mut(p) { for &i in dead.iter().rev() { data.entries.remove(i); } }
-}
-
-#[rustfmt::skip]
 fn weak_map_get_value(vm: &Vm, p: u32, key: Value) -> Option<Value> {
-    let data = vm.heap.weak_maps.get_raw(p)?;
-    data.entries.iter().find(|&&(k, _)| same_value_zero(k, key, &vm.heap)).map(|&(_, v)| v)
-}
-
-#[rustfmt::skip]
-fn weak_map_set_value(vm: &mut Vm, p: u32, key: Value, value: Value) {
-    let pos = vm.heap.weak_maps.get_raw(p).and_then(|d| d.entries.iter().position(|&(k, _)| same_value_zero(k, key, &vm.heap)));
-    if let Some(data) = vm.heap.weak_maps.get_raw_mut(p) {
-        if let Some(pos) = pos { data.entries[pos].1 = value; } else { data.entries.push((key, value)); }
-    }
+    vm.heap.weak_maps.get_raw(p)?.entries.get(&key).copied()
 }
 
 #[rustfmt::skip]
@@ -228,9 +212,8 @@ fn weak_map_get_or_insert(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]
     let p = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap method on non-WeakMap")?;
     let key = arg(args, 0); let value = arg(args, 1);
     if !weak_key_ok(vm, key) { return Err(err(ErrorKind::TypeError, "Invalid value used as weak collection key")); }
-    weak_map_prune(vm, p);
     if let Some(found) = weak_map_get_value(vm, p, key) { return Ok(found); }
-    weak_map_set_value(vm, p, key, value); Ok(value)
+    weak_map_store(vm, p, key, value); Ok(value)
 }
 
 #[rustfmt::skip]
@@ -239,9 +222,8 @@ fn weak_map_get_or_insert_computed(vm: &mut Vm, host: Host<'_>, this: Value, arg
     let key = arg(args, 0); let callback = arg(args, 1);
     if !weak_key_ok(vm, key) { return Err(err(ErrorKind::TypeError, "Invalid value used as weak collection key")); }
     if !is_callable_value(vm, callback) { return Err(err(ErrorKind::TypeError, "getOrInsertComputed callback is not callable")); }
-    weak_map_prune(vm, p);
     if let Some(found) = weak_map_get_value(vm, p, key) { return Ok(found); }
-    with_roots(vm, |vm| { vm.root_temp(key); let value = vm.call_value(callback, Value::UNDEFINED, &[key], host)?; vm.root_temp(value); weak_map_set_value(vm, p, key, value); Ok(value) })
+    with_roots(vm, |vm| { vm.root_temp(key); let value = vm.call_value(callback, Value::UNDEFINED, &[key], host)?; vm.root_temp(value); weak_map_store(vm, p, key, value); Ok(value) })
 }
 
 fn set_add(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -252,19 +234,17 @@ fn set_add(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
 
 fn set_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Set, "Set method on non-Set")?;
-    Ok(bool_value(set_find_index(vm, p, arg(args, 0)).is_some()))
+    Ok(bool_value(has_entry::<Value>(vm, p, arg(args, 0))))
 }
 
 fn set_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Set, "Set method on non-Set")?;
-    Ok(bool_value(set_remove_value(vm, p, arg(args, 0))))
+    Ok(bool_value(remove::<Value>(vm, p, arg(args, 0))))
 }
 
 fn set_clear(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Set, "Set method on non-Set")?;
-    if let Some(data) = vm.heap.sets.get_raw_mut(p) {
-        data.entries.fill(Value::EMPTY);
-    }
+    clear::<Value>(vm, p);
     Ok(Value::UNDEFINED)
 }
 
@@ -287,17 +267,16 @@ fn collection_for_each(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value],
     let callback = arg(args, 0);
     if !is_callable_value(vm, callback) { return Err(err(ErrorKind::TypeError, "forEach callback is not callable")); }
     let this_arg = callback_this(vm, callback, arg(args, 1));
-    let mut index = 0usize;
+    let mut cursor = 0;
     loop {
-        if is_map {
-            let Some((key, value)) = vm.heap.maps.get_raw(payload).and_then(|d| d.entries.get(index)).copied() else { return Ok(Value::UNDEFINED); };
-            index += 1;
-            if !key.is_empty() { vm.call_value(callback, this_arg, &[value, key, this], host)?; }
+        let (key, value) = if is_map {
+            let Some(entry) = next_entry::<MapEntry>(vm, payload, &mut cursor) else { return Ok(Value::UNDEFINED); };
+            entry
         } else {
-            let Some(value) = vm.heap.sets.get_raw(payload).and_then(|d| d.entries.get(index)).copied() else { return Ok(Value::UNDEFINED); };
-            index += 1;
-            if !value.is_empty() { vm.call_value(callback, this_arg, &[value, value, this], host)?; }
-        }
+            let Some(value) = next_entry::<Value>(vm, payload, &mut cursor) else { return Ok(Value::UNDEFINED); };
+            (value, value)
+        };
+        vm.call_value(callback, this_arg, &[value, key, this], host)?;
     }
 }
 
@@ -374,10 +353,6 @@ fn collection_iter_next(
     let index_atom = vm.atoms.intern(HIDDEN_INDEX);
     let target =
         get_dict_value(vm, id, target_atom).ok_or_else(|| err(ErrorKind::TypeError, message))?;
-    let index = get_dict_value(vm, id, index_atom)
-        .and_then(|value| value.as_i32())
-        .unwrap_or(0)
-        .max(0) as usize;
     let target_kind = if is_map {
         ObjectKind::Map
     } else {
@@ -388,51 +363,32 @@ fn collection_iter_next(
         .filter(|&tid| vm.heap.kind_of(tid) == target_kind)
         .ok_or_else(|| err(ErrorKind::TypeError, message))?;
     let payload = vm.heap.header(target_id).payload as u32;
-    let (new_index, item) = if is_map {
-        next_map_iteration(vm, payload, index, kind)?
-    } else {
-        next_set_iteration(vm, payload, index, kind)?
+    let Some(position) = get_dict_value(vm, id, index_atom).and_then(Value::as_f64) else {
+        return iter_result(vm, host, Value::UNDEFINED, true);
     };
-    let stored_index = if item.is_some() {
-        new_index as i32
+    let mut cursor = position as u64;
+    let item = if is_map {
+        next_map_item(vm, payload, &mut cursor, kind)?
     } else {
-        i32::MAX
+        next_set_item(vm, payload, &mut cursor, kind)?
     };
-    update_dict_value(vm, id, index_atom, Value::from_i32(stored_index));
-    match item {
-        Some(value) => iter_result(vm, host, value, false),
-        None => iter_result(vm, host, Value::UNDEFINED, true),
-    }
+    // An exhausted iterator stays done even when the collection grows again afterwards,
+    // so it keeps no position at all.
+    let position = item.map_or(Value::UNDEFINED, |_| Value::from_number(cursor as f64));
+    update_dict_value(vm, id, index_atom, position);
+    iter_result(vm, host, item.unwrap_or(Value::UNDEFINED), item.is_none())
 }
 
 #[rustfmt::skip]
-fn next_map_iteration(vm: &mut Vm, payload: u32, mut index: usize, kind: u32) -> R<(usize, Option<Value>)> {
-    loop {
-        let entry = vm.heap.maps.get_raw(payload).and_then(|d| d.entries.get(index)).copied();
-        let Some((key, value)) = entry else {
-            let len = vm.heap.maps.get_raw(payload).map_or(index, |d| d.entries.len());
-            return Ok((len, None));
-        };
-        index += 1;
-        if key.is_empty() { continue; }
-        let item = match kind { MAP_KEYS => key, MAP_VALUES => value, _ => make_array_owned(vm, vec![key, value])? };
-        return Ok((index, Some(item)));
-    }
+fn next_map_item(vm: &mut Vm, payload: u32, cursor: &mut u64, kind: u32) -> R<Option<Value>> {
+    let Some((key, value)) = next_entry(vm, payload, cursor) else { return Ok(None); };
+    Ok(Some(match kind { MAP_KEYS => key, MAP_VALUES => value, _ => make_array_owned(vm, vec![key, value])? }))
 }
 
 #[rustfmt::skip]
-fn next_set_iteration(vm: &mut Vm, payload: u32, mut index: usize, kind: u32) -> R<(usize, Option<Value>)> {
-    loop {
-        let value = vm.heap.sets.get_raw(payload).and_then(|d| d.entries.get(index)).copied();
-        let Some(value) = value else {
-            let len = vm.heap.sets.get_raw(payload).map_or(index, |d| d.entries.len());
-            return Ok((len, None));
-        };
-        index += 1;
-        if value.is_empty() { continue; }
-        let item = if kind == SET_VALUES { value } else { make_array_owned(vm, vec![value, value])? };
-        return Ok((index, Some(item)));
-    }
+fn next_set_item(vm: &mut Vm, payload: u32, cursor: &mut u64, kind: u32) -> R<Option<Value>> {
+    let Some(value) = next_entry(vm, payload, cursor) else { return Ok(None); };
+    Ok(Some(if kind == SET_VALUES { value } else { make_array_owned(vm, vec![value, value])? }))
 }
 
 fn map_iter_next(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
@@ -472,7 +428,7 @@ fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
     }
     let proto = global_proto(vm, host, "Map")?;
     let base = vm.enter_roots();
-    let map_value = alloc_map_instance(vm, proto, Vec::new());
+    let map_value = alloc_map_instance(vm, proto);
     vm.root_temp(map_value);
     let Some(map_id) = map_value.as_object() else {
         vm.exit_roots(base);
@@ -506,21 +462,14 @@ fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
 }
 
 fn group_into_map(vm: &mut Vm, host: Host<'_>, payload: u32, key: Value, item: Value) -> R<()> {
-    if let Some(pos) = map_find_index(vm, payload, key) {
-        let group = vm
-            .heap
-            .maps
-            .get_raw(payload)
-            .and_then(|d| d.entries.get(pos))
-            .map_or(Value::UNDEFINED, |&(_, v)| v);
-        if let Some(group_id) = group
+    if let Some(group) = map_value(vm, payload, key)
+        && let Some(group_id) = group
             .as_object()
             .filter(|&id| vm.heap.kind_of(id) == ObjectKind::Array)
-        {
-            let length = crate::builtins::array_len(vm, group_id);
-            let _ = set_element(vm, host, group, Value::from_i32(length as i32), item, false)?;
-            return Ok(());
-        }
+    {
+        let length = crate::builtins::array_len(vm, group_id);
+        let _ = set_element(vm, host, group, Value::from_i32(length as i32), item, false)?;
+        return Ok(());
     }
     let group = make_array_owned(vm, vec![item])?;
     map_store(vm, payload, key, group);
@@ -558,16 +507,19 @@ fn record_has(vm: &mut Vm, host: Host<'_>, record: &SetRecord, value: Value) -> 
     Ok(to_bool(vm, result))
 }
 
-#[rustfmt::skip]
-fn finish_set_ops(vm: &mut Vm, host: Host<'_>, ops: &SetOps) -> R<Value> {
+/// The result is a rooted object from the start, so the collector traces the values it holds
+/// while the other collection's methods run.
+fn result_set(vm: &mut Vm, host: Host<'_>, data: SetData) -> R<(Value, u32)> {
     let proto = global_proto(vm, host, "Set")?;
-    let entries: Vec<Value> = ops.iter().collect();
-    let base = vm.enter_roots();
-    for &value in &entries { vm.root_temp(value); }
-    let result = alloc_set_instance(vm, proto, entries);
+    let result = alloc_set_instance(vm, proto, data);
     vm.root_temp(result);
-    vm.exit_roots(base);
-    Ok(result)
+    let payload = set_this_payload(vm, result)?;
+    Ok((result, payload))
+}
+
+fn copy_set(vm: &mut Vm, host: Host<'_>, payload: u32) -> R<(Value, u32)> {
+    let data = vm.heap.sets.get_raw(payload).cloned();
+    result_set(vm, host, data.unwrap_or_default())
 }
 
 #[rustfmt::skip]
@@ -577,20 +529,19 @@ fn set_this_payload(vm: &Vm, this: Value) -> R<u32> {
 
 #[rustfmt::skip]
 fn root_values(vm: &mut Vm, payload: u32) -> Vec<Value> {
-    let values = set_live_values(vm, payload);
+    let mut cursor = 0;
+    let values: Vec<Value> = core::iter::from_fn(|| next_entry(vm, payload, &mut cursor)).collect();
     for &value in &values { vm.root_temp(value); }
     values
 }
 
 #[rustfmt::skip]
 fn for_each_live_set(vm: &mut Vm, payload: u32, mut f: impl FnMut(&mut Vm, Value) -> R<bool>) -> R<bool> {
-    let mut index = 0usize;
-    loop {
-        let Some(value) = vm.heap.sets.get_raw(payload).and_then(|d| d.entries.get(index)).copied() else { return Ok(true); };
-        index += 1;
-        if value.is_empty() { continue; }
+    let mut cursor = 0;
+    while let Some(value) = next_entry(vm, payload, &mut cursor) {
         if !f(vm, value)? { return Ok(false); }
     }
+    Ok(true)
 }
 
 #[rustfmt::skip]
@@ -617,15 +568,12 @@ fn set_union(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let mut ops = SetOps::new();
-        for &value in &root_values(vm, payload) { ops.add(value, &vm.heap); }
+        let (result, out) = copy_set(vm, host, payload)?;
         scan_record_keys(vm, host, &record, |vm, _, value| {
-            let key = canonical_key(value);
-            vm.root_temp(key);
-            ops.add(key, &vm.heap);
+            set_add_value(vm, out, value);
             Ok(true)
         })?;
-        finish_set_ops(vm, host, &ops)
+        Ok(result)
     })
 }
 
@@ -635,20 +583,18 @@ fn set_intersection(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let mut ops = SetOps::new();
-        if (set_live_count(vm, payload) as f64) <= record.size {
+        let (result, out) = result_set(vm, host, SetData::default())?;
+        if (size::<Value>(vm, payload) as f64) <= record.size {
             for &value in &root_values(vm, payload) {
-                if record_has(vm, host, &record, value)? { ops.add(value, &vm.heap); }
+                if record_has(vm, host, &record, value)? { set_add_value(vm, out, value); }
             }
         } else {
             scan_record_keys(vm, host, &record, |vm, _, value| {
-                let key = canonical_key(value);
-                vm.root_temp(key);
-                if set_find_index(vm, payload, key).is_some() { ops.add(key, &vm.heap); }
+                if has_entry::<Value>(vm, payload, value) { set_add_value(vm, out, value); }
                 Ok(true)
             })?;
         }
-        finish_set_ops(vm, host, &ops)
+        Ok(result)
     })
 }
 
@@ -658,20 +604,19 @@ fn set_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let mut ops = SetOps::new();
-        if (set_live_count(vm, payload) as f64) <= record.size {
-            for &value in &root_values(vm, payload) {
-                if !record_has(vm, host, &record, value)? { ops.add(value, &vm.heap); }
-            }
+        let (result, out) = copy_set(vm, host, payload)?;
+        if (size::<Value>(vm, payload) as f64) <= record.size {
+            for_each_live_set(vm, out, |vm, value| {
+                if record_has(vm, host, &record, value)? { remove::<Value>(vm, out, value); }
+                Ok(true)
+            })?;
         } else {
-            for &value in &root_values(vm, payload) { ops.add(value, &vm.heap); }
             scan_record_keys(vm, host, &record, |vm, _, value| {
-                let key = canonical_key(value);
-                ops.delete(key, &vm.heap);
+                remove::<Value>(vm, out, value);
                 Ok(true)
             })?;
         }
-        finish_set_ops(vm, host, &ops)
+        Ok(result)
     })
 }
 
@@ -681,15 +626,12 @@ fn set_symmetric_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Va
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let mut ops = SetOps::new();
-        for &value in &root_values(vm, payload) { ops.add(value, &vm.heap); }
+        let (result, out) = copy_set(vm, host, payload)?;
         scan_record_keys(vm, host, &record, |vm, _, value| {
-            let key = canonical_key(value);
-            vm.root_temp(key);
-            if set_find_index(vm, payload, key).is_some() { ops.delete(key, &vm.heap); } else { ops.add(key, &vm.heap); }
+            if has_entry::<Value>(vm, payload, value) { remove::<Value>(vm, out, value); } else { set_add_value(vm, out, value); }
             Ok(true)
         })?;
-        finish_set_ops(vm, host, &ops)
+        Ok(result)
     })
 }
 
@@ -699,7 +641,7 @@ fn set_is_subset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        if (set_live_count(vm, payload) as f64) > record.size { return Ok(FALSE); }
+        if (size::<Value>(vm, payload) as f64) > record.size { return Ok(FALSE); }
         let subset = for_each_live_set(vm, payload, |vm, value| record_has(vm, host, &record, value))?;
         Ok(bool_value(subset))
     })
@@ -711,10 +653,10 @@ fn set_is_superset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        if (set_live_count(vm, payload) as f64) < record.size { return Ok(FALSE); }
+        if (size::<Value>(vm, payload) as f64) < record.size { return Ok(FALSE); }
         let mut result = TRUE;
         scan_record_keys(vm, host, &record, |vm, _, value| {
-            if set_find_index(vm, payload, canonical_key(value)).is_none() { result = FALSE; return Ok(false); }
+            if !has_entry::<Value>(vm, payload, value) { result = FALSE; return Ok(false); }
             Ok(true)
         })?;
         Ok(result)
@@ -727,13 +669,13 @@ fn set_is_disjoint_from(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        if (set_live_count(vm, payload) as f64) <= record.size {
+        if (size::<Value>(vm, payload) as f64) <= record.size {
             let disjoint = for_each_live_set(vm, payload, |vm, value| Ok(!record_has(vm, host, &record, value)?))?;
             return Ok(bool_value(disjoint));
         }
         let mut disjoint = TRUE;
         scan_record_keys(vm, host, &record, |vm, _, value| {
-            if set_find_index(vm, payload, canonical_key(value)).is_some() { disjoint = FALSE; return Ok(false); }
+            if has_entry::<Value>(vm, payload, value) { disjoint = FALSE; return Ok(false); }
             Ok(true)
         })?;
         Ok(disjoint)
