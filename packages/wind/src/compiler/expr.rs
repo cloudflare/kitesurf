@@ -472,11 +472,21 @@ impl<'a> Compiler<'a> {
                 self.emit_delete_super(dst, *property, span)
             }
             ExprKind::Member {
-                object, property, ..
+                object,
+                property,
+                optional,
             } => {
                 let mark = self.temp_mark();
                 let obj = self.alloc_temp(span)?;
-                self.compile_expr_to(*object, obj)?;
+                let short = self.chain_needs_optional(arg).then(|| self.new_label());
+                if let Some(label) = short {
+                    self.emit_chain_node(*object, obj, label)?;
+                    if *optional {
+                        self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, obj, label, span);
+                    }
+                } else {
+                    self.compile_expr_to(*object, obj)?;
+                }
                 let result = match property {
                     MemberProp::Ident(atom) | MemberProp::Private(atom) => {
                         let atom_idx = self.chunk_atom_idx(*atom)?;
@@ -496,6 +506,13 @@ impl<'a> Compiler<'a> {
                         Ok(())
                     }
                 };
+                if let Some(label) = short {
+                    let end = self.new_label();
+                    self.emit_jmp_label(end, span);
+                    self.bind_label(label);
+                    self.emit_bool(true, dst, span);
+                    self.bind_label(end);
+                }
                 self.free_temps(mark);
                 result
             }

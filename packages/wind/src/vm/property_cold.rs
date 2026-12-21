@@ -693,6 +693,14 @@ fn delete_property_raw(
     value: Value,
     atom: Atom,
 ) -> Result<bool, JsError> {
+    if value.is_nullish() {
+        return Err(type_error("cannot delete a property of null or undefined"));
+    }
+    if let Some(text) = value.as_string() {
+        let index = atom_index(vm, atom);
+        let present = index.is_some_and(|i| i < vm.heap.strings.len(text));
+        return Ok(!present && !atom_text_is(vm, atom, "length"));
+    }
     let Some(id) = value.as_object() else {
         return Ok(true);
     };
@@ -737,25 +745,20 @@ fn delete_index_raw(
     target: Value,
     key: Value,
 ) -> Result<bool, JsError> {
-    if let Some(id) = target.as_object()
-        && is_proxy_object(vm.heap.header(id))
-    {
-        let atom = super::ops::value_to_atom(vm, host, key)?;
-        return delete_property_raw(vm, host, target, atom);
+    if target.is_nullish() {
+        return Err(type_error("cannot delete a property of null or undefined"));
     }
-    let Some(index) = super::property::index_of_key(vm, key) else {
+    let index = super::property::index_of_key(vm, key);
+    let (Some(id), Some(index)) = (target.as_object(), index) else {
         let atom = super::ops::value_to_atom(vm, host, key)?;
         return delete_property_raw(vm, host, target, atom);
-    };
-    let Some(id) = target.as_object() else {
-        return Ok(true);
     };
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
         return host.host_delete_prop(vm, header.host_handle(), key);
     }
     let atom = vm.atoms.intern(&index.to_string());
-    delete_own_key(vm, id, atom)
+    delete_property_raw(vm, host, target, atom)
 }
 /// Enumerates own enumerable string keys in spec order (dense indices, then names).
 pub fn own_enumerable_keys(

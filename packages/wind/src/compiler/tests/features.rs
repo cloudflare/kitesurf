@@ -99,6 +99,38 @@ fn updates_and_constants_keep_distinct_immediate_operations() {
 }
 
 #[test]
+fn deleting_a_property_distinguishes_nullish_bases_from_optional_chains() {
+    let src = r#"
+        var log = [], o = { child: { x: 1 } };
+        var key = { toString() { log.push("key"); return "x"; } };
+        try { delete null[(log.push("expr"), key)]; } catch (e) { log.push(e.name); }
+        try { delete (null?.child).x; } catch (e) { log.push(e.name); }
+        log.push(delete null?.[log.push("bad")], delete null?.child.x);
+        log.push(delete o?.child[key], "x" in o.child);
+        log.join()
+    "#;
+    assert_eq!(
+        crate::eval_fresh(src).unwrap(),
+        "expr,TypeError,TypeError,true,true,key,true,false"
+    );
+}
+
+#[test]
+fn deleting_virtual_string_properties_respects_strictness() {
+    let src = r#"
+        var s = "abc";
+        var log = [delete s[0], delete s["1"], delete s.length, delete s[3], delete s["01"]];
+        try { (function () { "use strict"; delete s[2]; })(); }
+        catch (e) { log.push(e.name); }
+        log.join()
+    "#;
+    assert_eq!(
+        crate::eval_fresh(src).unwrap(),
+        "false,false,false,true,true,TypeError"
+    );
+}
+
+#[test]
 fn compare_jump_fuses_lt_le_eq() {
     for (source, expected) in [
         (
