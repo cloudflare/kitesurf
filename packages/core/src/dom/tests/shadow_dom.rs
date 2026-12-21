@@ -517,6 +517,27 @@ fn nested_slot_rebuilds_when_light_children_change_after_layout() {
 }
 
 #[test]
+fn slotted_text_changes_resize_the_shadow_element_around_the_slot() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = host_id(&dom);
+    let text = dom.create_text_node("Buy");
+    assert!(dom.append_child_node(host, text));
+    let root = build_slotted_tree(
+        &dom,
+        host,
+        r#"<div id="wrap" style="width: max-content"><slot></slot></div>"#,
+    );
+    dom.resolve_layout();
+    let wrap = find_in_subtree(&dom, root, "#wrap");
+    let before = box_size(&dom, wrap).0;
+
+    assert!(dom.set_node_text(text, "Buy everything"));
+    dom.resolve_layout();
+    let after = box_size(&dom, wrap).0;
+    assert!(after > before, "{before} -> {after}");
+}
+
+#[test]
 fn slotted_selector_and_inheritance_come_from_the_slot() {
     let dom = DomHandle::new(HTML, "https://test.example/");
     let host = host_id(&dom);
