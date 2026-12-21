@@ -142,6 +142,21 @@ fn native_is_proxy(
     Ok(if is_proxy { Value::TRUE } else { Value::FALSE })
 }
 
+fn native_mark_non_constructible(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(id) = args.first().and_then(|value| value.as_object()) {
+        let mut header = vm.heap.header(id);
+        header.flags =
+            (header.flags & !crate::heap::FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+        vm.heap.set_header(id, &header);
+    }
+    Ok(Value::UNDEFINED)
+}
+
 /// Installs `Iterator`, `Iterator.from`, and ES2025 iterator helpers.
 pub fn install_iterator_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
@@ -149,6 +164,9 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let is_proxy_atom = vm.atoms.intern("__ks_is_proxy");
     let is_proxy_fn = vm.register_native(is_proxy_atom, native_is_proxy);
     vm.declare_global(is_proxy_atom, is_proxy_fn, true);
+    let mark_atom = vm.atoms.intern("__ks_mark_non_constructible");
+    let mark_fn = vm.register_native(mark_atom, native_mark_non_constructible);
+    vm.declare_global(mark_atom, mark_fn, true);
     let mut prelude = String::with_capacity(
         prelude::ITERATOR_PRELUDE_CORE.len() + sequencing::ITERATOR_PRELUDE_SEQUENCING.len(),
     );
@@ -158,6 +176,7 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
         .eval_source(&prelude, &mut host)
         .expect("iterator prelude compiles");
     vm.remove_global(is_proxy_atom);
+    vm.remove_global(mark_atom);
     vm.root_temp(result);
     let iterator = prelude_entry(vm, &mut host, result, 0, "Iterator");
     let proto = prelude_entry(vm, &mut host, result, 1, "iterator proto");
@@ -683,6 +702,47 @@ mod tests {
             ("make(one).take(1.5).next()", "none:0"),
         ] {
             assert_eq!(run(setup), want, "{setup}");
+        }
+    }
+
+    #[test]
+    fn patched_get_prototype_of_is_not_constructible() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "(function(){try{new Object.getPrototypeOf({});return 'none'}catch(e){return e.name}})()",
+                "TypeError",
+            ),
+            (
+                "(function(){try{Reflect.construct(function(){},[],Object.getPrototypeOf);return true}catch(e){return false}})()",
+                "false",
+            ),
+            (
+                "(function(){var o=Object.create(null);return [Object.getPrototypeOf([])===Array.prototype,Object.getPrototypeOf(1)===Number.prototype,Object.getPrototypeOf(o)===null,Object.getPrototypeOf(Proxy.revocable({},{}).proxy)===Object.prototype,typeof Object.getPrototypeOf,Object.getPrototypeOf.length,Object.getPrototypeOf.name].join('|')})()",
+                "true|true|true|true|function|1|getPrototypeOf",
+            ),
+            (
+                "(function(){var G=function*(){};var g=G();return [Object.getPrototypeOf(g)===G.prototype, typeof Object.getPrototypeOf(function*(){})].join('|')})()",
+                "true|object",
+            ),
+            (
+                "(function(){var G=function*(){};var A=async function*(){};return [Object.getPrototypeOf(G)===Object.getPrototypeOf(eval('(function*(){})')), typeof Object.getPrototypeOf(A())].join('|')})()",
+                "true|object",
+            ),
+            (
+                "(function(){try{Object.getPrototypeOf(null);return 'none'}catch(e){return e.name}})()",
+                "TypeError",
+            ),
+            (
+                "(function(){try{Object.getPrototypeOf();return 'none'}catch(e){return e.name}})()",
+                "TypeError",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(
+                crate::eval_fresh(source).expect(source),
+                *expected,
+                "{source}"
+            );
         }
     }
 }

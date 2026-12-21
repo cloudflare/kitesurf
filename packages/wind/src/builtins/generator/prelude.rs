@@ -844,6 +844,7 @@ var __ks_set_iterator_ctor;
       return originalGetPrototypeOfRef(value);
     };
     meta(patchedGetPrototypeOf, "getPrototypeOf", 1);
+    __ks_mark_non_constructible(patchedGetPrototypeOf);
     originalDefineProperty(Object, "getPrototypeOf", {value: patchedGetPrototypeOf, writable: true, enumerable: false, configurable: true});
   } catch (e) {}
 "#;
