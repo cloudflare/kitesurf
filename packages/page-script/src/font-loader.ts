@@ -153,7 +153,7 @@ let symbols2Demanded = false;
 
 // The deferred stash fetches and registers the faces the scan wanted without the pending
 // promises, so the script-text probe leaves those to it instead of fetching them twice.
-function stashOwns(face: "symbols" | "symbols2" | "math"): boolean {
+function stashOwns(face: "symbols" | "symbols2" | "math" | "emoji" | "cjk"): boolean {
   return deferWants?.[face] === true;
 }
 
@@ -764,20 +764,25 @@ export function demandFacesForScriptText(dom: ScriptTextProbe): void {
     const upgrade = upgradeToFullFonts();
     if (upgrade) tasks.push(upgrade);
   }
-  if (!cjkPending && dom.textUsesCodepoints(CJK_RANGES)) {
+  if (!cjkPending && !stashOwns("cjk") && dom.textUsesCodepoints(CJK_RANGES)) {
     tasks.push(registerCjkIfNeeded());
   }
   for (const { font, ranges } of CJK_REGION_RANGES) {
-    if (!cjkRegionPending.has(font.region) && dom.textUsesCodepoints(ranges)) {
+    if (
+      !cjkRegionPending.has(font.region) &&
+      !deferWants?.cjkRegions.includes(font) &&
+      dom.textUsesCodepoints(ranges)
+    ) {
       tasks.push(registerCjkRegionIfNeeded(font));
     }
   }
-  if (!emojiPending && dom.textUsesCodepoints(EMOJI_RANGES)) {
+  if (!emojiPending && !stashOwns("emoji") && dom.textUsesCodepoints(EMOJI_RANGES)) {
     tasks.push(registerEmojiIfNeeded());
   }
   for (const { scriptFont, ranges } of SCRIPT_FACE_RANGES) {
     if (
       !scriptPending.has(scriptFont.tag) &&
+      !deferWants?.scripts.includes(scriptFont) &&
       scriptFontActive(scriptFont) &&
       dom.textUsesCodepoints(ranges)
     ) {

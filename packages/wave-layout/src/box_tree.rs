@@ -9,7 +9,7 @@ use std::mem::size_of;
 use style::selector_parser::PseudoElement;
 use wave_dom::arena::ChunkedArena;
 use wave_dom::{Document, NodeId};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::style_extract::{BoxStyle, DisplayMode};
 use crate::BoxId;
@@ -197,6 +197,7 @@ pub struct BoxTree {
     meta_table: Vec<BoxMetadata>,
     synthetic_texts: Vec<String>,
     pseudo_sources: FxHashMap<BoxId, PseudoSource>,
+    synthetic_non_ascii: FxHashSet<char>,
     root: Option<BoxId>,
 }
 
@@ -217,6 +218,7 @@ impl BoxTree {
         self.meta_table.clear();
         self.synthetic_texts.clear();
         self.pseudo_sources.clear();
+        self.synthetic_non_ascii.clear();
         self.root = None;
     }
 
@@ -356,6 +358,10 @@ impl BoxTree {
     /// Allocate a text box backed by synthetic text (when no DOM text node owns it).
     pub fn alloc_synthetic_text(&mut self, text: String, style_id: StyleId) -> BoxId {
         let idx = u32::try_from(self.synthetic_texts.len()).expect("synthetic text table exceeded");
+        if !text.is_ascii() {
+            self.synthetic_non_ascii
+                .extend(text.chars().filter(|ch| !ch.is_ascii()));
+        }
         self.synthetic_texts.push(text);
         let mut node = BoxNode::new(BoxKind::Text, None, style_id);
         node.extra_idx = idx;
@@ -399,6 +405,12 @@ impl BoxTree {
             current = node.parent;
         }
         None
+    }
+
+    /// Distinct non-ASCII characters of the synthetic texts, collected at allocation so that font
+    /// selection never has to walk the boxes after a layout.
+    pub fn synthetic_non_ascii(&self) -> impl Iterator<Item = char> + '_ {
+        self.synthetic_non_ascii.iter().copied()
     }
 
     /// Borrow text for a `BoxKind::Text` node without allocating.

@@ -182,6 +182,7 @@ pub struct WaveDoc {
     pub pending_font_invalidation: bool,
     pub non_latin_text_writes: u32,
     pub svg_non_latin_text_writes: u32,
+    generated_text_faces: u32,
 }
 
 impl Deref for WaveDoc {
@@ -302,6 +303,7 @@ impl WaveDoc {
             pending_font_invalidation: false,
             non_latin_text_writes: 0,
             svg_non_latin_text_writes: 0,
+            generated_text_faces: 0,
         }
     }
 
@@ -841,6 +843,7 @@ impl WaveDoc {
     pub fn layout_only(&mut self) {
         self.layout
             .layout_document_incremental(&mut self.dom, &mut self.text);
+        self.note_generated_text();
         self.replaced_layout_dirty = false;
         self.refresh_scroll_watch();
     }
@@ -1681,8 +1684,29 @@ impl WaveDoc {
         self.svg_non_latin_text_writes = self.svg_non_latin_text_writes.wrapping_add(1);
     }
 
-    /// Whether any in-document text holds a codepoint in `ranges`.
+    /// Counts generated text as one write when it first wants a kind of lazy face. Layout rebuilds
+    /// the same markers over and over, and every counted write costs the page a font probe.
+    fn note_generated_text(&mut self) {
+        let chars = self.layout.boxes().synthetic_non_ascii();
+        let wanted = crate::dom::source_scan::lazy_face_flags(chars);
+        if wanted & !self.generated_text_faces == 0 {
+            return;
+        }
+        self.generated_text_faces |= wanted;
+        self.note_non_latin_text_write();
+    }
+
+    /// Whether in-document text, or text the last layout generated, holds a codepoint in `ranges`.
+    /// One probe asks this once per lazy face, so ASCII text must cost it next to nothing.
     pub fn text_uses_codepoints(&mut self, ranges: &[(u32, u32)]) -> bool {
+        let in_ranges = |ch: char| {
+            let cp = ch as u32;
+            ranges.iter().any(|&(start, end)| cp >= start && cp <= end)
+        };
+        if self.layout.boxes().synthetic_non_ascii().any(in_ranges) {
+            return true;
+        }
+        let ascii_misses = ranges.iter().all(|&(start, _)| start > 0x7F);
         for (id, links) in self.dom.iter_nodes() {
             if links.kind != NodeKind::Text {
                 continue;
@@ -1690,10 +1714,10 @@ impl WaveDoc {
             let Some(text) = self.dom.text(id) else {
                 continue;
             };
-            if text.chars().any(|ch| {
-                let cp = ch as u32;
-                ranges.iter().any(|&(start, end)| cp >= start && cp <= end)
-            }) {
+            if ascii_misses && text.is_ascii() {
+                continue;
+            }
+            if text.chars().any(in_ranges) {
                 return true;
             }
         }

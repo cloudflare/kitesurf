@@ -94,6 +94,34 @@ for (const [name, body] of CASES) {
   });
 }
 
+// CSS escapes are ASCII in the source and generated text is in no DOM node, so only the layout
+// knows these glyphs. The second one appears in the layout the screenshot itself runs.
+test("generated content paints real glyphs without list tags", async ({ page, cdpSession }) => {
+  await page.setViewport({ width: 2 * CELL, height: CELL });
+  await setContent(
+    page,
+    markup(`<style>
+      .play::before { content: "\\25B6"; }
+      .late .redo::before { content: "\\21BB"; }
+    </style><span class="play"></span><span class="redo"></span>`),
+  );
+  const first = await cellBitmaps(page, 2);
+  expect(await families(cdpSession)).toContain("Noto Sans Symbols 2");
+  expect(await families(cdpSession)).not.toContain("Noto Sans Math");
+  expect(first.ink[0]).toBeGreaterThan(0);
+  expect(first.ink[1]).toBe(0);
+
+  await page.evaluate(() => {
+    document.body.className = "late";
+  });
+  const late = await cellBitmaps(page, 2);
+  expect(await families(cdpSession)).toContain("Noto Sans Math");
+  expect(late.ink[0]).toBe(first.ink[0]);
+  expect(late.ink[1]).toBeGreaterThan(0);
+  const settled = await cellBitmaps(page, 2);
+  expect(late.ink, "the capture waited for the face").toEqual(settled.ink);
+});
+
 // Noto Sans Mono maps these operators too, but a page without monospace text never registers
 // Mono, so the scan must still want the math face for them.
 test("math operators on a page without monospace text paint real glyphs", async ({

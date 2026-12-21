@@ -170,7 +170,12 @@ export function discoverFontFaces(): void {
 
 /** Resolves initial style and layout (starting font/CSS-image fetches) without changing mode. */
 export function resolveInitialLayout(): void {
-  withGeometryDom((dom) => dom.discoverPendingImages());
+  withGeometryDom((dom) => {
+    dom.discoverPendingImages();
+    // The probe above ran before any box existed, so it missed what this layout generated. Asking
+    // now fetches those faces beside the images instead of after `load`.
+    demandFacesForScriptText(dom);
+  });
 }
 
 /** `document.fonts.load(font, text)`: fetch the pending faces matching the request. */
