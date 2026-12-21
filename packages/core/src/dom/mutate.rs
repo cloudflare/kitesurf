@@ -237,7 +237,9 @@ impl DomHandle {
             }
         }
 
+        drop(doc);
         if applied > 0 {
+            self.topo_mark_dirty();
             self.layout_dirty.set(true);
         }
         if applied == 0 && !errors.is_empty() {
@@ -251,20 +253,24 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "setAttribute")]
     pub fn set_attribute(&self, node_id: u32, name: &str, value: &str) -> bool {
-        let Some(node_id) = self.resolve_node_id(node_id) else {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
             return false;
         };
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(node_id).is_none() {
+        if doc.get_node(internal_id).is_none() {
+            drop(doc);
             return false;
         }
-        let qname = attr_name_for_key(&doc, node_id, name);
+        let qname = attr_name_for_key(&doc, internal_id, name);
+        let tree_len_before = doc.tree().len();
         let mut mutr = doc.mutate();
-        mutr.set_attribute(node_id, qname, value);
+        mutr.set_attribute(internal_id, qname, value);
         drop(mutr);
+        self.topo_refresh_flags(node_id, &doc, internal_id, tree_len_before);
+        drop(doc);
         self.layout_dirty.set(true);
         true
     }
@@ -281,40 +287,48 @@ impl DomHandle {
         qualified_name: &str,
         value: &str,
     ) -> bool {
-        let Some(node_id) = self.resolve_node_id(node_id) else {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
             return false;
         };
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(node_id).is_none() {
+        if doc.get_node(internal_id).is_none() {
+            drop(doc);
             return false;
         }
         let qname = qual_name_for(namespace_uri, qualified_name);
+        let tree_len_before = doc.tree().len();
         let mut mutr = doc.mutate();
-        mutr.set_attribute(node_id, qname, value);
+        mutr.set_attribute(internal_id, qname, value);
         drop(mutr);
+        self.topo_refresh_flags(node_id, &doc, internal_id, tree_len_before);
+        drop(doc);
         self.layout_dirty.set(true);
         true
     }
 
     #[wasm_bindgen(js_name = "removeAttribute")]
     pub fn remove_attribute(&self, node_id: u32, name: &str) -> bool {
-        let Some(node_id) = self.resolve_node_id(node_id) else {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
             return false;
         };
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(node_id).is_none() {
+        if doc.get_node(internal_id).is_none() {
+            drop(doc);
             return false;
         }
-        let qname = attr_name_for_key(&doc, node_id, name);
+        let qname = attr_name_for_key(&doc, internal_id, name);
+        let tree_len_before = doc.tree().len();
         let mut mutr = doc.mutate();
-        mutr.clear_attribute(node_id, qname);
+        mutr.clear_attribute(internal_id, qname);
         drop(mutr);
+        self.topo_refresh_flags(node_id, &doc, internal_id, tree_len_before);
+        drop(doc);
         self.layout_dirty.set(true);
         true
     }
@@ -329,11 +343,14 @@ impl DomHandle {
             Err(_) => return false,
         };
         if doc.get_node(node_id).is_none() {
+            drop(doc);
             return false;
         }
         let mut mutr = doc.mutate();
         mutr.set_select_label(node_id, text.as_deref());
         drop(mutr);
+        drop(doc);
+        self.topo_mark_dirty();
         self.layout_dirty.set(true);
         true
     }
@@ -352,7 +369,10 @@ impl DomHandle {
         let mut mutr = doc.mutate();
         let id = mutr.create_element(qname, Vec::new());
         drop(mutr);
-        self.external_node_id(id)
+        let ext = self.external_node_id(id);
+        self.topo_on_create(ext, &doc, id);
+        drop(doc);
+        ext
     }
     #[wasm_bindgen(js_name = "createElement")]
     pub fn create_element(&self, tag_name: &str) -> u32 {
@@ -368,7 +388,10 @@ impl DomHandle {
         let mut mutr = doc.mutate();
         let id = mutr.create_element(qname, Vec::new());
         drop(mutr);
-        self.external_node_id(id)
+        let ext = self.external_node_id(id);
+        self.topo_on_create(ext, &doc, id);
+        drop(doc);
+        ext
     }
 
     #[wasm_bindgen(js_name = "createElementNS")]
@@ -381,7 +404,10 @@ impl DomHandle {
         let mut mutr = doc.mutate();
         let id = mutr.create_element(qname, Vec::new());
         drop(mutr);
-        self.external_node_id(id)
+        let ext = self.external_node_id(id);
+        self.topo_on_create(ext, &doc, id);
+        drop(doc);
+        ext
     }
 
     #[wasm_bindgen(js_name = "createTextNode")]
@@ -393,7 +419,10 @@ impl DomHandle {
         let mut mutr = doc.mutate();
         let id = mutr.create_text_node(text);
         drop(mutr);
-        self.external_node_id(id)
+        let ext = self.external_node_id(id);
+        self.topo_on_create(ext, &doc, id);
+        drop(doc);
+        ext
     }
 
     #[wasm_bindgen(js_name = "createComment")]
@@ -405,7 +434,10 @@ impl DomHandle {
         let mut mutr = doc.mutate();
         let id = mutr.create_comment_node(text);
         drop(mutr);
-        self.external_node_id(id)
+        let ext = self.external_node_id(id);
+        self.topo_on_create(ext, &doc, id);
+        drop(doc);
+        ext
     }
 
     #[wasm_bindgen(js_name = "setCommentData")]
@@ -489,6 +521,7 @@ impl DomHandle {
         drop(mutr);
         drop(to);
         drop(from);
+        self.topo_mark_dirty();
         elements
             .into_iter()
             .map(|id| self.external_node_id(id))
@@ -505,17 +538,20 @@ impl DomHandle {
             Err(_) => return 0,
         };
         if doc.get_node(source_id).is_none() {
+            drop(doc);
             return 0;
         }
         let mut mutr = doc.mutate();
         let id = mutr.deep_clone_node(source_id);
         drop(mutr);
+        drop(doc);
+        self.topo_mark_dirty();
         self.external_node_id(id)
     }
 
     #[wasm_bindgen(js_name = "appendChildNode")]
     pub fn append_child_node(&self, parent_id: u32, child_id: u32) -> bool {
-        let (Some(parent_id), Some(child_id)) = (
+        let (Some(parent_internal), Some(child_internal)) = (
             self.resolve_node_id(parent_id),
             self.resolve_node_id(child_id),
         ) else {
@@ -526,22 +562,26 @@ impl DomHandle {
             Err(_) => return false,
         };
         if !doc
-            .get_node(parent_id)
+            .get_node(parent_internal)
             .is_some_and(|n| n.can_have_children())
-            || doc.get_node(child_id).is_none()
+            || doc.get_node(child_internal).is_none()
         {
+            drop(doc);
             return false;
         }
+        let tree_len_before = doc.tree().len();
         let mut mutr = doc.mutate();
-        mutr.append_children(parent_id, &[child_id]);
+        mutr.append_children(parent_internal, &[child_internal]);
         drop(mutr);
+        self.topo_on_append(parent_id, child_id, &doc, parent_internal, tree_len_before);
+        drop(doc);
         self.layout_dirty.set(true);
         true
     }
 
     #[wasm_bindgen(js_name = "insertBeforeNode")]
     pub fn insert_before_node(&self, parent_id: u32, new_child_id: u32, ref_child_id: u32) -> bool {
-        let (Some(parent_id), Some(new_child_id)) = (
+        let (Some(parent_internal), Some(new_child_internal)) = (
             self.resolve_node_id(parent_id),
             self.resolve_node_id(new_child_id),
         ) else {
@@ -555,20 +595,31 @@ impl DomHandle {
             Err(_) => return false,
         };
         if !doc
-            .get_node(parent_id)
+            .get_node(parent_internal)
             .is_some_and(|n| n.can_have_children())
-            || doc.get_node(new_child_id).is_none()
+            || doc.get_node(new_child_internal).is_none()
             || (ref_child_id != 0 && ref_node_id.is_none_or(|id| doc.get_node(id).is_none()))
         {
+            drop(doc);
             return false;
         }
+        let tree_len_before = doc.tree().len();
         let mut mutr = doc.mutate();
         if ref_child_id == 0 {
-            mutr.append_children(parent_id, &[new_child_id]);
+            mutr.append_children(parent_internal, &[new_child_internal]);
         } else {
-            mutr.insert_nodes_before(ref_node_id.unwrap(), &[new_child_id]);
+            mutr.insert_nodes_before(ref_node_id.unwrap(), &[new_child_internal]);
         }
         drop(mutr);
+        self.topo_on_insert_before(
+            parent_id,
+            new_child_id,
+            ref_child_id,
+            &doc,
+            parent_internal,
+            tree_len_before,
+        );
+        drop(doc);
         self.layout_dirty.set(true);
         true
     }
@@ -591,19 +642,23 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "removeNode")]
     pub fn remove_node(&self, node_id: u32) -> bool {
-        let Some(node_id) = self.resolve_node_id(node_id) else {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
             return false;
         };
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(node_id).is_none() {
+        if doc.get_node(internal_id).is_none() {
+            drop(doc);
             return false;
         }
+        let tree_len_before = doc.tree().len();
         let mut mutr = doc.mutate();
-        mutr.remove_node(node_id);
+        mutr.remove_node(internal_id);
         drop(mutr);
+        self.topo_on_remove(node_id, &doc, tree_len_before);
+        drop(doc);
         self.layout_dirty.set(true);
         true
     }
@@ -615,7 +670,7 @@ impl DomHandle {
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn drop_node_inner(&self, node_id: u32) -> bool {
-        let Some(node_id) = self.resolve_node_id(node_id) else {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
             return false;
         };
         let Some(root_id) = self.resolve_node_id(0) else {
@@ -625,24 +680,53 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if node_id == root_id || doc.get_node(node_id).is_none() {
+        if internal_id == root_id || doc.get_node(internal_id).is_none() {
+            drop(doc);
             return false;
         }
+        let tree_len_before = doc.tree().len();
         let mut node_handles = self.node_handles.borrow_mut();
         let mut template_contents = self.template_contents.borrow_mut();
+        let track_topo = {
+            let topo = self.topology.borrow();
+            let clean = !topo.is_dirty();
+            drop(topo);
+            clean
+        };
+        let mut dropped_exts = Vec::new();
+        let mut dropped_count: usize = 0;
         let mut mutr = doc.mutate();
-        mutr.remove_and_drop_node_with(node_id, &mut |dropped| {
+        mutr.remove_and_drop_node_with(internal_id, &mut |dropped| {
+            dropped_count += 1;
+            if track_topo {
+                if let Some(ext) = node_handles.existing_external(dropped) {
+                    dropped_exts.push(ext);
+                }
+            }
             node_handles.retire(dropped);
             template_contents.remove(&dropped);
         });
         drop(mutr);
+        let tree_len_after = doc.tree().len();
+        drop(template_contents);
+        drop(node_handles);
+        drop(doc);
+        if track_topo {
+            let mut topo = self.topology.borrow_mut();
+            if tree_len_after + dropped_count != tree_len_before {
+                topo.mark_dirty();
+            } else {
+                topo.on_drop(node_id, &dropped_exts);
+            }
+            drop(topo);
+        }
         self.layout_dirty.set(true);
         true
     }
 
     #[wasm_bindgen(js_name = "replaceChildNode")]
     pub fn replace_child_node(&self, new_child_id: u32, old_child_id: u32) -> bool {
-        let (Some(new_child_id), Some(old_child_id)) = (
+        let (Some(new_child_internal), Some(old_child_internal)) = (
             self.resolve_node_id(new_child_id),
             self.resolve_node_id(old_child_id),
         ) else {
@@ -652,12 +736,17 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(new_child_id).is_none() || doc.get_node(old_child_id).is_none() {
+        if doc.get_node(new_child_internal).is_none() || doc.get_node(old_child_internal).is_none()
+        {
+            drop(doc);
             return false;
         }
+        let tree_len_before = doc.tree().len();
         let mut mutr = doc.mutate();
-        mutr.replace_node_with(old_child_id, &[new_child_id]);
+        mutr.replace_node_with(old_child_internal, &[new_child_internal]);
         drop(mutr);
+        self.topo_on_replace(new_child_id, old_child_id, &doc, tree_len_before);
+        drop(doc);
         self.layout_dirty.set(true);
         true
     }
@@ -679,7 +768,10 @@ impl DomHandle {
 
         let node = match doc.get_node(nid) {
             Some(n) => n,
-            None => return false,
+            None => {
+                drop(doc);
+                return false;
+            }
         };
         let is_text = matches!(node.data, NodeData::Text(_));
 
@@ -687,6 +779,7 @@ impl DomHandle {
         if is_text {
             mutr.set_node_text(nid, text);
             drop(mutr);
+            drop(doc);
             self.layout_dirty.set(true);
             return true;
         }
@@ -698,6 +791,8 @@ impl DomHandle {
         }
         drop(mutr);
         self.forget_dropped_templates(&doc);
+        drop(doc);
+        self.topo_mark_dirty();
         self.layout_dirty.set(true);
         true
     }

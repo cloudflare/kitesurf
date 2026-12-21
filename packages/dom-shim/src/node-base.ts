@@ -30,7 +30,22 @@ import {
   createDocumentFragmentInternal,
   inScriptlessDocument,
   AttrCls,
+  DOCUMENT_ID,
 } from "./state.js";
+import {
+  TOPO_FALLBACK,
+  readChildCount,
+  readParentId,
+  topoAdjacentElementSibling,
+  topoChildCount,
+  topoChildIds,
+  topoDescendantsOf,
+  topoFirstChild,
+  topoLastChild,
+  topoNextSibling,
+  topoParentId,
+  topoPrevSibling,
+} from "./topology.js";
 import { recordOp, recordCdpMutation } from "./record.js";
 import {
   nodeIndexOf,
@@ -285,7 +300,7 @@ function ownChildNodes(node: NodeBase): NodeListCls<NodeBase> {
   if (cached) return cached;
   const id = node._id;
   const list = makeNodeList(() => {
-    const ids = Array.from(dom.childIds(id));
+    const ids = topoChildIds(id) ?? Array.from(dom.childIds(id));
     return ids
       .map((cid) => cache.get(cid) || nodeFor(cid))
       .filter((n): n is NodeBase => n !== null);
@@ -318,6 +333,13 @@ function wrapperAt(parentId: number, start: number, step: number): NodeBase | nu
 
 function edgeChild(node: NodeBase, edge: "first" | "last"): NodeBase | null {
   if (node instanceof NodeBase && node._id >= 0 && node.nodeType !== DOCUMENT_NODE) {
+    let cur = edge === "first" ? topoFirstChild(node._id) : topoLastChild(node._id);
+    while (cur >= 0) {
+      const child = cache.get(cur) || nodeFor(cur);
+      if (child) return child;
+      cur = edge === "first" ? topoNextSibling(cur) : topoPrevSibling(cur);
+    }
+    if (cur !== TOPO_FALLBACK) return null;
     return edge === "first"
       ? wrapperAt(node._id, 0, 1)
       : wrapperAt(node._id, dom.childCount(node._id) - 1, -1);
@@ -327,7 +349,28 @@ function edgeChild(node: NodeBase, edge: "first" | "last"): NodeBase | null {
   return edge === "first" ? kids[0] : kids[kids.length - 1];
 }
 
+function topoAdjacentSiblingWrapper(
+  nodeId: number,
+  side: "next" | "previous",
+): NodeBase | null | undefined {
+  const parentId = topoParentId(nodeId);
+  if (parentId === TOPO_FALLBACK) return undefined;
+  if (parentId < 0) return null;
+  if (parentId === DOCUMENT_ID || hostIdToDoc.has(parentId)) return undefined;
+  let cur = side === "next" ? topoNextSibling(nodeId) : topoPrevSibling(nodeId);
+  while (cur >= 0) {
+    const sibling = cache.get(cur) || nodeFor(cur);
+    if (sibling) return sibling;
+    cur = side === "next" ? topoNextSibling(cur) : topoPrevSibling(cur);
+  }
+  return cur === TOPO_FALLBACK ? undefined : null;
+}
+
 function adjacentSibling(node: NodeBase, side: "next" | "previous"): NodeBase | null {
+  if (node._id >= 0) {
+    const fast = topoAdjacentSiblingWrapper(node._id, side);
+    if (fast !== undefined) return fast;
+  }
   const parent = node.parentNode;
   if (!parent) return null;
 
@@ -544,10 +587,10 @@ function copyCommentDataToClone(sourceId: number, cloneId: number): void {
   let srcChildren: ArrayLike<number> = [];
   let cloneChildren: ArrayLike<number> = [];
   try {
-    srcChildren = dom.childIds(sourceId);
+    srcChildren = topoChildIds(sourceId) ?? dom.childIds(sourceId);
   } catch {}
   try {
-    cloneChildren = dom.childIds(cloneId);
+    cloneChildren = topoChildIds(cloneId) ?? dom.childIds(cloneId);
   } catch {}
   const n = Math.min(srcChildren?.length || 0, cloneChildren?.length || 0);
   for (let i = 0; i < n; i++) {
@@ -574,10 +617,10 @@ function copyElemNsToClone(sourceId: number, cloneId: number): void {
   let srcChildren: ArrayLike<number> = [];
   let cloneChildren: ArrayLike<number> = [];
   try {
-    srcChildren = dom.childIds(sourceId);
+    srcChildren = topoChildIds(sourceId) ?? dom.childIds(sourceId);
   } catch {}
   try {
-    cloneChildren = dom.childIds(cloneId);
+    cloneChildren = topoChildIds(cloneId) ?? dom.childIds(cloneId);
   } catch {}
   const n = Math.min(srcChildren?.length || 0, cloneChildren?.length || 0);
   for (let i = 0; i < n; i++) {
@@ -588,7 +631,7 @@ function copyElemNsToClone(sourceId: number, cloneId: number): void {
 function unwrappedSubtreeIds(nodeId: number): number[] | null {
   if (hasLiveWrapper(nodeId) || adoptedWrapperIds.has(nodeId)) return null;
   try {
-    const descendants = Array.from(dom.descendantsOf(nodeId));
+    const descendants = topoDescendantsOf(nodeId) ?? Array.from(dom.descendantsOf(nodeId));
     if (descendants.some((id) => hasLiveWrapper(id) || adoptedWrapperIds.has(id))) return null;
     descendants.push(nodeId);
     return descendants;
@@ -640,7 +683,7 @@ function collectTextContent(rootId: number): string {
       continue;
     }
     if (info.nodeType !== ELEMENT_NODE && info.nodeType !== DOCUMENT_FRAGMENT_NODE) continue;
-    const kids = Array.from(dom.childIds(id));
+    const kids = topoChildIds(id) ?? Array.from(dom.childIds(id));
     for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
   }
   return out;
@@ -939,7 +982,7 @@ const LEAF_PARENT_TYPES = new Set<number>([
 function safeReferenceId(parentId: number, referenceId: number) {
   if (referenceId === 0) return 0;
   try {
-    return dom.parentId(referenceId) === parentId ? referenceId : 0;
+    return readParentId(referenceId) === parentId ? referenceId : 0;
   } catch {
     return 0;
   }
@@ -1000,7 +1043,7 @@ function ensureTemplateContent(templateId: number): DocumentFragmentImpl {
   templateOfContent.set(fragId, templateId);
   let kids: number[];
   try {
-    kids = Array.from(dom.childIds(templateId));
+    kids = topoChildIds(templateId) ?? Array.from(dom.childIds(templateId));
   } catch {
     kids = [];
   }
@@ -1236,7 +1279,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     const removedIds: number[] = [];
     // Children a drop did not free: only these still exist in wasm to lose a name.
     const keptIds: number[] = [];
-    const rawIds = Array.from(dom.childIds(this._id));
+    const rawIds = topoChildIds(this._id) ?? Array.from(dom.childIds(this._id));
     const observed = hasChildListObserver(this._id);
     const transientlyObserved = hasSubtreeObserver(this._id);
     for (const cid of rawIds) {
@@ -1300,6 +1343,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     return edgeChild(this, "last");
   }
   hasChildNodes() {
+    if (this._id >= 0 && this.nodeType !== DOCUMENT_NODE) {
+      const count = topoChildCount(this._id);
+      if (count !== TOPO_FALLBACK) return count > 0;
+    }
     return this.childNodes.length > 0;
   }
   contains(other: Idl.Node | null): boolean {
@@ -1315,7 +1362,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       if (cur === this._id) return true;
       let p;
       try {
-        p = dom.parentId(cur);
+        p = readParentId(cur);
       } catch {
         return false;
       }
@@ -1372,7 +1419,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       p = this._parentIdCache;
     } else {
       try {
-        p = dom.parentId(this._id);
+        p = readParentId(this._id);
       } catch {
         return null;
       }
@@ -1398,7 +1445,9 @@ class NodeBase extends KsEventTarget implements Idl.Node {
   // A child with nodeType ELEMENT_NODE is an Element wrapper.
   get nextElementSibling(): Element | null {
     if (this._id >= 0) {
-      const sid = dom.adjacentElementSiblingId(this._id, true);
+      const topoSid = topoAdjacentElementSibling(this._id, true);
+      const sid =
+        topoSid !== TOPO_FALLBACK ? topoSid : dom.adjacentElementSiblingId(this._id, true);
       return sid >= 0 ? elementFor(sid) : null;
     }
     const kids = parentChildArray(this);
@@ -1413,7 +1462,9 @@ class NodeBase extends KsEventTarget implements Idl.Node {
   }
   get previousElementSibling(): Element | null {
     if (this._id >= 0) {
-      const sid = dom.adjacentElementSiblingId(this._id, false);
+      const topoSid = topoAdjacentElementSibling(this._id, false);
+      const sid =
+        topoSid !== TOPO_FALLBACK ? topoSid : dom.adjacentElementSiblingId(this._id, false);
       return sid >= 0 ? elementFor(sid) : null;
     }
     const kids = parentChildArray(this);
@@ -1510,7 +1561,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       let oldPrevSibling: NodeBase | null = null;
       let oldNextSibling: NodeBase | null = null;
       try {
-        const opId = dom.parentId(child._id);
+        const opId = readParentId(child._id);
         if (opId >= 0) {
           oldParent = opId === this._id ? this : nodeFor(opId);
           oldPrevSibling = child.previousSibling || null;
@@ -1523,7 +1574,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         oldIndex = nodeIndexOf(child);
       }
       try {
-        const curParent = dom.parentId(child._id);
+        const curParent = readParentId(child._id);
         // Blitz corrupts its child list if appendChildNode receives an attached same-parent child.
         if (curParent === this._id) dom.removeNode(child._id);
       } catch {}
@@ -1533,7 +1584,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       dom.appendChildNode(this._id, child._id);
       bumpMutationSeq(undefined, true);
       {
-        const newIdx = dom.childCount(this._id) - 1;
+        const newIdx = readChildCount(this._id) - 1;
         if (newIdx >= 0) rangeAfterInsert(this, newIdx, 1);
       }
       if (oldParent && !intraParent && typeof oldParent._id === "number" && oldParent._id >= 0) {
@@ -1596,7 +1647,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       let parentMatches = refParent === this;
       if (!parentMatches && typeof this._id === "number" && this._id >= 0) {
         try {
-          const wp = dom.parentId(refChild._id);
+          const wp = readParentId(refChild._id);
           parentMatches = wp >= 0 && wp === this._id;
         } catch {}
       }
@@ -1694,7 +1745,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     let oldPrevSibling: NodeBase | null = null;
     let oldNextSibling: NodeBase | null = null;
     try {
-      const opId = dom.parentId(newId);
+      const opId = readParentId(newId);
       if (opId >= 0) {
         oldParent = opId === this._id ? this : nodeFor(opId);
         oldPrevSibling = newChild.previousSibling || null;
@@ -1707,10 +1758,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     const insertBeforeOldIndex = oldParent && tracksRanges ? nodeIndexOf(newChild) : -1;
     let refIndex = -1;
     if (tracksRanges) {
-      refIndex = refChild ? nodeIndexOf(refChild) : dom.childCount(this._id);
+      refIndex = refChild ? nodeIndexOf(refChild) : readChildCount(this._id);
     }
     try {
-      const curParent = dom.parentId(newId);
+      const curParent = readParentId(newId);
       if (curParent === this._id) {
         // Detach before the wasm move; an attached same-parent move corrupts Blitz's child list.
         dom.removeNode(newId);
@@ -1777,7 +1828,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       let parentMatches = pn === this;
       if (!parentMatches && typeof this._id === "number" && this._id >= 0) {
         try {
-          const wp = dom.parentId(child._id);
+          const wp = readParentId(child._id);
           parentMatches = wp >= 0 && wp === this._id;
         } catch {}
       }
@@ -1832,7 +1883,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         oldChild._id >= 0
       ) {
         try {
-          const wp = dom.parentId(oldChild._id);
+          const wp = readParentId(oldChild._id);
           parentMatches = wp >= 0 && wp === this._id;
         } catch {}
       }
@@ -1860,7 +1911,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     let movedFromPrev: NodeBase | null = null;
     let movedFromNext: NodeBase | null = null;
     try {
-      const npid = dom.parentId(newChild._id);
+      const npid = readParentId(newChild._id);
       if (npid >= 0) {
         movedFromParent = npid === this._id ? this : nodeFor(npid);
         movedFromPrev = newChild.previousSibling || null;

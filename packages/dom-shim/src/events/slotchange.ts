@@ -5,6 +5,7 @@
 // Coalesces slot-assignment checks and dispatches trusted events when assigned nodes change.
 
 import { dom, nodeFor } from "../state.js";
+import { topoHasShadowRoots } from "../topology.js";
 import { KsEvent } from "./event.js";
 import { dispatchTrustedOnKey } from "./dispatch.js";
 
@@ -29,6 +30,7 @@ function affectedRoot(nodeId: number): number {
  */
 export function maybeScheduleSlotchange(nodeId: number): void {
   if (nodeId == null || nodeId < 0) return;
+  if (topoHasShadowRoots() === false) return;
   const rootId = affectedRoot(nodeId);
   if (rootId < 0) return;
   pendingRoots.add(rootId);

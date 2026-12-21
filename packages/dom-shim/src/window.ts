@@ -33,6 +33,7 @@ import {
 } from "./state.js";
 import { boundFromGlobal } from "./registries.js";
 import { getDocId } from "./mutations/attached.js";
+import { topoHasId, topoIsInclusiveAncestor, topoSubtreeIdNodes } from "./topology.js";
 import {
   DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
   DEFAULT_VIEWPORT_WIDTH_CSS_PX,
@@ -1648,6 +1649,7 @@ function forgetNamedGlobal(name: string): void {
 }
 
 function idAttributeOf(nodeId: number): string | null {
+  if (topoHasId(nodeId) === false) return null;
   try {
     return dom.idAttribute(nodeId) ?? null;
   } catch {
@@ -1658,6 +1660,8 @@ function idAttributeOf(nodeId: number): string | null {
 function isConnectedNode(nodeId: number): boolean {
   const docId = getDocId();
   if (docId < 0) return false;
+  const connected = topoIsInclusiveAncestor(docId, nodeId);
+  if (connected !== null) return connected;
   try {
     return dom.isInclusiveAncestor(docId, nodeId);
   } catch {
@@ -1668,6 +1672,8 @@ function isConnectedNode(nodeId: number): boolean {
 // Descendant ids only: the selector engine scopes to the root and skips it. Read from wasm so a
 // page-replaced querySelectorAll is never called.
 function subtreeIdNodes(rootId: number): Iterable<number> {
+  const ids = topoSubtreeIdNodes(rootId);
+  if (ids !== null) return ids;
   try {
     return dom.querySelectorAllInSubtree(rootId, "[id]");
   } catch {

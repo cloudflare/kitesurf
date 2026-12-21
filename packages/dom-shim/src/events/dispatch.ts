@@ -20,6 +20,7 @@ import {
 import type { ListenerEntry } from "../state.js";
 import type * as Idl from "../idl/types.generated.js";
 import { activationListenerIds, liveWrapper } from "../registries.js";
+import { readParentId, topoHasShadowRoots } from "../topology.js";
 import { hostIdToDoc } from "../registries.js";
 import { ksSpan, safeEventType } from "../otel.js";
 import {
@@ -319,12 +320,14 @@ export function removeListener(
 }
 
 function flatParentId(nodeId: number): number {
+  if (topoHasShadowRoots() !== false) {
+    try {
+      const slot = dom.assignedSlotOf(nodeId);
+      if (slot >= 0) return slot;
+    } catch {}
+  }
   try {
-    const slot = dom.assignedSlotOf(nodeId);
-    if (slot >= 0) return slot;
-  } catch {}
-  try {
-    const parent = dom.parentId(nodeId);
+    const parent = readParentId(nodeId);
     return parent >= 0 && parent !== nodeId ? parent : -1;
   } catch {
     return -1;
@@ -332,6 +335,7 @@ function flatParentId(nodeId: number): number {
 }
 
 function shadowRootOf(nodeId: number): number {
+  if (topoHasShadowRoots() === false) return -1;
   try {
     return dom.shadowHostId(nodeId) >= 0 ? nodeId : dom.containingShadowRootId(nodeId);
   } catch {
