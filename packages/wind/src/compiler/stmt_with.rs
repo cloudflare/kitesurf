@@ -7,14 +7,13 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, MAX_LOCAL_REG};
-use crate::compiler::scope::{Resolved, ScopeFrame};
+use crate::compiler::scope::Resolved;
 use crate::compiler::with_lvalue::{PLAIN_MARK, collect_stmt_lvalue};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 use crate::value::ChunkId;
 use crate::vm::sign_extend_24;
-use smallvec::SmallVec;
 
 use super::Ctx;
 
@@ -56,6 +55,19 @@ fn op_width(op: Opcode) -> usize {
 fn closure_header() -> u32 {
     let op = ExtOp::PopWith as u8;
     encode_abx(Opcode::Ext, op, WITH_SRC_CLOSURE as u16)
+}
+
+fn push_fallback_words(
+    new_code: &mut Vec<u32>,
+    new_spans: &mut Vec<Span>,
+    fallback: &[u32],
+    span: Span,
+) {
+    if fallback.is_empty() {
+        return;
+    }
+    new_code.extend_from_slice(fallback);
+    new_spans.resize(new_spans.len() + fallback.len(), span);
 }
 
 fn set_sub(
@@ -130,6 +142,66 @@ fn is_undefined_receiver(code: &[u32], next: usize, dst: u8) -> bool {
         && decode_a(word) == dst + 1
 }
 
+fn read_fallback_words(resolved: Resolved, dst: u8) -> (u8, Vec<u32>) {
+    match resolved {
+        Resolved::Local { reg, .. } => (1, vec![encode_abx(Opcode::Mov, dst, reg as u16)]),
+        Resolved::WideLocal { slot, .. } => (
+            2,
+            vec![
+                encode_abx(Opcode::Ext, ExtOp::GetWideLocal as u8, dst as u16),
+                u32::from(slot),
+            ],
+        ),
+        Resolved::Upval { index, .. } => (1, vec![encode_abx(Opcode::GetUpval, dst, index)]),
+        Resolved::Global => (0, Vec::new()),
+    }
+}
+
+fn set_fallback_words(resolved: Resolved, value_reg: u8) -> (u8, Vec<u32>) {
+    match resolved {
+        Resolved::Local { reg, .. } => (1, vec![encode_abx(Opcode::Mov, reg, value_reg as u16)]),
+        Resolved::WideLocal { slot, .. } => (
+            2,
+            vec![
+                encode_abx(Opcode::Ext, ExtOp::SetWideLocal as u8, value_reg as u16),
+                u32::from(slot),
+            ],
+        ),
+        Resolved::Upval { index, .. } => (1, vec![encode_abx(Opcode::SetUpval, value_reg, index)]),
+        Resolved::Global => (0, Vec::new()),
+    }
+}
+
+fn typeof_fallback_words(resolved: Resolved, dst: u8) -> (u8, Vec<u32>) {
+    match resolved {
+        Resolved::Local { reg, .. } => (
+            2,
+            vec![
+                encode_abx(Opcode::Ext, ExtOp::TypeOf as u8, dst as u16),
+                u32::from(reg),
+            ],
+        ),
+        Resolved::WideLocal { slot, .. } => (
+            4,
+            vec![
+                encode_abx(Opcode::Ext, ExtOp::GetWideLocal as u8, dst as u16),
+                u32::from(slot),
+                encode_abx(Opcode::Ext, ExtOp::TypeOf as u8, dst as u16),
+                u32::from(dst),
+            ],
+        ),
+        Resolved::Upval { index, .. } => (
+            3,
+            vec![
+                encode_abx(Opcode::GetUpval, dst, index),
+                encode_abx(Opcode::Ext, ExtOp::TypeOf as u8, dst as u16),
+                u32::from(dst),
+            ],
+        ),
+        Resolved::Global => (0, Vec::new()),
+    }
+}
+
 impl<'a> Compiler<'a> {
     pub(super) fn compile_with(
         &mut self,
@@ -179,120 +251,55 @@ impl<'a> Compiler<'a> {
         result
     }
 
-    fn hide_with_scopes(&mut self) -> Vec<(usize, SmallVec<[ScopeFrame; 1]>)> {
+    fn hide_with_scopes(&mut self) -> Vec<(usize, usize, bool)> {
         let mut saved = Vec::new();
         let mut next = Some(self.cur);
         while let Some(index) = next {
-            let original = std::mem::take(&mut self.funcs[index].scopes);
-            let mut hidden = original.clone();
-            let this_atom = self.atom_this;
-            for frame in hidden.iter_mut() {
-                let start_reg = frame.start_reg;
-                let mut fresh = ScopeFrame::new(start_reg, frame.wide_start);
-                for binding in &frame.bindings {
-                    if binding.atom == this_atom {
-                        fresh.push_binding(*binding);
-                    }
-                }
-                *frame = fresh;
+            let Some(ctx) = self.funcs.get_mut(index) else {
+                break;
+            };
+            for (frame_idx, frame) in ctx.scopes.iter_mut().enumerate() {
+                saved.push((index, frame_idx, frame.hidden));
+                frame.hidden = true;
             }
-            self.funcs[index].scopes = hidden;
-            saved.push((index, original));
-            next = self.funcs.get(index).and_then(|func| func.parent);
+            next = ctx.parent;
         }
         saved
     }
 
-    fn restore_with_scopes(&mut self, saved: Vec<(usize, SmallVec<[ScopeFrame; 1]>)>) {
-        for (index, scopes) in saved {
-            if let Some(func) = self.funcs.get_mut(index) {
-                func.scopes = scopes;
+    fn restore_with_scopes(&mut self, saved: Vec<(usize, usize, bool)>) {
+        for (func_idx, frame_idx, hidden) in saved.into_iter().rev() {
+            if let Some(frame) = self
+                .funcs
+                .get_mut(func_idx)
+                .and_then(|ctx| ctx.scopes.get_mut(frame_idx))
+            {
+                frame.hidden = hidden;
             }
         }
     }
 
-    fn with_read_fallback(
-        &mut self,
-        atom: Atom,
-        dst: u8,
-        span: Span,
-    ) -> Result<(u8, Vec<u32>), JsError> {
-        let _ = span;
-        match self.resolve_name(atom)? {
-            Resolved::Local { reg, .. } => Ok((1, vec![encode_abx(Opcode::Mov, dst, reg as u16)])),
-            Resolved::WideLocal { slot, .. } => Ok((
-                2,
-                vec![
-                    encode_abx(Opcode::Ext, ExtOp::GetWideLocal as u8, dst as u16),
-                    u32::from(slot),
-                ],
-            )),
-            Resolved::Upval { index, .. } => {
-                Ok((1, vec![encode_abx(Opcode::GetUpval, dst, index)]))
-            }
-            Resolved::Global => Ok((0, Vec::new())),
-        }
+    fn resolve_with_fallback(&mut self, atom: Atom) -> Result<Resolved, JsError> {
+        let previous = self.resolve_hidden;
+        self.resolve_hidden = true;
+        let result = self.resolve_name(atom);
+        self.resolve_hidden = previous;
+        result
     }
 
-    fn with_set_fallback(
-        &mut self,
-        atom: Atom,
-        value_reg: u8,
-        span: Span,
-    ) -> Result<(u8, Vec<u32>), JsError> {
-        let _ = span;
-        match self.resolve_name(atom)? {
-            Resolved::Local { reg, .. } => {
-                Ok((1, vec![encode_abx(Opcode::Mov, reg, value_reg as u16)]))
-            }
-            Resolved::WideLocal { slot, .. } => Ok((
-                2,
-                vec![
-                    encode_abx(Opcode::Ext, ExtOp::SetWideLocal as u8, value_reg as u16),
-                    u32::from(slot),
-                ],
-            )),
-            Resolved::Upval { index, .. } => {
-                Ok((1, vec![encode_abx(Opcode::SetUpval, value_reg, index)]))
-            }
-            Resolved::Global => Ok((0, Vec::new())),
-        }
+    fn with_read_fallback(&mut self, atom: Atom, dst: u8) -> Result<(u8, Vec<u32>), JsError> {
+        let resolved = self.resolve_with_fallback(atom)?;
+        Ok(read_fallback_words(resolved, dst))
     }
 
-    fn with_typeof_fallback(
-        &mut self,
-        atom: Atom,
-        dst: u8,
-        span: Span,
-    ) -> Result<(u8, Vec<u32>), JsError> {
-        let _ = span;
-        match self.resolve_name(atom)? {
-            Resolved::Local { reg, .. } => Ok((
-                2,
-                vec![
-                    encode_abx(Opcode::Ext, ExtOp::TypeOf as u8, dst as u16),
-                    u32::from(reg),
-                ],
-            )),
-            Resolved::WideLocal { slot, .. } => Ok((
-                4,
-                vec![
-                    encode_abx(Opcode::Ext, ExtOp::GetWideLocal as u8, dst as u16),
-                    u32::from(slot),
-                    encode_abx(Opcode::Ext, ExtOp::TypeOf as u8, dst as u16),
-                    u32::from(dst),
-                ],
-            )),
-            Resolved::Upval { index, .. } => Ok((
-                3,
-                vec![
-                    encode_abx(Opcode::GetUpval, dst, index),
-                    encode_abx(Opcode::Ext, ExtOp::TypeOf as u8, dst as u16),
-                    u32::from(dst),
-                ],
-            )),
-            Resolved::Global => Ok((0, Vec::new())),
-        }
+    fn with_set_fallback(&mut self, atom: Atom, value_reg: u8) -> Result<(u8, Vec<u32>), JsError> {
+        let resolved = self.resolve_with_fallback(atom)?;
+        Ok(set_fallback_words(resolved, value_reg))
+    }
+
+    fn with_typeof_fallback(&mut self, atom: Atom, dst: u8) -> Result<(u8, Vec<u32>), JsError> {
+        let resolved = self.resolve_with_fallback(atom)?;
+        Ok(typeof_fallback_words(resolved, dst))
     }
 
     fn insert_cur_words(&mut self, at: usize, words: &[u32], span: Span) {
@@ -381,7 +388,7 @@ impl<'a> Compiler<'a> {
                 if is_lvalue {
                     pending_ref = Some(atom_idx);
                 }
-                let (skip, fallback) = self.with_read_fallback(atom, dst, span)?;
+                let (skip, fallback) = self.with_read_fallback(atom, dst)?;
                 let sub = if is_lvalue { WITH_GET_REF } else { WITH_GET };
                 let custom = with_custom(sub, source, skip, dst, atom_idx);
                 self.funcs[cur].code[pc] = custom[0];
@@ -415,7 +422,7 @@ impl<'a> Compiler<'a> {
                         .get(usize::from(atom_idx))
                         .copied()
                         .unwrap_or(Atom::INVALID);
-                    let (skip, fallback) = self.with_set_fallback(atom, value_reg, span)?;
+                    let (skip, fallback) = self.with_set_fallback(atom, value_reg)?;
                     let sub = set_sub(span, atom_idx, &mut pending_ref, lvalue_spans);
                     let custom = with_custom(sub, source, skip, value_reg, atom_idx);
                     self.funcs[cur].code[pc] = custom[0];
@@ -435,7 +442,7 @@ impl<'a> Compiler<'a> {
                         .get(usize::from(atom_idx))
                         .copied()
                         .unwrap_or(Atom::INVALID);
-                    let (skip, fallback) = self.with_typeof_fallback(atom, dst, span)?;
+                    let (skip, fallback) = self.with_typeof_fallback(atom, dst)?;
                     let custom = with_custom(WITH_TYPEOF, source, skip, dst, atom_idx);
                     self.funcs[cur].code[pc] = custom[0];
                     self.funcs[cur].code[pc + 1] = custom[1];
@@ -481,6 +488,11 @@ impl<'a> Compiler<'a> {
         lvalue_spans: &[(u32, u32)],
     ) -> Result<(), JsError> {
         let fast_regs = self.chunks.fast_regs(id);
+        let fallbacks = self
+            .with_chunk_fallbacks
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
         let Some(body) = self
             .chunks
             .get_mut(id)
@@ -545,12 +557,23 @@ impl<'a> Compiler<'a> {
                 } else {
                     WITH_GET
                 };
-                let header = closure_header();
-                let payload = u32::from(atom_idx) | (u32::from(dst) << 16) | (u32::from(sub) << 24);
-                new_code.push(header);
+                let atom = body
+                    .atoms
+                    .get(usize::from(atom_idx))
+                    .copied()
+                    .unwrap_or(Atom::INVALID);
+                let resolved = fallbacks.get(&atom).copied().unwrap_or(Resolved::Global);
+                let (skip, fallback) = if is_delete {
+                    (0, Vec::new())
+                } else {
+                    read_fallback_words(resolved, dst)
+                };
+                let custom = with_custom(sub, WITH_SRC_CLOSURE, skip, dst, atom_idx);
+                new_code.push(custom[0]);
                 new_spans.push(span);
-                new_code.push(payload);
+                new_code.push(custom[1]);
                 new_spans.push(span);
+                push_fallback_words(&mut new_code, &mut new_spans, &fallback, span);
                 if !is_delete {
                     bumped = true;
                     if is_undefined_receiver(&old_code, i + 1, dst) {
@@ -566,14 +589,20 @@ impl<'a> Compiler<'a> {
                 if subop == ExtOp::SetGlobalIc as u8 {
                     let value_reg = decode_bx(word) as u8;
                     let atom_idx = payload as u16;
+                    let atom = body
+                        .atoms
+                        .get(usize::from(atom_idx))
+                        .copied()
+                        .unwrap_or(Atom::INVALID);
+                    let resolved = fallbacks.get(&atom).copied().unwrap_or(Resolved::Global);
+                    let (skip, fallback) = set_fallback_words(resolved, value_reg);
                     let sub = set_sub(span, atom_idx, &mut pending_ref, lvalue_spans);
-                    let header = closure_header();
-                    let output =
-                        u32::from(atom_idx) | (u32::from(value_reg) << 16) | (u32::from(sub) << 24);
-                    new_code.push(header);
+                    let custom = with_custom(sub, WITH_SRC_CLOSURE, skip, value_reg, atom_idx);
+                    new_code.push(custom[0]);
                     new_spans.push(span);
-                    new_code.push(output);
+                    new_code.push(custom[1]);
                     new_spans.push(old_spans.get(i + 1).copied().unwrap_or(span));
+                    push_fallback_words(&mut new_code, &mut new_spans, &fallback, span);
                     map[i + 1] = new_pc as u32;
                     bumped = true;
                     i += 2;
@@ -582,14 +611,19 @@ impl<'a> Compiler<'a> {
                 if subop == ExtOp::TypeOfGlobal as u8 {
                     let dst = decode_bx(word) as u8;
                     let atom_idx = payload as u16;
-                    let header = closure_header();
-                    let output = u32::from(atom_idx)
-                        | (u32::from(dst) << 16)
-                        | (u32::from(WITH_TYPEOF) << 24);
-                    new_code.push(header);
+                    let atom = body
+                        .atoms
+                        .get(usize::from(atom_idx))
+                        .copied()
+                        .unwrap_or(Atom::INVALID);
+                    let resolved = fallbacks.get(&atom).copied().unwrap_or(Resolved::Global);
+                    let (skip, fallback) = typeof_fallback_words(resolved, dst);
+                    let custom = with_custom(WITH_TYPEOF, WITH_SRC_CLOSURE, skip, dst, atom_idx);
+                    new_code.push(custom[0]);
                     new_spans.push(span);
-                    new_code.push(output);
+                    new_code.push(custom[1]);
                     new_spans.push(old_spans.get(i + 1).copied().unwrap_or(span));
+                    push_fallback_words(&mut new_code, &mut new_spans, &fallback, span);
                     map[i + 1] = new_pc as u32;
                     bumped = true;
                     i += 2;

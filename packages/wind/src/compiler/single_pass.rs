@@ -277,6 +277,7 @@ impl<'a> SinglePass<'a> {
             ics: Vec::new(),
             upvalues: Vec::new(),
             upvalue_cache: Vec::new(),
+            with_fallbacks: FxHashMap::default(),
             handlers_pending: Vec::new(),
             yield_cleanups: Vec::new(),
             child_chunks: Vec::new(),

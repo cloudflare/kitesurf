@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::const_fold::{eval_const_binary, eval_const_unary};
-use crate::compiler::scope::{Binding, BindingKind, ScopeFrame};
+use crate::compiler::scope::{Binding, BindingKind, Resolved, ScopeFrame};
 use crate::compiler::verify::verify_chunk_inner;
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
@@ -71,6 +71,7 @@ pub(crate) struct FuncCtx {
     pub ics: Vec<InlineCache>,
     pub upvalues: Vec<UpvalueDesc>,
     pub upvalue_cache: Vec<(u32, u16)>,
+    pub with_fallbacks: FxHashMap<Atom, Resolved>,
     pub handlers_pending: Vec<PendingHandler>,
     pub(super) yield_cleanups: Vec<super::stmt::YieldCleanup>,
     pub child_chunks: Vec<ChunkId>,
@@ -115,6 +116,7 @@ impl FuncCtx {
             ics: Vec::new(),
             upvalues: Vec::new(),
             upvalue_cache: Vec::new(),
+            with_fallbacks: FxHashMap::default(),
             handlers_pending: Vec::new(),
             yield_cleanups: Vec::new(),
             child_chunks: Vec::new(),
@@ -173,6 +175,9 @@ pub(crate) struct Compiler<'a> {
     pub const_atoms: FxHashSet<Atom>,
     scratch_jump: Vec<bool>,
     pub(crate) pending_instance_fields: Vec<(PropKey, ExprId)>,
+    /// Resolve hidden with-body bindings for fallback emission.
+    pub(crate) resolve_hidden: bool,
+    pub(crate) with_chunk_fallbacks: FxHashMap<ChunkId, FxHashMap<Atom, Resolved>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -204,6 +209,8 @@ impl<'a> Compiler<'a> {
             const_atoms: FxHashSet::default(),
             scratch_jump: Vec::new(),
             pending_instance_fields: Vec::new(),
+            resolve_hidden: false,
+            with_chunk_fallbacks: FxHashMap::default(),
         }
     }
 
@@ -668,10 +675,7 @@ impl<'a> Compiler<'a> {
             return None;
         }
         loop {
-            let found = self
-                .funcs
-                .get(func)
-                .and_then(|ctx| ctx.scopes.iter().rev().find_map(|frame| frame.find(atom)));
+            let found = self.find_in_func_scopes(func, atom);
             if let Some(binding) = found {
                 if binding.global
                     || binding.kind != BindingKind::Const
@@ -948,6 +952,7 @@ impl<'a> Compiler<'a> {
                 is_finally: pending.is_finally,
             });
         }
+        let with_fallbacks = std::mem::take(&mut f.with_fallbacks);
         let mut body = ChunkBody {
             name: f.name,
             flags: ChunkFlags(f.flags),
@@ -971,6 +976,9 @@ impl<'a> Compiler<'a> {
         let fast_regs = f.max_fast_regs;
         self.cur = f.parent.unwrap_or(0);
         let id = self.chunks.push(body);
+        if !with_fallbacks.is_empty() {
+            self.with_chunk_fallbacks.insert(id, with_fallbacks);
+        }
         self.chunks.set_fast_regs(id, fast_regs);
         Ok(id)
     }

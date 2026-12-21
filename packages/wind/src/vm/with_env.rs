@@ -520,4 +520,177 @@ mod tests {
             "3,4"
         );
     }
+
+    #[test]
+    fn with_nested_lexical_fallbacks_resolve_params_and_locals() {
+        assert_eq!(
+            eval_fresh("function f(x){ with({}){ with({}){ return x } } } f(7)").expect("2 deep"),
+            "7"
+        );
+        assert_eq!(
+            eval_fresh("function f(x){ with({}){ with({}){ with({}){ return x } } } } f(7)")
+                .expect("3 deep"),
+            "7"
+        );
+        assert_eq!(
+            eval_fresh("function f(x){ let y = x + 1; with({}){ with({}){ return y } } } f(6)")
+                .expect("local"),
+            "7"
+        );
+        assert_eq!(
+            eval_fresh("function f(x){ with({}){ with({}){ x = 2 } } return x } f(1)")
+                .expect("param assign"),
+            "2"
+        );
+        assert_eq!(
+            eval_fresh(
+                "function f(x){ let y = 1; with({}){ with({}){ y = x + 2 } } return y } f(3)"
+            )
+            .expect("local assign"),
+            "5"
+        );
+        assert_eq!(
+            eval_fresh("function f(x){ with({}){ with({}){ return typeof x } } } f(1)")
+                .expect("param typeof"),
+            "number"
+        );
+        assert_eq!(
+            eval_fresh("function f(){ let y = 'a'; with({}){ with({}){ return typeof y } } } f()")
+                .expect("local typeof"),
+            "string"
+        );
+    }
+
+    #[test]
+    fn with_nested_shadowing_and_inner_declarations() {
+        assert_eq!(
+            eval_fresh("function f(x){ with({x:10}){ with({}){ return x } } } f(1)")
+                .expect("outer with shadows"),
+            "10"
+        );
+        assert_eq!(
+            eval_fresh("function f(x){ with({x:10}){ with({x:20}){ return x } } } f(1)")
+                .expect("inner with shadows"),
+            "20"
+        );
+        assert_eq!(
+            eval_fresh("function f(){ with({}){ let y = 1; with({}){ return y } } } f()")
+                .expect("outer with local fallback"),
+            "1"
+        );
+        assert_eq!(
+            eval_fresh("function f(){ with({}){ let y = 1; with({y:8}){ return y } } } f()")
+                .expect("inner with shadows block local"),
+            "8"
+        );
+        assert_eq!(
+            eval_fresh("function f(){ with({}){ with({y:8}){ let y = 1; return y } } } f()")
+                .expect("inner body local shadows with"),
+            "1"
+        );
+    }
+
+    #[test]
+    fn with_nested_object_expressions_resolve_through_outer_scopes() {
+        assert_eq!(
+            eval_fresh(
+                "function f(x){ var o = {}; with(o){ with(o){ with(o){ return x } } } } f(7)"
+            )
+            .expect("local object"),
+            "7"
+        );
+        assert_eq!(
+            eval_fresh(
+                "function f(x){ var o = {x:5}; with(o){ with(o){ with(o){ return x } } } } f(7)"
+            )
+            .expect("object property"),
+            "5"
+        );
+        assert_eq!(
+            eval_fresh("function f(x){ var o = {o: {x: 9}}; with(o){ with(o){ return x } } } f(7)")
+                .expect("inner object expression"),
+            "9"
+        );
+    }
+
+    #[test]
+    fn with_nested_falls_back_to_wide_locals() {
+        let locals: String = (0..300)
+            .map(|index| format!("let v{index} = {index};"))
+            .collect();
+        let read =
+            format!("function f(){{ {locals} with({{}}){{ with({{}}){{ return v299 }} }} }} f()");
+        assert_eq!(eval_fresh(&read).expect("wide read"), "299");
+        let write = format!(
+            "function f(){{ {locals} with({{}}){{ with({{}}){{ v299 = 5 }} }} return v299 }} f()"
+        );
+        assert_eq!(eval_fresh(&write).expect("wide write"), "5");
+    }
+
+    #[test]
+    fn with_closures_fall_back_to_outer_upvalues() {
+        assert_eq!(
+            eval_fresh("function f(x){ with({}){ return (function(){ return x; })(); } } f(7)")
+                .expect("closure read"),
+            "7"
+        );
+        assert_eq!(
+            eval_fresh(
+                "function f(x){ with({}){ with({}){ return (function(){ return x; })(); } } } f(7)"
+            )
+            .expect("nested closure read"),
+            "7"
+        );
+        assert_eq!(
+            eval_fresh(
+                "function f(x){ with({}){ return (function(){ \
+                 return (function(){ return x; })(); })(); } } f(7)"
+            )
+            .expect("chained closure read"),
+            "7"
+        );
+        assert_eq!(
+            eval_fresh("function f(x){ with({x:10}){ return (function(){ return x; })(); } } f(7)")
+                .expect("closure with binding"),
+            "10"
+        );
+        assert_eq!(
+            eval_fresh(
+                "function f(x){ with({}){ with({}){ var g = function(){ x = 2; }; g(); } } \
+                 return x; } f(1)"
+            )
+            .expect("closure assign"),
+            "2"
+        );
+        assert_eq!(
+            eval_fresh(
+                "function f(x){ with({}){ return (function(){ return typeof x; })(); } } f(1)"
+            )
+            .expect("closure typeof"),
+            "number"
+        );
+        assert_eq!(
+            eval_fresh(
+                "function f(){ with({}){ let y = 4; return (function(){ return y; })(); } } f()"
+            )
+            .expect("closure inner local"),
+            "4"
+        );
+        assert_eq!(
+            eval_fresh(
+                "function f(){ with({}){ let y = 4; with({}){ \
+                 return (function(){ return y; })(); } } } f()"
+            )
+            .expect("closure nested local"),
+            "4"
+        );
+        assert_eq!(
+            eval_fresh(
+                "function f(x){ var o = { x: 10 }; with (o) { \
+                 var g = function() { x = 3; }; g(); } return [x, o.x].join(); } f(1)"
+            )
+            .expect("closure with assign"),
+            "1,3"
+        );
+    }
 }

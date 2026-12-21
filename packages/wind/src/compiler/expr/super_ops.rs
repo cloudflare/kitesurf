@@ -399,7 +399,11 @@ impl<'a> Compiler<'a> {
         let mut cursor = Some(self.cur);
         while let Some(index) = cursor {
             let ctx = &self.funcs[index];
+            let show_hidden = self.resolve_hidden || atom == self.atom_this;
             for frame in ctx.scopes.iter().rev() {
+                if frame.hidden && !show_hidden {
+                    continue;
+                }
                 if let Some(binding) = frame.find(atom) {
                     return Some(binding);
                 }

@@ -71,6 +71,8 @@ pub(crate) struct ScopeFrame {
     pub wide_start: u16,
     /// True when this frame is a catch clause with a simple identifier parameter.
     pub simple_catch: bool,
+    /// True while compiling an enclosing `with` body.
+    pub hidden: bool,
 }
 
 const SCOPE_INDEX_THRESHOLD: usize = 12;
@@ -84,6 +86,7 @@ impl ScopeFrame {
             start_reg,
             wide_start,
             simple_catch: false,
+            hidden: false,
         }
     }
 
@@ -533,15 +536,24 @@ pub(crate) fn has_annex_b_function(arena: &AstArena, stmts: &[StmtId], atom: Ato
 }
 
 impl<'a> crate::compiler::emit::Compiler<'a> {
-    #[inline(always)]
-    fn find_in_func_scopes(&self, func_idx: usize, atom: Atom) -> Option<Binding> {
+    fn lookup_binding(&self, func_idx: usize, atom: Atom) -> Option<(Binding, bool)> {
         let ctx = self.funcs.get(func_idx)?;
+        let show_hidden = self.resolve_hidden || atom == self.atom_this;
         for frame in ctx.scopes.iter().rev() {
             if let Some(binding) = frame.find(atom) {
-                return Some(binding);
+                let hidden = frame.hidden && !show_hidden;
+                return Some((binding, hidden));
             }
         }
         None
+    }
+
+    #[inline(always)]
+    pub(crate) fn find_in_func_scopes(&self, func_idx: usize, atom: Atom) -> Option<Binding> {
+        match self.lookup_binding(func_idx, atom) {
+            Some((binding, false)) => Some(binding),
+            _ => None,
+        }
     }
 
     fn mark_captured(&mut self, owner: usize, id: u32) {
@@ -608,23 +620,34 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     /// Resolves an identifier against current and enclosing lexical scopes.
     pub(crate) fn resolve_name(&mut self, atom: Atom) -> Result<Resolved, JsError> {
         let cur = self.cur;
-        if let Some(binding) = self.find_in_func_scopes(cur, atom) {
+        if let Some((binding, hidden)) = self.lookup_binding(cur, atom) {
+            if hidden {
+                return Ok(Resolved::Global);
+            }
             return self.resolved_from_binding(cur, binding);
         }
         let mut parent = self.funcs.get(cur).and_then(|ctx| ctx.parent);
         while let Some(owner) = parent {
-            if let Some(binding) = self.find_in_func_scopes(owner, atom) {
+            if let Some((binding, hidden)) = self.lookup_binding(owner, atom) {
                 if binding.global {
                     return Ok(Resolved::Global);
                 }
                 let slot = binding.wide_slot.unwrap_or(u16::from(binding.reg));
                 let index = self.ensure_upvalue(cur, binding.owner, binding.id, slot)?;
-                return Ok(Resolved::Upval {
+                let fallback = Resolved::Upval {
                     index,
                     kind: binding.kind,
                     init_pos: binding.init_pos,
                     needs_tdz: binding.needs_tdz,
-                });
+                };
+                if hidden {
+                    // Nested functions still capture an upvalue fallback for `with` reads/sets.
+                    if let Some(ctx) = self.funcs.get_mut(cur) {
+                        ctx.with_fallbacks.insert(atom, fallback);
+                    }
+                    return Ok(Resolved::Global);
+                }
+                return Ok(fallback);
             }
             parent = self.funcs.get(owner).and_then(|ctx| ctx.parent);
         }
@@ -663,7 +686,11 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     pub(crate) fn retype_root_var_as_arguments(&mut self) -> Option<(u8, Option<u16>)> {
         let atom = self.atom_arguments;
         let ctx = self.funcs.get_mut(self.cur)?;
-        let frame = ctx.scopes.get_mut(ctx.func_scope)?;
+        let scope = ctx.func_scope;
+        let frame = ctx.scopes.get_mut(scope)?;
+        if frame.hidden {
+            return None;
+        }
         let binding = frame
             .bindings
             .iter_mut()
@@ -688,18 +715,25 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     pub(crate) fn annex_b_outer_write(&self, atom: Atom) -> Option<AnnexBWrite> {
         let ctx = self.funcs.get(self.cur)?;
         let scope_idx = ctx.scopes.len().checked_sub(1)?;
-        if scope_idx == ctx.func_scope {
+        if scope_idx == ctx.func_scope || ctx.scopes[scope_idx].hidden {
             return None;
         }
         let candidate = ctx.scopes[scope_idx].find(atom)?;
         if candidate.kind != BindingKind::Function {
             return None;
         }
-        let target = ctx.scopes.get(ctx.func_scope)?.find(atom)?;
+        let target_frame = ctx.scopes.get(ctx.func_scope)?;
+        if target_frame.hidden {
+            return None;
+        }
+        let target = target_frame.find(atom)?;
         if !matches!(target.kind, BindingKind::Var | BindingKind::Function) {
             return None;
         }
         for (index, frame) in ctx.scopes.iter().enumerate() {
+            if frame.hidden {
+                continue;
+            }
             for binding in &frame.bindings {
                 if binding.atom != atom {
                     continue;
