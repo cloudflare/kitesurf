@@ -148,6 +148,19 @@ fn single_pass_matches_ast_for_functions_closures_and_classes() {
 }
 
 #[test]
+fn const_stores_reach_the_checked_assignment_path() {
+    for source in [
+        "function f(a) { const x = a; x++; } f(1)",
+        "function f(a) { const x = a; x = 3; } f(1)",
+        "function f(a) { const x = a; function g() { x += 2; } g(); } f(1)",
+        "const x = 1; x++",
+    ] {
+        let result = crate::eval_fresh(source).expect_err(source);
+        assert_eq!(result.kind, crate::ErrorKind::TypeError, "{source}");
+    }
+}
+
+#[test]
 fn constant_subtraction_coerces_numbers_without_changing_addition() {
     for (source, expected) in [
         ("function f(x) { return x - 1; } f('5')", "i4"),

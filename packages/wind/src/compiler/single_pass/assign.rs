@@ -5,6 +5,7 @@
 //! Assignment, compound assignment, and update emission.
 
 use crate::compiler::bytecode::*;
+use crate::compiler::scope::BindingKind;
 use crate::error::Span;
 use crate::value::Value;
 
@@ -74,7 +75,18 @@ impl SinglePass<'_> {
         Ok(())
     }
 
+    fn check_global_store(&self, target: &Ev) -> R<()> {
+        if let Ev::Global(atom) = target
+            && let Some(binding) = self.find_in_func(0, *atom)
+            && binding.kind == BindingKind::Const
+        {
+            return Err(());
+        }
+        Ok(())
+    }
+
     pub(super) fn emit_assign(&mut self, target: Ev, p: P, span: Span) -> R<Ev> {
+        self.check_global_store(&target)?;
         let pure = self.rhs_pure_leaf()?;
         let prev_dst = self.pending_dst;
         self.pending_dst = None;
@@ -247,6 +259,7 @@ impl SinglePass<'_> {
     }
 
     pub(super) fn emit_update(&mut self, target: Ev, inc: bool, prefix: bool, span: Span) -> R<Ev> {
+        self.check_global_store(&target)?;
         let imm: i8 = if inc { 1 } else { -1 };
         if let Ev::Local { reg, .. } = target {
             if prefix {

@@ -9,6 +9,31 @@ fn eval(source: &str) -> String {
 }
 
 #[test]
+fn rejected_const_stores_do_not_overwrite_the_binding() {
+    for assignment in [
+        "x = 2",
+        "x += 2",
+        "x &&= 2",
+        "x++",
+        "--x",
+        "y = ++x",
+        "y = x += 2",
+    ] {
+        let source = format!(
+            "(function (arg) {{ const x = arg; var y; try {{ {assignment}; }} \
+             catch (e) {{ return [e instanceof TypeError, x, y].join(); }} \
+             return 'no error'; }})(1)"
+        );
+        assert_eq!(eval(&source), "true,1,", "{assignment}");
+    }
+    let source = "var n = 0; function f() { \
+        const x = { valueOf() { n++; return 3; } }; \
+        try { x++; } catch (e) { return [e instanceof TypeError, n, typeof x].join(); } \
+    } f()";
+    assert_eq!(eval(source), "true,1,object");
+}
+
+#[test]
 fn local_updates_convert_once_and_keep_the_original_on_throw() {
     let source = "var calls = 0; function f(x) { var before = x++; return [before, x]; } \
         var pair = f({ valueOf() { calls++; return 7n; } }); \

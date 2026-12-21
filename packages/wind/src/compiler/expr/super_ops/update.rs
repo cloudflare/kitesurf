@@ -5,7 +5,6 @@
 use crate::compiler::bytecode::{BinaryConstOp, ExtOp, Opcode};
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;
-use crate::compiler::scope::Resolved;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::{ExprId, ExprKind, MemberProp, UpdateOp};
@@ -32,9 +31,7 @@ impl Compiler<'_> {
         {
             return self.emit_super_update(dst, op, prefix, property, span);
         }
-        if let ExprKind::Identifier(atom) = self.arena.expr(target).kind
-            && let Resolved::Local { reg, .. } = self.resolve_name(atom)?
-        {
+        if let Some(reg) = self.writable_local(target)? {
             return self.emit_update_local(dst, reg, imm, prefix, span);
         }
         let mark = self.temp_mark();
