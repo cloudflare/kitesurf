@@ -361,6 +361,8 @@ pub struct GridRareStyle {
     pub col_names: GridLineNameList,
     pub row_names: GridLineNameList,
     pub areas: Vec<GridArea>,
+    /// Columns and rows of the area template, counting cells that name no area.
+    pub area_extent: (u16, u16),
     pub auto_columns: Vec<TrackSize>,
     pub auto_rows: Vec<TrackSize>,
     pub col_start: Option<NamedGridLine>,
@@ -2941,6 +2943,13 @@ fn build_grid_rare(
             .collect(),
         _ => Vec::new(),
     };
+    let area_extent = match areas {
+        GridTemplateAreas::Areas(arc) => (
+            u16::try_from(arc.0.width).unwrap_or(u16::MAX),
+            u16::try_from(arc.0.strings.len()).unwrap_or(u16::MAX),
+        ),
+        _ => (0, 0),
+    };
     let c_start = named_line(col_start);
     let c_end = named_line(col_end);
     let r_start = named_line(row_start);
@@ -2948,13 +2957,14 @@ fn build_grid_rare(
     let multi_auto = auto_columns.len() > 1 || auto_rows.len() > 1;
     let has_names = line_names_present(&col_names) || line_names_present(&row_names);
     let has_named = c_start.is_some() || c_end.is_some() || r_start.is_some() || r_end.is_some();
-    if !has_names && area_list.is_empty() && !multi_auto && !has_named {
+    if !has_names && area_extent == (0, 0) && !multi_auto && !has_named {
         return None;
     }
     Some(Box::new(GridRareStyle {
         col_names,
         row_names,
         areas: area_list,
+        area_extent,
         auto_columns: if auto_columns.len() > 1 {
             auto_columns
         } else {

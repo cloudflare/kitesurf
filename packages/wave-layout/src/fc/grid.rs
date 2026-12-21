@@ -1433,15 +1433,9 @@ fn auto_tracks<'a>(style: &'a BoxStyle, axis: Axis) -> &'a [TrackSize] {
 }
 
 fn area_extent(style: &BoxStyle, axis: Axis) -> usize {
-    style.grid_rare().map_or(0, |grid| {
-        grid.areas
-            .iter()
-            .map(|area| match axis {
-                Axis::Columns => area.col_end.saturating_sub(1) as usize,
-                Axis::Rows => area.row_end.saturating_sub(1) as usize,
-            })
-            .max()
-            .unwrap_or(0)
+    style.grid_rare().map_or(0, |grid| match axis {
+        Axis::Columns => usize::from(grid.area_extent.0),
+        Axis::Rows => usize::from(grid.area_extent.1),
     })
 }
 
@@ -3411,6 +3405,8 @@ fn oof_axis_lines(
     axis: Axis,
     names: &[Vec<String>],
     explicit: usize,
+    tracks: usize,
+    offset: usize,
 ) -> (Option<isize>, Option<isize>) {
     let (named_start, named_end) = match (axis, style.grid_rare()) {
         (Axis::Columns, Some(grid)) => (grid.col_start.as_ref(), grid.col_end.as_ref()),
@@ -3423,13 +3419,16 @@ fn oof_axis_lines(
     };
     let a = axis_line(lines.0, named_start, names, explicit, true);
     let b = axis_line(lines.1, named_end, names, explicit, false);
-    let in_range = |v: isize| (v >= 0 && v <= explicit as isize).then_some(v);
+    // Lines count from the explicit grid, and implicit tracks may lie on both sides of it.
+    let first = -(offset as isize);
+    let last = (tracks as isize - offset as isize).max(explicit as isize);
+    let in_range = |v: isize| (v >= first && v <= last).then_some(v);
     match (a, b) {
         (AxisLine::Line(x), AxisLine::Line(y)) => {
             let (lo, hi) = if y < x { (y, x) } else { (x, y) };
             if lo == hi {
                 match in_range(lo) {
-                    Some(s) if s < explicit as isize => (Some(s), Some(s + 1)),
+                    Some(s) if s < last => (Some(s), Some(s + 1)),
                     Some(s) => (Some(s), None),
                     None => (None, None),
                 }
@@ -3451,27 +3450,32 @@ fn oof_axis_lines(
     }
 }
 
-fn explicit_line_pos(
+/// Position of one side of a grid line. An area that ends at a line stops where the track before
+/// it ends; one that starts there begins at the next track, past any gap or alignment space.
+fn line_edge(
     line: isize,
-    explicit: usize,
+    is_end: bool,
     sizes: &[f32],
     positions: &[f32],
     offset: usize,
     origin: f32,
 ) -> f32 {
-    if explicit == 0 {
+    if sizes.is_empty() {
         return origin;
     }
-    let available = sizes.len().saturating_sub(offset);
-    let line = line.clamp(0, explicit as isize) as usize;
-    if line < available {
-        positions.get(offset + line).copied().unwrap_or(origin)
-    } else if available > 0 {
-        let last = offset + available - 1;
-        positions.get(last).copied().unwrap_or(origin) + sizes.get(last).copied().unwrap_or(0.0)
-    } else {
-        origin
+    let index = usize::try_from(line + offset as isize)
+        .unwrap_or(0)
+        .min(sizes.len());
+    let track_end = |i: usize| {
+        positions.get(i).copied().unwrap_or(origin) + sizes.get(i).copied().unwrap_or(0.0)
+    };
+    if index == 0 {
+        return positions.first().copied().unwrap_or(origin);
     }
+    if is_end || index == sizes.len() {
+        return track_end(index - 1);
+    }
+    positions.get(index).copied().unwrap_or(origin)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3482,7 +3486,6 @@ fn axis_oof_interval(
     origin: f32,
     pad_start: f32,
     pad_end: f32,
-    explicit: usize,
     offset: usize,
     lines: (Option<isize>, Option<isize>),
     item_start: usize,
@@ -3494,11 +3497,11 @@ fn axis_oof_interval(
             (start, size, true)
         }
         (Some(s), None) => {
-            let pos = explicit_line_pos(s, explicit, sizes, positions, offset, origin);
+            let pos = line_edge(s, false, sizes, positions, offset, origin);
             (pos, (pad_end - pos).max(0.0), true)
         }
         (None, Some(e)) => {
-            let pos = explicit_line_pos(e, explicit, sizes, positions, offset, origin);
+            let pos = line_edge(e, true, sizes, positions, offset, origin);
             (pad_start, (pos - pad_start).max(0.0), true)
         }
         (None, None) => (pad_start, (pad_end - pad_start).max(0.0), false),
@@ -3545,8 +3548,17 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
             Axis::Columns,
             grid.col_names,
             grid.explicit_cols,
+            grid.cols.len(),
+            grid.col_offset,
         );
-        let row_lines = oof_axis_lines(child_style, Axis::Rows, grid.row_names, grid.explicit_rows);
+        let row_lines = oof_axis_lines(
+            child_style,
+            Axis::Rows,
+            grid.row_names,
+            grid.explicit_rows,
+            grid.rows.len(),
+            grid.row_offset,
+        );
         let (col_area, col_size, col_placed) = axis_oof_interval(
             grid.cols,
             grid.col_positions,
@@ -3554,7 +3566,6 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
             grid.origin.inline,
             pb_log.inline,
             pad_i_end,
-            grid.explicit_cols,
             grid.col_offset,
             col_lines,
             i.x,
@@ -3567,7 +3578,6 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
             grid.origin.block,
             pb_log.block,
             pad_b_end,
-            grid.explicit_rows,
             grid.row_offset,
             row_lines,
             i.y,
@@ -3738,8 +3748,22 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
             continue;
         };
         let s = ctx.boxes.style_by_id(node.style_id);
-        let col_lines = oof_axis_lines(s, Axis::Columns, grid.col_names, grid.explicit_cols);
-        let row_lines = oof_axis_lines(s, Axis::Rows, grid.row_names, grid.explicit_rows);
+        let col_lines = oof_axis_lines(
+            s,
+            Axis::Columns,
+            grid.col_names,
+            grid.explicit_cols,
+            grid.cols.len(),
+            grid.col_offset,
+        );
+        let row_lines = oof_axis_lines(
+            s,
+            Axis::Rows,
+            grid.row_names,
+            grid.explicit_rows,
+            grid.rows.len(),
+            grid.row_offset,
+        );
         if col_lines == (None, None) && row_lines == (None, None) {
             continue;
         }
@@ -3758,7 +3782,6 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
             grid.origin.inline,
             pb_log.inline,
             pad_i_end,
-            grid.explicit_cols,
             grid.col_offset,
             col_lines,
             col_start,
@@ -3771,7 +3794,6 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
             grid.origin.block,
             pb_log.block,
             pad_b_end,
-            grid.explicit_rows,
             grid.row_offset,
             row_lines,
             row_start,
