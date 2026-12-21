@@ -809,12 +809,26 @@ impl<'a> Compiler<'a> {
                     needs_tdz,
                 } => {
                     let at = self.arena.expr(target).span.start;
-                    if needs_tdz && kind.has_tdz() && at < init_pos {
-                        self.emit_check_tdz(reg, span);
-                    }
-                    if kind == BindingKind::Const {
-                        self.compile_expr_to(value, dst)?;
-                        return self.emit_raise_type_error(span);
+                    let unready = needs_tdz && kind.has_tdz() && at < init_pos;
+                    if unready || kind == BindingKind::Const {
+                        // In `let x = (x = 1)`, dst is the binding that the check must still see.
+                        let mark = self.temp_mark();
+                        let tmp = self.alloc_temp(span)?;
+                        self.compile_expr_to(value, tmp)?;
+                        if unready {
+                            self.emit_check_tdz(reg, span);
+                        }
+                        if kind == BindingKind::Const {
+                            self.emit_raise_type_error(span)?;
+                        } else {
+                            if let Some(name) = name {
+                                self.emit_define_function_name(tmp, name, span)?;
+                            }
+                            self.emit_mov(reg, tmp, span);
+                            self.emit_mov(dst, tmp, span);
+                        }
+                        self.free_temps(mark);
+                        return Ok(());
                     }
                     self.compile_local_store(value, reg, name, span)?;
                     self.emit_mov(dst, reg, span);
@@ -827,8 +841,8 @@ impl<'a> Compiler<'a> {
                     needs_tdz,
                 } => {
                     let at = self.arena.expr(target).span.start;
-                    self.check_wide_local_tdz(slot, kind, init_pos, needs_tdz, at, span)?;
                     self.compile_expr_to(value, dst)?;
+                    self.check_wide_local_tdz(slot, kind, init_pos, needs_tdz, at, span)?;
                     if kind == BindingKind::Const {
                         return self.emit_raise_type_error(span);
                     }
@@ -838,8 +852,17 @@ impl<'a> Compiler<'a> {
                     self.emit_set_wide_local(dst, slot, span);
                     return Ok(());
                 }
-                Resolved::Upval { index, kind, .. } => {
+                Resolved::Upval {
+                    index,
+                    kind,
+                    init_pos,
+                    needs_tdz,
+                } => {
+                    let at = self.arena.expr(target).span.start;
                     self.compile_expr_to(value, dst)?;
+                    if needs_tdz && kind.has_tdz() && at < init_pos {
+                        self.emit_check_upval_tdz(index, span)?;
+                    }
                     if kind == BindingKind::Const {
                         return self.emit_raise_type_error(span);
                     }
@@ -852,6 +875,7 @@ impl<'a> Compiler<'a> {
                 Resolved::Global => {
                     let at = self.arena.expr(target).span.start;
                     if self.global_lexical_tdz(atom, at) {
+                        self.compile_expr_to(value, dst)?;
                         return self.emit_throw_reference_error(span);
                     }
                     let constant = self

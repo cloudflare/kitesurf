@@ -565,9 +565,7 @@ impl<'a> Compiler<'a> {
                     needs_tdz,
                 } => {
                     if needs_tdz && kind.has_tdz() && node.span.start < init_pos {
-                        let tmp = self.alloc_temp(span)?;
-                        self.emit_abx(Opcode::GetUpval, tmp, index, span);
-                        self.emit_check_tdz(tmp, span);
+                        self.emit_check_upval_tdz(index, span)?;
                     }
                     Ok(super::LValue::Upval {
                         index,

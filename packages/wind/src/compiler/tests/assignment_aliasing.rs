@@ -473,3 +473,44 @@ fn switch_declarations_used_in_one_case_are_not_checked() {
         .filter(|&&word| decode_op(word) == Opcode::Ext && decode_a(word) == ExtOp::CheckTdz as u8);
     assert_eq!(checks.count(), 0, "{:?}", g.code);
 }
+
+#[test]
+fn writes_check_that_the_declaration_has_run() {
+    let cases = [
+        (
+            "const f=()=>{x=2}; try{ f() }catch(e){ return e.name } let x=1; return x",
+            "ReferenceError",
+        ),
+        (
+            "const f=()=>()=>{x=2}; try{ f()() }catch(e){ return e.name } const x=1; return x",
+            "ReferenceError",
+        ),
+        (
+            "function f(){ K=2 } try{ f() }catch(e){ return e.name } class K{} return 'no'",
+            "ReferenceError",
+        ),
+        (
+            "try{ let x=(x=1); return x }catch(e){ return e.name }",
+            "ReferenceError",
+        ),
+        ("const f=()=>{x=2}; let x; f(); return x", "2"),
+        (
+            "let s=0; for(let i=0;i<3;i++){ let y; const f=()=>{y=i}; f(); s+=y } return s",
+            "3",
+        ),
+        // The right side runs first.
+        (
+            "const l=[]; try{ x=(l.push(1),2) }catch(e){ return e.name+l } let x",
+            "ReferenceError1",
+        ),
+        (
+            "const l=[],f=()=>{ x=(l.push(1),2) }; try{ f() }catch(e){ return e.name+l } let x",
+            "ReferenceError1",
+        ),
+        (
+            "const l=[],x=1; try{ x=(l.push(1),2) }catch(e){ return e.name+l+x }",
+            "TypeError11",
+        ),
+    ];
+    check_both_compilers(&cases);
+}

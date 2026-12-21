@@ -111,6 +111,15 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::CheckTdz, reg as u16, 0, span);
     }
 
+    pub(crate) fn emit_check_upval_tdz(&mut self, index: u16, span: Span) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let tmp = self.alloc_temp(span)?;
+        self.emit_abx(Opcode::GetUpval, tmp, index, span);
+        self.emit_check_tdz(tmp, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
     fn maybe_check_tdz(
         &mut self,
         kind: BindingKind,
