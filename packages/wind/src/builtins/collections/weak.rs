@@ -6,7 +6,11 @@
 
 use crate::atom::Atom;
 use crate::builtins::collections_ops::same_value_zero;
-use crate::builtins::{FALSE, R, TRUE, arg, ctor, err, fresh_object, make_array_owned, to_bool};
+use super::iterable_fast::{
+    array_fast_path_ok, capture_array_iterator_originals, for_each_array, for_each_string,
+    string_fast_path_ok,
+};
+use crate::builtins::{FALSE, R, TRUE, arg, ctor, err, fresh_object, to_bool};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{
     FinalizationRegistration, FinalizationRegistryData, FLAG_IS_PROTO, ObjHeader, ObjectKind,
@@ -18,7 +22,7 @@ use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_element, get_property, set_property};
 
 pub(crate) type Host<'a> = &'a mut dyn HostHooks<Vm>;
-type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;
+pub(super) type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;
 
 pub(super) const SYMBOL_ITERATOR: SymbolId = SymbolId(0);
 pub(super) const HIDDEN_TARGET: &str = "__ksCollTarget";
@@ -36,15 +40,6 @@ pub(super) const SET_ENTRIES: u32 = 4;
 
 fn bool_value(flag: bool) -> Value {
     if flag { TRUE } else { FALSE }
-}
-
-fn intern_utf16(vm: &mut Vm, units: &[u16]) -> Value {
-    let id = if units.len() == 1 && units[0] <= 0xFF {
-        vm.heap.strings.intern_latin1(&[units[0] as u8])
-    } else {
-        vm.heap.strings.intern_utf16(units)
-    };
-    Value::from_string(id)
 }
 
 fn alloc_dict_object(
@@ -282,87 +277,6 @@ pub(super) fn set_live_values(vm: &Vm, payload: u32) -> Vec<Value> {
     })
 }
 
-fn apply_value(vm: &mut Vm, host: Host<'_>, value: Value, f: &mut Sink<'_, '_>) -> R<()> {
-    let base = vm.enter_roots();
-    vm.root_temp(value);
-    let outcome = f(vm, host, value);
-    vm.exit_roots(base);
-    outcome
-}
-
-fn for_each_string(
-    vm: &mut Vm,
-    host: Host<'_>,
-    id: crate::value::StringId,
-    f: &mut Sink<'_, '_>,
-) -> R<()> {
-    let units = vm.heap.strings.code_units(id);
-    let mut index = 0usize;
-    while index < units.len() {
-        let lead = units[index];
-        let trail = units.get(index + 1).copied().unwrap_or(0);
-        let pair = (0xD800..=0xDBFF).contains(&lead) && (0xDC00..=0xDFFF).contains(&trail);
-        let step = if pair { 2 } else { 1 };
-        let value = intern_utf16(vm, &units[index..index + step]);
-        index += step;
-        apply_value(vm, host, value, f)?;
-    }
-    Ok(())
-}
-
-fn for_each_array(vm: &mut Vm, host: Host<'_>, id: ObjectId, f: &mut Sink<'_, '_>) -> R<()> {
-    let mut index = 0u32;
-    while index < crate::builtins::array_len(vm, id) {
-        let value = crate::builtins::array_get(vm, id, index);
-        index += 1;
-        apply_value(vm, host, value, f)?;
-    }
-    Ok(())
-}
-
-fn for_each_live(
-    vm: &mut Vm,
-    host: Host<'_>,
-    is_map: bool,
-    payload: u32,
-    f: &mut Sink<'_, '_>,
-) -> R<()> {
-    let mut index = 0usize;
-    loop {
-        let value = if is_map {
-            let entry = vm
-                .heap
-                .maps
-                .get_raw(payload)
-                .and_then(|d| d.entries.get(index))
-                .copied();
-            match entry {
-                Some((key, value)) if !key.is_empty() => {
-                    Some(make_array_owned(vm, vec![key, value])?)
-                }
-                Some(_) => None,
-                None => return Ok(()),
-            }
-        } else {
-            match vm
-                .heap
-                .sets
-                .get_raw(payload)
-                .and_then(|d| d.entries.get(index))
-                .copied()
-            {
-                Some(value) if !value.is_empty() => Some(value),
-                Some(_) => None,
-                None => return Ok(()),
-            }
-        };
-        index += 1;
-        if let Some(value) = value {
-            apply_value(vm, host, value, f)?;
-        }
-    }
-}
-
 #[rustfmt::skip]
 pub(super) fn close_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<()> {
     if iterator.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator is not an object")); }
@@ -432,19 +346,14 @@ pub(crate) fn for_each_iterable(
         return Ok(());
     }
     if let Some(id) = iterable.as_string() {
-        return for_each_string(vm, host, id, &mut f);
-    }
-    let Some(id) = iterable.as_object() else {
-        return Err(err(ErrorKind::TypeError, "value is not iterable"));
-    };
-    let kind = vm.heap.kind_of(id);
-    match kind {
-        ObjectKind::Array => return for_each_array(vm, host, id, &mut f),
-        ObjectKind::Map | ObjectKind::Set => {
-            let payload = vm.heap.header(id).payload as u32;
-            return for_each_live(vm, host, kind == ObjectKind::Map, payload, &mut f);
+        if string_fast_path_ok(vm) {
+            return for_each_string(vm, host, id, &mut f);
         }
-        _ => {}
+    } else if let Some(id) = iterable.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Array
+        && array_fast_path_ok(vm, id)
+    {
+        return for_each_array(vm, host, id, &mut f);
     }
     let iter_fn = iterator_method(vm, host, iterable)?;
     if !is_callable_value(vm, iter_fn) {
@@ -902,6 +811,7 @@ fn install_proto_methods(
 }
 
 pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
+    capture_array_iterator_originals(vm, host);
     let object_proto = vm.intrinsics.object_proto;
     let weak_map_proto = create_dict_proto(vm, object_proto);
     vm.root_temp(Value::from_object(weak_map_proto));

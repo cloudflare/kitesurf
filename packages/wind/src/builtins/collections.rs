@@ -5,6 +5,9 @@
 //! `Map`, `Set`, collection iterators, and ES2025 Set algebra builtins.
 
 mod finalization;
+mod iterable_fast;
+#[cfg(test)]
+mod iterable_tests;
 mod weak;
 
 pub use finalization::run_finalization_cleanup_jobs;
