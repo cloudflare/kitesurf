@@ -23,7 +23,7 @@ fn line_baselines(dom: &DomHandle, sel: &str) -> Vec<f32> {
     let fragment = tree.get(frag_id).expect("a layout fragment");
     tree.lines_for(fragment)
         .iter()
-        .map(|line| line.baseline)
+        .map(|line| line.rect.y + line.baseline)
         .collect()
 }
 

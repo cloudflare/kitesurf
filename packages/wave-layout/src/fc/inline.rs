@@ -27,7 +27,7 @@ use crate::fc::block::{logical_place, ratio_block_from_inline, ratio_border_box,
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, LineBox, LineItem};
 use crate::geometry::{Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
-use crate::style_extract::{extract_box_style, BoxSizing, BoxStyle, DisplayMode, FloatSide, FontFamilyEntry, LengthPctAuto, OverflowMode, OverflowWrap, PositionKind, TextAlign, VerticalAlign};
+use crate::style_extract::{extract_box_style, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, FontFamilyEntry, LengthPctAuto, OverflowMode, OverflowWrap, PositionKind, TextAlign, VerticalAlign};
 use crate::{BoxId, FragmentId};
 const FIT_SLACK: f32 = 1e-3;
 type NodeId = wave_dom::NodeId;
@@ -305,7 +305,7 @@ struct Part {
     hidden: bool,
 }
 #[derive(Clone, Copy)]
-struct TextAtom { part_start: u32, part_len: u16, trailing_width: f32, visible: bool, break_after: bool, mandatory: bool, conditional_hyphen: bool, break_metrics: (f32, f32) }
+struct TextAtom { part_start: u32, part_len: u16, trailing_width: f32, visible: bool, break_after: bool, mandatory: bool, conditional_hyphen: bool, clear: ClearSide, break_metrics: (f32, f32) }
 #[derive(Clone, Copy)]
 struct Atomic { fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, bidi_offset: u32, break_after: bool, valign: VerticalAlign, line_height: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, oof_start: u32, oof_end: u32, parent: ParentMetrics, base: BaselineShift }
 #[derive(Clone, Copy)]
@@ -503,7 +503,6 @@ struct LineRenderInput<'a> {
     height: f32,
     quirks: bool,
     retain_lines: bool,
-    absolute_baseline: bool,
     offset: (f32, f32),
 }
 
@@ -545,6 +544,41 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
     result.max_content = max;
     ctx.inline_scratch = Some(s);
     result
+}
+/// Quirks mode: an auto block size on body or html fills the containing block.
+fn quirks_fill_block(
+    ctx: &LayoutCtx<'_>,
+    node_id: Option<NodeId>,
+    style: &BoxStyle,
+    space: &ConstraintSpace,
+    vertical: bool,
+    edges: &Edges,
+    pb_block: f32,
+    definite_block: Option<f32>,
+) -> Option<f32> {
+    if !space.quirks_mode || space.used_block.is_some() || definite_block.is_some() {
+        return None;
+    }
+    let block_style = if vertical { style.width } else { style.height };
+    if !block_style.is_auto() {
+        return None;
+    }
+    let doc = ctx.doc?;
+    let elem_named = |name: &str| {
+        node_id
+            .and_then(|id| doc.element(id))
+            .is_some_and(|el| &*el.local_name == name)
+    };
+    let is_html = elem_named("html");
+    let body_fill = elem_named("body")
+        && style.float == FloatSide::None
+        && matches!(style.display, DisplayMode::Block | DisplayMode::FlowRoot)
+        && matches!(style.position, PositionKind::Static | PositionKind::Relative);
+    if !is_html && !body_fill {
+        return None;
+    }
+    let basis = space.pct_block.or(space.fixed_block).unwrap_or(space.available.block);
+    Some((basis - edges.margin_logical.block_start - edges.margin_logical.block_end - pb_block).max(0.0))
 }
 /// Lay out an inline formatting context into line fragments.
 pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> FragmentId {
@@ -694,7 +728,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         atom_space.available = LogicalSize { inline: content_inline_child, block: if block_definite { content_block_child } else { 0.0 } };
         atom_space.used_inline = Some(content_inline_child);
         atom_space.used_block = if block_definite { Some(content_block_child) } else { None };
-        atom_space.pct_block = if block_definite { Some(content_block_child) } else { None };
+        atom_space.pct_block = child_space.pct_block;
         atom_space.definite_block = block_definite;
         atom.oof_start = u32::try_from(ctx.oof_candidates.len()).unwrap_or(u32::MAX);
         let fragment = ctx.layout_child(id, &atom_space, exclusions);
@@ -743,7 +777,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let exclusion_block_origin = if establishes_bfc { 0.0 } else { space.fragmentainer_offset + edges.logical.block_start };
     let exclusion_inline_origin = if establishes_bfc { 0.0 } else { space.bfc_inline_offset + edges.logical.inline_start };
     let exclusion_container_inline = if establishes_bfc { inline } else if space.bfc_container_inline > 0.0 { space.bfc_container_inline } else { inline };
-    make_plans(
+    let cleared_block = make_plans(
         PlanInput {
             items: &s.items,
             parts_pool: &s.parts_pool,
@@ -763,9 +797,9 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     );
     clamp(&mut s.plans, style.line_clamp);
     let marker_block = make_room_for_marker(ctx, box_id, &mut s, style, strut_quirks);
-    let auto_content = s.plans.iter().filter(|p| p.visible).map(|p| p.block + p.height).fold(marker_block, f32::max).max(root_block_size(style, space, pb_block, mode));
+    let auto_content = s.plans.iter().filter(|p| p.visible).map(|p| p.block + p.height).fold(marker_block.max(cleared_block), f32::max).max(root_block_size(style, space, pb_block, mode));
     let ratio_auto_min = if style.min_height.is_auto() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_content } else { 0.0 };
-    let content_block = if style.height.is_auto() {
+    let mut content_block = if style.height.is_auto() {
         ratio_derived_block.map_or_else(
             || {
                 let content_block = space.used_block.map_or(auto_content.max(min_h).min(max_h).max(0.0), |used| used.max(0.0));
@@ -777,6 +811,9 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         let content_block = space.used_block.map_or(auto_content.max(min_h).min(max_h).max(0.0), |used| used.max(0.0));
         definite_block.map_or(content_block, |block| block.max(0.0))
     };
+    if let Some(fill) = quirks_fill_block(ctx, node_id, style, space, vertical, &edges, pb_block, definite_block) {
+        content_block = content_block.max(fill);
+    }
     let border_block = content_block + pb_block;
     let size = LogicalSize { inline: border_inline, block: border_block }.to_physical(mode);
     style.resolve_deferred_transform(size.width, size.height);
@@ -785,15 +822,6 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let float_band = exclusions.available_band(exclusion_block_origin, border_block, container_bfc);
     let has_float_exclusion = float_band.0 > FIT_SLACK || float_band.1 < container_bfc - FIT_SLACK;
     let retain_lines = space.keeps_inline_block(space.abs_block_y, border_block) || has_float_exclusion;
-    let absolute_baseline = {
-        let kind = boxes.get(box_id).map(|b| b.kind);
-        let parent_kind = boxes
-            .get(box_id)
-            .and_then(|b| b.parent)
-            .and_then(|parent| boxes.get(parent))
-            .map(|b| b.kind);
-        matches!(kind, Some(BoxKind::InlineBlock)) || matches!(parent_kind, Some(BoxKind::InlineBlock))
-    };
     let synthetic_offset = if root.node_id.is_none() {
         style.rare.as_ref().and_then(|rare| rare.transform).map_or((0.0, 0.0), |m| {
             if m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 1.0 { (m[4], m[5]) } else { (0.0, 0.0) }
@@ -867,14 +895,13 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                     height: plan.height,
                     quirks: strut_quirks,
                     retain_lines,
-                    absolute_baseline,
                     offset: synthetic_offset,
                 },
                 &mut scroll,
             );
             if let Some(line) = line {
                 ink = union_rect(ink, line.rect);
-                let bl = if absolute_baseline { line.baseline } else { line.rect.y + line.baseline };
+                let bl = line.rect.y + line.baseline;
                 if first_baseline.is_none() {
                     first_baseline = Some(bl);
                 }
@@ -1509,6 +1536,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     break_after: false,
                     mandatory: false,
                     conditional_hyphen: false,
+                    clear: ClearSide::None,
                     break_metrics: (0.0, 0.0),
                 }));
             }
@@ -1523,10 +1551,10 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
             Raw::OofBlock(id, fixed, owner) => s.items.push(Item::OofBlock(id, fixed, owner)),
             Raw::Break(style_id) => {
                 let part_start = u32::try_from(s.parts_pool.len()).unwrap_or(u32::MAX);
-                let (ba, bd) = {
+                let (ba, bd, clear) = {
                     let st = style_by_id(boxes, &s.dom_styles, style_id);
                     let (a, d, _) = style_metrics(fonts, st);
-                    (a, d)
+                    (a, d, st.clear)
                 };
                 s.items.push(Item::Text(TextAtom {
                     part_start,
@@ -1536,6 +1564,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     break_after: false,
                     mandatory: true,
                     conditional_hyphen: false,
+                    clear,
                     break_metrics: (ba, bd),
                 }));
             }
@@ -1839,6 +1868,7 @@ fn shape_text(
                     break_after: style.white_space.allows_wrap() && !br.mandatory && (!is_sentinel || char_end < visible_end || boundary_break),
                     mandatory: false,
                     conditional_hyphen: false,
+                    clear: ClearSide::None,
                     break_metrics: (0.0, 0.0),
                 }));
             }
@@ -1863,6 +1893,7 @@ fn shape_text(
                 break_after: text_break_after,
                 mandatory: br.mandatory,
                 conditional_hyphen: false,
+                clear: ClearSide::None,
                 break_metrics,
             }));
         }
@@ -1918,6 +1949,7 @@ fn shape_text(
                 break_after: style.white_space.allows_wrap() && !br.mandatory,
                 mandatory: false,
                 conditional_hyphen: true,
+                clear: ClearSide::None,
                 break_metrics: (0.0, 0.0),
             }));
         }
@@ -1956,21 +1988,13 @@ fn leading_extents(metrics: &wave_text::fonts::FontMetrics, style: &BoxStyle) ->
     let over = ascent + lead;
     BoxExtents { over, under: line_height - over, line_height }
 }
+/// The characters CSS collapses. NBSP and the other Unicode spaces are ordinary glyphs.
+fn is_collapsible_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000C}')
+}
 #[inline]
 fn trim_end_ws_len(s: &str) -> usize {
-    let bytes = s.as_bytes();
-    let mut end = bytes.len();
-    while end > 0 {
-        let byte = bytes[end - 1];
-        if byte >= 0x80 {
-            return s[..end].trim_end_matches(char::is_whitespace).len();
-        }
-        if !byte.is_ascii_whitespace() {
-            return end;
-        }
-        end -= 1;
-    }
-    0
+    s.trim_end_matches(is_collapsible_space).len()
 }
 fn shape_range_with_bidi(input: &mut ShapeInput<'_>, start: usize, end: usize) {
     let has_control = input
@@ -2468,7 +2492,7 @@ fn after_end_edges(items: &[Item], pool: &[Part], from: usize) -> (usize, f32) {
     (index, width)
 }
 
-fn make_plans(input: PlanInput<'_>, plans: &mut Vec<Plan>) {
+fn make_plans(input: PlanInput<'_>, plans: &mut Vec<Plan>) -> f32 {
     let PlanInput { items, parts_pool, exclusions, fonts, style, inline, block_origin, exclusion_inline_origin, exclusion_container_inline, indent, strut_height, wrap, quirks } = input;
     plans.clear();
     let container_bfc = exclusion_container_inline.max(inline);
@@ -2554,7 +2578,25 @@ fn make_plans(input: PlanInput<'_>, plans: &mut Vec<Plan>) {
         plan.height = (ascent + descent).max(plan_height);
         plans.push(plan);
         if visible { count += 1; block += plan.height.max(FIT_SLACK); }
+        if forced && index > 0 {
+            block = clear_after_forced_break(items, index - 1, exclusions, block, block_origin);
+        }
     }
+    block
+}
+fn clear_after_forced_break(items: &[Item], index: usize, exclusions: &ExclusionSpace, block: f32, block_origin: f32) -> f32 {
+    let Some(Item::Text(atom)) = items.get(index) else { return block };
+    let (clear_left, clear_right) = match atom.clear {
+        ClearSide::Left => (true, false),
+        ClearSide::Right => (false, true),
+        ClearSide::Both => (true, true),
+        ClearSide::None => (false, false),
+    };
+    if !clear_left && !clear_right {
+        return block;
+    }
+    let cleared = exclusions.clearance_offset(clear_left, clear_right, block_origin + block) - block_origin;
+    if cleared > block { cleared } else { block }
 }
 fn clamp(plans: &mut Vec<Plan>, limit: Option<u32>) {
     let Some(limit) = limit else { return };
@@ -2607,7 +2649,7 @@ fn render_line(
     input: LineRenderInput<'_>,
     scroll: &mut PhysicalSize,
 ) -> Option<LineBox> {
-    let LineRenderInput { plan, style, edges, container, height, quirks, retain_lines, absolute_baseline, offset } = input;
+    let LineRenderInput { plan, style, edges, container, height, quirks, retain_lines, offset } = input;
     let origin = edges.logical.inline_start + plan.band.0 + plan.indent + align(style, plan) + offset.0;
     let block = edges.logical.block_start + plan.block + offset.1;
     let (ascent, descent) = metrics(ctx, &s.items, &s.parts_pool, plan, style, height, quirks);
@@ -2623,7 +2665,7 @@ fn render_line(
     };
     if !plan.visible { return None; }
     let rect = logical_rect(edges.logical.inline_start + plan.band.0, block, plan.band.1 - plan.band.0, line_height, container, style.writing_mode, style.direction);
-    let baseline = if absolute_baseline { rect.y + ascent } else { ascent };
+    let baseline = ascent;
     Some(LineBox { rect, baseline, ascent, descent, item_start, item_len, truncated_by_line_clamp: plan.truncated })
 }
 
@@ -2879,7 +2921,7 @@ fn emit_line_items(
         apply_line_span_decorations(s, plan, block, line_ascent, line_descent, container, style);
     }
     if has_atomic_or_oof {
-        collect_line_oofs(s, plan, origin, block, edges);
+        collect_line_oofs(s, plan, origin, block, line_height, edges);
     }
     if retain_lines { ctx.fragments.push_line_items(&s.line_items) } else { (0, 0) }
 }
@@ -3323,19 +3365,26 @@ fn translate_oof_range(ctx: &mut LayoutCtx<'_>, atomic: FragmentId, start: usize
     }
 }
 
-fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32, edges: Edges) {
+fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32, line_height: f32, edges: Edges) {
     let (mut oof_cursor, mut used) = (origin, plan.indent);
+    let mut has_content = false;
     for i in plan.start..plan.end {
         if let Some(Item::Oof(id, fixed, owner)) = s.items.get(i) {
             s.oofs.push((*id, OofStaticPosition { inline_offset: oof_cursor - edges.border_logical.inline_start, block_offset: block - edges.border_logical.block_start, inline_cb_rect: None, inline_end: false }, *fixed, *owner));
         } else if let Some(Item::OofBlock(id, fixed, owner)) = s.items.get(i) {
             let inline_offset = edges.logical.inline_start - edges.border_logical.inline_start;
-            let block_offset = block - edges.border_logical.block_start;
+            let block_offset = block - edges.border_logical.block_start + if has_content { line_height } else { 0.0 };
             s.oofs.push((*id, OofStaticPosition { inline_offset, block_offset, inline_cb_rect: None, inline_end: false }, *fixed, *owner));
         } else if let Some(item) = s.items.get(i) {
             let width = item.width(used, &s.parts_pool);
             used += width;
             oof_cursor += width;
+            has_content |= match item {
+                Item::Text(text) => text.visible,
+                Item::Atomic(_) => true,
+                Item::Edge(edge) => !edge.start || edge.width != 0.0,
+                _ => false,
+            };
         }
     }
 }
@@ -3721,7 +3770,7 @@ fn axis_spec(value: LengthPctAuto, min: LengthPctAuto, max: LengthPctAuto, basis
     (axis_resolve(value, basis, pb, sizing), min_content, max_content)
 }
 fn content(text: &str, mode: wave_text::bidi_segment::WhiteSpaceMode) -> bool {
-    let has_visible = text.chars().any(|c| !c.is_whitespace() && !is_bidi_control_char(c));
+    let has_visible = text.chars().any(|c| !is_collapsible_space(c) && !is_bidi_control_char(c));
     let has_preserved = !mode.collapses_spaces()
         && text.chars().any(|c| !is_bidi_control_char(c));
     has_visible || has_preserved || text.contains('\n')
