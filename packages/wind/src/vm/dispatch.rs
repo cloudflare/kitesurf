@@ -633,14 +633,16 @@ impl Vm {
                     );
                     apply_void_result!(self, pin, result, pc, chunk_id, reg_base);
                 }
-                Opcode::GetElem => {
+                Opcode::GetElem | Opcode::GetElemRef => {
                     let a = decode_a(word);
                     let obj = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let key = pin.reg(reg_base + usize::from(decode_c(word)));
+                    let slot = reg_base + usize::from(decode_c(word));
+                    let key = pin.reg(slot);
                     if let Some(value) = fast_get_elem(&pin, self, obj, key) {
                         pin.set_reg(reg_base + usize::from(a), value);
                     } else {
-                        let result = super::ic::get_elem_slow(self, host, obj, key, ipc);
+                        let dest = (op == Opcode::GetElemRef).then_some(slot);
+                        let result = super::ic::get_elem_slow(self, host, obj, key, dest, ipc);
                         apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                     }
                 }

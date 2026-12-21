@@ -249,15 +249,8 @@ impl SinglePass<'_> {
                 self.emit_mov(stable_obj, obj, espan);
                 let stable_key = self.alloc_temp()?;
                 self.emit_mov(stable_key, key, espan);
-                // The key is converted once, before the RHS runs; a nullish base must throw
-                // first, which `GetElem` does without converting it.
-                let nullish = self.new_label();
-                self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, stable_obj, nullish, espan);
-                let key_word = u32::from(stable_key);
-                self.emit_ext(ExtOp::ToPropertyKey, u16::from(stable_key), key_word, espan);
-                self.bind_label(nullish);
                 let old = self.alloc_temp()?;
-                self.emit_abc(Opcode::GetElem, old, stable_obj, stable_key, espan);
+                self.emit_abc(Opcode::GetElemRef, old, stable_obj, stable_key, espan);
                 let rhs = self.parse_assignment()?;
                 let right = self.value_reg(rhs, span)?;
                 let new = self.alloc_temp()?;
@@ -356,7 +349,7 @@ impl SinglePass<'_> {
                 let stable_key = self.alloc_temp()?;
                 self.emit_mov(stable_key, key, espan);
                 let old = self.alloc_temp()?;
-                self.emit_abc(Opcode::GetElem, old, stable_obj, stable_key, espan);
+                self.emit_abc(Opcode::GetElemRef, old, stable_obj, stable_key, espan);
                 let new = self.alloc_temp()?;
                 self.emit_update_step(new, old, inc, prefix, espan)?;
                 self.emit_abc(Opcode::SetElem, stable_obj, stable_key, new, espan);
