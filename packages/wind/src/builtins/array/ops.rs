@@ -965,6 +965,7 @@ pub(super) fn iter_next(
             return make_iterator_result(vm, host, Value::UNDEFINED, true);
         }
         vm.root_temp(target);
+        crate::builtins::typed_array::view::check_iteration_bounds(vm, target)?;
         let len = length_of(vm, host, target)?;
         let index_slot = Atom::from_symbol(ITER_INDEX_SLOT);
         let index_value = get_property(vm, host, this, index_slot)?;

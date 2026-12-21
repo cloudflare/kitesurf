@@ -799,6 +799,24 @@ pub(super) fn ta_checked_write(vm: &Vm, this: Value) -> R<ViewParts> {
     Ok(parts)
 }
 
+/// Validates a TypedArray receiver's live buffer bounds for ArrayIterator next; other values pass.
+pub(crate) fn check_iteration_bounds(vm: &Vm, value: Value) -> R<()> {
+    let Some(id) = value.as_object() else {
+        return Ok(());
+    };
+    if vm.heap.kind_of(id) != ObjectKind::TypedArray {
+        return Ok(());
+    }
+    let header = vm.heap.header(id);
+    let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32) else {
+        return Ok(());
+    };
+    if view.kind == VIEW_KIND {
+        return Ok(());
+    }
+    ta_checked(vm, value).map(|_| ())
+}
+
 value_getter!(ta_buffer, |vm, this| {
     Ok(Value::from_object(resolve_ta(vm, this)?.buf))
 });

@@ -11,6 +11,8 @@ mod from_async;
 mod generic;
 mod join;
 mod ops;
+#[cfg(test)]
+mod ops_tests;
 
 use super::array_ops;
 use super::{
