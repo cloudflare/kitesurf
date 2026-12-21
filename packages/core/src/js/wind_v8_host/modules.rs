@@ -15,14 +15,14 @@ use wasm_bindgen::{JsCast, JsValue};
 use wind::atom::AtomTable;
 use wind::error::{ErrorKind, JsError};
 use wind::module::graph::extract_module_info;
-use wind::module::runtime::{ModuleRuntime, ModuleSource, ModuleSourceLoader};
+use wind::module::runtime::{ImportProgress, ModuleRuntime, ModuleSource, ModuleSourceLoader};
 use wind::parser::parse_module;
 use wind::value::Value;
 use wind::vm::Vm;
 
 use super::backend::{V8Host, v8_error_to_wind};
 use super::handles::{SharedRef, VmSwap};
-use super::realm::{convert_in, convert_out};
+use super::realm::{convert_in, convert_out, drain_in};
 use super::runtime::{RuntimeError, with_page_realm};
 use crate::js::wind_bridge::WindBridgeHost;
 
@@ -77,14 +77,6 @@ thread_local! {
 
 pub(crate) fn reset_module_state() {
     MODULE_STATE.with(|cell| *cell.borrow_mut() = None);
-}
-
-fn with_module_state<T>(run: impl FnOnce(&mut ModuleState) -> T) -> T {
-    MODULE_STATE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let state = slot.get_or_insert_with(ModuleState::new);
-        run(state)
-    })
 }
 
 fn try_with_module_state<T>(run: impl FnOnce(&mut ModuleState) -> T) -> Option<T> {
@@ -529,36 +521,9 @@ fn convert_namespace(
     Ok(object.into())
 }
 
-fn evaluate_sources(
-    entry_url: &str,
-    module_type: Option<&str>,
-    sources: &mut SourceMap,
-) -> Result<JsValue, String> {
-    let cached = std::mem::take(sources);
-    with_page_realm(|vm, host, shared| {
-        let mut converted = HashMap::with_capacity(cached.len());
-        for (key, source) in cached {
-            converted.insert(key, source.into_module_source(vm, shared));
-        }
-        let mut loader = CacheLoader {
-            sources: &converted,
-        };
-        let namespace = with_module_state(|state| {
-            let host_hooks: &mut dyn wind::host::HostHooks<Vm> = host;
-            state
-                .runtime
-                .load_and_evaluate_vm_with_host_typed(
-                    vm,
-                    Some(host_hooks),
-                    entry_url,
-                    module_type,
-                    &mut loader,
-                )
-                .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))
-        })?;
-        convert_namespace(vm, host, shared, namespace)
-    })
-    .map_err(|error| error.stack)
+enum ImportStep {
+    Done(JsValue),
+    Waiting(Array),
 }
 
 async fn import_entry(
@@ -580,7 +545,85 @@ async fn import_entry(
         0,
     )
     .await?;
-    evaluate_sources(&resolved, module_type.as_deref(), &mut map)
+
+    let entry_url = resolved.clone();
+    let entry_type = module_type.clone();
+    let id = with_page_realm(|vm, host, shared| {
+        let mut converted = HashMap::with_capacity(map.len());
+        for (key, source) in map {
+            converted.insert(key, source.into_module_source(vm, shared));
+        }
+        let mut loader = CacheLoader {
+            sources: &converted,
+        };
+        let started = try_with_module_state(|state| {
+            let hooks: &mut dyn wind::host::HostHooks<Vm> = host;
+            state
+                .runtime
+                .start_import(
+                    vm,
+                    Some(hooks),
+                    &mut loader,
+                    &entry_url,
+                    entry_type.as_deref(),
+                )
+                .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))
+        })
+        .ok_or_else(RuntimeError::busy)?;
+        started
+    })
+    .map_err(|error| error.stack)?;
+
+    loop {
+        let step = with_page_realm(|vm, host, shared| {
+            drain_in(vm, host, Value::UNDEFINED)
+                .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
+            let empty = HashMap::new();
+            let mut loader = CacheLoader { sources: &empty };
+            let polled = try_with_module_state(|state| {
+                let hooks: &mut dyn wind::host::HostHooks<Vm> = host;
+                state
+                    .runtime
+                    .poll_import(vm, Some(hooks), &mut loader, id)
+                    .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))
+            })
+            .ok_or_else(RuntimeError::busy)?;
+            match polled? {
+                ImportProgress::Done(namespace) => Ok(ImportStep::Done(convert_namespace(
+                    vm, host, shared, namespace,
+                )?)),
+                ImportProgress::Waiting(promises) => {
+                    if promises.is_empty() {
+                        return Err(RuntimeError::from_js(
+                            &wind::error::JsError::new(
+                                wind::error::ErrorKind::InternalError,
+                                "module evaluation is still waiting on pending promises",
+                            ),
+                            None,
+                            Some(shared),
+                        ));
+                    }
+                    let list = Array::new();
+                    for promise in promises {
+                        list.push(&convert_out(vm, shared, promise));
+                    }
+                    Ok(ImportStep::Waiting(list))
+                }
+            }
+        });
+        match step {
+            Ok(ImportStep::Done(value)) => return Ok(value),
+            Err(error) => return Err(error.stack),
+            Ok(ImportStep::Waiting(list)) => {
+                let waiters = Array::new();
+                for index in 0..list.length() {
+                    waiters.push(&Promise::resolve(&list.get(index)));
+                }
+                let race: JsValue = Promise::race(&waiters.into()).into();
+                let _ = await_promise(&race).await;
+            }
+        }
+    }
 }
 
 pub(crate) fn spawn_import(
@@ -625,13 +668,23 @@ pub(crate) fn spawn_import(
                     Some(namespace) => Ok(namespace),
                     None => import_entry(resolved, referrer_url, module_type).await,
                 };
-                try_with_module_state(|state| {
+                let final_outcome: Result<JsValue, String> = match try_with_module_state(|state| {
                     state.inflight.remove(&task_key);
-                    if let Ok(namespace) = &outcome {
-                        state.namespaces.insert(task_key.clone(), namespace.clone());
+                    match state.namespaces.get(&task_key).cloned() {
+                        Some(existing) => Ok(existing),
+                        None => match &outcome {
+                            Ok(namespace) => {
+                                state.namespaces.insert(task_key.clone(), namespace.clone());
+                                Ok(namespace.clone())
+                            }
+                            Err(message) => Err(message.clone()),
+                        },
                     }
-                });
-                outcome.map_err(|message| JsValue::from_str(&message))
+                }) {
+                    Some(result) => result,
+                    None => outcome,
+                };
+                final_outcome.map_err(|message| JsValue::from_str(&message))
             }));
             let _ = try_with_module_state(|state| {
                 state.inflight.insert(key.clone(), promise.clone());
