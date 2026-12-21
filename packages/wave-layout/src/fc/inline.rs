@@ -392,7 +392,7 @@ impl Item {
 #[derive(Clone, Copy)]
 struct Edges { padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, logical: LogicalEdges, border_logical: LogicalEdges, margin_logical: LogicalEdges }
 #[derive(Clone, Copy)]
-struct Plan { start: usize, end: usize, block: f32, height: f32, band: (f32, f32), indent: f32, used: f32, trailing: f32, visible: bool, wrapped: bool, mandatory: bool, truncated: bool }
+struct Plan { start: usize, end: usize, block: f32, height: f32, band: (f32, f32), indent: f32, used: f32, trailing: f32, visible: bool, wrapped: bool, truncated: bool }
 #[derive(Clone, Copy)]
 enum Visual { Text(usize, usize), Edge(usize), Atomic(usize) }
 #[derive(Clone, Copy)]
@@ -2359,17 +2359,11 @@ fn make_plans(input: PlanInput<'_>, plans: &mut Vec<Plan>) {
             used += items[index - 1].hyphen_width(first_indent + used, parts_pool);
         }
         let visible = shown || forced;
-        let mut plan = Plan { start, end: index, block, height: plan_height, band, indent: first_indent, used, trailing: tail, visible, wrapped, mandatory: forced, truncated: false };
+        let mut plan = Plan { start, end: index, block, height: plan_height, band, indent: first_indent, used, trailing: tail, visible, wrapped, truncated: false };
         let (ascent, descent) = line_metrics(fonts, items, parts_pool, plan, style, plan_height, quirks);
         plan.height = (ascent + descent).max(plan_height);
         plans.push(plan);
         if visible { count += 1; block += plan.height.max(FIT_SLACK); }
-    }
-    if plans.last().is_some_and(|plan| plan.mandatory) {
-        let step = strut_height.max(FIT_SLACK);
-        let at = block_origin + block;
-        let band = local_band(exclusions.available_band(at, step, container_bfc), exclusion_inline_origin, inline);
-        plans.push(Plan { start: items.len(), end: items.len(), block, height: line_strut.max(0.0), band, indent: 0.0, used: 0.0, trailing: 0.0, visible: true, wrapped: false, mandatory: false, truncated: false });
     }
 }
 fn clamp(plans: &mut Vec<Plan>, limit: Option<u32>) {
