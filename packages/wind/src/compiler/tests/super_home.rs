@@ -58,6 +58,33 @@ fn super_home_reaches_arrows_fields_static_blocks_and_eval() {
 }
 
 #[test]
+fn direct_eval_in_returned_arrows_uses_the_lexical_receiver() {
+    let source = r#"
+        class A { get value() { return this.n + 1; } }
+        class B extends A {
+            make() { return () => eval("super.value"); }
+            nested() { return () => () => eval("this.n"); }
+        }
+        var x = { n: 41 }, other = { n: 0 };
+        var read = B.prototype.make.call(x), nested = B.prototype.nested.call(x);
+        [read.call(other), nested.call(other).call(other)].join()
+    "#;
+    assert_eq!(eval(source), "42,41");
+}
+
+#[test]
+fn direct_eval_in_arrow_defaults_preserves_this() {
+    let source = r#"
+        function make() {
+            return (v = eval("this.x")) => [v, this.x, eval("this.x")].join();
+        }
+        var f = make.call({ x: 7 });
+        f.call({ x: 3 })
+    "#;
+    assert_eq!(eval(source), "7,7,7");
+}
+
+#[test]
 fn super_assignment_fixes_base_before_rhs_and_converts_key_after() {
     let source = "var log = []; \
         var one = { set p(v) { log.push('one:' + v + ':' + (this === other)); } }; \
