@@ -80,6 +80,18 @@ fn a_block_pseudo_paints_its_background() {
 }
 
 #[test]
+fn a_box_with_attr_content_paints_with_its_style() {
+    let badge = format!("color:#0ff;{BOX}");
+    let rule = format!("#a::before{{content:attr(title);{badge}}}");
+    let html = page("", &rule, "").replace("<div id=a>", "<div id=a title=MM>");
+    let child_rule = format!("#a>span{{{badge}}}");
+    let element = page("", &child_rule, "<span>MM</span>");
+    let (generated, element) = (pixels(&dom(&html)), pixels(&dom(&element)));
+    assert!(inked(&element) > 0, "the case draws nothing");
+    assert!(generated == element, "drew {} pixels", inked(&generated));
+}
+
+#[test]
 fn every_display_type_paints_its_box() {
     let sized = "width:40px;height:20px;padding:4px;border:2px solid maroon;background:red";
     for display in [

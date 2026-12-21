@@ -1696,11 +1696,18 @@ impl<'doc> TElement for WaveNode<'doc> {
         let el = self.element()?;
         let doc = self.doc();
         let ns = NamespaceId::from_markup5ever(&namespace.0);
+        // On an HTML element attr() looks up the lowercased name, so it must not find an
+        // attribute that setAttributeNS stored with capitals.
+        let name = if el.ns.is_html() && !doc.is_xml() {
+            attr.0.to_ascii_lowercase()
+        } else {
+            attr.0.clone()
+        };
         el.attrs(&doc.attr_pool)
             .iter()
             .enumerate()
             .find(|(index, entry)| {
-                if !attr_local_matches(doc, el, &entry.local, &attr.0) {
+                if entry.local != name {
                     return false;
                 }
                 if ns == NamespaceId::Custom {

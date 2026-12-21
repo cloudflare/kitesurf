@@ -312,10 +312,6 @@ pub enum FontFamilyEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentPiece {
     String(String),
-    Attr {
-        name: String,
-        fallback: Option<String>,
-    },
     Counter {
         name: String,
         style: CounterStyleKind,
@@ -774,21 +770,6 @@ impl BoxStyle {
     #[inline]
     pub fn text_overflow_ellipsis(&self) -> bool {
         self.flag(FLAG_TEXT_OVERFLOW_ELLIPSIS)
-    }
-
-    /// Return this style with `content: none` recorded.
-    pub fn with_content_none(mut self) -> Self {
-        let mut rare = self.rare.as_deref().cloned().unwrap_or(RareBoxStyle {
-            transform: None,
-            transform_origin_pct: [0.5, 0.5],
-            content_text: None,
-            content_pieces: Box::new([]),
-            content_none: false,
-            grid: None,
-        });
-        rare.content_none = true;
-        self.rare = Some(Arc::new(rare));
-        self
     }
 
     /// CSS transform matrix, if the element has one.
@@ -1397,14 +1378,6 @@ impl StyleHasher {
             ContentPiece::String(value) => {
                 self.u8(0);
                 self.str(value);
-            }
-            ContentPiece::Attr { name, fallback } => {
-                self.u8(1);
-                self.str(name);
-                self.bool(fallback.is_some());
-                if let Some(value) = fallback {
-                    self.str(value);
-                }
             }
             ContentPiece::Counter { name, style } => {
                 self.u8(2);

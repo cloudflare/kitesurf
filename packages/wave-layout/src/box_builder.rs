@@ -4,8 +4,6 @@
 
 //! CSS box tree construction from the DOM flat tree.
 
-use std::sync::Arc;
-
 use style::counter_style::CounterStyle;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
@@ -16,7 +14,6 @@ use wave_dom::element::{ElementData, FormControlState, ReplacedData};
 use wave_dom::flat_tree::{flat_children, flat_parent, for_each_flat_child, light_children};
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
-use wave_text::fonts::FontStyle;
 use markup5ever::{local_name, LocalName};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -56,12 +53,10 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
     } else {
         style_css.to_ascii_lowercase()
     };
-    let attr_content_rules = parse_attr_content_rules(doc, &style_css, &style_css_lower);
     let counter_rules = parse_counter_rules(doc, &style_css, &style_css_lower);
     let mut builder = Builder {
         doc,
         tree,
-        attr_content_rules,
         counter_rules,
         display_override_cache: FxHashMap::default(),
         anonymous_style_cache: FxHashMap::default(),
@@ -109,7 +104,6 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
 struct Builder<'a> {
     doc: &'a Document,
     tree: BoxTree,
-    attr_content_rules: Vec<AttrContentRule>,
     counter_rules: Vec<CounterRule>,
     display_override_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     anonymous_style_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
@@ -970,7 +964,6 @@ impl Builder<'_> {
         let pseudos = &data.styles.pseudos;
         pseudos.get(&PseudoElement::Before).is_some()
             || pseudos.get(&PseudoElement::After).is_some()
-            || self.has_attr_pseudo(node)
     }
 
     fn pseudo_style(&self, node: NodeId, pseudo: PseudoElement) -> Option<BoxStyle> {
@@ -983,42 +976,9 @@ impl Builder<'_> {
         Some(extract_box_style(style))
     }
 
-    fn attr_pieces(&self, node: NodeId, pseudo: PseudoElement) -> Option<Box<[ContentPiece]>> {
-        let kind = PseudoKind::from_element(pseudo)?;
-        self.attr_content_rules
-            .iter()
-            .find(|rule| rule.pseudo == kind && rule.nodes.contains(&node))
-            .and_then(|rule| rule.pieces.clone())
-    }
-
-    fn attr_marker(&self, node: NodeId) -> Option<MarkerRule> {
-        self.attr_content_rules
-            .iter()
-            .find(|rule| rule.pseudo == PseudoKind::Marker && rule.nodes.contains(&node))
-            .map(|rule| MarkerRule {
-                pieces: rule.pieces.clone(),
-                content_none: rule.content_none,
-                declarations: rule.declarations.clone(),
-            })
-    }
-
-    fn has_attr_pseudo(&self, node: NodeId) -> bool {
-        self.attr_content_rules
-            .iter()
-            .any(|rule| rule.nodes.contains(&node))
-    }
-
     fn push_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
-        let raw = self.attr_pieces(node, pseudo);
-        let style = match self.pseudo_style(node, pseudo) {
-            Some(style) => style,
-            None => match raw.as_ref() {
-                Some(pieces) => {
-                    let base = self.node_style_id(node);
-                    self.default_pseudo_style(base, pieces.clone())
-                }
-                None => return,
-            },
+        let Some(style) = self.pseudo_style(node, pseudo) else {
+            return;
         };
         if style.display == DisplayMode::None || style.content_none() {
             return;
@@ -1031,14 +991,7 @@ impl Builder<'_> {
         self.resolve_reversed_starts(node, &mut ops);
         self.counters.enter_pseudo(&ops);
         let quotes = self.pseudo_quotes(node, pseudo);
-        let content = match self.eval_content(node, &style, &quotes) {
-            Some(content) => Some(content),
-            None => match raw.as_deref() {
-                Some(pieces) => Some(self.eval_pieces(node, pieces, &quotes)),
-                None => None,
-            },
-        };
-        let Some(content) = content else {
+        let Some(content) = self.eval_content(&style, &quotes) else {
             self.counters.exit_pseudo();
             return;
         };
@@ -1108,30 +1061,19 @@ impl Builder<'_> {
         quotes.unwrap_or_else(|| element_quotes(self.doc, node))
     }
 
-    fn eval_content(&mut self, node: NodeId, style: &BoxStyle, quotes: &Quotes) -> Option<String> {
+    fn eval_content(&mut self, style: &BoxStyle, quotes: &Quotes) -> Option<String> {
         let pieces = style.content_pieces();
         if !pieces.is_empty() {
-            return Some(self.eval_pieces(node, pieces, quotes));
+            return Some(self.eval_pieces(pieces, quotes));
         }
         style.content_text().map(str::to_string)
     }
 
-    fn eval_pieces(&mut self, node: NodeId, pieces: &[ContentPiece], quotes: &Quotes) -> String {
+    fn eval_pieces(&mut self, pieces: &[ContentPiece], quotes: &Quotes) -> String {
         let mut out = String::new();
         for piece in pieces {
             match piece {
                 ContentPiece::String(value) => out.push_str(value),
-                ContentPiece::Attr { name, fallback } => {
-                    let attr = LocalName::from(name.as_str());
-                    match self.doc.attr(node, &attr) {
-                        Some(value) => out.push_str(value),
-                        None => {
-                            if let Some(fallback) = fallback {
-                                out.push_str(fallback);
-                            }
-                        }
-                    }
-                }
                 ContentPiece::Counter { name, style } => {
                     out.push_str(&self.counters.format_counter(name, *style));
                 }
@@ -1184,19 +1126,7 @@ impl Builder<'_> {
         let style_data = self.tree.style_by_id(style);
         let inside = style_data.list_style_inside || style_data.is_inline_list_item();
         let computed = self.doc.probe_pseudo_style(node, PseudoElement::Marker);
-        let raw_marker = self.attr_marker(node);
-        let marker_pseudo = match computed.as_deref() {
-            Some(cv) => Some(extract_box_style(cv)),
-            None => raw_marker.as_ref().map(|raw| {
-                let pieces = raw.pieces.clone().unwrap_or_else(|| Box::new([]));
-                let mut marker = self.default_pseudo_style(Some(style), pieces);
-                if raw.content_none {
-                    marker = marker.with_content_none();
-                }
-                apply_marker_declarations(&mut marker, &raw.declarations);
-                marker
-            }),
-        };
+        let marker_pseudo = computed.as_deref().map(extract_box_style);
         if marker_pseudo.as_ref().is_some_and(BoxStyle::content_none) {
             return;
         }
@@ -1208,20 +1138,10 @@ impl Builder<'_> {
             self.resolve_reversed_starts(node, &mut ops);
             self.counters.enter_pseudo(&ops);
         }
-        // Stylo parses every raw content piece except attr(), so once it styles the marker,
-        // any other raw piece lost the cascade or was dropped as malformed.
-        let raw_pieces = raw_marker
-            .as_ref()
-            .and_then(|raw| raw.pieces.as_deref())
-            .filter(|pieces| computed.is_none() || has_attr_piece(pieces));
-        let content = marker_pseudo.as_ref().and_then(|marker| {
-            let quotes = computed
-                .as_deref()
-                .map(|cv| cv.get_quotes().clone())
-                .unwrap_or_else(|| element_quotes(self.doc, node));
-            self.eval_content(node, marker, &quotes)
-                .or_else(|| raw_pieces.map(|pieces| self.eval_pieces(node, pieces, &quotes)))
-        });
+        let content = computed
+            .as_deref()
+            .zip(marker_pseudo.as_ref())
+            .and_then(|(cv, marker)| self.eval_content(marker, cv.get_quotes()));
         let ordinal = self.counters.value("list-item");
         let text = content.or_else(|| format_marker(&marker_style, ordinal));
         if !ops.is_empty() {
@@ -1256,31 +1176,6 @@ impl Builder<'_> {
             return marker;
         }
         marker_style_from_box(self.tree.style_by_id(style).list_style_type)
-    }
-
-    fn node_style_id(&mut self, node: NodeId) -> Option<StyleId> {
-        let doc = self.doc;
-        let el = doc.element(node)?;
-        Some(self.element_style(node, el))
-    }
-
-    fn default_pseudo_style(&self, base: Option<StyleId>, pieces: Box<[ContentPiece]>) -> BoxStyle {
-        let mut style = match base {
-            Some(base) => {
-                BoxStyle::inherited_for_anonymous(self.tree.style_by_id(base), DisplayMode::Inline)
-            }
-            None => BoxStyle::default(),
-        };
-        style.display = DisplayMode::Inline;
-        style.rare = Some(Arc::new(RareBoxStyle {
-            transform: None,
-            transform_origin_pct: [0.5, 0.5],
-            content_text: None,
-            content_pieces: pieces,
-            content_none: false,
-            grid: None,
-        }));
-        style
     }
 
     fn outside_marker_style(&mut self, base: StyleId, text: &str) -> StyleId {
@@ -2081,47 +1976,9 @@ fn element_quotes(doc: &Document, node: NodeId) -> Quotes {
         .unwrap_or(Quotes::Auto)
 }
 
-fn has_attr_piece(pieces: &[ContentPiece]) -> bool {
-    pieces
-        .iter()
-        .any(|piece| matches!(piece, ContentPiece::Attr { .. }))
-}
-
 fn style_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
     doc.with_computed_style(node, counter_ops_from_computed)
         .unwrap_or_default()
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PseudoKind {
-    Before,
-    After,
-    Marker,
-}
-
-impl PseudoKind {
-    fn from_element(pseudo: PseudoElement) -> Option<Self> {
-        match pseudo {
-            PseudoElement::Before => Some(Self::Before),
-            PseudoElement::After => Some(Self::After),
-            PseudoElement::Marker => Some(Self::Marker),
-            _ => None,
-        }
-    }
-}
-
-struct AttrContentRule {
-    nodes: FxHashSet<NodeId>,
-    pseudo: PseudoKind,
-    pieces: Option<Box<[ContentPiece]>>,
-    content_none: bool,
-    declarations: String,
-}
-
-struct MarkerRule {
-    pieces: Option<Box<[ContentPiece]>>,
-    content_none: bool,
-    declarations: String,
 }
 
 struct CounterRule {
@@ -2264,13 +2121,6 @@ fn parse_counter_name(token: &str) -> (String, bool) {
     (trimmed.to_string(), false)
 }
 
-fn parse_attr_content_rules(doc: &Document, css: &str, lower: &str) -> Vec<AttrContentRule> {
-    if !lower.contains("attr(") && !lower.contains("::marker") && !lower.contains(":marker") {
-        return Vec::new();
-    }
-    parse_css_attr_rules(doc, css)
-}
-
 fn collect_style_text(doc: &Document) -> String {
     let mut out = String::new();
     if doc.author_stylesheets().next().is_none() {
@@ -2291,310 +2141,6 @@ fn collect_style_text(doc: &Document) -> String {
         stack[start..].reverse();
     }
     out
-}
-
-fn parse_css_attr_rules(doc: &Document, css: &str) -> Vec<AttrContentRule> {
-    let mut rules = Vec::new();
-    let mut rest = css;
-    'outer: while let Some(open) = rest.find('{') {
-        let selector_text = rest[..open].trim();
-        let after = &rest[open + 1..];
-        let Some(close) = after.find('}') else {
-            break;
-        };
-        let body = &after[..close];
-        rest = &after[close + 1..];
-        if selector_text.starts_with('@') {
-            continue;
-        }
-        let content_value = content_declaration(body);
-        let content_none =
-            content_value.is_some_and(|value| value.trim().eq_ignore_ascii_case("none"));
-        let pieces = content_value.and_then(|value| {
-            let parsed = parse_content_value(value);
-            (!parsed.is_empty()).then(|| parsed.into_boxed_slice())
-        });
-        let has_attr = pieces.as_ref().is_some_and(|pieces| {
-            pieces
-                .iter()
-                .any(|piece| matches!(piece, ContentPiece::Attr { .. }))
-        });
-        for selector in selector_text.split(',') {
-            if rules.len() >= MAX_FALLBACK_RULES {
-                break 'outer;
-            }
-            let Some((base, pseudo)) = split_pseudo_selector(selector.trim()) else {
-                continue;
-            };
-            let is_marker = pseudo == PseudoKind::Marker;
-            if !is_marker && !has_attr {
-                continue;
-            }
-            if !is_marker && content_value.is_none() {
-                continue;
-            }
-            let base = if base.is_empty() { "*" } else { base };
-            let Ok(nodes) = doc.query_selector_all(doc.root(), base) else {
-                continue;
-            };
-            rules.push(AttrContentRule {
-                nodes: nodes.into_iter().take(MAX_RULE_MATCHES).collect(),
-                pseudo,
-                pieces: pieces.clone(),
-                content_none,
-                declarations: body.to_string(),
-            });
-        }
-    }
-    rules
-}
-
-fn split_pseudo_selector(selector: &str) -> Option<(&str, PseudoKind)> {
-    let lower = selector.to_ascii_lowercase();
-    let candidates = [
-        ("::before", PseudoKind::Before),
-        (":before", PseudoKind::Before),
-        ("::after", PseudoKind::After),
-        (":after", PseudoKind::After),
-        ("::marker", PseudoKind::Marker),
-        (":marker", PseudoKind::Marker),
-    ];
-    for (suffix, kind) in candidates {
-        if lower.ends_with(suffix) {
-            let end = selector.len() - suffix.len();
-            return Some((selector[..end].trim_end(), kind));
-        }
-    }
-    None
-}
-
-fn content_declaration(body: &str) -> Option<&str> {
-    for declaration in body.split(';') {
-        let Some((name, value)) = declaration.split_once(':') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("content") {
-            return Some(value.trim());
-        }
-    }
-    None
-}
-
-fn parse_content_value(value: &str) -> Vec<ContentPiece> {
-    let mut pieces = Vec::new();
-    let mut chars = value.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            let mut text = String::new();
-            let mut escaped = false;
-            for next in chars.by_ref() {
-                if escaped {
-                    text.push(next);
-                    escaped = false;
-                    continue;
-                }
-                if next == '\\' {
-                    escaped = true;
-                    continue;
-                }
-                if next == ch {
-                    break;
-                }
-                text.push(next);
-            }
-            pieces.push(ContentPiece::String(text));
-            continue;
-        }
-        let mut ident = String::new();
-        ident.push(ch);
-        while let Some(&next) = chars.peek() {
-            if next.is_alphanumeric() || next == '-' || next == '_' {
-                ident.push(next);
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        if chars.peek() == Some(&'(') {
-            chars.next();
-            let mut inner = String::new();
-            for next in chars.by_ref() {
-                if next == ')' {
-                    break;
-                }
-                inner.push(next);
-            }
-            if let Some(piece) = function_piece(&ident, &inner) {
-                pieces.push(piece);
-            }
-            continue;
-        }
-        match ident.to_ascii_lowercase().as_str() {
-            "open-quote" => pieces.push(ContentPiece::OpenQuote),
-            "close-quote" => pieces.push(ContentPiece::CloseQuote),
-            "no-open-quote" => pieces.push(ContentPiece::NoOpenQuote),
-            "no-close-quote" => pieces.push(ContentPiece::NoCloseQuote),
-            _ => {}
-        }
-    }
-    pieces
-}
-
-fn function_piece(ident: &str, inner: &str) -> Option<ContentPiece> {
-    match ident.to_ascii_lowercase().as_str() {
-        "attr" => attr_piece(inner),
-        "counter" => {
-            let (name, style) = counter_args(inner)?;
-            Some(ContentPiece::Counter { name, style })
-        }
-        "counters" => {
-            let mut parts = split_args(inner).into_iter();
-            let name = parts.next()?;
-            let separator = parts.next().unwrap_or_default();
-            let style = parts
-                .next()
-                .as_deref()
-                .map(counter_style_name)
-                .unwrap_or(CounterStyleKind::Decimal);
-            Some(ContentPiece::Counters {
-                name,
-                separator,
-                style,
-            })
-        }
-        _ => None,
-    }
-}
-
-fn attr_piece(inner: &str) -> Option<ContentPiece> {
-    let mut comma = None;
-    let mut quote = None;
-    let mut escaped = false;
-    for (index, ch) in inner.char_indices() {
-        if let Some(active) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == active {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            ',' => {
-                comma = Some(index);
-                break;
-            }
-            _ => {}
-        }
-    }
-    let (name, fallback) = match comma {
-        Some(index) => (inner[..index].trim(), Some(unquote(&inner[index + 1..]))),
-        None => (inner.trim(), None),
-    };
-    if name.is_empty() {
-        return None;
-    }
-    Some(ContentPiece::Attr {
-        name: name.to_string(),
-        fallback,
-    })
-}
-
-fn counter_args(inner: &str) -> Option<(String, CounterStyleKind)> {
-    let mut parts = split_args(inner).into_iter();
-    let name = parts.next()?;
-    let style = parts
-        .next()
-        .as_deref()
-        .map(counter_style_name)
-        .unwrap_or(CounterStyleKind::Decimal);
-    Some((name, style))
-}
-
-fn split_args(inner: &str) -> Vec<String> {
-    inner.split(',').map(|part| unquote(part.trim())).collect()
-}
-
-fn unquote(value: &str) -> String {
-    let trimmed = value.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        return trimmed[1..trimmed.len() - 1].to_string();
-    }
-    trimmed.to_string()
-}
-
-fn apply_marker_declarations(style: &mut BoxStyle, declarations: &str) {
-    for declaration in declarations.split(';') {
-        let Some((name, value)) = declaration.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        match name.trim().to_ascii_lowercase().as_str() {
-            "font-size" => {
-                if let Some(px) = parse_px(value) {
-                    style.font_size = px.max(0.0);
-                }
-            }
-            "font-weight" => match value.to_ascii_lowercase().as_str() {
-                "normal" => style.font_weight = 400.0,
-                "bold" => style.font_weight = 700.0,
-                other => {
-                    if let Ok(weight) = other.parse::<f32>() {
-                        style.font_weight = weight.clamp(1.0, 1000.0);
-                    }
-                }
-            },
-            "font-style" => match value.to_ascii_lowercase().as_str() {
-                "italic" => style.font_style = FontStyle::Italic,
-                "normal" => style.font_style = FontStyle::Normal,
-                other => {
-                    if let Some(deg) = other.strip_prefix("oblique").map(str::trim) {
-                        let degrees = deg.trim_end_matches("deg").trim().parse::<f32>();
-                        style.font_style = FontStyle::Oblique(degrees.unwrap_or(14.0));
-                    }
-                }
-            },
-            "font-stretch" => {
-                if let Ok(pct) = value.trim_end_matches('%').trim().parse::<f32>() {
-                    style.font_stretch = pct;
-                }
-            }
-            "line-height" => {
-                if value.eq_ignore_ascii_case("normal") {
-                    style.line_height = None;
-                } else if let Some(px) = parse_px(value) {
-                    style.line_height = Some(px);
-                } else if let Ok(mult) = value.parse::<f32>() {
-                    style.line_height = Some(style.font_size * mult);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn parse_px(value: &str) -> Option<f32> {
-    let trimmed = value.trim();
-    if let Some(px) = trimmed.strip_suffix("px") {
-        return px.trim().parse::<f32>().ok();
-    }
-    if trimmed == "0" {
-        return Some(0.0);
-    }
-    None
-}
-
-fn counter_style_name(name: &str) -> CounterStyleKind {
-    CounterStyleKind::from_name(name).unwrap_or(CounterStyleKind::Decimal)
 }
 
 /// Refresh styles of layout-dirty boxes in place for incremental layout.
@@ -2855,6 +2401,24 @@ mod tests {
             stack.extend(tree.children(current));
         }
         text
+    }
+
+    fn pseudo_box(tree: &BoxTree, doc: &Document, id: &str) -> Option<BoxId> {
+        let origin = find_by_id(doc, id);
+        let mut stack = vec![tree.root()?];
+        while let Some(current) = stack.pop() {
+            let source = tree.pseudo_box(current);
+            if source.is_some_and(|source| source.origin == origin) {
+                return Some(current);
+            }
+            stack.extend(tree.children(current));
+        }
+        None
+    }
+
+    fn pseudo_text(tree: &BoxTree, doc: &Document, id: &str) -> Option<String> {
+        let texts = child_texts(tree, doc, pseudo_box(tree, doc, id)?);
+        Some(texts.concat())
     }
 
     #[test]
@@ -3337,6 +2901,125 @@ mod tests {
         };
         assert!(collect_text("c").contains("[IV] "), "{}", collect_text("c"));
         assert!(collect_text("a").contains("hello"), "{}", collect_text("a"));
+    }
+
+    #[test]
+    fn attr_content_keeps_the_cascaded_pseudo_style() {
+        let mut doc = parse_doc(
+            "<style>.badge::after{content:attr(data-count);position:absolute;font-size:20px}\
+             </style><link id=\"link\"><p><a id=\"three\" class=\"badge\" data-count=\"3\">x</a>\
+             <a id=\"four\" class=\"badge\" data-count=\"4\">x</a>\
+             <a id=\"tip\" data-tip=\"Hi\">x</a></p>",
+        );
+        let link = find_by_id(&doc, "link");
+        let linked = "[data-tip]::after{content:attr(data-tip);position:absolute;font-size:20px}";
+        doc.add_linked_stylesheet(link, linked, None);
+        doc.resolve_styles();
+        let tree = build_box_tree(&doc);
+        for (id, text) in [("three", "3"), ("four", "4"), ("tip", "Hi")] {
+            assert_eq!(pseudo_text(&tree, &doc, id).as_deref(), Some(text), "{id}");
+            let after = pseudo_box(&tree, &doc, id).expect("pseudo box");
+            let style = tree.style(after).expect("pseudo style");
+            assert_eq!(style.position, PositionKind::Absolute, "{id}");
+            assert_eq!(style.font_size, 20.0, "{id}");
+        }
+    }
+
+    #[test]
+    fn attr_content_loses_to_the_cascade_winner() {
+        let doc = parse_resolved(
+            "<style>#none::before{content:attr(data-t)} p#none::before{content:none}\
+             @media print{p{color:red} #print::before{content:attr(data-t)}}\
+             @supports (display:nope){p{color:red} #supports::before{content:attr(data-t)}}\
+             @media print{li{color:red} #item::marker{content:attr(data-t)}}\
+             #later::before{content:attr(data-t)} #later::before{content:\"won\"}\
+             #important::before{content:attr(data-t)!important}\
+             p#important::before{content:\"lost\"}</style>\
+             <p id=\"none\" data-t=\"T\">x</p><p id=\"print\" data-t=\"T\">x</p>\
+             <p id=\"supports\" data-t=\"T\">x</p><p id=\"later\" data-t=\"T\">x</p>\
+             <p id=\"important\" data-t=\"T\">x</p><ul><li id=\"item\" data-t=\"T\">x</li></ul>",
+        );
+        let tree = build_box_tree(&doc);
+        let text = |id: &str| pseudo_text(&tree, &doc, id);
+        assert_eq!(text("none"), None);
+        assert_eq!(text("print"), None);
+        assert_eq!(text("supports"), None);
+        assert_eq!(text("later").as_deref(), Some("won"));
+        assert_eq!(text("important").as_deref(), Some("T"));
+        let marker = marker_text(&tree, &doc, "item");
+        assert!(marker.contains('\u{2022}'), "{marker}");
+    }
+
+    #[test]
+    fn attr_content_accepts_every_argument_form() {
+        let cases = [
+            ("attr(data-t)", "T"),
+            ("attr(DATA-T)", "T"),
+            ("attr(|data-t)", "T"),
+            ("attr(data-t raw-string)", "T"),
+            ("attr(data-quoted type(<string>))", "q"),
+            ("attr(data-special)", "a\"b\\c"),
+            ("attr(data-empty, \"fallback\")", ""),
+            ("attr(data-none)", ""),
+            ("attr(data-none, \"fallback\")", "fallback"),
+            ("\"(\" attr(data-t) \")\" counter(n)", "(T)7"),
+            ("\"attr(data-t)\"", "attr(data-t)"),
+            ("attr(data-t) / \"spoken\"", "T"),
+            ("\"x\" / attr(data-t)", "x"),
+            ("attr(DATA-CAPITALS)", ""),
+        ];
+        let mut html = String::from("<style>body{counter-reset:n 7}");
+        for (index, (content, _)) in cases.iter().enumerate() {
+            html.push_str(&format!("#c{index}::before{{content:{content}}}\n"));
+        }
+        html.push_str("</style>");
+        for index in 0..cases.len() {
+            html.push_str(&format!(
+                "<p id=\"c{index}\" data-t=\"T\" data-empty=\"\" data-quoted='\"q\"' \
+                 data-special='a\"b\\c'>x</p>"
+            ));
+        }
+        let mut doc = parse_doc(&html);
+        let last = find_by_id(&doc, &format!("c{}", cases.len() - 1));
+        let name = LocalName::from("DATA-CAPITALS");
+        assert!(doc.set_attr(
+            last,
+            name,
+            wave_dom::element::NamespaceId::None,
+            None,
+            "wrong"
+        ));
+        doc.resolve_styles();
+        let tree = build_box_tree(&doc);
+        for (index, (content, expected)) in cases.iter().enumerate() {
+            let text = pseudo_text(&tree, &doc, &format!("c{index}"));
+            assert_eq!(text.as_deref(), Some(*expected), "{content}");
+        }
+    }
+
+    #[test]
+    fn attr_content_follows_attribute_writes() {
+        let mut doc = parse_resolved(
+            "<style>#p::before,#item::marker{content:attr(data-t)}</style>\
+             <p id=\"p\" data-t=\"one\">x</p><ul><li id=\"item\" data-t=\"one\">x</li></ul>",
+        );
+        let texts = |doc: &Document| {
+            let tree = build_box_tree(doc);
+            let before = pseudo_text(&tree, doc, "p").expect("generated box");
+            (before, marker_text(&tree, doc, "item"))
+        };
+        assert_eq!(texts(&doc), ("one".to_string(), "one".to_string()));
+        let name = LocalName::from("data-t");
+        let none = wave_dom::element::NamespaceId::None;
+        for id in ["p", "item"] {
+            let node = find_by_id(&doc, id);
+            assert!(doc.set_attr(node, name.clone(), none, None, "two"));
+        }
+        doc.resolve_styles();
+        assert_eq!(texts(&doc), ("two".to_string(), "two".to_string()));
+        assert!(doc.remove_attr(find_by_id(&doc, "p"), &name, none));
+        doc.resolve_styles();
+        assert_eq!(texts(&doc).0, "");
     }
 
     #[test]
