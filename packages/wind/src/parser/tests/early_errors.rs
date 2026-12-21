@@ -128,6 +128,30 @@ fn await_and_yield_contexts() {
 }
 
 #[test]
+fn function_name_contexts() {
+    for source in [
+        r"(function* yield() {})",
+        r"(async function await() {})",
+        r"async function f() { function await() {} }",
+        r"function* g() { function yield() {} }",
+        r#"function* yield() { "use strict"; }"#,
+        r#"function f() { "use strict"; function* yield() {} }"#,
+    ] {
+        parse_err(source);
+    }
+    for source in [
+        "function* yield() {}",
+        "async function await() {}",
+        "function f() { function* yield() {} }",
+        r#"function f() { "use strict"; async function await() {} }"#,
+        r"function* \u0079ield() {}",
+        "async function* yield() {}",
+    ] {
+        parse_ok(source);
+    }
+}
+
+#[test]
 fn break_continue_and_labels() {
     for source in [
         "break;",

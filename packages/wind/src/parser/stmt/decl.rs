@@ -552,6 +552,20 @@ impl Parser<'_> {
         let strict = strict_override.unwrap_or(self.strict);
         let outer_await_reserved = self.ctx.await_reserved;
         let outer_yield_reserved = self.ctx.yield_reserved || self.ctx.in_generator;
+        let declaration_name = if mode != FunctionMode::Expression {
+            let name = self.parse_function_name(mode)?;
+            if let Some((atom, span)) = name {
+                self.check_outer_function_name(
+                    atom,
+                    span,
+                    outer_await_reserved,
+                    outer_yield_reserved,
+                )?;
+            }
+            name
+        } else {
+            None
+        };
         let saved = self.enter_function_scope(ScopeEnter {
             strict,
             is_async,
@@ -561,12 +575,11 @@ impl Parser<'_> {
             allow_super_call: false,
             allow_return: true,
         });
-        let name = self.parse_function_name(mode)?;
-        if mode != FunctionMode::Expression
-            && let Some((atom, span)) = name
-        {
-            self.check_outer_function_name(atom, span, outer_await_reserved, outer_yield_reserved)?;
-        }
+        let name = if mode == FunctionMode::Expression {
+            self.parse_function_name(mode)?
+        } else {
+            declaration_name
+        };
         let params = self.parse_formal_parameters()?;
         let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
         let final_strict = self.strict;
