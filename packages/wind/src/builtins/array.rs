@@ -9,6 +9,7 @@ mod format;
 mod from;
 mod from_async;
 mod generic;
+mod join;
 mod ops;
 
 use super::array_ops;
