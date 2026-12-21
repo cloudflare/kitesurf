@@ -39,12 +39,14 @@ import {
   topoAdjacentElementSibling,
   topoChildCount,
   topoChildIds,
+  topoCleanSubtreeIds,
   topoDescendantsOf,
   topoFirstChild,
   topoLastChild,
   topoNextSibling,
   topoParentId,
   topoPrevSibling,
+  topoSubtreeHasAnyId,
 } from "./topology.js";
 import { recordOp, recordCdpMutation } from "./record.js";
 import {
@@ -56,11 +58,13 @@ import {
   rangeBeforeReplaceData,
   rangeAfterSplitText,
 } from "./range.js";
-import { runIteratorPreRemove } from "./traversal.js";
+import { hasActiveIterators, runIteratorPreRemove } from "./traversal.js";
 import { ksSpan } from "./otel.js";
 import { withCustomElementReactions } from "./custom-element-reactions.js";
 import {
   cache,
+  liveWrapper,
+  weakWrappers,
   hasLiveWrapper,
   forgetNodeIds,
   adoptedWrapperIds,
@@ -116,6 +120,7 @@ import {
 import { XML_NS, XMLNS_NS } from "./util/validation.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
 import {
+  mutationObserverCount,
   recordChildListMutation,
   recordCharacterDataMutation,
   suppressChildListMutations,
@@ -125,6 +130,18 @@ import {
   hasSubtreeObserver,
   registerTransientObservers,
 } from "./mutations/observer.js";
+import {
+  enqueueAppendChild,
+  enqueueCreateText,
+  enqueueInsertBefore,
+  enqueueRemoveNode,
+  enqueueReplaceChild,
+  enqueueSetNodeText,
+  enqueueSetTextContent,
+  flushWriteBuffer,
+  hasPendingTreeWrites,
+  isWriteBatchEnabled,
+} from "./write-batch.js";
 import { addListener, removeListener } from "./events/dispatch.js";
 import { dispatchOnKey } from "./events/dispatch.js";
 import { maybeScheduleSlotchange } from "./events/slotchange.js";
@@ -132,6 +149,7 @@ import { ksInternals } from "./internals.js";
 import {
   captureNamedGlobals,
   forgetCapturedNamedGlobals,
+  hasInstalledNamedGlobals,
   installConnectedNamedGlobals,
   syncNamedGlobals,
 } from "./window.js";
@@ -945,6 +963,23 @@ function assertNotAncestor(parent: TreeParent, node: TreeArg | null | undefined,
   const rawNodeId = treeId(node);
   const nodeId = typeof rawNodeId === "number" ? rawNodeId : null;
   const nodeDom = parsedHandle(node);
+  // A known-empty leaf node in the same DOM can only be an inclusive ancestor of itself.
+  if (
+    !nodeDom &&
+    node instanceof NodeBase &&
+    (node[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_CHILDREN)) === 0
+  ) {
+    const parentId = treeId(parent);
+    const same =
+      nodeId !== null && typeof parentId === "number" ? parentId === nodeId : parent === node;
+    if (same) {
+      throw new DOMException(
+        op + ": new child is an inclusive ancestor of parent",
+        "HierarchyRequestError",
+      );
+    }
+    return;
+  }
   let cur: TreeParent | null = parent;
   while (cur) {
     const curDom = parsedHandle(cur);
@@ -1125,12 +1160,57 @@ function indexById(kids: ArrayLike<NodeBase>, id: number): number {
 export type WrapperInfo = Pick<KsNodeInfo, "nodeType" | "nodeName" | "localName" | "nodeValue"> &
   Partial<KsNodeInfo>;
 
+// Tracks what JS knows about a node's subtree so writes skip redundant Wasm probes.
+export const SUBTREE_FLAGS: unique symbol = Symbol("ksSubtreeFlags");
+export const SUBTREE_UNKNOWN = 1;
+export const SUBTREE_HAS_RESOURCE = 2;
+export const SUBTREE_HAS_ID = 4;
+export const SUBTREE_HAS_CHILDREN = 8;
+const SUBTREE_INHERITED_BITS = SUBTREE_UNKNOWN | SUBTREE_HAS_RESOURCE | SUBTREE_HAS_ID;
+
+export function propagateSubtreeFlags(node: NodeBase, bits: number): void {
+  const mask = bits & SUBTREE_INHERITED_BITS;
+  if (mask === 0) return;
+  const curChildSeq = ksState().childSeq | 0;
+  let curId = node._id;
+  let cur: NodeBase | undefined = node;
+  let hops = 0;
+  while (curId >= 0 && hops++ < MAX_NODE_ANCESTOR_HOPS) {
+    if (cur) {
+      if ((cur[SUBTREE_FLAGS] & SUBTREE_UNKNOWN) !== 0) return;
+      const next = cur[SUBTREE_FLAGS] | mask;
+      if (next === cur[SUBTREE_FLAGS]) return;
+      cur[SUBTREE_FLAGS] = next;
+      if (cur._parentIdSeq === curChildSeq && cur._parentIdCache !== -2) {
+        curId = cur._parentIdCache;
+        cur = curId >= 0 ? liveWrapper(curId) : undefined;
+        continue;
+      }
+    }
+    let parentId = -1;
+    try {
+      parentId = readParentId(curId);
+    } catch {
+      return;
+    }
+    if (parentId < 0 || parentId === curId) return;
+    curId = parentId;
+    cur = liveWrapper(curId);
+  }
+}
+
+export function markNodeSubtreeUnknown(node: NodeBase): void {
+  node[SUBTREE_FLAGS] |= SUBTREE_HAS_CHILDREN;
+  propagateSubtreeFlags(node, SUBTREE_UNKNOWN);
+}
+
 class NodeBase extends KsEventTarget implements Idl.Node {
   // Installed on the prototype below the class.
   declare baseURI: string;
   _id: number;
   _parentIdCache: number;
   _parentIdSeq: number;
+  [SUBTREE_FLAGS]: number;
   declare _typeCheckSeq?: number;
   declare _attrFlatCache?: string[] | null;
   _info: WrapperInfo;
@@ -1160,6 +1240,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     this._info = info;
     this._parentIdCache = -2;
     this._parentIdSeq = -1;
+    this[SUBTREE_FLAGS] = SUBTREE_UNKNOWN | SUBTREE_HAS_CHILDREN;
   }
   static [Symbol.hasInstance](v: unknown): boolean {
     if (v == null) return false;
@@ -1275,13 +1356,62 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     settleTemplateContent(this);
     const text = String(value ?? "");
+    const observed = hasChildListObserver(this._id);
+    const transientlyObserved = hasSubtreeObserver(this._id);
+    if (
+      isWriteBatchEnabled() &&
+      weakWrappers.size === 0 &&
+      !observed &&
+      !transientlyObserved &&
+      !ksInternals.cdpDomActive &&
+      !hasLiveRanges() &&
+      !hasActiveIterators()
+    ) {
+      const curChildSeq = ksState().childSeq | 0;
+      const parentHadCache = this._parentIdSeq === curChildSeq && this._parentIdCache !== -2;
+      const knownEmpty = (this[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_CHILDREN)) === 0;
+      let isEmpty = knownEmpty;
+      let dropUnwrapped = false;
+      let dropIds: number[] | null = null;
+      const cleanDesc = knownEmpty ? null : topoCleanSubtreeIds(this._id);
+      if (cleanDesc !== null && cleanDesc.length === 0) {
+        if (!hasPendingTreeWrites()) isEmpty = true;
+      } else if (
+        cleanDesc !== null &&
+        cleanDesc.every(
+          (id) =>
+            !hasLiveWrapper(id) && !adoptedWrapperIds.has(id) && !templateContentFragment.has(id),
+        )
+      ) {
+        dropUnwrapped = true;
+        dropIds = cleanDesc;
+      }
+      const needsSyncIdPrune =
+        !isEmpty &&
+        hasInstalledNamedGlobals() &&
+        ((this[SUBTREE_FLAGS] & SUBTREE_HAS_ID) !== 0 ||
+          ((this[SUBTREE_FLAGS] & SUBTREE_UNKNOWN) !== 0 &&
+            topoSubtreeHasAnyId(this._id) !== false));
+      if (!isEmpty || text.length > 0) {
+        enqueueSetTextContent(this._id, text, dropUnwrapped);
+        if (dropIds !== null) forgetNodeIds(dropIds);
+        if (needsSyncIdPrune) flushWriteBuffer();
+      }
+      if (text.length > 0) {
+        this[SUBTREE_FLAGS] |= SUBTREE_HAS_CHILDREN;
+      } else if ((this[SUBTREE_FLAGS] & SUBTREE_UNKNOWN) === 0) {
+        this[SUBTREE_FLAGS] &= ~SUBTREE_HAS_CHILDREN;
+      }
+      bumpMutationSeq("text");
+      if (parentHadCache) this._parentIdSeq = ksState().childSeq | 0;
+      ksInternals.documentChildrenReplaced?.(this);
+      return;
+    }
     const existing: NodeBase[] = [];
     const removedIds: number[] = [];
     // Children a drop did not free: only these still exist in wasm to lose a name.
     const keptIds: number[] = [];
     const rawIds = topoChildIds(this._id) ?? Array.from(dom.childIds(this._id));
-    const observed = hasChildListObserver(this._id);
-    const transientlyObserved = hasSubtreeObserver(this._id);
     for (const cid of rawIds) {
       removedIds.push(cid);
       // Preserve wrapped removed nodes when an observer needs them in the childList record.
@@ -1308,6 +1438,9 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         const t = nodeFor(addedId);
         if (t) added = [t];
       }
+      this[SUBTREE_FLAGS] |= SUBTREE_HAS_CHILDREN;
+    } else if ((this[SUBTREE_FLAGS] & SUBTREE_UNKNOWN) === 0) {
+      this[SUBTREE_FLAGS] &= ~SUBTREE_HAS_CHILDREN;
     }
     bumpMutationSeq("text");
     // A dropped child's names went with the drop; only the kept children are left to read.
@@ -1533,6 +1666,11 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         dom.appendChildNode(this._id, k._id);
       }
       bumpMutationSeq(undefined, true);
+      this[SUBTREE_FLAGS] |= SUBTREE_HAS_CHILDREN;
+      for (const k of kids) {
+        const inh = k[SUBTREE_FLAGS] & SUBTREE_INHERITED_BITS;
+        if (inh !== 0) propagateSubtreeFlags(this, inh);
+      }
       let prevForCdp = prevSiblingForAdd ? prevSiblingForAdd._id : 0;
       for (const k of kids) {
         if (typeof k._id !== "number" || k._id < 0) continue;
@@ -1556,34 +1694,58 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     if (typeof child._id === "number" && child._id >= 0) {
       adoptForInsertion(this, child);
-      const prevSiblingForAdd = this.lastChild || null;
+      const curChildSeq = ksState().childSeq | 0;
+      const parentHadCache = this._parentIdSeq === curChildSeq && this._parentIdCache !== -2;
+      const tracksObservers = mutationObserverCount() > 0;
+      const tracksRanges = hasLiveRanges();
+      const needsPrevSibling = ksInternals.cdpDomActive || tracksObservers;
+      const prevSiblingForAdd = needsPrevSibling ? this.lastChild || null : null;
       let oldParent: NodeBase | null = null;
       let oldPrevSibling: NodeBase | null = null;
       let oldNextSibling: NodeBase | null = null;
-      try {
-        const opId = readParentId(child._id);
-        if (opId >= 0) {
-          oldParent = opId === this._id ? this : nodeFor(opId);
+      let opId = -1;
+      if (child._parentIdSeq === curChildSeq && child._parentIdCache !== -2) {
+        opId = child._parentIdCache;
+      } else {
+        try {
+          opId = readParentId(child._id);
+        } catch {}
+      }
+      if (opId >= 0) {
+        oldParent = opId === this._id ? this : nodeFor(opId);
+        if (tracksObservers) {
           oldPrevSibling = child.previousSibling || null;
           oldNextSibling = child.nextSibling || null;
         }
-      } catch {}
+      }
       const intraParent = oldParent === this;
       let oldIndex = -1;
-      if (oldParent) {
+      if (oldParent && tracksRanges) {
         oldIndex = nodeIndexOf(child);
       }
-      try {
-        const curParent = readParentId(child._id);
-        // Blitz corrupts its child list if appendChildNode receives an attached same-parent child.
-        if (curParent === this._id) dom.removeNode(child._id);
-      } catch {}
       if (oldParent && oldIndex >= 0) {
         rangeBeforeRemove(oldParent, oldIndex, child);
       }
-      dom.appendChildNode(this._id, child._id);
+      if (isWriteBatchEnabled() && weakWrappers.size === 0) {
+        enqueueAppendChild(this._id, child._id);
+      } else {
+        // Blitz corrupts its child list if appendChildNode receives an attached same-parent child.
+        if (opId === this._id) {
+          try {
+            dom.removeNode(child._id);
+          } catch {}
+        }
+        dom.appendChildNode(this._id, child._id);
+      }
       bumpMutationSeq(undefined, true);
-      {
+      const nextChildSeq = ksState().childSeq | 0;
+      if (parentHadCache) this._parentIdSeq = nextChildSeq;
+      child._parentIdCache = this._id;
+      child._parentIdSeq = nextChildSeq;
+      this[SUBTREE_FLAGS] |= SUBTREE_HAS_CHILDREN;
+      const inherited = child[SUBTREE_FLAGS] & SUBTREE_INHERITED_BITS;
+      if (inherited !== 0) propagateSubtreeFlags(this, inherited);
+      if (tracksRanges) {
         const newIdx = readChildCount(this._id) - 1;
         if (newIdx >= 0) rangeAfterInsert(this, newIdx, 1);
       }
@@ -1606,9 +1768,15 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       }
       recordChildListMutation(this, [child], [], prevSiblingForAdd, null);
       // A child that had a parent may have left the document; a fresh one had no name to lose.
-      if (oldParent) syncNamedGlobals(child._id);
-      else installConnectedNamedGlobals(child._id);
-      notifySubtreeInserts(child);
+      const mayHaveId = (child[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_ID)) !== 0;
+      if (oldParent) {
+        if (mayHaveId) syncNamedGlobals(child._id);
+      } else if (mayHaveId) {
+        installConnectedNamedGlobals(child._id);
+      }
+      if ((child[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_RESOURCE)) !== 0) {
+        notifySubtreeInserts(child);
+      }
       notifyConnectedCallbacks(child);
       if (oldParent && !intraParent) ksInternals.documentRootChildrenChanged?.(oldParent, child);
       ksInternals.documentRootChildrenChanged?.(this);
@@ -1698,6 +1866,11 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         dom.insertBeforeNode(this._id, k._id, safeRefId);
       }
       bumpMutationSeq(undefined, true);
+      this[SUBTREE_FLAGS] |= SUBTREE_HAS_CHILDREN;
+      for (const k of kids) {
+        const inh = k[SUBTREE_FLAGS] & SUBTREE_INHERITED_BITS;
+        if (inh !== 0) propagateSubtreeFlags(this, inh);
+      }
       let prevForCdp = prevSiblingForAdd ? prevSiblingForAdd._id : 0;
       for (const k of kids) {
         if (typeof k._id !== "number" || k._id < 0) continue;
@@ -1737,42 +1910,67 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       if (next) refChild = next;
       else refChild = null;
     }
+    const curChildSeq = ksState().childSeq | 0;
+    const parentHadCache = this._parentIdSeq === curChildSeq && this._parentIdCache !== -2;
+    const tracksObservers = mutationObserverCount() > 0;
+    const tracksRanges = hasLiveRanges();
+    const needsPrevSibling = ksInternals.cdpDomActive || tracksObservers;
     const refId =
       refChild && typeof refChild._id === "number" && refChild._id >= 0 ? refChild._id : 0;
-    const prevSiblingForAdd = refChild ? refChild.previousSibling || null : this.lastChild || null;
+    const prevSiblingForAdd = needsPrevSibling
+      ? refChild
+        ? refChild.previousSibling || null
+        : this.lastChild || null
+      : null;
     const nextSiblingForAdd = refChild || null;
     let oldParent: NodeBase | null = null;
     let oldPrevSibling: NodeBase | null = null;
     let oldNextSibling: NodeBase | null = null;
-    try {
-      const opId = readParentId(newId);
-      if (opId >= 0) {
-        oldParent = opId === this._id ? this : nodeFor(opId);
+    let opId = -1;
+    if (newChild._parentIdSeq === curChildSeq && newChild._parentIdCache !== -2) {
+      opId = newChild._parentIdCache;
+    } else {
+      try {
+        opId = readParentId(newId);
+      } catch {}
+    }
+    if (opId >= 0) {
+      oldParent = opId === this._id ? this : nodeFor(opId);
+      if (tracksObservers) {
         oldPrevSibling = newChild.previousSibling || null;
         oldNextSibling = newChild.nextSibling || null;
       }
-    } catch {}
+    }
     const intraParent = oldParent === this;
     // Only live ranges read these indexes, and computing one wraps every sibling.
-    const tracksRanges = hasLiveRanges();
     const insertBeforeOldIndex = oldParent && tracksRanges ? nodeIndexOf(newChild) : -1;
     let refIndex = -1;
     if (tracksRanges) {
       refIndex = refChild ? nodeIndexOf(refChild) : readChildCount(this._id);
     }
-    try {
-      const curParent = readParentId(newId);
-      if (curParent === this._id) {
-        // Detach before the wasm move; an attached same-parent move corrupts Blitz's child list.
-        dom.removeNode(newId);
-      }
-    } catch {}
     if (oldParent && insertBeforeOldIndex >= 0) {
       rangeBeforeRemove(oldParent, insertBeforeOldIndex, newChild);
     }
-    dom.insertBeforeNode(this._id, newId, refId);
+    if (isWriteBatchEnabled() && weakWrappers.size === 0) {
+      enqueueInsertBefore(this._id, newId, refId);
+    } else {
+      if (opId === this._id) {
+        // Detach before the wasm move; an attached same-parent move corrupts Blitz's child list.
+        try {
+          dom.removeNode(newId);
+        } catch {}
+      }
+      dom.insertBeforeNode(this._id, newId, refId);
+    }
     bumpMutationSeq(undefined, true);
-    {
+    const nextChildSeq = ksState().childSeq | 0;
+    if (parentHadCache) this._parentIdSeq = nextChildSeq;
+    newChild._parentIdCache = this._id;
+    newChild._parentIdSeq = nextChildSeq;
+    this[SUBTREE_FLAGS] |= SUBTREE_HAS_CHILDREN;
+    const inherited = newChild[SUBTREE_FLAGS] & SUBTREE_INHERITED_BITS;
+    if (inherited !== 0) propagateSubtreeFlags(this, inherited);
+    if (tracksRanges) {
       let landedIdx = refIndex;
       if (intraParent && insertBeforeOldIndex >= 0 && insertBeforeOldIndex < refIndex) {
         landedIdx = refIndex - 1;
@@ -1797,9 +1995,15 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     recordChildListMutation(this, [newChild], [], prevSiblingForAdd, nextSiblingForAdd);
     // A child that had a parent may have left the document; a fresh one had no name to lose.
-    if (oldParent) syncNamedGlobals(newChild._id);
-    else installConnectedNamedGlobals(newChild._id);
-    notifySubtreeInserts(newChild);
+    const mayHaveId = (newChild[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_ID)) !== 0;
+    if (oldParent) {
+      if (mayHaveId) syncNamedGlobals(newChild._id);
+    } else if (mayHaveId) {
+      installConnectedNamedGlobals(newChild._id);
+    }
+    if ((newChild[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_RESOURCE)) !== 0) {
+      notifySubtreeInserts(newChild);
+    }
     notifyConnectedCallbacks(newChild);
     if (oldParent && oldParent !== this) {
       ksInternals.documentRootChildrenChanged?.(oldParent, newChild);
@@ -1837,22 +2041,38 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       }
     }
     // Adjust iterators and ranges before detaching, while the old tree position is still available.
+    const curChildSeq = ksState().childSeq | 0;
+    const parentHadCache = this._parentIdSeq === curChildSeq && this._parentIdCache !== -2;
+    const tracksObservers = mutationObserverCount() > 0;
+    const tracksRanges = hasLiveRanges();
     runIteratorPreRemove(child);
-    const removedPrev = child.previousSibling || null;
-    const removedNext = child.nextSibling || null;
+    const removedPrev = tracksObservers ? child.previousSibling || null : null;
+    const removedNext = tracksObservers ? child.nextSibling || null : null;
     const removedNodeId = child._id;
-    const removedIndex = nodeIndexOf(child);
+    const removedIndex = tracksRanges ? nodeIndexOf(child) : -1;
     if (removedIndex >= 0) rangeBeforeRemove(this, removedIndex, child);
-    notifyIframeRemoves(child);
-    dom.removeNode(child._id);
+    if ((child[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_RESOURCE)) !== 0) {
+      notifyIframeRemoves(child);
+    }
+    if (isWriteBatchEnabled() && weakWrappers.size === 0) {
+      enqueueRemoveNode(child._id);
+    } else {
+      dom.removeNode(child._id);
+    }
     bumpMutationSeq(undefined, true);
+    const nextChildSeq = ksState().childSeq | 0;
+    if (parentHadCache) this._parentIdSeq = nextChildSeq;
+    child._parentIdCache = -1;
+    child._parentIdSeq = nextChildSeq;
     recordCdpMutation({
       kind: "childNodeRemoved",
       parentNodeId: this._id,
       nodeId: removedNodeId,
     });
     recordChildListMutation(this, [], [child], removedPrev, removedNext);
-    syncNamedGlobals(removedNodeId);
+    if ((child[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_ID)) !== 0) {
+      syncNamedGlobals(removedNodeId);
+    }
     ksInternals.documentRootChildrenChanged?.(this, child);
     return child;
   }
@@ -1902,35 +2122,56 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       throw notSupported("replaceChild: invalid old child");
     }
     adoptForInsertion(this, newChild);
-    const swapPrev = oldChild.previousSibling || null;
-    let swapNext = oldChild.nextSibling || null;
+    const curChildSeq = ksState().childSeq | 0;
+    const parentHadCache = this._parentIdSeq === curChildSeq && this._parentIdCache !== -2;
+    const tracksObservers = mutationObserverCount() > 0;
+    const tracksRanges = hasLiveRanges();
+    const needsSwapSiblings = ksInternals.cdpDomActive || tracksObservers;
+    const swapPrev = needsSwapSiblings ? oldChild.previousSibling || null : null;
+    let swapNext = tracksObservers ? oldChild.nextSibling || null : null;
     if (swapNext === newChild) {
       swapNext = newChild.nextSibling || null;
     }
     let movedFromParent: NodeBase | null = null;
     let movedFromPrev: NodeBase | null = null;
     let movedFromNext: NodeBase | null = null;
-    try {
-      const npid = readParentId(newChild._id);
-      if (npid >= 0) {
-        movedFromParent = npid === this._id ? this : nodeFor(npid);
+    let npid = -1;
+    if (newChild._parentIdSeq === curChildSeq && newChild._parentIdCache !== -2) {
+      npid = newChild._parentIdCache;
+    } else {
+      try {
+        npid = readParentId(newChild._id);
+      } catch {}
+    }
+    if (npid >= 0) {
+      movedFromParent = npid === this._id ? this : nodeFor(npid);
+      if (tracksObservers) {
         movedFromPrev = newChild.previousSibling || null;
         movedFromNext = newChild.nextSibling || null;
       }
-    } catch {}
+    }
     const replaceIntraParent = movedFromParent === this;
     const isSelfReplace = newChild === oldChild;
     const cdpPrevId = swapPrev ? swapPrev._id : 0;
-    const oldChildIdx = nodeIndexOf(oldChild);
-    const newChildOldIdx = movedFromParent ? nodeIndexOf(newChild) : -1;
+    const oldChildIdx = tracksRanges ? nodeIndexOf(oldChild) : -1;
+    const newChildOldIdx = movedFromParent && tracksRanges ? nodeIndexOf(newChild) : -1;
     if (movedFromParent && newChildOldIdx >= 0 && !isSelfReplace) {
       rangeBeforeRemove(movedFromParent, newChildOldIdx, newChild);
     }
     if (oldChildIdx >= 0) {
       rangeBeforeRemove(this, oldChildIdx, oldChild);
     }
-    if (!isSelfReplace) notifyIframeRemoves(oldChild);
-    dom.replaceChildNode(newChild._id, oldChild._id);
+    if (
+      !isSelfReplace &&
+      (oldChild[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_RESOURCE)) !== 0
+    ) {
+      notifyIframeRemoves(oldChild);
+    }
+    if (isWriteBatchEnabled() && weakWrappers.size === 0) {
+      enqueueReplaceChild(newChild._id, oldChild._id);
+    } else {
+      dom.replaceChildNode(newChild._id, oldChild._id);
+    }
     if (oldChildIdx >= 0) {
       let landedIdx = oldChildIdx;
       if (replaceIntraParent && newChildOldIdx >= 0 && newChildOldIdx < oldChildIdx) {
@@ -1939,6 +2180,17 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       rangeAfterInsert(this, landedIdx, 1);
     }
     bumpMutationSeq(undefined, true);
+    const nextChildSeq = ksState().childSeq | 0;
+    if (parentHadCache) this._parentIdSeq = nextChildSeq;
+    newChild._parentIdCache = this._id;
+    newChild._parentIdSeq = nextChildSeq;
+    if (!isSelfReplace) {
+      oldChild._parentIdCache = -1;
+      oldChild._parentIdSeq = nextChildSeq;
+    }
+    this[SUBTREE_FLAGS] |= SUBTREE_HAS_CHILDREN;
+    const inherited = newChild[SUBTREE_FLAGS] & SUBTREE_INHERITED_BITS;
+    if (inherited !== 0) propagateSubtreeFlags(this, inherited);
     if (
       movedFromParent &&
       !replaceIntraParent &&
@@ -1971,8 +2223,12 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     recordChildListMutation(this, [newChild], swapRemoved, swapPrev, swapNext);
     // The inserted node takes its names; the replaced one loses them unless it is the same node,
     // which sync sees as still connected.
-    syncNamedGlobals(newChild._id);
-    syncNamedGlobals(oldChild._id);
+    if ((newChild[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_ID)) !== 0) {
+      syncNamedGlobals(newChild._id);
+    }
+    if ((oldChild[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_ID)) !== 0) {
+      syncNamedGlobals(oldChild._id);
+    }
     if (movedFromParent && !replaceIntraParent) {
       ksInternals.documentRootChildrenChanged?.(movedFromParent, newChild);
     }
@@ -2680,7 +2936,7 @@ let suppressRangeUpdate = false;
 function writeCharacterData(node: CharacterDataNode, value: unknown) {
   if (!node) return;
   const next = value === null ? "" : String(value);
-  if (!suppressRangeUpdate) {
+  if (!suppressRangeUpdate && hasLiveRanges()) {
     const oldLen =
       typeof node.data === "string"
         ? node.data.length
@@ -2689,13 +2945,15 @@ function writeCharacterData(node: CharacterDataNode, value: unknown) {
           : 0;
     rangeBeforeReplaceData(node, 0, oldLen, next.length);
   }
-  let oldValue: string;
-  if (node.nodeType === COMMENT_NODE) {
-    oldValue = commentData.get(node._id) ?? (node._info && node._info.nodeValue) ?? "";
-  } else if (typeof node.data === "string") {
-    oldValue = node.data;
-  } else {
-    oldValue = (node._info && node._info.nodeValue) || "";
+  let oldValue = "";
+  if (mutationObserverCount() > 0) {
+    if (node.nodeType === COMMENT_NODE) {
+      oldValue = commentData.get(node._id) ?? (node._info && node._info.nodeValue) ?? "";
+    } else if (typeof node.data === "string") {
+      oldValue = node.data;
+    } else {
+      oldValue = (node._info && node._info.nodeValue) || "";
+    }
   }
   if (node instanceof TextNode) node._textData = next;
   else if (node._info) node._info.nodeValue = next;
@@ -2708,6 +2966,18 @@ function writeCharacterData(node: CharacterDataNode, value: unknown) {
     try {
       dom.setCommentData(node._id, next);
     } catch {}
+    recordCharacterDataMutation(node, oldValue);
+    return;
+  }
+  if (isWriteBatchEnabled()) {
+    enqueueSetNodeText(node._id, next);
+    bumpMutationSeq("data");
+    if (node instanceof TextNode) node._typeCheckSeq = ksState().mutationSeq | 0;
+    recordCdpMutation({
+      kind: "characterDataModified",
+      nodeId: node._id,
+      characterData: next,
+    });
     recordCharacterDataMutation(node, oldValue);
     return;
   }
@@ -2757,10 +3027,17 @@ class TextNode extends CharacterDataNode implements Idl.Text {
       return;
     }
     const data = arg === undefined ? "" : String(arg);
-    const id = dom.createTextNode(data);
+    const batched = isWriteBatchEnabled();
+    const id = batched ? enqueueCreateText(data) : dom.createTextNode(data);
     super(id, SHARED_TEXT_INFO);
     this._textData = data;
-    this._typeCheckSeq = ksState().mutationSeq | 0;
+    const st = ksState();
+    this._typeCheckSeq = st.mutationSeq | 0;
+    if (batched) {
+      this._parentIdCache = -1;
+      this._parentIdSeq = st.childSeq | 0;
+      this[SUBTREE_FLAGS] = 0;
+    }
     cache.set(id, this);
   }
   _refreshTextInfo(): void {

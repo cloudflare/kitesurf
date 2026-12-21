@@ -7,6 +7,7 @@
 
 import { scriptSourceDigest, type ModuleType } from "@kitesurf/script-gate";
 import type { ModulePreloadPin } from "@kitesurf/jsrpc-types/page-script";
+import { flushPendingDomWrites } from "./dom-shim.js";
 import { ks_eval_page, ks_eval_page_at, ks_import } from "./wasm-glue.js";
 import { globalizeForBoa } from "./boa-classic.ts";
 import { getInternalState, sendUpstreamEvent } from "./internal-state.js";
@@ -53,6 +54,7 @@ let insertedCount = 0;
 const startedScriptIds = new Set<number>();
 const bakedByUrl = new Map(startupInsertedBaked.map((e) => [e.url, e]));
 export function evalInsertedOnBoa(source: string, url?: string): void {
+  flushPendingDomWrites();
   if (url) ks_eval_page_at(globalizeForBoa(source), url);
   else ks_eval_page(globalizeForBoa(source));
 }

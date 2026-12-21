@@ -32,17 +32,19 @@ import {
   setCookieString,
   fastpathMarkSpecial,
 } from "./state.js";
-import { elementAttributes } from "./element/element.js";
+import { elementAttributes, NO_ATTRIBUTES } from "./element/element.js";
 import {
   installInitialNamedGlobals,
   installNamedPropertiesObject,
   namedPropertiesObject,
+  pruneStaleNamedGlobals,
   installWindow,
 } from "./window.js";
 import {
   setDocumentImpl,
   setNodeFor,
   setNodePeek,
+  setFreshNodeMinters,
   setMakeNodeList,
   setMakeHtmlCollection,
   setMakeChildrenCollection,
@@ -62,6 +64,8 @@ import {
   CommentNode,
   DocumentTypeNode,
   GenericNode,
+  SUBTREE_FLAGS,
+  SUBTREE_HAS_RESOURCE,
   applyNodeInfo,
 } from "./node-base.js";
 import {
@@ -190,6 +194,7 @@ import {
   registerFormProxy,
 } from "./registries.js";
 import { installDetachedWrapperHooks } from "./detached-wrappers.js";
+import { installWriteBatch, setOnRemovedIdFlush } from "./write-batch.js";
 import {
   Observable,
   Subscriber,
@@ -290,6 +295,8 @@ const isArrayIndex = (name: string): boolean =>
 const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocumentOpts) {
   initState(dom, opts.pageUrl, opts.initialCookieString, opts);
   installDetachedWrapperHooks(dom);
+  installWriteBatch(dom);
+  setOnRemovedIdFlush(pruneStaleNamedGlobals);
   installCurrentScriptHook();
   const getCurrentUrl =
     typeof opts.getCurrentUrl === "function" ? opts.getCurrentUrl : () => opts.pageUrl;
@@ -492,6 +499,85 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     return node;
   }
   setNodeFor(nodeFor);
+  setFreshNodeMinters({
+    element(nodeId: number, localName: string): Element {
+      const internedLocal = internName(localName);
+      const internedUpper = internName(internedLocal.toUpperCase());
+      const info = sharedElementIdentity({
+        nodeType: ELEMENT_NODE,
+        nodeName: internedUpper,
+        localName: internedLocal,
+        nodeValue: "",
+      });
+      const Cls = resolveElementClass(internedLocal, HTML_NS);
+      let node: Element = new Cls(nodeId, info, InternalElementCtorToken);
+      const st = ksState();
+      node._typeCheckSeq = st.mutationSeq | 0;
+      node._parentIdCache = -1;
+      node._parentIdSeq = st.childSeq | 0;
+      node._attrFlatCache = NO_ATTRIBUTES;
+      node._attrFlatCacheSeq = st.attrSeq | 0;
+      const hasResource =
+        internedLocal === "iframe" ||
+        internedLocal === "script" ||
+        internedLocal === "link" ||
+        internedLocal === "track";
+      node[SUBTREE_FLAGS] = hasResource ? SUBTREE_HAS_RESOURCE : 0;
+      if (internedLocal === "form" || internedLocal === "select") {
+        node = makeNamedAccessProxy(node, internedLocal);
+      }
+      cache.set(nodeId, node);
+      return node;
+    },
+    text(nodeId: number, data: string): TextNode {
+      const node = new TextNode(nodeId, {
+        nodeType: TEXT_NODE,
+        nodeName: "#text",
+        localName: "",
+        nodeValue: data,
+      });
+      const st = ksState();
+      node._typeCheckSeq = st.mutationSeq | 0;
+      node._parentIdCache = -1;
+      node._parentIdSeq = st.childSeq | 0;
+      node[SUBTREE_FLAGS] = 0;
+      cache.set(nodeId, node);
+      return node;
+    },
+    comment(nodeId: number, data: string): CommentNode {
+      const node = new CommentNode(nodeId, {
+        nodeType: COMMENT_NODE,
+        nodeName: "#comment",
+        localName: "",
+        nodeValue: data,
+      });
+      const st = ksState();
+      node._typeCheckSeq = st.mutationSeq | 0;
+      node._parentIdCache = -1;
+      node._parentIdSeq = st.childSeq | 0;
+      node[SUBTREE_FLAGS] = 0;
+      cache.set(nodeId, node);
+      return node;
+    },
+    fragment(nodeId: number): DocumentFragmentImpl {
+      const info = sharedElementIdentity({
+        nodeType: ELEMENT_NODE,
+        nodeName: "DIV",
+        localName: "div",
+        nodeValue: "",
+      });
+      const node = new DocumentFragmentImpl(nodeId, info);
+      const st = ksState();
+      node._typeCheckSeq = st.mutationSeq | 0;
+      node._parentIdCache = -1;
+      node._parentIdSeq = st.childSeq | 0;
+      node._attrFlatCache = NO_ATTRIBUTES;
+      node._attrFlatCacheSeq = st.attrSeq | 0;
+      node[SUBTREE_FLAGS] = 0;
+      cache.set(nodeId, node);
+      return node;
+    },
+  });
   // nodeFor's first branch only. The stamp is read as an own data property so a
   // page-defined _typeCheckSeq accessor (or Object.prototype.value) never runs.
   setNodePeek((nodeId) => {
@@ -916,3 +1002,4 @@ export {
   activationListenerNodeIds,
   setEventListenerGate,
 } from "./events/dispatch.js";
+export { flushWriteBuffer as flushPendingDomWrites } from "./write-batch.js";

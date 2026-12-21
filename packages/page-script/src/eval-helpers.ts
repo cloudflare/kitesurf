@@ -5,6 +5,7 @@
 // Runs CDP expressions through the native probe or Boa fallback and packs the result.
 
 import { packException, packResult } from "./pack.ts";
+import { flushPendingDomWrites } from "./dom-shim.js";
 import { ks_eval_cdp, ks_eval_cdp_in_frame } from "./wasm-glue.js";
 import type { EvalResult } from "@kitesurf/jsrpc-types/page-script";
 import { drainEvalResult, type EvalResultBody } from "./eval-results.ts";
@@ -266,6 +267,7 @@ export async function boaEvalFallback(
   frame?: FrameEvalTarget,
 ): Promise<EvalResultBody> {
   try {
+    flushPendingDomWrites();
     const boaResult = frame
       ? await ks_eval_cdp_in_frame(
           expression,

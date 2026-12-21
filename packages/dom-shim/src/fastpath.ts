@@ -16,6 +16,7 @@ import {
 import { ELEMENT_NODE } from "./constants.js";
 import { Element } from "./element/index.js";
 import { makeStaticNodeList } from "./collections.js";
+import { flushWriteBuffer } from "./write-batch.js";
 
 const gopd = Object.getOwnPropertyDescriptor;
 const getProto = Object.getPrototypeOf;
@@ -149,6 +150,7 @@ export function installFastpath(document: object): void {
   // SAFETY: with_v8_quiet cannot re-arm the V8 boundary; use captured intrinsics
   // and never invoke page code from this callback.
   const revalidate = (op?: number): number => {
+    flushWriteBuffer();
     let mask = installMask;
     try {
       for (const [bit, prop, root] of op === undefined ? watched : (needs[op] ?? watched)) {

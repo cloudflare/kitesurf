@@ -298,6 +298,7 @@ function applyFrameBitmap(params: FrameBitmapParams): FrameBitmapReply {
   }
 
   try {
+    flushPendingDomWrites();
     const resultCode = nativeApply(nativeSetIframeImage, state.dom, [
       ownerBackendNodeId,
       width,
@@ -479,6 +480,7 @@ import {
   setInlineHandlerGate,
   ACTIVATION_EVENT_TYPES,
   activationListenerNodeIds,
+  flushPendingDomWrites,
 } from "./dom-shim.js";
 import type { BuildDocumentResult } from "./dom-shim.js";
 import { ksInternals } from "./internals.ts";
@@ -5517,6 +5519,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     if (typeof ownerBackendNodeId !== "number" || !state.dom) return { ok: true };
     if (typeof nativeClearIframeImage !== "function") return { ok: true };
     try {
+      flushPendingDomWrites();
       nativeApply(nativeClearIframeImage, state.dom, [ownerBackendNodeId]);
       try {
         getInternalState().damageNodes.add(ownerBackendNodeId | 0);
@@ -6956,6 +6959,7 @@ function queryDomSelectorRead(
       }
       const selectors = splitSelectorList(listText);
       const matches: number[] = [];
+      flushPendingDomWrites();
       for (let i = 0; i < selectors.length; i++) {
         const sel = trimSelector(selectors[i]);
         if (!sel) continue;

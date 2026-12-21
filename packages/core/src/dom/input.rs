@@ -4,9 +4,71 @@
 
 //! Form-control state, focus, and the DOM selection.
 
+use blitz_dom::BaseDocument;
+use blitz_traits::NodeId;
 use wasm_bindgen::prelude::*;
 
 use crate::DomHandle;
+
+pub(crate) fn set_checkbox_checked_on_doc(
+    doc: &mut BaseDocument,
+    nid: NodeId,
+    checked: bool,
+) -> bool {
+    if doc.get_node(nid).is_none() {
+        return false;
+    }
+
+    doc.snapshot_node_state_only(nid);
+
+    {
+        use blitz_dom::local_name;
+        use blitz_dom::node::SpecialElementData;
+        let Some(node) = doc.get_node_mut(nid) else {
+            return false;
+        };
+        let Some(elem) = node.element_data_mut() else {
+            return false;
+        };
+        if elem.name.local != local_name!("input") {
+            return false;
+        }
+        match elem.special_data_mut() {
+            Some(SpecialElementData::CheckboxInput(slot)) => {
+                *slot = checked;
+            }
+            // `special_data_mut` yields `None` for `SpecialElementData::None`.
+            None => {
+                elem.set_special_data(SpecialElementData::CheckboxInput(checked));
+            }
+            Some(_) => return false,
+        }
+    }
+
+    {
+        use ::style::invalidation::element::restyle_hints::RestyleHint;
+        let parent_id = doc.get_node(nid).and_then(|n| n.parent_id());
+        if let Some(node) = doc.get_node_mut(nid) {
+            if let Some(mut data) = node.stylo_element_data_mut().get_mut() {
+                data.hint |= RestyleHint::restyle_subtree();
+            }
+        }
+        if let Some(pid) = parent_id {
+            if let Some(parent) = doc.get_node_mut(pid) {
+                if parent.is_element() {
+                    if let Some(mut data) = parent.stylo_element_data_mut().get_mut() {
+                        data.hint |= RestyleHint::restyle_subtree();
+                    }
+                }
+            }
+        }
+        if let Some(node) = doc.get_node(nid) {
+            node.mark_ancestors_dirty();
+        }
+    }
+
+    true
+}
 
 #[wasm_bindgen]
 impl DomHandle {
@@ -22,59 +84,12 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(nid).is_none() {
-            return false;
-        }
-
-        doc.snapshot_node_state_only(nid);
-
-        {
-            use blitz_dom::local_name;
-            use blitz_dom::node::SpecialElementData;
-            let Some(node) = doc.get_node_mut(nid) else {
-                return false;
-            };
-            let Some(elem) = node.element_data_mut() else {
-                return false;
-            };
-            if elem.name.local != local_name!("input") {
-                return false;
-            }
-            match elem.special_data_mut() {
-                Some(SpecialElementData::CheckboxInput(slot)) => {
-                    *slot = checked;
-                }
-                // `special_data_mut` yields `None` for `SpecialElementData::None`.
-                None => {
-                    elem.set_special_data(SpecialElementData::CheckboxInput(checked));
-                }
-                Some(_) => return false,
-            }
-        }
-
-        {
-            use ::style::invalidation::element::restyle_hints::RestyleHint;
-            let parent_id = doc.get_node(nid).and_then(|n| n.parent_id());
-            if let Some(node) = doc.get_node_mut(nid) {
-                if let Some(mut data) = node.stylo_element_data_mut().get_mut() {
-                    data.hint |= RestyleHint::restyle_subtree();
-                }
-            }
-            if let Some(pid) = parent_id {
-                if let Some(parent) = doc.get_node_mut(pid) {
-                    if let Some(mut data) = parent.stylo_element_data_mut().get_mut() {
-                        data.hint |= RestyleHint::restyle_subtree();
-                    }
-                }
-            }
-            if let Some(node) = doc.get_node(nid) {
-                node.mark_ancestors_dirty();
-            }
-        }
-
+        let ok = set_checkbox_checked_on_doc(&mut doc, nid, checked);
         drop(doc);
-        self.layout_dirty.set(true);
-        true
+        if ok {
+            self.layout_dirty.set(true);
+        }
+        ok
     }
 
     #[wasm_bindgen(js_name = "setInputText")]

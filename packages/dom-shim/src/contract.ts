@@ -34,6 +34,7 @@ export {
   setEventListenerGate,
   armKsOtel,
   ksSpan,
+  flushPendingDomWrites,
 } from "./index.js";
 
 export type BuildDocumentResult = ReturnType<typeof import("./index.js").buildDocument>;
