@@ -655,7 +655,7 @@ impl<'a> Compiler<'a> {
             return self.emit_plain_assign(dst, target, value, inferred, span);
         }
         if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) {
-            return self.emit_logical_assign(dst, op, target, value, span);
+            return self.emit_logical_assign(dst, op, raw_target, value, span);
         }
         let binary = compound_binary(op).ok_or_else(|| {
             JsError::new(
@@ -746,7 +746,7 @@ impl<'a> Compiler<'a> {
                 return Ok(());
             }
             if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) {
-                return self.emit_logical_assign(reg, op, target, value, span);
+                return self.emit_logical_assign(reg, op, raw_target, value, span);
             }
             if let Some(binary) = compound_binary(op) {
                 if let Some(imm) = self.compound_imm(binary, value) {
@@ -792,7 +792,7 @@ impl<'a> Compiler<'a> {
         }
         let mark = self.temp_mark();
         let dst = self.alloc_temp(span)?;
-        let result = self.emit_assign(dst, op, target, value, span);
+        let result = self.emit_assign(dst, op, raw_target, value, span);
         self.free_temps(mark);
         result
     }
@@ -919,7 +919,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let end = self.new_label();
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span, false)?;
+        let lv = self.prepare_lvalue(unwrap_paren(self.arena, target), span, false)?;
         self.load_lvalue(&lv, dst, span)?;
         match op {
             AssignOp::And => self.emit_jmp_if_false_label(dst, end, span),
@@ -927,6 +927,11 @@ impl<'a> Compiler<'a> {
             _ => self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, dst, end, span),
         }
         self.compile_expr_to(value, dst)?;
+        if let ExprKind::Identifier(atom) = self.arena.expr(target).kind
+            && self.is_anonymous_function_definition(value)
+        {
+            self.emit_define_function_name(dst, atom, span)?;
+        }
         self.store_lvalue(&lv, dst, span)?;
         self.bind_label(end);
         self.free_temps(mark);
