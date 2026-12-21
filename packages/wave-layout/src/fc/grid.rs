@@ -116,6 +116,7 @@ struct Contribution {
     max_i: f32,
     min_b: f32,
     max_b: f32,
+    natural_b: Option<f32>,
     inline_auto: bool,
     block_auto: bool,
     zero_min_i: Option<f32>,
@@ -177,6 +178,7 @@ struct ItemLayoutInput<'a> {
     mode: WritingMode,
     direction: Direction,
     area: LogicalRect,
+    row_definite: bool,
     subgrid_cols: Option<SubgridTracks>,
     subgrid_rows: Option<SubgridTracks>,
     justify_items: AlignValue,
@@ -286,6 +288,17 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     let col_names = axis_line_names(style, Axis::Columns, col_defs.len(), col_auto);
     let row_names = axis_line_names(style, Axis::Rows, row_defs.len(), row_auto);
     let fixed_rows = fixed_row_tracks(&row_defs, space.pct_block);
+    let p = style
+        .padding
+        .map(|v| v.resolve_or_zero(space.pct_block).max(0.0));
+    let b = style.border.map(|v| v.max(0.0));
+    let pb = logical(add(p, b), mode, dir);
+    let inset_b = pb.block_start + pb.block_end;
+    let container_block_basis = axis_value(style, mode, Axis::Rows)
+        .resolve(space.pct_block)
+        .filter(|v| v.is_finite())
+        .map(|v| content_size(style, v.max(0.0), inset_b))
+        .or_else(|| space.used_block.filter(|v| v.is_finite()));
     let (mut items, _) = collect(
         ctx,
         id,
@@ -296,6 +309,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         row_gap,
         &col_names,
         &row_names,
+        container_block_basis,
     );
     let (ro, co) = offsets(&items);
     let size = place(&mut items, style, nr, nc, ro, co);
@@ -542,6 +556,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         gap_r,
         &col_names,
         &row_names,
+        None,
     );
     let (ro, co) = offsets(&items);
     let mut size = place(&mut items, style, nr, nc, ro, co);
@@ -908,6 +923,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                         block: ab,
                     },
                 },
+                row_definite: row_span_basis(&fixed_rows, item.y, item.row.span, final_gap_r)
+                    .is_some(),
                 subgrid_cols: sub_c,
                 subgrid_rows: sub_r,
                 justify_items: style.justify_items,
@@ -1064,6 +1081,7 @@ fn collect(
     row_gap: f32,
     col_names: &[Vec<String>],
     row_names: &[Vec<String>],
+    block_basis_fallback: Option<f32>,
 ) -> (Vec<Item>, Vec<Item>) {
     let boxes = ctx.boxes;
     let Some(parent) = boxes.get(id) else {
@@ -1112,7 +1130,8 @@ fn collect(
             row
         };
         let row_start = row.start.map_or(0, |v| v.max(0) as usize);
-        let block_basis = row_span_basis(row_fixed, row_start, row.span, row_gap);
+        let block_basis =
+            row_span_basis(row_fixed, row_start, row.span, row_gap).or(block_basis_fallback);
         let contribution = if oof {
             Contribution::default()
         } else {
@@ -1138,6 +1157,49 @@ fn collect(
         }
     }
     (flow, oof)
+}
+
+fn probe_orthogonal_block(
+    ctx: &mut LayoutCtx<'_>,
+    id: BoxId,
+    s: &BoxStyle,
+    space: &ConstraintSpace,
+    inline: f32,
+) -> f32 {
+    let inline = inline.max(0.0);
+    let mut cs = space.clone();
+    cs.writing_mode = s.writing_mode;
+    cs.direction = s.direction;
+    cs.available = LogicalSize {
+        inline,
+        block: space.available.block.max(0.0),
+    };
+    cs.pct_inline = Some(inline);
+    cs.pct_block = None;
+    cs.fixed_inline = Some(inline);
+    cs.fixed_block = None;
+    cs.used_inline = Some(inline);
+    cs.used_block = None;
+    cs.definite_block = false;
+    cs.is_new_bfc = true;
+    cs.subgrid_cols = None;
+    cs.subgrid_rows = None;
+    let mark = ctx.fragments.mark();
+    let oof_mark = ctx.oof_candidates.len();
+    let prev_suppress = ctx.suppress_cache;
+    ctx.suppress_cache = true;
+    let frag = ctx.layout_child(id, &cs, &mut ExclusionSpace::new());
+    let block = ctx.fragments.get(frag).map_or(0.0, |f| {
+        if s.writing_mode.is_vertical() {
+            f.border_rect.width
+        } else {
+            f.border_rect.height
+        }
+    });
+    ctx.fragments.rollback(mark);
+    ctx.oof_candidates.truncate(oof_mark);
+    ctx.suppress_cache = prev_suppress;
+    block
 }
 
 fn contribution(
@@ -1174,14 +1236,12 @@ fn contribution(
         };
         let width_pct = pct(axis_value(s, mode, Axis::Columns));
         let height_pct = pct(axis_value(s, mode, Axis::Rows));
-        let width_auto = axis_value(s, mode, Axis::Columns).is_auto();
-        let height_auto = axis_value(s, mode, Axis::Rows).is_auto();
+        let width_auto = axis_value(s, mode, Axis::Columns).is_auto()
+            || axis_value(s, mode, Axis::Columns).has_percentage();
+        let height_auto = axis_value(s, mode, Axis::Rows).is_auto()
+            || axis_value(s, mode, Axis::Rows).has_percentage();
         let mut inline_size = logical_size.inline;
-        let ratio = ctx
-            .boxes
-            .meta(id)
-            .aspect_ratio
-            .or(s.aspect_ratio)
+        let ratio = crate::fc::replaced_oof::effective_ratio(s, ctx.boxes.meta(id))
             .filter(|v| v.is_finite() && *v > 0.0);
         if width_auto && height_auto && s.align_self == AlignValue::Stretch {
             if let (Some(r), Some(basis)) = (ratio, block_basis) {
@@ -1201,6 +1261,7 @@ fn contribution(
                 logical_size.block + mb
             },
             max_b: logical_size.block + mb,
+            natural_b: None,
             inline_auto: width_auto,
             block_auto: height_auto,
             zero_min_i: None,
@@ -1220,14 +1281,35 @@ fn contribution(
     let intrinsic = ctx.measure_intrinsic(id, &measure_space);
     let orthogonal = s.writing_mode.is_vertical() != mode.is_vertical();
     let (intrinsic_i_min, intrinsic_i_max, intrinsic_b_min, intrinsic_b_max) = if orthogonal {
-        (0.0, 0.0, intrinsic.min_content, intrinsic.max_content)
+        let item_pb = logical(add(p, b), s.writing_mode, s.direction);
+        let item_inline_inset = item_pb.inline_start + item_pb.inline_end;
+        let definite_inline = axis_value(s, s.writing_mode, Axis::Columns)
+            .resolve(block_basis)
+            .filter(|v| v.is_finite())
+            .map(|v| content_size(s, v.max(0.0), item_inline_inset));
+        let inline = definite_inline.unwrap_or_else(|| {
+            if let Some(basis) = block_basis {
+                intrinsic.max_content.min(basis).max(intrinsic.min_content)
+            } else {
+                intrinsic.max_content
+            }
+        });
+        let border_block = probe_orthogonal_block(ctx, id, s, &measure_space, inline);
+        let content_block = (border_block - (pb.inline_start + pb.inline_end)).max(0.0);
+        (
+            content_block,
+            content_block,
+            intrinsic.min_content,
+            intrinsic.max_content,
+        )
     } else {
         (intrinsic.min_content, intrinsic.max_content, 0.0, 0.0)
     };
     let inset_i = pb.inline_start + pb.inline_end;
     let inline_value = axis_value(s, mode, Axis::Columns);
-    let width_auto = inline_value.is_auto();
-    let height_auto = axis_value(s, mode, Axis::Rows).is_auto();
+    let width_auto = inline_value.is_auto() || inline_value.has_percentage();
+    let height_auto = axis_value(s, mode, Axis::Rows).is_auto()
+        || axis_value(s, mode, Axis::Rows).has_percentage();
     let preferred_i_raw = inline_value.resolve(None).filter(|v| v.is_finite());
     let preferred_i = preferred_i_raw
         .map(|v| content_size(s, v.max(0.0), inset_i))
@@ -1260,11 +1342,7 @@ fn contribution(
             (minc, maxc)
         }
     };
-    let ratio = ctx
-        .boxes
-        .meta(id)
-        .aspect_ratio
-        .or(s.aspect_ratio)
+    let ratio = crate::fc::replaced_oof::effective_ratio(s, ctx.boxes.meta(id))
         .filter(|v| v.is_finite() && *v > 0.0);
     let inset_b = pb.block_start + pb.block_end;
     let block_value = axis_value(s, mode, Axis::Rows);
@@ -1306,6 +1384,7 @@ fn contribution(
         max_i: maxc + edges_i,
         min_b: minb + edges_b,
         max_b: maxb + edges_b,
+        natural_b: None,
         inline_auto: width_auto,
         block_auto: height_auto,
         zero_min_i: (width_auto && axis_min(s, mode, Axis::Columns).is_auto()).then_some(edges_i),
@@ -2712,6 +2791,31 @@ fn contribution_of(i: &Item, a: Axis) -> (f32, f32) {
     }
 }
 
+fn block_axis_baseline(
+    ctx: &LayoutCtx<'_>,
+    frag: FragmentId,
+    mode: WritingMode,
+    block_border: f32,
+    last: bool,
+) -> Option<f32> {
+    let f = ctx.fragments.get(frag)?;
+    if !mode.is_vertical() {
+        return if last {
+            f.last_baseline().or_else(|| f.first_baseline())
+        } else {
+            f.first_baseline().or_else(|| f.last_baseline())
+        };
+    }
+    let lines = ctx.fragments.lines_for(f);
+    let line = if last { lines.last() } else { lines.first() }?;
+    let from_left = line.rect.x + line.rect.width - line.ascent;
+    if matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl) {
+        Some((block_border - from_left).max(0.0))
+    } else {
+        Some(from_left)
+    }
+}
+
 fn probe_item_block(
     ctx: &mut LayoutCtx<'_>,
     item: &Item,
@@ -2759,6 +2863,8 @@ fn probe_item_block(
     cs.used_block = None;
     cs.definite_block = false;
     cs.is_new_bfc = true;
+    cs.fragmentainer_offset = 0.0;
+    cs.bfc_inline_offset = 0.0;
     cs.subgrid_cols = None;
     cs.subgrid_rows = None;
     let mark = ctx.fragments.mark();
@@ -2766,9 +2872,16 @@ fn probe_item_block(
     let prev_suppress = ctx.suppress_cache;
     ctx.suppress_cache = true;
     let frag = ctx.layout_child(item.id, &cs, &mut ExclusionSpace::new());
-    let result = ctx.fragments.get(frag).map_or((0.0, None, None), |f| {
-        (f.border_rect.height, f.first_baseline(), f.last_baseline())
+    let block = ctx.fragments.get(frag).map_or(0.0, |f| {
+        if mode.is_vertical() {
+            f.border_rect.width
+        } else {
+            f.border_rect.height
+        }
     });
+    let first = block_axis_baseline(ctx, frag, mode, block, false);
+    let last = block_axis_baseline(ctx, frag, mode, block, true);
+    let result = (block, first, last);
     ctx.fragments.rollback(mark);
     ctx.oof_candidates.truncate(oof_mark);
     ctx.suppress_cache = prev_suppress;
@@ -2806,10 +2919,7 @@ fn measure_auto_row_heights(
         if explicit_block && !aligned {
             continue;
         }
-        let ratio = boxes
-            .meta_of(node)
-            .aspect_ratio
-            .or(s.aspect_ratio)
+        let ratio = crate::fc::replaced_oof::effective_ratio(s, boxes.meta_of(node))
             .filter(|v| v.is_finite() && *v > 0.0);
         if ratio.is_some() {
             continue;
@@ -2859,16 +2969,15 @@ fn measure_auto_row_heights(
             .unwrap_or(f32::INFINITY)
             .max(min_b);
         let outer = content_h.max(min_b).min(max_b) + inset_b + mb;
+        item.contribution.natural_b = Some(outer);
         item.contribution.min_b = item.contribution.min_b.max(outer);
         item.contribution.max_b = item.contribution.max_b.max(outer);
-        if !mode.is_vertical() && aligned && item.row.span == 1 {
+        if aligned && item.row.span == 1 {
             let last = align_b == AlignValue::LastBaseline;
-            let base = if last { last_baseline } else { baseline };
-            if let Some(base) = base {
-                let from_margin = m.block_start.unwrap_or(0.0) + base;
-                let descent = (outer - from_margin).max(0.0);
-                baseline_entries.push((item.y, s.writing_mode, last, from_margin, descent, idx));
-            }
+            let base = if last { last_baseline } else { baseline }.unwrap_or(height);
+            let from_margin = m.block_start.unwrap_or(0.0) + base;
+            let descent = (outer - from_margin).max(0.0);
+            baseline_entries.push((item.y, s.writing_mode, last, from_margin, descent, idx));
         }
     }
     let mut groups: Vec<(usize, WritingMode, bool, f32, f32)> = Vec::new();
@@ -2903,6 +3012,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         mode,
         direction: dir,
         area,
+        row_definite,
         subgrid_cols: sub_c,
         subgrid_rows: sub_r,
         justify_items: ji,
@@ -2915,6 +3025,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     } = input;
     let (ai, ab) = (area.size.inline, area.size.block);
     let (si, sb) = (area.origin.inline, area.origin.block);
+    let natural_b = i.contribution.natural_b.unwrap_or(i.contribution.max_b);
     let basis = Some(ai);
     let p = s.padding.map(|v| v.resolve_or_zero(basis).max(0.0));
     let b = s.border.map(|v| v.max(0.0));
@@ -2932,15 +3043,10 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let bm = [m.block_start.unwrap_or(0.0), m.block_end.unwrap_or(0.0)];
     let ia = (ai - ii - im[0] - im[1]).max(0.0);
     let ba = (ab - ib - bm[0] - bm[1]).max(0.0);
-    let replaced = ctx
-        .boxes
-        .get(i.id)
-        .is_some_and(|n| n.kind == BoxKind::Replaced);
+    let replaced = alignment_replaced(ctx, i.id);
     let meta = ctx.boxes.meta(i.id);
-    let ratio = meta
-        .aspect_ratio
-        .or(s.aspect_ratio)
-        .filter(|v| v.is_finite() && *v > 0.0);
+    let ratio =
+        crate::fc::replaced_oof::effective_ratio(s, meta).filter(|v| v.is_finite() && *v > 0.0);
     let has_natural = meta.natural_width.is_some() || meta.natural_height.is_some();
     let (ja, ja_safe) = match s.justify_self {
         AlignValue::Auto | AlignValue::Normal if replaced && ratio.is_some() && !has_natural => {
@@ -2958,12 +3064,34 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         _ => effective_safe(s.justify_self, ji, replaced, s.justify_self_safe(), ji_safe),
     };
     let (aa, aa_safe) = effective_safe(s.align_self, al, replaced, s.align_self_safe(), al_safe);
+    let pct_block = match axis_value(s, mode, Axis::Rows) {
+        LengthPctAuto::Percent(pct) => pct != 0.0,
+        LengthPctAuto::Calc { pct, .. } | LengthPctAuto::MinConstPct { pct, .. } => pct != 0.0,
+        _ => false,
+    };
+    let (aa, aa_safe) = if pct_block
+        && !row_definite
+        && matches!(aa, AlignValue::Baseline | AlignValue::LastBaseline)
+    {
+        (AlignValue::Start, aa_safe)
+    } else {
+        (aa, aa_safe)
+    };
     let auto_i = axis_value(s, mode, Axis::Columns).is_auto();
     let auto_b = axis_value(s, mode, Axis::Rows).is_auto();
+    let inline_min = axis_min(s, mode, Axis::Columns)
+        .resolve(Some(ai))
+        .map(|v| content_size(s, v.max(0.0), ii))
+        .unwrap_or(0.0);
+    let inline_max = axis_max(s, mode, Axis::Columns)
+        .resolve(Some(ai))
+        .map(|v| content_size(s, v.max(0.0), ii))
+        .unwrap_or(f32::INFINITY);
     let iw = axis_value(s, mode, Axis::Columns)
         .resolve(Some(ai))
         .filter(|v| v.is_finite())
-        .map(|v| content_size(s, v.max(0.0), ii));
+        .map(|v| content_size(s, v.max(0.0), ii))
+        .map(|v| clamp(v, inline_min, inline_max));
     let bh = axis_value(s, mode, Axis::Rows)
         .resolve(Some(ab))
         .filter(|v| v.is_finite())
@@ -2980,7 +3108,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
             if aa == AlignValue::Stretch && bc == 0 && auto_b {
                 ba
             } else {
-                (i.contribution.max_b - ib - bm[0] - bm[1]).max(0.0)
+                (natural_b - ib - bm[0] - bm[1]).max(0.0)
             },
         ),
         (None, Some(h), None) => (
@@ -3010,7 +3138,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         (None, None, Some(r)) => {
             let max_i = ((i.contribution.max_i - ii - im[0] - im[1]).max(0.0)).min(ia);
             let h = if max_i <= 0.0 {
-                (i.contribution.max_b - ib - bm[0] - bm[1]).max(0.0)
+                (natural_b - ib - bm[0] - bm[1]).max(0.0)
             } else {
                 block_from_inline(max_i, r, mode)
             };
@@ -3025,7 +3153,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
             if aa == AlignValue::Stretch && bc == 0 && auto_b {
                 ba
             } else {
-                (i.contribution.max_b - ib - bm[0] - bm[1]).max(0.0)
+                (natural_b - ib - bm[0] - bm[1]).max(0.0)
             },
         ),
     };
@@ -3118,6 +3246,8 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         cs.definite_block = height_definite;
     }
     cs.is_new_bfc = true;
+    cs.fragmentainer_offset = 0.0;
+    cs.bfc_inline_offset = 0.0;
     cs.subgrid_cols = sub_c;
     cs.subgrid_rows = sub_r;
     cs.abs_block_y = parent.abs_block_y + y;
@@ -3143,18 +3273,12 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let baseline = if orthogonal {
         hb + ib
     } else {
-        ctx.fragments
-            .get(frag)
-            .and_then(|f| f.first_baseline())
-            .unwrap_or(hb + ib)
+        block_axis_baseline(ctx, frag, mode, hb + ib, false).unwrap_or(hb + ib)
     };
     let last_baseline = if orthogonal {
         hb + ib
     } else {
-        ctx.fragments
-            .get(frag)
-            .and_then(|f| f.last_baseline())
-            .unwrap_or(hb + ib)
+        block_axis_baseline(ctx, frag, mode, hb + ib, true).unwrap_or(hb + ib)
     };
     let (rel_x, rel_y) = relative_offset(s, ai, Some(ab));
     Some(Laid {
@@ -3218,6 +3342,21 @@ fn fit_content_inline(i: &Item, inset: f32, margins: [f32; 2], available: f32) -
 fn auto_count(a: Option<f32>, b: Option<f32>) -> usize {
     (if a.is_none() { 1 } else { 0 }) + (if b.is_none() { 1 } else { 0 })
 }
+// Form controls stretch under normal alignment even when they are replaced boxes.
+fn alignment_replaced(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
+    let Some(node) = ctx.boxes.get(id) else {
+        return false;
+    };
+    if node.kind != BoxKind::Replaced {
+        return false;
+    }
+    let form_control = node
+        .node_id
+        .and_then(|n| ctx.doc.and_then(|d| d.element(n)))
+        .is_some_and(|el| matches!(&*el.local_name, "input" | "textarea" | "button" | "select"));
+    !form_control
+}
+
 fn effective(a: AlignValue, b: AlignValue, replaced: bool) -> AlignValue {
     match a {
         AlignValue::Auto => match b {
@@ -3698,7 +3837,7 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
         };
         let child_style = ctx.boxes.style_by_id(node.style_id);
         let child_mode = child_style.writing_mode;
-        let replaced = node.kind == BoxKind::Replaced;
+        let replaced = alignment_replaced(ctx, i.id);
         let (ja, ja_safe) = effective_safe(
             child_style.justify_self,
             grid.justify_items,
@@ -3987,7 +4126,7 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
             height: cb_rect.height,
         }
         .to_logical(grid.mode);
-        let replaced = node.kind == BoxKind::Replaced;
+        let replaced = alignment_replaced(ctx, candidate.box_id);
         let (ja, _) = effective_safe(
             s.justify_self,
             grid.justify_items,

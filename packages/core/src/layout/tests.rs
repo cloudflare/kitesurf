@@ -23,6 +23,7 @@ mod grid_abspos_areas;
 mod grid_baseline_and_sizing;
 mod grid_container;
 mod grid_form_stretch;
+mod grid_item_sizes;
 mod grid_minmax;
 mod grid_placement;
 mod grid_svg_stretch;

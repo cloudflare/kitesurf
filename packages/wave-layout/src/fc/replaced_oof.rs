@@ -1292,7 +1292,7 @@ fn padding_border_extents(style: &BoxStyle, basis: Option<f32>) -> (f32, f32) {
     )
 }
 
-fn effective_ratio(style: &BoxStyle, meta: &BoxMetadata) -> Option<f32> {
+pub(crate) fn effective_ratio(style: &BoxStyle, meta: &BoxMetadata) -> Option<f32> {
     if meta.is_form_control && style.aspect_ratio.is_none() {
         return None;
     }
