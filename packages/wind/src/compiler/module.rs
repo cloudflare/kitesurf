@@ -92,7 +92,7 @@ impl<'a> Compiler<'a> {
                         match self.arena.functions[func.0 as usize].name {
                             Some(name) => {
                                 decls.push((name, BindingKind::Function));
-                                functions.push((name, *func, Some(name)));
+                                functions.push((name, *func, None));
                             }
                             None => {
                                 decls.push((default_binding, BindingKind::Function));
@@ -128,34 +128,12 @@ impl<'a> Compiler<'a> {
             let tmp = self.alloc_temp(span)?;
             self.compile_closure_into(func, tmp, span)?;
             if let Some(name) = display_name {
-                self.emit_set_default_name(tmp, name, span)?;
+                self.emit_define_function_name(tmp, name, span)?;
             }
             let idx = self.chunk_atom_idx(atom)?;
             self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
             self.free_temps(mark);
         }
-        Ok(())
-    }
-
-    fn emit_set_default_name(
-        &mut self,
-        value_reg: u8,
-        name: Atom,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let helper = self.atoms.intern("$ks_default_name");
-        let text = self.atoms.resolve(name).unwrap_or("default").to_owned();
-        let units: SmallVec<[u16; 16]> = text.encode_utf16().collect();
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(4, span)?;
-        let idx = self.chunk_atom_idx(helper)?;
-        self.emit_abx(Opcode::GetGlobalIc, base, idx, span);
-        self.emit_undefined(base + 1, span);
-        self.emit_mov(base + 2, value_reg, span);
-        self.emit_string_units(base + 3, &units, span)?;
-        self.emit_abc(Opcode::Call, base, 2, 0, span);
-        self.emit_mov(value_reg, base, span);
-        self.free_temps(mark);
         Ok(())
     }
 
