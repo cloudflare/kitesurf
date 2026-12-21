@@ -139,7 +139,8 @@ pub struct WaveDoc {
     pub layout: LayoutEngine,
     pub paint: DisplayListBuilder,
     pub images: FxHashMap<NodeId, CoreImageData>,
-    pub bg_images: FxHashMap<String, CoreImageData>,
+    /// Every delivered image by resolved URL. Backgrounds and masks paint from here, so it
+    /// must not matter whether an `<img>` or a CSS image asked for the URL first.
     pub image_cache: FxHashMap<String, CoreImageData>,
     pub image_cache_urls: FxHashSet<String>,
     pub canvas_images: FxHashMap<NodeId, CoreRasterImage>,
@@ -260,7 +261,6 @@ impl WaveDoc {
             layout: LayoutEngine::new(),
             paint: DisplayListBuilder::new(),
             images: FxHashMap::default(),
-            bg_images: FxHashMap::default(),
             image_cache: FxHashMap::default(),
             image_cache_urls: FxHashSet::default(),
             canvas_images: FxHashMap::default(),
@@ -1024,13 +1024,15 @@ impl WaveDoc {
             };
             resolved
         };
-        if self.pending_svg_images.contains(&resolved) {
+        if self.pending_svg_images.contains(&resolved)
+            || self.pending_images.contains_key(&resolved)
+        {
+            // The recorded demand repaints on delivery and prevents a second request, even if
+            // the `<img>` that started this one is removed first.
             self.pending_background_images.insert(resolved);
             return;
         }
         if self.image_cache_urls.contains(&resolved)
-            || self.bg_images.contains_key(&resolved)
-            || self.pending_images.contains_key(&resolved)
             || self.pending_background_images.contains(&resolved)
         {
             return;
@@ -1137,10 +1139,12 @@ impl WaveDoc {
         self.remove_pending_image_node(node);
         if let Some(cached) = self.image_cache.get(&resolved).cloned() {
             self.image_node_urls.insert(node, resolved.clone());
-            self.apply_image_data(&resolved, Some(node), cached, 0);
+            self.apply_image_to_node(&resolved, node, cached, 0);
             return;
         }
-        let pending_exists = self.pending_images.contains_key(&resolved);
+        let pending_exists = self.pending_images.contains_key(&resolved)
+            || self.pending_background_images.contains(&resolved)
+            || self.pending_svg_images.contains(&resolved);
         self.image_node_urls.insert(node, resolved.clone());
         self.images.remove(&node);
         self.pending_images
@@ -1817,13 +1821,9 @@ impl WaveDoc {
         };
         self.image_cache_urls.insert(url.to_string());
         self.image_cache.insert(url.to_string(), data.clone());
-        if waiting.is_empty() {
-            if node_id.is_none() {
-                self.bg_images.insert(url.to_string(), data);
-                self.dom
-                    .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-            }
-            return;
+        if background || node_id.is_none() {
+            self.dom
+                .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         }
         for node in waiting {
             self.apply_image_to_node(url, node, data.clone(), resource_key);
@@ -2492,24 +2492,6 @@ impl WaveDoc {
         }
         self.dom.mark_node_dirty(node, false, true);
         self.dom.mark_damage(Damage::LAYOUT | Damage::PAINT);
-    }
-
-    fn apply_image_data(
-        &mut self,
-        url: &str,
-        node_id: Option<NodeId>,
-        data: CoreImageData,
-        resource_key: u64,
-    ) {
-        self.image_cache_urls.insert(url.to_string());
-        self.image_cache.insert(url.to_string(), data.clone());
-        if let Some(node) = node_id {
-            self.apply_image_to_node(url, node, data, resource_key);
-        } else {
-            self.bg_images.insert(url.to_string(), data);
-            self.dom
-                .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        }
     }
 
     fn apply_image_to_node(

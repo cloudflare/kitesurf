@@ -30,6 +30,7 @@ mod repeated_raster_background;
 mod repeated_svg_background_budget;
 mod scene_determinism;
 mod pixel_snapping;
+mod shared_image_urls;
 mod svg_geometry_properties;
 mod svg_mutation_resnapshot;
 mod svg_pattern_fallbacks;
