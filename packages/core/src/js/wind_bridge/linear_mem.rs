@@ -353,7 +353,9 @@ mod tests {
     }
 
     impl V8HostCallbacks for FakeBackend {
-        fn key_set(&mut self, _key_id: u32, _key: &str) {}
+        fn intern_key(&mut self, _key: &str) -> u32 {
+            1
+        }
         fn intern_string(&mut self, _vm: &mut Vm, _units: &[u16]) -> Value {
             Value::UNDEFINED
         }

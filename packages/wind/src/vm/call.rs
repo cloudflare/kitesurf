@@ -295,10 +295,10 @@ pub(crate) fn push_entry_frame(
     this: Value,
     args: &[Value],
 ) -> Result<(), JsError> {
-    if !vm.frames.is_empty() {
+    if vm.frames.len() >= MAX_CALL_DEPTH {
         return Err(JsError::new(
-            ErrorKind::InternalError,
-            "VM already has active frames",
+            ErrorKind::RangeError,
+            "Maximum call stack size exceeded",
         ));
     }
     let (max_regs, param_count, strict) = {
@@ -311,17 +311,17 @@ pub(crate) fn push_entry_frame(
         )
     };
     let closure = super::make_closure_value(vm, chunk);
-    vm.regs.clear();
-    ensure_regs(vm, max_regs);
-    vm.regs[0] = this;
-    for (index, &arg) in args.iter().enumerate() {
-        let slot = index + 1;
-        if slot < vm.regs.len() {
-            vm.regs[slot] = arg;
-        }
+    let nested = !vm.frames.is_empty();
+    if !nested {
+        vm.regs.clear();
     }
+    let base = vm.regs.len();
+    let size = max_regs.max(args.len() + 1);
+    ensure_regs(vm, base + size);
+    vm.regs[base] = this;
+    vm.regs[base + 1..base + 1 + args.len()].copy_from_slice(args);
     let required = 1 + param_count;
-    for slot in (args.len() + 1)..required.min(vm.regs.len()) {
+    for slot in base + 1 + args.len()..base + required.min(size) {
         vm.regs[slot] = Value::UNDEFINED;
     }
     let mut flags = FRAME_IS_ENTRY;
@@ -333,13 +333,13 @@ pub(crate) fn push_entry_frame(
         chunk,
         closure,
         pc: 0,
-        reg_base: 0,
+        reg_base: base as u32,
         ret_dst: 0,
         argc: args.len().min(u16::MAX as usize) as u16,
         flags,
         cold_idx: u16::MAX,
     });
-    vm.active_frames = 1;
+    vm.active_frames = vm.active_frames.saturating_add(1);
     Ok(())
 }
 pub(super) fn is_host_callable(header: &ObjHeader) -> bool {

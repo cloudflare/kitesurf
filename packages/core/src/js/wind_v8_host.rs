@@ -9,8 +9,12 @@
 mod prng;
 #[path = "wind_v8_host/handles.rs"]
 mod handles;
+#[path = "wind_v8_host/realm.rs"]
+mod realm;
 #[path = "wind_v8_host/convert.rs"]
 mod convert;
+#[path = "wind_v8_host/proxy_traps.rs"]
+mod proxy_traps;
 #[path = "wind_v8_host/backend.rs"]
 mod backend;
 #[path = "wind_v8_host/dom.rs"]

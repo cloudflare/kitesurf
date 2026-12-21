@@ -720,6 +720,10 @@ fn object_proto_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
             let proto = proxy::proxy_get_prototype_of(vm, host, id)?;
             return Ok(proto.map_or(Value::NULL, Value::from_object));
         }
+        if header.kind == ObjectKind::Host {
+            let proto = host.host_get_proto(vm, header.host_handle())?;
+            return Ok(proto.map_or(Value::NULL, Value::from_object));
+        }
         return Ok(header.proto.map_or(Value::NULL, Value::from_object));
     }
     nn(value)?;
@@ -978,22 +982,19 @@ pub fn install_object_builtins(vm: &mut Vm, realm: &mut Realm) {
         for &(name, func, len) in statics { add_method(vm, object_value, name, func, len); }
         let protos: &[(&str, NativeFnPtr, u32)] = &[
             ("__defineGetter__", proto_define_getter, 2), ("__defineSetter__", proto_define_setter, 2), ("__lookupGetter__", proto_lookup_getter, 1), ("__lookupSetter__", proto_lookup_setter, 1),
-            ("hasOwnProperty", proto_has_own_property, 1), ("isPrototypeOf", proto_is_prototype_of, 1), ("propertyIsEnumerable", proto_property_is_enumerable, 1),
-            ("toLocaleString", proto_to_locale_string, 0), ("toString", proto_to_string, 0), ("valueOf", proto_value_of, 0),
+            ("hasOwnProperty", proto_has_own_property, 1), ("isPrototypeOf", proto_is_prototype_of, 1), ("propertyIsEnumerable", proto_property_is_enumerable, 1), ("toLocaleString", proto_to_locale_string, 0), ("toString", proto_to_string, 0), ("valueOf", proto_value_of, 0),
         ];
         for &(name, func, len) in protos { add_method(vm, proto_value, name, func, len); }
         add_accessor(vm, proto_value, "__proto__", Some(proto_proto_getter), Some(proto_proto_setter));
         Ok(())
     });
-}
-}
-
+}}
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
-    KeyKind, add_accessor, add_method, define_data, get_global, install_stdlib_tags, is_callable,
-    key_value, own_entry, own_keys, property_key_atom, set_function_meta, str_idx,
+    Desc, KeyKind, add_accessor, add_method, define_data, define_own, get_global,
+    install_stdlib_tags, is_callable, key_kind, key_value, own_entry, own_keys, property_key_atom,
+    set_function_meta, str_idx,
 };
-
 #[cfg(test)]
 #[path = "object_tests.rs"]
 mod tests;

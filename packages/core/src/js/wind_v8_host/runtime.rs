@@ -9,29 +9,24 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::panic::AssertUnwindSafe;
-use std::rc::Rc;
 
 use js_sys::{Array, Function, Object, Promise, Reflect};
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use wind::builtins::json_codec::json_stringify_value;
-use wind::builtins::promise::drain_microtasks;
-use wind::code_store::{CodeStore, load_bundle_into_vm};
 use wind::compiler::evict_chunk;
 use wind::error::{ErrorKind, JsError};
-use wind::host::{CodeStore as SwapStore, HostHandle};
-use wind::realm::{Realm, RealmSnapshot};
+use wind::host::CodeStore as SwapStore;
 use wind::value::{ChunkId, Value};
 use wind::vm::Vm;
 
 use super::backend::{V8Host, v8_error_to_wind};
-use super::convert::{v8_to_wind, wind_to_v8};
-use super::handles::{SharedRef, park_vm, return_active_vm, take_active_vm};
+use super::handles::{SharedRef, VmLease, VmSwap, discard_parked_vm};
+use super::realm::{
+    RealmHandle, V8Realm, build_realm, convert_in, convert_out, drain_in, eval_source_in,
+    marshal_in, with_realm,
+};
 use crate::js::wind_bridge::WindBridgeHost;
 use crate::js::wind_eval::FormattedError;
-use crate::js::wind_wasm_exports::{by_value_envelope, error_name};
-
-const MICROTASK_STEPS: usize = 4096;
+use crate::js::wind_wasm_exports::error_name;
 
 #[derive(Clone, Debug)]
 pub(crate) struct RuntimeError {
@@ -40,7 +35,7 @@ pub(crate) struct RuntimeError {
 }
 
 impl RuntimeError {
-    fn from_js(error: &JsError, source: Option<(&str, &str)>) -> Self {
+    pub(crate) fn from_js(error: &JsError, source: Option<(&str, &str)>) -> Self {
         let stack = match source {
             Some((source, url)) => FormattedError::at_source(error, source, url).stack,
             None => FormattedError::from_js_error(error).stack,
@@ -51,12 +46,12 @@ impl RuntimeError {
         }
     }
 
-    fn from_v8(value: &JsValue) -> Self {
+    pub(crate) fn from_v8(value: &JsValue) -> Self {
         let error = v8_error_to_wind(value);
         Self::from_js(&error, None)
     }
 
-    fn busy() -> Self {
+    pub(crate) fn busy() -> Self {
         Self {
             kind: ErrorKind::InternalError,
             stack: "InternalError: wind runtime re-entered".to_owned(),
@@ -71,81 +66,15 @@ pub(crate) fn error_to_js(error: &RuntimeError) -> JsValue {
     value
 }
 
+#[derive(Clone, Debug)]
 enum RealmKey {
     Page,
     Frame(String),
 }
 
-struct V8Realm {
-    realm: Realm,
-    host: WindBridgeHost<V8Host>,
-    shared: SharedRef,
-    code: CodeStore,
-}
-
-impl V8Realm {
-    fn build(target: JsValue) -> Result<Self, RuntimeError> {
-        let snapshot = RealmSnapshot::shared().map_err(|e| RuntimeError::from_js(&e, None))?;
-        let mut realm = snapshot.instantiate();
-        let backend = V8Host::new(target);
-        let shared = backend.shared().clone();
-        let host = WindBridgeHost::new(backend);
-        let handle = shared.borrow().global_handle;
-        let global = realm.vm.alloc_host_object(HostHandle::new(handle), false);
-        if let Some(id) = global.as_object() {
-            realm.vm.global_object = Some(id);
-            let atom = realm.vm.atoms.intern("globalThis");
-            realm.vm.declare_global(atom, global, true);
-        }
-        Ok(Self {
-            realm,
-            host,
-            shared,
-            code: CodeStore::default(),
-        })
-    }
-
-    fn eval_source(&mut self, source: &str, is_module: bool) -> Result<Value, JsError> {
-        let bundle = self.code.get_or_compile(source, is_module)?;
-        let chunk = load_bundle_into_vm(&bundle, &mut self.realm.vm)?;
-        let this = self
-            .realm
-            .vm
-            .global_object
-            .map_or(Value::UNDEFINED, Value::from_object);
-        let value = self
-            .realm
-            .vm
-            .execute_chunk(chunk, this, &[], &mut self.host)?;
-        self.drain()?;
-        Ok(value)
-    }
-
-    fn drain(&mut self) -> Result<usize, JsError> {
-        drain_microtasks(&mut self.realm.vm, &mut self.host, MICROTASK_STEPS)
-    }
-
-    fn convert_out(&mut self, value: Value) -> JsValue {
-        wind_to_v8(&mut self.realm.vm, &self.shared, value)
-    }
-
-    fn convert_in(&mut self, value: &JsValue) -> Value {
-        v8_to_wind(&mut self.realm.vm, &self.shared, value)
-    }
-
-    fn marshal(&mut self, value: Value, by_value: bool) -> Result<JsValue, RuntimeError> {
-        if !by_value {
-            return Ok(self.convert_out(value));
-        }
-        let json = json_stringify_value(value, &self.realm.vm.heap, &self.realm.vm.atoms, None)
-            .map_err(|e| RuntimeError::from_js(&e, None))?;
-        Ok(JsValue::from_str(&by_value_envelope(json.as_deref())))
-    }
-}
-
 struct FrameRealm {
     window: JsValue,
-    realm: V8Realm,
+    realm: RealmHandle,
 }
 
 #[derive(Default)]
@@ -158,7 +87,7 @@ struct CycleState {
 }
 
 pub(crate) struct V8Runtime {
-    page: V8Realm,
+    page: RealmHandle,
     frames: HashMap<String, FrameRealm>,
     store: StoreBridge,
     cycle: CycleState,
@@ -168,31 +97,27 @@ impl V8Runtime {
     fn new() -> Result<Self, RuntimeError> {
         let target: JsValue = js_sys::global().into();
         Ok(Self {
-            page: V8Realm::build(target)?,
+            page: build_realm(target)?,
             frames: HashMap::new(),
             store: StoreBridge::default(),
             cycle: CycleState::default(),
         })
     }
 
-    fn realm_mut(&mut self, key: &RealmKey) -> Option<&mut V8Realm> {
-        match key {
-            RealmKey::Page => Some(&mut self.page),
-            RealmKey::Frame(id) => self.frames.get_mut(id).map(|frame| &mut frame.realm),
-        }
-    }
-
-    fn ensure_frame(
+    fn ensure_frame_handle(
         &mut self,
         frame_id: &str,
         window: &JsValue,
-    ) -> Result<&mut V8Realm, RuntimeError> {
+    ) -> Result<RealmHandle, RuntimeError> {
         let stale = match self.frames.get(frame_id) {
             Some(frame) => !Object::is(&frame.window, window),
             None => true,
         };
         if stale {
-            let realm = V8Realm::build(window.clone())?;
+            if let Some(old) = self.frames.remove(frame_id) {
+                discard_parked_vm(&old.realm.shared);
+            }
+            let realm = build_realm(window.clone())?;
             self.frames.insert(
                 frame_id.to_owned(),
                 FrameRealm {
@@ -202,49 +127,74 @@ impl V8Runtime {
             );
         }
         self.frames
-            .get_mut(frame_id)
-            .map(|frame| &mut frame.realm)
+            .get(frame_id)
+            .map(|frame| frame.realm.clone())
             .ok_or_else(RuntimeError::busy)
     }
 
-    fn collect_all(&mut self) -> usize {
-        let mut swept = 0;
-        swept += swept_of(&mut self.page);
-        for frame in self.frames.values_mut() {
-            swept += swept_of(&mut frame.realm);
+    fn handle_for_key(&self, key: &RealmKey) -> Result<RealmHandle, RuntimeError> {
+        match key {
+            RealmKey::Page => Ok(self.page.clone()),
+            RealmKey::Frame(id) => self
+                .frames
+                .get(id)
+                .map(|frame| frame.realm.clone())
+                .ok_or_else(RuntimeError::busy),
         }
-        swept
-    }
-
-    fn alloc_count(&self) -> u64 {
-        let mut total = self.page.realm.vm.heap.alloc_count();
-        for frame in self.frames.values() {
-            total += frame.realm.realm.vm.heap.alloc_count();
-        }
-        total
-    }
-
-    fn live_bytes(&self) -> usize {
-        let mut total = self.page.realm.vm.heap.live_bytes();
-        for frame in self.frames.values() {
-            total += frame.realm.realm.vm.heap.live_bytes();
-        }
-        total
-    }
-
-    fn threshold(&self) -> usize {
-        let mut total = self.page.realm.vm.heap.gc_threshold();
-        for frame in self.frames.values() {
-            total += frame.realm.realm.vm.heap.gc_threshold();
-        }
-        total
     }
 }
 
-fn swept_of(realm: &mut V8Realm) -> usize {
-    let before = realm.realm.vm.heap.gc_count();
-    let _ = realm.realm.vm.collect_garbage(&mut realm.host);
-    usize::from(realm.realm.vm.heap.gc_count() > before)
+fn collect_handle(handle: &RealmHandle) -> usize {
+    let Ok(mut realm) = handle.inner.try_borrow_mut() else {
+        return 0;
+    };
+    let V8Realm { host, shared, .. } = &mut *realm;
+    let Some(mut lease) = VmLease::take(shared) else {
+        return 0;
+    };
+    let vm = lease.vm();
+    let before = vm.heap.gc_count();
+    let _ = vm.collect_garbage(host);
+    usize::from(vm.heap.gc_count() > before)
+}
+
+fn collect_all(runtime: &V8Runtime) -> usize {
+    let mut swept = collect_handle(&runtime.page);
+    for frame in runtime.frames.values() {
+        swept += collect_handle(&frame.realm);
+    }
+    swept
+}
+
+fn read_realm<T>(handle: &RealmHandle, fallback: T, run: impl FnOnce(&Vm) -> T) -> T {
+    let Some(lease) = VmLease::take(&handle.shared) else {
+        return fallback;
+    };
+    run(lease.vm_ref())
+}
+
+fn total_alloc_count(runtime: &V8Runtime) -> u64 {
+    let mut total = read_realm(&runtime.page, 0, |vm| vm.heap.alloc_count());
+    for frame in runtime.frames.values() {
+        total += read_realm(&frame.realm, 0, |vm| vm.heap.alloc_count());
+    }
+    total
+}
+
+fn total_live_bytes(runtime: &V8Runtime) -> usize {
+    let mut total = read_realm(&runtime.page, 0, |vm| vm.heap.live_bytes());
+    for frame in runtime.frames.values() {
+        total += read_realm(&frame.realm, 0, |vm| vm.heap.live_bytes());
+    }
+    total
+}
+
+fn total_threshold(runtime: &V8Runtime) -> usize {
+    let mut total = read_realm(&runtime.page, 0, |vm| vm.heap.gc_threshold());
+    for frame in runtime.frames.values() {
+        total += read_realm(&frame.realm, 0, |vm| vm.heap.gc_threshold());
+    }
+    total
 }
 
 thread_local! {
@@ -265,7 +215,14 @@ fn with_runtime<T>(
     })
 }
 
-pub(crate) fn fire_rejection(kind: &str, promise: JsValue, reason: JsValue) {
+pub(crate) fn fire_rejection(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    kind: &str,
+    promise: JsValue,
+    reason: JsValue,
+) {
+    let _swap = VmSwap::enter(vm, shared.clone());
     REJECTION_HOOK.with(|cell| {
         let Some(hook) = cell.borrow().clone() else {
             return;
@@ -287,15 +244,13 @@ pub(crate) fn set_promise_rejection_hook(hook: Option<JsValue>) {
 }
 
 pub(crate) fn eval_page(src: &str, url: Option<&str>) -> Result<JsValue, RuntimeError> {
-    with_runtime(|runtime| {
-        let value = runtime
-            .page
-            .eval_source(src, false)
-            .map_err(|e| match url {
-                Some(url) => RuntimeError::from_js(&e, Some((src, url))),
-                None => RuntimeError::from_js(&e, None),
-            })?;
-        Ok(runtime.page.convert_out(value))
+    let handle = with_runtime(|runtime| Ok(runtime.page.clone()))?;
+    with_realm(&handle, |vm, host, shared, code| {
+        let value = eval_source_in(vm, host, code, src, false).map_err(|error| match url {
+            Some(url) => RuntimeError::from_js(&error, Some((src, url))),
+            None => RuntimeError::from_js(&error, None),
+        })?;
+        Ok(convert_out(vm, shared, value))
     })
 }
 
@@ -303,20 +258,21 @@ pub(crate) fn evaluate_module(
     entry_url: &str,
     loader: &mut dyn wind::module::runtime::ModuleSourceLoader,
 ) -> Result<JsValue, String> {
-    with_runtime(|runtime| {
-        let realm = &mut runtime.page;
+    let handle = with_runtime(|runtime| Ok(runtime.page.clone())).map_err(|error| error.stack)?;
+    with_realm(&handle, |vm, host, shared, _code| {
+        let intrinsics = vm.intrinsics;
         let mut module_runtime = wind::module::runtime::ModuleRuntime::new();
         let namespace = module_runtime
-            .load_and_evaluate(&mut realm.realm, loader, entry_url)
+            .load_and_evaluate_vm_with_host(vm, intrinsics, loader, host, entry_url)
             .map_err(|error| RuntimeError::from_js(&error, None))?;
-        let keys = wind::vm::own_enumerable_keys(&mut realm.realm.vm, &mut realm.host, namespace)
+        let keys = wind::vm::own_enumerable_keys(vm, host, namespace)
             .map_err(|error| RuntimeError::from_js(&error, None))?;
         let object = Object::new();
         for key in keys {
-            let value = wind::vm::get_element(&mut realm.realm.vm, &mut realm.host, namespace, key)
+            let value = wind::vm::get_element(vm, host, namespace, key)
                 .map_err(|error| RuntimeError::from_js(&error, None))?;
-            let key_js = realm.convert_out(key);
-            let value_js = realm.convert_out(value);
+            let key_js = convert_out(vm, shared, key);
+            let value_js = convert_out(vm, shared, value);
             let _ = Reflect::set(&object, &key_js, &value_js);
         }
         Ok(object.into())
@@ -332,29 +288,30 @@ pub(crate) fn eval_sync(src: &str) -> String {
 }
 
 pub(crate) fn run_page_jobs() -> Result<usize, RuntimeError> {
-    with_runtime(|runtime| {
-        let mut steps = runtime
-            .page
-            .drain()
-            .map_err(|e| RuntimeError::from_js(&e, None))?;
-        for frame in runtime.frames.values_mut() {
-            steps += frame
-                .realm
-                .drain()
-                .map_err(|e| RuntimeError::from_js(&e, None))?;
-        }
-        Ok(steps)
-    })
+    let handles = with_runtime(|runtime| {
+        let mut handles = vec![runtime.page.clone()];
+        handles.extend(runtime.frames.values().map(|frame| frame.realm.clone()));
+        Ok(handles)
+    })?;
+    let mut steps = 0;
+    for handle in handles {
+        let drained = with_realm(&handle, |vm, host, _shared, _code| {
+            drain_in(vm, host).map_err(|error| RuntimeError::from_js(&error, None))
+        });
+        steps += drained?;
+    }
+    Ok(steps)
 }
 
 pub(crate) fn release_frame_realm(frame_id: &str) -> bool {
-    RUNTIME.with(|cell| {
-        let Ok(mut slot) = cell.try_borrow_mut() else {
-            return false;
+    with_runtime(|runtime| {
+        let Some(frame) = runtime.frames.remove(frame_id) else {
+            return Ok(false);
         };
-        slot.as_mut()
-            .is_some_and(|runtime| runtime.frames.remove(frame_id).is_some())
+        discard_parked_vm(&frame.realm.shared);
+        Ok(true)
     })
+    .unwrap_or(false)
 }
 
 struct EvalRequest {
@@ -392,31 +349,43 @@ enum WaitKind {
     V8(JsValue),
 }
 
-fn host_promise(realm: &V8Realm, id: wind::value::ObjectId) -> Option<JsValue> {
-    let raw = realm.realm.vm.heap.header(id).host_handle().raw();
-    let stored = realm.shared.borrow().lookup(raw)?;
+fn host_promise(vm: &Vm, shared: &SharedRef, id: wind::value::ObjectId) -> Option<JsValue> {
+    let raw = vm.heap.header(id).host_handle().raw();
+    let stored = shared.borrow().lookup(raw)?;
     stored.is_instance_of::<Promise>().then_some(stored)
 }
 
-fn wait_kind(realm: &V8Realm, value: Value) -> Option<WaitKind> {
+fn wait_kind(
+    vm: &mut Vm,
+    host: &mut WindBridgeHost<V8Host>,
+    shared: &SharedRef,
+    value: Value,
+) -> Option<WaitKind> {
     let id = value.as_object()?;
-    match realm.realm.vm.heap.kind_of(id) {
-        wind::heap::ObjectKind::Promise => Some(WaitKind::Wind),
-        wind::heap::ObjectKind::Host => host_promise(realm, id).map(WaitKind::V8),
-        _ => None,
+    if vm.heap.kind_of(id) == wind::heap::ObjectKind::Host {
+        if let Some(promise) = host_promise(vm, shared, id) {
+            return Some(WaitKind::V8(promise));
+        }
     }
+    if vm.heap.kind_of(id) == wind::heap::ObjectKind::Promise {
+        return Some(WaitKind::Wind);
+    }
+    let then_atom = vm.atoms.intern("then");
+    let then_val = wind::vm::get_property(vm, host, value, then_atom).ok()?;
+    wind::vm::is_callable(vm, then_val).then_some(WaitKind::Wind)
 }
 
-fn prepare_realm_result(
-    runtime: &mut V8Runtime,
+fn prepare_result(
+    vm: &mut Vm,
+    host: &mut WindBridgeHost<V8Host>,
+    shared: &SharedRef,
     key: RealmKey,
     value: Value,
     await_promise: bool,
     by_value: bool,
 ) -> Result<Prepared, RuntimeError> {
-    let realm = runtime.realm_mut(&key).ok_or_else(RuntimeError::busy)?;
     if await_promise {
-        if let Some(kind) = wait_kind(realm, value) {
+        if let Some(kind) = wait_kind(vm, host, shared, value) {
             return Ok(match kind {
                 WaitKind::Wind => Prepared::WaitWind {
                     key,
@@ -431,151 +400,107 @@ fn prepare_realm_result(
             });
         }
     }
-    let marshaled = realm.marshal(value, by_value)?;
+    let marshaled = marshal_in(vm, shared, value, by_value)?;
     Ok(Prepared::Ready(marshaled))
 }
 
-fn eval_into_runtime(
-    runtime: &mut V8Runtime,
-    request: &EvalRequest,
-) -> Result<Prepared, RuntimeError> {
-    let key = match &request.frame {
+fn handle_and_key(
+    frame: &Option<(String, JsValue)>,
+) -> Result<(RealmHandle, RealmKey), RuntimeError> {
+    match frame {
         Some((frame_id, window)) => {
-            runtime.ensure_frame(frame_id, window)?;
-            RealmKey::Frame(frame_id.clone())
+            let handle = with_runtime(|runtime| runtime.ensure_frame_handle(frame_id, window))?;
+            Ok((handle, RealmKey::Frame(frame_id.clone())))
         }
-        None => RealmKey::Page,
-    };
-    let realm = runtime.realm_mut(&key).ok_or_else(RuntimeError::busy)?;
-    let value = realm
-        .eval_source(&request.src, false)
-        .map_err(|e| RuntimeError::from_js(&e, None))?;
-    prepare_realm_result(runtime, key, value, request.await_promise, request.by_value)
+        None => {
+            let handle = with_runtime(|runtime| Ok(runtime.page.clone()))?;
+            Ok((handle, RealmKey::Page))
+        }
+    }
 }
 
-fn call_into_runtime(
-    runtime: &mut V8Runtime,
-    request: &CallRequest,
-) -> Result<Prepared, RuntimeError> {
-    let key = match &request.frame {
-        Some((frame_id, window)) => {
-            runtime.ensure_frame(frame_id, window)?;
-            RealmKey::Frame(frame_id.clone())
+fn prepare_eval(request: &EvalRequest) -> Result<Prepared, RuntimeError> {
+    let (handle, key) = handle_and_key(&request.frame)?;
+    with_realm(&handle, |vm, host, shared, code| {
+        let value = eval_source_in(vm, host, code, &request.src, false)
+            .map_err(|error| RuntimeError::from_js(&error, None))?;
+        prepare_result(
+            vm,
+            host,
+            shared,
+            key,
+            value,
+            request.await_promise,
+            request.by_value,
+        )
+    })
+}
+
+fn prepare_call(request: &CallRequest) -> Result<Prepared, RuntimeError> {
+    let (handle, key) = handle_and_key(&request.frame)?;
+    with_realm(&handle, |vm, host, shared, code| {
+        let fn_src = format!("({})", request.fn_src);
+        let callee = eval_source_in(vm, host, code, &fn_src, false)
+            .map_err(|error| RuntimeError::from_js(&error, None))?;
+        if !wind::vm::is_callable(vm, callee) {
+            return Err(RuntimeError {
+                kind: ErrorKind::TypeError,
+                stack: "TypeError: callFunctionOn target is not a function".to_owned(),
+            });
         }
-        None => RealmKey::Page,
-    };
-    let realm = runtime.realm_mut(&key).ok_or_else(RuntimeError::busy)?;
-    let fn_src = format!("({})", request.fn_src);
-    let callee = realm
-        .eval_source(&fn_src, false)
-        .map_err(|e| RuntimeError::from_js(&e, None))?;
-    if !wind::vm::is_callable(&realm.realm.vm, callee) {
-        return Err(RuntimeError {
-            kind: ErrorKind::TypeError,
-            stack: "TypeError: callFunctionOn target is not a function".to_owned(),
-        });
-    }
-    let use_global = request.frame.is_some() && request.this_v8.is_undefined();
-    let this_wind = if use_global {
-        realm
-            .realm
-            .vm
-            .global_object
-            .map_or(Value::UNDEFINED, Value::from_object)
-    } else {
-        realm.convert_in(&request.this_v8)
-    };
-    let mut args = Vec::with_capacity(request.args_v8.length() as usize);
-    for index in 0..request.args_v8.length() {
-        args.push(realm.convert_in(&request.args_v8.get(index)));
-    }
-    let value = realm
-        .realm
-        .vm
-        .call_value(callee, this_wind, &args, &mut realm.host)
-        .map_err(|e| RuntimeError::from_js(&e, None))?;
-    realm.drain().map_err(|e| RuntimeError::from_js(&e, None))?;
-    prepare_realm_result(runtime, key, value, request.await_promise, request.by_value)
+        let use_global = request.frame.is_some() && request.this_v8.is_undefined();
+        let this_wind = if use_global {
+            vm.global_object
+                .map_or(Value::UNDEFINED, Value::from_object)
+        } else {
+            convert_in(vm, shared, &request.this_v8)
+        };
+        let mut args = Vec::with_capacity(request.args_v8.length() as usize);
+        for index in 0..request.args_v8.length() {
+            args.push(convert_in(vm, shared, &request.args_v8.get(index)));
+        }
+        let value = vm
+            .call_value(callee, this_wind, &args, host)
+            .map_err(|error| RuntimeError::from_js(&error, None))?;
+        drain_in(vm, host).map_err(|error| RuntimeError::from_js(&error, None))?;
+        prepare_result(
+            vm,
+            host,
+            shared,
+            key,
+            value,
+            request.await_promise,
+            request.by_value,
+        )
+    })
 }
 
 struct WindWait {
     key: RealmKey,
-    shared: SharedRef,
-    outcome: Rc<RefCell<Option<Result<JsValue, JsValue>>>>,
-}
-
-fn callback(
-    value: JsValue,
-    sink: &Rc<RefCell<Option<Result<JsValue, JsValue>>>>,
-    ok: bool,
-) -> JsValue {
-    *sink.borrow_mut() = Some(if ok { Ok(value) } else { Err(value) });
-    JsValue::UNDEFINED
-}
-
-fn then_callback(sink: Rc<RefCell<Option<Result<JsValue, JsValue>>>>, ok: bool) -> JsValue {
-    let closure = Closure::<dyn FnMut(JsValue) -> JsValue>::own_aborting(move |value| {
-        callback(value, &sink, ok)
-    });
-    closure.into_js_value()
-}
-
-fn attach_outcome(promise: &JsValue, outcome: &Rc<RefCell<Option<Result<JsValue, JsValue>>>>) {
-    let Ok(then) = Reflect::get(promise, &JsValue::from_str("then")) else {
-        return;
-    };
-    let Some(then) = then.dyn_into::<Function>().ok() else {
-        return;
-    };
-    let ok = then_callback(outcome.clone(), true);
-    let err = then_callback(outcome.clone(), false);
-    let args = Array::new();
-    args.push(&ok);
-    args.push(&err);
-    let _ = Reflect::apply(&then, promise, &args);
+    promise: Promise,
 }
 
 fn start_wind_wait(
-    realm: &mut V8Realm,
+    vm: &mut Vm,
+    host: &mut WindBridgeHost<V8Host>,
+    shared: &SharedRef,
     key: RealmKey,
     value: Value,
 ) -> Result<WindWait, RuntimeError> {
-    let outcome: Rc<RefCell<Option<Result<JsValue, JsValue>>>> = Rc::new(RefCell::new(None));
     let resolvers = Promise::with_resolvers::<JsValue, JsValue>();
     let promise: Promise = resolvers.promise();
-    let promise_js: JsValue = promise.into();
-    attach_outcome(&promise_js, &outcome);
     let resolve_js: JsValue = resolvers.resolve().into();
     let reject_js: JsValue = resolvers.reject().into();
-    let resolve_w = realm.convert_in(&resolve_js);
-    let reject_w = realm.convert_in(&reject_js);
-    let then_atom = realm.realm.vm.atoms.intern("then");
-    let then_w = wind::vm::get_property(&mut realm.realm.vm, &mut realm.host, value, then_atom)
-        .map_err(|e| RuntimeError::from_js(&e, None))?;
-    realm
-        .realm
-        .vm
-        .call_value(then_w, value, &[resolve_w, reject_w], &mut realm.host)
-        .map_err(|e| RuntimeError::from_js(&e, None))?;
-    let _ = realm.drain();
-    let vm = std::mem::replace(&mut realm.realm.vm, Vm::new());
-    if !park_vm(vm) {
-        return Err(RuntimeError::busy());
-    }
-    Ok(WindWait {
-        key,
-        shared: realm.shared.clone(),
-        outcome,
-    })
-}
-
-fn pump_microtasks(shared: &SharedRef) {
-    let Some(mut vm) = take_active_vm() else {
-        return;
-    };
-    let mut host = WindBridgeHost::new(V8Host::from_shared(shared.clone()));
-    let _ = drain_microtasks(&mut vm, &mut host, MICROTASK_STEPS);
-    return_active_vm(vm);
+    let resolve_w = convert_in(vm, shared, &resolve_js);
+    let reject_w = convert_in(vm, shared, &reject_js);
+    let then_atom = vm.atoms.intern("then");
+    let then_w = wind::vm::get_property(vm, host, value, then_atom)
+        .map_err(|error| RuntimeError::from_js(&error, None))?;
+    vm.native_objects.push(value);
+    vm.call_value(then_w, value, &[resolve_w, reject_w], host)
+        .map_err(|error| RuntimeError::from_js(&error, None))?;
+    let _ = drain_in(vm, host);
+    Ok(WindWait { key, promise })
 }
 
 async fn drive_prepared(prepared: Prepared) -> Result<JsValue, RuntimeError> {
@@ -586,15 +511,15 @@ async fn drive_prepared(prepared: Prepared) -> Result<JsValue, RuntimeError> {
             promise,
             by_value,
         } => {
-            let outcome = wasm_bindgen_futures::JsFuture::from(Promise::from(promise)).await;
+            let outcome = wasm_bindgen_futures::JsFuture::from(Promise::resolve(&promise)).await;
             let value = outcome.map_err(|error| RuntimeError::from_v8(&error))?;
             if !by_value {
                 return Ok(value);
             }
-            with_runtime(|runtime| {
-                let realm = runtime.realm_mut(&key).ok_or_else(RuntimeError::busy)?;
-                let wind_value = realm.convert_in(&value);
-                realm.marshal(wind_value, true)
+            let handle = with_runtime(|runtime| runtime.handle_for_key(&key))?;
+            with_realm(&handle, |vm, _host, shared, _code| {
+                let wind_value = convert_in(vm, shared, &value);
+                marshal_in(vm, shared, wind_value, true)
             })
         }
         Prepared::WaitWind {
@@ -602,39 +527,19 @@ async fn drive_prepared(prepared: Prepared) -> Result<JsValue, RuntimeError> {
             value,
             by_value,
         } => {
-            let wait = with_runtime(|runtime| {
-                let realm = runtime.realm_mut(&key).ok_or_else(RuntimeError::busy)?;
-                start_wind_wait(realm, key, value)
+            let handle = with_runtime(|runtime| runtime.handle_for_key(&key))?;
+            let wait = with_realm(&handle, |vm, host, shared, _code| {
+                start_wind_wait(vm, host, shared, key, value)
             })?;
-            let settled = wait.outcome.borrow().is_some();
-            if !settled {
-                let _ = wasm_bindgen_futures::JsFuture::from(Promise::resolve(&JsValue::UNDEFINED))
-                    .await;
+            let outcome = wasm_bindgen_futures::JsFuture::from(wait.promise).await;
+            let value = outcome.map_err(|error| RuntimeError::from_v8(&error))?;
+            if !by_value {
+                return Ok(value);
             }
-            while wait.outcome.borrow().is_none() {
-                pump_microtasks(&wait.shared);
-                if wait.outcome.borrow().is_some() {
-                    break;
-                }
-                let _ = wasm_bindgen_futures::JsFuture::from(Promise::resolve(&JsValue::UNDEFINED))
-                    .await;
-            }
-            with_runtime(|runtime| {
-                let realm = runtime
-                    .realm_mut(&wait.key)
-                    .ok_or_else(RuntimeError::busy)?;
-                if let Some(vm) = take_active_vm() {
-                    realm.realm.vm = vm;
-                }
-                let outcome = wait.outcome.borrow_mut().take();
-                match outcome {
-                    Some(Ok(value)) => {
-                        let wind_value = realm.convert_in(&value);
-                        realm.marshal(wind_value, by_value)
-                    }
-                    Some(Err(error)) => Err(RuntimeError::from_v8(&error)),
-                    None => Err(RuntimeError::busy()),
-                }
+            let handle = with_runtime(|runtime| runtime.handle_for_key(&wait.key))?;
+            with_realm(&handle, |vm, _host, shared, _code| {
+                let wind_value = convert_in(vm, shared, &value);
+                marshal_in(vm, shared, wind_value, true)
             })
         }
     }
@@ -661,7 +566,7 @@ pub(crate) fn spawn_eval_cdp(
             await_promise,
             by_value,
         };
-        let prepared = with_runtime(|runtime| eval_into_runtime(runtime, &request))?;
+        let prepared = prepare_eval(&request)?;
         drive_prepared(prepared).await
     })
 }
@@ -683,22 +588,22 @@ pub(crate) fn spawn_call_cdp(
             await_promise,
             by_value,
         };
-        let prepared = with_runtime(|runtime| call_into_runtime(runtime, &request))?;
+        let prepared = prepare_call(&request)?;
         drive_prepared(prepared).await
     })
 }
 
 pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
     with_runtime(|runtime| {
-        if idle_skip && runtime.cycle.last_alloc == Some(runtime.alloc_count()) {
+        if idle_skip && runtime.cycle.last_alloc == Some(total_alloc_count(runtime)) {
             runtime.cycle.skipped += 1;
             return Ok(0.0);
         }
         let started = js_sys::Date::now();
-        let swept = runtime.collect_all() as u64;
+        let swept = collect_all(runtime) as u64;
         runtime.cycle.runs += 1;
         runtime.cycle.dead += swept;
-        runtime.cycle.last_alloc = Some(runtime.alloc_count());
+        runtime.cycle.last_alloc = Some(total_alloc_count(runtime));
         let elapsed = (js_sys::Date::now() - started).max(0.0);
         runtime.cycle.last_ms = elapsed;
         Ok(elapsed)
@@ -714,18 +619,20 @@ pub(crate) fn cycle_stats() -> String {
             cycle.runs, cycle.dead, cycle.last_ms, cycle.skipped
         ))
     })
-    .unwrap_or_else(|error| crate::js::wind_wasm_exports::error_report_json(&crate::js::wind_runtime::RuntimeError {
-        kind: error.kind,
-        stack: error.stack,
-    }))
+    .unwrap_or_else(|error| {
+        crate::js::wind_wasm_exports::error_report_json(&crate::js::wind_runtime::RuntimeError {
+            kind: error.kind,
+            stack: error.stack,
+        })
+    })
 }
 
 pub(crate) fn force_collect() -> String {
     with_runtime(|runtime| {
-        let before = runtime.live_bytes();
-        let _ = runtime.collect_all();
-        let after = runtime.live_bytes();
-        let threshold = runtime.threshold();
+        let before = total_live_bytes(runtime);
+        let _ = collect_all(runtime);
+        let after = total_live_bytes(runtime);
+        let threshold = total_threshold(runtime);
         Ok(format!(
             "{{\"beforeBytes\":{before},\"afterBytes\":{after},\"threshold\":{threshold}}}"
         ))
@@ -866,12 +773,17 @@ fn pressure_round() -> usize {
             return 0;
         };
         let store = &runtime.store;
-        let chunk_count = runtime.page.realm.vm.chunks.len();
+        let shared = runtime.page.shared.clone();
+        let Some(mut lease) = VmLease::take(&shared) else {
+            return 0;
+        };
+        let vm = lease.vm();
+        let chunk_count = vm.chunks.len();
         for index in 1..=chunk_count {
             let Some(raw) = NonZeroU32::new(index as u32) else {
                 break;
             };
-            let _ = evict_chunk(&mut runtime.page.realm.vm.chunks, ChunkId::new(raw), store);
+            let _ = evict_chunk(&mut vm.chunks, ChunkId::new(raw), store);
         }
         SwapStore::flush(store);
         0
@@ -908,8 +820,10 @@ pub(crate) fn code_stats() -> String {
             "{{\"blocks\":0,\"blocksRun\":0,\"sourceTexts\":0,\"sourceBytes\":0,\"sourceSwappedTexts\":0,\"sourceSwappedBytes\":0,\"sourceReads\":0,\"storeFailures\":{failures},\"swappedBlocks\":0,\"swappedBytes\":0,\"bytecodeReads\":{reads},\"flushes\":{flushes},\"flushableBlocks\":0,\"forcedRounds\":0,\"packedBytes\":0,\"expandedBytes\":0,\"icBytes\":0,\"sourceMapBytes\":0,\"otherBytes\":0,\"bodiesSwapped\":0,\"bodyFaults\":{failures},\"bodyRecords\":0,\"bodyRecordBytes\":0,\"bodySkips\":0}}"
         ))
     })
-    .unwrap_or_else(|error| crate::js::wind_wasm_exports::error_report_json(&crate::js::wind_runtime::RuntimeError {
-        kind: error.kind,
-        stack: error.stack,
-    }))
+    .unwrap_or_else(|error| {
+        crate::js::wind_wasm_exports::error_report_json(&crate::js::wind_runtime::RuntimeError {
+            kind: error.kind,
+            stack: error.stack,
+        })
+    })
 }

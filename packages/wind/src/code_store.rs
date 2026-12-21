@@ -91,7 +91,6 @@ fn build_bundle(
             .and_then(|entry| entry.as_resident())
             .ok_or_else(|| corrupt("missing chunk"))?;
         let mut body = source.clone();
-        body.spans = Vec::new();
         body.name = externalize_atom(source.name, atoms, &mut atom_map, &mut bundle.atoms)?;
         body.atoms = source
             .atoms

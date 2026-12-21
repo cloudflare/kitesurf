@@ -402,6 +402,9 @@ fn set_array_length(vm: &mut Vm, id: ObjectId, value: Value) -> Result<bool, JsE
     }
     let length = number as u32;
     let header = vm.heap.header(id);
+    if !super::reflect_api::is_array_length_writable(vm, header) {
+        return Ok(false);
+    }
     if length > super::MAX_DENSE_ARRAY_LEN || header.shape == ShapeId::DICT {
         let aux = crate::builtins::reflect::ensure_dict(vm, id)?;
         let atom = vm.atoms.intern("length");

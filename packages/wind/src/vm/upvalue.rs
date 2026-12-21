@@ -151,8 +151,10 @@ pub(crate) fn create_closure(
         .ok_or_else(|| {
             JsError::new(ErrorKind::InternalError, "closure child index out of range")
         })?;
-    let child_flags = resident_body(vm, child_chunk)?.flags;
-    let descriptors = resident_body(vm, child_chunk)?.upvalues.clone();
+    let child_body = resident_body(vm, child_chunk)?;
+    let child_flags = child_body.flags;
+    let child_name = child_body.name;
+    let descriptors = child_body.upvalues.clone();
     let base = vm.enter_roots();
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
@@ -170,6 +172,20 @@ pub(crate) fn create_closure(
     let mut patched = vm.heap.header(object);
     patched.payload = u64::from(index);
     vm.heap.set_header(object, &patched);
+    if !child_name.is_invalid() {
+        let name_atom = vm.atoms.intern("name");
+        let text = vm.atoms.resolve(child_name).unwrap_or("").to_owned();
+        let string_id = vm.heap.strings.intern_str(&text);
+        let name_value = Value::from_string(string_id);
+        vm.heap.roots.push(name_value);
+        define_plain_property(
+            vm,
+            object,
+            name_atom,
+            name_value,
+            crate::shape::PropertyFlags::CONFIGURABLE,
+        );
+    }
     let skip_proto = child_flags.has(crate::compiler::bytecode::ChunkFlags::ARROW)
         || child_flags.has(crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR)
         || child_flags.has(crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR);

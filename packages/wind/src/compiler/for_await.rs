@@ -545,15 +545,33 @@ impl<'a> Compiler<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::eval_fresh;
+    use crate::{DefaultHost, eval_fresh};
 
     fn run(source: &str) -> String {
         eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
     }
 
+    fn run_settled(setup: &str, expr: &str) -> String {
+        let mut realm = crate::Realm::new().expect("realm");
+        let mut host = DefaultHost;
+        realm
+            .vm
+            .eval_source(setup, &mut host)
+            .unwrap_or_else(|e| panic!("{setup}: {e}"));
+        crate::builtins::promise::drain_microtasks(&mut realm.vm, &mut host, 1024).expect("drain");
+        let val = realm
+            .vm
+            .eval_source(expr, &mut host)
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        let text = crate::vm::ops::to_string_value(&mut realm.vm, val).expect("toString");
+        let id = text.as_string().expect("string");
+        String::from_utf16_lossy(&realm.vm.heap.string_code_units(id))
+    }
+
     #[test]
     fn for_await_consumes_async_iterator() {
-        let result = run(r#"
+        let result = run_settled(
+            r#"
             var result = "";
             var iterable = {};
             iterable[Symbol.asyncIterator] = function () {
@@ -569,14 +587,16 @@ mod tests {
               result = out.join(",");
             }
             f();
-            result;
-            "#);
+            "#,
+            "result",
+        );
         assert_eq!(result, "10,20");
     }
 
     #[test]
     fn for_await_awaits_sync_iterator_values() {
-        let result = run(r#"
+        let result = run_settled(
+            r#"
             var result = "";
             async function f() {
               var out = [];
@@ -584,14 +604,16 @@ mod tests {
               result = out.join(",");
             }
             f();
-            result;
-            "#);
+            "#,
+            "result",
+        );
         assert_eq!(result, "1,2");
     }
 
     #[test]
     fn for_await_rejects_non_object_next_result() {
-        let result = run(r#"
+        let result = run_settled(
+            r#"
             var result = "";
             var iterable = {};
             iterable[Symbol.asyncIterator] = function () {
@@ -605,14 +627,16 @@ mod tests {
               }
             }
             f();
-            result;
-            "#);
+            "#,
+            "result",
+        );
         assert_eq!(result, "TypeError:true");
     }
 
     #[test]
     fn for_await_break_stops_iteration() {
-        let result = run(r#"
+        let result = run_settled(
+            r#"
             var result = "";
             async function f() {
               var out = [];
@@ -623,8 +647,9 @@ mod tests {
               result = out.join(",");
             }
             f();
-            result;
-            "#);
+            "#,
+            "result",
+        );
         assert_eq!(result, "1");
     }
 
@@ -700,7 +725,8 @@ mod tests {
 
     #[test]
     fn for_await_closes_async_iterator_on_break() {
-        let result = run(r#"
+        let result = run_settled(
+            r#"
             var closes = 0;
             var iterator = {
               next: function () { return Promise.resolve({ done: false, value: 1 }); },
@@ -712,8 +738,9 @@ mod tests {
               for await (var x of iterable) break;
             }
             f();
-            String(closes);
-            "#);
+            "#,
+            "String(closes)",
+        );
         assert_eq!(result, "1");
     }
 
@@ -737,7 +764,8 @@ mod tests {
 
     #[test]
     fn for_await_null_return_method_is_forwarded() {
-        let result = run(r#"
+        let result = run_settled(
+            r#"
             var gets = 0;
             var iterator = {
               next: function () { return Promise.resolve({ done: false, value: 1 }); },
@@ -749,8 +777,9 @@ mod tests {
               for await (var x of iterable) break;
             }
             f();
-            String(gets);
-            "#);
+            "#,
+            "String(gets)",
+        );
         assert_eq!(result, "1");
     }
 }

@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Shared V8 handle table, interned key table, and active-VM reentry slot.
+//! Shared V8 handle table, interned key table, and parked-VM reentry slots.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -32,34 +32,58 @@ pub(crate) struct Shared {
     pub free: Vec<u32>,
     pub objects: js_sys::WeakMap<JsValue, JsValue>,
     pub keys: Vec<String>,
+    key_ids: HashMap<String, u32>,
     pub wind_objs: HashMap<u32, ObjectId>,
     pub proxy_handles: Vec<Option<ProxyEntry>>,
     pub proxy_by_target: js_sys::WeakMap<JsValue, JsValue>,
+    proxy_ids: js_sys::WeakMap<JsValue, JsValue>,
     pub proxy_by_value: HashMap<u64, JsValue>,
     pub proxy_handler: Option<JsValue>,
     pub v8_symbols: js_sys::Map<JsValue, JsValue>,
+    pub v8_object_proto: JsValue,
+    pub v8_array_proto: JsValue,
+    pub v8_function_proto: JsValue,
+    pub v8_error_proto: JsValue,
+}
+
+fn global_proto(name: &str) -> JsValue {
+    let global = js_sys::global();
+    js_sys::Reflect::get(&global, &JsValue::from_str(name))
+        .ok()
+        .and_then(|ctor| js_sys::Reflect::get(&ctor, &JsValue::from_str("prototype")).ok())
+        .unwrap_or(JsValue::UNDEFINED)
 }
 
 impl Shared {
     /// Builds the state for a realm whose global fallback is `target`.
     pub(crate) fn new(target: JsValue) -> SharedRef {
-        let shared = Rc::new(RefCell::new(Self {
+        let shared = Rc::new(RefCell::new(Self::empty()));
+        let handle = shared.borrow_mut().intern(&target);
+        shared.borrow_mut().global_handle = handle;
+        shared
+    }
+
+    fn empty() -> Self {
+        Self {
             _hash_seed: super::prng::page_hash_seed(),
             global_handle: 0,
             entries: vec![None],
             free: Vec::new(),
             objects: js_sys::WeakMap::new_typed(),
             keys: Vec::new(),
+            key_ids: HashMap::new(),
             wind_objs: HashMap::new(),
             proxy_handles: vec![None],
             proxy_by_target: js_sys::WeakMap::new_typed(),
+            proxy_ids: js_sys::WeakMap::new_typed(),
             proxy_by_value: HashMap::new(),
             proxy_handler: None,
             v8_symbols: js_sys::Map::new_typed(),
-        }));
-        let handle = shared.borrow_mut().intern(&target);
-        shared.borrow_mut().global_handle = handle;
-        shared
+            v8_object_proto: global_proto("Object"),
+            v8_array_proto: global_proto("Array"),
+            v8_function_proto: global_proto("Function"),
+            v8_error_proto: global_proto("Error"),
+        }
     }
 
     fn alloc_slot(&mut self) -> u32 {
@@ -116,13 +140,15 @@ impl Shared {
         self.wind_objs.remove(&raw);
     }
 
-    /// Interns an atom text under a bridge key id.
-    pub(crate) fn key_set(&mut self, key_id: u32, key: &str) {
-        let index = (key_id as usize).saturating_sub(1);
-        if self.keys.len() <= index {
-            self.keys.resize(index + 1, String::new());
+    /// Interns property key text and returns its stable bridge id.
+    pub(crate) fn intern_key(&mut self, key: &str) -> u32 {
+        if let Some(&id) = self.key_ids.get(key) {
+            return id;
         }
-        self.keys[index] = key.to_owned();
+        let id = self.keys.len() as u32 + 1;
+        self.keys.push(key.to_owned());
+        self.key_ids.insert(key.to_owned(), id);
+        id
     }
 
     /// Returns the text interned under a bridge key id.
@@ -132,13 +158,20 @@ impl Shared {
     }
 
     /// Registers a Wind value behind a fresh proxy id and returns the id.
-    pub(crate) fn add_proxy(&mut self, value: Value, target: &JsValue) -> u32 {
+    pub(crate) fn add_proxy(&mut self, value: Value, target: &JsValue, proxy: &JsValue) -> u32 {
         let id = self.proxy_handles.len() as u32;
         self.proxy_handles.push(Some(ProxyEntry { value }));
-        self.proxy_by_target
-            .set(target, &JsValue::from_f64(f64::from(id)));
-        self.proxy_by_value.insert(value.to_bits(), target.clone());
+        let id_js = JsValue::from_f64(f64::from(id));
+        self.proxy_by_target.set(target, &id_js);
+        self.proxy_ids.set(proxy, &id_js);
+        self.proxy_by_value.insert(value.to_bits(), proxy.clone());
         id
+    }
+
+    /// Returns the Wind value behind a proxy object minted by this bridge.
+    pub(crate) fn proxy_wind_value(&self, value: &JsValue) -> Option<Value> {
+        let id = self.proxy_ids.get(value).as_f64()? as u32;
+        self.proxy_value(id)
     }
 
     /// Returns the Wind value stored behind a proxy id.
@@ -152,80 +185,117 @@ impl Shared {
 
 impl Default for Shared {
     fn default() -> Self {
-        Self {
-            _hash_seed: super::prng::page_hash_seed(),
-            global_handle: 0,
-            entries: vec![None],
-            free: Vec::new(),
-            objects: js_sys::WeakMap::new_typed(),
-            keys: Vec::new(),
-            wind_objs: HashMap::new(),
-            proxy_handles: vec![None],
-            proxy_by_target: js_sys::WeakMap::new_typed(),
-            proxy_by_value: HashMap::new(),
-            proxy_handler: None,
-            v8_symbols: js_sys::Map::new_typed(),
+        Self::empty()
+    }
+}
+
+struct ParkedVm {
+    shared: SharedRef,
+    vm: Vm,
+}
+
+thread_local! {
+    static PARKED_VMS: RefCell<Vec<ParkedVm>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Makes `vm` available to V8 callbacks for a realm's shared state.
+pub(crate) fn return_parked_vm(vm: Vm, shared: &SharedRef) {
+    PARKED_VMS.with(|slot| {
+        let mut stack = slot.borrow_mut();
+        debug_assert!(
+            !stack
+                .iter()
+                .any(|parked| Rc::ptr_eq(&parked.shared, shared)),
+            "VM parked twice for one realm"
+        );
+        stack.push(ParkedVm {
+            shared: shared.clone(),
+            vm,
+        });
+    });
+}
+
+/// Removes the parked Vm belonging to `shared`, if any.
+pub(crate) fn take_parked_vm(shared: &SharedRef) -> Option<Vm> {
+    PARKED_VMS.with(|slot| {
+        let mut stack = slot.borrow_mut();
+        let index = stack
+            .iter()
+            .rposition(|parked| Rc::ptr_eq(&parked.shared, shared))?;
+        Some(stack.remove(index).vm)
+    })
+}
+
+/// Drops a parked Vm when its realm is released.
+pub(crate) fn discard_parked_vm(shared: &SharedRef) {
+    PARKED_VMS.with(|slot| {
+        slot.borrow_mut()
+            .retain(|parked| !Rc::ptr_eq(&parked.shared, shared));
+    });
+}
+
+/// Owns a Vm borrowed from the parked slot and returns it on drop.
+pub(crate) struct VmLease {
+    shared: SharedRef,
+    vm: Option<Vm>,
+}
+
+impl VmLease {
+    pub(crate) fn take(shared: &SharedRef) -> Option<Self> {
+        let vm = take_parked_vm(shared)?;
+        Some(Self {
+            shared: shared.clone(),
+            vm: Some(vm),
+        })
+    }
+
+    pub(crate) fn vm(&mut self) -> &mut Vm {
+        self.vm.as_mut().expect("VmLease holds a Vm")
+    }
+
+    pub(crate) fn vm_ref(&self) -> &Vm {
+        self.vm.as_ref().expect("VmLease holds a Vm")
+    }
+}
+
+impl Drop for VmLease {
+    fn drop(&mut self) {
+        if let Some(vm) = self.vm.take() {
+            return_parked_vm(vm, &self.shared);
         }
     }
 }
 
-thread_local! {
-    static ACTIVE_VM: RefCell<Option<Vm>> = const { RefCell::new(None) };
-}
-
-/// Parks `vm` in the thread-local slot so V8 callbacks can reenter it.
-pub(crate) fn park_vm(vm: Vm) -> bool {
-    ACTIVE_VM.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_some() {
-            return false;
-        }
-        *slot = Some(vm);
-        true
-    })
-}
-
-/// Removes the parked Vm, if any.
-pub(crate) fn take_active_vm() -> Option<Vm> {
-    ACTIVE_VM.with(|slot| slot.borrow_mut().take())
-}
-
-/// Restores a Vm previously taken with `take_active_vm`.
-pub(crate) fn return_active_vm(vm: Vm) {
-    ACTIVE_VM.with(|slot| *slot.borrow_mut() = Some(vm));
-}
-
-/// Moves the live Vm into the active slot for the duration of a V8 call.
+/// Moves the live Vm into the parked slot for the duration of a V8 call.
 pub(crate) struct VmSwap<'a> {
     vm: &'a mut Vm,
+    shared: SharedRef,
 }
 
 impl<'a> VmSwap<'a> {
-    pub(crate) fn enter(vm: &'a mut Vm) -> Self {
+    pub(crate) fn enter(vm: &'a mut Vm, shared: SharedRef) -> Self {
         let real = std::mem::replace(vm, Vm::new());
-        ACTIVE_VM.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            debug_assert!(slot.is_none(), "active Vm nested without a take");
-            *slot = Some(real);
-        });
-        Self { vm }
+        return_parked_vm(real, &shared);
+        Self { vm, shared }
     }
 }
 
 impl Drop for VmSwap<'_> {
     fn drop(&mut self) {
-        if let Some(real) = take_active_vm() {
+        if let Some(real) = take_parked_vm(&self.shared) {
             *self.vm = real;
         }
     }
 }
 
 /// Runs `run` with the parked Vm, or returns `fallback` when no Vm is parked.
-pub(crate) fn with_active_vm<T>(fallback: T, run: impl FnOnce(&mut Vm) -> T) -> T {
-    let Some(mut vm) = take_active_vm() else {
+pub(crate) fn with_active_vm<T>(
+    shared: &SharedRef,
+    fallback: T,
+    run: impl FnOnce(&mut Vm) -> T,
+) -> T {
+    let Some(mut lease) = VmLease::take(shared) else {
         return fallback;
     };
-    let result = run(&mut vm);
-    return_active_vm(vm);
-    result
+    run(lease.vm())
 }

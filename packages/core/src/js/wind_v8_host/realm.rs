@@ -1,0 +1,164 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Realm handles, parked-VM borrowing, and shared Wind evaluation helpers.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use wasm_bindgen::JsValue;
+use wind::code_store::{CodeStore, load_bundle_into_vm};
+use wind::error::JsError;
+use wind::host::HostHandle;
+use wind::realm::RealmSnapshot;
+use wind::value::Value;
+use wind::vm::Vm;
+
+use super::backend::V8Host;
+use super::convert::{v8_to_wind, wind_to_v8};
+use super::handles::{SharedRef, VmLease, VmSwap, return_parked_vm};
+use super::runtime::RuntimeError;
+use crate::js::wind_bridge::WindBridgeHost;
+use crate::js::wind_wasm_exports::by_value_envelope;
+
+const MICROTASK_STEPS: usize = 4096;
+
+pub(crate) struct V8Realm {
+    pub host: WindBridgeHost<V8Host>,
+    pub shared: SharedRef,
+    pub code: CodeStore,
+}
+
+#[derive(Clone)]
+pub(crate) struct RealmHandle {
+    pub shared: SharedRef,
+    pub inner: Rc<RefCell<V8Realm>>,
+}
+
+/// Builds a page or frame realm and parks its Vm for V8 callbacks.
+pub(crate) fn build_realm(target: JsValue) -> Result<RealmHandle, RuntimeError> {
+    let snapshot = RealmSnapshot::shared().map_err(|error| RuntimeError::from_js(&error, None))?;
+    let mut realm = snapshot.instantiate();
+    let backend = V8Host::new(target);
+    let shared = backend.shared().clone();
+    let host = WindBridgeHost::new(backend);
+    let handle = shared.borrow().global_handle;
+    let global = realm.vm.alloc_host_object(HostHandle::new(handle), false);
+    if let Some(id) = global.as_object() {
+        realm.vm.global_object = Some(id);
+        let atom = realm.vm.atoms.intern("globalThis");
+        realm.vm.declare_global(atom, global, true);
+    }
+    return_parked_vm(realm.vm, &shared);
+    let inner = V8Realm {
+        host,
+        shared: shared.clone(),
+        code: CodeStore::default(),
+    };
+    Ok(RealmHandle {
+        shared,
+        inner: Rc::new(RefCell::new(inner)),
+    })
+}
+
+/// Runs `run` on a realm's Vm and host, using a fresh host on reentry.
+pub(crate) fn with_realm<T>(
+    handle: &RealmHandle,
+    run: impl FnOnce(
+        &mut Vm,
+        &mut WindBridgeHost<V8Host>,
+        &SharedRef,
+        Option<&mut CodeStore>,
+    ) -> Result<T, RuntimeError>,
+) -> Result<T, RuntimeError> {
+    if let Ok(mut realm) = handle.inner.try_borrow_mut() {
+        let V8Realm { host, shared, code } = &mut *realm;
+        let mut lease = VmLease::take(shared).ok_or_else(RuntimeError::busy)?;
+        return run(lease.vm(), host, shared, Some(code));
+    }
+    let shared = handle.shared.clone();
+    let mut lease = VmLease::take(&shared).ok_or_else(RuntimeError::busy)?;
+    let mut host = WindBridgeHost::new(V8Host::from_shared(shared.clone()));
+    run(lease.vm(), &mut host, &shared, None)
+}
+
+/// Compiles and runs `source` in `vm`, falling back to direct compilation.
+pub(crate) fn eval_source_in(
+    vm: &mut Vm,
+    host: &mut WindBridgeHost<V8Host>,
+    code: Option<&mut CodeStore>,
+    source: &str,
+    is_module: bool,
+) -> Result<Value, JsError> {
+    let cached = if let Some(store) = code {
+        match store.get_or_compile(source, is_module) {
+            Ok(bundle) => load_bundle_into_vm(&bundle, vm).ok(),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let value = match cached {
+        Some(chunk) => {
+            let this = vm
+                .global_object
+                .map_or(Value::UNDEFINED, Value::from_object);
+            vm.execute_chunk(chunk, this, &[], host)?
+        }
+        None => eval_direct(vm, host, source, is_module)?,
+    };
+    drain_in(vm, host)?;
+    Ok(value)
+}
+
+fn eval_direct(
+    vm: &mut Vm,
+    host: &mut WindBridgeHost<V8Host>,
+    source: &str,
+    is_module: bool,
+) -> Result<Value, JsError> {
+    if !is_module {
+        return vm.eval_source(source, host);
+    }
+    let this = vm
+        .global_object
+        .map_or(Value::UNDEFINED, Value::from_object);
+    let program = wind::parser::parse_module(source, &mut vm.atoms)?;
+    let chunk =
+        wind::compiler::compile_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?;
+    vm.execute_chunk(chunk, this, &[], host)
+}
+
+/// Drains queued microtasks on `vm`.
+pub(crate) fn drain_in(vm: &mut Vm, host: &mut WindBridgeHost<V8Host>) -> Result<usize, JsError> {
+    wind::builtins::promise::drain_microtasks(vm, host, MICROTASK_STEPS)
+}
+
+pub(crate) fn convert_out(vm: &mut Vm, shared: &SharedRef, value: Value) -> JsValue {
+    wind_to_v8(vm, shared, value)
+}
+
+pub(crate) fn convert_in(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value {
+    v8_to_wind(vm, shared, value)
+}
+
+/// Converts a Wind value into a CDP result, stringifying when `by_value`.
+pub(crate) fn marshal_in(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    value: Value,
+    by_value: bool,
+) -> Result<JsValue, RuntimeError> {
+    let v8 = convert_out(vm, shared, value);
+    if !by_value {
+        return Ok(v8);
+    }
+    let json = {
+        let _swap = VmSwap::enter(vm, shared.clone());
+        js_sys::JSON::stringify(&v8)
+    }
+    .map_err(|error| RuntimeError::from_v8(&error))?;
+    let text = JsValue::from(json).as_string();
+    Ok(JsValue::from_str(&by_value_envelope(text.as_deref())))
+}

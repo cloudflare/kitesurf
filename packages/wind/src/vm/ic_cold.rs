@@ -718,11 +718,11 @@ fn chunk_atom(vm: &Vm, chunk: ChunkId, index: u16) -> Result<crate::atom::Atom, 
 
 fn get_global_value(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     atom: crate::atom::Atom,
     instr_pc: u32,
 ) -> Result<Value, OpResult> {
-    let mut host = crate::DefaultHost;
-    match super::cold_ops::lookup_global(vm, &mut host, atom) {
+    match super::cold_ops::lookup_global(vm, host, atom) {
         Ok(super::cold_ops::GlobalLookup::Value(value)) => Ok(value),
         Ok(super::cold_ops::GlobalLookup::Tdz) => {
             let error = super::cold_ops::tdz_error(vm, atom);
@@ -742,6 +742,7 @@ fn get_global_value(
 
 pub(crate) fn get_global_ic(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     chunk: ChunkId,
     atom_index: u16,
     instr_pc: u32,
@@ -750,7 +751,7 @@ pub(crate) fn get_global_ic(
         Ok(atom) => atom,
         Err(error) => return exception::raise_error(vm, instr_pc, error),
     };
-    match get_global_value(vm, atom, instr_pc) {
+    match get_global_value(vm, host, atom, instr_pc) {
         Ok(value) => OpResult::Value(value),
         Err(result) => result,
     }

@@ -12,7 +12,7 @@ use wind::host::{HostHandle, PropDesc, RejectionOp};
 use wind::value::{ObjectId, StringId, Value};
 use wind::vm::{Vm, get_property};
 
-use super::convert::{host_object_value, v8_to_wind, wind_to_v8};
+use super::convert::{v8_to_wind, wind_to_v8};
 use super::handles::{Shared, SharedRef, VmSwap};
 use super::prng;
 use crate::js::wind_bridge::{HostOwnDesc, HostOwnKeys, HostPropInfo, V8HostCallbacks};
@@ -139,13 +139,13 @@ fn prop_info(shared: &SharedRef, value: &JsValue, descriptor: &Option<JsValue>) 
 
 fn get_v8_property(
     vm: &mut Vm,
+    shared: &SharedRef,
     target: &JsValue,
     key: &JsValue,
 ) -> Result<(JsValue, Option<JsValue>), JsError> {
-    let desc = own_descriptor(target, key);
-    let value = {
-        let _swap = VmSwap::enter(vm);
-        Reflect::get(target, key)
+    let (desc, value) = {
+        let _swap = VmSwap::enter(vm, shared.clone());
+        (own_descriptor(target, key), Reflect::get(target, key))
     };
     value
         .map(|value| (value, desc))
@@ -153,8 +153,8 @@ fn get_v8_property(
 }
 
 impl V8HostCallbacks for V8Host {
-    fn key_set(&mut self, key_id: u32, key: &str) {
-        self.shared.borrow_mut().key_set(key_id, key);
+    fn intern_key(&mut self, key: &str) -> u32 {
+        self.shared.borrow_mut().intern_key(key)
     }
 
     fn intern_string(&mut self, vm: &mut Vm, units: &[u16]) -> Value {
@@ -171,7 +171,8 @@ impl V8HostCallbacks for V8Host {
         let Some(value) = self.value(slot) else {
             return Value::UNDEFINED;
         };
-        host_object_value(vm, &self.shared, &value, true)
+        let shared = self.shared.clone();
+        v8_to_wind(vm, &shared, &value)
     }
 
     fn get_prop(
@@ -201,9 +202,10 @@ impl V8HostCallbacks for V8Host {
             return Ok((Value::UNDEFINED, HostPropInfo::default()));
         };
         let key_js = JsValue::from_str(&key);
-        let (value_js, desc) = get_v8_property(vm, &target, &key_js)?;
-        let info = prop_info(&self.shared, &value_js, &desc);
-        let value = v8_to_wind(vm, &self.shared, &value_js);
+        let shared = self.shared.clone();
+        let (value_js, desc) = get_v8_property(vm, &shared, &target, &key_js)?;
+        let info = prop_info(&shared, &value_js, &desc);
+        let value = v8_to_wind(vm, &shared, &value_js);
         Ok((value, info))
     }
 
@@ -220,8 +222,9 @@ impl V8HostCallbacks for V8Host {
             return Ok(Value::UNDEFINED);
         };
         let key_js = wind_key_value(vm, &self.shared, key);
-        let (value_js, _) = get_v8_property(vm, &target, &key_js)?;
-        Ok(v8_to_wind(vm, &self.shared, &value_js))
+        let shared = self.shared.clone();
+        let (value_js, _) = get_v8_property(vm, &shared, &target, &key_js)?;
+        Ok(v8_to_wind(vm, &shared, &value_js))
     }
 
     fn set_prop(
@@ -240,7 +243,7 @@ impl V8HostCallbacks for V8Host {
         let key_js = JsValue::from_str(&key);
         let value_js = wind_to_v8(vm, &self.shared, value);
         let result = {
-            let _swap = VmSwap::enter(vm);
+            let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::set(&target, &key_js, &value_js)
         };
         result.map_err(|error| v8_error_to_wind(&error))
@@ -251,8 +254,9 @@ impl V8HostCallbacks for V8Host {
             return Ok(Value::UNDEFINED);
         };
         let key = JsValue::from_f64(f64::from(idx));
-        let (value_js, _) = get_v8_property(vm, &target, &key)?;
-        Ok(v8_to_wind(vm, &self.shared, &value_js))
+        let shared = self.shared.clone();
+        let (value_js, _) = get_v8_property(vm, &shared, &target, &key)?;
+        Ok(v8_to_wind(vm, &shared, &value_js))
     }
 
     fn set_elem(
@@ -268,7 +272,7 @@ impl V8HostCallbacks for V8Host {
         let key = JsValue::from_f64(f64::from(idx));
         let value_js = wind_to_v8(vm, &self.shared, value);
         let result = {
-            let _swap = VmSwap::enter(vm);
+            let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::set(&target, &key, &value_js)
         };
         result.map_err(|error| v8_error_to_wind(&error))
@@ -294,7 +298,7 @@ impl V8HostCallbacks for V8Host {
             array.push(&wind_to_v8(vm, &self.shared, arg));
         }
         let result = {
-            let _swap = VmSwap::enter(vm);
+            let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::apply(&function, &this_js, &array)
         };
         match result {
@@ -316,7 +320,7 @@ impl V8HostCallbacks for V8Host {
             array.push(&wind_to_v8(vm, &self.shared, arg));
         }
         let result = {
-            let _swap = VmSwap::enter(vm);
+            let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::construct(&function, &array)
         };
         match result {
@@ -338,7 +342,7 @@ impl V8HostCallbacks for V8Host {
             }
         }
         let result = {
-            let _swap = VmSwap::enter(vm);
+            let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::has(&target, &key_js)
         };
         result.map_err(|error| v8_error_to_wind(&error))
@@ -353,7 +357,7 @@ impl V8HostCallbacks for V8Host {
         };
         let key_js = wind_key_value(vm, &self.shared, key);
         let result = {
-            let _swap = VmSwap::enter(vm);
+            let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::delete_property(object, &key_js)
         };
         result.map_err(|error| v8_error_to_wind(&error))
@@ -367,20 +371,25 @@ impl V8HostCallbacks for V8Host {
             });
         };
         let keys = {
-            let _swap = VmSwap::enter(vm);
+            let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::own_keys(&target)
         };
         let keys = keys.map_err(|error| v8_error_to_wind(&error))?;
-        let mut kept = Vec::new();
-        for index in 0..keys.length() {
-            let key = keys.get(index);
-            if key.as_string().is_some() && own_descriptor(&target, &key).is_some() {
-                kept.push(key);
+        let kept = {
+            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let mut kept = Vec::new();
+            for index in 0..keys.length() {
+                let key = keys.get(index);
+                if key.as_string().is_some() && own_descriptor(&target, &key).is_some() {
+                    kept.push(key);
+                }
             }
-        }
+            kept
+        };
+        let shared = self.shared.clone();
         let mut out = Vec::with_capacity(kept.len());
         for key in kept {
-            out.push(v8_to_wind(vm, &self.shared, &key));
+            out.push(v8_to_wind(vm, &shared, &key));
         }
         Ok(HostOwnKeys {
             keys: out,
@@ -396,7 +405,10 @@ impl V8HostCallbacks for V8Host {
             });
         };
         let key_js = wind_key_value(vm, &self.shared, key);
-        let desc = own_descriptor(&target, &key_js);
+        let desc = {
+            let _swap = VmSwap::enter(vm, self.shared.clone());
+            own_descriptor(&target, &key_js)
+        };
         let Some(desc) = desc else {
             return Ok(HostOwnDesc {
                 desc: None,
@@ -443,7 +455,7 @@ impl V8HostCallbacks for V8Host {
         set_bool_field(&descriptor, "enumerable", desc.enumerable);
         set_bool_field(&descriptor, "configurable", desc.configurable);
         let result = {
-            let _swap = VmSwap::enter(vm);
+            let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::define_property(object, &key_js, &descriptor)
         };
         result.map_err(|error| v8_error_to_wind(&error))
@@ -454,11 +466,12 @@ impl V8HostCallbacks for V8Host {
             return Ok(None);
         };
         let proto = {
-            let _swap = VmSwap::enter(vm);
+            let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::get_prototype_of(&target)
         };
         let proto = proto.map_err(|error| v8_error_to_wind(&error))?;
-        let value = v8_to_wind(vm, &self.shared, &JsValue::from(proto));
+        let shared = self.shared.clone();
+        let value = v8_to_wind(vm, &shared, &JsValue::from(proto));
         Ok(value.as_object())
     }
 
@@ -478,7 +491,7 @@ impl V8HostCallbacks for V8Host {
             wind_to_v8(vm, &self.shared, Value::from_object(id))
         });
         let result = {
-            let _swap = VmSwap::enter(vm);
+            let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::set_prototype_of(object, &proto_js)
         };
         result.map_err(|error| v8_error_to_wind(&error))
@@ -492,7 +505,7 @@ impl V8HostCallbacks for V8Host {
             return Ok(false);
         };
         let result = {
-            let _swap = VmSwap::enter(vm);
+            let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::is_extensible(object)
         };
         result.map_err(|error| v8_error_to_wind(&error))
@@ -522,7 +535,8 @@ impl V8HostCallbacks for V8Host {
         let reason_v8 = wind_to_v8(vm, &self.shared, reason);
         let promise_v8 = wind_to_v8(vm, &self.shared, Value::from_object(promise));
         let kind = if unhandled { "unhandled" } else { "handled" };
-        super::runtime::fire_rejection(kind, promise_v8, reason_v8);
+        let shared = self.shared.clone();
+        super::runtime::fire_rejection(vm, &shared, kind, promise_v8, reason_v8);
     }
 
     fn now_ms(&self) -> f64 {

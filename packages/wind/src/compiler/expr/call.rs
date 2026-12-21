@@ -466,6 +466,16 @@ mod tests {
     }
 
     #[test]
+    fn optional_chain_method_calls_preserve_receiver() {
+        let source = "const box = { v: 10, inner() { return { w: this.v, get(k) { return this.w + k } } } }; \
+                      [box.inner()?.get(5), box?.inner()?.get?.(7), box.missing?.()].join(',')";
+        assert_eq!(
+            eval_fresh(source).expect("optional chain receiver"),
+            "15,17,"
+        );
+    }
+
+    #[test]
     fn computed_method_call_spread_preserves_receiver() {
         let source = "const o = { a: 7, f(x, y) { return this.a + ':' + x + ':' + y } }; \
                       const k = 'f'; o[k](...[2, 3])";

@@ -17,7 +17,7 @@ use wind::code_store::{
 use wind::error::{ErrorKind, JsError};
 use wind::host::{HostHandle, HostHooks};
 use wind::realm::{Realm, RealmSnapshot};
-use wind::value::Value;
+use wind::value::{ChunkId, Value};
 use wind::vm::{NativeFnPtr, Vm};
 
 /// Default maximum microtasks drained per evaluation.
@@ -319,8 +319,15 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
     }
 
     fn eval_script_inner(&mut self, source: &str, is_module: bool) -> Result<Value, JsError> {
-        let bundle = self.code.get_or_compile(source, is_module)?;
-        let chunk = load_bundle_into_vm(&bundle, &mut self.realm.vm)?;
+        let cached = self
+            .code
+            .get_or_compile(source, is_module)
+            .ok()
+            .and_then(|bundle| load_bundle_into_vm(&bundle, &mut self.realm.vm).ok());
+        let chunk = match cached {
+            Some(chunk) => chunk,
+            None => self.compile_direct(source, is_module)?,
+        };
         let this = self
             .realm
             .vm
@@ -333,6 +340,29 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
         let steps = self.drain_microtasks_inner()?;
         self.stats.microtask_steps = steps;
         Ok(value)
+    }
+
+    fn compile_direct(&mut self, source: &str, is_module: bool) -> Result<ChunkId, JsError> {
+        let vm = &mut self.realm.vm;
+        if is_module {
+            let program = wind::parser::parse_module(source, &mut vm.atoms)?;
+            return wind::compiler::compile_module(
+                &program,
+                &mut vm.heap,
+                &mut vm.atoms,
+                &mut vm.chunks,
+            );
+        }
+        if let Some(result) = wind::compiler::single_pass::try_compile_script_single_pass(
+            source,
+            &mut vm.heap,
+            &mut vm.atoms,
+            &mut vm.chunks,
+        ) {
+            return result;
+        }
+        let program = wind::parser::parse_script(source, &mut vm.atoms, false)?;
+        wind::compiler::compile_script(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks, false)
     }
 
     fn drain_microtasks_inner(&mut self) -> Result<usize, JsError> {

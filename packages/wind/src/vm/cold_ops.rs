@@ -813,9 +813,18 @@ fn run_ext(
                 }
             }
         }
-        ExtOp::Yield | ExtOp::YieldStar => {
+        ExtOp::Yield | ExtOp::YieldStar | ExtOp::Await => {
             let value = read_reg(vm, base, args.b0());
             let dest = base + usize::from(args.reg0());
+            if op == ExtOp::Await && !iter::is_async_fn_frame(vm) {
+                return match await_value(vm, host, value) {
+                    Ok(v) => {
+                        set_dest(vm, dest, v);
+                        ExtOutcome::Continue
+                    }
+                    Err(error) => error_outcome(vm, instr_pc, error),
+                };
+            }
             iter::handle_yield(
                 vm,
                 host,
@@ -825,16 +834,6 @@ fn run_ext(
                 op == ExtOp::YieldStar,
                 instr_pc,
             )
-        }
-        ExtOp::Await => {
-            let value = read_reg(vm, base, args.b0());
-            match await_value(vm, host, value) {
-                Ok(value) => {
-                    set_dest(vm, base + usize::from(args.reg0()), value);
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
         }
         ExtOp::CallSpread => call_spread(vm, host, base, args, false, instr_pc),
         ExtOp::ConstructSpread => call_spread(vm, host, base, args, true, instr_pc),

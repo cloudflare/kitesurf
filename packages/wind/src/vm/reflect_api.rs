@@ -1,0 +1,105 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Public VM reflection helpers for host bridges (define, delete, has, keys, extensibility).
+
+use crate::builtins::object::{Desc, KeyKind, define_own, key_kind, property_key_atom};
+use crate::builtins::reflect::{
+    object_delete, object_has, object_is_extensible, object_own_keys, object_prevent_extensions,
+};
+use crate::error::{ErrorKind, JsError};
+use crate::host::{HostHooks, PropDesc};
+use crate::value::Value;
+
+use super::Vm;
+
+/// Defines or updates an own property on `target` using ordinary/exotic JS semantics.
+pub fn define_own_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+    desc: &PropDesc,
+) -> Result<bool, JsError> {
+    let Some(id) = target.as_object() else {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "target is not an object",
+        ));
+    };
+    let kind: KeyKind = key_kind(vm, key)?;
+    let internal = Desc {
+        value: desc.value,
+        writable: desc.writable,
+        get: desc.get,
+        set: desc.set,
+        enumerable: desc.enumerable,
+        configurable: desc.configurable,
+    };
+    define_own(vm, host, id, kind, &internal)
+}
+
+/// Deletes an own property (string, index, or symbol) from `target`.
+pub fn delete_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+) -> Result<bool, JsError> {
+    let atom = property_key_atom(vm, key)?;
+    object_delete(vm, host, target, atom)
+}
+
+/// Returns whether `target` or its prototype chain has property `key` (string, index, or symbol).
+pub fn has_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+) -> Result<bool, JsError> {
+    let atom = property_key_atom(vm, key)?;
+    object_has(vm, host, target, atom)
+}
+
+/// Returns all own property keys (indices, strings, and symbols) of `target`.
+pub fn own_property_keys(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+) -> Result<Vec<Value>, JsError> {
+    object_own_keys(vm, host, target)
+}
+
+/// Returns whether `target` is extensible.
+pub fn is_extensible(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+) -> Result<bool, JsError> {
+    object_is_extensible(vm, host, target)
+}
+
+/// Prevents further extensions on `target`.
+pub fn prevent_extensions(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+) -> Result<bool, JsError> {
+    object_prevent_extensions(vm, host, target)
+}
+
+pub(super) fn is_array_length_writable(vm: &mut Vm, header: crate::heap::ObjHeader) -> bool {
+    if header.flags & crate::heap::FLAG_FROZEN != 0 {
+        return false;
+    }
+    if header.shape != crate::value::ShapeId::DICT {
+        return true;
+    }
+    let atom = vm.atoms.intern("length");
+    !vm.heap
+        .dicts
+        .get_raw(header.aux)
+        .and_then(|d| d.get(atom))
+        .is_some_and(|e| !e.flags.is_writable())
+}

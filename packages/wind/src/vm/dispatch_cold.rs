@@ -934,14 +934,16 @@ pub(super) fn call_async_closure(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    if let Some(res) = super::iter::call_async_fn(vm, host, callee, this, args) {
+        return res;
+    }
     let frames_len = vm.frames.len();
     let handles_len = vm.handle_stack.len();
     super::call::push_invoke_frame(vm, callee, chunk, max_regs, strict, this, args)?;
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         loop {
-            match vm.run_u32(host) {
-                RunStep::TierUpYield => continue,
-                RunStep::Return(value) => break value,
+            if let RunStep::Return(value) = vm.run_u32(host) {
+                break value;
             }
         }
     }));
@@ -951,11 +953,9 @@ pub(super) fn call_async_closure(
             while vm.frames.len() > frames_len {
                 super::call_cold::pop_frame_after_panic(vm);
             }
-            if let Some(caller) = vm.frames.last().copied() {
-                let top = super::call::caller_top(vm, caller);
-                super::call::restore_regs(vm, top);
-            } else {
-                vm.regs.clear();
+            match vm.frames.last().copied() {
+                Some(caller) => super::call::restore_regs(vm, super::call::caller_top(vm, caller)),
+                None => vm.regs.clear(),
             }
             vm.handle_stack.truncate(handles_len);
             vm.active_frames = vm.frames.len() as u32;

@@ -751,35 +751,46 @@ impl<'a> Compiler<'a> {
                 args,
                 optional,
             } => {
-                let arena = self.arena;
-                let arg_ids = arena.expr_items(*args);
-                if *optional {
-                    self.emit_chain_node(*callee, dst, fail)?;
-                    self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, dst, fail, span);
-                    self.emit_chain_call(dst, arg_ids, span)
-                } else {
-                    let mark = self.temp_mark();
-                    let base = self.alloc_temps(2 + arg_ids.len() as u16, span)?;
-                    self.emit_chain_node(*callee, base, fail)?;
-                    self.emit_undefined(base + 1, span);
-                    for (i, &a) in arg_ids.iter().enumerate() {
-                        self.compile_expr_to(a, base + 2 + i as u8)?;
-                    }
-                    self.emit_abc(Opcode::Call, base, arg_ids.len() as u8, 0, span);
-                    self.emit_mov(dst, base, span);
-                    self.free_temps(mark);
-                    Ok(())
-                }
+                let arg_ids = self.arena.expr_items(*args);
+                self.emit_chain_call(*callee, arg_ids, *optional, dst, fail, span)
             }
             _ => self.compile_expr_to(expr, dst),
         }
     }
 
-    fn emit_chain_call(&mut self, dst: u8, arg_ids: &[ExprId], span: Span) -> Result<(), JsError> {
+    fn emit_chain_call(
+        &mut self,
+        callee: ExprId,
+        arg_ids: &[ExprId],
+        optional: bool,
+        dst: u8,
+        fail: usize,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mut inner = callee;
+        while let ExprKind::Paren { inner: next } = self.arena.expr(inner).kind {
+            inner = next;
+        }
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + arg_ids.len() as u16, span)?;
-        self.emit_mov(base, dst, span);
-        self.emit_undefined(base + 1, span);
+        if let ExprKind::Member {
+            object,
+            property,
+            optional: mem_optional,
+        } = self.arena.expr(inner).kind
+        {
+            self.emit_chain_node(object, base + 1, fail)?;
+            if mem_optional {
+                self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, base + 1, fail, span);
+            }
+            self.emit_member_on_reg(base, base + 1, property, span)?;
+        } else {
+            self.emit_chain_node(callee, base, fail)?;
+            self.emit_undefined(base + 1, span);
+        }
+        if optional {
+            self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, base, fail, span);
+        }
         for (i, &a) in arg_ids.iter().enumerate() {
             self.compile_expr_to(a, base + 2 + i as u8)?;
         }

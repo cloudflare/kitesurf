@@ -231,7 +231,7 @@ impl ModuleLoader for GraphLoader<'_> {
     }
 }
 
-struct EvalHooks<'a> {
+struct EvalHooks<'a, 'h> {
     loader: &'a mut dyn ModuleSourceLoader,
     referrers: &'a [HostEntry],
     host_base: u32,
@@ -241,9 +241,11 @@ struct EvalHooks<'a> {
     graph: &'a ModuleGraph,
     modules: &'a Modules,
     errors: ErrorList,
+    outer: Option<&'a mut (dyn HostHooks<Vm> + 'h)>,
 }
 
-fn eval_hooks<'a>(
+#[allow(clippy::too_many_arguments)]
+fn eval_hooks<'a, 'h>(
     loader: &'a mut dyn ModuleSourceLoader,
     referrers: &'a [HostEntry],
     host_base: u32,
@@ -251,7 +253,8 @@ fn eval_hooks<'a>(
     graph: &'a ModuleGraph,
     modules: &'a Modules,
     errors: ErrorList,
-) -> EvalHooks<'a> {
+    outer: Option<&'a mut (dyn HostHooks<Vm> + 'h)>,
+) -> EvalHooks<'a, 'h> {
     EvalHooks {
         loader,
         referrers,
@@ -262,6 +265,7 @@ fn eval_hooks<'a>(
         graph,
         modules,
         errors,
+        outer,
     }
 }
 
@@ -274,7 +278,7 @@ fn thrown_for(errors: &ErrorList, error: &JsError) -> Option<Value> {
         .map(|(_, value)| *value)
 }
 
-impl EvalHooks<'_> {
+impl EvalHooks<'_, '_> {
     fn entry_for(&self, raw: u32) -> Option<HostEntry> {
         let index = raw.checked_sub(self.host_base)? as usize;
         self.referrers.get(index).cloned()
@@ -294,6 +298,7 @@ impl EvalHooks<'_> {
             graph,
             modules,
             errors,
+            outer: self.outer.as_deref_mut(),
         };
         let mut host = EvalHost(vm, hooks, modules, &mut async_results);
         graph.ensure_deferred(module, &mut host)
@@ -310,8 +315,59 @@ impl EvalHooks<'_> {
     }
 }
 
-impl HostHooks<Vm> for EvalHooks<'_> {
-    fn host_call(&mut self, vm: &mut Vm, h: HostHandle, _: Value, args: &[Value]) -> Res<Value> {
+macro_rules! fwd_host {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        $(fn $name(&mut self, $($arg: $ty),*) -> $ret {
+            match self.outer.as_deref_mut() {
+                Some(o) => o.$name($($arg),*),
+                None => crate::DefaultHost.$name($($arg),*),
+            }
+        })*
+    };
+}
+
+impl HostHooks<Vm> for EvalHooks<'_, '_> {
+    fwd_host! {
+        host_get_prop(vm: &mut Vm, h: HostHandle, recv: Value, p: crate::atom::Atom) -> Res<Value>;
+        host_set_prop(vm: &mut Vm, h: HostHandle, recv: Value, p: crate::atom::Atom, v: Value) -> Res<bool>;
+        host_get_elem(vm: &mut Vm, h: HostHandle, idx: u32) -> Res<Value>;
+        host_set_elem(vm: &mut Vm, h: HostHandle, idx: u32, v: Value) -> Res<bool>;
+        host_construct(vm: &mut Vm, h: HostHandle, new_target: Value, args: &[Value]) -> Res<Value>;
+        host_get_prop_dynamic(vm: &mut Vm, h: HostHandle, recv: Value, key: Value) -> Res<Value>;
+        host_has_prop(vm: &mut Vm, h: HostHandle, key: Value) -> Res<bool>;
+        host_delete_prop(vm: &mut Vm, h: HostHandle, key: Value) -> Res<bool>;
+        host_own_keys(vm: &mut Vm, h: HostHandle) -> Res<Vec<Value>>;
+        host_get_own_prop_desc(vm: &mut Vm, h: HostHandle, key: Value) -> Res<Option<crate::host::PropDesc>>;
+        host_define_own_prop(vm: &mut Vm, h: HostHandle, key: Value, desc: crate::host::PropDesc) -> Res<bool>;
+        host_get_proto(vm: &mut Vm, h: HostHandle) -> Res<Option<crate::value::ObjectId>>;
+        host_set_proto(vm: &mut Vm, h: HostHandle, proto: Option<crate::value::ObjectId>) -> Res<bool>;
+        host_is_extensible(vm: &mut Vm, h: HostHandle) -> Res<bool>;
+        random_f64() -> f64;
+    }
+    fn host_call_method(
+        &mut self,
+        vm: &mut Vm,
+        h: HostHandle,
+        recv: Value,
+        p: crate::atom::Atom,
+        args: &[Value],
+    ) -> Option<Res<Value>> {
+        self.outer
+            .as_deref_mut()
+            .and_then(|o| o.host_call_method(vm, h, recv, p, args))
+    }
+    fn host_instanceof(&mut self, vm: &mut Vm, lhs: Value, h: HostHandle) -> Option<Res<bool>> {
+        self.outer
+            .as_deref_mut()
+            .and_then(|o| o.host_instanceof(vm, lhs, h))
+    }
+    fn now_ms(&self) -> f64 {
+        match self.outer.as_deref() {
+            Some(o) => o.now_ms(),
+            None => crate::DefaultHost.now_ms(),
+        }
+    }
+    fn host_call(&mut self, vm: &mut Vm, h: HostHandle, this: Value, args: &[Value]) -> Res<Value> {
         let raw = h.raw();
         if let Some(entry) = self.entry_for(raw) {
             return match entry {
@@ -332,6 +388,9 @@ impl HostHooks<Vm> for EvalHooks<'_> {
             .as_ref()
             .and_then(|runtime| runtime.host_entry_for(raw));
         let Some(entry) = local_entry else {
+            if let Some(outer) = self.outer.as_deref_mut() {
+                return outer.host_call(vm, h, this, args);
+            }
             return Err(err(ErrorKind::TypeError, "unknown module host hook"));
         };
         match entry {
@@ -443,14 +502,14 @@ fn promise_from_value(vm: &mut Vm, value: Value, fulfilled: bool) -> Res<Value> 
 
 type AsyncResult = (ModuleId, Option<JsError>);
 
-struct EvalHost<'a>(
+struct EvalHost<'a, 'h>(
     &'a mut Vm,
-    EvalHooks<'a>,
+    EvalHooks<'a, 'h>,
     &'a Modules,
     &'a mut Vec<AsyncResult>,
 );
 
-impl ModuleHost for EvalHost<'_> {
+impl ModuleHost for EvalHost<'_, '_> {
     fn execute(&mut self, graph: &ModuleGraph, module: ModuleId) -> Res<()> {
         let kind = self
             .2
@@ -490,8 +549,40 @@ impl ModuleRuntime {
         loader: &mut dyn ModuleSourceLoader,
         entry_url: &str,
     ) -> Res<Value> {
+        let (_, namespace) = self.evaluate_vm(
+            &mut realm.vm,
+            realm.intrinsics,
+            loader,
+            None,
+            entry_url,
+            None,
+        )?;
+        Ok(namespace)
+    }
+
+    /// Loads and evaluates a module graph into `vm` without a `Realm` wrapper.
+    pub fn load_and_evaluate_vm(
+        &mut self,
+        vm: &mut Vm,
+        intrinsics: Intrinsics,
+        loader: &mut dyn ModuleSourceLoader,
+        entry_url: &str,
+    ) -> Res<Value> {
+        let (_, namespace) = self.evaluate_vm(vm, intrinsics, loader, None, entry_url, None)?;
+        Ok(namespace)
+    }
+
+    /// Loads and evaluates a module graph into `vm`, delegating non-module host hooks to `outer`.
+    pub fn load_and_evaluate_vm_with_host(
+        &mut self,
+        vm: &mut Vm,
+        intrinsics: Intrinsics,
+        loader: &mut dyn ModuleSourceLoader,
+        outer: &mut dyn HostHooks<Vm>,
+        entry_url: &str,
+    ) -> Res<Value> {
         let (_, namespace) =
-            self.evaluate_vm(&mut realm.vm, realm.intrinsics, loader, entry_url, None)?;
+            self.evaluate_vm(vm, intrinsics, loader, Some(outer), entry_url, None)?;
         Ok(namespace)
     }
 
@@ -535,6 +626,7 @@ impl ModuleRuntime {
             &self.graph,
             &self.modules,
             errors,
+            None,
         );
         let mut host = EvalHost(vm, hooks, &self.modules, &mut async_results);
         self.graph.ensure_deferred(module, &mut host)
@@ -597,7 +689,8 @@ impl ModuleRuntime {
                 return Ok(binding.value);
             }
         }
-        let (_, namespace) = self.evaluate_vm(vm, intrinsics, loader, &url, mod_type.as_deref())?;
+        let (_, namespace) =
+            self.evaluate_vm(vm, intrinsics, loader, None, &url, mod_type.as_deref())?;
         Ok(namespace)
     }
 
@@ -620,6 +713,7 @@ impl ModuleRuntime {
         vm: &mut Vm,
         intrinsics: Intrinsics,
         loader: &mut dyn ModuleSourceLoader,
+        mut outer: Option<&mut dyn HostHooks<Vm>>,
         url: &str,
         mod_type: Option<&str>,
     ) -> Res<(ModuleId, Value)> {
@@ -654,6 +748,7 @@ impl ModuleRuntime {
                 &self.graph,
                 &self.modules,
                 Rc::clone(&errors),
+                outer.as_deref_mut(),
             );
             let mut host = EvalHost(vm, hooks, &self.modules, &mut async_results);
             self.graph.evaluate(id, &mut host)?;
@@ -672,6 +767,7 @@ impl ModuleRuntime {
                     &self.graph,
                     &self.modules,
                     Rc::clone(&errors),
+                    outer.as_deref_mut(),
                 );
                 let mut host = EvalHost(vm, hooks, &self.modules, &mut async_results);
                 self.graph.async_module_fulfilled(module, &mut host);
@@ -685,6 +781,7 @@ impl ModuleRuntime {
             &self.graph,
             &self.modules,
             Rc::clone(&errors),
+            outer,
         );
         let mut host = EvalHost(vm, hooks, &self.modules, &mut async_results);
         self.graph.evaluate(id, &mut host)?;

@@ -178,6 +178,14 @@ pub fn install_iterator_builtins(vm: &mut Vm, _realm: &mut Realm) {
         let atom = vm.atoms.intern(name);
         vm.declare_global(atom, value, true);
     }
+    let async_fn_run = vm
+        .eval_source(
+            "(function(){var P=Promise;return function(g){return new P(function(res,rej){function s(m,a){var r;try{r=g[m](a);}catch(e){rej(e);return;}if(r.done){res(r.value);return;}P.resolve(r.value).then(function(v){s('next',v);},function(e){s('throw',e);});}s('next',undefined);});};})()",
+            &mut host,
+        )
+        .expect("async fn runner compiles");
+    let async_fn_atom = vm.atoms.intern("__ks_async_fn_run");
+    vm.declare_global(async_fn_atom, async_fn_run, true);
     helpers::install_iterator_natives(vm, &mut host, iterator, proto, meta_fn)
         .expect("iterator native helpers");
     vm.install_generator_methods(&mut host, generator_proto)

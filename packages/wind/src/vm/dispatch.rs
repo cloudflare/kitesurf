@@ -654,8 +654,8 @@ impl Vm {
                 }
                 Opcode::GetGlobalIc => {
                     let a = decode_a(word);
-                    let result =
-                        super::ic::get_global_ic(self, chunk_id, decode_bx(word), instr_pc);
+                    let bx = decode_bx(word);
+                    let result = super::ic::get_global_ic(self, host, chunk_id, bx, instr_pc);
                     apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }
                 Opcode::GetUpval => {

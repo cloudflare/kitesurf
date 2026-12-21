@@ -75,22 +75,25 @@ fn resolve_with_import_map(specifier: &str, base: &str) -> Result<Option<String>
 
 pub(crate) fn call_v8_import(
     vm: &mut Vm,
-    _shared: &SharedRef,
+    shared: &SharedRef,
     spec: &JsValue,
     referrer: &JsValue,
     opts: &JsValue,
 ) -> Result<JsValue, JsError> {
     let global = js_sys::global();
-    let hook = Reflect::get(&global, &JsValue::from_str("__ks_import"))
-        .ok()
-        .and_then(|value| value.dyn_into::<Function>().ok())
-        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "dynamic import is unavailable"))?;
+    let hook = {
+        let _swap = VmSwap::enter(vm, shared.clone());
+        Reflect::get(&global, &JsValue::from_str("__ks_import"))
+    }
+    .ok()
+    .and_then(|value| value.dyn_into::<Function>().ok())
+    .ok_or_else(|| JsError::new(ErrorKind::TypeError, "dynamic import is unavailable"))?;
     let args = Array::new();
     args.push(spec);
     args.push(referrer);
     args.push(opts);
     let result = {
-        let _swap = VmSwap::enter(vm);
+        let _swap = VmSwap::enter(vm, shared.clone());
         Reflect::apply(&hook, &JsValue::UNDEFINED, &args)
     };
     result.map_err(|error| v8_error_to_wind(&error))
@@ -101,7 +104,7 @@ fn internal_hook(name: &'static str) -> Option<Function> {
 }
 
 async fn await_promise(value: &JsValue) -> Result<JsValue, String> {
-    let promise = Promise::from(value.clone());
+    let promise = Promise::resolve(value);
     wasm_bindgen_futures::JsFuture::from(promise)
         .await
         .map_err(|error| format!("{error:?}"))

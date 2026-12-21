@@ -18,6 +18,7 @@ mod iter;
 pub(crate) mod ops;
 mod property;
 mod property_cold;
+mod reflect_api;
 mod upvalue;
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,10 @@ pub use frame::{
 pub use property::{
     delete_property, get_element, get_own_property_desc, get_property, has_property,
     own_enumerable_keys, set_element, set_property,
+};
+pub use reflect_api::{
+    define_own_property, delete_element, has_element, is_extensible, own_property_keys,
+    prevent_extensions,
 };
 pub use upvalue::OpenUpvalue;
 
@@ -763,7 +768,7 @@ impl Drop for VmRunGuard<'_> {
         while self.vm.frames.len() > self.frames_len {
             call::pop_frame_after_panic(self.vm);
         }
-        while let Some(frame) = self.vm.frames.last().copied()
+        if let Some(frame) = self.vm.frames.last().copied()
             && (frame.is_entry() || frame.is_invoke())
         {
             call::pop_frame_after_panic(self.vm);

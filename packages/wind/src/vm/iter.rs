@@ -373,6 +373,49 @@ const GEN_META: usize = 9;
 const META_CLOSURE: usize = 0; const META_ARGC: usize = 1; const META_PC: usize = 2; const META_REG: usize = 3;
 const META_YIELDED: usize = 4; const META_DELEGATE: usize = 5; const META_NEXT: usize = 6; const META_YIELDSTAR: usize = 7; const META_INITIAL: usize = 8;
 const HIDDEN_ASYNC_PROTO: &str = "__ks_async_gen_proto"; const HIDDEN_ASYNC_WRAP: &str = "__ks_async_gen_wrap";
+const HIDDEN_ASYNC_FN_RUN: &str = "__ks_async_fn_run";
+
+/// Returns whether the top call frame is a suspendable async function frame.
+pub(crate) fn is_async_fn_frame(vm: &Vm) -> bool {
+    let Some(frame) = vm.frames.last().copied() else { return false; };
+    if !frame.has_flag(FRAME_IS_GENERATOR) { return false; }
+    vm.chunks.get(frame.chunk).and_then(|e| e.as_resident()).is_some_and(|b| {
+        b.flags.has(ChunkFlags::ASYNC) && !b.flags.has(ChunkFlags::GENERATOR)
+    })
+}
+
+/// Runs an async function as a suspendable generator driven by `__ks_async_fn_run`.
+pub(crate) fn call_async_fn(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    closure: ObjectId,
+    this: Value,
+    args: &[Value],
+) -> Option<Result<Value, JsError>> {
+    let runner = hidden_global(vm, HIDDEN_ASYNC_FN_RUN)?;
+    let sync_proto = hidden_global(vm, GENERATOR_PROTO_GLOBAL).and_then(Value::as_object);
+    let header = vm.heap.header(closure);
+    let Some(chunk) = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk) else {
+        return Some(Err(JsError::new(ErrorKind::InternalError, "closure has no chunk")));
+    };
+    let max_regs = chunk_max_regs(vm, chunk).max(args.len() + 1);
+    let mut regs = vec![Value::UNDEFINED; max_regs];
+    regs[0] = this;
+    for (index, &arg) in args.iter().enumerate() { regs[index + 1] = arg; }
+    let argc = args.len().min(u16::MAX as usize) as u16;
+    let base = vm.enter_roots();
+    vm.root_temp(runner);
+    vm.root_temp(Value::from_object(closure));
+    vm.root_temp(this);
+    for &arg in args { vm.root_temp(arg); }
+    let outcome = (|| -> Result<Value, JsError> {
+        let gen_val = create_generator(vm, closure, argc, empty_meta(0), GeneratorState::SuspendedStart, &regs, sync_proto)?;
+        vm.root_temp(gen_val);
+        vm.call_value(runner, Value::UNDEFINED, &[gen_val], host)
+    })();
+    vm.exit_roots(base);
+    Some(outcome)
+}
 const HIDDEN_TRY_CALL: &str = "__ks_try_call"; const HIDDEN_TRY_GET: &str = "__ks_try_get";
 const HIDDEN_ASYNC_RETURN_SENTINEL: &str = "__ks_async_return_sentinel";
 #[derive(Clone, Copy)]
@@ -924,4 +967,4 @@ impl Vm {
 }
 }
 
-pub(crate) use gen_impl::{create_suspended_generator, handle_yield};
+pub(crate) use gen_impl::{call_async_fn, create_suspended_generator, handle_yield, is_async_fn_frame};

@@ -73,8 +73,8 @@ pub struct HostOwnDesc {
 /// Backends own V8 value conversion and host-object caching; the bridge owns
 /// key interning, lease records, writeback, and HostHooks routing.
 pub trait V8HostCallbacks {
-    /// Registers a property key string under `key_id` in the V8 key table.
-    fn key_set(&mut self, key_id: u32, key: &str);
+    /// Interns a property key string and returns its stable bridge id.
+    fn intern_key(&mut self, key: &str) -> u32;
     /// Interns V8 UTF-16 code units into a wind string value.
     fn intern_string(&mut self, vm: &mut Vm, units: &[u16]) -> Value;
     /// Returns a wind string's UTF-16 code units.
@@ -275,7 +275,6 @@ pub struct WindBridgeHost<B: V8HostCallbacks> {
     leases: PropLeaseTable,
     epoch: u32,
     key_ids: Vec<u32>,
-    next_key_id: u32,
     index_leases: IndexLeases,
     index_backoff: HashMap<u32, u32>,
     own_keys: OwnKeysCache,
@@ -294,7 +293,6 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             leases: PropLeaseTable::new(),
             epoch: 1,
             key_ids: Vec::new(),
-            next_key_id: 1,
             index_leases: IndexLeases::new(),
             index_backoff: HashMap::new(),
             own_keys: OwnKeysCache::new(),
@@ -392,9 +390,7 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             }
         }
         let text = vm.atoms.resolve(atom)?.to_owned();
-        let id = self.next_key_id;
-        self.next_key_id = id.wrapping_add(1).max(1);
-        self.backend.key_set(id, &text);
+        let id = self.backend.intern_key(&text);
         if self.key_ids.len() <= raw {
             self.key_ids.resize(raw + 1, 0);
         }
