@@ -344,51 +344,57 @@ fn sym_method(
     }
 }
 
-fn new_iter(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    next: NativeFnPtr,
-    props: &[(&str, Value)],
-) -> R<Value> {
-    with_roots(vm, |vm| {
-        for &(_, value) in props {
-            vm.root_temp(value);
-        }
-        let object = blank(vm);
-        vm.root_temp(object);
-        let h = &mut *host;
-        for &(name, value) in props {
-            set_prop(vm, h, object, name, value);
-        }
-        method(vm, h, object, "next", next);
-        add_iterator_symbol(vm, object);
-        Ok(object)
-    })
-}
-
 fn to_index(vm: &mut Vm, value: Value) -> R<u32> {
     Ok(to_num(vm, value)?.max(0.0).min(f64::from(u32::MAX)) as u32)
 }
 
-fn s_iter(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
+fn s_iter(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
     let receiver = require_coercible(this)?;
     let input = to_str(vm, receiver)?;
-    new_iter(
-        vm,
-        host,
-        s_iter_next,
-        &[(TARGET, sv(input)), (INDEX, vnum(0))],
-    )
+    let slot_atom = vm.atoms.intern("__ks_string_iter_proto");
+    let proto = vm
+        .global_binding(slot_atom)
+        .map(|binding| binding.value)
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            err(
+                ErrorKind::InternalError,
+                "String iterator prototype missing",
+            )
+        })?;
+    with_roots(vm, |vm| {
+        let id = fresh_object(
+            vm,
+            ObjectKind::Ordinary,
+            SlabClass::Class3,
+            ShapeId::EMPTY,
+            Some(proto),
+        );
+        let object = Value::from_object(id);
+        vm.root_temp(object);
+        let target_atom = vm.atoms.intern(TARGET);
+        let _ = define_data(vm, id, target_atom, sv(input), PropertyFlags::WRITABLE);
+        let index_atom = vm.atoms.intern(INDEX);
+        let _ = define_data(vm, id, index_atom, vnum(0), PropertyFlags::WRITABLE);
+        Ok(object)
+    })
 }
 
 fn s_iter_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let _ = this
-        .as_object()
-        .ok_or_else(|| terr("bad iterator receiver"))?;
-    let input = fget(vm, host, this, TARGET)?
+    let Some(id) = this.as_object() else {
+        return Err(terr("bad iterator receiver"));
+    };
+    let target_atom = vm.atoms.intern(TARGET);
+    let target = crate::builtins::object::own_entry(vm, id, target_atom)
+        .ok_or_else(|| terr("bad iterator receiver"))?
+        .value;
+    let input = target
         .as_string()
         .ok_or_else(|| terr("invalid String iterator"))?;
-    let index_value = fget(vm, host, this, INDEX)?;
+    let index_atom = vm.atoms.intern(INDEX);
+    let index_value = crate::builtins::object::own_entry(vm, id, index_atom)
+        .ok_or_else(|| terr("bad iterator receiver"))?
+        .value;
     let index = to_index(vm, index_value)?;
     let Some((id, next)) = vm.heap.strings.next_code_point(input, index) else {
         return iter_result(vm, host, Value::UNDEFINED, true);
@@ -824,6 +830,47 @@ pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Va
         method(vm, host, proto, name, func);
     }
     sym_method(vm, proto, SYMBOL_ITERATOR, "[Symbol.iterator]", s_iter, 0);
+    let prototype_atom = vm.atoms.intern("prototype");
+    let iterator_proto = crate::builtins::object::get_global(vm, "Iterator")
+        .and_then(|value| crate::vm::get_property(vm, host, value, prototype_atom).ok())
+        .and_then(Value::as_object);
+    let string_iter_proto = fresh_object(
+        vm,
+        ObjectKind::Ordinary,
+        SlabClass::Class3,
+        ShapeId::EMPTY,
+        iterator_proto,
+    );
+    let string_iter_proto_value = Value::from_object(string_iter_proto);
+    vm.root_temp(string_iter_proto_value);
+    method(vm, host, string_iter_proto_value, "next", s_iter_next);
+    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
+    let tag_value = crate::builtins::sval(vm, "String Iterator");
+    let _ = define_data(
+        vm,
+        string_iter_proto,
+        tag_atom,
+        tag_value,
+        PropertyFlags::CONFIGURABLE,
+    );
+    if let Some(proto_id) = proto.as_object() {
+        let next_atom = vm.atoms.intern("next");
+        let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
+        let orig_fn =
+            crate::builtins::object::own_entry(vm, proto_id, iter_atom).map(|entry| entry.value);
+        let orig_next = crate::builtins::object::own_entry(vm, string_iter_proto, next_atom)
+            .map(|entry| entry.value);
+        if let (Some(orig_fn), Some(orig_next)) = (orig_fn, orig_next) {
+            vm.root_temp(orig_fn);
+            vm.root_temp(orig_next);
+            let atom = vm.atoms.intern("__ks_string_iter_fn");
+            vm.declare_global(atom, orig_fn, true);
+            let atom = vm.atoms.intern("__ks_string_iter_next");
+            vm.declare_global(atom, orig_next, true);
+        }
+    }
+    let slot_atom = vm.atoms.intern("__ks_string_iter_proto");
+    vm.declare_global(slot_atom, string_iter_proto_value, true);
     let _ = global_fn(vm, "encodeURI", g_encode_uri);
     let _ = global_fn(vm, "encodeURIComponent", g_encode_comp);
     let _ = global_fn(vm, "decodeURI", g_decode_uri);
@@ -838,6 +885,55 @@ mod tests {
     use crate::atom::Atom;
     use crate::error::ErrorKind;
     use crate::value::Value;
+
+    fn eval(src: &str) -> String {
+        crate::eval_fresh(src).unwrap_or_else(|error| panic!("eval failed for {src}: {error}"))
+    }
+
+    #[test]
+    fn string_iterator_prototype_shape_and_ancestry() {
+        let cases: &[(&str, &str)] = &[
+            (
+                r#"(function(){var p=Object.getPrototypeOf(''[Symbol.iterator]());var x=Object.getOwnPropertyDescriptor(p,Symbol.toStringTag);return [x.value,x.writable,x.enumerable,x.configurable].join('|')})()"#,
+                "String Iterator|false|false|true",
+            ),
+            (
+                r#"(function(){var p=Object.getPrototypeOf(''[Symbol.iterator]());return [p[Symbol.toStringTag],Object.prototype.toString.call('ab'[Symbol.iterator]())].join('|')})()"#,
+                "String Iterator|[object String Iterator]",
+            ),
+            (
+                r#"[Object.getPrototypeOf(Object.getPrototypeOf(''[Symbol.iterator]()))===Iterator.prototype, Object.getPrototypeOf(''[Symbol.iterator]())===Object.prototype].join('|')"#,
+                "true|false",
+            ),
+            (
+                r#"(function(){var n=Object.getPrototypeOf(new String()[Symbol.iterator]()).next;var d=Object.getOwnPropertyDescriptor(n,'length'),m=Object.getOwnPropertyDescriptor(n,'name');return [typeof n,m.value,d.value,d.writable,d.enumerable,d.configurable].join('|')})()"#,
+                "function|next|0|false|false|true",
+            ),
+            (
+                r#"(function(){var p=Object.getPrototypeOf(''[Symbol.iterator]());return [Reflect.ownKeys(p).map(String).join(','),p[Symbol.iterator]()===p,Object.getPrototypeOf(p)===Iterator.prototype].join('|')})()"#,
+                "next,Symbol(Symbol.toStringTag)|true|true",
+            ),
+            (
+                r#"(function(){var p=Object.getPrototypeOf(''[Symbol.iterator]());var t1=false,t2=false;try{p.next.call({})}catch(e){t1=e instanceof TypeError}var it='x'[Symbol.iterator]();try{p.next.call(Object.create(it))}catch(e){t2=e instanceof TypeError}return [t1,t2].join('|')})()"#,
+                "true|true",
+            ),
+            (
+                r#"(function(){var p=Object.getPrototypeOf(''[Symbol.iterator]());var orig=p.next;p.next=function(){var r=orig.call(this);if(!r.done)r.value=r.value.toUpperCase();return r};try{var it='ab'[Symbol.iterator]();var out=[],st,it2='ab'[Symbol.iterator]();while(!(st=it2.next()).done)out.push(st.value);return [it.next().value,out.join(''),Object.getPrototypeOf('ab'[Symbol.iterator]())===p].join('|')}finally{p.next=orig}})()"#,
+                "A|AB|true",
+            ),
+            (
+                r#"(function(){var it='a\ud83d\ude00b'[Symbol.iterator](),out=[],s;while(!(s=it.next()).done)out.push(s.value);return out.join('|')+'|'+it.next().done+'|'+Object.keys(it).length})()"#,
+                "a|😀|b|true|0",
+            ),
+            (
+                r#"(function(){var p=Object.getPrototypeOf(''[Symbol.iterator]());Object.defineProperty(p,Symbol.toStringTag,{configurable:true,get:function(){return new String('x')}});var r=Object.prototype.toString.call('a'[Symbol.iterator]());delete p[Symbol.toStringTag];return r+'|'+Object.prototype.toString.call('a'[Symbol.iterator]())})()"#,
+                "[object Object]|[object Iterator]",
+            ),
+        ];
+        for (script, expected) in cases {
+            assert_eq!(&eval(script), expected, "{script}");
+        }
+    }
 
     #[test]
     fn string_iterator_preserves_unpaired_units_and_cross_rope_pairs() {
