@@ -750,18 +750,20 @@ pub(crate) fn le_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc
     }
 }
 
+// Reversing the operands would reverse valueOf calls. Negate only an ordered
+// result: NaN and invalid BigInt strings make both directions false.
 pub(crate) fn gt_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
-    match less_than(vm, host, right, left) {
-        Ok(Some(result)) => OpResult::Value(if result { Value::TRUE } else { Value::FALSE }),
-        Ok(None) => OpResult::Value(Value::FALSE),
+    match less_equal(vm, host, left, right) {
+        Ok(Some(false)) => OpResult::Value(Value::TRUE),
+        Ok(_) => OpResult::Value(Value::FALSE),
         Err(error) => exception::raise_error(vm, pc, error),
     }
 }
 
 pub(crate) fn ge_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
-    match less_equal(vm, host, right, left) {
-        Ok(Some(result)) => OpResult::Value(if result { Value::TRUE } else { Value::FALSE }),
-        Ok(None) => OpResult::Value(Value::FALSE),
+    match less_than(vm, host, left, right) {
+        Ok(Some(false)) => OpResult::Value(Value::TRUE),
+        Ok(_) => OpResult::Value(Value::FALSE),
         Err(error) => exception::raise_error(vm, pc, error),
     }
 }
