@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Boxes placed beside floats, where Chrome 159 puts them.
+//! Boxes beside floats and against the initial containing block, where Chrome 159 puts them.
 
 use crate::DomHandle;
 
@@ -64,6 +64,34 @@ fn percentage_width_beside_a_float_uses_the_containing_block() {
 }
 
 #[test]
+fn floated_replaced_element_keeps_its_specified_height() {
+    assert_eq!(
+        rects(
+            "<canvas class=r style='float:left;width:40px;height:80px'></canvas>\
+             <canvas class=r style='float:left;width:40px'></canvas>\
+             <canvas class=r style='float:left;width:300px;max-height:40px'></canvas>"
+        ),
+        [
+            [8.0, 8.0, 40.0, 80.0],
+            [48.0, 8.0, 40.0, 20.0],
+            [88.0, 8.0, 300.0, 40.0]
+        ]
+    );
+}
+
+#[test]
+fn fit_content_size_between_insets_centers_with_auto_margins() {
+    let boxed = |width: &str| {
+        rects(&format!(
+            "<div class=r style='position:absolute;inset:0;margin:auto;width:{width};height:fit-content'>\
+             <div style='width:100px;height:40px'></div></div>"
+        ))
+    };
+    assert_eq!(boxed("fit-content"), [[350.0, 280.0, 100.0, 40.0]]);
+    assert_eq!(boxed("auto"), [[0.0, 280.0, 800.0, 40.0]]);
+}
+
+#[test]
 fn margin_that_moves_the_parent_also_moves_its_earlier_floats() {
     let html = format!(
         "{FLOAT}<div class=r style='overflow:hidden;margin-top:20px;height:13px'></div>\
@@ -81,6 +109,26 @@ fn auto_margins_center_in_the_band_beside_a_float() {
         "{FLOAT}<div class=r style='overflow:hidden;width:100px;height:9px;margin:0 auto'></div>"
     );
     assert_eq!(rects(&html), [[370.0, 8.0, 100.0, 9.0]]);
+}
+
+#[test]
+fn absolute_box_without_a_positioned_ancestor_uses_the_viewport() {
+    let boxed = |root: &str| {
+        rects(&format!(
+            "<style>html{{{root}}}</style>\
+             <div class=r style='position:absolute;right:0;bottom:0;width:20px;height:30px'></div>\
+             <div class=r style='position:fixed;right:0;bottom:0;width:20px;height:30px'></div>\
+             <div class=r style='position:absolute;width:20px;height:30px'></div>"
+        ))
+    };
+    let corner = [780.0, 570.0, 20.0, 30.0];
+    assert_eq!(boxed(""), [corner, corner, [8.0, 8.0, 20.0, 30.0]]);
+    let inset = boxed("margin:10px 20px;border:3px solid;padding:5px");
+    assert_eq!(inset, [corner, corner, [36.0, 26.0, 20.0, 30.0]]);
+    // A positioned root is itself the containing block.
+    let positioned = boxed("position:relative;height:100px");
+    assert_eq!(positioned[0], [780.0, 70.0, 20.0, 30.0]);
+    assert_eq!(positioned[1], corner);
 }
 
 #[test]

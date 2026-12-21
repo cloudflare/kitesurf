@@ -26,6 +26,8 @@ struct AxisInput {
     margins: [Option<f32>; 2],
     static_offset: f32,
     reversed: bool,
+    /// Auto margins on the block axis stay equal even when the box overflows.
+    block: bool,
 }
 
 /// Resolve a replaced element's border-box size from its style and natural dimensions.
@@ -277,20 +279,51 @@ fn used_replaced_size(
     } else {
         (space.used_inline, space.used_block)
     };
+    let (wb, hb) = if mode.is_vertical() {
+        (space.pct_block, space.pct_inline)
+    } else {
+        (space.pct_inline, space.pct_block)
+    };
+    let sizing = style.box_sizing;
+    let styled = |preferred, min, max, basis, extra, fallback: f32| {
+        let size = resolve_size(preferred, basis, extra, sizing).unwrap_or(fallback);
+        let size = resolve_size(max, basis, extra, sizing).map_or(size, |v| size.min(v));
+        resolve_size(min, basis, extra, sizing).map_or(size, |v| size.max(v))
+    };
     let (w, h) = match (content_w, content_h) {
         (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => (
-            w,
-            ratio.map_or(natural.height, |r| {
+        (Some(w), None) => {
+            let h = ratio.map_or(natural.height, |r| {
                 ratio_content_h_from_w(r, w, extra_w, extra_h, border_box)
-            }),
-        ),
-        (None, Some(h)) => (
-            ratio.map_or(natural.width, |r| {
+            });
+            (
+                w,
+                styled(
+                    style.height,
+                    style.min_height,
+                    style.max_height,
+                    hb,
+                    extra_h,
+                    h,
+                ),
+            )
+        }
+        (None, Some(h)) => {
+            let w = ratio.map_or(natural.width, |r| {
                 ratio_content_w_from_h(r, h, extra_w, extra_h, border_box)
-            }),
-            h,
-        ),
+            });
+            (
+                styled(
+                    style.width,
+                    style.min_width,
+                    style.max_width,
+                    wb,
+                    extra_w,
+                    w,
+                ),
+                h,
+            )
+        }
         (None, None) => (natural.width, natural.height),
     };
     PhysicalSize {
@@ -357,7 +390,13 @@ pub fn layout_oof_candidates(
             resolve_length(top, Some(cb_h)),
             resolve_length(bottom, Some(cb_h)),
         ];
+        // Static positions are relative to the padding box, which the initial block does not match.
         let (sx, sy) = static_offsets(candidate.static_pos, mode);
+        let (sx, sy) = if candidate.inline_cb_owner == Some(cb_box) {
+            (sx, sy)
+        } else {
+            (sx + cb_padding_rect.x - cb.x, sy + cb_padding_rect.y - cb.y)
+        };
         let mut horizontal = AxisInput {
             cb: cb_w,
             insets: h_insets,
@@ -366,6 +405,7 @@ pub fn layout_oof_candidates(
             margins: [margin[3], margin[1]],
             static_offset: sx,
             reversed: cb_direction == Direction::Rtl,
+            block: mode.is_vertical(),
         };
         let mut vertical = AxisInput {
             cb: cb_h,
@@ -375,6 +415,7 @@ pub fn layout_oof_candidates(
             margins: [margin[0], margin[2]],
             static_offset: sy,
             reversed: false,
+            block: !mode.is_vertical(),
         };
         let spec_w = resolve_size(style.width, Some(cb_w), extra_w, style.box_sizing);
         let spec_h = resolve_size(style.height, Some(cb_h), extra_h, style.box_sizing);
@@ -398,13 +439,16 @@ pub fn layout_oof_candidates(
         let is_table = matches!(kind, BoxKind::Table | BoxKind::AnonymousTableWrapper);
         let mut content_w = pref_w;
         let mut content_h = pref_h;
-        if !is_table {
+        // Only `auto` stretches between insets; the content keywords keep their own size.
+        if !is_table && style.width.is_auto() {
             content_w = content_w
                 .or_else(|| stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w));
+        }
+        if !is_table && style.height.is_auto() {
             content_h = content_h
                 .or_else(|| stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h));
         }
-        let both_auto = spec_w.is_none() && spec_h.is_none();
+        let both_auto = style.width.is_auto() && style.height.is_auto();
         if ratio.is_some() && both_auto {
             if mode.is_vertical() {
                 if let Some(h) = stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h) {
@@ -483,15 +527,8 @@ pub fn layout_oof_candidates(
                     - margin[2].unwrap_or(0.0)
                     - extra_h)
                     .max(0.0);
-                let shrink = shrink_inline_size(
-                    ctx,
-                    candidate.box_id,
-                    cb_w,
-                    cb_h,
-                    mode,
-                    style.direction,
-                    available,
-                );
+                let shrink =
+                    shrink_inline_size(ctx, candidate.box_id, cb_w, cb_h, style, available);
                 content_h = Some(shrink.clamp(eff_min_h, eff_max_h));
             }
             if content_w.is_none() {
@@ -510,15 +547,7 @@ pub fn layout_oof_candidates(
                 - margin[1].unwrap_or(0.0)
                 - extra_w)
                 .max(0.0);
-            let shrink = shrink_inline_size(
-                ctx,
-                candidate.box_id,
-                cb_w,
-                cb_h,
-                mode,
-                style.direction,
-                available,
-            );
+            let shrink = shrink_inline_size(ctx, candidate.box_id, cb_w, cb_h, style, available);
             content_w = Some(shrink.clamp(eff_min_w, eff_max_w));
             if content_h.is_none() {
                 if let Some(r) = ratio {
@@ -1610,19 +1639,25 @@ fn shrink_inline_size(
     box_id: BoxId,
     cb_w: f32,
     cb_h: f32,
-    mode: WritingMode,
-    direction: Direction,
+    style: &BoxStyle,
     available: f32,
 ) -> f32 {
-    let mut measure_space = ConstraintSpace::for_viewport(cb_w, cb_h, mode, direction, false);
-    let inline_cb = if mode.is_vertical() { cb_h } else { cb_w };
+    let mode = style.writing_mode;
+    let mut measure_space = ConstraintSpace::for_viewport(cb_w, cb_h, mode, style.direction, false);
+    let (inline_cb, preferred) = if mode.is_vertical() {
+        (cb_h, style.height)
+    } else {
+        (cb_w, style.width)
+    };
     measure_space.pct_inline = Some(inline_cb);
     measure_space.fixed_inline = Some(inline_cb);
     let intrinsic = ctx.measure_intrinsic(box_id, &measure_space);
-    intrinsic
-        .min_content
-        .max(intrinsic.max_content.min(available))
-        .max(0.0)
+    let size = match preferred {
+        LengthPctAuto::MinContent => intrinsic.min_content,
+        LengthPctAuto::MaxContent => intrinsic.max_content,
+        _ => intrinsic.max_content.min(available),
+    };
+    size.max(intrinsic.min_content).max(0.0)
 }
 
 fn child_constraint_space(
@@ -1689,8 +1724,8 @@ fn solve_axis(input: &AxisInput, final_size: f32) -> (f32, f32, f32) {
         let free = input.cb - start.unwrap_or(0.0) - end.unwrap_or(0.0) - size;
         match (ms, me) {
             (Some(a), Some(b)) => (a, b),
-            (None, None) if free < 0.0 && input.reversed => (free, 0.0),
-            (None, None) if free < 0.0 => (0.0, free),
+            (None, None) if free < 0.0 && !input.block && input.reversed => (free, 0.0),
+            (None, None) if free < 0.0 && !input.block => (0.0, free),
             (None, None) => (free / 2.0, free / 2.0),
             (None, Some(b)) => (free - b, b),
             (Some(a), None) => (a, free - a),
@@ -1741,7 +1776,11 @@ fn containing_block_for(
                 return rect;
             }
         }
-        return cb_padding_rect;
+        let is_root = ctx.boxes.root() == Some(cb_box);
+        if !is_root || ctx.boxes.style(cb_box).is_some_and(|s| s.is_abs_cb()) {
+            return cb_padding_rect;
+        }
+        return initial_containing_block(ctx, cb_fragment, viewport);
     }
     let mut current = ctx.boxes.get(candidate.box_id).and_then(|b| b.parent);
     while let Some(ancestor) = current {
@@ -1759,9 +1798,23 @@ fn containing_block_for(
         }
         current = node.parent;
     }
+    initial_containing_block(ctx, cb_fragment, viewport)
+}
+
+/// The viewport-sized initial containing block, relative to the root element's border box.
+fn initial_containing_block(
+    ctx: &LayoutCtx<'_>,
+    root_fragment: FragmentId,
+    viewport: PhysicalSize,
+) -> PhysicalRect {
+    let margin = ctx
+        .fragments
+        .get(root_fragment)
+        .map(|f| f.margin(ctx.fragments))
+        .unwrap_or_default();
     PhysicalRect {
-        x: 0.0,
-        y: 0.0,
+        x: -margin.left,
+        y: -margin.top,
         width: viewport.width,
         height: viewport.height,
     }
