@@ -251,8 +251,8 @@ _DIAGNOSTICS = [
 ]
 
 _MODES = {
-    "counters": "//packages/core/pkg:wasm_pkg_counts",
-    "phases": "//packages/core/pkg:wasm_pkg_phases",
+    "counters": "//packages/core/pkg:wasm_pkg",
+    "phases": "//packages/core/pkg:wasm_pkg",
 }
 
 [
@@ -283,7 +283,8 @@ js_test(
         ":counters_config",
         ":phases_config",
         "diagnose.mjs",
-    ] + _MODES.values(),
+        "//packages/core/pkg:wasm_pkg",
+    ],
     entry_point = "diagnostics.test.mjs",
 )
 

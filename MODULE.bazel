@@ -144,12 +144,6 @@ cargo_workspaces.patched(
             "3e2899b9d1f52a9e96654b14b81a7ccef6cd8ba7a7d2b1e878ca1d8ca5bcb324",
         "blitz-traits-0.3.0-beta.7":
             "b07bc550cfc2fd2adfef0099f5b9d2e188337ae94b3ad0ef479d5e868020223c",
-        "boa_ast-0.22.0": "9221b0a090572b4a118b46c5874c0781fe4bc9546b85f0a615b8bfb609ca4ed7",
-        "boa_engine-0.22.0": "5d6aaf7fdc4299df68adb67e1a5440a51d34630a1f5271b9698fd74bc97b60d9",
-        "boa_gc-0.22.0": "af82119558ab1002d1978c8459b53a3ebb506177d29a3aca37c07c1777b1d966",
-        "boa_interner-0.22.0": "317c631e791f5cb7d0017e43c0a758b0eaffd40c34c4c360e2a6be7752b78cd1",
-        "boa_parser-0.22.0": "641e81b3c8cbb7a2140547fb3ea534e9edf210b4e8c920b5fa864a919e11fbcf",
-        "boa_string-0.22.0": "30bf86c2bcff5bf2547acbfc516c5d3108ca527cb131511d749bf6fbef762c0e",
         "cssparser-0.38.0": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
         "html5ever-0.40.1": "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
         "jpeg-encoder-0.7.0": "0b0b36cbb4e6704f12f5b5d7b01dac593982c6550859ebd5a66fb15c9ea27fd5",
@@ -214,14 +208,8 @@ cargo_workspaces.vendor(
     name = "cargo_vendor",
     lockfile = "//:Cargo.lock",
 )
-cargo_workspaces.boa_tester(
-    name = "boa_tester",
-    revision = "337a3668a0dc86dd401ea20906e782249a64a228",
-    sha256 = "af7132a18b78846b23ac0b4de62251016415fefd948faacdd9d713b0e61195fd",
-)
 use_repo(
     cargo_workspaces,
-    "boa_tester",
     "cargo_vendor",
     "cargo_ws_memprof",
     "cargo_ws_core",

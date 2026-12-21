@@ -30,8 +30,6 @@ exclude = ["scripts/memprof-rewriter", "vendor/wasm-memprof/instrumentor"]
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
   "cfg(hotpath_wasm)",
-  "cfg(ks_boa_counts)",
-  "cfg(ks_boa_phases)",
 ] }
 
 # A module with submodules is `foo.rs` beside `foo/`, never `foo/mod.rs`.
@@ -77,8 +75,6 @@ opentelemetry = { version = "0.32", default-features = false, features = ["trace
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace"] }
 getrandom = { version = "0.2", features = ["js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
-# Annex B supplies legacy builtins used by real pages, without Intl/ICU.
-boa_engine = { version = "0.22", default-features = false, features = ["annex-b", "js"] }
 
 [patch.crates-io]
 # Patched to replace the blurred-rounded-rect powf with a polynomial fit,
@@ -114,12 +110,6 @@ stylo_taffy = { path = "packages/core/target/vendor-patched/stylo_taffy-0.3.0-be
 stylo = { path = "packages/core/target/vendor-patched/stylo-0.25.0" }
 string_cache = { path = "packages/core/target/vendor-patched/string_cache-0.11.0" }
 selectors = { path = "packages/core/target/vendor-patched/selectors-0.43.0" }
-boa_ast = { path = "packages/core/target/vendor-patched/boa_ast-0.22.0" }
-boa_interner = { path = "packages/core/target/vendor-patched/boa_interner-0.22.0" }
-boa_gc = { path = "packages/core/target/vendor-patched/boa_gc-0.22.0" }
-boa_engine = { path = "packages/core/target/vendor-patched/boa_engine-0.22.0" }
-boa_parser = { path = "packages/core/target/vendor-patched/boa_parser-0.22.0" }
-boa_string = { path = "packages/core/target/vendor-patched/boa_string-0.22.0" }
 # Patched for SVG2 geometry properties from CSS (`circle { r: 65px }`),
 # which usvg drops. blitz-dom's usvg resolves here too via this patch.
 usvg = { path = "packages/core/target/vendor-patched/usvg-0.51.0" }
