@@ -14,7 +14,7 @@ use wind::value::{ObjectId, StringId, SymbolId, Value};
 use wind::vm::{Vm, get_element, get_own_property_desc, get_property, set_element};
 
 use super::backend::V8Host;
-use super::handles::SharedRef;
+use super::handles::{wind_error_intrinsic, SharedRef, V8_ERROR_NAMES};
 use super::proxy_traps;
 use crate::js::wind_bridge::WindBridgeHost;
 
@@ -75,6 +75,11 @@ fn wind_intrinsic_to_v8(
     }
     if vm.intrinsics.error_proto == Some(id) {
         return Some(error_proto);
+    }
+    for (index, name) in V8_ERROR_NAMES.iter().enumerate() {
+        if wind_error_intrinsic(vm, name) == Some(id) {
+            return Some(shared.borrow().v8_error_protos[index].clone());
+        }
     }
     if vm.intrinsics.regexp_proto == Some(id) {
         return v8_global_proto("RegExp");
@@ -271,6 +276,15 @@ fn v8_intrinsic_proto(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Optio
     }
     if Object::is(value, &state.v8_error_proto) {
         return Some(Value::from_object(vm.intrinsics.error_proto?));
+    }
+    for (index, name) in V8_ERROR_NAMES.iter().enumerate() {
+        if Object::is(value, &state.v8_error_protos[index]) {
+            return wind_error_intrinsic(vm, name).map(Value::from_object);
+        }
+        if Object::is(value, &state.v8_error_ctors[index]) {
+            drop(state);
+            return global_value(vm, name);
+        }
     }
     if Object::is(value, &state.v8_function_ctor) {
         drop(state);

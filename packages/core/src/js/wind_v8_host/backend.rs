@@ -12,7 +12,7 @@ use wind::host::{HostHandle, PropDesc, RejectionOp};
 use wind::value::{ObjectId, StringId, Value};
 use wind::vm::{Vm, get_property};
 
-use super::convert::{v8_to_wind, wind_to_v8};
+use super::convert::{nested_host, v8_to_wind, wind_to_v8, wind_to_v8_in};
 use super::handles::{Shared, SharedRef, VmSwap};
 use super::prng;
 use crate::js::wind_bridge::{HostOwnDesc, HostOwnKeys, HostPropInfo, V8HostCallbacks};
@@ -346,7 +346,13 @@ impl V8HostCallbacks for V8Host {
         }
     }
 
-    fn construct(&mut self, vm: &mut Vm, ctor_slot: u32, args: &[Value]) -> Result<Value, JsError> {
+    fn construct(
+        &mut self,
+        vm: &mut Vm,
+        ctor_slot: u32,
+        args: &[Value],
+        new_target: Value,
+    ) -> Result<Value, JsError> {
         let Some(callee) = self.value(ctor_slot) else {
             return Err(type_error("host value is not a constructor"));
         };
@@ -358,9 +364,21 @@ impl V8HostCallbacks for V8Host {
         for &arg in args {
             array.push(&wind_to_v8(vm, &self.shared, arg));
         }
+        let new_target_js = if !new_target.is_undefined() && new_target.is_object() {
+            let shared = self.shared.clone();
+            let mut host = nested_host(shared.clone());
+            wind_to_v8_in(vm, &mut host, &shared, new_target, 0)
+        } else {
+            JsValue::UNDEFINED
+        };
         let result = {
             let _swap = VmSwap::enter(vm, self.shared.clone());
-            Reflect::construct(&function, &array)
+            match new_target_js.dyn_ref::<Function>() {
+                Some(new_target_fn) => {
+                    Reflect::construct_with_new_target(&function, &array, new_target_fn)
+                }
+                None => Reflect::construct(&function, &array),
+            }
         };
         match result {
             Ok(value) => Ok(v8_to_wind(vm, &self.shared, &value)),

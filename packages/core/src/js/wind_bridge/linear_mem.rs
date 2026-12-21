@@ -430,6 +430,7 @@ mod tests {
             _vm: &mut Vm,
             _slot: u32,
             _args: &[Value],
+            _new_target: Value,
         ) -> Result<Value, JsError> {
             Ok(Value::UNDEFINED)
         }

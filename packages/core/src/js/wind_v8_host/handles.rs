@@ -99,10 +99,12 @@ pub(crate) struct Shared {
     pub v8_array_ctor: JsValue,
     pub v8_function_ctor: JsValue,
     pub v8_error_ctor: JsValue,
+    pub v8_error_ctors: [JsValue; 6],
     pub v8_object_proto: JsValue,
     pub v8_array_proto: JsValue,
     pub v8_function_proto: JsValue,
     pub v8_error_proto: JsValue,
+    pub v8_error_protos: [JsValue; 6],
     pub v8_array_entries: JsValue,
     pub v8_array_keys: JsValue,
     pub v8_array_values: JsValue,
@@ -112,16 +114,28 @@ pub(crate) struct Shared {
 
 const V8_ERROR_LIMIT: usize = 16;
 
+/// V8 error subclass names in the index order of the snapshotted intrinsics.
+pub(crate) const V8_ERROR_NAMES: [&str; 6] = [
+    "TypeError",
+    "RangeError",
+    "ReferenceError",
+    "SyntaxError",
+    "EvalError",
+    "URIError",
+];
+
 #[derive(Clone)]
 struct V8IntrinsicSnapshot {
     object_ctor: JsValue,
     array_ctor: JsValue,
     function_ctor: JsValue,
     error_ctor: JsValue,
+    error_ctors: [JsValue; 6],
     object_proto: JsValue,
     array_proto: JsValue,
     function_proto: JsValue,
     error_proto: JsValue,
+    error_protos: [JsValue; 6],
     array_entries: JsValue,
     array_keys: JsValue,
     array_values: JsValue,
@@ -137,17 +151,32 @@ fn prop_of(obj: &JsValue, name: &str) -> JsValue {
     js_sys::Reflect::get(obj, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
 }
 
+/// Looks up the Wind error prototype intrinsic matching a V8 error subclass name.
+pub(crate) fn wind_error_intrinsic(vm: &Vm, name: &str) -> Option<ObjectId> {
+    match name {
+        "TypeError" => vm.intrinsics.type_error_proto,
+        "RangeError" => vm.intrinsics.range_error_proto,
+        "ReferenceError" => vm.intrinsics.reference_error_proto,
+        "SyntaxError" => vm.intrinsics.syntax_error_proto,
+        "EvalError" => vm.intrinsics.eval_error_proto,
+        "URIError" => vm.intrinsics.uri_error_proto,
+        _ => None,
+    }
+}
+
 impl V8IntrinsicSnapshot {
     fn capture() -> Self {
         let object_ctor = global_value("Object");
         let array_ctor = global_value("Array");
         let function_shim = global_value("Function");
         let error_ctor = global_value("Error");
+        let error_ctors = V8_ERROR_NAMES.map(global_value);
         let object_proto = prop_of(&object_ctor, "prototype");
         let array_proto = prop_of(&array_ctor, "prototype");
         let function_proto = prop_of(&function_shim, "prototype");
         let function_ctor = prop_of(&function_proto, "constructor");
         let error_proto = prop_of(&error_ctor, "prototype");
+        let error_protos = std::array::from_fn(|i| prop_of(&error_ctors[i], "prototype"));
         Self {
             array_entries: prop_of(&array_proto, "entries"),
             array_keys: prop_of(&array_proto, "keys"),
@@ -157,10 +186,12 @@ impl V8IntrinsicSnapshot {
             array_ctor,
             function_ctor,
             error_ctor,
+            error_ctors,
             object_proto,
             array_proto,
             function_proto,
             error_proto,
+            error_protos,
         }
     }
 }
@@ -233,10 +264,12 @@ impl Shared {
             v8_array_ctor: snap.array_ctor,
             v8_function_ctor: snap.function_ctor,
             v8_error_ctor: snap.error_ctor,
+            v8_error_ctors: snap.error_ctors,
             v8_object_proto: snap.object_proto,
             v8_array_proto: snap.array_proto,
             v8_function_proto: snap.function_proto,
             v8_error_proto: snap.error_proto,
+            v8_error_protos: snap.error_protos,
             v8_array_entries: snap.array_entries,
             v8_array_keys: snap.array_keys,
             v8_array_values: snap.array_values,

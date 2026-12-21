@@ -112,7 +112,13 @@ pub trait V8HostCallbacks {
         args: &[Value],
     ) -> Result<Value, JsError>;
     /// Constructs a V8 constructor slot.
-    fn construct(&mut self, vm: &mut Vm, ctor_slot: u32, args: &[Value]) -> Result<Value, JsError>;
+    fn construct(
+        &mut self,
+        vm: &mut Vm,
+        ctor_slot: u32,
+        args: &[Value],
+        new_target: Value,
+    ) -> Result<Value, JsError>;
     /// Tests `key in v8_object` with a runtime key value.
     fn has_key(&mut self, vm: &mut Vm, slot: u32, key: Value) -> Result<bool, JsError>;
     /// Deletes a runtime key from a V8 object.
@@ -767,11 +773,11 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         &mut self,
         vm: &mut Vm,
         h: HostHandle,
-        _new_target: Value,
+        new_target: Value,
         args: &[Value],
     ) -> Result<Value, JsError> {
         self.flush_dirty_leases(vm)?;
-        let result = self.backend.construct(vm, h.raw(), args);
+        let result = self.backend.construct(vm, h.raw(), args, new_target);
         self.finish_v8(vm, result)
     }
 

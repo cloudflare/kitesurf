@@ -24,6 +24,18 @@ use crate::js::wind_wasm_exports::by_value_envelope;
 
 const MICROTASK_STEPS: usize = 4096;
 
+/// Removes Wind's shadowing `console` binding so the V8 global resolves it.
+fn drop_wind_console(vm: &mut Vm) {
+    let atom = vm.atoms.intern("console");
+    let Some(slot) = vm.global_index.remove(&atom) else {
+        return;
+    };
+    vm.globals.swap_remove(slot as usize);
+    if let Some(moved) = vm.globals.get(slot as usize) {
+        vm.global_index.insert(moved.atom, slot);
+    }
+}
+
 pub(crate) struct V8Realm {
     pub host: WindBridgeHost<V8Host>,
     pub shared: SharedRef,
@@ -47,10 +59,14 @@ pub(crate) fn build_realm(target: JsValue) -> Result<RealmHandle, RuntimeError> 
     let handle = shared.borrow().global_handle;
     let global = realm.vm.alloc_host_object(HostHandle::new(handle), false);
     if let Some(id) = global.as_object() {
+        shared.borrow_mut().wind_objs.insert(handle, id);
+    }
+    if let Some(id) = global.as_object() {
         realm.vm.global_object = Some(id);
         let atom = realm.vm.atoms.intern("globalThis");
         realm.vm.declare_global(atom, global, true);
     }
+    drop_wind_console(&mut realm.vm);
     return_parked_vm(realm.vm, &shared);
     let inner = V8Realm {
         host,
