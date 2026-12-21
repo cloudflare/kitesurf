@@ -6,15 +6,15 @@
 
 use num_bigint::BigInt;
 
-use super::{arg, bigint_ops, err, number_ops, sval, with_roots, R};
-use crate::atom::Atom;
+use super::convert::to_primitive;
+use super::{arg, bigint_ops, err, number_ops, sval, with_roots, Host, R};
 use crate::error::ErrorKind;
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ShapeId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_property};
+use crate::vm::{NativeFnPtr, Vm};
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
@@ -27,58 +27,12 @@ fn range_error(message: &'static str) -> crate::error::JsError {
     err(ErrorKind::RangeError, message)
 }
 
-fn to_number_arg(vm: &mut Vm, value: Value) -> R<f64> {
+fn to_number_arg(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         return Ok(number_ops::string_to_number(&text));
     }
-    super::to_num(vm, value)
-}
-
-fn to_primitive_number(vm: &mut Vm, value: Value) -> R<Value> {
-    if !value.is_object() {
-        return Ok(value);
-    }
-    let base = vm.enter_roots();
-    vm.root_temp(value);
-    let result = to_primitive_number_object(vm, value);
-    vm.exit_roots(base);
-    result
-}
-
-fn to_primitive_number_object(vm: &mut Vm, value: Value) -> R<Value> {
-    let mut host = BuiltinHost;
-    let key = Atom::from_symbol(super::symbol::SYMBOL_TO_PRIMITIVE);
-    let exotic = get_property(vm, &mut host, value, key)?;
-    if !exotic.is_nullish() {
-        if !super::object::is_callable(vm, exotic) {
-            return Err(err(ErrorKind::TypeError, "toPrimitive is not a function"));
-        }
-        let hint = sval(vm, "number");
-        let result = vm.call_value(exotic, value, &[hint], &mut host)?;
-        if result.is_object() {
-            return Err(err(
-                ErrorKind::TypeError,
-                "Cannot convert object to primitive value",
-            ));
-        }
-        return Ok(result);
-    }
-    for name in ["valueOf", "toString"] {
-        let atom = vm.atoms.intern(name);
-        let method = get_property(vm, &mut host, value, atom)?;
-        if !super::object::is_callable(vm, method) {
-            continue;
-        }
-        let result = vm.call_value(method, value, &[], &mut host)?;
-        if !result.is_object() {
-            return Ok(result);
-        }
-    }
-    Err(err(
-        ErrorKind::TypeError,
-        "Cannot convert object to primitive value",
-    ))
+    super::to_num_with_host(vm, host, value)
 }
 
 fn alloc_bigint(vm: &mut Vm, value: BigInt) -> Value {
@@ -127,13 +81,13 @@ fn to_bigint_primitive(vm: &Vm, value: Value) -> R<BigInt> {
     Err(err(ErrorKind::TypeError, "cannot convert value to BigInt"))
 }
 
-fn to_bigint_value(vm: &mut Vm, value: Value) -> R<BigInt> {
-    let primitive = to_primitive_number(vm, value)?;
+fn to_bigint_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R<BigInt> {
+    let primitive = to_primitive(vm, host, value, false)?;
     to_bigint_primitive(vm, primitive)
 }
 
-fn to_index_arg(vm: &mut Vm, value: Value) -> R<f64> {
-    let number = to_number_arg(vm, value)?;
+fn to_index_arg(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
+    let number = to_number_arg(vm, host, value)?;
     Ok(number_ops::to_integer_or_infinity(number))
 }
 
@@ -150,16 +104,11 @@ fn is_bigint_construct(vm: &Vm, this: Value) -> bool {
         .is_some_and(|native| core::ptr::fn_addr_eq(native.func, bigint_ctor as NativeFnPtr))
 }
 
-fn bigint_ctor(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn bigint_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     if is_bigint_construct(vm, this) {
         return Err(err(ErrorKind::TypeError, "BigInt is not a constructor"));
     }
-    let source = to_primitive_number(vm, arg(args, 0))?;
+    let source = to_primitive(vm, host, arg(args, 0), false)?;
     if source.is_bigint() {
         return Ok(source);
     }
@@ -177,36 +126,36 @@ fn bigint_ctor(
     Ok(alloc_bigint(vm, big))
 }
 
-fn parse_as_n_args(vm: &mut Vm, args: &[Value]) -> R<(u32, BigInt)> {
-    let bits = to_index_arg(vm, arg(args, 0))?;
+fn parse_as_n_args(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<(u32, BigInt)> {
+    let bits = to_index_arg(vm, host, arg(args, 0))?;
     if !(0.0..=MAX_SAFE_INTEGER).contains(&bits) {
         return Err(range_error(
             "BigInt.asIntN bits must be between 0 and 2^53-1",
         ));
     }
     let width = bits.min(f64::from(u32::MAX)) as u32;
-    let value = to_bigint_value(vm, arg(args, 1))?;
+    let value = to_bigint_value(vm, host, arg(args, 1))?;
     Ok((width, value))
 }
 
 fn bigint_as_int_n(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let (width, value) = parse_as_n_args(vm, args)?;
+    let (width, value) = parse_as_n_args(vm, host, args)?;
     let result = bigint_ops::as_int_n(width, &value)?;
     Ok(alloc_bigint(vm, result))
 }
 
 fn bigint_as_uint_n(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let (width, value) = parse_as_n_args(vm, args)?;
+    let (width, value) = parse_as_n_args(vm, host, args)?;
     let result = bigint_ops::as_uint_n(width, &value)?;
     Ok(alloc_bigint(vm, result))
 }
@@ -244,7 +193,7 @@ fn this_bigint(vm: &Vm, this: Value) -> R<BigInt> {
 
 fn bigint_to_string_method(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -253,7 +202,7 @@ fn bigint_to_string_method(
     let radix = if radix_arg.is_undefined() {
         10u8
     } else {
-        let number = to_number_arg(vm, radix_arg)?;
+        let number = to_number_arg(vm, host, radix_arg)?;
         let radix = number_ops::to_integer_or_infinity(number);
         if !(2.0..=36.0).contains(&radix) {
             return Err(range_error(

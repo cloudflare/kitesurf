@@ -32,10 +32,10 @@ use crate::value::{ShapeId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
 use super::string_ops;
-use super::{SYMBOL_ITERATOR, to_uint32};
+use super::SYMBOL_ITERATOR;
 use crate::builtins::{
     FALSE, R, TRUE, arg, err, fresh_object, global_fn, make_array_owned, method, set_prop, to_bool,
-    to_num, to_str, with_roots,
+    to_num, to_str, to_str_with_host, with_roots,
 };
 
 const TARGET: &str = "\u{0}ksStringTarget";
@@ -781,15 +781,15 @@ fn s_split(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
         {
             return Ok(result);
         }
-        let input = to_str(vm, receiver)?;
+        let input = to_str_with_host(vm, host, receiver)?;
         let input_value = sv(input);
         vm.root_temp(input_value);
         let lim = if limit.is_undefined() {
             u32::MAX
         } else {
-            to_uint32(vm, limit)?
+            crate::vm::ops::to_int32_with_host(vm, host, limit)? as u32
         };
-        let separator_id = to_str(vm, separator)?;
+        let separator_id = to_str_with_host(vm, host, separator)?;
         if lim == 0 {
             return make_array_owned(vm, Vec::new());
         }

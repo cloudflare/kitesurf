@@ -145,6 +145,23 @@ fn typed_module_sources_cache_separately() {
 }
 
 #[test]
+fn import_conversions_keep_active_host() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let src = "const spec = { toString: () => import.meta.resolve('./dep') };\
+        export const url = import.meta.resolve(spec);\
+        export const pending = import(spec);";
+    l.source("dir/main", src);
+    l.source("dir/dep", "export const value = 7;");
+    let ns = load_typed(&mut rt, &mut r, &mut l, "dir/main", None);
+    let url = get(&mut r.vm, ns, "url");
+    assert_eq!(as_text(&r.vm, url), "dir/dep");
+    let pending = get(&mut r.vm, ns, "pending");
+    assert_eq!(get(&mut r.vm, pending, "__ks_state").as_i32(), Some(1));
+    let dep = get(&mut r.vm, pending, "__ks_value");
+    assert_eq!(get(&mut r.vm, dep, "value").as_i32(), Some(7));
+}
+
+#[test]
 fn namespace_module_reads_live_host_properties() {
     let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
     let host_ns = r

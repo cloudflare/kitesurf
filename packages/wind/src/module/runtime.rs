@@ -20,7 +20,7 @@ use crate::module::namespace::{
     build_deferred_namespace, build_namespace, collect_export_names, defer_helper_atom, dns_atom,
     mangle_atom, ns_atom, run_chunk,
 };
-use crate::module::options::module_options_type;
+use crate::module::options::import_request;
 use crate::module::rewrite::{ImmutableBinding, compile_source, predeclare_source, rewrite_chunks};
 use crate::parser::parse_script;
 use crate::realm::{Intrinsics, Realm};
@@ -330,7 +330,7 @@ impl EvalHooks<'_, '_> {
     }
     fn resolve_url(&mut self, vm: &mut Vm, referrer: &str, args: &[Value]) -> Res<Value> {
         let spec = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let value = crate::vm::ops::to_string_value(vm, spec)?;
+        let value = crate::vm::ops::to_string_value_with_host(vm, self, spec)?;
         let id = value
             .as_string()
             .ok_or_else(|| err(ErrorKind::TypeError, "bad spec"))?;
@@ -460,17 +460,14 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         let referrer = referrer
             .map(str::to_owned)
             .or_else(|| (!self.referrer.is_empty()).then(|| self.referrer.clone()));
+        let request = import_request(vm, self, spec, opts);
         let runtime = self
             .local
             .get_or_insert_with(|| Box::new(ModuleRuntime::new()));
-        let outcome = runtime.import_module(
-            vm,
-            self.intrinsics,
-            &mut *self.loader,
-            referrer.as_deref(),
-            spec,
-            opts,
-        );
+        let outcome = request.and_then(|request| {
+            let loader = &mut *self.loader;
+            runtime.import_module(vm, self.intrinsics, loader, referrer.as_deref(), request)
+        });
         let runtime_errors = Rc::clone(&runtime.errors);
         let (value, fulfilled) = match outcome {
             Ok(namespace) => (namespace, true),
@@ -680,14 +677,11 @@ impl ModuleRuntime {
         specifier: Value,
         options: Value,
     ) -> Res<Value> {
-        let outcome = self.import_module(
-            &mut realm.vm,
-            realm.intrinsics,
-            loader,
-            referrer_url,
-            specifier,
-            options,
-        );
+        let request = import_request(&mut realm.vm, &mut crate::DefaultHost, specifier, options);
+        let outcome = request.and_then(|request| {
+            let vm = &mut realm.vm;
+            self.import_module(vm, realm.intrinsics, loader, referrer_url, request)
+        });
         match outcome {
             Ok(namespace) => promise_from_value(&mut realm.vm, namespace, true),
             Err(error) => {
@@ -706,15 +700,8 @@ impl ModuleRuntime {
         intrinsics: Intrinsics,
         loader: &mut dyn ModuleSourceLoader,
         referrer_url: Option<&str>,
-        specifier: Value,
-        options: Value,
+        (text, mod_type): (String, Option<String>),
     ) -> Res<Value> {
-        let spec = crate::vm::ops::to_string_value(vm, specifier)?;
-        let spec_id = spec
-            .as_string()
-            .ok_or_else(|| err(ErrorKind::TypeError, "bad spec"))?;
-        let text = vm.heap.strings.to_rust_string_lossy(spec_id);
-        let mod_type = module_options_type(vm, options)?;
         let url = loader.resolve_specifier(&text, referrer_url, mod_type.as_deref())?;
         if self
             .graph

@@ -12,7 +12,7 @@ use crate::DefaultHost;
 fn eval(realm: &mut Realm, src: &str) -> String {
     let mut host = DefaultHost;
     let value = realm.vm.eval_source(src, &mut host).expect("eval");
-    let text = ops::to_string_value(&mut realm.vm, value).expect("string");
+    let text = ops::to_string_value_with_host(&mut realm.vm, &mut host, value).expect("string");
     let id = text.as_string().expect("string id");
     realm.vm.heap.strings.to_rust_string_lossy(id)
 }

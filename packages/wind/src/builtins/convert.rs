@@ -33,7 +33,7 @@ fn call_method(
     Ok(Some(result))
 }
 
-fn to_primitive(
+pub(super) fn to_primitive(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
@@ -147,3 +147,7 @@ pub(crate) fn to_number_with_host(
     }
     ops::to_number(vm, host, value)
 }
+
+#[cfg(test)]
+#[path = "convert_tests.rs"]
+mod tests;

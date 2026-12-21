@@ -72,7 +72,7 @@ impl HostHooks<Vm> for ObjectHost {
 
 fn eval(realm: &mut Realm, host: &mut ObjectHost, source: &str) -> String {
     let value = realm.vm.eval_source(source, host).expect("eval");
-    let text = ops::to_string_value(&mut realm.vm, value).expect("string");
+    let text = ops::to_string_value_with_host(&mut realm.vm, host, value).expect("string");
     let id = text.as_string().expect("string value");
     realm.vm.heap.strings.to_rust_string_lossy(id)
 }

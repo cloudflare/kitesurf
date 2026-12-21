@@ -17,7 +17,7 @@ use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, StringId, SymbolId, Value};
-use crate::vm::{NativeFnPtr, Vm, ops};
+use crate::vm::{NativeFnPtr, Vm};
 
 use super::string_ops::{self, NormalizationForm};
 use super::{FALSE, R, TRUE, arg, ctor, err, method, to_num, to_str, to_str_with_host};
@@ -75,10 +75,6 @@ pub(crate) fn to_length(vm: &mut Vm, value: Value) -> R<f64> {
         return Ok(MAX_SAFE);
     }
     Ok(number.trunc().min(MAX_SAFE))
-}
-
-pub(crate) fn to_uint32(vm: &mut Vm, value: Value) -> R<u32> {
-    Ok(ops::to_int32(vm, value)? as u32)
 }
 
 pub(crate) fn clamp_len(index: f64, len: usize) -> usize {
@@ -782,7 +778,8 @@ pub(super) mod test_util {
             if let Some(id) = value.as_string() {
                 return self.vm.heap.strings.to_rust_string_lossy(id);
             }
-            let value = crate::vm::ops::to_string_value(&mut self.vm, value)
+            let host = &mut self.host;
+            let value = crate::vm::ops::to_string_value_with_host(&mut self.vm, host, value)
                 .unwrap_or_else(|e| panic!("{source}: {e}"));
             let id = value.as_string().unwrap_or(StringId::EMPTY);
             self.vm.heap.strings.to_rust_string_lossy(id)

@@ -78,7 +78,8 @@ impl Engine {
         if value.is_f64() {
             return Ok(number_to_string(value.as_f64_unchecked(), 10));
         }
-        let text = crate::vm::ops::to_string_value(&mut self.realm.vm, value)?;
+        let vm = &mut self.realm.vm;
+        let text = crate::vm::ops::to_string_value_with_host(vm, &mut self.host, value)?;
         let Some(id) = text.as_string() else {
             return Err(JsError::new(
                 crate::error::ErrorKind::TypeError,
