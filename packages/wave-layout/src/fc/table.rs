@@ -1996,6 +1996,9 @@ fn copy_cell_subtree(
     let mut new_node = BoxNode::new(node.kind, node.node_id, style_id);
     new_node.extra_idx = extra_idx;
     new_node.flags = node.flags;
+    if let Some(slice) = src.text_slice(node) {
+        new_node.extra_idx = dst.push_text_slice(slice);
+    }
     let new_id = dst.alloc_box(new_node);
     map.push((id, new_id));
     let children: Vec<BoxId> = src.children(id).collect();

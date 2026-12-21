@@ -13,6 +13,7 @@ mod clip_path_shapes;
 mod counter_damage_gate;
 mod css_filters;
 mod damaged_subtree_skip;
+mod first_letter;
 mod glyph_cache_panic;
 mod gradient_interpolation;
 mod ink_rect;

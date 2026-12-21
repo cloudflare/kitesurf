@@ -15,7 +15,7 @@ const GREEN_1X1: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgaGAAAAEEAIFOCxQJAAAAAElFTkSuQmCC";
 const BOX: &str = "display:block;width:20px;height:20px;background:red";
 
-fn dom(html: &str) -> DomHandle {
+pub(super) fn dom(html: &str) -> DomHandle {
     let dom = DomHandle::new(html, "https://test.example/");
     dom.set_viewport(WIDTH, HEIGHT);
     dom.resolve_layout();
@@ -42,7 +42,7 @@ pub(super) fn pixels(dom: &DomHandle) -> Vec<u8> {
 
 /// Pixels drawn by the boxes under test, which are red or green. The page around them is
 /// white with blue text, whose red and green channels are equal.
-fn inked(pixels: &[u8]) -> usize {
+pub(super) fn inked(pixels: &[u8]) -> usize {
     pixels
         .chunks_exact(4)
         .filter(|pixel| pixel[0].abs_diff(pixel[1]) > 60)

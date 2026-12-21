@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! The computed style each painted box uses, for elements and for `::before` and `::after`.
+//! The computed style each painted box uses, for elements and for pseudo-elements.
 //! Paint and stacking ask here, so no effect needs its own rule for boxes without a DOM node.
 
 use style::properties::ComputedValues;
@@ -36,7 +36,7 @@ impl<'a> BoxStyles<'a> {
 
     pub fn pseudo_box(&self, box_id: BoxId) -> Option<PseudoBox> {
         let source = self.provider?.pseudo_box(box_id)?;
-        let style = self.doc.probe_pseudo_style(source.origin, source.pseudo)?;
+        let style = source.style(self.doc)?;
         Some(PseudoBox {
             origin: source.origin,
             style,

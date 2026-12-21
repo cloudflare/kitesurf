@@ -8,6 +8,7 @@
 
 pub mod bidi_segment;
 pub mod eviction;
+pub mod first_letter;
 pub mod fonts;
 pub mod shape;
 
