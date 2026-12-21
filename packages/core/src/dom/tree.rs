@@ -9,6 +9,7 @@ use std::panic;
 use html5ever::{local_name, LocalName, Namespace, QualName};
 use wasm_bindgen::prelude::*;
 use wave_dom::element::{ElementData, FormControlState, NamespaceId};
+use wave_dom::flat_tree::light_children;
 use wave_dom::{Document, NodeKind, ShadowRootMode};
 
 use crate::NodeId;
@@ -192,29 +193,20 @@ fn find_title(doc: &Document) -> Option<NodeId> {
         doc.element(id)
             .is_some_and(|el| &*el.local_name == local && el.ns == ns)
     };
-    let elements = |id: NodeId| -> Vec<NodeId> {
-        doc.children(id)
-            .into_iter()
-            .filter(|&child| doc.element(child).is_some())
-            .collect()
-    };
-    let svg_title = |svg: NodeId| -> Option<NodeId> {
-        elements(svg)
-            .into_iter()
-            .find(|&id| is_tag(id, "title", NamespaceId::Svg))
-    };
-    let root = elements(doc.root()).into_iter().next()?;
+    let elements = |id| light_children(doc, id).filter(|&child| is_dom_element(doc, child));
+    let svg_title = |svg| elements(svg).find(|&id| is_tag(id, "title", NamespaceId::Svg));
+    let root = elements(doc.root()).next()?;
     if is_tag(root, "svg", NamespaceId::Svg) {
         return svg_title(root);
     }
     find_html_title(doc).or_else(|| {
-        let body = elements(root)
-            .into_iter()
-            .find(|&id| is_tag(id, "body", NamespaceId::Html))?;
-        match elements(body).as_slice() {
-            [only] if is_tag(*only, "svg", NamespaceId::Svg) => svg_title(*only),
-            _ => None,
+        let body = elements(root).find(|&id| is_tag(id, "body", NamespaceId::Html))?;
+        let mut children = elements(body);
+        let only = children.next()?;
+        if children.next().is_some() || !is_tag(only, "svg", NamespaceId::Svg) {
+            return None;
         }
+        svg_title(only)
     })
 }
 
@@ -2127,10 +2119,13 @@ impl DomHandle {
         if doc.links(internal_id).is_none() {
             return Vec::new();
         }
-        doc.children(children_parent(&doc, internal_id))
-            .into_iter()
-            .map(|id| self.external_node_id(id))
-            .collect()
+        let mut handles = self.node_handles.borrow_mut();
+        let ids = light_children(&doc, children_parent(&doc, internal_id))
+            .map(|id| handles.external_for(id))
+            .collect();
+        drop(handles);
+        drop(doc);
+        ids
     }
 
     /// The number of children of `node_id`, or 0 for an unknown node.
@@ -2185,12 +2180,12 @@ impl DomHandle {
             Err(_) => return -1,
         };
         let parent = children_parent(&doc, internal_id);
-        let edge = if from_end {
-            doc.last_child(parent)
+        let mut elements = light_children(&doc, parent).filter(|&id| is_dom_element(&doc, id));
+        let found = if from_end {
+            elements.next_back()
         } else {
-            doc.links(parent).and_then(|links| links.first_child)
+            elements.next()
         };
-        let found = element_from(&doc, edge, !from_end);
         drop(doc);
         found.map_or(-1, |id| self.external_node_id_i32(id))
     }
@@ -2205,9 +2200,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return 0,
         };
-        let count = doc
-            .children(children_parent(&doc, internal_id))
-            .into_iter()
+        let count = light_children(&doc, children_parent(&doc, internal_id))
             .filter(|&cid| is_dom_element(&doc, cid))
             .count();
         drop(doc);
@@ -2224,12 +2217,12 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Vec::new(),
         };
-        let ids: Vec<u32> = doc
-            .children(children_parent(&doc, internal_id))
-            .into_iter()
+        let mut handles = self.node_handles.borrow_mut();
+        let ids = light_children(&doc, children_parent(&doc, internal_id))
             .filter(|&cid| is_dom_element(&doc, cid))
-            .map(|cid| self.external_node_id(cid))
+            .map(|cid| handles.external_for(cid))
             .collect();
+        drop(handles);
         drop(doc);
         ids
     }

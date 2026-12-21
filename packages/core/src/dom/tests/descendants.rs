@@ -46,6 +46,9 @@ fn element_walks_skip_non_elements_and_stop_at_each_edge() {
     let first = id(&dom, "i");
     let last = id(&dom, "b");
     let gap = dom.child_id_at(parent, 2) as u32;
+    assert_eq!(dom.child_ids(parent).len(), 6);
+    assert_eq!(dom.child_element_count(parent), 2);
+    assert_eq!(dom.element_child_ids(parent), [first, last]);
     assert_eq!(dom.first_element_child_id(parent), first as i32);
     assert_eq!(dom.last_element_child_id(parent), last as i32);
     assert_eq!(dom.adjacent_element_sibling_id(first, false), -1);
@@ -54,6 +57,8 @@ fn element_walks_skip_non_elements_and_stop_at_each_edge() {
     assert_eq!(dom.adjacent_element_sibling_id(last, false), first as i32);
     assert_eq!(dom.adjacent_element_sibling_id(last, true), -1);
     assert!(dom.remove_node(first));
+    assert_eq!(dom.child_element_count(parent), 1);
+    assert_eq!(dom.element_child_ids(parent), [last]);
     assert_eq!(dom.adjacent_element_sibling_id(first, true), -1);
     assert_eq!(dom.adjacent_element_sibling_id(last, false), -1);
 }

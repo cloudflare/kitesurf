@@ -233,14 +233,16 @@ fn is_shadow_slot(doc: &Document, node: NodeId) -> bool {
 /// Zero-allocation iterator over a node's light-DOM children.
 pub struct LightChildren<'a> {
     doc: &'a Document,
-    next: Option<NodeId>,
+    front: Option<NodeId>,
+    back: Option<NodeId>,
 }
 
 /// Return an iterator over `node`'s light-DOM children.
 pub fn light_children(doc: &Document, node: NodeId) -> LightChildren<'_> {
     LightChildren {
         doc,
-        next: doc.links(node).and_then(|links| links.first_child),
+        front: doc.links(node).and_then(|links| links.first_child),
+        back: doc.last_child(node),
     }
 }
 
@@ -248,8 +250,26 @@ impl Iterator for LightChildren<'_> {
     type Item = NodeId;
 
     fn next(&mut self) -> Option<NodeId> {
-        let current = self.next?;
-        self.next = self.doc.links(current).and_then(|links| links.next_sibling);
+        let current = self.front?;
+        if self.front == self.back {
+            self.front = None;
+            self.back = None;
+        } else {
+            self.front = self.doc.links(current)?.next_sibling;
+        }
+        Some(current)
+    }
+}
+
+impl DoubleEndedIterator for LightChildren<'_> {
+    fn next_back(&mut self) -> Option<NodeId> {
+        let current = self.back?;
+        if self.front == self.back {
+            self.front = None;
+            self.back = None;
+        } else {
+            self.back = self.doc.prev_sibling(current);
+        }
         Some(current)
     }
 }
@@ -706,6 +726,29 @@ mod tests {
             .attach_shadow(host, ShadowRootMode::Open)
             .expect("shadow root attaches");
         (host, shadow)
+    }
+
+    #[test]
+    fn light_children_can_meet_in_the_middle_without_wrapping() {
+        let mut doc = Document::new();
+        let parent = html_element(&mut doc, "p");
+        assert_eq!(light_children(&doc, parent).next_back(), None);
+        let a = text_node(&mut doc, "a");
+        let b = html_element(&mut doc, "span");
+        let c = text_node(&mut doc, "c");
+        for child in [a, b, c] {
+            doc.append_child(parent, child);
+        }
+        assert_eq!(
+            light_children(&doc, parent).rev().collect::<Vec<_>>(),
+            [c, b, a]
+        );
+        let mut children = light_children(&doc, parent);
+        assert_eq!(children.next(), Some(a));
+        assert_eq!(children.next_back(), Some(c));
+        assert_eq!(children.next_back(), Some(b));
+        assert_eq!(children.next(), None);
+        assert_eq!(children.next_back(), None);
     }
 
     #[test]
