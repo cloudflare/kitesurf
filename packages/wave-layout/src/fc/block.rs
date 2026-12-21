@@ -593,10 +593,15 @@ mod inner {
         }
 
         /// The part of a formatting-context band inside this block and its child's inline margins.
+        /// Negative margins reach outside this block, but only where no float narrows it.
         fn margin_band(&self, start: f32, end: f32, margins: (f32, f32)) -> (f32, f32) {
-            let start = (start - self.bfc_inline_offset).clamp(0.0, self.content_inline).max(margins.0);
-            let end = (end - self.bfc_inline_offset).min(self.content_inline - margins.1);
-            (start, end.max(start))
+            let start = (start - self.bfc_inline_offset).clamp(0.0, self.content_inline);
+            let end = (end - self.bfc_inline_offset).min(self.content_inline);
+            if start <= 0.0 && end >= self.content_inline {
+                return (margins.0, (self.content_inline - margins.1).max(margins.0));
+            }
+            let start = start.max(margins.0);
+            (start, end.min(self.content_inline - margins.1).max(start))
         }
 
         fn layout_float(&mut self, child: BoxId, style: &BoxStyle) {

@@ -64,6 +64,14 @@ fn percentage_width_beside_a_float_uses_the_containing_block() {
 }
 
 #[test]
+fn negative_margins_apply_unless_a_float_narrows_the_block() {
+    let open = "<div class=r style='display:grid;margin:0 -20px;height:9px'></div>";
+    assert_eq!(rects(open), [[-12.0, 8.0, 824.0, 9.0]]);
+    let beside = format!("{FLOAT}{open}");
+    assert_eq!(rects(&beside), [[48.0, 8.0, 744.0, 9.0]]);
+}
+
+#[test]
 fn floated_replaced_element_keeps_its_specified_height() {
     assert_eq!(
         rects(
