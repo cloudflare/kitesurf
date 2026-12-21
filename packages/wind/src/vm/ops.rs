@@ -443,6 +443,10 @@ fn primitive_pair(
     pc: u32,
 ) -> OpRes<(Value, Value)> {
     let left = primitive_arg(vm, host, left, hint, pc)?;
+    // ToNumeric rejects a left Symbol before it converts the right operand; `+` does not.
+    if hint == PrimitiveHint::Number && left.is_symbol() {
+        number_arg(vm, host, left, pc)?;
+    }
     let right = vm.with_root(left, |vm| primitive_arg(vm, host, right, hint, pc))?;
     Ok((left, right))
 }
