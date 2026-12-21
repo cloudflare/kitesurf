@@ -26,6 +26,9 @@ mod stmt_using;
 #[path = "stmt_annex_b.rs"]
 mod stmt_annex_b;
 
+#[path = "stmt_completion.rs"]
+mod stmt_completion;
+
 use stmt_using::{collect_using_range_entries, collect_using_stmt_entries, UsingScope};
 
 type R = Result<(), JsError>;
@@ -60,6 +63,7 @@ struct Ctx {
     finalizers: Vec<FinalizerFrame>,
     with_stack: Vec<u8>,
     using_scopes: Vec<UsingScope>,
+    completion: Option<u8>,
 }
 
 fn stmt_terminates(a: &AstArena, s: StmtId) -> bool {
@@ -249,6 +253,7 @@ impl<'a> Compiler<'a> {
         }
         let node = self.arena.stmt(stmt_id);
         let span = node.span;
+        self.reset_completion(ctx, &node.kind, span);
         match &node.kind {
             StmtKind::Block { body } => self.compile_block_with(*body, span, ctx),
             StmtKind::Empty => Ok(()),
@@ -256,7 +261,7 @@ impl<'a> Compiler<'a> {
                 self.emit_ext(ExtOp::Debugger, 0, 0, span);
                 Ok(())
             }
-            StmtKind::Expr { expr } => self.emit_discard_expr(*expr),
+            StmtKind::Expr { expr } => self.compile_expr_stmt(*expr, ctx),
             StmtKind::VarDecl { kind, decls } => self.compile_var_decl(*kind, *decls, span, ctx),
             StmtKind::If {
                 test,
@@ -821,7 +826,9 @@ impl<'a> Compiler<'a> {
         self.emit_jmp_label(finally_label, span);
         let frame = self.pop_finalizer(ctx).expect("finalizer frame");
         self.bind_label(finally_label);
+        let saved = self.enter_finally_completion(ctx, span)?;
         self.compile_stmt_with(finalizer, ctx)?;
+        self.leave_finally_completion(ctx, saved, span);
         let mark = self.temp_mark();
         let base = self.alloc_temps(2, span)?;
         let (state_reg, cmp) = (frame.state_reg, base + 1);
@@ -868,6 +875,7 @@ impl<'a> Compiler<'a> {
                 self.bind_pattern_from_reg(pat, reg, span)?;
             }
         }
+        self.clear_completion(ctx, span);
         let result = self.compile_stmt_with(cl.body, ctx);
         let start = self.scope_start_reg(scope_idx);
         self.emit_scope_close_if_captured(scope_idx, start, span);

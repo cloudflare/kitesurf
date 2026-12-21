@@ -922,26 +922,7 @@ impl<'a> Compiler<'a> {
         for (atom, func_id) in func_decls {
             self.emit_hoisted_global_function(atom, func_id, span)?;
         }
-        let count = stmts.len();
-        for (index, &stmt_id) in stmts.iter().enumerate() {
-            if index + 1 == count
-                && let StmtKind::Expr { expr } = arena.stmt(stmt_id).kind
-            {
-                let mark = self.temp_mark();
-                let dst = self.alloc_temp(arena.stmt(stmt_id).span)?;
-                self.compile_expr_to(expr, dst)?;
-                self.emit_abx(Opcode::Return, dst, 0, arena.stmt(stmt_id).span);
-                self.free_temps(mark);
-                return Ok(());
-            }
-            self.compile_stmt(stmt_id)?;
-        }
-        let mark = self.temp_mark();
-        let dst = self.alloc_temp(span)?;
-        self.emit_undefined(dst, span);
-        self.emit_abx(Opcode::Return, dst, 0, span);
-        self.free_temps(mark);
-        Ok(())
+        self.compile_completion_body(stmts, |_, _| Ok(()))
     }
 
     fn emit_hoisted_global_function(

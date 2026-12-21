@@ -5,6 +5,7 @@
 //! Compiler, verifier, and swap tests.
 
 mod boa_cases;
+mod completion;
 mod features;
 mod super_home;
 mod updates;
