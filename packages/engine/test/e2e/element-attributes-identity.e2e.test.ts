@@ -7,6 +7,24 @@
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
+test("open toggles details content even without a wrapper box", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><details><summary>More</summary>
+      <div style="display:contents"><div style="height:50px"></div></div></details>`,
+  );
+  expect(
+    await page.evaluate(() => {
+      const details = document.querySelector("details")!;
+      const closed = details.offsetHeight;
+      details.setAttribute("open", "");
+      const opened = details.offsetHeight;
+      details.removeAttribute("open");
+      return [opened - closed, details.offsetHeight - closed];
+    }),
+  ).toEqual([50, 0]);
+});
+
 const MARKUP = `<span id="s1" class="a">one</span><span id="s2">two</span><b></b><b></b>
 <svg xmlns:xlink="http://www.w3.org/1999/xlink"><a id="sa" xlink:href="#h"></a></svg>
 <a id="ha" href="#x">html</a><p id="p">x<i>y</i></p>

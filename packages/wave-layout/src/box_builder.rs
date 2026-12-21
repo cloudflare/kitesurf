@@ -11,11 +11,11 @@ use style::selector_parser::PseudoElement;
 use crate::counters::{format_marker, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle};
 use crate::geometry::Direction;
 use wave_dom::element::{ElementData, FormControlState, ReplacedData};
-use wave_dom::flat_tree::{flat_children, flat_parent, for_each_flat_child};
+use wave_dom::flat_tree::{flat_children, flat_parent, for_each_flat_child, light_children};
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
 use wave_text::fonts::FontStyle;
-use markup5ever::LocalName;
+use markup5ever::{local_name, LocalName};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::box_tree::{
@@ -181,6 +181,18 @@ impl Builder<'_> {
 
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         let doc = self.doc;
+        if is_closed_details(doc, node) {
+            // Only the first direct summary occupies the visible slot. An author
+            // display override cannot expose the collapsed content slot.
+            let summary = light_children(doc, node).find(|&child| {
+                doc.element(child)
+                    .is_some_and(|c| c.ns.is_html() && c.local_name == local_name!("summary"))
+            });
+            if let Some(summary) = summary {
+                self.build_node(summary, style, kind);
+            }
+            return;
+        }
         for_each_flat_child(doc, node, |child| {
             self.build_node(child, style, kind);
         });
@@ -375,7 +387,7 @@ impl Builder<'_> {
     /// or a non-replaced, non-OOF `display: inline` element, so layout can read the DOM
     /// directly without materializing throwaway inline/text `BoxNode`s.
     fn is_pure_inline_dom_subtree(&mut self, node: NodeId, depth: usize) -> bool {
-        if depth > 24 {
+        if depth > 24 || is_closed_details(self.doc, node) {
             return false;
         }
         let mut ok = true;
@@ -1297,6 +1309,12 @@ impl Builder<'_> {
         self.tree.append_child(wrapper, child);
         wrapper
     }
+}
+
+fn is_closed_details(doc: &Document, node: NodeId) -> bool {
+    doc.element(node)
+        .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details"))
+        && doc.attr(node, &local_name!("open")).is_none()
 }
 
 fn is_direct_inline_host(kind: BoxKind) -> bool {
@@ -2749,6 +2767,40 @@ mod tests {
         assert_eq!(kinds, [BoxKind::Block, BoxKind::AnonymousBlock]);
         let wrapper = tree.children(host).nth(1).expect("wrapper");
         assert_eq!(child_kinds(&tree, wrapper), [BoxKind::Inline]);
+    }
+
+    #[test]
+    fn closed_details_builds_only_its_first_summary_child() {
+        let doc = parse_resolved(
+            "<details id=\"closed\">bare<div style=\"display:contents\">\
+             <summary id=\"nested\">nested</summary>wrapped</div>\
+             <summary id=\"first\">first</summary><summary id=\"second\">second</summary>\
+             <span style=\"display:block\">forced</span></details>\
+             <details id=\"text\">only text</details>\
+             <details id=\"open\" open><div style=\"display:contents\">\
+             <span id=\"shown\">shown</span></div></details>",
+        );
+        let tree = build_box_tree(&doc);
+        let subtree_text = |id: &str| {
+            let mut text = String::new();
+            let mut stack = vec![box_for(&tree, &doc, id)];
+            while let Some(current) = stack.pop() {
+                text.extend(tree.text(current, &doc));
+                stack.extend(tree.children(current));
+            }
+            text
+        };
+        let closed = subtree_text("closed");
+        assert!(closed.contains("first"), "closed={closed:?}");
+        for hidden in ["bare", "nested", "wrapped", "second", "forced"] {
+            assert!(!closed.contains(hidden), "{hidden} in closed={closed:?}");
+        }
+        assert!(find_box(&tree, find_by_id(&doc, "first")).is_some());
+        assert!(find_box(&tree, find_by_id(&doc, "nested")).is_none());
+        assert!(find_box(&tree, find_by_id(&doc, "second")).is_none());
+        assert_eq!(subtree_text("text"), "");
+        assert!(find_box(&tree, find_by_id(&doc, "shown")).is_some());
+        assert!(subtree_text("open").contains("shown"));
     }
 
     #[test]

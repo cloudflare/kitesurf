@@ -1204,6 +1204,29 @@ mod tests {
     }
 
     #[test]
+    fn toggling_details_open_rebuilds_children_whose_display_is_unchanged() {
+        let (mut doc, mut text, mut engine) = incremental_layout(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <details id='d'><summary>More</summary><div style='display:contents'>\
+             <p style='height:32px;margin:0'>body</p></div></details></body></html>",
+        );
+        let closed = rect_of(&doc, &engine, "d").height;
+        assert!(closed > 0.0);
+        let details = node_id(&doc, "d");
+        let open = markup5ever::LocalName::from("open");
+        let ns = wave_dom::element::NamespaceId::None;
+        assert!(doc.set_attr(details, open.clone(), ns, None, ""));
+        doc.resolve_styles();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let opened = rect_of(&doc, &engine, "d").height;
+        close(opened - closed, 32.0);
+        assert!(doc.remove_attr(details, &open, ns));
+        doc.resolve_styles();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        close(rect_of(&doc, &engine, "d").height, closed);
+    }
+
+    #[test]
     fn scroll_reshapes_newly_visible_evicted_inline_blocks() {
         let mut html = String::from(
             "<!doctype html><html><head><style>body{margin:0} p{margin:0;height:20px}</style></head><body>",

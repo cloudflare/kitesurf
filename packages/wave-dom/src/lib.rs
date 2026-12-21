@@ -2142,6 +2142,14 @@ impl Document {
             || self.has_attr_content()
     }
 
+    // Layout hides a closed details' content whatever its display, so toggling `open` must
+    // rebuild boxes even when the restyle changes no computed display.
+    fn attr_toggles_details(&self, node: NodeId, local: &LocalName, ns: NamespaceId) -> bool {
+        ns == NamespaceId::None
+            && *local == local_name!("open")
+            && self.is_html_tag(node, "details")
+    }
+
     /// Borrow the text slice of a Text or Comment node.
     #[inline]
     pub fn text(&self, node: NodeId) -> Option<&str> {
@@ -2521,7 +2529,7 @@ impl Document {
         if is_base_href {
             self.maybe_refresh_base_after_href_change(node);
         }
-        if affects_generated_content {
+        if affects_generated_content || self.attr_toggles_details(node, &local, ns) {
             self.mark_preserve_damage();
         }
         self.damage.insert(
@@ -2658,7 +2666,7 @@ impl Document {
         if is_base_href {
             self.maybe_refresh_base_after_href_change(node);
         }
-        if affects_generated_content {
+        if affects_generated_content || self.attr_toggles_details(node, local, ns) {
             self.mark_preserve_damage();
         }
         self.damage.insert(Damage::ALL);
