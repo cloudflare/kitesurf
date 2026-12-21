@@ -590,7 +590,6 @@ impl<'a> Compiler<'a> {
                     || sub == ExtOp::SetPrivate as u8
                     || sub == ExtOp::HasPrivate as u8
                     || sub == ExtOp::GetSuperProp as u8
-                    || sub == ExtOp::SetSuperProp as u8
                 {
                     return true;
                 }

@@ -104,6 +104,37 @@ fn closure_upvalue(vm: &Vm, frame_index: usize, index: usize) -> Option<UpvalId>
     closure.upvalues.get(index).copied()
 }
 
+pub(crate) fn closure_home(vm: &Vm, closure: ObjectId) -> Option<ObjectId> {
+    let header = vm.heap.header(closure);
+    if header.kind != ObjectKind::Closure {
+        return None;
+    }
+    vm.heap.closures.get_raw(header.payload as u32)?.home
+}
+
+pub(crate) fn set_closure_home(vm: &mut Vm, closure: Value, home: Value) {
+    let (Some(closure), Some(home)) = (closure.as_object(), home.as_object()) else {
+        return;
+    };
+    let header = vm.heap.header(closure);
+    if header.kind == ObjectKind::Closure
+        && let Some(data) = vm.heap.closures.get_raw_mut(header.payload as u32)
+    {
+        data.home = Some(home);
+    }
+}
+
+/// `GetSuperBase` of the running function: undefined without a `[[HomeObject]]`, otherwise
+/// the home object's prototype, which may be null.
+pub(crate) fn super_base(vm: &Vm) -> Value {
+    let home = vm.frames.last().and_then(|f| closure_home(vm, f.closure));
+    let Some(home) = home else {
+        return Value::UNDEFINED;
+    };
+    let proto = vm.heap.header(home).proto;
+    proto.map_or(Value::NULL, Value::from_object)
+}
+
 /// Closes every open upvalue at or above register `down_to`.
 pub(crate) fn close_upvalues(vm: &mut Vm, down_to: u32) {
     close_upvalues_where(vm, down_to, |_| true);
@@ -240,10 +271,17 @@ pub(crate) fn create_closure(
     let object_value = Value::from_object(object);
     vm.heap.roots.push(object_value);
     let upvalues = resolve_upvalues(vm, frame_index, frame.reg_base, &descriptors);
+    let arrow = child_flags.has(crate::compiler::bytecode::ChunkFlags::ARROW);
+    let home = if arrow {
+        closure_home(vm, frame.closure)
+    } else {
+        None
+    };
     let data = ClosureData {
         chunk: Some(child_chunk),
         env: None,
         upvalues,
+        home,
     };
     let index = vm.heap.alloc_closure(data);
     let mut patched = vm.heap.header(object);

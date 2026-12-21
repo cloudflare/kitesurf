@@ -58,6 +58,7 @@ pub(crate) fn run_chunk(
             chunk: Some(chunk),
             env: None,
             upvalues: Vec::new(),
+            home: None,
         },
     );
     vm.call_value(Value::from_object(id), Value::UNDEFINED, &[], host)

@@ -327,7 +327,11 @@ impl Parser<'_> {
             self.record_private_name(state, atom, 1, is_static, self.cur.span)?;
         }
         let value = if self.eat_punct(Punct::Assign)? {
-            self.parse_assignment_expression()?
+            let outer = (self.ctx.allow_super, self.ctx.allow_super_call);
+            (self.ctx.allow_super, self.ctx.allow_super_call) = (true, false);
+            let value = self.parse_assignment_expression();
+            (self.ctx.allow_super, self.ctx.allow_super_call) = outer;
+            value?
         } else {
             ExprId::NONE
         };

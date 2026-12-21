@@ -346,6 +346,7 @@ fn alloc_bound_closure(
             chunk: Some(chunk),
             env: None,
             upvalues,
+            home: None,
         });
         let mut patched = vm.heap.header(object);
         patched.payload = u64::from(index);

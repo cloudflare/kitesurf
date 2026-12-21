@@ -919,6 +919,7 @@ pub(crate) enum LValue {
     Prop { obj: u8, ic: Option<u8>, atom: Atom },
     Elem { obj: u8, key: u8 },
     Private { obj: u8, atom: Atom, constant: bool },
+    Super { recv: u8, base: u8, key: u8 },
 }
 
 pub(crate) fn compound_binary(op: AssignOp) -> Option<BinaryOp> {

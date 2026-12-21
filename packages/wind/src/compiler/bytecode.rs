@@ -235,7 +235,7 @@ pub enum ExtOp {
     CopyDataProps = 35,
     CreateClass = 36,
     GetSuperProp = 37,
-    SetSuperProp = 38,
+    SetHomeObject = 38,
     SuperConstruct = 39,
     GetPrivate = 40,
     SetPrivate = 41,
@@ -261,6 +261,7 @@ pub enum ExtOp {
     TemplateConcat = 61,
     GetWideLocal = 62,
     SetWideLocal = 63,
+    GetSuperBase = 64,
 }
 
 /// Immediate operand tags for `Opcode::LoadPrim`.

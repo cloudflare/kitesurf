@@ -612,10 +612,12 @@ fn make_eval_closure(vm: &mut Vm, chunk: ChunkId, frame: CallFrame) -> Result<Va
         let slot = frame.reg_base.saturating_add(u32::from(descriptor.index));
         upvalues.push(upvalue::capture_upvalue(vm, slot));
     }
+    let home = upvalue::closure_home(vm, frame.closure);
     let index = vm.heap.alloc_closure(ClosureData {
         chunk: Some(chunk),
         env: None,
         upvalues,
+        home,
     });
     let mut patched = vm.heap.header(object);
     patched.payload = u64::from(index);
@@ -672,7 +674,9 @@ pub(super) fn direct_eval(
         }
     }
     let result = (|| -> Result<Value, JsError> {
-        let mut program = crate::parser::parse_script(&source, &mut vm.atoms, strict)?;
+        let in_method = upvalue::closure_home(vm, frame.closure).is_some();
+        let mut program =
+            crate::parser::parse_direct_eval(&source, &mut vm.atoms, strict, in_method)?;
         let current_index = vm.frames.len() - 1;
         let mut env_index = current_index;
         while env_index > 0 && chunk_named(vm, vm.frames[env_index].chunk, "eval") {

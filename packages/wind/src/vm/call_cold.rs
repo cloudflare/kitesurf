@@ -360,6 +360,7 @@ pub(crate) fn create_class(
     }
     vm.heap.set_header(ctor, &ctor_header);
     let proto_value = Value::from_object(proto_id);
+    upvalue::set_closure_home(vm, ctor_value, proto_value);
     property::define_data_property(
         vm,
         host,
@@ -375,15 +376,6 @@ pub(crate) fn create_class(
         *slot = ctor_value;
     }
     Ok(())
-}
-pub(crate) fn super_proto_target(vm: &Vm, recv: Value) -> Option<ObjectId> {
-    let id = recv.as_object()?;
-    let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Closure {
-        return header.proto;
-    }
-    let home = header.proto?;
-    vm.heap.header(home).proto
 }
 pub(crate) fn super_construct(
     vm: &mut Vm,
