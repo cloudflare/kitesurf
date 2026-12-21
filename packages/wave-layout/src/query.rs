@@ -7,7 +7,8 @@
 use wave_dom::NodeId;
 use rustc_hash::FxHashMap;
 use crate::fragment::{FragmentPayload, FragmentTree, LineItem, StickyConstraint};
-use crate::geometry::{PhysicalPoint, PhysicalRect};
+use crate::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize};
+use crate::style_extract::LengthPctAuto;
 use crate::FragmentId;
 
 pub use crate::query_ext::*;
@@ -849,6 +850,90 @@ fn scroll_container_content_rect(
         overflow_w,
         overflow_h,
     )
+}
+
+/// Resolve a sticky node's insets against its per-axis scrollport before
+/// over-constraint adjustment, for `getComputedStyle`.
+pub fn sticky_raw_insets(
+    tree: &FragmentTree,
+    node: NodeId,
+    inset: [LengthPctAuto; 4],
+    viewport: PhysicalSize,
+) -> Option<[Option<f32>; 4]> {
+    let frag_id = sticky_fragment_for_node(tree, node)?;
+    let fragment = tree.get(frag_id)?;
+    let FragmentPayload::Sticky(index) = fragment.payload() else {
+        return None;
+    };
+    let constraint = tree.sticky(index)?;
+    let vertical = constraint.scroll_container_fragment;
+    let horizontal = if fragment.is_table_part() {
+        vertical
+    } else {
+        constraint.containing_block_fragment.or(vertical)
+    };
+    let cb = constraint.containing_block;
+    let port_w = sticky_scrollport_size(tree, horizontal, true, cb.width.max(0.0), viewport);
+    let port_h = sticky_scrollport_size(tree, vertical, false, cb.height.max(0.0), viewport);
+    let [top, right, bottom, left] = inset;
+    Some([
+        resolve_sticky_inset(top, port_h),
+        resolve_sticky_inset(right, port_w),
+        resolve_sticky_inset(bottom, port_h),
+        resolve_sticky_inset(left, port_w),
+    ])
+}
+
+fn sticky_fragment_for_node(tree: &FragmentTree, node: NodeId) -> Option<FragmentId> {
+    tree.fragments_for_node(node)
+        .iter()
+        .copied()
+        .find(|&id| {
+            tree.get(id)
+                .is_some_and(|f| matches!(f.payload(), FragmentPayload::Sticky(_)))
+        })
+        .or_else(|| {
+            sticky_nodes(tree)
+                .into_iter()
+                .find_map(|(id, n)| (n == Some(node)).then_some(id))
+        })
+}
+
+fn sticky_scrollport_size(
+    tree: &FragmentTree,
+    container: Option<FragmentId>,
+    horizontal: bool,
+    fallback: f32,
+    viewport: PhysicalSize,
+) -> Option<f32> {
+    let Some(id) = container else {
+        return Some(fallback);
+    };
+    if tree.root() == Some(id) {
+        return Some(if horizontal {
+            viewport.width
+        } else {
+            viewport.height
+        });
+    }
+    let Some(fragment) = tree.get(id) else {
+        return Some(fallback);
+    };
+    if !fragment.clips_overflow() {
+        return Some(fallback);
+    }
+    let border = fragment.border(tree);
+    let size = if horizontal {
+        fragment.border_rect.width - border.left - border.right
+    } else {
+        fragment.border_rect.height - border.top - border.bottom
+    };
+    Some(if size > 0.0 { size } else { fallback })
+}
+
+fn resolve_sticky_inset(value: LengthPctAuto, basis: Option<f32>) -> Option<f32> {
+    let resolved = value.resolve(basis)?;
+    resolved.is_finite().then_some(resolved)
 }
 
 pub(crate) fn sticky_offset(

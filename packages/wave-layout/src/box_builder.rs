@@ -1349,12 +1349,10 @@ fn populate_replaced_metadata(
             image.natural_width > 0 && image.natural_height > 0
         }
         Some(ReplacedData::Svg(snapshot)) => {
-            let valid = |v: Option<f32>| v.is_some_and(|n| n.is_finite() && n > 0.0);
-            let natural = valid(snapshot.natural_width) && valid(snapshot.natural_height);
             meta.natural_width = snapshot.natural_width.or(meta.natural_width);
             meta.natural_height = snapshot.natural_height.or(meta.natural_height);
             meta.aspect_ratio = snapshot.aspect_ratio.or(meta.aspect_ratio);
-            natural
+            false
         }
         Some(ReplacedData::Canvas { width, height, .. }) => {
             set_u32_dimensions(meta, *width, *height);

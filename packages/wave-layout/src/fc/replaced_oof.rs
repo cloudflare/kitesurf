@@ -655,7 +655,20 @@ fn ancestor_scroll_container(
             break;
         };
         let style = ctx.boxes.style_by_id(node.style_id);
-        if ancestor_clips_axis(ctx, node, style, horizontal) {
+        let body_scrolls =
+            style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible;
+        if body_scrolls && body_overflow_propagates(ctx, node) {
+            return node.parent.and_then(|parent| box_fragment(ctx, parent));
+        }
+        let overflow = if horizontal {
+            style.overflow_x
+        } else {
+            style.overflow_y
+        };
+        if matches!(
+            overflow,
+            OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto
+        ) {
             if let Some(fragment) = box_fragment(ctx, ancestor) {
                 return Some(fragment);
             }
@@ -663,26 +676,6 @@ fn ancestor_scroll_container(
         current = containing_block_parent(ctx, node.parent, style);
     }
     None
-}
-
-fn ancestor_clips_axis(
-    ctx: &LayoutCtx<'_>,
-    node: &crate::box_tree::BoxNode,
-    style: &BoxStyle,
-    horizontal: bool,
-) -> bool {
-    let overflow = if horizontal {
-        style.overflow_x
-    } else {
-        style.overflow_y
-    };
-    if body_overflow_propagates(ctx, node) {
-        return false;
-    }
-    matches!(
-        overflow,
-        OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto
-    )
 }
 
 fn body_overflow_propagates(ctx: &LayoutCtx<'_>, node: &crate::box_tree::BoxNode) -> bool {
@@ -767,7 +760,12 @@ fn scrollport_axis_size(
         }
         return Some(fallback);
     };
-    if Some(scroll) == ctx.fragments.root() {
+    let is_root = Some(scroll) == ctx.fragments.root()
+        || ctx
+            .fragments
+            .get(scroll)
+            .is_some_and(|fragment| ctx.boxes.root() == Some(fragment.box_id));
+    if is_root {
         if let Some(doc) = ctx.doc {
             let viewport = doc.viewport();
             return Some(if horizontal {
@@ -1004,7 +1002,7 @@ fn shrink_replaced_inline(
         }
         return (w, h);
     }
-    let shrinkable = !meta.has_natural_size
+    let shrinkable = meta.has_natural_size
         && !meta.is_form_control
         && spec_w.is_none()
         && !(spec_h.is_some() && ratio.is_some());

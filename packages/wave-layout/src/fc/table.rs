@@ -999,8 +999,9 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
         caption_min = caption_min.max(m.min_content.max(0.0) + extra);
         caption_max = caption_max.max(m.max_content.max(0.0) + extra);
     }
+    let caption_cap = if st.cells.is_empty() { caption_max } else { caption_min };
     min = min.max(caption_min);
-    max = max.max(caption_max);
+    max = max.max(caption_cap);
     if let Some(raw) = explicit {
         let content = to_content(raw);
         min = min.max(content);
@@ -1079,8 +1080,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         caption_max = caption_max.max(m.max_content.max(0.0) + extra);
     }
     let fixed_layout = style.table_layout == TableLayoutMode::Fixed && definite_width;
+    let caption_cap = if st.cells.is_empty() { caption_max } else { caption_min };
     let min_b = (if fixed_layout { 0.0 } else { grid_min } + bp).max(caption_min);
-    let max_b = (grid_max_probe + bp).max(caption_max).max(min_b);
+    let max_b = (grid_max_probe + bp).max(caption_cap).max(min_b);
     let width = match style.width.resolve(Some(basis)) {
         Some(w) => box_border_size(style, w.max(0.0), bp).max(min_b),
         None => max_b.min(avail.max(min_b)).max(min_b),
@@ -1340,7 +1342,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 place_fragment(run.ctx, frag, target, laid[idx].padding, laid[idx].border, [0.0; 4]);
                 let va = style_of(boxes, cell.box_id).map_or(VerticalAlign::Baseline, |s| s.vertical_align);
                 if visible && baseline_aligned(va) {
-                    let baseline = run.ctx.fragments.get(frag).and_then(|f| f.first_baseline()).unwrap_or(0.0);
+                    let baseline = cell_baseline(
+                        run.ctx.fragments, frag, cell_heights[idx], laid[idx].padding, laid[idx].border,
+                    );
                     row_baseline = row_baseline.max(baseline);
                     has_baseline = true;
                 }
@@ -1363,8 +1367,10 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let cell_pb = laid[idx].border[0] + laid[idx].border[2] + laid[idx].padding[0] + laid[idx].padding[2];
                 let cell_content_h = (h - cell_pb).max(0.0);
                 let va = style_of(boxes, cell.box_id).map_or(VerticalAlign::Baseline, |s| s.vertical_align);
-                let cell_baseline = run.ctx.fragments.get(frag).and_then(|f| f.first_baseline()).unwrap_or(0.0);
-                apply_cell_vertical_align(run.ctx, frag, va, cell_content_h, laid[idx].natural, cell_pb, row_baseline, cell_baseline);
+                let baseline = cell_baseline(
+                    run.ctx.fragments, frag, h, laid[idx].padding, laid[idx].border,
+                );
+                apply_cell_vertical_align(run.ctx, frag, va, cell_content_h, laid[idx].natural, cell_pb, row_baseline, baseline);
             }
             let row_style = st.rows[r].0.and_then(|id| style_of(boxes, id));
             let group_style = st.rows[r].1.and_then(|id| style_of(boxes, id));
@@ -2082,6 +2088,17 @@ fn apply_cell_vertical_align(
     }
 }
 
+#[rustfmt::skip]
+fn cell_baseline(
+    fragments: &crate::fragment::FragmentTree,
+    frag: FragmentId,
+    height: f32,
+    padding: E4,
+    border: E4,
+) -> f32 {
+    fragments.get(frag).and_then(|f| f.first_baseline())
+        .unwrap_or_else(|| (height - border[2] - padding[2]).max(0.0))
+}
 #[rustfmt::skip]
 fn caption_extra(style: &BoxStyle, basis: f32) -> f32 {
     let (p, b, m) = (padding_edges(style, basis), edges(style.border), margin_edges(style.margin, basis));
