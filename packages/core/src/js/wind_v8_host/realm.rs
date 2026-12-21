@@ -11,7 +11,7 @@ use wasm_bindgen::JsValue;
 use wind::code_store::{CodeStore, load_bundle_into_vm};
 use wind::error::JsError;
 use wind::host::HostHandle;
-use wind::realm::RealmSnapshot;
+use wind::realm::{Realm, RealmSnapshot};
 use wind::value::Value;
 use wind::vm::Vm;
 
@@ -48,10 +48,15 @@ pub(crate) struct RealmHandle {
 
 /// Builds a page or frame realm and parks its Vm for V8 callbacks.
 pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, RuntimeError> {
-    let snapshot =
-        RealmSnapshot::shared().map_err(|error| RuntimeError::from_js(&error, None, None))?;
-    let mut realm = snapshot.instantiate();
     let is_frame = frame.is_some();
+    // Avoid pinning a permanent second static VM copy for single-page isolates.
+    let mut realm = if is_frame {
+        let snapshot =
+            RealmSnapshot::shared().map_err(|error| RuntimeError::from_js(&error, None, None))?;
+        snapshot.instantiate()
+    } else {
+        Realm::new_unshared().map_err(|error| RuntimeError::from_js(&error, None, None))?
+    };
     let backend = V8Host::new(frame.unwrap_or_else(|| js_sys::global().into()));
     let shared = backend.shared().clone();
     let mut host = WindBridgeHost::new(backend);

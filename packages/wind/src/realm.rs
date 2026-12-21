@@ -97,6 +97,15 @@ impl Realm {
         Ok(RealmSnapshot::shared()?.instantiate())
     }
 
+    /// Builds a fresh realm directly without caching a static snapshot copy.
+    pub fn new_unshared() -> Result<Self, JsError> {
+        let snapshot = RealmSnapshot::build()?;
+        Ok(Self {
+            vm: snapshot.vm,
+            intrinsics: snapshot.intrinsics,
+        })
+    }
+
     /// Parses, compiles, and executes `src`, returning its completion value.
     pub fn eval_value(
         &mut self,
