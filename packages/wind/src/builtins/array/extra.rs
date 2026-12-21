@@ -931,4 +931,36 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::RangeError, "{source}");
         }
     }
+    const LOOPS: &str = "RuntimeLimitError: reached the maximum number of iteration loops";
+    fn eval_with_fuel(source: &str, fuel: u64) -> (String, u64) {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.fuel = fuel;
+        let text = match engine.eval_script(source) {
+            Ok(text) => text,
+            Err(error) => format!("{:?}: {}", error.kind, error.message),
+        };
+        (text, engine.realm().vm.fuel)
+    }
+    #[test]
+    fn native_array_work_spends_back_edge_fuel() {
+        let generic = "Array.prototype.fill.call({ length: 400 }, 0).length";
+        assert_eq!(eval_with_fuel(generic, 1_000), ("400".to_owned(), 900));
+        assert_eq!(eval_with_fuel(generic, u64::MAX).1, u64::MAX);
+        let dense = "var a = 'x'.repeat(640).split(''); a.reverse(); a.fill('y'); a.indexOf('z')";
+        assert_eq!(eval_with_fuel(dense, 1_000), ("-1".to_owned(), 880));
+    }
+    #[test]
+    fn exhausted_fuel_stops_unbounded_array_loops() {
+        let exhausted = (format!("InternalError: {LOOPS}"), 0);
+        for source in [
+            "Array.prototype.indexOf.call({ length: 2 ** 53 - 1 }, 1)",
+            "Array.prototype.shift.call({ length: 2 ** 53 - 1 })",
+            "Array(2 ** 32 - 1).join('x'.repeat(1000))",
+        ] {
+            assert_eq!(eval_with_fuel(source, 1_000), exhausted, "{source}");
+        }
+        let caught = "var m; try { [].includes.call({ length: 2 ** 40 }, 1) } \
+                      catch (e) { m = e.message } m";
+        assert_eq!(eval_with_fuel(caught, 1_000).0, LOOPS);
+    }
 }

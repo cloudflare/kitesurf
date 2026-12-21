@@ -16,7 +16,7 @@ use crate::heap::{ElementsKind, FLAG_CTOR, FLAG_FROZEN, FLAG_SEALED, ObjectKind,
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{Vm, construct_value_inner, get_property};
+use crate::vm::{ELEMENT_ACCESS_WORK, Vm, construct_value_inner, get_property};
 
 use super::index_key;
 
@@ -271,6 +271,7 @@ pub(super) fn has_at(
     target: Value,
     index: u64,
 ) -> R<bool> {
+    vm.charge_work(ELEMENT_ACCESS_WORK)?;
     if let Some(string_id) = target.as_string() {
         return Ok(index < u64::from(vm.heap.strings.len(string_id)));
     }
@@ -421,6 +422,19 @@ pub(super) fn elements_have_holes(vm: &Vm, id: ObjectId) -> bool {
     }
 }
 
+/// Returns a mutable dense array without holes after charging the `units` its fast path does;
+/// the generic fallback is charged per element access instead.
+pub(super) fn charged_dense(vm: &mut Vm, target: Value, units: u64) -> R<Option<ObjectId>> {
+    let Some(id) = target.as_object() else {
+        return Ok(None);
+    };
+    if !dense_mutable(vm, id) || elements_have_holes(vm, id) {
+        return Ok(None);
+    }
+    vm.charge_work(units)?;
+    Ok(Some(id))
+}
+
 /// Returns true when no prototype in `target`'s chain has an own property at
 /// `index`, so a dense write can skip `[[Set]]` prototype interception.
 pub(super) fn proto_index_clear(vm: &mut Vm, id: ObjectId, index: u64) -> bool {
@@ -463,6 +477,7 @@ pub(super) fn put_at(
     index: u64,
     value: Value,
 ) -> R<()> {
+    vm.charge_work(ELEMENT_ACCESS_WORK)?;
     let Some(id) = target.as_object() else {
         return Err(err(ErrorKind::TypeError, "cannot set array element"));
     };
@@ -558,6 +573,7 @@ pub(super) fn delete_at(
     target: Value,
     index: u64,
 ) -> R<()> {
+    vm.charge_work(ELEMENT_ACCESS_WORK)?;
     let Some(id) = target.as_object() else {
         return Ok(());
     };

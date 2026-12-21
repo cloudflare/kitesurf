@@ -91,6 +91,12 @@ pub(crate) const MAX_PROXY_HOPS: usize = 1024;
 pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = 65_536;
 /// Maximum nested native or Rust-entry calls before `RangeError`.
 pub(crate) const MAX_NATIVE_DEPTH: u32 = 512;
+pub const FUEL_EXHAUSTED_MESSAGE: &str =
+    "RuntimeLimitError: reached the maximum number of iteration loops";
+/// Native work units per fuel step: one dense element or string code unit is a unit, and an
+/// element access through the property protocol (`ELEMENT_ACCESS_WORK`) is a quarter step.
+pub(crate) const NATIVE_WORK_PER_STEP: u64 = 32;
+pub(crate) const ELEMENT_ACCESS_WORK: u64 = 8;
 
 /// Encodes a two-word `Opcode::Ext` instruction matching the compiler emitter.
 pub fn encode_ext(op: ExtOp, arg0: u16, payload: u32) -> [u32; 2] {
@@ -306,6 +312,7 @@ pub struct Vm {
     pub(crate) pending_thrown_value: Option<Value>,
     pub(crate) pending_thrown_error: Option<JsError>,
     pub fuel: u64,
+    work_remainder: u64,
     pub tier_up: TierUpState,
     pub active_frames: u32,
     pub(crate) native_depth: u32,
@@ -351,6 +358,7 @@ impl Vm {
             pending_thrown_value: None,
             pending_thrown_error: None,
             fuel: u64::MAX,
+            work_remainder: 0,
             tier_up: TierUpState::default(),
             active_frames: 0,
             native_depth: 0,
@@ -437,6 +445,28 @@ impl Vm {
     /// Roots a temporary value in the current heap root frame.
     pub(crate) fn root_temp(&mut self, value: Value) {
         self.heap.roots.push(value);
+    }
+
+    /// Fractional charges belong to one evaluation. A fresh entry must not inherit
+    /// the tail of the previous entry's budget.
+    pub fn reset_fuel(&mut self, fuel: u64) {
+        self.fuel = fuel;
+        self.work_remainder = 0;
+    }
+
+    /// Spends native work from the back-edge fuel and fails like an exhausted loop once it is
+    /// gone, so builtins that loop in Rust stay under the same deterministic budget.
+    pub(crate) fn charge_work(&mut self, units: u64) -> Result<(), JsError> {
+        if self.fuel == u64::MAX {
+            return Ok(());
+        }
+        let total = self.work_remainder.saturating_add(units);
+        self.work_remainder = total % NATIVE_WORK_PER_STEP;
+        self.fuel = self.fuel.saturating_sub(total / NATIVE_WORK_PER_STEP);
+        if self.fuel == 0 {
+            return Err(exception::fuel_error());
+        }
+        Ok(())
     }
 
     /// Runs `f` with `value` rooted in its own heap root frame.

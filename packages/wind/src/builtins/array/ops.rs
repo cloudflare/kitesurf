@@ -101,6 +101,7 @@ fn write_join_parts(
     active: &mut Vec<ObjectId>,
 ) -> R<()> {
     for index in 0..len {
+        let written = out.len();
         if index > 0 {
             match separator {
                 Some(seed) => append_string_utf8(&vm.heap.strings, seed, out),
@@ -109,6 +110,7 @@ fn write_join_parts(
         }
         let value = get_at(vm, host, target, index)?;
         append_join_element(vm, host, value, out, active)?;
+        vm.charge_work((out.len() - written) as u64)?;
     }
     Ok(())
 }
@@ -209,9 +211,7 @@ pub(super) fn splice(
         }
         if target.is_none()
             && let (Ok(start32), Ok(delete32)) = (u32::try_from(start), u32::try_from(delete_count))
-            && let Some(id) = this
-                .as_object()
-                .filter(|&id| dense_mutable(vm, id) && !elements_have_holes(vm, id))
+            && let Some(id) = charged_dense(vm, this, len + items.len() as u64)?
         {
             let item_count = items.len() as u32;
             let new_len = len
@@ -346,14 +346,13 @@ pub(super) fn sort_array_like(
     host: &mut dyn HostHooks<Vm>,
     target: Value,
     comparator: Value,
+    len: u64,
 ) -> R<()> {
     if !comparator.is_undefined() && !is_callable(vm, comparator) {
         return Err(err(ErrorKind::TypeError, "comparator is not a function"));
     }
     if comparator.is_undefined()
-        && let Some(id) = target
-            .as_object()
-            .filter(|&id| dense_mutable(vm, id) && !elements_have_holes(vm, id))
+        && let Some(id) = charged_dense(vm, target, len * u64::from(64 - len.leading_zeros()))?
         && let Some((elements, mut kind)) = take_kind(vm, id)
     {
         if matches!(kind, ElementsKind::Sparse(_)) {
@@ -386,8 +385,8 @@ pub(super) fn sort(
         if !comparator.is_undefined() && !is_callable(vm, comparator) {
             return Err(err(ErrorKind::TypeError, "comparator is not a function"));
         }
-        let _ = length_of(vm, host, this)?;
-        sort_array_like(vm, host, this, comparator)?;
+        let len = length_of(vm, host, this)?;
+        sort_array_like(vm, host, this, comparator, len)?;
         Ok(this)
     })
 }
@@ -453,6 +452,7 @@ fn compare_sort(
     left: Value,
     right: Value,
 ) -> R<Ordering> {
+    vm.charge_work(ELEMENT_ACCESS_WORK)?;
     let this_arg = coerce_callback_this(vm, host, comparator, Value::UNDEFINED)?;
     let result = vm.call_value(comparator, this_arg, &[left, right], host)?;
     let number = to_num(vm, result)?;
@@ -522,6 +522,7 @@ pub(super) fn slice_to_array(
                 array_ops::slice_dense(kind, start32, end32)
             })
     {
+        vm.charge_work(end.saturating_sub(start))?;
         return array_from_kind(vm, sliced);
     }
     if end.saturating_sub(start) > MAX_ARRAY_MATERIALIZE_LEN {
@@ -638,6 +639,7 @@ pub(super) fn index_of(
     let search = arg(args, 0);
     let from = from_index(vm, arg(args, 1), len)?;
     if let Some(found) = dense_search(vm, this, search, from, IndexEqMode::StrictEq) {
+        vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
         return Ok(found.map_or(Value::from_i32(-1), index_key));
     }
     for index in from..len {
@@ -702,6 +704,7 @@ pub(super) fn includes(
     let search = arg(args, 0);
     let from = from_index(vm, arg(args, 1), len)?;
     if let Some(found) = dense_search(vm, this, search, from, IndexEqMode::SameValueZero) {
+        vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
         return Ok(if found.is_some() { TRUE } else { FALSE });
     }
     for index in from..len {

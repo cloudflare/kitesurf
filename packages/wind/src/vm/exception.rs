@@ -329,15 +329,12 @@ pub(crate) fn upvalue_error(vm: &mut Vm, instr_pc: u32) -> OpResult {
     )
 }
 
+pub(crate) fn fuel_error() -> JsError {
+    JsError::new(ErrorKind::InternalError, super::FUEL_EXHAUSTED_MESSAGE)
+}
+
 pub(crate) fn fuel_exhausted(vm: &mut Vm, instr_pc: u32) -> OpResult {
-    raise_error(
-        vm,
-        instr_pc,
-        JsError::new(
-            ErrorKind::InternalError,
-            "RuntimeLimitError: reached the maximum number of iteration loops",
-        ),
-    )
+    raise_error(vm, instr_pc, fuel_error())
 }
 
 /// Pops the cold side-table entry belonging to a returning frame.

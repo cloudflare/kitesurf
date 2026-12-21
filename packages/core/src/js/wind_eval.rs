@@ -23,8 +23,7 @@ use wind::vm::{NativeFnPtr, Vm};
 /// Default maximum microtasks drained per evaluation.
 pub const DEFAULT_MICROTASK_STEPS: usize = 4096;
 
-/// Wind VM error message returned when backward-edge fuel reaches zero.
-pub const FUEL_EXHAUSTED_MESSAGE: &str = "execution fuel exhausted";
+pub use wind::vm::FUEL_EXHAUSTED_MESSAGE;
 
 /// Error message returned when the microtask drain budget is reached.
 pub const MICROTASK_BUDGET_MESSAGE: &str = "microtask budget exhausted";
@@ -41,7 +40,8 @@ pub enum RealmKind {
 /// Deterministic evaluation budgets applied to forward calls of Wind's VM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EvalBudget {
-    /// Maximum backward-jump steps; `u64::MAX` disables fuel accounting.
+    /// Native operations and backward jumps share one allowance, so calling a
+    /// builtin cannot bypass it. Set to `u64::MAX` to disable fuel accounting.
     pub max_back_edge_steps: u64,
     /// Maximum microtasks drained per evaluation; reaching it reports exhaustion.
     pub max_microtask_steps: usize,
@@ -381,11 +381,11 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
         let saved = self.realm.vm.fuel;
         let budget = self.budget.max_back_edge_steps;
         if budget != u64::MAX {
-            self.realm.vm.fuel = budget;
+            self.realm.vm.reset_fuel(budget);
         }
         let result = run(self);
         let remaining = self.realm.vm.fuel;
-        self.realm.vm.fuel = saved;
+        self.realm.vm.reset_fuel(saved);
         self.stats.fuel_used = if budget == u64::MAX {
             0
         } else {
@@ -637,6 +637,20 @@ mod tests {
     }
 
     #[test]
+    fn native_fuel_is_scoped_to_one_evaluation() {
+        let mut ctx = WindEvalContext::new().expect("context");
+        ctx.set_budget(EvalBudget::limited(1, DEFAULT_MICROTASK_STEPS));
+        for _ in 0..2 {
+            ctx.eval_script("'a'.repeat(31)").expect("fresh allowance");
+        }
+        let err = ctx
+            .eval_script("'a'.repeat(16); 'x'.repeat(16)")
+            .expect_err("spent");
+        assert!(is_budget_exhausted(&err));
+        assert_eq!(ctx.stats().fuel_used, 1);
+    }
+
+    #[test]
     fn back_edge_fuel_budget_exhausts_loops_deterministically() {
         let mut ctx = WindEvalContext::new().expect("context");
         ctx.set_budget(EvalBudget::limited(10, DEFAULT_MICROTASK_STEPS));
@@ -650,7 +664,7 @@ mod tests {
         assert_eq!(ctx.stats().fuel_used, 10);
         assert_eq!(
             format_js_error(&error),
-            "InternalError: execution fuel exhausted"
+            format!("InternalError: {FUEL_EXHAUSTED_MESSAGE}")
         );
         ctx.set_budget(EvalBudget::default());
         let done = ctx.eval_script(src).expect("unbounded loop");
