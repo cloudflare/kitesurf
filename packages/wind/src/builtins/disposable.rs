@@ -703,26 +703,22 @@ mod tests {
         let check = |setup: &str, query: &str, expected: &str| {
             assert_eq!(eval_settled(setup, query), expected, "{setup}");
         };
-        check(&null_setup, "seq.join(',')", "job 1,dispose,job 2");
+        check(null_setup, "seq.join(',')", "job 1,dispose,job 2");
         check(&undefined_setup, "seq.join(',')", "job 1,dispose,job 2");
-        check(&empty_setup, "seq.join(',')", "job 1,dispose,job 2");
-        check(&never_setup, "values.join(',')", "43,42");
+        check(empty_setup, "seq.join(',')", "job 1,dispose,job 2");
+        check(never_setup, "values.join(',')", "43,42");
         check(
-            &sync_setup,
+            sync_setup,
             "log.join(',')",
             "d3,t1,d2,t2,d1,t3,t4,dispose,t5",
         );
-        check(
-            &reject_setup,
-            "log.join(',')",
-            "d2,t1,d1,t2,t3,reject,t4,t5",
-        );
+        check(reject_setup, "log.join(',')", "d2,t1,d1,t2,t3,reject,t4,t5");
         check(
             &resolve_setup,
             "log.join(',')",
             "d2,t1,d1,t2,t3,dispose,t4,t5",
         );
-        check(&defer_setup, "log.join(',')", "d,t1,reject,t2,t3,t4,t5");
+        check(defer_setup, "log.join(',')", "d,t1,reject,t2,t3,t4,t5");
     }
 
     #[test]
