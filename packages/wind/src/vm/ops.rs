@@ -184,13 +184,7 @@ pub(crate) fn to_int32_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> R
     if let Some(int) = value.as_i32() {
         return Ok(int);
     }
-    let number = to_number(vm, host, value)?;
-    if !number.is_finite() || number == 0.0 {
-        return Ok(0);
-    }
-    let truncated = number.trunc();
-    let modulo = truncated.rem_euclid(4_294_967_296.0);
-    Ok(modulo as u32 as i32)
+    to_number(vm, host, value).map(crate::builtins::number_ops::to_int32)
 }
 
 /// Converts `value` to a string value, interning the result.
@@ -677,7 +671,9 @@ pub(crate) fn bitwise_slow(
         Opcode::BitXor => a ^ b,
         Opcode::Shl => a.wrapping_shl(b as u32 & 31),
         Opcode::Shr => a.wrapping_shr(b as u32 & 31),
-        Opcode::Ushr => ((a as u32) >> (b as u32 & 31)) as i32,
+        Opcode::Ushr => {
+            return OpResult::Value(Value::from_u32((a as u32) >> (b as u32 & 31)));
+        }
         _ => 0,
     };
     OpResult::Value(Value::from_i32(result))
@@ -972,6 +968,22 @@ mod tests {
             let half = vm.heap.strings.intern_latin1(b"ab"); let rope = Value::from_string(vm.heap.strings.rope(half, half));
             let (left, right) = if object_left { (object, rope) } else { (rope, object) };
             assert_eq!(loose_eq(&mut vm, &mut host, left, right).ok(), Some(true), "object left: {object_left}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod shift_tests {
+    #[test]
+    fn unsigned_shift_results_are_unsigned() {
+        let source = "((x, y, s) => { let z = x; z >>>= 0; \
+            return [x >>> 0, x >>> y, x >>> 1, x >>> 32, s >>> 0, s >>> y, z, (x >>> 0) | 0].join() \
+            })(-1, 0, '-2')";
+        let expected =
+            "4294967295,4294967295,2147483647,4294967295,4294967294,4294967294,4294967295,-1";
+        for prefix in ["", "[...[]]; "] {
+            let got = crate::eval_fresh(&format!("{prefix}{source}")).expect("eval");
+            assert_eq!(got, expected, "{prefix:?}");
         }
     }
 }

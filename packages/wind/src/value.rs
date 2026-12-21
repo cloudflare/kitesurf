@@ -142,6 +142,15 @@ impl Value {
         Self::from_i32(value as i32)
     }
 
+    /// Boxes an unsigned integer, as a double when it does not fit in an `i32`.
+    #[inline]
+    pub fn from_u32(value: u32) -> Self {
+        match i32::try_from(value) {
+            Ok(int) => Self::from_i32(int),
+            Err(_) => Self::from_f64(f64::from(value)),
+        }
+    }
+
     fn fits_i32(value: f64) -> bool {
         const MIN: f64 = -2_147_483_648.0;
         const MAX: f64 = 2_147_483_647.0;

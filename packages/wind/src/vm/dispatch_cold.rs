@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 //! Hot per-opcode element, typed-array, arithmetic, compare, and upvalue helpers.
+use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{
     BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode, decode_a, decode_op,
 };
@@ -523,12 +524,7 @@ fn number_to_i32(value: Value) -> i32 {
     if value.is_i32() {
         return value.as_i32_unchecked();
     }
-    let number = value.as_f64_unchecked();
-    if !number.is_finite() || number == 0.0 {
-        return 0;
-    }
-    let modulo = number.trunc().rem_euclid(4_294_967_296.0);
-    modulo as u32 as i32
+    to_int32(value.as_f64_unchecked())
 }
 #[inline(always)]
 pub(super) fn fast_bit_op(op: Opcode, left: Value, right: Value) -> Option<Value> {
@@ -545,7 +541,7 @@ pub(super) fn fast_bit_op(op: Opcode, left: Value, right: Value) -> Option<Value
         Opcode::BitXor => x ^ y,
         Opcode::Shl => x.wrapping_shl(y as u32 & 31),
         Opcode::Shr => x.wrapping_shr(y as u32 & 31),
-        Opcode::Ushr => ((x as u32) >> (y as u32 & 31)) as i32,
+        Opcode::Ushr => return Some(Value::from_u32((x as u32) >> (y as u32 & 31))),
         _ => return None,
     };
     Some(Value::from_i32(value))
@@ -566,7 +562,7 @@ pub(super) fn fast_bit_imm(op: Opcode, left: Value, imm: i32) -> Option<Value> {
         Opcode::BitXor => x ^ imm,
         Opcode::Shl => x.wrapping_shl(shift),
         Opcode::Shr => x.wrapping_shr(shift),
-        Opcode::Ushr => ((x as u32) >> shift) as i32,
+        Opcode::Ushr => return Some(Value::from_u32((x as u32) >> shift)),
         _ => return None,
     };
     Some(Value::from_i32(value))

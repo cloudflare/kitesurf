@@ -623,34 +623,25 @@ pub fn parse_float(raw: &str) -> f64 {
 }
 
 /// Implements `ToInt32` over an already-converted Number.
+#[inline]
 pub fn to_int32(value: f64) -> i32 {
-    if !value.is_finite() || value == 0.0 {
+    // The cast saturates outside the range of `i64` and maps NaN to 0.
+    match value as i64 {
+        i64::MIN | i64::MAX => to_int32_large(value),
+        int => int as i32,
+    }
+}
+
+#[cold]
+fn to_int32_large(value: f64) -> i32 {
+    if !value.is_finite() {
         return 0;
     }
+    // The magnitude is at least 2^63, so the value is the significand shifted left by 11 or more.
     let bits = value.to_bits();
-    let negative = (bits >> 63) != 0;
-    let exp_field = ((bits >> 52) & 0x7ff) as i32;
-    let frac = bits & ((1u64 << 52) - 1);
-    let (significand, exponent) = if exp_field == 0 {
-        (frac, -1074)
-    } else {
-        (frac | (1u64 << 52), exp_field - 1075)
-    };
-    let low = if exponent < 0 {
-        let shift = -exponent;
-        if shift >= 64 { 0 } else { significand >> shift }
-    } else if exponent >= 32 {
-        0
-    } else {
-        significand.wrapping_shl(exponent as u32) & 0xffff_ffff
-    };
-    let low32 = low as u32;
-    let result = if negative {
-        low32.wrapping_neg()
-    } else {
-        low32
-    };
-    result as i32
+    let shift = ((bits >> 52) & 0x7ff) as u32 - 1075;
+    let low = (bits as u32).checked_shl(shift).unwrap_or(0) as i32;
+    if value < 0.0 { low.wrapping_neg() } else { low }
 }
 
 /// Implements `ToUint32` over an already-converted Number.
@@ -920,6 +911,11 @@ mod tests {
         assert_eq!(to_int32(2147483649.0), i32::MIN + 1);
         assert_eq!(to_int32(9007199254740992.0), 0);
         assert_eq!(to_int32(-9007199254740994.0), -2);
+        assert_eq!(to_int32(9223372036854777856.0), 2048);
+        assert_eq!(to_int32(-9223372036854777856.0), -2048);
+        assert_eq!(to_int32(-9223372036854775808.0), 0);
+        assert_eq!(to_int32(4835703278458518845259776.0), i32::MIN);
+        assert_eq!(to_int32(1e300), 0);
         assert_eq!(to_int32(-1.9), -1);
         assert_eq!(to_int32(1.9), 1);
         assert_eq!(to_uint32(-1.0), u32::MAX);
