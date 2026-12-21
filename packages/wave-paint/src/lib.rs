@@ -8,6 +8,7 @@
 
 pub mod backgrounds_text;
 pub mod borders_shadows;
+pub mod box_styles;
 pub mod effects_replaced;
 pub mod ksc0_sink;
 mod reference_filter;
@@ -16,6 +17,7 @@ pub mod style_extract;
 
 use std::hash::{Hash, Hasher};
 
+use crate::box_styles::{BoxStyles, PseudoBox};
 use wave_dom::element::{FormControlState, ReplacedData};
 use wave_dom::{Document, NodeId};
 use wave_layout::box_tree::PseudoSource;
@@ -287,6 +289,12 @@ pub trait PaintResourceProvider {
     fn generating_pseudo(&self, _box_id: wave_layout::BoxId) -> Option<PseudoSource> {
         None
     }
+
+    /// Pseudo-element whose own box is `box_id`, so that the box paints with its style. Unlike
+    /// `generating_pseudo`, `None` for the text inside that box and for bare generated text.
+    fn pseudo_box(&self, _box_id: wave_layout::BoxId) -> Option<PseudoSource> {
+        None
+    }
 }
 
 /// Direct paint sink bypassing `anyrender` translation layers.
@@ -444,6 +452,12 @@ pub trait PaintSink {
     }
     fn begin_part(&mut self, node: NodeId, part: PaintPartKind);
     fn end_part(&mut self);
+    /// Group what a pseudo-element of `origin` paints, which is no part of `origin` itself.
+    /// `mask` is the pseudo's own; without one, the mask that `origin` is under applies.
+    fn begin_pseudo(&mut self, origin: NodeId, mask: Option<effects_replaced::MaskSpec>) {
+        let _ = (origin, mask);
+    }
+    fn end_pseudo(&mut self) {}
 }
 
 /// No-op sink for layout/paint benchmarks and testing.
@@ -519,18 +533,14 @@ impl DisplayListBuilder {
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
     ) -> stacking::StackingPlan {
+        let styles = BoxStyles::new(doc, resources);
         let clip_radii = |id: wave_layout::FragmentId| -> [borders_shadows::CornerRadius; 4] {
-            let Some(frag) = fragments.get(id) else {
-                return [borders_shadows::CornerRadius::ZERO; 4];
-            };
-            let Some(node) = frag.node_id else {
-                return [borders_shadows::CornerRadius::ZERO; 4];
-            };
-            let rect = frag.border_rect;
-            doc.with_computed_style(node, |cv| {
-                style_extract::padding_clip_elliptical_radii(cv, rect)
-            })
-            .unwrap_or([borders_shadows::CornerRadius::ZERO; 4])
+            let radii = fragments.get(id).and_then(|frag| {
+                styles.with_style(fragments, frag, |cv| {
+                    style_extract::padding_clip_elliptical_radii(cv, frag.border_rect)
+                })
+            });
+            radii.unwrap_or([borders_shadows::CornerRadius::ZERO; 4])
         };
         let root_scroll = fragments
             .root()
@@ -539,7 +549,7 @@ impl DisplayListBuilder {
             fragments,
             scroll,
             viewport_clip,
-            Some(doc),
+            Some(styles),
             &clip_radii,
         );
         sink.set_viewport_scroll(root_scroll.x, root_scroll.y);
@@ -600,7 +610,7 @@ impl DisplayListBuilder {
             {
                 apply_scope_marker(
                     plan.scope_markers[marker_index],
-                    doc,
+                    styles,
                     fragments,
                     sink,
                     &mut layer_budget,
@@ -621,7 +631,11 @@ impl DisplayListBuilder {
             let Some(frag) = fragments.get(entry.fragment_id) else {
                 continue;
             };
-            let style = frag.node_id.and_then(|nid| doc.computed_style(nid));
+            let pseudo = styles.pseudo(fragments, frag);
+            let style = match &pseudo {
+                Some(pseudo) => Some(pseudo.style.clone()),
+                None => frag.node_id.and_then(|nid| doc.computed_style(nid)),
+            };
             let bounds = PhysicalRect {
                 x: entry.abs_origin.x,
                 y: entry.abs_origin.y,
@@ -641,6 +655,10 @@ impl DisplayListBuilder {
                     height: (y1 - y0).max(0.0),
                 };
             }
+            if let Some(pseudo) = &pseudo {
+                let mask = pseudo_mask(pseudo, fragments, frag, bounds, resources);
+                sink.begin_pseudo(pseudo.origin, mask);
+            }
             paint_fragment_entry(
                 sink,
                 doc,
@@ -650,17 +668,21 @@ impl DisplayListBuilder {
                 bounds,
                 clip,
                 style.as_deref(),
+                pseudo.as_ref().map(|pseudo| pseudo.origin),
                 propagated_node,
                 resources,
                 &mut layer_budget,
                 &mut self.glyph_scratch,
                 &mut work_budget,
             );
+            if pseudo.is_some() {
+                sink.end_pseudo();
+            }
         }
         while marker_index < plan.scope_markers.len() {
             apply_scope_marker(
                 plan.scope_markers[marker_index],
-                doc,
+                styles,
                 fragments,
                 sink,
                 &mut layer_budget,
@@ -710,7 +732,7 @@ fn clip_shape_for_radii(
 #[allow(clippy::too_many_arguments)]
 fn apply_scope_marker<S: PaintSink>(
     marker: stacking::ScopeMarker,
-    doc: &Document,
+    styles: BoxStyles<'_>,
     fragments: &FragmentTree,
     sink: &mut S,
     layer_budget: &mut usize,
@@ -730,7 +752,7 @@ fn apply_scope_marker<S: PaintSink>(
                 return;
             }
             match begin_effect_scope(
-                doc,
+                styles,
                 fragments,
                 fragment_id,
                 abs_origin,
@@ -769,7 +791,7 @@ fn apply_scope_marker<S: PaintSink>(
 
 #[allow(clippy::too_many_arguments)]
 fn begin_effect_scope<S: PaintSink>(
-    doc: &Document,
+    styles: BoxStyles<'_>,
     fragments: &FragmentTree,
     fragment_id: wave_layout::FragmentId,
     abs_origin: PhysicalPoint,
@@ -781,11 +803,9 @@ fn begin_effect_scope<S: PaintSink>(
     let Some(frag) = fragments.get(fragment_id) else {
         return Some(effects_replaced::ActiveEffectGuard::default());
     };
-    let Some(node) = node_override.or(frag.node_id) else {
-        return Some(effects_replaced::ActiveEffectGuard::default());
-    };
+    let doc = styles.doc;
     let foreign_anchor = node_override.is_some() && frag.node_id != node_override;
-    doc.with_computed_style(node, |cv| {
+    let push = |cv: &style::properties::ComputedValues| {
         let mut spec = match border_rect_override {
             Some(rect) => style_extract::extract_effect_spec_with_border_rect(cv, doc, rect),
             None => style_extract::extract_effect_spec(
@@ -802,8 +822,9 @@ fn begin_effect_scope<S: PaintSink>(
         }
         // The root element has no backdrop to filter, and a backdrop layer here would clip
         // the canvas background, which paints inside this scope, to the root's border box.
+        let node = node_override.or(frag.node_id);
         if !spec.backdrop_filters.is_empty()
-            && doc.links(node).and_then(|links| links.parent) == Some(doc.root())
+            && node.and_then(|node| doc.links(node)?.parent) == Some(doc.root())
         {
             spec.backdrop_filters.clear();
         }
@@ -815,8 +836,41 @@ fn begin_effect_scope<S: PaintSink>(
         } else {
             Some(effects_replaced::push_effects(sink, &spec, layer_budget))
         }
-    })
-    .unwrap_or(Some(effects_replaced::ActiveEffectGuard::default()))
+    };
+    let pushed = match node_override {
+        Some(node) => doc.with_computed_style(node, push),
+        None => styles.with_style(fragments, frag, push),
+    };
+    pushed.unwrap_or(Some(effects_replaced::ActiveEffectGuard::default()))
+}
+
+/// The mask of a pseudo-element's own box. The sink finds an element's mask by its node, which
+/// this box does not have.
+fn pseudo_mask(
+    pseudo: &PseudoBox,
+    fragments: &FragmentTree,
+    frag: &Fragment,
+    bounds: PhysicalRect,
+    resources: Option<&dyn PaintResourceProvider>,
+) -> Option<effects_replaced::MaskSpec> {
+    if !effects_replaced::has_mask_image(&pseudo.style) {
+        return None;
+    }
+    let origin = PhysicalPoint {
+        x: bounds.x,
+        y: bounds.y,
+    };
+    effects_replaced::extract_mask_spec(
+        &pseudo.style,
+        Some(pseudo.origin),
+        bounds,
+        local_to_abs(frag.padding_rect(fragments), frag.border_rect, origin),
+        local_to_abs(frag.content_rect(fragments), frag.border_rect, origin),
+        style_extract::border_radii(&pseudo.style, bounds),
+        frag.border(fragments),
+        frag.padding(fragments),
+        resources,
+    )
 }
 
 fn element_child(doc: &Document, parent: NodeId, name: &str) -> Option<NodeId> {
@@ -1031,6 +1085,7 @@ fn paint_fragment_entry<S: PaintSink>(
     _bounds: PhysicalRect,
     viewport_clip: PhysicalRect,
     style: Option<&style::properties::ComputedValues>,
+    pseudo_origin: Option<NodeId>,
     propagated_node: Option<NodeId>,
     resources: Option<&dyn PaintResourceProvider>,
     layer_budget: &mut usize,
@@ -1158,10 +1213,10 @@ fn paint_fragment_entry<S: PaintSink>(
     } else {
         Vec::new()
     };
+    let is_canvas_source = frag.node_id.is_some() && frag.node_id == propagated_node;
     // Mixed corner shapes fall back to the round shadow path, which cannot skip its clip.
     let outset_shadow_clip = if style.is_some_and(|cv| {
-        frag.node_id
-            .is_some_and(|node| Some(node) != propagated_node)
+        !is_canvas_source
             && cv.get_effects().opacity >= 1.0
             && style_extract::background_covers_border_box(cv)
     }) && corner_shape == borders_shadows::CornerShape::Round
@@ -1183,7 +1238,7 @@ fn paint_fragment_entry<S: PaintSink>(
         );
     }
     if let Some(cv) = style.filter(|_| !suppress_empty_table) {
-        if frag.node_id != propagated_node {
+        if !is_canvas_source {
             let (padding_local, content_local) = match grid_child {
                 Some(child) => (child.padding_rect(fragments), child.content_rect(fragments)),
                 None => (frag.padding_rect(fragments), frag.content_rect(fragments)),
@@ -1192,7 +1247,7 @@ fn paint_fragment_entry<S: PaintSink>(
             let content_abs = local_to_abs(content_local, paint_border_rect, paint_origin);
             let layers = style_extract::extract_background_layers_with_viewport(
                 cv,
-                frag.node_id,
+                frag.node_id.or(pseudo_origin),
                 bounds,
                 padding_abs,
                 content_abs,
@@ -3270,6 +3325,9 @@ mod tests {
     impl PaintResourceProvider for BoxTreeProvider<'_> {
         fn generating_pseudo(&self, box_id: BoxId) -> Option<PseudoSource> {
             self.0.generating_pseudo(box_id)
+        }
+        fn pseudo_box(&self, box_id: BoxId) -> Option<PseudoSource> {
+            self.0.pseudo_box(box_id)
         }
     }
 

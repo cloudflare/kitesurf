@@ -114,7 +114,7 @@ fn new_inline_scratch() -> Box<InlineScratch> {
 }
 
 #[derive(Clone, Copy)]
-struct ActiveSpan { node: Option<NodeId>, min_x: f32, max_x: f32, opacity: f32, offset_y: f32, ascent: f32, descent: f32, has_atomic: bool }
+struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_y: f32, ascent: f32, descent: f32, has_atomic: bool }
 
 /// Reusable scratch buffers shared across inline formatting contexts in one layout pass.
 #[derive(Default)]
@@ -223,6 +223,7 @@ fn style_by_id<'a>(boxes: &'a BoxTree, dom_styles: &'a [BoxStyle], id: StyleId) 
 #[derive(Clone, Copy)]
 struct Edge {
     node_id: Option<NodeId>,
+    generated_by: Option<BoxId>,
     width: f32,
     margin: f32,
     opacity: f32,
@@ -1000,8 +1001,9 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
                     });
                 if !skip_edges {
                     let metrics = style_font_metrics(&ctx.text.fonts, node_style);
-                    let start = inline_edge(node.node_id, node_style, basis, true, cur_x, cur_y, metrics.ascent, metrics.descent);
-                    let end = inline_edge(node.node_id, node_style, basis, false, cur_x, cur_y, metrics.ascent, metrics.descent);
+                    let generated_by = node.node_id.is_none().then_some(id);
+                    let start = Edge { generated_by, ..inline_edge(node.node_id, node_style, basis, true, cur_x, cur_y, metrics.ascent, metrics.descent) };
+                    let end = Edge { generated_by, ..inline_edge(node.node_id, node_style, basis, false, cur_x, cur_y, metrics.ascent, metrics.descent) };
                     let (open, close) = inline_bidi_wrap(ctx.doc, node.node_id, node_style.direction);
                     s.raw.push(Raw::Edge(start, true));
                     s.visit_stack.push(Visit::Exit(end, close, node.style_id));
@@ -2945,14 +2947,12 @@ fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, li
         match s.items.get(plan.start + index).copied() {
             Some(Item::Edge(edge)) if edge.start => {
                 absorb_span_extents(&mut s.active_spans, x0, x1);
-                if let Some(node) = edge.node_id {
-                    s.active_spans.push(ActiveSpan { node: Some(node), min_x: x0, max_x: x1, opacity: edge.opacity, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, has_atomic: false });
-                }
+                s.active_spans.push(ActiveSpan { node: edge.node_id, generated_by: edge.generated_by, min_x: x0, max_x: x1, opacity: edge.opacity, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, has_atomic: false });
             }
             Some(Item::Edge(edge)) => {
                 absorb_span_extents(&mut s.active_spans, x0, x1);
-                let Some(node) = edge.node_id else { continue };
-                let Some(pos) = s.active_spans.iter().rposition(|span| span.node == Some(node)) else { continue };
+                let is_own = |span: &ActiveSpan| span.node == edge.node_id && span.generated_by == edge.generated_by;
+                let Some(pos) = s.active_spans.iter().rposition(is_own) else { continue };
                 let span = s.active_spans.remove(pos);
                 emit_span_decoration(s, span, block, line_ascent, line_height, container, style);
             }
@@ -2982,7 +2982,6 @@ fn emit_span_decoration(
     container: PhysicalSize,
     style: &BoxStyle,
 ) {
-    let Some(node_id) = span.node else { return };
     let x = span.min_x;
     let width = (span.max_x - span.min_x).max(0.0);
     let (top, height) = if span.has_atomic {
@@ -2991,8 +2990,8 @@ fn emit_span_decoration(
         (block + line_ascent - span.ascent + span.offset_y, (span.ascent + span.descent).max(0.0))
     };
     let rect = physical_inline_rect(x, top, width, height, container, style.writing_mode, style.direction);
-    s.line_items.push(LineItem::InlineBoxDecoration { node_id: Some(node_id), rect, margin_offset_x: 0.0, opacity: span.opacity });
-    mark_seen(s, node_id);
+    s.line_items.push(LineItem::InlineBoxDecoration { node_id: span.node, generated_by: span.generated_by, rect, margin_offset_x: 0.0, opacity: span.opacity });
+    if let Some(node_id) = span.node { mark_seen(s, node_id); }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3566,7 +3565,7 @@ fn inline_edge(node_id: Option<NodeId>, s: &BoxStyle, basis: f32, start: bool, o
     let b = phys(s.border).to_logical(s.writing_mode, s.direction);
     let m = margins(s, Some(basis)).to_logical(s.writing_mode, s.direction);
     let (width, margin) = if start { (p.inline_start + b.inline_start + m.inline_start, m.inline_start) } else { (p.inline_end + b.inline_end + m.inline_end, m.inline_end) };
-    Edge { node_id, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, ascent, descent }
+    Edge { node_id, generated_by: None, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, ascent, descent }
 }
 
 fn phys_extent(padding: PhysicalEdges, border: PhysicalEdges, mode: WritingMode, direction: Direction) -> LogicalEdges {

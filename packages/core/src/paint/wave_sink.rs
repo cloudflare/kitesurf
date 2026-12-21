@@ -209,6 +209,10 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
     fn generating_pseudo(&self, box_id: BoxId) -> Option<PseudoSource> {
         self.doc.layout.boxes().generating_pseudo(box_id)
     }
+
+    fn pseudo_box(&self, box_id: BoxId) -> Option<PseudoSource> {
+        self.doc.layout.boxes().pseudo_box(box_id)
+    }
 }
 
 fn resolve_form_font(doc: &WaveDoc, node: Option<NodeId>, sample: Option<char>) -> Option<FontId> {
@@ -251,7 +255,7 @@ fn resolve_form_font(doc: &WaveDoc, node: Option<NodeId>, sample: Option<char>) 
 }
 
 struct ActivePart {
-    node: NodeId,
+    node: Option<NodeId>,
     scene_part_emitted: bool,
     mask: Option<MaskSpec>,
 }
@@ -381,11 +385,33 @@ impl<'a> WaveRecordingSink<'a> {
             .flatten()
     }
 
+    fn push_active_part(
+        &mut self,
+        node: Option<NodeId>,
+        scene_part_emitted: bool,
+        mask: Option<MaskSpec>,
+    ) {
+        if let Some(spec) = &mask {
+            self.push_scene_layer(
+                BlendModeKind::Normal,
+                ISOLATION_ALPHA,
+                Some(spec.clip.clone()),
+                None,
+                None,
+            );
+        }
+        self.part_stack.push(ActivePart {
+            node,
+            scene_part_emitted,
+            mask,
+        });
+    }
+
     fn glyph_fill_color(&self, fallback: Rgba8) -> Rgba8 {
         if self.mask_layer_depth > 0 {
             return fallback;
         }
-        let Some(node) = self.part_stack.last().map(|part| part.node) else {
+        let Some(node) = self.part_stack.last().and_then(|part| part.node) else {
             return fallback;
         };
         let doc = self.doc;
@@ -1466,7 +1492,7 @@ impl PaintSink for WaveRecordingSink<'_> {
             return;
         }
         let doc = self.doc;
-        let active_node = self.part_stack.last().map(|part| part.node);
+        let active_node = self.part_stack.last().and_then(|part| part.node);
         let Some(resolved) = resolve_form_font(doc, active_node, text.chars().next()) else {
             return;
         };
@@ -1558,20 +1584,7 @@ impl PaintSink for WaveRecordingSink<'_> {
             _ => false,
         };
         let mask = self.part_mask_for(node);
-        if let Some(spec) = &mask {
-            self.push_scene_layer(
-                BlendModeKind::Normal,
-                ISOLATION_ALPHA,
-                Some(spec.clip.clone()),
-                None,
-                None,
-            );
-        }
-        self.part_stack.push(ActivePart {
-            node,
-            scene_part_emitted,
-            mask,
-        });
+        self.push_active_part(Some(node), scene_part_emitted, mask);
     }
 
     fn end_part(&mut self) {
@@ -1585,6 +1598,17 @@ impl PaintSink for WaveRecordingSink<'_> {
         if active.scene_part_emitted {
             self.scene.end_part();
         }
+    }
+
+    // No node goes on the stack: glyphs would take the fill of `origin`, and a scene part
+    // would report the pseudo-element's box as the element.
+    fn begin_pseudo(&mut self, origin: NodeId, mask: Option<MaskSpec>) {
+        let mask = mask.or_else(|| self.part_mask_for(origin));
+        self.push_active_part(None, false, mask);
+    }
+
+    fn end_pseudo(&mut self) {
+        self.end_part();
     }
 }
 

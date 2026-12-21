@@ -23,6 +23,7 @@ mod page_box_pending_style;
 mod paint_damage;
 mod paint_damage_layout_cache;
 mod pdf_glyph_text;
+mod pseudo_boxes;
 mod rbi_image_cache;
 mod render_scene_resolve_loop;
 mod repeated_raster_background;

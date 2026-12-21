@@ -28,7 +28,7 @@ use style::context::{
     RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext, StyleContext,
     ThreadLocalStyleContext,
 };
-use style::data::{ElementDataMut, ElementDataRef};
+use style::data::{ElementDataMut, ElementDataRef, ElementStyles};
 use style::device::servo::{FontMetricsProvider, MediaData};
 use style::device::Device;
 use style::dom::{LayoutIterator, NodeInfo, OpaqueNode, TDocument, TElement, TNode, TShadowRoot};
@@ -277,6 +277,20 @@ fn has_fixed_background_attachment(style: &ComputedValues) -> bool {
         .background_attachment
         .0
         .contains(&Attachment::Fixed)
+}
+
+fn generated_styles(styles: &ElementStyles) -> [Option<&ServoArc<ComputedValues>>; 2] {
+    [PseudoElement::Before, PseudoElement::After].map(|pseudo| styles.pseudos.get(&pseudo))
+}
+
+/// Whether the element or its `::before` or `::after` has a fixed background, any of which
+/// stays put while the page scrolls.
+fn paints_fixed_background(styles: &ElementStyles) -> bool {
+    let primary = styles.get_primary();
+    primary
+        .into_iter()
+        .chain(generated_styles(styles).into_iter().flatten())
+        .any(|style| has_fixed_background_attachment(style))
 }
 
 /// Whether an overflow-class restyle changed state that fragments store: their transform or
@@ -1814,6 +1828,8 @@ fn pseudo_style_needs_rebuild(
         (None, None) => false,
         (Some(old), Some(new)) => {
             *old.get_box().get_display() != *new.get_box().get_display()
+                || *old.get_box().get_position() != *new.get_box().get_position()
+                || *old.get_box().get_float() != *new.get_box().get_float()
                 || !old.content_equals(new)
                 || !old.counter_reset_equals(new)
                 || !old.counter_increment_equals(new)
@@ -1860,8 +1876,7 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
                     let display = primary.map(|style| *style.get_box().get_display());
                     let position = primary.map(|style| *style.get_box().get_position());
                     let float = primary.map(|style| *style.get_box().get_float());
-                    let fixed_bg =
-                        primary.is_some_and(|style| has_fixed_background_attachment(style));
+                    let fixed_bg = paints_fixed_background(&old_styles);
                     (old_styles, had_style, display, position, float, fixed_bg)
                 }
                 None => (Default::default(), false, None, None, None, false),
@@ -1877,7 +1892,7 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let new_display = primary.map(|style| *style.get_box().get_display());
         let new_position = primary.map(|style| *style.get_box().get_position());
         let new_float = primary.map(|style| *style.get_box().get_float());
-        let new_fixed_bg = primary.is_some_and(|style| has_fixed_background_attachment(style));
+        let new_fixed_bg = paints_fixed_background(&data.styles);
         let is_container = primary.is_some_and(|style| {
             style
                 .get_box()
@@ -1893,24 +1908,25 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
             }
             _ => false,
         };
-        let pseudo_changed = [PseudoElement::Before, PseudoElement::After]
+        let old_generated = generated_styles(&old_styles);
+        let new_generated = generated_styles(&data.styles);
+        let pseudo_changed = old_generated
             .iter()
-            .any(|pseudo| {
-                pseudo_style_needs_rebuild(
-                    old_styles.pseudos.get(pseudo),
-                    data.styles.pseudos.get(pseudo),
-                )
-            });
+            .zip(&new_generated)
+            .any(|(old, new)| pseudo_style_needs_rebuild(*old, *new));
         let construct_changed = !had_style
             || old_display != new_display
             || old_position != new_position
             || old_float != new_float
             || counters_changed
             || pseudo_changed;
-        let fragment_changed = match (old_styles.get_primary(), primary) {
-            (Some(old), Some(new)) => overflow_changed && fragment_state_changed(old, new),
-            _ => false,
-        };
+        let fragment_changed = overflow_changed
+            && old_generated
+                .into_iter()
+                .chain([old_styles.get_primary()])
+                .zip(new_generated.into_iter().chain([primary]))
+                .filter_map(|(old, new)| old.zip(new))
+                .any(|(old, new)| fragment_state_changed(old, new));
         let paint_changed = bits != 0 || !had_style || old_fixed_bg != new_fixed_bg;
         let node_id = element.node_id();
         data.clear_restyle_flags_and_damage();

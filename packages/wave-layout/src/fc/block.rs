@@ -858,6 +858,7 @@ mod inner {
         for item in ctx.fragments.line_items(line) {
             match item {
                 LineItem::TextRun { x, width, .. } => used = used.max(*x + *width),
+                LineItem::InlineBoxDecoration { node_id: None, .. } => {}
                 LineItem::InlineBoxDecoration { rect, .. } => used = used.max(rect.x + rect.width),
                 LineItem::AtomicBox { fragment_id, x, .. } => {
                     let width = ctx.fragments.get(*fragment_id).map_or(0.0, |f| f.border_rect.width);

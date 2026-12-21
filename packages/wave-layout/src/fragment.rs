@@ -76,6 +76,9 @@ pub enum LineItem {
     },
     InlineBoxDecoration {
         node_id: Option<NodeId>,
+        /// Box of an inline pseudo-element, which only paint reads. Geometry and hit testing
+        /// match on `node_id`, so they keep ignoring a box that is not an element's.
+        generated_by: Option<BoxId>,
         rect: PhysicalRect,
         margin_offset_x: f32,
         opacity: f32,
