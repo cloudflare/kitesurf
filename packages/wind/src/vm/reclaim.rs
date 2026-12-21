@@ -37,6 +37,7 @@ impl Vm {
             *slot = true;
         }
         mark(&mut live, self.atom_prototype);
+        mark(&mut live, self.regexp.last_index);
         for binding in &self.globals {
             mark(&mut live, binding.atom);
         }

@@ -5,84 +5,213 @@
 //! RegExp compilation with duplicate named capture group backreferences.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use rustc_hash::FxHashMap;
 
 use super::super::R;
-use super::super::regexp_cache::{CompiledRegExp, RegExpCache, RegExpMatch};
+use super::super::regexp_cache::{CompiledRegExp, RegExpMatch};
 use super::backtrack::OwnRegex;
-use crate::heap::Heap;
+use crate::heap::{CompiledHandle, Heap};
 use crate::parser::RegExpFlags;
-use crate::value::StringId;
+use crate::string::TextView;
+use crate::value::{ObjectId, StringId};
+use crate::vm::Vm;
 
-const PATTERN_CACHE_CAPACITY: usize = 64;
+const PATTERN_CACHE_CAPACITY: usize = 256;
+
+static NEXT_STAMP: AtomicU32 = AtomicU32::new(1);
 
 thread_local! {
-    static RAW_CACHE: RefCell<RegExpCache> = RefCell::new(RegExpCache::new());
     static PATTERN_CACHE: RefCell<PatternCache> = RefCell::new(PatternCache::default());
 }
 
 /// A compiled pattern, with a backtracking override for duplicate named backrefs.
 #[derive(Debug)]
 pub struct CompiledPattern {
-    regress: Rc<CompiledRegExp>,
+    regress: CompiledRegExp,
     own: Option<OwnRegex>,
 }
 
 impl CompiledPattern {
+    fn exec_view(&self, text: TextView<'_>, start: u32) -> Option<RegExpMatch> {
+        let Some(own) = &self.own else {
+            return self.regress.exec_view(text, start);
+        };
+        match text {
+            TextView::Ascii(text) => {
+                let units: Vec<u16> = text.bytes().map(u16::from).collect();
+                own.exec_units(&units, start)
+            }
+            TextView::Wide(units) => own.exec_units(units, start),
+        }
+    }
+
     /// Matches a heap string, using UTF-16 code unit offsets.
     pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
-        if let Some(own) = &self.own {
-            return own.exec_heap(heap, input, start);
-        }
-        self.regress.exec_heap(heap, input, start)
+        heap.strings
+            .with_view(input, |text| self.exec_view(text, start))
+    }
+
+    /// Every match of a global loop from index zero. Collecting them first is what the
+    /// specification does, and it lets the whole loop share one view of the subject.
+    pub fn exec_all(&self, heap: &mut Heap, input: StringId) -> Vec<RegExpMatch> {
+        const UNICODE: u16 = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
+        let unicode = self.regress.flags().0 & UNICODE != 0;
+        heap.strings.with_view(input, |text| {
+            let mut found = Vec::new();
+            let mut from = 0u32;
+            while let Some(matched) = self.exec_view(text, from) {
+                from = matched.range.end;
+                if matched.range.is_empty() {
+                    from = text.after_empty(from, unicode);
+                }
+                found.push(matched);
+            }
+            found
+        })
     }
 }
 
+type PatternKey = (u32, u16);
+
 #[derive(Default)]
 struct PatternCache {
-    entries: VecDeque<PatternEntry>,
+    entries: Vec<PatternEntry>,
+    slots: FxHashMap<PatternKey, u32>,
+    tick: u64,
 }
 
 struct PatternEntry {
     pattern: Box<[u16]>,
-    flags: RegExpFlags,
+    key: PatternKey,
+    stamp: u32,
+    used: u64,
     compiled: Rc<CompiledPattern>,
 }
 
-/// Compiles a pattern from a heap string, caching by pattern and flags.
-pub fn compile(vm: &crate::vm::Vm, source: StringId, flags: RegExpFlags) -> R<Rc<CompiledPattern>> {
-    let units = vm.heap.strings.code_units(source);
+impl PatternCache {
+    fn by_handle(&mut self, handle: CompiledHandle) -> Option<Rc<CompiledPattern>> {
+        let entry = self.entries.get_mut(handle.slot as usize)?;
+        if entry.stamp != handle.stamp {
+            return None;
+        }
+        self.tick += 1;
+        entry.used = self.tick;
+        Some(Rc::clone(&entry.compiled))
+    }
+
+    fn by_source(
+        &self,
+        heap: &mut Heap,
+        key: PatternKey,
+        source: StringId,
+    ) -> Option<CompiledHandle> {
+        let slot = *self.slots.get(&key)?;
+        let entry = self.entries.get(slot as usize)?;
+        same_units(heap, source, &entry.pattern).then_some(CompiledHandle {
+            slot,
+            stamp: entry.stamp,
+        })
+    }
+
+    fn insert(
+        &mut self,
+        key: PatternKey,
+        pattern: &[u16],
+        compiled: Rc<CompiledPattern>,
+    ) -> CompiledHandle {
+        self.tick += 1;
+        let stamp = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
+        let entry = PatternEntry {
+            pattern: pattern.into(),
+            key,
+            stamp,
+            used: self.tick,
+            compiled,
+        };
+        let slot = self.place(entry);
+        self.slots.insert(key, slot);
+        CompiledHandle { slot, stamp }
+    }
+
+    fn place(&mut self, entry: PatternEntry) -> u32 {
+        let oldest = (0..self.entries.len()).min_by_key(|&slot| self.entries[slot].used);
+        let Some(slot) = oldest.filter(|_| self.entries.len() >= PATTERN_CACHE_CAPACITY) else {
+            self.entries.push(entry);
+            return self.entries.len() as u32 - 1;
+        };
+        let evicted = std::mem::replace(&mut self.entries[slot], entry);
+        if self.slots.get(&evicted.key) == Some(&(slot as u32)) {
+            self.slots.remove(&evicted.key);
+        }
+        slot as u32
+    }
+}
+
+fn same_units(heap: &mut Heap, id: StringId, units: &[u16]) -> bool {
+    match heap.strings.as_latin1(id) {
+        Some(bytes) => bytes.iter().map(|&byte| u16::from(byte)).eq(units.iter().copied()),
+        None => heap.strings.code_units(id) == units,
+    }
+}
+
+fn find_or_compile(
+    heap: &mut Heap,
+    source: StringId,
+    flags: RegExpFlags,
+) -> R<(CompiledHandle, Rc<CompiledPattern>)> {
+    let key = (heap.strings.hash_of(source), flags.0);
     PATTERN_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some(position) = cache
-            .entries
-            .iter()
-            .position(|entry| entry.flags == flags && entry.pattern.as_ref() == units)
-            && let Some(entry) = cache.entries.remove(position)
+        if let Some(handle) = cache.by_source(heap, key, source)
+            && let Some(compiled) = cache.by_handle(handle)
         {
-            let compiled = Rc::clone(&entry.compiled);
-            cache.entries.push_back(entry);
-            return Ok(compiled);
+            return Ok((handle, compiled));
         }
+        let units = heap.strings.code_units(source);
         let compiled = Rc::new(compile_variants(&units, flags)?);
-        if cache.entries.len() >= PATTERN_CACHE_CAPACITY {
-            cache.entries.pop_front();
-        }
-        cache.entries.push_back(PatternEntry {
-            pattern: units.into(),
-            flags,
-            compiled: Rc::clone(&compiled),
-        });
-        Ok(compiled)
+        let handle = cache.insert(key, &units, Rc::clone(&compiled));
+        Ok((handle, compiled))
     })
+}
+
+/// Compiles a pattern from a heap string, caching by pattern and flags.
+pub fn compile(vm: &mut Vm, source: StringId, flags: RegExpFlags) -> R<Rc<CompiledPattern>> {
+    Ok(find_or_compile(&mut vm.heap, source, flags)?.1)
+}
+
+/// Compiles the pattern `regexp` held when its caller read `source`. The object only keeps the
+/// handle if script has not recompiled it since then.
+pub fn compile_object(
+    vm: &mut Vm,
+    regexp: ObjectId,
+    source: StringId,
+    flags: RegExpFlags,
+) -> R<Rc<CompiledPattern>> {
+    let raw = vm.heap.header(regexp).payload as u32;
+    let current = vm.heap.regexps.get_raw(raw).copied().unwrap_or_default();
+    let unchanged = current.source == source && current.flags_bits as u16 == flags.0;
+    if unchanged
+        && let Some(compiled) =
+            PATTERN_CACHE.with(|cell| cell.borrow_mut().by_handle(current.compiled))
+    {
+        return Ok(compiled);
+    }
+    let (handle, compiled) = find_or_compile(&mut vm.heap, source, flags)?;
+    if unchanged && let Some(data) = vm.heap.regexps.get_raw_mut(raw) {
+        data.compiled = handle;
+    }
+    Ok(compiled)
 }
 
 fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
     let scan = scan_pattern(units, flags);
     let rewritten = rewrite_named_group_astral(units, flags, !scan.named.is_empty());
     let source = rewritten.as_deref().unwrap_or(units);
-    let regress = RAW_CACHE.with(|cell| cell.borrow_mut().compile(source, flags))?;
+    let regress = CompiledRegExp::compile(source, flags)?;
     let own = if has_duplicate_backref(&scan) {
         OwnRegex::compile(units, flags)
     } else {

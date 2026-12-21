@@ -32,6 +32,7 @@ pub use property::{
     delete_property, get_element, get_own_property_desc, get_property, has_property,
     own_enumerable_keys, set_element, set_property,
 };
+pub(crate) use property::{read_own_slot, write_own_slot};
 pub use reflect_api::{
     define_own_property, delete_element, has_element, is_extensible, own_property_keys,
     prevent_extensions,
@@ -296,6 +297,7 @@ pub struct Vm {
     pub chunks: ChunkArena,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
+    pub(crate) regexp: crate::builtins::regexp::RegExpState,
     pub regs: Vec<Value>,
     pub frames: Vec<CallFrame>,
     pub cold_frames: Vec<CallFrameCold>,
@@ -350,6 +352,7 @@ impl Vm {
             chunks: ChunkArena::new(),
             intrinsics: Intrinsics::default(),
             atom_prototype,
+            regexp: Default::default(),
             regs: Vec::new(),
             frames: Vec::new(),
             cold_frames: Vec::new(),

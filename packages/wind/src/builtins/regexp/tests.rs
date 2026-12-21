@@ -5,6 +5,10 @@
 use super::*;
 use crate::DefaultHost;
 use crate::realm::Realm;
+
+mod differential;
+mod protocol;
+
 #[rustfmt::skip]
 fn check(src: &str, expected: &str) { assert_eq!(crate::eval_fresh(src).expect(src), expected); }
 #[rustfmt::skip]

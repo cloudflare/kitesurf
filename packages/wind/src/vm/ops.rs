@@ -836,11 +836,8 @@ pub(crate) fn new_regexp_object(
     let (Some(source), Some(flag_id)) = (pattern.as_string(), flags.as_string()) else {
         return Err(type_error("invalid RegExp"));
     };
-    let data = RegExpData {
-        source,
-        flags: flag_id,
-        flags_bits: 0,
-    };
+    let bits = crate::builtins::regexp_cache::parse_regexp_flags_from_heap(&vm.heap, flag_id)?;
+    let data = RegExpData::new(source, flag_id, bits.0);
     let index = vm.heap.regexps.alloc_raw(data);
     let mut header = ObjHeader::new(ObjectKind::RegExp);
     header.proto = vm.intrinsics.regexp_proto;

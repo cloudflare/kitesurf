@@ -35,6 +35,8 @@ mod backtrack;
 mod engine;
 mod iterator;
 mod legacy;
+mod plain;
+pub(crate) use plain::RegExpState;
 
 type H<'a> = &'a mut dyn HostHooks<Vm>;
 const BAD: &str = "RegExp method called on incompatible receiver";
@@ -257,7 +259,11 @@ fn regexp_data(vm: &Vm, value: V) -> R<(Oid, RegExpData, Flags)> {
         .get_raw(raw)
         .copied()
         .ok_or_else(|| type_err("invalid RegExp object"))?;
-    let flags = parse_regexp_flags_from_heap(&vm.heap, data.flags)?;
+    let flags = if data.flags_bits & RegExpData::PARSED != 0 {
+        Flags(data.flags_bits as u16)
+    } else {
+        parse_regexp_flags_from_heap(&vm.heap, data.flags)?
+    };
     Ok((id, data, flags))
 }
 
@@ -275,12 +281,9 @@ fn is_callable(vm: &Vm, value: V) -> bool {
         || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
 }
 
-fn last_index_atom(vm: &mut Vm) -> Atom {
-    vm.atoms.intern("lastIndex")
-}
-
 fn get_last_index(vm: &mut Vm, host: H<'_>, rx: V) -> R<V> {
-    let value = prop(vm, host, rx, "lastIndex")?;
+    let atom = plain::last_index_atom(vm);
+    let value = get_property(vm, host, rx, atom)?;
     Ok(if value.is_undefined() && regexp_id(vm, rx).is_some() {
         V0
     } else {
@@ -289,7 +292,7 @@ fn get_last_index(vm: &mut Vm, host: H<'_>, rx: V) -> R<V> {
 }
 
 fn set_last_index(vm: &mut Vm, host: H<'_>, rx: V, value: V) -> R<()> {
-    let atom = last_index_atom(vm);
+    let atom = plain::last_index_atom(vm);
     set_property(vm, host, rx, atom, value, true)?;
     Ok(())
 }
@@ -321,13 +324,10 @@ fn alloc_regexp(vm: &mut Vm, src: Sid, ftext: Sid, bits: Flags) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(sv(src));
         vm.root_temp(sv(ftext));
-        let raw = vm.heap.regexps.alloc_raw(RegExpData {
-            source: src,
-            flags: ftext,
-            flags_bits: u32::from(bits.0),
-        });
+        let data = RegExpData::new(src, ftext, bits.0);
+        let raw = vm.heap.regexps.alloc_raw(data);
         let mut dict = DictObject::new();
-        let atom = last_index_atom(vm);
+        let atom = plain::last_index_atom(vm);
         dict.insert(atom, PFlags::WRITABLE, V0, V::UNDEFINED);
         let aux = vm.heap.alloc_dict(dict).raw();
         let header = ObjHeader {
@@ -493,10 +493,7 @@ fn regexp_to_string(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
 
 #[rustfmt::skip]
 fn to_length(vm: &mut Vm, value: V) -> R<u64> {
-    let number = to_num(vm, value)?;
-    if number.is_nan() || number <= 0.0 { return Ok(0); }
-    if number == f64::INFINITY { return Ok(MAX_LEN); }
-    Ok((number.trunc() as u64).min(MAX_LEN))
+    Ok(plain::length_of(to_num(vm, value)?))
 }
 
 #[rustfmt::skip]
@@ -507,30 +504,11 @@ fn slice_value(vm: &mut Vm, input: Sid, range: &Range<u32>) -> V { let len = ran
 
 #[rustfmt::skip]
 fn builtin_exec(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
-    let (_, data, flags) = regexp_data(vm, rx)?;
-    let (global, sticky) = (flags.0 & Flags::GLOBAL != 0, flags.0 & Flags::STICKY != 0);
-    let tracked = global || sticky;
-    with_roots(vm, |vm| {
-        vm.root_temp(rx);
-        vm.root_temp(sv(input));
-        let last = get_last_index(vm, host, rx)?;
-        vm.root_temp(last);
-        let start = to_length(vm, last)?;
-        if tracked && start > u64::from(vm.heap.strings.len(input)) { set_li(vm, host, rx, 0)?; return Ok(V::NULL); }
-        let search = if tracked { start } else { 0 };
-        let compiled = compiled_for(vm, data.source, flags)?;
-        let Some(matched) = compiled.exec_heap(&mut vm.heap, input, clamp_u32(search)) else {
-            if tracked { set_li(vm, host, rx, 0)?; }
-            return Ok(V::NULL);
-        };
-        if tracked { set_last_index(vm, host, rx, num(matched.range.end))?; }
-        legacy::record_match(vm, rx, input, &matched);
-        build_match_array(vm, host, input, &matched)
-    })
+    match plain::exec_raw(vm, host, rx, input)? { Some(matched) => build_match_array(vm, input, &matched), None => Ok(V::NULL) }
 }
 
 fn regexp_exec(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
-    regexp_data(vm, this)?;
+    regexp_id(vm, this).ok_or_else(|| type_err(BAD))?;
     let input = to_str(vm, arg(args, 0))?;
     builtin_exec(vm, host, this, input)
 }
@@ -538,6 +516,7 @@ fn regexp_exec(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 #[rustfmt::skip]
 fn exec_abstract(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
     let rx_id = rx.as_object().ok_or_else(|| type_err(BAD))?;
+    if plain::plain(vm, rx).is_some() { return builtin_exec(vm, host, rx, input); }
     with_roots(vm, |vm| {
         vm.root_temp(rx);
         let exec = prop(vm, host, rx, "exec")?; vm.root_temp(exec);
@@ -557,13 +536,14 @@ fn regexp_test(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     let input = to_str(vm, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this); vm.root_temp(sv(input));
+        if plain::plain(vm, this).is_some() { return Ok(vb(plain::exec_raw(vm, host, this, input)?.is_some())); }
         let result = exec_abstract(vm, host, this, input)?;
         Ok(if result.is_nullish() { FALSE } else { TRUE })
     })
 }
 
 #[rustfmt::skip]
-fn build_match_array(vm: &mut Vm, _host: H<'_>, input: Sid, matched: &RegExpMatch) -> R<V> {
+fn build_match_array(vm: &mut Vm, input: Sid, matched: &RegExpMatch) -> R<V> {
     with_roots(vm, |vm| {
         let input_value = sv(input); vm.root_temp(input_value);
         let mut elements = Vec::with_capacity(1 + matched.captures.len());
@@ -572,11 +552,15 @@ fn build_match_array(vm: &mut Vm, _host: H<'_>, input: Sid, matched: &RegExpMatc
             let value = capture.as_ref().map_or(V::UNDEFINED, |range| slice_value(vm, input, range));
             vm.root_temp(value); elements.push(value);
         }
-        let result = make_array_owned(vm, elements)?; vm.root_temp(result);
-        data_prop(vm, result, "index", num(matched.range.start))?;
-        data_prop(vm, result, "input", input_value)?;
         let groups = if matched.named_groups.is_empty() { V::UNDEFINED } else { named_obj(vm, input, matched, false)? };
-        vm.root_temp(groups); data_prop(vm, result, "groups", groups)?;
+        vm.root_temp(groups);
+        let result = make_array_owned(vm, elements)?; vm.root_temp(result);
+        if let Some(id) = result.as_object() {
+            let mut header = vm.heap.header(id);
+            header.shape = plain::match_shape(vm);
+            header.aux = vm.heap.alloc_overflow(vec![num(matched.range.start), input_value, groups]).raw();
+            vm.heap.set_header(id, &header);
+        }
         if matched.indices.is_some() { let indices = build_indices(vm, input, matched)?; vm.root_temp(indices); data_prop(vm, result, "indices", indices)?; }
         Ok(result)
     })
@@ -644,6 +628,10 @@ pub fn regexp_match(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let input = to_str(vm, arg(args, 0))?; vm.root_temp(sv(input));
+        if plain::plain(vm, this).is_some() {
+            let global = regexp_data(vm, this)?.2.0 & Flags::GLOBAL != 0;
+            return if global { plain::match_strings(vm, host, this, input) } else { builtin_exec(vm, host, this, input) };
+        }
         let flags = flags_string(vm, host, this)?;
         if !flags.contains('g') { return exec_abstract(vm, host, this, input); }
         let unicode = flags.contains('u') || flags.contains('v');
@@ -723,6 +711,7 @@ pub fn regexp_search(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let input = to_str(vm, arg(args, 0))?; vm.root_temp(sv(input));
+        if let Some(seen) = plain::plain(vm, this) { return plain::search(vm, host, this, seen, input); }
         let previous = get_last_index(vm, host, this)?; vm.root_temp(previous);
         if !same_value_number(previous, V0) { set_last_index(vm, host, this, V0)?; }
         let result = exec_abstract(vm, host, this, input)?; vm.root_temp(result);
@@ -900,6 +889,7 @@ pub fn regexp_replace(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
             vm.root_temp(sv(id));
             vm.heap.strings.code_units(id)
         };
+        if plain::plain(vm, this).is_some() { return plain::replace(vm, host, this, input, function, template); }
         let flags = flags_string(vm, host, this)?;
         let unicode = flags.contains('u') || flags.contains('v');
         let global = flags.contains('g');

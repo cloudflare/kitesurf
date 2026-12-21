@@ -11,6 +11,7 @@ use std::rc::Rc;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Heap;
 use crate::parser::RegExpFlags;
+use crate::string::TextView;
 use crate::value::StringId;
 
 /// Maximum number of compiled patterns retained by the LRU cache.
@@ -76,6 +77,10 @@ pub struct CompiledRegExp {
 }
 
 impl CompiledRegExp {
+    pub(crate) fn compile(pattern: &[u16], flags: RegExpFlags) -> Result<Self, JsError> {
+        compile_regexp(pattern, validate_regexp_flags(flags)?)
+    }
+
     /// Returns the flags this pattern was compiled with.
     #[inline]
     pub fn flags(&self) -> RegExpFlags {
@@ -100,63 +105,45 @@ impl CompiledRegExp {
         self.flags.0 & RegExpFlags::HAS_INDICES != 0
     }
 
-    /// Matches against a Rust UTF-8 string; offsets are UTF-16 code units.
-    pub fn exec_str(&self, text: &str, start: u32) -> Option<RegExpMatch> {
-        let ascii = text.is_ascii();
-        let start_byte = utf16_index_to_byte(text, start, ascii)?;
-        let raw = self.regex.find_from(text, start_byte).next()?;
-        if self.is_sticky() && raw.range.start != start_byte {
+    pub(crate) fn exec_view(&self, text: TextView<'_>, start: u32) -> Option<RegExpMatch> {
+        let start = start as usize;
+        if start > text.len() {
             return None;
         }
-        Some(self.build_from_raw(&raw, |range| byte_range_to_utf16(text, range, ascii)))
+        let raw = self.find(text, start)?;
+        if self.is_sticky() && raw.range.start != start {
+            return None;
+        }
+        Some(self.build_from_raw(raw))
     }
 
-    /// Matches against lossless UTF-16 code units; offsets are code units.
-    pub fn exec_utf16(&self, units: &[u16], start: u32) -> Option<RegExpMatch> {
-        let start_index = usize::try_from(start).ok()?;
-        if start_index > units.len() {
-            return None;
-        }
-        let raw = if self.unicode_input() {
-            self.regex.find_from_utf16(units, start_index).next()?
-        } else {
-            self.regex.find_from_ucs2(units, start_index).next()?
-        };
-        if self.is_sticky() && raw.range.start != start_index {
-            return None;
-        }
-        Some(self.build_from_raw(&raw, |range| range.start as u32..range.end as u32))
-    }
-
-    /// Matches a heap string, using Latin-1 UTF-8 input when lossless.
-    pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
-        if let Some(bytes) = heap.strings.as_latin1(input) {
-            if bytes.is_ascii() {
-                let text = core::str::from_utf8(bytes).ok()?;
-                return self.exec_str(text, start);
+    fn find(&self, text: TextView<'_>, start: usize) -> Option<regress::Match> {
+        match text {
+            TextView::Ascii(text) => self.regex.find_from(text, start).next(),
+            TextView::Wide(units) if self.unicode_input() => {
+                self.regex.find_from_utf16(units, start).next()
             }
-            let text: String = bytes.iter().map(|&byte| char::from(byte)).collect();
-            return self.exec_str(&text, start);
+            TextView::Wide(units) => self.regex.find_from_ucs2(units, start).next(),
         }
-        let units = heap.strings.code_units(input);
-        self.exec_utf16(&units, start)
+    }
+
+    /// Matches a heap string from `start`; offsets are UTF-16 code units.
+    pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
+        heap.strings
+            .with_view(input, |text| self.exec_view(text, start))
     }
 
     fn unicode_input(&self) -> bool {
         self.flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0
     }
 
-    fn build_from_raw<F>(&self, raw: &regress::Match, map: F) -> RegExpMatch
-    where
-        F: Fn(&Range<usize>) -> Range<u32>,
-    {
-        let range = map(&raw.range);
-        let captures = raw
-            .captures
-            .iter()
-            .map(|capture| capture.as_ref().map(&map))
-            .collect();
-        self.build_match(range, captures)
+    fn build_from_raw(&self, raw: regress::Match) -> RegExpMatch {
+        let index = |range: Range<usize>| range.start as u32..range.end as u32;
+        let captures = raw.captures.into_iter();
+        self.build_match(
+            index(raw.range),
+            captures.map(|capture| capture.map(index)).collect(),
+        )
     }
 
     fn build_match(&self, range: Range<u32>, captures: Vec<Option<Range<u32>>>) -> RegExpMatch {
@@ -290,7 +277,12 @@ pub fn parse_regexp_flags_units(flags: &[u16]) -> Result<RegExpFlags, JsError> {
 
 /// Parses and validates flags from a heap string.
 pub fn parse_regexp_flags_from_heap(heap: &Heap, flags: StringId) -> Result<RegExpFlags, JsError> {
-    parse_regexp_flags_units(&heap.strings.code_units(flags))
+    let mut bits = 0u16;
+    for index in 0..heap.strings.len(flags) {
+        let unit = heap.strings.code_unit_at(flags, index);
+        add_flag(&mut bits, unit.ok_or_else(invalid_flags)?)?;
+    }
+    validate_regexp_flags(RegExpFlags(bits))
 }
 
 /// Returns the canonical flag string in `dgimsuvy` order.
@@ -735,44 +727,6 @@ fn is_low_surrogate(unit: u16) -> bool {
     (LOW_SURROGATE_START..=LOW_SURROGATE_END).contains(&unit)
 }
 
-fn utf16_index_to_byte(text: &str, index: u32, ascii: bool) -> Option<usize> {
-    if ascii {
-        let byte = index as usize;
-        return (byte <= text.len()).then_some(byte);
-    }
-    let mut units = 0u32;
-    for (byte, ch) in text.char_indices() {
-        if units == index {
-            return Some(byte);
-        }
-        if units > index {
-            return None;
-        }
-        units = units.saturating_add(ch.len_utf16() as u32);
-    }
-    (units == index).then_some(text.len())
-}
-
-fn byte_to_utf16(text: &str, byte: usize, ascii: bool) -> u32 {
-    if ascii {
-        return byte as u32;
-    }
-    let mut units = 0u32;
-    for (index, ch) in text.char_indices() {
-        if index >= byte {
-            break;
-        }
-        units += ch.len_utf16() as u32;
-    }
-    units
-}
-
-fn byte_range_to_utf16(text: &str, range: &Range<usize>, ascii: bool) -> Range<u32> {
-    let start = byte_to_utf16(text, range.start, ascii);
-    let end = byte_to_utf16(text, range.end, ascii);
-    start..end
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -936,10 +890,6 @@ mod tests {
         assert!(heap.strings.is_utf16(greek));
         let matched = exec_at(&mut cache, &mut heap, "β", 0, greek, 0);
         assert_eq!(match_range(matched), 1..2);
-
-        let compiled = cache.compile(&units("b"), flags(0)).expect("compile");
-        assert_eq!(compiled.exec_str("a😀b", 0).expect("match").range, 3..4);
-        assert!(compiled.exec_str("a😀b", 2).is_none());
     }
 
     #[test]

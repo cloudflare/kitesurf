@@ -8,6 +8,9 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::Arena;
 use crate::value::StringId;
 
+mod view;
+pub(crate) use view::TextView;
+
 /// Maximum combined UTF-16 length of one rope allocation.
 pub(crate) const MAX_STRING_UNITS: u32 = 1 << 28;
 /// Total pre-allocated static string ids (`0` is empty, `1..=128` are ASCII bytes).
@@ -95,6 +98,7 @@ impl Pending {
 pub struct StringArena {
     pub(crate) dynamic: Arena<JsStringData>,
     live_bytes: usize,
+    view: view::ViewCache,
 }
 
 impl StringArena {
@@ -286,7 +290,7 @@ impl StringArena {
 
     /// Flattens a slice or rope in place, narrowing to Latin-1 whenever possible.
     pub fn flatten(&mut self, id: StringId) {
-        if !id.is_gc_managed() || self.get(id).is_none() {
+        if matches!(self.pending_of(id), Pending::None) {
             return;
         }
         let mut stack = vec![(id, false)];
@@ -320,14 +324,21 @@ impl StringArena {
         match pending {
             Pending::None => None,
             Pending::Slice(parent) => {
-                let start_len = match self.get(id).map(|data| &data.kind) {
+                let (start, len) = match self.get(id).map(|data| &data.kind) {
                     Some(StringKind::Slice { start, len, .. }) => (*start, *len),
                     _ => return None,
                 };
-                let units = self.flat_units(*parent)?;
-                let start = (start_len.0 as usize).min(units.len());
-                let end = start.saturating_add(start_len.1 as usize).min(units.len());
-                Some(kind_from_units(&units[start..end]))
+                // Copying the parent first would make every short capture cost as much as the
+                // whole subject it points into.
+                match self.get(*parent).map(|data| &data.kind) {
+                    Some(StringKind::Latin1(bytes)) => {
+                        Some(StringKind::Latin1(clip(bytes, start, len).into()))
+                    }
+                    Some(StringKind::Utf16(units)) => {
+                        Some(kind_from_units(clip(units, start, len)))
+                    }
+                    _ => Some(kind_from_units(clip(&self.flat_units(*parent)?, start, len))),
+                }
             }
             Pending::Rope(left, right) => {
                 let left_units = self.flat_units(*left)?;
@@ -432,18 +443,17 @@ impl StringArena {
     fn append_slice(&self, out: &mut Vec<u16>, parent: StringId, start: u32, len: u32) {
         if !parent.is_gc_managed() {
             let units = static_units(parent);
-            extend_slice(out, &units, start, len);
+            out.extend_from_slice(clip(&units, start, len));
             return;
         }
         match self.get(parent).map(|data| &data.kind) {
             Some(StringKind::Latin1(bytes)) => {
-                let units: Vec<u16> = bytes.iter().map(|&byte| u16::from(byte)).collect();
-                extend_slice(out, &units, start, len);
+                out.extend(clip(bytes, start, len).iter().map(|&byte| u16::from(byte)));
             }
-            Some(StringKind::Utf16(units)) => extend_slice(out, units, start, len),
+            Some(StringKind::Utf16(units)) => out.extend_from_slice(clip(units, start, len)),
             _ => {
                 let units = self.code_units(parent);
-                extend_slice(out, &units, start, len);
+                out.extend_from_slice(clip(&units, start, len));
             }
         }
     }
@@ -511,6 +521,7 @@ impl StringArena {
                 .map_or(0, |data| payload_bytes(&data.kind));
             self.live_bytes = self.live_bytes.saturating_sub(bytes);
             self.dynamic.free_raw(raw);
+            self.view.forget(id);
         }
     }
 }
@@ -523,10 +534,10 @@ fn payload_bytes(kind: &StringKind) -> usize {
     }
 }
 
-fn extend_slice(out: &mut Vec<u16>, units: &[u16], start: u32, len: u32) {
+fn clip<T>(units: &[T], start: u32, len: u32) -> &[T] {
     let begin = (start as usize).min(units.len());
     let end = begin.saturating_add(len as usize).min(units.len());
-    out.extend_from_slice(&units[begin..end]);
+    &units[begin..end]
 }
 
 fn kind_from_units(units: &[u16]) -> StringKind {

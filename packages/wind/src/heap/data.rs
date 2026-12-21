@@ -129,6 +129,14 @@ pub struct ProxyData {
     pub revoked: bool,
 }
 
+/// Names a slot of the compiled-pattern cache. Stamps are unique in the process, because a cloned
+/// heap can reach a thread whose cache holds other patterns in the same slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompiledHandle {
+    pub slot: u32,
+    pub stamp: u32,
+}
+
 /// `RegExp` source and flag strings.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RegExpData {
@@ -136,8 +144,23 @@ pub struct RegExpData {
     pub source: StringId,
     /// Canonical flag string.
     pub flags: StringId,
-    /// Parsed flag bits.
+    /// Parsed flag bits, once `PARSED` is set.
     pub flags_bits: u32,
+    /// Where the compiled pattern was last cached.
+    pub compiled: CompiledHandle,
+}
+
+impl RegExpData {
+    pub const PARSED: u32 = 1 << 16;
+
+    pub fn new(source: StringId, flags: StringId, bits: u16) -> Self {
+        Self {
+            source,
+            flags,
+            flags_bits: u32::from(bits) | Self::PARSED,
+            compiled: CompiledHandle::default(),
+        }
+    }
 }
 
 /// Promise settlement state.

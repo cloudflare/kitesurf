@@ -12,9 +12,10 @@ mod tests;
 
 pub use arena::Arena;
 pub use data::{
-    ArrayBufferData, ClosureData, FinalizationRegistration, FinalizationRegistryData,
-    GeneratorData, GeneratorState, MapData, PromiseData, PromiseState, ProxyData, RegExpData,
-    SetData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
+    ArrayBufferData, ClosureData, CompiledHandle, FinalizationRegistration,
+    FinalizationRegistryData, GeneratorData, GeneratorState, MapData, PromiseData, PromiseState,
+    ProxyData, RegExpData, SetData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData,
+    WeakRefData, WeakSetData,
 };
 pub use elements::{ElementsArena, ElementsKind, SparseElements};
 
