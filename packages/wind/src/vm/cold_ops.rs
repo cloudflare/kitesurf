@@ -693,7 +693,8 @@ fn run_ext(
         ExtOp::CopyDataProps => {
             let dest = read_reg(vm, base, args.reg0());
             let source = read_reg(vm, base, args.b0());
-            match property::copy_data_properties(vm, host, dest, source) {
+            let excluded = (args.b1() != 0).then(|| read_reg(vm, base, args.b1()));
+            match property::copy_data_properties(vm, host, dest, source, excluded) {
                 Ok(()) => ExtOutcome::Continue,
                 Err(error) => error_outcome(vm, instr_pc, error),
             }
