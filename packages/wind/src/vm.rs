@@ -638,6 +638,16 @@ impl Vm {
         self.globals.get(slot).copied()
     }
 
+    /// Removes a temporary bootstrap global binding.
+    pub(crate) fn remove_global(&mut self, atom: Atom) {
+        if let Some(slot) = self.global_index.remove(&atom)
+            && let Some(binding) = self.globals.get_mut(slot as usize)
+        {
+            binding.value = Value::UNDEFINED;
+            binding.defined = false;
+        }
+    }
+
     /// Parses, compiles, and executes a script source string.
     pub fn eval_source(
         &mut self,

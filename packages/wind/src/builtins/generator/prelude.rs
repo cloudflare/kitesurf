@@ -18,6 +18,7 @@ var __ks_set_iterator_ctor;
   function isObject(v) { return v !== null && (typeof v === "object" || typeof v === "function"); }
   function isCallable(v) { return typeof v === "function"; }
   var originalGetPrototypeOf = Object.getPrototypeOf;
+  var isProxy = __ks_is_proxy;
   var originalGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   var originalDefineProperty = Object.defineProperty;
   var originalSetPrototypeOf = Object.setPrototypeOf;
@@ -817,6 +818,7 @@ var __ks_set_iterator_ctor;
   try {
     var originalGetPrototypeOfRef = originalGetPrototypeOf;
     var patchedGetPrototypeOf = function getPrototypeOf(value) {
+      if (isProxy(value)) { return originalGetPrototypeOfRef(value); }
       if (typeof value === "function") {
         var kind = generatorKindTag(value);
         if (kind !== 0) {

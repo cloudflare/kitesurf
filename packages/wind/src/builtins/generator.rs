@@ -9,6 +9,7 @@ mod prelude;
 mod sequencing;
 
 use crate::error::{ErrorKind, JsError};
+use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -128,10 +129,26 @@ fn prelude_entry(
     value
 }
 
+fn native_is_proxy(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let is_proxy = args
+        .first()
+        .and_then(|value| value.as_object())
+        .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Proxy);
+    Ok(if is_proxy { Value::TRUE } else { Value::FALSE })
+}
+
 /// Installs `Iterator`, `Iterator.from`, and ES2025 iterator helpers.
 pub fn install_iterator_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();
+    let is_proxy_atom = vm.atoms.intern("__ks_is_proxy");
+    let is_proxy_fn = vm.register_native(is_proxy_atom, native_is_proxy);
+    vm.declare_global(is_proxy_atom, is_proxy_fn, true);
     let mut prelude = String::with_capacity(
         prelude::ITERATOR_PRELUDE_CORE.len() + sequencing::ITERATOR_PRELUDE_SEQUENCING.len(),
     );
@@ -140,6 +157,7 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let result = vm
         .eval_source(&prelude, &mut host)
         .expect("iterator prelude compiles");
+    vm.remove_global(is_proxy_atom);
     vm.root_temp(result);
     let iterator = prelude_entry(vm, &mut host, result, 0, "Iterator");
     let proto = prelude_entry(vm, &mut host, result, 1, "iterator proto");
@@ -375,6 +393,43 @@ mod tests {
         assert_eq!(
             eval_js(&mut realm, src).expect("proxy apply"),
             "42|42|true:2"
+        );
+    }
+
+    #[test]
+    fn object_get_prototype_of_proxy_does_not_probe_constructor() {
+        let mut realm = make_realm();
+        let src = r#"
+            var log = [];
+            var p = new Proxy({ x: 1 }, {
+              getOwnPropertyDescriptor: function(t, k) {
+                log.push("gopd:" + String(k));
+                return Reflect.getOwnPropertyDescriptor(t, k);
+              },
+              getPrototypeOf: function(t) {
+                log.push("gpo");
+                return Reflect.getPrototypeOf(t);
+              }
+            });
+            var fp = new Proxy(function() {}, {
+              getOwnPropertyDescriptor: function(t, k) {
+                log.push("fgopd:" + String(k));
+                return Reflect.getOwnPropertyDescriptor(t, k);
+              },
+              getPrototypeOf: function(t) {
+                log.push("fgpo");
+                return Reflect.getPrototypeOf(t);
+              }
+            });
+            Object.getPrototypeOf(p);
+            Object.getPrototypeOf(fp);
+            function* g() {}
+            var isGenProto = Object.getPrototypeOf(g.prototype) === Object.getPrototypeOf(g().constructor.prototype);
+            [log.join(","), isGenProto, typeof __ks_is_proxy].join("|");
+        "#;
+        assert_eq!(
+            eval_js(&mut realm, src).expect("proxy gpo"),
+            "gpo,fgpo|true|undefined"
         );
     }
 
