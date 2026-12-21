@@ -27,6 +27,8 @@ fn dom(html: &str) -> DomHandle {
 pub(super) fn pixels(dom: &DomHandle) -> Vec<u8> {
     let scene = dom.render_scene_raw(0, 0, 0, 0, false, false);
     let raster = crate::paint::scene_replay::SceneRasterizer::new();
+    // Glyphs without their font are skipped silently, so the scene alone would compare
+    // boxes and miss every difference in their text.
     raster.put_resources(&dom.render_scene_inline_resources(&scene, &[], &[]));
     let image = raster.rasterize(&scene, "rgba", 80, false);
     let (header, pixels) = image.split_at(image.len() - (WIDTH * HEIGHT * 4) as usize);
@@ -83,15 +85,36 @@ fn a_block_pseudo_paints_its_background() {
 }
 
 #[test]
-fn a_box_with_attr_content_paints_with_its_style() {
-    let badge = format!("color:#0ff;{BOX}");
-    let rule = format!("#a::before{{content:attr(title);{badge}}}");
-    let html = page("", &rule, "").replace("<div id=a>", "<div id=a title=MM>");
-    let child_rule = format!("#a>span{{{badge}}}");
-    let element = page("", &child_rule, "<span>MM</span>");
-    let (generated, element) = (pixels(&dom(&html)), pixels(&dom(&element)));
-    assert!(inked(&element) > 0, "the case draws nothing");
-    assert!(generated == element, "drew {} pixels", inked(&generated));
+fn generated_text_paints_in_its_own_style() {
+    for style in [
+        "color:red",
+        "color:red;font-size:32px",
+        "color:red;font-weight:700",
+        "color:red;text-decoration:underline",
+        "color:red;text-transform:uppercase",
+        "color:red;text-shadow:2px 2px lime",
+        "color:red;opacity:.5",
+        "-webkit-text-fill-color:red",
+        "display:block;color:red",
+        "float:right;color:red",
+    ] {
+        assert_paints_like_a_child("", "mm", style);
+    }
+}
+
+#[test]
+fn attr_content_paints_like_the_same_text() {
+    for style in [
+        "color:red",
+        "display:block;width:40px;background:red;color:#0ff",
+    ] {
+        let rule = format!("#a::before{{content:attr(title);{style}}}");
+        let html = page("", &rule, "").replace("<div id=a>", "<div id=a title=MM>");
+        let element = page("", &format!("#a>span{{{style}}}"), "<span>MM</span>");
+        let (generated, element) = (pixels(&dom(&html)), pixels(&dom(&element)));
+        assert!(inked(&element) > 0, "the case draws nothing: {style}");
+        assert!(generated == element, "{style}: {}", inked(&generated));
+    }
 }
 
 #[test]
