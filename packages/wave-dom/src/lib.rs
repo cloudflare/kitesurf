@@ -3359,6 +3359,10 @@ impl Document {
             return None;
         }
         let entries = self.rare_doc.as_deref()?.id_index.get(id)?;
+        self.first_connected_id(id, entries)
+    }
+
+    fn first_connected_id(&self, id: &str, entries: &[NodeId]) -> Option<NodeId> {
         let mut best: Option<NodeId> = None;
         for &node in entries {
             if !self.is_connected_to_root(node) {
@@ -3377,6 +3381,24 @@ impl Document {
             }
         }
         best
+    }
+
+    // Quirks matching folds case and scripted queries can enter template contents.
+    // Keep the walk for those and for duplicate IDs, which need tree ordering.
+    pub(crate) fn query_first_by_id(&self, id: &str) -> Option<Option<NodeId>> {
+        if self.is_quirks_mode() {
+            return None;
+        }
+        let Some(rare) = self.rare_doc.as_deref() else {
+            return Some(None);
+        };
+        if self.scripting() && !rare.template_owners.is_empty() {
+            return None;
+        }
+        let Some(entries) = rare.id_index.get(id) else {
+            return Some(None);
+        };
+        (entries.len() == 1).then(|| self.first_connected_id(id, entries))
     }
 
     fn is_html_element(&self, node: NodeId) -> bool {
