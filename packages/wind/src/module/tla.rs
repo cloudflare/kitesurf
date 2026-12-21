@@ -5,9 +5,9 @@
 //! Static detection of module top-level await for graph evaluation scheduling.
 
 use crate::parser::ast::{
-    ArrayElem as Ae, AstArena, ClassId, ExportDecl as Ed, ExprId, ExprKind as Ek, ForHead as Fh,
-    ForInit as Fi, MemberProp as Mp, ModuleItem as Mi, Program, PropAst as Pa, Range, StmtId,
-    StmtKind as Sk, TemplatePart as Tp,
+    ArrayElem as Ae, AstArena, ClassElementAst as Ce, ClassId, ExportDecl as Ed, ExprId,
+    ExprKind as Ek, ForHead as Fh, ForInit as Fi, MemberProp as Mp, ModuleItem as Mi, Program,
+    PropAst as Pa, PropKey as Pk, Range, StmtId, StmtKind as Sk, TemplatePart as Tp,
 };
 
 pub(crate) fn contains_module_top_level_await(program: &Program) -> bool {
@@ -149,5 +149,16 @@ fn t(a: &AstArena, range: Range) -> bool {
         .any(|x| matches!(x, Tp::Expr(x) if e(a, *x)))
 }
 fn c(a: &AstArena, id: ClassId) -> bool {
-    e(a, a.classes[id.0 as usize].heritage)
+    let class = &a.classes[id.0 as usize];
+    e(a, class.heritage) || a.class_elems(class.elems).iter().any(|x| ce(a, x))
+}
+// Only heritage and computed keys evaluate in the module body: methods, field initializers
+// and static blocks are function bodies of their own, so an await there is not top-level.
+fn ce(a: &AstArena, elem: &Ce) -> bool {
+    match elem {
+        Ce::Method { key, .. } | Ce::Field { key, .. } => {
+            matches!(key, Pk::Computed(x) if e(a, *x))
+        }
+        Ce::StaticBlock { .. } => false,
+    }
 }
