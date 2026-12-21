@@ -33,6 +33,7 @@ rust_test(
     crate_root = "src/lib.rs",
     edition = "2021",
     exec_properties = RUST,
+    rustc_env = {"CARGO_MANIFEST_DIR": package_name()},
     deps = _DEPS,
 )
 

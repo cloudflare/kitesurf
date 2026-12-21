@@ -131,6 +131,24 @@ pub struct PaintGlyph {
     pub source_end: u32,
 }
 
+/// Font styling hints applied to the glyph runs painted inside a text run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphRunStyle {
+    pub weight: f32,
+    pub italic: bool,
+    pub synthetic_oblique: bool,
+}
+
+impl Default for GlyphRunStyle {
+    fn default() -> Self {
+        Self {
+            weight: 400.0,
+            italic: false,
+            synthetic_oblique: false,
+        }
+    }
+}
+
 /// Glyph run payload emitted to a [`PaintSink`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintGlyphRun<'a> {
@@ -244,6 +262,17 @@ pub trait PaintResourceProvider {
     fn background_image_work(&self, _node: NodeId, _url: &str) -> Option<u64> {
         None
     }
+
+    /// True when `node` needs a synthetic oblique for the requested font style.
+    fn synthetic_oblique(
+        &self,
+        _node: NodeId,
+        _weight: f32,
+        _style: wave_text::fonts::FontStyle,
+        _stretch: f32,
+    ) -> bool {
+        false
+    }
 }
 
 /// Direct paint sink bypassing `anyrender` translation layers.
@@ -303,6 +332,7 @@ pub trait PaintSink {
     fn draw_glyph_run(&mut self, run: PaintGlyphRun<'_>) {
         let _ = run;
     }
+    fn set_glyph_run_style(&mut self, _style: Option<GlyphRunStyle>) {}
     fn set_gradient_space(&mut self, _space: GradientSpace) {}
     fn draw_linear_gradient(
         &mut self,

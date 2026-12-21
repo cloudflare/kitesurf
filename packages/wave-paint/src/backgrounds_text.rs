@@ -9,12 +9,13 @@ use crate::effects_replaced::{pop_effects, push_effects, EffectLayerSpec};
 use crate::style_extract::{
     absolute_to_rgba8, border_radii, computed_border_widths, extract_background_clip_text_layers,
     extract_background_layers_with_viewport, extract_border_spec, extract_text_decoration,
-    extract_text_shadows, resolve_element_node,
+    extract_text_shadows, resolve_element_node, text_run_font,
 };
 use crate::{
-    BlendModeKind, ClipShape, FilterOp, GradientSpace, GradientStop, PaintGlyph, PaintGlyphRun,
-    PaintPartKind, PaintResourceProvider, PaintSink, Rgba8,
+    BlendModeKind, ClipShape, FilterOp, GlyphRunStyle, GradientSpace, GradientStop, PaintGlyph,
+    PaintGlyphRun, PaintPartKind, PaintResourceProvider, PaintSink, Rgba8,
 };
+use wave_text::fonts::FontStyle;
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
@@ -745,7 +746,7 @@ fn text_run_rect(ctx: &LinePaintContext<'_>, line: &LineBox, item: &LineItem) ->
         return rect(0.0, 0.0, 0.0, 0.0);
     };
     let height = positive_or(*font_size_px, line.rect.height);
-    let top = ctx.abs_origin.y + line.baseline - height * 0.8;
+    let top = ctx.abs_origin.y + line.rect.y + line.baseline - height * 0.8;
     rect(ctx.abs_origin.x + *x, top, width.max(0.0), height)
 }
 
@@ -1029,6 +1030,7 @@ struct ResolvedTextRunStyle {
     opacity: f32,
     decorations: DecorationList,
     shadows: Vec<TextShadowSpec>,
+    glyph_style: GlyphRunStyle,
 }
 
 fn fallback_decorations(decoration: Option<TextDecorationSpec>) -> DecorationList {
@@ -1046,65 +1048,60 @@ fn resolve_text_run_style(
     ctx: &LinePaintContext<'_>,
     item: &LineItem,
 ) -> Option<ResolvedTextRunStyle> {
+    let fallback = |decorations| ResolvedTextRunStyle {
+        color: ctx.text_color,
+        opacity: ctx.opacity,
+        decorations,
+        shadows: Vec::new(),
+        glyph_style: GlyphRunStyle::default(),
+    };
     let LineItem::TextRun {
         node_id,
         font_size_px,
         ..
     } = item
     else {
-        return Some(ResolvedTextRunStyle {
-            color: ctx.text_color,
-            opacity: ctx.opacity,
-            decorations: fallback_decorations(ctx.decoration),
-            shadows: Vec::new(),
-        });
+        return Some(fallback(fallback_decorations(ctx.decoration)));
     };
     let Some(doc) = ctx.doc else {
         if ctx.fragment_hidden {
             return None;
         }
-        return Some(ResolvedTextRunStyle {
-            color: ctx.text_color,
-            opacity: ctx.opacity,
-            decorations: fallback_decorations(ctx.decoration),
-            shadows: Vec::new(),
-        });
+        return Some(fallback(fallback_decorations(ctx.decoration)));
     };
     let Some(node) = node_id else {
         if ctx.fragment_hidden {
             return None;
         }
-        return Some(ResolvedTextRunStyle {
-            color: ctx.text_color,
-            opacity: ctx.opacity,
-            decorations: fallback_decorations(ctx.decoration),
-            shadows: Vec::new(),
-        });
+        return Some(fallback(fallback_decorations(ctx.decoration)));
     };
     let Some(element) = resolve_element_node(doc, *node) else {
-        return Some(ResolvedTextRunStyle {
-            color: ctx.text_color,
-            opacity: ctx.opacity,
-            decorations: fallback_decorations(ctx.decoration),
-            shadows: Vec::new(),
-        });
+        return Some(fallback(fallback_decorations(ctx.decoration)));
     };
-    let Some((visible, color, shadows)) = doc.with_computed_style(element, |cv| {
-        (
-            matches!(
-                cv.get_inherited_box().visibility,
-                style::values::computed::Visibility::Visible
-            ),
-            absolute_to_rgba8(&cv.get_inherited_text().color),
-            extract_text_shadows(cv),
-        )
-    }) else {
-        return Some(ResolvedTextRunStyle {
-            color: ctx.text_color,
-            opacity: ctx.opacity,
-            decorations: fallback_decorations(ctx.decoration),
-            shadows: Vec::new(),
+    let Some((visible, color, shadows, (weight, font_style, stretch))) =
+        doc.with_computed_style(element, |cv| {
+            (
+                matches!(
+                    cv.get_inherited_box().visibility,
+                    style::values::computed::Visibility::Visible
+                ),
+                absolute_to_rgba8(&cv.get_inherited_text().color),
+                extract_text_shadows(cv),
+                text_run_font(cv),
+            )
+        })
+    else {
+        return Some(fallback(fallback_decorations(ctx.decoration)));
+    };
+    let italic = font_style != FontStyle::Normal;
+    let synthetic_oblique = italic
+        && ctx.provider.is_some_and(|provider| {
+            provider.synthetic_oblique(element, weight, font_style, stretch)
         });
+    let glyph_style = GlyphRunStyle {
+        weight,
+        italic,
+        synthetic_oblique,
     };
     if !visible {
         return None;
@@ -1155,6 +1152,7 @@ fn resolve_text_run_style(
         opacity: (inline_opacity * ctx.opacity).clamp(0.0, 1.0),
         decorations,
         shadows,
+        glyph_style,
     })
 }
 
@@ -1293,7 +1291,10 @@ fn paint_text_run<S: PaintSink>(
     let start = *glyph_start as usize;
     let end = start.saturating_add(*glyph_len as usize);
     let source = tree.glyphs().get(start..end).unwrap_or(&[]);
-    let (bx, by) = (ctx.abs_origin.x + *x, ctx.abs_origin.y + line.baseline);
+    let (bx, by) = (
+        ctx.abs_origin.x + *x,
+        ctx.abs_origin.y + line.rect.y + line.baseline,
+    );
     let vert = *is_vertical;
     let se = *source_end;
     let rtl_override = text_run_rtl_override(ctx, *node_id);
@@ -1330,6 +1331,7 @@ fn paint_text_run<S: PaintSink>(
         pen += glyph.advance;
         prev = Some(cluster);
     }
+    sink.set_glyph_run_style(Some(style.glyph_style));
     let text_hint = ctx
         .doc
         .and_then(|doc| (*node_id).and_then(|id| doc.text(id)));
@@ -1418,6 +1420,7 @@ fn paint_text_run<S: PaintSink>(
     if node_id.is_some() {
         sink.end_part();
     }
+    sink.set_glyph_run_style(None);
     if vert {
         sink.pop_transform();
     }

@@ -10,8 +10,9 @@ use style::values::computed::basic_shape::{BasicShape, ClipPath, ShapeRadius};
 use style::values::computed::image::LineDirection;
 use style::values::computed::{
     BackgroundClip, BackgroundOrigin, BackgroundRepeat, BackgroundSize, Blend, BoxShadow, Color,
-    ColorOrAuto, Filter, Image, Isolation, Length, LengthPercentage, NonNegativeLengthPercentage,
-    ObjectFit, OutlineStyle, PositionOrAuto, TextDecorationLine, TextDecorationStyle,
+    ColorOrAuto, Filter, FontStyle as StyloFontStyle, Image, Isolation, Length, LengthPercentage,
+    NonNegativeLengthPercentage, ObjectFit, OutlineStyle, PositionOrAuto, TextDecorationLine,
+    TextDecorationStyle,
 };
 use style::values::generics::image::{
     Circle, Ellipse, EndingShape, GradientFlags, GradientItem, ShapeExtent,
@@ -22,6 +23,7 @@ use style::values::specified::position::{HorizontalPositionKeyword, VerticalPosi
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentTree};
 use wave_layout::geometry::{PhysicalEdges, PhysicalRect};
+use wave_text::fonts::FontStyle;
 
 use crate::backgrounds_text::{
     BackgroundLayer, TextDecorationFlags, TextDecorationSpec, TextShadowSpec,
@@ -72,6 +74,28 @@ pub fn absolute_to_rgba8(color: &AbsoluteColor) -> Rgba8 {
 /// Resolve a computed CSS color against the element's current color.
 pub fn resolve_color(color: &Color, current: &AbsoluteColor) -> Rgba8 {
     absolute_to_rgba8(&color.resolve_to_absolute(current))
+}
+
+/// Resolve `(weight, style, stretch)` for text painted with `cv`.
+pub fn text_run_font(cv: &ComputedValues) -> (f32, FontStyle, f32) {
+    let font = cv.get_font();
+    (
+        font.font_weight.value(),
+        text_font_style(font.font_style),
+        font.font_width.to_percentage().0 * 100.0,
+    )
+}
+
+fn text_font_style(value: StyloFontStyle) -> FontStyle {
+    if value == StyloFontStyle::ITALIC {
+        return FontStyle::Italic;
+    }
+    let degrees = value.oblique_degrees();
+    if degrees == 0.0 {
+        FontStyle::Normal
+    } else {
+        FontStyle::Oblique(degrees)
+    }
 }
 
 /// Current `color` property value for `cv`.
