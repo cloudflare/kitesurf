@@ -36,7 +36,7 @@ fn s(a: &AstArena, id: StmtId) -> bool {
     match &a.stmt(id).kind {
         Sk::Block { body } => ss(a, *body),
         Sk::Expr { expr } | Sk::Throw { arg: expr } | Sk::Return { arg: expr } => e(a, *expr),
-        Sk::VarDecl { decls, .. } => d(a, *decls),
+        Sk::VarDecl { kind, decls } => kind.is_await_using() || d(a, *decls),
         Sk::If {
             test,
             consequent,
@@ -87,12 +87,12 @@ fn fi(a: &AstArena, init: &Fi) -> bool {
     match init {
         Fi::None => false,
         Fi::Expr(expr) => e(a, *expr),
-        Fi::Var(_, decls) => d(a, *decls),
+        Fi::Var(kind, decls) => kind.is_await_using() || d(a, *decls),
     }
 }
 fn fh(a: &AstArena, head: &Fh) -> bool {
     match head {
-        Fh::Var(_, decls) => d(a, *decls),
+        Fh::Var(kind, decls) => kind.is_await_using() || d(a, *decls),
         Fh::Expr(expr) => e(a, *expr),
     }
 }

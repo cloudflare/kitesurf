@@ -192,3 +192,73 @@ fn module_export_namespace_getter_wrapper() {
     let got = call(&mut r.vm, instance_fn);
     assert_eq!(as_text(&r.vm, got), "static-ns");
 }
+
+fn eval_text(r: &mut Realm, source: &str) -> String {
+    let mut host = crate::DefaultHost;
+    crate::builtins::promise::drain_microtasks(&mut r.vm, &mut host, 4096).expect("drain");
+    let value = r.eval_value(source, &mut host).expect("eval");
+    as_text(&r.vm, value)
+}
+
+#[test]
+fn module_using_disposes_active_resources_on_throw() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let src = "globalThis.log = [];\
+        using a = { [Symbol.dispose]() { log.push('a'); } };\
+        using b = { [Symbol.dispose]() { log.push('b'); } };\
+        log.push('body');\
+        if (log.length) throw new RangeError('boom');\
+        using c = { [Symbol.dispose]() { log.push('c'); } };";
+    l.source("entry", src);
+    let error = rt
+        .load_and_evaluate_vm_with_host_typed(&mut r.vm, None, "entry", None, &mut l)
+        .expect_err("module throws");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    assert_eq!(error.message, "boom");
+    assert_eq!(eval_text(&mut r, "log.join()"), "body,b,a");
+}
+
+#[test]
+fn module_using_rejects_import_with_suppressed_disposal_error() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "sync",
+        "using a = { [Symbol.dispose]() { throw new Error('dispose'); } };\
+        throw new Error('body');",
+    );
+    l.source(
+        "async",
+        "await using a = { async [Symbol.asyncDispose]() { throw new Error('async dispose'); } };\
+        await Promise.reject(new Error('rejected'));",
+    );
+    l.source(
+        "entry",
+        "globalThis.out = {};\
+        const report = (key) => (e) => {\
+          out[key] = [e instanceof SuppressedError, e.error.message, e.suppressed.message].join();\
+        };\
+        import('./sync').then(() => { out.sync = 'fulfilled'; }, report('sync'));\
+        import('./async').then(() => { out.async = 'fulfilled'; }, report('async'));",
+    );
+    load_typed(&mut rt, &mut r, &mut l, "entry", None);
+    assert_eq!(
+        eval_text(&mut r, "out.sync + '|' + out.async"),
+        "true,dispose,body|true,async dispose,rejected"
+    );
+}
+
+#[test]
+fn module_await_using_settles_disposal_before_importer_runs() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "dep",
+        "globalThis.log = [];\
+        await using n = null;\
+        await using a = { async [Symbol.asyncDispose]() { await null; log.push('async'); } };\
+        using s = { [Symbol.dispose]() { log.push('sync'); } };\
+        log.push('body');",
+    );
+    l.source("entry", "import './dep'; globalThis.seen = log.join();");
+    load_typed(&mut rt, &mut r, &mut l, "entry", None);
+    assert_eq!(eval_text(&mut r, "seen"), "body,sync,async");
+}
