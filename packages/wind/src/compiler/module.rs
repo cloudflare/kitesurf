@@ -9,6 +9,7 @@ use smallvec::SmallVec;
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
+use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::{pattern_names, BindingKind, NameList};
 use crate::parser::PError as JsError;
 use crate::error::Span;
@@ -158,28 +159,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn default_expr_name(&mut self, expr: ExprId) -> Option<Atom> {
-        let mut id = expr;
-        while let ExprKind::Paren { inner } = self.arena.expr(id).kind {
-            id = inner;
-        }
-        let default_name = self.atoms.intern("default");
-        match &self.arena.expr(id).kind {
-            ExprKind::Function(func) => Some(
-                self.arena.functions[func.0 as usize]
-                    .name
-                    .unwrap_or(default_name),
-            ),
-            ExprKind::Arrow(_) => Some(default_name),
-            ExprKind::Class(class) => Some(
-                self.arena.classes[class.0 as usize]
-                    .name
-                    .unwrap_or(default_name),
-            ),
-            _ => None,
-        }
-    }
-
     pub(crate) fn emit_module_default_expr(
         &mut self,
         expr: ExprId,
@@ -188,9 +167,16 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
-        self.compile_expr_to(expr, tmp)?;
-        if let Some(name) = self.default_expr_name(expr) {
-            self.emit_set_default_name(tmp, name, span)?;
+        let name = self.atoms.intern("default");
+        let node = self.arena.expr(unwrap_paren(self.arena, expr));
+        if let ExprKind::Class(class) = node.kind {
+            let class_span = node.span;
+            self.compile_named_class_into(class, tmp, Some(name), class_span)?;
+        } else {
+            self.compile_expr_to(expr, tmp)?;
+            if self.is_anonymous_function_definition(expr) {
+                self.emit_define_function_name(tmp, name, span)?;
+            }
         }
         let idx = self.chunk_atom_idx(target)?;
         self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
@@ -412,14 +398,12 @@ impl<'a> Compiler<'a> {
         &mut self,
         class: ClassId,
         target: Atom,
-        name: Option<Atom>,
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
-        self.compile_class_into(class, tmp, span)?;
-        let default_name = self.atoms.intern("default");
-        self.emit_set_default_name(tmp, name.unwrap_or(default_name), span)?;
+        let name = self.atoms.intern("default");
+        self.compile_named_class_into(class, tmp, Some(name), span)?;
         let idx = self.chunk_atom_idx(target)?;
         self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
         self.free_temps(mark);
