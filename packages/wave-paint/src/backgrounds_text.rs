@@ -495,6 +495,7 @@ struct TileGrid {
     row_start: i64,
     row_count: u32,
     total: usize,
+    truncated: bool,
 }
 
 fn tile_grid(
@@ -506,18 +507,19 @@ fn tile_grid(
 ) -> Option<TileGrid> {
     let (vx0, vx1) = (visible.x, visible.x + visible.width);
     let (vy0, vy1) = (visible.y, visible.y + visible.height);
-    let (col_start, col_count) = tile_axis_range(tile_position.x, tile.width, vx0, vx1, repeat[0])?;
-    let (row_start, row_count) =
+    let (col_start, col_count, cols_clamped) =
+        tile_axis_range(tile_position.x, tile.width, vx0, vx1, repeat[0])?;
+    let (row_start, row_count, rows_clamped) =
         tile_axis_range(tile_position.y, tile.height, vy0, vy1, repeat[1])?;
-    let total = (col_count as usize)
-        .saturating_mul(row_count as usize)
-        .min(max_tiles);
+    let tiles = (col_count as usize).saturating_mul(row_count as usize);
+    let total = tiles.min(max_tiles);
     (total > 0).then_some(TileGrid {
         col_start,
         col_count,
         row_start,
         row_count,
         total,
+        truncated: cols_clamped || rows_clamped || tiles > max_tiles,
     })
 }
 
@@ -563,6 +565,15 @@ fn paint_tiled_image<S: PaintSink>(
     let Some(grid) = tile_grid(tile_position, tile, visible, repeat, MAX_TOTAL_TILES) else {
         return;
     };
+    // Past the tile caps the layer would lose its remaining tiles, so a sink that repeats images
+    // fills it in one draw. Metered SVG tiles keep their per-tile budget.
+    if grid.truncated && work.is_none() {
+        let tile_rect = rect(tile_position.x, tile_position.y, tile.width, tile.height);
+        let area = repeat_area(visible, tile_rect, repeat);
+        if sink.fill_image_repeat(area, tile_rect, image_hash) {
+            return;
+        }
+    }
     if let Some(work) = work {
         let tiles = u64::from(grid.col_count).saturating_mul(u64::from(grid.row_count));
         if tiles == 0 {
@@ -588,19 +599,34 @@ fn paint_tiled_image<S: PaintSink>(
     });
 }
 
+fn repeat_area(visible: PhysicalRect, tile: PhysicalRect, repeat: [bool; 2]) -> PhysicalRect {
+    let (x, width) = if repeat[0] {
+        (visible.x, visible.width)
+    } else {
+        (tile.x, tile.width)
+    };
+    let (y, height) = if repeat[1] {
+        (visible.y, visible.height)
+    } else {
+        (tile.y, tile.height)
+    };
+    intersect_rects(visible, rect(x, y, width, height))
+}
+
 fn tile_axis_range(
     origin: f32,
     tile: f32,
     start: f32,
     end: f32,
     repeat: bool,
-) -> Option<(i64, u32)> {
+) -> Option<(i64, u32, bool)> {
     let finite = origin.is_finite() && tile.is_finite() && start.is_finite() && end.is_finite();
     if !finite || tile <= 0.0 || end <= start {
         return None;
     }
     if !repeat {
-        return (origin + tile > start && origin < end).then_some((0, 1));
+        let overlaps = origin + tile > start && origin < end;
+        return overlaps.then_some((0, 1, false));
     }
     let start_f = ((start - origin) / tile).floor();
     if !start_f.is_finite() || start_f.abs() >= i64::MAX as f32 / 2.0 {
@@ -612,8 +638,9 @@ fn tile_axis_range(
         return None;
     }
     let count = ((end - first) / tile).ceil();
+    let clamped = count > MAX_TILES_PER_AXIS as f32;
     let count = count.clamp(1.0, MAX_TILES_PER_AXIS as f32);
-    Some((start_index, count as u32))
+    Some((start_index, count as u32, clamped))
 }
 
 /// Compute CSS linear-gradient endpoints for an angle in degrees.
@@ -2327,6 +2354,7 @@ mod tests {
         layer_filters: Vec<Vec<FilterOp>>,
         layers: Vec<(BlendModeKind, f32)>,
         events: Vec<&'static str>,
+        repeat_images: bool, repeats: Vec<(PhysicalRect, PhysicalRect, u64)>,
     }
 
     impl PaintSink for RecordingSink {
@@ -2340,6 +2368,10 @@ mod tests {
         fn fill_rect(&mut self, r: PhysicalRect, c: Rgba8) { self.fills.push((r, c)); self.events.push("fill"); }
         fn draw_glyph_run(&mut self, run: PaintGlyphRun<'_>) { self.glyph_runs.push((run.color, run.baseline_y, run.is_vertical, run.glyphs.to_vec())); self.events.push("glyph"); }
         fn draw_image_ref(&mut self, r: PhysicalRect, h: u64) { self.images.push((r, h)); }
+        fn fill_image_repeat(&mut self, area: PhysicalRect, tile: PhysicalRect, h: u64) -> bool {
+            if self.repeat_images { self.repeats.push((area, tile, h)); }
+            self.repeat_images
+        }
         fn draw_linear_gradient(&mut self, r: PhysicalRect, _: [f32;2], _: [f32;2], s: &[GradientStop]) { self.record_gradient("linear", r, s); }
         fn draw_linear_gradient_repeating(&mut self, r: PhysicalRect, _: [f32;2], _: [f32;2], s: &[GradientStop]) { self.record_gradient("linear-repeating", r, s); }
         fn draw_radial_gradient(&mut self, r: PhysicalRect, _: [f32;2], _: [f32;2], s: &[GradientStop]) { self.record_gradient("radial", r, s); }
@@ -2420,6 +2452,32 @@ mod tests {
         let square = rect(0.0, 0.0, 2048.0, 2048.0);
         paint_backgrounds(&mut total_capped, Some(node(0)), square, [CornerRadius::ZERO; 4], square, &[tiled(11, 1.0)]);
         assert_eq!(total_capped.images.len(), MAX_TOTAL_TILES);
+    }
+
+    #[test]
+    fn capped_tiled_image_fills_its_whole_area_in_one_repeat_draw() {
+        let tiled = |size: f32, position: PhysicalPoint, repeat_y: bool, work| BackgroundLayer::TiledImage {
+            image_hash: 5, tile_size: PhysicalSize { width: size, height: size }, tile_position: position,
+            repeat_x: true, repeat_y, clip: None, work,
+        };
+        let paint = |border: PhysicalRect, viewport: PhysicalRect, layer: BackgroundLayer| {
+            let mut sink = RecordingSink { repeat_images: true, ..RecordingSink::default() };
+            paint_backgrounds(&mut sink, Some(node(0)), border, [CornerRadius::ZERO; 4], viewport, &[layer]);
+            sink
+        };
+        let origin = PhysicalPoint { x: 0.0, y: 0.0 };
+        let canvas = rect(0.0, 0.0, 800.0, 600.0);
+        let page = rect(0.0, 0.0, 800.0, 5000.0);
+        let full = paint(page, canvas, tiled(1.0, origin, true, None));
+        assert!(full.images.is_empty(), "a capped layer still drew {} tiles", full.images.len());
+        assert_eq!(full.repeats, [(canvas, rect(0.0, 0.0, 1.0, 1.0), 5)]);
+        let row = paint(page, canvas, tiled(1.0, PhysicalPoint { x: 0.5, y: 40.0 }, false, None));
+        assert_eq!(row.repeats, [(rect(0.0, 40.0, 800.0, 1.0), rect(0.5, 40.0, 1.0, 1.0), 5)]);
+        let uncapped = paint(page, canvas, tiled(10.0, origin, true, None));
+        assert!(uncapped.repeats.is_empty());
+        assert_eq!(uncapped.images.len(), 80 * 60);
+        let metered = paint(page, canvas, tiled(1.0, origin, true, Some(1)));
+        assert!(metered.repeats.is_empty(), "a metered SVG layer skipped its work budget");
     }
 
     #[test]

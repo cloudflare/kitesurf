@@ -527,16 +527,12 @@ impl<'a> WaveRecordingSink<'a> {
         rgba: &Arc<Vec<u8>>,
         hash: u64,
     ) {
-        if rgba.is_empty() && hash & ENGINE_KEY_MARKER != 0 {
-            let Some(transform) = self.image_transform(rect, width, height) else {
-                return;
-            };
-            let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(Vec::<u8>::new());
-            let blob = Blob::from_raw_parts(data, hash);
-            self.paint_image_blob(transform, width, height, blob);
+        let Some(transform) = self.image_transform(rect, width, height) else {
             return;
+        };
+        if let Some(data) = raster_blob(rgba, hash) {
+            self.paint_image_blob(transform, width, height, data);
         }
-        self.paint_raster(rect, width, height, rgba);
     }
 
     fn paint_raster_transformed(
@@ -555,14 +551,7 @@ impl<'a> WaveRecordingSink<'a> {
     }
 
     fn paint_image_blob(&mut self, transform: Affine, width: u32, height: u32, data: Blob<u8>) {
-        let image = ImageData {
-            data,
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::Alpha,
-            width,
-            height,
-        };
-        let brush = ImageBrush::new(image);
+        let brush = ImageBrush::new(rgba_image(width, height, data));
         let shape = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
         self.scene.fill(
             Fill::NonZero,
@@ -1363,6 +1352,48 @@ impl PaintSink for WaveRecordingSink<'_> {
         }
     }
 
+    fn fill_image_repeat(
+        &mut self,
+        area: PhysicalRect,
+        tile: PhysicalRect,
+        image_hash: u64,
+    ) -> bool {
+        let doc = self.doc;
+        let Some((width, height, rgba)) = find_raster_by_hash(doc, image_hash) else {
+            return false;
+        };
+        let Some(transform) = self.image_transform(tile, width, height) else {
+            return true;
+        };
+        // Replay samples every image with a repeat extend, so the area mapped into image space
+        // paints the whole tile grid in one fill. Its f32 edges must stay finite on the wire.
+        let (sx, sy) = (width as f32 / tile.width, height as f32 / tile.height);
+        let edges = [
+            (area.x - tile.x) * sx,
+            (area.y - tile.y) * sy,
+            (area.x + area.width - tile.x) * sx,
+            (area.y + area.height - tile.y) * sy,
+        ];
+        if !edges.iter().all(|edge| edge.is_finite()) {
+            return true;
+        }
+        let Some(data) = raster_blob(rgba, image_hash) else {
+            return true;
+        };
+        let [x0, y0, x1, y1] = edges.map(f64::from);
+        let image = rgba_image(width, height, data);
+        let brush = ImageBrush::new(image).with_extend(Extend::Repeat);
+        self.scene.fill(
+            Fill::NonZero,
+            transform,
+            brush.as_ref(),
+            None,
+            &Rect::new(x0, y0, x1, y1),
+            AntiAliasing::Enabled,
+        );
+        true
+    }
+
     fn draw_svg_node(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
         let doc = self.doc;
         if let Some(tree) = doc.svg_snapshots.get(&node) {
@@ -1744,6 +1775,27 @@ fn scene_part(part: PaintPartKind) -> Option<ScenePart> {
         | PaintPartKind::FormControl
         | PaintPartKind::Canvas
         | PaintPartKind::Iframe => None,
+    }
+}
+
+fn raster_blob(rgba: &Arc<Vec<u8>>, hash: u64) -> Option<Blob<u8>> {
+    if !rgba.is_empty() {
+        return Some(Blob::new(rgba.clone()));
+    }
+    if hash & ENGINE_KEY_MARKER == 0 {
+        return None;
+    }
+    let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(Vec::<u8>::new());
+    Some(Blob::from_raw_parts(data, hash))
+}
+
+fn rgba_image(width: u32, height: u32, data: Blob<u8>) -> ImageData {
+    ImageData {
+        data,
+        format: ImageFormat::Rgba8,
+        alpha_type: ImageAlphaType::Alpha,
+        width,
+        height,
     }
 }
 

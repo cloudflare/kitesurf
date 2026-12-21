@@ -25,6 +25,7 @@ mod paint_damage_layout_cache;
 mod pdf_glyph_text;
 mod rbi_image_cache;
 mod render_scene_resolve_loop;
+mod repeated_raster_background;
 mod repeated_svg_background_budget;
 mod scene_determinism;
 mod svg_geometry_properties;
