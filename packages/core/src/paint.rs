@@ -21,6 +21,7 @@ pub(crate) mod pdf_paint;
 pub(crate) mod render;
 pub(crate) mod canvas;
 pub(crate) mod print;
+pub(crate) mod wave_sink;
 
 #[cfg(test)]
 mod tests;

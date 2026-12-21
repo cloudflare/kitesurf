@@ -1,0 +1,1520 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! `wave_paint::PaintSink` adapter onto the KSC0 `RecordingScene`.
+
+use std::sync::Arc;
+
+use anyrender::{
+    AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, GlyphPixelSnap, PaintRef, PaintScene as _,
+    ScenePart,
+};
+use kurbo::{Affine, BezPath, Rect, Stroke, Vec2};
+use peniko::{
+    BlendMode, Blob, Brush, BrushRef, Color, Extend, Fill, FontData, Gradient, ImageAlphaType,
+    ImageBrush, ImageData, ImageFormat,
+};
+use wave_dom::NodeId;
+use wave_layout::geometry::PhysicalRect;
+use wave_paint::borders_shadows::{build_contour_path, build_contour_path_elliptical, CornerShape};
+use wave_paint::{
+    BlendModeKind, BoxShadowParams, CanvasResource, ClipShape, FilterOp, GradientStop,
+    ImageResource, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintResourceProvider, PaintSink,
+    ReplacedResource, Rgba8, SvgResource,
+};
+use wave_text::fonts::{FontId, FontStyle, GenericFamily};
+use wave_text::shape::{ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
+
+use crate::paint::scene_record::RecordingScene;
+use crate::wave_doc::{CoreImageData, WaveDoc};
+
+const LAYER_CLIP_BOUND: f64 = 1.0e5;
+const DEFAULT_FORM_FONT_SIZE: f32 = 16.0;
+
+enum ResolvedClip {
+    Rect(Rect),
+    Path(BezPath),
+}
+
+impl ResolvedClip {
+    fn from_clip(clip: ClipShape) -> Self {
+        match clip {
+            ClipShape::Rect(rect) => Self::Rect(to_kurbo_rect(rect)),
+            ClipShape::RoundedRect { rect, radii } => {
+                Self::Path(build_contour_path(rect, radii, CornerShape::Round))
+            }
+            ClipShape::RoundedRectElliptical { rect, radii } => Self::Path(
+                build_contour_path_elliptical(rect, radii, CornerShape::Round),
+            ),
+            ClipShape::Path(path) => Self::Path(path),
+        }
+    }
+
+    fn unbounded() -> Self {
+        Self::Rect(Rect::new(
+            -LAYER_CLIP_BOUND,
+            -LAYER_CLIP_BOUND,
+            LAYER_CLIP_BOUND,
+            LAYER_CLIP_BOUND,
+        ))
+    }
+}
+
+/// Host resource callbacks backed by a [`WaveDoc`].
+pub(crate) struct WaveResourceProvider<'a> {
+    pub doc: &'a WaveDoc,
+}
+
+impl PaintResourceProvider for WaveResourceProvider<'_> {
+    fn replaced(&self, node: NodeId) -> Option<ReplacedResource> {
+        if let Some(image) = self.doc.canvas_images.get(&node) {
+            return Some(ReplacedResource::Canvas(CanvasResource {
+                image_hash: image.hash,
+            }));
+        }
+        if let Some(image) = self.doc.iframe_images.get(&node) {
+            return Some(ReplacedResource::Iframe {
+                image_hash: image.hash,
+            });
+        }
+        match self.doc.images.get(&node) {
+            Some(CoreImageData::Raster {
+                hash,
+                width,
+                height,
+                ..
+            }) => Some(ReplacedResource::Image(ImageResource {
+                image_hash: *hash,
+                natural_width: *width as f32,
+                natural_height: *height as f32,
+                object_fit: None,
+            })),
+            Some(CoreImageData::Svg {
+                tree,
+                width,
+                height,
+                ..
+            }) => Some(ReplacedResource::Svg(SvgResource {
+                commands: Vec::new(),
+                natural_width: if *width > 0.0 {
+                    *width
+                } else {
+                    tree.size().width()
+                },
+                natural_height: if *height > 0.0 {
+                    *height
+                } else {
+                    tree.size().height()
+                },
+            })),
+            None => None,
+        }
+    }
+
+    fn background_image(&self, _node: NodeId, url: &str) -> Option<(u64, f32, f32)> {
+        match self.doc.bg_images.get(url)? {
+            CoreImageData::Raster {
+                hash,
+                width,
+                height,
+                ..
+            } => Some((*hash, *width as f32, *height as f32)),
+            CoreImageData::Svg {
+                hash,
+                width,
+                height,
+                ..
+            } => Some((*hash, *width, *height)),
+        }
+    }
+}
+
+/// Bridges `wave_paint` sink calls onto `RecordingScene` ops.
+pub(crate) struct WaveRecordingSink<'a> {
+    scene: &'a mut RecordingScene,
+    doc: &'a WaveDoc,
+    transforms: Vec<Affine>,
+    pending_layer_filter: Option<Arc<anyrender::Filter>>,
+    part_stack: Vec<bool>,
+    shaper: Shaper,
+    shaped: ShapedBuffer,
+    form_glyphs: Vec<PaintGlyph>,
+    text_hint: Option<String>,
+}
+
+impl<'a> WaveRecordingSink<'a> {
+    /// Create a sink recording into `scene` with resources from `doc`.
+    pub(crate) fn new(scene: &'a mut RecordingScene, doc: &'a WaveDoc) -> Self {
+        Self {
+            scene,
+            doc,
+            transforms: vec![Affine::IDENTITY],
+            pending_layer_filter: None,
+            part_stack: Vec::new(),
+            shaper: Shaper::new(),
+            shaped: ShapedBuffer::default(),
+            form_glyphs: Vec::new(),
+            text_hint: None,
+        }
+    }
+
+    fn current_transform(&self) -> Affine {
+        self.transforms.last().copied().unwrap_or(Affine::IDENTITY)
+    }
+
+    fn push_clip_shape(&mut self, clip: ClipShape) {
+        let transform = self.current_transform();
+        match ResolvedClip::from_clip(clip) {
+            ResolvedClip::Rect(rect) => {
+                self.scene.push_clip_layer(Fill::NonZero, transform, &rect);
+            }
+            ResolvedClip::Path(path) => {
+                self.scene.push_clip_layer(Fill::NonZero, transform, &path);
+            }
+        }
+    }
+
+    fn push_scene_layer(
+        &mut self,
+        blend: BlendModeKind,
+        alpha: f32,
+        clip: Option<ClipShape>,
+        filter: Option<Arc<anyrender::Filter>>,
+        backdrop: Option<Arc<anyrender::Filter>>,
+    ) {
+        let transform = self.current_transform();
+        let resolved = clip.map_or_else(ResolvedClip::unbounded, ResolvedClip::from_clip);
+        let blend = blend_mode(blend);
+        let alpha = alpha.clamp(0.0, 1.0);
+        match resolved {
+            ResolvedClip::Rect(rect) => {
+                self.scene.push_layer(
+                    Fill::NonZero,
+                    blend,
+                    alpha,
+                    transform,
+                    &rect,
+                    filter,
+                    backdrop,
+                );
+            }
+            ResolvedClip::Path(path) => {
+                self.scene.push_layer(
+                    Fill::NonZero,
+                    blend,
+                    alpha,
+                    transform,
+                    &path,
+                    filter,
+                    backdrop,
+                );
+            }
+        }
+    }
+
+    fn paint_raster(&mut self, rect: PhysicalRect, width: u32, height: u32, rgba: &Arc<Vec<u8>>) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if rgba.len() != expected {
+            return;
+        }
+        let data = Blob::new(rgba.clone());
+        let image = ImageData {
+            data,
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::Alpha,
+            width,
+            height,
+        };
+        let brush = ImageBrush::new(image);
+        let transform = self.current_transform();
+        let shape = to_kurbo_rect(rect);
+        self.scene.fill(
+            Fill::NonZero,
+            transform,
+            brush.as_ref(),
+            None,
+            &shape,
+            AntiAliasing::Enabled,
+        );
+    }
+
+    fn paint_svg_tree(&mut self, rect: PhysicalRect, tree: &usvg::Tree) {
+        let size = tree.size();
+        let sx = if size.width() > 0.0 {
+            f64::from(rect.width) / f64::from(size.width())
+        } else {
+            1.0
+        };
+        let sy = if size.height() > 0.0 {
+            f64::from(rect.height) / f64::from(size.height())
+        } else {
+            1.0
+        };
+        let base = self.current_transform()
+            * Affine::translate((f64::from(rect.x), f64::from(rect.y)))
+            * Affine::scale_non_uniform(sx, sy);
+        self.paint_svg_group(tree.root(), base);
+    }
+
+    fn paint_svg_group(&mut self, group: &usvg::Group, base: Affine) {
+        let opacity = group.opacity().get();
+        if opacity <= 0.0 {
+            return;
+        }
+        let pushed = opacity < 1.0;
+        if pushed {
+            let transform = self.current_transform();
+            let clip = ResolvedClip::unbounded();
+            match clip {
+                ResolvedClip::Rect(rect) => {
+                    self.scene.push_layer(
+                        Fill::NonZero,
+                        BlendMode::default(),
+                        opacity,
+                        transform,
+                        &rect,
+                        None,
+                        None,
+                    );
+                }
+                ResolvedClip::Path(path) => {
+                    self.scene.push_layer(
+                        Fill::NonZero,
+                        BlendMode::default(),
+                        opacity,
+                        transform,
+                        &path,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+        for child in group.children() {
+            self.paint_svg_node(child, base);
+        }
+        if pushed {
+            self.scene.pop_layer();
+        }
+    }
+
+    fn paint_svg_node(&mut self, node: &usvg::Node, base: Affine) {
+        match node {
+            usvg::Node::Group(group) => self.paint_svg_group(group, base),
+            usvg::Node::Path(path) => self.paint_svg_path(path, base),
+            _ => {}
+        }
+    }
+
+    fn paint_svg_path(&mut self, path: &usvg::Path, base: Affine) {
+        if !path.is_visible() {
+            return;
+        }
+        let path_affine = base * usvg_transform(path.abs_transform());
+        let bez = usvg_path_to_bez(path.data());
+        if bez.elements().is_empty() {
+            return;
+        }
+        let aa = if path.rendering_mode().use_shape_antialiasing() {
+            AntiAliasing::Enabled
+        } else {
+            AntiAliasing::Disabled
+        };
+        let fill_first = matches!(path.paint_order(), usvg::PaintOrder::FillAndStroke);
+        if fill_first {
+            self.paint_svg_fill(path, &bez, path_affine, aa);
+            self.paint_svg_stroke(path, &bez, path_affine, aa);
+        } else {
+            self.paint_svg_stroke(path, &bez, path_affine, aa);
+            self.paint_svg_fill(path, &bez, path_affine, aa);
+        }
+    }
+
+    fn paint_svg_fill(
+        &mut self,
+        path: &usvg::Path,
+        bez: &BezPath,
+        affine: Affine,
+        aa: AntiAliasing,
+    ) {
+        let Some(fill) = path.fill() else {
+            return;
+        };
+        let Some((brush, brush_transform)) = svg_brush(fill.paint(), fill.opacity().get()) else {
+            return;
+        };
+        let rule = match fill.rule() {
+            usvg::FillRule::NonZero => Fill::NonZero,
+            usvg::FillRule::EvenOdd => Fill::EvenOdd,
+        };
+        let brush_ref = BrushRef::from(&brush);
+        let paint = PaintRef::from(brush_ref);
+        self.scene
+            .fill(rule, affine, paint, brush_transform, bez, aa);
+    }
+
+    fn paint_svg_stroke(
+        &mut self,
+        path: &usvg::Path,
+        bez: &BezPath,
+        affine: Affine,
+        aa: AntiAliasing,
+    ) {
+        let Some(stroke) = path.stroke() else {
+            return;
+        };
+        let Some((brush, brush_transform)) = svg_brush(stroke.paint(), stroke.opacity().get())
+        else {
+            return;
+        };
+        let mut style = Stroke::new(f64::from(stroke.width().get()))
+            .with_miter_limit(f64::from(stroke.miterlimit().get()))
+            .with_caps(match stroke.linecap() {
+                usvg::LineCap::Butt => kurbo::Cap::Butt,
+                usvg::LineCap::Round => kurbo::Cap::Round,
+                usvg::LineCap::Square => kurbo::Cap::Square,
+            })
+            .with_join(match stroke.linejoin() {
+                usvg::LineJoin::Miter | usvg::LineJoin::MiterClip => kurbo::Join::Miter,
+                usvg::LineJoin::Round => kurbo::Join::Round,
+                usvg::LineJoin::Bevel => kurbo::Join::Bevel,
+            });
+        if let Some(dashes) = stroke.dasharray() {
+            style = style.with_dashes(
+                f64::from(stroke.dashoffset()),
+                dashes.iter().map(|d| f64::from(*d)),
+            );
+        }
+        let brush_ref = BrushRef::from(&brush);
+        let paint = PaintRef::from(brush_ref);
+        self.scene
+            .stroke(&style, affine, paint, brush_transform, bez, aa);
+    }
+
+    fn paint_image_data(&mut self, rect: PhysicalRect, image: &CoreImageData) {
+        match image {
+            CoreImageData::Raster {
+                width,
+                height,
+                rgba,
+                ..
+            } => self.paint_raster(rect, *width, *height, rgba),
+            CoreImageData::Svg { tree, .. } => self.paint_svg_tree(rect, tree),
+        }
+    }
+
+    fn paint_gradient_rect(
+        &mut self,
+        rect: PhysicalRect,
+        gradient: Gradient,
+        brush_transform: Option<Affine>,
+    ) {
+        let transform = self.current_transform();
+        let shape = to_kurbo_rect(rect);
+        self.scene.fill(
+            Fill::NonZero,
+            transform,
+            &gradient,
+            brush_transform,
+            &shape,
+            AntiAliasing::Enabled,
+        );
+    }
+
+    fn paint_linear_gradient(
+        &mut self,
+        rect: PhysicalRect,
+        start: [f32; 2],
+        end: [f32; 2],
+        stops: &[GradientStop],
+        extend: Extend,
+    ) {
+        if stops.is_empty() {
+            return;
+        }
+        if stops.len() == 1 {
+            self.fill_rect(rect, stops[0].color);
+            return;
+        }
+        let mut gradient = Gradient::new_linear(
+            (f64::from(start[0]), f64::from(start[1])),
+            (f64::from(end[0]), f64::from(end[1])),
+        );
+        gradient.extend = extend;
+        fill_gradient_stops(&mut gradient, stops);
+        self.paint_gradient_rect(rect, gradient, None);
+    }
+
+    fn paint_radial_gradient(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        radii: [f32; 2],
+        stops: &[GradientStop],
+        repeating: bool,
+    ) {
+        if stops.is_empty() {
+            return;
+        }
+        if stops.len() == 1 {
+            self.fill_rect(rect, stops[0].color);
+            return;
+        }
+        let rx = radii[0].max(0.0);
+        let ry = radii[1].max(0.0);
+        let elliptical = rx > 0.0 && ry > 0.0 && (rx - ry).abs() > f32::EPSILON;
+        let radius = if elliptical { rx } else { rx.max(ry) };
+        if radius <= 0.0 {
+            return;
+        }
+        let mut gradient =
+            Gradient::new_radial((f64::from(center[0]), f64::from(center[1])), radius);
+        gradient.extend = if repeating {
+            Extend::Repeat
+        } else {
+            Extend::Pad
+        };
+        fill_gradient_stops(&mut gradient, stops);
+        let brush_transform = elliptical.then(|| {
+            let scale_y = f64::from(ry / rx);
+            Affine::new([
+                1.0,
+                0.0,
+                0.0,
+                scale_y,
+                0.0,
+                f64::from(center[1]) * (1.0 - scale_y),
+            ])
+        });
+        self.paint_gradient_rect(rect, gradient, brush_transform);
+    }
+
+    fn paint_conic_gradient(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        angle_deg: f32,
+        stops: &[GradientStop],
+        repeating: bool,
+    ) {
+        if stops.is_empty() {
+            return;
+        }
+        if stops.len() == 1 {
+            self.fill_rect(rect, stops[0].color);
+            return;
+        }
+        let base = angle_deg.to_radians() - core::f32::consts::FRAC_PI_2;
+        let (start_angle, end_angle, extend) = if repeating {
+            let first = stops[0].offset;
+            let last = stops[stops.len() - 1].offset;
+            if last > first {
+                (
+                    base + first * core::f32::consts::TAU,
+                    base + last * core::f32::consts::TAU,
+                    Extend::Repeat,
+                )
+            } else {
+                (base, base + core::f32::consts::TAU, Extend::Repeat)
+            }
+        } else {
+            (base, base + core::f32::consts::TAU, Extend::Pad)
+        };
+        let mut gradient = Gradient::new_sweep(
+            (f64::from(center[0]), f64::from(center[1])),
+            start_angle,
+            end_angle,
+        );
+        gradient.extend = extend;
+        fill_gradient_stops(&mut gradient, stops);
+        self.paint_gradient_rect(rect, gradient, None);
+    }
+
+    fn draw_glyph_run_inner(&mut self, run: PaintGlyphRun<'_>) {
+        if run.glyphs.is_empty() {
+            return;
+        }
+        let doc = self.doc;
+        let Some(font_id) = FontId::from_index(run.font_id) else {
+            return;
+        };
+        let Some((blob, face_index)) = doc.text.fonts.font_blob(font_id) else {
+            return;
+        };
+        let font = FontData::new(blob.clone(), face_index);
+        let transform = self.current_transform();
+        if let Some(text) = self.text_hint.take() {
+            if self.scene.wants_glyph_text() {
+                let ranges: Vec<std::ops::Range<usize>> = run
+                    .glyphs
+                    .iter()
+                    .map(|g| (g.source_start as usize)..(g.source_end as usize))
+                    .collect();
+                self.scene.glyph_text(&text, &ranges);
+            }
+        }
+        let glyphs = run.glyphs.iter().map(|g| AnyGlyph {
+            id: g.glyph_id,
+            x: g.x,
+            y: g.y,
+        });
+        self.scene.draw_glyphs(
+            &font,
+            run.font_size_px,
+            GlyphPixelSnap::Hinted,
+            &[],
+            Vec2::ZERO,
+            Fill::NonZero,
+            to_peniko_color(run.color),
+            1.0,
+            transform,
+            None,
+            glyphs,
+            AntiAliasing::Enabled,
+        );
+    }
+}
+
+impl PaintSink for WaveRecordingSink<'_> {
+    fn push_transform(&mut self, matrix: [f64; 6]) {
+        let next = self.current_transform() * Affine::new(matrix);
+        self.transforms.push(next);
+    }
+
+    fn pop_transform(&mut self) {
+        if self.transforms.len() > 1 {
+            self.transforms.pop();
+        }
+    }
+
+    fn push_clip(&mut self, clip: ClipShape) {
+        self.push_clip_shape(clip);
+    }
+
+    fn pop_clip(&mut self) {
+        self.scene.pop_layer();
+    }
+
+    fn push_opacity(&mut self, alpha: f32) {
+        self.push_scene_layer(BlendModeKind::Normal, alpha, None, None, None);
+    }
+
+    fn pop_opacity(&mut self) {
+        self.scene.pop_layer();
+    }
+
+    fn push_layer_filter(&mut self, filters: &[FilterOp]) {
+        self.pending_layer_filter = build_filter(filters);
+    }
+
+    fn push_layer(&mut self, blend: BlendModeKind, alpha: f32, clip: Option<ClipShape>) {
+        let filter = self.pending_layer_filter.take();
+        self.push_scene_layer(blend, alpha, clip, filter, None);
+    }
+
+    fn pop_layer(&mut self) {
+        self.scene.pop_layer();
+    }
+
+    fn push_backdrop_filter(&mut self, clip: ClipShape, filters: &[FilterOp]) {
+        let backdrop = build_filter(filters);
+        self.push_scene_layer(BlendModeKind::Normal, 1.0, Some(clip), None, backdrop);
+    }
+
+    fn pop_backdrop_filter(&mut self) {
+        self.scene.pop_layer();
+    }
+
+    fn set_viewport_scroll(&mut self, scroll_x: f32, scroll_y: f32) {
+        let viewport = self.doc.dom.viewport();
+        self.scene.set_viewport(
+            to_u32(viewport.width),
+            to_u32(viewport.height),
+            to_u32(scroll_x),
+            to_u32(scroll_y),
+        );
+    }
+
+    fn fill_rect(&mut self, rect: PhysicalRect, color: Rgba8) {
+        let transform = self.current_transform();
+        let shape = to_kurbo_rect(rect);
+        self.scene.fill(
+            Fill::NonZero,
+            transform,
+            to_peniko_color(color),
+            None,
+            &shape,
+            AntiAliasing::Enabled,
+        );
+    }
+
+    fn fill_rounded_rect(&mut self, rect: PhysicalRect, radii: [f32; 4], color: Rgba8) {
+        if radii.iter().all(|&radius| radius <= 0.0) {
+            self.fill_rect(rect, color);
+            return;
+        }
+        let path = build_contour_path(rect, radii, CornerShape::Round);
+        let transform = self.current_transform();
+        self.scene.fill(
+            Fill::NonZero,
+            transform,
+            to_peniko_color(color),
+            None,
+            &path,
+            AntiAliasing::Enabled,
+        );
+    }
+
+    fn stroke_rect(&mut self, rect: PhysicalRect, width: f32, color: Rgba8) {
+        let transform = self.current_transform();
+        let shape = to_kurbo_rect(rect);
+        let style = Stroke::new(f64::from(width));
+        self.scene.stroke(
+            &style,
+            transform,
+            to_peniko_color(color),
+            None,
+            &shape,
+            AntiAliasing::Enabled,
+        );
+    }
+
+    fn fill_path(&mut self, path: &BezPath, color: Rgba8) {
+        let transform = self.current_transform();
+        self.scene.fill(
+            Fill::NonZero,
+            transform,
+            to_peniko_color(color),
+            None,
+            path,
+            AntiAliasing::Enabled,
+        );
+    }
+
+    fn stroke_path(&mut self, path: &BezPath, width: f32, color: Rgba8) {
+        let transform = self.current_transform();
+        let style = Stroke::new(f64::from(width));
+        self.scene.stroke(
+            &style,
+            transform,
+            to_peniko_color(color),
+            None,
+            path,
+            AntiAliasing::Enabled,
+        );
+    }
+
+    fn draw_box_shadow(&mut self, shadow: BoxShadowParams) {
+        let transform = self.current_transform();
+        let rect = to_kurbo_rect(shadow.rect);
+        let pairs = shadow.radii_xy.unwrap_or_else(|| {
+            let mut pairs = [0.0_f32; 8];
+            for (index, radius) in shadow.radii.iter().enumerate() {
+                pairs[index * 2] = *radius;
+                pairs[index * 2 + 1] = *radius;
+            }
+            pairs
+        });
+        let radii = anyrender::NonUniformRoundedRectRadii {
+            top_left: Vec2::new(f64::from(pairs[0]), f64::from(pairs[1])),
+            top_right: Vec2::new(f64::from(pairs[2]), f64::from(pairs[3])),
+            bottom_right: Vec2::new(f64::from(pairs[4]), f64::from(pairs[5])),
+            bottom_left: Vec2::new(f64::from(pairs[6]), f64::from(pairs[7])),
+        };
+        let box_shape = anyrender::NonUniformRoundedRect::new(rect, radii);
+        let kind = if shadow.inset {
+            BoxShadowKind::Inset
+        } else {
+            BoxShadowKind::Outset
+        };
+        self.scene.draw_box_shadow(
+            transform,
+            &box_shape,
+            Vec2::new(f64::from(shadow.offset_x), f64::from(shadow.offset_y)),
+            f64::from(shadow.spread_radius),
+            f64::from(shadow.blur_radius) * 0.5,
+            to_peniko_color(shadow.color),
+            kind,
+        );
+    }
+
+    fn draw_glyph_run(&mut self, run: PaintGlyphRun<'_>) {
+        self.draw_glyph_run_inner(run);
+    }
+
+    fn draw_linear_gradient(
+        &mut self,
+        rect: PhysicalRect,
+        start: [f32; 2],
+        end: [f32; 2],
+        stops: &[GradientStop],
+    ) {
+        self.paint_linear_gradient(rect, start, end, stops, Extend::Pad);
+    }
+
+    fn draw_radial_gradient(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        radii: [f32; 2],
+        stops: &[GradientStop],
+    ) {
+        self.paint_radial_gradient(rect, center, radii, stops, false);
+    }
+
+    fn draw_conic_gradient(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        angle_deg: f32,
+        stops: &[GradientStop],
+    ) {
+        self.paint_conic_gradient(rect, center, angle_deg, stops, false);
+    }
+
+    fn draw_linear_gradient_repeating(
+        &mut self,
+        rect: PhysicalRect,
+        start: [f32; 2],
+        end: [f32; 2],
+        stops: &[GradientStop],
+    ) {
+        self.paint_linear_gradient(rect, start, end, stops, Extend::Repeat);
+    }
+
+    fn draw_radial_gradient_repeating(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        radii: [f32; 2],
+        stops: &[GradientStop],
+    ) {
+        self.paint_radial_gradient(rect, center, radii, stops, true);
+    }
+
+    fn draw_conic_gradient_repeating(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        angle_deg: f32,
+        stops: &[GradientStop],
+    ) {
+        self.paint_conic_gradient(rect, center, angle_deg, stops, true);
+    }
+
+    fn draw_image_ref(&mut self, rect: PhysicalRect, image_hash: u64) {
+        let doc = self.doc;
+        if let Some((width, height, rgba)) = find_raster_by_hash(doc, image_hash) {
+            self.paint_raster(rect, width, height, rgba);
+            return;
+        }
+        if let Some(tree) = find_svg_by_hash(doc, image_hash) {
+            self.paint_svg_tree(rect, tree);
+        }
+    }
+
+    fn draw_svg_node(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
+        let doc = self.doc;
+        if let Some(tree) = doc.svg_snapshots.get(&node) {
+            self.paint_svg_tree(rect, tree);
+            return true;
+        }
+        let Some(image) = doc.images.get(&node) else {
+            return false;
+        };
+        self.paint_image_data(rect, image);
+        true
+    }
+
+    fn draw_canvas_node(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
+        let doc = self.doc;
+        if let Some(image) = doc.canvas_images.get(&node) {
+            self.paint_raster(rect, image.width, image.height, &image.rgba);
+            return true;
+        }
+        let Some(image) = doc.images.get(&node) else {
+            return false;
+        };
+        self.paint_image_data(rect, image);
+        true
+    }
+
+    fn draw_iframe_node(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
+        let doc = self.doc;
+        if let Some(image) = doc.iframe_images.get(&node) {
+            self.paint_raster(rect, image.width, image.height, &image.rgba);
+            return true;
+        }
+        let Some(image) = doc.images.get(&node) else {
+            return false;
+        };
+        self.paint_image_data(rect, image);
+        true
+    }
+
+    fn draw_image_node(&mut self, node: NodeId, rect: PhysicalRect, src: &str) -> bool {
+        let doc = self.doc;
+        if let Some(image) = doc.images.get(&node).or_else(|| doc.bg_images.get(src)) {
+            self.paint_image_data(rect, image);
+            return true;
+        }
+        false
+    }
+
+    fn begin_text_run_hint(&mut self, text: &str) {
+        self.text_hint = Some(text.to_owned());
+    }
+
+    fn end_text_run_hint(&mut self) {
+        self.text_hint = None;
+    }
+
+    fn draw_form_control_text(&mut self, rect: PhysicalRect, text: &str, color: Rgba8) {
+        if text.is_empty() {
+            return;
+        }
+        let doc = self.doc;
+        let Some(resolved) = doc.text.fonts.resolve(
+            &[],
+            GenericFamily::SansSerif,
+            400.0,
+            FontStyle::Normal,
+            text.chars().next(),
+        ) else {
+            return;
+        };
+        let Some((blob, face_index)) = doc.text.fonts.font_blob(resolved) else {
+            return;
+        };
+        let height = if rect.height.is_finite() {
+            rect.height.max(1.0)
+        } else {
+            DEFAULT_FORM_FONT_SIZE
+        };
+        let font_size_px = height.clamp(1.0, 256.0);
+        let mut shaped = std::mem::take(&mut self.shaped);
+        shaped.clear();
+        let params = ShapeRunParams {
+            font_id: resolved.index(),
+            font_generation: doc.text.fonts.generation(),
+            font_bytes: blob.data(),
+            font_blob: Some(blob),
+            face_index,
+            font_size_px,
+            text,
+            source_offset: 0,
+            is_rtl: false,
+            is_vertical: false,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            options: ShapeRunOptions::default(),
+        };
+        self.shaper.shape_run(params, &mut shaped);
+        let x = if rect.x.is_finite() { rect.x } else { 0.0 };
+        let baseline_y = if rect.y.is_finite() {
+            rect.y + rect.height.max(0.0)
+        } else {
+            0.0
+        };
+        let run_count = shaped.runs.len();
+        let mut glyph_buf = std::mem::take(&mut self.form_glyphs);
+        let mut pen_x = x;
+        for run_index in 0..run_count {
+            let Some(run) = shaped.runs.get(run_index).copied() else {
+                continue;
+            };
+            glyph_buf.clear();
+            let start = run.glyph_start as usize;
+            let end = start.saturating_add(run.glyph_len as usize);
+            let glyphs = shaped.glyphs.get(start..end).unwrap_or(&[]);
+            for (index, glyph) in glyphs.iter().enumerate() {
+                let next_cluster = glyphs
+                    .get(index + 1)
+                    .map(|next| next.cluster)
+                    .unwrap_or(text.len() as u32);
+                glyph_buf.push(PaintGlyph {
+                    glyph_id: glyph.glyph_id,
+                    x: pen_x + glyph.x_offset,
+                    y: baseline_y + glyph.y_offset,
+                    source_start: glyph.cluster,
+                    source_end: next_cluster.max(glyph.cluster),
+                });
+                pen_x += if run.is_vertical {
+                    glyph.y_advance
+                } else {
+                    glyph.x_advance
+                };
+            }
+            if !glyph_buf.is_empty() {
+                self.draw_glyph_run_inner(PaintGlyphRun {
+                    font_id: run.font_id,
+                    font_size_px: run.font_size_px,
+                    color,
+                    baseline_y,
+                    is_vertical: run.is_vertical,
+                    glyphs: &glyph_buf,
+                });
+            }
+        }
+        self.form_glyphs = glyph_buf;
+        self.shaped = shaped;
+    }
+
+    fn begin_part(&mut self, node: NodeId, part: PaintPartKind) {
+        let Some(scene_part) = scene_part(part) else {
+            self.part_stack.push(false);
+            return;
+        };
+        self.scene.begin_part(u64::from(node.raw()), scene_part);
+        self.part_stack.push(true);
+    }
+
+    fn end_part(&mut self) {
+        if self.part_stack.pop().unwrap_or(false) {
+            self.scene.end_part();
+        }
+    }
+}
+
+fn to_kurbo_rect(rect: PhysicalRect) -> Rect {
+    let x0 = f64::from(rect.x);
+    let y0 = f64::from(rect.y);
+    Rect::new(
+        x0,
+        y0,
+        x0 + f64::from(rect.width),
+        y0 + f64::from(rect.height),
+    )
+}
+
+fn to_peniko_color(color: Rgba8) -> Color {
+    Color::from_rgba8(color.0[0], color.0[1], color.0[2], color.0[3])
+}
+
+fn to_u32(value: f32) -> u32 {
+    if value.is_finite() && value > 0.0 {
+        value.round().min(u32::MAX as f32) as u32
+    } else {
+        0
+    }
+}
+
+fn fill_gradient_stops(gradient: &mut Gradient, stops: &[GradientStop]) {
+    gradient.stops.0.reserve(stops.len());
+    for stop in stops {
+        gradient.stops.0.push(peniko::ColorStop {
+            offset: stop.offset,
+            color: peniko::color::DynamicColor::from_alpha_color(to_peniko_color(stop.color)),
+        });
+    }
+}
+
+fn blend_mode(blend: BlendModeKind) -> BlendMode {
+    use peniko::{Compose, Mix};
+    let mix = match blend {
+        BlendModeKind::Normal => Mix::Normal,
+        BlendModeKind::Multiply => Mix::Multiply,
+        BlendModeKind::Screen => Mix::Screen,
+        BlendModeKind::Overlay => Mix::Overlay,
+        BlendModeKind::Darken => Mix::Darken,
+        BlendModeKind::Lighten => Mix::Lighten,
+        BlendModeKind::ColorDodge => Mix::ColorDodge,
+        BlendModeKind::ColorBurn => Mix::ColorBurn,
+        BlendModeKind::HardLight => Mix::HardLight,
+        BlendModeKind::SoftLight => Mix::SoftLight,
+        BlendModeKind::Difference => Mix::Difference,
+        BlendModeKind::Exclusion => Mix::Exclusion,
+        BlendModeKind::Hue => Mix::Hue,
+        BlendModeKind::Saturation => Mix::Saturation,
+        BlendModeKind::Color => Mix::Color,
+        BlendModeKind::Luminosity => Mix::Luminosity,
+    };
+    BlendMode::new(mix, Compose::SrcOver)
+}
+
+fn build_filter(filters: &[FilterOp]) -> Option<Arc<anyrender::Filter>> {
+    use anyrender::filters::{EdgeMode, FilterEffect};
+    let mut effects: Vec<FilterEffect> = Vec::with_capacity(filters.len());
+    for filter in filters {
+        match *filter {
+            FilterOp::GaussianBlur(std_dev) => {
+                let mut effect = FilterEffect::blur(std_dev.max(0.0));
+                if let FilterEffect::GaussianBlur(ref mut blur) = effect {
+                    blur.edge_mode = EdgeMode::Duplicate;
+                }
+                effects.push(effect);
+            }
+            FilterOp::ColorMatrix(matrix) => {
+                let mut effect = FilterEffect::opacity(1.0);
+                if let FilterEffect::ColorMatrix(ref mut color) = effect {
+                    color.0 = matrix;
+                }
+                effects.push(effect);
+            }
+            FilterOp::DropShadow {
+                dx,
+                dy,
+                blur,
+                color,
+            } => {
+                let mut effect =
+                    FilterEffect::drop_shadow(dx, dy, blur.max(0.0), to_peniko_color(color));
+                if let FilterEffect::DropShadow(ref mut shadow) = effect {
+                    shadow.edge_mode = EdgeMode::Duplicate;
+                }
+                effects.push(effect);
+            }
+        }
+    }
+    if effects.is_empty() {
+        return None;
+    }
+    Some(Arc::new(anyrender::Filter::linear_list(
+        effects,
+        Rect::new(0.0, 0.0, 0.0, 0.0),
+    )))
+}
+
+fn scene_part(part: PaintPartKind) -> Option<ScenePart> {
+    match part {
+        PaintPartKind::Background => Some(ScenePart::Background),
+        PaintPartKind::Border => Some(ScenePart::Border),
+        PaintPartKind::Outline => Some(ScenePart::Outline),
+        PaintPartKind::TableBorder => Some(ScenePart::TableBorder),
+        PaintPartKind::TableRowBackground => Some(ScenePart::TableRowBackground),
+        PaintPartKind::TextDecoration => Some(ScenePart::TextDecoration),
+        PaintPartKind::Marker => Some(ScenePart::Marker),
+        PaintPartKind::Checkbox { checked } => Some(ScenePart::Checkbox { checked }),
+        PaintPartKind::Radio { checked } => Some(ScenePart::Radio { checked }),
+        PaintPartKind::Text
+        | PaintPartKind::Image
+        | PaintPartKind::Svg
+        | PaintPartKind::FormControl
+        | PaintPartKind::Canvas
+        | PaintPartKind::Iframe => None,
+    }
+}
+
+fn find_raster_by_hash(doc: &WaveDoc, hash: u64) -> Option<(u32, u32, &Arc<Vec<u8>>)> {
+    for image in doc.canvas_images.values().chain(doc.iframe_images.values()) {
+        if image.hash == hash {
+            return Some((image.width, image.height, &image.rgba));
+        }
+    }
+    for image in doc.images.values().chain(doc.bg_images.values()) {
+        if let CoreImageData::Raster {
+            hash: image_hash,
+            width,
+            height,
+            rgba,
+        } = image
+        {
+            if *image_hash == hash {
+                return Some((*width, *height, rgba));
+            }
+        }
+    }
+    None
+}
+
+fn find_svg_by_hash(doc: &WaveDoc, hash: u64) -> Option<&usvg::Tree> {
+    for image in doc.images.values().chain(doc.bg_images.values()) {
+        if let CoreImageData::Svg {
+            hash: image_hash,
+            tree,
+            ..
+        } = image
+        {
+            if *image_hash == hash {
+                return Some(tree.as_ref());
+            }
+        }
+    }
+    None
+}
+
+fn usvg_transform(transform: usvg::Transform) -> Affine {
+    Affine::new([
+        f64::from(transform.sx),
+        f64::from(transform.ky),
+        f64::from(transform.kx),
+        f64::from(transform.sy),
+        f64::from(transform.tx),
+        f64::from(transform.ty),
+    ])
+}
+
+fn usvg_path_to_bez(path: &usvg::tiny_skia_path::Path) -> BezPath {
+    use usvg::tiny_skia_path::PathSegment;
+    let mut bez = BezPath::new();
+    for segment in path.segments() {
+        match segment {
+            PathSegment::MoveTo(p) => {
+                bez.move_to((f64::from(p.x), f64::from(p.y)));
+            }
+            PathSegment::LineTo(p) => {
+                bez.line_to((f64::from(p.x), f64::from(p.y)));
+            }
+            PathSegment::QuadTo(c, p) => {
+                bez.quad_to(
+                    (f64::from(c.x), f64::from(c.y)),
+                    (f64::from(p.x), f64::from(p.y)),
+                );
+            }
+            PathSegment::CubicTo(c1, c2, p) => {
+                bez.curve_to(
+                    (f64::from(c1.x), f64::from(c1.y)),
+                    (f64::from(c2.x), f64::from(c2.y)),
+                    (f64::from(p.x), f64::from(p.y)),
+                );
+            }
+            PathSegment::Close => bez.close_path(),
+        }
+    }
+    bez
+}
+
+fn svg_brush(paint: &usvg::Paint, opacity: f32) -> Option<(Brush, Option<Affine>)> {
+    let opacity = opacity.clamp(0.0, 1.0);
+    match paint {
+        usvg::Paint::Color(color) => {
+            let alpha = (opacity * 255.0).round() as u8;
+            Some((
+                Brush::Solid(Color::from_rgba8(color.red, color.green, color.blue, alpha)),
+                None,
+            ))
+        }
+        usvg::Paint::LinearGradient(gradient) => {
+            let mut out = Gradient::new_linear(
+                (f64::from(gradient.x1()), f64::from(gradient.y1())),
+                (f64::from(gradient.x2()), f64::from(gradient.y2())),
+            );
+            out.extend = svg_extend(gradient.spread_method());
+            fill_svg_stops(&mut out, gradient.stops(), opacity);
+            if out.stops.0.is_empty() {
+                return None;
+            }
+            Some((
+                Brush::Gradient(out),
+                Some(usvg_transform(gradient.transform())),
+            ))
+        }
+        usvg::Paint::RadialGradient(gradient) => {
+            let mut out = Gradient::new_two_point_radial(
+                (f64::from(gradient.fx()), f64::from(gradient.fy())),
+                gradient.fr().get(),
+                (f64::from(gradient.cx()), f64::from(gradient.cy())),
+                gradient.r().get(),
+            );
+            out.extend = svg_extend(gradient.spread_method());
+            fill_svg_stops(&mut out, gradient.stops(), opacity);
+            if out.stops.0.is_empty() {
+                return None;
+            }
+            Some((
+                Brush::Gradient(out),
+                Some(usvg_transform(gradient.transform())),
+            ))
+        }
+        usvg::Paint::Pattern(_) => None,
+    }
+}
+
+fn svg_extend(spread: usvg::SpreadMethod) -> Extend {
+    match spread {
+        usvg::SpreadMethod::Pad => Extend::Pad,
+        usvg::SpreadMethod::Reflect => Extend::Reflect,
+        usvg::SpreadMethod::Repeat => Extend::Repeat,
+    }
+}
+
+fn fill_svg_stops(gradient: &mut Gradient, stops: &[usvg::Stop], opacity: f32) {
+    for stop in stops {
+        let color = stop.color();
+        let alpha = (opacity * stop.opacity().get()).clamp(0.0, 1.0);
+        gradient.stops.0.push(peniko::ColorStop {
+            offset: stop.offset().get(),
+            color: peniko::color::DynamicColor::from_alpha_color(Color::from_rgba8(
+                color.red,
+                color.green,
+                color.blue,
+                (alpha * 255.0).round() as u8,
+            )),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WaveRecordingSink;
+    use crate::paint::scene_decode::{decode, DecodedPaint, SceneVisitor, StatsVisitor};
+    use crate::paint::scene_record::{RecordingScene, FONT_DATA_REF_BLOB, RBI_RESOURCE_KIND_FONT_DATA};
+    use crate::paint::scene_replay::{replay_into, ResourceStore};
+    use crate::wave_doc::WaveDoc;
+    use wave_dom::element::ReplacedData;
+    use wave_dom::Document;
+    use wave_layout::geometry::PhysicalRect;
+    use wave_text::fonts::FontRegistry;
+
+    const VIEWPORT: PhysicalRect = PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width: 200.0,
+        height: 120.0,
+    };
+
+    fn test_fonts() -> FontRegistry {
+        let mut fonts = FontRegistry::new();
+        let bytes: &[u8] = include_bytes!("../../../engine/public/fonts/NotoSans.ttf");
+        fonts
+            .register_font_bytes(bytes.to_vec(), Some("Noto Sans"), Vec::new())
+            .expect("font registers");
+        fonts
+    }
+
+    fn font_batch(scene: &mut RecordingScene) -> Vec<u8> {
+        let entries = scene.drain_font_bytes();
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (hash, blob, index) in &entries {
+            let body = blob.data();
+            batch.push(RBI_RESOURCE_KIND_FONT_DATA);
+            batch.extend_from_slice(&hash.to_le_bytes());
+            batch.extend_from_slice(&((body.len() + 5) as u32).to_le_bytes());
+            batch.push(FONT_DATA_REF_BLOB);
+            batch.extend_from_slice(&index.to_le_bytes());
+            batch.extend_from_slice(body);
+        }
+        batch
+    }
+
+    fn patterned_rgba(side: u32, base: [u8; 3]) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity((side * side * 4) as usize);
+        for index in 0..side * side {
+            let shift = (index % 256) as u8;
+            rgba.extend_from_slice(&[
+                base[0].wrapping_add(shift),
+                base[1].wrapping_sub(shift),
+                base[2],
+                255,
+            ]);
+        }
+        rgba
+    }
+
+    #[test]
+    fn html_paints_into_decodable_scene_with_glyphs_and_effects() {
+        let html = "<!doctype html><html><head><style>\
+            body{margin:0}\
+            #box{width:120px;height:60px;border:2px solid rgb(0,0,0);\
+            background-image:linear-gradient(to right, rgb(255,0,0), rgb(0,0,255));\
+            box-shadow:2px 3px 4px rgb(0,0,0);color:rgb(0,0,0);font-size:16px}\
+            #solid{width:20px;height:20px;background:rgb(0,255,0)}\
+            </style></head><body>\
+            <div id=\"box\">Hello</div><div id=\"solid\"></div></body></html>";
+        let mut doc = WaveDoc::from_document(Document::from_html(html), test_fonts());
+        doc.set_viewport(VIEWPORT.width, VIEWPORT.height);
+        doc.resolve_layout(0.0);
+        let mut scene = RecordingScene::for_replay();
+        scene.set_viewport(200, 120, 0, 0);
+        doc.paint_into_recording_scene(&mut scene, VIEWPORT, false);
+        assert!(scene.glyph_run_count() > 0, "text produced a glyph run");
+        assert!(scene.fill_count() > 0, "fills were recorded");
+        let batch = font_batch(&mut scene);
+        let bytes = scene.finish_framed();
+
+        let mut stats = StatsVisitor::default();
+        let header = decode(&bytes, &mut stats).expect("decode");
+        assert_eq!(header.viewport_w, 200);
+        assert_eq!(header.viewport_h, 120);
+        assert!(stats.fill > 0, "fills decoded");
+        assert!(stats.gradient_paints > 0, "gradients decoded");
+        assert!(stats.box_shadow > 0, "box shadows decoded");
+        assert!(stats.glyph_run + stats.text_run > 0, "glyphs decoded");
+        assert!(!stats.distinct_font_ids.is_empty(), "font table populated");
+
+        let mut store = ResourceStore::default();
+        assert_eq!(store.put_batch(&batch), 1, "font resource stored");
+        let mut target = RecordingScene::for_replay();
+        let replay = replay_into(&bytes, &store, &mut target).expect("replay");
+        assert_eq!(replay.missing_fonts, 0);
+        assert_eq!(replay.missing_images, 0);
+        assert!(target.glyph_run_count() > 0, "glyph run replayed");
+        assert!(target.glyph_count() > 0, "glyphs replayed");
+    }
+
+    #[test]
+    fn canvas_iframe_and_omit_background_round_trip() {
+        let html = "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+            <canvas id=\"cv\" width=\"10\" height=\"10\"></canvas>\
+            <iframe id=\"fr\" width=\"10\" height=\"10\"></iframe></body></html>";
+        let mut dom = Document::from_html(html);
+        let cv = dom.query_selector(dom.root(), "#cv").unwrap().unwrap();
+        let fr = dom.query_selector(dom.root(), "#fr").unwrap().unwrap();
+        dom.element_mut(cv).unwrap().ensure_rare().replaced =
+            Some(Box::new(ReplacedData::Canvas {
+                canvas_id: 1,
+                width: 10,
+                height: 10,
+            }));
+        dom.element_mut(fr).unwrap().ensure_rare().replaced =
+            Some(Box::new(ReplacedData::Iframe {
+                width: 10,
+                height: 10,
+            }));
+        let mut doc = WaveDoc::from_document(dom, test_fonts());
+        doc.set_viewport(VIEWPORT.width, VIEWPORT.height);
+        doc.resolve_layout(0.0);
+        let red = patterned_rgba(10, [255, 40, 20]);
+        let blue = patterned_rgba(10, [20, 40, 255]);
+        doc.set_canvas_image(cv, 111, 10, 10, red);
+        doc.set_iframe_image(fr, 222, 10, 10, blue);
+
+        let mut scene = RecordingScene::new();
+        scene.set_viewport(200, 120, 0, 0);
+        doc.paint_into_recording_scene(&mut scene, VIEWPORT, true);
+        assert_eq!(scene.image_count(), 2, "canvas and iframe images recorded");
+        let bytes = scene.finish_framed();
+        let mut stats = StatsVisitor::default();
+        decode(&bytes, &mut stats).expect("decode");
+        assert_eq!(stats.image_paints, 2);
+        assert_eq!(stats.solid_paints, 0, "omit_background skips white fill");
+
+        let store = ResourceStore::default();
+        let mut target = RecordingScene::for_replay();
+        let replay = replay_into(&bytes, &store, &mut target).expect("replay");
+        assert_eq!(replay.missing_images, 0);
+        assert_eq!(target.image_count(), 2);
+    }
+
+    struct SolidFillVisitor {
+        colors: Vec<(u8, u8, u8, u8)>,
+    }
+
+    impl SceneVisitor for SolidFillVisitor {
+        fn on_push_layer(
+            &mut self,
+            _mix: u8,
+            _compose: u8,
+            _alpha: f32,
+            _t: crate::paint::scene_decode::DecodedTransform,
+            _clip: &[crate::paint::scene_decode::DecodedPathEl],
+        ) {
+        }
+
+        fn on_push_clip_layer(
+            &mut self,
+            _t: crate::paint::scene_decode::DecodedTransform,
+            _clip: &[crate::paint::scene_decode::DecodedPathEl],
+        ) {
+        }
+
+        fn on_pop_layer(&mut self) {}
+
+        fn on_fill(
+            &mut self,
+            _rule: crate::paint::scene_decode::DecodedFillRule,
+            _t: crate::paint::scene_decode::DecodedTransform,
+            _bt: Option<crate::paint::scene_decode::DecodedTransform>,
+            paint: DecodedPaint,
+            _path: &[crate::paint::scene_decode::DecodedPathEl],
+        ) {
+            if let DecodedPaint::Solid { r, g, b, a } = paint {
+                self.colors.push((r, g, b, a));
+            }
+        }
+
+        fn on_stroke(
+            &mut self,
+            _w: f32,
+            _m: f32,
+            _c: crate::paint::scene_decode::DecodedCap,
+            _j: crate::paint::scene_decode::DecodedJoin,
+            _do: f32,
+            _dashes: &[f32],
+            _t: crate::paint::scene_decode::DecodedTransform,
+            _bt: Option<crate::paint::scene_decode::DecodedTransform>,
+            _paint: DecodedPaint,
+            _path: &[crate::paint::scene_decode::DecodedPathEl],
+        ) {
+        }
+
+        fn on_glyph_run(
+            &mut self,
+            _font_id: u32,
+            _font_size: f32,
+            _coords: &[i16],
+            _t: crate::paint::scene_decode::DecodedTransform,
+            _paint: DecodedPaint,
+            _glyphs: &[(u32, f32, f32)],
+        ) {
+        }
+    }
+
+    #[test]
+    fn omit_background_suppresses_white_fill_only() {
+        let html = "<!doctype html><html><head><style>body{margin:0}\
+            html{background:rgb(255,0,0)}</style></head><body></body></html>";
+        let mut doc = WaveDoc::from_document(Document::from_html(html), test_fonts());
+        doc.set_viewport(VIEWPORT.width, VIEWPORT.height);
+        doc.resolve_layout(0.0);
+        let mut scene = RecordingScene::new();
+        scene.set_viewport(200, 120, 0, 0);
+        doc.paint_into_recording_scene(&mut scene, VIEWPORT, true);
+        let bytes = scene.finish_framed();
+        let mut visitor = SolidFillVisitor { colors: Vec::new() };
+        decode(&bytes, &mut visitor).expect("decode");
+        assert!(
+            visitor.colors.contains(&(255, 0, 0, 255)),
+            "canvas background kept"
+        );
+        assert!(
+            !visitor.colors.contains(&(255, 255, 255, 255)),
+            "white skipped"
+        );
+    }
+
+    #[test]
+    fn sink_maps_filters_parts_and_form_text() {
+        let mut doc = WaveDoc::from_document(Document::new(), test_fonts());
+        doc.set_viewport(VIEWPORT.width, VIEWPORT.height);
+        let mut scene = RecordingScene::new();
+        scene.set_viewport(200, 120, 0, 0);
+        let mut sink = WaveRecordingSink::new(&mut scene, &doc);
+        use wave_paint::PaintSink as _;
+        sink.push_layer_filter(&[wave_paint::FilterOp::GaussianBlur(2.0)]);
+        sink.push_layer(wave_paint::BlendModeKind::Normal, 0.5, None);
+        sink.begin_part(
+            wave_dom::NodeId::from_index(1).unwrap(),
+            wave_paint::PaintPartKind::Border,
+        );
+        sink.draw_form_control_text(
+            PhysicalRect {
+                x: 4.0,
+                y: 4.0,
+                width: 60.0,
+                height: 16.0,
+            },
+            "Hi",
+            wave_paint::Rgba8::BLACK,
+        );
+        sink.end_part();
+        sink.pop_layer();
+        let bytes = scene.finish_framed();
+        let mut stats = StatsVisitor::default();
+        decode(&bytes, &mut stats).expect("decode");
+        assert_eq!(stats.push_layer, 1);
+        assert_eq!(stats.pop_layer, 1);
+        assert!(stats.glyph_run + stats.text_run > 0, "form text shaped");
+        assert_ne!(
+            stats.count_by_tag[crate::paint::scene_record::TAG_LAYER_FILTER as usize],
+            0
+        );
+    }
+}

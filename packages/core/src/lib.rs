@@ -49,6 +49,7 @@ mod test_assets;
 mod test_support;
 mod text_encoding;
 mod tty;
+pub(crate) mod wave_doc;
 mod zlib_text;
 
 type HandleMap<K, V> = rustc_hash::FxHashMap<K, V>;
