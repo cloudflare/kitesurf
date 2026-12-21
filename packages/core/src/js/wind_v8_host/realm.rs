@@ -24,9 +24,7 @@ use crate::js::wind_wasm_exports::by_value_envelope;
 
 const MICROTASK_STEPS: usize = 4096;
 
-/// Removes Wind's shadowing `console` binding so the V8 global resolves it.
-fn drop_wind_console(vm: &mut Vm) {
-    let atom = vm.atoms.intern("console");
+fn drop_wind_binding(vm: &mut Vm, atom: wind::atom::Atom) {
     let Some(slot) = vm.global_index.remove(&atom) else {
         return;
     };
@@ -49,24 +47,44 @@ pub(crate) struct RealmHandle {
 }
 
 /// Builds a page or frame realm and parks its Vm for V8 callbacks.
-pub(crate) fn build_realm(target: JsValue) -> Result<RealmHandle, RuntimeError> {
+pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, RuntimeError> {
     let snapshot =
         RealmSnapshot::shared().map_err(|error| RuntimeError::from_js(&error, None, None))?;
     let mut realm = snapshot.instantiate();
-    let backend = V8Host::new(target);
+    let is_frame = frame.is_some();
+    let backend = V8Host::new(frame.unwrap_or_else(|| js_sys::global().into()));
     let shared = backend.shared().clone();
-    let host = WindBridgeHost::new(backend);
+    let mut host = WindBridgeHost::new(backend);
     let handle = shared.borrow().global_handle;
-    let global = realm.vm.alloc_host_object(HostHandle::new(handle), false);
-    if let Some(id) = global.as_object() {
-        shared.borrow_mut().wind_objs.insert(handle, id);
+    let vm = &mut realm.vm;
+    let global = vm
+        .global_object
+        .expect("the bootstrap realm installs a global");
+    // Host APIs must be inherited, not own properties: polyfills inspect the descriptor
+    // before shadowing a platform method, and must not replace the platform's copy.
+    let platform = vm
+        .alloc_host_object(HostHandle::new(handle), false)
+        .as_object()
+        .expect("a host wrapper is an object");
+    shared.borrow_mut().wind_objs.insert(handle, platform);
+    let mut header = vm.heap.header(global);
+    header.proto = Some(platform);
+    vm.heap.set_header(global, &header);
+    for name in ["console", "queueMicrotask"] {
+        let atom = vm.atoms.intern(name);
+        wind::vm::delete_property(vm, &mut host, Value::from_object(global), atom)
+            .map_err(|error| RuntimeError::from_js(&error, None, None))?;
+        drop_wind_binding(vm, atom);
     }
-    if let Some(id) = global.as_object() {
-        realm.vm.global_object = Some(id);
-        let atom = realm.vm.atoms.intern("globalThis");
-        realm.vm.declare_global(atom, global, true);
+    if is_frame {
+        let value = Value::from_object(global);
+        for name in ["window", "self"] {
+            let atom = vm.atoms.intern(name);
+            wind::vm::set_property(vm, &mut host, value, atom, value, true)
+                .map_err(|error| RuntimeError::from_js(&error, None, None))?;
+        }
     }
-    drop_wind_console(&mut realm.vm);
+    vm.pin_bootstrap_atoms();
     return_parked_vm(realm.vm, &shared);
     let inner = V8Realm {
         host,

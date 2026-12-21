@@ -47,7 +47,7 @@ impl V8Host {
 
     fn receiver_v8(&self, vm: &mut Vm, slot: u32, recv: Value) -> Option<JsValue> {
         let id = recv.as_object()?;
-        if !vm.heap.is_live(id) {
+        if !vm.heap.is_live(id) || (vm.global_object == Some(id) && self.is_global(slot)) {
             return None;
         }
         if vm.heap.kind_of(id) == wind::heap::ObjectKind::Host {
@@ -106,13 +106,6 @@ pub(crate) fn v8_error_to_wind(vm: &mut Vm, shared: &SharedRef, error: &JsValue)
 
 fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
-}
-
-fn wind_global_binding(vm: &mut Vm, name: &str) -> Option<Value> {
-    let atom = vm.atoms.intern(name);
-    vm.global_binding(atom)
-        .filter(|binding| binding.defined)
-        .map(|binding| binding.value)
 }
 
 fn wind_key_value(vm: &mut Vm, shared: &SharedRef, key: Value) -> JsValue {
@@ -242,20 +235,6 @@ impl V8HostCallbacks for V8Host {
         let Some(key) = self.shared.borrow().key_text(key_id) else {
             return Ok((Value::UNDEFINED, HostPropInfo::default()));
         };
-        if self.is_global(slot) {
-            if let Some(value) = wind_global_binding(vm, &key) {
-                let info = HostPropInfo {
-                    writable: true,
-                    enumerable: true,
-                    configurable: true,
-                    leaseable: false,
-                    is_fn: false,
-                    fn_slot: 0,
-                    ran_js: false,
-                };
-                return Ok((value, info));
-            }
-        }
         let Some(target) = self.value(slot) else {
             return Ok((Value::UNDEFINED, HostPropInfo::default()));
         };
@@ -285,14 +264,6 @@ impl V8HostCallbacks for V8Host {
         recv: Value,
         key: Value,
     ) -> Result<Value, JsError> {
-        if self.is_global(slot) {
-            if let Some(id) = key.as_string() {
-                let name = String::from_utf16_lossy(&vm.heap.string_code_units(id));
-                if let Some(value) = wind_global_binding(vm, &name) {
-                    return Ok(value);
-                }
-            }
-        }
         let Some(target) = self.value(slot) else {
             return Ok(Value::UNDEFINED);
         };
@@ -376,7 +347,10 @@ impl V8HostCallbacks for V8Host {
             .clone()
             .dyn_into()
             .map_err(|_| type_error("host value is not callable"))?;
-        let default_receiver = if this.is_undefined() {
+        let default_receiver = if this.is_object() && this.as_object() == vm.global_object {
+            let state = self.shared.borrow();
+            state.lookup(state.global_handle)
+        } else if this.is_undefined() {
             self.shared.borrow().method_receivers.get(&fn_slot).cloned()
         } else {
             None
@@ -508,13 +482,6 @@ impl V8HostCallbacks for V8Host {
             return Ok(false);
         };
         let key_js = wind_key_value(vm, &self.shared, key);
-        if self.is_global(slot) {
-            if let Some(name) = key_js.as_string() {
-                if wind_global_binding(vm, &name).is_some() {
-                    return Ok(true);
-                }
-            }
-        }
         let result = {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::has(&target, &key_js)

@@ -367,7 +367,9 @@ impl Shared {
     /// Releases a V8 handle slot swept by wind's collector.
     pub(crate) fn release_v8_handle(&mut self, raw: u32) {
         let slot = raw as usize;
-        if slot == 0 || slot >= self.entries.len() {
+        // A page can detach its host prototype, but native calls still need the realm's
+        // original receiver. Its handle must not be reused for another object.
+        if raw == self.global_handle || slot == 0 || slot >= self.entries.len() {
             return;
         }
         self.method_receivers.remove(&raw);
