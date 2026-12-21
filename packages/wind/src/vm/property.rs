@@ -620,8 +620,6 @@ fn get_index(
         {
             return Ok(value);
         }
-        let atom = super::ops::value_to_atom(vm, host, Value::from_i32(index as i32))?;
-        return get_property(vm, host, recv, atom);
     }
     if let Some(id) = recv.as_string() {
         let length = vm.heap.strings.len(id);
@@ -637,7 +635,7 @@ fn get_index(
             return Ok(Value::from_string(text));
         }
     }
-    let atom = super::ops::value_to_atom(vm, host, Value::from_i32(index as i32))?;
+    let atom = vm.atoms.intern(&index.to_string());
     get_property(vm, host, recv, atom)
 }
 /// Implements `[[Set]]` for a runtime key value.

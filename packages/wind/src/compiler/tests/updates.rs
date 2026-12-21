@@ -34,6 +34,19 @@ fn rejected_const_stores_do_not_overwrite_the_binding() {
 }
 
 #[test]
+fn large_numeric_keys_keep_their_unsigned_names_on_element_misses() {
+    let source = r#"
+        var o = { "2147483648": 11, "-2147483648": 22, "4294967295": 33, "-1": 44 };
+        var p = new Proxy({}, { get(t, k) { return k; } });
+        [o[2147483648], o[4294967295], p[2147483648], p[4294967294], p[4294967295]].join()
+    "#;
+    assert_eq!(eval(source), "11,33,2147483648,4294967294,4294967295");
+    let source = "var a = []; a[4294967295] = 5; \
+        [a.length, a[4294967295], a['4294967295']].join()";
+    assert_eq!(eval(source), "0,5,5");
+}
+
+#[test]
 fn local_updates_convert_once_and_keep_the_original_on_throw() {
     let source = "var calls = 0; function f(x) { var before = x++; return [before, x]; } \
         var pair = f({ valueOf() { calls++; return 7n; } }); \
