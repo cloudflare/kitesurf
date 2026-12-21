@@ -1194,6 +1194,31 @@ fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
+/// Convert a UTF-8 byte offset in `text` to a UTF-16 code unit offset.
+pub fn utf8_to_utf16_offset(text: &str, byte_offset: usize) -> usize {
+    let mut clamped = byte_offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    text[..clamped].chars().map(char::len_utf16).sum()
+}
+
+/// Convert a UTF-16 code unit offset in `text` to a UTF-8 byte offset.
+pub fn utf16_to_utf8_offset(text: &str, utf16_offset: usize) -> usize {
+    let mut utf16 = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if utf16 >= utf16_offset {
+            return byte;
+        }
+        let next = utf16 + ch.len_utf16();
+        if next > utf16_offset {
+            return byte;
+        }
+        utf16 = next;
+    }
+    text.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1203,9 +1228,9 @@ mod tests {
         grapheme_boundaries, is_trivially_ltr, is_trivially_rtl, line_break_opportunities,
         line_break_opportunities_configured, line_break_opportunities_known_ascii, next_tab_stop,
         reset_trailing_line_ws_levels, resolve_bidi_runs, resolve_bidi_runs_into,
-        resolve_bidi_runs_known_ascii, runs_from_levels_into, visual_reorder_levels, BidiRun,
-        BreakOpportunity, LineBreakConfig, LineBreakStrictnessMode, OverflowWrap, WhiteSpaceMode,
-        WordBreak,
+        resolve_bidi_runs_known_ascii, runs_from_levels_into, utf16_to_utf8_offset,
+        utf8_to_utf16_offset, visual_reorder_levels, BidiRun, BreakOpportunity, LineBreakConfig,
+        LineBreakStrictnessMode, OverflowWrap, WhiteSpaceMode, WordBreak,
     };
     use std::mem::size_of;
     use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
@@ -2389,5 +2414,28 @@ mod tests {
         let mut levels = vec![2u8, 2, 2, 2, 2, 2];
         reset_trailing_line_ws_levels(text, true, &ranges, &mut levels);
         assert_eq!(levels, vec![2, 1, 1, 2, 1, 2]);
+    }
+
+    #[test]
+    fn utf8_and_utf16_offsets_round_trip() {
+        let text = "a\u{e9}\u{1f600}b";
+        assert_eq!(utf8_to_utf16_offset(text, 0), 0);
+        assert_eq!(utf8_to_utf16_offset(text, 1), 1);
+        assert_eq!(utf8_to_utf16_offset(text, 3), 2);
+        assert_eq!(utf8_to_utf16_offset(text, 7), 4);
+        assert_eq!(utf8_to_utf16_offset(text, 8), 5);
+        assert_eq!(utf8_to_utf16_offset(text, 100), 5);
+        assert_eq!(utf8_to_utf16_offset(text, 2), 1);
+        assert_eq!(utf16_to_utf8_offset(text, 0), 0);
+        assert_eq!(utf16_to_utf8_offset(text, 1), 1);
+        assert_eq!(utf16_to_utf8_offset(text, 2), 3);
+        assert_eq!(utf16_to_utf8_offset(text, 3), 3);
+        assert_eq!(utf16_to_utf8_offset(text, 4), 7);
+        assert_eq!(utf16_to_utf8_offset(text, 5), 8);
+        assert_eq!(utf16_to_utf8_offset(text, 99), 8);
+        for (byte, _) in text.char_indices() {
+            let utf16 = utf8_to_utf16_offset(text, byte);
+            assert_eq!(utf16_to_utf8_offset(text, utf16), byte);
+        }
     }
 }

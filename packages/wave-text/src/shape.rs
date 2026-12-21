@@ -9,8 +9,8 @@ use std::mem::size_of;
 
 use crate::bidi_segment::grapheme_boundaries;
 use harfrust::{
-    shape, Buffer, Direction, Feature, Font, GlyphInfo, GlyphPosition, ShapeOptions, ShapePlan,
-    ShaperFont, Tag,
+    shape, Buffer, Direction, Feature, Font, GlyphInfo, GlyphPosition, Language, ShapeOptions,
+    ShapePlan, ShaperFont, Tag,
 };
 use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory};
 use icu_properties::{CodePointMapData, CodePointSetData};
@@ -34,6 +34,7 @@ const LIGA_TAG: Tag = Tag::new(b"liga");
 const CLIG_TAG: Tag = Tag::new(b"clig");
 const WGHT_TAG: Tag = Tag::new(b"wght");
 const OPSZ_TAG: Tag = Tag::new(b"opsz");
+const SMCP_TAG: Tag = Tag::new(b"smcp");
 const _: () = assert!(size_of::<ShapedGlyph>() <= 28);
 
 /// One positioned glyph in a shaped run.
@@ -154,6 +155,14 @@ impl Default for ShapeRunOptions {
     }
 }
 
+/// Extra OpenType features and language applied to one shaping call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShapeFeatures {
+    pub small_caps: bool,
+    pub extra_features: Box<[([u8; 4], u32)]>,
+    pub language: Option<Box<str>>,
+}
+
 /// Parameters for shaping one run of text.
 #[derive(Clone, Copy, Debug)]
 pub struct ShapeRunParams<'a> {
@@ -174,7 +183,7 @@ pub struct ShapeRunParams<'a> {
 }
 
 type WordShapeKey = u64;
-type PlanKey = (u32, u32, u32, u8, Option<u32>, u8, u64);
+type PlanKey = (u32, u32, u32, u8, Option<u32>, u8, u64, u64);
 
 #[derive(Clone, Copy, Debug)]
 struct WordShapeEntry {
@@ -485,10 +494,20 @@ impl Shaper {
 
     /// Shape one run and append its glyphs and run record to `out`.
     pub fn shape_run(&mut self, params: ShapeRunParams<'_>, out: &mut ShapedBuffer) {
+        self.shape_run_with_features(params, &ShapeFeatures::default(), out);
+    }
+
+    /// Shape one run with extra OpenType features and language.
+    pub fn shape_run_with_features(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        out: &mut ShapedBuffer,
+    ) {
         let Ok(glyph_start) = u32::try_from(out.glyphs.len()) else {
             return;
         };
-        let cache_entry = self.cache_entry_params(&params, false);
+        let cache_entry = self.cache_entry_params(&params, features, false);
         if let Some((key, variation)) = cache_entry {
             if let Some(entry) = self.cache.lookup(key, &params, variation) {
                 let advance = append_cached_glyphs(out, self.cache.glyph_slice(entry), params);
@@ -498,7 +517,7 @@ impl Shaper {
             }
             self.cache.misses = self.cache.misses.saturating_add(1);
         }
-        let unit_advance = self.shape_unit_glyphs(&params, out);
+        let unit_advance = self.shape_unit_glyphs(&params, features, out);
         if let Some((key, variation)) = cache_entry {
             let added = out.glyphs.get(glyph_start as usize..).unwrap_or(&[]);
             self.cache
@@ -511,23 +530,43 @@ impl Shaper {
     /// Measure the advance of a visible hyphen shaped with `params`.
     pub fn measure_hyphen_advance(
         &mut self,
+        params: ShapeRunParams<'_>,
+        scratch: &mut ShapedBuffer,
+    ) -> f32 {
+        self.measure_hyphen_advance_with_features(params, &ShapeFeatures::default(), scratch)
+    }
+
+    /// Measure the advance of a visible hyphen with extra shaping features.
+    pub fn measure_hyphen_advance_with_features(
+        &mut self,
         mut params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
         scratch: &mut ShapedBuffer,
     ) -> f32 {
         params.text = "-";
-        self.measure_run_advance(params, params.text.len(), scratch)
+        self.measure_run_advance_with_features(params, features, params.text.len(), scratch)
             .0
     }
 
     /// Shape a visible hyphen with `params` and append it to `out`.
     pub fn shape_hyphen(
         &mut self,
+        params: ShapeRunParams<'_>,
+        out: &mut ShapedBuffer,
+    ) -> ShapedRun {
+        self.shape_hyphen_with_features(params, &ShapeFeatures::default(), out)
+    }
+
+    /// Shape a visible hyphen with extra shaping features and append it to `out`.
+    pub fn shape_hyphen_with_features(
+        &mut self,
         mut params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
         out: &mut ShapedBuffer,
     ) -> ShapedRun {
         params.text = "-";
         let run_index = out.runs.len();
-        self.shape_run(params, out);
+        self.shape_run_with_features(params, features, out);
         out.runs.get(run_index).copied().unwrap_or(ShapedRun {
             font_id: params.font_id,
             font_size_px: params.font_size_px,
@@ -551,7 +590,30 @@ impl Shaper {
         trim_local_offset: usize,
         scratch: &mut ShapedBuffer,
     ) -> (f32, f32) {
-        self.measure_run_advance_split(params, trim_local_offset, false, scratch)
+        self.measure_run_advance_with_features(
+            params,
+            &ShapeFeatures::default(),
+            trim_local_offset,
+            scratch,
+        )
+    }
+
+    /// Measure total advance of one run with extra shaping features.
+    #[inline]
+    pub fn measure_run_advance_with_features(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        trim_local_offset: usize,
+        scratch: &mut ShapedBuffer,
+    ) -> (f32, f32) {
+        self.measure_run_advance_split_with_features(
+            params,
+            features,
+            trim_local_offset,
+            false,
+            scratch,
+        )
     }
 
     /// Measure total advance of one run, skipping the whitespace scan when the
@@ -564,11 +626,31 @@ impl Shaper {
         known_single_word: bool,
         scratch: &mut ShapedBuffer,
     ) -> (f32, f32) {
+        self.measure_run_advance_split_with_features(
+            params,
+            &ShapeFeatures::default(),
+            trim_local_offset,
+            known_single_word,
+            scratch,
+        )
+    }
+
+    /// Measure total advance of one run with extra features and split hint.
+    #[inline]
+    pub fn measure_run_advance_split_with_features(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        trim_local_offset: usize,
+        known_single_word: bool,
+        scratch: &mut ShapedBuffer,
+    ) -> (f32, f32) {
         if !has_font_data(&params) {
             return measure_fallback_advance(&params, trim_local_offset);
         }
-        let Some((key, variation)) = self.cache_entry_params(&params, known_single_word) else {
-            return self.measure_uncached_advance(params, trim_local_offset, scratch);
+        let Some((key, variation)) = self.cache_entry_params(&params, features, known_single_word)
+        else {
+            return self.measure_uncached_advance(params, features, trim_local_offset, scratch);
         };
         if let Some((unit_advance, unit_trailing)) =
             self.advance_cache
@@ -603,7 +685,7 @@ impl Shaper {
         self.advance_cache.misses = self.advance_cache.misses.saturating_add(1);
         let mark = scratch.glyphs.len();
         let run_mark = scratch.runs.len();
-        let unit_advance = self.shape_unit_glyphs(&params, scratch);
+        let unit_advance = self.shape_unit_glyphs(&params, features, scratch);
         let unit_trailing = trailing_unit_advance(
             &scratch.glyphs[mark..],
             params.source_offset,
@@ -628,12 +710,13 @@ impl Shaper {
     fn measure_uncached_advance(
         &mut self,
         params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
         trim_local_offset: usize,
         scratch: &mut ShapedBuffer,
     ) -> (f32, f32) {
         let mark = scratch.glyphs.len();
         let run_mark = scratch.runs.len();
-        self.shape_run(params, scratch);
+        self.shape_run_with_features(params, features, scratch);
         let advance = scratch.runs.get(run_mark).map_or(0.0, |r| r.advance);
         let trailing = if trim_local_offset >= params.text.len() {
             0.0
@@ -688,7 +771,18 @@ impl Shaper {
         params: &ShapeRunParams<'_>,
         known_single_word: bool,
     ) -> Option<WordShapeKey> {
-        self.cache_entry_params(params, known_single_word)
+        self.cache_entry_params(params, &ShapeFeatures::default(), known_single_word)
+            .map(|(key, _)| key)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn cache_key_for_features(
+        &mut self,
+        params: &ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+    ) -> Option<WordShapeKey> {
+        self.cache_entry_params(params, features, false)
             .map(|(key, _)| key)
     }
 
@@ -696,6 +790,7 @@ impl Shaper {
     fn cache_entry_params(
         &mut self,
         params: &ShapeRunParams<'_>,
+        features: &ShapeFeatures,
         known_single_word: bool,
     ) -> Option<(WordShapeKey, u64)> {
         let text = params.text;
@@ -713,7 +808,7 @@ impl Shaper {
                 return None;
             }
         }
-        let variation = self.variation_key(params);
+        let variation = self.variation_key(params) ^ features_key(features);
         Some((word_shape_key(params, text, variation), variation))
     }
 
@@ -764,7 +859,12 @@ impl Shaper {
         variation_key_for(params, has_wght, has_opsz)
     }
 
-    fn shape_unit_glyphs(&mut self, params: &ShapeRunParams<'_>, out: &mut ShapedBuffer) -> f32 {
+    fn shape_unit_glyphs(
+        &mut self,
+        params: &ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        out: &mut ShapedBuffer,
+    ) -> f32 {
         if !has_font_data(params) {
             return shape_fallback_units(params, out);
         }
@@ -809,6 +909,7 @@ impl Shaper {
             &mut self.buffer,
             &mut self.plan_cache,
             params,
+            features,
             variation,
         );
         if !shaped {
@@ -846,6 +947,7 @@ fn shape_with_cached_plan(
     buffer: &mut Buffer,
     plan_cache: &mut FxHashMap<PlanKey, ShapePlan>,
     params: &ShapeRunParams<'_>,
+    extra: &ShapeFeatures,
     variation: u64,
 ) -> bool {
     buffer.clear();
@@ -857,6 +959,10 @@ fn shape_with_cached_plan(
     } else {
         Direction::LeftToRight
     });
+    let language = extra.language.as_deref().and_then(Language::new);
+    if let Some(language) = language.clone() {
+        buffer.set_language(Some(language));
+    }
     buffer.guess_segment_properties();
     let direction = buffer.direction();
     let script = buffer.script();
@@ -868,13 +974,14 @@ fn shape_with_cached_plan(
         script.map(|s| u32::from_be_bytes(s.tag().to_be_bytes())),
         word_shape_flags(params),
         variation,
+        features_key(extra),
     );
-    let features = shape_features(params);
+    let features = shape_features(params, extra);
     if !plan_cache.contains_key(&key) {
         if plan_cache.len() >= PLAN_CACHE_MAX_ENTRIES {
             plan_cache.clear();
         }
-        let plan = ShapePlan::new(font, direction, script, None, &features);
+        let plan = ShapePlan::new(font, direction, script, language.as_ref(), &features);
         plan_cache.insert(key, plan);
     }
     let Some(plan) = plan_cache.get(&key) else {
@@ -889,7 +996,26 @@ fn shape_with_cached_plan(
     .is_ok()
 }
 
-fn shape_features(params: &ShapeRunParams<'_>) -> SmallVec<[Feature; 3]> {
+fn features_key(features: &ShapeFeatures) -> u64 {
+    let mut hash = 0u64;
+    if features.small_caps {
+        hash = (hash.rotate_left(5) ^ 1).wrapping_mul(WORD_KEY_MIX);
+    }
+    if let Some(language) = &features.language {
+        for &byte in language.as_bytes() {
+            hash = (hash.rotate_left(5) ^ u64::from(byte)).wrapping_mul(WORD_KEY_MIX);
+        }
+        hash = (hash.rotate_left(5) ^ 0xff).wrapping_mul(WORD_KEY_MIX);
+    }
+    for &(tag, value) in features.extra_features.iter() {
+        let tag_word = u64::from(u32::from_be_bytes(tag));
+        hash = (hash.rotate_left(5) ^ tag_word).wrapping_mul(WORD_KEY_MIX);
+        hash = (hash.rotate_left(5) ^ u64::from(value)).wrapping_mul(WORD_KEY_MIX);
+    }
+    hash
+}
+
+fn shape_features(params: &ShapeRunParams<'_>, extra: &ShapeFeatures) -> SmallVec<[Feature; 8]> {
     let mut features = SmallVec::new();
     if !params.options.kerning {
         features.push(Feature::new(KERN_TAG, 0, ..));
@@ -897,6 +1023,12 @@ fn shape_features(params: &ShapeRunParams<'_>) -> SmallVec<[Feature; 3]> {
     if !params.options.ligatures || params.letter_spacing != 0.0 {
         features.push(Feature::new(LIGA_TAG, 0, ..));
         features.push(Feature::new(CLIG_TAG, 0, ..));
+    }
+    if extra.small_caps {
+        features.push(Feature::new(SMCP_TAG, 1, ..));
+    }
+    for &(tag, value) in extra.extra_features.iter() {
+        features.push(Feature::new(Tag::new(&tag), value, ..));
     }
     features
 }
@@ -1255,11 +1387,62 @@ fn push_fallback_unit_glyph(
     });
     FALLBACK_ADVANCE_RATIO
 }
+
+/// Return the UTF-8 byte offset nearest `target_x` in a shaped run.
+pub fn byte_offset_at_x(glyphs: &[ShapedGlyph], text: &str, target_x: f32, is_rtl: bool) -> usize {
+    if glyphs.is_empty() || text.is_empty() {
+        return if is_rtl { text.len() } else { 0 };
+    }
+    let mut spans: Vec<(u32, f32, f32)> = Vec::new();
+    let mut pen = 0.0f32;
+    for glyph in glyphs {
+        let x0 = pen;
+        let x1 = pen + glyph.x_advance;
+        pen = x1;
+        if let Some(span) = spans.iter_mut().find(|span| span.0 == glyph.cluster) {
+            span.1 = span.1.min(x0);
+            span.2 = span.2.max(x1);
+            continue;
+        }
+        spans.push((glyph.cluster, x0, x1));
+    }
+    spans.sort_by_key(|span| span.0);
+    let start_x = |span: &(u32, f32, f32)| if is_rtl { span.2 } else { span.1 };
+    let end_x = |span: &(u32, f32, f32)| if is_rtl { span.1 } else { span.2 };
+    let last = spans.last().copied();
+    let mut candidates: Vec<(f32, usize)> = Vec::new();
+    for boundary in grapheme_boundaries(text) {
+        let boundary = boundary as usize;
+        if boundary >= text.len() {
+            if let Some(span) = last {
+                candidates.push((end_x(&span), text.len()));
+            }
+            continue;
+        }
+        if let Some(span) = spans.iter().find(|span| span.0 == boundary as u32) {
+            candidates.push((start_x(span), boundary));
+        }
+    }
+    if candidates.is_empty() {
+        return if is_rtl { text.len() } else { 0 };
+    }
+    candidates
+        .into_iter()
+        .min_by(|(ax, aoff), (bx, boff)| {
+            (ax - target_x)
+                .abs()
+                .total_cmp(&(bx - target_x).abs())
+                .then_with(|| aoff.cmp(boff))
+        })
+        .map(|(_, offset)| offset)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        build_unit_glyph, contains_whitespace, ShapedBuffer, ShapedGlyph, ShapeRunOptions,
-        ShapeRunParams, Shaper,
+        build_unit_glyph, byte_offset_at_x, contains_whitespace, features_key, shape_features,
+        ShapedBuffer, ShapedGlyph, ShapeFeatures, ShapeRunOptions, ShapeRunParams, Shaper,
     };
     use crate::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFamily};
     use harfrust::{
@@ -2047,5 +2230,141 @@ mod tests {
             shaper.cache_key_for(&regular_params),
             shaper.cache_key_for(&bold_params)
         );
+    }
+
+    #[test]
+    fn small_caps_and_extra_features_shape_and_cache_apart() {
+        let Some(font_bytes) = real_font_bytes("NotoSans.ttf") else {
+            return;
+        };
+        let mut p = params("abc");
+        p.font_id = 7;
+        p.font_bytes = &font_bytes;
+        p.font_size_px = 16.0;
+        let smcp = ShapeFeatures {
+            small_caps: true,
+            ..ShapeFeatures::default()
+        };
+        let base_features = shape_features(&p, &ShapeFeatures::default());
+        let small_caps_features = shape_features(&p, &smcp);
+        assert!(base_features
+            .iter()
+            .all(|feature| feature.tag != harfrust::Tag::new(b"smcp")));
+        assert!(small_caps_features
+            .iter()
+            .any(|feature| feature.tag == harfrust::Tag::new(b"smcp") && feature.value == 1));
+        let mut shaper = Shaper::new();
+        let base = shape_one(&mut shaper, p);
+        let mut out = ShapedBuffer::default();
+        shaper.shape_run_with_features(p, &smcp, &mut out);
+        assert_ne!(base, out);
+        assert_ne!(
+            shaper.cache_key_for(&p),
+            shaper.cache_key_for_features(&p, &smcp)
+        );
+
+        let mut liga_params = params("fi");
+        liga_params.font_id = 7;
+        liga_params.font_bytes = &font_bytes;
+        liga_params.font_size_px = 16.0;
+        let ligated = shape_one(&mut shaper, liga_params);
+        let disable_liga = ShapeFeatures {
+            extra_features: vec![(*b"liga", 0)].into_boxed_slice(),
+            ..ShapeFeatures::default()
+        };
+        let mut unligated = ShapedBuffer::default();
+        shaper.shape_run_with_features(liga_params, &disable_liga, &mut unligated);
+        assert_eq!(unligated.glyphs.len(), 2);
+        assert!(ligated.glyphs.len() < unligated.glyphs.len());
+        assert!(shape_features(&liga_params, &disable_liga)
+            .iter()
+            .any(|feature| feature.tag == harfrust::Tag::new(b"liga") && feature.value == 0));
+        assert_ne!(
+            shaper.cache_key_for(&liga_params),
+            shaper.cache_key_for_features(&liga_params, &disable_liga)
+        );
+    }
+
+    #[test]
+    fn language_is_applied_to_buffer_and_plan_cache() {
+        let Some(font_bytes) = real_font_bytes("Arimo.ttf") else {
+            return;
+        };
+        let mut p = params("i");
+        p.font_id = 7;
+        p.font_bytes = &font_bytes;
+        p.font_size_px = 16.0;
+        let turkish = ShapeFeatures {
+            language: Some("tr".into()),
+            ..ShapeFeatures::default()
+        };
+        let mut shaper = Shaper::new();
+        let mut out = ShapedBuffer::default();
+        shaper.shape_run_with_features(p, &turkish, &mut out);
+        assert!(shaper
+            .plan_cache
+            .values()
+            .any(|plan| { plan.language().map(|language| language.as_str()) == Some("tr") }));
+        assert_ne!(features_key(&turkish), 0);
+        assert_ne!(
+            shaper.cache_key_for(&p),
+            shaper.cache_key_for_features(&p, &turkish)
+        );
+    }
+
+    #[test]
+    fn byte_offset_at_x_snaps_to_grapheme_and_cluster_edges() {
+        let mut shaper = Shaper::new();
+        let ltr = shape_one(&mut shaper, params("ab"));
+        assert_eq!(byte_offset_at_x(&ltr.glyphs, "ab", 0.0, false), 0);
+        assert_eq!(byte_offset_at_x(&ltr.glyphs, "ab", 4.0, false), 1);
+        assert_eq!(byte_offset_at_x(&ltr.glyphs, "ab", 100.0, false), 2);
+        let mut rtl_params = params("ab");
+        rtl_params.is_rtl = true;
+        let rtl = shape_one(&mut shaper, rtl_params);
+        assert_eq!(byte_offset_at_x(&rtl.glyphs, "ab", 0.0, true), 2);
+        assert_eq!(byte_offset_at_x(&rtl.glyphs, "ab", 6.0, true), 1);
+        assert_eq!(byte_offset_at_x(&rtl.glyphs, "ab", 12.0, true), 0);
+
+        let combining = [
+            ShapedGlyph {
+                glyph_id: 1,
+                cluster: 0,
+                x_advance: 10.0,
+                ..ShapedGlyph::default()
+            },
+            ShapedGlyph {
+                glyph_id: 2,
+                cluster: 1,
+                x_advance: 0.0,
+                ..ShapedGlyph::default()
+            },
+            ShapedGlyph {
+                glyph_id: 3,
+                cluster: 3,
+                x_advance: 10.0,
+                ..ShapedGlyph::default()
+            },
+        ];
+        assert_eq!(byte_offset_at_x(&combining, "a\u{301}b", 6.0, false), 3);
+        assert_eq!(byte_offset_at_x(&combining, "a\u{301}b", 2.0, false), 0);
+        let ligature = [
+            ShapedGlyph {
+                glyph_id: 1,
+                cluster: 0,
+                x_advance: 12.0,
+                ..ShapedGlyph::default()
+            },
+            ShapedGlyph {
+                glyph_id: 2,
+                cluster: 2,
+                x_advance: 10.0,
+                ..ShapedGlyph::default()
+            },
+        ];
+        assert_eq!(byte_offset_at_x(&ligature, "fii", 8.0, false), 2);
+        assert_eq!(byte_offset_at_x(&ligature, "fii", 3.0, false), 0);
+        assert_eq!(byte_offset_at_x(&[], "abc", 5.0, false), 0);
+        assert_eq!(byte_offset_at_x(&[], "abc", 5.0, true), 3);
     }
 }
