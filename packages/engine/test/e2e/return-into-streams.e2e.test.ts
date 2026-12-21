@@ -34,11 +34,21 @@ test("DOM.getOuterHTML and Accessibility streams ignore tampered stream prototyp
         }
         tampered = true;
       }
+      Object.defineProperty(Object.prototype, "start", {
+        configurable: true,
+        get() {
+          hits.push("Object.prototype.start");
+          return (c) => c.close();
+        },
+      });
       globalThis.ReadableStream = function () {
         hits.push("ReadableStream");
         throw new Error("tampered ReadableStream");
       };
-      globalThis.streamTamperState = () => ({ tampered, hits: hits.slice() });
+      globalThis.streamTamperState = () => {
+        delete Object.prototype.start;
+        return { tampered, hits: hits.slice() };
+      };
     </script>`,
   );
 
@@ -63,6 +73,101 @@ test("DOM.getOuterHTML and Accessibility streams ignore tampered stream prototyp
 
   const state = await page.evaluate(`streamTamperState()`);
   expect(state).toEqual({ tampered: true, hits: [] });
+});
+
+test("copyToOut rejects forged output buffers and tampered Uint8Array prototypes", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<div id="target"><h1>Title</h1><p>safe</p></div>
+    <script>
+      const internals = Reflect.get(globalThis, Symbol.for("kitesurf.internals"));
+      const domDebug = internals && internals.domDebug;
+      let leaked = false;
+      let protoHits = 0;
+      const forgedOut = {
+        length: 1024 * 1024,
+        subarray() {
+          leaked = true;
+          return {
+            set() {
+              leaked = true;
+            },
+          };
+        },
+        set() {
+          leaked = true;
+        },
+      };
+      const fakeProtoOut = Object.create(Uint8Array.prototype);
+      const origSet = Uint8Array.prototype.set;
+      const origSlice = Uint8Array.prototype.slice;
+      const origSubarray = Uint8Array.prototype.subarray;
+      Uint8Array.prototype.set = function (...args) {
+        protoHits++;
+        return origSet.apply(this, args);
+      };
+      Uint8Array.prototype.slice = function (...args) {
+        protoHits++;
+        return origSlice.apply(this, args);
+      };
+      Uint8Array.prototype.subarray = function (...args) {
+        protoHits++;
+        return origSubarray.apply(this, args);
+      };
+      let firstLen = 0;
+      let secondLen = 0;
+      let callbackLeaked = false;
+      try {
+        if (domDebug && typeof domDebug.outerHTMLBytes === "function") {
+          const s1 = domDebug.outerHTMLBytes(0, "", "");
+          const c1 = s1.nextChunk(1024, forgedOut);
+          firstLen = c1.byteLength;
+          s1.free();
+
+          const s2 = domDebug.outerHTMLBytes(0, "", "");
+          const c2 = s2.nextChunk(1024, fakeProtoOut);
+          secondLen = c2.byteLength;
+          s2.free();
+
+          const s3 = domDebug.outerHTMLBytes(0, "", "");
+          s3.nextChunk(1024, (n) => {
+            if (typeof n !== "number") callbackLeaked = true;
+            return forgedOut;
+          });
+          s3.free();
+        }
+      } finally {
+        Uint8Array.prototype.set = origSet;
+        Uint8Array.prototype.slice = origSlice;
+        Uint8Array.prototype.subarray = origSubarray;
+      }
+      globalThis.copyToOutCheck = {
+        hasDomDebug: Boolean(domDebug),
+        leaked,
+        callbackLeaked,
+        protoHits,
+        firstLen,
+        secondLen,
+      };
+    </script>`,
+  );
+
+  const check = (await page.evaluate(`globalThis.copyToOutCheck`)) as {
+    hasDomDebug: boolean;
+    leaked: boolean;
+    callbackLeaked: boolean;
+    protoHits: number;
+    firstLen: number;
+    secondLen: number;
+  };
+  expect(check.hasDomDebug).toBe(true);
+  expect(check.leaked).toBe(false);
+  expect(check.callbackLeaked).toBe(false);
+  expect(check.protoHits).toBe(0);
+  expect(check.firstLen).toBeGreaterThan(0);
+  expect(check.secondLen).toBe(check.firstLen);
 });
 
 test("pooled renderSceneRaw produces valid consecutive screenshots", async ({ page }) => {

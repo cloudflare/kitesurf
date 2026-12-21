@@ -465,9 +465,12 @@ export function newNativeByteReadableStream(source: {
   // Null-prototype source and strategy prevent Object.prototype poisoning from affecting creation.
   const safeSource = nativeCreate(null) as Record<string, unknown>;
   safeSource.type = "bytes";
-  if (source.start) safeSource.start = source.start;
-  if (source.pull) safeSource.pull = source.pull;
-  if (source.cancel) safeSource.cancel = source.cancel;
+  const startDesc = nativeGetOwnPropertyDescriptor(source, "start");
+  const pullDesc = nativeGetOwnPropertyDescriptor(source, "pull");
+  const cancelDesc = nativeGetOwnPropertyDescriptor(source, "cancel");
+  if (typeof startDesc?.value === "function") safeSource.start = startDesc.value;
+  if (typeof pullDesc?.value === "function") safeSource.pull = pullDesc.value;
+  if (typeof cancelDesc?.value === "function") safeSource.cancel = cancelDesc.value;
   const safeStrategy = nativeCreate(null) as Record<string, unknown>;
   return nativeConstruct(ctor, [safeSource, safeStrategy]) as ReadableStream<Uint8Array>;
 }

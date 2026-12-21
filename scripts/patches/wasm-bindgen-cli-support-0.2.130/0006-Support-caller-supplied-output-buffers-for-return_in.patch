@@ -6,13 +6,13 @@ Subject: [PATCH] Support caller-supplied output buffers for return_into
 
 ---
  src/js/binding.rs      | 147 ++++++++++++++++++++++++++++++++++++-----
- src/js/mod.rs          |  33 +++++++++
+ src/js/mod.rs          | 111 +++++++++++++++++++++++++++++++
  src/wit/mod.rs         |  46 +++++++++----
  src/wit/nonstandard.rs |   3 +
- 4 files changed, 201 insertions(+), 28 deletions(-)
+ 4 files changed, 279 insertions(+), 28 deletions(-)
 
 diff --git a/src/js/binding.rs b/src/js/binding.rs
-index cdaf7e8..4048fcb 100644
+index 377aa7f..8dbe555 100644
 --- a/src/js/binding.rs
 +++ b/src/js/binding.rs
 @@ -45,6 +45,9 @@ pub struct Builder<'a, 'b> {
@@ -130,7 +130,7 @@ index cdaf7e8..4048fcb 100644
                  SeqValue::View => SeqValue::Copy,
                  mode => *mode,
              };
--            let load = seq_value_expr(format!("{f}({ptr}, {len})"), kind, mode);
+-            let load = seq_value_expr(js.cx, format!("{f}({ptr}, {len})"), kind, mode);
              let i = js.tmp();
              let free = js.cx.wasm_export_of(*free);
 -            js.prelude(&format!("var v{i} = {load};"));
@@ -155,7 +155,7 @@ index cdaf7e8..4048fcb 100644
 +                ));
 +                js.prelude("}");
 +            } else {
-+                let load = seq_value_expr(format!("{f}({ptr}, {len})"), kind, mode);
++                let load = seq_value_expr(js.cx, format!("{f}({ptr}, {len})"), kind, mode);
 +                js.prelude(&format!("var v{i} = {load};"));
 +                js.prelude(&format!(
 +                    "{free}({ptr}, {len} * {size}, {size});",
@@ -169,7 +169,7 @@ index cdaf7e8..4048fcb 100644
                  SeqValue::View => SeqValue::Copy,
                  mode => *mode,
              };
--            let load = seq_value_expr(format!("{f}({ptr}, {len})"), kind, mode);
+-            let load = seq_value_expr(js.cx, format!("{f}({ptr}, {len})"), kind, mode);
              let i = js.tmp();
              let free = js.cx.wasm_export_of(*free);
              let init = empty_vector_init(&len, *option_kind);
@@ -196,7 +196,7 @@ index cdaf7e8..4048fcb 100644
 +                ));
 +                js.prelude("}");
 +            } else {
-+                let load = seq_value_expr(format!("{f}({ptr}, {len})"), kind, mode);
++                let load = seq_value_expr(js.cx, format!("{f}({ptr}, {len})"), kind, mode);
 +                js.prelude(&format!("v{i} = {load};"));
 +                js.prelude(&format!(
 +                    "{free}({ptr}, {len} * {size}, {size});",
@@ -206,30 +206,30 @@ index cdaf7e8..4048fcb 100644
              js.prelude("}");
              let v = js.local(format!("v{i}"));
              js.push(v);
-@@ -2960,7 +3036,17 @@ fn instruction(
+@@ -2985,7 +3061,17 @@ fn instruction(
              let len = js.pop();
              let ptr = js.pop();
              let f = view_from_wasm(js, kind, *mem);
--            js.push(seq_value_expr(format!("{f}({ptr}, {len})"), kind, *mode));
-+            if let Some(out_arg) = js
+-            let expr = seq_value_expr(js.cx, format!("{f}({ptr}, {len})"), kind, *mode);
++            let expr = if let Some(out_arg) = js
 +                .return_into_arg
 +                .as_deref()
 +                .filter(|_| is_typed_array_kind(kind) && *mode != SeqValue::Array)
 +                .map(str::to_owned)
 +            {
 +                let copy = js.cx.expose_copy_to_out();
-+                js.push(format!("{copy}({f}({ptr}, {len}), {out_arg})"));
++                format!("{copy}({f}({ptr}, {len}), {out_arg})")
 +            } else {
-+                js.push(seq_value_expr(format!("{f}({ptr}, {len})"), kind, *mode));
-+            }
++                seq_value_expr(js.cx, format!("{f}({ptr}, {len})"), kind, *mode)
++            };
+             js.push(expr);
          }
 
-         Instruction::OptionView {
-@@ -2972,7 +3058,17 @@ fn instruction(
+@@ -2998,7 +3084,17 @@ fn instruction(
              let len = js.pop();
              let ptr = js.pop();
              let f = view_from_wasm(js, kind, *mem);
--            let view = seq_value_expr(format!("{f}({ptr}, {len})"), kind, *mode);
+-            let view = seq_value_expr(js.cx, format!("{f}({ptr}, {len})"), kind, *mode);
 +            let view = if let Some(out_arg) = js
 +                .return_into_arg
 +                .as_deref()
@@ -239,12 +239,12 @@ index cdaf7e8..4048fcb 100644
 +                let copy = js.cx.expose_copy_to_out();
 +                format!("{copy}({f}({ptr}, {len}), {out_arg})")
 +            } else {
-+                seq_value_expr(format!("{f}({ptr}, {len})"), kind, *mode)
++                seq_value_expr(js.cx, format!("{f}({ptr}, {len})"), kind, *mode)
 +            };
              let empty = empty_vector_value(&len, *option_kind);
              js.push(format!("{ptr} === 0 ? {empty} : {view}"));
          }
-@@ -3104,6 +3200,27 @@ fn encoded_slice_layout(
+@@ -3130,6 +3226,27 @@ fn encoded_slice_layout(
      Ok((fields, stride.next_multiple_of(align), align))
  }
 
@@ -273,18 +273,19 @@ index cdaf7e8..4048fcb 100644
  /// load as a view of wasm memory; string and externref loaders already build
  /// a fresh value, which no mode changes.
 diff --git a/src/js/mod.rs b/src/js/mod.rs
-index f8667d9..6451104 100644
+index 4023718..9fd4c57 100644
 --- a/src/js/mod.rs
 +++ b/src/js/mod.rs
-@@ -4416,6 +4416,38 @@ if (require('worker_threads').isMainThread) {{
+@@ -4587,6 +4587,116 @@ if (require('worker_threads').isMainThread) {{
          );
      }
 
 +    fn expose_copy_to_out(&mut self) -> &'static str {
-+        self.intrinsic(
-+            "copy_to_out".into(),
-+            "copyToOut".into(),
-+            "
++        if self.config.mode.emscripten() {
++            self.intrinsic(
++                "copy_to_out".into(),
++                "copyToOut".into(),
++                "
 +            function copyToOut(src, out) {
 +                if (out === undefined || out === null) {
 +                    return src.slice();
@@ -306,6 +307,83 @@ index f8667d9..6451104 100644
 +                return src.slice();
 +            }
 +            "
++                .into(),
++                &[],
++            );
++            return "copyToOut";
++        }
++        self.intrinsic(
++            "__wbg_copy_to_out_intrinsics".into(),
++            None,
++            "
++            const __wbg_ctoCall = Function.prototype.call.bind(Function.prototype.call);
++            const __wbg_ctoTaProto = Object.getPrototypeOf(Uint8Array.prototype);
++            const __wbg_ctoTaLen = Object.getOwnPropertyDescriptor(__wbg_ctoTaProto, 'length').get;
++            const __wbg_ctoTaBuf = Object.getOwnPropertyDescriptor(__wbg_ctoTaProto, 'buffer').get;
++            const __wbg_ctoTaOff = Object.getOwnPropertyDescriptor(__wbg_ctoTaProto, 'byteOffset').get;
++            const __wbg_ctoTaTag = Object.getOwnPropertyDescriptor(__wbg_ctoTaProto, Symbol.toStringTag).get;
++            const __wbg_ctoTaSet = __wbg_ctoTaProto.set;
++            const __wbg_ctoCtors = Object.assign(Object.create(null), {
++                Int8Array: Int8Array,
++                Uint8Array: Uint8Array,
++                Uint8ClampedArray: Uint8ClampedArray,
++                Int16Array: Int16Array,
++                Uint16Array: Uint16Array,
++                Int32Array: Int32Array,
++                Uint32Array: Uint32Array,
++                Float32Array: Float32Array,
++                Float64Array: Float64Array,
++                BigInt64Array: BigInt64Array,
++                BigUint64Array: BigUint64Array,
++            });
++            "
++            .into(),
++            &[],
++        );
++        self.intrinsic(
++            "copy_to_out".into(),
++            "copyToOut".into(),
++            "
++            function copyToOut(src, out) {
++                const tag = __wbg_ctoCall(__wbg_ctoTaTag, src);
++                const Ctor = __wbg_ctoCtors[tag];
++                const len = __wbg_ctoCall(__wbg_ctoTaLen, src);
++                if (out === undefined || out === null) {
++                    const fresh = new Ctor(len);
++                    __wbg_ctoCall(__wbg_ctoTaSet, fresh, src);
++                    return fresh;
++                }
++                if (typeof out === 'function') {
++                    out = out(len);
++                }
++                if (
++                    out === undefined ||
++                    out === null ||
++                    typeof out !== 'object' ||
++                    __wbg_ctoCall(__wbg_ctoTaTag, out) !== tag
++                ) {
++                    const fresh = new Ctor(len);
++                    __wbg_ctoCall(__wbg_ctoTaSet, fresh, src);
++                    return fresh;
++                }
++                const outLen = __wbg_ctoCall(__wbg_ctoTaLen, out);
++                if (outLen < len) {
++                    const fresh = new Ctor(len);
++                    __wbg_ctoCall(__wbg_ctoTaSet, fresh, src);
++                    return fresh;
++                }
++                const dst =
++                    outLen === len
++                        ? out
++                        : new Ctor(
++                              __wbg_ctoCall(__wbg_ctoTaBuf, out),
++                              __wbg_ctoCall(__wbg_ctoTaOff, out),
++                              len,
++                          );
++                __wbg_ctoCall(__wbg_ctoTaSet, dst, src);
++                return dst;
++            }
++            "
 +            .into(),
 +            &[],
 +        );
@@ -315,7 +393,7 @@ index f8667d9..6451104 100644
      fn expose_is_like_none(&mut self) {
          self.intrinsic(
              "is_like_none".into(),
-@@ -5523,6 +5555,7 @@ addToLibrary({
+@@ -5694,6 +5804,7 @@ addToLibrary({
                  generate_jsdoc = export.generate_jsdoc;
                  ret_ty_override = &export.fn_ret_ty_override;
                  ret_desc = &export.fn_ret_desc;
