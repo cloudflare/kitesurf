@@ -90,6 +90,7 @@ pub(crate) struct Shared {
     pub wind_sym_to_v8: HashMap<u32, JsValue>,
     pub v8_sym_to_wind: js_sys::Map<JsValue, JsValue>,
     pub method_receivers: HashMap<u32, JsValue>,
+    methods: js_sys::WeakMap<JsValue, JsValue>,
     pub v8_pins: u64,
     pub boa_pins: u64,
     pub released_v8: u64,
@@ -267,6 +268,7 @@ impl Shared {
             wind_sym_to_v8: HashMap::new(),
             v8_sym_to_wind: js_sys::Map::new_typed(),
             method_receivers: HashMap::new(),
+            methods: js_sys::WeakMap::new_typed(),
             v8_pins: 0,
             boa_pins: 0,
             released_v8: 0,
@@ -345,14 +347,39 @@ impl Shared {
                 }
             }
         }
+        let raw = self.pin(value);
+        if object_like {
+            self.objects.set(value, &JsValue::from_f64(f64::from(raw)));
+        }
+        raw
+    }
+
+    fn pin(&mut self, value: &JsValue) -> u32 {
         let raw = self.alloc_slot();
         self.entries[raw as usize] = Some(HandleEntry {
             value: value.clone(),
         });
         self.v8_pins += 1;
-        if object_like {
-            self.objects.set(value, &JsValue::from_f64(f64::from(raw)));
+        raw
+    }
+
+    // A bound read owns just the receiver/function pair. Interning the function first
+    // would leave a second pin with no Wind wrapper to release it during collection.
+    pub(crate) fn intern_method(&mut self, receiver: &JsValue, value: &JsValue) -> u32 {
+        let cached = self.methods.get(receiver);
+        let pairs: js_sys::WeakMap<JsValue, JsValue> = if cached.is_undefined() {
+            let pairs: js_sys::WeakMap<JsValue, JsValue> = js_sys::WeakMap::new_typed();
+            self.methods.set(receiver, pairs.as_ref());
+            pairs
+        } else {
+            cached.unchecked_into()
+        };
+        if let Some(raw) = pairs.get(value).as_f64() {
+            return raw as u32;
         }
+        let raw = self.pin(value);
+        self.method_receivers.insert(raw, receiver.clone());
+        pairs.set(value, &JsValue::from_f64(f64::from(raw)));
         raw
     }
 
@@ -372,9 +399,12 @@ impl Shared {
         if raw == self.global_handle || slot == 0 || slot >= self.entries.len() {
             return;
         }
-        self.method_receivers.remove(&raw);
         if let Some(entry) = self.entries[slot].take() {
-            if entry.value.is_object() || entry.value.is_function() {
+            if let Some(receiver) = self.method_receivers.remove(&raw) {
+                let pairs: js_sys::WeakMap<JsValue, JsValue> =
+                    self.methods.get(&receiver).unchecked_into();
+                pairs.delete(&entry.value);
+            } else if entry.value.is_object() || entry.value.is_function() {
                 self.objects.delete(&entry.value);
             }
             self.free.push(raw);

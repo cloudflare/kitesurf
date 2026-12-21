@@ -4,8 +4,6 @@
 
 //! The V8 host backend: implements `V8HostCallbacks` over `js_sys::Reflect`.
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::thread::LocalKey;
 
 use js_sys::{Array, Function, Object, Reflect};
@@ -17,7 +15,7 @@ use wind::value::{ObjectId, StringId, Value};
 use wind::vm::{Vm, get_property};
 
 use super::convert::{host_object_for_slot, nested_host, v8_to_wind, wind_to_v8, wind_to_v8_in};
-use super::handles::{HandleEntry, Shared, SharedRef, VmSwap};
+use super::handles::{Shared, SharedRef, VmSwap};
 use super::prng;
 use crate::js::wind_bridge::{HostOwnDesc, HostOwnKeys, HostPropInfo, V8HostCallbacks};
 
@@ -49,6 +47,26 @@ impl V8Host {
         slot == self.shared.borrow().global_handle
     }
 
+    fn property_value(
+        &self,
+        vm: &mut Vm,
+        slot: u32,
+        receiver: &JsValue,
+        key: &str,
+        value: &JsValue,
+    ) -> Value {
+        if value.is_function() && !self.is_global(slot) {
+            if let Some(original) = self.shared.borrow().proxy_wind_value(value) {
+                return original;
+            }
+            if should_bind_method(vm, &self.shared, slot, key, value) {
+                let raw = self.shared.borrow_mut().intern_method(receiver, value);
+                return host_object_for_slot(vm, &self.shared, raw, true);
+            }
+        }
+        v8_to_wind(vm, &self.shared, value)
+    }
+
     fn receiver_v8(&self, vm: &mut Vm, slot: u32, recv: Value) -> Option<JsValue> {
         let id = recv.as_object()?;
         if !vm.heap.is_live(id) || (vm.global_object == Some(id) && self.is_global(slot)) {
@@ -63,107 +81,6 @@ impl V8Host {
         }
         Some(wind_to_v8(vm, &self.shared, recv))
     }
-}
-
-thread_local! {
-    static METHOD_PAIRS: RefCell<js_sys::WeakMap<JsValue, JsValue>> =
-        RefCell::new(js_sys::WeakMap::new_typed());
-}
-
-fn pair_key(shared: &SharedRef, fn_slot: u32) -> JsValue {
-    let id = Rc::as_ptr(shared) as usize;
-    JsValue::from_str(&format!("{id:x}:{fn_slot}"))
-}
-
-fn cached_method_pair(
-    shared: &SharedRef,
-    value: &JsValue,
-    receiver: &JsValue,
-    fn_slot: u32,
-) -> Option<u32> {
-    let key = pair_key(shared, fn_slot);
-    let raw = METHOD_PAIRS.with(|cell| {
-        let weak = cell.borrow();
-        let map_js = weak.get(receiver);
-        if !map_js.is_object() {
-            return None;
-        }
-        let map: js_sys::Map<JsValue, JsValue> = map_js.unchecked_into();
-        map.get(&key).as_f64()
-    })?;
-    let raw = raw as u32;
-    let valid = {
-        let state = shared.borrow();
-        state
-            .method_receivers
-            .get(&raw)
-            .is_some_and(|stored| Object::is(stored, receiver))
-            && state
-                .entries
-                .get(raw as usize)
-                .and_then(Option::as_ref)
-                .is_some_and(|entry| Object::is(&entry.value, value))
-    };
-    valid.then_some(raw)
-}
-
-fn cache_method_pair(shared: &SharedRef, receiver: &JsValue, fn_slot: u32, raw: u32) {
-    let key = pair_key(shared, fn_slot);
-    let slot = JsValue::from_f64(f64::from(raw));
-    METHOD_PAIRS.with(|cell| {
-        let weak = cell.borrow();
-        let map_js = weak.get(receiver);
-        if map_js.is_object() {
-            let map: js_sys::Map<JsValue, JsValue> = map_js.unchecked_into();
-            map.set(&key, &slot);
-            return;
-        }
-        let map: js_sys::Map<JsValue, JsValue> = js_sys::Map::new_typed();
-        map.set(&key, &slot);
-        let map_value: JsValue = map.into();
-        weak.set(receiver, &map_value);
-    });
-}
-
-fn method_pair_slot(shared: &SharedRef, value: &JsValue, fn_slot: u32, receiver: &JsValue) -> u32 {
-    if let Some(existing) = cached_method_pair(shared, value, receiver, fn_slot) {
-        return existing;
-    }
-    let raw = {
-        let mut state = shared.borrow_mut();
-        let raw = if let Some(raw) = state.free.pop() {
-            raw
-        } else {
-            let raw = state.entries.len() as u32;
-            state.entries.push(None);
-            raw
-        };
-        state.entries[raw as usize] = Some(HandleEntry {
-            value: value.clone(),
-        });
-        state.v8_pins += 1;
-        state.method_receivers.insert(raw, receiver.clone());
-        raw
-    };
-    cache_method_pair(shared, receiver, fn_slot, raw);
-    raw
-}
-
-fn release_method_pair(shared: &SharedRef, slot: u32) -> bool {
-    let mut state = shared.borrow_mut();
-    if state.method_receivers.remove(&slot).is_none() {
-        return false;
-    }
-    state.wind_objs.remove(&slot);
-    let cleared = state
-        .entries
-        .get_mut(slot as usize)
-        .is_some_and(|entry| entry.take().is_some());
-    if cleared {
-        state.free.push(slot);
-        state.v8_pins = state.v8_pins.saturating_sub(1);
-    }
-    true
 }
 
 fn should_bind_method(
@@ -271,14 +188,10 @@ fn own_descriptor(target: &JsValue, key: &JsValue) -> Option<JsValue> {
         .filter(JsValue::is_object)
 }
 
-fn prop_info(shared: &SharedRef, value: &JsValue, descriptor: &Option<JsValue>) -> HostPropInfo {
+fn prop_info(descriptor: &Option<JsValue>) -> HostPropInfo {
     let mut info = HostPropInfo::default();
     let Some(desc) = descriptor else {
         info.ran_js = true;
-        if value.is_function() {
-            info.is_fn = true;
-            info.fn_slot = shared.borrow_mut().intern(value);
-        }
         return info;
     };
     let getter = field_js(desc, &FIELD_GET).is_some_and(|v| v.is_function());
@@ -287,10 +200,6 @@ fn prop_info(shared: &SharedRef, value: &JsValue, descriptor: &Option<JsValue>) 
     info.enumerable = field_bool(desc, &FIELD_ENUMERABLE).unwrap_or(false);
     info.configurable = field_bool(desc, &FIELD_CONFIGURABLE).unwrap_or(false);
     info.ran_js = getter || setter;
-    if value.is_function() {
-        info.is_fn = true;
-        info.fn_slot = shared.borrow_mut().intern(value);
-    }
     info.leaseable = !info.ran_js;
     info
 }
@@ -377,22 +286,23 @@ impl V8HostCallbacks for V8Host {
         let key_js = JsValue::from_str(&key);
         let shared = self.shared.clone();
         let (value_js, desc) = get_v8_property(vm, &shared, &target, &key_js, recv_js.as_ref())?;
-        let mut info = prop_info(&shared, &value_js, &desc);
+        let mut info = prop_info(&desc);
         if info.ran_js {
             crate::js::wind_dom_fastpath::arm_v8_ran();
         }
-        let value = if info.is_fn
-            && info.fn_slot != 0
-            && !self.is_global(slot)
-            && should_bind_method(vm, &shared, slot, &key, &value_js)
-        {
-            let receiver = recv_js.as_ref().unwrap_or(&target);
-            let pair_slot = method_pair_slot(&shared, &value_js, info.fn_slot, receiver);
-            info.fn_slot = pair_slot;
-            host_object_for_slot(vm, &shared, pair_slot, true)
-        } else {
-            v8_to_wind(vm, &shared, &value_js)
-        };
+        let receiver = recv_js.as_ref().unwrap_or(&target);
+        let value = self.property_value(vm, slot, receiver, &key, &value_js);
+        if value_js.is_function() {
+            info.leaseable = false;
+            if let Some(id) = value.as_object() {
+                let header = vm.heap.header(id);
+                if header.kind == wind::heap::ObjectKind::Host {
+                    info.is_fn = true;
+                    info.fn_slot = header.host_handle().raw();
+                    info.leaseable = !info.ran_js;
+                }
+            }
+        }
         Ok((value, info))
     }
 
@@ -410,7 +320,9 @@ impl V8HostCallbacks for V8Host {
         let key_js = wind_key_value(vm, &self.shared, key);
         let shared = self.shared.clone();
         let (value_js, _) = get_v8_property(vm, &shared, &target, &key_js, recv_js.as_ref())?;
-        Ok(v8_to_wind(vm, &shared, &value_js))
+        let receiver = recv_js.as_ref().unwrap_or(&target);
+        let name = key_js.as_string().unwrap_or_default();
+        Ok(self.property_value(vm, slot, receiver, &name, &value_js))
     }
 
     fn set_prop(
@@ -808,9 +720,7 @@ impl V8HostCallbacks for V8Host {
     }
 
     fn on_swept(&mut self, slot: u32) {
-        if !release_method_pair(&self.shared, slot) {
-            self.shared.borrow_mut().release_v8_handle(slot);
-        }
+        self.shared.borrow_mut().release_v8_handle(slot);
         crate::js::wind_dom_fastpath::evict_handle(HostHandle::new(slot));
     }
 
