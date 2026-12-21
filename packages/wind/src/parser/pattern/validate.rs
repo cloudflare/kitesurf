@@ -807,14 +807,28 @@ impl Validator<'_> {
     }
 
     fn visit_object(&mut self, props: &Range, target: bool, span: Span) -> Result<(), JsError> {
+        let mut has_proto = false;
         for &prop_id in self.arena.prop_items(*props) {
             let prop = &self.arena.props[prop_id.0 as usize];
             match prop {
                 PropAst::Init { key, value, .. } => {
-                    if let PropKey::Computed(expr) = key {
-                        self.visit_expr(*expr, false)?;
+                    let (key, value) = (*key, *value);
+                    if !target
+                        && let PropKey::String(id) = key
+                        && self.arena.strings.eq_ascii(id, "__proto__")
+                    {
+                        if has_proto {
+                            return Err(JsError::syntax(
+                                "Duplicate __proto__ fields are not allowed in object literals",
+                                span,
+                            ));
+                        }
+                        has_proto = true;
                     }
-                    self.visit_expr(*value, target)?;
+                    if let PropKey::Computed(expr) = key {
+                        self.visit_expr(expr, false)?;
+                    }
+                    self.visit_expr(value, target)?;
                 }
                 PropAst::Method { key, func, .. } => {
                     if target {

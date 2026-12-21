@@ -86,6 +86,7 @@ fn duplicate_proto_and_object_properties() {
         "({ __proto__: 1, \"__proto__\": 2 });",
         "({ \"__proto__\": 1, __proto__: 2 });",
         "({ __proto__: 1, __proto__: 2 } = o);",
+        "({ a: { __proto__: 1, __proto__: 2 } });",
     ] {
         parse_err(source);
     }
@@ -95,6 +96,9 @@ fn duplicate_proto_and_object_properties() {
         "({ __proto__, __proto__ });",
         "({ __proto__: 1, m() {} });",
         "({ get x() {}, set x(v) {} });",
+        "({ __proto__: x, __proto__: y } = o);",
+        "({ a: { __proto__: x, __proto__: y } } = o);",
+        "([{ __proto__: x, __proto__: y }] = o);",
     ] {
         parse_ok(source);
     }
@@ -219,6 +223,8 @@ fn let_declaration_across_newline() {
         "let\n;",
         "let\n{a} = obj;",
         "let\n[a] = arr;",
+        "if (false) let\n{}",
+        "if (false) let\nx = 1;",
     ] {
         parse_ok(source);
     }

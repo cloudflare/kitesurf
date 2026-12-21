@@ -122,9 +122,8 @@ impl Parser<'_> {
 
     fn parse_object_properties(&mut self, start: u32) -> Result<ExprId, JsError> {
         let mut props: SmallVec<[PropId; 8]> = SmallVec::new();
-        let mut has_proto = false;
         while !self.at_punct(Punct::RBrace) {
-            let prop = self.parse_object_property(&mut has_proto)?;
+            let prop = self.parse_object_property()?;
             props.push(prop);
             if !self.eat_punct(Punct::Comma)? {
                 break;
@@ -137,7 +136,7 @@ impl Parser<'_> {
             .push_expr(ExprKind::Object { props: range }, Span::new(start, end)))
     }
 
-    fn parse_object_property(&mut self, has_proto: &mut bool) -> Result<PropId, JsError> {
+    fn parse_object_property(&mut self) -> Result<PropId, JsError> {
         let prop_start = self.cur.span.start;
         if self.at_punct(Punct::Ellipsis) {
             self.bump()?;
@@ -211,9 +210,9 @@ impl Parser<'_> {
         if self.at_punct(Punct::Colon) {
             self.bump()?;
             let value = self.parse_assignment_expression()?;
-            self.check_duplicate_proto(parsed.key, has_proto)?;
+            let key = self.normalize_proto_key(parsed.key);
             return Ok(self.arena.push_prop(PropAst::Init {
-                key: parsed.key,
+                key,
                 value,
                 shorthand: false,
             }));
@@ -238,26 +237,12 @@ impl Parser<'_> {
         }))
     }
 
-    fn check_duplicate_proto(&mut self, key: PropKey, has_proto: &mut bool) -> Result<(), JsError> {
-        let is_proto = match key {
-            PropKey::Ident(atom) => self.atom_is(atom, "__proto__"),
-            PropKey::String(id) => self.arena.strings.eq_ascii(id, "__proto__"),
-            PropKey::Number(_) | PropKey::Computed(_) | PropKey::Private(_) => false,
-        };
-        if !is_proto {
-            return Ok(());
+    fn normalize_proto_key(&mut self, key: PropKey) -> PropKey {
+        if let PropKey::Ident(atom) = key
+            && self.atom_is(atom, "__proto__")
+        {
+            return PropKey::String(self.arena.intern_str("__proto__"));
         }
-        if *has_proto {
-            return Err(JsError::syntax(
-                "Duplicate __proto__ fields are not allowed in object literals",
-                self.prev_end_span(),
-            ));
-        }
-        *has_proto = true;
-        Ok(())
-    }
-
-    fn prev_end_span(&self) -> Span {
-        Span::new(self.prev_end, self.prev_end)
+        key
     }
 }

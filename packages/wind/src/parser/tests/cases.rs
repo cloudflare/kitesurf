@@ -167,6 +167,7 @@ fn for_of_async_head_early_error() {
         "var async; for (async in { a: 1 });",
         r"var async; for (\u0061sync of [1]);",
         "for (async of => 1;;) break;",
+        "async function fn() { for await (async of [7]); }",
     ] {
         parse_ok(source);
     }
