@@ -378,19 +378,17 @@ console.log("[build-wasm] post-pass: capture typed-array copy intrinsics");
     const preamble =
       "// TYPED-COPY-MARKER-v2 — see scripts/build-wasm.mjs post-pass\n" +
       "// Module-private captures: page JS must not be able to observe the bytes copied into\n" +
-      "// wasm memory, supply the view they are copied through, or intercept linear-memory views.\n" +
+      "// wasm memory, nor supply the view they are copied through.\n" +
       "const __ksReflectApply = Reflect.apply;\n" +
       "const __ksUint8Array = Uint8Array;\n" +
       "const __ksUint8ArraySet = Uint8Array.prototype.set;\n" +
-      "const __ksUint32Array = Uint32Array;\n" +
-      "const __ksUint32ArraySubarray = Uint32Array.prototype.subarray;\n" +
-      'const __ksTypedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint32Array.prototype), "byteLength").get;\n';
+      'const __ksMemoryBuffer = Object.getOwnPropertyDescriptor(WebAssembly.Memory.prototype, "buffer").get;\n';
     const VIEW8 = "cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);";
     const COPY8 = "getUint8ArrayMemory0().set(arg, ptr / 1);";
-    const VIEW32_CHECK =
-      "if (cachedUint32ArrayMemory0 === null || cachedUint32ArrayMemory0.byteLength === 0) {";
-    const VIEW32 = "cachedUint32ArrayMemory0 = new Uint32Array(wasm.memory.buffer);";
-    const SUBARRAY32 = "return getUint32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);";
+    // getArrayU32FromWasm0 is emitted by wasm-bindgen patch 0005 without .subarray(), avoiding
+    // TypedArraySpeciesCreate and WebAssembly.Memory.prototype.buffer lookups.
+    const VIEW32_DIRECT =
+      "return new __wbg_ctor_Uint32Array(__wbg_arrFnCall(__wbg_arrMemBuf, wasm.memory), ptr, len);";
     const checkUnique = (needle) => {
       if (!original.includes(needle) || original.indexOf(needle) !== original.lastIndexOf(needle)) {
         console.error(
@@ -403,26 +401,18 @@ console.log("[build-wasm] post-pass: capture typed-array copy intrinsics");
     };
     checkUnique(VIEW8);
     checkUnique(COPY8);
-    checkUnique(VIEW32_CHECK);
-    checkUnique(VIEW32);
-    checkUnique(SUBARRAY32);
+    checkUnique(VIEW32_DIRECT);
     const replaced = original
-      .replace(VIEW8, "cachedUint8ArrayMemory0 = new __ksUint8Array(wasm.memory.buffer);")
+      .replace(
+        VIEW8,
+        "cachedUint8ArrayMemory0 = new __ksUint8Array(__ksReflectApply(__ksMemoryBuffer, wasm.memory, []));",
+      )
       .replace(
         COPY8,
         "__ksReflectApply(__ksUint8ArraySet, getUint8ArrayMemory0(), [arg, ptr / 1]);",
-      )
-      .replace(
-        VIEW32_CHECK,
-        "if (cachedUint32ArrayMemory0 === null || __ksReflectApply(__ksTypedArrayByteLength, cachedUint32ArrayMemory0, []) === 0) {",
-      )
-      .replace(VIEW32, "cachedUint32ArrayMemory0 = new __ksUint32Array(wasm.memory.buffer);")
-      .replace(
-        SUBARRAY32,
-        "return __ksReflectApply(__ksUint32ArraySubarray, getUint32ArrayMemory0(), [ptr / 4, ptr / 4 + len]);",
       );
     writeFileSync(gluePath, preamble + replaced);
-    console.log("[build-wasm]   captured Uint8Array + Uint32Array view/copy intrinsics");
+    console.log("[build-wasm]   captured Uint8Array copy intrinsics + verified direct u32 views");
   }
 }
 
