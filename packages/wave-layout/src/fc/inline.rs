@@ -3168,11 +3168,11 @@ fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32,
     let (mut oof_cursor, mut used) = (origin, plan.indent);
     for i in plan.start..plan.end {
         if let Some(Item::Oof(id, fixed, owner)) = s.items.get(i) {
-            s.oofs.push((*id, OofStaticPosition { inline_offset: oof_cursor - edges.border_logical.inline_start, block_offset: block - edges.border_logical.block_start, inline_cb_rect: None }, *fixed, *owner));
+            s.oofs.push((*id, OofStaticPosition { inline_offset: oof_cursor - edges.border_logical.inline_start, block_offset: block - edges.border_logical.block_start, inline_cb_rect: None, inline_end: false }, *fixed, *owner));
         } else if let Some(Item::OofBlock(id, fixed, owner)) = s.items.get(i) {
             let inline_offset = edges.logical.inline_start - edges.border_logical.inline_start;
             let block_offset = block - edges.border_logical.block_start;
-            s.oofs.push((*id, OofStaticPosition { inline_offset, block_offset, inline_cb_rect: None }, *fixed, *owner));
+            s.oofs.push((*id, OofStaticPosition { inline_offset, block_offset, inline_cb_rect: None, inline_end: false }, *fixed, *owner));
         } else if let Some(item) = s.items.get(i) {
             let width = item.width(used, &s.parts_pool);
             used += width;

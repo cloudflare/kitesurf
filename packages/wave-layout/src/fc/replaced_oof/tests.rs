@@ -227,6 +227,7 @@ fn oof_static_position_fixed_viewport_and_inline_cb() {
         inline_offset: 12.0,
         block_offset: 24.0,
         inline_cb_rect: None,
+        inline_end: false,
     };
     let (r, _, _, _) = run_oof(box_style.clone(), static_pos, false);
     assert_rect(r, 17.0, 31.0, 80.0, 30.0);
@@ -241,6 +242,7 @@ fn oof_static_position_fixed_viewport_and_inline_cb() {
         inline_offset: 5.0,
         block_offset: 7.0,
         inline_cb_rect: Some(rect(30.0, 40.0, 120.0, 60.0)),
+        inline_end: false,
     };
     let (r, _, _, _) = run_oof(box_style, inline_pos, false);
     assert_rect(r, 35.0, 47.0, 80.0, 30.0);

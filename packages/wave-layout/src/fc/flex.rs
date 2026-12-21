@@ -1119,7 +1119,7 @@ mod helpers {
         let main_logical = if cfg.main_reverse { main_size - (main_coord + main_border) } else { main_coord };
         let cross_logical = if cfg.cross_reverse { cross_size - (cross_coord + cross_border) } else { cross_coord };
         let (inline_from_content, block_from_content) = if cfg.is_row { (main_logical, cross_logical) } else { (cross_logical, main_logical) };
-        OofStaticPosition { inline_offset: origin_pad[0] + inline_from_content, block_offset: origin_pad[1] + block_from_content, inline_cb_rect: None }
+        OofStaticPosition { inline_offset: origin_pad[0] + inline_from_content, block_offset: origin_pad[1] + block_from_content, inline_cb_rect: None, inline_end: false }
     }
     pub(super) fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
         if style.position != PositionKind::Relative { return (0.0, 0.0); }

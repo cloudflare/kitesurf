@@ -28,6 +28,7 @@ struct AxisInput {
     reversed: bool,
     /// Auto margins on the block axis stay equal even when the box overflows.
     block: bool,
+    static_end: bool,
 }
 
 /// Resolve a replaced element's border-box size from its style and natural dimensions.
@@ -375,6 +376,7 @@ pub fn layout_oof_candidates(
         } else {
             (sx + cb_padding_rect.x - cb.x, sy + cb_padding_rect.y - cb.y)
         };
+        let static_end = candidate.static_pos.inline_end;
         let mut horizontal = AxisInput {
             cb: cb_w,
             insets: h_insets,
@@ -384,6 +386,7 @@ pub fn layout_oof_candidates(
             static_offset: sx,
             reversed: cb_direction == Direction::Rtl,
             block: mode.is_vertical(),
+            static_end: static_end && !mode.is_vertical(),
         };
         let mut vertical = AxisInput {
             cb: cb_h,
@@ -394,6 +397,7 @@ pub fn layout_oof_candidates(
             static_offset: sy,
             reversed: false,
             block: !mode.is_vertical(),
+            static_end: static_end && mode.is_vertical(),
         };
         let spec_w = resolve_size(style.width, Some(cb_w), extra_w, style.box_sizing);
         let spec_h = resolve_size(style.height, Some(cb_h), extra_h, style.box_sizing);
@@ -1696,7 +1700,11 @@ fn solve_axis(input: &AxisInput, final_size: f32) -> (f32, f32, f32) {
         (Some(_), Some(e)) if over && input.reversed => input.cb - e - margin_end - size,
         (Some(s), _) => s + margin_start,
         (None, Some(e)) => input.cb - e - margin_end - size,
+        (None, None) if input.reversed && input.static_end => {
+            input.cb - input.static_offset + margin_start
+        }
         (None, None) if input.reversed => input.cb - input.static_offset - margin_end - size,
+        (None, None) if input.static_end => input.static_offset - margin_end - size,
         (None, None) => input.static_offset + margin_start,
     };
     (margin_start, margin_end, position)
@@ -2007,6 +2015,27 @@ mod round2_tests {
             false,
         );
         close(rect.x, 175.0);
+    }
+
+    #[test]
+    fn abspos_inline_end_static_position_aligns_the_end_edge() {
+        let end = OofStaticPosition {
+            inline_offset: 50.0,
+            inline_end: true,
+            ..OofStaticPosition::default()
+        };
+        let ltr = style! {
+            width: px(30.0), height: px(10.0),
+            margin: [px(0.0), px(4.0), px(0.0), px(0.0)]
+        };
+        let rect = run_oof(ltr, end, false);
+        close(rect.x, 21.0);
+        let rtl = style! {
+            width: px(30.0), height: px(10.0),
+            margin: [px(0.0), px(0.0), px(0.0), px(6.0)]
+        };
+        let rect = run_oof_with_cb(style! { direction: Direction::Rtl }, rtl, end, false);
+        close(rect.x, 161.0);
     }
 
     #[test]

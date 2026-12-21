@@ -774,6 +774,7 @@ mod tests {
     use crate::fragment::FragmentPayload;
     use crate::geometry::PhysicalRect;
     use crate::query;
+    use crate::style_extract::PositionKind;
     use wave_dom::element::{ImageResourceState, ReplacedData};
     use wave_dom::{Document, NodeId};
     use wave_text::TextContext;
@@ -1772,6 +1773,40 @@ mod tests {
         close(a.x, 180.0);
         close(b.x, 160.0);
     }
+
+    fn outside_marker_x(engine: &LayoutEngine) -> f32 {
+        let (boxes, fragments) = (engine.boxes(), engine.fragments());
+        let mut stack = vec![(fragments.root().expect("root fragment"), 0.0f32)];
+        while let Some((id, parent_x)) = stack.pop() {
+            let fragment = fragments.get(id).expect("fragment");
+            let x = parent_x + fragment.border_rect.x;
+            let is_marker = boxes.get(fragment.box_id).is_some_and(|node| {
+                node.kind == BoxKind::Text
+                    && boxes.style_by_id(node.style_id).position == PositionKind::Absolute
+            });
+            if is_marker {
+                return x;
+            }
+            stack.extend(fragments.children(id).map(|child| (child, x)));
+        }
+        panic!("no outside marker fragment");
+    }
+
+    #[test]
+    fn rtl_static_positions_stay_on_the_inline_start_side_in_an_ltr_page() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; } \
+             ol { direction: rtl; width: 300px; margin: 0; padding: 0 40px 0 10px; \
+             list-style-type: 'foo'; }</style></head><body>\
+             <div style='direction:rtl;width:200px;padding:0 15px 0 5px'>\
+             <div id='abs' style='position:absolute;width:30px;height:10px'></div></div>\
+             <ol><li>item</li></ol></body></html>",
+        );
+        let abs = rect_of(&doc, &engine, "abs");
+        close(abs.x, 175.0);
+        close(outside_marker_x(&engine), 310.0);
+    }
+
     fn tall_paragraph_html() -> String {
         let mut html = String::from(
             "<!doctype html><html><head><style>body{margin:0} p{margin:0;height:20px}</style></head><body>",

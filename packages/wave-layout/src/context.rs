@@ -373,6 +373,9 @@ pub struct OofStaticPosition {
     pub inline_offset: f32,
     pub block_offset: f32,
     pub inline_cb_rect: Option<PhysicalRect>,
+    /// The box's inline-end edge, not its start, sits at `inline_offset`: mirroring the position
+    /// into an opposite-direction parent keeps the box on its own container's start side.
+    pub inline_end: bool,
 }
 
 /// Out-of-flow box waiting for containing-block resolution.
@@ -657,6 +660,7 @@ mod tests {
             inline_offset: 12.0,
             block_offset: 34.0,
             inline_cb_rect: None,
+            inline_end: false,
         };
         let candidate = OofCandidate {
             box_id,
