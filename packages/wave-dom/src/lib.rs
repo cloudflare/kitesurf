@@ -6406,6 +6406,7 @@ pub(crate) fn init_style_prefs() {
         stylo_static_prefs::set_pref!("layout.css.filter-urls.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.flexbox-balance.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.writing-mode.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.writing-mode.sideways.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.writing-mode.text-orientation.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.grid-template-subgrid-value.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
@@ -6555,7 +6556,7 @@ impl FontMetricsProvider for DefaultFontMetricsProvider {
         let px = base_size.px();
         style::font_metrics::FontMetrics {
             x_height: Some(style::values::computed::Length::new(px * 0.5)),
-            zero_advance_measure: Some(style::values::computed::Length::new(px * 0.5)),
+            zero_advance_measure: Some(style::values::computed::Length::new(px * 0.6)),
             cap_height: Some(style::values::computed::Length::new(px * 0.7)),
             ic_width: Some(style::values::computed::Length::new(px)),
             ascent: style::values::computed::Length::new(px * 0.8),
