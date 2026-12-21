@@ -80,6 +80,21 @@ fn layout_consumes_the_damage_a_style_only_flush_left() {
 }
 
 #[test]
+fn a_second_restyle_before_layout_keeps_inserted_boxes() {
+    let (dom, host) = laid_out("<!doctype html><div id=t contenteditable>xa</div>");
+    let line = dom.create_element("div");
+    let br = dom.create_element("br");
+    assert!(dom.append_child_node(host, line));
+    assert!(dom.append_child_node(line, br));
+    assert_eq!(
+        dom.computed_style_value(line, "display").as_deref(),
+        Some("block")
+    );
+    assert!(dom.set_attribute(line, "style", "height:auto;max-height:none;min-height:0"));
+    assert!(dom.test_bounding_rect(line).3 > 0.0);
+}
+
+#[test]
 fn animating_reads_share_one_style_pass_per_clock_sample() {
     let (dom, t) = laid_out(
         r#"<!DOCTYPE html><style>@keyframes s { to { opacity: 0 } }
