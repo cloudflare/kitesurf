@@ -12,24 +12,98 @@ Each byte is read once into a local before the ASCII check, keeping the
 fast path safe under SharedArrayBuffer memory while avoiding the extra
 slice() copy for short ASCII strings.
 ---
- src/js/mod.rs | 76 +++++++++++++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 74 insertions(+), 2 deletions(-)
+ src/js/mod.rs | 265 +++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 241 insertions(+), 24 deletions(-)
 
 diff --git a/src/js/mod.rs b/src/js/mod.rs
-index d9bbebc..291e711 100644
+index 508cbf7..60cfcb0 100644
 --- a/src/js/mod.rs
 +++ b/src/js/mod.rs
-@@ -3593,9 +3593,75 @@ if (require('worker_threads').isMainThread) {{
+@@ -3456,6 +3456,8 @@ if (require('worker_threads').isMainThread) {{
+             self.adapter_deps.insert("cachedTextDecoder".to_string());
+             self.emscripten_global_deps
+                 .insert("cachedTextDecoder".to_string());
++        } else {
++            self.expose_cached_string_intrinsics();
+         }
+
+         self.intrinsic(
+@@ -3490,10 +3492,16 @@ if (require('worker_threads').isMainThread) {{
+                 // use `slice` which creates a new array instead of the view passed in.
+                 // That way in shared mode we copy more data but in non-shared mode
+                 // there's no need to copy the data except for the string itself.
+-                let text_decoder_decode = if self.module.memories.get(memory).shared {
+-                    "cachedTextDecoder.decode(bytes.slice())"
++                let text_decoder_decode = if matches!(self.config.mode, OutputMode::Emscripten) {
++                    if self.module.memories.get(memory).shared {
++                        "cachedTextDecoder.decode(bytes.slice())"
++                    } else {
++                        "cachedTextDecoder.decode(bytes)"
++                    }
++                } else if self.module.memories.get(memory).shared {
++                    "cachedStrFnCall(cachedTextDecoderDecode, cachedTextDecoder, cachedStrFnCall(cachedStrUint8Slice, bytes))"
+                 } else {
+-                    "cachedTextDecoder.decode(bytes)"
++                    "cachedStrFnCall(cachedTextDecoderDecode, cachedTextDecoder, bytes)"
+                 };
+
+                 match &self.config.mode {
+@@ -3516,11 +3524,12 @@ if (require('worker_threads').isMainThread) {{
+                         const MAX_SAFARI_DECODE_BYTES = {MAX_SAFARI_DECODE_BYTES};
+                         let numBytesDecoded = 0;
+                         function decodeText(bytes) {{
+-                            numBytesDecoded += bytes.length;
++                            const len = cachedStrFnCall(cachedStrTypedArrayLength, bytes);
++                            numBytesDecoded += len;
+                             if (numBytesDecoded >= MAX_SAFARI_DECODE_BYTES) {{
+-                                cachedTextDecoder = new TextDecoder('utf-8', {{ ignoreBOM: true }});
+-                                cachedTextDecoder.decode();
+-                                numBytesDecoded = bytes.length;
++                                cachedTextDecoder = new cachedTextDecoderCtor('utf-8', {{ ignoreBOM: true }});
++                                cachedStrFnCall(cachedTextDecoderDecode, cachedTextDecoder);
++                                numBytesDecoded = len;
+                             }}
+                             return {text_decoder_decode};
+                         }}
+@@ -3593,9 +3602,103 @@ if (require('worker_threads').isMainThread) {{
          Ok(memory)
      }
 
++    fn expose_cached_string_intrinsics(&mut self) {
++        if matches!(self.config.mode, OutputMode::Emscripten) {
++            self.intrinsic(
++                "cachedFromCharCode".into(),
++                None,
++                "addToLibrary({\n    $cachedFromCharCode: String.fromCharCode\n});".into(),
++                &[],
++            );
++            return;
++        }
++        self.intrinsic(
++            "cachedStrIntrinsics".into(),
++            None,
++            "
++            const cachedFromCharCode = String.fromCharCode;
++            const cachedStrReflectApply = Reflect.apply;
++            const cachedStrFnCall = Function.prototype.call.bind(Function.prototype.call);
++            const cachedStrUint8Array = Uint8Array;
++            const cachedStrUint16Array = Uint16Array;
++            const cachedStrTypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
++            const cachedStrTypedArrayBuffer = Object.getOwnPropertyDescriptor(cachedStrTypedArrayProto, 'buffer').get;
++            const cachedStrTypedArrayByteOffset = Object.getOwnPropertyDescriptor(cachedStrTypedArrayProto, 'byteOffset').get;
++            const cachedStrTypedArrayLength = Object.getOwnPropertyDescriptor(cachedStrTypedArrayProto, 'length').get;
++            const cachedStrUint8Slice = Uint8Array.prototype.slice;
++            const cachedStrTypeError = TypeError;
++            const cachedTextDecoderCtor = typeof TextDecoder !== 'undefined' ? TextDecoder : undefined;
++            const cachedTextDecoderDecode = cachedTextDecoderCtor ? cachedTextDecoderCtor.prototype.decode : undefined;
++            "
++            .into(),
++            &[],
++        );
++    }
++
 +    fn expose_decode_short_ascii(&mut self) {
-+        let capture = if matches!(self.config.mode, OutputMode::Emscripten) {
-+            "addToLibrary({\n    $cachedFromCharCode: String.fromCharCode\n});"
-+        } else {
-+            "const cachedFromCharCode = String.fromCharCode;"
-+        };
-+        self.intrinsic("cachedFromCharCode".into(), None, capture.into(), &[]);
++        self.expose_cached_string_intrinsics();
 +        self.intrinsic(
 +            "decodeAscii8".into(),
 +            None,
@@ -95,7 +169,19 @@ index d9bbebc..291e711 100644
          let ret = MemView {
              name: "getStringFromWasm".into(),
              num: mem.num,
-@@ -3611,13 +3677,19 @@ if (require('worker_threads').isMainThread) {{
+@@ -3603,6 +3706,11 @@ if (require('worker_threads').isMainThread) {{
+         let ptr_fixup = self.coerce_ptr_assign("ptr");
+         let mem_access = mem.access(self.config.mode.emscripten());
+         let mem_name = mem.name.to_string();
++        let slice_view = if matches!(self.config.mode, OutputMode::Emscripten) {
++            "mem.subarray(ptr, ptr + len)"
++        } else {
++            "new cachedStrUint8Array(cachedStrFnCall(cachedStrTypedArrayBuffer, mem), ptr, len)"
++        };
+         self.intrinsic(
+             ret.to_string().into(),
+             None,
+@@ -3611,13 +3719,19 @@ if (require('worker_threads').isMainThread) {{
                      "
                  function {ret}(ptr, len) {{
                      {ptr_fixup}
@@ -106,7 +192,7 @@ index d9bbebc..291e711 100644
 +                        const ascii = decodeShortAscii(mem, ptr, ptr + len);
 +                        if (ascii) return ascii;
 +                    }}
-+                    return decodeText(mem.subarray(ptr, ptr + len));
++                    return decodeText({slice_view});
                  }}
                  ",
                  )
@@ -117,3 +203,201 @@ index d9bbebc..291e711 100644
          );
          ret
      }
+@@ -7270,10 +7384,11 @@ addToLibrary({
+     /// Each helper below is a single function declaration, which is what
+     /// `export_to_emscripten` turns into a library symbol.
+     fn expose_string_from_char_codes(&mut self) {
+-        self.intrinsic(
+-            "string_from_char_codes".into(),
+-            "stringFromCharCodes".into(),
+-            "
++        if matches!(self.config.mode, OutputMode::Emscripten) {
++            self.intrinsic(
++                "string_from_char_codes".into(),
++                "stringFromCharCodes".into(),
++                "
+             function stringFromCharCodes(units) {
+                 const len = units.length;
+                 if (len <= 0x2000) {
+@@ -7285,6 +7400,33 @@ addToLibrary({
+                 }
+                 return parts.join('');
+             }
++            "
++                .into(),
++                &[],
++            );
++            return;
++        }
++        self.expose_cached_string_intrinsics();
++        self.intrinsic(
++            "string_from_char_codes".into(),
++            "stringFromCharCodes".into(),
++            "
++            function stringFromCharCodes(units) {
++                const len = cachedStrFnCall(cachedStrTypedArrayLength, units);
++                if (len <= 0x2000) {
++                    return cachedStrReflectApply(cachedFromCharCode, null, units);
++                }
++                let out = '';
++                const buf = cachedStrFnCall(cachedStrTypedArrayBuffer, units);
++                const baseOff = cachedStrFnCall(cachedStrTypedArrayByteOffset, units);
++                const Ctor = units instanceof cachedStrUint16Array ? cachedStrUint16Array : cachedStrUint8Array;
++                const bpe = Ctor === cachedStrUint16Array ? 2 : 1;
++                for (let i = 0; i < len; i += 0x2000) {
++                    const end = i + 0x2000 < len ? i + 0x2000 : len;
++                    out += cachedStrReflectApply(cachedFromCharCode, null, new Ctor(buf, baseOff + i * bpe, end - i));
++                }
++                return out;
++            }
+             "
+             .into(),
+             &[],
+@@ -7300,9 +7442,59 @@ addToLibrary({
+     /// the fast path.
+     fn expose_string_from_utf16(&mut self, memory: MemoryId) {
+         self.expose_string_from_char_codes();
++        if matches!(self.config.mode, OutputMode::Emscripten) {
++            let units = if self.module.memories.get(memory).shared {
++                "units.slice()"
++            } else {
++                "units"
++            };
++            self.intrinsic(
++                "string_from_utf16".into(),
++                "stringFromUtf16".into(),
++                format!(
++                    "
++            function stringFromUtf16(units) {{
++                if (units.length > 32) {{
++                    let decoder = stringFromUtf16.decoder;
++                    if (decoder === undefined) {{
++                        try {{
++                            decoder = new TextDecoder('utf-16le', {{ fatal: true, ignoreBOM: true }});
++                            if (decoder.decode(new Uint16Array([0xFEFF, 0x41])) !== '\\uFEFFA') {{
++                                decoder = null;
++                            }} else {{
++                                try {{
++                                    const lone = decoder.decode(new Uint16Array([0xD800, 0x41, 0xDC00]));
++                                    if (lone !== '\\uD800A\\uDC00') decoder = null;
++                                }} catch (e) {{
++                                    if (!(e instanceof TypeError)) decoder = null;
++                                }}
++                            }}
++                        }} catch (_) {{
++                            decoder = null;
++                        }}
++                        stringFromUtf16.decoder = decoder;
++                    }}
++                    if (decoder !== null) {{
++                        try {{
++                            return decoder.decode({units});
++                        }} catch (e) {{
++                            if (!(e instanceof TypeError)) stringFromUtf16.decoder = undefined;
++                        }}
++                    }}
++                }}
++                return stringFromCharCodes(units);
++            }}
++            "
++                )
++                .into(),
++                &["stringFromCharCodes"],
++            );
++            return;
++        }
++        self.expose_cached_string_intrinsics();
+         // `TextDecoder` rejects views of a `SharedArrayBuffer`.
+         let units = if self.module.memories.get(memory).shared {
+-            "units.slice()"
++            "(() => { const n = cachedStrFnCall(cachedStrTypedArrayLength, units); const c = new cachedStrUint16Array(n); for (let i = 0; i < n; i++) c[i] = units[i]; return c; })()"
+         } else {
+             "units"
+         };
+@@ -7312,23 +7504,27 @@ addToLibrary({
+             format!(
+                 "
+             function stringFromUtf16(units) {{
+-                if (units.length > 32) {{
++                if (cachedStrFnCall(cachedStrTypedArrayLength, units) > 32) {{
+                     let decoder = stringFromUtf16.decoder;
+                     if (decoder === undefined) {{
+                         try {{
+-                            decoder = new TextDecoder('utf-16le', {{ fatal: true, ignoreBOM: true }});
++                            decoder = cachedTextDecoderCtor ? new cachedTextDecoderCtor('utf-16le', {{ fatal: true, ignoreBOM: true }}) : null;
+                             // Only trust a decoder that keeps a leading BOM and
+                             // either keeps a lone surrogate intact or throws a
+                             // TypeError on it; one that replaces it would lose
+                             // units without a sign.
+-                            if (decoder.decode(new Uint16Array([0xFEFF, 0x41])) !== '\\uFEFFA') {{
++                            const p1 = new cachedStrUint16Array(2);
++                            p1[0] = 0xFEFF; p1[1] = 0x41;
++                            if (!decoder || cachedStrFnCall(cachedTextDecoderDecode, decoder, p1) !== '\\uFEFFA') {{
+                                 decoder = null;
+                             }} else {{
+                                 try {{
+-                                    const lone = decoder.decode(new Uint16Array([0xD800, 0x41, 0xDC00]));
++                                    const p2 = new cachedStrUint16Array(3);
++                                    p2[0] = 0xD800; p2[1] = 0x41; p2[2] = 0xDC00;
++                                    const lone = cachedStrFnCall(cachedTextDecoderDecode, decoder, p2);
+                                     if (lone !== '\\uD800A\\uDC00') decoder = null;
+                                 }} catch (e) {{
+-                                    if (!(e instanceof TypeError)) decoder = null;
++                                    if (!(e instanceof cachedStrTypeError)) decoder = null;
+                                 }}
+                             }}
+                         }} catch (_) {{
+@@ -7338,11 +7534,11 @@ addToLibrary({
+                     }}
+                     if (decoder !== null) {{
+                         try {{
+-                            return decoder.decode({units});
++                            return cachedStrFnCall(cachedTextDecoderDecode, decoder, {units});
+                         }} catch (e) {{
+                             // Anything but a lone surrogate, such as Safari's
+                             // decoder giving up after 2 GiB, gets a new decoder.
+-                            if (!(e instanceof TypeError)) stringFromUtf16.decoder = undefined;
++                            if (!(e instanceof cachedStrTypeError)) stringFromUtf16.decoder = undefined;
+                         }}
+                     }}
+                 }}
+@@ -7361,15 +7557,36 @@ addToLibrary({
+     /// maps `0x80`-`0x9F` elsewhere.
+     fn expose_string_from_latin1(&mut self, memory: MemoryId) {
+         self.expose_string_from_utf16(memory);
++        if matches!(self.config.mode, OutputMode::Emscripten) {
++            self.intrinsic(
++                "string_from_latin1".into(),
++                "stringFromLatin1".into(),
++                "
++            function stringFromLatin1(bytes) {
++                if (bytes.length > 32) {
++                    return stringFromUtf16(new Uint16Array(bytes));
++                }
++                return String.fromCharCode.apply(null, bytes);
++            }
++            "
++                .into(),
++                &["stringFromUtf16"],
++            );
++            return;
++        }
++        self.expose_cached_string_intrinsics();
+         self.intrinsic(
+             "string_from_latin1".into(),
+             "stringFromLatin1".into(),
+             "
+             function stringFromLatin1(bytes) {
+-                if (bytes.length > 32) {
+-                    return stringFromUtf16(new Uint16Array(bytes));
++                const len = cachedStrFnCall(cachedStrTypedArrayLength, bytes);
++                if (len > 32) {
++                    const out = new cachedStrUint16Array(len);
++                    for (let i = 0; i < len; i++) out[i] = bytes[i];
++                    return stringFromUtf16(out);
+                 }
+-                return String.fromCharCode.apply(null, bytes);
++                return cachedStrReflectApply(cachedFromCharCode, null, bytes);
+             }
+             "
+             .into(),
