@@ -299,6 +299,15 @@ pub struct TextSelection {
     pub focus_offset: usize,
 }
 
+/// Natural dimensions of an image, each absent when the image does not define it. Layout fills
+/// in a missing one, because the default depends on where the image is used.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NaturalSize {
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub aspect_ratio: Option<f32>,
+}
+
 /// Rare per-document payloads allocated only when a document has them.
 pub(crate) struct RareDocumentData {
     pub doctypes: FxHashMap<u32, DocTypeData>,
@@ -327,6 +336,7 @@ pub(crate) struct RareDocumentData {
     pub base_epoch: u32,
     pub style_text_epoch: u32,
     pub linked_stylesheet_urls: FxHashMap<NodeId, String>,
+    pub marker_image_sizes: FxHashMap<String, NaturalSize>,
     pub id_index: FxHashMap<String, Vec<NodeId>>,
     pub url_target_node_id: Option<NodeId>,
     pub url_target_dirty: bool,
@@ -368,6 +378,7 @@ impl Default for RareDocumentData {
             base_epoch: 0,
             style_text_epoch: 0,
             linked_stylesheet_urls: FxHashMap::default(),
+            marker_image_sizes: FxHashMap::default(),
             id_index: FxHashMap::default(),
             url_target_node_id: None,
             url_target_dirty: false,
@@ -4277,6 +4288,26 @@ impl Document {
         self.rare_doc_mut()
             .linked_stylesheet_urls
             .insert(node, url.to_owned());
+    }
+
+    /// Natural size of the `list-style-image` at `url`, `None` until it has loaded. Box
+    /// construction needs it to choose between the image and the `list-style-type` marker.
+    pub fn marker_image_size(&self, url: &str) -> Option<NaturalSize> {
+        self.rare_doc.as_ref()?.marker_image_sizes.get(url).copied()
+    }
+
+    /// Record a loaded `list-style-image`. Returns whether that is news, in which case the
+    /// damage rebuilds the list items, since no node is dirty when an image arrives.
+    pub fn set_marker_image_size(&mut self, url: &str, size: NaturalSize) -> bool {
+        if self.marker_image_size(url) == Some(size) {
+            return false;
+        }
+        self.rare_doc_mut()
+            .marker_image_sizes
+            .insert(url.to_owned(), size);
+        self.mark_preserve_damage();
+        self.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        true
     }
 
     /// Whether the stylesheet owned by `node` is disabled.

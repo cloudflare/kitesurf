@@ -534,26 +534,41 @@ impl<'a> LayoutCtx<'a> {
         let inline_size = self.measure_intrinsic(marker, &marker_space).max_content;
         marker_space.used_inline = Some(inline_size);
         let frag = self.layout_child(marker, &marker_space, &mut ExclusionSpace::new());
-        let own_line = self.first_marker_line(frag, mode, direction);
+        let image = self.marker_image(marker);
+        let own_baseline = match image {
+            Some((above, _)) => Some(above),
+            None => {
+                let own_line = self.first_marker_line(frag, mode, direction);
+                own_line.map(|line| line.baseline)
+            }
+        };
+        let lead = match (image, line) {
+            (Some((above, _)), None) => self.marker_strut(marker).ascent - above,
+            _ => 0.0,
+        };
+        let gap = self.fragments.get(frag).map_or(0.0, |fragment| {
+            let margin = fragment.margin(self.fragments);
+            margin.to_logical(mode, direction).inline_end
+        });
 
         let edge = line.map_or(content.inline, |line| content.inline.max(line.float_edge));
         let inline = match symbol_marker_box(style, &self.text.fonts) {
             Some((distance, width)) => edge - distance + (width - inline_size) * 0.5,
-            None => edge - inline_size,
+            None => edge - gap - inline_size,
         };
         let Some(fragment) = self.fragments.get_mut(frag) else {
             return;
         };
         let origin = LogicalPoint {
             inline,
-            block: content.block,
+            block: content.block + lead,
         };
         let size = border_size(fragment).to_logical(mode);
         let placed = LogicalRect { origin, size }.to_physical(container, mode, direction);
         fragment.border_rect.x = placed.x;
         fragment.border_rect.y = placed.y;
-        if let (Some(line), Some(own_line)) = (line, own_line) {
-            let block = line.baseline - own_line.baseline;
+        if let (Some(line), Some(own_baseline)) = (line, own_baseline) {
+            let block = line.baseline - own_baseline;
             if mode.is_vertical() {
                 fragment.border_rect.x = block;
             } else {
@@ -588,6 +603,10 @@ impl<'a> LayoutCtx<'a> {
         let (Some(a), Some(b)) = (self.boxes.style(marker), self.boxes.style(other)) else {
             return false;
         };
+        let node = self.boxes.get(marker);
+        if node.is_some_and(BoxNode::is_marker_image) {
+            return false;
+        }
         a.font_size == b.font_size
             && a.line_height == b.line_height
             && a.font_weight == b.font_weight
@@ -608,6 +627,14 @@ impl<'a> LayoutCtx<'a> {
         let (ascent, _, size) = inline::style_metrics(&self.text.fonts, style);
         let is_vertical = style.writing_mode.is_vertical();
         let ascent = if is_vertical { size * 0.5 } else { ascent };
+        if let Some((above, image)) = self.marker_image(marker) {
+            let below = (size - ascent).max(image - above);
+            let ascent = ascent.max(above);
+            return MarkerStrut {
+                ascent,
+                size: ascent + below,
+            };
+        }
         MarkerStrut { ascent, size }
     }
 
@@ -672,6 +699,24 @@ impl<'a> LayoutCtx<'a> {
             }
             Some(line)
         })
+    }
+
+    /// Extent above the baseline and block size of a marker image, `None` for marker text. An image
+    /// stands on the baseline, except in vertical text, where the baseline is central.
+    fn marker_image(&self, marker: BoxId) -> Option<(f32, f32)> {
+        let node = self.boxes.get(marker)?;
+        if !node.is_marker_image() {
+            return None;
+        }
+        let style = self.boxes.style_by_id(node.style_id);
+        let meta = *self.boxes.meta_of(node);
+        let meta = replaced_oof::marker_image_metadata(meta, style, &self.text.fonts);
+        if style.writing_mode.is_vertical() {
+            let width = meta.natural_width?;
+            return Some((width * 0.5, width));
+        }
+        let height = meta.natural_height?;
+        Some((height, height))
     }
 
     /// Allocate an empty leaf fragment when a stale or missing `BoxId` is passed.

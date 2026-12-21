@@ -820,7 +820,7 @@ mod tests {
     use crate::query;
     use crate::style_extract::PositionKind;
     use wave_dom::element::{ImageResourceState, ReplacedData};
-    use wave_dom::{Document, NodeId};
+    use wave_dom::{Document, NaturalSize, NodeId};
     use wave_text::TextContext;
     use std::mem::size_of;
 
@@ -1504,6 +1504,324 @@ mod tests {
                     close(marker.y, item.height);
                 } else {
                     close(marker.y + marker.height, 0.0);
+                }
+            }
+        }
+    }
+
+    fn natural(width: f32, height: f32) -> NaturalSize {
+        NaturalSize {
+            width: Some(width),
+            height: Some(height),
+            aspect_ratio: None,
+        }
+    }
+
+    fn layout_images(html: &str, images: &[(&str, NaturalSize)]) -> (Document, LayoutEngine) {
+        let mut doc = Document::from_html(html);
+        for (url, size) in images {
+            assert!(doc.set_marker_image_size(url, *size));
+        }
+        doc.resolve_styles();
+        let mut engine = LayoutEngine::new();
+        engine.layout_document(&doc, &mut TextContext::new());
+        (doc, engine)
+    }
+
+    #[test]
+    fn outside_images_stand_on_the_first_baseline_before_a_gap() {
+        let (doc, engine) = layout_images(
+            "<!doctype html><html><head><style>body,p{margin:0} #rtl{direction:rtl}\
+             ul{list-style-image:url(https://test.example/a.png)} #tall{line-height:50px}\
+             #boxed{padding:7px 9px;border:3px solid;text-align:center;text-indent:30px}\
+             #block p{padding-top:20px}</style></head><body><ul><li id='ltr'>x</li>\
+             <li id='rtl'>x</li><li id='tall'>x</li><li id='boxed'>x</li>\
+             <li id='block'><p>x</p></li></ul></body></html>",
+            &[("https://test.example/a.png", natural(10.0, 8.0))],
+        );
+        let rtl_x = rect_of(&doc, &engine, "rtl").width + 7.0;
+        for (id, x, baseline) in [
+            ("ltr", -17.0, 13.0),
+            ("rtl", rtl_x, 13.0),
+            ("tall", -17.0, 30.0),
+            ("boxed", -5.0, 23.0),
+            ("block", -17.0, 33.0),
+        ] {
+            let marker = outside_marker_rect(&engine, node_id(&doc, id));
+            assert_eq!((marker.width, marker.height), (10.0, 8.0), "{id}");
+            assert_eq!((marker.x, marker.y), (x, baseline - 8.0), "{id}");
+        }
+    }
+
+    #[test]
+    fn outside_images_are_centred_on_vertical_lines() {
+        let (doc, engine) = layout_images(
+            "<!doctype html><html><head><style>body{margin:0} ul{writing-mode:vertical-rl;\
+             height:300px;margin:0;padding:60px 0;line-height:20px;\
+             list-style-image:url(https://test.example/a.png)}</style></head><body>\
+             <ul><li id='item'>x</li></ul></body></html>",
+            &[("https://test.example/a.png", natural(10.0, 8.0))],
+        );
+        let marker = outside_marker_rect(&engine, node_id(&doc, "item"));
+        assert_eq!((marker.x, marker.y), (5.0, -15.0));
+        assert_eq!((marker.width, marker.height), (10.0, 8.0));
+    }
+
+    const SHORT_IMAGE: &str = "https://test.example/short.png";
+    const TALL_IMAGE: &str = "https://test.example/tall.png";
+
+    /// List items with known metrics: a 40px line whose baseline is at 25px, and
+    /// images of 20x10 and 20x60. The class `tall` selects the second image.
+    fn image_items(items: &str) -> (Document, LayoutEngine) {
+        layout_images(
+            &format!(
+                "<!doctype html><html><head><style>body,p,ul{{margin:0}} #rtl{{direction:rtl}}\
+                 ul{{padding-left:150px;font-size:16px;line-height:40px;\
+                 list-style-image:url({SHORT_IMAGE})}} .tall{{list-style-image:url({TALL_IMAGE})}}\
+                 </style></head><body><ul>{items}</ul></body></html>"
+            ),
+            &[
+                (SHORT_IMAGE, natural(20.0, 10.0)),
+                (TALL_IMAGE, natural(20.0, 60.0)),
+            ],
+        )
+    }
+
+    /// The height of an item, the top of its marker image and the baseline of its first line. The
+    /// image must stand on that baseline, or on its own line in an item without one.
+    fn image_line(doc: &Document, engine: &LayoutEngine, id: &str) -> (f32, f32, Option<f32>) {
+        let node = node_id(doc, id);
+        let item = item_fragment(engine, node);
+        let image = outside_marker_rect(engine, node);
+        if let Some(baseline) = item.first_baseline() {
+            assert_eq!(image.y + image.height, baseline, "{id}");
+        }
+        (item.border_rect.height, image.y, item.first_baseline())
+    }
+
+    #[test]
+    fn a_tall_outside_image_moves_the_first_line_down() {
+        let (doc, engine) = image_items(
+            "<li id='short'><span id='a'>x</span></li>\
+             <li id='tall' class='tall'><span id='b'>x</span></li>\
+             <li id='rtl' class='tall'>x</li><li id='lines' class='tall'>x<br>y</li>\
+             <li id='padded' class='tall' style='padding:5px 0'>x</li>\
+             <li id='fixed' class='tall' style='height:40px'>x</li><li id='last'>x</li>",
+        );
+        for (id, expected) in [
+            ("short", (40.0, 15.0, Some(25.0))),
+            ("tall", (75.0, 0.0, Some(60.0))),
+            ("rtl", (75.0, 0.0, Some(60.0))),
+            ("lines", (115.0, 0.0, Some(60.0))),
+            ("padded", (85.0, 5.0, Some(65.0))),
+            ("fixed", (40.0, 0.0, Some(60.0))),
+            ("last", (40.0, 15.0, Some(25.0))),
+        ] {
+            assert_eq!(image_line(&doc, &engine, id), expected, "{id}");
+        }
+        let top = |id: &str| rect_of(&doc, &engine, id).y;
+        close((top("b") - top("tall")) - (top("a") - top("short")), 35.0);
+        close(top("last") - top("tall"), 75.0 + 75.0 + 115.0 + 85.0 + 40.0);
+        let image = |id: &str| outside_marker_rect(&engine, node_id(&doc, id));
+        assert_eq!(image("tall").x, -27.0);
+        assert_eq!(image("rtl").x, rect_of(&doc, &engine, "rtl").width + 7.0);
+    }
+
+    #[test]
+    fn a_tall_outside_image_moves_the_child_that_has_the_first_line() {
+        let (doc, engine) = image_items(
+            "<li id='short'><p>x</p></li><li id='block' class='tall'><p id='p'>x</p><p>y</p></li>\
+             <li id='lead' class='tall'><p style='padding-top:20px'>x</p></li>\
+             <li id='margin' class='tall'><p style='margin-top:30px'>x</p></li>\
+             <li id='later' class='tall'><div style='height:20px'></div>x<p>y</p></li>\
+             <li id='list' class='tall'><ul><li>x</li></ul></li>\
+             <li id='tight' class='tall'><div style='line-height:20px'>x</div></li>\
+             <li id='low'><div style='line-height:20px'>x</div></li>",
+        );
+        for (id, expected) in [
+            ("short", (40.0, 15.0, Some(25.0))),
+            ("block", (115.0, 0.0, Some(60.0))),
+            ("lead", (75.0, 0.0, Some(60.0))),
+            ("margin", (75.0, 0.0, Some(60.0))),
+            ("later", (135.0, 20.0, Some(80.0))),
+            ("list", (75.0, 0.0, Some(60.0))),
+            ("tight", (65.0, 0.0, Some(60.0))),
+            ("low", (30.0, 15.0, Some(25.0))),
+        ] {
+            assert_eq!(image_line(&doc, &engine, id), expected, "{id}");
+        }
+        let (block, p) = (rect_of(&doc, &engine, "block"), rect_of(&doc, &engine, "p"));
+        assert_eq!((p.y - block.y, p.height), (35.0, 40.0));
+    }
+
+    #[test]
+    fn an_outside_image_gives_an_item_without_lines_its_own_line() {
+        let (doc, engine) = image_items(
+            "<li id='short'></li><li id='tall' class='tall'></li>\
+             <li id='blank' class='tall'> </li>\
+             <li id='box' class='tall'><div style='height:20px'></div></li>\
+             <li id='big' class='tall'><div style='height:90px'></div></li><li id='last'>x</li>",
+        );
+        for (id, height, top) in [
+            ("short", 40.0, 15.0),
+            ("tall", 75.0, 0.0),
+            ("blank", 75.0, 0.0),
+            ("box", 75.0, 0.0),
+            ("big", 90.0, 0.0),
+        ] {
+            assert_eq!(image_line(&doc, &engine, id), (height, top, None), "{id}");
+        }
+        let top = |id: &str| rect_of(&doc, &engine, id).y;
+        close(top("last") - top("short"), 40.0 + 75.0 * 3.0 + 90.0);
+    }
+
+    #[test]
+    fn a_wide_outside_image_moves_vertical_lines() {
+        let (doc, engine) = layout_images(
+            "<!doctype html><html><head><style>body,p{margin:0} ul{writing-mode:vertical-rl;\
+             height:300px;margin:0;padding:60px 0;line-height:20px;\
+             list-style-image:url(https://test.example/a.png)}</style></head><body><ul>\
+             <li id='line'>x</li><li id='block'><p>x</p></li></ul></body></html>",
+            &[("https://test.example/a.png", natural(60.0, 8.0))],
+        );
+        for id in ["line", "block"] {
+            let node = node_id(&doc, id);
+            let marker = outside_marker_rect(&engine, node);
+            let width = item_fragment(&engine, node).border_rect.width;
+            assert_eq!((width, marker.x, marker.width), (40.0, -20.0, 60.0), "{id}");
+        }
+    }
+
+    #[test]
+    fn arriving_and_removed_tall_images_match_a_fresh_layout() {
+        let (mut doc, mut text, mut engine) = incremental_layout(&format!(
+            "<!doctype html><html><head><style>body,p{{margin:0}} ul{{line-height:40px;\
+             list-style:square url({TALL_IMAGE})}}</style></head><body><ul id='list'>\
+             <li id='line'>x</li><li id='block'><p>x</p></li><li id='empty'></li>\
+             <li id='last'>x</li></ul></body></html>"
+        ));
+        let assert_fresh = |doc: &Document, engine: &LayoutEngine, height: f32| {
+            assert_items_match_fresh(doc, engine, &["line", "block", "empty", "last"]);
+            for id in ["line", "block", "empty"] {
+                close(rect_of(doc, engine, id).height, height);
+            }
+        };
+        assert_fresh(&doc, &engine, 40.0);
+        assert!(doc.set_marker_image_size(TALL_IMAGE, natural(20.0, 60.0)));
+        doc.resolve_styles();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        assert_fresh(&doc, &engine, 75.0);
+        assert!(doc.set_attr(
+            node_id(&doc, "list"),
+            style_attr(),
+            wave_dom::element::NamespaceId::None,
+            None,
+            "list-style-image:none"
+        ));
+        doc.resolve_styles();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        assert_fresh(&doc, &engine, 40.0);
+    }
+
+    #[test]
+    fn an_evicted_item_keeps_the_room_for_its_image() {
+        let mut items = String::new();
+        for i in 0..100 {
+            items.push_str(&format!("<li id='i{i}' class='tall'>item {i}</li>"));
+        }
+        let (doc, mut engine) = image_items(&items);
+        let item = node_id(&doc, "i80");
+        let evicted = item_fragment(&engine, item).payload();
+        assert!(matches!(evicted, FragmentPayload::EvictedInline { .. }));
+        assert_eq!(image_line(&doc, &engine, "i80"), (75.0, 0.0, Some(60.0)));
+        let root = engine.fragments().root().expect("root fragment");
+        let scroll = crate::geometry::PhysicalPoint { x: 0.0, y: 6000.0 };
+        engine.scroll_mut().set(root, scroll);
+        assert!(engine.ensure_visible_inline_shaped(&doc, &mut TextContext::new()) > 0);
+        let shaped = item_fragment(&engine, item).payload();
+        assert!(matches!(shaped, FragmentPayload::LineRange { .. }));
+        assert_eq!(image_line(&doc, &engine, "i80"), (75.0, 0.0, Some(60.0)));
+    }
+
+    #[test]
+    fn marker_images_fill_missing_dimensions_from_half_the_ascent() {
+        let sized = |width, height, aspect_ratio| NaturalSize {
+            width,
+            height,
+            aspect_ratio,
+        };
+        let cases = [
+            ("none", sized(None, None, None), (8.0, 8.0)),
+            ("wide", sized(None, None, Some(2.0)), (8.0, 4.0)),
+            ("tall", sized(None, None, Some(0.5)), (4.0, 8.0)),
+            ("width", sized(Some(20.0), None, None), (20.0, 8.0)),
+            ("height", sized(None, Some(12.0), Some(2.0)), (24.0, 12.0)),
+        ];
+        let mut html = String::from(
+            "<!doctype html><html><head><style>body{margin:0;font-size:20px}</style></head>\
+             <body><ul><li id='gradient' style='list-style-image:linear-gradient(red,red)'>x</li>",
+        );
+        let urls = cases.map(|(id, ..)| format!("https://test.example/{id}"));
+        for ((id, ..), url) in cases.iter().zip(&urls) {
+            html.push_str(&format!(
+                "<li id='{id}' style='list-style-image:url({url})'>x</li>"
+            ));
+        }
+        html.push_str("</ul></body></html>");
+        let images = urls.iter().zip(&cases);
+        let images: Vec<_> = images.map(|(url, case)| (url.as_str(), case.1)).collect();
+        let (doc, engine) = layout_images(&html, &images);
+        let sizes = cases.iter().map(|(id, _, size)| (*id, *size));
+        for (id, size) in sizes.chain([("gradient", (8.0, 8.0))]) {
+            let marker = outside_marker_rect(&engine, node_id(&doc, id));
+            assert_eq!((marker.width, marker.height), size, "{id}");
+            assert_eq!(marker.x + marker.width, -7.0, "{id}");
+        }
+    }
+
+    #[test]
+    fn inside_images_take_part_in_the_first_line() {
+        let (doc, engine) = layout_images(
+            "<!doctype html><html><head><style>body{margin:0} #rtl{direction:rtl}\
+             ul{list-style:inside url(https://test.example/a.png)}</style></head><body><ul>\
+             <li id='ltr'><span id='l'>x</span></li><li id='rtl'><span id='r'>x</span></li></ul>\
+             </body></html>",
+            &[("https://test.example/a.png", natural(10.0, 30.0))],
+        );
+        let (item, text) = (rect_of(&doc, &engine, "ltr"), rect_of(&doc, &engine, "l"));
+        close(text.x - item.x, 17.0);
+        assert!(item.height > 30.0, "the image grows the line: {item:?}");
+        let (item, text) = (rect_of(&doc, &engine, "rtl"), rect_of(&doc, &engine, "r"));
+        close(item.x + item.width - (text.x + text.width), 17.0);
+    }
+
+    #[test]
+    fn an_arriving_or_resized_image_relays_out_clean_list_items() {
+        let url = "https://test.example/a.png";
+        for position in ["outside", "inside"] {
+            let mut doc = Document::from_html(&format!(
+                "<!doctype html><html><head><style>body{{margin:0}}\
+                 ul{{list-style:{position} square url({url})}}</style></head><body><ul>\
+                 <li id='a'><span id='t'>x</span></li></ul></body></html>"
+            ));
+            doc.resolve_styles();
+            let mut text = TextContext::new();
+            let mut engine = LayoutEngine::new();
+            let _ = engine.layout_document_incremental(&mut doc, &mut text);
+            for side in [10.0, 20.0] {
+                assert!(doc.set_marker_image_size(url, natural(side, side)));
+                assert!(!doc.set_marker_image_size(url, natural(side, side)));
+                doc.resolve_styles();
+                let _ = engine.layout_document_incremental(&mut doc, &mut text);
+                let mut fresh = LayoutEngine::new();
+                let _ = fresh.layout_document(&doc, &mut TextContext::new());
+                let (incremental, full) = (rect_of(&doc, &engine, "t"), rect_of(&doc, &fresh, "t"));
+                assert_eq!(incremental, full, "{position} {side}");
+                if position == "outside" {
+                    let marker = outside_marker_rect(&engine, node_id(&doc, "a"));
+                    close(marker.width, side);
+                } else {
+                    close(full.x - rect_of(&doc, &fresh, "a").x, side + 7.0);
                 }
             }
         }

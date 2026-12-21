@@ -20,7 +20,7 @@ use style::properties::{ComputedValues, NonCustomPropertyId, PropertyDeclaration
 use style::selector_parser::PseudoElement;
 use url::Url;
 use wave_dom::element::{ImageResourceState, NamespaceId, ReplacedData, SvgSnapshot};
-use wave_dom::{Damage, Document, NodeId, NodeKind, Viewport};
+use wave_dom::{Damage, Document, NaturalSize, NodeId, NodeKind, Viewport};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::style_extract::{
     extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry,
@@ -59,6 +59,28 @@ pub enum CoreImageData {
         natural_height: Option<f32>,
         aspect_ratio: Option<f32>,
     },
+}
+
+impl CoreImageData {
+    fn natural_size(&self) -> NaturalSize {
+        match self {
+            Self::Raster { width, height, .. } => NaturalSize {
+                width: Some(*width as f32),
+                height: Some(*height as f32),
+                aspect_ratio: None,
+            },
+            Self::Svg {
+                natural_width,
+                natural_height,
+                aspect_ratio,
+                ..
+            } => NaturalSize {
+                width: *natural_width,
+                height: *natural_height,
+                aspect_ratio: *aspect_ratio,
+            },
+        }
+    }
 }
 
 /// Decoded bitmap used for canvas and iframe content.
@@ -725,7 +747,7 @@ impl WaveDoc {
             self.queue_font_faces_from_document();
         }
         let svg_changed = self.refresh_inline_svg_snapshots();
-        self.discover_background_images();
+        let marker_images_changed = self.discover_css_images();
         let mut damage = self.dom.damage();
         if replaced_dirty {
             damage.insert(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
@@ -733,7 +755,7 @@ impl WaveDoc {
         let mut changed_nodes = Vec::new();
         let mut paint_nodes = Vec::new();
         let mut ink_nodes = Vec::new();
-        let mut layout_style_changed = svg_changed;
+        let mut layout_style_changed = svg_changed || marker_images_changed;
         for (id, old, old_before, old_after) in old_styles {
             let Some(new) = self.dom.computed_style(id) else {
                 continue;
@@ -2404,14 +2426,22 @@ impl WaveDoc {
         self.loaded_stylesheet_media.insert(node, media);
     }
 
-    fn discover_background_images(&mut self) {
+    /// Request the images that styles name. Returns whether a list marker gained its image: that
+    /// changes boxes, so it has to happen here, between the cascade and layout.
+    fn discover_css_images(&mut self) -> bool {
         let mut urls = Vec::new();
+        let mut marker_urls: Vec<String> = Vec::new();
         for (id, links) in self.dom.iter_nodes() {
             if links.kind != NodeKind::Element {
                 continue;
             }
             if let Some(styles) = self.dom.primary_styles(id) {
                 collect_background_urls(&styles, &mut urls);
+                if let Some(url) = marker_image_url(&styles) {
+                    if marker_urls.last().is_none_or(|last| last != url) {
+                        marker_urls.push(url.to_string());
+                    }
+                }
             }
             let Some(el) = self.dom.element(id) else {
                 continue;
@@ -2426,6 +2456,14 @@ impl WaveDoc {
         for url in urls {
             self.request_image_url(&url);
         }
+        let mut markers_changed = false;
+        for url in marker_urls {
+            self.request_image_url(&url);
+            if let Some(image) = self.image_cache.get(&url) {
+                markers_changed |= self.dom.set_marker_image_size(&url, image.natural_size());
+            }
+        }
+        markers_changed
     }
 
     fn scan_link_node(&mut self, node: NodeId) {
@@ -2634,6 +2672,18 @@ fn collect_background_urls(styles: &style::properties::ComputedValues, urls: &mu
     collect_image_urls(&background.background_image.0, urls);
     let svg = styles.get_svg();
     collect_image_urls(&svg.mask_image.0, urls);
+}
+
+/// The `list-style-image` URL of a list item. The property inherits, so every descendant has the
+/// value too, but only a list item has a marker to draw it in.
+fn marker_image_url(styles: &ComputedValues) -> Option<&str> {
+    if !styles.get_box().display.is_list_item() {
+        return None;
+    }
+    let style::values::computed::Image::Url(url) = &styles.get_list().list_style_image else {
+        return None;
+    };
+    Some(url.url()?.as_str())
 }
 
 fn collect_image_urls(images: &[style::values::computed::Image], urls: &mut Vec<String>) {

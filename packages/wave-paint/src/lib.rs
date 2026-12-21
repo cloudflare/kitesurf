@@ -1397,6 +1397,17 @@ fn paint_fragment_entry<S: PaintSink>(
             paint_origin,
         );
     }
+    if let Some(layer) = marker_image_layer(doc, frag, bounds, resources) {
+        backgrounds_text::paint_backgrounds_bounded(
+            sink,
+            None,
+            bounds,
+            radii,
+            viewport_clip,
+            &[layer],
+            work_budget,
+        );
+    }
     paint_replaced_content(
         sink,
         doc,
@@ -1407,6 +1418,27 @@ fn paint_fragment_entry<S: PaintSink>(
         style,
         resources,
     );
+}
+
+/// The image `frag` draws if it is the image box of a list marker. The item names the image, but
+/// `currentColor` in a gradient is the color of the marker, which a `::marker` rule can change.
+fn marker_image_layer(
+    doc: &Document,
+    frag: &Fragment,
+    rect: PhysicalRect,
+    resources: Option<&dyn PaintResourceProvider>,
+) -> Option<backgrounds_text::BackgroundLayer> {
+    if frag.node_id.is_some() {
+        return None;
+    }
+    let source = resources?.pseudo_box(frag.box_id)?;
+    if !source.pseudo.is_marker() {
+        return None;
+    }
+    let item = doc.computed_style(source.origin)?;
+    let marker = doc.probe_pseudo_style(source.origin, source.pseudo);
+    let current = style_extract::current_color(marker.as_deref().unwrap_or(&item));
+    style_extract::extract_marker_image_layer(&item, source.origin, rect, &current, resources)
 }
 
 fn has_collapsed_table_ancestor(

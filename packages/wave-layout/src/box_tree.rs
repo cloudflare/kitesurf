@@ -140,6 +140,10 @@ pub const BOX_FLAG_INLINE_DOM_DIRECT: u8 = 1;
 /// that item lays out against itself instead of handing it to an ancestor containing block.
 pub const BOX_FLAG_OUTSIDE_MARKER: u8 = 2;
 
+/// Flag on [`BoxNode::flags`] marking the replaced box of a `list-style-image`, which has no
+/// DOM node to find its image by and gets a default size from the font.
+pub const BOX_FLAG_MARKER_IMAGE: u8 = 4;
+
 /// Compact 32-byte CSS layout box stored inside [`BoxTree`].
 #[derive(Clone, Copy, Debug)]
 pub struct BoxNode {
@@ -182,6 +186,13 @@ impl BoxNode {
     #[inline]
     pub const fn is_outside_marker(&self) -> bool {
         self.flags & BOX_FLAG_OUTSIDE_MARKER != 0
+    }
+
+    /// Whether this box is the image of a list marker. Inside markers count too, because the
+    /// image has the same natural size on either side of the item's edge.
+    #[inline]
+    pub const fn is_marker_image(&self) -> bool {
+        self.flags & BOX_FLAG_MARKER_IMAGE != 0
     }
 }
 
@@ -374,8 +385,8 @@ impl BoxTree {
             .insert(id, PseudoSource { origin, pseudo });
     }
 
-    /// The pseudo-element whose principal box is `id`. Bare text boxes (markers, and text of a
-    /// `display: contents` pseudo) are not one: they have no background, border or effects.
+    /// The pseudo-element whose principal box is `id`. Bare text boxes (text markers, and text of
+    /// a `display: contents` pseudo) are not one: they have no background, border or effects.
     pub fn pseudo_box(&self, id: BoxId) -> Option<PseudoSource> {
         let source = self.pseudo_sources.get(&id)?;
         let is_text = self.get(id)?.kind == BoxKind::Text;
@@ -504,8 +515,8 @@ impl BoxTree {
         self.len() == 0
     }
 
-    /// Whether `other` has the same box kinds, node ids, sibling links and outside-marker text:
-    /// cached list items hold their marker, whose counter text no DOM dirty bit tracks.
+    /// Whether `other` has the same box kinds, node ids, sibling links and list markers: cached
+    /// list items hold their marker, whose counter text or image size no DOM dirty bit tracks.
     pub fn same_structure(&self, other: &BoxTree) -> bool {
         if self.len() != other.len() {
             return false;
@@ -532,6 +543,9 @@ impl BoxTree {
             if (a.is_outside_marker() || b.is_outside_marker())
                 && (a.flags != b.flags || self.synthetic_text_of(a) != other.synthetic_text_of(b))
             {
+                return false;
+            }
+            if a.is_marker_image() && self.meta_of(a) != other.meta_of(b) {
                 return false;
             }
             let mut a_child = a.first_child;

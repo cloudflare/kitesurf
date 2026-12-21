@@ -116,11 +116,42 @@ fn resolve_replaced_size_inner(
     }
 }
 
+/// A marker image without natural dimensions is as big as a bullet: its default size, which its
+/// aspect ratio has to fit in, is a square of half the font's ascent.
+pub(crate) fn marker_image_metadata(
+    meta: BoxMetadata,
+    style: &BoxStyle,
+    fonts: &wave_text::fonts::FontRegistry,
+) -> BoxMetadata {
+    let metrics = super::inline::style_font_metrics(fonts, style);
+    let side = metrics.ascent.round() * 0.5;
+    let ratio = meta.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
+    let (width, height) = match (meta.natural_width, meta.natural_height) {
+        (Some(width), Some(height)) => (width, height),
+        (Some(width), None) => (width, ratio.map_or(side, |r| width / r)),
+        (None, Some(height)) => (ratio.map_or(side, |r| height * r), height),
+        (None, None) => {
+            let ratio = ratio.unwrap_or(1.0);
+            (side.min(side * ratio), side.min(side / ratio))
+        }
+    };
+    BoxMetadata {
+        natural_width: Some(width),
+        natural_height: Some(height),
+        aspect_ratio: None,
+        ..meta
+    }
+}
+
 pub(crate) fn control_metadata(
     ctx: &mut LayoutCtx<'_>,
     node: &crate::box_tree::BoxNode,
 ) -> BoxMetadata {
     let mut meta = *ctx.boxes.meta_of(node);
+    if node.is_marker_image() {
+        let style = ctx.boxes.style_by_id(node.style_id);
+        return marker_image_metadata(meta, style, &ctx.text.fonts);
+    }
     if !meta.is_form_control {
         return meta;
     }

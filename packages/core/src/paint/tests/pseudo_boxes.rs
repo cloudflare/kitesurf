@@ -204,6 +204,15 @@ fn image_backgrounds_and_masks_load_for_pseudos() {
 }
 
 #[test]
+fn a_pseudo_background_uses_an_image_that_an_img_loaded() {
+    let url = format!("data:image/png;base64,{GREEN_1X1}");
+    let sized = "display:block;width:40px;height:20px";
+    let rule = format!("#a::before{{content:'';{sized};background:url({url})}}");
+    let img = format!("<img src='{url}' style='display:none'>");
+    assert_eq!(inked(&pixels(&dom(&page("", &rule, &img)))), 800);
+}
+
+#[test]
 fn a_restyled_pseudo_box_matches_a_fresh_page() {
     let html = |class: &str| {
         format!(

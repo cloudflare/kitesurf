@@ -2142,6 +2142,35 @@ fn extract_image_layer(
             fixed_viewport,
         )
     };
+    image_layer(image, node, current, provider, geometry)
+}
+
+/// The image of a list marker, which fills `rect`. It is a background layer because both draw
+/// any CSS image, while replaced content only draws the image that belongs to an element.
+pub fn extract_marker_image_layer(
+    item: &ComputedValues,
+    node: NodeId,
+    rect: PhysicalRect,
+    current: &AbsoluteColor,
+    provider: Option<&dyn PaintResourceProvider>,
+) -> Option<BackgroundLayer> {
+    let image = &item.get_list().list_style_image;
+    image_layer(image, Some(node), current, provider, |_| LayerGeometry {
+        paint_rect: rect,
+        tile_size: [rect.width, rect.height],
+        tile_position: [rect.x, rect.y],
+        repeat: [false, false],
+        clip: ClipShape::Rect(rect),
+    })
+}
+
+fn image_layer(
+    image: &Image,
+    node: Option<NodeId>,
+    current: &AbsoluteColor,
+    provider: Option<&dyn PaintResourceProvider>,
+    geometry: impl Fn(IntrinsicSize) -> LayerGeometry,
+) -> Option<BackgroundLayer> {
     match image {
         Image::None => None,
         Image::Url(url) => {
