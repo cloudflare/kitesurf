@@ -315,7 +315,6 @@ fn verify_ext(
         | ExtOp::TypeOf
         | ExtOp::ToObject
         | ExtOp::ToPropertyKey
-        | ExtOp::CopyDataProps
         | ExtOp::SetHomeObject
         | ExtOp::Await => {
             check_reg2(arg0 as u8, b0, max)?;
@@ -345,7 +344,7 @@ fn verify_ext(
             check_reg3(arg0 as u8, b0, b1, max)?;
             check_reg(b2, max)?;
         }
-        ExtOp::DeleteElem | ExtOp::SetProto | ExtOp::DefineComputedProp => {
+        ExtOp::DeleteElem | ExtOp::SetProto | ExtOp::CopyDataProps | ExtOp::DefineComputedProp => {
             check_reg3(arg0 as u8, b0, b1, max)?;
             if op == ExtOp::DefineComputedProp {
                 check_reg(b2, max)?;

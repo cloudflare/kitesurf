@@ -4,6 +4,10 @@
 
 use super::{FLAG_EXTENSIBLE, ObjectId, ObjectKind, PropertyFlags, ShapeId, Vm, read_own_slot};
 
+pub(super) fn excludes(vm: &Vm, set: Option<ObjectId>, atom: crate::atom::Atom) -> bool {
+    set.is_some_and(|id| crate::builtins::object::own_entry(vm, id, atom).is_some())
+}
+
 pub(super) fn copy_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool {
     let src = vm.heap.header(source);
     let mut dst = vm.heap.header(dest);

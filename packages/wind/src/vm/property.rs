@@ -784,8 +784,10 @@ pub(crate) fn copy_data_properties(
     host: &mut dyn HostHooks<Vm>,
     dest: Value,
     source: Value,
+    excluded: Option<Value>,
 ) -> Result<(), JsError> {
     use crate::builtins::reflect::{is_proxy, object_get_own_descriptor, object_own_keys};
+    let excluded = excluded.and_then(Value::as_object);
     let Some(dest_id) = dest.as_object() else {
         return Err(type_error("not an object"));
     };
@@ -795,6 +797,9 @@ pub(crate) fn copy_data_properties(
         vm.charge_work(u64::from(len) * 8)?;
         for index in 0..len {
             let atom = vm.atoms.intern(&index.to_string());
+            if spread::excludes(vm, excluded, atom) {
+                continue;
+            }
             let value = Value::from_string(vm.heap.strings.slice(text, index, 1));
             define_data_property(vm, host, dest_id, atom, value, flags)?;
         }
@@ -803,7 +808,7 @@ pub(crate) fn copy_data_properties(
     let Some(id) = source.as_object() else {
         return Ok(());
     };
-    if spread::copy_plain(vm, dest_id, id) {
+    if excluded.is_none() && spread::copy_plain(vm, dest_id, id) {
         return Ok(());
     }
     let exotic = is_proxy(vm, id) || vm.heap.header(id).kind == ObjectKind::Host;
@@ -816,6 +821,9 @@ pub(crate) fn copy_data_properties(
         // Only the list of keys is a snapshot, not their descriptors.
         for key in keys {
             let atom = super::ops::value_to_atom(vm, host, key)?;
+            if spread::excludes(vm, excluded, atom) {
+                continue;
+            }
             let Some(desc) = object_get_own_descriptor(vm, host, source, atom)? else {
                 continue;
             };

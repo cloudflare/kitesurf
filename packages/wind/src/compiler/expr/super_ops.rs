@@ -33,60 +33,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(crate) fn emit_get_named_prop(
-        &mut self,
-        dst: u8,
-        obj: u8,
-        name: &str,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let atom = self.atoms.intern(name);
-        if let Some(slot) = self.reusable_ic_slot(atom) {
-            self.emit_abc(Opcode::GetPropIc, dst, obj, slot, span);
-            return Ok(());
-        }
-        let mark = self.temp_mark();
-        let key = self.alloc_temp(span)?;
-        self.emit_atom_key_const(atom, key, span)?;
-        self.emit_abc(Opcode::GetElem, dst, obj, key, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    fn emit_global_method_call(
-        &mut self,
-        global: &str,
-        method: &str,
-        dst: u8,
-        args: &[u8],
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let argc = args.len() as u8;
-        let base = self.alloc_temps(2 + u16::from(argc), span)?;
-        let obj = self.alloc_temp(span)?;
-        self.emit_load_named_global(obj, global, span)?;
-        self.emit_get_named_prop(base, obj, method, span)?;
-        self.emit_undefined(base + 1, span);
-        for (index, &arg) in args.iter().enumerate() {
-            self.emit_mov(base + 2 + index as u8, arg, span);
-        }
-        self.emit_abc(Opcode::Call, base, argc, 0, span);
-        self.emit_mov(dst, base, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    fn emit_object_call(
-        &mut self,
-        method: &str,
-        dst: u8,
-        args: &[u8],
-        span: Span,
-    ) -> Result<(), JsError> {
-        self.emit_global_method_call("Object", method, dst, args, span)
-    }
-
     pub(crate) fn emit_raise_type_error(&mut self, span: Span) -> Result<(), JsError> {
         self.emit_throw_named_error("TypeError", span)
     }
@@ -403,60 +349,31 @@ impl<'a> Compiler<'a> {
         excluded: &[ExcludedKey],
         span: Span,
     ) -> Result<u8, JsError> {
-        let mark = self.temp_mark();
-        let src = self.alloc_temp(span)?;
-        self.emit_mov(src, source, span);
-        self.emit_ext(ExtOp::ToObject, src as u16, src as u32, span);
         let rest = self.alloc_temp(span)?;
         self.emit_abx(Opcode::NewObject, rest, 0, span);
-        let keys = self.alloc_temp(span)?;
-        self.emit_global_method_call("Reflect", "ownKeys", keys, &[src], span)?;
-        let length = self.alloc_temp(span)?;
-        self.emit_get_named_prop(length, keys, "length", span)?;
-        let index = self.alloc_temp(span)?;
-        self.emit_number(index, 0.0, span)?;
-        let cond = self.alloc_temp(span)?;
-        let key = self.alloc_temp(span)?;
-        let desc = self.alloc_temp(span)?;
-        let undef = self.alloc_temp(span)?;
-        self.emit_load_prim(PrimKind::Undefined, undef, span);
-        let enumerable = self.alloc_temp(span)?;
-        let value = self.alloc_temp(span)?;
-        let loop_label = self.new_label();
-        let done_label = self.new_label();
-        self.bind_label(loop_label);
-        self.emit_abc(Opcode::Lt, cond, index, length, span);
-        self.emit_jmp_if_false_label(cond, done_label, span);
-        self.emit_abc(Opcode::GetElem, key, keys, index, span);
-        let skip = self.new_label();
-        for item in excluded {
-            let mark2 = self.temp_mark();
-            let lit = match item {
-                ExcludedKey::Atom(atom) => {
-                    let lit = self.alloc_temp(span)?;
-                    self.emit_atom_key_const(*atom, lit, span)?;
-                    lit
-                }
-                ExcludedKey::Reg(reg) => *reg,
-            };
-            let cmp = self.alloc_temp(span)?;
-            self.emit_abc(Opcode::StrictEq, cmp, key, lit, span);
-            self.emit_jmp_if_true_label(cmp, skip, span);
-            self.free_temps(mark2);
+        let mark = self.temp_mark();
+        let mut payload = u32::from(source);
+        if !excluded.is_empty() {
+            // A pattern can exclude more names than fit in a register window.
+            // This private set only needs own keys, so each key doubles as its value.
+            let set = self.alloc_temp(span)?;
+            self.emit_abx(Opcode::NewObject, set, 0, span);
+            let literal = self.alloc_temp(span)?;
+            for item in excluded {
+                let key = match *item {
+                    ExcludedKey::Atom(atom) => {
+                        self.emit_atom_key_const(atom, literal, span)?;
+                        literal
+                    }
+                    ExcludedKey::Reg(reg) => reg,
+                };
+                let data = u32::from(set) | (u32::from(key) << 8) | (u32::from(key) << 16);
+                self.emit_ext(ExtOp::DefineComputedProp, 0, data, span);
+            }
+            payload |= u32::from(set) << 8;
         }
-        self.emit_object_call("getOwnPropertyDescriptor", desc, &[src, key], span)?;
-        let cmp = self.alloc_temp(span)?;
-        self.emit_abc(Opcode::StrictEq, cmp, desc, undef, span);
-        self.emit_jmp_if_true_label(cmp, skip, span);
-        self.emit_get_named_prop(enumerable, desc, "enumerable", span)?;
-        self.emit_jmp_if_false_label(enumerable, skip, span);
-        self.emit_abc(Opcode::GetElem, value, src, key, span);
-        self.emit_abc(Opcode::SetElem, rest, key, value, span);
-        self.bind_label(skip);
-        self.emit_abci(Opcode::AddIntImm, index, index, 1, span);
-        self.emit_jmp_label(loop_label, span);
-        self.bind_label(done_label);
-        let _ = mark;
+        self.emit_ext(ExtOp::CopyDataProps, u16::from(rest), payload, span);
+        self.free_temps(mark);
         Ok(rest)
     }
 

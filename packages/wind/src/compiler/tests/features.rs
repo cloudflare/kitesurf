@@ -338,6 +338,54 @@ fn upvalue_capture_chains_through_three_levels() {
 }
 
 #[test]
+fn object_rest_uses_intrinsics_and_defines_own_data() {
+    let source = r#"
+        var log = [], marker = {};
+        var src = { ["__proto__"]: marker, x: 1, y: 2 };
+        Object.defineProperty(Object.prototype, "y", { set(v) { log.push("setter"); } });
+        Reflect.ownKeys = function () { log.push("keys"); return []; };
+        Object.getOwnPropertyDescriptor = function () { log.push("desc"); };
+        var { x, ...r } = src;
+        [x, r.y, r.__proto__ === marker, Object.getPrototypeOf(r) === Object.prototype,
+         Object.hasOwn(r, "y"), log.length].join()
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "1,2,true,true,true,0");
+}
+
+#[test]
+fn object_rest_excludes_before_descriptor_lookup_and_rechecks_after_getters() {
+    let source = r#"
+        var log = [], s = Symbol(), k = { [Symbol.toPrimitive]() { log.push("key"); return s; } };
+        var data = { [s]: 7, get a() { delete this.b; return 1; }, b: 2 };
+        var p = new Proxy(data, {
+            getOwnPropertyDescriptor(o, name) {
+                log.push(name === s ? "symbol" : name);
+                return Reflect.getOwnPropertyDescriptor(o, name);
+            }
+        });
+        var v, r;
+        ({ [k]: v, ...r } = p);
+        [v, r.a, Object.hasOwn(r, "b"), Object.hasOwn(r, s), log.join()].join("|")
+    "#;
+    assert_eq!(
+        crate::eval_fresh(source).unwrap(),
+        "7|1|false|false|key,a,b"
+    );
+}
+
+#[test]
+fn object_rest_keeps_string_units_and_rejects_null() {
+    let source = r#"
+        var { 0: first, ...r } = "abc";
+        var { ...whole } = "xyz";
+        var error = "";
+        try { ({ ...r } = null); } catch (e) { error = e.name; }
+        [Object.keys(r).join(), r[1], r[2], whole[0], error].join("|")
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "1,2|b|c|x|TypeError");
+}
+
+#[test]
 fn module_compiles_and_verifies() {
     let (chunks, id) = compile_module_source(
         "import def from 'm.js'; export const y = 1; export default function f() {} await y;",
