@@ -327,10 +327,10 @@ pub fn format_counter_value(value: i32, style: CounterStyleKind) -> String {
         CounterStyleKind::UpperAlpha => alpha(value, b'A'),
         CounterStyleKind::LowerGreek => greek_lower(value),
         CounterStyleKind::Armenian => {
-            additive(value, &ARMENIAN_TABLE).unwrap_or_else(|| value.to_string())
+            additive(value, 9999, &ARMENIAN_TABLE).unwrap_or_else(|| value.to_string())
         }
         CounterStyleKind::Georgian => {
-            additive(value, &GEORGIAN_TABLE).unwrap_or_else(|| value.to_string())
+            additive(value, 19_999, &GEORGIAN_TABLE).unwrap_or_else(|| value.to_string())
         }
         CounterStyleKind::Disc => "\u{2022}".to_owned(),
         CounterStyleKind::Circle => "\u{25E6}".to_owned(),
@@ -380,7 +380,8 @@ const ARMENIAN_TABLE: [(i32, &str); 36] = [
     (1, "Ա"),
 ];
 
-const GEORGIAN_TABLE: [(i32, &str); 36] = [
+const GEORGIAN_TABLE: [(i32, &str); 37] = [
+    (10_000, "ჵ"),
     (9000, "ჰ"),
     (8000, "ჯ"),
     (7000, "ჴ"),
@@ -395,7 +396,7 @@ const GEORGIAN_TABLE: [(i32, &str); 36] = [
     (700, "ღ"),
     (600, "ქ"),
     (500, "ფ"),
-    (400, "უ"),
+    (400, "ჳ"),
     (300, "ტ"),
     (200, "ს"),
     (100, "რ"),
@@ -424,8 +425,8 @@ const GREEK_TABLE: [char; 24] = [
     'υ', 'φ', 'χ', 'ψ', 'ω',
 ];
 
-fn additive(value: i32, table: &[(i32, &str)]) -> Option<String> {
-    if !(1..=9999).contains(&value) {
+fn additive(value: i32, max: i32, table: &[(i32, &str)]) -> Option<String> {
+    if !(1..=max).contains(&value) {
         return None;
     }
     let mut remaining = value;
@@ -533,6 +534,10 @@ mod tests {
         assert_eq!(format_counter_value(10_000, Style::Armenian), "10000");
         assert_eq!(format_counter_value(2, Style::Georgian), "ბ");
         assert_eq!(format_counter_value(10, Style::Georgian), "ი");
+        assert_eq!(format_counter_value(400, Style::Georgian), "ჳ");
+        assert_eq!(format_counter_value(10_000, Style::Georgian), "ჵ");
+        assert_eq!(format_counter_value(19_999, Style::Georgian), "ჵჰშჟთ");
+        assert_eq!(format_counter_value(20_000, Style::Georgian), "20000");
         assert_eq!(format_counter_value(24, Style::LowerGreek), "ω");
         assert_eq!(format_counter_value(25, Style::LowerGreek), "αα");
         assert_eq!(format_counter_value(0, Style::LowerGreek), "0");
