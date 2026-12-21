@@ -7,24 +7,24 @@
 use style::counter_style::CounterStyle;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
-use style::values::computed::{Content, Quotes};
+use style::values::computed::{Content, Image, Quotes};
 use crate::counters::{format_marker, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle};
 use crate::counters::CounterStyleAliases;
 use wave_dom::element::{ElementData, FormControlState, ReplacedData};
 use wave_dom::flat_tree::{flat_children, flat_parent, for_each_flat_child, light_children};
-use wave_dom::{Document, NodeId, NodeKind};
+use wave_dom::{Document, NaturalSize, NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
 use markup5ever::{local_name, LocalName};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::box_tree::{
     is_inline_level_box, BoxKind, BoxMetadata, BoxNode, BoxTree, StyleId,
-    BOX_FLAG_INLINE_DOM_DIRECT, BOX_FLAG_OUTSIDE_MARKER,
+    BOX_FLAG_INLINE_DOM_DIRECT, BOX_FLAG_MARKER_IMAGE, BOX_FLAG_OUTSIDE_MARKER,
 };
+use crate::geometry::LogicalEdges;
 use crate::style_extract::{
     extract_box_style, BorderCollapse, BoxStyle, ContentPiece, DisplayMode, FlexDirection,
-    FloatSide, LengthPct, LengthPctAuto, ListStyleType, PositionKind, TextAlign,
-    VerticalAlign,
+    FloatSide, LengthPct, LengthPctAuto, ListStyleType, PositionKind, TextAlign, VerticalAlign,
 };
 use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
@@ -36,6 +36,7 @@ const RANGE_WIDTH: f32 = 129.0;
 const RANGE_HEIGHT_EM: f32 = 1.3;
 const SELECT_SIZE: (f32, f32) = (120.0, 21.0);
 const BUTTON_SIZE: (f32, f32) = (60.0, 21.0);
+const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text, inside and outside.
 const MAX_BOX_DEPTH: usize = 256;
 const MAX_FALLBACK_RULES: usize = 256;
 const MAX_RULE_MATCHES: usize = 4096;
@@ -1136,7 +1137,7 @@ impl Builder<'_> {
         }
         let mut ops = computed
             .as_deref()
-            .map(marker_counter_ops)
+            .map(|marker| marker_counter_ops(self.doc, marker))
             .unwrap_or_default();
         if !ops.is_empty() {
             self.resolve_reversed_starts(node, &mut ops);
@@ -1146,32 +1147,42 @@ impl Builder<'_> {
             .as_deref()
             .zip(marker_pseudo.as_ref())
             .and_then(|(cv, marker)| self.eval_content(marker, cv.get_quotes()));
-        let symbol = match content {
-            Some(_) => None,
-            None => symbol_list_style(&marker_style),
+        let (image, symbol) = match content {
+            Some(_) => (None, None),
+            None => (
+                self.doc
+                    .with_computed_style(node, |cv| marker_image_size(self.doc, cv))
+                    .flatten(),
+                symbol_list_style(&marker_style),
+            ),
         };
         let ordinal = self.counters.value("list-item");
         let text = content.or_else(|| format_marker(&marker_style, ordinal));
         if !ops.is_empty() {
             self.counters.exit_pseudo();
         }
-        let Some(mut text) = text.filter(|text| !text.is_empty()) else {
+        let mut text = text.unwrap_or_default();
+        if image.is_none() && text.is_empty() {
             return;
-        };
+        }
         let base_style = match marker_pseudo {
             Some(marker) => self.tree.push_style(marker),
             None => style,
         };
         let text_style = self.text_style_for(base_style);
-        let marker_text_style = if inside {
-            text_style
+        let marker = if let Some(image) = image {
+            self.alloc_marker_image(image, text_style, inside)
         } else {
-            if symbol.is_some() {
-                text.truncate(text.trim_end().len());
-            }
-            self.outside_marker_style(text_style, symbol)
+            let marker_text_style = if inside {
+                text_style
+            } else {
+                if symbol.is_some() {
+                    text.truncate(text.trim_end().len());
+                }
+                self.outside_marker_style(text_style, symbol)
+            };
+            self.tree.alloc_synthetic_text(text, marker_text_style)
         };
-        let marker = self.tree.alloc_synthetic_text(text, marker_text_style);
         if !inside {
             if let Some(node) = self.tree.get_mut(marker) {
                 node.flags |= BOX_FLAG_OUTSIDE_MARKER;
@@ -1204,6 +1215,37 @@ impl Builder<'_> {
         style.text_indent = LengthPct::Px(0.0);
         style.list_style_type = symbol.unwrap_or(ListStyleType::None);
         self.tree.push_style(style)
+    }
+
+    /// The image is a replaced box so that line layout stands it on the baseline. Its end margin
+    /// is the gap before the item's text, which stays when the marker is inside.
+    fn alloc_marker_image(&mut self, natural: NaturalSize, base: StyleId, inside: bool) -> BoxId {
+        let (display, position) = if inside {
+            (DisplayMode::InlineBlock, PositionKind::Static)
+        } else {
+            (DisplayMode::Block, PositionKind::Absolute)
+        };
+        let mut style = BoxStyle::inherited_for_anonymous(self.tree.style_by_id(base), display);
+        style.position = position;
+        let gap = LogicalEdges {
+            inline_end: IMAGE_MARKER_GAP,
+            ..LogicalEdges::default()
+        }
+        .to_physical(style.writing_mode, style.direction);
+        style.margin = [gap.top, gap.right, gap.bottom, gap.left].map(LengthPctAuto::Px);
+        style.list_style_type = ListStyleType::None;
+        let style_id = self.tree.push_style(style);
+        let mut node = BoxNode::new(BoxKind::Replaced, None, style_id);
+        node.flags = BOX_FLAG_MARKER_IMAGE;
+        node.extra_idx = self.tree.push_meta(BoxMetadata {
+            natural_width: natural.width,
+            natural_height: natural.height,
+            aspect_ratio: natural.aspect_ratio,
+            col_span: 1,
+            row_span: 1,
+            ..BoxMetadata::default()
+        });
+        self.tree.alloc_box(node)
     }
 
     fn box_kind(&self, id: BoxId) -> Option<BoxKind> {
@@ -1583,6 +1625,16 @@ fn symbol_list_style(marker: &MarkerStyle) -> Option<ListStyleType> {
     }
 }
 
+/// Natural size of the image that replaces the marker text of a list item with this style.
+/// `None` falls back to `list-style-type`: no image, or one still loading, failed or unsupported.
+fn marker_image_size(doc: &Document, item: &ComputedValues) -> Option<NaturalSize> {
+    match &item.get_list().list_style_image {
+        Image::Url(url) => doc.marker_image_size(url.url()?.as_str()),
+        Image::Gradient(_) | Image::Image(_) => Some(NaturalSize::default()),
+        _ => None,
+    }
+}
+
 fn marker_style_from_box(value: ListStyleType) -> MarkerStyle {
     let kind = match value {
         ListStyleType::None => return MarkerStyle::None,
@@ -1751,7 +1803,7 @@ fn scan_pseudo_decls(
 ) {
     let ops = if pseudo.is_marker() {
         doc.probe_pseudo_style(node, pseudo)
-            .map(|cv| marker_counter_ops(&cv))
+            .map(|cv| marker_counter_ops(doc, &cv))
             .unwrap_or_default()
     } else {
         let Some(el) = doc.element(node) else {
@@ -1960,11 +2012,14 @@ fn counter_ops_from_computed(computed: &style::properties::ComputedValues) -> Ve
 }
 
 /// Counter operations of a `::marker` style, empty when the marker is not generated:
-/// `content: none`, or `content: normal` with no `list-style-type` to render.
-fn marker_counter_ops(marker: &ComputedValues) -> Vec<CounterOp> {
+/// `content: none`, or `content: normal` with no `list-style-type` or image to render.
+fn marker_counter_ops(doc: &Document, marker: &ComputedValues) -> Vec<CounterOp> {
     let generated = match marker.get_content() {
         Content::None => false,
-        Content::Normal => !matches!(marker.get_list().list_style_type.0, CounterStyle::None),
+        Content::Normal => {
+            !matches!(marker.get_list().list_style_type.0, CounterStyle::None)
+                || marker_image_size(doc, marker).is_some()
+        }
         Content::Items(_) => true,
     };
     if !generated {
@@ -3106,6 +3161,61 @@ mod tests {
         let tree = build_box_tree(&doc);
         let x = box_for(&tree, &doc, "x");
         assert_eq!(child_texts(&tree, &doc, x), ["item"]);
+    }
+
+    fn image_list(rules: &str, is_loaded: bool) -> (Document, BoxTree) {
+        let url = "https://test.example/a.png";
+        let mut doc = parse_doc(&format!(
+            "<style>ol{{list-style:none url({url})}} {rules}</style>\
+             <ol><li id=\"a\">x</li><li id=\"b\">x</li><li id=\"c\">x</li></ol>"
+        ));
+        if is_loaded {
+            let size = NaturalSize {
+                width: Some(8.0),
+                height: Some(8.0),
+                aspect_ratio: None,
+            };
+            assert!(doc.set_marker_image_size(url, size));
+        }
+        doc.resolve_styles();
+        let tree = build_box_tree(&doc);
+        (doc, tree)
+    }
+
+    #[test]
+    fn a_loaded_marker_image_replaces_only_a_normal_marker() {
+        let kinds = |rules: &str, is_loaded: bool| {
+            let (doc, tree) = image_list(rules, is_loaded);
+            child_kinds(&tree, box_for(&tree, &doc, "a"))
+        };
+        assert_eq!(kinds("", true), [BoxKind::Replaced, BoxKind::Text]);
+        assert_eq!(kinds("", false), [BoxKind::Text], "only the item's text");
+        let square = "ol{list-style-type:square}";
+        assert_eq!(kinds(square, true), [BoxKind::Replaced, BoxKind::Text]);
+        assert_eq!(kinds(square, false), [BoxKind::Text, BoxKind::Text]);
+        let content = "#a::marker{content:\"M \"}";
+        assert_eq!(kinds(content, true), [BoxKind::Text, BoxKind::Text]);
+        assert_eq!(kinds("#a::marker{content:none}", true), [BoxKind::Text]);
+
+        let (doc, tree) = image_list("ol{list-style-position:inside}", true);
+        let marker = expect_child(&tree, box_for(&tree, &doc, "a"), BoxKind::Replaced);
+        let node = tree.get(marker).expect("marker box");
+        assert!(node.is_marker_image() && !node.is_outside_marker());
+        let source = tree.pseudo_box(marker).expect("paint finds the item by it");
+        assert_eq!(source.origin, find_by_id(&doc, "a"));
+    }
+
+    #[test]
+    fn marker_counters_count_only_images_that_have_loaded() {
+        let rules = "ol{counter-reset:reversed(n)} li::marker{counter-increment:n -1}\
+                     li::after{content:counter(n)}";
+        let numbers = |is_loaded: bool| {
+            let (doc, tree) = image_list(rules, is_loaded);
+            ["a", "b", "c"].map(|id| subtree_text(&tree, &doc, id).replace('x', ""))
+        };
+        assert_eq!(numbers(true), ["3", "2", "1"]);
+        let [a, b, c] = numbers(false);
+        assert!(a == b && b == c, "no marker counts: {a} {b} {c}");
     }
 
     #[test]

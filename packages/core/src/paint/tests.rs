@@ -18,6 +18,7 @@ mod gradient_interpolation;
 mod ink_rect;
 mod inline_block_border;
 mod inline_span_background;
+mod marker_images;
 mod negative_z_index_body_bg;
 mod page_box_pending_style;
 mod paint_damage;
