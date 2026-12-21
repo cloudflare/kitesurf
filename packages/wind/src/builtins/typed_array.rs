@@ -215,7 +215,7 @@ fn ta_iter_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _: &[Val
         let parts = ta_checked(vm, target)?;
         let index_atom = Atom::from_symbol(TA_ITER_INDEX);
         let index_value = get_property(vm, host, this, index_atom)?;
-        let index = to_index(vm, index_value)?;
+        let index = to_index(vm, host, index_value)?;
         if index >= parts.view.length {
             set_property(vm, host, this, target_atom, Value::UNDEFINED, false)?;
             return make_iter_result(vm, host, Value::UNDEFINED, true);
@@ -467,7 +467,7 @@ fn ta_callback(
                     let key = Value::from_number(f64::from(index));
                     let mapped = vm.call_value(callback, this_arg, &[value, key, this], host)?;
                     vm.root_temp(mapped);
-                    set_result_element(vm, result, index, mapped)?;
+                    set_result_element(vm, host, result, index, mapped)?;
                 }
                 Ok(result)
             }
@@ -494,7 +494,7 @@ fn ta_callback(
                 )?;
                 vm.root_temp(result);
                 for (index, &value) in kept.iter().enumerate() {
-                    set_result_element(vm, result, index as u32, value)?;
+                    set_result_element(vm, host, result, index as u32, value)?;
                 }
                 Ok(result)
             }
