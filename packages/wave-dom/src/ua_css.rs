@@ -77,7 +77,9 @@ button, select { box-sizing: border-box; }
 input, textarea { box-sizing: content-box; }
 textarea { white-space: pre-wrap; }
 img, svg, canvas, video, iframe, embed, object { display: inline; }
+iframe { border: 2px inset; }
 svg:not(:root) { overflow: hidden; }
+::placeholder { color: #757575; }
 rp { display: none; }
 rt { font-size: 50%; }
 [dir="ltr" i], [dir="rtl" i], [dir="auto" i] { unicode-bidi: isolate; }

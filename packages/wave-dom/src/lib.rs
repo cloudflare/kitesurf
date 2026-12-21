@@ -43,6 +43,7 @@ use style::invalidation::element::restyle_hints::RestyleHint;
 use style::media_queries::{MediaList, MediaType};
 use style::parser::ParserContext;
 pub use style::selector_parser::SelectorImpl;
+use style::selector_parser::PseudoElement;
 use style::shared_lock::{Locked, SharedRwLock};
 use style::stylesheets::{
     AllowImportRules, CssRule, DocumentStyleSheet, FontFaceRule, Namespaces, Origin, Stylesheet,
@@ -2964,7 +2965,8 @@ impl Document {
         Some(&mut el.ensure_rare().replaced)
     }
 
-    fn default_form_control_state(&self, node: NodeId) -> Option<FormControlState> {
+    /// Synthesize the default form-control state from DOM attributes.
+    pub fn default_form_control_state(&self, node: NodeId) -> Option<FormControlState> {
         let el = self.element(node)?;
         if !el.ns.is_html() {
             return None;
@@ -5395,6 +5397,27 @@ impl Document {
         f: impl FnOnce(&style::properties::ComputedValues) -> R,
     ) -> Option<R> {
         stylo_bridge::with_computed_style(self, node, f)
+    }
+
+    /// Resolve a lazy pseudo-element style for `node` against current DOM state.
+    pub fn pseudo_style(
+        &self,
+        node: NodeId,
+        pseudo: PseudoElement,
+    ) -> Option<ServoArc<style::properties::ComputedValues>> {
+        let primary = stylo_bridge::computed_style(self, node)?;
+        let guard = self.shared_lock.read();
+        let guards = style::shared_lock::StylesheetGuards::same(&guard);
+        let _doc_guard = stylo_bridge::DocGuard::set(self);
+        self.stylist.lazily_compute_pseudo_element_style(
+            &guards,
+            stylo_bridge::WaveNode::new(node),
+            &pseudo,
+            style::stylist::RuleInclusion::All,
+            &primary,
+            false,
+            None,
+        )
     }
 
     /// Parse a selector list for DOM queries.
