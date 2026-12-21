@@ -775,6 +775,13 @@ fn begin_effect_scope<S: PaintSink>(
         if foreign_anchor {
             spec.transform = None;
         }
+        // The root element has no backdrop to filter, and a backdrop layer here would clip
+        // the canvas background, which paints inside this scope, to the root's border box.
+        if !spec.backdrop_filters.is_empty()
+            && doc.links(node).and_then(|links| links.parent) == Some(doc.root())
+        {
+            spec.backdrop_filters.clear();
+        }
         let singular = spec
             .transform
             .is_some_and(style_extract::transform_is_singular);
@@ -2000,6 +2007,7 @@ mod tests {
         layers: Vec<(BlendModeKind, f32)>,
         layer_filters: Vec<Vec<FilterOp>>,
         layer_clips: Vec<Option<ClipShape>>,
+        backdrop_filters: Vec<Vec<FilterOp>>,
         clips: Vec<ClipShape>,
         transforms: Vec<[f64; 6]>,
         scroll: (f32, f32),
@@ -2048,6 +2056,13 @@ mod tests {
         }
         fn pop_layer(&mut self) {
             self.events.push("/layer".into());
+        }
+        fn push_backdrop_filter(&mut self, _clip: ClipShape, filters: &[FilterOp]) {
+            self.backdrop_filters.push(filters.to_vec());
+            self.events.push("backdrop".into());
+        }
+        fn pop_backdrop_filter(&mut self) {
+            self.events.push("/backdrop".into());
         }
         fn set_viewport_scroll(&mut self, scroll_x: f32, scroll_y: f32) {
             self.scroll = (scroll_x, scroll_y);
@@ -3155,6 +3170,20 @@ mod tests {
             has_pair,
             "outer and inner inline filters must compose: {:?}",
             sink.layer_filters
+        );
+    }
+
+    #[test]
+    fn root_backdrop_filter_is_ignored() {
+        let sink = paint_html(
+            "<!doctype html><html style='background:rgb(0,128,0);backdrop-filter:invert(1)'>\
+             <body><div style='width:10px;height:10px;backdrop-filter:blur(2px)'></div>\
+             </body></html>",
+            viewport(),
+        );
+        assert_eq!(
+            sink.backdrop_filters,
+            vec![vec![FilterOp::GaussianBlur(2.0)]]
         );
     }
 
