@@ -965,9 +965,10 @@ impl Builder<'_> {
         if style.display == DisplayMode::None || style.content_none() {
             return;
         }
-        let Some(kind) = BoxKind::from_display(style.display) else {
+        let kind = BoxKind::from_display(style.display);
+        if kind.is_none() && style.display != DisplayMode::Contents {
             return;
-        };
+        }
         let mut ops = self.pseudo_counter_ops(node, pseudo);
         {
             let doc = self.doc;
@@ -1004,6 +1005,16 @@ impl Builder<'_> {
             },
         };
         let Some(content) = content else {
+            self.counters.exit_pseudo();
+            return;
+        };
+        let Some(kind) = kind else {
+            if !content.is_empty() {
+                let inherited = BoxStyle::inherited_for_anonymous(&style, DisplayMode::Inline);
+                let text_style = self.tree.push_style(inherited);
+                let text = self.tree.alloc_synthetic_text(content, text_style);
+                self.child_stack.push(text);
+            }
             self.counters.exit_pseudo();
             return;
         };
@@ -2846,6 +2857,29 @@ mod tests {
         collect(&tree, &doc, wrap, &mut texts);
         assert_eq!(texts.first().copied(), Some("B"), "texts={texts:?}");
         assert_eq!(texts.last().copied(), Some("A"), "texts={texts:?}");
+    }
+
+    #[test]
+    fn display_contents_pseudo_content_joins_the_parent_flow() {
+        let doc = parse_resolved(
+            "<style>#host::before{display:contents;content:\"P\";border:100px solid red}\
+             #host::after{display:contents;content:\"S\"}</style>\
+             <div id=\"host\" style=\"display:block\">A<span>S</span></div>",
+        );
+        let tree = build_box_tree(&doc);
+        let host = box_for(&tree, &doc, "host");
+        assert_eq!(
+            child_kinds(&tree, host),
+            [BoxKind::Text, BoxKind::Text, BoxKind::Inline, BoxKind::Text]
+        );
+        assert_eq!(child_texts(&tree, &doc, host), ["P", "A", "S"]);
+        let generated = tree.children(host).next().expect("generated text");
+        let style = tree.style(generated).expect("generated text style");
+        assert_eq!(
+            style.border, [0.0; 4],
+            "the pseudo's own box properties do not apply"
+        );
+        assert_eq!(tree.pseudo_origin(generated), None);
     }
 
     #[test]
