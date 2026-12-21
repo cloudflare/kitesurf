@@ -66,6 +66,27 @@ fn a_block_keeps_its_positioned_inline_offset_parent() {
 }
 
 #[test]
+fn vertical_inline_offsets_use_the_physical_run_dimensions() {
+    for mode in ["vertical-lr", "vertical-rl"] {
+        let html = format!(
+            r#"<!doctype html><div style="writing-mode:{mode};height:180px;line-height:24px">
+            <br><span id="text">Test</span></div>"#
+        );
+        let dom = DomHandle::new(&html, "https://example.test/");
+        dom.resolve_layout();
+        let id = query_selector_id(&dom, "#text");
+        let (_, _, width, height) = dom.test_bounding_rect(id);
+        let metrics = dom.offset_metrics_for(id).unwrap();
+        assert!(width > 0.0 && height > 0.0);
+        assert_eq!(
+            (metrics.width, metrics.height),
+            (f64::from(width), f64::from(height)),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
 fn a_fixed_box_returns_the_ancestor_that_establishes_its_containing_block() {
     for (label, declaration) in CONTAINING_BLOCKS {
         let html = fixed_in_ancestor(declaration);
