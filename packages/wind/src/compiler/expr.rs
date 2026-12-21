@@ -120,7 +120,7 @@ impl<'a> Compiler<'a> {
         reg: u8,
         span: Span,
     ) {
-        if needs_tdz && kind.is_lexical() && at < init_pos {
+        if needs_tdz && kind.has_tdz() && at < init_pos {
             self.emit_check_tdz(reg, span);
         }
     }
@@ -187,7 +187,7 @@ impl<'a> Compiler<'a> {
                     return self.emit_plain_const(dst, value, span);
                 }
                 self.emit_abx(Opcode::GetUpval, dst, index, span);
-                if needs_tdz && kind.is_lexical() && at < init_pos {
+                if needs_tdz && kind.has_tdz() && at < init_pos {
                     self.emit_check_tdz(dst, span);
                 }
             }

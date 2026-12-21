@@ -300,6 +300,24 @@ fn tdz_check_only_on_use_before_init() {
     assert_eq!(tdz_bad, 1, "pre-init use must check TDZ");
 }
 
+fn tdz_checks(body: &ChunkBody) -> usize {
+    let mut count = 0;
+    for word in body.code.windows(2) {
+        if decode_op(word[0]) == Opcode::Ext && decode_a(word[0]) == ExtOp::CheckTdz as u8 {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[test]
+fn parameter_tdz_checks_only_names_read_before_their_parameter() {
+    let source = "function prior(a, b = a, ...c) { return b; } function later(a = b, b) {}";
+    let (chunks, atoms) = compile_chunks(source);
+    assert_eq!(tdz_checks(body_named(&chunks, &atoms, "prior")), 0);
+    assert_eq!(tdz_checks(body_named(&chunks, &atoms, "later")), 1);
+}
+
 #[test]
 fn eval_and_with_poison_only_their_own_function() {
     let source = r#"
