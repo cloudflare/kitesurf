@@ -312,3 +312,20 @@ fn reclaim_atoms_preserves_live_global_namespace_keys() {
     let got = call(&mut r.vm, instance_fn);
     assert_eq!(as_text(&r.vm, got), "static-ns");
 }
+
+#[test]
+fn module_class_computed_key_await_evaluates_eagerly_under_defer() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "dep",
+        "export class C { static [await Promise.resolve('k')]() { return 'v'; } }\
+        globalThis.order = (globalThis.order || '') + 'dep:' + C.k() + ';';",
+    );
+    l.source(
+        "entry",
+        "import defer * as ns from './dep';\
+        globalThis.order = (globalThis.order || '') + 'entry;';",
+    );
+    load_typed(&mut rt, &mut r, &mut l, "entry", None);
+    assert_eq!(eval_text(&mut r, "order"), "dep:v;entry;");
+}

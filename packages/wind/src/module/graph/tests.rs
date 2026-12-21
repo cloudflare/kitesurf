@@ -222,3 +222,58 @@ fn await_using_marks_module_async_and_eager_under_defer() {
     assert_eq!(h.1, vec![d]);
     assert!(h.0.is_empty());
 }
+
+#[test]
+fn class_computed_key_await_marks_module_async() {
+    let mut atoms = AtomTable::new();
+    let tla = [
+        "class C { [await 'k']() {} }",
+        "class C { static get [await 'k']() { return 1; } }",
+        "class C { set [await 'k'](v) {} }",
+        "class C { static [await 'k'] = 1; }",
+        "class C { accessor [await 'k'] = 1; }",
+        "export class C { [await 'k']; }",
+        "export default class { static async *[await 'k']() {} }",
+        "const C = class { [await 'k']() {} };",
+        "{ class C { [`${await 'k'}`]() {} } }",
+        "class C extends class { [await 'k']() {} } {}",
+        "class C { [class { static [await 'k'] = 1; }.name]() {} }",
+    ];
+    for src in tla {
+        assert!(info(src, &mut atoms).has_tla, "{src}");
+    }
+    let sync = [
+        "class C { ['k']() {} static #p = 1; }",
+        "class C { async m() { await 0; } }",
+        "class C { static async [Symbol.iterator]() { await 0; } }",
+        "class C { f = async () => await 0; }",
+        "class C { async m() { class D { [await 0]() {} } } }",
+        "class C { static f = async () => { class D { [await 0]() {} } }; }",
+        "class C { static { (async () => { await 0; })(); } }",
+        "class C { [async () => { await 0; }]() {} }",
+        "class C extends f(async () => { await 0; }) {}",
+    ];
+    for src in sync {
+        assert!(!info(src, &mut atoms).has_tla, "{src}");
+    }
+    let (g, _, entry) = setup(
+        vec![
+            (
+                "entry",
+                None,
+                r#"import defer * as ns from "d";export{ns};"#,
+            ),
+            ("d", None, "export class C { static [await 'k'] = 1; }"),
+        ],
+        "entry",
+    );
+    let d = g.lookup_module("d", None).unwrap();
+    g.link(entry).unwrap();
+    let mut h = H(Vec::new(), Vec::new());
+    assert_eq!(
+        g.evaluate(entry, &mut h).unwrap(),
+        ModuleStatus::EvaluatingAsync
+    );
+    assert_eq!(h.1, vec![d]);
+    assert!(h.0.is_empty());
+}
