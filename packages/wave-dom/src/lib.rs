@@ -1481,6 +1481,13 @@ impl Document {
             links.flags |= NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY;
         }
         self.propagate_descendant_flags(slot, NODE_STYLE_DESCENDANT_DIRTY);
+        if self.is_auto_dir_scope(slot) {
+            if let Some(assigned) = self.slot_assignments.get(&slot).cloned() {
+                for id in assigned {
+                    self.mark_style_subtree_dirty(id);
+                }
+            }
+        }
     }
 
     fn mark_sibling_subtrees_dirty(&mut self, node: NodeId) {
@@ -1527,6 +1534,9 @@ impl Document {
             self.mark_style_subtree_dirty(root);
             return;
         }
+        if self.has_shadow_roots() {
+            self.mark_shadow_roots_dirty_for(node);
+        }
         if let Some(&slot) = self.assigned_slot.get(&node) {
             self.mark_slot_style_path_dirty(slot);
         }
@@ -1541,10 +1551,10 @@ impl Document {
                 self.mark_slot_style_path_dirty(slot);
             }
             self.mark_node_dirty(id, true, false);
+            if self.is_auto_dir_scope(id) {
+                self.mark_style_subtree_dirty(id);
+            }
             if sibling_selector {
-                if self.is_auto_dir_scope(id) {
-                    self.mark_style_subtree_dirty(id);
-                }
                 self.mark_sibling_subtrees_dirty(id);
             }
             ancestor = self.next_ancestor_for_dirty(id);
@@ -1779,12 +1789,14 @@ impl Document {
     fn mark_child_list_change(&mut self, parent: NodeId, changed: std::ops::Range<usize>) {
         self.restyle_for_child_list_change(parent, changed);
         if self.is_auto_dir_scope(parent) {
+            self.mark_style_subtree_dirty(parent);
             self.mark_sibling_subtrees_dirty(parent);
         }
         let mut ancestor = self.next_ancestor_for_dirty(parent);
         while let Some(id) = ancestor {
             self.mark_node_dirty(id, true, false);
             if self.is_auto_dir_scope(id) {
+                self.mark_style_subtree_dirty(id);
                 self.mark_sibling_subtrees_dirty(id);
             }
             ancestor = self.next_ancestor_for_dirty(id);
@@ -2430,6 +2442,7 @@ impl Document {
             None
         };
         let is_contenteditable = ns == NamespaceId::None && local == local_name!("contenteditable");
+        let is_dir = ns == NamespaceId::None && local == local_name!("dir");
         let is_html = self.is_html_element(node);
         let was_contenteditable = is_contenteditable
             && is_html
@@ -2489,6 +2502,9 @@ impl Document {
         self.refresh_element_state(node);
         self.mark_node_dirty(node, true, true);
         self.mark_style_change_at(node);
+        if is_dir {
+            self.mark_style_subtree_dirty(node);
+        }
         if is_option_selected {
             if !had_selected {
                 self.select_on_option_selected_added(node);
@@ -2579,6 +2595,7 @@ impl Document {
             None
         };
         let is_style = ns == NamespaceId::None && local == &markup5ever::local_name!("style");
+        let is_dir = ns == NamespaceId::None && local == &local_name!("dir");
         let is_contenteditable =
             ns == NamespaceId::None && local == &local_name!("contenteditable");
         let is_html = self.is_html_element(node);
@@ -2624,6 +2641,9 @@ impl Document {
         self.refresh_element_state(node);
         self.mark_node_dirty(node, true, true);
         self.mark_style_change_at(node);
+        if is_dir {
+            self.mark_style_subtree_dirty(node);
+        }
         if is_option_selected {
             self.select_on_option_selected_removed(node);
         } else {
@@ -6585,7 +6605,11 @@ fn cached_ua_sheets() -> &'static CachedUaSheets {
             ServoArc::new(sheet)
         };
         let base = build(ua_css::HTML_UA_CSS);
-        let scripting = build(ua_css::SCRIPTING_UA_CSS);
+        let scripting_css = format!(
+            "@namespace url(http://www.w3.org/1999/xhtml);\n{}",
+            ua_css::SCRIPTING_UA_CSS
+        );
+        let scripting = build(&scripting_css);
         let quirks = build(ua_css::QUIRKS_UA_CSS);
         CachedUaSheets {
             lock,

@@ -62,14 +62,14 @@ use style::thread_state::{self, ThreadState};
 use style::traversal::{recalc_style_at, resolve_style, DomTraversal};
 use style::traversal_flags::TraversalFlags;
 use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
-use style::values::computed::{CSSPixelLength, Length};
+use style::values::computed::{ContainerType, CSSPixelLength, Length};
 use style::values::specified::font::QueryFontMetricsFlags;
 use style::values::{AtomIdent, AtomString};
 use style::Atom;
 use stylo_dom::ElementState;
 
 use crate::element::{
-    ElementData, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_PART, EL_HAS_PRES_HINTS,
+    ElementData, FormControlState, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_PART, EL_HAS_PRES_HINTS,
     EL_HAS_STYLE_ATTR, EL_IS_LINK,
 };
 use crate::{Damage, Document, NodeId, NodeKind, SelectorImpl, SelectorList};
@@ -406,24 +406,10 @@ impl<'a> WaveNode<'a> {
         let doc = self.doc();
         let mut cur = Some(self.node_id());
         while let Some(id) = cur {
-            let el = doc.element(id);
-            let is_html = el.is_some_and(|el| el.ns.is_html());
-            let value = is_html.then(|| doc.attr(id, &local_name!("dir"))).flatten();
-            if let Some(value) = value {
-                let value = value.trim();
-                if value.eq_ignore_ascii_case("ltr") {
-                    return Some("ltr");
-                }
-                if value.eq_ignore_ascii_case("rtl") {
-                    return Some("rtl");
-                }
-                if value.eq_ignore_ascii_case("auto") {
-                    return Some(auto_direction(doc, id).unwrap_or("ltr"));
-                }
-            } else if is_html && el.is_some_and(|el| &*el.local_name == "bdi") {
-                return Some(auto_direction(doc, id).unwrap_or("ltr"));
+            if let Some(dir) = own_dir(doc, id) {
+                return Some(dir);
             }
-            cur = crate::flat_tree::flat_parent(doc, id);
+            cur = directionality_parent(doc, id);
         }
         None
     }
@@ -473,6 +459,11 @@ impl<'a> WaveNode<'a> {
                         css.push(';');
                     }
                 }
+            }
+        }
+        if matches!(name, "img" | "video" | "iframe") {
+            if let Some((width, height)) = html_aspect_ratio_attrs(doc, node) {
+                css.push_str(&format!("aspect-ratio:auto {width}/{height};"));
             }
         }
         if matches!(
@@ -608,6 +599,25 @@ impl<'a> WaveNode<'a> {
     }
 }
 
+fn html_aspect_ratio_attrs(doc: &Document, node: NodeId) -> Option<(u64, u64)> {
+    let width = doc
+        .attr(node, &local_name!("width"))
+        .and_then(parse_positive_integer_attr)?;
+    let height = doc
+        .attr(node, &local_name!("height"))
+        .and_then(parse_positive_integer_attr)?;
+    Some((width, height))
+}
+
+fn parse_positive_integer_attr(raw: &str) -> Option<u64> {
+    let value = raw.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: u64 = value.parse().ok()?;
+    (parsed > 0).then_some(parsed)
+}
+
 fn validate_html_dimension(raw: &str) -> Option<String> {
     let value = raw.trim();
     if value.is_empty()
@@ -706,8 +716,23 @@ fn table_cellpadding_for(doc: &Document, node: NodeId) -> Option<&str> {
     None
 }
 
+fn directionality_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
+    let parent = doc.links(node)?.parent?;
+    match doc.links(parent)?.kind {
+        NodeKind::ShadowRoot => doc.shadow_root_data(parent).map(|data| data.host),
+        NodeKind::Element => Some(parent),
+        _ => None,
+    }
+}
+
 fn strong_char_dir(ch: char) -> Option<&'static str> {
     let code = ch as u32;
+    if code == 0x200E {
+        return Some("ltr");
+    }
+    if matches!(code, 0x061C | 0x200F) {
+        return Some("rtl");
+    }
     let rtl = matches!(
         code,
         0x0590..=0x08FF
@@ -760,11 +785,17 @@ fn should_skip_auto_descendant(doc: &Document, node: NodeId) -> bool {
     let Some(el) = doc.element(node) else {
         return false;
     };
-    if doc.attr(node, &local_name!("dir")).is_some() {
-        return true;
-    }
     if !el.ns.is_html() {
         return false;
+    }
+    if let Some(value) = doc.attr(node, &local_name!("dir")) {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("ltr")
+            || value.eq_ignore_ascii_case("rtl")
+            || value.eq_ignore_ascii_case("auto")
+        {
+            return true;
+        }
     }
     let name: &str = &el.local_name;
     ["bdi", "script", "style", "textarea"]
@@ -774,14 +805,6 @@ fn should_skip_auto_descendant(doc: &Document, node: NodeId) -> bool {
 
 fn init_auto_frame(doc: &Document, node: NodeId) -> AutoFrame {
     if doc.has_shadow_roots() {
-        if let Some(shadow) = doc.element(node).and_then(|el| el.shadow_root()) {
-            return AutoFrame {
-                node,
-                next_child: doc.links(shadow).and_then(|links| links.first_child),
-                assigned_index: 0,
-                mode: AUTO_FRAME_LIGHT,
-            };
-        }
         let is_slot = doc
             .element(node)
             .is_some_and(|el| el.ns.is_html() && &*el.local_name == "slot");
@@ -807,16 +830,16 @@ fn init_auto_frame(doc: &Document, node: NodeId) -> AutoFrame {
     }
 }
 
-fn next_auto_child(doc: &Document, frame: &mut AutoFrame) -> Option<NodeId> {
+fn next_auto_child(doc: &Document, frame: &mut AutoFrame) -> Option<(NodeId, bool)> {
     if frame.mode == AUTO_FRAME_ASSIGNED {
         let nodes = doc.slot_assignments.get(&frame.node)?;
         let id = *nodes.get(frame.assigned_index)?;
         frame.assigned_index += 1;
-        return Some(id);
+        return Some((id, true));
     }
     let id = frame.next_child?;
     frame.next_child = doc.links(id).and_then(|links| links.next_sibling);
-    Some(id)
+    Some((id, false))
 }
 
 fn lookup_auto_dir_cache(node: NodeId) -> AutoCacheLookup {
@@ -836,6 +859,12 @@ fn cache_auto_dir_ancestors(stack: &[AutoFrame], dir: &'static str) {
     });
 }
 
+fn cache_auto_dir_if(caching: bool, stack: &[AutoFrame], dir: &'static str) {
+    if caching {
+        cache_auto_dir_ancestors(stack, dir);
+    }
+}
+
 fn visit_auto_child(
     doc: &Document,
     child: NodeId,
@@ -853,17 +882,110 @@ fn visit_auto_child(
     None
 }
 
+fn input_auto_direction_associated(raw: Option<&str>) -> bool {
+    let Some(value) = raw else {
+        return true;
+    };
+    let value = value.trim();
+    const EXCLUDED: &[&str] = &[
+        "date",
+        "month",
+        "week",
+        "time",
+        "datetime-local",
+        "number",
+        "range",
+        "color",
+        "checkbox",
+        "radio",
+        "file",
+        "image",
+    ];
+    !EXCLUDED.iter().any(|kind| value.eq_ignore_ascii_case(kind))
+}
+
 fn compute_input_auto_direction(doc: &Document, node: NodeId) -> Option<Option<&'static str>> {
     let el = doc.element(node)?;
-    if !(el.ns.is_html() && &*el.local_name == "input") {
+    if !el.ns.is_html() {
         return None;
     }
-    let input_type = doc.attr(node, &local_name!("type"));
-    if !crate::is_text_like_input_type(input_type) {
-        return Some(None);
+    let name: &str = &el.local_name;
+    if name == "input" {
+        let input_type = doc.attr(node, &local_name!("type"));
+        if !input_auto_direction_associated(input_type) {
+            return Some(Some("ltr"));
+        }
+        let dir = match doc.form_control_state(node) {
+            Some(FormControlState::TextInput {
+                value,
+                value_dirty: true,
+                ..
+            }) => value.chars().find_map(strong_char_dir),
+            _ => doc
+                .attr(node, &local_name!("value"))
+                .and_then(|value| value.chars().find_map(strong_char_dir)),
+        };
+        return Some(Some(dir.unwrap_or("ltr")));
     }
-    let value = doc.attr(node, &local_name!("value"))?;
-    Some(value.chars().find_map(strong_char_dir))
+    if name == "textarea" {
+        let live = match doc.form_control_state(node) {
+            Some(FormControlState::TextArea {
+                value,
+                value_dirty: true,
+                ..
+            }) => Some(value.as_str()),
+            _ => None,
+        };
+        let dir = match live {
+            Some(value) => value.chars().find_map(strong_char_dir),
+            None => crate::flat_tree::text_content(doc, node)
+                .chars()
+                .find_map(strong_char_dir),
+        };
+        return Some(Some(dir.unwrap_or("ltr")));
+    }
+    None
+}
+
+fn own_dir(doc: &Document, id: NodeId) -> Option<&'static str> {
+    let el = doc.element(id)?;
+    if !el.ns.is_html() {
+        return None;
+    }
+    if let Some(value) = doc.attr(id, &local_name!("dir")) {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("ltr") {
+            return Some("ltr");
+        }
+        if value.eq_ignore_ascii_case("rtl") {
+            return Some("rtl");
+        }
+        if value.eq_ignore_ascii_case("auto") {
+            return Some(auto_direction(doc, id).unwrap_or("ltr"));
+        }
+    }
+    (&*el.local_name == "bdi").then(|| auto_direction(doc, id).unwrap_or("ltr"))
+}
+
+fn element_directionality(doc: &Document, node: NodeId) -> &'static str {
+    let mut cur = Some(node);
+    while let Some(id) = cur {
+        if let Some(dir) = own_dir(doc, id) {
+            return dir;
+        }
+        cur = directionality_parent(doc, id);
+    }
+    "ltr"
+}
+
+fn slot_host_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
+    let el = doc.element(node)?;
+    if !(el.ns.is_html() && &*el.local_name == "slot") {
+        return None;
+    }
+    let shadow = crate::flat_tree::containing_shadow_root(doc, node)?;
+    let host = doc.shadow_root_data(shadow)?.host;
+    Some(element_directionality(doc, host))
 }
 
 fn compute_auto_direction(doc: &Document, root: NodeId, caching: bool) -> Option<&'static str> {
@@ -881,7 +1003,7 @@ fn compute_auto_direction(doc: &Document, root: NodeId, caching: bool) -> Option
                 };
                 next_auto_child(doc, frame)
             };
-            let Some(child) = next else {
+            let Some((child, from_assigned)) = next else {
                 let Some(frame) = stack.pop() else {
                     break None;
                 };
@@ -907,6 +1029,12 @@ fn compute_auto_direction(doc: &Document, root: NodeId, caching: bool) -> Option
                 Some(NodeKind::Element) => {
                     if should_skip_auto_descendant(doc, child) {
                         continue;
+                    }
+                    if !from_assigned {
+                        if let Some(dir) = slot_host_direction(doc, child) {
+                            cache_auto_dir_if(caching, &stack, dir);
+                            break Some(dir);
+                        }
                     }
                     if let Some(hit) = visit_auto_child(doc, child, caching, &mut stack) {
                         if let Some(dir) = hit {
@@ -1494,14 +1622,14 @@ impl<'doc> TElement for WaveNode<'doc> {
         let key = AnimationSetKey::new_for_non_pseudo(self.opaque());
         context.animations.has_active_animations_or_transitions(&key)
     }
-    fn has_css_animations(&self, context: &SharedStyleContext, _pseudo_element: Option<PseudoElement>) -> bool {
+    fn has_css_animations(&self, context: &SharedStyleContext, pseudo_element: Option<PseudoElement>) -> bool {
         if !self.may_have_animations() { return false; }
-        let key = AnimationSetKey::new_for_non_pseudo(self.opaque());
+        let key = AnimationSetKey::new(self.opaque(), pseudo_element);
         context.animations.has_active_animations(&key)
     }
-    fn has_css_transitions(&self, context: &SharedStyleContext, _pseudo_element: Option<PseudoElement>) -> bool {
+    fn has_css_transitions(&self, context: &SharedStyleContext, pseudo_element: Option<PseudoElement>) -> bool {
         if !self.may_have_animations() { return false; }
-        let key = AnimationSetKey::new_for_non_pseudo(self.opaque());
+        let key = AnimationSetKey::new(self.opaque(), pseudo_element);
         context.animations.has_active_transitions(&key)
     }
     #[inline] fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
@@ -1604,11 +1732,29 @@ impl<'doc> TElement for WaveNode<'doc> {
         if display.is_contents() {
             return euclid::default::Size2D::new(None, None);
         }
-        let (width, height) = self.doc().container_size(self.node_id()).unwrap_or((0.0, 0.0));
-        euclid::default::Size2D::new(
-            Some(app_units::Au::from_f32_px(width.max(0.0))),
-            Some(app_units::Au::from_f32_px(height.max(0.0))),
-        )
+        let doc = self.doc();
+        let node = self.node_id();
+        let (width, height) = doc.container_size(node).unwrap_or((0.0, 0.0));
+        let width_au = app_units::Au::from_f32_px(width.max(0.0));
+        let height_au = app_units::Au::from_f32_px(height.max(0.0));
+        let container_type = doc.with_computed_style(node, |cv| *cv.get_box().get_container_type());
+        match container_type {
+            Some(kind) if kind.intersects(ContainerType::SIZE) => {
+                euclid::default::Size2D::new(Some(width_au), Some(height_au))
+            }
+            Some(kind) if kind.intersects(ContainerType::INLINE_SIZE) => {
+                let horizontal = doc
+                    .with_computed_style(node, |cv| cv.writing_mode.is_horizontal())
+                    .unwrap_or(true);
+                if horizontal {
+                    euclid::default::Size2D::new(Some(width_au), None)
+                } else {
+                    euclid::default::Size2D::new(None, Some(height_au))
+                }
+            }
+            Some(_) => euclid::default::Size2D::new(None, None),
+            None => euclid::default::Size2D::new(Some(width_au), Some(height_au)),
+        }
     }
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {
         self.element()

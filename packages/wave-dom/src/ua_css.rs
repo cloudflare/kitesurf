@@ -77,6 +77,9 @@ button, select { box-sizing: border-box; }
 input, textarea { box-sizing: content-box; }
 textarea { white-space: pre-wrap; }
 img, svg, canvas, video, iframe, embed, object { display: inline; }
+svg:not(:root) { overflow: hidden; }
+rp { display: none; }
+rt { font-size: 50%; }
 [dir="ltr" i], [dir="rtl" i], [dir="auto" i] { unicode-bidi: isolate; }
 bdo, bdo[dir] { unicode-bidi: isolate-override; }
 address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend,
