@@ -636,7 +636,7 @@ impl<'a> Compiler<'a> {
             PropAst::Method { key, kind, func } => {
                 let mark = self.temp_mark();
                 let value_reg = self.alloc_temp(span)?;
-                self.compile_closure_into(*func, value_reg, span)?;
+                self.compile_closure_flags(*func, value_reg, ChunkFlags::METHOD, span)?;
                 let result = self.emit_method_define(obj, *key, *kind, value_reg, span);
                 self.free_temps(mark);
                 result

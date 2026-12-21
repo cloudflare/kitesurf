@@ -168,7 +168,8 @@ pub(crate) fn closure_is_constructor(vm: &Vm, id: ObjectId) -> bool {
             .map(|cell| cell.value);
         return target.is_some_and(|value| value_is_constructor(vm, value));
     }
-    const NON_CTOR: u16 = ChunkFlags::ARROW | ChunkFlags::GENERATOR | ChunkFlags::ASYNC;
+    const NON_CTOR: u16 =
+        ChunkFlags::ARROW | ChunkFlags::GENERATOR | ChunkFlags::ASYNC | ChunkFlags::METHOD;
     flags.0 & NON_CTOR == 0 && (header.flags & FLAG_CTOR != 0 || flags.0 & CTOR_FLAGS == 0)
 }
 pub(crate) fn value_is_constructor(vm: &Vm, value: Value) -> bool {

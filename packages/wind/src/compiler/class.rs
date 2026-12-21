@@ -290,8 +290,7 @@ impl<'a> Compiler<'a> {
                     .unwrap_or(FieldKey::Literal(prop_key));
                 let mark = self.temp_mark();
                 let value = self.alloc_temp(span)?;
-                let child_id =
-                    self.compile_child_function(func, self.cur, ChunkFlags::CONSTRUCTOR)?;
+                let child_id = self.compile_child_function(func, self.cur, ChunkFlags::METHOD)?;
                 let needs_binding =
                     matches!((prop_key, kind), (PropKey::Private(_), MethodKind::Method))
                         && self.chunk_uses_private_env(child_id);

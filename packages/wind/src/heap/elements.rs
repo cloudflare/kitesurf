@@ -148,6 +148,13 @@ impl ElementsKind {
                 }
                 return;
             }
+            Self::Sparse(map) => {
+                map.insert(index, value);
+                if index >= map.length() {
+                    map.set_length(index.saturating_add(1));
+                }
+                return;
+            }
             _ => {}
         }
         self.set_slow(index, value);
@@ -196,6 +203,13 @@ impl ElementsKind {
     }
 
     fn set_sparse(&mut self, index: u32, value: Value) {
+        if let Self::Sparse(map) = self {
+            map.insert(index, value);
+            if index >= map.length() {
+                map.set_length(index.saturating_add(1));
+            }
+            return;
+        }
         let length = self.len().max(index.saturating_add(1));
         let old = core::mem::replace(self, Self::Empty);
         let mut next = old.into_sparse(length);
@@ -232,7 +246,9 @@ impl ElementsKind {
                 }
             }
             Self::Sparse(mut old) => {
-                old.entries.retain(|key, _| *key < length);
+                if length < old.length {
+                    old.entries.retain(|key, _| *key < length);
+                }
                 old.length = length;
                 return Self::Sparse(old);
             }

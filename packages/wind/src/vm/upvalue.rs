@@ -248,6 +248,7 @@ pub(crate) fn create_closure(
         );
     }
     let skip_proto = child_flags.has(crate::compiler::bytecode::ChunkFlags::ARROW)
+        || child_flags.has(crate::compiler::bytecode::ChunkFlags::METHOD)
         || child_flags.has(crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR)
         || child_flags.has(crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR);
     if !skip_proto {

@@ -54,7 +54,8 @@ fn closure_constructible(vm: &Vm, header: ObjHeader) -> bool {
         .and_then(|data| data.chunk)
         .and_then(|chunk| vm.chunks.get(chunk))
         .and_then(|entry| entry.as_resident());
-    let non_ctor = ChunkFlags::ARROW | ChunkFlags::GENERATOR | ChunkFlags::ASYNC;
+    let non_ctor =
+        ChunkFlags::ARROW | ChunkFlags::GENERATOR | ChunkFlags::ASYNC | ChunkFlags::METHOD;
     header.flags & FLAG_NON_CONSTRUCTIBLE == 0 && body.is_some_and(|b| b.flags.0 & non_ctor == 0)
 }
 fn callable_target(vm: &Vm, value: Value, construct: bool) -> bool {

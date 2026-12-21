@@ -629,6 +629,15 @@ mod tests {
         assert_eq!(run("var o = {}; Object.defineProperty(o, 'x', {get: function() { return 9; }}); o.x"), "9");
     }
     #[test]
+    fn methods_are_non_constructible_without_own_prototype() {
+        assert_eq!(run("Object.getOwnPropertyDescriptor(({ m() {} }).m, 'prototype') === undefined"), "true");
+        assert_eq!(run("Object.getOwnPropertyDescriptor(function(){}, 'prototype').writable"), "true");
+        assert_eq!(run("Object.getOwnPropertyDescriptor(function* g(){}, 'prototype') !== undefined"), "true");
+        assert_eq!(run("Object.getOwnPropertyDescriptor((class C { m() {} }).prototype.m, 'prototype') === undefined"), "true");
+        assert_eq!(run("Object.getOwnPropertyDescriptor(({ get x() { return 1; } }), 'x').get.hasOwnProperty('prototype')"), "false");
+        assert_eq!(run("(() => { try { new ({ m() {} }).m(); return false; } catch (e) { return e instanceof TypeError; } })()"), "true");
+    }
+    #[test]
     fn symbol_and_function_builtins() {
         assert_eq!(run("var s = Symbol('hi'); Symbol.prototype.toString.call(s) + ':' + Object.getOwnPropertyDescriptor(Symbol.prototype, 'description').get.call(s)"), "Symbol(hi):hi");
         assert_eq!(run("Symbol.prototype.toString.call(Symbol())"), "Symbol()");

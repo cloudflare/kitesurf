@@ -395,7 +395,8 @@ pub(super) fn get_on_object(
         let value = proxy::proxy_get(vm, host, id, atom, recv)?;
         return Ok(Some((Some(value), None)));
     }
-    if header.kind == ObjectKind::Closure && atom_text_is(vm, atom, "prototype") && !closure_has_prototype(vm, header) {
+    let proto_closure = header.kind == ObjectKind::Closure && atom_text_is(vm, atom, "prototype");
+    if proto_closure && !closure_has_prototype(vm, header) {
         return Ok(Some((None, header.proto)));
     }
     if header.kind == ObjectKind::TypedArray
@@ -821,9 +822,8 @@ fn host_enumerable_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, header: ObjHe
 fn closure_has_prototype(vm: &mut Vm, header: ObjHeader) -> bool {
     if header.flags & crate::builtins::FLAG_NON_CONSTRUCTIBLE != 0 { return false; }
     let Some(flags) = vm.heap.closures.get_raw(header.payload as u32).and_then(|data| data.chunk).and_then(|chunk| vm.chunks.get(chunk)).and_then(|entry| entry.as_resident()).map(|body| body.flags.0) else { return false; };
-    const BOUND: u16 = 1 << 15; const NON_CTOR: u16 = crate::compiler::bytecode::ChunkFlags::ARROW | crate::compiler::bytecode::ChunkFlags::ASYNC; const CTORS: u16 = crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR | crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR;
-    if flags & (BOUND | NON_CTOR) != 0 { return false; }
-    if flags & CTORS != 0 { return header.flags & crate::heap::FLAG_CTOR != 0; } true
+    const BOUND: u16 = 1 << 15; const NON_CTOR: u16 = crate::compiler::bytecode::ChunkFlags::ARROW | crate::compiler::bytecode::ChunkFlags::ASYNC | crate::compiler::bytecode::ChunkFlags::METHOD; const CTORS: u16 = crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR | crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR;
+    flags & (BOUND | NON_CTOR) == 0 && (flags & CTORS == 0 || header.flags & crate::heap::FLAG_CTOR != 0)
 }
 #[rustfmt::skip]
 fn materialize_function_prototype(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> Result<Value, JsError> {

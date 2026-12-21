@@ -155,7 +155,13 @@ impl SinglePass<'_> {
             let mspan = Span::new(mstart, self.cur.start);
             let method_mark = self.temp_mark();
             let value = self.alloc_temp()?;
-            let child = self.compile_function_chunk(parent, Atom::INVALID, true, 0, mspan)?;
+            let child = self.compile_function_chunk(
+                parent,
+                Atom::INVALID,
+                true,
+                ChunkFlags::METHOD,
+                mspan,
+            )?;
             self.emit_new_closure(parent, value, child, mspan)?;
             let idx = self.chunk_atom_idx(key)?;
             let payload = u32::from(proto) | (u32::from(value) << 8) | (u32::from(idx) << 16);

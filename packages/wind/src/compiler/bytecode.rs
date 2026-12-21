@@ -468,6 +468,8 @@ impl ChunkFlags {
     pub const HAS_DYNAMIC_ENV: u16 = 1 << 6;
     pub const NEEDS_ARGUMENTS: u16 = 1 << 7;
     pub const HAS_RUN: u16 = 1 << 8;
+    /// Concise method or accessor: non-constructible and no own prototype.
+    pub const METHOD: u16 = 1 << 9;
 
     /// Returns `true` when `flag` is set.
     #[inline]

@@ -119,6 +119,7 @@ pub(super) fn is_constructor(vm: &Vm, value: Value) -> bool {
             if body.flags.has(ChunkFlags::ARROW)
                 || body.flags.has(ChunkFlags::GENERATOR)
                 || body.flags.has(ChunkFlags::ASYNC)
+                || body.flags.has(ChunkFlags::METHOD)
             {
                 return false;
             }
