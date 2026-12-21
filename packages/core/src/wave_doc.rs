@@ -17,10 +17,9 @@ use style::font_face::{
 };
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::{ComputedValues, NonCustomPropertyId, PropertyDeclarationId};
-use style::selector_parser::PseudoElement;
 use url::Url;
 use wave_dom::element::{ImageResourceState, NamespaceId, ReplacedData, SvgSnapshot};
-use wave_dom::{Damage, Document, NaturalSize, NodeId, NodeKind, Viewport};
+use wave_dom::{Damage, Document, NaturalSize, NodeId, NodeKind, Viewport, BOX_PSEUDOS};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::style_extract::{
     extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry,
@@ -727,9 +726,7 @@ impl WaveDoc {
                 continue;
             }
             if let Some(style) = self.dom.computed_style(id) {
-                let before = eager_pseudo_style(&self.dom, id, &PseudoElement::Before);
-                let after = eager_pseudo_style(&self.dom, id, &PseudoElement::After);
-                old_styles.push((id, style, before, after));
+                old_styles.push((id, style, box_pseudo_styles(&self.dom, id)));
             } else {
                 has_untracked_mutation = true;
             }
@@ -756,14 +753,15 @@ impl WaveDoc {
         let mut paint_nodes = Vec::new();
         let mut ink_nodes = Vec::new();
         let mut layout_style_changed = svg_changed || marker_images_changed;
-        for (id, old, old_before, old_after) in old_styles {
+        for (id, old, old_pseudos) in old_styles {
             let Some(new) = self.dom.computed_style(id) else {
                 continue;
             };
-            let new_before = eager_pseudo_style(&self.dom, id, &PseudoElement::Before);
-            let new_after = eager_pseudo_style(&self.dom, id, &PseudoElement::After);
-            if pseudo_style_changed(old_before.as_deref(), new_before.as_deref())
-                || pseudo_style_changed(old_after.as_deref(), new_after.as_deref())
+            let new_pseudos = box_pseudo_styles(&self.dom, id);
+            if old_pseudos
+                .iter()
+                .zip(&new_pseudos)
+                .any(|(old, new)| pseudo_style_changed(old.as_deref(), new.as_deref()))
             {
                 changed_nodes.push(id);
                 layout_style_changed = true;
@@ -1449,7 +1447,7 @@ impl WaveDoc {
             return;
         };
         let data = el.stylo_data.borrow();
-        for pseudo in [PseudoElement::Before, PseudoElement::After] {
+        for pseudo in BOX_PSEUDOS {
             let Some(cv) = data.styles.pseudos.get(&pseudo) else {
                 continue;
             };
@@ -1458,7 +1456,7 @@ impl WaveDoc {
                 continue;
             }
             let text = pseudo_content_text(&style);
-            if text.is_empty() {
+            if text.is_empty() && !pseudo.is_first_letter() {
                 continue;
             }
             active_text.push_str(&text);
@@ -2447,7 +2445,7 @@ impl WaveDoc {
                 continue;
             };
             let data = el.stylo_data.borrow();
-            for pseudo in [PseudoElement::Before, PseudoElement::After] {
+            for pseudo in BOX_PSEUDOS {
                 if let Some(styles) = data.styles.pseudos.get(&pseudo) {
                     collect_background_urls(styles, &mut urls);
                 }
@@ -3653,16 +3651,16 @@ fn same_style_struct<T: PartialEq>(old: &T, new: &T) -> bool {
     std::ptr::eq(old, new) || old == new
 }
 
-fn eager_pseudo_style(
-    dom: &Document,
-    id: NodeId,
-    pseudo: &PseudoElement,
-) -> Option<style::servo_arc::Arc<ComputedValues>> {
-    let el = dom.element(id)?;
+type PseudoStyles = [Option<style::servo_arc::Arc<ComputedValues>>; BOX_PSEUDOS.len()];
+
+fn box_pseudo_styles(dom: &Document, id: NodeId) -> PseudoStyles {
+    let Some(el) = dom.element(id) else {
+        return PseudoStyles::default();
+    };
     let data = el.stylo_data.borrow();
-    let style = data.styles.pseudos.get(pseudo).cloned();
+    let styles = BOX_PSEUDOS.map(|pseudo| data.styles.pseudos.get(&pseudo).cloned());
     drop(data);
-    style
+    styles
 }
 
 fn pseudo_style_changed(old: Option<&ComputedValues>, new: Option<&ComputedValues>) -> bool {

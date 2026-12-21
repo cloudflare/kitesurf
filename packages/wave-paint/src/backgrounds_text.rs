@@ -727,8 +727,8 @@ fn flat_depth(doc: &Document, node: NodeId) -> usize {
     depth
 }
 
-/// How deep an inline box is nested, since an inner box paints over the boxes around it.
-/// A pseudo-element's box sits one level inside its element.
+/// How deep an inline box is nested, since an inner box paints over the boxes around it. A
+/// pseudo-element's box is one level inside its element, or innermost for a first letter.
 fn decoration_depth(
     ctx: &LinePaintContext<'_>,
     node_id: Option<NodeId>,
@@ -741,7 +741,12 @@ fn decoration_depth(
         return flat_depth(doc, node);
     }
     let source = generated_by.and_then(|id| ctx.provider?.pseudo_box(id));
-    source.map_or(0, |source| flat_depth(doc, source.origin) + 1)
+    source.map_or(0, |source| {
+        if source.pseudo.is_first_letter() {
+            return usize::MAX;
+        }
+        flat_depth(doc, source.origin) + 1
+    })
 }
 
 pub fn paint_line_boxes_with_context<S: PaintSink>(
@@ -846,16 +851,19 @@ fn text_run_effects(
         return Vec::new();
     };
     let run_rect = text_run_rect(ctx, line, item);
-    if let Some(node) = *node_id {
-        return inline_effect_specs(ctx, items, line, node, None, None, Some(run_rect));
-    }
+    let Some(text) = generated else {
+        return node_id.map_or_else(Vec::new, |node| {
+            inline_effect_specs(ctx, items, line, node, None, None, Some(run_rect))
+        });
+    };
     // The box of a pseudo-element with its own fragment already sits in its effect scope.
     // An inline one has no scope, so each of its runs carries the effects.
-    let Some(text) = generated.filter(|text| !text.owns_fragment) else {
+    if text.owns_fragment {
         return Vec::new();
-    };
+    }
     let cv = text.style.as_deref();
-    pseudo_effect_specs(ctx, items, line, text.origin, cv, run_rect)
+    let start = node_id.unwrap_or(text.origin);
+    pseudo_effect_specs(ctx, items, line, start, cv, run_rect)
 }
 
 fn pseudo_effect_specs(
@@ -1251,8 +1259,8 @@ fn fallback_decorations(decoration: Option<TextDecorationSpec>) -> DecorationLis
     decorations
 }
 
-/// The pseudo-element behind text without a DOM node. `style` is `None` when no rule matches
-/// the pseudo, which then paints with what it inherits from `origin`.
+/// The pseudo-element behind generated text or a first letter. `style` is `None` when no rule
+/// matches the pseudo, which then paints with what it inherits from `origin`.
 struct GeneratedText {
     origin: NodeId,
     style: Option<ServoArc<ComputedValues>>,
@@ -1269,9 +1277,9 @@ fn resolve_generated_text(
     let source = provider.generating_pseudo(box_id)?;
     Some(GeneratedText {
         origin: source.origin,
-        style: ctx.doc?.probe_pseudo_style(source.origin, source.pseudo),
+        style: source.style(ctx.doc?),
         is_marker: source.pseudo.is_marker(),
-        owns_fragment: provider.generating_pseudo(frag.box_id).is_some(),
+        owns_fragment: provider.generating_pseudo(frag.box_id) == Some(source),
     })
 }
 
@@ -1284,14 +1292,15 @@ fn generated_text_for<'a>(
     last: &'a mut Option<(BoxId, Option<GeneratedText>)>,
 ) -> Option<&'a GeneratedText> {
     let LineItem::TextRun {
-        node_id: None,
+        node_id,
         generated_by,
         ..
     } = item
     else {
         return None;
     };
-    let box_id = generated_by.unwrap_or(frag.box_id);
+    let own_line = node_id.is_none().then_some(frag.box_id);
+    let box_id = generated_by.or(own_line)?;
     if last.as_ref().is_none_or(|(id, _)| *id != box_id) {
         *last = Some((box_id, resolve_generated_text(ctx, frag, box_id)));
     }
@@ -1374,7 +1383,7 @@ fn resolve_text_run_style(
                 cv.get_inherited_box().visibility,
                 style::values::computed::Visibility::Visible
             ),
-            if node_id.is_none() {
+            if node_id.is_none() || generated.is_some() {
                 generated_text_fill(cv)
             } else {
                 absolute_to_rgba8(&cv.get_inherited_text().color)
@@ -1397,7 +1406,7 @@ fn resolve_text_run_style(
     let mut decorations = DecorationList::new();
     // An inline pseudo-element has no effect scope, so the run applies its opacity. Without a
     // line owner the origin's opacity is already an enclosing scope.
-    let mut below_frag = generated.is_none() || ctx.frag_node.is_some();
+    let mut below_frag = generated.is_none() || node_id.is_some() || ctx.frag_node.is_some();
     let mut is_detached = generated.is_some_and(|text| text.is_marker && text.owns_fragment);
     if let Some(cv) = pseudo_style {
         if generated.is_some_and(|text| !text.owns_fragment) {
@@ -2933,7 +2942,7 @@ mod tests {
         assert!(super::resolve_text_run_style(&ctx, None, &run).is_none());
         ctx.fragment_hidden = false;
         let own_box = BoxId::from_index(0).expect("box id");
-        let provider = PseudoProvider(PseudoSource { origin: heading, pseudo: PseudoElement::Marker }, own_box);
+        let provider = PseudoProvider(PseudoSource { origin: heading, pseudo: PseudoElement::Marker, parent: None }, own_box);
         ctx.provider = Some(&provider);
         ctx.frag_node = None;
         let frag = fragment(FragmentPayload::None);
@@ -2954,7 +2963,7 @@ mod tests {
             *node_id = None;
             *generated_by = Some(own_box);
         }
-        let provider = PseudoProvider(PseudoSource { origin: owner, pseudo }, own_box);
+        let provider = PseudoProvider(PseudoSource { origin: owner, pseudo, parent: None }, own_box);
         let ctx = LinePaintContext {
             doc: Some(&doc), frag_node: in_line_of_owner.then_some(owner), abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,

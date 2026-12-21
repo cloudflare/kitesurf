@@ -6,7 +6,9 @@
 
 use std::mem::size_of;
 
+use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
+use style::servo_arc::Arc as ServoArc;
 use wave_dom::arena::ChunkedArena;
 use wave_dom::{Document, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -106,6 +108,32 @@ pub const fn is_inline_level_box(kind: BoxKind, display: DisplayMode) -> bool {
 pub struct PseudoSource {
     pub origin: NodeId,
     pub pseudo: PseudoElement,
+    /// What the style inherits from when it is not `origin`: a `::first-letter` continues the
+    /// inline element, or the `::before` of an element, that its text belongs to.
+    pub parent: Option<(NodeId, Option<PseudoElement>)>,
+}
+
+impl PseudoSource {
+    pub fn style(&self, doc: &Document) -> Option<ServoArc<ComputedValues>> {
+        let parent = self.parent.and_then(|(node, pseudo)| match pseudo {
+            Some(pseudo) => doc.probe_pseudo_style(node, pseudo),
+            None => doc.computed_style(node),
+        });
+        match parent {
+            Some(parent) => doc.nested_pseudo_style(self.origin, self.pseudo, &parent),
+            None => doc.probe_pseudo_style(self.origin, self.pseudo),
+        }
+    }
+}
+
+/// The part of a DOM text node that one text box shows, after `::first-letter` split the node.
+/// `collapsed_start` is its offset in the collapsed text, which is what text runs count in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextSlice {
+    pub start: u32,
+    pub end: u32,
+    pub collapsed_start: u32,
+    pub continues_word: bool,
 }
 
 /// Natural sizing and table-span metadata for replaced elements and table cells.
@@ -143,6 +171,10 @@ pub const BOX_FLAG_OUTSIDE_MARKER: u8 = 2;
 /// Flag on [`BoxNode::flags`] marking the replaced box of a `list-style-image`, which has no
 /// DOM node to find its image by and gets a default size from the font.
 pub const BOX_FLAG_MARKER_IMAGE: u8 = 4;
+
+/// Flag on [`BoxNode::flags`] for a text box that shows a [`TextSlice`] of its DOM node, whose
+/// index `extra_idx` then holds. Without it a text box shows the whole node.
+const BOX_FLAG_TEXT_SLICE: u8 = 8;
 
 /// Compact 32-byte CSS layout box stored inside [`BoxTree`].
 #[derive(Clone, Copy, Debug)]
@@ -207,6 +239,7 @@ pub struct BoxTree {
     inline_text_styles: FxHashMap<StyleId, StyleId>,
     meta_table: Vec<BoxMetadata>,
     synthetic_texts: Vec<String>,
+    text_slices: Vec<TextSlice>,
     pseudo_sources: FxHashMap<BoxId, PseudoSource>,
     synthetic_non_ascii: FxHashSet<char>,
     root: Option<BoxId>,
@@ -228,6 +261,7 @@ impl BoxTree {
         self.inline_text_styles.clear();
         self.meta_table.clear();
         self.synthetic_texts.clear();
+        self.text_slices.clear();
         self.pseudo_sources.clear();
         self.synthetic_non_ascii.clear();
         self.root = None;
@@ -378,11 +412,59 @@ impl BoxTree {
         self.alloc_box(node)
     }
 
+    /// Allocate a text box that shows only `slice` of DOM text `node`. The box keeps the node,
+    /// so hits, selections and ranges still land in the text that the page wrote.
+    pub fn alloc_text_slice(&mut self, node: NodeId, style: StyleId, slice: TextSlice) -> BoxId {
+        let mut text = BoxNode::new(BoxKind::Text, Some(node), style);
+        text.extra_idx = self.push_text_slice(slice);
+        text.flags = BOX_FLAG_TEXT_SLICE;
+        self.alloc_box(text)
+    }
+
+    pub(crate) fn push_text_slice(&mut self, slice: TextSlice) -> u32 {
+        let idx = u32::try_from(self.text_slices.len()).expect("text slice table exceeded");
+        self.text_slices.push(slice);
+        idx
+    }
+
+    #[inline]
+    pub fn text_slice(&self, node: &BoxNode) -> Option<TextSlice> {
+        if node.flags & BOX_FLAG_TEXT_SLICE == 0 {
+            return None;
+        }
+        self.text_slices.get(node.extra_idx as usize).copied()
+    }
+
     /// Record that `pseudo` of `origin` generated box `id`, since generated boxes carry no DOM
     /// node and both hit testing and paint must still reach their element.
     pub fn set_pseudo_source(&mut self, id: BoxId, origin: NodeId, pseudo: PseudoElement) {
-        self.pseudo_sources
-            .insert(id, PseudoSource { origin, pseudo });
+        let source = PseudoSource {
+            origin,
+            pseudo,
+            parent: None,
+        };
+        self.pseudo_sources.insert(id, source);
+    }
+
+    /// Allocate the box of a `::first-letter`, to which the caller appends the text box. Unlike
+    /// `set_pseudo_source`, this takes a source that can inherit from another box than `origin`.
+    pub fn alloc_first_letter(
+        &mut self,
+        kind: BoxKind,
+        style_id: StyleId,
+        source: PseudoSource,
+    ) -> BoxId {
+        let id = self.alloc_box(BoxNode::new(kind, None, style_id));
+        self.pseudo_sources.insert(id, source);
+        id
+    }
+
+    /// The `::first-letter` box that text box `node` fills, if any. Runs of that text have a DOM
+    /// node, so they need this to paint in the style of the letter.
+    pub fn first_letter_box(&self, node: &BoxNode) -> Option<BoxId> {
+        let parent = node.parent?;
+        let source = self.pseudo_sources.get(&parent)?;
+        source.pseudo.is_first_letter().then_some(parent)
     }
 
     /// The pseudo-element whose principal box is `id`. Bare text boxes (text markers, and text of
@@ -433,7 +515,8 @@ impl BoxTree {
     /// Borrow synthetic text (if any) without needing a [`Document`].
     #[inline]
     pub fn synthetic_text_of(&self, node: &BoxNode) -> Option<&str> {
-        if node.kind == BoxKind::Text && node.extra_idx != NO_EXTRA {
+        let is_synthetic = node.kind == BoxKind::Text && node.flags & BOX_FLAG_TEXT_SLICE == 0;
+        if is_synthetic && node.extra_idx != NO_EXTRA {
             self.synthetic_texts
                 .get(node.extra_idx as usize)
                 .map(String::as_str)
@@ -447,6 +530,10 @@ impl BoxTree {
     pub fn text_of<'a>(&'a self, node: &BoxNode, doc: &'a Document) -> Option<&'a str> {
         if node.kind != BoxKind::Text {
             return None;
+        }
+        if let Some(slice) = self.text_slice(node) {
+            let text = node.node_id.and_then(|nid| doc.text(nid))?;
+            return text.get(slice.start as usize..slice.end as usize);
         }
         if node.extra_idx != NO_EXTRA {
             return self

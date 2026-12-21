@@ -58,8 +58,8 @@ pub struct DetailedGridInfo {
 pub enum LineItem {
     TextRun {
         node_id: Option<NodeId>,
-        /// Generated text box behind a run without a DOM node, so paint can find the
-        /// pseudo-element that styles it. `None` for DOM text and for ellipses.
+        /// Generated text box behind a run without a DOM node, or the box of the first letter
+        /// that a run of DOM text is in, so paint can find the pseudo-element that styles it.
         generated_by: Option<BoxId>,
         font_id: u32,
         font_size_px: f32,
@@ -646,6 +646,9 @@ pub struct FragmentTree {
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
     inline_node_fragment: FxHashMap<NodeId, FragmentId>,
     inline_node_log: Vec<NodeId>,
+    /// Fragments of floated first letters, by the text node they start. The rest of that text
+    /// has its own fragment in `inline_node_fragment`, which holds one per node.
+    letter_fragments: FxHashMap<NodeId, FragmentId>,
     alloc_order: Vec<FragmentId>,
 }
 
@@ -898,8 +901,31 @@ impl FragmentTree {
         self.inline_node_log.push(node);
     }
 
+    pub fn register_letter_node(&mut self, node: NodeId, fragment: FragmentId) {
+        self.letter_fragments.insert(node, fragment);
+        self.inline_node_log.push(node);
+    }
+
     pub fn inline_fragment_for_node(&self, node: NodeId) -> Option<FragmentId> {
-        self.inline_node_fragment.get(&node).copied()
+        let rest = self.inline_node_fragment.get(&node);
+        rest.or_else(|| self.letter_fragments.get(&node)).copied()
+    }
+
+    /// Every fragment with lines of `node`, in text order. There are two only for a text node
+    /// whose first letter floats.
+    pub fn inline_fragments_for_node(&self, node: NodeId) -> impl Iterator<Item = FragmentId> + '_ {
+        let letter = self.letter_fragments.get(&node).into_iter();
+        letter.chain(self.inline_node_fragment.get(&node)).copied()
+    }
+
+    /// The floated first letter in the same block as `fragment`. Lines beside it start at its
+    /// edge, yet their fragment also covers the letter.
+    pub fn floated_letter_beside(&self, fragment: &Fragment) -> Option<FragmentId> {
+        let is_beside = |id: &FragmentId| {
+            self.get(*id)
+                .is_some_and(|letter| letter.parent == fragment.parent)
+        };
+        self.letter_fragments.values().copied().find(is_beside)
     }
 
     pub fn mark(&self) -> FragmentMark {
@@ -935,12 +961,13 @@ impl FragmentTree {
         // Only a node registered since the mark can point at a freed fragment. A flex container
         // probes each absolute child, so a scan of the whole map here is one per child.
         for node in self.inline_node_log.drain(mark.inline_log..) {
-            let stale = self
-                .inline_node_fragment
-                .get(&node)
-                .is_some_and(|frag| self.fragments.get(frag.index()).is_none());
-            if stale {
-                self.inline_node_fragment.remove(&node);
+            for map in [&mut self.inline_node_fragment, &mut self.letter_fragments] {
+                let stale = map
+                    .get(&node)
+                    .is_some_and(|frag| self.fragments.get(frag.index()).is_none());
+                if stale {
+                    map.remove(&node);
+                }
             }
         }
     }
@@ -1076,8 +1103,17 @@ impl FragmentTree {
                         len: new_len,
                     });
                 }
+                // Only a floated letter shows DOM text in a float without a node of its own. It
+                // must not replace the fragment that holds the rest of that text.
+                let is_floated_letter = src
+                    .get(src_id)
+                    .is_some_and(|f| f.is_float() && f.node_id.is_none());
                 for node in nodes {
-                    self.register_inline_node(node, new_id);
+                    if is_floated_letter {
+                        self.register_letter_node(node, new_id);
+                    } else {
+                        self.register_inline_node(node, new_id);
+                    }
                 }
             }
         }
@@ -1215,7 +1251,7 @@ impl FragmentTree {
         if replaced.is_empty() {
             return;
         }
-        self.inline_node_fragment.retain(|_, fragment| {
+        let relink = |fragment: &mut FragmentId| {
             #[cfg(test)]
             crate::lookup_steps::record();
             match replaced.get(fragment) {
@@ -1226,7 +1262,11 @@ impl FragmentTree {
                 Some(None) => false,
                 None => true,
             }
-        });
+        };
+        self.inline_node_fragment
+            .retain(|_, fragment| relink(fragment));
+        self.letter_fragments
+            .retain(|_, fragment| relink(fragment));
     }
 
     fn detach_child_subtree(
@@ -1436,6 +1476,13 @@ impl FragmentTree {
     }
     pub fn glyphs(&self) -> &[FragmentGlyph] {
         &self.shaped_glyphs
+    }
+    pub fn shift_glyph_clusters(&mut self, start: u32, len: u32, offset: u32) {
+        let start = start as usize;
+        let end = start.saturating_add(len as usize);
+        for glyph in self.shaped_glyphs.get_mut(start..end).unwrap_or_default() {
+            glyph.cluster = glyph.cluster.saturating_add(offset);
+        }
     }
     pub fn push_sticky(&mut self, s: StickyConstraint) -> u32 {
         let index = u32_len(self.sticky_constraints.len());
@@ -2040,5 +2087,21 @@ mod tests {
         tree.rollback(mark);
         assert_eq!(tree.inline_fragment_for_node(probe_node), None);
         assert_eq!(tree.inline_fragment_for_node(kept_node), Some(root));
+    }
+
+    #[test]
+    fn rollback_removes_only_new_letter_mappings() {
+        let mut tree = FragmentTree::new();
+        let node = |index| NodeId::from_index(index).expect("node");
+        let kept = tree.alloc_fragment(empty_fragment(0, None));
+        tree.register_letter_node(node(7), kept);
+        let mark = tree.mark();
+        let probe = tree.alloc_fragment(empty_fragment(1, None));
+        tree.register_letter_node(node(8), probe);
+        tree.register_inline_node(node(7), probe);
+        tree.rollback(mark);
+        assert_eq!(tree.inline_fragments_for_node(node(8)).count(), 0);
+        let left: Vec<FragmentId> = tree.inline_fragments_for_node(node(7)).collect();
+        assert_eq!(left, [kept]);
     }
 }

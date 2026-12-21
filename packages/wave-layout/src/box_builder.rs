@@ -31,6 +31,8 @@ use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
 use style::values::specified::box_::DisplayInside;
 
+mod first_letter;
+
 const MAX_TABLE_SPAN: i64 = 1000;
 const CHECKBOX_SIZE: (f32, f32) = (14.0, 14.0);
 const RANGE_WIDTH: f32 = 129.0;
@@ -71,6 +73,7 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
         counters: CounterResolver::new(),
         quote_depth: 0,
         prescan_budget: PRESCAN_BUDGET,
+        first_letter: first_letter::FirstLetterState::new(doc),
     };
     let root_kind = BoxKind::AnonymousBlock;
     let mark = builder.child_stack.len();
@@ -119,6 +122,7 @@ struct Builder<'a> {
     counters: CounterResolver,
     quote_depth: u32,
     prescan_budget: usize,
+    first_letter: first_letter::FirstLetterState,
 }
 
 struct ElementCounterState {
@@ -317,6 +321,9 @@ impl Builder<'_> {
             return;
         }
         let text_style = self.text_style_for(style);
+        if self.split_first_letter(node, text, text_style) {
+            return;
+        }
         let id = self
             .tree
             .alloc_box(BoxNode::new(BoxKind::Text, Some(node), text_style));
@@ -362,9 +369,24 @@ impl Builder<'_> {
             };
             kind
         };
+        let scope = self.enter_letter_scope(Some(node), kind, style);
+        self.build_element_box(node, el, style, kind, parent_kind, is_list_item);
+        self.leave_letter_scope(scope);
+    }
+
+    fn build_element_box(
+        &mut self,
+        node: NodeId,
+        el: &ElementData,
+        style: StyleId,
+        kind: BoxKind,
+        parent_kind: BoxKind,
+        is_list_item: bool,
+    ) {
         let font_size = self.tree.style_by_id(style).font_size;
         let extra_idx = self.element_meta_idx(node, el, kind, font_size);
-        let needs_full = is_list_item || self.has_generated_pseudo(node);
+        let needs_full =
+            is_list_item || self.has_generated_pseudo(node) || self.first_letter.is_searching();
         if is_direct_inline_host(kind) && !needs_full && self.is_pure_inline_dom_subtree(node, 0) {
             let mut box_node = BoxNode::new(kind, Some(node), style);
             box_node.extra_idx = extra_idx;
@@ -1018,20 +1040,22 @@ impl Builder<'_> {
                 let text = self.tree.alloc_synthetic_text(content, text_style);
                 self.tree.set_pseudo_source(text, node, pseudo);
                 self.child_stack.push(text);
+                self.abandon_letter_search();
             }
             self.counters.exit_pseudo();
             return;
         };
         let style_id = self.tree.push_style(style);
+        let scope = self.enter_generated_letter_scope(kind, style_id, &content);
         let pseudo_box = self.tree.alloc_box(BoxNode::new(kind, None, style_id));
         self.tree.set_pseudo_source(pseudo_box, node, pseudo);
         if !content.is_empty() {
             let text_style = self.text_style_for(style_id);
-            let text = self.tree.alloc_synthetic_text(content, text_style);
-            self.tree.append_child(pseudo_box, text);
+            self.append_generated_text(pseudo_box, content, text_style, (node, pseudo));
         }
         self.counters.exit_pseudo();
         self.child_stack.push(pseudo_box);
+        self.leave_letter_scope(scope);
     }
 
     fn pseudo_counter_ops(&self, node: NodeId, pseudo: PseudoElement) -> Vec<CounterOp> {
@@ -2359,6 +2383,10 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) {
             child_dirty |= dirty;
             child_subtree |= dirty || dirty_desc;
             let restyled = dirty || ancestor_dirty;
+            if restyled && tree.text_slice(node).is_some() {
+                rebuild = true;
+                break;
+            }
             if restyled
                 && (style_is_list_item(tree, style_id)
                     || (kind != BoxKind::Text && element_is_list_item(doc, nid)))

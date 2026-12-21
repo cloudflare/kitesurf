@@ -408,8 +408,14 @@ impl<'a> WaveRecordingSink<'a> {
         });
     }
 
+    /// Whether a pseudo-element is being drawn. A first letter names its text node as a part,
+    /// but its fill is resolved and the mask of its element is already applied.
+    fn is_in_pseudo(&self) -> bool {
+        self.part_stack.iter().any(|part| part.node.is_none())
+    }
+
     fn glyph_fill_color(&self, fallback: Rgba8) -> Rgba8 {
-        if self.mask_layer_depth > 0 {
+        if self.mask_layer_depth > 0 || self.is_in_pseudo() {
             return fallback;
         }
         let Some(node) = self.part_stack.last().and_then(|part| part.node) else {
@@ -1584,7 +1590,11 @@ impl PaintSink for WaveRecordingSink<'_> {
             }
             _ => false,
         };
-        let mask = self.part_mask_for(node);
+        let mask = if self.is_in_pseudo() {
+            None
+        } else {
+            self.part_mask_for(node)
+        };
         self.push_active_part(Some(node), scene_part_emitted, mask);
     }
 

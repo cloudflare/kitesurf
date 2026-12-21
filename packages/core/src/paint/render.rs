@@ -11,7 +11,7 @@ use std::rc::Rc;
 use html5ever::local_name;
 use kurbo::Affine;
 use wasm_bindgen::prelude::*;
-use wave_dom::{Damage, NodeId};
+use wave_dom::{Damage, NodeId, BOX_PSEUDOS};
 use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::FragmentId;
@@ -272,10 +272,7 @@ fn paint_outset(doc: &WaveDoc, node_id: NodeId) -> Option<f64> {
             continue;
         };
         let mut own = computed?;
-        for pseudo in [
-            ::style::selector_parser::PseudoElement::Before,
-            ::style::selector_parser::PseudoElement::After,
-        ] {
+        for pseudo in BOX_PSEUDOS {
             if let Some(pseudo_reach) = pseudo_outset_reach(doc, id, pseudo) {
                 own = own.max(pseudo_reach?);
             }
@@ -557,17 +554,16 @@ fn pinned_candidates(doc: &WaveDoc) -> Option<Rc<[NodeId]>> {
     Some(Rc::from(ids))
 }
 
-/// Whether the `::before` or `::after` of `id` stays put while the page scrolls. A pinned rect
+/// Whether a pseudo-element box of `id` stays put while the page scrolls. A pinned rect
 /// names a node and measures its box, which a pseudo-element lacks, so its page cannot shift.
 fn has_pinned_pseudo(doc: &WaveDoc, id: NodeId) -> bool {
     use ::style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
     use ::style::properties::generated::longhands::position::computed_value::T as Position;
-    use ::style::selector_parser::PseudoElement;
     let Some(element) = doc.dom.element(id) else {
         return false;
     };
     let data = element.stylo_data.borrow();
-    [PseudoElement::Before, PseudoElement::After]
+    BOX_PSEUDOS
         .iter()
         .filter_map(|pseudo| data.styles.pseudos.get(pseudo))
         .any(|styles| {

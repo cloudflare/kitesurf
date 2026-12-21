@@ -212,6 +212,14 @@ impl TreeLinks {
     }
 }
 
+/// The eager pseudo-elements that get boxes. Their styles live beside the primary style of the
+/// element, so a restyle, resource load or paint bound must look at both.
+pub const BOX_PSEUDOS: [PseudoElement; 3] = [
+    PseudoElement::Before,
+    PseudoElement::After,
+    PseudoElement::FirstLetter,
+];
+
 /// Bit flags describing work invalidated by a DOM mutation.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Damage(u8);
@@ -5647,10 +5655,37 @@ impl Document {
             let data = self.element(node)?.stylo_data.borrow();
             return data.styles.pseudos.get(&pseudo).cloned();
         }
-        if !self.has_shadow_roots() && !self.stylist.has_any_document_rules_for_pseudo(&pseudo) {
+        if !self.may_have_pseudo_rules(&pseudo) {
             return None;
         }
         self.lazy_pseudo_style(node, pseudo, true)
+    }
+
+    /// Whether any rule may target `pseudo`, so that a pass over the document can ask once and
+    /// skip an unused pseudo-element. Shadow trees bring rules of their own, so they count.
+    pub fn may_have_pseudo_rules(&self, pseudo: &PseudoElement) -> bool {
+        self.has_shadow_roots() || self.stylist.has_any_document_rules_for_pseudo(pseudo)
+    }
+
+    /// Like `probe_pseudo_style`, for an eager pseudo-element whose box is not directly inside
+    /// that of `node`. Its rules stay those of `node`, but it inherits from `parent` instead.
+    pub fn nested_pseudo_style(
+        &self,
+        node: NodeId,
+        pseudo: PseudoElement,
+        parent: &style::properties::ComputedValues,
+    ) -> Option<ServoArc<style::properties::ComputedValues>> {
+        let own = self.probe_pseudo_style(node, pseudo)?;
+        let guard = self.shared_lock.read();
+        let guards = style::shared_lock::StylesheetGuards::same(&guard);
+        let _doc_guard = stylo_bridge::DocGuard::set(self);
+        Some(self.stylist.compute_pseudo_element_style_with_inputs(
+            style::context::CascadeInputs::new_from_style(&own),
+            &pseudo,
+            &guards,
+            Some(parent),
+            Some(stylo_bridge::WaveNode::new(node)),
+        ))
     }
 
     fn lazy_pseudo_style(

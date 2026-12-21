@@ -21,7 +21,7 @@ use wave_text::bidi_segment::{
 };
 use wave_text::fonts::{FontFamilyRef, FontId, FontResolveOptions, ResolvedFont};
 use wave_text::shape::{ShapeContext, ShapedBuffer, ShapedGlyph, ShapedRun, ShapeRunOptions, ShapeRunParams};
-use crate::box_tree::{is_inline_level_box, BoxKind, BoxTree, StyleId};
+use crate::box_tree::{is_inline_level_box, BoxKind, BoxNode, BoxTree, StyleId};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
 use crate::fc::block::{logical_place, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, reproject_space, root_effective_mode_dir, solve_auto_margins};
 use crate::fc::LayoutCtx;
@@ -144,11 +144,17 @@ impl RelativeOwner {
     }
 }
 
+/// A piece of a text node that `::first-letter` split. Pieces shape apart, yet their runs must
+/// count offsets from the start of the node, as one unsplit run would.
+#[derive(Clone, Copy)]
+struct TextPiece { node: NodeId, start: u32, letter_box: Option<BoxId>, source_offset: u32, continues_word: bool }
+
 /// Reusable scratch buffers shared across inline formatting contexts in one layout pass.
 #[derive(Default)]
 pub struct InlineScratch {
     ascii_font_cache: AsciiFontCache,
     collapsed_buf: String,
+    text_pieces: Vec<TextPiece>,
     /// Start in `collapsed_buf` and box of each generated text, ascending. A side table
     /// because DOM text far outnumbers it and need not carry a box in every `Part`.
     generated_texts: Vec<(u32, BoxId)>,
@@ -191,6 +197,7 @@ impl InlineScratch {
     fn clear_for_pass(&mut self) {
         self.collapsed_buf.clear();
         self.generated_texts.clear();
+        self.text_pieces.clear();
         self.raw.clear();
         self.visit_stack.clear();
         self.dom_stack.clear();
@@ -226,8 +233,13 @@ impl InlineScratch {
         self.dom_styles.clear();
         self.dom_text_styles.clear();
     }
+    // A collapsed piece adds nothing to the buffer, so the next one starts at the same offset.
+    // The later piece is then the one that has the text.
+    fn text_piece(&self, node: Option<NodeId>, start: u32) -> Option<&TextPiece> {
+        self.text_pieces.iter().rev().find(|piece| piece.start == start && Some(piece.node) == node)
+    }
     fn generated_text_box(&self, part: &Part) -> Option<BoxId> {
-        if part.node_id.is_some() { return None; }
+        if part.node_id.is_some() { return self.text_piece(part.node_id, part.text_base)?.letter_box; }
         let index = self.generated_texts.binary_search_by_key(&part.text_base, |&(start, _)| start).ok()?;
         Some(self.generated_texts[index].1)
     }
@@ -479,6 +491,7 @@ struct ShapeInput<'a> {
     language: Option<&'a str>,
     base: BaselineShift,
     joins: Option<&'a Joins<'a>>,
+    continues_word: bool,
 }
 struct PlanInput<'a> {
     items: &'a [Item],
@@ -829,7 +842,10 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let container_bfc = exclusion_container_inline.max(inline);
     let float_band = exclusions.available_band(exclusion_block_origin, border_block, container_bfc);
     let has_float_exclusion = float_band.0 > FIT_SLACK || float_band.1 < container_bfc - FIT_SLACK;
-    let retain_lines = space.keeps_inline_block(space.abs_block_y, border_block) || has_float_exclusion;
+    // A floated letter stays shaped wherever it is, as the text beside its exclusion does.
+    // Reshaping either one alone would lose the width that the float shrank to.
+    let is_floated_letter = s.text_pieces.iter().any(|piece| piece.letter_box == Some(box_id));
+    let retain_lines = space.keeps_inline_block(space.abs_block_y, border_block) || has_float_exclusion || is_floated_letter;
     let synthetic_offset = if root.node_id.is_none() {
         style.rare.as_ref().and_then(|rare| rare.transform).map_or((0.0, 0.0), |m| {
             if m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 1.0 { (m[4], m[5]) } else { (0.0, 0.0) }
@@ -968,7 +984,9 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             .payload(payload),
     );
     for &child in &s.children { ctx.fragments.append_child(fragment, child); }
-    for node in s.seen_nodes.iter().copied() { ctx.fragments.register_inline_node(node, fragment); }
+    for node in s.seen_nodes.iter().copied() {
+        if is_floated_letter { ctx.fragments.register_letter_node(node, fragment); } else { ctx.fragments.register_inline_node(node, fragment); }
+    }
     let cb = ctx.fragments.get(fragment).map_or(rect, |f| { let b = f.border(ctx.fragments); let p = f.padding_rect(ctx.fragments); PhysicalRect { x: b.left, y: b.top, width: p.width, height: p.height } });
     let viewport = ctx.doc.map_or(
         PhysicalSize { width: space.available.inline, height: space.available.block },
@@ -1040,6 +1058,7 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
             let node_style = ctx.boxes.style_by_id(root_node.style_id);
             let (mut seen, mut prior_space) = (false, false);
             push_collapsed_text(s, ctx.box_text(root), root_node.node_id, Some(root), root_node.style_id, node_style.white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, BaselineShift::default());
+            note_text_piece(ctx, s, root_node, ctx.box_text(root), 0);
             prune(ctx.boxes, s);
             return;
         }
@@ -1071,7 +1090,9 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
         match node.kind {
             BoxKind::Text => {
                 let owner = inline_cb_owner(ctx, node.node_id, root_node_id, false, s);
+                let start = s.collapsed_buf.len();
                 push_collapsed_text(s, ctx.box_text(id), node.node_id, Some(id), node.style_id, node_style.white_space, &mut seen, &mut prior_space, off_x, off_y, owner, base);
+                note_text_piece(ctx, s, node, ctx.box_text(id), start);
             }
             BoxKind::Inline => {
                 if is_br_node(ctx, node.node_id) {
@@ -1202,6 +1223,21 @@ fn push_break(s: &mut InlineScratch, style_id: StyleId) {
     s.collapsed_buf.push('\n');
     for open in &s.bidi_open { s.collapsed_buf.push_str(open); }
     s.raw.push(Raw::Break(style_id));
+}
+
+fn note_text_piece(ctx: &LayoutCtx<'_>, s: &mut InlineScratch, text_box: &BoxNode, raw_text: &str, start: usize) {
+    let (Some(node), Some(slice)) = (text_box.node_id, ctx.boxes.text_slice(text_box)) else { return };
+    let is_spaced = |text: &str| text.starts_with(|ch: char| ch.is_ascii_whitespace());
+    // Text after a floated letter starts its line, so its leading space collapses away there.
+    // The space still counts in the text of the node, and still ends the letter's word.
+    let lost_space = slice.collapsed_start > 0 && is_spaced(raw_text) && !is_spaced(&s.collapsed_buf[start..]);
+    s.text_pieces.push(TextPiece {
+        node,
+        start: u32::try_from(start).unwrap_or(u32::MAX),
+        letter_box: ctx.boxes.first_letter_box(text_box),
+        source_offset: slice.collapsed_start.saturating_add(u32::from(lost_space)),
+        continues_word: slice.continues_word && !lost_space,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1725,6 +1761,7 @@ fn shape_text(
     let source_end = source_start + text.len as usize;
     let font_generation = s.ascii_font_cache.generation;
     let is_vertical = style.writing_mode.is_vertical();
+    let continues_word = s.text_piece(text.node_id, text.start).is_some_and(|piece| piece.continues_word);
     let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, ascii_font_cache, items, dom_styles, .. } = s;
     let source = &collapsed_buf[source_start..source_end];
     clip_bidi_runs(para_bidi.as_slice(), source_start, source_end, bidi);
@@ -1808,6 +1845,7 @@ fn shape_text(
                     language,
                     base: text.base,
                     joins: joins.as_ref(),
+                    continues_word,
                 }
             };
         }
@@ -2083,11 +2121,12 @@ fn shape_range(input: &mut ShapeInput<'_>, start: usize, end: usize) {
     }
 }
 fn set_tab_space(parts: &mut [Part], index: usize) { if let Some(part) = parts.get_mut(index) { if let Some(tab) = part.tab.as_mut() { tab.space = part.run.advance; } } }
-fn previous_is_word_boundary(source: &str, start: usize) -> bool {
-    source
+fn previous_is_word_boundary(input: &ShapeInput<'_>, start: usize) -> bool {
+    input
+        .source
         .get(..start)
         .and_then(|prefix| prefix.chars().next_back())
-        .map_or(true, |ch| !ch.is_alphanumeric())
+        .map_or(!input.continues_word, |ch| !ch.is_alphanumeric())
 }
 fn full_width_char(ch: char) -> char {
     match ch {
@@ -2189,7 +2228,7 @@ fn shape_piece(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option
                 .map(|ch| &source[start..start + ch.len_utf8()])
                 .unwrap_or("")
         };
-        let word_start = previous_is_word_boundary(source, start);
+        let word_start = previous_is_word_boundary(input, start);
         let (font, weight) = resolve_piece_font(input, base, word_start);
         shape_piece_with_font(input, start, end, tab, font, weight);
         return;
@@ -2201,7 +2240,7 @@ fn shape_piece(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option
         let cluster_start = start + window[0] as usize;
         let cluster_end = start + window[1] as usize;
         let cluster = &slice[window[0] as usize..window[1] as usize];
-        let word_start = previous_is_word_boundary(source, cluster_start);
+        let word_start = previous_is_word_boundary(input, cluster_start);
         let (font, weight) = resolve_piece_font(input, cluster, word_start);
         match run {
             Some((run_start, _, prev_font, prev_weight))
@@ -2226,7 +2265,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
     let source = input.source;
     let value = if tab.is_some() { " " } else { &source[start..end] };
     let Some(offset) = u32::try_from(start).ok() else { return };
-    let word_start = previous_is_word_boundary(source, start);
+    let word_start = previous_is_word_boundary(input, start);
     let transformed = if tab.is_none() {
         transform_text_for_style(value, style, word_start)
     } else {
@@ -3228,7 +3267,7 @@ fn emit_text_visual(
     glyph_limit: Option<usize>,
 ) {
     let Some(Item::Text(atom)) = s.items.get(item) else { return };
-    let part = atom.parts(&s.parts_pool)[part_idx];
+    let mut part = atom.parts(&s.parts_pool)[part_idx];
     if part.hidden && part.node_id.is_none() { return; }
     let shift = part.base.resolve(line_ascent, line_descent);
     let start = usize::try_from(part.run.glyph_start).unwrap_or(0);
@@ -3264,6 +3303,11 @@ fn emit_text_visual(
     let can_merge = allow_merge && part.offset_x == 0.0 && part.offset_y == 0.0 && shift == 0.0 && !part.soft_hyphen;
     if let Some(node_id) = part.node_id { mark_seen(s, node_id); }
     let generated_by = s.generated_text_box(&part);
+    if let Some(piece) = s.text_piece(part.node_id, part.text_base) {
+        ctx.fragments.shift_glyph_clusters(glyph_start, glyph_len, piece.source_offset);
+        part.run.source_start = part.run.source_start.saturating_add(piece.source_offset);
+        part.run.source_end = part.run.source_end.saturating_add(piece.source_offset);
+    }
     if !(can_merge && coalesce_text_run(&mut s.line_items, part, generated_by, glyph_start, glyph_len, rect, entry.width)) {
         s.line_items.push(LineItem::TextRun { node_id: part.node_id, generated_by, font_id: part.run.font_id, font_size_px: part.run.font_size_px, glyph_start, glyph_len, source_start: part.run.source_start, source_end: part.run.source_end, x: rect.x, y: rect.y, width: entry.width, is_rtl: part.run.is_rtl, is_vertical: part.run.is_vertical });
     }

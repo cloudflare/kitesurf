@@ -280,11 +280,11 @@ fn has_fixed_background_attachment(style: &ComputedValues) -> bool {
         .contains(&Attachment::Fixed)
 }
 
-fn generated_styles(styles: &ElementStyles) -> [Option<&ServoArc<ComputedValues>>; 2] {
-    [PseudoElement::Before, PseudoElement::After].map(|pseudo| styles.pseudos.get(&pseudo))
+fn generated_styles(styles: &ElementStyles) -> [Option<&ServoArc<ComputedValues>>; 3] {
+    crate::BOX_PSEUDOS.map(|pseudo| styles.pseudos.get(&pseudo))
 }
 
-/// Whether the element or its `::before` or `::after` has a fixed background, any of which
+/// Whether the element or one of its pseudo-elements has a fixed background, any of which
 /// stays put while the page scrolls.
 fn paints_fixed_background(styles: &ElementStyles) -> bool {
     let primary = styles.get_primary();

@@ -39,12 +39,10 @@ fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragm
 }
 
 fn fragments_with_lines_for(tree: &FragmentTree, node: NodeId) -> Vec<FragmentId> {
-    let mut ids = Vec::new();
-    if let Some(id) = tree.inline_fragment_for_node(node) {
-        if tree.get(id).is_some_and(|f| !tree.lines_for(f).is_empty()) {
-            ids.push(id);
-        }
-    }
+    let mut ids: Vec<FragmentId> = tree
+        .inline_fragments_for_node(node)
+        .filter(|&id| tree.get(id).is_some_and(|f| !tree.lines_for(f).is_empty()))
+        .collect();
     if ids.is_empty() {
         walk_fragments(tree, &mut |id, fragment| {
             if !tree.lines_for(fragment).is_empty() {
@@ -424,6 +422,29 @@ fn caret_in_fragment(
     Some((node, node_utf16_offset(doc, node, byte_offset)))
 }
 
+fn caret_in_letter_beside(
+    tree: &FragmentTree,
+    doc: &wave_dom::Document,
+    fragment: &Fragment,
+    hit_point: PhysicalPoint,
+    scroll: &ScrollState,
+) -> Option<(NodeId, usize)> {
+    let id = tree.floated_letter_beside(fragment)?;
+    let letter = tree.get(id)?;
+    let inv = mat_invert(fragment_to_viewport(tree, id, Some(scroll))?)?;
+    let (x, y) = mat_apply(inv, hit_point.x, hit_point.y);
+    let bounds = rect(
+        0.0,
+        0.0,
+        letter.border_rect.width,
+        letter.border_rect.height,
+    );
+    if !rect_contains(bounds, crate::query::point(x, y)) {
+        return None;
+    }
+    caret_in_fragment(tree, doc, letter, x, y)
+}
+
 /// Locate the text node and UTF-16 caret offset under a viewport point.
 pub fn caret_from_point(
     tree: &FragmentTree,
@@ -455,7 +476,8 @@ pub fn caret_from_point(
         };
         let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
         if let Some(caret) = caret_in_fragment(tree, doc, fragment, lx, ly) {
-            return Some(caret);
+            let in_letter = caret_in_letter_beside(tree, doc, fragment, hit_point, scroll);
+            return in_letter.or(Some(caret));
         }
     }
     None
