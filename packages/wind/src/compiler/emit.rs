@@ -119,7 +119,7 @@ impl FuncCtx {
             labels: SmallVec::new(),
             fixups: SmallVec::new(),
             locals_next: 1,
-            wide_locals_next: 256,
+            wide_locals_next: WIDE_SLOT_BASE,
             temp_live: 0,
             max_regs: 1,
             max_fast_regs: 1,
@@ -275,8 +275,11 @@ impl<'a> Compiler<'a> {
         start_reg: u8,
         span: Span,
     ) {
-        if self.scope_has_captured(scope_idx) && !self.has_captured_wide_outer(scope_idx) {
-            self.emit_ext(ExtOp::CloseUpvals, u16::from(start_reg), 0, span);
+        if let Some(frame) = self.ctx().scopes.get(scope_idx)
+            && frame.bindings.iter().any(|binding| binding.captured)
+        {
+            let wide_start = u32::from(frame.wide_start);
+            self.emit_ext(ExtOp::CloseUpvals, u16::from(start_reg), wide_start, span);
         }
     }
 
@@ -592,7 +595,8 @@ impl<'a> Compiler<'a> {
     /// Adds a scope frame and returns its index.
     pub(crate) fn push_scope_frame(&mut self, start_reg: u8) -> usize {
         let f = self.ctx_mut();
-        f.scopes.push(ScopeFrame::new(start_reg));
+        let frame = ScopeFrame::new(start_reg, f.wide_locals_next);
+        f.scopes.push(frame);
         f.scopes.len() - 1
     }
 

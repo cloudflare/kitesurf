@@ -68,6 +68,7 @@ pub(crate) struct ScopeFrame {
     atoms: SmallVec<[Atom; 8]>,
     index: Option<FxHashMap<Atom, u32>>,
     pub start_reg: u8,
+    pub wide_start: u16,
     /// True when this frame is a catch clause with a simple identifier parameter.
     pub simple_catch: bool,
 }
@@ -75,12 +76,13 @@ pub(crate) struct ScopeFrame {
 const SCOPE_INDEX_THRESHOLD: usize = 12;
 
 impl ScopeFrame {
-    pub(crate) fn new(start_reg: u8) -> Self {
+    pub(crate) fn new(start_reg: u8, wide_start: u16) -> Self {
         Self {
             bindings: SmallVec::new(),
             atoms: SmallVec::new(),
             index: None,
             start_reg,
+            wide_start,
             simple_catch: false,
         }
     }
@@ -720,28 +722,6 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         })
     }
 
-    /// Returns true when the current function has any captured binding in scope.
-    pub(crate) fn scope_has_captured(&self, scope_idx: usize) -> bool {
-        self.funcs
-            .get(self.cur)
-            .and_then(|ctx| ctx.scopes.get(scope_idx))
-            .is_some_and(|frame| frame.bindings.iter().any(|b| b.captured))
-    }
-
-    /// Returns true when an enclosing scope has a captured wide local still live.
-    pub(crate) fn has_captured_wide_outer(&self, scope_idx: usize) -> bool {
-        let Some(ctx) = self.funcs.get(self.cur) else {
-            return false;
-        };
-        ctx.scopes.iter().enumerate().any(|(index, frame)| {
-            index < scope_idx
-                && frame
-                    .bindings
-                    .iter()
-                    .any(|binding| binding.captured && binding.wide_slot.is_some())
-        })
-    }
-
     /// Returns the start register of a scope frame.
     pub(crate) fn scope_start_reg(&self, scope_idx: usize) -> u8 {
         self.funcs
@@ -818,6 +798,13 @@ mod tests {
 
     fn throws_reference_error(source: &str) -> bool {
         matches!(eval_ast(source), Err(error) if error.kind == ErrorKind::ReferenceError)
+    }
+
+    fn with_wide_locals(body: &str) -> String {
+        let locals: String = (0..300)
+            .map(|index| format!("let v{index} = {index};"))
+            .collect();
+        format!("(() => {{ {locals} {body} }})()")
     }
 
     #[test]
@@ -905,5 +892,36 @@ mod tests {
             "(function() { var after; if (true) function f() { return 1; } \
              after = f(); var f = 2; return after === 1; }())"
         ));
+    }
+
+    #[test]
+    fn wide_scope_close_leaves_outer_captured_wide_locals_open() {
+        assert!(is_true(&with_wide_locals(
+            "let x = 0, get = null, keep, n = 0; \
+             while (n < 2) { { let y = n; keep = () => y; } \
+             if (get === null) get = () => x; n = n + 1; x = n * 10; } \
+             return get() === 20 && keep() === 1;"
+        )));
+    }
+
+    #[test]
+    fn wide_loop_bindings_stay_per_iteration_beside_captured_wide_locals() {
+        assert!(is_true(&with_wide_locals(
+            "const g = () => v299, fs = []; \
+             for (let i = 0; i < 2; i = i + 1) fs.push(() => i); \
+             for (const k of ['a', 'b']) fs.push(() => k); \
+             return fs.map((f) => f()).join() + g() === '0,1,a,b299';"
+        )));
+    }
+
+    #[test]
+    fn wide_named_function_expressions_reuse_their_name_temps() {
+        let pushes: String = (0..64)
+            .map(|index| format!("out.push(function f{index}() {{ return f{index}; }});"))
+            .collect();
+        assert!(is_true(&with_wide_locals(&format!(
+            "const g = () => v299, out = []; {pushes} \
+             return out.length === 64 && out.every((f) => f() === f) && g() === 299;"
+        ))));
     }
 }

@@ -7,8 +7,8 @@
 use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
-    BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, ExtOp, IcKind, Opcode, PrimKind, decode_a,
-    decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
+    BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, ExtOp, IcKind, Opcode, PrimKind, WIDE_SLOT_BASE,
+    decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
 };
 use crate::error::{ErrorKind, JsError as CoreError};
 use crate::parser::PError as JsError;
@@ -343,8 +343,15 @@ fn verify_ext(
             check_index(payload & 0xFFFF, body.consts.len(), "const")?;
             check_index(payload >> 16, body.consts.len(), "const")?;
         }
-        ExtOp::Throw | ExtOp::CheckTdz | ExtOp::PushWith | ExtOp::CloseUpvals => {
+        ExtOp::Throw | ExtOp::CheckTdz | ExtOp::PushWith => {
             check_reg(arg0 as u8, max)?;
+        }
+        ExtOp::CloseUpvals => {
+            check_reg(arg0 as u8, max)?;
+            let wide = u32::from(WIDE_SLOT_BASE)..=u32::from(u16::MAX);
+            if payload != 0 && !wide.contains(&payload) {
+                return Err(invalid("CloseUpvals wide start out of range"));
+            }
         }
         ExtOp::GetIter | ExtOp::ForInStart | ExtOp::IterClose => {
             check_reg2(arg0 as u8, b0, max)?;

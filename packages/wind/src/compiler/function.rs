@@ -426,12 +426,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         if let Some(name) = self.arena.functions[func.0 as usize].name {
             let mark = self.temp_mark();
-            let wide_outer = self.has_captured_wide_outer(self.ctx().scopes.len());
-            let reg = if wide_outer {
-                self.alloc_hidden_local(span)?
-            } else {
-                self.alloc_temp(span)?
-            };
+            let reg = self.alloc_temp(span)?;
             let name_scope = self.push_scope_frame(reg);
             self.bind_local(name, BindingKind::Const, reg, 0, false, false)?;
             self.compile_closure_into(func, reg, span)?;

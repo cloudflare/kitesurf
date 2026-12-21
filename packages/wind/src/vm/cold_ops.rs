@@ -636,8 +636,7 @@ fn run_ext(
             let Some(frame) = frame else {
                 return ExtOutcome::Unhandled;
             };
-            let down_to = frame.reg_base.saturating_add(u32::from(args.reg0()));
-            upvalue::close_upvalues(vm, down_to);
+            upvalue::close_scope_upvalues(vm, frame.reg_base, args.reg0(), payload);
             ExtOutcome::Continue
         }
         ExtOp::GetIter | ExtOp::ForInStart => {

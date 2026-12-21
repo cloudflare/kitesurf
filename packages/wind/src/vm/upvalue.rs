@@ -4,7 +4,7 @@
 
 //! Lua-style open and closed upvalues with stack-slot indirection.
 
-use crate::compiler::bytecode::ChunkBody;
+use crate::compiler::bytecode::{ChunkBody, WIDE_SLOT_BASE};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ClosureData, ObjectKind, ObjHeader, SlabClass, UpvalueCell};
 use crate::value::{ChunkId, ObjectId, ShapeId, UpvalId, Value};
@@ -106,6 +106,22 @@ fn closure_upvalue(vm: &Vm, frame_index: usize, index: usize) -> Option<UpvalId>
 
 /// Closes every open upvalue at or above register `down_to`.
 pub(crate) fn close_upvalues(vm: &mut Vm, down_to: u32) {
+    close_upvalues_where(vm, down_to, |_| true);
+}
+
+/// Closes a scope's fast slots from `start` and wide slots from `wide_start` (0: every slot).
+/// Wide slots below `wide_start` belong to enclosing scopes, so their captures stay open.
+pub(crate) fn close_scope_upvalues(vm: &mut Vm, reg_base: u32, start: u8, wide_start: u32) {
+    let down_to = reg_base.saturating_add(u32::from(start));
+    let fast_end = reg_base.saturating_add(u32::from(WIDE_SLOT_BASE));
+    let wide_from = match wide_start {
+        0 => down_to,
+        wide => reg_base.saturating_add(wide),
+    };
+    close_upvalues_where(vm, down_to, |slot| slot < fast_end || slot >= wide_from);
+}
+
+fn close_upvalues_where(vm: &mut Vm, down_to: u32, selected: impl Fn(u32) -> bool) {
     if vm.open_upvals_top <= down_to || vm.open_upvals.is_empty() {
         return;
     }
@@ -113,7 +129,7 @@ pub(crate) fn close_upvalues(vm: &mut Vm, down_to: u32) {
     let mut cursor = 0usize;
     while cursor < vm.open_upvals.len() {
         let entry = vm.open_upvals[cursor];
-        if entry.slot < down_to {
+        if entry.slot < down_to || !selected(entry.slot) {
             top = top.max(entry.slot.saturating_add(1));
             cursor += 1;
             continue;
