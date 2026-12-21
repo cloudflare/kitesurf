@@ -284,16 +284,12 @@ fn array_is_array(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let is_array = is_array_with_host(vm, host, arg(args, 0))?;
+    let is_array = is_array_value(vm, host, arg(args, 0))?;
     Ok(if is_array { TRUE } else { FALSE })
 }
 
 /// ECMA-262 7.2.2 `IsArray`, unwrapping live proxy targets and rejecting revoked proxies.
-fn is_array_value(vm: &Vm, value: Value) -> R<bool> {
-    Ok(proxy_target(vm, value)?.is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Array))
-}
-
-fn is_array_with_host(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<bool> {
+fn is_array_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<bool> {
     let Some(id) = proxy_target(vm, value)? else {
         return Ok(false);
     };
@@ -979,16 +975,16 @@ mod host_array_tests {
         fn host_is_array(&mut self, _vm: &mut Vm, h: HostHandle) -> Result<bool, JsError> { Ok(h == HostHandle::new(7)) }
         fn host_get_prop(&mut self, vm: &mut Vm, h: HostHandle, _recv: Value, key: Atom) -> Result<Value, JsError> { Ok(if h == HostHandle::new(7) && vm.atoms.resolve(key) == Some("length") { Value::from_i32(2) } else { Value::UNDEFINED }) }
         fn host_get_elem(&mut self, _vm: &mut Vm, _h: HostHandle, idx: u32) -> Result<Value, JsError> { Ok(Value::from_i32(idx as i32 + 1)) }
-        fn host_has_prop(&mut self, _vm: &mut Vm, _h: HostHandle, _key: Value) -> Result<bool, JsError> { Ok(false) }
+        fn host_has_prop(&mut self, _vm: &mut Vm, h: HostHandle, _key: Value) -> Result<bool, JsError> { Ok(h == HostHandle::new(7)) }
         fn host_own_keys(&mut self, _vm: &mut Vm, _h: HostHandle) -> Result<Vec<Value>, JsError> { Ok(Vec::new()) }
     }
     #[test]
-    fn host_is_array_drives_is_array_and_json_stringify() {
+    fn host_arrays_are_treated_as_arrays() {
         let mut realm = Realm::new().expect("realm"); let mut host = ArrayHost;
         for (handle, name) in [(7, "hostArr"), (8, "hostObj")] { let value = realm.vm.alloc_host_object(HostHandle::new(handle), false); let atom = realm.vm.intern(name); realm.vm.declare_global(atom, value, true); }
-        let source = r#"Array.isArray(hostArr) + "|" + Array.isArray(hostObj) + "|" + Array.isArray(new Proxy(hostArr, {})) + "|" + JSON.stringify(hostArr) + "|" + JSON.stringify(hostObj)"#;
+        let source = r#"Array.isArray(hostArr) + "|" + Array.isArray(hostObj) + "|" + Array.isArray(new Proxy(hostArr, {})) + "|" + JSON.stringify(hostArr) + "|" + JSON.stringify(hostObj) + "|" + [0].concat(hostArr, hostObj).length + "|" + [[hostArr], hostObj].flat(2).length + "|" + [0].flatMap(() => hostArr)"#;
         let value = realm.vm.eval_source(source, &mut host).expect("eval host array");
         let text = crate::builtins::to_text_with_host(&mut realm.vm, &mut host, value).expect("text");
-        assert_eq!(text, "true|false|true|[1,2]|{}");
+        assert_eq!(text, "true|false|true|[1,2]|{}|4|3|1,2");
     }
 }

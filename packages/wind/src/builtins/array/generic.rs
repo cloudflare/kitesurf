@@ -667,7 +667,9 @@ pub(super) fn species_info(
     host: &mut dyn HostHooks<Vm>,
     original: Value,
 ) -> R<Species> {
-    if !super::is_array_value(vm, original)? {
+    // A host array's constructor is another realm's %Array%, which the spec ignores.
+    let target = super::proxy_target(vm, original)?;
+    if !target.is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Array) {
         return Ok(Species::Array);
     }
     let constructor_atom = vm.atoms.intern("constructor");

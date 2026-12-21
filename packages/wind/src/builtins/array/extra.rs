@@ -530,7 +530,7 @@ fn flatten_into(
         }
         let value = get_at(vm, host, source, index)?;
         vm.root_temp(value);
-        let nested = depth > 0 && is_array_value(vm, value)?;
+        let nested = depth > 0 && is_array_value(vm, host, value)?;
         if nested {
             let nested_len = length_of(vm, host, value)?;
             flatten_into(vm, host, value, nested_len, depth - 1, level + 1, out)?;
@@ -593,7 +593,7 @@ fn array_flat_map(
             vm.root_temp(value);
             let mapped = invoke_callback(vm, host, callback, this_arg, this, value, index)?;
             vm.root_temp(mapped);
-            if is_array_value(vm, mapped)? {
+            if is_array_value(vm, host, mapped)? {
                 let mapped_len = length_of(vm, host, mapped)?;
                 flatten_into(vm, host, mapped, mapped_len, 0, 0, &mut out)?;
             } else {
@@ -654,7 +654,7 @@ fn is_concat_spreadable(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, item: Value) 
     if !spread.is_undefined() {
         return Ok(to_bool(vm, spread));
     }
-    is_array_value(vm, item)
+    is_array_value(vm, host, item)
 }
 
 fn concat_store(

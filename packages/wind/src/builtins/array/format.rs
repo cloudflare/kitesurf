@@ -32,7 +32,7 @@ pub(super) fn array_to_string(
     };
     let header = vm.heap.header(object_id);
     let builtin = if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-        if is_array_value(vm, this)? {
+        if is_array_value(vm, host, this)? {
             "Array"
         } else if is_callable(vm, this) {
             "Function"
