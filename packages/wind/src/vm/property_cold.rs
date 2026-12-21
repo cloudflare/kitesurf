@@ -419,12 +419,12 @@ pub(super) fn get_on_object(
         return Ok(Some((Some(value), None)));
     }
     if header.shape == ShapeId::DICT {
+        // Conversion leaves an implicit length out of the dictionary, so a miss still
+        // has to reach the checks below instead of the zero on Array.prototype.
         if let Some(value) = get_dict_property(vm, host, header.aux, recv, atom)? {
             return Ok(Some((Some(value), None)));
         }
-        return Ok(Some((None, header.proto)));
-    }
-    if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
+    } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
         let value = read_own_slot(vm, id, header, slot.offset);
         return Ok(Some((Some(value), None)));
     }
