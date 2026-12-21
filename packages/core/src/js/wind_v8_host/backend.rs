@@ -289,6 +289,12 @@ impl V8HostCallbacks for V8Host {
         this: Value,
         args: &[Value],
     ) -> Result<Value, JsError> {
+        if super::handles::reentry_depth() >= 12 {
+            return Err(JsError::new(
+                wind::error::ErrorKind::RangeError,
+                "RuntimeLimitError: Maximum call stack size exceeded",
+            ));
+        }
         let Some(callee) = self.value(fn_slot) else {
             return Err(type_error("host value is not callable"));
         };

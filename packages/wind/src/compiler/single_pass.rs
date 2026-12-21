@@ -282,6 +282,7 @@ impl<'a> SinglePass<'a> {
             labels: SmallVec::new(),
             fixups: SmallVec::new(),
             locals_next: 1,
+            wide_locals_next: 256,
             temp_live: 0,
             max_regs: 1,
             scopes: SmallVec::new(),
@@ -379,6 +380,7 @@ impl<'a> SinglePass<'a> {
         let binding = Binding {
             atom,
             reg,
+            wide_slot: None,
             id,
             owner: func_idx,
             kind,

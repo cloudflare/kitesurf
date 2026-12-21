@@ -18,6 +18,7 @@ mod iter;
 pub(crate) mod ops;
 mod property;
 mod property_cold;
+mod reclaim;
 mod reflect_api;
 mod upvalue;
 #[cfg(test)]
@@ -89,7 +90,7 @@ pub(crate) const MAX_PROXY_HOPS: usize = 1024;
 /// Maximum dense element slots materialized by array length growth.
 pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = 65_536;
 /// Maximum nested native or Rust-entry calls before `RangeError`.
-pub(crate) const MAX_NATIVE_DEPTH: u32 = 256;
+pub(crate) const MAX_NATIVE_DEPTH: u32 = 512;
 
 /// Encodes a two-word `Opcode::Ext` instruction matching the compiler emitter.
 pub fn encode_ext(op: ExtOp, arg0: u16, payload: u32) -> [u32; 2] {
@@ -166,6 +167,8 @@ pub(crate) fn decode_extop(byte: u8) -> Option<ExtOp> {
         59 => ExtOp::ToPropertyKey,
         60 => ExtOp::ToObject,
         61 => ExtOp::TemplateConcat,
+        62 => ExtOp::GetWideLocal,
+        63 => ExtOp::SetWideLocal,
         _ => return None,
     })
 }
@@ -279,6 +282,8 @@ pub struct GlobalBinding {
 pub struct Vm {
     pub heap: Heap,
     pub atoms: AtomTable,
+    pub(crate) pinned_atoms_end: usize,
+    pub(crate) atoms_watermark: usize,
     pub chunks: ChunkArena,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
@@ -321,6 +326,8 @@ impl Vm {
         Self {
             heap: Heap::new(),
             atoms,
+            pinned_atoms_end: 0,
+            atoms_watermark: 0,
             chunks: ChunkArena::new(),
             intrinsics: Intrinsics::default(),
             atom_prototype,

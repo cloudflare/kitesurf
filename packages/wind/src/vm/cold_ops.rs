@@ -965,6 +965,22 @@ fn run_ext(
                 Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
+        ExtOp::GetWideLocal => {
+            let value = vm
+                .regs
+                .get(base + payload as usize)
+                .copied()
+                .unwrap_or(Value::UNDEFINED);
+            set_dest(vm, base + usize::from(args.reg0()), value);
+            ExtOutcome::Continue
+        }
+        ExtOp::SetWideLocal => {
+            let value = read_reg(vm, base, args.reg0());
+            if let Some(slot) = vm.regs.get_mut(base + payload as usize) {
+                *slot = value;
+            }
+            ExtOutcome::Continue
+        }
     }
 }
 

@@ -446,6 +446,14 @@ where
     Closure::<dyn Fn(JsValue, JsValue, JsValue) -> JsValue>::own_aborting(f).into_js_value()
 }
 
+fn make_fallible_closure<F>(f: F) -> JsValue
+where
+    F: Fn(JsValue, JsValue, JsValue) -> Result<JsValue, JsValue> + 'static,
+{
+    Closure::<dyn Fn(JsValue, JsValue, JsValue) -> Result<JsValue, JsValue>>::own_aborting(f)
+        .into_js_value()
+}
+
 fn make_closure2<F>(f: F) -> JsValue
 where
     F: Fn(JsValue, JsValue) -> JsValue + 'static,
@@ -490,7 +498,7 @@ fn ensure_proxy_handler(shared: &SharedRef) -> JsValue {
     let s = shared.clone();
     let get_proto = make_closure1(move |t| proxy_get_proto(&s, &t));
     let s = shared.clone();
-    let apply = make_closure(move |t, this, args| proxy_apply(&s, &t, &this, &args));
+    let apply = make_fallible_closure(move |t, this, args| proxy_apply(&s, &t, &this, &args));
     let s = shared.clone();
     let construct = make_closure2(move |t, args| proxy_construct(&s, &t, &args));
     set_trap(&handler, "get", &get);
@@ -642,19 +650,28 @@ fn convert_args(
     vec![v8_to_wind_in(vm, host, shared, args, 0)]
 }
 
-fn proxy_apply(shared: &SharedRef, target: &JsValue, this: &JsValue, args: &JsValue) -> JsValue {
+fn proxy_apply(
+    shared: &SharedRef,
+    target: &JsValue,
+    this: &JsValue,
+    args: &JsValue,
+) -> Result<JsValue, JsValue> {
     let Some(value) = proxy_value_for_target(shared, target) else {
-        return JsValue::UNDEFINED;
+        return Ok(JsValue::UNDEFINED);
     };
-    crate::js::wind_v8_host::handles::with_active_vm(shared, JsValue::UNDEFINED, |vm| {
+    crate::js::wind_v8_host::handles::with_active_vm(shared, Ok(JsValue::UNDEFINED), |vm| {
         let mut host = nested_host(shared.clone());
         let this_wind = v8_to_wind_in(vm, &mut host, shared, this, 0);
         let args_wind = convert_args(vm, &mut host, shared, args);
-        let out = vm
-            .call_value(value, this_wind, &args_wind, &mut host)
-            .unwrap_or(Value::UNDEFINED);
+        let out = vm.call_value(value, this_wind, &args_wind, &mut host);
         let _ = wind::builtins::promise::drain_microtasks(vm, &mut host, 4096);
-        wind_to_v8_in(vm, &mut host, shared, out, 0)
+        match out {
+            Ok(v) => Ok(wind_to_v8_in(vm, &mut host, shared, v, 0)),
+            Err(error) => {
+                let rt = super::runtime::RuntimeError::from_js(&error, None);
+                Err(super::runtime::error_to_js(&rt))
+            }
+        }
     })
 }
 

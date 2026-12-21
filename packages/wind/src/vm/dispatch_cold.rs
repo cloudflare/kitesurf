@@ -984,16 +984,16 @@ fn settle_async_promise(
 ) -> Result<Value, JsError> {
     let promise_atom = vm.atoms.intern("Promise");
     let Some(binding) = vm.global_binding(promise_atom) else {
-        return match rejected {
-            true => Err(exception::thrown_to_error(vm, value)),
-            false => Ok(value),
+        return if rejected {
+            Err(exception::thrown_to_error(vm, value))
+        } else {
+            Ok(value)
         };
     };
     let method_atom = vm.atoms.intern(if rejected { "reject" } else { "resolve" });
     let base = vm.enter_roots();
-    for v in [value, binding.value] {
-        vm.root_temp(v);
-    }
+    vm.root_temp(value);
+    vm.root_temp(binding.value);
     let result = property::get_property(vm, host, binding.value, method_atom).and_then(|method| {
         vm.root_temp(method);
         vm.call_value(method, binding.value, &[value], host)

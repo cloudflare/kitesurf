@@ -113,7 +113,7 @@ impl<'a> Compiler<'a> {
 
     fn maybe_check_tdz(
         &mut self,
-        kind: crate::compiler::scope::BindingKind,
+        kind: BindingKind,
         init_pos: u32,
         needs_tdz: bool,
         at: u32,
@@ -130,6 +130,10 @@ impl<'a> Compiler<'a> {
         match self.resolve_name(atom)? {
             Resolved::Local { reg, .. } => {
                 self.emit_mov(dst, reg, span);
+                Ok(())
+            }
+            Resolved::WideLocal { slot, .. } => {
+                self.emit_get_wide_local(dst, slot, span);
                 Ok(())
             }
             Resolved::Upval { index, .. } => {
@@ -160,6 +164,15 @@ impl<'a> Compiler<'a> {
             } => {
                 self.maybe_check_tdz(kind, init_pos, needs_tdz, at, reg, span);
                 self.emit_mov(dst, reg, span);
+            }
+            Resolved::WideLocal {
+                slot,
+                kind,
+                init_pos,
+                needs_tdz,
+            } => {
+                self.emit_get_wide_local(dst, slot, span);
+                self.maybe_check_tdz(kind, init_pos, needs_tdz, at, dst, span);
             }
             Resolved::Upval {
                 index,
@@ -915,6 +928,7 @@ pub(crate) fn unwrap_paren(arena: &AstArena, mut expr: ExprId) -> ExprId {
 
 pub(crate) enum LValue {
     Local { reg: u8, constant: bool },
+    WideLocal { slot: u16, constant: bool },
     Upval { index: u16, constant: bool },
     Global { atom: Atom, constant: bool },
     Prop { obj: u8, ic: Option<u8>, atom: Atom },

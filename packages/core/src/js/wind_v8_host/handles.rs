@@ -286,6 +286,10 @@ thread_local! {
     static CTX_UNCHAPERONED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+pub(crate) fn reentry_depth() -> u32 {
+    CTX_REENTRY_DEPTH.with(std::cell::Cell::get)
+}
+
 pub(crate) fn reentry_stats() -> (u32, u32, u32) {
     let depth = CTX_REENTRY_DEPTH.with(std::cell::Cell::get);
     let max = CTX_REENTRY_MAX.with(std::cell::Cell::get);

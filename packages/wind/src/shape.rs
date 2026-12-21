@@ -259,6 +259,36 @@ impl ShapeTable {
         self.shapes.len() <= ShapeId::FIRST_DYNAMIC as usize
     }
 
+    /// Visits every atom referenced by the shape tree.
+    pub(crate) fn for_each_atom(&self, mut f: impl FnMut(Atom)) {
+        for shape in &self.shapes {
+            f(shape.atom);
+            match &shape.transitions {
+                Transitions::None => {}
+                Transitions::Single { atom, .. } => f(*atom),
+                Transitions::Table(table) => {
+                    for &(atom, _) in table.keys() {
+                        f(atom);
+                    }
+                }
+            }
+            if let Some(lookup) = &shape.lookup {
+                match &**lookup {
+                    ShapeLookup::Flat(entries) => {
+                        for &(atom, _) in entries.iter() {
+                            f(atom);
+                        }
+                    }
+                    ShapeLookup::Hash(map) => {
+                        for &atom in map.keys() {
+                            f(atom);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn find_transition(
         &self,
         parent: ShapeId,

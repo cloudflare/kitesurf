@@ -12,6 +12,8 @@ use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsValue;
 
+use crate::js::wind_v8_host::BridgeStats;
+
 struct BridgeBuffers {
     ret_meta: Box<[u32; 16]>,
     str_buf: Box<[u8; 4096]>,
@@ -50,11 +52,21 @@ fn ptr_of(field: impl FnOnce(&BridgeBuffers) -> *const u8) -> usize {
 pub fn ks_bridge_pins() -> String {
     let cycle = crate::js::wind_v8_host::cycle_stats();
     let cycle_fields = cycle.trim_start_matches('{').trim_end_matches('}');
-    let (booted, heap_bytes, gc_threshold, depth, max, unchap) =
-        crate::js::wind_v8_host::bridge_stats();
-    let queue_idle = u32::from(booted);
+    let stats = crate::js::wind_v8_host::bridge_stats();
+    let queue_idle = u32::from(stats.booted);
+    let BridgeStats {
+        heap_bytes,
+        gc_threshold,
+        depth,
+        max,
+        unchap,
+        interner_len,
+        interner_reclaims,
+        pending_mods,
+        ..
+    } = stats;
     format!(
-        "{{\"v8Pins\":0,\"boaPins\":0,\"wrappers\":0,\"weakBoa\":0,\"releasedV8\":0,\"releasedBoa\":0,\"boaHeapBytes\":{heap_bytes},\"boaGcThreshold\":{gc_threshold},\"internerLen\":0,\"internerReclaims\":0,\"internerPendingMods\":0,\"internerQueueIdle\":{queue_idle},\"ctxReentryDepth\":{depth},\"ctxReentryMax\":{max},\"ctxUnchaperoned\":{unchap},\"pumpPromiseJobs\":0,\"pumpFutures\":0,\"pumpDrainBusy\":false,\"pumpTicketWaiters\":0,\"bgTicks\":0,\"bgProgress\":0,\"bgLastTickMs\":0,\"healedAtEntry\":false,{cycle_fields}}}"
+        "{{\"v8Pins\":0,\"boaPins\":0,\"wrappers\":0,\"weakBoa\":0,\"releasedV8\":0,\"releasedBoa\":0,\"boaHeapBytes\":{heap_bytes},\"boaGcThreshold\":{gc_threshold},\"internerLen\":{interner_len},\"internerReclaims\":{interner_reclaims},\"internerPendingMods\":{pending_mods},\"internerQueueIdle\":{queue_idle},\"ctxReentryDepth\":{depth},\"ctxReentryMax\":{max},\"ctxUnchaperoned\":{unchap},\"pumpPromiseJobs\":0,\"pumpFutures\":0,\"pumpDrainBusy\":false,\"pumpTicketWaiters\":0,\"bgTicks\":0,\"bgProgress\":0,\"bgLastTickMs\":0,\"healedAtEntry\":false,{cycle_fields}}}"
     )
 }
 

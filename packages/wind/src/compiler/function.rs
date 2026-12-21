@@ -613,7 +613,7 @@ impl<'a> Compiler<'a> {
         } else {
             SmallVec::new()
         };
-        let mut resets: SmallVec<[u8; 4]> = SmallVec::new();
+        let mut resets: SmallVec<[(u8, Option<u16>); 4]> = SmallVec::new();
         let mut lexicals = collect_block_lexicals(arena, body_stmts);
         analyze_lexicals(arena, body_stmts, &mut lexicals);
         if !is_arrow && func_has_dynamic_env {
@@ -648,10 +648,13 @@ impl<'a> Compiler<'a> {
             let body_scope = self.push_scope_frame(self.ctx().locals_next as u8);
             self.ctx_mut().func_scope = body_scope;
             for (atom, kind) in hoisted {
-                let reg = self.alloc_hidden_local(span)?;
-                self.bind_local(atom, kind, reg, 0, false, false)?;
+                let (reg, wide) = self.alloc_local_slot(span)?;
+                self.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
                 if let Some(&(_, param_reg)) = param_values.iter().find(|(name, _)| *name == atom) {
-                    self.emit_mov(reg, param_reg, span);
+                    match wide {
+                        Some(slot) => self.emit_set_wide_local(param_reg, slot, span),
+                        None => self.emit_mov(reg, param_reg, span),
+                    }
                 }
             }
             for decl in lexicals {
@@ -659,32 +662,48 @@ impl<'a> Compiler<'a> {
                     continue;
                 }
                 let needs_tdz = decl.needs_tdz;
-                let reg = self.alloc_hidden_local(span)?;
-                self.bind_local(decl.atom, decl.kind, reg, decl.init_pos, needs_tdz, false)?;
+                let (reg, wide) = self.alloc_local_slot(span)?;
+                self.bind_local_slot(
+                    decl.atom,
+                    decl.kind,
+                    reg,
+                    wide,
+                    decl.init_pos,
+                    needs_tdz,
+                    false,
+                )?;
                 if needs_tdz {
-                    resets.push(reg);
+                    resets.push((reg, wide));
                 }
             }
-            for reg in resets {
-                self.emit_load_prim(PrimKind::Empty, reg, span);
+            for &(reg, wide) in resets.iter() {
+                self.emit_reset_local(reg, wide, span)?;
             }
         } else {
             for (atom, kind) in hoisted {
                 if self.local_binding(atom).is_some() {
                     continue;
                 }
-                let reg = self.alloc_hidden_local(span)?;
-                self.bind_local(atom, kind, reg, 0, false, false)?;
+                let (reg, wide) = self.alloc_local_slot(span)?;
+                self.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
             }
             for decl in lexicals {
                 if decl.kind == BindingKind::Function || self.local_binding(decl.atom).is_some() {
                     continue;
                 }
                 let needs_tdz = decl.needs_tdz;
-                let reg = self.alloc_hidden_local(span)?;
-                self.bind_local(decl.atom, decl.kind, reg, decl.init_pos, needs_tdz, false)?;
+                let (reg, wide) = self.alloc_local_slot(span)?;
+                self.bind_local_slot(
+                    decl.atom,
+                    decl.kind,
+                    reg,
+                    wide,
+                    decl.init_pos,
+                    needs_tdz,
+                    false,
+                )?;
                 if needs_tdz {
-                    resets.push(reg);
+                    resets.push((reg, wide));
                 }
             }
             let mut arguments_reg = None;
@@ -706,8 +725,8 @@ impl<'a> Compiler<'a> {
                 }
             }
             self.ctx_mut().flags = flags;
-            for reg in resets {
-                self.emit_load_prim(PrimKind::Empty, reg, span);
+            for &(reg, wide) in resets.iter() {
+                self.emit_reset_local(reg, wide, span)?;
             }
             if let Some(reg) = arguments_reg {
                 self.emit_ext(ExtOp::CreateArguments, reg as u16, 0, span);
@@ -813,6 +832,9 @@ impl<'a> Compiler<'a> {
         self.compile_closure_into(func_id, tmp, span)?;
         match self.resolve_name(atom)? {
             crate::compiler::scope::Resolved::Local { reg, .. } => self.emit_mov(reg, tmp, span),
+            crate::compiler::scope::Resolved::WideLocal { slot, .. } => {
+                self.emit_set_wide_local(tmp, slot, span);
+            }
             crate::compiler::scope::Resolved::Upval { index, .. } => {
                 self.emit_abx(Opcode::SetUpval, tmp, index, span);
             }

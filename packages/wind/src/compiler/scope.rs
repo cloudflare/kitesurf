@@ -48,6 +48,7 @@ impl BindingKind {
 pub(crate) struct Binding {
     pub atom: Atom,
     pub reg: u8,
+    pub wide_slot: Option<u16>,
     pub id: u32,
     pub owner: usize,
     pub kind: BindingKind,
@@ -125,6 +126,12 @@ impl ScopeFrame {
 pub(crate) enum Resolved {
     Local {
         reg: u8,
+        kind: BindingKind,
+        init_pos: u32,
+        needs_tdz: bool,
+    },
+    WideLocal {
+        slot: u16,
         kind: BindingKind,
         init_pos: u32,
         needs_tdz: bool,
@@ -550,7 +557,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         func_idx: usize,
         owner: usize,
         binding_id: u32,
-        reg: u8,
+        reg: u16,
     ) -> Result<u16, JsError> {
         if let Some(ctx) = self.funcs.get(func_idx)
             && let Some(&(_, idx)) = ctx.upvalue_cache.iter().find(|(id, _)| *id == binding_id)
@@ -568,7 +575,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             self.mark_captured(owner, binding_id);
             UpvalueDesc {
                 is_local: true,
-                index: reg as u16,
+                index: reg,
             }
         } else {
             let parent_slot = self.ensure_upvalue(parent, owner, binding_id, reg)?;
@@ -607,7 +614,8 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
                 if binding.global {
                     return Ok(Resolved::Global);
                 }
-                let index = self.ensure_upvalue(cur, binding.owner, binding.id, binding.reg)?;
+                let slot = binding.wide_slot.unwrap_or(u16::from(binding.reg));
+                let index = self.ensure_upvalue(cur, binding.owner, binding.id, slot)?;
                 return Ok(Resolved::Upval {
                     index,
                     kind: binding.kind,
@@ -631,6 +639,14 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
                 ErrorKind::InternalError,
                 "local binding from foreign frame",
             ));
+        }
+        if let Some(slot) = binding.wide_slot {
+            return Ok(Resolved::WideLocal {
+                slot,
+                kind: binding.kind,
+                init_pos: binding.init_pos,
+                needs_tdz: binding.needs_tdz,
+            });
         }
         Ok(Resolved::Local {
             reg: binding.reg,
@@ -721,6 +737,26 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     /// Returns the current active binding for `atom` if local to this frame.
     pub(crate) fn local_binding(&self, atom: Atom) -> Option<Binding> {
         self.find_in_func_scopes(self.cur, atom)
+    }
+
+    /// Emits a TDZ check for a wide local when the reference precedes init.
+    pub(crate) fn check_wide_local_tdz(
+        &mut self,
+        slot: u16,
+        kind: BindingKind,
+        init_pos: u32,
+        needs_tdz: bool,
+        at: u32,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if needs_tdz && kind.is_lexical() && at < init_pos {
+            let mark = self.temp_mark();
+            let tmp = self.alloc_temp(span)?;
+            self.emit_get_wide_local(tmp, slot, span);
+            self.emit_check_tdz(tmp, span);
+            self.free_temps(mark);
+        }
+        Ok(())
     }
 }
 

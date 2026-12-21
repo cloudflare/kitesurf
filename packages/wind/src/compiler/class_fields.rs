@@ -56,6 +56,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn load_name_to(&mut self, atom: Atom, dst: u8, span: Span) -> Result<(), JsError> {
         match self.resolve_name(atom)? {
             Resolved::Local { reg, .. } => self.emit_mov(dst, reg, span),
+            Resolved::WideLocal { slot, .. } => self.emit_get_wide_local(dst, slot, span),
             Resolved::Upval { index, .. } => self.emit_abx(Opcode::GetUpval, dst, index, span),
             Resolved::Global => {
                 let idx = self.chunk_atom_idx(atom)?;
@@ -73,6 +74,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         match self.resolve_name(atom)? {
             Resolved::Local { reg, .. } => self.emit_mov(reg, value_reg, span),
+            Resolved::WideLocal { slot, .. } => self.emit_set_wide_local(value_reg, slot, span),
             Resolved::Upval { index, .. } => {
                 self.emit_abx(Opcode::SetUpval, value_reg, index, span)
             }

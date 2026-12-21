@@ -61,6 +61,8 @@ impl Atom {
 }
 
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+/// Offset sentinel marking a freed atom slot.
+const FREE_OFFSET: u32 = u32::MAX;
 
 #[inline]
 fn mix_word(hash: u64, word: u64) -> u64 {
@@ -143,6 +145,9 @@ pub struct AtomTable {
     buf: String,
     offsets: Vec<(u32, u32)>,
     table: HashTable<u32>,
+    free: Vec<u32>,
+    live_count: usize,
+    reclaims: u64,
 }
 
 impl AtomTable {
@@ -161,6 +166,7 @@ impl AtomTable {
             buf,
             offsets,
             table,
+            ..
         } = self;
         offsets.reserve(extra);
         buf.reserve(extra.saturating_mul(8));
@@ -175,6 +181,9 @@ impl AtomTable {
             buf,
             offsets,
             table,
+            free,
+            live_count,
+            ..
         } = self;
         if let Some(&id) = table.find(hash, |&id| {
             let (offset, len) = offsets[id as usize];
@@ -183,10 +192,17 @@ impl AtomTable {
         }) {
             return Atom(id);
         }
-        let id = offsets.len() as u32;
         let offset = buf.len() as u32;
+        let id = if let Some(id) = free.pop() {
+            offsets[id as usize] = (offset, bytes.len() as u32);
+            id
+        } else {
+            let id = offsets.len() as u32;
+            offsets.push((offset, bytes.len() as u32));
+            id
+        };
         buf.push_str(s);
-        offsets.push((offset, bytes.len() as u32));
+        *live_count += 1;
         table.insert_unique(hash, id, |&existing| hash_entry(buf, offsets, existing));
         Atom(id)
     }
@@ -198,20 +214,98 @@ impl AtomTable {
             return None;
         }
         let (offset, len) = *self.offsets.get(atom.0 as usize)?;
+        if offset == FREE_OFFSET {
+            return None;
+        }
         let start = offset as usize;
         self.buf.get(start..start + len as usize)
     }
 
-    /// Returns the number of interned atoms.
+    /// Returns the number of interned slots, including reclaimed ones.
     #[inline]
     pub fn len(&self) -> usize {
         self.offsets.len()
     }
 
+    /// Returns the number of live interned atoms.
+    #[inline]
+    pub fn live_len(&self) -> usize {
+        self.live_count
+    }
+
+    /// Returns the number of reclaim passes that freed slots.
+    #[inline]
+    pub fn reclaims(&self) -> u64 {
+        self.reclaims
+    }
+
+    /// Notes a reclaim pass that found every slot live.
+    #[inline]
+    pub(crate) fn note_reclaim_pass(&mut self) {
+        self.reclaims += 1;
+    }
+
     /// Returns `true` when no atoms have been interned.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.offsets.is_empty()
+        self.live_count == 0
+    }
+
+    /// Frees every atom not marked in `live`, returning how many were freed.
+    pub fn reclaim(&mut self, live: &[bool]) -> usize {
+        let Self {
+            buf,
+            offsets,
+            table,
+            free,
+            live_count,
+            reclaims,
+        } = self;
+        let mut freed = 0usize;
+        for id in 0..offsets.len() {
+            let (offset, len) = offsets[id];
+            if offset == FREE_OFFSET {
+                continue;
+            }
+            if id < live.len() && live[id] {
+                continue;
+            }
+            let start = offset as usize;
+            let hash = hash_bytes(&buf.as_bytes()[start..start + len as usize]);
+            if let Ok(entry) = table.find_entry(hash, |&existing| existing == id as u32) {
+                let _ = entry.remove();
+            }
+            offsets[id] = (FREE_OFFSET, 0);
+            free.push(id as u32);
+            *live_count = live_count.saturating_sub(1);
+            freed += 1;
+        }
+        if freed > 0 {
+            *reclaims += 1;
+        }
+        if buf.len() > 128 * 1024 {
+            let live_bytes: usize = offsets
+                .iter()
+                .filter(|(offset, _)| *offset != FREE_OFFSET)
+                .map(|(_, len)| *len as usize)
+                .sum();
+            let dead_bytes = buf.len().saturating_sub(live_bytes);
+            if dead_bytes > 64 * 1024 {
+                let mut compacted = String::with_capacity(live_bytes);
+                for entry in offsets.iter_mut() {
+                    let (offset, len) = *entry;
+                    if offset == FREE_OFFSET {
+                        continue;
+                    }
+                    let start = offset as usize;
+                    let text = &buf[start..start + len as usize];
+                    entry.0 = compacted.len() as u32;
+                    compacted.push_str(text);
+                }
+                *buf = compacted;
+            }
+        }
+        freed
     }
 }
 
@@ -262,5 +356,39 @@ mod tests {
         assert_eq!(table.resolve(symbol_atom), None);
         assert_eq!(Atom(3).symbol_id(), None);
         assert!(Atom::INVALID.is_invalid());
+    }
+
+    #[test]
+    fn reclaim_frees_dead_atoms_and_reuses_slots() {
+        let mut table = AtomTable::new();
+        let keep = table.intern("keep");
+        let dead_a = table.intern("dead_a");
+        let dead_b = table.intern("dead_b");
+        assert_eq!(table.live_len(), 3);
+        assert_eq!(table.reclaims(), 0);
+        let mut live = vec![false; table.len()];
+        live[keep.0 as usize] = true;
+        assert_eq!(table.reclaim(&live), 2);
+        assert_eq!(table.live_len(), 1);
+        assert_eq!(table.reclaims(), 1);
+        assert_eq!(table.resolve(keep), Some("keep"));
+        assert_eq!(table.resolve(dead_a), None);
+        assert_eq!(table.resolve(dead_b), None);
+        let reused = table.intern("fresh");
+        assert!(reused == dead_a || reused == dead_b);
+        let other_dead = if reused == dead_a { dead_b } else { dead_a };
+        assert_eq!(table.resolve(reused), Some("fresh"));
+        assert_eq!(table.resolve(other_dead), None);
+        assert_eq!(table.intern("keep"), keep);
+        assert_eq!(table.intern("fresh"), reused);
+        assert_eq!(table.live_len(), 2);
+        let mut all_live = vec![false; table.len()];
+        all_live[keep.0 as usize] = true;
+        all_live[reused.0 as usize] = true;
+        assert_eq!(table.reclaim(&all_live), 0);
+        assert_eq!(table.live_len(), 2);
+        assert_eq!(table.reclaims(), 1);
+        assert_eq!(table.resolve(keep), Some("keep"));
+        assert_eq!(table.resolve(reused), Some("fresh"));
     }
 }

@@ -371,6 +371,7 @@ impl SinglePass<'_> {
                 Ok(Ev::Upval(index))
             }
             (Resolved::Global, _, _) => Ok(Ev::Global(atom)),
+            (Resolved::WideLocal { .. }, _, _) => Err(()),
         }
     }
 }
@@ -500,6 +501,7 @@ impl<'a> Compiler<'a> {
                     self.emit_mov(d, if prefix { new } else { old }, span);
                 }
             }
+            Resolved::WideLocal { .. } => return Ok(false),
         }
         self.free_temps(mark);
         Ok(true)

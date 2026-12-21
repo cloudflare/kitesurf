@@ -115,18 +115,18 @@ impl<'a> Compiler<'a> {
         let start = self.ctx().locals_next as u8;
         let scope_idx = self.push_scope_frame(start);
         analyze_lexicals(self.arena, stmts, decls);
-        let mut resets: smallvec::SmallVec<[u8; 4]> = smallvec::SmallVec::new();
+        let mut resets: smallvec::SmallVec<[(u8, Option<u16>); 4]> = smallvec::SmallVec::new();
         for &decl in decls.iter() {
             let needs_tdz = decl.kind.is_lexical() && decl.kind != BindingKind::Function;
-            let reg = self.alloc_hidden_local(span)?;
+            let (reg, wide) = self.alloc_local_slot(span)?;
             let tdz = needs_tdz && decl.needs_tdz;
-            self.bind_local(decl.atom, decl.kind, reg, decl.init_pos, tdz, false)?;
+            self.bind_local_slot(decl.atom, decl.kind, reg, wide, decl.init_pos, tdz, false)?;
             if tdz {
-                resets.push(reg);
+                resets.push((reg, wide));
             }
         }
-        for reg in resets {
-            self.emit_load_prim(PrimKind::Empty, reg, span);
+        for &(reg, wide) in resets.iter() {
+            self.emit_reset_local(reg, wide, span)?;
         }
         self.emit_block_functions(stmts, span)?;
         Ok(BlockExit {
@@ -302,12 +302,25 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let node = self.arena.pat(pat);
         if let PatKind::Ident(atom) = node.kind {
-            if let Resolved::Local { reg, .. } = self.resolve_name(atom)? {
-                let at = span.start;
-                if matches!(kind, VarKind::Let | VarKind::Const) && at < node.span.end {
-                    // Direct destination advance preserves zero-Mov initializers.
+            match self.resolve_name(atom)? {
+                Resolved::Local { reg, .. } => {
+                    let at = span.start;
+                    if matches!(kind, VarKind::Let | VarKind::Const) && at < node.span.end {
+                        // Direct destination advance preserves zero-Mov initializers.
+                    }
+                    return self.compile_expr_to(init, reg);
                 }
-                return self.compile_expr_to(init, reg);
+                Resolved::WideLocal { slot, .. } => {
+                    let mark = self.temp_mark();
+                    let tmp = self.alloc_temp(span)?;
+                    let result = self.compile_expr_to(init, tmp);
+                    if result.is_ok() {
+                        self.emit_set_wide_local(tmp, slot, span);
+                    }
+                    self.free_temps(mark);
+                    return result;
+                }
+                _ => {}
             }
             let mark = self.temp_mark();
             let tmp = self.alloc_temp(span)?;
@@ -337,6 +350,10 @@ impl<'a> Compiler<'a> {
         match self.resolve_name(atom)? {
             Resolved::Local { reg, .. } => {
                 self.emit_mov(reg, value_reg, span);
+                Ok(())
+            }
+            Resolved::WideLocal { slot, .. } => {
+                self.emit_set_wide_local(value_reg, slot, span);
                 Ok(())
             }
             Resolved::Upval { index, .. } => {
@@ -502,8 +519,8 @@ impl<'a> Compiler<'a> {
             let mut names = NameList::new();
             pattern_names(self.arena, pat, &mut names);
             for &(atom, _) in &names {
-                let reg = self.alloc_hidden_local(span)?;
-                self.bind_local(atom, binding_kind, reg, 0, false, false)?;
+                let (reg, wide) = self.alloc_local_slot(span)?;
+                self.bind_local_slot(atom, binding_kind, reg, wide, 0, false, false)?;
             }
         }
         Ok(())
@@ -864,8 +881,19 @@ impl<'a> Compiler<'a> {
                 "anonymous class declaration",
             ));
         };
-        if let Resolved::Local { reg, .. } = self.resolve_name(atom)? {
-            return self.compile_class_into(class, reg, span);
+        match self.resolve_name(atom)? {
+            Resolved::Local { reg, .. } => return self.compile_class_into(class, reg, span),
+            Resolved::WideLocal { slot, .. } => {
+                let mark = self.temp_mark();
+                let tmp = self.alloc_temp(span)?;
+                let result = self.compile_class_into(class, tmp, span);
+                if result.is_ok() {
+                    self.emit_set_wide_local(tmp, slot, span);
+                }
+                self.free_temps(mark);
+                return result;
+            }
+            _ => {}
         }
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;

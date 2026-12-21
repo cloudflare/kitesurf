@@ -138,9 +138,9 @@ impl<'a> Compiler<'a> {
         let _name_scope = self.push_scope_frame(start_reg);
         let mut class_name_reg = None;
         if let Some(atom) = class_name {
-            let reg = self.alloc_hidden_local(span)?;
-            self.bind_local(atom, BindingKind::Const, reg, 0, false, false)?;
-            class_name_reg = Some(reg);
+            let (reg, wide) = self.alloc_local_slot(span)?;
+            self.bind_local_slot(atom, BindingKind::Const, reg, wide, 0, false, false)?;
+            class_name_reg = Some((reg, wide));
         }
         let result = (|| {
             let hidden_fields = if instance_fields.is_empty() && instance_private_methods.is_empty()
@@ -169,8 +169,11 @@ impl<'a> Compiler<'a> {
             let ctor_idx = self.push_child_chunk(ctor_chunk)?;
             let payload = ctor_idx as u32 | ((heritage_reg as u32) << 16);
             self.emit_ext(ExtOp::CreateClass, dst as u16, payload, span);
-            if let Some(reg) = class_name_reg {
-                self.emit_mov(reg, dst, span);
+            if let Some((reg, wide)) = class_name_reg {
+                match wide {
+                    Some(slot) => self.emit_set_wide_local(dst, slot, span),
+                    None => self.emit_mov(reg, dst, span),
+                }
             }
             let proto_reg = self.alloc_temp(span)?;
             self.emit_class_prototype(proto_reg, dst, span)?;
@@ -543,35 +546,36 @@ impl<'a> Compiler<'a> {
             self.begin_synthetic_function(parent, span)?;
             for (atom, kind) in collect_function_vars(self.arena, &stmts, false) {
                 if self.local_binding(atom).is_none() {
-                    let reg = self.alloc_hidden_local(span)?;
-                    self.bind_local(atom, kind, reg, 0, false, false)?;
+                    let (reg, wide) = self.alloc_local_slot(span)?;
+                    self.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
                 }
             }
             let mut lexicals = collect_block_lexicals(self.arena, &stmts);
             analyze_lexicals(self.arena, &stmts, &mut lexicals);
-            let mut resets: SmallVec<[u8; 4]> = SmallVec::new();
+            let mut resets: SmallVec<[(u8, Option<u16>); 4]> = SmallVec::new();
             for decl in lexicals {
                 if decl.kind == BindingKind::Function || self.local_binding(decl.atom).is_some() {
                     continue;
                 }
-                let reg = self.alloc_hidden_local(span)?;
-                self.bind_local(
+                let (reg, wide) = self.alloc_local_slot(span)?;
+                self.bind_local_slot(
                     decl.atom,
                     decl.kind,
                     reg,
+                    wide,
                     decl.init_pos,
                     decl.needs_tdz,
                     false,
                 )?;
                 if decl.needs_tdz {
-                    resets.push(reg);
+                    resets.push((reg, wide));
                 }
             }
             for (_, func) in self.collect_hoisted_functions(&stmts) {
                 self.emit_hoisted_class_function(func, span)?;
             }
-            for reg in resets {
-                self.emit_load_prim(PrimKind::Empty, reg, span);
+            for &(reg, wide) in resets.iter() {
+                self.emit_reset_local(reg, wide, span)?;
             }
             self.compile_statements(&stmts)?;
             self.finish_synthetic(span)
@@ -601,6 +605,7 @@ impl<'a> Compiler<'a> {
         {
             match self.resolve_name(atom)? {
                 Resolved::Local { reg, .. } => self.emit_mov(reg, tmp, span),
+                Resolved::WideLocal { slot, .. } => self.emit_set_wide_local(tmp, slot, span),
                 Resolved::Upval { index, .. } => self.emit_abx(Opcode::SetUpval, tmp, index, span),
                 Resolved::Global => {
                     let idx = self.chunk_atom_idx(atom)?;

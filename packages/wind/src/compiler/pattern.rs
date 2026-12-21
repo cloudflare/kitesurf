@@ -52,6 +52,7 @@ impl<'a> Compiler<'a> {
     fn store_ident_value(&mut self, atom: Atom, value_reg: u8, span: Span) -> Result<(), JsError> {
         match self.resolve_name(atom)? {
             Resolved::Local { reg, .. } => self.emit_mov(reg, value_reg, span),
+            Resolved::WideLocal { slot, .. } => self.emit_set_wide_local(value_reg, slot, span),
             Resolved::Upval { index, .. } => {
                 self.emit_abx(Opcode::SetUpval, value_reg, index, span);
             }
@@ -843,6 +844,24 @@ impl<'a> Compiler<'a> {
                         self.emit_define_function_name(reg, name, span)?;
                     }
                     self.emit_mov(dst, reg, span);
+                    return Ok(());
+                }
+                Resolved::WideLocal {
+                    slot,
+                    kind,
+                    init_pos,
+                    needs_tdz,
+                } => {
+                    let at = self.arena.expr(target).span.start;
+                    self.check_wide_local_tdz(slot, kind, init_pos, needs_tdz, at, span)?;
+                    self.compile_expr_to(value, dst)?;
+                    if kind == BindingKind::Const {
+                        return self.emit_raise_type_error(span);
+                    }
+                    if let Some(name) = name {
+                        self.emit_define_function_name(dst, name, span)?;
+                    }
+                    self.emit_set_wide_local(dst, slot, span);
                     return Ok(());
                 }
                 Resolved::Upval { index, kind, .. } => {

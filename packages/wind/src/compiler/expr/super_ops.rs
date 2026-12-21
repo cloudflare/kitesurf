@@ -822,6 +822,25 @@ impl<'a> Compiler<'a> {
                         constant: kind == BindingKind::Const,
                     })
                 }
+                Resolved::WideLocal {
+                    slot,
+                    kind,
+                    init_pos,
+                    needs_tdz,
+                } => {
+                    self.check_wide_local_tdz(
+                        slot,
+                        kind,
+                        init_pos,
+                        needs_tdz,
+                        node.span.start,
+                        span,
+                    )?;
+                    Ok(super::LValue::WideLocal {
+                        slot,
+                        constant: kind == BindingKind::Const,
+                    })
+                }
                 Resolved::Upval {
                     index,
                     kind,
@@ -927,6 +946,9 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         match lv {
             super::LValue::Local { reg, .. } => self.emit_mov(dst, *reg, span),
+            super::LValue::WideLocal { slot, .. } => {
+                self.emit_get_wide_local(dst, *slot, span);
+            }
             super::LValue::Upval { index, .. } => {
                 self.emit_abx(Opcode::GetUpval, dst, *index, span)
             }
@@ -964,6 +986,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let constant = match lv {
             super::LValue::Local { constant, .. }
+            | super::LValue::WideLocal { constant, .. }
             | super::LValue::Upval { constant, .. }
             | super::LValue::Global { constant, .. }
             | super::LValue::Private { constant, .. } => *constant,
@@ -974,6 +997,9 @@ impl<'a> Compiler<'a> {
         }
         match lv {
             super::LValue::Local { reg, .. } => self.emit_mov(*reg, value, span),
+            super::LValue::WideLocal { slot, .. } => {
+                self.emit_set_wide_local(value, *slot, span);
+            }
             super::LValue::Upval { index, .. } => {
                 self.emit_abx(Opcode::SetUpval, value, *index, span)
             }

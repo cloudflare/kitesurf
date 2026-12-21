@@ -19,7 +19,7 @@ use wind::value::{ChunkId, Value};
 use wind::vm::Vm;
 
 use super::backend::{V8Host, v8_error_to_wind};
-use super::handles::{SharedRef, VmLease, VmSwap, discard_parked_vm};
+use super::handles::{SharedRef, VmLease, VmSwap, discard_parked_vm, with_active_vm};
 use super::realm::{
     RealmHandle, V8Realm, build_realm, convert_in, convert_out, drain_in, eval_source_in,
     marshal_in, with_realm,
@@ -96,8 +96,10 @@ pub(crate) struct V8Runtime {
 impl V8Runtime {
     fn new() -> Result<Self, RuntimeError> {
         let target: JsValue = js_sys::global().into();
+        let page = build_realm(target)?;
+        with_active_vm(&page.shared, (), |vm| vm.pin_bootstrap_atoms());
         Ok(Self {
-            page: build_realm(target)?,
+            page,
             frames: HashMap::new(),
             store: StoreBridge::default(),
             cycle: CycleState::default(),
@@ -118,6 +120,7 @@ impl V8Runtime {
                 discard_parked_vm(&old.realm.shared);
             }
             let realm = build_realm(window.clone())?;
+            with_active_vm(&realm.shared, (), |vm| vm.pin_bootstrap_atoms());
             self.frames.insert(
                 frame_id.to_owned(),
                 FrameRealm {
@@ -202,6 +205,20 @@ thread_local! {
     static REJECTION_HOOK: RefCell<Option<JsValue>> = const { RefCell::new(None) };
     static PENDING_STORE: RefCell<Option<(usize, Option<crate::js::wind_runtime::CodeStoreCallbacks>)>> =
         const { RefCell::new(None) };
+    static RECLAIM_TICKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn eval_reclaim_threshold() -> usize {
+    let next = RECLAIM_TICKS.with(|cell| {
+        let n = cell.get().wrapping_add(1);
+        cell.set(n);
+        n
+    });
+    if next.is_multiple_of(4) {
+        0
+    } else {
+        1
+    }
 }
 
 fn with_runtime<T>(
@@ -266,7 +283,9 @@ pub(crate) fn eval_page(src: &str, url: Option<&str>) -> Result<JsValue, Runtime
             Some(url) => RuntimeError::from_js(&error, Some((src, url))),
             None => RuntimeError::from_js(&error, None),
         })?;
-        Ok(convert_out(vm, shared, value))
+        let out = convert_out(vm, shared, value);
+        let _ = vm.reclaim_atoms(eval_reclaim_threshold());
+        Ok(out)
     })
 }
 
@@ -291,6 +310,8 @@ pub(crate) fn evaluate_module(
             let value_js = convert_out(vm, shared, value);
             let _ = Reflect::set(&object, &key_js, &value_js);
         }
+        drop(module_runtime);
+        let _ = vm.reclaim_atoms(64);
         Ok(object.into())
     })
     .map_err(|error| error.stack)
@@ -442,7 +463,7 @@ fn prepare_eval(request: &EvalRequest) -> Result<Prepared, RuntimeError> {
     with_realm(&handle, |vm, host, shared, code| {
         let value = eval_source_in(vm, host, code, &request.src, false)
             .map_err(|error| RuntimeError::from_js(&error, None))?;
-        prepare_result(
+        let prepared = prepare_result(
             vm,
             host,
             shared,
@@ -450,7 +471,9 @@ fn prepare_eval(request: &EvalRequest) -> Result<Prepared, RuntimeError> {
             value,
             request.await_promise,
             request.by_value,
-        )
+        )?;
+        let _ = vm.reclaim_atoms(eval_reclaim_threshold());
+        Ok(prepared)
     })
 }
 
@@ -481,7 +504,7 @@ fn prepare_call(request: &CallRequest) -> Result<Prepared, RuntimeError> {
             .call_value(callee, this_wind, &args, host)
             .map_err(|error| RuntimeError::from_js(&error, None))?;
         drain_in(vm, host).map_err(|error| RuntimeError::from_js(&error, None))?;
-        prepare_result(
+        let prepared = prepare_result(
             vm,
             host,
             shared,
@@ -489,7 +512,9 @@ fn prepare_call(request: &CallRequest) -> Result<Prepared, RuntimeError> {
             value,
             request.await_promise,
             request.by_value,
-        )
+        )?;
+        let _ = vm.reclaim_atoms(eval_reclaim_threshold());
+        Ok(prepared)
     })
 }
 
@@ -831,20 +856,50 @@ pub(crate) fn set_code_store(
     crate::swap_alloc::set_hook(Some(pressure_round));
 }
 
-pub(crate) fn bridge_stats() -> (bool, usize, usize, u32, u32, u32) {
+pub(crate) struct BridgeStats {
+    pub booted: bool,
+    pub heap_bytes: usize,
+    pub gc_threshold: usize,
+    pub depth: u32,
+    pub max: u32,
+    pub unchap: u32,
+    pub interner_len: usize,
+    pub interner_reclaims: u64,
+    pub pending_mods: usize,
+}
+
+pub(crate) fn bridge_stats() -> BridgeStats {
     let (depth, max, unchap) = super::handles::reentry_stats();
-    let (booted, heap_bytes, gc_threshold) = RUNTIME.with(|cell| {
-        let Ok(borrow) = cell.try_borrow() else {
-            return (true, 0, 0);
-        };
-        let Some(runtime) = borrow.as_ref() else {
-            return (false, 0, 0);
-        };
-        let heap = total_live_bytes(runtime);
-        let threshold = read_realm(&runtime.page, 0, |vm| vm.heap.gc_threshold());
-        (true, heap, threshold)
-    });
-    (booted, heap_bytes, gc_threshold, depth, max, unchap)
+    let (booted, heap_bytes, gc_threshold, interner_len, interner_reclaims) =
+        RUNTIME.with(|cell| {
+            let Ok(borrow) = cell.try_borrow() else {
+                return (true, 0, 0, 0, 0);
+            };
+            let Some(runtime) = borrow.as_ref() else {
+                return (false, 0, 0, 0, 0);
+            };
+            let heap = total_live_bytes(runtime);
+            let (threshold, interner_len, interner_reclaims) =
+                read_realm(&runtime.page, (0, 0, 0), |vm| {
+                    (
+                        vm.heap.gc_threshold(),
+                        vm.atoms.live_len(),
+                        vm.atoms.reclaims(),
+                    )
+                });
+            (true, heap, threshold, interner_len, interner_reclaims)
+        });
+    BridgeStats {
+        booted,
+        heap_bytes,
+        gc_threshold,
+        depth,
+        max,
+        unchap,
+        interner_len,
+        interner_reclaims,
+        pending_mods: 0,
+    }
 }
 
 pub(crate) fn code_stats() -> String {

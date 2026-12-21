@@ -245,6 +245,8 @@ pub enum ExtOp {
     ToPropertyKey = 59,
     ToObject = 60,
     TemplateConcat = 61,
+    GetWideLocal = 62,
+    SetWideLocal = 63,
 }
 
 /// Immediate operand tags for `Opcode::LoadPrim`.

@@ -77,6 +77,8 @@ pub(super) fn ext_op_from_byte(raw: u8) -> Option<ExtOp> {
         59 => ExtOp::ToPropertyKey,
         60 => ExtOp::ToObject,
         61 => ExtOp::TemplateConcat,
+        62 => ExtOp::GetWideLocal,
+        63 => ExtOp::SetWideLocal,
         _ => return None,
     })
 }
@@ -392,6 +394,17 @@ fn verify_ext(
             let delta = sign_extend_24(payload);
             jumps.push((pc, (pc as i64) + 2 + delta));
         }
+        ExtOp::GetWideLocal | ExtOp::SetWideLocal => {
+            if arg0 >= 256 || payload > u32::from(u16::MAX) {
+                return Err(invalid("wide local operand out of range"));
+            }
+            check_reg(arg0 as u8, max)?;
+            if (payload as usize) >= usize::from(max) {
+                return Err(invalid(format!(
+                    "wide local slot {payload} out of bounds (max_regs={max})"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -551,9 +564,9 @@ pub fn verify_chunk(body: &ChunkBody) -> Result<(), CoreError> {
 
 #[inline(never)]
 pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
-    if body.max_regs == 0 || body.max_regs > 256 {
+    if body.max_regs == 0 {
         return Err(invalid(format!(
-            "invalid max_regs {} (expected 1..=256)",
+            "invalid max_regs {} (expected 1..=65535)",
             body.max_regs
         )));
     }

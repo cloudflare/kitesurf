@@ -529,6 +529,13 @@ impl<'a> Compiler<'a> {
         let _ = span;
         match self.resolve_name(atom)? {
             Resolved::Local { reg, .. } => Ok((1, vec![encode_abx(Opcode::Mov, dst, reg as u16)])),
+            Resolved::WideLocal { slot, .. } => Ok((
+                2,
+                vec![
+                    encode_abx(Opcode::Ext, ExtOp::GetWideLocal as u8, dst as u16),
+                    u32::from(slot),
+                ],
+            )),
             Resolved::Upval { index, .. } => {
                 Ok((1, vec![encode_abx(Opcode::GetUpval, dst, index)]))
             }
@@ -547,6 +554,13 @@ impl<'a> Compiler<'a> {
             Resolved::Local { reg, .. } => {
                 Ok((1, vec![encode_abx(Opcode::Mov, reg, value_reg as u16)]))
             }
+            Resolved::WideLocal { slot, .. } => Ok((
+                2,
+                vec![
+                    encode_abx(Opcode::Ext, ExtOp::SetWideLocal as u8, value_reg as u16),
+                    u32::from(slot),
+                ],
+            )),
             Resolved::Upval { index, .. } => {
                 Ok((1, vec![encode_abx(Opcode::SetUpval, value_reg, index)]))
             }
@@ -567,6 +581,15 @@ impl<'a> Compiler<'a> {
                 vec![
                     encode_abx(Opcode::Ext, ExtOp::TypeOf as u8, dst as u16),
                     u32::from(reg),
+                ],
+            )),
+            Resolved::WideLocal { slot, .. } => Ok((
+                4,
+                vec![
+                    encode_abx(Opcode::Ext, ExtOp::GetWideLocal as u8, dst as u16),
+                    u32::from(slot),
+                    encode_abx(Opcode::Ext, ExtOp::TypeOf as u8, dst as u16),
+                    u32::from(dst),
                 ],
             )),
             Resolved::Upval { index, .. } => Ok((

@@ -28,6 +28,9 @@ use crate::value::{ChunkId, Value};
 /// Max normal register index (255 is reserved for the compare fallback scratch).
 pub(crate) const MAX_LOCAL_REG: u16 = 255;
 
+/// Fast local limit leaving 39 registers below 255 for expression temps.
+const MAX_FAST_LOCAL: u16 = 216;
+
 /// One pending exception table entry resolved from labels at finalization.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingHandler {
@@ -73,6 +76,7 @@ pub(crate) struct FuncCtx {
     pub labels: SmallVec<[Option<usize>; 8]>,
     pub fixups: SmallVec<[Fixup; 8]>,
     pub locals_next: u16,
+    pub wide_locals_next: u16,
     pub temp_live: u16,
     pub max_regs: u16,
     pub scopes: SmallVec<[ScopeFrame; 1]>,
@@ -114,6 +118,7 @@ impl FuncCtx {
             labels: SmallVec::new(),
             fixups: SmallVec::new(),
             locals_next: 1,
+            wide_locals_next: 256,
             temp_live: 0,
             max_regs: 1,
             scopes: SmallVec::new(),
@@ -302,28 +307,22 @@ impl<'a> Compiler<'a> {
     pub(crate) fn emit_jmp_if_false_label(&mut self, reg: u8, label: usize, span: Span) {
         let pc = self.ctx().code.len();
         self.emit_abx(Opcode::JmpIfFalse, reg, 0, span);
-        self.add_fixup(
-            pc,
-            label,
-            FixupKind::Rel16 {
-                op: Opcode::JmpIfFalse,
-                a: reg,
-            },
-        );
+        let kind = FixupKind::Rel16 {
+            op: Opcode::JmpIfFalse,
+            a: reg,
+        };
+        self.add_fixup(pc, label, kind);
     }
 
     /// Emits `JmpIfTrue r[reg]` to `label`.
     pub(crate) fn emit_jmp_if_true_label(&mut self, reg: u8, label: usize, span: Span) {
         let pc = self.ctx().code.len();
         self.emit_abx(Opcode::JmpIfTrue, reg, 0, span);
-        self.add_fixup(
-            pc,
-            label,
-            FixupKind::Rel16 {
-                op: Opcode::JmpIfTrue,
-                a: reg,
-            },
-        );
+        let kind = FixupKind::Rel16 {
+            op: Opcode::JmpIfTrue,
+            a: reg,
+        };
+        self.add_fixup(pc, label, kind);
     }
 
     /// Emits an `Ext` conditional nullish jump to `label`.
@@ -387,6 +386,59 @@ impl<'a> Compiler<'a> {
         }
         let _ = span;
         Ok(reg as u8)
+    }
+
+    /// Allocates a local register or a wide local slot past 255.
+    pub(crate) fn alloc_local_slot(&mut self, span: Span) -> Result<(u8, Option<u16>), JsError> {
+        let fast = self.ctx().locals_next + self.ctx().temp_live < MAX_FAST_LOCAL;
+        if fast {
+            return Ok((self.alloc_hidden_local(span)?, None));
+        }
+        let f = self.ctx_mut();
+        let slot = f.wide_locals_next;
+        if slot == u16::MAX {
+            return Err(JsError::new(
+                ErrorKind::InternalError,
+                "too many local variables in function",
+            ));
+        }
+        f.wide_locals_next = slot + 1;
+        if slot + 1 > f.max_regs {
+            f.max_regs = slot + 1;
+        }
+        let _ = span;
+        Ok((0, Some(slot)))
+    }
+
+    /// Emits `GetWideLocal` copying wide slot `slot` into `dst`.
+    #[inline]
+    pub(crate) fn emit_get_wide_local(&mut self, dst: u8, slot: u16, span: Span) {
+        self.emit_ext(ExtOp::GetWideLocal, u16::from(dst), u32::from(slot), span);
+    }
+
+    /// Emits `SetWideLocal` storing `src` into wide slot `slot`.
+    #[inline]
+    pub(crate) fn emit_set_wide_local(&mut self, src: u8, slot: u16, span: Span) {
+        self.emit_ext(ExtOp::SetWideLocal, u16::from(src), u32::from(slot), span);
+    }
+
+    /// Initializes a local's TDZ sentinel, using a temp for wide slots.
+    pub(crate) fn emit_reset_local(
+        &mut self,
+        reg: u8,
+        wide_slot: Option<u16>,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let Some(slot) = wide_slot else {
+            self.emit_load_prim(PrimKind::Empty, reg, span);
+            return Ok(());
+        };
+        let mark = self.temp_mark();
+        let tmp = self.alloc_temp(span)?;
+        self.emit_load_prim(PrimKind::Empty, tmp, span);
+        self.emit_set_wide_local(tmp, slot, span);
+        self.free_temps(mark);
+        Ok(())
     }
 
     #[inline(always)]
@@ -551,6 +603,22 @@ impl<'a> Compiler<'a> {
         needs_tdz: bool,
         global: bool,
     ) -> Result<(), JsError> {
+        self.bind_local_slot(atom, kind, reg, None, init_pos, needs_tdz, global)
+    }
+
+    /// Adds a binding backed by a wide local slot to the current scope frame.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn bind_local_slot(
+        &mut self,
+        atom: Atom,
+        kind: BindingKind,
+        reg: u8,
+        wide_slot: Option<u16>,
+        init_pos: u32,
+        needs_tdz: bool,
+        global: bool,
+    ) -> Result<(), JsError> {
         if kind == BindingKind::Const {
             self.const_atoms.insert(atom);
         }
@@ -559,6 +627,7 @@ impl<'a> Compiler<'a> {
         let binding = Binding {
             atom,
             reg,
+            wide_slot,
             id,
             owner,
             kind,
@@ -590,7 +659,10 @@ impl<'a> Compiler<'a> {
                 .get(func)
                 .and_then(|ctx| ctx.scopes.iter().rev().find_map(|frame| frame.find(atom)));
             if let Some(binding) = found {
-                if binding.global || binding.kind != BindingKind::Const {
+                if binding.global
+                    || binding.kind != BindingKind::Const
+                    || binding.wide_slot.is_some()
+                {
                     return None;
                 }
                 if binding.needs_tdz && at < binding.init_pos {
@@ -651,6 +723,7 @@ impl<'a> Compiler<'a> {
                         .find_map(|frame| frame.find(atom))
                     && binding.kind == BindingKind::Const
                     && !binding.global
+                    && binding.wide_slot.is_none()
                 {
                     self.funcs[owner].const_regs.insert(binding.reg, value);
                 }

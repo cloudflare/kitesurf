@@ -491,12 +491,16 @@ mod tests {
             depth - 1
         );
         assert_eq!(eval_fresh(&src).expect("deep assignment"), "7,7,150");
+        #[cfg(debug_assertions)]
+        let gen_depth = 20;
+        #[cfg(not(debug_assertions))]
+        let gen_depth = 200;
         assert_eq!(
-            eval_fresh(
-                "function* walk(n) { if (n > 0) yield* walk(n - 1); yield n; } [...walk(20)].length"
-            )
+            eval_fresh(&format!(
+                "function* walk(n) {{ if (n > 0) yield* walk(n - 1); yield n; }} [...walk({gen_depth})].length"
+            ))
             .expect("nested yield*"),
-            "21"
+            (gen_depth + 1).to_string()
         );
     }
 
@@ -573,5 +577,22 @@ mod tests {
             eval_fresh(&source).expect("large read-only property function"),
             "NaN:undefined"
         );
+    }
+
+    #[test]
+    fn wide_local_slots_support_thousands_of_bindings() {
+        let mut source = String::from("(() => {");
+        for index in 0..3000 {
+            source.push_str(&format!("let v{index} = {index};"));
+        }
+        source.push_str("return v1 + v2999; })()");
+        assert_eq!(eval_fresh(&source).expect("wide local reads"), "3000");
+
+        let mut source = String::from("(() => {");
+        for index in 0..3000 {
+            source.push_str(&format!("let v{index} = {index};"));
+        }
+        source.push_str("return () => v2999; })()()");
+        assert_eq!(eval_fresh(&source).expect("wide local closure"), "2999");
     }
 }
