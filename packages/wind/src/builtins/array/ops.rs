@@ -8,7 +8,8 @@ use core::cmp::Ordering;
 
 use super::array_ops::IndexEqMode;
 use super::*;
-use crate::builtins::{append_string_utf8, err, fresh_object, make_array, sval, to_str, to_text};
+use super::join::{self, COMMA, JoinText, Sep};
+use crate::builtins::{err, fresh_object, make_array, to_str, to_text};
 use crate::heap::{ElementsKind, ObjectKind, SlabClass};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{get_property, ops, set_property};
@@ -34,44 +35,28 @@ pub(super) fn join_to_value(
     target: Value,
     separator: Value,
 ) -> R<Value> {
-    let object_id = target.as_object();
-    let len = length_of(vm, host, target)?;
-    let separator_id = if separator.is_undefined() {
-        None
-    } else {
-        Some(to_string_id_value(vm, host, separator)?)
-    };
-    let mut out = String::new();
-    let mut active = Vec::new();
-    if let Some(id) = object_id {
-        active.push(id);
-    }
-    let result = write_join_parts(vm, host, target, len, separator_id, &mut out, &mut active);
-    if object_id.is_some() {
-        active.pop();
-    }
-    result?;
-    Ok(sval(vm, &out))
-}
-
-pub(super) fn join_to_string(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    separator: Option<StringId>,
-) -> R<String> {
-    let mut out = String::new();
-    let mut active = Vec::new();
-    join_into(vm, host, target, separator, &mut out, &mut active)?;
-    Ok(out)
+    with_roots(vm, |vm| {
+        vm.root_temp(target);
+        let len = length_of(vm, host, target)?;
+        let mut sep = JoinText::default();
+        if separator.is_undefined() {
+            sep.push_sep(COMMA);
+        } else {
+            let id = to_string_id_value(vm, host, separator)?;
+            sep.push_string(&vm.heap.strings, id);
+        }
+        let mut out = JoinText::default();
+        let mut active: Vec<ObjectId> = target.as_object().into_iter().collect();
+        write_join_parts(vm, host, target, len, sep.as_sep(), &mut out, &mut active)?;
+        Ok(out.finish(&mut vm.heap.strings))
+    })
 }
 
 fn join_into(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
-    separator: Option<StringId>,
-    out: &mut String,
+    out: &mut JoinText,
     active: &mut Vec<ObjectId>,
 ) -> R<()> {
     let object_id = target.as_object();
@@ -84,7 +69,7 @@ fn join_into(
     if let Some(id) = object_id {
         active.push(id);
     }
-    let result = write_join_parts(vm, host, target, len, separator, out, active);
+    let result = write_join_parts(vm, host, target, len, COMMA, out, active);
     if object_id.is_some() {
         active.pop();
     }
@@ -96,21 +81,31 @@ fn write_join_parts(
     host: &mut dyn HostHooks<Vm>,
     target: Value,
     len: u64,
-    separator: Option<StringId>,
-    out: &mut String,
+    separator: Sep<'_>,
+    out: &mut JoinText,
     active: &mut Vec<ObjectId>,
 ) -> R<()> {
-    for index in 0..len {
+    let dense = target
+        .as_object()
+        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::Array);
+    let mut index = 0;
+    while index < len {
+        if let Some(id) = dense {
+            let (next, work) = join::push_dense_run(&vm.heap, id, index, len, separator, out);
+            vm.charge_work(work)?;
+            if next != index {
+                index = next;
+                continue;
+            }
+        }
         let written = out.len();
         if index > 0 {
-            match separator {
-                Some(seed) => append_string_utf8(&vm.heap.strings, seed, out),
-                None => out.push(','),
-            }
+            out.push_sep(separator);
         }
         let value = get_at(vm, host, target, index)?;
         append_join_element(vm, host, value, out, active)?;
         vm.charge_work((out.len() - written) as u64)?;
+        index += 1;
     }
     Ok(())
 }
@@ -119,19 +114,15 @@ pub(super) fn append_join_element(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
-    out: &mut String,
+    out: &mut JoinText,
     active: &mut Vec<ObjectId>,
 ) -> R<()> {
-    if value.is_nullish() {
-        return Ok(());
-    }
-    if let Some(id) = value.as_string() {
-        append_string_utf8(&vm.heap.strings, id, out);
+    if out.push_plain(&vm.heap.strings, value) {
         return Ok(());
     }
     if let Some(object_id) = value.as_object() {
         if vm.heap.kind_of(object_id) == ObjectKind::Array {
-            return join_into(vm, host, value, None, out, active);
+            return join_into(vm, host, value, out, active);
         }
         return append_object_text(vm, host, value, out, active);
     }
@@ -139,7 +130,7 @@ pub(super) fn append_join_element(
     let Some(id) = text.as_string() else {
         return Err(err(ErrorKind::TypeError, "string conversion failed"));
     };
-    append_string_utf8(&vm.heap.strings, id, out);
+    out.push_string(&vm.heap.strings, id);
     Ok(())
 }
 
@@ -147,7 +138,7 @@ fn append_object_text(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
-    out: &mut String,
+    out: &mut JoinText,
     active: &mut Vec<ObjectId>,
 ) -> R<()> {
     for name in ["toString", "valueOf"] {
@@ -170,13 +161,14 @@ fn append_object_text(
 
 pub(super) fn to_rust_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<String> {
     if let Some(id) = value.as_object() {
-        if vm.heap.kind_of(id) == ObjectKind::Array {
-            return join_to_string(vm, host, value, None);
-        }
-        let mut out = String::new();
+        let mut out = JoinText::default();
         let mut active = Vec::new();
-        append_object_text(vm, host, value, &mut out, &mut active)?;
-        return Ok(out);
+        if vm.heap.kind_of(id) == ObjectKind::Array {
+            join_into(vm, host, value, &mut out, &mut active)?;
+        } else {
+            append_object_text(vm, host, value, &mut out, &mut active)?;
+        }
+        return Ok(out.into_lossy_string());
     }
     if value.is_symbol() {
         return Err(err(
