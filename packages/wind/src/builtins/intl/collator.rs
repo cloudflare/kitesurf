@@ -8,17 +8,16 @@ use crate::builtins::intl::{
     BRAND_COLLATOR, BOUND_SLOT, DEFAULT_LOCALE, brand_state, canonicalize_locale_list,
     get_global_value, make_bound_function, split_fields,
 };
-use crate::builtins::object::{add_accessor, define_data, own_entry};
+use crate::builtins::object::add_accessor;
 use crate::builtins::string_ops;
 use crate::builtins::{R, arg, err, method, to_str, to_text, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::Heap;
 use crate::host::HostHooks;
-use crate::shape::PropertyFlags;
 use crate::value::{StringId, Value};
 use crate::vm::Vm;
 
-const COLLATOR_SLOT: &str = "\u{0}ksIntlCollator";
+const COLLATOR_SLOT: &str = "__ks_intl_collator";
 
 fn de_normalize(text: &str) -> String {
     icu_normalizer::DecomposingNormalizerBorrowed::new_nfd()
@@ -208,9 +207,8 @@ fn collator_compare_getter(
     make_bound_function(vm, id, BOUND_SLOT, collator_compare_call, this, "", 2)
 }
 fn intrinsic_collator(vm: &mut Vm) -> Option<Value> {
-    let proto = vm.intrinsics.string_proto?;
     let atom = vm.atoms.intern(COLLATOR_SLOT);
-    own_entry(vm, proto, atom).map(|entry| entry.value)
+    vm.global_binding(atom).map(|binding| binding.value)
 }
 fn s_locale_compare(
     vm: &mut Vm,
@@ -512,10 +510,8 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Value) {
     if !collator.is_object() {
         return;
     }
-    if let Some(proto_id) = proto.as_object() {
-        let atom = vm.atoms.intern(COLLATOR_SLOT);
-        let _ = define_data(vm, proto_id, atom, collator, PropertyFlags::NONE);
-    }
+    let atom = vm.atoms.intern(COLLATOR_SLOT);
+    vm.declare_global(atom, collator, true);
     let proto_atom = vm.atoms.intern("prototype");
     if let Ok(collator_proto) = crate::vm::get_property(vm, host, collator, proto_atom) {
         add_accessor(

@@ -344,4 +344,37 @@ mod tests {
             "h23"
         );
     }
+
+    #[test]
+    fn locale_compare_collator_slot_is_hidden() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "Object.getOwnPropertyNames(String.prototype).filter(function(k){return k.charCodeAt(0)===0}).length",
+                "0",
+            ),
+            (
+                "Object.prototype.hasOwnProperty.call(String.prototype,\"\\u0000ksIntlCollator\")",
+                "false",
+            ),
+            (
+                "typeof String.prototype.localeCompare+'|'+String.prototype.localeCompare.length+'|'+String.prototype.localeCompare.name+'|'+('a'.localeCompare('b')<0)",
+                "function|1|localeCompare|true",
+            ),
+            (
+                "(function(){var saved=Intl.Collator;Object.defineProperty(Intl,'Collator',{get:function(){throw new Error('tainted')},configurable:true});try{return [String.prototype.localeCompare.call('a','b')<0, 'a'.localeCompare('b','en-US')<0].join('|')}finally{Object.defineProperty(Intl,'Collator',{value:saved,writable:true,enumerable:false,configurable:true})}})()",
+                "true|true",
+            ),
+            (
+                "(function(){var r=[];for(var m of ['trim','slice','toUpperCase','localeCompare']){try{String.prototype[m].call(null);r.push('none')}catch(e){r.push(e.name)}}return r.join(',')})()",
+                "TypeError,TypeError,TypeError,TypeError",
+            ),
+            (
+                "(function(){try{String.prototype.localeCompare.call(undefined,'a');return 'none'}catch(e){return e.name}})()",
+                "TypeError",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
+    }
 }
