@@ -655,6 +655,10 @@ impl Vm {
                 Opcode::GetGlobalIc => {
                     let a = decode_a(word);
                     let bx = decode_bx(word);
+                    if let Some(value) = self.cached_global(chunk_id, bx) {
+                        pin.set_reg(reg_base + usize::from(a), value);
+                        continue;
+                    }
                     let result = super::ic::get_global_ic(self, host, chunk_id, bx, ipc);
                     apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }
