@@ -6,7 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use rustc_hash::{FxHashMap, FxHasher};
 
@@ -19,7 +19,7 @@ use style::counter_style::CounterStyle;
 use style::properties::ComputedValues;
 use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
 use style::values::computed::length::NonNegativeLengthPercentageOrNormal;
-use style::values::computed::length_percentage::Unpacked;
+use style::values::computed::length_percentage::{CalcLengthPercentage, Unpacked};
 use style::values::computed::table::CaptionSide as StyloCaptionSide;
 use style::values::computed::{
     AlignmentBaseline, AspectRatio, BaselineShift, Blend, BorderCollapse as StyloBorderCollapse,
@@ -152,6 +152,7 @@ pub enum LengthPct {
     Calc { px: f32, pct: f32 },
     MinConstPct { px: f32, pct: f32 },
     MaxConstPct { px: f32, pct: f32 },
+    CalcExpr(u32),
 }
 
 impl Default for LengthPct {
@@ -169,6 +170,7 @@ impl LengthPct {
             Self::Calc { px, pct } => px + basis * pct,
             Self::MinConstPct { px, pct } => px.min(basis * pct),
             Self::MaxConstPct { px, pct } => px.max(basis * pct),
+            Self::CalcExpr(index) => resolve_calc_expr(index, basis),
         }
     }
 
@@ -178,7 +180,7 @@ impl LengthPct {
             Self::Px(px) => px,
             Self::Percent(pct) => basis.map_or(0.0, |value| value * pct),
             Self::Calc { px, pct } => basis.map_or(0.0, |value| px + value * pct),
-            Self::MinConstPct { .. } | Self::MaxConstPct { .. } => {
+            Self::MinConstPct { .. } | Self::MaxConstPct { .. } | Self::CalcExpr(_) => {
                 basis.map_or(0.0, |value| self.resolve(value))
             }
         }
@@ -204,6 +206,7 @@ pub enum LengthPctAuto {
         px: f32,
         pct: f32,
     },
+    CalcExpr(u32),
     MinContent,
     MaxContent,
     FitContent,
@@ -219,12 +222,25 @@ impl LengthPctAuto {
             Self::Calc { px, pct } => basis.map(|value| value * pct + px),
             Self::MinConstPct { px, pct } => basis.map(|value| px.min(value * pct)),
             Self::MaxConstPct { px, pct } => basis.map(|value| px.max(value * pct)),
+            Self::CalcExpr(index) => basis.map(|value| resolve_calc_expr(index, value)),
         }
     }
 
     /// Whether this value is the CSS `auto` keyword.
     pub fn is_auto(self) -> bool {
         matches!(self, Self::Auto)
+    }
+
+    /// Whether the value contains a percentage component.
+    pub fn has_percentage(self) -> bool {
+        matches!(
+            self,
+            Self::Percent(_)
+                | Self::Calc { .. }
+                | Self::MinConstPct { .. }
+                | Self::MaxConstPct { .. }
+                | Self::CalcExpr(_)
+        )
     }
 
     fn from_lp(lp: &LengthPercentage) -> Self {
@@ -234,6 +250,7 @@ impl LengthPctAuto {
             LengthPct::Calc { px, pct } => Self::Calc { px, pct },
             LengthPct::MinConstPct { px, pct } => Self::MinConstPct { px, pct },
             LengthPct::MaxConstPct { px, pct } => Self::MaxConstPct { px, pct },
+            LengthPct::CalcExpr(index) => Self::CalcExpr(index),
         }
     }
 }
@@ -375,6 +392,7 @@ pub struct DeferredTransform {
     h: [f32; 16],
     is_3d: bool,
     origin_pct: [f32; 2],
+    origin_px: [f32; 2],
 }
 
 /// Resolved state for a transform deferred until the used box size is known.
@@ -826,15 +844,15 @@ impl BoxStyle {
             let mut origin_pct = deferred.origin_pct;
             let resolved = project_mat4(&matrix).map(|projected| {
                 if deferred.is_3d {
-                    let ox = origin_pct[0] * width;
-                    let oy = origin_pct[1] * height;
+                    let ox = origin_pct[0] * width + deferred.origin_px[0];
+                    let oy = origin_pct[1] * height + deferred.origin_px[1];
                     origin_pct = [0.0, 0.0];
                     mul_matrix(
                         [1.0, 0.0, 0.0, 1.0, ox, oy],
                         mul_matrix(projected, [1.0, 0.0, 0.0, 1.0, -ox, -oy]),
                     )
                 } else {
-                    projected
+                    conjugate_origin_px(projected, deferred.origin_px)
                 }
             });
             state.resolved.set(resolved);
@@ -1003,6 +1021,8 @@ impl BoxStyle {
                 h.bool(deferred.is_3d);
                 h.f32(deferred.origin_pct[0]);
                 h.f32(deferred.origin_pct[1]);
+                h.f32(deferred.origin_px[0]);
+                h.f32(deferred.origin_px[1]);
             }
             None => h.u8(0),
         }
@@ -1154,6 +1174,10 @@ impl StyleHasher {
                 self.f32(px);
                 self.f32(pct);
             }
+            LengthPct::CalcExpr(index) => {
+                self.u8(5);
+                self.u32(index);
+            }
         }
     }
 
@@ -1182,6 +1206,10 @@ impl StyleHasher {
                 self.u8(8);
                 self.f32(px);
                 self.f32(pct);
+            }
+            LengthPctAuto::CalcExpr(index) => {
+                self.u8(9);
+                self.u32(index);
             }
             LengthPctAuto::MinContent => self.u8(4),
             LengthPctAuto::MaxContent => self.u8(5),
@@ -1696,10 +1724,10 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         box_sizing(*cv.get_box_sizing()),
     );
     let transform_origin = &box_style.transform_origin;
-    let mut transform_origin_pct = [
-        origin_fraction(&transform_origin.horizontal),
-        origin_fraction(&transform_origin.vertical),
-    ];
+    let (origin_px_x, origin_pct_x) = origin_parts(&transform_origin.horizontal);
+    let (origin_px_y, origin_pct_y) = origin_parts(&transform_origin.vertical);
+    let transform_origin_px = [origin_px_x, origin_px_y];
+    let mut transform_origin_pct = [origin_pct_x, origin_pct_y];
     let mut transform_state: Option<TransformState> = None;
     let transform = if transform_list_has {
         compose_transform_mat4(
@@ -1741,15 +1769,15 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
                 }
                 let projected = project_mat4(&matrix)?;
                 if is_3d {
-                    let ox = transform_origin_pct[0] * width;
-                    let oy = transform_origin_pct[1] * height;
+                    let ox = transform_origin_pct[0] * width + transform_origin_px[0];
+                    let oy = transform_origin_pct[1] * height + transform_origin_px[1];
                     transform_origin_pct = [0.0, 0.0];
                     return Some(mul_matrix(
                         [1.0, 0.0, 0.0, 1.0, ox, oy],
                         mul_matrix(projected, [1.0, 0.0, 0.0, 1.0, -ox, -oy]),
                     ));
                 }
-                Some(projected)
+                Some(conjugate_origin_px(projected, transform_origin_px))
             } else if has_percent || is_3d {
                 transform_state = Some(TransformState {
                     deferred: DeferredTransform {
@@ -1758,13 +1786,17 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
                         h: coeff_h,
                         is_3d,
                         origin_pct: transform_origin_pct,
+                        origin_px: transform_origin_px,
                     },
                     resolved: Cell::new(None),
                     origin_pct: Cell::new(transform_origin_pct),
                 });
                 None
             } else {
-                project_mat4(&base)
+                Some(conjugate_origin_px(
+                    project_mat4(&base)?,
+                    transform_origin_px,
+                ))
             }
         })
     } else {
@@ -1960,9 +1992,9 @@ fn vertical_align(baseline: AlignmentBaseline, shift: &BaselineShift) -> Vertica
             LengthPct::Calc { px: 0.0, pct } => VerticalAlign::Percent(pct),
             LengthPct::Calc { px, pct: 0.0 } => VerticalAlign::Length(px),
             LengthPct::Calc { px, pct } => VerticalAlign::Calc { px, pct },
-            LengthPct::MinConstPct { .. } | LengthPct::MaxConstPct { .. } => {
-                VerticalAlign::Length(0.0)
-            }
+            LengthPct::MinConstPct { .. }
+            | LengthPct::MaxConstPct { .. }
+            | LengthPct::CalcExpr(_) => VerticalAlign::Length(0.0),
         },
     }
 }
@@ -2075,15 +2107,22 @@ fn will_change_stacking(value: &WillChange) -> bool {
         )
 }
 
-fn origin_fraction(lp: &LengthPercentage) -> f32 {
-    if let Some(pct) = lp.to_percentage() {
-        return pct.0;
-    }
+fn origin_parts(lp: &LengthPercentage) -> (f32, f32) {
     match lp.unpack() {
-        Unpacked::Length(length) if length.px() == 0.0 => 0.0,
-        Unpacked::Calc(calc) => calc_parts(calc).1,
-        _ => 0.0,
+        Unpacked::Length(length) => (length.px(), 0.0),
+        Unpacked::Percentage(percentage) => (0.0, percentage.0),
+        Unpacked::Calc(calc) => calc_parts(calc),
     }
+}
+
+fn conjugate_origin_px(matrix: [f32; 6], px: [f32; 2]) -> [f32; 6] {
+    if px == [0.0, 0.0] {
+        return matrix;
+    }
+    mul_matrix(
+        [1.0, 0.0, 0.0, 1.0, px[0], px[1]],
+        mul_matrix(matrix, [1.0, 0.0, 0.0, 1.0, -px[0], -px[1]]),
+    )
 }
 
 fn mul_matrix(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
@@ -2227,6 +2266,7 @@ fn resolve_lp(lp: &LengthPercentage, basis: Option<f32>) -> Option<f32> {
             LengthPct::Calc { px, pct } => basis.map(|basis| px + pct * basis),
             LengthPct::MinConstPct { px, pct } => basis.map(|basis| px.min(pct * basis)),
             LengthPct::MaxConstPct { px, pct } => basis.map(|basis| px.max(pct * basis)),
+            LengthPct::CalcExpr(index) => basis.map(|basis| resolve_calc_expr(index, basis)),
         },
     }
 }
@@ -2405,6 +2445,10 @@ fn length_pct_nonzero(value: LengthPct) -> bool {
         LengthPct::MinConstPct { px, pct } | LengthPct::MaxConstPct { px, pct } => {
             px != 0.0 || pct != 0.0
         }
+        LengthPct::CalcExpr(index) => {
+            let (px, pct) = calc_expr_parts(index);
+            px != 0.0 || pct != 0.0
+        }
     }
 }
 
@@ -2413,6 +2457,10 @@ fn margin_nonzero(value: LengthPctAuto) -> bool {
         LengthPctAuto::Px(px) => px != 0.0,
         LengthPctAuto::Percent(pct) => pct != 0.0,
         LengthPctAuto::Calc { px, pct } => px != 0.0 || pct != 0.0,
+        LengthPctAuto::CalcExpr(index) => {
+            let (px, pct) = calc_expr_parts(index);
+            px != 0.0 || pct != 0.0
+        }
         _ => false,
     }
 }
@@ -2425,53 +2473,139 @@ fn length_pct(lp: &LengthPercentage) -> LengthPct {
     }
 }
 
-#[cold]
-fn calc_length_pct(
-    calc: &style::values::computed::length_percentage::CalcLengthPercentage,
-) -> LengthPct {
-    let sample = |basis: f32| calc.resolve(Length::new(basis)).px();
-    let (px, pct) = calc_parts(calc);
-    let linear = |basis: f32| px + pct * basis;
-    let matches = |basis: f32| {
-        let actual = sample(basis);
-        let predicted = linear(basis);
-        let tolerance = 1.0e-3 * actual.abs().max(predicted.abs()).max(1.0);
-        (actual - predicted).abs() <= tolerance || (actual - predicted.max(0.0)).abs() <= tolerance
-    };
-    if [0.0, 1.0, 100.0, 1000.0, 1.0e6].into_iter().all(matches) {
-        return LengthPct::Calc { px, pct };
+struct InternedCalc {
+    calc: CalcLengthPercentage,
+    px: f32,
+    pct: f32,
+}
+
+/// Entries live as long as the isolate, so scripts that keep producing new expressions hit this
+/// bound and then get the linear approximation.
+const MAX_INTERNED_CALCS: usize = 1024;
+
+static INTERNED_CALCS: OnceLock<RwLock<Vec<InternedCalc>>> = OnceLock::new();
+
+fn intern_calc(calc: &CalcLengthPercentage, px: f32, pct: f32) -> Option<u32> {
+    let table = INTERNED_CALCS.get_or_init(|| RwLock::new(Vec::new()));
+    let mut entries = table
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    intern_calc_in(&mut entries, calc, px, pct)
+}
+
+fn intern_calc_in(
+    entries: &mut Vec<InternedCalc>,
+    calc: &CalcLengthPercentage,
+    px: f32,
+    pct: f32,
+) -> Option<u32> {
+    if let Some(index) = entries.iter().position(|entry| entry.calc == *calc) {
+        return Some(index as u32);
     }
+    if entries.len() >= MAX_INTERNED_CALCS {
+        return None;
+    }
+    entries.push(InternedCalc {
+        calc: calc.clone(),
+        px,
+        pct,
+    });
+    Some((entries.len() - 1) as u32)
+}
+
+fn resolve_calc_expr(index: u32, basis: f32) -> f32 {
+    let Some(table) = INTERNED_CALCS.get() else {
+        return 0.0;
+    };
+    let entries = table
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    entries
+        .get(index as usize)
+        .map_or(0.0, |entry| entry.calc.resolve(Length::new(basis)).px())
+}
+
+fn calc_expr_parts(index: u32) -> (f32, f32) {
+    let Some(table) = INTERNED_CALCS.get() else {
+        return (0.0, 0.0);
+    };
+    let entries = table
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    entries
+        .get(index as usize)
+        .map_or((0.0, 0.0), |entry| (entry.px, entry.pct))
+}
+
+fn calc_matches_line(sample: &impl Fn(f32) -> f32, px: f32, pct: f32, basis: f32) -> bool {
+    let actual = sample(basis);
+    let predicted = px + pct * basis;
+    let tolerance = 1.0e-3 * actual.abs().max(predicted.abs()).max(1.0);
+    (actual - predicted).abs() <= tolerance || (actual - predicted.max(0.0)).abs() <= tolerance
+}
+
+fn calc_fit_minmax(sample: &impl Fn(f32) -> f32) -> Option<(f32, f32, bool)> {
     let eps = 1.0e-3;
     let start = sample(0.0);
     let near = sample(eps);
-    let (a_px, a_pct) = (start, (near - start) / eps);
+    let a_pct = (near - start) / eps;
     let large = 1.0e6;
     let far = sample(large);
     let beyond = sample(large * 2.0);
     let b_pct = (beyond - far) / large;
     let b_px = far - b_pct * large;
-    let min = a_pct > b_pct;
     let (const_px, pct_px, pct) = if a_pct.abs() <= 1.0e-6 {
-        (a_px, b_px, b_pct)
+        (start, b_px, b_pct)
     } else if b_pct.abs() <= 1.0e-6 {
-        (b_px, a_px, a_pct)
+        (b_px, start, a_pct)
     } else {
-        return LengthPct::Calc { px, pct };
+        return None;
     };
     if pct_px.abs() > 1.0e-3 {
-        return LengthPct::Calc { px, pct };
+        return None;
     }
-    if min {
-        LengthPct::MinConstPct { px: const_px, pct }
-    } else {
-        LengthPct::MaxConstPct { px: const_px, pct }
-    }
+    Some((const_px, pct, a_pct > b_pct))
+}
+
+fn calc_fits_minmax(sample: &impl Fn(f32) -> f32, const_px: f32, pct: f32, min: bool) -> bool {
+    [0.0, 0.5, 1.0, 10.0, 100.0, 1000.0, 1.0e6]
+        .into_iter()
+        .all(|basis| {
+            let predicted = if min {
+                const_px.min(pct * basis)
+            } else {
+                const_px.max(pct * basis)
+            };
+            let actual = sample(basis);
+            let tolerance = 1.0e-3 * actual.abs().max(predicted.abs()).max(1.0);
+            (actual - predicted).abs() <= tolerance
+        })
 }
 
 #[cold]
-fn calc_parts(
-    calc: &style::values::computed::length_percentage::CalcLengthPercentage,
-) -> (f32, f32) {
+fn calc_length_pct(calc: &CalcLengthPercentage) -> LengthPct {
+    let sample = |basis: f32| calc.resolve(Length::new(basis)).px();
+    let (px, pct) = calc_parts(calc);
+    if [0.0, 1.0, 100.0, 1000.0, 1.0e6]
+        .into_iter()
+        .all(|basis| calc_matches_line(&sample, px, pct, basis))
+    {
+        return LengthPct::Calc { px, pct };
+    }
+    if let Some((const_px, pct, min)) = calc_fit_minmax(&sample) {
+        if calc_fits_minmax(&sample, const_px, pct, min) {
+            return if min {
+                LengthPct::MinConstPct { px: const_px, pct }
+            } else {
+                LengthPct::MaxConstPct { px: const_px, pct }
+            };
+        }
+    }
+    intern_calc(calc, px, pct).map_or(LengthPct::Calc { px, pct }, LengthPct::CalcExpr)
+}
+
+#[cold]
+fn calc_parts(calc: &CalcLengthPercentage) -> (f32, f32) {
     let sample = |basis: f32| calc.resolve(Length::new(basis)).px();
     let start = sample(0.0);
     let unit = sample(1.0);
@@ -2889,6 +3023,10 @@ fn track_breadth(value: &TrackBreadth<LengthPercentage>) -> TrackSize {
             LengthPct::MinConstPct { px, .. } | LengthPct::MaxConstPct { px, .. } => {
                 TrackSize::Px(px)
             }
+            LengthPct::CalcExpr(index) => {
+                let (px, pct) = calc_expr_parts(index);
+                TrackSize::Calc { px, pct }
+            }
         },
         TrackBreadth::Flex(flex) => TrackSize::Fr(flex.0),
         TrackBreadth::Auto => TrackSize::Auto,
@@ -3174,6 +3312,62 @@ mod tests {
         assert!(transform.has_will_change_stacking());
         assert!(transform.has_will_change_fixed_cb());
         assert!(transform.is_fixed_cb());
+    }
+
+    #[test]
+    fn three_part_clamp_resolves_every_segment() {
+        let style = style_for("width: clamp(20px, 10% + 5px, 80px);");
+        assert!(style.width.has_percentage());
+        for (basis, expected) in [(100.0, 20.0), (400.0, 45.0), (2000.0, 80.0)] {
+            assert_close(
+                style.width.resolve(Some(basis)).expect("definite"),
+                expected,
+            );
+        }
+        assert_eq!(style.width.resolve(None), None);
+    }
+
+    #[test]
+    fn calc_interning_reuses_equal_expressions_and_stops_at_the_bound() {
+        let calc_for = |px: usize| {
+            let mut doc = Document::new();
+            let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+            let css = format!("margin-left: clamp({px}px, 10% + 5px, 9999px)");
+            let attr = LocalName::from("style");
+            doc.set_attr(div, attr, NamespaceId::None, None, &css);
+            doc.append_child(doc.root(), div);
+            doc.resolve_styles();
+            let computed = doc.computed_style(div).expect("computed style");
+            match &computed.get_margin().margin_left {
+                Margin::LengthPercentage(lp) => match lp.unpack() {
+                    Unpacked::Calc(calc) => calc.clone(),
+                    _ => panic!("expected a calc"),
+                },
+                _ => panic!("expected a length-percentage"),
+            }
+        };
+        let mut entries = Vec::new();
+        for px in 0..MAX_INTERNED_CALCS {
+            let index = intern_calc_in(&mut entries, &calc_for(px + 10), 0.0, 0.0);
+            assert_eq!(index, Some(px as u32));
+        }
+        assert_eq!(
+            intern_calc_in(&mut entries, &calc_for(10), 0.0, 0.0),
+            Some(0)
+        );
+        assert_eq!(intern_calc_in(&mut entries, &calc_for(5), 0.0, 0.0), None);
+        assert_eq!(entries.len(), MAX_INTERNED_CALCS);
+    }
+
+    #[test]
+    fn pixel_transform_origin_moves_the_fixed_point() {
+        let matrix = style_for("transform: scale(2); transform-origin: 10px 20px;")
+            .transform()
+            .expect("matrix");
+        assert_eq!(matrix, [2.0, 0.0, 0.0, 2.0, -10.0, -20.0]);
+        let mixed = style_for("transform: scale(2); transform-origin: calc(50% + 10px) 0;");
+        assert_eq!(mixed.transform_origin_pct(), [0.5, 0.0]);
+        assert_close(mixed.transform().expect("matrix")[4], -10.0);
     }
 
     #[test]
