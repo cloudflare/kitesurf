@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Wind half of Kitesurf's V8<->Wind cycle collector: gray graph export, condense, and sweep log.
-#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 
@@ -114,7 +114,7 @@ impl<H> CycleHost<H> {
 }
 
 macro_rules! forward_host {
-    ($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+    ($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty) => {
         fn $name(&mut self, vm: &mut Vm, $($arg: $ty),*) -> $ret {
             self.inner.$name(vm, $($arg),*)
         }
@@ -123,19 +123,36 @@ macro_rules! forward_host {
 
 impl<H: HostHooks<Vm>> HostHooks<Vm> for CycleHost<H> {
     forward_host!(host_get_prop(h: HostHandle, recv: Value, key: Atom) -> Result<Value, JsError>);
-    forward_host!(host_set_prop(h: HostHandle, recv: Value, key: Atom, val: Value) -> Result<bool, JsError>);
+    forward_host!(
+        host_set_prop(h: HostHandle, recv: Value, key: Atom, val: Value) -> Result<bool, JsError>
+    );
     forward_host!(host_get_elem(h: HostHandle, idx: u32) -> Result<Value, JsError>);
     forward_host!(host_set_elem(h: HostHandle, idx: u32, val: Value) -> Result<bool, JsError>);
     forward_host!(host_call(h: HostHandle, this: Value, args: &[Value]) -> Result<Value, JsError>);
-    forward_host!(host_call_method(h: HostHandle, recv: Value, key: Atom, args: &[Value]) -> Option<Result<Value, JsError>>);
+    forward_host!(
+        host_call_method(
+            h: HostHandle,
+            recv: Value,
+            key: Atom,
+            args: &[Value],
+        ) -> Option<Result<Value, JsError>>
+    );
     forward_host!(host_instanceof(lhs: Value, h: HostHandle) -> Option<Result<bool, JsError>>);
-    forward_host!(host_construct(h: HostHandle, new_target: Value, args: &[Value]) -> Result<Value, JsError>);
-    forward_host!(host_get_prop_dynamic(h: HostHandle, recv: Value, key: Value) -> Result<Value, JsError>);
+    forward_host!(
+        host_construct(h: HostHandle, new_target: Value, args: &[Value]) -> Result<Value, JsError>
+    );
+    forward_host!(
+        host_get_prop_dynamic(h: HostHandle, recv: Value, key: Value) -> Result<Value, JsError>
+    );
     forward_host!(host_has_prop(h: HostHandle, key: Value) -> Result<bool, JsError>);
     forward_host!(host_delete_prop(h: HostHandle, key: Value) -> Result<bool, JsError>);
     forward_host!(host_own_keys(h: HostHandle) -> Result<Vec<Value>, JsError>);
-    forward_host!(host_get_own_prop_desc(h: HostHandle, key: Value) -> Result<Option<PropDesc>, JsError>);
-    forward_host!(host_define_own_prop(h: HostHandle, key: Value, desc: PropDesc) -> Result<bool, JsError>);
+    forward_host!(
+        host_get_own_prop_desc(h: HostHandle, key: Value) -> Result<Option<PropDesc>, JsError>
+    );
+    forward_host!(
+        host_define_own_prop(h: HostHandle, key: Value, desc: PropDesc) -> Result<bool, JsError>
+    );
     forward_host!(host_get_proto(h: HostHandle) -> Result<Option<ObjectId>, JsError>);
     forward_host!(host_set_proto(h: HostHandle, proto: Option<ObjectId>) -> Result<bool, JsError>);
     forward_host!(host_is_extensible(h: HostHandle) -> Result<bool, JsError>);
@@ -378,11 +395,9 @@ mod tests {
         let host = scope
             .heap_mut()
             .alloc_object(SlabClass::Class0, host_header);
-        assert!(
-            scope
-                .heap_mut()
-                .set_inline(rooted, 0, Value::from_object(host))
-        );
+        assert!(scope
+            .heap_mut()
+            .set_inline(rooted, 0, Value::from_object(host)));
         let graph = export_gray_graph(scope.heap(), &[rooted]);
         assert!(graph.pins.is_empty());
         assert!(graph.handles.is_empty());

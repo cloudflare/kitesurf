@@ -5,21 +5,6 @@
 //! Wind runtime: page/iframe realms, CDP eval, rejections, code store, and GC stats.
 #![allow(dead_code)]
 
-#[cfg(test)]
-#[path = "wind_eval.rs"]
-mod wind_eval;
-#[cfg(test)]
-#[path = "wind_cc.rs"]
-mod wind_cc;
-#[cfg(test)]
-use self::wind_cc::CycleHost;
-#[cfg(test)]
-use self::wind_eval::{FormattedError, RealmKind, WindEvalContext};
-#[cfg(not(test))]
-use crate::js::wind_cc::CycleHost;
-#[cfg(not(test))]
-use crate::js::wind_eval::{FormattedError, RealmKind, WindEvalContext};
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -27,6 +12,9 @@ use std::rc::Rc;
 
 use wind::DefaultHost;
 use wind::atom::Atom;
+
+use crate::js::wind_cc::CycleHost;
+use crate::js::wind_eval::{FormattedError, RealmKind, WindEvalContext};
 use wind::compiler::bytecode::{
     ChunkStorage, ExceptionHandler, InlineCache, PicEntry, PicTable, UpvalueDesc,
 };
@@ -74,9 +62,12 @@ pub struct PromiseRejectionEvent {
 
 pub type UnhandledRejection = PromiseRejectionEvent;
 
+pub type CodeStorePut = Box<dyn FnMut(&[u8]) -> Option<u32>>;
+pub type CodeStoreRead = Box<dyn FnMut(u32, usize, usize, &mut Vec<u8>) -> bool>;
+
 pub struct CodeStoreCallbacks {
-    pub put: Box<dyn FnMut(&[u8]) -> Option<u32>>,
-    pub read: Box<dyn FnMut(u32, usize, usize, &mut Vec<u8>) -> bool>,
+    pub put: CodeStorePut,
+    pub read: CodeStoreRead,
     pub release: Box<dyn FnMut(u32, usize)>,
     pub flush: Box<dyn FnMut()>,
 }

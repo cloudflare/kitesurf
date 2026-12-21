@@ -5,13 +5,14 @@
 //! Wind host bridge over Kitesurf's V8 page-isolate callbacks.
 //! Host handles are V8 mirror slots; key ids intern atoms once, then
 //! property reads and writes lease through `lease_table` without a V8 crossing.
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 
 use wind::atom::Atom;
 use wind::error::{ErrorKind, JsError};
 use wind::heap::{FLAG_CALLABLE, ObjectKind};
-use wind::host::{HostHandle, HostHooks, PropDesc};
+use wind::host::{HostHandle, HostHooks, PropDesc, RejectionOp};
 use wind::value::{ObjectId, StringId, Value};
 use wind::vm::Vm;
 
@@ -101,7 +102,7 @@ pub trait V8HostCallbacks {
     fn get_elem(&mut self, vm: &mut Vm, slot: u32, idx: u32) -> Result<Value, JsError>;
     /// Writes a V8 indexed element.
     fn set_elem(&mut self, vm: &mut Vm, slot: u32, idx: u32, value: Value)
-    -> Result<bool, JsError>;
+        -> Result<bool, JsError>;
     /// Calls a V8 function slot with `this` and arguments.
     fn call(
         &mut self,
@@ -184,6 +185,39 @@ pub trait V8HostCallbacks {
     fn dom_fast_get(&mut self, _vm: &mut Vm, _slot: u32, _key_id: u32) -> Option<Value> {
         None
     }
+    /// Forwards a promise rejection state change to the V8 host.
+    fn on_promise_rejection(&mut self, _vm: &mut Vm, _promise: ObjectId, _op: RejectionOp) {}
+    /// Returns the current wall clock in milliseconds since the Unix epoch.
+    fn now_ms(&self) -> f64 {
+        0.0
+    }
+    /// Returns the local timezone offset in milliseconds for `utc_ms`.
+    fn local_tz_offset_ms(&self, _utc_ms: f64) -> i32 {
+        0
+    }
+    /// Returns a random `f64` in `[0, 1)`.
+    fn random_f64(&mut self) -> f64 {
+        0.0
+    }
+    /// Resolves a module specifier against the page import map.
+    fn resolve_module(
+        &mut self,
+        _spec: &str,
+        _referrer: Option<&str>,
+        _mod_type: Option<&str>,
+    ) -> Result<String, String> {
+        Err("module resolution is not available".to_owned())
+    }
+    /// Starts a dynamic `import()` through the V8 page realm.
+    fn host_import_dynamic(
+        &mut self,
+        _vm: &mut Vm,
+        _spec: Value,
+        _referrer: Option<&str>,
+        _opts: Value,
+    ) -> Result<ObjectId, JsError> {
+        Err(type_error("dynamic import is not available"))
+    }
 }
 
 const INDEX_LEASE_MAX: usize = 512;
@@ -206,7 +240,11 @@ fn normalize_element(kind: u8, num: f64) -> f64 {
                 0.0
             } else {
                 let rem = num.trunc() % 256.0;
-                if rem < 0.0 { rem + 256.0 } else { rem }
+                if rem < 0.0 {
+                    rem + 256.0
+                } else {
+                    rem
+                }
             }
         }
         _ => num,
@@ -348,10 +386,10 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             return None;
         }
         let raw = atom.as_u32() as usize;
-        if let Some(&id) = self.key_ids.get(raw)
-            && id != 0
-        {
-            return Some(id);
+        if let Some(&id) = self.key_ids.get(raw) {
+            if id != 0 {
+                return Some(id);
+            }
         }
         let text = vm.atoms.resolve(atom)?.to_owned();
         let id = self.next_key_id;
@@ -469,12 +507,34 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         }
     }
 
+    fn index_lease_value(&self, slot: u32, idx: u32) -> Option<f64> {
+        let lease = self.index_leases.get(slot)?;
+        lease.values.get(idx as usize).copied()
+    }
+
+    fn store_index_lease(&mut self, slot: u32, idx: u32, val: Value) -> bool {
+        let Some(num) = number_of(val) else {
+            return false;
+        };
+        let Some(lease) = self.index_leases.get_mut(slot) else {
+            return false;
+        };
+        let index = idx as usize;
+        if index >= lease.values.len() {
+            return false;
+        }
+        lease.values[index] = normalize_element(lease.kind, num);
+        lease.dirty = true;
+        self.dirty_leases = true;
+        true
+    }
+
     fn seed_index_lease(&mut self, vm: &mut Vm, slot: u32) -> Result<bool, JsError> {
-        if let Some(skip) = self.index_backoff.get_mut(&slot)
-            && *skip > 0
-        {
-            *skip -= 1;
-            return Ok(false);
+        if let Some(skip) = self.index_backoff.get_mut(&slot) {
+            if *skip > 0 {
+                *skip -= 1;
+                return Ok(false);
+            }
         }
         if let Some(snapshot) = self.backend.index_snapshot(vm, slot) {
             let values = snapshot.values;
@@ -596,19 +656,14 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
 
     fn host_get_elem(&mut self, vm: &mut Vm, h: HostHandle, idx: u32) -> Result<Value, JsError> {
         let slot = h.raw();
-        if let Some(lease) = self.index_leases.get(slot)
-            && let Some(&value) = lease.values.get(idx as usize)
-        {
+        if let Some(value) = self.index_lease_value(slot, idx) {
             return Ok(Value::from_number(value));
         }
         self.flush_dirty_leases(vm)?;
         if self.seed_index_lease(vm, slot)? {
-            if let Some(lease) = self.index_leases.get(slot)
-                && let Some(&value) = lease.values.get(idx as usize)
-            {
-                return Ok(Value::from_number(value));
-            }
-            return Ok(Value::UNDEFINED);
+            return Ok(self
+                .index_lease_value(slot, idx)
+                .map_or(Value::UNDEFINED, Value::from_number));
         }
         let result = self.backend.get_elem(vm, slot, idx);
         self.finish_v8(vm, result)
@@ -622,26 +677,13 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         val: Value,
     ) -> Result<bool, JsError> {
         let slot = h.raw();
-        let index = idx as usize;
-        if let Some(lease) = self.index_leases.get_mut(slot)
-            && index < lease.values.len()
-            && let Some(num) = number_of(val)
-        {
-            lease.values[index] = normalize_element(lease.kind, num);
-            lease.dirty = true;
-            self.dirty_leases = true;
+        if self.store_index_lease(slot, idx, val) {
             return Ok(true);
         }
         self.index_leases.remove(slot);
         self.flush_dirty_leases(vm)?;
         if self.seed_index_lease(vm, slot)? {
-            if let Some(num) = number_of(val)
-                && let Some(lease) = self.index_leases.get_mut(slot)
-                && index < lease.values.len()
-            {
-                lease.values[index] = normalize_element(lease.kind, num);
-                lease.dirty = true;
-                self.dirty_leases = true;
+            if self.store_index_lease(slot, idx, val) {
                 return Ok(true);
             }
             self.index_leases.remove(slot);
@@ -844,6 +886,41 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         self.index_leases.remove(h.raw());
         self.index_backoff.remove(&h.raw());
         self.backend.on_swept(h.raw());
+    }
+
+    fn on_promise_rejection(&mut self, vm: &mut Vm, promise: ObjectId, op: RejectionOp) {
+        self.backend.on_promise_rejection(vm, promise, op);
+    }
+
+    fn now_ms(&self) -> f64 {
+        self.backend.now_ms()
+    }
+
+    fn local_tz_offset_ms(&self, utc_ms: f64) -> i32 {
+        self.backend.local_tz_offset_ms(utc_ms)
+    }
+
+    fn random_f64(&mut self) -> f64 {
+        self.backend.random_f64()
+    }
+
+    fn resolve_module(
+        &mut self,
+        spec: &str,
+        referrer: Option<&str>,
+        mod_type: Option<&str>,
+    ) -> Result<String, String> {
+        self.backend.resolve_module(spec, referrer, mod_type)
+    }
+
+    fn host_import_dynamic(
+        &mut self,
+        vm: &mut Vm,
+        spec: Value,
+        referrer: Option<&str>,
+        opts: Value,
+    ) -> Result<ObjectId, JsError> {
+        self.backend.host_import_dynamic(vm, spec, referrer, opts)
     }
 }
 

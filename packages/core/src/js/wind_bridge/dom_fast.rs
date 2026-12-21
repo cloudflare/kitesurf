@@ -5,6 +5,7 @@
 //! Fused host method call cache and fast DOM dispatch state.
 //! Entries are epoch-guarded: any crossing that may run V8 code bumps the
 //! epoch, so cached method slots only serve immutable no-JS windows.
+#![allow(dead_code)]
 
 use wind::host::PropDesc;
 use wind::value::Value;

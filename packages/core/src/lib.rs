@@ -25,8 +25,6 @@ use style::transitions::{
 
 mod dom;
 mod js;
-#[cfg(target_arch = "wasm32")]
-mod boa_code_store;
 #[cfg(any(target_arch = "wasm32", test))]
 mod small_alloc;
 #[cfg(target_arch = "wasm32")]
@@ -780,13 +778,13 @@ pub(crate) struct PinnedRectsCacheEntry {
 type PinnedCandidatesCacheEntry = (u32, Option<Rc<[NodeId]>>);
 
 /// Holds one page's DOM and associated mutable state behind the Wasm handle.
-/// Dropping the handle releases that state; Boa fast-path references hold only weak links.
+/// Dropping the handle releases that state; Wind fast-path references hold only weak links.
 #[wasm_bindgen]
 pub struct DomHandle {
-    // Rc so the boa→blitz fast path (dom_fastpath.rs) can hold a Weak
+    // Rc so the wind→blitz fast path (wind_dom_fastpath.rs) can hold a Weak
     // and never dangle if JS frees the handle: upgrade fails → slow path.
     doc: Rc<RefCell<HtmlDocument>>,
-    /// Maps blitz node IDs to the stable IDs JavaScript and CDP see. Shared with the Boa fast
+    /// Maps blitz node IDs to the stable IDs JavaScript and CDP see. Shared with the Wind fast
     /// path, which mints IDs for nodes it returns.
     node_handles: Rc<RefCell<NodeHandleMap>>,
     /// Elements whose aria-hidden the accessibility tree dropped because they held focus. Chrome

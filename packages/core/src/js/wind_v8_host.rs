@@ -1,0 +1,36 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Wasm32 V8 host bridge for Wind: host callbacks, value conversion, CDP evaluation, module
+//! loading, and the DOM fast-path binding.
+
+#[path = "wind_v8_host/prng.rs"]
+mod prng;
+#[path = "wind_v8_host/handles.rs"]
+mod handles;
+#[path = "wind_v8_host/convert.rs"]
+mod convert;
+#[path = "wind_v8_host/backend.rs"]
+mod backend;
+#[path = "wind_v8_host/dom.rs"]
+mod dom;
+#[path = "wind_v8_host/modules.rs"]
+mod modules;
+#[path = "wind_v8_host/runtime.rs"]
+mod runtime;
+
+pub(crate) use dom::{bind as fastpath_bind, mark_special as fastpath_mark_special};
+pub(crate) use dom::stats_json as fastpath_stats;
+pub(crate) use modules::spawn_import as import_module;
+pub(crate) use runtime::{
+    code_stats, cycle_collect, cycle_stats, error_to_js, eval_page, eval_sync, force_collect,
+    release_frame_realm, run_page_jobs, set_code_store, set_promise_rejection_hook, spawn_call_cdp,
+    spawn_eval_cdp,
+};
+
+/// Returns a fresh 64-bit isolate hash seed from the shared xoshiro256++ stream.
+#[allow(dead_code)]
+pub(crate) fn page_hash_seed() -> u64 {
+    prng::page_hash_seed()
+}

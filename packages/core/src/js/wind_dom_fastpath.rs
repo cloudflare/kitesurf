@@ -4,6 +4,7 @@
 
 //! Pure Wind DOM fast-path binding, special-node marking, hit/miss stats, and direct reads.
 //! Node data comes from the bound `FastPathSource`; uncertain state returns `None` for fallback.
+#![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};

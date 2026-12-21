@@ -19,17 +19,6 @@ cargo_toml_env_vars(
     visibility = ["//packages/renderer-core:__pkg__"],
 )
 
-# Scope each probe to its own Wasm graph. The crate-universe prefix matches Boa
-# dependencies without rebuilding the unrelated renderer dependencies with probes.
-[
-    platform(
-        name = cfg,
-        flags = ["--@rules_rust//rust/settings:per_crate_rustc_flag=external/rules_rust++crate+crates__boa_@--cfg=" + cfg],
-        parents = ["//bazel/rust:wasm32_unwind"],
-    )
-    for cfg in ["ks_boa_counts", "ks_boa_phases"]
-]
-
 [
     rust_shared_library(
         name = name,
@@ -53,16 +42,14 @@ cargo_toml_env_vars(
         ("kitesurf_core", "//bazel/rust:wasm32_unwind", "", ["-Clto=fat"], RUST_LTO),
         ("kitesurf_core_hotpath", "//bazel/rust:wasm32_unwind", "hotpath_wasm", [], {}),
         ("kitesurf_core_memprof", "//bazel/rust:wasm32_memprof", "", [], {}),
-        ("kitesurf_core_counts", ":ks_boa_counts", "ks_boa_counts", [], {}),
-        ("kitesurf_core_phases", ":ks_boa_phases", "ks_boa_phases", [], {}),
     ]
 ]
 
 js_library(
     name = "bridge_sources",
     srcs = [
-        "src/js/boa_bridge.rs",
-        "src/js/exports.rs",
+        "src/js/wind_bridge_exports.rs",
+        "src/js/wind_v8_host.rs",
     ],
     visibility = ["//scripts:__pkg__"],
 )
@@ -161,16 +148,6 @@ rust_test(
 )
 
 rust_test(
-    name = "boa_gc_test",
-    crate = "@crates__boa_gc-0.22.0//:boa_gc",
-)
-
-rust_test(
-    name = "boa_interner_test",
-    crate = "@crates__boa_interner-0.22.0//:boa_interner",
-)
-
-rust_test(
     name = "taffy_test",
     crate = "@crates__taffy-0.16.1//:taffy",
     # rust_test does not inherit the library's features. taffy_tree adds the TaffyTree that the
@@ -211,8 +188,6 @@ test_suite(
         ":blitz_dom_child_lists_test",
         ":blitz_dom_undisplayed_layout_test",
         ":blitz_traits_node_id_test",
-        ":boa_gc_test",
-        ":boa_interner_test",
         ":core_test",
         ":svg_cache_test",
         ":taffy_cache_test",

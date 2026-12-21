@@ -5,6 +5,7 @@
 //! Zero-copy views of Wind string arena data for V8 glue.
 //! Latin-1 strings expose the arena bytes directly; UTF-16 strings keep their
 //! copied code-unit buffer alive in caller-owned storage until the V8 read.
+#![allow(dead_code)]
 
 use wind::value::StringId;
 use wind::vm::Vm;
@@ -109,15 +110,15 @@ pub fn describe(vm: &mut Vm, id: StringId, hold: &mut Utf16Hold) -> StringRef {
     if id.0 <= 128 {
         return StringRef::Static((id.0 - 1) as u16);
     }
-    if let Some(bytes) = vm.heap.string_latin1_bytes(id)
-        && !bytes.is_empty()
-    {
-        let native = !bytes.iter().any(|&byte| (0x80..=0x9f).contains(&byte));
-        return StringRef::Latin1 {
-            ptr: bytes.as_ptr() as usize,
-            len: bytes.len(),
-            native,
-        };
+    if let Some(bytes) = vm.heap.string_latin1_bytes(id) {
+        if !bytes.is_empty() {
+            let native = !bytes.iter().any(|&byte| (0x80..=0x9f).contains(&byte));
+            return StringRef::Latin1 {
+                ptr: bytes.as_ptr() as usize,
+                len: bytes.len(),
+                native,
+            };
+        }
     }
     let units = vm.heap.string_code_units(id);
     if units.is_empty() {

@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // The global allocator: small requests from size-class slabs (small_alloc.rs), the rest from
-// std's System (dlmalloc), counting live bytes so pressure forces a boa swap round first; prod
+// std's System (dlmalloc), counting live bytes so pressure forces a Wind code swap first; prod
 // condemns a facet long before a grow can fail.
 
 use crate::small_alloc::{Slabs, class_of, is_small};
@@ -33,22 +33,6 @@ static NEXT_CHECK: AtomicUsize = AtomicUsize::new(0);
 // `TRIGGER` is above `BUDGET`, so a dealloc under `BUDGET - STEP` can lower it again; every
 // write to `TRIGGER` keeps it in sync.
 static REARM: AtomicBool = AtomicBool::new(false);
-
-#[cfg(ks_boa_counts)]
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(ks_boa_counts)]
-static REALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(ks_boa_counts)]
-static REQUESTED: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(ks_boa_counts)]
-pub(crate) fn take_counts() -> [(&'static str, u64); 3] {
-    [
-        ("allocations", ALLOCATIONS.swap(0, Relaxed) as u64),
-        ("reallocations", REALLOCATIONS.swap(0, Relaxed) as u64),
-        ("requested_bytes", REQUESTED.swap(0, Relaxed) as u64),
-    ]
-}
 
 struct SlabCell(UnsafeCell<Slabs>);
 
@@ -191,11 +175,6 @@ unsafe impl GlobalAlloc for SwapAlloc {
 
     #[inline(never)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        #[cfg(ks_boa_counts)]
-        {
-            REALLOCATIONS.fetch_add(1, Relaxed);
-            REQUESTED.fetch_add(new_size, Relaxed);
-        }
         let grows = new_size.saturating_sub(layout.size());
         if grows > 0 && LIVE.load(Relaxed).saturating_add(grows) > NEXT_CHECK.load(Relaxed) {
             pressure_slow(grows);
@@ -228,11 +207,6 @@ unsafe impl GlobalAlloc for SwapAlloc {
 #[inline(always)]
 unsafe fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
     let size = layout.size();
-    #[cfg(ks_boa_counts)]
-    {
-        ALLOCATIONS.fetch_add(1, Relaxed);
-        REQUESTED.fetch_add(size, Relaxed);
-    }
     let live = LIVE.load(Relaxed).wrapping_add(size);
     if live > NEXT_CHECK.load(Relaxed) {
         return alloc_checked_slow(layout, zeroed, size);
@@ -377,8 +351,8 @@ fn round(size: usize) -> bool {
     true
 }
 
-/// What memory pressure calls: boa's forced swap round once a code store is installed
-/// (boa_code_store.rs), else nothing.
+/// What memory pressure calls: Wind's forced swap round once a code store is installed,
+/// else nothing.
 pub fn set_hook(hook: Option<fn() -> usize>) {
     HOOK.store(hook.map_or(std::ptr::null_mut(), |f| f as *mut ()), Relaxed);
 }

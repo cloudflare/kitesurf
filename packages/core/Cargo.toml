@@ -135,10 +135,7 @@ wasm-bindgen-futures = "0.4"
 js-sys = { workspace = true }
 # Wind runs page JS and CDP evaluations in the core wasm.
 wind = { path = "../wind", default-features = false, features = ["annex-b"] }
-# Boa runs page `Runtime.evaluate` expressions in the core wasm.
-boa_engine = { workspace = true }
-# boa pulls getrandom 0.2; on wasm32-unknown-unknown it needs the `js`
-# feature to source entropy from crypto.getRandomValues at runtime.
+# getrandom 0.2 on wasm32-unknown-unknown sources entropy through crypto.getRandomValues.
 getrandom = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }

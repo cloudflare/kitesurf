@@ -1,0 +1,352 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Module resolution, dynamic import delegation, and the `ks_import` promise.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
+
+use js_sys::{Array, Function, Promise, Reflect};
+use wasm_bindgen::{JsCast, JsValue};
+use wind::atom::AtomTable;
+use wind::error::{ErrorKind, JsError};
+use wind::module::graph::extract_module_info;
+use wind::module::runtime::{ModuleSource, ModuleSourceLoader};
+use wind::parser::parse_module;
+use wind::vm::Vm;
+
+use super::backend::v8_error_to_wind;
+use super::handles::{SharedRef, VmSwap};
+
+const DEFAULT_BASE: &str = "https://kitesurf.local/";
+
+fn page_base_url() -> Option<String> {
+    let global = js_sys::global();
+    let location = Reflect::get(&global, &JsValue::from_str("location")).ok()?;
+    Reflect::get(&location, &JsValue::from_str("href"))
+        .ok()?
+        .as_string()
+}
+
+pub(crate) fn resolve_module(
+    specifier: &str,
+    referrer: Option<&str>,
+    _mod_type: Option<&str>,
+) -> Result<String, String> {
+    let base = referrer
+        .map(str::to_owned)
+        .or_else(page_base_url)
+        .unwrap_or_else(|| DEFAULT_BASE.to_owned());
+    if let Some(mapped) = resolve_with_import_map(specifier, &base)? {
+        return Ok(mapped);
+    }
+    if specifier.starts_with("http://") || specifier.starts_with("https://") {
+        return Ok(specifier.to_owned());
+    }
+    match url::Url::parse(&base).and_then(|base| base.join(specifier)) {
+        Ok(url) => Ok(url.to_string()),
+        Err(_) => Ok(specifier.to_owned()),
+    }
+}
+
+fn resolve_with_import_map(specifier: &str, base: &str) -> Result<Option<String>, String> {
+    let global = js_sys::global();
+    let Ok(hook) = Reflect::get(&global, &JsValue::from_str("__ks_resolve_import_map")) else {
+        return Ok(None);
+    };
+    let Ok(hook) = hook.dyn_into::<Function>() else {
+        return Ok(None);
+    };
+    let resolved = hook
+        .call2(
+            &global,
+            &JsValue::from_str(specifier),
+            &JsValue::from_str(base),
+        )
+        .map_err(|error| format!("import map refused {specifier}: {error:?}"))?;
+    resolved
+        .as_string()
+        .map(Some)
+        .ok_or_else(|| format!("import map resolved {specifier} to a non-string value"))
+}
+
+pub(crate) fn call_v8_import(
+    vm: &mut Vm,
+    _shared: &SharedRef,
+    spec: &JsValue,
+    referrer: &JsValue,
+    opts: &JsValue,
+) -> Result<JsValue, JsError> {
+    let global = js_sys::global();
+    let hook = Reflect::get(&global, &JsValue::from_str("__ks_import"))
+        .ok()
+        .and_then(|value| value.dyn_into::<Function>().ok())
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "dynamic import is unavailable"))?;
+    let args = Array::new();
+    args.push(spec);
+    args.push(referrer);
+    args.push(opts);
+    let result = {
+        let _swap = VmSwap::enter(vm);
+        Reflect::apply(&hook, &JsValue::UNDEFINED, &args)
+    };
+    result.map_err(|error| v8_error_to_wind(&error))
+}
+
+fn internal_hook(name: &'static str) -> Option<Function> {
+    crate::js::internals::get(name).and_then(|value| value.dyn_into::<Function>().ok())
+}
+
+async fn await_promise(value: &JsValue) -> Result<JsValue, String> {
+    let promise = Promise::from(value.clone());
+    wasm_bindgen_futures::JsFuture::from(promise)
+        .await
+        .map_err(|error| format!("{error:?}"))
+}
+
+async fn try_native_import(url: &str, module_type: Option<&str>) -> Option<JsValue> {
+    let hook = internal_hook("nativeImport")?;
+    let module_type = module_type.map_or(JsValue::UNDEFINED, JsValue::from_str);
+    let result = hook
+        .call2(&JsValue::UNDEFINED, &JsValue::from_str(url), &module_type)
+        .ok()?;
+    let value = await_promise(&result).await.ok()?;
+    if value.is_undefined() || value.is_null() {
+        return None;
+    }
+    Some(value)
+}
+
+enum FetchedModule {
+    Namespace,
+    Source(String),
+    Json(String),
+    Text(String),
+}
+
+fn json_text(value: &JsValue) -> Option<String> {
+    let text = js_sys::JSON::stringify(value).ok()?;
+    Some(String::from(&text))
+}
+
+fn namespace_to_payload(
+    url: &str,
+    value: JsValue,
+    module_type: Option<&str>,
+) -> Result<FetchedModule, String> {
+    if let Some(text) = value.as_string() {
+        return Ok(match module_type {
+            Some("json") => FetchedModule::Json(text),
+            Some("text") => FetchedModule::Text(text),
+            _ => FetchedModule::Source(text),
+        });
+    }
+    if !value.is_object() {
+        return Err(format!(
+            "module body for {url} is neither source nor a namespace"
+        ));
+    }
+    match module_type {
+        Some("json") => {
+            let default = Reflect::get(&value, &JsValue::from_str("default"))
+                .map_err(|error| format!("module refused for {url}: {error:?}"))?;
+            let text =
+                json_text(&default).ok_or_else(|| format!("module refused for {url}: json"))?;
+            Ok(FetchedModule::Json(text))
+        }
+        Some("text") => {
+            let default = Reflect::get(&value, &JsValue::from_str("default"))
+                .map_err(|error| format!("module refused for {url}: {error:?}"))?;
+            let text = default
+                .as_string()
+                .ok_or_else(|| format!("module refused for {url}: text"))?;
+            Ok(FetchedModule::Text(text))
+        }
+        _ => {
+            let _ = value;
+            Ok(FetchedModule::Namespace)
+        }
+    }
+}
+
+async fn fetch_via_hook(
+    hook: &Function,
+    url: &str,
+    referrer: &str,
+    module_type: Option<&str>,
+) -> Result<FetchedModule, String> {
+    let module_type_js = module_type.map_or(JsValue::UNDEFINED, JsValue::from_str);
+    let promise = hook
+        .call3(
+            &JsValue::UNDEFINED,
+            &JsValue::from_str(url),
+            &JsValue::from_str(referrer),
+            &module_type_js,
+        )
+        .map_err(|_| format!("fetchModuleSource({url}) threw"))?;
+    let value = await_promise(&promise)
+        .await
+        .map_err(|error| format!("module refused for {url}: {error}"))?;
+    namespace_to_payload(url, value, module_type)
+}
+
+async fn fetch_via_fetch(url: &str, module_type: Option<&str>) -> Result<FetchedModule, String> {
+    let global = js_sys::global();
+    let fetch = Reflect::get(&global, &JsValue::from_str("fetch"))
+        .ok()
+        .and_then(|value| value.dyn_into::<Function>().ok())
+        .ok_or_else(|| "no global fetch".to_owned())?;
+    let promise = fetch
+        .call1(&global, &JsValue::from_str(url))
+        .map_err(|_| format!("fetch({url}) threw"))?;
+    let response = await_promise(&promise)
+        .await
+        .map_err(|error| format!("fetch({url}) rejected: {error}"))?;
+    let status = Reflect::get(&response, &JsValue::from_str("status"))
+        .ok()
+        .and_then(|value| value.as_f64())
+        .unwrap_or(0.0) as u32;
+    if status != 0 && !(200..300).contains(&status) {
+        return Err(format!("fetch({url}) HTTP {status}"));
+    }
+    let text_fn = Reflect::get(&response, &JsValue::from_str("text"))
+        .ok()
+        .and_then(|value| value.dyn_into::<Function>().ok())
+        .ok_or_else(|| "response has no text()".to_owned())?;
+    let promise = text_fn
+        .call0(&response)
+        .map_err(|_| "text() threw".to_owned())?;
+    let value = await_promise(&promise)
+        .await
+        .map_err(|_| "text() rejected".to_owned())?;
+    let text = value
+        .as_string()
+        .ok_or_else(|| format!("module body for {url} is neither source nor a namespace"))?;
+    namespace_to_payload(url, JsValue::from_str(&text), module_type)
+}
+
+async fn fetch_module(
+    url: &str,
+    referrer: &str,
+    module_type: Option<&str>,
+) -> Result<FetchedModule, String> {
+    if let Some(hook) = internal_hook("fetchModuleSource") {
+        return fetch_via_hook(&hook, url, referrer, module_type).await;
+    }
+    fetch_via_fetch(url, module_type).await
+}
+
+type PrefetchFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
+
+type SourceMap = HashMap<(String, Option<String>), ModuleSource>;
+
+fn module_source_from_payload(url: &str, payload: FetchedModule) -> Result<ModuleSource, String> {
+    match payload {
+        FetchedModule::Source(text) => Ok(ModuleSource::Source(text)),
+        FetchedModule::Json(text) => Ok(ModuleSource::Json(text)),
+        FetchedModule::Text(text) => Ok(ModuleSource::Text(text)),
+        FetchedModule::Namespace => Err(format!(
+            "module body for {url} is neither source nor a namespace"
+        )),
+    }
+}
+
+fn requests_of(source: &str) -> Result<Vec<(String, Option<String>)>, String> {
+    let mut atoms = AtomTable::new();
+    let program = parse_module(source, &mut atoms).map_err(|error| format!("{error}"))?;
+    let info = extract_module_info(&program, &mut atoms).map_err(|error| format!("{error}"))?;
+    Ok(info
+        .requests
+        .into_iter()
+        .map(|request| (request.specifier, request.mod_type))
+        .collect())
+}
+
+fn prefetch<'a>(
+    url: String,
+    referrer: String,
+    module_type: Option<String>,
+    map: &'a mut SourceMap,
+    seen: &'a mut HashSet<(String, Option<String>)>,
+    depth: u32,
+) -> PrefetchFuture<'a> {
+    Box::pin(async move {
+        let key = (url.clone(), module_type.clone());
+        if !seen.insert(key.clone()) || depth > 64 {
+            return Ok(());
+        }
+        let payload = fetch_module(&url, &referrer, module_type.as_deref()).await?;
+        let requests = match &payload {
+            FetchedModule::Source(source) => requests_of(source)?,
+            _ => Vec::new(),
+        };
+        let loaded = module_source_from_payload(&url, payload)?;
+        map.insert(key, loaded);
+        for (specifier, dep_type) in requests {
+            let resolved = resolve_module(&specifier, Some(&url), dep_type.as_deref())?;
+            prefetch(resolved, url.clone(), dep_type, map, seen, depth + 1).await?;
+        }
+        Ok(())
+    })
+}
+
+struct CacheLoader<'a> {
+    sources: &'a SourceMap,
+}
+
+impl ModuleSourceLoader for CacheLoader<'_> {
+    fn resolve_specifier(
+        &mut self,
+        specifier: &str,
+        referrer: Option<&str>,
+        mod_type: Option<&str>,
+    ) -> Result<String, JsError> {
+        resolve_module(specifier, referrer, mod_type)
+            .map_err(|message| JsError::new(ErrorKind::TypeError, message))
+    }
+
+    fn load_source(&mut self, url: &str, mod_type: Option<&str>) -> Result<ModuleSource, JsError> {
+        let key = (url.to_owned(), mod_type.map(str::to_owned));
+        self.sources.get(&key).cloned().ok_or_else(|| {
+            JsError::new(
+                ErrorKind::TypeError,
+                format!("module refused for {url}: missing source"),
+            )
+        })
+    }
+}
+
+fn evaluate_sources(entry_url: &str, sources: &mut SourceMap) -> Result<JsValue, String> {
+    let mut loader = CacheLoader { sources };
+    super::runtime::evaluate_module(entry_url, &mut loader)
+}
+
+pub(crate) fn spawn_import(
+    specifier: String,
+    referrer_url: String,
+    module_type: Option<String>,
+) -> Promise {
+    wasm_bindgen_futures::future_to_promise(AssertUnwindSafe(async move {
+        let resolved = resolve_module(&specifier, Some(&referrer_url), module_type.as_deref())
+            .map_err(|message| JsValue::from_str(&message))?;
+        if let Some(namespace) = try_native_import(&resolved, module_type.as_deref()).await {
+            return Ok(namespace);
+        }
+        let mut map = SourceMap::new();
+        let mut seen = HashSet::new();
+        prefetch(
+            resolved.clone(),
+            referrer_url,
+            module_type,
+            &mut map,
+            &mut seen,
+            0,
+        )
+        .await
+        .map_err(|message| JsValue::from_str(&message))?;
+        evaluate_sources(&resolved, &mut map).map_err(|message| JsValue::from_str(&message))
+    }))
+}

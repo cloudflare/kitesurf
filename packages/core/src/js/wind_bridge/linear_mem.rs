@@ -5,6 +5,7 @@
 //! Published linear-memory view of the Wind heap for zero-crossing JS proxies.
 //! The header holds a stable pointer to the cell slab, shape metadata and an
 //! epoch bumped whenever the slab or GC state changes. JS reads it directly.
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 
@@ -339,6 +340,7 @@ mod tests {
     use std::rc::Rc;
 
     #[derive(Clone, Default)]
+    #[allow(clippy::type_complexity)]
     struct FakeBackend {
         gets: Rc<Cell<u32>>,
         sets: Rc<Cell<u32>>,
@@ -509,10 +511,9 @@ mod tests {
             .unwrap();
         assert_eq!(first, second);
         assert_eq!(host.backend().gets.get(), 1);
-        assert!(
-            host.host_set_prop(&mut vm, handle, Value::UNDEFINED, atom, Value::from_i32(7))
-                .unwrap()
-        );
+        assert!(host
+            .host_set_prop(&mut vm, handle, Value::UNDEFINED, atom, Value::from_i32(7))
+            .unwrap());
         assert_eq!(host.backend().sets.get(), 0);
         let third = host
             .host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
@@ -571,10 +572,9 @@ mod tests {
             Value::from_i32(2)
         );
         assert_eq!(host.backend().index_snaps.get(), 1);
-        assert!(
-            host.host_set_elem(&mut vm, handle, 1, Value::from_f64(3.5))
-                .unwrap()
-        );
+        assert!(host
+            .host_set_elem(&mut vm, handle, 1, Value::from_f64(3.5))
+            .unwrap());
         assert_eq!(
             host.host_get_elem(&mut vm, handle, 1).unwrap(),
             Value::from_f64(3.5)

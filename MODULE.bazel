@@ -381,8 +381,6 @@ use_repo(
 use_repo(
     crate,
     "crates_hotpath__hotpath-macros-0.34.0",
-    "crates__boa_gc-0.22.0",
-    "crates__boa_interner-0.22.0",
     "crates__slotmap-1.1.1",
     "crates__taffy-0.16.1",
     "crates__vello_common-0.5.0",

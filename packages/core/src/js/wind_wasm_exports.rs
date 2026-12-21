@@ -11,20 +11,7 @@ use wind::error::ErrorKind;
 use wind::value::Value;
 
 #[cfg(test)]
-#[path = "wind_runtime.rs"]
-mod wind_runtime;
-#[cfg(test)]
-#[path = "wind_import_scripts.rs"]
-mod wind_import_scripts;
-#[cfg(test)]
-use self::wind_import_scripts::import_scripts_literals as find_import_scripts_literals;
-#[cfg(test)]
-use self::wind_runtime::{
-    CdpValue, CodeStoreCallbacks, PromiseRejectionEvent, RuntimeError, WindRuntime,
-};
-#[cfg(not(test))]
-use crate::js::wind_import_scripts::import_scripts_literals as find_import_scripts_literals;
-#[cfg(not(test))]
+use crate::js::wind_import_scripts::import_scripts_literals;
 use crate::js::wind_runtime::{
     CdpValue, CodeStoreCallbacks, PromiseRejectionEvent, RuntimeError, WindRuntime,
 };
@@ -36,10 +23,11 @@ enum ExportValue {
     Envelope(String),
 }
 
+type RejectionHook = Box<dyn FnMut(PromiseRejectionEvent)>;
+
 thread_local! {
     static WIND_RUNTIME: RefCell<Option<WindRuntime>> = const { RefCell::new(None) };
-    static REJECTION_HOOK: RefCell<Option<Box<dyn FnMut(PromiseRejectionEvent)>>> =
-        const { RefCell::new(None) };
+    static REJECTION_HOOK: RefCell<Option<RejectionHook>> = const { RefCell::new(None) };
     static BOA_STRICT: Cell<bool> = const { Cell::new(true) };
 }
 
@@ -127,7 +115,7 @@ fn set_rejection_hook(hook: impl FnMut(PromiseRejectionEvent) + 'static) {
     REJECTION_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
 }
 
-fn set_boa_strict(v: bool) {
+pub(crate) fn set_boa_strict(v: bool) {
     BOA_STRICT.with(|cell| cell.set(v));
 }
 
@@ -168,11 +156,7 @@ fn force_collect() -> Result<String, RuntimeError> {
     with_runtime(|runtime| runtime.force_collect())
 }
 
-fn import_scripts_literals(src: &str) -> Vec<String> {
-    find_import_scripts_literals(src)
-}
-
-fn error_name(kind: ErrorKind) -> &'static str {
+pub(crate) fn error_name(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::Error => "Error",
         ErrorKind::SyntaxError => "SyntaxError",
@@ -186,7 +170,7 @@ fn error_name(kind: ErrorKind) -> &'static str {
     }
 }
 
-fn push_json_string(out: &mut String, text: &str) {
+pub(crate) fn push_json_string(out: &mut String, text: &str) {
     for ch in text.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -202,7 +186,7 @@ fn push_json_string(out: &mut String, text: &str) {
     }
 }
 
-fn by_value_envelope(json: Option<&str>) -> String {
+pub(crate) fn by_value_envelope(json: Option<&str>) -> String {
     let Some(json) = json else {
         return "{\"k\":\"undef\"}".to_owned();
     };
@@ -213,267 +197,11 @@ fn by_value_envelope(json: Option<&str>) -> String {
     out
 }
 
-fn error_report_json(error: &RuntimeError) -> String {
+pub(crate) fn error_report_json(error: &RuntimeError) -> String {
     let mut out = String::from("{\"error\":\"");
     push_json_string(&mut out, &error.stack);
     out.push_str("\"}");
     out
-}
-
-#[cfg(target_arch = "wasm32")]
-mod wasm {
-    use super::*;
-
-    use wasm_bindgen::prelude::*;
-    use wasm_bindgen::JsCast;
-
-    fn wind_value_to_js(value: Value) -> Result<JsValue, JsValue> {
-        if value.is_undefined() {
-            return Ok(JsValue::UNDEFINED);
-        }
-        if value.is_null() {
-            return Ok(JsValue::NULL);
-        }
-        if let Some(flag) = value.as_bool() {
-            return Ok(JsValue::from_bool(flag));
-        }
-        if let Some(number) = value.as_f64() {
-            return Ok(JsValue::from_f64(number));
-        }
-        Err(JsValue::from_str(
-            "wind: non-primitive values need WindBridgeHost",
-        ))
-    }
-
-    fn js_to_wind_value(value: &JsValue) -> Result<Value, JsValue> {
-        if value.is_undefined() {
-            return Ok(Value::UNDEFINED);
-        }
-        if value.is_null() {
-            return Ok(Value::NULL);
-        }
-        if let Some(flag) = value.as_bool() {
-            return Ok(if flag { Value::TRUE } else { Value::FALSE });
-        }
-        if let Some(number) = value.as_f64() {
-            return Ok(Value::from_number(number));
-        }
-        Err(JsValue::from_str(
-            "wind: non-number arguments need WindBridgeHost",
-        ))
-    }
-
-    fn js_args_to_wind(args: &js_sys::Array) -> Result<Vec<Value>, JsValue> {
-        let mut out = Vec::new();
-        for index in 0..args.length() {
-            out.push(js_to_wind_value(&args.get(index))?);
-        }
-        Ok(out)
-    }
-
-    fn export_value_to_js(value: ExportValue) -> Result<JsValue, JsValue> {
-        match value {
-            ExportValue::Direct(value) => wind_value_to_js(value),
-            ExportValue::Envelope(envelope) => Ok(JsValue::from_str(&envelope)),
-        }
-    }
-
-    fn error_to_js(error: RuntimeError) -> JsValue {
-        let name = error_name(error.kind);
-        let value: JsValue = js_sys::Error::new(&error.stack).into();
-        let _ = js_sys::Reflect::set(&value, &JsValue::from_str("name"), &JsValue::from_str(name));
-        value
-    }
-
-    fn cdp_promise(
-        run: impl FnOnce() -> Result<ExportValue, JsValue> + 'static,
-    ) -> js_sys::Promise {
-        wasm_bindgen_futures::future_to_promise(async move {
-            let value = run()?;
-            export_value_to_js(value)
-        })
-    }
-
-    fn js_code_store_callbacks(
-        put: js_sys::Function,
-        read: js_sys::Function,
-        release: js_sys::Function,
-        flush: js_sys::Function,
-    ) -> CodeStoreCallbacks {
-        CodeStoreCallbacks {
-            put: Box::new(move |bytes: &[u8]| {
-                let view = js_sys::Uint8Array::from(bytes);
-                let key = put.call1(&JsValue::UNDEFINED, &view).ok()?.as_f64()?;
-                if !key.is_finite() || key < 0.0 || key > f64::from(u32::MAX) {
-                    return None;
-                }
-                Some(key as u32)
-            }),
-            read: Box::new(
-                move |key: u32, offset: usize, len: usize, out: &mut Vec<u8>| {
-                    let Ok(value) = read.call3(
-                        &JsValue::UNDEFINED,
-                        &JsValue::from_f64(f64::from(key)),
-                        &JsValue::from_f64(offset as f64),
-                        &JsValue::from_f64(len as f64),
-                    ) else {
-                        return false;
-                    };
-                    let Ok(bytes) = value.dyn_into::<js_sys::Uint8Array>() else {
-                        return false;
-                    };
-                    out.extend_from_slice(&bytes.to_vec());
-                    true
-                },
-            ),
-            release: Box::new(move |key: u32, len: usize| {
-                let _ = release.call2(
-                    &JsValue::UNDEFINED,
-                    &JsValue::from_f64(f64::from(key)),
-                    &JsValue::from_f64(len as f64),
-                );
-            }),
-            flush: Box::new(move || {
-                let _ = flush.call0(&JsValue::UNDEFINED);
-            }),
-        }
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_eval_page(src: &str) -> Result<JsValue, JsValue> {
-        let value = eval_page(src).map_err(error_to_js)?;
-        wind_value_to_js(value)
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_eval_page_at(src: &str, url: &str) -> Result<JsValue, JsValue> {
-        let value = eval_page_at(src, url).map_err(error_to_js)?;
-        wind_value_to_js(value)
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_run_page_jobs() {
-        // Microtask errors surface on the next eval, as in the Boa export.
-        let _ = run_page_jobs();
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_eval_cdp(src: String, await_promise: bool, return_by_value: bool) -> js_sys::Promise {
-        // Wind drains its own microtasks and has no await bridge yet.
-        let _ = await_promise;
-        cdp_promise(move || eval_cdp(&src, return_by_value).map_err(error_to_js))
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_eval_cdp_in_frame(
-        src: String,
-        frame_id: String,
-        frame_window: JsValue,
-        await_promise: bool,
-        return_by_value: bool,
-    ) -> js_sys::Promise {
-        let _ = (frame_window, await_promise);
-        cdp_promise(move || {
-            eval_cdp_in_frame(&frame_id, &src, return_by_value).map_err(error_to_js)
-        })
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_call_cdp(
-        fn_src: String,
-        this_v8: JsValue,
-        args_v8: js_sys::Array,
-        await_promise: bool,
-        return_by_value: bool,
-    ) -> js_sys::Promise {
-        let _ = (this_v8, await_promise);
-        cdp_promise(move || {
-            let args = js_args_to_wind(&args_v8)?;
-            call_cdp(&fn_src, &args, return_by_value).map_err(error_to_js)
-        })
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_call_cdp_in_frame(
-        fn_src: String,
-        this_v8: JsValue,
-        args_v8: js_sys::Array,
-        frame_id: String,
-        frame_window: JsValue,
-        await_promise: bool,
-        return_by_value: bool,
-    ) -> js_sys::Promise {
-        let _ = (this_v8, frame_window, await_promise);
-        cdp_promise(move || {
-            let args = js_args_to_wind(&args_v8)?;
-            call_cdp_in_frame(&frame_id, &fn_src, &args, return_by_value).map_err(error_to_js)
-        })
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_release_frame_realm(frame_id: String) {
-        // With no realm or a busy runtime there is nothing to release.
-        let _ = release_frame_realm(&frame_id);
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_set_boa_strict(v: bool) {
-        set_boa_strict(v);
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_set_promise_rejection_hook(hook: js_sys::Function) {
-        set_rejection_hook(move |event| {
-            let kind = JsValue::from_str(event.kind);
-            // Promise identity crosses once WindBridgeHost owns the V8 mirror slots.
-            let promise = JsValue::UNDEFINED;
-            let reason = wind_value_to_js(event.reason).unwrap_or(JsValue::UNDEFINED);
-            let _ = hook.call3(&JsValue::UNDEFINED, &kind, &promise, &reason);
-        });
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_set_code_store(
-        min_bytes: u32,
-        put: Option<js_sys::Function>,
-        read: Option<js_sys::Function>,
-        release: Option<js_sys::Function>,
-        flush: Option<js_sys::Function>,
-    ) {
-        let callbacks = match (put, read, release, flush) {
-            (Some(put), Some(read), Some(release), Some(flush)) => {
-                Some(js_code_store_callbacks(put, read, release, flush))
-            }
-            _ => None,
-        };
-        // A failed install surfaces on the next eval, which recreates the runtime.
-        let _ = install_code_store(min_bytes as usize, callbacks);
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_code_stats() -> String {
-        code_stats().unwrap_or_else(|error| error_report_json(&error))
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_cycle_collect(idle_skip: bool) -> f64 {
-        cycle_collect(idle_skip).unwrap_or(0.0)
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_cycle_stats() -> String {
-        cycle_stats().unwrap_or_else(|error| error_report_json(&error))
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_boa_force_collect() -> String {
-        force_collect().unwrap_or_else(|error| error_report_json(&error))
-    }
-
-    #[wasm_bindgen]
-    pub fn ks_import_scripts_literals(src: &str) -> Vec<String> {
-        import_scripts_literals(src)
-    }
 }
 
 #[cfg(test)]
