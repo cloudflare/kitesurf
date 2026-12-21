@@ -5557,6 +5557,28 @@ impl Document {
         node: NodeId,
         pseudo: PseudoElement,
     ) -> Option<ServoArc<style::properties::ComputedValues>> {
+        self.lazy_pseudo_style(node, pseudo, false)
+    }
+
+    /// Like `pseudo_style`, but `None` when no rule matches the pseudo, so callers that run
+    /// once per element (such as `::marker` per list item) skip the cascade when unstyled.
+    pub fn probe_pseudo_style(
+        &self,
+        node: NodeId,
+        pseudo: PseudoElement,
+    ) -> Option<ServoArc<style::properties::ComputedValues>> {
+        if !self.has_shadow_roots() && !self.stylist.has_any_document_rules_for_pseudo(&pseudo) {
+            return None;
+        }
+        self.lazy_pseudo_style(node, pseudo, true)
+    }
+
+    fn lazy_pseudo_style(
+        &self,
+        node: NodeId,
+        pseudo: PseudoElement,
+        is_probe: bool,
+    ) -> Option<ServoArc<style::properties::ComputedValues>> {
         let primary = stylo_bridge::computed_style(self, node)?;
         let guard = self.shared_lock.read();
         let guards = style::shared_lock::StylesheetGuards::same(&guard);
@@ -5567,7 +5589,7 @@ impl Document {
             &pseudo,
             style::stylist::RuleInclusion::All,
             &primary,
-            false,
+            is_probe,
             None,
         )
     }
