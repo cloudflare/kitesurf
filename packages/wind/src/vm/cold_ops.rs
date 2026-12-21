@@ -917,17 +917,12 @@ fn run_ext(
         }
         ExtOp::ToPropertyKey => {
             let value = read_reg(vm, base, args.b0());
-            if value.is_string() || value.is_symbol() {
-                set_dest(vm, base + usize::from(args.reg0()), value);
-                ExtOutcome::Continue
-            } else {
-                match ops::to_string_value_with_host(vm, host, value) {
-                    Ok(text) => {
-                        set_dest(vm, base + usize::from(args.reg0()), text);
-                        ExtOutcome::Continue
-                    }
-                    Err(error) => error_outcome(vm, instr_pc, error),
+            match ops::to_property_key(vm, host, value) {
+                Ok(key) => {
+                    set_dest(vm, base + usize::from(args.reg0()), key);
+                    ExtOutcome::Continue
                 }
+                Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
         ExtOp::ToObject => {

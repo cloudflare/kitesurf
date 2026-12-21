@@ -469,6 +469,10 @@ pub fn get_element(
     recv: Value,
     key: Value,
 ) -> Result<Value, JsError> {
+    if recv.is_nullish() {
+        let label = super::reflect_api::nullish_key_label(vm, key);
+        return Err(nullish_error(recv, &label, false));
+    }
     if let Some(index) = index_of_key(vm, key) {
         return get_index(vm, host, recv, index);
     }

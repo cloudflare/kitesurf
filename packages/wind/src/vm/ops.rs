@@ -223,7 +223,7 @@ pub(crate) fn to_string_value_with_host(vm: &mut Vm, host: Host<'_>, value: Valu
         return Ok(Value::from_string(id));
     }
     if value.is_f64() {
-        let text = format_number(value.as_f64_unchecked());
+        let text = number_ops::number_to_string(value.as_f64_unchecked(), 10);
         let id = vm.heap.strings.intern_latin1(text.as_bytes());
         return Ok(Value::from_string(id));
     }
@@ -244,25 +244,26 @@ pub(crate) fn to_string_value_with_host(vm: &mut Vm, host: Host<'_>, value: Valu
     Err(type_error("cannot convert an object value to a string"))
 }
 
-fn format_number(number: f64) -> String {
-    crate::builtins::number_ops::number_to_string(number, 10)
+pub(crate) fn to_property_key(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Value> {
+    if key.is_string() || key.is_symbol() {
+        return Ok(key);
+    }
+    let key = to_primitive(vm, host, key, Hint::String)?;
+    if key.is_symbol() {
+        return Ok(key);
+    }
+    to_string_value_with_host(vm, host, key)
 }
 
-/// Converts a runtime property key value into an interned atom.
 pub(crate) fn value_to_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Atom> {
+    let key = to_property_key(vm, host, key)?;
     if let Some(symbol) = key.as_symbol() {
         return Ok(Atom::from_symbol(symbol));
     }
-    if let Some(id) = key.as_string() {
-        let text = vm.heap.strings.to_rust_string_lossy(id);
-        return Ok(vm.atoms.intern(&text));
-    }
-    let string_value = to_string_value_with_host(vm, host, key)?;
-    let Some(id) = string_value.as_string() else {
+    let Some(id) = key.as_string() else {
         return Err(type_error("property key is not a string or symbol"));
     };
-    let text = vm.heap.strings.to_rust_string_lossy(id);
-    Ok(vm.atoms.intern(&text))
+    Ok(vm.atoms.intern(&vm.heap.strings.to_rust_string_lossy(id)))
 }
 
 fn string_eq(vm: &Vm, left: StringId, right: StringId) -> bool {

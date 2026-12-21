@@ -516,7 +516,7 @@ fn verify_instruction(
             check_reg2(a, b, max)?;
             check_index(u32::from(c), body.ics.len(), "ic")?;
         }
-        Opcode::GetElem | Opcode::SetElem => {
+        Opcode::GetElem | Opcode::GetElemRef | Opcode::SetElem => {
             check_reg3(a, b, c, max)?;
         }
         Opcode::GetGlobalIc => {

@@ -801,22 +801,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn emit_check_lvalue_target(
-        &mut self,
-        obj: u8,
-        key: Option<u8>,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let ok = self.new_label();
-        self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, obj, ok, span);
-        self.emit_raise_type_error(span)?;
-        self.bind_label(ok);
-        if let Some(key) = key {
-            self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
-        }
-        Ok(())
-    }
-
     pub(crate) fn load_lvalue(
         &mut self,
         lv: &super::LValue,
@@ -845,8 +829,7 @@ impl<'a> Compiler<'a> {
                 }
             },
             super::LValue::Elem { obj, key } => {
-                self.emit_check_lvalue_target(*obj, Some(*key), span)?;
-                self.emit_abc(Opcode::GetElem, dst, *obj, *key, span);
+                self.emit_abc(Opcode::GetElemRef, dst, *obj, *key, span);
             }
             super::LValue::Private { obj, atom, .. } => {
                 let idx = self.chunk_atom_idx(*atom)?;

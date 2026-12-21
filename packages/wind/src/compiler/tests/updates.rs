@@ -44,6 +44,14 @@ fn local_updates_convert_once_and_keep_the_original_on_throw() {
 }
 
 #[test]
+fn element_references_accept_a_symbol_from_key_conversion() {
+    let source = "var s = Symbol(), o = {}, log = ''; \
+        var k = { [Symbol.toPrimitive](hint) { log += hint; return s; } }; \
+        o[k] = 3; o[k] += 2; var old = o[k]++; [old, o[k], log].join()";
+    assert_eq!(eval(source), "5,6,stringstringstringstring");
+}
+
+#[test]
 fn bigint_member_updates_step_by_one_n() {
     let source = "var o = { p: 1n }, k = 'p'; \
         var r = [o.p++, o.p, ++o.p, o.p--, --o.p, o[k]++, ++o[k], o[k]--, --o[k], o.p]; \

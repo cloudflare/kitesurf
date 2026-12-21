@@ -229,6 +229,25 @@ fn member_assignment_fixes_object_local_before_global_rhs() {
 }
 
 #[test]
+fn element_updates_keep_the_converted_key_for_the_store() {
+    let source = "var n = 0, o = { x: 3, y: 9 }; \
+        var k = { toString: function () { n++; return n === 1 ? 'x' : 'y'; } }; \
+        var a = o[k]++; var b = --o[k]; [a, b, n, o.x, o.y].join()";
+    assert_parity(source);
+    assert_eq!(run_ast(source).as_deref(), Ok("s3,8,2,4,8"));
+}
+
+#[test]
+fn element_reads_reject_nullish_bases_before_key_conversion() {
+    for expr in ["null[k]", "null[k]++", "null[k] += 2"] {
+        let source = format!("var k = {{ toString: function () {{ throw 1; }} }}; {expr}");
+        let error = run_single(&source).expect("single-pass").unwrap_err();
+        assert!(error.starts_with("TypeError:"), "{expr}: {error}");
+        assert!(run_ast(&source).unwrap_err().starts_with("TypeError:"));
+    }
+}
+
+#[test]
 fn compound_member_assignment_converts_key_once_before_rhs() {
     let source = "var log = ''; var o = { p: 1 }; \
         var k = { toString: function () { log += 'k'; return 'p'; } }; \

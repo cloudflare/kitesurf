@@ -761,9 +761,20 @@ pub(crate) fn get_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     obj: Value,
-    key: Value,
+    mut key: Value,
+    key_slot: Option<usize>,
     instr_pc: u32,
 ) -> OpResult {
+    if let Some(slot) = key_slot
+        && key.is_object()
+        && !obj.is_nullish()
+    {
+        key = match super::ops::to_property_key(vm, host, key) {
+            Ok(value) => value,
+            Err(error) => return exception::raise_error(vm, instr_pc, error),
+        };
+        vm.regs[slot] = key;
+    }
     match property::get_element(vm, host, obj, key) {
         Ok(value) => OpResult::Value(value),
         Err(error) => exception::raise_error(vm, instr_pc, error),
