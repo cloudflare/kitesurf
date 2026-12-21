@@ -943,6 +943,30 @@ fn is_uniform_solid(widths: [f32; 4], spec: &BorderSpec) -> bool {
         && spec.colors.iter().all(|&v| v == color)
 }
 
+// Independently antialiased diagonals leave a seam at a same-color corner.
+// Give each corner to the horizontal edge, even when another side is absent.
+fn paint_square_solid<S: PaintSink>(
+    sink: &mut S,
+    bounds: PhysicalRect,
+    [top, right, bottom, left]: [f32; 4],
+    color: Rgba8,
+) {
+    if top + bottom >= bounds.height || left + right >= bounds.width {
+        return sink.fill_rect(bounds, color);
+    }
+    let (x, y) = (bounds.x, bounds.y);
+    let inner_h = bounds.height - top - bottom;
+    let mut fill = |x, y, w, h| {
+        if w > 0.0 && h > 0.0 {
+            sink.fill_rect(rect(x, y, w, h), color);
+        }
+    };
+    fill(x, y, bounds.width, top);
+    fill(x, y + bounds.height - bottom, bounds.width, bottom);
+    fill(x, y + top, left, inner_h);
+    fill(x + bounds.width - right, y + top, right, inner_h);
+}
+
 fn paint_uniform_solid<S: PaintSink>(
     sink: &mut S,
     bounds: PhysicalRect,
@@ -950,19 +974,6 @@ fn paint_uniform_solid<S: PaintSink>(
     width: f32,
 ) {
     let color = spec.colors[0];
-    let zero_radii = spec.radii.iter().all(|r| r.is_zero());
-    if zero_radii {
-        let band_w = width.min(bounds.width * 0.5);
-        let band_h = width.min(bounds.height * 0.5);
-        let inner_h = (bounds.height - 2.0 * band_h).max(0.0);
-        let (x, y) = (bounds.x, bounds.y);
-        let mut fill = |x: f32, y: f32, w: f32, h: f32| sink.fill_rect(rect(x, y, w, h), color);
-        fill(x, y, bounds.width, band_h);
-        fill(x, y + bounds.height - band_h, bounds.width, band_h);
-        fill(x, y + band_h, band_w, inner_h);
-        fill(x + bounds.width - band_w, y + band_h, band_w, inner_h);
-        return;
-    }
     if has_corner_shape(spec.corner_shapes) {
         let outer = build_shaped_contour(
             bounds,
@@ -1012,8 +1023,17 @@ pub fn paint_borders<S: PaintSink>(sink: &mut S, bounds: PhysicalRect, spec: &Bo
             && spec.styles[side] != BorderStyleKind::None
             && !spec.colors[side].is_transparent()
     };
-    if !(0..4).any(visible) {
+    let Some(first) = (0..4).find(|&side| visible(side)) else {
         return;
+    };
+    let color = spec.colors[first];
+    if spec.radii.iter().all(|r| r.is_zero())
+        && (0..4).all(|side| {
+            widths[side] == 0.0
+                || (spec.styles[side] == BorderStyleKind::Solid && spec.colors[side] == color)
+        })
+    {
+        return paint_square_solid(sink, bounds, widths, color);
     }
     if is_uniform_solid(widths, spec) {
         return paint_uniform_solid(sink, bounds, spec, widths[0]);
@@ -3152,6 +3172,21 @@ mod tests {
         assert_eq!(sink.rects.len(), 4); assert!(sink.paths.is_empty() && sink.rects.iter().all(|(_, c)| *c == black));
         let mut rounded = spec(4.0, BorderStyleKind::Solid, black); rounded.radii = [CornerRadius::circular(10.0); 4];
         let sink = borders(&rounded); assert_eq!(sink.paths.len(), 1); assert_eq!(moves(&sink.paths[0].0), 2);
+    }
+    #[test]
+    fn missing_top_edge_keeps_the_lower_corners_solid() {
+        let mut border = spec(1.0, BorderStyleKind::Solid, Rgba8::BLACK);
+        border.styles[0] = BorderStyleKind::None;
+        border.widths.top = 0.0;
+        border.colors[0] = Rgba8::WHITE;
+        border.widths.left = 2.0;
+        let sink = borders(&border);
+        assert!(sink.paths.is_empty());
+        assert_eq!(sink.rects, [
+            (rect(0.0, 49.0, 100.0, 1.0), Rgba8::BLACK),
+            (rect(0.0, 0.0, 2.0, 49.0), Rgba8::BLACK),
+            (rect(99.0, 0.0, 1.0, 49.0), Rgba8::BLACK),
+        ]);
     }
     #[test]
     fn multi_color_border_emits_mitered_trapezoids_and_clips_when_rounded() {
