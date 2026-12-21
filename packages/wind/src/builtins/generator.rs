@@ -429,6 +429,91 @@ mod tests {
     }
 
     #[test]
+    fn generator_return_runs_finally_without_entering_catch_or_assigning_the_yield() {
+        let src = r#"
+            var log = [], obj = { value: 5 };
+            function* g() {
+                try {
+                    try { obj.value = yield 1; log.push("continued"); }
+                    catch (e) { log.push("caught"); }
+                    finally { log.push("inner"); yield 2; }
+                } finally { log.push("outer"); }
+            }
+            var it = g(), a = it.next(), b = it.return(9), c = it.next();
+            [a.value, b.value, b.done, c.value, c.done, obj.value, log.join()].join("|")
+        "#;
+        assert_eq!(
+            crate::eval_fresh(src).unwrap(),
+            "1|2|false|9|true|5|inner,outer"
+        );
+    }
+
+    #[test]
+    fn generator_return_keeps_next_throw_and_disposal_distinct() {
+        let src = r#"
+            var log = [];
+            function* g() {
+                using resource = { [Symbol.dispose]() { log.push("dispose"); } };
+                try { var x = yield 1; log.push(x); }
+                catch (e) { log.push("caught:" + e); }
+                finally { log.push("finally"); }
+            }
+            var a = g(), b = g(), c = g();
+            a.next(); a.next(2);
+            b.next(); b.throw(3);
+            c.next(); log.push(c.return(4).value);
+            log.join()
+        "#;
+        assert_eq!(
+            crate::eval_fresh(src).unwrap(),
+            "2,finally,dispose,caught:3,finally,dispose,finally,dispose,4"
+        );
+    }
+
+    #[test]
+    fn generator_return_closes_suspended_destructuring_once() {
+        let src = r#"
+            var log = [];
+            function run(mode) {
+                var iter = {
+                    [Symbol.iterator]() { return this; },
+                    next() { return { value: undefined, done: false }; },
+                    return() {
+                        log.push(this === iter && arguments.length === 0);
+                        if (mode === 1) throw new Error("close");
+                        return mode === 2 ? null : {};
+                    }
+                };
+                function* g() { var x; [x = yield 1] = iter; log.push("continued"); }
+                var it = g(); it.next();
+                try { log.push(it.return(7).value); }
+                catch (e) { log.push(e.name); }
+                log.push(it.next().done);
+            }
+            run(0); run(1); run(2); log.join()
+        "#;
+        assert_eq!(
+            crate::eval_fresh(src).unwrap(),
+            "true,7,true,true,Error,true,true,TypeError,true"
+        );
+    }
+
+    #[test]
+    fn generator_return_closes_loop_then_finally_after_delegation() {
+        let src = r#"
+            var log = [];
+            function* source() { try { yield 1; } finally { log.push("loop"); } }
+            function* g() {
+                try { for (var x of source()) { yield* [x]; } }
+                finally { log.push("outer"); }
+            }
+            var it = g(); it.next(); var result = it.return(8);
+            [result.value, result.done, log.join()].join("|")
+        "#;
+        assert_eq!(crate::eval_fresh(src).unwrap(), "8|true|loop,outer");
+    }
+
+    #[test]
     fn yield_star_delegates_lazily_and_closes_on_return() {
         let mut realm = make_realm();
         let src = r#"

@@ -8,7 +8,8 @@ use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, ExtOp, IcKind, Opcode, PrimKind, WIDE_SLOT_BASE,
-    decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
+    YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx,
+    decode_sjx,
 };
 use crate::error::{ErrorKind, JsError as CoreError};
 use crate::parser::PError as JsError;
@@ -314,10 +315,16 @@ fn verify_ext(
         | ExtOp::ToPropertyKey
         | ExtOp::CopyDataProps
         | ExtOp::SetHomeObject
-        | ExtOp::Yield
-        | ExtOp::YieldStar
         | ExtOp::Await => {
             check_reg2(arg0 as u8, b0, max)?;
+        }
+        ExtOp::Yield | ExtOp::YieldStar => {
+            check_reg2(arg0 as u8, b0, max)?;
+            if arg0 & YIELD_RETURN_PATH != 0
+                && (pc + 3 >= body.code.len() || decode_op(body.code[pc + 2]) != Opcode::Jmp)
+            {
+                return Err(invalid("missing generator return path"));
+            }
         }
         ExtOp::TypeOfGlobal
         | ExtOp::SetGlobalIc

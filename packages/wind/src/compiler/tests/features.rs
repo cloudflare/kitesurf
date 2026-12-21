@@ -287,6 +287,21 @@ fn module_compiles_and_verifies() {
 }
 
 #[test]
+fn verifier_rejects_a_missing_generator_return_path() {
+    let (chunks, atoms) = compile_chunks("function* f() { try { yield 1; } finally { done(); } }");
+    let mut body = body_named(&chunks, &atoms, "f").clone();
+    verify_chunk(&body).expect("generator verifies");
+    let pc = body
+        .code
+        .iter()
+        .position(|&word| decode_op(word) == Opcode::Ext && decode_a(word) == ExtOp::Yield as u8)
+        .expect("yield");
+    assert_ne!(decode_bx(body.code[pc]) & YIELD_RETURN_PATH, 0);
+    body.code[pc + 2] = encode_abx(Opcode::Mov, 0, 0);
+    assert!(verify_chunk(&body).is_err());
+}
+
+#[test]
 fn verifier_rejects_corrupted_register_const_ic_jump_and_handler() {
     let (chunks, atoms) =
         compile_chunks("function f(o) { try { return o.x + o.y; } catch (e) { return e; } }");

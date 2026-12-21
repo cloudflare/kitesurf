@@ -786,7 +786,7 @@ impl<'a> Compiler<'a> {
         } else {
             ExtOp::Yield
         };
-        self.emit_ext(op, dst as u16, src as u32, span);
+        self.emit_yield_with_cleanup(op, dst, src, span)?;
         self.free_temps(mark);
         Ok(())
     }
