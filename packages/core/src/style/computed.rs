@@ -8,7 +8,7 @@ use std::panic;
 
 use ::style::logical_geometry::{LogicalSide, PhysicalSide, WritingMode};
 use ::style::properties::{property_counts, LonghandId, NonCustomPropertyId, ShorthandId};
-use ::style::values::computed::{Inset, Length, LengthPercentage, Margin};
+use ::style::values::computed::{Length, LengthPercentage, Margin};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wave_dom::flat_tree;
@@ -216,12 +216,18 @@ fn area_extent(style: &BoxStyle, columns: bool) -> usize {
     })
 }
 
-fn fixed_track_px(track: &TrackSize, basis: Option<f32>) -> Option<f32> {
+fn auto_repeat_px(track: &TrackSize, basis: f32) -> Option<f32> {
     match track {
-        TrackSize::Px(px) => Some(*px),
-        TrackSize::Percent(pct) => basis.map(|basis| (basis * pct).max(0.0)),
-        TrackSize::Calc { px, pct } => Some((px + basis.unwrap_or(0.0) * pct).max(0.0)),
-        TrackSize::MinMax(min, _) => fixed_track_px(min, basis),
+        TrackSize::Px(px) => Some((*px).max(0.0)),
+        TrackSize::Percent(pct) => Some((basis * pct).max(0.0)),
+        TrackSize::Calc { px, pct } => Some((px + basis * pct).max(0.0)),
+        TrackSize::MinMax(min, max) => {
+            let min_px = auto_repeat_px(min, basis);
+            match auto_repeat_px(max, basis) {
+                Some(max_px) => Some(max_px.max(min_px.unwrap_or(0.0))),
+                None => min_px,
+            }
+        }
         _ => None,
     }
 }
@@ -242,12 +248,12 @@ fn expand_axis(list: &GridTrackList, basis: f32, gap: f32) -> Option<ExpandedAxi
         } => {
             let repeat_sum: f32 = repeated
                 .iter()
-                .map(|track| fixed_track_px(track, Some(basis)).unwrap_or(0.0))
+                .map(|track| auto_repeat_px(track, basis).unwrap_or(0.0))
                 .sum();
             let fixed_non_repeat: f32 = before
                 .iter()
                 .chain(after.iter())
-                .filter_map(|track| fixed_track_px(track, Some(basis)))
+                .filter_map(|track| auto_repeat_px(track, basis))
                 .sum();
             let fixed_count = before.len() + after.len();
             let denominator = repeat_sum + gap.max(0.0) * repeated.len() as f32;
@@ -255,7 +261,7 @@ fn expand_axis(list: &GridTrackList, basis: f32, gap: f32) -> Option<ExpandedAxi
                 1
             } else {
                 let numerator =
-                    basis - fixed_non_repeat - gap.max(0.0) * fixed_count.saturating_sub(1) as f32;
+                    basis - fixed_non_repeat - gap.max(0.0) * (fixed_count as f32 - 1.0);
                 let raw = (numerator / denominator).max(0.0);
                 (raw.floor() as usize).max(1).min(1024)
             };
@@ -882,7 +888,7 @@ impl DomHandle {
         if let Some(used) = min_size_used_value(doc, node, id, &value, cx) {
             value = used;
         }
-        if let Some(used) = self.sticky_inset_used_value(doc, node, styles, id, cx) {
+        if let Some(used) = self.sticky_inset_used_value(node, styles, id, cx) {
             value = used;
         }
 
@@ -898,7 +904,6 @@ impl DomHandle {
     /// A sticky element's inset reports the offset layout actually applied to it.
     fn sticky_inset_used_value(
         &self,
-        doc: &WaveDoc,
         node: NodeId,
         styles: &::style::properties::ComputedValues,
         id: LonghandId,
@@ -931,22 +936,6 @@ impl DomHandle {
         };
         use style_traits::ToCss as _;
         type CLen = ::style::values::computed::Length;
-        if let Some((width, height)) = containing_block_size(doc, node) {
-            let basis = match physical {
-                PhysicalSide::Top | PhysicalSide::Bottom => height,
-                PhysicalSide::Left | PhysicalSide::Right => width,
-            };
-            let pos = styles.get_position();
-            let inset = match physical {
-                PhysicalSide::Top => &pos.top,
-                PhysicalSide::Right => &pos.right,
-                PhysicalSide::Bottom => &pos.bottom,
-                PhysicalSide::Left => &pos.left,
-            };
-            if let Some(resolved) = resolve_inset_px(inset, basis) {
-                return resolved.map(|px| CLen::new(px).to_css_string());
-            }
-        }
         let insets = self.sticky_resolved_insets(node)?;
         Some(CLen::new(insets[index]?).to_css_string())
     }
@@ -1228,13 +1217,16 @@ fn used_box_metric(
         border_rect.width - padding.left - padding.right - border.left - border.right;
     let content_height =
         border_rect.height - padding.top - padding.bottom - border.top - border.bottom;
-    let (mut used_width, used_height) = if border_box {
+    let (mut used_width, mut used_height) = if border_box {
         (border_rect.width, border_rect.height)
     } else {
         (content_width, content_height)
     };
-    if let Some(width) = resolved_calc_width(doc, node, styles) {
+    if let Some(width) = resolved_definite_axis(doc, node, styles, true) {
         used_width = width;
+    }
+    if let Some(height) = resolved_definite_axis(doc, node, styles, false) {
+        used_height = height;
     }
     let margin_at = |side: LogicalSide| -> f32 {
         match side.to_physical(wm) {
@@ -1316,16 +1308,6 @@ fn resolve_margin_px(margin: &Margin, basis: f32) -> Option<f32> {
     }
 }
 
-fn resolve_inset_px(inset: &Inset, basis: f32) -> Option<Option<f32>> {
-    match inset {
-        Inset::Auto => Some(None),
-        Inset::LengthPercentage(lp) => resolve_lp_px(lp, basis).map(Some),
-        Inset::AnchorFunction(_)
-        | Inset::AnchorSizeFunction(_)
-        | Inset::AnchorContainingCalcFunction(_) => None,
-    }
-}
-
 fn box_edge_side(id: LonghandId, wm: WritingMode) -> Option<PhysicalSide> {
     match id {
         LonghandId::MarginTop | LonghandId::PaddingTop => Some(PhysicalSide::Top),
@@ -1400,25 +1382,66 @@ fn resolved_box_edge(
     Some(CLen::new(px).to_css_string())
 }
 
-/// Resolve a `calc()` width against the parent content box for non-linear functions.
-fn resolved_calc_width(
+/// Resolve a definite `width` or `height` against the containing block, keeping sub-pixel
+/// values that rounded fragment geometry loses.
+fn resolved_definite_axis(
     doc: &WaveDoc,
     node: NodeId,
     styles: &::style::properties::ComputedValues,
+    horizontal: bool,
 ) -> Option<f32> {
     use ::style::values::computed::length_percentage::Unpacked;
-    use ::style::values::computed::{Length, Size};
-    let Size::LengthPercentage(lp) = &styles.get_position().width else {
+    use ::style::values::computed::{MaxSize, Size};
+    let pos = styles.get_position();
+    let size = if horizontal { &pos.width } else { &pos.height };
+    let Size::LengthPercentage(lp) = size else {
         return None;
     };
-    let Unpacked::Calc(calc) = lp.0.unpack() else {
+    if !horizontal {
+        match lp.0.unpack() {
+            Unpacked::Length(_) => {}
+            Unpacked::Calc(calc)
+                if calc.resolve(Length::new(0.0)).px() == calc.resolve(Length::new(1.0)).px() => {}
+            _ => return None,
+        }
+    }
+    let (width, height) = containing_block_size(doc, node)?;
+    let basis = if horizontal { width } else { height };
+    let raw = lp.0.resolve(Length::new(basis)).px();
+    if !raw.is_finite() {
         return None;
+    }
+    let value = raw.max(0.0);
+    let (min, max) = if horizontal {
+        (
+            definite_min(&pos.min_width, basis)?,
+            definite_max(&pos.max_width, basis)?,
+        )
+    } else {
+        (
+            definite_min(&pos.min_height, basis)?,
+            definite_max(&pos.max_height, basis)?,
+        )
     };
-    let parent = flat_tree::flat_parent(doc, node)?;
-    let tree = doc.layout.fragments();
-    let &frag_id = tree.fragments_for_node(parent).first()?;
-    let basis = tree.get(frag_id)?.content_rect(tree).width;
-    Some(calc.resolve(Length::new(basis)).px().max(0.0))
+    Some(value.clamp(min, max.max(min)))
+}
+
+fn definite_min(size: &::style::values::computed::Size, basis: f32) -> Option<f32> {
+    use ::style::values::computed::Size;
+    match size {
+        Size::LengthPercentage(lp) => resolve_lp_px(&lp.0, basis).map(|value| value.max(0.0)),
+        Size::Auto => Some(0.0),
+        _ => None,
+    }
+}
+
+fn definite_max(size: &::style::values::computed::MaxSize, basis: f32) -> Option<f32> {
+    use ::style::values::computed::MaxSize;
+    match size {
+        MaxSize::LengthPercentage(lp) => resolve_lp_px(&lp.0, basis).map(|value| value.max(0.0)),
+        MaxSize::None => Some(f32::INFINITY),
+        _ => None,
+    }
 }
 
 /// `min-*: auto` reads as `0px` outside a flex or grid item, where Stylo leaves it unresolved.

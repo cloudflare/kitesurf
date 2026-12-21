@@ -450,6 +450,14 @@ fn descendant_box_rects(doc: &WaveDoc, node: NodeId, scroll: &ScrollState) -> Ve
             Some(NodeKind::Element) => {}
             _ => continue,
         }
+        if let Some(styles) = doc.primary_styles(child) {
+            if matches!(
+                *styles.get_box().get_position(),
+                Position::Absolute | Position::Fixed
+            ) {
+                continue;
+            }
+        }
         if is_display_contents(&doc.dom, child) {
             stack.extend(doc.children(child).iter().rev().copied());
             continue;

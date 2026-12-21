@@ -1925,7 +1925,8 @@ mod tests {
 
     #[test]
     fn canvas_iframe_and_omit_background_round_trip() {
-        let html = "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+        let html =
+            "<!doctype html><html><head><style>body{margin:0}iframe{border:0}</style></head><body>\
             <canvas id=\"cv\" width=\"10\" height=\"10\"></canvas>\
             <iframe id=\"fr\" width=\"10\" height=\"10\"></iframe></body></html>";
         let mut dom = Document::from_html(html);

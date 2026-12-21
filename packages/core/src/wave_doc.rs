@@ -294,7 +294,49 @@ impl WaveDoc {
         doc.net_provider = Some(net_provider);
         doc.pending_redraw = pending_redraw;
         doc.dims_only_images = dims_only_images;
+        doc.sync_parse_select_labels();
         doc
+    }
+
+    /// Update the closed-select label and its synthetic DOM text child.
+    pub fn set_select_label(&mut self, node: NodeId, text: Option<&str>) {
+        self.dom.set_select_label(node, text);
+        write_select_label_child(&mut self.dom, node, text);
+    }
+
+    fn sync_parse_select_labels(&mut self) {
+        let mut selects: Vec<NodeId> = self
+            .dom
+            .iter_nodes()
+            .filter_map(|(id, links)| {
+                if links.kind != NodeKind::Element {
+                    return None;
+                }
+                let el = self.dom.element(id)?;
+                (el.ns.is_html() && &*el.local_name == "select").then_some(id)
+            })
+            .collect();
+        selects.sort_unstable();
+        for select in selects {
+            let mut chosen = None;
+            let mut first = None;
+            for child in self.dom.children(select) {
+                let Some(el) = self.dom.element(child) else {
+                    continue;
+                };
+                if !(el.ns.is_html() && &*el.local_name == "option") {
+                    continue;
+                }
+                if first.is_none() {
+                    first = Some(child);
+                }
+                if chosen.is_none() && self.dom.attr(child, &local_name!("selected")).is_some() {
+                    chosen = Some(child);
+                }
+            }
+            let text = chosen.or(first).map(|option| self.dom.text_content(option));
+            write_select_label_child(&mut self.dom, select, text.as_deref());
+        }
     }
 
     /// Append `child` and scan any resources that became connected.
@@ -1360,11 +1402,12 @@ impl WaveDoc {
         self.layout.release_scratch();
         let nodes: Vec<NodeId> = self.dom.iter_nodes().map(|(id, _)| id).collect();
         for node in nodes {
-            self.dom.mark_node_dirty(node, false, true);
-        }
-        if let Some(element) = self.document_element() {
-            self.dom
-                .set_restyle_hint(element, RestyleHint::restyle_subtree());
+            if self.dom.element(node).is_some() {
+                self.dom
+                    .set_restyle_hint(node, RestyleHint::restyle_subtree());
+            } else {
+                self.dom.mark_node_dirty(node, false, true);
+            }
         }
         self.dom
             .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
@@ -1372,20 +1415,6 @@ impl WaveDoc {
         for node in svg_nodes {
             self.refresh_svg_snapshot(node);
         }
-    }
-
-    fn document_element(&self) -> Option<NodeId> {
-        let mut current = self
-            .dom
-            .links(self.dom.root())
-            .and_then(|links| links.first_child);
-        while let Some(id) = current {
-            if self.dom.element(id).is_some() {
-                return Some(id);
-            }
-            current = self.dom.links(id).and_then(|links| links.next_sibling);
-        }
-        None
     }
 
     /// Count of non-Latin text writes observed so far.
@@ -3086,6 +3115,50 @@ fn rgba_fits((width, height): (u32, u32), max_rgba_bytes: u64) -> bool {
     u128::from(width) * u128::from(height) * 4 <= u128::from(max_rgba_bytes)
 }
 
+fn write_select_label_child(doc: &mut Document, select: NodeId, text: Option<&str>) {
+    let is_select = doc
+        .element(select)
+        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "select");
+    if !is_select {
+        return;
+    }
+    let existing = doc.last_child(select).filter(|&id| doc.is_text_node(id));
+    let normalized = text.filter(|value| !value.is_empty());
+    match (existing, normalized) {
+        (Some(id), Some(value)) => {
+            doc.set_text(id, value);
+        }
+        (Some(id), None) => {
+            doc.detach_node(id);
+        }
+        (None, Some(value)) => {
+            let id = doc.create_text(value);
+            doc.append_child(select, id);
+        }
+        (None, None) => {}
+    }
+}
+
+fn blank_raster((width, height): (u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
+    if !rgba_fits((width, height), MAX_IMAGE_RGBA_BYTES) {
+        return None;
+    }
+    let cap = DEFAULT_DECODE_MAX_DIM;
+    let (out_w, out_h) = if width > cap || height > cap {
+        let scale = (cap as f64 / f64::from(width.max(height))).min(1.0);
+        (
+            ((f64::from(width) * scale).round() as u32).max(1),
+            ((f64::from(height) * scale).round() as u32).max(1),
+        )
+    } else {
+        (width, height)
+    };
+    let len = (out_w as usize)
+        .checked_mul(out_h as usize)
+        .and_then(|pixels| pixels.checked_mul(4))?;
+    Some((out_w, out_h, vec![0u8; len]))
+}
+
 fn decode_raster(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let dimensions = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -3101,7 +3174,9 @@ fn decode_raster(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         .with_guessed_format()
         .ok()?;
     reader.limits(limits);
-    let image = reader.decode().ok()?;
+    let Ok(image) = reader.decode() else {
+        return blank_raster(dimensions);
+    };
     let (width, height) = (image.width(), image.height());
     let cap = DEFAULT_DECODE_MAX_DIM;
     let scaled = if width > cap || height > cap {
