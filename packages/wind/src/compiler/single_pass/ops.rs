@@ -249,13 +249,7 @@ pub(super) fn fold_binary(op: Op, left: &CV, right: &CV) -> Option<CV> {
 }
 
 pub(super) fn folded_i8(cv: &CV) -> Option<i8> {
-    let CV::Num(n) = cv else {
-        return None;
-    };
-    if n.fract() != 0.0 || *n < i8::MIN as f64 || *n > i8::MAX as f64 {
-        return None;
-    }
-    Some(*n as i8)
+    cv_value(cv)?.as_i32()?.try_into().ok()
 }
 
 pub(super) fn binary_const_sub(spec: BinaryConstOp, const_left: bool) -> u8 {

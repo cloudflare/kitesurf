@@ -92,7 +92,8 @@ fn updates_and_constants_keep_distinct_immediate_operations() {
         compile_chunks("function f(i) { i++; i--; ++i; let x = i + 1; let y = x - 2; return y; }");
     let f = body_named(&chunks, &atoms, "f");
     assert_eq!(count_op(f, Opcode::UpdateNumeric), 3, "code={:?}", f.code);
-    assert_eq!(count_op(f, Opcode::AddIntImm), 2, "code={:?}", f.code);
+    assert_eq!(count_op(f, Opcode::AddIntImm), 1, "code={:?}", f.code);
+    assert_eq!(count_op(f, Opcode::BinaryConst), 1, "code={:?}", f.code);
     assert!(!has_op(f, Opcode::Add), "constant add should fuse");
     assert!(!has_op(f, Opcode::Sub), "constant sub should fuse");
 }

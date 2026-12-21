@@ -927,7 +927,7 @@ pub(crate) fn computed_property_kind(kind: MethodKind) -> u32 {
 pub(crate) const COMPUTED_FROZEN_DATA: u32 = 3;
 
 mod fold;
-pub(crate) use fold::{Folded, folded_number_i8};
+pub(crate) use fold::Folded;
 use fold::{apply_binary_const, const_number, regexp_flag_units, to_int32};
 
 #[cfg(test)]

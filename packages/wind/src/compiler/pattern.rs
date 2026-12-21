@@ -666,7 +666,7 @@ impl<'a> Compiler<'a> {
         if let ExprKind::Identifier(atom) = self.arena.expr(target).kind
             && let Resolved::Local { reg, .. } = self.resolve_name(atom)?
         {
-            if let Some(imm) = self.compound_imm(binary, value) {
+            if let Some(imm) = self.add_imm(binary, value) {
                 self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
                 self.emit_mov(dst, reg, span);
                 return Ok(());
@@ -749,7 +749,7 @@ impl<'a> Compiler<'a> {
                 return self.emit_logical_assign(reg, op, target, value, span);
             }
             if let Some(binary) = compound_binary(op) {
-                if let Some(imm) = self.compound_imm(binary, value) {
+                if let Some(imm) = self.add_imm(binary, value) {
                     self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
                     return Ok(());
                 }
@@ -795,23 +795,6 @@ impl<'a> Compiler<'a> {
         let result = self.emit_assign(dst, op, target, value, span);
         self.free_temps(mark);
         result
-    }
-
-    fn compound_imm(&mut self, binary: BinaryOp, value: ExprId) -> Option<i8> {
-        if !matches!(binary, BinaryOp::Add | BinaryOp::Sub) {
-            return None;
-        }
-        let folded = self.fold_expr(value)?;
-        let v = crate::compiler::module::folded_number_i8(&folded)?;
-        if binary == BinaryOp::Add {
-            return Some(v);
-        }
-        let neg = -(v as i16);
-        if neg >= i8::MIN as i16 && neg <= i8::MAX as i16 {
-            Some(neg as i8)
-        } else {
-            None
-        }
     }
 
     fn emit_plain_assign(

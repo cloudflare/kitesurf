@@ -148,6 +148,24 @@ fn single_pass_matches_ast_for_functions_closures_and_classes() {
 }
 
 #[test]
+fn constant_subtraction_coerces_numbers_without_changing_addition() {
+    for (source, expected) in [
+        ("function f(x) { return x - 1; } f('5')", "i4"),
+        ("function f(x) { x -= 2; return x; } f('5')", "i3"),
+        ("function f(x) { return x -= -3; } f('5')", "i8"),
+        ("function f(x) { return x + -1; } f('5')", "s5-1"),
+        ("function f(x) { return x - 0; } f(-0)", "f8000000000000000"),
+        (
+            "function f(x) { return x + -0; } f(-0)",
+            "f8000000000000000",
+        ),
+    ] {
+        assert_parity(source);
+        assert_eq!(run_ast(source).as_deref(), Ok(expected), "{source}");
+    }
+}
+
+#[test]
 fn single_pass_matches_ast_for_numeric_updates() {
     for (source, expected) in [
         (
