@@ -19,6 +19,7 @@ use rustc_hash::FxHashMap;
 use wave_dom::NodeId;
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::style_extract::{extract_box_style, FontFamilyEntry};
+use wave_layout::BoxId;
 use wave_paint::borders_shadows::{build_contour_path, build_contour_path_elliptical, CornerShape};
 use wave_paint::effects_replaced::{self, MaskCompositeKind, MaskModeKind, MaskPaintSink, MaskSpec};
 use wave_paint::{
@@ -201,6 +202,19 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
         };
         shaper.shape_run(params, &mut shaped);
         Some(shaped.glyphs.iter().map(|glyph| glyph.x_advance).sum())
+    }
+
+    fn generated_text_origin(&self, box_id: BoxId) -> Option<NodeId> {
+        let boxes = self.doc.layout.boxes();
+        let mut current = Some(box_id);
+        while let Some(id) = current {
+            let node = boxes.get(id)?;
+            if node.node_id.is_some() {
+                return node.node_id;
+            }
+            current = node.parent;
+        }
+        None
     }
 }
 
@@ -2211,8 +2225,10 @@ mod tests {
         assert_eq!(target.image_count(), 2);
     }
 
+    #[derive(Default)]
     struct SolidFillVisitor {
         colors: Vec<(u8, u8, u8, u8)>,
+        glyph_colors: Vec<(u8, u8, u8, u8)>,
     }
 
     impl SceneVisitor for SolidFillVisitor {
@@ -2269,9 +2285,12 @@ mod tests {
             _font_size: f32,
             _coords: &[i16],
             _t: crate::paint::scene_decode::DecodedTransform,
-            _paint: DecodedPaint,
+            paint: DecodedPaint,
             _glyphs: &[(u32, f32, f32)],
         ) {
+            if let DecodedPaint::Solid { r, g, b, a } = paint {
+                self.glyph_colors.push((r, g, b, a));
+            }
         }
     }
 
@@ -2286,7 +2305,7 @@ mod tests {
         scene.set_viewport(200, 120, 0, 0);
         doc.paint_into_recording_scene(&mut scene, VIEWPORT, true);
         let bytes = scene.finish_framed();
-        let mut visitor = SolidFillVisitor { colors: Vec::new() };
+        let mut visitor = SolidFillVisitor::default();
         decode(&bytes, &mut visitor).expect("decode");
         assert!(
             visitor.colors.contains(&(255, 0, 0, 255)),
@@ -2295,6 +2314,36 @@ mod tests {
         assert!(
             !visitor.colors.contains(&(255, 255, 255, 255)),
             "white skipped"
+        );
+    }
+
+    #[test]
+    fn markers_and_generated_text_take_the_inherited_text_fill() {
+        let html = "<!doctype html><html><head><style>body{margin:0}\
+            :root{color:rgb(255,0,0);-webkit-text-fill-color:rgb(0,128,0)}\
+            #gen::before{content:\"x\"} li span{visibility:hidden}</style></head><body>\
+            <div id=\"gen\"></div><ol><li><span>a</span></li></ol><p>t</p></body></html>";
+        let mut doc = WaveDoc::from_document(Document::from_html(html), test_fonts());
+        doc.set_viewport(VIEWPORT.width, VIEWPORT.height);
+        doc.resolve_layout(0.0);
+        let mut scene = RecordingScene::for_replay();
+        scene.set_viewport(200, 120, 0, 0);
+        doc.paint_into_recording_scene(&mut scene, VIEWPORT, false);
+        let bytes = scene.finish_framed();
+        let mut visitor = SolidFillVisitor::default();
+        decode(&bytes, &mut visitor).expect("decode");
+        assert!(
+            visitor.glyph_colors.len() >= 3,
+            "::before, marker and paragraph runs: {:?}",
+            visitor.glyph_colors
+        );
+        assert!(
+            visitor
+                .glyph_colors
+                .iter()
+                .all(|color| *color == (0, 128, 0, 255)),
+            "every run takes the fill, not color or black: {:?}",
+            visitor.glyph_colors
         );
     }
 
