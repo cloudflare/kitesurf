@@ -210,6 +210,13 @@ pub(crate) fn lookup_global(
     host: &mut dyn HostHooks<Vm>,
     atom: Atom,
 ) -> Result<GlobalLookup, JsError> {
+    if let Some(&(ns_atom, prop_atom)) = vm.live_globals.get(&atom) {
+        let Some(namespace) = vm.global_binding(ns_atom).map(|binding| binding.value) else {
+            return Ok(GlobalLookup::Missing);
+        };
+        let value = property::get_property(vm, host, namespace, prop_atom)?;
+        return Ok(GlobalLookup::Value(value));
+    }
     if let Some(value) = dynamic_lookup(vm, atom) {
         return Ok(GlobalLookup::Value(value));
     }

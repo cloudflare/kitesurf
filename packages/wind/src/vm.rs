@@ -294,6 +294,8 @@ pub struct Vm {
     pub global_object: Option<ObjectId>,
     pub globals: Vec<GlobalBinding>,
     pub global_index: FxHashMap<Atom, u32>,
+    /// Mangled module binding atom -> (namespace global atom, export atom).
+    pub live_globals: FxHashMap<Atom, (Atom, Atom)>,
     pub open_upvals: Vec<OpenUpvalue>,
     pub open_upvals_top: u32,
     pub open_by_upval: Vec<u32>,
@@ -338,6 +340,7 @@ impl Vm {
             global_object: None,
             globals: Vec::new(),
             global_index: FxHashMap::default(),
+            live_globals: FxHashMap::default(),
             open_upvals: Vec::new(),
             open_upvals_top: 0,
             open_by_upval: Vec::new(),

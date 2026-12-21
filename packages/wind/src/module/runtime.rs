@@ -13,7 +13,9 @@ use crate::heap::{ObjHeader, ObjectKind, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::module::graph::{
     BindingName, ModuleGraph, ModuleHost, ModuleId, ModuleLoader, ModuleRequest, ModuleStaticInfo,
+    ModuleStatus,
 };
+use crate::module::host_namespace::{prepare_namespace, register_live_exports};
 use crate::module::namespace::{
     build_deferred_namespace, build_namespace, collect_export_names, defer_helper_atom, dns_atom,
     mangle_atom, ns_atom, run_chunk,
@@ -50,6 +52,7 @@ pub enum ModuleSource {
     Source(String),
     Json(String),
     Text(String),
+    Namespace(Value),
 }
 
 pub trait ModuleSourceLoader {
@@ -67,6 +70,7 @@ enum ModuleKind {
     Source(ChunkId),
     Json(Value),
     Text(Value),
+    Namespace(Value),
 }
 
 #[derive(Clone)]
@@ -131,8 +135,19 @@ fn prepare_module(
     intrinsics: Intrinsics,
     mod_type: Option<&str>,
     source: ModuleSource,
+    host: &mut dyn HostHooks<Vm>,
 ) -> Res<(ModuleStaticInfo, PreparedModule)> {
     let value = match (source, mod_type) {
+        (ModuleSource::Namespace(value), _) => {
+            let info = prepare_namespace(vm, host, value)?;
+            return Ok((
+                info,
+                PreparedModule {
+                    kind: ModuleKind::Namespace(value),
+                    immutable: Vec::new(),
+                },
+            ));
+        }
         (ModuleSource::Json(text), _) => {
             let base = vm.enter_roots();
             let parsed = json_parse_into_heap(
@@ -213,19 +228,29 @@ type Prepared = FxHashMap<(String, Option<String>), PreparedModule>;
 type Modules = FxHashMap<ModuleId, ModuleKind>;
 type Loader<'a> = &'a mut dyn ModuleSourceLoader;
 
-struct GraphLoader<'a>(Loader<'a>, &'a mut Vm, Intrinsics, &'a mut Prepared);
+struct GraphLoader<'a, 'h> {
+    loader: Loader<'a>,
+    vm: &'a mut Vm,
+    intrinsics: Intrinsics,
+    prepared: &'a mut Prepared,
+    outer: Option<&'a mut (dyn HostHooks<Vm> + 'h)>,
+}
 
-impl ModuleLoader for GraphLoader<'_> {
+impl ModuleLoader for GraphLoader<'_, '_> {
     fn resolve(&mut self, g: &ModuleGraph, from: ModuleId, req: &ModuleRequest) -> Res<String> {
         let referrer = g.record(from).url.clone();
         let mt = req.mod_type.as_deref();
-        self.0
+        self.loader
             .resolve_specifier(&req.specifier, Some(&referrer), mt)
     }
     fn load(&mut self, url: &str, mod_type: Option<&str>) -> Res<ModuleStaticInfo> {
-        let source = self.0.load_source(url, mod_type)?;
-        let (info, prepared) = prepare_module(self.1, self.2, mod_type, source)?;
-        self.3
+        let source = self.loader.load_source(url, mod_type)?;
+        let host: &mut dyn HostHooks<Vm> = match self.outer.as_deref_mut() {
+            Some(host) => host,
+            None => &mut crate::DefaultHost,
+        };
+        let (info, prepared) = prepare_module(self.vm, self.intrinsics, mod_type, source, host)?;
+        self.prepared
             .insert((url.to_owned(), mod_type.map(str::to_owned)), prepared);
         Ok(info)
     }
@@ -530,7 +555,7 @@ impl ModuleHost for EvalHost<'_, '_> {
                     Err(error)
                 }
             },
-            ModuleKind::Json(_) | ModuleKind::Text(_) => Ok(()),
+            ModuleKind::Json(_) | ModuleKind::Text(_) | ModuleKind::Namespace(_) => Ok(()),
         }
     }
     fn execute_async(&mut self, graph: &ModuleGraph, module: ModuleId) {
@@ -582,8 +607,22 @@ impl ModuleRuntime {
         outer: &mut dyn HostHooks<Vm>,
         entry_url: &str,
     ) -> Res<Value> {
+        let _ = intrinsics;
+        self.load_and_evaluate_vm_with_host_typed(vm, Some(outer), entry_url, None, loader)
+    }
+
+    /// Loads and evaluates a module graph with a typed entry and optional host hooks.
+    pub fn load_and_evaluate_vm_with_host_typed<'a, 'h>(
+        &mut self,
+        vm: &mut Vm,
+        host: Option<&'a mut (dyn HostHooks<Vm> + 'h)>,
+        specifier: &str,
+        module_type: Option<&str>,
+        loader: &mut dyn ModuleSourceLoader,
+    ) -> Res<Value> {
+        let intrinsics = vm.intrinsics;
         let (_, namespace) =
-            self.evaluate_vm(vm, intrinsics, loader, Some(outer), entry_url, None)?;
+            self.evaluate_vm(vm, intrinsics, loader, host, specifier, module_type)?;
         Ok(namespace)
     }
 
@@ -709,22 +748,37 @@ impl ModuleRuntime {
         self.seed = next as u32;
     }
 
-    fn evaluate_vm(
+    fn evaluate_vm<'a, 'h>(
         &mut self,
         vm: &mut Vm,
         intrinsics: Intrinsics,
         loader: &mut dyn ModuleSourceLoader,
-        mut outer: Option<&mut dyn HostHooks<Vm>>,
+        mut outer: Option<&'a mut (dyn HostHooks<Vm> + 'h)>,
         url: &str,
         mod_type: Option<&str>,
     ) -> Res<(ModuleId, Value)> {
+        if let Some(id) = self.graph.lookup_module(url, mod_type) {
+            let ready = {
+                let record = self.graph.record(id);
+                record.status == ModuleStatus::Evaluated && record.evaluation_error.is_none()
+            };
+            if ready && let Some(namespace) = self.namespaces.get(&id).copied() {
+                return Ok((id, namespace));
+            }
+        }
         self.ensure_seed(vm);
         let seed = self.seed;
         let id = match self.graph.lookup_module(url, mod_type) {
             Some(id) => id,
             None => {
                 let source = loader.load_source(url, mod_type)?;
-                let (info, prepared) = prepare_module(vm, intrinsics, mod_type, source)?;
+                let (info, prepared) = {
+                    let host: &mut dyn HostHooks<Vm> = match outer.as_deref_mut() {
+                        Some(host) => host,
+                        None => &mut crate::DefaultHost,
+                    };
+                    prepare_module(vm, intrinsics, mod_type, source, host)?
+                };
                 let id = self.graph.add_module(url, mod_type, info);
                 self.prepared
                     .insert((url.to_owned(), mod_type.map(str::to_owned)), prepared);
@@ -732,7 +786,13 @@ impl ModuleRuntime {
             }
         };
         {
-            let mut gl = GraphLoader(loader, vm, intrinsics, &mut self.prepared);
+            let mut gl = GraphLoader {
+                loader: &mut *loader,
+                vm,
+                intrinsics,
+                prepared: &mut self.prepared,
+                outer: outer.as_deref_mut(),
+            };
             self.graph.prefetch(id, &mut gl)?;
         }
         self.graph.link(id)?;
@@ -821,12 +881,18 @@ impl ModuleRuntime {
                     let global = mangle_atom(vm, seed, id, default_atom);
                     vm.declare_global(global, value, true);
                 }
+                ModuleKind::Namespace(_) => {
+                    let exports = self.graph.record(id).info.local_exports.clone();
+                    register_live_exports(vm, seed, id, &exports);
+                }
             }
-            let helper_raw = self.push_host_entry(HostEntry::Deferred(id))?;
-            let helper = vm.alloc_host_object(HostHandle::new(helper_raw), true);
-            vm.heap.keep_alive_until_job_end(helper);
-            let helper_atom = defer_helper_atom(vm, seed, id);
-            vm.declare_global(helper_atom, helper, true);
+            if !matches!(kind, ModuleKind::Namespace(_)) {
+                let helper_raw = self.push_host_entry(HostEntry::Deferred(id))?;
+                let helper = vm.alloc_host_object(HostHandle::new(helper_raw), true);
+                vm.heap.keep_alive_until_job_end(helper);
+                let helper_atom = defer_helper_atom(vm, seed, id);
+                vm.declare_global(helper_atom, helper, true);
+            }
             self.modules.insert(id, kind);
         }
         self.build_namespaces(vm, seed, &new_ids)
@@ -851,9 +917,15 @@ impl ModuleRuntime {
 
     fn build_namespaces(&mut self, vm: &mut Vm, seed: u32, ids: &[ModuleId]) -> Res<()> {
         for &id in ids {
-            let names = collect_export_names(&self.graph, id)?;
-            let value = build_namespace(vm, seed, &self.graph, id, &names)?;
-            let deferred = build_deferred_namespace(vm, seed, &self.graph, id, &names)?;
+            let (value, deferred) = match self.modules[&id] {
+                ModuleKind::Namespace(ns) => (ns, ns),
+                _ => {
+                    let names = collect_export_names(&self.graph, id)?;
+                    let value = build_namespace(vm, seed, &self.graph, id, &names)?;
+                    let deferred = build_deferred_namespace(vm, seed, &self.graph, id, &names)?;
+                    (value, deferred)
+                }
+            };
             self.namespaces.insert(id, value);
             self.deferred_namespaces.insert(id, deferred);
         }

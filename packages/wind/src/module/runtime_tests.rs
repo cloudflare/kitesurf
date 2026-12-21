@@ -1,0 +1,176 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::runtime::{ModuleRuntime, ModuleSource, ModuleSourceLoader};
+use crate::error::{ErrorKind, JsError};
+use crate::realm::Realm;
+use crate::value::Value;
+use crate::vm::{Vm, get_property, set_property};
+use rustc_hash::FxHashMap;
+
+type Res<T> = Result<T, JsError>;
+
+#[derive(Default)]
+struct Loader {
+    sources: FxHashMap<(String, Option<String>), ModuleSource>,
+    loads: Vec<(String, Option<String>)>,
+}
+
+impl Loader {
+    fn add(&mut self, spec: &str, mt: Option<&str>, source: ModuleSource) {
+        self.sources
+            .insert((spec.to_owned(), mt.map(str::to_owned)), source);
+    }
+    fn source(&mut self, spec: &str, text: &str) {
+        self.add(spec, None, ModuleSource::Source(text.to_owned()));
+    }
+    fn typed(&mut self, spec: &str, mt: &str, source: ModuleSource) {
+        self.add(spec, Some(mt), source);
+    }
+    fn loads_of(&self, spec: &str) -> usize {
+        self.loads.iter().filter(|(url, _)| url == spec).count()
+    }
+}
+
+impl ModuleSourceLoader for Loader {
+    fn resolve_specifier(
+        &mut self,
+        spec: &str,
+        referrer: Option<&str>,
+        _mt: Option<&str>,
+    ) -> Res<String> {
+        let Some(rest) = spec.strip_prefix("./") else {
+            return Ok(spec.to_owned());
+        };
+        let Some((dir, _)) = referrer.and_then(|url| url.rsplit_once('/')) else {
+            return Ok(rest.to_owned());
+        };
+        Ok(format!("{dir}/{rest}"))
+    }
+    fn load_source(&mut self, url: &str, mt: Option<&str>) -> Res<ModuleSource> {
+        let key = (url.to_owned(), mt.map(str::to_owned));
+        self.loads.push(key.clone());
+        self.sources.get(&key).cloned().ok_or_else(|| {
+            JsError::new(
+                ErrorKind::TypeError,
+                &format!("module source missing for {url}"),
+            )
+        })
+    }
+}
+
+fn realm() -> Realm {
+    Realm::new().expect("realm")
+}
+
+fn load_typed(
+    rt: &mut ModuleRuntime,
+    r: &mut Realm,
+    l: &mut Loader,
+    spec: &str,
+    mt: Option<&str>,
+) -> Value {
+    rt.load_and_evaluate_vm_with_host_typed(&mut r.vm, None, spec, mt, l)
+        .expect("load typed")
+}
+
+fn get(vm: &mut Vm, object: Value, name: &str) -> Value {
+    let atom = vm.atoms.intern(name);
+    let mut host = crate::DefaultHost;
+    get_property(vm, &mut host, object, atom).expect("get property")
+}
+
+fn set(vm: &mut Vm, object: Value, name: &str, value: Value) {
+    let atom = vm.atoms.intern(name);
+    let mut host = crate::DefaultHost;
+    set_property(vm, &mut host, object, atom, value, true).expect("set property");
+}
+
+fn call(vm: &mut Vm, function: Value) -> Value {
+    let mut host = crate::DefaultHost;
+    vm.call_value(function, Value::UNDEFINED, &[], &mut host)
+        .expect("call")
+}
+
+fn as_text(vm: &Vm, value: Value) -> String {
+    let id = value.as_string().expect("string value");
+    vm.heap.strings.to_rust_string_lossy(id)
+}
+
+#[test]
+fn typed_evaluation_reuses_module_and_namespace() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let src = "globalThis.__ks_eval_count = (globalThis.__ks_eval_count || 0) + 1;\
+        export const count = globalThis.__ks_eval_count;";
+    l.source("entry", src);
+    let first = load_typed(&mut rt, &mut r, &mut l, "entry", None);
+    let second = load_typed(&mut rt, &mut r, &mut l, "entry", None);
+    assert_eq!(first, second);
+    assert_eq!(l.loads_of("entry"), 1);
+    assert_eq!(get(&mut r.vm, first, "count").as_i32(), Some(1));
+    let count = r
+        .eval_value("globalThis.__ks_eval_count", &mut crate::DefaultHost)
+        .expect("global count");
+    assert_eq!(count.as_i32(), Some(1));
+}
+
+#[test]
+fn typed_module_sources_cache_separately() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.typed("data", "text", ModuleSource::Text("hello".to_owned()));
+    l.typed("data", "json", ModuleSource::Json("{\"n\":4}".to_owned()));
+    l.source("data", "export const kind='js';");
+    let text = load_typed(&mut rt, &mut r, &mut l, "data", Some("text"));
+    let json = load_typed(&mut rt, &mut r, &mut l, "data", Some("json"));
+    let plain = load_typed(&mut rt, &mut r, &mut l, "data", None);
+    let hello = get(&mut r.vm, text, "default");
+    assert_eq!(as_text(&r.vm, hello), "hello");
+    let data = get(&mut r.vm, json, "default");
+    assert_eq!(get(&mut r.vm, data, "n").as_i32(), Some(4));
+    let kind = get(&mut r.vm, plain, "kind");
+    assert_eq!(as_text(&r.vm, kind), "js");
+    let text_again = load_typed(&mut rt, &mut r, &mut l, "data", Some("text"));
+    assert_eq!(text, text_again);
+    let seen: Vec<(String, Option<String>)> = l
+        .loads
+        .iter()
+        .filter(|(url, _)| url == "data")
+        .cloned()
+        .collect();
+    assert_eq!(seen.len(), 3);
+    assert!(seen.contains(&("data".to_owned(), Some("text".to_owned()))));
+    assert!(seen.contains(&("data".to_owned(), Some("json".to_owned()))));
+    assert!(seen.contains(&("data".to_owned(), None)));
+}
+
+#[test]
+fn namespace_module_reads_live_host_properties() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let host_ns = r
+        .eval_value("({x: 1, default: 2})", &mut crate::DefaultHost)
+        .expect("host namespace");
+    l.add("host", None, ModuleSource::Namespace(host_ns));
+    let main = "import {x} from './host';import def from './host';\
+        import * as all from './host';export {x, def};\
+        export function read(){return x + ':' + def;}\
+        export function readAll(){return all.x + ':' + all.default;}";
+    l.source("main", main);
+    let ns = load_typed(&mut rt, &mut r, &mut l, "main", None);
+    let read = get(&mut r.vm, ns, "read");
+    let read_all = get(&mut r.vm, ns, "readAll");
+    let first = call(&mut r.vm, read);
+    assert_eq!(as_text(&r.vm, first), "1:2");
+    let first_all = call(&mut r.vm, read_all);
+    assert_eq!(as_text(&r.vm, first_all), "1:2");
+    set(&mut r.vm, host_ns, "x", Value::from_i32(5));
+    set(&mut r.vm, host_ns, "default", Value::from_i32(6));
+    assert_eq!(get(&mut r.vm, ns, "x").as_i32(), Some(5));
+    assert_eq!(get(&mut r.vm, ns, "def").as_i32(), Some(6));
+    let second = call(&mut r.vm, read);
+    assert_eq!(as_text(&r.vm, second), "5:6");
+    let second_all = call(&mut r.vm, read_all);
+    assert_eq!(as_text(&r.vm, second_all), "5:6");
+    let cached = load_typed(&mut rt, &mut r, &mut l, "main", None);
+    assert_eq!(ns, cached);
+}
