@@ -1841,6 +1841,22 @@ mod tests {
     }
 
     #[test]
+    fn writing_the_base_href_moves_the_epoch_when_the_base_url_stays_equal() {
+        let mut doc =
+            parse("<!doctype html><html><head><base href=\"file:///C:/a/b\"></head></html>");
+        let base = find_element(&doc, "base").expect("base");
+        let (epoch, url) = (doc.base_epoch(), doc.base_url().clone());
+        let href = LocalName::from("href");
+        doc.set_attr(base, href, NamespaceId::None, None, "file://h/C:/a/b");
+        assert_eq!(
+            doc.base_url(),
+            &url,
+            "the url crate drops a host before a drive letter"
+        );
+        assert_ne!(doc.base_epoch(), epoch, "baseURI must be resolved again");
+    }
+
+    #[test]
     fn base_href_updates_dynamically_and_allows_foreign_object() {
         let mut doc = parse("<!doctype html><html><head></head><body></body></html>");
         let head = find_element(&doc, "head").expect("head");
