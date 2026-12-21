@@ -15,8 +15,8 @@ use crate::vm::{ELEMENT_ACCESS_WORK, Vm, delete_property, get_own_property_desc,
 use super::proxy;
 use super::proxy::{
     call_function, construct_function, create_list_from_array_like, from_property_descriptor,
-    index_to_key, is_callable_value, is_compatible_descriptor, is_constructor_value,
-    merge_descriptor, to_property_descriptor,
+    is_callable_value, is_compatible_descriptor, is_constructor_value, merge_descriptor,
+    to_property_descriptor,
 };
 pub(crate) fn key_to_atom(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Atom> {
     super::object::property_key_atom(vm, host, key)
@@ -558,67 +558,34 @@ pub(crate) fn object_own_keys(
     // A typed array's keys cost fuel before its index list or key strings are allocated.
     // Holes count as scanned slots, and a sparse map counts its entries, not its length.
     vm.charge_work((slots + atoms.len() as u64) * ELEMENT_ACCESS_WORK)?;
-    let mut dense_indices: Vec<u32> = Vec::new();
-    if let Some(count) = typed_count {
-        dense_indices.extend(0..count);
-    } else if let Some(elements) = header.elements {
-        match vm.heap.elements.get(elements) {
-            Some(ElementsKind::PackedI32(data)) => {
-                dense_indices.extend(0..data.len() as u32);
-            }
-            Some(ElementsKind::PackedF64(data)) => {
-                dense_indices.extend(0..data.len() as u32);
-            }
-            Some(ElementsKind::PackedValues(data)) => {
-                for (index, value) in data.iter().enumerate() {
-                    if !value.is_empty() {
-                        dense_indices.push(index as u32);
-                    }
-                }
-            }
-            Some(ElementsKind::Sparse(map)) => {
-                dense_indices.extend(map.keys().copied());
-            }
-            _ => {}
-        }
-    }
-    let saw_max_index = dense_indices.contains(&u32::MAX);
-    dense_indices.retain(|&index| index != u32::MAX);
-    let mut numbered: Vec<(u32, Value)> = Vec::new();
-    for index in dense_indices {
-        let key = index_to_key(vm, index);
-        numbered.push((index, key));
-    }
+    let (dense_len, listed) = own_indices(vm, header, typed_count);
     let mut strings: Vec<Atom> = Vec::new();
     if header.kind == ObjectKind::Array {
         strings.push(vm.atoms.intern("length"));
     }
     let mut symbols: Vec<Atom> = Vec::new();
+    let mut aliases: Vec<(u32, Atom)> = Vec::new();
     for atom in atoms {
         if atom.is_symbol() {
             symbols.push(atom);
         } else if let Some(index) = atom_index(vm, atom) {
-            let key = atom_key(vm, atom);
-            numbered.push((index, key));
+            aliases.push((index, atom));
         } else {
             strings.push(atom);
         }
     }
-    numbered.sort_by_key(|&(index, _)| index);
-    let mut keys: Vec<Value> = Vec::with_capacity(numbered.len() + strings.len() + symbols.len());
-    let mut previous: Option<u32> = None;
-    for (index, key) in numbered {
-        if previous != Some(index) {
-            keys.push(key);
-            previous = Some(index);
-        }
-    }
-    let max_in_strings = strings.contains(&vm.atoms.intern("4294967295"));
+    aliases.sort_by_key(|alias| alias.0);
+    aliases.dedup_by_key(|alias| alias.0);
+    let others = listed.len() + aliases.len() + strings.len() + symbols.len() + 1;
+    let mut keys: Vec<Value> = Vec::with_capacity((dense_len as usize).saturating_add(others));
+    let indices = (0..dense_len).chain(listed);
+    let saw_max_index = push_index_keys(vm, &mut keys, indices, &aliases);
+    let push_max = saw_max_index && !strings.contains(&vm.atoms.intern("4294967295"));
     for atom in strings {
         let key = atom_key(vm, atom);
         keys.push(key);
     }
-    if saw_max_index && !max_in_strings {
+    if push_max {
         keys.push(sval(vm, "4294967295"));
     }
     for atom in symbols {
@@ -636,6 +603,75 @@ fn element_slots(vm: &Vm, header: ObjHeader) -> u64 {
         Some(kind) => u64::from(kind.len()),
         None => 0,
     }
+}
+/// Splits element indices into a `0..len` range and an ascending list, so dense storage
+/// needs no index buffer; only holey and sparse storage fill the list.
+fn own_indices(vm: &Vm, header: ObjHeader, typed_count: Option<u32>) -> (u32, Vec<u32>) {
+    if let Some(count) = typed_count {
+        return (count, Vec::new());
+    }
+    let Some(elements) = header.elements else {
+        return (0, Vec::new());
+    };
+    match vm.heap.elements.get(elements) {
+        Some(ElementsKind::PackedValues(data)) if data.iter().any(|value| value.is_empty()) => {
+            let mut present = Vec::new();
+            for (index, value) in data.iter().enumerate() {
+                if !value.is_empty() {
+                    present.push(index as u32);
+                }
+            }
+            (0, present)
+        }
+        Some(ElementsKind::Sparse(map)) => {
+            let mut listed: Vec<u32> = map.keys().copied().collect();
+            listed.sort_unstable();
+            (0, listed)
+        }
+        Some(kind) => (kind.len(), Vec::new()),
+        None => (0, Vec::new()),
+    }
+}
+/// Element indices must arrive ascending and unique, so only the numeric atoms need sorting.
+/// An atom naming an element's index is dropped: the element already supplied that key.
+fn push_index_keys(
+    vm: &mut Vm,
+    keys: &mut Vec<Value>,
+    indices: impl Iterator<Item = u32>,
+    aliases: &[(u32, Atom)],
+) -> bool {
+    let mut aliases = aliases.iter().peekable();
+    let mut saw_max_index = false;
+    for index in indices {
+        if index == u32::MAX {
+            saw_max_index = true;
+            continue;
+        }
+        while let Some(&(alias, atom)) = aliases.next_if(|&&(alias, _)| alias <= index) {
+            if alias < index {
+                keys.push(atom_key(vm, atom));
+            }
+        }
+        keys.push(decimal_key(vm, index));
+    }
+    for &(_, atom) in aliases {
+        keys.push(atom_key(vm, atom));
+    }
+    saw_max_index
+}
+fn decimal_key(vm: &mut Vm, index: u32) -> Value {
+    let mut digits = [0u8; 10];
+    let mut start = digits.len();
+    let mut rest = index;
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    Value::from_string(vm.heap.strings.intern_latin1(&digits[start..]))
 }
 pub(crate) fn object_get_proto(
     vm: &mut Vm,

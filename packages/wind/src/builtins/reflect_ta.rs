@@ -267,4 +267,21 @@ ok ? "ok" : "fail";
         let outcome = (error.map(|e| e.message), vm.fuel, vm.heap.strings.live_bytes());
         assert_eq!(outcome, (Some(crate::vm::FUEL_EXHAUSTED_MESSAGE.to_owned()), 0, before));
     }
+    #[test]
+    fn own_keys_order_holds_for_every_element_storage() {
+        for (source, expected) in [
+            ("var t = new Uint8Array(3); t.b = 1; t.a = 2; t[Symbol.iterator] = 3; Reflect.ownKeys(t).map(String).join()", "0,1,2,b,a,Symbol(Symbol.iterator)"),
+            ("var k = Reflect.ownKeys(new Float64Array(1001)); k.every(function (key, i) { return key === String(i); }) + ',' + k.length", "true,1001"),
+            ("var a = []; for (var i = 0; i < 300; i++) a.push(i); var k = Reflect.ownKeys(a); k.every(function (key, i) { return i === 300 ? key === 'length' : key === String(i); }) + ',' + k.length", "true,301"),
+            ("var a = [10, 20, 30]; a.x = 1; a[Symbol.iterator] = 0; Reflect.ownKeys(a).map(String).join()", "0,1,2,length,x,Symbol(Symbol.iterator)"),
+            ("Reflect.ownKeys(['a', {}, 1.5]).join()", "0,1,2,length"),
+            ("var a = [, 1, , 3]; a.y = 0; Reflect.ownKeys(a).join()", "1,3,length,y"),
+            ("var a = []; a[70000] = 1; a[5] = 2; a[4294967294] = 3; a[100000] = 4; Reflect.ownKeys(a).join()", "5,70000,100000,4294967294,length"),
+            ("var o = { 1: 'a', 5: 'b', x: 0 }; o[0] = 0; Reflect.ownKeys(o).join()", "0,1,5,x"),
+            ("var o = { b: 1, 2: 'x', a: 2, 1: 'y' }; o[0] = 'z'; o[1] = 'w'; o[100000] = 0; Reflect.ownKeys(o).join()", "0,1,2,100000,b,a"),
+            ("var o = { a: 1 }; o[4294967295] = 2; o[3] = 4; Reflect.ownKeys(o).join()", "3,a,4294967295"),
+        ] {
+            assert_eq!(eval(source), expected, "{source}");
+        }
+    }
 }
