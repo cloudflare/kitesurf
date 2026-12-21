@@ -404,6 +404,7 @@ fn contains_special(
         || is_raw_json(vm, id)
         || is_boxed_wrapper(vm, id)
         || super::number::boxed_tag_name(vm, id).is_some()
+        || super::json_codec::needs_lookup(&header)
     {
         return Ok(true);
     }

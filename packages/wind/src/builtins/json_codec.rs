@@ -9,6 +9,10 @@ use crate::heap::{ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind, Slab
 use crate::shape::{DictObject, MAX_SHAPE_PROPS, PropertyFlags};
 use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
+#[path = "json_members.rs"]
+mod members;
+pub(crate) use members::needs_lookup;
+
 /// Maximum object/array nesting accepted by [`json_parse_into_heap`].
 pub const MAX_JSON_DEPTH: usize = 512;
 /// Source text recorded for one parsed primitive property value.
@@ -555,7 +559,6 @@ impl<'a> Parser<'a> {
         let elements = self.heap.alloc_elements(pack_array(values));
         let mut header = self.heap.header(id);
         header.elements = Some(elements);
-        header.aux = self.heap.elements.len(elements);
         self.heap.set_header(id, &header);
         Ok(Value::from_object(id))
     }
@@ -702,10 +705,9 @@ impl Serializer<'_> {
         ctx: &Ctx<'_>,
         depth: usize,
     ) -> Result<(), JsError> {
-        let dense = header
+        let length = header
             .elements
-            .map_or(0, |elements| ctx.heap.elements.len(elements)) as usize;
-        let length = usize::from(header.aux == 0) * dense + header.aux as usize;
+            .map_or(0, |elements| ctx.heap.elements.len(elements));
         self.out.push('[');
         for index in 0..length {
             if index > 0 {
@@ -714,7 +716,7 @@ impl Serializer<'_> {
             self.newline_indent(depth + 1);
             let value = header
                 .elements
-                .and_then(|elements| ctx.heap.elements.get_elem(elements, index as u32));
+                .and_then(|elements| ctx.heap.elements.get_elem(elements, index));
             if let Some(value) = value {
                 if !self.write_value(value, ctx, depth + 1)? {
                     self.out.push_str("null");
@@ -727,103 +729,6 @@ impl Serializer<'_> {
             self.newline_indent(depth);
         }
         self.out.push(']');
-        Ok(())
-    }
-    fn write_plain_object(
-        &mut self,
-        id: ObjectId,
-        header: &ObjHeader,
-        ctx: &Ctx<'_>,
-        depth: usize,
-    ) -> Result<(), JsError> {
-        self.out.push('{');
-        let mut first = true;
-        if header.shape == ShapeId::DICT {
-            self.write_dict_entries(header, ctx, depth, &mut first)?;
-        } else {
-            self.write_shape_entries(id, header, ctx, depth, &mut first)?;
-        }
-        if !first {
-            self.newline_indent(depth);
-        }
-        self.out.push('}');
-        Ok(())
-    }
-    fn write_entry(
-        &mut self,
-        atom: Atom,
-        value: Value,
-        ctx: &Ctx<'_>,
-        depth: usize,
-        first: &mut bool,
-    ) -> Result<(), JsError> {
-        let Some(key) = ctx.atoms.resolve(atom) else {
-            return Ok(());
-        };
-        if value.is_undefined() || value.is_symbol() {
-            return Ok(());
-        }
-        if let Some(id) = value.as_object()
-            && is_callable(&ctx.heap.header(id))
-        {
-            return Ok(());
-        }
-        self.write_member_separator(*first, depth);
-        *first = false;
-        write_json_key(&mut self.out, key);
-        self.out.push(':');
-        if !self.gap.is_empty() {
-            self.out.push(' ');
-        }
-        self.write_value(value, ctx, depth + 1)?;
-        Ok(())
-    }
-    fn write_dict_entries(
-        &mut self,
-        header: &ObjHeader,
-        ctx: &Ctx<'_>,
-        depth: usize,
-        first: &mut bool,
-    ) -> Result<(), JsError> {
-        let Some(dict_id) = ctx.heap.dict_of(header) else {
-            return Ok(());
-        };
-        let Some(dict) = ctx.heap.dicts.get_raw(dict_id.raw()) else {
-            return Ok(());
-        };
-        for entry in dict.iter() {
-            if !entry.flags.contains(PropertyFlags::ENUMERABLE) || entry.flags.is_accessor() {
-                continue;
-            }
-            self.write_entry(entry.atom, entry.value, ctx, depth, first)?;
-        }
-        Ok(())
-    }
-    fn write_shape_entries(
-        &mut self,
-        id: ObjectId,
-        header: &ObjHeader,
-        ctx: &Ctx<'_>,
-        depth: usize,
-        first: &mut bool,
-    ) -> Result<(), JsError> {
-        let mut properties = Vec::new();
-        let mut cursor = header.shape;
-        while cursor.is_dynamic() {
-            let Some(shape) = ctx.heap.shapes.shape(cursor) else {
-                break;
-            };
-            let slot = shape.last_slot();
-            if slot.flags.contains(PropertyFlags::ENUMERABLE) && !slot.flags.is_accessor() {
-                properties.push((shape.last_atom(), slot.offset));
-            }
-            cursor = shape.parent().unwrap_or(ShapeId::EMPTY);
-        }
-        properties.reverse();
-        for (atom, offset) in properties {
-            let value = read_plain_property(ctx.heap, id, header, offset);
-            self.write_entry(atom, value, ctx, depth, first)?;
-        }
         Ok(())
     }
     fn write_string(&mut self, id: StringId, heap: &Heap) {
@@ -851,20 +756,6 @@ fn is_callable(header: &ObjHeader) -> bool {
             header.kind,
             ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
         )
-}
-fn read_plain_property(heap: &Heap, id: ObjectId, header: &ObjHeader, offset: u16) -> Value {
-    if offset < u16::from(header.inline_cap) {
-        let inline = heap.get_inline(id, offset as u8);
-        return inline.unwrap_or(Value::UNDEFINED);
-    }
-    let Some(overflow) = heap.overflow_of(header) else {
-        return Value::UNDEFINED;
-    };
-    let index = usize::from(offset) - usize::from(header.inline_cap);
-    heap.overflows
-        .get_raw(overflow.raw())
-        .and_then(|values| values.get(index).copied())
-        .unwrap_or(Value::UNDEFINED)
 }
 fn push_i32(out: &mut String, value: i32) {
     use core::fmt::Write as _;
