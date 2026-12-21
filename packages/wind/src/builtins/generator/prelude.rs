@@ -543,112 +543,139 @@ var __ks_set_iterator_ctor;
   var asyncGenKeys = [];
   var asyncGenValues = [];
   var asyncReturnSentinel = {};
+  var arrayIsArray = Array.isArray;
   function asyncResolve(value) {
     try { return Promise.resolve(value); }
     catch (e) { return Promise.reject(e); }
   }
-  function asyncHandleThrown(st, err) {
+  function awaitReaction(value, onFulfilled, onRejected) {
+    __ks_promise_await_reaction(value, onFulfilled, onRejected);
+  }
+  function asyncIsAwait(result) {
+    return arrayIsArray(result);
+  }
+  function asyncComplete(st, req, result) {
+    req.resolve(result);
+    st.busy = false;
+    asyncDrain(st);
+  }
+  function asyncFail(st, req, error) {
+    req.reject(error);
+    st.busy = false;
+    asyncDrain(st);
+  }
+  function asyncReject(st, req, err) {
     if (err === asyncReturnSentinel) {
       var value = st.returnValue;
       st.sentinelActive = false;
       st.returnValue = undefined;
       st.state = "completed";
-      return asyncResolve(value).then(function(v) { return {value: v, done: true}; });
+      asyncComplete(st, req, {value: value, done: true});
+      return;
     }
     st.sentinelActive = false;
     st.returnValue = undefined;
     st.state = "completed";
-    return Promise.reject(err);
+    asyncFail(st, req, err);
   }
-  function asyncSettleResult(st, result) {
+  function asyncResumeThrow(st, req, err) {
+    var result;
+    try { result = st.sync.throw(err); }
+    catch (e) { asyncReject(st, req, e); return; }
+    asyncResumeStep(st, req, result);
+  }
+  function asyncResumeStep(st, req, result) {
+    if (asyncIsAwait(result)) {
+      awaitReaction(result[0], function(v) {
+        var next;
+        try { next = st.sync.next(v); }
+        catch (e) { asyncReject(st, req, e); return; }
+        asyncResumeStep(st, req, next);
+      }, function(e) {
+        asyncResumeThrow(st, req, e);
+      });
+      return;
+    }
     if (result.done) {
       st.sentinelActive = false;
       st.returnValue = undefined;
       st.state = "completed";
-      return asyncResolve(result.value).then(function(v) { return {value: v, done: true}; });
+      asyncResolve(result.value).then(function(v) {
+        asyncComplete(st, req, {value: v, done: true});
+      }, function(e) { asyncFail(st, req, e); });
+      return;
     }
     st.state = "suspendedYield";
-    return asyncResolve(result.value).then(function(v) {
-      return {value: v, done: false};
+    asyncResolve(result.value).then(function(v) {
+      asyncComplete(st, req, {value: v, done: false});
     }, function(err) {
-      return asyncResumeThrow(st, err);
+      asyncResumeThrow(st, req, err);
     });
   }
-  function asyncResumeThrow(st, err) {
-    var result;
-    try { result = st.sync.throw(err); }
-    catch (e) { return asyncHandleThrown(st, e); }
-    return asyncSettleResult(st, result);
-  }
-  function asyncInjectReturn(st, value) {
+  function asyncInjectReturn(st, req, value) {
     st.sentinelActive = true;
     st.returnValue = value;
     asyncReturnSentinel.__ksValue = value;
-    return asyncResumeThrow(st, asyncReturnSentinel);
+    asyncResumeThrow(st, req, asyncReturnSentinel);
   }
   function asyncRunRequest(st, req) {
     if (req.kind === "next") {
       if (st.state === "completed") {
-        return Promise.resolve({value: undefined, done: true});
+        asyncComplete(st, req, {value: undefined, done: true});
+        return;
       }
       var result;
       try { result = st.sync.next(req.value); }
-      catch (e) { return asyncHandleThrown(st, e); }
-      return asyncSettleResult(st, result);
+      catch (e) { asyncReject(st, req, e); return; }
+      asyncResumeStep(st, req, result);
+      return;
     }
     if (req.kind === "return") {
       if (st.state === "completed" || st.state === "suspendedStart") {
         st.state = "awaitingReturn";
         var promise;
         try { promise = Promise.resolve(req.value); }
-        catch (e) { st.state = "completed"; return Promise.reject(e); }
-        return promise.then(function(v) {
+        catch (e) { st.state = "completed"; asyncFail(st, req, e); return; }
+        promise.then(function(v) {
           st.state = "completed";
-          return {value: v, done: true};
+          asyncComplete(st, req, {value: v, done: true});
         }, function(err) {
           st.state = "completed";
-          throw err;
+          asyncFail(st, req, err);
         });
+        return;
       }
       if (st.state === "suspendedYield") {
         var rp;
         try { rp = Promise.resolve(req.value); }
-        catch (e) { return asyncResumeThrow(st, e); }
-        return rp.then(function(v) {
-          return asyncInjectReturn(st, v);
+        catch (e) { asyncResumeThrow(st, req, e); return; }
+        rp.then(function(v) {
+          asyncInjectReturn(st, req, v);
         }, function(err) {
-          return asyncResumeThrow(st, err);
+          asyncResumeThrow(st, req, err);
         });
+        return;
       }
-      return Promise.reject(new TypeError("AsyncGenerator is in an invalid state"));
+      asyncFail(st, req, new TypeError("AsyncGenerator is in an invalid state"));
+      return;
     }
     if (st.state === "completed" || st.state === "suspendedStart") {
       st.state = "completed";
-      return Promise.reject(req.value);
+      asyncFail(st, req, req.value);
+      return;
     }
     if (st.state === "suspendedYield") {
-      return asyncResumeThrow(st, req.value);
+      asyncResumeThrow(st, req, req.value);
+      return;
     }
-    return Promise.reject(new TypeError("AsyncGenerator is in an invalid state"));
+    asyncFail(st, req, new TypeError("AsyncGenerator is in an invalid state"));
   }
   function asyncDrain(st) {
     if (st.busy || st.queue.length === 0) { return; }
     st.busy = true;
     var req = st.queue.shift();
-    var settle = function(result) {
-      req.resolve(result);
-      st.busy = false;
-      asyncDrain(st);
-    };
-    var fail = function(err) {
-      req.reject(err);
-      st.busy = false;
-      asyncDrain(st);
-    };
-    var promise;
-    try { promise = asyncRunRequest(st, req); }
-    catch (e) { promise = Promise.reject(e); }
-    promise.then(settle, fail);
+    try { asyncRunRequest(st, req); }
+    catch (e) { asyncFail(st, req, e); }
   }
   function asyncStep(target, op, arg) {
     var st = tableGet(asyncGenKeys, asyncGenValues, target);

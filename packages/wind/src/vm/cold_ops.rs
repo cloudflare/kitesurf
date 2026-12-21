@@ -801,6 +801,9 @@ fn run_ext(
         ExtOp::Yield | ExtOp::YieldStar | ExtOp::Await => {
             let value = read_reg(vm, base, args.b0());
             let dest = base + usize::from(args.reg0());
+            if op == ExtOp::Await && iter::is_async_gen_frame(vm) {
+                return iter::handle_await(vm, host, value, dest, args.arg0, instr_pc);
+            }
             if op == ExtOp::Await && !iter::is_async_fn_frame(vm) {
                 return match await_value(vm, host, value) {
                     Ok(v) => {

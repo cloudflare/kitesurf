@@ -347,9 +347,9 @@ pub(crate) use iter_gen::{
 #[rustfmt::skip] mod gen_impl {
 use super::*;
 
-const GEN_META: usize = 9;
+const GEN_META: usize = 10;
 const META_CLOSURE: usize = 0; const META_ARGC: usize = 1; const META_PC: usize = 2; const META_REG: usize = 3;
-const META_YIELDED: usize = 4; const META_DELEGATE: usize = 5; const META_NEXT: usize = 6; const META_YIELDSTAR: usize = 7; const META_INITIAL: usize = 8;
+const META_YIELDED: usize = 4; const META_DELEGATE: usize = 5; const META_NEXT: usize = 6; const META_YIELDSTAR: usize = 7; const META_INITIAL: usize = 8; const META_AWAIT: usize = 9;
 const HIDDEN_ASYNC_PROTO: &str = "__ks_async_gen_proto"; const HIDDEN_ASYNC_WRAP: &str = "__ks_async_gen_wrap";
 const HIDDEN_ASYNC_FN_RUN: &str = "__ks_async_fn_run";
 
@@ -360,6 +360,12 @@ pub(crate) fn is_async_fn_frame(vm: &Vm) -> bool {
     vm.chunks.get(frame.chunk).and_then(|e| e.as_resident()).is_some_and(|b| {
         b.flags.has(ChunkFlags::ASYNC) && !b.flags.has(ChunkFlags::GENERATOR)
     })
+}
+/// Returns whether the top call frame is an async generator frame.
+pub(crate) fn is_async_gen_frame(vm: &Vm) -> bool {
+    let Some(frame) = vm.frames.last().copied() else { return false; };
+    if !frame.has_flag(FRAME_IS_GENERATOR) { return false; }
+    vm.chunks.get(frame.chunk).and_then(|e| e.as_resident()).is_some_and(|b| b.flags.has(ChunkFlags::ASYNC) && b.flags.has(ChunkFlags::GENERATOR))
 }
 
 /// Runs an async function as a suspendable generator driven by `__ks_async_fn_run`.
@@ -397,7 +403,7 @@ pub(crate) fn call_async_fn(
 const HIDDEN_TRY_GET: &str = "__ks_try_get";
 const HIDDEN_ASYNC_RETURN_SENTINEL: &str = "__ks_async_return_sentinel";
 #[derive(Clone, Copy)]
-struct GenMeta { pc: u32, reg: u16, yielded: Value, delegate: Value, next: Value, yieldstar: bool, initial: bool }
+struct GenMeta { pc: u32, reg: u16, yielded: Value, delegate: Value, next: Value, yieldstar: bool, initial: bool, awaiting: bool }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GenOp { Next, Return, Throw }
 enum StepError { Thrown(Value), Error(JsError) }
@@ -414,11 +420,11 @@ fn saved_argc(saved: &[Value]) -> u16 { saved_get(saved, META_ARGC).as_i32().unw
 
 fn encode_saved(closure: ObjectId, argc: u16, meta: GenMeta, regs: &[Value]) -> Vec<Value> {
     let mut saved = Vec::with_capacity(GEN_META + regs.len());
-    saved.extend([Value::from_object(closure), Value::from_i32(i32::from(argc)), Value::from_i32(meta.pc as i32), Value::from_i32(i32::from(meta.reg)), meta.yielded, meta.delegate, meta.next, bool_value(meta.yieldstar), bool_value(meta.initial)]);
+    saved.extend([Value::from_object(closure), Value::from_i32(i32::from(argc)), Value::from_i32(meta.pc as i32), Value::from_i32(i32::from(meta.reg)), meta.yielded, meta.delegate, meta.next, bool_value(meta.yieldstar), bool_value(meta.initial), bool_value(meta.awaiting)]);
     saved.extend_from_slice(regs); saved
 }
 fn saved_meta(saved: &[Value]) -> GenMeta {
-    GenMeta { pc: saved_get(saved, META_PC).as_i32().unwrap_or(0).max(0) as u32, reg: saved_get(saved, META_REG).as_i32().unwrap_or(0) as u16, yielded: saved_get(saved, META_YIELDED), delegate: saved_get(saved, META_DELEGATE), next: saved_get(saved, META_NEXT), yieldstar: saved_get(saved, META_YIELDSTAR).as_bool().unwrap_or(false), initial: saved_get(saved, META_INITIAL).as_bool().unwrap_or(false) }
+    GenMeta { pc: saved_get(saved, META_PC).as_i32().unwrap_or(0).max(0) as u32, reg: saved_get(saved, META_REG).as_i32().unwrap_or(0) as u16, yielded: saved_get(saved, META_YIELDED), delegate: saved_get(saved, META_DELEGATE), next: saved_get(saved, META_NEXT), yieldstar: saved_get(saved, META_YIELDSTAR).as_bool().unwrap_or(false), initial: saved_get(saved, META_INITIAL).as_bool().unwrap_or(false), awaiting: saved_get(saved, META_AWAIT).as_bool().unwrap_or(false) }
 }
 fn set_saved_slot(vm: &mut Vm, payload: u32, index: usize, value: Value) {
     if let Some(data) = vm.heap.generators.get_raw_mut(payload) {
@@ -489,7 +495,7 @@ fn create_generator_for_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure:
     let proto = generator_object_proto(vm, host, closure)?;
     create_generator(vm, closure, argc, meta, state, regs, proto)
 }
-fn empty_meta(pc: u32) -> GenMeta { GenMeta { pc, reg: 0, yielded: Value::UNDEFINED, delegate: Value::UNDEFINED, next: Value::UNDEFINED, yieldstar: false, initial: false } }
+fn empty_meta(pc: u32) -> GenMeta { GenMeta { pc, reg: 0, yielded: Value::UNDEFINED, delegate: Value::UNDEFINED, next: Value::UNDEFINED, yieldstar: false, initial: false, awaiting: false } }
 
 /// Creates a suspended-start generator object after evaluating its parameter prologue.
 pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, this: Value, args: &[Value], argc: u16) -> Result<Value, JsError> {
@@ -699,8 +705,17 @@ fn suspend_prologue(vm: &mut Vm, frame: CallFrame) -> ExtOutcome {
     ExtOutcome::Unhandled
 }
 
-/// Handles `yield` and `yield*` inside a generator frame.
+/// Handles `yield`, `yield*` and async generator `await` suspension.
 pub(crate) fn handle_yield(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest: usize, dest_reg: u16, delegate: bool, instr_pc: u32) -> ExtOutcome {
+    handle_suspend(vm, host, value, dest, dest_reg, delegate, false, instr_pc)
+}
+
+pub(crate) fn handle_await(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest: usize, dest_reg: u16, instr_pc: u32) -> ExtOutcome {
+    handle_suspend(vm, host, value, dest, dest_reg, false, true, instr_pc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_suspend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest: usize, dest_reg: u16, delegate: bool, awaiting: bool, instr_pc: u32) -> ExtOutcome {
     let Some(frame) = vm.frames.last().copied() else { return ExtOutcome::Unhandled; };
     if vm.chunks.get(frame.chunk).and_then(|e| e.as_resident()).is_some_and(|b| b.flags.has(super::iter_gen::PROLOGUE_CHUNK_FLAG)) { return suspend_prologue(vm, frame); }
     let async_gen = chunk_is_async(vm, frame.chunk);
@@ -716,7 +731,7 @@ pub(crate) fn handle_yield(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Val
             }
         }
     } else { vm.root_temp(yielded); }
-    let meta = GenMeta { pc: instr_pc + 2, reg: dest_reg, yielded, delegate: delegate_value, next: next_value, yieldstar, initial: false };
+    let meta = GenMeta { pc: instr_pc + 2, reg: dest_reg, yielded, delegate: delegate_value, next: next_value, yieldstar, initial: false, awaiting };
     if frame.has_flag(FRAME_IS_INVOKE) && frame.has_flag(FRAME_IS_GENERATOR) {
         let gen_id = if frame.has_cold() { vm.cold_frames.get(frame.cold_idx as usize).and_then(|c| c.dynamic_env) } else { None };
         let Some(gen_id) = gen_id else { vm.exit_roots(base); return ExtOutcome::Unhandled; };
@@ -866,8 +881,9 @@ fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: Obje
             if state == GeneratorState::SuspendedYield {
                 let data = vm.heap.generators.get_raw(payload);
                 let yielded = data.map(|d| saved_get(&d.saved, META_YIELDED)).unwrap_or(Value::UNDEFINED);
-                let raw = data.and_then(|d| saved_get(&d.saved, META_YIELDSTAR).as_bool()).unwrap_or(false);
-                if raw { Ok(Ok(yielded)) } else { gen_result(vm, yielded, false).map(Ok) }
+                let raw = data.and_then(|d| saved_get(&d.saved, META_YIELDSTAR).as_bool()).unwrap_or(false); let awaiting = data.and_then(|d| saved_get(&d.saved, META_AWAIT).as_bool()).unwrap_or(false);
+                if awaiting { Ok(Ok(array_from_values(vm, &[yielded]))) }
+                else if raw { Ok(Ok(yielded)) } else { gen_result(vm, yielded, false).map(Ok) }
             } else { complete_generator(vm, payload); gen_result(vm, value, true).map(Ok) }
         }
         GenRun::Throw(value) => { complete_generator(vm, payload); Ok(Err(value)) }
@@ -976,5 +992,9 @@ impl Vm {
     }
 }
 }
-
-pub(crate) use gen_impl::{call_async_fn, create_suspended_generator, handle_yield, is_async_fn_frame};
+pub(crate) use gen_impl::{
+    call_async_fn, create_suspended_generator, handle_await, handle_yield, is_async_fn_frame,
+    is_async_gen_frame,
+};
+#[cfg(test)]
+mod tests;
