@@ -6,7 +6,7 @@
 
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;
-use crate::compiler::bytecode::ExtOp;
+use crate::compiler::bytecode::{DEFINE_FUNCTION_NAME, ExtOp};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_IS_PROTO, ObjectKind};
 use crate::host::HostHooks;
@@ -124,25 +124,26 @@ fn define_data_prop(
     args: ExtArgs,
     instr_pc: u32,
 ) -> ExtOutcome {
-    let chunk = match top_chunk(vm) {
-        Some(chunk) => chunk,
-        None => return ExtOutcome::Unhandled,
+    let Some(chunk) = top_chunk(vm) else {
+        return ExtOutcome::Unhandled;
     };
-    let target = read_reg(vm, base, args.b0());
     let value = read_reg(vm, base, args.b1());
     let atom = match chunk_atom(vm, chunk, args.atom_hi16()) {
         Ok(atom) => atom,
         Err(error) => return error_outcome(vm, instr_pc, error),
     };
-    let Some(id) = target.as_object() else {
-        return error_outcome(
-            vm,
-            instr_pc,
-            JsError::new(ErrorKind::TypeError, "not an object"),
-        );
+    let Some(id) = read_reg(vm, base, args.b0()).as_object() else {
+        return error_outcome(vm, instr_pc, property::type_error("not an object"));
     };
-    let flags = member_flags(vm, id);
-    match property::define_data_property(vm, host, id, atom, value, flags) {
+    let result = if args.arg0 == DEFINE_FUNCTION_NAME {
+        crate::builtins::object::define_data(vm, id, atom, value, PropertyFlags::CONFIGURABLE)
+    } else {
+        property::define_data_property(vm, host, id, atom, value, member_flags(vm, id))
+    };
+    match result {
+        Ok(false) if args.arg0 == DEFINE_FUNCTION_NAME => {
+            error_outcome(vm, instr_pc, property::type_error("cannot define name"))
+        }
         Ok(_) => ExtOutcome::Continue,
         Err(error) => error_outcome(vm, instr_pc, error),
     }

@@ -193,6 +193,7 @@ impl BinaryConstOp {
 // A return resumes one word past the normal jump to enter cleanup code.
 pub(crate) const YIELD_RETURN_PATH: u16 = 1 << 8;
 pub(crate) const WIDE_SLOT_BASE: u16 = 256;
+pub(crate) const DEFINE_FUNCTION_NAME: u16 = 1;
 
 /// Cold/extended sub-opcodes dispatched through `Opcode::Ext`.
 #[repr(u16)]
