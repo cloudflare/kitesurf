@@ -204,6 +204,10 @@ impl<'a> LayoutCtx<'a> {
         };
         if is_cb && self.oof_candidates.len() > oof_mark {
             self.resolve_oof_for_cb(box_id, frag_id, oof_mark, space);
+        } else if self.oof_candidates.len() > oof_mark
+            && self.boxes.style_by_id(style_id).display == DisplayMode::ListItem
+        {
+            self.resolve_outside_marker(box_id, frag_id, oof_mark, space);
         }
         self.apply_style_flags(box_id, frag_id);
         let added_uncontained_floats = exclusions.len() > exclusions_before;
@@ -464,6 +468,33 @@ impl<'a> LayoutCtx<'a> {
             },
         );
         replaced_oof::layout_oof_candidates(self, cb_frag, cb_padding_rect, viewport, owned);
+    }
+
+    /// Lay out a list item's outside marker as if the item were its containing block, so the
+    /// marker uses the item's direction, stays under the item's clips and caches with it.
+    fn resolve_outside_marker(
+        &mut self,
+        item: BoxId,
+        item_frag: FragmentId,
+        oof_mark: usize,
+        space: &ConstraintSpace,
+    ) {
+        let boxes = self.boxes;
+        let Some(offset) = self.oof_candidates[oof_mark..]
+            .iter()
+            .position(|candidate| {
+                boxes
+                    .get(candidate.box_id)
+                    .is_some_and(|node| node.parent == Some(item) && node.is_outside_marker())
+            })
+        else {
+            return;
+        };
+        let marker = self.oof_candidates.remove(oof_mark + offset);
+        let others = self.oof_candidates.split_off(oof_mark);
+        self.oof_candidates.push(marker);
+        self.resolve_oof_for_cb(item, item_frag, oof_mark, space);
+        self.oof_candidates.extend(others);
     }
 
     /// Allocate an empty leaf fragment when a stale or missing `BoxId` is passed.

@@ -19,7 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::box_tree::{
     is_inline_level_box, BoxKind, BoxMetadata, BoxNode, BoxTree, StyleId,
-    BOX_FLAG_INLINE_DOM_DIRECT,
+    BOX_FLAG_INLINE_DOM_DIRECT, BOX_FLAG_OUTSIDE_MARKER,
 };
 use crate::style_extract::{
     extract_box_style, BorderCollapse, BoxStyle, ContentPiece, DisplayMode, FlexDirection,
@@ -1163,6 +1163,11 @@ impl Builder<'_> {
             self.outside_marker_style(text_style, &text)
         };
         let marker = self.tree.alloc_synthetic_text(text, marker_text_style);
+        if !inside {
+            if let Some(node) = self.tree.get_mut(marker) {
+                node.flags |= BOX_FLAG_OUTSIDE_MARKER;
+            }
+        }
         self.child_stack.push(marker);
         self.tree
             .set_pseudo_source(marker, node, PseudoElement::Marker);
@@ -1181,6 +1186,7 @@ impl Builder<'_> {
     fn outside_marker_style(&mut self, base: StyleId, text: &str) -> StyleId {
         let mut style = self.tree.style_by_id(base).clone();
         style.position = PositionKind::Absolute;
+        style.white_space = WhiteSpaceMode::Pre;
         let chars = text.chars().count() as f32;
         let sign = if style.direction == Direction::Rtl {
             1.0

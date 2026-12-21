@@ -1124,6 +1124,122 @@ mod tests {
         }
     }
 
+    fn outside_marker_rect(engine: &LayoutEngine, item: NodeId) -> PhysicalRect {
+        let fragments = engine.fragments();
+        let item_frag = fragments.fragments_for_node(item)[0];
+        fragments
+            .children(item_frag)
+            .find_map(|id| {
+                let fragment = fragments.get(id)?;
+                let node = engine.boxes().get(fragment.box_id)?;
+                node.is_outside_marker().then_some(fragment.border_rect)
+            })
+            .expect("the list item lays out its outside marker")
+    }
+
+    #[test]
+    fn outside_markers_are_laid_out_by_their_list_item() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; } \
+             ol { width: 300px; margin: 0; list-style-type: 'foo'; }</style></head><body>\
+             <ol style='direction:rtl;padding:0 40px 0 10px'><li id='rtl'>item</li></ol>\
+             <ol style='padding:0 0 0 40px'><li id='ltr'>item</li></ol></body></html>",
+        );
+        for (id, expected_x) in [("rtl", 310.0), ("ltr", 40.0)] {
+            let item = node_id(&doc, id);
+            let marker = outside_marker_rect(&engine, item);
+            close(rect_of(&doc, &engine, id).x + marker.x, expected_x);
+            close(marker.width, 0.0);
+        }
+    }
+
+    #[test]
+    fn outside_markers_neither_wrap_nor_widen_their_item() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0} ul{width:50px;padding-left:200px}\
+             #words::marker{content:'aa bb cc dd '}</style></head><body>\
+             <ul style=\"list-style-type:'XXXXXXXXXXXX'\"><li id='own'>x</li>\
+             <li id='cb' style='position:relative'>x</li></ul>\
+             <ul><li id='one'>x</li><li id='words'>x</li></ul></body></html>",
+        );
+        let fragments = engine.fragments();
+        for id in ["own", "cb", "one", "words"] {
+            let item = fragments.fragments_for_node(node_id(&doc, id))[0];
+            let item = fragments.get(item).expect("item fragment");
+            close(item.scroll_overflow(fragments).width, 50.0);
+        }
+        let height = |id| outside_marker_rect(&engine, node_id(&doc, id)).height;
+        close(height("words"), height("one"));
+    }
+
+    #[test]
+    fn list_items_with_outside_markers_stay_cacheable() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body><ol>",
+        );
+        for i in 0..100 {
+            html.push_str(&format!("<li id='i{i}'>item {i}</li>"));
+        }
+        html.push_str("</ol></body></html>");
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let item = node_id(&doc, "i50");
+        let text_node = doc
+            .links(item)
+            .and_then(|links| links.first_child)
+            .expect("text child");
+        assert!(doc.set_text(text_node, &"word ".repeat(40)));
+        doc.resolve_styles();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        assert_eq!(engine.last_cache_hits(), 99, "clean list items are reused");
+        let mut fresh_text = TextContext::new();
+        let mut fresh = LayoutEngine::new();
+        let _ = fresh.layout_document(&doc, &mut fresh_text);
+        for i in 0..100 {
+            let id = node_id(&doc, &format!("i{i}"));
+            let incremental = engine.bounding_client_rect(id).expect("incremental rect");
+            let full = fresh.bounding_client_rect(id).expect("fresh rect");
+            assert_eq!(incremental, full, "item {i}");
+            let marker = outside_marker_rect(&engine, id);
+            assert_eq!(marker, outside_marker_rect(&fresh, id), "marker {i}");
+        }
+    }
+
+    #[test]
+    fn counter_changes_relay_out_the_markers_of_clean_list_items() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <ol><li id='a'>a</li><li id='b'>b</li><li id='c'>c</li></ol></body></html>",
+        );
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let before = outside_marker_rect(&engine, node_id(&doc, "c")).width;
+        assert!(doc.set_attr(
+            node_id(&doc, "a"),
+            markup5ever::LocalName::from("style"),
+            wave_dom::element::NamespaceId::None,
+            None,
+            "counter-reset: list-item 99"
+        ));
+        doc.resolve_styles();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let mut fresh_text = TextContext::new();
+        let mut fresh = LayoutEngine::new();
+        let _ = fresh.layout_document(&doc, &mut fresh_text);
+        let after = outside_marker_rect(&fresh, node_id(&doc, "c")).width;
+        assert!(after > before, "the third marker grows from 3. to 102.");
+        for id in ["a", "b", "c"] {
+            let item = node_id(&doc, id);
+            let marker = outside_marker_rect(&engine, item);
+            assert_eq!(marker, outside_marker_rect(&fresh, item), "{id}");
+        }
+    }
+
     #[test]
     fn structural_append_child_rebuilds_and_lays_out_new_child() {
         let (mut doc, mut engine) = {
