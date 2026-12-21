@@ -66,6 +66,7 @@ mod inner {
         let mut out = space.clone();
         out.writing_mode = mode;
         out.direction = dir;
+        out.stretch_collapses = (false, false);
         out.available = avail.to_logical(mode);
         let (pw, ph) = src_phys(space.pct_inline, space.pct_block);
         (out.pct_inline, out.pct_block) = pick(pw, ph);
@@ -204,24 +205,27 @@ mod inner {
         let margin_block_start_initial = edges.logical.margin.block_start.unwrap_or(0.0);
         let margin_block_end_initial = edges.logical.margin.block_end.unwrap_or(0.0);
         let block_basis = height_basis(space);
+        let block_margins = (margin_block_start_initial, margin_block_end_initial);
         let (min_h, max_h, mut explicit_content) = if let Some(used) = space.used_block {
             (0.0, f32::INFINITY, Some(used.max(0.0)))
         } else {
-            let min_h = bound_content(min_block_style, block_basis, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
-            let max_h = bound_content(max_block_style, block_basis, pb_block, style.box_sizing).unwrap_or(f32::INFINITY).max(min_h);
-            let explicit = bound_content(block_style, block_basis, pb_block, style.box_sizing).map(|height| height.max(min_h).min(max_h));
+            let min_h = block_bound(min_block_style, block_basis, block_margins, space.stretch_collapses, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
+            let max_h = block_bound(max_block_style, block_basis, block_margins, space.stretch_collapses, pb_block, style.box_sizing).unwrap_or(f32::INFINITY).max(min_h);
+            let explicit = block_bound(block_style, block_basis, block_margins, space.stretch_collapses, pb_block, style.box_sizing).map(|height| height.max(min_h).min(max_h));
             (min_h, max_h, explicit)
         };
+        let block_auto = block_style.is_auto()
+            || (block_style == LengthPctAuto::Stretch && explicit_content.is_none());
         let elem_named = |name: &str| node_id.and_then(|id| ctx.doc.and_then(|d| d.element(id))).is_some_and(|el| &*el.local_name == name);
         let is_html = elem_named("html");
         let is_body = elem_named("body");
         let body_fill = is_body
             && space.quirks_mode
-            && block_style.is_auto()
+            && block_auto
             && style.float == FloatSide::None
             && matches!(style.display, DisplayMode::Block | DisplayMode::FlowRoot)
             && matches!(style.position, PositionKind::Static | PositionKind::Relative);
-        let html_fill = is_html && space.quirks_mode && block_style.is_auto();
+        let html_fill = is_html && space.quirks_mode && block_auto;
         if html_fill && space.used_block.is_none() && explicit_content.is_none() {
             let basis = space.pct_block.or(space.fixed_block).unwrap_or(space.available.block);
             let fill = (basis - margin_block_start_initial - margin_block_end_initial - pb_block).max(0.0);
@@ -249,7 +253,7 @@ mod inner {
                     inline_derived = true;
                 }
             } else {
-                let inline_auto = matches!(inline_style, LengthPctAuto::Auto | LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
+                let inline_auto = matches!(inline_style, LengthPctAuto::Auto | LengthPctAuto::Stretch | LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
                 if inline_auto {
                     let max_inline = if max_h.is_finite() { ratio_inline_from_block(ratio, max_h, pb_inline, pb_block, vertical, border_box) } else { f32::INFINITY };
                     let min_inline = if min_h > 0.0 { ratio_inline_from_block(ratio, min_h, pb_inline, pb_block, vertical, border_box) } else { 0.0 };
@@ -340,6 +344,7 @@ mod inner {
             inline_line: None,
             container_frag: fragment_id, cursor: 0.0, pending: MarginStrut::default(),
             collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
+            stretch_collapses: (collapse_top, collapse_bottom),
             open_strut: if collapse_top { space.top_strut } else { MarginStrut::default() },
             parent_margin_bottom: margin_block_end_initial,
             bfc_inline_offset, bfc_block_offset, bfc_container_inline,
@@ -355,7 +360,7 @@ mod inner {
             && edges.logical.border.block_start == 0.0 && edges.logical.padding.block_start == 0.0 && edges.logical.border.block_end == 0.0 && edges.logical.padding.block_end == 0.0
             && used_height_zero && cursor <= 0.0
             && !matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable | DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid | DisplayMode::InlineBlock | DisplayMode::FlowRoot);
-        let collapse_bottom_allowed = collapse_bottom_allowed && block_style.is_auto() && explicit_content.is_none()
+        let collapse_bottom_allowed = collapse_bottom_allowed && block_auto && explicit_content.is_none()
             && min_h <= cursor.max(0.0) + 1e-4;
         let (auto_content, effective_margin_top, effective_margin_bottom) = if self_collapsing_parent {
             let mut combined = collapsed_top;
@@ -379,7 +384,7 @@ mod inner {
         };
         let auto_min = if establishes { auto_content.max(exclusions.max_float_block_end()) } else { auto_content };
         let ratio_auto_min = if min_block_style.is_auto() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_min } else { 0.0 };
-        let mut content_block = if block_style.is_auto() {
+        let mut content_block = if block_auto {
             ratio_derived_block.map_or_else(
                 || explicit_content.unwrap_or(auto_min),
                 |derived| derived.max(ratio_auto_min),
@@ -488,6 +493,7 @@ mod inner {
         mode: WritingMode, dir: Direction, inline_line: Option<(f32, f32)>,
         container_frag: FragmentId, cursor: f32, pending: MarginStrut,
         collapse_top_open: bool, collapse_bottom_allowed: bool, collapsed_top: MarginStrut,
+        stretch_collapses: (bool, bool),
         /// Margins already counted in `bfc_block_offset` while the top edge can still collapse.
         open_strut: MarginStrut,
         parent_margin_bottom: f32,
@@ -605,6 +611,7 @@ mod inner {
             let mut space = self.space.clone();
             space.writing_mode = self.mode;
             space.direction = self.dir;
+            space.stretch_collapses = self.stretch_collapses;
             space.available.inline = self.content_inline;
             if self.mode.is_vertical() {
                 space.available.block = self.definite_content_block.unwrap_or(self.content_phys.width);
@@ -1298,10 +1305,27 @@ mod inner {
         value.resolve(basis).map(|resolved| to_content_size(resolved, extra, sizing))
     }
 
+    /// `stretch` fills the containing block; a collapsing margin counts as zero.
+    fn stretch_block(basis: Option<f32>, margins: (f32, f32), collapses: (bool, bool), pb_block: f32) -> Option<f32> {
+        let start = if collapses.0 { 0.0 } else { margins.0 };
+        let end = if collapses.1 { 0.0 } else { margins.1 };
+        basis.map(|basis| (basis - start - end - pb_block).max(0.0))
+    }
+
+    fn block_bound(value: LengthPctAuto, basis: Option<f32>, margins: (f32, f32), collapses: (bool, bool), pb_block: f32, sizing: BoxSizing) -> Option<f32> {
+        if value == LengthPctAuto::Stretch {
+            return stretch_block(basis, margins, collapses, pb_block);
+        }
+        bound_content(value, basis, pb_block, sizing)
+    }
+
     fn resolve_inline(style: &BoxStyle, space: &ConstraintSpace, edges: &ResolvedEdges, forced: Option<f32>, intrinsic: Option<IntrinsicSizes>, mode: WritingMode) -> InlinePlan {
         let basis = inline_basis(space);
         let pb_inline = logical_inline_extent(edges);
-        let inline_style = if mode.is_vertical() { style.height } else { style.width };
+        let inline_style = match if mode.is_vertical() { style.height } else { style.width } {
+            LengthPctAuto::Stretch => LengthPctAuto::Auto,
+            value => value,
+        };
         let min_inline = if mode.is_vertical() { style.min_height } else { style.min_width };
         let max_inline = if mode.is_vertical() { style.max_height } else { style.max_width };
         let min = bound_content(min_inline, Some(basis), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);

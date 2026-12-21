@@ -210,13 +210,16 @@ pub enum LengthPctAuto {
     MinContent,
     MaxContent,
     FitContent,
+    Stretch,
 }
 
 impl LengthPctAuto {
     /// Resolve against an optional percentage basis; auto and keywords yield `None`.
     pub fn resolve(self, basis: Option<f32>) -> Option<f32> {
         match self {
-            Self::Auto | Self::MinContent | Self::MaxContent | Self::FitContent => None,
+            Self::Auto | Self::Stretch | Self::MinContent | Self::MaxContent | Self::FitContent => {
+                None
+            }
             Self::Px(px) => Some(px),
             Self::Percent(pct) => basis.map(|value| value * pct),
             Self::Calc { px, pct } => basis.map(|value| value * pct + px),
@@ -1197,6 +1200,7 @@ impl StyleHasher {
             LengthPctAuto::MinContent => self.u8(4),
             LengthPctAuto::MaxContent => self.u8(5),
             LengthPctAuto::FitContent => self.u8(6),
+            LengthPctAuto::Stretch => self.u8(10),
         }
     }
 
@@ -2637,8 +2641,8 @@ map_fn!(box_sizing(value: StyloBoxSizing) -> BoxSizing; StyloBoxSizing::ContentB
 map_fn!(writing_mode(value: WritingModeProperty) -> WritingMode; WritingModeProperty::HorizontalTb => WritingMode::HorizontalTb, WritingModeProperty::VerticalRl => WritingMode::VerticalRl, WritingModeProperty::VerticalLr => WritingMode::VerticalLr, WritingModeProperty::SidewaysRl => WritingMode::SidewaysRl, WritingModeProperty::SidewaysLr => WritingMode::SidewaysLr);
 map_fn!(direction(value: DirectionProperty) -> Direction; DirectionProperty::Ltr => Direction::Ltr, DirectionProperty::Rtl => Direction::Rtl);
 
-map_fn!(size_value(value: &Size) -> LengthPctAuto; Size::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), Size::Auto | Size::Stretch | Size::WebkitFillAvailable => LengthPctAuto::Auto, Size::MinContent => LengthPctAuto::MinContent, Size::MaxContent => LengthPctAuto::MaxContent, Size::FitContent | Size::FitContentFunction(_) => LengthPctAuto::FitContent, Size::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, size_value), Size::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
-map_fn!(max_size_value(value: &MaxSize) -> LengthPctAuto; MaxSize::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), MaxSize::MinContent => LengthPctAuto::MinContent, MaxSize::MaxContent => LengthPctAuto::MaxContent, MaxSize::FitContent | MaxSize::FitContentFunction(_) => LengthPctAuto::FitContent, MaxSize::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, max_size_value), MaxSize::None | MaxSize::Stretch | MaxSize::WebkitFillAvailable | MaxSize::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
+map_fn!(size_value(value: &Size) -> LengthPctAuto; Size::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), Size::Auto => LengthPctAuto::Auto, Size::Stretch | Size::WebkitFillAvailable => LengthPctAuto::Stretch, Size::MinContent => LengthPctAuto::MinContent, Size::MaxContent => LengthPctAuto::MaxContent, Size::FitContent | Size::FitContentFunction(_) => LengthPctAuto::FitContent, Size::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, size_value), Size::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
+map_fn!(max_size_value(value: &MaxSize) -> LengthPctAuto; MaxSize::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), MaxSize::MinContent => LengthPctAuto::MinContent, MaxSize::MaxContent => LengthPctAuto::MaxContent, MaxSize::FitContent | MaxSize::FitContentFunction(_) => LengthPctAuto::FitContent, MaxSize::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, max_size_value), MaxSize::None | MaxSize::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto, MaxSize::Stretch | MaxSize::WebkitFillAvailable => LengthPctAuto::Stretch);
 map_fn!(margin_value(value: &Margin) -> LengthPctAuto; Margin::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Margin::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, margin_value), Margin::Auto | Margin::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
 map_fn!(inset_value(value: &Inset) -> LengthPctAuto; Inset::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Inset::AnchorFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::Auto | Inset::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
 fn aspect_ratio(value: AspectRatio) -> Option<f32> {

@@ -245,6 +245,8 @@ pub struct ConstraintSpace {
     pub keep_inline_band: (f32, f32),
     pub keep_inline_extent: Option<(f32, f32)>,
     pub definite_block: bool,
+    /// Whether the parent's block-start and block-end edges collapse with this box's margins.
+    pub stretch_collapses: (bool, bool),
     pub subgrid_cols: Option<SubgridTracks>,
     pub subgrid_rows: Option<SubgridTracks>,
 }
@@ -281,6 +283,7 @@ impl ConstraintSpace {
             keep_inline_band: (f32::NEG_INFINITY, f32::INFINITY),
             keep_inline_extent: None,
             definite_block: false,
+            stretch_collapses: (false, false),
             subgrid_cols: None,
             subgrid_rows: None,
         }
@@ -296,6 +299,8 @@ impl ConstraintSpace {
         hasher.write_byte(self.direction as u8);
         hasher.write_bool(self.is_new_bfc);
         hasher.write_bool(self.quirks_mode);
+        hasher.write_bool(self.stretch_collapses.0);
+        hasher.write_bool(self.stretch_collapses.1);
         hasher.write_f32(self.bfc_inline_offset);
         hasher.write_f32(self.bfc_container_inline);
     }

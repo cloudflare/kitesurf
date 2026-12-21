@@ -182,7 +182,42 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         if style.flex_wrap == FlexWrap::NoWrap { min += gap * (count - 1) as f32; }
         max += gap * (count - 1) as f32;
     }
-    IntrinsicSizes { min_content: min.max(0.0), max_content: max.max(min).max(0.0) }
+    let (cpad, cborder) = (
+        style.padding.map(|v| v.resolve(basis).max(0.0)),
+        style.border.map(|v| v.max(0.0)),
+    );
+    let inline_pb = cpad[1] + cpad[3] + cborder[1] + cborder[3];
+    let (inline_style, min_inline, max_inline) = if style.writing_mode.is_vertical() {
+        (style.height, style.min_height, style.max_height)
+    } else {
+        (style.width, style.min_width, style.max_width)
+    };
+    let explicit = if inline_style.has_percentage() {
+        None
+    } else {
+        resolve_box(inline_style, Some(basis), inline_pb, style.box_sizing)
+    };
+    let min_w = if min_inline.has_percentage() {
+        0.0
+    } else {
+        resolve_box(min_inline, Some(basis), inline_pb, style.box_sizing)
+            .unwrap_or(0.0)
+            .max(0.0)
+    };
+    let max_w = if max_inline.has_percentage() {
+        f32::INFINITY
+    } else {
+        resolve_box(max_inline, Some(basis), inline_pb, style.box_sizing)
+            .unwrap_or(f32::INFINITY)
+    }
+    .max(min_w);
+    let (mut min, mut max) = match explicit {
+        Some(width) => (width, width),
+        None => (min.max(0.0), max.max(min).max(0.0)),
+    };
+    min = min.max(min_w).min(max_w).max(0.0);
+    max = max.max(min).max(min_w).min(max_w).max(min);
+    IntrinsicSizes { min_content: min, max_content: max }
 }
 
 #[rustfmt::skip]
@@ -286,11 +321,13 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     items.reserve(child_ids.len());
     let mut running_col_y = 0.0f32;
     for child in child_ids.iter().copied() { resolve_item(ctx, child, &cfg, &mut running_col_y, items); }
-    let main_block_limit = content_block_explicit.or_else(|| max_block_content.is_finite().then_some(max_block_content));
-    let (container_main_definite, container_main) = (is_row || main_block_limit.is_some(), if is_row { content_inline } else { main_block_limit.unwrap_or(0.0) });
+    let (container_main_definite, container_main) = (is_row || content_block_explicit.is_some(), if is_row { content_inline } else { content_block_explicit.unwrap_or(0.0) });
     build_lines(&items[..], style.flex_wrap, container_main_definite, container_main, main_gap, lines);
     for line in lines.iter_mut() {
-        let line_main = if container_main_definite { container_main } else { line_hyp_extent(&items[..], line.start, line.end, main_gap) };
+        let line_main = if container_main_definite { container_main } else {
+            let hypothetical = line_hyp_extent(&items[..], line.start, line.end, main_gap);
+            if is_row { hypothetical } else { clamp_size(hypothetical, min_block_content, max_block_content) }
+        };
         line.main_size = line_main;
         flex_line(items, line.start, line.end, line_main, main_gap);
     }
@@ -611,7 +648,11 @@ mod helpers {
             let (main, cross) = if main_axis_is_inline { (size.width, size.height) } else { (size.height, size.width) };
             (true, main, cross)
         } else { (false, 0.0, 0.0) };
-        let main_overflow_visible = if cfg.is_row { style.overflow_x == OverflowMode::Visible } else { style.overflow_y == OverflowMode::Visible };
+        let main_overflow_visible = if cfg.is_row {
+            matches!(style.overflow_x, OverflowMode::Visible | OverflowMode::Clip)
+        } else {
+            matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip)
+        };
         let auto_min_main = min_main_style.is_auto() && main_overflow_visible;
         if auto_min_main && cfg.is_row {
             let has_content = node.kind == BoxKind::Replaced || ctx.has_only_inline_children(child) || ctx.boxes.children(child).next().is_some();
@@ -1007,7 +1048,7 @@ mod helpers {
             writing_mode: mode, direction: dir, available: LogicalSize { inline, block }, pct_inline: Some(cfg.content_inline.max(0.0)),
             pct_block: block_known.then_some(block), fixed_inline: Some(inline), fixed_block: block_known.then_some(block),
             used_inline: Some(inline), used_block: block_known.then_some(block),
-            is_new_bfc: true, definite_block: false, subgrid_cols: None, subgrid_rows: None, ..cfg.space.clone()
+            is_new_bfc: true, definite_block: false, stretch_collapses: (false, false), subgrid_cols: None, subgrid_rows: None, ..cfg.space.clone()
         }
     }
     pub(super) fn item_child_space(ctx: &Ctx<'_>, cfg: &Cfg<'_>, box_id: BoxId, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {
