@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! User-agent and presentational styles, with the values Chrome 159 computes.
+//! User-agent and presentational styles.
 //! https://html.spec.whatwg.org/multipage/rendering.html
 
 use crate::DomHandle;
@@ -23,7 +23,7 @@ fn assert_computed(doctype: &str, cases: &[(&str, &str, &str)]) {
 }
 
 #[test]
-fn ua_sheet_matches_chrome() {
+fn ua_sheet_gives_the_default_styles() {
     assert_computed(
         "<!DOCTYPE html>",
         &[
@@ -130,7 +130,7 @@ fn table_border_attributes_reach_the_cells() {
 }
 
 #[test]
-fn presentational_attributes_match_chrome() {
+fn presentational_attributes_map_to_css() {
     assert_computed(
         "<!DOCTYPE html>",
         &[

@@ -335,7 +335,7 @@ impl LayoutEngine {
         (-2.0 * vh, 3.0 * vh)
     }
 
-    /// Set the fragment rounding grid, or `None` for Chrome's 1/64 px layout unit.
+    /// Set the fragment rounding grid, or `None` for the 1/64 px layout unit.
     pub fn set_round_grid(&mut self, grid: Option<(f32, f32)>) {
         let ok = |v: f32| v.is_finite() && v >= 1.0;
         self.round_grid = grid.filter(|&(w, h)| ok(w) && ok(h));
@@ -1206,7 +1206,7 @@ mod tests {
     }
 
     #[test]
-    fn outside_symbols_are_centred_in_the_box_chrome_gives_them() {
+    fn outside_symbols_are_centred_in_the_marker_box() {
         let (doc, engine) = layout_html(
             "<!doctype html><html><head><style>body{margin:0} #rtl{direction:rtl}\
              #open{list-style-type:disclosure-open} #text::marker{content:'\\2022'}</style></head>\
@@ -1262,8 +1262,7 @@ mod tests {
         }
     }
 
-    /// List items on 40px lines with their baseline at 25px. These fallback fonts give 16px text
-    /// the same line boxes as Chrome's serif, and 40px text an ascent that is one pixel shorter.
+    /// List items on 40px lines with their baseline at 25px.
     fn line_items(rules: &str, items: &str) -> (Document, LayoutEngine) {
         layout_html(&format!(
             "<!doctype html><html><head><style>body,div,p,ul{{margin:0}} ul{{font-size:16px;\

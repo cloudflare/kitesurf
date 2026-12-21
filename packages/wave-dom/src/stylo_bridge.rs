@@ -2860,7 +2860,7 @@ mod tests {
     }
 
     #[test]
-    fn ua_stylesheet_matches_chrome_defaults() {
+    fn ua_stylesheet_sets_element_defaults() {
         let mut doc = Document::new();
         let body = create(&mut doc, "body", &[]);
         doc.append_child(doc.root(), body);

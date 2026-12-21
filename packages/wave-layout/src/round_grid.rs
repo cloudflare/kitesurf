@@ -10,7 +10,7 @@ use crate::geometry::{PhysicalEdges, PhysicalRect};
 use crate::style_extract::BorderCollapse;
 use crate::FragmentId;
 
-/// The unit Chrome stores layout in, so edges that should meet are exactly equal.
+/// The unit layout is stored in, so edges that should meet are exactly equal.
 pub(crate) const LAYOUT_UNIT: (f32, f32) = (1.0 / 64.0, 1.0 / 64.0);
 
 /// Saved pre-rounding state so incremental cache reuse sees unrounded geometry. The fragment

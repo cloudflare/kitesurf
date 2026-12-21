@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! CSS declarations that legacy HTML attributes map to, following Chrome.
+//! CSS declarations that legacy HTML attributes map to.
 
 use markup5ever::{local_name, LocalName};
 

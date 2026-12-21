@@ -1972,7 +1972,7 @@ mod tests {
     }
 
     #[test]
-    fn ascii_question_and_hyphen_breaks_match_chrome_punctuation() {
+    fn ascii_question_and_hyphen_break_rules() {
         assert_eq!(line_break_opportunities("What?!"), Vec::new());
         assert_eq!(line_break_opportunities("aaa?)"), Vec::new());
         assert_eq!(line_break_opportunities("aaa?."), Vec::new());
@@ -1988,7 +1988,7 @@ mod tests {
     }
 
     #[test]
-    fn ascii_hyphen_and_opening_punctuation_breaks_match_chrome() {
+    fn ascii_hyphen_and_opening_punctuation_break_rules() {
         let hyphen_cases = [
             "aaa->bbb",
             "aaa-<bbb",

@@ -2631,7 +2631,7 @@ fn collapsed_v_extent(
     (y0 - top, y1 + bottom)
 }
 
-// Half-pixel edges go to the lower pixel, so odd-width borders split as Chrome splits them.
+// Half-pixel edges go to the lower pixel, so an odd-width border gives its extra pixel to one side.
 fn snap_collapsed_edge(value: f32) -> f32 {
     ((value * 64.0).round() / 64.0 - 0.5).ceil()
 }

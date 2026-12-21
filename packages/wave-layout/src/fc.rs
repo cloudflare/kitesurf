@@ -29,7 +29,7 @@ use crate::style_extract::{
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 
 const MAX_FLEX_SCRATCH_DEPTH: usize = 16;
-const SYMBOL_MARKER_GAP: f32 = 8.0; // Chrome's 7px marker padding plus one.
+const SYMBOL_MARKER_GAP: f32 = 8.0; // A 7px marker padding plus one.
 const DISCLOSURE_MARKER_EM: f32 = 0.66;
 pub(crate) const CACHE_FLAG_EVICTED: u32 = 1;
 pub(crate) const CACHE_FLAG_SHAPED: u32 = 2;
@@ -809,7 +809,7 @@ struct MarkerLine {
 }
 
 /// The line box of an outside marker on the block axis: the extent above its baseline, which is
-/// central in vertical text, and its size. Chrome merges it into the first line of the item.
+/// central in vertical text, and its size. It merges into the first line of the item.
 #[derive(Clone, Copy, Default)]
 struct MarkerStrut {
     ascent: f32,
@@ -842,7 +842,7 @@ fn content_origin(
     }
 }
 
-/// Distance before the content edge and inline size of the box Chrome draws a symbol in. The
+/// Distance before the content edge and inline size of the box a symbol is drawn in. The
 /// glyph is centred there because fonts disagree on a bullet's advance and side bearings.
 fn symbol_marker_box(
     style: &BoxStyle,

@@ -2566,7 +2566,7 @@ fn inset_text_box(control: PhysicalRect) -> PhysicalRect {
     )
 }
 
-/// The chevron that marks a dropdown, placed and sized as in Chrome.
+/// The chevron that marks a dropdown.
 fn paint_select_arrow<S: PaintSink>(sink: &mut S, control: PhysicalRect, color: Rgba8) {
     let center_x = f64::from(control.x + control.width - 9.5);
     let center_y = f64::from(control.y + control.height * 0.5);

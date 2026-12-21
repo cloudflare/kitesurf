@@ -3484,7 +3484,7 @@ pub(crate) fn style_font_metrics(fonts: &wave_text::fonts::FontRegistry, style: 
     let id = resolve_style_font(fonts, style, None).map(|resolved| resolved.id);
     rounded_metrics(fonts, id, style.font_size)
 }
-/// Font metrics with a whole-pixel ascent and descent, which Chrome uses for all line layout.
+/// Font metrics with a whole-pixel ascent and descent, for all line layout.
 fn rounded_metrics(fonts: &wave_text::fonts::FontRegistry, font: Option<FontId>, font_size: f32) -> wave_text::fonts::FontMetrics {
     let mut metrics = font
         .and_then(|id| fonts.metrics(id, font_size))

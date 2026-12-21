@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Boxes at fractional positions paint on whole pixels, as in Chrome 159.
+//! Boxes at fractional positions paint on whole pixels.
 
 use crate::paint::screenshot::{paint_document_to_image, ImageFormat};
 use crate::DomHandle;

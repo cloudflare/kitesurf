@@ -2368,7 +2368,7 @@ mod tests {
     }
 
     #[test]
-    fn oblique_request_matching_follows_chrome_order() {
+    fn oblique_requests_rank_italic_and_normal_faces() {
         let style = style_match_score;
         assert!(style(Oblique(14.0), Italic) < style(Oblique(14.0), Oblique(10.0)));
         assert!(style(Oblique(5.0), Normal) < style(Oblique(5.0), Oblique(10.0)));

@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Boxes beside floats and against the initial containing block, where Chrome 159 puts them.
+//! Boxes beside floats and against the initial containing block.
 
 use crate::DomHandle;
 

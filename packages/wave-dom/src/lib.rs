@@ -7778,7 +7778,7 @@ mod tests {
     }
 
     #[test]
-    fn chrome_159_static_prefs_are_enabled() {
+    fn static_prefs_are_enabled() {
         let _ = Document::new();
         let prefs = [
             "layout.css.writing-mode.enabled",
@@ -8198,7 +8198,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_bidi_ua_rules_match_chrome() {
+    fn unicode_bidi_ua_rules_isolate_the_expected_elements() {
         use style::values::computed::UnicodeBidi;
         let mut doc = Document::from_html(
             "<!doctype html><html><body>\

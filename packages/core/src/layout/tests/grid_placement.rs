@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Grid items take the cells Chrome gives them. Expected values were measured in Chrome 159.
+//! The cells that grid items take, whether their lines are given or found automatically.
 
 use crate::DomHandle;
 

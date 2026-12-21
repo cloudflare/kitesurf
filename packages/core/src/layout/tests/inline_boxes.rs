@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Inline box geometry and `vertical-align`, with the values Chrome 159 gives in the same font.
+//! Inline box geometry and `vertical-align`.
 
 use crate::DomHandle;
 
