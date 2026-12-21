@@ -130,6 +130,23 @@ pub(crate) fn raw_fragment_to_viewport(
     frag_id: FragmentId,
     scroll: Option<&ScrollState>,
 ) -> Option<Mat> {
+    fragment_to_viewport_inner(tree, frag_id, scroll, false)
+}
+
+pub(crate) fn fragment_to_viewport(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: Option<&ScrollState>,
+) -> Option<Mat> {
+    fragment_to_viewport_inner(tree, frag_id, scroll, true)
+}
+
+fn fragment_to_viewport_inner(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: Option<&ScrollState>,
+    apply_sticky: bool,
+) -> Option<Mat> {
     let mut m = IDENTITY;
     let mut current = Some(frag_id);
     let mut fixed_below = false;
@@ -138,54 +155,65 @@ pub(crate) fn raw_fragment_to_viewport(
         if fragment.is_fixed_position() {
             fixed_below = true;
         }
-        if let Some(transform) = tree.transform(id) {
-            let origin = tree.transform_origin_pct(id);
-            let ox = fragment.border_rect.width * origin[0];
-            let oy = fragment.border_rect.height * origin[1];
-            m = mat_mul(transform_about(transform, ox, oy), m);
-        }
+        m = apply_fragment_transform(tree, id, fragment.border_rect, m);
+        let shift = step_sticky_shift(tree, id, fragment, scroll, apply_sticky);
         m = mat_mul(
-            mat_translate(fragment.border_rect.x, fragment.border_rect.y),
+            mat_translate(
+                fragment.border_rect.x + shift.x,
+                fragment.border_rect.y + shift.y,
+            ),
             m,
         );
         if id == frag_id && tree.root() == Some(id) && !fixed_below {
-            if let Some(scroll) = scroll {
-                let offset = scroll.get(id);
-                m = mat_mul(mat_translate(-offset.x, -offset.y), m);
-            }
+            m = apply_scroll_translate(m, scroll, id);
         }
         current = fragment.parent;
-        if let (Some(scroll), Some(parent_id)) = (scroll, current) {
+        if let Some(parent_id) = current {
             let parent = tree.get(parent_id)?;
             if (parent.clips_overflow() || tree.root() == Some(parent_id)) && !fixed_below {
-                let offset = scroll.get(parent_id);
-                m = mat_mul(mat_translate(-offset.x, -offset.y), m);
+                m = apply_scroll_translate(m, scroll, parent_id);
             }
         }
     }
     Some(m)
 }
 
-pub(crate) fn fragment_to_viewport(
+fn apply_fragment_transform(
     tree: &FragmentTree,
-    frag_id: FragmentId,
+    id: FragmentId,
+    border_rect: PhysicalRect,
+    m: Mat,
+) -> Mat {
+    let Some(transform) = tree.transform(id) else {
+        return m;
+    };
+    let origin = tree.transform_origin_pct(id);
+    let ox = border_rect.width * origin[0];
+    let oy = border_rect.height * origin[1];
+    mat_mul(transform_about(transform, ox, oy), m)
+}
+
+fn step_sticky_shift(
+    tree: &FragmentTree,
+    id: FragmentId,
+    fragment: &crate::fragment::Fragment,
     scroll: Option<&ScrollState>,
-) -> Option<Mat> {
-    let mut m = raw_fragment_to_viewport(tree, frag_id, scroll)?;
-    if let Some(scroll) = scroll {
-        let mut current = Some(frag_id);
-        while let Some(id) = current {
-            let fragment = tree.get(id)?;
-            if matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
-                let shift = sticky_offset(tree, id, scroll).unwrap_or_default();
-                if shift.x != 0.0 || shift.y != 0.0 {
-                    m = mat_mul(mat_translate(shift.x, shift.y), m);
-                }
-            }
-            current = fragment.parent;
-        }
+    apply_sticky: bool,
+) -> PhysicalPoint {
+    if !apply_sticky || !matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
+        return PhysicalPoint::default();
     }
-    Some(m)
+    scroll
+        .and_then(|state| sticky_offset(tree, id, state))
+        .unwrap_or_default()
+}
+
+fn apply_scroll_translate(m: Mat, scroll: Option<&ScrollState>, id: FragmentId) -> Mat {
+    let Some(scroll) = scroll else {
+        return m;
+    };
+    let offset = scroll.get(id);
+    mat_mul(mat_translate(-offset.x, -offset.y), m)
 }
 
 fn layout_origin(tree: &FragmentTree, frag_id: FragmentId) -> Option<(f32, f32)> {
@@ -684,12 +712,17 @@ fn sticky_layout_shift(
     Some(total)
 }
 
+fn layout_point(tree: &FragmentTree, frag_id: FragmentId) -> Option<PhysicalPoint> {
+    let (x, y) = layout_origin(tree, frag_id)?;
+    Some(point(x, y))
+}
+
 fn sticky_static_origin(
     tree: &FragmentTree,
     frag_id: FragmentId,
     scroll: &ScrollState,
 ) -> Option<PhysicalPoint> {
-    let mut static_origin = origin(tree, frag_id, None)?;
+    let mut static_origin = layout_point(tree, frag_id)?;
     let shift = sticky_layout_shift(tree, frag_id, scroll, false)?;
     static_origin.x += shift.x;
     static_origin.y += shift.y;
@@ -711,6 +744,9 @@ fn sticky_axis_container(
         let fragment = tree.get(id)?;
         if fragment.clips_overflow() {
             return Some(id);
+        }
+        if fragment.is_fixed_position() {
+            return tree.root();
         }
         current = fragment.parent;
     }
@@ -753,25 +789,35 @@ fn sticky_axis_port(
     horizontal: bool,
 ) -> Option<(f32, f32)> {
     let frame = tree.get(container)?;
-    let mut base = origin(tree, container, None)?;
+    let mut base = layout_point(tree, container)?;
     if container != frag_id {
         let shift = sticky_layout_shift(tree, container, scroll, true).unwrap_or_default();
         base.x += shift.x;
         base.y += shift.y;
     }
     let border = frame.border(tree);
+    let use_padding = tree.root() != Some(container) && frame.clips_overflow();
+    let padding = if use_padding {
+        frame.padding(tree)
+    } else {
+        crate::geometry::PhysicalEdges::default()
+    };
     let offset = if fixed_ancestor_before(tree, frag_id, container) {
         PhysicalPoint::default()
     } else {
         scroll.get(container)
     };
     if horizontal {
-        let start = base.x + border.left + offset.x;
-        let size = (frame.border_rect.width - border.left - border.right).max(0.0);
+        let start = base.x + border.left + padding.left + offset.x;
+        let size =
+            (frame.border_rect.width - border.left - border.right - padding.left - padding.right)
+                .max(0.0);
         Some((start, size))
     } else {
-        let start = base.y + border.top + offset.y;
-        let size = (frame.border_rect.height - border.top - border.bottom).max(0.0);
+        let start = base.y + border.top + padding.top + offset.y;
+        let size =
+            (frame.border_rect.height - border.top - border.bottom - padding.top - padding.bottom)
+                .max(0.0);
         Some((start, size))
     }
 }
@@ -793,30 +839,48 @@ fn sticky_containing_block(
             .or(constraint.containing_block_fragment)
     };
     let Some(cb_id) = cb_id else {
-        return Some(constraint.containing_block);
+        return Some(inset_by_sticky_margins(
+            sticky_fragment,
+            tree,
+            constraint.containing_block,
+        ));
     };
     let fragment = tree.get(cb_id)?;
-    let matrix = raw_fragment_to_viewport(tree, cb_id, None)?;
-    let local = rect(
-        0.0,
-        0.0,
+    let base = layout_point(tree, cb_id)?;
+    let shift = sticky_layout_shift(tree, cb_id, scroll, true)?;
+    let border = rect(
+        base.x + shift.x,
+        base.y + shift.y,
         fragment.border_rect.width,
         fragment.border_rect.height,
     );
-    let mut border = transform_local_rect(matrix, local);
-    let shift = sticky_layout_shift(tree, cb_id, scroll, true)?;
-    border.x += shift.x;
-    border.y += shift.y;
-    let edges = fragment.border(tree);
-    if fragment.clips_overflow() {
-        return Some(scroll_container_content_rect(tree, cb_id, border));
-    }
-    Some(rect(
-        border.x + edges.left,
-        border.y + edges.top,
-        (border.width - edges.left - edges.right).max(0.0),
-        (border.height - edges.top - edges.bottom).max(0.0),
-    ))
+    let cb = if fragment.clips_overflow() {
+        scroll_container_content_rect(tree, cb_id, border)
+    } else {
+        let edges = fragment.border(tree);
+        let padding = fragment.padding(tree);
+        rect(
+            border.x + edges.left + padding.left,
+            border.y + edges.top + padding.top,
+            (border.width - edges.left - edges.right - padding.left - padding.right).max(0.0),
+            (border.height - edges.top - edges.bottom - padding.top - padding.bottom).max(0.0),
+        )
+    };
+    Some(inset_by_sticky_margins(sticky_fragment, tree, cb))
+}
+
+fn inset_by_sticky_margins(
+    sticky_fragment: &crate::fragment::Fragment,
+    tree: &FragmentTree,
+    cb: PhysicalRect,
+) -> PhysicalRect {
+    let margin = sticky_fragment.margin(tree);
+    rect(
+        cb.x + margin.left,
+        cb.y + margin.top,
+        (cb.width - margin.left - margin.right).max(0.0),
+        (cb.height - margin.top - margin.bottom).max(0.0),
+    )
 }
 
 fn scroll_container_content_rect(
@@ -844,12 +908,30 @@ fn scroll_container_content_rect(
     } else {
         content_h
     };
-    rect(
-        border.x + edges.left + padding.left,
-        border.y + edges.top + padding.top,
-        overflow_w,
-        overflow_h,
-    )
+    let (min_x, min_y) = child_min_origin(tree, cb_id);
+    let origin_x = if min_x < 0.0 {
+        border.x + min_x
+    } else {
+        border.x + edges.left + padding.left
+    };
+    let origin_y = if min_y < 0.0 {
+        border.y + min_y
+    } else {
+        border.y + edges.top + padding.top
+    };
+    rect(origin_x, origin_y, overflow_w, overflow_h)
+}
+
+fn child_min_origin(tree: &FragmentTree, parent: FragmentId) -> (f32, f32) {
+    let mut min_x = 0.0f32;
+    let mut min_y = 0.0f32;
+    for child in tree.children(parent) {
+        if let Some(frag) = tree.get(child) {
+            min_x = min_x.min(frag.border_rect.x);
+            min_y = min_y.min(frag.border_rect.y);
+        }
+    }
+    (min_x, min_y)
 }
 
 /// Resolve a sticky node's insets against its per-axis scrollport before
@@ -866,11 +948,11 @@ pub fn sticky_raw_insets(
         return None;
     };
     let constraint = tree.sticky(index)?;
-    let vertical = constraint.scroll_container_fragment;
+    let vertical = sticky_axis_container(tree, frag_id, constraint.scroll_container_fragment);
     let horizontal = if fragment.is_table_part() {
         vertical
     } else {
-        constraint.containing_block_fragment.or(vertical)
+        sticky_axis_container(tree, frag_id, constraint.containing_block_fragment).or(vertical)
     };
     let cb = constraint.containing_block;
     let port_w = sticky_scrollport_size(tree, horizontal, true, cb.width.max(0.0), viewport);
@@ -923,10 +1005,11 @@ fn sticky_scrollport_size(
         return Some(fallback);
     }
     let border = fragment.border(tree);
+    let padding = fragment.padding(tree);
     let size = if horizontal {
-        fragment.border_rect.width - border.left - border.right
+        fragment.border_rect.width - border.left - border.right - padding.left - padding.right
     } else {
-        fragment.border_rect.height - border.top - border.bottom
+        fragment.border_rect.height - border.top - border.bottom - padding.top - padding.bottom
     };
     Some(if size > 0.0 { size } else { fallback })
 }
@@ -1502,5 +1585,83 @@ mod tests {
         let hit = |x: f32, y: f32| hit_test(&tree, point(x, y), &scroll).map(|r| r.node_id);
         assert_eq!(hit(20.0, 20.0), Some(Some(node(2))));
         assert_eq!(hit(40.0, 40.0), Some(Some(node(0))));
+    }
+
+    #[test]
+    fn sticky_respects_own_margins_scroller_padding_and_transforms() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 800.0, 600.0));
+        let scroller = add(&mut tree, Some(1), rect(0.0, 0.0, 100.0, 240.0));
+        edit(&mut tree, scroller).set_clips_overflow(true);
+        tree.set_padding(
+            scroller,
+            PhysicalEdges {
+                top: 20.0,
+                right: 0.0,
+                bottom: 20.0,
+                left: 0.0,
+            },
+        );
+        let container = add(&mut tree, Some(2), rect(0.0, 120.0, 100.0, 300.0));
+        let sticky = add(&mut tree, Some(3), rect(0.0, 115.0, 100.0, 100.0));
+        tree.set_margin(
+            sticky,
+            PhysicalEdges {
+                top: 15.0,
+                right: 15.0,
+                bottom: 15.0,
+                left: 15.0,
+            },
+        );
+        let index = tree.push_sticky(StickyConstraint {
+            top: Some(0.0),
+            containing_block: rect(0.0, 120.0, 100.0, 300.0),
+            containing_block_fragment: Some(scroller),
+            scroll_container_fragment: Some(scroller),
+            ..Default::default()
+        });
+        edit(&mut tree, sticky).set_payload(FragmentPayload::Sticky(index));
+        tree.append_child(root, scroller);
+        tree.append_child(scroller, container);
+        tree.append_child(container, sticky);
+        tree.set_root(root);
+
+        let mut scroll = ScrollState::default();
+        scroll.set(scroller, point(0.0, 315.0));
+        assert_eq!(
+            compute_sticky_offset(&tree, sticky, &scroll),
+            point(0.0, 70.0)
+        );
+
+        tree.set_transform(
+            container,
+            Some([1.0, 0.0, 0.0, 1.0, 0.0, 100.0]),
+            [0.5, 0.5],
+        );
+        assert_eq!(
+            compute_sticky_offset(&tree, sticky, &scroll),
+            point(0.0, 70.0)
+        );
+        assert_eq!(
+            absolute_border_rect(&tree, sticky, &scroll),
+            Some(rect(0.0, 90.0, 100.0, 100.0))
+        );
+
+        let raw = sticky_raw_insets(
+            &tree,
+            node(3),
+            [
+                LengthPctAuto::Percent(0.1),
+                LengthPctAuto::Auto,
+                LengthPctAuto::Auto,
+                LengthPctAuto::Percent(0.25),
+            ],
+            PhysicalSize {
+                width: 800.0,
+                height: 600.0,
+            },
+        )
+        .expect("raw insets");
+        assert_eq!(raw, [Some(20.0), None, None, Some(25.0)]);
     }
 }

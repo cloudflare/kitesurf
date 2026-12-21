@@ -7,7 +7,7 @@
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::fragment::{Fragment, FragmentTree};
 use crate::style_extract::{BreakValue, FlexDirection};
-use crate::FragmentId;
+use crate::{BoxId, FragmentId};
 
 const EPSILON: f32 = 1e-4;
 
@@ -93,36 +93,43 @@ fn plan(page_height: f32, pages: Vec<PageSlice>) -> FragmentationPlan {
 fn collect_breaks(boxes: &BoxTree, fragments: &FragmentTree) -> Option<BreakInfo> {
     let root = fragments.root()?;
     let mut info = BreakInfo::default();
-    let mut stack = vec![(root, None::<usize>, 0.0f32, 0.0f32)];
+    let mut stack = vec![(root, None::<usize>, 0.0f32, false)];
     for _ in 0..fragments.len() {
-        let Some((id, table_idx, parent_x, parent_y)) = stack.pop() else {
+        let Some((id, table_idx, parent_y, in_row_flex)) = stack.pop() else {
             break;
         };
         let fragment = fragments.get(id)?;
-        let (next_table, abs_top, abs_left) = visit_fragment(
-            boxes, fragments, id, fragment, table_idx, parent_x, parent_y, &mut info,
+        let (next_table, abs_top, child_in_row_flex) = visit_fragment(
+            boxes,
+            fragments,
+            id,
+            fragment,
+            table_idx,
+            parent_y,
+            in_row_flex,
+            &mut info,
         );
         let children: Vec<FragmentId> = fragments.children(id).collect();
         for child in children.into_iter().rev() {
-            stack.push((child, next_table, abs_left, abs_top));
+            stack.push((child, next_table, abs_top, child_in_row_flex));
         }
     }
     Some(info)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visit_fragment(
     boxes: &BoxTree,
     fragments: &FragmentTree,
     id: FragmentId,
     fragment: &Fragment,
     table_idx: Option<usize>,
-    parent_x: f32,
     parent_y: f32,
+    in_row_flex: bool,
     info: &mut BreakInfo,
-) -> (Option<usize>, f32, f32) {
+) -> (Option<usize>, f32, bool) {
     let node = boxes.get(fragment.box_id);
     let kind = node.map_or(BoxKind::Block, |item| item.kind);
-    let start_x = parent_x + fragment.border_rect.x;
     let start = parent_y + fragment.border_rect.y;
     let end = start + fragment.border_rect.height;
     info.include(start, end);
@@ -154,12 +161,15 @@ fn visit_fragment(
         info.avoid.push(avoid_span(y0, y1));
     }
     let has_height = end > start + EPSILON;
+    let row_flex = is_row_flex(boxes, fragment.box_id);
     if let Some(style) = node.map(|item| boxes.style_by_id(item.style_id)) {
-        if is_forced(style.break_before) && start.is_finite() {
-            info.forced.push(start);
-        }
-        if is_forced(style.break_after) && end.is_finite() {
-            info.forced.push(end);
+        if !in_row_flex && !row_flex {
+            if is_forced(style.break_before) && start.is_finite() {
+                info.forced.push(start);
+            }
+            if is_forced(style.break_after) && end.is_finite() {
+                info.forced.push(end);
+            }
         }
         if style.break_inside == BreakValue::Avoid && has_height {
             info.avoid.push(avoid_span(start, end));
@@ -168,32 +178,48 @@ fn visit_fragment(
     if kind == BoxKind::Replaced && has_height {
         info.avoid.push(avoid_span(start, end));
     }
-    if kind == BoxKind::Flex {
-        propagate_flex_line_breaks(boxes, fragments, id, start, info);
+    if !in_row_flex && row_flex {
+        let (before, after) = collect_row_flex_breaks(boxes, fragments, id, start, info);
+        if before && start.is_finite() {
+            info.forced.push(start);
+        }
+        if after && end.is_finite() {
+            info.forced.push(end);
+        }
     }
-    (next_table, start, start_x)
+    (next_table, start, row_flex)
 }
 
-fn propagate_flex_line_breaks(
+fn is_row_flex(boxes: &BoxTree, box_id: BoxId) -> bool {
+    let Some(node) = boxes.get(box_id) else {
+        return false;
+    };
+    if node.kind != BoxKind::Flex {
+        return false;
+    }
+    let style = boxes.style_by_id(node.style_id);
+    matches!(
+        style.flex_direction,
+        FlexDirection::Row | FlexDirection::RowReverse
+    )
+}
+
+fn collect_row_flex_breaks(
     boxes: &BoxTree,
     fragments: &FragmentTree,
     flex_id: FragmentId,
     origin_y: f32,
     info: &mut BreakInfo,
-) {
+) -> (bool, bool) {
     let Some(flex) = fragments.get(flex_id) else {
-        return;
+        return (false, false);
     };
     let Some(node) = boxes.get(flex.box_id) else {
-        return;
+        return (false, false);
     };
     let style = boxes.style_by_id(node.style_id);
-    if !matches!(
-        style.flex_direction,
-        FlexDirection::Row | FlexDirection::RowReverse
-    ) {
-        return;
-    }
+    let mut prop_before = is_forced(style.break_before);
+    let mut prop_after = is_forced(style.break_after);
     let mut items: Vec<(f32, f32, bool, bool)> = Vec::new();
     for child_id in fragments.children(flex_id) {
         let Some(child) = fragments.get(child_id) else {
@@ -202,16 +228,41 @@ fn propagate_flex_line_breaks(
         let Some(child_node) = boxes.get(child.box_id) else {
             continue;
         };
-        let child_style = boxes.style_by_id(child_node.style_id);
         let top = origin_y + child.border_rect.y;
         let bottom = top + child.border_rect.height;
-        let before = is_forced(child_style.break_before);
-        let after = is_forced(child_style.break_after);
+        let (before, after) = if is_row_flex(boxes, child.box_id) {
+            collect_row_flex_breaks(boxes, fragments, child_id, top, info)
+        } else {
+            let child_style = boxes.style_by_id(child_node.style_id);
+            (
+                is_forced(child_style.break_before),
+                is_forced(child_style.break_after),
+            )
+        };
         items.push((top, bottom, before, after));
     }
-    if items.is_empty() {
-        return;
+    let lines = group_flex_lines(items);
+    let last = lines.len().saturating_sub(1);
+    for (index, (line_top, line_bottom, has_before, has_after)) in lines.into_iter().enumerate() {
+        if has_before {
+            if index == 0 {
+                prop_before = true;
+            } else if line_top.is_finite() {
+                info.forced.push(line_top);
+            }
+        }
+        if has_after {
+            if index == last {
+                prop_after = true;
+            } else if line_bottom.is_finite() {
+                info.forced.push(line_bottom);
+            }
+        }
     }
+    (prop_before, prop_after)
+}
+
+fn group_flex_lines(mut items: Vec<(f32, f32, bool, bool)>) -> Vec<(f32, f32, bool, bool)> {
     items.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut lines: Vec<(f32, f32, bool, bool)> = Vec::new();
     let mut index = 0usize;
@@ -221,7 +272,9 @@ fn propagate_flex_line_breaks(
         let mut has_before = items[index].2;
         let mut has_after = items[index].3;
         let mut next = index + 1;
-        while next < items.len() && (items[next].0 - line_top).abs() <= 0.5 {
+        while next < items.len()
+            && (items[next].0 < line_bottom - EPSILON || (items[next].0 - line_top).abs() <= 0.5)
+        {
             line_bottom = line_bottom.max(items[next].1);
             has_before |= items[next].2;
             has_after |= items[next].3;
@@ -230,21 +283,7 @@ fn propagate_flex_line_breaks(
         lines.push((line_top, line_bottom, has_before, has_after));
         index = next;
     }
-    let last = lines.len().saturating_sub(1);
-    let flex_bottom = origin_y + flex.border_rect.height;
-    for (index, (line_top, line_bottom, has_before, has_after)) in lines.into_iter().enumerate() {
-        if has_before {
-            info.forced
-                .push(if index == 0 { origin_y } else { line_top });
-        }
-        if has_after {
-            info.forced.push(if index == last {
-                flex_bottom
-            } else {
-                line_bottom
-            });
-        }
-    }
+    lines
 }
 
 fn avoid_span(start: f32, end: f32) -> AvoidSpan {
@@ -518,5 +557,28 @@ mod tests {
         assert_eq!(paginate_fragment_tree(&doc.0, &doc.1, -10.0).pages.len(), 1);
         let empty = paginate_fragment_tree(&BoxTree::new(), &FragmentTree::new(), 100.0);
         assert!(empty.pages.is_empty());
+    }
+
+    #[test]
+    fn nested_row_flex_propagates_item_breaks_without_border_slivers() {
+        let mut doc = Doc::new(260.0);
+        let auto = BreakValue::Auto;
+        let before = breaks(BreakValue::Page, auto, auto);
+        let after = breaks(auto, BreakValue::Page, auto);
+        doc.add_under(doc.2, BoxKind::Block, BoxStyle::default(), 0.0, 20.0);
+        let outer = doc.add_under(doc.2, BoxKind::Flex, BoxStyle::default(), 20.0, 220.0);
+        let nested_a = doc.add_under(outer, BoxKind::Flex, BoxStyle::default(), 10.0, 100.0);
+        doc.add_under(nested_a, BoxKind::Block, BoxStyle::default(), 4.0, 46.0);
+        doc.add_under(nested_a, BoxKind::Block, BoxStyle::default(), 4.0, 46.0);
+        doc.add_under(nested_a, BoxKind::Block, after, 50.0, 46.0);
+        doc.add_under(nested_a, BoxKind::Block, BoxStyle::default(), 50.0, 46.0);
+        let nested_b = doc.add_under(outer, BoxKind::Flex, BoxStyle::default(), 110.0, 100.0);
+        doc.add_under(nested_b, BoxKind::Block, before, 4.0, 46.0);
+        doc.add_under(nested_b, BoxKind::Block, BoxStyle::default(), 4.0, 46.0);
+        doc.add_under(nested_b, BoxKind::Block, BoxStyle::default(), 50.0, 46.0);
+        doc.add_under(nested_b, BoxKind::Block, BoxStyle::default(), 50.0, 46.0);
+        doc.add_under(doc.2, BoxKind::Block, BoxStyle::default(), 240.0, 20.0);
+        let plan = paginate_fragment_tree(&doc.0, &doc.1, 500.0);
+        assert_pages(&plan, &[(0.0, 130.0), (130.0, 260.0)]);
     }
 }

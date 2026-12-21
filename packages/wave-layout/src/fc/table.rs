@@ -205,7 +205,7 @@ fn horizontal_order(side: usize) -> u32 { if side == 0 { 0 } else { 1 } }
 #[rustfmt::skip]
 fn vertical_order(dir: Direction, side: usize) -> u32 {
     match (dir, side) {
-        (Direction::Ltr, 3) | (Direction::Rtl, 1) => 0,
+        (Direction::Ltr, 1) | (Direction::Rtl, 3) => 0,
         _ => 1,
     }
 }
@@ -1300,6 +1300,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
             let row_origin = parts.row_origins[r];
             let mut row_baseline = 0.0f32;
             let mut has_baseline = false;
+            let mut has_content_baseline = false;
             for &idx in &row_cells[r] {
                 let cell = laid[idx].cell;
                 let visible = cell_visible(&st, &cell);
@@ -1343,10 +1344,12 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let va = style_of(boxes, cell.box_id).map_or(VerticalAlign::Baseline, |s| s.vertical_align);
                 if visible && baseline_aligned(va) {
                     let baseline = cell_baseline(
-                        run.ctx.fragments, frag, cell_heights[idx], laid[idx].padding, laid[idx].border,
+                        run.ctx.fragments, frag, laid[idx].natural, laid[idx].padding, laid[idx].border,
                     );
                     row_baseline = row_baseline.max(baseline);
                     has_baseline = true;
+                    let has_line = run.ctx.fragments.get(frag).and_then(|f| f.first_baseline()).is_some();
+                    has_content_baseline |= has_line || laid[idx].natural > cell_pb + 1e-4;
                 }
                 run.ctx.fragments.append_child(row_frag.unwrap_or(grid_frag), frag);
                 if visible {
@@ -1357,7 +1360,8 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let row_y = row_y_positions.get(r).copied().unwrap_or(grid_top + sy);
                 let row_h = rows.get(r).copied().unwrap_or(0.0);
                 table_baseline = row_table_baseline(
-                    &row_cells[r], &laid, &cell_rects, &st, row_y, row_h, has_baseline, row_baseline,
+                    &row_cells[r], &laid, &cell_rects, &st, row_y, row_h,
+                    has_baseline && has_content_baseline, row_baseline,
                 );
             }
             for &idx in &row_cells[r] {
@@ -1368,7 +1372,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let cell_content_h = (h - cell_pb).max(0.0);
                 let va = style_of(boxes, cell.box_id).map_or(VerticalAlign::Baseline, |s| s.vertical_align);
                 let baseline = cell_baseline(
-                    run.ctx.fragments, frag, h, laid[idx].padding, laid[idx].border,
+                    run.ctx.fragments, frag, laid[idx].natural, laid[idx].padding, laid[idx].border,
                 );
                 apply_cell_vertical_align(run.ctx, frag, va, cell_content_h, laid[idx].natural, cell_pb, row_baseline, baseline);
             }
@@ -1400,10 +1404,6 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         }
         row_idx = end;
     }
-    if let Some(fragment) = run.ctx.fragments.get_mut(table_frag) {
-        fragment.set_first_baseline(table_baseline);
-        fragment.set_last_baseline(table_baseline);
-    }
     let grid_border_bottom = grid_border_top + grid_border_h;
     let height = grid_border_bottom + bottom_total;
     place_captions(run.ctx, table_frag, &top_caps, 0.0, 0.0);
@@ -1420,6 +1420,14 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     } else {
         (border_box_width, height)
     };
+    // Empty or rowless inline-tables synthesize baseline at bottom margin edge (CSS 2.1 §10.8.1).
+    let final_baseline = table_baseline.or_else(|| {
+        (style.display == DisplayMode::InlineTable).then(|| (final_height + margin[2]).max(0.0))
+    });
+    if let Some(fragment) = run.ctx.fragments.get_mut(table_frag) {
+        fragment.set_first_baseline(final_baseline);
+        fragment.set_last_baseline(final_baseline);
+    }
     let (phys_width, phys_height) = if vertical { (final_height, final_width) } else { (final_width, final_height) };
     let mut r = rect(0.0, 0.0, phys_width, phys_height);
     if is_root {
@@ -2092,12 +2100,12 @@ fn apply_cell_vertical_align(
 fn cell_baseline(
     fragments: &crate::fragment::FragmentTree,
     frag: FragmentId,
-    height: f32,
+    natural_height: f32,
     padding: E4,
     border: E4,
 ) -> f32 {
     fragments.get(frag).and_then(|f| f.first_baseline())
-        .unwrap_or_else(|| (height - border[2] - padding[2]).max(0.0))
+        .unwrap_or_else(|| (natural_height - border[2] - padding[2]).max(border[0] + padding[0]))
 }
 #[rustfmt::skip]
 fn caption_extra(style: &BoxStyle, basis: f32) -> f32 {
@@ -2924,5 +2932,42 @@ mod tests {
         let (frags, root) = layout(&tree, table);
         close(abs_rect(&frags, root, spanning).height, 30.0);
         close(abs_rect(&frags, root, table).height, 30.0);
+    }
+
+    #[test]
+    fn empty_sibling_cell_does_not_shift_baseline_text_cell() {
+        let mut tree = BoxTree::new();
+        let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
+            width: LengthPctAuto::Px(300.0), table_layout: TableLayoutMode::Fixed, ..BoxStyle::default()
+        });
+        let r = row(&mut tree, table, BoxStyle::default());
+        cell(&mut tree, r, BoxStyle::default(), 1, 1);
+        let mid = cell(&mut tree, r, BoxStyle { width: LengthPctAuto::Px(80.0), ..BoxStyle::default() }, 1, 1);
+        cell(&mut tree, r, BoxStyle::default(), 1, 1);
+        text(&mut tree, mid, "A01", BoxStyle { font_size: 20.0, line_height: Some(24.0), ..BoxStyle::default() });
+        let (frags, root) = layout(&tree, table);
+        let mid_frag = find(&frags, root, mid);
+        let line = frags.lines_for(mid_frag).first().expect("line");
+        close(line.rect.y, 0.0);
+        close(mid_frag.border_rect.height, 24.0);
+    }
+
+    #[test]
+    fn empty_inline_table_synthesizes_bottom_margin_baseline() {
+        let mut tree = BoxTree::new();
+        let style = BoxStyle {
+            display: DisplayMode::InlineTable,
+            width: LengthPctAuto::Px(50.0),
+            height: LengthPctAuto::Px(50.0),
+            border: [25.0, 25.0, 25.0, 25.0],
+            box_sizing: BoxSizing::ContentBox,
+            ..BoxStyle::default()
+        };
+        let table = add(&mut tree, None, BoxKind::Table, style);
+        let (frags, root) = layout(&tree, table);
+        let frag = find(&frags, root, table);
+        close(frag.border_rect.width, 100.0);
+        close(frag.border_rect.height, 100.0);
+        close(frag.first_baseline().expect("baseline"), 100.0);
     }
 }

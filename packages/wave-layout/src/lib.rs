@@ -32,6 +32,7 @@ use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, FragmentTree, LayoutCache};
 use crate::geometry::{Direction, LogicalSize, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query::ScrollState;
+use crate::style_extract::{FlexDirection, LengthPctAuto};
 
 const _: () = assert!(size_of::<BoxId>() == 4);
 const _: () = assert!(size_of::<Option<BoxId>>() == 4);
@@ -111,6 +112,7 @@ pub struct LayoutEngine {
     last_viewport: (f32, f32),
     last_quirks: bool,
     last_style_epoch: u32,
+    last_font_generation: u32,
     cache_hits: u32,
     cache_misses: u32,
     inline_keep_extent: Option<(f32, f32)>,
@@ -194,12 +196,18 @@ impl LayoutEngine {
             !self.has_laid_out || self.last_viewport != viewport_key || self.last_quirks != quirks;
         let style_epoch = doc.style_epoch();
         let style_epoch_changed = self.has_laid_out && style_epoch != self.last_style_epoch;
+        let font_generation = text.fonts.generation();
+        let font_generation_changed =
+            self.has_laid_out && font_generation != self.last_font_generation;
         self.capture_scroll_offsets();
         std::mem::swap(&mut self.fragments, &mut self.prev_fragments);
         self.round_backup.restore(&mut self.prev_fragments);
         self.fragments.clear();
-        let mut reuse_allowed = self.has_laid_out && !viewport_changed && !style_epoch_changed;
-        if style_epoch_changed {
+        let mut reuse_allowed = self.has_laid_out
+            && !viewport_changed
+            && !style_epoch_changed
+            && !font_generation_changed;
+        if style_epoch_changed || font_generation_changed {
             self.cache.clear();
         }
         if structural || viewport_changed || style_epoch_changed || self.boxes.root().is_none() {
@@ -218,6 +226,7 @@ impl LayoutEngine {
             self.prev_fragments.clear();
         }
         self.last_style_epoch = style_epoch;
+        self.last_font_generation = font_generation;
         self.cache_hits = 0;
         self.cache_misses = 0;
         let Some(root_box) = self.boxes.root() else {
@@ -259,6 +268,9 @@ impl LayoutEngine {
             grid,
             &mut self.round_backup,
         );
+        if self.round_grid.is_none() {
+            self.preserve_inline_subpixel_rects(root_frag);
+        }
         self.restore_scroll_offsets();
         self.cache_hits = hits;
         self.cache_misses = misses;
@@ -508,21 +520,24 @@ impl LayoutEngine {
             .and_then(|parent| self.boxes.get(parent.box_id))
             .map(|parent_node| parent_node.kind);
         let is_flex_or_grid_item = matches!(parent_kind, Some(BoxKind::Flex | BoxKind::Grid));
-        let parent_mode = parent_fragment
+        let (parent_mode, parent_dir) = parent_fragment
             .and_then(|parent| self.boxes.get(parent.box_id))
-            .map(|parent_node| self.boxes.style_by_id(parent_node.style_id).writing_mode)
-            .unwrap_or(mode);
+            .map(|parent_node| {
+                let st = self.boxes.style_by_id(parent_node.style_id);
+                (st.writing_mode, st.direction)
+            })
+            .unwrap_or((mode, dir));
+        let viewport = doc.viewport();
+        let viewport_phys = PhysicalSize {
+            width: viewport.width,
+            height: viewport.height,
+        };
         let parent_phys = fragment
             .parent
             .and_then(|parent| self.unrounded_content_size(parent))
-            .unwrap_or_else(|| {
-                let viewport = doc.viewport();
-                PhysicalSize {
-                    width: viewport.width,
-                    height: viewport.height,
-                }
-            });
+            .unwrap_or(viewport_phys);
         let parent_logical = parent_phys.to_logical(parent_mode);
+        let viewport_logical = viewport_phys.to_logical(mode);
         let parent_block_definite = fragment.parent.is_none()
             || fragment
                 .parent
@@ -551,11 +566,21 @@ impl LayoutEngine {
         } else {
             (parent_logical.inline, parent_logical.inline, None)
         };
-        let mut space =
-            ConstraintSpace::for_viewport(parent_phys.width, parent_phys.height, mode, dir, quirks);
+        let available_block = if parent_block_definite {
+            parent_logical.block
+        } else {
+            viewport_logical.block
+        };
+        let mut space = ConstraintSpace::for_viewport(
+            parent_phys.width,
+            parent_phys.height,
+            mode,
+            parent_dir,
+            quirks,
+        );
         space.available = LogicalSize {
             inline: available_inline,
-            block: parent_logical.block,
+            block: available_block,
         };
         space.pct_inline = Some(pct_inline);
         space.fixed_inline = Some(available_inline);
@@ -566,7 +591,10 @@ impl LayoutEngine {
         space.bfc_inline_offset = 0.0;
         space.bfc_container_inline = available_inline;
         space.fragmentainer_offset = 0.0;
-        space.keep_inline_band = band;
+        space.keep_inline_band = (
+            band.0.min(abs_y - 1.0),
+            band.1.max(abs_y + old_unrounded.height + 1.0),
+        );
         space.keep_inline_extent = None;
         space.abs_block_y = abs_y;
         let mut exclusions = ExclusionSpace::new();
@@ -596,7 +624,92 @@ impl LayoutEngine {
             old_unrounded,
             parent_origin,
         );
+        if self.round_grid.is_none() {
+            self.preserve_inline_subpixel_rects(old_id);
+        }
         true
+    }
+
+    // Keep subpixel line-baseline alignment on inline replaced elements and content-sized flex
+    // items, whose geometry comes from text shaping rather than explicit pixel lengths.
+    fn preserve_inline_subpixel_rects(&mut self, root: FragmentId) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            self.preserve_fragment_subpixel_rect(id);
+            let mut child = self.fragments.get(id).and_then(|f| f.first_child);
+            while let Some(child_id) = child {
+                stack.push(child_id);
+                child = self
+                    .fragments
+                    .get(child_id)
+                    .and_then(|node| node.next_sibling);
+            }
+        }
+    }
+
+    fn preserve_fragment_subpixel_rect(&mut self, id: FragmentId) {
+        let Some(fragment) = self.fragments.get(id).copied() else {
+            return;
+        };
+        let Some(node) = self.boxes.get(fragment.box_id) else {
+            return;
+        };
+        let parent_box = fragment
+            .parent
+            .and_then(|pid| self.fragments.get(pid))
+            .map(|parent| parent.box_id);
+        let parent_node = parent_box.and_then(|bid| self.boxes.get(bid));
+        if fragment.is_inline_level() && node.kind == BoxKind::Replaced {
+            let Some(unrounded) = self.round_backup.unrounded_rect(id) else {
+                return;
+            };
+            let vertical = parent_node.is_some_and(|p| {
+                self.boxes
+                    .style_by_id(p.style_id)
+                    .writing_mode
+                    .is_vertical()
+            });
+            if let Some(slot) = self.fragments.get_mut(id) {
+                if vertical {
+                    slot.border_rect.x = unrounded.x;
+                } else {
+                    slot.border_rect.y = unrounded.y;
+                }
+            }
+            return;
+        }
+        let Some(parent_node) = parent_node.filter(|p| p.kind == BoxKind::Flex) else {
+            return;
+        };
+        let parent_style = self.boxes.style_by_id(parent_node.style_id);
+        let style = self.boxes.style_by_id(node.style_id);
+        let flex_col = matches!(
+            parent_style.flex_direction,
+            FlexDirection::Column | FlexDirection::ColumnReverse
+        );
+        let main_size = if flex_col { style.height } else { style.width };
+        let auto_main = style.flex_basis.is_auto()
+            && style.flex_grow == 0.0
+            && matches!(
+                main_size,
+                LengthPctAuto::Auto
+                    | LengthPctAuto::MinContent
+                    | LengthPctAuto::MaxContent
+                    | LengthPctAuto::FitContent
+            );
+        if !auto_main {
+            return;
+        }
+        let Some(unrounded) = self.round_backup.unrounded_rect(id) else {
+            return;
+        };
+        if let Some(slot) = self.fragments.get_mut(id) {
+            if flex_col {
+                slot.border_rect.height = unrounded.height;
+            } else {
+                slot.border_rect.width = unrounded.width;
+            }
+        }
     }
 
     /// Number of cached subtree hits in the latest layout pass.
@@ -1065,7 +1178,7 @@ mod tests {
         let host = node_id(&doc, "host");
         let child = doc.create_element(
             markup5ever::LocalName::from("div"),
-            wave_dom::element::NamespaceId::None,
+            wave_dom::element::NamespaceId::Html,
             None,
         );
         let child_text = doc.create_text("new child");

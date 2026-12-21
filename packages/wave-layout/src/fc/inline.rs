@@ -220,10 +220,15 @@ struct Edge {
     level: u8,
     break_after: bool,
     start: bool,
+    rtl: bool,
     offset_x: f32,
     offset_y: f32,
     ascent: f32,
     descent: f32,
+}
+impl Edge {
+    #[inline]
+    fn is_line_left(self) -> bool { self.start != self.rtl }
 }
 #[derive(Clone, Copy)]
 struct RawText { node_id: Option<NodeId>, start: u32, len: u32, style_id: StyleId, is_ascii: bool, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, parent: ParentMetrics }
@@ -260,7 +265,7 @@ struct Part {
 #[derive(Clone, Copy)]
 struct TextAtom { part_start: u32, part_len: u16, trailing_width: f32, visible: bool, break_after: bool, mandatory: bool, conditional_hyphen: bool, break_metrics: (f32, f32) }
 #[derive(Clone, Copy)]
-struct Atomic { fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, valign: VerticalAlign, font_size: f32, line_height: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, break_after: bool, oof_start: u32, oof_end: u32, parent: ParentMetrics }
+struct Atomic { fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, break_after: bool, valign: VerticalAlign, font_size: f32, line_height: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, oof_start: u32, oof_end: u32, parent: ParentMetrics }
 #[derive(Clone, Copy)]
 enum Item { Text(TextAtom), Edge(Edge), Pending(BoxId, Option<NodeId>), Atomic(Atomic), Oof(BoxId, bool, Option<NodeId>), OofBlock(BoxId, bool, Option<NodeId>) }
 
@@ -1383,7 +1388,15 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                 let style = fallback.as_ref().unwrap_or_else(|| boxes.style_by_id(text.style_id));
                 let language = node_language(doc, text.node_id);
                 let ja_zh_locale = lang_is_ja_zh_text(language);
-                shape_text(text, style, fonts, shaper, s, advance_only, available, ja_zh_locale, language);
+                let cfg = LineBreakConfig {
+                    word_break: style.word_break,
+                    overflow_wrap: style.overflow_wrap,
+                    line_break: style.line_break,
+                    white_space: style.white_space,
+                    ja_zh_locale,
+                };
+                let boundary_break = boundary_break_after(&s.raw, ri, &s.collapsed_buf, cfg);
+                shape_text(text, style, fonts, shaper, s, advance_only, available, ja_zh_locale, language, boundary_break);
             }
             Raw::Bidi { start, len, style_id } => {
                 let is_vertical = style_by_id(boxes, &s.dom_styles, style_id).writing_mode.is_vertical();
@@ -1448,6 +1461,60 @@ fn lang_is_ja_zh(doc: Option<&wave_dom::Document>, node_id: Option<NodeId>) -> b
     lang_is_ja_zh_text(node_language(doc, node_id))
 }
 
+fn next_raw_text_after(raw: &[Raw], ri: usize) -> Option<RawText> {
+    for item in raw.get(ri + 1..).unwrap_or(&[]) {
+        match *item {
+            Raw::Edge(_, _) | Raw::Bidi { .. } => continue,
+            Raw::Text(next) => return Some(next),
+            _ => return None,
+        }
+    }
+    None
+}
+fn prev_raw_text_before(raw: &[Raw], ri: usize) -> Option<RawText> {
+    for item in raw.get(..ri).unwrap_or(&[]).iter().rev() {
+        match *item {
+            Raw::Edge(_, _) | Raw::Bidi { .. } => continue,
+            Raw::Text(prev) => return Some(prev),
+            _ => return None,
+        }
+    }
+    None
+}
+fn boundary_break_after(raw: &[Raw], ri: usize, collapsed_buf: &str, cfg: LineBreakConfig) -> bool {
+    if !cfg.white_space.allows_wrap() { return false; }
+    let Some(Raw::Text(text)) = raw.get(ri).copied() else { return false };
+    let start = text.start as usize;
+    let end = start.saturating_add(text.len as usize).min(collapsed_buf.len());
+    let source = &collapsed_buf[start..end];
+    if source.is_empty() { return false; }
+    let Some(next) = next_raw_text_after(raw, ri) else {
+        return source.chars().next_back().is_some_and(|c| matches!(c, ' ' | '\t'));
+    };
+    let next_start = next.start as usize;
+    let next_end = next_start.saturating_add(next.len as usize).min(collapsed_buf.len());
+    let next_source = &collapsed_buf[next_start..next_end];
+    if next_source.is_empty() {
+        return source.chars().next_back().is_some_and(|c| matches!(c, ' ' | '\t'));
+    }
+    let mut probe = String::with_capacity(16);
+    let mut tail_chars = source.chars().rev();
+    let last_ch = tail_chars.next();
+    let prev_ch = tail_chars.next().or_else(|| {
+        let prev = prev_raw_text_before(raw, ri)?;
+        let ps = prev.start as usize;
+        let pe = ps.saturating_add(prev.len as usize).min(collapsed_buf.len());
+        collapsed_buf[ps..pe].chars().next_back()
+    });
+    if let Some(ch) = prev_ch { probe.push(ch); }
+    if let Some(ch) = last_ch { probe.push(ch); }
+    let boundary = probe.len();
+    for ch in next_source.chars().take(2) { probe.push(ch); }
+    let mut probe_breaks = Vec::new();
+    line_break_opportunities_configured(&probe, probe.is_ascii(), cfg, &mut probe_breaks);
+    probe_breaks.iter().any(|b| b.byte_offset as usize == boundary && !b.mandatory && !b.soft_hyphen)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shape_text(
     text: RawText,
@@ -1459,6 +1526,7 @@ fn shape_text(
     available: Option<f32>,
     ja_zh_locale: bool,
     language: Option<&str>,
+    boundary_break: bool,
 ) {
     let source_start = text.start as usize;
     let source_end = source_start + text.len as usize;
@@ -1482,7 +1550,6 @@ fn shape_text(
         final_mandatory,
     ));
     let last_break_index = breaks.len() - 1;
-    let trailing_space = source.chars().next_back().is_some_and(|c| matches!(c, ' ' | '\t'));
     let mut start = 0usize;
     let mut bidi_idx = 0usize;
     let single_level = if bidi.len() == 1 { Some(bidi[0].level) } else { None };
@@ -1490,7 +1557,7 @@ fn shape_text(
     for (br_idx, br) in breaks.iter().copied().enumerate() {
         let is_sentinel = br_idx == last_break_index;
         let text_break_after = if is_sentinel {
-            style.white_space.allows_wrap() && !br.mandatory && trailing_space
+            style.white_space.allows_wrap() && !br.mandatory && boundary_break
         } else {
             style.white_space.allows_wrap() && !br.mandatory && !br.soft_hyphen
         };
@@ -1606,7 +1673,7 @@ fn shape_text(
                     part_len: piece_len,
                     trailing_width: piece_trailing,
                     visible,
-                    break_after: style.white_space.allows_wrap() && !br.mandatory && (!is_sentinel || char_end < visible_end),
+                    break_after: style.white_space.allows_wrap() && !br.mandatory && (!is_sentinel || char_end < visible_end || boundary_break),
                     mandatory: false,
                     conditional_hyphen: false,
                     break_metrics: (0.0, 0.0),
@@ -2095,9 +2162,10 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
 }
 fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace, parent_mode: WritingMode) -> Atomic {
     let boxes = ctx.boxes;
-    let Some(node) = boxes.get(id) else { return Atomic { fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, margin_before: 0.0, margin_after: 0.0, baseline: 0.0, level: 0, valign: VerticalAlign::Baseline, font_size: 16.0, line_height: 0.0, offset_x: 0.0, offset_y: 0.0, span_owner: None, break_after: true, oof_start: 0, oof_end: 0, parent: ParentMetrics::default() } };
+    let Some(node) = boxes.get(id) else { return Atomic { fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, margin_before: 0.0, margin_after: 0.0, baseline: 0.0, level: 0, break_after: true, valign: VerticalAlign::Baseline, font_size: 16.0, line_height: 0.0, offset_x: 0.0, offset_y: 0.0, span_owner: None, oof_start: 0, oof_end: 0, parent: ParentMetrics::default() } };
     let (style, meta, kind) = (boxes.style_by_id(node.style_id), *boxes.meta_of(node), node.kind);
     let parent_style = node.parent.and_then(|parent| boxes.get(parent)).map(|parent| boxes.style_by_id(parent.style_id)).unwrap_or(style);
+    let break_after = parent_style.white_space.allows_wrap();
     let parent = parent_metrics(&ctx.text.fonts, parent_style);
     let line_height = style.line_height.unwrap_or_else(|| style_metrics(&ctx.text.fonts, style).2);
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
@@ -2167,7 +2235,7 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
     let (rx, ry) = relative_inline_offset(style, basis, block_basis);
     let (ox, oy) = if parent_mode.is_vertical() { (ry, rx) } else { (rx, ry) };
     let baseline = logical.block + margin_logical.block_end;
-    Atomic { fragment: None, size, padding, border, margin, inline: logical.inline, block: logical.block, margin_start: margin_logical.inline_start, margin_end: margin_logical.inline_end, margin_before: margin_logical.block_start, margin_after: margin_logical.block_end, baseline, level: u8::from(style.direction == Direction::Rtl), valign: style.vertical_align, font_size: style.font_size, line_height, offset_x: ox, offset_y: oy, span_owner: None, break_after: style.white_space.allows_wrap(), oof_start: 0, oof_end: 0, parent }
+    Atomic { fragment: None, size, padding, border, margin, inline: logical.inline, block: logical.block, margin_start: margin_logical.inline_start, margin_end: margin_logical.inline_end, margin_before: margin_logical.block_start, margin_after: margin_logical.block_end, baseline, level: u8::from(style.direction == Direction::Rtl), break_after, valign: style.vertical_align, font_size: style.font_size, line_height, offset_x: ox, offset_y: oy, span_owner: None, oof_start: 0, oof_end: 0, parent }
 }
 fn measure_items(items: &[Item], pool: &[Part], indent: f32, wrap: bool) -> IntrinsicSizes {
     let (mut min, mut max, mut segment, mut line, mut trailing) =
@@ -2538,6 +2606,7 @@ fn emit_line_items(
     }
     reset_trailing_line_ws_levels(&s.collapsed_buf, style.direction == Direction::Rtl, &s.line_ranges, &mut s.levels);
     visual_reorder_levels_into(&s.levels, &mut s.order);
+    reorder_inline_edges_for_bidi(&s.items, &s.parts_pool, &s.visuals, &mut s.order);
     if style.writing_mode == WritingMode::SidewaysLr { s.order.reverse(); }
     if retain_lines {
         for span in s.active_spans.iter_mut() {
@@ -2581,7 +2650,7 @@ fn emit_line_items(
             }
             _ => {}
         }
-        let extent = visual_item_extent(s, entry, cursor);
+        let extent = visual_item_extent(s, entry, cursor, style.writing_mode == WritingMode::SidewaysLr);
         if retain_lines {
             if let Some((_, x0, x1)) = extent {
                 record_item_extent(s, plan, entry, x0, x1);
@@ -2651,7 +2720,98 @@ fn mark_seen(s: &mut InlineScratch, node_id: NodeId) {
     }
 }
 
-fn visual_item_extent(s: &InlineScratch, entry: VisualItem, cursor: f32) -> Option<(Option<NodeId>, f32, f32)> {
+fn matching_edge_range(items: &[Item], item_idx: usize, edge: Edge) -> (usize, usize) {
+    let Some(target) = edge.node_id else { return (item_idx, item_idx); };
+    if edge.start {
+        let end = items[item_idx + 1..]
+            .iter()
+            .position(|item| matches!(item, Item::Edge(e) if !e.start && e.node_id == Some(target)))
+            .map_or(items.len(), |offset| item_idx + 1 + offset);
+        (item_idx, end)
+    } else {
+        let start = items[..item_idx]
+            .iter()
+            .rposition(|item| matches!(item, Item::Edge(e) if e.start && e.node_id == Some(target)))
+            .unwrap_or(0);
+        (start, item_idx)
+    }
+}
+
+fn visual_content_item(items: &[Item], pool: &[Part], visual: Visual) -> Option<usize> {
+    match visual {
+        Visual::Text(item, part_idx) => {
+            let Some(Item::Text(text)) = items.get(item) else { return None };
+            let part = text.parts(pool).get(part_idx)?;
+            (!part.bidi_only).then_some(item)
+        }
+        Visual::Edge(item) | Visual::Atomic(item) => Some(item),
+    }
+}
+
+fn inner_visual_span(
+    items: &[Item],
+    pool: &[Part],
+    visuals: &[VisualItem],
+    order: &[usize],
+    lo: usize,
+    hi: usize,
+) -> Option<(usize, usize)> {
+    let mut bounds: Option<(usize, usize)> = None;
+    for (pos, &visual_idx) in order.iter().enumerate() {
+        let Some(vi_item) = visual_content_item(items, pool, visuals[visual_idx].item) else { continue };
+        if vi_item > lo && vi_item < hi {
+            bounds = Some(bounds.map_or((pos, pos), |(min_p, max_p)| (min_p.min(pos), max_p.max(pos))));
+        }
+    }
+    bounds
+}
+
+fn place_empty_span_edge(
+    visuals: &[VisualItem],
+    order: &mut Vec<usize>,
+    visual_idx: usize,
+    partner_item: usize,
+    line_left: bool,
+) {
+    let Some(cur_pos) = order.iter().position(|&v| v == visual_idx) else { return };
+    let Some(partner_pos) = order.iter().position(|&v| matches!(visuals[v].item, Visual::Edge(i) if i == partner_item)) else { return };
+    if line_left && cur_pos > partner_pos {
+        order.remove(cur_pos);
+        order.insert(partner_pos, visual_idx);
+    } else if !line_left && cur_pos < partner_pos {
+        order.remove(cur_pos);
+        order.insert(partner_pos, visual_idx);
+    }
+}
+
+// CSS2.1 §8.6: place line-left/line-right inline box edges at visual box extremes.
+fn reorder_inline_edges_for_bidi(items: &[Item], pool: &[Part], visuals: &[VisualItem], order: &mut Vec<usize>) {
+    let mut edges: SmallVec<[(usize, usize, usize, usize, usize, bool); 8]> = SmallVec::new();
+    for (visual_idx, entry) in visuals.iter().enumerate() {
+        let Visual::Edge(item_idx) = entry.item else { continue };
+        let Some(Item::Edge(edge)) = items.get(item_idx).copied() else { continue };
+        if edge.node_id.is_none() { continue; }
+        let (lo, hi) = matching_edge_range(items, item_idx, edge);
+        edges.push((hi.saturating_sub(lo), item_idx, visual_idx, lo, hi, edge.is_line_left()));
+    }
+    if edges.is_empty() { return; }
+    edges.sort_by_key(|&(span_len, item_idx, _, _, _, _)| (span_len, item_idx));
+    for (_, item_idx, visual_idx, lo, hi, line_left) in edges {
+        let Some((min_pos, max_pos)) = inner_visual_span(items, pool, visuals, order, lo, hi) else {
+            let partner = if item_idx == lo { hi } else { lo };
+            place_empty_span_edge(visuals, order, visual_idx, partner, line_left);
+            continue;
+        };
+        let Some(cur_pos) = order.iter().position(|&v| v == visual_idx) else { continue };
+        order.remove(cur_pos);
+        let adj_min = if cur_pos < min_pos { min_pos - 1 } else { min_pos };
+        let adj_max = if cur_pos < max_pos { max_pos - 1 } else { max_pos };
+        let target = if line_left { adj_min } else { adj_max + 1 };
+        order.insert(target, visual_idx);
+    }
+}
+
+fn visual_item_extent(s: &InlineScratch, entry: VisualItem, cursor: f32, sideways_lr: bool) -> Option<(Option<NodeId>, f32, f32)> {
     match entry.item {
         Visual::Text(item, part_idx) => {
             let Some(Item::Text(text)) = s.items.get(item) else { return None };
@@ -2662,7 +2822,8 @@ fn visual_item_extent(s: &InlineScratch, entry: VisualItem, cursor: f32) -> Opti
         }
         Visual::Edge(item) => {
             let Some(Item::Edge(edge)) = s.items.get(item).copied() else { return None };
-            let (x0, x1) = if edge.start {
+            let margin_first = if sideways_lr { !edge.is_line_left() } else { edge.is_line_left() };
+            let (x0, x1) = if margin_first {
                 (cursor + edge.margin + edge.offset_x, cursor + entry.width + edge.offset_x)
             } else {
                 (cursor + edge.offset_x, cursor + (entry.width - edge.margin).max(0.0) + edge.offset_x)
@@ -3146,7 +3307,9 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
     let mut has_metrics = !quirks;
     let (mut max_top, mut max_bottom) = (0.0f32, 0.0f32);
     let (mut has_visible, mut break_ascent, mut break_descent) = (false, 0.0f32, 0.0f32);
-    for item in items.get(plan.start..plan.end).unwrap_or(&[]) {
+    let slice = items.get(plan.start..plan.end).unwrap_or(&[]);
+    let last_visible = slice.iter().rposition(Item::visible);
+    for (offset, item) in slice.iter().enumerate() {
         if item.visible() { has_visible = true; }
         match item {
             Item::Text(text) => {
@@ -3154,7 +3317,11 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
                     break_ascent = break_ascent.max(text.break_metrics.0);
                     break_descent = break_descent.max(text.break_metrics.1);
                 }
-                if quirks && !text.visible { continue; }
+                let interior_ws = quirks
+                    && !text.visible
+                    && last_visible.is_some_and(|last| offset < last)
+                    && text.parts(pool).iter().any(|part| !part.bidi_only && part.run.advance > 0.0);
+                if quirks && !text.visible && !interior_ws { continue; }
                 for part in text.parts(pool) {
                     if part.bidi_only { continue; }
                     if !quirks && matches!(part.valign, VerticalAlign::Baseline) && part.line_height <= base_line_height + FIT_SLACK { continue; }
@@ -3340,7 +3507,7 @@ fn inline_edge(node_id: Option<NodeId>, s: &BoxStyle, basis: f32, start: bool, o
     let b = phys(s.border).to_logical(s.writing_mode, s.direction);
     let m = margins(s, Some(basis)).to_logical(s.writing_mode, s.direction);
     let (width, margin) = if start { (p.inline_start + b.inline_start + m.inline_start, m.inline_start) } else { (p.inline_end + b.inline_end + m.inline_end, m.inline_end) };
-    Edge { node_id, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, offset_x, offset_y, ascent, descent }
+    Edge { node_id, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, ascent, descent }
 }
 
 fn phys_extent(padding: PhysicalEdges, border: PhysicalEdges, mode: WritingMode, direction: Direction) -> LogicalEdges {

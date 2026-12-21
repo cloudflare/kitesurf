@@ -282,16 +282,9 @@ impl Builder<'_> {
         if text.is_empty() {
             return;
         }
-        let skip_whitespace = matches!(
-            kind,
-            BoxKind::Table
-                | BoxKind::TableRowGroup
-                | BoxKind::TableHeaderGroup
-                | BoxKind::TableFooterGroup
-                | BoxKind::TableRow
-                | BoxKind::Flex
-                | BoxKind::Grid
-        );
+        // Table containers handle whitespace suppression during CSS 2.1 §17.2.1 fixup
+        // so interior and preserved whitespace survives.
+        let skip_whitespace = matches!(kind, BoxKind::Flex | BoxKind::Grid);
         if skip_whitespace
             && text
                 .bytes()
@@ -349,6 +342,9 @@ impl Builder<'_> {
         }
         self.build_children(node, style, kind);
         self.push_pseudo(node, PseudoElement::After);
+        if !(kind == BoxKind::TableRow && parent_kind == BoxKind::TableRow) {
+            self.normalize_children(kind, mark, style);
+        }
         if kind == BoxKind::Inline && self.has_block_child(mark) {
             if self.has_shadow_block_child(node, mark) {
                 let marker = self.alloc_anonymous_display(
@@ -362,9 +358,6 @@ impl Builder<'_> {
                 self.child_stack.insert(mark, marker);
             }
             return;
-        }
-        if !(kind == BoxKind::TableRow && parent_kind == BoxKind::TableRow) {
-            self.normalize_children(kind, mark, style);
         }
         let mut box_node = BoxNode::new(kind, Some(node), style);
         box_node.extra_idx = extra_idx;
@@ -521,13 +514,25 @@ impl Builder<'_> {
             | BoxKind::TableHeaderGroup
             | BoxKind::TableFooterGroup => self.fixup_table_children(children, style, kind),
             BoxKind::TableRow => self.fixup_row_children(children, style),
-            BoxKind::TableColumnGroup => children,
-            _ => self.wrap_orphan_table_children(children, style),
+            BoxKind::TableColumn => Vec::new(),
+            BoxKind::TableColumnGroup => children
+                .into_iter()
+                .filter(|&id| self.box_kind(id) == Some(BoxKind::TableColumn))
+                .collect(),
+            _ => self.wrap_orphan_table_children(children, style, kind),
         };
         if is_block_container(kind) {
             out = self.wrap_mixed_children(out, style);
         }
         out
+    }
+
+    fn is_valid_table_container_child(&self, id: BoxId, container: BoxKind) -> bool {
+        if container == BoxKind::Table {
+            self.is_valid_table_child(id)
+        } else {
+            matches!(self.box_kind(id), Some(BoxKind::TableRow))
+        }
     }
 
     fn fixup_table_children(
@@ -540,34 +545,22 @@ impl Builder<'_> {
         let mut i = 0usize;
         while i < children.len() {
             let child = children[i];
-            if container == BoxKind::Table && self.is_valid_table_child(child) {
-                out.push(child);
-                i += 1;
-                continue;
-            }
-            if container != BoxKind::Table
-                && matches!(self.box_kind(child), Some(BoxKind::TableRow))
-            {
+            if self.is_valid_table_container_child(child, container) {
                 out.push(child);
                 i += 1;
                 continue;
             }
             let start = i;
-            while i < children.len() {
-                let next = children[i];
-                let valid = if container == BoxKind::Table {
-                    self.is_valid_table_child(next)
-                } else {
-                    matches!(self.box_kind(next), Some(BoxKind::TableRow))
-                };
-                if valid {
-                    break;
-                }
+            while i < children.len() && !self.is_valid_table_container_child(children[i], container)
+            {
                 i += 1;
             }
-            let row = self.alloc_anonymous(BoxKind::TableRow, style);
             let mut cells = Vec::new();
             self.group_row_cells(&children[start..i], style, &mut cells);
+            if cells.is_empty() {
+                continue;
+            }
+            let row = self.alloc_anonymous(BoxKind::TableRow, style);
             for cell in cells {
                 self.tree.append_child(row, cell);
             }
@@ -591,6 +584,22 @@ impl Builder<'_> {
         )
     }
 
+    fn trim_collapsible_table_whitespace<'b>(&self, mut run: &'b [BoxId]) -> &'b [BoxId] {
+        while let Some(&first) = run.first() {
+            if !self.is_collapsible_table_whitespace(first) {
+                break;
+            }
+            run = &run[1..];
+        }
+        while let Some(&last) = run.last() {
+            if !self.is_collapsible_table_whitespace(last) {
+                break;
+            }
+            run = &run[..run.len() - 1];
+        }
+        run
+    }
+
     fn group_row_cells(&mut self, children: &[BoxId], style: StyleId, out: &mut Vec<BoxId>) {
         let mut i = 0usize;
         while i < children.len() {
@@ -606,14 +615,16 @@ impl Builder<'_> {
             {
                 i += 1;
             }
-            let run = &children[start..i];
-            if run.iter().all(|&id| self.is_ignorable_row_whitespace(id)) {
+            let run = self.trim_collapsible_table_whitespace(&children[start..i]);
+            if run.is_empty() {
                 continue;
             }
             let cell = self.alloc_anonymous(BoxKind::TableCell, style);
+            for &child in run {
+                self.inline_invalid_replaced(child);
+            }
             let mut normalized = self.wrap_mixed_children(run.to_vec(), style);
             for next in normalized.drain(..) {
-                self.inline_invalid_replaced(next);
                 self.tree.append_child(cell, next);
             }
             out.push(cell);
@@ -659,43 +670,53 @@ impl Builder<'_> {
         out
     }
 
-    fn wrap_orphan_table_children(&mut self, children: Vec<BoxId>, style: StyleId) -> Vec<BoxId> {
+    fn wrap_orphan_table_children(
+        &mut self,
+        children: Vec<BoxId>,
+        style: StyleId,
+        parent_kind: BoxKind,
+    ) -> Vec<BoxId> {
         let has_orphans = children
             .iter()
             .any(|&child| self.is_orphan_table_internal(child));
         if !has_orphans {
             return children;
         }
-        let inline_parent = matches!(self.tree.style_by_id(style).display, DisplayMode::Inline);
+        let inline_parent = parent_kind == BoxKind::Inline
+            || matches!(self.tree.style_by_id(style).display, DisplayMode::Inline);
         let mut out = Vec::with_capacity(children.len());
         let mut i = 0usize;
         while i < children.len() {
             let child = children[i];
-            if self.is_ignorable_table_whitespace(child) {
-                i += 1;
-                continue;
-            }
             if !self.is_orphan_table_internal(child) {
                 out.push(child);
                 i += 1;
                 continue;
             }
+            // Merge orphan table internals across collapsible whitespace between them,
+            // but keep trailing whitespace after the last orphan (CSS 2.1 §17.2.1).
             let start = i;
+            let mut last_orphan = i;
+            i += 1;
             while i < children.len() {
                 let next = children[i];
-                if self.is_orphan_table_internal(next) || self.is_ignorable_table_whitespace(next) {
+                if self.is_orphan_table_internal(next) {
+                    last_orphan = i;
+                    i += 1;
+                } else if self.is_collapsible_table_whitespace(next) {
                     i += 1;
                 } else {
                     break;
                 }
             }
+            i = last_orphan + 1;
             let display = if inline_parent {
                 DisplayMode::InlineTable
             } else {
                 DisplayMode::Table
             };
             let table = self.alloc_anonymous_display(BoxKind::Table, style, display);
-            self.append_orphan_table_items(&children[start..i], table, style);
+            self.append_orphan_table_items(&children[start..=last_orphan], table, style);
             if inline_parent {
                 out.push(table);
             } else {
@@ -710,7 +731,7 @@ impl Builder<'_> {
         let mut j = 0usize;
         while j < items.len() {
             let item = items[j];
-            if self.is_ignorable_table_whitespace(item) {
+            if self.is_collapsible_table_whitespace(item) {
                 j += 1;
                 continue;
             }
@@ -722,7 +743,7 @@ impl Builder<'_> {
             let row = self.alloc_anonymous(BoxKind::TableRow, style);
             while j < items.len() {
                 let cell = items[j];
-                if self.is_ignorable_table_whitespace(cell) {
+                if self.is_collapsible_table_whitespace(cell) {
                     j += 1;
                     continue;
                 }
@@ -736,34 +757,32 @@ impl Builder<'_> {
         }
     }
 
-    fn is_ignorable_table_whitespace(&self, id: BoxId) -> bool {
+    fn is_collapsible_table_whitespace(&self, id: BoxId) -> bool {
         let Some(node) = self.tree.get(id) else {
             return false;
         };
         if node.kind != BoxKind::Text {
             return false;
         }
+        let ws = self.tree.style_by_id(node.style_id).white_space;
+        if !ws.collapses_spaces() {
+            return false;
+        }
         let Some(node_id) = node.node_id else {
             return false;
         };
-        self.doc.text(node_id).is_some_and(|text| {
-            !text.is_empty()
-                && text
-                    .bytes()
-                    .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0C))
-        })
-    }
-
-    fn is_ignorable_row_whitespace(&self, id: BoxId) -> bool {
-        if !self.is_ignorable_table_whitespace(id) {
+        let Some(text) = self.doc.text(node_id) else {
+            return false;
+        };
+        if text.is_empty() {
             return false;
         }
-        self.tree.get(id).is_some_and(|node| {
-            self.tree
-                .style_by_id(node.style_id)
-                .white_space
-                .collapses_spaces()
-        })
+        if ws.preserves_newlines() {
+            text.bytes().all(|byte| matches!(byte, b' ' | b'\t' | 0x0C))
+        } else {
+            text.bytes()
+                .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0C))
+        }
     }
 
     fn is_orphan_table_internal(&self, id: BoxId) -> bool {
@@ -3033,5 +3052,63 @@ mod tests {
         let tree = build_box_tree(&doc);
         let x = box_for(&tree, &doc, "x");
         assert_eq!(child_texts(&tree, &doc, x), ["item"]);
+    }
+
+    #[test]
+    fn inline_parent_wraps_orphan_cells_as_inline_table_preserving_outer_space() {
+        let doc = parse_resolved(
+            "<span id=\"host\"><span>a</span> \
+             <span style=\"display:table-cell\">b</span> \
+             <span style=\"display:table-cell\">c</span> \
+             <span>d</span></span>",
+        );
+        let tree = build_box_tree(&doc);
+        let host = box_for(&tree, &doc, "host");
+        assert_eq!(
+            child_kinds(&tree, host),
+            [
+                BoxKind::Inline,
+                BoxKind::Text,
+                BoxKind::Table,
+                BoxKind::Text,
+                BoxKind::Inline,
+            ]
+        );
+        let table = expect_child(&tree, host, BoxKind::Table);
+        assert_eq!(
+            tree.style(table).expect("table style").display,
+            DisplayMode::InlineTable
+        );
+        let row = expect_child(&tree, table, BoxKind::TableRow);
+        assert_eq!(
+            child_kinds(&tree, row),
+            [BoxKind::TableCell, BoxKind::TableCell]
+        );
+    }
+
+    #[test]
+    fn table_row_preserves_interior_and_pre_whitespace() {
+        let doc = parse_resolved(
+            "<div id=\"r1\" style=\"display:table-row\"> \
+             <span>a</span> <span>b</span> </div>\
+             <div id=\"r2\" style=\"display:table-row; white-space:pre\">\
+             <span style=\"display:table-cell\">a</span> \
+             <span>bc</span> \
+             <span style=\"display:table-cell\">d</span></div>",
+        );
+        let tree = build_box_tree(&doc);
+        let r1 = box_for(&tree, &doc, "r1");
+        let c1 = expect_child(&tree, r1, BoxKind::TableCell);
+        assert_eq!(
+            child_kinds(&tree, c1),
+            [BoxKind::Inline, BoxKind::Text, BoxKind::Inline]
+        );
+        let r2 = box_for(&tree, &doc, "r2");
+        let r2_cells: Vec<_> = tree.children(r2).collect();
+        assert_eq!(r2_cells.len(), 3);
+        assert_eq!(
+            child_kinds(&tree, r2_cells[1]),
+            [BoxKind::Text, BoxKind::Inline, BoxKind::Text]
+        );
     }
 }

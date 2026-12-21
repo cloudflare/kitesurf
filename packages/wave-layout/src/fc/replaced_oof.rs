@@ -480,9 +480,287 @@ pub fn layout_oof_candidates(
             .set_margin(frag_id, edges(vm_start, hm_end, vm_end, hm_start));
         ctx.fragments.set_padding(frag_id, padding);
         ctx.fragments.set_border(frag_id, border);
-        ctx.fragments.set_ink_overflow(frag_id, rect);
-        ctx.fragments.append_child(cb_fragment, frag_id);
+        set_oof_local_ink(ctx, frag_id, width, height);
+        if !viewport_fixed {
+            expand_cb_scroll_overflow(ctx, cb_box, cb_fragment, frag_id, rect);
+        }
+        insert_oof_in_tree_order(ctx, cb_fragment, frag_id, candidate.box_id);
     }
+}
+
+fn set_oof_local_ink(ctx: &mut LayoutCtx<'_>, frag_id: FragmentId, width: f32, height: f32) {
+    let existing = ctx
+        .fragments
+        .get(frag_id)
+        .map_or(PhysicalRect::default(), |f| f.ink_overflow(ctx.fragments));
+    let x0 = existing.x.min(0.0);
+    let y0 = existing.y.min(0.0);
+    let x1 = (existing.x + existing.width).max(width);
+    let y1 = (existing.y + existing.height).max(height);
+    ctx.fragments.set_ink_overflow(
+        frag_id,
+        PhysicalRect {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(0.0),
+            height: (y1 - y0).max(0.0),
+        },
+    );
+}
+
+fn expand_cb_scroll_overflow(
+    ctx: &mut LayoutCtx<'_>,
+    cb_box: BoxId,
+    cb_fragment: FragmentId,
+    child_frag: FragmentId,
+    rect: PhysicalRect,
+) {
+    if ctx
+        .boxes
+        .style(cb_box)
+        .is_some_and(BoxStyle::has_contain_cb)
+    {
+        return;
+    }
+    let Some((child_scroll, child_clips, child_margin)) = ctx.fragments.get(child_frag).map(|f| {
+        (
+            f.scroll_overflow(ctx.fragments),
+            f.clips_overflow(),
+            f.margin(ctx.fragments),
+        )
+    }) else {
+        return;
+    };
+    let Some(cb_scroll) = ctx
+        .fragments
+        .get(cb_fragment)
+        .map(|f| f.scroll_overflow(ctx.fragments))
+    else {
+        return;
+    };
+    let child_w = if child_clips {
+        rect.width
+    } else {
+        child_scroll.width.max(rect.width)
+    };
+    let child_h = if child_clips {
+        rect.height
+    } else {
+        child_scroll.height.max(rect.height)
+    };
+    let (right, bottom) = if let Some(transform) = ctx.fragments.transform(child_frag) {
+        let origin = ctx.fragments.transform_origin_pct(child_frag);
+        let ox = rect.width * origin[0];
+        let oy = rect.height * origin[1];
+        let local = PhysicalRect {
+            x: -ox,
+            y: -oy,
+            width: child_w + child_margin.right.max(0.0),
+            height: child_h + child_margin.bottom.max(0.0),
+        };
+        let bbox = crate::query::transform_local_rect(transform, local);
+        (
+            (rect.x + ox + bbox.x + bbox.width).max(0.0),
+            (rect.y + oy + bbox.y + bbox.height).max(0.0),
+        )
+    } else {
+        (
+            (rect.x + child_w + child_margin.right.max(0.0)).max(0.0),
+            (rect.y + child_h + child_margin.bottom.max(0.0)).max(0.0),
+        )
+    };
+    if right > cb_scroll.width || bottom > cb_scroll.height {
+        ctx.fragments.set_scroll_overflow(
+            cb_fragment,
+            PhysicalSize {
+                width: cb_scroll.width.max(right),
+                height: cb_scroll.height.max(bottom),
+            },
+        );
+    }
+}
+
+fn insert_oof_in_tree_order(
+    ctx: &mut LayoutCtx<'_>,
+    cb_fragment: FragmentId,
+    frag_id: FragmentId,
+    oof_box: BoxId,
+) {
+    let Some(last) = ctx.fragments.get(cb_fragment).and_then(|f| f.last_child) else {
+        ctx.fragments.append_child(cb_fragment, frag_id);
+        return;
+    };
+    let last_box = ctx.fragments.get(last).map(|f| f.box_id);
+    if !last_box.is_some_and(|box_id| oof_precedes_fragment(ctx, oof_box, last, box_id)) {
+        ctx.fragments.append_child(cb_fragment, frag_id);
+        return;
+    }
+    let mut prev = None;
+    let mut current = ctx.fragments.get(cb_fragment).and_then(|f| f.first_child);
+    while let Some(existing_id) = current {
+        let Some((existing_box, next_sibling)) = ctx
+            .fragments
+            .get(existing_id)
+            .map(|f| (f.box_id, f.next_sibling))
+        else {
+            break;
+        };
+        if oof_precedes_fragment(ctx, oof_box, existing_id, existing_box) {
+            insert_child_before(ctx.fragments, cb_fragment, frag_id, prev, existing_id);
+            return;
+        }
+        prev = Some(existing_id);
+        current = next_sibling;
+    }
+    ctx.fragments.append_child(cb_fragment, frag_id);
+}
+
+fn insert_child_before(
+    fragments: &mut crate::fragment::FragmentTree,
+    parent: FragmentId,
+    child: FragmentId,
+    prev: Option<FragmentId>,
+    next: FragmentId,
+) {
+    if let Some(frag) = fragments.get_mut(child) {
+        frag.parent = Some(parent);
+        frag.next_sibling = Some(next);
+    }
+    if let Some(prev_id) = prev {
+        if let Some(prev_frag) = fragments.get_mut(prev_id) {
+            prev_frag.next_sibling = Some(child);
+        }
+    } else if let Some(parent_frag) = fragments.get_mut(parent) {
+        parent_frag.first_child = Some(child);
+    }
+}
+
+fn oof_precedes_fragment(
+    ctx: &LayoutCtx<'_>,
+    oof_box: BoxId,
+    existing_id: FragmentId,
+    existing_box: BoxId,
+) -> bool {
+    if oof_box == existing_box {
+        return false;
+    }
+    if is_box_ancestor(ctx.boxes, existing_box, oof_box) {
+        let existing_paints_zero = ctx
+            .fragments
+            .get(existing_id)
+            .is_some_and(|f| f.is_positioned() || f.is_stacking_context());
+        if existing_paints_zero {
+            return false;
+        }
+        return !ancestor_has_positioned_before(ctx, existing_box, oof_box);
+    }
+    box_precedes(ctx.boxes, oof_box, existing_box)
+}
+
+fn is_box_ancestor(boxes: &crate::box_tree::BoxTree, ancestor: BoxId, box_id: BoxId) -> bool {
+    let mut current = boxes.get(box_id).and_then(|node| node.parent);
+    while let Some(id) = current {
+        if id == ancestor {
+            return true;
+        }
+        current = boxes.get(id).and_then(|node| node.parent);
+    }
+    false
+}
+
+fn ancestor_has_positioned_before(ctx: &LayoutCtx<'_>, ancestor: BoxId, descendant: BoxId) -> bool {
+    let mut child = descendant;
+    while child != ancestor {
+        let Some(parent) = ctx.boxes.get(child).and_then(|node| node.parent) else {
+            return false;
+        };
+        if earlier_sibling_has_positioned(ctx, parent, child) {
+            return true;
+        }
+        child = parent;
+    }
+    false
+}
+
+fn earlier_sibling_has_positioned(ctx: &LayoutCtx<'_>, parent: BoxId, stop_child: BoxId) -> bool {
+    for sibling in ctx.boxes.children(parent) {
+        if sibling == stop_child {
+            return false;
+        }
+        if subtree_has_positioned(ctx, sibling) {
+            return true;
+        }
+    }
+    false
+}
+
+fn subtree_has_positioned(ctx: &LayoutCtx<'_>, root: BoxId) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if box_paints_in_positioned_layer(ctx, id) {
+            return true;
+        }
+        for child in ctx.boxes.children(id) {
+            stack.push(child);
+        }
+    }
+    false
+}
+
+fn box_paints_in_positioned_layer(ctx: &LayoutCtx<'_>, box_id: BoxId) -> bool {
+    let Some(style) = ctx.boxes.style(box_id) else {
+        return false;
+    };
+    if matches!(
+        style.position,
+        PositionKind::Relative | PositionKind::Sticky
+    ) {
+        return true;
+    }
+    !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+        && ctx.creates_stacking_context(box_id)
+}
+
+fn box_precedes(boxes: &crate::box_tree::BoxTree, a: BoxId, b: BoxId) -> bool {
+    let mut a_chain = Vec::new();
+    let mut cur = Some(a);
+    while let Some(id) = cur {
+        a_chain.push(id);
+        cur = boxes.get(id).and_then(|node| node.parent);
+    }
+    let mut b_prev = b;
+    let mut cur = Some(b);
+    while let Some(id) = cur {
+        if let Some(pos) = a_chain.iter().position(|&item| item == id) {
+            if pos == 0 {
+                return true;
+            }
+            if id == b {
+                return false;
+            }
+            return sibling_precedes(boxes, id, a_chain[pos - 1], b_prev);
+        }
+        b_prev = id;
+        cur = boxes.get(id).and_then(|node| node.parent);
+    }
+    false
+}
+
+fn sibling_precedes(
+    boxes: &crate::box_tree::BoxTree,
+    parent: BoxId,
+    first: BoxId,
+    second: BoxId,
+) -> bool {
+    for child in boxes.children(parent) {
+        if child == first {
+            return true;
+        }
+        if child == second {
+            return false;
+        }
+    }
+    false
 }
 
 fn oof_ancestor_offset(ctx: &LayoutCtx<'_>, box_id: BoxId, cb_fragment: FragmentId) -> (f32, f32) {
@@ -582,17 +860,26 @@ pub fn record_sticky_constraint_in(
         return;
     };
     let box_id = fragment.box_id;
+    let size = (fragment.border_rect.width, fragment.border_rect.height);
     let kind = ctx.boxes.get(box_id).map(|node| node.kind);
     let table_part = matches!(
         kind,
         Some(BoxKind::TableCell | BoxKind::Table | BoxKind::TableRow)
     );
     let fallback_scroll = scroll_container.filter(|&sc| Some(sc) != ctx.fragments.root());
-    let vertical = ancestor_scroll_container(ctx, box_id, false).or(fallback_scroll);
+    let vertical_box = ancestor_scroll_container_box(ctx, box_id, false);
+    let vertical = vertical_box
+        .and_then(|(_, frag)| frag)
+        .or_else(|| vertical_box.is_none().then_some(fallback_scroll).flatten());
+    let horizontal_box = if table_part {
+        vertical_box
+    } else {
+        ancestor_scroll_container_box(ctx, box_id, true).or(vertical_box)
+    };
     let horizontal = if table_part {
         vertical
     } else {
-        ancestor_scroll_container(ctx, box_id, true).or(vertical)
+        horizontal_box.and_then(|(_, frag)| frag).or(vertical)
     };
     let cb_box = cb_fragment
         .and_then(|id| ctx.fragments.get(id))
@@ -600,15 +887,14 @@ pub fn record_sticky_constraint_in(
     let cb_style = cb_box.and_then(|id| ctx.boxes.style(id));
     let cb_mode = cb_style.map_or(style.writing_mode, |s| s.writing_mode);
     let cb_dir = cb_style.map_or(style.direction, |s| s.direction);
-    let port_h = scrollport_axis_size(ctx, box_id, vertical, false, cb_rect);
-    let port_w = scrollport_axis_size(ctx, box_id, horizontal, true, cb_rect);
+    let port_h = scrollport_axis_size(ctx, vertical_box, vertical, false, cb_rect);
+    let port_w = scrollport_axis_size(ctx, horizontal_box, horizontal, true, cb_rect);
     let [top, right, bottom, left] = style.inset;
     let mut top = resolve_length(top, port_h);
     let mut bottom = resolve_length(bottom, port_h);
     let mut right = resolve_length(right, port_w);
     let mut left = resolve_length(left, port_w);
-    let size = (fragment.border_rect.width, fragment.border_rect.height);
-    if vertical.is_some() {
+    if vertical_box.is_some() || vertical.is_some() {
         adjust_overconstrained_axis(
             &mut top,
             &mut bottom,
@@ -619,9 +905,10 @@ pub fn record_sticky_constraint_in(
             false,
         );
     }
-    if horizontal.is_some() {
+    if horizontal_box.is_some() || horizontal.is_some() {
         adjust_overconstrained_axis(&mut left, &mut right, port_w, size.0, cb_mode, cb_dir, true);
     }
+    preserve_sticky_inline_payload(ctx, frag_id, box_id);
     let constraint = StickyConstraint {
         top,
         right,
@@ -638,17 +925,123 @@ pub fn record_sticky_constraint_in(
     }
 }
 
+fn preserve_sticky_inline_payload(ctx: &mut LayoutCtx<'_>, frag_id: FragmentId, box_id: BoxId) {
+    let Some((payload, rect, padding, border, hidden, pe_none)) =
+        ctx.fragments.get(frag_id).map(|f| {
+            (
+                f.payload(),
+                f.border_rect,
+                f.padding(ctx.fragments),
+                f.border(ctx.fragments),
+                f.visibility_hidden(),
+                f.pointer_events_none(),
+            )
+        })
+    else {
+        return;
+    };
+    let text_rect = PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width: rect.width,
+        height: rect.height,
+    };
+    if matches!(
+        payload,
+        FragmentPayload::LineRange { .. } | FragmentPayload::EvictedInline { .. }
+    ) {
+        let init = FragmentInit::new(box_id, None, text_rect).payload(payload);
+        let text_frag = ctx.fragments.alloc_fragment(init);
+        ctx.fragments.set_padding(text_frag, padding);
+        ctx.fragments.set_border(text_frag, border);
+        ctx.fragments.set_visibility_hidden(text_frag, hidden);
+        ctx.fragments.set_pointer_events_none(text_frag, pe_none);
+        ctx.fragments.set_ink_overflow(text_frag, text_rect);
+        retarget_inline_nodes(ctx.fragments, frag_id, text_frag);
+        ctx.fragments.append_child(frag_id, text_frag);
+        return;
+    }
+    sync_preserved_inline_child(ctx.fragments, frag_id, box_id, text_rect, padding, border);
+}
+
+fn retarget_inline_nodes(
+    fragments: &mut crate::fragment::FragmentTree,
+    old_frag: FragmentId,
+    new_frag: FragmentId,
+) {
+    let nodes: Vec<wave_dom::NodeId> = fragments
+        .get(old_frag)
+        .map(|frag| {
+            let mut out = Vec::new();
+            for line in fragments.lines_for(frag) {
+                for item in fragments.line_items(line) {
+                    collect_line_item_node(item, &mut out);
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+    for node in nodes {
+        if fragments.inline_fragment_for_node(node) == Some(old_frag) {
+            fragments.register_inline_node(node, new_frag);
+        }
+    }
+}
+
+fn collect_line_item_node(item: &crate::fragment::LineItem, out: &mut Vec<wave_dom::NodeId>) {
+    match item {
+        crate::fragment::LineItem::TextRun {
+            node_id: Some(node),
+            ..
+        }
+        | crate::fragment::LineItem::InlineBoxDecoration {
+            node_id: Some(node),
+            ..
+        } => out.push(*node),
+        _ => {}
+    }
+}
+
+fn sync_preserved_inline_child(
+    fragments: &mut crate::fragment::FragmentTree,
+    frag_id: FragmentId,
+    box_id: BoxId,
+    text_rect: PhysicalRect,
+    padding: PhysicalEdges,
+    border: PhysicalEdges,
+) {
+    let existing = fragments.children(frag_id).find(|&child_id| {
+        fragments.get(child_id).is_some_and(|child| {
+            child.box_id == box_id
+                && child.node_id.is_none()
+                && matches!(
+                    child.payload(),
+                    FragmentPayload::LineRange { .. } | FragmentPayload::EvictedInline { .. }
+                )
+        })
+    });
+    let Some(text_frag) = existing else {
+        return;
+    };
+    if let Some(child) = fragments.get_mut(text_frag) {
+        child.border_rect = text_rect;
+    }
+    fragments.set_padding(text_frag, padding);
+    fragments.set_border(text_frag, border);
+    fragments.set_ink_overflow(text_frag, text_rect);
+}
+
 fn box_fragment(ctx: &LayoutCtx<'_>, box_id: BoxId) -> Option<FragmentId> {
     let node = ctx.boxes.get(box_id)?;
     let node_id = node.node_id?;
     ctx.fragments.fragments_for_node(node_id).first().copied()
 }
 
-fn ancestor_scroll_container(
+fn ancestor_scroll_container_box(
     ctx: &LayoutCtx<'_>,
     box_id: BoxId,
     horizontal: bool,
-) -> Option<FragmentId> {
+) -> Option<(BoxId, Option<FragmentId>)> {
     let mut current = ctx.boxes.get(box_id).and_then(|node| node.parent);
     while let Some(ancestor) = current {
         let Some(node) = ctx.boxes.get(ancestor) else {
@@ -658,7 +1051,9 @@ fn ancestor_scroll_container(
         let body_scrolls =
             style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible;
         if body_scrolls && body_overflow_propagates(ctx, node) {
-            return node.parent.and_then(|parent| box_fragment(ctx, parent));
+            return node
+                .parent
+                .map(|parent| (parent, box_fragment(ctx, parent)));
         }
         let overflow = if horizontal {
             style.overflow_x
@@ -669,9 +1064,7 @@ fn ancestor_scroll_container(
             overflow,
             OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto
         ) {
-            if let Some(fragment) = box_fragment(ctx, ancestor) {
-                return Some(fragment);
-            }
+            return Some((ancestor, box_fragment(ctx, ancestor)));
         }
         current = containing_block_parent(ctx, node.parent, style);
     }
@@ -731,9 +1124,18 @@ fn nearest_cb_ancestor(
     None
 }
 
+fn viewport_axis_size(ctx: &LayoutCtx<'_>, horizontal: bool) -> Option<f32> {
+    let viewport = ctx.doc?.viewport();
+    Some(if horizontal {
+        viewport.width
+    } else {
+        viewport.height
+    })
+}
+
 fn scrollport_axis_size(
     ctx: &LayoutCtx<'_>,
-    box_id: BoxId,
+    container_box: Option<(BoxId, Option<FragmentId>)>,
     container: Option<FragmentId>,
     horizontal: bool,
     cb_rect: PhysicalRect,
@@ -743,22 +1145,16 @@ fn scrollport_axis_size(
     } else {
         cb_rect.height.max(0.0)
     };
-    let Some(scroll) = container else {
-        if ctx
-            .boxes
-            .get(box_id)
-            .is_some_and(|node| node.parent.is_none())
-        {
-            if let Some(doc) = ctx.doc {
-                let viewport = doc.viewport();
-                return Some(if horizontal {
-                    viewport.width
-                } else {
-                    viewport.height
-                });
-            }
+    if let Some((ancestor_box, _)) = container_box {
+        if ctx.boxes.root() == Some(ancestor_box) {
+            return viewport_axis_size(ctx, horizontal).or(Some(fallback));
         }
-        return Some(fallback);
+    }
+    let Some(scroll) = container else {
+        if let Some((ancestor_box, _)) = container_box {
+            return styled_content_axis(ctx, ancestor_box, horizontal).or(Some(fallback));
+        }
+        return viewport_axis_size(ctx, horizontal).or(Some(fallback));
     };
     let is_root = Some(scroll) == ctx.fragments.root()
         || ctx
@@ -766,14 +1162,7 @@ fn scrollport_axis_size(
             .get(scroll)
             .is_some_and(|fragment| ctx.boxes.root() == Some(fragment.box_id));
     if is_root {
-        if let Some(doc) = ctx.doc {
-            let viewport = doc.viewport();
-            return Some(if horizontal {
-                viewport.width
-            } else {
-                viewport.height
-            });
-        }
+        return viewport_axis_size(ctx, horizontal).or(Some(fallback));
     }
     let Some(fragment) = ctx.fragments.get(scroll) else {
         return Some(fallback);
@@ -782,18 +1171,19 @@ fn scrollport_axis_size(
         return Some(fallback);
     }
     let border = fragment.border(ctx.fragments);
-    let padding_box = if horizontal {
-        fragment.border_rect.width - border.left - border.right
+    let padding = fragment.padding(ctx.fragments);
+    let content_box = if horizontal {
+        fragment.border_rect.width - border.left - border.right - padding.left - padding.right
     } else {
-        fragment.border_rect.height - border.top - border.bottom
+        fragment.border_rect.height - border.top - border.bottom - padding.top - padding.bottom
     };
-    if padding_box > 0.0 {
-        return Some(padding_box);
+    if content_box > 0.0 {
+        return Some(content_box);
     }
-    styled_padding_axis(ctx, fragment.box_id, horizontal).or(Some(fallback))
+    styled_content_axis(ctx, fragment.box_id, horizontal).or(Some(fallback))
 }
 
-fn styled_padding_axis(ctx: &LayoutCtx<'_>, box_id: BoxId, horizontal: bool) -> Option<f32> {
+fn styled_content_axis(ctx: &LayoutCtx<'_>, box_id: BoxId, horizontal: bool) -> Option<f32> {
     let style = ctx.boxes.style(box_id)?;
     let padding = resolved_padding(style, None);
     let border = resolved_border(style);
@@ -816,7 +1206,7 @@ fn styled_padding_axis(ctx: &LayoutCtx<'_>, box_id: BoxId, horizontal: bool) -> 
         padding_extra + border_extra,
         style.box_sizing,
     );
-    Some((border_box - border_extra).max(0.0))
+    Some((border_box - padding_extra - border_extra).max(0.0))
 }
 
 fn adjust_overconstrained_axis(
@@ -1677,5 +2067,199 @@ mod round2_tests {
             .get(fixed_frag)
             .expect("fragment")
             .is_fixed_position());
+    }
+
+    #[test]
+    fn sticky_preserves_inline_lines_in_child_fragment() {
+        let mut boxes = BoxTree::new();
+        let sticky_box = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            style! { position: PositionKind::Sticky, inset: [px(10.0), LengthPctAuto::Auto, LengthPctAuto::Auto, LengthPctAuto::Auto] },
+            BoxMetadata::default(),
+        );
+        let mut text = TextContext::new();
+        let mut fragments = FragmentTree::new();
+        let mut cache = LayoutCache::new();
+        let rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 40.0,
+        };
+        let frag = fragments.alloc_fragment(FragmentInit::new(sticky_box, None, rect));
+        let line_items = [crate::fragment::LineItem::TextRun {
+            node_id: Some(wave_dom::NodeId::from_index(7).expect("node")),
+            font_id: 0,
+            font_size_px: 16.0,
+            glyph_start: 0,
+            glyph_len: 0,
+            source_start: 0,
+            source_end: 4,
+            x: 0.0,
+            y: 0.0,
+            width: 40.0,
+            is_rtl: false,
+            is_vertical: false,
+        }];
+        let (item_start, item_len) = fragments.push_line_items(&line_items);
+        let line = crate::fragment::LineBox {
+            rect: PhysicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: 40.0,
+                height: 20.0,
+            },
+            baseline: 16.0,
+            ascent: 16.0,
+            descent: 4.0,
+            item_start,
+            item_len,
+            truncated_by_line_clamp: false,
+        };
+        let (start, len) = fragments.push_lines([line]);
+        if let Some(f) = fragments.get_mut(frag) {
+            f.set_payload(FragmentPayload::LineRange { start, len });
+        }
+        let text_node = wave_dom::NodeId::from_index(7).expect("node");
+        fragments.register_inline_node(text_node, frag);
+        let style = boxes.style(sticky_box).expect("style").clone();
+        let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
+        record_sticky_constraint(&mut ctx, frag, &style, rect, None);
+        assert!(matches!(
+            ctx.fragments.get(frag).expect("sticky").payload(),
+            FragmentPayload::Sticky(_)
+        ));
+        let text_child = ctx
+            .fragments
+            .children(frag)
+            .next()
+            .expect("preserved line child");
+        assert_eq!(
+            ctx.fragments
+                .lines_for(ctx.fragments.get(text_child).expect("child"))
+                .len(),
+            1
+        );
+        assert_eq!(
+            ctx.fragments.inline_fragment_for_node(text_node),
+            Some(text_child)
+        );
+    }
+
+    #[test]
+    fn oof_inserts_in_box_tree_order_and_expands_scroll_overflow() {
+        let mut boxes = BoxTree::new();
+        let cb_box = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            style! {
+                position: PositionKind::Relative,
+                width: px(200.0),
+                height: px(100.0),
+                overflow_y: OverflowMode::Auto,
+            },
+            BoxMetadata::default(),
+        );
+        boxes.set_root(cb_box);
+        let indicator = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            style! {
+                position: PositionKind::Absolute,
+                inset: [px(250.0), LengthPctAuto::Auto, LengthPctAuto::Auto, px(0.0)],
+                width: px(50.0),
+                height: px(50.0),
+            },
+            BoxMetadata::default(),
+        );
+        let sticky = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            style! {
+                position: PositionKind::Sticky,
+                width: px(50.0),
+                height: px(50.0),
+            },
+            BoxMetadata::default(),
+        );
+        boxes.append_child(cb_box, indicator);
+        boxes.append_child(cb_box, sticky);
+        let mut text = TextContext::new();
+        let mut fragments = FragmentTree::new();
+        let mut cache = LayoutCache::new();
+        let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
+        let cb_frag = ctx.layout_child(cb_box, &viewport_space(), &mut ExclusionSpace::new());
+        let children: Vec<BoxId> = ctx
+            .fragments
+            .children(cb_frag)
+            .filter_map(|id| ctx.fragments.get(id).map(|f| f.box_id))
+            .collect();
+        assert_eq!(children, vec![indicator, sticky]);
+        let scroll = ctx
+            .fragments
+            .get(cb_frag)
+            .expect("cb")
+            .scroll_overflow(ctx.fragments);
+        close(scroll.height, 300.0);
+    }
+
+    #[test]
+    fn sticky_percentage_inset_reads_unallocated_scroll_container_content_box() {
+        let mut boxes = BoxTree::new();
+        let scroller = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            style! {
+                width: px(250.0),
+                height: px(150.0),
+                padding: [LengthPct::Px(10.0); 4],
+                overflow_x: OverflowMode::Auto,
+                overflow_y: OverflowMode::Hidden,
+            },
+            BoxMetadata::default(),
+        );
+        let sticky = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            style! {
+                position: PositionKind::Sticky,
+                inset: [
+                    LengthPctAuto::Auto,
+                    LengthPctAuto::Auto,
+                    LengthPctAuto::Auto,
+                    LengthPctAuto::Percent(0.4),
+                ],
+                width: px(100.0),
+                height: px(100.0),
+            },
+            BoxMetadata::default(),
+        );
+        boxes.append_child(scroller, sticky);
+        let mut text = TextContext::new();
+        let mut fragments = FragmentTree::new();
+        let mut cache = LayoutCache::new();
+        let rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let frag = fragments.alloc_fragment(FragmentInit::new(sticky, None, rect));
+        let style = boxes.style(sticky).expect("style").clone();
+        let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
+        let cb_rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 300.0,
+            height: 150.0,
+        };
+        record_sticky_constraint(&mut ctx, frag, &style, cb_rect, None);
+        let FragmentPayload::Sticky(idx) = ctx.fragments.get(frag).expect("sticky").payload()
+        else {
+            panic!("expected sticky payload");
+        };
+        let stored = ctx.fragments.sticky(idx).expect("constraint");
+        close(stored.left.expect("left"), 100.0);
     }
 }
