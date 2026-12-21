@@ -775,8 +775,7 @@ fn weak_ref_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
         return Err(err(ErrorKind::TypeError, "Invalid target for WeakRef"));
     }
     let proto = global_proto(vm, host, "WeakRef")?;
-    let base = vm.enter_roots();
-    vm.root_temp(target);
+    vm.kept_targets.insert(target);
     let raw = vm.heap.weak_refs.alloc_raw(WeakRefData {
         target: Some(target),
     });
@@ -784,7 +783,6 @@ fn weak_ref_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
     header.proto = Some(proto);
     header.payload = u64::from(raw);
     let id = vm.rooted_alloc_object(SlabClass::Class0, header);
-    vm.exit_roots(base);
     Ok(Value::from_object(id))
 }
 
@@ -798,7 +796,7 @@ fn weak_ref_deref(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<
     let Some(value) = vm.heap.weak_refs.get_raw(payload).and_then(|d| d.target) else {
         return Ok(Value::UNDEFINED);
     };
-    vm.heap.keep_alive_until_job_end(value);
+    vm.kept_targets.insert(value);
     Ok(value)
 }
 
