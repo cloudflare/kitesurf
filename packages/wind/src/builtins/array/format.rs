@@ -78,11 +78,15 @@ pub(super) fn array_to_locale_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _args: &[Value],
+    args: &[Value],
 ) -> R<Value> {
     let this = to_object(vm, host, this)?;
+    let locales = arg(args, 0);
+    let options = arg(args, 1);
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        vm.root_temp(locales);
+        vm.root_temp(options);
         let len = length_of(vm, host, this)?;
         let locale_atom = vm.atoms.intern("toLocaleString");
         let mut out = JoinText::default();
@@ -97,7 +101,7 @@ pub(super) fn array_to_locale_string(
             }
             let method = get_property(vm, host, value, locale_atom)?;
             if is_callable(vm, method) {
-                let result = vm.call_value(method, value, &[], host)?;
+                let result = vm.call_value(method, value, &[locales, options], host)?;
                 vm.root_temp(result);
                 let text = ops::to_string_id_value(vm, host, result)?;
                 out.push_string(&vm.heap.strings, text);

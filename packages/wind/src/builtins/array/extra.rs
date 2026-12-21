@@ -950,6 +950,35 @@ mod tests {
         assert_eq!(eval_with_fuel(dense, 1_000), ("-1".to_owned(), 880));
     }
     #[test]
+    fn to_locale_string_forwards_locales_and_options() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "[0].toLocaleString('th-u-nu-thai',{minimumFractionDigits:3})",
+                "๐.๐๐๐",
+            ),
+            (
+                "(function(){var got=[];var spy={toLocaleString:function(){got.push(Array.prototype.slice.call(arguments));return 'ok'}};var u={};var a=[spy].toLocaleString(u,u);return a+'|'+got.length+'|'+(got[0][0]===u&&got[0][1]===u&&got[0].length===2)})()",
+                "ok|1|true",
+            ),
+            (
+                "(function(){var got=[];var spy={toLocaleString:function(){got.push(arguments.length);return 'x'}};[spy].toLocaleString('en',{},9);[spy].toLocaleString();return got.join(',')+'|'+[1,null,undefined,2].toLocaleString('en-US')})()",
+                "2,2|1,,,2",
+            ),
+            ("[1234.5].toLocaleString('de-DE')", "1.234,5"),
+            (
+                "(function(){var o=Object.create(null);o.toLocaleString=function(){return 'custom'};return [o].toLocaleString()+[1,2].toLocaleString('en-US')})()",
+                "custom1,2",
+            ),
+            (
+                "(function(){var seen=[];var a=[{toLocaleString:function(l,o){seen.push(l,o);return 'A'}},null,undefined,{toLocaleString:function(l,o){seen.push(l,o);return 'B'}}];var r=a.toLocaleString('de-DE',{minimumFractionDigits:1});return r+'|'+seen.join(',')})()",
+                "A,,,B|de-DE,[object Object],de-DE,[object Object]",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
+    }
+    #[test]
     fn exhausted_fuel_stops_unbounded_array_loops() {
         let exhausted = (format!("InternalError: {LOOPS}"), 0);
         for source in [
