@@ -401,6 +401,39 @@ fn parameter_tdz_checks_only_names_read_before_their_parameter() {
 }
 
 #[test]
+fn parameter_eval_rejects_var_collisions_before_executing_code() {
+    for params in [
+        "a = eval('ran = 1; var a')",
+        "a, b = eval('ran = 1; var a')",
+        "a = eval('ran = 1; function b() {}'), b",
+        "{a = eval('ran = 1; var a')} = {}",
+        "a = eval('ran = 1; var a'), ...rest",
+    ] {
+        for call in [
+            format!("(function({params}) {{ ran = 2; }})()"),
+            format!("(({params}) => {{ ran = 2; }})()"),
+        ] {
+            let source = format!(
+                "var ran = 0; try {{ {call} }} catch (e) {{ ran += e instanceof SyntaxError ? 3 : 4; }} ran"
+            );
+            assert_eq!(crate::eval_fresh(&source).unwrap(), "3", "{source}");
+        }
+    }
+}
+
+#[test]
+fn parameter_eval_accepts_independent_declarations() {
+    let source = r#"
+        function f(a = eval("'use strict'; var a = 4; a"), b = eval("let b = 5; b")) {
+            eval("var a = 6");
+            return [a, b].join();
+        }
+        f();
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "6,5");
+}
+
+#[test]
 fn eval_and_with_poison_only_their_own_function() {
     let source = r#"
         function withEval() { eval("var z = 1"); return 1; }

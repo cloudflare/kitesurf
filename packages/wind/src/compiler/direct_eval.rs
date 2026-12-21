@@ -461,17 +461,20 @@ impl Program {
         } else {
             SmallVec::new()
         };
-        let param_arguments = bindings
-            .iter()
-            .any(|entry| entry.0 == c.atom_arguments && entry.2 == 3);
-        if in_params
-            && (!caller_arrow || param_arguments)
-            && hoisted.iter().any(|(atom, _)| *atom == c.atom_arguments)
-        {
-            return Err(JsError::new(
-                ErrorKind::SyntaxError,
-                "arguments may not be declared in parameter initializers",
-            ));
+        // Sloppy eval in a parameter initializer would place its vars outside the
+        // parameter environment. Strict eval keeps its declarations in its own scope.
+        if in_params && sloppy {
+            for (atom, _) in collect_function_vars(arena, stmts, false) {
+                let parameter = bindings.iter().any(|&(name, _, tag)| {
+                    name == atom && eval_binding_kind(tag) == BindingKind::Param
+                });
+                if parameter || (!caller_arrow && atom == c.atom_arguments) {
+                    return Err(JsError::new(
+                        ErrorKind::SyntaxError,
+                        "Identifier has already been declared",
+                    ));
+                }
+            }
         }
         for &(atom, kind) in &hoisted {
             let parent = bindings.iter().find(|entry| entry.0 == atom).copied();
