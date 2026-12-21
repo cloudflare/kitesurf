@@ -3541,7 +3541,9 @@ dependencies = [
 name = "wave-paint"
 version = "0.0.1"
 dependencies = [
+ "data-url",
  "kurbo",
+ "roxmltree",
  "rustc-hash",
  "stylo",
  "wave-dom",

@@ -10,6 +10,7 @@ pub mod backgrounds_text;
 pub mod borders_shadows;
 pub mod effects_replaced;
 pub mod ksc0_sink;
+mod reference_filter;
 pub mod stacking;
 pub mod style_extract;
 
@@ -767,10 +768,15 @@ fn begin_effect_scope<S: PaintSink>(
     let foreign_anchor = node_override.is_some() && frag.node_id != node_override;
     doc.with_computed_style(node, |cv| {
         let mut spec = match border_rect_override {
-            Some(rect) => style_extract::extract_effect_spec_with_border_rect(cv, rect),
-            None => {
-                style_extract::extract_effect_spec(cv, fragments, fragment_id, frag, abs_origin)
-            }
+            Some(rect) => style_extract::extract_effect_spec_with_border_rect(cv, doc, rect),
+            None => style_extract::extract_effect_spec(
+                cv,
+                doc,
+                fragments,
+                fragment_id,
+                frag,
+                abs_origin,
+            ),
         };
         if foreign_anchor {
             spec.transform = None;
@@ -3192,6 +3198,22 @@ mod tests {
             sink.backdrop_filters,
             vec![vec![FilterOp::GaussianBlur(2.0)]]
         );
+    }
+
+    #[test]
+    fn inline_reference_filter_blurs_like_blur_function() {
+        let paint = |filter: &str| {
+            let html = format!(
+                "<!doctype html><html><body><span style=\"filter:{filter}\">hello</span>\
+                 </body></html>"
+            );
+            paint_html(&html, viewport()).layer_filters
+        };
+        let svg = "url(&quot;data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'>\
+                   <filter id='b'><feGaussianBlur stdDeviation='4'/></filter></svg>#b&quot;)";
+        let reference = paint(svg);
+        assert!(!reference.is_empty());
+        assert_eq!(reference, paint("blur(4px)"));
     }
 
     #[test]

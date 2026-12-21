@@ -11,7 +11,9 @@ _DEPS = [
     "//packages/wave-dom:wave_dom",
     "//packages/wave-layout:wave_layout",
     "//packages/wave-text:wave_text",
+    "@crates//:data-url",
     "@crates//:kurbo",
+    "@crates//:roxmltree",
     "@crates//:rustc-hash",
     "@crates//:stylo",
 ]

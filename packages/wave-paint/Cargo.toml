@@ -9,6 +9,8 @@ wave-dom = { path = "../wave-dom" }
 wave-layout = { path = "../wave-layout" }
 wave-text = { path = "../wave-text" }
 kurbo = { workspace = true }
+data-url = "0.3.2"
+roxmltree = "0.21.1"
 rustc-hash = "2"
 stylo = { version = "0.25", default-features = false, features = ["servo"] }
 
