@@ -177,7 +177,10 @@ cargo_workspaces.patched(
 cargo_workspaces.workspace(
     name = "cargo_ws_core",
     lockfile = "//:Cargo.lock",
-    members = {"packages/core": "//packages/core:Cargo.toml"},
+    members = {
+        "packages/core": "//packages/core:Cargo.toml",
+        "packages/wind": "//packages/wind:Cargo.toml",
+    },
 )
 cargo_workspaces.workspace(
     name = "cargo_ws_wind",

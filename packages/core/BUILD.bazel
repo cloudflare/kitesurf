@@ -47,7 +47,7 @@ cargo_toml_env_vars(
         rustc_flags = rustc_flags + (["--cfg=" + cfg] if cfg else []),
         tags = ["manual"],
         visibility = ["//packages/core/pkg:__pkg__"],
-        deps = all_crate_deps(normal = True) + (["//scripts/hotpath:wasm_backend"] if cfg == "hotpath_wasm" else []),
+        deps = all_crate_deps(normal = True) + ["//packages/wind:wind"] + (["//scripts/hotpath:wasm_backend"] if cfg == "hotpath_wasm" else []),
     )
     for name, platform, cfg, rustc_flags, exec_properties in [
         ("kitesurf_core", "//bazel/rust:wasm32_unwind", "", ["-Clto=fat"], RUST_LTO),
@@ -110,7 +110,7 @@ rust_test(
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     rustc_env = {"CARGO_MANIFEST_DIR": package_name()},
     rustc_env_files = [":cargo_env"],
-    deps = all_crate_deps(normal = True, normal_dev = True),
+    deps = all_crate_deps(normal = True, normal_dev = True) + ["//packages/wind:wind"],
 )
 
 # A separate process keeps other core tests' font registrations from clearing the cache.
