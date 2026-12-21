@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
-use crate::compiler::scope::Resolved;
+use crate::compiler::scope::{BindingKind, Resolved};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -356,15 +356,21 @@ impl SinglePass<'_> {
 
     pub(super) fn identifier_ev(&mut self, atom: Atom, span: Span) -> R<Ev> {
         match self.resolve_name_parts(atom, span.start)? {
-            (Resolved::Local { reg, .. }, captured, id) => {
+            (Resolved::Local { reg, kind, .. }, captured, id) => {
                 if let Some(cv) = self.const_values.get(&id) {
                     return Ok(Ev::Const(cv.clone()));
                 }
+                if kind == BindingKind::Const {
+                    return Ok(Ev::LocalValue(reg));
+                }
                 Ok(Ev::Local { reg, captured })
             }
-            (Resolved::Upval { index, .. }, _, id) => {
+            (Resolved::Upval { index, kind, .. }, _, id) => {
                 if let Some(cv) = self.const_values.get(&id) {
                     return Ok(Ev::Const(cv.clone()));
+                }
+                if kind == BindingKind::Const {
+                    return Ok(Ev::Temp(self.value_reg(Ev::Upval(index), span)?));
                 }
                 Ok(Ev::Upval(index))
             }
@@ -413,9 +419,7 @@ impl<'a> Compiler<'a> {
         arg: ExprId,
         span: Span,
     ) -> Result<bool, JsError> {
-        if let ExprKind::Identifier(atom) = self.arena.expr(arg).kind
-            && let Resolved::Local { reg, .. } = self.resolve_name(atom)?
-        {
+        if let Some(reg) = self.writable_local(arg)? {
             let imm = match op {
                 UpdateOp::Increment => 1,
                 UpdateOp::Decrement => -1,

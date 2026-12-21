@@ -616,6 +616,28 @@ impl<'a> Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
+    // Direct register writes bypass the checks in prepare_lvalue and store_lvalue.
+    // A rejected write must still evaluate the RHS without clobbering the binding.
+    pub(crate) fn writable_local(&mut self, target: ExprId) -> Result<Option<u8>, JsError> {
+        let node = self.arena.expr(target);
+        let ExprKind::Identifier(atom) = node.kind else {
+            return Ok(None);
+        };
+        let Resolved::Local {
+            reg,
+            kind,
+            init_pos,
+            needs_tdz,
+        } = self.resolve_name(atom)?
+        else {
+            return Ok(None);
+        };
+        if kind == BindingKind::Const || (needs_tdz && node.span.start < init_pos) {
+            return Ok(None);
+        }
+        Ok(Some(reg))
+    }
+
     pub(crate) fn emit_assign(
         &mut self,
         dst: u8,
@@ -663,9 +685,7 @@ impl<'a> Compiler<'a> {
                 "unsupported compound assignment",
             )
         })?;
-        if let ExprKind::Identifier(atom) = self.arena.expr(target).kind
-            && let Resolved::Local { reg, .. } = self.resolve_name(atom)?
-        {
+        if let Some(reg) = self.writable_local(target)? {
             if let Some(imm) = self.add_imm(binary, value) {
                 self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
                 self.emit_mov(dst, reg, span);
@@ -723,20 +743,9 @@ impl<'a> Compiler<'a> {
             return result;
         }
         if let ExprKind::Identifier(atom) = self.arena.expr(target).kind
-            && let Resolved::Local {
-                reg,
-                kind,
-                init_pos,
-                needs_tdz,
-            } = self.resolve_name(atom)?
+            && let Some(reg) = self.writable_local(target)?
         {
             if op == AssignOp::Assign {
-                if kind == BindingKind::Const
-                    && !(needs_tdz && self.arena.expr(target).span.start < init_pos)
-                {
-                    self.compile_expr_to(value, reg)?;
-                    return self.emit_raise_type_error(span);
-                }
                 self.compile_expr_to(value, reg)?;
                 if matches!(self.arena.expr(raw_target).kind, ExprKind::Identifier(_))
                     && self.is_anonymous_function_definition(value)
