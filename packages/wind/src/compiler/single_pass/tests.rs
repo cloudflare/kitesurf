@@ -248,6 +248,30 @@ fn element_reads_reject_nullish_bases_before_key_conversion() {
 }
 
 #[test]
+fn object_literal_defines_properties_over_inherited_read_only_data() {
+    let source = "var p = Object.freeze({ x: 1 }); \
+        var o = { __proto__: p, x: 2 }; o.x + ':' + Object.keys(o).join()";
+    assert_parity(source);
+    assert_eq!(run_ast(source).as_deref(), Ok("s2:x"));
+}
+
+#[test]
+fn object_literal_shorthand_is_not_a_prototype_setter() {
+    let source = "var __proto__ = { x: 1 }, o = { __proto__ }; \
+        [Object.keys(o).join(), Object.getPrototypeOf(o) === Object.prototype, o.x].join()";
+    assert_parity(source);
+    assert_eq!(run_ast(source).as_deref(), Ok("s__proto__,true,"));
+}
+
+#[test]
+fn object_literal_converts_a_computed_key_before_its_value() {
+    let source = "var log = '', k = { toString: function () { log += 'k'; return 'p'; } }; \
+        var o = { [k]: (log += 'v', 2) }; log + o.p";
+    assert_parity(source);
+    assert_eq!(run_ast(source).as_deref(), Ok("skv2"));
+}
+
+#[test]
 fn compound_member_assignment_converts_key_once_before_rhs() {
     let source = "var log = ''; var o = { p: 1 }; \
         var k = { toString: function () { log += 'k'; return 'p'; } }; \

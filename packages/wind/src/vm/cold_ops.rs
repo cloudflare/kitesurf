@@ -984,7 +984,7 @@ fn set_proto(vm: &mut Vm, target: Value, proto: Value, instr_pc: u32) -> Result<
         return Err(JsError::new(ErrorKind::TypeError, "not an object"));
     };
     if !proto.is_object() && !proto.is_null() {
-        return Err(JsError::new(ErrorKind::TypeError, "invalid prototype"));
+        return Ok(false);
     }
     let mut header = vm.heap.header(id);
     header.proto = proto.as_object();

@@ -4,7 +4,7 @@
 
 //! Inline-cache population, slow property reads/writes, and metadata helpers.
 
-use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry, PicTable};
+use crate::compiler::bytecode::{IcKind, InlineCache, Opcode, PicEntry, PicTable, decode_c, decode_op};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ObjectKind, ObjHeader};
 use crate::host::HostHooks;
@@ -818,11 +818,12 @@ pub(crate) fn set_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     chunk: ChunkId,
-    ic_index: usize,
+    word: u32,
     target: Value,
     value: Value,
     instr_pc: u32,
 ) -> OpResult {
+    let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return error_outcome(
             vm,
@@ -865,7 +866,12 @@ pub(crate) fn set_prop_ic(
         }
         let before_shape = header.shape;
         let before_inline = header.inline_cap;
-        let result = match property::set_property(vm, host, target, cache.atom, value, strict) {
+        let write = if decode_op(word) == Opcode::DefinePropIc {
+            property::define_data_property(vm, host, id, cache.atom, value, PropertyFlags::DEFAULT)
+        } else {
+            property::set_property(vm, host, target, cache.atom, value, strict)
+        };
+        let result = match write {
             Ok(result) => result,
             Err(error) => return exception::raise_error(vm, instr_pc, error),
         };

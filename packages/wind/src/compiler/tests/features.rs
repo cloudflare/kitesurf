@@ -164,6 +164,54 @@ fn method_call_uses_call_method_ic_window() {
 }
 
 #[test]
+fn full_cache_tables_do_not_share_literal_transitions_with_assignment() {
+    let props = (0..260)
+        .map(|i| format!("k{i}: {i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let source = format!(
+        "var a = {{ x: 1 }}, b = {{ {props} }}, n = 0; \
+         var p = {{ set x(v) {{ n += v; }} }}, o = {{ __proto__: p }}; \
+         o.x = 5; [a.x, b.k259, n, Object.hasOwn(o, 'x')].join()"
+    );
+    assert_eq!(crate::eval_fresh(&source).unwrap(), "1,259,5,false");
+}
+
+#[test]
+fn object_literal_defines_own_properties_without_assignment() {
+    let source = "var log = '', p = {}; \
+        Object.defineProperty(p, 'x', { set: function (v) { log += 'set'; } }); \
+        Object.defineProperty(p, 'y', { value: 0 }); \
+        var o = { __proto__: p, x: 2, y: 3 }; \
+        [log, o.x, o.y, Object.keys(o).join(), Object.getPrototypeOf(o) === p].join('|')";
+    assert_eq!(crate::eval_fresh(source).unwrap(), "|2|3|x,y|true");
+}
+
+#[test]
+fn object_literal_initializers_bypass_inherited_proxy_traps() {
+    let source = r#"
+        var log = [];
+        var p = new Proxy({}, { set(t, k) { log.push(k); return false; } });
+        var o = { __proto__: p, x: 2, m() { return this.x; } };
+        var r = [log.length, o.m(), Object.keys(o).join()];
+        o.y = 4;
+        r.concat(log).join()
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "0,2,x,m,y");
+}
+
+#[test]
+fn object_literal_proto_syntax_is_not_an_ordinary_set() {
+    let source = r#"
+        delete Object.prototype.__proto__;
+        var a = { "__proto__": null }, b = { __proto__: 3 }, c = { ["__proto__"]: 7 };
+        [Object.getPrototypeOf(a) === null, Object.keys(a).length, Object.keys(b).length,
+            Object.getPrototypeOf(b) === Object.prototype, c.__proto__].join()
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "true,0,0,true,7");
+}
+
+#[test]
 fn object_literals_encode_presized_slab_classes() {
     for (source, expected_class) in [
         ("function f() { return {}; }", 0u16),

@@ -26,8 +26,8 @@ impl<'a> Compiler<'a> {
 
     /// Reuses an existing inline cache slot for `atom` before allocating another.
     pub(crate) fn reusable_ic_slot(&mut self, atom: Atom) -> Option<u8> {
-        if let Some(idx) = self.ctx().ics.iter().position(|ic| ic.atom == atom) {
-            return Some(idx as u8);
+        if let Some(slot) = self.ctx().shared_ic_slot(atom) {
+            return Some(slot);
         }
         if self.ctx().ics.len() >= OWNED_IC_SLOT_LIMIT {
             return None;

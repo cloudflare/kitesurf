@@ -186,6 +186,12 @@ impl SinglePass<'_> {
                 self.parse_assignment_into(key)?;
                 self.expect_p(P::RBracket)?;
                 self.expect_p(P::Colon)?;
+                self.emit_ext(
+                    ExtOp::ToPropertyKey,
+                    u16::from(key),
+                    u32::from(key),
+                    prop_span,
+                );
                 let value = self.alloc_temp()?;
                 self.parse_assignment_into(value)?;
                 let payload = res as u32 | ((key as u32) << 8) | ((value as u32) << 16);
@@ -206,19 +212,25 @@ impl SinglePass<'_> {
                     } else {
                         false
                     };
-                    if simple {
+                    let value = if simple {
                         let ev = self.parse_primary()?;
-                        let value = self.value_reg(ev, prop_span)?;
-                        self.set_property(res, atom, value, prop_span)?;
+                        self.value_reg(ev, prop_span)?
                     } else {
                         let value = self.alloc_temp()?;
                         self.parse_assignment_into(value)?;
-                        self.set_property(res, atom, value, prop_span)?;
+                        value
+                    };
+                    if self.atoms.resolve(atom) == Some("__proto__") {
+                        let scratch = self.alloc_temp()?;
+                        let payload = u32::from(res) | (u32::from(value) << 8);
+                        self.emit_ext(ExtOp::SetProto, u16::from(scratch), payload, prop_span);
+                    } else {
+                        self.define_literal_data(res, atom, value, prop_span)?;
                     }
                 } else {
                     let ev = self.identifier_ev(atom, prop_span)?;
                     let value = self.value_reg(ev, prop_span)?;
-                    self.set_property(res, atom, value, prop_span)?;
+                    self.define_literal_data(res, atom, value, prop_span)?;
                 }
             }
             self.free_temps(prop_mark);
@@ -231,16 +243,14 @@ impl SinglePass<'_> {
         Ok(Ev::Temp(res))
     }
 
-    fn set_property(&mut self, obj: u8, atom: Atom, value: u8, span: Span) -> R<()> {
-        if let Some(slot) = self.ic_slot(atom) {
-            self.emit_abc(Opcode::SetPropIc, obj, value, slot, span);
+    fn define_literal_data(&mut self, obj: u8, atom: Atom, value: u8, span: Span) -> R<()> {
+        if let Some(slot) = self.ctx_mut().literal_ic_slot(atom) {
+            self.emit_abc(Opcode::DefinePropIc, obj, value, slot, span);
             return Ok(());
         }
-        let mark = self.temp_mark();
-        let key = self.alloc_temp()?;
-        self.emit_atom_key_const(atom, key, span)?;
-        self.emit_abc(Opcode::SetElem, obj, key, value, span);
-        self.free_temps(mark);
+        let idx = self.chunk_atom_idx(atom)?;
+        let payload = u32::from(obj) | (u32::from(value) << 8) | (u32::from(idx) << 16);
+        self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
         Ok(())
     }
 }

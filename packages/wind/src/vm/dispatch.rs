@@ -613,7 +613,7 @@ impl Vm {
                         super::ic::get_prop_ic(self, host, chunk_id, usize::from(c), obj, ipc);
                     apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }
-                Opcode::SetPropIc => {
+                Opcode::SetPropIc | Opcode::DefinePropIc => {
                     let a = decode_a(word);
                     let c = decode_c(word);
                     let target = pin.reg(reg_base + usize::from(a));
@@ -622,15 +622,8 @@ impl Vm {
                     if fast_set_prop(&pin, cache, target, value) {
                         continue;
                     }
-                    let result = super::ic::set_prop_ic(
-                        self,
-                        host,
-                        chunk_id,
-                        usize::from(c),
-                        target,
-                        value,
-                        ipc,
-                    );
+                    let result =
+                        super::ic::set_prop_ic(self, host, chunk_id, word, target, value, ipc);
                     apply_void_result!(self, pin, result, pc, chunk_id, reg_base);
                 }
                 Opcode::GetElem | Opcode::GetElemRef => {
