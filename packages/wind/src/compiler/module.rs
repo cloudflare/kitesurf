@@ -874,8 +874,7 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let argc = 1 + exprs.len();
-        self.compile_expr_to(tag, base)?;
-        self.emit_undefined(base + 1, span);
+        self.emit_callee(tag, base, span)?;
         let template_reg = base + 2;
         let mark = self.temp_mark();
         let quasi_count = quasi_ids.len();

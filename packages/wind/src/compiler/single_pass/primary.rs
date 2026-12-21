@@ -386,7 +386,7 @@ impl SinglePass<'_> {
                 Ok(Ev::Upval(index))
             }
             (Resolved::Global, _, _) => Ok(Ev::Global(atom)),
-            (Resolved::WideLocal { .. }, _, _) => Err(()),
+            (Resolved::WideLocal { .. } | Resolved::Dynamic { .. }, _, _) => Err(()),
         }
     }
 }

@@ -351,7 +351,7 @@ impl<'a> SinglePass<'a> {
                 self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
                 Ok(())
             }
-            Resolved::WideLocal { .. } => Err(()),
+            Resolved::WideLocal { .. } | Resolved::Dynamic { .. } => Err(()),
         }
     }
 
@@ -375,7 +375,7 @@ impl<'a> SinglePass<'a> {
                 );
                 Ok(())
             }
-            Resolved::WideLocal { .. } => Err(()),
+            Resolved::WideLocal { .. } | Resolved::Dynamic { .. } => Err(()),
         }
     }
 }

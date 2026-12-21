@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::const_fold::{eval_const_binary, eval_const_unary};
-use crate::compiler::scope::{Binding, BindingKind, Resolved, ScopeFrame};
+use crate::compiler::scope::{Binding, BindingKind, ScopeFrame};
 use crate::compiler::verify::verify_chunk_inner;
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
@@ -71,7 +71,7 @@ pub(crate) struct FuncCtx {
     pub ics: Vec<InlineCache>,
     pub upvalues: Vec<UpvalueDesc>,
     pub upvalue_cache: Vec<(u32, u16)>,
-    pub with_fallbacks: FxHashMap<Atom, Resolved>,
+    pub dynamic_scopes: SmallVec<[crate::compiler::dynamic_scope::DynamicScope; 1]>,
     pub handlers_pending: Vec<PendingHandler>,
     pub(super) yield_cleanups: Vec<super::stmt::YieldCleanup>,
     pub child_chunks: Vec<ChunkId>,
@@ -120,7 +120,7 @@ impl FuncCtx {
             ics: Vec::new(),
             upvalues: Vec::new(),
             upvalue_cache: Vec::new(),
-            with_fallbacks: FxHashMap::default(),
+            dynamic_scopes: SmallVec::new(),
             handlers_pending: Vec::new(),
             yield_cleanups: Vec::new(),
             child_chunks: Vec::new(),
@@ -184,9 +184,6 @@ pub(crate) struct Compiler<'a> {
     pub const_atoms: FxHashSet<Atom>,
     scratch_jump: Vec<bool>,
     pub(crate) pending_instance_fields: Vec<(PropKey, ExprId)>,
-    /// Resolve hidden with-body bindings for fallback emission.
-    pub(crate) resolve_hidden: bool,
-    pub(crate) with_chunk_fallbacks: FxHashMap<ChunkId, FxHashMap<Atom, Resolved>>,
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
 }
 
@@ -222,8 +219,6 @@ impl<'a> Compiler<'a> {
             const_atoms: FxHashSet::default(),
             scratch_jump: Vec::new(),
             pending_instance_fields: Vec::new(),
-            resolve_hidden: false,
-            with_chunk_fallbacks: FxHashMap::default(),
             private_scopes: Vec::new(),
         }
     }
@@ -696,7 +691,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn const_binding_value_from(&mut self, mut func: usize, atom: Atom, at: u32) -> Option<Value> {
-        if !self.const_atoms.contains(&atom) {
+        if !self.const_atoms.contains(&atom) || self.dynamic_shadows(atom) {
             return None;
         }
         loop {
@@ -901,8 +896,7 @@ impl<'a> Compiler<'a> {
             }
             self.emit_member_on_reg(base, base + 1, property, span)?;
         } else {
-            self.emit_chain_node(callee, base, fail)?;
-            self.emit_undefined(base + 1, span);
+            self.emit_chain_callee(callee, inner, base, fail, span)?;
         }
         if optional {
             self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, base, fail, span);
@@ -972,7 +966,6 @@ impl<'a> Compiler<'a> {
                 is_finally: pending.is_finally,
             });
         }
-        let with_fallbacks = std::mem::take(&mut f.with_fallbacks);
         let mut body = ChunkBody {
             name: f.name,
             flags: ChunkFlags(f.flags),
@@ -997,9 +990,6 @@ impl<'a> Compiler<'a> {
         let fast_regs = f.max_fast_regs;
         self.cur = f.parent.unwrap_or(0);
         let id = self.chunks.push(body);
-        if !with_fallbacks.is_empty() {
-            self.with_chunk_fallbacks.insert(id, with_fallbacks);
-        }
         self.chunks.set_fast_regs(id, fast_regs);
         Ok(id)
     }

@@ -61,7 +61,6 @@ struct FinalizerFrame {
 #[derive(Default)]
 struct Ctx {
     finalizers: Vec<FinalizerFrame>,
-    with_stack: Vec<u8>,
     using_scopes: Vec<UsingScope>,
     completion: Option<u8>,
 }
@@ -361,7 +360,7 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
         self.emit_undefined(tmp, span);
-        let result = self.store_ident_or_binding(atom, tmp, span);
+        let result = self.store_name(atom, tmp, span);
         self.free_temps(mark);
         result
     }
@@ -394,7 +393,7 @@ impl<'a> Compiler<'a> {
             if let Some(name) = name {
                 self.emit_define_function_name(tmp, name, span)?;
             }
-            self.store_ident_or_binding(atom, tmp, span)?;
+            self.store_name(atom, tmp, span)?;
             self.free_temps(mark);
             return Ok(());
         }
@@ -406,33 +405,6 @@ impl<'a> Compiler<'a> {
         }
         self.free_temps(mark);
         result
-    }
-
-    fn store_ident_or_binding(
-        &mut self,
-        atom: Atom,
-        value_reg: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        match self.resolve_name(atom)? {
-            Resolved::Local { reg, .. } => {
-                self.emit_mov(reg, value_reg, span);
-                Ok(())
-            }
-            Resolved::WideLocal { slot, .. } => {
-                self.emit_set_wide_local(value_reg, slot, span);
-                Ok(())
-            }
-            Resolved::Upval { index, .. } => {
-                self.emit_abx(Opcode::SetUpval, value_reg, index, span);
-                Ok(())
-            }
-            Resolved::Global => {
-                let idx = self.chunk_atom_idx(atom)?;
-                self.emit_ext(ExtOp::SetGlobalIc, value_reg as u16, idx as u32, span);
-                Ok(())
-            }
-        }
     }
 
     fn compile_if(
@@ -961,7 +933,7 @@ impl<'a> Compiler<'a> {
         let tmp = self.alloc_temp(span)?;
         let result = self.compile_class_into(class, tmp, span);
         if result.is_ok() {
-            self.store_ident_or_binding(atom, tmp, span)?;
+            self.store_name(atom, tmp, span)?;
         }
         self.free_temps(mark);
         result

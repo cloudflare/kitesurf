@@ -144,6 +144,90 @@ impl Opcode {
     }
 }
 
+impl ExtOp {
+    /// Decodes the cold sub-opcode byte from an `Opcode::Ext` header.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        Some(match byte {
+            0 => Self::Nop,
+            1 => Self::Pow,
+            2 => Self::BitNot,
+            3 => Self::Pos,
+            4 => Self::TypeOf,
+            5 => Self::TypeOfGlobal,
+            6 => Self::Eq,
+            7 => Self::NotEq,
+            8 => Self::StrictNotEq,
+            9 => Self::Gt,
+            10 => Self::Ge,
+            11 => Self::In,
+            12 => Self::InstanceOf,
+            13 => Self::DeleteProp,
+            14 => Self::DeleteElem,
+            15 => Self::SetGlobalIc,
+            16 => Self::DeclareGlobalVar,
+            17 => Self::DeclareGlobalLex,
+            18 => Self::NewClosure,
+            19 => Self::NewArray,
+            20 => Self::NewArrayWithSpread,
+            21 => Self::NewRegExp,
+            22 => Self::Throw,
+            23 => Self::CheckTdz,
+            24 => Self::CloseUpvals,
+            25 => Self::GetIter,
+            26 => Self::IterNext,
+            27 => Self::IterClose,
+            28 => Self::ForInStart,
+            29 => Self::ForInNext,
+            30 => Self::DefineDataProp,
+            31 => Self::DefineGetter,
+            32 => Self::DefineSetter,
+            33 => Self::DefineComputedProp,
+            34 => Self::SetProto,
+            35 => Self::CopyDataProps,
+            36 => Self::CreateClass,
+            37 => Self::GetSuperProp,
+            38 => Self::SetHomeObject,
+            39 => Self::SuperConstruct,
+            40 => Self::GetPrivate,
+            43 => Self::CallSpread,
+            44 => Self::ConstructSpread,
+            45 => Self::CallDirectEval,
+            46 => Self::PushScope,
+            47 => Self::FindScope,
+            48 => Self::Yield,
+            49 => Self::YieldStar,
+            50 => Self::Await,
+            51 => Self::GetNewTarget,
+            52 => Self::GetImportMeta,
+            53 => Self::DynamicImport,
+            54 => Self::CreateArguments,
+            55 => Self::RestParams,
+            56 => Self::Debugger,
+            57 => Self::JmpIfNullish,
+            58 => Self::JmpIfNotNullish,
+            59 => Self::ToPropertyKey,
+            60 => Self::ToObject,
+            61 => Self::TemplateConcat,
+            62 => Self::GetWideLocal,
+            63 => Self::SetWideLocal,
+            64 => Self::GetSuperBase,
+            65 => Self::GetSuperElem,
+            66 => Self::SetSuperElem,
+            67 => Self::CreatePrivateKey,
+            68 => Self::GetPrivateKey,
+            69 => Self::SetPrivateKey,
+            70 => Self::HasPrivateKey,
+            71 => Self::DefinePrivateKey,
+            72 => Self::ScopeGet,
+            73 => Self::ScopeSet,
+            74 => Self::ScopeThis,
+            75 => Self::ScopeDelete,
+            76 => Self::GlobalDelete,
+            _ => return None,
+        })
+    }
+}
+
 /// Binary sub-opcode packed into `BinaryConst` header `c` byte.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -175,9 +259,7 @@ pub const BINARY_CONST_LEFT: u8 = 0x80;
 pub(crate) const DEFINE_OWN: u8 = 1 << 7;
 pub(crate) const DEFINE_SETTER: u8 = 1 << 6;
 
-pub(crate) const WITH_SRC_CLOSURE: u8 = 0xFE;
-pub(crate) const WITH_DELETE: u8 = 0xA4;
-pub(crate) const WITH_DELETE_LOCAL: u8 = 0xA9;
+pub(crate) const SCOPE_FROM_CLOSURE: u8 = 0xFE;
 
 impl BinaryConstOp {
     /// Decodes a packed sub-opcode byte, rejecting unknown values.
@@ -260,8 +342,8 @@ pub enum ExtOp {
     CallSpread = 43,
     ConstructSpread = 44,
     CallDirectEval = 45,
-    PushWith = 46,
-    PopWith = 47,
+    PushScope = 46,
+    FindScope = 47,
     Yield = 48,
     YieldStar = 49,
     Await = 50,
@@ -286,6 +368,11 @@ pub enum ExtOp {
     SetPrivateKey = 69,
     HasPrivateKey = 70,
     DefinePrivateKey = 71,
+    ScopeGet = 72,
+    ScopeSet = 73,
+    ScopeThis = 74,
+    ScopeDelete = 75,
+    GlobalDelete = 76,
 }
 
 /// Immediate operand tags for `Opcode::LoadPrim`.

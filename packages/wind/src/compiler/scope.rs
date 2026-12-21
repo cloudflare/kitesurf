@@ -78,8 +78,6 @@ pub(crate) struct ScopeFrame {
     pub wide_start: u16,
     /// True when this frame is a catch clause with a simple identifier parameter.
     pub simple_catch: bool,
-    /// True while compiling an enclosing `with` body.
-    pub hidden: bool,
 }
 
 const SCOPE_INDEX_THRESHOLD: usize = 12;
@@ -93,7 +91,6 @@ impl ScopeFrame {
             start_reg,
             wide_start,
             simple_catch: false,
-            hidden: false,
         }
     }
 
@@ -155,6 +152,9 @@ pub(crate) enum Resolved {
         needs_tdz: bool,
     },
     Global,
+    Dynamic {
+        depth: u8,
+    },
 }
 
 /// Lexical declaration collected by the hoisting pass.
@@ -543,13 +543,11 @@ pub(crate) fn has_annex_b_function(arena: &AstArena, stmts: &[StmtId], atom: Ato
 }
 
 impl<'a> crate::compiler::emit::Compiler<'a> {
-    fn lookup_binding(&self, func_idx: usize, atom: Atom) -> Option<(Binding, bool)> {
+    pub(crate) fn lookup_binding(&self, func_idx: usize, atom: Atom) -> Option<(Binding, usize)> {
         let ctx = self.funcs.get(func_idx)?;
-        let show_hidden = self.resolve_hidden || atom == self.atom_this;
-        for frame in ctx.scopes.iter().rev() {
+        for (frame_idx, frame) in ctx.scopes.iter().enumerate().rev() {
             if let Some(binding) = frame.find(atom) {
-                let hidden = frame.hidden && !show_hidden;
-                return Some((binding, hidden));
+                return Some((binding, frame_idx));
             }
         }
         None
@@ -557,10 +555,8 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
 
     #[inline(always)]
     pub(crate) fn find_in_func_scopes(&self, func_idx: usize, atom: Atom) -> Option<Binding> {
-        match self.lookup_binding(func_idx, atom) {
-            Some((binding, false)) => Some(binding),
-            _ => None,
-        }
+        self.lookup_binding(func_idx, atom)
+            .map(|(binding, _)| binding)
     }
 
     fn mark_captured(&mut self, owner: usize, id: u32) {
@@ -624,37 +620,48 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         Ok(idx)
     }
 
-    /// Resolves an identifier against current and enclosing lexical scopes.
+    /// Resolves an identifier, searching dynamic scopes before lexical bindings.
     pub(crate) fn resolve_name(&mut self, atom: Atom) -> Result<Resolved, JsError> {
+        if !self.has_dynamic_scopes() {
+            return self.resolve_static(atom);
+        }
+        if atom == self.atom_this || atom == self.atom_new_target {
+            return self.resolve_static(atom);
+        }
+        let depth = self.dynamic_depth(atom);
+        if depth == 0 {
+            return self.resolve_static(atom);
+        }
+        if self
+            .atoms
+            .resolve(atom)
+            .is_some_and(|text| text.starts_with('\0'))
+        {
+            return self.resolve_static(atom);
+        }
+        Ok(Resolved::Dynamic { depth })
+    }
+
+    /// Resolves an identifier against current and enclosing lexical scopes only.
+    pub(crate) fn resolve_static(&mut self, atom: Atom) -> Result<Resolved, JsError> {
         let cur = self.cur;
-        if let Some((binding, hidden)) = self.lookup_binding(cur, atom) {
-            if hidden {
-                return Ok(Resolved::Global);
-            }
+        if let Some((binding, _)) = self.lookup_binding(cur, atom) {
             return self.resolved_from_binding(cur, binding);
         }
         let mut parent = self.funcs.get(cur).and_then(|ctx| ctx.parent);
         while let Some(owner) = parent {
-            if let Some((binding, hidden)) = self.lookup_binding(owner, atom) {
+            if let Some((binding, _)) = self.lookup_binding(owner, atom) {
                 if binding.global {
                     return Ok(Resolved::Global);
                 }
                 let slot = binding.wide_slot.unwrap_or(u16::from(binding.reg));
                 let index = self.ensure_upvalue(cur, binding.owner, binding.id, slot)?;
-                let fallback = Resolved::Upval {
+                return Ok(Resolved::Upval {
                     index,
                     kind: binding.kind,
                     init_pos: binding.init_pos,
                     needs_tdz: binding.needs_tdz,
-                };
-                if hidden {
-                    // Nested functions still capture an upvalue fallback for `with` reads/sets.
-                    if let Some(ctx) = self.funcs.get_mut(cur) {
-                        ctx.with_fallbacks.insert(atom, fallback);
-                    }
-                    return Ok(Resolved::Global);
-                }
-                return Ok(fallback);
+                });
             }
             parent = self.funcs.get(owner).and_then(|ctx| ctx.parent);
         }
@@ -695,9 +702,6 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         let ctx = self.funcs.get_mut(self.cur)?;
         let scope = ctx.func_scope;
         let frame = ctx.scopes.get_mut(scope)?;
-        if frame.hidden {
-            return None;
-        }
         let binding = frame
             .bindings
             .iter_mut()
@@ -722,7 +726,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     pub(crate) fn annex_b_outer_write(&self, atom: Atom) -> Option<AnnexBWrite> {
         let ctx = self.funcs.get(self.cur)?;
         let scope_idx = ctx.scopes.len().checked_sub(1)?;
-        if scope_idx == ctx.func_scope || ctx.scopes[scope_idx].hidden {
+        if scope_idx == ctx.func_scope {
             return None;
         }
         let candidate = ctx.scopes[scope_idx].find(atom)?;
@@ -730,17 +734,11 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             return None;
         }
         let target_frame = ctx.scopes.get(ctx.func_scope)?;
-        if target_frame.hidden {
-            return None;
-        }
         let target = target_frame.find(atom)?;
         if !matches!(target.kind, BindingKind::Var | BindingKind::Function) {
             return None;
         }
         for (index, frame) in ctx.scopes.iter().enumerate() {
-            if frame.hidden {
-                continue;
-            }
             for binding in &frame.bindings {
                 if binding.atom != atom {
                     continue;

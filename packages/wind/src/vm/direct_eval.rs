@@ -21,10 +21,6 @@ const EVAL_LEX_SCOPE_PREFIX: &str = "\u{1}ks-eval-lex-scope|";
 const EVAL_STATE_PREFIX: &str = "\u{1}ks-eval-state|";
 const DYNAMIC_SCOPE_MARKER: &str = "\u{1}ks-dynamic-scope";
 
-/// Global writes from scripts and direct eval must mirror the global object.
-#[rustfmt::skip]
-pub(super) fn is_direct_eval_chunk(_vm: &mut Vm) -> bool { true }
-
 #[rustfmt::skip]
 fn last_chunk(vm: &Vm) -> Option<ChunkId> { vm.frames.last().map(|f| f.chunk) }
 #[rustfmt::skip]
@@ -383,11 +379,6 @@ pub(crate) fn clear_global_identifier(vm: &mut Vm, atom: Atom) {
         vm.global_index.insert(moved, slot);
     }
 }
-#[rustfmt::skip]
-pub(super) fn write_global_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom, value: Value) -> bool {
-    assign_global_identifier(vm, host, atom, value, false).unwrap_or(false)
-}
-
 fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {
         return false;

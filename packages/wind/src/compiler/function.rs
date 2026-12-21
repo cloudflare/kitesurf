@@ -252,8 +252,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         } else {
-            self.compile_expr_to(callee, base)?;
-            self.emit_undefined(base + 1, span);
+            self.emit_callee(callee, base, span)?;
         }
         for (index, &arg) in arg_ids.iter().enumerate() {
             let reg = base + 2 + index as u8;
@@ -282,8 +281,7 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let is_direct_eval = self.is_direct_eval_callee(callee);
-        self.compile_expr_to(callee, base)?;
-        self.emit_undefined(base + 1, span);
+        self.emit_callee(callee, base, span)?;
         for (index, &arg) in arg_ids.iter().enumerate() {
             self.compile_expr_to(arg, base + 2 + index as u8)?;
         }
@@ -459,7 +457,7 @@ impl<'a> Compiler<'a> {
         let parent = self.cur;
         let child_id = self.compile_child_function(fn_id, parent, extra_flags)?;
         let child_idx = self.push_child_chunk(child_id)?;
-        self.emit_ext(ExtOp::NewClosure, dst as u16, child_idx as u32, span);
+        self.emit_new_closure(dst, child_idx, span);
         Ok(())
     }
 
@@ -809,19 +807,7 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
         self.compile_closure_into(func_id, tmp, span)?;
-        match self.resolve_name(atom)? {
-            crate::compiler::scope::Resolved::Local { reg, .. } => self.emit_mov(reg, tmp, span),
-            crate::compiler::scope::Resolved::WideLocal { slot, .. } => {
-                self.emit_set_wide_local(tmp, slot, span);
-            }
-            crate::compiler::scope::Resolved::Upval { index, .. } => {
-                self.emit_abx(Opcode::SetUpval, tmp, index, span);
-            }
-            crate::compiler::scope::Resolved::Global => {
-                let idx = self.chunk_atom_idx(atom)?;
-                self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
-            }
-        }
+        self.store_name(atom, tmp, span)?;
         self.free_temps(mark);
         Ok(())
     }

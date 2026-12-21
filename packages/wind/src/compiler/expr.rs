@@ -6,6 +6,7 @@
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
+use crate::compiler::dynamic_scope::dynamic_error;
 use crate::compiler::emit::{Compiler, FixupKind};
 use crate::compiler::module::Folded;
 use crate::compiler::scope::{BindingKind, Resolved};
@@ -136,7 +137,7 @@ impl<'a> Compiler<'a> {
 
     pub(crate) fn emit_this(&mut self, dst: u8, span: Span) -> Result<(), JsError> {
         let atom = self.atom_this;
-        match self.resolve_name(atom)? {
+        match self.resolve_static(atom)? {
             Resolved::Local { reg, .. } => {
                 self.emit_mov(dst, reg, span);
                 Ok(())
@@ -154,6 +155,7 @@ impl<'a> Compiler<'a> {
                 self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
                 Ok(())
             }
+            Resolved::Dynamic { .. } => Err(dynamic_error()),
         }
     }
 
@@ -165,6 +167,19 @@ impl<'a> Compiler<'a> {
         dst: u8,
     ) -> Result<(), JsError> {
         match self.resolve_name(atom)? {
+            Resolved::Dynamic { depth } => self.emit_dynamic_read(atom, depth, dst, at, span),
+            _ => self.emit_static_identifier(atom, at, span, dst),
+        }
+    }
+
+    pub(crate) fn emit_static_identifier(
+        &mut self,
+        atom: Atom,
+        at: u32,
+        span: Span,
+        dst: u8,
+    ) -> Result<(), JsError> {
+        match self.resolve_static(atom)? {
             Resolved::Local {
                 reg,
                 kind,
@@ -204,6 +219,7 @@ impl<'a> Compiler<'a> {
                 let idx = self.chunk_atom_idx(atom)?;
                 self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
             }
+            Resolved::Dynamic { .. } => return Err(dynamic_error()),
         }
         Ok(())
     }
@@ -544,12 +560,19 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_typeof(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
-        if let ExprKind::Identifier(atom) = self.arena.expr(arg).kind
-            && matches!(self.resolve_name(atom)?, Resolved::Global)
-        {
-            let atom_idx = self.chunk_atom_idx(atom)?;
-            self.emit_ext(ExtOp::TypeOfGlobal, dst as u16, atom_idx as u32, span);
-            return Ok(());
+        if let ExprKind::Identifier(atom) = self.arena.expr(arg).kind {
+            let arg_span = self.arena.expr(arg).span;
+            match self.resolve_name(atom)? {
+                Resolved::Dynamic { depth } => {
+                    return self.emit_dynamic_typeof(atom, depth, dst, span, arg_span);
+                }
+                Resolved::Global => {
+                    let atom_idx = self.chunk_atom_idx(atom)?;
+                    self.emit_ext(ExtOp::TypeOfGlobal, dst as u16, atom_idx as u32, span);
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
         let mark = self.temp_mark();
         let reg = self.operand_reg_or_scratch(arg, dst)?;
@@ -948,11 +971,13 @@ pub(crate) fn unwrap_paren(arena: &AstArena, mut expr: ExprId) -> ExprId {
     expr
 }
 
+#[rustfmt::skip]
 pub(crate) enum LValue {
     Local { reg: u8, constant: bool },
     WideLocal { slot: u16, constant: bool },
     Upval { index: u16, constant: bool },
     Global { atom: Atom, constant: bool },
+    Dynamic { scope: u8, atom: Atom, fallback: Box<LValue> },
     Prop { obj: u8, ic: Option<u8>, atom: Atom },
     Elem { obj: u8, key: u8 },
     Private { obj: u8, atom: Atom },

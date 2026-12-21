@@ -256,17 +256,10 @@ impl<'a> Compiler<'a> {
     pub(crate) fn lookup_binding_info(&self, atom: Atom) -> Option<Binding> {
         let mut cursor = Some(self.cur);
         while let Some(index) = cursor {
-            let ctx = &self.funcs[index];
-            let show_hidden = self.resolve_hidden || atom == self.atom_this;
-            for frame in ctx.scopes.iter().rev() {
-                if frame.hidden && !show_hidden {
-                    continue;
-                }
-                if let Some(binding) = frame.find(atom) {
-                    return Some(binding);
-                }
+            if let Some(binding) = self.find_in_func_scopes(index, atom) {
+                return Some(binding);
             }
-            cursor = ctx.parent;
+            cursor = self.funcs.get(index).and_then(|ctx| ctx.parent);
         }
         None
     }
@@ -483,67 +476,34 @@ impl<'a> Compiler<'a> {
     ) -> Result<super::LValue, JsError> {
         let node = self.arena.expr(target);
         match &node.kind {
-            ExprKind::Identifier(atom) => match self.resolve_name(*atom)? {
-                Resolved::Local {
-                    reg,
-                    kind,
-                    init_pos,
-                    needs_tdz,
-                } => {
-                    if needs_tdz && kind.has_tdz() && node.span.start < init_pos {
-                        self.emit_check_tdz(reg, span);
+            ExprKind::Identifier(atom) => {
+                let (atom, at) = (*atom, node.span.start);
+                match self.resolve_name(atom)? {
+                    Resolved::Dynamic { depth } => {
+                        let scope = self.alloc_temp(span)?;
+                        self.emit_find_scope(atom, depth, scope, span)?;
+                        let mut fallback = None;
+                        self.emit_scope_branch(
+                            scope,
+                            span,
+                            |_| Ok(()),
+                            |this| {
+                                fallback = Some(this.prepare_static_name(atom, at, span)?);
+                                Ok(())
+                            },
+                        )?;
+                        let fallback = fallback.ok_or_else(|| {
+                            JsError::new(ErrorKind::InternalError, "missing static fallback")
+                        })?;
+                        Ok(super::LValue::Dynamic {
+                            scope,
+                            atom,
+                            fallback: Box::new(fallback),
+                        })
                     }
-                    Ok(super::LValue::Local {
-                        reg,
-                        constant: kind == BindingKind::Const,
-                    })
+                    _ => self.prepare_static_name(atom, at, span),
                 }
-                Resolved::WideLocal {
-                    slot,
-                    kind,
-                    init_pos,
-                    needs_tdz,
-                } => {
-                    self.check_wide_local_tdz(
-                        slot,
-                        kind,
-                        init_pos,
-                        needs_tdz,
-                        node.span.start,
-                        span,
-                    )?;
-                    Ok(super::LValue::WideLocal {
-                        slot,
-                        constant: kind == BindingKind::Const,
-                    })
-                }
-                Resolved::Upval {
-                    index,
-                    kind,
-                    init_pos,
-                    needs_tdz,
-                } => {
-                    if needs_tdz && kind.has_tdz() && node.span.start < init_pos {
-                        self.emit_check_upval_tdz(index, span)?;
-                    }
-                    Ok(super::LValue::Upval {
-                        index,
-                        constant: kind == BindingKind::Const,
-                    })
-                }
-                Resolved::Global => {
-                    if self.global_lexical_tdz(*atom, node.span.start) {
-                        self.emit_throw_reference_error(span)?;
-                    }
-                    let constant = self
-                        .lookup_binding_info(*atom)
-                        .is_some_and(|binding| binding.kind == BindingKind::Const);
-                    Ok(super::LValue::Global {
-                        atom: *atom,
-                        constant,
-                    })
-                }
-            },
+            }
             ExprKind::Member {
                 object, property, ..
             } if matches!(self.arena.expr(*object).kind, ExprKind::Super) => {
@@ -602,6 +562,69 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn prepare_static_name(
+        &mut self,
+        atom: Atom,
+        at: u32,
+        span: Span,
+    ) -> Result<super::LValue, JsError> {
+        match self.resolve_static(atom)? {
+            Resolved::Local {
+                reg,
+                kind,
+                init_pos,
+                needs_tdz,
+            } => {
+                if needs_tdz && kind.has_tdz() && at < init_pos {
+                    self.emit_check_tdz(reg, span);
+                }
+                Ok(super::LValue::Local {
+                    reg,
+                    constant: kind == BindingKind::Const,
+                })
+            }
+            Resolved::WideLocal {
+                slot,
+                kind,
+                init_pos,
+                needs_tdz,
+            } => {
+                self.check_wide_local_tdz(slot, kind, init_pos, needs_tdz, at, span)?;
+                Ok(super::LValue::WideLocal {
+                    slot,
+                    constant: kind == BindingKind::Const,
+                })
+            }
+            Resolved::Upval {
+                index,
+                kind,
+                init_pos,
+                needs_tdz,
+            } => {
+                if needs_tdz && kind.has_tdz() && at < init_pos {
+                    self.emit_check_upval_tdz(index, span)?;
+                }
+                Ok(super::LValue::Upval {
+                    index,
+                    constant: kind == BindingKind::Const,
+                })
+            }
+            Resolved::Global => {
+                if self.global_lexical_tdz(atom, at) {
+                    self.emit_throw_reference_error(span)?;
+                }
+                let constant = self
+                    .lookup_binding_info(atom)
+                    .is_some_and(|binding| binding.kind == BindingKind::Const);
+                Ok(super::LValue::Global { atom, constant })
+            }
+            Resolved::Dynamic { .. } => Err(JsError::new(
+                ErrorKind::InternalError,
+                "static name resolved dynamically",
+            )),
+        }
+    }
+
     pub(crate) fn load_lvalue(
         &mut self,
         lv: &super::LValue,
@@ -609,6 +632,18 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         match lv {
+            super::LValue::Dynamic {
+                scope,
+                atom,
+                fallback,
+            } => {
+                return self.emit_scope_branch(
+                    *scope,
+                    span,
+                    |this| this.emit_scope_get(dst, *scope, *atom, span),
+                    |this| this.load_lvalue(fallback, dst, span),
+                );
+            }
             super::LValue::Local { reg, .. } => self.emit_mov(dst, *reg, span),
             super::LValue::WideLocal { slot, .. } => {
                 self.emit_get_wide_local(dst, *slot, span);
@@ -659,6 +694,18 @@ impl<'a> Compiler<'a> {
             return self.emit_raise_type_error(span);
         }
         match lv {
+            super::LValue::Dynamic {
+                scope,
+                atom,
+                fallback,
+            } => {
+                return self.emit_scope_branch(
+                    *scope,
+                    span,
+                    |this| this.emit_scope_set(value, *scope, *atom, span),
+                    |this| this.store_lvalue(fallback, value, span),
+                );
+            }
             super::LValue::Local { reg, .. } => self.emit_mov(*reg, value, span),
             super::LValue::WideLocal { slot, .. } => {
                 self.emit_set_wide_local(value, *slot, span);

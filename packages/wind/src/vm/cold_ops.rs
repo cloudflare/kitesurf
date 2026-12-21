@@ -808,26 +808,13 @@ fn run_ext(
         ExtOp::CallSpread => call_spread(vm, host, base, args, false, instr_pc),
         ExtOp::ConstructSpread => call_spread(vm, host, base, args, true, instr_pc),
         ExtOp::CallDirectEval => direct_eval::direct_eval(vm, host, base, args, instr_pc),
-        ExtOp::PushWith => {
-            let value = read_reg(vm, base, args.reg0());
-            let cold_idx = super::call::ensure_cold_frame_for_init(vm) as usize;
-            if let Some(cold) = vm.cold_frames.get_mut(cold_idx) {
-                cold.dynamic_env = value.as_object();
-            }
-            ExtOutcome::Continue
-        }
-        ExtOp::PopWith => {
-            if with_env::is_with_op(payload) {
-                return with_env::with_op(vm, host, base, args, payload, instr_pc, pc);
-            }
-            if let Some(frame) = vm.frames.last().copied()
-                && frame.has_flag(FRAME_HAS_COLD)
-                && let Some(cold) = vm.cold_frames.get_mut(frame.cold_idx as usize)
-            {
-                cold.dynamic_env = None;
-            }
-            ExtOutcome::Continue
-        }
+        ExtOp::PushScope
+        | ExtOp::FindScope
+        | ExtOp::ScopeGet
+        | ExtOp::ScopeSet
+        | ExtOp::ScopeThis
+        | ExtOp::ScopeDelete
+        | ExtOp::GlobalDelete => with_env::scope_op(vm, host, base, op, args, instr_pc),
         ExtOp::GetNewTarget => {
             let frame = vm.frames.last().copied();
             let value = frame

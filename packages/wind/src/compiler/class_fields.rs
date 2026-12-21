@@ -57,7 +57,7 @@ impl<'a> Compiler<'a> {
     }
 
     pub(crate) fn load_name_to(&mut self, atom: Atom, dst: u8, span: Span) -> Result<(), JsError> {
-        match self.resolve_name(atom)? {
+        match self.resolve_static(atom)? {
             Resolved::Local { reg, .. } => self.emit_mov(dst, reg, span),
             Resolved::WideLocal { slot, .. } => self.emit_get_wide_local(dst, slot, span),
             Resolved::Upval { index, .. } => self.emit_abx(Opcode::GetUpval, dst, index, span),
@@ -65,25 +65,11 @@ impl<'a> Compiler<'a> {
                 let idx = self.chunk_atom_idx(atom)?;
                 self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
             }
-        }
-        Ok(())
-    }
-
-    pub(super) fn store_name_reg(
-        &mut self,
-        atom: Atom,
-        value_reg: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        match self.resolve_name(atom)? {
-            Resolved::Local { reg, .. } => self.emit_mov(reg, value_reg, span),
-            Resolved::WideLocal { slot, .. } => self.emit_set_wide_local(value_reg, slot, span),
-            Resolved::Upval { index, .. } => {
-                self.emit_abx(Opcode::SetUpval, value_reg, index, span)
-            }
-            Resolved::Global => {
-                let idx = self.chunk_atom_idx(atom)?;
-                self.emit_ext(ExtOp::SetGlobalIc, value_reg as u16, idx as u32, span);
+            Resolved::Dynamic { .. } => {
+                return Err(JsError::new(
+                    ErrorKind::InternalError,
+                    "class binding resolved dynamically",
+                ));
             }
         }
         Ok(())

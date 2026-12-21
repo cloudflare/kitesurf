@@ -17,7 +17,7 @@ use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::{
-    BindingKind, Resolved, analyze_lexicals, collect_block_lexicals, collect_function_vars,
+    BindingKind, analyze_lexicals, collect_block_lexicals, collect_function_vars,
 };
 use crate::error::Span;
 use crate::parser::PError as JsError;
@@ -211,7 +211,7 @@ impl<'a> Compiler<'a> {
             if let (Some(chunk), Some(hidden)) = (field_chunk, hidden_fields) {
                 let child_idx = self.push_child_chunk(chunk)?;
                 let closure = self.alloc_temp(span)?;
-                self.emit_ext(ExtOp::NewClosure, closure as u16, child_idx as u32, span);
+                self.emit_new_closure(closure, child_idx, span);
                 self.emit_ext(ExtOp::SetHomeObject, closure as u16, proto_reg as u32, span);
                 let atom_idx = self.chunk_atom_idx(hidden)?;
                 let payload =
@@ -317,7 +317,7 @@ impl<'a> Compiler<'a> {
                 let child_id = self.compile_child_function(func, self.cur, ChunkFlags::METHOD)?;
                 let child_idx = self.push_child_chunk(child_id)?;
                 let result = (|| {
-                    self.emit_ext(ExtOp::NewClosure, value as u16, child_idx as u32, span);
+                    self.emit_new_closure(value, child_idx, span);
                     self.emit_ext(ExtOp::SetHomeObject, value as u16, target as u32, span);
                     if let PropKey::Private(raw_atom) = prop_key {
                         let params = self.arena.functions[func.0 as usize].params;
@@ -329,7 +329,7 @@ impl<'a> Compiler<'a> {
                             return self.emit_private_define(class, raw_atom, value, mode, span);
                         }
                         let binding = self.intern_hidden(class_id, "pm", idx);
-                        return self.store_name_reg(binding, value, span);
+                        return self.store_name(binding, value, span);
                     }
                     self.apply_method_metadata(field_key, kind, value, span)?;
                     self.define_member_key(target, field_key, kind, value, span)
@@ -359,7 +359,7 @@ impl<'a> Compiler<'a> {
                         let child_idx = self.push_child_chunk(chunk)?;
                         let call_mark = self.temp_mark();
                         let base = self.alloc_temps(2, span)?;
-                        self.emit_ext(ExtOp::NewClosure, base as u16, child_idx as u32, span);
+                        self.emit_new_closure(base, child_idx, span);
                         self.emit_ext(ExtOp::SetHomeObject, base as u16, class as u32, span);
                         self.emit_mov(base + 1, class, span);
                         self.emit_abc(Opcode::Call, base, 0, 0, span);
@@ -380,7 +380,7 @@ impl<'a> Compiler<'a> {
                     let child_idx = self.push_child_chunk(chunk)?;
                     let mark = self.temp_mark();
                     let base = self.alloc_temps(2, span)?;
-                    self.emit_ext(ExtOp::NewClosure, base as u16, child_idx as u32, span);
+                    self.emit_new_closure(base, child_idx, span);
                     self.emit_ext(ExtOp::SetHomeObject, base as u16, class as u32, span);
                     self.emit_mov(base + 1, class, span);
                     self.emit_abc(Opcode::Call, base, 0, 0, span);
@@ -632,15 +632,7 @@ impl<'a> Compiler<'a> {
         if result.is_ok()
             && let Some(atom) = name
         {
-            match self.resolve_name(atom)? {
-                Resolved::Local { reg, .. } => self.emit_mov(reg, tmp, span),
-                Resolved::WideLocal { slot, .. } => self.emit_set_wide_local(tmp, slot, span),
-                Resolved::Upval { index, .. } => self.emit_abx(Opcode::SetUpval, tmp, index, span),
-                Resolved::Global => {
-                    let idx = self.chunk_atom_idx(atom)?;
-                    self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
-                }
-            }
+            self.store_name(atom, tmp, span)?;
         }
         self.free_temps(mark);
         result

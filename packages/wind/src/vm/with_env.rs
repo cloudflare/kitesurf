@@ -5,7 +5,7 @@
 //! Dynamic object environment records for `with` statements and their closures.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{WITH_DELETE, WITH_DELETE_LOCAL, WITH_SRC_CLOSURE};
+use crate::compiler::bytecode::{ExtOp, SCOPE_FROM_CLOSURE};
 use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
 use crate::value::Value;
@@ -16,20 +16,6 @@ use super::{
     read_reg, set_dest, top_chunk, write_reg,
 };
 
-pub(super) const WITH_PUSH: u8 = 0xA0;
-const WITH_GET: u8 = 0xA1;
-const WITH_SET: u8 = 0xA2;
-const WITH_TYPEOF: u8 = 0xA3;
-const WITH_THIS: u8 = 0xA5;
-const WITH_GET_REF: u8 = 0xA6;
-const WITH_SET_REF: u8 = 0xA7;
-const WITH_CAPTURE: u8 = 0xA8;
-const CLOSURE_ENV_MAGIC: u8 = 0x5A;
-
-pub(super) fn is_with_op(payload: u32) -> bool {
-    (payload >> 24) as u8 >= WITH_PUSH
-}
-
 fn frame_strict(vm: &Vm) -> bool {
     vm.frames
         .last()
@@ -37,7 +23,7 @@ fn frame_strict(vm: &Vm) -> bool {
 }
 
 fn source_node(vm: &Vm, base: usize, source: u8) -> Option<Value> {
-    if source == WITH_SRC_CLOSURE {
+    if source == SCOPE_FROM_CLOSURE {
         let frame = vm.frames.last().copied()?;
         let header = vm.heap.header(frame.closure);
         let closure = vm.heap.closures.get_raw(header.payload as u32)?;
@@ -45,23 +31,6 @@ fn source_node(vm: &Vm, base: usize, source: u8) -> Option<Value> {
     }
     let value = read_reg(vm, base, source);
     (!value.is_undefined()).then_some(value)
-}
-
-fn aux_regs(vm: &Vm, source: u8) -> (u8, u8, u8) {
-    if source == WITH_SRC_CLOSURE {
-        let frame = vm.frames.last();
-        let max = frame
-            .and_then(|frame| vm.chunks.get(frame.chunk))
-            .and_then(|chunk| chunk.as_resident())
-            .map_or(3, |body| body.max_regs);
-        let base = max.saturating_sub(3) as u8;
-        return (base, base.saturating_add(1), base.saturating_add(2));
-    }
-    (
-        source.saturating_add(1),
-        source.saturating_add(2),
-        source.saturating_add(3),
-    )
 }
 
 pub(super) fn to_object(
@@ -94,10 +63,10 @@ pub(super) fn capture_closure_env(
     payload: u32,
     object: crate::value::ObjectId,
 ) {
-    if (payload >> 24) as u8 != CLOSURE_ENV_MAGIC {
+    let source = ((payload >> 16) & 0xFF) as u8;
+    if source == 0 {
         return;
     }
-    let source = ((payload >> 16) & 0xFF) as u8;
     let Some(node) = source_node(vm, base, source) else {
         return;
     };
@@ -124,45 +93,16 @@ fn global_delete(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom) -> Resul
     Ok(deleted)
 }
 
-fn global_get(vm: &Vm, atom: Atom) -> Result<Value, JsError> {
-    match vm.global_binding(atom) {
-        Some(binding) if binding.defined => Ok(binding.value),
-        Some(_) => {
-            let name = vm.atoms.resolve(atom).unwrap_or("<global>");
-            Err(JsError::new(
-                ErrorKind::ReferenceError,
-                format!("Cannot access '{name}' before initialization"),
-            ))
-        }
-        None => {
-            let name = vm.atoms.resolve(atom).unwrap_or("<global>");
-            Err(JsError::new(
-                ErrorKind::ReferenceError,
-                format!("{name} is not defined"),
-            ))
-        }
-    }
-}
-
-fn global_set(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    atom: Atom,
-    value: Value,
-    strict: bool,
-) -> Result<(), JsError> {
-    if strict && vm.global_binding(atom).is_none() {
-        let name = vm.atoms.resolve(atom).unwrap_or("<global>");
-        return Err(JsError::new(
-            ErrorKind::ReferenceError,
-            format!("{name} is not defined"),
-        ));
-    }
-    vm.declare_global(atom, value, true);
-    if super::direct_eval::is_direct_eval_chunk(vm) {
-        let _ = super::direct_eval::write_global_object(vm, host, atom, value);
-    }
-    Ok(())
+fn scope_node(vm: &Vm, value: Value) -> Option<(Value, Value)> {
+    let id = value.as_object()?;
+    let elements = vm.heap.header(id).elements?;
+    let object = vm.heap.elements.get_elem(elements, 0)?;
+    let parent = vm
+        .heap
+        .elements
+        .get_elem(elements, 1)
+        .unwrap_or(Value::UNDEFINED);
+    Some((object, parent))
 }
 
 fn find_binding(
@@ -170,15 +110,23 @@ fn find_binding(
     host: &mut dyn HostHooks<Vm>,
     base: usize,
     source: u8,
+    depth: u8,
     atom: Atom,
 ) -> Result<Option<Value>, JsError> {
     let unscopables = Atom::from_symbol(crate::builtins::symbol::SYMBOL_UNSCOPABLES);
     let mut node = source_node(vm, base, source);
+    let mut walked = 0u16;
     while let Some(value) = node {
+        if depth != u8::MAX && walked >= u16::from(depth) {
+            break;
+        }
+        walked += 1;
         vm.root_temp(value);
-        let obj = property::get_element(vm, host, value, Value::from_i32(0))?;
-        let parent = property::get_element(vm, host, value, Value::from_i32(1))?;
+        let Some((obj, parent)) = scope_node(vm, value) else {
+            break;
+        };
         vm.root_temp(obj);
+        vm.root_temp(parent);
         if property_cold::has_property_full(vm, host, obj, atom)? {
             let unc = property::get_property(vm, host, obj, unscopables)?;
             vm.root_temp(unc);
@@ -236,183 +184,120 @@ fn set_value(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn set_ref(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    base: usize,
-    source: u8,
-    atom: Atom,
-    reg: u8,
-    skip: u8,
-    strict: bool,
-    instr_pc: u32,
-    pc: &mut u32,
-) -> Result<Option<()>, JsError> {
-    let (_, ref_obj_reg, ref_atom_reg) = aux_regs(vm, source);
-    let token = read_reg(vm, base, ref_atom_reg);
-    if token.as_i32() != Some(atom.0 as i32) {
-        return Ok(None);
-    }
-    write_reg(vm, base, ref_atom_reg, Value::UNDEFINED);
-    let value = read_reg(vm, base, reg);
-    let ref_obj = read_reg(vm, base, ref_obj_reg);
-    if ref_obj.is_object() {
-        set_value(vm, host, ref_obj, atom, value, strict)?;
-        if skip > 0 {
-            *pc = instr_pc + 2 + u32::from(skip);
-        }
-        return Ok(Some(()));
-    }
-    if skip == 0 {
-        global_set(vm, host, atom, value, strict)?;
-    }
-    Ok(Some(()))
+fn op_atom(vm: &Vm, index: u16) -> Result<Atom, JsError> {
+    let Some(chunk) = top_chunk(vm) else {
+        return Err(JsError::new(
+            ErrorKind::InternalError,
+            "scope operation without a chunk",
+        ));
+    };
+    chunk_atom(vm, chunk, index)
 }
 
-pub(super) fn with_op(
+fn push_scope(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     base: usize,
     args: ExtArgs,
-    payload: u32,
+) -> Result<(), JsError> {
+    let dst = args.reg0();
+    let raw = read_reg(vm, base, args.b0());
+    let obj = to_object(vm, host, raw)?;
+    let parent = source_node(vm, base, args.b1()).unwrap_or(Value::UNDEFINED);
+    vm.root_temp(obj);
+    vm.root_temp(parent);
+    let node = iter::array_from_values(vm, &[obj, parent]);
+    write_reg(vm, base, dst, node);
+    Ok(())
+}
+
+fn find_scope(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+) -> Result<(), JsError> {
+    let dst = args.reg0();
+    let source = (args.arg0 >> 8) as u8;
+    let atom = op_atom(vm, args.atom16())?;
+    let found = find_binding(vm, host, base, source, args.b2(), atom)?;
+    write_reg(vm, base, dst, found.unwrap_or(Value::UNDEFINED));
+    Ok(())
+}
+
+fn scope_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+) -> Result<(), JsError> {
+    let dst = args.reg0();
+    let obj = read_reg(vm, base, (args.arg0 >> 8) as u8);
+    let atom = op_atom(vm, args.atom16())?;
+    let value = get_value(vm, host, obj, atom, frame_strict(vm))?;
+    set_dest(vm, base + usize::from(dst), value);
+    Ok(())
+}
+
+fn scope_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+) -> Result<(), JsError> {
+    let value = read_reg(vm, base, args.reg0());
+    let obj = read_reg(vm, base, (args.arg0 >> 8) as u8);
+    let atom = op_atom(vm, args.atom16())?;
+    set_value(vm, host, obj, atom, value, frame_strict(vm))
+}
+
+fn scope_delete(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+) -> Result<(), JsError> {
+    let dst = args.reg0();
+    let obj = read_reg(vm, base, (args.arg0 >> 8) as u8);
+    let atom = op_atom(vm, args.atom16())?;
+    let deleted = property_cold::delete_property(vm, host, obj, atom)?;
+    set_dest(vm, base + usize::from(dst), super::bool_value(deleted));
+    Ok(())
+}
+
+fn global_delete_op(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+) -> Result<(), JsError> {
+    let dst = args.reg0();
+    let atom = op_atom(vm, args.atom16())?;
+    let deleted = global_delete(vm, host, atom)?;
+    set_dest(vm, base + usize::from(dst), super::bool_value(deleted));
+    Ok(())
+}
+
+pub(super) fn scope_op(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    op: ExtOp,
+    args: ExtArgs,
     instr_pc: u32,
-    pc: &mut u32,
 ) -> ExtOutcome {
-    let sub = (payload >> 24) as u8;
-    let source = args.arg0 as u8;
-    let skip = (args.arg0 >> 8) as u8;
-    let reg = args.b2();
-    let atom = if sub == WITH_PUSH {
-        Atom::INVALID
-    } else {
-        let Some(chunk) = top_chunk(vm) else {
-            return ExtOutcome::Unhandled;
-        };
-        match chunk_atom(vm, chunk, args.atom16()) {
-            Ok(atom) => atom,
-            Err(error) => return error_outcome(vm, instr_pc, error),
-        }
+    let result = match op {
+        ExtOp::PushScope => push_scope(vm, host, base, args),
+        ExtOp::FindScope => find_scope(vm, host, base, args),
+        ExtOp::ScopeGet => scope_get(vm, host, base, args),
+        ExtOp::ScopeSet => scope_set(vm, host, base, args),
+        ExtOp::ScopeThis => Ok(()),
+        ExtOp::ScopeDelete => scope_delete(vm, host, base, args),
+        ExtOp::GlobalDelete => global_delete_op(vm, host, base, args),
+        _ => return ExtOutcome::Unhandled,
     };
-    let result = (|| -> Result<Option<()>, JsError> {
-        match sub {
-            WITH_PUSH => {
-                let obj_reg = args.arg0 as u8;
-                let parent_src = (args.arg0 >> 8) as u8;
-                let raw = read_reg(vm, base, obj_reg);
-                let obj = to_object(vm, host, raw)?;
-                let parent = source_node(vm, base, parent_src).unwrap_or(Value::UNDEFINED);
-                vm.root_temp(obj);
-                vm.root_temp(parent);
-                let node = iter::array_from_values(vm, &[obj, parent]);
-                write_reg(vm, base, reg, node);
-                return Ok(Some(()));
-            }
-            WITH_THIS => {
-                let value = read_reg(vm, base, aux_regs(vm, source).0);
-                set_dest(vm, base + usize::from(reg), value);
-                return Ok(Some(()));
-            }
-            _ => {}
-        }
-        let strict = frame_strict(vm);
-        if sub == WITH_SET_REF
-            && set_ref(
-                vm, host, base, source, atom, reg, skip, strict, instr_pc, pc,
-            )?
-            .is_some()
-        {
-            return Ok(Some(()));
-        }
-        let found = find_binding(vm, host, base, source, atom)?;
-        match sub {
-            WITH_GET | WITH_GET_REF => {
-                let (this_reg, ref_obj_reg, ref_atom_reg) = aux_regs(vm, source);
-                if let Some(obj) = found {
-                    write_reg(vm, base, this_reg, obj);
-                    if sub == WITH_GET_REF {
-                        write_reg(vm, base, ref_obj_reg, obj);
-                        write_reg(vm, base, ref_atom_reg, Value::from_i32(atom.0 as i32));
-                    }
-                    let value = get_value(vm, host, obj, atom, strict)?;
-                    set_dest(vm, base + usize::from(reg), value);
-                    if skip > 0 {
-                        *pc = instr_pc + 2 + u32::from(skip);
-                    }
-                    return Ok(Some(()));
-                }
-                write_reg(vm, base, this_reg, Value::UNDEFINED);
-                if sub == WITH_GET_REF {
-                    write_reg(vm, base, ref_obj_reg, Value::UNDEFINED);
-                    write_reg(vm, base, ref_atom_reg, Value::from_i32(atom.0 as i32));
-                }
-                if skip > 0 {
-                    return Ok(Some(()));
-                }
-                let value = global_get(vm, atom)?;
-                set_dest(vm, base + usize::from(reg), value);
-            }
-            WITH_SET | WITH_SET_REF => {
-                let value = read_reg(vm, base, reg);
-                if let Some(obj) = found {
-                    set_value(vm, host, obj, atom, value, strict)?;
-                    if skip > 0 {
-                        *pc = instr_pc + 2 + u32::from(skip);
-                    }
-                    return Ok(Some(()));
-                }
-                if skip == 0 {
-                    global_set(vm, host, atom, value, strict)?;
-                }
-            }
-            WITH_CAPTURE => {
-                let (_, ref_obj_reg, ref_atom_reg) = aux_regs(vm, source);
-                write_reg(vm, base, ref_obj_reg, found.unwrap_or(Value::UNDEFINED));
-                write_reg(vm, base, ref_atom_reg, Value::from_i32(atom.0 as i32));
-            }
-            WITH_TYPEOF => {
-                if let Some(obj) = found {
-                    let value = get_value(vm, host, obj, atom, strict)?;
-                    let text = ops::typeof_value(vm, value);
-                    set_dest(vm, base + usize::from(reg), text);
-                    if skip > 0 {
-                        *pc = instr_pc + 2 + u32::from(skip);
-                    }
-                    return Ok(Some(()));
-                }
-                if skip > 0 {
-                    return Ok(Some(()));
-                }
-                let text = match vm.global_binding(atom) {
-                    Some(binding) if binding.defined => ops::typeof_value(vm, binding.value),
-                    Some(_) => {
-                        let name = vm.atoms.resolve(atom).unwrap_or("<global>");
-                        return Err(JsError::new(
-                            ErrorKind::ReferenceError,
-                            format!("Cannot access '{name}' before initialization"),
-                        ));
-                    }
-                    None => ops::typeof_value(vm, Value::UNDEFINED),
-                };
-                set_dest(vm, base + usize::from(reg), text);
-            }
-            WITH_DELETE | WITH_DELETE_LOCAL => {
-                let deleted = if let Some(obj) = found {
-                    property_cold::delete_property(vm, host, obj, atom)?
-                } else if sub == WITH_DELETE_LOCAL {
-                    false
-                } else {
-                    global_delete(vm, host, atom)?
-                };
-                set_dest(vm, base + usize::from(reg), super::bool_value(deleted));
-            }
-            _ => return Ok(None),
-        }
-        Ok(Some(()))
-    })();
     match result {
-        Ok(Some(())) => ExtOutcome::Continue,
-        Ok(None) => ExtOutcome::Unhandled,
+        Ok(()) => ExtOutcome::Continue,
         Err(error) => error_outcome(vm, instr_pc, error),
     }
 }

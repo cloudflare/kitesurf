@@ -8,6 +8,7 @@ mod arrow_arguments;
 mod assignment_aliasing;
 mod boa_cases;
 mod completion;
+mod dynamic_scope;
 mod features;
 mod new_target;
 mod private_names;

@@ -34,21 +34,6 @@ impl<'a> Compiler<'a> {
         self.free_temps(mark);
         Ok(())
     }
-    fn store_ident_value(&mut self, atom: Atom, value_reg: u8, span: Span) -> Result<(), JsError> {
-        match self.resolve_name(atom)? {
-            Resolved::Local { reg, .. } => self.emit_mov(reg, value_reg, span),
-            Resolved::WideLocal { slot, .. } => self.emit_set_wide_local(value_reg, slot, span),
-            Resolved::Upval { index, .. } => {
-                self.emit_abx(Opcode::SetUpval, value_reg, index, span);
-            }
-            Resolved::Global => {
-                let idx = self.chunk_atom_idx(atom)?;
-                self.emit_ext(ExtOp::SetGlobalIc, value_reg as u16, idx as u32, span);
-            }
-        }
-        Ok(())
-    }
-
     fn emit_default_if_undefined(
         &mut self,
         init: ExprId,
@@ -91,7 +76,7 @@ impl<'a> Compiler<'a> {
         }
         let node = self.arena.pat(pat);
         match &node.kind {
-            PatKind::Ident(atom) => self.store_ident_value(*atom, value_reg, span),
+            PatKind::Ident(atom) => self.store_name(*atom, value_reg, span),
             PatKind::Default { pat: inner, init } => {
                 let (inner, init) = (*inner, *init);
                 let name = match self.arena.pat(inner).kind {
@@ -376,7 +361,7 @@ impl<'a> Compiler<'a> {
                     if !init.is_none() {
                         self.emit_default_if_undefined(init, out, Some(name), span)?;
                     }
-                    self.store_ident_value(name, out, span)?;
+                    self.store_name(name, out, span)?;
                     self.free_temps(mark);
                 }
                 PatProp::Rest(rest) => {
@@ -568,7 +553,7 @@ impl<'a> Compiler<'a> {
                 let val = self.alloc_temp(span)?;
                 self.get_keyed_value(val, value_reg, key, span)?;
                 self.emit_default_if_undefined(init, val, Some(name), span)?;
-                self.store_ident_value(name, val, span)?;
+                self.store_name(name, val, span)?;
                 self.free_temps(mark);
                 Ok(())
             }
@@ -791,6 +776,112 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    fn assign_local(
+        &mut self,
+        dst: u8,
+        at: u32,
+        value: ExprId,
+        name: Option<Atom>,
+        (reg, kind, init_pos, needs_tdz): (u8, BindingKind, u32, bool),
+        span: Span,
+    ) -> Result<(), JsError> {
+        let unready = needs_tdz && kind.has_tdz() && at < init_pos;
+        if unready || kind == BindingKind::Const {
+            // In `let x = (x = 1)`, dst is the binding that the check must still see.
+            let mark = self.temp_mark();
+            let tmp = self.alloc_temp(span)?;
+            self.compile_expr_to(value, tmp)?;
+            if unready {
+                self.emit_check_tdz(reg, span);
+            }
+            if kind == BindingKind::Const {
+                self.emit_raise_type_error(span)?;
+            } else {
+                if let Some(name) = name {
+                    self.emit_define_function_name(tmp, name, span)?;
+                }
+                self.emit_mov(reg, tmp, span);
+                self.emit_mov(dst, tmp, span);
+            }
+            self.free_temps(mark);
+            return Ok(());
+        }
+        self.compile_local_store(value, reg, name, span)?;
+        self.emit_mov(dst, reg, span);
+        Ok(())
+    }
+
+    fn store_checked(
+        &mut self,
+        atom: Atom,
+        at: u32,
+        value_reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        match self.resolve_static(atom)? {
+            Resolved::Local {
+                reg,
+                kind,
+                init_pos,
+                needs_tdz,
+            } => {
+                if needs_tdz && kind.has_tdz() && at < init_pos {
+                    self.emit_check_tdz(reg, span);
+                }
+                if kind == BindingKind::Const {
+                    return self.emit_raise_type_error(span);
+                }
+                self.emit_mov(reg, value_reg, span);
+            }
+            Resolved::WideLocal {
+                slot,
+                kind,
+                init_pos,
+                needs_tdz,
+            } => {
+                self.check_wide_local_tdz(slot, kind, init_pos, needs_tdz, at, span)?;
+                if kind == BindingKind::Const {
+                    return self.emit_raise_type_error(span);
+                }
+                self.emit_set_wide_local(value_reg, slot, span);
+            }
+            Resolved::Upval {
+                index,
+                kind,
+                init_pos,
+                needs_tdz,
+            } => {
+                if needs_tdz && kind.has_tdz() && at < init_pos {
+                    self.emit_check_upval_tdz(index, span)?;
+                }
+                if kind == BindingKind::Const {
+                    return self.emit_raise_type_error(span);
+                }
+                self.emit_abx(Opcode::SetUpval, value_reg, index, span);
+            }
+            Resolved::Global => {
+                if self.global_lexical_tdz(atom, at) {
+                    return self.emit_throw_reference_error(span);
+                }
+                let constant = self
+                    .lookup_binding_info(atom)
+                    .is_some_and(|binding| binding.kind == BindingKind::Const);
+                if constant {
+                    return self.emit_raise_type_error(span);
+                }
+                let atom_idx = self.chunk_atom_idx(atom)?;
+                self.emit_ext(ExtOp::SetGlobalIc, value_reg as u16, atom_idx as u32, span);
+            }
+            Resolved::Dynamic { .. } => {
+                return Err(JsError::new(
+                    crate::error::ErrorKind::InternalError,
+                    "checked store resolved dynamically",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn emit_plain_assign(
         &mut self,
         dst: u8,
@@ -801,98 +892,48 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let name = inferred.filter(|_| self.is_anonymous_function_definition(value));
         if let ExprKind::Identifier(atom) = self.arena.expr(target).kind {
-            match self.resolve_name(atom)? {
-                Resolved::Local {
-                    reg,
-                    kind,
-                    init_pos,
-                    needs_tdz,
-                } => {
-                    let at = self.arena.expr(target).span.start;
-                    let unready = needs_tdz && kind.has_tdz() && at < init_pos;
-                    if unready || kind == BindingKind::Const {
-                        // In `let x = (x = 1)`, dst is the binding that the check must still see.
-                        let mark = self.temp_mark();
-                        let tmp = self.alloc_temp(span)?;
-                        self.compile_expr_to(value, tmp)?;
-                        if unready {
-                            self.emit_check_tdz(reg, span);
-                        }
-                        if kind == BindingKind::Const {
-                            self.emit_raise_type_error(span)?;
-                        } else {
-                            if let Some(name) = name {
-                                self.emit_define_function_name(tmp, name, span)?;
-                            }
-                            self.emit_mov(reg, tmp, span);
-                            self.emit_mov(dst, tmp, span);
-                        }
-                        self.free_temps(mark);
-                        return Ok(());
-                    }
-                    self.compile_local_store(value, reg, name, span)?;
-                    self.emit_mov(dst, reg, span);
-                    return Ok(());
-                }
-                Resolved::WideLocal {
-                    slot,
-                    kind,
-                    init_pos,
-                    needs_tdz,
-                } => {
-                    let at = self.arena.expr(target).span.start;
-                    self.compile_expr_to(value, dst)?;
-                    self.check_wide_local_tdz(slot, kind, init_pos, needs_tdz, at, span)?;
-                    if kind == BindingKind::Const {
-                        return self.emit_raise_type_error(span);
-                    }
-                    if let Some(name) = name {
-                        self.emit_define_function_name(dst, name, span)?;
-                    }
-                    self.emit_set_wide_local(dst, slot, span);
-                    return Ok(());
-                }
-                Resolved::Upval {
-                    index,
-                    kind,
-                    init_pos,
-                    needs_tdz,
-                } => {
-                    let at = self.arena.expr(target).span.start;
-                    self.compile_expr_to(value, dst)?;
-                    if needs_tdz && kind.has_tdz() && at < init_pos {
-                        self.emit_check_upval_tdz(index, span)?;
-                    }
-                    if kind == BindingKind::Const {
-                        return self.emit_raise_type_error(span);
-                    }
-                    if let Some(name) = name {
-                        self.emit_define_function_name(dst, name, span)?;
-                    }
-                    self.emit_abx(Opcode::SetUpval, dst, index, span);
-                    return Ok(());
-                }
-                Resolved::Global => {
-                    let at = self.arena.expr(target).span.start;
-                    if self.global_lexical_tdz(atom, at) {
-                        self.compile_expr_to(value, dst)?;
-                        return self.emit_throw_reference_error(span);
-                    }
-                    let constant = self
-                        .lookup_binding_info(atom)
-                        .is_some_and(|binding| binding.kind == BindingKind::Const);
-                    self.compile_expr_to(value, dst)?;
-                    if constant {
-                        return self.emit_raise_type_error(span);
-                    }
-                    if let Some(name) = name {
-                        self.emit_define_function_name(dst, name, span)?;
-                    }
-                    let atom_idx = self.chunk_atom_idx(atom)?;
-                    self.emit_ext(ExtOp::SetGlobalIc, dst as u16, atom_idx as u32, span);
-                    return Ok(());
-                }
+            let at = self.arena.expr(target).span.start;
+            let resolved = self.resolve_name(atom)?;
+            if let Resolved::Local {
+                reg,
+                kind,
+                init_pos,
+                needs_tdz,
+            } = resolved
+            {
+                return self.assign_local(
+                    dst,
+                    at,
+                    value,
+                    name,
+                    (reg, kind, init_pos, needs_tdz),
+                    span,
+                );
             }
+            let mark = self.temp_mark();
+            let scope = match resolved {
+                Resolved::Dynamic { depth } => {
+                    let scope = self.alloc_temp(span)?;
+                    self.emit_find_scope(atom, depth, scope, span)?;
+                    Some(scope)
+                }
+                _ => None,
+            };
+            self.compile_expr_to(value, dst)?;
+            if let Some(name) = name {
+                self.emit_define_function_name(dst, name, span)?;
+            }
+            let result = match scope {
+                Some(scope) => self.emit_scope_branch(
+                    scope,
+                    span,
+                    |this| this.emit_scope_set(dst, scope, atom, span),
+                    |this| this.store_checked(atom, at, dst, span),
+                ),
+                None => self.store_checked(atom, at, dst, span),
+            };
+            self.free_temps(mark);
+            return result;
         }
         let mark = self.temp_mark();
         let inert = self.is_inert(value)?;

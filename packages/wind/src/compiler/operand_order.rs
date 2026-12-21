@@ -33,7 +33,10 @@ impl Compiler<'_> {
     pub(crate) fn is_inert(&mut self, value: ExprId) -> Result<bool, JsError> {
         Ok(
             match self.arena.expr(unwrap_paren(self.arena, value)).kind {
-                ExprKind::Identifier(atom) => !matches!(self.resolve_name(atom)?, Resolved::Global),
+                ExprKind::Identifier(atom) => !matches!(
+                    self.resolve_name(atom)?,
+                    Resolved::Global | Resolved::Dynamic { .. }
+                ),
                 ExprKind::Number(_)
                 | ExprKind::String(_)
                 | ExprKind::Boolean(_)

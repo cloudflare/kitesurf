@@ -7,87 +7,15 @@
 use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
-    BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, ExtOp, IcKind, Opcode, PrimKind, WIDE_SLOT_BASE,
-    WITH_DELETE, WITH_DELETE_LOCAL, WITH_SRC_CLOSURE, YIELD_RETURN_PATH, decode_a, decode_b,
-    decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
+    BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, ExtOp, IcKind, Opcode, PrimKind,
+    SCOPE_FROM_CLOSURE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c,
+    decode_imm8, decode_op, decode_sbx, decode_sjx,
 };
 use crate::error::{ErrorKind, JsError as CoreError};
 use crate::parser::PError as JsError;
 
 pub(super) fn ext_op_from_byte(raw: u8) -> Option<ExtOp> {
-    Some(match raw {
-        0 => ExtOp::Nop,
-        1 => ExtOp::Pow,
-        2 => ExtOp::BitNot,
-        3 => ExtOp::Pos,
-        4 => ExtOp::TypeOf,
-        5 => ExtOp::TypeOfGlobal,
-        6 => ExtOp::Eq,
-        7 => ExtOp::NotEq,
-        8 => ExtOp::StrictNotEq,
-        9 => ExtOp::Gt,
-        10 => ExtOp::Ge,
-        11 => ExtOp::In,
-        12 => ExtOp::InstanceOf,
-        13 => ExtOp::DeleteProp,
-        14 => ExtOp::DeleteElem,
-        15 => ExtOp::SetGlobalIc,
-        16 => ExtOp::DeclareGlobalVar,
-        17 => ExtOp::DeclareGlobalLex,
-        18 => ExtOp::NewClosure,
-        19 => ExtOp::NewArray,
-        20 => ExtOp::NewArrayWithSpread,
-        21 => ExtOp::NewRegExp,
-        22 => ExtOp::Throw,
-        23 => ExtOp::CheckTdz,
-        24 => ExtOp::CloseUpvals,
-        25 => ExtOp::GetIter,
-        26 => ExtOp::IterNext,
-        27 => ExtOp::IterClose,
-        28 => ExtOp::ForInStart,
-        29 => ExtOp::ForInNext,
-        30 => ExtOp::DefineDataProp,
-        31 => ExtOp::DefineGetter,
-        32 => ExtOp::DefineSetter,
-        33 => ExtOp::DefineComputedProp,
-        34 => ExtOp::SetProto,
-        35 => ExtOp::CopyDataProps,
-        36 => ExtOp::CreateClass,
-        37 => ExtOp::GetSuperProp,
-        38 => ExtOp::SetHomeObject,
-        39 => ExtOp::SuperConstruct,
-        40 => ExtOp::GetPrivate,
-        43 => ExtOp::CallSpread,
-        44 => ExtOp::ConstructSpread,
-        45 => ExtOp::CallDirectEval,
-        46 => ExtOp::PushWith,
-        47 => ExtOp::PopWith,
-        48 => ExtOp::Yield,
-        49 => ExtOp::YieldStar,
-        50 => ExtOp::Await,
-        51 => ExtOp::GetNewTarget,
-        52 => ExtOp::GetImportMeta,
-        53 => ExtOp::DynamicImport,
-        54 => ExtOp::CreateArguments,
-        55 => ExtOp::RestParams,
-        56 => ExtOp::Debugger,
-        57 => ExtOp::JmpIfNullish,
-        58 => ExtOp::JmpIfNotNullish,
-        59 => ExtOp::ToPropertyKey,
-        60 => ExtOp::ToObject,
-        61 => ExtOp::TemplateConcat,
-        62 => ExtOp::GetWideLocal,
-        63 => ExtOp::SetWideLocal,
-        64 => ExtOp::GetSuperBase,
-        65 => ExtOp::GetSuperElem,
-        66 => ExtOp::SetSuperElem,
-        67 => ExtOp::CreatePrivateKey,
-        68 => ExtOp::GetPrivateKey,
-        69 => ExtOp::SetPrivateKey,
-        70 => ExtOp::HasPrivateKey,
-        71 => ExtOp::DefinePrivateKey,
-        _ => return None,
-    })
+    ExtOp::from_byte(raw)
 }
 
 pub(crate) fn instruction_words(word: u32) -> usize {
@@ -302,14 +230,31 @@ fn verify_ext(
     let b2 = ((payload >> 16) & 0xFF) as u8;
     let atom_idx = payload >> 8;
     match op {
-        ExtOp::PopWith if matches!((payload >> 24) as u8, WITH_DELETE | WITH_DELETE_LOCAL) => {
-            check_reg(b2, max)?;
-            if arg0 != u16::from(WITH_SRC_CLOSURE) {
-                check_reg(arg0 as u8, max)?;
+        ExtOp::Nop | ExtOp::Debugger => {}
+        ExtOp::PushScope => {
+            check_reg(arg0 as u8, max)?;
+            check_reg(b0, max)?;
+            if b1 != SCOPE_FROM_CLOSURE {
+                check_reg(b1, max)?;
             }
-            check_index(payload & 0xffff, body.atoms.len(), "atom")?;
         }
-        ExtOp::Nop | ExtOp::PopWith | ExtOp::Debugger => {}
+        ExtOp::FindScope => {
+            check_reg(arg0 as u8, max)?;
+            let source = (arg0 >> 8) as u8;
+            if source != SCOPE_FROM_CLOSURE {
+                check_reg(source, max)?;
+            }
+            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+        }
+        ExtOp::ScopeGet | ExtOp::ScopeDelete | ExtOp::ScopeSet => {
+            check_reg2(arg0 as u8, (arg0 >> 8) as u8, max)?;
+            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+        }
+        ExtOp::ScopeThis => check_reg(arg0 as u8, max)?,
+        ExtOp::GlobalDelete => {
+            check_reg(arg0 as u8, max)?;
+            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+        }
         ExtOp::Pow
         | ExtOp::Eq
         | ExtOp::NotEq
@@ -375,6 +320,10 @@ fn verify_ext(
         ExtOp::NewClosure => {
             check_reg(arg0 as u8, max)?;
             check_index(payload & 0xFFFF, body.child_chunks.len(), "child chunk")?;
+            let source = ((payload >> 16) & 0xFF) as u8;
+            if source != 0 && source != SCOPE_FROM_CLOSURE {
+                check_reg(source, max)?;
+            }
         }
         ExtOp::NewArray | ExtOp::NewArrayWithSpread => {
             check_reg(arg0 as u8, max)?;
@@ -387,7 +336,7 @@ fn verify_ext(
             check_index(payload & 0xFFFF, body.consts.len(), "const")?;
             check_index(payload >> 16, body.consts.len(), "const")?;
         }
-        ExtOp::Throw | ExtOp::CheckTdz | ExtOp::PushWith => {
+        ExtOp::Throw | ExtOp::CheckTdz => {
             check_reg(arg0 as u8, max)?;
         }
         ExtOp::CloseUpvals => {
