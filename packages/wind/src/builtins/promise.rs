@@ -445,8 +445,12 @@ impl MicrotaskQueue {
     }
 
     /// Drains up to `max_steps` queued jobs in FIFO order.
-    pub fn drain_microtasks(&mut self, vm: &mut Vm, max_steps: usize) -> R<usize> {
-        let mut host = crate::DefaultHost;
+    pub fn drain_microtasks(
+        &mut self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        max_steps: usize,
+    ) -> R<usize> {
         with_roots(vm, |vm| {
             for &job in self.jobs.iter() {
                 vm.root_temp(job);
@@ -456,7 +460,7 @@ impl MicrotaskQueue {
                 let Some(job) = self.jobs.pop_front() else {
                     break;
                 };
-                run_job(vm, &mut host, job)?;
+                run_job(vm, host, job)?;
                 count += 1;
             }
             Ok(count)
@@ -754,7 +758,7 @@ mod tests {
 
     fn eval_drain(realm: &mut Realm, host: &mut RecordingHost, src: &str) -> R<String> {
         let value = eval_value(realm, host, src)?;
-        let text = ops::to_string_value(&mut realm.vm, value)?;
+        let text = ops::to_string_value_with_host(&mut realm.vm, host, value)?;
         let id = text
             .as_string()
             .ok_or_else(|| err(ErrorKind::TypeError, "no string"))?;
@@ -956,7 +960,7 @@ mod tests {
             var fns = [
               function() { seq.push(1); },
               function() { seq.push(2); },
-              function() { seq.push(3); }
+              function() { seq.push(3); __ks_promise_report(Promise.resolve(3), true); }
             ];
             "ok";
         "#;
@@ -973,21 +977,23 @@ mod tests {
         }
         assert_eq!(queue.len(), 3);
         assert!(!queue.is_empty());
-        assert_eq!(queue.drain_microtasks(&mut realm.vm, 1).expect("step"), 1);
+        let first = queue.drain_microtasks(&mut realm.vm, &mut host, 1);
+        assert_eq!(first.expect("step"), 1);
         assert_eq!(
             eval_drain(&mut realm, &mut host, "seq.join(',')").expect("seq"),
             "1"
         );
         assert_eq!(queue.len(), 2);
-        assert_eq!(queue.drain_microtasks(&mut realm.vm, 10).expect("rest"), 2);
+        let rest = queue.drain_microtasks(&mut realm.vm, &mut host, 10);
+        assert_eq!(rest.expect("rest"), 2);
         assert!(queue.is_empty());
+        assert_eq!(host.events.len(), 1);
         assert_eq!(
             eval_drain(&mut realm, &mut host, "seq.join(',')").expect("seq"),
             "1,2,3"
         );
         let mut fresh = MicrotaskQueue::new();
-        let empty: Vec<Value> = Vec::new();
-        assert!(empty.is_empty());
-        assert_eq!(fresh.drain_microtasks(&mut realm.vm, 5).expect("empty"), 0);
+        let empty = fresh.drain_microtasks(&mut realm.vm, &mut host, 5);
+        assert_eq!(empty.expect("empty"), 0);
     }
 }
