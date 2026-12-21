@@ -3449,6 +3449,7 @@ fn collect_dirty_nodes(dom: &Document, bits: u8, self_bit: u8) -> Vec<NodeId> {
     if root_links.flags & bits == 0 {
         return Vec::new();
     }
+    let has_shadow_roots = dom.has_shadow_roots();
     let mut out = Vec::new();
     let mut stack = vec![(root, false)];
     while let Some((id, forced)) = stack.pop() {
@@ -3464,15 +3465,23 @@ fn collect_dirty_nodes(dom: &Document, bits: u8, self_bit: u8) -> Vec<NodeId> {
         if links.flags & self_bit != 0 || (descend_all && dom.element(id).is_some()) {
             out.push(id);
         }
+        // Inherited values reach slotted nodes through their slot, so a restyled subtree takes
+        // them from there. Taking them from the host as well would double the walk per host.
+        let follow_slots = has_shadow_roots && descend_all;
         let mut child = links.first_child;
         while let Some(child_id) = child {
             let Some(child_links) = dom.links(child_id) else {
                 break;
             };
-            if descend_all || child_links.flags & bits != 0 {
+            let in_slot = follow_slots && dom.assigned_slot(child_id).is_some();
+            if !in_slot && (descend_all || child_links.flags & bits != 0) {
                 stack.push((child_id, descend_all));
             }
             child = child_links.next_sibling;
+        }
+        if follow_slots {
+            let assigned = dom.assigned_nodes(id).unwrap_or_default();
+            stack.extend(assigned.iter().map(|&node| (node, true)));
         }
         if let Some(shadow) = dom.element(id).and_then(|el| el.shadow_root()) {
             let push_shadow = dom

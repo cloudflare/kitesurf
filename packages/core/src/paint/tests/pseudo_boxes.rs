@@ -27,6 +27,7 @@ pub(super) fn dom(html: &str) -> DomHandle {
 pub(super) fn pixels(dom: &DomHandle) -> Vec<u8> {
     let scene = dom.render_scene_raw(0, 0, 0, 0, false, false);
     let raster = crate::paint::scene_replay::SceneRasterizer::new();
+    raster.put_resources(&dom.render_scene_inline_resources(&scene, &[], &[]));
     let image = raster.rasterize(&scene, "rgba", 80, false);
     let (header, pixels) = image.split_at(image.len() - (WIDTH * HEIGHT * 4) as usize);
     assert_eq!(

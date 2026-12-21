@@ -10,8 +10,8 @@ use crate::effects_replaced::{extract_mask_spec, pop_effects, push_effects, Effe
 use crate::style_extract::{
     absolute_to_rgba8, border_radii, computed_border_widths, extract_background_clip_text_layers,
     extract_background_layers_with_viewport, extract_border_spec, extract_inline_effect_spec,
-    extract_text_decoration, extract_text_shadows, resolve_color, resolve_element_node,
-    text_run_font,
+    extract_text_decoration, extract_text_shadows, resolve_box_element, resolve_color,
+    resolve_element_node, text_run_font,
 };
 use crate::{
     BlendModeKind, ClipShape, FilterOp, GlyphRunStyle, GradientSpace, GradientStop, PaintGlyph,
@@ -20,6 +20,7 @@ use crate::{
 use style::properties::ComputedValues;
 use style::servo_arc::Arc as ServoArc;
 use wave_text::fonts::FontStyle;
+use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
 use wave_layout::geometry::{snap_to_pixel, PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
@@ -716,12 +717,12 @@ pub fn paint_line_boxes<S: PaintSink>(
 }
 
 /// Paint line boxes with document-backed per-run colors, decorations, and spans.
-fn dom_depth(doc: &Document, node: NodeId) -> usize {
+fn flat_depth(doc: &Document, node: NodeId) -> usize {
     let mut depth = 0usize;
-    let mut current = doc.links(node).and_then(|links| links.parent);
+    let mut current = flat_parent(doc, node);
     while let Some(id) = current {
         depth += 1;
-        current = doc.links(id).and_then(|links| links.parent);
+        current = flat_parent(doc, id);
     }
     depth
 }
@@ -737,10 +738,10 @@ fn decoration_depth(
         return 0;
     };
     if let Some(node) = node_id {
-        return dom_depth(doc, node);
+        return flat_depth(doc, node);
     }
     let source = generated_by.and_then(|id| ctx.provider?.pseudo_box(id));
-    source.map_or(0, |source| dom_depth(doc, source.origin) + 1)
+    source.map_or(0, |source| flat_depth(doc, source.origin) + 1)
 }
 
 pub fn paint_line_boxes_with_context<S: PaintSink>(
@@ -785,7 +786,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                 let effects = (*node_id).map_or_else(Vec::new, |id| {
                     inline_effect_specs(ctx, items, line, id, Some(id), Some(target), None)
                 });
-                let parent = node_id.and_then(|id| ctx.doc?.links(id)?.parent);
+                let parent = node_id.and_then(|id| flat_parent(ctx.doc?, id));
                 let ancestor_opacity = inline_ancestor_opacity(ctx, parent);
                 let alpha = (*item_opacity * ancestor_opacity * opacity).clamp(0.0, 1.0);
                 paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
@@ -925,6 +926,15 @@ fn line_bounds(ctx: &LinePaintContext<'_>, line: &LineBox) -> Option<PhysicalRec
     ))
 }
 
+/// The opacity of the box `cv` generates. `display: contents` generates none, so the opacity of
+/// a slot does not reach the text assigned to it.
+fn box_opacity(cv: &ComputedValues) -> f32 {
+    if cv.get_box().display.is_contents() {
+        return 1.0;
+    }
+    cv.get_effects().opacity.clamp(0.0, 1.0)
+}
+
 fn inline_ancestor_opacity(ctx: &LinePaintContext<'_>, nearest: Option<NodeId>) -> f32 {
     let Some(doc) = ctx.doc else {
         return 1.0;
@@ -937,10 +947,7 @@ fn inline_ancestor_opacity(ctx: &LinePaintContext<'_>, nearest: Option<NodeId>) 
             break;
         }
         let Some((value, boundary)) = doc.with_computed_style(id, |cv| {
-            (
-                cv.get_effects().opacity.clamp(0.0, 1.0),
-                is_decoration_boundary(cv, doc, id),
-            )
+            (box_opacity(cv), is_decoration_boundary(cv, doc, id))
         }) else {
             break;
         };
@@ -948,7 +955,7 @@ fn inline_ancestor_opacity(ctx: &LinePaintContext<'_>, nearest: Option<NodeId>) 
         if boundary {
             break;
         }
-        current = doc.links(id).and_then(|links| links.parent);
+        current = flat_parent(doc, id);
     }
     opacity.clamp(0.0, 1.0)
 }
@@ -967,7 +974,7 @@ fn inline_element_has_effects(cv: &style::properties::ComputedValues) -> bool {
 fn is_inline_level_style(cv: &style::properties::ComputedValues) -> bool {
     use style::values::specified::box_::DisplayOutside;
     let display = cv.get_box().display;
-    !display.is_none() && !display.is_contents() && display.outside() == DisplayOutside::Inline
+    !display.is_none() && display.outside() == DisplayOutside::Inline
 }
 
 enum InlineEffectStep {
@@ -1013,6 +1020,9 @@ fn inline_effect_specs(
             }
         };
         let step = doc.with_computed_style(id, |cv| {
+            if cv.get_box().display.is_contents() {
+                return InlineEffectStep::Continue;
+            }
             if !is_inline_level_style(cv) {
                 return InlineEffectStep::Stop;
             }
@@ -1028,11 +1038,11 @@ fn inline_effect_specs(
         match step {
             Some(InlineEffectStep::Apply(spec)) => {
                 specs.push(*spec);
-                current = doc.links(id).and_then(|links| links.parent);
+                current = flat_parent(doc, id);
             }
             Some(InlineEffectStep::Stop) | None => break,
             Some(InlineEffectStep::Continue) => {
-                current = doc.links(id).and_then(|links| links.parent);
+                current = flat_parent(doc, id);
             }
         }
     }
@@ -1293,7 +1303,12 @@ fn generated_text_fill(cv: &ComputedValues) -> Rgba8 {
     resolve_color(&text._webkit_text_fill_color, &text.color)
 }
 
+/// The line `cv` draws through the text in its box. Decorations propagate through boxes and are
+/// not inherited, so an element with `display: contents` draws none.
 fn text_decoration_run(cv: &ComputedValues, font_size_px: f32) -> Option<DecorationRun> {
+    if cv.get_box().display.is_contents() {
+        return None;
+    }
     extract_text_decoration(cv, font_size_px).map(|spec| DecorationRun {
         spec,
         style: decoration_style(cv.get_text().text_decoration_style),
@@ -1386,7 +1401,7 @@ fn resolve_text_run_style(
     let mut is_detached = generated.is_some_and(|text| text.is_marker && text.owns_fragment);
     if let Some(cv) = pseudo_style {
         if generated.is_some_and(|text| !text.owns_fragment) {
-            inline_opacity = cv.get_effects().opacity.clamp(0.0, 1.0);
+            inline_opacity = box_opacity(cv);
         }
         if let Some(run) = text_decoration_run(cv, *font_size_px) {
             decorations.push(run);
@@ -1403,11 +1418,7 @@ fn resolve_text_run_style(
             below_frag = false;
         }
         let step = doc.with_computed_style(id, |cv| {
-            let opacity = if below_frag {
-                cv.get_effects().opacity.clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
+            let opacity = if below_frag { box_opacity(cv) } else { 1.0 };
             let boundary = is_decoration_boundary(cv, doc, id);
             (opacity, boundary, text_decoration_run(cv, *font_size_px))
         });
@@ -1422,7 +1433,7 @@ fn resolve_text_run_style(
         if boundary {
             break;
         }
-        cur = doc.links(id).and_then(|links| links.parent);
+        cur = flat_parent(doc, id);
     }
     if decorations.is_empty() {
         decorations = fallback_decorations(ctx.decoration);
@@ -1446,7 +1457,7 @@ fn text_run_rtl_override(ctx: &LinePaintContext<'_>, node_id: Option<NodeId>) ->
     let Some(doc) = ctx.doc else {
         return false;
     };
-    let Some(element) = node_id.and_then(|id| resolve_element_node(doc, id)) else {
+    let Some(element) = node_id.and_then(|id| resolve_box_element(doc, id)) else {
         return false;
     };
     doc.with_computed_style(element, |cv| {
@@ -1574,7 +1585,7 @@ fn text_clip_background(
             return own;
         }
     }
-    let element = resolve_element_node(doc, node_id.or(ctx.frag_node)?)?;
+    let element = resolve_box_element(doc, node_id.or(ctx.frag_node)?)?;
     doc.with_computed_style(element, |cv| {
         let boxes = if ctx.frag_node == Some(element) && frag.node_id == Some(element) {
             TextClipBoxes::of_fragment(ctx, tree, frag)

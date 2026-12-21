@@ -128,3 +128,28 @@ fn a_restyled_pseudo_element_is_damage_beside_another_restyle() {
         "a partial frame must repaint both: {summary}"
     );
 }
+
+#[test]
+fn recoloring_a_shadow_wrapper_damages_the_elements_slotted_in_it() {
+    let page = "<!DOCTYPE html><body><div id=h><p id=x>slotted</p></div><p id=other>other</p>";
+    let dom = DomHandle::new(page, "https://example.com/");
+    dom.set_viewport(800, 600);
+    let [host, slotted, other] =
+        ["#h", "#x", "#other"].map(|id| dom.query_selector(id).unwrap() as u32);
+    let root = dom.attach_shadow(host, "open") as u32;
+    let html = "<style>.on{color:#c00}</style><div id=wrap><slot></slot></div>";
+    let ops = serde_json::json!([{ "kind": "setInnerHtml", "node": root, "html": html }]);
+    dom.apply_ops(&ops.to_string()).unwrap();
+    dom.resolve_layout();
+    dom.take_damage_summary();
+    let wrapper = dom.query_selector_all_in_subtree(root, "#wrap").unwrap()[0] as u32;
+    dom.set_attribute(wrapper, "class", "on");
+    dom.resolve_layout();
+    let summary = dom.take_damage_summary();
+    let damaged = screencast_ids(&summary);
+    assert!(
+        damaged.contains(&wrapper) && damaged.contains(&slotted),
+        "a partial frame must repaint both: {summary}"
+    );
+    assert!(!damaged.contains(&other), "only what changed: {summary}");
+}
