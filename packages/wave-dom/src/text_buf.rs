@@ -141,10 +141,12 @@ impl TextBuffer {
     fn push_new_chunk(&mut self, text: &str) -> TextSpan {
         let chunk = u16::try_from(self.chunks.len()).expect("text chunk index exceeds u16");
         let len = u32::try_from(text.len()).expect("text length exceeds u32");
-        let capacity = if self.chunks.is_empty() && text.len() <= TEXT_CHUNK_BYTES {
+        let capacity = if text.len() >= TEXT_CHUNK_BYTES / 2 {
+            text.len()
+        } else if self.chunks.is_empty() {
             text.len().next_power_of_two().clamp(256, TEXT_CHUNK_BYTES)
         } else {
-            text.len().max(TEXT_CHUNK_BYTES)
+            TEXT_CHUNK_BYTES
         };
         let mut buffer = String::with_capacity(capacity);
         buffer.push_str(text);

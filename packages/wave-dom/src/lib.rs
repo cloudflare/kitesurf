@@ -4497,19 +4497,30 @@ impl Document {
         self.node_precedes(other, node)
     }
 
-    fn collect_element_text(&self, node: NodeId) -> String {
-        let mut css = String::new();
-        let mut child = self.links(node).and_then(|links| links.first_child);
-        while let Some(id) = child {
-            if self
-                .links(id)
+    fn collect_element_text(&self, node: NodeId) -> Cow<'_, str> {
+        let is_text = |id: NodeId| {
+            self.links(id)
                 .is_some_and(|links| links.kind == NodeKind::Text)
-            {
+        };
+        let first = self.links(node).and_then(|links| links.first_child);
+        if let Some(first) = first {
+            let has_next = self
+                .links(first)
+                .and_then(|links| links.next_sibling)
+                .is_some();
+            if is_text(first) && !has_next {
+                return Cow::Borrowed(self.text(first).unwrap_or(""));
+            }
+        }
+        let mut css = String::new();
+        let mut child = first;
+        while let Some(id) = child {
+            if is_text(id) {
                 css.push_str(self.text(id).unwrap_or(""));
             }
             child = self.links(id).and_then(|links| links.next_sibling);
         }
-        css
+        Cow::Owned(css)
     }
 
     fn is_connected_to_root(&self, node: NodeId) -> bool {
@@ -4592,13 +4603,26 @@ impl Document {
             _ => true,
         };
         let media = self.attr(node, &local_name!("media")).map(str::to_owned);
-        let css = self.collect_element_text(node);
-        self.note_stylesheet_attr_content(&css);
         let containing_shadow = self.containing_shadow_root_for(node);
+        let connected = self.is_connected_to_root(node);
+        let css = self.collect_element_text(node);
+        let has_attr_content = stylesheet_has_attr_content(&css);
+        let should_build = type_ok && (containing_shadow.is_some() || connected);
+        let (has_has, has_sibling) = if should_build {
+            stylesheet_selector_features(&css)
+        } else {
+            (false, false)
+        };
+        let arc = should_build.then(|| self.build_stylesheet(&css, media.as_deref()));
+        drop(css);
+        if has_attr_content {
+            self.rare_doc_mut().has_attr_content = true;
+        }
         if let Some(shadow) = containing_shadow {
             let removed = self.remove_shadow_sheet_for_node(shadow, node);
-            let added =
-                type_ok && self.insert_shadow_sheet_for_style(shadow, node, &css, media.as_deref());
+            let added = arc.is_some_and(|arc| {
+                self.insert_shadow_sheet_for_style(shadow, node, arc, has_has, has_sibling)
+            });
             if added {
                 self.set_element_has_stylesheet(node, true);
             }
@@ -4611,11 +4635,12 @@ impl Document {
             return;
         }
         self.remove_stylesheet_for_node(node);
-        if !type_ok || !self.is_connected_to_root(node) {
+        if !type_ok || !connected {
             return;
         }
-        let (has_has, has_sibling) = stylesheet_selector_features(&css);
-        let arc = self.build_stylesheet(&css, media.as_deref());
+        let Some(arc) = arc else {
+            return;
+        };
         let doc_sheet = DocumentStyleSheet(arc.clone());
         let len = self.author_stylesheets.len();
         let insert_at =
@@ -4655,15 +4680,14 @@ impl Document {
         &mut self,
         shadow: NodeId,
         node: NodeId,
-        css: &str,
-        media: Option<&str>,
+        arc: ServoArc<Stylesheet>,
+        has_has: bool,
+        has_sibling: bool,
     ) -> bool {
         let Some(payload) = self.shadow_payload_idx(shadow) else {
             return false;
         };
-        self.note_stylesheet_attr_content(css);
-        let (has_has, has_sibling) = stylesheet_selector_features(css);
-        let sheet = DocumentStyleSheet(self.build_stylesheet(css, media));
+        let sheet = DocumentStyleSheet(arc);
         let len = self
             .shadows
             .get(payload)
