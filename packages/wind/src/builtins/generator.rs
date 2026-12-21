@@ -10,7 +10,6 @@ mod sequencing;
 
 use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
-use crate::realm::Realm;
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -130,7 +129,7 @@ fn prelude_entry(
 }
 
 /// Installs `Iterator`, `Iterator.from`, and ES2025 iterator helpers.
-pub fn install_iterator_builtins(vm: &mut Vm, _realm: &mut Realm) {
+pub fn install_iterator_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();
     let prelude = format!(
@@ -203,7 +202,7 @@ mod tests {
     fn make_realm() -> Realm {
         let mut realm = Realm::new().expect("realm");
         let mut vm = std::mem::take(&mut realm.vm);
-        install_iterator_builtins(&mut vm, &mut realm);
+        install_iterator_builtins(&mut vm);
         realm.vm = vm;
         realm
     }

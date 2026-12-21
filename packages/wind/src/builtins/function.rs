@@ -15,7 +15,7 @@ use crate::heap::{
     ClosureData, FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, SlabClass, UpvalueCell,
 };
 use crate::host::{HostHooks, PropDesc};
-use crate::realm::Realm;
+use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, UpvalId, Value};
 use crate::vm::{NativeFn, Vm, encode_ext, get_property};
@@ -618,9 +618,9 @@ fn throw_restricted_property(
 }
 
 /// Installs the `Function` constructor, prototype methods, and `hasInstance`.
-pub fn install_function_builtins(vm: &mut Vm, realm: &mut Realm) {
-    let intrinsics = if realm.intrinsics.function_proto.is_some() {
-        realm.intrinsics
+pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
+    let intrinsics = if intrinsics.function_proto.is_some() {
+        *intrinsics
     } else {
         vm.intrinsics
     };

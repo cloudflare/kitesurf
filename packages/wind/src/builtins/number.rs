@@ -9,7 +9,7 @@ use super::object::{define_data, get_global};
 use super::{arg, err, number_ops, sval, with_roots, FALSE, R, TRUE};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
-use crate::realm::Realm;
+use crate::realm::Intrinsics;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{BigIntId, ObjectId, ShapeId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
@@ -625,12 +625,12 @@ fn install_static_methods(vm: &mut Vm, host: &mut BuiltinHost, constructor: Valu
 }
 
 /// Installs `Number` constants, statics, and prototype methods.
-pub fn install_number_builtins(vm: &mut Vm, realm: &mut Realm) {
+pub fn install_number_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let mut host = BuiltinHost;
-    let proto = realm.intrinsics.number_proto.or(vm.intrinsics.number_proto);
+    let proto = intrinsics.number_proto.or(vm.intrinsics.number_proto);
     let _ = with_roots(vm, |vm| -> R<()> {
         let proto = proto.unwrap_or_else(|| super::alloc_proto(vm, vm.intrinsics.object_proto));
-        realm.intrinsics.number_proto = Some(proto);
+        intrinsics.number_proto = Some(proto);
         vm.intrinsics.number_proto = Some(proto);
         let constructor = super::ctor(vm, &mut host, "Number", number_ctor, Some(proto));
         set_function_metadata(vm, &mut host, constructor, "Number", 1);

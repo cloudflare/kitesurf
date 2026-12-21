@@ -99,11 +99,11 @@ impl Realm {
 
     /// Builds a fresh realm directly without caching a static snapshot copy.
     pub fn new_unshared() -> Result<Self, JsError> {
-        let snapshot = RealmSnapshot::build()?;
-        Ok(Self {
-            vm: snapshot.vm,
-            intrinsics: snapshot.intrinsics,
-        })
+        let mut vm = Vm::new();
+        let mut host = BootstrapHost;
+        let intrinsics = install_bootstrap_realm(&mut vm, &mut host)?;
+        vm.intrinsics = intrinsics;
+        Ok(Self { vm, intrinsics })
     }
 
     /// Parses, compiles, and executes `src`, returning its completion value.

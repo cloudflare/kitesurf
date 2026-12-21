@@ -8,7 +8,7 @@ use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXOTIC, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
-use crate::realm::Realm;
+use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_own_property_desc, get_property};
@@ -420,8 +420,8 @@ fn install_ctor(
 }
 
 /// Installs the `Error` family, `AggregateError`, `SuppressedError`, and `isError`.
-pub fn install_error_builtins(vm: &mut Vm, realm: &mut Realm) {
-    let intrinsics = if realm.intrinsics.error_proto.is_some() { realm.intrinsics } else { vm.intrinsics };
+pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
+    let intrinsics = if intrinsics.error_proto.is_some() { *intrinsics } else { vm.intrinsics };
     let _ = with_roots(vm, |vm| -> R<()> {
         let mut host = crate::DefaultHost;
         let object_proto = intrinsics.object_proto.or(vm.intrinsics.object_proto);

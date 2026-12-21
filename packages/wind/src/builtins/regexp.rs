@@ -27,7 +27,6 @@ use crate::error::ErrorKind;
 use crate::heap::{FLAG_CALLABLE, ObjectKind, ObjHeader, RegExpData, SlabClass};
 use crate::host::HostHooks;
 use crate::parser::RegExpFlags as Flags;
-use crate::realm::Realm;
 use crate::shape::{DictObject, PropertyFlags as PFlags};
 use crate::value::{ObjectId as Oid, ShapeId, StringId as Sid, SymbolId, Value as V};
 use crate::vm::{NativeFnPtr as NFn, Vm, get_element, get_property, set_element, set_property};
@@ -135,8 +134,7 @@ fn vb(flag: bool) -> V {
 }
 
 /// Installs the RegExp constructor, prototype accessors, and methods.
-pub fn install_regexp_builtins(vm: &mut Vm, realm: &mut Realm) {
-    let _ = realm;
+pub fn install_regexp_builtins(vm: &mut Vm) {
     install_regexp_builtins_core(vm);
 }
 

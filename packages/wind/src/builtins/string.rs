@@ -14,7 +14,7 @@ use crate::builtins::object::define_data;
 use crate::error::ErrorKind;
 use crate::heap::Heap;
 use crate::host::HostHooks;
-use crate::realm::Realm;
+use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm, ops};
@@ -629,8 +629,7 @@ pub(super) fn install_static_and_core(
 }
 
 /// Installs ECMA-262 `String`, Annex B HTML, and global URI builtins.
-pub fn install_string_builtins(vm: &mut Vm, realm: &mut Realm) {
-    let intrinsics = realm.intrinsics;
+pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let Some(string_proto) = intrinsics.string_proto.or(vm.intrinsics.string_proto) else {
         return;
     };
@@ -765,7 +764,7 @@ pub(super) mod test_util {
         pub fn new() -> Self {
             let mut realm = Realm::new().expect("realm");
             let mut vm = realm.vm.clone();
-            super::install_string_builtins(&mut vm, &mut realm);
+            super::install_string_builtins(&mut vm, &mut realm.intrinsics);
             Self {
                 vm,
                 host: crate::DefaultHost,

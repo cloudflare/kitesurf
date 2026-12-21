@@ -18,7 +18,6 @@ use crate::builtins::{
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_CTOR, MapData, ObjHeader, ObjectKind, SetData, SlabClass};
-use crate::realm::Realm;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_element, get_property, set_element};
@@ -911,7 +910,7 @@ fn install_all(vm: &mut Vm) {
 }
 
 /// Installs `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, and `FinalizationRegistry`.
-pub fn install_collections_builtins(vm: &mut Vm, _realm: &mut Realm) {
+pub fn install_collections_builtins(vm: &mut Vm) {
     install_all(vm);
 }
 

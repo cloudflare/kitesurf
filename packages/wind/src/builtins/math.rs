@@ -12,7 +12,7 @@ use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
-use crate::realm::Realm;
+use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
@@ -507,11 +507,11 @@ fn install_methods(vm: &mut Vm, host: &mut BuiltinHost, math: Value) {
 }
 
 /// Installs the `Math` object constants and functions.
-pub fn install_math_builtins(vm: &mut Vm, realm: &mut Realm) {
+pub fn install_math_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let mut host = BuiltinHost;
     let math_atom = vm.atoms.intern("Math");
     let existing = vm.global_binding(math_atom).map(|binding| binding.value);
-    let object_proto = realm.intrinsics.object_proto.or(vm.intrinsics.object_proto);
+    let object_proto = intrinsics.object_proto.or(vm.intrinsics.object_proto);
     let _ = with_roots(vm, |vm| -> R<()> {
         let math = existing.and_then(Value::as_object).unwrap_or_else(|| {
             super::fresh_object(

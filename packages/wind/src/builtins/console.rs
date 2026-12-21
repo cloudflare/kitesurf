@@ -7,7 +7,6 @@
 use super::{R, fresh_object, global_fn, method, to_text};
 use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
-use crate::realm::Realm;
 use crate::value::{ShapeId, Value};
 use crate::vm::Vm;
 
@@ -43,7 +42,7 @@ fn print(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value
 }
 
 /// Installs `console.log` and the `print` global.
-pub fn install_console_builtins(vm: &mut Vm, _realm: &mut Realm) {
+pub fn install_console_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let console = fresh_object(
         vm,

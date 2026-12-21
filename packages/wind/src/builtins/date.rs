@@ -17,7 +17,7 @@ use crate::builtins::temporal::instant::create_instant_value;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, SlabClass};
 use crate::host::HostHooks;
-use crate::realm::Realm;
+use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, get_property};
@@ -735,10 +735,10 @@ fn install_to_primitive(vm: &mut Vm, date_proto: ObjectId) {
 }
 
 /// Installs `Date` and its prototype methods into the realm.
-pub fn install_date_builtins(vm: &mut Vm, realm: &mut Realm) {
+pub fn install_date_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
     let mut host = crate::DefaultHost;
-    let object_proto = realm.intrinsics.object_proto.or(vm.intrinsics.object_proto);
+    let object_proto = intrinsics.object_proto.or(vm.intrinsics.object_proto);
     let date_proto = alloc_proto(vm, object_proto);
     let proto = Value::from_object(date_proto);
     let constructor = ctor(vm, &mut host, "Date", date_ctor, Some(date_proto));
@@ -816,6 +816,7 @@ pub fn install_date_builtins(vm: &mut Vm, realm: &mut Realm) {
 #[rustfmt::skip]
 mod tests {
     use super::*;
+    use crate::realm::Realm;
 
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))

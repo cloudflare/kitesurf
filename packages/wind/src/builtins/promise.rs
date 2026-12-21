@@ -10,7 +10,6 @@ use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind};
 use crate::host::{HostHooks, RejectionOp};
-use crate::realm::Realm;
 use crate::value::{ObjectId, SymbolId, Value};
 use crate::vm::{Vm, get_property, set_element, set_property};
 
@@ -675,7 +674,7 @@ fn promise_controller(
 }
 
 /// Installs `Promise`, its statics and prototype, and `queueMicrotask`.
-pub fn install_promise_builtins(vm: &mut Vm, _realm: &mut Realm) {
+pub fn install_promise_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();
     global_fn(vm, "queueMicrotask", queue_microtask);
@@ -743,8 +742,8 @@ mod tests {
     fn make_realm() -> Realm {
         let mut realm = Realm::new().expect("realm");
         let mut vm = std::mem::take(&mut realm.vm);
-        crate::builtins::generator::install_iterator_builtins(&mut vm, &mut realm);
-        install_promise_builtins(&mut vm, &mut realm);
+        crate::builtins::generator::install_iterator_builtins(&mut vm);
+        install_promise_builtins(&mut vm);
         realm.vm = vm;
         realm
     }

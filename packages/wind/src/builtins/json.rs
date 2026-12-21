@@ -13,7 +13,7 @@ use crate::atom::AtomTable;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, Heap, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
-use crate::realm::Realm;
+use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{
@@ -778,10 +778,10 @@ fn stringify_native(
 }
 
 /// Installs the `JSON` namespace and its methods into the realm.
-pub fn install_json_builtins(vm: &mut Vm, realm: &mut Realm) {
+pub fn install_json_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
     let mut host = crate::DefaultHost;
-    let object_proto = realm.intrinsics.object_proto.or(vm.intrinsics.object_proto);
+    let object_proto = intrinsics.object_proto.or(vm.intrinsics.object_proto);
     let json = fresh_object(
         vm,
         ObjectKind::Ordinary,

@@ -8,7 +8,7 @@ use crate::atom::Atom;
 use crate::error::JsError;
 use crate::heap::{ClosureData, FLAG_CALLABLE, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
-use crate::realm::{Intrinsics, Realm};
+use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use crate::vm::Vm;
@@ -136,37 +136,32 @@ pub fn install_bootstrap_realm(
 pub fn install_all(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    intrinsics: Intrinsics,
+    mut intrinsics: Intrinsics,
 ) -> Intrinsics {
-    let mut realm = Realm {
-        vm: Vm::new(),
-        intrinsics,
-    };
-    super::symbol::install_symbol_builtins(vm, &mut realm);
-    super::object::install_object_builtins(vm, &mut realm);
-    super::function::install_function_builtins(vm, &mut realm);
-    super::error::install_error_builtins(vm, &mut realm);
-    super::array::install_array_builtins(vm, &mut realm);
-    super::number::install_number_builtins(vm, &mut realm);
-    super::math::install_math_builtins(vm, &mut realm);
-    super::bigint::install_bigint_builtins(vm, &mut realm);
-    super::date::install_date_builtins(vm, &mut realm);
-    super::json::install_json_builtins(vm, &mut realm);
-    super::promise::install_promise_builtins(vm, &mut realm);
-    super::generator::install_iterator_builtins(vm, &mut realm);
-    super::collections::install_collections_builtins(vm, &mut realm);
-    super::typed_array::install_typed_array_builtins(vm, &mut realm);
+    super::symbol::install_symbol_builtins(vm, &mut intrinsics);
+    super::object::install_object_builtins(vm, &mut intrinsics);
+    super::function::install_function_builtins(vm, &mut intrinsics);
+    super::error::install_error_builtins(vm, &mut intrinsics);
+    super::array::install_array_builtins(vm, &mut intrinsics);
+    super::number::install_number_builtins(vm, &mut intrinsics);
+    super::math::install_math_builtins(vm, &mut intrinsics);
+    super::bigint::install_bigint_builtins(vm, &mut intrinsics);
+    super::date::install_date_builtins(vm, &mut intrinsics);
+    super::json::install_json_builtins(vm, &mut intrinsics);
+    super::promise::install_promise_builtins(vm);
+    super::generator::install_iterator_builtins(vm);
+    super::collections::install_collections_builtins(vm);
+    super::typed_array::install_typed_array_builtins(vm, &mut intrinsics);
     super::atomics::install_atomics_builtins(vm);
     super::disposable::install_disposable_builtins(vm);
     #[cfg(feature = "temporal")]
     super::temporal::install_temporal_builtins(vm);
     super::intl::install_intl_builtins(vm);
-    super::string::install_string_builtins(vm, &mut realm);
+    super::string::install_string_builtins(vm, &mut intrinsics);
     super::regexp::install_regexp_builtins_core(vm);
     super::proxy::install_proxy_builtins(vm, host);
     super::reflect::install_reflect_builtins(vm, host);
-    super::console::install_console_builtins(vm, &mut realm);
-    let intrinsics = realm.intrinsics;
+    super::console::install_console_builtins(vm);
     sync_global_object_properties(vm);
     intrinsics
 }

@@ -22,7 +22,7 @@ use crate::builtins::{
 };
 use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
-use crate::realm::Realm;
+use crate::realm::Intrinsics;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property, set_property};
 use view::{
@@ -582,7 +582,7 @@ fn install_ta_ctor(
 }
 
 /// Installs ArrayBuffer, SharedArrayBuffer, DataView, and all TypedArrays.
-pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
+pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
     let mut host = crate::DefaultHost;
     let object_proto = vm.intrinsics.object_proto;
@@ -756,7 +756,6 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
 
     let dv_proto = install_data_view(vm, &mut host, object_proto);
     tag_proto(vm, dv_proto, "DataView");
-    let mut intrinsics = realm.intrinsics;
     intrinsics.array_buffer_proto = Some(ab_proto);
     intrinsics.typed_array_proto = Some(ta_proto);
     intrinsics.uint8_array_proto = protos[Kind::Uint8.code() as usize];
@@ -764,8 +763,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
     intrinsics.int32_array_proto = protos[Kind::Int32.code() as usize];
     intrinsics.float64_array_proto = protos[Kind::Float64.code() as usize];
     intrinsics.data_view_proto = Some(dv_proto);
-    realm.intrinsics = intrinsics;
-    vm.intrinsics = intrinsics;
+    vm.intrinsics = *intrinsics;
     vm.exit_roots(base);
 }
 

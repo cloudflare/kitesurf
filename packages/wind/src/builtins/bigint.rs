@@ -11,7 +11,7 @@ use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
-use crate::realm::Realm;
+use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
@@ -288,12 +288,12 @@ fn bigint_to_locale_string(
 }
 
 /// Installs the `BigInt` constructor, `asIntN`/`asUintN`, and prototype methods.
-pub fn install_bigint_builtins(vm: &mut Vm, realm: &mut Realm) {
+pub fn install_bigint_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let mut host = BuiltinHost;
-    let proto = realm.intrinsics.bigint_proto.or(vm.intrinsics.bigint_proto);
+    let proto = intrinsics.bigint_proto.or(vm.intrinsics.bigint_proto);
     let _ = with_roots(vm, |vm| -> R<()> {
         let proto = proto.unwrap_or_else(|| super::alloc_proto(vm, vm.intrinsics.object_proto));
-        realm.intrinsics.bigint_proto = Some(proto);
+        intrinsics.bigint_proto = Some(proto);
         vm.intrinsics.bigint_proto = Some(proto);
         let constructor = super::ctor(vm, &mut host, "BigInt", bigint_ctor, Some(proto));
         let proto_value = Value::from_object(proto);

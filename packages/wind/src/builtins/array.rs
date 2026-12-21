@@ -25,7 +25,7 @@ use crate::builtins::symbol::{
 use crate::error::ErrorKind;
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind, SlabClass, SparseElements};
 use crate::host::HostHooks;
-use crate::realm::Realm;
+use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{Vm, get_element, get_property, set_property};
@@ -52,14 +52,14 @@ struct InstallHost;
 impl HostHooks<Vm> for InstallHost {}
 
 /// Installs all `Array` and `Array.prototype` builtins into the realm.
-pub fn install_array_builtins(vm: &mut Vm, realm: &mut Realm) {
+pub fn install_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let mut host = InstallHost;
-    let object_proto = realm.intrinsics.object_proto.or(vm.intrinsics.object_proto);
-    let array_proto = match realm.intrinsics.array_proto.or(vm.intrinsics.array_proto) {
+    let object_proto = intrinsics.object_proto.or(vm.intrinsics.object_proto);
+    let array_proto = match intrinsics.array_proto.or(vm.intrinsics.array_proto) {
         Some(proto) => proto,
         None => {
             let proto = alloc_proto(vm, object_proto);
-            realm.intrinsics.array_proto = Some(proto);
+            intrinsics.array_proto = Some(proto);
             vm.intrinsics.array_proto = Some(proto);
             proto
         }

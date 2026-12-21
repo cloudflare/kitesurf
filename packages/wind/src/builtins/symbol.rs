@@ -8,7 +8,7 @@ use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
-use crate::realm::Realm;
+use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{Vm, get_property, has_property, set_property};
@@ -300,9 +300,9 @@ fn symbol_to_primitive(
 }
 
 /// Installs the `Symbol` constructor, well-known symbols, and prototype methods.
-pub fn install_symbol_builtins(vm: &mut Vm, realm: &mut Realm) {
-    let intrinsics = if realm.intrinsics.object_proto.is_some() {
-        realm.intrinsics
+pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
+    let intrinsics = if intrinsics.object_proto.is_some() {
+        *intrinsics
     } else {
         vm.intrinsics
     };

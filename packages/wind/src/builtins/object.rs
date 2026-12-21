@@ -9,7 +9,7 @@ use crate::heap::{
     ElementsKind, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjHeader, ObjectKind, SlabClass,
 };
 use crate::host::{HostHooks, PropDesc};
-use crate::realm::Realm;
+use crate::realm::Intrinsics;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_own_property_desc, get_property, set_element, set_property};
@@ -956,8 +956,8 @@ fn proto_proto_setter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     Ok(Value::UNDEFINED)
 }
 /// Installs the full `Object` constructor, static methods, and prototype API.
-pub fn install_object_builtins(vm: &mut Vm, realm: &mut Realm) {
-    let intrinsics = if realm.intrinsics.object_proto.is_some() { realm.intrinsics } else { vm.intrinsics };
+pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
+    let intrinsics = if intrinsics.object_proto.is_some() { *intrinsics } else { vm.intrinsics };
     let Some(object_proto) = intrinsics.object_proto.or(vm.intrinsics.object_proto) else { return };
     let _ = with_roots(vm, |vm| -> R<()> {
         let mut host = crate::DefaultHost;
