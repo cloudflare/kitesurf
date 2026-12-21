@@ -715,3 +715,37 @@ fn array_length_define_property_order() {
         assert_eq!(run(source), *expected, "{source}");
     }
 }
+
+#[test]
+fn object_prototype_set_proto_is_immutable() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "(function(){try{Object.setPrototypeOf(Object.prototype,Object.create(null));return 'none'}catch(e){return e.name}})()",
+            "TypeError",
+        ),
+        (
+            "Reflect.setPrototypeOf(Object.prototype,Object.create(null))",
+            "false",
+        ),
+        ("Reflect.setPrototypeOf(Object.prototype,null)", "true"),
+        (
+            "(function(){var o={};o.__proto__={a:1};return Object.getPrototypeOf(o).a})()",
+            "1",
+        ),
+        (
+            "(function(){try{Object.prototype.__proto__=Object.create(null);return 'none'}catch(e){return e.name}})()",
+            "TypeError",
+        ),
+        (
+            "(function(){var p=Object.create(null);var o={};Object.setPrototypeOf(o,p);return [Object.getPrototypeOf(o)===p,Reflect.setPrototypeOf(Object.getPrototypeOf([]),null)].join('|')})()",
+            "true|true",
+        ),
+        (
+            "(function(){var o={};var p={};Object.setPrototypeOf(o,p);return [Object.getPrototypeOf(o)===p,Object.getPrototypeOf(Object.prototype)===null,Object.isExtensible(Object.prototype)].join('|')})()",
+            "true|true|true",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(run(source), *expected, "{source}");
+    }
+}

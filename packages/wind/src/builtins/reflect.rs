@@ -683,6 +683,9 @@ pub(crate) fn object_set_proto(
     if is_proxy(vm, id) {
         return proxy::proxy_set_prototype_of(vm, host, id, proto);
     }
+    if Some(id) == vm.intrinsics.object_proto {
+        return Ok(proto.is_none());
+    }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
         return host.host_set_proto(vm, header.host_handle(), proto);
