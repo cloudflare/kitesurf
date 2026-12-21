@@ -305,9 +305,9 @@ fn is_text_container(kind: NodeKind) -> bool {
     )
 }
 
-// Parent links replace the stack of pending siblings. Stop at the requested
-// root even if its following siblings would otherwise be reachable.
-fn skip_light_subtree<'a>(
+/// The node after `links`' subtree in light-tree pre-order, found through parent links instead
+/// of a stack of pending siblings. Stops at `root` even if its later siblings are reachable.
+pub fn skip_light_subtree<'a>(
     doc: &'a Document,
     root: NodeId,
     mut links: &'a TreeLinks,
