@@ -762,6 +762,21 @@ mod tests {
     }
 
     #[test]
+    fn text_input_scrolls_its_live_value_without_growing_the_box() {
+        let dom = document(r#"<!doctype html><input style="width:80px" value="a">"#);
+        let input = query_selector_id(&dom, "input");
+        let before = scroll_info(&dom, "input");
+        assert_eq!(before.scroll_width, 0.0);
+        assert!(dom.set_input_text(input, &"0123456789".repeat(100)));
+        let after = scroll_info(&dom, "input");
+        assert_eq!(after.client_width, before.client_width);
+        assert!(after.scroll_width > 33.0);
+        let offset = dom.write_scroll_offset(input, 33.0, 0.0).unwrap();
+        assert_eq!(offset.x, 33.0);
+        assert_eq!(scroll_info(&dom, "input").scroll_left, 33.0);
+    }
+
+    #[test]
     fn a_textarea_keeps_its_padding_box_as_the_client_box() {
         let dom = document(
             r#"<!DOCTYPE html><body style="margin:0">

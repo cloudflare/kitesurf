@@ -2167,7 +2167,8 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
 fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace, parent_mode: WritingMode) -> Atomic {
     let boxes = ctx.boxes;
     let Some(node) = boxes.get(id) else { return Atomic { fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, margin_before: 0.0, margin_after: 0.0, baseline: 0.0, level: 0, break_after: true, valign: VerticalAlign::Baseline, font_size: 16.0, line_height: 0.0, offset_x: 0.0, offset_y: 0.0, span_owner: None, oof_start: 0, oof_end: 0, parent: ParentMetrics::default() } };
-    let (style, meta, kind) = (boxes.style_by_id(node.style_id), *boxes.meta_of(node), node.kind);
+    let (style, kind) = (boxes.style_by_id(node.style_id), node.kind);
+    let meta = crate::fc::replaced_oof::control_metadata(ctx, node);
     let parent_style = node.parent.and_then(|parent| boxes.get(parent)).map(|parent| boxes.style_by_id(parent.style_id)).unwrap_or(style);
     let break_after = parent_style.white_space.allows_wrap();
     let parent = parent_metrics(&ctx.text.fonts, parent_style);
@@ -3236,6 +3237,33 @@ fn cluster_cache_key(style_id: StyleId, text: &str, language: Option<&str>) -> u
     }
     hash
 }
+pub(crate) fn control_text_size(text: &mut wave_text::TextContext, style: &BoxStyle, value: &str) -> PhysicalSize {
+    let fonts = &text.fonts;
+    let resolved = resolve_style_font(fonts, style, value.chars().next());
+    let font = resolved.map(|face| face.id);
+    let blob = font.and_then(|id| fonts.font_blob(id));
+    let params = ShapeRunParams {
+        font_id: font.map_or(0, FontId::index),
+        font_generation: fonts.generation(),
+        font_bytes: blob.map_or(&[], |(b, _)| b.data()),
+        font_blob: blob.map(|(b, _)| b),
+        face_index: blob.map_or(0, |(_, index)| index),
+        font_size_px: style.font_size,
+        text: value,
+        source_offset: 0,
+        is_rtl: style.direction == Direction::Rtl,
+        is_vertical: false,
+        letter_spacing: style.letter_spacing,
+        word_spacing: style.word_spacing,
+        options: shape_options(style, resolved.map_or(style.font_weight, |face| face.weight)),
+    };
+    let height = part_metrics(fonts, font, style).2;
+    let width = if value.is_empty() { 0.0 } else {
+        text.shaper.measure_run_advance(params, value.len(), &mut ShapedBuffer::default()).0
+    };
+    PhysicalSize { width, height }
+}
+
 fn resolve_style_font(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle, ch: Option<char>) -> Option<ResolvedFont> {
     let mut buf = [0u8; 4];
     let text: &str = match ch {
@@ -4343,4 +4371,5 @@ mod tests {
     }
 }
 }
+pub(crate) use inner::control_text_size;
 pub use inner::{layout_inline, measure_inline, InlineScratch};
