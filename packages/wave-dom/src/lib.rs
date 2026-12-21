@@ -2991,18 +2991,7 @@ impl Document {
             });
         }
         if name == "input" && input_type_matches(input_type, "range") {
-            let min = self
-                .attr(node, &local_name!("min"))
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let max = self
-                .attr(node, &local_name!("max"))
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .unwrap_or(100.0);
-            let step = self
-                .attr(node, &local_name!("step"))
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .unwrap_or(1.0);
+            let (min, max, step) = self.range_constraints(node);
             let value = self
                 .attr(node, &local_name!("value"))
                 .and_then(|v| v.trim().parse::<f64>().ok())
@@ -3123,6 +3112,20 @@ impl Document {
         true
     }
 
+    fn range_constraints(&self, node: NodeId) -> (f64, f64, f64) {
+        let number = |attr: &LocalName, fallback| {
+            self.attr(node, attr)
+                .and_then(|raw| raw.trim().parse::<f64>().ok())
+                .filter(|n| n.is_finite())
+                .unwrap_or(fallback)
+        };
+        (
+            number(&local_name!("min"), 0.0),
+            number(&local_name!("max"), 100.0),
+            number(&local_name!("step"), 1.0),
+        )
+    }
+
     /// Set the live value of a range input.
     pub fn set_range_input_value(&mut self, node: NodeId, value: f64) -> bool {
         if !value.is_finite() || !self.is_html_tag(node, "input") {
@@ -3132,13 +3135,18 @@ impl Document {
         if !input_type_matches(input_type, "range") {
             return false;
         }
+        // The shim resanitizes the value when min, max or step changes.
+        // Painting needs the same scale, not the one cached at creation.
+        let (min, max, step) = self.range_constraints(node);
         let Some(state) = self.ensure_form_control_state(node) else {
             return false;
         };
-        match state {
-            FormControlState::Range { value: live, .. } => *live = value,
-            _ => return false,
-        }
+        *state = FormControlState::Range {
+            value,
+            min,
+            max,
+            step,
+        };
         self.mark_preserve_damage();
         self.mark_node_dirty(node, true, true);
         self.damage.insert(Damage::LAYOUT | Damage::PAINT);
@@ -8182,6 +8190,27 @@ mod tests {
         doc.refresh_element_state(c);
         assert_eq!(m(&doc, c, ":indeterminate"), Ok(true));
         assert_eq!(m(&doc, c, ":checked"), Ok(false));
+    }
+
+    #[test]
+    fn range_value_uses_bounds_set_after_control_creation() {
+        let mut doc = Document::from_html("<input id='r' type='range'>");
+        let r = doc.get_element_by_id("r").expect("range");
+        assert!(doc.set_range_input_value(r, 50.0));
+        for (attr, raw) in [("min", "1"), ("max", "10"), ("step", "0.5")] {
+            doc.set_attr(r, LocalName::from(attr), NamespaceId::None, None, raw);
+        }
+        assert!(doc.set_range_input_value(r, 2.5));
+        let Some(FormControlState::Range {
+            value,
+            min,
+            max,
+            step,
+        }) = doc.form_control_state(r)
+        else {
+            panic!("expected range state");
+        };
+        assert_eq!((*value, *min, *max, *step), (2.5, 1.0, 10.0, 0.5));
     }
 
     #[test]
