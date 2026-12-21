@@ -13,15 +13,17 @@ use serde::Serialize;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::values::computed::basic_shape::ClipPath;
-use style::values::computed::CSSPixelLength;
+use style::values::computed::{DirectionProperty, WritingModeProperty, CSSPixelLength};
 use style::values::generics::basic_shape::{GenericBasicShape, ShapeBox, ShapeGeometryBox};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wasm_bindgen::prelude::*;
 use wave_dom::element::ReplacedData;
 use wave_dom::{Document, NodeId, NodeKind};
+use wave_layout::fragment::{FragmentPayload, FragmentTree};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
 use wave_layout::query;
 use wave_layout::query::ScrollState;
+use wave_layout::FragmentId;
 
 use crate::layout::scroll::{
     flat_tree_parent, generates_box, is_body_element, is_display_contents, is_scroll_container,
@@ -351,6 +353,181 @@ fn table_part_cell_rects(doc: &WaveDoc, node: NodeId, scroll: &ScrollState) -> V
     rects
 }
 
+fn physical_rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
+    PhysicalRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn is_br_element(doc: &Document, node: NodeId) -> bool {
+    doc.element(node)
+        .is_some_and(|element| &*element.local_name == "br")
+}
+
+fn br_line_fragment(doc: &WaveDoc, node: NodeId) -> Option<FragmentId> {
+    let parent = flat_tree_parent(&doc.dom, node)?;
+    let tree = doc.layout.fragments();
+    let parent_fragment = tree
+        .fragments_for_node(parent)
+        .first()
+        .copied()
+        .or_else(|| tree.inline_fragment_for_node(parent))?;
+    if !tree.lines_for(tree.get(parent_fragment)?).is_empty() {
+        return Some(parent_fragment);
+    }
+    let candidates: Vec<FragmentId> = tree
+        .children(parent_fragment)
+        .filter(|&id| tree.get(id).is_some_and(|f| !tree.lines_for(f).is_empty()))
+        .collect();
+    if candidates.len() <= 1 {
+        return candidates.first().copied();
+    }
+    let scroll = doc.layout.scroll();
+    let mut previous_bottom = f32::NEG_INFINITY;
+    for child in doc.children(parent) {
+        if child == node {
+            break;
+        }
+        let Some(fragment) = node_fragment(doc, child) else {
+            continue;
+        };
+        let Some(rect) = query::absolute_border_rect(tree, fragment, scroll) else {
+            continue;
+        };
+        previous_bottom = previous_bottom.max(rect.y + rect.height);
+    }
+    candidates
+        .iter()
+        .copied()
+        .filter_map(|id| {
+            let rect = query::absolute_border_rect(tree, id, scroll)?;
+            (rect.y >= previous_bottom - 0.5).then_some((rect.y, id))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, id)| id)
+        .or_else(|| candidates.first().copied())
+}
+
+fn br_rect_for_node(doc: &WaveDoc, node: NodeId, scroll: &ScrollState) -> Option<PhysicalRect> {
+    let tree = doc.layout.fragments();
+    let fragment_id = br_line_fragment(doc, node)?;
+    let origin = query::absolute_border_rect(tree, fragment_id, scroll)?;
+    let fragment = tree.get(fragment_id)?;
+    let line = tree.lines_for(fragment).first()?;
+    let (x, y) = (origin.x + line.rect.x, origin.y + line.rect.y);
+    let (width, height) = (line.rect.width, line.rect.height);
+    let styles = doc.primary_styles(node)?;
+    let inherited = styles.get_inherited_box();
+    let vertical = !matches!(
+        *inherited.get_writing_mode(),
+        WritingModeProperty::HorizontalTb
+    );
+    let rtl = matches!(*inherited.get_direction(), DirectionProperty::Rtl);
+    Some(if vertical {
+        let start_y = if rtl { y + height } else { y };
+        physical_rect(x, start_y, width, 0.0)
+    } else {
+        let start_x = if rtl { x + width } else { x };
+        physical_rect(start_x, y, 0.0, height)
+    })
+}
+
+fn descendant_box_rects(doc: &WaveDoc, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {
+    let tree = doc.layout.fragments();
+    let mut rects = Vec::new();
+    let mut stack: Vec<NodeId> = doc.children(node).iter().rev().copied().collect();
+    while let Some(child) = stack.pop() {
+        match doc.links(child).map(|links| links.kind) {
+            Some(NodeKind::Text) => {
+                if let Some(rect) = query::text_node_rect(tree, child, scroll) {
+                    rects.push(rect);
+                }
+                continue;
+            }
+            Some(NodeKind::Element) => {}
+            _ => continue,
+        }
+        if is_display_contents(&doc.dom, child) {
+            stack.extend(doc.children(child).iter().rev().copied());
+            continue;
+        }
+        if let Some(rect) = query::bounding_client_rect(tree, child, scroll) {
+            rects.push(rect);
+            continue;
+        }
+        let lines = query::inline_line_rects(tree, child, scroll);
+        if let Some(rect) = union_physical(lines.into_iter()) {
+            rects.push(rect);
+            continue;
+        }
+        stack.extend(doc.children(child).iter().rev().copied());
+    }
+    rects
+}
+
+fn is_evicted_fragment(tree: &FragmentTree, fragment_id: FragmentId) -> bool {
+    tree.get(fragment_id)
+        .is_some_and(|fragment| matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }))
+}
+
+fn evicted_inline_fragment(doc: &WaveDoc, node: NodeId) -> Option<FragmentId> {
+    let tree = doc.layout.fragments();
+    let mut current = Some(node);
+    let mut seen = HashSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id) {
+            return None;
+        }
+        let direct = tree.fragments_for_node(id).first().copied();
+        if direct.is_some_and(|id| is_evicted_fragment(tree, id)) {
+            return direct;
+        }
+        let inline = tree.inline_fragment_for_node(id);
+        if inline.is_some_and(|id| is_evicted_fragment(tree, id)) {
+            return inline;
+        }
+        current = flat_tree_parent(&doc.dom, id);
+    }
+    None
+}
+
+fn fragment_layout_extent(tree: &FragmentTree, fragment_id: FragmentId) -> Option<(f32, f32)> {
+    let height = tree.get(fragment_id)?.border_rect.height;
+    let mut y = 0.0f32;
+    let mut current = Some(fragment_id);
+    let mut seen = HashSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id) {
+            return None;
+        }
+        let fragment = tree.get(id)?;
+        y += fragment.border_rect.y;
+        current = fragment.parent;
+    }
+    Some((y, y + height.max(1.0)))
+}
+
+fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
+    let Some(fragment_id) = evicted_inline_fragment(doc, node) else {
+        return;
+    };
+    let Some((top, bottom)) = fragment_layout_extent(doc.layout.fragments(), fragment_id) else {
+        return;
+    };
+    let previous = doc.layout.inline_keep_extent();
+    doc.layout.set_inline_keep_extent(Some((top, bottom)));
+    {
+        let WaveDoc {
+            dom, layout, text, ..
+        } = doc;
+        layout.ensure_visible_inline_shaped(dom, text);
+    }
+    doc.layout.set_inline_keep_extent(previous);
+}
+
 pub(crate) fn bounding_rect_for_node(doc: &WaveDoc, node: NodeId) -> Rect {
     bounding_rect_for_node_with_scroll(doc, node, doc.layout.scroll())
 }
@@ -386,6 +563,11 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
     if let Some(rect) = svg_descendant_rect_for_node(doc, node, true, false) {
         return rect;
     }
+    if is_br_element(&doc.dom, node) {
+        if let Some(rect) = br_rect_for_node(doc, node, scroll) {
+            return rect_from_viewport(rect, page);
+        }
+    }
     let base = query::bounding_client_rect(tree, node, scroll);
     if is_table_row_or_group(&doc.dom, node) {
         let cells = table_part_cell_rects(doc, node, scroll);
@@ -398,6 +580,12 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
     }
     if let Some(union) = union_physical(query::inline_line_rects(tree, node, scroll).into_iter()) {
         return rect_from_viewport(union, page);
+    }
+    if !is_display_contents(&doc.dom, node) {
+        let descendants = descendant_box_rects(doc, node, scroll);
+        if let Some(union) = union_physical(descendants.into_iter()) {
+            return rect_from_viewport(union, page);
+        }
     }
     Rect::ZERO
 }
@@ -861,11 +1049,36 @@ fn is_table_root(doc: &Document, node: NodeId) -> bool {
         .is_some_and(|styles| (*styles.get_display()).inside() == DisplayInside::Table)
 }
 
+fn sticky_shift_for(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: &ScrollState,
+) -> PhysicalPoint {
+    let mut shift = PhysicalPoint::default();
+    let mut current = Some(frag_id);
+    while let Some(id) = current {
+        let Some(fragment) = tree.get(id) else {
+            break;
+        };
+        if matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
+            let offset = query::compute_sticky_offset(tree, id, scroll);
+            shift.x += offset.x;
+            shift.y += offset.y;
+        }
+        current = fragment.parent;
+    }
+    shift
+}
+
 fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)> {
     let tree = doc.layout.fragments();
+    let scroll = doc.layout.scroll();
     if let Some(&frag_id) = tree.fragments_for_node(node).first() {
         if let Some(fragment) = tree.get(frag_id) {
-            let origin = query::doc_position(tree, frag_id).unwrap_or_default();
+            let mut origin = query::doc_position(tree, frag_id).unwrap_or_default();
+            let shift = sticky_shift_for(tree, frag_id, scroll);
+            origin.x += shift.x;
+            origin.y += shift.y;
             let width = fragment.border_rect.width;
             let height = fragment.border_rect.height;
             if width > 0.0 && height > 0.0 {
@@ -878,11 +1091,11 @@ fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)
         .links(node)
         .is_some_and(|links| links.kind == NodeKind::Text)
     {
-        query::text_node_rect(tree, node, doc.layout.scroll())
+        query::text_node_rect(tree, node, scroll)
             .into_iter()
             .collect()
     } else {
-        query::inline_line_rects(tree, node, doc.layout.scroll())
+        query::inline_line_rects(tree, node, scroll)
     };
     let union = union_physical(rects.into_iter())?;
     Some((
@@ -1057,7 +1270,7 @@ impl DomHandle {
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
-        let doc = match self.doc.try_borrow() {
+        let mut doc = match self.doc.try_borrow_mut() {
             Ok(doc) => doc,
             Err(_) => return Ok(JsValue::NULL),
         };
@@ -1065,8 +1278,10 @@ impl DomHandle {
             let Some(node) = internal_id else {
                 return Rect::ZERO;
             };
+            ensure_node_inline_shaped(&mut doc, node);
             bounding_rect_for_node(&doc, node)
         }));
+        drop(doc);
         let rect = rect_result.unwrap_or(Rect::ZERO);
         serde_wasm_bindgen::to_value(&rect).map_err(|e| JsError::new(&e.to_string()))
     }
@@ -1081,7 +1296,7 @@ impl DomHandle {
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
-        let doc = match self.doc.try_borrow() {
+        let mut doc = match self.doc.try_borrow_mut() {
             Ok(doc) => doc,
             Err(_) => return Ok(JsValue::NULL),
         };
@@ -1089,6 +1304,7 @@ impl DomHandle {
             let Some(node) = internal_id else {
                 return Vec::new();
             };
+            ensure_node_inline_shaped(&mut doc, node);
             let tree = doc.layout.fragments();
             let scroll = doc.layout.scroll();
             let page = page_scroll(&doc);
@@ -1111,6 +1327,7 @@ impl DomHandle {
             }
         }))
         .unwrap_or_default();
+        drop(doc);
         serde_wasm_bindgen::to_value(&rects).map_err(|e| JsError::new(&e.to_string()))
     }
 
@@ -1168,19 +1385,22 @@ impl DomHandle {
         if resolve && self.layout_mode.get() != LayoutMode::Off {
             self.ensure_layout();
         }
-        let doc_guard = self
+        let mut doc_guard = self
             .doc
-            .try_borrow()
+            .try_borrow_mut()
             .map_err(|e| JsError::new(&e.to_string()))?;
-        let doc: &WaveDoc = &doc_guard;
+        let doc: &mut WaveDoc = &mut doc_guard;
         let target_internal = self
             .resolve_node_id(target_id)
-            .filter(|&id| node_connected(doc, id));
+            .filter(|&id| node_connected(&doc.dom, id));
         let root_internal = (root_id >= 0)
             .then(|| self.resolve_node_id(root_id as u32))
             .flatten()
-            .filter(|&id| node_connected(doc, id));
+            .filter(|&id| node_connected(&doc.dom, id));
         let geometry = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            if let Some(target) = target_internal {
+                ensure_node_inline_shaped(doc, target);
+            }
             intersection_geometry_for(
                 doc,
                 target_internal,

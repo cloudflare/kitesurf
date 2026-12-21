@@ -450,6 +450,15 @@ function parseFontLoadRequest(
   };
 }
 
+function wasmDoctypeChild(docId: number): DocumentTypeNode | null {
+  if (docId < 0) return null;
+  for (const cid of dom.childIds(docId)) {
+    const child = nodeFor(cid);
+    if (child && child.nodeType === DOCTYPE_NODE) return child as DocumentTypeNode;
+  }
+  return null;
+}
+
 class DocumentImpl extends NodeBase implements Idl.Document {
   // Storage behind the childNodes, doctype and implementation accessors.
   declare _doctype: DocumentTypeNode | undefined;
@@ -594,6 +603,24 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
   // Blitz drops doctypes during parse, so keep a synthetic node for this document.
   get doctype(): DocumentTypeNode | null {
+    if (this._writtenDoctype === undefined) {
+      const real = wasmDoctypeChild(this._id);
+      if (real) {
+        const info = opts?.doctypeInfo;
+        if (info && !Object.prototype.hasOwnProperty.call(real, "name")) {
+          Object.defineProperty(real, "name", { value: info.name, enumerable: false });
+          Object.defineProperty(real, "publicId", {
+            value: info.publicId,
+            enumerable: false,
+          });
+          Object.defineProperty(real, "systemId", {
+            value: info.systemId,
+            enumerable: false,
+          });
+        }
+        return real;
+      }
+    }
     const info = this._writtenDoctype !== undefined ? this._writtenDoctype : opts?.doctypeInfo;
     // A null hint says the source has no doctype; undefined keeps the
     // marker-based fallback for callers that do not pass the hint.
@@ -1367,18 +1394,17 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     this._writtenCompatMode = "CSS1Compat";
     if (this._doctype) syntheticParent.delete(this._doctype);
     this._doctype = undefined;
-    if (this._doctypeMarker) {
-      const marker = this._doctypeMarker;
-      try {
-        for (const cid of dom.childIds(this._id)) {
-          const n = nodeFor(cid);
-          if (n && n.nodeType === COMMENT_NODE && n.nodeValue === marker) {
-            dom.removeNode(cid);
-            break;
-          }
-        }
-      } catch {}
-    }
+    try {
+      for (const cid of dom.childIds(this._id)) {
+        const n = nodeFor(cid);
+        if (!n) continue;
+        const isMarker =
+          this._doctypeMarker !== null &&
+          n.nodeType === COMMENT_NODE &&
+          n.nodeValue === this._doctypeMarker;
+        if (n.nodeType === DOCTYPE_NODE || isMarker) dom.removeNode(cid);
+      }
+    } catch {}
     this._doctypeMarker = null;
     this._writeAnchors.clear();
     return this;

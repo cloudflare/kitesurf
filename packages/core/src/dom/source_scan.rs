@@ -1370,6 +1370,24 @@ pub(crate) struct DoctypeScanner {
     raw_overflow: bool,
     body: DoctypeBodyParser,
     doctype_end: Option<usize>,
+    subset_depth: usize,
+    subset_started: bool,
+    quote: Option<char>,
+    lex: DoctypeLex,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DoctypeLex {
+    #[default]
+    Normal,
+    Lt,
+    Pi,
+    PiQuestion,
+    Bang,
+    BangDash,
+    Comment,
+    CommentDash,
+    CommentDashDash,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1729,15 +1747,7 @@ impl DoctypeScanner {
                 };
             }
             DoctypeState::DoctypeKeyword(idx) => self.step_keyword(idx, ch),
-            DoctypeState::DoctypeBody => {
-                self.push_raw(ch);
-                if ch == '>' {
-                    self.doctype_end = Some(self.utf8_offset);
-                    self.state = DoctypeState::Done;
-                    return;
-                }
-                self.body.push(ch);
-            }
+            DoctypeState::DoctypeBody => self.step_doctype_body(ch),
             DoctypeState::Done => {}
         }
     }
@@ -1759,14 +1769,102 @@ impl DoctypeScanner {
             self.state = DoctypeState::Done;
             return;
         }
+        self.state = DoctypeState::DoctypeBody;
+        self.step_doctype_body(ch);
+    }
+
+    fn step_doctype_body(&mut self, ch: char) {
         self.push_raw(ch);
-        if ch == '>' {
+        let normal = self.quote.is_none() && self.lex == DoctypeLex::Normal;
+        if normal && ch == '>' && self.subset_depth == 0 {
             self.doctype_end = Some(self.utf8_offset);
             self.state = DoctypeState::Done;
-        } else {
-            self.body.push(ch);
-            self.state = DoctypeState::DoctypeBody;
+            return;
         }
+        if normal && ch == '[' {
+            if self.subset_depth == 0 {
+                self.subset_started = true;
+            }
+            self.subset_depth += 1;
+            return;
+        }
+        if !self.subset_started {
+            self.body.push(ch);
+        }
+        self.step_doctype_lex(ch);
+    }
+
+    fn step_doctype_lex(&mut self, ch: char) {
+        if let Some(quote) = self.quote {
+            if ch == quote {
+                self.quote = None;
+            }
+            return;
+        }
+        self.lex = match self.lex {
+            DoctypeLex::Normal => match ch {
+                '"' | '\'' => {
+                    self.quote = Some(ch);
+                    DoctypeLex::Normal
+                }
+                ']' => {
+                    self.subset_depth = self.subset_depth.saturating_sub(1);
+                    DoctypeLex::Normal
+                }
+                '<' => DoctypeLex::Lt,
+                _ => DoctypeLex::Normal,
+            },
+            DoctypeLex::Lt => match ch {
+                '?' => DoctypeLex::Pi,
+                '!' => DoctypeLex::Bang,
+                _ => DoctypeLex::Normal,
+            },
+            DoctypeLex::Pi => {
+                if ch == '?' {
+                    DoctypeLex::PiQuestion
+                } else {
+                    DoctypeLex::Pi
+                }
+            }
+            DoctypeLex::PiQuestion => match ch {
+                '>' => DoctypeLex::Normal,
+                '?' => DoctypeLex::PiQuestion,
+                _ => DoctypeLex::Pi,
+            },
+            DoctypeLex::Bang => {
+                if ch == '-' {
+                    DoctypeLex::BangDash
+                } else {
+                    DoctypeLex::Normal
+                }
+            }
+            DoctypeLex::BangDash => {
+                if ch == '-' {
+                    DoctypeLex::Comment
+                } else {
+                    DoctypeLex::Normal
+                }
+            }
+            DoctypeLex::Comment => {
+                if ch == '-' {
+                    DoctypeLex::CommentDash
+                } else {
+                    DoctypeLex::Comment
+                }
+            }
+            DoctypeLex::CommentDash => {
+                if ch == '-' {
+                    DoctypeLex::CommentDashDash
+                } else {
+                    DoctypeLex::Comment
+                }
+            }
+            DoctypeLex::CommentDashDash => match ch {
+                '>' => DoctypeLex::Normal,
+                '-' => DoctypeLex::CommentDashDash,
+                _ => DoctypeLex::Comment,
+            },
+        };
     }
 
     pub(crate) fn finish(self) -> Option<SourceDoctype> {
@@ -2335,5 +2433,18 @@ mod tests {
 
         let unterminated = scan_source(r#"<?xml version="1.0"<!DOCTYPE html>"#);
         assert!(unterminated["doctype"].is_null(), "{unterminated}");
+    }
+
+    #[test]
+    fn doctype_internal_subset_ignores_processing_instruction_end() {
+        let doctype_markup = "<!DOCTYPE html [<?x y?>]>";
+        let html = format!("{doctype_markup}<html></html>");
+        let source = scan_source(&html);
+        let doctype = &source["doctype"];
+        assert_eq!(doctype["markup"], "<!DOCTYPE html>");
+        assert_eq!(doctype["name"], "html");
+        assert_eq!(doctype["publicId"], "");
+        assert_eq!(doctype["systemId"], "");
+        assert_eq!(doctype["utf8End"], doctype_markup.len());
     }
 }

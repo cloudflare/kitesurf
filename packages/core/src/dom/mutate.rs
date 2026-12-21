@@ -54,6 +54,7 @@ fn apply_one(doc: &mut WaveDoc, node_handles: &NodeHandleMap, op: Op) -> Result<
             let svg = svg_ancestors(doc, node_id);
             doc.set_attribute_by_qname(node_id, &qname, &value);
             refresh_link_attr(doc, node_id, &name);
+            refresh_image_attr(doc, node_id, &name);
             refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
@@ -61,7 +62,7 @@ fn apply_one(doc: &mut WaveDoc, node_handles: &NodeHandleMap, op: Op) -> Result<
             let node_id = resolve_op_target(node_handles, node, "removeAttribute")?;
             let qname = attr_name_for_key(doc, node_id, &name);
             let svg = svg_ancestors(doc, node_id);
-            doc.clear_attribute_by_qname(node_id, &qname);
+            remove_attribute_in_order(doc, node_id, &qname);
             refresh_link_attr(doc, node_id, &name);
             refresh_svg_ancestors(doc, &svg);
             Ok(())
@@ -124,6 +125,58 @@ fn refresh_link_attr(doc: &mut WaveDoc, node: NodeId, name: &str) {
     if matches!(name, "rel" | "href" | "media" | "disabled") {
         doc.refresh_link_attributes(node);
     }
+}
+
+fn refresh_image_attr(doc: &mut WaveDoc, node: NodeId, name: &str) {
+    if name != "src" {
+        return;
+    }
+    let is_img = doc
+        .element(node)
+        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "img");
+    if !is_img {
+        return;
+    }
+    let Some(src) = doc.attr(node, &local_name!("src")).map(str::to_string) else {
+        return;
+    };
+    if !src.is_empty() {
+        doc.request_image_for_node(node, &src);
+    }
+}
+
+/// Remove an attribute while keeping the order of the element's other attributes.
+fn remove_attribute_in_order(doc: &mut WaveDoc, node_id: NodeId, qname: &QualName) -> bool {
+    let entries: Vec<(QualName, String)> = {
+        let Some(el) = doc.element(node_id) else {
+            return false;
+        };
+        let attrs = doc.attr_pool().attrs(el);
+        attrs
+            .iter()
+            .enumerate()
+            .map(|(index, attr)| {
+                let q = attr_qname_for_entry(doc, node_id, index, attr);
+                let value = doc.strings().get(attr.value).to_string();
+                (q, value)
+            })
+            .collect()
+    };
+    let Some(target) = entries
+        .iter()
+        .position(|(q, _)| q.local == qname.local && q.ns == qname.ns)
+    else {
+        return false;
+    };
+    // Removing from the tail keeps each removal at the end, so no swap moves the prefix.
+    for (q, _) in entries[target + 1..].iter().rev() {
+        doc.clear_attribute_by_qname(node_id, q);
+    }
+    let removed = doc.clear_attribute_by_qname(node_id, &entries[target].0);
+    for (q, value) in &entries[target + 1..] {
+        doc.set_attribute_by_qname(node_id, q, value);
+    }
+    removed
 }
 
 fn set_inner_html_detaching(
@@ -390,6 +443,7 @@ impl DomHandle {
         let svg = svg_ancestors(&doc, node_id);
         doc.set_attribute_by_qname(node_id, &qname, value);
         refresh_link_attr(&mut doc, node_id, name);
+        refresh_image_attr(&mut doc, node_id, name);
         refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
@@ -422,6 +476,7 @@ impl DomHandle {
         doc.set_attribute_by_qname(node_id, &qname, value);
         if namespace_uri.is_empty() {
             refresh_link_attr(&mut doc, node_id, qualified_name);
+            refresh_image_attr(&mut doc, node_id, qualified_name);
         }
         refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
@@ -442,7 +497,7 @@ impl DomHandle {
         }
         let qname = attr_name_for_key(&doc, node_id, name);
         let svg = svg_ancestors(&doc, node_id);
-        doc.clear_attribute_by_qname(node_id, &qname);
+        remove_attribute_in_order(&mut doc, node_id, &qname);
         refresh_link_attr(&mut doc, node_id, name);
         refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);

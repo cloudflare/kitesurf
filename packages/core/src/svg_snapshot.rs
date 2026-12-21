@@ -178,6 +178,11 @@ impl SvgWriter<'_> {
         let Some(element) = self.doc.element(node) else {
             return;
         };
+        // A colon-named element (an HTML parser foreign-content leftover) or a non-SVG one
+        // would need a namespace declaration the serializer does not emit; usvg skips them.
+        if element.local_name.contains(':') || (nesting > 0 && !element.ns.is_svg()) {
+            return;
+        }
         let styles = if self.verbatim {
             None
         } else {
@@ -280,6 +285,9 @@ impl SvgWriter<'_> {
                 continue;
             }
             if attr.ns == NamespaceId::Custom {
+                continue;
+            }
+            if local.contains(':') && !local.starts_with("xlink:") && !local.starts_with("xml:") {
                 continue;
             }
             let prefix = match attr.ns {
@@ -803,18 +811,19 @@ fn collect_fragment_refs(html: &str, out: &mut Vec<String>) {
                 break;
             };
             if at_boundary {
-                if let Some(href) = rest[..tag_end].find("href=\"#") {
-                    let after = &rest[href + 7..tag_end];
-                    if let Some(end) = after.find('"') {
-                        if end > 0 && end <= 256 {
-                            out.push(after[..end].to_string());
-                        }
-                    }
+                if let Some(id) = fragment_href_id(&rest[..tag_end]) {
+                    out.push(id);
                 }
             }
             rest = &rest[tag_end..];
         }
     }
+}
+
+fn fragment_href_id(tag: &str) -> Option<String> {
+    let after = &tag[tag.find("href=\"#")? + 7..];
+    let end = after.find('"')?;
+    (end > 0 && end <= 256).then(|| after[..end].to_string())
 }
 
 fn collect_ids(html: &str, out: &mut std::collections::HashSet<String>) {
@@ -981,15 +990,9 @@ fn parse_viewbox(raw: &str) -> Option<[f32; 4]> {
                 rest = &rest[ch.len_utf8()..];
                 saw_separator = true;
             } else if ch == ',' {
-                rest = &rest[ch.len_utf8()..];
+                rest = rest[ch.len_utf8()..]
+                    .trim_start_matches(|next: char| next.is_ascii_whitespace());
                 saw_separator = true;
-                while let Some(next) = rest.chars().next() {
-                    if next.is_ascii_whitespace() {
-                        rest = &rest[next.len_utf8()..];
-                    } else {
-                        break;
-                    }
-                }
                 if rest.starts_with(',') {
                     return None;
                 }

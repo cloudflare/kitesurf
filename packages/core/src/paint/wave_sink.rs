@@ -12,13 +12,15 @@ use anyrender::{
 };
 use kurbo::{Affine, BezPath, Rect, Shape as _, Stroke, Vec2};
 use peniko::{
-    color::ColorSpaceTag, BlendMode, Blob, Brush, BrushRef, Color, Extend, Fill, FontData,
-    Gradient, ImageAlphaType, ImageBrush, ImageData, ImageFormat,
+    color::ColorSpaceTag, BlendMode, Blob, Brush, BrushRef, Color, Compose, Extend, Fill, FontData,
+    Gradient, ImageAlphaType, ImageBrush, ImageData, ImageFormat, Mix,
 };
+use rustc_hash::FxHashMap;
 use wave_dom::NodeId;
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::style_extract::{extract_box_style, FontFamilyEntry};
 use wave_paint::borders_shadows::{build_contour_path, build_contour_path_elliptical, CornerShape};
+use wave_paint::effects_replaced::{self, MaskCompositeKind, MaskModeKind, MaskPaintSink, MaskSpec};
 use wave_paint::{
     BlendModeKind, BoxShadowParams, CanvasResource, ClipShape, FilterOp, GlyphRunStyle,
     GradientSpace, GradientStop, ImageResource, PaintGlyph, PaintGlyphRun, PaintPartKind,
@@ -164,13 +166,21 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
     }
 }
 
+struct ActivePart {
+    node: NodeId,
+    scene_part_emitted: bool,
+    mask: Option<MaskSpec>,
+}
+
 /// Bridges `wave_paint` sink calls onto `RecordingScene` ops.
 pub(crate) struct WaveRecordingSink<'a> {
     scene: &'a mut RecordingScene,
     doc: &'a WaveDoc,
     transforms: Vec<Affine>,
     pending_layer_filter: Option<Arc<anyrender::Filter>>,
-    part_stack: Vec<bool>,
+    part_stack: Vec<ActivePart>,
+    mask_ancestors: FxHashMap<NodeId, Option<NodeId>>,
+    mask_layer_depth: u32,
     shaper: Shaper,
     shaped: ShapedBuffer,
     form_glyphs: Vec<PaintGlyph>,
@@ -189,6 +199,8 @@ impl<'a> WaveRecordingSink<'a> {
             transforms: vec![Affine::IDENTITY],
             pending_layer_filter: None,
             part_stack: Vec::new(),
+            mask_ancestors: FxHashMap::default(),
+            mask_layer_depth: 0,
             shaper: Shaper::new(),
             shaped: ShapedBuffer::default(),
             form_glyphs: Vec::new(),
@@ -201,6 +213,99 @@ impl<'a> WaveRecordingSink<'a> {
 
     fn current_transform(&self) -> Affine {
         self.transforms.last().copied().unwrap_or(Affine::IDENTITY)
+    }
+
+    fn masked_ancestor(&mut self, node: NodeId) -> Option<NodeId> {
+        if let Some(cached) = self.mask_ancestors.get(&node) {
+            return *cached;
+        }
+        let doc = self.doc;
+        let mut current = Some(node);
+        let mut found = None;
+        while let Some(id) = current {
+            let has_mask = doc
+                .dom
+                .with_computed_style(id, effects_replaced::has_mask_image)
+                .unwrap_or(false);
+            if has_mask {
+                found = Some(id);
+                break;
+            }
+            current = doc.links(id).and_then(|links| links.parent);
+        }
+        self.mask_ancestors.insert(node, found);
+        found
+    }
+
+    fn part_mask_for(&mut self, node: NodeId) -> Option<MaskSpec> {
+        let masked = self.masked_ancestor(node)?;
+        let doc = self.doc;
+        let fragments = doc.layout.fragments();
+        let border_rect =
+            wave_layout::query::bounding_client_rect(fragments, masked, doc.layout.scroll())?;
+        let frag_id = fragments
+            .fragments_for_node(masked)
+            .first()
+            .copied()
+            .or_else(|| fragments.inline_fragment_for_node(masked))?;
+        let frag = fragments.get(frag_id)?;
+        let border = frag.border(fragments);
+        let padding = frag.padding(fragments);
+        let padding_rect = PhysicalRect {
+            x: border_rect.x + border.left,
+            y: border_rect.y + border.top,
+            width: (border_rect.width - border.left - border.right).max(0.0),
+            height: (border_rect.height - border.top - border.bottom).max(0.0),
+        };
+        let content_rect = PhysicalRect {
+            x: padding_rect.x + padding.left,
+            y: padding_rect.y + padding.top,
+            width: (padding_rect.width - padding.left - padding.right).max(0.0),
+            height: (padding_rect.height - padding.top - padding.bottom).max(0.0),
+        };
+        let provider = WaveResourceProvider { doc };
+        doc.dom
+            .with_computed_style(masked, |cv| {
+                let radii = wave_paint::style_extract::border_radii(cv, border_rect);
+                effects_replaced::extract_mask_spec(
+                    cv,
+                    Some(masked),
+                    border_rect,
+                    padding_rect,
+                    content_rect,
+                    radii,
+                    border,
+                    padding,
+                    Some(&provider as &dyn PaintResourceProvider),
+                )
+            })
+            .flatten()
+    }
+
+    fn glyph_fill_color(&self, fallback: Rgba8) -> Rgba8 {
+        if self.mask_layer_depth > 0 {
+            return fallback;
+        }
+        let Some(node) = self.part_stack.last().map(|part| part.node) else {
+            return fallback;
+        };
+        let doc = self.doc;
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if let Some(color) = doc.dom.with_computed_style(id, |cv| {
+                let text = cv.get_inherited_text();
+                let normal = wave_paint::style_extract::absolute_to_rgba8(&text.color);
+                let has_shadow = !text.text_shadow.0.is_empty();
+                if has_shadow && fallback != normal {
+                    return fallback;
+                }
+                wave_paint::style_extract::resolve_color(&text._webkit_text_fill_color, &text.color)
+            }) {
+                return color;
+            }
+            current = doc.links(id).and_then(|links| links.parent);
+        }
+        fallback
     }
 
     fn push_clip_shape(&mut self, clip: ClipShape) {
@@ -272,8 +377,16 @@ impl<'a> WaveRecordingSink<'a> {
             height,
         };
         let brush = ImageBrush::new(image);
-        let transform = self.current_transform();
-        let shape = to_kurbo_rect(rect);
+        // Image pixels are brush space, so map [0..w, 0..h] onto the destination rect.
+        let img_w = f64::from(width);
+        let img_h = f64::from(height);
+        let transform = self.current_transform()
+            * Affine::translate((f64::from(rect.x), f64::from(rect.y)))
+            * Affine::scale_non_uniform(
+                f64::from(rect.width) / img_w,
+                f64::from(rect.height) / img_h,
+            );
+        let shape = Rect::new(0.0, 0.0, img_w, img_h);
         self.scene.fill(
             Fill::NonZero,
             transform,
@@ -662,6 +775,7 @@ impl<'a> WaveRecordingSink<'a> {
         if run.glyphs.is_empty() {
             return;
         }
+        let color = self.glyph_fill_color(run.color);
         let doc = self.doc;
         let Some(font_id) = FontId::from_index(run.font_id) else {
             return;
@@ -703,7 +817,7 @@ impl<'a> WaveRecordingSink<'a> {
             &normalized,
             Vec2::ZERO,
             Fill::NonZero,
-            to_peniko_color(run.color),
+            to_peniko_color(color),
             1.0,
             transform,
             glyph_transform,
@@ -745,10 +859,12 @@ impl PaintSink for WaveRecordingSink<'_> {
                     .push_mask_layer(Fill::NonZero, MaskMode::Alpha, transform, &path);
             }
         }
+        self.mask_layer_depth = self.mask_layer_depth.saturating_add(1);
     }
 
     fn pop_mask_layer(&mut self) {
         self.scene.pop_layer();
+        self.mask_layer_depth = self.mask_layer_depth.saturating_sub(1);
     }
 
     fn push_isolation_layer(&mut self) {
@@ -1129,17 +1245,82 @@ impl PaintSink for WaveRecordingSink<'_> {
     }
 
     fn begin_part(&mut self, node: NodeId, part: PaintPartKind) {
-        let Some(scene_part) = scene_part(part) else {
-            self.part_stack.push(false);
-            return;
+        let scene_part_emitted = match scene_part(part) {
+            Some(scene_part) => {
+                self.scene.begin_part(u64::from(node.raw()), scene_part);
+                true
+            }
+            None => false,
         };
-        self.scene.begin_part(u64::from(node.raw()), scene_part);
-        self.part_stack.push(true);
+        let mask = self.part_mask_for(node);
+        if let Some(spec) = &mask {
+            self.push_scene_layer(
+                BlendModeKind::Normal,
+                ISOLATION_ALPHA,
+                Some(spec.clip.clone()),
+                None,
+                None,
+            );
+        }
+        self.part_stack.push(ActivePart {
+            node,
+            scene_part_emitted,
+            mask,
+        });
     }
 
     fn end_part(&mut self) {
-        if self.part_stack.pop().unwrap_or(false) {
+        let Some(active) = self.part_stack.pop() else {
+            return;
+        };
+        if let Some(spec) = &active.mask {
+            effects_replaced::paint_mask_layers(self, spec);
+            self.scene.pop_layer();
+        }
+        if active.scene_part_emitted {
             self.scene.end_part();
+        }
+    }
+}
+
+impl MaskPaintSink for WaveRecordingSink<'_> {
+    fn push_mask_layer_mode(&mut self, clip: ClipShape, mode: MaskModeKind) {
+        let transform = self.current_transform();
+        let mask_mode = match mode {
+            MaskModeKind::Alpha => MaskMode::Alpha,
+            MaskModeKind::Luminance => MaskMode::Luminance,
+        };
+        match ResolvedClip::from_clip(clip) {
+            ResolvedClip::Rect(rect) => {
+                self.scene
+                    .push_mask_layer(Fill::NonZero, mask_mode, transform, &rect);
+            }
+            ResolvedClip::Path(path) => {
+                self.scene
+                    .push_mask_layer(Fill::NonZero, mask_mode, transform, &path);
+            }
+        }
+        self.mask_layer_depth = self.mask_layer_depth.saturating_add(1);
+    }
+
+    fn push_mask_compose_layer(&mut self, clip: ClipShape, composite: MaskCompositeKind) {
+        let transform = self.current_transform();
+        let compose = match composite {
+            MaskCompositeKind::Add => Compose::SrcOver,
+            MaskCompositeKind::Subtract => Compose::SrcOut,
+            MaskCompositeKind::Intersect => Compose::SrcIn,
+            MaskCompositeKind::Exclude => Compose::Xor,
+        };
+        let blend = BlendMode::new(Mix::Normal, compose);
+        match ResolvedClip::from_clip(clip) {
+            ResolvedClip::Rect(rect) => {
+                self.scene
+                    .push_layer(Fill::NonZero, blend, 1.0, transform, &rect, None, None);
+            }
+            ResolvedClip::Path(path) => {
+                self.scene
+                    .push_layer(Fill::NonZero, blend, 1.0, transform, &path, None, None);
+            }
         }
     }
 }

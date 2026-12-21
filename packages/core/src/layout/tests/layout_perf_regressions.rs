@@ -60,7 +60,8 @@ fn collapsed_border_table_inline_root_cells_preserve_width() {
     dom.resolve_layout();
 
     let (_, _, w, _) = rect_of(&dom, "#t");
-    assert_eq!(w, 64.0);
+    // 50px th + 4px cell padding + ~9px "1" + 2px full collapsed outer borders = 65px.
+    assert_eq!(w, 65.0);
 }
 
 #[test]

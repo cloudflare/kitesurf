@@ -253,6 +253,21 @@ fn scroll_excess(extent: f32, border_box: f32, border_end: f32, table: bool) -> 
     f64::from((extent - border_box + border_end).max(0.0))
 }
 
+fn table_or_fallback_excess(
+    metrics: Option<query::ScrollMetrics>,
+    border_w: f32,
+    border_h: f32,
+    border: PhysicalEdges,
+    table: bool,
+) -> (f64, f64) {
+    metrics.map_or((0.0, 0.0), |m| {
+        (
+            scroll_excess(m.scroll_width, border_w, border.right, table),
+            scroll_excess(m.scroll_height, border_h, border.bottom, table),
+        )
+    })
+}
+
 fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
     let links = doc.links(node)?;
     if !matches!(links.kind, NodeKind::Element | NodeKind::Document) {
@@ -281,12 +296,11 @@ fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
         None => (PhysicalEdges::default(), PhysicalEdges::default(), 0.0, 0.0),
     };
     let table = is_table_box(&doc.dom, node);
-    let scroll_width = metrics.map_or(0.0, |m| {
-        scroll_excess(m.scroll_width, border_w, border.right, table)
-    });
-    let scroll_height = metrics.map_or(0.0, |m| {
-        scroll_excess(m.scroll_height, border_h, border.bottom, table)
-    });
+    let (scroll_width, scroll_height) =
+        match (metrics, query::scroll_overflow_excess(tree, node, scroll)) {
+            (Some(_), Some((ex, ey))) if !table => (f64::from(ex), f64::from(ey)),
+            _ => table_or_fallback_excess(metrics, border_w, border_h, border, table),
+        };
     let scroll_left = metrics.map_or(0.0, |m| f64::from(m.scroll_left));
     let scroll_top = metrics.map_or(0.0, |m| f64::from(m.scroll_top));
     let single_line_input = is_single_line_input(&doc.dom, node);
@@ -676,6 +690,19 @@ mod tests {
             html,
             "five hops reach html (leaf, #b, #a, body, html)"
         );
+    }
+
+    #[test]
+    fn negative_margins_keep_scrollable_overflow_past_the_padding_box() {
+        let dom = document(
+            r#"<!DOCTYPE html><body style="margin:0">
+            <div id="w" style="width:90px;border:10px solid;overflow:visible">
+              <div style="margin:-10px;height:100px;width:100px"></div>
+            </div></body>"#,
+        );
+        let info = scroll_info(&dom, "#w");
+        assert_eq!((info.client_width, info.client_height), (90.0, 80.0));
+        assert_eq!((info.scroll_width, info.scroll_height), (0.0, 10.0));
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::panic;
 
 use ::style::logical_geometry::{LogicalSide, PhysicalSide, WritingMode};
 use ::style::properties::{property_counts, LonghandId, NonCustomPropertyId, ShorthandId};
+use ::style::values::computed::{Inset, Length, LengthPercentage, Margin};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wave_dom::flat_tree;
@@ -617,7 +618,7 @@ impl DomHandle {
         if let Some(used) = min_size_used_value(doc, node, id, &value, cx) {
             value = used;
         }
-        if let Some(used) = self.sticky_inset_used_value(node, styles, id, cx) {
+        if let Some(used) = self.sticky_inset_used_value(doc, node, styles, id, cx) {
             value = used;
         }
 
@@ -633,6 +634,7 @@ impl DomHandle {
     /// A sticky element's inset reports the offset layout actually applied to it.
     fn sticky_inset_used_value(
         &self,
+        doc: &WaveDoc,
         node: NodeId,
         styles: &::style::properties::ComputedValues,
         id: LonghandId,
@@ -641,12 +643,10 @@ impl DomHandle {
         if !cx.has_box || !is_inset_longhand(id) {
             return None;
         }
-        use ::style::logical_geometry::{LogicalSide, PhysicalSide, WritingMode};
         use ::style::properties::generated::longhands::position::computed_value::T as Position;
         if *styles.get_box().get_position() != Position::Sticky {
             return None;
         }
-        let insets = self.sticky_resolved_insets(node)?;
         let wm = WritingMode::new(styles.get_inherited_box());
         let physical = match id {
             LonghandId::Top => PhysicalSide::Top,
@@ -657,7 +657,7 @@ impl DomHandle {
             LonghandId::InsetBlockEnd => LogicalSide::BlockEnd.to_physical(wm),
             LonghandId::InsetInlineStart => LogicalSide::InlineStart.to_physical(wm),
             LonghandId::InsetInlineEnd => LogicalSide::InlineEnd.to_physical(wm),
-            _ => unreachable!(),
+            _ => return None,
         };
         let index = match physical {
             PhysicalSide::Top => 0,
@@ -667,6 +667,23 @@ impl DomHandle {
         };
         use style_traits::ToCss as _;
         type CLen = ::style::values::computed::Length;
+        if let Some((width, height)) = containing_block_size(doc, node) {
+            let basis = match physical {
+                PhysicalSide::Top | PhysicalSide::Bottom => height,
+                PhysicalSide::Left | PhysicalSide::Right => width,
+            };
+            let pos = styles.get_position();
+            let inset = match physical {
+                PhysicalSide::Top => &pos.top,
+                PhysicalSide::Right => &pos.right,
+                PhysicalSide::Bottom => &pos.bottom,
+                PhysicalSide::Left => &pos.left,
+            };
+            if let Some(resolved) = resolve_inset_px(inset, basis) {
+                return resolved.map(|px| CLen::new(px).to_css_string());
+            }
+        }
+        let insets = self.sticky_resolved_insets(node)?;
         Some(CLen::new(insets[index]?).to_css_string())
     }
 
@@ -901,6 +918,9 @@ fn used_box_metric(
     if !cx.has_layout_box() || !is_used_box_metric(id) {
         return None;
     }
+    if let Some(used) = resolved_box_edge(doc, node, styles, id, cx) {
+        return Some(used);
+    }
     let is_size = matches!(
         id,
         LonghandId::Width | LonghandId::Height | LonghandId::InlineSize | LonghandId::BlockSize
@@ -999,6 +1019,121 @@ fn used_box_metric(
         LonghandId::PaddingInlineEnd => px(padding_at(LogicalSide::InlineEnd)),
         _ => unreachable!(),
     })
+}
+
+fn containing_block_size(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
+    use wave_layout::style_extract::PositionKind;
+    let tree = doc.layout.fragments();
+    let boxes = doc.layout.boxes();
+    let fragment = tree.get(*tree.fragments_for_node(node).first()?)?;
+    let parent = tree.get(fragment.parent?)?;
+    let oof = boxes.style(fragment.box_id).is_some_and(|style| {
+        matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+    });
+    let rect = if oof {
+        parent.padding_rect(tree)
+    } else {
+        parent.content_rect(tree)
+    };
+    Some((rect.width.max(0.0), rect.height.max(0.0)))
+}
+
+fn resolve_lp_px(lp: &LengthPercentage, basis: f32) -> Option<f32> {
+    let px = lp.resolve(Length::new(basis)).px();
+    px.is_finite().then_some(px)
+}
+
+fn resolve_margin_px(margin: &Margin, basis: f32) -> Option<f32> {
+    match margin {
+        Margin::LengthPercentage(lp) => resolve_lp_px(lp, basis),
+        Margin::Auto | Margin::AnchorSizeFunction(_) | Margin::AnchorContainingCalcFunction(_) => {
+            None
+        }
+    }
+}
+
+fn resolve_inset_px(inset: &Inset, basis: f32) -> Option<Option<f32>> {
+    match inset {
+        Inset::Auto => Some(None),
+        Inset::LengthPercentage(lp) => resolve_lp_px(lp, basis).map(Some),
+        Inset::AnchorFunction(_)
+        | Inset::AnchorSizeFunction(_)
+        | Inset::AnchorContainingCalcFunction(_) => None,
+    }
+}
+
+fn box_edge_side(id: LonghandId, wm: WritingMode) -> Option<PhysicalSide> {
+    match id {
+        LonghandId::MarginTop | LonghandId::PaddingTop => Some(PhysicalSide::Top),
+        LonghandId::MarginRight | LonghandId::PaddingRight => Some(PhysicalSide::Right),
+        LonghandId::MarginBottom | LonghandId::PaddingBottom => Some(PhysicalSide::Bottom),
+        LonghandId::MarginLeft | LonghandId::PaddingLeft => Some(PhysicalSide::Left),
+        LonghandId::MarginBlockStart | LonghandId::PaddingBlockStart => {
+            Some(LogicalSide::BlockStart.to_physical(wm))
+        }
+        LonghandId::MarginBlockEnd | LonghandId::PaddingBlockEnd => {
+            Some(LogicalSide::BlockEnd.to_physical(wm))
+        }
+        LonghandId::MarginInlineStart | LonghandId::PaddingInlineStart => {
+            Some(LogicalSide::InlineStart.to_physical(wm))
+        }
+        LonghandId::MarginInlineEnd | LonghandId::PaddingInlineEnd => {
+            Some(LogicalSide::InlineEnd.to_physical(wm))
+        }
+        _ => None,
+    }
+}
+
+fn is_margin_longhand(id: LonghandId) -> bool {
+    matches!(
+        id,
+        LonghandId::MarginTop
+            | LonghandId::MarginRight
+            | LonghandId::MarginBottom
+            | LonghandId::MarginLeft
+            | LonghandId::MarginBlockStart
+            | LonghandId::MarginBlockEnd
+            | LonghandId::MarginInlineStart
+            | LonghandId::MarginInlineEnd
+    )
+}
+
+fn resolved_box_edge(
+    doc: &WaveDoc,
+    node: NodeId,
+    styles: &::style::properties::ComputedValues,
+    id: LonghandId,
+    cx: &LonghandContext,
+) -> Option<String> {
+    use style_traits::ToCss as _;
+    type CLen = ::style::values::computed::Length;
+    let wm = WritingMode::new(styles.get_inherited_box());
+    let side = box_edge_side(id, wm)?;
+    let (width, height) = containing_block_size(doc, node)?;
+    let basis = if wm.is_vertical() { height } else { width };
+    let px = if is_margin_longhand(id) {
+        if !cx.layout_margin_available {
+            return None;
+        }
+        let margin = styles.get_margin();
+        let value = match side {
+            PhysicalSide::Top => &margin.margin_top,
+            PhysicalSide::Right => &margin.margin_right,
+            PhysicalSide::Bottom => &margin.margin_bottom,
+            PhysicalSide::Left => &margin.margin_left,
+        };
+        resolve_margin_px(value, basis)?
+    } else {
+        let padding = styles.get_padding();
+        let value = match side {
+            PhysicalSide::Top => &padding.padding_top.0,
+            PhysicalSide::Right => &padding.padding_right.0,
+            PhysicalSide::Bottom => &padding.padding_bottom.0,
+            PhysicalSide::Left => &padding.padding_left.0,
+        };
+        resolve_lp_px(value, basis)?.max(0.0)
+    };
+    Some(CLen::new(px).to_css_string())
 }
 
 /// Resolve a `calc()` width against the parent content box for non-linear functions.

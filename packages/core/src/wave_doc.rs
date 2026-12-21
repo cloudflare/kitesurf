@@ -1814,7 +1814,13 @@ enum FamilyDemandOutcome {
 
 fn collect_background_urls(styles: &style::properties::ComputedValues, urls: &mut Vec<String>) {
     let background = styles.get_background();
-    for image in &background.background_image.0 {
+    collect_image_urls(&background.background_image.0, urls);
+    let svg = styles.get_svg();
+    collect_image_urls(&svg.mask_image.0, urls);
+}
+
+fn collect_image_urls(images: &[style::values::computed::Image], urls: &mut Vec<String>) {
+    for image in images {
         let style::values::computed::Image::Url(url) = image else {
             continue;
         };

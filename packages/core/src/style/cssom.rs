@@ -70,6 +70,7 @@ pub(crate) fn init_style_prefs() {
         stylo_static_prefs::set_pref!("layout.css.transform-box.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.filter-urls.enabled", true);
+        wave_dom::stylo_bridge::init_extra_style_prefs();
     });
 }
 
