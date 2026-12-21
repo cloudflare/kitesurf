@@ -164,8 +164,7 @@ enum Own {
 /// A function creates its `length` and `name` when something first looks for them. Until then
 /// it only seems to lack them, and a cached answer would come from its prototype instead.
 pub(crate) fn creates_on_first_use(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
-    header.kind == ObjectKind::Closure
-        && matches!(vm.atoms.resolve(atom), Some("length" | "name"))
+    header.kind == ObjectKind::Closure && matches!(vm.atoms.resolve(atom), Some("length" | "name"))
 }
 
 fn own_data(vm: &Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Own {
