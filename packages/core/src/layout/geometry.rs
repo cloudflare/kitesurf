@@ -192,29 +192,7 @@ fn has_rendered_box_chain(doc: &Document, node: NodeId) -> bool {
     if node == doc.root() {
         return true;
     }
-    let mut cur = flat_tree_parent(doc, node);
-    let mut seen = HashSet::new();
-    seen.insert(node);
-    for _ in 0..4096 {
-        let Some(id) = cur else {
-            return false;
-        };
-        if !seen.insert(id) {
-            return false;
-        }
-        if let Some(styles) = doc.primary_styles(id) {
-            let display = *styles.get_display();
-            if display.outside() == DisplayOutside::None && display.inside() == DisplayInside::None
-            {
-                return false;
-            }
-        }
-        if id == doc.root() {
-            return true;
-        }
-        cur = flat_tree_parent(doc, id);
-    }
-    false
+    flat_tree_parent(doc, node).is_some_and(|parent| generates_box(doc, parent))
 }
 
 fn generates_own_box(doc: &Document, node: NodeId) -> bool {
