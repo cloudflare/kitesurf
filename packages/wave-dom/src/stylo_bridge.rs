@@ -20,7 +20,7 @@ use selectors::matching::{ElementSelectorFlags, MatchingContext, VisitedHandling
 use selectors::sink::Push;
 use selectors::OpaqueElement;
 use servo_arc::{Arc as ServoArc, ArcBorrow};
-use style::animation::AnimationSetKey;
+use style::animation::{AnimationSetKey, AnimationState};
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::bloom::each_relevant_element_hash;
 use style::context::{
@@ -35,6 +35,11 @@ use style::dom_apis::{
 };
 use style::driver::traverse_dom;
 use style::global_style_data::GLOBAL_STYLE_DATA;
+use style::invalidation::element::invalidation_map::TSStateForInvalidation;
+use style::invalidation::element::invalidator::SiblingTraversalMap;
+use style::invalidation::element::relative_selector::{
+    DomMutationOperation, RelativeSelectorInvalidator,
+};
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::{parse_style_attribute, ComputedValues, PropertyDeclarationBlock};
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
@@ -56,6 +61,7 @@ use crate::element::{
     EL_HAS_STYLE_ATTR, EL_IS_LINK,
 };
 use crate::{Damage, Document, NodeId, NodeKind, SelectorImpl, SelectorList};
+use crate::{NODE_STYLE_DESCENDANT_DIRTY, NODE_STYLE_DIRTY};
 
 static NS_ALL: [M5Namespace; 7] = [
     ns!(html),
@@ -287,6 +293,39 @@ impl<'a> WaveNode<'a> {
     #[inline(always)]
     fn element(&self) -> Option<&'a ElementData> {
         self.doc().element(self.node_id())
+    }
+
+    fn or_selector_flags(&self, flags: ElementSelectorFlags) {
+        let ptr = self.doc() as *const Document as *mut Document;
+        // SAFETY: single-threaded style matching or invalidation owns the document.
+        unsafe {
+            if let Some(el) = (*ptr).element_mut(self.node_id()) {
+                el.or_selector_flags(flags);
+            } else if (*ptr)
+                .links(self.node_id())
+                .is_some_and(|links| links.kind == NodeKind::Document)
+            {
+                (*ptr).rare_doc_mut().document_selector_flags |= flags.bits();
+            }
+        }
+    }
+
+    fn mark_ancestors_dirty(&self) {
+        let ptr = self.doc() as *const Document as *mut Document;
+        // SAFETY: single-threaded invalidation owns the document.
+        unsafe {
+            let mut current = crate::flat_tree::flat_parent(&*ptr, self.node_id());
+            while let Some(id) = current {
+                let Some(links) = (*ptr).links_mut(id) else {
+                    break;
+                };
+                if links.flags & NODE_STYLE_DESCENDANT_DIRTY != 0 {
+                    break;
+                }
+                links.flags |= NODE_STYLE_DESCENDANT_DIRTY;
+                current = crate::flat_tree::flat_parent(&*ptr, id);
+            }
+        }
     }
 
     #[inline(always)]
@@ -1152,7 +1191,23 @@ impl<'a> selectors::Element for WaveNode<'a> {
         _pe: &PseudoElement,
         _context: &mut MatchingContext<SelectorImpl>,
     ) -> bool { false }
-    fn apply_selector_flags(&self, _flags: ElementSelectorFlags) {}
+    fn apply_selector_flags(&self, flags: ElementSelectorFlags) {
+        let self_flags = flags.for_self();
+        if !self_flags.is_empty() {
+            self.or_selector_flags(self_flags);
+        }
+        let parent_flags = flags.for_parent();
+        if parent_flags.is_empty() {
+            return;
+        }
+        if let Some(parent) = self.parent_node() {
+            if parent.kind() != Some(NodeKind::ShadowRoot)
+                && (parent.as_element().is_some() || parent.kind() == Some(NodeKind::Document))
+            {
+                parent.or_selector_flags(parent_flags);
+            }
+        }
+    }
     #[inline] fn is_link(&self) -> bool {
         self.element().is_some_and(|el| el.flags & EL_IS_LINK != 0)
     }
@@ -1336,8 +1391,24 @@ impl<'doc> TElement for WaveNode<'doc> {
     fn has_snapshot(&self) -> bool { false }
     fn handled_snapshot(&self) -> bool { false }
     unsafe fn set_handled_snapshot(&self) {}
-    unsafe fn set_dirty_descendants(&self) {}
-    unsafe fn unset_dirty_descendants(&self) {}
+    unsafe fn set_dirty_descendants(&self) {
+        let ptr = self.doc() as *const Document as *mut Document;
+        // SAFETY: single-threaded style invalidation owns the document.
+        unsafe {
+            if let Some(links) = (*ptr).links_mut(self.node_id()) {
+                links.flags |= NODE_STYLE_DESCENDANT_DIRTY;
+            }
+        }
+    }
+    unsafe fn unset_dirty_descendants(&self) {
+        let ptr = self.doc() as *const Document as *mut Document;
+        // SAFETY: single-threaded style invalidation owns the document.
+        unsafe {
+            if let Some(links) = (*ptr).links_mut(self.node_id()) {
+                links.flags &= !NODE_STYLE_DESCENDANT_DIRTY;
+            }
+        }
+    }
     fn store_children_to_process(&self, _n: isize) {}
     fn did_process_child(&self) -> isize { 0 }
     #[inline] unsafe fn ensure_data(&self) -> ElementDataMut<'_> {
@@ -1483,8 +1554,24 @@ impl<'doc> TElement for WaveNode<'doc> {
     ) -> euclid::default::Size2D<Option<app_units::Au>> {
         euclid::default::Size2D::new(None, None)
     }
-    fn has_selector_flags(&self, _flags: ElementSelectorFlags) -> bool { false }
-    fn relative_selector_search_direction(&self) -> ElementSelectorFlags { ElementSelectorFlags::empty() }
+    fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {
+        self.element()
+            .is_some_and(|el| el.selector_flags().contains(flags))
+    }
+    fn relative_selector_search_direction(&self) -> ElementSelectorFlags {
+        let flags = self
+            .element()
+            .map_or_else(ElementSelectorFlags::empty, |el| el.selector_flags());
+        if flags.contains(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING) {
+            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING
+        } else if flags.contains(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR) {
+            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR
+        } else if flags.contains(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING) {
+            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING
+        } else {
+            ElementSelectorFlags::empty()
+        }
+    }
 }
 
 struct NoPainters;
@@ -1621,14 +1708,53 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     prepare_inline_styles(doc);
     let root_id = document_element(doc);
     let damage = doc.take_damage();
-    let had_style_damage = damage.contains(Damage::STYLE);
     let mut remaining = damage;
     remaining.remove(Damage::STYLE);
     let full_restyle = doc.full_restyle_needed;
+    let sets = doc.animations().sets.clone();
+    {
+        let mut sets = sets.write();
+        for (key, set) in sets.iter_mut() {
+            let raw = key.node.id();
+            let node_id = u32::try_from(raw).ok().and_then(NodeId::from_raw);
+            let live = node_id.filter(|id| doc.links(*id).is_some() && doc.is_in_document(*id));
+            let Some(node_id) = live else {
+                set.animations.clear();
+                set.transitions.clear();
+                continue;
+            };
+            if set.needs_animation_ticks() {
+                if let Some(el) = doc.element(node_id) {
+                    el.stylo_data
+                        .borrow_mut()
+                        .hint
+                        .insert(RestyleHint::RESTYLE_SELF);
+                }
+                doc.mark_node_dirty(node_id, true, false);
+            }
+            for animation in set.animations.iter_mut() {
+                if animation.state == AnimationState::Pending && animation.started_at <= now {
+                    animation.state = AnimationState::Running;
+                }
+                animation.iterate_if_necessary(now);
+                if animation.state == AnimationState::Running && animation.has_ended(now) {
+                    animation.state = AnimationState::Finished;
+                }
+            }
+            for transition in set.transitions.iter_mut() {
+                if transition.state == AnimationState::Pending && transition.start_time <= now {
+                    transition.state = AnimationState::Running;
+                }
+                if transition.state == AnimationState::Running && transition.has_ended(now) {
+                    transition.state = AnimationState::Finished;
+                }
+            }
+        }
+    }
     let mut dirty_elements = Vec::new();
     if full_restyle {
         doc.clear_style_dirty();
-    } else if had_style_damage {
+    } else {
         dirty_elements = doc.collect_style_dirty_elements();
         for &id in &dirty_elements {
             if let Some(el) = doc.element(id) {
@@ -1639,7 +1765,15 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             }
         }
     }
-    let should_traverse = root_id.is_some() && (full_restyle || !dirty_elements.is_empty());
+    let root_dirty = root_id.is_some_and(|id| {
+        doc.links(id).is_some_and(|links| {
+            links.flags
+                & (NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | crate::NODE_STYLE_SUBTREE_DIRTY)
+                != 0
+        })
+    });
+    let should_traverse =
+        root_id.is_some() && (full_restyle || !dirty_elements.is_empty() || root_dirty);
     if should_traverse {
         let root_id = root_id.expect("root id checked above");
         {
@@ -1681,6 +1815,35 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     let restyled = RESTYLED_LAYOUT_DIRTY.with(|dirty| std::mem::take(&mut *dirty.borrow_mut()));
     for id in restyled {
         doc.mark_layout_dirty(id);
+    }
+    {
+        let mut sets = sets.write();
+        for set in sets.values_mut() {
+            set.clear_canceled_animations();
+            for animation in set.animations.iter_mut() {
+                animation.is_new = false;
+            }
+            for transition in set.transitions.iter_mut() {
+                transition.is_new = false;
+            }
+        }
+        let mut finished = Vec::new();
+        sets.retain(|key, state| {
+            let keep = !state.is_empty();
+            if !keep {
+                finished.push(key.node);
+            }
+            keep
+        });
+        for node in finished {
+            if sets.keys().any(|key| key.node == node) {
+                continue;
+            }
+            let id = u32::try_from(node.id()).ok().and_then(NodeId::from_raw);
+            if let Some(el) = id.and_then(|id| doc.element_mut(id)) {
+                el.clear_may_have_animations();
+            }
+        }
     }
     doc.clear_style_dirty();
     doc.full_restyle_needed = false;
@@ -1852,6 +2015,235 @@ pub fn resolve_undisplayed_style(doc: &Document, node: NodeId) -> Option<ServoAr
     };
     let styles = resolve_style(&mut context, handle(node), RuleInclusion::All, None, None);
     Some(styles.primary().clone())
+}
+
+/// Gecko's `inherit_relative_selector_search_direction`.
+fn inherited_search_direction(element: WaveNode<'_>) -> ElementSelectorFlags {
+    use selectors::Element as _;
+
+    let direction = |candidate: Option<WaveNode<'_>>, mask: ElementSelectorFlags| {
+        candidate.map_or_else(ElementSelectorFlags::empty, |candidate| {
+            candidate.relative_selector_search_direction() & mask
+        })
+    };
+    direction(
+        selectors::Element::parent_element(&element),
+        ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR,
+    ) | direction(
+        element.prev_sibling_element(),
+        ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING,
+    )
+}
+
+impl Document {
+    /// Whether the document has any relative selector to invalidate.
+    pub(crate) fn has_relative_selectors(&self) -> bool {
+        self.has_shadow_roots()
+            || self
+                .stylist
+                .iter_origins()
+                .any(|(data, _)| data.has_relative_selectors())
+    }
+
+    fn relative_selector_mutation_target(&self, node_id: NodeId) -> Option<WaveNode<'_>> {
+        if !self.has_relative_selectors() || self.element(node_id).is_none() {
+            return None;
+        }
+        Some(handle(node_id))
+    }
+
+    fn mutation_invalidator<'a>(
+        &'a self,
+        element: WaveNode<'a>,
+        sibling_traversal_map: SiblingTraversalMap<WaveNode<'a>>,
+    ) -> RelativeSelectorInvalidator<'a, 'a, WaveNode<'a>> {
+        RelativeSelectorInvalidator {
+            element,
+            quirks_mode: self.stylist.quirks_mode(),
+            snapshots: None,
+            invalidated: |anchor, result| {
+                if result.has_invalidated_self()
+                    || result.has_invalidated_descendants()
+                    || result.has_invalidated_siblings()
+                {
+                    anchor.mark_ancestors_dirty();
+                }
+            },
+            sibling_traversal_map,
+        }
+    }
+
+    fn invalidate_relative_selectors_for_sibling_side_effects<'a>(
+        &'a self,
+        prev: WaveNode<'a>,
+        next: WaveNode<'a>,
+    ) {
+        use selectors::Element as _;
+
+        let prev_map = SiblingTraversalMap::new(prev, prev.prev_sibling_element(), Some(next));
+        self.mutation_invalidator(prev, prev_map)
+            .invalidate_relative_selectors_for_dom_mutation(
+                false,
+                &self.stylist,
+                ElementSelectorFlags::empty(),
+                DomMutationOperation::SideEffectPrevSibling,
+            );
+        let next_map = SiblingTraversalMap::new(next, Some(prev), next.next_sibling_element());
+        self.mutation_invalidator(next, next_map)
+            .invalidate_relative_selectors_for_dom_mutation(
+                false,
+                &self.stylist,
+                ElementSelectorFlags::empty(),
+                DomMutationOperation::SideEffectNextSibling,
+            );
+    }
+
+    /// Invalidate `:has()` anchors before a node is unlinked.
+    pub(crate) fn invalidate_relative_selectors_for_removal(&self, node_id: NodeId) {
+        use selectors::Element as _;
+
+        let _guard = DocGuard::set(self);
+        let Some(element) = self.relative_selector_mutation_target(node_id) else {
+            return;
+        };
+        let search_direction = element.relative_selector_search_direction();
+        if search_direction.is_empty() {
+            return;
+        }
+        let (prev, next) = (
+            element.prev_sibling_element(),
+            element.next_sibling_element(),
+        );
+        if let (Some(_), Some(_)) = (prev, next) {
+            if let Some(parent) = selectors::Element::parent_element(&element) {
+                let parent_flags = parent
+                    .element()
+                    .map_or_else(ElementSelectorFlags::empty, |el| el.selector_flags());
+                if parent_flags.intersects(
+                    ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
+                        | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
+                ) {
+                    if let Some(mut data) = parent.mutate_data() {
+                        data.hint |= RestyleHint::RESTYLE_SELF;
+                    }
+                }
+            }
+        }
+        let inherited = inherited_search_direction(element);
+        if inherited.is_empty() {
+            return;
+        }
+        if let Some(next) = next {
+            next.apply_selector_flags(search_direction);
+        }
+        if let (Some(prev), Some(next)) = (prev, next) {
+            self.invalidate_relative_selectors_for_sibling_side_effects(prev, next);
+        }
+        self.mutation_invalidator(element, SiblingTraversalMap::default())
+            .invalidate_relative_selectors_for_dom_mutation(
+                true,
+                &self.stylist,
+                inherited,
+                DomMutationOperation::Remove,
+            );
+    }
+
+    fn restyle_relative_anchors_on_insert(&self, parent: WaveNode<'_>) {
+        let mut anchor = Some(parent);
+        while let Some(node) = anchor {
+            let flags = node
+                .element()
+                .map_or_else(ElementSelectorFlags::empty, |el| el.selector_flags());
+            if flags.intersects(ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT) {
+                if let Some(mut data) = node.mutate_data() {
+                    data.hint |= RestyleHint::RESTYLE_SELF | RestyleHint::RESTYLE_DESCENDANTS;
+                }
+            } else if flags.intersects(ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR) {
+                if let Some(mut data) = node.mutate_data() {
+                    data.hint |= RestyleHint::RESTYLE_SELF;
+                }
+            }
+            anchor = selectors::Element::parent_element(&node);
+        }
+    }
+
+    /// Invalidate `:has()` anchors after a node is linked.
+    pub(crate) fn invalidate_relative_selectors_for_insertion(&self, node_id: NodeId) {
+        use selectors::Element as _;
+
+        let _guard = DocGuard::set(self);
+        let Some(element) = self.relative_selector_mutation_target(node_id) else {
+            return;
+        };
+        let inherited = inherited_search_direction(element);
+        let siblings = (
+            element.prev_sibling_element(),
+            element.next_sibling_element(),
+        );
+        if let (Some(prev), Some(next)) = siblings {
+            if prev
+                .relative_selector_search_direction()
+                .intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING)
+            {
+                element.apply_selector_flags(
+                    ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING,
+                );
+                self.invalidate_relative_selectors_for_sibling_side_effects(prev, next);
+            } else if let Some(parent) = selectors::Element::parent_element(&element) {
+                let can_break = self.has_relative_selectors()
+                    && parent
+                        .element()
+                        .map_or_else(ElementSelectorFlags::empty, |el| el.selector_flags())
+                        .intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS);
+                if can_break {
+                    self.restyle_relative_anchors_on_insert(parent);
+                }
+            }
+        }
+        if inherited.is_empty() {
+            return;
+        }
+        self.mutation_invalidator(element, SiblingTraversalMap::default())
+            .invalidate_relative_selectors_for_dom_mutation(
+                true,
+                &self.stylist,
+                inherited,
+                DomMutationOperation::Insert,
+            );
+    }
+
+    /// Invalidate `:has()` anchors reading an edge or `:nth-*` position.
+    pub(crate) fn invalidate_relative_selector_ts_dependency(
+        &self,
+        node_id: NodeId,
+        state: TSStateForInvalidation,
+    ) {
+        let _guard = DocGuard::set(self);
+        let Some(element) = self.relative_selector_mutation_target(node_id) else {
+            return;
+        };
+        self.mutation_invalidator(element, SiblingTraversalMap::default())
+            .invalidate_relative_selectors_for_this(
+                &self.stylist,
+                |element, scope, data, quirks_mode, collector| {
+                    data.relative_invalidation_map_attributes()
+                        .ts_state_to_selector
+                        .lookup_with_additional(
+                            *element,
+                            quirks_mode,
+                            None,
+                            &[],
+                            ElementState::empty(),
+                            |dependency| {
+                                if dependency.state.intersects(state) {
+                                    collector.add_dependency(&dependency.dep, *element, scope);
+                                }
+                                true
+                            },
+                        );
+                },
+            );
+    }
 }
 
 #[cfg(test)]

@@ -31,10 +31,13 @@ use markup5ever::{local_name, LocalName, Namespace, Prefix};
 pub use parse::{is_xhtml_document, is_xhtml_document_prefix, ParseMode, ParseOptions};
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_arc::Arc as ServoArc;
+use selectors::matching::ElementSelectorFlags;
 use style::animation::DocumentAnimationSet;
 use style::context::QuirksMode;
 use style::device::servo::FontMetricsProvider;
 use style::device::Device;
+use style::invalidation::element::invalidation_map::TSStateForInvalidation;
+use style::invalidation::element::restyle_hints::RestyleHint;
 use style::media_queries::{MediaList, MediaType};
 use style::parser::ParserContext;
 pub use style::selector_parser::SelectorImpl;
@@ -286,6 +289,8 @@ pub(crate) struct RareDocumentData {
     pub selectedcontent_elements: u32,
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
+    pub document_selector_flags: usize,
+    pub fragment_scratch: Option<NodeId>,
     pub clonable_shadow_roots: FxHashSet<NodeId>,
     pub shadow_sheet_features: Vec<(NodeId, Option<NodeId>, bool, bool)>,
     pub focus_node: Option<NodeId>,
@@ -320,6 +325,8 @@ impl Default for RareDocumentData {
             selectedcontent_elements: 0,
             has_has_selector: false,
             has_sibling_selector: false,
+            document_selector_flags: 0,
+            fragment_scratch: None,
             clonable_shadow_roots: FxHashSet::default(),
             shadow_sheet_features: Vec::new(),
             focus_node: None,
@@ -1104,6 +1111,27 @@ impl Document {
         self.alloc_node(TreeLinks::new(kind))
     }
 
+    /// Return the document's persistent scratch root for fragment parsing.
+    pub(crate) fn fragment_scratch_node(&mut self) -> NodeId {
+        if let Some(id) = self
+            .rare_doc
+            .as_deref()
+            .and_then(|rare| rare.fragment_scratch)
+        {
+            if self.links(id).is_some() {
+                return id;
+            }
+        }
+        let index = self.nodes.alloc_fresh(TreeLinks::new(NodeKind::Document));
+        let generation = self
+            .nodes
+            .generation(index)
+            .expect("allocated node slot exists");
+        let id = NodeId::from_parts(index, generation).expect("node index must fit in NodeId");
+        self.rare_doc_mut().fragment_scratch = Some(id);
+        id
+    }
+
     /// Allocate a detached element node with an `ElementData` payload.
     pub fn create_element(
         &mut self,
@@ -1406,6 +1434,10 @@ impl Document {
         if self.links(node).is_none() {
             return;
         }
+        if !self.is_in_document(node) {
+            self.mark_style_subtree_dirty(node);
+            return;
+        }
         if self.has_has_selector() {
             let root = self.root;
             self.mark_style_subtree_dirty(root);
@@ -1432,8 +1464,244 @@ impl Document {
         }
     }
 
-    fn mark_child_list_change(&mut self, parent: NodeId) {
-        self.mark_style_change_at(parent);
+    fn selector_flags_of(&self, node: NodeId) -> ElementSelectorFlags {
+        if let Some(el) = self.element(node) {
+            return el.selector_flags();
+        }
+        if self
+            .links(node)
+            .is_some_and(|links| links.kind == NodeKind::Document)
+        {
+            let bits = self
+                .rare_doc
+                .as_deref()
+                .map_or(0, |rare| rare.document_selector_flags);
+            return ElementSelectorFlags::from_bits_truncate(bits);
+        }
+        ElementSelectorFlags::empty()
+    }
+
+    fn apply_restyle_hint(&mut self, node: NodeId, hint: RestyleHint) {
+        if let Some(el) = self.element(node) {
+            el.stylo_data.borrow_mut().hint.insert(hint);
+        }
+        self.mark_node_dirty(node, true, true);
+    }
+
+    fn child_index(&self, parent: NodeId, child: NodeId) -> Option<usize> {
+        let mut index = 0usize;
+        let mut current = self.links(parent)?.first_child;
+        while let Some(id) = current {
+            if id == child {
+                return Some(index);
+            }
+            index += 1;
+            current = self.links(id)?.next_sibling;
+        }
+        None
+    }
+
+    fn child_list(&self, parent: NodeId) -> Vec<NodeId> {
+        let mut children = Vec::new();
+        let mut current = self.links(parent).and_then(|links| links.first_child);
+        while let Some(id) = current {
+            children.push(id);
+            current = self.links(id).and_then(|links| links.next_sibling);
+        }
+        children
+    }
+
+    fn has_element_child_in(&self, parent: NodeId, range: std::ops::Range<usize>) -> bool {
+        let children = self.child_list(parent);
+        range
+            .filter_map(|index| children.get(index).copied())
+            .any(|id| self.element(id).is_some())
+    }
+
+    fn edge_element_children(
+        &self,
+        parent: NodeId,
+        changed: &std::ops::Range<usize>,
+    ) -> [Option<NodeId>; 2] {
+        let children = self.child_list(parent);
+        let len = children.len();
+        let mut edge = [None, None];
+        let element_at = |index: usize| {
+            children
+                .get(index)
+                .copied()
+                .filter(|&id| self.element(id).is_some())
+        };
+        if !(0..changed.start).any(|index| element_at(index).is_some()) {
+            edge[0] = (changed.end..len).find_map(element_at);
+        }
+        if !(changed.end..len).any(|index| element_at(index).is_some()) {
+            edge[1] = (0..changed.start).rev().find_map(element_at);
+        }
+        edge
+    }
+
+    fn invalidate_structural_has_for_whole_parent(&mut self, parent: NodeId) {
+        let flags = self.selector_flags_of(parent);
+        if flags.contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR) {
+            self.invalidate_relative_selector_ts_dependency(parent, TSStateForInvalidation::EMPTY);
+        }
+        let nth_flags = ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH
+            | ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF;
+        if !flags.intersects(nth_flags | ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) {
+            return;
+        }
+        let positions = TSStateForInvalidation::NTH
+            | TSStateForInvalidation::NTH_EDGE_FIRST
+            | TSStateForInvalidation::NTH_EDGE_LAST;
+        for id in self.child_list(parent) {
+            if self.element(id).is_some() {
+                self.invalidate_relative_selector_ts_dependency(id, positions);
+            }
+        }
+    }
+
+    fn invalidate_keyframe_dependents(&mut self, parent: NodeId) {
+        if !self.is_in_document(parent) {
+            return;
+        }
+        let flags = self.selector_flags_of(parent);
+        if !flags.contains(ElementSelectorFlags::MAY_HAVE_TREE_COUNTING_FUNCTION) {
+            return;
+        }
+        let mut animated = Vec::new();
+        for id in self.child_list(parent) {
+            let runs_animation = self.element(id).is_some_and(|el| {
+                el.stylo_data
+                    .borrow()
+                    .styles
+                    .get_primary()
+                    .is_some_and(|style| style.get_ui().specifies_animations())
+            });
+            if runs_animation {
+                animated.push(id);
+            }
+        }
+        for id in animated {
+            if let Some(el) = self.element(id) {
+                el.stylo_data.borrow_mut().styles = style::data::ElementStyles::default();
+            }
+            self.apply_restyle_hint(id, RestyleHint::restyle_subtree());
+        }
+    }
+
+    fn restyle_for_child_list_change(&mut self, parent: NodeId, changed: std::ops::Range<usize>) {
+        let flags = self.selector_flags_of(parent);
+        if flags.is_empty() {
+            return;
+        }
+        let mut hint = RestyleHint::empty();
+        let self_flags = ElementSelectorFlags::HAS_EMPTY_SELECTOR
+            | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
+            | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT;
+        if flags.intersects(self_flags) {
+            hint |= RestyleHint::RESTYLE_SELF;
+        }
+        let front_change = flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS)
+            && !self.has_element_child_in(parent, 0..changed.start);
+        let whole_parent_flags = ElementSelectorFlags::HAS_SLOW_SELECTOR
+            | ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF
+            | ElementSelectorFlags::MAY_HAVE_TREE_COUNTING_FUNCTION;
+        if front_change || flags.intersects(whole_parent_flags) {
+            hint |= RestyleHint::RESTYLE_DESCENDANTS;
+            self.invalidate_structural_has_for_whole_parent(parent);
+        } else {
+            self.restyle_child_list_edges(parent, changed, flags);
+        }
+        if !hint.is_empty() {
+            self.apply_restyle_hint(parent, hint);
+        }
+    }
+
+    fn restyle_child_list_edges(
+        &mut self,
+        parent: NodeId,
+        changed: std::ops::Range<usize>,
+        flags: ElementSelectorFlags,
+    ) {
+        if flags.contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR) {
+            self.invalidate_relative_selector_ts_dependency(parent, TSStateForInvalidation::EMPTY);
+        }
+        let children = self.child_list(parent);
+        let later: Vec<NodeId> =
+            if flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) {
+                children.iter().skip(changed.end).copied().collect()
+            } else {
+                Vec::new()
+            };
+        let edge = if flags.contains(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) {
+            self.edge_element_children(parent, &changed)
+        } else {
+            [None, None]
+        };
+        for id in later.iter().chain(edge.iter().flatten()) {
+            self.apply_restyle_hint(*id, RestyleHint::restyle_subtree());
+        }
+        let edge_states = [
+            TSStateForInvalidation::NTH | TSStateForInvalidation::NTH_EDGE_FIRST,
+            TSStateForInvalidation::NTH | TSStateForInvalidation::NTH_EDGE_LAST,
+        ];
+        for (id, state) in edge.into_iter().zip(edge_states) {
+            if let Some(id) = id {
+                self.invalidate_relative_selector_ts_dependency(id, state);
+            }
+        }
+        let nth_flags = ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH
+            | ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF;
+        if flags.intersects(nth_flags) {
+            for id in later {
+                if self.element(id).is_some() {
+                    self.invalidate_relative_selector_ts_dependency(
+                        id,
+                        TSStateForInvalidation::NTH,
+                    );
+                }
+            }
+        }
+    }
+
+    fn child_list_range_after_insert(
+        &self,
+        parent: NodeId,
+        child: NodeId,
+    ) -> std::ops::Range<usize> {
+        if self.selector_flags_of(parent).is_empty() {
+            return 0..0;
+        }
+        let index = self.child_index(parent, child).unwrap_or(0);
+        index..index + 1
+    }
+
+    fn child_list_range_for_removal(
+        &self,
+        parent: NodeId,
+        child: NodeId,
+    ) -> std::ops::Range<usize> {
+        if self.selector_flags_of(parent).is_empty() {
+            return 0..0;
+        }
+        let index = self.child_index(parent, child).unwrap_or(0);
+        index..index
+    }
+
+    fn mark_child_list_change(&mut self, parent: NodeId, changed: std::ops::Range<usize>) {
+        self.restyle_for_child_list_change(parent, changed);
+        if self.is_auto_dir_scope(parent) {
+            self.mark_sibling_subtrees_dirty(parent);
+        }
+        let mut ancestor = self.next_ancestor_for_dirty(parent);
+        while let Some(id) = ancestor {
+            self.mark_node_dirty(id, true, false);
+            if self.is_auto_dir_scope(id) {
+                self.mark_sibling_subtrees_dirty(id);
+            }
+            ancestor = self.next_ancestor_for_dirty(id);
+        }
     }
 
     fn push_dirty_children(&self, id: NodeId, bits: u8, stack: &mut Vec<NodeId>) {
@@ -2156,11 +2424,33 @@ impl Document {
         true
     }
 
+    /// Whether any stylesheet rule depends on the given element state bits.
+    fn style_depends_on_state(&self, state: ElementState) -> bool {
+        if self.stylist.iter_origins().any(|(data, _)| {
+            data.has_state_dependency(state) || data.has_nth_of_state_dependency(state)
+        }) {
+            return true;
+        }
+        let count = self.shadows.len() as u32;
+        for index in 0..count {
+            let Some(data) = self.shadows.get(index) else {
+                continue;
+            };
+            if data.cascade_data.has_state_dependency(state)
+                || data.cascade_data.has_nth_of_state_dependency(state)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Set or clear dynamic element state bits used by pseudo-class matching.
     pub fn set_element_state(&mut self, node: NodeId, state: ElementState, enabled: bool) -> bool {
         if self.element(node).is_none() {
             return false;
         }
+        let depends = self.style_depends_on_state(state);
         let remove_entry = {
             let rare = self.rare_doc_mut();
             let entry = rare
@@ -2187,10 +2477,12 @@ impl Document {
         } else {
             el.state.remove(state);
         }
-        self.mark_node_dirty(node, true, true);
-        self.mark_style_change_at(node);
-        self.damage
-            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        if depends {
+            self.mark_node_dirty(node, true, true);
+            self.mark_style_change_at(node);
+            self.damage
+                .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
         true
     }
 
@@ -2288,7 +2580,7 @@ impl Document {
         }
         self.update_state_chain(old, new, ElementState::HOVER);
         self.rare_doc_mut().hover_node = new;
-        true
+        self.style_depends_on_state(ElementState::HOVER)
     }
 
     /// Return the hovered node, if any.
@@ -4164,12 +4456,17 @@ impl Document {
             return false;
         }
         let old_parent = self.links(child).and_then(|links| links.parent);
+        let old_range = old_parent.map(|old| self.child_list_range_for_removal(old, child));
+        if old_parent.is_some() {
+            self.invalidate_relative_selectors_for_removal(child);
+        }
         self.detach_links(child);
         self.purge_slot_maps_for_subtree(child);
         if old_parent.is_some() {
             self.remove_all_stylesheets_in_subtree(child);
         }
         self.link_child_at_tail(parent, child);
+        let new_range = self.child_list_range_after_insert(parent, child);
         self.adjust_connected_styles_on_insert(old_parent, parent, child);
         self.mark_shadow_roots_dirty_for(parent);
         if let Some(old) = old_parent {
@@ -4186,11 +4483,18 @@ impl Document {
         }
         self.mark_node_dirty(parent, true, true);
         self.mark_node_dirty(child, true, true);
-        self.mark_child_list_change(parent);
+        self.mark_child_list_change(parent, new_range);
         if let Some(old) = old_parent {
             self.mark_node_dirty(old, true, true);
-            self.mark_child_list_change(old);
+            self.mark_child_list_change(old, old_range.unwrap_or(0..0));
         }
+        if self.element(child).is_some() {
+            self.invalidate_keyframe_dependents(parent);
+            if let Some(old) = old_parent {
+                self.invalidate_keyframe_dependents(old);
+            }
+        }
+        self.invalidate_relative_selectors_for_insertion(child);
         self.after_child_list_change(parent, old_parent, child);
         self.update_control_after_child_insert(parent, child);
         if let Some(old) = old_parent {
@@ -4277,12 +4581,17 @@ impl Document {
             return false;
         }
         let old_parent = self.links(child).and_then(|links| links.parent);
+        let old_range = old_parent.map(|old| self.child_list_range_for_removal(old, child));
+        if old_parent.is_some() {
+            self.invalidate_relative_selectors_for_removal(child);
+        }
         self.detach_links(child);
         self.purge_slot_maps_for_subtree(child);
         if old_parent.is_some() {
             self.remove_all_stylesheets_in_subtree(child);
         }
         self.link_before(reference, child);
+        let new_range = self.child_list_range_after_insert(parent, child);
         self.adjust_connected_styles_on_insert(old_parent, parent, child);
         self.mark_shadow_roots_dirty_for(parent);
         if let Some(old) = old_parent {
@@ -4299,11 +4608,18 @@ impl Document {
         }
         self.mark_node_dirty(parent, true, true);
         self.mark_node_dirty(child, true, true);
-        self.mark_child_list_change(parent);
+        self.mark_child_list_change(parent, new_range);
         if let Some(old) = old_parent {
             self.mark_node_dirty(old, true, true);
-            self.mark_child_list_change(old);
+            self.mark_child_list_change(old, old_range.unwrap_or(0..0));
         }
+        if self.element(child).is_some() {
+            self.invalidate_keyframe_dependents(parent);
+            if let Some(old) = old_parent {
+                self.invalidate_keyframe_dependents(old);
+            }
+        }
+        self.invalidate_relative_selectors_for_insertion(child);
         self.after_child_list_change(parent, old_parent, child);
         self.update_control_after_child_insert(parent, child);
         if let Some(old) = old_parent {
@@ -4373,6 +4689,8 @@ impl Document {
             return;
         }
         let old_parent = self.links(node).and_then(|links| links.parent);
+        let old_range = old_parent.map(|old| self.child_list_range_for_removal(old, node));
+        self.invalidate_relative_selectors_for_removal(node);
         self.subtract_connected_styles(node);
         self.detach_links(node);
         self.purge_slot_maps_for_subtree(node);
@@ -4383,10 +4701,12 @@ impl Document {
             self.mark_shadow_roots_dirty_for(parent);
         }
         self.mark_node_dirty(node, true, true);
-        self.mark_style_change_at(node);
         if let Some(parent) = old_parent {
             self.mark_node_dirty(parent, true, true);
-            self.mark_child_list_change(parent);
+            self.mark_child_list_change(parent, old_range.unwrap_or(0..0));
+            if self.element(node).is_some() {
+                self.invalidate_keyframe_dependents(parent);
+            }
         }
         self.after_child_list_change(old_parent.unwrap_or(node), old_parent, node);
         if let Some(parent) = old_parent {
@@ -4415,6 +4735,8 @@ impl Document {
             return false;
         }
         let old_parent = self.links(node).and_then(|links| links.parent);
+        let old_range = old_parent.map(|old| self.child_list_range_for_removal(old, node));
+        self.invalidate_relative_selectors_for_removal(node);
         self.subtract_connected_styles(node);
         self.detach_links(node);
         self.purge_slot_maps_for_subtree(node);
@@ -4425,7 +4747,10 @@ impl Document {
         self.mark_node_dirty(node, true, true);
         if let Some(parent) = old_parent {
             self.mark_node_dirty(parent, true, true);
-            self.mark_child_list_change(parent);
+            self.mark_child_list_change(parent, old_range.unwrap_or(0..0));
+            if self.element(node).is_some() {
+                self.invalidate_keyframe_dependents(parent);
+            }
         }
         if let Some(parent) = old_parent {
             self.update_control_after_child_remove(parent, node);
@@ -5049,11 +5374,7 @@ impl Document {
         while let Some(child) = self.links(target).and_then(|links| links.first_child) {
             self.remove_node(child);
         }
-        let fragment = parse::parse_fragment(self, html, context_local, context_ns, scripting);
-        while let Some(child) = self.links(fragment).and_then(|links| links.first_child) {
-            self.append_child(target, child);
-        }
-        self.remove_node(fragment);
+        parse::parse_fragment_into(self, target, html, context_local, context_ns, scripting);
         self.mark_node_dirty(target, true, true);
         self.mark_style_change_at(target);
         self.damage.insert(Damage::ALL);
@@ -5293,6 +5614,7 @@ impl Document {
 
     fn free_subtree(&mut self, root: NodeId, on_drop: &mut dyn FnMut(NodeId)) {
         let mut stack = vec![root];
+        let mut freed_raws: FxHashSet<usize> = FxHashSet::default();
         while let Some(node) = stack.pop() {
             let Some(links) = self.links(node).copied() else {
                 continue;
@@ -5324,8 +5646,14 @@ impl Document {
             let Some(freed) = self.nodes.free(node.index()) else {
                 continue;
             };
+            freed_raws.insert(node.raw() as usize);
             self.free_payload(node, freed, on_drop);
             on_drop(node);
+        }
+        if !freed_raws.is_empty() {
+            let sets = self.animations.sets.clone();
+            let mut sets = sets.write();
+            sets.retain(|key, _| !freed_raws.contains(&key.node.id()));
         }
     }
 

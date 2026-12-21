@@ -8,6 +8,7 @@ use std::mem::size_of;
 
 use markup5ever::{local_name, ns, LocalName, Namespace, Prefix};
 use rustc_hash::FxHashMap;
+use selectors::matching::ElementSelectorFlags;
 use servo_arc::Arc;
 use style::data::ElementDataWrapper;
 use style::properties::PropertyDeclarationBlock;
@@ -348,6 +349,7 @@ pub struct RareElementData {
     pub selected_option: Option<NodeId>,
     pub select_has_selection: bool,
     pub may_have_animations: bool,
+    pub selector_flags: usize,
 }
 
 /// Compact element data (one cache line) backed by [`AttrPool`] and cold [`RareElementData`].
@@ -441,6 +443,29 @@ impl ElementData {
     pub fn set_may_have_animations(&mut self) {
         if !self.may_have_animations() {
             self.ensure_rare().may_have_animations = true;
+        }
+    }
+
+    /// Clear the may-have-animations flag after its last animation set is removed.
+    pub fn clear_may_have_animations(&mut self) {
+        if let Some(rare) = self.rare.as_deref_mut() {
+            rare.may_have_animations = false;
+        }
+    }
+
+    /// Return the selector flags Stylo deposited on this element.
+    pub fn selector_flags(&self) -> ElementSelectorFlags {
+        self.rare
+            .as_deref()
+            .map_or_else(ElementSelectorFlags::empty, |rare| {
+                ElementSelectorFlags::from_bits_truncate(rare.selector_flags)
+            })
+    }
+
+    /// OR selector flags into this element's stored set.
+    pub fn or_selector_flags(&mut self, flags: ElementSelectorFlags) {
+        if !flags.is_empty() {
+            self.ensure_rare().selector_flags |= flags.bits();
         }
     }
 

@@ -76,6 +76,11 @@ impl<T> ChunkedArena<T> {
         self.push_fresh(value)
     }
 
+    /// Allocate a slot without consuming the free list.
+    pub(crate) fn alloc_fresh(&mut self, value: T) -> u32 {
+        self.push_fresh(value)
+    }
+
     /// Free the slot at `index`, returning its value when it was occupied.
     pub fn free(&mut self, index: u32) -> Option<T> {
         let free_head = self.free_head;

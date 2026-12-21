@@ -203,6 +203,53 @@ pub fn parse_fragment(
     fragment
 }
 
+/// Parse `html` into `target` through the document's scratch root.
+pub fn parse_fragment_into(
+    doc: &mut Document,
+    target: NodeId,
+    html: &str,
+    context_local: LocalName,
+    context_ns: NamespaceId,
+    scripting_enabled: bool,
+) {
+    let root = doc.fragment_scratch_node();
+    while let Some(child) = doc.links(root).and_then(|links| links.first_child) {
+        doc.remove_node(child);
+    }
+    let context_handle = WaveHandle {
+        id: root,
+        ns: context_ns.to_markup5ever(),
+        local: context_local,
+    };
+    {
+        let sink = WaveTreeSink::with_root(doc, root);
+        let mut opts = ParseOpts::default();
+        opts.tokenizer.discard_bom = false;
+        opts.tree_builder.scripting_enabled = scripting_enabled;
+        feed_str(
+            html5ever::driver::parse_fragment_for_element(
+                sink,
+                opts,
+                context_handle,
+                scripting_enabled,
+                None,
+            ),
+            html,
+        );
+    }
+    let root_html = doc.links(root).and_then(|links| links.first_child);
+    if let Some(root_html) = root_html {
+        while let Some(child) = doc.links(root_html).and_then(|links| links.first_child) {
+            doc.append_child(target, child);
+        }
+        doc.remove_node(root_html);
+    }
+    while let Some(child) = doc.links(root).and_then(|links| links.first_child) {
+        doc.remove_node(child);
+    }
+    doc.flush_dirty_controls();
+}
+
 fn feed_str<S: TendrilSink<html5ever::tendril::fmt::UTF8>>(sink: S, input: &str) {
     feed_str_parts(sink, &[input]);
 }
