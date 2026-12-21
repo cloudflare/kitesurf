@@ -101,7 +101,7 @@ thread_local! {
     static SIZE_CONTAINER_NODES: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
     static AUTO_DIR_CACHE: RefCell<FxHashMap<NodeId, Option<&'static str>>> =
         RefCell::new(FxHashMap::default());
-    static AUTO_DIR_STACK: RefCell<Vec<AutoFrame>> = const { RefCell::new(Vec::new()) };
+    static AUTO_DIR_STACK: Cell<Vec<AutoFrame>> = const { Cell::new(Vec::new()) };
     static AUTO_DIR_CACHING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -425,7 +425,7 @@ impl<'a> WaveNode<'a> {
                     }
                 }
             }
-            cur = crate::flat_tree::flat_parent(doc, id);
+            cur = parent_or_host_element(doc, id);
         }
         None
     }
@@ -435,26 +435,12 @@ impl<'a> WaveNode<'a> {
             .is_some_and(|lang| lang_tag_matches(lang, arg))
     }
 
-    fn nearest_dir(&self) -> Option<&'a str> {
-        let doc = self.doc();
-        let mut cur = Some(self.node_id());
-        while let Some(id) = cur {
-            if let Some(dir) = own_dir(doc, id) {
-                return Some(dir);
-            }
-            cur = directionality_parent(doc, id);
-        }
-        None
-    }
-
     fn matches_dir(&self, dir: &str) -> bool {
         let target = dir.trim();
         if !(target.eq_ignore_ascii_case("ltr") || target.eq_ignore_ascii_case("rtl")) {
             return false;
         }
-        self.nearest_dir()
-            .unwrap_or("ltr")
-            .eq_ignore_ascii_case(target)
+        element_directionality(self.doc(), self.node_id()).eq_ignore_ascii_case(target)
     }
 
     fn hint_css(&self) -> Option<String> {
@@ -462,7 +448,9 @@ impl<'a> WaveNode<'a> {
     }
 }
 
-fn directionality_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
+/// The element `dir` and `lang` inherit from: HTML follows the light tree and steps from a shadow
+/// root to its host, so the slot an element is assigned to never contributes.
+fn parent_or_host_element(doc: &Document, node: NodeId) -> Option<NodeId> {
     let parent = doc.links(node)?.parent?;
     match doc.links(parent)?.kind {
         NodeKind::ShadowRoot => doc.shadow_root_data(parent).map(|data| data.host),
@@ -534,14 +522,8 @@ fn should_skip_auto_descendant(doc: &Document, node: NodeId) -> bool {
     if !el.ns.is_html() {
         return false;
     }
-    if let Some(value) = doc.attr(node, &local_name!("dir")) {
-        let value = value.trim();
-        if value.eq_ignore_ascii_case("ltr")
-            || value.eq_ignore_ascii_case("rtl")
-            || value.eq_ignore_ascii_case("auto")
-        {
-            return true;
-        }
+    if dir_state(doc, node).is_some() {
+        return true;
     }
     let name: &str = &el.local_name;
     ["bdi", "script", "style", "textarea"]
@@ -693,24 +675,46 @@ fn compute_input_auto_direction(doc: &Document, node: NodeId) -> Option<Option<&
     None
 }
 
-fn own_dir(doc: &Document, id: NodeId) -> Option<&'static str> {
+/// A defined state of `dir`. Enumerated attributes match without trimming, so any other value,
+/// padded keywords included, behaves as if the attribute were missing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirState {
+    Ltr,
+    Rtl,
+    Auto,
+}
+
+pub(crate) fn dir_state(doc: &Document, node: NodeId) -> Option<DirState> {
+    let value = doc.attr(node, &local_name!("dir"))?;
+    if value.eq_ignore_ascii_case("ltr") {
+        Some(DirState::Ltr)
+    } else if value.eq_ignore_ascii_case("rtl") {
+        Some(DirState::Rtl)
+    } else if value.eq_ignore_ascii_case("auto") {
+        Some(DirState::Auto)
+    } else {
+        None
+    }
+}
+
+fn is_telephone_input(doc: &Document, node: NodeId) -> bool {
+    doc.is_html_tag(node, "input")
+        && crate::input_type_matches(doc.attr(node, &local_name!("type")), "tel")
+}
+
+pub(crate) fn own_dir(doc: &Document, id: NodeId) -> Option<&'static str> {
     let el = doc.element(id)?;
     if !el.ns.is_html() {
         return None;
     }
-    if let Some(value) = doc.attr(id, &local_name!("dir")) {
-        let value = value.trim();
-        if value.eq_ignore_ascii_case("ltr") {
-            return Some("ltr");
-        }
-        if value.eq_ignore_ascii_case("rtl") {
-            return Some("rtl");
-        }
-        if value.eq_ignore_ascii_case("auto") {
-            return Some(auto_direction(doc, id).unwrap_or("ltr"));
-        }
-    }
-    (&*el.local_name == "bdi").then(|| auto_direction(doc, id).unwrap_or("ltr"))
+    let auto = match dir_state(doc, id) {
+        Some(DirState::Ltr) => return Some("ltr"),
+        Some(DirState::Rtl) => return Some("rtl"),
+        Some(DirState::Auto) => true,
+        None if is_telephone_input(doc, id) => return Some("ltr"),
+        None => &*el.local_name == "bdi",
+    };
+    auto.then(|| auto_direction(doc, id).unwrap_or("ltr"))
 }
 
 fn element_directionality(doc: &Document, node: NodeId) -> &'static str {
@@ -719,7 +723,7 @@ fn element_directionality(doc: &Document, node: NodeId) -> &'static str {
         if let Some(dir) = own_dir(doc, id) {
             return dir;
         }
-        cur = directionality_parent(doc, id);
+        cur = parent_or_host_element(doc, id);
     }
     "ltr"
 }
@@ -739,8 +743,9 @@ fn compute_auto_direction(doc: &Document, root: NodeId, caching: bool) -> Option
         return dir;
     }
     AUTO_DIR_STACK.with(|stack_cell| {
-        let mut stack = stack_cell.borrow_mut();
-        stack.clear();
+        // Taken, not borrowed: a slot resolves its host's direction, and an auto host starts a
+        // nested scan that needs the scratch stack while this one is still running.
+        let mut stack = stack_cell.take();
         stack.push(init_auto_frame(doc, root));
         let result = loop {
             let next = {
@@ -803,11 +808,12 @@ fn compute_auto_direction(doc: &Document, root: NodeId, caching: bool) -> Option
             }
         };
         stack.clear();
+        stack_cell.set(stack);
         result
     })
 }
 
-pub(crate) fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
+fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
     let caching = AUTO_DIR_CACHING.with(|caching| caching.get());
     if caching {
         match lookup_auto_dir_cache(node) {
@@ -1433,11 +1439,14 @@ impl<'doc> TElement for WaveNode<'doc> {
         if el.flags & EL_HAS_PRES_HINTS != 0 {
             return true;
         }
-        if matches!(&*el.local_name, "td" | "th" | "bdi") {
-            return &*el.local_name == "bdi"
-                || crate::presentational_hints::table_cellpadding_for(self.doc(), self.node_id()).is_some();
+        match &*el.local_name {
+            "bdi" => true,
+            "input" => is_telephone_input(self.doc(), self.node_id()),
+            "td" | "th" => {
+                crate::presentational_hints::table_cellpadding_for(self.doc(), self.node_id()).is_some()
+            },
+            _ => false,
         }
-        false
     }
     fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(
         &self,
@@ -4186,6 +4195,165 @@ mod tests {
             *computed_style(&doc, pre).expect("pre").get_unicode_bidi(),
             UnicodeBidi::Plaintext
         );
+    }
+
+    fn by_selector(doc: &Document, selector: &str) -> NodeId {
+        query_selector(doc, doc.root(), selector)
+            .expect("selector parses")
+            .expect("element exists")
+    }
+
+    fn assert_direction(doc: &Document, node: NodeId, rtl: bool, label: &str) {
+        let expected = if rtl {
+            DirectionProperty::Rtl
+        } else {
+            DirectionProperty::Ltr
+        };
+        let matched = matches_selector(doc, node, ":dir(rtl)");
+        assert_eq!(matched, Ok(rtl), "{label}");
+        let style = computed_style(doc, node).expect("style");
+        let direction = *style.get_inherited_box().get_direction();
+        assert_eq!(direction, expected, "{label}");
+    }
+
+    #[test]
+    fn undefined_dir_keeps_bdi_auto_and_telephone_inputs_ltr() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><body dir=\"rtl\">\
+             <bdi id=\"ltr_bdi\" dir=\"foo\">hello</bdi>\
+             <bdi id=\"rtl_bdi\" dir=\"foo\">שלום</bdi>\
+             <input id=\"tel\" type=\"TEL\">\
+             <input id=\"bad_tel\" type=\"tel\" dir=\"foo\">\
+             <input id=\"rtl_tel\" type=\"tel\" dir=\"rtl\">\
+             <input id=\"text\" type=\"text\">\
+             <p id=\"padded\" dir=\" ltr \">x</p>\
+             </body></html>",
+        );
+        doc.resolve_styles();
+        for (id, rtl) in [
+            ("ltr_bdi", false),
+            ("rtl_bdi", true),
+            ("tel", false),
+            ("bad_tel", false),
+            ("rtl_tel", true),
+            ("text", true),
+            ("padded", true),
+        ] {
+            assert_direction(&doc, by_selector(&doc, &format!("#{id}")), rtl, id);
+        }
+    }
+
+    #[test]
+    fn bdi_with_an_invalid_dir_follows_later_text() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><body><bdi dir=\"foo\">hello</bdi></body></html>",
+        );
+        doc.resolve_styles();
+        let bdi = by_selector(&doc, "bdi");
+        assert_direction(&doc, bdi, false, "before");
+        let text = doc.links(bdi).expect("bdi").first_child.expect("text");
+        assert!(doc.set_text(text, "שלום"));
+        doc.resolve_styles();
+        assert_direction(&doc, bdi, true, "after");
+    }
+
+    #[test]
+    fn auto_scan_reaching_a_slot_uses_its_auto_host() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><body><div id=\"host\" dir=\"auto\"><b>שלום</b></div></body>",
+        );
+        let host = by_selector(&doc, "#host");
+        let shadow = doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let inner = create(&mut doc, "div", &[("dir", "auto")]);
+        let slot = create(&mut doc, "slot", &[]);
+        doc.append_child(inner, slot);
+        doc.append_child(shadow, inner);
+        doc.resolve_styles();
+        assert_direction(&doc, host, true, "host");
+        assert_direction(&doc, inner, true, "inner");
+    }
+
+    #[test]
+    fn lang_inherits_from_the_light_parent_and_the_host_not_the_slot() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><body lang=\"en-US\"><div id=\"host\"><b></b></div></body>",
+        );
+        let host = by_selector(&doc, "#host");
+        let slotted = by_selector(&doc, "b");
+        let shadow = doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let slot = create(&mut doc, "slot", &[("lang", "en-AU")]);
+        let plain = create(&mut doc, "i", &[]);
+        doc.append_child(shadow, slot);
+        doc.append_child(shadow, plain);
+        doc.flush_slot_assignments();
+        assert_eq!(doc.assigned_slot.get(&slotted), Some(&slot));
+        for (node, lang, other) in [
+            (slotted, "en-US", "en-AU"),
+            (plain, "en-US", "en-AU"),
+            (slot, "en-AU", "en-US"),
+        ] {
+            let matches = |lang| matches_selector(&doc, node, &format!(":lang({lang})"));
+            assert_eq!(matches(lang), Ok(true), "{lang}");
+            assert_eq!(matches(other), Ok(false), "{other}");
+        }
+    }
+
+    #[test]
+    fn replacing_the_document_element_rematches_the_moved_body() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html dir=\"ltr\" lang=\"en\"><body><p><b>x</b></p></body></html>",
+        );
+        doc.add_author_stylesheet("b:dir(rtl):lang(he) { color: rgb(255, 0, 0); }");
+        doc.resolve_styles();
+        let red = AbsoluteColor::srgb_legacy(255, 0, 0, 1.0);
+        let old = by_selector(&doc, "html");
+        let body = by_selector(&doc, "body");
+        let leaf = by_selector(&doc, "b");
+        let color = |doc: &Document| *computed_style(doc, leaf).expect("leaf").get_color();
+        assert_ne!(color(&doc), red);
+
+        let new = create(&mut doc, "html", &[("dir", "rtl"), ("lang", "he")]);
+        doc.detach_node(old);
+        doc.append_child(doc.root(), new);
+        doc.append_child(new, body);
+        doc.resolve_styles();
+        assert_eq!(color(&doc), red);
+
+        doc.set_attr(new, LocalName::from("dir"), NamespaceId::None, None, "ltr");
+        doc.resolve_styles();
+        assert_ne!(color(&doc), red);
+    }
+
+    #[test]
+    fn edits_and_moves_restyle_only_what_they_touch() {
+        let mut html = String::from("<!doctype html><html><body>");
+        for _ in 0..500 {
+            html.push_str("<p>x</p>");
+        }
+        html.push_str("<div id=\"from\"><section><i><b>x</b></i></section></div>");
+        html.push_str("<div id=\"to\"></div></body></html>");
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+
+        let paragraph = by_selector(&doc, "p");
+        let text = doc.links(paragraph).expect("p").first_child.expect("text");
+        assert!(doc.set_text(text, "שלום"));
+        let edited = doc.collect_style_dirty_elements();
+        assert!(edited.contains(&paragraph));
+        assert!(edited.len() <= 3, "a text edit marked {}", edited.len());
+        doc.resolve_styles();
+
+        let moved = by_selector(&doc, "section");
+        let leaf = by_selector(&doc, "b");
+        let to = by_selector(&doc, "#to");
+        assert!(doc.append_child(to, moved));
+        let restyled = doc.collect_style_dirty_elements();
+        assert!(restyled.contains(&leaf));
+        assert!(restyled.len() <= 7, "a move marked {}", restyled.len());
     }
 
     #[test]

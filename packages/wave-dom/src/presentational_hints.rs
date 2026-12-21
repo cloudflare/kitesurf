@@ -7,7 +7,7 @@
 use markup5ever::{local_name, LocalName};
 
 use crate::element::ElementData;
-use crate::stylo_bridge::auto_direction;
+use crate::stylo_bridge::own_dir;
 use crate::{Document, NodeId};
 
 /// Append `property:value;`.
@@ -210,15 +210,9 @@ impl<'a> Hints<'a> {
     }
 
     fn direction(&self, css: &mut String) {
-        let dir = self.attr("dir").map(|dir| dir.trim().to_ascii_lowercase());
-        let direction = match dir.as_deref() {
-            Some("ltr") => "ltr",
-            Some("rtl") => "rtl",
-            Some("auto") => auto_direction(self.doc, self.node).unwrap_or("ltr"),
-            None if self.name == "bdi" => auto_direction(self.doc, self.node).unwrap_or("ltr"),
-            _ => return,
-        };
-        push(css, "direction", direction);
+        if let Some(direction) = own_dir(self.doc, self.node) {
+            push(css, "direction", direction);
+        }
     }
 
     fn table(&self, css: &mut String) {
