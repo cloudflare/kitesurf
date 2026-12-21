@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::thread::LocalKey;
 
 use js_sys::{Array, Function, Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
@@ -240,14 +241,25 @@ fn js_object(value: &JsValue) -> Option<&Object> {
     }
 }
 
-fn field_bool(desc: &JsValue, name: &str) -> Option<bool> {
-    Reflect::get(desc, &JsValue::from_str(name))
+// Descriptor names are fixed and recur on every host read. Only these six strings
+// stay in V8; page-supplied keys must not accumulate handles for the realm's lifetime.
+thread_local! {
+    static FIELD_GET: JsValue = JsValue::from_str("get");
+    static FIELD_SET: JsValue = JsValue::from_str("set");
+    static FIELD_VALUE: JsValue = JsValue::from_str("value");
+    static FIELD_WRITABLE: JsValue = JsValue::from_str("writable");
+    static FIELD_ENUMERABLE: JsValue = JsValue::from_str("enumerable");
+    static FIELD_CONFIGURABLE: JsValue = JsValue::from_str("configurable");
+}
+
+fn field_bool(desc: &JsValue, name: &'static LocalKey<JsValue>) -> Option<bool> {
+    name.with(|key| Reflect::get(desc, key))
         .ok()
         .and_then(|value| value.as_bool())
 }
 
-fn field_js(desc: &JsValue, name: &str) -> Option<JsValue> {
-    Reflect::get(desc, &JsValue::from_str(name))
+fn field_js(desc: &JsValue, name: &'static LocalKey<JsValue>) -> Option<JsValue> {
+    name.with(|key| Reflect::get(desc, key))
         .ok()
         .filter(|value| !value.is_undefined())
 }
@@ -269,11 +281,11 @@ fn prop_info(shared: &SharedRef, value: &JsValue, descriptor: &Option<JsValue>) 
         }
         return info;
     };
-    let getter = field_js(desc, "get").is_some_and(|v| v.is_function());
-    let setter = field_js(desc, "set").is_some_and(|v| v.is_function());
-    info.writable = field_bool(desc, "writable").unwrap_or(false);
-    info.enumerable = field_bool(desc, "enumerable").unwrap_or(false);
-    info.configurable = field_bool(desc, "configurable").unwrap_or(false);
+    let getter = field_js(desc, &FIELD_GET).is_some_and(|v| v.is_function());
+    let setter = field_js(desc, &FIELD_SET).is_some_and(|v| v.is_function());
+    info.writable = field_bool(desc, &FIELD_WRITABLE).unwrap_or(false);
+    info.enumerable = field_bool(desc, &FIELD_ENUMERABLE).unwrap_or(false);
+    info.configurable = field_bool(desc, &FIELD_CONFIGURABLE).unwrap_or(false);
     info.ran_js = getter || setter;
     if value.is_function() {
         info.is_fn = true;
@@ -674,16 +686,16 @@ impl V8HostCallbacks for V8Host {
             });
         };
         let prop = PropDesc {
-            value: field_js(&desc, "value").map(|v| v8_to_wind(vm, &self.shared, &v)),
-            get: field_js(&desc, "get")
+            value: field_js(&desc, &FIELD_VALUE).map(|v| v8_to_wind(vm, &self.shared, &v)),
+            get: field_js(&desc, &FIELD_GET)
                 .filter(JsValue::is_function)
                 .map(|v| v8_to_wind(vm, &self.shared, &v)),
-            set: field_js(&desc, "set")
+            set: field_js(&desc, &FIELD_SET)
                 .filter(JsValue::is_function)
                 .map(|v| v8_to_wind(vm, &self.shared, &v)),
-            writable: field_bool(&desc, "writable"),
-            enumerable: field_bool(&desc, "enumerable"),
-            configurable: field_bool(&desc, "configurable"),
+            writable: field_bool(&desc, &FIELD_WRITABLE),
+            enumerable: field_bool(&desc, &FIELD_ENUMERABLE),
+            configurable: field_bool(&desc, &FIELD_CONFIGURABLE),
         };
         Ok(HostOwnDesc {
             desc: Some(prop),
@@ -706,12 +718,12 @@ impl V8HostCallbacks for V8Host {
         };
         let key_js = wind_key_value(vm, &self.shared, key);
         let descriptor = Object::new();
-        set_descriptor_field(vm, &self.shared, &descriptor, "value", desc.value);
-        set_descriptor_field(vm, &self.shared, &descriptor, "get", desc.get);
-        set_descriptor_field(vm, &self.shared, &descriptor, "set", desc.set);
-        set_bool_field(&descriptor, "writable", desc.writable);
-        set_bool_field(&descriptor, "enumerable", desc.enumerable);
-        set_bool_field(&descriptor, "configurable", desc.configurable);
+        set_descriptor_field(vm, &self.shared, &descriptor, &FIELD_VALUE, desc.value);
+        set_descriptor_field(vm, &self.shared, &descriptor, &FIELD_GET, desc.get);
+        set_descriptor_field(vm, &self.shared, &descriptor, &FIELD_SET, desc.set);
+        set_bool_field(&descriptor, &FIELD_WRITABLE, desc.writable);
+        set_bool_field(&descriptor, &FIELD_ENUMERABLE, desc.enumerable);
+        set_bool_field(&descriptor, &FIELD_CONFIGURABLE, desc.configurable);
         let result = {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             Reflect::define_property(object, &key_js, &descriptor)
@@ -803,10 +815,7 @@ impl V8HostCallbacks for V8Host {
     }
 
     fn dom_fast_get(&mut self, vm: &mut Vm, slot: u32, key_id: u32) -> Option<Value> {
-        let key = self.shared.borrow().key_text(key_id)?;
-        if !crate::js::wind_dom_fastpath::is_fast_key(&key) {
-            return None;
-        }
+        let key = self.shared.borrow().fast_key(key_id)?;
         let shared = self.shared.clone();
         super::dom::with_shared(shared, || {
             crate::js::wind_dom_fastpath::try_fast_get(vm, HostHandle::new(slot), &key)
@@ -820,15 +829,7 @@ impl V8HostCallbacks for V8Host {
         recv: Value,
         args: &[Value],
     ) -> Option<Result<Value, JsError>> {
-        let key = {
-            let shared = self.shared.borrow();
-            let index = (key_id as usize).checked_sub(1)?;
-            let text = shared.keys.get(index)?;
-            if !crate::js::wind_dom_fastpath::is_fast_key(text) {
-                return None;
-            }
-            text.clone()
-        };
+        let key = self.shared.borrow().fast_key(key_id)?;
         let id = recv.as_object()?;
         if !vm.heap.is_live(id) {
             return None;
@@ -912,17 +913,17 @@ fn set_descriptor_field(
     vm: &mut Vm,
     shared: &SharedRef,
     object: &Object,
-    name: &str,
+    name: &'static LocalKey<JsValue>,
     value: Option<Value>,
 ) {
     if let Some(value) = value {
         let v8 = wind_to_v8(vm, shared, value);
-        let _ = Reflect::set(object, &JsValue::from_str(name), &v8);
+        let _ = name.with(|key| Reflect::set(object, key, &v8));
     }
 }
 
-fn set_bool_field(object: &Object, name: &str, value: Option<bool>) {
+fn set_bool_field(object: &Object, name: &'static LocalKey<JsValue>, value: Option<bool>) {
     if let Some(value) = value {
-        let _ = Reflect::set(object, &JsValue::from_str(name), &JsValue::from_bool(value));
+        let _ = name.with(|key| Reflect::set(object, key, &JsValue::from_bool(value)));
     }
 }
