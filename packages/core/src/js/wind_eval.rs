@@ -642,10 +642,7 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::InternalError);
         assert_eq!(error.message, MICROTASK_BUDGET_MESSAGE);
         assert!(is_budget_exhausted(&error));
-        assert_eq!(
-            format_js_error(&error),
-            "Error: microtask budget exhausted"
-        );
+        assert_eq!(format_js_error(&error), "Error: microtask budget exhausted");
         limited.set_budget(EvalBudget::default());
         assert_eq!(
             limited.eval_script("1 + 1").expect("recover").as_i32(),
