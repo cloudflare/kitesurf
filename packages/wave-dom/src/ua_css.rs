@@ -75,6 +75,20 @@ td, th { display: table-cell; padding: 1px; vertical-align: inherit; }
 th { font-weight: bold; text-align: center; }
 button, input, select, textarea { display: inline-block; }
 button, select { box-sizing: border-box; }
+select:is([multiple], [size]:not([size="0"], [size="1"])) {
+    overflow: auto;
+    font: 13.3333px Arial, sans-serif;
+    border: 1px solid gray;
+}
+select:is([multiple], [size]:not([size="0"], [size="1"])) option {
+    display: block;
+    white-space: pre;
+    padding: 0 2px 1px;
+}
+select:is([multiple], [size]:not([size="0"], [size="1"])) option:checked { background-color: #cecece; }
+select:is([multiple], [size]:not([size="0"], [size="1"])):focus option:checked { background-color: #1967d2; color: white; }
+select:is([multiple], [size]:not([size="0"], [size="1"])) optgroup { display: block; }
+select:is([multiple], [size]:not([size="0"], [size="1"])) hr { border: none; margin: 0.5em 0 0; }
 input, textarea { box-sizing: content-box; }
 input[type="button" i], input[type="submit" i], input[type="reset" i] {
     box-sizing: border-box;

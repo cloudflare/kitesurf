@@ -303,7 +303,21 @@ impl Builder<'_> {
         let Some(el) = self.doc.element(node) else {
             return;
         };
-        let style = self.element_style(node, el);
+        let mut style = self.element_style(node, el);
+        let rows = listbox_rows(self.doc, node, el);
+        if let Some(rows) = rows {
+            let base = self.tree.style_by_id(style);
+            if base.height.is_auto() {
+                let mut listbox = base.clone();
+                let line = base.line_height.unwrap_or(base.font_size * 1.2);
+                let mut height = (line + 1.0) * rows as f32;
+                if base.box_sizing == crate::style_extract::BoxSizing::BorderBox {
+                    height += base.border[0] + base.border[2];
+                }
+                listbox.height = LengthPctAuto::Px(height);
+                style = self.tree.push_style(listbox);
+            }
+        }
         let display = self.tree.style_by_id(style).display;
         if display == DisplayMode::None {
             return;
@@ -319,7 +333,7 @@ impl Builder<'_> {
         let kind = if style_data.is_inline_list_item() {
             BoxKind::Inline
         } else {
-            let Some(kind) = box_kind_for_element(el, display) else {
+            let Some(kind) = box_kind_for_element(el, display, rows.is_some()) else {
                 return;
             };
             kind
@@ -1346,8 +1360,20 @@ fn default_display_for_element(el: &ElementData) -> DisplayMode {
     }
 }
 
-fn box_kind_for_element(el: &ElementData, display: DisplayMode) -> Option<BoxKind> {
-    if is_replaced_tag(el) {
+fn listbox_rows(doc: &Document, node: NodeId, el: &ElementData) -> Option<u32> {
+    if &*el.local_name != "select" {
+        return None;
+    }
+    let multiple = doc.attr(node, &LocalName::from("multiple")).is_some();
+    let size = parse_html_integer(
+        doc.attr(node, &LocalName::from("size")),
+        if multiple { 4 } else { 1 },
+    );
+    (multiple || size > 1).then_some(size)
+}
+
+fn box_kind_for_element(el: &ElementData, display: DisplayMode, listbox: bool) -> Option<BoxKind> {
+    if !listbox && is_replaced_tag(el) {
         return Some(BoxKind::Replaced);
     }
     BoxKind::from_display(display)

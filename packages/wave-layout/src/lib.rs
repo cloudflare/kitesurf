@@ -131,7 +131,7 @@ fn has_dirty_form_control(doc: &Document) -> bool {
         doc.is_layout_dirty(node)
             && doc
                 .element(node)
-                .is_some_and(|el| matches!(&*el.local_name, "input" | "textarea"))
+                .is_some_and(|el| matches!(&*el.local_name, "input" | "textarea" | "select"))
     })
 }
 
@@ -1735,6 +1735,24 @@ mod tests {
         let f = rect_of(&doc, &engine, "f");
         close(f.width, 40.0);
         close(f.height, 10.0);
+    }
+
+    #[test]
+    fn select_listboxes_lay_out_option_rows_and_separators() {
+        let (doc, engine) = layout_html(
+            r#"<!doctype html><select id="s" size="4"><option id="a">A</option>
+            <hr><option id="b">B</option><option id="c">C</option></select>
+            <select id="menu"><option id="hidden">A</option></select>"#,
+        );
+        let a = rect_of(&doc, &engine, "a");
+        let b = rect_of(&doc, &engine, "b");
+        let c = rect_of(&doc, &engine, "c");
+        assert!(a.height > 0.0);
+        assert!(b.y - a.y > c.y - b.y);
+        assert!(rect_of(&doc, &engine, "s").height >= 4.0 * a.height);
+        assert!(engine
+            .bounding_client_rect(node_id(&doc, "hidden"))
+            .is_none());
     }
 
     #[test]
