@@ -903,7 +903,12 @@ fn run_ext(
             let argc = usize::from(frame.argc);
             let mut values = Vec::new();
             for index in leading..argc {
-                values.push(read_reg(vm, base, (index + 1) as u8));
+                let value = vm
+                    .regs
+                    .get(base + index + 1)
+                    .copied()
+                    .unwrap_or(Value::UNDEFINED);
+                values.push(value);
             }
             let value = iter::array_from_values(vm, &values);
             set_dest(vm, base + usize::from(args.reg0()), value);

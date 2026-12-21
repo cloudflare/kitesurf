@@ -93,3 +93,20 @@ fn narrow_caller_call_forms_are_unchanged() {
     );
     assert_eq!(eval(&source), "13|5|22|17|2|2|23|25|99");
 }
+
+#[test]
+fn rest_params_preserves_arguments_beyond_255() {
+    let source = "(() => { \
+        function sum(...xs) { let s = 0; for (let i = 0; i < xs.length; i++) s += xs[i]; return s; } \
+        const args = []; for (let i = 1; i <= 1000; i++) args.push(i); \
+        return String(sum(...args)); })()";
+    assert_eq!(eval(source), "500500");
+}
+
+#[test]
+fn promise_internal_fields_are_non_enumerable() {
+    let source = "(() => { \
+        const p = Promise.resolve(1); \
+        return [Object.keys(p).length, JSON.stringify(p)].join('|'); })()";
+    assert_eq!(eval(source), "0|{}");
+}

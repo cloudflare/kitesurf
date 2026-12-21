@@ -120,11 +120,15 @@ const PROMISE_PRELUDE: &str = r#"(function() {
       catch (error) { onReject(error); }
     });
   }
+  var defProp = Object.defineProperty;
   function initPromise(executor) {
     if (!isCallable(executor)) { throw new TypeError("Promise executor is not a function"); }
     var p = Object.create(Promise.prototype);
-    p.__ks_state = 0; p.__ks_value = undefined; p.__ks_handlers = [];
-    p.__ks_handled = false; p.__ks_reported = false;
+    defProp(p, "__ks_state", { value: 0, writable: true, enumerable: false, configurable: false });
+    defProp(p, "__ks_value", { value: undefined, writable: true, enumerable: false, configurable: false });
+    defProp(p, "__ks_handlers", { value: [], writable: true, enumerable: false, configurable: false });
+    defProp(p, "__ks_handled", { value: false, writable: true, enumerable: false, configurable: false });
+    defProp(p, "__ks_reported", { value: false, writable: true, enumerable: false, configurable: false });
     var done = false;
     var resolve = initFn((value) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } if (done) { return; } done = true; resolvePromise(p, value); }, "", 1);
     var reject = initFn((reason) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } if (done) { return; } done = true; settle(p, 2, reason); }, "", 1);
