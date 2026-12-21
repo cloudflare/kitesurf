@@ -117,7 +117,6 @@ export interface BuildDocumentOpts {
   formsAllowed?: boolean;
   /** The document may navigate the top-level frame, because its sandbox allows it. */
   topNavigationAllowed?: boolean;
-  doctypeMarker?: string | null;
   /** The response media type without parameters, or "text/html" when unknown. */
   contentType?: string;
   /** The parser's mode for the source: quirks only without a doctype in HTML. */

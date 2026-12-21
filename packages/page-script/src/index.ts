@@ -4280,9 +4280,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       blankDocument || docContentType !== "text/html" || doctypeInfo !== null
         ? "CSS1Compat"
         : "BackCompat";
-    const marker = sourceDoctype
-      ? `__kitesurf_doctype_${Math.random().toString(36).slice(2)}__`
-      : null;
     const initialViewportW =
       navigateOptions &&
       typeof navigateOptions.viewportWidth === "number" &&
@@ -4297,8 +4294,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         : undefined;
     const navigateDom = DomHandle.scriptedUtf8(
       source.utf8,
-      sourceDoctype?.utf8End ?? 0,
-      marker ? `<!--${marker}-->` : "",
+      0,
+      "",
       safeUrl,
       initialViewportW,
       initialViewportH,
@@ -4314,8 +4311,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     if (!fontDeferActive()) {
       demandFacesForScriptText(navigateDom);
     }
-    state.sourceDoctype =
-      sourceDoctype && marker ? { markup: unsharedString(sourceDoctype.markup), marker } : null;
+    state.sourceDoctype = sourceDoctype ? unsharedString(sourceDoctype.markup) : null;
     if (
       navigateOptions &&
       typeof navigateOptions.viewportWidth === "number" &&
@@ -4368,7 +4364,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         opaqueOrigin: !state.sandbox.sameOrigin,
         formsAllowed: state.sandbox.forms,
         topNavigationAllowed: state.sandbox.topNavigation,
-        doctypeMarker: marker,
         contentType: docContentType,
         compatMode,
         doctypeInfo,
@@ -6839,11 +6834,16 @@ function queryDomOuterHTML(
   queryArgs: Record<string, unknown>,
 ): QueryDomResult<"getOuterHTML"> {
   const id = numericNodeId(queryArgs) ?? 0;
-  const { marker, doctype } = outerHtmlMarkup(id, queryArgs);
+  const doctype =
+    id === 0 &&
+    queryArgs.includeDoctype === true &&
+    state.document?.doctype?.parentNode === state.document
+      ? (state.sourceDoctype ?? "")
+      : "";
   // Let a serialization failure reach the CDP caller; empty output reads as an empty page.
   const dom = pageState.dom;
   // The live stream is the default; `snapshot` serializes one tree before streaming it.
-  const stream = queryArgs.snapshot === true ? undefined : dom.outerHTMLStream(id, marker, doctype);
+  const stream = queryArgs.snapshot === true ? undefined : dom.outerHTMLStream(id, "", doctype);
   if (stream) {
     return outerHtmlResult(stream, () => {
       // A navigate or unload frees `dom`, and this stream is pulled long after the read returns.
@@ -6853,21 +6853,8 @@ function queryDomOuterHTML(
       return stream.nextChunk(dom, OUTER_HTML_CHUNK_BYTES);
     });
   }
-  const bytes = dom.outerHTMLBytes(id, marker, doctype);
+  const bytes = dom.outerHTMLBytes(id, "", doctype);
   return outerHtmlResult(bytes, () => bytes.nextChunk(OUTER_HTML_CHUNK_BYTES));
-}
-
-/** The synthetic doctype marker to strip, and the source doctype to restore, for this read. */
-function outerHtmlMarkup(
-  id: number,
-  queryArgs: Record<string, unknown>,
-): { marker: string; doctype: string } {
-  const sourceDoctype =
-    state.document?.doctype?.parentNode === state.document ? state.sourceDoctype : null;
-  const marker = id === 0 && state.sourceDoctype ? `<!--${state.sourceDoctype.marker}-->` : "";
-  const doctype =
-    id === 0 && queryArgs.includeDoctype === true && sourceDoctype ? sourceDoctype.markup : "";
-  return { marker, doctype };
 }
 
 function outerHtmlResult(

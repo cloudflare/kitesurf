@@ -352,6 +352,7 @@ enum HtmlForm {
 struct HtmlContext<'a> {
     doc: &'a Document,
     form: HtmlForm,
+    doctype: &'a str,
     scripting: bool,
     templates: &'a TemplateContents,
     // getHTML's shadow roots to write as declarative `<template shadowrootmode>` children.
@@ -681,6 +682,7 @@ fn write_node_open<'a, S: HtmlSink>(
         Some(NodeKind::Document) | Some(NodeKind::ShadowRoot) => {
             push_children(doc, node, false, stack);
         }
+        Some(NodeKind::DocumentType) => out.push_str(cx.doctype),
         Some(NodeKind::Comment) => {
             out.push_str("<!--");
             out.push_str(doc.text(node).unwrap_or(""));
@@ -1033,6 +1035,7 @@ impl StreamSink {
 #[wasm_bindgen]
 pub struct OuterHtmlStream {
     stack: Vec<StreamStep>,
+    doctype: String,
     scripting: bool,
     sink: StreamSink,
     expected_hash: u64,
@@ -1061,6 +1064,7 @@ impl OuterHtmlStream {
                     let cx = HtmlContext {
                         doc,
                         form: HtmlForm::Markup,
+                        doctype: &self.doctype,
                         scripting: self.scripting,
                         templates,
                         shadow_roots: None,
@@ -1191,9 +1195,11 @@ impl DomHandle {
         let key = output_hash_key().ok()?;
         let mut probe = Probe::new(marker, key);
         let templates = self.template_contents.borrow();
+        let native_doctype = if marker.is_empty() { doctype } else { "" };
         let cx = HtmlContext {
             doc: &doc,
             form: HtmlForm::Markup,
+            doctype: native_doctype,
             scripting: self.scripting,
             templates: &templates,
             shadow_roots: None,
@@ -1205,6 +1211,7 @@ impl DomHandle {
         let len = probe.len - cut + insert.len();
         Some(OuterHtmlStream {
             stack: vec![StreamStep::Open(internal_id)],
+            doctype: native_doctype.to_owned(),
             scripting: self.scripting,
             sink: StreamSink {
                 pending: Vec::new(),
@@ -1740,6 +1747,7 @@ impl DomHandle {
         let cx = HtmlContext {
             doc: &doc,
             form,
+            doctype: "",
             scripting,
             templates: &templates,
             shadow_roots: None,
@@ -1753,9 +1761,8 @@ impl DomHandle {
         )
     }
 
-    /// `outerHTML` as UTF-8 that JS reads in chunks, so the page never holds a whole copy.
-    /// When `marker` is not empty, its first occurrence is removed; `doctype` (if not empty) is
-    /// inserted there unless the rest already starts with a doctype after spaces and comments.
+    /// Only the caller knows the source spelling of the doctype. Without a legacy marker,
+    /// its position comes from the native DocumentType, including any preceding comments.
     #[wasm_bindgen(js_name = "outerHTMLBytes")]
     pub fn outer_html_bytes(&self, node_id: u32, marker: &str, doctype: &str) -> OuterHtmlBytes {
         OuterHtmlBytes::from_vec(self.outer_html_utf8(node_id, marker, doctype))
@@ -1777,6 +1784,7 @@ impl DomHandle {
         let cx = HtmlContext {
             doc: &doc,
             form: HtmlForm::Markup,
+            doctype: if marker.is_empty() { doctype } else { "" },
             scripting: self.scripting,
             templates: &templates,
             shadow_roots: None,
@@ -1786,7 +1794,7 @@ impl DomHandle {
             internal_id,
             write_node_outer_html,
             write_node_outer_html,
-            doctype.len(),
+            if marker.is_empty() { 0 } else { doctype.len() },
         );
         drop(doc);
         if !marker.is_empty() {
@@ -1825,6 +1833,7 @@ impl DomHandle {
         let cx = HtmlContext {
             doc: &doc,
             form: HtmlForm::Markup,
+            doctype: "",
             scripting,
             templates: &templates,
             shadow_roots: None,
@@ -1861,6 +1870,7 @@ impl DomHandle {
         let cx = HtmlContext {
             doc: &doc,
             form: HtmlForm::Markup,
+            doctype: "",
             scripting: self.scripting && !scriptless,
             templates: &templates,
             shadow_roots: Some(&shadow_roots),
