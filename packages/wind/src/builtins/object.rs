@@ -169,6 +169,7 @@ pub(crate) fn own_keys(vm: &mut Vm, id: ObjectId) -> Vec<KeyKind> {
             ElementsKind::Empty => {}
         }
     }
+    indices.extend(0..crate::builtins::reflect::own_index_count(vm, id).unwrap_or(0));
     let atoms: Vec<Atom> = if h.shape == ShapeId::DICT {
         vm.heap.dicts.get_raw(h.aux).map(|d| d.iter().map(|e| e.atom).collect()).unwrap_or_default()
     } else {
@@ -206,7 +207,7 @@ fn own_key_entry(vm: &mut Vm, id: ObjectId, key: KeyKind) -> Option<OwnEntry> {
     match key {
         KeyKind::Index(index) => {
             let h = vm.heap.header(id);
-            if let Some(value) = element_value(vm, id, index) { return Some(OwnEntry { flags: index_flags(h), value, setter: Value::UNDEFINED }); }
+            if let Some(value) = element_value(vm, id, index).or_else(|| crate::vm::typed_array_get(vm, id, index)) { return Some(OwnEntry { flags: index_flags(h), value, setter: Value::UNDEFINED }); }
             let atom = index_atom(vm, index);
             own_entry(vm, id, atom)
         }

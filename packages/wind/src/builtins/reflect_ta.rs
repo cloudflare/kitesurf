@@ -81,7 +81,7 @@ pub(super) fn define_own(
 }
 
 /// Returns the number of integer index keys, or `None` for non-indexed objects.
-pub(super) fn own_index_count(vm: &Vm, id: ObjectId) -> Option<u32> {
+pub(crate) fn own_index_count(vm: &Vm, id: ObjectId) -> Option<u32> {
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::TypedArray {
         return None;

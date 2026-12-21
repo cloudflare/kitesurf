@@ -82,6 +82,51 @@ fn run(source: &str) -> String {
 }
 
 #[test]
+fn object_statics_list_typed_array_indices() {
+    for (source, expected) in [
+        ("Object.keys(new Uint8Array([7, 8])).join()", "0,1"),
+        ("Object.values(new Uint8Array([7, 8])).join()", "7,8"),
+        ("Object.entries(new Uint8Array([7])).join()", "0,7"),
+        (
+            "let a = new Uint8Array(1); a.x = 1; Object.keys(a).join()",
+            "0,x",
+        ),
+        (
+            "Object.getOwnPropertyNames(new Uint8Array(2)).join()",
+            "0,1",
+        ),
+        ("JSON.stringify({ ...new Uint8Array([7]) })", r#"{"0":7}"#),
+        ("Object.assign([], new Uint8Array([7, 8])).join()", "7,8"),
+        ("Object.keys(new DataView(new ArrayBuffer(2))).length", "0"),
+        ("Object.keys(new Uint8Array(0)).length", "0"),
+    ] {
+        let actual = crate::eval_fresh(source).map_err(|error| error.to_string());
+        assert_eq!(actual.as_deref(), Ok(expected), "{source}");
+    }
+    let detached = "let b = new ArrayBuffer(2), a = new Uint8Array(b); b.transfer(); \
+        Object.keys(a).length";
+    assert_eq!(crate::eval_fresh(detached).unwrap(), "0");
+}
+
+#[test]
+fn for_in_visits_typed_array_indices() {
+    let keys = "let n = []; for (const k in a) n.push(k); n.join()";
+    for (setup, expected) in [
+        ("let a = new Int16Array(2);", "0,1"),
+        ("let a = new Uint8Array(2); a.x = 1;", "0,1,x"),
+        ("let a = new Uint8Array(0);", ""),
+        ("let a = new DataView(new ArrayBuffer(2));", ""),
+        (
+            "let b = new ArrayBuffer(2), a = new Uint8Array(b); b.transfer();",
+            "",
+        ),
+    ] {
+        let source = format!("{setup} {keys}");
+        assert_eq!(crate::eval_fresh(&source).unwrap(), expected, "{setup}");
+    }
+}
+
+#[test]
 fn array_length_survives_dictionary_storage() {
     for (setup, expected) in [
         ("a.x = 1; a.y = 2; delete a.x;", "3,3,3"),

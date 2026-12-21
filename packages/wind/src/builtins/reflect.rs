@@ -25,6 +25,7 @@ use super::{FALSE, R, TRUE, arg, fresh_object, make_array_owned, method, sval, w
 
 #[path = "reflect_ta.rs"]
 mod reflect_ta;
+pub(crate) use reflect_ta::own_index_count;
 
 fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)

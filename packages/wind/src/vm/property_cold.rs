@@ -880,6 +880,10 @@ pub fn get_own_property_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: 
         normalize_proxy(vm, id, header); let atom = if let Ok(atom) = super::ops::value_to_atom(vm, host, key) { atom } else { return Ok(None); }; return proxy::proxy_get_own_property_descriptor(vm, host, id, atom);
     }
     let atom = super::ops::value_to_atom(vm, host, key)?; let header = super::observe_closure_meta(vm, id, header, atom);
+    if header.kind == ObjectKind::TypedArray && is_integer_indexed(vm, id) && let Some(index) = canonical_numeric_index(vm, atom) {
+        let value = if typed_numeric_index_valid(vm, id, index) { typed_array_get(vm, id, index as u32) } else { None };
+        return Ok(value.map(|value| PropDesc::data(value, true, true, true)));
+    }
     if header.kind == ObjectKind::Closure && atom_text_is(vm, atom, "prototype") && !closure_has_prototype(vm, header) { return Ok(None); }
     if let Some(value) = dense_element(vm, header, atom) { let flags = element_flags(header); return Ok(Some(PropDesc::data(value, flags.is_writable(), flags.contains(PropertyFlags::ENUMERABLE), flags.contains(PropertyFlags::CONFIGURABLE)))); }
     if header.shape == ShapeId::DICT {
