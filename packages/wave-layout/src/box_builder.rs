@@ -489,6 +489,7 @@ impl Builder<'_> {
             | BoxKind::TableHeaderGroup
             | BoxKind::TableFooterGroup => self.fixup_table_children(mark, style, kind),
             BoxKind::TableRow => self.fixup_row_children(mark, style),
+            BoxKind::TableColumnGroup => {}
             _ => self.wrap_orphan_table_children(mark, style),
         }
         if is_block_container(kind) {
@@ -619,23 +620,96 @@ impl Builder<'_> {
     }
 
     fn wrap_orphan_table_children(&mut self, mark: usize, style: StyleId) {
-        let mut i = mark;
-        while i < self.child_stack.len() {
-            let child = self.child_stack[i];
-            if self.is_orphan_table_internal(child) {
-                let table = self.alloc_anonymous(BoxKind::Table, style);
-                let content = if matches!(self.box_kind(child), Some(BoxKind::TableCell)) {
-                    let row = self.alloc_anonymous(BoxKind::TableRow, style);
-                    self.tree.append_child(row, child);
-                    row
-                } else {
-                    child
-                };
-                self.tree.append_child(table, content);
-                self.child_stack[i] = self.wrap_box(table, BoxKind::AnonymousTableWrapper, style);
-            }
-            i += 1;
+        let has_orphans = self.child_stack[mark..]
+            .iter()
+            .any(|&child| self.is_orphan_table_internal(child));
+        if !has_orphans {
+            return;
         }
+        let inline_parent = matches!(self.tree.style_by_id(style).display, DisplayMode::Inline);
+        let children: Vec<BoxId> = self.child_stack[mark..].to_vec();
+        let mut out = Vec::with_capacity(children.len());
+        let mut i = 0usize;
+        while i < children.len() {
+            let child = children[i];
+            if self.is_ignorable_table_whitespace(child) {
+                i += 1;
+                continue;
+            }
+            if !self.is_orphan_table_internal(child) {
+                out.push(child);
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < children.len() {
+                let next = children[i];
+                if self.is_orphan_table_internal(next) || self.is_ignorable_table_whitespace(next) {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let display = if inline_parent {
+                DisplayMode::InlineTable
+            } else {
+                DisplayMode::Table
+            };
+            let table = self.alloc_anonymous_display(BoxKind::Table, style, display);
+            self.append_orphan_table_items(&children[start..i], table, style);
+            let wrapper = self.wrap_box(table, BoxKind::AnonymousTableWrapper, style);
+            out.push(wrapper);
+        }
+        self.child_stack.truncate(mark);
+        self.child_stack.extend(out);
+    }
+
+    fn append_orphan_table_items(&mut self, items: &[BoxId], table: BoxId, style: StyleId) {
+        let mut j = 0usize;
+        while j < items.len() {
+            let item = items[j];
+            if self.is_ignorable_table_whitespace(item) {
+                j += 1;
+                continue;
+            }
+            if !matches!(self.box_kind(item), Some(BoxKind::TableCell)) {
+                self.tree.append_child(table, item);
+                j += 1;
+                continue;
+            }
+            let row = self.alloc_anonymous(BoxKind::TableRow, style);
+            while j < items.len() {
+                let cell = items[j];
+                if self.is_ignorable_table_whitespace(cell) {
+                    j += 1;
+                    continue;
+                }
+                if !matches!(self.box_kind(cell), Some(BoxKind::TableCell)) {
+                    break;
+                }
+                self.tree.append_child(row, cell);
+                j += 1;
+            }
+            self.tree.append_child(table, row);
+        }
+    }
+
+    fn is_ignorable_table_whitespace(&self, id: BoxId) -> bool {
+        let Some(node) = self.tree.get(id) else {
+            return false;
+        };
+        if node.kind != BoxKind::Text {
+            return false;
+        }
+        let Some(node_id) = node.node_id else {
+            return false;
+        };
+        self.doc.text(node_id).is_some_and(|text| {
+            !text.is_empty()
+                && text
+                    .bytes()
+                    .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0C))
+        })
     }
 
     fn is_orphan_table_internal(&self, id: BoxId) -> bool {
@@ -647,6 +721,8 @@ impl Builder<'_> {
                     | BoxKind::TableFooterGroup
                     | BoxKind::TableRow
                     | BoxKind::TableCell
+                    | BoxKind::TableColumn
+                    | BoxKind::TableColumnGroup
                     | BoxKind::TableCaption
             )
         )
@@ -988,6 +1064,7 @@ impl Builder<'_> {
             content_text: None,
             content_pieces: pieces,
             content_none: false,
+            grid: None,
         }));
         style
     }
@@ -1008,6 +1085,7 @@ impl Builder<'_> {
             content_text: None,
             content_pieces: Box::new([]),
             content_none: false,
+            grid: None,
         }));
         self.tree.push_style(style)
     }
@@ -1028,6 +1106,7 @@ impl Builder<'_> {
             content_text: None,
             content_pieces: Box::new([]),
             content_none: false,
+            grid: None,
         }));
         self.tree.push_style(style)
     }
@@ -1043,12 +1122,25 @@ impl Builder<'_> {
             BoxKind::TableCell => DisplayMode::TableCell,
             _ => DisplayMode::Block,
         };
+        self.alloc_anonymous_display(kind, base_style, display)
+    }
+
+    fn alloc_anonymous_display(
+        &mut self,
+        kind: BoxKind,
+        base_style: StyleId,
+        display: DisplayMode,
+    ) -> BoxId {
         let style_id = if let Some(&cached) = self.anonymous_style_cache.get(&(base_style, display))
         {
             cached
         } else {
-            let style =
-                BoxStyle::inherited_for_anonymous(self.tree.style_by_id(base_style), display);
+            let parent = self.tree.style_by_id(base_style);
+            let mut style = BoxStyle::inherited_for_anonymous(parent, display);
+            if kind == BoxKind::Table {
+                style.border_collapse = parent.border_collapse;
+                style.border_spacing = parent.border_spacing;
+            }
             let id = self.tree.push_style(style);
             self.anonymous_style_cache.insert((base_style, display), id);
             id
@@ -1109,7 +1201,7 @@ fn is_replaced_tag(el: &ElementData) -> bool {
     let name: &str = &el.local_name;
     matches!(
         name,
-        "img" | "svg" | "canvas" | "iframe" | "input" | "textarea" | "select"
+        "img" | "svg" | "canvas" | "video" | "iframe" | "input" | "textarea" | "select"
     )
 }
 

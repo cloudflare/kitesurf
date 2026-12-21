@@ -27,13 +27,13 @@ use style::values::computed::{
     Contain, Content, ContentItem, DirectionProperty, Display as StyloDisplay, FlexBasis,
     FlexDirection as StyloFlexDirection, FlexWrap as StyloFlexWrap, Float, FontFamily, FontKerning,
     FontStyle as StyloFontStyle, FontVariantLigatures, GridAutoFlow, GridLine as StyloGridLine,
-    GridTemplateComponent, Image, ImplicitGridTracks, Inset, Isolation, Length, LengthPercentage,
-    LineBreak as StyloLineBreak, LineClamp, LineHeight, ListStylePosition, Margin, MaxSize,
-    NonNegativeLengthOrNumber, Overflow as StyloOverflow, OverflowWrap as StyloOverflowWrap,
-    Perspective, PointerEvents, PositionProperty, Rotate, Scale, Size,
-    TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextWrapMode,
-    TrackList as StyloTrackList, TransformOperation, Translate, Visibility, WhiteSpaceCollapse,
-    WillChange, WordBreak as StyloWordBreak, WritingModeProperty, ZIndex,
+    GridTemplateAreas, GridTemplateComponent, Image, ImplicitGridTracks, Inset, Isolation, Length,
+    LengthPercentage, LineBreak as StyloLineBreak, LineClamp, LineHeight, ListStylePosition,
+    Margin, MaxSize, NonNegativeLengthOrNumber, Overflow as StyloOverflow,
+    OverflowWrap as StyloOverflowWrap, Perspective, PointerEvents, PositionProperty, Rotate, Scale,
+    Size, TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextTransform,
+    TextWrapMode, TrackList as StyloTrackList, TransformOperation, Translate, Visibility,
+    WhiteSpaceCollapse, WillChange, WordBreak as StyloWordBreak, WritingModeProperty, ZIndex,
 };
 use style::values::computed::basic_shape::ClipPath;
 use style::values::generics::box_::BaselineShiftKeyword;
@@ -42,6 +42,9 @@ use style::values::generics::grid::{
 };
 use style::values::generics::position::PreferredRatio;
 use style::values::specified::align::AlignFlags;
+use style::values::specified::text::TextOverflowSide;
+use style::values::CustomIdent;
+use style::OwnedSlice;
 use style::values::specified::box_::{DisplayInside, DisplayOutside, WillChangeBits};
 
 use crate::geometry::{Direction, WritingMode};
@@ -121,6 +124,21 @@ pub const FLAG_ASPECT_RATIO_AUTO: u32 = 1 << 13;
 pub const FLAG_INLINE_LIST_ITEM: u32 = 1 << 14;
 pub const FLAG_ORIGINAL_INLINE_LEVEL: u32 = 1 << 15;
 pub const FLAG_IS_SIZE_CONTAINER: u32 = 1 << 16;
+pub const FLAG_SAFE_ALIGN_ITEMS: u32 = 1 << 17;
+pub const FLAG_SAFE_ALIGN_SELF: u32 = 1 << 18;
+pub const FLAG_SAFE_ALIGN_CONTENT: u32 = 1 << 19;
+pub const FLAG_SAFE_JUSTIFY_CONTENT: u32 = 1 << 20;
+pub const FLAG_SAFE_JUSTIFY_ITEMS: u32 = 1 << 21;
+pub const FLAG_SAFE_JUSTIFY_SELF: u32 = 1 << 22;
+pub const FLAG_TEXT_TRANSFORM_UPPERCASE: u32 = 1 << 23;
+pub const FLAG_TEXT_TRANSFORM_LOWERCASE: u32 = 1 << 24;
+pub const FLAG_TEXT_TRANSFORM_CAPITALIZE: u32 = 1 << 25;
+pub const FLAG_TEXT_TRANSFORM_FULL_WIDTH: u32 = 1 << 26;
+pub const FLAG_TEXT_OVERFLOW_ELLIPSIS: u32 = 1 << 27;
+const INHERITED_TEXT_TRANSFORM_FLAGS: u32 = FLAG_TEXT_TRANSFORM_UPPERCASE
+    | FLAG_TEXT_TRANSFORM_LOWERCASE
+    | FLAG_TEXT_TRANSFORM_CAPITALIZE
+    | FLAG_TEXT_TRANSFORM_FULL_WIDTH;
 
 /// Length or percentage resolved against an optional percentage basis.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -289,6 +307,48 @@ pub enum ContentPiece {
     NoCloseQuote,
 }
 
+/// One named grid area, with 1-based start/end line ranges.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridArea {
+    pub name: String,
+    pub col_start: u32,
+    pub col_end: u32,
+    pub row_start: u32,
+    pub row_end: u32,
+}
+
+/// Line names for one grid axis, kept per repeat group until expanded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridLineNameList {
+    pub auto_repeat: bool,
+    pub auto_fit: bool,
+    pub before: Vec<Vec<String>>,
+    pub repeated: Vec<Vec<String>>,
+    pub after: Vec<Vec<String>>,
+}
+
+/// A named grid line placement with an optional occurrence number or span.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedGridLine {
+    pub name: String,
+    pub line_num: i16,
+    pub is_span: bool,
+}
+
+/// Cold grid metadata kept out of line to keep [`BoxStyle`] small.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridRareStyle {
+    pub col_names: GridLineNameList,
+    pub row_names: GridLineNameList,
+    pub areas: Vec<GridArea>,
+    pub auto_columns: Vec<TrackSize>,
+    pub auto_rows: Vec<TrackSize>,
+    pub col_start: Option<NamedGridLine>,
+    pub col_end: Option<NamedGridLine>,
+    pub row_start: Option<NamedGridLine>,
+    pub row_end: Option<NamedGridLine>,
+}
+
 /// Cold style fields stored out of line so [`BoxStyle`] stays compact and cheap to clone.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RareBoxStyle {
@@ -297,6 +357,7 @@ pub struct RareBoxStyle {
     pub content_text: Option<String>,
     pub content_pieces: Box<[ContentPiece]>,
     pub content_none: bool,
+    pub grid: Option<Box<GridRareStyle>>,
 }
 
 /// Deferred transform coefficients in border-box width and height.
@@ -618,6 +679,78 @@ impl BoxStyle {
         self.rare.as_ref().is_some_and(|rare| rare.content_none)
     }
 
+    /// Whether `align-items` specified the `safe` overflow keyword.
+    #[inline]
+    pub fn align_items_safe(&self) -> bool {
+        self.flag(FLAG_SAFE_ALIGN_ITEMS)
+    }
+
+    /// Whether `align-self` specified the `safe` overflow keyword.
+    #[inline]
+    pub fn align_self_safe(&self) -> bool {
+        self.flag(FLAG_SAFE_ALIGN_SELF)
+    }
+
+    /// Whether `align-content` specified the `safe` overflow keyword.
+    #[inline]
+    pub fn align_content_safe(&self) -> bool {
+        self.flag(FLAG_SAFE_ALIGN_CONTENT)
+    }
+
+    /// Whether `justify-content` specified the `safe` overflow keyword.
+    #[inline]
+    pub fn justify_content_safe(&self) -> bool {
+        self.flag(FLAG_SAFE_JUSTIFY_CONTENT)
+    }
+
+    /// Whether `justify-items` specified the `safe` overflow keyword.
+    #[inline]
+    pub fn justify_items_safe(&self) -> bool {
+        self.flag(FLAG_SAFE_JUSTIFY_ITEMS)
+    }
+
+    /// Whether `justify-self` specified the `safe` overflow keyword.
+    #[inline]
+    pub fn justify_self_safe(&self) -> bool {
+        self.flag(FLAG_SAFE_JUSTIFY_SELF)
+    }
+
+    /// Cold grid metadata when present.
+    #[inline]
+    pub fn grid_rare(&self) -> Option<&GridRareStyle> {
+        self.rare.as_ref().and_then(|rare| rare.grid.as_deref())
+    }
+
+    /// Whether `text-transform` requests uppercase mapping.
+    #[inline]
+    pub fn text_transform_uppercase(&self) -> bool {
+        self.flag(FLAG_TEXT_TRANSFORM_UPPERCASE)
+    }
+
+    /// Whether `text-transform` requests lowercase mapping.
+    #[inline]
+    pub fn text_transform_lowercase(&self) -> bool {
+        self.flag(FLAG_TEXT_TRANSFORM_LOWERCASE)
+    }
+
+    /// Whether `text-transform` requests titlecase per word.
+    #[inline]
+    pub fn text_transform_capitalize(&self) -> bool {
+        self.flag(FLAG_TEXT_TRANSFORM_CAPITALIZE)
+    }
+
+    /// Whether `text-transform` requests full-width mapping.
+    #[inline]
+    pub fn text_transform_full_width(&self) -> bool {
+        self.flag(FLAG_TEXT_TRANSFORM_FULL_WIDTH)
+    }
+
+    /// Whether a clipped single-line block truncates with an ellipsis.
+    #[inline]
+    pub fn text_overflow_ellipsis(&self) -> bool {
+        self.flag(FLAG_TEXT_OVERFLOW_ELLIPSIS)
+    }
+
     /// Return this style with `content: none` recorded.
     pub fn with_content_none(mut self) -> Self {
         let mut rare = self.rare.as_deref().cloned().unwrap_or(RareBoxStyle {
@@ -626,6 +759,7 @@ impl BoxStyle {
             content_text: None,
             content_pieces: Box::new([]),
             content_none: false,
+            grid: None,
         });
         rare.content_none = true;
         self.rare = Some(Arc::new(rare));
@@ -901,6 +1035,7 @@ impl BoxStyle {
             pointer_events_none: parent.pointer_events_none,
             list_style_type: parent.list_style_type,
             list_style_inside: parent.list_style_inside,
+            flags: parent.flags & INHERITED_TEXT_TRANSFORM_FLAGS,
             ..BoxStyle::default()
         }
     }
@@ -1278,6 +1413,62 @@ impl StyleHasher {
             self.content_piece(piece);
         }
         self.bool(rare.content_none);
+        match &rare.grid {
+            Some(grid) => {
+                self.u8(1);
+                self.grid_rare(grid);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    fn grid_rare(&mut self, grid: &GridRareStyle) {
+        self.line_names(&grid.col_names);
+        self.line_names(&grid.row_names);
+        self.u32(grid.areas.len() as u32);
+        for area in &grid.areas {
+            self.str(&area.name);
+            self.u32(area.col_start);
+            self.u32(area.col_end);
+            self.u32(area.row_start);
+            self.u32(area.row_end);
+        }
+        self.tracks(&grid.auto_columns);
+        self.tracks(&grid.auto_rows);
+        for line in [
+            &grid.col_start,
+            &grid.col_end,
+            &grid.row_start,
+            &grid.row_end,
+        ] {
+            match line {
+                Some(line) => {
+                    self.u8(1);
+                    self.str(&line.name);
+                    self.u32(line.line_num as u32);
+                    self.bool(line.is_span);
+                }
+                None => self.u8(0),
+            }
+        }
+    }
+
+    fn line_names(&mut self, value: &GridLineNameList) {
+        self.bool(value.auto_repeat);
+        self.bool(value.auto_fit);
+        self.name_groups(&value.before);
+        self.name_groups(&value.repeated);
+        self.name_groups(&value.after);
+    }
+
+    fn name_groups(&mut self, groups: &[Vec<String>]) {
+        self.u32(groups.len() as u32);
+        for group in groups {
+            self.u32(group.len() as u32);
+            for name in group {
+                self.str(name);
+            }
+        }
     }
 }
 
@@ -1411,6 +1602,67 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     {
         flags |= FLAG_ORIGINAL_INLINE_LEVEL;
     }
+    let align_items_flags = pos.align_items.0;
+    let align_self_flags = pos.align_self.0;
+    let align_content_flags = pos.align_content.primary();
+    let justify_content_flags = pos.justify_content.primary();
+    let justify_items_flags = (pos.justify_items.computed.0).0;
+    let justify_self_flags = pos.justify_self.0;
+    if align_items_flags.contains(AlignFlags::SAFE) {
+        flags |= FLAG_SAFE_ALIGN_ITEMS;
+    }
+    if align_self_flags.contains(AlignFlags::SAFE) {
+        flags |= FLAG_SAFE_ALIGN_SELF;
+    }
+    if align_content_flags.contains(AlignFlags::SAFE) {
+        flags |= FLAG_SAFE_ALIGN_CONTENT;
+    }
+    if justify_content_flags.contains(AlignFlags::SAFE) {
+        flags |= FLAG_SAFE_JUSTIFY_CONTENT;
+    }
+    if justify_items_flags.contains(AlignFlags::SAFE) {
+        flags |= FLAG_SAFE_JUSTIFY_ITEMS;
+    }
+    if justify_self_flags.contains(AlignFlags::SAFE) {
+        flags |= FLAG_SAFE_JUSTIFY_SELF;
+    }
+    let white_space_value = white_space_mode(text.white_space_collapse, text.text_wrap_mode);
+    if text.text_transform.contains(TextTransform::UPPERCASE) {
+        flags |= FLAG_TEXT_TRANSFORM_UPPERCASE;
+    } else if text.text_transform.contains(TextTransform::LOWERCASE) {
+        flags |= FLAG_TEXT_TRANSFORM_LOWERCASE;
+    } else if text.text_transform.contains(TextTransform::CAPITALIZE) {
+        flags |= FLAG_TEXT_TRANSFORM_CAPITALIZE;
+    }
+    if text.text_transform.contains(TextTransform::FULL_WIDTH) {
+        flags |= FLAG_TEXT_TRANSFORM_FULL_WIDTH;
+    }
+    let overflow_x_value = overflow_mode(*cv.get_overflow_x());
+    let text_overflow = &cv.get_text().text_overflow;
+    let ellipsis_end = if text_overflow.sides_are_logical || ltr {
+        matches!(&text_overflow.second, TextOverflowSide::Ellipsis)
+    } else {
+        matches!(&text_overflow.first, TextOverflowSide::Ellipsis)
+    };
+    if ellipsis_end
+        && !white_space_value.allows_wrap()
+        && !matches!(overflow_x_value, OverflowMode::Visible)
+    {
+        flags |= FLAG_TEXT_OVERFLOW_ELLIPSIS;
+    }
+    let auto_columns = implicit_tracks(&pos.grid_auto_columns);
+    let auto_rows = implicit_tracks(&pos.grid_auto_rows);
+    let grid_rare = build_grid_rare(
+        &pos.grid_template_columns,
+        &pos.grid_template_rows,
+        &pos.grid_template_areas,
+        auto_columns.clone(),
+        auto_rows.clone(),
+        &pos.grid_column_start,
+        &pos.grid_column_end,
+        &pos.grid_row_start,
+        &pos.grid_row_end,
+    );
     let reference_size = transform_reference_size(
         size_value(&pos.width),
         size_value(&pos.height),
@@ -1501,7 +1753,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || transform_origin_pct != [0.5, 0.5]
         || content_text.is_some()
         || !content_pieces.is_empty()
-        || content_none;
+        || content_none
+        || grid_rare.is_some();
     let rare = has_rare.then(|| {
         Arc::new(RareBoxStyle {
             transform,
@@ -1509,6 +1762,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             content_text,
             content_pieces,
             content_none,
+            grid: grid_rare,
         })
     });
     if let (Some(state), Some(rare_ref)) = (transform_state, rare.as_ref()) {
@@ -1542,7 +1796,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             inset_value(&pos.bottom),
             inset_value(&pos.left),
         ],
-        overflow_x: overflow_mode(*cv.get_overflow_x()),
+        overflow_x: overflow_x_value,
         overflow_y: overflow_mode(*cv.get_overflow_y()),
         z_index,
         opacity: effects.opacity,
@@ -1553,18 +1807,18 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         flex_grow: pos.flex_grow.0,
         flex_shrink: pos.flex_shrink.0,
         flex_basis: flex_basis(&pos.flex_basis),
-        align_items: align_value(pos.align_items.0),
-        align_self: align_value(pos.align_self.0),
-        align_content: align_value(pos.align_content.primary()),
-        justify_content: align_value(pos.justify_content.primary()),
-        justify_items: align_value((pos.justify_items.computed.0).0),
-        justify_self: align_value(pos.justify_self.0),
+        align_items: align_value(align_items_flags),
+        align_self: align_value(align_self_flags),
+        align_content: align_value(align_content_flags),
+        justify_content: align_value(justify_content_flags),
+        justify_items: align_value(justify_items_flags),
+        justify_self: align_value(justify_self_flags),
         row_gap: gap_length(&pos.row_gap),
         column_gap: gap_length(&pos.column_gap),
         grid_template_columns: grid_track_list(&pos.grid_template_columns),
         grid_template_rows: grid_track_list(&pos.grid_template_rows),
-        grid_auto_columns: first_implicit_track(&pos.grid_auto_columns),
-        grid_auto_rows: first_implicit_track(&pos.grid_auto_rows),
+        grid_auto_columns: auto_columns.first().cloned().unwrap_or(TrackSize::Auto),
+        grid_auto_rows: auto_rows.first().cloned().unwrap_or(TrackSize::Auto),
         grid_auto_flow_column: !pos.grid_auto_flow.contains(GridAutoFlow::ROW),
         grid_auto_flow_dense: pos.grid_auto_flow.contains(GridAutoFlow::DENSE),
         grid_column: (
@@ -1589,7 +1843,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         font_kerning: !matches!(font.font_kerning, FontKerning::None),
         font_ligatures: font_ligatures(font.font_variant_ligatures),
         text_align: text_align(*cv.get_text_align()),
-        white_space: white_space_mode(text.white_space_collapse, text.text_wrap_mode),
+        white_space: white_space_value,
         text_indent: length_pct(&text.text_indent.length),
         word_break: word_break(text.word_break),
         overflow_wrap: overflow_wrap(text.overflow_wrap),
@@ -2383,7 +2637,194 @@ fn push_track(
     }
 }
 
-map_fn!(first_implicit_track(value: &ImplicitGridTracks) -> TrackSize; _ => value.0.iter().next().map(track_size).unwrap_or(TrackSize::Auto));
+fn implicit_tracks(value: &ImplicitGridTracks) -> Vec<TrackSize> {
+    value.0.iter().map(track_size).collect()
+}
+
+fn merge_names(dst: &mut Vec<String>, src: &OwnedSlice<CustomIdent>) {
+    for ident in src.iter() {
+        dst.push(ident.0.to_string());
+    }
+}
+
+fn names_to_strings(names: &OwnedSlice<CustomIdent>) -> Vec<String> {
+    names.iter().map(|ident| ident.0.to_string()).collect()
+}
+
+#[cold]
+fn merge_first(target: &mut Vec<Vec<String>>, first: Option<&OwnedSlice<CustomIdent>>) {
+    if let (Some(first), Some(last)) = (first, target.last_mut()) {
+        merge_names(last, first);
+    }
+}
+
+fn append_repeat_names(
+    target: &mut Vec<Vec<String>>,
+    names: &OwnedSlice<OwnedSlice<CustomIdent>>,
+    count: usize,
+    rlen: usize,
+) {
+    for _ in 0..count {
+        merge_first(target, names.iter().next());
+        for j in 0..rlen {
+            let boundary = names
+                .iter()
+                .nth(j + 1)
+                .map(names_to_strings)
+                .unwrap_or_default();
+            target.push(boundary);
+        }
+    }
+}
+
+#[cold]
+fn flatten_line_names(list: &StyloTrackList) -> GridLineNameList {
+    let mut out = GridLineNameList::default();
+    let mut current = vec![Vec::new()];
+    let mut after = vec![Vec::new()];
+    let mut after_mode = false;
+    for (index, value) in list.values.iter().enumerate() {
+        if let Some(names) = list.line_names.iter().nth(index) {
+            let target = if after_mode { &mut after } else { &mut current };
+            if let Some(last) = target.last_mut() {
+                merge_names(last, names);
+            }
+        }
+        match value {
+            TrackListValue::TrackSize(_) => {
+                let target = if after_mode { &mut after } else { &mut current };
+                target.push(Vec::new());
+            }
+            TrackListValue::TrackRepeat(repeat) => {
+                let rlen = repeat.track_sizes.len();
+                let count = match repeat.count {
+                    RepeatCount::Number(count) => {
+                        Some(count.clamp(0, MAX_REPEAT_TRACKS as i32) as usize)
+                    }
+                    RepeatCount::AutoFill | RepeatCount::AutoFit => None,
+                };
+                let is_fit = matches!(repeat.count, RepeatCount::AutoFit);
+                if let Some(count) = count {
+                    let target = if after_mode { &mut after } else { &mut current };
+                    append_repeat_names(target, &repeat.line_names, count, rlen);
+                } else if !out.auto_repeat {
+                    out.auto_repeat = true;
+                    out.auto_fit = is_fit;
+                    out.before = std::mem::take(&mut current);
+                    out.repeated = (0..=rlen)
+                        .map(|j| {
+                            repeat
+                                .line_names
+                                .iter()
+                                .nth(j)
+                                .map(names_to_strings)
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    after_mode = true;
+                    after = vec![Vec::new()];
+                } else {
+                    append_repeat_names(&mut after, &repeat.line_names, 1, rlen);
+                }
+            }
+        }
+    }
+    if let Some(names) = list.line_names.iter().nth(list.values.len()) {
+        let target = if after_mode { &mut after } else { &mut current };
+        if let Some(last) = target.last_mut() {
+            merge_names(last, names);
+        }
+    }
+    if after_mode {
+        out.after = after;
+    } else {
+        out.before = current;
+    }
+    out
+}
+
+fn line_names_present(list: &GridLineNameList) -> bool {
+    let present = |groups: &[Vec<String>]| groups.iter().any(|group| !group.is_empty());
+    present(&list.before) || present(&list.repeated) || present(&list.after)
+}
+
+fn named_line(value: &StyloGridLine) -> Option<NamedGridLine> {
+    let name = value.ident.0.to_string();
+    if name.is_empty() {
+        return None;
+    }
+    Some(NamedGridLine {
+        name,
+        line_num: value.line_num.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        is_span: value.is_span,
+    })
+}
+
+#[cold]
+fn build_grid_rare(
+    columns: &GridTemplateComponent,
+    rows: &GridTemplateComponent,
+    areas: &GridTemplateAreas,
+    auto_columns: Vec<TrackSize>,
+    auto_rows: Vec<TrackSize>,
+    col_start: &StyloGridLine,
+    col_end: &StyloGridLine,
+    row_start: &StyloGridLine,
+    row_end: &StyloGridLine,
+) -> Option<Box<GridRareStyle>> {
+    let col_names = match columns {
+        GridTemplateComponent::TrackList(list) => flatten_line_names(list),
+        _ => GridLineNameList::default(),
+    };
+    let row_names = match rows {
+        GridTemplateComponent::TrackList(list) => flatten_line_names(list),
+        _ => GridLineNameList::default(),
+    };
+    let area_list = match areas {
+        GridTemplateAreas::Areas(arc) => arc
+            .0
+            .areas
+            .iter()
+            .map(|area| GridArea {
+                name: area.name.to_string(),
+                col_start: area.columns.start,
+                col_end: area.columns.end,
+                row_start: area.rows.start,
+                row_end: area.rows.end,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let c_start = named_line(col_start);
+    let c_end = named_line(col_end);
+    let r_start = named_line(row_start);
+    let r_end = named_line(row_end);
+    let multi_auto = auto_columns.len() > 1 || auto_rows.len() > 1;
+    let has_names = line_names_present(&col_names) || line_names_present(&row_names);
+    let has_named = c_start.is_some() || c_end.is_some() || r_start.is_some() || r_end.is_some();
+    if !has_names && area_list.is_empty() && !multi_auto && !has_named {
+        return None;
+    }
+    Some(Box::new(GridRareStyle {
+        col_names,
+        row_names,
+        areas: area_list,
+        auto_columns: if auto_columns.len() > 1 {
+            auto_columns
+        } else {
+            Vec::new()
+        },
+        auto_rows: if auto_rows.len() > 1 {
+            auto_rows
+        } else {
+            Vec::new()
+        },
+        col_start: c_start,
+        col_end: c_end,
+        row_start: r_start,
+        row_end: r_end,
+    }))
+}
 
 #[cold]
 fn track_size(value: &StyloTrackSize<LengthPercentage>) -> TrackSize {

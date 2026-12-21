@@ -12,7 +12,7 @@ use crate::fragment::{FragmentInit, FragmentPayload, StickyConstraint};
 use crate::geometry::{
     Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode,
 };
-use crate::style_extract::{BoxSizing, BoxStyle, LengthPctAuto, PositionKind};
+use crate::style_extract::{BoxSizing, BoxStyle, LengthPctAuto, OverflowMode, PositionKind};
 use crate::{BoxId, FragmentId};
 
 const DEFAULT_REPLACED_WIDTH: f32 = 300.0;
@@ -25,7 +25,6 @@ struct AxisInput {
     size: Option<f32>,
     margins: [Option<f32>; 2],
     static_offset: f32,
-    inline: bool,
     reversed: bool,
 }
 
@@ -34,6 +33,15 @@ pub fn resolve_replaced_size(
     style: &BoxStyle,
     meta: &BoxMetadata,
     space: &ConstraintSpace,
+) -> PhysicalSize {
+    resolve_replaced_size_inner(style, meta, space, true)
+}
+
+fn resolve_replaced_size_inner(
+    style: &BoxStyle,
+    meta: &BoxMetadata,
+    space: &ConstraintSpace,
+    shrink: bool,
 ) -> PhysicalSize {
     let ratio = effective_ratio(style, meta);
     let natural = natural_replaced_size(meta.natural_width, meta.natural_height, ratio);
@@ -47,7 +55,7 @@ pub fn resolve_replaced_size(
     let border_box = ratio_border_box(style);
     let spec_w = resolve_size(style.width, wb, extra_w, sizing);
     let spec_h = resolve_size(style.height, hb, extra_h, sizing);
-    let (w, h) = match (spec_w, spec_h) {
+    let (mut w, mut h) = match (spec_w, spec_h) {
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) => (
             w,
@@ -67,6 +75,21 @@ pub fn resolve_replaced_size(
     let max_w = resolve_size(style.max_width, wb, extra_w, sizing);
     let min_h = resolve_size(style.min_height, hb, extra_h, sizing);
     let max_h = resolve_size(style.max_height, hb, extra_h, sizing);
+    if shrink {
+        (w, h) = shrink_replaced_inline(
+            style,
+            space,
+            meta,
+            spec_w,
+            spec_h,
+            ratio,
+            extra_w,
+            extra_h,
+            border_box,
+            min_w,
+            (w, h),
+        );
+    }
     let (content_w, content_h) =
         apply_replaced_constraints(w, h, min_w, max_w, min_h, max_h, ratio);
     PhysicalSize {
@@ -86,7 +109,7 @@ pub fn measure_replaced(
     };
     let style = ctx.boxes.style_by_id(node.style_id);
     let meta = ctx.boxes.meta_of(node);
-    let size = resolve_replaced_size(style, meta, space);
+    let size = resolve_replaced_size_inner(style, meta, space, false);
     let (ew, eh) = padding_border_extents(style, space.pct_inline);
     let (w, h) = ((size.width - ew).max(0.0), (size.height - eh).max(0.0));
     let inline = if space.writing_mode.is_vertical() {
@@ -190,7 +213,11 @@ pub fn layout_oof_candidates(
     candidates: Vec<OofCandidate>,
 ) {
     let boxes = ctx.boxes;
-    for candidate in candidates {
+    let mut pending = candidates;
+    let mut next = 0usize;
+    while next < pending.len() {
+        let candidate = pending[next];
+        next += 1;
         let Some(node) = boxes.get(candidate.box_id) else {
             continue;
         };
@@ -201,6 +228,11 @@ pub fn layout_oof_candidates(
             .fragments
             .get(cb_fragment)
             .map_or(candidate.box_id, |f| f.box_id);
+        let cb_is_fixed_cb = ctx.boxes.root() == Some(cb_box)
+            || ctx
+                .boxes
+                .style(cb_box)
+                .is_some_and(|style| style.is_fixed_cb());
         let cb = containing_block_for(
             ctx,
             candidate,
@@ -231,6 +263,15 @@ pub fn layout_oof_candidates(
             resolve_length(bottom, Some(cb_h)),
         ];
         let (sx, sy) = static_offsets(candidate.static_pos, mode);
+        let horizontal_reversed = match mode {
+            WritingMode::HorizontalTb => cb_direction == Direction::Rtl,
+            WritingMode::VerticalRl | WritingMode::SidewaysRl => true,
+            WritingMode::VerticalLr | WritingMode::SidewaysLr => false,
+        };
+        let vertical_reversed = match mode {
+            WritingMode::HorizontalTb => false,
+            _ => cb_direction == Direction::Rtl,
+        };
         let mut horizontal = AxisInput {
             cb: cb_w,
             insets: h_insets,
@@ -238,8 +279,7 @@ pub fn layout_oof_candidates(
                 .map(|v| to_border_box(v.max(0.0), extra_w, style.box_sizing)),
             margins: [margin[3], margin[1]],
             static_offset: sx,
-            inline: true,
-            reversed: cb_direction == Direction::Rtl,
+            reversed: horizontal_reversed,
         };
         let mut vertical = AxisInput {
             cb: cb_h,
@@ -248,8 +288,7 @@ pub fn layout_oof_candidates(
                 .map(|v| to_border_box(v.max(0.0), extra_h, style.box_sizing)),
             margins: [margin[0], margin[2]],
             static_offset: sy,
-            inline: false,
-            reversed: false,
+            reversed: vertical_reversed,
         };
         let spec_w = resolve_size(style.width, Some(cb_w), extra_w, style.box_sizing);
         let spec_h = resolve_size(style.height, Some(cb_h), extra_h, style.box_sizing);
@@ -405,7 +444,11 @@ pub fn layout_oof_candidates(
         let content_w_value = content_w.unwrap_or(0.0);
         let space =
             child_constraint_space(cb, style, content_w_value, used_content_h, height_definite);
+        let oof_before = ctx.oof_candidates.len();
         let frag_id = ctx.layout_child(candidate.box_id, &space, &mut ExclusionSpace::new());
+        if cb_is_fixed_cb && ctx.oof_candidates.len() > oof_before {
+            pending.extend(ctx.oof_candidates.drain(oof_before..));
+        }
         let frag = ctx.fragments.get(frag_id);
         let width = border_w.unwrap_or_else(|| frag.map_or(0.0, |f| f.border_rect.width));
         let height = if ratio_auto_block {
@@ -422,9 +465,18 @@ pub fn layout_oof_candidates(
         let viewport_fixed = candidate.is_fixed && ctx.boxes.root() == Some(cb_box);
         let (hm_start, hm_end, h_pos) = solve_axis(&horizontal, width);
         let (vm_start, vm_end, v_pos) = solve_axis(&vertical, height);
+        let (ancestor_x, ancestor_y) = oof_ancestor_offset(ctx, candidate.box_id, cb_fragment);
+        let mut x = cb.x + h_pos;
+        let mut y = cb.y + v_pos;
+        if h_insets[0].is_none() && h_insets[1].is_none() {
+            x += ancestor_x;
+        }
+        if v_insets[0].is_none() && v_insets[1].is_none() {
+            y += ancestor_y;
+        }
         let rect = PhysicalRect {
-            x: cb.x + h_pos,
-            y: cb.y + v_pos,
+            x,
+            y,
             width,
             height,
         };
@@ -440,6 +492,79 @@ pub fn layout_oof_candidates(
         ctx.fragments.set_ink_overflow(frag_id, rect);
         ctx.fragments.append_child(cb_fragment, frag_id);
     }
+}
+
+fn oof_ancestor_offset(ctx: &LayoutCtx<'_>, box_id: BoxId, cb_fragment: FragmentId) -> (f32, f32) {
+    let mut current = ctx.boxes.get(box_id).and_then(|node| node.parent);
+    while let Some(ancestor) = current {
+        let Some(node) = ctx.boxes.get(ancestor) else {
+            break;
+        };
+        let style = ctx.boxes.style_by_id(node.style_id);
+        let is_oof = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
+        let frag = node
+            .node_id
+            .and_then(|node_id| ctx.fragments.fragments_for_node(node_id).first().copied());
+        if is_oof {
+            if let Some(frag) = frag {
+                if frag == cb_fragment {
+                    return (0.0, 0.0);
+                }
+                return fragment_origin_to(ctx, frag, cb_fragment);
+            }
+        }
+        current = node.parent;
+    }
+    (0.0, 0.0)
+}
+
+fn fragment_origin_to(
+    ctx: &LayoutCtx<'_>,
+    mut fragment: FragmentId,
+    stop: FragmentId,
+) -> (f32, f32) {
+    let mut x = 0.0f32;
+    let mut y = 0.0f32;
+    while fragment != stop {
+        let Some(node) = ctx.fragments.get(fragment) else {
+            break;
+        };
+        x += node.border_rect.x;
+        y += node.border_rect.y;
+        let Some(parent) = node.parent else {
+            break;
+        };
+        fragment = parent;
+    }
+    (x, y)
+}
+
+/// Refresh a sticky constraint after its containing block fragment is attached.
+pub fn refresh_sticky_constraint(
+    ctx: &mut LayoutCtx<'_>,
+    frag_id: FragmentId,
+    cb_fragment: FragmentId,
+) {
+    let Some(fragment) = ctx.fragments.get(frag_id) else {
+        return;
+    };
+    let Some(style) = ctx.boxes.style(fragment.box_id).cloned() else {
+        return;
+    };
+    let cb_rect = ctx
+        .fragments
+        .get(cb_fragment)
+        .map_or(PhysicalRect::default(), |cb| {
+            let border = cb.border(ctx.fragments);
+            let padding = cb.padding_rect(ctx.fragments);
+            PhysicalRect {
+                x: border.left,
+                y: border.top,
+                width: padding.width,
+                height: padding.height,
+            }
+        });
+    record_sticky_constraint_in(ctx, frag_id, &style, cb_rect, Some(cb_fragment), None);
 }
 
 /// Record resolved sticky insets on a fragment and return the stored constraint index.
@@ -462,19 +587,57 @@ pub fn record_sticky_constraint_in(
     cb_fragment: Option<FragmentId>,
     scroll_container: Option<FragmentId>,
 ) {
-    if ctx.fragments.get(frag_id).is_none() {
+    let Some(fragment) = ctx.fragments.get(frag_id) else {
         return;
-    }
-    let port = scrollport_size(ctx, scroll_container, cb_rect);
+    };
+    let box_id = fragment.box_id;
+    let kind = ctx.boxes.get(box_id).map(|node| node.kind);
+    let table_part = matches!(
+        kind,
+        Some(BoxKind::TableCell | BoxKind::Table | BoxKind::TableRow)
+    );
+    let vertical = ancestor_scroll_container(ctx, box_id, false).or(scroll_container);
+    let horizontal = if table_part {
+        vertical
+    } else {
+        ancestor_scroll_container(ctx, box_id, true)
+    };
+    let cb_box = cb_fragment
+        .and_then(|id| ctx.fragments.get(id))
+        .map(|fragment| fragment.box_id);
+    let cb_style = cb_box.and_then(|id| ctx.boxes.style(id));
+    let cb_mode = cb_style.map_or(style.writing_mode, |s| s.writing_mode);
+    let cb_dir = cb_style.map_or(style.direction, |s| s.direction);
+    let port_h = scrollport_axis_size(ctx, box_id, vertical, false, cb_rect);
+    let port_w = scrollport_axis_size(ctx, box_id, horizontal, true, cb_rect);
     let [top, right, bottom, left] = style.inset;
+    let mut top = resolve_length(top, port_h);
+    let mut bottom = resolve_length(bottom, port_h);
+    let mut right = resolve_length(right, port_w);
+    let mut left = resolve_length(left, port_w);
+    let size = (fragment.border_rect.width, fragment.border_rect.height);
+    if vertical.is_some() {
+        adjust_overconstrained_axis(
+            &mut top,
+            &mut bottom,
+            port_h,
+            size.1,
+            cb_mode,
+            cb_dir,
+            false,
+        );
+    }
+    if horizontal.is_some() {
+        adjust_overconstrained_axis(&mut left, &mut right, port_w, size.0, cb_mode, cb_dir, true);
+    }
     let constraint = StickyConstraint {
-        top: resolve_length(top, Some(port.height)),
-        right: resolve_length(right, Some(port.width)),
-        bottom: resolve_length(bottom, Some(port.height)),
-        left: resolve_length(left, Some(port.width)),
+        top,
+        right,
+        bottom,
+        left,
         containing_block: cb_rect,
-        containing_block_fragment: cb_fragment,
-        scroll_container_fragment: scroll_container,
+        containing_block_fragment: if table_part { cb_fragment } else { horizontal },
+        scroll_container_fragment: vertical,
     };
     let idx = ctx.fragments.push_sticky(constraint);
     if let Some(fragment) = ctx.fragments.get_mut(frag_id) {
@@ -483,59 +646,223 @@ pub fn record_sticky_constraint_in(
     }
 }
 
-fn scrollport_size(
+fn box_fragment(ctx: &LayoutCtx<'_>, box_id: BoxId) -> Option<FragmentId> {
+    let node = ctx.boxes.get(box_id)?;
+    let node_id = node.node_id?;
+    ctx.fragments.fragments_for_node(node_id).first().copied()
+}
+
+fn ancestor_scroll_container(
     ctx: &LayoutCtx<'_>,
-    scroll_container: Option<FragmentId>,
+    box_id: BoxId,
+    horizontal: bool,
+) -> Option<FragmentId> {
+    let mut current = ctx.boxes.get(box_id).and_then(|node| node.parent);
+    while let Some(ancestor) = current {
+        let Some(node) = ctx.boxes.get(ancestor) else {
+            break;
+        };
+        let style = ctx.boxes.style_by_id(node.style_id);
+        if ancestor_clips_axis(ctx, node, style, horizontal) {
+            if let Some(fragment) = box_fragment(ctx, ancestor) {
+                return Some(fragment);
+            }
+        }
+        current = containing_block_parent(ctx, node.parent, style);
+    }
+    ctx.fragments.root()
+}
+
+fn ancestor_clips_axis(
+    ctx: &LayoutCtx<'_>,
+    node: &crate::box_tree::BoxNode,
+    style: &BoxStyle,
+    horizontal: bool,
+) -> bool {
+    let overflow = if horizontal {
+        style.overflow_x
+    } else {
+        style.overflow_y
+    };
+    if body_overflow_propagates(ctx, node) {
+        return false;
+    }
+    matches!(
+        overflow,
+        OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto
+    )
+}
+
+fn body_overflow_propagates(ctx: &LayoutCtx<'_>, node: &crate::box_tree::BoxNode) -> bool {
+    let (Some(node_id), Some(doc), Some(parent)) = (node.node_id, ctx.doc, node.parent) else {
+        return false;
+    };
+    if !doc
+        .element(node_id)
+        .is_some_and(|el| &*el.local_name == "body")
+    {
+        return false;
+    }
+    let Some(parent_node) = ctx.boxes.get(parent) else {
+        return false;
+    };
+    let parent_is_root = Some(parent) == ctx.boxes.root()
+        || parent_node
+            .node_id
+            .and_then(|id| doc.element(id))
+            .is_some_and(|el| &*el.local_name == "html");
+    if !parent_is_root {
+        return false;
+    }
+    let parent_style = ctx.boxes.style_by_id(parent_node.style_id);
+    parent_style.overflow_x == OverflowMode::Visible
+        && parent_style.overflow_y == OverflowMode::Visible
+}
+
+fn containing_block_parent(
+    ctx: &LayoutCtx<'_>,
+    parent: Option<BoxId>,
+    style: &BoxStyle,
+) -> Option<BoxId> {
+    match style.position {
+        PositionKind::Fixed => nearest_cb_ancestor(ctx, parent, BoxStyle::is_fixed_cb),
+        PositionKind::Absolute => nearest_cb_ancestor(ctx, parent, BoxStyle::is_abs_cb),
+        _ => parent,
+    }
+}
+
+fn nearest_cb_ancestor(
+    ctx: &LayoutCtx<'_>,
+    mut current: Option<BoxId>,
+    establishes: impl Fn(&BoxStyle) -> bool,
+) -> Option<BoxId> {
+    while let Some(id) = current {
+        let node = ctx.boxes.get(id)?;
+        if establishes(ctx.boxes.style_by_id(node.style_id)) {
+            return Some(id);
+        }
+        current = node.parent;
+    }
+    None
+}
+
+fn scrollport_axis_size(
+    ctx: &LayoutCtx<'_>,
+    box_id: BoxId,
+    container: Option<FragmentId>,
+    horizontal: bool,
     cb_rect: PhysicalRect,
-) -> PhysicalSize {
-    let fallback = PhysicalSize {
-        width: cb_rect.width.max(0.0),
-        height: cb_rect.height.max(0.0),
+) -> Option<f32> {
+    let fallback = if horizontal {
+        cb_rect.width.max(0.0)
+    } else {
+        cb_rect.height.max(0.0)
     };
-    let Some(scroll) = scroll_container else {
-        return fallback;
+    let Some(scroll) = container else {
+        if ctx
+            .boxes
+            .get(box_id)
+            .is_some_and(|node| node.parent.is_none())
+        {
+            if let Some(doc) = ctx.doc {
+                let viewport = doc.viewport();
+                return Some(if horizontal {
+                    viewport.width
+                } else {
+                    viewport.height
+                });
+            }
+        }
+        return Some(fallback);
     };
+    if Some(scroll) == ctx.fragments.root() {
+        if let Some(doc) = ctx.doc {
+            let viewport = doc.viewport();
+            return Some(if horizontal {
+                viewport.width
+            } else {
+                viewport.height
+            });
+        }
+    }
     let Some(fragment) = ctx.fragments.get(scroll) else {
-        return fallback;
+        return Some(fallback);
     };
     if !fragment.clips_overflow() {
-        return fallback;
+        return Some(fallback);
     }
     let border = fragment.border(ctx.fragments);
-    let finalized_w = (fragment.border_rect.width - border.left - border.right).max(0.0);
-    let finalized_h = (fragment.border_rect.height - border.top - border.bottom).max(0.0);
-    let styled = styled_scrollport_size(ctx, fragment.box_id);
-    PhysicalSize {
-        width: positive_or(finalized_w, styled.0).unwrap_or(fallback.width),
-        height: positive_or(finalized_h, styled.1).unwrap_or(fallback.height),
-    }
-}
-
-fn positive_or(value: f32, fallback: Option<f32>) -> Option<f32> {
-    if value > 0.0 {
-        Some(value)
+    let padding = fragment.padding(ctx.fragments);
+    let content = if horizontal {
+        fragment.border_rect.width - border.left - border.right - padding.left - padding.right
     } else {
-        fallback
+        fragment.border_rect.height - border.top - border.bottom - padding.top - padding.bottom
+    };
+    if content > 0.0 {
+        return Some(content);
     }
+    styled_content_axis(ctx, fragment.box_id, horizontal).or(Some(fallback))
 }
 
-fn styled_scrollport_size(ctx: &LayoutCtx<'_>, box_id: BoxId) -> (Option<f32>, Option<f32>) {
-    let Some(style) = ctx.boxes.style(box_id) else {
-        return (None, None);
-    };
+fn styled_content_axis(ctx: &LayoutCtx<'_>, box_id: BoxId, horizontal: bool) -> Option<f32> {
+    let style = ctx.boxes.style(box_id)?;
     let padding = resolved_padding(style, None);
     let border = resolved_border(style);
-    let extra_w = padding.left + padding.right + border.left + border.right;
-    let extra_h = padding.top + padding.bottom + border.top + border.bottom;
-    let width = absolute_length(style.width).map(|value| {
-        let border_box = to_border_box(value.max(0.0), extra_w, style.box_sizing);
-        (border_box - border.left - border.right).max(0.0)
-    });
-    let height = absolute_length(style.height).map(|value| {
-        let border_box = to_border_box(value.max(0.0), extra_h, style.box_sizing);
-        (border_box - border.top - border.bottom).max(0.0)
-    });
-    (width, height)
+    let (value, extra, border_extra) = if horizontal {
+        (
+            absolute_length(style.width),
+            padding.left + padding.right,
+            border.left + border.right,
+        )
+    } else {
+        (
+            absolute_length(style.height),
+            padding.top + padding.bottom,
+            border.top + border.bottom,
+        )
+    };
+    let value = value?;
+    let border_box = to_border_box(value.max(0.0), extra + border_extra, style.box_sizing);
+    Some((border_box - extra - border_extra).max(0.0))
+}
+
+fn adjust_overconstrained_axis(
+    start: &mut Option<f32>,
+    end: &mut Option<f32>,
+    port: Option<f32>,
+    size: f32,
+    mode: WritingMode,
+    dir: Direction,
+    horizontal: bool,
+) {
+    let (Some(start_value), Some(end_value), Some(port)) = (*start, *end, port) else {
+        return;
+    };
+    if size <= 0.0 || port <= 0.0 || port - start_value - end_value >= size {
+        return;
+    }
+    if axis_start_is_physical_end(mode, dir, horizontal) {
+        let reduced = port - end_value - size;
+        *start = Some(reduced.min(start_value));
+    } else {
+        let reduced = port - start_value - size;
+        *end = Some(reduced.min(end_value));
+    }
+}
+
+fn axis_start_is_physical_end(mode: WritingMode, dir: Direction, horizontal: bool) -> bool {
+    if horizontal {
+        match mode {
+            WritingMode::HorizontalTb => dir == Direction::Rtl,
+            WritingMode::VerticalRl | WritingMode::SidewaysRl => true,
+            WritingMode::VerticalLr | WritingMode::SidewaysLr => false,
+        }
+    } else {
+        match mode {
+            WritingMode::HorizontalTb => false,
+            _ => dir == Direction::Rtl,
+        }
+    }
 }
 
 fn absolute_length(value: LengthPctAuto) -> Option<f32> {
@@ -649,6 +976,54 @@ fn ratio_content_h_from_w(
     } else {
         content_w / ratio
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shrink_replaced_inline(
+    style: &BoxStyle,
+    space: &ConstraintSpace,
+    meta: &BoxMetadata,
+    spec_w: Option<f32>,
+    spec_h: Option<f32>,
+    ratio: Option<f32>,
+    extra_w: f32,
+    extra_h: f32,
+    border_box: bool,
+    min_w: Option<f32>,
+    (mut w, mut h): (f32, f32),
+) -> (f32, f32) {
+    let authored_width = spec_w.is_some()
+        || (spec_h.is_some() && ratio.is_some())
+        || (meta.has_natural_size && !meta.is_form_control)
+        || authored_canvas_natural_size(style, meta);
+    if authored_width || space.writing_mode.is_vertical() {
+        return (w, h);
+    }
+    let margin = style
+        .margin
+        .map(|v| v.resolve(space.pct_inline).unwrap_or(0.0));
+    let available = (space.available.inline - margin[1] - margin[3]).max(0.0);
+    if available <= 0.0 || w + extra_w <= available + 1e-4 {
+        return (w, h);
+    }
+    let clamped = (available - extra_w).max(0.0).max(min_w.unwrap_or(0.0));
+    if clamped >= w {
+        return (w, h);
+    }
+    w = clamped;
+    if spec_h.is_none() {
+        if let Some(r) = ratio {
+            h = ratio_content_h_from_w(r, w, extra_w, extra_h, border_box);
+        }
+    }
+    (w, h)
+}
+
+fn authored_canvas_natural_size(style: &BoxStyle, meta: &BoxMetadata) -> bool {
+    style.width.is_auto()
+        && style.height.is_auto()
+        && meta.natural_width == Some(DEFAULT_REPLACED_WIDTH)
+        && meta.natural_height == Some(DEFAULT_REPLACED_HEIGHT)
 }
 
 fn natural_replaced_size(
@@ -788,8 +1163,8 @@ fn solve_axis(input: &AxisInput, final_size: f32) -> (f32, f32, f32) {
         let free = input.cb - start.unwrap_or(0.0) - end.unwrap_or(0.0) - size;
         match (ms, me) {
             (Some(a), Some(b)) => (a, b),
-            (None, None) if free < 0.0 && input.inline && input.reversed => (free, 0.0),
-            (None, None) if free < 0.0 && input.inline => (0.0, free),
+            (None, None) if free < 0.0 && input.reversed => (free, 0.0),
+            (None, None) if free < 0.0 => (0.0, free),
             (None, None) => (free / 2.0, free / 2.0),
             (None, Some(b)) => (free - b, b),
             (Some(a), None) => (a, free - a),
@@ -800,9 +1175,7 @@ fn solve_axis(input: &AxisInput, final_size: f32) -> (f32, f32, f32) {
         (Some(_), Some(e)) if over && input.reversed => input.cb - e - margin_end - size,
         (Some(s), _) => s + margin_start,
         (None, Some(e)) => input.cb - e - margin_end - size,
-        (None, None) if input.inline && input.reversed => {
-            input.cb - input.static_offset - margin_end - size
-        }
+        (None, None) if input.reversed => input.cb - input.static_offset - margin_end - size,
         (None, None) => input.static_offset + margin_start,
     };
     (margin_start, margin_end, position)

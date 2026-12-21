@@ -6,7 +6,7 @@
 
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::fragment::{Fragment, FragmentTree};
-use crate::style_extract::BreakValue;
+use crate::style_extract::{BreakValue, FlexDirection};
 use crate::FragmentId;
 
 const EPSILON: f32 = 1e-4;
@@ -93,18 +93,18 @@ fn plan(page_height: f32, pages: Vec<PageSlice>) -> FragmentationPlan {
 fn collect_breaks(boxes: &BoxTree, fragments: &FragmentTree) -> Option<BreakInfo> {
     let root = fragments.root()?;
     let mut info = BreakInfo::default();
-    let mut stack = vec![(root, None::<usize>, 0.0f32)];
+    let mut stack = vec![(root, None::<usize>, 0.0f32, 0.0f32)];
     for _ in 0..fragments.len() {
-        let Some((id, table_idx, parent_y)) = stack.pop() else {
+        let Some((id, table_idx, parent_x, parent_y)) = stack.pop() else {
             break;
         };
         let fragment = fragments.get(id)?;
-        let (next_table, abs_top) = visit_fragment(
-            boxes, fragments, id, fragment, table_idx, parent_y, &mut info,
+        let (next_table, abs_top, abs_left) = visit_fragment(
+            boxes, fragments, id, fragment, table_idx, parent_x, parent_y, &mut info,
         );
         let children: Vec<FragmentId> = fragments.children(id).collect();
         for child in children.into_iter().rev() {
-            stack.push((child, next_table, abs_top));
+            stack.push((child, next_table, abs_left, abs_top));
         }
     }
     Some(info)
@@ -116,11 +116,13 @@ fn visit_fragment(
     id: FragmentId,
     fragment: &Fragment,
     table_idx: Option<usize>,
+    parent_x: f32,
     parent_y: f32,
     info: &mut BreakInfo,
-) -> (Option<usize>, f32) {
+) -> (Option<usize>, f32, f32) {
     let node = boxes.get(fragment.box_id);
     let kind = node.map_or(BoxKind::Block, |item| item.kind);
+    let start_x = parent_x + fragment.border_rect.x;
     let start = parent_y + fragment.border_rect.y;
     let end = start + fragment.border_rect.height;
     info.include(start, end);
@@ -166,7 +168,83 @@ fn visit_fragment(
     if kind == BoxKind::Replaced && has_height {
         info.avoid.push(avoid_span(start, end));
     }
-    (next_table, start)
+    if kind == BoxKind::Flex {
+        propagate_flex_line_breaks(boxes, fragments, id, start, info);
+    }
+    (next_table, start, start_x)
+}
+
+fn propagate_flex_line_breaks(
+    boxes: &BoxTree,
+    fragments: &FragmentTree,
+    flex_id: FragmentId,
+    origin_y: f32,
+    info: &mut BreakInfo,
+) {
+    let Some(flex) = fragments.get(flex_id) else {
+        return;
+    };
+    let Some(node) = boxes.get(flex.box_id) else {
+        return;
+    };
+    let style = boxes.style_by_id(node.style_id);
+    if !matches!(
+        style.flex_direction,
+        FlexDirection::Row | FlexDirection::RowReverse
+    ) {
+        return;
+    }
+    let mut items: Vec<(f32, f32, bool, bool)> = Vec::new();
+    for child_id in fragments.children(flex_id) {
+        let Some(child) = fragments.get(child_id) else {
+            continue;
+        };
+        let Some(child_node) = boxes.get(child.box_id) else {
+            continue;
+        };
+        let child_style = boxes.style_by_id(child_node.style_id);
+        let top = origin_y + child.border_rect.y;
+        let bottom = top + child.border_rect.height;
+        let before = is_forced(child_style.break_before);
+        let after = is_forced(child_style.break_after);
+        items.push((top, bottom, before, after));
+    }
+    if items.is_empty() {
+        return;
+    }
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut lines: Vec<(f32, f32, bool, bool)> = Vec::new();
+    let mut index = 0usize;
+    while index < items.len() {
+        let line_top = items[index].0;
+        let mut line_bottom = items[index].1;
+        let mut has_before = items[index].2;
+        let mut has_after = items[index].3;
+        let mut next = index + 1;
+        while next < items.len() && (items[next].0 - line_top).abs() <= 0.5 {
+            line_bottom = line_bottom.max(items[next].1);
+            has_before |= items[next].2;
+            has_after |= items[next].3;
+            next += 1;
+        }
+        lines.push((line_top, line_bottom, has_before, has_after));
+        index = next;
+    }
+    let last = lines.len().saturating_sub(1);
+    let flex_bottom = origin_y + flex.border_rect.height;
+    for (index, (line_top, line_bottom, has_before, has_after)) in lines.into_iter().enumerate() {
+        if has_before {
+            info.forced
+                .push(if index == 0 { origin_y } else { line_top });
+        }
+        if has_after {
+            info.forced.push(if index == last {
+                flex_bottom
+            } else {
+                line_bottom
+            });
+        }
+    }
 }
 
 fn avoid_span(start: f32, end: f32) -> AvoidSpan {

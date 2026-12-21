@@ -97,6 +97,18 @@ struct Cfg<'a> {
     content_origin_block: f32, main_gap: f32,
 }
 
+fn measure_space(
+    space: &ConstraintSpace,
+    pct_inline: f32,
+    available_inline: f32,
+) -> ConstraintSpace {
+    let mut child = space.clone();
+    child.pct_inline = Some(pct_inline);
+    child.fixed_inline = Some(available_inline);
+    child.available.inline = available_inline;
+    child
+}
+
 /// Measure the flex container's content-box min-content and max-content inline sizes.
 #[rustfmt::skip]
 pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
@@ -447,6 +459,13 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let Some(frag) = item.frag else { continue };
             place_fragment(ctx, frag, target, pe(item.pad), pe(item.border), margins);
             ctx.fragments.append_child(container_frag, frag);
+            if ctx
+                .boxes
+                .style(item.box_id)
+                .is_some_and(|style| style.position == PositionKind::Sticky)
+            {
+                crate::fc::replaced_oof::refresh_sticky_constraint(ctx, frag, container_frag);
+            }
             if let Some(fragment) = ctx.fragments.get(frag) {
                 let ink_overflow = fragment.ink_overflow(ctx.fragments);
                 let margin = fragment.margin(ctx.fragments);
@@ -519,6 +538,7 @@ mod helpers {
         if cfg.main_reverse { main_margin.swap(0, 1); }
         if cfg.cross_reverse { cross_margin.swap(0, 1); }
         let sizing = style.box_sizing;
+        let measure = measure_space_cfg(cfg);
         let (main_basis, cross_basis) = if cfg.is_row { (Some(cfg.content_inline), cfg.content_block) } else { (cfg.content_block, Some(cfg.content_inline)) };
         let (main_style, cross_style, min_main_style, max_main_style, min_cross_style, max_cross_style) = if cfg.is_row {
             (style.width, style.height, style.min_width, style.max_width, style.min_height, style.max_height)
@@ -533,7 +553,7 @@ mod helpers {
         let auto_min_main = min_main_style.is_auto() && main_overflow_visible;
         if auto_min_main && cfg.is_row {
             let has_content = node.kind == BoxKind::Replaced || ctx.has_only_inline_children(child) || ctx.boxes.children(child).next().is_some();
-            let intrinsic_min = if has_content { ctx.measure_intrinsic(child, cfg.space).min_content.max(0.0) } else { 0.0 };
+            let intrinsic_min = if has_content { ctx.measure_intrinsic(child, &measure).min_content.max(0.0) } else { 0.0 };
             let clamped = intrinsic_min.min(max_main).min(main_prop.unwrap_or(f32::INFINITY));
             min_main = min_main.max(clamped);
         }
@@ -547,7 +567,7 @@ mod helpers {
             if align == AlignValue::Stretch && !has_auto && cfg.style.flex_wrap == FlexWrap::NoWrap {
                 clamp_size((cfg.content_inline - cross_pb - margin_sum(cross_margin)).max(0.0), min_cross, max_cross)
             } else {
-                let intrinsic = ctx.measure_intrinsic(child, cfg.space);
+                let intrinsic = ctx.measure_intrinsic(child, &measure);
                 let fit = intrinsic.max_content.max(0.0).min(cfg.content_inline.max(intrinsic.min_content.max(0.0)));
                 clamp_size(fit, min_cross, max_cross)
             }
@@ -557,7 +577,7 @@ mod helpers {
         let base = if let Some(value) = basis_prop { value }
         else if let Some(value) = main_prop { value }
         else if let (Some(ratio), Some(cross)) = (ratio, cross_prop) { if cfg.is_row { cross * ratio } else { cross / ratio } }
-        else if cfg.is_row { ctx.measure_intrinsic(child, cfg.space).max_content.max(0.0) }
+        else if cfg.is_row { ctx.measure_intrinsic(child, &measure).max_content.max(0.0) }
         else {
             let mut cs = child_space(cfg, cross_pre, 0.0, false);
             cs.abs_block_y = if cfg.main_reverse {
@@ -572,7 +592,7 @@ mod helpers {
         };
         let min_intrinsic = matches!(min_main_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
         if min_intrinsic && cfg.is_row {
-            let sizes = ctx.measure_intrinsic(child, cfg.space);
+            let sizes = ctx.measure_intrinsic(child, &measure);
             let value = match min_main_style {
                 LengthPctAuto::MinContent => sizes.min_content,
                 LengthPctAuto::MaxContent => sizes.max_content,
@@ -764,11 +784,15 @@ mod helpers {
             AlignValue::End | AlignValue::LastBaseline => end,
             AlignValue::FlexStart => if ctx.reverse { end } else { start },
             AlignValue::FlexEnd => if ctx.reverse { start } else { end },
+            AlignValue::SpaceBetween | AlignValue::SpaceAround | AlignValue::SpaceEvenly => {
+                if ctx.reverse { end } else { start }
+            }
             AlignValue::SelfStart => self_start_side(ctx),
             AlignValue::SelfEnd => self_start_side(ctx).opposite(),
             AlignValue::Left if horizontal => PhysSide::Left,
             AlignValue::Right if horizontal => PhysSide::Right,
-            AlignValue::Left | AlignValue::Right => start,
+            AlignValue::Left => start,
+            AlignValue::Right => end,
             _ => return None,
         };
         Some(if side == start { AlignSide::Start } else { AlignSide::End })
@@ -911,12 +935,16 @@ mod helpers {
         PhysicalSize { width: width.max(client_w), height: height.max(client_h) }
     }
 
+    pub(super) fn measure_space_cfg(cfg: &Cfg<'_>) -> ConstraintSpace {
+        measure_space(cfg.space, cfg.content_inline.max(0.0), cfg.content_inline.max(0.0))
+    }
+
     pub(super) fn child_space(cfg: &Cfg<'_>, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {
         let (mode, dir) = (cfg.style.writing_mode, cfg.style.direction);
         let (inline, block) = (inline.max(0.0), block.max(0.0));
         ConstraintSpace {
-            writing_mode: mode, direction: dir, available: LogicalSize { inline, block }, pct_inline: Some(cfg.content_inline.max(0.0)),
-            pct_block: cfg.content_block, fixed_inline: Some(inline), fixed_block: block_known.then_some(block),
+            writing_mode: mode, direction: dir, available: LogicalSize { inline, block }, pct_inline: Some(inline),
+            pct_block: block_known.then_some(block), fixed_inline: Some(inline), fixed_block: block_known.then_some(block),
             used_inline: Some(inline), used_block: block_known.then_some(block),
             is_new_bfc: true, definite_block: false, subgrid_cols: None, subgrid_rows: None, ..cfg.space.clone()
         }
@@ -947,7 +975,8 @@ mod helpers {
         height
     }
     pub(super) fn oof_static_position(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, content_block: f32, origin_pad: [f32; 2]) -> OofStaticPosition {
-        let (style, space) = (cfg.style, cfg.space);
+        let style = cfg.style;
+        let measure = measure_space_cfg(cfg);
         let Some(node) = ctx.boxes.get(child) else { return OofStaticPosition::default() };
         let s = ctx.boxes.style_by_id(node.style_id);
         let (mode, dir) = (style.writing_mode, style.direction);
@@ -961,12 +990,12 @@ mod helpers {
         let (pb_i, pb_b) = (pb_log[0] + pb_log[1], pb_log[2] + pb_log[3]);
         let to_content = |v: f32, inset: f32| match s.box_sizing { BoxSizing::BorderBox => (v.max(0.0) - inset).max(0.0), BoxSizing::ContentBox => v.max(0.0) };
         let w_prop = s.width.resolve(Some(basis)).map(|v| to_content(v, pb_i));
-        let h_prop = s.height.resolve(space.pct_block).map(|v| to_content(v, pb_b));
-        let intrinsic = ctx.measure_intrinsic(child, space);
+        let h_prop = s.height.resolve(cfg.space.pct_block).map(|v| to_content(v, pb_b));
+        let intrinsic = ctx.measure_intrinsic(child, &measure);
         let avail_inline = (basis - pb_i - m_inline[0] - m_inline[1]).max(0.0);
         let inline_content = w_prop.unwrap_or_else(|| intrinsic.max_content.max(intrinsic.min_content).max(0.0).min(avail_inline));
         let mut cs = child_space(cfg, inline_content, 0.0, false);
-        cs.abs_block_y = space.abs_block_y;
+        cs.abs_block_y = cfg.space.abs_block_y;
         let border_i = inline_content + pb_i;
         let border_b = h_prop.map_or_else(|| probe_border_height(ctx, child, &cs), |v| v + pb_b);
         let (main_size, cross_size) = if cfg.is_row { (cfg.content_inline, content_block) } else { (content_block, cfg.content_inline) };
