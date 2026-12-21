@@ -697,7 +697,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         &mut s.plans,
     );
     clamp(&mut s.plans, style.line_clamp);
-    let auto_content = s.plans.iter().filter(|p| p.visible).map(|p| p.block + p.height).fold(0.0, f32::max).max(root_block_size(style, space, pb_block, mode));
+    let marker_block = make_room_for_marker(ctx, box_id, &mut s, style, strut_quirks);
+    let auto_content = s.plans.iter().filter(|p| p.visible).map(|p| p.block + p.height).fold(marker_block, f32::max).max(root_block_size(style, space, pb_block, mode));
     let ratio_auto_min = if style.min_height.is_auto() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_content } else { 0.0 };
     let content_block = if style.height.is_auto() {
         ratio_derived_block.map_or_else(
@@ -2380,6 +2381,18 @@ fn clamp(plans: &mut Vec<Plan>, limit: Option<u32>) {
     plans.truncate(end);
     if let Some(last) = plans.iter_mut().rev().find(|p| p.visible) { last.truncated = true; }
 }
+/// Move the lines of a list item down until the line of its outside marker fits above the first
+/// baseline. Returns the block size that the marker gives to an item without a line.
+fn make_room_for_marker(ctx: &LayoutCtx<'_>, item: BoxId, s: &mut InlineScratch, style: &BoxStyle, quirks: bool) -> f32 {
+    let Some(marker) = ctx.line_marker(item) else { return 0.0 };
+    let Some(first) = s.plans.iter().find(|plan| plan.visible).copied() else { return ctx.marker_strut(marker).size };
+    if ctx.shares_strut(marker, item) { return 0.0; }
+    let (ascent, descent) = metrics(ctx, &s.items, &s.parts_pool, first, style, first.height, quirks);
+    let ascent = if style.writing_mode.is_vertical() { (ascent + descent).max(first.height) * 0.5 } else { ascent };
+    let push = (ctx.marker_strut(marker).ascent - ascent).max(0.0);
+    for plan in &mut s.plans { plan.block += push; }
+    0.0
+}
 #[allow(clippy::too_many_arguments)]
 fn plan_baseline(
     ctx: &LayoutCtx<'_>,
@@ -3311,7 +3324,7 @@ pub(crate) fn style_font_metrics(fonts: &wave_text::fonts::FontRegistry, style: 
     let id = resolve_style_font(fonts, style, None).map(|resolved| resolved.id);
     id.and_then(|id| fonts.metrics(id, style.font_size)).unwrap_or_else(|| wave_text::fonts::FontRegistry::fallback_metrics(style.font_size))
 }
-fn style_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> (f32, f32, f32) {
+pub(crate) fn style_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> (f32, f32, f32) {
     let id = resolve_style_font(fonts, style, None).map(|resolved| resolved.id);
     part_metrics(fonts, id, style)
 }
@@ -4370,5 +4383,5 @@ mod tests {
     }
 }
 }
-pub(crate) use inner::{control_text_size, style_font_metrics};
+pub(crate) use inner::{control_text_size, style_font_metrics, style_metrics};
 pub use inner::{layout_inline, measure_inline, InlineScratch};
