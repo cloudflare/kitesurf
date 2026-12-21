@@ -86,3 +86,18 @@ fn background_clip_text_paints_gradient_clipped_to_glyphs_on_block_and_span() {
         "inline span background-clip:text must keep non-glyph pixels white; got {bottom_white}"
     );
 }
+
+#[test]
+fn background_clip_text_covers_generated_text() {
+    let page = |rule: &str, text: &str| {
+        let html = format!(
+            "<!doctype html><style>body{{margin:0;background:#fff}}#t{{font:40px/50px monospace;\
+             -webkit-text-fill-color:transparent;background:linear-gradient(red,blue);\
+             background-clip:text}}{rule}</style><div id=t>{text}</div>"
+        );
+        render_rgba(&html, 200, 60)
+    };
+    let typed = page("", "MMMM");
+    assert!(typed.chunks_exact(4).any(|p| p[1] < 80));
+    assert!(page("#t::before{content:'MMMM'}", "") == typed);
+}
