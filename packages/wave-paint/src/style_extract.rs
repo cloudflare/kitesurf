@@ -1009,6 +1009,22 @@ fn resolve_shape_axis(
     }
 }
 
+fn quad_controls(
+    start: (f64, f64),
+    control: (f64, f64),
+    end: (f64, f64),
+) -> ((f64, f64), (f64, f64)) {
+    let c1 = (
+        start.0 + 2.0 * (control.0 - start.0) / 3.0,
+        start.1 + 2.0 * (control.1 - start.1) / 3.0,
+    );
+    let c2 = (
+        end.0 + 2.0 * (control.0 - end.0) / 3.0,
+        end.1 + 2.0 * (control.1 - end.1) / 3.0,
+    );
+    (c1, c2)
+}
+
 fn computed_shape_to_clip(shape: &ComputedShape, rect: PhysicalRect) -> Option<BezPath> {
     let mut out = BezPath::new();
     let mut current = (0.0, 0.0);
@@ -1056,7 +1072,8 @@ fn computed_shape_to_clip(shape: &ComputedShape, rect: PhysicalRect) -> Option<B
             ComputedShapeCommand::QuadCurve { point, control1 } => {
                 let end = resolve_shape_endpoint(point, rect, current);
                 let control = resolve_shape_control(control1, rect, current, end);
-                out.quad_to(control, end);
+                let (c1, c2) = quad_controls(current, control, end);
+                out.curve_to(c1, c2, end);
                 current = end;
                 last = LastCurve::Quad(control);
             }
@@ -1081,7 +1098,8 @@ fn computed_shape_to_clip(shape: &ComputedShape, rect: PhysicalRect) -> Option<B
                     }
                     _ => current,
                 };
-                out.quad_to(control, end);
+                let (c1, c2) = quad_controls(current, control, end);
+                out.curve_to(c1, c2, end);
                 current = end;
                 last = LastCurve::Quad(control);
             }

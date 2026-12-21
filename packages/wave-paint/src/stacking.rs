@@ -316,6 +316,7 @@ impl PlanScratch {
 struct PendingFragment {
     id: FragmentId,
     parent_id: FragmentId,
+    parent_is_flex_or_grid: bool,
     parent_origin: PhysicalPoint,
     parent_clip: Option<ClipInfo>,
     clip_ancestor: Option<FragmentId>,
@@ -990,6 +991,7 @@ impl<'a> PlanBuilder<'a> {
             scratch.pending.push(PendingFragment {
                 id: first,
                 parent_id: id,
+                parent_is_flex_or_grid: self.is_flex_or_grid(id),
                 parent_origin: origin,
                 parent_clip: clip,
                 clip_ancestor,
@@ -1017,6 +1019,7 @@ impl<'a> PlanBuilder<'a> {
                 scratch.pending.push(PendingFragment {
                     id: sibling,
                     parent_id: pending.parent_id,
+                    parent_is_flex_or_grid: pending.parent_is_flex_or_grid,
                     parent_origin: pending.parent_origin,
                     parent_clip: pending.parent_clip,
                     clip_ancestor: pending.clip_ancestor,
@@ -1092,53 +1095,84 @@ impl<'a> PlanBuilder<'a> {
                 );
                 continue;
             }
-            if visible {
-                let background = ContextItem {
+            let parent_is_flex_or_grid = pending.parent_is_flex_or_grid;
+            let inline_like = child.is_inline_level() || parent_is_flex_or_grid;
+            let atomic = inline_like
+                && (parent_is_flex_or_grid
+                    || self.style_is(&child, |cv| {
+                        use style::values::specified::box_::{DisplayInside, DisplayOutside};
+                        let display = cv.get_box().display;
+                        display.outside() == DisplayOutside::Inline
+                            && display.inside() != DisplayInside::Flow
+                    }));
+            let background = ContextItem {
+                id: pending.id,
+                origin,
+                clip,
+                z_index: 0,
+                phase: PaintPhase::BackgroundAndBorders,
+                is_stacking_context: false,
+                pseudo_group: NO_PSEUDO_GROUP,
+                visible,
+                transformed,
+            };
+            let lines = if visible && self.has_lines(&child) {
+                let fg_clip = self.foreground_clip(clip, pending.id, origin, scratch);
+                Some(ContextItem {
                     id: pending.id,
                     origin,
-                    clip,
+                    clip: fg_clip,
                     z_index: 0,
-                    phase: PaintPhase::BackgroundAndBorders,
+                    phase: PaintPhase::ForegroundAndLines,
                     is_stacking_context: false,
                     pseudo_group: NO_PSEUDO_GROUP,
                     visible: true,
                     transformed,
-                };
-                let lines = if self.has_lines(&child) {
-                    let fg_clip = self.foreground_clip(clip, pending.id, origin, scratch);
-                    Some(ContextItem {
-                        id: pending.id,
-                        origin,
-                        clip: fg_clip,
-                        z_index: 0,
-                        phase: PaintPhase::ForegroundAndLines,
-                        is_stacking_context: false,
-                        pseudo_group: NO_PSEUDO_GROUP,
-                        visible: true,
-                        transformed,
-                    })
-                } else {
-                    None
-                };
-                self.push_local_item(
-                    main,
-                    scratch,
-                    pending.group,
-                    child.is_inline_level(),
-                    background,
-                    lines,
-                );
-            }
+                })
+            } else {
+                None
+            };
+            let child_group = if atomic && (visible || child.first_child.is_some()) {
+                let needs_group = child.first_child.is_some() || lines.is_some();
+                let group_index = needs_group.then(|| scratch.alloc_group());
+                if visible || group_index.is_some() {
+                    let mut item = background;
+                    if let Some(index) = group_index {
+                        item.pseudo_group = index as u32;
+                    }
+                    match pending.group {
+                        Some(index) => scratch.groups[index].foreground.push(item),
+                        None => main.foreground.push(item),
+                    }
+                }
+                if let (Some(index), Some(lines)) = (group_index, lines) {
+                    scratch.groups[index].foreground.push(lines);
+                }
+                group_index.or(pending.group)
+            } else {
+                if visible {
+                    self.push_local_item(
+                        main,
+                        scratch,
+                        pending.group,
+                        child.is_inline_level(),
+                        background,
+                        lines,
+                    );
+                }
+                pending.group
+            };
             if let Some(first_child) = child.first_child {
                 scratch.pending.push(PendingFragment {
                     id: first_child,
                     parent_id: pending.id,
+                    parent_is_flex_or_grid: self.is_flex_or_grid(pending.id),
                     parent_origin: origin,
                     parent_clip: clip,
                     clip_ancestor: child_clip_ancestor,
                     ancestor_in_fixed: in_fixed,
                     ancestor_transformed: transformed,
-                    group: pending.group,
+                    group: child_group,
                 });
             }
         }
@@ -1211,6 +1245,7 @@ impl<'a> PlanBuilder<'a> {
             scratch.pending.push(PendingFragment {
                 id: first_child,
                 parent_id: id,
+                parent_is_flex_or_grid: self.is_flex_or_grid(id),
                 parent_origin: origin,
                 parent_clip: clip,
                 clip_ancestor,
@@ -1345,6 +1380,18 @@ impl<'a> PlanBuilder<'a> {
             self.active_frames.push(frame);
         }
         plan.entries.push(entry);
+    }
+
+    fn is_flex_or_grid(&self, id: FragmentId) -> bool {
+        self.tree.get(id).is_some_and(|fragment| {
+            self.style_is(fragment, |cv| {
+                use style::values::specified::box_::DisplayInside;
+                matches!(
+                    cv.get_box().display.inside(),
+                    DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
+                )
+            })
+        })
     }
 
     fn style_is(&self, fragment: &Fragment, test: impl FnOnce(&ComputedValues) -> bool) -> bool {
@@ -1759,7 +1806,7 @@ fn intersect_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
     }
 }
 
-fn rects_intersect(a: PhysicalRect, b: PhysicalRect) -> bool {
+pub(crate) fn rects_intersect(a: PhysicalRect, b: PhysicalRect) -> bool {
     a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
 }
 

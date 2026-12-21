@@ -1210,13 +1210,8 @@ fn is_decoration_boundary(
     if display.outside() == DisplayOutside::Inline && display.inside() != DisplayInside::Flow {
         return true;
     }
-    let table_like = display.inside() == DisplayInside::Table
-        || matches!(
-            display.outside(),
-            DisplayOutside::InternalTable | DisplayOutside::TableCaption
-        );
-    if table_like {
-        return is_html_table_element(doc, node);
+    if doc.is_quirks_mode() && is_html_table_element(doc, node) {
+        return true;
     }
     matches!(
         display.inside(),

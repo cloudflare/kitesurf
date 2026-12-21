@@ -1062,6 +1062,35 @@ pub fn paint_borders<S: PaintSink>(sink: &mut S, bounds: PhysicalRect, spec: &Bo
             _ => paint_side_style(sink, geometries[side], side, style, color),
         }
     }
+    if spec.radii.iter().all(|r| r.is_zero()) && !has_corner_shape(spec.corner_shapes) {
+        let (x, y, w, h) = (bounds.x, bounds.y, bounds.width, bounds.height);
+        let corners = [
+            (0usize, 3usize, x, y, widths[3], widths[0]),
+            (0, 1, x + w - widths[1], y, widths[1], widths[0]),
+            (
+                2,
+                1,
+                x + w - widths[1],
+                y + h - widths[2],
+                widths[1],
+                widths[2],
+            ),
+            (2, 3, x, y + h - widths[2], widths[3], widths[2]),
+        ];
+        for (a, b, cx, cy, cw, ch) in corners {
+            if cw > 0.0
+                && ch > 0.0
+                && visible(a)
+                && visible(b)
+                && spec.styles[a] == BorderStyleKind::Solid
+                && spec.styles[b] == BorderStyleKind::Solid
+                && spec.colors[a] == spec.colors[b]
+                && spec.colors[a].0[3] == 255
+            {
+                sink.fill_rect(rect(cx, cy, cw, ch), spec.colors[a]);
+            }
+        }
+    }
     if clip.is_some() {
         sink.pop_clip();
     }
@@ -2720,6 +2749,74 @@ pub fn table_grid_axes(
     sorted_unique(&mut xs);
     sorted_unique(&mut ys);
     (xs.len() >= 2 && ys.len() >= 2).then_some((xs, ys))
+}
+
+/// Border boxes of the table cells under a grid fragment, in grid coordinates.
+pub fn table_grid_cell_rects(
+    doc: &Document,
+    fragments: &FragmentTree,
+    grid_frag: FragmentId,
+) -> Vec<PhysicalRect> {
+    let mut cells = Vec::new();
+    collect_collapsed_cells(doc, fragments, grid_frag, &mut cells);
+    cells
+        .into_iter()
+        .map(|cell| cell.rect)
+        .filter(|r| r.width > 0.0 && r.height > 0.0)
+        .collect()
+}
+
+/// Border boxes of the cell fragments under a table part, relative to that part.
+pub fn table_part_cell_rects(
+    doc: &Document,
+    fragments: &FragmentTree,
+    part_frag: FragmentId,
+) -> Vec<PhysicalRect> {
+    let mut out = Vec::new();
+    collect_part_cell_rects(doc, fragments, part_frag, 0.0, 0.0, &mut out);
+    out
+}
+
+fn collect_part_cell_rects(
+    doc: &Document,
+    fragments: &FragmentTree,
+    part_frag: FragmentId,
+    ox: f32,
+    oy: f32,
+    out: &mut Vec<PhysicalRect>,
+) {
+    for child in fragments.children(part_frag) {
+        let Some(fragment) = fragments.get(child) else {
+            continue;
+        };
+        let Some(node) = fragment.node_id else {
+            continue;
+        };
+        let Some(cv) = doc.primary_styles(node) else {
+            continue;
+        };
+        let r = fragment.border_rect;
+        let (x, y) = (ox + r.x, oy + r.y);
+        match *cv.get_box().get_display() {
+            Display::TableCell => {
+                if !fragment.visibility_hidden() && r.width > 0.0 && r.height > 0.0 {
+                    out.push(PhysicalRect {
+                        x,
+                        y,
+                        width: r.width,
+                        height: r.height,
+                    });
+                }
+            }
+            Display::TableRow
+            | Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup => {
+                collect_part_cell_rects(doc, fragments, child, x, y, out)
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Return table column and column-group nodes in physical column order.
