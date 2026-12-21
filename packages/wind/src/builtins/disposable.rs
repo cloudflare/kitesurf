@@ -65,37 +65,50 @@ const DISPOSABLE_PRELUDE: &str = r#"(function () {
     if (hasError) throw completion;
     return undefined;
   } }).dispose;
+  var syncDisposeSymbol = Symbol.dispose;
   function disposeAsync(resources) {
-    var completion;
-    var hasError = false;
-    var needsAwait = false;
-    function record(error) {
-      if (hasError) completion = new SuppressedError(error, completion);
-      else { hasError = true; completion = error; }
-    }
-    function step(index) {
-      while (index >= 0) {
-        var resource = resources[index];
-        var method = resource[1];
-        index = index - 1;
-        if (method === undefined) { needsAwait = true; continue; }
-        var result;
-        try {
-          if (resource[2]) result = method(resource[3]);
-          else result = method.call(resource[0]);
-        } catch (error) { record(error); continue; }
-        needsAwait = true;
-        return Promise.resolve(result).then(function () {
-          return step(index);
-        }, function (error) {
-          record(error);
-          return step(index);
-        });
+    return new Promise(function (resolve, reject) {
+      var completion;
+      var hasError = false;
+      function record(error) {
+        if (hasError) completion = new SuppressedError(error, completion);
+        else { hasError = true; completion = error; }
       }
-      if (hasError) return Promise.reject(completion);
-      return Promise.resolve(undefined);
-    }
-    try { return step(resources.length - 1); } catch (error) { return Promise.reject(error); }
+      function finish() {
+        if (hasError) reject(completion);
+        else resolve(undefined);
+      }
+      function step(index) {
+        while (index >= 0) {
+          var resource = resources[index];
+          var method = resource[1];
+          index = index - 1;
+          var syncMethod = !resource[2] && resource[4] === syncDisposeSymbol;
+          var result;
+          if (method === undefined) {
+            result = undefined;
+          } else {
+            try {
+              if (resource[2]) result = method(resource[3]);
+              else result = method.call(resource[0]);
+            } catch (error) {
+              record(error);
+              if (!syncMethod) continue;
+              Promise.resolve(undefined).then(function () { step(index); });
+              return;
+            }
+            if (syncMethod) result = undefined;
+          }
+          Promise.resolve(result).then(function () { step(index); }, function (error) {
+            record(error);
+            step(index);
+          });
+          return;
+        }
+        finish();
+      }
+      step(resources.length - 1);
+    });
   }
   function resolveUndefined() { return Promise.resolve(undefined); }
   function rejectType(message) { return Promise.reject(new TypeError(message)); }
@@ -619,6 +632,97 @@ mod tests {
         engine
             .eval_script(source)
             .unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    fn eval_settled(setup: &str, query: &str) -> String {
+        let mut engine = Engine::new().expect("engine");
+        super::install_disposable_builtins(&mut engine.realm_mut().vm);
+        engine.eval_script(setup).expect("setup");
+        engine.eval_script(query).expect("query")
+    }
+
+    #[test]
+    fn async_dispose_awaits_once_per_resource_and_discards_sync_results() {
+        let null_setup = r#"var seq = [];
+            var s = new AsyncDisposableStack();
+            s.use(null);
+            Promise.all([
+              Promise.resolve().then(function(){return 0;}).then(function(){seq.push('job 1');}),
+              s.disposeAsync().then(function(){seq.push('dispose');}),
+              Promise.resolve().then(function(){return 0;}).then(function(){seq.push('job 2');})
+            ]);
+            "ok";"#;
+        let undefined_setup = null_setup.replace("s.use(null);", "s.use(undefined);");
+        let empty_setup = r#"var seq = [];
+            var s = new AsyncDisposableStack();
+            Promise.all([
+              Promise.resolve().then(function(){seq.push('job 1');}),
+              s.disposeAsync().then(function(){seq.push('dispose');}),
+              Promise.resolve().then(function(){seq.push('job 2');})
+            ]);
+            "ok";"#;
+        let never_setup = r#"var values = [];
+            var never = Promise.withResolvers().promise;
+            var s = new AsyncDisposableStack();
+            s.use({[Symbol.dispose]() { return never; }});
+            s.disposeAsync().then(function(){ values.push(42); });
+            async function g() {
+              await using x = {[Symbol.dispose]: function(){ return never; }};
+              values.push(43);
+            }
+            g();
+            "ok";"#;
+        let sync_setup = r#"var log = [];
+            var chain = Promise.resolve(0);
+            chain = chain.then(function(){log.push('t1');}).then(function(){log.push('t2');}).then(function(){log.push('t3');}).then(function(){log.push('t4');}).then(function(){log.push('t5');});
+            var s = new AsyncDisposableStack();
+            s.use({[Symbol.dispose](){ log.push('d1'); }});
+            s.use({[Symbol.dispose](){ log.push('d2'); }});
+            s.use({[Symbol.dispose](){ log.push('d3'); }});
+            s.disposeAsync().then(function(){log.push('dispose');}, function(){log.push('reject');});
+            "ok";"#;
+        let reject_setup = r#"var log = [];
+            var chain = Promise.resolve(0);
+            chain = chain.then(function(){log.push('t1');}).then(function(){log.push('t2');}).then(function(){log.push('t3');}).then(function(){log.push('t4');}).then(function(){log.push('t5');});
+            var s = new AsyncDisposableStack();
+            s.use({[Symbol.asyncDispose](){ log.push('d1'); }});
+            s.use({[Symbol.asyncDispose](){ log.push('d2'); return Promise.reject(new Error('x')); }});
+            s.disposeAsync().then(function(){log.push('dispose');}, function(){log.push('reject');});
+            "ok";"#;
+        let resolve_setup = reject_setup.replace(
+            "return Promise.reject(new Error('x'));",
+            "return Promise.resolve();",
+        );
+        let defer_setup = r#"var log = [];
+            var chain = Promise.resolve(0);
+            chain = chain.then(function(){log.push('t1');}).then(function(){log.push('t2');}).then(function(){log.push('t3');}).then(function(){log.push('t4');}).then(function(){log.push('t5');});
+            var s = new AsyncDisposableStack();
+            s.defer(function(){ log.push('d'); throw new Error('x'); });
+            s.disposeAsync().then(function(){log.push('dispose');}, function(){log.push('reject');});
+            "ok";"#;
+        let check = |setup: &str, query: &str, expected: &str| {
+            assert_eq!(eval_settled(setup, query), expected, "{setup}");
+        };
+        check(&null_setup, "seq.join(',')", "job 1,dispose,job 2");
+        check(&undefined_setup, "seq.join(',')", "job 1,dispose,job 2");
+        check(&empty_setup, "seq.join(',')", "job 1,dispose,job 2");
+        check(&never_setup, "values.join(',')", "43,42");
+        check(
+            &sync_setup,
+            "log.join(',')",
+            "d3,t1,d2,t2,d1,t3,t4,dispose,t5",
+        );
+        check(
+            &reject_setup,
+            "log.join(',')",
+            "d2,t1,d1,t2,t3,reject,t4,t5",
+        );
+        check(
+            &resolve_setup,
+            "log.join(',')",
+            "d2,t1,d1,t2,t3,dispose,t4,t5",
+        );
+        check(&defer_setup, "log.join(',')", "d,t1,reject,t2,t3,t4,t5");
     }
 
     #[test]

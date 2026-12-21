@@ -30,6 +30,7 @@ pub(super) struct UsingResource {
     pub value_reg: u8,
     pub method_reg: u8,
     pub active_reg: u8,
+    pub async_hint_reg: u8,
     pub is_async: bool,
 }
 
@@ -160,11 +161,13 @@ impl<'a> Compiler<'a> {
             let value_reg = self.alloc_hidden_local(span)?;
             let method_reg = self.alloc_hidden_local(span)?;
             let active_reg = self.alloc_hidden_local(span)?;
+            let async_hint_reg = self.alloc_hidden_local(span)?;
             resources.push(UsingResource {
                 pat: entry.pat,
                 value_reg,
                 method_reg,
                 active_reg,
+                async_hint_reg,
                 is_async: entry.is_async,
             });
         }
@@ -357,6 +360,7 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         if resource.is_async {
             let nullish_label = self.new_label();
+            let async_label = self.new_label();
             let check_label = self.new_label();
             let missing_label = self.new_label();
             let done_label = self.new_label();
@@ -366,7 +370,7 @@ impl<'a> Compiler<'a> {
             self.emit_ext_nullish_jump(
                 ExtOp::JmpIfNotNullish,
                 resource.method_reg,
-                check_label,
+                async_label,
                 span,
             );
             self.emit_get_symbol_prop(resource.method_reg, value_reg, SYMBOL_DISPOSE, span)?;
@@ -376,6 +380,10 @@ impl<'a> Compiler<'a> {
                 missing_label,
                 span,
             );
+            self.emit_bool(false, resource.async_hint_reg, span);
+            self.emit_jmp_label(check_label, span);
+            self.bind_label(async_label);
+            self.emit_bool(true, resource.async_hint_reg, span);
             self.bind_label(check_label);
             self.emit_require_callable(resource.method_reg, span)?;
             self.emit_mov(resource.value_reg, value_reg, span);
@@ -383,6 +391,7 @@ impl<'a> Compiler<'a> {
             self.emit_jmp_label(done_label, span);
             self.bind_label(nullish_label);
             self.emit_undefined(resource.method_reg, span);
+            self.emit_bool(true, resource.async_hint_reg, span);
             self.emit_mov(resource.value_reg, value_reg, span);
             self.emit_bool(true, resource.active_reg, span);
             self.emit_jmp_label(done_label, span);
@@ -538,6 +547,10 @@ impl<'a> Compiler<'a> {
                 self.bind_label(call_label);
                 self.emit_using_call(*resource, result_reg, span)?;
                 self.bind_label(result_label);
+                let keep_result = self.new_label();
+                self.emit_jmp_if_true_label(resource.async_hint_reg, keep_result, span);
+                self.emit_undefined(result_reg, span);
+                self.bind_label(keep_result);
                 self.emit_ext(ExtOp::Await, result_reg as u16, result_reg as u32, span);
             } else {
                 self.emit_using_call(*resource, result_reg, span)?;
@@ -811,6 +824,43 @@ mod tests {
             String(out);
             "#);
         assert_eq!(result, "true,true,true");
+    }
+
+    #[test]
+    fn await_using_sync_dispose_ignores_pending_result() {
+        let first = r#"
+            async function f() {
+              var r = "pending";
+              await using x = { [Symbol.dispose]: function () { return Promise.resolve(); } };
+              r = "done";
+            }
+            f();
+            "ok";
+            "#;
+        assert_eq!(run(first), "ok");
+        let mut realm = crate::Realm::new().expect("realm");
+        let mut host = crate::DefaultHost;
+        let setup = r#"
+            var done = "no";
+            async function f() {
+              await using x = { [Symbol.dispose]: function () { return new Promise(function () {}); } };
+              done = "yes";
+            }
+            f();
+            "#;
+        realm
+            .vm
+            .eval_source(setup, &mut host)
+            .unwrap_or_else(|error| panic!("{setup}: {error}"));
+        crate::builtins::promise::drain_microtasks(&mut realm.vm, &mut host, 1024).expect("drain");
+        let value = realm.vm.eval_source("done", &mut host).expect("query");
+        let text = crate::vm::ops::to_string_value_with_host(&mut realm.vm, &mut host, value)
+            .expect("toString");
+        let id = text.as_string().expect("string");
+        assert_eq!(
+            String::from_utf16_lossy(&realm.vm.heap.string_code_units(id)),
+            "yes"
+        );
     }
 
     #[test]
