@@ -121,6 +121,9 @@ struct ActiveSpan { node: Option<NodeId>, min_x: f32, max_x: f32, opacity: f32, 
 pub struct InlineScratch {
     ascii_font_cache: AsciiFontCache,
     collapsed_buf: String,
+    /// Start in `collapsed_buf` and box of each generated text, ascending. A side table
+    /// because DOM text far outnumbers it and need not carry a box in every `Part`.
+    generated_texts: Vec<(u32, BoxId)>,
     raw: Vec<Raw>,
     visit_stack: Vec<Visit>,
     dom_stack: Vec<DomVisit>,
@@ -159,6 +162,7 @@ pub struct InlineScratch {
 impl InlineScratch {
     fn clear_for_pass(&mut self) {
         self.collapsed_buf.clear();
+        self.generated_texts.clear();
         self.raw.clear();
         self.visit_stack.clear();
         self.dom_stack.clear();
@@ -193,6 +197,11 @@ impl InlineScratch {
         self.ascii_font_cache.clear_slots();
         self.dom_styles.clear();
         self.dom_text_styles.clear();
+    }
+    fn generated_text_box(&self, part: &Part) -> Option<BoxId> {
+        if part.node_id.is_some() { return None; }
+        let index = self.generated_texts.binary_search_by_key(&part.text_base, |&(start, _)| start).ok()?;
+        Some(self.generated_texts[index].1)
     }
     fn push_dom_style(&mut self, boxes: &BoxTree, style: BoxStyle) -> StyleId {
         let index = boxes.style_count() + self.dom_styles.len();
@@ -939,7 +948,7 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
             let node_style = ctx.boxes.style_by_id(root_node.style_id);
             let parent = parent_metrics(&ctx.text.fonts, node_style);
             let (mut seen, mut prior_space) = (false, false);
-            push_collapsed_text(s, ctx.box_text(root), root_node.node_id, root_node.style_id, node_style.white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, parent);
+            push_collapsed_text(s, ctx.box_text(root), root_node.node_id, Some(root), root_node.style_id, node_style.white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, parent);
             prune(ctx.boxes, s);
             return;
         }
@@ -971,7 +980,7 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
             BoxKind::Text => {
                 let owner = inline_cb_owner(ctx, node.node_id, root_node_id, false, s);
                 let parent = text_parent_metrics(ctx, id, node_style);
-                push_collapsed_text(s, ctx.box_text(id), node.node_id, node.style_id, node_style.white_space, &mut seen, &mut prior_space, off_x, off_y, owner, parent);
+                push_collapsed_text(s, ctx.box_text(id), node.node_id, Some(id), node.style_id, node_style.white_space, &mut seen, &mut prior_space, off_x, off_y, owner, parent);
             }
             BoxKind::Inline => {
                 if is_br_node(ctx, node.node_id) {
@@ -1100,6 +1109,7 @@ fn push_collapsed_text(
     s: &mut InlineScratch,
     raw_text: &str,
     node_id: Option<NodeId>,
+    box_id: Option<BoxId>,
     style_id: StyleId,
     white_space: WhiteSpaceMode,
     seen: &mut bool,
@@ -1123,6 +1133,9 @@ fn push_collapsed_text(
         *seen = true;
     }
     if len > 0 && !bidi_only {
+        if let (None, Some(id)) = (node_id, box_id) {
+            s.generated_texts.push((u32::try_from(start).unwrap_or(u32::MAX), id));
+        }
         s.raw.push(Raw::Text(RawText {
             node_id,
             start: u32::try_from(start).unwrap_or(u32::MAX),
@@ -1172,7 +1185,7 @@ fn collect_direct_dom(
                     let text_style = dom_inline_text_style(ctx.boxes, s, parent_style);
                     let white_space = style_by_id(ctx.boxes, &s.dom_styles, text_style).white_space;
                     let parent = parent_metrics(&ctx.text.fonts, style_by_id(ctx.boxes, &s.dom_styles, grandparent_style));
-                    push_collapsed_text(s, raw_text, Some(nid), text_style, white_space, &mut seen, &mut prior_space, off_x, off_y, None, parent);
+                    push_collapsed_text(s, raw_text, Some(nid), None, text_style, white_space, &mut seen, &mut prior_space, off_x, off_y, None, parent);
                 }
             }
             NodeKind::Element => {
@@ -2546,6 +2559,7 @@ fn emit_ellipsis_visual(
     let rect = physical_inline_rect(cursor, item_block, shape.advance, line_height, container, style.writing_mode, style.direction);
     s.line_items.push(LineItem::TextRun {
         node_id: None,
+        generated_by: None,
         font_id: shape.font_id,
         font_size_px: style.font_size,
         glyph_start,
@@ -3034,8 +3048,9 @@ fn emit_text_visual(
     let rect = physical_inline_rect(cursor + part.offset_x, item_block, entry.width, line_height, container, style.writing_mode, style.direction);
     let can_merge = allow_merge && part.offset_x == 0.0 && part.offset_y == 0.0 && shift == 0.0 && !part.soft_hyphen;
     if let Some(node_id) = part.node_id { mark_seen(s, node_id); }
-    if !(can_merge && coalesce_text_run(&mut s.line_items, part, glyph_start, glyph_len, rect, entry.width)) {
-        s.line_items.push(LineItem::TextRun { node_id: part.node_id, font_id: part.run.font_id, font_size_px: part.run.font_size_px, glyph_start, glyph_len, source_start: part.run.source_start, source_end: part.run.source_end, x: rect.x, y: rect.y, width: entry.width, is_rtl: part.run.is_rtl, is_vertical: part.run.is_vertical });
+    let generated_by = s.generated_text_box(&part);
+    if !(can_merge && coalesce_text_run(&mut s.line_items, part, generated_by, glyph_start, glyph_len, rect, entry.width)) {
+        s.line_items.push(LineItem::TextRun { node_id: part.node_id, generated_by, font_id: part.run.font_id, font_size_px: part.run.font_size_px, glyph_start, glyph_len, source_start: part.run.source_start, source_end: part.run.source_end, x: rect.x, y: rect.y, width: entry.width, is_rtl: part.run.is_rtl, is_vertical: part.run.is_vertical });
     }
 }
 fn shift_glyphs(glyphs: &mut [ShapedGlyph], shift: f32, vertical: bool) {
@@ -3043,11 +3058,11 @@ fn shift_glyphs(glyphs: &mut [ShapedGlyph], shift: f32, vertical: bool) {
         if vertical { glyph.x_offset += shift; } else { glyph.y_offset += shift; }
     }
 }
-fn coalesce_text_run(items: &mut [LineItem], part: Part, glyph_start: u32, glyph_len: u32, rect: PhysicalRect, width: f32) -> bool {
+fn coalesce_text_run(items: &mut [LineItem], part: Part, generated: Option<BoxId>, glyph_start: u32, glyph_len: u32, rect: PhysicalRect, width: f32) -> bool {
     if part.run.is_rtl { return false; }
-    let Some(LineItem::TextRun { node_id, font_id, font_size_px, glyph_start: prev_start, glyph_len: prev_len, source_end, x, y, width: prev_width, is_rtl, is_vertical, .. }) = items.last_mut() else { return false; };
+    let Some(LineItem::TextRun { node_id, generated_by, font_id, font_size_px, glyph_start: prev_start, glyph_len: prev_len, source_end, x, y, width: prev_width, is_rtl, is_vertical, .. }) = items.last_mut() else { return false; };
     if *is_rtl || *is_vertical != part.run.is_vertical { return false; }
-    if *node_id != part.node_id || *font_id != part.run.font_id || font_size_px.to_bits() != part.run.font_size_px.to_bits() { return false; }
+    if *node_id != part.node_id || *generated_by != generated || *font_id != part.run.font_id || font_size_px.to_bits() != part.run.font_size_px.to_bits() { return false; }
     if prev_start.checked_add(*prev_len) != Some(glyph_start) || *source_end > part.run.source_start { return false; }
     let aligned = if part.run.is_vertical {
         x.to_bits() == rect.x.to_bits() && (*y + *prev_width - rect.y).abs() < 1e-3

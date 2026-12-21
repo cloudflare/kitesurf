@@ -17,6 +17,7 @@ use peniko::{
 };
 use rustc_hash::FxHashMap;
 use wave_dom::NodeId;
+use wave_layout::box_tree::PseudoSource;
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::style_extract::{extract_box_style, FontFamilyEntry};
 use wave_layout::BoxId;
@@ -150,26 +151,27 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
         }
     }
 
-    fn synthetic_oblique(&self, node: NodeId, weight: f32, style: FontStyle, stretch: f32) -> bool {
-        self.doc
-            .dom
-            .with_computed_style(node, |cv| {
-                let box_style = extract_box_style(cv);
-                let families: Vec<FontFamilyRef<'_>> = box_style
-                    .font_families
-                    .iter()
-                    .map(|family| match family {
-                        FontFamilyEntry::Named(name) => FontFamilyRef::Named(name.as_ref()),
-                        FontFamilyEntry::Generic(generic) => FontFamilyRef::Generic(*generic),
-                    })
-                    .collect();
-                self.doc
-                    .text
-                    .fonts
-                    .resolve_ordered_detailed(&families, weight, style, stretch, None)
-                    .is_some_and(|resolved| resolved.synthetic_oblique)
+    fn synthetic_oblique(
+        &self,
+        cv: &::style::properties::ComputedValues,
+        weight: f32,
+        style: FontStyle,
+        stretch: f32,
+    ) -> bool {
+        let box_style = extract_box_style(cv);
+        let families: Vec<FontFamilyRef<'_>> = box_style
+            .font_families
+            .iter()
+            .map(|family| match family {
+                FontFamilyEntry::Named(name) => FontFamilyRef::Named(name.as_ref()),
+                FontFamilyEntry::Generic(generic) => FontFamilyRef::Generic(*generic),
             })
-            .unwrap_or(false)
+            .collect();
+        self.doc
+            .text
+            .fonts
+            .resolve_ordered_detailed(&families, weight, style, stretch, None)
+            .is_some_and(|resolved| resolved.synthetic_oblique)
     }
 
     fn measure_form_text(&self, node: NodeId, text: &str, font_size_px: f32) -> Option<f32> {
@@ -204,17 +206,8 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
         Some(shaped.glyphs.iter().map(|glyph| glyph.x_advance).sum())
     }
 
-    fn generated_text_origin(&self, box_id: BoxId) -> Option<NodeId> {
-        let boxes = self.doc.layout.boxes();
-        let mut current = Some(box_id);
-        while let Some(id) = current {
-            let node = boxes.get(id)?;
-            if node.node_id.is_some() {
-                return node.node_id;
-            }
-            current = node.parent;
-        }
-        None
+    fn generating_pseudo(&self, box_id: BoxId) -> Option<PseudoSource> {
+        self.doc.layout.boxes().generating_pseudo(box_id)
     }
 }
 
@@ -2088,8 +2081,8 @@ mod tests {
     use crate::paint::scene_record::{RecordingScene, FONT_DATA_REF_BLOB, RBI_RESOURCE_KIND_FONT_DATA};
     use crate::paint::scene_replay::{replay_into, ResourceStore};
     use crate::wave_doc::WaveDoc;
-    use wave_dom::element::ReplacedData;
-    use wave_dom::Document;
+    use wave_dom::element::{NamespaceId, ReplacedData};
+    use wave_dom::{Damage, Document};
     use wave_layout::geometry::PhysicalRect;
     use wave_text::fonts::FontRegistry;
 
@@ -2315,6 +2308,42 @@ mod tests {
             !visitor.colors.contains(&(255, 255, 255, 255)),
             "white skipped"
         );
+    }
+
+    fn glyph_colors(doc: &mut WaveDoc) -> Vec<(u8, u8, u8, u8)> {
+        let mut scene = RecordingScene::for_replay();
+        scene.set_viewport(200, 120, 0, 0);
+        doc.paint_into_recording_scene(&mut scene, VIEWPORT, false);
+        let mut visitor = SolidFillVisitor::default();
+        decode(&scene.finish_framed(), &mut visitor).expect("decode");
+        visitor.glyph_colors
+    }
+
+    #[test]
+    fn a_color_only_pseudo_restyle_repaints_without_layout() {
+        let html = "<!doctype html><html><head><style>body{margin:0}\
+            p::before{content:\"x\";color:rgb(255,0,0)} p.on::before{color:rgb(0,128,0)}\
+            li::marker{color:rgb(255,0,0)} li.on::marker{color:rgb(0,128,0)}\
+            li span{visibility:hidden}</style></head><body>\
+            <p></p><ol><li><span>a</span></li></ol></body></html>";
+        let mut doc = WaveDoc::from_document(Document::from_html(html), test_fonts());
+        doc.set_viewport(VIEWPORT.width, VIEWPORT.height);
+        doc.resolve_layout(0.0);
+        let before = glyph_colors(&mut doc);
+        assert!(before.len() >= 2, "::before and marker: {before:?}");
+        assert!(before.iter().all(|c| *c == (255, 0, 0, 255)), "{before:?}");
+        for selector in ["p", "li"] {
+            let root = doc.dom.root();
+            let node = doc.dom.query_selector(root, selector).unwrap().unwrap();
+            let attr = html5ever::LocalName::from("class");
+            assert!(doc.dom.set_attr(node, attr, NamespaceId::None, None, "on"));
+        }
+        assert!(!doc.resolve_style(0.0), "a color must not need layout");
+        assert!(doc.last_resolve_damage.contains(Damage::PAINT));
+        doc.layout_only();
+        let after = glyph_colors(&mut doc);
+        assert_eq!(after.len(), before.len());
+        assert!(after.iter().all(|c| *c == (0, 128, 0, 255)), "{after:?}");
     }
 
     #[test]

@@ -2230,6 +2230,7 @@ mod round2_tests {
         let frag = fragments.alloc_fragment(FragmentInit::new(sticky_box, None, rect));
         let line_items = [crate::fragment::LineItem::TextRun {
             node_id: Some(wave_dom::NodeId::from_index(7).expect("node")),
+            generated_by: None,
             font_id: 0,
             font_size_px: 16.0,
             glyph_start: 0,

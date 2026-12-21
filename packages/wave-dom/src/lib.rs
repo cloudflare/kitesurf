@@ -5567,6 +5567,10 @@ impl Document {
         node: NodeId,
         pseudo: PseudoElement,
     ) -> Option<ServoArc<style::properties::ComputedValues>> {
+        if pseudo.is_eager() {
+            let data = self.element(node)?.stylo_data.borrow();
+            return data.styles.pseudos.get(&pseudo).cloned();
+        }
         if !self.has_shadow_roots() && !self.stylist.has_any_document_rules_for_pseudo(&pseudo) {
             return None;
         }

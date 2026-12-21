@@ -667,6 +667,10 @@ fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSumm
         || flags.contains(Damage::COUNTERS)
         || flags.contains(Damage::SLOTS);
     let resolved_nodes = !resolved.is_empty();
+    // A restyled pseudo-element is only a changed node, since its box may lie outside its
+    // element. The paint list alone would then leave its old pixels in a partial frame.
+    let paint_list_is_complete =
+        doc.last_resolve_paint_nodes.len() == doc.last_resolve_changed_nodes.len();
     let mut summary = DamageSummary::default();
     if layout {
         if resolved_nodes && !doc.last_resolve_changed_nodes.is_empty() {
@@ -698,6 +702,7 @@ fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSumm
                 &mut summary.paint_overflow,
             );
         } else if resolved_nodes
+            && paint_list_is_complete
             && (!doc.last_resolve_paint_nodes.is_empty() || !doc.last_resolve_ink_nodes.is_empty())
         {
             push_damage_nodes(

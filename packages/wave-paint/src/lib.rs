@@ -18,6 +18,7 @@ use std::hash::{Hash, Hasher};
 
 use wave_dom::element::{FormControlState, ReplacedData};
 use wave_dom::{Document, NodeId};
+use wave_layout::box_tree::PseudoSource;
 use wave_layout::fragment::{Fragment, FragmentTree};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
 
@@ -264,10 +265,11 @@ pub trait PaintResourceProvider {
         None
     }
 
-    /// True when `node` needs a synthetic oblique for the requested font style.
+    /// True when the font of `_cv` needs a synthetic oblique for the requested font style.
+    /// Takes a style, not a node, because a pseudo-element can name its own fonts.
     fn synthetic_oblique(
         &self,
-        _node: NodeId,
+        _cv: &style::properties::ComputedValues,
         _weight: f32,
         _style: wave_text::fonts::FontStyle,
         _stretch: f32,
@@ -280,9 +282,9 @@ pub trait PaintResourceProvider {
         None
     }
 
-    /// Element whose style node-less text in `box_id`, such as an outside list marker, inherits:
-    /// the DOM node of `box_id` or else of its nearest box ancestor that has one.
-    fn generated_text_origin(&self, _box_id: wave_layout::BoxId) -> Option<NodeId> {
+    /// Pseudo-element that generated `box_id` or the pseudo box around it, whose style paints
+    /// text without a DOM node; `None` for a box that belongs to an element.
+    fn generating_pseudo(&self, _box_id: wave_layout::BoxId) -> Option<PseudoSource> {
         None
     }
 }
@@ -2019,8 +2021,9 @@ mod tests {
     use std::collections::HashMap;
     use wave_dom::element::{FormControlState, ReplacedData};
     use wave_dom::{Document, NodeId};
+    use wave_layout::box_tree::{BoxTree, PseudoSource};
     use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
-    use wave_layout::LayoutEngine;
+    use wave_layout::{BoxId, LayoutEngine};
     use wave_text::TextContext;
 
     #[derive(Default)]
@@ -3263,21 +3266,48 @@ mod tests {
         );
     }
 
+    struct BoxTreeProvider<'a>(&'a BoxTree);
+    impl PaintResourceProvider for BoxTreeProvider<'_> {
+        fn generating_pseudo(&self, box_id: BoxId) -> Option<PseudoSource> {
+            self.0.generating_pseudo(box_id)
+        }
+    }
+
+    #[test]
+    fn each_generated_run_takes_the_color_of_its_own_pseudo() {
+        let (doc, layout) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0;color:#000}\
+             b::before{content:'x';color:rgb(255,0,0)} b::after{content:'y';color:rgb(0,255,0)}\
+             li::marker{color:rgb(0,0,255)} ul{list-style-position:inside}\
+             i{display:contents} i::after{display:contents;content:'z';color:rgb(255,0,0)}\
+             </style></head><body><p><b>-</b></p><ol><li>-</li></ol><ul><li>-</li></ul>\
+             <p><i>-</i></p></body></html>",
+        );
+        let mut sink = RecordingSink::default();
+        DisplayListBuilder::new().paint_document_with_resources(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut sink,
+            Some(&BoxTreeProvider(layout.boxes())),
+        );
+        let colors = &sink.glyph_colors;
+        let count = |color| colors.iter().filter(|c| c.0 == color).count();
+        assert!(count(red()) >= 2, "::before, contents: {colors:?}");
+        assert!(count(green()) >= 1, "::after: {colors:?}");
+        assert!(count(blue()) >= 2, "both markers: {colors:?}");
+        assert_eq!(count(Rgba8::BLACK.0), 4, "DOM text only: {colors:?}");
+    }
+
     #[test]
     fn generated_text_paints_with_the_inherited_text_fill() {
-        struct OriginProvider(NodeId);
-        impl PaintResourceProvider for OriginProvider {
-            fn generated_text_origin(&self, _box_id: wave_layout::BoxId) -> Option<NodeId> {
-                Some(self.0)
-            }
-        }
         let (doc, layout) = layout_html(
             "<!doctype html><html><head><style>body{margin:0}\
              :root{color:rgb(255,0,0);-webkit-text-fill-color:rgb(0,255,0)}\
              #gen::before{content:'x'} li span{visibility:hidden}</style></head><body>\
              <div id='gen'></div><ol><li id='item'><span>a</span></li></ol></body></html>",
         );
-        let item = doc.query_selector(doc.root(), "#item").unwrap().unwrap();
         let mut builder = DisplayListBuilder::new();
         let mut sink = RecordingSink::default();
         builder.paint_document_with_resources(
@@ -3286,7 +3316,7 @@ mod tests {
             layout.scroll(),
             viewport(),
             &mut sink,
-            Some(&OriginProvider(item)),
+            Some(&BoxTreeProvider(layout.boxes())),
         );
         assert!(
             sink.glyph_colors.len() >= 2,
