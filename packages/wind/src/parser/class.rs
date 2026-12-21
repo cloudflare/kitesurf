@@ -329,8 +329,14 @@ impl Parser<'_> {
         }
         let value = if self.eat_punct(Punct::Assign)? {
             let outer = self.ctx;
-            (self.ctx.allow_super, self.ctx.allow_super_call) = (true, false);
-            (self.ctx.in_function, self.ctx.class_init) = (true, true);
+            self.ctx.allow_super = true;
+            self.ctx.allow_super_call = false;
+            self.ctx.in_function = true;
+            self.ctx.class_init = true;
+            self.ctx.allow_await = false;
+            self.ctx.await_reserved = self.is_module;
+            self.ctx.in_generator = false;
+            self.ctx.yield_reserved = true;
             let value = self.parse_assignment_expression();
             self.ctx = outer;
             value?

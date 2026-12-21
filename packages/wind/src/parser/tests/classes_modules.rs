@@ -63,6 +63,25 @@ fn classes_private_fields_and_static_blocks() {
 }
 
 #[test]
+fn class_field_initializer_context() {
+    for source in [
+        "async function f() { return class { x = await; }; }",
+        "var await = 1; class C { x = await };",
+        "class C { x = await };",
+    ] {
+        parse_ok(source);
+    }
+    for source in [
+        "async () => class { [await] = 1 };",
+        "async () => class { x = await 1 };",
+        "class C { x = await 1 };",
+    ] {
+        parse_err(source);
+    }
+    parse_module_err("class C { x = await };");
+}
+
+#[test]
 fn esm_imports_exports_and_attributes() {
     for source in [
         "import \"side.js\";",
