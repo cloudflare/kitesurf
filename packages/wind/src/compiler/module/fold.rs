@@ -35,16 +35,6 @@ pub(super) fn const_number(value: &Folded) -> Option<f64> {
     }
 }
 
-pub(crate) fn folded_number_i8(value: &Folded) -> Option<i8> {
-    let Folded::Number(n) = value else {
-        return None;
-    };
-    if n.fract() != 0.0 || *n < i8::MIN as f64 || *n > i8::MAX as f64 {
-        return None;
-    }
-    Some(*n as i8)
-}
-
 pub(super) fn apply_binary_const(op: BinaryOp, left: &Folded, right: &Folded) -> Option<Folded> {
     use BinaryOp::*;
     if let (Folded::Str(a), Folded::Str(b)) = (left, right) {

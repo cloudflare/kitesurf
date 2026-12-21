@@ -175,24 +175,12 @@ impl SinglePass<'_> {
         match target {
             Ev::Local { reg, .. } => {
                 let rhs = self.parse_assignment()?;
-                if matches!(op, Op::Add | Op::Sub)
+                if op == Op::Add
                     && let Ev::Const(cv) = &rhs
-                    && let Some(v) = folded_i8(cv)
+                    && let Some(imm) = folded_i8(cv)
                 {
-                    let imm = if op == Op::Add {
-                        Some(v)
-                    } else {
-                        let neg = -(v as i16);
-                        if (-(i8::MAX as i16 + 1)..=i8::MAX as i16).contains(&neg) {
-                            Some(neg as i8)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(imm) = imm {
-                        self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
-                        return Ok(Ev::LocalValue(reg));
-                    }
+                    self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
+                    return Ok(Ev::LocalValue(reg));
                 }
                 let right = self.value_reg(rhs, span)?;
                 self.emit_binary_regs(reg, op, reg, right, span)?;

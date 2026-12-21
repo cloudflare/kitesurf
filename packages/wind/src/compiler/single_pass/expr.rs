@@ -421,30 +421,18 @@ impl SinglePass<'_> {
         {
             return Ok(Ev::Const(cv));
         }
-        if matches!(op, Op::Add | Op::Sub)
+        if op == Op::Add
             && !matches!(left, Ev::Const(_))
             && let Ev::Const(cv) = &right
-            && let Some(v) = folded_i8(cv)
+            && let Some(imm) = folded_i8(cv)
         {
-            let imm = if op == Op::Add {
-                Some(v)
-            } else {
-                let neg = -(v as i16);
-                if (-(i8::MAX as i16 + 1)..=i8::MAX as i16).contains(&neg) {
-                    Some(neg as i8)
-                } else {
-                    None
-                }
+            let lreg = self.value_reg(left, span)?;
+            let res = match dst {
+                Some(res) => res,
+                None => self.alloc_temp()?,
             };
-            if let Some(imm) = imm {
-                let lreg = self.value_reg(left, span)?;
-                let res = match dst {
-                    Some(res) => res,
-                    None => self.alloc_temp()?,
-                };
-                self.emit_abci(Opcode::AddIntImm, res, lreg, imm, span);
-                return Ok(Ev::Temp(res));
-            }
+            self.emit_abci(Opcode::AddIntImm, res, lreg, imm, span);
+            return Ok(Ev::Temp(res));
         }
         if let Some(spec) = binary_const_op(op) {
             if let Ev::Const(cv) = &right

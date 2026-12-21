@@ -576,7 +576,7 @@ impl<'a> Compiler<'a> {
         right: ExprId,
         span: Span,
     ) -> Result<(), JsError> {
-        if let Some(imm) = self.fused_imm(op, left, right) {
+        if let Some(imm) = self.add_imm(op, right) {
             let mark = self.temp_mark();
             let lreg = self.binary_left_operand(left, right, dst, span)?;
             self.emit_abci(Opcode::AddIntImm, dst, lreg, imm, span);
@@ -656,28 +656,13 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn fused_imm(&mut self, op: BinaryOp, left: ExprId, right: ExprId) -> Option<i8> {
-        if !matches!(op, BinaryOp::Add | BinaryOp::Sub) || left.is_none() {
+    // Subtraction cannot use addition of a negated immediate: the left operand
+    // may concatenate strings under + or observe a different coercion hint.
+    pub(super) fn add_imm(&mut self, op: BinaryOp, right: ExprId) -> Option<i8> {
+        if op != BinaryOp::Add {
             return None;
         }
-        let value = self.const_expr_value(right)?;
-        if !value.is_i32() {
-            return None;
-        }
-        let raw = value.as_i32_unchecked();
-        if !(-128..=127).contains(&raw) {
-            return None;
-        }
-        let value = raw as i8;
-        if op == BinaryOp::Add {
-            return Some(value);
-        }
-        let neg = -(value as i16);
-        if neg >= i8::MIN as i16 && neg <= i8::MAX as i16 {
-            Some(neg as i8)
-        } else {
-            None
-        }
+        self.const_expr_value(right)?.as_i32()?.try_into().ok()
     }
 
     pub(super) fn prepare_binary_left(
