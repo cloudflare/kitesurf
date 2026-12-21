@@ -240,6 +240,8 @@ pub struct ConstraintSpace {
     pub bfc_container_inline: f32,
     pub used_inline: Option<f32>,
     pub used_block: Option<f32>,
+    /// Collapsed-border cell border edges `[top, right, bottom, left]`, already halved.
+    pub border_override: Option<[f32; 4]>,
     pub keep_inline_band: (f32, f32),
     pub keep_inline_extent: Option<(f32, f32)>,
     pub definite_block: bool,
@@ -275,6 +277,7 @@ impl ConstraintSpace {
             bfc_container_inline: available.inline,
             used_inline: None,
             used_block: None,
+            border_override: None,
             keep_inline_band: (f32::NEG_INFINITY, f32::INFINITY),
             keep_inline_extent: None,
             definite_block: false,
@@ -305,6 +308,14 @@ impl ConstraintSpace {
             .is_some_and(|(top, bottom)| abs_block_y + block_size >= top && abs_block_y <= bottom);
         band_hit || extent_hit
     }
+    fn write_border_override(&self, hasher: &mut Fnv1a) {
+        hasher.write_bool(self.border_override.is_some());
+        if let Some(border) = self.border_override {
+            for value in border {
+                hasher.write_f32(value);
+            }
+        }
+    }
     fn write_keep_extent(&self, hasher: &mut Fnv1a) {
         hasher.write_bool(self.keep_inline_extent.is_some());
         if let Some((top, bottom)) = self.keep_inline_extent {
@@ -325,6 +336,7 @@ impl ConstraintSpace {
         hasher.write_bool(self.definite_block);
         hasher.write_option_f32(self.used_inline);
         hasher.write_option_f32(self.used_block);
+        self.write_border_override(&mut hasher);
         hasher.write_subgrid(self.subgrid_cols.as_ref());
         hasher.write_subgrid(self.subgrid_rows.as_ref());
         hasher.finish()
@@ -346,6 +358,7 @@ impl ConstraintSpace {
         hasher.write_bool(self.definite_block);
         hasher.write_option_f32(self.used_inline);
         hasher.write_option_f32(self.used_block);
+        self.write_border_override(&mut hasher);
         hasher.write_subgrid(self.subgrid_cols.as_ref());
         hasher.write_subgrid(self.subgrid_rows.as_ref());
         hasher.finish()
@@ -360,6 +373,7 @@ impl ConstraintSpace {
         hasher.write_f32(self.top_strut.negative);
         hasher.write_option_f32(self.used_inline);
         hasher.write_option_f32(self.used_block);
+        self.write_border_override(&mut hasher);
         hasher.write_subgrid(self.subgrid_cols.as_ref());
         hasher.write_subgrid(self.subgrid_rows.as_ref());
         hasher.write_u64(exclusion_fingerprint);

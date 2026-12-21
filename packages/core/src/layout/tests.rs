@@ -73,6 +73,7 @@ mod svg_zero_axis_intrinsic;
 mod tab_expansion;
 mod table_baseline;
 mod table_cell_style;
+mod table_cells_and_columns;
 mod table_fixed_columns;
 mod table_margin_collapse;
 mod table_presentational_hints;

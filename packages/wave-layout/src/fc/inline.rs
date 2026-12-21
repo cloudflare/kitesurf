@@ -517,7 +517,11 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
     let indent = style.text_indent.resolve_or_zero(space.pct_inline);
     let allow_wrap = style.white_space.allows_wrap();
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
-    let root_edges = edges(style, basis, mode, direction);
+    let mut root_edges = edges(style, basis, mode, direction);
+    if let (Some(border), Some(BoxKind::TableCell)) = (space.border_override, boxes.get(box_id).map(|n| n.kind)) {
+        root_edges.border = phys(border);
+        recompute_logical(&mut root_edges, mode, direction);
+    }
     let (pb_inline, _) = extents(root_edges.logical);
     let (sizing, width_value, min_width_value, max_width_value) = (style.box_sizing, style.width, style.min_width, style.max_width);
     let mut s = ctx.inline_scratch.take().unwrap_or_else(new_inline_scratch);
@@ -572,7 +576,11 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let establishes_bfc = establishes_inline_bfc(style);
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
     let available = space.fixed_inline.unwrap_or(space.available.inline).max(0.0);
-    let raw_edges = edges(style, basis, mode, direction);
+    let mut raw_edges = edges(style, basis, mode, direction);
+    if let (Some(border), BoxKind::TableCell) = (space.border_override, root.kind) {
+        raw_edges.border = phys(border);
+        recompute_logical(&mut raw_edges, mode, direction);
+    }
     let (pb_inline, pb_block) = extents(raw_edges.logical);
     let inline_value = if vertical { style.height } else { style.width };
     let inline_intrinsic = matches!(inline_value, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
@@ -2404,7 +2412,11 @@ fn measure_items(items: &[Item], pool: &[Part], indent: f32, wrap: bool) -> Intr
         let width = item.width(line, pool);
         line += width;
         segment += width;
-        trailing = item.trailing();
+        if !matches!(item, Item::Edge(_)) && !item.is_bidi_marker(pool) {
+            if !matches!(item, Item::Oof(_, _, _) | Item::OofBlock(_, _, _)) {
+                trailing = item.trailing();
+            }
+        }
         if item.break_after(wrap) || item.mandatory() {
             min = min.max((segment + (if first { indent } else { 0.0 }) - trailing).max(0.0));
             segment = 0.0;

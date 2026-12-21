@@ -1980,7 +1980,7 @@ fn paint_vertical_order(rtl: bool, side: usize) -> u32 {
 }
 
 fn paint_horizontal_order(side: usize) -> u32 {
-    if side == 0 {
+    if side == 2 {
         0
     } else {
         1

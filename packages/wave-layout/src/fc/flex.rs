@@ -584,7 +584,7 @@ mod helpers {
         } else {
             (style.height, style.width, style.min_height, style.max_height, style.min_width, style.max_width)
         };
-        let main_prop = if is_table { non_pct_box(main_style, main_basis, main_pb, sizing) } else { resolve_box(main_style, main_basis, main_pb, sizing) };
+        let main_prop = resolve_box(main_style, main_basis, main_pb, sizing);
         let basis_prop = resolve_box(style.flex_basis, main_basis, main_pb, sizing);
         let cross_prop = if is_table { non_pct_box(cross_style, cross_basis, cross_pb, sizing) } else { resolve_box(cross_style, cross_basis, cross_pb, sizing) };
         let mut min_main = resolve_box(min_main_style, main_basis, main_pb, sizing).unwrap_or(0.0);

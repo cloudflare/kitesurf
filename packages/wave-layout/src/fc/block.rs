@@ -179,7 +179,11 @@ mod inner {
             local_space = reproject_space(space, mode, cb_dir); &local_space
         } else { space };
         let basis = inline_basis(space);
-        let edges = resolve_edges(style, basis, mode, cb_dir);
+        let mut edges = resolve_edges(style, basis, mode, cb_dir);
+        if let (Some(border), BoxKind::TableCell) = (space.border_override, node.kind) {
+            edges.border = border;
+            edges.logical.border = physical_edges_to_logical(edges_to_physical(border), mode, cb_dir);
+        }
         let (padding, border) = (edges.padding, edges.border);
         let (pb_inline, pb_block) = (logical_inline_extent(&edges), logical_block_extent(&edges));
         let inline_style = if mode.is_vertical() { style.height } else { style.width };
@@ -615,6 +619,7 @@ mod inner {
             space.is_new_bfc = false;
             space.used_inline = None;
             space.used_block = None;
+            space.border_override = None;
             space.abs_block_y = self.space.abs_block_y + self.logical_padding.block_start + self.cursor + self.pending.sum();
             if child_style.writing_mode != self.mode {
                 reproject_space(&space, child_style.writing_mode, self.dir)
