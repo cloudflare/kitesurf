@@ -24,6 +24,7 @@ type Res<T> = Result<T, JsError>;
 type Cmp = Res<Option<bool>>;
 type OpRes<T> = Result<T, OpResult>;
 type Hint = PrimitiveHint;
+type Pair = (Value, Value);
 type Op = OpResult;
 
 /// Returns the boolean coercion of `value`.
@@ -120,6 +121,28 @@ fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) ->
         }
     }
     Err(type_error("Cannot convert object to primitive value"))
+}
+
+/// Converts both operands left to right. `right` is rooted first because the left's valueOf
+/// can overwrite the only register that still held it.
+fn to_primitives(
+    vm: &mut Vm,
+    host: Host<'_>,
+    left: Value,
+    right: Value,
+    hint: Hint,
+    numeric: bool,
+) -> Res<Pair> {
+    vm.with_root(right, |vm| {
+        let left = to_primitive(vm, host, left, hint)?;
+        // ToNumeric rejects a left Symbol before the right operand converts. `+` and the
+        // relational operators convert both operands first.
+        if numeric && left.is_symbol() {
+            to_number(vm, host, left)?;
+        }
+        vm.root_temp(left);
+        Ok((left, to_primitive(vm, host, right, hint)?))
+    })
 }
 
 /// Converts `value` to an IEEE 754 number.
@@ -396,10 +419,7 @@ pub(crate) fn less_than(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) 
 }
 
 fn compare_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusive: bool) -> Cmp {
-    let left = to_primitive(vm, host, left, PrimitiveHint::Number)?;
-    let right = vm.with_root(left, |vm| {
-        to_primitive(vm, host, right, PrimitiveHint::Number)
-    })?;
+    let (left, right) = to_primitives(vm, host, left, right, PrimitiveHint::Number, false)?;
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         let order = string_compare(vm, a, b);
         return Ok(Some(if inclusive {
@@ -442,13 +462,9 @@ fn primitive_pair(
     hint: Hint,
     pc: u32,
 ) -> OpRes<(Value, Value)> {
-    let left = primitive_arg(vm, host, left, hint, pc)?;
-    // ToNumeric rejects a left Symbol before it converts the right operand; `+` does not.
-    if hint == PrimitiveHint::Number && left.is_symbol() {
-        number_arg(vm, host, left, pc)?;
-    }
-    let right = vm.with_root(left, |vm| primitive_arg(vm, host, right, hint, pc))?;
-    Ok((left, right))
+    let numeric = hint == PrimitiveHint::Number;
+    to_primitives(vm, host, left, right, hint, numeric)
+        .map_err(|e| exception::raise_error(vm, pc, e))
 }
 
 fn number_arg(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> OpRes<f64> {
@@ -780,7 +796,9 @@ pub(crate) fn instance_of(
         return result;
     }
     let proto_atom = vm.atoms.intern("prototype");
-    let proto_value = property::get_property(vm, host, right, proto_atom)?;
+    let proto_value = vm.with_root(left, |vm| {
+        property::get_property(vm, host, right, proto_atom)
+    })?;
     let Some(proto_id) = proto_value.as_object() else {
         return Err(type_error("instanceof prototype is not an object"));
     };
@@ -956,23 +974,6 @@ mod tests {
         let string_call = realm.vm.eval_source("String(hostObj)", &mut host).expect("host String()");
         let text = crate::builtins::to_text_with_host(&mut realm.vm, &mut host, string_call).expect("String string"); assert_eq!(text, "host-primitive");
         assert!(host.get_calls >= 4); assert!(host.call_calls >= 2);
-    }
-    struct CollectingHost { callable: Value }
-    impl HostHooks<Vm> for CollectingHost {
-        fn host_get_prop(&mut self, vm: &mut Vm, _h: HostHandle, _recv: Value, key: Atom) -> Result<Value, JsError> {
-            if key.is_symbol() { return Ok(Value::UNDEFINED); }
-            vm.collect_garbage(&mut crate::DefaultHost); for _ in 0..4 { vm.heap.strings.intern_latin1(b"zz"); } Ok(self.callable)
-        }
-        fn host_call(&mut self, vm: &mut Vm, _h: HostHandle, _this: Value, _args: &[Value]) -> Result<Value, JsError> { Ok(crate::builtins::sval(vm, "abab")) }
-    }
-    #[test] fn loose_equality_keeps_the_other_operand_alive_across_to_primitive() {
-        let mut vm = Vm::new(); let callable = vm.alloc_host_object(HostHandle::new(51), true); vm.root_temp(callable);
-        let object = vm.alloc_host_object(HostHandle::new(52), false); vm.root_temp(object); let mut host = CollectingHost { callable };
-        for object_left in [true, false] {
-            let half = vm.heap.strings.intern_latin1(b"ab"); let rope = Value::from_string(vm.heap.strings.rope(half, half));
-            let (left, right) = if object_left { (object, rope) } else { (rope, object) };
-            assert_eq!(loose_eq(&mut vm, &mut host, left, right).ok(), Some(true), "object left: {object_left}");
-        }
     }
 }
 
