@@ -127,6 +127,22 @@ mod tests {
         engine.eval_value(source).expect_err("expected error").kind
     }
     #[test]
+    fn reflect_keeps_signed_names_distinct_from_element_indices() {
+        let source = r#"
+            var a = [10, 20];
+            a.tag = 0;
+            a['+1'] = 30;
+            var keys = Reflect.ownKeys(a).join();
+            var named = Reflect.getOwnPropertyDescriptor(a, '+1').value;
+            Reflect.deleteProperty(a, '+1');
+            var deleted = !Reflect.has(a, '+1');
+            Reflect.defineProperty(a, '+4', { value: 40 });
+            [keys, named, deleted, a[1], a.length, a['+4'], 4 in a].join('|');
+        "#;
+        assert_eq!(eval(source), "0,1,length,tag,+1|30|true|20|2|40|false");
+    }
+
+    #[test]
     fn reflect_methods_cover_all_thirteen_operations_on_ordinary_objects() {
         let source = r#"
 var proto = {}; var o = { a: 1 }; var ok = true; ok = ok && Reflect.getPrototypeOf(o) !== proto; ok = ok && Reflect.setPrototypeOf(o, proto) === true && Reflect.getPrototypeOf(o) === proto; ok = ok && Reflect.get(o, "a") === 1; ok = ok && Reflect.set(o, "b", 2) === true && Reflect.get(o, "b") === 2; ok = ok && Reflect.has(o, "a") === true && Reflect.has(o, "z") === false; ok = ok && Reflect.deleteProperty(o, "b") === true && Reflect.has(o, "b") === false; ok = ok && Reflect.defineProperty(o, "c", { value: 3, writable: true, enumerable: true, configurable: true }) === true; var d = Reflect.getOwnPropertyDescriptor(o, "c"); ok = ok && d.value === 3 && d.writable === true && d.enumerable === true && d.configurable === true; ok = ok && Reflect.getOwnPropertyDescriptor(o, "missing") === undefined; ok = ok && Reflect.isExtensible(o) === true; ok = ok && Reflect.preventExtensions(o) === true && Reflect.isExtensible(o) === false; ok = ok && Reflect.set(o, "fresh", 8) === false; ok = ok && Reflect.ownKeys(o).join(",") === "a,c"; ok = ok && Reflect.apply(function(a, b) { return a + b; }, null, [2, 4]) === 6; var C = function(x) { this.x = x; }; var instance = Reflect.construct(C, [9]); ok = ok && Reflect.get(instance, "x") === 9;

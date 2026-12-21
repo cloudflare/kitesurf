@@ -77,12 +77,7 @@ pub(crate) fn is_proxy(vm: &Vm, id: ObjectId) -> bool {
     header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
 }
 fn atom_index(vm: &Vm, atom: Atom) -> Option<u32> {
-    let text = vm.atoms.resolve(atom)?;
-    if text.is_empty() || text.len() > 10 || (text.len() > 1 && text.starts_with('0')) {
-        return None;
-    }
-    let value: u32 = text.parse().ok()?;
-    (value != u32::MAX).then_some(value)
+    super::object::parse_index_string(vm.atoms.resolve(atom)?)
 }
 fn read_slot(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u16) -> Value {
     if offset < u16::from(header.inline_cap) {
