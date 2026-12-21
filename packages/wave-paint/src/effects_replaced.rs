@@ -843,8 +843,8 @@ fn mask_url_layer(
     let url = url.url()?.as_str();
     let provider = provider?;
     let node = node?;
-    let (hash, width, height) = provider.background_image(node, url)?;
-    if width <= 0.0 || height <= 0.0 {
+    let (hash, _, _) = provider.background_image(node, url)?;
+    if geometry.tile_size[0] <= 0.0 || geometry.tile_size[1] <= 0.0 {
         return None;
     }
     Some(BackgroundLayer::TiledImage {

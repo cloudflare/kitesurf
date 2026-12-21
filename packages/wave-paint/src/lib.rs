@@ -1467,6 +1467,7 @@ fn paint_replaced_content<S: PaintSink>(
     if !handled {
         paint_replaced_fallback(
             sink,
+            doc,
             node,
             content_box,
             bounds,
@@ -1509,6 +1510,7 @@ fn draw_replaced_hook<S: PaintSink>(
 #[allow(clippy::too_many_arguments)]
 fn paint_replaced_fallback<S: PaintSink>(
     sink: &mut S,
+    doc: &Document,
     node: NodeId,
     content_box: PhysicalRect,
     bounds: PhysicalRect,
@@ -1547,33 +1549,66 @@ fn paint_replaced_fallback<S: PaintSink>(
         }
         return;
     }
-    match replaced {
-        Some(ReplacedData::Image(state)) => {
-            let natural_w = state.natural_width as f32;
-            let natural_h = state.natural_height as f32;
-            let (w, h) = if natural_w > 0.0 && natural_h > 0.0 {
-                (natural_w, natural_h)
-            } else {
-                (content_box.width, content_box.height)
-            };
-            effects_replaced::paint_replaced_image_with_position(
-                sink,
-                Some(node),
-                content_box,
-                w,
-                h,
-                fit,
-                object_position,
-                hash_str(&state.src),
-            );
-        }
-        Some(ReplacedData::FormControl(state)) => {
-            let accent = style.map_or(Rgba8::new(0, 95, 204, 255), style_extract::accent_color);
-            let spec = form_control_spec(state, accent);
-            backgrounds_text::paint_form_control(sink, Some(node), bounds, &spec);
-        }
-        _ => {}
+    if let Some(ReplacedData::Image(state)) = replaced {
+        let natural_w = state.natural_width as f32;
+        let natural_h = state.natural_height as f32;
+        let (w, h) = if natural_w > 0.0 && natural_h > 0.0 {
+            (natural_w, natural_h)
+        } else {
+            (content_box.width, content_box.height)
+        };
+        effects_replaced::paint_replaced_image_with_position(
+            sink,
+            Some(node),
+            content_box,
+            w,
+            h,
+            fit,
+            object_position,
+            hash_str(&state.src),
+        );
+        return;
     }
+    let default_state;
+    let form_state = match replaced {
+        Some(ReplacedData::FormControl(state)) => Some(state),
+        None => {
+            default_state = doc.default_form_control_state(node).filter(|state| {
+                matches!(
+                    state,
+                    FormControlState::TextInput { .. } | FormControlState::TextArea { .. }
+                )
+            });
+            default_state.as_ref()
+        }
+        _ => None,
+    };
+    if let Some(state) = form_state {
+        let accent = style.map_or(Rgba8::new(0, 95, 204, 255), style_extract::accent_color);
+        let text_color = control_text_color(style);
+        let placeholder = match state {
+            FormControlState::TextInput { .. } | FormControlState::TextArea { .. } => {
+                placeholder_color(doc, node)
+            }
+            _ => backgrounds_text::PLACEHOLDER_COLOR,
+        };
+        let focused = doc.get_focussed_node_id() == Some(node);
+        let spec = form_control_spec(state, accent, text_color, placeholder, focused);
+        backgrounds_text::paint_form_control(sink, Some(node), bounds, &spec);
+    }
+}
+
+fn control_text_color(style: Option<&style::properties::ComputedValues>) -> Rgba8 {
+    style.map_or(Rgba8::BLACK, |cv| {
+        style_extract::absolute_to_rgba8(&style_extract::current_color(cv))
+    })
+}
+
+fn placeholder_color(doc: &Document, node: NodeId) -> Rgba8 {
+    doc.pseudo_style(node, style::selector_parser::PseudoElement::Placeholder)
+        .map_or(backgrounds_text::PLACEHOLDER_COLOR, |cv| {
+            style_extract::absolute_to_rgba8(&style_extract::current_color(&cv))
+        })
 }
 
 fn paint_svg_resource<S: PaintSink>(
@@ -1613,9 +1648,29 @@ fn paint_svg_resource<S: PaintSink>(
     sink.end_part();
 }
 
+fn caret_paint(
+    value: &str,
+    selection: (usize, usize),
+    color: Rgba8,
+    focused: bool,
+) -> Option<backgrounds_text::CaretPaint> {
+    if !focused {
+        return None;
+    }
+    let byte_offset = selection.1.min(value.len());
+    let offset = value
+        .char_indices()
+        .take_while(|&(index, _)| index < byte_offset)
+        .count();
+    Some(backgrounds_text::CaretPaint { offset, color })
+}
+
 fn form_control_spec(
     state: &FormControlState,
     accent: Rgba8,
+    text_color: Rgba8,
+    placeholder_color: Rgba8,
+    focused: bool,
 ) -> backgrounds_text::FormControlPaintSpec {
     use backgrounds_text::FormControlPaintSpec as Spec;
     match state {
@@ -1623,6 +1678,7 @@ fn form_control_spec(
             value,
             placeholder,
             is_password,
+            selection,
             ..
         } => {
             let text = if *is_password {
@@ -1635,15 +1691,24 @@ fn form_control_spec(
                 text,
                 placeholder: placeholder.clone(),
                 accent,
+                text_color,
+                placeholder_color,
+                caret: caret_paint(value, *selection, text_color, focused),
             }
         }
         FormControlState::TextArea {
-            value, placeholder, ..
+            value,
+            placeholder,
+            selection,
+            ..
         } => Spec::TextField {
             is_placeholder: value.is_empty(),
             text: value.clone(),
             placeholder: placeholder.clone(),
             accent,
+            text_color,
+            placeholder_color,
+            caret: caret_paint(value, *selection, text_color, focused),
         },
         FormControlState::Checkbox { checked, .. } => Spec::Checkbox {
             checked: *checked,

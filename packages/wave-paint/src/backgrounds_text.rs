@@ -146,11 +146,18 @@ fn decoration_style(kind: style::values::computed::TextDecorationStyle) -> Decor
     }
 }
 
+/// Caret placement inside a focused text field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaretPaint {
+    pub offset: usize,
+    pub color: Rgba8,
+}
+
 /// Semantic form control appearance and text payload.
 #[derive(Clone, Debug, PartialEq)]
 #[rustfmt::skip]
 pub enum FormControlPaintSpec {
-    TextField { text: String, placeholder: String, is_placeholder: bool, accent: Rgba8 },
+    TextField { text: String, placeholder: String, is_placeholder: bool, accent: Rgba8, text_color: Rgba8, placeholder_color: Rgba8, caret: Option<CaretPaint> },
     Checkbox { checked: bool, accent: Rgba8 },
     Radio { checked: bool, accent: Rgba8 },
     Range { fraction: f32, accent: Rgba8 },
@@ -1653,15 +1660,22 @@ pub fn paint_form_control<S: PaintSink>(
             placeholder,
             is_placeholder,
             accent,
+            text_color,
+            placeholder_color,
+            caret,
         } => {
             paint_control_box(sink, control, *accent);
             let (content, color) = if *is_placeholder {
-                (placeholder.as_str(), PLACEHOLDER_COLOR)
+                (placeholder.as_str(), *placeholder_color)
             } else {
-                (text.as_str(), Rgba8::BLACK)
+                (text.as_str(), *text_color)
             };
+            let text_rect = inset_rect(control);
             if !content.is_empty() {
-                sink.draw_form_control_text(inset_rect(control), content, color);
+                sink.draw_form_control_text(text_rect, content, color);
+            }
+            if let Some(caret) = caret {
+                paint_form_caret(sink, text_rect, content, *caret);
             }
         }
         FormControlPaintSpec::Checkbox { checked, accent } => {
@@ -1711,7 +1725,29 @@ pub fn paint_form_control<S: PaintSink>(
     }
 }
 
-const PLACEHOLDER_COLOR: Rgba8 = Rgba8::new(117, 117, 117, 255);
+/// UA default placeholder colour used when no ::placeholder rule matches.
+pub const PLACEHOLDER_COLOR: Rgba8 = Rgba8::new(117, 117, 117, 255);
+
+fn paint_form_caret<S: PaintSink>(
+    sink: &mut S,
+    text_rect: PhysicalRect,
+    content: &str,
+    caret: CaretPaint,
+) {
+    let font_size = if text_rect.height.is_finite() {
+        text_rect.height.clamp(1.0, 256.0)
+    } else {
+        16.0
+    };
+    let count = content.chars().take(caret.offset).count() as f32;
+    let x = text_rect.x + count * font_size * 0.6;
+    let max_x = text_rect.x + text_rect.width - 1.0;
+    let x = x.clamp(text_rect.x, max_x.max(text_rect.x));
+    sink.fill_rect(
+        rect(x, text_rect.y, 1.0, text_rect.height.max(0.0)),
+        caret.color,
+    );
+}
 
 fn paint_control_box<S: PaintSink>(sink: &mut S, control: PhysicalRect, accent: Rgba8) {
     sink.fill_rect(control, Rgba8::WHITE);
@@ -1940,10 +1976,10 @@ mod tests {
         assert_eq!(select.parts, [PaintPartKind::FormControl]);
         assert_rect_close(select.fills[1].0, rect(104.25, 7.875, 10.5, 5.25)); assert_eq!(select.fills[1].1, accent);
         assert_eq!(select.form_texts.len(), 1); assert_eq!(select.form_texts[0].1, "Choice");
-        let text_spec = FormControlPaintSpec::TextField { text: "hello".to_owned(), placeholder: "hint".to_owned(), is_placeholder: false, accent };
+        let text_spec = FormControlPaintSpec::TextField { text: "hello".to_owned(), placeholder: "hint".to_owned(), is_placeholder: false, accent, text_color: Rgba8::BLACK, placeholder_color: super::PLACEHOLDER_COLOR, caret: None };
         let field = paint_control(5, rect(0.0, 0.0, 100.0, 20.0), &text_spec);
         assert_eq!(field.form_texts.len(), 1); assert_eq!(field.form_texts[0].1, "hello");
-        let placeholder_spec = FormControlPaintSpec::TextField { text: String::new(), placeholder: "hint".to_owned(), is_placeholder: true, accent };
+        let placeholder_spec = FormControlPaintSpec::TextField { text: String::new(), placeholder: "hint".to_owned(), is_placeholder: true, accent, text_color: Rgba8::BLACK, placeholder_color: super::PLACEHOLDER_COLOR, caret: None };
         let placeholder = paint_control(6, rect(0.0, 0.0, 100.0, 20.0), &placeholder_spec);
         assert_eq!(placeholder.form_texts.len(), 1); assert_eq!(placeholder.form_texts[0].1, "hint");
     }
