@@ -4,6 +4,8 @@
 
 //! Pure ECMA-262 BigInt arithmetic, bitwise, width, and conversion kernels.
 
+use std::cmp::Ordering;
+
 use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::error::{ErrorKind, JsError};
@@ -359,6 +361,51 @@ pub fn to_f64(value: &BigInt) -> f64 {
     f64::from_bits(result)
 }
 
+/// Converts an integral finite Number to the BigInt of the same value.
+/// Fractions and non-finite Numbers have no such BigInt and yield `None`.
+pub fn from_f64_exact(number: f64) -> Option<BigInt> {
+    if !number.is_finite() || number.fract() != 0.0 {
+        return None;
+    }
+    if number == 0.0 {
+        return Some(BigInt::ZERO);
+    }
+    let bits = number.to_bits();
+    let negative = bits >> 63 != 0;
+    let exponent_field = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let significand = fraction | (1u64 << 52);
+    let exponent = exponent_field - 1075;
+    let magnitude = if exponent >= 0 {
+        BigInt::from(significand) << exponent as u32
+    } else {
+        let shift = (-exponent) as u32;
+        BigInt::from(significand >> shift)
+    };
+    Some(if negative { -magnitude } else { magnitude })
+}
+
+/// Compares a BigInt with a Number by exact value; `to_f64` rounds past 2^53 and to infinity.
+/// A NaN Number is unordered, and the infinities lie beyond every BigInt.
+pub fn cmp_f64(value: &BigInt, number: f64) -> Option<Ordering> {
+    if number.is_nan() {
+        return None;
+    }
+    if number.is_infinite() {
+        return Some(if number > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    let floor = number.floor();
+    let order = value.cmp(&from_f64_exact(floor)?);
+    if order.is_eq() && floor < number {
+        return Some(Ordering::Less);
+    }
+    Some(order)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,5 +659,111 @@ mod tests {
         assert_eq!(to_f64(&(-huge)), f64::NEG_INFINITY);
         let max_finite_plus = (BigInt::from(1u8) << 1024u32) - (BigInt::from(1u8) << 970u32);
         assert_eq!(to_f64(&max_finite_plus), f64::INFINITY);
+    }
+
+    const MIXED_COMPARE_CASES: &str = r#"
+false: 2n ** 53n + 1n == 2 ** 53
+false: 2 ** 53 == 2n ** 53n + 1n
+true: 2n ** 53n == 2 ** 53
+true: 2 ** 53 != 2n ** 53n - 1n
+true: 9007199254740992n == 9007199254740993
+false: 9007199254740993 == 9007199254740993n
+true: 2n ** 1023n == 2 ** 1023
+false: 2 ** 1023 == 2n ** 1023n + 1n
+true: 2n ** 1024n - 2n ** 971n == Number.MAX_VALUE
+false: 2n ** 1024n - 2n ** 970n == Infinity
+false: 1n == 1.5
+false: 1.5 == 1n
+true: 0n == -0
+true: -0 == 0n
+false: 1n == NaN
+false: NaN == 1n
+false: 10n ** 400n == Infinity
+false: Infinity == 10n ** 400n
+false: -(10n ** 400n) == -Infinity
+false: 0n == null
+false: undefined == 0n
+true: 1n == true
+true: false == 0n
+true: 1n == "1"
+true: "1" == 1n
+true: 0n == ""
+true: " \n" == 0n
+false: 1n == "1.0"
+false: "1.5" == 1n
+false: 1n == "1n"
+true: "0x1" == 1n
+false: "x" == 0n
+true: 9007199254740993n == "9007199254740993"
+false: "9007199254740992" == 9007199254740993n
+true: 1n == { valueOf() { return 1; } }
+true: 2n ** 53n + 1n > 2 ** 53
+true: 2 ** 53 < 2n ** 53n + 1n
+false: 2n ** 53n + 1n <= 2 ** 53
+false: 2 ** 53 >= 2n ** 53n + 1n
+true: 2n ** 53n - 1n < 2 ** 53
+true: 2 ** 53 > 2n ** 53n - 1n
+true: 1n < 1.5
+true: 1.5 > 1n
+true: 2n > 1.5
+true: -1n > -1.5
+true: -2n < -1.5
+false: 1n < 1
+true: 1n <= 1
+false: -1.5 >= -1n
+true: 0n <= -0
+false: 0n < -0
+true: -0 >= 0n
+false: 1n < NaN
+false: 1n >= NaN
+false: NaN <= 1n
+false: NaN > 1n
+true: 10n ** 400n < Infinity
+false: 10n ** 400n >= Infinity
+true: Infinity > 10n ** 400n
+true: -(10n ** 400n) > -Infinity
+false: -Infinity >= -(10n ** 400n)
+true: 2n ** 1024n > Number.MAX_VALUE
+false: 2n ** 1024n - 2n ** 971n > Number.MAX_VALUE
+true: Number.MAX_VALUE < 2n ** 1024n - 2n ** 970n
+true: 1n < "2"
+true: "2" > 1n
+false: 1n < "1.5"
+false: 1n >= "1.5"
+false: "1.5" > 1n
+false: "1.5" <= 1n
+false: 1n < "x"
+false: "x" >= 1n
+true: "" < 1n
+true: 9007199254740992n < "9007199254740993"
+true: "9007199254740993" > 9007199254740992n
+true: 0n < "0x1"
+true: -1n < "-0"
+true: 0n <= null
+true: null >= 0n
+true: -1n < null
+false: 0n < undefined
+false: undefined >= 0n
+true: 1n > false
+true: true <= 1n
+"#;
+
+    #[test]
+    fn mixed_compare_operators_are_exact() {
+        let cases: Vec<(&str, &str)> = MIXED_COMPARE_CASES
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .collect();
+        let list: Vec<String> = cases.iter().map(|(_, expr)| format!("({expr})")).collect();
+        let source = format!("[{}].join()", list.join(", "));
+        let output = crate::eval_fresh(&source).expect("mixed comparisons");
+        assert_eq!(output.split(',').count(), cases.len());
+        let failures: Vec<&str> = cases
+            .iter()
+            .zip(output.split(','))
+            .filter(|((expected, _), actual)| expected != actual)
+            .map(|((_, expr), _)| *expr)
+            .collect();
+        assert!(failures.is_empty(), "mismatched: {failures:?}");
     }
 }

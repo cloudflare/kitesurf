@@ -17,6 +17,7 @@ use crate::value::{ChunkId, ObjectId, StringId, Value};
 use super::{OpResult, Vm, exception, property};
 
 use num_bigint::BigInt;
+use std::cmp::Ordering;
 
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type Res<T> = Result<T, JsError>;
@@ -296,29 +297,30 @@ fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
     false
 }
 
-fn loose_bigint_eq(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> bool {
-    if left.is_bigint() && right.is_bigint() {
-        return bigint_value(vm, left) == bigint_value(vm, right);
-    }
+/// Orders two primitives, one a BigInt, by exact value: f64 rounding merges BigInts past 2^53.
+/// `None` is unordered: a NaN, or a string that StringToBigInt rejects.
+fn bigint_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Res<Option<Ordering>> {
     let (big, other) = if left.is_bigint() {
-        (bigint_value(vm, left), right)
+        (left, right)
     } else {
-        (bigint_value(vm, right), left)
+        (right, left)
     };
-    let Some(big) = big else {
-        return false;
+    let Some(big) = bigint_value(vm, big) else {
+        return Err(type_error("invalid BigInt operand"));
     };
-    if other.is_string() {
-        let Some(id) = other.as_string() else {
-            return false;
-        };
+    let order = if let Some(id) = other.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
-        return bigint_ops::from_str_ecma(&text) == Some(big);
+        let parsed = bigint_ops::from_str_ecma(&text);
+        parsed.map(|parsed| big.cmp(&parsed))
+    } else if let Some(other) = bigint_value(vm, other) {
+        Some(big.cmp(&other))
+    } else {
+        bigint_ops::cmp_f64(&big, to_number(vm, host, other)?)
+    };
+    if left.is_bigint() {
+        return Ok(order);
     }
-    match to_number(vm, host, other) {
-        Ok(number) => !number.is_nan() && bigint_ops::to_f64(&big) == number,
-        Err(_) => false,
-    }
+    Ok(order.map(Ordering::reverse))
 }
 
 /// Loose equality (`==`).
@@ -361,7 +363,8 @@ pub(crate) fn loose_eq(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -
         return string_eq(vm, a, b);
     }
     if left.is_bigint() || right.is_bigint() {
-        return loose_bigint_eq(vm, host, left, right);
+        let order = bigint_order(vm, host, left, right);
+        return matches!(order, Ok(Some(Ordering::Equal)));
     }
     let (number, id) = if let Some(number) = left.as_f64() {
         let Some(id) = right.as_string() else {
@@ -412,7 +415,10 @@ fn compare_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusi
         return Err(type_error("cannot compare a Symbol value"));
     }
     if left.is_bigint() || right.is_bigint() {
-        return bigint_compare(vm, host, left, right, inclusive);
+        let Some(order) = bigint_order(vm, host, left, right)? else {
+            return Ok(None);
+        };
+        return Ok(Some(order.is_lt() || (inclusive && order.is_eq())));
     }
     let a = to_number(vm, host, left)?;
     let b = to_number(vm, host, right)?;
@@ -420,40 +426,6 @@ fn compare_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusi
         return Ok(None);
     }
     Ok(Some(if inclusive { a <= b } else { a < b }))
-}
-
-fn bigint_compare(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusive: bool) -> Cmp {
-    if left.is_bigint() && right.is_bigint() {
-        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
-            return Err(type_error("invalid BigInt operand"));
-        };
-        return Ok(Some(if inclusive { a <= b } else { a < b }));
-    }
-    let left_is_big = left.is_bigint();
-    let (big, other) = if left_is_big {
-        (bigint_value(vm, left), right)
-    } else {
-        (bigint_value(vm, right), left)
-    };
-    let Some(big) = big else {
-        return Err(type_error("invalid BigInt operand"));
-    };
-    let number = to_number(vm, host, other)?;
-    if number.is_nan() {
-        return Ok(None);
-    }
-    let value = bigint_ops::to_f64(&big);
-    Ok(Some(if left_is_big {
-        if inclusive {
-            value <= number
-        } else {
-            value < number
-        }
-    } else if inclusive {
-        number <= value
-    } else {
-        number < value
-    }))
 }
 
 /// Compares two values for `left <= right`; returns `None` for unordered NaN.

@@ -40,25 +40,8 @@ fn alloc_bigint(vm: &mut Vm, value: BigInt) -> Value {
 }
 
 fn bigint_from_f64(number: f64) -> R<BigInt> {
-    if !number.is_finite() || number.fract() != 0.0 {
-        return Err(range_error("cannot convert a non-integer to BigInt"));
-    }
-    if number == 0.0 {
-        return Ok(BigInt::ZERO);
-    }
-    let bits = number.to_bits();
-    let negative = bits >> 63 != 0;
-    let exponent_field = ((bits >> 52) & 0x7ff) as i32;
-    let fraction = bits & ((1u64 << 52) - 1);
-    let significand = fraction | (1u64 << 52);
-    let exponent = exponent_field - 1075;
-    let magnitude = if exponent >= 0 {
-        BigInt::from(significand) << exponent as u32
-    } else {
-        let shift = (-exponent) as u32;
-        BigInt::from(significand >> shift)
-    };
-    Ok(if negative { -magnitude } else { magnitude })
+    bigint_ops::from_f64_exact(number)
+        .ok_or_else(|| range_error("cannot convert a non-integer to BigInt"))
 }
 
 fn to_bigint_primitive(vm: &Vm, value: Value) -> R<BigInt> {
