@@ -446,7 +446,7 @@ fn mark_ephemeron_map(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, raw
     let Some(data) = heap.weak_maps.get_raw(raw) else {
         return;
     };
-    for &(key, value) in &data.entries {
+    for (&key, &value) in &data.entries {
         if !is_marked_value(marks, key) || is_marked_value(marks, value) {
             continue;
         }
@@ -458,7 +458,7 @@ fn mark_ephemeron_map(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, raw
 
 fn prune_weak_collections(heap: &mut Heap, marks: &Marks) {
     for (_, data) in heap.weak_maps.iter_live_mut() {
-        data.entries.retain(|&(key, _)| is_marked_value(marks, key));
+        data.entries.retain(|&key, _| is_marked_value(marks, key));
     }
     for (_, data) in heap.weak_sets.iter_live_mut() {
         data.entries.retain(|&value| is_marked_value(marks, value));
@@ -785,7 +785,9 @@ mod regression_tests {
                 .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
             scope.root_obj(value);
             let raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
-                entries: vec![(Value::from_object(key), Value::from_object(value))],
+                entries: [(Value::from_object(key), Value::from_object(value))]
+                    .into_iter()
+                    .collect(),
             });
             let mut header = ObjHeader::new(ObjectKind::WeakMap);
             header.payload = u64::from(raw);
@@ -808,11 +810,10 @@ mod regression_tests {
                 .heap_mut()
                 .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary))
         };
-        let aliased = heap.weak_maps.get_raw(raw).is_some_and(|data| {
-            data.entries
-                .iter()
-                .any(|(entry_key, _)| *entry_key == Value::from_object(recycled))
-        });
+        let aliased = heap
+            .weak_maps
+            .get_raw(raw)
+            .is_some_and(|data| data.entries.contains_key(&Value::from_object(recycled)));
         assert!(!aliased);
     }
 }

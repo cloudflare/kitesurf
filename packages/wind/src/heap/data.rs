@@ -4,6 +4,7 @@
 
 //! Kind-specific payload structs owned by the heap's typed arenas.
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::value::{ChunkId, ObjectId, StringId, UpvalId, Value};
@@ -63,32 +64,20 @@ pub struct TypedArrayData {
     pub kind: u8,
 }
 
-/// Insertion-ordered `Map` entries.
-#[derive(Clone, Debug, Default)]
-pub struct MapData {
-    /// Key-value entries in insertion order.
-    pub entries: Vec<(Value, Value)>,
-}
-
-/// Insertion-ordered `Set` entries.
-#[derive(Clone, Debug, Default)]
-pub struct SetData {
-    /// Values in insertion order.
-    pub entries: Vec<Value>,
-}
-
 /// `WeakMap` ephemeron entries.
 #[derive(Clone, Debug, Default)]
 pub struct WeakMapData {
-    /// Weak-key, strong-value entries.
-    pub entries: Vec<(Value, Value)>,
+    /// Keys compare by identity. The collector removes an entry before it frees its key, so an
+    /// id that is used again never matches an old entry and lookups need not check liveness.
+    pub entries: FxHashMap<Value, Value>,
 }
 
 /// `WeakSet` entries.
 #[derive(Clone, Debug, Default)]
 pub struct WeakSetData {
-    /// Weakly held values.
-    pub entries: Vec<Value>,
+    /// Values compare by identity and leave before their ids can be used again,
+    /// like the keys of `WeakMapData`.
+    pub entries: FxHashSet<Value>,
 }
 
 /// `WeakRef` target.
