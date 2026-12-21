@@ -42,7 +42,7 @@ pub(super) fn dv_ctor(
     with_roots(vm, |vm| {
         vm.root_temp(source);
         let offset = if args.len() > 1 {
-            to_index(vm, arg(args, 1))?
+            to_index(vm, host, arg(args, 1))?
         } else {
             0
         };
@@ -55,7 +55,7 @@ pub(super) fn dv_ctor(
         }
         let explicit = args.get(2).is_some_and(|value| !value.is_undefined());
         let length = if explicit {
-            to_index(vm, arg(args, 2))?
+            to_index(vm, host, arg(args, 2))?
         } else {
             total.saturating_sub(offset as usize) as u32
         };
@@ -123,9 +123,9 @@ pub(super) fn dv_byte_offset(
     Ok(Value::from_number(f64::from(view.byte_offset)))
 }
 
-fn dv_get(vm: &mut Vm, this: Value, args: &[Value], kind: Kind) -> R<Value> {
+fn dv_get(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kind) -> R<Value> {
     let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
-    let offset = to_index(vm, arg(args, 0))?;
+    let offset = to_index(vm, host, arg(args, 0))?;
     let little = args.len() > 1 && to_bool(vm, arg(args, 1));
     let view = dv_bounds(vm, buf, view, tracking)?;
     let data = buffer_ref(vm, buf)?;
@@ -133,14 +133,14 @@ fn dv_get(vm: &mut Vm, this: Value, args: &[Value], kind: Kind) -> R<Value> {
     element_to_value(vm, kind, element)
 }
 
-fn dv_set(vm: &mut Vm, this: Value, args: &[Value], kind: Kind) -> R<Value> {
+fn dv_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kind) -> R<Value> {
     let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
     if buffer_is_immutable(vm, buf) {
         return Err(te("immutable ArrayBuffer"));
     }
-    let offset = to_index(vm, arg(args, 0))?;
+    let offset = to_index(vm, host, arg(args, 0))?;
     let little = args.len() > 2 && to_bool(vm, arg(args, 2));
-    let element = value_to_element(vm, kind, arg(args, 1))?;
+    let element = value_to_element(vm, host, kind, arg(args, 1))?;
     let view = dv_bounds(vm, buf, view, tracking)?;
     let data = buffer_mut(vm, buf)?;
     data_view::set_value(data, &view, offset, kind, little, element)?;
@@ -150,11 +150,11 @@ fn dv_set(vm: &mut Vm, this: Value, args: &[Value], kind: Kind) -> R<Value> {
 macro_rules! dv_accessors {
     ($($get:ident, $set:ident, $gn:literal, $sn:literal => $kind:ident;)+) => {
         $(
-            fn $get(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, a: &[Value]) -> R<Value> {
-                dv_get(vm, this, a, Kind::$kind)
+            fn $get(vm: &mut Vm, h: &mut dyn HostHooks<Vm>, this: Value, a: &[Value]) -> R<Value> {
+                dv_get(vm, h, this, a, Kind::$kind)
             }
-            fn $set(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, a: &[Value]) -> R<Value> {
-                dv_set(vm, this, a, Kind::$kind)
+            fn $set(vm: &mut Vm, h: &mut dyn HostHooks<Vm>, this: Value, a: &[Value]) -> R<Value> {
+                dv_set(vm, h, this, a, Kind::$kind)
             }
         )+
         pub(super) fn register_dv_methods(
@@ -217,7 +217,7 @@ fn max_option(
     if value.is_undefined() {
         return Ok(None);
     }
-    let max = to_index(vm, value)?;
+    let max = to_index(vm, host, value)?;
     if max < len {
         return Err(re("maxByteLength is too small"));
     }
@@ -233,7 +233,7 @@ pub(super) fn ab_ctor(
     let len = if args.is_empty() {
         0
     } else {
-        to_index(vm, arg(args, 0))?
+        to_index(vm, host, arg(args, 0))?
     };
     let max = max_option(vm, host, arg(args, 1), len)?;
     let default = vm.intrinsics.array_buffer_proto;
@@ -251,7 +251,7 @@ pub(super) fn sab_ctor(
     let len = if args.is_empty() {
         0
     } else {
-        to_index(vm, arg(args, 0))?
+        to_index(vm, host, arg(args, 0))?
     };
     let max = max_option(vm, host, arg(args, 1), len)?;
     let default = named_proto(vm, host, "SharedArrayBuffer");
@@ -331,8 +331,8 @@ pub(super) fn ab_slice(
     if detached {
         return Err(te("detached ArrayBuffer"));
     }
-    let start = norm_rel(vm, arg(args, 0), total, 0)?;
-    let end = norm_rel(vm, arg(args, 1), total, total)?;
+    let start = norm_rel(vm, host, arg(args, 0), total, 0)?;
+    let end = norm_rel(vm, host, arg(args, 1), total, total)?;
     let new_len = end.saturating_sub(start);
     if buffer_ref(vm, id)?.detached {
         return Err(te("detached ArrayBuffer"));
@@ -424,7 +424,7 @@ fn array_buffer_species(
 
 pub(super) fn ab_slice_to_immutable(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -436,8 +436,8 @@ pub(super) fn ab_slice_to_immutable(
     if detached {
         return Err(te("detached ArrayBuffer"));
     }
-    let start = norm_rel(vm, arg(args, 0), total, 0)?;
-    let end = norm_rel(vm, arg(args, 1), total, total)?;
+    let start = norm_rel(vm, host, arg(args, 0), total, 0)?;
+    let end = norm_rel(vm, host, arg(args, 1), total, total)?;
     let new_len = end.saturating_sub(start);
     let (detached, current) = {
         let data = buffer_ref(vm, id)?;
@@ -463,7 +463,7 @@ pub(super) fn ab_slice_to_immutable(
 
 pub(super) fn ab_resize(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -472,19 +472,24 @@ pub(super) fn ab_resize(
     if !resizable {
         return Err(te("ArrayBuffer is not resizable"));
     }
-    let new_len = to_index(vm, arg(args, 0))?;
+    let new_len = to_index(vm, host, arg(args, 0))?;
     data_view::resize(buffer_mut(vm, id)?, new_len, Some(max))?;
     sync_buffer_views(vm, id);
     Ok(Value::UNDEFINED)
 }
 
-fn transfer_state(vm: &mut Vm, this: Value, args: &[Value]) -> R<(ObjectId, u32)> {
+fn transfer_state(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    args: &[Value],
+) -> R<(ObjectId, u32)> {
     let id = buffer_receiver(vm, this, false)?;
     let current = buffer_ref(vm, id)?.bytes.len() as u32;
     let new_len = if arg(args, 0).is_undefined() {
         current
     } else {
-        to_index(vm, arg(args, 0))?
+        to_index(vm, host, arg(args, 0))?
     };
     if buffer_ref(vm, id)?.detached {
         return Err(te("detached ArrayBuffer"));
@@ -495,8 +500,14 @@ fn transfer_state(vm: &mut Vm, this: Value, args: &[Value]) -> R<(ObjectId, u32)
     Ok((id, new_len))
 }
 
-fn transfer_builtin(vm: &mut Vm, this: Value, args: &[Value], keep_resizable: bool) -> R<Value> {
-    let (id, new_len) = transfer_state(vm, this, args)?;
+fn transfer_builtin(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    args: &[Value],
+    keep_resizable: bool,
+) -> R<Value> {
+    let (id, new_len) = transfer_state(vm, host, this, args)?;
     let (resizable, _, _, max) = buffer_meta(vm, id);
     let keep = keep_resizable && resizable;
     let moved = data_view::transfer(buffer_mut(vm, id)?, new_len, keep.then_some(max))?;
@@ -509,11 +520,11 @@ fn transfer_builtin(vm: &mut Vm, this: Value, args: &[Value], keep_resizable: bo
 
 pub(super) fn ab_transfer_immutable(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let (id, new_len) = transfer_state(vm, this, args)?;
+    let (id, new_len) = transfer_state(vm, host, this, args)?;
     let moved = data_view::transfer(buffer_mut(vm, id)?, new_len, None)?;
     sync_buffer_views(vm, id);
     let proto = vm.intrinsics.array_buffer_proto;
@@ -523,20 +534,20 @@ pub(super) fn ab_transfer_immutable(
 
 pub(super) fn ab_transfer(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    transfer_builtin(vm, this, args, true)
+    transfer_builtin(vm, host, this, args, true)
 }
 
 pub(super) fn ab_to_fixed(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    transfer_builtin(vm, this, args, false)
+    transfer_builtin(vm, host, this, args, false)
 }
 
 pub(super) fn ab_is_view(
@@ -559,8 +570,8 @@ pub(super) fn sab_slice(
 ) -> R<Value> {
     let id = buffer_receiver(vm, this, true)?;
     let total = buffer_ref(vm, id)?.bytes.len() as u32;
-    let start = norm_rel(vm, arg(args, 0), total, 0)?;
-    let end = norm_rel(vm, arg(args, 1), total, total)?.max(start);
+    let start = norm_rel(vm, host, arg(args, 0), total, 0)?;
+    let end = norm_rel(vm, host, arg(args, 1), total, total)?.max(start);
     let data = buffer_ref(vm, id)?;
     let bytes = data.bytes[start as usize..end as usize].to_vec();
     let proto = named_proto(vm, host, "SharedArrayBuffer");
@@ -570,7 +581,7 @@ pub(super) fn sab_slice(
 
 pub(super) fn sab_grow(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -579,7 +590,7 @@ pub(super) fn sab_grow(
     if !growable {
         return Err(te("SharedArrayBuffer is not growable"));
     }
-    let new_len = to_index(vm, arg(args, 0))?;
+    let new_len = to_index(vm, host, arg(args, 0))?;
     let current = buffer_ref(vm, id)?.bytes.len() as u32;
     if new_len < current || new_len > max {
         return Err(re("invalid SharedArrayBuffer length"));

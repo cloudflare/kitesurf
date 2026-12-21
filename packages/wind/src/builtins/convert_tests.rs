@@ -64,3 +64,50 @@ fn atomics_conversions_use_active_host() {
     let expected = "3,3,6,3,3,9,false,not-equal,0";
     assert_eq!(eval_with_host_object(source), expected);
 }
+
+#[test]
+fn typed_array_conversions_use_active_host() {
+    let source = "const v = { valueOf() { return hostObj.n; } };\
+        const w = { valueOf() { return BigInt(hostObj.n); } };\
+        const cmp = (a, b) => ({ valueOf() { return (b - a) * hostObj.n; } });\
+        const a = Uint8Array.of(1, 2, 3, 4, 5, 6);\
+        const b = new Uint8Array(5); b.set([v, v], v);\
+        [new Uint8Array(new ArrayBuffer(8), 0, v).length,\
+        new Uint8Array(new ArrayBuffer(8), v, v).byteOffset,\
+        new Uint8Array({ length: v, 0: v }).join(''), new Uint8Array([v]).join(),\
+        new BigInt64Array([w]).join(), Uint8Array.from({ length: v, 0: v }).join(''),\
+        Uint8Array.from([1], () => v).join(), Uint8Array.of(v).join(), a.at(v),\
+        a.slice(v).join(''), a.subarray(v).join(''), a.subarray(0, v).join(''),\
+        a.indexOf(4, v), a.lastIndexOf(4, v), a.includes(1, v), a.with(v, v).join(''),\
+        b.join(''), new Uint8Array(6).fill(v, v).join(''),\
+        new Uint8Array(4).fill(1, 0, v).join(''),\
+        Uint8Array.of(1, 2, 3, 4, 5).copyWithin(v, 0, v).join(''),\
+        Uint8Array.of(1, 3, 2).sort(cmp).join(''), Uint8Array.of(1, 3, 2).toSorted(cmp).join(''),\
+        Uint8Array.of(1, 2).map(() => v).join(''),\
+        new BigInt64Array(2).fill(w).join('')].join('|')";
+    let expected = "3|3|300|3|3|300|3|3|4|456|456|123|3|3|false|123356|00033|000333|1110|12312|\
+        321|321|33|33";
+    assert_eq!(eval_with_host_object(source), expected);
+}
+
+#[test]
+fn buffer_and_data_view_conversions_use_active_host() {
+    let source = "const v = { valueOf() { return hostObj.n; } };\
+        const w = { valueOf() { return BigInt(hostObj.n); } };\
+        const d = new DataView(new ArrayBuffer(8), v); d.setUint8(v, v);\
+        const e = new DataView(new ArrayBuffer(8)); e.setBigInt64(0, w);\
+        const r = new ArrayBuffer(1, { maxByteLength: 8 }); r.resize(v);\
+        const g = new SharedArrayBuffer(1, { maxByteLength: 8 }); g.grow(v);\
+        [new ArrayBuffer(v).byteLength, new ArrayBuffer(1, { maxByteLength: v }).maxByteLength,\
+        new SharedArrayBuffer(v).byteLength, d.byteOffset, d.getUint8(v),\
+        new DataView(new ArrayBuffer(8), 1, v).byteLength, e.getBigInt64(0), r.byteLength,\
+        g.byteLength, new ArrayBuffer(8).slice(v).byteLength,\
+        new ArrayBuffer(8).slice(0, v).byteLength,\
+        new ArrayBuffer(8).sliceToImmutable(v).byteLength,\
+        new ArrayBuffer(8).transfer(v).byteLength,\
+        new ArrayBuffer(8).transferToFixedLength(v).byteLength,\
+        new ArrayBuffer(8).transferToImmutable(v).byteLength,\
+        new SharedArrayBuffer(8).slice(v).byteLength].join('|')";
+    let expected = "3|3|3|3|3|3|3|3|3|5|3|5|3|3|3|5";
+    assert_eq!(eval_with_host_object(source), expected);
+}

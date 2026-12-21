@@ -16,7 +16,8 @@ use super::{DETACHED, callback_this, kind_name};
 use crate::atom::Atom;
 use crate::builtins::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES};
 use crate::builtins::typed_array_ops::{self, TypedArrayKind as Kind, TypedElement};
-use crate::builtins::{FALSE, R, TRUE, arg, array_len, sval, to_bool, to_num, to_text, with_roots};
+use crate::builtins::{FALSE, R, TRUE, arg, array_len, sval, to_bool, to_text, with_roots};
+use crate::builtins::to_num_with_host;
 use crate::error::JsError;
 use crate::heap::{FLAG_CALLABLE, ObjectKind};
 use crate::host::HostHooks;
@@ -36,6 +37,7 @@ pub(super) fn is_callable(vm: &Vm, value: Value) -> bool {
 
 fn ta_from_buffer(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     buf: ObjectId,
     args: &[Value],
     kind: Kind,
@@ -47,7 +49,7 @@ fn ta_from_buffer(
     }
     let explicit = args.get(2).is_some_and(|value| !value.is_undefined());
     let offset = if args.get(1).is_some_and(|value| !value.is_undefined()) {
-        to_index(vm, arg(args, 1))?
+        to_index(vm, host, arg(args, 1))?
     } else {
         0
     };
@@ -65,7 +67,7 @@ fn ta_from_buffer(
     let (resizable, _, growable, _) = buffer_meta(vm, buf);
     let tracking = !explicit && (resizable || growable);
     let length = if explicit {
-        let length = to_index(vm, arg(args, 2))?;
+        let length = to_index(vm, host, arg(args, 2))?;
         if buffer_ref(vm, buf)?.detached {
             return Err(te(DETACHED));
         }
@@ -105,7 +107,7 @@ fn source_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<
     }
     let atom = vm.atoms.intern("length");
     let value = get_property(vm, host, source, atom)?;
-    let length = to_length(vm, value)?;
+    let length = to_length(vm, host, value)?;
     u32::try_from(length).map_err(|_| re("invalid typed array length"))
 }
 
@@ -120,7 +122,7 @@ fn collect_source(
     for index in 0..len {
         let key = Value::from_number(f64::from(index));
         let value = get_element(vm, host, source, key)?;
-        out.push(value_to_element(vm, kind, value)?);
+        out.push(value_to_element(vm, host, kind, value)?);
     }
     Ok(out)
 }
@@ -206,11 +208,7 @@ fn collect_iterable(
         for &value in &values {
             vm.root_temp(value);
         }
-        let mut elems = Vec::with_capacity(values.len());
-        for value in values {
-            elems.push(value_to_element(vm, kind, value)?);
-        }
-        Ok(elems)
+        convert_values(vm, host, kind, &values)
     })
 }
 
@@ -235,7 +233,7 @@ fn make_typed_array_proto(
     let source = arg(args, 0);
     if let Some(id) = source.as_object() {
         if vm.heap.kind_of(id) == ObjectKind::ArrayBuffer {
-            return ta_from_buffer(vm, id, args, kind, proto);
+            return ta_from_buffer(vm, host, id, args, kind, proto);
         }
         if let Ok(parts) = resolve_ta(vm, source) {
             if buffer_ref(vm, parts.buf)?.detached || parts.oob {
@@ -263,7 +261,7 @@ fn make_typed_array_proto(
     let len = if source.is_undefined() {
         0
     } else {
-        to_index(vm, source)?
+        to_index(vm, host, source)?
     };
     let byte_len = len
         .checked_mul(kind.elem_size())
@@ -381,11 +379,17 @@ pub(super) fn get_iter_value(vm: &mut Vm, this: Value, index: u32) -> R<Value> {
     element_to_value(vm, parts.kind, element)
 }
 
-pub(super) fn set_result_element(vm: &mut Vm, result: Value, index: u32, value: Value) -> R<()> {
+pub(super) fn set_result_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    result: Value,
+    index: u32,
+    value: Value,
+) -> R<()> {
     let Ok(parts) = resolve_ta(vm, result) else {
         return Ok(());
     };
-    let element = value_to_element(vm, parts.kind, value)?;
+    let element = value_to_element(vm, host, parts.kind, value)?;
     let Ok(current) = resolve_ta(vm, result) else {
         return Ok(());
     };
@@ -513,7 +517,7 @@ pub(super) fn ta_from(
                 } else {
                     value
                 };
-                set_result_element(vm, target, index as u32, mapped)?;
+                set_result_element(vm, host, target, index as u32, mapped)?;
             }
             return Ok(target);
         }
@@ -531,7 +535,7 @@ pub(super) fn ta_from(
             } else {
                 value
             };
-            set_result_element(vm, target, index, mapped)?;
+            set_result_element(vm, host, target, index, mapped)?;
         }
         Ok(target)
     })
@@ -554,7 +558,7 @@ pub(super) fn ta_of(
             vm.root_temp(value);
         }
         for (index, &value) in args.iter().enumerate() {
-            set_result_element(vm, target, index as u32, value)?;
+            set_result_element(vm, host, target, index as u32, value)?;
         }
         Ok(target)
     })
@@ -599,7 +603,7 @@ pub(super) fn ta_set(
     let offset = if offset_value.is_undefined() {
         0
     } else {
-        to_index(vm, offset_value)?
+        to_index(vm, host, offset_value)?
     };
     let target = ta_checked(vm, this)?;
     let source = arg(args, 0);
@@ -638,7 +642,7 @@ pub(super) fn ta_set(
     for index in 0..source_len {
         let key = Value::from_number(f64::from(index));
         let value = get_element(vm, host, source, key)?;
-        let element = value_to_element(vm, target.kind, value)?;
+        let element = value_to_element(vm, host, target.kind, value)?;
         let target_index = offset + index;
         store_current(vm, this, target_index, element)?;
     }
@@ -659,12 +663,13 @@ pub(super) fn ta_subarray(
         parts.view.length
     };
     let size = parts.kind.elem_size();
-    let begin = norm_rel(vm, arg(args, 0), src_len, 0)?;
+    let begin = norm_rel(vm, host, arg(args, 0), src_len, 0)?;
     let end_arg = arg(args, 1);
     let (end, tracking) = if end_arg.is_undefined() {
         (src_len, parts.tracking)
     } else {
-        (norm_rel(vm, end_arg, src_len, src_len)?.max(begin), false)
+        let end = norm_rel(vm, host, end_arg, src_len, src_len)?;
+        (end.max(begin), false)
     };
     let byte_offset = begin
         .checked_mul(size)
@@ -692,15 +697,15 @@ pub(super) fn ta_subarray(
 
 pub(super) fn ta_copyin(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
     let parts = ta_checked_write(vm, this)?;
     let len = parts.view.length;
-    let target = norm_rel(vm, arg(args, 0), len, 0)?;
-    let start = norm_rel(vm, arg(args, 1), len, 0)?;
-    let end = norm_rel(vm, arg(args, 2), len, len)?;
+    let target = norm_rel(vm, host, arg(args, 0), len, 0)?;
+    let start = norm_rel(vm, host, arg(args, 1), len, 0)?;
+    let end = norm_rel(vm, host, arg(args, 2), len, len)?;
     ta_checked(vm, this)?;
     if start < end && target < len {
         let count = (end - start).min(len - target);
@@ -714,7 +719,7 @@ pub(super) fn ta_copyin(
                     continue;
                 }
                 let value = get_iter_value(vm, this, from)?;
-                let element = value_to_element(vm, parts.kind, value)?;
+                let element = value_to_element(vm, host, parts.kind, value)?;
                 store_current(vm, this, target + k, element)?;
             }
             Ok(())
@@ -741,7 +746,7 @@ fn sort_values(
             error = result.err();
             return Ordering::Equal;
         };
-        let ordering = match to_num(vm, value) {
+        let ordering = match to_num_with_host(vm, host, value) {
             Ok(number) if number < 0.0 => Ordering::Less,
             Ok(number) if number > 0.0 => Ordering::Greater,
             Ok(_) => Ordering::Equal,
@@ -762,12 +767,14 @@ fn sort_values(
     }
 }
 
-fn convert_values(vm: &mut Vm, kind: Kind, values: &[Value]) -> R<Vec<TypedElement>> {
-    let mut out = Vec::with_capacity(values.len());
-    for &value in values {
-        out.push(value_to_element(vm, kind, value)?);
-    }
-    Ok(out)
+fn convert_values(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    kind: Kind,
+    values: &[Value],
+) -> R<Vec<TypedElement>> {
+    let convert = |&value: &Value| value_to_element(vm, host, kind, value);
+    values.iter().map(convert).collect()
 }
 
 pub(super) fn ta_sort(
@@ -793,7 +800,7 @@ pub(super) fn ta_sort(
         vm.root_temp(comparator);
         let mut values = read_values(vm, &parts)?;
         sort_values(vm, host, parts.buf, &mut values, comparator)?;
-        let out = convert_values(vm, parts.kind, &values)?;
+        let out = convert_values(vm, host, parts.kind, &values)?;
         for (index, &element) in out.iter().enumerate() {
             store_current(vm, this, index as u32, element)?;
         }
@@ -824,27 +831,27 @@ pub(super) fn ta_to_sorted(
         vm.root_temp(comparator);
         let mut values = read_values(vm, &parts)?;
         sort_values(vm, host, parts.buf, &mut values, comparator)?;
-        let out = convert_values(vm, parts.kind, &values)?;
+        let out = convert_values(vm, host, parts.kind, &values)?;
         alloc_ta_filled(vm, parts.kind, parts.proto, &out)
     })
 }
 
 pub(super) fn ta_with(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let len = parts.view.length;
-    let number = to_num(vm, arg(args, 0))?;
+    let number = to_num_with_host(vm, host, arg(args, 0))?;
     let trunc = if number.is_nan() { 0.0 } else { number.trunc() };
     let actual = if trunc < 0.0 {
         f64::from(len) + trunc
     } else {
         trunc
     };
-    let element = value_to_element(vm, parts.kind, arg(args, 1))?;
+    let element = value_to_element(vm, host, parts.kind, arg(args, 1))?;
     if actual < 0.0 || actual > f64::from(u32::MAX) {
         return Err(re("index is out of range"));
     }
@@ -860,7 +867,7 @@ pub(super) fn ta_with(
                 elems.push(element);
             } else {
                 let value = get_iter_value(vm, this, k)?;
-                elems.push(value_to_element(vm, parts.kind, value)?);
+                elems.push(value_to_element(vm, host, parts.kind, value)?);
             }
         }
         alloc_ta_filled(vm, parts.kind, parts.proto, &elems)
@@ -890,7 +897,7 @@ pub(super) fn has_iter_index(vm: &mut Vm, this: Value, index: u32) -> R<bool> {
 
 pub(super) fn ta_index_of(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -898,7 +905,7 @@ pub(super) fn ta_index_of(
     if len == 0 {
         return Ok(Value::from_i32(-1));
     }
-    let from = from_start(vm, arg(args, 1), len)?;
+    let from = from_start(vm, host, arg(args, 1), len)?;
     let search = arg(args, 0);
     for index in from..len {
         if has_iter_index(vm, this, index)? {
@@ -913,7 +920,7 @@ pub(super) fn ta_index_of(
 
 pub(super) fn ta_rindex(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -924,7 +931,7 @@ pub(super) fn ta_rindex(
     let start = if args.len() < 2 {
         len - 1
     } else {
-        match from_end(vm, arg(args, 1), len)? {
+        match from_end(vm, host, arg(args, 1), len)? {
             Some(start) => start,
             None => return Ok(Value::from_i32(-1)),
         }
@@ -943,7 +950,7 @@ pub(super) fn ta_rindex(
 
 pub(super) fn ta_includes(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -951,7 +958,7 @@ pub(super) fn ta_includes(
     if len == 0 {
         return Ok(FALSE);
     }
-    let from = from_start(vm, arg(args, 1), len)?;
+    let from = from_start(vm, host, arg(args, 1), len)?;
     let search = arg(args, 0);
     for index in from..len {
         let value = get_iter_value(vm, this, index)?;

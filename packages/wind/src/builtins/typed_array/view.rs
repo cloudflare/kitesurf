@@ -11,9 +11,10 @@ use num_bigint::BigInt;
 
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;
-use crate::builtins::object::{define_data, is_callable, set_function_meta};
+use crate::builtins::convert::to_primitive;
+use crate::builtins::object::{define_data, set_function_meta};
 use crate::builtins::typed_array_ops::{self as ops, TypedArrayKind as Kind, TypedElement};
-use crate::builtins::{R, alloc_proto, arg, ctor, set_prop, sval, to_bool, to_num, with_roots};
+use crate::builtins::{R, alloc_proto, arg, ctor, set_prop, to_bool, to_num_with_host, with_roots};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ArrayBufferData, ObjHeader, ObjectKind, PAGE_GRANULES, SlabClass, TypedArrayData};
 use crate::host::HostHooks;
@@ -517,8 +518,8 @@ pub(super) fn dv_bounds(
     Ok(view)
 }
 /// Converts a value to a JS integer index in `0..=u32::MAX` or throws RangeError.
-pub(super) fn to_index(vm: &mut Vm, value: Value) -> R<u32> {
-    let number = to_num(vm, value)?;
+pub(super) fn to_index(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u32> {
+    let number = to_num_with_host(vm, host, value)?;
     if number.is_nan() {
         return Ok(0);
     }
@@ -529,11 +530,17 @@ pub(super) fn to_index(vm: &mut Vm, value: Value) -> R<u32> {
     Ok(trunc as u32)
 }
 /// Normalizes a relative slice/fill index into `0..=len`.
-pub(super) fn norm_rel(vm: &mut Vm, value: Value, len: u32, default: u32) -> R<u32> {
+pub(super) fn norm_rel(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    value: Value,
+    len: u32,
+    default: u32,
+) -> R<u32> {
     if value.is_undefined() {
         return Ok(default);
     }
-    let number = to_num(vm, value)?;
+    let number = to_num_with_host(vm, host, value)?;
     if number.is_nan() {
         return Ok(0);
     }
@@ -549,8 +556,13 @@ pub(super) fn norm_rel(vm: &mut Vm, value: Value, len: u32, default: u32) -> R<u
     Ok(index as u32)
 }
 /// Resolves a possibly negative index for `at`/`with`; `None` when out of range.
-pub(super) fn relative_index(vm: &mut Vm, value: Value, len: u32) -> R<Option<u32>> {
-    let number = to_num(vm, value)?;
+pub(super) fn relative_index(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    value: Value,
+    len: u32,
+) -> R<Option<u32>> {
+    let number = to_num_with_host(vm, host, value)?;
     let trunc = if number.is_nan() { 0.0 } else { number.trunc() };
     let limit = f64::from(len);
     let index = if trunc < 0.0 { limit + trunc } else { trunc };
@@ -560,15 +572,15 @@ pub(super) fn relative_index(vm: &mut Vm, value: Value, len: u32) -> R<Option<u3
     Ok(Some(index as u32))
 }
 /// Resolves the starting index for `indexOf`/`includes`.
-pub(super) fn from_start(vm: &mut Vm, value: Value, len: u32) -> R<u32> {
+pub(super) fn from_start(vm: &mut Vm, host: HostRef<'_>, value: Value, len: u32) -> R<u32> {
     if value.is_undefined() {
         return Ok(0);
     }
-    norm_rel(vm, value, len, 0)
+    norm_rel(vm, host, value, len, 0)
 }
 /// Resolves the starting index for `lastIndexOf`.
-pub(super) fn from_end(vm: &mut Vm, value: Value, len: u32) -> R<Option<u32>> {
-    let number = to_num(vm, value)?;
+pub(super) fn from_end(vm: &mut Vm, host: HostRef<'_>, value: Value, len: u32) -> R<Option<u32>> {
+    let number = to_num_with_host(vm, host, value)?;
     let trunc = if number.is_nan() { 0.0 } else { number.trunc() };
     let limit = f64::from(len);
     if trunc < 0.0 {
@@ -586,43 +598,6 @@ pub(super) fn from_end(vm: &mut Vm, value: Value, len: u32) -> R<Option<u32>> {
     }
     Ok(Some(trunc as u32))
 }
-fn to_primitive_number(vm: &mut Vm, value: Value) -> R<Value> {
-    if !value.is_object() {
-        return Ok(value);
-    }
-    let mut host = crate::DefaultHost;
-    let base = vm.enter_roots();
-    vm.root_temp(value);
-    let result = (|| {
-        let sym = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_PRIMITIVE);
-        let exotic = get_property(vm, &mut host, value, sym)?;
-        if !exotic.is_nullish() {
-            if !is_callable(vm, exotic) {
-                return Err(te("toPrimitive is not a function"));
-            }
-            let hint = sval(vm, "number");
-            let res = vm.call_value(exotic, value, &[hint], &mut host)?;
-            if !res.is_object() {
-                return Ok(res);
-            }
-            return Err(te("Cannot convert object to primitive value"));
-        }
-        for name in ["valueOf", "toString"] {
-            let atom = vm.atoms.intern(name);
-            let method = get_property(vm, &mut host, value, atom)?;
-            if is_callable(vm, method) {
-                let res = vm.call_value(method, value, &[], &mut host)?;
-                if !res.is_object() {
-                    return Ok(res);
-                }
-            }
-        }
-        Err(te("Cannot convert object to primitive value"))
-    })();
-    vm.exit_roots(base);
-    result
-}
-
 fn bigint_element(kind: Kind, big: &BigInt) -> TypedElement {
     let raw = bigint_ops::as_uint_n(64, big)
         .map(|masked| masked.to_u64_digits().1.first().copied().unwrap_or(0))
@@ -635,9 +610,14 @@ fn bigint_element(kind: Kind, big: &BigInt) -> TypedElement {
 }
 
 /// Converts a JS value into a typed array element of `kind`.
-pub(super) fn value_to_element(vm: &mut Vm, kind: Kind, value: Value) -> R<TypedElement> {
+pub(super) fn value_to_element(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    kind: Kind,
+    value: Value,
+) -> R<TypedElement> {
     if kind.is_bigint() {
-        let primitive = to_primitive_number(vm, value)?;
+        let primitive = to_primitive(vm, host, value, false)?;
         if let Some(id) = primitive.as_bigint() {
             let big = vm.heap.bigint(id).ok_or_else(|| te("invalid BigInt"))?;
             return Ok(bigint_element(kind, big));
@@ -656,12 +636,12 @@ pub(super) fn value_to_element(vm: &mut Vm, kind: Kind, value: Value) -> R<Typed
         }
         return Err(te("cannot convert value to BigInt"));
     }
-    Ok(TypedElement::Number(to_num(vm, value)?))
+    Ok(TypedElement::Number(to_num_with_host(vm, host, value)?))
 }
 
 /// Converts a value with ECMAScript `ToLength` semantics into a `u64`.
-pub(super) fn to_length(vm: &mut Vm, value: Value) -> R<u64> {
-    let number = to_num(vm, value)?;
+pub(super) fn to_length(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u64> {
+    let number = to_num_with_host(vm, host, value)?;
     if number.is_nan() || number <= 0.0 {
         return Ok(0);
     }
@@ -857,12 +837,12 @@ value_getter!(ta_length, |vm, this| {
 
 pub(super) fn ta_at(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
-    let Some(index) = relative_index(vm, arg(args, 0), parts.view.length)? else {
+    let Some(index) = relative_index(vm, host, arg(args, 0), parts.view.length)? else {
         return Ok(Value::UNDEFINED);
     };
     let current = resolve_ta(vm, this)?;
@@ -883,8 +863,8 @@ pub(super) fn ta_slice(
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let len = parts.view.length;
-    let start = norm_rel(vm, arg(args, 0), len, 0)?;
-    let end = norm_rel(vm, arg(args, 1), len, len)?.max(start);
+    let start = norm_rel(vm, host, arg(args, 0), len, 0)?;
+    let end = norm_rel(vm, host, arg(args, 1), len, len)?.max(start);
     let count = end - start;
     let result = super::species_create(
         vm,
@@ -908,7 +888,7 @@ pub(super) fn ta_slice(
             }
             let value = super::get_iter_value(vm, this, source_index)?;
             vm.root_temp(value);
-            super::set_result_element(vm, result, offset, value)?;
+            super::set_result_element(vm, host, result, offset, value)?;
         }
         Ok(result)
     })
@@ -916,7 +896,7 @@ pub(super) fn ta_slice(
 
 pub(super) fn ta_fill(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -925,9 +905,9 @@ pub(super) fn ta_fill(
         return Err(te("immutable ArrayBuffer"));
     }
     let len = parts.view.length;
-    let element = value_to_element(vm, parts.kind, arg(args, 0))?;
-    let start = norm_rel(vm, arg(args, 1), len, 0)?;
-    let end = norm_rel(vm, arg(args, 2), len, len)?;
+    let element = value_to_element(vm, host, parts.kind, arg(args, 0))?;
+    let start = norm_rel(vm, host, arg(args, 1), len, 0)?;
+    let end = norm_rel(vm, host, arg(args, 2), len, len)?;
     ops::fill(buffer_mut(vm, parts.buf)?, &parts.view, start, end, element)?;
     Ok(this)
 }
