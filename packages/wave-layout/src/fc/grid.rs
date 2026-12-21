@@ -637,7 +637,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     measure_auto_row_heights(ctx, &mut items, style, space, &cols, gap_c, &rtracks);
     let row_avail = definite_b.or_else(|| (min_b > 0.0).then_some(min_b));
     let rows = size_tracks(
-        rtracks,
+        rtracks.clone(),
         &items,
         Axis::Rows,
         gap_r,
@@ -645,15 +645,91 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         definite_b.is_none(),
         style.align_content,
     );
+    let rows_have_flex = rtracks.iter().any(is_flexible);
+    let rows_used = rows.iter().sum::<f32>() + gap_r * rows.len().saturating_sub(1) as f32;
+    let bound = if rows_used < min_b {
+        Some(min_b)
+    } else if rows_used > max_b {
+        Some(max_b)
+    } else {
+        None
+    };
+    let rows = match bound {
+        Some(available) if rows_have_flex => size_tracks(
+            rtracks.clone(),
+            &items,
+            Axis::Rows,
+            gap_r,
+            Some(available),
+            definite_b.is_none(),
+            style.align_content,
+        ),
+        _ => rows,
+    };
     let auto_b = rows.iter().sum::<f32>() + gap_r * rows.len().saturating_sub(1) as f32;
-    let content_b = definite_b
-        .unwrap_or(auto_b)
-        .max(min_b)
-        .min(max_b.max(min_b));
+    let ratio_grows = derived_b.is_some()
+        && axis_value(style, mode, Axis::Rows).is_auto()
+        && axis_min(style, mode, Axis::Rows).is_auto()
+        && matches!(
+            if mode.is_vertical() {
+                style.overflow_x
+            } else {
+                style.overflow_y
+            },
+            crate::style_extract::OverflowMode::Visible | crate::style_extract::OverflowMode::Clip
+        );
+    let content_b = match (explicit_b, derived_b) {
+        (Some(height), _) => height,
+        (None, Some(derived)) if ratio_grows => derived.max(auto_b),
+        (None, Some(derived)) => derived,
+        (None, None) => auto_b,
+    }
+    .max(min_b)
+    .min(max_b.max(min_b));
     let final_gap_r = if definite_b.is_none() && inherited_r.is_none() {
         style.row_gap.resolve(content_b).max(0.0)
     } else {
         gap_r
+    };
+    let rows_have_pct = match &style.grid_template_rows {
+        GridTrackList::Tracks(v) => v.iter().any(track_pct),
+        GridTrackList::AutoRepeat {
+            before,
+            repeated,
+            after,
+            ..
+        } => before.iter().chain(repeated).chain(after).any(track_pct),
+        GridTrackList::Subgrid => false,
+    };
+    let rows = if definite_b.is_none() && rows_have_pct {
+        let basis = Some(content_b);
+        let pct_tracks = if matches!(style.grid_template_rows, GridTrackList::Subgrid) {
+            tracks(
+                &style.grid_template_rows,
+                row_auto_tracks,
+                size.rows,
+                ro,
+                nr,
+                basis,
+                basis,
+                inherited_r.as_ref(),
+                final_gap_r,
+                false,
+            )
+        } else {
+            tracks_from_defs(&row_defs, row_auto_tracks, size.rows, ro, basis)
+        };
+        size_tracks(
+            pct_tracks,
+            &items,
+            Axis::Rows,
+            final_gap_r,
+            basis,
+            false,
+            AlignValue::Start,
+        )
+    } else {
+        rows
     };
     let mut cols = cols;
     let mut needs_col_reresolve = false;
@@ -1644,6 +1720,14 @@ fn auto_repeat_count(
         .max(1)
         .min((MAX_TRACKS / repeated.len().max(1)).max(1))
 }
+fn track_pct(t: &TrackSize) -> bool {
+    match t {
+        TrackSize::Percent(v) => *v != 0.0,
+        TrackSize::Calc { pct, .. } => *pct != 0.0,
+        TrackSize::MinMax(a, b) => track_pct(a) || track_pct(b),
+        _ => false,
+    }
+}
 fn expanded_tracks(
     list: &GridTrackList,
     pct_basis: Option<f32>,
@@ -2126,6 +2210,9 @@ fn tracks_from_defs(
         })
         .collect()
 }
+fn is_flexible(t: &Track) -> bool {
+    matches!(t.max, Sizing::Fr(_))
+}
 impl Track {
     fn new(size: &TrackSize, basis: Option<f32>) -> Self {
         let min = min_func(size, basis);
@@ -2228,15 +2315,23 @@ fn size_tracks(
             if start >= end {
                 continue;
             }
-            let (min, max) = contribution_of(i, axis);
+            let (mut min, max) = contribution_of(i, axis);
             let gaps = gap * (end - start - 1) as f32;
-            let has_flex = tracks[start..end]
+            let has_flex = tracks[start..end].iter().any(is_flexible);
+            let fixed_max = tracks[start..end]
                 .iter()
-                .any(|t| matches!(t.max, Sizing::Fr(_)));
-            let zero = match axis {
-                Axis::Columns => i.contribution.zero_min_i,
-                Axis::Rows => i.contribution.zero_min_b,
-            };
+                .all(|t| matches!(t.max, Sizing::Fixed(_)));
+            if let (Some(edges), true) = (automatic_minimum(i, axis), fixed_max) {
+                let maxima = tracks[start..end]
+                    .iter()
+                    .map(|t| match t.max {
+                        Sizing::Fixed(v) => v,
+                        _ => 0.0,
+                    })
+                    .sum::<f32>();
+                min = min.min(maxima + gaps).max(edges);
+            }
+            let zero = automatic_minimum(i, axis);
             let min_contrib = if has_flex && available.is_some() {
                 zero.unwrap_or(min)
             } else {
@@ -2255,18 +2350,25 @@ fn size_tracks(
     }
     for t in &mut tracks {
         if let Sizing::Fixed(max) = t.max {
-            match t.min {
-                Sizing::Fixed(min) => t.base = t.base.min(max.max(min)),
-                Sizing::Auto => t.base = t.base.min(max),
-                _ => {}
+            if let Sizing::Fixed(min) = t.min {
+                t.base = t.base.min(max.max(min));
             }
         }
         t.limit = t.limit.max(t.base);
     }
     let Some(available) = available else {
         if intrinsic_max {
+            let fraction = tracks
+                .iter()
+                .filter(|t| is_flexible(t) && t.limit.is_finite())
+                .map(|t| t.limit / t.fr.max(1.0))
+                .fold(0.0_f32, f32::max);
             for t in &mut tracks {
-                t.base = t.base.max(t.limit);
+                if is_flexible(t) {
+                    t.base = t.base.max(fraction * t.fr);
+                } else {
+                    t.base = t.base.max(t.limit);
+                }
             }
         }
         return tracks.into_iter().map(|t| t.base).collect();
@@ -2278,18 +2380,19 @@ fn size_tracks(
     }
     tracks.into_iter().map(|t| t.base).collect()
 }
+fn automatic_minimum(item: &Item, axis: Axis) -> Option<f32> {
+    match axis {
+        Axis::Columns => item.contribution.zero_min_i,
+        Axis::Rows => item.contribution.zero_min_b,
+    }
+}
 fn update_single(t: &mut Track, item: &Item, axis: Axis, intrinsic_max: bool) {
     let (mut min, max) = contribution_of(item, axis);
-    let auto = if axis == Axis::Columns {
-        item.contribution.inline_auto
-    } else {
-        item.contribution.block_auto
-    };
-    // A definite max track size clamps an automatic minimum, not a specified size.
-    if auto && matches!(t.min, Sizing::Auto) {
-        if let Sizing::Fixed(limit) = t.max {
-            min = min.min(limit.max(0.0));
-        }
+    // A fixed maximum limits an automatic minimum, but not below the item's own edges.
+    if let (Some(edges), Sizing::Auto, Sizing::Fixed(limit)) =
+        (automatic_minimum(item, axis), &t.min, &t.max)
+    {
+        min = min.min(limit.max(0.0)).max(edges);
     }
     update(t, (min, max), intrinsic_max);
 }
@@ -2374,7 +2477,7 @@ fn span_update(
     grow_limit(ts, required_max, intrinsic_max);
 }
 fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool) {
-    let eligible = |t: &Track| t.fr == 0.0 || intrinsic;
+    let eligible = |t: &Track| !is_flexible(t) || intrinsic;
     let used = ts
         .iter()
         .map(|t| if t.open_limit { t.base } else { t.limit })
@@ -2506,14 +2609,17 @@ fn maximize(ts: &mut [Track], gap: f32, avail: f32) {
         }
         let n = ts
             .iter()
-            .filter(|t| t.fr == 0.0 && t.limit > t.base)
+            .filter(|t| !is_flexible(t) && t.limit > t.base)
             .count();
         if n == 0 {
             return;
         }
         let share = extra / n as f32;
         let mut used = 0.0;
-        for t in ts.iter_mut().filter(|t| t.fr == 0.0 && t.limit > t.base) {
+        for t in ts
+            .iter_mut()
+            .filter(|t| !is_flexible(t) && t.limit > t.base)
+        {
             let d = share.min(t.limit - t.base);
             t.base += d;
             used += d;
@@ -2530,7 +2636,7 @@ fn expand_fr(ts: &mut [Track], gap: f32, avail: f32) {
         let factors = ts
             .iter()
             .enumerate()
-            .filter(|(i, t)| !frozen[*i] && t.fr > 0.0)
+            .filter(|(i, t)| !frozen[*i] && is_flexible(t) && t.fr > 0.0)
             .map(|(_, t)| t.fr)
             .sum::<f32>();
         if factors <= 0.0 {
@@ -2539,14 +2645,14 @@ fn expand_fr(ts: &mut [Track], gap: f32, avail: f32) {
         let fixed = ts
             .iter()
             .enumerate()
-            .filter(|(i, t)| frozen[*i] || t.fr == 0.0)
+            .filter(|(i, t)| frozen[*i] || !is_flexible(t) || t.fr <= 0.0)
             .map(|(_, t)| t.base)
             .sum::<f32>();
         let unit =
             (avail - gap * ts.len().saturating_sub(1) as f32 - fixed).max(0.0) / factors.max(1.0);
         let mut changed = false;
         for (i, t) in ts.iter_mut().enumerate() {
-            if frozen[i] || t.fr <= 0.0 {
+            if frozen[i] || !is_flexible(t) || t.fr <= 0.0 {
                 continue;
             }
             let target = unit * t.fr;
@@ -2558,7 +2664,7 @@ fn expand_fr(ts: &mut [Track], gap: f32, avail: f32) {
         }
         if !changed {
             for (i, t) in ts.iter_mut().enumerate() {
-                if !frozen[i] && t.fr > 0.0 {
+                if !frozen[i] && is_flexible(t) && t.fr > 0.0 {
                     t.base = (unit * t.fr).max(t.base);
                 }
             }
@@ -5404,7 +5510,7 @@ mod tests {
     }
 
     #[test]
-    fn calc_row_track_with_percent_in_auto_height_grid_grows_to_content() {
+    fn calc_row_track_resolves_against_the_content_height_of_an_auto_grid() {
         let mut t = BoxTree::new();
         let root = grid(
             &mut t,
@@ -5427,7 +5533,7 @@ mod tests {
             },
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
-        close(info(&f, r).row_sizes[0], 40.0);
+        close(info(&f, r).row_sizes[0], 30.0);
         close(find(&f, r, root).border_rect.height, 40.0);
     }
 
@@ -5639,7 +5745,7 @@ mod tests {
     }
 
     #[test]
-    fn percent_row_track_grows_to_content_in_auto_height_grid() {
+    fn percent_row_track_resolves_against_the_content_height_of_an_auto_grid() {
         let mut t = BoxTree::new();
         let root = grid(
             &mut t,
@@ -5659,7 +5765,7 @@ mod tests {
             },
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
-        close(info(&f, r).row_sizes[0], 40.0);
+        close(info(&f, r).row_sizes[0], 20.0);
         close(find(&f, r, root).border_rect.height, 40.0);
     }
 
