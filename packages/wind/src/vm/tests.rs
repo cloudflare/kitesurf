@@ -19,6 +19,9 @@ use super::*;
 #[path = "async_upvalue_tests.rs"]
 mod async_upvalue_tests;
 
+#[path = "operand_root_tests.rs"]
+mod operand_root_tests;
+
 struct TestHost {
     get_value: Value,
     last_atom: Option<crate::atom::Atom>,
