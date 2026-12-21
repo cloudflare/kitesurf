@@ -42,7 +42,7 @@ const LINEAR_GROWTH_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
 /// Granule increment used for linear growth above the threshold (2 MiB).
 const LINEAR_GROWTH_STEP_GRANULES: usize = (2 * 1024 * 1024) / GRANULE_BYTES;
 /// Minimum GC trigger threshold.
-pub const MIN_GC_THRESHOLD: usize = 2 * 1024 * 1024;
+pub const MIN_GC_THRESHOLD: usize = 512 * 1024;
 
 /// Object size class selecting a homogeneous slab page layout.
 #[repr(u8)]
