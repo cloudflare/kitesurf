@@ -91,11 +91,8 @@ function selectedOptionsOf(
 
 function resyncSelectLabel(select: Element | null): void {
   if (!isHtmlTag(select, "select")) return;
-  const opts = selectOptions(select);
-  let chosen: HTMLOptionElement | null = null;
-  chosen = selectedOptionsOf(select, opts)[0] ?? null;
-  if (!chosen && opts.length > 0) chosen = opts[0];
-  const text = chosen ? chosen.textContent || "" : null;
+  // A select without a selection shows no label, even when it has options.
+  const text = selectedOptionsOf(select)[0]?.textContent ?? null;
   try {
     dom.setSelectLabel(select._id, text);
     bumpMutationSeq();

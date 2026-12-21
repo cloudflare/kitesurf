@@ -2,99 +2,87 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+import type { Page } from "@cloudflare/puppeteer";
+
 import { expect, test } from "../harness";
 
-test("forms-select-cdp-demo", async ({ page }) => {
-  async function readLabel(page, id) {
-    return page.evaluate((id) => {
-      const sel = document.getElementById(id);
-      const last = sel.childNodes[sel.childNodes.length - 1];
-      return last && last.nodeType === 3 ? last.nodeValue : null;
-    }, id);
-  }
+const selectedIndex = (page: Page, id: string) =>
+  page.$eval(`#${id}`, (element) => (element as HTMLSelectElement).selectedIndex);
 
+const TOPS = { a: 10, reference: 60 };
+
+/** The picture of one select. Both sit on whole pixels and have the same size. */
+async function picture(page: Page, id: keyof typeof TOPS): Promise<string> {
+  const clip = { x: 10, y: TOPS[id], width: 120, height: 24 };
+  return Buffer.from(await page.screenshot({ type: "png", clip })).toString("base64");
+}
+
+/** Whether `#a` looks like a select whose only option is `label`. */
+async function shows(page: Page, label: string): Promise<boolean> {
+  await page.evaluate((label) => {
+    const reference = document.getElementById("reference") as HTMLSelectElement;
+    reference.replaceChildren(new Option(label));
+  }, label);
+  return (await picture(page, "a")) === (await picture(page, "reference"));
+}
+
+test("forms-select-cdp-demo", async ({ page }) => {
   await page.goto(
     "data:text/html," +
-      encodeURIComponent(`<!doctype html><html><body>
+      encodeURIComponent(`<!doctype html><html><head><style>
+        select { position: absolute; left: 10px; top: ${TOPS.a}px; width: 120px; height: 24px }
+        #reference { top: ${TOPS.reference}px }
+      </style></head><body>
         <select id="a"><option value="a">Apple</option><option value="b" selected>Banana</option><option value="c">Cherry</option></select>
-        <select id="b"><option>OnlyOne</option></select>
+        <select id="reference"></select>
       </body></html>`),
     { waitUntil: "load" },
   );
 
-  expect(
-    (await readLabel(page, "a")) === "Banana",
-    "parse-time label = selected option",
-  ).toBeTruthy();
-  expect(
-    (await readLabel(page, "b")) === "OnlyOne",
-    "single-option label = that option",
-  ).toBeTruthy();
+  expect(await shows(page, "Banana"), "parse-time label = selected option").toBe(true);
+  expect(await shows(page, "Apple"), "another label is another picture").toBe(false);
+  const lastChild = await page.$eval("#a", (select) => select.lastChild?.nodeName);
+  expect(lastChild, "the label adds nothing to the page's DOM").toBe("OPTION");
 
   await page.select("#a", "c");
-  expect((await readLabel(page, "a")) === "Cherry", "page.select() refreshed label").toBeTruthy();
+  expect(await shows(page, "Cherry"), "page.select() refreshed label").toBe(true);
 
   await page.evaluate(() => {
     (document.getElementById("a") as HTMLSelectElement).value = "a";
   });
-  expect(
-    (await readLabel(page, "a")) === "Apple",
-    "select.value setter refreshed label",
-  ).toBeTruthy();
+  expect(await shows(page, "Apple"), "select.value setter refreshed label").toBe(true);
 
   await page.evaluate(() => {
     (document.getElementById("a") as HTMLSelectElement).selectedIndex = 1;
   });
-  expect(
-    (await readLabel(page, "a")) === "Banana",
-    "select.selectedIndex setter refreshed label",
-  ).toBeTruthy();
+  expect(await shows(page, "Banana"), "select.selectedIndex setter refreshed label").toBe(true);
 
   await page.evaluate(() => {
     (document.getElementById("a") as HTMLSelectElement).options[2].selected = true;
   });
-  expect(
-    (await readLabel(page, "a")) === "Cherry",
-    "option.selected=true refreshed label",
-  ).toBeTruthy();
+  expect(await shows(page, "Cherry"), "option.selected=true refreshed label").toBe(true);
 
   await page.evaluate(() => {
     (document.getElementById("a") as HTMLSelectElement).options[2].selected = false;
   });
-  expect(
-    (await readLabel(page, "a")) === "Apple",
-    "option.selected=false falls back to first option",
-  ).toBeTruthy();
+  expect(await shows(page, "Apple"), "option.selected=false selects the first option").toBe(true);
 
   await page.evaluate(() => {
     (document.getElementById("a") as HTMLSelectElement).value = "no-such-value";
   });
-  expect(
-    (await readLabel(page, "a")) === "Apple",
-    "select.value = miss falls back to first option",
-  ).toBeTruthy();
+  expect(await selectedIndex(page, "a"), "an unknown value selects nothing").toBe(-1);
+  expect(await shows(page, ""), "a select without a selection is blank").toBe(true);
 
   await page.evaluate(() => {
-    const sel = document.getElementById("a") as HTMLSelectElement;
-    const opt = document.createElement("option");
-    opt.value = "d";
-    opt.textContent = "Date";
-    sel.add(opt);
-    sel.value = "d";
+    const select = document.getElementById("a") as HTMLSelectElement;
+    select.add(new Option("Date", "d"));
+    select.value = "d";
   });
-  expect(
-    (await readLabel(page, "a")) === "Date",
-    "select.add + select.value refreshed label",
-  ).toBeTruthy();
+  expect(await shows(page, "Date"), "select.add + select.value refreshed label").toBe(true);
 
   await page.evaluate(() => {
-    const sel = document.getElementById("a") as HTMLSelectElement;
-    const idx = sel.selectedIndex;
-    sel.remove(idx);
+    const select = document.getElementById("a") as HTMLSelectElement;
+    select.remove(select.selectedIndex);
   });
-  const after = await readLabel(page, "a");
-  expect(
-    after === "Apple" || after === "Banana" || after === "Cherry",
-    `select.remove falls back to a remaining option (got ${JSON.stringify(after)})`,
-  ).toBeTruthy();
+  expect(await shows(page, "Apple"), "select.remove selects the first option").toBe(true);
 });
