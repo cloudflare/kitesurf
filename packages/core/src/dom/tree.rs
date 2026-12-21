@@ -2528,6 +2528,11 @@ fn scan_startup_element<'a>(
         }
     } else if local == "iframe" {
         out.iframes.push(handles.external_for(id));
+    } else if local == "select"
+        && (has_unprefixed_attr(doc, id, data, &local_name!("multiple"))
+            || has_unprefixed_attr(doc, id, data, &local_name!("size")))
+    {
+        out.sized_selects.push(handles.external_for(id));
     } else if local == "script" {
         out.scripts.push(handles.external_for(id));
     }
@@ -2541,6 +2546,8 @@ pub(crate) struct StartupScanResult {
     pub(crate) shadow_templates: Vec<u32>,
     pub(crate) svg_uses: Vec<u32>,
     pub(crate) preload_links: Vec<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) sized_selects: Vec<u32>,
     pub(crate) iframes: Vec<u32>,
     pub(crate) scripts: Vec<u32>,
 }

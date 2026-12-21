@@ -114,6 +114,7 @@ import "./record.js";
 // UA <select> dropdown overlay — installs ksInternals.toggleSelectDropdown
 // for page-script's click default action.
 import "./select-dropdown.js";
+import { revealInitialListboxSelections } from "./element/forms/select.js";
 import {
   AttrCls,
   NodeListCls,
@@ -814,6 +815,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     setReadyState: (s: unknown) => {
       if (s === "loading" || s === "interactive" || s === "complete") {
         setReadyState(s);
+        if (s === "interactive" && startupScan.sizedSelects) {
+          revealInitialListboxSelections(startupScan.sizedSelects);
+        }
       }
     },
     drainCookieWrites: () => {

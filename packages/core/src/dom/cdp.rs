@@ -107,6 +107,7 @@ export interface KsStartupScan {
     shadowTemplates: number[];
     svgUses: number[];
     preloadLinks: number[];
+    sizedSelects?: number[];
     iframes: number[];
     scripts: number[];
 }
