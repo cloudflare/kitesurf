@@ -218,11 +218,12 @@ fn weak_ref_clears_dead_target_and_respects_keep_during_job() {
 }
 
 #[test]
-fn finalization_registry_expires_dead_targets_and_queues_holdings() {
+fn finalization_registry_queues_once_clears_dead_tokens_and_drops_dead_jobs() {
     let mut heap = Heap::new();
-    let (registry, target, held) = {
+    let (registry, target, token, held) = {
         let mut scope = RootScope::new(&mut heap);
         let target = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let token = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
         let held = scope.heap_mut().alloc_latin1(b"held");
         scope.root_val(Value::from_string(held));
         let raw = scope
@@ -232,30 +233,37 @@ fn finalization_registry_expires_dead_targets_and_queues_holdings() {
                 registrations: vec![FinalizationRegistration {
                     target: Value::from_object(target),
                     held: Value::from_string(held),
-                    unregister_token: Value::UNDEFINED,
+                    unregister_token: Value::from_object(token),
                 }],
+                ..FinalizationRegistryData::default()
             });
         let mut header = ObjHeader::new(ObjectKind::FinalizationRegistry);
         header.payload = u64::from(raw);
         let registry = alloc_rooted(&mut scope, SlabClass::Class0, header);
-        (registry, target, held)
+        (registry, target, token, held)
     };
     let mut hooks = NoopHostHooks;
-    collect(&mut heap, &[Value::from_object(registry)], &mut hooks);
+    let roots = [Value::from_object(registry)];
+    collect(&mut heap, &roots, &mut hooks);
     assert!(!heap.is_live(target));
-    assert_eq!(heap.pending_finalizations, vec![Value::from_string(held)]);
-    assert!(heap.strings.get(held).is_some());
+    assert!(!heap.is_live(token));
+    assert_eq!(heap.pending_finalizations, roots);
+    let raw = heap.header(registry).payload as u32;
+    let cell = heap
+        .finalization_registries
+        .get_raw(raw)
+        .map(|r| r.ready[0]);
     assert_eq!(
-        heap.finalization_registries
-            .get_raw(1)
-            .map(|r| r.registrations.len()),
-        Some(0)
+        cell.map(|c| (c.target, c.unregister_token)),
+        Some((Value::UNDEFINED, Value::UNDEFINED))
     );
-    let stats = collect(&mut heap, &[Value::from_object(registry)], &mut hooks);
+    let stats = collect(&mut heap, &roots, &mut hooks);
     assert_eq!(stats.strings_freed, 0);
     assert!(heap.strings.get(held).is_some());
-    heap.pending_finalizations.clear();
-    let stats = collect(&mut heap, &[Value::from_object(registry)], &mut hooks);
+    assert_eq!(heap.pending_finalizations, roots);
+    let stats = collect(&mut heap, &[], &mut hooks);
+    assert!(!heap.is_live(registry));
+    assert!(heap.pending_finalizations.is_empty());
     assert_eq!(stats.strings_freed, 1);
 }
 

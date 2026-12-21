@@ -10,7 +10,6 @@ use std::fmt;
 
 use wind::DefaultHost;
 use wind::builtins::number_ops::number_to_string;
-use wind::builtins::promise::drain_microtasks as drain_wind_microtasks;
 use wind::code_store::{
     CacheKey, CodeStore, compile_source_detached, load_bundle_into_vm, serialize_bundle,
 };
@@ -231,7 +230,7 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
     /// Drains queued promise and `queueMicrotask` jobs under the active budget.
     pub fn drain_microtasks(&mut self) -> Result<usize, JsError> {
         self.stats = EvalStats::default();
-        let outcome = self.run_with_fuel(|ctx| ctx.drain_microtasks_inner());
+        let outcome = self.run_with_fuel(|ctx| ctx.drain_microtasks_inner(Value::UNDEFINED));
         if let Ok(&steps) = outcome.as_ref() {
             self.stats.microtask_steps = steps;
         }
@@ -337,7 +336,7 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
             .realm
             .vm
             .execute_chunk(chunk, this, &[], &mut self.host)?;
-        let steps = self.drain_microtasks_inner()?;
+        let steps = self.drain_microtasks_inner(value)?;
         self.stats.microtask_steps = steps;
         Ok(value)
     }
@@ -365,9 +364,9 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
         wind::compiler::compile_script(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks, false)
     }
 
-    fn drain_microtasks_inner(&mut self) -> Result<usize, JsError> {
+    fn drain_microtasks_inner(&mut self, result: Value) -> Result<usize, JsError> {
         let limit = self.budget.max_microtask_steps;
-        let steps = drain_wind_microtasks(&mut self.realm.vm, &mut self.host, limit)?;
+        let steps = wind::finish_job(&mut self.realm.vm, &mut self.host, result, limit)?;
         if steps >= limit {
             return Err(budget_error(MICROTASK_BUDGET_MESSAGE));
         }
@@ -601,6 +600,25 @@ mod tests {
             let text = ctx.value_to_string(value).expect("string");
             assert_eq!(text, expected, "source {source}");
         }
+    }
+
+    #[test]
+    fn finalizers_run_after_microtasks_and_can_queue_more() {
+        let mut ctx = WindEvalContext::new().expect("context");
+        ctx.eval_script(
+            "var log = []; var registry = new FinalizationRegistry(held => { \
+                log.push(held); queueMicrotask(() => log.push('after')); \
+            }); (function () { registry.register({}, 'cleanup'); })();",
+        )
+        .expect("register");
+        ctx.vm_mut().collect_garbage(&mut DefaultHost);
+        ctx.eval_script("queueMicrotask(() => log.push('before'))")
+            .expect("checkpoint");
+        let value = ctx.eval_script("log.join()").expect("log");
+        assert_eq!(
+            ctx.value_to_string(value).expect("string"),
+            "before,cleanup,after"
+        );
     }
 
     #[test]

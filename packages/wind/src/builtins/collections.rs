@@ -4,8 +4,10 @@
 
 //! `Map`, `Set`, collection iterators, and ES2025 Set algebra builtins.
 
+mod finalization;
 mod weak;
 
+pub use finalization::run_finalization_cleanup_jobs;
 pub(crate) use weak::for_each_iterable;
 
 use crate::atom::Atom;

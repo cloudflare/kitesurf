@@ -172,7 +172,7 @@ pub(crate) fn eval_source_in_named(
         }
         None => eval_direct(vm, host, source, is_module, url)?,
     };
-    drain_in(vm, host)?;
+    drain_in(vm, host, value)?;
     Ok(value)
 }
 
@@ -199,9 +199,12 @@ fn eval_direct(
     vm.execute_chunk(chunk, this, &[], host)
 }
 
-/// Drains queued microtasks on `vm`.
-pub(crate) fn drain_in(vm: &mut Vm, host: &mut WindBridgeHost<V8Host>) -> Result<usize, JsError> {
-    wind::builtins::promise::drain_microtasks(vm, host, MICROTASK_STEPS)
+pub(crate) fn drain_in(
+    vm: &mut Vm,
+    host: &mut WindBridgeHost<V8Host>,
+    result: Value,
+) -> Result<usize, JsError> {
+    wind::finish_job(vm, host, result, MICROTASK_STEPS)
 }
 
 pub(crate) fn convert_out(vm: &mut Vm, shared: &SharedRef, value: Value) -> JsValue {

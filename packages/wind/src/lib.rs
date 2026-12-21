@@ -36,6 +36,27 @@ pub struct DefaultHost;
 
 impl HostHooks<Vm> for DefaultHost {}
 
+/// A result waiting for its caller must survive collections during the checkpoint.
+/// Cleanup callbacks run after the last microtask and may enqueue more of their own.
+pub fn finish_job(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    result: Value,
+    limit: usize,
+) -> Result<usize, JsError> {
+    vm.with_root(result, |vm| {
+        let steps = builtins::promise::drain_microtasks(vm, host, limit)?;
+        if steps >= limit || !vm.frames.is_empty() {
+            return Ok(steps);
+        }
+        if !vm.heap.pending_finalizations.is_empty() {
+            builtins::collections::run_finalization_cleanup_jobs(vm, host)?;
+            return Ok(steps + builtins::promise::drain_microtasks(vm, host, limit - steps)?);
+        }
+        Ok(steps)
+    })
+}
+
 /// Script evaluation engine backed by one realm.
 pub struct Engine {
     realm: Realm,
@@ -67,9 +88,10 @@ impl Engine {
     /// Evaluates `src` and formats its completion value with ECMAScript `ToString`.
     pub fn eval_script(&mut self, src: &str) -> Result<String, JsError> {
         let value = self.eval_value(src)?;
-        crate::builtins::promise::drain_microtasks(
+        finish_job(
             &mut self.realm.vm,
             &mut self.host,
+            value,
             MAX_MICROTASK_STEPS,
         )?;
         if let Some(int) = value.as_i32() {

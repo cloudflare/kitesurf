@@ -104,8 +104,15 @@ pub struct FinalizationRegistration {
 /// `FinalizationRegistry` registrations.
 #[derive(Clone, Debug, Default)]
 pub struct FinalizationRegistryData {
+    /// Strongly held cleanup callback, kept out of the object's properties
+    /// so page script can neither read nor replace it.
+    pub cleanup: Value,
     /// Registered cleanup cells.
     pub registrations: Vec<FinalizationRegistration>,
+    pub(crate) ready: std::collections::VecDeque<FinalizationRegistration>,
+    /// Set while the registry waits in `Heap::pending_finalizations`,
+    /// so each registry has at most one queued cleanup job.
+    pub queued: bool,
 }
 
 /// `Proxy` target and handler.

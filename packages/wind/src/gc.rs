@@ -223,6 +223,7 @@ impl Marks {
 #[derive(Default)]
 struct MarkWork {
     ephemerons: Vec<u32>,
+    registries: Vec<ObjectId>,
 }
 
 /// Runs a full stop-the-world mark-sweep collection.
@@ -232,13 +233,12 @@ pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHoo
     work.extend_from_slice(heap.roots.values());
     work.extend_from_slice(extra_roots);
     work.extend_from_slice(&heap.keep_during_job);
-    work.extend_from_slice(&heap.pending_finalizations);
     let mut context = MarkWork::default();
     drain_worklist(heap, &mut marks, &mut work, &mut context);
     process_ephemerons(heap, &mut marks, &mut work, &mut context);
     prune_weak_collections(heap, &marks);
     clear_weak_refs(heap, &marks);
-    expire_finalization_registries(heap, &marks);
+    expire_finalization_registries(heap, &marks, &context.registries);
     let mut stats = GcStats::default();
     let poison = cfg!(feature = "gc_zeal");
     sweep_objects(heap, &marks, host, &mut stats, poison);
@@ -354,6 +354,9 @@ fn mark_object(
     if header.kind == ObjectKind::WeakMap {
         context.ephemerons.push(payload_index(&header));
     }
+    if header.kind == ObjectKind::FinalizationRegistry {
+        context.registries.push(id);
+    }
     heap.visit_strong_values(id, &mut |child| {
         if child.is_gc_managed() {
             work.push(child);
@@ -467,20 +470,29 @@ fn clear_weak_refs(heap: &mut Heap, marks: &Marks) {
     }
 }
 
-fn expire_finalization_registries(heap: &mut Heap, marks: &Marks) -> usize {
-    let mut expired = Vec::new();
-    for (_, registry) in heap.finalization_registries.iter_live_mut() {
-        registry.registrations.retain(|registration| {
-            if is_marked_value(marks, registration.target) {
+fn expire_finalization_registries(heap: &mut Heap, marks: &Marks, registries: &[ObjectId]) {
+    heap.pending_finalizations
+        .retain(|&registry| is_marked_value(marks, registry));
+    for &registry in registries {
+        let index = payload_index(&heap.header(registry));
+        let Some(data) = heap.finalization_registries.get_raw_mut(index) else {
+            continue;
+        };
+        for cell in data.registrations.iter_mut().chain(&mut data.ready) {
+            if !is_marked_value(marks, cell.unregister_token) {
+                cell.unregister_token = Value::UNDEFINED;
+            }
+        }
+        data.registrations.retain_mut(|cell| {
+            if is_marked_value(marks, cell.target) {
                 return true;
             }
-            expired.push(registration.held);
+            cell.target = Value::UNDEFINED;
+            data.ready.push_back(*cell);
             false
         });
+        heap.queue_finalization_cleanup(registry);
     }
-    let count = expired.len();
-    heap.pending_finalizations.extend(expired);
-    count
 }
 
 fn sweep_objects<V>(
@@ -618,7 +630,6 @@ impl Heap {
         let mut strong = BitSet::new(self.cells.len());
         let mut roots: Vec<Value> = self.roots.values().to_vec();
         roots.extend_from_slice(&self.keep_during_job);
-        roots.extend_from_slice(&self.pending_finalizations);
         mark_gray_roots(self, &mut strong, &roots);
         let mut builder = GrayBuilder::new();
         for &pin in external_roots {
@@ -630,6 +641,21 @@ impl Heap {
             builder.drain(self, &strong);
         }
         builder.finish()
+    }
+
+    /// Queues one cleanup job for `registry` when it holds collected targets.
+    /// The queue is weak: a collection drops registries that died before their job ran.
+    pub(crate) fn queue_finalization_cleanup(&mut self, registry: ObjectId) {
+        let index = payload_index(&self.header(registry));
+        let Some(data) = self.finalization_registries.get_raw_mut(index) else {
+            return;
+        };
+        if data.queued || data.ready.is_empty() {
+            return;
+        }
+        data.queued = true;
+        self.pending_finalizations
+            .push(Value::from_object(registry));
     }
 }
 
