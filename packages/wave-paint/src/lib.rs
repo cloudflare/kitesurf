@@ -67,6 +67,7 @@ pub enum PaintPartKind {
     TableBorder = 11,
     TableRowBackground = 12,
     Marker = 13,
+    Iframe = 14,
 }
 
 /// Clip geometry pushed onto a [`PaintSink`].
@@ -205,6 +206,7 @@ pub enum ReplacedResource {
     Image(ImageResource),
     Svg(SvgResource),
     Canvas(CanvasResource),
+    Iframe { image_hash: u64 },
 }
 
 /// Host callbacks for decoded images, inline SVG, canvas bitmaps, and backgrounds.
@@ -333,6 +335,20 @@ pub trait PaintSink {
     fn draw_image_ref(&mut self, rect: PhysicalRect, image_hash: u64) {
         let _ = (rect, image_hash);
     }
+    fn draw_svg_node(&mut self, _node: NodeId, _rect: PhysicalRect) -> bool {
+        false
+    }
+    fn draw_canvas_node(&mut self, _node: NodeId, _rect: PhysicalRect) -> bool {
+        false
+    }
+    fn draw_iframe_node(&mut self, _node: NodeId, _rect: PhysicalRect) -> bool {
+        false
+    }
+    fn draw_image_node(&mut self, _node: NodeId, _rect: PhysicalRect, _src: &str) -> bool {
+        false
+    }
+    fn begin_text_run_hint(&mut self, _text: &str) {}
+    fn end_text_run_hint(&mut self) {}
     fn draw_form_control_text(&mut self, rect: PhysicalRect, text: &str, color: Rgba8) {
         let _ = (rect, text, color);
     }
@@ -369,6 +385,7 @@ pub(crate) const DEFAULT_MAX_LAYERS: u32 = 128;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplayListBuilder {
     pub max_layers: u32,
+    omit_background: bool,
     glyph_scratch: Vec<PaintGlyph>,
 }
 
@@ -377,8 +394,14 @@ impl DisplayListBuilder {
     pub fn new() -> Self {
         Self {
             max_layers: DEFAULT_MAX_LAYERS,
+            omit_background: false,
             glyph_scratch: Vec::new(),
         }
+    }
+
+    /// Skip the fallback opaque white viewport fill painted before canvas backgrounds.
+    pub fn set_omit_background(&mut self, omit: bool) {
+        self.omit_background = omit;
     }
 
     /// Paint a laid-out `FragmentTree` into `sink` in CSS Appendix E stacking order.
@@ -428,6 +451,9 @@ impl DisplayListBuilder {
             &clip_radii,
         );
         sink.set_viewport_scroll(root_scroll.x, root_scroll.y);
+        if !self.omit_background {
+            sink.fill_rect(viewport_clip, Rgba8::WHITE);
+        }
         let canvas = canvas_background(doc, fragments, viewport_clip, root_scroll, resources);
         if let Some((node, layers)) = &canvas {
             if !layers.is_empty() {
@@ -1073,6 +1099,70 @@ fn paint_replaced_content<S: PaintSink>(
     if let Some(clip) = clip {
         sink.push_clip(clip);
     }
+    let iframe = matches!(replaced, Some(ReplacedData::Iframe { .. }))
+        || matches!(resource, Some(ReplacedResource::Iframe { .. }));
+    if iframe {
+        sink.begin_part(node, PaintPartKind::Iframe);
+    }
+    let handled = if iframe {
+        sink.draw_iframe_node(node, content_box)
+    } else {
+        draw_replaced_hook(sink, node, content_box, replaced, resource.as_ref())
+    };
+    if !handled {
+        paint_replaced_fallback(
+            sink,
+            node,
+            content_box,
+            bounds,
+            style,
+            replaced,
+            resource.as_ref(),
+            fit,
+            object_position,
+        );
+    }
+    if iframe {
+        sink.end_part();
+    }
+    if clipped {
+        sink.pop_clip();
+    }
+}
+
+fn draw_replaced_hook<S: PaintSink>(
+    sink: &mut S,
+    node: NodeId,
+    rect: PhysicalRect,
+    replaced: Option<&ReplacedData>,
+    resource: Option<&ReplacedResource>,
+) -> bool {
+    match replaced {
+        Some(ReplacedData::Image(state)) => sink.draw_image_node(node, rect, &state.src),
+        Some(ReplacedData::Svg(_)) => sink.draw_svg_node(node, rect),
+        Some(ReplacedData::Canvas { .. }) => sink.draw_canvas_node(node, rect),
+        Some(ReplacedData::Iframe { .. }) => sink.draw_iframe_node(node, rect),
+        Some(ReplacedData::FormControl(_)) | None => match resource {
+            Some(ReplacedResource::Svg(_)) => sink.draw_svg_node(node, rect),
+            Some(ReplacedResource::Canvas(_)) => sink.draw_canvas_node(node, rect),
+            Some(ReplacedResource::Iframe { .. }) => sink.draw_iframe_node(node, rect),
+            Some(ReplacedResource::Image(_)) | None => false,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_replaced_fallback<S: PaintSink>(
+    sink: &mut S,
+    node: NodeId,
+    content_box: PhysicalRect,
+    bounds: PhysicalRect,
+    style: Option<&style::properties::ComputedValues>,
+    replaced: Option<&ReplacedData>,
+    resource: Option<&ReplacedResource>,
+    fit: effects_replaced::ObjectFit,
+    object_position: [style::values::computed::LengthPercentage; 2],
+) {
     if let Some(resource) = resource {
         match resource {
             ReplacedResource::Image(image) => {
@@ -1089,45 +1179,45 @@ fn paint_replaced_content<S: PaintSink>(
                 );
             }
             ReplacedResource::Svg(svg) => {
-                paint_svg_resource(sink, node, content_box, &svg);
+                paint_svg_resource(sink, node, content_box, svg);
             }
             ReplacedResource::Canvas(canvas) => {
                 sink.begin_part(node, PaintPartKind::Canvas);
                 sink.draw_image_ref(content_box, canvas.image_hash);
                 sink.end_part();
             }
-        }
-    } else {
-        match replaced {
-            Some(ReplacedData::Image(state)) => {
-                let natural_w = state.natural_width as f32;
-                let natural_h = state.natural_height as f32;
-                let (w, h) = if natural_w > 0.0 && natural_h > 0.0 {
-                    (natural_w, natural_h)
-                } else {
-                    (content_box.width, content_box.height)
-                };
-                effects_replaced::paint_replaced_image_with_position(
-                    sink,
-                    Some(node),
-                    content_box,
-                    w,
-                    h,
-                    fit,
-                    object_position,
-                    hash_str(&state.src),
-                );
+            ReplacedResource::Iframe { image_hash } => {
+                sink.draw_image_ref(content_box, *image_hash);
             }
-            Some(ReplacedData::FormControl(state)) => {
-                let accent = style.map_or(Rgba8::new(0, 95, 204, 255), style_extract::accent_color);
-                let spec = form_control_spec(state, accent);
-                backgrounds_text::paint_form_control(sink, Some(node), bounds, &spec);
-            }
-            _ => {}
         }
+        return;
     }
-    if clipped {
-        sink.pop_clip();
+    match replaced {
+        Some(ReplacedData::Image(state)) => {
+            let natural_w = state.natural_width as f32;
+            let natural_h = state.natural_height as f32;
+            let (w, h) = if natural_w > 0.0 && natural_h > 0.0 {
+                (natural_w, natural_h)
+            } else {
+                (content_box.width, content_box.height)
+            };
+            effects_replaced::paint_replaced_image_with_position(
+                sink,
+                Some(node),
+                content_box,
+                w,
+                h,
+                fit,
+                object_position,
+                hash_str(&state.src),
+            );
+        }
+        Some(ReplacedData::FormControl(state)) => {
+            let accent = style.map_or(Rgba8::new(0, 95, 204, 255), style_extract::accent_color);
+            let spec = form_control_spec(state, accent);
+            backgrounds_text::paint_form_control(sink, Some(node), bounds, &spec);
+        }
+        _ => {}
     }
 }
 
@@ -1262,6 +1352,15 @@ mod tests {
         transforms: Vec<[f64; 6]>,
         scroll: (f32, f32),
         images: Vec<(PhysicalRect, u64)>,
+        hook_svg: Vec<(NodeId, PhysicalRect)>,
+        hook_canvas: Vec<(NodeId, PhysicalRect)>,
+        hook_iframe: Vec<(NodeId, PhysicalRect)>,
+        hook_image: Vec<(NodeId, PhysicalRect, String)>,
+        text_hints: Vec<String>,
+        handle_svg: bool,
+        handle_canvas: bool,
+        handle_iframe: bool,
+        handle_image: bool,
     }
 
     impl PaintSink for RecordingSink {
@@ -1364,6 +1463,28 @@ mod tests {
         fn draw_image_ref(&mut self, rect: PhysicalRect, image_hash: u64) {
             self.images.push((rect, image_hash));
             self.events.push(format!("image:{image_hash}"));
+        }
+        fn draw_svg_node(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
+            self.hook_svg.push((node, rect));
+            self.handle_svg
+        }
+        fn draw_canvas_node(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
+            self.hook_canvas.push((node, rect));
+            self.handle_canvas
+        }
+        fn draw_iframe_node(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
+            self.hook_iframe.push((node, rect));
+            self.handle_iframe
+        }
+        fn draw_image_node(&mut self, node: NodeId, rect: PhysicalRect, src: &str) -> bool {
+            self.hook_image.push((node, rect, src.to_string()));
+            self.handle_image
+        }
+        fn begin_text_run_hint(&mut self, text: &str) {
+            self.text_hints.push(format!("begin:{text}"));
+        }
+        fn end_text_run_hint(&mut self) {
+            self.text_hints.push("end".into());
         }
         fn begin_part(&mut self, _node: NodeId, part: PaintPartKind) {
             self.parts.push(part);
@@ -1603,7 +1724,7 @@ mod tests {
              </div></body></html>",
             viewport(),
         );
-        assert!(zero.fills.is_empty());
+        assert!(zero.fills.iter().all(|(_, color)| *color == Rgba8::WHITE));
         assert!(zero.glyph_colors.is_empty());
     }
 
@@ -2574,5 +2695,296 @@ mod tests {
             "padding radii_xy: {xy:?}"
         );
         assert!((xy[2] - 20.0).abs() < 1e-3 && (xy[3] - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn default_replaced_hooks_and_text_hints_are_noop() {
+        let node = NodeId::from_index(1).expect("node id");
+        let rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        };
+        let mut null = NullSink::new();
+        assert!(!null.draw_svg_node(node, rect));
+        assert!(!null.draw_canvas_node(node, rect));
+        assert!(!null.draw_iframe_node(node, rect));
+        assert!(!null.draw_image_node(node, rect, "a.png"));
+        null.begin_text_run_hint("hi");
+        null.end_text_run_hint();
+
+        let mut sink = RecordingSink::default();
+        sink.begin_text_run_hint("hello");
+        sink.end_text_run_hint();
+        assert_eq!(sink.text_hints.len(), 2);
+        assert_eq!(sink.text_hints[0], "begin:hello");
+        assert_eq!(sink.text_hints[1], "end");
+    }
+
+    #[test]
+    fn replaced_hooks_run_ahead_of_provider_and_fallback_painting() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <img id='pic' src='a.png' width='40' height='20'>\
+             <canvas id='cv' width='30' height='30'></canvas>\
+             <svg id='svg' width='20' height='20'></svg>\
+             <iframe id='fr' width='40' height='20'></iframe>\
+             </body></html>",
+        );
+        let pic = doc.query_selector(doc.root(), "#pic").unwrap().unwrap();
+        let cv = doc.query_selector(doc.root(), "#cv").unwrap().unwrap();
+        let svg = doc.query_selector(doc.root(), "#svg").unwrap().unwrap();
+        let fr = doc.query_selector(doc.root(), "#fr").unwrap().unwrap();
+        doc.element_mut(pic).unwrap().ensure_rare().replaced = Some(Box::new(ReplacedData::Image(
+            wave_dom::element::ImageResourceState {
+                src: "a.png".into(),
+                natural_width: 40,
+                natural_height: 20,
+                loaded: true,
+                dims_only: false,
+                request_id: 0,
+            },
+        )));
+        doc.element_mut(fr).unwrap().ensure_rare().replaced =
+            Some(Box::new(ReplacedData::Iframe {
+                width: 40,
+                height: 20,
+            }));
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut layout = LayoutEngine::new();
+        layout.layout_document(&doc, &mut text);
+        let mut resources = HashMap::new();
+        resources.insert(
+            pic,
+            ReplacedResource::Image(ImageResource {
+                image_hash: 111,
+                natural_width: 40.0,
+                natural_height: 20.0,
+                object_fit: None,
+            }),
+        );
+        resources.insert(
+            cv,
+            ReplacedResource::Canvas(CanvasResource { image_hash: 222 }),
+        );
+        resources.insert(
+            svg,
+            ReplacedResource::Svg(SvgResource {
+                commands: Vec::new(),
+                natural_width: 20.0,
+                natural_height: 20.0,
+            }),
+        );
+        resources.insert(fr, ReplacedResource::Iframe { image_hash: 333 });
+        let provider = TestProvider { resources };
+        let mut sink = RecordingSink {
+            handle_svg: true,
+            handle_canvas: true,
+            handle_iframe: true,
+            handle_image: true,
+            ..RecordingSink::default()
+        };
+        let mut builder = DisplayListBuilder::new();
+        builder.paint_document_with_resources(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut sink,
+            Some(&provider),
+        );
+        assert_eq!(sink.hook_svg.len(), 1);
+        assert_eq!(sink.hook_svg[0].0, svg);
+        assert_eq!(sink.hook_canvas.len(), 1);
+        assert_eq!(sink.hook_canvas[0].0, cv);
+        assert_eq!(sink.hook_iframe.len(), 1);
+        assert_eq!(sink.hook_iframe[0].0, fr);
+        assert_eq!(sink.hook_image.len(), 1);
+        assert_eq!(sink.hook_image[0].0, pic);
+        assert_eq!(sink.hook_image[0].2, "a.png");
+        assert!(sink.images.is_empty(), "provider fallback must be skipped");
+        assert!(sink.paths.is_empty(), "svg fallback must be skipped");
+        assert!(!sink.parts.contains(&PaintPartKind::Image));
+        assert!(!sink.parts.contains(&PaintPartKind::Svg));
+        assert!(!sink.parts.contains(&PaintPartKind::Canvas));
+        assert!(sink.parts.contains(&PaintPartKind::Iframe));
+    }
+
+    #[test]
+    fn replaced_image_hook_declines_to_hash_str_fallback() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <img id='pic' src='a.png' width='40' height='20'>\
+             </body></html>",
+        );
+        let pic = doc.query_selector(doc.root(), "#pic").unwrap().unwrap();
+        doc.element_mut(pic).unwrap().ensure_rare().replaced = Some(Box::new(ReplacedData::Image(
+            wave_dom::element::ImageResourceState {
+                src: "a.png".into(),
+                natural_width: 40,
+                natural_height: 20,
+                loaded: true,
+                dims_only: false,
+                request_id: 0,
+            },
+        )));
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut layout = LayoutEngine::new();
+        layout.layout_document(&doc, &mut text);
+        let mut builder = DisplayListBuilder::new();
+        let mut sink = RecordingSink::default();
+        builder.paint_document(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut sink,
+        );
+        assert_eq!(sink.hook_image.len(), 1);
+        assert_eq!(sink.hook_image[0].2, "a.png");
+        assert!(sink
+            .images
+            .iter()
+            .any(|(_, hash)| *hash == super::hash_str("a.png")));
+        assert!(sink.parts.contains(&PaintPartKind::Image));
+    }
+
+    #[test]
+    fn replaced_iframe_paints_under_iframe_part() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <iframe id='fr' width='40' height='20'></iframe>\
+             </body></html>",
+        );
+        let fr = doc.query_selector(doc.root(), "#fr").unwrap().unwrap();
+        doc.element_mut(fr).unwrap().ensure_rare().replaced =
+            Some(Box::new(ReplacedData::Iframe {
+                width: 40,
+                height: 20,
+            }));
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut layout = LayoutEngine::new();
+        layout.layout_document(&doc, &mut text);
+        let mut resources = HashMap::new();
+        resources.insert(fr, ReplacedResource::Iframe { image_hash: 333 });
+        let provider = TestProvider { resources };
+        let mut builder = DisplayListBuilder::new();
+        let mut sink = RecordingSink::default();
+        builder.paint_document_with_resources(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut sink,
+            Some(&provider),
+        );
+        let part_pos = index_of(&sink, "part_begin:Iframe").expect("iframe part");
+        let image_pos = index_of(&sink, "image:333").expect("iframe image");
+        let end_pos = sink.events[image_pos..]
+            .iter()
+            .position(|event| event == "part_end")
+            .map(|offset| image_pos + offset)
+            .expect("iframe part end");
+        assert!(part_pos < image_pos && image_pos < end_pos);
+
+        let mut fallback = RecordingSink::default();
+        builder.paint_document(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut fallback,
+        );
+        assert!(fallback.parts.contains(&PaintPartKind::Iframe));
+        assert!(fallback.images.is_empty());
+    }
+
+    #[test]
+    fn omit_background_controls_fallback_white_viewport_fill() {
+        let (doc, layout) = layout_html(
+            "<!doctype html><html><head><style>html{background:rgb(255,0,0)}</style></head>\
+             <body></body></html>",
+        );
+        let mut builder = DisplayListBuilder::new();
+        let mut sink = RecordingSink::default();
+        builder.paint_document(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut sink,
+        );
+        let white_pos = sink
+            .fills
+            .iter()
+            .position(|(_, color)| *color == Rgba8::WHITE)
+            .expect("white fallback fill");
+        let red_pos = sink
+            .fills
+            .iter()
+            .position(|(_, color)| *color == Rgba8::new(255, 0, 0, 255))
+            .expect("red canvas background");
+        assert_eq!(sink.fills[white_pos].0, viewport());
+        assert!(
+            white_pos < red_pos,
+            "white fallback paints before canvas bg"
+        );
+
+        let mut builder = DisplayListBuilder::new();
+        builder.set_omit_background(true);
+        let mut omitted = RecordingSink::default();
+        builder.paint_document(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut omitted,
+        );
+        assert!(!omitted
+            .fills
+            .iter()
+            .any(|(_, color)| *color == Rgba8::WHITE));
+        assert!(omitted
+            .fills
+            .iter()
+            .any(|(_, color)| *color == Rgba8::new(255, 0, 0, 255)));
+    }
+
+    #[test]
+    fn ksc0_scene_flags_opaque_bg_following_omit_background() {
+        let (doc, layout) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='width:10px;height:10px'></div></body></html>",
+        );
+        let mut builder = DisplayListBuilder::new();
+        let mut sink = Ksc0Sink::new(200, 200, false);
+        builder.paint_document(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut sink,
+        );
+        let bytes = sink.finish();
+        let flags = u32::from_le_bytes(bytes[41..45].try_into().unwrap());
+        assert_ne!(flags & (1 << 2), 0, "white fallback marks scene opaque");
+
+        let mut builder = DisplayListBuilder::new();
+        builder.set_omit_background(true);
+        let mut sink = Ksc0Sink::new(200, 200, false);
+        builder.paint_document(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut sink,
+        );
+        let bytes = sink.finish();
+        let flags = u32::from_le_bytes(bytes[41..45].try_into().unwrap());
+        assert_eq!(flags & (1 << 2), 0, "omitted background stays transparent");
     }
 }

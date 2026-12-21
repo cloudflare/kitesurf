@@ -42,6 +42,7 @@ const TAG_SCENE_META: u8 = 0x11;
 
 const SCENE_FLAG_NON_SOURCE_OVER: u32 = 1 << 0;
 const SCENE_FLAG_HAS_FILTER: u32 = 1 << 1;
+const SCENE_FLAG_OPAQUE_BG: u32 = 1 << 2;
 const SCENE_FLAG_UNBALANCED: u32 = 1 << 3;
 
 const PAINT_SOLID: u8 = 0x00;
@@ -102,6 +103,8 @@ pub struct Ksc0Sink {
     viewport_h: u32,
     scroll_x: u32,
     scroll_y: u32,
+    render_top_y: u32,
+    render_h: u32,
     op_count: u32,
     scene_flags: u32,
     scene_meta_offset: usize,
@@ -130,6 +133,8 @@ impl Ksc0Sink {
             viewport_h,
             scroll_x: 0,
             scroll_y: 0,
+            render_top_y: 0,
+            render_h: viewport_h,
             op_count: 0,
             scene_flags: 0,
             scene_meta_offset: 0,
@@ -156,6 +161,37 @@ impl Ksc0Sink {
     pub fn set_scroll(&mut self, scroll_x: u32, scroll_y: u32) {
         self.scroll_x = scroll_x;
         self.scroll_y = scroll_y;
+    }
+
+    /// Record the render band top y and height written into the KSC0 header.
+    pub fn set_render_region(&mut self, top_y: u32, height: u32) {
+        self.render_top_y = top_y;
+        self.render_h = height;
+    }
+
+    fn record_opaque_background(&mut self, rect: PhysicalRect, color: Rgba8) {
+        if color.0[3] != 255
+            || self.layer_depth != 0
+            || self.viewport_w == 0
+            || self.viewport_h == 0
+            || self.current_transform() != IDENTITY_MATRIX
+        {
+            return;
+        }
+        let render_h = if self.render_h > 0 {
+            self.render_h
+        } else {
+            self.viewport_h
+        };
+        let viewport_w = self.viewport_w as f32;
+        let render_h = render_h as f32;
+        let covers = rect.x <= 0.0
+            && rect.y <= 0.0
+            && rect.x + rect.width >= viewport_w
+            && rect.y + rect.height >= render_h;
+        if covers {
+            self.scene_flags |= SCENE_FLAG_OPAQUE_BG;
+        }
     }
 
     /// Register an image resource written into the KSC0 resource table.
@@ -207,6 +243,8 @@ impl Ksc0Sink {
         self.viewport_h = viewport_h;
         self.scroll_x = 0;
         self.scroll_y = 0;
+        self.render_top_y = 0;
+        self.render_h = viewport_h;
         self.op_count = 0;
         self.scene_flags = 0;
         self.resource_offset = 0;
@@ -260,8 +298,8 @@ impl Ksc0Sink {
         self.patch_u32(20, self.scroll_y);
         self.patch_u32(24, self.op_count);
         self.patch_u32(28, self.resource_offset);
-        self.patch_u32(32, 0);
-        self.patch_u32(36, self.viewport_h);
+        self.patch_u32(32, self.render_top_y);
+        self.patch_u32(36, self.render_h);
         self.patch_u32(self.scene_meta_offset + 1, self.scene_flags);
         &self.buf
     }
@@ -1118,6 +1156,7 @@ impl PaintSink for Ksc0Sink {
         self.write_solid_paint(color);
         self.write_rect(rect);
         self.op_count = self.op_count.saturating_add(1);
+        self.record_opaque_background(rect, color);
     }
 
     fn fill_rounded_rect(&mut self, rect: PhysicalRect, radii: [f32; 4], color: Rgba8) {
@@ -1427,6 +1466,7 @@ fn part_kind_to_scene_code(part: PaintPartKind) -> Option<u8> {
         PaintPartKind::Checkbox { checked: true } => Some(8),
         PaintPartKind::Radio { checked: false } => Some(9),
         PaintPartKind::Radio { checked: true } => Some(10),
+        PaintPartKind::Iframe => Some(11),
         PaintPartKind::Text
         | PaintPartKind::Image
         | PaintPartKind::Svg
@@ -1549,6 +1589,67 @@ mod tests {
     }
 
     #[test]
+    fn render_region_writes_header_and_resets_to_viewport() {
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.set_render_region(12, 50);
+        let bytes = sink.finish();
+        assert_eq!(u32_at(bytes, 32), 12);
+        assert_eq!(u32_at(bytes, 36), 50);
+
+        sink.reset(320, 240, false);
+        let bytes = sink.finish();
+        assert_eq!(u32_at(bytes, 32), 0);
+        assert_eq!(u32_at(bytes, 36), 240);
+    }
+
+    #[test]
+    fn scene_flags_opaque_bg_when_fill_covers_viewport() {
+        let mut partial = Ksc0Sink::new(100, 100, false);
+        partial.fill_rect(rect(0.0, 0.0, 100.0, 50.0), Rgba8::WHITE);
+        let bytes = partial.finish();
+        assert_eq!(u32_at(bytes, HEADER_SIZE + 1) & SCENE_FLAG_OPAQUE_BG, 0);
+
+        let mut transparent = Ksc0Sink::new(100, 100, false);
+        transparent.fill_rect(rect(0.0, 0.0, 100.0, 100.0), Rgba8::TRANSPARENT);
+        let bytes = transparent.finish();
+        assert_eq!(u32_at(bytes, HEADER_SIZE + 1) & SCENE_FLAG_OPAQUE_BG, 0);
+
+        let mut full = Ksc0Sink::new(100, 100, false);
+        full.fill_rect(rect(0.0, 0.0, 100.0, 100.0), Rgba8::new(1, 2, 3, 255));
+        let bytes = full.finish();
+        assert_ne!(u32_at(bytes, HEADER_SIZE + 1) & SCENE_FLAG_OPAQUE_BG, 0);
+
+        let mut clipped = Ksc0Sink::new(100, 100, false);
+        clipped.push_clip(ClipShape::Rect(rect(0.0, 0.0, 100.0, 100.0)));
+        clipped.fill_rect(rect(0.0, 0.0, 100.0, 100.0), Rgba8::WHITE);
+        clipped.pop_clip();
+        let bytes = clipped.finish();
+        assert_eq!(u32_at(bytes, HEADER_SIZE + 1) & SCENE_FLAG_OPAQUE_BG, 0);
+
+        let mut transformed = Ksc0Sink::new(100, 100, false);
+        transformed.push_transform([1.0, 0.0, 0.0, 1.0, 10.0, 0.0]);
+        transformed.fill_rect(rect(0.0, 0.0, 100.0, 100.0), Rgba8::WHITE);
+        transformed.pop_transform();
+        let bytes = transformed.finish();
+        assert_eq!(u32_at(bytes, HEADER_SIZE + 1) & SCENE_FLAG_OPAQUE_BG, 0);
+    }
+
+    #[test]
+    fn iframe_part_emits_wire_code_11() {
+        let node = NodeId::from_index(1).expect("node id");
+        let mut sink = Ksc0Sink::new(100, 100, true);
+        sink.begin_part(node, PaintPartKind::Iframe);
+        sink.end_part();
+        let bytes = sink.finish();
+        let start = HEADER_SIZE + 5;
+        assert_eq!(bytes[start], TAG_PART);
+        assert_eq!(bytes[start + 1], 1);
+        assert_eq!(bytes[start + 10], 11);
+        assert_eq!(bytes[start + 11], TAG_PART);
+        assert_eq!(bytes[start + 12], 0);
+    }
+
+    #[test]
     fn same_as_prev_dedups_consecutive_solid_fills() {
         let mut sink = Ksc0Sink::new(100, 100, false);
         sink.fill_rect(rect(0.0, 0.0, 10.0, 10.0), Rgba8::BLACK);
@@ -1631,6 +1732,7 @@ mod tests {
             (PaintPartKind::Checkbox { checked: true }, Some(8)),
             (PaintPartKind::Radio { checked: false }, Some(9)),
             (PaintPartKind::Radio { checked: true }, Some(10)),
+            (PaintPartKind::Iframe, Some(11)),
             (PaintPartKind::Text, None),
             (PaintPartKind::Image, None),
             (PaintPartKind::Svg, None),
