@@ -15,10 +15,13 @@ use crate::{
     BlendModeKind, ClipShape, FilterOp, GlyphRunStyle, GradientSpace, GradientStop, PaintGlyph,
     PaintGlyphRun, PaintPartKind, PaintResourceProvider, PaintSink, Rgba8,
 };
+use style::properties::ComputedValues;
+use style::servo_arc::Arc as ServoArc;
 use wave_text::fonts::FontStyle;
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
 use wave_layout::geometry::{snap_to_pixel, PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
+use wave_layout::BoxId;
 
 /// Hard per-axis tile cap for repeating background images.
 pub const MAX_TILES_PER_AXIS: usize = 512;
@@ -719,6 +722,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
     glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
     let opacity = ctx.opacity.clamp(0.0, 1.0);
+    let mut last_generated = None;
     let mut decorations: Vec<(usize, usize)> = Vec::new();
     for line in tree.lines_for(frag) {
         let items = tree.line_items(line);
@@ -754,7 +758,8 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
         }
         for item in items {
             if matches!(item, LineItem::TextRun { .. }) {
-                if let Some(style) = resolve_text_run_style(ctx, frag.box_id, item) {
+                let generated = generated_text_for(ctx, frag, item, &mut last_generated);
+                if let Some(style) = resolve_text_run_style(ctx, generated, item) {
                     let effects = text_run_effects(ctx, items, line, item);
                     paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
                         paint_text_run(
@@ -766,6 +771,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                             item,
                             ctx,
                             style,
+                            generated,
                             glyph_scratch,
                         );
                     });
@@ -1138,21 +1144,72 @@ fn fallback_decorations(decoration: Option<TextDecorationSpec>) -> DecorationLis
     decorations
 }
 
-fn generated_text_fill(cv: &style::properties::ComputedValues) -> Rgba8 {
+/// The pseudo-element behind text without a DOM node. `style` is `None` when no rule matches
+/// the pseudo, which then paints with what it inherits from `origin`.
+struct GeneratedText {
+    origin: NodeId,
+    style: Option<ServoArc<ComputedValues>>,
+    is_marker: bool,
+    owns_fragment: bool,
+}
+
+fn resolve_generated_text(
+    ctx: &LinePaintContext<'_>,
+    frag: &Fragment,
+    box_id: BoxId,
+) -> Option<GeneratedText> {
+    let provider = ctx.provider?;
+    let source = provider.generating_pseudo(box_id)?;
+    Some(GeneratedText {
+        origin: source.origin,
+        style: ctx.doc?.probe_pseudo_style(source.origin, source.pseudo),
+        is_marker: source.pseudo.is_marker(),
+        owns_fragment: provider.generating_pseudo(frag.box_id).is_some(),
+    })
+}
+
+/// Resolve the pseudo-element behind `item`, keeping the last one in `last`: a `::marker` style
+/// costs a cascade, and one box yields a run per font and per line.
+fn generated_text_for<'a>(
+    ctx: &LinePaintContext<'_>,
+    frag: &Fragment,
+    item: &LineItem,
+    last: &'a mut Option<(BoxId, Option<GeneratedText>)>,
+) -> Option<&'a GeneratedText> {
+    let LineItem::TextRun {
+        node_id: None,
+        generated_by,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let box_id = generated_by.unwrap_or(frag.box_id);
+    if last.as_ref().is_none_or(|(id, _)| *id != box_id) {
+        *last = Some((box_id, resolve_generated_text(ctx, frag, box_id)));
+    }
+    last.as_ref()?.1.as_ref()
+}
+
+fn generated_text_fill(cv: &ComputedValues) -> Rgba8 {
     let text = cv.get_inherited_text();
     resolve_color(&text._webkit_text_fill_color, &text.color)
 }
 
-fn glyph_run_style(
-    ctx: &LinePaintContext<'_>,
-    element: NodeId,
-    (weight, font_style, stretch): (f32, FontStyle, f32),
-) -> GlyphRunStyle {
+fn text_decoration_run(cv: &ComputedValues, font_size_px: f32) -> Option<DecorationRun> {
+    extract_text_decoration(cv, font_size_px).map(|spec| DecorationRun {
+        spec,
+        style: decoration_style(cv.get_text().text_decoration_style),
+    })
+}
+
+fn glyph_run_style(ctx: &LinePaintContext<'_>, cv: &ComputedValues) -> GlyphRunStyle {
+    let (weight, font_style, stretch) = text_run_font(cv);
     let italic = font_style != FontStyle::Normal;
     let synthetic_oblique = italic
-        && ctx.provider.is_some_and(|provider| {
-            provider.synthetic_oblique(element, weight, font_style, stretch)
-        });
+        && ctx
+            .provider
+            .is_some_and(|provider| provider.synthetic_oblique(cv, weight, font_style, stretch));
     GlyphRunStyle {
         weight,
         italic,
@@ -1162,7 +1219,7 @@ fn glyph_run_style(
 
 fn resolve_text_run_style(
     ctx: &LinePaintContext<'_>,
-    box_id: wave_layout::BoxId,
+    generated: Option<&GeneratedText>,
     item: &LineItem,
 ) -> Option<ResolvedTextRunStyle> {
     let fallback = |decorations| ResolvedTextRunStyle {
@@ -1186,33 +1243,20 @@ fn resolve_text_run_style(
         }
         return Some(fallback(fallback_decorations(ctx.decoration)));
     };
-    // Generated text has no DOM text node. Inherit its line owner's paint
-    // style rather than silently drawing shaped bold text at normal weight.
-    if node_id.is_none() && ctx.fragment_hidden {
+    // A run with neither a DOM node nor a pseudo-element, such as an ellipsis, paints with
+    // its line owner's style and visibility. A pseudo-element brings its own.
+    if node_id.is_none() && generated.is_none() && ctx.fragment_hidden {
         return None;
     }
-    let Some(node) = node_id.or(ctx.frag_node) else {
-        let mut style = fallback(fallback_decorations(ctx.decoration));
-        // An outside marker's box has no element either. It shares its list item's
-        // glyphs and fill, but decorations do not reach out-of-flow boxes.
-        let origin = ctx
-            .provider
-            .and_then(|provider| provider.generated_text_origin(box_id));
-        let inherited = origin.and_then(|element| {
-            doc.with_computed_style(element, |cv| {
-                (element, generated_text_fill(cv), text_run_font(cv))
-            })
-        });
-        if let Some((element, fill, font)) = inherited {
-            style.color = fill;
-            style.glyph_style = glyph_run_style(ctx, element, font);
-        }
-        return Some(style);
+    let origin = generated.map(|text| text.origin);
+    let Some(node) = node_id.or(origin).or(ctx.frag_node) else {
+        return Some(fallback(fallback_decorations(ctx.decoration)));
     };
     let Some(element) = resolve_element_node(doc, node) else {
         return Some(fallback(fallback_decorations(ctx.decoration)));
     };
-    let Some((visible, color, shadows, font)) = doc.with_computed_style(element, |cv| {
+    let pseudo_style = generated.and_then(|text| text.style.as_deref());
+    let run_style = |cv: &ComputedValues| {
         (
             matches!(
                 cv.get_inherited_box().visibility,
@@ -1224,19 +1268,33 @@ fn resolve_text_run_style(
                 absolute_to_rgba8(&cv.get_inherited_text().color)
             },
             extract_text_shadows(cv),
-            text_run_font(cv),
+            glyph_run_style(ctx, cv),
         )
-    }) else {
+    };
+    let resolved = match pseudo_style {
+        Some(cv) => Some(run_style(cv)),
+        None => doc.with_computed_style(element, run_style),
+    };
+    let Some((visible, color, shadows, glyph_style)) = resolved else {
         return Some(fallback(fallback_decorations(ctx.decoration)));
     };
-    let glyph_style = glyph_run_style(ctx, element, font);
     if !visible {
         return None;
     }
     let mut inline_opacity = 1.0_f32;
     let mut decorations = DecorationList::new();
-    let mut cur = Some(element);
-    let mut below_frag = true;
+    // Effect scopes exist only for DOM nodes, so the run applies its pseudo's own opacity.
+    // Without a line owner the origin's opacity is already an enclosing scope.
+    let mut below_frag = generated.is_none() || ctx.frag_node.is_some();
+    let mut is_detached = generated.is_some_and(|text| text.is_marker && text.owns_fragment);
+    if let Some(cv) = pseudo_style {
+        inline_opacity = cv.get_effects().opacity.clamp(0.0, 1.0);
+        if let Some(run) = text_decoration_run(cv, *font_size_px) {
+            decorations.push(run);
+        }
+        is_detached |= is_decoration_boundary(cv, doc, element);
+    }
+    let mut cur = (!is_detached).then_some(element);
     let root = doc.root();
     while let Some(id) = cur {
         if id == root {
@@ -1252,11 +1310,7 @@ fn resolve_text_run_style(
                 1.0
             };
             let boundary = is_decoration_boundary(cv, doc, id);
-            let deco = extract_text_decoration(cv, *font_size_px).map(|spec| DecorationRun {
-                spec,
-                style: decoration_style(cv.get_text().text_decoration_style),
-            });
-            (opacity, boundary, deco)
+            (opacity, boundary, text_decoration_run(cv, *font_size_px))
         });
         let mut boundary = false;
         if let Some((opacity, is_boundary, deco)) = step {
@@ -1311,6 +1365,82 @@ fn text_run_rtl_override(ctx: &LinePaintContext<'_>, node_id: Option<NodeId>) ->
     .unwrap_or(false)
 }
 
+struct TextClipBoxes {
+    border_rect: PhysicalRect,
+    padding_rect: PhysicalRect,
+    content_rect: PhysicalRect,
+    border: PhysicalEdges,
+    padding: PhysicalEdges,
+}
+
+impl TextClipBoxes {
+    fn of_fragment(ctx: &LinePaintContext<'_>, tree: &FragmentTree, frag: &Fragment) -> Self {
+        let border_rect = PhysicalRect {
+            x: ctx.abs_origin.x,
+            y: ctx.abs_origin.y,
+            width: frag.border_rect.width,
+            height: frag.border_rect.height,
+        };
+        let border = frag.border(tree);
+        let padding = frag.padding(tree);
+        let padding_rect = PhysicalRect {
+            x: border_rect.x + border.left,
+            y: border_rect.y + border.top,
+            width: (border_rect.width - border.left - border.right).max(0.0),
+            height: (border_rect.height - border.top - border.bottom).max(0.0),
+        };
+        let content_rect = PhysicalRect {
+            x: padding_rect.x + padding.left,
+            y: padding_rect.y + padding.top,
+            width: (padding_rect.width - padding.left - padding.right).max(0.0),
+            height: (padding_rect.height - padding.top - padding.bottom).max(0.0),
+        };
+        Self {
+            border_rect,
+            padding_rect,
+            content_rect,
+            border,
+            padding,
+        }
+    }
+
+    fn of_inline(target: PhysicalRect, cv: &ComputedValues) -> Self {
+        Self {
+            border_rect: target,
+            padding_rect: target,
+            content_rect: target,
+            border: computed_border_widths(cv),
+            padding: PhysicalEdges::default(),
+        }
+    }
+}
+
+fn text_clip_layers(
+    ctx: &LinePaintContext<'_>,
+    cv: &ComputedValues,
+    element: NodeId,
+    boxes: &TextClipBoxes,
+) -> Option<TextClipBackground> {
+    let radii = border_radii(cv, boxes.border_rect);
+    let layers = extract_background_clip_text_layers(
+        cv,
+        Some(element),
+        boxes.border_rect,
+        boxes.padding_rect,
+        boxes.content_rect,
+        radii,
+        boxes.border,
+        boxes.padding,
+        ctx.provider,
+        Some(ctx.viewport_clip),
+    );
+    (!layers.is_empty()).then_some(TextClipBackground {
+        bounds: boxes.border_rect,
+        radii,
+        layers,
+    })
+}
+
 fn text_clip_background(
     ctx: &LinePaintContext<'_>,
     tree: &FragmentTree,
@@ -1318,69 +1448,46 @@ fn text_clip_background(
     items: &[LineItem],
     line: &LineBox,
     item: &LineItem,
+    generated: Option<&GeneratedText>,
 ) -> Option<TextClipBackground> {
-    let LineItem::TextRun { node_id, .. } = item else {
+    let LineItem::TextRun {
+        node_id,
+        is_vertical,
+        ..
+    } = item
+    else {
         return None;
     };
     let doc = ctx.doc?;
+    if let Some((text, cv)) = generated.and_then(|text| Some((text, text.style.as_deref()?))) {
+        let boxes = if text.owns_fragment {
+            TextClipBoxes::of_fragment(ctx, tree, frag)
+        } else {
+            let run = text_run_rect(ctx, line, item);
+            let mut target = line_bounds(ctx, line).unwrap_or(run);
+            if !*is_vertical {
+                (target.x, target.width) = (run.x, run.width);
+            }
+            TextClipBoxes::of_inline(target, cv)
+        };
+        let own = text_clip_layers(ctx, cv, text.origin, &boxes);
+        if own.is_some() {
+            return own;
+        }
+    }
     let element = resolve_element_node(doc, node_id.or(ctx.frag_node)?)?;
-    let (border_rect, padding_rect, content_rect, border, padding) =
-        if ctx.frag_node == Some(element) && frag.node_id == Some(element) {
-            let border_rect = PhysicalRect {
-                x: ctx.abs_origin.x,
-                y: ctx.abs_origin.y,
-                width: frag.border_rect.width,
-                height: frag.border_rect.height,
-            };
-            let border = frag.border(tree);
-            let padding = frag.padding(tree);
-            let padding_rect = PhysicalRect {
-                x: border_rect.x + border.left,
-                y: border_rect.y + border.top,
-                width: (border_rect.width - border.left - border.right).max(0.0),
-                height: (border_rect.height - border.top - border.bottom).max(0.0),
-            };
-            let content_rect = PhysicalRect {
-                x: padding_rect.x + padding.left,
-                y: padding_rect.y + padding.top,
-                width: (padding_rect.width - padding.left - padding.right).max(0.0),
-                height: (padding_rect.height - padding.top - padding.bottom).max(0.0),
-            };
-            (border_rect, padding_rect, content_rect, border, padding)
+    doc.with_computed_style(element, |cv| {
+        let boxes = if ctx.frag_node == Some(element) && frag.node_id == Some(element) {
+            TextClipBoxes::of_fragment(ctx, tree, frag)
         } else {
             let target = inline_decoration_rect(items, element, ctx.abs_origin)
                 .or_else(|| line_bounds(ctx, line))
                 .unwrap_or_else(|| text_run_rect(ctx, line, item));
-            let border = doc
-                .with_computed_style(element, computed_border_widths)
-                .unwrap_or_default();
-            (target, target, target, border, PhysicalEdges::default())
+            TextClipBoxes::of_inline(target, cv)
         };
-    let radii = doc
-        .with_computed_style(element, |cv| border_radii(cv, border_rect))
-        .unwrap_or([CornerRadius::ZERO; 4]);
-    let layers = doc.with_computed_style(element, |cv| {
-        extract_background_clip_text_layers(
-            cv,
-            Some(element),
-            border_rect,
-            padding_rect,
-            content_rect,
-            radii,
-            border,
-            padding,
-            ctx.provider,
-            Some(ctx.viewport_clip),
-        )
-    })?;
-    if layers.is_empty() {
-        return None;
-    }
-    Some(TextClipBackground {
-        bounds: border_rect,
-        radii,
-        layers,
+        text_clip_layers(ctx, cv, element, &boxes)
     })
+    .flatten()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1393,6 +1500,7 @@ fn paint_text_run<S: PaintSink>(
     item: &LineItem,
     ctx: &LinePaintContext<'_>,
     style: ResolvedTextRunStyle,
+    generated: Option<&GeneratedText>,
     glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
     let LineItem::TextRun {
@@ -1507,7 +1615,7 @@ fn paint_text_run<S: PaintSink>(
     let text_hint = ctx
         .doc
         .and_then(|doc| (*node_id).and_then(|id| doc.text(id)));
-    if let Some(bg) = text_clip_background(ctx, tree, frag, items, line, item) {
+    if let Some(bg) = text_clip_background(ctx, tree, frag, items, line, item, generated) {
         sink.push_layer(BlendModeKind::Normal, 1.0, Some(ClipShape::Rect(bg.bounds)));
         paint_backgrounds(
             sink,
@@ -2365,7 +2473,9 @@ mod tests {
     use crate::borders_shadows::CornerRadius;
     use crate::ksc0_sink::{Ksc0Sink, HEADER_SIZE};
     use crate::{BlendModeKind, ClipShape, FilterOp, GradientSpace, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintSink, Rgba8};
+    use style::selector_parser::PseudoElement;
     use wave_dom::{Document, NodeId};
+    use wave_layout::box_tree::PseudoSource;
     use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree, LineBox, LineItem};
     use wave_layout::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize}; use wave_layout::BoxId;
     use wave_text::shape::ShapedGlyph;
@@ -2438,7 +2548,7 @@ mod tests {
         LineBox { baseline, item_start, item_len, ..Default::default() }
     }
     fn text_run(n: u32, gs: u32, gl: u32, se: u32, vert: bool) -> LineItem {
-        LineItem::TextRun { node_id: Some(node(n)), font_id: 4, font_size_px: 16.0, glyph_start: gs, glyph_len: gl,
+        LineItem::TextRun { node_id: Some(node(n)), generated_by: None, font_id: 4, font_size_px: 16.0, glyph_start: gs, glyph_len: gl,
             source_start: 0, source_end: se, x: 5.0, y: 0.0, width: 15.0, is_rtl: false, is_vertical: vert }
     }
     fn paint_control(n: u32, control: PhysicalRect, spec: &FormControlPaintSpec) -> RecordingSink {
@@ -2652,9 +2762,9 @@ mod tests {
         assert!(sink.fills.is_empty());
     }
 
-    struct OriginProvider(NodeId);
-    impl crate::PaintResourceProvider for OriginProvider {
-        fn generated_text_origin(&self, _box_id: BoxId) -> Option<NodeId> { Some(self.0) }
+    struct PseudoProvider(PseudoSource);
+    impl crate::PaintResourceProvider for PseudoProvider {
+        fn generating_pseudo(&self, _box_id: BoxId) -> Option<PseudoSource> { Some(self.0) }
     }
 
     #[test]
@@ -2670,19 +2780,74 @@ mod tests {
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
         };
-        let box_id = fragment(FragmentPayload::None).box_id;
-        let style = super::resolve_text_run_style(&ctx, box_id, &run).expect("visible generated text");
+        let style = super::resolve_text_run_style(&ctx, None, &run).expect("visible generated text");
         assert_close(style.glyph_style.weight, 700.0);
         assert!(style.glyph_style.italic);
-        let provider = OriginProvider(heading);
+        ctx.fragment_hidden = true;
+        assert!(super::resolve_text_run_style(&ctx, None, &run).is_none());
+        ctx.fragment_hidden = false;
+        let provider = PseudoProvider(PseudoSource { origin: heading, pseudo: PseudoElement::Marker });
         ctx.provider = Some(&provider);
         ctx.frag_node = None;
-        let style = super::resolve_text_run_style(&ctx, box_id, &run).expect("visible marker");
+        let frag = fragment(FragmentPayload::None);
+        let mut last = None;
+        let marker = super::generated_text_for(&ctx, &frag, &run, &mut last);
+        let style = super::resolve_text_run_style(&ctx, marker, &run).expect("visible marker");
         assert_close(style.glyph_style.weight, 700.0);
         assert_eq!(style.color, Rgba8::new(0, 128, 0, 255));
         assert!(style.decorations.is_empty());
-        ctx.fragment_hidden = true;
-        assert!(super::resolve_text_run_style(&ctx, box_id, &run).is_none());
+    }
+
+    fn generated_style(css: &str, pseudo: PseudoElement, in_line_of_owner: bool) -> Option<super::ResolvedTextRunStyle> {
+        let html = format!("<!doctype html><style>p{{color:blue;font-weight:400;text-decoration:underline}}{css}</style><p>x</p>");
+        let (doc, owner) = styled_doc(&html, "p");
+        let mut run = text_run(0, 0, 1, 1, false);
+        if let LineItem::TextRun { node_id, .. } = &mut run { *node_id = None; }
+        let provider = PseudoProvider(PseudoSource { origin: owner, pseudo });
+        let ctx = LinePaintContext {
+            doc: Some(&doc), frag_node: in_line_of_owner.then_some(owner), abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
+            text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
+            viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: Some(&provider), fragment_hidden: false,
+        };
+        let mut last = None;
+        let generated = super::generated_text_for(&ctx, &fragment(FragmentPayload::None), &run, &mut last);
+        super::resolve_text_run_style(&ctx, generated, &run)
+    }
+
+    #[test]
+    fn generated_text_paints_with_its_pseudo_elements_style() {
+        let css = "p::before{content:'x';color:red;font:italic 700 16px serif;opacity:.5;\
+            text-decoration:line-through;text-shadow:1px 2px 0 lime} p::after{content:'x';\
+            -webkit-text-fill-color:lime}";
+        let before = generated_style(css, PseudoElement::Before, true).expect("visible");
+        assert_eq!(before.color, Rgba8::new(255, 0, 0, 255));
+        assert_close(before.glyph_style.weight, 700.0);
+        assert!(before.glyph_style.italic);
+        assert_close(before.opacity, 0.5);
+        assert_eq!(before.shadows.iter().map(|s| s.color).collect::<Vec<_>>(), [Rgba8::new(0, 255, 0, 255)]);
+        let lines: Vec<_> = before.decorations.iter().map(|run| (run.spec.flags, run.spec.color)).collect();
+        assert_eq!(lines, [
+            (TextDecorationFlags::LINE_THROUGH, Rgba8::new(255, 0, 0, 255)),
+            (TextDecorationFlags::UNDERLINE, Rgba8::new(0, 0, 255, 255)),
+        ]);
+        let after = generated_style(css, PseudoElement::After, true).expect("visible");
+        assert_eq!(after.color, Rgba8::new(0, 255, 0, 255));
+        assert_close(after.glyph_style.weight, 400.0);
+        assert!(after.shadows.is_empty());
+    }
+
+    #[test]
+    fn generated_text_visibility_and_decoration_reach_follow_the_pseudo() {
+        let hidden = "p{visibility:hidden} p::before{content:'x';visibility:visible}";
+        assert!(generated_style(hidden, PseudoElement::Before, true).is_some());
+        assert!(generated_style("p::before{content:'x';visibility:hidden}", PseudoElement::Before, true).is_none());
+        let floated = "p::before{content:'x';float:left}";
+        let style = generated_style(floated, PseudoElement::Before, false).expect("visible");
+        assert!(style.decorations.is_empty(), "a float stops its element's underline");
+        let marker = "p{display:list-item} p::marker{color:lime}";
+        let outside = generated_style(marker, PseudoElement::Marker, false).expect("visible");
+        assert_eq!(outside.color, Rgba8::new(0, 255, 0, 255));
+        assert!(outside.decorations.is_empty());
     }
 
     #[test]

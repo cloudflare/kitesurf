@@ -103,3 +103,28 @@ fn a_read_without_a_mark_reports_nothing() {
     select(&dom, mon, tue);
     assert_eq!(dom.paint_damage_since(tue), "");
 }
+
+#[test]
+fn a_restyled_pseudo_element_is_damage_beside_another_restyle() {
+    let page = "<!DOCTYPE html><style>#a.on{background:#c00} #b::before{content:'x';color:#333}\
+        #b.on::before{color:#c00}</style><body><p id=a>a</p><p id=b>b</p>";
+    let dom = DomHandle::new(page, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    dom.take_damage_summary();
+    let ids = ["#a", "#b"].map(|id| dom.query_selector(id).unwrap() as u32);
+    for id in ids {
+        dom.set_attribute(id, "class", "on");
+    }
+    dom.resolve_layout();
+    let summary = dom.take_damage_summary();
+    assert!(
+        summary.starts_with("{\"layout\":[],"),
+        "colors must not relayout: {summary}"
+    );
+    let damaged = screencast_ids(&summary);
+    assert!(
+        ids.iter().all(|id| damaged.contains(id)),
+        "a partial frame must repaint both: {summary}"
+    );
+}

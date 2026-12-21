@@ -1047,6 +1047,7 @@ impl Builder<'_> {
                 let inherited = BoxStyle::inherited_for_anonymous(&style, DisplayMode::Inline);
                 let text_style = self.tree.push_style(inherited);
                 let text = self.tree.alloc_synthetic_text(content, text_style);
+                self.tree.set_pseudo_source(text, node, pseudo);
                 self.child_stack.push(text);
             }
             self.counters.exit_pseudo();
@@ -1054,7 +1055,7 @@ impl Builder<'_> {
         };
         let style_id = self.tree.push_style(style);
         let pseudo_box = self.tree.alloc_box(BoxNode::new(kind, None, style_id));
-        self.tree.set_pseudo_origin(pseudo_box, node);
+        self.tree.set_pseudo_source(pseudo_box, node, pseudo);
         if !content.is_empty() {
             let text_style = self.text_style_for(style_id);
             let text = self.tree.alloc_synthetic_text(content, text_style);
@@ -1243,6 +1244,8 @@ impl Builder<'_> {
         };
         let marker = self.tree.alloc_synthetic_text(text, marker_text_style);
         self.child_stack.push(marker);
+        self.tree
+            .set_pseudo_source(marker, node, PseudoElement::Marker);
     }
 
     fn marker_style_for_node(&self, node: NodeId, style: StyleId) -> MarkerStyle {
@@ -3151,6 +3154,11 @@ mod tests {
             "the pseudo's own box properties do not apply"
         );
         assert_eq!(tree.pseudo_origin(generated), None);
+        let source = tree.generating_pseudo(generated).expect("text source");
+        assert_eq!(
+            (source.origin, source.pseudo),
+            (find_by_id(&doc, "host"), PseudoElement::Before)
+        );
     }
 
     #[test]
@@ -3166,6 +3174,32 @@ mod tests {
         assert_eq!(tree.get(pseudo).and_then(|b| b.node_id), None);
         assert_eq!(tree.pseudo_origin(pseudo), Some(find_by_id(&doc, "link")));
         assert_eq!(tree.pseudo_origin(wrap), None);
+    }
+
+    #[test]
+    fn generated_text_boxes_name_the_pseudo_that_styles_them() {
+        let doc = parse_resolved(
+            "<style>#x::before{content:\"B\"} #x::after{content:\"A\"}</style>\
+             <ul><li id=\"x\">item</li></ul>",
+        );
+        let tree = build_box_tree(&doc);
+        let x = box_for(&tree, &doc, "x");
+        let mut sources = Vec::new();
+        for child in tree.children(x) {
+            let text = tree.children(child).next().unwrap_or(child);
+            sources.push(tree.generating_pseudo(text).map(|source| source.pseudo));
+            if tree.get(child).is_some_and(|b| b.kind == BoxKind::Text) {
+                assert_eq!(tree.pseudo_origin(child), None, "hits skip bare text");
+            }
+        }
+        for pseudo in [
+            PseudoElement::Before,
+            PseudoElement::Marker,
+            PseudoElement::After,
+        ] {
+            assert!(sources.contains(&Some(pseudo)), "{pseudo:?}: {sources:?}");
+        }
+        assert!(sources.contains(&None), "DOM text: {sources:?}");
     }
 
     #[test]

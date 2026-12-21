@@ -101,3 +101,23 @@ fn background_clip_text_covers_generated_text() {
     assert!(typed.chunks_exact(4).any(|p| p[1] < 80));
     assert!(page("#t::before{content:'MMMM'}", "") == typed);
 }
+
+#[test]
+fn background_clip_text_applies_to_a_pseudo_elements_own_background() {
+    let page = |display: &str| {
+        let html = format!(
+            "<!doctype html><style>body{{margin:0;background:#fff}}#t{{font:40px/50px monospace}}\
+             #t::before{{content:'MMMM';display:{display};-webkit-text-fill-color:transparent;\
+             background:linear-gradient(red,red);background-clip:text}}</style><div id=t></div>"
+        );
+        render_rgba(&html, 200, 60)
+    };
+    for display in ["inline", "inline-block"] {
+        let pixels = page(display);
+        let count = |test: fn(&[u8]) -> bool| pixels.chunks_exact(4).filter(|p| test(p)).count();
+        let red = count(|p| p[0] > 180 && p[1] < 80 && p[2] < 80);
+        assert!(red > 100, "{display}: glyphs show the background: {red}");
+        let white = count(|p| p[0] > 245 && p[1] > 245 && p[2] > 245);
+        assert!(white > 1000, "{display}: only the glyphs do: {white}");
+    }
+}

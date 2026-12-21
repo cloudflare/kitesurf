@@ -6,6 +6,7 @@
 
 use std::mem::size_of;
 
+use style::selector_parser::PseudoElement;
 use wave_dom::arena::ChunkedArena;
 use wave_dom::{Document, NodeId};
 use rustc_hash::FxHashMap;
@@ -99,6 +100,14 @@ pub const fn is_inline_level_box(kind: BoxKind, display: DisplayMode) -> bool {
     }
 }
 
+/// The pseudo-element that generated a box and the element it belongs to. Paint reads the style
+/// through it, so a restyle that only changes colors needs no new boxes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PseudoSource {
+    pub origin: NodeId,
+    pub pseudo: PseudoElement,
+}
+
 /// Natural sizing and table-span metadata for replaced elements and table cells.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BoxMetadata {
@@ -176,7 +185,7 @@ pub struct BoxTree {
     inline_text_styles: FxHashMap<StyleId, StyleId>,
     meta_table: Vec<BoxMetadata>,
     synthetic_texts: Vec<String>,
-    pseudo_origins: FxHashMap<BoxId, NodeId>,
+    pseudo_sources: FxHashMap<BoxId, PseudoSource>,
     root: Option<BoxId>,
 }
 
@@ -196,7 +205,7 @@ impl BoxTree {
         self.inline_text_styles.clear();
         self.meta_table.clear();
         self.synthetic_texts.clear();
-        self.pseudo_origins.clear();
+        self.pseudo_sources.clear();
         self.root = None;
     }
 
@@ -342,17 +351,37 @@ impl BoxTree {
         self.alloc_box(node)
     }
 
-    /// Record `origin` as the element whose `::before` or `::after` generated box `id`, since
-    /// pseudo boxes carry no DOM node and hit testing must still reach their element.
-    pub fn set_pseudo_origin(&mut self, id: BoxId, origin: NodeId) {
-        self.pseudo_origins.insert(id, origin);
+    /// Record that `pseudo` of `origin` generated box `id`, since generated boxes carry no DOM
+    /// node and both hit testing and paint must still reach their element.
+    pub fn set_pseudo_source(&mut self, id: BoxId, origin: NodeId, pseudo: PseudoElement) {
+        self.pseudo_sources
+            .insert(id, PseudoSource { origin, pseudo });
     }
 
-    /// The element whose `::before` or `::after` generated box `id`; it is not the nearest
-    /// DOM box ancestor when that element is `display: contents`.
+    /// The element that a hit on generated box `id` targets. Bare text boxes (markers, and text
+    /// of a `display: contents` pseudo) have none: a hit on them resolves through their parent.
     #[inline]
     pub fn pseudo_origin(&self, id: BoxId) -> Option<NodeId> {
-        self.pseudo_origins.get(&id).copied()
+        let source = self.pseudo_sources.get(&id)?;
+        let is_text = self.get(id)?.kind == BoxKind::Text;
+        (!is_text).then_some(source.origin)
+    }
+
+    /// The pseudo-element that generated box `id` or the pseudo box around it. The nearest DOM
+    /// ancestor cannot stand in for its origin, which may be `display: contents`.
+    pub fn generating_pseudo(&self, id: BoxId) -> Option<PseudoSource> {
+        let mut current = Some(id);
+        while let Some(id) = current {
+            if let Some(source) = self.pseudo_sources.get(&id) {
+                return Some(*source);
+            }
+            let node = self.get(id)?;
+            if node.node_id.is_some() {
+                return None;
+            }
+            current = node.parent;
+        }
+        None
     }
 
     /// Borrow text for a `BoxKind::Text` node without allocating.

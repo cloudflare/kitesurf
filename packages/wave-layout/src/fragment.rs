@@ -54,6 +54,9 @@ pub struct DetailedGridInfo {
 pub enum LineItem {
     TextRun {
         node_id: Option<NodeId>,
+        /// Generated text box behind a run without a DOM node, so paint can find the
+        /// pseudo-element that styles it. `None` for DOM text and for ellipses.
+        generated_by: Option<BoxId>,
         font_id: u32,
         font_size_px: f32,
         glyph_start: u32,
