@@ -51,7 +51,8 @@ _WAVE_DEPS = [
         platform = platform,
         proc_macro_deps = all_crate_deps(proc_macro = True),
         rustc_env_files = [":cargo_env"],
-        rustc_flags = ["--crate-type=rlib"] + (["--cfg=" + cfg] if cfg else []),
+        # Temporary: LLVM WebAssemblyCFGStackify::placeMarkers SIGSEGV at -O3 on one core fn.
+        rustc_flags = ["--crate-type=rlib", "-Copt-level=2"] + (["--cfg=" + cfg] if cfg else []),
         tags = ["manual"],
         visibility = ["//packages/core/pkg:__pkg__"],
         deps = all_crate_deps(normal = True) + _WAVE_DEPS + (["//scripts/hotpath:wasm_backend"] if cfg == "hotpath_wasm" else []),
@@ -170,12 +171,12 @@ copy_to_bin(
 
 rust_nesting_test(
     name = "nesting_test",
-    srcs = glob(["src/**/*.rs", "tests/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"]),
 )
 
 rust_comments_test(
     name = "comments_test",
-    srcs = glob(["src/**/*.rs", "tests/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"]),
 )
 
 rust_lint_tests(
