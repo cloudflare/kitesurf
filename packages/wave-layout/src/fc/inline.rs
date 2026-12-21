@@ -5,17 +5,18 @@
 //! Inline formatting, intrinsic sizing, line breaking, and glyph placement.
 #[rustfmt::skip]
 mod inner {
+use std::cell::Cell;
 use smallvec::SmallVec;
 use style::values::computed::UnicodeBidi;
 use wave_dom::flat_tree::{flat_parent, for_each_flat_child};
 use wave_dom::NodeKind;
 use wave_text::bidi_segment::{
-    collapse_whitespace_into_ascii_flag, grapheme_boundaries, line_break_opportunities_configured,
+    collapse_whitespace_into_ascii_flag, edge_grapheme, grapheme_boundaries, line_break_opportunities_configured,
     reset_trailing_line_ws_levels, resolve_bidi_runs_known_ascii,
     visual_reorder_levels_into, BidiRun, BreakOpportunity, LineBreakConfig, WhiteSpaceMode,
 };
 use wave_text::fonts::{FontFamilyRef, FontId, FontResolveOptions, ResolvedFont};
-use wave_text::shape::{ShapedBuffer, ShapedGlyph, ShapedRun, ShapeRunOptions, ShapeRunParams};
+use wave_text::shape::{ShapeContext, ShapedBuffer, ShapedGlyph, ShapedRun, ShapeRunOptions, ShapeRunParams};
 use crate::box_tree::{is_inline_level_box, BoxKind, BoxTree, StyleId};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
 use crate::fc::block::{logical_place, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, reproject_space, root_effective_mode_dir, solve_auto_margins};
@@ -397,6 +398,22 @@ struct Plan { start: usize, end: usize, block: f32, height: f32, band: (f32, f32
 enum Visual { Text(usize, usize), Edge(usize), Atomic(usize) }
 #[derive(Clone, Copy)]
 struct VisualItem { level: u8, width: f32, extra: f32, trim_trailing: bool, item: Visual }
+/// The font, weight bits and bidi level a piece shapes with. Text shapes across a boundary only
+/// where both sides agree on all three.
+type JoinFace = (Option<FontId>, u32, u8);
+/// The last grapheme of the previous text item, as a `collapsed_buf` range. It exists only when
+/// that item found the grapheme to interact with the first one of this item.
+#[derive(Clone, Copy)]
+struct JoinSpan { start: usize, len: usize, face: JoinFace }
+/// What a text item may shape across to. Its last piece decides about `next` for both sides,
+/// since only that piece knows its font, and leaves the next item's `before` in `carry`.
+struct Joins<'a> {
+    flow: &'a str,
+    levels: &'a [BidiRun],
+    before: Option<JoinSpan>,
+    next: Option<(RawText, &'a BoxStyle, Option<&'a str>)>,
+    carry: Cell<Option<JoinSpan>>,
+}
 struct ShapeInput<'a> {
     source: &'a str,
     node_id: Option<NodeId>,
@@ -419,6 +436,7 @@ struct ShapeInput<'a> {
     span_owner: Option<NodeId>,
     language: Option<&'a str>,
     parent: ParentMetrics,
+    joins: Option<&'a Joins<'a>>,
 }
 struct PlanInput<'a> {
     items: &'a [Item],
@@ -1382,6 +1400,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
     resolve_paragraph_bidi(s, root_plaintext, base_rtl);
     s.ascii_font_cache.sync(fonts);
     let shaper = &mut ctx.text.shaper;
+    let (mut carried, mut next_language) = (None, None);
     for ri in 0..s.raw.len() {
         match s.raw[ri] {
             Raw::Text(text) => {
@@ -1392,7 +1411,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     None
                 };
                 let style = fallback.as_ref().unwrap_or_else(|| boxes.style_by_id(text.style_id));
-                let language = node_language(doc, text.node_id);
+                let language = next_language.take().unwrap_or_else(|| node_language(doc, text.node_id));
                 let ja_zh_locale = lang_is_ja_zh_text(language);
                 let cfg = LineBreakConfig {
                     word_break: style.word_break,
@@ -1402,7 +1421,10 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     ja_zh_locale,
                 };
                 let boundary_break = boundary_break_after(&s.raw, ri, &s.collapsed_buf, cfg);
-                shape_text(text, style, fonts, shaper, s, advance_only, available, ja_zh_locale, language, boundary_break);
+                let next = if boundary_break { None } else { joinable_text(boxes, s, ri) };
+                let next = next.map(|next| (next, node_language(doc, next.node_id)));
+                next_language = next.map(|(_, language)| language);
+                carried = shape_text(text, style, boxes, fonts, shaper, s, advance_only, available, ja_zh_locale, language, boundary_break, carried, next);
             }
             Raw::Bidi { start, len, style_id } => {
                 let is_vertical = style_by_id(boxes, &s.dom_styles, style_id).writing_mode.is_vertical();
@@ -1487,6 +1509,54 @@ fn prev_raw_text_before(raw: &[Raw], ri: usize) -> Option<RawText> {
     }
     None
 }
+/// The next text item if this one may shape across to it: CSS Text allows that over box edges
+/// with no margin, border or padding. White space on either side rules it out before any scan.
+fn joinable_text(boxes: &BoxTree, s: &InlineScratch, ri: usize) -> Option<RawText> {
+    let Raw::Text(own) = s.raw[ri] else { return None };
+    let end = own.start as usize + own.len as usize;
+    let (left, right) = (s.collapsed_buf.get(..end)?, s.collapsed_buf.get(end..)?);
+    if !left.chars().next_back().is_some_and(joins_across) || !right.chars().next().is_some_and(joins_across) { return None; }
+    let opaque = |item: &&Raw| !matches!(item, Raw::Edge(edge, _) if edge.width == 0.0 && edge.margin == 0.0);
+    let Raw::Text(next) = *s.raw[ri + 1..].iter().find(opaque)? else { return None };
+    let style = |text: RawText| style_by_id(boxes, &s.dom_styles, text.style_id);
+    (next.start as usize == end && shapes_alike(style(own), style(next))).then_some(next)
+}
+fn shapes_alike(a: &BoxStyle, b: &BoxStyle) -> bool {
+    let plain = |s: &BoxStyle| !(s.text_transform_uppercase() || s.text_transform_lowercase() || s.text_transform_capitalize() || s.text_transform_full_width());
+    plain(a) && plain(b)
+        && a.font_size.to_bits() == b.font_size.to_bits()
+        && a.letter_spacing.to_bits() == b.letter_spacing.to_bits()
+        && a.word_spacing.to_bits() == b.word_spacing.to_bits()
+        && (a.font_kerning, a.font_ligatures, a.writing_mode) == (b.font_kerning, b.font_ligatures, b.writing_mode)
+}
+fn joins_across(ch: char) -> bool { !ch.is_whitespace() && !is_bidi_control_char(ch) && ch != '\u{00AD}' }
+fn piece_context<'a>(input: &mut ShapeInput<'a>, joins: &'a Joins<'a>, params: ShapeRunParams<'_>, font: Option<FontId>) -> ShapeContext<'a> {
+    let start = params.source_offset as usize;
+    let face = (font, params.options.weight.to_bits(), input.level);
+    let before = joins.before
+        .filter(|join| start == 0 && join.face == face)
+        .and_then(|join| joins.flow.get(join.start..join.start + join.len));
+    let at_end = start + params.text.len() == input.source.len();
+    let after = if at_end { next_context(input, joins, params, face) } else { None };
+    ShapeContext { before: before.unwrap_or(""), after: after.unwrap_or("") }
+}
+/// The next item's first grapheme, if it interacts with the last one here. The cached verdict
+/// comes first, so a pair that does not interact needs no font resolution or bidi search.
+fn next_context<'a>(input: &mut ShapeInput<'a>, joins: &'a Joins<'a>, params: ShapeRunParams<'_>, face: JoinFace) -> Option<&'a str> {
+    let (next, style, language) = joins.next?;
+    let own = edge_grapheme(input.source, false);
+    let next_start = next.start as usize;
+    let other = edge_grapheme(joins.flow.get(next_start..next_start + next.len as usize)?, true);
+    if !input.shaper.graphemes_interact(params, own, other) { return None; }
+    let resolved = input.font_cache.resolve_text(input.fonts, next.style_id, style, other, language);
+    let (font, weight) = resolved.map_or((None, style.font_weight), |(font, weight)| (Some(font), weight));
+    let run = joins.levels.partition_point(|run| run.end <= next.start);
+    let level = joins.levels.get(run).map_or(0, |run| run.level);
+    if (font, weight.to_bits(), level) != face { return None; }
+    let start = input.text_base as usize + input.source.len() - own.len();
+    joins.carry.set(Some(JoinSpan { start, len: own.len(), face }));
+    Some(other)
+}
 fn boundary_break_after(raw: &[Raw], ri: usize, collapsed_buf: &str, cfg: LineBreakConfig) -> bool {
     if !cfg.white_space.allows_wrap() { return false; }
     let Some(Raw::Text(text)) = raw.get(ri).copied() else { return false };
@@ -1525,6 +1595,7 @@ fn boundary_break_after(raw: &[Raw], ri: usize, collapsed_buf: &str, cfg: LineBr
 fn shape_text(
     text: RawText,
     style: &BoxStyle,
+    boxes: &BoxTree,
     fonts: &wave_text::fonts::FontRegistry,
     shaper: &mut wave_text::shape::Shaper,
     s: &mut InlineScratch,
@@ -1533,14 +1604,22 @@ fn shape_text(
     ja_zh_locale: bool,
     language: Option<&str>,
     boundary_break: bool,
-) {
+    before: Option<JoinSpan>,
+    next: Option<(RawText, Option<&str>)>,
+) -> Option<JoinSpan> {
     let source_start = text.start as usize;
     let source_end = source_start + text.len as usize;
     let font_generation = s.ascii_font_cache.generation;
     let is_vertical = style.writing_mode.is_vertical();
-    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, ascii_font_cache, items, .. } = s;
+    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, ascii_font_cache, items, dom_styles, .. } = s;
     let source = &collapsed_buf[source_start..source_end];
     clip_bidi_runs(para_bidi.as_slice(), source_start, source_end, bidi);
+    let joins = if before.is_some() || next.is_some() {
+        let next = next.map(|(item, language)| (item, style_by_id(boxes, dom_styles.as_slice(), item.style_id), language));
+        Some(Joins { flow: collapsed_buf.as_str(), levels: para_bidi.as_slice(), before, next, carry: Cell::new(None) })
+    } else {
+        None
+    };
     let cfg = LineBreakConfig {
         word_break: style.word_break,
         overflow_wrap: style.overflow_wrap,
@@ -1614,6 +1693,7 @@ fn shape_text(
                     span_owner: text.span_owner,
                     language,
                     parent: text.parent,
+                    joins: joins.as_ref(),
                 }
             };
         }
@@ -1767,6 +1847,7 @@ fn shape_text(
         }
         start = end;
     }
+    joins.and_then(|joins| joins.carry.get())
 }
 #[inline]
 fn run_level_at(bidi: &[BidiRun], run_idx: &mut usize, offset: usize, source_len: usize, base_level: u8) -> u8 {
@@ -2071,6 +2152,10 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         word_spacing: style.word_spacing,
         options: shape_options(style, weight),
     };
+    let context = match input.joins {
+        Some(joins) => piece_context(input, joins, params, font),
+        None => ShapeContext::default(),
+    };
     let (ascent, descent, line_height) = part_metrics(input.fonts, font, style);
     if input.advance_only {
         let trim_local = if tab.is_none() && input.trim < end {
@@ -2081,7 +2166,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         let known_single_word =
             shaped_text.is_ascii() && tab.is_none() && style.white_space.collapses_spaces();
         let (advance, trailing_width) =
-            input.shaper.measure_run_advance_split(params, trim_local, known_single_word, input.out);
+            input.shaper.measure_run_advance_in_context(params, context, trim_local, known_single_word, input.out);
         *input.trailing += trailing_width;
         let run = ShapedRun {
             font_id,
@@ -2119,7 +2204,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
     }
     let run_index = input.out.runs.len();
     let glyph_start = input.out.glyphs.len();
-    input.shaper.shape_run(params, input.out);
+    input.shaper.shape_run_in_context(params, context, input.out);
     let Some(mut run) = input.out.runs.get(run_index).copied() else { return };
     if let Some(map) = cluster_map.as_deref() {
         remap_glyph_clusters(&mut input.out.glyphs[glyph_start..], offset, map);
