@@ -1016,6 +1016,25 @@ fn collect(
             row_names,
             nr,
         );
+        let subgridded = |list: &GridTrackList, inherited: Option<&SubgridTracks>| {
+            !oof && matches!(list, GridTrackList::Subgrid) && inherited.is_some()
+        };
+        let col = if subgridded(
+            &parent_style.grid_template_columns,
+            space.subgrid_cols.as_ref(),
+        ) {
+            clamp_to_subgrid(col, nc)
+        } else {
+            col
+        };
+        let row = if subgridded(
+            &parent_style.grid_template_rows,
+            space.subgrid_rows.as_ref(),
+        ) {
+            clamp_to_subgrid(row, nr)
+        } else {
+            row
+        };
         let row_start = row.start.map_or(0, |v| v.max(0) as usize);
         let block_basis = row_span_basis(row_fixed, row_start, row.span, row_gap);
         let contribution = if oof {
@@ -1315,6 +1334,26 @@ fn resolve_axis(
     }
 }
 
+/// A subgrid has no implicit tracks, so its items are clamped into the tracks it spans.
+fn clamp_to_subgrid(placement: Placement, count: usize) -> Placement {
+    let count = count.max(1);
+    let Some(start) = placement.start else {
+        return Placement {
+            start: None,
+            span: placement.span.min(count),
+        };
+    };
+    let last = count as isize - 1;
+    let end = start
+        .saturating_add(placement.span as isize)
+        .clamp(1, count as isize);
+    let start = start.clamp(0, last).min(end - 1);
+    Placement {
+        start: Some(start),
+        span: (end - start) as usize,
+    }
+}
+
 fn axis_line(
     line: GridLine,
     named: Option<&NamedGridLine>,
@@ -1391,7 +1430,9 @@ fn named_span_forward(start: isize, count: usize, name: &str, names: &[Vec<Strin
             return (index - start) as usize;
         }
     }
-    count
+    // Lines after the explicit grid count as having every name.
+    let last = names.len() as isize - 1;
+    (last.max(start) - start) as usize + (count - seen)
 }
 
 fn named_span_backward(end: isize, count: usize, name: &str, names: &[Vec<String>]) -> usize {
@@ -1406,7 +1447,8 @@ fn named_span_backward(end: isize, count: usize, name: &str, names: &[Vec<String
             return (end - index) as usize;
         }
     }
-    count
+    // Lines before the explicit grid count as having every name.
+    end.max(0) as usize + (count - seen)
 }
 
 fn line_index(line: GridLine, count: usize) -> Option<isize> {
@@ -1743,7 +1785,6 @@ fn place(
         rows: vec![vec![false; cols]; rows],
         cols,
     };
-    let (mut cr, mut cc) = (ro, co);
     for i in items.iter_mut() {
         if let (Some(r), Some(c)) = (i.row.start, i.col.start) {
             i.y = normalize(r, ro, i.row.span);
@@ -1751,94 +1792,46 @@ fn place(
             occ.mark(i.y, i.x, i.row.span, i.col.span);
         }
     }
-    for i in items.iter_mut() {
-        if i.row.start.is_some() != i.col.start.is_some() {
-            let fr = i.row.start.map(|v| normalize(v, ro, i.row.span));
-            let fc = i.col.start.map(|v| normalize(v, co, i.col.span));
-            let start = if style.grid_auto_flow_dense {
-                (ro, co)
-            } else if fr.is_some() {
-                (cr, co)
-            } else {
-                (cr, cc)
-            };
-            let (r, c) = find_slot(
-                &occ,
-                SlotSearch {
-                    fixed_row: fr,
-                    fixed_column: fc,
-                    row_span: i.row.span,
-                    column_span: i.col.span,
-                    column_flow: style.grid_auto_flow_column,
-                    start,
-                    origin: (ro, co),
-                    minor: MAX_TRACKS,
-                },
-            );
-            i.y = r;
-            i.x = c;
-            occ.mark(r, c, i.row.span, i.col.span);
-            if !style.grid_auto_flow_dense {
-                (cr, cc) = advance(
-                    r,
-                    c,
-                    i.row.span,
-                    i.col.span,
-                    style.grid_auto_flow_column,
-                    ro,
-                    co,
-                );
-            }
-        }
-    }
+    let column_flow = style.grid_auto_flow_column;
+    let dense = style.grid_auto_flow_dense;
+    place_line_locked_items(items, &mut occ, column_flow, dense, (ro, co));
     let base_rows = nr.saturating_add(ro);
     let base_cols = nc.saturating_add(co);
-    let mut limit_rows = base_rows.max(occ.rows.len()).max(1);
-    let mut limit_cols = base_cols.max(occ.cols).max(1);
-    if style.grid_auto_flow_column {
-        limit_rows = limit_rows.max(items.iter().map(|i| i.row.span).max().unwrap_or(1));
-    } else {
-        limit_cols = limit_cols.max(items.iter().map(|i| i.col.span).max().unwrap_or(1));
-    }
+    let minor = minor_extent(items, &occ, column_flow, (base_rows, base_cols), (ro, co));
+    // Automatic placement starts at the first implicit track, which may precede the explicit grid.
+    let (mut cr, mut cc) = (0, 0);
     for i in items.iter_mut() {
-        if i.row.start.is_none() && i.col.start.is_none() {
-            let start = if style.grid_auto_flow_dense {
-                (ro, co)
-            } else {
-                (cr, cc)
-            };
-            let minor = if style.grid_auto_flow_column {
-                limit_rows
-            } else {
-                limit_cols
-            };
-            let (r, c) = find_slot(
-                &occ,
-                SlotSearch {
-                    fixed_row: None,
-                    fixed_column: None,
-                    row_span: i.row.span,
-                    column_span: i.col.span,
-                    column_flow: style.grid_auto_flow_column,
-                    start,
-                    origin: (ro, co),
-                    minor,
-                },
-            );
-            i.y = r;
-            i.x = c;
-            occ.mark(r, c, i.row.span, i.col.span);
-            if !style.grid_auto_flow_dense {
-                (cr, cc) = advance(
-                    r,
-                    c,
-                    i.row.span,
-                    i.col.span,
-                    style.grid_auto_flow_column,
-                    ro,
-                    co,
-                );
-            }
+        let (fixed_row, fixed_column) = match (i.row.start, i.col.start) {
+            (None, None) => (None, None),
+            (Some(r), None) if column_flow => (Some(normalize(r, ro, i.row.span)), None),
+            (None, Some(c)) if !column_flow => (None, Some(normalize(c, co, i.col.span))),
+            _ => continue,
+        };
+        // A fixed position before the cursor belongs to the next row, or the next column.
+        let start = match (fixed_row, fixed_column) {
+            _ if dense => (0, 0),
+            (Some(r), _) => (0, cc + usize::from(r < cr)),
+            (_, Some(c)) => (cr + usize::from(c < cc), 0),
+            _ => (cr, cc),
+        };
+        let (r, c) = find_slot(
+            &occ,
+            SlotSearch {
+                fixed_row,
+                fixed_column,
+                row_span: i.row.span,
+                column_span: i.col.span,
+                column_flow,
+                start,
+                origin: (0, 0),
+                minor,
+            },
+        );
+        i.y = r;
+        i.x = c;
+        occ.mark(r, c, i.row.span, i.col.span);
+        if !dense {
+            (cr, cc) = advance(r, c, i.row.span, i.col.span, column_flow, 0, 0);
         }
     }
     let extent = |axis: Axis, base: usize| {
@@ -1861,6 +1854,79 @@ fn place(
         rows: extent(Axis::Rows, base_rows),
         cols: extent(Axis::Columns, base_cols),
     }
+}
+
+/// Place the items that have a line in the flow direction but no position along it.
+/// Sparse packing keeps them in order: each one follows the previous item of its line.
+fn place_line_locked_items(
+    items: &mut [Item],
+    occ: &mut Occupancy,
+    column_flow: bool,
+    dense: bool,
+    (ro, co): (usize, usize),
+) {
+    let mut next_free: FxHashMap<usize, usize> = FxHashMap::default();
+    for i in items.iter_mut() {
+        let (fixed_row, fixed_column) = match (i.row.start, i.col.start) {
+            (Some(r), None) if !column_flow => (Some(normalize(r, ro, i.row.span)), None),
+            (None, Some(c)) if column_flow => (None, Some(normalize(c, co, i.col.span))),
+            _ => continue,
+        };
+        let line = fixed_row.or(fixed_column).unwrap_or(0);
+        let first = if dense {
+            0
+        } else {
+            next_free.get(&line).copied().unwrap_or(0)
+        };
+        let start = if column_flow {
+            (first, line)
+        } else {
+            (line, first)
+        };
+        let (r, c) = find_slot(
+            occ,
+            SlotSearch {
+                fixed_row,
+                fixed_column,
+                row_span: i.row.span,
+                column_span: i.col.span,
+                column_flow,
+                start,
+                origin: (0, 0),
+                minor: MAX_TRACKS,
+            },
+        );
+        i.y = r;
+        i.x = c;
+        occ.mark(r, c, i.row.span, i.col.span);
+        let end = if column_flow {
+            r + i.row.span
+        } else {
+            c + i.col.span
+        };
+        next_free.insert(line, end);
+    }
+}
+
+/// Number of tracks across the flow, which items without a fixed position wrap at.
+fn minor_extent(
+    items: &[Item],
+    occ: &Occupancy,
+    column_flow: bool,
+    (base_rows, base_cols): (usize, usize),
+    (ro, co): (usize, usize),
+) -> usize {
+    let (placed, base, origin) = if column_flow {
+        (occ.rows.len(), base_rows, ro)
+    } else {
+        (occ.cols, base_cols, co)
+    };
+    let needed = items.iter().map(|i| {
+        let axis = if column_flow { i.row } else { i.col };
+        let start = axis.start.map_or(0, |v| normalize(v, origin, axis.span));
+        start.saturating_add(axis.span)
+    });
+    needed.max().unwrap_or(1).max(placed).max(base).max(1)
 }
 
 impl Occupancy {
@@ -4132,7 +4198,7 @@ fn apply_auto_fit_collapse(keep: &[bool], offset: usize, items: &mut [Item], axi
                 continue;
             }
             let def_idx = idx - offset;
-            if def_idx < keep.len() && keep[def_idx] {
+            if keep.get(def_idx).copied().unwrap_or(true) {
                 kept += 1;
             }
         }

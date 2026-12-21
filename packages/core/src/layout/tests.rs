@@ -24,6 +24,7 @@ mod grid_baseline_and_sizing;
 mod grid_container;
 mod grid_form_stretch;
 mod grid_minmax;
+mod grid_placement;
 mod grid_svg_stretch;
 mod hit_test_block_axis;
 mod hit_test_clipped;
