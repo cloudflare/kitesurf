@@ -419,6 +419,7 @@ fn eval_scope_bindings(vm: &mut Vm, chunk: ChunkId) -> (bool, bool, u32, Vec<(At
     let script = kind == "script";
     let param_end = parts.next().and_then(|text| text.parse().ok()).unwrap_or(0);
     let mut bindings = Vec::new();
+    let (regs, upvalues) = (usize::from(body.max_regs), body.upvalues.len());
     for entry in parts
         .next()
         .unwrap_or("")
@@ -433,7 +434,8 @@ fn eval_scope_bindings(vm: &mut Vm, chunk: ChunkId) -> (bool, bool, u32, Vec<(At
         let Ok(slot) = slot.parse::<u16>() else {
             continue;
         };
-        if slot >= body.max_regs {
+        let limit = if tag == "u" { upvalues } else { regs };
+        if usize::from(slot) >= limit {
             continue;
         }
         let kind = match tag {
@@ -442,6 +444,7 @@ fn eval_scope_bindings(vm: &mut Vm, chunk: ChunkId) -> (bool, bool, u32, Vec<(At
             "p" => 3,
             "a" => 4,
             "c" => 5,
+            "u" => 6,
             _ => 1,
         };
         bindings.push((vm.atoms.intern(name), slot, kind));
@@ -587,19 +590,14 @@ fn strip_conflicting_annex_b(program: &mut crate::parser::ast::Program) {
     for id in hits { program.arena.stmts[id.0 as usize].kind = StmtKind::Empty; }
 }
 
-fn make_eval_closure(vm: &mut Vm, chunk: ChunkId, frame: CallFrame) -> Result<Value, JsError> {
+fn make_eval_closure(vm: &mut Vm, chunk: ChunkId, frame_index: usize) -> Result<Value, JsError> {
+    let frame = vm.frames[frame_index];
     let descriptors = vm
         .chunks
         .get(chunk)
         .and_then(|entry| entry.as_resident())
         .map(|body| body.upvalues.clone())
         .unwrap_or_default();
-    if descriptors.iter().any(|descriptor| !descriptor.is_local) {
-        return Err(JsError::new(
-            ErrorKind::InternalError,
-            "eval upvalue must be local",
-        ));
-    }
     let base = vm.enter_roots();
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
@@ -607,11 +605,7 @@ fn make_eval_closure(vm: &mut Vm, chunk: ChunkId, frame: CallFrame) -> Result<Va
     let object = vm.heap.alloc_object(SlabClass::Class2, header);
     let value = Value::from_object(object);
     vm.heap.roots.push(value);
-    let mut upvalues = Vec::with_capacity(descriptors.len());
-    for descriptor in descriptors {
-        let slot = frame.reg_base.saturating_add(u32::from(descriptor.index));
-        upvalues.push(upvalue::capture_upvalue(vm, slot));
-    }
+    let upvalues = upvalue::resolve_upvalues(vm, frame_index, frame.reg_base, &descriptors);
     let home = upvalue::closure_home(vm, frame.closure);
     let index = vm.heap.alloc_closure(ClosureData {
         chunk: Some(chunk),
@@ -693,7 +687,7 @@ pub(super) fn direct_eval(
             {
                 param_old = Some(entry.1);
             }
-            bindings.retain(|entry| matches!(entry.2, 3 | 4));
+            bindings.retain(|entry| matches!(entry.2, 3 | 4 | 6));
         }
         let declared = if program.strict {
             Vec::new()
@@ -734,7 +728,7 @@ pub(super) fn direct_eval(
             }
         }
         let args_atom = vm.atoms.intern("arguments");
-        let mut args_new = None;
+        let mut args_new = shadow_captured(vm, env_index, &mut bindings, args_atom, &declared);
         if !program.strict && !script {
             for &atom in &dynamic {
                 if bindings.iter().any(|entry| entry.0 == atom) {
@@ -789,7 +783,7 @@ pub(super) fn direct_eval(
                 script,
             )
             .map_err(crate::parser::PError::into_inner)?;
-        let closure = make_eval_closure(vm, chunk, env_frame)?;
+        let closure = make_eval_closure(vm, chunk, env_index)?;
         let this = vm
             .regs
             .get(env_frame.reg_base as usize)
@@ -800,10 +794,23 @@ pub(super) fn direct_eval(
     match result {
         Ok(value) => {
             set_dest(vm, base + window, value);
-            ExtOutcome::Continue
+            upvalue::resume_rebound(vm, frame.closure, instr_pc + 2)
         }
         Err(error) => error_outcome(vm, instr_pc, error),
     }
+}
+
+/// A sloppy eval var shadows the binding an arrow captured, so this call's closure gets a
+/// frame slot in its place; without a free slot the var stays local to that eval instead.
+#[rustfmt::skip]
+fn shadow_captured(vm: &mut Vm, env_index: usize, bindings: &mut Vec<(Atom, u16, u8)>, atom: Atom, declared: &[Atom]) -> Option<u8> {
+    let index = bindings.iter().position(|entry| entry.0 == atom).filter(|&i| bindings[i].2 == 6)?;
+    let frame = *vm.frames.get(env_index)?;
+    let shadowed = dynamic_scope_of(vm, frame).and_then(|scope| scope_get(vm, scope, atom)).is_some();
+    if !shadowed && !declared.contains(&atom) { return None; }
+    let Some(slot) = add_dynamic_binding(vm, env_index, atom) else { bindings.remove(index); return None; };
+    if !shadowed && !upvalue::rebind_frame_upvalue(vm, env_index, bindings[index].1, slot) { bindings[index] = (atom, u16::from(slot), 0); }
+    Some(slot)
 }
 
 fn arguments_thrower(

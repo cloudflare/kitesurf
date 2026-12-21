@@ -625,24 +625,12 @@ impl<'a> Compiler<'a> {
             flags |= ChunkFlags::HAS_DYNAMIC_ENV;
         }
         let uses_arguments = !is_arrow && (func_mentions_arguments || func_has_dynamic_env);
+        let captured_arguments =
+            self.capture_lexical_arguments(is_arrow && func_has_dynamic_env)?;
         if separate {
-            let mut arguments_reg = None;
-            if (uses_arguments || (is_arrow && func_has_dynamic_env))
-                && self.local_binding(self.atom_arguments).is_none()
-            {
-                let reg = self.alloc_hidden_local(span)?;
-                self.bind_local(
-                    self.atom_arguments,
-                    BindingKind::Arguments,
-                    reg,
-                    0,
-                    false,
-                    false,
-                )?;
-                if !is_arrow {
-                    arguments_reg = Some(reg);
-                    flags |= ChunkFlags::NEEDS_ARGUMENTS;
-                }
+            let arguments_reg = self.bind_arguments_object(uses_arguments, span)?;
+            if arguments_reg.is_some() {
+                flags |= ChunkFlags::NEEDS_ARGUMENTS;
             }
             self.ctx_mut().flags = flags;
             if let Some(reg) = arguments_reg {
@@ -711,23 +699,9 @@ impl<'a> Compiler<'a> {
                     resets.push((reg, wide));
                 }
             }
-            let mut arguments_reg = None;
-            if (uses_arguments || (is_arrow && func_has_dynamic_env))
-                && self.local_binding(self.atom_arguments).is_none()
-            {
-                let reg = self.alloc_hidden_local(span)?;
-                self.bind_local(
-                    self.atom_arguments,
-                    BindingKind::Arguments,
-                    reg,
-                    0,
-                    false,
-                    false,
-                )?;
-                if !is_arrow {
-                    arguments_reg = Some(reg);
-                    flags |= ChunkFlags::NEEDS_ARGUMENTS;
-                }
+            let arguments_reg = self.bind_arguments_object(uses_arguments, span)?;
+            if arguments_reg.is_some() {
+                flags |= ChunkFlags::NEEDS_ARGUMENTS;
             }
             self.ctx_mut().flags = flags;
             for &(reg, wide) in resets.iter() {
@@ -783,7 +757,7 @@ impl<'a> Compiler<'a> {
         }
         if func_has_dynamic_env {
             let kind = if is_arrow { "arrow" } else { "fn" };
-            self.record_eval_scope(kind, param_end);
+            self.record_eval_scope(kind, param_end, captured_arguments);
         }
         self.finalize_current()
     }
@@ -880,7 +854,7 @@ impl<'a> Compiler<'a> {
             self.compile_module_root(program)?;
         } else {
             self.compile_script_root(program)?;
-            self.record_eval_scope("script", 0);
+            self.record_eval_scope("script", 0, None);
         }
         self.finalize_current()
     }
@@ -959,7 +933,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn record_eval_scope(&mut self, kind: &str, param_end: u32) {
+    fn record_eval_scope(&mut self, kind: &str, param_end: u32, captured_arguments: Option<u16>) {
         let cur = self.cur;
         let mut text = format!("\u{1}ks-eval-scope|{kind}|{param_end}|");
         let mut first = true;
@@ -990,6 +964,9 @@ impl<'a> Compiler<'a> {
             first = false;
             let slot = binding.wide_slot.map_or(u32::from(binding.reg), u32::from);
             text.push_str(&format!("{name}={slot}={tag}"));
+        }
+        if let Some(index) = captured_arguments {
+            text.push_str(&format!(";arguments={index}=u"));
         }
         let id = self.heap.strings.intern_str(&text);
         let value = crate::value::Value::from_string(id);

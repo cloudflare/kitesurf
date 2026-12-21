@@ -11,7 +11,7 @@ use crate::compiler::bytecode::{Opcode, PrimKind};
 use crate::compiler::emit::Compiler;
 use crate::compiler::function::{ParamKind, ParamPlan};
 use crate::compiler::scope::{
-    analyze_params, pattern_names, Binding, BindingKind, LexDecl, LexDecls, NameList,
+    Binding, BindingKind, LexDecl, LexDecls, NameList, Resolved, analyze_params, pattern_names,
 };
 use crate::error::Span;
 use crate::parser::PError as JsError;
@@ -42,6 +42,43 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         self.bind_local(atom, BindingKind::Param, slot, 0, false, false)
+    }
+
+    /// Binds the register for the arguments object unless a parameter or declaration owns
+    /// the name; the caller emits `CreateArguments` into the returned register.
+    pub(super) fn bind_arguments_object(
+        &mut self,
+        needed: bool,
+        span: Span,
+    ) -> Result<Option<u8>, JsError> {
+        if !needed || self.local_binding(self.atom_arguments).is_some() {
+            return Ok(None);
+        }
+        let reg = self.alloc_hidden_local(span)?;
+        self.bind_local(
+            self.atom_arguments,
+            BindingKind::Arguments,
+            reg,
+            0,
+            false,
+            false,
+        )?;
+        Ok(Some(reg))
+    }
+
+    /// Captures the enclosing `arguments` binding so direct eval in an arrow shares it; there
+    /// is no upvalue when a local binding shadows the name or it resolves as a global.
+    pub(super) fn capture_lexical_arguments(
+        &mut self,
+        needed: bool,
+    ) -> Result<Option<u16>, JsError> {
+        if !needed || self.local_binding(self.atom_arguments).is_some() {
+            return Ok(None);
+        }
+        match self.resolve_name(self.atom_arguments)? {
+            Resolved::Upval { index, .. } => Ok(Some(index)),
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn bind_pattern_names_param(
