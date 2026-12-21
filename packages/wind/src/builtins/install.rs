@@ -272,4 +272,26 @@ mod tests {
         let error = engine.eval_value("eval('1 +')").expect_err("syntax error");
         assert_eq!(error.kind, ErrorKind::SyntaxError);
     }
+
+    #[test]
+    fn eval_length_and_metadata() {
+        let rows: &[(&str, &str)] = &[
+            ("eval.length", "1"),
+            (
+                "(function(){var d=Object.getOwnPropertyDescriptor(eval,'length');return [d.value,d.writable,d.enumerable,d.configurable,eval.name,typeof eval].join('|')})()",
+                "1|false|false|true|eval|function",
+            ),
+            (
+                "[isFinite.length, isNaN.length, parseInt.length, parseFloat.length, decodeURI.length, encodeURIComponent.length].join(',')",
+                "1,1,2,1,1,1",
+            ),
+            (
+                "(function(){try{new eval('1');return 'none'}catch(e){return e.name}})()",
+                "TypeError",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
+    }
 }

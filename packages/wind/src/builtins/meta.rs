@@ -377,6 +377,7 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("entries", 0),
     ("Error", 1),
     ("escape", 1),
+    ("eval", 1),
     ("EvalError", 1),
     ("every", 1),
     ("exec", 1),
