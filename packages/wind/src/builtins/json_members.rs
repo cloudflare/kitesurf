@@ -94,10 +94,9 @@ fn indexed_members(
         .elements
         .and_then(|elements| ctx.heap.elements.get(elements));
     let mut members: Vec<(u32, Value)> = match elements {
-        Some(ElementsKind::Sparse(map)) => map
-            .iter()
-            .map(|(&index, &value)| (index, value))
-            .collect(),
+        Some(ElementsKind::Sparse(map)) => {
+            map.iter().map(|(&index, &value)| (index, value)).collect()
+        }
         Some(kind) => (0..kind.len())
             .filter_map(|index| Some((index, kind.get(index)?)))
             .collect(),
@@ -114,9 +113,8 @@ fn indexed_members(
 }
 
 fn named_members(heap: &Heap, id: ObjectId, header: &ObjHeader) -> Vec<(Atom, Value)> {
-    let written = |flags: PropertyFlags| {
-        flags.contains(PropertyFlags::ENUMERABLE) && !flags.is_accessor()
-    };
+    let written =
+        |flags: PropertyFlags| flags.contains(PropertyFlags::ENUMERABLE) && !flags.is_accessor();
     let mut members = Vec::new();
     if header.shape == ShapeId::DICT {
         let dict = heap
