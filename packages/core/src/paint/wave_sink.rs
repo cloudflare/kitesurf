@@ -17,13 +17,14 @@ use peniko::{
 };
 use wave_dom::NodeId;
 use wave_layout::geometry::PhysicalRect;
+use wave_layout::style_extract::{extract_box_style, FontFamilyEntry};
 use wave_paint::borders_shadows::{build_contour_path, build_contour_path_elliptical, CornerShape};
 use wave_paint::{
-    BlendModeKind, BoxShadowParams, CanvasResource, ClipShape, FilterOp, GradientSpace,
-    GradientStop, ImageResource, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintResourceProvider,
-    PaintSink, ReplacedResource, Rgba8, SvgResource,
+    BlendModeKind, BoxShadowParams, CanvasResource, ClipShape, FilterOp, GlyphRunStyle,
+    GradientSpace, GradientStop, ImageResource, PaintGlyph, PaintGlyphRun, PaintPartKind,
+    PaintResourceProvider, PaintSink, ReplacedResource, Rgba8, SvgResource,
 };
-use wave_text::fonts::{FontId, FontStyle, GenericFamily};
+use wave_text::fonts::{FontFamilyRef, FontId, FontStyle, GenericFamily};
 use wave_text::shape::{ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
 
 use crate::paint::scene_record::RecordingScene;
@@ -34,6 +35,7 @@ const DEFAULT_FORM_FONT_SIZE: f32 = 16.0;
 const MAX_PATTERN_DEPTH: usize = 16;
 const MAX_PATTERN_TILES: usize = 4096;
 const ISOLATION_ALPHA: f32 = 1.0 - f32::EPSILON;
+const SYNTHETIC_OBLIQUE_SKEW: f64 = 0.249_328_052_466_949_5;
 
 enum ResolvedClip {
     Rect(Rect),
@@ -138,6 +140,28 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
             CoreImageData::Raster { .. } => None,
         }
     }
+
+    fn synthetic_oblique(&self, node: NodeId, weight: f32, style: FontStyle, stretch: f32) -> bool {
+        self.doc
+            .dom
+            .with_computed_style(node, |cv| {
+                let box_style = extract_box_style(cv);
+                let families: Vec<FontFamilyRef<'_>> = box_style
+                    .font_families
+                    .iter()
+                    .map(|family| match family {
+                        FontFamilyEntry::Named(name) => FontFamilyRef::Named(name.as_ref()),
+                        FontFamilyEntry::Generic(generic) => FontFamilyRef::Generic(*generic),
+                    })
+                    .collect();
+                self.doc
+                    .text
+                    .fonts
+                    .resolve_ordered_detailed(&families, weight, style, stretch, None)
+                    .is_some_and(|resolved| resolved.synthetic_oblique)
+            })
+            .unwrap_or(false)
+    }
 }
 
 /// Bridges `wave_paint` sink calls onto `RecordingScene` ops.
@@ -151,6 +175,7 @@ pub(crate) struct WaveRecordingSink<'a> {
     shaped: ShapedBuffer,
     form_glyphs: Vec<PaintGlyph>,
     text_hint: Option<String>,
+    glyph_run_style: Option<GlyphRunStyle>,
     gradient_space: ColorSpaceTag,
     pattern_stack: Vec<usize>,
 }
@@ -168,6 +193,7 @@ impl<'a> WaveRecordingSink<'a> {
             shaped: ShapedBuffer::default(),
             form_glyphs: Vec::new(),
             text_hint: None,
+            glyph_run_style: None,
             gradient_space: ColorSpaceTag::Srgb,
             pattern_stack: Vec::new(),
         }
@@ -330,11 +356,16 @@ impl<'a> WaveRecordingSink<'a> {
         if !path.is_visible() {
             return;
         }
-        let path_affine = base * usvg_transform(path.abs_transform());
-        let bez = usvg_path_to_bez(path.data());
+        let mut bez = usvg_path_to_bez(path.data());
         if bez.elements().is_empty() {
             return;
         }
+        let path_affine = base * usvg_transform(path.abs_transform());
+        // KSC0 paths quantize to 1/8 px before the transform; scale tiny
+        // viewBox coordinates up first and compensate in the transform.
+        let scale = svg_coordinate_scale(path_affine);
+        bez.apply_affine(Affine::scale(scale));
+        let path_affine = path_affine * Affine::scale(1.0 / scale);
         let aa = if path.rendering_mode().use_shape_antialiasing() {
             AntiAliasing::Enabled
         } else {
@@ -342,11 +373,11 @@ impl<'a> WaveRecordingSink<'a> {
         };
         let fill_first = matches!(path.paint_order(), usvg::PaintOrder::FillAndStroke);
         if fill_first {
-            self.paint_svg_fill(path, &bez, path_affine, aa);
-            self.paint_svg_stroke(path, &bez, path_affine, aa);
+            self.paint_svg_fill(path, &bez, path_affine, scale, aa);
+            self.paint_svg_stroke(path, &bez, path_affine, scale, aa);
         } else {
-            self.paint_svg_stroke(path, &bez, path_affine, aa);
-            self.paint_svg_fill(path, &bez, path_affine, aa);
+            self.paint_svg_stroke(path, &bez, path_affine, scale, aa);
+            self.paint_svg_fill(path, &bez, path_affine, scale, aa);
         }
     }
 
@@ -355,18 +386,20 @@ impl<'a> WaveRecordingSink<'a> {
         path: &usvg::Path,
         bez: &BezPath,
         affine: Affine,
+        scale: f64,
         aa: AntiAliasing,
     ) {
         let Some(fill) = path.fill() else {
             return;
         };
         if let usvg::Paint::Pattern(pattern) = fill.paint() {
-            self.paint_svg_pattern_fill(fill, pattern, bez, affine);
+            self.paint_svg_pattern_fill(fill, pattern, bez, affine, scale);
             return;
         }
         let Some((brush, brush_transform)) = svg_brush(fill.paint(), fill.opacity().get()) else {
             return;
         };
+        let brush_transform = brush_transform.map(|t| Affine::scale(scale) * t);
         let rule = match fill.rule() {
             usvg::FillRule::NonZero => Fill::NonZero,
             usvg::FillRule::EvenOdd => Fill::EvenOdd,
@@ -383,6 +416,7 @@ impl<'a> WaveRecordingSink<'a> {
         pattern: &Arc<usvg::Pattern>,
         bez: &BezPath,
         affine: Affine,
+        scale: f64,
     ) {
         let key = Arc::as_ptr(pattern) as usize;
         if self.pattern_stack.len() >= MAX_PATTERN_DEPTH || self.pattern_stack.contains(&key) {
@@ -394,7 +428,7 @@ impl<'a> WaveRecordingSink<'a> {
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
             return;
         }
-        let pattern_transform = usvg_transform(pattern.transform());
+        let pattern_transform = Affine::scale(scale) * usvg_transform(pattern.transform());
         let grid = pattern_transform
             .inverse()
             .transform_rect_bbox(bez.bounding_box());
@@ -449,6 +483,7 @@ impl<'a> WaveRecordingSink<'a> {
         path: &usvg::Path,
         bez: &BezPath,
         affine: Affine,
+        scale: f64,
         aa: AntiAliasing,
     ) {
         let Some(stroke) = path.stroke() else {
@@ -458,7 +493,8 @@ impl<'a> WaveRecordingSink<'a> {
         else {
             return;
         };
-        let mut style = Stroke::new(f64::from(stroke.width().get()))
+        let brush_transform = brush_transform.map(|t| Affine::scale(scale) * t);
+        let mut style = Stroke::new(f64::from(stroke.width().get()) * scale)
             .with_miter_limit(f64::from(stroke.miterlimit().get()))
             .with_caps(match stroke.linecap() {
                 usvg::LineCap::Butt => kurbo::Cap::Butt,
@@ -472,8 +508,8 @@ impl<'a> WaveRecordingSink<'a> {
             });
         if let Some(dashes) = stroke.dasharray() {
             style = style.with_dashes(
-                f64::from(stroke.dashoffset()),
-                dashes.iter().map(|d| f64::from(*d)),
+                f64::from(stroke.dashoffset()) * scale,
+                dashes.iter().map(|d| f64::from(*d) * scale),
             );
         }
         let brush_ref = BrushRef::from(&brush);
@@ -635,6 +671,16 @@ impl<'a> WaveRecordingSink<'a> {
         };
         let font = FontData::new(blob.clone(), face_index);
         let transform = self.current_transform();
+        let style = self.glyph_run_style.unwrap_or_default();
+        let weight = if style.weight.is_finite() && style.weight > 0.0 {
+            style.weight
+        } else {
+            400.0
+        };
+        let normalized = doc.text.fonts.normalized_coords(font_id, weight, None);
+        let glyph_transform = style
+            .synthetic_oblique
+            .then(|| Affine::skew(SYNTHETIC_OBLIQUE_SKEW, 0.0));
         if let Some(text) = self.text_hint.take() {
             if self.scene.wants_glyph_text() {
                 let ranges: Vec<std::ops::Range<usize>> = run
@@ -654,13 +700,13 @@ impl<'a> WaveRecordingSink<'a> {
             &font,
             run.font_size_px,
             GlyphPixelSnap::Hinted,
-            &[],
+            &normalized,
             Vec2::ZERO,
             Fill::NonZero,
             to_peniko_color(run.color),
             1.0,
             transform,
-            None,
+            glyph_transform,
             glyphs,
             AntiAliasing::Enabled,
         );
@@ -987,6 +1033,10 @@ impl PaintSink for WaveRecordingSink<'_> {
         self.text_hint = None;
     }
 
+    fn set_glyph_run_style(&mut self, style: Option<GlyphRunStyle>) {
+        self.glyph_run_style = style;
+    }
+
     fn draw_form_control_text(&mut self, rect: PhysicalRect, text: &str, color: Rgba8) {
         if text.is_empty() {
             return;
@@ -1285,6 +1335,16 @@ fn find_svg_by_hash(doc: &WaveDoc, hash: u64) -> Option<&usvg::Tree> {
         }
     }
     None
+}
+
+fn svg_coordinate_scale(affine: Affine) -> f64 {
+    let c = affine.as_coeffs();
+    let scale = c[0].hypot(c[1]).max(c[2].hypot(c[3]));
+    if scale.is_finite() && scale > 1.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 fn usvg_transform(transform: usvg::Transform) -> Affine {

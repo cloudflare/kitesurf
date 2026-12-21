@@ -671,8 +671,13 @@ fn wave_damage_summary(doc: &mut WaveDoc, fan: &mut DamageFanout) -> DamageSumma
             summary.layout_overflow = changed_overflow;
         }
     } else if flags.contains(Damage::PAINT) {
-        summary.paint_nodes = ids;
-        summary.paint_overflow = overflow;
+        if changed_ids.is_empty() {
+            summary.paint_nodes = ids;
+            summary.paint_overflow = overflow;
+        } else {
+            summary.paint_nodes = changed_ids;
+            summary.paint_overflow = changed_overflow;
+        }
     }
     summary
 }

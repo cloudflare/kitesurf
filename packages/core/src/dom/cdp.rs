@@ -489,12 +489,20 @@ fn descend(doc: &Document, stack: &mut Vec<WalkFrame>, subtree: Subtree) -> Opti
     }
 }
 
+fn is_document_doctype_child(doc: &Document, parent: NodeId, child: NodeId) -> bool {
+    doc.links(parent)
+        .is_some_and(|links| links.kind == NodeKind::Document)
+        && doc
+            .links(child)
+            .is_some_and(|links| links.kind == NodeKind::DocumentType)
+}
+
 /// Advances `frame` past missing children and returns the next live one.
 fn take_next_live_child(doc: &Document, parent: NodeId, frame: &mut WalkFrame) -> Option<NodeId> {
     loop {
         let child = doc.child_at(parent, frame.next_child)?;
         frame.next_child += 1;
-        if doc.links(child).is_some() {
+        if doc.links(child).is_some() && !is_document_doctype_child(doc, parent, child) {
             return Some(child);
         }
     }
@@ -508,7 +516,7 @@ fn live_shadow_root(doc: &Document, id: NodeId) -> Option<NodeId> {
 fn live_child_count(doc: &Document, id: NodeId) -> usize {
     doc.children(id)
         .into_iter()
-        .filter(|&child| doc.links(child).is_some())
+        .filter(|&child| doc.links(child).is_some() && !is_document_doctype_child(doc, id, child))
         .count()
 }
 
@@ -867,7 +875,7 @@ pub(crate) fn describe_node(
         attribute_namespaces: None,
     });
 
-    let child_node_count = doc.child_count(id) as u32;
+    let child_node_count = live_child_count(doc, id) as u32;
     let children =
         subtree.and_then(|subtree| describe_children(doc, id, base_url, subtree, node_handles));
     let shadow_root =
@@ -923,6 +931,9 @@ fn describe_children(
     let children = doc.children(node_id);
     let mut out = Vec::with_capacity(children.len());
     for child in children {
+        if is_document_doctype_child(doc, node_id, child) {
+            continue;
+        }
         if let Some(described) = describe_node(doc, child, base_url, Some(below), node_handles) {
             out.push(described);
         }

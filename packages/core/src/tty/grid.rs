@@ -861,7 +861,7 @@ impl SceneVisitor for TtyGrid {
             start_y_q3 as f32 / Q3_UNITS_PER_PIXEL,
         );
         let row = ((by - BASELINE_ASCENT_FRAC * font_size) / self.cell_h).round() as isize;
-        let col0 = (bx / self.cell_w).round() as isize;
+        let col0 = (bx / self.cell_w).floor() as isize;
         let fg = [rgba.0, rgba.1, rgba.2];
         let bold = normalized_coords
             .first()

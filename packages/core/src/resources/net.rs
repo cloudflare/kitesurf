@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use url::Url;
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 use wave_text::fonts::FontFaceDescriptors;
 
@@ -17,6 +18,7 @@ use crate::resources::fonts::strip_fetched_font_for_session;
 
 const MAX_RESOURCE_EXTENSION_BYTES: usize = 8;
 
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 extern "C" {
     /// Request IDs and resource labels are consumed by PageScript's fetch bridge.
@@ -281,7 +283,10 @@ impl KitesurfNetProvider {
         }
 
         let cors_mode = cors_mode_from_content_type(&request);
+        #[cfg(target_arch = "wasm32")]
         js_fetch_resource(id, &url, kind, cors_mode);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = cors_mode;
     }
 
     fn record_sync_data_delivery(&self, url: String, kind: &str) {

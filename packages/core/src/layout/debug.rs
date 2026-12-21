@@ -8,8 +8,12 @@ use std::fmt::Write as _;
 
 use wasm_bindgen::prelude::*;
 use wave_dom::{Document, NodeId, NodeKind};
-use wave_layout::fragment::{FragmentTree, LineBox, LineItem};
+use wave_layout::box_tree::BoxTree;
+use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
+use wave_layout::geometry::PhysicalRect;
 use wave_layout::query;
+use wave_layout::style_extract::{BoxStyle, OverflowMode, PositionKind};
+use wave_layout::BoxId;
 
 use crate::layout::geometry::{bounding_rect_for_node, bounding_rect_for_node_with_scroll};
 use crate::DomHandle;
@@ -44,80 +48,47 @@ fn node_display(styles: &style::properties::ComputedValues) -> String {
     format!("{:?}", *styles.get_display())
 }
 
-fn debug_write_line_items(
-    handle: &DomHandle,
-    doc: &Document,
+fn inline_span_fragments(
     tree: &FragmentTree,
-    line: &LineBox,
-    out: &mut String,
-) {
-    for item in tree.line_items(line) {
-        match item {
-            LineItem::TextRun {
-                node_id,
-                x,
-                y,
-                width,
-                source_start,
-                source_end,
+    fragment: &Fragment,
+) -> Vec<(usize, NodeId, PhysicalRect)> {
+    let mut out = Vec::new();
+    for (line_index, line) in tree.lines_for(fragment).iter().enumerate() {
+        for item in tree.line_items(line) {
+            let LineItem::InlineBoxDecoration {
+                node_id: Some(node_id),
+                rect,
                 ..
-            } => {
-                let ext = node_id.map(|id| handle.external_node_id(id)).unwrap_or(0);
-                let text = node_id.and_then(|id| doc.text(id)).unwrap_or("");
-                let _ = writeln!(
-                    out,
-                    "    text node #{}: x={:.2}, y={:.2}, width={:.2}, range={}..{}, text={:?}",
-                    ext, x, y, width, source_start, source_end, text,
-                );
-            }
-            LineItem::InlineBoxDecoration { node_id, rect, .. } => {
-                let ext = node_id.map(|id| handle.external_node_id(id)).unwrap_or(0);
-                let _ = writeln!(
-                    out,
-                    "    inline-box node #{}: ({:.2}, {:.2}) {:.2}x{:.2}",
-                    ext, rect.x, rect.y, rect.width, rect.height,
-                );
-            }
-            LineItem::AtomicBox { fragment_id, x, y } => {
-                let ext = tree
-                    .get(*fragment_id)
-                    .and_then(|fragment| fragment.node_id)
-                    .map(|id| handle.external_node_id(id))
-                    .unwrap_or(0);
-                let _ = writeln!(
-                    out,
-                    "    atomic fragment #{} node #{}: x={:.2}, y={:.2}",
-                    fragment_id.index(),
-                    ext,
-                    x,
-                    y,
-                );
-            }
+            } = item
+            else {
+                continue;
+            };
+            out.push((line_index, *node_id, *rect));
         }
     }
+    out
 }
 
-#[cfg(test)]
-fn collect_atomic_children(
-    handle: &DomHandle,
-    tree: &FragmentTree,
-    fragment: &wave_layout::fragment::Fragment,
-    out: &mut Vec<u32>,
-) {
-    for line in tree.lines_for(fragment) {
-        for item in tree.line_items(line) {
-            let LineItem::AtomicBox { fragment_id, .. } = item else {
-                continue;
-            };
-            let Some(child_node) = tree.get(*fragment_id).and_then(|f| f.node_id) else {
-                continue;
-            };
-            let ext = handle.external_node_id(child_node);
-            if !out.contains(&ext) {
-                out.push(ext);
+fn line_item_bounds(tree: &FragmentTree, line: &LineBox) -> Option<(f32, f32)> {
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    for item in tree.line_items(line) {
+        match item {
+            LineItem::TextRun { x, width, .. } => {
+                min_x = min_x.min(*x);
+                max_x = max_x.max(*x + *width);
+            }
+            LineItem::InlineBoxDecoration { rect, .. } => {
+                min_x = min_x.min(rect.x);
+                max_x = max_x.max(rect.x + rect.width);
+            }
+            LineItem::AtomicBox { x, .. } => {
+                min_x = min_x.min(*x);
+                max_x = max_x.max(*x);
             }
         }
     }
+    (min_x <= max_x).then_some((min_x, max_x))
 }
 
 #[wasm_bindgen]
@@ -343,28 +314,31 @@ impl DomHandle {
         let tree = doc.layout.fragments();
         let mut out = String::new();
         for (nid, _) in doc.iter_nodes() {
-            let tag = doc
-                .element(nid)
-                .map_or_else(String::new, |element| element.local_name.to_string());
+            let Some(element) = doc.element(nid) else {
+                continue;
+            };
+            let tag = element.local_name.to_string();
             for &frag_id in tree.fragments_for_node(nid) {
                 let Some(fragment) = tree.get(frag_id) else {
                     continue;
                 };
+                let border = fragment.border(tree);
+                let padding = fragment.padding(tree);
+                let content_left = border.left + padding.left;
                 for (idx, line) in tree.lines_for(fragment).iter().enumerate() {
-                    let rect = line.rect;
+                    let (min_x, max_x) =
+                        line_item_bounds(tree, line).unwrap_or((line.rect.x, line.rect.x));
+                    let offset = min_x - line.rect.x;
+                    let inline_min_coord = line.rect.x - content_left;
                     let _ = writeln!(
                         out,
-                        "node #{} <{}> line#{}: x={:.2}, y={:.2}, width={:.2}, height={:.2}, baseline={:.2}, ascent={:.2}, descent={:.2}",
+                        "node #{} <{}> line#{}: offset={:.2}, inline_min_coord={:.2}, advance={:.2}",
                         self.external_node_id(nid),
                         tag,
                         idx,
-                        rect.x,
-                        rect.y,
-                        rect.width,
-                        rect.height,
-                        line.baseline,
-                        line.ascent,
-                        line.descent,
+                        offset,
+                        inline_min_coord,
+                        max_x - min_x,
                     );
                 }
             }
@@ -396,7 +370,7 @@ impl DomHandle {
                             _ => "None",
                         }
                     }
-                    _ => "Some",
+                    _ => continue,
                 };
                 states.push(state);
             }
@@ -420,9 +394,10 @@ impl DomHandle {
         let tree = doc.layout.fragments();
         let mut out = String::new();
         for (nid, _) in doc.iter_nodes() {
-            let tag = doc
-                .element(nid)
-                .map_or_else(String::new, |element| element.local_name.to_string());
+            let Some(element) = doc.element(nid) else {
+                continue;
+            };
+            let tag = element.local_name.to_string();
             for &frag_id in tree.fragments_for_node(nid) {
                 let Some(fragment) = tree.get(frag_id) else {
                     continue;
@@ -440,9 +415,10 @@ impl DomHandle {
                     |styles| format!("{:?}", *styles.get_text_align()),
                 );
                 let text = doc.text_content(nid);
+                let frags = inline_span_fragments(tree, fragment);
                 let _ = writeln!(
                     out,
-                    "node #{} <{}> @ ({:.1}, {:.1}) {:.1}x{:.1}: display={}, text-align={}, {} line(s), text={:?}",
+                    "node #{} <{}> @ ({:.1}, {:.1}) {:.1}x{:.1}: display={}, text-align={}, {} fragment(s), text={:?}",
                     self.external_node_id(nid),
                     tag,
                     rect.x,
@@ -451,17 +427,24 @@ impl DomHandle {
                     rect.height,
                     display,
                     text_align,
-                    lines.len(),
+                    frags.len(),
                     text,
                 );
-                for (line_idx, line) in lines.iter().enumerate() {
-                    let lr = line.rect;
+                for (line_index, node_id, span) in frags {
+                    let style_node_id = self.external_node_id(node_id);
+                    let style_tag = doc
+                        .element(node_id)
+                        .map_or_else(|| "?".to_string(), |element| element.local_name.to_string());
                     let _ = writeln!(
                         out,
-                        "  line#{}: x={:.2}, y={:.2}, width={:.2}, height={:.2}, baseline={:.2}",
-                        line_idx, lr.x, lr.y, lr.width, lr.height, line.baseline,
+                        "  frag: x_start={:.2}, x_end={:.2}, width={:.2}, line={}, style_node_id={} <{}>",
+                        span.x,
+                        span.x + span.width,
+                        span.width,
+                        line_index,
+                        style_node_id,
+                        style_tag,
                     );
-                    debug_write_line_items(self, &doc.dom, tree, line, &mut out);
                 }
             }
         }
@@ -479,6 +462,136 @@ impl DomHandle {
         }
         out
     }
+}
+
+#[cfg(test)]
+fn find_box_for_node(tree: &BoxTree, node: NodeId) -> Option<BoxId> {
+    let root = tree.root()?;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree.get(id).is_some_and(|b| b.node_id == Some(node)) {
+            return Some(id);
+        }
+        stack.extend(tree.children(id));
+    }
+    None
+}
+
+#[cfg(test)]
+fn is_paint_layer_root(style: &BoxStyle) -> bool {
+    style.position != PositionKind::Static
+        || !matches!(style.overflow_x, OverflowMode::Visible)
+        || !matches!(style.overflow_y, OverflowMode::Visible)
+        || style.has_contain_cb()
+}
+
+#[cfg(test)]
+fn clips_descendants(style: &BoxStyle) -> bool {
+    !matches!(style.overflow_x, OverflowMode::Visible)
+        || !matches!(style.overflow_y, OverflowMode::Visible)
+        || style.has_contain_cb()
+}
+
+#[cfg(test)]
+fn containing_block_node(tree: &FragmentTree, boxes: &BoxTree, child: NodeId) -> Option<NodeId> {
+    let frag_id = *tree.fragments_for_node(child).first()?;
+    let parent_id = tree.get(frag_id)?.parent?;
+    let parent = tree.get(parent_id)?;
+    parent
+        .node_id
+        .or_else(|| boxes.get(parent.box_id).and_then(|b| b.node_id))
+}
+
+#[cfg(test)]
+fn containing_block_is_next_layer_root(boxes: &BoxTree, flow_box: BoxId, cb: NodeId) -> bool {
+    let mut current = boxes.get(flow_box).and_then(|b| b.parent);
+    while let Some(box_id) = current {
+        let Some(node) = boxes.get(box_id) else {
+            return false;
+        };
+        if node.node_id == Some(cb) {
+            return true;
+        }
+        let Some(style) = boxes.style(box_id) else {
+            return false;
+        };
+        if is_paint_layer_root(style) || style.creates_stacking_context(false) {
+            return false;
+        }
+        current = node.parent;
+    }
+    false
+}
+
+#[cfg(test)]
+fn clipped_below(boxes: &BoxTree, flow_box: BoxId, cb: NodeId) -> bool {
+    let mut current = boxes.get(flow_box).and_then(|b| b.parent);
+    for _ in 0..512 {
+        let Some(box_id) = current else {
+            return true;
+        };
+        let Some(node) = boxes.get(box_id) else {
+            return true;
+        };
+        if node.node_id == Some(cb) {
+            return false;
+        }
+        if boxes.style(box_id).is_some_and(clips_descendants) {
+            return true;
+        }
+        current = node.parent;
+    }
+    true
+}
+
+#[cfg(test)]
+fn is_rehomed_paint_child(
+    boxes: &BoxTree,
+    tree: &FragmentTree,
+    flow_node: NodeId,
+    flow_box: BoxId,
+    child_box: BoxId,
+) -> bool {
+    let Some(child_node) = boxes.get(child_box).and_then(|b| b.node_id) else {
+        return false;
+    };
+    let Some(style) = boxes.style(child_box) else {
+        return false;
+    };
+    if !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) {
+        return false;
+    }
+    if style.z_index.unwrap_or(0) != 0 {
+        return false;
+    }
+    let Some(cb) = containing_block_node(tree, boxes, child_node) else {
+        return false;
+    };
+    if cb == flow_node {
+        return false;
+    }
+    if style.position == PositionKind::Fixed && clipped_below(boxes, flow_box, cb) {
+        return false;
+    }
+    let flow_is_layer = boxes
+        .style(flow_box)
+        .is_some_and(|flow| is_paint_layer_root(flow) || flow.creates_stacking_context(false));
+    if flow_is_layer {
+        return true;
+    }
+    !containing_block_is_next_layer_root(boxes, flow_box, cb)
+}
+
+#[cfg(test)]
+fn is_dom_descendant(doc: &Document, node: NodeId, root: NodeId) -> bool {
+    let mut current = doc.links(node).and_then(|links| links.parent);
+    while let Some(parent) = current {
+        if parent == root {
+            return true;
+        }
+        current = doc.links(parent).and_then(|links| links.parent);
+    }
+    false
 }
 
 #[cfg(test)]
@@ -548,25 +661,51 @@ impl DomHandle {
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return Vec::new();
         };
-        let doc = match self.doc.try_borrow() {
-            Ok(doc) => doc,
-            Err(_) => return Vec::new(),
-        };
-        let tree = doc.layout.fragments();
-        let Some(frag_id) = tree.fragments_for_node(node_id).first().copied() else {
+        let Ok(doc) = self.doc.try_borrow() else {
             return Vec::new();
         };
+        let boxes = doc.layout.boxes();
         let mut children = Vec::new();
-        for child in tree.children(frag_id) {
-            if let Some(child_node) = tree.get(child).and_then(|f| f.node_id) {
+        if let Some(box_id) = find_box_for_node(boxes, node_id) {
+            for child in boxes.children(box_id) {
+                let Some(child_node) = boxes.get(child).and_then(|b| b.node_id) else {
+                    continue;
+                };
                 let ext = self.external_node_id(child_node);
                 if !children.contains(&ext) {
                     children.push(ext);
                 }
             }
+            return children;
         }
-        if let Some(fragment) = tree.get(frag_id) {
-            collect_atomic_children(self, tree, fragment, &mut children);
+        let Some(root) = boxes.root() else {
+            return children;
+        };
+        let mut stack = vec![root];
+        while let Some(box_id) = stack.pop() {
+            let mut kids: Vec<BoxId> = boxes.children(box_id).collect();
+            kids.reverse();
+            stack.extend(kids);
+            let Some(node) = boxes.get(box_id) else {
+                continue;
+            };
+            let Some(child_node) = node.node_id else {
+                continue;
+            };
+            if !is_dom_descendant(&doc, child_node, node_id) {
+                continue;
+            }
+            let parent_node = node
+                .parent
+                .and_then(|parent| boxes.get(parent))
+                .and_then(|parent| parent.node_id);
+            if parent_node.is_some_and(|parent| is_dom_descendant(&doc, parent, node_id)) {
+                continue;
+            }
+            let ext = self.external_node_id(child_node);
+            if !children.contains(&ext) {
+                children.push(ext);
+            }
         }
         children
     }
@@ -595,12 +734,71 @@ impl DomHandle {
         false
     }
 
-    pub fn test_rehomed_paint_children(&self, _node_id: u32) -> Vec<u32> {
-        Vec::new()
+    pub fn test_rehomed_paint_children(&self, node_id: u32) -> Vec<u32> {
+        let Some(node_id) = self.resolve_node_id(node_id) else {
+            return Vec::new();
+        };
+        let Ok(doc) = self.doc.try_borrow() else {
+            return Vec::new();
+        };
+        let boxes = doc.layout.boxes();
+        let tree = doc.layout.fragments();
+        let Some(flow_box) = find_box_for_node(boxes, node_id) else {
+            return Vec::new();
+        };
+        let mut children = Vec::new();
+        for child_box in boxes.children(flow_box) {
+            if !is_rehomed_paint_child(boxes, tree, node_id, flow_box, child_box) {
+                continue;
+            }
+            let Some(child_node) = boxes.get(child_box).and_then(|b| b.node_id) else {
+                continue;
+            };
+            let ext = self.external_node_id(child_node);
+            if !children.contains(&ext) {
+                children.push(ext);
+            }
+        }
+        children
     }
 
-    pub fn test_rehomed_reach(&self, _node_id: u32) -> Option<(f32, f32, f32, f32)> {
-        None
+    pub fn test_rehomed_reach(&self, node_id: u32) -> Option<(f32, f32, f32, f32)> {
+        let children = self.test_rehomed_paint_children(node_id);
+        if children.is_empty() {
+            return None;
+        }
+        let doc = self.doc.try_borrow().ok()?;
+        let tree = doc.layout.fragments();
+        let mut reach: Option<(f32, f32, f32, f32)> = None;
+        for external in children {
+            let Some(node) = self.resolve_node_id(external) else {
+                continue;
+            };
+            let Some(&frag_id) = tree.fragments_for_node(node).first() else {
+                continue;
+            };
+            let Some(fragment) = tree.get(frag_id) else {
+                continue;
+            };
+            let origin = query::doc_position(tree, frag_id).unwrap_or_default();
+            let rect = fragment.border_rect;
+            let next = (
+                origin.x + rect.x,
+                origin.y + rect.y,
+                origin.x + rect.x + rect.width,
+                origin.y + rect.y + rect.height,
+            );
+            reach = Some(match reach {
+                None => next,
+                Some(current) => (
+                    current.0.min(next.0),
+                    current.1.min(next.1),
+                    current.2.max(next.2),
+                    current.3.max(next.3),
+                ),
+            });
+        }
+        reach
     }
 
     pub fn test_get_inline_aware_rect(&self, node_id: u32) -> (f32, f32, f32, f32) {

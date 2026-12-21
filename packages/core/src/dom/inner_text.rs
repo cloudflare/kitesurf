@@ -205,7 +205,10 @@ fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>) {
             .element(cid)
             .map(|e| e.local_name.clone())
             .unwrap_or_else(|| local_name!("div"));
-        if name == local_name!("option") || name == local_name!("optgroup") {
+        if name == local_name!("select")
+            || name == local_name!("option")
+            || name == local_name!("optgroup")
+        {
             out.push(Item::Required(1));
             collect_children(doc, cid, child_ctx, out);
             out.push(Item::Required(1));

@@ -1030,6 +1030,8 @@ impl WaveDoc {
     pub fn fonts_upgraded(&mut self) {
         self.pending_font_invalidation = true;
         self.text.fonts = crate::resources::fonts::clone_wave_font_registry();
+        self.text.release_scratch();
+        self.layout.release_scratch();
         let root = self.dom.root();
         self.dom
             .set_restyle_hint(root, RestyleHint::restyle_subtree());
@@ -1991,14 +1993,17 @@ fn preferred_font_source(source_list: &SourceList) -> Option<String> {
         let Source::Url(url_source) = source else {
             continue;
         };
-        let Some(url) = url_source.url.url() else {
-            continue;
+        let resolved = url_source.url.url().map(|url| url.as_ref().clone());
+        let url = match &resolved {
+            Some(url) => url.to_string(),
+            None => {
+                let Some(raw) = font_source_original(&url_source.url) else {
+                    continue;
+                };
+                raw
+            }
         };
-        let format = match &url_source.format_hint {
-            Some(FontFaceSourceFormat::Keyword(keyword)) => *keyword,
-            Some(FontFaceSourceFormat::String(text)) => font_format_from_string(text),
-            None => font_format_from_extension(url),
-        };
+        let format = font_source_format(url_source.format_hint.as_ref(), resolved.as_ref(), &url);
         let supported = matches!(
             format,
             FontFaceSourceFormatKeyword::None
@@ -2009,10 +2014,38 @@ fn preferred_font_source(source_list: &SourceList) -> Option<String> {
                 | FontFaceSourceFormatKeyword::Woff2
         );
         if supported {
-            return Some(url.as_ref().clone().to_string());
+            return Some(url);
         }
     }
     None
+}
+
+fn font_source_format(
+    hint: Option<&FontFaceSourceFormat>,
+    resolved: Option<&Url>,
+    raw: &str,
+) -> FontFaceSourceFormatKeyword {
+    match hint {
+        Some(FontFaceSourceFormat::Keyword(keyword)) => *keyword,
+        Some(FontFaceSourceFormat::String(text)) => font_format_from_string(text),
+        None => resolved.map_or_else(|| font_format_from_path(raw), font_format_from_extension),
+    }
+}
+
+fn font_source_original(url: &style::values::specified::url::SpecifiedUrl) -> Option<String> {
+    use style_traits::ToCss as _;
+    let css = url.to_css_string();
+    let inner = css.strip_prefix("url(")?.strip_suffix(')')?.trim();
+    let unquoted = inner
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .or_else(|| {
+            inner
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix('\''))
+        })
+        .unwrap_or(inner);
+    (!unquoted.is_empty()).then(|| unquoted.to_string())
 }
 
 fn font_format_from_string(format: &str) -> FontFaceSourceFormatKeyword {
@@ -2032,7 +2065,12 @@ fn font_format_from_string(format: &str) -> FontFaceSourceFormatKeyword {
 }
 
 fn font_format_from_extension(url: &Url) -> FontFaceSourceFormatKeyword {
-    let file_name = url.path().rsplit('/').next().unwrap_or_default();
+    font_format_from_path(url.path())
+}
+
+fn font_format_from_path(path: &str) -> FontFaceSourceFormatKeyword {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let file_name = path.rsplit('/').next().unwrap_or_default();
     let Some((_, extension)) = file_name.rsplit_once('.') else {
         return FontFaceSourceFormatKeyword::None;
     };
