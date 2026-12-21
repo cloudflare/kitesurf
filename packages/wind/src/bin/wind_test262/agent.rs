@@ -15,99 +15,26 @@ use rustc_hash::FxHashMap;
 use wind::builtins::promise::drain_microtasks;
 use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
-use wind::module::runtime::ModuleRuntime;
 use wind::realm::Realm;
-use wind::value::{ObjectId, ShapeId, Value};
+use wind::value::{ShapeId, Value};
 use wind::vm::{NativeFnPtr, Vm, get_element, get_property, set_element};
 use wind::SlabClass;
 
-use crate::realms::{FsModuleLoader, RealmHost, arg, js_string, string_arg, value_text};
+use crate::realms::{RealmHost, arg, js_string, string_arg, value_text};
 
-const MICROTASK_STEPS: usize = 1024;
+pub use crate::module_session::{
+    begin_module_session, clear_module_session, host_import_dynamic, run_jobs,
+    set_original_promise, start_module_entry, take_entry_outcome,
+};
+
+pub(super) const MICROTASK_STEPS: usize = 1024;
 
 thread_local! {
-    static MODULE_SESSION: RefCell<Option<ModuleSession>> = const { RefCell::new(None) };
     static STORE: RefCell<Option<Arc<AgentShared>>> = const { RefCell::new(None) };
     static SAB_IDS: RefCell<FxHashMap<u32, u32>> = RefCell::new(FxHashMap::default());
     static THREAD_SENDERS: RefCell<Vec<Sender<BroadcastMsg>>> = const { RefCell::new(Vec::new()) };
     static IN_AGENT_THREAD: Cell<bool> = const { Cell::new(false) };
     static AGENT_LEFT: Cell<bool> = const { Cell::new(false) };
-    static ORIGINAL_PROMISE: Cell<Option<Value>> = const { Cell::new(None) };
-}
-
-/// Records the realm's intrinsic `Promise` for source-text dynamic import.
-pub fn set_original_promise(value: Value) {
-    ORIGINAL_PROMISE.with(|slot| slot.set(Some(value)));
-}
-
-struct ModuleSession {
-    runtime: ModuleRuntime,
-    loader: FsModuleLoader,
-}
-
-/// Starts a fresh per-test script module session rooted at `entry_url`.
-pub fn begin_module_session(entry_url: String, entry_source: String) {
-    MODULE_SESSION.with(|cell| {
-        *cell.borrow_mut() = Some(ModuleSession {
-            runtime: ModuleRuntime::new(),
-            loader: FsModuleLoader {
-                entry_url,
-                entry_source,
-            },
-        });
-    });
-}
-
-/// Drops any script module session left for the current test.
-pub fn clear_module_session() {
-    MODULE_SESSION.with(|cell| *cell.borrow_mut() = None);
-}
-
-/// Evaluates `import(specifier, options)` for script-mode code.
-pub fn host_import_dynamic(vm: &mut Vm, spec: Value, opts: Value) -> Result<ObjectId, JsError> {
-    let session = MODULE_SESSION.with(|cell| cell.borrow_mut().take());
-    let Some(mut session) = session else {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "module resolution is not available",
-        ));
-    };
-    let placeholder = Vm::new();
-    let taken = std::mem::replace(vm, placeholder);
-    let intrinsics = taken.intrinsics;
-    let mut realm = Realm {
-        vm: taken,
-        intrinsics,
-    };
-    let referrer = session.loader.entry_url.clone();
-    let promise_atom = realm.vm.atoms.intern("Promise");
-    let saved_promise = realm.vm.global_binding(promise_atom);
-    if let Some(original) = ORIGINAL_PROMISE.with(|slot| slot.get()) {
-        realm.vm.declare_global(promise_atom, original, true);
-    }
-    let saved_exec = crate::realms::suspend_exec_state(&mut realm.vm);
-    let result = session.runtime.dynamic_import(
-        &mut realm,
-        &mut session.loader,
-        Some(&referrer),
-        spec,
-        opts,
-    );
-    crate::realms::resume_exec_state(&mut realm.vm, saved_exec);
-    if let Some(binding) = saved_promise {
-        realm
-            .vm
-            .declare_global(promise_atom, binding.value, binding.defined);
-    }
-    *vm = realm.vm;
-    MODULE_SESSION.with(|cell| *cell.borrow_mut() = Some(session));
-    let value = result?;
-    value.as_object().ok_or_else(|| {
-        JsError::new(
-            ErrorKind::InternalError,
-            "dynamic import did not return a promise",
-        )
-    })
 }
 
 #[derive(Clone)]
@@ -558,7 +485,7 @@ fn sleep_native(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let _ = drain_microtasks(vm, host, MICROTASK_STEPS);
-    let ms = to_f64(arg(args, 0)).max(0.0).min(1000.0);
+    let ms = to_f64(arg(args, 0)).clamp(0.0, 1000.0);
     if ms >= 1.0 {
         std::thread::sleep(Duration::from_millis(ms as u64));
     } else if ms > 0.0 {
@@ -573,7 +500,7 @@ fn pause_native(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let ms = to_f64(arg(args, 0)).max(0.0).min(1000.0);
+    let ms = to_f64(arg(args, 0)).clamp(0.0, 1000.0);
     if ms > 0.0 {
         std::thread::sleep(Duration::from_secs_f64(ms / 1000.0));
     }
@@ -685,7 +612,7 @@ fn shared_wait_native(
     let slot = arg(args, 1).as_i32().unwrap_or(0).max(0) as usize;
     let timeout_ms = to_f64(arg(args, 2));
     let timeout = if timeout_ms.is_finite() {
-        let clamped = timeout_ms.max(0.0).min(86_400_000.0);
+        let clamped = timeout_ms.clamp(0.0, 86_400_000.0);
         Some(Duration::from_secs_f64(clamped / 1000.0))
     } else {
         None

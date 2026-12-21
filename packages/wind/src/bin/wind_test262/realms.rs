@@ -238,7 +238,7 @@ struct WrapperEntry { realm: usize, target: Value, wrapper: ObjectId, constructi
 #[rustfmt::skip]
 struct RealmTable { realms: Vec<RealmState>, active: usize, thrower: Option<Value>, factory: Option<Value>, own_keys: Option<Value>, define_prop: Option<Value>, set_proto: Option<Value>, reflect_construct: Option<Value>, wrappers: Vec<WrapperEntry> }
 #[rustfmt::skip]
-thread_local! { static REALMS: RefCell<RealmTable> = RefCell::new(RealmTable { realms: Vec::new(), active: 0, thrower: None, factory: None, own_keys: None, define_prop: None, set_proto: None, reflect_construct: None, wrappers: Vec::new() }); }
+thread_local! { static REALMS: RefCell<RealmTable> = const { RefCell::new(RealmTable { realms: Vec::new(), active: 0, thrower: None, factory: None, own_keys: None, define_prop: None, set_proto: None, reflect_construct: None, wrappers: Vec::new() }) }; }
 
 #[rustfmt::skip]
 fn take_vm_realm(vm: &mut Vm) -> RealmState { RealmState { intrinsics: vm.intrinsics, globals: std::mem::take(&mut vm.globals), global_index: std::mem::take(&mut vm.global_index), global_object: vm.global_object.take() } }
@@ -388,7 +388,7 @@ impl HostHooks<Vm> for RealmHost {
     fn host_get_proto(&mut self, vm: &mut Vm, handle: HostHandle) -> Result<Option<ObjectId>, JsError> { with_target(vm, handle, |vm, _host, target| Ok(target.as_object().and_then(|id| vm.heap.proto_of(id)))) }
     fn host_set_proto(&mut self, vm: &mut Vm, handle: HostHandle, proto: Option<ObjectId>) -> Result<bool, JsError> { with_target(vm, handle, |vm, host, target| { let proto = proto.map_or(Value::NULL, Value::from_object); let helper = REALMS.with(|c| c.borrow().set_proto); let result = call_helper(vm, host, helper, &[target, proto])?; Ok(result.as_bool().unwrap_or(false)) }) }
     fn host_is_extensible(&mut self, vm: &mut Vm, handle: HostHandle) -> Result<bool, JsError> { with_target(vm, handle, |vm, _host, target| { let Some(id) = target.as_object() else { return Ok(false); }; Ok(vm.heap.header(id).flags & FLAG_EXTENSIBLE != 0) }) }
-    fn host_import_dynamic(&mut self, vm: &mut Vm, spec: Value, _referrer: Option<&str>, opts: Value) -> Result<ObjectId, JsError> { crate::agent::host_import_dynamic(vm, spec, opts) }
+    fn host_import_dynamic(&mut self, vm: &mut Vm, spec: Value, referrer: Option<&str>, opts: Value) -> Result<ObjectId, JsError> { crate::agent::host_import_dynamic(vm, spec, referrer, opts) }
     fn now_ms(&self) -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0) }
 }
 
@@ -416,11 +416,27 @@ fn sync_global_bindings(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: usize) ->
     }
     Ok(())
 }
-#[rustfmt::skip]
 fn root_exec_state(vm: &mut Vm) {
-    let mut values: Vec<Value> = vm.regs.clone(); values.extend_from_slice(&vm.handle_stack); values.extend(vm.frames.iter().map(|f| Value::from_object(f.closure)));
-    for cold in &vm.cold_frames { values.push(cold.new_target); if let Some(id) = cold.arguments_obj { values.push(Value::from_object(id)); } if let Some(id) = cold.dynamic_env { values.push(Value::from_object(id)); } if let Some(c) = &cold.pending_completion { if let PendingCompletion::Throw(v) | PendingCompletion::Return(v) = c { values.push(*v); } } }
-    for value in values { vm.native_objects.push(value); }
+    let mut values: Vec<Value> = vm.regs.clone();
+    values.extend_from_slice(&vm.handle_stack);
+    values.extend(vm.frames.iter().map(|f| Value::from_object(f.closure)));
+    for cold in &vm.cold_frames {
+        values.push(cold.new_target);
+        if let Some(id) = cold.arguments_obj {
+            values.push(Value::from_object(id));
+        }
+        if let Some(id) = cold.dynamic_env {
+            values.push(Value::from_object(id));
+        }
+        if let Some(PendingCompletion::Throw(v) | PendingCompletion::Return(v)) =
+            &cold.pending_completion
+        {
+            values.push(*v);
+        }
+    }
+    for value in values {
+        vm.native_objects.push(value);
+    }
 }
 #[rustfmt::skip]
 pub(crate) struct ExecState { frames: Vec<CallFrame>, cold: Vec<CallFrameCold>, regs: Vec<Value>, handles: Vec<Value>, open_upvals: Vec<OpenUpvalue>, open_top: u32, open_by: Vec<u32>, active: u32, pending_error: Option<JsError>, pending_throw: Option<Value> }

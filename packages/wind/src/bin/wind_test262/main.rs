@@ -5,6 +5,7 @@
 //! `wind_test262` CLI: `--eval <code>` and the Test262 JSON reporter.
 
 mod agent;
+mod module_session;
 mod realms;
 
 use std::fs;
@@ -12,17 +13,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use wind::builtins::promise::drain_microtasks;
 use wind::error::{ErrorKind, JsError};
 use wind::eval_fresh;
-use wind::module::runtime::ModuleRuntime;
 use wind::realm::Realm;
 
-use realms::{FsModuleLoader, RealmHost, install_host, normalize_path};
+use realms::{RealmHost, install_host, normalize_path};
 
 const FUEL_PER_TEST: u64 = 5_000_000;
-const MAX_MICROTASK_STEPS: usize = 4096;
-const AGENT_DRAIN_STEPS: usize = 128;
 const AGENT_DRAIN_MS: u64 = 5_000;
 
 #[derive(Default)]
@@ -303,13 +300,13 @@ fn run_script_variant(
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut result = realm.vm.eval_source(&combined, &mut host).map(|_| ());
         if result.is_ok() {
-            result = drain_microtasks(&mut realm.vm, &mut host, MAX_MICROTASK_STEPS).map(|_| ());
+            result = agent::run_jobs(&mut realm.vm, &mut host).map(|_| ());
         }
         if use_agent && is_async && result.is_ok() {
             let deadline = Instant::now() + Duration::from_millis(AGENT_DRAIN_MS);
             while result.is_ok() && !async_done_ok(&mut realm.vm) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(2));
-                result = drain_microtasks(&mut realm.vm, &mut host, AGENT_DRAIN_STEPS).map(|_| ());
+                result = agent::run_jobs(&mut realm.vm, &mut host).map(|_| ());
             }
         }
         let async_ok = if result.is_ok() && is_async {
@@ -372,17 +369,21 @@ fn run_module_variant(
     combined.push_str(prefix);
     combined.push_str(source);
     let combined = rewrite_bytes_imports(&combined);
-    let mut loader = FsModuleLoader {
-        entry_url: entry_url.clone(),
-        entry_source: combined,
-    };
+    agent::begin_module_session(entry_url, combined);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut runtime = ModuleRuntime::new();
-        let mut result = runtime
-            .load_and_evaluate(&mut realm, &mut loader, &entry_url)
-            .map(|_| ());
+        let mut result = agent::start_module_entry(&mut realm.vm, &mut host).map(|_| ());
         if result.is_ok() {
-            result = drain_microtasks(&mut realm.vm, &mut host, MAX_MICROTASK_STEPS).map(|_| ());
+            result = agent::run_jobs(&mut realm.vm, &mut host).map(|_| ());
+        }
+        if result.is_ok() {
+            result = match agent::take_entry_outcome() {
+                Some(Ok(_)) => Ok(()),
+                Some(Err(error)) => Err(error),
+                None => Err(JsError::new(
+                    ErrorKind::TypeError,
+                    "module evaluation is still waiting",
+                )),
+            };
         }
         let async_ok = if result.is_ok() && is_async {
             async_done_ok(&mut realm.vm)
@@ -392,6 +393,7 @@ fn run_module_variant(
         (result, async_ok)
     }));
     agent::finish_test();
+    agent::clear_module_session();
     match outcome {
         Err(_) => 'P',
         Ok((result, async_ok)) => classify(result, meta, async_ok),
