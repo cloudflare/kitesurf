@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 
 use wind::error::{ErrorKind, JsError};
 use wind::eval_fresh;
+use wind::module::runtime::take_thrown_value;
 use wind::realm::Realm;
+use wind::vm::{Vm, get_property};
 
-use realms::{RealmHost, install_host, normalize_path};
+use realms::{RealmHost, install_host, normalize_path, value_text};
 
 const FUEL_PER_TEST: u64 = 5_000_000;
 const AGENT_DRAIN_MS: u64 = 5_000;
@@ -236,11 +238,27 @@ fn kind_name(kind: ErrorKind) -> &'static str {
     }
 }
 
-fn matches_error(error: &JsError, expected: Option<&String>) -> bool {
+fn matches_error(vm: &mut Vm, error: &JsError, expected: Option<&String>) -> bool {
     let Some(expected) = expected else {
         return true;
     };
-    kind_name(error.kind) == expected
+    if kind_name(error.kind) == expected {
+        return true;
+    }
+    let Some(value) = take_thrown_value(vm, error) else {
+        return false;
+    };
+    vm.native_objects.push(value);
+    let mut host = RealmHost;
+    let ctor_atom = vm.atoms.intern("constructor");
+    let Ok(ctor) = get_property(vm, &mut host, value, ctor_atom) else {
+        return false;
+    };
+    let name_atom = vm.atoms.intern("name");
+    get_property(vm, &mut host, ctor, name_atom)
+        .ok()
+        .and_then(|name| value_text(vm, name))
+        .is_some_and(|name| name == *expected)
 }
 
 #[rustfmt::skip]
@@ -252,10 +270,10 @@ fn async_done_ok(vm: &mut wind::vm::Vm) -> bool {
     called && !failed
 }
 #[rustfmt::skip]
-fn classify(result: Result<(), JsError>, meta: &Meta, async_ok: bool) -> char {
+fn classify(vm: &mut Vm, result: Result<(), JsError>, meta: &Meta, async_ok: bool) -> char {
     match result {
         Ok(()) => if meta.negative { 'F' } else if async_ok { 'O' } else { 'F' },
-        Err(error) => if meta.negative && matches_error(&error, meta.negative_type.as_ref()) { 'O' } else { 'F' },
+        Err(error) => if meta.negative && matches_error(vm, &error, meta.negative_type.as_ref()) { 'O' } else { 'F' },
     }
 }
 
@@ -320,7 +338,7 @@ fn run_script_variant(
     agent::clear_module_session();
     match outcome {
         Err(_) => 'P',
-        Ok((result, async_ok)) => classify(result, meta, async_ok),
+        Ok((result, async_ok)) => classify(&mut realm.vm, result, meta, async_ok),
     }
 }
 
@@ -396,18 +414,19 @@ fn run_module_variant(
     agent::clear_module_session();
     match outcome {
         Err(_) => 'P',
-        Ok((result, async_ok)) => classify(result, meta, async_ok),
+        Ok((result, async_ok)) => classify(&mut realm.vm, result, meta, async_ok),
     }
 }
 
 #[rustfmt::skip]
 fn evaluate_case(harness: &Path, path: &Path, source: &str) -> char {
     let meta = parse_meta(source);
-    let prefix = if meta.flags.iter().any(|f| f == "raw") { String::new() } else { match harness_source(harness, &meta.includes) { Some(p) => p, None => return 'I' } };
+    let raw = meta.flags.iter().any(|f| f == "raw");
+    let prefix = if raw { String::new() } else { match harness_source(harness, &meta.includes) { Some(p) => p, None => return 'I' } };
     let is_async = meta.flags.iter().any(|f| f == "async");
     if meta.flags.iter().any(|f| f == "module") { return run_module_variant(&prefix, source, path, is_async, &meta); }
     let use_agent = meta.includes.iter().any(|i| i == "atomicsHelper.js" || i == "atomicsHelper") || source.contains("$262.agent");
-    let strict_variants: Vec<bool> = if meta.flags.iter().any(|f| f == "onlyStrict") { vec![true] } else if meta.flags.iter().any(|f| f == "noStrict") { vec![false] } else { vec![false, true] };
+    let strict_variants: Vec<bool> = if raw || meta.flags.iter().any(|f| f == "noStrict") { vec![false] } else if meta.flags.iter().any(|f| f == "onlyStrict") { vec![true] } else { vec![false, true] };
     for strict in strict_variants { let status = run_script_variant(&prefix, source, path, strict, is_async, &meta, use_agent); if status != 'O' { return status; } }
     'O'
 }
