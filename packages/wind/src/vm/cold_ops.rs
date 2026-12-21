@@ -323,6 +323,7 @@ pub(crate) fn exec_ext(
     header: u32,
     payload: u32,
 ) -> ExtOutcome {
+    vm.stats.slow("ext", (header >> 8) & 0xFF);
     *pc = instr_pc + 2;
     let op_byte = (header >> 8) as u8;
     let Some(op) = decode_extop(op_byte) else {

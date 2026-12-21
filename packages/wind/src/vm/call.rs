@@ -606,6 +606,7 @@ pub(crate) fn call_known(
     instr_pc: u32,
     resume_pc: u32,
 ) -> CallOutcome {
+    let ks = super::op_stats::describe(vm, callee); vm.stats.slow("call_known callee", ks);
     let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
         return CallOutcome::Unhandled;
     };
@@ -621,6 +622,7 @@ pub(crate) fn call_ic(
     instr_pc: u32,
     resume_pc: u32,
 ) -> CallOutcome {
+    vm.stats.slow("call_ic", 0);
     let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
         return CallOutcome::Unhandled;
     };
@@ -637,6 +639,7 @@ pub(crate) fn construct_ic(
     instr_pc: u32,
     resume_pc: u32,
 ) -> CallOutcome {
+    vm.stats.slow("construct_ic", 0);
     let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
         return CallOutcome::Unhandled;
     };
@@ -723,6 +726,9 @@ pub(crate) fn call_method_ic(
     instr_pc: u32,
     resume_pc: u32,
 ) -> CallOutcome {
+    if let Some(cache) = vm.frames.last().and_then(|f| vm.chunks.get(f.chunk)).and_then(|c| c.as_resident()).and_then(|b| b.ics.get(ic_index)).copied() { vm.stats.slow("call_method name", cache.atom.0); }
+    let base = vm.frames.last().map_or(0, |f| f.reg_base as usize); let recv = vm.regs.get(base + usize::from(a) + 1).copied().unwrap_or(Value::UNDEFINED);
+    let ks = super::op_stats::describe(vm, recv); vm.stats.slow("call_method kind", ks);
     let Some((site, frame)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
         return CallOutcome::Unhandled;
     };

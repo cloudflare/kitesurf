@@ -603,6 +603,8 @@ pub(crate) fn get_prop_ic(
     obj: Value,
     instr_pc: u32,
 ) -> OpResult {
+    let ks = super::op_stats::describe(vm, obj); vm.stats.slow("get_prop kind", ks);
+    if let Some(cache) = vm.chunks.get(chunk).and_then(|c| c.as_resident()).and_then(|b| b.ics.get(ic_index)).copied() { vm.stats.slow("get_prop name", cache.atom.0); }
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return error_outcome(
             vm,
@@ -709,6 +711,7 @@ pub(crate) fn get_global_ic(
     atom_index: u16,
     instr_pc: u32,
 ) -> OpResult {
+    vm.stats.slow("get_global", 0);
     let atom = match chunk_atom(vm, chunk, atom_index) {
         Ok(atom) => atom,
         Err(error) => return exception::raise_error(vm, instr_pc, error),
@@ -727,6 +730,7 @@ pub(crate) fn get_elem_slow(
     key_slot: Option<usize>,
     instr_pc: u32,
 ) -> OpResult {
+    let ks = super::op_stats::describe(vm, obj); vm.stats.slow("get_elem kind", ks); let kk = super::op_stats::describe(vm, key); vm.stats.slow("get_elem key", kk);
     if let Some(slot) = key_slot
         && key.is_object()
         && !obj.is_nullish()
@@ -751,6 +755,7 @@ pub(crate) fn set_elem_slow(
     value: Value,
     instr_pc: u32,
 ) -> OpResult {
+    let ks = super::op_stats::describe(vm, target); vm.stats.slow("set_elem kind", ks); let kk = super::op_stats::describe(vm, key); vm.stats.slow("set_elem key", kk);
     let strict = vm
         .frames
         .last()
@@ -785,6 +790,7 @@ pub(crate) fn set_prop_ic(
     value: Value,
     instr_pc: u32,
 ) -> OpResult {
+    let ks = super::op_stats::describe(vm, target); vm.stats.slow("set_prop kind", ks);
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return error_outcome(

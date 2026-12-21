@@ -19,6 +19,7 @@ mod ic;
 mod ic_cold;
 mod iter;
 pub(crate) mod ops;
+pub mod op_stats;
 mod private_ops;
 mod property;
 mod property_cold;
@@ -319,6 +320,7 @@ pub struct Vm {
     /// Mangled module binding atom -> (namespace global atom, export atom).
     pub live_globals: FxHashMap<Atom, (Atom, Atom)>,
     global_cache: global_cache::GlobalCache,
+    pub(crate) stats: op_stats::OpStats,
     pub open_upvals: Vec<OpenUpvalue>,
     pub open_upvals_top: u32,
     pub open_by_upval: Vec<u32>,
@@ -372,6 +374,7 @@ impl Vm {
             global_index: FxHashMap::default(),
             live_globals: FxHashMap::default(),
             global_cache: global_cache::GlobalCache::default(),
+            stats: op_stats::OpStats::default(),
             open_upvals: Vec::new(),
             open_upvals_top: 0,
             open_by_upval: Vec::new(),
@@ -624,6 +627,7 @@ impl Vm {
 
     /// Runs a full mark-sweep collection rooted at VM state.
     pub fn collect_garbage(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
+        self.stats.slow("gc", 0);
         let roots = self.collect_roots();
         crate::gc::collect(&mut self.heap, &roots, host)
     }

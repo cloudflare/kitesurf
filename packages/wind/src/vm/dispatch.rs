@@ -202,6 +202,7 @@ macro_rules! bit_arm {
         if let Some(value) = fast_bit_op(Opcode::$op, left, right) {
             $pin.set_reg($reg_base + usize::from(a), value);
         } else {
+            $vm.stats.slow("op bitwise", 0);
             let result = super::ops::bitwise_slow($vm, $host, Opcode::$op, left, right, $ipc);
             apply_op_result!($vm, $pin, result, $pc, $chunk, $reg_base, a);
         }
@@ -218,6 +219,7 @@ macro_rules! bit_imm {
             $pin.set_reg($reg_base + usize::from(a), value);
         } else {
             let imm_val = Value::from_i32(imm);
+            $vm.stats.slow("op bitwise", 0);
             let result = super::ops::bitwise_slow($vm, $h, Opcode::$op, left, imm_val, $ipc);
             apply_op_result!($vm, $pin, result, $pc, $chunk, $reg_base, a);
         }
@@ -313,6 +315,7 @@ impl Vm {
         let mut pc = top.pc;
         let mut tier_threshold = self.tier_up.threshold;
         let mut back_edges: u32 = 0;
+        self.stats.slow("run_u32 entry", 0);
         let Some(mut pin) = Pin::new(self, chunk_id) else {
             exception::fetch_error(self, chunk_id, pc);
             return RunStep::Return(Value::UNDEFINED);
@@ -326,6 +329,7 @@ impl Vm {
             let word = unsafe { *pin.code.add(ipc as usize) };
             pc = ipc + 1;
             let op = decode_op(word);
+            self.stats.op(op);
             match op {
                 Opcode::Mov => {
                     let a = decode_a(word);
@@ -380,6 +384,7 @@ impl Vm {
                     if let Some(value) = fast_add(left, right) {
                         pin.set_reg(reg_base + usize::from(a), value);
                     } else {
+                        self.stats.slow("op add", 0);
                         let result = super::ops::add_slow(self, host, left, right, ipc);
                         apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                     }
@@ -391,6 +396,7 @@ impl Vm {
                     if let Some(value) = fast_sub(left, right) {
                         pin.set_reg(reg_base + usize::from(a), value);
                     } else {
+                        self.stats.slow("op sub", 0);
                         let result = super::ops::sub_slow(self, host, left, right, ipc);
                         apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                     }
@@ -402,6 +408,7 @@ impl Vm {
                     if let Some(value) = fast_mul(left, right) {
                         pin.set_reg(reg_base + usize::from(a), value);
                     } else {
+                        self.stats.slow("op mul", 0);
                         let result = super::ops::mul_slow(self, host, left, right, ipc);
                         apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                     }
@@ -415,6 +422,7 @@ impl Vm {
                             left.as_f64().unwrap_or(f64::NAN) / right.as_f64().unwrap_or(f64::NAN);
                         pin.set_reg(reg_base + usize::from(a), Value::from_number(quotient));
                     } else {
+                        self.stats.slow("op div", 0);
                         let result = super::ops::div_slow(self, host, left, right, ipc);
                         apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                     }
@@ -438,6 +446,7 @@ impl Vm {
                         };
                         pin.set_reg(reg_base + usize::from(a), value);
                     } else {
+                        self.stats.slow("op add_imm", 0);
                         let result = super::ops::add_imm_slow(self, host, op, source, imm, ipc);
                         apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                     }
@@ -458,6 +467,7 @@ impl Vm {
                         let result = Value::from_f64(-source.as_f64_unchecked());
                         pin.set_reg(reg_base + usize::from(a), result);
                     } else {
+                        self.stats.slow("op neg", 0);
                         let result = super::ops::neg_slow(self, host, source, ipc);
                         apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                     }
@@ -853,6 +863,7 @@ impl Vm {
                         };
                         pin.set_reg(reg_base + usize::from(a), value);
                     } else {
+                        self.stats.slow("op add_imm", 0);
                         let result = super::ops::add_imm_slow(self, host, op, source, imm, ipc);
                         match result {
                             OpResult::Value(value) => {

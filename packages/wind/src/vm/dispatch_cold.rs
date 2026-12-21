@@ -893,6 +893,7 @@ pub(super) fn backward_slow(
     back_edges: &mut u32,
     threshold: &mut u32,
 ) -> BackwardOutcome {
+    vm.stats.slow("backward_slow", 0);
     if vm.fuel != u64::MAX {
         vm.fuel = vm.fuel.saturating_sub(1);
         if vm.fuel == 0 {
