@@ -22,8 +22,6 @@ const TREE = JSON.stringify({
   ],
 });
 
-const TREE_BYTE_LENGTH = new TextEncoder().encode(TREE).byteLength;
-
 const ROOT = {
   nodeId: 1,
   backendNodeId: 1,
@@ -52,7 +50,7 @@ function pageTarget(): TargetState {
 }
 
 // Every reply carries a stamp; only the caller's option decides whether one is requested.
-function pageScriptStub() {
+function pageScriptStub(tree = TREE) {
   const requested: Array<QueryDomArgs<"accessibilityTree">> = [];
   const ps = {
     call: {
@@ -60,8 +58,8 @@ function pageScriptStub() {
       accessibilityTree: async (args: QueryDomArgs<"accessibilityTree">) => {
         requested.push(args);
         return {
-          byteLength: TREE_BYTE_LENGTH,
-          json: streamOf(TREE),
+          byteLength: new TextEncoder().encode(tree).byteLength,
+          json: streamOf(tree),
           readStamp: stamp(1, 2),
         };
       },
@@ -85,6 +83,18 @@ function pageScriptStub() {
 }
 
 describe("accessibility read state", () => {
+  it("maps generated input text to the control in the embedded tree", async () => {
+    const tree = JSON.stringify({
+      nodes: [
+        { nodeId: "8", ignored: false, backendDOMNodeId: 8, childIds: ["input-label-8"] },
+        { nodeId: "input-label-8", parentId: "8", ignored: false },
+      ],
+    });
+    const { ps } = pageScriptStub(tree);
+    const built = await buildTree(ps, pageTarget());
+    expect(built?.byId.get("input-label-8")?.backendDOMNodeId).toBe(8);
+  });
+
   // The AX nodes and the DOM snapshot are separate reads, so the tree's own
   // stamp is what lets a consumer tell whether they describe the same DOM.
   it("records the accessibility read's stamp", async () => {

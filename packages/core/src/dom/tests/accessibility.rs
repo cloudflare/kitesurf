@@ -554,6 +554,39 @@ fn accessibility_scoped_partial_and_children() {
 }
 
 #[test]
+fn button_input_labels_are_ax_children_only() {
+    let dom = DomHandle::new(
+        r#"<input id=b type=button value="Go" aria-label="Next"><input type=SUBMIT>
+           <input type=reset><input type=submit value=""><input type=image alt="Image">"#,
+        "https://example.test/",
+    );
+    let button = node_id(&dom, "#b");
+    let read = |request: serde_json::Value| -> serde_json::Value {
+        serde_json::from_str(&build_json(&dom, &request.to_string()).unwrap()).unwrap()
+    };
+    let children = || read(serde_json::json!({"method":"children","axId":button.to_string()}));
+    let first = children();
+    let label = &first["nodes"][0];
+    assert_eq!(label["role"]["value"], "StaticText");
+    assert_eq!(label["name"]["value"], "Go");
+    assert_eq!(label["parentId"], button.to_string());
+    assert!(label.get("backendDOMNodeId").is_none());
+    let query = read(serde_json::json!({"method":"query","role":"StaticText"}));
+    let names: Vec<_> = query["nodes"].as_array().unwrap().iter()
+        .map(|node| node["name"]["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Go", "Submit", "Reset"]);
+    let full = ax_request("full");
+    let stream = start_accessibility_with_budget(&dom, &full, 1 << 20).unwrap();
+    assert_eq!(drain_start(stream, &dom, 7), build_json(&dom, &full).unwrap().as_bytes());
+    assert!(dom.set_attribute(button, "value", "New"));
+    let updated = children();
+    assert_eq!(updated["nodes"][0]["nodeId"], label["nodeId"]);
+    assert_eq!(updated["nodes"][0]["name"]["value"], "New");
+    assert_eq!(dom.child_count(button), 0);
+}
+
+#[test]
 fn accessibility_query_filters_and_root() {
     let dom = DomHandle::new(
         "<div id='scope'><button id='named'>Yes</button><button id='empty'></button></div><button hidden>Hidden</button>",
