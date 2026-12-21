@@ -77,6 +77,13 @@ fn accessibility_visibility_scan_prunes_display_none_but_visits_hidden_descendan
 }
 
 #[test]
+fn an_area_outside_a_map_has_no_rendered_link() {
+    let dom = DomHandle::new("<area href='/a' alt='a'>", "https://example.test/");
+    let area = node_id(&dom, "area");
+    assert!(dom.not_rendered_ids().display_none.contains(&area));
+}
+
+#[test]
 fn accessibility_visibility_scan_preserves_reverse_sibling_order() {
     let dom = DomHandle::new(
         "<div id='first' style='display:none'></div>\
