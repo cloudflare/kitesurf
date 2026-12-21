@@ -14,6 +14,7 @@ use crate::parser::ast::*;
 
 use super::expr::Ev;
 use super::lexer::{Kw, P, Tk};
+use super::operand_scan::Operand;
 use super::ops::{CV, cv_str, fold_unary};
 use super::{R, SinglePass};
 
@@ -134,7 +135,13 @@ impl SinglePass<'_> {
                 Tk::Punct(P::LBracket) => {
                     let span = self.cur_span();
                     self.bump()?;
-                    let obj = self.object_reg(ev, span)?;
+                    let captured = matches!(ev, Ev::Local { captured: true, .. });
+                    let mut obj = self.object_reg(ev, span)?;
+                    if !self.is_temp(obj) && self.next_may_change(obj, captured, Operand::Index) {
+                        let tmp = self.alloc_temp()?;
+                        self.emit_mov(tmp, obj, span);
+                        obj = tmp;
+                    }
                     let key = self.parse_index_key()?;
                     self.expect_p(P::RBracket)?;
                     ev = Ev::Elem { obj, key, span };
@@ -163,6 +170,10 @@ impl SinglePass<'_> {
             }
             _ => Err(()),
         }
+    }
+
+    fn is_temp(&self, reg: u8) -> bool {
+        u16::from(reg) >= self.ctx().locals_next
     }
 
     fn object_reg(&mut self, ev: Ev, span: Span) -> R<u8> {

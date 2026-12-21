@@ -652,7 +652,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn const_expr_value(&mut self, expr: ExprId) -> Option<Value> {
+    pub(crate) fn const_expr_value(&mut self, expr: ExprId) -> Option<Value> {
         let arena = self.arena;
         let mut id = expr;
         while let ExprKind::Paren { inner } = arena.expr(id).kind {
@@ -693,23 +693,12 @@ impl<'a> Compiler<'a> {
         let Some(reg) = direct else {
             return Ok(self.operand_reg(left)?.0);
         };
-        if self.left_is_captured(left) && expr_has_effects(self.arena, right) {
+        if self.may_change_local(left, right)? {
             let tmp = self.alloc_temps(1, span)?;
             self.emit_mov(tmp, reg, span);
             return Ok(tmp);
         }
         Ok(reg)
-    }
-
-    pub(super) fn left_is_captured(&self, expr: ExprId) -> bool {
-        let mut id = expr;
-        while let ExprKind::Paren { inner } = self.arena.expr(id).kind {
-            id = inner;
-        }
-        let ExprKind::Identifier(atom) = self.arena.expr(id).kind else {
-            return false;
-        };
-        self.local_binding(atom).is_some_and(|b| b.captured)
     }
 
     pub(crate) fn emit_binary_regs(
@@ -956,39 +945,4 @@ pub(crate) fn compound_binary(op: AssignOp) -> Option<BinaryOp> {
         AssignOp::BitXor => BinaryOp::BitXor,
         _ => return None,
     })
-}
-
-fn expr_has_effects(arena: &AstArena, expr: ExprId) -> bool {
-    if expr.is_none() {
-        return false;
-    }
-    match &arena.expr(expr).kind {
-        ExprKind::Call { .. } | ExprKind::New { .. } | ExprKind::Assign { .. } => true,
-        ExprKind::Update { .. } | ExprKind::Yield { .. } | ExprKind::Await { .. } => true,
-        ExprKind::Member {
-            object, property, ..
-        } => {
-            expr_has_effects(arena, *object)
-                || matches!(property, MemberProp::Expr(e) if expr_has_effects(arena, *e))
-        }
-        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-            expr_has_effects(arena, *left) || expr_has_effects(arena, *right)
-        }
-        ExprKind::Unary { arg, .. } => expr_has_effects(arena, *arg),
-        ExprKind::Paren { inner } => expr_has_effects(arena, *inner),
-        ExprKind::Conditional {
-            test,
-            consequent,
-            alternate,
-        } => {
-            expr_has_effects(arena, *test)
-                || expr_has_effects(arena, *consequent)
-                || expr_has_effects(arena, *alternate)
-        }
-        ExprKind::Sequence { items } => arena
-            .expr_items(*items)
-            .iter()
-            .any(|&e| expr_has_effects(arena, e)),
-        _ => false,
-    }
 }

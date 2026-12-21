@@ -603,7 +603,11 @@ impl<'a> Compiler<'a> {
                             .kind,
                         ExprKind::This
                     );
-                let obj = match allow_direct || immutable_object {
+                let key_changes_object = match *property {
+                    MemberProp::Expr(key) => self.may_change_local(*object, key)?,
+                    _ => false,
+                };
+                let obj = match (allow_direct && !key_changes_object) || immutable_object {
                     true => self.try_direct_local(*object)?,
                     false => None,
                 };

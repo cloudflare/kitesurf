@@ -13,6 +13,7 @@ use crate::compiler::scope::Resolved;
 use crate::error::Span;
 
 use super::lexer::{P, Tk};
+use super::operand_scan::Operand;
 use super::ops::{
     CV, Op, binary_const_op, binary_const_sub, cv_value, fold_binary, fold_unary, folded_i8,
     imm_opcode, is_assign_token, op_from_token, paren_arrow_possible,
@@ -431,7 +432,11 @@ impl SinglePass<'_> {
         match ev {
             Ev::Const(cv) => Ok(Ev::Const(cv)),
             Ev::Temp(r) => Ok(Ev::Temp(r)),
-            Ev::Local { reg, captured } if !captured => Ok(Ev::Local { reg, captured }),
+            Ev::Local { reg, captured }
+                if !self.next_may_change(reg, captured, Operand::Binary) =>
+            {
+                Ok(ev)
+            }
             Ev::Local { reg, .. } | Ev::LocalValue(reg) => {
                 let tmp = self.alloc_temp()?;
                 self.emit_mov(tmp, reg, span);

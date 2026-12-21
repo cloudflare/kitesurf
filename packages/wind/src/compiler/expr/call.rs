@@ -11,8 +11,6 @@ use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
-use super::expr_has_effects;
-
 /// Leaves slots for destructuring and class emitters, whose IC lookups have no uncached fallback.
 const OWNED_IC_SLOT_LIMIT: usize = 192;
 
@@ -331,7 +329,7 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<u8, JsError> {
         if let Some(reg) = self.try_direct_local(left)? {
-            if self.left_is_captured(left) && expr_has_effects(self.arena, right) {
+            if self.may_change_local(left, right)? {
                 if self.is_scratch_reg(dst) {
                     self.emit_mov(dst, reg, span);
                     return Ok(dst);

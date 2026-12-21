@@ -14,6 +14,7 @@ mod function;
 mod ic_slots;
 pub mod lazy;
 mod module;
+mod operand_order;
 mod pattern;
 mod retarget;
 mod scope;

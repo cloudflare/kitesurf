@@ -120,13 +120,88 @@ fn assignment_to_local_preserves_old_value() {
             "ok",
         ),
     ];
+    check_both_compilers(&cases);
+}
+
+#[test]
+fn left_operand_is_read_before_the_right_side_changes_it() {
+    let cases = [
+        ("let e=5; return e + (e=2)", "7"),
+        ("let e=5; return e < (e=9)", "true"),
+        ("let e=5; return e + e++ + e", "16"),
+        ("let e=5; return e * ++e", "30"),
+        ("let e=5; return e - 1 * --e", "1"),
+        ("let e=5,a=[7,8]; return e + a[e=1]", "13"),
+        ("let e=5,a=[7,8]; return e + a[e>>=2]", "13"),
+        ("let e=5,a=[7,8]; return e + a[e >= 2 ? 1 : 0]", "13"),
+        ("let e=5; return e + (() => { return e=1 })()", "6"),
+        ("let e=5; return e + `${e=2}`", "52"),
+        ("let e=5; return e + [e=2]", "52"),
+        (
+            "let e=5; class K { constructor(){ e=1 } valueOf(){ return 3 } } return e + new K",
+            "8",
+        ),
+        ("let e=5; if (e === (e=6)) return 'eq'; return 'ne'", "ne"),
+        ("let e=5; e -= e = 3; return e", "2"),
+        ("let e='a'; e += e += 'b'; return e", "aab"),
+        ("let e=5; e += (e=2, 1); return e", "6"),
+        (
+            "let e=5,y=1; const f=()=>e=9; e += y && f(); return e",
+            "14",
+        ),
+        (
+            "let e=5,y=1; const f=()=>e=9; e += y ? f() : 1; return e",
+            "14",
+        ),
+        ("let e=5,y=1; e += y >= 1; return e", "6"),
+        (
+            "let e=5; const s=()=>{e=100;return 1}; e += s(); return e",
+            "6",
+        ),
+        ("let e=[1,2]; return e[(e=[8,9],1)]", "2"),
+        ("let e=[1,2]; return e[e=1]", "2"),
+        (
+            "let e=[1,2],k=e,i=0; e[(e=[3],i)]=9; return k.join()+e.join()",
+            "9,23",
+        ),
+        (
+            "let e=5; const o={get x(){e=1;return 1}}; return e + o.x",
+            "6",
+        ),
+        (
+            "let e=5; const o={get x(){e=1;return 1}}; e += o.x; return e",
+            "6",
+        ),
+        (
+            "let e=5; const o={valueOf(){e=1;return 1}}; return e + o*2",
+            "7",
+        ),
+        (
+            "let e=[7,8]; const o={get x(){e=[0,0];return 1}}; return e[o.x]",
+            "8",
+        ),
+        (
+            "let a=1,f=()=>1,r=[]; for(let i=0;i<2;i++){ r.push(a+f()); f=()=>{a=9;return 1} } return r.join()",
+            "2,2",
+        ),
+        (
+            "let a=1,f=()=>1,r=[]; for(let i=0;i<3;i++){ a+=f(); r.push(a); f=()=>{a=90;return 1} } return r.join()",
+            "2,3,4",
+        ),
+        ("let e=5; return e + ')('.length / 2 + (e / 5)", "7"),
+        ("let e=5; return e + '\\'('.length + e", "12"),
+    ];
+    check_both_compilers(&cases);
+}
+
+fn check_both_compilers(cases: &[(&str, &str)]) {
     let mut failures = Vec::new();
     for (body, expected) in cases {
         // The single-pass compiler rejects array spread, which selects the AST compiler.
         for prefix in ["", "[...[]]; "] {
             let source = format!("{prefix}(() => {{ {body} }})()");
             match crate::eval_fresh(&source) {
-                Ok(got) if got == expected => {}
+                Ok(got) if got == *expected => {}
                 Ok(got) => failures.push(format!("{source}: got {got:?}, expected {expected:?}")),
                 Err(error) => failures.push(format!("{source}: error {error}")),
             }
@@ -134,9 +209,21 @@ fn assignment_to_local_preserves_old_value() {
     }
     assert!(
         failures.is_empty(),
-        "assignment mismatches:\n{}",
+        "wrong values:\n{}",
         failures.join("\n")
     );
+}
+
+#[test]
+fn unchanged_left_operands_are_not_copied() {
+    for prefix in ["", "[...[]]; "] {
+        let source = format!(
+            "{prefix}function g(x,y,o){{ x += y; x += 3 * y; x ^= (y << 2); return x < y + o.a }}"
+        );
+        let (chunks, atoms, _) = compile_source(&source).expect("compile");
+        let g = body_named(&chunks, &atoms, "g");
+        assert_eq!(count_op(g, Opcode::Mov), 0, "{prefix:?}: {:?}", g.code);
+    }
 }
 
 #[test]
@@ -235,4 +322,16 @@ fn binary_const_retarget_patches_header_only() {
         .expect("eval"),
         "2000"
     );
+}
+
+#[test]
+fn changing_another_local_adds_no_copy() {
+    for prefix in ["", "[...[]]; "] {
+        let source = format!(
+            "{prefix}function g(x,y,o){{ return x + o[++y] }} function h(x,y,o){{ return 1 + o[++y] }}"
+        );
+        let (chunks, atoms, _) = compile_source(&source).expect("compile");
+        let movs = |name| count_op(body_named(&chunks, &atoms, name), Opcode::Mov);
+        assert_eq!(movs("g"), movs("h"), "{prefix:?}");
+    }
 }

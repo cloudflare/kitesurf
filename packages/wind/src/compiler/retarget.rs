@@ -11,7 +11,7 @@ use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::Resolved;
 use crate::error::Span;
 use crate::parser::PError as JsError;
-use crate::parser::ast::{ExprId, ExprKind, LogicalOp};
+use crate::parser::ast::{BinaryOp, ExprId, ExprKind, LogicalOp};
 
 impl FuncCtx {
     /// Makes the last instruction write `to` instead of the temp `from`.
@@ -155,6 +155,26 @@ impl Compiler<'_> {
         if !self.ctx_mut().retarget_last(start, tmp, reg) {
             self.emit_mov(reg, tmp, span);
         }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Compiles `target op= value` for the local in `reg`, reading it before `value` changes it.
+    pub(crate) fn compile_local_compound(
+        &mut self,
+        (target, reg): (ExprId, u8),
+        op: BinaryOp,
+        value: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let mut left = reg;
+        if self.may_change_local(target, value)? {
+            left = self.alloc_temp(span)?;
+            self.emit_mov(left, reg, span);
+        }
+        let right = self.operand_reg(value)?.0;
+        self.emit_binary_regs(reg, op, left, right, span);
         self.free_temps(mark);
         Ok(())
     }

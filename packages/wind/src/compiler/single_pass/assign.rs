@@ -11,6 +11,7 @@ use crate::value::Value;
 
 use super::expr::Ev;
 use super::lexer::{Kw, P, Tk};
+use super::operand_scan::Operand;
 use super::ops::{Op, compound_op, folded_i8};
 use super::{R, SinglePass};
 
@@ -232,17 +233,22 @@ impl SinglePass<'_> {
 
     fn emit_compound_assign(&mut self, target: Ev, op: Op, span: Span) -> R<Ev> {
         match target {
-            Ev::Local { reg, .. } => {
+            Ev::Local { reg, captured } => {
+                let mut left = reg;
+                if self.next_may_change(reg, captured, Operand::Assigned) {
+                    left = self.alloc_temp()?;
+                    self.emit_mov(left, reg, span);
+                }
                 let rhs = self.parse_assignment()?;
                 if op == Op::Add
                     && let Ev::Const(cv) = &rhs
                     && let Some(imm) = folded_i8(cv)
                 {
-                    self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
+                    self.emit_abci(Opcode::AddIntImm, reg, left, imm, span);
                     return Ok(Ev::LocalValue(reg));
                 }
                 let right = self.value_reg(rhs, span)?;
-                self.emit_binary_regs(reg, op, reg, right, span)?;
+                self.emit_binary_regs(reg, op, left, right, span)?;
                 Ok(Ev::LocalValue(reg))
             }
             Ev::Upval(index) => {

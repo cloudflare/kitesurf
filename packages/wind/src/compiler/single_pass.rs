@@ -12,6 +12,7 @@ pub(super) mod expr;
 pub(super) mod func;
 pub(super) mod lexer;
 pub(super) mod literals;
+mod operand_scan;
 pub(super) mod ops;
 pub(super) mod primary;
 mod reject;

@@ -681,11 +681,8 @@ impl<'a> Compiler<'a> {
                 self.emit_mov(dst, reg, span);
                 return Ok(());
             }
-            let mark = self.temp_mark();
-            let right = self.operand_reg(value)?.0;
-            self.emit_binary_regs(reg, binary, reg, right, span);
+            self.compile_local_compound((target, reg), binary, value, span)?;
             self.emit_mov(dst, reg, span);
-            self.free_temps(mark);
             return Ok(());
         }
         let mark = self.temp_mark();
@@ -753,11 +750,7 @@ impl<'a> Compiler<'a> {
                     self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
                     return Ok(());
                 }
-                let mark = self.temp_mark();
-                let right = self.operand_reg(value)?.0;
-                self.emit_binary_regs(reg, binary, reg, right, span);
-                self.free_temps(mark);
-                return Ok(());
+                return self.compile_local_compound((target, reg), binary, value, span);
             }
         }
         if op == AssignOp::Assign && matches!(self.arena.expr(target).kind, ExprKind::Identifier(_))
@@ -774,7 +767,7 @@ impl<'a> Compiler<'a> {
         }
         if op == AssignOp::Assign {
             let mark = self.temp_mark();
-            let inert = self.rhs_is_inert(value)?;
+            let inert = self.is_inert(value)?;
             let lv = self.prepare_lvalue(target, span, inert)?;
             let result = match self.try_direct_local(value)? {
                 Some(reg) => self.store_lvalue(&lv, reg, span),
@@ -796,25 +789,6 @@ impl<'a> Compiler<'a> {
         let result = self.emit_assign(dst, op, raw_target, value, span);
         self.free_temps(mark);
         result
-    }
-
-    /// Whether evaluating `value` leaves the object local of the assignment target intact: a
-    /// global or `with` name may run a getter that reassigns that local through a closure.
-    fn rhs_is_inert(&mut self, value: ExprId) -> Result<bool, JsError> {
-        let inert = match self.arena.expr(unwrap_paren(self.arena, value)).kind {
-            ExprKind::Identifier(atom) => !matches!(self.resolve_name(atom)?, Resolved::Global),
-            ExprKind::Number(_)
-            | ExprKind::String(_)
-            | ExprKind::Boolean(_)
-            | ExprKind::Null
-            | ExprKind::This
-            | ExprKind::BigInt(_)
-            | ExprKind::RegExp { .. }
-            | ExprKind::Function(_)
-            | ExprKind::Arrow(_) => true,
-            _ => false,
-        };
-        Ok(inert)
     }
 
     fn emit_plain_assign(
@@ -897,7 +871,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let mark = self.temp_mark();
-        let inert = self.rhs_is_inert(value)?;
+        let inert = self.is_inert(value)?;
         let lv = self.prepare_lvalue(target, span, inert)?;
         let result = self.compile_expr_to(value, dst);
         if result.is_ok() {
