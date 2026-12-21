@@ -6,8 +6,9 @@
 
 use crate::parser::ast::{
     ArrayElem as Ae, AstArena, ClassElementAst as Ce, ClassId, ExportDecl as Ed, ExprId,
-    ExprKind as Ek, ForHead as Fh, ForInit as Fi, MemberProp as Mp, ModuleItem as Mi, Program,
-    PropAst as Pa, PropKey as Pk, Range, StmtId, StmtKind as Sk, TemplatePart as Tp,
+    ExprKind as Ek, ForHead as Fh, ForInit as Fi, MemberProp as Mp, ModuleItem as Mi, PatId,
+    PatKind as Pt, PatProp as Pp, Program, PropAst as Pa, PropKey as Pk, Range, StmtId,
+    StmtKind as Sk, TemplatePart as Tp,
 };
 
 pub(crate) fn contains_module_top_level_await(program: &Program) -> bool {
@@ -72,7 +73,7 @@ fn s(a: &AstArena, id: StmtId) -> bool {
             finalizer,
         } => {
             s(a, *block)
-                || handler.as_ref().is_some_and(|catch| s(a, catch.body))
+                || matches!(handler, Some(catch) if b(a, catch.param) || s(a, catch.body))
                 || s(a, *finalizer)
         }
         Sk::Labeled { body, .. } => s(a, *body),
@@ -81,7 +82,28 @@ fn s(a: &AstArena, id: StmtId) -> bool {
     }
 }
 fn d(a: &AstArena, range: Range) -> bool {
-    a.declarators(range).iter().any(|decl| e(a, decl.init))
+    a.declarators(range)
+        .iter()
+        .any(|decl| b(a, decl.pat) || e(a, decl.init))
+}
+fn b(a: &AstArena, id: PatId) -> bool {
+    if id.is_none() {
+        return false;
+    }
+    match &a.pat(id).kind {
+        Pt::Ident(_) => false,
+        Pt::Array { elems } => a.pat_items(*elems).iter().any(|&x| b(a, x)),
+        Pt::Object { props } => a.pat_props(*props).iter().any(|x| bp(a, x)),
+        Pt::Default { pat, init } => b(a, *pat) || e(a, *init),
+        Pt::Rest(pat) => b(a, *pat),
+    }
+}
+fn bp(a: &AstArena, prop: &Pp) -> bool {
+    match prop {
+        Pp::KeyValue { key, value } => k(a, key) || b(a, *value),
+        Pp::Shorthand { init, .. } => e(a, *init),
+        Pp::Rest(pat) => b(a, *pat),
+    }
 }
 fn fi(a: &AstArena, init: &Fi) -> bool {
     match init {
@@ -138,10 +160,13 @@ fn e(a: &AstArena, id: ExprId) -> bool {
 }
 fn p(a: &AstArena, prop: &Pa) -> bool {
     match prop {
-        Pa::Init { value, .. } => e(a, *value),
-        Pa::Spread { arg } => e(a, *arg),
-        _ => false,
+        Pa::Init { key, value, .. } => k(a, key) || e(a, *value),
+        Pa::Method { key, .. } => k(a, key),
+        Pa::Spread { arg } | Pa::CoverInitialized { init: arg, .. } => e(a, *arg),
     }
+}
+fn k(a: &AstArena, key: &Pk) -> bool {
+    matches!(key, Pk::Computed(x) if e(a, *x))
 }
 fn t(a: &AstArena, range: Range) -> bool {
     a.template_parts(range)
@@ -156,9 +181,7 @@ fn c(a: &AstArena, id: ClassId) -> bool {
 // and static blocks are function bodies of their own, so an await there is not top-level.
 fn ce(a: &AstArena, elem: &Ce) -> bool {
     match elem {
-        Ce::Method { key, .. } | Ce::Field { key, .. } => {
-            matches!(key, Pk::Computed(x) if e(a, *x))
-        }
+        Ce::Method { key, .. } | Ce::Field { key, .. } => k(a, key),
         Ce::StaticBlock { .. } => false,
     }
 }
