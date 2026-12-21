@@ -549,7 +549,12 @@ impl<'a> Compiler<'a> {
         }
         let scope_idx = self.push_scope_frame(0);
         self.ctx_mut().func_scope = scope_idx;
-        if !is_arrow {
+        // Eval only sees bindings recorded in the caller's frame. An arrow's
+        // receiver comes from its enclosing scope, not the call site's register zero.
+        if is_arrow && func_has_dynamic_env {
+            self.emit_this(0, span)?;
+        }
+        if !is_arrow || func_has_dynamic_env {
             self.bind_local(self.atom_this, BindingKind::Param, 0, 0, false, false)?;
         }
         let param_count = param_pats.len() as u16;
