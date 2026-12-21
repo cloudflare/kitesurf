@@ -10,7 +10,7 @@ use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjHeader, Objec
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{Vm, delete_property, get_own_property_desc, set_property};
+use crate::vm::{ELEMENT_ACCESS_WORK, Vm, delete_property, get_own_property_desc, set_property};
 
 use super::proxy;
 use super::proxy::{
@@ -541,8 +541,25 @@ pub(crate) fn object_own_keys(
     if header.kind == ObjectKind::Host {
         return host.host_own_keys(vm, header.host_handle());
     }
+    let atoms: Vec<Atom> = if header.shape == ShapeId::DICT {
+        vm.heap
+            .dicts
+            .get_raw(header.aux)
+            .map(|dict| dict.iter().map(|entry| entry.atom).collect())
+            .unwrap_or_default()
+    } else {
+        shape_props(vm, header.shape)
+            .into_iter()
+            .map(|(atom, _, _)| atom)
+            .collect()
+    };
+    let typed_count = reflect_ta::own_index_count(vm, id);
+    let slots = typed_count.map_or_else(|| element_slots(vm, header), u64::from);
+    // A typed array's keys cost fuel before its index list or key strings are allocated.
+    // Holes count as scanned slots, and a sparse map counts its entries, not its length.
+    vm.charge_work((slots + atoms.len() as u64) * ELEMENT_ACCESS_WORK)?;
     let mut dense_indices: Vec<u32> = Vec::new();
-    if let Some(count) = reflect_ta::own_index_count(vm, id) {
+    if let Some(count) = typed_count {
         dense_indices.extend(0..count);
     } else if let Some(elements) = header.elements {
         match vm.heap.elements.get(elements) {
@@ -577,18 +594,6 @@ pub(crate) fn object_own_keys(
         strings.push(vm.atoms.intern("length"));
     }
     let mut symbols: Vec<Atom> = Vec::new();
-    let atoms: Vec<Atom> = if header.shape == ShapeId::DICT {
-        vm.heap
-            .dicts
-            .get_raw(header.aux)
-            .map(|dict| dict.iter().map(|entry| entry.atom).collect())
-            .unwrap_or_default()
-    } else {
-        shape_props(vm, header.shape)
-            .into_iter()
-            .map(|(atom, _, _)| atom)
-            .collect()
-    };
     for atom in atoms {
         if atom.is_symbol() {
             symbols.push(atom);
@@ -621,6 +626,16 @@ pub(crate) fn object_own_keys(
         keys.push(key);
     }
     Ok(keys)
+}
+fn element_slots(vm: &Vm, header: ObjHeader) -> u64 {
+    let Some(elements) = header.elements else {
+        return 0;
+    };
+    match vm.heap.elements.get(elements) {
+        Some(ElementsKind::Sparse(map)) => map.len() as u64,
+        Some(kind) => u64::from(kind.len()),
+        None => 0,
+    }
 }
 pub(crate) fn object_get_proto(
     vm: &mut Vm,
