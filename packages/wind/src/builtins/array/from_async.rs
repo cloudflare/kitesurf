@@ -42,7 +42,6 @@ const FROM_ASYNC_PRELUDE: &str = r#"(function() {
   var TypeErrorCtor = TypeError;
   var isConstructor = __ks_array_from_async_is_constructor;
   var isSloppy = __ks_array_from_async_is_sloppy;
-  var functionLength = __ks_array_from_async_function_length;
   function isObject(value) {
     return value !== null && (typeof value === "object" || typeof value === "function");
   }
@@ -83,15 +82,6 @@ const FROM_ASYNC_PRELUDE: &str = r#"(function() {
     return integer > 9007199254740991 ? 9007199254740991 : integer;
   }
   function arrayLikeLength(value) {
-    if (typeof value === "function") {
-      var descriptor = invoke(objectGetOwnPropertyDescriptor, ObjectCtor, value, "length");
-      if (descriptor === undefined) {
-        var count = functionLength(value);
-        if (count >= 0) {
-          return count;
-        }
-      }
-    }
     return toLength(value.length);
   }
   function defineElement(target, index, value) {
@@ -500,16 +490,6 @@ fn from_async_is_sloppy(
     Ok(if sloppy { TRUE } else { FALSE })
 }
 
-fn from_async_function_length(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    let count = super::function_param_count(vm, arg(args, 0)).map_or(-1, |count| count as i32);
-    Ok(Value::from_i32(count))
-}
-
 fn from_async_noop(
     _vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -584,9 +564,6 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Val
     let sloppy_atom = vm.atoms.intern("__ks_array_from_async_is_sloppy");
     let sloppy_helper = vm.register_native(sloppy_atom, from_async_is_sloppy);
     vm.declare_global(sloppy_atom, sloppy_helper, true);
-    let length_atom = vm.atoms.intern("__ks_array_from_async_function_length");
-    let length_helper = vm.register_native(length_atom, from_async_function_length);
-    vm.declare_global(length_atom, length_helper, true);
     let noop_atom = vm.atoms.intern("__ks_array_from_async_noop");
     let noop = vm.register_native(noop_atom, from_async_noop);
     vm.declare_global(noop_atom, noop, true);

@@ -4,6 +4,7 @@
 
 //! Lua-style open and closed upvalues with stack-slot indirection.
 
+use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};
 use crate::compiler::bytecode::{ChunkBody, WIDE_SLOT_BASE};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ClosureData, ObjectKind, ObjHeader, SlabClass, UpvalueCell};
@@ -305,7 +306,6 @@ pub(crate) fn create_closure(
         })?;
     let child_body = resident_body(vm, child_chunk)?;
     let child_flags = child_body.flags;
-    let child_name = child_body.name;
     let descriptors = child_body.upvalues.clone();
     let base = vm.enter_roots();
     let mut header = ObjHeader::new(ObjectKind::Closure);
@@ -331,20 +331,6 @@ pub(crate) fn create_closure(
     let mut patched = vm.heap.header(object);
     patched.payload = u64::from(index);
     vm.heap.set_header(object, &patched);
-    if !child_name.is_invalid() {
-        let name_atom = vm.atoms.intern("name");
-        let text = vm.atoms.resolve(child_name).unwrap_or("").to_owned();
-        let string_id = vm.heap.strings.intern_str(&text);
-        let name_value = Value::from_string(string_id);
-        vm.heap.roots.push(name_value);
-        define_plain_property(
-            vm,
-            object,
-            name_atom,
-            name_value,
-            crate::shape::PropertyFlags::CONFIGURABLE,
-        );
-    }
     let skip_proto = child_flags.has(crate::compiler::bytecode::ChunkFlags::ARROW)
         || child_flags.has(crate::compiler::bytecode::ChunkFlags::METHOD)
         || child_flags.has(crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR)
@@ -379,6 +365,91 @@ fn resident_body(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
         .get(chunk)
         .and_then(|entry| entry.as_resident())
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
+}
+
+/// Creates a closure's own `length` and `name` once something observes either of them.
+/// Most closures are only called, so creating one must not pay for both properties.
+pub(crate) fn materialize_closure_meta(vm: &mut Vm, id: ObjectId) {
+    materialize_named_closure(vm, id, None);
+}
+
+/// Gives a function the name of its binding. Creating the pair with it keeps the closure on
+/// a shared shape, where redefining an existing name would need dictionary storage.
+pub(super) fn name_function(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: crate::atom::Atom,
+    name: Value,
+) -> Result<bool, JsError> {
+    if materialize_named_closure(vm, id, Some(name)) {
+        return Ok(true);
+    }
+    let flags = crate::shape::PropertyFlags::CONFIGURABLE;
+    crate::builtins::object::define_data(vm, id, atom, name, flags)
+}
+
+fn materialize_named_closure(vm: &mut Vm, id: ObjectId, name: Option<Value>) -> bool {
+    let mut header = vm.heap.header(id);
+    if header.kind != ObjectKind::Closure || header.flags & CLOSURE_META_FLAG != 0 {
+        return false;
+    }
+    header.flags |= CLOSURE_META_FLAG;
+    vm.heap.set_header(id, &header);
+    let (length, own_name) = vm
+        .heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.chunk)
+        .and_then(|chunk| resident_body(vm, chunk).ok())
+        .map_or((0, crate::atom::Atom::INVALID), |body| {
+            (body.length, body.name)
+        });
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_object(id));
+    let length_atom = vm.atoms.intern("length");
+    define_closure_meta(vm, id, length_atom, Value::from_i32(i32::from(length)));
+    let name_atom = vm.atoms.intern("name");
+    let name = name.unwrap_or_else(|| {
+        let text = vm.atoms.resolve(own_name).unwrap_or("");
+        Value::from_string(vm.heap.strings.intern_str(text))
+    });
+    vm.root_temp(name);
+    define_closure_meta(vm, id, name_atom, name);
+    vm.exit_roots(base);
+    true
+}
+
+fn define_closure_meta(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) {
+    if own_entry(vm, id, atom).is_some() {
+        return;
+    }
+    let flags = crate::shape::PropertyFlags::CONFIGURABLE;
+    let shape = vm.heap.header(id).shape;
+    if vm.heap.shapes.transition(shape, atom, flags).is_dynamic() {
+        define_plain_property(vm, id, atom, value, flags);
+    } else if let Ok(raw) = crate::builtins::reflect::ensure_dict(vm, id)
+        && let Some(dict) = vm.heap.dicts.get_raw_mut(raw)
+    {
+        dict.insert(atom, flags, value, Value::UNDEFINED);
+    }
+}
+
+/// A lookup of either name must see the pair, and creating it moves the closure to a new
+/// shape, so callers have to continue with the returned header.
+pub(crate) fn observe_closure_meta(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    atom: crate::atom::Atom,
+) -> ObjHeader {
+    if header.kind != ObjectKind::Closure
+        || header.flags & CLOSURE_META_FLAG != 0
+        || !matches!(vm.atoms.resolve(atom), Some("length" | "name"))
+    {
+        return header;
+    }
+    materialize_closure_meta(vm, id);
+    vm.heap.header(id)
 }
 
 fn define_plain_property(

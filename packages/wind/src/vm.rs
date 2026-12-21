@@ -37,6 +37,7 @@ pub use reflect_api::{
     prevent_extensions,
 };
 pub use upvalue::OpenUpvalue;
+pub(crate) use upvalue::{materialize_closure_meta, observe_closure_meta};
 
 /// Returns whether `value` is callable through the canonical property helper.
 pub fn is_callable(vm: &Vm, value: Value) -> bool {

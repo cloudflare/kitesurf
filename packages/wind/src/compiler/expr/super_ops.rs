@@ -81,8 +81,6 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let id = super::unwrap_paren(self.arena, expr);
         let name = match &self.arena.expr(id).kind {
-            ExprKind::Function(func) => self.arena.functions[func.0 as usize].name,
-            ExprKind::Arrow(_) => None,
             ExprKind::Class(class) => {
                 let named = self.arena.classes[class.0 as usize].name;
                 if named.is_none() && !self.is_anonymous_function_definition(expr) {

@@ -97,13 +97,6 @@ fn closure_is_strict(vm: &Vm, value: Value) -> bool {
         .is_some_and(|body| body.flags.has(ChunkFlags::STRICT))
 }
 
-fn closure_param_count(vm: &Vm, value: Value) -> u16 {
-    closure_chunk(vm, value)
-        .and_then(|chunk| vm.chunks.get(chunk))
-        .and_then(|entry| entry.as_resident())
-        .map_or(0, |body| body.param_count)
-}
-
 fn closure_is_bound(vm: &Vm, value: Value) -> bool {
     closure_chunk(vm, value)
         .and_then(|chunk| vm.chunks.get(chunk))
@@ -177,7 +170,7 @@ fn function_ctor(
         validate_function_source(vm, &source)?;
         let target = evaluate_script_source(vm, host, &source)?;
         vm.root_temp(target);
-        let param_count = u32::from(closure_param_count(vm, target));
+        let length = target_length(vm, host, target)? as u32;
         let result = if closure_is_strict(vm, target) {
             target
         } else {
@@ -187,7 +180,7 @@ fn function_ctor(
             wrap_this_coercion(vm, host, target, global_value)?
         };
         vm.root_temp(result);
-        set_function_meta(vm, result, "anonymous", param_count);
+        set_function_meta(vm, result, "anonymous", length);
         Ok(result)
     })
 }
@@ -761,6 +754,63 @@ mod tests {
             "true"
         );
         assert_eq!(eval("Function('a', 'return a')(5)"), "5");
+    }
+
+    #[test]
+    fn function_length_counts_parameters_before_the_first_default_or_rest() {
+        assert_eq!(eval("function f(a,b,c) {} f.length"), "3");
+        assert_eq!(
+            eval(
+                "function f({x = 1}, y, z = 3, t) { return t; }
+                 const desc = Object.getOwnPropertyDescriptor(f, 'length');
+                 [f.length, desc.value, desc.writable, desc.enumerable, desc.configurable,
+                  f({}, 1, 2, 4), f.bind(null, {}).length, ((x, ...xs) => xs).length,
+                  Function('a,b = 1,c', '').length, ({ m(a = 1) {} }).m.length].join(',')"
+            ),
+            "2,2,false,false,true,4,1,1,1,0"
+        );
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn lazy_function_metadata_is_never_observably_missing() {
+        let mut failures = Vec::new();
+        for (source, expected) in [
+            ("Reflect.ownKeys(function f(a) {}).join()", "length,name,prototype"),
+            ("var f = a => a; Reflect.ownKeys(f).join()", "length,name"),
+            ("var f = a => a; f.x = 1; Object.getOwnPropertyNames(f).join()", "length,name,x"),
+            ("var f; f = (a, b = 1) => a; [f.name, f.length, (() => 0).name === ''].join()", "f,1,true"),
+            ("function f(a) {} Object.setPrototypeOf(f, null); ['length' in f, 'name' in f].join()", "true,true"),
+            ("function f(a) {} f.length = 9; f.name = 'g'; [f.length, f.name].join()", "1,f"),
+            ("'use strict'; function f(a) {} var r = 'none'; try { f.length = 9; } catch (e) { r = e.name; } r", "TypeError"),
+            ("function f(a) {} delete f.length; delete f.name; [Object.hasOwn(f, 'length'), Object.hasOwn(f, 'name'), f.name].join('|')", "false|false|"),
+            ("function f(a) {} Object.freeze(f); [f.length, f.name, Object.isFrozen(f)].join()", "1,f,true"),
+            ("class C { constructor(a, b = 1) {} static m(a, b) {} #p(a) {} static q() { return new C().#p.length; } } [C.length, C.m.length, C.q()].join()", "1,2,1"),
+            ("class C { static name() {} } typeof C.name", "function"),
+            ("function g(f) { return f.length; } var a = (x) => x, b = (x, y) => x; delete a.name; delete a.length; [g(a), g(a), g(b), g(a)].join()", "0,0,2,0"),
+            ("function* g(a, b, ...c) {} async function h(a, b = 1) {} [g.length, h.length, g.name, h.name].join()", "2,1,g,h"),
+        ] {
+            let actual = eval_fresh(source).map_err(|error| error.to_string());
+            if actual.as_deref() != Ok(expected) {
+                failures.push(format!("{source}: {actual:?}, expected {expected}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn function_length_respects_deletion_and_redefinition() {
+        let source = "
+            function f(a, b, ...args) {}
+            const before = Reflect.get(f, 'length');
+            delete f.length;
+            const missing = Reflect.getOwnPropertyDescriptor(f, 'length') === undefined;
+            const inherited = f.length;
+            const own = Object.hasOwn(f, 'length');
+            const bound = f.bind(null).length;
+            Object.defineProperty(f, 'length', {value: 7});
+            [before, missing, inherited, own, bound, f.length].join(',')";
+        assert_eq!(eval(source), "2,true,0,false,0,7");
     }
 
     #[test]

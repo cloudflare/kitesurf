@@ -370,6 +370,7 @@ fn build_prologue_chunk(
         name: body.name,
         flags: ChunkFlags(body.flags.0 | PROLOGUE_CHUNK_FLAG),
         param_count: body.param_count,
+        length: body.length,
         max_regs: body.max_regs,
         code,
         consts: body.consts.clone(),

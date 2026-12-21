@@ -971,6 +971,7 @@ impl<'a> Compiler<'a> {
             name: f.name,
             flags: ChunkFlags(f.flags),
             param_count: f.param_count,
+            length: f.param_count,
             max_regs,
             code: f.code,
             consts: f.consts,

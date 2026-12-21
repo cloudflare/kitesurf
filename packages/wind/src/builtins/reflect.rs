@@ -135,27 +135,7 @@ fn synthetic_own_descriptor(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Optio
     if header.kind == ObjectKind::RegExp && atom_text_is(vm, atom, "lastIndex") {
         return Some(PropDesc::data(Value::from_i32(0), true, false, false));
     }
-    let is_length = atom_text_is(vm, atom, "length");
-    let is_name = atom_text_is(vm, atom, "name");
-    if header.kind != ObjectKind::Closure || !(is_length || is_name) {
-        return None;
-    }
-    let body = vm
-        .heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
-        .and_then(|chunk| vm.chunks.get(chunk))
-        .and_then(|entry| entry.as_resident());
-    if is_length {
-        let length = body.map_or(0, |body| i32::from(body.param_count));
-        return Some(PropDesc::data(Value::from_i32(length), false, false, true));
-    }
-    let name = body
-        .and_then(|body| vm.atoms.resolve(body.name))
-        .unwrap_or("")
-        .to_owned();
-    Some(PropDesc::data(sval(vm, &name), false, false, true))
+    None
 }
 pub(crate) fn ordinary_own_descriptor(
     vm: &mut Vm,
@@ -168,6 +148,7 @@ pub(crate) fn ordinary_own_descriptor(
         let key = atom_key(vm, atom);
         return get_own_property_desc(vm, host, Value::from_object(id), key);
     }
+    let header = crate::vm::observe_closure_meta(vm, id, header, atom);
     if reflect_ta::is_typed_numeric_key(vm, id, atom) {
         return reflect_ta::own_descriptor(vm, host, id, atom);
     }
@@ -532,6 +513,7 @@ pub(crate) fn object_own_keys(
     if is_proxy(vm, id) {
         return proxy::proxy_own_keys(vm, host, id);
     }
+    crate::vm::materialize_closure_meta(vm, id);
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
         return host.host_own_keys(vm, header.host_handle());
@@ -568,6 +550,10 @@ pub(crate) fn object_own_keys(
         } else {
             strings.push(atom);
         }
+    }
+    if header.kind == ObjectKind::Closure {
+        let first = ["length", "name"].map(|text| vm.atoms.intern(text));
+        strings.sort_by_key(|atom| first.iter().position(|key| key == atom).unwrap_or(2));
     }
     aliases.sort_by_key(|alias| alias.0);
     aliases.dedup_by_key(|alias| alias.0);

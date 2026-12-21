@@ -18,6 +18,9 @@ use super::{
     set_prop, sval, to_bool, with_roots,
 };
 
+// Once a closure has real length and name properties, a missing one was deleted.
+// Synthesizing it again would hide the inherited value and undo that deletion.
+pub(crate) const CLOSURE_META_FLAG: u16 = 1 << 14;
 #[rustfmt::skip]
 mod imp {
 use super::*;
@@ -28,8 +31,6 @@ const ACC: PropertyFlags = PropertyFlags::ACCESSOR;
 const METHOD_FLAGS: PropertyFlags = WRITE.union(CONF);
 const META_FLAGS: PropertyFlags = CONF;
 const DATA_DEFAULT: PropertyFlags = PropertyFlags::DEFAULT;
-// Header flag: closure `length`/`name` have been materialized as own properties.
-const CLOSURE_META_FLAG: u16 = 1 << 14;
 pub(crate) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 /// Partial property descriptor used by `Object.defineProperty` and friends.
 #[derive(Clone, Copy, Default)]
@@ -54,18 +55,7 @@ fn shape_props(vm: &Vm, mut cursor: ShapeId) -> Vec<(Atom, u16, PropertyFlags)> 
 fn read_slot(vm: &Vm, id: ObjectId, h: ObjHeader, offset: u16) -> Value { if offset < u16::from(h.inline_cap) { return vm.heap.inline_value(id, offset as u8); } let index = usize::from(offset - u16::from(h.inline_cap)); vm.heap.overflows.get_raw(h.aux).and_then(|v| v.get(index).copied()).unwrap_or(Value::UNDEFINED) }
 fn convert_dict(vm: &mut Vm, id: ObjectId) -> R<()> { let h = vm.heap.header(id); if h.shape == ShapeId::DICT { return Ok(()); } let mut dict = DictObject::new(); for (atom, offset, flags) in shape_props(vm, h.shape) { dict.insert(atom, flags, read_slot(vm, id, h, offset), Value::UNDEFINED); } if h.aux != 0 && h.shape.is_dynamic() { vm.heap.overflows.free_raw(h.aux); } let dict_id = vm.heap.alloc_dict(dict); let mut next = h; next.shape = ShapeId::DICT; next.aux = dict_id.raw(); vm.heap.set_header(id, &next); Ok(()) }
 fn bump_proto(vm: &mut Vm, id: ObjectId) { if vm.heap.header(id).flags & crate::heap::FLAG_IS_PROTO != 0 { vm.heap.shapes.bump_proto_for_object(id); } }
-fn closure_meta_entry(vm: &mut Vm, atom: Atom, payload: u64) -> OwnEntry {
-    let body = vm.heap.closures.get_raw(payload as u32).and_then(|data| data.chunk).and_then(|chunk| vm.chunks.get(chunk)).and_then(|entry| entry.as_resident());
-    if vm.atoms.resolve(atom).is_some_and(|text| text == "length") { let length = body.map_or(0, |body| i32::from(body.param_count)); return OwnEntry { flags: CONF, value: Value::from_i32(length), setter: Value::UNDEFINED }; }
-    let name = body.and_then(|body| vm.atoms.resolve(body.name)).unwrap_or("").to_owned(); OwnEntry { flags: CONF, value: sval(vm, &name), setter: Value::UNDEFINED }
-}
-fn ensure_closure_meta(vm: &mut Vm, id: ObjectId) {
-    let h = vm.heap.header(id); if h.kind != ObjectKind::Closure || h.flags & CLOSURE_META_FLAG != 0 { return; }
-    let mut marked = h; marked.flags |= CLOSURE_META_FLAG; vm.heap.set_header(id, &marked);
-    let (length_atom, name_atom) = (vm.atoms.intern("length"), vm.atoms.intern("name"));
-    if own_entry(vm, id, length_atom).is_none() { let entry = closure_meta_entry(vm, length_atom, h.payload); let _ = store_entry(vm, id, length_atom, entry); }
-    if own_entry(vm, id, name_atom).is_none() { let entry = closure_meta_entry(vm, name_atom, h.payload); let _ = store_entry(vm, id, name_atom, entry); }
-}
+fn ensure_closure_meta(vm: &mut Vm, id: ObjectId) { crate::vm::materialize_closure_meta(vm, id); }
 /// Reads one own property entry without consulting the prototype chain.
 pub(crate) fn own_entry(vm: &Vm, id: ObjectId, atom: Atom) -> Option<OwnEntry> { let h = vm.heap.header(id); if h.shape == ShapeId::DICT { let e = vm.heap.dicts.get_raw(h.aux)?.get(atom)?; return Some(OwnEntry { flags: e.flags, value: e.value, setter: e.setter }); } let slot = vm.heap.shapes.lookup(h.shape, atom)?; Some(OwnEntry { flags: slot.flags, value: read_slot(vm, id, h, slot.offset), setter: Value::UNDEFINED }) }
 fn index_flags(h: ObjHeader) -> PropertyFlags {
