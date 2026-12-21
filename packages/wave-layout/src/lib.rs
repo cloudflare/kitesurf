@@ -2642,6 +2642,141 @@ mod tests {
         close(outside_marker_x(&engine), 310.0);
     }
 
+    const DIRECTION_MIXES: [(&str, &str); 4] = [
+        ("ltr", "ltr"),
+        ("ltr", "rtl"),
+        ("rtl", "ltr"),
+        ("rtl", "rtl"),
+    ];
+
+    fn float_page(dir: &str, content: &str) -> (Document, LayoutEngine) {
+        layout_html(&format!(
+            "<!doctype html><html><head><style>body,p{{margin:0}} i{{float:left}} \
+             #left{{width:80px;height:40px}} #right{{float:right;width:60px;height:30px}} \
+             b{{display:inline-block;width:20px;height:10px}}</style></head><body>\
+             <div dir='{dir}' style='width:300px;font:16px/20px serif'>{content}</div></body>"
+        ))
+    }
+
+    #[test]
+    fn lines_beside_floats_fit_the_physical_gap_in_every_direction_mix() {
+        let floats = "<i id='left'></i><i id='right'></i>";
+        for (dir, content, x) in [
+            ("ltr", "<p dir='ltr'><b id='t'></b></p>", 80.0),
+            ("rtl", "<p dir='rtl'><b id='t'></b></p>", 220.0),
+            ("ltr", "<p dir='rtl'><b id='t'></b></p>", 220.0),
+            ("rtl", "<p dir='ltr'><b id='t'></b></p>", 80.0),
+            (
+                "ltr",
+                "<p dir='rtl' style='width:200px;margin-left:50px'><b id='t'></b></p>",
+                220.0,
+            ),
+            (
+                "ltr",
+                "<div dir='rtl' style=padding-left:10px><p dir='ltr'><b id='t'></b></p></div>",
+                80.0,
+            ),
+            (
+                "rtl",
+                "<div dir='ltr' style=padding-right:10px><p dir='rtl'><b id='t'></b></p></div>",
+                220.0,
+            ),
+        ] {
+            let (doc, engine) = float_page(dir, &format!("{floats}{content}"));
+            close(rect_of(&doc, &engine, "left").x, 0.0);
+            close(rect_of(&doc, &engine, "right").x, 240.0);
+            close(rect_of(&doc, &engine, "t").x, x);
+        }
+    }
+
+    #[test]
+    fn clear_inside_an_opposite_direction_block_stays_physical() {
+        for (dir, inner) in [("ltr", "rtl"), ("rtl", "ltr")] {
+            for (side, y) in [("left", 40.0), ("right", 30.0)] {
+                let content = format!(
+                    "<i id='left'></i><i id='right'></i><section dir='{inner}'>\
+                     <p id='t' style='clear:{side}'><b></b></p></section>"
+                );
+                let (doc, engine) = float_page(dir, &content);
+                close(rect_of(&doc, &engine, "t").y, y);
+            }
+        }
+    }
+
+    #[test]
+    fn a_float_added_by_an_opposite_direction_block_narrows_later_lines() {
+        for (dir, inner) in [("ltr", "rtl"), ("rtl", "ltr")] {
+            let content = format!(
+                "<section dir='{inner}'><i id='left'></i><p></p></section>\
+                 <p dir='ltr'><b id='t'></b></p>"
+            );
+            let (doc, engine) = float_page(dir, &content);
+            close(rect_of(&doc, &engine, "left").x, 0.0);
+            close(rect_of(&doc, &engine, "t").x, 80.0);
+        }
+    }
+
+    #[test]
+    fn a_later_margin_moves_floats_of_an_opposite_direction_block() {
+        for (dir, inner) in DIRECTION_MIXES {
+            let content = format!(
+                "<section dir='{inner}'><i id='left'></i><i id='right'></i>\
+                 <p style='margin-top:20px'><b></b></p><p dir='ltr'><b id='t'></b></p></section>"
+            );
+            let (doc, engine) = float_page(dir, &content);
+            let left = rect_of(&doc, &engine, "left");
+            let right = rect_of(&doc, &engine, "right");
+            close(left.x, 0.0);
+            close(left.y, 20.0);
+            close(right.x, 240.0);
+            close(right.y, 20.0);
+            close(rect_of(&doc, &engine, "t").x, 80.0);
+        }
+    }
+
+    #[test]
+    fn clearing_an_open_float_keeps_it_in_place_in_every_direction_mix() {
+        for (dir, inner) in DIRECTION_MIXES {
+            for (side, float_y, cleared_y) in [("left", 0.0, 40.0), ("right", 20.0, 20.0)] {
+                let content = format!(
+                    "<section dir='{inner}'><i id='left'></i>\
+                     <p id='t' style='clear:{side};margin-top:20px'><b></b></p></section>"
+                );
+                let (doc, engine) = float_page(dir, &content);
+                close(rect_of(&doc, &engine, "left").y, float_y);
+                close(rect_of(&doc, &engine, "t").y, cleared_y);
+            }
+        }
+    }
+
+    #[test]
+    fn an_opposite_direction_block_wider_than_its_context_keeps_its_full_width() {
+        let (doc, engine) = float_page(
+            "ltr",
+            "<div style='overflow:hidden'><section dir='rtl' style='width:400px'>\
+             <i id='right'></i><p><b id='t'></b></p></section></div>",
+        );
+        close(rect_of(&doc, &engine, "right").x, 340.0);
+        close(rect_of(&doc, &engine, "t").x, 320.0);
+    }
+
+    #[test]
+    fn floats_in_an_rtl_page_keep_their_physical_sides() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0;direction:rtl} \
+             i{float:left;width:50px;height:40px} #right{float:right}</style></head><body>\
+             <i id='left'></i><i id='right'></i><div style='clear:both;width:200px'>\
+             <i id='inner'></i><div id='bfc' style='overflow:hidden;height:10px'></div></div>\
+             </body></html>",
+        );
+        close(rect_of(&doc, &engine, "left").x, 0.0);
+        close(rect_of(&doc, &engine, "right").x, 750.0);
+        close(rect_of(&doc, &engine, "inner").x, 600.0);
+        let bfc = rect_of(&doc, &engine, "bfc");
+        close(bfc.x, 650.0);
+        close(bfc.width, 150.0);
+    }
+
     fn tall_paragraph_html() -> String {
         let mut html = String::from(
             "<!doctype html><html><head><style>body{margin:0} p{margin:0;height:20px}</style></head><body>",
