@@ -4182,6 +4182,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     }
     state.pageUrl = safeUrl;
     state.documentUrl = safeUrl;
+    state.documentCharset = documentCharacterSet(navigateOptions?.charset);
     // The engine carries the effective sandbox restrictions for this committed document. A
     // missing set on a main frame grants every capability.
     state.sandbox = navigateOptions?.sandbox ?? SANDBOX_ALLOW_ALL;
@@ -4420,7 +4421,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             return undefined;
           }
         },
-        characterSet: documentCharacterSet(navigateOptions?.charset),
+        characterSet: state.documentCharset,
         encodingName: (label: string) => {
           try {
             return ks_encoding_name(label);

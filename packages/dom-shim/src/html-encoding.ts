@@ -5,6 +5,7 @@
 // Decodes HTML bytes using a BOM, response charset, and meta charset sniffing.
 
 const NativeTextDecoder = TextDecoder;
+const NativeTextEncoder = TextEncoder;
 const META_CHARSET_SNIFF_BYTES = 1024;
 const REPLACEMENT_LABELS = new Set([
   "csiso2022kr",
@@ -78,6 +79,37 @@ export function encodingFromContentType(contentType: string): string | null {
   const label = parseCharsetFromContentType(contentType);
   const encoding = label === null ? null : getEncoding(label);
   return encoding === "replacement" ? null : encoding;
+}
+
+// CSS Syntax recognizes a byte-exact @charset prefix, not a parsed at-rule.
+// Both the renderer and CSSOM cache consume UTF-8, so normalize before delivery.
+export function stylesheetUtf8Bytes(
+  bytes: Uint8Array,
+  contentType: string,
+  environment: string,
+): Uint8Array {
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return bytes.subarray(3);
+  const encoding = stylesheetEncoding(bytes, contentType, environment);
+  if (encoding === "utf-8") return bytes;
+  if (encoding === "replacement") {
+    return new NativeTextEncoder().encode(bytes.length ? "\uFFFD" : "");
+  }
+  return new NativeTextEncoder().encode(new NativeTextDecoder(encoding).decode(bytes));
+}
+
+function stylesheetEncoding(bytes: Uint8Array, contentType: string, environment: string): string {
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return "utf-16be";
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return "utf-16le";
+  const header = parseCharsetFromContentType(contentType);
+  const protocol = header === null ? null : getEncoding(header);
+  if (protocol) return protocol;
+  let fallback = environment.toLowerCase();
+  if (bytes[0] === 0x40 && bytes[1] === 0x63) {
+    const prefix = new NativeTextDecoder("latin1").decode(bytes.subarray(0, 1024));
+    const label = /^@charset "([^"]+)";/.exec(prefix)?.[1];
+    if (label) fallback = getEncoding(label) ?? fallback;
+  }
+  return fallback === "utf-16le" || fallback === "utf-16be" ? "utf-8" : fallback;
 }
 
 function sniffMetaEncoding(bytes: Uint8Array): string | null {
