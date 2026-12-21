@@ -61,3 +61,30 @@ fn startup_scan_collects_all_buckets_and_skips_inert_templates() {
     assert_eq!(scan.sized_selects, to_u32("select[size],select[multiple]"));
     assert_eq!(scan.scripts.len(), 2);
 }
+
+#[test]
+fn startup_scan_templates_carry_the_declared_shadow_root_options() {
+    let dom = DomHandle::new(
+        "<body><div id=all><template shadowrootmode=closed shadowrootdelegatesfocus \
+         shadowrootserializable shadowrootclonable><p>x</p></template></div>\
+         <div id=one><template shadowrootmode=open shadowrootserializable></template></div>\
+         <div id=none><template shadowrootmode=open></template></div></body>",
+        "https://test.example/",
+    );
+    assert_eq!(dom.collect_startup_scan().shadow_templates.len(), 3);
+
+    let options = [
+        "shadowrootdelegatesfocus",
+        "shadowrootserializable",
+        "shadowrootclonable",
+    ];
+    let declared = |host: &str| {
+        options.map(|name| {
+            let selector = format!("{host} > template[shadowrootmode][{name}]");
+            dom.query_selector(&selector).expect("selector ok") >= 0
+        })
+    };
+    assert_eq!(declared("#all"), [true, true, true]);
+    assert_eq!(declared("#one"), [false, true, false]);
+    assert_eq!(declared("#none"), [false, false, false]);
+}

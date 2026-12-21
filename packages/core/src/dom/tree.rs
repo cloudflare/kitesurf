@@ -2440,14 +2440,27 @@ enum ShadowTemplateEntry {
 /// Adds a template child that lets the DOM shim claim a declarative shadow root the Wave parser
 /// already attached, and registers it before the host's own template children.
 fn synthesize_shadow_template(doc: &mut Document, host: NodeId, root: NodeId) -> Option<NodeId> {
-    let mode = doc.shadow_root_data(root)?.mode;
+    let data = doc.shadow_root_data(root)?;
+    let (mode, options) = (data.mode, data.options);
     let template = doc.create_element(LocalName::from("template"), NamespaceId::Html, None);
-    let attr = QualName::new(None, Namespace::from(""), LocalName::from("shadowrootmode"));
+    let mut declare = |name: &str, value: &str| {
+        let attr = QualName::new(None, Namespace::from(""), LocalName::from(name));
+        doc.set_attribute_by_qname(template, &attr, value);
+    };
     let value = match mode {
         ShadowRootMode::Open => "open",
         ShadowRootMode::Closed => "closed",
     };
-    doc.set_attribute_by_qname(template, &attr, value);
+    declare("shadowrootmode", value);
+    for (name, declared) in [
+        ("shadowrootdelegatesfocus", options.delegates_focus),
+        ("shadowrootserializable", options.serializable),
+        ("shadowrootclonable", options.clonable),
+    ] {
+        if declared {
+            declare(name, "");
+        }
+    }
     if let Some(first) = doc.links(host).and_then(|links| links.first_child) {
         doc.insert_before(first, template);
     } else {

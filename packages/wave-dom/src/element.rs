@@ -308,10 +308,20 @@ pub enum ShadowRootMode {
     Closed,
 }
 
+/// What a declarative template declares besides the mode. The page sees these on the root
+/// and in getHTML, after the parser has already dropped the template that carried them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ShadowRootOptions {
+    pub delegates_focus: bool,
+    pub serializable: bool,
+    pub clonable: bool,
+}
+
 /// Metadata stored for a shadow root node.
 pub struct ShadowRootData {
     pub host: NodeId,
     pub mode: ShadowRootMode,
+    pub options: ShadowRootOptions,
     pub slot_assignment_dirty: bool,
     pub author_styles_dirty: bool,
     pub cascade_data: Box<CascadeData>,
@@ -325,6 +335,7 @@ impl ShadowRootData {
         Self {
             host,
             mode,
+            options: ShadowRootOptions::default(),
             slot_assignment_dirty: true,
             author_styles_dirty: true,
             cascade_data: Box::new(CascadeData::new()),
