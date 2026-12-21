@@ -50,6 +50,10 @@ impl SinglePass<'_> {
                 continue;
             }
             let reg = self.alloc_temp()?;
+            // An earlier element may have allocated a hidden local, which leaves a gap.
+            if u16::from(reg) != start + count {
+                return Err(());
+            }
             self.parse_assignment_into(reg)?;
             count += 1;
             if self.eat_p(P::Comma)? {

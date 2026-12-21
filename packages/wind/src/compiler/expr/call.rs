@@ -684,6 +684,23 @@ mod tests {
     }
 
     #[test]
+    fn array_elements_may_allocate_hidden_locals() {
+        for (source, expected) in [
+            ("[1, class A { static x = 1 }, 2][2]", "2"),
+            (
+                "[class A { static x = 3 }, 1, 2].map(v => v.x || v).join()",
+                "3,1,2",
+            ),
+            ("var a; [9, ([a] = [4], a), 5].join() + a", "9,4,54"),
+            ("var a, b; [b] = [[a] = [4]]; [a, b].join()", "4,4"),
+            ("var a; [...'xy', ([a] = [4], a)].join()", "x,y,4"),
+            ("var a; [, ([a] = [4], a), , 1].join()", ",4,,1"),
+        ] {
+            assert_eq!(eval_fresh(source).expect(source), expected, "{source}");
+        }
+    }
+
+    #[test]
     fn wide_locals_close_upvals_preserve_outer_captured_wide_local() {
         let mut source = String::from("(() => {");
         for index in 0..299 {

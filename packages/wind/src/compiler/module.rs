@@ -554,11 +554,13 @@ impl<'a> Compiler<'a> {
             )
         });
         let mark = self.temp_mark();
-        if let Err(err) = self.prepare_array_window(items, span) {
-            self.free_temps(mark);
-            return Err(err);
-        }
-        let start = (self.ctx().locals_next + mark) as u8;
+        let start = match self.prepare_array_window(items, span) {
+            Ok(start) => start,
+            Err(err) => {
+                self.free_temps(mark);
+                return Err(err);
+            }
+        };
         let payload = start as u32 | ((count as u32) << 8);
         let op = if has_spread {
             ExtOp::NewArrayWithSpread
@@ -570,7 +572,9 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn prepare_array_window(&mut self, items: &[ArrayElem], span: Span) -> Result<(), JsError> {
+    /// Returns the first register: an element may allocate hidden locals, which moves the
+    /// start of the scratch area.
+    fn prepare_array_window(&mut self, items: &[ArrayElem], span: Span) -> Result<u8, JsError> {
         let base = self.alloc_temps(items.len() as u16, span)?;
         for (index, elem) in items.iter().enumerate() {
             let reg = base + index as u8;
@@ -585,7 +589,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        Ok(())
+        Ok(base)
     }
 
     pub(crate) fn emit_object_literal(
