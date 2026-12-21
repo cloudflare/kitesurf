@@ -16,9 +16,8 @@ use wind::vm::{
 };
 
 use super::convert::{
-    closure_declared_length, convert_args, ensure_closure_meta, global_value, key_to_wind,
-    make_closure, make_closure2, make_fallible_closure, prop_named, proxy_value_for_target,
-    set_trap, v8_to_wind_in, wind_to_v8_in, with_active_host,
+    convert_args, global_value, key_to_wind, make_closure, make_closure2, make_fallible_closure,
+    prop_named, proxy_value_for_target, set_trap, v8_to_wind_in, wind_to_v8_in, with_active_host,
 };
 use super::handles::{SharedRef, VmSwap};
 
@@ -102,16 +101,7 @@ fn trampoline_get(
     }
     with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
         let key_wind = key_to_wind(vm, host, shared, key);
-        ensure_closure_meta(vm, host, fn_value, key, key_wind);
-        let mut out =
-            wind::vm::get_element(vm, host, fn_value, key_wind).unwrap_or(Value::UNDEFINED);
-        if key.as_string().as_deref() == Some("length") {
-            if let Some(observed) = out.as_f64() {
-                if let Some(length) = closure_declared_length(vm, host, fn_value, observed) {
-                    out = Value::from_number(length);
-                }
-            }
-        }
+        let out = wind::vm::get_element(vm, host, fn_value, key_wind).unwrap_or(Value::UNDEFINED);
         let converted = wind_to_v8_in(vm, host, shared, out, 0);
         if key.as_string().as_deref() == Some("name") {
             if let Some(hint) = name_hint {
@@ -178,17 +168,9 @@ pub(super) fn sync_function_shell_meta(
     for key_name in ["length", "name"] {
         let key_js = JsValue::from_str(key_name);
         let key_wind = key_to_wind(vm, &mut *host, shared, &key_js);
-        ensure_closure_meta(vm, &mut *host, fn_value, &key_js, key_wind);
-        let Ok(Some(mut desc)) = get_own_property_desc(vm, &mut *host, fn_value, key_wind) else {
+        let Ok(Some(desc)) = get_own_property_desc(vm, &mut *host, fn_value, key_wind) else {
             continue;
         };
-        if key_name == "length" {
-            if let Some(observed) = desc.value.and_then(|value| value.as_f64()) {
-                if let Some(length) = closure_declared_length(vm, &mut *host, fn_value, observed) {
-                    desc.value = Some(Value::from_number(length));
-                }
-            }
-        }
         let mirror = descriptor_to_v8(desc, vm, &mut *host, shared);
         if key_name == "name" {
             if let Some(hint) = name_hint {
@@ -785,7 +767,7 @@ pub(super) fn proxy_gopd(shared: &SharedRef, target: &JsValue, key: &JsValue) ->
         if key.as_string().as_deref() == Some("prototype") && target.is_function() {
             return prototype_descriptor_on_shell(target, desc, vm, host, shared);
         }
-        let Some(mut desc) = desc else {
+        let Some(desc) = desc else {
             if let Some(shell) = target.dyn_ref::<Object>() {
                 let slot =
                     Reflect::get_own_property_descriptor(shell, key).unwrap_or(JsValue::UNDEFINED);
@@ -796,13 +778,6 @@ pub(super) fn proxy_gopd(shared: &SharedRef, target: &JsValue, key: &JsValue) ->
             }
             return JsValue::UNDEFINED;
         };
-        if key.as_string().as_deref() == Some("length") {
-            if let Some(observed) = desc.value.and_then(|value| value.as_f64()) {
-                if let Some(length) = closure_declared_length(vm, host, value, observed) {
-                    desc.value = Some(Value::from_number(length));
-                }
-            }
-        }
         let fixed = desc.configurable == Some(false);
         let mirror = descriptor_to_v8(desc, vm, host, shared);
         if let Some(shell) = target.dyn_ref::<Object>() {
