@@ -26,11 +26,12 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::num::NonZeroU32;
 
+use style::selector_parser::PseudoElement;
 use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use crate::box_builder::{build_box_tree, form_control_metadata_changed, sync_dirty_styles};
-use crate::box_tree::{BoxKind, BoxTree};
+use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, FragmentTree, LayoutCache, ReplacedFragments};
@@ -717,10 +718,21 @@ impl LayoutEngine {
     /// Pseudo-element boxes have no DOM node, so a hit on one, or on an anonymous box inside
     /// it, targets the element that generated it, even when that element is `display: contents`.
     fn pseudo_hit_node(&self, box_id: BoxId) -> Option<NodeId> {
+        Some(self.enclosing_pseudo_box(box_id)?.origin)
+    }
+
+    /// The pseudo-element a hit landed in. The hit's own node is the originating element, so
+    /// this is the only way to tell `::before` or `::after` from the element itself.
+    pub fn hit_pseudo(&self, hit: query::HitTestResult) -> Option<PseudoElement> {
+        let fragment = self.fragments.get(hit.fragment_id)?;
+        Some(self.enclosing_pseudo_box(fragment.box_id)?.pseudo)
+    }
+
+    fn enclosing_pseudo_box(&self, box_id: BoxId) -> Option<PseudoSource> {
         let mut current = Some(box_id);
         while let Some(id) = current {
-            if let Some(origin) = self.boxes.pseudo_origin(id) {
-                return Some(origin);
+            if let Some(source) = self.boxes.pseudo_box(id) {
+                return Some(source);
             }
             let box_node = self.boxes.get(id)?;
             if box_node.node_id.is_some() {

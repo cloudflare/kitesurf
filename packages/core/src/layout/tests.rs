@@ -37,6 +37,7 @@ mod hit_test_fixed_scroll;
 mod hit_test_line_ripple;
 mod hit_test_paint_order;
 mod hit_test_pointer_events;
+mod hit_test_pseudo_kind;
 mod hit_test_root_and_slot;
 mod hit_test_transform;
 mod hit_test_viewport_and_clip;
