@@ -24,7 +24,7 @@ use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, Physical
 pub const MAX_TILES_PER_AXIS: usize = 512;
 
 /// Hard total tile cap across both axes for backgrounds and gradients.
-pub const MAX_TOTAL_TILES: usize = 4096;
+pub const MAX_TOTAL_TILES: usize = 32_768;
 
 /// Hard cap on `tiles * stops` emitted for one tiled gradient layer.
 pub const MAX_GRADIENT_TILE_STOPS: usize = 65_536;

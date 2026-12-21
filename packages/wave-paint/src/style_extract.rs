@@ -6,14 +6,22 @@
 
 use style::color::AbsoluteColor;
 use style::properties::ComputedValues;
-use style::values::computed::basic_shape::{BasicShape, ClipPath, ShapeRadius};
+use style::values::computed::basic_shape::{
+    BasicShape, ClipPath, FillRule, PathOrShapeFunction, Shape as ComputedShape,
+    ShapeCommand as ComputedShapeCommand, ShapeRadius,
+};
 use style::values::computed::image::LineDirection;
 use style::values::computed::{
     BackgroundClip, BackgroundOrigin, BackgroundRepeat, BackgroundSize, Blend, BoxShadow, Color,
     ColorOrAuto, Filter, FontStyle as StyloFontStyle, Image, Isolation, Length, LengthPercentage,
-    NonNegativeLengthPercentage, ObjectFit, OutlineStyle, PositionOrAuto, TextDecorationLine,
-    TextDecorationStyle,
+    Margin, NonNegativeLengthPercentage, ObjectFit, OutlineStyle, Position, PositionOrAuto,
+    TextDecorationLine, TextDecorationStyle,
 };
+use style::values::generics::basic_shape::{
+    ArcSize, ArcSweep, AxisEndPoint, CommandEndPoint, ControlPoint, ControlReference,
+    GenericShapeCommand,
+};
+use kurbo::{BezPath, PathEl, Point};
 use style::values::generics::image::{
     Circle, Ellipse, EndingShape, GradientFlags, GradientItem, ShapeExtent,
 };
@@ -585,9 +593,8 @@ fn geometry_box_rect(
     use style::values::generics::basic_shape::{ShapeBox, ShapeGeometryBox};
     match box_kind {
         ShapeGeometryBox::ElementDependent => border_rect,
-        ShapeGeometryBox::FillBox | ShapeGeometryBox::StrokeBox | ShapeGeometryBox::ViewBox => {
-            border_rect
-        }
+        ShapeGeometryBox::FillBox => content_rect,
+        ShapeGeometryBox::StrokeBox | ShapeGeometryBox::ViewBox => border_rect,
         ShapeGeometryBox::ShapeBox(ShapeBox::BorderBox) => border_rect,
         ShapeGeometryBox::ShapeBox(ShapeBox::PaddingBox) => padding_rect,
         ShapeGeometryBox::ShapeBox(ShapeBox::ContentBox) => content_rect,
@@ -679,6 +686,434 @@ fn resolve_shape_center(position: &PositionOrAuto, rect: PhysicalRect) -> [f32; 
     }
 }
 
+fn resolve_lp_f64(lp: &LengthPercentage, basis: f32) -> f64 {
+    f64::from(lp.resolve(Length::new(basis.max(0.0))).px())
+}
+
+fn resolve_position_xy(pos: &Position, rect: PhysicalRect) -> (f64, f64) {
+    (
+        f64::from(rect.x) + resolve_lp_f64(&pos.horizontal, rect.width),
+        f64::from(rect.y) + resolve_lp_f64(&pos.vertical, rect.height),
+    )
+}
+
+type SvgPathPos = style::values::generics::position::Position<f32, f32>;
+
+fn svg_path_endpoint(
+    point: &CommandEndPoint<SvgPathPos, f32>,
+    rect: PhysicalRect,
+    current: (f64, f64),
+) -> (f64, f64) {
+    match point {
+        CommandEndPoint::ToPosition(pos) => (
+            f64::from(rect.x) + f64::from(pos.horizontal),
+            f64::from(rect.y) + f64::from(pos.vertical),
+        ),
+        CommandEndPoint::ByCoordinate(coord) => (
+            current.0 + f64::from(coord.x),
+            current.1 + f64::from(coord.y),
+        ),
+    }
+}
+
+fn svg_path_control(
+    point: &ControlPoint<SvgPathPos, f32>,
+    rect: PhysicalRect,
+    current: (f64, f64),
+    end: (f64, f64),
+) -> (f64, f64) {
+    match point {
+        ControlPoint::Absolute(pos) => (
+            f64::from(rect.x) + f64::from(pos.horizontal),
+            f64::from(rect.y) + f64::from(pos.vertical),
+        ),
+        ControlPoint::Relative(rel) => {
+            let base = match rel.reference {
+                ControlReference::Start => current,
+                ControlReference::End => end,
+                ControlReference::Origin => (f64::from(rect.x), f64::from(rect.y)),
+            };
+            (
+                base.0 + f64::from(rel.coord.x),
+                base.1 + f64::from(rel.coord.y),
+            )
+        }
+    }
+}
+
+fn append_svg_arc(
+    path: &mut BezPath,
+    from: (f64, f64),
+    to: (f64, f64),
+    rx: f64,
+    ry: f64,
+    x_rotation: f64,
+    large_arc: bool,
+    sweep: bool,
+) {
+    let arc = kurbo::SvgArc {
+        from: Point::new(from.0, from.1),
+        to: Point::new(to.0, to.1),
+        radii: kurbo::Vec2::new(rx, ry),
+        x_rotation,
+        large_arc,
+        sweep,
+    };
+    match kurbo::Arc::from_svg_arc(&arc) {
+        Some(arc) => arc.to_cubic_beziers(0.25, |c1, c2, p| path.curve_to(c1, c2, p)),
+        None => {
+            path.line_to(to);
+        }
+    }
+}
+
+fn signed_area(points: &[Point]) -> f64 {
+    let mut sum = 0.0;
+    for index in 0..points.len() {
+        let a = points[index];
+        let b = points[(index + 1) % points.len()];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    sum * 0.5
+}
+
+fn point_in_polygon(point: Point, polygon: &[Point]) -> bool {
+    let mut inside = false;
+    let mut previous = polygon.len().saturating_sub(1);
+    for (index, current) in polygon.iter().enumerate() {
+        let a = *current;
+        let b = polygon[previous];
+        let crosses = (a.y > point.y) != (b.y > point.y);
+        let x = (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x;
+        if crosses && point.x < x {
+            inside = !inside;
+        }
+        previous = index;
+    }
+    inside
+}
+
+fn split_simple_cycles(points: Vec<Point>) -> Vec<Vec<Point>> {
+    let mut cycles = Vec::new();
+    let mut stack: Vec<Point> = Vec::new();
+    for point in points {
+        let existing = stack
+            .iter()
+            .position(|q| (q.x - point.x).abs() < 1e-6 && (q.y - point.y).abs() < 1e-6);
+        if let Some(index) = existing {
+            if stack.len().saturating_sub(index) >= 3 {
+                cycles.push(stack[index..].to_vec());
+            }
+            stack.truncate(index + 1);
+        } else {
+            stack.push(point);
+        }
+    }
+    if stack.len() >= 3 {
+        cycles.push(stack);
+    }
+    cycles
+}
+
+fn normalize_evenodd(path: &mut BezPath) {
+    let mut subpaths: Vec<Vec<Point>> = Vec::new();
+    let mut current: Vec<Point> = Vec::new();
+    kurbo::flatten(path.elements().iter().copied(), 0.25, |el| match el {
+        PathEl::MoveTo(point) => {
+            if current.len() >= 3 {
+                subpaths.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            current.push(point);
+        }
+        PathEl::LineTo(point) => {
+            let duplicate = current.last().is_some_and(|last| {
+                (last.x - point.x).abs() < 1e-9 && (last.y - point.y).abs() < 1e-9
+            });
+            if !duplicate {
+                current.push(point);
+            }
+        }
+        PathEl::ClosePath => {
+            if current.len() >= 3 {
+                subpaths.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+        _ => {}
+    });
+    if current.len() >= 3 {
+        subpaths.push(current);
+    }
+    let mut cycles: Vec<Vec<Point>> = Vec::new();
+    for subpath in subpaths {
+        cycles.extend(split_simple_cycles(subpath));
+    }
+    if cycles.is_empty() {
+        return;
+    }
+    let areas: Vec<f64> = cycles.iter().map(|cycle| signed_area(cycle)).collect();
+    let mut out = BezPath::new();
+    for (index, cycle) in cycles.iter().enumerate() {
+        let depth = cycles
+            .iter()
+            .enumerate()
+            .filter(|(other, polygon)| *other != index && point_in_polygon(cycle[0], polygon))
+            .count();
+        let reverse = (areas[index] > 0.0) != (depth % 2 == 0);
+        out.move_to(cycle[0]);
+        let points: Vec<Point> = if reverse {
+            cycle.iter().skip(1).rev().copied().collect()
+        } else {
+            cycle.iter().skip(1).copied().collect()
+        };
+        for point in points {
+            out.line_to(point);
+        }
+        out.close_path();
+    }
+    *path = out;
+}
+
+fn path_shape_to_clip(
+    path: &style::values::generics::basic_shape::Path,
+    rect: PhysicalRect,
+) -> Option<BezPath> {
+    let normalized = path.path.normalize(true);
+    let mut out = BezPath::new();
+    let mut current = (0.0, 0.0);
+    let mut start = (0.0, 0.0);
+    for command in normalized.commands() {
+        match command {
+            GenericShapeCommand::Move { point } => {
+                let point = svg_path_endpoint(point, rect, current);
+                out.move_to(point);
+                current = point;
+                start = point;
+            }
+            GenericShapeCommand::Line { point } => {
+                let point = svg_path_endpoint(point, rect, current);
+                out.line_to(point);
+                current = point;
+            }
+            GenericShapeCommand::CubicCurve {
+                point,
+                control1,
+                control2,
+            } => {
+                let end = svg_path_endpoint(point, rect, current);
+                let c1 = svg_path_control(control1, rect, current, end);
+                let c2 = svg_path_control(control2, rect, current, end);
+                out.curve_to(c1, c2, end);
+                current = end;
+            }
+            GenericShapeCommand::Arc {
+                point,
+                radii,
+                arc_sweep,
+                arc_size,
+                rotate,
+            } => {
+                let end = svg_path_endpoint(point, rect, current);
+                let rx = f64::from(radii.rx).abs();
+                let ry = radii.ry.as_ref().map_or(rx, |v| f64::from(*v).abs());
+                append_svg_arc(
+                    &mut out,
+                    current,
+                    end,
+                    rx,
+                    ry,
+                    f64::from(*rotate).to_radians(),
+                    matches!(arc_size, ArcSize::Large),
+                    matches!(arc_sweep, ArcSweep::Cw),
+                );
+                current = end;
+            }
+            GenericShapeCommand::Close => {
+                out.close_path();
+                current = start;
+            }
+            _ => {}
+        }
+    }
+    if path.fill == FillRule::Evenodd {
+        normalize_evenodd(&mut out);
+    }
+    (!out.elements().is_empty()).then_some(out)
+}
+
+fn resolve_shape_endpoint(
+    point: &CommandEndPoint<Position, LengthPercentage>,
+    rect: PhysicalRect,
+    current: (f64, f64),
+) -> (f64, f64) {
+    match point {
+        CommandEndPoint::ToPosition(pos) => resolve_position_xy(pos, rect),
+        CommandEndPoint::ByCoordinate(coord) => (
+            current.0 + resolve_lp_f64(&coord.x, rect.width),
+            current.1 + resolve_lp_f64(&coord.y, rect.height),
+        ),
+    }
+}
+
+fn resolve_shape_control(
+    point: &ControlPoint<Position, LengthPercentage>,
+    rect: PhysicalRect,
+    current: (f64, f64),
+    end: (f64, f64),
+) -> (f64, f64) {
+    match point {
+        ControlPoint::Absolute(pos) => resolve_position_xy(pos, rect),
+        ControlPoint::Relative(rel) => {
+            let base = match rel.reference {
+                ControlReference::Start => current,
+                ControlReference::End => end,
+                ControlReference::Origin => (f64::from(rect.x), f64::from(rect.y)),
+            };
+            (
+                base.0 + resolve_lp_f64(&rel.coord.x, rect.width),
+                base.1 + resolve_lp_f64(&rel.coord.y, rect.height),
+            )
+        }
+    }
+}
+
+fn resolve_shape_axis(
+    axis: &AxisEndPoint<LengthPercentage, LengthPercentage>,
+    origin: f32,
+    basis: f32,
+    current: f64,
+) -> f64 {
+    match axis {
+        AxisEndPoint::ToPosition(lp) => f64::from(origin) + resolve_lp_f64(lp, basis),
+        AxisEndPoint::ByCoordinate(lp) => current + resolve_lp_f64(lp, basis),
+    }
+}
+
+fn computed_shape_to_clip(shape: &ComputedShape, rect: PhysicalRect) -> Option<BezPath> {
+    let mut out = BezPath::new();
+    let mut current = (0.0, 0.0);
+    let mut start = (0.0, 0.0);
+    let mut last = LastCurve::None;
+    for command in shape.commands() {
+        match command {
+            ComputedShapeCommand::Move { point } => {
+                let point = resolve_shape_endpoint(point, rect, current);
+                out.move_to(point);
+                current = point;
+                start = point;
+                last = LastCurve::None;
+            }
+            ComputedShapeCommand::Line { point } => {
+                let point = resolve_shape_endpoint(point, rect, current);
+                out.line_to(point);
+                current = point;
+                last = LastCurve::None;
+            }
+            ComputedShapeCommand::HLine { x } => {
+                let x = resolve_shape_axis(x, rect.x, rect.width, current.0);
+                out.line_to((x, current.1));
+                current.0 = x;
+                last = LastCurve::None;
+            }
+            ComputedShapeCommand::VLine { y } => {
+                let y = resolve_shape_axis(y, rect.y, rect.height, current.1);
+                out.line_to((current.0, y));
+                current.1 = y;
+                last = LastCurve::None;
+            }
+            ComputedShapeCommand::CubicCurve {
+                point,
+                control1,
+                control2,
+            } => {
+                let end = resolve_shape_endpoint(point, rect, current);
+                let c1 = resolve_shape_control(control1, rect, current, end);
+                let c2 = resolve_shape_control(control2, rect, current, end);
+                out.curve_to(c1, c2, end);
+                current = end;
+                last = LastCurve::Cubic(c2);
+            }
+            ComputedShapeCommand::QuadCurve { point, control1 } => {
+                let end = resolve_shape_endpoint(point, rect, current);
+                let control = resolve_shape_control(control1, rect, current, end);
+                out.quad_to(control, end);
+                current = end;
+                last = LastCurve::Quad(control);
+            }
+            ComputedShapeCommand::SmoothCubic { point, control2 } => {
+                let end = resolve_shape_endpoint(point, rect, current);
+                let c1 = match last {
+                    LastCurve::Cubic(control) => {
+                        (2.0 * current.0 - control.0, 2.0 * current.1 - control.1)
+                    }
+                    _ => current,
+                };
+                let c2 = resolve_shape_control(control2, rect, current, end);
+                out.curve_to(c1, c2, end);
+                current = end;
+                last = LastCurve::Cubic(c2);
+            }
+            ComputedShapeCommand::SmoothQuad { point } => {
+                let end = resolve_shape_endpoint(point, rect, current);
+                let control = match last {
+                    LastCurve::Quad(control) => {
+                        (2.0 * current.0 - control.0, 2.0 * current.1 - control.1)
+                    }
+                    _ => current,
+                };
+                out.quad_to(control, end);
+                current = end;
+                last = LastCurve::Quad(control);
+            }
+            ComputedShapeCommand::Arc {
+                point,
+                radii,
+                arc_sweep,
+                arc_size,
+                rotate,
+            } => {
+                let end = resolve_shape_endpoint(point, rect, current);
+                let diagonal = ((rect.width * rect.width + rect.height * rect.height) * 0.5).sqrt();
+                let rx = resolve_lp_f64(&radii.rx, diagonal);
+                let ry = radii
+                    .ry
+                    .as_ref()
+                    .map_or(rx, |v| resolve_lp_f64(v, diagonal));
+                append_svg_arc(
+                    &mut out,
+                    current,
+                    end,
+                    rx,
+                    ry,
+                    f64::from(rotate.degrees()).to_radians(),
+                    matches!(arc_size, ArcSize::Large),
+                    matches!(arc_sweep, ArcSweep::Cw),
+                );
+                current = end;
+                last = LastCurve::None;
+            }
+            ComputedShapeCommand::Close => {
+                out.close_path();
+                current = start;
+                last = LastCurve::None;
+            }
+        }
+    }
+    if shape.fill == FillRule::Evenodd {
+        normalize_evenodd(&mut out);
+    }
+    (!out.elements().is_empty()).then_some(out)
+}
+
+enum LastCurve {
+    None,
+    Cubic((f64, f64)),
+    Quad((f64, f64)),
+}
+
 fn shape_to_clip(shape: &BasicShape, rect: PhysicalRect) -> Option<ClipShape> {
     match shape {
         BasicShape::Rect(inset) => {
@@ -692,8 +1127,8 @@ fn shape_to_clip(shape: &BasicShape, rect: PhysicalRect) -> Option<ClipShape> {
                 width: (rect.width - left - right).max(0.0),
                 height: (rect.height - top - bottom).max(0.0),
             };
-            let w = Length::new(inner.width);
-            let h = Length::new(inner.height);
+            let w = Length::new(rect.width);
+            let h = Length::new(rect.height);
             let radii = [
                 corner_radius_from_lp(&inset.round.top_left, w, h),
                 corner_radius_from_lp(&inset.round.top_right, w, h),
@@ -749,20 +1184,30 @@ fn shape_to_clip(shape: &BasicShape, rect: PhysicalRect) -> Option<ClipShape> {
             if polygon.coordinates.len() < 3 {
                 return None;
             }
-            let mut path = kurbo::BezPath::new();
+            let mut path = BezPath::new();
             for (index, coord) in polygon.coordinates.iter().enumerate() {
                 let x = rect.x + coord.0.resolve(Length::new(rect.width)).px();
                 let y = rect.y + coord.1.resolve(Length::new(rect.height)).px();
+                let point = Point::new(f64::from(x), f64::from(y));
                 if index == 0 {
-                    path.move_to(kurbo::Point::new(f64::from(x), f64::from(y)));
+                    path.move_to(point);
                 } else {
-                    path.line_to(kurbo::Point::new(f64::from(x), f64::from(y)));
+                    path.line_to(point);
                 }
             }
             path.close_path();
+            if polygon.fill == FillRule::Evenodd {
+                normalize_evenodd(&mut path);
+            }
             Some(ClipShape::Path(path))
         }
-        BasicShape::PathOrShape(_) => None,
+        BasicShape::PathOrShape(function) => {
+            let path = match function {
+                PathOrShapeFunction::Path(path) => path_shape_to_clip(path, rect)?,
+                PathOrShapeFunction::Shape(shape) => computed_shape_to_clip(shape, rect)?,
+            };
+            Some(ClipShape::Path(path))
+        }
     }
 }
 
@@ -964,12 +1409,47 @@ pub fn extract_effect_spec(
     )
 }
 
+fn computed_margin_edges(cv: &ComputedValues, basis: f32) -> PhysicalEdges {
+    let margin = cv.get_margin();
+    let resolve = |value: &Margin| match value {
+        Margin::LengthPercentage(lp) => lp.resolve(Length::new(basis.max(0.0))).px().max(0.0),
+        _ => 0.0,
+    };
+    PhysicalEdges {
+        top: resolve(&margin.margin_top),
+        right: resolve(&margin.margin_right),
+        bottom: resolve(&margin.margin_bottom),
+        left: resolve(&margin.margin_left),
+    }
+}
+
 /// Extract group effects for an inline element using its decoration bounds.
 pub fn extract_inline_effect_spec(
     cv: &ComputedValues,
     border_rect: PhysicalRect,
 ) -> EffectLayerSpec {
-    let mut spec = extract_effect_spec_with_border_rect(cv, border_rect);
+    let radii = border_radii(cv, border_rect);
+    let border = computed_border_widths(cv);
+    let padding = PhysicalEdges::default();
+    let margin = computed_margin_edges(cv, border_rect.width);
+    let margin_rect = PhysicalRect {
+        x: border_rect.x - margin.left,
+        y: border_rect.y - margin.top,
+        width: border_rect.width + margin.left + margin.right,
+        height: border_rect.height + margin.top + margin.bottom,
+    };
+    let mut spec = build_effect_spec(
+        cv,
+        border_rect,
+        border_rect,
+        border_rect,
+        margin_rect,
+        radii,
+        border,
+        padding,
+        None,
+        None,
+    );
     spec.opacity = 1.0;
     spec
 }
@@ -1077,6 +1557,100 @@ fn resolve_size_component(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IntrinsicSize {
+    Size([f32; 2]),
+    Ratio(f32),
+    Width(f32),
+    Height(f32),
+    None,
+}
+
+impl IntrinsicSize {
+    fn from_provider(width: f32, height: f32) -> Self {
+        if width > 0.0 && height > 0.0 {
+            Self::Size([width, height])
+        } else if width < 0.0 {
+            Self::Ratio(-width)
+        } else if width > 0.0 {
+            Self::Width(width)
+        } else if height > 0.0 {
+            Self::Height(height)
+        } else {
+            Self::None
+        }
+    }
+
+    fn ratio(self) -> Option<f32> {
+        match self {
+            Self::Size([width, height]) if width > 0.0 && height > 0.0 => Some(width / height),
+            Self::Ratio(ratio) if ratio > 0.0 => Some(ratio),
+            _ => None,
+        }
+    }
+
+    fn auto(self, area: [f32; 2]) -> [f32; 2] {
+        match self {
+            Self::Size([width, height]) if width > 0.0 && height > 0.0 => [width, height],
+            Self::Width(width) if width > 0.0 => [width, area[1]],
+            Self::Height(height) if height > 0.0 => [area[0], height],
+            Self::Ratio(ratio) if ratio > 0.0 && area[0] > 0.0 && area[1] > 0.0 => {
+                if area[0] / area[1] > ratio {
+                    [area[1] * ratio, area[1]]
+                } else {
+                    [area[0], area[0] / ratio]
+                }
+            }
+            _ => area,
+        }
+    }
+
+    fn cover_or_contain(self, area: [f32; 2], cover: bool) -> [f32; 2] {
+        let Some(ratio) = self.ratio() else {
+            return self.auto(area);
+        };
+        if ratio <= 0.0 || area[0] <= 0.0 || area[1] <= 0.0 {
+            return self.auto(area);
+        }
+        let (width, height) = if area[0] / area[1] > ratio {
+            (area[1] * ratio, area[1])
+        } else {
+            (area[0], area[0] / ratio)
+        };
+        if !cover {
+            return [width, height];
+        }
+        let scale = (area[0] / width).max(area[1] / height);
+        [width * scale, height * scale]
+    }
+
+    fn explicit_auto_axis(self, given: f32, horizontal: bool, area: [f32; 2]) -> f32 {
+        match self {
+            Self::Size([width, height]) if width > 0.0 && height > 0.0 => {
+                if horizontal {
+                    given * (height / width)
+                } else {
+                    given * (width / height)
+                }
+            }
+            Self::Ratio(ratio) if ratio > 0.0 => {
+                if horizontal {
+                    given / ratio
+                } else {
+                    given * ratio
+                }
+            }
+            _ => {
+                if horizontal {
+                    area[1]
+                } else {
+                    area[0]
+                }
+            }
+        }
+    }
+}
+
 struct LayerGeometry {
     paint_rect: PhysicalRect,
     tile_size: [f32; 2],
@@ -1096,7 +1670,7 @@ fn layer_geometry(
     shapes: [CornerShape; 4],
     border: PhysicalEdges,
     padding: PhysicalEdges,
-    natural: Option<[f32; 2]>,
+    natural: IntrinsicSize,
     fixed_viewport: Option<PhysicalRect>,
 ) -> LayerGeometry {
     let clip_kind = nth_layer(bg.clip, index)
@@ -1140,45 +1714,28 @@ fn layer_geometry(
     let size_kind = nth_layer(bg.size, index)
         .cloned()
         .unwrap_or_else(BackgroundSize::auto);
-    let extent_natural = natural.unwrap_or([origin_rect.width, origin_rect.height]);
+    let area = [origin_rect.width.max(0.0), origin_rect.height.max(0.0)];
     let (mut width, mut height) = match size_kind {
         BackgroundSize::ExplicitSize { width, height } => {
             let w = resolve_size_component(&width, origin_rect.width);
             let h = resolve_size_component(&height, origin_rect.height);
             match (w, h) {
                 (Some(w), Some(h)) => (w, h),
-                (Some(w), None) => {
-                    let resolved_h = match natural {
-                        Some([nw, nh]) if nw > 0.0 && nh > 0.0 => w * (nh / nw),
-                        _ => origin_rect.height,
-                    };
-                    (w, resolved_h)
+                (Some(w), None) => (w, natural.explicit_auto_axis(w, true, area)),
+                (None, Some(h)) => (natural.explicit_auto_axis(h, false, area), h),
+                (None, None) => {
+                    let size = natural.auto(area);
+                    (size[0], size[1])
                 }
-                (None, Some(h)) => {
-                    let resolved_w = match natural {
-                        Some([nw, nh]) if nw > 0.0 && nh > 0.0 => h * (nw / nh),
-                        _ => origin_rect.width,
-                    };
-                    (resolved_w, h)
-                }
-                (None, None) => (extent_natural[0], extent_natural[1]),
             }
         }
         BackgroundSize::Cover => {
-            let scale = if extent_natural[0] > 0.0 && extent_natural[1] > 0.0 {
-                (origin_rect.width / extent_natural[0]).max(origin_rect.height / extent_natural[1])
-            } else {
-                1.0
-            };
-            (extent_natural[0] * scale, extent_natural[1] * scale)
+            let size = natural.cover_or_contain(area, true);
+            (size[0], size[1])
         }
         BackgroundSize::Contain => {
-            let scale = if extent_natural[0] > 0.0 && extent_natural[1] > 0.0 {
-                (origin_rect.width / extent_natural[0]).min(origin_rect.height / extent_natural[1])
-            } else {
-                1.0
-            };
-            (extent_natural[0] * scale, extent_natural[1] * scale)
+            let size = natural.cover_or_contain(area, false);
+            (size[0], size[1])
         }
     };
     if !width.is_finite() || width <= 0.0 {
@@ -1508,12 +2065,7 @@ fn extract_image_layer(
     provider: Option<&dyn PaintResourceProvider>,
     fixed_viewport: Option<PhysicalRect>,
 ) -> Option<BackgroundLayer> {
-    let natural_for_url = |url: &str| -> Option<[f32; 2]> {
-        provider
-            .and_then(|p| node.and_then(|n| p.background_image(n, url)))
-            .map(|(_, w, h)| [w, h])
-    };
-    let geometry = |natural: Option<[f32; 2]>| {
+    let geometry = |natural: IntrinsicSize| {
         layer_geometry(
             lists,
             index,
@@ -1532,23 +2084,12 @@ fn extract_image_layer(
         Image::None => None,
         Image::Url(url) => {
             let url_str = url.url().map(|u| u.as_str()).unwrap_or("");
-            let (hash, natural) =
-                match provider.and_then(|p| node.and_then(|n| p.background_image(n, url_str))) {
-                    Some((hash, w, h)) => (hash, [w, h]),
-                    None => {
-                        let mut hasher = rustc_hash::FxHasher::default();
-                        use std::hash::Hasher;
-                        hasher.write(url_str.as_bytes());
-                        (hasher.finish(), [0.0, 0.0])
-                    }
-                };
-            if natural[0] <= 0.0 || natural[1] <= 0.0 {
-                return None;
-            }
+            let (hash, natural_width, natural_height) =
+                provider.and_then(|p| node.and_then(|n| p.background_image(n, url_str)))?;
             let work = provider
                 .and_then(|p| node.and_then(|n| p.background_image_work(n, url_str)))
                 .or_else(|| data_svg_work(url_str));
-            let g = geometry(Some(natural));
+            let g = geometry(IntrinsicSize::from_provider(natural_width, natural_height));
             Some(BackgroundLayer::TiledImage {
                 image_hash: hash,
                 tile_size: wave_layout::geometry::PhysicalSize {
@@ -1566,8 +2107,7 @@ fn extract_image_layer(
             })
         }
         Image::Gradient(gradient) => {
-            let g = geometry(None);
-            let _ = natural_for_url;
+            let g = geometry(IntrinsicSize::None);
             match gradient.as_ref() {
                 style::values::computed::Gradient::Linear {
                     direction,

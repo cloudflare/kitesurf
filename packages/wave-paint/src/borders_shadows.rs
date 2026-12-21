@@ -4,9 +4,18 @@
 
 //! CSS border geometry, outlines, and box-shadow painting.
 
+use crate::style_extract::{current_color, resolve_color};
 use crate::{BoxShadowParams, ClipShape, PaintSink, Rgba8};
-use wave_layout::geometry::{PhysicalEdges, PhysicalRect};
 use kurbo::{BezPath, Point, Vec2};
+use style::color::AbsoluteColor;
+use style::properties::ComputedValues;
+use style::values::computed::{
+    BorderCollapse, BorderSideWidth, BorderStyle, Color, DirectionProperty, Display, Visibility,
+};
+use wave_dom::{Document, NodeId};
+use wave_layout::fragment::FragmentTree;
+use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
+use wave_layout::FragmentId;
 
 const CIRCLE_KAPPA: f64 = 0.552_284_75;
 const CORNER_TOLERANCE: f64 = 0.1;
@@ -1398,6 +1407,967 @@ pub fn paint_box_shadows<S: PaintSink>(
 /// Convert elliptical radii to the circular approximation used by shadows.
 pub fn shadow_radii(radii: [CornerRadius; 4]) -> [f32; 4] {
     circular_radii(radii)
+}
+
+/// Whether a computed style is a table box.
+pub fn is_table_style(cv: &ComputedValues) -> bool {
+    matches!(
+        *cv.get_box().get_display(),
+        Display::Table | Display::InlineTable
+    )
+}
+
+/// Whether a computed style is a table box using the collapsed border model.
+pub fn is_collapsed_table_style(cv: &ComputedValues) -> bool {
+    is_table_style(cv)
+        && matches!(
+            cv.get_inherited_table().border_collapse,
+            BorderCollapse::Collapse
+        )
+}
+
+/// Whether a computed style is a table cell inheriting the collapsed border model.
+pub fn is_collapsed_border_cell_style(cv: &ComputedValues) -> bool {
+    matches!(*cv.get_box().get_display(), Display::TableCell)
+        && matches!(
+            cv.get_inherited_table().border_collapse,
+            BorderCollapse::Collapse
+        )
+}
+
+#[derive(Clone, Copy)]
+struct CollapsedEdge {
+    width: f32,
+    style: BorderStyleKind,
+    hidden: bool,
+    color: Rgba8,
+    side: u8,
+}
+
+impl CollapsedEdge {
+    const EMPTY: Self = Self {
+        width: 0.0,
+        style: BorderStyleKind::None,
+        hidden: false,
+        color: Rgba8::TRANSPARENT,
+        side: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct CollapsedCandidate {
+    edge: CollapsedEdge,
+    elem: u8,
+    order: u32,
+}
+
+const EMPTY_COLLAPSED_CANDIDATE: CollapsedCandidate = CollapsedCandidate {
+    edge: CollapsedEdge::EMPTY,
+    elem: 0,
+    order: u32::MAX,
+};
+
+fn collapsed_edge_from_side(
+    width: &BorderSideWidth,
+    style: BorderStyle,
+    color: &Color,
+    current: &AbsoluteColor,
+    side: u8,
+) -> CollapsedEdge {
+    if matches!(style, BorderStyle::Hidden) {
+        return CollapsedEdge {
+            width: 0.0,
+            style: BorderStyleKind::None,
+            hidden: true,
+            color: Rgba8::TRANSPARENT,
+            side,
+        };
+    }
+    let kind = match style {
+        BorderStyle::None => BorderStyleKind::None,
+        BorderStyle::Solid => BorderStyleKind::Solid,
+        BorderStyle::Dashed => BorderStyleKind::Dashed,
+        BorderStyle::Dotted => BorderStyleKind::Dotted,
+        BorderStyle::Double => BorderStyleKind::Double,
+        BorderStyle::Groove => BorderStyleKind::Groove,
+        BorderStyle::Ridge => BorderStyleKind::Ridge,
+        BorderStyle::Inset => BorderStyleKind::Inset,
+        BorderStyle::Outset => BorderStyleKind::Outset,
+        BorderStyle::Hidden => BorderStyleKind::None,
+    };
+    if kind == BorderStyleKind::None {
+        return CollapsedEdge {
+            width: 0.0,
+            style: BorderStyleKind::None,
+            hidden: false,
+            color: Rgba8::TRANSPARENT,
+            side,
+        };
+    }
+    let width = width.0.to_f32_px().max(0.0);
+    CollapsedEdge {
+        width,
+        style: kind,
+        hidden: false,
+        color: resolve_color(color, current),
+        side,
+    }
+}
+
+fn border_edges_from_cv(cv: &ComputedValues) -> [CollapsedEdge; 4] {
+    let current = current_color(cv);
+    let b = cv.get_border();
+    [
+        collapsed_edge_from_side(
+            &b.border_top_width,
+            b.border_top_style,
+            &b.border_top_color,
+            &current,
+            0,
+        ),
+        collapsed_edge_from_side(
+            &b.border_right_width,
+            b.border_right_style,
+            &b.border_right_color,
+            &current,
+            1,
+        ),
+        collapsed_edge_from_side(
+            &b.border_bottom_width,
+            b.border_bottom_style,
+            &b.border_bottom_color,
+            &current,
+            2,
+        ),
+        collapsed_edge_from_side(
+            &b.border_left_width,
+            b.border_left_style,
+            &b.border_left_color,
+            &current,
+            3,
+        ),
+    ]
+}
+
+fn collapsed_style_rank(edge: &CollapsedEdge) -> u8 {
+    if edge.hidden {
+        return 9;
+    }
+    match edge.style {
+        BorderStyleKind::Double => 8,
+        BorderStyleKind::Solid => 7,
+        BorderStyleKind::Dashed => 6,
+        BorderStyleKind::Dotted => 5,
+        BorderStyleKind::Ridge => 4,
+        BorderStyleKind::Outset => 3,
+        BorderStyleKind::Groove => 2,
+        BorderStyleKind::Inset => 1,
+        BorderStyleKind::None => 0,
+    }
+}
+
+fn collapsed_candidate_wins(a: &CollapsedCandidate, b: &CollapsedCandidate) -> bool {
+    if a.edge.hidden != b.edge.hidden {
+        return a.edge.hidden;
+    }
+    let (rank_a, rank_b) = (collapsed_style_rank(&a.edge), collapsed_style_rank(&b.edge));
+    if rank_a != rank_b {
+        return rank_a > rank_b;
+    }
+    if (a.edge.width - b.edge.width).abs() > 1e-4 {
+        return a.edge.width > b.edge.width;
+    }
+    if a.elem != b.elem {
+        return a.elem > b.elem;
+    }
+    a.order < b.order
+}
+
+fn offer_collapsed(slots: &mut [CollapsedCandidate], index: usize, candidate: CollapsedCandidate) {
+    let Some(slot) = slots.get_mut(index) else {
+        return;
+    };
+    if collapsed_candidate_wins(&candidate, slot) {
+        *slot = candidate;
+    }
+}
+
+fn paint_vertical_order(rtl: bool, side: usize) -> u32 {
+    match (rtl, side) {
+        (false, 1) | (true, 3) => 0,
+        _ => 1,
+    }
+}
+
+fn offer_collapsed_h(
+    slots: &mut [CollapsedCandidate],
+    cols: usize,
+    line: usize,
+    c0: usize,
+    c1: usize,
+    elem: u8,
+    order: u32,
+    edge: CollapsedEdge,
+) {
+    for c in c0..c1 {
+        offer_collapsed(
+            slots,
+            line * cols + c,
+            CollapsedCandidate { edge, elem, order },
+        );
+    }
+}
+
+fn offer_collapsed_v(
+    slots: &mut [CollapsedCandidate],
+    cols: usize,
+    line: usize,
+    r0: usize,
+    r1: usize,
+    elem: u8,
+    order: u32,
+    edge: CollapsedEdge,
+) {
+    for r in r0..r1 {
+        offer_collapsed(
+            slots,
+            r * (cols + 1) + line,
+            CollapsedCandidate { edge, elem, order },
+        );
+    }
+}
+
+/// Paint one collapsed border edge segment using the normal border styles.
+pub fn paint_collapsed_border_edge<S: PaintSink>(
+    sink: &mut S,
+    band: PhysicalRect,
+    side: usize,
+    width: f32,
+    style: BorderStyleKind,
+    color: Rgba8,
+) {
+    if width <= 0.0
+        || band.width <= 0.0
+        || band.height <= 0.0
+        || style == BorderStyleKind::None
+        || color.is_transparent()
+    {
+        return;
+    }
+    match style {
+        BorderStyleKind::Dashed => paint_dashed_side(sink, band, side, width, color, false),
+        BorderStyleKind::Dotted => paint_dashed_side(sink, band, side, width, color, true),
+        _ => {
+            let widths = match side {
+                0 => [width, 0.0, 0.0, 0.0],
+                1 => [0.0, width, 0.0, 0.0],
+                2 => [0.0, 0.0, width, 0.0],
+                _ => [0.0, 0.0, 0.0, width],
+            };
+            let geometries = side_geometries(band, widths);
+            paint_side_style(sink, geometries[side], side, style, color);
+        }
+    }
+}
+
+struct CollapsedPaintCell {
+    rect: PhysicalRect,
+    edges: [CollapsedEdge; 4],
+    row_node: Option<NodeId>,
+    group_node: Option<NodeId>,
+}
+
+struct CollapsedColumnInfo {
+    node: Option<NodeId>,
+    group: Option<NodeId>,
+    collapsed: bool,
+}
+
+struct CollapsedMappedCell {
+    r0: usize,
+    r1: usize,
+    c0: usize,
+    c1: usize,
+    edges: [CollapsedEdge; 4],
+}
+
+fn collect_collapsed_cells(
+    doc: &Document,
+    fragments: &FragmentTree,
+    grid: FragmentId,
+    out: &mut Vec<CollapsedPaintCell>,
+) {
+    for child in fragments.children(grid) {
+        let Some(fragment) = fragments.get(child) else {
+            continue;
+        };
+        let node = fragment.node_id;
+        let display = node
+            .and_then(|n| doc.primary_styles(n))
+            .map(|cv| *cv.get_box().get_display());
+        match display {
+            Some(Display::TableRowGroup)
+            | Some(Display::TableHeaderGroup)
+            | Some(Display::TableFooterGroup) => {
+                for row in fragments.children(child) {
+                    collect_collapsed_row(
+                        doc,
+                        fragments,
+                        row,
+                        node,
+                        fragment.border_rect.x,
+                        fragment.border_rect.y,
+                        out,
+                    );
+                }
+            }
+            Some(Display::TableRow) | None => {
+                collect_collapsed_row(doc, fragments, child, None, 0.0, 0.0, out);
+            }
+            Some(Display::TableCell) => {
+                collect_collapsed_cell(doc, fragments, child, 0.0, 0.0, None, None, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_collapsed_row(
+    doc: &Document,
+    fragments: &FragmentTree,
+    row_id: FragmentId,
+    group_node: Option<NodeId>,
+    gx: f32,
+    gy: f32,
+    out: &mut Vec<CollapsedPaintCell>,
+) {
+    let Some(row) = fragments.get(row_id) else {
+        return;
+    };
+    let row_node = row.node_id;
+    let rx = gx + row.border_rect.x;
+    let ry = gy + row.border_rect.y;
+    for cell_id in fragments.children(row_id) {
+        collect_collapsed_cell(doc, fragments, cell_id, rx, ry, row_node, group_node, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_collapsed_cell(
+    doc: &Document,
+    fragments: &FragmentTree,
+    cell_id: FragmentId,
+    ox: f32,
+    oy: f32,
+    row_node: Option<NodeId>,
+    group_node: Option<NodeId>,
+    out: &mut Vec<CollapsedPaintCell>,
+) {
+    let Some(cell) = fragments.get(cell_id) else {
+        return;
+    };
+    if cell.visibility_hidden() {
+        return;
+    }
+    let node = cell.node_id;
+    let cv = node.and_then(|n| doc.primary_styles(n));
+    if cv
+        .as_ref()
+        .is_some_and(|cv| matches!(cv.get_inherited_box().visibility, Visibility::Collapse))
+    {
+        return;
+    }
+    let edges = cv
+        .as_ref()
+        .map_or([CollapsedEdge::EMPTY; 4], |cv| border_edges_from_cv(&**cv));
+    out.push(CollapsedPaintCell {
+        rect: PhysicalRect {
+            x: ox + cell.border_rect.x,
+            y: oy + cell.border_rect.y,
+            width: cell.border_rect.width,
+            height: cell.border_rect.height,
+        },
+        edges,
+        row_node,
+        group_node,
+    });
+}
+
+fn collect_collapsed_columns(doc: &Document, table: NodeId) -> Vec<CollapsedColumnInfo> {
+    let mut out = Vec::new();
+    for child in doc.children(table) {
+        let Some(cv) = doc.primary_styles(child) else {
+            continue;
+        };
+        let collapsed = matches!(cv.get_inherited_box().visibility, Visibility::Collapse);
+        match *cv.get_box().get_display() {
+            Display::TableColumn => out.push(CollapsedColumnInfo {
+                node: Some(child),
+                group: None,
+                collapsed,
+            }),
+            Display::TableColumnGroup => {
+                let mut cols = Vec::new();
+                for grandchild in doc.children(child) {
+                    let Some(gcv) = doc.primary_styles(grandchild) else {
+                        continue;
+                    };
+                    if matches!(*gcv.get_box().get_display(), Display::TableColumn) {
+                        cols.push(grandchild);
+                    }
+                }
+                if cols.is_empty() {
+                    out.push(CollapsedColumnInfo {
+                        node: None,
+                        group: Some(child),
+                        collapsed,
+                    });
+                    continue;
+                }
+                for col in cols {
+                    let col_collapsed = doc.primary_styles(col).is_some_and(|ccv| {
+                        matches!(ccv.get_inherited_box().visibility, Visibility::Collapse)
+                    });
+                    out.push(CollapsedColumnInfo {
+                        node: Some(col),
+                        group: Some(child),
+                        collapsed: collapsed || col_collapsed,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out.retain(|col| !col.collapsed);
+    out
+}
+
+fn sorted_unique(values: &mut Vec<f32>) {
+    values.sort_by(|a, b| a.total_cmp(b));
+    values.dedup_by(|a, b| (*a - *b).abs() <= 0.05);
+}
+
+fn boundary_index(bounds: &[f32], value: f32) -> Option<usize> {
+    if bounds.is_empty() {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = bounds.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if bounds[mid] < value {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let start = lo.saturating_sub(1);
+    let end = (lo + 1).min(bounds.len() - 1);
+    for index in start..=end {
+        if (bounds[index] - value).abs() <= 0.05 {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn offer_collapsed_table_edges(
+    h: &mut [CollapsedCandidate],
+    v: &mut [CollapsedCandidate],
+    cols: usize,
+    rows: usize,
+    rtl: bool,
+    edges: &[CollapsedEdge; 4],
+) {
+    offer_collapsed_h(h, cols, 0, 0, cols, 0, 1, edges[0]);
+    offer_collapsed_h(h, cols, rows, 0, cols, 0, 0, edges[2]);
+    for r in 0..rows {
+        offer_collapsed(
+            v,
+            r * (cols + 1),
+            CollapsedCandidate {
+                edge: edges[3],
+                elem: 0,
+                order: paint_vertical_order(rtl, 3),
+            },
+        );
+        offer_collapsed(
+            v,
+            r * (cols + 1) + cols,
+            CollapsedCandidate {
+                edge: edges[1],
+                elem: 0,
+                order: paint_vertical_order(rtl, 1),
+            },
+        );
+    }
+}
+
+fn offer_collapsed_column_edges(
+    doc: &Document,
+    h: &mut [CollapsedCandidate],
+    v: &mut [CollapsedCandidate],
+    cols: usize,
+    rows: usize,
+    rtl: bool,
+    col_index: usize,
+    columns: &[CollapsedColumnInfo],
+) {
+    let Some(col) = columns.get(col_index) else {
+        return;
+    };
+    if let Some(node) = col.node {
+        if let Some(cv) = doc.primary_styles(node) {
+            let edges = border_edges_from_cv(&*cv);
+            offer_collapsed_h(h, cols, 0, col_index, col_index + 1, 2, 1, edges[0]);
+            offer_collapsed_h(h, cols, rows, col_index, col_index + 1, 2, 0, edges[2]);
+            for r in 0..rows {
+                offer_collapsed(
+                    v,
+                    r * (cols + 1) + col_index,
+                    CollapsedCandidate {
+                        edge: edges[3],
+                        elem: 2,
+                        order: paint_vertical_order(rtl, 3),
+                    },
+                );
+                offer_collapsed(
+                    v,
+                    r * (cols + 1) + col_index + 1,
+                    CollapsedCandidate {
+                        edge: edges[1],
+                        elem: 2,
+                        order: paint_vertical_order(rtl, 1),
+                    },
+                );
+            }
+        }
+    }
+    let Some(group) = col.group else {
+        return;
+    };
+    let Some(cv) = doc.primary_styles(group) else {
+        return;
+    };
+    let edges = border_edges_from_cv(&*cv);
+    offer_collapsed_h(h, cols, 0, col_index, col_index + 1, 1, 1, edges[0]);
+    offer_collapsed_h(h, cols, rows, col_index, col_index + 1, 1, 0, edges[2]);
+    let group_start = col_index == 0 || columns[col_index - 1].group != Some(group);
+    let group_end = col_index + 1 == cols || columns[col_index + 1].group != Some(group);
+    if group_start {
+        for r in 0..rows {
+            offer_collapsed(
+                v,
+                r * (cols + 1) + col_index,
+                CollapsedCandidate {
+                    edge: edges[3],
+                    elem: 1,
+                    order: paint_vertical_order(rtl, 3),
+                },
+            );
+        }
+    }
+    if group_end {
+        for r in 0..rows {
+            offer_collapsed(
+                v,
+                r * (cols + 1) + col_index + 1,
+                CollapsedCandidate {
+                    edge: edges[1],
+                    elem: 1,
+                    order: paint_vertical_order(rtl, 1),
+                },
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn offer_collapsed_row_edges(
+    doc: &Document,
+    h: &mut [CollapsedCandidate],
+    v: &mut [CollapsedCandidate],
+    cols: usize,
+    rows: usize,
+    rtl: bool,
+    row_index: usize,
+    row_nodes: &[Option<NodeId>],
+    row_groups: &[Option<NodeId>],
+) {
+    if let Some(node) = row_nodes[row_index] {
+        if let Some(cv) = doc.primary_styles(node) {
+            let edges = border_edges_from_cv(&*cv);
+            offer_collapsed_h(h, cols, row_index, 0, cols, 4, 1, edges[0]);
+            offer_collapsed_h(h, cols, row_index + 1, 0, cols, 4, 0, edges[2]);
+            offer_collapsed(
+                v,
+                row_index * (cols + 1),
+                CollapsedCandidate {
+                    edge: edges[3],
+                    elem: 4,
+                    order: paint_vertical_order(rtl, 3),
+                },
+            );
+            offer_collapsed(
+                v,
+                row_index * (cols + 1) + cols,
+                CollapsedCandidate {
+                    edge: edges[1],
+                    elem: 4,
+                    order: paint_vertical_order(rtl, 1),
+                },
+            );
+        }
+    }
+    let Some(group) = row_groups[row_index] else {
+        return;
+    };
+    let Some(cv) = doc.primary_styles(group) else {
+        return;
+    };
+    let edges = border_edges_from_cv(&*cv);
+    let group_start = row_index == 0 || row_groups[row_index - 1] != Some(group);
+    let group_end = row_index + 1 == rows || row_groups[row_index + 1] != Some(group);
+    if group_start {
+        offer_collapsed_h(h, cols, row_index, 0, cols, 3, 1, edges[0]);
+    }
+    if group_end {
+        offer_collapsed_h(h, cols, row_index + 1, 0, cols, 3, 0, edges[2]);
+    }
+    offer_collapsed(
+        v,
+        row_index * (cols + 1),
+        CollapsedCandidate {
+            edge: edges[3],
+            elem: 3,
+            order: paint_vertical_order(rtl, 3),
+        },
+    );
+    offer_collapsed(
+        v,
+        row_index * (cols + 1) + cols,
+        CollapsedCandidate {
+            edge: edges[1],
+            elem: 3,
+            order: paint_vertical_order(rtl, 1),
+        },
+    );
+}
+
+fn offer_collapsed_cell_edges(
+    h: &mut [CollapsedCandidate],
+    v: &mut [CollapsedCandidate],
+    cols: usize,
+    rtl: bool,
+    cell: &CollapsedMappedCell,
+) {
+    for c in cell.c0..cell.c1 {
+        offer_collapsed(
+            h,
+            cell.r0 * cols + c,
+            CollapsedCandidate {
+                edge: cell.edges[0],
+                elem: 5,
+                order: 1,
+            },
+        );
+        offer_collapsed(
+            h,
+            cell.r1 * cols + c,
+            CollapsedCandidate {
+                edge: cell.edges[2],
+                elem: 5,
+                order: 0,
+            },
+        );
+    }
+    for r in cell.r0..cell.r1 {
+        offer_collapsed(
+            v,
+            r * (cols + 1) + cell.c0,
+            CollapsedCandidate {
+                edge: cell.edges[3],
+                elem: 5,
+                order: paint_vertical_order(rtl, 3),
+            },
+        );
+        offer_collapsed(
+            v,
+            r * (cols + 1) + cell.c1,
+            CollapsedCandidate {
+                edge: cell.edges[1],
+                elem: 5,
+                order: paint_vertical_order(rtl, 1),
+            },
+        );
+    }
+}
+
+fn collapsed_edge_paintable(edge: &CollapsedEdge) -> bool {
+    !edge.hidden
+        && edge.width > 0.0
+        && edge.style != BorderStyleKind::None
+        && !edge.color.is_transparent()
+}
+
+fn collapsed_h_extent(
+    c: usize,
+    r: usize,
+    cols: usize,
+    rows: usize,
+    x0: f32,
+    x1: f32,
+    v: &[CollapsedCandidate],
+) -> (f32, f32) {
+    if r != 0 && r != rows {
+        return (x0, x1);
+    }
+    let vr = if r == 0 { 0 } else { rows - 1 };
+    let left = if c == 0 {
+        v[vr * (cols + 1)].edge.width.max(0.0) * 0.5
+    } else {
+        0.0
+    };
+    let right = if c + 1 == cols {
+        v[vr * (cols + 1) + cols].edge.width.max(0.0) * 0.5
+    } else {
+        0.0
+    };
+    (x0 - left, x1 + right)
+}
+
+fn collapsed_v_extent(
+    c: usize,
+    r: usize,
+    cols: usize,
+    rows: usize,
+    y0: f32,
+    y1: f32,
+    h: &[CollapsedCandidate],
+) -> (f32, f32) {
+    if c != 0 && c != cols {
+        return (y0, y1);
+    }
+    let hr = if c == 0 { 0 } else { cols - 1 };
+    let top = if r == 0 {
+        h[hr].edge.width.max(0.0) * 0.5
+    } else {
+        0.0
+    };
+    let bottom = if r + 1 == rows {
+        h[rows * cols + hr].edge.width.max(0.0) * 0.5
+    } else {
+        0.0
+    };
+    (y0 - top, y1 + bottom)
+}
+
+fn paint_collapsed_horizontal_edges<S: PaintSink>(
+    sink: &mut S,
+    h: &[CollapsedCandidate],
+    v: &[CollapsedCandidate],
+    xs: &[f32],
+    ys: &[f32],
+    origin: PhysicalPoint,
+    cols: usize,
+    rows: usize,
+) {
+    for r in 0..=rows {
+        for c in 0..cols {
+            let edge = h[r * cols + c].edge;
+            if !collapsed_edge_paintable(&edge) {
+                continue;
+            }
+            let (x0, x1) =
+                collapsed_h_extent(c, r, cols, rows, origin.x + xs[c], origin.x + xs[c + 1], v);
+            let line_y = origin.y + ys[r];
+            let band = PhysicalRect {
+                x: x0,
+                y: line_y - edge.width * 0.5,
+                width: (x1 - x0).max(0.0),
+                height: edge.width,
+            };
+            let side = if edge.side == 2 { 2 } else { 0 };
+            paint_collapsed_border_edge(sink, band, side, edge.width, edge.style, edge.color);
+        }
+    }
+}
+
+fn paint_collapsed_vertical_edges<S: PaintSink>(
+    sink: &mut S,
+    h: &[CollapsedCandidate],
+    v: &[CollapsedCandidate],
+    xs: &[f32],
+    ys: &[f32],
+    origin: PhysicalPoint,
+    cols: usize,
+    rows: usize,
+) {
+    for r in 0..rows {
+        for c in 0..=cols {
+            let edge = v[r * (cols + 1) + c].edge;
+            if !collapsed_edge_paintable(&edge) {
+                continue;
+            }
+            let (y0, y1) =
+                collapsed_v_extent(c, r, cols, rows, origin.y + ys[r], origin.y + ys[r + 1], h);
+            let line_x = origin.x + xs[c];
+            let band = PhysicalRect {
+                x: line_x - edge.width * 0.5,
+                y: y0,
+                width: edge.width,
+                height: (y1 - y0).max(0.0),
+            };
+            let side = if edge.side == 1 { 1 } else { 3 };
+            paint_collapsed_border_edge(sink, band, side, edge.width, edge.style, edge.color);
+        }
+    }
+}
+
+/// Return the physical column and row grid boundaries of a table.
+pub fn table_grid_axes(
+    doc: &Document,
+    fragments: &FragmentTree,
+    grid_frag: FragmentId,
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let mut cells = Vec::new();
+    collect_collapsed_cells(doc, fragments, grid_frag, &mut cells);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for cell in &cells {
+        xs.push(cell.rect.x);
+        xs.push(cell.rect.x + cell.rect.width);
+        ys.push(cell.rect.y);
+        ys.push(cell.rect.y + cell.rect.height);
+    }
+    sorted_unique(&mut xs);
+    sorted_unique(&mut ys);
+    (xs.len() >= 2 && ys.len() >= 2).then_some((xs, ys))
+}
+
+/// Return table column and column-group nodes in physical column order.
+pub fn table_columns_for_paint(
+    doc: &Document,
+    table_node: NodeId,
+    rtl: bool,
+) -> Vec<(Option<NodeId>, Option<NodeId>)> {
+    let mut columns = collect_collapsed_columns(doc, table_node);
+    if rtl {
+        columns.reverse();
+    }
+    columns
+        .into_iter()
+        .map(|col| (col.node, col.group))
+        .collect()
+}
+
+/// Resolve and paint all collapsed border edges for one table grid.
+pub fn paint_collapsed_table_borders<S: PaintSink>(
+    sink: &mut S,
+    doc: &Document,
+    fragments: &FragmentTree,
+    table_node: NodeId,
+    grid_frag: FragmentId,
+    grid_origin: PhysicalPoint,
+) {
+    let Some(table_cv) = doc.primary_styles(table_node) else {
+        return;
+    };
+    let rtl = matches!(
+        *table_cv.get_inherited_box().get_direction(),
+        DirectionProperty::Rtl
+    );
+    let table_edges = border_edges_from_cv(&*table_cv);
+    let mut cells = Vec::new();
+    collect_collapsed_cells(doc, fragments, grid_frag, &mut cells);
+    if cells.is_empty() {
+        return;
+    }
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for cell in &cells {
+        xs.push(cell.rect.x);
+        xs.push(cell.rect.x + cell.rect.width);
+        ys.push(cell.rect.y);
+        ys.push(cell.rect.y + cell.rect.height);
+    }
+    sorted_unique(&mut xs);
+    sorted_unique(&mut ys);
+    if xs.len() < 2 || ys.len() < 2 {
+        return;
+    }
+    let cols = xs.len() - 1;
+    let rows = ys.len() - 1;
+    if (rows + 1) * cols + rows * (cols + 1) > 100_000 {
+        return;
+    }
+    let mut columns = collect_collapsed_columns(doc, table_node);
+    if rtl {
+        columns.reverse();
+    }
+    let mut mapped = Vec::new();
+    let mut row_nodes: Vec<Option<NodeId>> = vec![None; rows];
+    let mut row_groups: Vec<Option<NodeId>> = vec![None; rows];
+    for cell in &cells {
+        let Some(c0) = boundary_index(&xs, cell.rect.x) else {
+            continue;
+        };
+        let Some(c1) = boundary_index(&xs, cell.rect.x + cell.rect.width) else {
+            continue;
+        };
+        let Some(r0) = boundary_index(&ys, cell.rect.y) else {
+            continue;
+        };
+        let Some(r1) = boundary_index(&ys, cell.rect.y + cell.rect.height) else {
+            continue;
+        };
+        if c0 >= c1 || r0 >= r1 {
+            continue;
+        }
+        if row_nodes[r0].is_none() {
+            row_nodes[r0] = cell.row_node;
+            row_groups[r0] = cell.group_node;
+        }
+        mapped.push(CollapsedMappedCell {
+            r0,
+            r1,
+            c0,
+            c1,
+            edges: cell.edges,
+        });
+    }
+    if mapped.is_empty() {
+        return;
+    }
+    let mut h = vec![EMPTY_COLLAPSED_CANDIDATE; (rows + 1) * cols];
+    let mut v = vec![EMPTY_COLLAPSED_CANDIDATE; rows * (cols + 1)];
+    offer_collapsed_table_edges(&mut h, &mut v, cols, rows, rtl, &table_edges);
+    for c in 0..cols {
+        offer_collapsed_column_edges(doc, &mut h, &mut v, cols, rows, rtl, c, &columns);
+    }
+    for r in 0..rows {
+        offer_collapsed_row_edges(
+            doc,
+            &mut h,
+            &mut v,
+            cols,
+            rows,
+            rtl,
+            r,
+            &row_nodes,
+            &row_groups,
+        );
+    }
+    for cell in &mapped {
+        offer_collapsed_cell_edges(&mut h, &mut v, cols, rtl, cell);
+    }
+    sink.begin_part(table_node, crate::PaintPartKind::TableBorder);
+    paint_collapsed_horizontal_edges(sink, &h, &v, &xs, &ys, grid_origin, cols, rows);
+    paint_collapsed_vertical_edges(sink, &h, &v, &xs, &ys, grid_origin, cols, rows);
+    sink.end_part();
 }
 
 #[cfg(test)]

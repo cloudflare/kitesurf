@@ -1037,15 +1037,17 @@ fn paint_fragment_entry<S: PaintSink>(
     if hidden {
         return;
     }
-    let grid_child =
+    let grid_child_id =
         if frag.node_id.is_some() && entry.phase == stacking::PaintPhase::BackgroundAndBorders {
-            fragments
-                .children(entry.fragment_id)
-                .filter_map(|id| fragments.get(id))
-                .find(|child| child.box_id == frag.box_id && child.node_id.is_none())
+            fragments.children(entry.fragment_id).find(|&id| {
+                fragments
+                    .get(id)
+                    .is_some_and(|child| child.box_id == frag.box_id && child.node_id.is_none())
+            })
         } else {
             None
         };
+    let grid_child = grid_child_id.and_then(|id| fragments.get(id));
     let paint_origin = match grid_child {
         Some(child) => PhysicalPoint {
             x: entry.abs_origin.x + child.border_rect.x,
@@ -1138,6 +1140,26 @@ fn paint_fragment_entry<S: PaintSink>(
             }
         }
     }
+    if let Some(cv) = style {
+        if entry.phase == stacking::PaintPhase::BackgroundAndBorders
+            && borders_shadows::is_table_style(cv)
+        {
+            if let Some(node) = frag.node_id.filter(|node| Some(*node) != propagated_node) {
+                let grid_id = grid_child_id.unwrap_or(entry.fragment_id);
+                paint_table_column_backgrounds(
+                    sink,
+                    doc,
+                    fragments,
+                    node,
+                    grid_id,
+                    paint_origin,
+                    viewport_clip,
+                    resources,
+                    work_budget,
+                );
+            }
+        }
+    }
     if shadows.iter().any(|shadow| shadow.inset) {
         let mut inset: Vec<_> = shadows.iter().copied().filter(|s| s.inset).collect();
         let padding_local = match grid_child {
@@ -1162,18 +1184,34 @@ fn paint_fragment_entry<S: PaintSink>(
         );
     }
     if let Some(cv) = style {
-        let has_border = border_widths.top > 0.0
-            || border_widths.right > 0.0
-            || border_widths.bottom > 0.0
-            || border_widths.left > 0.0;
-        if has_border {
-            let spec = style_extract::extract_border_spec(cv, border_widths, bounds);
+        if borders_shadows::is_collapsed_table_style(cv) {
             if let Some(node) = frag.node_id {
-                sink.begin_part(node, PaintPartKind::Border);
+                let grid_id = grid_child_id.unwrap_or(entry.fragment_id);
+                borders_shadows::paint_collapsed_table_borders(
+                    sink,
+                    doc,
+                    fragments,
+                    node,
+                    grid_id,
+                    paint_origin,
+                );
             }
-            borders_shadows::paint_borders(sink, bounds, &spec);
-            if frag.node_id.is_some() {
-                sink.end_part();
+        } else {
+            let has_border = border_widths.top > 0.0
+                || border_widths.right > 0.0
+                || border_widths.bottom > 0.0
+                || border_widths.left > 0.0;
+            let collapsed_cell = borders_shadows::is_collapsed_border_cell_style(cv)
+                && has_collapsed_table_ancestor(fragments, doc, entry.fragment_id);
+            if has_border && !collapsed_cell {
+                let spec = style_extract::extract_border_spec(cv, border_widths, bounds);
+                if let Some(node) = frag.node_id {
+                    sink.begin_part(node, PaintPartKind::Border);
+                }
+                borders_shadows::paint_borders(sink, bounds, &spec);
+                if frag.node_id.is_some() {
+                    sink.end_part();
+                }
             }
         }
     }
@@ -1187,6 +1225,161 @@ fn paint_fragment_entry<S: PaintSink>(
         style,
         resources,
     );
+}
+
+fn has_collapsed_table_ancestor(
+    fragments: &FragmentTree,
+    doc: &Document,
+    frag_id: wave_layout::FragmentId,
+) -> bool {
+    let mut current = fragments.get(frag_id).and_then(|fragment| fragment.parent);
+    while let Some(id) = current {
+        let Some(parent) = fragments.get(id) else {
+            return false;
+        };
+        if let Some(node) = parent.node_id {
+            if let Some(cv) = doc.primary_styles(node) {
+                if borders_shadows::is_collapsed_table_style(&*cv) {
+                    return true;
+                }
+            }
+        }
+        current = parent.parent;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_table_column_backgrounds<S: PaintSink>(
+    sink: &mut S,
+    doc: &Document,
+    fragments: &FragmentTree,
+    table_node: NodeId,
+    grid_frag: wave_layout::FragmentId,
+    grid_origin: PhysicalPoint,
+    viewport_clip: PhysicalRect,
+    resources: Option<&dyn PaintResourceProvider>,
+    work_budget: &mut Option<u64>,
+) {
+    let Some(table_cv) = doc.primary_styles(table_node) else {
+        return;
+    };
+    let rtl = matches!(
+        *table_cv.get_inherited_box().get_direction(),
+        style::values::computed::DirectionProperty::Rtl
+    );
+    let Some((xs, ys)) = borders_shadows::table_grid_axes(doc, fragments, grid_frag) else {
+        return;
+    };
+    let columns = borders_shadows::table_columns_for_paint(doc, table_node, rtl);
+    if columns.is_empty() {
+        return;
+    }
+    let mut index = 0usize;
+    while index < columns.len() {
+        let group = columns[index].1;
+        let start = index;
+        let mut end = index + 1;
+        if group.is_some() {
+            while end < columns.len() && columns[end].1 == group {
+                end += 1;
+            }
+            let grid_end = end.min(xs.len() - 1);
+            if start < grid_end {
+                if let Some(group_node) = group {
+                    paint_table_column_box(
+                        sink,
+                        doc,
+                        group_node,
+                        grid_origin,
+                        &xs,
+                        &ys,
+                        start,
+                        grid_end,
+                        viewport_clip,
+                        resources,
+                        work_budget,
+                    );
+                }
+            }
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    for (index, (node, _)) in columns.iter().enumerate() {
+        let Some(node) = *node else {
+            continue;
+        };
+        let grid_end = (index + 1).min(xs.len() - 1);
+        if index < grid_end {
+            paint_table_column_box(
+                sink,
+                doc,
+                node,
+                grid_origin,
+                &xs,
+                &ys,
+                index,
+                grid_end,
+                viewport_clip,
+                resources,
+                work_budget,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_table_column_box<S: PaintSink>(
+    sink: &mut S,
+    doc: &Document,
+    node: NodeId,
+    grid_origin: PhysicalPoint,
+    xs: &[f32],
+    ys: &[f32],
+    start: usize,
+    end: usize,
+    viewport_clip: PhysicalRect,
+    resources: Option<&dyn PaintResourceProvider>,
+    work_budget: &mut Option<u64>,
+) {
+    let Some(cv) = doc.primary_styles(node) else {
+        return;
+    };
+    let bounds = PhysicalRect {
+        x: grid_origin.x + xs[start],
+        y: grid_origin.y + ys[0],
+        width: (xs[end] - xs[start]).max(0.0),
+        height: (ys[ys.len() - 1] - ys[0]).max(0.0),
+    };
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return;
+    }
+    let radii = [borders_shadows::CornerRadius::ZERO; 4];
+    let layers = style_extract::extract_background_layers_with_viewport(
+        &*cv,
+        Some(node),
+        bounds,
+        bounds,
+        bounds,
+        radii,
+        PhysicalEdges::default(),
+        PhysicalEdges::default(),
+        resources,
+        Some(viewport_clip),
+    );
+    if !layers.is_empty() {
+        backgrounds_text::paint_backgrounds_bounded(
+            sink,
+            Some(node),
+            bounds,
+            radii,
+            viewport_clip,
+            &layers,
+            work_budget,
+        );
+    }
 }
 
 /// Collapse per-corner shapes for `paint_box_shadows`, which takes one shape.
