@@ -14,7 +14,7 @@ use wind::host::{HostHandle, PropDesc, RejectionOp};
 use wind::value::{ObjectId, StringId, Value};
 use wind::vm::{Vm, get_property};
 
-use super::convert::{host_object_for_slot, nested_host, v8_to_wind, wind_to_v8, wind_to_v8_in};
+use super::convert::{host_object_for_slot, v8_to_wind, wind_to_v8, wind_to_v8_in, with_nested_host};
 use super::handles::{Shared, SharedRef, VmSwap};
 use super::prng;
 use crate::js::wind_bridge::{HostOwnDesc, HostOwnKeys, HostPropInfo, V8HostCallbacks};
@@ -442,8 +442,9 @@ impl V8HostCallbacks for V8Host {
         }
         let new_target_js = if !new_target.is_undefined() && new_target.is_object() {
             let shared = self.shared.clone();
-            let mut host = nested_host(shared.clone());
-            wind_to_v8_in(vm, &mut host, &shared, new_target, 0)
+            with_nested_host(vm, &shared, |vm, host| {
+                wind_to_v8_in(vm, host, &shared, new_target, 0)
+            })
         } else {
             JsValue::UNDEFINED
         };

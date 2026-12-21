@@ -14,7 +14,7 @@ use wind::value::{ObjectId, StringId, SymbolId, Value};
 use wind::vm::{Vm, get_element, get_property, set_element};
 
 use super::backend::V8Host;
-use super::handles::{SharedRef, V8_ERROR_NAMES, wind_error_intrinsic};
+use super::handles::{SharedRef, V8_ERROR_NAMES, wind_error_intrinsic, with_active_vm};
 use super::proxy_traps;
 use crate::js::wind_bridge::WindBridgeHost;
 
@@ -28,8 +28,23 @@ const MAX_DEPTH: u32 = 32;
 const UTF16_CHUNK_UNITS: usize = 8192;
 const FAST_JS_STRING_UNITS: u32 = 1024;
 
-pub(super) fn nested_host(shared: SharedRef) -> WindBridgeHost<V8Host> {
-    WindBridgeHost::new(V8Host::from_shared(shared))
+pub(super) fn with_active_host<T>(
+    shared: &SharedRef,
+    fallback: T,
+    run: impl FnOnce(&mut Vm, &mut WindBridgeHost<V8Host>) -> T,
+) -> T {
+    with_active_vm(shared, fallback, |vm| with_nested_host(vm, shared, run))
+}
+
+pub(super) fn with_nested_host<T>(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    run: impl FnOnce(&mut Vm, &mut WindBridgeHost<V8Host>) -> T,
+) -> T {
+    let mut host = WindBridgeHost::new(V8Host::from_shared(shared.clone()));
+    let result = run(vm, &mut host);
+    let _ = host.v8_exit(vm);
+    result
 }
 
 pub(crate) fn global_value(vm: &mut Vm, name: &str) -> Option<Value> {
@@ -503,8 +518,9 @@ fn wind_uint8_to_v8(
 
 pub(crate) fn v8_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value {
     super::handles::drain_pending_proxy_drops(vm, shared);
-    let mut host = nested_host(shared.clone());
-    v8_to_wind_in(vm, &mut host, shared, value, 0)
+    with_nested_host(vm, shared, |vm, host| {
+        v8_to_wind_in(vm, host, shared, value, 0)
+    })
 }
 
 pub(super) fn v8_to_wind_in(
@@ -561,8 +577,9 @@ pub(super) fn v8_to_wind_in(
 
 pub(crate) fn wind_to_v8(vm: &mut Vm, shared: &SharedRef, value: Value) -> JsValue {
     super::handles::drain_pending_proxy_drops(vm, shared);
-    let mut host = nested_host(shared.clone());
-    wind_to_v8_in(vm, &mut host, shared, value, 0)
+    with_nested_host(vm, shared, |vm, host| {
+        wind_to_v8_in(vm, host, shared, value, 0)
+    })
 }
 
 pub(super) fn wind_to_v8_in(
@@ -817,20 +834,19 @@ fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue, receiver: &JsV
         return JsValue::UNDEFINED;
     };
     let constructor_key = key.as_string().as_deref() == Some("constructor");
-    crate::js::wind_v8_host::handles::with_active_vm(shared, JsValue::UNDEFINED, |vm| {
-        let mut host = nested_host(shared.clone());
-        let key_wind = key_to_wind(vm, &mut host, shared, key);
-        let receiver_wind = v8_to_wind_in(vm, &mut host, shared, receiver, 0);
-        ensure_closure_meta(vm, &mut host, value, key, key_wind);
+    with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
+        let key_wind = key_to_wind(vm, host, shared, key);
+        let receiver_wind = v8_to_wind_in(vm, host, shared, receiver, 0);
+        ensure_closure_meta(vm, host, value, key, key_wind);
         let mut out = if receiver_wind.to_bits() == value.to_bits() {
-            get_element(vm, &mut host, value, key_wind).unwrap_or(Value::UNDEFINED)
+            get_element(vm, host, value, key_wind).unwrap_or(Value::UNDEFINED)
         } else {
-            proxy_traps::reflect_call(vm, &mut host, "get", &[value, key_wind, receiver_wind])
+            proxy_traps::reflect_call(vm, host, "get", &[value, key_wind, receiver_wind])
                 .unwrap_or(Value::UNDEFINED)
         };
         if key.as_string().as_deref() == Some("length") {
             if let Some(observed) = out.as_f64() {
-                if let Some(length) = closure_declared_length(vm, &mut host, value, observed) {
+                if let Some(length) = closure_declared_length(vm, host, value, observed) {
                     out = Value::from_number(length);
                 }
             }
@@ -839,18 +855,18 @@ fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue, receiver: &JsV
             if let Some(intrinsic) = v8_intrinsic_constructor(vm, out) {
                 return intrinsic;
             }
-            return wind_to_v8_in(vm, &mut host, shared, out, 0);
+            return wind_to_v8_in(vm, host, shared, out, 0);
         }
         if proxy_traps::is_wind_callable(vm, out) {
             if let Some(id) = out.as_object() {
-                if let Some(intrinsic) = wind_intrinsic_to_v8(vm, &mut host, shared, out, id) {
+                if let Some(intrinsic) = wind_intrinsic_to_v8(vm, host, shared, out, id) {
                     return intrinsic;
                 }
             }
             let name_hint = key.as_string();
             return proxy_traps::bound_method(
                 vm,
-                &mut host,
+                host,
                 shared,
                 value,
                 out,
@@ -858,7 +874,7 @@ fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue, receiver: &JsV
                 name_hint.as_deref(),
             );
         }
-        wind_to_v8_in(vm, &mut host, shared, out, 0)
+        wind_to_v8_in(vm, host, shared, out, 0)
     })
 }
 
@@ -872,19 +888,18 @@ fn proxy_set(
     let Some(value) = proxy_value_for_target(shared, target) else {
         return JsValue::FALSE;
     };
-    crate::js::wind_v8_host::handles::with_active_vm(shared, JsValue::FALSE, |vm| {
-        let mut host = nested_host(shared.clone());
-        let key_wind = key_to_wind(vm, &mut host, shared, key);
-        let val_wind = v8_to_wind_in(vm, &mut host, shared, val, 0);
-        let receiver_wind = v8_to_wind_in(vm, &mut host, shared, receiver, 0);
+    with_active_host(shared, JsValue::FALSE, |vm, host| {
+        let key_wind = key_to_wind(vm, host, shared, key);
+        let val_wind = v8_to_wind_in(vm, host, shared, val, 0);
+        let receiver_wind = v8_to_wind_in(vm, host, shared, receiver, 0);
         let ok = if receiver_wind.to_bits() == value.to_bits() {
-            set_element(vm, &mut host, value, key_wind, val_wind, false).unwrap_or(false)
+            set_element(vm, host, value, key_wind, val_wind, false).unwrap_or(false)
         } else if receiver.is_object() || receiver.is_function() {
             let bridge_receiver = shared.borrow().proxy_wind_value(receiver).is_some();
             if bridge_receiver {
                 proxy_traps::reflect_call(
                     vm,
-                    &mut host,
+                    host,
                     "set",
                     &[value, key_wind, val_wind, receiver_wind],
                 )
@@ -893,7 +908,7 @@ fn proxy_set(
             } else {
                 proxy_traps::set_with_v8_receiver(
                     vm,
-                    &mut host,
+                    host,
                     shared,
                     value,
                     key,
@@ -905,14 +920,9 @@ fn proxy_set(
                 )
             }
         } else {
-            proxy_traps::reflect_call(
-                vm,
-                &mut host,
-                "set",
-                &[value, key_wind, val_wind, receiver_wind],
-            )
-            .and_then(|result| result.as_bool())
-            .unwrap_or(false)
+            proxy_traps::reflect_call(vm, host, "set", &[value, key_wind, val_wind, receiver_wind])
+                .and_then(|result| result.as_bool())
+                .unwrap_or(false)
         };
         JsValue::from_bool(ok)
     })
@@ -922,15 +932,11 @@ fn proxy_get_proto(shared: &SharedRef, target: &JsValue) -> JsValue {
     let Some(value) = proxy_value_for_target(shared, target) else {
         return JsValue::NULL;
     };
-    crate::js::wind_v8_host::handles::with_active_vm(shared, JsValue::NULL, |vm| {
-        let Some(id) = value.as_object() else {
+    with_active_host(shared, JsValue::NULL, |vm, host| {
+        let Some(proto) = value.as_object().and_then(|id| vm.heap.proto_of(id)) else {
             return JsValue::NULL;
         };
-        let Some(proto) = vm.heap.proto_of(id) else {
-            return JsValue::NULL;
-        };
-        let mut host = nested_host(shared.clone());
-        wind_to_v8_in(vm, &mut host, shared, Value::from_object(proto), 0)
+        wind_to_v8_in(vm, host, shared, Value::from_object(proto), 0)
     })
 }
 
@@ -961,16 +967,15 @@ fn proxy_apply(
     let Some(value) = proxy_value_for_target(shared, target) else {
         return Ok(JsValue::UNDEFINED);
     };
-    crate::js::wind_v8_host::handles::with_active_vm(shared, Ok(JsValue::UNDEFINED), |vm| {
-        let mut host = nested_host(shared.clone());
-        let this_wind = v8_to_wind_in(vm, &mut host, shared, this, 0);
-        let args_wind = convert_args(vm, &mut host, shared, args);
-        let out = vm.call_value(value, this_wind, &args_wind, &mut host);
-        let _ = wind::builtins::promise::drain_microtasks(vm, &mut host, 4096);
+    with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
+        let this_wind = v8_to_wind_in(vm, host, shared, this, 0);
+        let args_wind = convert_args(vm, host, shared, args);
+        let out = vm.call_value(value, this_wind, &args_wind, host);
+        let _ = wind::builtins::promise::drain_microtasks(vm, host, 4096);
         match out {
             Ok(v) => {
                 shared.borrow_mut().clear_v8_errors();
-                Ok(wind_to_v8_in(vm, &mut host, shared, v, 0))
+                Ok(wind_to_v8_in(vm, host, shared, v, 0))
             }
             Err(error) => {
                 let rt = super::runtime::RuntimeError::from_js(&error, None, Some(shared));
@@ -984,13 +989,12 @@ fn proxy_construct(shared: &SharedRef, target: &JsValue, args: &JsValue) -> JsVa
     let Some(value) = proxy_value_for_target(shared, target) else {
         return JsValue::UNDEFINED;
     };
-    crate::js::wind_v8_host::handles::with_active_vm(shared, JsValue::UNDEFINED, |vm| {
-        let mut host = nested_host(shared.clone());
-        let args_wind = convert_args(vm, &mut host, shared, args);
+    with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
+        let args_wind = convert_args(vm, host, shared, args);
         let out = vm
-            .construct_value(&mut host, value, &args_wind)
+            .construct_value(host, value, &args_wind)
             .unwrap_or(Value::UNDEFINED);
         shared.borrow_mut().clear_v8_errors();
-        wind_to_v8_in(vm, &mut host, shared, out, 0)
+        wind_to_v8_in(vm, host, shared, out, 0)
     })
 }

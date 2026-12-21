@@ -17,10 +17,10 @@ use wind::vm::{
 
 use super::convert::{
     closure_declared_length, convert_args, ensure_closure_meta, global_value, key_to_wind,
-    make_closure, make_closure2, make_fallible_closure, nested_host, prop_named,
-    proxy_value_for_target, set_trap, v8_to_wind_in, wind_to_v8_in,
+    make_closure, make_closure2, make_fallible_closure, prop_named, proxy_value_for_target,
+    set_trap, v8_to_wind_in, wind_to_v8_in, with_active_host,
 };
-use super::handles::{SharedRef, VmSwap, with_active_vm};
+use super::handles::{SharedRef, VmSwap};
 
 thread_local! {
     static METHOD_TRAMPOLINES: RefCell<js_sys::WeakMap<JsValue, JsValue>> =
@@ -100,20 +100,19 @@ fn trampoline_get(
             }
         }
     }
-    with_active_vm(shared, JsValue::UNDEFINED, |vm| {
-        let mut host = nested_host(shared.clone());
-        let key_wind = key_to_wind(vm, &mut host, shared, key);
-        ensure_closure_meta(vm, &mut host, fn_value, key, key_wind);
+    with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
+        let key_wind = key_to_wind(vm, host, shared, key);
+        ensure_closure_meta(vm, host, fn_value, key, key_wind);
         let mut out =
-            wind::vm::get_element(vm, &mut host, fn_value, key_wind).unwrap_or(Value::UNDEFINED);
+            wind::vm::get_element(vm, host, fn_value, key_wind).unwrap_or(Value::UNDEFINED);
         if key.as_string().as_deref() == Some("length") {
             if let Some(observed) = out.as_f64() {
-                if let Some(length) = closure_declared_length(vm, &mut host, fn_value, observed) {
+                if let Some(length) = closure_declared_length(vm, host, fn_value, observed) {
                     out = Value::from_number(length);
                 }
             }
         }
-        let converted = wind_to_v8_in(vm, &mut host, shared, out, 0);
+        let converted = wind_to_v8_in(vm, host, shared, out, 0);
         if key.as_string().as_deref() == Some("name") {
             if let Some(hint) = name_hint {
                 if converted.as_string().is_some_and(|value| value.is_empty()) {
@@ -132,20 +131,19 @@ fn trampoline_apply(
     this: &JsValue,
     args: &JsValue,
 ) -> Result<JsValue, JsValue> {
-    with_active_vm(shared, Ok(JsValue::UNDEFINED), |vm| {
-        let mut host = nested_host(shared.clone());
+    with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
         let this_wind = if this.is_undefined() {
             holder
         } else {
-            v8_to_wind_in(vm, &mut host, shared, this, 0)
+            v8_to_wind_in(vm, host, shared, this, 0)
         };
-        let args_wind = convert_args(vm, &mut host, shared, args);
-        let out = vm.call_value(fn_value, this_wind, &args_wind, &mut host);
-        let _ = wind::builtins::promise::drain_microtasks(vm, &mut host, 4096);
+        let args_wind = convert_args(vm, host, shared, args);
+        let out = vm.call_value(fn_value, this_wind, &args_wind, host);
+        let _ = wind::builtins::promise::drain_microtasks(vm, host, 4096);
         match out {
             Ok(v) => {
                 shared.borrow_mut().clear_v8_errors();
-                Ok(wind_to_v8_in(vm, &mut host, shared, v, 0))
+                Ok(wind_to_v8_in(vm, host, shared, v, 0))
             }
             Err(error) => {
                 let rt = super::runtime::RuntimeError::from_js(&error, None, Some(shared));
@@ -156,14 +154,13 @@ fn trampoline_apply(
 }
 
 fn trampoline_construct(shared: &SharedRef, fn_value: Value, args: &JsValue) -> JsValue {
-    with_active_vm(shared, JsValue::UNDEFINED, |vm| {
-        let mut host = nested_host(shared.clone());
-        let args_wind = convert_args(vm, &mut host, shared, args);
+    with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
+        let args_wind = convert_args(vm, host, shared, args);
         let out = vm
-            .construct_value(&mut host, fn_value, &args_wind)
+            .construct_value(host, fn_value, &args_wind)
             .unwrap_or(Value::UNDEFINED);
         shared.borrow_mut().clear_v8_errors();
-        wind_to_v8_in(vm, &mut host, shared, out, 0)
+        wind_to_v8_in(vm, host, shared, out, 0)
     })
 }
 
@@ -677,10 +674,9 @@ pub(super) fn proxy_has(shared: &SharedRef, target: &JsValue, key: &JsValue) -> 
     let Some(value) = proxy_value_for_target(shared, target) else {
         return JsValue::FALSE;
     };
-    with_active_vm(shared, JsValue::FALSE, |vm| {
-        let mut host = nested_host(shared.clone());
-        let key_wind = key_to_wind(vm, &mut host, shared, key);
-        let found = has_element(vm, &mut host, value, key_wind).unwrap_or(false);
+    with_active_host(shared, JsValue::FALSE, |vm, host| {
+        let key_wind = key_to_wind(vm, host, shared, key);
+        let found = has_element(vm, host, value, key_wind).unwrap_or(false);
         if let Some(shell) = target.dyn_ref::<Object>() {
             if !found {
                 prune_stale_shell_key(shell, key);
@@ -699,19 +695,18 @@ pub(super) fn proxy_own_keys(shared: &SharedRef, target: &JsValue) -> JsValue {
     let Some(value) = proxy_value_for_target(shared, target) else {
         return Array::new().into();
     };
-    with_active_vm(shared, JsValue::from(Array::new()), |vm| {
-        let mut host = nested_host(shared.clone());
+    with_active_host(shared, JsValue::from(Array::new()), |vm, host| {
         if let Some(shell) = target.dyn_ref::<Object>() {
             if Reflect::is_extensible(shell).unwrap_or(false)
-                && !is_extensible(vm, &mut host, value).unwrap_or(true)
+                && !is_extensible(vm, host, value).unwrap_or(true)
             {
-                close_shell(vm, &mut host, shared, value, shell);
+                close_shell(vm, host, shared, value, shell);
             }
         }
-        let keys = own_property_keys(vm, &mut host, value).unwrap_or_default();
+        let keys = own_property_keys(vm, host, value).unwrap_or_default();
         let out = Array::new();
         for key in keys {
-            let converted = wind_to_v8_in(vm, &mut host, shared, key, 0);
+            let converted = wind_to_v8_in(vm, host, shared, key, 0);
             out.push(&converted);
         }
         if let Some(shell) = target.dyn_ref::<Object>() {
@@ -782,14 +777,13 @@ pub(super) fn proxy_gopd(shared: &SharedRef, target: &JsValue, key: &JsValue) ->
     let Some(value) = proxy_value_for_target(shared, target) else {
         return JsValue::UNDEFINED;
     };
-    with_active_vm(shared, JsValue::UNDEFINED, |vm| {
-        let mut host = nested_host(shared.clone());
-        let key_wind = key_to_wind(vm, &mut host, shared, key);
-        let desc = get_own_property_desc(vm, &mut host, value, key_wind)
+    with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
+        let key_wind = key_to_wind(vm, host, shared, key);
+        let desc = get_own_property_desc(vm, host, value, key_wind)
             .ok()
             .flatten();
         if key.as_string().as_deref() == Some("prototype") && target.is_function() {
-            return prototype_descriptor_on_shell(target, desc, vm, &mut host, shared);
+            return prototype_descriptor_on_shell(target, desc, vm, host, shared);
         }
         let Some(mut desc) = desc else {
             if let Some(shell) = target.dyn_ref::<Object>() {
@@ -804,20 +798,20 @@ pub(super) fn proxy_gopd(shared: &SharedRef, target: &JsValue, key: &JsValue) ->
         };
         if key.as_string().as_deref() == Some("length") {
             if let Some(observed) = desc.value.and_then(|value| value.as_f64()) {
-                if let Some(length) = closure_declared_length(vm, &mut host, value, observed) {
+                if let Some(length) = closure_declared_length(vm, host, value, observed) {
                     desc.value = Some(Value::from_number(length));
                 }
             }
         }
         let fixed = desc.configurable == Some(false);
-        let mirror = descriptor_to_v8(desc, vm, &mut host, shared);
+        let mirror = descriptor_to_v8(desc, vm, host, shared);
         if let Some(shell) = target.dyn_ref::<Object>() {
             if fixed {
                 if let Some(mirror_obj) = mirror.dyn_ref::<Object>() {
                     let _ = Reflect::define_property(shell, key, mirror_obj);
                 }
-            } else if !is_extensible(vm, &mut host, value).unwrap_or(true) {
-                close_shell(vm, &mut host, shared, value, shell);
+            } else if !is_extensible(vm, host, value).unwrap_or(true) {
+                close_shell(vm, host, shared, value, shell);
             }
         }
         mirror
@@ -850,15 +844,14 @@ fn define_property_on(
         return JsValue::FALSE;
     };
     let asked_fixed = desc_present(desc_js, "configurable").is_some_and(|c| !c.is_truthy());
-    with_active_vm(shared, JsValue::FALSE, |vm| {
-        let mut host = nested_host(shared.clone());
-        let key_wind = key_to_wind(vm, &mut host, shared, key);
-        let prop_desc = v8_desc_to_wind(vm, &mut host, shared, desc_js);
-        let ok = define_own_property(vm, &mut host, value, key_wind, &prop_desc).unwrap_or(false);
+    with_active_host(shared, JsValue::FALSE, |vm, host| {
+        let key_wind = key_to_wind(vm, host, shared, key);
+        let prop_desc = v8_desc_to_wind(vm, host, shared, desc_js);
+        let ok = define_own_property(vm, host, value, key_wind, &prop_desc).unwrap_or(false);
         if !ok {
             return JsValue::FALSE;
         }
-        let own = get_own_property_desc(vm, &mut host, value, key_wind)
+        let own = get_own_property_desc(vm, host, value, key_wind)
             .ok()
             .flatten();
         let fixed = own
@@ -871,7 +864,7 @@ fn define_property_on(
         let Some(own) = own else {
             return JsValue::FALSE;
         };
-        let mirror = descriptor_to_v8(own, vm, &mut host, shared);
+        let mirror = descriptor_to_v8(own, vm, host, shared);
         let synced = mirror_into_shell(shell, key, &mirror, &slot, slot_fixed, desc_js);
         JsValue::from_bool(synced)
     })
@@ -885,10 +878,9 @@ pub(super) fn proxy_delete_property(
     let Some(value) = proxy_value_for_target(shared, target) else {
         return JsValue::FALSE;
     };
-    with_active_vm(shared, JsValue::FALSE, |vm| {
-        let mut host = nested_host(shared.clone());
-        let key_wind = key_to_wind(vm, &mut host, shared, key);
-        let ok = delete_element(vm, &mut host, value, key_wind).unwrap_or(false);
+    with_active_host(shared, JsValue::FALSE, |vm, host| {
+        let key_wind = key_to_wind(vm, host, shared, key);
+        let ok = delete_element(vm, host, value, key_wind).unwrap_or(false);
         if ok {
             if let Some(shell) = target.dyn_ref::<Object>() {
                 let _ = Reflect::delete_property(shell, key);
@@ -904,10 +896,9 @@ pub(super) fn proxy_is_extensible(shared: &SharedRef, target: &JsValue) -> JsVal
     };
     if Reflect::is_extensible(shell).unwrap_or(false) {
         if let Some(value) = proxy_value_for_target(shared, target) {
-            with_active_vm(shared, (), |vm| {
-                let mut host = nested_host(shared.clone());
-                if !is_extensible(vm, &mut host, value).unwrap_or(true) {
-                    close_shell(vm, &mut host, shared, value, shell);
+            with_active_host(shared, (), |vm, host| {
+                if !is_extensible(vm, host, value).unwrap_or(true) {
+                    close_shell(vm, host, shared, value, shell);
                 }
             });
         }
@@ -922,11 +913,10 @@ pub(super) fn proxy_prevent_extensions(shared: &SharedRef, target: &JsValue) -> 
     ) else {
         return JsValue::FALSE;
     };
-    let closed = with_active_vm(shared, false, |vm| {
-        let mut host = nested_host(shared.clone());
-        let ok = prevent_extensions(vm, &mut host, value).unwrap_or(false);
+    let closed = with_active_host(shared, false, |vm, host| {
+        let ok = prevent_extensions(vm, host, value).unwrap_or(false);
         if ok {
-            close_shell(vm, &mut host, shared, value, shell);
+            close_shell(vm, host, shared, value, shell);
         }
         ok
     });

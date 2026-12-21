@@ -115,7 +115,9 @@ pub(crate) fn with_realm<T>(
     if let Ok(mut realm) = handle.inner.try_borrow_mut() {
         let V8Realm { host, shared, code } = &mut *realm;
         let mut lease = VmLease::take(shared).ok_or_else(RuntimeError::busy)?;
+        let _ = host.v8_entry(lease.vm());
         let result = run(lease.vm(), host, shared, Some(code));
+        let _ = host.v8_exit(lease.vm());
         if result.is_ok() {
             shared.borrow_mut().clear_v8_errors();
         }
@@ -125,6 +127,7 @@ pub(crate) fn with_realm<T>(
     let mut lease = VmLease::take(&shared).ok_or_else(RuntimeError::busy)?;
     let mut host = WindBridgeHost::new(V8Host::from_shared(shared.clone()));
     let result = run(lease.vm(), &mut host, &shared, None);
+    let _ = host.v8_exit(lease.vm());
     if result.is_ok() {
         shared.borrow_mut().clear_v8_errors();
     }
