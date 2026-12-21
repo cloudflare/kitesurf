@@ -17,6 +17,7 @@ use rustc_hash::FxHashMap;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::bloom::BLOOM_HASH_MASK;
 use selectors::matching::{ElementSelectorFlags, MatchingContext, VisitedHandlingMode};
+use selectors::parser::Component;
 use selectors::sink::Push;
 use selectors::OpaqueElement;
 use servo_arc::{Arc as ServoArc, ArcBorrow};
@@ -2417,12 +2418,43 @@ fn run_query_with_list<'a, Q: SelectorQuery<WaveNode<'a>>>(
     stylo_query_selector::<WaveNode<'a>, Q>(root, selector_list, results, MayUseInvalidation::No);
 }
 
+/// Lets `#ident` skip the selector parser; only ASCII identifiers qualify, so escapes, non-ASCII
+/// and anything CSS might reject, such as a leading digit or `-`, still meet the parser.
+fn plain_id_selector(selector: &str) -> Option<&str> {
+    let id = selector.strip_prefix('#')?;
+    let (&first, rest) = id.as_bytes().split_first()?;
+    let name = |&byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    let plain = (first.is_ascii_alphabetic() || first == b'_') && rest.iter().all(name);
+    plain.then_some(id)
+}
+
+/// The id of a lone `#id` selector, the shape Stylo's single-component fast path takes; a type,
+/// default namespace or second selector needs the matcher, so those keep the walk.
+fn single_id_selector(selector_list: &SelectorList) -> Option<&AtomIdent> {
+    let [selector] = selector_list.slice() else {
+        return None;
+    };
+    if selector.len() != 1 {
+        return None;
+    }
+    match selector.iter().next()? {
+        Component::ID(id) => Some(id),
+        _ => None,
+    }
+}
+
 /// Query the first element under `scope` matching `selector_list`.
 pub fn query_selector_in_raw(
     doc: &Document,
     scope: NodeId,
     selector_list: &SelectorList,
 ) -> Option<NodeId> {
+    if scope == doc.root() {
+        let id = single_id_selector(selector_list);
+        if let Some(found) = id.and_then(|id| doc.query_first_by_id(&id.0)) {
+            return found;
+        }
+    }
     let mut results: Option<WaveNode<'_>> = None;
     run_query_with_list::<QueryFirst>(doc, scope, selector_list, &mut results);
     results.map(|node| node.node_id())
@@ -2445,6 +2477,12 @@ pub fn query_selector(
     scope: NodeId,
     selector_str: &str,
 ) -> Result<Option<NodeId>, String> {
+    if scope == doc.root() {
+        let id = plain_id_selector(selector_str);
+        if let Some(found) = id.and_then(|id| doc.query_first_by_id(id)) {
+            return Ok(found);
+        }
+    }
     let selector_list = try_parse_selector_list(doc, selector_str)?;
     Ok(query_selector_in_raw(doc, scope, &selector_list))
 }
@@ -2802,6 +2840,104 @@ mod tests {
         assert_eq!(quirks_color, AbsoluteColor::srgb_legacy(0, 128, 0, 1.0));
         let root = quirks.root();
         assert_eq!(query_selector(&quirks, root, "#foo"), Ok(Some(el)));
+    }
+
+    fn walk_first(doc: &Document, css: &str) -> Option<NodeId> {
+        let list = super::try_parse_selector_list(doc, css).unwrap();
+        let mut found: Option<super::WaveNode<'_>> = None;
+        super::run_query_with_list::<super::QueryFirst>(doc, doc.root(), &list, &mut found);
+        found.map(|node| node.node_id())
+    }
+
+    fn id_query(doc: &Document, id: &str, indexed: bool) -> Option<NodeId> {
+        let css = format!("#{id}");
+        let walked = walk_first(doc, &css);
+        let list = super::try_parse_selector_list(doc, &css).unwrap();
+        let root = doc.root();
+        assert_eq!(query_selector(doc, root, &css), Ok(walked));
+        assert_eq!(super::query_selector_in_raw(doc, root, &list), walked);
+        assert_eq!(doc.query_first_by_id(id).is_some(), indexed);
+        walked
+    }
+
+    #[test]
+    fn document_id_query_uses_the_index_only_where_the_walk_agrees() {
+        let mut doc = Document::from_html(
+            "<!doctype html><body><div id=host></div><section id=outer><p id=dup>a</p>\
+             </section><div id=dup>b</div><svg><circle id=ring /></svg></body>",
+        );
+        let host = doc.get_element_by_id("host").expect("host");
+        let outer = doc.get_element_by_id("outer").expect("outer");
+        let first = doc.get_element_by_id("dup").expect("first");
+        let ring = doc.get_element_by_id("ring").expect("ring");
+        let shadow = doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let hidden = create(&mut doc, "span", &[("id", "hidden")]);
+        doc.append_child(shadow, hidden);
+        assert_eq!(id_query(&doc, "hidden", true), None);
+        let detached = create(&mut doc, "b", &[("id", "detached")]);
+        assert_eq!(id_query(&doc, "detached", true), None);
+        assert_eq!(id_query(&doc, "dup", false), Some(first));
+        assert_eq!(id_query(&doc, "ring", true), Some(ring));
+        assert!(doc.element(ring).is_some_and(|el| el.ns.is_svg()));
+        assert_eq!(id_query(&doc, "missing", true), None);
+
+        doc.set_attr(
+            first,
+            LocalName::from("id"),
+            NamespaceId::None,
+            None,
+            "outer",
+        );
+        assert_eq!(id_query(&doc, "outer", false), Some(outer));
+        let second = id_query(&doc, "dup", true).expect("second");
+        assert!(doc.is_html_tag(second, "div"));
+        doc.append_child(outer, detached);
+        assert_eq!(id_query(&doc, "detached", true), Some(detached));
+        doc.detach_node(outer);
+        assert_eq!(id_query(&doc, "detached", true), None);
+        assert_eq!(id_query(&doc, "dup", true), Some(second));
+        assert_eq!(id_query(&doc, "outer", false), None);
+        doc.remove_node(second);
+        assert_eq!(id_query(&doc, "dup", true), None);
+    }
+
+    #[test]
+    fn document_id_query_walks_templates_and_quirks() {
+        let mut doc = Document::from_html(
+            "<!doctype html><body><template><i id=t></i></template><b id=t></b></body>",
+        );
+        let light = doc.get_element_by_id("t").expect("light");
+        id_query(&doc, "t", false);
+        doc.set_scripting(false);
+        assert_eq!(id_query(&doc, "t", false), Some(light));
+
+        let mut quirks = Document::from_html("<!doctype html><body><p id=Q></p></body>");
+        quirks.set_quirks_mode(style::context::QuirksMode::Quirks);
+        let q = quirks.get_element_by_id("Q").expect("Q");
+        assert_eq!(id_query(&quirks, "q", false), Some(q));
+        assert_eq!(id_query(&quirks, "Q", false), Some(q));
+    }
+
+    #[test]
+    fn document_id_query_keeps_parser_errors_and_escapes() {
+        let mut doc = Document::from_html("<!doctype html><body><p id=a></p></body>");
+        let a = doc.get_element_by_id("a").expect("a");
+        let digit = create(&mut doc, "span", &[("id", "1a")]);
+        doc.append_child(a, digit);
+        let root = doc.root();
+        for invalid in ["#", "#1a", "##a", "#a,"] {
+            assert!(query_selector(&doc, root, invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(query_selector(&doc, root, "#\\31 a"), Ok(Some(digit)));
+        assert_eq!(query_selector(&doc, root, " #a "), Ok(Some(a)));
+        assert!(doc.query_first_by_id("1a").is_some());
+        assert_eq!(super::plain_id_selector("#s40"), Some("s40"));
+        assert_eq!(super::plain_id_selector("#_a-9"), Some("_a-9"));
+        for parsed in ["#-a", "#\\31 a", " #a", "#a b", "#a.b", "#\u{e9}"] {
+            assert_eq!(super::plain_id_selector(parsed), None, "{parsed}");
+        }
     }
 
     #[test]
