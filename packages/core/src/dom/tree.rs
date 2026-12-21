@@ -90,28 +90,19 @@ fn simple_ascii_tag_selector(selector: &str) -> Option<&str> {
     }
 }
 
-/// The node whose children a selector traversal descends into. Stylo's query traversal walks a
-/// template's contents fragment when scripting is on, and its own children otherwise.
-fn template_traversal_parent(doc: &Document, node: NodeId) -> NodeId {
-    if !doc.scripting() {
-        return node;
+/// The contents fragment that Stylo's query traversal walks in place of a template's children,
+/// which it does only with scripting on.
+fn queried_template_contents(doc: &Document, el: &ElementData) -> Option<NodeId> {
+    if !el.ns.is_html() || el.local_name != local_name!("template") || !doc.scripting() {
+        return None;
     }
-    let is_template = doc
-        .element(node)
-        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "template");
-    if !is_template {
-        return node;
-    }
-    doc.template_contents(node)
+    el.template_contents()
         .filter(|&contents| doc.links(contents).is_some())
-        .unwrap_or(node)
-}
-
-fn push_traversal_children_rev(doc: &Document, node: NodeId, stack: &mut Vec<NodeId>) {
-    push_children_rev(doc, template_traversal_parent(doc, node), stack);
 }
 
 fn query_selector_all_by_tag(doc: &Document, root: NodeId, tag: &str) -> Vec<NodeId> {
+    use wave_dom::flat_tree::skip_light_subtree;
+
     if doc.links(root).is_none() {
         return Vec::new();
     }
@@ -124,10 +115,30 @@ fn query_selector_all_by_tag(doc: &Document, root: NodeId, tag: &str) -> Vec<Nod
         None
     };
     let html_atom = lower_atom.as_ref().unwrap_or(&exact_atom);
-    let mut stack: Vec<NodeId> = Vec::new();
-    push_traversal_children_rev(doc, root, &mut stack);
+    let mut boundary = doc
+        .element(root)
+        .and_then(|el| queried_template_contents(doc, el))
+        .unwrap_or(root);
+    // Contents fragments sit outside their template's child list, so each template the walk
+    // enters is kept with the boundary to restore once its contents end.
+    let mut entered: Vec<(NodeId, NodeId)> = Vec::new();
+    let mut next = doc.links(boundary).and_then(|links| links.first_child);
     let mut out = Vec::new();
-    while let Some(id) = stack.pop() {
+    loop {
+        let Some(id) = next else {
+            let Some((template, outer)) = entered.pop() else {
+                break;
+            };
+            boundary = outer;
+            next = doc
+                .links(template)
+                .and_then(|links| skip_light_subtree(doc, boundary, links));
+            continue;
+        };
+        let Some(links) = doc.links(id) else {
+            break;
+        };
+        let mut contents = None;
         if let Some(el) = doc.element(id) {
             let target = if el.ns.is_html() {
                 html_atom
@@ -137,8 +148,18 @@ fn query_selector_all_by_tag(doc: &Document, root: NodeId, tag: &str) -> Vec<Nod
             if &el.local_name == target {
                 out.push(id);
             }
+            contents = queried_template_contents(doc, el);
         }
-        push_traversal_children_rev(doc, id, &mut stack);
+        next = match contents {
+            Some(contents) => {
+                entered.push((id, boundary));
+                boundary = contents;
+                doc.links(contents).and_then(|links| links.first_child)
+            }
+            None => links
+                .first_child
+                .or_else(|| skip_light_subtree(doc, boundary, links)),
+        };
     }
     out
 }
