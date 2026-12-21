@@ -56,7 +56,7 @@ impl From<JsError> for PError {
 type PResult<T> = Result<T, PError>;
 
 /// Maximum parser recursion depth protecting the 1 MiB Wasm stack.
-pub const MAX_PARSE_DEPTH: u32 = 256;
+pub const MAX_PARSE_DEPTH: u32 = 512;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FuncContext {

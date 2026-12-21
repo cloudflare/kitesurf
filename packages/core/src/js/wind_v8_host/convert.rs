@@ -70,9 +70,12 @@ fn well_known_symbol(raw: u32) -> Option<JsValue> {
     Some(symbol.into())
 }
 
-fn wind_symbol_to_v8(id: SymbolId) -> JsValue {
+fn wind_symbol_to_v8(vm: &mut Vm, id: SymbolId) -> JsValue {
     if let Some(symbol) = well_known_symbol(id.0) {
         return symbol;
+    }
+    if let Some(key) = wind::builtins::symbol::key_for_symbol(vm, id) {
+        return js_sys::Symbol::for_(&key).into();
     }
     let key = format!("__ks_wind_symbol_{}", id.0);
     js_sys::Symbol::for_(&key).into()
@@ -84,6 +87,12 @@ fn v8_symbol_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value 
             if Object::is(value, &symbol) {
                 return Value::from_symbol(SymbolId(raw));
             }
+        }
+    }
+    if let Ok(sym) = value.clone().dyn_into::<js_sys::Symbol>() {
+        if let Some(key) = js_sys::Symbol::key_for(&sym).as_string() {
+            let id = wind::builtins::symbol::symbol_for_key(vm, &key);
+            return Value::from_symbol(id);
         }
     }
     let hit = shared.borrow().v8_symbols.get(value);
@@ -158,7 +167,7 @@ fn is_typed_array_or_buffer(vm: &mut Vm, shared: &SharedRef, value: &JsValue) ->
     })
 }
 
-fn v8_intrinsic_proto(vm: &Vm, shared: &SharedRef, value: &JsValue) -> Option<Value> {
+fn v8_intrinsic_proto(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Option<Value> {
     let state = shared.borrow();
     if Object::is(value, &state.v8_object_proto) {
         return Some(Value::from_object(vm.intrinsics.object_proto?));
@@ -171,6 +180,39 @@ fn v8_intrinsic_proto(vm: &Vm, shared: &SharedRef, value: &JsValue) -> Option<Va
     }
     if Object::is(value, &state.v8_error_proto) {
         return Some(Value::from_object(vm.intrinsics.error_proto?));
+    }
+    if Object::is(value, &state.v8_function_ctor) {
+        drop(state);
+        return global_value(vm, "Function");
+    }
+    if Object::is(value, &state.v8_object_ctor) {
+        drop(state);
+        return global_value(vm, "Object");
+    }
+    if Object::is(value, &state.v8_array_ctor) {
+        drop(state);
+        return global_value(vm, "Array");
+    }
+    if Object::is(value, &state.v8_error_ctor) {
+        drop(state);
+        return global_value(vm, "Error");
+    }
+    let array_method = if Object::is(value, &state.v8_array_entries) {
+        Some("entries")
+    } else if Object::is(value, &state.v8_array_keys) {
+        Some("keys")
+    } else if Object::is(value, &state.v8_array_values) {
+        Some("values")
+    } else if Object::is(value, &state.v8_array_for_each) {
+        Some("forEach")
+    } else {
+        None
+    };
+    drop(state);
+    if let Some(name) = array_method {
+        let proto = Value::from_object(vm.intrinsics.array_proto?);
+        let atom = vm.atoms.intern(name);
+        return get_property(vm, &mut wind::DefaultHost, proto, atom).ok();
     }
     None
 }
@@ -339,7 +381,7 @@ pub(super) fn wind_to_v8_in(
         return wind_string_to_v8(vm, id);
     }
     if let Some(id) = value.as_symbol() {
-        return wind_symbol_to_v8(id);
+        return wind_symbol_to_v8(vm, id);
     }
     if let Some(id) = value.as_bigint() {
         return wind_bigint_to_v8(vm, id);

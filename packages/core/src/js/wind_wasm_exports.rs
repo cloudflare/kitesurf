@@ -119,7 +119,7 @@ pub(crate) fn set_boa_strict(v: bool) {
     BOA_STRICT.with(|cell| cell.set(v));
 }
 
-fn boa_strict_enabled() -> bool {
+pub(crate) fn boa_strict_enabled() -> bool {
     BOA_STRICT.with(Cell::get)
 }
 

@@ -986,7 +986,6 @@ impl<'a> Compiler<'a> {
                 None => return self.emit_set_prop_dynamic(*obj, value, *atom, span),
             },
             super::LValue::Elem { obj, key } => {
-                self.emit_check_lvalue_target(*obj, Some(*key), span)?;
                 self.emit_abc(Opcode::SetElem, *obj, *key, value, span);
             }
             super::LValue::Private { obj, atom, .. } => {

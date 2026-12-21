@@ -316,7 +316,10 @@ pub(crate) fn fuel_exhausted(vm: &mut Vm, instr_pc: u32) -> OpResult {
     raise_error(
         vm,
         instr_pc,
-        JsError::new(ErrorKind::InternalError, "execution fuel exhausted"),
+        JsError::new(
+            ErrorKind::InternalError,
+            "RuntimeLimitError: reached the maximum number of iteration loops",
+        ),
     )
 }
 

@@ -584,6 +584,9 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         _recv: Value,
         key: Atom,
     ) -> Result<Value, JsError> {
+        if let Some(sym) = key.symbol_id() {
+            return self.dynamic_get(vm, h, Value::from_symbol(sym));
+        }
         let Some(key_id) = self.key_id_for(vm, key) else {
             return Ok(Value::UNDEFINED);
         };

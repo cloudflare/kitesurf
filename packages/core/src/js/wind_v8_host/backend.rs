@@ -147,9 +147,13 @@ fn get_v8_property(
         let _swap = VmSwap::enter(vm, shared.clone());
         (own_descriptor(target, key), Reflect::get(target, key))
     };
-    value
-        .map(|value| (value, desc))
-        .map_err(|error| v8_error_to_wind(&error))
+    match value {
+        Ok(value) => Ok((value, desc)),
+        Err(_) if !crate::js::wind_wasm_exports::boa_strict_enabled() => {
+            Ok((JsValue::UNDEFINED, desc))
+        }
+        Err(error) => Err(v8_error_to_wind(&error)),
+    }
 }
 
 impl V8HostCallbacks for V8Host {

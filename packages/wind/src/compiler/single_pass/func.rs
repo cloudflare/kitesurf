@@ -96,11 +96,10 @@ impl SinglePass<'_> {
         if self.at_p(P::Star) {
             return Err(());
         }
-        let name = if self.at_ident() {
-            self.expect_ident()?.0
-        } else {
-            Atom::INVALID
-        };
+        if self.at_ident() {
+            return Err(());
+        }
+        let name = Atom::INVALID;
         let parent = self.cur_func;
         let res = match self.scratch_dst() {
             Some(d) => d,

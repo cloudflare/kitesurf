@@ -40,18 +40,93 @@ pub(crate) struct Shared {
     pub proxy_by_value: HashMap<u64, JsValue>,
     pub proxy_handler: Option<JsValue>,
     pub v8_symbols: js_sys::Map<JsValue, JsValue>,
+    pub v8_object_ctor: JsValue,
+    pub v8_array_ctor: JsValue,
+    pub v8_function_ctor: JsValue,
+    pub v8_error_ctor: JsValue,
     pub v8_object_proto: JsValue,
     pub v8_array_proto: JsValue,
     pub v8_function_proto: JsValue,
     pub v8_error_proto: JsValue,
+    pub v8_array_entries: JsValue,
+    pub v8_array_keys: JsValue,
+    pub v8_array_values: JsValue,
+    pub v8_array_for_each: JsValue,
 }
 
-fn global_proto(name: &str) -> JsValue {
+#[derive(Clone)]
+struct V8IntrinsicSnapshot {
+    object_ctor: JsValue,
+    array_ctor: JsValue,
+    function_ctor: JsValue,
+    error_ctor: JsValue,
+    object_proto: JsValue,
+    array_proto: JsValue,
+    function_proto: JsValue,
+    error_proto: JsValue,
+    array_entries: JsValue,
+    array_keys: JsValue,
+    array_values: JsValue,
+    array_for_each: JsValue,
+}
+
+fn global_value(name: &str) -> JsValue {
     let global = js_sys::global();
-    js_sys::Reflect::get(&global, &JsValue::from_str(name))
-        .ok()
-        .and_then(|ctor| js_sys::Reflect::get(&ctor, &JsValue::from_str("prototype")).ok())
-        .unwrap_or(JsValue::UNDEFINED)
+    js_sys::Reflect::get(&global, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
+}
+
+fn prop_of(obj: &JsValue, name: &str) -> JsValue {
+    js_sys::Reflect::get(obj, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
+}
+
+impl V8IntrinsicSnapshot {
+    fn capture() -> Self {
+        let object_ctor = global_value("Object");
+        let array_ctor = global_value("Array");
+        let function_ctor = global_value("Function");
+        let error_ctor = global_value("Error");
+        let object_proto = prop_of(&object_ctor, "prototype");
+        let array_proto = prop_of(&array_ctor, "prototype");
+        let function_proto = prop_of(&function_ctor, "prototype");
+        let error_proto = prop_of(&error_ctor, "prototype");
+        Self {
+            array_entries: prop_of(&array_proto, "entries"),
+            array_keys: prop_of(&array_proto, "keys"),
+            array_values: prop_of(&array_proto, "values"),
+            array_for_each: prop_of(&array_proto, "forEach"),
+            object_ctor,
+            array_ctor,
+            function_ctor,
+            error_ctor,
+            object_proto,
+            array_proto,
+            function_proto,
+            error_proto,
+        }
+    }
+}
+
+thread_local! {
+    static V8_SNAPSHOT: RefCell<Option<V8IntrinsicSnapshot>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn snapshot_v8_intrinsics() {
+    V8_SNAPSHOT.with(|cell| {
+        if cell.borrow().is_none() {
+            *cell.borrow_mut() = Some(V8IntrinsicSnapshot::capture());
+        }
+    });
+}
+
+fn current_snapshot() -> V8IntrinsicSnapshot {
+    V8_SNAPSHOT.with(|cell| {
+        if let Some(snap) = cell.borrow().as_ref() {
+            return snap.clone();
+        }
+        let snap = V8IntrinsicSnapshot::capture();
+        *cell.borrow_mut() = Some(snap.clone());
+        snap
+    })
 }
 
 impl Shared {
@@ -64,6 +139,7 @@ impl Shared {
     }
 
     fn empty() -> Self {
+        let snap = current_snapshot();
         Self {
             _hash_seed: super::prng::page_hash_seed(),
             global_handle: 0,
@@ -79,10 +155,18 @@ impl Shared {
             proxy_by_value: HashMap::new(),
             proxy_handler: None,
             v8_symbols: js_sys::Map::new_typed(),
-            v8_object_proto: global_proto("Object"),
-            v8_array_proto: global_proto("Array"),
-            v8_function_proto: global_proto("Function"),
-            v8_error_proto: global_proto("Error"),
+            v8_object_ctor: snap.object_ctor,
+            v8_array_ctor: snap.array_ctor,
+            v8_function_ctor: snap.function_ctor,
+            v8_error_ctor: snap.error_ctor,
+            v8_object_proto: snap.object_proto,
+            v8_array_proto: snap.array_proto,
+            v8_function_proto: snap.function_proto,
+            v8_error_proto: snap.error_proto,
+            v8_array_entries: snap.array_entries,
+            v8_array_keys: snap.array_keys,
+            v8_array_values: snap.array_values,
+            v8_array_for_each: snap.array_for_each,
         }
     }
 
@@ -196,7 +280,19 @@ struct ParkedVm {
 
 thread_local! {
     static PARKED_VMS: RefCell<Vec<ParkedVm>> = const { RefCell::new(Vec::new()) };
+    static CTX_REENTRY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static CTX_REENTRY_MAX: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static CTX_UNCHAPERONED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
+
+pub(crate) fn reentry_stats() -> (u32, u32, u32) {
+    let depth = CTX_REENTRY_DEPTH.with(std::cell::Cell::get);
+    let max = CTX_REENTRY_MAX.with(std::cell::Cell::get);
+    let unchap = CTX_UNCHAPERONED.with(std::cell::Cell::get);
+    (depth, max, unchap)
+}
+
+const DEFAULT_LOOP_FUEL: u64 = 5_000_000;
 
 /// Makes `vm` available to V8 callbacks for a realm's shared state.
 pub(crate) fn return_parked_vm(vm: Vm, shared: &SharedRef) {
@@ -242,7 +338,21 @@ pub(crate) struct VmLease {
 
 impl VmLease {
     pub(crate) fn take(shared: &SharedRef) -> Option<Self> {
-        let vm = take_parked_vm(shared)?;
+        let mut vm = take_parked_vm(shared)?;
+        let prev = CTX_REENTRY_DEPTH.with(|cell| {
+            let cur = cell.get();
+            let next = cur.saturating_add(1);
+            cell.set(next);
+            CTX_REENTRY_MAX.with(|m| {
+                if next > m.get() {
+                    m.set(next);
+                }
+            });
+            cur
+        });
+        if prev == 0 {
+            vm.fuel = DEFAULT_LOOP_FUEL;
+        }
         Some(Self {
             shared: shared.clone(),
             vm: Some(vm),
@@ -261,6 +371,7 @@ impl VmLease {
 impl Drop for VmLease {
     fn drop(&mut self) {
         if let Some(vm) = self.vm.take() {
+            CTX_REENTRY_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
             return_parked_vm(vm, &self.shared);
         }
     }

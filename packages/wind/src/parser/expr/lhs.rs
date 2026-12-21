@@ -309,8 +309,8 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::SyntaxError);
         let class_source = format!(
             "var C = {}Object {};",
-            "class extends ".repeat(300),
-            "{}".repeat(300)
+            "class extends ".repeat(600),
+            "{}".repeat(600)
         );
         let error = eval_fresh(&class_source).expect_err("class heritage depth");
         assert_eq!(error.kind, ErrorKind::SyntaxError);

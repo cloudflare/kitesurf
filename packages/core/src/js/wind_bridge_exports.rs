@@ -50,8 +50,11 @@ fn ptr_of(field: impl FnOnce(&BridgeBuffers) -> *const u8) -> usize {
 pub fn ks_bridge_pins() -> String {
     let cycle = crate::js::wind_v8_host::cycle_stats();
     let cycle_fields = cycle.trim_start_matches('{').trim_end_matches('}');
+    let (booted, heap_bytes, gc_threshold, depth, max, unchap) =
+        crate::js::wind_v8_host::bridge_stats();
+    let queue_idle = u32::from(booted);
     format!(
-        "{{\"v8Pins\":0,\"boaPins\":0,\"wrappers\":0,\"weakBoa\":0,\"releasedV8\":0,\"releasedBoa\":0,\"boaHeapBytes\":0,\"boaGcThreshold\":0,\"internerLen\":0,\"internerReclaims\":0,\"internerPendingMods\":0,\"internerQueueIdle\":1,\"ctxReentryDepth\":0,\"ctxReentryMax\":0,\"ctxUnchaperoned\":0,\"pumpPromiseJobs\":0,\"pumpFutures\":0,\"pumpDrainBusy\":false,\"pumpTicketWaiters\":0,\"bgTicks\":0,\"bgProgress\":0,\"bgLastTickMs\":0,\"healedAtEntry\":false,{cycle_fields}}}"
+        "{{\"v8Pins\":0,\"boaPins\":0,\"wrappers\":0,\"weakBoa\":0,\"releasedV8\":0,\"releasedBoa\":0,\"boaHeapBytes\":{heap_bytes},\"boaGcThreshold\":{gc_threshold},\"internerLen\":0,\"internerReclaims\":0,\"internerPendingMods\":0,\"internerQueueIdle\":{queue_idle},\"ctxReentryDepth\":{depth},\"ctxReentryMax\":{max},\"ctxUnchaperoned\":{unchap},\"pumpPromiseJobs\":0,\"pumpFutures\":0,\"pumpDrainBusy\":false,\"pumpTicketWaiters\":0,\"bgTicks\":0,\"bgProgress\":0,\"bgLastTickMs\":0,\"healedAtEntry\":false,{cycle_fields}}}"
     )
 }
 
@@ -72,7 +75,9 @@ pub fn ks_bridge_buffer_bytes(v: JsValue) -> JsValue {
 }
 
 #[wasm_bindgen]
-pub fn ks_snapshot_v8_intrinsics() {}
+pub fn ks_snapshot_v8_intrinsics() {
+    crate::js::wind_v8_host::snapshot_v8_intrinsics();
+}
 
 #[wasm_bindgen]
 pub fn ks_bridge_ever_minted() -> bool {

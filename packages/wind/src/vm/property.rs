@@ -17,16 +17,7 @@ pub use super::property_cold::{delete_property, get_own_property_desc, own_enume
 pub(crate) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
-fn nullish_receiver(recv: Value) -> &'static str {
-    if recv.is_null() { "null" } else { "undefined" }
-}
-fn nullish_error(recv: Value, property: &str, set: bool) -> JsError {
-    let (verb, act) = [("read", "reading"), ("set", "setting")][usize::from(set)];
-    let name = nullish_receiver(recv);
-    type_error(&format!(
-        "Cannot {verb} properties of {name} ({act} '{property}')"
-    ))
-}
+use super::reflect_api::nullish_error;
 pub(crate) fn atom_text_is(vm: &Vm, atom: Atom, name: &str) -> bool {
     vm.atoms.resolve(atom).is_some_and(|text| text == name)
 }
@@ -666,6 +657,10 @@ pub fn set_element(
     value: Value,
     strict: bool,
 ) -> Result<bool, JsError> {
+    if target.is_nullish() {
+        let label = super::reflect_api::nullish_key_label(vm, key);
+        return Err(nullish_error(target, &label, true));
+    }
     if let Some(index) = index_of_key(vm, key) {
         return set_index(vm, host, target, index, value, strict);
     }
@@ -887,17 +882,22 @@ mod tests {
     #[test]
     fn nullish_property_and_element_access_throws_type_error() {
         for (source, message) in [
-            ("null.x", "Cannot read properties of null (reading 'x')"),
-            ("undefined.x", "Cannot read properties of undefined (reading 'x')"),
-            ("null[0]", "Cannot read properties of null (reading '0')"),
-            ("undefined[0]", "Cannot read properties of undefined (reading '0')"),
-            ("null.x = 1", "Cannot set properties of null (setting 'x')"),
-            ("undefined[0] = 1", "Cannot set properties of undefined (setting '0')"),
+            ("null.x", "cannot read properties of null (reading 'x')"),
+            ("undefined.x", "cannot read properties of undefined (reading 'x')"),
+            ("null[0]", "cannot read properties of null (reading '0')"),
+            ("undefined[0]", "cannot read properties of undefined (reading '0')"),
+            ("null.x = 1", "cannot set properties of null (setting 'x')"),
+            ("undefined[0] = 1", "cannot set properties of undefined (setting '0')"),
+            ("(() => { const x = null; x['k'] = 1; })()", "cannot set properties of null (setting 'k')"),
         ] {
             let error = crate::eval_fresh(source).expect_err(source);
             assert_eq!(error.kind, ErrorKind::TypeError, "{source}");
             assert_eq!(error.message, message, "{source}");
         }
+        assert_eq!(
+            eval(r#"(() => { const grab = (f) => { try { return f(); } catch (e) { return String(e); } }; return grab(() => { const x = null; x["k"] = 1; }); })()"#),
+            "TypeError: cannot set properties of null (setting 'k')",
+        );
     }
     #[test]
     fn optional_chaining_and_primitive_access_still_work() {

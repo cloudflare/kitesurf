@@ -810,6 +810,22 @@ pub(crate) fn set_code_store(
     crate::swap_alloc::set_hook(Some(pressure_round));
 }
 
+pub(crate) fn bridge_stats() -> (bool, usize, usize, u32, u32, u32) {
+    let (depth, max, unchap) = super::handles::reentry_stats();
+    let (booted, heap_bytes, gc_threshold) = RUNTIME.with(|cell| {
+        let Ok(borrow) = cell.try_borrow() else {
+            return (true, 0, 0);
+        };
+        let Some(runtime) = borrow.as_ref() else {
+            return (false, 0, 0);
+        };
+        let heap = total_live_bytes(runtime);
+        let threshold = read_realm(&runtime.page, 0, |vm| vm.heap.gc_threshold());
+        (true, heap, threshold)
+    });
+    (booted, heap_bytes, gc_threshold, depth, max, unchap)
+}
+
 pub(crate) fn code_stats() -> String {
     with_runtime(|runtime| {
         let store = &runtime.store;

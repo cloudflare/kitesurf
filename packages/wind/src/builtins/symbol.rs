@@ -208,6 +208,48 @@ fn symbol_key_for(
     Ok(Value::UNDEFINED)
 }
 
+/// Looks up or creates a global symbol in the realm's `Symbol.for` registry.
+pub fn symbol_for_key(vm: &mut Vm, key: &str) -> SymbolId {
+    let key_atom = vm.atoms.intern(key);
+    let Some(registry) = registry_object(vm) else {
+        let desc = vm.heap.strings.intern_str(key);
+        return vm.heap.alloc_symbol(Some(desc), true);
+    };
+    if let Some(entry) = own_entry(vm, registry, key_atom)
+        && let Some(sym) = entry.value.as_symbol()
+    {
+        return sym;
+    }
+    let desc = vm.heap.strings.intern_str(key);
+    let sym = vm.heap.alloc_symbol(Some(desc), true);
+    let _ = define_data(
+        vm,
+        registry,
+        key_atom,
+        Value::from_symbol(sym),
+        PropertyFlags::DEFAULT,
+    );
+    sym
+}
+
+/// Returns the `Symbol.for` registry key for `symbol`, if registered.
+pub fn key_for_symbol(vm: &mut Vm, symbol: SymbolId) -> Option<String> {
+    let registry = registry_object(vm)?;
+    for key in own_keys(vm, registry) {
+        let atom = match key {
+            super::object::KeyKind::Atom(atom) => atom,
+            super::object::KeyKind::Index(index) => vm.atoms.intern(&index.to_string()),
+        };
+        if own_entry(vm, registry, atom).and_then(|e| e.value.as_symbol()) == Some(symbol) {
+            let val = super::object::key_value(vm, key);
+            return val
+                .as_string()
+                .map(|id| vm.heap.strings.to_rust_string_lossy(id));
+        }
+    }
+    None
+}
+
 pub(crate) fn descriptive_string(vm: &mut Vm, id: SymbolId) -> R<Value> {
     let text = match description_value(vm, id).as_string() {
         Some(desc) => {

@@ -260,6 +260,10 @@ pub(crate) fn object_get(
             if is_proxy(vm, obj) {
                 return proxy::proxy_get(vm, host, obj, atom, receiver);
             }
+            if vm.heap.header(obj).kind == ObjectKind::Host {
+                let h = vm.heap.header(obj).host_handle();
+                return host.host_get_prop(vm, h, receiver, atom);
+            }
             if let Some(desc) = ordinary_own_descriptor(vm, host, obj, atom)? {
                 if !desc_is_accessor(&desc) {
                     return Ok(desc.value.unwrap_or(Value::UNDEFINED));
@@ -286,6 +290,11 @@ pub(crate) fn object_has(
     while let Some(obj) = current {
         if is_proxy(vm, obj) {
             return proxy::proxy_has(vm, host, obj, atom);
+        }
+        if vm.heap.header(obj).kind == ObjectKind::Host {
+            let h = vm.heap.header(obj).host_handle();
+            let key = super::object::key_value(vm, super::object::KeyKind::Atom(atom));
+            return host.host_has_prop(vm, h, key);
         }
         if reflect_ta::is_typed_numeric_key(vm, obj, atom) {
             return crate::vm::has_property(vm, host, Value::from_object(obj), atom);
@@ -461,6 +470,10 @@ pub(crate) fn object_set(
         while let Some(obj) = current {
             if is_proxy(vm, obj) {
                 return proxy::proxy_set(vm, host, obj, atom, value, receiver);
+            }
+            if vm.heap.header(obj).kind == ObjectKind::Host {
+                let h = vm.heap.header(obj).host_handle();
+                return host.host_set_prop(vm, h, receiver, atom, value);
             }
             if reflect_ta::is_typed_numeric_key(vm, obj, atom) {
                 if receiver.as_object() == Some(obj) {

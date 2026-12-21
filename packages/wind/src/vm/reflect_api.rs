@@ -89,6 +89,27 @@ pub fn prevent_extensions(
     object_prevent_extensions(vm, host, target)
 }
 
+pub(super) fn nullish_error(recv: Value, property: &str, set: bool) -> JsError {
+    let (verb, act) = [("read", "reading"), ("set", "setting")][usize::from(set)];
+    let name = if recv.is_null() { "null" } else { "undefined" };
+    JsError::new(
+        ErrorKind::TypeError,
+        format!("cannot {verb} properties of {name} ({act} '{property}')"),
+    )
+}
+
+pub(super) fn nullish_key_label(vm: &Vm, key: Value) -> String {
+    if let Some(id) = key.as_string() {
+        vm.heap.strings.to_rust_string_lossy(id)
+    } else if let Some(n) = key.as_i32() {
+        n.to_string()
+    } else if key.is_symbol() {
+        "<symbol>".to_owned()
+    } else {
+        String::new()
+    }
+}
+
 pub(super) fn is_array_length_writable(vm: &mut Vm, header: crate::heap::ObjHeader) -> bool {
     if header.flags & crate::heap::FLAG_FROZEN != 0 {
         return false;
