@@ -307,6 +307,9 @@ pub struct Vm {
     pub open_by_upval: Vec<u32>,
     pub natives: Vec<NativeFn>,
     pub native_objects: Vec<Value>,
+    // Jobs belong to the realm, not to its replaceable Promise constructor.
+    // A ring buffer reuses drained slots even when jobs continuously enqueue more.
+    pub(crate) microtasks: std::collections::VecDeque<Value>,
     pub pending_error: Option<JsError>,
     pub pending_throw: Option<Value>,
     pub(crate) pending_thrown_value: Option<Value>,
@@ -353,6 +356,7 @@ impl Vm {
             open_by_upval: Vec::new(),
             natives: Vec::new(),
             native_objects: Vec::new(),
+            microtasks: std::collections::VecDeque::new(),
             pending_error: None,
             pending_throw: None,
             pending_thrown_value: None,
@@ -528,7 +532,7 @@ impl Vm {
         for binding in &self.globals {
             visit(binding.value);
         }
-        for &value in &self.native_objects {
+        for &value in self.native_objects.iter().chain(&self.microtasks) {
             visit(value);
         }
         for upvalue in &self.open_upvals {

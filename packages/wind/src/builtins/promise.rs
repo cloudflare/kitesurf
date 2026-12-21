@@ -6,21 +6,15 @@
 
 use std::collections::VecDeque;
 
-use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind};
 use crate::host::{HostHooks, RejectionOp};
-use crate::value::{ObjectId, SymbolId, Value};
-use crate::vm::{Vm, get_property, set_element, set_property};
+use crate::value::{ObjectId, Value};
+use crate::vm::{Vm, get_property};
 
 use super::object::{KeyKind, own_entry, own_keys};
-use super::{
-    FLAG_NON_CONSTRUCTIBLE, R, arg, array_get, array_len, err, global_fn, make_array, to_bool,
-    with_roots,
-};
+use super::{FLAG_NON_CONSTRUCTIBLE, R, arg, err, global_fn, to_bool, with_roots};
 
-const SLOT_QUEUE: u32 = 31;
-const SLOT_QUEUE_HEAD: u32 = 30;
 const JS_CTOR_KEY: &str = "\0ks_promise_ctor_impl";
 
 const PROMISE_PRELUDE: &str = r#"(function() {
@@ -468,25 +462,6 @@ impl MicrotaskQueue {
     }
 }
 
-fn hidden_atom(slot: u32) -> Atom {
-    Atom::from_symbol(SymbolId(slot))
-}
-
-fn get_hidden(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, slot: u32) -> R<Value> {
-    get_property(vm, host, target, hidden_atom(slot))
-}
-
-fn set_hidden(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    slot: u32,
-    value: Value,
-) -> R<()> {
-    set_property(vm, host, target, hidden_atom(slot), value, false)?;
-    Ok(())
-}
-
 fn is_callable(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {
         return false;
@@ -494,43 +469,6 @@ fn is_callable(vm: &Vm, value: Value) -> bool {
     let header = vm.heap.header(id);
     matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn)
         || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
-}
-
-fn promise_ctor(vm: &mut Vm) -> Option<Value> {
-    let atom = vm.atoms.intern("Promise");
-    vm.global_binding(atom).map(|binding| binding.value)
-}
-
-fn ensure_queue(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<Value> {
-    let Some(ctor) = promise_ctor(vm) else {
-        return Err(err(ErrorKind::TypeError, "Promise constructor is missing"));
-    };
-    with_roots(vm, |vm| {
-        vm.root_temp(ctor);
-        let existing = get_hidden(vm, host, ctor, SLOT_QUEUE)?;
-        if existing.is_object() {
-            return Ok(existing);
-        }
-        let queue = make_array(vm, &[])?;
-        vm.root_temp(queue);
-        set_hidden(vm, host, ctor, SLOT_QUEUE, queue)?;
-        Ok(queue)
-    })
-}
-
-fn enqueue_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Value) -> R<()> {
-    with_roots(vm, |vm| {
-        vm.root_temp(job);
-        let queue = ensure_queue(vm, host)?;
-        vm.root_temp(queue);
-        let id = queue
-            .as_object()
-            .ok_or_else(|| err(ErrorKind::InternalError, "microtask queue is invalid"))?;
-        let elements = super::ensure_elements(vm, id)
-            .ok_or_else(|| err(ErrorKind::InternalError, "microtask queue is invalid"))?;
-        vm.heap.elements.push(elements, job);
-        Ok(())
-    })
 }
 
 fn run_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Value) -> R<()> {
@@ -545,46 +483,10 @@ fn run_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Value) -> R<()> {
 pub fn drain_microtasks(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, max_steps: usize) -> R<usize> {
     let mut count = 0usize;
     while count < max_steps {
-        let Some(ctor) = promise_ctor(vm) else {
+        let Some(job) = vm.microtasks.pop_front() else {
             break;
         };
-        let queue = with_roots(vm, |vm| {
-            vm.root_temp(ctor);
-            get_hidden(vm, host, ctor, SLOT_QUEUE)
-        })?;
-        let Some(queue_id) = queue.as_object() else {
-            break;
-        };
-        let head = with_roots(vm, |vm| {
-            vm.root_temp(ctor);
-            let value = get_hidden(vm, host, ctor, SLOT_QUEUE_HEAD)?;
-            Ok(value.as_i32().unwrap_or(0).max(0) as u32)
-        })?;
-        if head >= array_len(vm, queue_id) {
-            break;
-        }
-        let job = array_get(vm, queue_id, head);
-        let outcome = with_roots(vm, |vm| {
-            vm.root_temp(ctor);
-            vm.root_temp(job);
-            set_element(
-                vm,
-                host,
-                queue,
-                Value::from_i32(head as i32),
-                Value::UNDEFINED,
-                false,
-            )?;
-            set_hidden(
-                vm,
-                host,
-                ctor,
-                SLOT_QUEUE_HEAD,
-                Value::from_i32(head as i32 + 1),
-            )?;
-            run_job(vm, host, job)
-        });
-        outcome?;
+        run_job(vm, host, job)?;
         count += 1;
     }
     Ok(count)
@@ -592,7 +494,7 @@ pub fn drain_microtasks(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, max_steps: us
 
 fn queue_microtask(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    _host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -603,7 +505,7 @@ fn queue_microtask(
             "queueMicrotask callback is not callable",
         ));
     }
-    enqueue_job(vm, host, callback)?;
+    vm.microtasks.push_back(callback);
     Ok(Value::UNDEFINED)
 }
 
@@ -765,6 +667,26 @@ mod tests {
         let result = realm.vm.heap.strings.to_rust_string_lossy(id);
         drain_microtasks(&mut realm.vm, host, 1024)?;
         Ok(result)
+    }
+
+    #[test]
+    fn pending_jobs_survive_promise_replacement_and_collection() {
+        let mut realm = make_realm();
+        let mut host = RecordingHost::default();
+        let source = "var log = []; \
+            Promise.resolve(1).then(n => log.push(n)); \
+            Promise = null; \
+            queueMicrotask(() => { log.push(2); queueMicrotask(() => log.push(4)); }); \
+            queueMicrotask(() => log.push(3));";
+        eval_value(&mut realm, &mut host, source).expect("queue");
+        realm.vm.collect_garbage(&mut host);
+        let first = drain_microtasks(&mut realm.vm, &mut host, 2);
+        assert_eq!(first.expect("first"), 2);
+        realm.vm.collect_garbage(&mut host);
+        let rest = drain_microtasks(&mut realm.vm, &mut host, 10);
+        assert_eq!(rest.expect("rest"), 2);
+        let log = eval_drain(&mut realm, &mut host, "log.join()");
+        assert_eq!(log.expect("log"), "1,2,3,4");
     }
 
     #[test]
