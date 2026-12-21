@@ -54,6 +54,7 @@ macro_rules! simple_enums {
         $(
             $(#[$meta])*
             #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+            #[repr(u8)]
             pub enum $name { $($variant),* }
             impl Default for $name { fn default() -> Self { Self::$default } }
         )*
@@ -76,7 +77,7 @@ simple_enums! {
     #[doc = "Box sizing mode."] BoxSizing default ContentBox { ContentBox, BorderBox };
     #[doc = "Overflow behavior on one axis."] OverflowMode default Visible { Visible, Hidden, Clip, Scroll, Auto };
     #[doc = "CSS `text-align` keyword."] TextAlign default Start { Start, End, Left, Right, Center, Justify };
-    #[doc = "Box alignment keyword."] AlignValue default Normal { Auto, Normal, Stretch, Start, End, Center, Baseline, SpaceBetween, SpaceAround, SpaceEvenly };
+    #[doc = "Box alignment keyword."] AlignValue default Normal { Auto, Normal, Stretch, Start, End, FlexStart, FlexEnd, SelfStart, SelfEnd, Left, Right, Center, Baseline, LastBaseline, SpaceBetween, SpaceAround, SpaceEvenly };
     #[doc = "Flex main axis direction."] FlexDirection default Row { Row, RowReverse, Column, ColumnReverse };
     #[doc = "Flex line wrapping mode."] FlexWrap default NoWrap { NoWrap, Wrap, WrapReverse };
     #[doc = "Table layout algorithm."] TableLayoutMode default Auto { Auto, Fixed };
@@ -2263,14 +2264,17 @@ fn align_value(flags: AlignFlags) -> AlignValue {
         AlignFlags::AUTO => AlignValue::Auto,
         AlignFlags::NORMAL => AlignValue::Normal,
         AlignFlags::STRETCH => AlignValue::Stretch,
-        AlignFlags::START | AlignFlags::FLEX_START | AlignFlags::SELF_START | AlignFlags::LEFT => {
-            AlignValue::Start
-        }
-        AlignFlags::END | AlignFlags::FLEX_END | AlignFlags::SELF_END | AlignFlags::RIGHT => {
-            AlignValue::End
-        }
+        AlignFlags::START => AlignValue::Start,
+        AlignFlags::END => AlignValue::End,
+        AlignFlags::FLEX_START => AlignValue::FlexStart,
+        AlignFlags::FLEX_END => AlignValue::FlexEnd,
+        AlignFlags::SELF_START => AlignValue::SelfStart,
+        AlignFlags::SELF_END => AlignValue::SelfEnd,
+        AlignFlags::LEFT => AlignValue::Left,
+        AlignFlags::RIGHT => AlignValue::Right,
         AlignFlags::CENTER | AlignFlags::ANCHOR_CENTER => AlignValue::Center,
-        AlignFlags::BASELINE | AlignFlags::LAST_BASELINE => AlignValue::Baseline,
+        AlignFlags::BASELINE => AlignValue::Baseline,
+        AlignFlags::LAST_BASELINE => AlignValue::LastBaseline,
         AlignFlags::SPACE_BETWEEN => AlignValue::SpaceBetween,
         AlignFlags::SPACE_AROUND => AlignValue::SpaceAround,
         AlignFlags::SPACE_EVENLY => AlignValue::SpaceEvenly,
@@ -2543,7 +2547,7 @@ mod tests {
         assert_close(style.flex_grow, 2.0);
         assert_eq!(style.flex_basis, LengthPctAuto::Percent(0.3));
         assert_eq!(style.align_items, AlignValue::Center);
-        assert_eq!(style.align_self, AlignValue::End);
+        assert_eq!(style.align_self, AlignValue::FlexEnd);
         assert_eq!(style.align_content, AlignValue::SpaceBetween);
         assert_eq!(style.justify_content, AlignValue::SpaceAround);
         assert_eq!(style.justify_items, AlignValue::End);
@@ -2762,7 +2766,20 @@ mod tests {
         );
         assert_eq!(style.align_items, AlignValue::Center);
         assert_eq!(style.justify_content, AlignValue::Center);
-        assert_eq!(style.align_self, AlignValue::End);
+        assert_eq!(style.align_self, AlignValue::FlexEnd);
+    }
+
+    #[test]
+    fn box_alignment_keywords_keep_distinct_variants() {
+        let style = style_for(
+            "align-self: self-end; justify-self: left; align-content: last baseline; \
+             justify-content: flex-start;",
+        );
+        assert_eq!(style.align_self, AlignValue::SelfEnd);
+        assert_eq!(style.justify_self, AlignValue::Left);
+        assert_eq!(style.align_content, AlignValue::LastBaseline);
+        assert_eq!(style.justify_content, AlignValue::FlexStart);
+        assert_eq!(std::mem::size_of::<AlignValue>(), 1);
     }
 
     #[test]

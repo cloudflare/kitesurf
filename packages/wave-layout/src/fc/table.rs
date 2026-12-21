@@ -265,7 +265,7 @@ fn table_layout_space(
 #[rustfmt::skip]
 impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
     fn basis(&self) -> f32 { self.space.pct_inline.unwrap_or(self.space.available.inline).max(0.0) }
-    fn columns(&mut self, st: &Structure, col: Option<&Collapsed>, basis: f32, definite: bool) -> (Vec<f32>, Vec<f32>, Vec<bool>) {
+    fn columns(&mut self, st: &Structure, col: Option<&Collapsed>, basis: f32, definite: bool, gap: f32) -> (Vec<f32>, Vec<f32>, Vec<bool>) {
         let boxes = self.boxes;
         let vertical = self.table_mode.is_vertical();
         let mut out = (vec![0.0f32; st.cols], vec![0.0f32; st.cols], vec![false; st.cols]);
@@ -307,7 +307,8 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                     continue;
                 }
                 let end = (cell.col + cell.col_span).min(st.cols);
-                if cell.col < end { distribute(&mut out.0[cell.col..end], min); distribute(&mut out.1[cell.col..end], max); }
+                let span_gap = gap * end.saturating_sub(cell.col).saturating_sub(1) as f32;
+                if cell.col < end { distribute(&mut out.0[cell.col..end], (min - span_gap).max(0.0)); distribute(&mut out.1[cell.col..end], (max - span_gap).max(0.0)); }
             }
         }
         for i in 0..st.cols { out.1[i] = out.1[i].max(out.0[i]); }
@@ -730,8 +731,8 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
     let explicit = table_style.width.resolve(Some(basis)).filter(|v| v.is_finite());
     let definite = width_is_definite(table_style.width);
     let col_basis = explicit.map(to_content).unwrap_or(basis);
-    let cols = run.columns(&st, collapsed.as_ref(), col_basis, definite);
     let sx = if collapse { 0.0 } else { table_style.border_spacing.0 };
+    let cols = run.columns(&st, collapsed.as_ref(), col_basis, definite, sx);
     let spacing = sx * if st.cols == 0 { 2.0 } else { st.cols as f32 + 1.0 };
     let mut min = cols.0.iter().sum::<f32>() + spacing;
     let mut max = cols.1.iter().sum::<f32>() + spacing;
@@ -797,16 +798,15 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let mut run = Run { ctx, boxes, space, table_mode, table_dir, exclusions: ExclusionSpace::new() };
     let basis = run.basis();
     let (border, padding, sx, sy) = table_edges(style, collapsed.as_ref(), basis);
-    let layout_border = if collapse { [0.0; 4] } else { border };
-    let bp = layout_border[1] + layout_border[3] + padding[1] + padding[3];
-    let pb_block = layout_border[0] + layout_border[2] + padding[0] + padding[2];
+    let bp = border[1] + border[3] + padding[1] + padding[3];
+    let pb_block = border[0] + border[2] + padding[0] + padding[2];
     let min_h = style.min_height.resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(pb_block).max(pb_block);
     let max_h = style.max_height.resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(f32::INFINITY).max(min_h);
     let block_basis = style.height.resolve(space.pct_block).filter(|v| v.is_finite());
     let explicit_border_h = block_basis.map(|v| box_border_size(style, v.max(0.0), pb_block)).map(|v| v.max(min_h).min(max_h));
     let avail = space.fixed_inline.unwrap_or(space.available.inline).max(0.0);
     let definite_width = width_is_definite(style.width);
-    let probe_cols = run.columns(&st, collapsed.as_ref(), basis, false);
+    let probe_cols = run.columns(&st, collapsed.as_ref(), basis, false, sx);
     let spacing = sx * (st.cols as f32 + 1.0);
     let grid_min = probe_cols.0.iter().sum::<f32>() + spacing;
     let grid_max_probe = probe_cols.1.iter().sum::<f32>() + spacing;
@@ -829,11 +829,10 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let min_w = style.min_width.resolve(Some(basis)).map(|v| box_border_size(style, v.max(0.0), bp)).unwrap_or(bp).max(bp);
     let max_w = style.max_width.resolve(Some(basis)).map(|v| box_border_size(style, v.max(0.0), bp)).unwrap_or(f32::INFINITY).max(min_w);
     let border_box_width = width.max(min_w).min(max_w).max(bp);
-    let border_box_width = if collapse && !width_explicit { border_box_width.ceil() } else { border_box_width };
     let content_width = (border_box_width - bp).max(0.0);
     let grid_avail = (content_width - spacing).max(0.0);
     let fixed_layout = style.table_layout == TableLayoutMode::Fixed && definite_width;
-    let final_cols = run.columns(&st, collapsed.as_ref(), content_width, definite_width);
+    let final_cols = run.columns(&st, collapsed.as_ref(), content_width, definite_width, sx);
     let widths = if fixed_layout {
         run.fixed(&st, collapsed.as_ref(), grid_avail, content_width, basis, sx)
     } else {

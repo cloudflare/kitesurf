@@ -218,11 +218,13 @@ mod inner {
             && matches!(style.display, DisplayMode::Block | DisplayMode::FlowRoot)
             && matches!(style.position, PositionKind::Static | PositionKind::Relative);
         let html_fill = is_html && space.quirks_mode && block_style.is_auto();
-        if (html_fill || body_fill) && space.used_block.is_none() && explicit_content.is_none() {
-            let fill_basis = space.pct_block.or(space.fixed_block).unwrap_or(space.available.block);
-            let fill = (fill_basis - margin_block_start_initial - margin_block_end_initial - pb_block).max(0.0);
+        if html_fill && space.used_block.is_none() && explicit_content.is_none() {
+            let basis = space.pct_block.or(space.fixed_block).unwrap_or(space.available.block);
+            let fill = (basis - margin_block_start_initial - margin_block_end_initial - pb_block).max(0.0);
             explicit_content = Some(fill.max(min_h).min(max_h));
         }
+        let fill_basis = (body_fill && space.used_block.is_none() && explicit_content.is_none())
+            .then(|| space.pct_block.or(space.fixed_block).unwrap_or(space.available.block));
         let vertical = mode.is_vertical();
         let width_definite = space.used_inline.is_some()
             || width_intrinsic
@@ -358,6 +360,12 @@ mod inner {
         } else {
             explicit_content.unwrap_or(auto_min)
         };
+        if let Some(fill_basis) = fill_basis {
+            if explicit_content.is_none() && ratio_derived_block.is_none() {
+                let fill = (fill_basis - effective_margin_top - effective_margin_bottom - pb_block).max(0.0);
+                content_block = content_block.max(fill);
+            }
+        }
         content_block = content_block.max(min_h).min(max_h).max(0.0);
         let border_block = content_block + pb_block;
         let intrinsic = finalize_intrinsic(style, Some(basis), pb_inline, intrinsic, mode);
@@ -660,11 +668,17 @@ mod inner {
             let margin_inline_start = edges.logical.margin.inline_start.unwrap_or(0.0);
             let margin_inline_end = edges.logical.margin.inline_end.unwrap_or(0.0);
             let base_pending = self.pending;
-            let mut provisional = base_pending;
-            provisional.append(margin_block_start);
-            let provisional_top = self.cursor + provisional.sum();
+            let mut provisional_pending = base_pending;
+            provisional_pending.append(margin_block_start);
+            let (clear_left, clear_right) = clear_flags(style.clear);
+            let provisional_top = self.cursor + provisional_pending.sum();
+            let provisional_border_top = if clear_left || clear_right {
+                self.exclusions.clearance_offset(clear_left, clear_right, self.bfc_block_offset + provisional_top) - self.bfc_block_offset
+            } else {
+                provisional_top
+            };
             let mut space = self.child_space(style);
-            space.fragmentainer_offset = self.bfc_block_offset + provisional_top;
+            space.fragmentainer_offset = self.bfc_block_offset + provisional_border_top;
             space.bfc_inline_offset = self.bfc_inline_offset + margin_inline_start;
             space.bfc_container_inline = self.bfc_container_inline;
             let child_bfc = establishes_bfc_ctx(self.ctx, child, style);
@@ -718,7 +732,6 @@ mod inner {
             combined_pending.append(margin_logical.block_start.unwrap_or(0.0));
             let pre_clear_top = self.cursor + combined_pending.sum();
             let mut border_top = pre_clear_top;
-            let (clear_left, clear_right) = clear_flags(style.clear);
             if clear_left || clear_right {
                 border_top = self.exclusions.clearance_offset(clear_left, clear_right, self.bfc_block_offset + border_top) - self.bfc_block_offset;
             }

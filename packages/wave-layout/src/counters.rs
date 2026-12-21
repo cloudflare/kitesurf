@@ -113,6 +113,7 @@ struct ActiveCounter {
 struct Frame {
     node: Option<NodeId>,
     depth: usize,
+    child_depth: usize,
 }
 
 /// Single-pass tree-order counter evaluator with nested counter scopes.
@@ -129,28 +130,54 @@ impl CounterResolver {
     }
 
     /// Enter an element and apply its counter operations at its tree depth.
-    pub fn enter_element(&mut self, node: NodeId, ops: &[CounterOp], is_list_item: bool) {
-        let depth = self.frames.len();
+    pub fn enter_element(
+        &mut self,
+        node: NodeId,
+        ops: &[CounterOp],
+        is_list_item: bool,
+        is_contents: bool,
+    ) {
+        let depth = self.frames.last().map_or(0, |frame| frame.child_depth);
+        let child_depth = if is_contents { depth } else { depth + 1 };
         self.frames.push(Frame {
             node: Some(node),
             depth,
+            child_depth,
         });
         for op in ops {
-            self.apply_op(op, depth);
+            if matches!(op, CounterOp::Reset { .. }) {
+                self.apply_op(op, depth);
+            }
         }
-        if is_list_item && !ops_handle_list_item(ops) {
+        let mut increments_list_item = false;
+        for op in ops {
+            if let CounterOp::Increment { name, .. } = op {
+                increments_list_item |= name == "list-item";
+                self.apply_op(op, depth);
+            }
+        }
+        if is_list_item && !increments_list_item {
             let delta = match self.counter("list-item") {
                 Some(counter) if counter.reversed => -1,
                 _ => 1,
             };
             self.increment_counter("list-item", delta, depth);
         }
+        for op in ops {
+            if matches!(op, CounterOp::Set { .. }) {
+                self.apply_op(op, depth);
+            }
+        }
     }
 
     /// Enter a pseudo-element scope and apply its counter operations.
     pub fn enter_pseudo(&mut self, ops: &[CounterOp]) {
-        let depth = self.frames.len();
-        self.frames.push(Frame { node: None, depth });
+        let depth = self.frames.last().map_or(0, |frame| frame.child_depth);
+        self.frames.push(Frame {
+            node: None,
+            depth,
+            child_depth: depth,
+        });
         for op in ops {
             self.apply_op(op, depth);
         }
@@ -287,13 +314,6 @@ impl CounterResolver {
             reversed: false,
         });
     }
-}
-
-fn ops_handle_list_item(ops: &[CounterOp]) -> bool {
-    ops.iter().any(|op| match op {
-        CounterOp::Increment { name, .. } | CounterOp::Set { name, .. } => name == "list-item",
-        CounterOp::Reset { .. } => false,
-    })
 }
 
 /// Format `value` using a built-in CSS counter style.

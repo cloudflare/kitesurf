@@ -157,6 +157,105 @@ fn hits_in_fragment(
     hits
 }
 
+#[derive(Default)]
+struct FlowOrder {
+    blocks: Vec<FragmentId>,
+    floats: Vec<FragmentId>,
+    inline: Vec<FragmentId>,
+}
+
+impl FlowOrder {
+    fn extend_into(self, out: &mut Vec<FragmentId>) {
+        out.extend(self.blocks);
+        out.extend(self.floats);
+        out.extend(self.inline);
+    }
+}
+
+enum ZeroOrder {
+    Stack(FragmentId),
+    Auto(FragmentId, FlowOrder),
+}
+
+#[derive(Default)]
+struct HitBuckets {
+    neg: Vec<(i32, usize, FragmentId)>,
+    pos0: Vec<(usize, ZeroOrder)>,
+    pos: Vec<(i32, usize, FragmentId)>,
+}
+
+fn collect_hit_order(tree: &FragmentTree, root: FragmentId, out: &mut Vec<FragmentId>) {
+    out.push(root);
+    let mut buckets = HitBuckets::default();
+    let mut flow = FlowOrder::default();
+    let mut counter = 0usize;
+    collect_hit_participants(tree, root, &mut counter, &mut flow, &mut buckets);
+    buckets.neg.sort_by_key(|(z, order, _)| (*z, *order));
+    for (_, _, id) in buckets.neg {
+        collect_hit_order(tree, id, out);
+    }
+    flow.extend_into(out);
+    buckets.pos0.sort_by_key(|(order, _)| *order);
+    for (_, entry) in buckets.pos0 {
+        match entry {
+            ZeroOrder::Stack(id) => collect_hit_order(tree, id, out),
+            ZeroOrder::Auto(owner, local) => {
+                out.push(owner);
+                local.extend_into(out);
+            }
+        }
+    }
+    buckets.pos.sort_by_key(|(z, order, _)| (*z, *order));
+    for (_, _, id) in buckets.pos {
+        collect_hit_order(tree, id, out);
+    }
+}
+
+fn collect_hit_participants(
+    tree: &FragmentTree,
+    parent: FragmentId,
+    counter: &mut usize,
+    flow: &mut FlowOrder,
+    buckets: &mut HitBuckets,
+) {
+    for child in tree.children(parent) {
+        let Some(fragment) = tree.get(child) else {
+            continue;
+        };
+        let order = fragment
+            .node_id
+            .map_or(u32::MAX as usize + *counter, |node| node.index() as usize);
+        *counter += 1;
+        if fragment.is_stacking_context() {
+            let zval = fragment.z_index(tree).unwrap_or(0);
+            if zval < 0 {
+                buckets.neg.push((zval, order, child));
+            } else if zval > 0 {
+                buckets.pos.push((zval, order, child));
+            } else {
+                buckets.pos0.push((order, ZeroOrder::Stack(child)));
+            }
+        } else if fragment.is_positioned() {
+            let mut local = FlowOrder::default();
+            collect_hit_participants(tree, child, counter, &mut local, buckets);
+            buckets.pos0.push((order, ZeroOrder::Auto(child, local)));
+        } else if fragment.is_float() {
+            let mut sub = FlowOrder::default();
+            collect_hit_participants(tree, child, counter, &mut sub, buckets);
+            flow.floats.push(child);
+            sub.extend_into(&mut flow.floats);
+        } else if fragment.is_inline_level() {
+            let mut sub = FlowOrder::default();
+            collect_hit_participants(tree, child, counter, &mut sub, buckets);
+            flow.inline.push(child);
+            sub.extend_into(&mut flow.inline);
+        } else {
+            flow.blocks.push(child);
+            collect_hit_participants(tree, child, counter, flow, buckets);
+        }
+    }
+}
+
 /// Return every fragment under the point, topmost first in visual stacking order.
 pub fn hit_test_stack(
     tree: &FragmentTree,
@@ -167,7 +266,7 @@ pub fn hit_test_stack(
         return Vec::new();
     };
     let mut order = Vec::new();
-    collect_stacking(tree, root, &mut order);
+    collect_hit_order(tree, root, &mut order);
     let mut hits = Vec::new();
     for &frag_id in order.iter().rev() {
         hits.extend(hits_in_fragment(tree, frag_id, hit_point, scroll));
@@ -643,6 +742,68 @@ pub fn scroll_range(
     let max_x = (metrics.scroll_width - metrics.client_width).max(0.0);
     let max_y = (metrics.scroll_height - metrics.client_height).max(0.0);
     Some((0.0, max_x, 0.0, max_y))
+}
+
+/// Scrollable overflow excess beyond the padding box, as `(x, y)`.
+pub fn scroll_overflow_excess(
+    tree: &FragmentTree,
+    node: NodeId,
+    scroll: &ScrollState,
+) -> Option<(f32, f32)> {
+    let metrics = scroll_metrics(tree, node, scroll)?;
+    let frag_id = tree.fragments_for_node(node).first().copied()?;
+    let fragment = tree.get(frag_id)?;
+    let border = fragment.border(tree);
+    let (raw_w, raw_h) = child_overflow_extent(tree, frag_id);
+    let border_w = fragment.border_rect.width;
+    let border_h = fragment.border_rect.height;
+    Some((
+        axis_overflow_excess(metrics.scroll_width, border_w, border.right, raw_w),
+        axis_overflow_excess(metrics.scroll_height, border_h, border.bottom, raw_h),
+    ))
+}
+
+fn axis_overflow_excess(extent: f32, border_box: f32, border_end: f32, raw: f32) -> f32 {
+    if extent > border_box {
+        return (extent - border_box + border_end).max(0.0);
+    }
+    if border_end > 0.0 && raw >= border_box - 0.01 {
+        return border_end;
+    }
+    0.0
+}
+
+fn child_overflow_extent(tree: &FragmentTree, frag_id: FragmentId) -> (f32, f32) {
+    let mut max_x = 0.0f32;
+    let mut max_y = 0.0f32;
+    for child in tree.children(frag_id) {
+        let Some(child_fragment) = tree.get(child) else {
+            continue;
+        };
+        if child_fragment.is_fixed_position() {
+            continue;
+        }
+        let scroll = child_fragment.scroll_overflow(tree);
+        let content_w = if child_fragment.clips_overflow() {
+            child_fragment.border_rect.width
+        } else {
+            scroll.width
+        };
+        let content_h = if child_fragment.clips_overflow() {
+            child_fragment.border_rect.height
+        } else {
+            scroll.height
+        };
+        let margin = child_fragment.margin(tree);
+        let rect = child_fragment.border_rect;
+        max_x = max_x
+            .max(rect.x + content_w)
+            .max(rect.x + rect.width + margin.right);
+        max_y = max_y
+            .max(rect.y + content_h)
+            .max(rect.y + rect.height + margin.bottom);
+    }
+    (max_x, max_y)
 }
 
 /// Every sticky fragment and its DOM node id.

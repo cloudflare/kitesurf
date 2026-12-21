@@ -465,14 +465,13 @@ pub fn record_sticky_constraint_in(
     if ctx.fragments.get(frag_id).is_none() {
         return;
     }
-    let width = cb_rect.width.max(0.0);
-    let height = cb_rect.height.max(0.0);
+    let port = scrollport_size(ctx, scroll_container, cb_rect);
     let [top, right, bottom, left] = style.inset;
     let constraint = StickyConstraint {
-        top: resolve_length(top, Some(height)),
-        right: resolve_length(right, Some(width)),
-        bottom: resolve_length(bottom, Some(height)),
-        left: resolve_length(left, Some(width)),
+        top: resolve_length(top, Some(port.height)),
+        right: resolve_length(right, Some(port.width)),
+        bottom: resolve_length(bottom, Some(port.height)),
+        left: resolve_length(left, Some(port.width)),
         containing_block: cb_rect,
         containing_block_fragment: cb_fragment,
         scroll_container_fragment: scroll_container,
@@ -481,6 +480,68 @@ pub fn record_sticky_constraint_in(
     if let Some(fragment) = ctx.fragments.get_mut(frag_id) {
         fragment.set_payload(FragmentPayload::Sticky(idx));
         fragment.set_positioned(true);
+    }
+}
+
+fn scrollport_size(
+    ctx: &LayoutCtx<'_>,
+    scroll_container: Option<FragmentId>,
+    cb_rect: PhysicalRect,
+) -> PhysicalSize {
+    let fallback = PhysicalSize {
+        width: cb_rect.width.max(0.0),
+        height: cb_rect.height.max(0.0),
+    };
+    let Some(scroll) = scroll_container else {
+        return fallback;
+    };
+    let Some(fragment) = ctx.fragments.get(scroll) else {
+        return fallback;
+    };
+    if !fragment.clips_overflow() {
+        return fallback;
+    }
+    let border = fragment.border(ctx.fragments);
+    let finalized_w = (fragment.border_rect.width - border.left - border.right).max(0.0);
+    let finalized_h = (fragment.border_rect.height - border.top - border.bottom).max(0.0);
+    let styled = styled_scrollport_size(ctx, fragment.box_id);
+    PhysicalSize {
+        width: positive_or(finalized_w, styled.0).unwrap_or(fallback.width),
+        height: positive_or(finalized_h, styled.1).unwrap_or(fallback.height),
+    }
+}
+
+fn positive_or(value: f32, fallback: Option<f32>) -> Option<f32> {
+    if value > 0.0 {
+        Some(value)
+    } else {
+        fallback
+    }
+}
+
+fn styled_scrollport_size(ctx: &LayoutCtx<'_>, box_id: BoxId) -> (Option<f32>, Option<f32>) {
+    let Some(style) = ctx.boxes.style(box_id) else {
+        return (None, None);
+    };
+    let padding = resolved_padding(style, None);
+    let border = resolved_border(style);
+    let extra_w = padding.left + padding.right + border.left + border.right;
+    let extra_h = padding.top + padding.bottom + border.top + border.bottom;
+    let width = absolute_length(style.width).map(|value| {
+        let border_box = to_border_box(value.max(0.0), extra_w, style.box_sizing);
+        (border_box - border.left - border.right).max(0.0)
+    });
+    let height = absolute_length(style.height).map(|value| {
+        let border_box = to_border_box(value.max(0.0), extra_h, style.box_sizing);
+        (border_box - border.top - border.bottom).max(0.0)
+    });
+    (width, height)
+}
+
+fn absolute_length(value: LengthPctAuto) -> Option<f32> {
+    match value {
+        LengthPctAuto::Calc { px, pct } if pct == 0.0 => Some(px),
+        _ => value.resolve(None),
     }
 }
 
@@ -541,6 +602,9 @@ fn padding_border_extents(style: &BoxStyle, basis: Option<f32>) -> (f32, f32) {
 }
 
 fn effective_ratio(style: &BoxStyle, meta: &BoxMetadata) -> Option<f32> {
+    if meta.is_form_control && style.aspect_ratio.is_none() {
+        return None;
+    }
     let natural = meta.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
     let specified = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
     if style.aspect_ratio_auto() {
