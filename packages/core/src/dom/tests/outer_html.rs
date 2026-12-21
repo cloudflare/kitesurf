@@ -582,3 +582,164 @@ fn get_html_writes_listed_shadow_roots_as_declarative_templates() {
          <span>light</span><p id=\"inner\"></p>"
     );
 }
+
+fn append(dom: &DomHandle, parent: u32, child: u32) -> u32 {
+    assert!(dom.append_child_node(parent, child));
+    child
+}
+
+/// Serializes `node` in one pass and as a stream, which find their way through the tree
+/// separately, and returns the output once every chunk size agrees on it.
+fn outer_html_both_ways(dom: &DomHandle, node: u32) -> String {
+    let whole = dom.outer_html(node);
+    check_chunk_sizes(dom, node, "", "", &whole, whole.len());
+    whole
+}
+
+fn escape_by_character(text: &str, attribute: bool) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if attribute => out.push_str("&quot;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[test]
+fn escapes_text_and_attributes_as_a_per_character_pass_does() {
+    // U+00A0 is C2 A0 in UTF-8. U+00A9 shares its first byte, and U+00E0, U+10A0 and U+20A0
+    // share its last one.
+    let samples = [
+        "",
+        "plain",
+        "&",
+        "<>&\"'",
+        "&amp;&&lt;",
+        "say \"hi\" & go",
+        "\u{a0}",
+        "\u{a0}\u{a0}x\u{a0}",
+        "\u{a9}\u{a0}\u{a9}",
+        "\u{e0}\u{a0}\u{10a0}\u{20a0}",
+        "é𝔽<𝔽>ü&é",
+        "ends with \u{a9}",
+    ];
+    let dom = DomHandle::new("", "https://example.test/");
+    for sample in samples {
+        let p = dom.create_element("p");
+        assert!(dom.set_attribute(p, "title", sample));
+        append(&dom, p, dom.create_text_node(sample));
+
+        let title = escape_by_character(sample, true);
+        let text = escape_by_character(sample, false);
+        assert_eq!(
+            outer_html_both_ways(&dom, p),
+            format!("<p title=\"{title}\">{text}</p>")
+        );
+        assert_eq!(dom.inner_html(p), text);
+    }
+}
+
+#[test]
+fn raw_text_resumes_after_an_element_inside_it() {
+    let dom = DomHandle::new("", "https://example.test/");
+    let script = dom.create_element("script");
+    let first = append(&dom, script, dom.create_text_node("a < b"));
+    let inner = append(&dom, script, dom.create_element("i"));
+    append(&dom, inner, dom.create_text_node("c < d"));
+    append(&dom, script, dom.create_text_node("e & f"));
+
+    let content = "a < b<i>c &lt; d</i>e & f";
+    assert_eq!(
+        outer_html_both_ways(&dom, script),
+        format!("<script>{content}</script>")
+    );
+    assert_eq!(dom.inner_html(script), content);
+    // Only a walk that starts above a text node knows its parent keeps text raw.
+    // On its own the same node is escaped.
+    assert_eq!(outer_html_both_ways(&dom, first), "a &lt; b");
+}
+
+#[test]
+fn the_name_alone_makes_an_element_void_or_raw_text() {
+    let dom = DomHandle::new("", "https://example.test/");
+    let svg_ns = "http://www.w3.org/2000/svg";
+    let root = dom.create_element("div");
+    for name in ["link", "style", "desc"] {
+        let child = append(&dom, root, dom.create_element_ns(svg_ns, name));
+        append(&dom, child, dom.create_text_node("a > b"));
+    }
+    let br = append(&dom, root, dom.create_element("br"));
+    append(&dom, br, dom.create_element("b"));
+    append(&dom, root, dom.create_comment("a > b"));
+    let mut doc = dom.doc.borrow_mut();
+    let instruction = doc.create_processing_instruction("pi", "data");
+    let parent = dom.resolve_node_id(root).expect("mapped node");
+    assert!(doc.append_child(parent, instruction));
+    drop(doc);
+    append(&dom, root, dom.create_element("p"));
+
+    assert_eq!(
+        outer_html_both_ways(&dom, root),
+        "<div><link><style>a > b</style><desc>a &gt; b</desc><br><!--a > b--><p></p></div>"
+    );
+}
+
+#[test]
+fn siblings_follow_a_template_whose_content_ends_several_levels() {
+    let paragraph = "<p id=\"p\"><template id=\"t\">a &lt; b<b>x</b>\
+                     <template><i>y</i></template></template></p>";
+    let div = format!("<div id=\"d\">{paragraph}<u>z</u></div>");
+    let dom = DomHandle::new(
+        &format!("<html><head></head><body>{div}<s></s></body></html>"),
+        "https://example.test/",
+    );
+    let (d, p, t) = (element(&dom, "d"), element(&dom, "p"), element(&dom, "t"));
+
+    // First as the parser leaves the content, then as a script that read it does.
+    // Neither may show in the output.
+    for moved in [false, true] {
+        if moved {
+            move_template_content(&dom, t);
+        }
+        assert_eq!(outer_html_both_ways(&dom, d), div, "moved {moved}");
+        assert_eq!(outer_html_both_ways(&dom, p), paragraph, "moved {moved}");
+        assert_eq!(
+            dom.inner_html(d),
+            format!("{paragraph}<u>z</u>"),
+            "moved {moved}"
+        );
+    }
+}
+
+#[test]
+fn get_html_returns_to_a_hosts_children_from_empty_and_nested_shadow_roots() {
+    let dom = DomHandle::new(
+        "<body><div id=a><b>1</b></div><div id=b></div><div id=c><i>2</i></div></body>",
+        "https://example.test/",
+    );
+    let body = dom.query_selector("body").expect("query ok") as u32;
+    let shadow = |host| u32::try_from(dom.attach_shadow(host, "open")).expect("shadow root");
+    let [a, b, c] = ["a", "b", "c"].map(|id| shadow(element(&dom, id)));
+    let nested_host = append(&dom, c, dom.create_element("p"));
+    let nested = shadow(nested_host);
+    let template = append(&dom, nested, dom.create_element("template"));
+    append(&dom, template, dom.create_element("u"));
+    move_template_content(&dom, template);
+
+    let open = "<template shadowrootmode=\"open\">";
+    assert_eq!(
+        dom.get_html(body, &[a, b, c, nested], &[0; 4], false),
+        format!(
+            "<div id=\"a\">{open}</template><b>1</b></div>\
+             <div id=\"b\">{open}</template></div>\
+             <div id=\"c\">{open}<p>{open}<template><u></u></template></template></p></template>\
+             <i>2</i></div>"
+        )
+    );
+}
