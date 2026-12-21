@@ -3103,12 +3103,27 @@ impl Document {
         let Some(state) = self.ensure_form_control_state(node) else {
             return false;
         };
-        match state {
-            FormControlState::Checkbox { checked: live, .. } => *live = checked,
-            FormControlState::Radio { checked: live } => *live = checked,
-            _ => {}
+        let (is_toggle, changed) = match state {
+            FormControlState::Checkbox { checked: live, .. } => {
+                (true, std::mem::replace(live, checked) != checked)
+            }
+            FormControlState::Radio { checked: live } => {
+                (true, std::mem::replace(live, checked) != checked)
+            }
+            _ => (false, false),
+        };
+        if !is_toggle {
+            self.refresh_form_control_state(node);
+            return true;
         }
-        self.refresh_form_control_state(node);
+        if !changed {
+            return true;
+        }
+        self.refresh_element_state(node);
+        // The layout bit feeds the style-only resolve's paint-node fallback.
+        self.mark_node_dirty(node, true, true);
+        self.mark_style_change_at(node);
+        self.mark_damage(Damage::STYLE | Damage::PAINT);
         true
     }
 
@@ -8164,6 +8179,23 @@ mod tests {
         assert_eq!(m(&doc, b, ":target"), Ok(true));
         doc.set_url(Url::parse("https://example.test/page").expect("url"));
         assert_eq!(m(&doc, b, ":target"), Ok(false));
+    }
+
+    #[test]
+    fn checkbox_toggle_reports_paint_damage_without_layout() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><body><input id='c' type='checkbox'></body></html>",
+        );
+        let c = doc.get_element_by_id("c").expect("checkbox");
+        doc.resolve_styles();
+        doc.take_damage();
+        assert!(doc.set_checkbox_checked(c, true));
+        let damage = doc.take_damage();
+        assert!(damage.contains(Damage::PAINT));
+        assert!(!damage.contains(Damage::LAYOUT));
+        assert!(!damage.contains(Damage::CONSTRUCT_BOX));
+        assert!(doc.set_checkbox_checked(c, true));
+        assert!(!doc.take_damage().contains(Damage::PAINT));
     }
 
     #[test]
