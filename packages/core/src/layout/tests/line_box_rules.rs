@@ -115,6 +115,18 @@ fn br_clear_advances_past_floats() {
 }
 
 #[test]
+fn br_clear_names_physical_sides_in_rtl() {
+    for (side, expected) in [("left", 33.0), ("right", 20.0)] {
+        let html = format!(
+            "<div style='width:300px;direction:rtl'>\
+             <b style='float:left;width:34px;height:28px;margin:0 5px 5px 0'></b>\
+             <br style='clear:{side}'><i style='display:block;height:10px'></i></div>"
+        );
+        assert_near(items(&html)[0][1], expected, side);
+    }
+}
+
+#[test]
 fn quirks_body_with_only_inline_content_fills_html() {
     let css = "<style>html{width:200px;height:200px}\
                body{border:3px solid;margin:10px 11px 12px 14px}</style>";

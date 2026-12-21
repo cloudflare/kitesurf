@@ -23,7 +23,7 @@ use wave_text::fonts::{FontFamilyRef, FontId, FontResolveOptions, ResolvedFont};
 use wave_text::shape::{ShapeContext, ShapedBuffer, ShapedGlyph, ShapedRun, ShapeRunOptions, ShapeRunParams};
 use crate::box_tree::{is_inline_level_box, BoxKind, BoxNode, BoxTree, StyleId};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
-use crate::fc::block::{logical_place, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, reproject_space, root_effective_mode_dir, solve_auto_margins};
+use crate::fc::block::{clear_flags, logical_place, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, reproject_space, root_effective_mode_dir, solve_auto_margins};
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, LineBox, LineItem};
 use crate::geometry::{Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
@@ -2626,23 +2626,18 @@ fn make_plans(input: PlanInput<'_>, plans: &mut Vec<Plan>) -> f32 {
         plans.push(plan);
         if visible { count += 1; block += plan.height.max(FIT_SLACK); }
         if forced && index > 0 {
-            block = clear_after_forced_break(items, index - 1, exclusions, block, block_origin);
+            block = clear_after_forced_break(items, index - 1, exclusions, block, block_origin, style.direction);
         }
     }
     block
 }
-fn clear_after_forced_break(items: &[Item], index: usize, exclusions: &ExclusionSpace, block: f32, block_origin: f32) -> f32 {
+fn clear_after_forced_break(items: &[Item], index: usize, exclusions: &ExclusionSpace, block: f32, block_origin: f32, direction: Direction) -> f32 {
     let Some(Item::Text(atom)) = items.get(index) else { return block };
-    let (clear_left, clear_right) = match atom.clear {
-        ClearSide::Left => (true, false),
-        ClearSide::Right => (false, true),
-        ClearSide::Both => (true, true),
-        ClearSide::None => (false, false),
-    };
-    if !clear_left && !clear_right {
+    let (clear_start, clear_end) = clear_flags(atom.clear, direction);
+    if !clear_start && !clear_end {
         return block;
     }
-    let cleared = exclusions.clearance_offset(clear_left, clear_right, block_origin + block) - block_origin;
+    let cleared = exclusions.clearance_offset(clear_start, clear_end, block_origin + block) - block_origin;
     if cleared > block { cleared } else { block }
 }
 fn clamp(plans: &mut Vec<Plan>, limit: Option<u32>) {

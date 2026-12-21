@@ -51,9 +51,8 @@ impl Probed {
 
 impl LayoutCtx<'_> {
     /// Lay out `id` in its own formatting context and keep only the measurements.
-    ///
-    /// Results are cached for the pass. A nested container probes its child and then lays it
-    /// out, so without the cache the cost doubles at every level.
+    /// The cache lasts for the pass: a container probes its child and then lays it out, so
+    /// without it the cost doubles at every nesting level.
     pub(crate) fn probe(&mut self, id: BoxId, space: &ConstraintSpace) -> Probed {
         let key = (id, space.layout_cache_hash());
         if let Some(probed) = self.probes.get(&key) {

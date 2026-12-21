@@ -4,8 +4,6 @@
 
 //! CSS Flexbox sizing, wrapping, alignment, and fragment placement.
 
-
-
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
 use crate::fc::block::solve_auto_margins;

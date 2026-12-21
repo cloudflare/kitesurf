@@ -22,8 +22,8 @@ use crate::style_extract::{
 use crate::{BoxId, FragmentId};
 
 pub use inner::{layout_block, measure_block};
-pub(crate) use inner::{clear_flags, 
-    logical_place, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block,
+pub(crate) use inner::{
+    clear_flags, logical_place, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block,
     relative_offset, reproject_space, root_effective_mode_dir, solve_auto_margins,
 };
 

@@ -1265,8 +1265,7 @@ impl FragmentTree {
         };
         self.inline_node_fragment
             .retain(|_, fragment| relink(fragment));
-        self.letter_fragments
-            .retain(|_, fragment| relink(fragment));
+        self.letter_fragments.retain(|_, fragment| relink(fragment));
     }
 
     fn detach_child_subtree(
