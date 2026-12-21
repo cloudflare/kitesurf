@@ -416,7 +416,7 @@ pub(crate) fn call_async_fn(
     vm.exit_roots(base);
     Some(outcome)
 }
-const HIDDEN_TRY_CALL: &str = "__ks_try_call"; const HIDDEN_TRY_GET: &str = "__ks_try_get";
+const HIDDEN_TRY_GET: &str = "__ks_try_get";
 const HIDDEN_ASYNC_RETURN_SENTINEL: &str = "__ks_async_return_sentinel";
 #[derive(Clone, Copy)]
 struct GenMeta { pc: u32, reg: u8, yielded: Value, delegate: Value, next: Value, yieldstar: bool, initial: bool }
@@ -593,14 +593,13 @@ fn user_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: Value, key: Value) -
     vm.exit_roots(base); outcome
 }
 fn user_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callee: Value, this: Value, args: &[Value]) -> Result<Value, StepError> {
-    let base = vm.enter_roots(); vm.root_temp(callee); vm.root_temp(this);
-    for &arg in args { vm.root_temp(arg); }
-    let args_value = array_from_values(vm, args);
-    vm.root_temp(args_value);
-    let outcome = match hidden_call(vm, host, HIDDEN_TRY_CALL, &[callee, this, args_value]) {
-        Ok(Ok(value)) => Ok(value), Ok(Err(value)) => Err(StepError::Thrown(value)), Err(error) => Err(StepError::Error(error)),
-    };
-    vm.exit_roots(base); outcome
+    match vm.call_value(callee, this, args, host) {
+        Ok(value) => Ok(value),
+        Err(error) => match vm.take_thrown_value(&error) {
+            Some(thrown) => Err(StepError::Thrown(thrown)),
+            None => Err(StepError::Error(error)),
+        },
+    }
 }
 
 fn await_sync(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Value, StepError> {

@@ -83,11 +83,12 @@ impl V8IntrinsicSnapshot {
     fn capture() -> Self {
         let object_ctor = global_value("Object");
         let array_ctor = global_value("Array");
-        let function_ctor = global_value("Function");
+        let function_shim = global_value("Function");
         let error_ctor = global_value("Error");
         let object_proto = prop_of(&object_ctor, "prototype");
         let array_proto = prop_of(&array_ctor, "prototype");
-        let function_proto = prop_of(&function_ctor, "prototype");
+        let function_proto = prop_of(&function_shim, "prototype");
+        let function_ctor = prop_of(&function_proto, "constructor");
         let error_proto = prop_of(&error_ctor, "prototype");
         Self {
             array_entries: prop_of(&array_proto, "entries"),
@@ -338,7 +339,12 @@ pub(crate) struct VmLease {
 
 impl VmLease {
     pub(crate) fn take(shared: &SharedRef) -> Option<Self> {
-        let mut vm = take_parked_vm(shared)?;
+        let Some(mut vm) = take_parked_vm(shared) else {
+            if CTX_REENTRY_DEPTH.with(std::cell::Cell::get) > 0 {
+                CTX_UNCHAPERONED.with(|cell| cell.set(cell.get().saturating_add(1)));
+            }
+            return None;
+        };
         let prev = CTX_REENTRY_DEPTH.with(|cell| {
             let cur = cell.get();
             let next = cur.saturating_add(1);

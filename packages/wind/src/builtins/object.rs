@@ -405,7 +405,7 @@ fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -> R<bool> {
 }
 /// Defines or updates one own property using ordinary property semantics.
 pub(crate) fn define_own(vm: &mut Vm, host: Host<'_>, id: ObjectId, key: KeyKind, desc: &Desc) -> R<bool> {
-    if vm.heap.header(id).kind == ObjectKind::Closure { ensure_closure_meta(vm, id); } let exotic = match vm.heap.header(id).kind { ObjectKind::TypedArray | ObjectKind::RegExp => true, _ => is_proxy_header(vm.heap.header(id)) };
+    if vm.heap.header(id).kind == ObjectKind::Closure { ensure_closure_meta(vm, id); } let exotic = match vm.heap.header(id).kind { ObjectKind::TypedArray | ObjectKind::RegExp | ObjectKind::Host => true, _ => is_proxy_header(vm.heap.header(id)) };
     if exotic {
         let atom = match key { KeyKind::Index(index) => index_atom(vm, index), KeyKind::Atom(atom) => atom };
         let prop_desc = PropDesc { value: desc.value, get: desc.get, set: desc.set, writable: desc.writable, enumerable: desc.enumerable, configurable: desc.configurable };

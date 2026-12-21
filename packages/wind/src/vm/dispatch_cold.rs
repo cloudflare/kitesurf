@@ -893,6 +893,7 @@ pub(super) enum BackwardOutcome {
 #[inline(never)]
 pub(super) fn backward_slow(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     instr_pc: u32,
     target: u32,
     pc: &mut u32,
@@ -908,16 +909,19 @@ pub(super) fn backward_slow(
             };
         }
     }
+    if vm.heap.live_bytes() >= vm.heap.gc_threshold() {
+        let _ = vm.collect_garbage(host);
+    }
     *back_edges = (*back_edges).wrapping_add(1);
     if *back_edges >= *threshold {
         if vm.tier_up.note_threshold() {
             vm.tier_up_yields = vm.tier_up_yields.saturating_add(1);
-            let frame_index = vm.frames.len() - 1;
-            vm.frames[frame_index].pc = target;
+            if let Some(frame) = vm.frames.last_mut() {
+                frame.pc = target;
+            }
             return BackwardOutcome::Yield;
         }
-        *threshold = u32::MAX;
-        *back_edges = 0;
+        (*threshold, *back_edges) = (u32::MAX, 0);
     }
     *pc = target;
     BackwardOutcome::Continue
@@ -980,16 +984,16 @@ fn settle_async_promise(
 ) -> Result<Value, JsError> {
     let promise_atom = vm.atoms.intern("Promise");
     let Some(binding) = vm.global_binding(promise_atom) else {
-        return if rejected {
-            Err(exception::thrown_to_error(vm, value))
-        } else {
-            Ok(value)
+        return match rejected {
+            true => Err(exception::thrown_to_error(vm, value)),
+            false => Ok(value),
         };
     };
     let method_atom = vm.atoms.intern(if rejected { "reject" } else { "resolve" });
     let base = vm.enter_roots();
-    vm.root_temp(value);
-    vm.root_temp(binding.value);
+    for v in [value, binding.value] {
+        vm.root_temp(v);
+    }
     let result = property::get_property(vm, host, binding.value, method_atom).and_then(|method| {
         vm.root_temp(method);
         vm.call_value(method, binding.value, &[value], host)

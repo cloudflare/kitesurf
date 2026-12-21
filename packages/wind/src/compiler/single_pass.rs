@@ -619,6 +619,12 @@ impl<'a> SinglePass<'a> {
         } else {
             f.max_regs.max(1)
         };
+        if f.source_span.end != u32::MAX {
+            let end = self.cur_span().end;
+            if end > f.source_span.end {
+                f.source_span.end = end;
+            }
+        }
         let mut body = ChunkBody {
             name: f.name,
             flags: ChunkFlags(f.flags),

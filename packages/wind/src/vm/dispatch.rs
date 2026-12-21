@@ -110,19 +110,25 @@ macro_rules! apply_call_result {
 }
 
 macro_rules! backward_jump {
-    ($vm:expr, $pin:expr, $instr_pc:expr, $target:expr, $pc:expr, $chunk:expr, $base:expr,
+    ($vm:expr, $host:expr, $pin:expr, $instr_pc:expr, $target:expr, $pc:expr, $chunk:expr, $base:expr,
      $back_edges:expr, $threshold:expr) => {{
         let target = $target;
-        if $vm.fuel != u64::MAX || $back_edges.wrapping_add(1) >= $threshold {
+        if $vm.fuel != u64::MAX
+            || $vm.heap.live_bytes() >= $vm.heap.gc_threshold()
+            || $back_edges.wrapping_add(1) >= $threshold
+        {
             match backward_slow(
                 $vm,
+                $host,
                 $instr_pc,
                 target,
                 &mut $pc,
                 &mut $back_edges,
                 &mut $threshold,
             ) {
-                BackwardOutcome::Continue => {}
+                BackwardOutcome::Continue => {
+                    $pin.reload_cells($vm);
+                }
                 BackwardOutcome::Caught => {
                     reload_top!($vm, $pin, $pc, $chunk, $base);
                     continue;
@@ -132,6 +138,30 @@ macro_rules! backward_jump {
             }
         } else {
             $back_edges = $back_edges.wrapping_add(1);
+            $pc = target;
+        }
+    }};
+}
+
+macro_rules! jump_delta {
+    ($vm:expr, $host:expr, $pin:expr, $instr_pc:expr, $delta:expr, $pc:expr, $chunk:expr, $base:expr,
+     $back_edges:expr, $threshold:expr) => {{
+        let delta = $delta;
+        let target = ($pc as i32).wrapping_add(delta) as u32;
+        if delta < 0 {
+            backward_jump!(
+                $vm,
+                $host,
+                $pin,
+                $instr_pc,
+                target,
+                $pc,
+                $chunk,
+                $base,
+                $back_edges,
+                $threshold
+            );
+        } else {
             $pc = target;
         }
     }};
@@ -195,7 +225,7 @@ macro_rules! bit_imm_arm {
 }
 
 macro_rules! fused_cmp_arm {
-    ($vm:expr, $pin:expr, $cmp:expr, $word:expr, $instr_pc:expr, $pc:expr, $chunk:expr,
+    ($vm:expr, $host:expr, $pin:expr, $cmp:expr, $word:expr, $instr_pc:expr, $pc:expr, $chunk:expr,
      $base:expr, $back_edges:expr, $threshold:expr) => {{
         let left = $pin.reg($base + usize::from(decode_a($word)));
         let right = $pin.reg($base + usize::from(decode_b($word)));
@@ -205,22 +235,18 @@ macro_rules! fused_cmp_arm {
                 $pin.reload_cells($vm);
                 if !result {
                     let imm = i32::from(decode_imm8($word));
-                    let target = ($pc as i32).wrapping_add(imm) as u32;
-                    if imm < 0 {
-                        backward_jump!(
-                            $vm,
-                            $pin,
-                            $instr_pc,
-                            target,
-                            $pc,
-                            $chunk,
-                            $base,
-                            $back_edges,
-                            $threshold
-                        );
-                    } else {
-                        $pc = target;
-                    }
+                    jump_delta!(
+                        $vm,
+                        $host,
+                        $pin,
+                        $instr_pc,
+                        imm,
+                        $pc,
+                        $chunk,
+                        $base,
+                        $back_edges,
+                        $threshold
+                    );
                 }
             }
             CompareVerdict::Caught => reload_top!($vm, $pin, $pc, $chunk, $base),
@@ -230,7 +256,7 @@ macro_rules! fused_cmp_arm {
 }
 
 macro_rules! imm_cmp_arm {
-    ($cmp:expr, $vm:expr, $pin:expr, $word:expr, $instr_pc:expr, $pc:expr, $chunk:expr,
+    ($cmp:expr, $vm:expr, $host:expr, $pin:expr, $word:expr, $instr_pc:expr, $pc:expr, $chunk:expr,
      $base:expr, $back_edges:expr, $threshold:expr) => {{
         let left = $pin.reg($base + usize::from(decode_a($word)));
         let imm = i32::from(decode_bx($word));
@@ -244,22 +270,18 @@ macro_rules! imm_cmp_arm {
                 $pin.reload_regs($vm);
                 $pin.reload_cells($vm);
                 if !result {
-                    let target = ($pc as i32).wrapping_add(delta) as u32;
-                    if delta < 0 {
-                        backward_jump!(
-                            $vm,
-                            $pin,
-                            $instr_pc,
-                            target,
-                            $pc,
-                            $chunk,
-                            $base,
-                            $back_edges,
-                            $threshold
-                        );
-                    } else {
-                        $pc = target;
-                    }
+                    jump_delta!(
+                        $vm,
+                        $host,
+                        $pin,
+                        $instr_pc,
+                        delta,
+                        $pc,
+                        $chunk,
+                        $base,
+                        $back_edges,
+                        $threshold
+                    );
                 }
             }
             CompareVerdict::Caught => reload_top!($vm, $pin, $pc, $chunk, $base),
@@ -472,71 +494,57 @@ impl Vm {
                     apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }
                 Opcode::Jmp => {
-                    let delta = decode_sjx(word);
-                    let target = (pc as i32).wrapping_add(delta) as u32;
-                    if delta < 0 {
-                        backward_jump!(
+                    jump_delta!(
+                        self,
+                        host,
+                        pin,
+                        instr_pc,
+                        decode_sjx(word),
+                        pc,
+                        chunk_id,
+                        reg_base,
+                        back_edges,
+                        tier_threshold
+                    );
+                }
+                Opcode::JmpIfFalse => {
+                    let value = pin.reg(reg_base + usize::from(decode_a(word)));
+                    if !super::ops::to_boolean(self, value) {
+                        jump_delta!(
                             self,
+                            host,
                             pin,
                             instr_pc,
-                            target,
+                            i32::from(decode_sbx(word)),
                             pc,
                             chunk_id,
                             reg_base,
                             back_edges,
                             tier_threshold
                         );
-                    } else {
-                        pc = target;
-                    }
-                }
-                Opcode::JmpIfFalse => {
-                    let value = pin.reg(reg_base + usize::from(decode_a(word)));
-                    if !super::ops::to_boolean(self, value) {
-                        let delta = decode_sbx(word);
-                        let target = (pc as i32).wrapping_add(i32::from(delta)) as u32;
-                        if delta < 0 {
-                            backward_jump!(
-                                self,
-                                pin,
-                                instr_pc,
-                                target,
-                                pc,
-                                chunk_id,
-                                reg_base,
-                                back_edges,
-                                tier_threshold
-                            );
-                        } else {
-                            pc = target;
-                        }
                     }
                 }
                 Opcode::JmpIfTrue => {
                     let value = pin.reg(reg_base + usize::from(decode_a(word)));
                     if super::ops::to_boolean(self, value) {
-                        let delta = decode_sbx(word);
-                        let target = (pc as i32).wrapping_add(i32::from(delta)) as u32;
-                        if delta < 0 {
-                            backward_jump!(
-                                self,
-                                pin,
-                                instr_pc,
-                                target,
-                                pc,
-                                chunk_id,
-                                reg_base,
-                                back_edges,
-                                tier_threshold
-                            );
-                        } else {
-                            pc = target;
-                        }
+                        jump_delta!(
+                            self,
+                            host,
+                            pin,
+                            instr_pc,
+                            i32::from(decode_sbx(word)),
+                            pc,
+                            chunk_id,
+                            reg_base,
+                            back_edges,
+                            tier_threshold
+                        );
                     }
                 }
                 Opcode::LtJmpFalse => {
                     fused_cmp_arm!(
                         self,
+                        host,
                         pin,
                         Opcode::Lt,
                         word,
@@ -551,6 +559,7 @@ impl Vm {
                 Opcode::LeJmpFalse => {
                     fused_cmp_arm!(
                         self,
+                        host,
                         pin,
                         Opcode::Le,
                         word,
@@ -571,23 +580,18 @@ impl Vm {
                         None => super::ops::strict_eq_value(self, left, right),
                     };
                     if !equal {
-                        let imm = i32::from(decode_imm8(word));
-                        let target = (pc as i32).wrapping_add(imm) as u32;
-                        if imm < 0 {
-                            backward_jump!(
-                                self,
-                                pin,
-                                instr_pc,
-                                target,
-                                pc,
-                                chunk_id,
-                                reg_base,
-                                back_edges,
-                                tier_threshold
-                            );
-                        } else {
-                            pc = target;
-                        }
+                        jump_delta!(
+                            self,
+                            host,
+                            pin,
+                            instr_pc,
+                            i32::from(decode_imm8(word)),
+                            pc,
+                            chunk_id,
+                            reg_base,
+                            back_edges,
+                            tier_threshold
+                        );
                     }
                 }
                 Opcode::GetPropIc => {
@@ -868,28 +872,25 @@ impl Vm {
                         }
                     }
                     if did_jump {
-                        let target = (pc as i32).wrapping_add(delta) as u32;
-                        if delta < 0 {
-                            backward_jump!(
-                                self,
-                                pin,
-                                instr_pc,
-                                target,
-                                pc,
-                                chunk_id,
-                                reg_base,
-                                back_edges,
-                                tier_threshold
-                            );
-                        } else {
-                            pc = target;
-                        }
+                        jump_delta!(
+                            self,
+                            host,
+                            pin,
+                            instr_pc,
+                            delta,
+                            pc,
+                            chunk_id,
+                            reg_base,
+                            back_edges,
+                            tier_threshold
+                        );
                     }
                 }
                 Opcode::LtJmpFalseImm => {
                     imm_cmp_arm!(
                         Opcode::Lt,
                         self,
+                        host,
                         pin,
                         word,
                         instr_pc,
@@ -904,6 +905,7 @@ impl Vm {
                     imm_cmp_arm!(
                         Opcode::Le,
                         self,
+                        host,
                         pin,
                         word,
                         instr_pc,
@@ -927,22 +929,18 @@ impl Vm {
                         None => super::ops::strict_eq_value(self, left, imm),
                     };
                     if !equal {
-                        let target = (pc as i32).wrapping_add(delta) as u32;
-                        if delta < 0 {
-                            backward_jump!(
-                                self,
-                                pin,
-                                instr_pc,
-                                target,
-                                pc,
-                                chunk_id,
-                                reg_base,
-                                back_edges,
-                                tier_threshold
-                            );
-                        } else {
-                            pc = target;
-                        }
+                        jump_delta!(
+                            self,
+                            host,
+                            pin,
+                            instr_pc,
+                            delta,
+                            pc,
+                            chunk_id,
+                            reg_base,
+                            back_edges,
+                            tier_threshold
+                        );
                     }
                 }
                 Opcode::Invalid => return RunStep::Return(Value::UNDEFINED),

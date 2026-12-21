@@ -877,7 +877,10 @@ mod safety_tests {
             .eval_script(source)
             .expect_err("unbounded native recursion");
         assert_eq!(error.kind, ErrorKind::RangeError, "{}", error.message);
-        assert_eq!(error.message, "Maximum call stack size exceeded");
+        assert_eq!(
+            error.message,
+            "RuntimeLimitError: Maximum call stack size exceeded"
+        );
         assert_eq!(engine.eval_script("1 + 1").expect("recovers"), "2");
     }
 

@@ -18,7 +18,7 @@ use super::{exception, ic, property};
 const ERR_NOT_FUNCTION: &str = "value is not a function";
 const ERR_NOT_CONSTRUCTOR: &str = "value is not a constructor";
 const ERR_NATIVE_MISSING: &str = "native function is missing";
-const ERR_MAX_STACK: &str = "Maximum call stack size exceeded";
+const ERR_MAX_STACK: &str = "RuntimeLimitError: Maximum call stack size exceeded";
 const ERR_NO_CHUNK: &str = "closure has no chunk";
 pub(super) fn body_of(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
     vm.chunks
@@ -79,6 +79,9 @@ pub(super) fn is_default_derived_ctor(vm: &Vm, callee: ObjectId, chunk: ChunkId)
 pub(super) fn pin_chunk(vm: &mut Vm, chunk: ChunkId) {
     if let Some(entry) = vm.chunks.get_mut(chunk) {
         entry.active_frames = entry.active_frames.saturating_add(1);
+        if let Some(body) = entry.as_resident_mut() {
+            body.flags.0 |= ChunkFlags::HAS_RUN;
+        }
     }
 }
 fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {

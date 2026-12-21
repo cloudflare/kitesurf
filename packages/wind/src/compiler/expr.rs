@@ -227,7 +227,8 @@ impl<'a> Compiler<'a> {
             ExprKind::TaggedTemplate { tag, parts } => {
                 self.emit_tagged_template(dst, *tag, *parts, span)
             }
-            ExprKind::Function(func) | ExprKind::Arrow(func) => {
+            ExprKind::Function(func) => self.emit_function_expr(expr, *func, dst, span),
+            ExprKind::Arrow(func) => {
                 self.compile_closure_into(*func, dst, span)?;
                 self.emit_closure_default_name(expr, dst, span)
             }

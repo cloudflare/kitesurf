@@ -8,7 +8,7 @@ use crate::error::JsError;
 use crate::value::{ChunkId, ObjectId, Value};
 
 /// Maximum live call frames before a `RangeError` is thrown.
-pub const MAX_CALL_DEPTH: usize = 1024;
+pub const MAX_CALL_DEPTH: usize = 8192;
 
 /// Frame flag: callee was invoked with `new`.
 pub const FRAME_IS_CONSTRUCT: u16 = 1 << 0;

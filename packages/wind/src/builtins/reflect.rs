@@ -444,6 +444,10 @@ pub(crate) fn object_define_own(
     if is_proxy(vm, id) {
         return proxy::proxy_define_own_property(vm, host, id, atom, desc);
     }
+    if vm.heap.kind_of(id) == ObjectKind::Host {
+        let key = super::object::key_value(vm, super::object::KeyKind::Atom(atom));
+        return host.host_define_own_prop(vm, vm.heap.header(id).host_handle(), key, *desc);
+    }
     ordinary_define_own(vm, host, id, atom, desc)
 }
 pub(crate) fn object_set(

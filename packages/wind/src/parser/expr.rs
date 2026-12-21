@@ -152,10 +152,7 @@ impl Parser<'_> {
         min_prec: u8,
         allow_in: bool,
     ) -> Result<ExprId, JsError> {
-        self.push_depth(self.cur.span)?;
-        let res = self.parse_binary_expression_inner(min_prec, allow_in);
-        self.pop_depth();
-        res
+        self.parse_binary_expression_inner(min_prec, allow_in)
     }
 
     fn parse_binary_expression_inner(

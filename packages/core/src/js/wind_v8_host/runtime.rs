@@ -200,6 +200,8 @@ fn total_threshold(runtime: &V8Runtime) -> usize {
 thread_local! {
     static RUNTIME: RefCell<Option<V8Runtime>> = const { RefCell::new(None) };
     static REJECTION_HOOK: RefCell<Option<JsValue>> = const { RefCell::new(None) };
+    static PENDING_STORE: RefCell<Option<(usize, Option<crate::js::wind_runtime::CodeStoreCallbacks>)>> =
+        const { RefCell::new(None) };
 }
 
 fn with_runtime<T>(
@@ -208,10 +210,24 @@ fn with_runtime<T>(
     RUNTIME.with(|cell| {
         let mut slot = cell.try_borrow_mut().map_err(|_| RuntimeError::busy())?;
         if slot.is_none() {
-            *slot = Some(V8Runtime::new()?);
+            let mut runtime = V8Runtime::new()?;
+            PENDING_STORE.with(|pending| {
+                if let Some((min_bytes, callbacks)) = pending.borrow_mut().take() {
+                    runtime.store.set(min_bytes, callbacks);
+                }
+            });
+            *slot = Some(runtime);
         }
         let runtime = slot.as_mut().ok_or_else(RuntimeError::busy)?;
         run(runtime)
+    })
+}
+
+fn with_booted_runtime<T>(run: impl FnOnce(&mut V8Runtime) -> T) -> Option<T> {
+    RUNTIME.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        let runtime = slot.as_mut()?;
+        Some(run(runtime))
     })
 }
 
@@ -288,11 +304,13 @@ pub(crate) fn eval_sync(src: &str) -> String {
 }
 
 pub(crate) fn run_page_jobs() -> Result<usize, RuntimeError> {
-    let handles = with_runtime(|runtime| {
+    let Some(handles) = with_booted_runtime(|runtime| {
         let mut handles = vec![runtime.page.clone()];
         handles.extend(runtime.frames.values().map(|frame| frame.realm.clone()));
-        Ok(handles)
-    })?;
+        handles
+    }) else {
+        return Ok(0);
+    };
     let mut steps = 0;
     for handle in handles {
         let drained = with_realm(&handle, |vm, host, _shared, _code| {
@@ -304,12 +322,12 @@ pub(crate) fn run_page_jobs() -> Result<usize, RuntimeError> {
 }
 
 pub(crate) fn release_frame_realm(frame_id: &str) -> bool {
-    with_runtime(|runtime| {
+    with_booted_runtime(|runtime| {
         let Some(frame) = runtime.frames.remove(frame_id) else {
-            return Ok(false);
+            return false;
         };
         discard_parked_vm(&frame.realm.shared);
-        Ok(true)
+        true
     })
     .unwrap_or(false)
 }
@@ -594,10 +612,14 @@ pub(crate) fn spawn_call_cdp(
 }
 
 pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
-    with_runtime(|runtime| {
-        if idle_skip && runtime.cycle.last_alloc == Some(total_alloc_count(runtime)) {
-            runtime.cycle.skipped += 1;
-            return Ok(0.0);
+    with_booted_runtime(|runtime| {
+        if idle_skip {
+            let live = total_live_bytes(runtime);
+            let threshold = total_threshold(runtime);
+            if live < threshold || runtime.cycle.last_alloc == Some(total_alloc_count(runtime)) {
+                runtime.cycle.skipped += 1;
+                return 0.0;
+            }
         }
         let started = js_sys::Date::now();
         let swept = collect_all(runtime) as u64;
@@ -606,24 +628,21 @@ pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
         runtime.cycle.last_alloc = Some(total_alloc_count(runtime));
         let elapsed = (js_sys::Date::now() - started).max(0.0);
         runtime.cycle.last_ms = elapsed;
-        Ok(elapsed)
+        elapsed
     })
     .unwrap_or(0.0)
 }
 
 pub(crate) fn cycle_stats() -> String {
-    with_runtime(|runtime| {
+    with_booted_runtime(|runtime| {
         let cycle = &runtime.cycle;
-        Ok(format!(
+        format!(
             "{{\"ccRuns\":{},\"ccGrayPins\":0,\"ccWeakV8\":0,\"ccDeadV8\":{},\"ccWeakened\":0,\"ccRevoked\":0,\"ccDeadReads\":0,\"ccLastMs\":{},\"ccSkipped\":{},\"ccCarried\":0}}",
             cycle.runs, cycle.dead, cycle.last_ms, cycle.skipped
-        ))
+        )
     })
-    .unwrap_or_else(|error| {
-        crate::js::wind_wasm_exports::error_report_json(&crate::js::wind_runtime::RuntimeError {
-            kind: error.kind,
-            stack: error.stack,
-        })
+    .unwrap_or_else(|| {
+        "{\"ccRuns\":0,\"ccGrayPins\":0,\"ccWeakV8\":0,\"ccDeadV8\":0,\"ccWeakened\":0,\"ccRevoked\":0,\"ccDeadReads\":0,\"ccLastMs\":0,\"ccSkipped\":0,\"ccCarried\":0}".to_owned()
     })
 }
 
@@ -803,10 +822,12 @@ pub(crate) fn set_code_store(
         }
         _ => None,
     };
-    let _ = with_runtime(|runtime| {
-        runtime.store.set(min_bytes, callbacks);
-        Ok(())
-    });
+    let mut pending = Some(callbacks);
+    if with_booted_runtime(|runtime| runtime.store.set(min_bytes, pending.take().flatten()))
+        .is_none()
+    {
+        PENDING_STORE.with(|slot| *slot.borrow_mut() = Some((min_bytes, pending.take().flatten())));
+    }
     crate::swap_alloc::set_hook(Some(pressure_round));
 }
 
@@ -827,19 +848,35 @@ pub(crate) fn bridge_stats() -> (bool, usize, usize, u32, u32, u32) {
 }
 
 pub(crate) fn code_stats() -> String {
-    with_runtime(|runtime| {
+    RUNTIME.with(|cell| {
+        let Ok(borrow) = cell.try_borrow() else {
+            return empty_code_stats();
+        };
+        let Some(runtime) = borrow.as_ref() else {
+            return empty_code_stats();
+        };
         let store = &runtime.store;
         let reads = store.reads.get();
         let failures = store.failures.get();
         let flushes = store.flushes.get();
-        Ok(format!(
-            "{{\"blocks\":0,\"blocksRun\":0,\"sourceTexts\":0,\"sourceBytes\":0,\"sourceSwappedTexts\":0,\"sourceSwappedBytes\":0,\"sourceReads\":0,\"storeFailures\":{failures},\"swappedBlocks\":0,\"swappedBytes\":0,\"bytecodeReads\":{reads},\"flushes\":{flushes},\"flushableBlocks\":0,\"forcedRounds\":0,\"packedBytes\":0,\"expandedBytes\":0,\"icBytes\":0,\"sourceMapBytes\":0,\"otherBytes\":0,\"bodiesSwapped\":0,\"bodyFaults\":{failures},\"bodyRecords\":0,\"bodyRecordBytes\":0,\"bodySkips\":0}}"
-        ))
+        let (
+            blocks,
+            blocks_run,
+            source_bytes,
+            packed_bytes,
+            expanded_bytes,
+            ic_bytes,
+            source_map_bytes,
+            other_bytes,
+        ) = read_realm(&runtime.page, (0, 0, 0, 0, 0, 0, 0, 0), |vm| {
+            vm.chunks.code_stats()
+        });
+        format!(
+            "{{\"blocks\":{blocks},\"blocksRun\":{blocks_run},\"sourceTexts\":{blocks},\"sourceBytes\":{source_bytes},\"sourceSwappedTexts\":0,\"sourceSwappedBytes\":0,\"sourceReads\":0,\"storeFailures\":{failures},\"swappedBlocks\":0,\"swappedBytes\":0,\"bytecodeReads\":{reads},\"flushes\":{flushes},\"flushableBlocks\":0,\"forcedRounds\":0,\"packedBytes\":{packed_bytes},\"expandedBytes\":{expanded_bytes},\"icBytes\":{ic_bytes},\"sourceMapBytes\":{source_map_bytes},\"otherBytes\":{other_bytes},\"bodiesSwapped\":0,\"bodyFaults\":{failures},\"bodyRecords\":0,\"bodyRecordBytes\":0,\"bodySkips\":0}}"
+        )
     })
-    .unwrap_or_else(|error| {
-        crate::js::wind_wasm_exports::error_report_json(&crate::js::wind_runtime::RuntimeError {
-            kind: error.kind,
-            stack: error.stack,
-        })
-    })
+}
+
+fn empty_code_stats() -> String {
+    "{\"blocks\":0,\"blocksRun\":0,\"sourceTexts\":0,\"sourceBytes\":0,\"sourceSwappedTexts\":0,\"sourceSwappedBytes\":0,\"sourceReads\":0,\"storeFailures\":0,\"swappedBlocks\":0,\"swappedBytes\":0,\"bytecodeReads\":0,\"flushes\":0,\"flushableBlocks\":0,\"forcedRounds\":0,\"packedBytes\":0,\"expandedBytes\":0,\"icBytes\":0,\"sourceMapBytes\":0,\"otherBytes\":0,\"bodiesSwapped\":0,\"bodyFaults\":0,\"bodyRecords\":0,\"bodyRecordBytes\":0,\"bodySkips\":0}".to_owned()
 }

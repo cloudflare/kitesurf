@@ -476,6 +476,31 @@ mod tests {
     }
 
     #[test]
+    fn named_function_expression_and_deep_assignment_chain() {
+        assert_eq!(
+            eval_fresh("(function using() { return typeof using; })()").expect("named fn expr"),
+            "function"
+        );
+        let depth = 150;
+        let mut chain = String::from("7");
+        for i in 0..depth {
+            chain = format!("o.p{i}=({chain})");
+        }
+        let src = format!(
+            "(function () {{ var o = {{}}; {chain}; return [o.p0, o.p{}, Object.keys(o).length].join(','); }})()",
+            depth - 1
+        );
+        assert_eq!(eval_fresh(&src).expect("deep assignment"), "7,7,150");
+        assert_eq!(
+            eval_fresh(
+                "function* walk(n) { if (n > 0) yield* walk(n - 1); yield n; } [...walk(20)].length"
+            )
+            .expect("nested yield*"),
+            "21"
+        );
+    }
+
+    #[test]
     fn computed_method_call_spread_preserves_receiver() {
         let source = "const o = { a: 7, f(x, y) { return this.a + ':' + x + ':' + y } }; \
                       const k = 'f'; o[k](...[2, 3])";

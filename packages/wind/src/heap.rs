@@ -387,7 +387,7 @@ impl Heap {
 
     pub(crate) fn record_gc(&mut self) {
         self.gc_count += 1;
-        self.gc_threshold = (self.live_bytes.saturating_mul(2)).max(MIN_GC_THRESHOLD);
+        self.gc_threshold = (self.live_bytes.saturating_mul(10) / 7).max(MIN_GC_THRESHOLD);
     }
 
     /// Returns per-class allocation counts since the last collection.

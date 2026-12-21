@@ -417,6 +417,30 @@ impl<'a> Compiler<'a> {
 
 impl<'a> Compiler<'a> {
     /// Compiles a function expression into `dst` via `NewClosure`.
+    pub(crate) fn emit_function_expr(
+        &mut self,
+        expr: ExprId,
+        func: FnId,
+        dst: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if let Some(name) = self.arena.functions[func.0 as usize].name {
+            let mark = self.temp_mark();
+            let reg = self.alloc_temp(span)?;
+            let _ = self.push_scope_frame(reg);
+            self.bind_local(name, BindingKind::Const, reg, 0, false, false)?;
+            self.compile_closure_into(func, reg, span)?;
+            self.emit_closure_default_name(expr, reg, span)?;
+            self.emit_ext(ExtOp::CloseUpvals, u16::from(reg), 0, span);
+            self.emit_mov(dst, reg, span);
+            self.pop_scope_frame();
+            self.free_temps(mark);
+            return Ok(());
+        }
+        self.compile_closure_into(func, dst, span)?;
+        self.emit_closure_default_name(expr, dst, span)
+    }
+
     pub(crate) fn compile_closure_into(
         &mut self,
         fn_id: FnId,

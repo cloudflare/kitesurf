@@ -463,6 +463,7 @@ impl ChunkFlags {
     pub const DERIVED_CTOR: u16 = 1 << 5;
     pub const HAS_DYNAMIC_ENV: u16 = 1 << 6;
     pub const NEEDS_ARGUMENTS: u16 = 1 << 7;
+    pub const HAS_RUN: u16 = 1 << 8;
 
     /// Returns `true` when `flag` is set.
     #[inline]
@@ -609,5 +610,49 @@ impl ChunkArena {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
+    }
+
+    /// Aggregates resident bytecode and metadata counters across all chunks.
+    pub fn code_stats(&self) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
+        let mut blocks_run = 0usize;
+        let mut source_bytes = 0usize;
+        let mut packed_bytes = 0usize;
+        let mut expanded_bytes = 0usize;
+        let mut ic_bytes = 0usize;
+        let mut source_map_bytes = 0usize;
+        let mut other_bytes = 0usize;
+        for chunk in &self.chunks {
+            let Some(body) = chunk.as_resident() else {
+                continue;
+            };
+            let code_bytes = body.code.len() * core::mem::size_of::<u32>();
+            if body.flags.has(ChunkFlags::HAS_RUN) {
+                blocks_run += 1;
+                expanded_bytes += code_bytes;
+            } else {
+                packed_bytes += code_bytes;
+            }
+            if body.source_span.end != u32::MAX {
+                source_bytes +=
+                    body.source_span.end.saturating_sub(body.source_span.start) as usize;
+            }
+            ic_bytes += body.ics.len() * core::mem::size_of::<InlineCache>();
+            source_map_bytes += body.spans.len() * core::mem::size_of::<Span>();
+            other_bytes += body.consts.len() * core::mem::size_of::<Value>()
+                + body.atoms.len() * core::mem::size_of::<Atom>()
+                + body.upvalues.len() * core::mem::size_of::<UpvalueDesc>()
+                + body.handlers.len() * core::mem::size_of::<ExceptionHandler>()
+                + body.child_chunks.len() * core::mem::size_of::<ChunkId>();
+        }
+        (
+            self.chunks.len(),
+            blocks_run,
+            source_bytes,
+            packed_bytes,
+            expanded_bytes,
+            ic_bytes,
+            source_map_bytes,
+            other_bytes,
+        )
     }
 }
