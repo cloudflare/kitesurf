@@ -594,3 +594,33 @@ li { height: 20px; padding-left: 0.4px; }
         "rebuilt list item must keep its content-box subpixel offset"
     );
 }
+
+#[test]
+fn checkbox_toggle_summary_names_only_the_checkbox_as_paint() {
+    let (dom, _t) = laid_out(
+        r#"<body style="margin:0;min-height:2000px;background:white"><div id="t"></div>
+<input id="check" type="checkbox" style="position:absolute;left:100px;top:100px;width:40px;height:40px">
+<div style="position:absolute;left:400px;width:20px;height:20px;background:blue"></div>"#,
+    );
+    let check = element(&dom, "#check");
+    let summary = |dom: &DomHandle| {
+        dom.resolve_layout();
+        dom.take_damage_summary()
+    };
+    assert!(!dom.render_scene(0, 0, 0, 0, false, false).is_empty());
+    dom.set_attribute(
+        check,
+        "style",
+        "position:absolute;left:101px;top:100px;width:40px;height:40px",
+    );
+    let moved = summary(&dom);
+    assert!(
+        moved.starts_with(&format!("{{\"layout\":[{check}]")),
+        "{moved}"
+    );
+    assert!(dom.set_checkbox_checked(check, true));
+    assert_eq!(
+        summary(&dom),
+        format!("{{\"layout\":[],\"paint\":[{check}],\"ink\":[],\"layoutOverflow\":false,\"paintOverflow\":false}}")
+    );
+}

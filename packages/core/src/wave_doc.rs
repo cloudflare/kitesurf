@@ -774,14 +774,15 @@ impl WaveDoc {
             refined
                 .remove(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::COUNTERS | Damage::SLOTS);
             refined.insert(Damage::PAINT);
-            if paint_nodes.is_empty() && ink_nodes.is_empty() {
-                paint_nodes = layout_dirty_nodes
-                    .iter()
-                    .copied()
-                    .filter(|&id| self.dom.element(id).is_some())
-                    .collect();
-                changed_nodes = paint_nodes.clone();
-            }
+        }
+        // A control's checked state paints without a style change, so name the marked nodes.
+        if refined == Damage::PAINT && paint_nodes.is_empty() && ink_nodes.is_empty() {
+            paint_nodes = layout_dirty_nodes
+                .iter()
+                .copied()
+                .filter(|&id| self.dom.element(id).is_some())
+                .collect();
+            changed_nodes = paint_nodes.clone();
         }
         if replaced_dirty {
             self.layout.release_scratch();
