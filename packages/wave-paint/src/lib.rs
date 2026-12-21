@@ -1090,6 +1090,9 @@ fn paint_fragment_entry<S: PaintSink>(
         return;
     }
     let circular_radii = borders_shadows::shadow_radii(radii);
+    let corner_shape = style.map_or(borders_shadows::CornerShape::Round, |cv| {
+        uniform_corner_shape(style_extract::border_corner_shapes(cv))
+    });
     let has_shadows = style.is_some_and(|cv| !cv.get_effects().box_shadow.0.is_empty());
     let shadows = if has_shadows {
         style.map_or_else(Vec::new, |cv| {
@@ -1100,13 +1103,7 @@ fn paint_fragment_entry<S: PaintSink>(
     };
     if shadows.iter().any(|shadow| !shadow.inset) {
         let outset: Vec<_> = shadows.iter().copied().filter(|s| !s.inset).collect();
-        borders_shadows::paint_box_shadows(
-            sink,
-            bounds,
-            circular_radii,
-            borders_shadows::CornerShape::Round,
-            &outset,
-        );
+        borders_shadows::paint_box_shadows(sink, bounds, circular_radii, corner_shape, &outset);
     }
     if let Some(cv) = style {
         if frag.node_id != propagated_node {
@@ -1160,7 +1157,7 @@ fn paint_fragment_entry<S: PaintSink>(
             sink,
             padding_abs,
             padding_circular,
-            borders_shadows::CornerShape::Round,
+            corner_shape,
             &inset,
         );
     }
@@ -1190,6 +1187,17 @@ fn paint_fragment_entry<S: PaintSink>(
         style,
         resources,
     );
+}
+
+/// Collapse per-corner shapes for `paint_box_shadows`, which takes one shape.
+/// Mixed corners keep the round fallback because the shadow path cannot split them.
+fn uniform_corner_shape(shapes: [borders_shadows::CornerShape; 4]) -> borders_shadows::CornerShape {
+    let first = shapes[0];
+    if shapes.iter().all(|shape| *shape == first) {
+        first
+    } else {
+        borders_shadows::CornerShape::Round
+    }
 }
 
 fn elliptical_radii_xy(radii: [borders_shadows::CornerRadius; 4]) -> [f32; 8] {

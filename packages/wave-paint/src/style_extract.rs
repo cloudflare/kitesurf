@@ -28,7 +28,9 @@ use wave_text::fonts::FontStyle;
 use crate::backgrounds_text::{
     BackgroundLayer, TextDecorationFlags, TextDecorationSpec, TextShadowSpec,
 };
-use crate::borders_shadows::{BorderSpec, BorderStyleKind, CornerRadius};
+use crate::borders_shadows::{
+    build_shaped_contour, BorderSpec, BorderStyleKind, CornerRadius, CornerShape,
+};
 use crate::effects_replaced::EffectLayerSpec;
 use crate::{
     BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientSpace, GradientStop,
@@ -274,8 +276,36 @@ pub fn extract_border_spec(
             stylo_border_style(b.border_left_style),
         ],
         radii: border_radii(cv, border_rect),
-        corner_shape: crate::borders_shadows::CornerShape::Round,
+        corner_shapes: border_corner_shapes(cv),
     }
+}
+
+fn stylo_corner_shape(shape: &style::values::computed::CornerShape) -> CornerShape {
+    let k = shape.k;
+    if k.is_nan() || k == 1.0 {
+        CornerShape::Round
+    } else if k == 0.0 {
+        CornerShape::Bevel
+    } else if k == -1.0 {
+        CornerShape::Scoop
+    } else if k == f32::INFINITY {
+        CornerShape::Square
+    } else if k == f32::NEG_INFINITY {
+        CornerShape::Notch
+    } else {
+        CornerShape::Superellipse(k)
+    }
+}
+
+/// Extract computed `corner-shape` values in top-left, top-right, bottom-right, bottom-left order.
+pub fn border_corner_shapes(cv: &ComputedValues) -> [CornerShape; 4] {
+    let b = cv.get_border();
+    [
+        stylo_corner_shape(&b.corner_top_left_shape),
+        stylo_corner_shape(&b.corner_top_right_shape),
+        stylo_corner_shape(&b.corner_bottom_right_shape),
+        stylo_corner_shape(&b.corner_bottom_left_shape),
+    ]
 }
 
 /// Extract computed box-shadow list.
@@ -1063,6 +1093,7 @@ fn layer_geometry(
     padding_rect: PhysicalRect,
     content_rect: PhysicalRect,
     radii: [CornerRadius; 4],
+    shapes: [CornerShape; 4],
     border: PhysicalEdges,
     padding: PhysicalEdges,
     natural: Option<[f32; 2]>,
@@ -1092,7 +1123,20 @@ fn layer_geometry(
         BackgroundClip::ContentBox => inset_radii(radii, border, padding, true),
         _ => radii,
     };
-    let clip = rounded_clip_shape(clip_rect, clip_radii);
+    let clip = if shapes
+        .iter()
+        .any(|shape| !matches!(shape, CornerShape::Round))
+        && radii.iter().any(|radius| !radius.is_zero())
+    {
+        let insets = match clip_kind {
+            BackgroundClip::PaddingBox => border,
+            BackgroundClip::ContentBox => add_edges(border, padding),
+            _ => PhysicalEdges::default(),
+        };
+        ClipShape::Path(build_shaped_contour(border_rect, radii, shapes, insets))
+    } else {
+        rounded_clip_shape(clip_rect, clip_radii)
+    };
     let size_kind = nth_layer(bg.size, index)
         .cloned()
         .unwrap_or_else(BackgroundSize::auto);
@@ -1173,6 +1217,15 @@ fn layer_geometry(
         tile_position,
         repeat,
         clip,
+    }
+}
+
+fn add_edges(a: PhysicalEdges, b: PhysicalEdges) -> PhysicalEdges {
+    PhysicalEdges {
+        top: a.top + b.top,
+        right: a.right + b.right,
+        bottom: a.bottom + b.bottom,
+        left: a.left + b.left,
     }
 }
 
@@ -1448,6 +1501,7 @@ fn extract_image_layer(
     padding_rect: PhysicalRect,
     content_rect: PhysicalRect,
     radii: [CornerRadius; 4],
+    shapes: [CornerShape; 4],
     border: PhysicalEdges,
     padding: PhysicalEdges,
     current: &AbsoluteColor,
@@ -1467,6 +1521,7 @@ fn extract_image_layer(
             padding_rect,
             content_rect,
             radii,
+            shapes,
             border,
             padding,
             natural,
@@ -1730,6 +1785,11 @@ fn extract_background_layers_inner(
     let bg = cv.get_background();
     let current = current_color(cv);
     let lists = background_lists(cv);
+    let shapes = border_corner_shapes(cv);
+    let shaped = shapes
+        .iter()
+        .any(|shape| !matches!(shape, CornerShape::Round))
+        && radii.iter().any(|radius| !radius.is_zero());
     let mut layers = Vec::new();
     let solid = resolve_color(&bg.background_color, &current);
     let solid_clip = lists
@@ -1738,18 +1798,31 @@ fn extract_background_layers_inner(
         .copied()
         .unwrap_or(BackgroundClip::BorderBox);
     if !solid.is_transparent() && matches!(solid_clip, BackgroundClip::Text) == text_clip {
-        let clip = match solid_clip {
-            BackgroundClip::BorderBox => None,
-            BackgroundClip::PaddingBox => Some(rounded_clip_shape(
-                padding_rect,
-                inset_radii(radii, border, padding, false),
-            )),
-            BackgroundClip::ContentBox => Some(rounded_clip_shape(
-                content_rect,
-                inset_radii(radii, border, padding, true),
-            )),
-            _ => None,
-        };
+        let clip =
+            match solid_clip {
+                BackgroundClip::BorderBox if shaped => Some(ClipShape::Path(build_shaped_contour(
+                    border_rect,
+                    radii,
+                    shapes,
+                    PhysicalEdges::default(),
+                ))),
+                BackgroundClip::BorderBox => None,
+                BackgroundClip::PaddingBox if shaped => Some(ClipShape::Path(
+                    build_shaped_contour(border_rect, radii, shapes, border),
+                )),
+                BackgroundClip::PaddingBox => Some(rounded_clip_shape(
+                    padding_rect,
+                    inset_radii(radii, border, padding, false),
+                )),
+                BackgroundClip::ContentBox if shaped => Some(ClipShape::Path(
+                    build_shaped_contour(border_rect, radii, shapes, add_edges(border, padding)),
+                )),
+                BackgroundClip::ContentBox => Some(rounded_clip_shape(
+                    content_rect,
+                    inset_radii(radii, border, padding, true),
+                )),
+                _ => None,
+            };
         layers.push(BackgroundLayer::Solid { color: solid, clip });
     }
     let count = lists.images.len().max(1);
@@ -1774,6 +1847,7 @@ fn extract_background_layers_inner(
             padding_rect,
             content_rect,
             radii,
+            shapes,
             border,
             padding,
             &current,

@@ -6,10 +6,12 @@
 
 use crate::{BoxShadowParams, ClipShape, PaintSink, Rgba8};
 use wave_layout::geometry::{PhysicalEdges, PhysicalRect};
-use kurbo::{BezPath, Point};
+use kurbo::{BezPath, Point, Vec2};
 
 const CIRCLE_KAPPA: f64 = 0.552_284_75;
-const SUPERELLIPSE_SEGMENTS: usize = 16;
+const CORNER_TOLERANCE: f64 = 0.1;
+const CORNER_SEGMENTS: usize = 8;
+const CORNER_MAX_DEPTH: u32 = 12;
 const DOUBLE_BANDS: [(f64, f64); 2] = [(0.0, 1.0 / 3.0), (2.0 / 3.0, 1.0)];
 
 /// Elliptical corner radius with independent horizontal and vertical axes.
@@ -100,7 +102,7 @@ pub struct BorderSpec {
     pub colors: [Rgba8; 4],
     pub styles: [BorderStyleKind; 4],
     pub radii: [CornerRadius; 4],
-    pub corner_shape: CornerShape,
+    pub corner_shapes: [CornerShape; 4],
 }
 
 fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
@@ -135,6 +137,16 @@ fn inner_border_radii(radii: [CornerRadius; 4], widths: [f32; 4]) -> [CornerRadi
     .map(|r| CornerRadius::new(r.rx.max(0.0), r.ry.max(0.0)))
 }
 
+fn edge_insets(widths: [f32; 4]) -> PhysicalEdges {
+    let w = widths.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+    PhysicalEdges {
+        top: w[0],
+        right: w[1],
+        bottom: w[2],
+        left: w[3],
+    }
+}
+
 fn build_rounded_border_clip(
     bounds: PhysicalRect,
     widths: [f32; 4],
@@ -143,7 +155,6 @@ fn build_rounded_border_clip(
     if spec.radii.iter().all(|r| r.is_zero()) {
         return None;
     }
-    let outer = build_contour_path_elliptical(bounds, spec.radii, spec.corner_shape);
     let w = widths.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
     let inner_rect = rect(
         bounds.x + w[3],
@@ -151,11 +162,29 @@ fn build_rounded_border_clip(
         (bounds.width - w[3] - w[1]).max(0.0),
         (bounds.height - w[0] - w[2]).max(0.0),
     );
-    if inner_rect.width <= 0.0 || inner_rect.height <= 0.0 {
+    let inner_empty = inner_rect.width <= 0.0 || inner_rect.height <= 0.0;
+    if has_corner_shape(spec.corner_shapes) {
+        let outer = build_shaped_contour(
+            bounds,
+            spec.radii,
+            spec.corner_shapes,
+            PhysicalEdges::default(),
+        );
+        if inner_empty {
+            return Some(ClipShape::Path(outer));
+        }
+        let inner =
+            build_shaped_contour(bounds, spec.radii, spec.corner_shapes, edge_insets(widths));
+        let mut ring = outer;
+        ring.extend(inner.reverse_subpaths().elements().iter().copied());
+        return Some(ClipShape::Path(ring));
+    }
+    let outer = build_contour_path_elliptical(bounds, spec.radii, CornerShape::Round);
+    if inner_empty {
         return Some(ClipShape::Path(outer));
     }
     let inner_radii = inner_border_radii(spec.radii, widths);
-    let inner = build_contour_path_elliptical(inner_rect, inner_radii, spec.corner_shape);
+    let inner = build_contour_path_elliptical(inner_rect, inner_radii, CornerShape::Round);
     let mut ring = outer;
     ring.extend(inner.reverse_subpaths().elements().iter().copied());
     Some(ClipShape::Path(ring))
@@ -197,6 +226,49 @@ pub fn build_contour_path_elliptical_into(
     shape: CornerShape,
     path: &mut BezPath,
 ) {
+    if corner_k(shape) == 1.0 {
+        build_round_contour_into(rect, radii, path);
+        return;
+    }
+    let mut shaped = BezPath::new();
+    build_shaped_contour_into(
+        rect,
+        radii,
+        [shape; 4],
+        PhysicalEdges::default(),
+        &mut shaped,
+    );
+    path.truncate(0);
+    path.extend(shaped.elements().iter().copied());
+}
+
+/// Build a closed clockwise contour with per-corner shapes.
+pub fn build_contour_path_elliptical_shapes(
+    rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+    shapes: [CornerShape; 4],
+) -> BezPath {
+    if shapes.iter().all(|shape| corner_k(*shape) == 1.0) {
+        return build_contour_path_elliptical(rect, radii, CornerShape::Round);
+    }
+    let mut path = BezPath::new();
+    build_shaped_contour_into(rect, radii, shapes, PhysicalEdges::default(), &mut path);
+    path
+}
+
+/// Build the shaped contour of `rect` moved in by `insets` (negative grows it).
+pub fn build_shaped_contour(
+    rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+    shapes: [CornerShape; 4],
+    insets: PhysicalEdges,
+) -> BezPath {
+    let mut path = BezPath::new();
+    build_shaped_contour_into(rect, radii, shapes, insets, &mut path);
+    path
+}
+
+fn build_round_contour_into(rect: PhysicalRect, radii: [CornerRadius; 4], path: &mut BezPath) {
     path.truncate(0);
     if !rect.width.is_finite()
         || !rect.height.is_finite()
@@ -208,23 +280,425 @@ pub fn build_contour_path_elliptical_into(
     let r = clamp_radii_elliptical(f64::from(rect.width), f64::from(rect.height), radii);
     let (x0, y0) = (f64::from(rect.x), f64::from(rect.y));
     let (x1, y1) = (x0 + f64::from(rect.width), y0 + f64::from(rect.height));
-    let ox = [x0, x1, x1, x0];
-    let oy = [y0, y0, y1, y1];
     let rx = r.map(|c| f64::from(c.rx));
     let ry = r.map(|c| f64::from(c.ry));
     let sx = [x0, x1 - rx[1], x1, x0 + rx[3]];
     let sy = [y0 + ry[0], y0, y1 - ry[2], y1];
     let ex = [x0 + rx[0], x1, x1 - rx[2], x0];
     let ey = [y0, y0 + ry[1], y1, y1 - ry[3]];
+    let outer = [
+        Point::new(x0, y0),
+        Point::new(x1, y0),
+        Point::new(x1, y1),
+        Point::new(x0, y1),
+    ];
     path.move_to(Point::new(sx[0], sy[0]));
     for i in 0..4 {
-        let outer = Point::new(ox[i], oy[i]);
         let (start, end) = (Point::new(sx[i], sy[i]), Point::new(ex[i], ey[i]));
-        append_corner(path, outer, start, end, shape);
+        append_round(path, outer[i], start, end);
         let next = (i + 1) % 4;
         path.line_to(Point::new(sx[next], sy[next]));
     }
     path.close_path();
+}
+
+fn corner_k(shape: CornerShape) -> f64 {
+    let k = shape.parameter();
+    if k.is_nan() {
+        1.0
+    } else {
+        f64::from(k)
+    }
+}
+
+fn has_corner_shape(shapes: [CornerShape; 4]) -> bool {
+    shapes.iter().any(|shape| corner_k(*shape) != 1.0)
+}
+
+struct ContourCorner {
+    towards_start: Vec2,
+    towards_end: Vec2,
+    k: f64,
+    start_inset: f64,
+    end_inset: f64,
+    sharp: Point,
+    coverage: f64,
+}
+
+fn build_shaped_contour_into(
+    rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+    shapes: [CornerShape; 4],
+    insets: PhysicalEdges,
+    path: &mut BezPath,
+) {
+    path.truncate(0);
+    if !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return;
+    }
+    let (width, height) = (f64::from(rect.width), f64::from(rect.height));
+    let (x0, y0) = (
+        f64::from(rect.x) + f64::from(insets.left),
+        f64::from(rect.y) + f64::from(insets.top),
+    );
+    let (x1, y1) = (
+        f64::from(rect.x) + width - f64::from(insets.right),
+        f64::from(rect.y) + height - f64::from(insets.bottom),
+    );
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+    let coverage = |radius: CornerRadius| {
+        2.0 * (f64::from(radius.rx) / width).min(f64::from(radius.ry) / height)
+    };
+    let [tl, tr, br, bl] = radii;
+    let [k_tl, k_tr, k_br, k_bl] = shapes.map(corner_k);
+    let corners = [
+        ContourCorner {
+            towards_start: Vec2::new(0.0, f64::from(tl.ry)),
+            towards_end: Vec2::new(f64::from(tl.rx), 0.0),
+            k: k_tl,
+            start_inset: f64::from(insets.left),
+            end_inset: f64::from(insets.top),
+            sharp: Point::new(x0, y0),
+            coverage: coverage(tl),
+        },
+        ContourCorner {
+            towards_start: Vec2::new(-f64::from(tr.rx), 0.0),
+            towards_end: Vec2::new(0.0, f64::from(tr.ry)),
+            k: k_tr,
+            start_inset: f64::from(insets.top),
+            end_inset: f64::from(insets.right),
+            sharp: Point::new(x1, y0),
+            coverage: coverage(tr),
+        },
+        ContourCorner {
+            towards_start: Vec2::new(0.0, -f64::from(br.ry)),
+            towards_end: Vec2::new(-f64::from(br.rx), 0.0),
+            k: k_br,
+            start_inset: f64::from(insets.right),
+            end_inset: f64::from(insets.bottom),
+            sharp: Point::new(x1, y1),
+            coverage: coverage(br),
+        },
+        ContourCorner {
+            towards_start: Vec2::new(f64::from(bl.rx), 0.0),
+            towards_end: Vec2::new(0.0, -f64::from(bl.ry)),
+            k: k_bl,
+            start_inset: f64::from(insets.bottom),
+            end_inset: f64::from(insets.left),
+            sharp: Point::new(x0, y1),
+            coverage: coverage(bl),
+        },
+    ];
+    let target = [x0, y0, x1, y1];
+    let mut runs: Vec<Vec<Point>> = corners
+        .iter()
+        .map(|corner| {
+            let mut points = Vec::new();
+            corner.push_points(&mut points);
+            clip_corner_to_rect(target, &points)
+        })
+        .collect();
+    let along = [
+        Vec2::new(1.0, 0.0),
+        Vec2::new(0.0, 1.0),
+        Vec2::new(-1.0, 0.0),
+        Vec2::new(0.0, -1.0),
+    ];
+    for (i, direction) in along.into_iter().enumerate() {
+        let (first, second) = if i < 3 {
+            let (head, tail) = runs.split_at_mut(i + 1);
+            (&mut head[i], &mut tail[0])
+        } else {
+            let (head, tail) = runs.split_at_mut(3);
+            (&mut tail[0], &mut head[0])
+        };
+        trim_corner_overlap(first, second, direction);
+    }
+    let mut points = runs.into_iter().flatten();
+    if let Some(first) = points.next() {
+        path.move_to(first);
+        for point in points {
+            path.line_to(point);
+        }
+        path.close_path();
+    }
+}
+
+impl ContourCorner {
+    fn push_points(&self, points: &mut Vec<Point>) {
+        let start_radius = self.towards_end.hypot();
+        let end_radius = self.towards_start.hypot();
+        if start_radius == 0.0 || end_radius == 0.0 || self.k == f64::INFINITY {
+            points.push(self.sharp);
+            return;
+        }
+        let v3 = self.towards_start / end_radius;
+        let v2 = self.towards_end / start_radius;
+        let k = self.k;
+        let start_inset = adjusted_corner_inset(self.coverage, start_radius, self.start_inset);
+        let end_inset = adjusted_corner_inset(self.coverage, end_radius, self.end_inset);
+        let original_outer = self.sharp - v3 * end_inset - v2 * start_inset;
+        let original_start = original_outer + v3 * end_radius;
+        let original_end = original_outer + v2 * start_radius;
+        let control_x = (normalized_half_corner(k) / (std::f64::consts::SQRT_2 - 1.0)
+            - std::f64::consts::FRAC_1_SQRT_2)
+            .clamp(0.0, 1.0);
+        let inset_diff = (end_inset - start_inset).clamp(-start_radius, end_radius);
+        if k <= 0.0 && (inset_diff == -start_radius || inset_diff == end_radius) {
+            points.push(self.sharp);
+            return;
+        }
+        let (mut start_control_x, mut end_control_x) = (control_x, control_x);
+        if inset_diff != 0.0 {
+            let delta = (start_radius.powi(2) + end_radius.powi(2) - inset_diff.powi(2)).sqrt();
+            let normal_x = end_radius * inset_diff + start_radius * delta;
+            let normal_y = -start_radius * inset_diff + end_radius * delta;
+            let bevel_x =
+                start_radius * normal_y / (start_radius * normal_y + end_radius * normal_x);
+            start_control_x = if k < 0.0 {
+                bevel_x * (2.0 * control_x)
+            } else {
+                1.0 - (1.0 - bevel_x) * (2.0 * (1.0 - control_x))
+            };
+            end_control_x = 2.0 * control_x - start_control_x;
+        }
+        let unmapped_start = normalize_vec(Vec2::new(
+            (1.0 - start_control_x) * start_radius,
+            start_control_x * end_radius,
+        ));
+        let unmapped_end = normalize_vec(Vec2::new(
+            end_control_x * start_radius,
+            (1.0 - end_control_x) * end_radius,
+        ));
+        let start_normal = v3 * unmapped_start.x + v2 * unmapped_start.y;
+        let end_normal = v3 * unmapped_end.x + v2 * unmapped_end.y;
+        let mut adjusted_start = original_start + start_normal * start_inset;
+        let mut adjusted_end = original_end + end_normal * end_inset;
+        let start_tangent = -perpendicular(start_normal);
+        let end_tangent = perpendicular(end_normal);
+        let (mut miter_start, mut miter_end) = (adjusted_start, adjusted_end);
+        if start_inset < 0.0 {
+            miter_start = line_intersection(
+                (adjusted_start, adjusted_start + start_tangent),
+                (self.sharp + v3, self.sharp),
+            )
+            .unwrap_or(adjusted_start);
+            if k >= 0.0 {
+                adjusted_start = miter_start;
+            }
+        }
+        if end_inset < 0.0 {
+            miter_end = line_intersection(
+                (adjusted_end, adjusted_end + end_tangent),
+                (self.sharp + v2, self.sharp),
+            )
+            .unwrap_or(adjusted_end);
+            if k >= 0.0 {
+                adjusted_end = miter_end;
+            }
+        }
+        let height = (adjusted_end - adjusted_start).dot(v2);
+        let adjusted_outer = adjusted_end - v2 * height;
+        let adjusted_center = adjusted_start + v2 * height;
+        let map = |center: Point, x: f64, y: f64| {
+            center + (adjusted_end - center) * x + (adjusted_start - center) * y
+        };
+        let self_intersection = (k < 0.0
+            && start_inset < 0.0
+            && end_inset < 0.0
+            && (-end_inset >= start_radius || -start_inset >= end_radius))
+            .then(|| {
+                segment_line_intersection((miter_start, adjusted_start), (miter_end, adjusted_end))
+            })
+            .flatten();
+        points.push(miter_start);
+        if let Some(point) = self_intersection {
+            points.push(point);
+        } else if k == f64::NEG_INFINITY {
+            points.push(adjusted_center);
+        } else if k > 0.0 || k <= -1.0 {
+            let exponent = 2.0 / 2f64.powf(k.abs());
+            let center = if k < 0.0 {
+                adjusted_outer
+            } else {
+                adjusted_center
+            };
+            let at = |theta: f64| {
+                let (sin, cos) = theta.sin_cos();
+                map(center, sin.abs().powf(exponent), cos.abs().powf(exponent))
+            };
+            flatten_contour_curve(&at, 0.0, std::f64::consts::FRAC_PI_2, points);
+        } else if k < 0.0 {
+            let center = line_intersection(
+                (adjusted_start, adjusted_start + start_tangent),
+                (adjusted_end, adjusted_end + end_tangent),
+            )
+            .unwrap_or(adjusted_start);
+            let at = |theta: f64| {
+                let (sin, cos) = theta.sin_cos();
+                map(center, 1.0 - cos.abs(), 1.0 - sin.abs())
+            };
+            flatten_contour_curve(&at, 0.0, std::f64::consts::FRAC_PI_2, points);
+        }
+        points.push(miter_end);
+    }
+}
+
+fn adjusted_corner_inset(coverage: f64, radius: f64, inset: f64) -> f64 {
+    let outset = -inset;
+    if radius > outset || coverage > 1.0 {
+        return inset;
+    }
+    let ratio = radius / outset;
+    -outset * (1.0 - (1.0 - ratio).powi(3) * (1.0 - coverage.powi(3)))
+}
+
+fn normalized_half_corner(k: f64) -> f64 {
+    let convex = 0.5f64.powf(1.0 / 2f64.powf(k.abs()));
+    if k < 0.0 {
+        1.0 - convex
+    } else {
+        convex
+    }
+}
+
+fn flatten_contour_curve(
+    curve: &impl Fn(f64) -> Point,
+    from: f64,
+    to: f64,
+    points: &mut Vec<Point>,
+) {
+    fn subdivide(
+        curve: &impl Fn(f64) -> Point,
+        (t0, p0): (f64, Point),
+        (t1, p1): (f64, Point),
+        depth: u32,
+        points: &mut Vec<Point>,
+    ) {
+        let tm = (t0 + t1) / 2.0;
+        let pm = curve(tm);
+        if depth < CORNER_MAX_DEPTH && pm.distance(p0.midpoint(p1)) > CORNER_TOLERANCE {
+            subdivide(curve, (t0, p0), (tm, pm), depth + 1, points);
+            subdivide(curve, (tm, pm), (t1, p1), depth + 1, points);
+        } else {
+            points.push(p1);
+        }
+    }
+    let mut previous = (from, curve(from));
+    points.push(previous.1);
+    for i in 1..=CORNER_SEGMENTS {
+        let t = from + (to - from) * i as f64 / CORNER_SEGMENTS as f64;
+        let next = (t, curve(t));
+        subdivide(curve, previous, next, 0, points);
+        previous = next;
+    }
+}
+
+fn segment_line_intersection((a0, a1): (Point, Point), (b0, b1): (Point, Point)) -> Option<Point> {
+    let (a, b) = (a1 - a0, b1 - b0);
+    let denom = a.cross(b);
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let a_scale = (b0 - a0).cross(b) / denom;
+    if (0.0..=1.0).contains(&a_scale) {
+        return Some(a0 + a * a_scale);
+    }
+    let b_scale = (b0 - a0).cross(a) / denom;
+    (0.0..=1.0).contains(&b_scale).then(|| b0 + b * b_scale)
+}
+
+fn normalize_vec(v: Vec2) -> Vec2 {
+    let length = v.hypot();
+    if length == 0.0 {
+        v
+    } else {
+        v / length
+    }
+}
+
+fn perpendicular(v: Vec2) -> Vec2 {
+    Vec2::new(-v.y, v.x)
+}
+
+fn line_intersection((a0, a1): (Point, Point), (b0, b1): (Point, Point)) -> Option<Point> {
+    let (a, b) = (a1 - a0, b1 - b0);
+    let denom = a.cross(b);
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let scale = (b0 - a0).cross(b) / denom;
+    Some(a0 + a * scale)
+}
+
+fn clip_corner_to_rect(target: [f64; 4], points: &[Point]) -> Vec<Point> {
+    let clamp = |p: Point| {
+        Point::new(
+            p.x.clamp(target[0], target[2]),
+            p.y.clamp(target[1], target[3]),
+        )
+    };
+    let mut clipped = Vec::with_capacity(points.len());
+    for (i, &p) in points.iter().enumerate() {
+        clipped.push(clamp(p));
+        let Some(&q) = points.get(i + 1) else {
+            break;
+        };
+        let d = q - p;
+        let mut crossings: Vec<f64> = [
+            (p.x, d.x, target[0]),
+            (p.x, d.x, target[2]),
+            (p.y, d.y, target[1]),
+            (p.y, d.y, target[3]),
+        ]
+        .into_iter()
+        .filter(|&(_, delta, _)| delta != 0.0)
+        .map(|(from, delta, edge)| (edge - from) / delta)
+        .filter(|t| *t > 0.0 && *t < 1.0)
+        .collect();
+        crossings.sort_by(f64::total_cmp);
+        clipped.extend(crossings.into_iter().map(|t| clamp(p + d * t)));
+    }
+    clipped
+}
+
+fn trim_corner_overlap(first: &mut Vec<Point>, second: &mut Vec<Point>, direction: Vec2) {
+    let (Some(&end), Some(&start)) = (first.last(), second.first()) else {
+        return;
+    };
+    if (end - start).dot(direction) <= 0.0 {
+        return;
+    }
+    for i in (1..first.len()).rev() {
+        for j in 1..second.len() {
+            if let Some(point) =
+                segment_intersection((first[i - 1], first[i]), (second[j - 1], second[j]))
+            {
+                first.truncate(i);
+                first.push(point);
+                second.drain(..j);
+                second.insert(0, point);
+                return;
+            }
+        }
+    }
+}
+
+fn segment_intersection((a0, a1): (Point, Point), (b0, b1): (Point, Point)) -> Option<Point> {
+    let (a, b) = (a1 - a0, b1 - b0);
+    let denom = a.cross(b);
+    if denom.abs() < 1e-12 {
+        return None;
+    }
+    let t = (b0 - a0).cross(b) / denom;
+    let u = (b0 - a0).cross(a) / denom;
+    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then(|| a0 + a * t)
 }
 
 fn clamp_radii_elliptical(width: f64, height: f64, radii: [CornerRadius; 4]) -> [CornerRadius; 4] {
@@ -256,70 +730,14 @@ fn clamp_radii_elliptical(width: f64, height: f64, radii: [CornerRadius; 4]) -> 
     out
 }
 
-fn append_corner(path: &mut BezPath, outer: Point, start: Point, end: Point, shape: CornerShape) {
-    if (start - outer).hypot() <= f64::EPSILON {
-        return path.line_to(end);
-    }
-    let inner = Point::new(start.x + end.x - outer.x, start.y + end.y - outer.y);
-    match shape {
-        CornerShape::Square => path.line_to(outer),
-        CornerShape::Bevel => {}
-        CornerShape::Notch => path.line_to(inner),
-        CornerShape::Round => return append_round(path, outer, start, end),
-        CornerShape::Scoop => return append_scoop(path, outer, start, end),
-        CornerShape::Superellipse(k) => {
-            return append_superellipse(path, outer, inner, start, end, k)
-        }
-    }
-    path.line_to(end);
-}
-
 fn append_round(path: &mut BezPath, outer: Point, start: Point, end: Point) {
+    if (start - outer).hypot() <= f64::EPSILON {
+        path.line_to(end);
+        return;
+    }
     let c1 = start + (outer - start) * CIRCLE_KAPPA;
     let c2 = end + (outer - end) * CIRCLE_KAPPA;
     path.curve_to(c1, c2, end);
-}
-
-fn append_scoop(path: &mut BezPath, outer: Point, start: Point, end: Point) {
-    let c1 = start + (end - outer) * CIRCLE_KAPPA;
-    let c2 = end + (start - outer) * CIRCLE_KAPPA;
-    path.curve_to(c1, c2, end);
-}
-
-fn append_superellipse(
-    path: &mut BezPath,
-    outer: Point,
-    inner: Point,
-    start: Point,
-    end: Point,
-    k: f32,
-) {
-    if k.is_nan() || k == 1.0 {
-        return append_round(path, outer, start, end);
-    }
-    if k == 0.0 {
-        return path.line_to(end);
-    }
-    if k == -1.0 {
-        return append_scoop(path, outer, start, end);
-    }
-    if k == f32::INFINITY {
-        path.line_to(outer);
-        return path.line_to(end);
-    }
-    if k == f32::NEG_INFINITY {
-        path.line_to(inner);
-        return path.line_to(end);
-    }
-    let exponent = 2.0_f64.powf(1.0 - f64::from(k.abs()));
-    let center = if k < 0.0 { outer } else { inner };
-    let (to_start, to_end) = (start - center, end - center);
-    for step in 1..=SUPERELLIPSE_SEGMENTS {
-        let theta = std::f64::consts::FRAC_PI_2 * step as f64 / SUPERELLIPSE_SEGMENTS as f64;
-        let x = theta.sin().max(0.0).powf(exponent);
-        let y = theta.cos().max(0.0).powf(exponent);
-        path.line_to(center + to_end * x + to_start * y);
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -518,8 +936,7 @@ fn paint_uniform_solid<S: PaintSink>(
 ) {
     let color = spec.colors[0];
     let zero_radii = spec.radii.iter().all(|r| r.is_zero());
-    let rectangular = matches!(spec.corner_shape, CornerShape::Round | CornerShape::Square);
-    if zero_radii && rectangular {
+    if zero_radii {
         let band_w = width.min(bounds.width * 0.5);
         let band_h = width.min(bounds.height * 0.5);
         let inner_h = (bounds.height - 2.0 * band_h).max(0.0);
@@ -531,13 +948,34 @@ fn paint_uniform_solid<S: PaintSink>(
         fill(x + bounds.width - band_w, y + band_h, band_w, inner_h);
         return;
     }
-    let outer = build_contour_path_elliptical(bounds, spec.radii, spec.corner_shape);
+    if has_corner_shape(spec.corner_shapes) {
+        let outer = build_shaped_contour(
+            bounds,
+            spec.radii,
+            spec.corner_shapes,
+            PhysicalEdges::default(),
+        );
+        let insets = PhysicalEdges {
+            top: width,
+            right: width,
+            bottom: width,
+            left: width,
+        };
+        let hole = build_shaped_contour(bounds, spec.radii, spec.corner_shapes, insets);
+        if hole.elements().is_empty() {
+            return sink.fill_path(&outer, color);
+        }
+        let mut ring = outer;
+        ring.extend(hole.reverse_subpaths().elements().iter().copied());
+        return sink.fill_path(&ring, color);
+    }
+    let outer = build_contour_path_elliptical(bounds, spec.radii, CornerShape::Round);
     let inner = inset_rect(bounds, width);
     if inner.width <= 0.0 || inner.height <= 0.0 {
         return sink.fill_path(&outer, color);
     }
     let inner_radii = spec.radii.map(|r| r.inset(width));
-    let hole = build_contour_path_elliptical(inner, inner_radii, spec.corner_shape);
+    let hole = build_contour_path_elliptical(inner, inner_radii, CornerShape::Round);
     let mut ring = outer;
     ring.extend(hole.reverse_subpaths().elements().iter().copied());
     sink.fill_path(&ring, color);
@@ -565,6 +1003,14 @@ pub fn paint_borders<S: PaintSink>(sink: &mut S, bounds: PhysicalRect, spec: &Bo
     if is_uniform_solid(widths, spec) {
         return paint_uniform_solid(sink, bounds, spec, widths[0]);
     }
+    if has_corner_shape(spec.corner_shapes)
+        && spec
+            .styles
+            .iter()
+            .all(|&style| style == BorderStyleKind::Solid)
+    {
+        return paint_shaped_solid_borders(sink, bounds, spec, widths);
+    }
     let clip = build_rounded_border_clip(bounds, widths, spec);
     if let Some(clip) = clip.clone() {
         sink.push_clip(clip);
@@ -584,6 +1030,93 @@ pub fn paint_borders<S: PaintSink>(sink: &mut S, bounds: PhysicalRect, spec: &Bo
     if clip.is_some() {
         sink.pop_clip();
     }
+}
+
+fn paint_shaped_solid_borders<S: PaintSink>(
+    sink: &mut S,
+    bounds: PhysicalRect,
+    spec: &BorderSpec,
+    widths: [f32; 4],
+) {
+    let outer = build_shaped_contour(
+        bounds,
+        spec.radii,
+        spec.corner_shapes,
+        PhysicalEdges::default(),
+    );
+    let hole = build_shaped_contour(bounds, spec.radii, spec.corner_shapes, edge_insets(widths));
+    let mut ring = outer;
+    if !hole.elements().is_empty() {
+        ring.extend(hole.reverse_subpaths().elements().iter().copied());
+    }
+    let active: Vec<usize> = (0..4)
+        .filter(|&side| widths[side] > 0.0 && !spec.colors[side].is_transparent())
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    let uniform = active.len() == 4 && spec.colors.iter().all(|color| *color == spec.colors[0]);
+    if uniform {
+        sink.fill_path(&ring, spec.colors[0]);
+        return;
+    }
+    for side in active {
+        let wedge = corner_shaped_edge_wedge(bounds, widths, spec.radii, side);
+        sink.push_clip(ClipShape::Path(wedge));
+        sink.fill_path(&ring, spec.colors[side]);
+        sink.pop_clip();
+    }
+}
+
+fn corner_shaped_edge_wedge(
+    bounds: PhysicalRect,
+    widths: [f32; 4],
+    radii: [CornerRadius; 4],
+    edge: usize,
+) -> BezPath {
+    let (x0, y0) = (f64::from(bounds.x), f64::from(bounds.y));
+    let (x1, y1) = (x0 + f64::from(bounds.width), y0 + f64::from(bounds.height));
+    let (wt, wr, wb, wl) = (
+        f64::from(non_negative(widths[0])),
+        f64::from(non_negative(widths[1])),
+        f64::from(non_negative(widths[2])),
+        f64::from(non_negative(widths[3])),
+    );
+    let inner = |outer: Point, inward: Vec2, radius: CornerRadius| {
+        let reach = |r: f64, w: f64| if w != 0.0 { r / w.abs() } else { 0.0 };
+        let to_centre = |side: f64, w: f64| {
+            if w != 0.0 {
+                side / 2.0 / w.abs()
+            } else {
+                f64::INFINITY
+            }
+        };
+        let scale = (1.0
+            + reach(f64::from(radius.rx), inward.x).max(reach(f64::from(radius.ry), inward.y)))
+        .min(to_centre(f64::from(bounds.width), inward.x))
+        .min(to_centre(f64::from(bounds.height), inward.y))
+        .max(1.0);
+        outer + inward * scale
+    };
+    let (tl, tr) = (Point::new(x0, y0), Point::new(x1, y0));
+    let (br, bl) = (Point::new(x1, y1), Point::new(x0, y1));
+    let tl_in = inner(tl, Vec2::new(wl, wt), radii[0]);
+    let tr_in = inner(tr, Vec2::new(-wr, wt), radii[1]);
+    let br_in = inner(br, Vec2::new(-wr, -wb), radii[2]);
+    let bl_in = inner(bl, Vec2::new(wl, -wb), radii[3]);
+    let [a, b, b_in, a_in] = match edge {
+        0 => [tl, tr, tr_in, tl_in],
+        1 => [tr, br, br_in, tr_in],
+        2 => [br, bl, bl_in, br_in],
+        _ => [bl, tl, tl_in, bl_in],
+    };
+    let mut path = BezPath::new();
+    path.move_to(a);
+    path.line_to(b);
+    path.line_to(b_in);
+    path.line_to(a_in);
+    path.close_path();
+    path
 }
 
 fn offset_rect(bounds: PhysicalRect, dx: f32, dy: f32) -> PhysicalRect {
@@ -759,7 +1292,7 @@ pub fn paint_outline<S: PaintSink>(
                 colors: [color; 4],
                 styles: [style; 4],
                 radii: outer_radii,
-                corner_shape: CornerShape::Round,
+                corner_shapes: [CornerShape::Round; 4],
             };
             paint_borders(sink, outer_rect, &spec);
             return;
@@ -799,9 +1332,10 @@ fn paint_contour_shadow<S: PaintSink>(
     sink: &mut S,
     bounds: PhysicalRect,
     radii: [f32; 4],
-    shape: CornerShape,
+    shapes: [CornerShape; 4],
     shadow: &BoxShadowParams,
 ) {
+    let radii_c = radii.map(CornerRadius::circular);
     let offset = offset_rect(bounds, shadow.offset_x, shadow.offset_y);
     let spread = shadow.spread_radius;
     if shadow.inset {
@@ -809,8 +1343,14 @@ fn paint_contour_shadow<S: PaintSink>(
         if hole_rect.width <= 0.0 || hole_rect.height <= 0.0 {
             return;
         }
-        let mut ring = build_contour_path(bounds, radii, shape);
-        let hole = build_contour_path(hole_rect, radii.map(|r| (r - spread).max(0.0)), shape);
+        let mut ring = build_contour_path_elliptical_shapes(bounds, radii_c, shapes);
+        let insets = PhysicalEdges {
+            top: spread,
+            right: spread,
+            bottom: spread,
+            left: spread,
+        };
+        let hole = build_shaped_contour(offset, radii_c, shapes, insets);
         ring.extend(hole.reverse_subpaths().elements().iter().copied());
         return sink.fill_path(&ring, shadow.color);
     }
@@ -818,8 +1358,17 @@ fn paint_contour_shadow<S: PaintSink>(
     if shadow_rect.width <= 0.0 || shadow_rect.height <= 0.0 {
         return;
     }
-    let adjusted = radii.map(|r| (r + spread).max(0.0));
-    let path = build_contour_path(shadow_rect, adjusted, shape);
+    let insets = PhysicalEdges {
+        top: -spread,
+        right: -spread,
+        bottom: -spread,
+        left: -spread,
+    };
+    let mut path = build_shaped_contour(bounds, radii_c, shapes, insets);
+    path.apply_affine(kurbo::Affine::translate((
+        f64::from(shadow.offset_x),
+        f64::from(shadow.offset_y),
+    )));
     sink.fill_path(&path, shadow.color);
 }
 
@@ -836,7 +1385,7 @@ pub fn paint_box_shadows<S: PaintSink>(
             continue;
         }
         if shadow.blur_radius <= 0.0 && shape != CornerShape::Round {
-            paint_contour_shadow(sink, bounds, radii, shape, shadow);
+            paint_contour_shadow(sink, bounds, radii, [shape; 4], shadow);
             continue;
         }
         let mut params = *shadow;
@@ -871,7 +1420,7 @@ mod tests {
         fn begin_part(&mut self, _: NodeId, _: PaintPartKind) {} fn end_part(&mut self) {}
     }
     fn spec(width: f32, style: BorderStyleKind, color: Rgba8) -> BorderSpec {
-        BorderSpec { widths: PhysicalEdges { top: width, right: width, bottom: width, left: width }, colors: [color; 4], styles: [style; 4], radii: [CornerRadius::ZERO; 4], corner_shape: CornerShape::Round }
+        BorderSpec { widths: PhysicalEdges { top: width, right: width, bottom: width, left: width }, colors: [color; 4], styles: [style; 4], radii: [CornerRadius::ZERO; 4], corner_shapes: [CornerShape::Round; 4] }
     }
     fn borders(spec: &BorderSpec) -> RecordingSink {
         let mut sink = RecordingSink::default();

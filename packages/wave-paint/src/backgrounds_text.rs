@@ -262,6 +262,10 @@ pub fn paint_backgrounds_bounded<S: PaintSink>(
         for layer in layers {
             match layer {
                 BackgroundLayer::Solid { color, clip } => {
+                    if let Some(ClipShape::Path(path)) = clip {
+                        sink.fill_path(path, *color);
+                        continue;
+                    }
                     if clip.is_some() {
                         sink.push_clip(clip.clone().expect("clip checked"));
                     }
@@ -802,7 +806,7 @@ fn inline_ancestor_opacity(ctx: &LinePaintContext<'_>, node_id: Option<NodeId>) 
         let Some((value, boundary)) = doc.with_computed_style(id, |cv| {
             (
                 cv.get_effects().opacity.clamp(0.0, 1.0),
-                is_decoration_boundary(cv),
+                is_decoration_boundary(cv, doc, id),
             )
         }) else {
             break;
@@ -999,7 +1003,30 @@ fn paint_inline_decoration<S: PaintSink>(
     }
 }
 
-fn is_decoration_boundary(cv: &style::properties::ComputedValues) -> bool {
+fn is_html_table_element(doc: &Document, node: NodeId) -> bool {
+    doc.element(node).is_some_and(|el| {
+        el.ns == wave_dom::NamespaceId::Html
+            && matches!(
+                &*el.local_name,
+                "table"
+                    | "thead"
+                    | "tbody"
+                    | "tfoot"
+                    | "tr"
+                    | "td"
+                    | "th"
+                    | "col"
+                    | "colgroup"
+                    | "caption"
+            )
+    })
+}
+
+fn is_decoration_boundary(
+    cv: &style::properties::ComputedValues,
+    doc: &Document,
+    node: NodeId,
+) -> bool {
     use style::values::specified::box_::{DisplayInside, DisplayOutside};
     let b = cv.get_box();
     if b.float.is_floating() || b.position.is_absolutely_positioned() {
@@ -1012,16 +1039,20 @@ fn is_decoration_boundary(cv: &style::properties::ComputedValues) -> bool {
     if display.outside() == DisplayOutside::Inline && display.inside() != DisplayInside::Flow {
         return true;
     }
+    let table_like = display.inside() == DisplayInside::Table
+        || matches!(
+            display.outside(),
+            DisplayOutside::InternalTable | DisplayOutside::TableCaption
+        );
+    if table_like {
+        return is_html_table_element(doc, node);
+    }
     matches!(
         display.inside(),
         DisplayInside::Flex
             | DisplayInside::Grid
             | DisplayInside::GridLanes
-            | DisplayInside::Table
             | DisplayInside::FlowRoot
-    ) || matches!(
-        display.outside(),
-        DisplayOutside::InternalTable | DisplayOutside::TableCaption
     )
 }
 
@@ -1124,7 +1155,7 @@ fn resolve_text_run_style(
             } else {
                 1.0
             };
-            let boundary = is_decoration_boundary(cv);
+            let boundary = is_decoration_boundary(cv, doc, id);
             let deco = extract_text_decoration(cv, *font_size_px).map(|spec| DecorationRun {
                 spec,
                 style: decoration_style(cv.get_text().text_decoration_style),
