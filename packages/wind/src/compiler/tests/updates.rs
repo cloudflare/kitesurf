@@ -108,6 +108,25 @@ fn with_rewrite_skips_numeric_update_operands() {
 }
 
 #[test]
+fn logical_assignment_names_only_anonymous_values_assigned_to_identifiers() {
+    for (op, init) in [("&&=", "1"), ("||=", "0"), ("??=", "null")] {
+        for expr in ["() => 1", "function () {}", "class {}"] {
+            let source = format!(
+                "var global = {init}; global {op} {expr}; \
+                 function f() {{ let local = {init}; local {op} {expr}; \
+                    let expr = {init}; return [local.name, (expr {op} {expr}).name]; }} \
+                 [global.name, f()].join()"
+            );
+            assert_eq!(eval(&source), "global,local,expr", "{source}");
+        }
+    }
+    let source = "var o = {}, named, existing = function kept() {}; \
+        o.m ||= function () {}; named ??= function explicit() {}; existing ||= () => 1; \
+        [o.m.name, named.name, existing.name].join()";
+    assert_eq!(eval(source), ",explicit,kept");
+}
+
+#[test]
 fn compound_member_addition_keeps_plus_semantics() {
     assert_eq!(eval("var o = { s: '5', b: 1n }; o.s += 1; o.s"), "51");
     let error = crate::eval_fresh("var o = { b: 1n }; o.b += 1").expect_err("mixed add");
