@@ -597,7 +597,13 @@ pub fn layout_oof_candidates(
         ctx.fragments.set_padding(frag_id, padding);
         ctx.fragments.set_border(frag_id, border);
         set_oof_local_ink(ctx, frag_id, width, height);
-        if !viewport_fixed {
+        // An outside marker hangs off its item's start edge, where nothing can scroll
+        // to it, although its fragment records the text as ordinary end overflow.
+        let is_marker = ctx
+            .boxes
+            .get(candidate.box_id)
+            .is_some_and(|node| node.is_outside_marker());
+        if !viewport_fixed && !is_marker {
             expand_cb_scroll_overflow(ctx, cb_box, cb_fragment, frag_id, rect);
         }
         insert_oof_in_tree_order(ctx, cb_fragment, frag_id, candidate.box_id);

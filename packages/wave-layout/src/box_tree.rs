@@ -127,6 +127,10 @@ impl BoxMetadata {
 /// Flag on [`BoxNode::flags`] indicating its inline/text subtree is read directly from `Document`.
 pub const BOX_FLAG_INLINE_DOM_DIRECT: u8 = 1;
 
+/// Flag on [`BoxNode::flags`] marking the outside `::marker` box of its parent list item, which
+/// that item lays out against itself instead of handing it to an ancestor containing block.
+pub const BOX_FLAG_OUTSIDE_MARKER: u8 = 2;
+
 /// Compact 32-byte CSS layout box stored inside [`BoxTree`].
 #[derive(Clone, Copy, Debug)]
 pub struct BoxNode {
@@ -162,6 +166,13 @@ impl BoxNode {
     #[inline]
     pub const fn is_inline_dom_direct(&self) -> bool {
         self.flags & BOX_FLAG_INLINE_DOM_DIRECT != 0
+    }
+
+    /// Whether this box is an outside list marker, so it moves, clips and caches with the list
+    /// item that owns it rather than with the item's containing block.
+    #[inline]
+    pub const fn is_outside_marker(&self) -> bool {
+        self.flags & BOX_FLAG_OUTSIDE_MARKER != 0
     }
 }
 
@@ -447,7 +458,8 @@ impl BoxTree {
         self.len() == 0
     }
 
-    /// Whether `other` has the same box kinds, node ids, and sibling links.
+    /// Whether `other` has the same box kinds, node ids, sibling links and outside-marker text:
+    /// cached list items hold their marker, whose counter text no DOM dirty bit tracks.
     pub fn same_structure(&self, other: &BoxTree) -> bool {
         if self.len() != other.len() {
             return false;
@@ -469,6 +481,11 @@ impl BoxTree {
                 return false;
             };
             if a.kind != b.kind || a.node_id != b.node_id || a.next_sibling != b.next_sibling {
+                return false;
+            }
+            if (a.is_outside_marker() || b.is_outside_marker())
+                && (a.flags != b.flags || self.synthetic_text_of(a) != other.synthetic_text_of(b))
+            {
                 return false;
             }
             let mut a_child = a.first_child;
