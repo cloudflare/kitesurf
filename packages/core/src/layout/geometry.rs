@@ -1209,17 +1209,10 @@ fn sticky_shift_for(
     scroll: &ScrollState,
 ) -> PhysicalPoint {
     let mut shift = PhysicalPoint::default();
-    let mut current = Some(frag_id);
-    while let Some(id) = current {
-        let Some(fragment) = tree.get(id) else {
-            break;
-        };
-        if matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
-            let offset = query::compute_sticky_offset(tree, id, scroll);
-            shift.x += offset.x;
-            shift.y += offset.y;
-        }
-        current = fragment.parent;
+    let chain = query::sticky_chain(tree, frag_id, scroll);
+    for (_, offset) in chain.into_iter().rev() {
+        shift.x += offset.x;
+        shift.y += offset.y;
     }
     shift
 }

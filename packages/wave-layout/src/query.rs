@@ -6,6 +6,7 @@
 
 use wave_dom::NodeId;
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use crate::fragment::{FragmentPayload, FragmentTree, LineItem, StickyConstraint};
 use crate::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::style_extract::LengthPctAuto;
@@ -143,13 +144,19 @@ fn fragment_to_viewport_inner(
     let mut m = IDENTITY;
     let mut current = Some(frag_id);
     let mut fixed_below = false;
+    let mut sticky = None;
     while let Some(id) = current {
         let fragment = tree.get(id)?;
         if fragment.is_fixed_position() {
             fixed_below = true;
         }
         m = apply_fragment_transform(tree, id, fragment.border_rect, m);
-        let shift = step_sticky_shift(tree, id, fragment, scroll, apply_sticky);
+        let shift = match scroll {
+            Some(scroll) if apply_sticky && is_sticky(fragment) => {
+                next_sticky_shift(tree, id, scroll, &mut sticky)
+            }
+            _ => PhysicalPoint::default(),
+        };
         m = mat_mul(
             mat_translate(
                 fragment.border_rect.x + shift.x,
@@ -186,19 +193,20 @@ fn apply_fragment_transform(
     mat_mul(transform_about(transform, ox, oy), m)
 }
 
-fn step_sticky_shift(
+fn is_sticky(fragment: &crate::fragment::Fragment) -> bool {
+    matches!(fragment.payload(), FragmentPayload::Sticky(_))
+}
+
+/// Offset of the next sticky box on a walk to the root. The innermost one resolves the whole
+/// chain, and the walk then meets the others in the order the chain pops them.
+fn next_sticky_shift(
     tree: &FragmentTree,
     id: FragmentId,
-    fragment: &crate::fragment::Fragment,
-    scroll: Option<&ScrollState>,
-    apply_sticky: bool,
+    scroll: &ScrollState,
+    chain: &mut Option<StickyChain>,
 ) -> PhysicalPoint {
-    if !apply_sticky || !matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
-        return PhysicalPoint::default();
-    }
-    scroll
-        .and_then(|state| sticky_offset(tree, id, state))
-        .unwrap_or_default()
+    let chain = chain.get_or_insert_with(|| sticky_chain(tree, id, scroll));
+    chain.pop().map(|(_, shift)| shift).unwrap_or_default()
 }
 
 fn apply_scroll_translate(m: Mat, scroll: Option<&ScrollState>, id: FragmentId) -> Mat {
@@ -703,12 +711,47 @@ pub(crate) fn origin(
     let (x, y) = mat_apply(matrix, 0.0, 0.0);
     Some(point(x, y))
 }
+
+/// Offsets of the sticky boxes from the root down to one fragment, outermost first.
+/// Popping it gives them in the order a walk up the tree meets their boxes.
+pub type StickyChain = SmallVec<[(FragmentId, PhysicalPoint); 4]>;
+
+/// What a sticky box needs to resolve its offset: the scroll state and the offsets of the
+/// sticky boxes around it, outermost first.
+#[derive(Clone, Copy)]
+struct StickyContext<'a> {
+    scroll: &'a ScrollState,
+    outer: &'a [(FragmentId, PhysicalPoint)],
+}
+
+/// Resolve every sticky box from the root to `id` once. An offset reads each one outside it three
+/// to five times, so resolving them again for each read costs 4^depth or 6^depth.
+pub fn sticky_chain(tree: &FragmentTree, id: FragmentId, scroll: &ScrollState) -> StickyChain {
+    let mut chain = StickyChain::new();
+    let mut current = Some(id);
+    while let Some((id, fragment)) = current.and_then(|id| Some((id, tree.get(id)?))) {
+        if is_sticky(fragment) {
+            chain.push((id, PhysicalPoint::default()));
+        }
+        current = fragment.parent;
+    }
+    chain.reverse();
+    for index in 0..chain.len() {
+        let (outer, inner) = chain.split_at_mut(index);
+        let context = StickyContext { scroll, outer };
+        let (id, offset) = &mut inner[0];
+        *offset = resolve_sticky_offset(tree, *id, context).unwrap_or_default();
+    }
+    chain
+}
+
 fn sticky_layout_shift(
     tree: &FragmentTree,
     frag_id: FragmentId,
-    scroll: &ScrollState,
+    context: StickyContext<'_>,
     include_self: bool,
 ) -> Option<PhysicalPoint> {
+    let mut outer = context.outer.iter().rev();
     let mut total = PhysicalPoint::default();
     let mut current = if include_self {
         Some(frag_id)
@@ -717,8 +760,14 @@ fn sticky_layout_shift(
     };
     while let Some(id) = current {
         let fragment = tree.get(id)?;
-        if matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
-            let shift = sticky_offset(tree, id, scroll).unwrap_or_default();
+        if is_sticky(fragment) {
+            // A table part names its containing block, which nothing here proves to be around it.
+            // A sticky box missing from the known offsets resolves a chain of its own.
+            let known = outer.find(|(outer_id, _)| *outer_id == id);
+            let shift = known.map_or_else(
+                || compute_sticky_offset(tree, id, context.scroll),
+                |(_, shift)| *shift,
+            );
             total.x += shift.x;
             total.y += shift.y;
         }
@@ -735,10 +784,10 @@ fn layout_point(tree: &FragmentTree, frag_id: FragmentId) -> Option<PhysicalPoin
 fn sticky_static_origin(
     tree: &FragmentTree,
     frag_id: FragmentId,
-    scroll: &ScrollState,
+    context: StickyContext<'_>,
 ) -> Option<PhysicalPoint> {
     let mut static_origin = layout_point(tree, frag_id)?;
-    let shift = sticky_layout_shift(tree, frag_id, scroll, false)?;
+    let shift = sticky_layout_shift(tree, frag_id, context, false)?;
     static_origin.x += shift.x;
     static_origin.y += shift.y;
     Some(static_origin)
@@ -800,13 +849,13 @@ fn sticky_axis_port(
     tree: &FragmentTree,
     frag_id: FragmentId,
     container: FragmentId,
-    scroll: &ScrollState,
+    context: StickyContext<'_>,
     horizontal: bool,
 ) -> Option<(f32, f32)> {
     let frame = tree.get(container)?;
     let mut base = layout_point(tree, container)?;
     if container != frag_id {
-        let shift = sticky_layout_shift(tree, container, scroll, true).unwrap_or_default();
+        let shift = sticky_layout_shift(tree, container, context, true).unwrap_or_default();
         base.x += shift.x;
         base.y += shift.y;
     }
@@ -820,7 +869,7 @@ fn sticky_axis_port(
     let offset = if fixed_ancestor_before(tree, frag_id, container) {
         PhysicalPoint::default()
     } else {
-        scroll.get(container)
+        context.scroll.get(container)
     };
     if horizontal {
         let start = base.x + border.left + padding.left + offset.x;
@@ -841,7 +890,7 @@ fn sticky_containing_block(
     tree: &FragmentTree,
     frag_id: FragmentId,
     constraint: &StickyConstraint,
-    scroll: &ScrollState,
+    context: StickyContext<'_>,
 ) -> Option<PhysicalRect> {
     let sticky_fragment = tree.get(frag_id)?;
     let cb_id = if sticky_fragment.is_table_part() {
@@ -859,12 +908,12 @@ fn sticky_containing_block(
             frag_id,
             sticky_fragment,
             constraint.containing_block,
-            scroll,
+            context,
         ));
     };
     let fragment = tree.get(cb_id)?;
     let base = layout_point(tree, cb_id)?;
-    let shift = sticky_layout_shift(tree, cb_id, scroll, true)?;
+    let shift = sticky_layout_shift(tree, cb_id, context, true)?;
     let border = rect(
         base.x + shift.x,
         base.y + shift.y,
@@ -888,7 +937,7 @@ fn sticky_containing_block(
         frag_id,
         sticky_fragment,
         cb,
-        scroll,
+        context,
     ))
 }
 
@@ -897,11 +946,11 @@ fn inset_by_sticky_margins(
     frag_id: FragmentId,
     sticky_fragment: &crate::fragment::Fragment,
     cb: PhysicalRect,
-    scroll: &ScrollState,
+    context: StickyContext<'_>,
 ) -> PhysicalRect {
     let margin = sticky_fragment.margin(tree);
     let base = layout_point(tree, frag_id).unwrap_or_else(|| point(cb.x, cb.y));
-    let ancestor = sticky_layout_shift(tree, frag_id, scroll, false).unwrap_or_default();
+    let ancestor = sticky_layout_shift(tree, frag_id, context, false).unwrap_or_default();
     let origin = point(base.x + ancestor.x, base.y + ancestor.y);
     let size = (
         sticky_fragment.border_rect.width,
@@ -1073,12 +1122,31 @@ pub(crate) fn sticky_offset(
     frag_id: FragmentId,
     scroll: &ScrollState,
 ) -> Option<PhysicalPoint> {
+    if !is_sticky(tree.get(frag_id)?) {
+        return None;
+    }
+    let (_, offset) = sticky_chain(tree, frag_id, scroll).pop()?;
+    Some(offset)
+}
+
+#[cfg(test)]
+thread_local! {
+    static STICKY_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn resolve_sticky_offset(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    context: StickyContext<'_>,
+) -> Option<PhysicalPoint> {
+    #[cfg(test)]
+    STICKY_RESOLVES.set(STICKY_RESOLVES.get() + 1);
     let fragment = tree.get(frag_id)?;
     let FragmentPayload::Sticky(index) = fragment.payload() else {
         return None;
     };
     let constraint = tree.sticky(index)?;
-    let static_origin = sticky_static_origin(tree, frag_id, scroll)?;
+    let static_origin = sticky_static_origin(tree, frag_id, context)?;
     let vertical = sticky_axis_container(tree, frag_id, constraint.scroll_container_fragment)?;
     let horizontal = if fragment.is_table_part() {
         vertical
@@ -1086,9 +1154,9 @@ pub(crate) fn sticky_offset(
         sticky_axis_container(tree, frag_id, constraint.containing_block_fragment)
             .unwrap_or(vertical)
     };
-    let (port_y, port_h) = sticky_axis_port(tree, frag_id, vertical, scroll, false)?;
-    let (port_x, port_w) = sticky_axis_port(tree, frag_id, horizontal, scroll, true)?;
-    let cb = sticky_containing_block(tree, frag_id, constraint, scroll)
+    let (port_y, port_h) = sticky_axis_port(tree, frag_id, vertical, context, false)?;
+    let (port_x, port_w) = sticky_axis_port(tree, frag_id, horizontal, context, true)?;
+    let cb = sticky_containing_block(tree, frag_id, constraint, context)
         .unwrap_or(constraint.containing_block);
     let dx = axis_shift(
         (
@@ -1149,6 +1217,8 @@ pub(crate) fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
 pub(crate) fn point(x: f32, y: f32) -> PhysicalPoint {
     PhysicalPoint { x, y }
 }
+#[cfg(test)]
+mod sticky_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
