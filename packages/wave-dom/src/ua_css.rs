@@ -6,7 +6,7 @@
 
 /// Compact standards-mode HTML UA stylesheet for Stylo cascade resolution.
 pub const HTML_UA_CSS: &str = r#"
-head, title, base, link, meta, style, script, noscript, template, param, source, track, datalist {
+head, title, base, link, meta, style, script, template, param, source, track, datalist {
   display: none;
 }
 [hidden]:not([hidden="until-found" i]) {
@@ -87,4 +87,9 @@ input[type="tel" i][dir="auto" i], input[type="url" i][dir="auto" i],
 input[type="email" i][dir="auto" i] {
   unicode-bidi: plaintext;
 }
+"#;
+
+/// Extra UA rule applied when scripting is enabled in the document.
+pub const SCRIPTING_UA_CSS: &str = r#"
+noscript { display: none !important; }
 "#;

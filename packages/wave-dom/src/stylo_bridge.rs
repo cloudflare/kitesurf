@@ -20,30 +20,32 @@ use selectors::matching::{ElementSelectorFlags, MatchingContext, VisitedHandling
 use selectors::sink::Push;
 use selectors::OpaqueElement;
 use servo_arc::{Arc as ServoArc, ArcBorrow};
+use style::animation::AnimationSetKey;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::bloom::each_relevant_element_hash;
-use style::context::{RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext};
+use style::context::{
+    RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext, StyleContext,
+    ThreadLocalStyleContext,
+};
 use style::data::{ElementDataMut, ElementDataRef};
 use style::dom::{LayoutIterator, NodeInfo, OpaqueNode, TDocument, TElement, TNode, TShadowRoot};
 use style::dom_apis::{
-    element_matches, query_selector as stylo_query_selector, MayUseInvalidation, QueryAll,
-    QueryFirst, QuerySelectorAllResult, SelectorQuery,
+    element_closest, element_matches, query_selector as stylo_query_selector, MayUseInvalidation,
+    QueryAll, QueryFirst, QuerySelectorAllResult, SelectorQuery,
 };
 use style::driver::traverse_dom;
 use style::global_style_data::GLOBAL_STYLE_DATA;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::{parse_style_attribute, ComputedValues, PropertyDeclarationBlock};
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
-use style::selector_parser::{
-    NonTSPseudoClass, PseudoElement, SelectorImpl, SelectorParser, SnapshotMap,
-};
+use style::selector_parser::{NonTSPseudoClass, PseudoElement, SelectorParser, SnapshotMap};
 use style::servo::restyle_damage::ServoRestyleDamage;
-use style::servo::animation::DocumentAnimationSet;
 use style::shared_lock::{Locked, StylesheetGuards};
 use style::stylesheets::layer_rule::LayerOrder;
 use style::stylesheets::CssRuleType;
+use style::stylist::RuleInclusion;
 use style::thread_state::{self, ThreadState};
-use style::traversal::{recalc_style_at, DomTraversal};
+use style::traversal::{recalc_style_at, resolve_style, DomTraversal};
 use style::traversal_flags::TraversalFlags;
 use style::values::{AtomIdent, AtomString};
 use style::Atom;
@@ -53,7 +55,7 @@ use crate::element::{
     ElementData, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_PART, EL_HAS_PRES_HINTS,
     EL_HAS_STYLE_ATTR, EL_IS_LINK,
 };
-use crate::{Damage, Document, NodeId, NodeKind};
+use crate::{Damage, Document, NodeId, NodeKind, SelectorImpl, SelectorList};
 
 static NS_ALL: [M5Namespace; 7] = [
     ns!(html),
@@ -156,10 +158,12 @@ fn set_current_doc_ptr(ptr: *const Document) -> *const Document {
     CURRENT_DOC.with(|cell| cell.replace(ptr))
 }
 
-struct DocGuard(*const Document);
+/// Restores the previous thread-local current document on drop.
+pub struct DocGuard(*const Document);
 
 impl DocGuard {
-    fn set(doc: &Document) -> Self {
+    /// Bind `doc` as the current document for the lifetime of this guard.
+    pub fn set(doc: &Document) -> Self {
         let previous = set_current_doc_ptr(doc as *const Document);
         Self(previous)
     }
@@ -260,6 +264,12 @@ fn lang_tag_matches(lang: &str, arg: &str) -> bool {
 }
 
 impl<'a> WaveNode<'a> {
+    /// Create a node handle for `id`.
+    #[inline]
+    pub fn new(id: NodeId) -> Self {
+        handle(id)
+    }
+
     #[inline(always)]
     fn doc(&self) -> &'a Document {
         let ptr = current_doc_ptr();
@@ -268,8 +278,9 @@ impl<'a> WaveNode<'a> {
         unsafe { &*ptr }
     }
 
+    /// Return this handle's node identifier.
     #[inline(always)]
-    fn node_id(&self) -> NodeId {
+    pub fn node_id(&self) -> NodeId {
         NodeId::from_raw(self.raw as u32).expect("WaveNode raw id must be non-zero")
     }
 
@@ -1011,7 +1022,7 @@ impl<'a> TNode for WaveNode<'a> {
     #[inline] fn prev_sibling(&self) -> Option<Self> { self.doc().prev_sibling(self.node_id()).map(|id| self.node(id)) }
     #[inline] fn next_sibling(&self) -> Option<Self> { self.link(|l| l.next_sibling) }
     fn owner_doc(&self) -> Self::ConcreteDocument { self.node(self.doc().root()) }
-    fn is_in_document(&self) -> bool { true }
+    fn is_in_document(&self) -> bool { self.doc().is_in_document(self.node_id()) }
     #[inline] fn traversal_parent(&self) -> Option<Self::ConcreteElement> {
         flat_parent_element(self.doc(), self.node_id()).map(|id| self.node(id))
     }
@@ -1246,8 +1257,24 @@ impl<'doc> TElement for WaveNode<'doc> {
     #[inline] fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
         self.element()?.inline_style().map(|arc| arc.borrow_arc())
     }
-    fn animation_rule(&self, _context: &SharedStyleContext) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> { None }
-    fn transition_rule(&self, _context: &SharedStyleContext) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> { None }
+    fn animation_rule(&self, context: &SharedStyleContext) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> {
+        if !self.may_have_animations() { return None; }
+        let key = AnimationSetKey::new_for_non_pseudo(self.opaque());
+        context.animations.get_animation_declarations(
+            &key,
+            context.current_time_for_animations,
+            &self.doc().shared_lock,
+        )
+    }
+    fn transition_rule(&self, context: &SharedStyleContext) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> {
+        if !self.may_have_animations() { return None; }
+        let key = AnimationSetKey::new_for_non_pseudo(self.opaque());
+        context.animations.get_transition_declarations(
+            &key,
+            context.current_time_for_animations,
+            &self.doc().shared_lock,
+        )
+    }
     #[inline] fn state(&self) -> ElementState {
         self.element().map_or(ElementState::empty(), |el| el.state)
     }
@@ -1329,11 +1356,34 @@ impl<'doc> TElement for WaveNode<'doc> {
         Some(self.element()?.stylo_data.borrow_mut())
     }
     fn skip_item_display_fixup(&self) -> bool { false }
-    fn may_have_animations(&self) -> bool { false }
-    fn set_may_have_animations(&self) {}
-    fn has_animations(&self, _context: &SharedStyleContext) -> bool { false }
-    fn has_css_animations(&self, _context: &SharedStyleContext, _pseudo_element: Option<PseudoElement>) -> bool { false }
-    fn has_css_transitions(&self, _context: &SharedStyleContext, _pseudo_element: Option<PseudoElement>) -> bool { false }
+    fn may_have_animations(&self) -> bool {
+        self.element().is_some_and(|el| el.may_have_animations())
+    }
+    fn set_may_have_animations(&self) {
+        let ptr = self.doc() as *const Document as *mut Document;
+        // SAFETY: the single-threaded style traversal owns the document; the
+        // flag only flips once and never changes tree shape.
+        unsafe {
+            if let Some(el) = (*ptr).element_mut(self.node_id()) {
+                el.set_may_have_animations();
+            }
+        }
+    }
+    fn has_animations(&self, context: &SharedStyleContext) -> bool {
+        if !self.may_have_animations() { return false; }
+        let key = AnimationSetKey::new_for_non_pseudo(self.opaque());
+        context.animations.has_active_animations_or_transitions(&key)
+    }
+    fn has_css_animations(&self, context: &SharedStyleContext, _pseudo_element: Option<PseudoElement>) -> bool {
+        if !self.may_have_animations() { return false; }
+        let key = AnimationSetKey::new_for_non_pseudo(self.opaque());
+        context.animations.has_active_animations(&key)
+    }
+    fn has_css_transitions(&self, context: &SharedStyleContext, _pseudo_element: Option<PseudoElement>) -> bool {
+        if !self.may_have_animations() { return false; }
+        let key = AnimationSetKey::new_for_non_pseudo(self.opaque());
+        context.animations.has_active_transitions(&key)
+    }
     #[inline] fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
         self.element().and_then(|el| el.shadow_root()).map(|id| self.node(id))
     }
@@ -1558,6 +1608,11 @@ fn prepare_inline_styles(doc: &mut Document) {
 
 /// Resolve computed styles for the document element subtree and shadow roots.
 pub fn resolve_styles(doc: &mut Document) {
+    resolve_styles_at(doc, 0.0);
+}
+
+/// Resolve computed styles at `now`, the timeline time for animations.
+pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     crate::init_style_prefs();
     let _thread_guard = ThreadStateGuard::enter_layout();
     let _auto_dir_guard = AutoDirCacheGuard::enter();
@@ -1610,10 +1665,10 @@ pub fn resolve_styles(doc: &mut Document) {
             visited_styles_enabled: false,
             options: GLOBAL_STYLE_DATA.options.clone(),
             guards,
-            current_time_for_animations: 0.0,
+            current_time_for_animations: now,
             traversal_flags: TraversalFlags::empty(),
             snapshot_map: &snapshots,
-            animations: DocumentAnimationSet::default(),
+            animations: doc_ref.animations().clone(),
             registered_speculative_painters: &NO_PAINTERS,
         };
         let recalc = RecalcStyle { shared };
@@ -1655,25 +1710,73 @@ pub fn with_computed_style<R>(
     Some(f(style))
 }
 
-fn parse_selector_list(
-    doc: &Document,
-    selector: &str,
-) -> Result<selectors::parser::SelectorList<SelectorImpl>, String> {
+/// Parse a selector list for DOM queries.
+pub fn try_parse_selector_list(doc: &Document, selector: &str) -> Result<SelectorList, String> {
     SelectorParser::parse_author_origin_no_namespace(selector, &doc.url_extra_data)
         .map_err(|error| format!("{error:?}"))
 }
 
-fn run_query<'a, Q: SelectorQuery<WaveNode<'a>>>(
+/// Parse a selector list against an explicit namespace map.
+pub fn try_parse_selector_list_with_namespaces(
+    doc: &Document,
+    input: &str,
+    default_namespace: Option<&str>,
+    prefixes: &[(String, String)],
+) -> Result<SelectorList, String> {
+    use cssparser::Parser as CssParser;
+    use selectors::parser::ParseRelative;
+    use style::stylesheets::{Namespaces, Origin};
+    use style::{Namespace, Prefix};
+    let mut namespaces = Namespaces {
+        default: default_namespace.map(Namespace::from),
+        ..Default::default()
+    };
+    for (prefix, url) in prefixes {
+        namespaces
+            .prefixes
+            .insert(Prefix::from(prefix.as_str()), Namespace::from(url.as_str()));
+    }
+    let parser = SelectorParser {
+        stylesheet_origin: Origin::Author,
+        namespaces: &namespaces,
+        url_data: &doc.url_extra_data,
+        for_supports_rule: false,
+    };
+    SelectorList::parse(&parser, &mut CssParser::new(input), ParseRelative::No)
+        .map_err(|error| format!("{error:?}"))
+}
+
+fn run_query_with_list<'a, Q: SelectorQuery<WaveNode<'a>>>(
     doc: &'a Document,
     scope: NodeId,
-    selector_str: &str,
+    selector_list: &SelectorList,
     results: &mut Q::Output,
-) -> Result<(), String> {
+) {
     let _doc_guard = DocGuard::set(doc);
-    let selector_list = parse_selector_list(doc, selector_str)?;
     let root = handle(scope);
-    stylo_query_selector::<WaveNode<'a>, Q>(root, &selector_list, results, MayUseInvalidation::No);
-    Ok(())
+    stylo_query_selector::<WaveNode<'a>, Q>(root, selector_list, results, MayUseInvalidation::No);
+}
+
+/// Query the first element under `scope` matching `selector_list`.
+pub fn query_selector_in_raw(
+    doc: &Document,
+    scope: NodeId,
+    selector_list: &SelectorList,
+) -> Option<NodeId> {
+    let mut results: Option<WaveNode<'_>> = None;
+    run_query_with_list::<QueryFirst>(doc, scope, selector_list, &mut results);
+    results.map(|node| node.node_id())
+}
+
+/// Query every element under `scope` matching `selector_list`, in tree order.
+pub fn query_selector_all_in_raw(
+    doc: &Document,
+    scope: NodeId,
+    selector_list: &SelectorList,
+) -> Vec<NodeId> {
+    let mut results: QuerySelectorAllResult<WaveNode<'_>> = Default::default();
+    run_query_with_list::<QueryAll>(doc, scope, selector_list, &mut results);
+    results.into_iter().map(|node| node.node_id()).collect()
 }
 
 /// Query the first element under `scope` matching `selector_str`.
@@ -1682,9 +1785,8 @@ pub fn query_selector(
     scope: NodeId,
     selector_str: &str,
 ) -> Result<Option<NodeId>, String> {
-    let mut results: Option<WaveNode<'_>> = None;
-    run_query::<QueryFirst>(doc, scope, selector_str, &mut results)?;
-    Ok(results.map(|node| node.node_id()))
+    let selector_list = try_parse_selector_list(doc, selector_str)?;
+    Ok(query_selector_in_raw(doc, scope, &selector_list))
 }
 
 /// Query every element under `scope` matching `selector_str`, in tree order.
@@ -1693,20 +1795,63 @@ pub fn query_selector_all(
     scope: NodeId,
     selector_str: &str,
 ) -> Result<Vec<NodeId>, String> {
-    let mut results: QuerySelectorAllResult<WaveNode<'_>> = Default::default();
-    run_query::<QueryAll>(doc, scope, selector_str, &mut results)?;
-    Ok(results.into_iter().map(|node| node.node_id()).collect())
+    let selector_list = try_parse_selector_list(doc, selector_str)?;
+    Ok(query_selector_all_in_raw(doc, scope, &selector_list))
+}
+
+/// Whether `node` matches `selector_list`.
+pub fn matches_selector_raw(doc: &Document, node: NodeId, selector_list: &SelectorList) -> bool {
+    if doc.element(node).is_none() {
+        return false;
+    }
+    let _doc_guard = DocGuard::set(doc);
+    let node = handle(node);
+    element_matches(&node, selector_list, doc.quirks_mode())
 }
 
 /// Whether `node` matches `selector_str`.
 pub fn matches_selector(doc: &Document, node: NodeId, selector_str: &str) -> Result<bool, String> {
+    let selector_list = try_parse_selector_list(doc, selector_str)?;
+    Ok(matches_selector_raw(doc, node, &selector_list))
+}
+
+/// Find the closest matching element at or above `node`.
+pub fn closest_raw(doc: &Document, node: NodeId, selector_list: &SelectorList) -> Option<NodeId> {
+    doc.element(node)?;
     let _doc_guard = DocGuard::set(doc);
-    let selector_list = parse_selector_list(doc, selector_str)?;
     let node = handle(node);
-    if node.as_element().is_none() {
-        return Ok(false);
+    element_closest(node, selector_list, doc.quirks_mode()).map(|matched| matched.node_id())
+}
+
+/// Compute the style of an undisplayed element without storing it.
+pub fn resolve_undisplayed_style(doc: &Document, node: NodeId) -> Option<ServoArc<ComputedValues>> {
+    crate::init_style_prefs();
+    if doc.element(node).is_none() || !doc.is_in_document(node) {
+        return None;
     }
-    Ok(element_matches(&node, &selector_list, doc.quirks_mode()))
+    let _thread_guard = ThreadStateGuard::enter_layout();
+    let _doc_guard = DocGuard::set(doc);
+    let guard = doc.shared_lock.read();
+    let guards = StylesheetGuards::same(&guard);
+    let snapshots = SnapshotMap::new();
+    let shared = SharedStyleContext {
+        stylist: doc.stylist(),
+        visited_styles_enabled: false,
+        options: GLOBAL_STYLE_DATA.options.clone(),
+        guards,
+        current_time_for_animations: 0.0,
+        traversal_flags: TraversalFlags::empty(),
+        snapshot_map: &snapshots,
+        animations: doc.animations().clone(),
+        registered_speculative_painters: &NO_PAINTERS,
+    };
+    let mut thread_local = ThreadLocalStyleContext::new();
+    let mut context = StyleContext {
+        shared: &shared,
+        thread_local: &mut thread_local,
+    };
+    let styles = resolve_style(&mut context, handle(node), RuleInclusion::All, None, None);
+    Some(styles.primary().clone())
 }
 
 #[cfg(test)]

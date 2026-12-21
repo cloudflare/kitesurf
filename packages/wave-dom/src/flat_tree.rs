@@ -330,27 +330,23 @@ fn serialization_children_parent(doc: &Document, node: NodeId) -> NodeId {
     node
 }
 
-fn is_raw_text_element(el: &ElementData) -> bool {
+fn is_raw_text_element(doc: &Document, el: &ElementData) -> bool {
     let name: &str = &el.local_name;
-    el.ns.is_html()
-        && matches!(
-            name,
-            "script"
-                | "style"
-                | "xmp"
-                | "iframe"
-                | "noembed"
-                | "noframes"
-                | "plaintext"
-                | "noscript"
-        )
+    if !el.ns.is_html() {
+        return false;
+    }
+    matches!(
+        name,
+        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"
+    ) || (doc.scripting() && name == "noscript")
 }
 
 fn text_parent_is_raw(doc: &Document, node: NodeId) -> bool {
     let Some(parent) = doc.links(node).and_then(|links| links.parent) else {
         return false;
     };
-    doc.element(parent).is_some_and(is_raw_text_element)
+    doc.element(parent)
+        .is_some_and(|el| is_raw_text_element(doc, el))
 }
 
 fn write_serialized(

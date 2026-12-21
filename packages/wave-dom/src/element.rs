@@ -250,12 +250,16 @@ pub enum FormControlState {
         placeholder: String,
         size: u32,
         is_password: bool,
+        selection: (usize, usize),
+        value_dirty: bool,
     },
     TextArea {
         value: String,
         placeholder: String,
         rows: u32,
         cols: u32,
+        selection: (usize, usize),
+        value_dirty: bool,
     },
     Checkbox {
         checked: bool,
@@ -343,6 +347,7 @@ pub struct RareElementData {
     pub replaced: Option<Box<ReplacedData>>,
     pub selected_option: Option<NodeId>,
     pub select_has_selection: bool,
+    pub may_have_animations: bool,
 }
 
 /// Compact element data (one cache line) backed by [`AttrPool`] and cold [`RareElementData`].
@@ -423,6 +428,20 @@ impl ElementData {
     /// Return cold replaced-element metadata, if any.
     pub fn replaced(&self) -> Option<&ReplacedData> {
         self.rare.as_deref().and_then(|r| r.replaced.as_deref())
+    }
+
+    /// Whether this element may have CSS animations or transitions.
+    pub fn may_have_animations(&self) -> bool {
+        self.rare
+            .as_deref()
+            .is_some_and(|rare| rare.may_have_animations)
+    }
+
+    /// Record that this element may have CSS animations or transitions.
+    pub fn set_may_have_animations(&mut self) {
+        if !self.may_have_animations() {
+            self.ensure_rare().may_have_animations = true;
+        }
     }
 
     /// Return attributes from `pool`.
@@ -642,15 +661,42 @@ impl ElementData {
 
     /// Remove the attribute matching `local` and `ns`.
     pub fn remove_attr(&mut self, pool: &mut AttrPool, local: &LocalName, ns: NamespaceId) -> bool {
+        self.remove_attr_inner(pool, local, ns, None, false)
+    }
+
+    /// Remove an attribute matching `local`, `ns` and exact custom namespace.
+    pub fn remove_attr_with_custom_ns(
+        &mut self,
+        pool: &mut AttrPool,
+        local: &LocalName,
+        ns: NamespaceId,
+        custom_ns: Option<&Namespace>,
+    ) -> bool {
+        self.remove_attr_inner(pool, local, ns, custom_ns, true)
+    }
+
+    fn remove_attr_inner(
+        &mut self,
+        pool: &mut AttrPool,
+        local: &LocalName,
+        ns: NamespaceId,
+        custom_ns: Option<&Namespace>,
+        exact_custom: bool,
+    ) -> bool {
         let affects_id = is_id_attr(local, ns);
         let affects_class = is_class_attr(local, ns);
         let removed_flag = attr_flag(local, ns);
         let start = self.attr_start as usize;
         let len = self.attr_len as usize;
-        let Some(rel) = pool.attrs[start..start + len]
-            .iter()
-            .position(|attr| &attr.local == local && attr.ns == ns)
-        else {
+        let rel = (0..len).find(|&rel| {
+            let slot = (start + rel) as u32;
+            let attr = &pool.attrs[start + rel];
+            if &attr.local != local || attr.ns != ns {
+                return false;
+            }
+            !exact_custom || ns != NamespaceId::Custom || pool.custom_attr_ns(slot) == custom_ns
+        });
+        let Some(rel) = rel else {
             return false;
         };
         let last = len - 1;
