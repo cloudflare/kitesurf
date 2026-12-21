@@ -166,6 +166,7 @@ cargo_workspaces.patched(
         "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
         "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
         "js-sys-0.3.107": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
+        "futures-util-0.3.32": "389ca41296e6190b48053de0321d02a77f32f8a5d2461dd38762c0593805c6d6",
         "wasm-bindgen-0.2.130": "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c",
         "wasm-bindgen-cli-support-0.2.130":
             "2a0b02907e04196ef0148c858bb700aa3916630f8a6fb1dfed0924443239469b",

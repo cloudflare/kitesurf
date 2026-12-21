@@ -133,6 +133,9 @@ wasm-bindgen = { path = "packages/core/target/vendor-patched/wasm-bindgen-0.2.13
 wasm-bindgen-macro-support = { path = "packages/core/target/vendor-patched/wasm-bindgen-macro-support-0.2.130" }
 wasm-bindgen-cli-support = { path = "packages/core/target/vendor-patched/wasm-bindgen-cli-support-0.2.130" }
 js-sys = { path = "packages/core/target/vendor-patched/js-sys-0.3.107" }
+# Patched to keep catch_unwind's poll out of fat-LTO inlining, where LLVM 22.1.4 emits an
+# invalid catch_all_ref label type.
+futures-util = { path = "packages/core/target/vendor-patched/futures-util-0.3.32" }
 
 [profile.release]
 opt-level = 3
