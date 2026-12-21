@@ -126,6 +126,12 @@ impl PendingFontFace {
     }
 }
 
+struct ScrollWatchEntry {
+    node: NodeId,
+    fragment: wave_layout::FragmentId,
+    offset: PhysicalPoint,
+}
+
 /// Engine container bridging the wave crates to the recording paint scene.
 pub struct WaveDoc {
     pub dom: Document,
@@ -154,11 +160,14 @@ pub struct WaveDoc {
     pub dims_only_images: bool,
     pub round_grid: Option<(f32, f32)>,
     pub last_resolve_damage: Damage,
+    pub pending_summary_damage: Damage,
     pub last_resolve_changed_nodes: Vec<NodeId>,
     pub last_resolve_paint_nodes: Vec<NodeId>,
     pub last_resolve_ink_nodes: Vec<NodeId>,
     pub last_resolve_now: f64,
     pub replaced_layout_dirty: bool,
+    pub scroll_damage_nodes: Vec<NodeId>,
+    scroll_watch: Vec<ScrollWatchEntry>,
     pub background_attachment_changed: bool,
     pub net_provider: Option<Arc<KitesurfNetProvider>>,
     pub pending_critical_resources: usize,
@@ -271,11 +280,14 @@ impl WaveDoc {
             dims_only_images: false,
             round_grid: None,
             last_resolve_damage: Damage::NONE,
+            pending_summary_damage: Damage::NONE,
             last_resolve_changed_nodes: Vec::new(),
             last_resolve_paint_nodes: Vec::new(),
             last_resolve_ink_nodes: Vec::new(),
             last_resolve_now: 0.0,
             replaced_layout_dirty: false,
+            scroll_damage_nodes: Vec::new(),
+            scroll_watch: Vec::new(),
             background_attachment_changed: false,
             net_provider: None,
             pending_critical_resources: 0,
@@ -599,29 +611,101 @@ impl WaveDoc {
             .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
     }
 
+    /// Record damage, attributing changed inner scroll offsets to their containers.
+    pub(crate) fn mark_damage(&mut self, damage: Damage) {
+        if damage == Damage::PAINT {
+            self.record_changed_scrolls();
+        }
+        self.dom.mark_damage(damage);
+    }
+
+    fn record_changed_scrolls(&mut self) {
+        if self.scroll_watch.is_empty() {
+            return;
+        }
+        let scroll = self.layout.scroll();
+        for entry in &mut self.scroll_watch {
+            let current = scroll.get(entry.fragment);
+            if (current.x - entry.offset.x).abs() <= 0.001
+                && (current.y - entry.offset.y).abs() <= 0.001
+            {
+                continue;
+            }
+            entry.offset = current;
+            if !self.scroll_damage_nodes.contains(&entry.node) {
+                self.scroll_damage_nodes.push(entry.node);
+            }
+        }
+    }
+
+    fn refresh_scroll_watch(&mut self) {
+        let mut watch = Vec::new();
+        let root = self.layout.fragments().root();
+        let Some(root) = root else {
+            self.scroll_watch = watch;
+            return;
+        };
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(fragment) = self.layout.fragments().get(id) else {
+                continue;
+            };
+            let mut child = fragment.first_child;
+            while let Some(child_id) = child {
+                child = self
+                    .layout
+                    .fragments()
+                    .get(child_id)
+                    .and_then(|node| node.next_sibling);
+                stack.push(child_id);
+            }
+            if id == root || !fragment.clips_overflow() {
+                continue;
+            }
+            let Some(node) = fragment.node_id else {
+                continue;
+            };
+            let offset = self.layout.scroll().get(id);
+            watch.push(ScrollWatchEntry {
+                node,
+                fragment: id,
+                offset,
+            });
+        }
+        self.scroll_watch = watch;
+    }
+
     /// Resolve styles at timeline time `now` and record layout damage flags.
     pub fn resolve_style(&mut self, now: f64) -> bool {
         self.last_resolve_now = now;
         let had_font_invalidation = self.pending_font_invalidation;
-        let previous_had_damage = !self.last_resolve_damage.is_empty();
-        let replaced_dirty = std::mem::take(&mut self.replaced_layout_dirty);
+        let previous_had_damage = !self.pending_summary_damage.is_empty();
+        let replaced_dirty = self.replaced_layout_dirty;
         let style_dirty =
             collect_dirty_nodes(&self.dom, STYLE_DIRTY_BITS, wave_dom::NODE_STYLE_DIRTY);
         let layout_dirty_nodes =
             collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS, wave_dom::NODE_LAYOUT_DIRTY);
         let mut old_styles = Vec::new();
+        let mut has_untracked_mutation = false;
         for &id in &style_dirty {
             if self.dom.element(id).is_none() {
+                has_untracked_mutation = true;
                 continue;
             }
             if let Some(style) = self.dom.computed_style(id) {
                 let before = eager_pseudo_style(&self.dom, id, &PseudoElement::Before);
                 let after = eager_pseudo_style(&self.dom, id, &PseudoElement::After);
                 old_styles.push((id, style, before, after));
+            } else {
+                has_untracked_mutation = true;
             }
         }
         self.reconcile_link_stylesheets();
         self.dom.resolve_styles_at(now);
+        if replaced_dirty {
+            self.dom
+                .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
         self.pending_font_invalidation = false;
         let epoch = self.dom.style_text_epoch();
         if epoch != self.last_font_face_style_epoch {
@@ -671,7 +755,9 @@ impl WaveDoc {
         let style_dirty_set: FxHashSet<NodeId> = style_dirty.into_iter().collect();
         let post_layout_dirty =
             collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS, wave_dom::NODE_LAYOUT_DIRTY);
-        let layout_from_style_only = !layout_dirty_nodes.is_empty()
+        let layout_from_style_only = (!layout_dirty_nodes.is_empty()
+            || !post_layout_dirty.is_empty())
+            && !has_untracked_mutation
             && layout_dirty_nodes
                 .iter()
                 .all(|id| style_dirty_set.contains(id))
@@ -707,6 +793,7 @@ impl WaveDoc {
             || self.dom.has_dirty_layout_descendants(root);
         let layout_changed = layout_dirty && !layout_from_style_only;
         self.last_resolve_damage = refined;
+        self.pending_summary_damage.insert(refined);
         if refined != damage {
             let _ = self.dom.take_damage();
             self.dom.mark_damage(refined);
@@ -714,15 +801,22 @@ impl WaveDoc {
         self.background_attachment_changed = damage.contains(Damage::STYLE) || construct;
         self.last_resolve_had_construct_damage = construct;
         self.last_resolve_layout_changed = layout_changed;
-        if !changed_nodes.is_empty()
-            || !paint_nodes.is_empty()
-            || !ink_nodes.is_empty()
-            || refined.is_empty()
-            || !previous_had_damage
-        {
-            self.last_resolve_changed_nodes = changed_nodes;
-            self.last_resolve_paint_nodes = paint_nodes;
-            self.last_resolve_ink_nodes = ink_nodes;
+        if !refined.is_empty() || !previous_had_damage {
+            for id in changed_nodes {
+                if !self.last_resolve_changed_nodes.contains(&id) {
+                    self.last_resolve_changed_nodes.push(id);
+                }
+            }
+            for id in paint_nodes {
+                if !self.last_resolve_paint_nodes.contains(&id) {
+                    self.last_resolve_paint_nodes.push(id);
+                }
+            }
+            for id in ink_nodes {
+                if !self.last_resolve_ink_nodes.contains(&id) {
+                    self.last_resolve_ink_nodes.push(id);
+                }
+            }
         }
         layout_changed || construct
     }
@@ -746,6 +840,8 @@ impl WaveDoc {
     pub fn layout_only(&mut self) {
         self.layout
             .layout_document_incremental(&mut self.dom, &mut self.text);
+        self.replaced_layout_dirty = false;
+        self.refresh_scroll_watch();
     }
 
     /// Resolve styles and run incremental layout.

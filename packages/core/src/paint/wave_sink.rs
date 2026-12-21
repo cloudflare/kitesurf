@@ -531,14 +531,9 @@ impl<'a> WaveRecordingSink<'a> {
     }
 
     fn paint_svg_tree(&mut self, rect: PhysicalRect, tree: &usvg::Tree) {
-        let size = tree.size();
-        let tree_w = f64::from(size.width());
-        let tree_h = f64::from(size.height());
-        let rect_w = f64::from(rect.width);
-        let rect_h = f64::from(rect.height);
-        if tree_w <= 0.0 || tree_h <= 0.0 || rect_w <= 0.0 || rect_h <= 0.0 {
+        let Some((tree_w, tree_h, rect_w, rect_h)) = svg_tree_sizes(rect, tree) else {
             return;
-        }
+        };
         // Default preserveAspectRatio (xMidYMid meet): fit inside the box and center.
         let scale = (rect_w / tree_w).min(rect_h / tree_h);
         let offset_x = (rect_w - tree_w * scale) * 0.5;
@@ -546,6 +541,16 @@ impl<'a> WaveRecordingSink<'a> {
         let base = self.current_transform()
             * Affine::translate((f64::from(rect.x) + offset_x, f64::from(rect.y) + offset_y))
             * Affine::scale_non_uniform(scale, scale);
+        self.paint_svg_group(tree.root(), base);
+    }
+
+    fn paint_svg_tree_stretch(&mut self, rect: PhysicalRect, tree: &usvg::Tree) {
+        let Some((tree_w, tree_h, rect_w, rect_h)) = svg_tree_sizes(rect, tree) else {
+            return;
+        };
+        let base = self.current_transform()
+            * Affine::translate((f64::from(rect.x), f64::from(rect.y)))
+            * Affine::scale_non_uniform(rect_w / tree_w, rect_h / tree_h);
         self.paint_svg_group(tree.root(), base);
     }
 
@@ -848,7 +853,15 @@ impl<'a> WaveRecordingSink<'a> {
                 height,
                 rgba,
             } => self.paint_raster_image(rect, *width, *height, rgba, *hash),
-            CoreImageData::Svg { tree, .. } => self.paint_svg_tree(rect, tree),
+            CoreImageData::Svg {
+                tree, aspect_ratio, ..
+            } => {
+                if aspect_ratio.is_none() {
+                    self.paint_svg_tree_stretch(rect, tree);
+                } else {
+                    self.paint_svg_tree(rect, tree);
+                }
+            }
         }
     }
 
@@ -1297,8 +1310,12 @@ impl PaintSink for WaveRecordingSink<'_> {
             self.paint_raster_image(rect, width, height, rgba, image_hash);
             return;
         }
-        if let Some(tree) = find_svg_by_hash(doc, image_hash) {
-            self.paint_svg_tree(rect, tree);
+        if let Some((tree, aspect_ratio)) = find_svg_by_hash(doc, image_hash) {
+            if aspect_ratio.is_none() {
+                self.paint_svg_tree_stretch(rect, tree);
+            } else {
+                self.paint_svg_tree(rect, tree);
+            }
         }
     }
 
@@ -1706,20 +1723,33 @@ fn find_raster_by_hash(doc: &WaveDoc, hash: u64) -> Option<(u32, u32, &Arc<Vec<u
     None
 }
 
-fn find_svg_by_hash(doc: &WaveDoc, hash: u64) -> Option<&usvg::Tree> {
+fn find_svg_by_hash(doc: &WaveDoc, hash: u64) -> Option<(&usvg::Tree, Option<f32>)> {
     for image in doc.images.values().chain(doc.bg_images.values()) {
         if let CoreImageData::Svg {
             hash: image_hash,
             tree,
+            aspect_ratio,
             ..
         } = image
         {
             if *image_hash == hash {
-                return Some(tree.as_ref());
+                return Some((tree.as_ref(), *aspect_ratio));
             }
         }
     }
     None
+}
+
+fn svg_tree_sizes(rect: PhysicalRect, tree: &usvg::Tree) -> Option<(f64, f64, f64, f64)> {
+    let size = tree.size();
+    let tree_w = f64::from(size.width());
+    let tree_h = f64::from(size.height());
+    let rect_w = f64::from(rect.width);
+    let rect_h = f64::from(rect.height);
+    if tree_w <= 0.0 || tree_h <= 0.0 || rect_w <= 0.0 || rect_h <= 0.0 {
+        return None;
+    }
+    Some((tree_w, tree_h, rect_w, rect_h))
 }
 
 fn apply_fallback_alpha(fallback: Rgba8, normal: Rgba8, resolved: Rgba8) -> Rgba8 {

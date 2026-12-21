@@ -643,10 +643,12 @@ fn push_damage_nodes(
 }
 
 fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSummary {
-    let resolved = doc.last_resolve_damage;
+    let resolved = doc.pending_summary_damage | doc.last_resolve_damage;
     let flags = resolved | doc.dom.take_damage();
+    doc.pending_summary_damage = Damage::NONE;
     doc.last_resolve_damage = Damage::NONE;
     if flags.is_empty() {
+        doc.scroll_damage_nodes.clear();
         return DamageSummary::default();
     }
     let layout = flags.contains(Damage::CONSTRUCT_BOX)
@@ -677,7 +679,15 @@ fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSumm
             }
         }
     } else if flags.contains(Damage::PAINT) {
-        if resolved_nodes
+        if !doc.scroll_damage_nodes.is_empty() {
+            let scroll_nodes = std::mem::take(&mut doc.scroll_damage_nodes);
+            push_damage_nodes(
+                &doc.dom,
+                &scroll_nodes,
+                &mut summary.paint_nodes,
+                &mut summary.paint_overflow,
+            );
+        } else if resolved_nodes
             && (!doc.last_resolve_paint_nodes.is_empty() || !doc.last_resolve_ink_nodes.is_empty())
         {
             push_damage_nodes(
@@ -705,6 +715,7 @@ fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSumm
             }
         }
     }
+    doc.scroll_damage_nodes.clear();
     if resolved_nodes {
         doc.last_resolve_changed_nodes.clear();
         doc.last_resolve_paint_nodes.clear();
@@ -850,10 +861,15 @@ impl DomHandle {
             Err(_) => return Vec::new(),
         };
         let entry_scroll = root_scroll(&doc);
-        let _ = document_crop;
         doc.layout.set_page_scroll(sx as f32, sy as f32);
         ensure_visible_shaped(&mut doc);
-        doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
+        // A document crop paints at scroll 0 so fixed boxes stay at the clip origin;
+        // a viewport fragment keeps the entry scroll so fixed boxes stay pinned.
+        if document_crop {
+            doc.layout.set_page_scroll(0.0, 0.0);
+        } else {
+            doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
+        }
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let mut scene = if client_wire {
                 RecordingScene::new()
@@ -862,9 +878,14 @@ impl DomHandle {
             };
             scene.raw_images = raw_images;
             scene.set_render_region(sy, h);
+            let (clip_x, clip_y) = if document_crop {
+                (sx as f32, sy as f32)
+            } else {
+                (sx as f32 - entry_scroll.x, sy as f32 - entry_scroll.y)
+            };
             let clip_rect = PhysicalRect {
-                x: sx as f32 - entry_scroll.x,
-                y: sy as f32 - entry_scroll.y,
+                x: clip_x,
+                y: clip_y,
                 width: w as f32,
                 height: h as f32,
             };
