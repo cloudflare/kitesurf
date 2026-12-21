@@ -806,9 +806,7 @@ fn typed_array_integrity(vm: &Vm, id: ObjectId) -> (bool, bool) {
     let live = !vm.heap.array_buffers.get_raw(bh.payload as u32).is_some_and(|d| d.detached);
     (blocked, view.length > 0 && live)
 }
-pub(crate) fn typed_array_prevent_extensions_blocked(vm: &Vm, id: ObjectId) -> bool {
-    typed_array_integrity(vm, id).0
-}
+pub(crate) fn typed_array_prevent_extensions_blocked(vm: &Vm, id: ObjectId) -> bool { typed_array_integrity(vm, id).0 }
 fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal: bool) -> R<Value> {
     let Some(id) = target.as_object() else { return Ok(target) };
     if vm.heap.header(id).kind == ObjectKind::TypedArray {
