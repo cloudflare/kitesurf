@@ -228,6 +228,15 @@ fn member_assignment_fixes_object_local_before_global_rhs() {
     assert_eq!(run_ast(source).as_deref(), Ok("sundefinedundefined55"));
 }
 
+#[test]
+fn compound_member_assignment_converts_key_once_before_rhs() {
+    let source = "var log = ''; var o = { p: 1 }; \
+        var k = { toString: function () { log += 'k'; return 'p'; } }; \
+        o[k] += (log += 'r', 2); log + o.p";
+    assert_parity(source);
+    assert_eq!(run_ast(source).as_deref(), Ok("skr3"));
+}
+
 #[track_caller]
 fn assert_bails(source: &str) {
     let mut atoms = AtomTable::new();
