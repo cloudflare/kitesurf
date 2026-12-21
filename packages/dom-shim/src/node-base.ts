@@ -50,6 +50,7 @@ import {
   forgetNodeIds,
   adoptedWrapperIds,
   elemNs,
+  noteWasmNameHoldsPrefix,
   xmlOwned,
   elementOwnerIsHtml,
   hostIdToDoc,
@@ -374,7 +375,9 @@ function copyOneNodeAcross(
   if (!info) return null;
   try {
     if (info.nodeType === ELEMENT_NODE) {
-      const newId = destDom.createElement((info.nodeName || "DIV").toLowerCase());
+      const name = (info.nodeName || "DIV").toLowerCase();
+      const newId = destDom.createElement(name);
+      if (name !== info.localName.toLowerCase()) noteWasmNameHoldsPrefix();
       for (const a of parsedAttrs(sourceDom, sourceId)) {
         try {
           destDom.setAttribute(newId, a.name, a.value);

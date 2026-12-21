@@ -176,6 +176,9 @@ class FakeDom {
       scripts: [],
     };
   }
+  querySelectorInSubtree(): number {
+    return -1;
+  }
   querySelectorAllInSubtree(): number[] {
     return [];
   }

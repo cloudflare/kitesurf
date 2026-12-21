@@ -267,6 +267,72 @@ fn class_queries_match_stylo_through_every_handle_entry_point() {
 }
 
 #[test]
+fn subtree_first_match_heads_the_full_subtree_query() {
+    let dom = DomHandle::scripted(
+        &format!("<!DOCTYPE html><body>{NESTED_TEMPLATES}"),
+        "https://example.com/",
+    );
+    let host = element(&dom, "#a");
+    let shadow = dom.attach_shadow(host, "open");
+    assert!(shadow >= 0, "attach shadow");
+    let shadow = shadow as u32;
+    let inner = create_with_id(&dom, "p", "inner");
+    assert!(dom.append_child_node(shadow, inner));
+    let detached = create_with_id(&dom, "div", "detached");
+    let child = create_with_id(&dom, "p", "child");
+    assert!(dom.append_child_node(detached, child));
+
+    let first = |root: u32, selector: &str| {
+        let found = dom.query_selector_in_subtree(root, selector);
+        found.expect("query ok")
+    };
+    let template = element(&dom, "#t1");
+    let gone = u32::MAX;
+    let document = dom.document_node_id();
+    for root in [document, host, template, shadow, detached, child, gone] {
+        for selector in ["p", "b", "#p3", "p#p4, b", ":scope > p", "div p", ".none"] {
+            let all = dom.query_selector_all_in_subtree(root, selector);
+            let head = all.expect("query ok").first().copied().unwrap_or(-1);
+            assert_eq!(first(root, selector), head, "{selector} in {root}");
+        }
+    }
+    assert_eq!(first(shadow, "p"), inner as i32);
+    assert_eq!(first(detached, ":scope > p"), child as i32);
+    assert_eq!(first(host, "p"), element(&dom, "#p1") as i32);
+    assert_eq!(first(child, "p"), -1);
+    assert_eq!(first(gone, "p"), -1);
+}
+
+/// getElementsByTagName asks for `Foo,foo` and filters the answer, so the list must reach every
+/// element stored under either spelling, whatever its namespace.
+#[test]
+fn both_spellings_of_a_tag_reach_every_namespace() {
+    let html = "http://www.w3.org/1999/xhtml";
+    let svg = "http://www.w3.org/2000/svg";
+    let dom = page(r#"<div id="root"></div>"#);
+    let root = element(&dom, "#root");
+    for (namespace, name, id) in [
+        (html, "Foo", "html-upper"),
+        (html, "foo", "html-lower"),
+        (svg, "Foo", "svg-upper"),
+        ("", "Foo", "none-upper"),
+        ("", "foo", "none-lower"),
+        ("urn:x", "Foo", "custom-upper"),
+        ("urn:x", "x:foo", "custom-prefixed"),
+        (html, "food", "other"),
+    ] {
+        let node = dom.create_element_ns(namespace, name);
+        assert!(dom.set_attribute(node, "id", id));
+        assert!(dom.append_child_node(root, node));
+    }
+    let both = subtree_tag_ids(&dom, root, "Foo,foo");
+    assert_eq!(both.len(), 7, "{both:?}");
+    assert!(!both.contains(&"other".to_string()));
+    let lower = subtree_tag_ids(&dom, root, "foo");
+    assert_eq!(lower, ["html-lower", "none-lower", "custom-prefixed"]);
+}
+
+#[test]
 fn bare_tag_subtree_walk_stays_inside_detached_and_deep_roots() {
     const DEPTH: usize = 200;
     let dom = page(r#"<span id="attached"></span>"#);

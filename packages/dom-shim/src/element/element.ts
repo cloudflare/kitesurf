@@ -71,6 +71,8 @@ import { runIteratorPreRemove } from "../traversal.js";
 import {
   formState,
   elemNs,
+  noteWasmNameHoldsPrefix,
+  tagNameSelector,
   xmlOwned,
   classListCache,
   relListCache,
@@ -785,6 +787,7 @@ function resolveXmlFragmentNamespaces(root: NodeBase, includeRoot = false): void
     // explicitly undeclares it.
     const ns = declared === undefined ? HTML_NS : declared === "" ? null : declared;
     elemNs.set(step.id, { qname, ns, viaNS: true });
+    if (colon >= 0) noteWasmNameHoldsPrefix();
     if (ns !== HTML_NS || colon >= 0) fastpathMarkSpecial(step.id);
     pending.push({ restoreTo });
     for (const childId of dom.childIds(step.id)) pending.push({ id: childId });
@@ -2107,7 +2110,7 @@ class Element extends NodeBase implements Idl.Element {
     const qname = String(name);
     return makeHtmlCollection(() => {
       try {
-        const cand = Array.from<Element>(scopedQuerySelectorAll(id, "*"));
+        const cand = Array.from<Element>(scopedQuerySelectorAll(id, tagNameSelector(qname)));
         if (qname === "*") return cand;
         return filterByQualifiedName(cand, qname);
       } catch {
@@ -2122,7 +2125,7 @@ class Element extends NodeBase implements Idl.Element {
     const ln = String(localName);
     return makeHtmlCollection(() => {
       try {
-        const cand = Array.from<Element>(scopedQuerySelectorAll(id, "*"));
+        const cand = Array.from<Element>(scopedQuerySelectorAll(id, tagNameSelector(ln)));
         return cand.filter((el) => {
           const elNs = el.namespaceURI || null;
           if (ns !== "*" && elNs !== ns) return false;

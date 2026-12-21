@@ -1584,6 +1584,28 @@ impl DomHandle {
         }
     }
 
+    #[wasm_bindgen(js_name = "querySelectorInSubtree")]
+    pub fn query_selector_in_subtree(&self, root_id: u32, selector: &str) -> Result<i32, JsError> {
+        self.flush_slot_assignments();
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return Ok(-1),
+        };
+        let root = self
+            .resolve_node_id(root_id)
+            .filter(|id| doc.links(*id).is_some());
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| match root {
+            Some(root) => doc.query_selector(root, selector),
+            None => doc.try_parse_selector_list(selector).map(|_| None),
+        }));
+        match result {
+            Ok(Ok(Some(id))) => Ok(self.external_node_id_i32(id)),
+            Ok(Ok(None)) => Ok(-1),
+            Ok(Err(e)) => Err(JsError::new(&e)),
+            Err(_) => Ok(-1),
+        }
+    }
+
     #[wasm_bindgen(js_name = "matchesInSubtree")]
     pub fn matches_in_subtree(&self, node_id: u32, selector: &str) -> Result<bool, JsError> {
         self.matches_in_subtree_text(node_id, selector)
