@@ -772,40 +772,17 @@ fn flush_query_slots() -> Option<()> {
     })
 }
 
-// Document-rooted queries go through wave-dom's entry points, as the
-// shim's document methods do (dom.querySelector / querySelectorAll).
+// These take the selector text because wave-dom answers the common shapes without parsing them,
+// the same way dom.querySelector and dom.querySelectorAll do for the shim.
 #[inline(never)]
-fn query_first_in_doc(
-    doc: &Document,
-    internal: NodeId,
-    is_root: bool,
-    sel: &str,
-    list: Option<&SelectorList>,
-) -> Option<QueryOut<NodeId>> {
-    if is_root {
-        doc.query_selector(doc.root(), sel).ok().map(QueryOut::Node)
-    } else {
-        Some(QueryOut::Node(doc.query_selector_in_raw(internal, list?)))
-    }
+fn query_first_in_doc(doc: &Document, internal: NodeId, sel: &str) -> Option<QueryOut<NodeId>> {
+    doc.query_selector(internal, sel).ok().map(QueryOut::Node)
 }
 
 #[inline(never)]
-fn query_all_in_doc(
-    doc: &Document,
-    internal: NodeId,
-    is_root: bool,
-    sel: &str,
-    list: Option<&SelectorList>,
-) -> Option<QueryOut<NodeId>> {
-    if is_root {
-        doc.query_selector_all(doc.root(), sel)
-            .ok()
-            .map(QueryOut::Nodes)
-    } else {
-        Some(QueryOut::Nodes(
-            doc.query_selector_all_in_raw(internal, list?),
-        ))
-    }
+fn query_all_in_doc(doc: &Document, internal: NodeId, sel: &str) -> Option<QueryOut<NodeId>> {
+    let found = doc.query_selector_all(internal, sel).ok()?;
+    Some(QueryOut::Nodes(found))
 }
 
 #[inline(never)]
@@ -832,14 +809,13 @@ fn query_closest_in_doc(
 fn dispatch_query(
     doc: &Document,
     internal: NodeId,
-    is_root: bool,
     sel: &str,
     list: Option<&SelectorList>,
     q: Query,
 ) -> Option<QueryOut<NodeId>> {
     match q {
-        Query::First => query_first_in_doc(doc, internal, is_root, sel, list),
-        Query::All => query_all_in_doc(doc, internal, is_root, sel, list),
+        Query::First => query_first_in_doc(doc, internal, sel),
+        Query::All => query_all_in_doc(doc, internal, sel),
         Query::Matches => query_matches_in_doc(doc, internal, list),
         Query::Closest => query_closest_in_doc(doc, internal, list),
     }
@@ -855,16 +831,15 @@ fn run_query_in_doc(
     q: Query,
 ) -> Option<QueryOut<NodeId>> {
     doc.links(internal)?;
-    let is_root = internal == doc.root();
-    let root_parses = is_root && matches!(q, Query::First | Query::All);
-    let parsed = (!root_parses).then(|| doc.try_parse_selector_list(sel));
+    let takes_text = matches!(q, Query::First | Query::All);
+    let parsed = (!takes_text).then(|| doc.try_parse_selector_list(sel));
     let list = match parsed {
         Some(Ok(list)) => Some(list),
         Some(Err(_)) => return None,
         None => None,
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dispatch_query(doc, internal, is_root, sel, list.as_ref(), q)
+        dispatch_query(doc, internal, sel, list.as_ref(), q)
     }))
     .ok()
     .flatten()

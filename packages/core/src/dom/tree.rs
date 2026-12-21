@@ -73,97 +73,6 @@ fn push_children_rev(doc: &Document, parent: NodeId, stack: &mut Vec<NodeId>) {
     }
 }
 
-fn simple_ascii_tag_selector(selector: &str) -> Option<&str> {
-    let trimmed = selector.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
-    let bytes = trimmed.as_bytes();
-    let first = *bytes.first()?;
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return None;
-    }
-    if bytes[1..]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        Some(trimmed)
-    } else {
-        None
-    }
-}
-
-/// The contents fragment that Stylo's query traversal walks in place of a template's children,
-/// which it does only with scripting on.
-fn queried_template_contents(doc: &Document, el: &ElementData) -> Option<NodeId> {
-    if !el.ns.is_html() || el.local_name != local_name!("template") || !doc.scripting() {
-        return None;
-    }
-    el.template_contents()
-        .filter(|&contents| doc.links(contents).is_some())
-}
-
-fn query_selector_all_by_tag(doc: &Document, root: NodeId, tag: &str) -> Vec<NodeId> {
-    use wave_dom::flat_tree::skip_light_subtree;
-
-    if doc.links(root).is_none() {
-        return Vec::new();
-    }
-    let exact_atom = LocalName::from(tag);
-    // HTML elements match the lowercased tag, foreign (SVG/MathML) ones the exact case. A tag with
-    // no ASCII uppercase lowercases to itself, so one atom serves both without a second allocation.
-    let lower_atom = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
-        Some(LocalName::from(tag.to_ascii_lowercase().as_str()))
-    } else {
-        None
-    };
-    let html_atom = lower_atom.as_ref().unwrap_or(&exact_atom);
-    let mut boundary = doc
-        .element(root)
-        .and_then(|el| queried_template_contents(doc, el))
-        .unwrap_or(root);
-    // Contents fragments sit outside their template's child list, so each template the walk
-    // enters is kept with the boundary to restore once its contents end.
-    let mut entered: Vec<(NodeId, NodeId)> = Vec::new();
-    let mut next = doc.links(boundary).and_then(|links| links.first_child);
-    let mut out = Vec::new();
-    loop {
-        let Some(id) = next else {
-            let Some((template, outer)) = entered.pop() else {
-                break;
-            };
-            boundary = outer;
-            next = doc
-                .links(template)
-                .and_then(|links| skip_light_subtree(doc, boundary, links));
-            continue;
-        };
-        let Some(links) = doc.links(id) else {
-            break;
-        };
-        let mut contents = None;
-        if let Some(el) = doc.element(id) {
-            let target = if el.ns.is_html() {
-                html_atom
-            } else {
-                &exact_atom
-            };
-            if &el.local_name == target {
-                out.push(id);
-            }
-            contents = queried_template_contents(doc, el);
-        }
-        next = match contents {
-            Some(contents) => {
-                entered.push((id, boundary));
-                boundary = contents;
-                doc.links(contents).and_then(|links| links.first_child)
-            }
-            None => links
-                .first_child
-                .or_else(|| skip_light_subtree(doc, boundary, links)),
-        };
-    }
-    out
-}
-
 /// A budget error as JS, or null when the reply fits.
 fn budget_error_json(error: Option<SubtreeBudgetError>) -> Result<JsValue, JsError> {
     let Some(error) = error else {
@@ -1596,13 +1505,6 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Ok(Vec::new()),
         };
-        if let Some(tag) = simple_ascii_tag_selector(selector) {
-            let ids = query_selector_all_by_tag(&doc, doc.root(), tag);
-            return Ok(ids
-                .into_iter()
-                .map(|id| self.external_node_id_i32(id))
-                .collect());
-        }
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             doc.query_selector_all(doc.root(), selector)
         }));
@@ -1627,38 +1529,23 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Ok(Vec::new()),
         };
-        let simple_tag = simple_ascii_tag_selector(selector);
-        let selector_list = match simple_tag {
-            Some(_) => None,
-            None => Some(
-                doc.try_parse_selector_list(selector)
-                    .map_err(|e| JsError::new(&format!("{e}")))?,
-            ),
-        };
-        let Some(root) = self
+        let root = self
             .resolve_node_id(root_id)
-            .filter(|id| doc.links(*id).is_some())
-        else {
-            return Ok(Vec::new());
-        };
-        let results = if let Some(tag) = simple_tag {
-            query_selector_all_by_tag(&doc, root, tag)
-        } else {
-            let Some(selector_list) = selector_list.as_ref() else {
-                return Ok(Vec::new());
-            };
-            let matched = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                doc.query_selector_all_in_raw(root, selector_list)
-            }));
-            let Ok(results) = matched else {
-                return Ok(Vec::new());
-            };
-            results
-        };
-        Ok(results
-            .into_iter()
-            .map(|id| self.external_node_id_i32(id))
-            .collect())
+            .filter(|id| doc.links(*id).is_some());
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| match root {
+            Some(root) => doc.query_selector_all(root, selector),
+            // querySelectorAll throws for an invalid selector before it looks at the tree, so a
+            // root that is gone must still parse it rather than just match nothing.
+            None => doc.try_parse_selector_list(selector).map(|_| Vec::new()),
+        }));
+        match result {
+            Ok(Ok(ids)) => Ok(ids
+                .into_iter()
+                .map(|id| self.external_node_id_i32(id))
+                .collect()),
+            Ok(Err(e)) => Err(JsError::new(&e)),
+            Err(_) => Ok(Vec::new()),
+        }
     }
 
     #[wasm_bindgen(js_name = "matchesInSubtree")]

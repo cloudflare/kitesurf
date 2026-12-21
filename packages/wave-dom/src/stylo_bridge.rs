@@ -73,6 +73,7 @@ use crate::element::{
     ElementData, FormControlState, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_PART, EL_HAS_PRES_HINTS,
     EL_HAS_STYLE_ATTR, EL_IS_LINK,
 };
+use crate::simple_query::{is_plain_ident, SimpleQuery};
 use crate::{Damage, Document, NodeId, NodeKind, SelectorImpl, SelectorList};
 use crate::{NODE_STYLE_DESCENDANT_DIRTY, NODE_STYLE_DIRTY};
 
@@ -240,7 +241,7 @@ impl fmt::Debug for WaveNode<'_> {
     }
 }
 
-fn local_name_matches(doc: &Document, el: &ElementData, expected: &M5LocalName) -> bool {
+pub(crate) fn local_name_matches(doc: &Document, el: &ElementData, expected: &M5LocalName) -> bool {
     let stored: &str = &el.local_name;
     let expected: &str = expected;
     if doc.is_xml()
@@ -2159,14 +2160,8 @@ fn run_query_with_list<'a, Q: SelectorQuery<WaveNode<'a>>>(
     stylo_query_selector::<WaveNode<'a>, Q>(root, selector_list, results, MayUseInvalidation::No);
 }
 
-/// Lets `#ident` skip the selector parser; only ASCII identifiers qualify, so escapes, non-ASCII
-/// and anything CSS might reject, such as a leading digit or `-`, still meet the parser.
 fn plain_id_selector(selector: &str) -> Option<&str> {
-    let id = selector.strip_prefix('#')?;
-    let (&first, rest) = id.as_bytes().split_first()?;
-    let name = |&byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
-    let plain = (first.is_ascii_alphabetic() || first == b'_') && rest.iter().all(name);
-    plain.then_some(id)
+    selector.strip_prefix('#').filter(|&id| is_plain_ident(id))
 }
 
 /// The id of a lone `#id` selector, the shape Stylo's single-component fast path takes; a type,
@@ -2224,6 +2219,9 @@ pub fn query_selector(
             return Ok(found);
         }
     }
+    if let Some(query) = SimpleQuery::parse(doc, selector_str) {
+        return Ok(query.first(doc, scope));
+    }
     let selector_list = try_parse_selector_list(doc, selector_str)?;
     Ok(query_selector_in_raw(doc, scope, &selector_list))
 }
@@ -2234,6 +2232,9 @@ pub fn query_selector_all(
     scope: NodeId,
     selector_str: &str,
 ) -> Result<Vec<NodeId>, String> {
+    if let Some(query) = SimpleQuery::parse(doc, selector_str) {
+        return Ok(query.all(doc, scope));
+    }
     let selector_list = try_parse_selector_list(doc, selector_str)?;
     Ok(query_selector_all_in_raw(doc, scope, &selector_list))
 }

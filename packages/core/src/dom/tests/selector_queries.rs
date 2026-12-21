@@ -14,10 +14,12 @@ fn page(body: &str) -> DomHandle {
     )
 }
 
+/// What Stylo's walk matches. A parsed selector list never takes the direct walk that serves
+/// `tag`, `.class` and `tag.class` text, so this stays a reference for it.
 fn ids(dom: &DomHandle, selector: &str) -> Vec<String> {
     let doc = dom.doc.borrow();
-    doc.query_selector_all(doc.root(), selector)
-        .expect("query ok")
+    let list = doc.try_parse_selector_list(selector).expect("valid");
+    doc.query_selector_all_in_raw(doc.root(), &list)
         .into_iter()
         .map(|node| doc.attr(node, &local_name!("id")).unwrap_or("").into())
         .collect()
@@ -241,6 +243,27 @@ fn bare_tag_walk_enters_template_contents_only_with_scripting() {
     for selector in ["#p1", "#p2", "#t3"] {
         assert!(subtree(selector, "p").is_empty(), "{selector}");
     }
+}
+
+#[test]
+fn class_queries_match_stylo_through_every_handle_entry_point() {
+    let markup = concat!(
+        r#"<div id="a" class="k"><p id="b" class="x K"></p><p id="c" class="k"></p></div>"#,
+        r#"<p id="d" class="k"></p>"#,
+    );
+    let strict = page(markup);
+    let quirks = DomHandle::new(markup, "https://example.com/");
+    for dom in [&strict, &quirks] {
+        for selector in ["p", ".k", "p.k", "P.k", " .k\n", ".none"] {
+            let all = dom.query_selector_all(selector).expect("query ok");
+            let first = dom.query_selector(selector).expect("query ok");
+            assert_eq!(first, all.first().copied().unwrap_or(-1), "{selector}");
+            assert_eq!(id_attrs(dom, all), ids(dom, selector), "{selector}");
+        }
+    }
+    let within = |dom: &DomHandle| subtree_tag_ids(dom, element(dom, "#a"), "p.k");
+    assert_eq!(within(&strict), ["c"]);
+    assert_eq!(within(&quirks), ["b", "c"]);
 }
 
 #[test]
