@@ -118,6 +118,8 @@ struct Contribution {
     max_b: f32,
     inline_auto: bool,
     block_auto: bool,
+    zero_min_i: Option<f32>,
+    zero_min_b: Option<f32>,
 }
 struct Item {
     id: BoxId,
@@ -156,6 +158,7 @@ struct Laid {
     inline_last_baseline: f32,
     rel_x: f32,
     rel_y: f32,
+    auto_bm: bool,
 }
 struct SlotSearch {
     fixed_row: Option<usize>,
@@ -378,31 +381,29 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent
     )
     .then(|| ctx.measure_intrinsic(id, space));
-    let border_i = if let Some(content) = used_content_i {
+    let border_i = if let Some(sizes) = intrinsic_inline {
+        let avail_content =
+            used_content_i.map_or_else(|| (avail_i - margin_i - inset_i).max(0.0), |value| value);
+        let content = match width_value {
+            LengthPctAuto::MinContent => sizes.min_content,
+            LengthPctAuto::MaxContent => sizes.max_content,
+            LengthPctAuto::FitContent => {
+                sizes.max_content.min(avail_content).max(sizes.min_content)
+            }
+            _ => sizes.max_content,
+        };
+        container_size_forced(style, mode, Axis::Columns, basis, inset_i, content)
+    } else if let Some(content) = used_content_i {
         clamp_container_content(style, mode, Axis::Columns, basis, inset_i, content)
     } else {
-        match intrinsic_inline {
-            Some(sizes) => {
-                let avail_content = (avail_i - margin_i - inset_i).max(0.0);
-                let content = match width_value {
-                    LengthPctAuto::MinContent => sizes.min_content,
-                    LengthPctAuto::MaxContent => sizes.max_content,
-                    LengthPctAuto::FitContent => {
-                        sizes.max_content.min(avail_content).max(sizes.min_content)
-                    }
-                    _ => sizes.max_content,
-                };
-                container_size_forced(style, mode, Axis::Columns, basis, inset_i, content)
-            }
-            None => container_size(
-                style,
-                mode,
-                Axis::Columns,
-                basis,
-                inset_i,
-                (avail_i - margin_i).max(inset_i),
-            ),
-        }
+        container_size(
+            style,
+            mode,
+            Axis::Columns,
+            basis,
+            inset_i,
+            (avail_i - margin_i).max(inset_i),
+        )
     };
     if axis_value(style, mode, Axis::Columns)
         .resolve(basis)
@@ -1107,6 +1108,8 @@ fn contribution(
             max_b: logical_size.block + mb,
             inline_auto: width_auto,
             block_auto: height_auto,
+            zero_min_i: None,
+            zero_min_b: None,
         };
     }
     let b = s.border.map(|v| v.max(0.0));
@@ -1201,13 +1204,17 @@ fn contribution(
         .max(min_b);
     minb = clamp(minb, min_b, max_b);
     maxb = clamp(maxb.max(minb), min_b, max_b);
+    let edges_i = pb.inline_start + pb.inline_end + mi;
+    let edges_b = pb.block_start + pb.block_end + mb;
     Contribution {
-        min_i: minc + pb.inline_start + pb.inline_end + mi,
-        max_i: maxc + pb.inline_start + pb.inline_end + mi,
-        min_b: minb + pb.block_start + pb.block_end + mb,
-        max_b: maxb + pb.block_start + pb.block_end + mb,
+        min_i: minc + edges_i,
+        max_i: maxc + edges_i,
+        min_b: minb + edges_b,
+        max_b: maxb + edges_b,
         inline_auto: width_auto,
         block_auto: height_auto,
+        zero_min_i: (width_auto && axis_min(s, mode, Axis::Columns).is_auto()).then_some(edges_i),
+        zero_min_b: (height_auto && axis_min(s, mode, Axis::Rows).is_auto()).then_some(edges_b),
     }
 }
 
@@ -2163,11 +2170,20 @@ fn size_tracks(
             }
             let (min, max) = contribution_of(i, axis);
             let gaps = gap * (end - start - 1) as f32;
-            let required_min = (min - gaps).max(0.0);
-            let required_max = (max - gaps).max(0.0);
             let has_flex = tracks[start..end]
                 .iter()
                 .any(|t| matches!(t.max, Sizing::Fr(_)));
+            let zero = match axis {
+                Axis::Columns => i.contribution.zero_min_i,
+                Axis::Rows => i.contribution.zero_min_b,
+            };
+            let min_contrib = if has_flex && available.is_some() {
+                zero.unwrap_or(min)
+            } else {
+                min
+            };
+            let required_min = (min_contrib - gaps).max(0.0);
+            let required_max = (max - gaps).max(0.0);
             span_update(
                 &mut tracks[start..end],
                 required_min,
@@ -2996,6 +3012,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         inline_last_baseline: pb.inline_start + wi,
         rel_x,
         rel_y,
+        auto_bm: bc > 0,
     })
 }
 fn slice_line_names(names: &[Vec<String>], start: usize, span: usize) -> Vec<Vec<String>> {
@@ -3333,7 +3350,7 @@ fn container_baseline(ctx: &LayoutCtx<'_>, laid: &[Laid], last: bool) -> Option<
         let last_base = fragment.last_baseline().unwrap_or(first_base);
         let base = if last { last_base } else { first_base };
         let pos = fragment.border_rect.y + base;
-        if child.align_b == aligned {
+        if child.align_b == aligned && !child.auto_bm {
             aligned_pos = Some(aligned_pos.map_or(pos, |value| value.max(pos)));
         }
         if last {

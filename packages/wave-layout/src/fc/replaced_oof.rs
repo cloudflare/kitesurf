@@ -117,10 +117,27 @@ pub fn measure_replaced(
     } else {
         w
     };
+    let cyclic_percent = space.pct_inline.is_none()
+        && !meta.is_form_control
+        && has_percent_inline_size(style, space.writing_mode);
     IntrinsicSizes {
-        min_content: inline,
+        min_content: if cyclic_percent { 0.0 } else { inline },
         max_content: inline,
     }
+}
+
+fn has_percent_inline_size(style: &BoxStyle, mode: WritingMode) -> bool {
+    let (preferred, maximum) = if mode.is_vertical() {
+        (style.height, style.max_height)
+    } else {
+        (style.width, style.max_width)
+    };
+    is_percent_length(preferred) || is_percent_length(maximum)
+}
+
+fn is_percent_length(value: LengthPctAuto) -> bool {
+    matches!(value, LengthPctAuto::Percent(_))
+        || matches!(value, LengthPctAuto::Calc { pct, .. } if pct != 0.0)
 }
 
 /// Lay out a replaced element as a leaf fragment at the resolved border-box size.

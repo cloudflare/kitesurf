@@ -100,28 +100,21 @@ fn transform_about(t: Mat, ox: f32, oy: f32) -> Mat {
 }
 
 pub(crate) fn transform_local_rect(m: Mat, local: PhysicalRect) -> PhysicalRect {
-    let corners = [
-        (local.x, local.y),
-        (local.x + local.width, local.y),
-        (local.x + local.width, local.y + local.height),
-        (local.x, local.y + local.height),
-    ];
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for (x, y) in corners {
-        let (tx, ty) = mat_apply(m, x, y);
-        min_x = min_x.min(tx);
-        min_y = min_y.min(ty);
-        max_x = max_x.max(tx);
-        max_y = max_y.max(ty);
+    // Transform edge vectors separately from the origin so large translations
+    // do not erode width and height precision.
+    if m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 1.0 {
+        return rect(local.x + m[4], local.y + m[5], local.width, local.height);
     }
+    let (origin_x, origin_y) = mat_apply(m, local.x, local.y);
+    let edge_x = (m[0] * local.width, m[1] * local.width);
+    let edge_y = (m[2] * local.height, m[3] * local.height);
+    let min_x = origin_x + edge_x.0.min(0.0) + edge_y.0.min(0.0);
+    let min_y = origin_y + edge_x.1.min(0.0) + edge_y.1.min(0.0);
     rect(
         min_x,
         min_y,
-        (max_x - min_x).max(0.0),
-        (max_y - min_y).max(0.0),
+        edge_x.0.abs() + edge_y.0.abs(),
+        edge_x.1.abs() + edge_y.1.abs(),
     )
 }
 

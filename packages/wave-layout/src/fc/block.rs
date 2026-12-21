@@ -605,7 +605,8 @@ mod inner {
                 }
             };
             let oof_mark = self.ctx.oof_candidates.len();
-            let (fragment, intrinsic) = self.layout_float_box(child, kind, &space, content_width, pb_inline);
+            let orthogonal = style.writing_mode.is_vertical() != self.mode.is_vertical();
+            let (fragment, intrinsic) = self.layout_float_box(child, kind, &space, content_width, pb_inline, orthogonal);
             let physical_margin = logical_to_physical_margins(margins, self.mode, self.dir);
             self.ctx.fragments.set_margin(fragment, physical_margin);
             if let Some(fragment) = self.ctx.fragments.get_mut(fragment) {
@@ -652,13 +653,20 @@ mod inner {
             self.include_child(fragment, style.direction);
         }
 
-        fn layout_float_box(&mut self, child: BoxId, _kind: BoxKind, space: &ConstraintSpace, content_width: f32, pb_inline: f32) -> (FragmentId, IntrinsicSizes) {
+        fn layout_float_box(&mut self, child: BoxId, _kind: BoxKind, space: &ConstraintSpace, content_width: f32, pb_inline: f32, orthogonal: bool) -> (FragmentId, IntrinsicSizes) {
             let mut space = space.clone();
             let border_width = (content_width + pb_inline).max(0.0);
-            space.available.inline = border_width;
-            space.pct_inline = Some(border_width);
-            space.fixed_inline = Some(border_width);
-            space.used_inline = Some(content_width.max(0.0));
+            if orthogonal {
+                space.available.block = border_width;
+                space.pct_block = Some(border_width);
+                space.fixed_block = Some(border_width);
+                space.used_block = Some(content_width.max(0.0));
+            } else {
+                space.available.inline = border_width;
+                space.pct_inline = Some(border_width);
+                space.fixed_inline = Some(border_width);
+                space.used_inline = Some(content_width.max(0.0));
+            }
             layout_box_intrinsic(self.ctx, child, &space, self.exclusions)
         }
 

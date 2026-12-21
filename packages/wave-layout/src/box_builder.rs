@@ -741,24 +741,54 @@ impl Builder<'_> {
                 j += 1;
                 continue;
             }
-            if !matches!(self.box_kind(item), Some(BoxKind::TableCell)) {
+            if matches!(self.box_kind(item), Some(BoxKind::TableCell)) {
+                let row = self.alloc_anonymous(BoxKind::TableRow, style);
+                while j < items.len() {
+                    let cell = items[j];
+                    if self.is_collapsible_table_whitespace(cell) {
+                        j += 1;
+                        continue;
+                    }
+                    if !matches!(self.box_kind(cell), Some(BoxKind::TableCell)) {
+                        break;
+                    }
+                    self.tree.append_child(row, cell);
+                    j += 1;
+                }
+                self.tree.append_child(table, row);
+                continue;
+            }
+            if self.is_orphan_table_internal(item) {
                 self.tree.append_child(table, item);
                 j += 1;
                 continue;
             }
-            let row = self.alloc_anonymous(BoxKind::TableRow, style);
+            let start = j;
             while j < items.len() {
-                let cell = items[j];
-                if self.is_collapsible_table_whitespace(cell) {
+                let next = items[j];
+                if self.is_collapsible_table_whitespace(next) {
                     j += 1;
                     continue;
                 }
-                if !matches!(self.box_kind(cell), Some(BoxKind::TableCell)) {
+                if self.is_orphan_table_internal(next) {
                     break;
                 }
-                self.tree.append_child(row, cell);
                 j += 1;
             }
+            let run = self.trim_collapsible_table_whitespace(&items[start..j]);
+            if run.is_empty() {
+                continue;
+            }
+            let row = self.alloc_anonymous(BoxKind::TableRow, style);
+            let cell = self.alloc_anonymous(BoxKind::TableCell, style);
+            for &child in run {
+                self.inline_invalid_replaced(child);
+            }
+            let mut normalized = self.wrap_mixed_children(run.to_vec(), style);
+            for next in normalized.drain(..) {
+                self.tree.append_child(cell, next);
+            }
+            self.tree.append_child(row, cell);
             self.tree.append_child(table, row);
         }
     }
@@ -1042,9 +1072,16 @@ impl Builder<'_> {
         for piece in pieces {
             match piece {
                 ContentPiece::String(value) => out.push_str(value),
-                ContentPiece::Attr(name) => {
+                ContentPiece::Attr { name, fallback } => {
                     let attr = LocalName::from(name.as_str());
-                    out.push_str(self.doc.attr(node, &attr).unwrap_or(""));
+                    match self.doc.attr(node, &attr) {
+                        Some(value) => out.push_str(value),
+                        None => {
+                            if let Some(fallback) = fallback {
+                                out.push_str(fallback);
+                            }
+                        }
+                    }
                 }
                 ContentPiece::Counter { name, style } => {
                     out.push_str(&self.counters.format_counter(name, *style));
@@ -2160,7 +2197,7 @@ fn parse_css_attr_rules(doc: &Document, css: &str) -> Vec<AttrContentRule> {
         let has_attr = pieces.as_ref().is_some_and(|pieces| {
             pieces
                 .iter()
-                .any(|piece| matches!(piece, ContentPiece::Attr(_)))
+                .any(|piece| matches!(piece, ContentPiece::Attr { .. }))
         });
         for selector in selector_text.split(',') {
             if rules.len() >= MAX_FALLBACK_RULES {
@@ -2288,7 +2325,7 @@ fn parse_content_value(value: &str) -> Vec<ContentPiece> {
 
 fn function_piece(ident: &str, inner: &str) -> Option<ContentPiece> {
     match ident.to_ascii_lowercase().as_str() {
-        "attr" => Some(ContentPiece::Attr(inner.trim().to_string())),
+        "attr" => attr_piece(inner),
         "counter" => {
             let (name, style) = counter_args(inner)?;
             Some(ContentPiece::Counter { name, style })
@@ -2310,6 +2347,43 @@ fn function_piece(ident: &str, inner: &str) -> Option<ContentPiece> {
         }
         _ => None,
     }
+}
+
+fn attr_piece(inner: &str) -> Option<ContentPiece> {
+    let mut comma = None;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in inner.char_indices() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            ',' => {
+                comma = Some(index);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (name, fallback) = match comma {
+        Some(index) => (inner[..index].trim(), Some(unquote(&inner[index + 1..]))),
+        None => (inner.trim(), None),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(ContentPiece::Attr {
+        name: name.to_string(),
+        fallback,
+    })
 }
 
 fn counter_args(inner: &str) -> Option<(String, CounterStyleKind)> {
@@ -2481,6 +2555,22 @@ fn element_is_list_item(doc: &Document, node: NodeId) -> bool {
         .unwrap_or(false)
 }
 
+fn is_anonymous_table_box(kind: BoxKind) -> bool {
+    matches!(
+        kind,
+        BoxKind::Table
+            | BoxKind::TableRowGroup
+            | BoxKind::TableHeaderGroup
+            | BoxKind::TableFooterGroup
+            | BoxKind::TableRow
+            | BoxKind::TableCell
+            | BoxKind::TableColumn
+            | BoxKind::TableColumnGroup
+            | BoxKind::TableCaption
+            | BoxKind::AnonymousTableWrapper
+    )
+}
+
 pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) {
     tree.clear_computed_style_cache();
     if doc.has_shadow_roots() && shadow_boxes_stale(tree, doc) {
@@ -2491,9 +2581,9 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) {
         return;
     };
     let mut updates: Vec<(BoxId, StyleId)> = Vec::new();
-    let mut stack = vec![(root, false)];
+    let mut stack = vec![(root, false, false)];
     let mut rebuild = false;
-    while let Some((id, ancestor_dirty)) = stack.pop() {
+    while let Some((id, ancestor_dirty, dirty_subtree)) = stack.pop() {
         let Some(node) = tree.get(id) else {
             continue;
         };
@@ -2504,11 +2594,13 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) {
         let children: Vec<BoxId> = tree.children(id).collect();
         let mut descend = node_id.is_none();
         let mut child_dirty = ancestor_dirty;
+        let mut child_subtree = dirty_subtree;
         if let Some(nid) = node_id {
             let dirty = doc.is_layout_dirty(nid);
             let dirty_desc = doc.has_dirty_layout_descendants(nid);
             descend |= dirty || dirty_desc;
             child_dirty |= dirty;
+            child_subtree |= dirty || dirty_desc;
             let restyled = dirty || ancestor_dirty;
             if restyled
                 && (style_is_list_item(tree, style_id)
@@ -2530,9 +2622,16 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) {
                     updates.push((id, sid));
                 }
             }
+        } else if ancestor_dirty || (dirty_subtree && is_anonymous_table_box(kind)) {
+            rebuild = true;
+            break;
         }
         if descend {
-            stack.extend(children.into_iter().map(|child| (child, child_dirty)));
+            stack.extend(
+                children
+                    .into_iter()
+                    .map(|child| (child, child_dirty, child_subtree)),
+            );
         }
     }
     if rebuild {

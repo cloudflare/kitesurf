@@ -104,6 +104,10 @@ pub enum VerticalAlign {
     TextBottom,
     Length(f32),
     Percent(f32),
+    Calc {
+        px: f32,
+        pct: f32,
+    },
 }
 
 /// Bit flags packing boolean layout triggers on [`BoxStyle`].
@@ -291,7 +295,10 @@ pub enum FontFamilyEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentPiece {
     String(String),
-    Attr(String),
+    Attr {
+        name: String,
+        fallback: Option<String>,
+    },
     Counter {
         name: String,
         style: CounterStyleKind,
@@ -1308,6 +1315,11 @@ impl StyleHasher {
                 self.u8(9);
                 self.f32(pct);
             }
+            VerticalAlign::Calc { px, pct } => {
+                self.u8(10);
+                self.f32(px);
+                self.f32(pct);
+            }
         }
     }
 
@@ -1358,9 +1370,13 @@ impl StyleHasher {
                 self.u8(0);
                 self.str(value);
             }
-            ContentPiece::Attr(value) => {
+            ContentPiece::Attr { name, fallback } => {
                 self.u8(1);
-                self.str(value);
+                self.str(name);
+                self.bool(fallback.is_some());
+                if let Some(value) = fallback {
+                    self.str(value);
+                }
             }
             ContentPiece::Counter { name, style } => {
                 self.u8(2);
@@ -1942,7 +1958,8 @@ fn vertical_align(baseline: AlignmentBaseline, shift: &BaselineShift) -> Vertica
             LengthPct::Px(px) => VerticalAlign::Length(px),
             LengthPct::Percent(pct) => VerticalAlign::Percent(pct),
             LengthPct::Calc { px: 0.0, pct } => VerticalAlign::Percent(pct),
-            LengthPct::Calc { px, .. } => VerticalAlign::Length(px),
+            LengthPct::Calc { px, pct: 0.0 } => VerticalAlign::Length(px),
+            LengthPct::Calc { px, pct } => VerticalAlign::Calc { px, pct },
             LengthPct::MinConstPct { .. } | LengthPct::MaxConstPct { .. } => {
                 VerticalAlign::Length(0.0)
             }
@@ -2567,6 +2584,9 @@ fn flatten_track_list(list: &StyloTrackList) -> GridTrackList {
     let mut before = Vec::new();
     let mut auto: Option<(bool, Vec<TrackSize>, Vec<TrackSize>)> = None;
     for value in list.values.iter() {
+        if expanded_track_count(&before, &auto) >= MAX_EXPANDED_TRACKS {
+            break;
+        }
         match value {
             TrackListValue::TrackSize(size) => push_track(&mut before, &mut auto, track_size(size)),
             TrackListValue::TrackRepeat(repeat) => match repeat.count {
@@ -2578,6 +2598,9 @@ fn flatten_track_list(list: &StyloTrackList) -> GridTrackList {
                     expand_auto_repeat(&repeat.track_sizes, fit, &before, &mut auto);
                 }
             },
+        }
+        if expanded_track_count(&before, &auto) >= MAX_EXPANDED_TRACKS {
+            break;
         }
     }
     if let Some((auto_fit, repeated, after)) = auto {
@@ -2591,6 +2614,13 @@ fn flatten_track_list(list: &StyloTrackList) -> GridTrackList {
     GridTrackList::Tracks(before)
 }
 
+fn expanded_track_count(
+    before: &[TrackSize],
+    auto: &Option<(bool, Vec<TrackSize>, Vec<TrackSize>)>,
+) -> usize {
+    before.len() + auto.as_ref().map_or(0, |a| a.1.len() + a.2.len())
+}
+
 fn expand_repeat_count(
     track_sizes: &[StyloTrackSize<LengthPercentage>],
     count: i32,
@@ -2598,12 +2628,10 @@ fn expand_repeat_count(
     auto: &mut Option<(bool, Vec<TrackSize>, Vec<TrackSize>)>,
 ) {
     let count = count.clamp(0, MAX_REPEAT_TRACKS as i32) as usize;
-    for _ in 0..count {
+    'outer: for _ in 0..count {
         for size in track_sizes {
-            if before.len() + auto.as_ref().map_or(0, |a| a.1.len() + a.2.len())
-                >= MAX_EXPANDED_TRACKS
-            {
-                break;
+            if expanded_track_count(before, auto) >= MAX_EXPANDED_TRACKS {
+                break 'outer;
             }
             push_track(before, auto, track_size(size));
         }

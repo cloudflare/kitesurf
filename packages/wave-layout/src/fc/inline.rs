@@ -1787,11 +1787,13 @@ fn part_metrics(
     let metrics = font
         .and_then(|id| fonts.metrics(id, style.font_size))
         .unwrap_or_else(|| wave_text::fonts::FontRegistry::fallback_metrics(style.font_size));
-    let font_height = metrics.ascent + metrics.descent;
-    let normal = metrics.line_height_normal().round();
+    let ascent = metrics.ascent.round();
+    let descent = metrics.descent.round();
+    let normal = (ascent + descent + metrics.line_gap.round()).max(0.0);
     let line_height = style.line_height.unwrap_or(normal);
-    let lead = (line_height - font_height) * 0.5;
-    (metrics.ascent + lead, metrics.descent + lead, line_height)
+    let lead = ((line_height - (ascent + descent)) * 0.5).floor();
+    let over = ascent + lead;
+    (over, line_height - over, line_height)
 }
 #[inline]
 fn trim_end_ws_len(s: &str) -> usize {
@@ -3298,6 +3300,7 @@ fn vertical_shift(valign: VerticalAlign, ascent: f32, descent: f32, parent: Pare
         VerticalAlign::Super => -0.5 * (parent.ascent - parent.descent).max(0.0),
         VerticalAlign::Length(px) => -px,
         VerticalAlign::Percent(pct) => -pct * line_height,
+        VerticalAlign::Calc { px, pct } => -(px + pct * line_height),
         VerticalAlign::Middle => -parent.x_height * 0.5 - (descent - ascent) * 0.5,
         VerticalAlign::TextTop => ascent - parent.ascent,
         VerticalAlign::TextBottom => parent.descent - descent,
