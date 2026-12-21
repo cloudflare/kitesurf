@@ -227,6 +227,12 @@ impl V8HostCallbacks for V8Host {
         let shared = self.shared.clone();
         let (value_js, desc) = get_v8_property(vm, &shared, &target, &key_js)?;
         let info = prop_info(&shared, &value_js, &desc);
+        if info.is_fn && info.fn_slot != 0 && !self.is_global(slot) {
+            shared
+                .borrow_mut()
+                .method_receivers
+                .insert(info.fn_slot, target.clone());
+        }
         let value = v8_to_wind(vm, &shared, &value_js);
         Ok((value, info))
     }
@@ -320,7 +326,12 @@ impl V8HostCallbacks for V8Host {
             .clone()
             .dyn_into()
             .map_err(|_| type_error("host value is not callable"))?;
-        let this_js = wind_to_v8(vm, &self.shared, this);
+        let default_receiver = if this.is_undefined() {
+            self.shared.borrow().method_receivers.get(&fn_slot).cloned()
+        } else {
+            None
+        };
+        let this_js = default_receiver.unwrap_or_else(|| wind_to_v8(vm, &self.shared, this));
         let array = Array::new();
         for &arg in args {
             array.push(&wind_to_v8(vm, &self.shared, arg));
@@ -468,23 +479,10 @@ impl V8HostCallbacks for V8Host {
             Reflect::own_keys(&target)
         };
         let keys = keys.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))?;
-        let kept = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
-            let mut kept = Vec::new();
-            for index in 0..keys.length() {
-                let key = keys.get(index);
-                let enumerable = own_descriptor(&target, &key)
-                    .is_some_and(|desc| field_bool(&desc, "enumerable").unwrap_or(false));
-                if key.as_string().is_some() && enumerable {
-                    kept.push(key);
-                }
-            }
-            kept
-        };
         let shared = self.shared.clone();
-        let mut out = Vec::with_capacity(kept.len());
-        for key in kept {
-            out.push(v8_to_wind(vm, &shared, &key));
+        let mut out = Vec::with_capacity(keys.length() as usize);
+        for index in 0..keys.length() {
+            out.push(v8_to_wind(vm, &shared, &keys.get(index)));
         }
         Ok(HostOwnKeys {
             keys: out,

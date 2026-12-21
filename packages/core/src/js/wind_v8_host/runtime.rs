@@ -55,11 +55,26 @@ pub(crate) struct V8Runtime {
     cycle: CycleState,
 }
 
+/// Removes Wind's shadowing `queueMicrotask` binding so the V8 global resolves it.
+fn drop_wind_queue_microtask(vm: &mut Vm) {
+    let atom = vm.atoms.intern("queueMicrotask");
+    let Some(slot) = vm.global_index.remove(&atom) else {
+        return;
+    };
+    vm.globals.swap_remove(slot as usize);
+    if let Some(moved) = vm.globals.get(slot as usize) {
+        vm.global_index.insert(moved.atom, slot);
+    }
+}
+
 impl V8Runtime {
     fn new() -> Result<Self, RuntimeError> {
         let target: JsValue = js_sys::global().into();
         let page = build_realm(target)?;
-        with_active_vm(&page.shared, (), |vm| vm.pin_bootstrap_atoms());
+        with_active_vm(&page.shared, (), |vm| {
+            drop_wind_queue_microtask(vm);
+            vm.pin_bootstrap_atoms();
+        });
         Ok(Self {
             page,
             frames: HashMap::new(),
@@ -82,7 +97,10 @@ impl V8Runtime {
                 discard_parked_vm(&old.realm.shared);
             }
             let realm = build_realm(window.clone())?;
-            with_active_vm(&realm.shared, (), |vm| vm.pin_bootstrap_atoms());
+            with_active_vm(&realm.shared, (), |vm| {
+                drop_wind_queue_microtask(vm);
+                vm.pin_bootstrap_atoms();
+            });
             self.frames.insert(
                 frame_id.to_owned(),
                 FrameRealm {

@@ -31,7 +31,7 @@ pub(crate) fn global_value(vm: &mut Vm, name: &str) -> Option<Value> {
     vm.global_binding(atom).map(|binding| binding.value)
 }
 
-fn prop_named(
+pub(super) fn prop_named(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
@@ -39,6 +39,62 @@ fn prop_named(
 ) -> Option<Value> {
     let atom = vm.atoms.intern(name);
     get_property(vm, host, target, atom).ok()
+}
+
+fn v8_global_proto(name: &str) -> Option<JsValue> {
+    let global = js_sys::global();
+    let ctor = Reflect::get(&global, &JsValue::from_str(name)).ok()?;
+    let proto = Reflect::get(&ctor, &JsValue::from_str("prototype")).ok()?;
+    proto.is_object().then_some(proto)
+}
+
+fn wind_intrinsic_to_v8(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shared: &SharedRef,
+    value: Value,
+    id: ObjectId,
+) -> Option<JsValue> {
+    let (object_proto, array_proto, function_proto, error_proto) = {
+        let state = shared.borrow();
+        (
+            state.v8_object_proto.clone(),
+            state.v8_array_proto.clone(),
+            state.v8_function_proto.clone(),
+            state.v8_error_proto.clone(),
+        )
+    };
+    if vm.intrinsics.object_proto == Some(id) {
+        return Some(object_proto);
+    }
+    if vm.intrinsics.array_proto == Some(id) {
+        return Some(array_proto);
+    }
+    if vm.intrinsics.function_proto == Some(id) {
+        return Some(function_proto);
+    }
+    if vm.intrinsics.error_proto == Some(id) {
+        return Some(error_proto);
+    }
+    if vm.intrinsics.regexp_proto == Some(id) {
+        return v8_global_proto("RegExp");
+    }
+    if vm.heap.header(id).flags & wind::heap::FLAG_IS_PROTO == 0 {
+        return None;
+    }
+    let proto_atom = vm.atoms.intern("prototype");
+    for name in ["Map", "Set", "Date", "Promise"] {
+        let Some(ctor) = global_value(vm, name) else {
+            continue;
+        };
+        let Some(proto) = get_property(vm, host, ctor, proto_atom).ok() else {
+            continue;
+        };
+        if proto.to_bits() == value.to_bits() {
+            return v8_global_proto(name);
+        }
+    }
+    None
 }
 
 fn utf16_to_v8(units: &[u16]) -> JsValue {
@@ -528,6 +584,10 @@ pub(super) fn wind_to_v8_in(
         return stored.unwrap_or(JsValue::UNDEFINED);
     }
     let kind = header.kind;
+    if kind == wind::heap::ObjectKind::Date {
+        let ms = f64::from_bits(vm.heap.header(id).payload);
+        return js_sys::Date::new(&JsValue::from_f64(ms)).into();
+    }
     let bytes = matches!(
         kind,
         wind::heap::ObjectKind::ArrayBuffer | wind::heap::ObjectKind::TypedArray
@@ -537,10 +597,13 @@ pub(super) fn wind_to_v8_in(
             return converted;
         }
     }
+    if let Some(intrinsic) = wind_intrinsic_to_v8(vm, host, shared, value, id) {
+        return intrinsic;
+    }
     proxy_for_value(vm, host, shared, value, kind)
 }
 
-fn function_has_prototype(
+pub(super) fn function_has_prototype(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     shared: &SharedRef,
@@ -604,14 +667,22 @@ fn proxy_target_value(
     }
 }
 
-fn make_closure<F>(f: F) -> JsValue
+pub(super) fn make_closure<F>(f: F) -> JsValue
 where
     F: Fn(JsValue, JsValue, JsValue) -> JsValue + 'static,
 {
     Closure::<dyn Fn(JsValue, JsValue, JsValue) -> JsValue>::own_aborting(f).into_js_value()
 }
 
-fn make_fallible_closure<F>(f: F) -> JsValue
+fn make_closure4<F>(f: F) -> JsValue
+where
+    F: Fn(JsValue, JsValue, JsValue, JsValue) -> JsValue + 'static,
+{
+    Closure::<dyn Fn(JsValue, JsValue, JsValue, JsValue) -> JsValue>::own_aborting(f)
+        .into_js_value()
+}
+
+pub(super) fn make_fallible_closure<F>(f: F) -> JsValue
 where
     F: Fn(JsValue, JsValue, JsValue) -> Result<JsValue, JsValue> + 'static,
 {
@@ -619,7 +690,7 @@ where
         .into_js_value()
 }
 
-fn make_closure2<F>(f: F) -> JsValue
+pub(super) fn make_closure2<F>(f: F) -> JsValue
 where
     F: Fn(JsValue, JsValue) -> JsValue + 'static,
 {
@@ -633,7 +704,7 @@ where
     Closure::<dyn Fn(JsValue) -> JsValue>::own_aborting(f).into_js_value()
 }
 
-fn set_trap(handler: &Object, name: &str, trap: &JsValue) {
+pub(super) fn set_trap(handler: &Object, name: &str, trap: &JsValue) {
     let _ = Reflect::set(handler, &JsValue::from_str(name), trap);
 }
 
@@ -643,9 +714,9 @@ fn ensure_proxy_handler(shared: &SharedRef) -> JsValue {
     }
     let handler = Object::new();
     let s = shared.clone();
-    let get = make_closure(move |t, k, _r| proxy_get(&s, &t, &k));
+    let get = make_closure(move |t, k, r| proxy_get(&s, &t, &k, &r));
     let s = shared.clone();
-    let set = make_closure(move |t, k, v| proxy_set(&s, &t, &k, &v));
+    let set = make_closure4(move |t, k, v, r| proxy_set(&s, &t, &k, &v, &r));
     let s = shared.clone();
     let has = make_closure2(move |t, k| proxy_traps::proxy_has(&s, &t, &k));
     let s = shared.clone();
@@ -715,7 +786,7 @@ fn v8_intrinsic_constructor(vm: &Vm, value: Value) -> Option<JsValue> {
     candidate.is_function().then_some(candidate)
 }
 
-fn ensure_closure_meta(
+pub(super) fn ensure_closure_meta(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
@@ -735,7 +806,7 @@ fn ensure_closure_meta(
     let _ = wind::vm::define_own_property(vm, host, value, key_wind, &PropDesc::default());
 }
 
-fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue) -> JsValue {
+fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue, receiver: &JsValue) -> JsValue {
     let Some(value) = proxy_value_for_target(shared, target) else {
         return JsValue::UNDEFINED;
     };
@@ -743,18 +814,34 @@ fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue) -> JsValue {
     crate::js::wind_v8_host::handles::with_active_vm(shared, JsValue::UNDEFINED, |vm| {
         let mut host = nested_host(shared.clone());
         let key_wind = key_to_wind(vm, &mut host, shared, key);
+        let receiver_wind = v8_to_wind_in(vm, &mut host, shared, receiver, 0);
         ensure_closure_meta(vm, &mut host, value, key, key_wind);
-        let out = get_element(vm, &mut host, value, key_wind).unwrap_or(Value::UNDEFINED);
+        let out = if receiver_wind.to_bits() == value.to_bits() {
+            get_element(vm, &mut host, value, key_wind).unwrap_or(Value::UNDEFINED)
+        } else {
+            proxy_traps::reflect_call(vm, &mut host, "get", &[value, key_wind, receiver_wind])
+                .unwrap_or(Value::UNDEFINED)
+        };
         if constructor_key {
             if let Some(intrinsic) = v8_intrinsic_constructor(vm, out) {
                 return intrinsic;
             }
+            return wind_to_v8_in(vm, &mut host, shared, out, 0);
+        }
+        if proxy_traps::is_wind_callable(vm, out) {
+            return proxy_traps::bound_method(vm, &mut host, shared, value, out, target);
         }
         wind_to_v8_in(vm, &mut host, shared, out, 0)
     })
 }
 
-fn proxy_set(shared: &SharedRef, target: &JsValue, key: &JsValue, val: &JsValue) -> JsValue {
+fn proxy_set(
+    shared: &SharedRef,
+    target: &JsValue,
+    key: &JsValue,
+    val: &JsValue,
+    receiver: &JsValue,
+) -> JsValue {
     let Some(value) = proxy_value_for_target(shared, target) else {
         return JsValue::FALSE;
     };
@@ -762,7 +849,19 @@ fn proxy_set(shared: &SharedRef, target: &JsValue, key: &JsValue, val: &JsValue)
         let mut host = nested_host(shared.clone());
         let key_wind = key_to_wind(vm, &mut host, shared, key);
         let val_wind = v8_to_wind_in(vm, &mut host, shared, val, 0);
-        let ok = set_element(vm, &mut host, value, key_wind, val_wind, false).unwrap_or(false);
+        let receiver_wind = v8_to_wind_in(vm, &mut host, shared, receiver, 0);
+        let ok = if receiver_wind.to_bits() == value.to_bits() {
+            set_element(vm, &mut host, value, key_wind, val_wind, false).unwrap_or(false)
+        } else {
+            proxy_traps::reflect_call(
+                vm,
+                &mut host,
+                "set",
+                &[value, key_wind, val_wind, receiver_wind],
+            )
+            .and_then(|result| result.as_bool())
+            .unwrap_or(false)
+        };
         JsValue::from_bool(ok)
     })
 }
@@ -818,7 +917,7 @@ fn proxy_get_proto(shared: &SharedRef, target: &JsValue) -> JsValue {
     })
 }
 
-fn convert_args(
+pub(super) fn convert_args(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     shared: &SharedRef,

@@ -89,6 +89,7 @@ pub(crate) struct Shared {
     finalizer: Option<Finalizer>,
     pub wind_sym_to_v8: HashMap<u32, JsValue>,
     pub v8_sym_to_wind: js_sys::Map<JsValue, JsValue>,
+    pub method_receivers: HashMap<u32, JsValue>,
     pub v8_pins: u64,
     pub boa_pins: u64,
     pub released_v8: u64,
@@ -222,6 +223,7 @@ impl Shared {
             finalizer: None,
             wind_sym_to_v8: HashMap::new(),
             v8_sym_to_wind: js_sys::Map::new_typed(),
+            method_receivers: HashMap::new(),
             v8_pins: 0,
             boa_pins: 0,
             released_v8: 0,
@@ -319,6 +321,7 @@ impl Shared {
         if slot == 0 || slot >= self.entries.len() {
             return;
         }
+        self.method_receivers.remove(&raw);
         if let Some(entry) = self.entries[slot].take() {
             if entry.value.is_object() || entry.value.is_function() {
                 self.objects.delete(&entry.value);
