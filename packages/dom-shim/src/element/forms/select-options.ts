@@ -5,11 +5,9 @@
 // Resolves option lists and selectedness for select controls.
 
 import { dom, isElementNode } from "../../state.js";
-import { TEXT_NODE } from "../../constants.js";
 import { SelectednessWeakMap, optionSelected, selectednessWrites } from "../../registries.js";
 import { getInternalState } from "../../internal-state.js";
 import { bumpMutationSeq } from "../../mutations/seq.js";
-import { dropUnwrappedSubtrees } from "../../node-base.js";
 import { isHtmlTag } from "../html-tag.js";
 import type { Element } from "../element.js";
 import type { HTMLOptionElement, HTMLSelectElement } from "./select.js";
@@ -98,19 +96,8 @@ function resyncSelectLabel(select: Element | null): void {
   chosen = selectedOptionsOf(select, opts)[0] ?? null;
   if (!chosen && opts.length > 0) chosen = opts[0];
   const text = chosen ? chosen.textContent || "" : null;
-  let removedLabelId = -1;
-  if (!text) {
-    const ids = Array.from<number>(dom.childIds(select._id));
-    const lastId = ids.at(-1);
-    if (lastId !== undefined) {
-      try {
-        if (dom.nodeInfo(lastId)?.nodeType === TEXT_NODE) removedLabelId = lastId;
-      } catch {}
-    }
-  }
   try {
     dom.setSelectLabel(select._id, text);
-    if (removedLabelId >= 0) dropUnwrappedSubtrees([removedLabelId]);
     bumpMutationSeq();
   } catch {}
 }

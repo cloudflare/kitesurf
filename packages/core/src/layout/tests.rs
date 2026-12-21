@@ -59,6 +59,7 @@ mod quirks_layout;
 mod radar_grid_repro;
 mod rehomed_reach;
 mod scroll_table_client_box;
+mod select_label;
 mod sticky_reset;
 mod sticky_table;
 mod stylo_extraction;

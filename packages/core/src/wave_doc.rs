@@ -319,33 +319,12 @@ impl WaveDoc {
         doc.net_provider = Some(net_provider);
         doc.pending_redraw = pending_redraw;
         doc.dims_only_images = dims_only_images;
-        doc.sync_parse_select_labels();
         doc
     }
 
-    /// Update the closed-select label and its synthetic DOM text child.
+    /// Update the label that a closed select paints.
     pub fn set_select_label(&mut self, node: NodeId, text: Option<&str>) {
         self.dom.set_select_label(node, text);
-        write_select_label_child(&mut self.dom, node, text);
-    }
-
-    fn sync_parse_select_labels(&mut self) {
-        let mut selects: Vec<NodeId> = self
-            .dom
-            .iter_nodes()
-            .filter_map(|(id, links)| {
-                if links.kind != NodeKind::Element {
-                    return None;
-                }
-                let el = self.dom.element(id)?;
-                (el.ns.is_html() && &*el.local_name == "select").then_some(id)
-            })
-            .collect();
-        selects.sort_unstable();
-        for select in selects {
-            let text = parse_select_label(&self.dom, select);
-            write_select_label_child(&mut self.dom, select, text.as_deref());
-        }
     }
 
     /// Append `child` and scan any resources that became connected.
@@ -3745,90 +3724,6 @@ fn looks_like_svg(url: &str, bytes: &[u8]) -> bool {
 
 fn rgba_fits((width, height): (u32, u32), max_rgba_bytes: u64) -> bool {
     u128::from(width) * u128::from(height) * 4 <= u128::from(max_rgba_bytes)
-}
-
-/// Resolve the parse-time label of a select from its option attributes.
-fn parse_select_label(doc: &Document, select: NodeId) -> Option<String> {
-    let multiple = doc.attr(select, &local_name!("multiple")).is_some();
-    let display_size = doc
-        .attr(select, &local_name!("size"))
-        .and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0);
-    let mut chosen = None;
-    let mut first_option = None;
-    let mut first_enabled = None;
-    let mut pending: Vec<(NodeId, bool)> = doc
-        .children(select)
-        .into_iter()
-        .rev()
-        .map(|id| (id, false))
-        .collect();
-    while let Some((child, disabled_group)) = pending.pop() {
-        let Some(el) = doc.element(child) else {
-            continue;
-        };
-        if !el.ns.is_html() {
-            continue;
-        }
-        match &*el.local_name {
-            "option" => {
-                if first_option.is_none() {
-                    first_option = Some(child);
-                }
-                let disabled =
-                    disabled_group || doc.attr(child, &local_name!("disabled")).is_some();
-                if !disabled && first_enabled.is_none() {
-                    first_enabled = Some(child);
-                }
-                let selected = doc.attr(child, &local_name!("selected")).is_some();
-                if selected && (!multiple || chosen.is_none()) {
-                    chosen = Some(child);
-                }
-            }
-            "optgroup" => {
-                let group_disabled =
-                    disabled_group || doc.attr(child, &local_name!("disabled")).is_some();
-                pending.extend(
-                    doc.children(child)
-                        .into_iter()
-                        .rev()
-                        .map(|id| (id, group_disabled)),
-                );
-            }
-            _ => {}
-        }
-    }
-    let default_option = if !multiple && display_size <= 1 {
-        first_enabled
-    } else {
-        None
-    };
-    let option = chosen.or(default_option).or(first_option)?;
-    Some(doc.text_content(option))
-}
-
-fn write_select_label_child(doc: &mut Document, select: NodeId, text: Option<&str>) {
-    let is_select = doc
-        .element(select)
-        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "select");
-    if !is_select {
-        return;
-    }
-    let existing = doc.last_child(select).filter(|&id| doc.is_text_node(id));
-    let normalized = text.filter(|value| !value.is_empty());
-    match (existing, normalized) {
-        (Some(id), Some(value)) => {
-            doc.set_text(id, value);
-        }
-        (Some(id), None) => {
-            doc.detach_node(id);
-        }
-        (None, Some(value)) => {
-            let id = doc.create_text(value);
-            doc.append_child(select, id);
-        }
-        (None, None) => {}
-    }
 }
 
 fn blank_raster((width, height): (u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
