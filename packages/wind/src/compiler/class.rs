@@ -92,10 +92,10 @@ impl<'a> Compiler<'a> {
                 }
                 ClassElementAst::Method {
                     key: PropKey::Private(atom),
-                    kind: MethodKind::Method,
+                    kind,
                     is_static: false,
-                    func,
-                } => {
+                    func: _,
+                } if *kind != MethodKind::Constructor => {
                     let binding = self.intern_hidden(class_id, "pm", idx);
                     let (reg, wide) = self.alloc_local_slot(span)?;
                     match wide {
@@ -109,14 +109,10 @@ impl<'a> Compiler<'a> {
                         None => self.emit_undefined(reg, span),
                     }
                     self.bind_local_slot(binding, BindingKind::Var, reg, wide, 0, false, false)?;
-                    let name_text = format!("#{}", self.atoms.resolve(*atom).unwrap_or(""));
-                    let name = self.atoms.intern(&name_text);
-                    let length = self.function_length(self.arena.functions[func.0 as usize].params);
                     instance_private_methods.push(PrivateMethodInit {
                         key: *atom,
                         binding,
-                        name,
-                        length,
+                        kind: *kind,
                     });
                 }
                 ClassElementAst::Field {
@@ -319,31 +315,24 @@ impl<'a> Compiler<'a> {
                 let mark = self.temp_mark();
                 let value = self.alloc_temp(span)?;
                 let child_id = self.compile_child_function(func, self.cur, ChunkFlags::METHOD)?;
-                let needs_binding =
-                    matches!((prop_key, kind), (PropKey::Private(_), MethodKind::Method))
-                        && self.chunk_uses_private_env(child_id);
                 let child_idx = self.push_child_chunk(child_id)?;
                 let result = (|| {
                     self.emit_ext(ExtOp::NewClosure, value as u16, child_idx as u32, span);
                     self.emit_ext(ExtOp::SetHomeObject, value as u16, target as u32, span);
-                    let (PropKey::Private(raw_atom), MethodKind::Method) = (prop_key, kind) else {
+                    if let PropKey::Private(raw_atom) = prop_key {
+                        let params = self.arena.functions[func.0 as usize].params;
+                        let length = self.function_length(params);
                         self.apply_method_metadata(field_key, kind, value, span)?;
-                        return self.define_member_key(target, field_key, kind, value, span);
-                    };
-                    if needs_binding && !is_static {
+                        self.apply_length(value, length, span)?;
+                        if is_static {
+                            let mode = crate::compiler::private_names::private_member_mode(kind);
+                            return self.emit_private_define(class, raw_atom, value, mode, span);
+                        }
                         let binding = self.intern_hidden(class_id, "pm", idx);
                         return self.store_name_reg(binding, value, span);
                     }
-                    if needs_binding {
-                        let bound = self.alloc_temp(span)?;
-                        self.emit_bind_receiver(bound, value, class, span)?;
-                        let params = self.arena.functions[func.0 as usize].params;
-                        self.apply_length(bound, self.function_length(params), span)?;
-                        self.apply_method_metadata(field_key, kind, bound, span)?;
-                        return self.define_private_readonly_prop(class, raw_atom, bound, span);
-                    }
                     self.apply_method_metadata(field_key, kind, value, span)?;
-                    self.define_private_readonly_prop(target, raw_atom, value, span)
+                    self.define_member_key(target, field_key, kind, value, span)
                 })();
                 self.free_temps(mark);
                 result?;
@@ -529,30 +518,12 @@ impl<'a> Compiler<'a> {
                 let mark = self.temp_mark();
                 let value_reg = self.alloc_temp(span)?;
                 let this_reg = self.alloc_temp(span)?;
-                let bound_reg = self.alloc_temp(span)?;
+                let mode = crate::compiler::private_names::private_member_mode(init.kind);
                 let result = self
                     .load_name_to(init.binding, value_reg, span)
+                    .and_then(|_| self.emit_this(this_reg, span))
                     .and_then(|_| {
-                        let skip = self.new_label();
-                        let undef = self.alloc_temp(span)?;
-                        let cmp = self.alloc_temp(span)?;
-                        self.emit_undefined(undef, span);
-                        self.emit_abc(Opcode::StrictEq, cmp, value_reg, undef, span);
-                        self.emit_jmp_if_true_label(cmp, skip, span);
-                        let bound = self
-                            .emit_this(this_reg, span)
-                            .and_then(|_| {
-                                self.emit_bind_receiver(bound_reg, value_reg, this_reg, span)
-                            })
-                            .and_then(|_| self.apply_name_atom(bound_reg, init.name, span))
-                            .and_then(|_| self.apply_length(bound_reg, init.length, span))
-                            .and_then(|_| {
-                                self.define_private_readonly_prop(
-                                    this_reg, init.key, bound_reg, span,
-                                )
-                            });
-                        self.bind_label(skip);
-                        bound
+                        self.emit_private_define(this_reg, init.key, value_reg, mode, span)
                     });
                 self.free_temps(mark);
                 result?;

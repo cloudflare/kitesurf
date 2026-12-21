@@ -10,6 +10,7 @@ mod boa_cases;
 mod completion;
 mod features;
 mod new_target;
+mod private_names;
 mod super_home;
 mod updates;
 mod wide_local_calls;

@@ -45,33 +45,7 @@ pub(super) fn own_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Entry> {
     Some((s.flags, v, Value::UNDEFINED))
 }
 pub(super) fn find_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<ObjectId> {
-    let h = vm.heap.header(id);
-    if own_private(vm, id, atom).is_some() {
-        return Some(id);
-    }
-    if h.kind == ObjectKind::Closure || h.shape == ShapeId::PROXY {
-        return None;
-    }
-    let mut cur = if h.kind == ObjectKind::Proxy {
-        let p = vm.heap.proxies.get_raw(h.payload as u32)?;
-        if p.revoked {
-            return None;
-        }
-        vm.heap.header(p.target.as_object()?).proto
-    } else {
-        h.proto
-    };
-    while let Some(o) = cur {
-        if own_private(vm, o, atom).is_some() {
-            return Some(o);
-        }
-        let n = vm.heap.header(o);
-        if n.kind == ObjectKind::Closure || n.kind == ObjectKind::Proxy {
-            break;
-        }
-        cur = n.proto;
-    }
-    None
+    own_private(vm, id, atom).map(|_| id)
 }
 pub(super) fn find_hidden(vm: &Vm, id: ObjectId, atom: Atom) -> Option<ObjectId> {
     let mut cur = Some(id);

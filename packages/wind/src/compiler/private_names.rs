@@ -9,8 +9,16 @@ use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::BindingKind;
 use crate::error::{ErrorKind, Span};
-use crate::parser::ast::{ClassElementAst, ClassId, PropKey, Range};
+use crate::parser::ast::{ClassElementAst, ClassId, MethodKind, PropKey, Range};
 use crate::parser::PError as JsError;
+
+pub(crate) fn private_member_mode(kind: MethodKind) -> u8 {
+    match kind {
+        MethodKind::Method | MethodKind::Constructor => 1,
+        MethodKind::Get => 2,
+        MethodKind::Set => 3,
+    }
+}
 
 impl<'a> Compiler<'a> {
     pub(crate) fn declare_private_names(

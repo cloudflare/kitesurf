@@ -371,6 +371,32 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    pub(super) fn emit_private_method_call(
+        &mut self,
+        dst: u8,
+        object: ExprId,
+        raw: Atom,
+        args: Range,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let arena = self.arena;
+        let arg_ids = arena.expr_items(args);
+        let argc = arg_ids.len() as u16;
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(2 + argc, span)?;
+        self.compile_expr_to(object, base + 1)?;
+        self.emit_private_get(base, base + 1, raw, span)?;
+        for (index, &arg) in arg_ids.iter().enumerate() {
+            self.compile_expr_to(arg, base + 2 + index as u8)?;
+        }
+        self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
+        if base != dst {
+            self.emit_mov(dst, base, span);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
     pub(super) fn emit_import_call(
         &mut self,
         dst: u8,

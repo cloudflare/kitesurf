@@ -86,12 +86,6 @@ pub(crate) fn get_private(vm: &mut Vm, host: Host<'_>, recv: Value, atom: Atom) 
 }
 pub(crate) fn set_private(vm: &mut Vm, host: Host<'_>, t: Value, a: Atom, v: Value) -> R<bool> {
     let no_brand = "Cannot write private member to an object whose class did not declare it";
-    let init = t
-        .as_object()
-        .filter(|&id| find_private(vm, id, a).is_none() && is_static_field_init(vm, id));
-    if let Some(id) = init {
-        return def_private(vm, id, a, v, PropertyFlags::DEFAULT);
-    }
     let (owner, (flags, _, setter)) = private_owner(vm, t, a, no_brand)?;
     if flags.is_accessor() {
         if !property::is_callable(vm, setter) {
@@ -139,6 +133,10 @@ pub(crate) fn def_accessor(vm: &mut Vm, id: ObjectId, a: Atom, g: Value, s: Valu
         if !flags.is_accessor() {
             return fail("Cannot redefine private member as an accessor");
         }
+        let twice = |new: Value, old: Value| !new.is_undefined() && !old.is_undefined();
+        if twice(g, old_get) || twice(s, old_set) {
+            return fail("Cannot initialize private member twice on the same object");
+        }
         let (g, s) = (pick(g, old_get), pick(s, old_set));
         property_cold::private_dict_mut(vm, id)?.insert(a, PropertyFlags::ACCESSOR, g, s);
         return Ok(true);
@@ -149,17 +147,6 @@ pub(crate) fn def_accessor(vm: &mut Vm, id: ObjectId, a: Atom, g: Value, s: Valu
     property_cold::private_dict_mut(vm, id)?.insert(a, PropertyFlags::ACCESSOR, g, s);
     property::bump_proto_if_needed(vm, id);
     Ok(true)
-}
-fn is_static_field_init(vm: &Vm, id: ObjectId) -> bool {
-    let h = vm.heap.header(id);
-    if h.kind != ObjectKind::Closure || h.flags & FLAG_CTOR == 0 {
-        return false;
-    }
-    let Some(frame) = vm.frames.last().copied() else {
-        return true;
-    };
-    let fh = vm.heap.header(frame.closure);
-    fh.flags & FLAG_CTOR == 0 && !closure_flags(vm, fh).is_some_and(|f| f.0 & CTOR_FLAGS != 0)
 }
 pub(crate) fn closure_is_constructor(vm: &Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);

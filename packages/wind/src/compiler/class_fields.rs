@@ -15,7 +15,7 @@ use crate::shape::PropertyFlags;
 use crate::value::ChunkId;
 
 use super::class_fields_patch::{
-    hidden_field_load, insert_fields_after_super, instruction_width, prepend_code, push_chunk_atom,
+    hidden_field_load, insert_fields_after_super, prepend_code, push_chunk_atom,
 };
 use super::private_atom;
 
@@ -41,8 +41,7 @@ pub(super) enum StaticEntry {
 pub(super) struct PrivateMethodInit {
     pub key: Atom,
     pub binding: Atom,
-    pub name: Atom,
-    pub length: usize,
+    pub kind: MethodKind,
 }
 
 impl<'a> Compiler<'a> {
@@ -455,64 +454,6 @@ impl<'a> Compiler<'a> {
         let prefix = [load[0], load[1], insert[0], insert[1], insert[2]];
         prepend_code(body, &prefix, span);
         Ok(())
-    }
-
-    pub(super) fn emit_bind_receiver(
-        &mut self,
-        dst: u8,
-        func_reg: u8,
-        receiver_reg: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(3, span)?;
-        let bind_atom = self.atoms.intern("bind");
-        let key_reg = self.alloc_temp(span)?;
-        let result = self.emit_atom_string(bind_atom, key_reg, span).map(|_| {
-            self.emit_abc(Opcode::GetElem, base, func_reg, key_reg, span);
-            self.emit_mov(base + 1, func_reg, span);
-            self.emit_mov(base + 2, receiver_reg, span);
-            self.emit_abc(Opcode::Call, base, 1, 0, span);
-            self.emit_mov(dst, base, span);
-        });
-        self.free_temps(mark);
-        result
-    }
-
-    pub(super) fn define_private_readonly_prop(
-        &mut self,
-        target_reg: u8,
-        raw_atom: Atom,
-        value_reg: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        self.emit_private_define(target_reg, raw_atom, value_reg, 1, span)
-    }
-
-    pub(super) fn chunk_uses_private_env(&self, chunk: ChunkId) -> bool {
-        let Some(body) = self.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
-            return false;
-        };
-        let mut pc = 0usize;
-        while pc < body.code.len() {
-            let word = body.code[pc];
-            if decode_op(word) == Opcode::Ext {
-                let sub = decode_a(word);
-                if sub == ExtOp::GetPrivate as u8
-                    || sub == ExtOp::GetPrivateKey as u8
-                    || sub == ExtOp::SetPrivateKey as u8
-                    || sub == ExtOp::HasPrivateKey as u8
-                    || sub == ExtOp::DefinePrivateKey as u8
-                    || sub == ExtOp::GetSuperProp as u8
-                {
-                    return true;
-                }
-            }
-            pc += instruction_width(word);
-        }
-        body.child_chunks
-            .iter()
-            .any(|&child| self.chunk_uses_private_env(child))
     }
 
     pub(super) fn define_member_key(

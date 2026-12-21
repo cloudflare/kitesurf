@@ -321,6 +321,14 @@ impl<'a> Compiler<'a> {
                     && !self.args_have_spread(*args)
                 {
                     self.emit_computed_method_call(dst, object, key_expr, *args, span)
+                } else if let ExprKind::Member {
+                    object,
+                    property: MemberProp::Private(raw),
+                    optional: false,
+                } = self.arena.expr(*callee).kind
+                    && !self.args_have_spread(*args)
+                {
+                    self.emit_private_method_call(dst, object, raw, *args, span)
                 } else {
                     self.emit_call_into(dst, *callee, *args, span)
                 }

@@ -837,7 +837,7 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
         materialize_elements(vm, id);
         let raw = vm.heap.header(id).aux;
         if let Some(dict) = vm.heap.dicts.get_raw_mut(raw) {
-            for entry in dict.iter_mut() { let mut flags = entry.flags.0 & !CONF.0; if freeze && !entry.flags.is_accessor() { flags &= !WRITE.0; } entry.flags = PropertyFlags(flags); }
+            for entry in dict.iter_mut().filter(|entry| !crate::vm::is_private_atom(entry.atom)) { let mut flags = entry.flags.0 & !CONF.0; if freeze && !entry.flags.is_accessor() { flags &= !WRITE.0; } entry.flags = PropertyFlags(flags); }
         }
     }
     let mut h = vm.heap.header(id);
