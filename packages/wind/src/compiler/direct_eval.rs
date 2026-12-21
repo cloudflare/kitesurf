@@ -381,7 +381,7 @@ impl Program {
         heap: &mut crate::heap::Heap,
         atoms: &mut crate::atom::AtomTable,
         chunks: &mut crate::compiler::bytecode::ChunkArena,
-        bindings: &[(Atom, u8, u8)],
+        bindings: &[(Atom, u16, u8)],
         in_params: bool,
         caller_arrow: bool,
         caller_script: bool,
@@ -398,7 +398,11 @@ impl Program {
         c.ctx_mut().func_scope = parent_scope;
         for &(atom, slot, code) in bindings {
             let kind = eval_binding_kind(code);
-            c.bind_local(atom, kind, slot, 0, false, false)?;
+            if let Ok(reg) = u8::try_from(slot) {
+                c.bind_local(atom, kind, reg, 0, false, false)?;
+            } else {
+                c.bind_local_slot(atom, kind, 0, Some(slot), 0, false, false)?;
+            }
         }
         c.push_func(Some(0), strict, true, Atom::INVALID);
         c.ctx_mut().name = c.atom_eval;
