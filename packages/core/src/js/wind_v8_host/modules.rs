@@ -138,11 +138,11 @@ fn resolve_with_import_map(specifier: &str, base: &str) -> Result<Option<String>
             &JsValue::from_str(specifier),
             &JsValue::from_str(base),
         )
-        .map_err(|error| format!("import map refused {specifier}: {error:?}"))?;
+        .map_err(|error| format!("module refused for {specifier}: {error:?}"))?;
     resolved
         .as_string()
         .map(Some)
-        .ok_or_else(|| format!("import map resolved {specifier} to a non-string value"))
+        .ok_or_else(|| format!("module refused for {specifier}: non-string resolution"))
 }
 
 pub(crate) fn call_v8_import(

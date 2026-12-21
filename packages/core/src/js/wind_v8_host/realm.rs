@@ -232,8 +232,10 @@ pub(crate) fn marshal_in(
     let json = {
         let _swap = VmSwap::enter(vm, shared.clone());
         js_sys::JSON::stringify(&v8)
-    }
-    .map_err(|error| RuntimeError::from_v8(shared, &error))?;
+    };
+    let Ok(json) = json else {
+        return Ok(JsValue::from_str(r#"{"k":"obj"}"#));
+    };
     let text = JsValue::from(json).as_string();
     Ok(JsValue::from_str(&by_value_envelope(text.as_deref())))
 }
