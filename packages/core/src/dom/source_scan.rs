@@ -324,6 +324,16 @@ fn classify_codepoint(cp: u32, flags: &mut u32, in_svg: bool, svg_non_latin: &mu
     *flags |= script_bits(cp);
 }
 
+/// The kinds of lazy face `chars` want, one bit each. Private-use characters want none, so a
+/// page that draws its icons from its own web font never looks like it lacks a face.
+pub(crate) fn lazy_face_flags(chars: impl Iterator<Item = char>) -> u32 {
+    let mut flags = 0;
+    for ch in chars {
+        classify_codepoint(ch as u32, &mut flags, false, &mut false);
+    }
+    flags
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 const SIMD_LANE_BYTES: usize = 16;
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]

@@ -390,10 +390,10 @@ test("a page with named references probes its parsed text once", () => {
 
 test("the probe leaves faces the deferred stash is fetching to the stash", async () => {
   const page = loadFontLoader();
-  page.loader.startFontPrefetch(scan("<p>&#x21BB; &#x25BE;</p>"));
+  page.loader.startFontPrefetch(scan("<p>&#x21BB; &#x25BE; \u65E5\u304B \u0639 \u{1F600}</p>"));
   const dom = { nonLatinTextWrites: () => 1, textUsesCodepoints: () => true };
   page.loader.demandFacesForScriptText(dom);
-  for (const face of ["symbols", "symbols2", "math"]) {
+  for (const face of ["symbols", "symbols2", "math", "cjk", "JP", "Arab", "emoji"]) {
     const url = ASSET_ORIGIN + FACES[face].url;
     assert.equal(page.requested.filter((u) => u === url).length, 1, `${face} fetched once`);
   }

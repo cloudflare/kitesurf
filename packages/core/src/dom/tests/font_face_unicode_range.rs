@@ -755,3 +755,89 @@ fn failed_font_face_skips_invalidation_only_when_family_is_unregistered() {
         "failed @font-face for an already-registered family must still invalidate inline contexts"
     );
 }
+
+const SYMBOLS: &[(u32, u32)] = &[(0x2100, 0x2BFF)];
+const HAN: &[(u32, u32)] = &[(0x4E00, 0x9FFF)];
+
+#[test]
+fn generated_symbols_count_as_a_non_latin_write_once_laid_out() {
+    for css in [
+        r#"p::before { content: "\25B6"; }"#,
+        "p::before { content: counter(x, circle); }",
+        "p::after { content: counter(x, square); }",
+        "p { display: list-item; list-style-type: square; }",
+    ] {
+        let mut doc = document_with_stylesheet(css, "<p>ascii</p>");
+        doc.resolve_style();
+        assert_eq!(doc.doc.non_latin_text_writes(), 0, "{css} before layout");
+        assert!(!doc.doc.text_uses_codepoints(SYMBOLS), "{css} too early");
+
+        doc.doc.resolve_layout(0.0);
+        assert_eq!(doc.doc.non_latin_text_writes(), 1, "{css} after layout");
+        assert!(doc.doc.text_uses_codepoints(SYMBOLS), "{css} after layout");
+        assert!(!doc.doc.text_uses_codepoints(HAN), "{css} wants no Han");
+    }
+}
+
+#[test]
+fn generated_text_the_base_and_author_faces_cover_is_not_a_write() {
+    let css = r#"
+        p::before { content: "Note: "; }
+        q::before { content: open-quote; }
+        .icon::before { content: "\f002"; }
+    "#;
+    let body = "<p>a</p><q>b</q><i class='icon'></i><ul><li>c</li></ul>\
+                <script>const s = '\u{4E2D}';</script><style>/* \u{65E5} */</style>";
+    let mut doc = document_with_stylesheet(css, body);
+    doc.doc.resolve_layout(0.0);
+
+    for (generated, name) in [(0x2022, "bullet"), (0x201C, "quote"), (0xF002, "icon")] {
+        assert!(
+            doc.doc.text_uses_codepoints(&[(generated, generated)]),
+            "the {name} was generated"
+        );
+    }
+    assert_eq!(
+        doc.doc.non_latin_text_writes(),
+        0,
+        "bullets, quotes, web-font icons and script text must not start a probe"
+    );
+    assert!(!doc.doc.text_uses_codepoints(SYMBOLS));
+    assert!(
+        doc.doc.text_uses_codepoints(&[(0x63, 0x63)]),
+        "an ASCII range still reads ASCII text"
+    );
+}
+
+#[test]
+fn generated_text_counts_again_only_for_a_new_kind_of_face() {
+    let css = r#"p::before { content: "\25B6"; } .han::before { content: "\6F22"; }"#;
+    let mut doc = document_with_stylesheet(css, "<p id='p'>a</p><p>b</p>");
+    doc.doc.resolve_layout(0.0);
+    doc.doc.resolve_layout_full(0.0);
+    assert_eq!(
+        doc.doc.non_latin_text_writes(),
+        1,
+        "a rebuilt box tree with the same symbols must not count again"
+    );
+
+    let p = doc
+        .doc
+        .query_selector(doc.doc.root(), "#p")
+        .expect("selector")
+        .expect("#p");
+    doc.doc
+        .set_attr(p, local_name!("class"), NamespaceId::None, None, "han");
+    doc.doc.resolve_layout_full(0.0);
+    assert_eq!(doc.doc.non_latin_text_writes(), 2, "Han is a new face");
+    assert!(doc.doc.text_uses_codepoints(HAN));
+
+    doc.doc
+        .remove_attr(p, &local_name!("class"), NamespaceId::None);
+    doc.doc.resolve_layout_full(0.0);
+    assert_eq!(doc.doc.non_latin_text_writes(), 2);
+    assert!(
+        !doc.doc.text_uses_codepoints(HAN),
+        "generated text leaves with its box"
+    );
+}

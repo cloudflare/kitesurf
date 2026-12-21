@@ -7257,6 +7257,9 @@ async function queryDomRecordScene(
   if (preparation.kind === "response") return preparation.response;
   const rendered = renderQueryDomScene(preparation.context);
   if (rendered.kind === "response") return rendered.response;
+  // This paint may have laid the page out, and an unchanged page never reaches the next paint's
+  // probe, so text the layout generated has to ask for its faces here.
+  demandFacesForScriptText(preparation.context.paint);
   return finishQueryDomRecordScene(preparation.context, rendered);
 }
 
@@ -8229,6 +8232,16 @@ function drainClockNow(): number {
   return typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
 }
 
+function pendingFacePromises(): Promise<void>[] {
+  return [
+    emojiPendingPromise(),
+    cjkPendingPromise(),
+    ...scriptPendingPromises(),
+    ...symbolPendingPromises(),
+    upgradePendingPromise(),
+  ].flatMap((promise) => (promise ? [promise.catch(() => {})] : []));
+}
+
 async function queryDomAwaitPendingResources(
   pageState: QueryDomActiveState,
   queryArgs: Record<string, unknown>,
@@ -8251,16 +8264,7 @@ async function queryDomAwaitPendingResources(
   const emoji = emojiPendingPromise();
   const cjk = cjkPendingPromise();
   const upgrade = upgradePendingPromise();
-  const fontPromises: Promise<void>[] = [];
-  if (emoji) fontPromises.push(emoji.catch(() => {}));
-  if (cjk) fontPromises.push(cjk.catch(() => {}));
-  for (const promise of scriptPendingPromises()) {
-    fontPromises.push(promise.catch(() => {}));
-  }
-  for (const promise of symbolPendingPromises()) {
-    fontPromises.push(promise.catch(() => {}));
-  }
-  if (upgrade) fontPromises.push(upgrade.catch(() => {}));
+  const fontPromises = pendingFacePromises();
   let fontsTimedOut = false;
   const fontsDone =
     fontPromises.length === 0
@@ -8313,6 +8317,14 @@ async function queryDomAwaitPendingResources(
     await NativePromise.race([fontsIdle(), nativeSleep(remainingMs)]);
   }
   const images = await drainPendingImages(pageState, captureRect, deadline, drainStartedAt);
+  // The drain's own layout can generate text that wants a face nothing asked for yet, and the
+  // capture that follows would paint it as tofu.
+  if (pageState.dom) demandFacesForScriptText(pageState.dom);
+  const faces = pendingFacePromises();
+  if (faces.length > fontPromises.length) {
+    const remainingMs = Math.max(0, deadline - drainClockNow());
+    await NativePromise.race([NativePromise.all(faces), nativeSleep(remainingMs)]);
+  }
   if (fontPromises.length > 0) {
     console.log(
       `[kitesurf-fonts] pre-render font drain settled in ` +
