@@ -288,6 +288,7 @@ impl<'a> SinglePass<'a> {
         atom: Atom,
         span: Span,
     ) -> R<()> {
+        self.infer_name = Some(atom);
         let Some(reg) = local_reg else {
             let mark = self.temp_mark();
             let tmp = self.alloc_temp()?;

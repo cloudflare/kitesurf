@@ -328,10 +328,30 @@ impl<'a> SinglePass<'a> {
         span: Span,
     ) -> R<()> {
         let idx = self.push_child_chunk(parent, child)?;
+        self.last_closure = Some((span.start, self.cur.start));
         let saved = self.cur_func;
         self.cur_func = parent;
         self.emit_ext(ExtOp::NewClosure, u16::from(dst), u32::from(idx), span);
         self.cur_func = saved;
+        Ok(())
+    }
+
+    // The chunk cannot carry an inferred name: a page may pick "eval" or "script", which
+    // scope lookup takes for an eval frame, and stack traces would start to print it.
+    pub(super) fn emit_define_function_name(
+        &mut self,
+        value_reg: u8,
+        name: Atom,
+        span: Span,
+    ) -> R<()> {
+        let mark = self.temp_mark();
+        let text = self.alloc_temp()?;
+        self.emit_atom_key_const(name, text, span)?;
+        let key = self.atoms.intern("name");
+        let index = self.chunk_atom_idx(key)?;
+        let payload = u32::from(value_reg) | (u32::from(text) << 8) | (u32::from(index) << 16);
+        self.emit_ext(ExtOp::DefineDataProp, DEFINE_FUNCTION_NAME, payload, span);
+        self.free_temps(mark);
         Ok(())
     }
 

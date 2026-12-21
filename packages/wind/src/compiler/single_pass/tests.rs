@@ -9,7 +9,9 @@ use core::num::NonZeroU32;
 use super::try_compile_script_single_pass;
 use crate::DefaultHost;
 use crate::atom::AtomTable;
-use crate::compiler::bytecode::{ChunkArena, ChunkBody};
+use crate::compiler::bytecode::{
+    ChunkArena, ChunkBody, DEFINE_FUNCTION_NAME, ExtOp, Opcode, encode_abx,
+};
 use crate::compiler::{compile_script, verify_chunk};
 use crate::heap::Heap;
 use crate::parser::parse_script;
@@ -401,6 +403,197 @@ fn single_pass_bails_cleanly_on_unsupported_or_complex_syntax() {
         assert_bails(source);
     }
     assert_parity("({ a: 1 }).a");
+}
+
+/// Counts the naming ops that the single-pass compiler emits for `source`.
+/// Every one costs a string load and a property definition per created closure.
+fn naming_ops(source: &str) -> usize {
+    let mut realm = Realm::new().expect("realm");
+    let vm = &mut realm.vm;
+    let first = vm.chunks.len() + 1;
+    try_compile_script_single_pass(source, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)
+        .expect("single-pass")
+        .expect("compile");
+    let naming = encode_abx(
+        Opcode::Ext,
+        ExtOp::DefineDataProp as u8,
+        DEFINE_FUNCTION_NAME,
+    );
+    (first..=vm.chunks.len())
+        .filter_map(|raw| NonZeroU32::new(raw as u32))
+        .filter_map(|raw| vm.chunks.get(ChunkId::new(raw))?.as_resident())
+        .map(|body| body.code.iter().filter(|&&word| word == naming).count())
+        .sum()
+}
+
+#[test]
+fn single_pass_names_anonymous_functions_after_their_binding() {
+    let mut failures = Vec::new();
+    for (source, expected, ops) in [
+        (
+            "let a = () => 1, b = x => x, c = function () {}; [a.name, b.name, c.name].join()",
+            "a,b,c",
+            3,
+        ),
+        (
+            "const a = (x) => { return x; }, b = function () {}; a.name + b.name",
+            "ab",
+            2,
+        ),
+        (
+            "var a = () => 1, b = function () {}; a.name + b.name",
+            "ab",
+            2,
+        ),
+        (
+            "function t() { let a = () => 1; const b = function () {}; var c = x => x; \
+                return a.name + b.name + c.name; } t()",
+            "abc",
+            3,
+        ),
+        (
+            "function t(p) { var v = 1; var v = () => 2; p = function () {}; \
+                return v.name + p.name; } t()",
+            "vp",
+            2,
+        ),
+        (
+            "function t() { for (let f = () => 1; f; ) return f.name; } t()",
+            "f",
+            1,
+        ),
+        (
+            "function t() { let f = 0; const set = () => { f = () => 1; }; set(); \
+                return f.name + set.name; } t()",
+            "fset",
+            2,
+        ),
+        ("var f = 0; f = () => 1; f.name", "f", 1),
+        (
+            "undeclared = function () {}; undeclared.name",
+            "undeclared",
+            1,
+        ),
+        ("var a, b; a = b = () => 1; a.name + b.name", "bb", 1),
+        ("var f; (f = () => 1).name", "f", 1),
+        (
+            "let a = (() => 1), b = ( ( function () {} ) ), c = /* c */ (x => x /* d */); \
+                a.name + b.name + c.name",
+            "abc",
+            3,
+        ),
+        (
+            "function t(p) { p = ((() => 1)); return p.name; } t()",
+            "p",
+            1,
+        ),
+        (
+            "var seen; Object.defineProperty(globalThis, 'g', \
+                { set: function (f) { seen = f.name; } }); g = () => 1; seen",
+            "g",
+            1,
+        ),
+        (
+            "let f = () => 1; let d = Object.getOwnPropertyDescriptor(f, 'name'); \
+                [d.value, d.writable, d.enumerable, d.configurable].join()",
+            "f,false,false,true",
+            1,
+        ),
+        ("let f = () => () => 1; f.name + f().name", "f", 1),
+    ] {
+        let expected = Ok(format!("s{expected}"));
+        let (single, ast) = (run_single(source), run_ast(source));
+        let count = naming_ops(source);
+        if single.as_ref() != Some(&expected) || ast != expected || count != ops {
+            failures.push(format!("{source}: {single:?}, ast {ast:?}, {count} ops"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn single_pass_leaves_other_function_values_unnamed() {
+    let mut failures = Vec::new();
+    for (source, expected) in [
+        ("let f = (0, function () {}); f.name", ""),
+        ("let f = (0, () => 1); f.name", ""),
+        ("var f; f = (0, () => 1); f.name", ""),
+        ("let f = (() => () => 1)(); f.name", ""),
+        ("let f = function () { return () => 1; }(); f.name", ""),
+        ("let f = [() => 1][0]; f.name", ""),
+        ("let f = 1 ? () => 1 : 0; f.name", ""),
+        ("let f = 0 ? 1 : () => 1; f.name", ""),
+        ("let f = 0 || (() => 1); f.name", ""),
+        ("let f = 1 && function () {}; f.name", ""),
+        ("let f = null ?? (() => 1); f.name", ""),
+        (
+            "function t(p) { p = p ? 0 : () => 1; return p.name; } t()",
+            "",
+        ),
+        (
+            "function t(p) { p = p || (() => 1); return p.name; } t()",
+            "",
+        ),
+        (
+            "var o = {}; o.f = () => 1; o['g'] = function () {}; o.f.name + o.g.name",
+            "",
+        ),
+        ("function g() {} let f = g; f.name", "g"),
+        ("let f = ''; f += () => 1; typeof f", "string"),
+        ("(() => 1).name + (function () {}).name", ""),
+    ] {
+        let expected = Ok(format!("s{expected}"));
+        let (single, ast) = (run_single(source), run_ast(source));
+        let count = naming_ops(source);
+        if single.as_ref() != Some(&expected) || ast != expected || count != 0 {
+            failures.push(format!("{source}: {single:?}, ast {ast:?}, {count} ops"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn single_pass_class_declarations_keep_their_own_name() {
+    for (source, expected) in [
+        ("class A {} A.name", "sA"),
+        ("class A { constructor() {} } let B = A; B.name", "sA"),
+        (
+            "function t() { class A { name() {} } return A.name; } t()",
+            "sA",
+        ),
+    ] {
+        assert_parity(source);
+        assert_eq!(run_ast(source).as_deref(), Ok(expected), "{source}");
+    }
+}
+
+#[test]
+fn unsupported_named_evaluation_still_reaches_the_ast_compiler() {
+    for (source, expected) in [
+        ("let f = function own() {}; f.name", "own"),
+        ("let C = class {}; C.name", "C"),
+        ("let C = class Own {}; C.name", "Own"),
+        ("let C = class { static name = 'own'; }; C.name", "own"),
+        (
+            "let C = class { static name() { return 'own'; } }; C.name()",
+            "own",
+        ),
+        (
+            "class C { static name() { return 'own'; } } C.name()",
+            "own",
+        ),
+        ("let f; f ??= () => 1; f.name", "f"),
+        ("let f = 0; f ||= () => 1; f.name", "f"),
+        ("let f = 1; f &&= () => 1; f.name", "f"),
+        ("var f; (f) = () => 1; f.name", ""),
+    ] {
+        assert_bails(source);
+        assert_eq!(
+            crate::eval_fresh(source).as_deref(),
+            Ok(expected),
+            "{source}"
+        );
+    }
 }
 
 #[test]
