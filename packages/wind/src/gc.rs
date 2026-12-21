@@ -8,7 +8,8 @@ use hashbrown::HashMap;
 use rustc_hash::FxBuildHasher;
 
 use crate::heap::{
-    payload_index, Arena, Heap, ObjectKind, ObjHeader, SlabClass, PAGE_GRANULES, PAGE_SHIFT,
+    payload_index, Arena, Heap, ObjectKind, ObjHeader, SlabClass, FLAG_EXOTIC, PAGE_GRANULES,
+    PAGE_SHIFT,
 };
 use crate::host::HostHooks;
 use crate::value::{ObjectId, StringId, SymbolId, UpvalId, Value};
@@ -594,6 +595,9 @@ fn free_owned_resources(heap: &mut Heap, header: &ObjHeader) {
         }
         ObjectKind::Generator => {
             heap.generators.free_raw(index);
+        }
+        ObjectKind::Ordinary if header.flags & FLAG_EXOTIC != 0 => {
+            heap.stack_traces.free_raw(index);
         }
         _ => {}
     }

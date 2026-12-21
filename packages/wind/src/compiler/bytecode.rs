@@ -618,12 +618,22 @@ impl Chunk {
             ChunkStorage::Swapped(_) => None,
         }
     }
+
+    /// Returns the compiled function name, also while the chunk is evicted.
+    /// `referenced_atoms` puts it first in the atoms an eviction keeps.
+    pub(crate) fn name(&self) -> Atom {
+        match &self.storage {
+            ChunkStorage::Resident(body) => body.name,
+            ChunkStorage::Swapped(meta) => meta.atoms.first().copied().unwrap_or(Atom::INVALID),
+        }
+    }
 }
 
 /// Owned arena of compiled chunks indexed by 1-based `ChunkId`.
 #[derive(Clone, Debug, Default)]
 pub struct ChunkArena {
     chunks: Vec<Chunk>,
+    builtin_len: usize,
     fast_regs: FxHashMap<ChunkId, u16>,
 }
 
@@ -632,6 +642,7 @@ impl ChunkArena {
     pub fn new() -> Self {
         Self {
             chunks: Vec::new(),
+            builtin_len: 0,
             fast_regs: FxHashMap::default(),
         }
     }
@@ -644,6 +655,16 @@ impl ChunkArena {
         );
         self.chunks.push(Chunk::resident(body));
         id
+    }
+
+    /// Marks every chunk compiled so far as engine code. Builtins written in JS
+    /// must not show their helper functions in the page's stack traces.
+    pub(crate) fn mark_builtins(&mut self) {
+        self.builtin_len = self.chunks.len();
+    }
+
+    pub(crate) fn is_builtin(&self, id: ChunkId) -> bool {
+        id.0.get() as usize <= self.builtin_len
     }
 
     /// Records the fast-register high-water mark used while compiling `id`.

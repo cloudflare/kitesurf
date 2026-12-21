@@ -4,6 +4,8 @@
 
 //! ECMAScript `Error` builtins, native error subclasses, and Aggregated Error.
 
+pub(crate) mod stack;
+
 use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXOTIC, ObjectKind, SlabClass};
@@ -47,17 +49,15 @@ fn raw_error_mark(vm: &mut Vm, id: ObjectId) -> bool {
     if header.flags & FLAG_EXOTIC != 0 {
         return true;
     }
-    let suppressed = hidden_data_own(vm, id, "error") && hidden_data_own(vm, id, "suppressed");
-    let runtime = hidden_data_own(vm, id, "name") && hidden_data_own(vm, id, "stack");
-    suppressed || runtime
+    hidden_data_own(vm, id, "error") && hidden_data_own(vm, id, "suppressed")
 }
 
 fn has_error_data(vm: &mut Vm, id: ObjectId) -> bool {
     if raw_error_mark(vm, id) {
         return true;
     }
-    // Runtime throws, SuppressedError and default derived subclasses do not set
-    // the flag; accept their custom prototypes and hidden markers, not plain fakes.
+    // SuppressedError and default derived subclasses do not set the flag;
+    // accept their custom prototypes and hidden markers, not plain fakes.
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Ordinary {
         return false;
@@ -87,12 +87,6 @@ fn inherits_error_proto(vm: &Vm, id: ObjectId) -> bool {
         cursor = header.proto;
     }
     false
-}
-
-fn mark_error_data(vm: &mut Vm, id: ObjectId) {
-    let mut header = vm.heap.header(id);
-    header.flags |= FLAG_EXOTIC;
-    vm.heap.set_header(id, &header);
 }
 
 fn proto_of(vm: &mut Vm, host: Host<'_>, this: Value, label: &str) -> R<ObjectId> {
@@ -128,7 +122,8 @@ fn make_error(
 ) -> R<(ObjectId, Value)> {
     let existing = this.as_object().filter(|&id| {
         let header = vm.heap.header(id);
-        header.kind == ObjectKind::Ordinary && inherits_error_proto(vm, id)
+        let owns_payload = header.payload == 0 || header.flags & FLAG_EXOTIC != 0;
+        header.kind == ObjectKind::Ordinary && owns_payload && inherits_error_proto(vm, id)
     });
     let (id, value) = match existing {
         Some(id) => {
@@ -144,7 +139,7 @@ fn make_error(
             (id, value)
         }
     };
-    mark_error_data(vm, id);
+    stack::capture(vm, id);
     if !message.is_undefined() {
         let string_id = to_str(vm, message)?;
         let message_value = Value::from_string(string_id);
@@ -163,52 +158,6 @@ fn make_error(
     Ok((id, value))
 }
 
-fn append_stack_frames(vm: &Vm, text: &mut String) {
-    const MAX_STACK_FRAMES: usize = 64;
-    let mut count = 0usize;
-    for frame in vm.frames.iter().rev() {
-        let Some(entry) = vm.chunks.get(frame.chunk) else {
-            continue;
-        };
-        let Some(body) = entry.as_resident() else {
-            continue;
-        };
-        let name = vm.atoms.resolve(body.name).unwrap_or("");
-        let label = if name.is_empty() || matches!(name, "script" | "module") {
-            "<main>"
-        } else {
-            name
-        };
-        text.push_str("\n    at ");
-        text.push_str(label);
-        if let Some(url) = entry.source_url.as_deref() {
-            text.push_str(" (");
-            text.push_str(url);
-            text.push_str(":1:1)");
-        }
-        count += 1;
-        if count >= MAX_STACK_FRAMES {
-            break;
-        }
-    }
-    if count == 0 {
-        text.push_str("\n    at <main>");
-    }
-}
-
-fn stack_text(vm: &mut Vm, host: Host<'_>, this: Value) -> R<String> {
-    let name_atom = atom(vm, "name");
-    let name_value = get_property(vm, host, this, name_atom)?;
-    let name = if name_value.is_undefined() { "Error".to_owned() } else { to_text(vm, name_value)? };
-    let message_atom = atom(vm, "message");
-    let message_value = get_property(vm, host, this, message_atom)?;
-    let message = if message_value.is_undefined() { String::new() } else { to_text(vm, message_value)? };
-    let with_frames = name != "SuppressedError";
-    let mut text = if message.is_empty() { name } else { format!("{name}: {message}") };
-    if with_frames { append_stack_frames(vm, &mut text); }
-    Ok(text)
-}
-
 fn stack_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let Some(id) = this.as_object() else {
         return Err(err(ErrorKind::TypeError, "get stack requires an object"));
@@ -216,8 +165,7 @@ fn stack_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<
     if !has_error_data(vm, id) {
         return Ok(Value::UNDEFINED);
     }
-    let text = stack_text(vm, host, this)?;
-    Ok(sval(vm, &text))
+    stack::read(vm, host, id)
 }
 
 fn stack_setter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {

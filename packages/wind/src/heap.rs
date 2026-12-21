@@ -14,7 +14,8 @@ pub use arena::Arena;
 pub use data::{
     ArrayBufferData, ClosureData, FinalizationRegistration, FinalizationRegistryData,
     GeneratorData, GeneratorState, MapData, PromiseData, PromiseState, ProxyData, RegExpData,
-    SetData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
+    SetData, StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData,
+    WeakSetData,
 };
 pub use elements::{ElementsArena, ElementsKind, SparseElements};
 
@@ -305,6 +306,7 @@ pub struct Heap {
     pub(crate) regexps: Arena<RegExpData>,
     pub(crate) promises: Arena<PromiseData>,
     pub(crate) generators: Arena<GeneratorData>,
+    pub(crate) stack_traces: Arena<StackTraceData>,
     pub(crate) roots: RootStack,
     pub(crate) keep_during_job: Vec<Value>,
     pub(crate) pending_finalizations: Vec<Value>,
@@ -351,6 +353,7 @@ impl Heap {
             regexps: Arena::new(),
             promises: Arena::new(),
             generators: Arena::new(),
+            stack_traces: Arena::new(),
             roots: RootStack::new(),
             keep_during_job: Vec::new(),
             pending_finalizations: Vec::new(),
@@ -852,6 +855,11 @@ impl Heap {
                     for &value in &generator.saved {
                         visit(value);
                     }
+                }
+            }
+            ObjectKind::Ordinary if header.flags & FLAG_EXOTIC != 0 => {
+                if let Some(&StackTraceData::Text(text)) = self.stack_traces.get_raw(index) {
+                    visit(Value::from_string(text));
                 }
             }
             _ => {}
