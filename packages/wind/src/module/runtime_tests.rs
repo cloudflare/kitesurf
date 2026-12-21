@@ -174,3 +174,21 @@ fn namespace_module_reads_live_host_properties() {
     let cached = load_typed(&mut rt, &mut r, &mut l, "main", None);
     assert_eq!(ns, cached);
 }
+
+#[test]
+fn module_export_namespace_getter_wrapper() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let src = "var d = Object.defineProperty;\n\
+        var w = (t, e) => { for (var k in e) d(t, k, { get: e[k], enumerable: true }); };\n\
+        var NS = {};\n\
+        w(NS, { Provider: () => P });\n\
+        class P { static instance() { return 'static-ns'; } }\n\
+        export { NS };";
+    l.source("g18", src);
+    let ns = load_typed(&mut rt, &mut r, &mut l, "g18", None);
+    let inner = get(&mut r.vm, ns, "NS");
+    let provider = get(&mut r.vm, inner, "Provider");
+    let instance_fn = get(&mut r.vm, provider, "instance");
+    let got = call(&mut r.vm, instance_fn);
+    assert_eq!(as_text(&r.vm, got), "static-ns");
+}

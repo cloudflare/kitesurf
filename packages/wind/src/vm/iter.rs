@@ -20,46 +20,36 @@ use super::{
 
 /// One live iterator record identified by an internal integer token.
 #[derive(Clone)]
+#[rustfmt::skip]
 pub(crate) enum IteratorState {
     Array { target: ObjectId, index: u32 },
     String { id: StringId, index: u32 },
     Keys { keys: Vec<Value>, index: u32 },
+    ForIn { target: Value, keys: Vec<Value>, index: u32 },
     Protocol { iterator: Value, next: Value },
     Done,
 }
 
-fn type_error(message: &str) -> JsError {
-    JsError::new(ErrorKind::TypeError, message)
-}
-
-fn iterator_atom() -> Atom {
-    Atom::from_symbol(SYMBOL_ITERATOR)
-}
-
-/// Hidden global binding holding GC roots for live iterator records.
+#[rustfmt::skip]
+fn type_error(message: &str) -> JsError { JsError::new(ErrorKind::TypeError, message) }
+#[rustfmt::skip]
+fn iterator_atom() -> Atom { Atom::from_symbol(SYMBOL_ITERATOR) }
 const ITER_ROOT_SLOT: SymbolId = SymbolId(27);
-
+#[rustfmt::skip]
 fn state_root_values(state: &IteratorState) -> Vec<Value> {
     match state {
         IteratorState::Array { target, .. } => vec![Value::from_object(*target)],
         IteratorState::String { id, .. } => vec![Value::from_string(*id)],
         IteratorState::Keys { keys, .. } => keys.clone(),
+        IteratorState::ForIn { target, keys, .. } => { let mut values = Vec::with_capacity(keys.len() + 1); values.push(*target); values.extend(keys.iter().copied()); values }
         IteratorState::Protocol { iterator, next } => vec![*iterator, *next],
         IteratorState::Done => Vec::new(),
     }
 }
-
-fn iterator_method(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-) -> Result<Option<Value>, JsError> {
+#[rustfmt::skip]
+fn iterator_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Option<Value>, JsError> {
     let method = property::get_property(vm, host, value, iterator_atom())?;
-    Ok(if property::is_callable(vm, method) {
-        Some(method)
-    } else {
-        None
-    })
+    Ok(if property::is_callable(vm, method) { Some(method) } else { None })
 }
 
 fn iterator_pair(
@@ -82,24 +72,15 @@ fn iterator_pair(
     Ok(Some((iterator, next)))
 }
 
-fn protocol_step(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    iterator: Value,
-    next: Value,
-) -> Result<(Value, bool), JsError> {
+#[rustfmt::skip]
+fn protocol_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value, next: Value) -> Result<(Value, bool), JsError> {
     let step = vm.call_value(next, iterator, &[], host)?;
-    if !step.is_object() {
-        return Err(type_error("iterator result is not an object"));
-    }
+    if !step.is_object() { return Err(type_error("iterator result is not an object")); }
     let done_atom = vm.atoms.intern("done");
-    let done_value = property::get_property(vm, host, step, done_atom)?;
-    if ops::to_boolean(vm, done_value) {
-        return Ok((Value::UNDEFINED, true));
-    }
+    let done = property::get_property(vm, host, step, done_atom)?;
+    if ops::to_boolean(vm, done) { return Ok((Value::UNDEFINED, true)); }
     let value_atom = vm.atoms.intern("value");
-    let value = property::get_property(vm, host, step, value_atom)?;
-    Ok((value, false))
+    Ok((property::get_property(vm, host, step, value_atom)?, false))
 }
 
 fn string_step(vm: &mut Vm, id: StringId, cursor: u32) -> (Value, u32) {
@@ -237,7 +218,7 @@ pub(crate) fn for_in_start(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Va
             let next = if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY { crate::builtins::proxy::proxy_get_prototype_of(vm, host, id)? } else if header.kind == ObjectKind::Host { host.host_get_proto(vm, header.host_handle())? } else { header.proto };
             let Some(next) = next else { break }; current = Value::from_object(next); vm.root_temp(current);
         }
-        push_state(vm, host, IteratorState::Keys { keys, index: 0 })
+        push_state(vm, host, IteratorState::ForIn { target: source, keys, index: 0 })
     })();
     vm.exit_roots(base); outcome
 }
@@ -314,6 +295,21 @@ pub(crate) fn iter_next(
                 *index = cursor + 1;
             }
             Ok((value, false))
+        }
+        #[rustfmt::skip]
+        IteratorState::ForIn { target, index, .. } => {
+            let (target, mut cursor) = (*target, *index);
+            loop {
+                let key = match state_at_mut(vm, token) { Some(IteratorState::ForIn { keys, .. }) => keys.get(cursor as usize).copied(), _ => None };
+                let Some(key) = key else { finish_state(vm, token); return Ok((Value::UNDEFINED, true)); };
+                cursor += 1;
+                let Some(id) = key.as_string() else { continue };
+                let text = vm.heap.strings.to_rust_string_lossy(id); let atom = vm.atoms.intern(&text);
+                if property_cold::has_property_full(vm, host, target, atom)? {
+                    if let Some(IteratorState::ForIn { index, .. }) = state_at_mut(vm, token) { *index = cursor; }
+                    return Ok((key, false));
+                }
+            }
         }
     }
 }

@@ -184,7 +184,7 @@ fn append_stack_frames(vm: &Vm, text: &mut String) {
         if let Some(url) = entry.source_url.as_deref() {
             text.push_str(" (");
             text.push_str(url);
-            text.push(')');
+            text.push_str(":1:1)");
         }
         count += 1;
         if count >= MAX_STACK_FRAMES {
@@ -525,8 +525,8 @@ mod tests {
         let id = value.as_string().expect("stack string");
         let text = realm.vm.heap.strings.to_rust_string_lossy(id);
         assert!(text.starts_with("Error: boom"), "{text}");
-        assert!(text.contains(&format!("at inner ({url})")), "{text}");
-        assert!(text.contains(&format!("at <main> ({url})")), "{text}");
+        assert!(text.contains(&format!("at inner ({url}:1:1)")), "{text}");
+        assert!(text.contains(&format!("at <main> ({url}:1:1)")), "{text}");
         let error = realm
             .vm
             .eval_source_named(&mut host, "import('./dep.js');", Some(url))

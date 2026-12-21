@@ -226,8 +226,7 @@ test("stored keys are Storage's own properties, in page scripts and CDP evaluati
   const fromScript = await page.evaluate(() => Reflect.get(window, "__probe") as string);
   expect(JSON.parse(fromScript)).toEqual(NAMED_PROPERTIES_EXPECTED);
   const fromEvaluate = (await page.evaluate(NAMED_PROPERTIES_PROBE)) as string;
-  // On boa, a for-in over this bridged object visits only its own keys, not Storage.prototype's.
-  expect(JSON.parse(fromEvaluate)).toEqual({ ...NAMED_PROPERTIES_EXPECTED, forIn: ["k", "b"] });
+  expect(JSON.parse(fromEvaluate)).toEqual(NAMED_PROPERTIES_EXPECTED);
 }, 60_000);
 
 test("Storage.clearDataForOrigin clears an origin's localStorage", async ({ page, cdpSession }) => {
