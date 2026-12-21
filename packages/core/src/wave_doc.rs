@@ -1759,7 +1759,7 @@ impl WaveDoc {
         if !force && self.svg_snapshot_hashes.get(&node).copied() == Some(hash) {
             return false;
         }
-        let Ok(parsed) = crate::svg_snapshot::parse_svg_data(source.as_bytes()) else {
+        let Ok(parsed) = crate::svg_snapshot::parse_svg_data(source.as_bytes(), None) else {
             return false;
         };
         self.svg_id_prefixes.insert(node, prefix.to_string());
@@ -1900,7 +1900,8 @@ impl WaveDoc {
             });
         }
         if looks_like_svg(url, bytes) {
-            if let Ok(parsed) = crate::svg_snapshot::parse_svg_data(bytes) {
+            let fragment = url.split_once('#').map(|(_, fragment)| fragment);
+            if let Ok(parsed) = crate::svg_snapshot::parse_svg_data(bytes, fragment) {
                 return Some(CoreImageData::Svg {
                     hash,
                     width: parsed.tree.size().width(),

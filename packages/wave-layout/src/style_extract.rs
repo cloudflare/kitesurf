@@ -1882,7 +1882,11 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         white_space: white_space_value,
         text_indent: length_pct(&text.text_indent.length),
         word_break: word_break(text.word_break),
-        overflow_wrap: overflow_wrap(text.overflow_wrap),
+        overflow_wrap: if matches!(text.word_break, StyloWordBreak::BreakWord) {
+            OverflowWrap::Anywhere
+        } else {
+            overflow_wrap(text.overflow_wrap)
+        },
         line_break: line_break(text.line_break),
         vertical_align: vertical_align(box_style.alignment_baseline, &box_style.baseline_shift),
         tab_size,

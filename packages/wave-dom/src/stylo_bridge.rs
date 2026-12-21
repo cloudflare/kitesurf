@@ -1434,7 +1434,7 @@ impl<'doc> TElement for WaveNode<'doc> {
     #[inline] fn may_have_presentational_hints(&self) -> bool {
         let Some(el) = self.element() else { return false; };
         if !el.ns.is_html() {
-            return false;
+            return el.ns.is_svg() && el.flags & EL_HAS_PRES_HINTS != 0;
         }
         if el.flags & EL_HAS_PRES_HINTS != 0 {
             return true;

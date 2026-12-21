@@ -146,6 +146,16 @@ impl Builder<'_> {
         cloned.float = FloatSide::None;
         cloned.vertical_align = VerticalAlign::Baseline;
         cloned.rare = None;
+        cloned.margin = [LengthPctAuto::Px(0.0); 4];
+        cloned.padding = [LengthPct::Px(0.0); 4];
+        cloned.border = [0.0; 4];
+        cloned.width = LengthPctAuto::Auto;
+        cloned.height = LengthPctAuto::Auto;
+        cloned.min_width = LengthPctAuto::Auto;
+        cloned.min_height = LengthPctAuto::Auto;
+        cloned.max_width = LengthPctAuto::Auto;
+        cloned.max_height = LengthPctAuto::Auto;
+        cloned.aspect_ratio = None;
         let id = self.tree.push_style(cloned);
         self.display_override_cache
             .insert((base, DisplayMode::Inline), id);
@@ -1416,6 +1426,14 @@ fn populate_replaced_metadata(
     meta.has_natural_size = has_natural_size;
     apply_dimension_attr(doc, node, "width", &mut meta.natural_width);
     apply_dimension_attr(doc, node, "height", &mut meta.natural_height);
+    if el.ns.is_svg() {
+        if let Some(zoom) = doc.with_computed_style(node, |cv| cv.effective_zoom.value()) {
+            if zoom != 1.0 {
+                meta.natural_width = meta.natural_width.map(|value| value * zoom);
+                meta.natural_height = meta.natural_height.map(|value| value * zoom);
+            }
+        }
+    }
     apply_svg_view_box(doc, node, el, meta);
     let ratio = meta.aspect_ratio.or_else(|| {
         let (width, height) = (meta.natural_width?, meta.natural_height?);
@@ -1530,6 +1548,16 @@ fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> StyleId {
     cloned.float = FloatSide::None;
     cloned.vertical_align = VerticalAlign::Baseline;
     cloned.rare = None;
+    cloned.margin = [LengthPctAuto::Px(0.0); 4];
+    cloned.padding = [LengthPct::Px(0.0); 4];
+    cloned.border = [0.0; 4];
+    cloned.width = LengthPctAuto::Auto;
+    cloned.height = LengthPctAuto::Auto;
+    cloned.min_width = LengthPctAuto::Auto;
+    cloned.min_height = LengthPctAuto::Auto;
+    cloned.max_width = LengthPctAuto::Auto;
+    cloned.max_height = LengthPctAuto::Auto;
+    cloned.aspect_ratio = None;
     let id = tree.push_style(cloned);
     tree.cache_inline_text_style(base_id, id);
     id

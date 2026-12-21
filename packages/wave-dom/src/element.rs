@@ -861,12 +861,13 @@ fn is_class_attr(local: &LocalName, ns: NamespaceId) -> bool {
     ns == NamespaceId::None && local == &local_name!("class")
 }
 
-/// Whether `local`/`ns` can produce presentational hints on HTML elements.
+/// Whether `local`/`ns` can produce presentational hints.
 pub(crate) fn is_presentational_hint_attr(local: &LocalName, ns: NamespaceId) -> bool {
     ns == NamespaceId::None
         && matches!(
             &**local,
-            "width"
+            "display"
+                | "width"
                 | "height"
                 | "bgcolor"
                 | "align"

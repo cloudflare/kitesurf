@@ -21,7 +21,7 @@ fn push(css: &mut String, property: &str, value: &str) {
 /// The declarations `node`'s attributes map to, or `None` when there are none.
 pub(crate) fn hint_css(doc: &Document, node: NodeId, el: &ElementData) -> Option<String> {
     if !el.ns.is_html() {
-        return None;
+        return svg_hint_css(doc, node, el);
     }
     let hints = Hints {
         doc,
@@ -59,6 +59,25 @@ pub(crate) fn hint_css(doc: &Document, node: NodeId, el: &ElementData) -> Option
         _ => {}
     }
     (!css.is_empty()).then_some(css)
+}
+
+/// SVG presentation attributes that map to CSS properties.
+fn svg_hint_css(doc: &Document, node: NodeId, el: &ElementData) -> Option<String> {
+    if !el.ns.is_svg() {
+        return None;
+    }
+    let display = doc.attr(node, &LocalName::from("display"))?;
+    let value = display.trim();
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b' ')
+    {
+        return None;
+    }
+    let mut css = String::new();
+    push(&mut css, "display", value);
+    Some(css)
 }
 
 struct Hints<'a> {
