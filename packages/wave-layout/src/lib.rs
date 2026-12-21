@@ -1227,9 +1227,10 @@ mod tests {
     fn outside_symbols_are_centred_in_the_box_chrome_gives_them() {
         let (doc, engine) = layout_html(
             "<!doctype html><html><head><style>body{margin:0} #rtl{direction:rtl}\
+             @counter-style dot{system:extends disc} #author{list-style-type:dot}\
              #open{list-style-type:disclosure-open} #text::marker{content:'\\2022'}</style></head>\
              <body><ul><li id='disc'>x</li><li id='rtl'>x</li><li id='open'>x</li>\
-             <li id='text'>x</li></ul></body></html>",
+             <li id='text'>x</li><li id='author'>x</li></ul></body></html>",
         );
         let centre = |id: &str| {
             let marker = outside_marker_rect(&engine, node_id(&doc, id));
@@ -1239,6 +1240,7 @@ mod tests {
         close(centre("rtl"), rect_of(&doc, &engine, "rtl").width + 13.0);
         close(centre("open"), -13.28);
         close(centre("text"), -4.8);
+        close(centre("author"), -9.6);
     }
 
     #[test]

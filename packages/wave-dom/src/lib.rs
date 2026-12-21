@@ -48,10 +48,10 @@ pub use style::selector_parser::SelectorImpl;
 use style::selector_parser::PseudoElement;
 use style::shared_lock::{Locked, SharedRwLock};
 use style::stylesheets::{
-    AllowImportRules, CssRule, DocumentStyleSheet, FontFaceRule, Namespaces, Origin, Stylesheet,
-    UrlExtraData,
+    AllowImportRules, CounterStyleRule, CssRule, DocumentStyleSheet, FontFaceRule, Namespaces,
+    Origin, Stylesheet, UrlExtraData,
 };
-use style::stylist::CascadeDataDifference;
+use style::stylist::{CascadeDataDifference, LayerOrderedMap};
 pub use style::stylist::Stylist;
 use style::substitution::AttrTaint;
 use style::values::computed::{Contain, Perspective, Rotate, Scale, Translate};
@@ -419,7 +419,6 @@ pub(crate) struct AuthorSheetEntry {
     pub disabled: bool,
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
-    pub counter_style_aliases: Box<[(String, Option<String>)]>,
 }
 
 /// SoA DOM tree, text/string arenas, Shadow DOM slot maps, and Stylo 0.25 stylist.
@@ -4208,7 +4207,6 @@ impl Document {
             disabled: false,
             has_has_selector: has_has,
             has_sibling_selector: has_sibling,
-            counter_style_aliases: css_compat::counter_style_aliases(css),
         });
         self.recompute_selector_features();
         self.full_restyle_needed = true;
@@ -4222,37 +4220,31 @@ impl Document {
         self.author_stylesheets.iter().map(|entry| &entry.sheet)
     }
 
-    /// Visit, in cascade order, the `@counter-style` aliases and tombstones of the enabled
-    /// author sheets whose media match; Stylo's Servo build drops the at-rule itself.
-    pub fn for_each_counter_style_alias(&self, mut visit: impl FnMut(&str, Option<&str>)) {
-        use style::stylesheets::StylesheetInDocument;
-        if self
-            .author_stylesheets
-            .iter()
-            .all(|entry| entry.counter_style_aliases.is_empty())
-        {
-            return;
-        }
+    fn author_counter_styles(
+        &self,
+    ) -> Option<&LayerOrderedMap<ServoArc<Locked<CounterStyleRule>>>> {
+        let mut origins = self.stylist.iter_extra_data_origins();
+        let (data, _) = origins.find(|(_, origin)| *origin == Origin::Author)?;
+        Some(&data.counter_styles)
+    }
+
+    /// Whether any `@counter-style` rule of the document's author sheets is in effect, as of
+    /// the last style resolution.
+    pub fn has_counter_style_rules(&self) -> bool {
+        self.author_counter_styles()
+            .is_some_and(|rules| !rules.is_empty())
+    }
+
+    /// Read the author `@counter-style` rule that defines `name`. Stylo has already applied
+    /// media conditions, disabled sheets and layer order.
+    pub fn with_counter_style_rule<R>(
+        &self,
+        name: &style::Atom,
+        read: impl FnOnce(&CounterStyleRule) -> R,
+    ) -> Option<R> {
+        let rule = self.author_counter_styles()?.get(name)?;
         let guard = self.shared_lock.read();
-        let device = self.stylist.device();
-        let custom_media = self
-            .stylist
-            .cascade_data()
-            .borrow_for_origin(Origin::Author)
-            .custom_media_map();
-        for entry in &self.author_stylesheets {
-            let aliases = &entry.counter_style_aliases;
-            if entry.disabled || aliases.is_empty() {
-                continue;
-            }
-            let sheet = &entry.sheet;
-            if !sheet.is_effective_for_device(device, custom_media, &guard) {
-                continue;
-            }
-            for (name, base) in aliases.iter() {
-                visit(name, base.as_deref());
-            }
-        }
+        Some(read(rule.read_with(&guard)))
     }
 
     /// Return the media attribute text stored for author stylesheet `index`.
@@ -4361,7 +4353,6 @@ impl Document {
                 disabled: false,
                 has_has_selector: has_has,
                 has_sibling_selector: has_sibling,
-                counter_style_aliases: css_compat::counter_style_aliases(css),
             },
         );
         self.recompute_selector_features();
@@ -4722,7 +4713,6 @@ impl Document {
             (false, false)
         };
         let arc = should_build.then(|| self.build_stylesheet(&css, media.as_deref()));
-        let counter_style_aliases = css_compat::counter_style_aliases(&css);
         drop(css);
         if has_attr_content {
             self.rare_doc_mut().has_attr_content = true;
@@ -4767,7 +4757,6 @@ impl Document {
                 disabled: false,
                 has_has_selector: has_has,
                 has_sibling_selector: has_sibling,
-                counter_style_aliases,
             },
         );
         self.recompute_selector_features();
@@ -8480,26 +8469,27 @@ mod tests {
     }
 
     #[test]
-    fn counter_style_aliases_follow_sheet_media_and_disabled_state() {
+    fn counter_style_rules_follow_sheet_media_and_disabled_state() {
         let mut doc = Document::from_html(
             "<!doctype html><html><head>\
              <style id='a'>@counter-style one { system: extends disc; }</style>\
              <style media='print'>@counter-style two { system: extends circle; }</style>\
-             <style>@counter-style one { system: cyclic; symbols: x; }</style>\
              </head><body></body></html>",
         );
-        let aliases = |doc: &Document| {
-            let mut out = Vec::new();
-            doc.for_each_counter_style_alias(|name, base| {
-                out.push((name.to_owned(), base.map(str::to_owned)));
-            });
-            out
+        doc.resolve_styles();
+        let defines = |doc: &Document, name: &str| {
+            let name = style::Atom::from(name);
+            doc.with_counter_style_rule(&name, |_| ()).is_some()
         };
-        let one = |base: Option<&str>| ("one".to_owned(), base.map(str::to_owned));
-        assert_eq!(aliases(&doc), [one(Some("disc")), one(None)]);
+        assert!(defines(&doc, "one"));
+        assert!(!defines(&doc, "two"));
         let a = doc.get_element_by_id("a").expect("style");
         assert!(doc.set_stylesheet_disabled(a, true));
-        assert_eq!(aliases(&doc), [one(None)]);
+        doc.resolve_styles();
+        assert!(!doc.has_counter_style_rules());
+        doc.set_media_type(true);
+        doc.resolve_styles();
+        assert!(defines(&doc, "two"));
     }
 
     #[test]
