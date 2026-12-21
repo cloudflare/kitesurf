@@ -17,7 +17,7 @@ use crate::parser::ast::*;
 
 mod refscan;
 
-pub(crate) use refscan::analyze_lexicals;
+pub(crate) use refscan::{analyze_lexicals, analyze_params};
 
 /// Bound name with its source span.
 pub(crate) type NameList = SmallVec<[(Atom, Span); 8]>;
@@ -40,6 +40,13 @@ impl BindingKind {
     #[inline]
     pub(crate) fn is_lexical(self) -> bool {
         matches!(self, Self::Let | Self::Const | Self::Class | Self::Function)
+    }
+
+    /// Returns `true` when a `needs_tdz` binding of this kind can be read before init.
+    /// Parameters qualify when an earlier or their own parameter expression reads them.
+    #[inline]
+    pub(crate) fn has_tdz(self) -> bool {
+        self.is_lexical() || self == Self::Param
     }
 }
 
@@ -779,7 +786,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         at: u32,
         span: Span,
     ) -> Result<(), JsError> {
-        if needs_tdz && kind.is_lexical() && at < init_pos {
+        if needs_tdz && kind.has_tdz() && at < init_pos {
             let mark = self.temp_mark();
             let tmp = self.alloc_temp(span)?;
             self.emit_get_wide_local(tmp, slot, span);

@@ -412,3 +412,27 @@ pub(crate) fn analyze_lexicals(arena: &AstArena, stmts: &[StmtId], decls: &mut [
         decl.needs_tdz = eligible && scanner.tracker.min_start(decl.atom) < decl.init_pos;
     }
 }
+
+/// Sets TDZ flags for parameter names read before the parameter that binds them ends.
+/// Each `init_pos` is that parameter's end, so later names inside one pattern check at runtime.
+pub(crate) fn analyze_params(
+    arena: &AstArena,
+    params: impl Iterator<Item = PatId>,
+    decls: &mut [LexDecl],
+) {
+    let Some(max_pos) = decls.iter().map(|decl| decl.init_pos).max() else {
+        return;
+    };
+    let tracker = RefTracker::new(decls.iter().map(|decl| decl.atom));
+    let mut scanner = BodyScanner {
+        arena,
+        tracker,
+        max_pos,
+    };
+    for param in params {
+        scanner.binding_pat(param);
+    }
+    for decl in decls.iter_mut() {
+        decl.needs_tdz = scanner.tracker.min_start(decl.atom) < decl.init_pos;
+    }
+}

@@ -4,11 +4,15 @@
 
 //! Function parameter binding and parameter/body scope helpers.
 
+use smallvec::SmallVec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::{Opcode, PrimKind};
 use crate::compiler::emit::Compiler;
 use crate::compiler::function::{ParamKind, ParamPlan};
-use crate::compiler::scope::{pattern_names, BindingKind, NameList};
+use crate::compiler::scope::{
+    analyze_params, pattern_names, Binding, BindingKind, LexDecl, LexDecls, NameList,
+};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::{PatId, PatKind};
@@ -78,18 +82,27 @@ impl<'a> Compiler<'a> {
         plans: &[ParamPlan],
         span: Span,
     ) -> Result<(), JsError> {
+        let split = if Self::has_parameter_expressions(plans) {
+            self.split_params_read_early(plans, span)?
+        } else {
+            SmallVec::new()
+        };
         for plan in plans {
+            let moved = split.contains(&plan.slot);
             match plan.kind {
+                ParamKind::Simple if moved => {
+                    self.bind_pattern_from_reg(plan.pat, plan.slot, span)?
+                }
                 ParamKind::Simple => {}
                 ParamKind::Default(init) => {
-                    self.emit_param_default(plan.pat, init, plan.slot, span)?
+                    self.emit_param_default(plan.pat, init, plan.slot, moved, span)?
                 }
                 ParamKind::Rest(_) => {
                     let inner = match self.arena.pat(plan.pat).kind {
                         PatKind::Rest(inner) => inner,
                         _ => PatId::NONE,
                     };
-                    if !self.param_uses_slot(inner) && !inner.is_none() {
+                    if !self.param_uses_slot(inner, moved) && !inner.is_none() {
                         self.bind_pattern_from_reg(inner, plan.slot, span)?;
                     }
                 }
@@ -99,11 +112,62 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Moves names read before their parameter ends into registers that start empty.
+    /// Returns the vacated argument slots, which the prologue copies when their turn comes.
+    fn split_params_read_early(
+        &mut self,
+        plans: &[ParamPlan],
+        span: Span,
+    ) -> Result<SmallVec<[u8; 4]>, JsError> {
+        let mut decls = LexDecls::new();
+        for plan in plans {
+            let init_pos = self.arena.pat(plan.pat).span.end;
+            let mut names = NameList::new();
+            pattern_names(self.arena, plan.pat, &mut names);
+            for (atom, _) in names {
+                decls.push(LexDecl {
+                    atom,
+                    kind: BindingKind::Param,
+                    init_pos,
+                    needs_tdz: false,
+                });
+            }
+        }
+        analyze_params(self.arena, plans.iter().map(|plan| plan.pat), &mut decls);
+        let mut moved = SmallVec::new();
+        for decl in decls.iter().filter(|decl| decl.needs_tdz) {
+            let Some(binding) = self.param_binding_mut(decl.atom) else {
+                continue;
+            };
+            let current = binding.reg;
+            let reg = if plans.iter().any(|plan| plan.slot == current) {
+                moved.push(current);
+                self.alloc_hidden_local(span)?
+            } else {
+                current
+            };
+            if let Some(binding) = self.param_binding_mut(decl.atom) {
+                binding.reg = reg;
+                binding.init_pos = decl.init_pos;
+                binding.needs_tdz = true;
+            }
+            self.emit_load_prim(PrimKind::Empty, reg, span);
+        }
+        Ok(moved)
+    }
+
+    fn param_binding_mut(&mut self, atom: Atom) -> Option<&mut Binding> {
+        let ctx = self.funcs.get_mut(self.cur)?;
+        let frame = ctx.scopes.get_mut(ctx.func_scope)?;
+        frame.bindings.iter_mut().find(|entry| entry.atom == atom)
+    }
+
     fn emit_param_default(
         &mut self,
         pat: PatId,
         init: crate::parser::ast::ExprId,
         slot: u8,
+        moved: bool,
         span: Span,
     ) -> Result<(), JsError> {
         let skip = self.new_label();
@@ -119,14 +183,14 @@ impl<'a> Compiler<'a> {
             PatKind::Default { pat: inner, .. } => inner,
             _ => pat,
         };
-        if !self.param_uses_slot(inner) && !inner.is_none() {
+        if !self.param_uses_slot(inner, moved) && !inner.is_none() {
             self.bind_pattern_from_reg(inner, slot, span)?;
         }
         Ok(())
     }
 
-    fn param_uses_slot(&self, pat: PatId) -> bool {
-        matches!(self.arena.pat(pat).kind, PatKind::Ident(_))
+    fn param_uses_slot(&self, pat: PatId, moved: bool) -> bool {
+        !moved && matches!(self.arena.pat(pat).kind, PatKind::Ident(_))
     }
 }
 
@@ -137,6 +201,17 @@ mod tests {
 
     fn run(source: &str) -> String {
         eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    fn run_in_both_modes(body: &str, expected: &str) {
+        for prefix in ["", "'use strict';"] {
+            let source = format!(
+                "{prefix} function probe(call) {{ try {{ return String(call()); }} \
+                 catch (error) {{ return error instanceof ReferenceError ? 'tdz' : 'other'; }} }}\
+                 {body}"
+            );
+            assert_eq!(run(&source), expected, "{source}");
+        }
     }
 
     #[test]
@@ -159,5 +234,59 @@ mod tests {
     fn arguments_object_is_visible_in_parameter_defaults() {
         let result = run("function f(a = arguments.length) { return a; } String(f(undefined, 2));");
         assert_eq!(result, "2");
+    }
+
+    #[test]
+    fn defaults_reading_their_own_or_later_parameters_throw() {
+        run_in_both_modes(
+            "var x = 'outer', y = 'outer', calls = 0;\
+             function own(x = x) { calls++; }\
+             function later(x = y, y) { calls++; return x; }\
+             [probe(() => own()), probe(() => later()), probe(() => later(undefined, 1)),\
+             probe(() => later(2, 1)), calls].join()",
+            "tdz,tdz,tdz,2,1",
+        );
+    }
+
+    #[test]
+    fn defaults_see_initialized_parameters_and_arguments() {
+        run_in_both_modes(
+            "function prior(a, b = a, c = b + 1) { return [a, b, c].join('-'); }\
+             function count(a = arguments.length, b) { return a + ':' + b; }\
+             function moved(x = y, y = 3) { return x + y; }\
+             function copied(x = y, y = 3) { var y; return y; }\
+             [prior(1), count(undefined, 2), moved(1), moved(1, 5), copied(1)].join()",
+            "1-1-2,2:2,4,6,3",
+        );
+    }
+
+    #[test]
+    fn closures_in_defaults_observe_parameter_initialization() {
+        run_in_both_modes(
+            "function late(read = () => b, b = 2) { return read(); }\
+             function early(read = () => b, b = read()) { return b; }\
+             function own(f = () => f) { return typeof f(); }\
+             var arrow = (a = b, b) => a;\
+             var arrowLate = (read = () => b, b = 4) => read();\
+             [late(), probe(() => early()), own(), probe(() => arrow(undefined, 1)),\
+             arrowLate()].join()",
+            "2,tdz,function,tdz,4",
+        );
+    }
+
+    #[test]
+    fn rest_and_pattern_parameters_keep_their_dead_zone() {
+        run_in_both_modes(
+            "function rest(a = b, ...b) { return a; }\
+             function key({ [b]: a }, b) { return a; }\
+             function element([a = b], b) { return a; }\
+             function own({ a = a }) { return a; }\
+             function write(a = (b = 1), b) { return b; }\
+             function pair([a, b = a]) { return a + b; }\
+             function short({ a, b = a }, c = a + b) { return c; }\
+             [probe(() => rest()), probe(() => key({ k: 1 }, 'k')), probe(() => element([], 1)),\
+             probe(() => own({})), probe(() => write()), pair([1]), short({ a: 2 })].join()",
+            "tdz,tdz,tdz,tdz,tdz,2,4",
+        );
     }
 }

@@ -835,7 +835,7 @@ impl<'a> Compiler<'a> {
                     needs_tdz,
                 } => {
                     let at = self.arena.expr(target).span.start;
-                    if needs_tdz && kind.is_lexical() && at < init_pos {
+                    if needs_tdz && kind.has_tdz() && at < init_pos {
                         self.emit_check_tdz(reg, span);
                     }
                     if kind == BindingKind::Const {
