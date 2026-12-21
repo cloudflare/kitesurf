@@ -1,0 +1,174 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! A cache that never fills still returns the right value, so only a count reveals it.
+//! Each source below isolates one reason why a site used to leave the fast path.
+
+use crate::Engine;
+use crate::counters::{Event, total};
+
+mod invalidation;
+mod receivers;
+
+#[derive(Debug, PartialEq, Eq)]
+struct SlowPaths {
+    reads: u32,
+    writes: u32,
+    calls: u32,
+}
+
+const NONE: SlowPaths = SlowPaths {
+    reads: 0,
+    writes: 0,
+    calls: 0,
+};
+
+fn run(engine: &mut Engine, source: &str) -> String {
+    engine
+        .eval_script(source)
+        .unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+/// Counts what leaves the fast path while `body` runs ten times. The caches fill during an
+/// earlier call, which is not counted.
+fn slow_paths(engine: &mut Engine, setup: &str, body: &str) -> SlowPaths {
+    run(engine, setup);
+    let spin = format!("function spin(n) {{ for (let i = 0; i < n; i++) {{ {body} }} }} spin(3)");
+    run(engine, &spin);
+    let read = || [Event::ReadMiss, Event::WriteMiss, Event::SlowCall].map(total);
+    let before = read();
+    run(engine, "spin(10)");
+    let after = read();
+    SlowPaths {
+        reads: after[0] - before[0],
+        writes: after[1] - before[1],
+        calls: after[2] - before[2],
+    }
+}
+
+fn assert_fast(setup: &str, body: &str) {
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(slow_paths(&mut engine, setup, body), NONE, "{setup} {body}");
+}
+
+fn pic_tables(engine: &Engine) -> usize {
+    let chunks = &engine.realm().vm.chunks;
+    (1..=chunks.len() as u32)
+        .filter_map(core::num::NonZeroU32::new)
+        .filter_map(|raw| chunks.get(crate::value::ChunkId::new(raw)))
+        .filter_map(|entry| entry.as_resident())
+        .map(|body| body.pics.len())
+        .sum()
+}
+
+#[test]
+fn methods_of_an_assigned_prototype_stay_fast() {
+    assert_fast(
+        "function A() { this.v = 1 } \
+         A.prototype = { scale: 2, m() { return this.v * this.scale } }; \
+         var a = new A(), b = Object.create({ m() { return 1 } });",
+        "a.m(); b.m(); a.scale",
+    );
+}
+
+#[test]
+fn methods_further_up_the_chain_stay_fast() {
+    let setup = "function inherit(C, P) { function T() {} T.prototype = P.prototype; \
+         C.prototype = new T() } \
+         function Base() {} Base.prototype.m = function () { return 1 }; \
+         function Mid() {} inherit(Mid, Base); Mid.prototype.n = function () { return this.m() }; \
+         function Leaf() {} inherit(Leaf, Mid); Leaf.prototype.l = function () {}; \
+         class A { m() { return 1 } } class B extends A { n() {} } class C extends B { l() {} } \
+         var leaf = new Leaf(), c = new C();";
+    assert_fast(setup, "leaf.m(); leaf.n(); leaf.l(); c.m(); c.n(); c.l()");
+}
+
+#[test]
+fn one_shape_with_many_prototypes_stays_fast() {
+    let setup = "var all = []; \
+         function make() { return function (a) { this.init(a) } } \
+         for (let i = 0; i < 14; i++) { const C = make(); \
+             C.prototype = { tag: i, init(a) { this.a = a; return this.tag } }; all.push(C) }";
+    assert_fast(setup, "for (let j = 0; j < all.length; j++) new all[j](j)");
+}
+
+#[test]
+fn builtins_stored_as_dictionaries_stay_fast() {
+    assert_fast(
+        "var list = [1, 2], gone = { a: 1, b: 2, m() { return this.b } }; delete gone.a; \
+         const named = function () { return 1 };",
+        "Math.sqrt(4); Math.PI; list.indexOf(2); gone.b; gone.m(); gone.hasOwnProperty('b'); \
+         named.call(null); named.prototype",
+    );
+}
+
+#[test]
+fn a_site_with_more_shapes_than_its_table_stays_fast() {
+    let setup = "var objects = [], proto = { m() { return 1 } }; \
+         for (let i = 0; i < 12; i++) { const o = Object.create(proto); \
+             for (let j = 0; j < i; j++) o['k' + i + '_' + j] = j; \
+             o.own = i; objects.push(o) }";
+    let body = "for (let j = 0; j < objects.length; j++) { objects[j].own; objects[j].m() }";
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(slow_paths(&mut engine, setup, body), NONE);
+    let tables = pic_tables(&engine);
+    run(&mut engine, "spin(50)");
+    assert_eq!(pic_tables(&engine), tables);
+}
+
+#[test]
+fn a_property_read_before_it_is_written_stays_fast() {
+    assert_fast(
+        "var o = { state: 0, count: 0 };",
+        "o.state = o.state | 1; o.count++; o.count += 2",
+    );
+}
+
+#[test]
+fn a_default_read_before_it_is_shadowed_stays_fast() {
+    assert_fast(
+        "function Lazy() {} Lazy.prototype.value = null; function Slot() { this.kept = null }",
+        "const lazy = new Lazy(); if (lazy.value === null) lazy.value = 1; lazy.value",
+    );
+}
+
+#[test]
+fn one_shape_with_several_inline_capacities_stays_fast() {
+    assert_fast(
+        "var objects = [{ p: 1, q: 2 }, { ...{ p: 1, q: 2 } }, Object.assign({}, { p: 1, q: 2 }), \
+         JSON.parse('{\"p\":1,\"q\":2}'), new (class { p = 1; q = 2 })];",
+        "for (let j = 0; j < objects.length; j++) { objects[j].p; objects[j].q }",
+    );
+}
+
+#[test]
+fn a_collection_does_not_cost_a_site_its_cache() {
+    let setup = "function A() {} A.prototype = { m() { return 1 } }; \
+         class B { b() {} } class C extends B { c() {} } var a = new A(), c = new C(); \
+         var kept = []; function churn() { for (let i = 0; i < 300; i++) kept[i % 7] = { i } }";
+    let mut engine = Engine::new().expect("engine");
+    let body = "a.m(); c.b(); c.c(); kept.indexOf(0)";
+    slow_paths(&mut engine, setup, body);
+    let tables = pic_tables(&engine);
+    run(&mut engine, "churn()");
+    let realm = engine.realm_mut();
+    let freed = realm.vm.collect_garbage(&mut crate::DefaultHost);
+    assert!(freed.objects_freed > 0 || cfg!(feature = "gc_zeal"));
+    let before = total(Event::ReadMiss);
+    run(&mut engine, "spin(10)");
+    assert_eq!(total(Event::ReadMiss), before);
+    assert_eq!(pic_tables(&engine), tables);
+}
+
+#[test]
+fn a_site_that_alternates_between_kinds_keeps_its_cache() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "var mixed = ['abc', [1, 2], 'de', [3]], sum = 0;";
+    let body = "for (let j = 0; j < mixed.length; j++) sum += mixed[j].length";
+    assert_eq!(slow_paths(&mut engine, setup, body), NONE);
+    let tables = pic_tables(&engine);
+    run(&mut engine, "spin(10)");
+    assert_eq!(pic_tables(&engine), tables);
+    assert_eq!(run(&mut engine, "sum"), (23 * 8).to_string());
+}

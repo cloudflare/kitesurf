@@ -362,6 +362,8 @@ fn push_js_frame(
     site: CallSite,
     construct: bool,
 ) -> CallOutcome {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::SlowCall);
     let CallSite {
         caller_base,
         a,

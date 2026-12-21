@@ -21,6 +21,8 @@ use super::{
     FLAG_NON_CONSTRUCTIBLE, R, arg, ctor, err, fresh_object, make_array_owned, method, set_prop,
     sval, to_bool, to_num, with_roots,
 };
+mod array_like;
+use array_like::{MAX_ITEMS, copy_elements};
 const DF: &str = "enumerable,configurable,value,writable,get,set";
 const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
 fn type_error(message: &str) -> JsError {
@@ -272,7 +274,13 @@ pub(crate) fn create_list_from_array_like(
     if !value.is_object() {
         return Err(type_error("CreateListFromArrayLike called on non-object"));
     }
-    const MAX_ITEMS: f64 = 1_000_000.0;
+    let is_key = |item: &Value| item.is_string() || item.is_symbol();
+    if let Some(list) = copy_elements(vm, value) {
+        if keys_only && !list.iter().all(is_key) {
+            return Err(type_error("ownKeys keys must be strings or symbols"));
+        }
+        return Ok(list);
+    }
     const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
     let length_atom = vm.atoms.intern("length");
     let length_value = object_get(vm, host, value, length_atom, value)?;
@@ -282,7 +290,7 @@ pub(crate) fn create_list_from_array_like(
     } else {
         number.max(0.0).trunc().min(MAX_SAFE)
     };
-    if length > MAX_ITEMS {
+    if length > MAX_ITEMS as f64 {
         return Err(err(ErrorKind::RangeError, "array-like is too large"));
     }
     let count = length as u32;
@@ -293,7 +301,7 @@ pub(crate) fn create_list_from_array_like(
             let key = index_to_key(vm, index);
             let atom = key_to_atom(vm, host, key)?;
             let item = object_get(vm, host, value, atom, value)?;
-            if keys_only && !item.is_string() && !item.is_symbol() {
+            if keys_only && !is_key(&item) {
                 return Err(type_error("ownKeys keys must be strings or symbols"));
             }
             vm.root_temp(item);

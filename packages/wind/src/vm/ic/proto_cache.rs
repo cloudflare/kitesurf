@@ -1,0 +1,239 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! A shape says nothing about the prototype, so one site can meet many prototypes with one
+//! shape. All sites share this table, keyed by prototype and name, instead of growing their own.
+
+use crate::atom::Atom;
+use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::call_cold::private_raw_atom;
+use crate::vm::property::own_private;
+use crate::vm::property_cold::closure_has_prototype;
+use crate::vm::Vm;
+
+const INDEX_BITS: u32 = 10;
+const ENTRIES: usize = 1 << INDEX_BITS;
+/// Stands for "not in the first prototype's shape"; no object can ever have this shape.
+/// The reserved shapes would not do, because a prototype can be a dictionary or empty.
+pub(crate) const NO_HOLDER: ShapeId = ShapeId(u32::MAX);
+
+#[derive(Clone, Copy)]
+struct Entry {
+    start: u32,
+    atom: u32,
+    epoch: u32,
+    /// A value held further up depends on every object below it, and those can be in any epoch
+    /// bucket. Values on the first prototype keep to its own bucket, so unrelated writes spare them.
+    above: bool,
+    value: Value,
+}
+
+impl Entry {
+    const EMPTY: Self = Self {
+        start: 0,
+        atom: 0,
+        epoch: 0,
+        above: false,
+        value: Value::UNDEFINED,
+    };
+
+    fn is_for(&self, start: ObjectId, atom: Atom) -> bool {
+        self.start == start.raw() && self.atom == atom.0
+    }
+}
+
+/// Boxed because embedders move the `Vm` in and out of its owner around host callbacks,
+/// and the table would otherwise be copied each time.
+#[derive(Clone)]
+pub(crate) struct ProtoCache {
+    entries: Box<[Entry; ENTRIES]>,
+}
+
+impl ProtoCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Box::new([Entry::EMPTY; ENTRIES]),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.fill(Entry::EMPTY);
+    }
+}
+
+fn epoch(vm: &Vm, start: u32, above: bool) -> u32 {
+    if above {
+        vm.heap.shapes.global_proto_epoch() as u32
+    } else {
+        vm.heap.shapes.proto_epoch(start as usize)
+    }
+}
+
+/// Callers must already know that the receiver has no such property of its own, because the
+/// table only covers the chain from `start` upwards.
+#[inline(never)]
+pub(crate) fn inherited(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Value> {
+    let mixed = (start.raw() ^ atom.0.rotate_left(16)).wrapping_mul(0x9E37_79B1);
+    let index = (mixed >> (u32::BITS - INDEX_BITS)) as usize;
+    for way in [index, index ^ 1] {
+        let entry = &vm.proto_cache.entries[way];
+        if entry.is_for(start, atom) && entry.epoch == epoch(vm, entry.start, entry.above) {
+            return Some(entry.value);
+        }
+    }
+    fill(vm, start, atom, index)
+}
+
+#[inline(never)]
+fn fill(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> Option<Value> {
+    let (owner, value) = resolve(vm, start, atom)?;
+    watch(vm, start, owner);
+    let above = owner != start;
+    let entry = Entry {
+        start: start.raw(),
+        atom: atom.0,
+        epoch: epoch(vm, start.raw(), above),
+        above,
+        value,
+    };
+    let entries = &mut vm.proto_cache.entries;
+    if !entries[index].is_for(start, atom) {
+        entries[index ^ 1] = entries[index];
+    }
+    entries[index] = entry;
+    Some(value)
+}
+
+/// Only an unchanging answer can be stored, so the walk gives up at a getter and at anything
+/// that computes its properties. Global bindings also live outside the global object.
+fn resolve(vm: &Vm, start: ObjectId, atom: Atom) -> Option<(ObjectId, Value)> {
+    if answered_by_kind(vm, atom) {
+        return None;
+    }
+    let mut current = Some(start);
+    while let Some(id) = current {
+        let header = vm.heap.header(id);
+        if computes_properties(header) || vm.global_object == Some(id) {
+            return None;
+        }
+        match own_data(vm, id, header, atom) {
+            Own::Data(value) => return Some((id, value)),
+            Own::Other => return None,
+            Own::Missing => current = header.proto,
+        }
+    }
+    None
+}
+
+/// Writes to a marked object leave the fast path and bump its epoch, which is what makes the
+/// stored value safe. An unmarked object anywhere on the chain could change unnoticed.
+fn watch(vm: &mut Vm, start: ObjectId, owner: ObjectId) {
+    let mut current = Some(start);
+    while let Some(id) = current {
+        let mut header = vm.heap.header(id);
+        if header.flags & FLAG_IS_PROTO == 0 {
+            header.flags |= FLAG_IS_PROTO;
+            vm.heap.set_header(id, &header);
+        }
+        current = header.proto.filter(|_| id != owner);
+    }
+}
+
+/// Arrays, strings and typed arrays take these names from their elements, and share shapes
+/// with objects that inherit them. Private names resolve by brand, not by inheritance.
+pub(crate) fn answered_by_kind(vm: &Vm, atom: Atom) -> bool {
+    private_raw_atom(atom).is_some()
+        || vm.atoms.resolve(atom).is_some_and(|name| {
+            matches!(name, "length" | "NaN" | "Infinity")
+                || name.starts_with(|first: char| first == '-' || first.is_ascii_digit())
+        })
+}
+
+fn computes_properties(header: ObjHeader) -> bool {
+    matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy) || header.shape == ShapeId::PROXY
+}
+
+enum Own {
+    Data(Value),
+    Missing,
+    Other,
+}
+
+/// A function creates its `length` and `name` when something first looks for them. Until then
+/// it only seems to lack them, and a cached answer would come from its prototype instead.
+pub(crate) fn creates_on_first_use(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
+    header.kind == ObjectKind::Closure
+        && matches!(vm.atoms.resolve(atom), Some("length" | "name"))
+}
+
+fn own_data(vm: &Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Own {
+    let Some((flags, value, _)) = own_private(vm, id, atom) else {
+        return if creates_on_first_use(vm, header, atom) {
+            Own::Other
+        } else {
+            Own::Missing
+        };
+    };
+    let hidden = header.kind == ObjectKind::Closure
+        && atom == vm.atom_prototype
+        && !closure_has_prototype(vm, header);
+    if hidden || flags.is_accessor() || value.is_empty() {
+        return Own::Other;
+    }
+    Own::Data(value)
+}
+
+/// Dictionaries all have the same shape, and a full site has no room for another one. In both
+/// cases the shape decides nothing, so the receiver itself is searched before its prototypes.
+#[inline(never)]
+pub(crate) fn lookup(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Value> {
+    let header = vm.heap.header(id);
+    if computes_properties(header) {
+        return None;
+    }
+    match own_data(vm, id, header, atom) {
+        Own::Data(value) => Some(value),
+        Own::Other => None,
+        Own::Missing => inherited(vm, header.proto?, atom),
+    }
+}
+
+/// A dictionary or an owner further up has no slot that the first prototype's shape vouches
+/// for. Those sites get `NO_HOLDER`, so they always ask the shared table.
+pub(crate) fn describe(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<(ShapeId, u16)> {
+    let header = vm.heap.header(start);
+    if header.shape.is_dynamic()
+        && atom != vm.atom_prototype
+        && !answered_by_kind(vm, atom)
+        && let Some(slot) = vm.heap.shapes.lookup(header.shape, atom)
+        && !slot.flags.is_accessor()
+    {
+        return Some((header.shape, slot.offset));
+    }
+    inherited(vm, start, atom).map(|_| (NO_HOLDER, 0))
+}
+
+/// While the first prototype keeps the shape the site saw, the slot holds the current value,
+/// so this needs neither an epoch nor a mark that would slow writes to the prototype.
+#[inline]
+pub(crate) fn from_prototype(
+    vm: &mut Vm,
+    start: ObjectId,
+    atom: Atom,
+    holder: ShapeId,
+    offset: u32,
+) -> Option<Value> {
+    let (shape, aux, inline_cap) = vm.heap.shape_aux_cap_of(start);
+    if shape != holder {
+        return inherited(vm, start, atom);
+    }
+    if offset < u32::from(inline_cap) {
+        return Some(vm.heap.inline_value(start, offset as u8));
+    }
+    let values = vm.heap.overflows.get_raw(aux)?;
+    values
+        .get((offset - u32::from(inline_cap)) as usize)
+        .copied()
+}

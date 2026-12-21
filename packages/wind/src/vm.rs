@@ -255,7 +255,7 @@ pub struct Vm {
     pub(crate) native_depth: u32,
     pub tier_up_yields: u32,
     pub(crate) iterators: Vec<Option<iter::IteratorState>>,
-    pub(crate) proto_cache: [ic::ProtoCacheEntry; ic::PROTO_CACHE_LEN],
+    pub(crate) proto_cache: ic::ProtoCache,
     pub(crate) next_private_key: u32,
 }
 
@@ -305,7 +305,7 @@ impl Vm {
             native_depth: 0,
             tier_up_yields: 0,
             iterators: Vec::new(),
-            proto_cache: [ic::ProtoCacheEntry::EMPTY; ic::PROTO_CACHE_LEN],
+            proto_cache: ic::ProtoCache::new(),
             next_private_key: 1,
         }
     }

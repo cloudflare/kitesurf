@@ -474,6 +474,7 @@ pub enum IcKind {
     HostDirect = 7,
     Polymorphic = 8,
     Megamorphic = 9,
+    Dictionary = 10,
 }
 
 /// 16-byte power-of-2 inline cache slot (zero STLF stalls).
@@ -513,6 +514,7 @@ impl InlineCache {
             7 => IcKind::HostDirect,
             8 => IcKind::Polymorphic,
             9 => IcKind::Megamorphic,
+            10 => IcKind::Dictionary,
             _ => IcKind::Uninitialized,
         }
     }
@@ -537,7 +539,6 @@ pub struct PicEntry {
     pub shape: ShapeId,
     pub slot_or_target: u32,
     pub aux: u32,
-    pub cached_val: Value,
 }
 
 /// Fixed 8-entry polymorphic inline cache table.
@@ -555,7 +556,6 @@ impl Default for PicTable {
                 shape: ShapeId::EMPTY,
                 slot_or_target: 0,
                 aux: 0,
-                cached_val: Value::UNDEFINED,
             }; 8],
         }
     }

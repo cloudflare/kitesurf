@@ -703,6 +703,7 @@ fn apply_new_target_prototype(
             if header.proto != Some(proto_id) {
                 header.proto = Some(proto_id);
                 vm.heap.set_header(result_id, &header);
+                property::bump_proto_if_needed(vm, result_id);
             }
         }
         Ok(())
