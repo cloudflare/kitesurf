@@ -98,6 +98,43 @@ fn resolve_replaced_size_inner(
     }
 }
 
+pub(crate) fn control_metadata(
+    ctx: &mut LayoutCtx<'_>,
+    node: &crate::box_tree::BoxNode,
+) -> BoxMetadata {
+    let mut meta = *ctx.boxes.meta_of(node);
+    if !meta.is_form_control {
+        return meta;
+    }
+    let (Some(doc), Some(id)) = (ctx.doc, node.node_id) else {
+        return meta;
+    };
+    if !doc.element(id).is_some_and(|el| &*el.local_name == "input") {
+        return meta;
+    }
+    let kind = doc
+        .attr(id, &markup5ever::local_name!("type"))
+        .unwrap_or("");
+    let default = if kind.eq_ignore_ascii_case("button") {
+        ""
+    } else if kind.eq_ignore_ascii_case("submit") {
+        "Submit"
+    } else if kind.eq_ignore_ascii_case("reset") {
+        "Reset"
+    } else {
+        return meta;
+    };
+    let label = doc
+        .attr(id, &markup5ever::local_name!("value"))
+        .unwrap_or(default);
+    let style = ctx.boxes.style_by_id(node.style_id);
+    let size = super::inline::control_text_size(ctx.text, style, label);
+    meta.natural_width = Some(size.width);
+    meta.natural_height = Some(size.height);
+    meta.aspect_ratio = None;
+    meta
+}
+
 /// Measure the intrinsic inline size of a replaced box.
 pub fn measure_replaced(
     ctx: &mut LayoutCtx<'_>,
@@ -108,8 +145,8 @@ pub fn measure_replaced(
         return IntrinsicSizes::default();
     };
     let style = ctx.boxes.style_by_id(node.style_id);
-    let meta = ctx.boxes.meta_of(node);
-    let size = resolve_replaced_size_inner(style, meta, space, false);
+    let meta = control_metadata(ctx, node);
+    let size = resolve_replaced_size_inner(style, &meta, space, false);
     let (ew, eh) = padding_border_extents(style, space.pct_inline);
     let (w, h) = ((size.width - ew).max(0.0), (size.height - eh).max(0.0));
     let inline = if space.writing_mode.is_vertical() {
@@ -140,6 +177,30 @@ fn is_percent_length(value: LengthPctAuto) -> bool {
         || matches!(value, LengthPctAuto::Calc { pct, .. } if pct != 0.0)
 }
 
+fn text_input_value(doc: &wave_dom::Document, id: wave_dom::NodeId) -> Option<&str> {
+    if &*doc.element(id)?.local_name != "input" {
+        return None;
+    }
+    let kind = doc
+        .attr(id, &markup5ever::local_name!("type"))
+        .unwrap_or("");
+    if !["", "text", "search", "tel", "url", "email"]
+        .iter()
+        .any(|ty| kind.eq_ignore_ascii_case(ty))
+    {
+        return None;
+    }
+    if let Some(wave_dom::element::FormControlState::TextInput {
+        value,
+        value_dirty: true,
+        ..
+    }) = doc.form_control_state(id)
+    {
+        return Some(value);
+    }
+    doc.attr(id, &markup5ever::local_name!("value"))
+}
+
 /// Lay out a replaced element as a leaf fragment at the resolved border-box size.
 pub fn layout_replaced(
     ctx: &mut LayoutCtx<'_>,
@@ -154,7 +215,7 @@ pub fn layout_replaced(
         ));
     };
     let style = ctx.boxes.style_by_id(node.style_id);
-    let meta = ctx.boxes.meta_of(node);
+    let meta = &control_metadata(ctx, node);
     let size = if space.used_inline.is_some() || space.used_block.is_some() {
         used_replaced_size(style, meta, space)
     } else {
@@ -171,8 +232,23 @@ pub fn layout_replaced(
     let m = style
         .margin
         .map(|v| v.resolve(space.pct_inline).unwrap_or(0.0));
+    let mut scroll = size;
+    if meta.is_form_control {
+        if let Some(value) = ctx
+            .doc
+            .zip(node.node_id)
+            .and_then(|(doc, id)| text_input_value(doc, id))
+            .filter(|text| !text.is_empty())
+        {
+            let advance = super::inline::control_text_size(ctx.text, style, value).width;
+            let (extra, _) = padding_border_extents(style, space.pct_inline);
+            scroll.width = size.width.max(advance + extra);
+        }
+    }
     ctx.fragments.alloc_fragment(
         FragmentInit::new(box_id, node.node_id, border_rect)
+            .scroll_overflow(scroll)
+            .clips_overflow(scroll.width > size.width)
             .padding(resolved_padding(style, space.pct_inline))
             .border(resolved_border(style))
             .margin(edges(m[0], m[1], m[2], m[3]))

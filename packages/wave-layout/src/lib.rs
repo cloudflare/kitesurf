@@ -1738,6 +1738,21 @@ mod tests {
     }
 
     #[test]
+    fn input_button_width_follows_the_label_unless_sized_by_css() {
+        let (doc, engine) = layout_html(
+            r#"<!doctype html><input id="empty" type="button">
+            <input id="short" type="button" value="A">
+            <input id="long" type="button" value="BUTTON">
+            <input id="fixed" type="button" style="width:90px" value="BUTTON">"#,
+        );
+        let width = |id| rect_of(&doc, &engine, id).width;
+        close(width("empty"), 16.0);
+        assert!(width("short") > width("empty"));
+        assert!(width("long") > width("short"));
+        close(width("fixed"), 90.0);
+    }
+
+    #[test]
     fn replaced_border_box_aspect_ratio_applies_to_border_box() {
         let (doc, engine) = layout_html(
             "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\

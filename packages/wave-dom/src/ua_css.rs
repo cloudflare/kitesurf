@@ -76,6 +76,12 @@ th { font-weight: bold; text-align: center; }
 button, input, select, textarea { display: inline-block; }
 button, select { box-sizing: border-box; }
 input, textarea { box-sizing: content-box; }
+input[type="button" i], input[type="submit" i], input[type="reset" i] {
+    box-sizing: border-box;
+    font: 13.3333px Arial, sans-serif;
+    padding: 1px 6px;
+    border: 2px outset ButtonBorder;
+}
 textarea { white-space: pre-wrap; }
 img, *|svg, canvas, video, iframe, embed, object { display: inline; }
 iframe { border: 2px inset; }
