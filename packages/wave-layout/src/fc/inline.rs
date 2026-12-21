@@ -32,7 +32,7 @@ const FONT_CACHE_NONE: u32 = u32::MAX - 1;
 const FONT_SLOT_EMPTY: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]
-struct AsciiFontSlot { key: u64, font: u32, weight: f32 }
+struct AsciiFontSlot { key: u64, style_id: u32, font: u32, weight: f32 }
 
 /// Fixed cache of per-style font resolutions, boxed to keep stack frames small.
 struct AsciiFontCache {
@@ -48,7 +48,7 @@ impl Default for AsciiFontCache {
         Self {
             generation: u32::MAX,
             len: usize::MAX,
-            slots: Box::new([AsciiFontSlot { key: FONT_SLOT_EMPTY, font: FONT_CACHE_NONE, weight: 0.0 }; FONT_CACHE_SLOTS]),
+            slots: Box::new([AsciiFontSlot { key: FONT_SLOT_EMPTY, style_id: u32::MAX, font: FONT_CACHE_NONE, weight: 0.0 }; FONT_CACHE_SLOTS]),
         }
     }
 }
@@ -67,7 +67,7 @@ impl AsciiFontCache {
 
     #[inline]
     fn clear_slots(&mut self) {
-        self.slots.fill(AsciiFontSlot { key: FONT_SLOT_EMPTY, font: FONT_CACHE_NONE, weight: 0.0 });
+        self.slots.fill(AsciiFontSlot { key: FONT_SLOT_EMPTY, style_id: u32::MAX, font: FONT_CACHE_NONE, weight: 0.0 });
     }
 
     #[inline]
@@ -96,13 +96,13 @@ impl AsciiFontCache {
         let key = cluster_cache_key(style_id, text, language);
         let index = (key as usize) & (FONT_CACHE_SLOTS - 1);
         let slot = self.slots[index];
-        if slot.key == key {
+        if slot.key == key && slot.style_id == style_id.0 {
             return if slot.font == FONT_CACHE_NONE { None } else { FontId::from_index(slot.font).map(|font| (font, slot.weight)) };
         }
         let resolved = resolve_style_font_text(fonts, style, text, language);
         let font = resolved.map(|resolved| resolved.id);
         let weight = resolved.map_or(style.font_weight, |resolved| resolved.weight);
-        self.slots[index] = AsciiFontSlot { key, font: font.map_or(FONT_CACHE_NONE, FontId::index), weight };
+        self.slots[index] = AsciiFontSlot { key, style_id: style_id.0, font: font.map_or(FONT_CACHE_NONE, FontId::index), weight };
         font.map(|font| (font, weight))
     }
 }
@@ -3010,16 +3010,22 @@ fn build_visuals(items: &[Item], pool: &[Part], plan: Plan, align: TextAlign, ex
 #[derive(Clone, Copy, Default)]
 struct ParentMetrics { ascent: f32, descent: f32, x_height: f32 }
 fn cluster_cache_key(style_id: StyleId, text: &str, language: Option<&str>) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(style_id.0);
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in style_id.0.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
     for byte in text.bytes() {
         hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        hash = hash.wrapping_mul(FNV_PRIME);
     }
     hash ^= 0xff;
+    hash = hash.wrapping_mul(FNV_PRIME);
     if let Some(language) = language {
         for byte in language.bytes() {
             hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            hash = hash.wrapping_mul(FNV_PRIME);
         }
     }
     hash
