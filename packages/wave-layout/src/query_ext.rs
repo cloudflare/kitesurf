@@ -168,21 +168,26 @@ struct HitBuckets {
     pos: Vec<(i32, usize, FragmentId)>,
 }
 
-fn collect_hit_order(tree: &FragmentTree, root: FragmentId, out: &mut Vec<FragmentId>) {
+fn collect_hit_order(
+    tree: &FragmentTree,
+    boxes: Option<&crate::box_tree::BoxTree>,
+    root: FragmentId,
+    out: &mut Vec<FragmentId>,
+) {
     out.push(root);
     let mut buckets = HitBuckets::default();
     let mut flow = FlowOrder::default();
     let mut counter = 0usize;
-    collect_hit_participants(tree, root, &mut counter, &mut flow, &mut buckets);
+    collect_hit_participants(tree, boxes, root, &mut counter, &mut flow, &mut buckets);
     buckets.neg.sort_by_key(|(z, order, _)| (*z, *order));
     for (_, _, id) in buckets.neg {
-        collect_hit_order(tree, id, out);
+        collect_hit_order(tree, boxes, id, out);
     }
     flow.extend_into(out);
     buckets.pos0.sort_by_key(|(order, _)| *order);
     for (_, entry) in buckets.pos0 {
         match entry {
-            ZeroOrder::Stack(id) => collect_hit_order(tree, id, out),
+            ZeroOrder::Stack(id) => collect_hit_order(tree, boxes, id, out),
             ZeroOrder::Auto(owner, local) => {
                 out.push(owner);
                 local.extend_into(out);
@@ -191,12 +196,13 @@ fn collect_hit_order(tree: &FragmentTree, root: FragmentId, out: &mut Vec<Fragme
     }
     buckets.pos.sort_by_key(|(z, order, _)| (*z, *order));
     for (_, _, id) in buckets.pos {
-        collect_hit_order(tree, id, out);
+        collect_hit_order(tree, boxes, id, out);
     }
 }
 
 fn collect_hit_participants(
     tree: &FragmentTree,
+    boxes: Option<&crate::box_tree::BoxTree>,
     parent: FragmentId,
     counter: &mut usize,
     flow: &mut FlowOrder,
@@ -206,8 +212,11 @@ fn collect_hit_participants(
         let Some(fragment) = tree.get(child) else {
             continue;
         };
+        // A generated box can be laid out under a different ancestor. Its
+        // source order still belongs with the element that generated it.
         let order = fragment
             .node_id
+            .or_else(|| boxes?.pseudo_origin(fragment.box_id))
             .map_or(u32::MAX as usize + *counter, |node| node.index() as usize);
         *counter += 1;
         if fragment.is_stacking_context() {
@@ -221,21 +230,21 @@ fn collect_hit_participants(
             }
         } else if fragment.is_positioned() {
             let mut local = FlowOrder::default();
-            collect_hit_participants(tree, child, counter, &mut local, buckets);
+            collect_hit_participants(tree, boxes, child, counter, &mut local, buckets);
             buckets.pos0.push((order, ZeroOrder::Auto(child, local)));
         } else if fragment.is_float() {
             let mut sub = FlowOrder::default();
-            collect_hit_participants(tree, child, counter, &mut sub, buckets);
+            collect_hit_participants(tree, boxes, child, counter, &mut sub, buckets);
             flow.floats.push(child);
             sub.extend_into(&mut flow.floats);
         } else if fragment.is_inline_level() {
             let mut sub = FlowOrder::default();
-            collect_hit_participants(tree, child, counter, &mut sub, buckets);
+            collect_hit_participants(tree, boxes, child, counter, &mut sub, buckets);
             flow.inline.push(child);
             sub.extend_into(&mut flow.inline);
         } else {
             flow.blocks.push(child);
-            collect_hit_participants(tree, child, counter, flow, buckets);
+            collect_hit_participants(tree, boxes, child, counter, flow, buckets);
         }
     }
 }
@@ -246,17 +255,18 @@ pub fn hit_test_stack(
     hit_point: PhysicalPoint,
     scroll: &ScrollState,
 ) -> Vec<HitTestResult> {
-    hit_candidates(tree, hit_point, scroll).collect()
+    hit_candidates(tree, None, hit_point, scroll).collect()
 }
 
 pub(crate) fn hit_candidates<'a>(
     tree: &'a FragmentTree,
+    boxes: Option<&'a crate::box_tree::BoxTree>,
     hit_point: PhysicalPoint,
     scroll: &'a ScrollState,
 ) -> impl Iterator<Item = HitTestResult> + 'a {
     let mut order = Vec::new();
     if let Some(root) = tree.root() {
-        collect_hit_order(tree, root, &mut order);
+        collect_hit_order(tree, boxes, root, &mut order);
     }
     order
         .into_iter()

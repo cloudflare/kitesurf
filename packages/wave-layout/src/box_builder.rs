@@ -1009,6 +1009,7 @@ impl Builder<'_> {
         };
         let style_id = self.tree.push_style(style);
         let pseudo_box = self.tree.alloc_box(BoxNode::new(kind, None, style_id));
+        self.tree.set_pseudo_origin(pseudo_box, node);
         if !content.is_empty() {
             let text_style = self.text_style_for(style_id);
             let text = self.tree.alloc_synthetic_text(content, text_style);
@@ -2845,6 +2846,21 @@ mod tests {
         collect(&tree, &doc, wrap, &mut texts);
         assert_eq!(texts.first().copied(), Some("B"), "texts={texts:?}");
         assert_eq!(texts.last().copied(), Some("A"), "texts={texts:?}");
+    }
+
+    #[test]
+    fn pseudo_boxes_record_their_originating_element() {
+        let doc = parse_resolved(
+            "<style>#link::after{content:\"\";position:absolute;inset:0}</style>\
+             <div id=\"wrap\" style=\"position:relative\">\
+             <a id=\"link\" href=\"#\" style=\"display:contents\"></a></div>",
+        );
+        let tree = build_box_tree(&doc);
+        let wrap = box_for(&tree, &doc, "wrap");
+        let pseudo = tree.children(wrap).next().expect("pseudo box");
+        assert_eq!(tree.get(pseudo).and_then(|b| b.node_id), None);
+        assert_eq!(tree.pseudo_origin(pseudo), Some(find_by_id(&doc, "link")));
+        assert_eq!(tree.pseudo_origin(wrap), None);
     }
 
     #[test]
