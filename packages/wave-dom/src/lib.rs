@@ -408,6 +408,7 @@ pub(crate) struct AuthorSheetEntry {
     pub disabled: bool,
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
+    pub counter_style_aliases: Box<[(String, Option<String>)]>,
 }
 
 /// SoA DOM tree, text/string arenas, Shadow DOM slot maps, and Stylo 0.25 stylist.
@@ -4132,6 +4133,7 @@ impl Document {
             disabled: false,
             has_has_selector: has_has,
             has_sibling_selector: has_sibling,
+            counter_style_aliases: css_compat::counter_style_aliases(css),
         });
         self.recompute_selector_features();
         self.full_restyle_needed = true;
@@ -4143,6 +4145,39 @@ impl Document {
     /// Iterate over the document's author stylesheets in cascade order.
     pub fn author_stylesheets(&self) -> impl Iterator<Item = &ServoArc<Stylesheet>> {
         self.author_stylesheets.iter().map(|entry| &entry.sheet)
+    }
+
+    /// Visit, in cascade order, the `@counter-style` aliases and tombstones of the enabled
+    /// author sheets whose media match; Stylo's Servo build drops the at-rule itself.
+    pub fn for_each_counter_style_alias(&self, mut visit: impl FnMut(&str, Option<&str>)) {
+        use style::stylesheets::StylesheetInDocument;
+        if self
+            .author_stylesheets
+            .iter()
+            .all(|entry| entry.counter_style_aliases.is_empty())
+        {
+            return;
+        }
+        let guard = self.shared_lock.read();
+        let device = self.stylist.device();
+        let custom_media = self
+            .stylist
+            .cascade_data()
+            .borrow_for_origin(Origin::Author)
+            .custom_media_map();
+        for entry in &self.author_stylesheets {
+            let aliases = &entry.counter_style_aliases;
+            if entry.disabled || aliases.is_empty() {
+                continue;
+            }
+            let sheet = &entry.sheet;
+            if !sheet.is_effective_for_device(device, custom_media, &guard) {
+                continue;
+            }
+            for (name, base) in aliases.iter() {
+                visit(name, base.as_deref());
+            }
+        }
     }
 
     /// Return the media attribute text stored for author stylesheet `index`.
@@ -4231,6 +4266,7 @@ impl Document {
                 disabled: false,
                 has_has_selector: has_has,
                 has_sibling_selector: has_sibling,
+                counter_style_aliases: css_compat::counter_style_aliases(css),
             },
         );
         self.recompute_selector_features();
@@ -4610,6 +4646,7 @@ impl Document {
                 disabled: false,
                 has_has_selector: has_has,
                 has_sibling_selector: has_sibling,
+                counter_style_aliases: css_compat::counter_style_aliases(&css),
             },
         );
         self.recompute_selector_features();
@@ -8257,6 +8294,29 @@ mod tests {
         assert!(doc.set_stylesheet_disabled(s, false));
         doc.resolve_styles();
         assert_eq!(computed_color(&doc, d), red());
+    }
+
+    #[test]
+    fn counter_style_aliases_follow_sheet_media_and_disabled_state() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><head>\
+             <style id='a'>@counter-style one { system: extends disc; }</style>\
+             <style media='print'>@counter-style two { system: extends circle; }</style>\
+             <style>@counter-style one { system: cyclic; symbols: x; }</style>\
+             </head><body></body></html>",
+        );
+        let aliases = |doc: &Document| {
+            let mut out = Vec::new();
+            doc.for_each_counter_style_alias(|name, base| {
+                out.push((name.to_owned(), base.map(str::to_owned)));
+            });
+            out
+        };
+        let one = |base: Option<&str>| ("one".to_owned(), base.map(str::to_owned));
+        assert_eq!(aliases(&doc), [one(Some("disc")), one(None)]);
+        let a = doc.get_element_by_id("a").expect("style");
+        assert!(doc.set_stylesheet_disabled(a, true));
+        assert_eq!(aliases(&doc), [one(None)]);
     }
 
     #[test]

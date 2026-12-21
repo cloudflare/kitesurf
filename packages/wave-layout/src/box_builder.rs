@@ -9,6 +9,7 @@ use std::sync::Arc;
 use style::counter_style::CounterStyle;
 use style::selector_parser::PseudoElement;
 use crate::counters::{format_marker, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle};
+use crate::counters::CounterStyleAliases;
 use crate::geometry::Direction;
 use wave_dom::element::{ElementData, FormControlState, ReplacedData};
 use wave_dom::flat_tree::{flat_children, flat_parent, for_each_flat_child};
@@ -56,11 +57,13 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
     };
     let attr_content_rules = parse_attr_content_rules(doc, &style_css, &style_css_lower);
     let counter_rules = parse_counter_rules(doc, &style_css, &style_css_lower);
+    let counter_styles = CounterStyleAliases::from_document(doc);
     let mut builder = Builder {
         doc,
         tree,
         attr_content_rules,
         counter_rules,
+        counter_styles,
         display_override_cache: FxHashMap::default(),
         anonymous_style_cache: FxHashMap::default(),
         default_display_cache: FxHashMap::default(),
@@ -109,6 +112,7 @@ struct Builder<'a> {
     tree: BoxTree,
     attr_content_rules: Vec<AttrContentRule>,
     counter_rules: Vec<CounterRule>,
+    counter_styles: CounterStyleAliases,
     display_override_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     anonymous_style_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     default_display_cache: FxHashMap<DisplayMode, StyleId>,
@@ -1179,8 +1183,9 @@ impl Builder<'_> {
     }
 
     fn marker_style_for_node(&self, node: NodeId, style: StyleId) -> MarkerStyle {
+        let aliases = &self.counter_styles;
         let computed = self.doc.with_computed_style(node, |cv| {
-            marker_style_from_computed(&cv.get_list().list_style_type.0)
+            marker_style_from_computed(&cv.get_list().list_style_type.0, aliases)
         });
         if let Some(marker) = computed {
             return marker;
@@ -1577,11 +1582,14 @@ fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option
     })
 }
 
-fn marker_style_from_computed(value: &CounterStyle) -> MarkerStyle {
+fn marker_style_from_computed(value: &CounterStyle, aliases: &CounterStyleAliases) -> MarkerStyle {
     match value {
         CounterStyle::None => MarkerStyle::None,
         CounterStyle::String(text) => MarkerStyle::Text(text.to_string()),
-        CounterStyle::Name(name) => MarkerStyle::from_name(&name.0),
+        CounterStyle::Name(name) => match aliases.resolve(&name.0) {
+            Some(kind) => MarkerStyle::BuiltIn(kind),
+            None => MarkerStyle::from_name(&name.0),
+        },
         CounterStyle::Symbols { .. } => MarkerStyle::Unknown,
     }
 }
@@ -3036,6 +3044,23 @@ mod tests {
         assert_eq!(marker("r2"), "1. ");
         assert_eq!(marker("l1"), "a. ");
         assert_eq!(marker("l2"), "b. ");
+    }
+
+    #[test]
+    fn list_markers_follow_counter_style_extends_aliases() {
+        let doc = parse_resolved(
+            "<style>@counter-style my-circle { system: extends circle; }\
+             @counter-style paren { system: extends decimal; suffix: ') '; }</style>\
+             <style media=\"print\">@counter-style printed { system: extends square; }</style>\
+             <ul style=\"list-style:my-circle inside\"><li id=\"a\">a</li></ul>\
+             <ol style=\"list-style-type:paren\"><li id=\"b\">b</li></ol>\
+             <ul style=\"list-style-type:printed\"><li id=\"c\">c</li></ul>",
+        );
+        let tree = build_box_tree(&doc);
+        let texts = |id: &str| child_texts(&tree, &doc, box_for(&tree, &doc, id));
+        assert!(texts("a").contains(&"\u{25E6} "), "{:?}", texts("a"));
+        assert!(texts("b").contains(&"\u{25A1}"), "{:?}", texts("b"));
+        assert!(texts("c").contains(&"\u{25A1}"), "{:?}", texts("c"));
     }
 
     #[test]
