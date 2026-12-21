@@ -9,6 +9,7 @@ mod baseline;
 mod inner {
 use super::baseline::{BaselineShift, BoxExtents, LineExtents, ParentMetrics};
 use std::cell::Cell;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use style::values::computed::UnicodeBidi;
 use wave_dom::flat_tree::{flat_parent, for_each_flat_child};
@@ -119,9 +120,29 @@ fn new_inline_scratch() -> Box<InlineScratch> {
 
 #[derive(Clone, Copy)]
 struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift }
-/// A relative or filtered inline that contains positioned descendants.
-#[derive(Clone, Copy)]
-struct RelativeOwner { node: NodeId, style: StyleId, offset_y: f32, base: BaselineShift }
+/// Containing block that a positioned inline element forms, grown as its lines are placed so a
+/// box anchored to it does not search the fragments of every other inline element.
+struct RelativeOwner {
+    style_id: StyleId,
+    offset_y: f32,
+    base: BaselineShift,
+    line: Option<(f32, f32)>,
+    ends: Option<(PhysicalRect, PhysicalRect)>,
+    min: (f32, f32),
+    max: (f32, f32),
+}
+
+impl RelativeOwner {
+    fn new(style_id: StyleId) -> Self {
+        Self { style_id, offset_y: 0.0, base: BaselineShift::default(), line: None, ends: None, min: (f32::INFINITY, f32::INFINITY), max: (f32::NEG_INFINITY, f32::NEG_INFINITY) }
+    }
+
+    fn add_fragment(&mut self, rect: PhysicalRect) {
+        self.ends = Some((self.ends.map_or(rect, |(first, _)| first), rect));
+        self.min = (self.min.0.min(rect.x), self.min.1.min(rect.y));
+        self.max = (self.max.0.max(rect.x + rect.width), self.max.1.max(rect.y + rect.height));
+    }
+}
 
 /// Reusable scratch buffers shared across inline formatting contexts in one layout pass.
 #[derive(Default)]
@@ -160,9 +181,8 @@ pub struct InlineScratch {
     item_extents: Vec<(f32, f32)>,
     seen_nodes: Vec<NodeId>,
     active_spans: Vec<ActiveSpan>,
-    relative_owners: Vec<RelativeOwner>,
-    relative_line_extents: Vec<(NodeId, f32, f32)>,
-    relative_fragments: Vec<(NodeId, PhysicalRect)>,
+    relative_owners: FxHashMap<NodeId, RelativeOwner>,
+    relative_line_owners: Vec<NodeId>,
     dom_styles: Vec<BoxStyle>,
     dom_text_styles: Vec<(StyleId, StyleId)>,
 }
@@ -201,8 +221,7 @@ impl InlineScratch {
         self.seen_nodes.clear();
         self.active_spans.clear();
         self.relative_owners.clear();
-        self.relative_line_extents.clear();
-        self.relative_fragments.clear();
+        self.relative_line_owners.clear();
         self.ascii_font_cache.clear_slots();
         self.dom_styles.clear();
         self.dom_text_styles.clear();
@@ -913,7 +932,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     );
     let mut local_oofs = Vec::new();
     for &(id, mut pos, fixed, owner) in &s.oofs {
-        let span_rect = owner.and_then(|owner| relative_cb_rect(&s.relative_fragments, owner, direction, mode));
+        let span_rect = owner.and_then(|owner| relative_cb_rect(s.relative_owners.get(&owner)?, direction, mode));
         let Some(span_rect) = span_rect else {
             pos.inline_cb_rect = Some(cb);
             ctx.oof_candidates.push(OofCandidate { box_id: id, static_pos: pos, is_fixed: fixed, inline_cb_owner: Some(box_id) });
@@ -1074,9 +1093,9 @@ fn inline_cb_owner(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, root_node: Opti
         // Relative positioning alone only captures absolutely positioned descendants.
         let filtered = style.has_filter() || style.has_backdrop_filter();
         if !filtered && (fixed || style.position != PositionKind::Relative) { continue; }
-        if !s.relative_owners.iter().any(|owner| owner.node == anc) {
+        if !s.relative_owners.contains_key(&anc) {
             let sid = resolve_dom_style(doc, ctx.boxes, s, anc).unwrap_or_else(|| s.push_dom_style(ctx.boxes, style));
-            s.relative_owners.push(RelativeOwner { node: anc, style: sid, offset_y: 0.0, base: BaselineShift::default() });
+            s.relative_owners.insert(anc, RelativeOwner::new(sid));
         }
         return Some(anc);
     }
@@ -1306,7 +1325,7 @@ fn prune(boxes: &BoxTree, s: &mut InlineScratch) {
         match item {
             Raw::Edge(_, true) => s.prune_stack.push((i, false)),
             Raw::Edge(_, false) => if let Some((start, has)) = s.prune_stack.pop() {
-                let relative_edge = |edge: &Edge| edge.node_id.is_some_and(|node| s.relative_owners.iter().any(|owner| owner.node == node));
+                let relative_edge = |edge: &Edge| edge.node_id.is_some_and(|node| s.relative_owners.contains_key(&node));
                 let start_visible = match s.raw.get(start) { Some(Raw::Edge(edge, _)) => edge.width != 0.0 || edge.margin != 0.0 || relative_edge(edge), _ => false };
                 let end_visible = match item { Raw::Edge(edge, _) => edge.width != 0.0 || edge.margin != 0.0 || relative_edge(edge), _ => false };
                 if !has && !start_visible && !end_visible { s.keep_buf[start] = false; s.keep_buf[i] = false; }
@@ -1480,7 +1499,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
             }
             Raw::Edge(edge, start) => {
                 s.items.push(Item::Edge(edge));
-                if let Some(owner) = s.relative_owners.iter_mut().find(|owner| start && Some(owner.node) == edge.node_id) {
+                if let Some(owner) = edge.node_id.filter(|_| start).and_then(|node| s.relative_owners.get_mut(&node)) {
                     (owner.offset_y, owner.base) = (edge.offset_y, edge.base);
                 }
             }
@@ -2784,7 +2803,6 @@ fn emit_line_items(
         }
     }
     let mut previous_extra = 0.0f32;
-    s.relative_line_extents.clear();
     for order_index in 0..s.order.len() {
         let visual_index = s.order[order_index];
         let entry = s.visuals[visual_index];
@@ -2814,7 +2832,7 @@ fn emit_line_items(
         }
         if let Some((Some(owner), x0, x1)) = extent {
             let (x0, x1) = inside_edge_border(s, entry, x0, x1);
-            record_relative_line_extent(&mut s.relative_line_extents, owner, x0, x1);
+            record_relative_line_extent(s, owner, x0, x1);
         }
         previous_extra = entry.extra;
         cursor += entry.width;
@@ -2985,7 +3003,7 @@ fn visual_item_extent(s: &InlineScratch, entry: VisualItem, cursor: f32, mode: W
             } else {
                 (cursor + edge.offset_x, cursor + (entry.width - edge.margin).max(0.0) + edge.offset_x)
             };
-            let owner = edge.node_id.filter(|node| s.relative_owners.iter().any(|owner| owner.node == *node));
+            let owner = edge.node_id.filter(|node| s.relative_owners.contains_key(node));
             Some((owner, x0, x1))
         }
         Visual::Atomic(item) => {
@@ -3013,13 +3031,11 @@ fn record_item_extent(s: &mut InlineScratch, plan: Plan, entry: VisualItem, x0: 
     slot.1 = slot.1.max(x1);
 }
 
-fn record_relative_line_extent(extents: &mut Vec<(NodeId, f32, f32)>, owner: NodeId, x0: f32, x1: f32) {
-    if let Some(slot) = extents.iter_mut().find(|(node, _, _)| *node == owner) {
-        slot.1 = slot.1.min(x0);
-        slot.2 = slot.2.max(x1);
-    } else {
-        extents.push((owner, x0, x1));
-    }
+fn record_relative_line_extent(s: &mut InlineScratch, owner: NodeId, x0: f32, x1: f32) {
+    let Some(state) = s.relative_owners.get_mut(&owner) else { return };
+    if state.line.is_none() { s.relative_line_owners.push(owner); }
+    let (min_x, max_x) = state.line.unwrap_or((x0, x1));
+    state.line = Some((min_x.min(x0), max_x.max(x1)));
 }
 
 fn record_relative_fragments(
@@ -3032,38 +3048,25 @@ fn record_relative_fragments(
     container: PhysicalSize,
     style: &BoxStyle,
 ) {
-    let mut i = 0;
-    while i < s.relative_line_extents.len() {
-        let (owner, min_x, max_x) = s.relative_line_extents[i];
-        i += 1;
-        let Some(entry) = s.relative_owners.iter().find(|entry| entry.node == owner).copied() else { continue };
+    for owner in s.relative_line_owners.drain(..) {
+        let Some(state) = s.relative_owners.get_mut(&owner) else { continue };
+        let Some((min_x, max_x)) = state.line.take() else { continue };
         let (ascent, descent, pad) = {
-            let st = style_by_id(boxes, &s.dom_styles, entry.style);
+            let st = style_by_id(boxes, &s.dom_styles, state.style_id);
             let fm = style_font_metrics(fonts, st);
             let basis = if style.writing_mode.is_vertical() { container.height } else { container.width };
             (fm.ascent, fm.descent, padding(st, Some(basis)))
         };
-        let baseline = block + line_ascent + entry.base.resolve(line_ascent, line_descent) + entry.offset_y;
+        let baseline = block + line_ascent + state.base.resolve(line_ascent, line_descent) + state.offset_y;
         let y0 = baseline - ascent - pad.top;
         let y1 = baseline + descent + pad.bottom;
-        s.relative_fragments.push((owner, PhysicalRect { x: min_x, y: y0, width: (max_x - min_x).max(0.0), height: (y1 - y0).max(0.0) }));
+        state.add_fragment(PhysicalRect { x: min_x, y: y0, width: (max_x - min_x).max(0.0), height: (y1 - y0).max(0.0) });
     }
-    s.relative_line_extents.clear();
 }
 
-fn relative_cb_rect(frags: &[(NodeId, PhysicalRect)], owner: NodeId, direction: Direction, mode: WritingMode) -> Option<PhysicalRect> {
-    let (mut first, mut last) = (None, None);
-    let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for &(node, rect) in frags {
-        if node != owner { continue; }
-        if first.is_none() { first = Some(rect); }
-        last = Some(rect);
-        x0 = x0.min(rect.x);
-        y0 = y0.min(rect.y);
-        x1 = x1.max(rect.x + rect.width);
-        y1 = y1.max(rect.y + rect.height);
-    }
-    let (first, last) = (first?, last?);
+fn relative_cb_rect(owner: &RelativeOwner, direction: Direction, mode: WritingMode) -> Option<PhysicalRect> {
+    let (first, last) = owner.ends?;
+    let ((x0, y0), (x1, y1)) = (owner.min, owner.max);
     if mode.is_vertical() {
         let (top, bottom) = if direction == Direction::Rtl { (last.y, first.y + first.height) } else { (first.y, last.y + last.height) };
         return Some(PhysicalRect { x: x0, y: top.min(bottom), width: (x1 - x0).max(0.0), height: (bottom - top).max(0.0) });

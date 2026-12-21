@@ -14,6 +14,12 @@ use crate::geometry::{
 };
 use crate::style_extract::{BoxSizing, BoxStyle, LengthPctAuto, OverflowMode, PositionKind};
 use crate::{BoxId, FragmentId};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+mod order;
+
+pub(crate) use order::{attach_in_tree_order, PlacedOof};
 
 const DEFAULT_REPLACED_WIDTH: f32 = 300.0;
 const DEFAULT_REPLACED_HEIGHT: f32 = 150.0;
@@ -319,7 +325,22 @@ pub fn layout_oof_candidates(
     viewport: PhysicalSize,
     candidates: Vec<OofCandidate>,
 ) {
+    let placed = place_oof_candidates(ctx, cb_fragment, cb_padding_rect, viewport, candidates);
+    attach_in_tree_order(ctx, cb_fragment, &placed);
+}
+
+/// Lay out candidates without linking them, for a caller that resolves several containing
+/// blocks into one fragment and has to order all of their boxes together.
+pub(crate) fn place_oof_candidates(
+    ctx: &mut LayoutCtx<'_>,
+    cb_fragment: FragmentId,
+    cb_padding_rect: PhysicalRect,
+    viewport: PhysicalSize,
+    candidates: Vec<OofCandidate>,
+) -> Vec<PlacedOof> {
     let boxes = ctx.boxes;
+    let mut placed = Vec::with_capacity(candidates.len());
+    let mut ancestor_offsets = FxHashMap::default();
     let mut pending = candidates;
     let mut next = 0usize;
     while next < pending.len() {
@@ -583,7 +604,8 @@ pub fn layout_oof_candidates(
         let viewport_fixed = candidate.is_fixed && ctx.boxes.root() == Some(cb_box);
         let (hm_start, hm_end, h_pos) = solve_axis(&horizontal, width);
         let (vm_start, vm_end, v_pos) = solve_axis(&vertical, height);
-        let (ancestor_x, ancestor_y) = oof_ancestor_offset(ctx, candidate.box_id, cb_fragment);
+        let (ancestor_x, ancestor_y) =
+            oof_ancestor_offset(ctx, candidate.box_id, cb_fragment, &mut ancestor_offsets);
         let mut x = cb.x + h_pos;
         let mut y = cb.y + v_pos;
         if h_insets[0].is_none() && h_insets[1].is_none() {
@@ -617,8 +639,12 @@ pub fn layout_oof_candidates(
         if !viewport_fixed && !is_marker {
             expand_cb_scroll_overflow(ctx, cb_box, cb_fragment, frag_id, rect);
         }
-        insert_oof_in_tree_order(ctx, cb_fragment, frag_id, candidate.box_id);
+        placed.push(PlacedOof {
+            fragment: frag_id,
+            box_id: candidate.box_id,
+        });
     }
+    placed
 }
 
 fn set_oof_local_ink(ctx: &mut LayoutCtx<'_>, frag_id: FragmentId, width: f32, height: f32) {
@@ -713,211 +739,36 @@ fn expand_cb_scroll_overflow(
     }
 }
 
-fn insert_oof_in_tree_order(
-    ctx: &mut LayoutCtx<'_>,
-    cb_fragment: FragmentId,
-    frag_id: FragmentId,
-    oof_box: BoxId,
-) {
-    let Some(last) = ctx.fragments.get(cb_fragment).and_then(|f| f.last_child) else {
-        ctx.fragments.append_child(cb_fragment, frag_id);
-        return;
-    };
-    let last_box = ctx.fragments.get(last).map(|f| f.box_id);
-    if !last_box.is_some_and(|box_id| oof_precedes_fragment(ctx, oof_box, last, box_id)) {
-        ctx.fragments.append_child(cb_fragment, frag_id);
-        return;
-    }
-    let mut prev = None;
-    let mut current = ctx.fragments.get(cb_fragment).and_then(|f| f.first_child);
-    while let Some(existing_id) = current {
-        let Some((existing_box, next_sibling)) = ctx
-            .fragments
-            .get(existing_id)
-            .map(|f| (f.box_id, f.next_sibling))
-        else {
-            break;
-        };
-        if oof_precedes_fragment(ctx, oof_box, existing_id, existing_box) {
-            insert_child_before(ctx.fragments, cb_fragment, frag_id, prev, existing_id);
-            return;
-        }
-        prev = Some(existing_id);
-        current = next_sibling;
-    }
-    ctx.fragments.append_child(cb_fragment, frag_id);
-}
-
-fn insert_child_before(
-    fragments: &mut crate::fragment::FragmentTree,
-    parent: FragmentId,
-    child: FragmentId,
-    prev: Option<FragmentId>,
-    next: FragmentId,
-) {
-    if let Some(frag) = fragments.get_mut(child) {
-        frag.parent = Some(parent);
-        frag.next_sibling = Some(next);
-    }
-    if let Some(prev_id) = prev {
-        if let Some(prev_frag) = fragments.get_mut(prev_id) {
-            prev_frag.next_sibling = Some(child);
-        }
-    } else if let Some(parent_frag) = fragments.get_mut(parent) {
-        parent_frag.first_child = Some(child);
-    }
-}
-
-fn oof_precedes_fragment(
+/// Offset a static position by the out-of-flow ancestor it was measured in. Boxes of one parent
+/// share the answer, so `resolved` keeps it for every ancestor a candidate has climbed.
+fn oof_ancestor_offset(
     ctx: &LayoutCtx<'_>,
-    oof_box: BoxId,
-    existing_id: FragmentId,
-    existing_box: BoxId,
-) -> bool {
-    if oof_box == existing_box {
-        return false;
-    }
-    if is_box_ancestor(ctx.boxes, existing_box, oof_box) {
-        let existing_paints_zero = ctx
-            .fragments
-            .get(existing_id)
-            .is_some_and(|f| f.is_positioned() || f.is_stacking_context());
-        if existing_paints_zero {
-            return false;
-        }
-        return !ancestor_has_positioned_before(ctx, existing_box, oof_box);
-    }
-    box_precedes(ctx.boxes, oof_box, existing_box)
-}
-
-fn is_box_ancestor(boxes: &crate::box_tree::BoxTree, ancestor: BoxId, box_id: BoxId) -> bool {
-    let mut current = boxes.get(box_id).and_then(|node| node.parent);
-    while let Some(id) = current {
-        if id == ancestor {
-            return true;
-        }
-        current = boxes.get(id).and_then(|node| node.parent);
-    }
-    false
-}
-
-fn ancestor_has_positioned_before(ctx: &LayoutCtx<'_>, ancestor: BoxId, descendant: BoxId) -> bool {
-    let mut child = descendant;
-    while child != ancestor {
-        let Some(parent) = ctx.boxes.get(child).and_then(|node| node.parent) else {
-            return false;
-        };
-        if earlier_sibling_has_positioned(ctx, parent, child) {
-            return true;
-        }
-        child = parent;
-    }
-    false
-}
-
-fn earlier_sibling_has_positioned(ctx: &LayoutCtx<'_>, parent: BoxId, stop_child: BoxId) -> bool {
-    for sibling in ctx.boxes.children(parent) {
-        if sibling == stop_child {
-            return false;
-        }
-        if subtree_has_positioned(ctx, sibling) {
-            return true;
-        }
-    }
-    false
-}
-
-fn subtree_has_positioned(ctx: &LayoutCtx<'_>, root: BoxId) -> bool {
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if box_paints_in_positioned_layer(ctx, id) {
-            return true;
-        }
-        for child in ctx.boxes.children(id) {
-            stack.push(child);
-        }
-    }
-    false
-}
-
-fn box_paints_in_positioned_layer(ctx: &LayoutCtx<'_>, box_id: BoxId) -> bool {
-    let Some(style) = ctx.boxes.style(box_id) else {
-        return false;
-    };
-    if matches!(
-        style.position,
-        PositionKind::Relative | PositionKind::Sticky
-    ) {
-        return true;
-    }
-    !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
-        && ctx.creates_stacking_context(box_id)
-}
-
-fn box_precedes(boxes: &crate::box_tree::BoxTree, a: BoxId, b: BoxId) -> bool {
-    let mut a_chain = Vec::new();
-    let mut cur = Some(a);
-    while let Some(id) = cur {
-        a_chain.push(id);
-        cur = boxes.get(id).and_then(|node| node.parent);
-    }
-    let mut b_prev = b;
-    let mut cur = Some(b);
-    while let Some(id) = cur {
-        if let Some(pos) = a_chain.iter().position(|&item| item == id) {
-            if pos == 0 {
-                return true;
-            }
-            if id == b {
-                return false;
-            }
-            return sibling_precedes(boxes, id, a_chain[pos - 1], b_prev);
-        }
-        b_prev = id;
-        cur = boxes.get(id).and_then(|node| node.parent);
-    }
-    false
-}
-
-fn sibling_precedes(
-    boxes: &crate::box_tree::BoxTree,
-    parent: BoxId,
-    first: BoxId,
-    second: BoxId,
-) -> bool {
-    for child in boxes.children(parent) {
-        if child == first {
-            return true;
-        }
-        if child == second {
-            return false;
-        }
-    }
-    false
-}
-
-fn oof_ancestor_offset(ctx: &LayoutCtx<'_>, box_id: BoxId, cb_fragment: FragmentId) -> (f32, f32) {
+    box_id: BoxId,
+    cb_fragment: FragmentId,
+    resolved: &mut FxHashMap<BoxId, (f32, f32)>,
+) -> (f32, f32) {
+    let mut climbed: SmallVec<[BoxId; 8]> = SmallVec::new();
+    let mut offset = (0.0, 0.0);
     let mut current = ctx.boxes.get(box_id).and_then(|node| node.parent);
     while let Some(ancestor) = current {
+        if let Some(&known) = resolved.get(&ancestor) {
+            offset = known;
+            break;
+        }
+        climbed.push(ancestor);
         let Some(node) = ctx.boxes.get(ancestor) else {
             break;
         };
         let style = ctx.boxes.style_by_id(node.style_id);
         let is_oof = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
-        let frag = node
-            .node_id
-            .and_then(|node_id| ctx.fragments.fragments_for_node(node_id).first().copied());
-        if is_oof {
-            if let Some(frag) = frag {
-                if frag == cb_fragment {
-                    return (0.0, 0.0);
-                }
-                return fragment_origin_to(ctx, frag, cb_fragment);
-            }
+        if let Some(frag) = is_oof.then(|| box_fragment(ctx, ancestor)).flatten() {
+            offset = fragment_origin_to(ctx, frag, cb_fragment);
+            break;
         }
         current = node.parent;
     }
-    (0.0, 0.0)
+    resolved.extend(climbed.into_iter().map(|ancestor| (ancestor, offset)));
+    offset
 }
 
 fn fragment_origin_to(

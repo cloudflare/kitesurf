@@ -423,6 +423,21 @@ impl<'a> LayoutCtx<'a> {
         flags
     }
 
+    /// Take the candidates past `mark` that a containing block resolves, in one pass because a
+    /// removal per box would shift the rest of the queue each time.
+    pub(crate) fn take_oof_candidates(
+        &mut self,
+        mark: usize,
+        is_fixed_cb: bool,
+    ) -> Vec<OofCandidate> {
+        let (owned, kept): (Vec<_>, Vec<_>) = self
+            .oof_candidates
+            .drain(mark..)
+            .partition(|candidate| is_fixed_cb || !candidate.is_fixed);
+        self.oof_candidates.extend(kept);
+        owned
+    }
+
     fn resolve_oof_for_cb(
         &mut self,
         box_id: BoxId,
@@ -432,16 +447,7 @@ impl<'a> LayoutCtx<'a> {
     ) {
         let is_root = self.boxes.get(box_id).is_some_and(|b| b.parent.is_none());
         let is_fixed_cb = is_root || self.boxes.style(box_id).is_some_and(|s| s.is_fixed_cb());
-        let mut owned = Vec::new();
-        let mut idx = oof_mark;
-        while idx < self.oof_candidates.len() {
-            let take = !self.oof_candidates[idx].is_fixed || is_fixed_cb;
-            if take {
-                owned.push(self.oof_candidates.remove(idx));
-            } else {
-                idx += 1;
-            }
-        }
+        let owned = self.take_oof_candidates(oof_mark, is_fixed_cb);
         if owned.is_empty() {
             return;
         }
