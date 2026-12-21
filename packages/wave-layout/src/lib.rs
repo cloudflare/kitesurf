@@ -759,7 +759,7 @@ impl LayoutEngine {
 
     /// Topmost hit-test result at a viewport point.
     pub fn hit_test(&self, hit_point: PhysicalPoint) -> Option<query::HitTestResult> {
-        query::hit_test(&self.fragments, hit_point, &self.scroll)
+        self.hit_candidates(hit_point).next()
     }
 
     /// All hit-test results at a viewport point, topmost first.
@@ -773,7 +773,8 @@ impl LayoutEngine {
         &self,
         hit_point: PhysicalPoint,
     ) -> impl Iterator<Item = query::HitTestResult> + '_ {
-        query::hit_candidates(&self.fragments, hit_point, &self.scroll).map(|mut hit| {
+        let boxes = Some(&self.boxes);
+        query::hit_candidates(&self.fragments, boxes, hit_point, &self.scroll).map(|mut hit| {
             let Some(fragment) = self.fragments.get(hit.fragment_id) else {
                 return hit;
             };
@@ -782,8 +783,28 @@ impl LayoutEngine {
                     hit.node_id = Some(node);
                 }
             }
+            if hit.node_id.is_none() {
+                hit.node_id = self.pseudo_hit_node(fragment.box_id);
+            }
             hit
         })
+    }
+
+    /// Pseudo-element boxes have no DOM node, so a hit on one, or on an anonymous box inside
+    /// it, targets the element that generated it, even when that element is `display: contents`.
+    fn pseudo_hit_node(&self, box_id: BoxId) -> Option<NodeId> {
+        let mut current = Some(box_id);
+        while let Some(id) = current {
+            if let Some(origin) = self.boxes.pseudo_origin(id) {
+                return Some(origin);
+            }
+            let box_node = self.boxes.get(id)?;
+            if box_node.node_id.is_some() {
+                return None;
+            }
+            current = box_node.parent;
+        }
+        None
     }
 
     fn evicted_inline_hit_node(&self, box_id: BoxId) -> Option<NodeId> {
@@ -1906,5 +1927,36 @@ mod tests {
         );
         let after = engine.client_rects(box_node);
         close(after[0].y, before.y - 10.0);
+    }
+
+    #[test]
+    fn pseudo_element_hits_target_their_originating_element() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }\
+             .card { position: relative; width: 100px; height: 100px; }\
+             #contents { display: contents; }\
+             .card a::after { content: ''; position: absolute; inset: 0; }\
+             #outside { margin-left: 150px; }\
+             </style></head><body>\
+             <div id='first' class='card'><a id='contents' href='#'></a></div>\
+             <div id='second' class='card'><a id='outside' href='#'>x</a></div>\
+             </body></html>",
+        );
+        for (y, card, link) in [(50.0, "first", "contents"), (150.0, "second", "outside")] {
+            let point = crate::geometry::PhysicalPoint { x: 50.0, y };
+            let hits: Vec<_> = engine
+                .hit_test_stack(point)
+                .into_iter()
+                .filter_map(|hit| hit.node_id)
+                .collect();
+            assert_eq!(
+                hits.first(),
+                Some(&node_id(&doc, link)),
+                "{card}: hits={hits:?}"
+            );
+            assert!(hits.contains(&node_id(&doc, card)), "{card}: hits={hits:?}");
+            let top = engine.hit_test(point).and_then(|hit| hit.node_id);
+            assert_eq!(top, Some(node_id(&doc, link)), "{card}");
+        }
     }
 }

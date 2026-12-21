@@ -585,7 +585,7 @@ pub fn hit_test(
     hit_point: PhysicalPoint,
     scroll: &ScrollState,
 ) -> Option<HitTestResult> {
-    hit_candidates(tree, hit_point, scroll).next()
+    hit_candidates(tree, None, hit_point, scroll).next()
 }
 
 pub(crate) fn point_in_clipping_ancestors(

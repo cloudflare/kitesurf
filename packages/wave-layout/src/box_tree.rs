@@ -176,6 +176,7 @@ pub struct BoxTree {
     inline_text_styles: FxHashMap<StyleId, StyleId>,
     meta_table: Vec<BoxMetadata>,
     synthetic_texts: Vec<String>,
+    pseudo_origins: FxHashMap<BoxId, NodeId>,
     root: Option<BoxId>,
 }
 
@@ -195,6 +196,7 @@ impl BoxTree {
         self.inline_text_styles.clear();
         self.meta_table.clear();
         self.synthetic_texts.clear();
+        self.pseudo_origins.clear();
         self.root = None;
     }
 
@@ -338,6 +340,19 @@ impl BoxTree {
         let mut node = BoxNode::new(BoxKind::Text, None, style_id);
         node.extra_idx = idx;
         self.alloc_box(node)
+    }
+
+    /// Record `origin` as the element whose `::before` or `::after` generated box `id`, since
+    /// pseudo boxes carry no DOM node and hit testing must still reach their element.
+    pub fn set_pseudo_origin(&mut self, id: BoxId, origin: NodeId) {
+        self.pseudo_origins.insert(id, origin);
+    }
+
+    /// The element whose `::before` or `::after` generated box `id`; it is not the nearest
+    /// DOM box ancestor when that element is `display: contents`.
+    #[inline]
+    pub fn pseudo_origin(&self, id: BoxId) -> Option<NodeId> {
+        self.pseudo_origins.get(&id).copied()
     }
 
     /// Borrow text for a `BoxKind::Text` node without allocating.
