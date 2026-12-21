@@ -111,7 +111,8 @@ pub(crate) fn record_doc_pdf_page(
         width: content_w as f32,
         height: stripe_h as f32,
     };
-    doc.paint_into_recording_scene(&mut scene, clip, false);
+    // The replay paints the page's white background unless the caller omits it.
+    doc.paint_into_recording_scene(&mut scene, clip, true);
     scene.set_viewport(content_w, stripe_h, 0, y_top as u32);
     seen_images.extend(scene.image_hashes());
     crate::paint::render::cache_recorded_resources(&mut scene, fonts_ref, images_ref);
