@@ -738,7 +738,7 @@ impl<'a> Compiler<'a> {
             let key_reg = self.alloc_temp(span)?;
             self.compile_expr_to(key_expr, key_reg)?;
             let result = if matches!(kind, MethodKind::Get | MethodKind::Set) {
-                self.js_define_accessor_property(obj, key_reg, kind, value_reg, true, span)
+                self.emit_accessor(obj, key_reg, kind, value_reg, true, span)
             } else {
                 let kind_bits = computed_property_kind(kind);
                 let payload = obj as u32

@@ -168,6 +168,11 @@ pub enum BinaryConstOp {
 /// Header flag marking a `BinaryConst` whose constant is the left operand.
 pub const BINARY_CONST_LEFT: u8 = 0x80;
 
+// DefineComputedProp normally infers attributes from the target. Explicit descriptors
+// use the low PropertyFlags bits and distinguish a setter from a partial getter.
+pub(crate) const DEFINE_OWN: u8 = 1 << 7;
+pub(crate) const DEFINE_SETTER: u8 = 1 << 6;
+
 impl BinaryConstOp {
     /// Decodes a packed sub-opcode byte, rejecting unknown values.
     #[inline]

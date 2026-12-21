@@ -40,6 +40,42 @@ pub fn define_own_property(
     define_own(vm, host, id, kind, &internal)
 }
 
+pub(super) fn define_member(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+    value: Value,
+    attributes: u8,
+) -> Result<(), JsError> {
+    use crate::compiler::bytecode::DEFINE_SETTER;
+    use crate::shape::PropertyFlags;
+
+    let flags = PropertyFlags(attributes);
+    let enumerable = flags.contains(PropertyFlags::ENUMERABLE);
+    let configurable = flags.contains(PropertyFlags::CONFIGURABLE);
+    let desc = if flags.is_accessor() {
+        let setter = attributes & DEFINE_SETTER != 0;
+        PropDesc {
+            get: (!setter).then_some(value),
+            set: setter.then_some(value),
+            value: None,
+            writable: None,
+            enumerable: Some(enumerable),
+            configurable: Some(configurable),
+        }
+    } else {
+        PropDesc::data(value, flags.is_writable(), enumerable, configurable)
+    };
+    if !define_own_property(vm, host, target, key, &desc)? {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Cannot define property on object",
+        ));
+    }
+    Ok(())
+}
+
 /// Deletes an own property (string, index, or symbol) from `target`.
 pub fn delete_element(
     vm: &mut Vm,

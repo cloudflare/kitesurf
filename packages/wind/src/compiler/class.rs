@@ -260,12 +260,22 @@ impl<'a> Compiler<'a> {
                         Some(slot) => {
                             let tmp = self.alloc_temp(span)?;
                             self.compile_expr_to(key_expr, tmp)?;
-                            self.emit_property_key(tmp, span)?;
+                            self.emit_ext(
+                                ExtOp::ToPropertyKey,
+                                u16::from(tmp),
+                                u32::from(tmp),
+                                span,
+                            );
                             self.emit_set_wide_local(tmp, slot, span);
                         }
                         None => {
                             self.compile_expr_to(key_expr, reg)?;
-                            self.emit_property_key(reg, span)?;
+                            self.emit_ext(
+                                ExtOp::ToPropertyKey,
+                                u16::from(reg),
+                                u32::from(reg),
+                                span,
+                            );
                         }
                     }
                     self.free_temps(mark);

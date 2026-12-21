@@ -11,6 +11,7 @@ use crate::compiler::scope::Resolved;
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
+use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, SymbolId, Value};
 
 use super::class_fields_patch::{
@@ -91,46 +92,6 @@ impl<'a> Compiler<'a> {
 
     fn emit_atom_string(&mut self, atom: Atom, dst: u8, span: Span) -> Result<(), JsError> {
         self.emit_atom_key_const(atom, dst, span)
-    }
-
-    /// Converts a computed class element name to a property key exactly once,
-    /// at class definition time. Uses `Object.defineProperty` for non-string
-    /// keys so a `Symbol.toPrimitive` result stays a symbol.
-    pub(super) fn emit_property_key(&mut self, key_reg: u8, span: Span) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let type_str = self.alloc_temp(span)?;
-        let str_atom = self.atoms.intern("string");
-        let str_str = self.alloc_temp(span)?;
-        let sym_atom = self.atoms.intern("symbol");
-        let sym_str = self.alloc_temp(span)?;
-        let cmp = self.alloc_temp(span)?;
-        self.emit_ext(ExtOp::TypeOf, type_str as u16, key_reg as u32, span);
-        self.emit_atom_string(str_atom, str_str, span)?;
-        self.emit_abc(Opcode::StrictEq, cmp, type_str, str_str, span);
-        let done = self.new_label();
-        self.emit_jmp_if_true_label(cmp, done, span);
-        self.emit_atom_string(sym_atom, sym_str, span)?;
-        self.emit_abc(Opcode::StrictEq, cmp, type_str, sym_str, span);
-        self.emit_jmp_if_true_label(cmp, done, span);
-        let obj = self.alloc_temp(span)?;
-        self.emit_abx(Opcode::NewObject, obj, 0, span);
-        self.js_define_property(obj, key_reg, None, (None, false, false), span)?;
-        let win = self.alloc_temps(3, span)?;
-        let reflect_atom = self.atoms.intern("Reflect");
-        let idx = self.chunk_atom_idx(reflect_atom)?;
-        self.emit_abx(Opcode::GetGlobalIc, win + 1, idx, span);
-        let own_atom = self.atoms.intern("ownKeys");
-        let own_key = self.alloc_temp(span)?;
-        self.emit_atom_string(own_atom, own_key, span)?;
-        self.emit_abc(Opcode::GetElem, win, win + 1, own_key, span);
-        self.emit_mov(win + 2, obj, span);
-        self.emit_abc(Opcode::Call, win, 1, 0, span);
-        let zero = self.alloc_temp(span)?;
-        self.emit_number(zero, 0.0, span)?;
-        self.emit_abc(Opcode::GetElem, key_reg, win, zero, span);
-        self.bind_label(done);
-        self.free_temps(mark);
-        Ok(())
     }
 
     /// Derives a function name from a runtime property key value (string or symbol).
@@ -222,11 +183,11 @@ impl<'a> Compiler<'a> {
         let result = self
             .emit_atom_string(key_atom, key_reg, span)
             .and_then(|_| {
-                self.js_define_property(
+                self.emit_descriptor(
                     func_reg,
                     key_reg,
-                    Some(("value", value_reg)),
-                    (Some(false), false, true),
+                    value_reg,
+                    PropertyFlags::CONFIGURABLE.0,
                     span,
                 )
             });
@@ -295,13 +256,7 @@ impl<'a> Compiler<'a> {
         let result = self
             .emit_atom_string(key_atom, key_reg, span)
             .and_then(|_| {
-                self.js_define_property(
-                    class_reg,
-                    key_reg,
-                    Some(("value", proto_reg)),
-                    (Some(false), false, false),
-                    span,
-                )
+                self.emit_descriptor(class_reg, key_reg, proto_reg, PropertyFlags::NONE.0, span)
             });
         self.free_temps(mark);
         result
@@ -339,20 +294,6 @@ impl<'a> Compiler<'a> {
             length += 1;
         }
         length
-    }
-
-    fn define_data_prop_atom(
-        &mut self,
-        obj: u8,
-        value: u8,
-        name: &str,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let atom = self.atoms.intern(name);
-        let atom_idx = self.chunk_atom_idx(atom)?;
-        let payload = obj as u32 | ((value as u32) << 8) | ((atom_idx as u32) << 16);
-        self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
-        Ok(())
     }
 
     pub(super) fn apply_method_metadata(
@@ -462,7 +403,7 @@ impl<'a> Compiler<'a> {
         let atom = self.key_atom(key)?;
         let key_reg = self.alloc_temp(span)?;
         let result = self.emit_atom_key_const(atom, key_reg, span);
-        let result = result.and_then(|_| self.js_define_data_property(0, key_reg, value_reg, span));
+        let result = result.and_then(|_| self.emit_data_field(0, key_reg, value_reg, span));
         self.free_temps(mark);
         result
     }
@@ -565,13 +506,7 @@ impl<'a> Compiler<'a> {
         };
         let value = Value::from_symbol(SymbolId(symbol.0));
         let result = self.emit_const_value(key_reg, value, span).and_then(|_| {
-            self.js_define_property(
-                target_reg,
-                key_reg,
-                Some(("value", value_reg)),
-                (Some(false), false, false),
-                span,
-            )
+            self.emit_descriptor(target_reg, key_reg, value_reg, PropertyFlags::NONE.0, span)
         });
         self.free_temps(mark);
         result
@@ -623,7 +558,7 @@ impl<'a> Compiler<'a> {
                     None => stored,
                 };
                 let result = if accessor {
-                    self.js_define_accessor_property(obj, key_reg, kind, value, false, span)
+                    self.emit_accessor(obj, key_reg, kind, value, false, span)
                 } else {
                     let payload = obj as u32 | ((key_reg as u32) << 8) | ((value as u32) << 16);
                     self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
@@ -647,9 +582,9 @@ impl<'a> Compiler<'a> {
                 let mark = self.temp_mark();
                 let atom = self.key_atom(key)?;
                 let key_reg = self.alloc_temp(span)?;
-                let result = self.emit_atom_key_const(atom, key_reg, span).and_then(|_| {
-                    self.js_define_accessor_property(obj, key_reg, kind, value, false, span)
-                });
+                let result = self
+                    .emit_atom_key_const(atom, key_reg, span)
+                    .and_then(|_| self.emit_accessor(obj, key_reg, kind, value, false, span));
                 self.free_temps(mark);
                 result?;
             }
@@ -687,7 +622,7 @@ impl<'a> Compiler<'a> {
                     }
                     None => stored,
                 };
-                let result = self.js_define_data_property(obj, key_reg, value, span);
+                let result = self.emit_data_field(obj, key_reg, value, span);
                 self.free_temps(mark);
                 result
             }
@@ -697,7 +632,7 @@ impl<'a> Compiler<'a> {
                 let key_reg = self.alloc_temp(span)?;
                 let result = self
                     .emit_atom_key_const(atom, key_reg, span)
-                    .and_then(|_| self.js_define_data_property(obj, key_reg, value, span));
+                    .and_then(|_| self.emit_data_field(obj, key_reg, value, span));
                 self.free_temps(mark);
                 result
             }
@@ -722,89 +657,49 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(super) fn js_define_property(
+    fn emit_descriptor(
         &mut self,
         target: u8,
-        key_reg: u8,
-        value_field: Option<(&str, u8)>,
-        attrs: (Option<bool>, bool, bool),
+        key: u8,
+        value: u8,
+        attributes: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        let (writable, enumerable, configurable) = attrs;
-        let mark = self.temp_mark();
-        let object_atom = self.atoms.intern("Object");
-        let object_idx = self.chunk_atom_idx(object_atom)?;
-        let object_reg = self.alloc_temp(span)?;
-        self.emit_abx(Opcode::GetGlobalIc, object_reg, object_idx, span);
-        let define_atom = self.atoms.intern("defineProperty");
-        let slot = self
-            .ic_slot(define_atom)
-            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "missing inline cache slot"))?;
-        let callee_reg = self.alloc_temp(span)?;
-        self.emit_abc(Opcode::GetPropIc, callee_reg, object_reg, slot, span);
-        let desc_reg = self.alloc_temp(span)?;
-        self.emit_abx(Opcode::NewObject, desc_reg, 0, span);
-        if let Some((name, value)) = value_field {
-            self.define_data_prop_atom(desc_reg, value, name, span)?;
-        }
-        let truth = self.alloc_temp(span)?;
-        self.emit_bool(true, truth, span);
-        let falsity = self.alloc_temp(span)?;
-        self.emit_bool(false, falsity, span);
-        let flag = |on: bool| if on { truth } else { falsity };
-        if let Some(on) = writable {
-            self.define_data_prop_atom(desc_reg, flag(on), "writable", span)?;
-        }
-        self.define_data_prop_atom(desc_reg, flag(enumerable), "enumerable", span)?;
-        self.define_data_prop_atom(desc_reg, flag(configurable), "configurable", span)?;
-        let win = self.alloc_temps(5, span)?;
-        self.emit_mov(win, callee_reg, span);
-        self.emit_undefined(win + 1, span);
-        self.emit_mov(win + 2, target, span);
-        self.emit_mov(win + 3, key_reg, span);
-        self.emit_mov(win + 4, desc_reg, span);
-        self.emit_abc(Opcode::Call, win, 3, 0, span);
-        self.free_temps(mark);
+        let payload = u32::from(target)
+            | (u32::from(key) << 8)
+            | (u32::from(value) << 16)
+            | (u32::from(DEFINE_OWN | attributes) << 24);
+        self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
         Ok(())
     }
 
-    pub(super) fn js_define_data_property(
+    fn emit_data_field(
         &mut self,
         target: u8,
-        key_reg: u8,
+        key: u8,
         value: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        self.js_define_property(
-            target,
-            key_reg,
-            Some(("value", value)),
-            (Some(true), true, true),
-            span,
-        )
+        self.emit_descriptor(target, key, value, PropertyFlags::DEFAULT.0, span)
     }
 
-    pub(crate) fn js_define_accessor_property(
+    pub(crate) fn emit_accessor(
         &mut self,
         target: u8,
-        key_reg: u8,
+        key: u8,
         kind: MethodKind,
         value: u8,
         enumerable: bool,
         span: Span,
     ) -> Result<(), JsError> {
-        let field = if kind == MethodKind::Set {
-            "set"
-        } else {
-            "get"
-        };
-        self.js_define_property(
-            target,
-            key_reg,
-            Some((field, value)),
-            (None, enumerable, true),
-            span,
-        )
+        let mut attributes = PropertyFlags::ACCESSOR.union(PropertyFlags::CONFIGURABLE).0;
+        if enumerable {
+            attributes |= PropertyFlags::ENUMERABLE.0;
+        }
+        if kind == MethodKind::Set {
+            attributes |= DEFINE_SETTER;
+        }
+        self.emit_descriptor(target, key, value, attributes, span)
     }
 
     pub(super) fn key_atom(&mut self, key: PropKey) -> Result<Atom, JsError> {
@@ -831,6 +726,48 @@ impl<'a> Compiler<'a> {
 mod tests {
     fn run(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn class_definitions_do_not_call_page_descriptor_helpers() {
+        let src = r#"
+            var calls = [], dp = Object.defineProperty, keys = Reflect.ownKeys;
+            var s = Symbol("n"), count = 0;
+            var k = { [Symbol.toPrimitive]() { count++; return s; } };
+            function define(o, k, d) { calls.push(String(k)); return dp(o, k, d); }
+            function ownKeys(o) { calls.push("keys"); return keys(o); }
+            Reflect.ownKeys = ownKeys;
+            Object.defineProperty = define;
+            class C {
+                [k] = 1;
+                static tag = 2;
+                get n() { return this[s]; }
+                set n(value) { this[s] = value; }
+            }
+            var a = new C(), b = new C();
+            a.n = 3;
+            var d = Object.getOwnPropertyDescriptor(C.prototype, "n");
+            [calls.join("/"), count, C.name, C.tag, a.n, b.n, d.enumerable, d.configurable].join()
+        "#;
+        assert_eq!(run(src), ",1,C,2,3,1,false,true");
+    }
+
+    #[test]
+    fn class_fields_define_through_proxies_and_throw_on_rejection() {
+        let src = r#"
+            var log = [];
+            class Base { constructor() { return new Proxy({}, {
+                defineProperty(t, k, d) {
+                    log.push(k, d.value, d.writable, d.enumerable, d.configurable);
+                    return false;
+                }
+            }); } }
+            class Child extends Base { x = 4; }
+            Object.defineProperty = function () { log.push("intercepted"); };
+            try { new Child(); } catch (e) { log.push(e.name); }
+            log.join()
+        "#;
+        assert_eq!(run(src), "x,4,true,true,true,TypeError");
     }
 
     #[test]

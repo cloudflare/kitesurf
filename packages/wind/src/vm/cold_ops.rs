@@ -193,6 +193,12 @@ fn define_computed_prop(
     let target = read_reg(vm, base, args.b0());
     let key = read_reg(vm, base, args.b1());
     let value = read_reg(vm, base, args.b2());
+    if args.b3() & crate::compiler::bytecode::DEFINE_OWN != 0 {
+        return match super::reflect_api::define_member(vm, host, target, key, value, args.b3()) {
+            Ok(()) => ExtOutcome::Continue,
+            Err(error) => error_outcome(vm, instr_pc, error),
+        };
+    }
     let Some(id) = target.as_object() else {
         return error_outcome(
             vm,
@@ -212,13 +218,10 @@ fn define_computed_prop(
         1 => property::define_accessor_property(vm, id, atom, value, Value::UNDEFINED),
         2 => property::define_accessor_property(vm, id, atom, Value::UNDEFINED, value),
         3 => property::define_data_property(vm, host, id, atom, value, PropertyFlags::NONE),
-        _ => {
-            return error_outcome(
-                vm,
-                instr_pc,
-                JsError::new(ErrorKind::InternalError, "invalid computed property kind"),
-            );
-        }
+        _ => Err(JsError::new(
+            ErrorKind::InternalError,
+            "invalid computed property kind",
+        )),
     };
     match result {
         Ok(_) => ExtOutcome::Continue,
