@@ -307,11 +307,25 @@ mod inner {
         let oof_mark = ctx.oof_candidates.len();
         let provisional_block = explicit_content.unwrap_or(0.0);
         let provisional_phys = if vertical { PhysicalSize { width: provisional_block, height: content_inline } } else { PhysicalSize { width: content_inline, height: provisional_block } };
+        let reverse_x = if vertical {
+            matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl)
+        } else {
+            box_dir == Direction::Rtl
+        };
+        let reverse_y = vertical && ((box_dir == Direction::Rtl) != (mode == WritingMode::SidewaysLr));
+        let scroll_end = if body_overflow_propagates(ctx, box_id) {
+            crate::fc::ScrollEnd::default()
+        } else {
+            let x = if reverse_x { padding[3] } else { padding[1] };
+            let y = if reverse_y { padding[0] } else { padding[2] };
+            crate::fc::ScrollEnd::new(style, x, y)
+        };
         let mut walker = Walker {
             ctx, exclusions, space, content_inline, content_phys: provisional_phys,
             definite_content_block: explicit_content, child_pct_block,
             mode, dir: box_dir, content_origin_x, content_origin_y,
             logical_padding: edges.logical.padding,
+            scroll_end, reverse_x, reverse_y,
             inline_line: None,
             container_frag: fragment_id, cursor: 0.0, pending: MarginStrut::default(),
             collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
@@ -419,28 +433,8 @@ mod inner {
         }
         let border_local = PhysicalRect { x: 0.0, y: 0.0, width: border_phys.width, height: border_phys.height };
         let ink_overflow = union_rect(border_local, ink);
-        let (scroll_width, scroll_height) = if mode.is_vertical() {
-            let inline_end_pad = if box_dir == Direction::Rtl { padding[0] } else { padding[2] };
-            let height = if box_dir == Direction::Rtl {
-                max_y.max(border_phys.height) - min_y.min(0.0) + inline_end_pad
-            } else {
-                (max_y + inline_end_pad).max(border_phys.height)
-            };
-            let width = if matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl) {
-                max_x.max(border_phys.width) - min_x.min(0.0) + padding[3]
-            } else {
-                (max_x + padding[1]).max(border_phys.width)
-            };
-            (width, height)
-        } else {
-            let pad_end_inline = if box_dir == Direction::Rtl { padding[3] } else { padding[1] };
-            let width = if box_dir == Direction::Rtl {
-                max_x.max(border_phys.width) - min_x.min(0.0) + pad_end_inline
-            } else {
-                (max_x + pad_end_inline).max(border_phys.width)
-            };
-            (width, (max_y + padding[2]).max(border_phys.height))
-        };
+        let scroll_width = max_x.max(border_phys.width) - min_x.min(0.0);
+        let scroll_height = max_y.max(border_phys.height) - min_y.min(0.0);
         let scroll_overflow = if style.has_contain_cb() {
             border_phys
         } else {
@@ -466,6 +460,7 @@ mod inner {
         ctx: &'a mut LayoutCtx<'b>, exclusions: &'a mut ExclusionSpace, space: &'a ConstraintSpace,
         content_inline: f32, content_phys: PhysicalSize, definite_content_block: Option<f32>, child_pct_block: Option<f32>,
         content_origin_x: f32, content_origin_y: f32, logical_padding: LogicalEdges,
+        scroll_end: crate::fc::ScrollEnd, reverse_x: bool, reverse_y: bool,
         mode: WritingMode, dir: Direction, inline_line: Option<(f32, f32)>,
         container_frag: FragmentId, cursor: f32, pending: MarginStrut,
         collapse_top_open: bool, collapse_bottom_allowed: bool, collapsed_top: MarginStrut,
@@ -650,7 +645,7 @@ mod inner {
             let cmin = intrinsic.min_content.max(0.0) + pb_inline + outer_m;
             let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + pb_inline + outer_m;
             self.intrinsic.add(style, cmin, cmax);
-            self.include_child(fragment, style.direction);
+            self.include_child(fragment, physical_margin);
         }
 
         fn layout_float_box(&mut self, child: BoxId, _kind: BoxKind, space: &ConstraintSpace, content_width: f32, pb_inline: f32, orthogonal: bool) -> (FragmentId, IntrinsicSizes) {
@@ -797,7 +792,10 @@ mod inner {
                 crate::fc::replaced_oof::record_sticky_constraint_in(self.ctx, fragment, style, cb_rect, Some(self.container_frag), scroll);
             }
             self.update_baselines(fragment);
-            self.include_child(fragment, style.direction);
+            // Solving an over-constrained width can turn a zero end margin
+            // negative. That adjustment only positions the box, not its overflow.
+            let scroll_margin = logical_to_physical_margins(edges.logical.margin, self.mode, self.dir);
+            self.include_child(fragment, scroll_margin);
             if kind == BoxKind::AnonymousBlock {
                 let used = inline_line_used_width(self.ctx, fragment).unwrap_or(0.0);
                 self.inline_line = Some((placed_border_top, used));
@@ -821,41 +819,30 @@ mod inner {
             }
         }
 
-        fn include_child(&mut self, fragment_id: FragmentId, direction: Direction) {
+        fn include_child(&mut self, fragment_id: FragmentId, margin: PhysicalEdges) {
             let Some(fragment) = self.ctx.fragments.get(fragment_id) else { return };
-            let (border, margin, ink, scroll, clips) = (fragment.border_rect, fragment.margin(self.ctx.fragments), fragment.ink_overflow(self.ctx.fragments), fragment.scroll_overflow(self.ctx.fragments), fragment.clips_overflow());
+            let border = fragment.border_rect;
+            let ink = fragment.ink_overflow(self.ctx.fragments);
             let ink_parent = if ink == border { border } else { PhysicalRect { x: border.x + ink.x, y: border.y + ink.y, width: ink.width, height: ink.height } };
             self.ink = union_rect(self.ink, ink_parent);
-            let content_w = if clips { border.width } else { scroll.width };
-            let content_h = if clips { border.height } else { scroll.height };
-            if self.mode.is_vertical() {
-                let (left, right) = if matches!(self.mode, WritingMode::VerticalRl | WritingMode::SidewaysRl) {
-                    let right = border.x + border.width;
-                    (right - content_w, right)
-                } else {
-                    (border.x, border.x + content_w)
-                };
-                self.min_x = self.min_x.min(left);
-                self.max_x = self.max_x.max(right).max(border.x + border.width + margin.right);
-                let (top, bottom) = if direction == Direction::Rtl {
-                    let bottom = border.y + border.height;
-                    (bottom - content_h, bottom)
-                } else {
-                    (border.y, border.y + content_h)
-                };
-                self.min_y = self.min_y.min(top);
-                self.max_y = self.max_y.max(bottom).max(border.y + border.height + margin.bottom);
+            // A whitespace-only anonymous line after a collapsed margin has
+            // a position, but no line box to contribute to scrollable overflow.
+            if fragment.node_id.is_none() && (border.width == 0.0 || border.height == 0.0)
+                && fragment.scroll_overflow(self.ctx.fragments) == (PhysicalSize { width: border.width, height: border.height }) {
+                return;
+            }
+            let margin_x = if self.reverse_x { margin.left } else { margin.right };
+            let margin_y = if self.reverse_y { margin.top } else { margin.bottom };
+            let size = self.scroll_end.child_size(fragment, self.ctx.fragments, margin_x, margin_y);
+            if self.reverse_x {
+                self.min_x = self.min_x.min(border.x + border.width - size.width);
             } else {
-                let (left, right) = if direction == Direction::Rtl {
-                    let right = border.x + border.width;
-                    (right - content_w, right)
-                } else {
-                    (border.x, border.x + content_w)
-                };
-                self.min_x = self.min_x.min(left);
-                self.max_x = self.max_x.max(right).max(border.x + border.width + margin.right);
-                self.min_y = self.min_y.min(border.y);
-                self.max_y = self.max_y.max(border.y + content_h).max(border.y + border.height + margin.bottom);
+                self.max_x = self.max_x.max(border.x + size.width);
+            }
+            if self.reverse_y {
+                self.min_y = self.min_y.min(border.y + border.height - size.height);
+            } else {
+                self.max_y = self.max_y.max(border.y + size.height);
             }
         }
     }

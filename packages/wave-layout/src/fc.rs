@@ -620,6 +620,53 @@ fn overflow_establishes_bfc(mode: OverflowMode) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Default)]
+struct ScrollEnd {
+    padding_x: f32,
+    padding_y: f32,
+    include_margins: bool,
+}
+
+impl ScrollEnd {
+    fn new(style: &BoxStyle, padding_x: f32, padding_y: f32) -> Self {
+        Self {
+            padding_x,
+            padding_y,
+            include_margins: overflow_establishes_bfc(style.overflow_x)
+                || overflow_establishes_bfc(style.overflow_y),
+        }
+    }
+
+    fn child_size(
+        self,
+        child: &crate::fragment::Fragment,
+        tree: &FragmentTree,
+        margin_x: f32,
+        margin_y: f32,
+    ) -> PhysicalSize {
+        let rect = child.border_rect;
+        let mut size = PhysicalSize {
+            width: rect.width,
+            height: rect.height,
+        };
+        if !child.clips_overflow() {
+            let scroll = child.scroll_overflow(tree);
+            size.width = size.width.max(scroll.width);
+            size.height = size.height.max(scroll.height);
+        }
+        // End padding follows the direct child's margin edge, not descendant
+        // overflow. A positive margin can collapse outside a non-scroller.
+        let margin = |m: f32| if self.include_margins { m } else { m.min(0.0) };
+        size.width = size
+            .width
+            .max(rect.width + margin(margin_x) + self.padding_x);
+        size.height = size
+            .height
+            .max(rect.height + margin(margin_y) + self.padding_y);
+        size
+    }
+}
+
 fn inline_establishes_bfc(style: &BoxStyle) -> bool {
     overflow_establishes_bfc(style.overflow_x)
         || overflow_establishes_bfc(style.overflow_y)

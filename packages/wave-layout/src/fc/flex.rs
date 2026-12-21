@@ -438,6 +438,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style))
             .clips_overflow(!matches!(style.overflow_x, OverflowMode::Visible) || !matches!(style.overflow_y, OverflowMode::Visible) || style.clips_paint_contain()),
     );
+    let scroll_end = crate::fc::ScrollEnd::new(style, padding[1], padding[2]);
     let (mut ink, mut max_x, mut max_y) = (border_rect, 0.0f32, 0.0f32);
     let (mut min_x, mut min_y) = (0.0f32, 0.0f32);
     let (mut first_baseline, mut last_baseline): (Option<f32>, Option<f32>) = (None, None);
@@ -503,6 +504,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             if let Some(fragment) = ctx.fragments.get(frag) {
                 let ink_overflow = fragment.ink_overflow(ctx.fragments);
                 let margin = fragment.margin(ctx.fragments);
+                let size = scroll_end.child_size(fragment, ctx.fragments, margin.right, margin.bottom);
                 let ink_parent = PhysicalRect {
                     x: fragment.border_rect.x + ink_overflow.x,
                     y: fragment.border_rect.y + ink_overflow.y,
@@ -510,11 +512,8 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
                     height: ink_overflow.height,
                 };
                 ink = union_rect(ink, ink_parent);
-                let right = (fragment.border_rect.x + fragment.border_rect.width + margin.right)
-                    .max(ink_parent.x + ink_parent.width);
-                let bottom = (fragment.border_rect.y + fragment.border_rect.height + margin.bottom)
-                    .max(ink_parent.y + ink_parent.height);
-                (max_x, max_y) = (max_x.max(right), max_y.max(bottom));
+                max_x = max_x.max(fragment.border_rect.x + size.width);
+                max_y = max_y.max(fragment.border_rect.y + size.height);
                 (min_x, min_y) = (min_x.min(ink_parent.x).min(fragment.border_rect.x), min_y.min(ink_parent.y).min(fragment.border_rect.y));
                 let base = fragment.first_baseline().unwrap_or(fragment.border_rect.height) + fragment.border_rect.y;
                 if first_baseline.is_none() { first_baseline = Some(base); }
@@ -530,8 +529,8 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let Some(fragment) = ctx.fragments.get(frag) else { continue };
             let margin = fragment.margin(ctx.fragments);
             let r = fragment.border_rect;
-            max_x = max_x.max(r.x + r.width + margin.right - padding[1]);
-            max_y = max_y.max(r.y + r.height + margin.bottom - padding[2]);
+            max_x = max_x.max(r.x + r.width + margin.right);
+            max_y = max_y.max(r.y + r.height + margin.bottom);
             (min_x, min_y) = (min_x.min(r.x), min_y.min(r.y));
         }
     }
@@ -540,7 +539,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         fragment.set_last_baseline(last_baseline);
     }
     ctx.fragments.set_ink_overflow(container_frag, ink);
-    let scroll = scroll_size(border_rect, padding, border, mode, dir, is_row, cross_reverse, max_x, max_y, min_x, min_y);
+    let scroll = scroll_size(border_rect, padding, mode, dir, is_row, cross_reverse, max_x, max_y, min_x, min_y);
     ctx.fragments.set_scroll_overflow(container_frag, scroll);
     if style.position == PositionKind::Sticky {
         let cb_frag = ctx.ancestor_fragment(box_id);
@@ -985,15 +984,10 @@ mod helpers {
     }
 
     pub(super) fn scroll_size(
-        border_rect: PhysicalRect, padding: E4, border: E4, mode: WritingMode, dir: Direction,
+        border_rect: PhysicalRect, padding: E4, mode: WritingMode, dir: Direction,
         is_row: bool, cross_reverse: bool, max_x: f32, max_y: f32, min_x: f32, min_y: f32,
     ) -> PhysicalSize {
-        let (pad_l, pad_r, pad_t, pad_b) = (padding[3], padding[1], padding[0], padding[2]);
-        let (bor_l, bor_r, bor_t, bor_b) = (border[3], border[1], border[0], border[2]);
-        let content_left = bor_l + pad_l;
-        let content_top = bor_t + pad_t;
-        let client_w = (border_rect.width - bor_l - bor_r).max(0.0);
-        let client_h = (border_rect.height - bor_t - bor_b).max(0.0);
+        let (pad_l, pad_t) = (padding[3], padding[0]);
         let horizontal = !mode.is_vertical();
         let include_min_x = if horizontal {
             dir == Direction::Rtl || (!is_row && cross_reverse)
@@ -1005,11 +999,9 @@ mod helpers {
         } else {
             dir == Direction::Rtl || (!is_row && cross_reverse)
         };
-        let (right, left) = (max_x - content_left, min_x - content_left);
-        let (bottom, top) = (max_y - content_top, min_y - content_top);
-        let width = if include_min_x { (right - left).max(0.0) } else { right.max(0.0) } + pad_l + pad_r;
-        let height = if include_min_y { (bottom - top).max(0.0) } else { bottom.max(0.0) } + pad_t + pad_b;
-        PhysicalSize { width: width.max(client_w), height: height.max(client_h) }
+        let width = if include_min_x { max_x - min_x + pad_l } else { max_x };
+        let height = if include_min_y { max_y - min_y + pad_t } else { max_y };
+        PhysicalSize { width: width.max(border_rect.width), height: height.max(border_rect.height) }
     }
 
     pub(super) fn measure_space_cfg(cfg: &Cfg<'_>) -> ConstraintSpace {
