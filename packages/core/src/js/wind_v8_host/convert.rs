@@ -21,7 +21,7 @@ use crate::js::wind_bridge::WindBridgeHost;
 #[path = "convert_helpers.rs"]
 mod helpers;
 
-pub(super) use helpers::closure_declared_length;
+pub(super) use helpers::{closure_declared_length, host_object_for_slot};
 use helpers::{attach_host_proto, js_has_surrogates, wind_string_lossy};
 
 const MAX_DEPTH: u32 = 32;
@@ -280,7 +280,11 @@ pub(crate) fn host_object_value(
     wrapper
 }
 
-fn v8_intrinsic_proto(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Option<Value> {
+pub(super) fn v8_intrinsic_proto(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    value: &JsValue,
+) -> Option<Value> {
     let state = shared.borrow();
     if Object::is(value, &state.v8_object_proto) {
         return Some(Value::from_object(vm.intrinsics.object_proto?));

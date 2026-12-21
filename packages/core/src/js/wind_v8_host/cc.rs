@@ -78,14 +78,17 @@ fn proxy_pins(shared: &SharedRef) -> (Vec<ObjectId>, HashMap<u64, JsValue>, Hash
         if seen.insert(raw) {
             ids.push(id);
         }
-        if let Some(proxy) = state.proxy_by_value.get(&value_bits) {
-            if proxy.id == index as u32 {
-                if let Some(wrapper) = proxy.weak.deref() {
-                    if wrapper.is_object() || wrapper.is_function() {
-                        wrappers.insert(raw, wrapper);
-                    }
-                }
-            }
+        let Some(proxy) = state.proxy_by_value.get(&value_bits) else {
+            continue;
+        };
+        if proxy.id != index as u32 {
+            continue;
+        }
+        let Some(wrapper) = proxy.weak.deref() else {
+            continue;
+        };
+        if wrapper.is_object() || wrapper.is_function() {
+            wrappers.insert(raw, wrapper);
         }
     }
     ids.sort_unstable_by_key(|id| id.raw());

@@ -9,7 +9,7 @@ use core::num::NonZeroU32;
 use js_sys::{Array, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 use wind::compiler::bytecode::{ChunkBody, ExtOp, Opcode, decode_a, decode_op};
-use wind::host::HostHooks;
+use wind::host::{HostHandle, HostHooks};
 use wind::value::{ChunkId, ObjectId, Value};
 use wind::vm::{Vm, get_property};
 
@@ -44,12 +44,41 @@ pub(super) fn attach_host_proto(vm: &mut Vm, shared: &SharedRef, value: &JsValue
         return;
     }
     let wind = shared.borrow().proxy_wind_value(&proto_js);
-    let Some(proto_id) = wind.and_then(|value| value.as_object()) else {
+    let proto_id = match wind.and_then(|value| value.as_object()) {
+        Some(proto_id) => Some(proto_id),
+        None => super::v8_intrinsic_proto(vm, shared, &proto_js)
+            .and_then(|value| value.as_object())
+            .or(vm.intrinsics.object_proto),
+    };
+    let Some(proto_id) = proto_id else {
         return;
     };
     let mut header = vm.heap.header(id);
     header.proto = Some(proto_id);
     vm.heap.set_header(id, &header);
+}
+
+/// Returns the cached Wind host object mirroring one V8 handle slot.
+pub(crate) fn host_object_for_slot(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    slot: u32,
+    callable: bool,
+) -> Value {
+    let cached = shared.borrow().wind_objs.get(&slot).copied();
+    if let Some(id) = cached {
+        if vm.heap.is_live(id)
+            && vm.heap.kind_of(id) == wind::heap::ObjectKind::Host
+            && vm.heap.header(id).host_handle().raw() == slot
+        {
+            return Value::from_object(id);
+        }
+    }
+    let wrapper = vm.alloc_host_object(HostHandle::new(slot), callable);
+    if let Some(id) = wrapper.as_object() {
+        shared.borrow_mut().wind_objs.insert(slot, id);
+    }
+    wrapper
 }
 
 fn rest_params_leading(body: &ChunkBody) -> Option<u16> {

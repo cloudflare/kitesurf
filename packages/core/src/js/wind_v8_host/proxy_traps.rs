@@ -11,8 +11,8 @@ use wasm_bindgen::{JsCast, JsValue};
 use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
 use wind::vm::{
-    Vm, define_own_property, delete_element, get_own_property_desc, get_property, has_element,
-    is_extensible, own_property_keys, prevent_extensions,
+    Vm, define_own_property, delete_element, get_own_property_desc, has_element, is_extensible,
+    own_property_keys, prevent_extensions,
 };
 
 use super::convert::{
@@ -785,20 +785,6 @@ pub(super) fn proxy_gopd(shared: &SharedRef, target: &JsValue, key: &JsValue) ->
     with_active_vm(shared, JsValue::UNDEFINED, |vm| {
         let mut host = nested_host(shared.clone());
         let key_wind = key_to_wind(vm, &mut host, shared, key);
-        if key.as_string().as_deref() == Some("length") && Array::is_array(target) {
-            let atom = vm.atoms.intern("length");
-            let len = get_property(vm, &mut host, value, atom).unwrap_or(Value::from_number(0.0));
-            let mirror = Object::new();
-            let v8_len = wind_to_v8_in(vm, &mut host, shared, len, 0);
-            let _ = Reflect::set(&mirror, &JsValue::from_str("value"), &v8_len);
-            let _ = Reflect::set(&mirror, &JsValue::from_str("writable"), &JsValue::TRUE);
-            let _ = Reflect::set(&mirror, &JsValue::from_str("enumerable"), &JsValue::FALSE);
-            let _ = Reflect::set(&mirror, &JsValue::from_str("configurable"), &JsValue::FALSE);
-            if let Some(shell) = target.dyn_ref::<Object>() {
-                let _ = Reflect::define_property(shell, key, &mirror);
-            }
-            return mirror.into();
-        }
         let desc = get_own_property_desc(vm, &mut host, value, key_wind)
             .ok()
             .flatten();
