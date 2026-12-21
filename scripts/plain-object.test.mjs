@@ -174,36 +174,106 @@ test("plain_object decodes CSS inline/stylesheet structs and >64 KiB oversized p
   }
 });
 
-test("plain_object resists Object.prototype setters and emits TypeScript interfaces", async () => {
-  let setterFired = 0;
-  const props = ["attributes", "children", "computed", "important", "hasBox", "rules"];
+test("plain_object resists prototype setters, tampered intrinsics, and emits TypeScript interfaces", async () => {
+  const dom = new DomHandle(
+    '<style>.h{display:none}</style><div id="x" class="a"><p>hi</p><span class="h">no</span></div>',
+    "https://example.test/",
+  );
+  dom.setViewport(800, 600);
+  dom.resolveLayout();
+  const xId = dom.querySelector("#x");
+
+  let tamperHits = 0;
+  const props = ["attributes", "children", "computed", "important", "hasBox", "rules", "0", "1"];
   for (const prop of props) {
     Object.defineProperty(Object.prototype, prop, {
       configurable: true,
       set() {
-        setterFired++;
+        tamperHits++;
       },
       get() {
         return undefined;
       },
     });
   }
+  const origArray = globalThis.Array;
+  const origDataView = globalThis.DataView;
+  const origDvGetU32 = DataView.prototype.getUint32;
+  const origDvGetU16 = DataView.prototype.getUint16;
+  const origDvGetF64 = DataView.prototype.getFloat64;
+  const origU8Slice = Uint8Array.prototype.slice;
+  const origU8Subarray = Uint8Array.prototype.subarray;
+  const origU8Set = Uint8Array.prototype.set;
+  const origStrSlice = String.prototype.slice;
+  globalThis.Array = function () {
+    tamperHits++;
+    throw new Error("tampered Array");
+  };
+  globalThis.DataView = function () {
+    tamperHits++;
+    throw new Error("tampered DataView");
+  };
+  DataView.prototype.getUint32 = function () {
+    tamperHits++;
+    return 0;
+  };
+  DataView.prototype.getUint16 = function () {
+    tamperHits++;
+    return 0;
+  };
+  DataView.prototype.getFloat64 = function () {
+    tamperHits++;
+    return 0;
+  };
+  Uint8Array.prototype.slice = function () {
+    tamperHits++;
+    return new Uint8Array(0);
+  };
+  Uint8Array.prototype.subarray = function () {
+    tamperHits++;
+    return new Uint8Array(0);
+  };
+  Uint8Array.prototype.set = function () {
+    tamperHits++;
+  };
+  String.prototype.slice = function () {
+    tamperHits++;
+    return "";
+  };
+  let doc;
+  let notRendered;
+  let cs;
+  let rects;
+  let inline;
+  let sheet;
   try {
-    const dom = new DomHandle('<div id="x"><p>hi</p></div>', "https://example.test/");
-    try {
-      const doc = dom.getDocument(-1, false);
-      assert.ok(doc?.children?.length);
-      const inline = ks_parse_inline_style("color: red !important;");
-      assert.equal(inline[0].important, true);
-      const sheet = ks_parse_stylesheet_structured("div { color: red !important; }");
-      assert.equal(sheet.rules.length, 1);
-    } finally {
-      dom.free();
-    }
-    assert.equal(setterFired, 0);
+    doc = dom.getDocument(-1, false);
+    notRendered = dom.notRenderedNodeIds();
+    cs = dom.computedStyle(xId);
+    rects = dom.getContentRects(xId);
+    inline = ks_parse_inline_style("color: red !important;");
+    sheet = ks_parse_stylesheet_structured("div, span { color: red !important; }");
   } finally {
+    globalThis.Array = origArray;
+    globalThis.DataView = origDataView;
+    DataView.prototype.getUint32 = origDvGetU32;
+    DataView.prototype.getUint16 = origDvGetU16;
+    DataView.prototype.getFloat64 = origDvGetF64;
+    Uint8Array.prototype.slice = origU8Slice;
+    Uint8Array.prototype.subarray = origU8Subarray;
+    Uint8Array.prototype.set = origU8Set;
+    String.prototype.slice = origStrSlice;
     for (const prop of props) delete Object.prototype[prop];
+    dom.free();
   }
+  assert.equal(tamperHits, 0);
+  assert.ok(doc?.children?.length);
+  assert.ok(notRendered.displayNone.length >= 1);
+  assert.ok(cs && cs.length > 200);
+  assert.ok(rects && rects.length === 1);
+  assert.equal(inline[0].important, true);
+  assert.equal(sheet.rules.length, 1);
+  assert.equal(sheet.rules[0].selector_specificities.length, 2);
 
   const dts = await readFile(dtsPath, "utf8");
   for (const iface of [

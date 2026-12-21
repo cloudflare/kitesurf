@@ -6,16 +6,16 @@ Subject: [PATCH] Add #[wasm_bindgen(plain_object)] JS decoder and TypeScript
 
 Signed-off-by: Rui Figueira <rfigueira@cloudflare.com>
 ---
- src/descriptor.rs      |  60 +++
- src/js/binding.rs      |  39 ++
- src/js/mod.rs          |   9 +
- src/js/plain_object.rs | 957 +++++++++++++++++++++++++++++++++++++++++
- src/wit/incoming.rs    |   3 +
- src/wit/mod.rs         |   8 +-
- src/wit/nonstandard.rs |   5 +
- src/wit/outgoing.rs    |  57 +++
- src/wit/standard.rs    |  11 +
- 9 files changed, 1148 insertions(+), 1 deletion(-)
+ src/descriptor.rs      |   60 +++
+ src/js/binding.rs      |   39 ++
+ src/js/mod.rs          |    9 +
+ src/js/plain_object.rs | 1036 ++++++++++++++++++++++++++++++++++++++++
+ src/wit/incoming.rs    |    3 +
+ src/wit/mod.rs         |    8 +-
+ src/wit/nonstandard.rs |    5 +
+ src/wit/outgoing.rs    |   57 +++
+ src/wit/standard.rs    |   11 +
+ 9 files changed, 1227 insertions(+), 1 deletion(-)
  create mode 100644 src/js/plain_object.rs
 
 diff --git a/src/descriptor.rs b/src/descriptor.rs
@@ -104,7 +104,7 @@ index bc69404..3653394 100644
          }
      }
 diff --git a/src/js/binding.rs b/src/js/binding.rs
-index 4048fcb..534f2da 100644
+index 8dbe555..af767a5 100644
 --- a/src/js/binding.rs
 +++ b/src/js/binding.rs
 @@ -2880,6 +2880,42 @@ fn instruction(
@@ -150,7 +150,7 @@ index 4048fcb..534f2da 100644
          Instruction::EncodedSliceLoad {
              words,
              elem,
-@@ -3458,6 +3494,9 @@ pub(crate) fn adapter2ts(
+@@ -3496,6 +3532,9 @@ pub(crate) fn adapter2ts(
              let resolved = name_map.get(name).map(|s| s.as_str()).unwrap_or(name);
              dst.push_str(resolved);
          }
@@ -161,7 +161,7 @@ index 4048fcb..534f2da 100644
              if let Some(refs) = refs {
                  refs.insert(TsReference::StringEnum(name.clone()));
 diff --git a/src/js/mod.rs b/src/js/mod.rs
-index d8e4af9..5b47e0e 100644
+index 9fd4c57..f028486 100644
 --- a/src/js/mod.rs
 +++ b/src/js/mod.rs
 @@ -28,6 +28,7 @@ use wasm_bindgen_shared::escape_string;
@@ -192,7 +192,7 @@ index d8e4af9..5b47e0e 100644
          })
      }
 
-@@ -5210,6 +5217,8 @@ if (require('worker_threads').isMainThread) {{
+@@ -5459,6 +5466,8 @@ if (require('worker_threads').isMainThread) {{
              self.generate_struct(s)?;
          }
 
@@ -203,10 +203,10 @@ index d8e4af9..5b47e0e 100644
          custom_sections.sort_unstable();
 diff --git a/src/js/plain_object.rs b/src/js/plain_object.rs
 new file mode 100644
-index 0000000..b884921
+index 0000000..84c4d50
 --- /dev/null
 +++ b/src/js/plain_object.rs
-@@ -0,0 +1,957 @@
+@@ -0,0 +1,1036 @@
 +use super::{format_object_literal_key, Context};
 +use crate::descriptor::{Descriptor, PlainObjectDef, PlainObjectField};
 +use anyhow::{bail, Error};
@@ -222,7 +222,66 @@ index 0000000..b884921
 +            Cow::Borrowed("__wbg_plain_cursor"),
 +            None,
 +            Cow::Borrowed(
-+                "let __wbg_plain_p = 0;\nlet __wbg_plain_dv = null;\nlet __wbg_plain_u8 = null;\nlet __wbg_plain_str = '';\nlet __wbg_plain_so = 0;\n",
++                "let __wbg_plain_p = 0;\n\
++let __wbg_plain_buf = null;\n\
++let __wbg_plain_dv = null;\n\
++let __wbg_plain_u8 = null;\n\
++let __wbg_plain_str = '';\n\
++let __wbg_plain_so = 0;\n\
++const __wbg_plain_call = Function.prototype.call.bind(Function.prototype.call);\n\
++const __wbg_plain_dp = Object.defineProperty;\n\
++const __wbg_plain_elemDesc = Object.assign(Object.create(null), {\n\
++    value: undefined,\n\
++    writable: true,\n\
++    enumerable: true,\n\
++    configurable: true,\n\
++});\n\
++function __wbg_plain_setIdx(arr, i, v) {\n\
++    __wbg_plain_elemDesc.value = v;\n\
++    __wbg_plain_dp(arr, i, __wbg_plain_elemDesc);\n\
++    __wbg_plain_elemDesc.value = undefined;\n\
++}\n\
++const __wbg_plain_memBuf = Object.getOwnPropertyDescriptor(WebAssembly.Memory.prototype, 'buffer').get;\n\
++const __wbg_plain_DV = DataView;\n\
++const __wbg_plain_dvI8 = DataView.prototype.getInt8;\n\
++const __wbg_plain_dvI16 = DataView.prototype.getInt16;\n\
++const __wbg_plain_dvU16 = DataView.prototype.getUint16;\n\
++const __wbg_plain_dvI32 = DataView.prototype.getInt32;\n\
++const __wbg_plain_dvU32 = DataView.prototype.getUint32;\n\
++const __wbg_plain_dvF32 = DataView.prototype.getFloat32;\n\
++const __wbg_plain_dvF64 = DataView.prototype.getFloat64;\n\
++const __wbg_plain_dvI64 = DataView.prototype.getBigInt64;\n\
++const __wbg_plain_dvU64 = DataView.prototype.getBigUint64;\n\
++const __wbg_plain_strSlice = String.prototype.slice;\n\
++const __wbg_plain_fromCP = String.fromCodePoint;\n\
++const __wbg_plain_taProto = Object.getPrototypeOf(Uint8Array.prototype);\n\
++const __wbg_plain_taBuf = Object.getOwnPropertyDescriptor(__wbg_plain_taProto, 'buffer').get;\n\
++const __wbg_plain_taSet = __wbg_plain_taProto.set;\n\
++const __wbg_plain_I8 = Int8Array;\n\
++const __wbg_plain_U8 = Uint8Array;\n\
++const __wbg_plain_I16 = Int16Array;\n\
++const __wbg_plain_U16 = Uint16Array;\n\
++const __wbg_plain_I32 = Int32Array;\n\
++const __wbg_plain_U32 = Uint32Array;\n\
++const __wbg_plain_I64 = BigInt64Array;\n\
++const __wbg_plain_U64 = BigUint64Array;\n\
++const __wbg_plain_F32 = Float32Array;\n\
++const __wbg_plain_F64 = Float64Array;\n\
++function __wbg_plain_copyU8(u8, p, n) {\n\
++    const out = new __wbg_plain_U8(n);\n\
++    if (n !== 0) {\n\
++        __wbg_plain_call(__wbg_plain_taSet, out, new __wbg_plain_U8(__wbg_plain_call(__wbg_plain_taBuf, u8), p, n));\n\
++    }\n\
++    return out;\n\
++}\n\
++function __wbg_plain_copyTA(Ctor, u8, p, n, sz) {\n\
++    const out = new Ctor(n);\n\
++    if (n !== 0) {\n\
++        const nb = n * sz;\n\
++        __wbg_plain_call(__wbg_plain_taSet, new __wbg_plain_U8(__wbg_plain_call(__wbg_plain_taBuf, out)), new __wbg_plain_U8(__wbg_plain_call(__wbg_plain_taBuf, u8), p, nb));\n\
++    }\n\
++    return out;\n\
++}\n",
 +            ),
 +            &[],
 +        );
@@ -235,17 +294,20 @@ index 0000000..b884921
 +        free: walrus::FunctionId,
 +    ) -> String {
 +        self.expose_plain_object_cursor();
-+        let dv_mem = self.expose_dataview_memory(mem);
-+        let dv_expr = if self.config.mode.emscripten() {
-+            dv_mem.name.to_string()
++        let mem_setup = if self.config.mode.emscripten() {
++            let dv_mem = self.expose_dataview_memory(mem);
++            let u8_mem = self.expose_uint8_memory(mem);
++            format!(
++                "    __wbg_plain_dv = {dv};\n    __wbg_plain_u8 = {u8};\n",
++                dv = dv_mem.name,
++                u8 = u8_mem.name,
++            )
 +        } else {
-+            format!("{dv_mem}()")
-+        };
-+        let u8_mem = self.expose_uint8_memory(mem);
-+        let u8_expr = if self.config.mode.emscripten() {
-+            u8_mem.name.to_string()
-+        } else {
-+            format!("{u8_mem}()")
++            let mem_name = self.export_name_of(mem);
++            let mem_ref = self.wasm_export_ref(&mem_name);
++            format!(
++                "    const buf = __wbg_plain_call(__wbg_plain_memBuf, {mem_ref});\n    if (__wbg_plain_buf !== buf) {{\n        __wbg_plain_buf = buf;\n        __wbg_plain_dv = new __wbg_plain_DV(buf);\n        __wbg_plain_u8 = new __wbg_plain_U8(buf);\n    }}\n"
++            )
 +        };
 +        let free_export = self.wasm_export_of(free);
 +        let ptr_coerce = self.coerce_ptr_suffix();
@@ -261,11 +323,11 @@ index 0000000..b884921
 +            let get_str = self.expose_get_string_from_wasm(mem).to_string();
 +            let setup = if self.memory64 {
 +                format!(
-+                    "        const sl = __wbg_plain_dv.getFloat64(p + 8, true);\n        __wbg_plain_str = sl === 0 ? '' : {get_str}(__wbg_plain_dv.getFloat64(p, true), sl);\n        __wbg_plain_so = 0;\n"
++                    "        const sl = __wbg_plain_call(__wbg_plain_dvF64, __wbg_plain_dv, p + 8, true);\n        __wbg_plain_str = sl === 0 ? '' : {get_str}(__wbg_plain_call(__wbg_plain_dvF64, __wbg_plain_dv, p, true), sl);\n        __wbg_plain_so = 0;\n"
 +                )
 +            } else {
 +                format!(
-+                    "        const sl = __wbg_plain_dv.getUint32(p + 4, true);\n        __wbg_plain_str = sl === 0 ? '' : {get_str}(__wbg_plain_dv.getUint32(p, true), sl);\n        __wbg_plain_so = 0;\n"
++                    "        const sl = __wbg_plain_call(__wbg_plain_dvU32, __wbg_plain_dv, p + 4, true);\n        __wbg_plain_str = sl === 0 ? '' : {get_str}(__wbg_plain_call(__wbg_plain_dvU32, __wbg_plain_dv, p, true), sl);\n        __wbg_plain_so = 0;\n"
 +                )
 +            };
 +            (setup, "        __wbg_plain_str = '';\n", Some(get_str))
@@ -276,7 +338,7 @@ index 0000000..b884921
 +            deps.push(gs.as_str());
 +        }
 +        let body = format!(
-+            "function {fn_name}(ptr, freeLen, decode) {{\n    const p = ptr{ptr_coerce};\n    __wbg_plain_dv = {dv_expr};\n    __wbg_plain_u8 = {u8_expr};\n    __wbg_plain_p = p + {header_bytes};\n    if (freeLen === 0) {{\n{str_setup}        const v = decode();\n{str_clear}        return v;\n    }}\n    try {{\n{str_setup}        return decode();\n    }} finally {{\n{str_clear}        {free_export}(ptr, freeLen, 1);\n    }}\n}}\n"
++            "function {fn_name}(ptr, freeLen, decode) {{\n    const p = ptr{ptr_coerce};\n{mem_setup}    __wbg_plain_p = p + {header_bytes};\n    if (freeLen === 0) {{\n{str_setup}        const v = decode();\n{str_clear}        return v;\n    }}\n    try {{\n{str_setup}        return decode();\n    }} finally {{\n{str_clear}        {free_export}(ptr, freeLen, 1);\n    }}\n}}\n"
 +        );
 +        self.intrinsic(Cow::Borrowed(fn_name), Some(fn_name), Cow::Owned(body), &deps);
 +        fn_name.to_string()
@@ -393,9 +455,21 @@ index 0000000..b884921
 +            let (mask_read, mask_bytes) = if masked_fields.len() <= 8 {
 +                (format!("u8[{}]", addr_expr("p", off)), 1usize)
 +            } else if masked_fields.len() <= 16 {
-+                (format!("dv.getUint16({}, true)", addr_expr("p", off)), 2usize)
++                (
++                    format!(
++                        "__wbg_plain_call(__wbg_plain_dvU16, dv, {}, true)",
++                        addr_expr("p", off)
++                    ),
++                    2usize,
++                )
 +            } else {
-+                (format!("dv.getUint32({}, true)", addr_expr("p", off)), 4usize)
++                (
++                    format!(
++                        "__wbg_plain_call(__wbg_plain_dvU32, dv, {}, true)",
++                        addr_expr("p", off)
++                    ),
++                    4usize,
++                )
 +            };
 +            writeln!(body, "    const mask = {mask_read};").unwrap();
 +            off += mask_bytes;
@@ -467,7 +541,7 @@ index 0000000..b884921
 +        let elem_fn = self.expose_plain_object_decoder(key, mem)?;
 +        let fn_name = format!("__wbg_plain_decode_vec_{key}");
 +        let body = format!(
-+            "function {fn_name}() {{\n    let len = __wbg_plain_u8[__wbg_plain_p++];\n    if (len === 255) {{ len = __wbg_plain_dv.getUint32(__wbg_plain_p, true); __wbg_plain_p += 4; }}\n    const out = new Array(len);\n    for (let i = 0; i < len; i++) {{\n        out[i] = {elem_fn}();\n    }}\n    return out;\n}}\n"
++            "function {fn_name}() {{\n    let len = __wbg_plain_u8[__wbg_plain_p++];\n    if (len === 255) {{ len = __wbg_plain_call(__wbg_plain_dvU32, __wbg_plain_dv, __wbg_plain_p, true); __wbg_plain_p += 4; }}\n    const out = [];\n    for (let i = 0; i < len; i++) {{\n        __wbg_plain_setIdx(out, i, {elem_fn}());\n    }}\n    return out;\n}}\n"
 +        );
 +        self.intrinsic(
 +            Cow::Owned(fn_name.clone()),
@@ -509,14 +583,18 @@ index 0000000..b884921
 +                *off += 1;
 +            }
 +            Descriptor::I8 => {
-+                writeln!(out, "{indent}{assign_prefix}dv.getInt8({});", addr_expr("p", *off))
-+                    .unwrap();
++                writeln!(
++                    out,
++                    "{indent}{assign_prefix}__wbg_plain_call(__wbg_plain_dvI8, dv, {});",
++                    addr_expr("p", *off)
++                )
++                .unwrap();
 +                *off += 1;
 +            }
 +            Descriptor::U16 => {
 +                writeln!(
 +                    out,
-+                    "{indent}{assign_prefix}dv.getUint16({}, true);",
++                    "{indent}{assign_prefix}__wbg_plain_call(__wbg_plain_dvU16, dv, {}, true);",
 +                    addr_expr("p", *off)
 +                )
 +                .unwrap();
@@ -525,7 +603,7 @@ index 0000000..b884921
 +            Descriptor::I16 => {
 +                writeln!(
 +                    out,
-+                    "{indent}{assign_prefix}dv.getInt16({}, true);",
++                    "{indent}{assign_prefix}__wbg_plain_call(__wbg_plain_dvI16, dv, {}, true);",
 +                    addr_expr("p", *off)
 +                )
 +                .unwrap();
@@ -534,7 +612,7 @@ index 0000000..b884921
 +            Descriptor::U32 => {
 +                writeln!(
 +                    out,
-+                    "{indent}{assign_prefix}dv.getUint32({}, true);",
++                    "{indent}{assign_prefix}__wbg_plain_call(__wbg_plain_dvU32, dv, {}, true);",
 +                    addr_expr("p", *off)
 +                )
 +                .unwrap();
@@ -543,7 +621,7 @@ index 0000000..b884921
 +            Descriptor::I32 => {
 +                writeln!(
 +                    out,
-+                    "{indent}{assign_prefix}dv.getInt32({}, true);",
++                    "{indent}{assign_prefix}__wbg_plain_call(__wbg_plain_dvI32, dv, {}, true);",
 +                    addr_expr("p", *off)
 +                )
 +                .unwrap();
@@ -552,7 +630,7 @@ index 0000000..b884921
 +            Descriptor::F32 => {
 +                writeln!(
 +                    out,
-+                    "{indent}{assign_prefix}dv.getFloat32({}, true);",
++                    "{indent}{assign_prefix}__wbg_plain_call(__wbg_plain_dvF32, dv, {}, true);",
 +                    addr_expr("p", *off)
 +                )
 +                .unwrap();
@@ -561,7 +639,7 @@ index 0000000..b884921
 +            Descriptor::F64 | Descriptor::U64AsF64 | Descriptor::I64AsF64 => {
 +                writeln!(
 +                    out,
-+                    "{indent}{assign_prefix}dv.getFloat64({}, true);",
++                    "{indent}{assign_prefix}__wbg_plain_call(__wbg_plain_dvF64, dv, {}, true);",
 +                    addr_expr("p", *off)
 +                )
 +                .unwrap();
@@ -570,7 +648,7 @@ index 0000000..b884921
 +            Descriptor::U64 => {
 +                writeln!(
 +                    out,
-+                    "{indent}{assign_prefix}dv.getBigUint64({}, true);",
++                    "{indent}{assign_prefix}__wbg_plain_call(__wbg_plain_dvU64, dv, {}, true);",
 +                    addr_expr("p", *off)
 +                )
 +                .unwrap();
@@ -579,7 +657,7 @@ index 0000000..b884921
 +            Descriptor::I64 => {
 +                writeln!(
 +                    out,
-+                    "{indent}{assign_prefix}dv.getBigInt64({}, true);",
++                    "{indent}{assign_prefix}__wbg_plain_call(__wbg_plain_dvI64, dv, {}, true);",
 +                    addr_expr("p", *off)
 +                )
 +                .unwrap();
@@ -588,7 +666,7 @@ index 0000000..b884921
 +            Descriptor::Char => {
 +                writeln!(
 +                    out,
-+                    "{indent}{assign_prefix}String.fromCodePoint(dv.getUint32({}, true));",
++                    "{indent}{assign_prefix}__wbg_plain_fromCP(__wbg_plain_call(__wbg_plain_dvU32, dv, {}, true));",
 +                    addr_expr("p", *off)
 +                )
 +                .unwrap();
@@ -604,12 +682,12 @@ index 0000000..b884921
 +                writeln!(out, "{indent}let sl{t} = u8[p++];").unwrap();
 +                writeln!(
 +                    out,
-+                    "{indent}if (sl{t} === 255) {{ sl{t} = dv.getUint32(p, true); p += 4; }}"
++                    "{indent}if (sl{t} === 255) {{ sl{t} = __wbg_plain_call(__wbg_plain_dvU32, dv, p, true); p += 4; }}"
 +                )
 +                .unwrap();
 +                writeln!(
 +                    out,
-+                    "{indent}{assign_prefix}sl{t} === 0 ? '' : str.slice(so, so += sl{t});"
++                    "{indent}{assign_prefix}sl{t} === 0 ? '' : __wbg_plain_call(__wbg_plain_strSlice, str, so, so += sl{t});"
 +                )
 +                .unwrap();
 +            }
@@ -732,45 +810,41 @@ index 0000000..b884921
 +        writeln!(out, "{indent}let vn{t} = u8[p++];").unwrap();
 +        writeln!(
 +            out,
-+            "{indent}if (vn{t} === 255) {{ vn{t} = dv.getUint32(p, true); p += 4; }}"
++            "{indent}if (vn{t} === 255) {{ vn{t} = __wbg_plain_call(__wbg_plain_dvU32, dv, p, true); p += 4; }}"
 +        )
 +        .unwrap();
 +
 +        // Numeric primitive vectors are encoded inline as raw little-endian bytes.
 +        let numeric = match elem {
-+            Descriptor::I8 => Some(("Int8Array", 1usize, "dv.getInt8(p)")),
-+            Descriptor::U8 => Some(("Uint8Array", 1usize, "u8[p]")),
-+            Descriptor::I16 => Some(("Int16Array", 2usize, "dv.getInt16(p, true)")),
-+            Descriptor::U16 => Some(("Uint16Array", 2usize, "dv.getUint16(p, true)")),
-+            Descriptor::I32 => Some(("Int32Array", 4usize, "dv.getInt32(p, true)")),
-+            Descriptor::U32 => Some(("Uint32Array", 4usize, "dv.getUint32(p, true)")),
-+            Descriptor::I64 => Some(("BigInt64Array", 8usize, "dv.getBigInt64(p, true)")),
-+            Descriptor::U64 => Some(("BigUint64Array", 8usize, "dv.getBigUint64(p, true)")),
-+            Descriptor::F32 => Some(("Float32Array", 4usize, "dv.getFloat32(p, true)")),
-+            Descriptor::F64 => Some(("Float64Array", 8usize, "dv.getFloat64(p, true)")),
++            Descriptor::I8 => Some(("__wbg_plain_I8", 1usize, "__wbg_plain_call(__wbg_plain_dvI8, dv, p)")),
++            Descriptor::U8 => Some(("__wbg_plain_U8", 1usize, "u8[p]")),
++            Descriptor::I16 => Some(("__wbg_plain_I16", 2usize, "__wbg_plain_call(__wbg_plain_dvI16, dv, p, true)")),
++            Descriptor::U16 => Some(("__wbg_plain_U16", 2usize, "__wbg_plain_call(__wbg_plain_dvU16, dv, p, true)")),
++            Descriptor::I32 => Some(("__wbg_plain_I32", 4usize, "__wbg_plain_call(__wbg_plain_dvI32, dv, p, true)")),
++            Descriptor::U32 => Some(("__wbg_plain_U32", 4usize, "__wbg_plain_call(__wbg_plain_dvU32, dv, p, true)")),
++            Descriptor::I64 => Some(("__wbg_plain_I64", 8usize, "__wbg_plain_call(__wbg_plain_dvI64, dv, p, true)")),
++            Descriptor::U64 => Some(("__wbg_plain_U64", 8usize, "__wbg_plain_call(__wbg_plain_dvU64, dv, p, true)")),
++            Descriptor::F32 => Some(("__wbg_plain_F32", 4usize, "__wbg_plain_call(__wbg_plain_dvF32, dv, p, true)")),
++            Descriptor::F64 => Some(("__wbg_plain_F64", 8usize, "__wbg_plain_call(__wbg_plain_dvF64, dv, p, true)")),
 +            _ => None,
 +        };
 +        if let Some((ctor, elem_size, read_expr)) = numeric {
 +            if slice_as_array {
-+                writeln!(out, "{indent}{assign_prefix}new Array(vn{t});").unwrap();
++                writeln!(out, "{indent}{assign_prefix}[];").unwrap();
 +                writeln!(out, "{indent}for (let i{t} = 0; i{t} < vn{t}; i{t}++) {{").unwrap();
-+                writeln!(out, "{indent}    {target}[i{t}] = {read_expr};").unwrap();
++                writeln!(out, "{indent}    __wbg_plain_setIdx({target}, i{t}, {read_expr});").unwrap();
 +                writeln!(out, "{indent}    p += {elem_size};").unwrap();
 +                writeln!(out, "{indent}}}").unwrap();
-+            } else if elem_size == 1 && ctor == "Uint8Array" {
-+                writeln!(out, "{indent}{assign_prefix}u8.slice(p, p + vn{t});").unwrap();
++            } else if elem_size == 1 && ctor == "__wbg_plain_U8" {
++                writeln!(out, "{indent}{assign_prefix}__wbg_plain_copyU8(u8, p, vn{t});").unwrap();
 +                writeln!(out, "{indent}p += vn{t};").unwrap();
 +            } else {
-+                writeln!(out, "{indent}{assign_prefix}new {ctor}(vn{t});").unwrap();
-+                writeln!(out, "{indent}if (vn{t} !== 0) {{").unwrap();
-+                writeln!(out, "{indent}    const nb{t} = vn{t} * {elem_size};").unwrap();
 +                writeln!(
 +                    out,
-+                    "{indent}    new Uint8Array({target}.buffer).set(u8.subarray(p, p + nb{t}));"
++                    "{indent}{assign_prefix}__wbg_plain_copyTA({ctor}, u8, p, vn{t}, {elem_size});"
 +                )
 +                .unwrap();
-+                writeln!(out, "{indent}    p += nb{t};").unwrap();
-+                writeln!(out, "{indent}}}").unwrap();
++                writeln!(out, "{indent}p += vn{t} * {elem_size};").unwrap();
 +            }
 +            return Ok(());
 +        }
@@ -784,34 +858,38 @@ index 0000000..b884921
 +                        bail!("unsupported Vec element type in #[wasm_bindgen(plain_object)]: {elem:?}");
 +                    }
 +                }
-+                writeln!(out, "{indent}{assign_prefix}new Array(vn{t});").unwrap();
++                writeln!(out, "{indent}{assign_prefix}[];").unwrap();
 +                writeln!(out, "{indent}for (let i{t} = 0; i{t} < vn{t}; i{t}++) {{").unwrap();
 +                writeln!(out, "{indent}    let sl{t} = u8[p++];").unwrap();
 +                writeln!(
 +                    out,
-+                    "{indent}    if (sl{t} === 255) {{ sl{t} = dv.getUint32(p, true); p += 4; }}"
++                    "{indent}    if (sl{t} === 255) {{ sl{t} = __wbg_plain_call(__wbg_plain_dvU32, dv, p, true); p += 4; }}"
 +                )
 +                .unwrap();
 +                writeln!(
 +                    out,
-+                    "{indent}    {target}[i{t}] = sl{t} === 0 ? '' : str.slice(so, so += sl{t});"
++                    "{indent}    __wbg_plain_setIdx({target}, i{t}, sl{t} === 0 ? '' : __wbg_plain_call(__wbg_plain_strSlice, str, so, so += sl{t}));"
 +                )
 +                .unwrap();
 +                writeln!(out, "{indent}}}").unwrap();
 +            }
 +            Descriptor::Boolean => {
-+                writeln!(out, "{indent}{assign_prefix}new Array(vn{t});").unwrap();
++                writeln!(out, "{indent}{assign_prefix}[];").unwrap();
 +                writeln!(out, "{indent}for (let i{t} = 0; i{t} < vn{t}; i{t}++) {{").unwrap();
-+                writeln!(out, "{indent}    {target}[i{t}] = u8[p + i{t}] !== 0;").unwrap();
++                writeln!(
++                    out,
++                    "{indent}    __wbg_plain_setIdx({target}, i{t}, u8[p + i{t}] !== 0);"
++                )
++                .unwrap();
 +                writeln!(out, "{indent}}}").unwrap();
 +                writeln!(out, "{indent}p += vn{t};").unwrap();
 +            }
 +            Descriptor::Char => {
-+                writeln!(out, "{indent}{assign_prefix}new Array(vn{t});").unwrap();
++                writeln!(out, "{indent}{assign_prefix}[];").unwrap();
 +                writeln!(out, "{indent}for (let i{t} = 0; i{t} < vn{t}; i{t}++) {{").unwrap();
 +                writeln!(
 +                    out,
-+                    "{indent}    {target}[i{t}] = String.fromCodePoint(dv.getUint32(p, true));"
++                    "{indent}    __wbg_plain_setIdx({target}, i{t}, __wbg_plain_fromCP(__wbg_plain_call(__wbg_plain_dvU32, dv, p, true)));"
 +                )
 +                .unwrap();
 +                writeln!(out, "{indent}    p += 4;").unwrap();
@@ -824,9 +902,10 @@ index 0000000..b884921
 +                if has_strings {
 +                    writeln!(out, "{indent}__wbg_plain_so = so;").unwrap();
 +                }
-+                writeln!(out, "{indent}{assign_prefix}new Array(vn{t});").unwrap();
++                writeln!(out, "{indent}{assign_prefix}[];").unwrap();
 +                writeln!(out, "{indent}for (let i{t} = 0; i{t} < vn{t}; i{t}++) {{").unwrap();
-+                writeln!(out, "{indent}    {target}[i{t}] = {child_fn}();").unwrap();
++                writeln!(out, "{indent}    __wbg_plain_setIdx({target}, i{t}, {child_fn}());")
++                    .unwrap();
 +                writeln!(out, "{indent}}}").unwrap();
 +                writeln!(out, "{indent}p = __wbg_plain_p;").unwrap();
 +                if has_strings {
