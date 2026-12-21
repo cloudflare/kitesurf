@@ -18,6 +18,9 @@ head, title, base, link, meta, style, script, template, param, source, track, da
 dialog:not([open]) {
   display: none;
 }
+[popover]:not(:popover-open) {
+  display: none;
+}
 input[type="hidden"] {
   display: none;
 }

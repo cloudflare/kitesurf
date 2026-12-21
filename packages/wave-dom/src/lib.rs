@@ -17,6 +17,7 @@ pub mod text_buf;
 pub mod ua_css;
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::mem::size_of;
 use std::num::NonZeroU32;
 
@@ -50,6 +51,8 @@ use style::stylesheets::{
 use style::stylist::CascadeDataDifference;
 pub use style::stylist::Stylist;
 use style::substitution::AttrTaint;
+use style::values::computed::{Contain, Perspective, Rotate, Scale, Translate};
+use style::values::specified::box_::WillChangeBits;
 use style::values::specified::font::QueryFontMetricsFlags;
 use style_traits::ParsingMode;
 use stylo_dom::ElementState;
@@ -58,6 +61,25 @@ use url::Url;
 
 /// Selector list parsed with this crate's Stylo selector implementation.
 pub type SelectorList = selectors::parser::SelectorList<SelectorImpl>;
+
+thread_local! {
+    static LIVE_INPUT_VALUE_IN_STYLE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct LiveInputValueGuard;
+
+impl LiveInputValueGuard {
+    fn enter() -> Self {
+        LIVE_INPUT_VALUE_IN_STYLE.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+impl Drop for LiveInputValueGuard {
+    fn drop(&mut self) {
+        LIVE_INPUT_VALUE_IN_STYLE.with(|flag| flag.set(false));
+    }
+}
 
 const _: () = assert!(size_of::<NodeId>() == 4);
 const _: () = assert!(size_of::<Option<NodeId>>() == 4);
@@ -417,6 +439,33 @@ pub struct Document {
 }
 
 const _: () = assert!(size_of::<Document>() <= 512);
+
+/// Whether a computed style establishes a containing block for fixed descendants.
+fn establishes_fixed_cb(style: &style::properties::ComputedValues) -> bool {
+    let effects = style.get_effects();
+    let box_style = style.get_box();
+    let transform = !box_style.transform.0.is_empty()
+        || !matches!(box_style.translate, Translate::None)
+        || !matches!(box_style.rotate, Rotate::None)
+        || !matches!(box_style.scale, Scale::None);
+    let contain = box_style.contain;
+    let has_contain = contain.contains(Contain::LAYOUT)
+        || contain.contains(Contain::PAINT)
+        || contain.contains(Contain::STRICT)
+        || contain.contains(Contain::CONTENT);
+    let will_change = box_style.will_change.bits.intersects(
+        WillChangeBits::TRANSFORM
+            | WillChangeBits::PERSPECTIVE
+            | WillChangeBits::FIXPOS_CB_NON_SVG
+            | WillChangeBits::CONTAIN,
+    );
+    transform
+        || !effects.filter.0.is_empty()
+        || !effects.backdrop_filter.0.is_empty()
+        || !matches!(box_style.perspective, Perspective::None)
+        || has_contain
+        || will_change
+}
 
 impl Document {
     /// Create a new document with a single root node and default viewport.
@@ -3964,8 +4013,31 @@ impl Document {
     /// Read an attribute value on an element (HTML / no-namespace fast path).
     #[inline]
     pub fn attr(&self, node: NodeId, local: &LocalName) -> Option<&str> {
+        if *local == local_name!("value") && LIVE_INPUT_VALUE_IN_STYLE.with(|flag| flag.get()) {
+            if let Some(value) = self.live_dir_auto_input_value(node) {
+                return Some(value);
+            }
+        }
         let el = self.element(node)?;
         el.attr(&self.attr_pool, &self.strings, local)
+    }
+
+    fn live_dir_auto_input_value(&self, node: NodeId) -> Option<&str> {
+        if !self.is_html_tag(node, "input") {
+            return None;
+        }
+        let dir = self.attr(node, &local_name!("dir"))?;
+        if !dir.trim().eq_ignore_ascii_case("auto") {
+            return None;
+        }
+        match self.form_control_state(node)? {
+            FormControlState::TextInput {
+                value,
+                value_dirty: true,
+                ..
+            } => Some(value.as_str()),
+            _ => None,
+        }
     }
 
     /// Read an attribute value with an explicit namespace.
@@ -5172,6 +5244,51 @@ impl Document {
         self.resolve_styles_at(0.0);
     }
 
+    fn style_restyle_pending(&self) -> bool {
+        if self.full_restyle_needed || self.inline_styles_dirty || self.has_active_animations() {
+            return true;
+        }
+        self.links(self.root).is_some_and(|links| {
+            links.flags
+                & (NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | NODE_STYLE_SUBTREE_DIRTY)
+                != 0
+        })
+    }
+
+    fn snapshot_fixed_cb_styles(&self) -> Vec<(NodeId, bool)> {
+        let mut snapshot = Vec::new();
+        if !self.style_restyle_pending() {
+            return snapshot;
+        }
+        for (id, links) in self.iter_nodes() {
+            if links.kind != NodeKind::Element {
+                continue;
+            }
+            if let Some(is_cb) = stylo_bridge::with_computed_style(self, id, establishes_fixed_cb) {
+                snapshot.push((id, is_cb));
+            }
+        }
+        snapshot
+    }
+
+    fn apply_fixed_cb_layout_damage(&mut self, snapshot: Vec<(NodeId, bool)>) {
+        let mut changed = Vec::new();
+        for (id, was_cb) in snapshot {
+            let is_cb =
+                stylo_bridge::with_computed_style(self, id, establishes_fixed_cb).unwrap_or(false);
+            if is_cb != was_cb && self.links(id).is_some() {
+                changed.push(id);
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        for id in changed {
+            self.mark_layout_dirty(id);
+        }
+        self.damage.insert(Damage::LAYOUT);
+    }
+
     /// Run Stylo 0.25 cascade and style resolution at timeline time `now`.
     pub fn resolve_styles_at(&mut self, now: f64) {
         self.flush_dirty_controls();
@@ -5189,7 +5306,10 @@ impl Document {
             self.rebuild_dirty_shadow_styles();
             flat_tree::assign_all_dirty_slots(self);
         }
+        let fixed_cb_snapshot = self.snapshot_fixed_cb_styles();
+        let _live_value_guard = LiveInputValueGuard::enter();
         stylo_bridge::resolve_styles_at(self, now);
+        self.apply_fixed_cb_layout_damage(fixed_cb_snapshot);
     }
 
     fn has_dirty_shadow_roots(&self) -> bool {

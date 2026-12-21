@@ -318,6 +318,12 @@ fn doctype_info(source: &[u8], ran_out: &RanOut) -> Option<(usize, bool)> {
             segment_start = i;
             continue;
         }
+        if starts_with_or_ran_out(&source[i..], b"<?", ran_out) {
+            mentions_xhtml |= contains_xhtml_marker(&source[segment_start..i]);
+            i = skip_past(source, i + 2, b"?>", ran_out)?;
+            segment_start = i;
+            continue;
+        }
         match source[i] {
             b'"' | b'\'' => quote = Some(source[i]),
             b'[' => subset_depth += 1,

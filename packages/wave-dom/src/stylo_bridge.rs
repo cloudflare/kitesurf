@@ -28,12 +28,15 @@ use style::context::{
     ThreadLocalStyleContext,
 };
 use style::data::{ElementDataMut, ElementDataRef};
+use style::device::servo::{FontMetricsProvider, MediaData};
+use style::device::Device;
 use style::dom::{LayoutIterator, NodeInfo, OpaqueNode, TDocument, TElement, TNode, TShadowRoot};
 use style::dom_apis::{
     element_closest, element_matches, query_selector as stylo_query_selector, MayUseInvalidation,
     QueryAll, QueryFirst, QuerySelectorAllResult, SelectorQuery,
 };
 use style::driver::traverse_dom;
+use style::font_metrics::FontMetrics;
 use style::global_style_data::GLOBAL_STYLE_DATA;
 use style::invalidation::element::invalidation_map::TSStateForInvalidation;
 use style::invalidation::element::invalidator::SiblingTraversalMap;
@@ -41,9 +44,15 @@ use style::invalidation::element::relative_selector::{
     DomMutationOperation, RelativeSelectorInvalidator,
 };
 use style::invalidation::element::restyle_hints::RestyleHint;
+use style::media_queries::MediaType;
+use style::properties::style_structs::Font;
 use style::properties::{parse_style_attribute, ComputedValues, PropertyDeclarationBlock};
+use style::queries::values::{
+    PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
+};
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
 use style::selector_parser::{NonTSPseudoClass, PseudoElement, SelectorParser, SnapshotMap};
+use style::servo::media_features::PointerCapabilities;
 use style::servo::restyle_damage::ServoRestyleDamage;
 use style::shared_lock::{Locked, StylesheetGuards};
 use style::stylesheets::layer_rule::LayerOrder;
@@ -52,6 +61,9 @@ use style::stylist::RuleInclusion;
 use style::thread_state::{self, ThreadState};
 use style::traversal::{recalc_style_at, resolve_style, DomTraversal};
 use style::traversal_flags::TraversalFlags;
+use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
+use style::values::computed::{CSSPixelLength, Length};
+use style::values::specified::font::QueryFontMetricsFlags;
 use style::values::{AtomIdent, AtomString};
 use style::Atom;
 use stylo_dom::ElementState;
@@ -635,26 +647,27 @@ fn validate_html_color(raw: &str) -> Option<String> {
     if value.is_empty() {
         return None;
     }
-    let bytes = value.as_bytes();
-    if bytes[0] == b'#' {
-        let hex = &bytes[1..];
-        if !matches!(hex.len(), 3 | 6) || !hex.iter().all(u8::is_ascii_hexdigit) {
-            return None;
-        }
-        return Some(value.to_owned());
+    let color = style::servo::attr::parse_legacy_color(value).ok()?;
+    let lower = value.to_ascii_lowercase();
+    let simple_hex = value.strip_prefix('#').is_some_and(|digits| {
+        matches!(digits.len(), 3 | 6) && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    if simple_hex {
+        return Some(lower);
     }
-    if !bytes.iter().all(u8::is_ascii_alphabetic) {
+    if value.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && cssparser::color::parse_named_color(&lower).is_ok()
+    {
+        return Some(lower);
+    }
+    if value
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || (byte.is_ascii_punctuation() && byte != b'#'))
+    {
         return None;
     }
-    let lower = value.to_ascii_lowercase();
-    if lower == "transparent"
-        || lower == "currentcolor"
-        || cssparser::color::parse_named_color(&lower).is_ok()
-    {
-        Some(lower)
-    } else {
-        None
-    }
+    use style_traits::ToCss as _;
+    Some(color.to_css_string())
 }
 
 fn validate_font_family(raw: &str) -> Option<String> {
@@ -1841,6 +1854,112 @@ fn prepare_inline_styles(doc: &mut Document) {
     doc.inline_styles_dirty = false;
 }
 
+/// Enable Stylo prefs Blitz set before the Wave cutover.
+pub fn init_extra_style_prefs() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        stylo_static_prefs::set_pref!("layout.css.basic-shape-shape.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.progress-function.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-indent-keywords.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.backdrop-filter.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.content.alt-text.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.corner-shape.enabled", true);
+    });
+}
+
+#[derive(Debug)]
+struct WaveFontMetricsProvider;
+
+impl FontMetricsProvider for WaveFontMetricsProvider {
+    fn query_font_metrics(
+        &self,
+        _vertical: bool,
+        font: &Font,
+        base_size: CSSPixelLength,
+        _flags: QueryFontMetricsFlags,
+    ) -> FontMetrics {
+        let px = base_size.px();
+        let ahem = font.font_family.families.iter().any(|family| match family {
+            SingleFontFamily::FamilyName(name) => {
+                name.name.to_string().eq_ignore_ascii_case("Ahem")
+            }
+            SingleFontFamily::Generic(_) => false,
+        });
+        let (x_height, zero_advance) = if ahem {
+            (px * 0.8, px)
+        } else {
+            (px * 0.5, px * 0.6)
+        };
+        FontMetrics {
+            x_height: Some(Length::new(x_height)),
+            zero_advance_measure: Some(Length::new(zero_advance)),
+            cap_height: Some(Length::new(px * 0.7)),
+            ic_width: Some(Length::new(px)),
+            ascent: Length::new(px * 0.8),
+            script_percent_scale_down: None,
+            script_script_percent_scale_down: None,
+        }
+    }
+
+    fn base_size_for_generic(&self, generic: GenericFontFamily) -> Length {
+        let px = match generic {
+            GenericFontFamily::Monospace => 13.0,
+            _ => 16.0,
+        };
+        Length::new(px)
+    }
+}
+
+fn install_font_metrics_provider(doc: &mut Document) {
+    if !doc.full_restyle_needed {
+        return;
+    }
+    let viewport = doc.viewport;
+    let media_type = if doc.is_print_media() {
+        MediaType::print()
+    } else {
+        MediaType::screen()
+    };
+    let prefers_color_scheme = if doc.is_dark_color_scheme() {
+        PrefersColorScheme::Dark
+    } else {
+        PrefersColorScheme::Light
+    };
+    let media_data = MediaData {
+        media_type,
+        viewport_size: euclid::Size2D::new(viewport.width, viewport.height),
+        device_size: euclid::Size2D::new(
+            viewport.width * viewport.hidpi_scale,
+            viewport.height * viewport.hidpi_scale,
+        ),
+        device_pixel_ratio: euclid::Scale::new(viewport.hidpi_scale),
+        quirks_mode: doc.quirks_mode,
+        prefers_color_scheme,
+        prefers_contrast: PrefersContrast::NoPreference,
+        prefers_reduced_motion: PrefersReducedMotion::NoPreference,
+        prefers_reduced_transparency: PrefersReducedTransparency::NoPreference,
+        primary_pointer_capabilities: PointerCapabilities::FINE | PointerCapabilities::HOVER,
+        all_pointer_capabilities: PointerCapabilities::FINE | PointerCapabilities::HOVER,
+    };
+    let initial = style::properties::ComputedValues::initial_values_with_font_override(
+        style::properties::style_structs::Font::initial_values(),
+    );
+    let device = Device::new(
+        initial,
+        Box::new(WaveFontMetricsProvider),
+        Box::from("Submit"),
+        (0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9),
+        media_data,
+    );
+    let guard = doc.shared_lock.read();
+    let guards = StylesheetGuards::same(&guard);
+    let origins = doc.stylist.set_device(device, &guards);
+    if !origins.is_empty() {
+        doc.stylist.force_stylesheet_origins_dirty(origins);
+    }
+}
+
 /// Resolve computed styles for the document element subtree and shadow roots.
 pub fn resolve_styles(doc: &mut Document) {
     resolve_styles_at(doc, 0.0);
@@ -1849,6 +1968,8 @@ pub fn resolve_styles(doc: &mut Document) {
 /// Resolve computed styles at `now`, the timeline time for animations.
 pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     crate::init_style_prefs();
+    init_extra_style_prefs();
+    install_font_metrics_provider(doc);
     let _thread_guard = ThreadStateGuard::enter_layout();
     let _auto_dir_guard = AutoDirCacheGuard::enter();
     HINT_BLOCKS.with(|blocks| blocks.borrow_mut().clear());
@@ -2210,6 +2331,7 @@ pub fn closest_raw(doc: &Document, node: NodeId, selector_list: &SelectorList) -
 /// Compute the style of an undisplayed element without storing it.
 pub fn resolve_undisplayed_style(doc: &Document, node: NodeId) -> Option<ServoArc<ComputedValues>> {
     crate::init_style_prefs();
+    init_extra_style_prefs();
     if doc.element(node).is_none() || !doc.is_in_document(node) {
         return None;
     }
