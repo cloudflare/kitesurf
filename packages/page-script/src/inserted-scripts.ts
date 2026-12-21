@@ -210,14 +210,23 @@ export async function drainWrittenScripts(timeoutMs: number): Promise<boolean> {
 const moduleFetchNonces = new Map<string, string | null>();
 let modulePreloadIntegrity = new Map<string, string | null>();
 
+type ModuleGateAttributes = { nonce: string | null; integrity: string | null; parser: boolean };
+
+// The gate attributes of the first requester for each module fetch in this document. An entry
+// element clears its attributes when it settles, but a later element for the same module must
+// still keep the first one's integrity and nonce.
+const moduleRequestAttributes = new Map<string, ModuleGateAttributes>();
+
 export function setModulePreloadPins(pins: readonly ModulePreloadPin[]): void {
   modulePreloadIntegrity = new Map(pins.map(({ url, integrity }) => [url, integrity]));
+  // A navigation resets the preload pins and every other module fetch record with them.
+  moduleRequestAttributes.clear();
 }
 
 function moduleGateAttributes(
   url: string,
   referrer: string | undefined,
-): { nonce: string | null; integrity: string | null; parser: boolean } {
+): ModuleGateAttributes {
   const entry = entryModuleGateAttributes(url);
   const nonce = entry
     ? entry.nonce
@@ -332,17 +341,22 @@ function fetchGatedModuleBody(
       })
       .finally(() => releaseBlobModule(url));
   }
-  const attributes = moduleGateAttributes(url, referrer);
+  const freshAttributes = moduleGateAttributes(url, referrer);
+  // A parser entry and a runtime insert at one URL are authorized by different rules, so they
+  // never share a fetch: an insert must not lend 'strict-dynamic' to a parser entry. A typed
+  // request is a different load too: the gate checks the requested type.
+  const key =
+    (freshAttributes.parser ? "parser:" : "inserted:") +
+    (expectedModuleType === undefined ? "" : `${expectedModuleType}:`) +
+    url;
+  let attributes = moduleRequestAttributes.get(key);
+  if (!attributes) {
+    attributes = freshAttributes;
+    moduleRequestAttributes.set(key, attributes);
+  }
   moduleFetchNonces.set(url, attributes.nonce);
   const inline = takeInlineModuleSource(url);
   if (inline !== undefined) return Promise.resolve({ source: inline, moduleType: "javascript" });
-  // A parser entry and a runtime insert at one URL are authorized by different rules, so they
-  // never share an in-flight fetch: an insert must not lend 'strict-dynamic' to a parser entry.
-  // A typed request is a different load too: the gate checks the requested type.
-  const key =
-    (attributes.parser ? "parser:" : "inserted:") +
-    (expectedModuleType === undefined ? "" : `${expectedModuleType}:`) +
-    url;
   let pending = moduleBodyInflight.get(key);
   if (!pending) {
     pending = fetchGatedModuleBodyOnce(url, attributes, expectedModuleType)
