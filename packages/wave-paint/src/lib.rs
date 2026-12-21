@@ -1110,9 +1110,13 @@ fn paint_fragment_entry<S: PaintSink>(
         )
     });
     let circular_radii = borders_shadows::shadow_radii(radii);
-    let corner_shape = style.map_or(borders_shadows::CornerShape::Round, |cv| {
-        uniform_corner_shape(style_extract::border_corner_shapes(cv))
+    let corner_shapes = style.map_or([borders_shadows::CornerShape::Round; 4], |cv| {
+        style_extract::border_corner_shapes(cv)
     });
+    let corner_shape = uniform_corner_shape(corner_shapes);
+    let all_corners_round = corner_shapes
+        .iter()
+        .all(|shape| *shape == borders_shadows::CornerShape::Round);
     let has_shadows =
         !suppress_empty_table && style.is_some_and(|cv| !cv.get_effects().box_shadow.0.is_empty());
     let shadows = if has_shadows {
@@ -1122,12 +1126,15 @@ fn paint_fragment_entry<S: PaintSink>(
     } else {
         Vec::new()
     };
+    // Mixed corner shapes fall back to the round shadow path, which cannot skip its clip.
     let outset_shadow_clip = if style.is_some_and(|cv| {
         frag.node_id
             .is_some_and(|node| Some(node) != propagated_node)
             && cv.get_effects().opacity >= 1.0
             && style_extract::background_covers_border_box(cv)
-    }) {
+    }) && corner_shape == borders_shadows::CornerShape::Round
+        && all_corners_round
+    {
         borders_shadows::OutsetShadowClip::Unclipped
     } else {
         borders_shadows::OutsetShadowClip::ToBorderShape
