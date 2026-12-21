@@ -477,6 +477,49 @@ fn swap_roundtrip_determinism_and_crc_corruption() {
 }
 
 #[test]
+fn swap_preserves_heap_constants_across_collection() {
+    let mut vm = crate::vm::Vm::new();
+    let store = MemStore::new(1);
+    let text = vm.heap.strings.intern_str("swapped literal");
+    let integer = vm.heap.alloc_bigint(123.into());
+    let id = vm.chunks.push(ChunkBody {
+        consts: vec![Value::from_string(text), Value::from_bigint(integer)],
+        ..ChunkBody::default()
+    });
+    assert!(evict_chunk(&mut vm.chunks, id, &store).expect("evict"));
+    vm.collect_garbage(&mut crate::DefaultHost);
+    restore_chunk(&mut vm.chunks, id, &store).expect("restore");
+    assert_eq!(vm.heap.bigint(integer), Some(&123.into()));
+    assert_eq!(
+        vm.heap.strings.to_rust_string_lossy(text),
+        "swapped literal"
+    );
+}
+
+#[test]
+fn swap_preserves_atom_ids_until_restore() {
+    let mut vm = crate::vm::Vm::new();
+    let store = MemStore::new(1);
+    let name = vm.atoms.intern("swappedFunction");
+    let binding = vm.atoms.intern("swappedBinding");
+    let property = vm.atoms.intern("swappedProperty");
+    let unused = vm.atoms.intern("unrelated");
+    let id = vm.chunks.push(ChunkBody {
+        name,
+        atoms: vec![binding],
+        ics: vec![InlineCache::new(property)],
+        ..ChunkBody::default()
+    });
+    assert!(evict_chunk(&mut vm.chunks, id, &store).expect("evict"));
+    vm.reclaim_atoms(0);
+    assert_eq!(vm.atoms.resolve(unused), None);
+    restore_chunk(&mut vm.chunks, id, &store).expect("restore");
+    assert_eq!(vm.atoms.resolve(name), Some("swappedFunction"));
+    assert_eq!(vm.atoms.resolve(binding), Some("swappedBinding"));
+    assert_eq!(vm.atoms.resolve(property), Some("swappedProperty"));
+}
+
+#[test]
 fn swap_evict_restore_pin_guard_and_corruption_error() {
     let (mut chunks, _, id) =
         compile_source("function f(a) { let x = a + 1; return x * 2; } f(3);").expect("compile");

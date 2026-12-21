@@ -535,17 +535,7 @@ impl Vm {
         {
             visit(Value::from_object(id));
         }
-        for index in 1..=self.chunks.len() {
-            let Some(nz) = core::num::NonZeroU32::new(index as u32) else {
-                continue;
-            };
-            let chunk = ChunkId::new(nz);
-            if let Some(body) = self.chunks.get(chunk).and_then(|entry| entry.as_resident()) {
-                for &value in &body.consts {
-                    visit(value);
-                }
-            }
-        }
+        self.chunks.visit_constants(visit);
     }
 
     /// Collects all VM roots for an explicit GC pass.
