@@ -49,14 +49,14 @@ pub fn finish_job(
         if steps >= limit || !vm.frames.is_empty() {
             return Ok(steps);
         }
-        vm.kept_targets.clear();
+        vm.end_job();
         if vm.heap.pending_finalizations.is_empty() {
             return Ok(steps);
         }
         builtins::collections::run_finalization_cleanup_jobs(vm, host)?;
         let steps = steps + builtins::promise::drain_microtasks(vm, host, limit - steps)?;
         if steps < limit {
-            vm.kept_targets.clear();
+            vm.end_job();
         }
         Ok(steps)
     })

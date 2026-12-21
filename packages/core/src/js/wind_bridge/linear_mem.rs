@@ -349,6 +349,8 @@ mod tests {
         ran_js: bool,
         snapshot: Rc<RefCell<Option<IndexSnapshot>>>,
         index_snaps: Rc<Cell<u32>>,
+        key_reads: u32,
+        desc_reads: u32,
         flushed: Rc<RefCell<Option<(u8, Vec<f64>)>>>,
     }
 
@@ -442,20 +444,24 @@ mod tests {
         fn delete_key(&mut self, _vm: &mut Vm, _slot: u32, _key: Value) -> Result<bool, JsError> {
             Ok(false)
         }
-        fn own_keys(&mut self, _vm: &mut Vm, _slot: u32) -> Result<HostOwnKeys, JsError> {
+        fn own_keys(&mut self, vm: &mut Vm, _slot: u32) -> Result<HostOwnKeys, JsError> {
+            self.key_reads += 1;
             Ok(HostOwnKeys {
-                keys: Vec::new(),
+                keys: vec![Value::from_string(vm.heap.alloc_latin1(b"cached"))],
                 ran_js: false,
             })
         }
         fn get_own_desc(
             &mut self,
-            _vm: &mut Vm,
+            vm: &mut Vm,
             _slot: u32,
             _key: Value,
         ) -> Result<HostOwnDesc, JsError> {
+            self.desc_reads += 1;
+            let getter = vm.alloc_host_object(HostHandle::new(20), true);
+            let setter = vm.alloc_host_object(HostHandle::new(21), true);
             Ok(HostOwnDesc {
-                desc: None,
+                desc: Some(PropDesc::accessor(getter, setter, true, true)),
                 ran_js: false,
             })
         }
@@ -496,6 +502,40 @@ mod tests {
             *self.flushed.borrow_mut() = Some((kind, values.to_vec()));
             Ok(())
         }
+    }
+
+    #[test]
+    fn reflection_cache_releases_its_handles_at_the_checkpoint() {
+        let mut host = WindBridgeHost::new(FakeBackend::default());
+        let mut vm = Vm::new();
+        let handle = HostHandle::new(1);
+        let key = host.host_own_keys(&mut vm, handle).unwrap()[0];
+        let desc = host
+            .host_get_own_prop_desc(&mut vm, handle, key)
+            .unwrap()
+            .unwrap();
+        let getter = desc.get.unwrap().as_object().unwrap();
+        let setter = desc.set.unwrap().as_object().unwrap();
+        vm.collect_garbage(&mut host);
+        assert!(vm.heap.is_live(getter));
+        assert!(vm.heap.is_live(setter));
+        host.host_own_keys(&mut vm, handle).unwrap();
+        host.host_get_own_prop_desc(&mut vm, handle, key).unwrap();
+        assert_eq!(
+            (host.backend().key_reads, host.backend().desc_reads),
+            (1, 1)
+        );
+
+        wind::finish_job(&mut vm, &mut host, Value::UNDEFINED, 64).unwrap();
+        vm.collect_garbage(&mut host);
+        assert!(!vm.heap.is_live(getter));
+        assert!(!vm.heap.is_live(setter));
+        let key = host.host_own_keys(&mut vm, handle).unwrap()[0];
+        host.host_get_own_prop_desc(&mut vm, handle, key).unwrap();
+        assert_eq!(
+            (host.backend().key_reads, host.backend().desc_reads),
+            (2, 2)
+        );
     }
 
     #[test]
