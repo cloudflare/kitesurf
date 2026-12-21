@@ -275,6 +275,7 @@ pub struct WindBridgeHost<B: V8HostCallbacks> {
     leases: PropLeaseTable,
     epoch: u32,
     key_ids: Vec<u32>,
+    key_ids_reclaim_gen: u64,
     index_leases: IndexLeases,
     index_backoff: HashMap<u32, u32>,
     own_keys: OwnKeysCache,
@@ -293,6 +294,7 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             leases: PropLeaseTable::new(),
             epoch: 1,
             key_ids: Vec::new(),
+            key_ids_reclaim_gen: 0,
             index_leases: IndexLeases::new(),
             index_backoff: HashMap::new(),
             own_keys: OwnKeysCache::new(),
@@ -382,6 +384,11 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
     fn key_id_for(&mut self, vm: &Vm, atom: Atom) -> Option<u32> {
         if atom.is_symbol() {
             return None;
+        }
+        let gen = vm.atoms.reclaims();
+        if gen != self.key_ids_reclaim_gen {
+            self.key_ids.clear();
+            self.key_ids_reclaim_gen = gen;
         }
         let raw = atom.as_u32() as usize;
         if let Some(&id) = self.key_ids.get(raw) {
@@ -720,7 +727,24 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         }
         let result = match cached {
             Some(fn_slot) => self.backend.call(vm, fn_slot, recv, args),
-            None => self.backend.call_method(vm, slot, key_id, recv, args),
+            None => match self.backend.get_prop(vm, slot, key_id) {
+                Err(error) => return Some(self.finish_v8(vm, Err(error))),
+                Ok((_, info)) if info.is_fn && info.fn_slot != 0 => {
+                    self.backend.call(vm, info.fn_slot, recv, args)
+                }
+                Ok((callee, _)) if wind::vm::is_callable(vm, callee) => {
+                    if let Err(error) = self.finish_v8(vm, Ok(())) {
+                        return Some(Err(error));
+                    }
+                    let result = vm.call_value(callee, recv, args, self);
+                    return Some(self.finish_v8(vm, result));
+                }
+                Ok(_) => {
+                    return Some(
+                        self.finish_v8(vm, Err(type_error("host property is not callable"))),
+                    );
+                }
+            },
         };
         Some(self.finish_v8(vm, result))
     }

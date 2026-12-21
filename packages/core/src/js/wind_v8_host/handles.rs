@@ -109,6 +109,11 @@ impl V8IntrinsicSnapshot {
 
 thread_local! {
     static V8_SNAPSHOT: RefCell<Option<V8IntrinsicSnapshot>> = const { RefCell::new(None) };
+    static BRIDGE_EVER_MINTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn bridge_ever_minted() -> bool {
+    BRIDGE_EVER_MINTED.with(std::cell::Cell::get)
 }
 
 pub(crate) fn snapshot_v8_intrinsics() {
@@ -244,6 +249,7 @@ impl Shared {
 
     /// Registers a Wind value behind a fresh proxy id and returns the id.
     pub(crate) fn add_proxy(&mut self, value: Value, target: &JsValue, proxy: &JsValue) -> u32 {
+        BRIDGE_EVER_MINTED.with(|cell| cell.set(true));
         let id = self.proxy_handles.len() as u32;
         self.proxy_handles.push(Some(ProxyEntry { value }));
         let id_js = JsValue::from_f64(f64::from(id));

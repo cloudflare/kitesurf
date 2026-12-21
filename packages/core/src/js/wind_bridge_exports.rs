@@ -71,8 +71,8 @@ pub fn ks_bridge_pins() -> String {
 }
 
 #[wasm_bindgen]
-pub fn ks_is_bridged(_v: JsValue) -> bool {
-    false
+pub fn ks_is_bridged(v: JsValue) -> bool {
+    crate::js::wind_v8_host::is_bridged(&v)
 }
 
 #[wasm_bindgen]
@@ -93,7 +93,7 @@ pub fn ks_snapshot_v8_intrinsics() {
 
 #[wasm_bindgen]
 pub fn ks_bridge_ever_minted() -> bool {
-    false
+    crate::js::wind_v8_host::bridge_ever_minted()
 }
 
 #[wasm_bindgen]

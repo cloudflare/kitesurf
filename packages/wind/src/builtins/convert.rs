@@ -6,6 +6,7 @@
 
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
+use crate::host::HostHooks;
 use crate::value::Value;
 use crate::vm::{Vm, get_property, ops};
 
@@ -14,13 +15,13 @@ use super::{err, number_ops, sval};
 
 fn call_method(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     value: Value,
     name: &str,
     hint: Option<&str>,
 ) -> Result<Option<Value>, JsError> {
     let atom = vm.atoms.intern(name);
-    let mut host = crate::DefaultHost;
-    let method = get_property(vm, &mut host, value, atom)?;
+    let method = get_property(vm, host, value, atom)?;
     if !is_callable(vm, method) {
         return Ok(None);
     }
@@ -28,31 +29,40 @@ fn call_method(
         Some(text) => vec![sval(vm, text)],
         None => Vec::new(),
     };
-    let result = vm.call_value(method, value, &args, &mut host)?;
+    let result = vm.call_value(method, value, &args, host)?;
     Ok(Some(result))
 }
 
-fn to_primitive(vm: &mut Vm, value: Value, hint_string: bool) -> Result<Value, JsError> {
+fn to_primitive(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    hint_string: bool,
+) -> Result<Value, JsError> {
     if !value.is_object() {
         return Ok(value);
     }
     let base = vm.enter_roots();
     vm.root_temp(value);
-    let result = to_primitive_object(vm, value, hint_string);
+    let result = to_primitive_object(vm, host, value, hint_string);
     vm.exit_roots(base);
     result
 }
 
-fn to_primitive_object(vm: &mut Vm, value: Value, hint_string: bool) -> Result<Value, JsError> {
+fn to_primitive_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    hint_string: bool,
+) -> Result<Value, JsError> {
     let symbol_key = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_PRIMITIVE);
-    let mut host = crate::DefaultHost;
-    let exotic = get_property(vm, &mut host, value, symbol_key)?;
+    let exotic = get_property(vm, host, value, symbol_key)?;
     if !exotic.is_nullish() {
         if !is_callable(vm, exotic) {
             return Err(err(ErrorKind::TypeError, "toPrimitive is not a function"));
         }
         let hint = sval(vm, if hint_string { "string" } else { "number" });
-        let result = vm.call_value(exotic, value, &[hint], &mut host)?;
+        let result = vm.call_value(exotic, value, &[hint], host)?;
         if !result.is_object() {
             return Ok(result);
         }
@@ -67,7 +77,7 @@ fn to_primitive_object(vm: &mut Vm, value: Value, hint_string: bool) -> Result<V
         ["valueOf", "toString"]
     };
     for name in order {
-        if let Some(result) = call_method(vm, value, name, None)?
+        if let Some(result) = call_method(vm, host, value, name, None)?
             && !result.is_object()
         {
             return Ok(result);
@@ -81,6 +91,15 @@ fn to_primitive_object(vm: &mut Vm, value: Value, hint_string: bool) -> Result<V
 
 /// Converts any value with ECMAScript `ToString`.
 pub(crate) fn to_string_value(vm: &mut Vm, value: Value) -> Result<Value, JsError> {
+    to_string_value_with_host(vm, &mut crate::DefaultHost, value)
+}
+
+/// Converts any value with ECMAScript `ToString` using `host`.
+pub(crate) fn to_string_value_with_host(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Value, JsError> {
     if value.is_string() {
         return Ok(value);
     }
@@ -88,8 +107,8 @@ pub(crate) fn to_string_value(vm: &mut Vm, value: Value) -> Result<Value, JsErro
         return Ok(sval(vm, &number_ops::number_to_string(number, 10)));
     }
     if value.is_object() {
-        let primitive = to_primitive(vm, value, true)?;
-        return to_string_value(vm, primitive);
+        let primitive = to_primitive(vm, host, value, true)?;
+        return to_string_value_with_host(vm, host, primitive);
     }
     if value.is_symbol() {
         return Err(err(
@@ -104,18 +123,27 @@ pub(crate) fn to_string_value(vm: &mut Vm, value: Value) -> Result<Value, JsErro
         };
         return Ok(sval(vm, &text));
     }
-    ops::to_string_value(vm, value)
+    ops::to_string_value_with_host(vm, host, value)
 }
 
 /// Converts any value with ECMAScript `ToNumber`.
 pub(crate) fn to_number(vm: &mut Vm, value: Value) -> Result<f64, JsError> {
+    to_number_with_host(vm, &mut crate::DefaultHost, value)
+}
+
+/// Converts any value with ECMAScript `ToNumber` using `host`.
+pub(crate) fn to_number_with_host(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<f64, JsError> {
     if value.is_object() {
-        let primitive = to_primitive(vm, value, false)?;
-        return to_number(vm, primitive);
+        let primitive = to_primitive(vm, host, value, false)?;
+        return to_number_with_host(vm, host, primitive);
     }
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         return Ok(number_ops::string_to_number(&text));
     }
-    ops::to_number(vm, value)
+    ops::to_number(vm, host, value)
 }

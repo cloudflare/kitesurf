@@ -133,7 +133,7 @@ fn create_json_property(
     key: Value,
     value: Value,
 ) -> R<()> {
-    let atom = ops::value_to_atom(vm, key)?;
+    let atom = ops::value_to_atom(vm, host, key)?;
     let prop = PropDesc::data(value, true, true, true);
     let _ = crate::builtins::reflect::object_define_own(vm, host, target, atom, &prop)?;
     Ok(())
@@ -148,7 +148,7 @@ fn delete_json_property(
     let Some(id) = target.as_object() else {
         return Ok(());
     };
-    let atom = ops::value_to_atom(vm, key)?;
+    let atom = ops::value_to_atom(vm, host, key)?;
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
         let _ = crate::builtins::proxy::proxy_delete_property(vm, host, id, atom)?;

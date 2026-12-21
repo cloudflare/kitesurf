@@ -81,19 +81,18 @@ fn remove_element(vm: &mut Vm, id: ObjectId, index: u32) -> R<()> {
     bump_proto(vm, id); Ok(())
 }
 fn parse_index_string(text: &str) -> Option<u32> { if text.is_empty() || text.len() > 10 || (text != "0" && text.starts_with('0')) || !text.bytes().all(|b| b.is_ascii_digit()) { return None; } let index = text.parse::<u32>().ok()?; (index != u32::MAX).then_some(index) }
-fn key_primitive(vm: &mut Vm, value: Value) -> R<Value> {
+fn key_primitive(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     with_roots(vm, |vm| {
-        let mut host_now = crate::DefaultHost;
         vm.root_temp(value);
         let exotic_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_PRIMITIVE);
-        let exotic = crate::builtins::reflect::object_get(vm, &mut host_now, value, exotic_atom, value)?;
+        let exotic = crate::builtins::reflect::object_get(vm, host, value, exotic_atom, value)?;
         if !exotic.is_nullish() {
             if !is_callable(vm, exotic) { return Err(err(ErrorKind::TypeError, "toPrimitive is not a function")); }
             vm.root_temp(exotic); let hint = sval(vm, "string"); vm.root_temp(hint);
-            let result = vm.call_value(exotic, value, &[hint], &mut host_now)?;
+            let result = vm.call_value(exotic, value, &[hint], host)?;
             return if result.is_object() { Err(err(ErrorKind::TypeError, "Cannot convert object to primitive value")) } else { Ok(result) };
         }
-        for name in ["toString", "valueOf"] { let atom = vm.atoms.intern(name); let method = crate::builtins::reflect::object_get(vm, &mut host_now, value, atom, value)?; vm.root_temp(method); if is_callable(vm, method) { let result = vm.call_value(method, value, &[], &mut host_now)?; if !result.is_object() { return Ok(result); } } }
+        for name in ["toString", "valueOf"] { let atom = vm.atoms.intern(name); let method = crate::builtins::reflect::object_get(vm, host, value, atom, value)?; vm.root_temp(method); if is_callable(vm, method) { let result = vm.call_value(method, value, &[], host)?; if !result.is_object() { return Ok(result); } } }
         Err(err(ErrorKind::TypeError, "Cannot convert object to primitive value"))
     })
 }
@@ -138,23 +137,23 @@ pub(crate) fn install_stdlib_tags(vm: &mut Vm, host: Host<'_>) {
     }
 }
 /// Converts a property key with ToPropertyKey, preserving Symbol results.
-pub(crate) fn property_key_atom(vm: &mut Vm, key: Value) -> R<Atom> {
+pub(crate) fn property_key_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> R<Atom> {
     if let Some(symbol) = key.as_symbol() { return Ok(Atom::from_symbol(symbol)); }
     if let Some(id) = key.as_string() { let text = vm.heap.strings.to_rust_string_lossy(id); return Ok(vm.atoms.intern(&text)); }
-    let primitive = if key.is_object() { key_primitive(vm, key)? } else { key };
+    let primitive = if key.is_object() { key_primitive(vm, host, key)? } else { key };
     if let Some(symbol) = primitive.as_symbol() { return Ok(Atom::from_symbol(symbol)); }
-    let text = crate::builtins::to_text(vm, primitive)?;
+    let text = crate::builtins::to_text_with_host(vm, host, primitive)?;
     Ok(vm.atoms.intern(&text))
 }
 /// Converts a runtime property key into an indexed or atom key.
-pub(crate) fn key_kind(vm: &mut Vm, key: Value) -> R<KeyKind> {
+pub(crate) fn key_kind(vm: &mut Vm, host: Host<'_>, key: Value) -> R<KeyKind> {
     if let Some(symbol) = key.as_symbol() { return Ok(KeyKind::Atom(Atom::from_symbol(symbol))); }
     if let Some(index) = key.as_i32() && let Ok(index) = u32::try_from(index) && index != u32::MAX { return Ok(KeyKind::Index(index)); }
     if key.is_f64() {
         let n = key.as_f64_unchecked();
         if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= f64::from(u32::MAX - 1) { return Ok(KeyKind::Index(n as u32)); }
     }
-    let atom = property_key_atom(vm, key)?;
+    let atom = property_key_atom(vm, host, key)?;
     if atom.is_symbol() { return Ok(KeyKind::Atom(atom)); }
     let text = vm.atoms.resolve(atom).unwrap_or("").to_owned();
     Ok(match parse_index_string(&text) { Some(index) => KeyKind::Index(index), None => KeyKind::Atom(atom) })
@@ -503,7 +502,7 @@ fn host_keys(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> R<Vec<KeyKind>> {
     let values = host.host_own_keys(vm, handle)?;
     with_roots(vm, |vm| {
         let mut keys = Vec::with_capacity(values.len());
-        for value in &values { vm.root_temp(*value); keys.push(key_kind(vm, *value)?); }
+        for value in &values { vm.root_temp(*value); keys.push(key_kind(vm, host, *value)?); }
         Ok(keys)
     })
 }
@@ -511,7 +510,7 @@ fn proxy_keys(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> R<Vec<KeyKind>> {
     let values = proxy::proxy_own_keys(vm, host, id)?;
     with_roots(vm, |vm| {
         let mut keys = Vec::with_capacity(values.len());
-        for value in &values { vm.root_temp(*value); keys.push(key_kind(vm, *value)?); }
+        for value in &values { vm.root_temp(*value); keys.push(key_kind(vm, host, *value)?); }
         Ok(keys)
     })
 }
@@ -648,7 +647,7 @@ fn object_create(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R
 fn object_define_property(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = arg(args, 0);
     let id = require_object(target, "Object.defineProperty called on non-object")?;
-    let (key, desc) = (key_kind(vm, arg(args, 1))?, to_desc(vm, host, arg(args, 2))?);
+    let (key, desc) = (key_kind(vm, host, arg(args, 1))?, to_desc(vm, host, arg(args, 2))?);
     if !define_own(vm, host, id, key, &desc)? { return Err(err(ErrorKind::TypeError, "Cannot define property on object")); }
     Ok(target)
 }
@@ -668,7 +667,7 @@ fn object_from_entries(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]
             if !entry.is_object() { return Err(err(ErrorKind::TypeError, "Iterator value is not an entry object")); }
             let key_value = crate::vm::get_element(vm, host, entry, Value::from_i32(0))?; vm.root_temp(key_value);
             let item = crate::vm::get_element(vm, host, entry, Value::from_i32(1))?; vm.root_temp(item);
-            let key = key_kind(vm, key_value)?;
+            let key = key_kind(vm, host, key_value)?;
             if !define_own(vm, host, id, key, &Desc::data(item, DATA_DEFAULT))? { return Err(err(ErrorKind::TypeError, "Cannot define property")); }
             Ok(())
         })?; Ok(result)
@@ -684,7 +683,7 @@ fn object_get_own_property_descriptor(vm: &mut Vm, host: Host<'_>, _this: Value,
             desc_obj(vm, host, own_entry_from_desc(desc))
         });
     }
-    let key = key_kind(vm, arg(args, 1))?;
+    let key = key_kind(vm, host, arg(args, 1))?;
     match own_lookup(vm, host, target, key)? { Some(entry) => desc_obj(vm, host, entry), None => Ok(Value::UNDEFINED) }
 }
 fn object_get_own_property_descriptors(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
@@ -772,7 +771,7 @@ fn object_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) ->
         crate::builtins::collections::for_each_iterable(vm, host, items, |vm, host, item| {
             vm.root_temp(item);
             let key_value = vm.call_value(callback, Value::UNDEFINED, &[item, Value::from_i32(index)], host)?; index += 1;
-            vm.root_temp(key_value); let key = key_kind(vm, key_value)?;
+            vm.root_temp(key_value); let key = key_kind(vm, host, key_value)?;
             let list = match own_lookup(vm, host, group, key)? {
                 Some(entry) => entry.value,
                 None => { let list = super::make_array_owned(vm, Vec::new())?; vm.root_temp(list); if !define_own(vm, host, group_id, key, &Desc::data(list, DATA_DEFAULT))? { return Err(err(ErrorKind::TypeError, "Cannot define group")); } list }
@@ -785,7 +784,7 @@ fn object_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) ->
 }
 fn object_has_own(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = nn(arg(args, 0))?;
-    let key = key_kind(vm, arg(args, 1))?;
+    let key = key_kind(vm, host, arg(args, 1))?;
     Ok(b(own_lookup(vm, host, target, key)?.is_some()))
 }
 fn object_is(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { Ok(b(proxy::same_value(vm, arg(args, 0), arg(args, 1)))) }
@@ -827,7 +826,7 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
         with_roots(vm, |vm| {
             for key in keys {
                 vm.root_temp(key);
-                let atom = match key_kind(vm, key)? { KeyKind::Index(i) => index_atom(vm, i), KeyKind::Atom(a) => a };
+                let atom = match key_kind(vm, host, key)? { KeyKind::Index(i) => index_atom(vm, i), KeyKind::Atom(a) => a };
                 let mut desc = Desc { configurable: Some(false), ..Desc::default() };
                 if freeze {
                     let Some(current) = proxy::proxy_get_own_property_descriptor(vm, host, id, atom)? else { continue };
@@ -867,7 +866,7 @@ fn integrity_check(vm: &mut Vm, host: Host<'_>, target: Value, frozen: bool) -> 
         if proxy::proxy_is_extensible(vm, host, id)? { return Ok(false); }
         for key in proxy::proxy_own_keys(vm, host, id)? {
             vm.root_temp(key);
-            let atom = match key_kind(vm, key)? { KeyKind::Index(i) => index_atom(vm, i), KeyKind::Atom(a) => a };
+            let atom = match key_kind(vm, host, key)? { KeyKind::Index(i) => index_atom(vm, i), KeyKind::Atom(a) => a };
             if let Some(desc) = proxy::proxy_get_own_property_descriptor(vm, host, id, atom)? && (desc.configurable.unwrap_or(false) || (frozen && !desc.is_accessor() && desc.writable.unwrap_or(false))) { return Ok(false); }
         }
         return Ok(true);
@@ -882,7 +881,7 @@ fn integrity_check(vm: &mut Vm, host: Host<'_>, target: Value, frozen: bool) -> 
 fn object_is_sealed(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { Ok(b(integrity_check(vm, host, arg(args, 0), false)?)) }
 fn object_is_frozen(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { Ok(b(integrity_check(vm, host, arg(args, 0), true)?)) }
 fn proto_own_value(vm: &mut Vm, host: Host<'_>, this: Value, key: Value) -> R<Option<OwnEntry>> {
-    let key = key_kind(vm, key)?;
+    let key = key_kind(vm, host, key)?;
     let this = nn(this)?;
     own_lookup(vm, host, this, key)
 }
@@ -902,7 +901,7 @@ fn proto_is_prototype_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value
 fn legacy_define(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], getter: bool) -> R<Value> {
     let id = require_object(nn(this)?, "this is not an object")?; let func = arg(args, 1);
     if !is_callable(vm, func) { return Err(err(ErrorKind::TypeError, "accessor is not callable")); }
-    let key = key_kind(vm, arg(args, 0))?;
+    let key = key_kind(vm, host, arg(args, 0))?;
     let desc = Desc { get: getter.then_some(func), set: (!getter).then_some(func), enumerable: Some(true), configurable: Some(true), ..Desc::default() };
     if !define_own(vm, host, id, key, &desc)? { return Err(err(ErrorKind::TypeError, "Cannot define property")); }
     Ok(Value::UNDEFINED)
@@ -910,7 +909,7 @@ fn legacy_define(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], gette
 fn proto_define_getter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { legacy_define(vm, host, this, args, true) }
 fn proto_define_setter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { legacy_define(vm, host, this, args, false) }
 fn legacy_lookup(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], getter: bool) -> R<Value> {
-    let this = nn(this)?; let key = key_kind(vm, arg(args, 0))?;
+    let this = nn(this)?; let key = key_kind(vm, host, arg(args, 0))?;
     let Some(id) = this.as_object() else { return Ok(Value::UNDEFINED) };
     with_roots(vm, |vm| {
         let mut current = Value::from_object(id); vm.root_temp(current);

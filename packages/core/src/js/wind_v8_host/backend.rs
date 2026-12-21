@@ -339,6 +339,57 @@ impl V8HostCallbacks for V8Host {
         }
     }
 
+    fn instanceof(
+        &mut self,
+        vm: &mut Vm,
+        lhs: Value,
+        ctor_slot: u32,
+    ) -> Option<Result<bool, JsError>> {
+        let Some(ctor) = self.value(ctor_slot) else {
+            return None;
+        };
+        let lhs_js = wind_to_v8(vm, &self.shared, lhs);
+        let _swap = VmSwap::enter(vm, self.shared.clone());
+        let has_instance_key: JsValue = js_sys::Symbol::has_instance().into();
+        if let Ok(has_inst) = Reflect::get(&ctor, &has_instance_key) {
+            if !has_inst.is_undefined() && !has_inst.is_null() {
+                if !has_inst.is_function() {
+                    return Some(Err(type_error("Symbol.hasInstance is not callable")));
+                }
+                let args = Array::of1(&lhs_js);
+                let result = Reflect::apply(has_inst.unchecked_ref::<Function>(), &ctor, &args);
+                return Some(
+                    result
+                        .map(|value| value.is_truthy())
+                        .map_err(|error| v8_error_to_wind(&error)),
+                );
+            }
+        }
+        if !lhs_js.is_object() && !lhs_js.is_function() {
+            return Some(Ok(false));
+        }
+        let ctor_proto = match Reflect::get(&ctor, &JsValue::from_str("prototype")) {
+            Ok(value) => value,
+            Err(error) => return Some(Err(v8_error_to_wind(&error))),
+        };
+        if !ctor_proto.is_object() && !ctor_proto.is_function() {
+            return Some(Err(type_error(
+                "Function has non-object prototype in instanceof check",
+            )));
+        }
+        let mut cur = Object::get_prototype_of(&lhs_js);
+        for _ in 0..256 {
+            if cur.is_null() || cur.is_undefined() {
+                break;
+            }
+            if Object::is(&cur, &ctor_proto) {
+                return Some(Ok(true));
+            }
+            cur = Object::get_prototype_of(&cur);
+        }
+        Some(Ok(false))
+    }
+
     fn has_key(&mut self, vm: &mut Vm, slot: u32, key: Value) -> Result<bool, JsError> {
         let Some(target) = self.value(slot) else {
             return Ok(false);

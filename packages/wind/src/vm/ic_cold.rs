@@ -783,7 +783,7 @@ pub(crate) fn set_elem_slow(
         .last()
         .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT));
     if super::cold_ops::is_global_object(vm, target) {
-        let atom = match super::ops::value_to_atom(vm, key) {
+        let atom = match super::ops::value_to_atom(vm, host, key) {
             Ok(atom) => atom,
             Err(error) => return exception::raise_error(vm, instr_pc, error),
         };

@@ -18,8 +18,8 @@ use super::proxy::{
     index_to_key, is_callable_value, is_compatible_descriptor, is_constructor_value,
     merge_descriptor, to_property_descriptor,
 };
-pub(crate) fn key_to_atom(vm: &mut Vm, key: Value) -> R<Atom> {
-    super::object::property_key_atom(vm, key)
+pub(crate) fn key_to_atom(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Atom> {
+    super::object::property_key_atom(vm, host, key)
 }
 use super::{FALSE, R, TRUE, arg, fresh_object, make_array_owned, method, sval, with_roots};
 
@@ -754,7 +754,7 @@ fn reflect_define_property(
     args: &[Value],
 ) -> R<Value> {
     let target = require_object(arg(args, 0))?;
-    let atom = key_to_atom(vm, arg(args, 1))?;
+    let atom = key_to_atom(vm, host, arg(args, 1))?;
     with_roots(vm, |vm| {
         let desc = to_property_descriptor(vm, host, arg(args, 2))?;
         for value in [desc.value, desc.get, desc.set].into_iter().flatten() {
@@ -771,7 +771,7 @@ fn reflect_delete_property(
     args: &[Value],
 ) -> R<Value> {
     let target = require_object(arg(args, 0))?;
-    let atom = key_to_atom(vm, arg(args, 1))?;
+    let atom = key_to_atom(vm, host, arg(args, 1))?;
     let result = object_delete(vm, host, target, atom)?;
     Ok(bool_value(result))
 }
@@ -782,7 +782,7 @@ fn reflect_get(
     args: &[Value],
 ) -> R<Value> {
     let target = require_object(arg(args, 0))?;
-    let atom = key_to_atom(vm, arg(args, 1))?;
+    let atom = key_to_atom(vm, host, arg(args, 1))?;
     let receiver = if args.len() > 2 { args[2] } else { target };
     object_get(vm, host, target, atom, receiver)
 }
@@ -793,7 +793,7 @@ fn reflect_get_own_property_descriptor(
     args: &[Value],
 ) -> R<Value> {
     let target = require_object(arg(args, 0))?;
-    let atom = key_to_atom(vm, arg(args, 1))?;
+    let atom = key_to_atom(vm, host, arg(args, 1))?;
     let Some(desc) = object_get_own_descriptor(vm, host, target, atom)? else {
         return Ok(Value::UNDEFINED);
     };
@@ -816,7 +816,7 @@ fn reflect_has(
     args: &[Value],
 ) -> R<Value> {
     let target = require_object(arg(args, 0))?;
-    let atom = key_to_atom(vm, arg(args, 1))?;
+    let atom = key_to_atom(vm, host, arg(args, 1))?;
     let result = object_has(vm, host, target, atom)?;
     Ok(bool_value(result))
 }
@@ -857,7 +857,7 @@ fn reflect_set(
     args: &[Value],
 ) -> R<Value> {
     let target = require_object(arg(args, 0))?;
-    let atom = key_to_atom(vm, arg(args, 1))?;
+    let atom = key_to_atom(vm, host, arg(args, 1))?;
     let value = arg(args, 2);
     let receiver = if args.len() > 3 { args[3] } else { target };
     let result = object_set(vm, host, target, atom, value, receiver)?;

@@ -15,7 +15,10 @@ use super::frame::{
     CallFrame, CallFrameCold, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR,
     FRAME_IS_INVOKE,
 };
-use super::{exception, property, OpResult, RunStep, Vm};
+use super::ops::strict_eq_value;
+use super::{exception, ops, property, OpResult, RunStep, Vm};
+type Host<'a> = &'a mut dyn HostHooks<Vm>;
+type Op = OpResult;
 /// Pinned slices for the active frame, refreshed after any helper that can
 /// resize registers, allocate cells, or change the active chunk.
 #[derive(Clone, Copy)]
@@ -504,11 +507,9 @@ pub(super) fn fast_mul(left: Value, right: Value) -> Option<Value> {
 fn mul_i32(left: i32, right: i32) -> Value {
     let product = i64::from(left) * i64::from(right);
     if product == 0 {
-        let negative = (left < 0) != (right < 0);
-        return if negative {
-            Value::from_f64(-0.0)
-        } else {
-            Value::from_i32(0)
+        return match (left < 0) != (right < 0) {
+            true => Value::from_f64(-0.0),
+            false => Value::from_i32(0),
         };
     }
     if i32::try_from(product).is_ok() {
@@ -526,8 +527,7 @@ fn number_to_i32(value: Value) -> i32 {
     if !number.is_finite() || number == 0.0 {
         return 0;
     }
-    let truncated = number.trunc();
-    let modulo = truncated.rem_euclid(4_294_967_296.0);
+    let modulo = number.trunc().rem_euclid(4_294_967_296.0);
     modulo as u32 as i32
 }
 #[inline(always)]
@@ -613,32 +613,27 @@ pub(super) fn fast_binary_const(op: BinaryConstOp, left: Value, right: Value) ->
 #[cold]
 pub(super) fn binary_const_slow(
     vm: &mut Vm,
+    host: Host<'_>,
     op: BinaryConstOp,
     left: Value,
     right: Value,
-    instr_pc: u32,
-) -> OpResult {
+    pc: u32,
+) -> Op {
     match op {
-        BinaryConstOp::Add => super::ops::add_slow(vm, left, right, instr_pc),
-        BinaryConstOp::Sub => super::ops::sub_slow(vm, left, right, instr_pc),
-        BinaryConstOp::Mul => super::ops::mul_slow(vm, left, right, instr_pc),
-        BinaryConstOp::Div => super::ops::div_slow(vm, left, right, instr_pc),
-        BinaryConstOp::Mod => super::ops::mod_slow(vm, left, right, instr_pc),
-        BinaryConstOp::BitAnd => {
-            super::ops::bitwise_slow(vm, Opcode::BitAnd, left, right, instr_pc)
-        }
-        BinaryConstOp::BitOr => super::ops::bitwise_slow(vm, Opcode::BitOr, left, right, instr_pc),
-        BinaryConstOp::BitXor => {
-            super::ops::bitwise_slow(vm, Opcode::BitXor, left, right, instr_pc)
-        }
-        BinaryConstOp::Shl => super::ops::bitwise_slow(vm, Opcode::Shl, left, right, instr_pc),
-        BinaryConstOp::Shr => super::ops::bitwise_slow(vm, Opcode::Shr, left, right, instr_pc),
-        BinaryConstOp::Ushr => super::ops::bitwise_slow(vm, Opcode::Ushr, left, right, instr_pc),
-        BinaryConstOp::StrictEq => {
-            OpResult::Value(bool_value(super::ops::strict_eq_value(vm, left, right)))
-        }
-        BinaryConstOp::Lt => super::ops::lt_slow(vm, left, right, instr_pc),
-        BinaryConstOp::Le => super::ops::le_slow(vm, left, right, instr_pc),
+        BinaryConstOp::Add => ops::add_slow(vm, host, left, right, pc),
+        BinaryConstOp::Sub => ops::sub_slow(vm, host, left, right, pc),
+        BinaryConstOp::Mul => ops::mul_slow(vm, host, left, right, pc),
+        BinaryConstOp::Div => ops::div_slow(vm, host, left, right, pc),
+        BinaryConstOp::Mod => ops::mod_slow(vm, host, left, right, pc),
+        BinaryConstOp::BitAnd => ops::bitwise_slow(vm, host, Opcode::BitAnd, left, right, pc),
+        BinaryConstOp::BitOr => ops::bitwise_slow(vm, host, Opcode::BitOr, left, right, pc),
+        BinaryConstOp::BitXor => ops::bitwise_slow(vm, host, Opcode::BitXor, left, right, pc),
+        BinaryConstOp::Shl => ops::bitwise_slow(vm, host, Opcode::Shl, left, right, pc),
+        BinaryConstOp::Shr => ops::bitwise_slow(vm, host, Opcode::Shr, left, right, pc),
+        BinaryConstOp::Ushr => ops::bitwise_slow(vm, host, Opcode::Ushr, left, right, pc),
+        BinaryConstOp::StrictEq => OpResult::Value(bool_value(strict_eq_value(vm, left, right))),
+        BinaryConstOp::Lt => ops::lt_slow(vm, host, left, right, pc),
+        BinaryConstOp::Le => ops::le_slow(vm, host, left, right, pc),
     }
 }
 #[inline(always)]
@@ -661,10 +656,9 @@ pub(super) fn strict_eq_fast(left: Value, right: Value) -> Option<bool> {
 }
 #[inline(always)]
 pub(super) fn ext_ordered_opcode(op_byte: u8) -> Opcode {
-    if op_byte == ExtOp::Gt as u8 {
-        Opcode::Lt
-    } else {
-        Opcode::Le
+    match op_byte {
+        x if x == ExtOp::Gt as u8 => Opcode::Lt,
+        _ => Opcode::Le,
     }
 }
 #[inline(always)]
@@ -732,38 +726,40 @@ pub(super) fn compare_fast(op: Opcode, left: Value, right: Value) -> Option<bool
 }
 #[inline(never)]
 #[cold]
-fn cold_compare(vm: &mut Vm, op: Opcode, left: Value, right: Value, instr_pc: u32) -> OpResult {
+fn cold_compare(vm: &mut Vm, host: Host<'_>, op: Opcode, left: Value, right: Value, pc: u32) -> Op {
     if op == Opcode::Lt {
-        super::ops::lt_slow(vm, left, right, instr_pc)
+        ops::lt_slow(vm, host, left, right, pc)
     } else {
-        super::ops::le_slow(vm, left, right, instr_pc)
+        ops::le_slow(vm, host, left, right, pc)
     }
 }
 pub(super) fn compare_op(
     vm: &mut Vm,
+    host: Host<'_>,
     op: Opcode,
     left: Value,
     right: Value,
-    instr_pc: u32,
-) -> OpResult {
+    pc: u32,
+) -> Op {
     match compare_fast(op, left, right) {
         Some(value) => OpResult::Value(bool_value(value)),
-        None => cold_compare(vm, op, left, right, instr_pc),
+        None => cold_compare(vm, host, op, left, right, pc),
     }
 }
 #[inline]
 pub(super) fn compare_verdict(
     vm: &mut Vm,
+    host: Host<'_>,
     op: Opcode,
     left: Value,
     right: Value,
-    instr_pc: u32,
+    pc: u32,
 ) -> CompareVerdict {
     if let Some(value) = compare_fast(op, left, right) {
         return CompareVerdict::Bool(value);
     }
-    match cold_compare(vm, op, left, right, instr_pc) {
-        OpResult::Value(value) => CompareVerdict::Bool(super::ops::to_boolean(vm, value)),
+    match cold_compare(vm, host, op, left, right, pc) {
+        OpResult::Value(value) => CompareVerdict::Bool(ops::to_boolean(vm, value)),
         OpResult::Caught => CompareVerdict::Caught,
         OpResult::Unhandled => CompareVerdict::Unhandled,
     }
@@ -876,11 +872,11 @@ pub(super) fn fast_mod_value(left: Value, right: Value) -> Option<Value> {
     }
     None
 }
-pub(super) fn mod_op(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
+pub(super) fn mod_op(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
     if let Some(value) = fast_mod_value(left, right) {
         return OpResult::Value(value);
     }
-    super::ops::mod_slow(vm, left, right, instr_pc)
+    ops::mod_slow(vm, host, left, right, pc)
 }
 /// Outcome of a slow backward-jump fuel or tier-up check.
 pub(super) enum BackwardOutcome {

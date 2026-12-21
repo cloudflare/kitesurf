@@ -6,16 +6,24 @@
 
 use crate::atom::Atom;
 use crate::builtins::object::is_callable;
+use crate::compiler::bytecode::Opcode;
 use crate::builtins::symbol::SYMBOL_TO_PRIMITIVE;
 use crate::builtins::{bigint_ops, number_ops};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, ObjectKind, ObjHeader, RegExpData, SlabClass};
 use crate::host::HostHooks;
-use crate::value::{ChunkId, StringId, Value};
+use crate::value::{ChunkId, ObjectId, StringId, Value};
 
 use super::{OpResult, Vm, exception, property};
 
 use num_bigint::BigInt;
+
+type Host<'a> = &'a mut dyn HostHooks<Vm>;
+type Res<T> = Result<T, JsError>;
+type Cmp = Res<Option<bool>>;
+type OpRes<T> = Result<T, OpResult>;
+type Hint = PrimitiveHint;
+type Op = OpResult;
 
 /// Returns the boolean coercion of `value`.
 #[inline]
@@ -70,27 +78,26 @@ impl PrimitiveHint {
 }
 
 /// Applies ECMAScript ToPrimitive to `value` with the given preferred type.
-fn to_primitive(vm: &mut Vm, value: Value, hint: PrimitiveHint) -> Result<Value, JsError> {
+fn to_primitive(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) -> Res<Value> {
     if !value.is_object() {
         return Ok(value);
     }
     let base = vm.enter_roots();
     vm.root_temp(value);
-    let result = to_primitive_object(vm, value, hint);
+    let result = to_primitive_object(vm, host, value, hint);
     vm.exit_roots(base);
     result
 }
 
-fn to_primitive_object(vm: &mut Vm, value: Value, hint: PrimitiveHint) -> Result<Value, JsError> {
-    let mut host = crate::DefaultHost;
+fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) -> Res<Value> {
     let exotic_key = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
-    let exotic = property::get_property(vm, &mut host, value, exotic_key)?;
+    let exotic = property::get_property(vm, host, value, exotic_key)?;
     if !exotic.is_nullish() {
         if !is_callable(vm, exotic) {
             return Err(type_error("toPrimitive is not a function"));
         }
         let hint_value = crate::builtins::sval(vm, hint.text());
-        let result = vm.call_value(exotic, value, &[hint_value], &mut host)?;
+        let result = vm.call_value(exotic, value, &[hint_value], host)?;
         if !result.is_object() {
             return Ok(result);
         }
@@ -103,9 +110,9 @@ fn to_primitive_object(vm: &mut Vm, value: Value, hint: PrimitiveHint) -> Result
     };
     for name in order {
         let atom = vm.atoms.intern(name);
-        let method = property::get_property(vm, &mut host, value, atom)?;
+        let method = property::get_property(vm, host, value, atom)?;
         if is_callable(vm, method) {
-            let result = vm.call_value(method, value, &[], &mut host)?;
+            let result = vm.call_value(method, value, &[], host)?;
             if !result.is_object() {
                 return Ok(result);
             }
@@ -115,9 +122,9 @@ fn to_primitive_object(vm: &mut Vm, value: Value, hint: PrimitiveHint) -> Result
 }
 
 /// Converts `value` to an IEEE 754 number.
-pub(crate) fn to_number(vm: &mut Vm, value: Value) -> Result<f64, JsError> {
+pub(crate) fn to_number(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<f64> {
     if value.is_object() {
-        return crate::builtins::to_num(vm, value);
+        return crate::builtins::to_num_with_host(vm, host, value);
     }
     if value.is_f64() {
         return Ok(value.as_f64_unchecked());
@@ -164,19 +171,19 @@ fn store_bigint(vm: &mut Vm, big: BigInt) -> Value {
     Value::from_bigint(id)
 }
 
-fn bigint_result(vm: &mut Vm, instr_pc: u32, result: Result<BigInt, JsError>) -> OpResult {
+fn bigint_result(vm: &mut Vm, pc: u32, result: Result<BigInt, JsError>) -> OpResult {
     match result {
         Ok(value) => OpResult::Value(store_bigint(vm, value)),
-        Err(error) => exception::raise_error(vm, instr_pc, error),
+        Err(error) => exception::raise_error(vm, pc, error),
     }
 }
 
 /// Converts `value` to a signed 32-bit integer per ECMAScript ToInt32.
-pub(crate) fn to_int32(vm: &mut Vm, value: Value) -> Result<i32, JsError> {
+pub(crate) fn to_int32_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<i32> {
     if let Some(int) = value.as_i32() {
         return Ok(int);
     }
-    let number = to_number(vm, value)?;
+    let number = to_number(vm, host, value)?;
     if !number.is_finite() || number == 0.0 {
         return Ok(0);
     }
@@ -185,13 +192,23 @@ pub(crate) fn to_int32(vm: &mut Vm, value: Value) -> Result<i32, JsError> {
     Ok(modulo as u32 as i32)
 }
 
+/// Converts `value` to a signed 32-bit integer using the default host.
+pub(crate) fn to_int32(vm: &mut Vm, value: Value) -> Res<i32> {
+    to_int32_with_host(vm, &mut crate::DefaultHost, value)
+}
+
+/// Converts `value` to a string value using the default host.
+pub(crate) fn to_string_value(vm: &mut Vm, value: Value) -> Res<Value> {
+    to_string_value_with_host(vm, &mut crate::DefaultHost, value)
+}
+
 /// Converts `value` to a string value, interning the result.
-pub(crate) fn to_string_value(vm: &mut Vm, value: Value) -> Result<Value, JsError> {
+pub(crate) fn to_string_value_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<Value> {
     if value.is_string() {
         return Ok(value);
     }
     if value.is_object() {
-        let id = crate::builtins::to_str(vm, value)?;
+        let id = crate::builtins::to_str_with_host(vm, host, value)?;
         return Ok(Value::from_string(id));
     }
     if value.is_undefined() {
@@ -242,7 +259,7 @@ fn format_number(number: f64) -> String {
 }
 
 /// Converts a runtime property key value into an interned atom.
-pub(crate) fn value_to_atom(vm: &mut Vm, key: Value) -> Result<Atom, JsError> {
+pub(crate) fn value_to_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Atom> {
     if let Some(symbol) = key.as_symbol() {
         return Ok(Atom::from_symbol(symbol));
     }
@@ -250,7 +267,7 @@ pub(crate) fn value_to_atom(vm: &mut Vm, key: Value) -> Result<Atom, JsError> {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         return Ok(vm.atoms.intern(&text));
     }
-    let string_value = to_string_value(vm, key)?;
+    let string_value = to_string_value_with_host(vm, host, key)?;
     let Some(id) = string_value.as_string() else {
         return Err(type_error("property key is not a string or symbol"));
     };
@@ -288,7 +305,7 @@ fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
     false
 }
 
-fn loose_bigint_eq(vm: &mut Vm, left: Value, right: Value) -> bool {
+fn loose_bigint_eq(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> bool {
     if left.is_bigint() && right.is_bigint() {
         return bigint_value(vm, left) == bigint_value(vm, right);
     }
@@ -307,14 +324,14 @@ fn loose_bigint_eq(vm: &mut Vm, left: Value, right: Value) -> bool {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         return bigint_ops::from_str_ecma(&text) == Some(big);
     }
-    match to_number(vm, other) {
+    match to_number(vm, host, other) {
         Ok(number) => !number.is_nan() && bigint_ops::to_f64(&big) == number,
         Err(_) => false,
     }
 }
 
 /// Loose equality (`==`).
-pub(crate) fn loose_eq(vm: &mut Vm, left: Value, right: Value) -> bool {
+pub(crate) fn loose_eq(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> bool {
     if left.to_bits() == right.to_bits() {
         return strict_eq(vm, left, right);
     }
@@ -325,26 +342,26 @@ pub(crate) fn loose_eq(vm: &mut Vm, left: Value, right: Value) -> bool {
         return strict_eq(vm, left, right);
     }
     if left.is_object() {
-        return match to_primitive(vm, left, PrimitiveHint::Default) {
-            Ok(primitive) => vm.with_root(primitive, |vm| loose_eq(vm, primitive, right)),
+        return match to_primitive(vm, host, left, PrimitiveHint::Default) {
+            Ok(primitive) => vm.with_root(primitive, |vm| loose_eq(vm, host, primitive, right)),
             Err(_) => false,
         };
     }
     if right.is_object() {
         return vm.with_root(left, |vm| {
-            match to_primitive(vm, right, PrimitiveHint::Default) {
-                Ok(primitive) => loose_eq(vm, left, primitive),
+            match to_primitive(vm, host, right, PrimitiveHint::Default) {
+                Ok(primitive) => loose_eq(vm, host, left, primitive),
                 Err(_) => false,
             }
         });
     }
     if let Some(flag) = left.as_bool() {
         let number = Value::from_number(if flag { 1.0 } else { 0.0 });
-        return loose_eq(vm, number, right);
+        return loose_eq(vm, host, number, right);
     }
     if let Some(flag) = right.as_bool() {
         let number = Value::from_number(if flag { 1.0 } else { 0.0 });
-        return loose_eq(vm, left, number);
+        return loose_eq(vm, host, left, number);
     }
     if left.is_symbol() || right.is_symbol() {
         return false;
@@ -353,7 +370,7 @@ pub(crate) fn loose_eq(vm: &mut Vm, left: Value, right: Value) -> bool {
         return string_eq(vm, a, b);
     }
     if left.is_bigint() || right.is_bigint() {
-        return loose_bigint_eq(vm, left, right);
+        return loose_bigint_eq(vm, host, left, right);
     }
     let (number, id) = if let Some(number) = left.as_f64() {
         let Some(id) = right.as_string() else {
@@ -383,18 +400,15 @@ fn string_compare(vm: &Vm, left: StringId, right: StringId) -> std::cmp::Orderin
 }
 
 /// Compares two values for `left < right`; returns `None` for unordered NaN.
-pub(crate) fn less_than(vm: &mut Vm, left: Value, right: Value) -> Result<Option<bool>, JsError> {
-    compare_order(vm, left, right, false)
+pub(crate) fn less_than(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Cmp {
+    compare_order(vm, host, left, right, false)
 }
 
-fn compare_order(
-    vm: &mut Vm,
-    left: Value,
-    right: Value,
-    inclusive: bool,
-) -> Result<Option<bool>, JsError> {
-    let left = to_primitive(vm, left, PrimitiveHint::Number)?;
-    let right = vm.with_root(left, |vm| to_primitive(vm, right, PrimitiveHint::Number))?;
+fn compare_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusive: bool) -> Cmp {
+    let left = to_primitive(vm, host, left, PrimitiveHint::Number)?;
+    let right = vm.with_root(left, |vm| {
+        to_primitive(vm, host, right, PrimitiveHint::Number)
+    })?;
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         let order = string_compare(vm, a, b);
         return Ok(Some(if inclusive {
@@ -407,22 +421,17 @@ fn compare_order(
         return Err(type_error("cannot compare a Symbol value"));
     }
     if left.is_bigint() || right.is_bigint() {
-        return bigint_compare(vm, left, right, inclusive);
+        return bigint_compare(vm, host, left, right, inclusive);
     }
-    let a = to_number(vm, left)?;
-    let b = to_number(vm, right)?;
+    let a = to_number(vm, host, left)?;
+    let b = to_number(vm, host, right)?;
     if a.is_nan() || b.is_nan() {
         return Ok(None);
     }
     Ok(Some(if inclusive { a <= b } else { a < b }))
 }
 
-fn bigint_compare(
-    vm: &mut Vm,
-    left: Value,
-    right: Value,
-    inclusive: bool,
-) -> Result<Option<bool>, JsError> {
+fn bigint_compare(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusive: bool) -> Cmp {
     if left.is_bigint() && right.is_bigint() {
         let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
             return Err(type_error("invalid BigInt operand"));
@@ -438,7 +447,7 @@ fn bigint_compare(
     let Some(big) = big else {
         return Err(type_error("invalid BigInt operand"));
     };
-    let number = to_number(vm, other)?;
+    let number = to_number(vm, host, other)?;
     if number.is_nan() {
         return Ok(None);
     }
@@ -457,165 +466,159 @@ fn bigint_compare(
 }
 
 /// Compares two values for `left <= right`; returns `None` for unordered NaN.
-pub(crate) fn less_equal(vm: &mut Vm, left: Value, right: Value) -> Result<Option<bool>, JsError> {
-    compare_order(vm, left, right, true)
+pub(crate) fn less_equal(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Cmp {
+    compare_order(vm, host, left, right, true)
 }
 
-fn primitive_arg(
-    vm: &mut Vm,
-    value: Value,
-    hint: PrimitiveHint,
-    instr_pc: u32,
-) -> Result<Value, OpResult> {
-    to_primitive(vm, value, hint).map_err(|e| exception::raise_error(vm, instr_pc, e))
+fn primitive_arg(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint, pc: u32) -> OpRes<Value> {
+    to_primitive(vm, host, value, hint).map_err(|e| exception::raise_error(vm, pc, e))
 }
 
 fn primitive_pair(
     vm: &mut Vm,
+    host: Host<'_>,
     left: Value,
     right: Value,
-    hint: PrimitiveHint,
-    instr_pc: u32,
-) -> Result<(Value, Value), OpResult> {
-    let left = primitive_arg(vm, left, hint, instr_pc)?;
-    let right = vm.with_root(left, |vm| primitive_arg(vm, right, hint, instr_pc))?;
+    hint: Hint,
+    pc: u32,
+) -> OpRes<(Value, Value)> {
+    let left = primitive_arg(vm, host, left, hint, pc)?;
+    let right = vm.with_root(left, |vm| primitive_arg(vm, host, right, hint, pc))?;
     Ok((left, right))
 }
 
-fn number_arg(vm: &mut Vm, value: Value, instr_pc: u32) -> Result<f64, OpResult> {
-    to_number(vm, value).map_err(|e| exception::raise_error(vm, instr_pc, e))
+fn number_arg(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> OpRes<f64> {
+    to_number(vm, host, value).map_err(|e| exception::raise_error(vm, pc, e))
 }
 
 fn number_pair(
     vm: &mut Vm,
+    host: Host<'_>,
     left: Value,
     right: Value,
-    instr_pc: u32,
-) -> Result<(f64, f64), OpResult> {
+    pc: u32,
+) -> OpRes<(f64, f64)> {
     Ok((
-        number_arg(vm, left, instr_pc)?,
-        number_arg(vm, right, instr_pc)?,
+        number_arg(vm, host, left, pc)?,
+        number_arg(vm, host, right, pc)?,
     ))
 }
 
-fn int32_arg(vm: &mut Vm, value: Value, instr_pc: u32) -> Result<i32, OpResult> {
-    to_int32(vm, value).map_err(|e| exception::raise_error(vm, instr_pc, e))
+fn int32_arg(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> OpRes<i32> {
+    to_int32_with_host(vm, host, value).map_err(|e| exception::raise_error(vm, pc, e))
 }
 
-fn string_arg(vm: &mut Vm, value: Value, instr_pc: u32) -> Result<StringId, OpResult> {
-    let text = to_string_value(vm, value).map_err(|e| exception::raise_error(vm, instr_pc, e))?;
+fn string_arg(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> OpRes<StringId> {
+    let text = to_string_value_with_host(vm, host, value)
+        .map_err(|e| exception::raise_error(vm, pc, e))?;
     text.as_string()
-        .ok_or_else(|| exception::raise_error(vm, instr_pc, type_error("invalid string operand")))
+        .ok_or_else(|| exception::raise_error(vm, pc, type_error("invalid string operand")))
 }
 
-fn bigint_mix_error(vm: &mut Vm, instr_pc: u32) -> OpResult {
-    exception::raise_error(
-        vm,
-        instr_pc,
-        type_error("cannot mix BigInt and other types"),
-    )
+fn bigint_mix_error(vm: &mut Vm, pc: u32) -> OpResult {
+    exception::raise_error(vm, pc, type_error("cannot mix BigInt and other types"))
 }
 
 /// Computes `left + right` for non-fast-path operands.
-pub(crate) fn add_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Default, instr_pc) {
+pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Default, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
     };
     if left.is_string() || right.is_string() {
-        let a = match string_arg(vm, left, instr_pc) {
+        let a = match string_arg(vm, host, left, pc) {
             Ok(id) => id,
             Err(result) => return result,
         };
-        let b = match string_arg(vm, right, instr_pc) {
+        let b = match string_arg(vm, host, right, pc) {
             Ok(id) => id,
             Err(result) => return result,
         };
         let id = match vm.heap.strings.try_rope(a, b) {
             Ok(id) => id,
-            Err(error) => return exception::raise_error(vm, instr_pc, error),
+            Err(error) => return exception::raise_error(vm, pc, error),
         };
         return OpResult::Value(Value::from_string(id));
     }
     if left.is_bigint() || right.is_bigint() {
         let Some((a, b)) = bigint_pair(vm, left, right) else {
-            return bigint_mix_error(vm, instr_pc);
+            return bigint_mix_error(vm, pc);
         };
         return OpResult::Value(store_bigint(vm, a + b));
     }
-    let (a, b) = match number_pair(vm, left, right, instr_pc) {
+    let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
     };
     OpResult::Value(Value::from_number(a + b))
 }
 
-pub(crate) fn sub_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Number, instr_pc) {
+pub(crate) fn sub_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
         let Some((a, b)) = bigint_pair(vm, left, right) else {
-            return bigint_mix_error(vm, instr_pc);
+            return bigint_mix_error(vm, pc);
         };
         return OpResult::Value(store_bigint(vm, a - b));
     }
-    let (a, b) = match number_pair(vm, left, right, instr_pc) {
+    let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
     };
     OpResult::Value(Value::from_number(a - b))
 }
 
-pub(crate) fn mul_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Number, instr_pc) {
+pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
         let Some((a, b)) = bigint_pair(vm, left, right) else {
-            return bigint_mix_error(vm, instr_pc);
+            return bigint_mix_error(vm, pc);
         };
         return OpResult::Value(store_bigint(vm, a * b));
     }
-    let (a, b) = match number_pair(vm, left, right, instr_pc) {
+    let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
     };
     OpResult::Value(Value::from_number(a * b))
 }
 
-pub(crate) fn div_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Number, instr_pc) {
+pub(crate) fn div_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
         let Some((a, b)) = bigint_pair(vm, left, right) else {
-            return bigint_mix_error(vm, instr_pc);
+            return bigint_mix_error(vm, pc);
         };
-        return bigint_result(vm, instr_pc, bigint_ops::div(&a, &b));
+        return bigint_result(vm, pc, bigint_ops::div(&a, &b));
     }
-    let (a, b) = match number_pair(vm, left, right, instr_pc) {
+    let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
     };
     OpResult::Value(Value::from_number(a / b))
 }
 
-pub(crate) fn mod_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Number, instr_pc) {
+pub(crate) fn mod_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
         let Some((a, b)) = bigint_pair(vm, left, right) else {
-            return bigint_mix_error(vm, instr_pc);
+            return bigint_mix_error(vm, pc);
         };
-        return bigint_result(vm, instr_pc, bigint_ops::rem(&a, &b));
+        return bigint_result(vm, pc, bigint_ops::rem(&a, &b));
     }
-    let (a, b) = match number_pair(vm, left, right, instr_pc) {
+    let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
     };
@@ -625,19 +628,19 @@ pub(crate) fn mod_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) ->
 /// Applies a binary bitwise opcode after ToNumeric coercion.
 pub(crate) fn bitwise_slow(
     vm: &mut Vm,
-    op: crate::compiler::bytecode::Opcode,
+    host: Host<'_>,
+    op: Opcode,
     left: Value,
     right: Value,
-    instr_pc: u32,
-) -> OpResult {
-    use crate::compiler::bytecode::Opcode;
-    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Number, instr_pc) {
+    pc: u32,
+) -> Op {
+    let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
         let Some((a, b)) = bigint_pair(vm, left, right) else {
-            return bigint_mix_error(vm, instr_pc);
+            return bigint_mix_error(vm, pc);
         };
         let result = match op {
             Opcode::BitAnd => Ok(bigint_ops::and(&a, &b)),
@@ -647,13 +650,13 @@ pub(crate) fn bitwise_slow(
             Opcode::Shr => bigint_ops::shr(&a, &b),
             _ => Err(type_error("unsigned shift is not supported for BigInt")),
         };
-        return bigint_result(vm, instr_pc, result);
+        return bigint_result(vm, pc, result);
     }
-    let a = match int32_arg(vm, left, instr_pc) {
+    let a = match int32_arg(vm, host, left, pc) {
         Ok(value) => value,
         Err(result) => return result,
     };
-    let b = match int32_arg(vm, right, instr_pc) {
+    let b = match int32_arg(vm, host, right, pc) {
         Ok(value) => value,
         Err(result) => return result,
     };
@@ -669,37 +672,37 @@ pub(crate) fn bitwise_slow(
     OpResult::Value(Value::from_i32(result))
 }
 
-pub(crate) fn neg_slow(vm: &mut Vm, value: Value, instr_pc: u32) -> OpResult {
-    let value = match primitive_arg(vm, value, PrimitiveHint::Number, instr_pc) {
+pub(crate) fn neg_slow(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> Op {
+    let value = match primitive_arg(vm, host, value, PrimitiveHint::Number, pc) {
         Ok(value) => value,
         Err(result) => return result,
     };
     if let Some(bigint) = value.as_bigint() {
         let negated = vm.heap.bigint(bigint).map(|big| -big);
         let Some(big) = negated else {
-            return exception::raise_error(vm, instr_pc, type_error("invalid BigInt operand"));
+            return exception::raise_error(vm, pc, type_error("invalid BigInt operand"));
         };
         return OpResult::Value(store_bigint(vm, big));
     }
-    let number = match number_arg(vm, value, instr_pc) {
+    let number = match number_arg(vm, host, value, pc) {
         Ok(number) => number,
         Err(result) => return result,
     };
     OpResult::Value(Value::from_number(-number))
 }
 
-pub(crate) fn pow_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Number, instr_pc) {
+pub(crate) fn pow_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
         let Some((a, b)) = bigint_pair(vm, left, right) else {
-            return bigint_mix_error(vm, instr_pc);
+            return bigint_mix_error(vm, pc);
         };
-        return bigint_result(vm, instr_pc, bigint_ops::pow(&a, &b));
+        return bigint_result(vm, pc, bigint_ops::pow(&a, &b));
     }
-    let (a, b) = match number_pair(vm, left, right, instr_pc) {
+    let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
     };
@@ -723,35 +726,35 @@ fn js_pow(base: f64, exponent: f64) -> f64 {
     base.powf(exponent)
 }
 
-pub(crate) fn lt_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    match less_than(vm, left, right) {
+pub(crate) fn lt_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    match less_than(vm, host, left, right) {
         Ok(Some(result)) => OpResult::Value(if result { Value::TRUE } else { Value::FALSE }),
         Ok(None) => OpResult::Value(Value::FALSE),
-        Err(error) => exception::raise_error(vm, instr_pc, error),
+        Err(error) => exception::raise_error(vm, pc, error),
     }
 }
 
-pub(crate) fn le_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    match less_equal(vm, left, right) {
+pub(crate) fn le_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    match less_equal(vm, host, left, right) {
         Ok(Some(result)) => OpResult::Value(if result { Value::TRUE } else { Value::FALSE }),
         Ok(None) => OpResult::Value(Value::FALSE),
-        Err(error) => exception::raise_error(vm, instr_pc, error),
+        Err(error) => exception::raise_error(vm, pc, error),
     }
 }
 
-pub(crate) fn gt_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    match less_than(vm, right, left) {
+pub(crate) fn gt_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    match less_than(vm, host, right, left) {
         Ok(Some(result)) => OpResult::Value(if result { Value::TRUE } else { Value::FALSE }),
         Ok(None) => OpResult::Value(Value::FALSE),
-        Err(error) => exception::raise_error(vm, instr_pc, error),
+        Err(error) => exception::raise_error(vm, pc, error),
     }
 }
 
-pub(crate) fn ge_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    match less_equal(vm, right, left) {
+pub(crate) fn ge_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    match less_equal(vm, host, right, left) {
         Ok(Some(result)) => OpResult::Value(if result { Value::TRUE } else { Value::FALSE }),
         Ok(None) => OpResult::Value(Value::FALSE),
-        Err(error) => exception::raise_error(vm, instr_pc, error),
+        Err(error) => exception::raise_error(vm, pc, error),
     }
 }
 
@@ -761,7 +764,7 @@ pub(crate) fn strict_eq_value(vm: &Vm, left: Value, right: Value) -> bool {
 
 pub(crate) fn instance_of(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: Host<'_>,
     left: Value,
     right: Value,
 ) -> Result<bool, JsError> {
@@ -785,14 +788,32 @@ pub(crate) fn instance_of(
     let Some(proto_id) = proto_value.as_object() else {
         return Err(type_error("instanceof prototype is not an object"));
     };
-    let mut current = left.as_object().and_then(|id| vm.heap.header(id).proto);
+    let mut current = match left.as_object() {
+        Some(id) => prototype_of(vm, host, id)?,
+        None => None,
+    };
+    // Bound cyclic host prototype chains.
+    let mut steps = 0u32;
     while let Some(id) = current {
         if id == proto_id {
             return Ok(true);
         }
-        current = vm.heap.header(id).proto;
+        if steps >= 256 {
+            break;
+        }
+        steps += 1;
+        current = prototype_of(vm, host, id)?;
     }
     Ok(false)
+}
+
+fn prototype_of(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> Result<Option<ObjectId>, JsError> {
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Host {
+        host.host_get_proto(vm, header.host_handle())
+    } else {
+        Ok(header.proto)
+    }
 }
 
 pub(crate) fn new_regexp_object(
@@ -877,106 +898,67 @@ pub(crate) fn type_of(value: Value) -> &'static str {
 }
 
 #[cfg(test)]
+#[rustfmt::skip]
 mod tests {
     use super::*;
     use crate::host::HostHandle;
     use crate::value::{ObjectId, ShapeId};
 
-    struct InstanceHost {
-        hook: Option<bool>,
-        proto: Value,
-        hook_calls: u32,
-        get_calls: u32,
-        last_atom: Option<Atom>,
-    }
-
+    struct InstanceHost { hook: Option<bool>, proto: Value, proto_id: Option<ObjectId>, hook_calls: u32, get_calls: u32, proto_calls: u32, last_atom: Option<Atom> }
     impl InstanceHost {
-        fn new(hook: Option<bool>, proto: Value) -> Self {
-            Self {
-                hook,
-                proto,
-                hook_calls: 0,
-                get_calls: 0,
-                last_atom: None,
-            }
-        }
+        fn new(hook: Option<bool>, proto: Value) -> Self { Self { hook, proto, proto_id: None, hook_calls: 0, get_calls: 0, proto_calls: 0, last_atom: None } }
     }
-
     impl HostHooks<Vm> for InstanceHost {
-        fn host_instanceof(
-            &mut self,
-            _vm: &mut Vm,
-            _lhs: Value,
-            _h: HostHandle,
-        ) -> Option<Result<bool, JsError>> {
-            self.hook_calls += 1;
-            self.hook.map(Ok)
-        }
-
-        fn host_get_prop(
-            &mut self,
-            _vm: &mut Vm,
-            _h: HostHandle,
-            _recv: Value,
-            key: Atom,
-        ) -> Result<Value, JsError> {
-            self.get_calls += 1;
-            self.last_atom = Some(key);
-            Ok(self.proto)
-        }
+        fn host_instanceof(&mut self, _vm: &mut Vm, _lhs: Value, _h: HostHandle) -> Option<Result<bool, JsError>> { self.hook_calls += 1; self.hook.map(Ok) }
+        fn host_get_prop(&mut self, _vm: &mut Vm, _h: HostHandle, _recv: Value, key: Atom) -> Result<Value, JsError> { self.get_calls += 1; self.last_atom = Some(key); Ok(self.proto) }
+        fn host_get_proto(&mut self, _vm: &mut Vm, _h: HostHandle) -> Result<Option<ObjectId>, JsError> { self.proto_calls += 1; Ok(self.proto_id) }
     }
 
     fn object_with_proto(vm: &mut Vm, proto: Option<ObjectId>) -> Value {
-        let value = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
-        vm.root_temp(value);
-        let id = value.as_object().expect("object id");
-        let mut header = vm.heap.header(id);
-        header.proto = proto;
-        vm.heap.set_header(id, &header);
-        value
+        let value = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY); vm.root_temp(value);
+        let id = value.as_object().expect("object id"); let mut header = vm.heap.header(id);
+        header.proto = proto; vm.heap.set_header(id, &header); value
     }
-
-    #[test]
-    fn instance_of_prefers_host_hook_and_skips_prototype_lookup() {
-        let mut vm = Vm::new();
-        let lhs = object_with_proto(&mut vm, None);
-        let ctor = vm.alloc_host_object(HostHandle::new(9), true);
-        vm.root_temp(ctor);
+    #[test] fn instance_of_prefers_host_hook_and_skips_prototype_lookup() {
+        let mut vm = Vm::new(); let lhs = object_with_proto(&mut vm, None); let ctor = vm.alloc_host_object(HostHandle::new(9), true); vm.root_temp(ctor);
         let mut host = InstanceHost::new(Some(true), Value::UNDEFINED);
-        assert!(instance_of(&mut vm, &mut host, lhs, ctor).expect("host instanceof"));
-        assert_eq!((host.hook_calls, host.get_calls), (1, 0));
-        host.hook = Some(false);
-        assert!(!instance_of(&mut vm, &mut host, lhs, ctor).expect("host instanceof false"));
-        assert_eq!((host.hook_calls, host.get_calls), (2, 0));
+        assert!(instance_of(&mut vm, &mut host, lhs, ctor).expect("host instanceof")); assert_eq!((host.hook_calls, host.get_calls), (1, 0));
+        host.hook = Some(false); assert!(!instance_of(&mut vm, &mut host, lhs, ctor).expect("host instanceof false")); assert_eq!((host.hook_calls, host.get_calls), (2, 0));
     }
-
-    #[test]
-    fn instance_of_falls_back_to_prototype_walk_when_host_returns_none() {
-        let mut vm = Vm::new();
-        let proto = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
-        vm.root_temp(proto);
-        let proto_id = proto.as_object().expect("proto id");
-        let lhs = object_with_proto(&mut vm, Some(proto_id));
-        let ctor = vm.alloc_host_object(HostHandle::new(9), true);
-        vm.root_temp(ctor);
-        let mut host = InstanceHost::new(None, proto);
-        assert!(instance_of(&mut vm, &mut host, lhs, ctor).expect("fallback instanceof"));
-        assert_eq!((host.hook_calls, host.get_calls), (1, 1));
-        assert_eq!(host.last_atom, Some(vm.intern("prototype")));
-        let other = object_with_proto(&mut vm, None);
-        assert!(!instance_of(&mut vm, &mut host, other, ctor).expect("fallback false"));
-        assert_eq!((host.hook_calls, host.get_calls), (2, 2));
+    #[test] fn instance_of_falls_back_to_prototype_walk_when_host_returns_none() {
+        let mut vm = Vm::new(); let proto = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY); vm.root_temp(proto); let proto_id = proto.as_object().expect("proto id");
+        let lhs = object_with_proto(&mut vm, Some(proto_id)); let ctor = vm.alloc_host_object(HostHandle::new(9), true); vm.root_temp(ctor); let mut host = InstanceHost::new(None, proto);
+        assert!(instance_of(&mut vm, &mut host, lhs, ctor).expect("fallback instanceof")); assert_eq!((host.hook_calls, host.get_calls), (1, 1)); assert_eq!(host.last_atom, Some(vm.intern("prototype")));
+        let other = object_with_proto(&mut vm, None); assert!(!instance_of(&mut vm, &mut host, other, ctor).expect("fallback false")); assert_eq!((host.hook_calls, host.get_calls), (2, 2));
     }
-
-    #[test]
-    fn instance_of_non_callable_host_still_throws() {
-        let mut vm = Vm::new();
-        let lhs = object_with_proto(&mut vm, None);
-        let ctor = vm.alloc_host_object(HostHandle::new(9), false);
-        vm.root_temp(ctor);
-        let mut host = InstanceHost::new(Some(true), Value::UNDEFINED);
-        let error = instance_of(&mut vm, &mut host, lhs, ctor).expect_err("not callable");
-        assert_eq!(error.kind, ErrorKind::TypeError);
-        assert_eq!((host.hook_calls, host.get_calls), (0, 0));
+    #[test] fn instance_of_non_callable_host_still_throws() {
+        let mut vm = Vm::new(); let lhs = object_with_proto(&mut vm, None); let ctor = vm.alloc_host_object(HostHandle::new(9), false); vm.root_temp(ctor); let mut host = InstanceHost::new(Some(true), Value::UNDEFINED);
+        let error = instance_of(&mut vm, &mut host, lhs, ctor).expect_err("not callable"); assert_eq!(error.kind, ErrorKind::TypeError); assert_eq!((host.hook_calls, host.get_calls), (0, 0));
+    }
+    #[test] fn instance_of_walks_host_prototype_chain() {
+        let mut vm = Vm::new(); let proto = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY); vm.root_temp(proto); let proto_id = proto.as_object().expect("proto id");
+        let lhs = vm.alloc_host_object(HostHandle::new(11), false); vm.root_temp(lhs); let ctor = vm.alloc_host_object(HostHandle::new(9), true); vm.root_temp(ctor);
+        let mut host = InstanceHost::new(None, proto); host.proto_id = Some(proto_id);
+        assert!(instance_of(&mut vm, &mut host, lhs, ctor).expect("host instanceof true")); assert!(host.proto_calls >= 1);
+        host.proto_id = None; assert!(!instance_of(&mut vm, &mut host, lhs, ctor).expect("host instanceof false"));
+    }
+    struct PrimitiveHost { to_string_fn: Value, get_calls: u32, call_calls: u32 }
+    impl HostHooks<Vm> for PrimitiveHost {
+        fn host_get_prop(&mut self, _vm: &mut Vm, _h: HostHandle, _recv: Value, key: Atom) -> Result<Value, JsError> {
+            self.get_calls += 1; if key.is_symbol() { return Ok(Value::UNDEFINED); } Ok(self.to_string_fn)
+        }
+        fn host_call(&mut self, vm: &mut Vm, _h: HostHandle, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
+            self.call_calls += 1; Ok(crate::builtins::sval(vm, "host-primitive"))
+        }
+    }
+    #[test] fn host_object_primitive_conversion_uses_active_host() {
+        let mut realm = crate::realm::Realm::new().expect("realm"); let callable = realm.vm.alloc_host_object(HostHandle::new(31), true); realm.vm.root_temp(callable);
+        let mut host = PrimitiveHost { to_string_fn: callable, get_calls: 0, call_calls: 0 };
+        let object = realm.vm.alloc_host_object(HostHandle::new(32), false); let atom = realm.vm.intern("hostObj"); realm.vm.declare_global(atom, object, true);
+        let add = realm.vm.eval_source(r#""prefix" + hostObj"#, &mut host).expect("host add");
+        let text = crate::builtins::to_text_with_host(&mut realm.vm, &mut host, add).expect("add string"); assert_eq!(text, "prefixhost-primitive");
+        let string_call = realm.vm.eval_source("String(hostObj)", &mut host).expect("host String()");
+        let text = crate::builtins::to_text_with_host(&mut realm.vm, &mut host, string_call).expect("String string"); assert_eq!(text, "host-primitive");
+        assert!(host.get_calls >= 4); assert!(host.call_calls >= 2);
     }
 }

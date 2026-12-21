@@ -133,7 +133,7 @@ pub(super) fn append_join_element(
         }
         return append_object_text(vm, host, value, out, active);
     }
-    let text = ops::to_string_value(vm, value)?;
+    let text = ops::to_string_value_with_host(vm, host, value)?;
     let Some(id) = text.as_string() else {
         return Err(err(ErrorKind::TypeError, "string conversion failed"));
     };

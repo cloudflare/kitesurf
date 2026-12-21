@@ -283,7 +283,8 @@ pub fn set_property(
         return typed_array_set_numeric(vm, host, id, index, value);
     }
     if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
-        return set_array_length(vm, id, value);
+        let number = super::ops::to_number(vm, host, value)?;
+        return set_array_length(vm, id, number);
     }
     if header.kind != ObjectKind::TypedArray
         && (header.kind == ObjectKind::Array || header.elements.is_some())
@@ -385,8 +386,7 @@ fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) {
     header.elements = Some(holes);
     vm.heap.set_header(id, &header);
 }
-fn set_array_length(vm: &mut Vm, id: ObjectId, value: Value) -> Result<bool, JsError> {
-    let number = super::ops::to_number(vm, value)?;
+fn set_array_length(vm: &mut Vm, id: ObjectId, number: f64) -> Result<bool, JsError> {
     if !number.is_finite() || number < 0.0 || number.fract() != 0.0 || number > f64::from(u32::MAX)
     {
         return Err(JsError::new(ErrorKind::RangeError, "invalid array length"));
@@ -472,7 +472,7 @@ pub fn get_element(
     if let Some(index) = index_of_key(vm, key) {
         return get_index(vm, host, recv, index);
     }
-    let atom = super::ops::value_to_atom(vm, key)?;
+    let atom = super::ops::value_to_atom(vm, host, key)?;
     get_property(vm, host, recv, atom)
 }
 #[inline]
@@ -579,7 +579,7 @@ pub(crate) fn typed_array_set_numeric(
             TypedElement::BigUint(raw)
         }
     } else {
-        TypedElement::Number(super::ops::to_number(vm, value)?)
+        TypedElement::Number(super::ops::to_number(vm, host, value)?)
     };
     if !typed_numeric_index_valid(vm, id, index) {
         return Ok(true);
@@ -628,7 +628,7 @@ fn get_index(
         {
             return Ok(value);
         }
-        let atom = super::ops::value_to_atom(vm, Value::from_i32(index as i32))?;
+        let atom = super::ops::value_to_atom(vm, host, Value::from_i32(index as i32))?;
         return get_property(vm, host, recv, atom);
     }
     if let Some(id) = recv.as_string() {
@@ -645,7 +645,7 @@ fn get_index(
             return Ok(Value::from_string(text));
         }
     }
-    let atom = super::ops::value_to_atom(vm, Value::from_i32(index as i32))?;
+    let atom = super::ops::value_to_atom(vm, host, Value::from_i32(index as i32))?;
     get_property(vm, host, recv, atom)
 }
 /// Implements `[[Set]]` for a runtime key value.
@@ -664,7 +664,7 @@ pub fn set_element(
     if let Some(index) = index_of_key(vm, key) {
         return set_index(vm, host, target, index, value, strict);
     }
-    let atom = super::ops::value_to_atom(vm, key)?;
+    let atom = super::ops::value_to_atom(vm, host, key)?;
     set_property(vm, host, target, atom, value, strict)
 }
 fn set_index(
@@ -839,7 +839,7 @@ fn copy_source_property(
 ) -> Result<(), JsError> {
     vm.root_temp(key);
     let value = get_element(vm, host, source, key)?;
-    let atom = super::ops::value_to_atom(vm, key)?;
+    let atom = super::ops::value_to_atom(vm, host, key)?;
     define_data_property(vm, host, dest_id, atom, value, PropertyFlags::DEFAULT)?;
     Ok(())
 }

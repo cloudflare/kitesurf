@@ -58,6 +58,7 @@ use crate::vm::{NativeFnPtr, Vm, ops, set_property};
 pub(crate) use meta::FLAG_NON_CONSTRUCTIBLE;
 
 pub(crate) type R<T> = Result<T, JsError>;
+type Host<'a> = &'a mut dyn HostHooks<Vm>;
 pub(crate) const TRUE: Value = Value::TRUE;
 pub(crate) const FALSE: Value = Value::FALSE;
 pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = 65_536;
@@ -88,6 +89,10 @@ pub(crate) fn to_num(vm: &mut Vm, value: Value) -> R<f64> {
     convert::to_number(vm, value)
 }
 
+pub(crate) fn to_num_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
+    convert::to_number_with_host(vm, host, value)
+}
+
 pub(crate) fn to_i32(vm: &mut Vm, value: Value) -> R<i32> {
     if let Some(int) = value.as_i32() {
         return Ok(int);
@@ -109,8 +114,19 @@ pub(crate) fn to_str(vm: &mut Vm, value: Value) -> R<StringId> {
         .ok_or_else(|| err(ErrorKind::TypeError, "string conversion failed"))
 }
 
+pub(crate) fn to_str_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> R<StringId> {
+    let text = convert::to_string_value_with_host(vm, host, value)?;
+    text.as_string()
+        .ok_or_else(|| err(ErrorKind::TypeError, "string conversion failed"))
+}
+
 pub(crate) fn to_text(vm: &mut Vm, value: Value) -> R<String> {
     let id = to_str(vm, value)?;
+    Ok(vm.heap.strings.to_rust_string_lossy(id))
+}
+
+pub(crate) fn to_text_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> R<String> {
+    let id = to_str_with_host(vm, host, value)?;
     Ok(vm.heap.strings.to_rust_string_lossy(id))
 }
 
@@ -527,7 +543,7 @@ fn object_assign(
                 vm.root_temp(key);
                 let value = crate::vm::get_element(vm, host, source, key)?;
                 vm.root_temp(value);
-                let atom = ops::value_to_atom(vm, key)?;
+                let atom = ops::value_to_atom(vm, host, key)?;
                 set_property(vm, host, target, atom, value, false)?;
             }
         }
@@ -537,12 +553,12 @@ fn object_assign(
 
 fn has_own_property(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
     let key = arg(args, 0);
-    let atom = ops::value_to_atom(vm, key)?;
+    let atom = ops::value_to_atom(vm, host, key)?;
     let Some(id) = this.as_object() else {
         return Ok(FALSE);
     };

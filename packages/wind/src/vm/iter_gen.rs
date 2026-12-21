@@ -160,7 +160,11 @@ pub(crate) fn array_from_values(vm: &mut Vm, values: &[Value]) -> Value {
     Value::from_object(object)
 }
 
-pub(crate) fn template_concat_values(vm: &mut Vm, values: Vec<Value>) -> Result<Value, JsError> {
+pub(crate) fn template_concat_values(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    values: Vec<Value>,
+) -> Result<Value, JsError> {
     let mut result: Option<StringId> = None;
     for value in values {
         let base = vm.enter_roots();
@@ -168,7 +172,7 @@ pub(crate) fn template_concat_values(vm: &mut Vm, values: Vec<Value>) -> Result<
         if let Some(left) = result {
             vm.root_temp(Value::from_string(left));
         }
-        let converted = ops::to_string_value(vm, value);
+        let converted = ops::to_string_value_with_host(vm, host, value);
         vm.exit_roots(base);
         let text = converted?;
         let Some(id) = text.as_string() else {

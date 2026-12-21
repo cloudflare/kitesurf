@@ -340,7 +340,7 @@ fn number_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
             let text = js_to_string(vm, source)?;
             number_ops::string_to_number(&text)
         } else {
-            super::to_num(vm, source)?
+            super::to_num_with_host(vm, host, source)?
         }
     };
     if is_construct_call(vm, this, number_ctor) {

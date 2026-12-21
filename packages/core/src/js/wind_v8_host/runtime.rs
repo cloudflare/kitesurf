@@ -868,6 +868,38 @@ pub(crate) struct BridgeStats {
     pub pending_mods: usize,
 }
 
+pub(crate) fn is_bridged(value: &JsValue) -> bool {
+    RUNTIME.with(|cell| {
+        let Ok(borrow) = cell.try_borrow() else {
+            return false;
+        };
+        let Some(runtime) = borrow.as_ref() else {
+            return false;
+        };
+        if runtime
+            .page
+            .shared
+            .borrow()
+            .proxy_wind_value(value)
+            .is_some()
+        {
+            return true;
+        }
+        runtime.frames.values().any(|frame| {
+            frame
+                .realm
+                .shared
+                .borrow()
+                .proxy_wind_value(value)
+                .is_some()
+        })
+    })
+}
+
+pub(crate) fn bridge_ever_minted() -> bool {
+    super::handles::bridge_ever_minted()
+}
+
 pub(crate) fn bridge_stats() -> BridgeStats {
     let (depth, max, unchap) = super::handles::reentry_stats();
     let (booted, heap_bytes, gc_threshold, interner_len, interner_reclaims) =

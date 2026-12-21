@@ -28,7 +28,7 @@ pub fn define_own_property(
             "target is not an object",
         ));
     };
-    let kind: KeyKind = key_kind(vm, key)?;
+    let kind: KeyKind = key_kind(vm, host, key)?;
     let internal = Desc {
         value: desc.value,
         writable: desc.writable,
@@ -47,7 +47,7 @@ pub fn delete_element(
     target: Value,
     key: Value,
 ) -> Result<bool, JsError> {
-    let atom = property_key_atom(vm, key)?;
+    let atom = property_key_atom(vm, host, key)?;
     object_delete(vm, host, target, atom)
 }
 
@@ -58,7 +58,7 @@ pub fn has_element(
     target: Value,
     key: Value,
 ) -> Result<bool, JsError> {
-    let atom = property_key_atom(vm, key)?;
+    let atom = property_key_atom(vm, host, key)?;
     object_has(vm, host, target, atom)
 }
 

@@ -725,11 +725,11 @@ fn delete_index_raw(
     if let Some(id) = target.as_object()
         && is_proxy_object(vm.heap.header(id))
     {
-        let atom = super::ops::value_to_atom(vm, key)?;
+        let atom = super::ops::value_to_atom(vm, host, key)?;
         return delete_property_raw(vm, host, target, atom);
     }
     let Some(index) = super::property::index_of_key(vm, key) else {
-        let atom = super::ops::value_to_atom(vm, key)?;
+        let atom = super::ops::value_to_atom(vm, host, key)?;
         return delete_property_raw(vm, host, target, atom);
     };
     let Some(id) = target.as_object() else {
@@ -828,14 +828,14 @@ pub fn get_own_property_desc(
     }
     if is_proxy_object(header) {
         normalize_proxy(vm, id, header);
-        let atom = if let Ok(atom) = super::ops::value_to_atom(vm, key) {
+        let atom = if let Ok(atom) = super::ops::value_to_atom(vm, host, key) {
             atom
         } else {
             return Ok(None);
         };
         return proxy::proxy_get_own_property_descriptor(vm, host, id, atom);
     }
-    let atom = super::ops::value_to_atom(vm, key)?;
+    let atom = super::ops::value_to_atom(vm, host, key)?;
     if let Some(value) = dense_element(vm, header, atom) {
         let flags = element_flags(header);
         return Ok(Some(PropDesc::data(

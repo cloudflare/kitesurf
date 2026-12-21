@@ -46,43 +46,34 @@ impl ExtArgs {
     fn reg0(self) -> u8 {
         self.arg0 as u8
     }
-
     fn b0(self) -> u8 {
         self.payload as u8
     }
-
     fn b1(self) -> u8 {
         (self.payload >> 8) as u8
     }
-
     fn b2(self) -> u8 {
         (self.payload >> 16) as u8
     }
-
     fn b3(self) -> u8 {
         (self.payload >> 24) as u8
     }
-
     fn atom16(self) -> u16 {
         (self.payload & 0xFFFF) as u16
     }
-
     fn atom_hi16(self) -> u16 {
         (self.payload >> 16) as u16
     }
 }
-
 fn bool_value(value: bool) -> Value {
     if value { Value::TRUE } else { Value::FALSE }
 }
-
 fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> ExtOutcome {
     match exception::raise_error(vm, instr_pc, error) {
         OpResult::Caught => ExtOutcome::Caught,
         _ => ExtOutcome::Unhandled,
     }
 }
-
 fn from_op_result(result: OpResult) -> ExtOutcome {
     match result {
         OpResult::Value(_) => ExtOutcome::Continue,
@@ -90,30 +81,25 @@ fn from_op_result(result: OpResult) -> ExtOutcome {
         OpResult::Unhandled => ExtOutcome::Unhandled,
     }
 }
-
 fn set_dest(vm: &mut Vm, dest: usize, value: Value) {
     if let Some(slot) = vm.regs.get_mut(dest) {
         *slot = value;
     }
 }
-
 fn read_reg(vm: &Vm, base: usize, index: u8) -> Value {
     vm.regs
         .get(base + usize::from(index))
         .copied()
         .unwrap_or(Value::UNDEFINED)
 }
-
 fn write_reg(vm: &mut Vm, base: usize, index: u8, value: Value) {
     if let Some(slot) = vm.regs.get_mut(base + usize::from(index)) {
         *slot = value;
     }
 }
-
 fn top_chunk(vm: &Vm) -> Option<ChunkId> {
     vm.frames.last().map(|frame| frame.chunk)
 }
-
 fn chunk_atom(vm: &Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
     vm.chunks
         .get(chunk)
@@ -214,7 +200,7 @@ fn define_computed_prop(
             JsError::new(ErrorKind::TypeError, "not an object"),
         );
     };
-    let atom = match ops::value_to_atom(vm, key) {
+    let atom = match ops::value_to_atom(vm, host, key) {
         Ok(atom) => atom,
         Err(error) => return error_outcome(vm, instr_pc, error),
     };
@@ -369,7 +355,7 @@ fn run_ext(
         ExtOp::Pow => {
             let left = read_reg(vm, base, args.b0());
             let right = read_reg(vm, base, args.b1());
-            let result = ops::pow_slow(vm, left, right, instr_pc);
+            let result = ops::pow_slow(vm, host, left, right, instr_pc);
             apply_result(vm, result, base, args.reg0())
         }
         ExtOp::BitNot => {
@@ -387,7 +373,7 @@ fn run_ext(
                 set_dest(vm, base + usize::from(args.reg0()), Value::from_bigint(id));
                 return ExtOutcome::Continue;
             }
-            match ops::to_int32(vm, value) {
+            match ops::to_int32_with_host(vm, host, value) {
                 Ok(int) => {
                     set_dest(vm, base + usize::from(args.reg0()), Value::from_i32(!int));
                     ExtOutcome::Continue
@@ -397,7 +383,7 @@ fn run_ext(
         }
         ExtOp::Pos => {
             let value = read_reg(vm, base, args.b0());
-            match ops::to_number(vm, value) {
+            match ops::to_number(vm, host, value) {
                 Ok(number) => {
                     set_dest(
                         vm,
@@ -442,7 +428,7 @@ fn run_ext(
         ExtOp::Eq | ExtOp::NotEq => {
             let left = read_reg(vm, base, args.b0());
             let right = read_reg(vm, base, args.b1());
-            let equal = ops::loose_eq(vm, left, right);
+            let equal = ops::loose_eq(vm, host, left, right);
             let result = if op == ExtOp::Eq { equal } else { !equal };
             set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
             ExtOutcome::Continue
@@ -458,16 +444,16 @@ fn run_ext(
             let left = read_reg(vm, base, args.b0());
             let right = read_reg(vm, base, args.b1());
             let result = if op == ExtOp::Gt {
-                ops::gt_slow(vm, left, right, instr_pc)
+                ops::gt_slow(vm, host, left, right, instr_pc)
             } else {
-                ops::ge_slow(vm, left, right, instr_pc)
+                ops::ge_slow(vm, host, left, right, instr_pc)
             };
             apply_result(vm, result, base, args.reg0())
         }
         ExtOp::In => {
             let key = read_reg(vm, base, args.b0());
             let target = read_reg(vm, base, args.b1());
-            let atom = match ops::value_to_atom(vm, key) {
+            let atom = match ops::value_to_atom(vm, host, key) {
                 Ok(atom) => atom,
                 Err(error) => return error_outcome(vm, instr_pc, error),
             };
@@ -515,7 +501,7 @@ fn run_ext(
             let target = read_reg(vm, base, args.b0());
             let key = read_reg(vm, base, args.b1());
             if is_global_object(vm, target) {
-                let atom = match ops::value_to_atom(vm, key) {
+                let atom = match ops::value_to_atom(vm, host, key) {
                     Ok(atom) => atom,
                     Err(error) => return error_outcome(vm, instr_pc, error),
                 };
@@ -936,7 +922,7 @@ fn run_ext(
                 set_dest(vm, base + usize::from(args.reg0()), value);
                 ExtOutcome::Continue
             } else {
-                match ops::to_string_value(vm, value) {
+                match ops::to_string_value_with_host(vm, host, value) {
                     Ok(text) => {
                         set_dest(vm, base + usize::from(args.reg0()), text);
                         ExtOutcome::Continue
@@ -957,7 +943,7 @@ fn run_ext(
         }
         ExtOp::TemplateConcat => {
             let values = iter::collect_window_values(vm, base, args.b0(), args.b1());
-            match iter::template_concat_values(vm, values) {
+            match iter::template_concat_values(vm, host, values) {
                 Ok(value) => {
                     set_dest(vm, base + usize::from(args.reg0()), value);
                     ExtOutcome::Continue

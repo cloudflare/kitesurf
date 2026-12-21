@@ -40,8 +40,8 @@ pub(crate) fn same_value(vm: &Vm, left: Value, right: Value) -> bool {
     }
     left.to_bits() == right.to_bits()
 }
-pub(crate) fn key_to_atom(vm: &mut Vm, key: Value) -> R<Atom> {
-    ops::value_to_atom(vm, key)
+pub(crate) fn key_to_atom(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Atom> {
+    ops::value_to_atom(vm, host, key)
 }
 pub(crate) fn index_to_key(vm: &mut Vm, index: u32) -> Value {
     sval(vm, &index.to_string())
@@ -290,7 +290,7 @@ pub(crate) fn create_list_from_array_like(
         vm.root_temp(value);
         for index in 0..count {
             let key = index_to_key(vm, index);
-            let atom = key_to_atom(vm, key)?;
+            let atom = key_to_atom(vm, host, key)?;
             let item = object_get(vm, host, value, atom, value)?;
             if keys_only && !item.is_string() && !item.is_symbol() {
                 return Err(type_error("ownKeys keys must be strings or symbols"));
@@ -898,7 +898,7 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         let mut non_configurable: Vec<Value> = Vec::new();
         let mut configurable: Vec<Value> = Vec::new();
         for &key in &target_keys {
-            let Ok(atom) = key_to_atom(vm, key) else {
+            let Ok(atom) = key_to_atom(vm, host, key) else {
                 continue;
             };
             let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)? else {

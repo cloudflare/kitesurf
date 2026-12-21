@@ -20,7 +20,7 @@ use crate::value::{ObjectId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm, ops};
 
 use super::string_ops::{self, NormalizationForm};
-use super::{FALSE, R, TRUE, arg, ctor, err, method, to_num, to_str};
+use super::{FALSE, R, TRUE, arg, ctor, err, method, to_num, to_str, to_str_with_host};
 
 /// Well-known `Symbol.iterator` handle used by the string iterator method.
 pub const SYMBOL_ITERATOR: SymbolId = crate::builtins::symbol::SYMBOL_ITERATOR;
@@ -504,7 +504,7 @@ fn string_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
             "cannot convert a Symbol value to a string",
         ));
     } else {
-        to_str(vm, args[0])?
+        to_str_with_host(vm, host, args[0])?
     };
     if constructing {
         let proto = new_target_prototype(vm, host, this, vm.intrinsics.string_proto);

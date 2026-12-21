@@ -29,9 +29,9 @@ pub(crate) use dom::stats_json as fastpath_stats;
 pub(crate) use handles::snapshot_v8_intrinsics;
 pub(crate) use modules::spawn_import as import_module;
 pub(crate) use runtime::{
-    BridgeStats, bridge_stats, code_stats, cycle_collect, cycle_stats, error_to_js, eval_page,
-    eval_sync, force_collect, release_frame_realm, run_page_jobs, set_code_store,
-    set_promise_rejection_hook, spawn_call_cdp, spawn_eval_cdp,
+    BridgeStats, bridge_ever_minted, bridge_stats, code_stats, cycle_collect, cycle_stats,
+    error_to_js, eval_page, eval_sync, force_collect, is_bridged, release_frame_realm,
+    run_page_jobs, set_code_store, set_promise_rejection_hook, spawn_call_cdp, spawn_eval_cdp,
 };
 
 /// Returns a fresh 64-bit isolate hash seed from the shared xoshiro256++ stream.
