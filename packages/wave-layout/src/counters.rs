@@ -467,13 +467,9 @@ fn greek_lower(value: i32) -> String {
     digits.into_iter().collect()
 }
 
+// The minus sign counts towards the two characters, so -7 needs no zero.
 fn decimal_leading_zero(value: i32) -> String {
-    match value {
-        0 => "00".to_owned(),
-        1..=9 => format!("0{value}"),
-        -9..=-1 => format!("-0{}", value.unsigned_abs()),
-        _ => value.to_string(),
-    }
+    format!("{value:02}")
 }
 
 const ROMAN_TABLE: [(i32, &str); 13] = [
