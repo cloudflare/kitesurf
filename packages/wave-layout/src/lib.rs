@@ -33,7 +33,7 @@ use crate::box_builder::{build_box_tree, form_control_metadata_changed, sync_dir
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
-use crate::fragment::{FragmentInit, FragmentPayload, FragmentTree, LayoutCache};
+use crate::fragment::{FragmentInit, FragmentPayload, FragmentTree, LayoutCache, ReplacedFragments};
 use crate::geometry::{Direction, LogicalSize, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query::ScrollState;
 use crate::style_extract::{FlexDirection, LengthPctAuto};
@@ -385,11 +385,18 @@ impl LayoutEngine {
             self.inline_eviction_disabled,
         );
         let mut reshaped = 0usize;
+        let mut replaced = ReplacedFragments::default();
         for (old_id, abs_y, reshape_band) in candidates {
-            if self.reshape_evicted_inline(doc, text, old_id, abs_y, reshape_band) {
+            // Reshaping a paragraph lays out the inline blocks in it again. Reshaping their old
+            // fragments too would point their text at fragments that are no longer in the tree.
+            if replaced.contains_key(&old_id) {
+                continue;
+            }
+            if self.reshape_evicted_inline(doc, text, old_id, abs_y, reshape_band, &mut replaced) {
                 reshaped += 1;
             }
         }
+        self.fragments.relink_inline_nodes(&replaced);
         reshaped
     }
 
@@ -500,6 +507,7 @@ impl LayoutEngine {
         old_id: FragmentId,
         abs_y: f32,
         band: (f32, f32),
+        replaced: &mut ReplacedFragments,
     ) -> bool {
         let Some(fragment) = self.fragments.get(old_id).copied() else {
             return false;
@@ -621,7 +629,8 @@ impl LayoutEngine {
             .fragments
             .get(new_id)
             .map(|fragment| fragment.border_rect);
-        self.fragments.replace_fragment_content(old_id, new_id);
+        self.fragments
+            .replace_fragment_content(old_id, new_id, replaced);
         let root_rect = new_rect.map_or(old_unrounded, |rect| PhysicalRect {
             x: old_unrounded.x,
             y: old_unrounded.y,
