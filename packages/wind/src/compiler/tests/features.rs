@@ -121,6 +121,19 @@ fn compare_jump_fuses_lt_le_eq() {
 }
 
 #[test]
+fn destructuring_reads_after_the_inline_cache_table_is_full() {
+    let keys = (0..280)
+        .map(|i| format!("p{i}: x"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let source = format!(
+        "var o = {{ p279: 3, keep: 4 }}; var {{ {keys}, ...r }} = o; \
+         [x, Object.keys(r).join(), r.keep].join()"
+    );
+    assert_eq!(crate::eval_fresh(&source).unwrap(), "3,keep,4");
+}
+
+#[test]
 fn far_compare_jump_falls_back_to_lt_and_jmp_if_false() {
     let mut source = String::from("function f(a, b) { if (a < b) { ");
     for _ in 0..200 {
