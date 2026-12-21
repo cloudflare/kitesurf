@@ -717,6 +717,49 @@ fn array_length_define_property_order() {
 }
 
 #[test]
+fn in_operator_requires_object_right_operand() {
+    let rows: &[(&str, &str)] = &[
+        (
+            r#"try { "toString" in true; "no" } catch (e) { e.constructor.name }"#,
+            "TypeError",
+        ),
+        (
+            r#"try { "MAX_VALUE" in 1; "no" } catch (e) { e.constructor.name }"#,
+            "TypeError",
+        ),
+        (
+            r#"try { "length" in "string"; "no" } catch (e) { e.constructor.name }"#,
+            "TypeError",
+        ),
+        (
+            r#"try { "toString" in undefined; "no" } catch (e) { e.constructor.name }"#,
+            "TypeError",
+        ),
+        (
+            r#"try { "toString" in null; "no" } catch (e) { e.constructor.name }"#,
+            "TypeError",
+        ),
+        (
+            r#"try { null in null; "no" } catch (e) { e.constructor.name }"#,
+            "TypeError",
+        ),
+        (r#"var o = {a:1}; "a" in o"#, "true"),
+        (r#"var o = {null:1}; null in o"#, "true"),
+        (
+            r#"var calls=0; var k={toString(){calls++; return "x"}}; try { k in true } catch(e){} calls"#,
+            "0",
+        ),
+        (
+            r#"var calls=0; var k={toString(){calls++; return "a"}}; var r = k in {a:1}; r + ":" + calls"#,
+            "true:1",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(run(source), *expected, "{source}");
+    }
+}
+
+#[test]
 fn object_prototype_set_proto_is_immutable() {
     let rows: &[(&str, &str)] = &[
         (

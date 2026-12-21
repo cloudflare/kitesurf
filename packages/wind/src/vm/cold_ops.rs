@@ -460,6 +460,13 @@ fn run_ext(
         ExtOp::In => {
             let key = read_reg(vm, base, args.b0());
             let target = read_reg(vm, base, args.b1());
+            if !target.is_object() {
+                let error = JsError::new(
+                    ErrorKind::TypeError,
+                    "right-hand side of 'in' is not an object",
+                );
+                return error_outcome(vm, instr_pc, error);
+            }
             let atom = match ops::value_to_atom(vm, host, key) {
                 Ok(atom) => atom,
                 Err(error) => return error_outcome(vm, instr_pc, error),
