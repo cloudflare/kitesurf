@@ -278,6 +278,23 @@ fn has_fixed_background_attachment(style: &ComputedValues) -> bool {
         .contains(&Attachment::Fixed)
 }
 
+/// Whether an overflow-class restyle changed state that fragments store: their transform or
+/// their stacking context. Text decorations share that damage class but are read at paint time.
+fn fragment_state_changed(old: &ComputedValues, new: &ComputedValues) -> bool {
+    let old_box = old.get_box();
+    let new_box = new.get_box();
+    old_box.transform != new_box.transform
+        || old_box.translate != new_box.translate
+        || old_box.scale != new_box.scale
+        || old_box.rotate != new_box.rotate
+        || old_box.transform_origin != new_box.transform_origin
+        || old_box.transform_style != new_box.transform_style
+        || old_box.perspective != new_box.perspective
+        || old_box.perspective_origin != new_box.perspective_origin
+        || old.get_position().z_index != new.get_position().z_index
+        || old.guarantees_stacking_context() != new.guarantees_stacking_context()
+}
+
 fn lang_tag_matches(lang: &str, arg: &str) -> bool {
     let arg = arg.trim();
     if arg.is_empty() {
@@ -1889,6 +1906,10 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
             || old_float != new_float
             || counters_changed
             || pseudo_changed;
+        let fragment_changed = match (old_styles.get_primary(), primary) {
+            (Some(old), Some(new)) => overflow_changed && fragment_state_changed(old, new),
+            _ => false,
+        };
         let paint_changed = bits != 0 || !had_style || old_fixed_bg != new_fixed_bg;
         let node_id = element.node_id();
         data.clear_restyle_flags_and_damage();
@@ -1896,9 +1917,8 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         if layout_changed {
             RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(node_id));
             RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(true));
-        } else if overflow_changed {
-            // Overflow-only damage (transform, filter, shadow) keeps boxes but the
-            // fragment style must still sync through incremental layout.
+        } else if fragment_changed {
+            // The boxes stay, but the fragment transform and stacking order must sync.
             RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(node_id));
         }
         if construct_changed {
@@ -4132,6 +4152,43 @@ mod tests {
         assert!(doc.has_dirty_layout_descendants(body));
         assert!(!doc.is_layout_dirty(third));
         assert!(!doc.has_dirty_layout_descendants(third));
+    }
+
+    #[test]
+    fn overflow_class_restyles_dirty_layout_only_when_fragments_store_the_value() {
+        let cases = [
+            ("transform:scale(2)", "transform:scale(3)", true),
+            ("translate:1px", "translate:2px", true),
+            (
+                "transform:scale(2);transform-origin:0 0",
+                "transform:scale(2);transform-origin:9px 0",
+                true,
+            ),
+            ("perspective:10px", "perspective:20px", true),
+            ("z-index:auto", "z-index:5", true),
+            ("isolation:isolate", "isolation:auto", true),
+            ("opacity:1", "opacity:0.5", true),
+            ("opacity:0.4", "opacity:0.5", false),
+            (
+                "text-decoration:none",
+                "text-decoration:underline red",
+                false,
+            ),
+        ];
+        for (before, after, expected) in cases {
+            let mut doc = Document::new();
+            let body = create(&mut doc, "body", &[]);
+            let target = create(&mut doc, "div", &[]);
+            doc.append_child(doc.root(), body);
+            doc.append_child(body, target);
+            let style = LocalName::from("style");
+            doc.set_attr(target, style.clone(), NamespaceId::None, None, before);
+            doc.resolve_styles();
+            doc.set_attr(target, style, NamespaceId::None, None, after);
+            doc.clear_all_layout_dirty();
+            doc.resolve_styles();
+            assert_eq!(doc.is_layout_dirty(target), expected, "{before} -> {after}");
+        }
     }
 
     #[test]
