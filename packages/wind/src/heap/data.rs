@@ -174,4 +174,6 @@ pub struct GeneratorData {
     pub state: GeneratorState,
     /// Saved register values.
     pub saved: Vec<Value>,
+    /// Upvalues captured by the frame, paired with their register offsets.
+    pub saved_upvalues: Vec<(u16, UpvalId)>,
 }

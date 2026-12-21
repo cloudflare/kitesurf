@@ -7,6 +7,9 @@
 #[path = "class_fields.rs"]
 mod class_fields;
 
+#[path = "class_fields_patch.rs"]
+mod class_fields_patch;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
@@ -59,8 +62,8 @@ impl<'a> Compiler<'a> {
                     ..
                 } => {
                     let atom = self.intern_hidden(class_id, "k", idx);
-                    let reg = self.alloc_hidden_local(span)?;
-                    self.bind_local(atom, BindingKind::Var, reg, 0, false, false)?;
+                    let (reg, wide) = self.alloc_local_slot(span)?;
+                    self.bind_local_slot(atom, BindingKind::Var, reg, wide, 0, false, false)?;
                     Some(atom)
                 }
                 _ => None,
@@ -82,9 +85,18 @@ impl<'a> Compiler<'a> {
                     func,
                 } => {
                     let binding = self.intern_hidden(class_id, "pm", idx);
-                    let reg = self.alloc_hidden_local(span)?;
-                    self.emit_undefined(reg, span);
-                    self.bind_local(binding, BindingKind::Var, reg, 0, false, false)?;
+                    let (reg, wide) = self.alloc_local_slot(span)?;
+                    match wide {
+                        Some(slot) => {
+                            let mark = self.temp_mark();
+                            let tmp = self.alloc_temp(span)?;
+                            self.emit_undefined(tmp, span);
+                            self.emit_set_wide_local(tmp, slot, span);
+                            self.free_temps(mark);
+                        }
+                        None => self.emit_undefined(reg, span),
+                    }
+                    self.bind_local_slot(binding, BindingKind::Var, reg, wide, 0, false, false)?;
                     let name_text = format!("#{}", self.atoms.resolve(*atom).unwrap_or(""));
                     let name = self.atoms.intern(&name_text);
                     let length = self.function_length(self.arena.functions[func.0 as usize].params);
@@ -241,9 +253,21 @@ impl<'a> Compiler<'a> {
                     _ => ExprId::NONE,
                 };
                 if !key_expr.is_none() {
-                    let reg = self.local_binding_reg(atom)?;
-                    self.compile_expr_to(key_expr, reg)?;
-                    self.emit_property_key(reg, span)?;
+                    let mark = self.temp_mark();
+                    let (reg, wide) = self.local_binding_slot(atom)?;
+                    match wide {
+                        Some(slot) => {
+                            let tmp = self.alloc_temp(span)?;
+                            self.compile_expr_to(key_expr, tmp)?;
+                            self.emit_property_key(tmp, span)?;
+                            self.emit_set_wide_local(tmp, slot, span);
+                        }
+                        None => {
+                            self.compile_expr_to(key_expr, reg)?;
+                            self.emit_property_key(reg, span)?;
+                        }
+                    }
+                    self.free_temps(mark);
                 }
             }
             if let ClassElementAst::Method {
@@ -424,7 +448,8 @@ impl<'a> Compiler<'a> {
                 text.push(';');
             }
             first = false;
-            text.push_str(&format!("{name}={}={tag}", binding.reg));
+            let slot = binding.wide_slot.map_or(u32::from(binding.reg), u32::from);
+            text.push_str(&format!("{name}={slot}={tag}"));
         }
         let id = self.heap.strings.intern_str(&text);
         let value = Value::from_string(id);

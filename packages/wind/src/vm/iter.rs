@@ -472,7 +472,11 @@ fn create_generator(vm: &mut Vm, closure: ObjectId, argc: u16, meta: GenMeta, st
     let mut header = ObjHeader::new(ObjectKind::Generator); header.shape = ShapeId::EMPTY; header.proto = proto_override.or(vm.intrinsics.object_proto);
     let id = vm.rooted_alloc_object(SlabClass::Class3, header);
     let value = Value::from_object(id); vm.root_temp(value);
-    let gen_raw = vm.heap.generators.alloc_raw(GeneratorData { state, saved });
+    let gen_raw = vm.heap.generators.alloc_raw(GeneratorData {
+        state,
+        saved,
+        saved_upvalues: Vec::new(),
+    });
     let mut patched = vm.heap.header(id); patched.payload = u64::from(gen_raw); vm.heap.set_header(id, &patched);
     vm.exit_roots(base); Ok(value)
 }
@@ -559,8 +563,13 @@ fn generate_saved_regs(vm: &Vm, frame: CallFrame) -> Vec<Value> {
 fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenMeta) -> ExtOutcome {
     let regs = generate_saved_regs(vm, frame);
     let saved = encode_saved(frame.closure, frame.argc, meta, &regs);
+    let saved_upvalues = crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base);
     let payload = vm.heap.header(gen_id).payload as u32;
-    if let Some(data) = vm.heap.generators.get_raw_mut(payload) { data.state = GeneratorState::SuspendedYield; data.saved = saved; }
+    if let Some(data) = vm.heap.generators.get_raw_mut(payload) {
+        data.state = GeneratorState::SuspendedYield;
+        data.saved = saved;
+        data.saved_upvalues = saved_upvalues;
+    }
     crate::vm::call::pop_frame_cleanup(vm, frame);
     if let Some(caller) = vm.frames.last().copied() {
         let top = crate::vm::call::caller_top(vm, caller);
@@ -703,7 +712,11 @@ fn suspend_prologue(vm: &mut Vm, frame: CallFrame) -> ExtOutcome {
     let old = match vm.heap.generators.get_raw(payload) { Some(data) => data.saved.clone(), None => return ExtOutcome::Unhandled };
     let Some(closure_id) = saved_get(&old, META_CLOSURE).as_object() else { return ExtOutcome::Unhandled; };
     let saved = encode_saved(closure_id, saved_argc(&old), saved_meta(&old), &regs);
-    if let Some(data) = vm.heap.generators.get_raw_mut(payload) { data.saved = saved; }
+    let saved_upvalues = crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base);
+    if let Some(data) = vm.heap.generators.get_raw_mut(payload) {
+        data.saved = saved;
+        data.saved_upvalues = saved_upvalues;
+    }
     crate::vm::call::pop_frame_for_unwind(vm);
     ExtOutcome::Unhandled
 }
@@ -740,6 +753,11 @@ pub(crate) fn handle_yield(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Val
     let gen_value = match create_generator(vm, frame.closure, frame.argc, initial, GeneratorState::SuspendedYield, &regs, proto) {
         Ok(v) => v, Err(error) => { vm.exit_roots(base); return raise_step_error(vm, instr_pc, StepError::Error(error)); }
     };
+    let saved_upvalues = crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base);
+    if let Some(gen_id) = gen_value.as_object() {
+        let payload = vm.heap.header(gen_id).payload as u32;
+        if let Some(data) = vm.heap.generators.get_raw_mut(payload) { data.saved_upvalues = saved_upvalues; }
+    }
     vm.root_temp(gen_value);
     crate::vm::call::pop_frame_cleanup(vm, frame);
     if let Some(caller) = vm.frames.last().copied() {
@@ -752,7 +770,11 @@ pub(crate) fn handle_yield(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Val
 }
 
 fn complete_generator(vm: &mut Vm, payload: u32) {
-    if let Some(d) = vm.heap.generators.get_raw_mut(payload) { d.state = GeneratorState::Completed; d.saved.clear(); }
+    if let Some(d) = vm.heap.generators.get_raw_mut(payload) {
+        d.state = GeneratorState::Completed;
+        d.saved.clear();
+        d.saved_upvalues.clear();
+    }
 }
 fn gen_result(vm: &mut Vm, value: Value, done: bool) -> Result<Value, JsError> { property_cold::make_iter_result(vm, value, done) }
 fn saved_is_async(vm: &Vm, saved: &[Value]) -> bool {
@@ -830,6 +852,14 @@ fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: Obje
     let regs_len = chunk_max_regs(vm, chunk).max(regs_slice.len()).max(1);
     vm.regs.resize(base + regs_len, Value::UNDEFINED);
     vm.regs[base..base + regs_slice.len()].copy_from_slice(regs_slice);
+    let saved_upvalues = if let Some(d) = vm.heap.generators.get_raw_mut(payload) {
+        d.state = GeneratorState::Executing;
+        d.saved.clear();
+        core::mem::take(&mut d.saved_upvalues)
+    } else {
+        Vec::new()
+    };
+    crate::vm::upvalue::resume_upvalues(vm, base as u32, &saved_upvalues);
     let ri = usize::from(meta.reg);
     if write_reg && ri < regs_len { vm.regs[base + ri] = deliver.unwrap_or(Value::UNDEFINED); }
     crate::vm::call::pin_chunk(vm, chunk);
@@ -839,7 +869,6 @@ fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: Obje
     if strict { flags |= FRAME_IS_STRICT; }
     vm.frames.push(CallFrame { chunk, closure: closure_id, pc: meta.pc, reg_base: base as u32, ret_dst: 0, argc, flags, cold_idx });
     vm.active_frames = vm.active_frames.saturating_add(1);
-    if let Some(d) = vm.heap.generators.get_raw_mut(payload) { d.state = GeneratorState::Executing; d.saved.clear(); }
     if let Some(error) = inject {
         let ipc = meta.pc.saturating_sub(2);
         let outcome = match error {

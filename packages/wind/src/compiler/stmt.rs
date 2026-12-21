@@ -136,9 +136,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn leave_lexical_scope(&mut self, exit: BlockExit, span: Span) {
-        if self.scope_has_captured(exit.scope_idx) {
-            self.emit_ext(ExtOp::CloseUpvals, exit.start_reg as u16, 0, span);
-        }
+        self.emit_scope_close_if_captured(exit.scope_idx, exit.start_reg, span);
         self.pop_scope_frame();
     }
 
@@ -800,17 +798,15 @@ impl<'a> Compiler<'a> {
                 let mut names = NameList::new();
                 pattern_names(self.arena, pat, &mut names);
                 for &(atom, _) in &names {
-                    let local = self.alloc_hidden_local(span)?;
-                    self.bind_local(atom, BindingKind::Catch, local, 0, false, false)?;
+                    let (local, wide) = self.alloc_local_slot(span)?;
+                    self.bind_local_slot(atom, BindingKind::Catch, local, wide, 0, false, false)?;
                 }
                 self.bind_pattern_from_reg(pat, reg, span)?;
             }
         }
         let result = self.compile_stmt_with(cl.body, ctx);
-        if self.scope_has_captured(scope_idx) {
-            let start = self.scope_start_reg(scope_idx);
-            self.emit_ext(ExtOp::CloseUpvals, start as u16, 0, span);
-        }
+        let start = self.scope_start_reg(scope_idx);
+        self.emit_scope_close_if_captured(scope_idx, start, span);
         self.pop_scope_frame();
         result
     }

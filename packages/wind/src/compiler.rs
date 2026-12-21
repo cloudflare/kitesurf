@@ -7,6 +7,7 @@
 pub mod bytecode;
 
 mod class;
+mod const_fold;
 mod emit;
 mod expr;
 mod function;
@@ -18,6 +19,7 @@ pub mod single_pass;
 mod stmt;
 mod swap;
 mod verify;
+mod with_lvalue;
 #[cfg(test)]
 mod tests;
 

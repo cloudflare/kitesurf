@@ -595,4 +595,81 @@ mod tests {
         source.push_str("return () => v2999; })()()");
         assert_eq!(eval_fresh(&source).expect("wide local closure"), "2999");
     }
+
+    #[test]
+    fn wide_locals_with_blocks_and_closures() {
+        let mut source = String::from("(() => {");
+        for index in 0..300 {
+            source.push_str(&format!("let v{index} = {index};"));
+        }
+        source.push_str("let o = { p: 1 }; let r; with (o) { r = p + v299; } return r; })()");
+        assert_eq!(eval_fresh(&source).expect("wide with fallback"), "300");
+
+        let mut source =
+            String::from("(() => { let o = { p: 5 }; let g; with (o) { g = function() {");
+        for index in 0..300 {
+            source.push_str(&format!("let v{index} = {index};"));
+        }
+        source.push_str("return p + v84 + v299; }; } return g(); })()");
+        assert_eq!(eval_fresh(&source).expect("wide with closure"), "388");
+    }
+
+    #[test]
+    fn wide_locals_class_fields_patch_constructor() {
+        let mut source = String::from("(() => { class C { x = 5; constructor() {");
+        for index in 0..300 {
+            source.push_str(&format!("let v{index} = {index};"));
+        }
+        source.push_str("this.y = v299; } } let c = new C(); return [c.x, c.y].join(':'); })()");
+        assert_eq!(
+            eval_fresh(&source).expect("wide base constructor fields"),
+            "5:299"
+        );
+
+        let mut source = String::from(
+            "(() => { class A { constructor() { this.a = 1; } } \
+             class B extends A { b = 2; constructor() {",
+        );
+        for index in 0..300 {
+            source.push_str(&format!("let v{index} = {index};"));
+        }
+        source.push_str(
+            "super(); this.c = v299; } } let b = new B(); \
+             return [b.a, b.b, b.c].join(':'); })()",
+        );
+        assert_eq!(
+            eval_fresh(&source).expect("wide derived constructor fields"),
+            "1:2:299"
+        );
+    }
+
+    #[test]
+    fn wide_locals_eval_scope_does_not_alias_register_zero() {
+        let mut source = String::from("var v299 = 42; (() => {");
+        for index in 0..300 {
+            source.push_str(&format!("let v{index} = {index};"));
+        }
+        source.push_str("return eval('v299'); })()");
+        assert_eq!(
+            eval_fresh(&source).expect("wide local eval descriptor"),
+            "42"
+        );
+    }
+
+    #[test]
+    fn wide_locals_close_upvals_preserve_outer_captured_wide_local() {
+        let mut source = String::from("(() => {");
+        for index in 0..299 {
+            source.push_str(&format!("let v{index} = {index};"));
+        }
+        source.push_str(
+            "let v299 = 1; let g = () => v299; let h; \
+             { let x = 2; h = () => x; } v299 = 7; \
+             return g() + ':' + h(); })()",
+        );
+        assert_eq!(
+            eval_fresh(&source).expect("wide captured outer local"),
+            "7:2"
+        );
+    }
 }

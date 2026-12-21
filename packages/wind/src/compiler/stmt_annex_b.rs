@@ -36,7 +36,10 @@ impl Compiler<'_> {
             if let Some(local) = self.local_binding(atom)
                 && !local.global
             {
-                self.emit_mov(local.reg, tmp, span);
+                match local.wide_slot {
+                    Some(slot) => self.emit_set_wide_local(tmp, slot, span),
+                    None => self.emit_mov(local.reg, tmp, span),
+                }
             }
             self.free_temps(mark);
         }
@@ -52,7 +55,7 @@ impl Compiler<'_> {
         if !has_annex_b_function(self.arena, stmts, atom) {
             return Ok(());
         }
-        let Some(reg) = self.retype_root_var_as_arguments() else {
+        let Some((reg, wide)) = self.retype_root_var_as_arguments() else {
             return Ok(());
         };
         self.ctx_mut().flags |= ChunkFlags::NEEDS_ARGUMENTS;
@@ -60,7 +63,16 @@ impl Compiler<'_> {
             .first()
             .map(|&stmt| self.arena.stmt(stmt).span)
             .unwrap_or_default();
-        self.emit_ext(ExtOp::CreateArguments, reg as u16, 0, span);
+        match wide {
+            Some(slot) => {
+                let mark = self.temp_mark();
+                let tmp = self.alloc_temp(span)?;
+                self.emit_ext(ExtOp::CreateArguments, u16::from(tmp), 0, span);
+                self.emit_set_wide_local(tmp, slot, span);
+                self.free_temps(mark);
+            }
+            None => self.emit_ext(ExtOp::CreateArguments, reg as u16, 0, span),
+        }
         Ok(())
     }
 
@@ -83,17 +95,25 @@ impl Compiler<'_> {
         let Some(write) = self.annex_b_outer_write(atom) else {
             return Ok(());
         };
+        let mark = self.temp_mark();
+        let value_reg = match write.source_wide {
+            Some(slot) => {
+                let tmp = self.alloc_temp(span)?;
+                self.emit_get_wide_local(tmp, slot, span);
+                tmp
+            }
+            None => write.source_reg,
+        };
         if write.target.global {
             let idx = self.chunk_atom_idx(atom)?;
-            self.emit_ext(
-                ExtOp::SetGlobalIc,
-                write.source_reg as u16,
-                idx as u32,
-                span,
-            );
-        } else if write.target.reg != write.source_reg {
-            self.emit_mov(write.target.reg, write.source_reg, span);
+            self.emit_ext(ExtOp::SetGlobalIc, value_reg as u16, idx as u32, span);
+        } else {
+            match write.target.wide_slot {
+                Some(slot) => self.emit_set_wide_local(value_reg, slot, span),
+                None => self.emit_mov(write.target.reg, value_reg, span),
+            }
         }
+        self.free_temps(mark);
         Ok(())
     }
 

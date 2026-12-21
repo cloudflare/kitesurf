@@ -6,7 +6,7 @@
 
 use crate::atom::Atom;
 use crate::builtins::symbol::{SYMBOL_ASYNC_ITERATOR, SYMBOL_ITERATOR};
-use crate::compiler::bytecode::{ExtOp, Opcode, PrimKind};
+use crate::compiler::bytecode::{ExtOp, Opcode};
 use crate::compiler::emit::{Compiler, PendingHandler};
 use crate::compiler::scope::{pattern_names, BindingKind, NameList};
 use crate::error::Span;
@@ -111,9 +111,9 @@ impl<'a> Compiler<'a> {
             let mut names = NameList::new();
             pattern_names(self.arena, pat, &mut names);
             for &(atom, _) in &names {
-                let reg = self.alloc_hidden_local(span)?;
-                self.bind_local(atom, binding_kind, reg, u32::MAX, true, false)?;
-                self.emit_load_prim(PrimKind::Empty, reg, span);
+                let (reg, wide) = self.alloc_local_slot(span)?;
+                self.bind_local_slot(atom, binding_kind, reg, wide, u32::MAX, true, false)?;
+                self.emit_reset_local(reg, wide, span)?;
             }
         }
         Ok(Some(BlockExit {

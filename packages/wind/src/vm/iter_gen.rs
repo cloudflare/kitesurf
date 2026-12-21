@@ -5,6 +5,7 @@
 //! Generator parameter-prologue execution, spread flattening, and array builders.
 
 use super::*;
+use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::compiler::bytecode::{
     ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, decode_a, decode_bx, decode_c, decode_op,
     decode_sbx, decode_sjx, encode_abx,
@@ -83,6 +84,51 @@ fn flatten_iterator(
     }
 }
 
+fn own_data_value(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Value> {
+    let (flags, value, _) = property::own_private(vm, id, atom)?;
+    if flags.is_accessor() {
+        return None;
+    }
+    Some(value)
+}
+
+fn is_array_values_native(vm: &Vm, value: Value) -> bool {
+    let Some(id) = value.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::NativeFn {
+        return false;
+    }
+    vm.natives
+        .get(header.aux_u32 as usize)
+        .is_some_and(|native| vm.atoms.resolve(native.name) == Some("values"))
+}
+
+fn has_default_array_iterator(vm: &mut Vm, id: ObjectId) -> bool {
+    let Some(array_proto) = vm.intrinsics.array_proto else {
+        return false;
+    };
+    if vm.heap.header(id).proto != Some(array_proto) {
+        return false;
+    }
+    let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
+    if property::own_private(vm, id, iter_atom).is_some() {
+        return false;
+    }
+    let Some(iter_value) = own_data_value(vm, array_proto, iter_atom) else {
+        return false;
+    };
+    let values_atom = vm.atoms.intern("values");
+    let Some(values_value) = own_data_value(vm, array_proto, values_atom) else {
+        return false;
+    };
+    if iter_value.to_bits() != values_value.to_bits() {
+        return false;
+    }
+    is_array_values_native(vm, iter_value)
+}
+
 pub(crate) fn flatten_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -109,7 +155,7 @@ fn flatten_values_inner(
             continue;
         }
         if let Some(id) = value.as_object() {
-            if vm.heap.header(id).kind == ObjectKind::Array {
+            if vm.heap.header(id).kind == ObjectKind::Array && has_default_array_iterator(vm, id) {
                 flatten_array(vm, host, value, id, &mut out)?;
                 continue;
             }
@@ -438,4 +484,22 @@ pub(super) fn run_prologue_frame(
     }
     vm.handle_stack.truncate(handles_len);
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn spread_respects_overridden_array_iterator() {
+        assert_eq!(
+            crate::eval_fresh(
+                "const a = [1, 2]; a[Symbol.iterator] = function*() { yield 9; }; [...a].join(',')"
+            )
+            .expect("own iterator"),
+            "9"
+        );
+        assert_eq!(
+            crate::eval_fresh("[...[1, 2]].join(',')").expect("dense array"),
+            "1,2"
+        );
+    }
 }

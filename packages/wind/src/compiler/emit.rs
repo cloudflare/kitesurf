@@ -12,6 +12,7 @@ use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
+use crate::compiler::const_fold::{eval_const_binary, eval_const_unary};
 use crate::compiler::scope::{Binding, BindingKind, ScopeFrame};
 use crate::compiler::verify::verify_chunk_inner;
 use crate::parser::PError as JsError;
@@ -20,8 +21,7 @@ use crate::heap::Heap;
 
 pub use crate::compiler::verify::verify_chunk;
 use crate::parser::ast::{
-    AstArena, BinaryOp, ExprId, ExprKind, MemberProp, PatKind, PropKey, StmtKind, StringPool,
-    UnaryOp, VarKind,
+    AstArena, ExprId, ExprKind, MemberProp, PatKind, PropKey, StmtKind, StringPool, VarKind,
 };
 use crate::value::{ChunkId, Value};
 
@@ -79,6 +79,7 @@ pub(crate) struct FuncCtx {
     pub wide_locals_next: u16,
     pub temp_live: u16,
     pub max_regs: u16,
+    pub max_fast_regs: u16,
     pub scopes: SmallVec<[ScopeFrame; 1]>,
     pub func_scope: usize,
     pub used_scratch: bool,
@@ -121,6 +122,7 @@ impl FuncCtx {
             wide_locals_next: 256,
             temp_live: 0,
             max_regs: 1,
+            max_fast_regs: 1,
             scopes: SmallVec::new(),
             func_scope: 0,
             used_scratch: false,
@@ -273,7 +275,7 @@ impl<'a> Compiler<'a> {
         start_reg: u8,
         span: Span,
     ) {
-        if self.scope_has_captured(scope_idx) {
+        if self.scope_has_captured(scope_idx) && !self.has_captured_wide_outer(scope_idx) {
             self.emit_ext(ExtOp::CloseUpvals, u16::from(start_reg), 0, span);
         }
     }
@@ -358,6 +360,9 @@ impl<'a> Compiler<'a> {
         if high > f.max_regs {
             f.max_regs = high;
         }
+        if high > f.max_fast_regs {
+            f.max_fast_regs = high;
+        }
         let _ = span;
         Ok(base as u8)
     }
@@ -383,6 +388,9 @@ impl<'a> Compiler<'a> {
         let high = reg + 1;
         if high > f.max_regs {
             f.max_regs = high;
+        }
+        if high > f.max_fast_regs {
+            f.max_fast_regs = high;
         }
         let _ = span;
         Ok(reg as u8)
@@ -954,99 +962,10 @@ impl<'a> Compiler<'a> {
         };
         crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
         verify_chunk_inner(&body)?;
+        let fast_regs = f.max_fast_regs;
         self.cur = f.parent.unwrap_or(0);
-        Ok(self.chunks.push(body))
+        let id = self.chunks.push(body);
+        self.chunks.set_fast_regs(id, fast_regs);
+        Ok(id)
     }
-}
-
-fn const_number(value: Value) -> Option<f64> {
-    if value.is_i32() {
-        return Some(f64::from(value.as_i32_unchecked()));
-    }
-    if value.is_f64() {
-        return Some(value.as_f64_unchecked());
-    }
-    None
-}
-
-fn const_to_i32(value: Value) -> Option<i32> {
-    if value.is_i32() {
-        return Some(value.as_i32_unchecked());
-    }
-    let number = const_number(value)?;
-    if !number.is_finite() || number == 0.0 {
-        return Some(0);
-    }
-    let modulo = number.trunc().rem_euclid(4_294_967_296.0);
-    Some(modulo as u32 as i32)
-}
-
-fn eval_const_unary(op: UnaryOp, value: Value) -> Option<Value> {
-    match op {
-        UnaryOp::Plus => Some(Value::from_number(const_number(value)?)),
-        UnaryOp::Minus => Some(Value::from_number(-const_number(value)?)),
-        UnaryOp::Not => Some(if const_truthy(value) {
-            Value::FALSE
-        } else {
-            Value::TRUE
-        }),
-        UnaryOp::BitNot => Some(Value::from_i32(!const_to_i32(value)?)),
-        _ => None,
-    }
-}
-
-fn const_truthy(value: Value) -> bool {
-    if value.is_i32() {
-        return value.as_i32_unchecked() != 0;
-    }
-    if value.is_f64() {
-        let number = value.as_f64_unchecked();
-        return number != 0.0 && !number.is_nan();
-    }
-    if let Some(flag) = value.as_bool() {
-        return flag;
-    }
-    !value.is_nullish()
-}
-
-fn eval_const_binary(op: BinaryOp, left: Value, right: Value) -> Option<Value> {
-    if let (Some(a), Some(b)) = (const_number(left), const_number(right)) {
-        return match op {
-            BinaryOp::Add => Some(Value::from_number(a + b)),
-            BinaryOp::Sub => Some(Value::from_number(a - b)),
-            BinaryOp::Mul => Some(Value::from_number(a * b)),
-            BinaryOp::Div => Some(Value::from_number(a / b)),
-            BinaryOp::Mod => Some(Value::from_number(a % b)),
-            BinaryOp::Shl => Some(Value::from_i32(
-                const_to_i32(left)? << (const_to_i32(right)? as u32 & 31),
-            )),
-            BinaryOp::Shr => Some(Value::from_i32(
-                const_to_i32(left)? >> (const_to_i32(right)? as u32 & 31),
-            )),
-            BinaryOp::Ushr => {
-                let shift = const_to_i32(right)? as u32 & 31;
-                Some(Value::from_i32(
-                    ((const_to_i32(left)? as u32) >> shift) as i32,
-                ))
-            }
-            BinaryOp::BitAnd => Some(Value::from_i32(const_to_i32(left)? & const_to_i32(right)?)),
-            BinaryOp::BitOr => Some(Value::from_i32(const_to_i32(left)? | const_to_i32(right)?)),
-            BinaryOp::BitXor => Some(Value::from_i32(const_to_i32(left)? ^ const_to_i32(right)?)),
-            BinaryOp::StrictEq => Some(if a == b { Value::TRUE } else { Value::FALSE }),
-            BinaryOp::StrictNeq => Some(if a != b { Value::TRUE } else { Value::FALSE }),
-            BinaryOp::Lt => Some(if a < b { Value::TRUE } else { Value::FALSE }),
-            BinaryOp::Le => Some(if a <= b { Value::TRUE } else { Value::FALSE }),
-            BinaryOp::Gt => Some(if a > b { Value::TRUE } else { Value::FALSE }),
-            BinaryOp::Ge => Some(if a >= b { Value::TRUE } else { Value::FALSE }),
-            _ => None,
-        };
-    }
-    if op == BinaryOp::StrictEq {
-        return Some(if left.to_bits() == right.to_bits() {
-            Value::TRUE
-        } else {
-            Value::FALSE
-        });
-    }
-    None
 }

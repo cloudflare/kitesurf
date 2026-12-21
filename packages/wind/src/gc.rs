@@ -11,7 +11,7 @@ use crate::heap::{
     payload_index, Arena, Heap, ObjectKind, ObjHeader, SlabClass, PAGE_GRANULES, PAGE_SHIFT,
 };
 use crate::host::HostHooks;
-use crate::value::{ObjectId, StringId, SymbolId, Value};
+use crate::value::{ObjectId, StringId, SymbolId, UpvalId, Value};
 
 /// Stack of GC roots with frame markers for RAII scopes.
 #[derive(Clone, Debug, Default)]
@@ -232,6 +232,7 @@ pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHoo
     work.extend_from_slice(heap.roots.values());
     work.extend_from_slice(extra_roots);
     work.extend_from_slice(&heap.keep_during_job);
+    work.extend_from_slice(&heap.pending_finalizations);
     let mut context = MarkWork::default();
     drain_worklist(heap, &mut marks, &mut work, &mut context);
     process_ephemerons(heap, &mut marks, &mut work, &mut context);
@@ -347,6 +348,9 @@ fn mark_object(
         return;
     }
     mark_closure(heap, marks, work, &header);
+    if header.kind == ObjectKind::Generator {
+        mark_generator_upvalues(heap, marks, work, payload_index(&header));
+    }
     if header.kind == ObjectKind::WeakMap {
         context.ephemerons.push(payload_index(&header));
     }
@@ -369,14 +373,27 @@ fn mark_closure(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, header: &
         return;
     };
     for &upvalue in &closure.upvalues {
-        if !marks.upvalues.set(upvalue.raw()) {
-            continue;
-        }
-        if let Some(cell) = heap.upvalues.get_raw(upvalue.raw())
-            && cell.value.is_gc_managed()
-        {
-            work.push(cell.value);
-        }
+        mark_upvalue(heap, marks, work, upvalue);
+    }
+}
+
+fn mark_generator_upvalues(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, index: u32) {
+    let Some(generator) = heap.generators.get_raw(index) else {
+        return;
+    };
+    for &(_, upvalue) in &generator.saved_upvalues {
+        mark_upvalue(heap, marks, work, upvalue);
+    }
+}
+
+fn mark_upvalue(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, upvalue: UpvalId) {
+    if !marks.upvalues.set(upvalue.raw()) {
+        return;
+    }
+    if let Some(cell) = heap.upvalues.get_raw(upvalue.raw())
+        && cell.value.is_gc_managed()
+    {
+        work.push(cell.value);
     }
 }
 
@@ -601,6 +618,7 @@ impl Heap {
         let mut strong = BitSet::new(self.cells.len());
         let mut roots: Vec<Value> = self.roots.values().to_vec();
         roots.extend_from_slice(&self.keep_during_job);
+        roots.extend_from_slice(&self.pending_finalizations);
         mark_gray_roots(self, &mut strong, &roots);
         let mut builder = GrayBuilder::new();
         for &pin in external_roots {

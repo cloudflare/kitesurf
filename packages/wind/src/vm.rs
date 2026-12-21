@@ -695,7 +695,7 @@ impl Vm {
     }
 
     /// Records the JS value behind an error that crossed a Rust call boundary.
-    pub(crate) fn record_thrown_value(&mut self, error: JsError, value: Value) {
+    pub fn record_thrown_value(&mut self, error: JsError, value: Value) {
         self.pending_thrown_error = Some(error);
         self.pending_thrown_value = Some(value);
     }

@@ -163,6 +163,7 @@ pub(crate) type LexDecls = SmallVec<[LexDecl; 8]>;
 pub(crate) struct AnnexBWrite {
     pub target: Binding,
     pub source_reg: u8,
+    pub source_wide: Option<u16>,
 }
 
 /// Collects identifier names bound by a pattern.
@@ -657,7 +658,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     }
 
     /// Retypes a hoisted root `var arguments` binding as the arguments object.
-    pub(crate) fn retype_root_var_as_arguments(&mut self) -> Option<u8> {
+    pub(crate) fn retype_root_var_as_arguments(&mut self) -> Option<(u8, Option<u16>)> {
         let atom = self.atom_arguments;
         let ctx = self.funcs.get_mut(self.cur)?;
         let frame = ctx.scopes.get_mut(ctx.func_scope)?;
@@ -669,7 +670,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             return None;
         }
         binding.kind = BindingKind::Arguments;
-        Some(binding.reg)
+        Some((binding.reg, binding.wide_slot))
     }
 
     /// Marks the current scope frame as a catch clause with a simple parameter.
@@ -715,6 +716,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         Some(AnnexBWrite {
             target,
             source_reg: candidate.reg,
+            source_wide: candidate.wide_slot,
         })
     }
 
@@ -724,6 +726,20 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             .get(self.cur)
             .and_then(|ctx| ctx.scopes.get(scope_idx))
             .is_some_and(|frame| frame.bindings.iter().any(|b| b.captured))
+    }
+
+    /// Returns true when an enclosing scope has a captured wide local still live.
+    pub(crate) fn has_captured_wide_outer(&self, scope_idx: usize) -> bool {
+        let Some(ctx) = self.funcs.get(self.cur) else {
+            return false;
+        };
+        ctx.scopes.iter().enumerate().any(|(index, frame)| {
+            index < scope_idx
+                && frame
+                    .bindings
+                    .iter()
+                    .any(|binding| binding.captured && binding.wide_slot.is_some())
+        })
     }
 
     /// Returns the start register of a scope frame.

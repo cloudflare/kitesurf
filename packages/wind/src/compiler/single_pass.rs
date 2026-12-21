@@ -285,6 +285,7 @@ impl<'a> SinglePass<'a> {
             wide_locals_next: 256,
             temp_live: 0,
             max_regs: 1,
+            max_fast_regs: 1,
             scopes: SmallVec::new(),
             func_scope: 0,
             used_scratch: false,

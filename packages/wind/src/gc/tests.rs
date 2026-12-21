@@ -252,6 +252,10 @@ fn finalization_registry_expires_dead_targets_and_queues_holdings() {
         Some(0)
     );
     let stats = collect(&mut heap, &[Value::from_object(registry)], &mut hooks);
+    assert_eq!(stats.strings_freed, 0);
+    assert!(heap.strings.get(held).is_some());
+    heap.pending_finalizations.clear();
+    let stats = collect(&mut heap, &[Value::from_object(registry)], &mut hooks);
     assert_eq!(stats.strings_freed, 1);
 }
 

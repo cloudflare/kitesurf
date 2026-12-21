@@ -132,6 +132,67 @@ pub(crate) fn close_upvalues(vm: &mut Vm, down_to: u32) {
     vm.open_upvals_top = top;
 }
 
+/// Closes open upvalues at or above `frame_base`, keeping their register offsets.
+pub(crate) fn suspend_upvalues(vm: &mut Vm, frame_base: u32) -> Vec<(u16, UpvalId)> {
+    if vm.open_upvals_top <= frame_base || vm.open_upvals.is_empty() {
+        return Vec::new();
+    }
+    let mut saved = Vec::new();
+    let mut top = 0u32;
+    let mut cursor = 0usize;
+    while cursor < vm.open_upvals.len() {
+        let entry = vm.open_upvals[cursor];
+        if entry.slot < frame_base {
+            top = top.max(entry.slot.saturating_add(1));
+            cursor += 1;
+            continue;
+        }
+        let value = vm
+            .regs
+            .get(entry.slot as usize)
+            .copied()
+            .unwrap_or(Value::UNDEFINED);
+        if let Some(cell) = vm.heap.upvalues.get_raw_mut(entry.upval.raw()) {
+            cell.value = value;
+        }
+        mark_closed(vm, entry.upval.raw());
+        vm.open_upvals.swap_remove(cursor);
+        let offset = (entry.slot - frame_base).min(u32::from(u16::MAX)) as u16;
+        saved.push((offset, entry.upval));
+    }
+    vm.open_upvals_top = top;
+    saved
+}
+
+/// Copies closed upvalue values back into registers and re-opens them.
+pub(crate) fn resume_upvalues(vm: &mut Vm, frame_base: u32, saved: &[(u16, UpvalId)]) {
+    for &(offset, upval) in saved {
+        let slot = frame_base.saturating_add(u32::from(offset));
+        let raw = upval.raw();
+        let value = match slot_for_raw(vm, raw) {
+            Some(open_slot) => vm
+                .regs
+                .get(open_slot as usize)
+                .copied()
+                .unwrap_or(Value::UNDEFINED),
+            None => vm
+                .heap
+                .upvalues
+                .get_raw(raw)
+                .map_or(Value::UNDEFINED, |cell| cell.value),
+        };
+        if let Some(reg) = vm.regs.get_mut(slot as usize) {
+            *reg = value;
+        }
+        register_open(vm, raw, slot);
+        vm.open_upvals.retain(|entry| entry.upval != upval);
+        vm.open_upvals.push(OpenUpvalue { upval, slot });
+        if slot >= vm.open_upvals_top {
+            vm.open_upvals_top = slot.saturating_add(1);
+        }
+    }
+}
+
 /// Creates a closure for child chunk `child_index` of the active chunk.
 pub(crate) fn create_closure(
     vm: &mut Vm,

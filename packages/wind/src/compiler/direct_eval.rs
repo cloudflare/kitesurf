@@ -5,7 +5,7 @@
 //! Direct eval compilation: caller scope bindings, Annex B hoisting, and eval AST wrapping.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ChunkFlags, ExtOp, Opcode, PrimKind};
+use crate::compiler::bytecode::{ChunkFlags, ExtOp, Opcode};
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::{
     analyze_lexicals, collect_block_lexicals, collect_function_vars, pattern_names, BindingKind,
@@ -188,8 +188,8 @@ fn hoist_unresolved(
     span: Span,
 ) -> Result<(), JsError> {
     if !caller_script {
-        let reg = c.alloc_hidden_local(span)?;
-        c.bind_local(atom, kind, reg, 0, false, false)?;
+        let (reg, wide) = c.alloc_local_slot(span)?;
+        c.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
         return Ok(());
     }
     if kind == BindingKind::Var {
@@ -467,31 +467,32 @@ impl Program {
             if c.local_binding(atom).is_some() {
                 continue;
             }
-            let reg = c.alloc_hidden_local(span)?;
-            c.bind_local(atom, kind, reg, 0, false, false)?;
+            let (reg, wide) = c.alloc_local_slot(span)?;
+            c.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
         }
-        let mut resets: SmallVec<[u8; 4]> = SmallVec::new();
+        let mut resets: SmallVec<[(u8, Option<u16>); 4]> = SmallVec::new();
         let mut lexicals = collect_block_lexicals(arena, stmts);
         analyze_lexicals(arena, stmts, &mut lexicals);
         for decl in lexicals {
             if decl.kind == BindingKind::Function || c.local_binding(decl.atom).is_some() {
                 continue;
             }
-            let reg = c.alloc_hidden_local(span)?;
-            c.bind_local(
+            let (reg, wide) = c.alloc_local_slot(span)?;
+            c.bind_local_slot(
                 decl.atom,
                 decl.kind,
                 reg,
+                wide,
                 decl.init_pos,
                 decl.needs_tdz,
                 false,
             )?;
             if decl.needs_tdz {
-                resets.push(reg);
+                resets.push((reg, wide));
             }
         }
-        for reg in resets {
-            c.emit_load_prim(PrimKind::Empty, reg, span);
+        for &(reg, wide) in resets.iter() {
+            c.emit_reset_local(reg, wide, span)?;
         }
         for &stmt_id in stmts {
             if let StmtKind::FunctionDecl { func } = &arena.stmt(stmt_id).kind

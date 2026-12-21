@@ -16,6 +16,9 @@ use crate::value::{ShapeId, Value};
 
 use super::*;
 
+#[path = "async_upvalue_tests.rs"]
+mod async_upvalue_tests;
+
 struct TestHost {
     get_value: Value,
     last_atom: Option<crate::atom::Atom>,

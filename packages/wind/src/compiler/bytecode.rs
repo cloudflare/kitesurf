@@ -4,6 +4,8 @@
 
 //! Frozen fixed-width 32-bit register bytecode ISA, chunks, and inline caches.
 
+use rustc_hash::FxHashMap;
+
 use crate::atom::Atom;
 use crate::error::Span;
 use crate::value::{ChunkId, ShapeId, Value};
@@ -572,12 +574,16 @@ impl Chunk {
 #[derive(Clone, Debug, Default)]
 pub struct ChunkArena {
     chunks: Vec<Chunk>,
+    fast_regs: FxHashMap<ChunkId, u16>,
 }
 
 impl ChunkArena {
     /// Creates an empty chunk arena.
     pub fn new() -> Self {
-        Self { chunks: Vec::new() }
+        Self {
+            chunks: Vec::new(),
+            fast_regs: FxHashMap::default(),
+        }
     }
 
     /// Inserts a resident `ChunkBody` and returns its `ChunkId`.
@@ -588,6 +594,16 @@ impl ChunkArena {
         );
         self.chunks.push(Chunk::resident(body));
         id
+    }
+
+    /// Records the fast-register high-water mark used while compiling `id`.
+    pub(crate) fn set_fast_regs(&mut self, id: ChunkId, high: u16) {
+        self.fast_regs.insert(id, high);
+    }
+
+    /// Returns the fast-register high-water mark for chunk `id`, when known.
+    pub(crate) fn fast_regs(&self, id: ChunkId) -> Option<u16> {
+        self.fast_regs.get(&id).copied()
     }
 
     /// Returns a shared reference to `id`.

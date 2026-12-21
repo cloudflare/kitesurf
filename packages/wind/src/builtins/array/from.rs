@@ -133,42 +133,50 @@ fn from_iterable(
     let value_atom = vm.atoms.intern("value");
     let mut index = 0u64;
     loop {
-        let step = vm.call_value(next, iterator, &[], host)?;
-        if !step.is_object() {
-            return Err(err(
-                ErrorKind::TypeError,
-                "iterator result is not an object",
-            ));
-        }
-        vm.root_temp(step);
-        let done = get_property(vm, host, step, done_atom)?;
-        if to_bool(vm, done) {
-            let length_atom = vm.atoms.intern("length");
-            if !set_property(
-                vm,
-                host,
-                target,
-                length_atom,
-                Value::from_number(index as f64),
-                true,
-            )? {
-                return Err(err(ErrorKind::TypeError, "cannot set array length"));
+        let base = vm.enter_roots();
+        let step_result = (|| -> R<bool> {
+            let step = vm.call_value(next, iterator, &[], host)?;
+            if !step.is_object() {
+                return Err(err(
+                    ErrorKind::TypeError,
+                    "iterator result is not an object",
+                ));
             }
-            return Ok(());
-        }
-        let value = get_property(vm, host, step, value_atom)?;
-        vm.root_temp(value);
-        let mapped = match map_argument(vm, host, mapfn, this_arg, value, index) {
-            Ok(value) => value,
-            Err(error) => {
+            vm.root_temp(step);
+            let done = get_property(vm, host, step, done_atom)?;
+            if to_bool(vm, done) {
+                let length_atom = vm.atoms.intern("length");
+                if !set_property(
+                    vm,
+                    host,
+                    target,
+                    length_atom,
+                    Value::from_number(index as f64),
+                    true,
+                )? {
+                    return Err(err(ErrorKind::TypeError, "cannot set array length"));
+                }
+                return Ok(true);
+            }
+            let value = get_property(vm, host, step, value_atom)?;
+            vm.root_temp(value);
+            let mapped = match map_argument(vm, host, mapfn, this_arg, value, index) {
+                Ok(value) => value,
+                Err(error) => {
+                    close_iterator(vm, host, iterator, &error);
+                    return Err(error);
+                }
+            };
+            vm.root_temp(mapped);
+            if let Err(error) = create_data_property_or_throw(vm, host, target, index, mapped) {
                 close_iterator(vm, host, iterator, &error);
                 return Err(error);
             }
-        };
-        vm.root_temp(mapped);
-        if let Err(error) = create_data_property_or_throw(vm, host, target, index, mapped) {
-            close_iterator(vm, host, iterator, &error);
-            return Err(error);
+            Ok(false)
+        })();
+        vm.exit_roots(base);
+        if step_result? {
+            return Ok(());
         }
         index = index
             .checked_add(1)
@@ -198,11 +206,16 @@ fn from_array_like(
     };
     vm.root_temp(target);
     for index in 0..len {
-        let value = get_at(vm, host, items, index)?;
-        vm.root_temp(value);
-        let mapped = map_argument(vm, host, mapfn, this_arg, value, index)?;
-        vm.root_temp(mapped);
-        create_data_property_or_throw(vm, host, target, index, mapped)?;
+        let base = vm.enter_roots();
+        let outcome = (|| -> R<()> {
+            let value = get_at(vm, host, items, index)?;
+            vm.root_temp(value);
+            let mapped = map_argument(vm, host, mapfn, this_arg, value, index)?;
+            vm.root_temp(mapped);
+            create_data_property_or_throw(vm, host, target, index, mapped)
+        })();
+        vm.exit_roots(base);
+        outcome?;
     }
     Ok(target)
 }

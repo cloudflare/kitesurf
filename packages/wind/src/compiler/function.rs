@@ -426,12 +426,17 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         if let Some(name) = self.arena.functions[func.0 as usize].name {
             let mark = self.temp_mark();
-            let reg = self.alloc_temp(span)?;
-            let _ = self.push_scope_frame(reg);
+            let wide_outer = self.has_captured_wide_outer(self.ctx().scopes.len());
+            let reg = if wide_outer {
+                self.alloc_hidden_local(span)?
+            } else {
+                self.alloc_temp(span)?
+            };
+            let name_scope = self.push_scope_frame(reg);
             self.bind_local(name, BindingKind::Const, reg, 0, false, false)?;
             self.compile_closure_into(func, reg, span)?;
             self.emit_closure_default_name(expr, reg, span)?;
-            self.emit_ext(ExtOp::CloseUpvals, u16::from(reg), 0, span);
+            self.emit_scope_close_if_captured(name_scope, reg, span);
             self.emit_mov(dst, reg, span);
             self.pop_scope_frame();
             self.free_temps(mark);
@@ -983,7 +988,8 @@ impl<'a> Compiler<'a> {
                 text.push(';');
             }
             first = false;
-            text.push_str(&format!("{name}={}={tag}", binding.reg));
+            let slot = binding.wide_slot.map_or(u32::from(binding.reg), u32::from);
+            text.push_str(&format!("{name}={slot}={tag}"));
         }
         let id = self.heap.strings.intern_str(&text);
         let value = crate::value::Value::from_string(id);
