@@ -40,6 +40,7 @@ use crate::borders_shadows::{
     build_shaped_contour, BorderSpec, BorderStyleKind, CornerRadius, CornerShape,
 };
 use crate::effects_replaced::EffectLayerSpec;
+use crate::reference_filter::push_reference_filter;
 use crate::{
     BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientSpace, GradientStop,
     PaintResourceProvider, Rgba8,
@@ -579,24 +580,24 @@ fn convert_filters(
     }
 }
 
-fn extract_filters(cv: &ComputedValues) -> Vec<FilterOp> {
-    let current = current_color(cv);
-    cv.get_effects()
-        .filter
-        .0
-        .iter()
-        .filter_map(|filter| convert_filters(filter, &current))
-        .collect()
+fn extract_filters(cv: &ComputedValues, doc: &Document) -> Vec<FilterOp> {
+    lower_filter_list(&cv.get_effects().filter.0, cv, doc)
 }
 
-fn extract_backdrop_filters(cv: &ComputedValues) -> Vec<FilterOp> {
+fn extract_backdrop_filters(cv: &ComputedValues, doc: &Document) -> Vec<FilterOp> {
+    lower_filter_list(&cv.get_effects().backdrop_filter.0, cv, doc)
+}
+
+fn lower_filter_list(filters: &[Filter], cv: &ComputedValues, doc: &Document) -> Vec<FilterOp> {
     let current = current_color(cv);
-    cv.get_effects()
-        .backdrop_filter
-        .0
-        .iter()
-        .filter_map(|filter| convert_filters(filter, &current))
-        .collect()
+    let mut ops = Vec::with_capacity(filters.len());
+    for filter in filters {
+        match filter {
+            Filter::Url(url) => push_reference_filter(url, doc, &mut ops),
+            _ => ops.extend(convert_filters(filter, &current)),
+        }
+    }
+    ops
 }
 
 fn geometry_box_rect(
@@ -1323,6 +1324,7 @@ fn filter_layer_bounds(
 #[allow(clippy::too_many_arguments)]
 fn build_effect_spec(
     cv: &ComputedValues,
+    doc: &Document,
     border_rect: PhysicalRect,
     padding_rect: PhysicalRect,
     content_rect: PhysicalRect,
@@ -1336,8 +1338,8 @@ fn build_effect_spec(
     EffectLayerSpec {
         opacity: cv.get_effects().opacity.clamp(0.0, 1.0),
         blend_mode: blend_mode(cv),
-        filters: extract_filters(cv),
-        backdrop_filters: extract_backdrop_filters(cv),
+        filters: extract_filters(cv, doc),
+        backdrop_filters: extract_backdrop_filters(cv, doc),
         clip_path: extract_clip_path(
             cv,
             border_rect,
@@ -1364,6 +1366,7 @@ fn build_effect_spec(
 /// Extract group effects for a fragment's stacking-context layer.
 pub fn extract_effect_spec(
     cv: &ComputedValues,
+    doc: &Document,
     tree: &FragmentTree,
     fragment_id: wave_layout::FragmentId,
     fragment: &Fragment,
@@ -1413,6 +1416,7 @@ pub fn extract_effect_spec(
     };
     build_effect_spec(
         cv,
+        doc,
         border_rect,
         padding_rect,
         content_rect,
@@ -1442,6 +1446,7 @@ fn computed_margin_edges(cv: &ComputedValues, basis: f32) -> PhysicalEdges {
 /// Extract group effects for an inline element using its decoration bounds.
 pub fn extract_inline_effect_spec(
     cv: &ComputedValues,
+    doc: &Document,
     border_rect: PhysicalRect,
 ) -> EffectLayerSpec {
     let radii = border_radii(cv, border_rect);
@@ -1456,6 +1461,7 @@ pub fn extract_inline_effect_spec(
     };
     let mut spec = build_effect_spec(
         cv,
+        doc,
         border_rect,
         border_rect,
         border_rect,
@@ -1473,6 +1479,7 @@ pub fn extract_inline_effect_spec(
 /// Extract group effects for an element anchored to an explicit border box.
 pub fn extract_effect_spec_with_border_rect(
     cv: &ComputedValues,
+    doc: &Document,
     border_rect: PhysicalRect,
 ) -> EffectLayerSpec {
     let radii = border_radii(cv, border_rect);
@@ -1480,6 +1487,7 @@ pub fn extract_effect_spec_with_border_rect(
     let padding = PhysicalEdges::default();
     build_effect_spec(
         cv,
+        doc,
         border_rect,
         border_rect,
         border_rect,
@@ -3067,14 +3075,18 @@ mod tests {
     }
 
     fn effect_spec_for(css: &str) -> EffectLayerSpec {
-        use wave_layout::geometry::PhysicalPoint;
-        use wave_layout::LayoutEngine;
-        use wave_text::TextContext;
         let html = format!(
             "<!doctype html><html><head><style>#t{{{css}}}</style></head>\
              <body><div id='t'></div></body></html>"
         );
-        let mut doc = Document::from_html(&html);
+        effect_spec_in(&html)
+    }
+
+    fn effect_spec_in(html: &str) -> EffectLayerSpec {
+        use wave_layout::geometry::PhysicalPoint;
+        use wave_layout::LayoutEngine;
+        use wave_text::TextContext;
+        let mut doc = Document::from_html(html);
         doc.resolve_styles();
         let mut text = TextContext::new();
         let mut layout = LayoutEngine::new();
@@ -3091,7 +3103,7 @@ mod tests {
         let fragment = *fragments.get(fragment_id).expect("fragment data");
         let origin = PhysicalPoint { x: 0.0, y: 0.0 };
         doc.with_computed_style(node, |cv| {
-            extract_effect_spec(cv, fragments, fragment_id, &fragment, origin)
+            extract_effect_spec(cv, &doc, fragments, fragment_id, &fragment, origin)
         })
         .expect("computed style")
     }
@@ -3100,6 +3112,32 @@ mod tests {
     fn effect_spec_extracts_isolation() {
         assert!(effect_spec_for("isolation: isolate; width: 10px; height: 10px").isolation);
         assert!(!effect_spec_for("isolation: auto; width: 10px; height: 10px").isolation);
+    }
+
+    #[test]
+    fn effect_spec_lowers_document_filter_references() {
+        let spec = effect_spec_in(
+            "<!doctype html><svg><filter id='blur'><feGaussianBlur stddeviation='3'/></filter>\
+             <filter id='alpha'><feGaussianBlur in='SourceAlpha' stdDeviation='3'/></filter>\
+             </svg><div id='t' style='filter: url(#blur) url(#alpha) url(#none) invert(1)'></div>",
+        );
+        assert_eq!(spec.filters.len(), 2, "{:?}", spec.filters);
+        assert_eq!(spec.filters[0], FilterOp::GaussianBlur(3.0));
+        assert!(matches!(spec.filters[1], FilterOp::ColorMatrix(_)));
+    }
+
+    #[test]
+    fn effect_spec_lowers_svg_data_url_filter_references() {
+        let spec = effect_spec_for(
+            "filter: url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'>\
+             <filter id='b'><feGaussianBlur stdDeviation='4' /></filter></svg>#b\")",
+        );
+        assert_eq!(spec.filters, vec![FilterOp::GaussianBlur(4.0)]);
+        let backdrop = effect_spec_for(
+            "backdrop-filter: url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E\
+             %3Cfilter id='b'%3E%3CfeGaussianBlur stdDeviation='2'/%3E%3C/filter%3E%3C/svg%3E#b\")",
+        );
+        assert_eq!(backdrop.backdrop_filters, vec![FilterOp::GaussianBlur(2.0)]);
     }
 
     #[test]

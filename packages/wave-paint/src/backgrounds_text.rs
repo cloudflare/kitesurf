@@ -923,6 +923,7 @@ fn inline_effect_specs(
             }
             InlineEffectStep::Apply(Box::new(crate::style_extract::extract_inline_effect_spec(
                 cv,
+                doc,
                 candidate_rect,
             )))
         });
