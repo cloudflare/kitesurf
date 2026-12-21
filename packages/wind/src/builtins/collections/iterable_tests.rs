@@ -48,3 +48,44 @@ fn iterable_protocol_uses_iterator_method_for_collection_consumers() {
         assert_eq!(&eval_fresh_text(script), expected, "{script}");
     }
 }
+
+#[test]
+fn weak_constructors_use_proto_methods_and_descriptors_are_fixed() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"(function(){var n=0,o=WeakMap.prototype.set,k1={},k2={},self=[],r=[];WeakMap.prototype.set=function(k,v){n++;self.push(this);r.push([k,v]);return o.call(this,k,v)};var m=new WeakMap([[k1,42],[k2,43]]);WeakMap.prototype.set=o;return [n,r[0][0]===k1,r[0][1],self[0]===m,r[1][0]===k2,r[1][1],self[1]===m,m.get(k1),m.get(k2)].join('|')})()"#,
+            "2|true|42|true|true|43|true|42|43",
+        ),
+        (
+            r#"(function(){var a=[],o=WeakSet.prototype.add,s1=Symbol('a'),s2=Symbol('b');WeakSet.prototype.add=function(v){a.push(v);return o.call(this,v)};var w=new WeakSet([s1,s2,Symbol.hasInstance]);WeakSet.prototype.add=o;return [a.length,a[0]===s1,a[1]===s2,a[2]===Symbol.hasInstance,w.has(s1),w.has(s2),w.has(Symbol.hasInstance)].join('|')})()"#,
+            "3|true|true|true|true|true|true",
+        ),
+        (
+            r#"(function(){var closed=0,it={[Symbol.iterator]:function(){return {next:function(){return {value:[{},2],done:false}},return:function(){closed++;return {}}}}},o=WeakMap.prototype.set;WeakMap.prototype.set=function(){throw new RangeError('boom')};try{try{new WeakMap(it)}catch(e){if(e.name!=='RangeError')return 'bad:'+e}return [closed]}finally{WeakMap.prototype.set=o}})()"#,
+            "1",
+        ),
+        (
+            r#"(function(){var closed=0,it={[Symbol.iterator]:function(){return {next:function(){return {value:{},done:false}},return:function(){closed++;return {}}}}},o=WeakSet.prototype.add;WeakSet.prototype.add=function(){throw new RangeError('boom')};try{try{new WeakSet(it)}catch(e){if(e.name!=='RangeError')return 'bad:'+e}return [closed]}finally{WeakSet.prototype.add=o}})()"#,
+            "1",
+        ),
+        (
+            r#"['WeakMap','WeakSet','WeakRef','FinalizationRegistry'].map(function(n){var d=Object.getOwnPropertyDescriptor(globalThis[n],'prototype');return [d.writable,d.enumerable,d.configurable].join('')}).join('|')"#,
+            "falsefalsefalse|falsefalsefalse|falsefalsefalse|falsefalsefalse",
+        ),
+        (
+            r#"(function(){function d(p){var x=Object.getOwnPropertyDescriptor(p,Symbol.toStringTag);return [x.value,x.writable,x.enumerable,x.configurable].join('|')}return d(WeakRef.prototype)+';'+d(FinalizationRegistry.prototype)})()"#,
+            "WeakRef|false|false|true;FinalizationRegistry|false|false|true",
+        ),
+        (
+            r#"[String(new WeakMap().has({})), String(new WeakMap([[{},7]]).get([{},7])), Object.prototype.toString.call(new WeakMap()), Object.prototype.toString.call(new WeakSet()), Object.prototype.toString.call(new WeakRef({})), Object.prototype.toString.call(new FinalizationRegistry(function(){}))].join('|')"#,
+            "false|undefined|[object WeakMap]|[object WeakSet]|[object WeakRef]|[object FinalizationRegistry]",
+        ),
+        (
+            r#"(function(){var e=[];try{new WeakMap().set(1,2)}catch(x){e.push(x instanceof TypeError)}try{new WeakSet().add('x')}catch(x){e.push(x instanceof TypeError)}try{new WeakMap([[1,2]])}catch(x){e.push(x instanceof TypeError)}try{new WeakSet([Symbol.for('a')])}catch(x){e.push(x instanceof TypeError)}return e.join('|')})()"#,
+            "true|true|true|true",
+        ),
+    ];
+    for (script, expected) in cases {
+        assert_eq!(&eval_fresh_text(script), expected, "{script}");
+    }
+}

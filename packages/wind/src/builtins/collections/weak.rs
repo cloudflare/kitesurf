@@ -480,30 +480,39 @@ fn weak_map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
     let base = vm.enter_roots();
     let map = alloc_weak_map(vm, proto);
     vm.root_temp(map);
-    let Some(map_id) = map.as_object() else {
-        vm.exit_roots(base);
-        return Err(err(ErrorKind::InternalError, "WeakMap allocation failed"));
-    };
-    let payload = vm.heap.header(map_id).payload as u32;
-    let outcome = for_each_iterable(vm, host, arg(args, 0), |vm, host, entry| {
-        if entry.as_object().is_none() {
+    let outcome = (|| -> R<()> {
+        let iterable = arg(args, 0);
+        if iterable.is_undefined() || iterable.is_null() {
+            return Ok(());
+        }
+        let adder_atom = vm.atoms.intern("set");
+        let adder = get_property(vm, host, map, adder_atom)?;
+        if !is_callable_value(vm, adder) {
             return Err(err(
                 ErrorKind::TypeError,
-                "Iterator value is not an entry object",
+                "WeakMap set method is not callable",
             ));
         }
-        let key = get_element(vm, host, entry, Value::from_i32(0))?;
-        let value = get_element(vm, host, entry, Value::from_i32(1))?;
-        if !can_be_held_weakly(vm, key) {
-            return Err(weak_key_error());
-        }
-        let inner = vm.enter_roots();
-        vm.root_temp(key);
-        vm.root_temp(value);
-        weak_map_store(vm, payload, key, value);
-        vm.exit_roots(inner);
-        Ok(())
-    });
+        for_each_iterable(vm, host, iterable, |vm, host, entry| {
+            if entry.as_object().is_none() {
+                return Err(err(
+                    ErrorKind::TypeError,
+                    "Iterator value is not an entry object",
+                ));
+            }
+            let inner = vm.enter_roots();
+            let step = (|| -> R<()> {
+                let key = get_element(vm, host, entry, Value::from_i32(0))?;
+                vm.root_temp(key);
+                let value = get_element(vm, host, entry, Value::from_i32(1))?;
+                vm.root_temp(value);
+                vm.call_value(adder, map, &[key, value], host)?;
+                Ok(())
+            })();
+            vm.exit_roots(inner);
+            step
+        })
+    })();
     let result = match outcome {
         Ok(()) => Ok(map),
         Err(error) => Err(error),
@@ -593,21 +602,24 @@ fn weak_set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
     let base = vm.enter_roots();
     let set = alloc_weak_set(vm, proto);
     vm.root_temp(set);
-    let Some(set_id) = set.as_object() else {
-        vm.exit_roots(base);
-        return Err(err(ErrorKind::InternalError, "WeakSet allocation failed"));
-    };
-    let payload = vm.heap.header(set_id).payload as u32;
-    let outcome = for_each_iterable(vm, host, arg(args, 0), |vm, _, value| {
-        if !can_be_held_weakly(vm, value) {
-            return Err(weak_key_error());
+    let outcome = (|| -> R<()> {
+        let iterable = arg(args, 0);
+        if iterable.is_undefined() || iterable.is_null() {
+            return Ok(());
         }
-        let inner = vm.enter_roots();
-        vm.root_temp(value);
-        add_weak_set_value(vm, payload, value);
-        vm.exit_roots(inner);
-        Ok(())
-    });
+        let adder_atom = vm.atoms.intern("add");
+        let adder = get_property(vm, host, set, adder_atom)?;
+        if !is_callable_value(vm, adder) {
+            return Err(err(
+                ErrorKind::TypeError,
+                "WeakSet add method is not callable",
+            ));
+        }
+        for_each_iterable(vm, host, iterable, |vm, host, value| {
+            vm.call_value(adder, set, &[value], host)?;
+            Ok(())
+        })
+    })();
     let result = match outcome {
         Ok(()) => Ok(set),
         Err(error) => Err(error),
@@ -835,6 +847,40 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
         Some(fin_proto),
     );
     vm.root_temp(fin_ctor_value);
+    let prototype_atom = vm.atoms.intern("prototype");
+    for &(ctor_value, proto_id) in &[
+        (weak_map_ctor_value, weak_map_proto),
+        (weak_set_ctor_value, weak_set_proto),
+        (weak_ref_ctor_value, weak_ref_proto),
+        (fin_ctor_value, fin_proto),
+    ] {
+        if let Some(id) = ctor_value.as_object() {
+            let _ = crate::builtins::object::define_data(
+                vm,
+                id,
+                prototype_atom,
+                Value::from_object(proto_id),
+                PropertyFlags::NONE,
+            );
+        }
+    }
+    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
+    let weak_ref_tag = crate::builtins::sval(vm, "WeakRef");
+    let _ = crate::builtins::object::define_data(
+        vm,
+        weak_ref_proto,
+        tag_atom,
+        weak_ref_tag,
+        PropertyFlags::CONFIGURABLE,
+    );
+    let fin_tag = crate::builtins::sval(vm, "FinalizationRegistry");
+    let _ = crate::builtins::object::define_data(
+        vm,
+        fin_proto,
+        tag_atom,
+        fin_tag,
+        PropertyFlags::CONFIGURABLE,
+    );
     install_proto_methods(
         vm,
         weak_map_proto,
