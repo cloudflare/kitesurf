@@ -9,6 +9,7 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::Vm;
+mod spread;
 use super::property_cold::{
     atom_index, get_on_object, get_primitive_property, set_on_proto, try_set_own,
 };
@@ -813,6 +814,9 @@ pub(crate) fn copy_data_properties(
     let Some(id) = source.as_object() else {
         return Ok(());
     };
+    if spread::copy_plain(vm, dest_id, id) {
+        return Ok(());
+    }
     let exotic = is_proxy(vm, id) || vm.heap.header(id).kind == ObjectKind::Host;
     crate::builtins::with_roots(vm, |vm| {
         let keys = object_own_keys(vm, host, source)?;

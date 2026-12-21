@@ -82,6 +82,20 @@ fn run(source: &str) -> String {
 }
 
 #[test]
+fn plain_spread_owns_its_slots_and_preserves_the_destination_prototype() {
+    let source = r#"
+        var base = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10 };
+        var copy = { ...base };
+        var extended = { __proto__: null, ...base, a: 11, extra: 12 };
+        base.j = 13;
+        copy.i = 14;
+        [copy.a, copy.j, base.i, extended.a, extended.i, extended.j, extended.extra,
+         Object.getPrototypeOf(extended) === null, Object.keys(copy).join("")].join("|")
+    "#;
+    assert_eq!(run(source), "1|10|9|11|9|10|12|true|abcdefghij");
+}
+
+#[test]
 fn object_spread_orders_keys_and_rechecks_each_descriptor() {
     let source = r#"
         var log = [], sym = Symbol("end");
