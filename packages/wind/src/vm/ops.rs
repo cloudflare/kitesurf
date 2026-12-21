@@ -324,29 +324,27 @@ fn bigint_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Res<O
 }
 
 /// Loose equality (`==`).
-pub(crate) fn loose_eq(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> bool {
+pub(crate) fn loose_eq(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Res<bool> {
     if left.to_bits() == right.to_bits() {
-        return strict_eq(vm, left, right);
+        return Ok(strict_eq(vm, left, right));
     }
     if left.is_nullish() || right.is_nullish() {
-        return left.is_nullish() && right.is_nullish();
+        return Ok(left.is_nullish() && right.is_nullish());
     }
-    if left.is_number() && right.is_number() {
-        return strict_eq(vm, left, right);
+    if type_of(left) == type_of(right) {
+        return Ok(strict_eq(vm, left, right));
     }
-    if left.is_object() {
-        return match to_primitive(vm, host, left, PrimitiveHint::Default) {
-            Ok(primitive) => vm.with_root(primitive, |vm| loose_eq(vm, host, primitive, right)),
-            Err(_) => false,
+    if left.is_object() || right.is_object() {
+        let (object, other) = if left.is_object() {
+            (left, right)
+        } else {
+            (right, left)
         };
-    }
-    if right.is_object() {
-        return vm.with_root(left, |vm| {
-            match to_primitive(vm, host, right, PrimitiveHint::Default) {
-                Ok(primitive) => loose_eq(vm, host, left, primitive),
-                Err(_) => false,
-            }
-        });
+        let base = vm.enter_roots();
+        vm.root_temp(other);
+        let result = loose_eq_object(vm, host, object, other);
+        vm.exit_roots(base);
+        return result;
     }
     if let Some(flag) = left.as_bool() {
         let number = Value::from_number(if flag { 1.0 } else { 0.0 });
@@ -357,31 +355,36 @@ pub(crate) fn loose_eq(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -
         return loose_eq(vm, host, left, number);
     }
     if left.is_symbol() || right.is_symbol() {
-        return false;
-    }
-    if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        return string_eq(vm, a, b);
+        return Ok(false);
     }
     if left.is_bigint() || right.is_bigint() {
-        let order = bigint_order(vm, host, left, right);
-        return matches!(order, Ok(Some(Ordering::Equal)));
+        let order = bigint_order(vm, host, left, right)?;
+        return Ok(order == Some(Ordering::Equal));
     }
     let (number, id) = if let Some(number) = left.as_f64() {
         let Some(id) = right.as_string() else {
-            return false;
+            return Ok(false);
         };
         (number, id)
     } else {
         let Some(number) = right.as_f64() else {
-            return false;
+            return Ok(false);
         };
         let Some(id) = left.as_string() else {
-            return false;
+            return Ok(false);
         };
         (number, id)
     };
     let text = vm.heap.strings.to_rust_string_lossy(id);
-    number == number_ops::string_to_number(&text)
+    Ok(number == number_ops::string_to_number(&text))
+}
+
+/// The caller roots `other`: user code in ToPrimitive can drop the register that held it.
+/// One conversion suffices, since distinct objects and nullish pairs were settled already.
+fn loose_eq_object(vm: &mut Vm, host: Host<'_>, object: Value, other: Value) -> Res<bool> {
+    let primitive = to_primitive(vm, host, object, PrimitiveHint::Default)?;
+    vm.root_temp(primitive);
+    loose_eq(vm, host, primitive, other)
 }
 
 fn string_compare(vm: &Vm, left: StringId, right: StringId) -> std::cmp::Ordering {
@@ -970,5 +973,22 @@ mod tests {
         let string_call = realm.vm.eval_source("String(hostObj)", &mut host).expect("host String()");
         let text = crate::builtins::to_text_with_host(&mut realm.vm, &mut host, string_call).expect("String string"); assert_eq!(text, "host-primitive");
         assert!(host.get_calls >= 4); assert!(host.call_calls >= 2);
+    }
+    struct CollectingHost { callable: Value }
+    impl HostHooks<Vm> for CollectingHost {
+        fn host_get_prop(&mut self, vm: &mut Vm, _h: HostHandle, _recv: Value, key: Atom) -> Result<Value, JsError> {
+            if key.is_symbol() { return Ok(Value::UNDEFINED); }
+            vm.collect_garbage(&mut crate::DefaultHost); for _ in 0..4 { vm.heap.strings.intern_latin1(b"zz"); } Ok(self.callable)
+        }
+        fn host_call(&mut self, vm: &mut Vm, _h: HostHandle, _this: Value, _args: &[Value]) -> Result<Value, JsError> { Ok(crate::builtins::sval(vm, "abab")) }
+    }
+    #[test] fn loose_equality_keeps_the_other_operand_alive_across_to_primitive() {
+        let mut vm = Vm::new(); let callable = vm.alloc_host_object(HostHandle::new(51), true); vm.root_temp(callable);
+        let object = vm.alloc_host_object(HostHandle::new(52), false); vm.root_temp(object); let mut host = CollectingHost { callable };
+        for object_left in [true, false] {
+            let half = vm.heap.strings.intern_latin1(b"ab"); let rope = Value::from_string(vm.heap.strings.rope(half, half));
+            let (left, right) = if object_left { (object, rope) } else { (rope, object) };
+            assert_eq!(loose_eq(&mut vm, &mut host, left, right).ok(), Some(true), "object left: {object_left}");
+        }
     }
 }
