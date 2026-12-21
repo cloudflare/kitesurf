@@ -470,9 +470,7 @@ impl V8HostCallbacks for V8Host {
         lhs: Value,
         ctor_slot: u32,
     ) -> Option<Result<bool, JsError>> {
-        let Some(ctor) = self.value(ctor_slot) else {
-            return None;
-        };
+        let ctor = self.value(ctor_slot)?;
         let lhs_js = wind_to_v8(vm, &self.shared, lhs);
         let has_instance = {
             let _swap = VmSwap::enter(vm, self.shared.clone());
