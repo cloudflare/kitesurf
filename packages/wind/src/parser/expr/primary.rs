@@ -389,8 +389,13 @@ impl Parser<'_> {
                 self.cur.span,
             ));
         }
-        let arg = self.parse_assignment_expression()?;
-        args.push(arg);
+        // A for initializer excludes `in` to leave the loop delimiter unconsumed.
+        // Both import arguments are nested expressions, so neither shares that restriction.
+        let saved = self.allow_in;
+        self.allow_in = true;
+        let arg = self.parse_assignment_expression();
+        self.allow_in = saved;
+        args.push(arg?);
         Ok(())
     }
 }
@@ -437,6 +442,19 @@ mod tests {
         ] {
             script_ok(source);
         }
+    }
+
+    #[test]
+    fn dynamic_import_allows_in_inside_for_initializers() {
+        for source in [
+            "for (p = import('a', 'x' in opts || undefined); false;) {}",
+            "for (let p = import('a' in paths ? paths.a : 'b'); false;) {}",
+            "for (obj[import('a', 'x' in opts ? opts : undefined)] in keys) {}",
+        ] {
+            script_ok(source);
+            module_ok(source);
+        }
+        script_err("for (import('a') in keys) {}");
     }
 
     #[test]
