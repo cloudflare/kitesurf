@@ -875,9 +875,9 @@ extern "C" {
 
     #[wasm_bindgen(object_literal)]
     fn js_attribute_list(
-        #[wasm_bindgen(skip_if_undefined)] attributes: Option<&js_sys::Array>,
+        #[wasm_bindgen(skip_if_undefined)] attributes: Option<&[String]>,
         #[wasm_bindgen(js_name = "attributeNamespaces", skip_if_undefined)]
-        attribute_namespaces: Option<&js_sys::Array>,
+        attribute_namespaces: Option<&[JsValue]>,
     ) -> JsValue;
 
     #[wasm_bindgen(object_literal)]
@@ -890,15 +890,15 @@ extern "C" {
         #[wasm_bindgen(js_name = "localName")] local_name: &str,
         #[wasm_bindgen(js_name = "nodeValue")] node_value: &str,
         #[wasm_bindgen(js_name = "childNodeCount")] child_node_count: u32,
-        #[wasm_bindgen(skip_if_undefined)] attributes: Option<&js_sys::Array>,
+        #[wasm_bindgen(skip_if_undefined)] attributes: Option<&[String]>,
         #[wasm_bindgen(js_name = "attributeNamespaces", skip_if_undefined)]
-        attribute_namespaces: Option<&js_sys::Array>,
+        attribute_namespaces: Option<&[JsValue]>,
         #[wasm_bindgen(js_name = "documentURL", skip_if_undefined)] document_url: Option<&str>,
         #[wasm_bindgen(js_name = "baseURL", skip_if_undefined)] base_url: Option<&str>,
         #[wasm_bindgen(js_name = "xmlVersion", skip_if_undefined)] xml_version: Option<&str>,
-        #[wasm_bindgen(skip_if_undefined)] children: Option<&js_sys::Array>,
+        #[wasm_bindgen(skip_if_undefined)] children: Option<&[JsValue]>,
         #[wasm_bindgen(js_name = "shadowRoots", skip_if_undefined)] shadow_roots: Option<
-            &js_sys::Array,
+            &[JsValue],
         >,
         #[wasm_bindgen(js_name = "shadowRootType", skip_if_undefined)] shadow_root_type: Option<
             &str,
@@ -915,36 +915,22 @@ extern "C" {
     ) -> JsValue;
 }
 
-fn strings_to_js_array(items: &[String]) -> js_sys::Array {
-    let arr = js_sys::Array::new_with_length(items.len() as u32);
-    for (i, s) in items.iter().enumerate() {
-        arr.set(i as u32, JsValue::from_str(s));
-    }
-    arr
-}
-
-fn attr_namespaces_to_js_array(items: &[CdpAttributeNamespace]) -> js_sys::Array {
-    let arr = js_sys::Array::new_with_length(items.len() as u32);
-    for (i, ns) in items.iter().enumerate() {
-        arr.set(
-            i as u32,
+fn attr_namespaces_to_js_values(items: &[CdpAttributeNamespace]) -> Vec<JsValue> {
+    items
+        .iter()
+        .map(|ns| {
             js_cdp_attribute_namespace(
                 &ns.qualified_name,
                 &ns.namespace_uri,
                 ns.prefix.as_deref(),
                 &ns.local_name,
-            ),
-        );
-    }
-    arr
+            )
+        })
+        .collect()
 }
 
-fn cdp_nodes_to_js_array(items: &[CdpNode]) -> js_sys::Array {
-    let arr = js_sys::Array::new_with_length(items.len() as u32);
-    for (i, node) in items.iter().enumerate() {
-        arr.set(i as u32, node.to_js());
-    }
-    arr
+fn cdp_nodes_to_js_values(items: &[CdpNode]) -> Vec<JsValue> {
+    items.iter().map(CdpNode::to_js).collect()
 }
 
 impl NodeIdentity {
@@ -961,24 +947,22 @@ impl NodeIdentity {
 
 impl AttributeList {
     pub(crate) fn to_js(&self) -> JsValue {
-        let attributes = self.attributes.as_deref().map(strings_to_js_array);
         let attribute_namespaces = self
             .attribute_namespaces
             .as_deref()
-            .map(attr_namespaces_to_js_array);
-        js_attribute_list(attributes.as_ref(), attribute_namespaces.as_ref())
+            .map(attr_namespaces_to_js_values);
+        js_attribute_list(self.attributes.as_deref(), attribute_namespaces.as_deref())
     }
 }
 
 impl CdpNode {
     pub(crate) fn to_js(&self) -> JsValue {
-        let attributes = self.attributes.as_deref().map(strings_to_js_array);
         let attribute_namespaces = self
             .attribute_namespaces
             .as_deref()
-            .map(attr_namespaces_to_js_array);
-        let children = self.children.as_deref().map(cdp_nodes_to_js_array);
-        let shadow_roots = self.shadow_roots.as_deref().map(cdp_nodes_to_js_array);
+            .map(attr_namespaces_to_js_values);
+        let children = self.children.as_deref().map(cdp_nodes_to_js_values);
+        let shadow_roots = self.shadow_roots.as_deref().map(cdp_nodes_to_js_values);
         js_cdp_node(
             self.node_id,
             self.backend_node_id,
@@ -987,13 +971,13 @@ impl CdpNode {
             &self.local_name,
             &self.node_value,
             self.child_node_count,
-            attributes.as_ref(),
-            attribute_namespaces.as_ref(),
+            self.attributes.as_deref(),
+            attribute_namespaces.as_deref(),
             self.document_url.as_deref(),
             self.base_url.as_deref(),
             self.xml_version.as_deref(),
-            children.as_ref(),
-            shadow_roots.as_ref(),
+            children.as_deref(),
+            shadow_roots.as_deref(),
             self.shadow_root_type.as_deref(),
             self.namespace_uri.as_deref(),
         )

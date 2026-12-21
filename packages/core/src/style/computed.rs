@@ -402,30 +402,26 @@ extern "C" {
     ) -> JsValue;
 }
 
-fn computed_props_to_js(props: &[CdpComputedProp]) -> JsValue {
-    let out = js_sys::Array::new_with_length(props.len() as u32);
-    for (i, prop) in props.iter().enumerate() {
-        out.set(
-            i as u32,
+fn computed_props_to_js(props: &[CdpComputedProp]) -> Vec<JsValue> {
+    props
+        .iter()
+        .map(|prop| {
             js_cdp_computed_prop(
                 &prop.name,
                 &prop.value,
                 prop.computed.as_deref(),
                 prop.unresolved.as_deref(),
-            ),
-        );
-    }
-    out.into()
+            )
+        })
+        .collect()
 }
 
 #[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "computedStylePseudo")]
-    pub fn computed_style_pseudo(&self, node_id: u32, pseudo: &str) -> JsValue {
-        match self.computed_pseudo_props(node_id, pseudo) {
-            Some(props) => computed_props_to_js(&props),
-            None => JsValue::NULL,
-        }
+    pub fn computed_style_pseudo(&self, node_id: u32, pseudo: &str) -> Option<Vec<JsValue>> {
+        self.computed_pseudo_props(node_id, pseudo)
+            .map(|props| computed_props_to_js(&props))
     }
 
     /// The pseudo-element's longhands, or an empty list when the pseudo does not
@@ -531,11 +527,9 @@ impl DomHandle {
     }
 
     #[wasm_bindgen(js_name = "computedStyle")]
-    pub fn computed_style(&self, node_id: u32) -> JsValue {
-        match self.computed_props(node_id) {
-            Some(props) => computed_props_to_js(&props),
-            None => JsValue::NULL,
-        }
+    pub fn computed_style(&self, node_id: u32) -> Option<Vec<JsValue>> {
+        self.computed_props(node_id)
+            .map(|props| computed_props_to_js(&props))
     }
 
     /// Every longhand's `getComputedStyle` entry; `None` while the document is borrowed.

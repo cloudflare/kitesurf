@@ -4,16 +4,527 @@ Date: Wed, 16 Dec 2026 07:23:03 +0000
 Subject: [PATCH] Emit plain JS object literals for object_literal imports
 
 ---
- src/js/mod.rs          | 255 +++++++++++++++++++++++++++++++++++++++++
- src/wit/mod.rs         |  29 +++--
- src/wit/nonstandard.rs |   7 ++
- 3 files changed, 284 insertions(+), 7 deletions(-)
+ src/js/binding.rs      |  74 ++++--
+ src/js/mod.rs          | 496 ++++++++++++++++++++++++++++++++++++-----
+ src/wit/mod.rs         |  29 ++-
+ src/wit/nonstandard.rs |   7 +
+ 4 files changed, 525 insertions(+), 81 deletions(-)
+
+diff --git a/src/js/binding.rs b/src/js/binding.rs
+index cdaf7e8..377aa7f 100644
+--- a/src/js/binding.rs
++++ b/src/js/binding.rs
+@@ -2762,7 +2762,7 @@ fn instruction(
+                 SeqValue::View => SeqValue::Copy,
+                 mode => *mode,
+             };
+-            let load = seq_value_expr(format!("{f}({ptr}, {len})"), kind, mode);
++            let load = seq_value_expr(js.cx, format!("{f}({ptr}, {len})"), kind, mode);
+             let i = js.tmp();
+             let free = js.cx.wasm_export_of(*free);
+             js.prelude(&format!("var v{i} = {load};"));
+@@ -2788,7 +2788,7 @@ fn instruction(
+                 SeqValue::View => SeqValue::Copy,
+                 mode => *mode,
+             };
+-            let load = seq_value_expr(format!("{f}({ptr}, {len})"), kind, mode);
++            let load = seq_value_expr(js.cx, format!("{f}({ptr}, {len})"), kind, mode);
+             let i = js.tmp();
+             let free = js.cx.wasm_export_of(*free);
+             let init = empty_vector_init(&len, *option_kind);
+@@ -2826,9 +2826,19 @@ fn instruction(
+             // loop and one view serves the whole buffer.
+             let view = js.local(format!("view{i}"));
+             let (fields, stride, align) = encoded_slice_layout(words)?;
++            let is_emscripten = js.cx.config.mode.emscripten();
++            if !is_emscripten {
++                js.cx.expose_array_helpers();
++            }
+             let reads = fields
+                 .iter()
+-                .map(|(offset, ty)| format!("{view}.get{ty}({p} + {offset}, true)"))
++                .map(|(offset, ty)| {
++                    if is_emscripten {
++                        format!("{view}.get{ty}({p} + {offset}, true)")
++                    } else {
++                        format!("__wbg_arrFnCall(__wbg_arrDvGet{ty}, {view}, {p} + {offset}, true)")
++                    }
++                })
+                 .collect::<Vec<_>>();
+             // Decode one element from its words with its own instructions,
+             // into the loop body.
+@@ -2853,17 +2863,32 @@ fn instruction(
+             } else {
+                 js.prelude(&format!("const {v} = [];"));
+             }
+-            js.prelude(&format!(
+-                "
+-                let {p} = {ptr};
+-                {coerce}
+-                const {view} = {memory};
+-                for (const {end} = {p} + {len} * {stride}; {p} < {end}; {p} += {stride}) {{
+-                {body}{v}.push({value});
+-                }}
+-                {free}({ptr}, {len} * {stride}, {align});
+-                "
+-            ));
++            if is_emscripten {
++                js.prelude(&format!(
++                    "
++                    let {p} = {ptr};
++                    {coerce}
++                    const {view} = {memory};
++                    for (const {end} = {p} + {len} * {stride}; {p} < {end}; {p} += {stride}) {{
++                    {body}{v}.push({value});
++                    }}
++                    {free}({ptr}, {len} * {stride}, {align});
++                    "
++                ));
++            } else {
++                let k = js.local(format!("k{i}"));
++                js.prelude(&format!(
++                    "
++                    let {p} = {ptr};
++                    {coerce}
++                    const {view} = {memory};
++                    for (let {k} = 0, {end} = {p} + {len} * {stride}; {p} < {end}; {p} += {stride}, {k}++) {{
++                    {body}__wbg_setIndex({v}, {k}, {value});
++                    }}
++                    {free}({ptr}, {len} * {stride}, {align});
++                    "
++                ));
++            }
+             if optional.is_some() {
+                 js.prelude("}");
+             }
+@@ -2960,7 +2985,8 @@ fn instruction(
+             let len = js.pop();
+             let ptr = js.pop();
+             let f = view_from_wasm(js, kind, *mem);
+-            js.push(seq_value_expr(format!("{f}({ptr}, {len})"), kind, *mode));
++            let expr = seq_value_expr(js.cx, format!("{f}({ptr}, {len})"), kind, *mode);
++            js.push(expr);
+         }
+
+         Instruction::OptionView {
+@@ -2972,7 +2998,7 @@ fn instruction(
+             let len = js.pop();
+             let ptr = js.pop();
+             let f = view_from_wasm(js, kind, *mem);
+-            let view = seq_value_expr(format!("{f}({ptr}, {len})"), kind, *mode);
++            let view = seq_value_expr(js.cx, format!("{f}({ptr}, {len})"), kind, *mode);
+             let empty = empty_vector_value(&len, *option_kind);
+             js.push(format!("{ptr} === 0 ? {empty} : {view}"));
+         }
+@@ -3107,12 +3133,24 @@ fn encoded_slice_layout(
+ /// The JS value for the vector `load` of `kind` per `mode`. Only typed kinds
+ /// load as a view of wasm memory; string and externref loaders already build
+ /// a fresh value, which no mode changes.
+-fn seq_value_expr(load: String, kind: &VectorKind, mode: SeqValue) -> String {
++fn seq_value_expr(
++    cx: &mut Context,
++    load: String,
++    kind: &VectorKind,
++    mode: SeqValue,
++) -> String {
+     match (kind, mode) {
+         (VectorKind::String | VectorKind::Externref | VectorKind::NamedExternref(_), _)
+         | (_, SeqValue::View) => load,
+         (_, SeqValue::Copy) => format!("{load}.slice()"),
+-        (_, SeqValue::Array) => format!("Array.from({load})"),
++        (_, SeqValue::Array) => {
++            if cx.config.mode.emscripten() {
++                format!("Array.from({load})")
++            } else {
++                cx.expose_array_helpers();
++                format!("__wbg_sliceToArray({load})")
++            }
++        }
+     }
+ }
 
 diff --git a/src/js/mod.rs b/src/js/mod.rs
-index cf0cd8a..678d9da 100644
+index f57d146..4023718 100644
 --- a/src/js/mod.rs
 +++ b/src/js/mod.rs
-@@ -6445,7 +6445,60 @@ addToLibrary({
+@@ -3782,6 +3782,48 @@ if (require('worker_threads').isMainThread) {{
+         ret
+     }
+
++    pub(crate) fn expose_array_helpers(&mut self) {
++        if matches!(self.config.mode, OutputMode::Emscripten) {
++            return;
++        }
++        self.intrinsic(
++            "__wbg_array_helpers".into(),
++            None,
++            "
++            const __wbg_arrDp = Object.defineProperty;
++            const __wbg_arrElemDesc = Object.assign(Object.create(null), {
++                value: undefined,
++                writable: true,
++                enumerable: true,
++                configurable: true,
++            });
++            const __wbg_arrFnCall = Function.prototype.call.bind(Function.prototype.call);
++            const __wbg_arrTaProto = Object.getPrototypeOf(Uint8Array.prototype);
++            const __wbg_arrTaLen = Object.getOwnPropertyDescriptor(__wbg_arrTaProto, 'length').get;
++            const __wbg_arrMemBuf = Object.getOwnPropertyDescriptor(WebAssembly.Memory.prototype, 'buffer').get;
++            const __wbg_arrDvGetInt32 = DataView.prototype.getInt32;
++            const __wbg_arrDvGetUint32 = DataView.prototype.getUint32;
++            const __wbg_arrDvGetFloat32 = DataView.prototype.getFloat32;
++            const __wbg_arrDvGetFloat64 = DataView.prototype.getFloat64;
++            const __wbg_arrDvGetBigInt64 = DataView.prototype.getBigInt64;
++            const __wbg_arrDvGetU32 = __wbg_arrDvGetUint32;
++            const __wbg_arrTableGet = WebAssembly.Table.prototype.get;
++            function __wbg_setIndex(arr, i, v) {
++                __wbg_arrElemDesc.value = v;
++                __wbg_arrDp(arr, i, __wbg_arrElemDesc);
++            }
++            function __wbg_sliceToArray(view) {
++                const n = __wbg_arrFnCall(__wbg_arrTaLen, view);
++                const out = [];
++                for (let i = 0; i < n; i++) __wbg_setIndex(out, i, view[i]);
++                return out;
++            }
++            "
++            .into(),
++            &[],
++        );
++    }
++
+     fn expose_get_array_js_value_from_wasm(&mut self, memory: MemoryId) -> MemView {
+         let mem: MemView = self.expose_dataview_memory(memory);
+         let ret = MemView {
+@@ -3789,6 +3831,9 @@ if (require('worker_threads').isMainThread) {{
+             num: mem.num,
+         };
+         let is_emscripten = self.config.mode.emscripten();
++        if !is_emscripten {
++            self.expose_array_helpers();
++        }
+         // Emscripten exposes the DataView heap as the global `HEAP_DATA_VIEW`;
+         // other targets emit a per-instance cache function (`getDataViewMemory0()`).
+         let mem_access = if is_emscripten {
+@@ -3803,12 +3848,9 @@ if (require('worker_threads').isMainThread) {{
+                 let drop = self.export_name_of(drop);
+                 let drop = self.wasm_export_ref(&drop);
+                 let ptr_fixup = self.coerce_ptr_assign("ptr");
+-                self.intrinsic(
+-                    ret.to_string().into(),
+-                    None,
+-                    {
+-                        format!(
+-                            "
++                let body = if is_emscripten {
++                    format!(
++                        "
+                         function {ret}(ptr, len) {{
+                             {ptr_fixup}
+                             const mem = {mem_access};
+@@ -3820,21 +3862,31 @@ if (require('worker_threads').isMainThread) {{
+                             return result;
+                         }}
+                         ",
+-                        )
+-                        .into()
+-                    },
+-                    &["HEAP_DATA_VIEW"],
+-                );
++                    )
++                } else {
++                    format!(
++                        "
++                        function {ret}(ptr, len) {{
++                            {ptr_fixup}
++                            const mem = {mem_access};
++                            const result = [];
++                            for (let i = ptr, k = 0; i < ptr + 4 * len; i += 4, k++) {{
++                                __wbg_setIndex(result, k, __wbg_arrFnCall(__wbg_arrTableGet, {table}, __wbg_arrFnCall(__wbg_arrDvGetU32, mem, i, true)));
++                            }}
++                            {drop}(ptr, len);
++                            return result;
++                        }}
++                        ",
++                    )
++                };
++                self.intrinsic(ret.to_string().into(), None, body.into(), &["HEAP_DATA_VIEW"]);
+             }
+             _ => {
+                 self.expose_take_object();
+                 let ptr_fixup = self.coerce_ptr_assign("ptr");
+-                self.intrinsic(
+-                    ret.to_string().into(),
+-                    None,
+-                    {
+-                        format!(
+-                            "
++                let body = if is_emscripten {
++                    format!(
++                        "
+                         function {ret}(ptr, len) {{
+                             {ptr_fixup}
+                             const mem = {mem_access};
+@@ -3845,9 +3897,26 @@ if (require('worker_threads').isMainThread) {{
+                             return result;
+                         }}
+                         ",
+-                        )
+-                        .into()
+-                    },
++                    )
++                } else {
++                    format!(
++                        "
++                        function {ret}(ptr, len) {{
++                            {ptr_fixup}
++                            const mem = {mem_access};
++                            const result = [];
++                            for (let i = ptr, k = 0; i < ptr + 4 * len; i += 4, k++) {{
++                                __wbg_setIndex(result, k, takeObject(__wbg_arrFnCall(__wbg_arrDvGetU32, mem, i, true)));
++                            }}
++                            return result;
++                        }}
++                        ",
++                    )
++                };
++                self.intrinsic(
++                    ret.to_string().into(),
++                    None,
++                    body.into(),
+                     &["takeObject", "HEAP_DATA_VIEW"],
+                 );
+             }
+@@ -3864,6 +3933,9 @@ if (require('worker_threads').isMainThread) {{
+             num: mem.num,
+         };
+         let is_emscripten = self.config.mode.emscripten();
++        if !is_emscripten {
++            self.expose_array_helpers();
++        }
+         let mem_access = if is_emscripten {
+             mem.name.to_string()
+         } else {
+@@ -3874,12 +3946,9 @@ if (require('worker_threads').isMainThread) {{
+                 let table = self.export_name_of(table);
+                 let table = self.wasm_export_ref(&table);
+                 let ptr_fixup = self.coerce_ptr_assign("ptr");
+-                self.intrinsic(
+-                    ret.to_string().into(),
+-                    None,
+-                    {
+-                        format!(
+-                            "
++                let body = if is_emscripten {
++                    format!(
++                        "
+                         function {ret}(ptr, len) {{
+                             {ptr_fixup}
+                             const mem = {mem_access};
+@@ -3890,21 +3959,30 @@ if (require('worker_threads').isMainThread) {{
+                             return result;
+                         }}
+                         ",
+-                        )
+-                        .into()
+-                    },
+-                    &["HEAP_DATA_VIEW"],
+-                );
++                    )
++                } else {
++                    format!(
++                        "
++                        function {ret}(ptr, len) {{
++                            {ptr_fixup}
++                            const mem = {mem_access};
++                            const result = [];
++                            for (let i = ptr, k = 0; i < ptr + 4 * len; i += 4, k++) {{
++                                __wbg_setIndex(result, k, __wbg_arrFnCall(__wbg_arrTableGet, {table}, __wbg_arrFnCall(__wbg_arrDvGetU32, mem, i, true)));
++                            }}
++                            return result;
++                        }}
++                        ",
++                    )
++                };
++                self.intrinsic(ret.to_string().into(), None, body.into(), &["HEAP_DATA_VIEW"]);
+             }
+             _ => {
+                 self.expose_get_object();
+                 let ptr_fixup = self.coerce_ptr_assign("ptr");
+-                self.intrinsic(
+-                    ret.to_string().into(),
+-                    None,
+-                    {
+-                        format!(
+-                            "
++                let body = if is_emscripten {
++                    format!(
++                        "
+                         function {ret}(ptr, len) {{
+                             {ptr_fixup}
+                             const mem = {mem_access};
+@@ -3915,9 +3993,26 @@ if (require('worker_threads').isMainThread) {{
+                             return result;
+                         }}
+                         ",
+-                        )
+-                        .into()
+-                    },
++                    )
++                } else {
++                    format!(
++                        "
++                        function {ret}(ptr, len) {{
++                            {ptr_fixup}
++                            const mem = {mem_access};
++                            const result = [];
++                            for (let i = ptr, k = 0; i < ptr + 4 * len; i += 4, k++) {{
++                                __wbg_setIndex(result, k, getObject(__wbg_arrFnCall(__wbg_arrDvGetU32, mem, i, true)));
++                            }}
++                            return result;
++                        }}
++                        ",
++                    )
++                };
++                self.intrinsic(
++                    ret.to_string().into(),
++                    None,
++                    body.into(),
+                     &["getObject", "HEAP_DATA_VIEW"],
+                 );
+             }
+@@ -3927,67 +4022,101 @@ if (require('worker_threads').isMainThread) {{
+
+     fn expose_get_array_i8_from_wasm(&mut self, memory: MemoryId) -> MemView {
+         let view = self.expose_int8_memory(memory);
+-        self.arrayget("getArrayI8FromWasm", view, 1)
++        self.arrayget("getArrayI8FromWasm", view, 1, "Int8Array", memory)
+     }
+
+     fn expose_get_array_u8_from_wasm(&mut self, memory: MemoryId) -> MemView {
+         let view = self.expose_uint8_memory(memory);
+-        self.arrayget("getArrayU8FromWasm", view, 1)
++        self.arrayget("getArrayU8FromWasm", view, 1, "Uint8Array", memory)
+     }
+
+     fn expose_get_clamped_array_u8_from_wasm(&mut self, memory: MemoryId) -> MemView {
+         let view = self.expose_clamped_uint8_memory(memory);
+-        self.arrayget("getClampedArrayU8FromWasm", view, 1)
++        self.arrayget("getClampedArrayU8FromWasm", view, 1, "Uint8ClampedArray", memory)
+     }
+
+     fn expose_get_array_i16_from_wasm(&mut self, memory: MemoryId) -> MemView {
+         let view = self.expose_int16_memory(memory);
+-        self.arrayget("getArrayI16FromWasm", view, 2)
++        self.arrayget("getArrayI16FromWasm", view, 2, "Int16Array", memory)
+     }
+
+     fn expose_get_array_u16_from_wasm(&mut self, memory: MemoryId) -> MemView {
+         let view = self.expose_uint16_memory(memory);
+-        self.arrayget("getArrayU16FromWasm", view, 2)
++        self.arrayget("getArrayU16FromWasm", view, 2, "Uint16Array", memory)
+     }
+
+     fn expose_get_array_i32_from_wasm(&mut self, memory: MemoryId) -> MemView {
+         let view = self.expose_int32_memory(memory);
+-        self.arrayget("getArrayI32FromWasm", view, 4)
++        self.arrayget("getArrayI32FromWasm", view, 4, "Int32Array", memory)
+     }
+
+     fn expose_get_array_u32_from_wasm(&mut self, memory: MemoryId) -> MemView {
+         let view = self.expose_uint32_memory(memory);
+-        self.arrayget("getArrayU32FromWasm", view, 4)
++        self.arrayget("getArrayU32FromWasm", view, 4, "Uint32Array", memory)
+     }
+
+     fn expose_get_array_i64_from_wasm(&mut self, memory: MemoryId) -> MemView {
+         let view = self.expose_int64_memory(memory);
+-        self.arrayget("getArrayI64FromWasm", view, 8)
++        self.arrayget("getArrayI64FromWasm", view, 8, "BigInt64Array", memory)
+     }
+
+     fn expose_get_array_u64_from_wasm(&mut self, memory: MemoryId) -> MemView {
+         let view = self.expose_uint64_memory(memory);
+-        self.arrayget("getArrayU64FromWasm", view, 8)
++        self.arrayget("getArrayU64FromWasm", view, 8, "BigUint64Array", memory)
+     }
+
+     fn expose_get_array_f32_from_wasm(&mut self, memory: MemoryId) -> MemView {
+         let view = self.expose_f32_memory(memory);
+-        self.arrayget("getArrayF32FromWasm", view, 4)
++        self.arrayget("getArrayF32FromWasm", view, 4, "Float32Array", memory)
+     }
+
+     fn expose_get_array_f64_from_wasm(&mut self, memory: MemoryId) -> MemView {
+         let view = self.expose_f64_memory(memory);
+-        self.arrayget("getArrayF64FromWasm", view, 8)
++        self.arrayget("getArrayF64FromWasm", view, 8, "Float64Array", memory)
+     }
+
+-    fn arrayget(&mut self, name: &'static str, view: MemView, size: usize) -> MemView {
++    fn arrayget(
++        &mut self,
++        name: &'static str,
++        view: MemView,
++        size: usize,
++        ctor: &'static str,
++        memory: MemoryId,
++    ) -> MemView {
+         let ret = MemView {
+             name: name.into(),
+             num: view.num,
+         };
+-        let heap_view = view.access(self.config.mode.emscripten());
+         let ptr_fixup = self.coerce_ptr_assign("ptr");
+-        let view_name = view.name.to_string();
++        if self.config.mode.emscripten() {
++            let heap_view = view.access(true);
++            let view_name = view.name.to_string();
++            self.intrinsic(
++                name.into(),
++                Some(&ret.to_string()),
++                format!(
++                    "
++                function {ret}(ptr, len) {{
++                    {ptr_fixup}
++                    return {heap_view}.subarray(ptr / {size}, ptr / {size} + len);
++                }}
++                ",
++                )
++                .into(),
++                &[&view_name],
++            );
++            return ret;
++        }
++        self.expose_array_helpers();
++        let ctor_var = format!("__wbg_ctor_{ctor}");
++        self.intrinsic(
++            ctor_var.clone().into(),
++            None,
++            format!("const {ctor_var} = {ctor};\n").into(),
++            &[],
++        );
++        let mem = self.export_name_of(memory);
++        let mem = self.wasm_export_ref(&mem);
+         self.intrinsic(
+             name.into(),
+             Some(&ret.to_string()),
+@@ -3995,12 +4124,12 @@ if (require('worker_threads').isMainThread) {{
+                 "
+                 function {ret}(ptr, len) {{
+                     {ptr_fixup}
+-                    return {heap_view}.subarray(ptr / {size}, ptr / {size} + len);
++                    return new {ctor_var}(__wbg_arrFnCall(__wbg_arrMemBuf, {mem}), ptr, len);
+                 }}
+                 ",
+             )
+             .into(),
+-            &[&view_name],
++            &[],
+         );
+         ret
+     }
+@@ -6487,7 +6616,60 @@ addToLibrary({
                  let identifier = self.require_class_unwrap(class);
                  Ok(format!("{identifier}.__unwrap({})", args[0]))
              }
@@ -74,7 +585,7 @@ index cf0cd8a..678d9da 100644
      }
 
      /// Same as `invoke_import` above, except more specialized and only used for
-@@ -8214,6 +8267,208 @@ fn emscripten_mangle(name: &str) -> String {
+@@ -8359,6 +8541,208 @@ fn emscripten_mangle(name: &str) -> String {
      }
  }
 

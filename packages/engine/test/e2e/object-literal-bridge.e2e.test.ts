@@ -83,13 +83,27 @@ test("object_literal results ignore Object.prototype setters and omit unset opti
       const hits = [];
       const poisoned = [];
       const define = Object.defineProperty;
+      const recordHit = (key) => {
+        const d = Object.create(null);
+        d.value = key;
+        d.writable = true;
+        d.enumerable = true;
+        d.configurable = true;
+        define(hits, hits.length, d);
+      };
       const poisonKey = (key, extra) => {
         const desc = Object.create(null);
         desc.configurable = true;
-        desc.set = () => { hits.push(key); };
+        desc.set = () => { recordHit(key); };
         if (extra) desc.get = () => extra;
         define(Object.prototype, key, desc);
-        poisoned.push(key);
+        define(poisoned, poisoned.length, {
+          __proto__: null,
+          value: key,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
       };
       globalThis.poisonTarget = {};
       globalThis.installDescriptorPoison = () => {
@@ -99,12 +113,24 @@ test("object_literal results ignore Object.prototype setters and omit unset opti
       globalThis.installFieldPoison = () => {
         for (const key of [
           "attributes", "attributeNamespaces", "children", "childNodeCount",
-          "name", "x", "y", "width", "height",
+          "name", "x", "y", "width", "height", "0", "1",
         ]) {
           poisonKey(key);
         }
+        const origArrayFrom = Array.from;
+        Array.from = function (...args) {
+          recordHit("Array.from");
+          return origArrayFrom.apply(this, args);
+        };
+        globalThis._restoreArray = () => {
+          Array.from = origArrayFrom;
+        };
       };
       globalThis.clearPoison = () => {
+        if (globalThis._restoreArray) {
+          globalThis._restoreArray();
+          globalThis._restoreArray = null;
+        }
         while (poisoned.length) delete Object.prototype[poisoned.pop()];
       };
       globalThis.poisonHits = () => hits.slice();
@@ -163,6 +189,16 @@ test("object_literal results ignore Object.prototype setters and omit unset opti
       nodeId: box!.nodeId,
     })) as { computedStyle: Array<{ name: string; value: string }> };
     expect(computedStyle.find((p) => p.name === "color")?.value).toBe("rgb(1, 2, 3)");
+
+    const { attributes } = (await session.send("DOM.getAttributes", {
+      nodeId: box!.nodeId,
+    })) as { attributes: string[] };
+    expect(attributes).toEqual(["id", "box"]);
+
+    const { quads } = (await session.send("DOM.getContentQuads", {
+      nodeId: box!.nodeId,
+    })) as { quads: number[][] };
+    expect(quads.length).toBeGreaterThan(0);
   } finally {
     await session.detach();
   }

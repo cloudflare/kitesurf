@@ -1670,17 +1670,17 @@ impl DomHandle {
 
     /// Per-line content rects for `DOM.getContentQuads`: one rect per line box
     /// for an inline node, and the single border box otherwise.
-    #[wasm_bindgen(js_name = "getContentRects", unchecked_return_type = "KsLayoutRect[]")]
-    pub fn get_content_rects(&self, node_id: u32) -> JsValue {
+    #[wasm_bindgen(
+        js_name = "getContentRects",
+        unchecked_return_type = "KsLayoutRect[] | undefined"
+    )]
+    pub fn get_content_rects(&self, node_id: u32) -> Option<Vec<JsValue>> {
         if self.layout_mode.get() == LayoutMode::Off {
-            return js_sys::Array::new().into();
+            return Some(Vec::new());
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return JsValue::NULL,
-        };
+        let doc = self.doc.try_borrow().ok()?;
         let rects = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let Some(node) = internal_id.and_then(|id| doc.get_node(id)) else {
                 return Vec::new();
@@ -1695,11 +1695,7 @@ impl DomHandle {
                 .unwrap_or_else(|| vec![bounding_rect_for_node(&doc, node)])
         }))
         .unwrap_or_default();
-        let out = js_sys::Array::new_with_length(rects.len() as u32);
-        for (i, rect) in rects.iter().enumerate() {
-            out.set(i as u32, rect.to_js());
-        }
-        out.into()
+        Some(rects.iter().map(Rect::to_js).collect())
     }
 
     /// ResizeObserver's two boxes in one call: `[contentWidth, contentHeight, borderWidth,
