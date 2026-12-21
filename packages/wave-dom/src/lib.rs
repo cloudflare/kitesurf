@@ -290,6 +290,7 @@ pub(crate) struct RareDocumentData {
     pub selectedcontent_elements: u32,
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
+    pub has_attr_content: bool,
     pub document_selector_flags: usize,
     pub fragment_scratch: Option<NodeId>,
     pub clonable_shadow_roots: FxHashSet<NodeId>,
@@ -331,6 +332,7 @@ impl Default for RareDocumentData {
             selectedcontent_elements: 0,
             has_has_selector: false,
             has_sibling_selector: false,
+            has_attr_content: false,
             document_selector_flags: 0,
             fragment_scratch: None,
             clonable_shadow_roots: FxHashSet::default(),
@@ -810,7 +812,8 @@ impl Document {
         let found = self.find_first_base_href_entry();
         let resolved = found
             .as_ref()
-            .and_then(|(_, href)| original.join(href).ok());
+            .and_then(|(_, href)| original.join(href).ok())
+            .filter(|url| !matches!(url.scheme(), "data" | "javascript"));
         let first_id = found.as_ref().map(|(id, _)| *id);
         let old_first = self.rare_doc.as_ref().and_then(|rare| rare.first_base_href);
         if let Some(rare) = self.rare_doc.as_mut() {
@@ -1305,6 +1308,7 @@ impl Document {
         }
         let shadow_idx = self.shadows.alloc(ShadowRootData::new(host, mode));
         let mut links = TreeLinks::new(NodeKind::ShadowRoot);
+        links.parent = Some(host);
         links.payload_idx = shadow_idx;
         let shadow_id = self.alloc_node(links);
         if let Some(el) = self.elements.get_mut(host_payload) {
@@ -1333,7 +1337,16 @@ impl Document {
         }
     }
 
+    fn is_template_contents(&self, node: NodeId) -> bool {
+        self.rare_doc
+            .as_ref()
+            .is_some_and(|rare| rare.template_owners.contains_key(&node))
+    }
+
     fn next_ancestor_for_dirty(&self, node: NodeId) -> Option<NodeId> {
+        if self.is_template_contents(node) {
+            return None;
+        }
         let links = self.links(node)?;
         if let Some(parent) = links.parent {
             return Some(parent);
@@ -2039,6 +2052,34 @@ impl Document {
             .is_some_and(|rare| rare.has_sibling_selector)
     }
 
+    #[inline]
+    fn has_attr_content(&self) -> bool {
+        self.rare_doc
+            .as_ref()
+            .is_some_and(|rare| rare.has_attr_content)
+    }
+
+    fn note_stylesheet_attr_content(&mut self, css: &str) {
+        if stylesheet_has_attr_content(css) {
+            self.rare_doc_mut().has_attr_content = true;
+        }
+    }
+
+    fn attr_affects_generated_content(
+        &self,
+        node: NodeId,
+        local: &LocalName,
+        ns: NamespaceId,
+    ) -> bool {
+        if ns != NamespaceId::None {
+            return self.has_attr_content();
+        }
+        (*local == local_name!("value") && self.is_html_tag(node, "li"))
+            || ((*local == local_name!("start") || *local == local_name!("reversed"))
+                && self.is_html_tag(node, "ol"))
+            || self.has_attr_content()
+    }
+
     /// Borrow the text slice of a Text or Comment node.
     #[inline]
     pub fn text(&self, node: NodeId) -> Option<&str> {
@@ -2364,6 +2405,7 @@ impl Document {
                 .element(node)
                 .is_some_and(|el| el.has_attr(&self.attr_pool, &local));
         let affects_slots = is_slot_attr(&local, ns);
+        let affects_generated_content = self.attr_affects_generated_content(node, &local, ns);
         let updates_style_sheet = ns == NamespaceId::None
             && (local == local_name!("media") || local == local_name!("type"));
         {
@@ -2411,6 +2453,9 @@ impl Document {
         if is_base_href {
             self.maybe_refresh_base_after_href_change(node);
         }
+        if affects_generated_content {
+            self.mark_preserve_damage();
+        }
         self.damage.insert(
             Damage::STYLE
                 | Damage::CONSTRUCT_BOX
@@ -2418,6 +2463,11 @@ impl Document {
                 | Damage::PAINT
                 | if affects_slots {
                     Damage::SLOTS
+                } else {
+                    Damage::NONE
+                }
+                | if affects_generated_content {
+                    Damage::COUNTERS
                 } else {
                     Damage::NONE
                 },
@@ -2493,6 +2543,7 @@ impl Document {
             && local == &local_name!("selected")
             && self.is_html_tag(node, "option");
         let affects_slots = is_slot_attr(local, ns);
+        let affects_generated_content = self.attr_affects_generated_content(node, local, ns);
         let removed = {
             let Some(el) = self.elements.get_mut(idx) else {
                 return false;
@@ -2534,6 +2585,9 @@ impl Document {
         }
         if is_base_href {
             self.maybe_refresh_base_after_href_change(node);
+        }
+        if affects_generated_content {
+            self.mark_preserve_damage();
         }
         self.damage.insert(Damage::ALL);
         if ns == NamespaceId::None
@@ -2984,17 +3038,13 @@ impl Document {
         if !self.is_html_tag(node, "input") {
             return false;
         }
-        let input_type = self.attr(node, &local_name!("type"));
-        if !input_type_matches(input_type, "checkbox") && !input_type_matches(input_type, "radio") {
-            return false;
-        }
         let Some(state) = self.ensure_form_control_state(node) else {
             return false;
         };
         match state {
             FormControlState::Checkbox { checked: live, .. } => *live = checked,
             FormControlState::Radio { checked: live } => *live = checked,
-            _ => return false,
+            _ => {}
         }
         self.refresh_form_control_state(node);
         true
@@ -3972,6 +4022,7 @@ impl Document {
 
     /// Parse and append an author CSS stylesheet into Stylo.
     pub fn add_author_stylesheet(&mut self, css: &str) {
+        self.note_stylesheet_attr_content(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
         let arc = self.build_stylesheet(css, None);
         let guard = self.shared_lock.read();
@@ -4067,6 +4118,7 @@ impl Document {
         media: Option<&str>,
         index: usize,
     ) -> bool {
+        self.note_stylesheet_attr_content(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
         let arc = self.build_stylesheet(css, media);
         let insert_at = index.min(self.author_stylesheets.len());
@@ -4143,6 +4195,7 @@ impl Document {
         let Some(payload) = self.shadow_payload_idx(shadow_root) else {
             return;
         };
+        self.note_stylesheet_attr_content(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
         let sheet = DocumentStyleSheet(self.build_stylesheet(css, None));
         let guard = self.shared_lock.read();
@@ -4346,6 +4399,15 @@ impl Document {
             if id == self.root {
                 return true;
             }
+            if self.is_template_contents(id) {
+                return false;
+            }
+            if self
+                .links(id)
+                .is_some_and(|links| links.kind == NodeKind::ShadowRoot)
+            {
+                return false;
+            }
             current = self.links(id).and_then(|links| links.parent);
         }
         false
@@ -4412,6 +4474,7 @@ impl Document {
         };
         let media = self.attr(node, &local_name!("media")).map(str::to_owned);
         let css = self.collect_element_text(node);
+        self.note_stylesheet_attr_content(&css);
         let containing_shadow = self.containing_shadow_root_for(node);
         if let Some(shadow) = containing_shadow {
             let removed = self.remove_shadow_sheet_for_node(shadow, node);
@@ -4479,6 +4542,7 @@ impl Document {
         let Some(payload) = self.shadow_payload_idx(shadow) else {
             return false;
         };
+        self.note_stylesheet_attr_content(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
         let sheet = DocumentStyleSheet(self.build_stylesheet(css, media));
         let len = self
@@ -4591,7 +4655,9 @@ impl Document {
             let Some(links) = self.links(id) else {
                 break;
             };
-            current = if let Some(parent_id) = links.parent {
+            current = if let Some(&slot) = self.assigned_slot.get(&id) {
+                Some(slot)
+            } else if let Some(parent_id) = links.parent {
                 Some(parent_id)
             } else if links.kind == NodeKind::ShadowRoot {
                 self.shadow_root_data(id).map(|data| data.host)
@@ -5685,11 +5751,26 @@ impl Document {
                     rare.template_owners.remove(&old);
                 }
             }
+            if self.links(old).is_some_and(|links| {
+                links.kind == NodeKind::Document && links.parent == Some(template)
+            }) {
+                if let Some(links) = self.links_mut(old) {
+                    links.parent = None;
+                }
+            }
         }
         if let Some(el) = self.element_mut(template) {
             el.ensure_rare().template_contents = contents;
         }
         if let Some(contents) = contents {
+            if self
+                .links(contents)
+                .is_some_and(|links| links.kind == NodeKind::Document)
+            {
+                if let Some(links) = self.links_mut(contents) {
+                    links.parent = Some(template);
+                }
+            }
             self.rare_doc_mut()
                 .template_owners
                 .insert(contents, template);
@@ -5941,6 +6022,12 @@ impl Document {
 
 fn is_slot_attr(local: &LocalName, ns: NamespaceId) -> bool {
     ns == NamespaceId::None && (local == &local_name!("slot") || local == &local_name!("name"))
+}
+
+fn stylesheet_has_attr_content(css: &str) -> bool {
+    css.as_bytes()
+        .windows(5)
+        .any(|window| window.eq_ignore_ascii_case(b"attr("))
 }
 
 fn stylesheet_selector_features(css: &str) -> (bool, bool) {

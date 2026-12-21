@@ -80,7 +80,9 @@ thread_local! {
     static RESTYLED_LAYOUT_DIRTY: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
     static RESTYLE_LAYOUT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static RESTYLE_CONSTRUCT_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static RESTYLE_COUNTERS_CHANGED: Cell<bool> = const { Cell::new(false) };
     static RESTYLE_PAINT_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static QUERY_TEMPLATE_CONTENTS: Cell<bool> = const { Cell::new(false) };
     static BACKGROUND_ATTACHMENT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static SIZE_CONTAINER_NODES: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
     static AUTO_DIR_CACHE: RefCell<FxHashMap<NodeId, Option<&'static str>>> =
@@ -1065,7 +1067,22 @@ impl<'a> TNode for WaveNode<'a> {
     type ConcreteDocument = WaveNode<'a>;
     type ConcreteShadowRoot = WaveNode<'a>;
     #[inline] fn parent_node(&self) -> Option<Self> { self.link(|l| l.parent) }
-    #[inline] fn first_child(&self) -> Option<Self> { self.link(|l| l.first_child) }
+    #[inline] fn first_child(&self) -> Option<Self> {
+        if QUERY_TEMPLATE_CONTENTS.with(|flag| flag.get()) && self.doc().scripting() {
+            if let Some(el) = self.element() {
+                if el.ns.is_html() && &*el.local_name == "template" {
+                    if let Some(contents) = el.template_contents() {
+                        return self
+                            .doc()
+                            .links(contents)
+                            .and_then(|links| links.first_child)
+                            .map(|id| self.node(id));
+                    }
+                }
+            }
+        }
+        self.link(|l| l.first_child)
+    }
     #[inline] fn last_child(&self) -> Option<Self> { self.doc().last_child(self.node_id()).map(|id| self.node(id)) }
     #[inline] fn prev_sibling(&self) -> Option<Self> { self.doc().prev_sibling(self.node_id()).map(|id| self.node(id)) }
     #[inline] fn next_sibling(&self) -> Option<Self> { self.link(|l| l.next_sibling) }
@@ -1297,6 +1314,16 @@ impl<'doc> TElement for WaveNode<'doc> {
         let Some(el) = self.element() else {
             return LayoutIterator(TraversalChildren { doc, next: None, assigned: None });
         };
+        if QUERY_TEMPLATE_CONTENTS.with(|flag| flag.get())
+            && doc.scripting()
+            && el.ns.is_html()
+            && &*el.local_name == "template"
+        {
+            if let Some(contents) = el.template_contents() {
+                let next = doc.links(contents).and_then(|links| links.first_child);
+                return LayoutIterator(TraversalChildren { doc, next, assigned: None });
+            }
+        }
         if !doc.has_shadow_roots() && doc.slot_assignments.is_empty() {
             let next = doc.links(self.node_id()).and_then(|links| links.first_child);
             return LayoutIterator(TraversalChildren { doc, next, assigned: None });
@@ -1590,6 +1617,23 @@ impl<'doc> TElement for WaveNode<'doc> {
     }
 }
 
+fn pseudo_style_needs_rebuild(
+    old: Option<&ServoArc<ComputedValues>>,
+    new: Option<&ServoArc<ComputedValues>>,
+) -> bool {
+    match (old, new) {
+        (None, None) => false,
+        (Some(old), Some(new)) => {
+            *old.get_box().get_display() != *new.get_box().get_display()
+                || !old.content_equals(new)
+                || !old.counter_reset_equals(new)
+                || !old.counter_increment_equals(new)
+                || !old.counter_set_equals(new)
+        }
+        _ => true,
+    }
+}
+
 struct NoPainters;
 
 impl RegisteredSpeculativePainters for NoPainters {
@@ -1618,19 +1662,20 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let Some(element) = node.as_element() else {
             return;
         };
-        let (had_style, old_display, old_position, old_float, old_fixed_bg) =
+        let (old_styles, had_style, old_display, old_position, old_float, old_fixed_bg) =
             match element.borrow_data() {
-                Some(data) => match data.styles.get_primary() {
-                    Some(style) => (
-                        true,
-                        Some(*style.get_box().get_display()),
-                        Some(*style.get_box().get_position()),
-                        Some(*style.get_box().get_float()),
-                        has_fixed_background_attachment(style),
-                    ),
-                    None => (false, None, None, None, false),
-                },
-                None => (false, None, None, None, false),
+                Some(data) => {
+                    let old_styles = data.styles.clone();
+                    let primary = old_styles.get_primary();
+                    let had_style = primary.is_some();
+                    let display = primary.map(|style| *style.get_box().get_display());
+                    let position = primary.map(|style| *style.get_box().get_position());
+                    let float = primary.map(|style| *style.get_box().get_float());
+                    let fixed_bg =
+                        primary.is_some_and(|style| has_fixed_background_attachment(style));
+                    (old_styles, had_style, display, position, float, fixed_bg)
+                }
+                None => (Default::default(), false, None, None, None, false),
             };
         // SAFETY: the single-threaded traversal owns exclusive access to each node.
         let mut data = unsafe { element.ensure_data() };
@@ -1648,10 +1693,29 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
                 .get_container_type()
                 .is_size_container_type()
         });
+        let counters_changed = match (old_styles.get_primary(), primary) {
+            (Some(old), Some(new)) => {
+                !old.content_equals(new)
+                    || !old.counter_reset_equals(new)
+                    || !old.counter_increment_equals(new)
+                    || !old.counter_set_equals(new)
+            }
+            _ => false,
+        };
+        let pseudo_changed = [PseudoElement::Before, PseudoElement::After]
+            .iter()
+            .any(|pseudo| {
+                pseudo_style_needs_rebuild(
+                    old_styles.pseudos.get(pseudo),
+                    data.styles.pseudos.get(pseudo),
+                )
+            });
         let construct_changed = !had_style
             || old_display != new_display
             || old_position != new_position
-            || old_float != new_float;
+            || old_float != new_float
+            || counters_changed
+            || pseudo_changed;
         let paint_changed = bits != 0 || !had_style || old_fixed_bg != new_fixed_bg;
         let node_id = element.node_id();
         data.clear_restyle_flags_and_damage();
@@ -1662,6 +1726,9 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         }
         if construct_changed {
             RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(true));
+        }
+        if counters_changed {
+            RESTYLE_COUNTERS_CHANGED.with(|flag| flag.set(true));
         }
         if paint_changed {
             RESTYLE_PAINT_CHANGED.with(|flag| flag.set(true));
@@ -1788,6 +1855,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().clear());
     RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(false));
     RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(false));
+    RESTYLE_COUNTERS_CHANGED.with(|flag| flag.set(false));
     RESTYLE_PAINT_CHANGED.with(|flag| flag.set(false));
     BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.set(false));
     SIZE_CONTAINER_NODES.with(|nodes| nodes.borrow_mut().clear());
@@ -1796,6 +1864,15 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     let prior_damage = doc.take_damage();
     let preserve_damage = doc.take_preserve_damage();
     let full_restyle = doc.full_restyle_needed;
+    let had_dirty_styles = root_id.is_some_and(|id| {
+        doc.links(id).is_some_and(|links| {
+            links.flags
+                & (NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | crate::NODE_STYLE_SUBTREE_DIRTY)
+                != 0
+        })
+    });
+    let animation_only =
+        prior_damage.is_empty() && !preserve_damage && !full_restyle && !had_dirty_styles;
     let sets = doc.animations().sets.clone();
     {
         let mut sets = sets.write();
@@ -1916,6 +1993,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         doc.clear_all_layout_dirty();
     }
     let any_construct = RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.replace(false));
+    let any_counters = RESTYLE_COUNTERS_CHANGED.with(|flag| flag.replace(false));
     let any_paint = RESTYLE_PAINT_CHANGED.with(|flag| flag.replace(false));
     let bg_changed = BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.replace(false));
     let containers = SIZE_CONTAINER_NODES.with(|nodes| std::mem::take(&mut *nodes.borrow_mut()));
@@ -1956,20 +2034,22 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     if should_traverse && !preserve_damage {
         remaining.remove(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::COUNTERS | Damage::SLOTS);
     }
-    if any_construct || (preserve_damage && prior_damage.contains(Damage::CONSTRUCT_BOX)) {
-        remaining.insert(Damage::CONSTRUCT_BOX);
-    }
-    if any_layout || (preserve_damage && prior_damage.contains(Damage::LAYOUT)) {
-        remaining.insert(Damage::LAYOUT);
-    }
-    if preserve_damage && prior_damage.contains(Damage::COUNTERS) {
-        remaining.insert(Damage::COUNTERS);
-    }
-    if preserve_damage && prior_damage.contains(Damage::SLOTS) {
-        remaining.insert(Damage::SLOTS);
-    }
-    if any_paint || prior_damage.contains(Damage::PAINT) {
-        remaining.insert(Damage::PAINT);
+    if !animation_only {
+        if any_construct || (preserve_damage && prior_damage.contains(Damage::CONSTRUCT_BOX)) {
+            remaining.insert(Damage::CONSTRUCT_BOX);
+        }
+        if any_layout || (preserve_damage && prior_damage.contains(Damage::LAYOUT)) {
+            remaining.insert(Damage::LAYOUT);
+        }
+        if any_counters || (preserve_damage && prior_damage.contains(Damage::COUNTERS)) {
+            remaining.insert(Damage::COUNTERS);
+        }
+        if preserve_damage && prior_damage.contains(Damage::SLOTS) {
+            remaining.insert(Damage::SLOTS);
+        }
+        if any_paint || prior_damage.contains(Damage::PAINT) {
+            remaining.insert(Damage::PAINT);
+        }
     }
     doc.set_background_attachment_changed(bg_changed);
     doc.damage.insert(remaining);
@@ -2034,6 +2114,21 @@ pub fn try_parse_selector_list_with_namespaces(
         .map_err(|error| format!("{error:?}"))
 }
 
+struct QueryTemplateContentsGuard(bool);
+
+impl QueryTemplateContentsGuard {
+    fn enter() -> Self {
+        let previous = QUERY_TEMPLATE_CONTENTS.with(|flag| flag.replace(true));
+        Self(previous)
+    }
+}
+
+impl Drop for QueryTemplateContentsGuard {
+    fn drop(&mut self) {
+        QUERY_TEMPLATE_CONTENTS.with(|flag| flag.set(self.0));
+    }
+}
+
 fn run_query_with_list<'a, Q: SelectorQuery<WaveNode<'a>>>(
     doc: &'a Document,
     scope: NodeId,
@@ -2041,6 +2136,7 @@ fn run_query_with_list<'a, Q: SelectorQuery<WaveNode<'a>>>(
     results: &mut Q::Output,
 ) {
     let _doc_guard = DocGuard::set(doc);
+    let _query_guard = QueryTemplateContentsGuard::enter();
     let root = handle(scope);
     stylo_query_selector::<WaveNode<'a>, Q>(root, selector_list, results, MayUseInvalidation::No);
 }

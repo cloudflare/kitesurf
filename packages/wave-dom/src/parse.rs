@@ -885,7 +885,7 @@ impl TreeSink for WaveTreeSink<'_> {
             }
             doc.remove_node(template);
         }
-        if !fragment {
+        if !fragment && doc.scripting() {
             attach_pending_declarative_shadows(doc);
         }
         doc.flush_dirty_controls();
@@ -1006,6 +1006,7 @@ impl TreeSink for WaveTreeSink<'_> {
                 .is_some_and(|el| el.ns.is_html() && &*el.local_name == "template");
             if is_template
                 && self.root_override.is_none()
+                && doc.scripting()
                 && links
                     .parent
                     .is_some_and(|parent| try_attach_declarative_shadow(doc, node.id, parent))
@@ -1035,7 +1036,7 @@ impl TreeSink for WaveTreeSink<'_> {
     }
 
     fn allow_declarative_shadow_roots(&self, _intended_parent: &Self::Handle) -> bool {
-        self.root_override.is_none()
+        self.root_override.is_none() && self.doc.borrow().scripting()
     }
 
     fn maybe_clone_an_option_into_selectedcontent(&self, option: &Self::Handle) {
@@ -1049,7 +1050,7 @@ impl TreeSink for WaveTreeSink<'_> {
         template: &Self::Handle,
         attrs: &[Attribute],
     ) -> bool {
-        if self.root_override.is_some() {
+        if self.root_override.is_some() || !self.doc.borrow().scripting() {
             return false;
         }
         let Some(mode) = declarative_shadow_mode_from_attrs(attrs) else {
