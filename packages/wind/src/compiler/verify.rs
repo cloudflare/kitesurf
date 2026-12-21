@@ -8,8 +8,8 @@ use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, ExtOp, IcKind, Opcode, PrimKind, WIDE_SLOT_BASE,
-    YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx,
-    decode_sjx,
+    WITH_DELETE, WITH_DELETE_LOCAL, WITH_SRC_CLOSURE, YIELD_RETURN_PATH, decode_a, decode_b,
+    decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
 };
 use crate::error::{ErrorKind, JsError as CoreError};
 use crate::parser::PError as JsError;
@@ -299,6 +299,13 @@ fn verify_ext(
     let b2 = ((payload >> 16) & 0xFF) as u8;
     let atom_idx = payload >> 8;
     match op {
+        ExtOp::PopWith if matches!((payload >> 24) as u8, WITH_DELETE | WITH_DELETE_LOCAL) => {
+            check_reg(b2, max)?;
+            if arg0 != u16::from(WITH_SRC_CLOSURE) {
+                check_reg(arg0 as u8, max)?;
+            }
+            check_index(payload & 0xffff, body.atoms.len(), "atom")?;
+        }
         ExtOp::Nop | ExtOp::PopWith | ExtOp::Debugger => {}
         ExtOp::Pow
         | ExtOp::Eq

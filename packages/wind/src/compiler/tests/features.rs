@@ -99,6 +99,44 @@ fn updates_and_constants_keep_distinct_immediate_operations() {
 }
 
 #[test]
+fn delete_name_does_not_read_the_binding_or_invoke_a_getter() {
+    let source = r#"
+        var x = 1, calls = 0;
+        let y = 2;
+        Object.defineProperty(globalThis, "getter", {
+            get() { calls++; return 1; }, configurable: true
+        });
+        implicit = 3;
+        function f(a) { return [delete a, delete arguments, delete x, delete y].join(); }
+        [delete absent, delete getter, calls, delete implicit, typeof implicit, f(4),
+         delete NaN, eval("delete x")].join()
+    "#;
+    assert_eq!(
+        crate::eval_fresh(source).unwrap(),
+        "true,true,0,true,undefined,false,false,false,false,false,false"
+    );
+}
+
+#[test]
+fn delete_name_uses_the_innermost_with_binding_or_lexical_fallback() {
+    let source = r#"
+        function f(x) {
+            var env = { x: 2 }, remove;
+            with (env) { with ({}) { remove = function () { return delete x; }; } }
+            var a = remove();
+            var b = remove();
+            with (env) { var c = delete x; }
+            return [a, b, c, x, Object.hasOwn(env, "x")].join();
+        }
+        f(1)
+    "#;
+    assert_eq!(
+        crate::eval_fresh(source).unwrap(),
+        "true,false,false,1,false"
+    );
+}
+
+#[test]
 fn deleting_a_property_distinguishes_nullish_bases_from_optional_chains() {
     let src = r#"
         var log = [], o = { child: { x: 1 } };

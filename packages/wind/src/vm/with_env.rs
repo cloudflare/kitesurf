@@ -5,6 +5,7 @@
 //! Dynamic object environment records for `with` statements and their closures.
 
 use crate::atom::Atom;
+use crate::compiler::bytecode::{WITH_DELETE, WITH_DELETE_LOCAL, WITH_SRC_CLOSURE};
 use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
 use crate::value::Value;
@@ -19,12 +20,10 @@ pub(super) const WITH_PUSH: u8 = 0xA0;
 const WITH_GET: u8 = 0xA1;
 const WITH_SET: u8 = 0xA2;
 const WITH_TYPEOF: u8 = 0xA3;
-const WITH_DELETE: u8 = 0xA4;
 const WITH_THIS: u8 = 0xA5;
 const WITH_GET_REF: u8 = 0xA6;
 const WITH_SET_REF: u8 = 0xA7;
 const WITH_CAPTURE: u8 = 0xA8;
-const WITH_SRC_CLOSURE: u8 = 0xFE;
 const CLOSURE_ENV_MAGIC: u8 = 0x5A;
 
 pub(super) fn is_with_op(payload: u32) -> bool {
@@ -109,6 +108,20 @@ pub(super) fn capture_closure_env(
     if let Some(data) = vm.heap.closures.get_raw_mut(header.payload as u32) {
         data.env = Some(env);
     }
+}
+
+fn global_delete(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom) -> Result<bool, JsError> {
+    if super::direct_eval::is_lexical_global(vm, atom) || vm.live_globals.contains_key(&atom) {
+        return Ok(false);
+    }
+    let Some(global) = vm.global_object else {
+        return Ok(vm.global_binding(atom).is_none());
+    };
+    let deleted = property_cold::delete_property(vm, host, Value::from_object(global), atom)?;
+    if deleted {
+        super::clear_global_identifier(vm, atom);
+    }
+    Ok(deleted)
 }
 
 fn global_get(vm: &Vm, atom: Atom) -> Result<Value, JsError> {
@@ -383,16 +396,15 @@ pub(super) fn with_op(
                 };
                 set_dest(vm, base + usize::from(reg), text);
             }
-            WITH_DELETE => {
+            WITH_DELETE | WITH_DELETE_LOCAL => {
                 let deleted = if let Some(obj) = found {
                     property_cold::delete_property(vm, host, obj, atom)?
+                } else if sub == WITH_DELETE_LOCAL {
+                    false
                 } else {
-                    true
+                    global_delete(vm, host, atom)?
                 };
                 set_dest(vm, base + usize::from(reg), super::bool_value(deleted));
-                if skip > 0 {
-                    *pc = instr_pc + 2 + u32::from(skip);
-                }
             }
             _ => return Ok(None),
         }

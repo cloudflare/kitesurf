@@ -178,7 +178,7 @@ fn lexical_marker(atom: Atom) -> Atom {
     Atom::from_symbol(SymbolId(atom.0 | LEXICAL_MARKER_BIT))
 }
 
-fn is_lexical_global(vm: &Vm, atom: Atom) -> bool {
+pub(super) fn is_lexical_global(vm: &Vm, atom: Atom) -> bool {
     vm.global_index.contains_key(&lexical_marker(atom))
 }
 

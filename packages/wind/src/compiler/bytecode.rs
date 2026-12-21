@@ -175,6 +175,10 @@ pub const BINARY_CONST_LEFT: u8 = 0x80;
 pub(crate) const DEFINE_OWN: u8 = 1 << 7;
 pub(crate) const DEFINE_SETTER: u8 = 1 << 6;
 
+pub(crate) const WITH_SRC_CLOSURE: u8 = 0xFE;
+pub(crate) const WITH_DELETE: u8 = 0xA4;
+pub(crate) const WITH_DELETE_LOCAL: u8 = 0xA9;
+
 impl BinaryConstOp {
     /// Decodes a packed sub-opcode byte, rejecting unknown values.
     #[inline]
