@@ -83,24 +83,6 @@ fn protocol_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value, nex
     Ok((property::get_property(vm, host, step, value_atom)?, false))
 }
 
-fn string_step(vm: &mut Vm, id: StringId, cursor: u32) -> (Value, u32) {
-    let length = vm.heap.strings.len(id);
-    let units = vm.heap.strings.code_units(id);
-    let unit = units.get(cursor as usize).copied().unwrap_or(0);
-    let low = units.get(cursor as usize + 1).copied().unwrap_or(0);
-    if (0xD800..=0xDBFF).contains(&unit) && cursor + 1 < length && (0xDC00..=0xDFFF).contains(&low)
-    {
-        let id = vm.heap.strings.intern_utf16(&[unit, low]);
-        return (Value::from_string(id), cursor + 2);
-    }
-    let id = if unit <= 0xFF {
-        vm.heap.strings.intern_latin1(&[unit as u8])
-    } else {
-        vm.heap.strings.intern_utf16(&[unit])
-    };
-    (Value::from_string(id), cursor + 1)
-}
-
 fn push_state(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -265,16 +247,14 @@ pub(crate) fn iter_next(
         IteratorState::String { id, index } => {
             let id = *id;
             let cursor = *index;
-            let length = vm.heap.strings.len(id);
-            if cursor >= length {
+            let Some((piece, next_cursor)) = vm.heap.strings.next_code_point(id, cursor) else {
                 finish_state(vm, token);
                 return Ok((Value::UNDEFINED, true));
-            }
-            let (value, next_cursor) = string_step(vm, id, cursor);
+            };
             if let Some(IteratorState::String { index, .. }) = state_at_mut(vm, token) {
                 *index = next_cursor;
             }
-            Ok((value, false))
+            Ok((Value::from_string(piece), false))
         }
         IteratorState::Protocol { iterator, next } => {
             let iterator = *iterator;

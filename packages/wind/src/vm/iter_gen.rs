@@ -59,11 +59,9 @@ fn flatten_array(
 }
 
 fn flatten_string(vm: &mut Vm, id: StringId, out: &mut Vec<Value>) {
-    let length = vm.heap.strings.len(id);
     let mut cursor = 0;
-    while cursor < length {
-        let (value, next_cursor) = string_step(vm, id, cursor);
-        push_rooted(vm, out, value);
+    while let Some((piece, next_cursor)) = vm.heap.strings.next_code_point(id, cursor) {
+        push_rooted(vm, out, Value::from_string(piece));
         cursor = next_cursor;
     }
 }
