@@ -351,6 +351,39 @@ impl StringArena {
         }
     }
 
+    pub(crate) fn code_unit_at(&self, mut id: StringId, mut index: u32) -> Option<u16> {
+        if index >= self.len(id) {
+            return None;
+        }
+        // Indexed reads need one unit, not a flattened copy. Follow only the
+        // selected branch so deep ropes do not consume the native call stack.
+        while id.is_gc_managed() {
+            match &self.get(id)?.kind {
+                StringKind::Latin1(bytes) => {
+                    return bytes.get(index as usize).copied().map(u16::from);
+                }
+                StringKind::Utf16(units) => return units.get(index as usize).copied(),
+                StringKind::Slice { parent, start, .. } => {
+                    index += *start;
+                    id = *parent;
+                }
+                StringKind::Rope { left, right, .. } => {
+                    let split = self.len(*left);
+                    if index < split {
+                        id = *left;
+                    } else {
+                        index -= split;
+                        id = *right;
+                    }
+                }
+            }
+        }
+        Self::static_latin1(id)?
+            .get(index as usize)
+            .copied()
+            .map(u16::from)
+    }
+
     /// Resolves `id` into UTF-16 code units without mutating the arena.
     pub fn code_units(&self, id: StringId) -> Vec<u16> {
         let mut out = Vec::with_capacity(self.len(id) as usize);
@@ -589,6 +622,25 @@ mod tests {
         ));
         assert_eq!(arena.to_rust_string_lossy(high), "\u{FFFD}");
         assert_eq!(arena.to_rust_string_lossy(rope), "\u{10000}");
+    }
+
+    #[test]
+    fn indexed_units_follow_slices_and_both_rope_branches_without_flattening() {
+        let mut arena = StringArena::new();
+        let input = arena.intern_utf16(&[65, 0xd83d, 0xde00, 66]);
+        let slice = arena.slice(input, 1, 2);
+        let prefix = arena.intern_latin1(b"ab");
+        let suffix = arena.intern_latin1(b"z");
+        let head = arena.rope(prefix, slice);
+        let text = arena.rope(head, suffix);
+        let bytes = arena.live_bytes();
+        for (i, unit) in [97, 98, 0xd83d, 0xde00, 122].into_iter().enumerate() {
+            assert_eq!(arena.code_unit_at(text, i as u32), Some(unit));
+        }
+        assert_eq!(arena.code_unit_at(slice, 2), None);
+        assert_eq!(arena.code_unit_at(text, 5), None);
+        assert_eq!(arena.code_unit_at(StringId::EMPTY, 0), None);
+        assert_eq!(arena.live_bytes(), bytes);
     }
 
     #[test]

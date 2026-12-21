@@ -484,7 +484,7 @@ fn own_set(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind, value: Valu
     match key { KeyKind::Index(i) => set_element(vm, host, target, Value::from_number(f64::from(i)), value, true), KeyKind::Atom(atom) => set_property(vm, host, target, atom, value, true) }
 }
 pub(crate) fn str_idx(vm: &mut Vm, id: StringId, index: u32) -> Value {
-    let unit = vm.heap.strings.code_units(id).get(index as usize).copied().unwrap_or(0);
+    let unit = vm.heap.strings.code_unit_at(id, index).unwrap_or(0);
     let id = if unit <= 0xFF { vm.heap.strings.intern_latin1(&[unit as u8]) } else { vm.heap.strings.intern_utf16(&[unit]) };
     Value::from_string(id)
 }

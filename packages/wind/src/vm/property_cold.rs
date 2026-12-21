@@ -346,6 +346,11 @@ pub(super) fn get_primitive_property(
             let length = vm.heap.strings.len(id);
             return Ok(Value::from_i32(length as i32));
         }
+        if let Some(index) = atom_index(vm, atom)
+            && index < vm.heap.strings.len(id)
+        {
+            return Ok(crate::builtins::object::str_idx(vm, id, index));
+        }
         if let Some(proto) = vm.intrinsics.string_proto {
             return get_on_proto_chain(vm, host, proto, recv, atom);
         }
