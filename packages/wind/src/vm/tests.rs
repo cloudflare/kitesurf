@@ -202,11 +202,10 @@ fn arithmetic_ops_and_negative_zero_behave() {
 }
 
 #[test]
-fn loop_tier_up_yields_are_bounded_and_resume() {
+fn loops_keep_yielding_for_tier_up_and_resume() {
     let mut vm = Vm::new();
     let mut host = TestHost::default();
     vm.tier_up.threshold = 8;
-    vm.tier_up.remaining = 3;
     let code = vec![
         encode_abx(Opcode::LoadSmi, 0, 0),
         encode_abx(Opcode::LoadSmi, 1, 0),
@@ -220,10 +219,12 @@ fn loop_tier_up_yields_are_bounded_and_resume() {
     let id = vm.register_chunk(body(4, code));
     let result = run(&mut vm, id, Value::UNDEFINED, &mut host).expect("loop");
     assert_eq!(result, Value::from_i32(10_000));
-    assert_eq!(vm.tier_up_yields, 3);
-    assert_eq!(vm.tier_up.remaining, 0);
+    assert_eq!(vm.tier_up_yields, 10);
     assert_eq!(TierUpState::default().threshold, 4096);
-    assert_eq!(TierUpState::default().remaining, 4);
+    for _ in 0..40 {
+        vm.tier_up.lengthen();
+    }
+    assert_eq!(vm.tier_up.threshold, MAX_TIER_UP_INTERVAL);
 }
 
 #[test]

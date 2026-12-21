@@ -88,8 +88,8 @@ use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 /// Back-edge count before the first tier-up yield.
 pub const TIER_UP_BACK_EDGES: u32 = 4096;
-/// Maximum Liftoff to TurboFan re-entry yields per VM.
-pub const MAX_TIER_UP_REENTRIES: u32 = 4;
+/// Largest number of back-edges between two tier-up yields, once the interval stops doubling.
+pub const MAX_TIER_UP_INTERVAL: u32 = 65_536;
 /// Maximum Proxy hops followed by one iterative property or callability walk.
 pub(crate) const MAX_PROXY_HOPS: usize = 1024;
 /// Maximum dense element slots materialized by array length growth.
@@ -141,31 +141,25 @@ pub enum RunStep {
     TierUpYield,
 }
 
-/// Bounded tier-up yield state (doubling threshold, capped re-entries).
+/// When the loop next leaves `run_u32`. V8 never replaces a running Wasm function, so a loop
+/// that stopped yielding before the optimized code was ready would stay slow until it ends.
 #[derive(Clone, Copy, Debug)]
 pub struct TierUpState {
     pub threshold: u32,
-    pub remaining: u32,
 }
 
 impl Default for TierUpState {
     fn default() -> Self {
         Self {
             threshold: TIER_UP_BACK_EDGES,
-            remaining: MAX_TIER_UP_REENTRIES,
         }
     }
 }
 
 impl TierUpState {
     #[inline]
-    pub(crate) fn note_threshold(&mut self) -> bool {
-        if self.remaining == 0 {
-            return false;
-        }
-        self.remaining -= 1;
-        self.threshold = self.threshold.saturating_mul(2);
-        true
+    pub(crate) fn lengthen(&mut self) {
+        self.threshold = self.threshold.saturating_mul(2).min(MAX_TIER_UP_INTERVAL);
     }
 }
 
