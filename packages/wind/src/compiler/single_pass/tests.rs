@@ -319,6 +319,56 @@ fn relational_order_converts_the_left_operand_first() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+const EQUALITY_SETUP: &str = "var log = '', s = Symbol(); \
+    var o = { valueOf: function () { log += 'o'; return 1; } }; \
+    var p = { valueOf: function () { log += 'p'; return 1; } }; \
+    var t = { toString: function () { log += 't'; return 'x'; }, valueOf: null }; \
+    var l = { valueOf: function () { log += 'l'; throw 'L' + log; } }; ";
+
+const EQUALITY_CATCH: &str = "var e1 = {}, m = { valueOf: function () { throw e1; } }, r = []; \
+    try { m == 1; } catch (e) { r.push(e === e1); } \
+    try { 1 != m; } catch (e) { r.push(e === e1); } r.join()";
+
+#[test]
+fn loose_equality_coerces_once_and_propagates_errors() {
+    let mut failures = Vec::new();
+    for (body, expected) in [
+        ("l == 1", Err("Error:Ll")),
+        ("1 == l", Err("Error:Ll")),
+        ("l != 'x'", Err("Error:Ll")),
+        ("'x' != l", Err("Error:Ll")),
+        ("l == true", Err("Error:Ll")),
+        ("false != l", Err("Error:Ll")),
+        ("s == l", Err("Error:Ll")),
+        ("l != BigInt(1)", Err("Error:Ll")),
+        ("(l == p) + log", Ok("sfalse")),
+        ("(o == p) + log", Ok("sfalse")),
+        ("(o != o) + log", Ok("sfalse")),
+        ("(l == null) + log", Ok("sfalse")),
+        ("(undefined != l) + log", Ok("strue")),
+        ("(o == 1) + log", Ok("strueo")),
+        ("(1 != o) + log", Ok("sfalseo")),
+        ("(o == true) + log", Ok("strueo")),
+        ("(o == BigInt(1)) + log", Ok("strueo")),
+        ("(t == 'x') + log", Ok("struet")),
+        ("(Object(s) == s) + log", Ok("strue")),
+        ("(s == o) + log", Ok("sfalseo")),
+    ] {
+        let source = format!("{EQUALITY_SETUP}{body}");
+        let expected = expected.map(str::to_string).map_err(str::to_string);
+        let single = run_single(&source);
+        let ast = run_ast(&source);
+        if single.as_ref() != Some(&expected) || ast != expected {
+            failures.push(format!("{body}: single {single:?}, ast {ast:?}"));
+        }
+    }
+    let caught = run_ast(EQUALITY_CATCH);
+    if caught.as_deref() != Ok("strue,true") {
+        failures.push(format!("catch: {caught:?}"));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 #[track_caller]
 fn assert_bails(source: &str) {
     let mut atoms = AtomTable::new();
