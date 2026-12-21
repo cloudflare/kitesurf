@@ -329,3 +329,44 @@ fn module_class_computed_key_await_evaluates_eagerly_under_defer() {
     load_typed(&mut rt, &mut r, &mut l, "entry", None);
     assert_eq!(eval_text(&mut r, "order"), "dep:v;entry;");
 }
+
+#[test]
+fn module_object_key_and_pattern_await_evaluates_eagerly_under_defer() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "obj",
+        "const o = { [await Promise.resolve('k')]: 'v' };\
+        globalThis.order = (globalThis.order || '') + 'obj:' + o.k + ';';",
+    );
+    l.source(
+        "decl",
+        "const { [await 'k']: v, w = await Promise.resolve('d') } = { k: 'v' };\
+        globalThis.order = (globalThis.order || '') + 'decl:' + v + w + ';';",
+    );
+    l.source(
+        "catch",
+        "try { throw {}; } catch ({ e = await Promise.resolve('c') }) {\
+        globalThis.order = (globalThis.order || '') + 'catch:' + e + ';'; }",
+    );
+    l.source(
+        "loop",
+        "for (const [x = await Promise.resolve('l')] of [[]]) {\
+        globalThis.order = (globalThis.order || '') + 'loop:' + x + ';'; }",
+    );
+    l.source(
+        "plain",
+        "const { a = 'p' } = {}; globalThis.order = (globalThis.order || '') + a;",
+    );
+    l.source(
+        "entry",
+        "import defer * as a from './obj'; import defer * as b from './decl';\
+        import defer * as c from './catch'; import defer * as d from './loop';\
+        import defer * as e from './plain';\
+        globalThis.order = (globalThis.order || '') + 'entry;';",
+    );
+    load_typed(&mut rt, &mut r, &mut l, "entry", None);
+    assert_eq!(
+        eval_text(&mut r, "order"),
+        "obj:v;decl:vd;catch:c;loop:l;entry;"
+    );
+}

@@ -277,3 +277,79 @@ fn class_computed_key_await_marks_module_async() {
     assert_eq!(h.1, vec![d]);
     assert!(h.0.is_empty());
 }
+
+#[test]
+fn object_key_and_pattern_await_marks_module_async() {
+    let mut atoms = AtomTable::new();
+    let tla = [
+        "({ [await 'k']: 1 });",
+        "export const o = { [await 'k']() {} };",
+        "({ get [await 'k']() { return 1; } });",
+        "({ set [await 'k'](v) {} });",
+        "export default { async *[await 'k']() {} };",
+        "const { [await 'k']: v } = {};",
+        "let [x = await 0] = [];",
+        "var { a = await 0 } = {};",
+        "export const { a: [b = await 0] } = { a: [] };",
+        "const [...[r = await 0]] = [];",
+        "try {} catch ({ [await 'k']: e }) {}",
+        "try {} catch ([e = await 0]) {}",
+        "for (const [x = await 0] of []);",
+        "for (let { [await 'k']: v } in {});",
+        "for (let { a = await 0 } = {}; ; ) break;",
+        "for (var [x = await 0] of []);",
+        "let a; ({ a = await 0 } = {});",
+        "let a; ({ [await 'k']: a } = {});",
+        "let a; for ({ a = await 0 } of []);",
+        "let a; for ({ [await 'k']: a } in {});",
+    ];
+    let missed: Vec<&str> = tla
+        .into_iter()
+        .filter(|src| !info(src, &mut atoms).has_tla)
+        .collect();
+    let sync = [
+        "const k = 'k', { [k]: v = 1, ...r } = {};",
+        "let [x = 0, , ...y] = [];",
+        "try {} catch ({ e = 0 }) {} try {} catch {}",
+        "for (const [x = 0] of []); for (let { [0]: y } in {});",
+        "let a; ({ a = 0, ['k']: a } = {});",
+        "({ async m() { await 0; } });",
+        "({ async [Symbol.iterator]() { const { a = await 0 } = {}; } });",
+        "({ m: async () => await 0, [(async () => await 0)()]: 1 });",
+        "const { a = async () => await 0 } = {};",
+        "const f = async () => { const [x = await 0] = []; };",
+        "async function g() { try {} catch ({ [await 'k']: e }) {} }",
+        "async function h() { for (const [x = await 0] of []); }",
+    ];
+    let flagged: Vec<&str> = sync
+        .into_iter()
+        .filter(|src| info(src, &mut atoms).has_tla)
+        .collect();
+    assert_eq!((missed, flagged), (vec![], vec![]));
+    let entry_src = concat!(
+        "import defer * as o from 'o';",
+        "import defer * as c from 'c';",
+        "import defer * as l from 'l';",
+        "import defer * as n from 'n';",
+    );
+    let (g, _, entry) = setup(
+        vec![
+            ("entry", None, entry_src),
+            ("o", None, "export const o = { [await 'k']: 1 };"),
+            ("c", None, "try { throw []; } catch ([e = await 0]) {}"),
+            ("l", None, "for (const { a = await 0 } of [{}]);"),
+            ("n", None, "const { [Symbol.iterator]: i = 0 } = [];"),
+        ],
+        "entry",
+    );
+    let id = |url| g.lookup_module(url, None).unwrap();
+    let (o, c, l) = (id("o"), id("c"), id("l"));
+    g.link(entry).unwrap();
+    let mut h = H(Vec::new(), Vec::new());
+    assert_eq!(
+        g.evaluate(entry, &mut h).unwrap(),
+        ModuleStatus::EvaluatingAsync
+    );
+    assert_eq!(h.1, vec![o, c, l]);
+    assert!(h.0.is_empty());
+}
