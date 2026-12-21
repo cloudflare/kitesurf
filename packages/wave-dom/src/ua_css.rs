@@ -6,6 +6,7 @@
 
 /// Compact standards-mode HTML UA stylesheet for Stylo cascade resolution.
 pub const HTML_UA_CSS: &str = r#"
+@namespace url(http://www.w3.org/1999/xhtml);
 head, title, base, link, meta, style, script, template, param, source, track, datalist {
   display: none;
 }
@@ -34,7 +35,7 @@ h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, pre, hr, center, dir, menu, listing,
 }
 summary { display: list-item; }
 details:not([open]) > :not(summary) { display: none; }
-body { margin: 8px; }
+body { display: block; margin: 8px; }
 p, blockquote, figure, ul, ol, dl, pre { margin-block: 1em; }
 blockquote, figure { margin-inline: 40px; }
 dd { margin-inline-start: 40px; }
@@ -76,9 +77,9 @@ button, input, select, textarea { display: inline-block; }
 button, select { box-sizing: border-box; }
 input, textarea { box-sizing: content-box; }
 textarea { white-space: pre-wrap; }
-img, svg, canvas, video, iframe, embed, object { display: inline; }
+img, *|svg, canvas, video, iframe, embed, object { display: inline; }
 iframe { border: 2px inset; }
-svg:not(:root) { overflow: hidden; }
+*|svg:not(:root) { overflow: hidden; }
 ::placeholder { color: #757575; }
 rp { display: none; }
 rt { font-size: 50%; }
