@@ -81,6 +81,8 @@ pub(super) fn ext_op_from_byte(raw: u8) -> Option<ExtOp> {
         62 => ExtOp::GetWideLocal,
         63 => ExtOp::SetWideLocal,
         64 => ExtOp::GetSuperBase,
+        65 => ExtOp::GetSuperElem,
+        66 => ExtOp::SetSuperElem,
         _ => return None,
     })
 }
@@ -338,6 +340,10 @@ fn verify_ext(
         ExtOp::DeleteProp | ExtOp::GetSuperProp | ExtOp::GetPrivate | ExtOp::HasPrivate => {
             check_reg2(arg0 as u8, b0, max)?;
             check_index(atom_idx, body.atoms.len(), "atom")?;
+        }
+        ExtOp::GetSuperElem | ExtOp::SetSuperElem => {
+            check_reg3(arg0 as u8, b0, b1, max)?;
+            check_reg(b2, max)?;
         }
         ExtOp::DeleteElem | ExtOp::SetProto | ExtOp::DefineComputedProp => {
             check_reg3(arg0 as u8, b0, b1, max)?;

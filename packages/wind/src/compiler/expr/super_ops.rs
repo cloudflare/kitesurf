@@ -77,16 +77,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_reflect(
-        &mut self,
-        method: &str,
-        dst: u8,
-        args: &[u8],
-        span: Span,
-    ) -> Result<(), JsError> {
-        self.emit_global_method_call("Reflect", method, dst, args, span)
-    }
-
     fn emit_object_call(
         &mut self,
         method: &str,
@@ -257,68 +247,33 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn emit_check_not_nullish(&mut self, reg: u8, span: Span) -> Result<(), JsError> {
-        let ok = self.new_label();
-        self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, reg, ok, span);
-        self.emit_raise_type_error(span)?;
-        self.bind_label(ok);
-        Ok(())
+    fn emit_super_get(&mut self, dst: u8, base: u8, key: u8, recv: u8, span: Span) {
+        let payload = u32::from(base) | (u32::from(key) << 8) | (u32::from(recv) << 16);
+        self.emit_ext(ExtOp::GetSuperElem, u16::from(dst), payload, span);
     }
 
-    fn emit_super_key(
-        &mut self,
-        base: u8,
-        key: u8,
-        computed: bool,
-        span: Span,
-    ) -> Result<(), JsError> {
-        self.emit_check_not_nullish(base, span)?;
-        if computed {
-            self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
-        }
-        Ok(())
-    }
-
-    fn emit_super_store_result(
-        &mut self,
-        base: u8,
-        key: u8,
-        value: u8,
-        recv: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let result = self.alloc_temp(span)?;
-        self.emit_reflect("set", result, &[base, key, value, recv], span)?;
-        if self.ctx().strict {
-            let ok = self.new_label();
-            self.emit_jmp_if_true_label(result, ok, span);
-            self.emit_raise_type_error(span)?;
-            self.bind_label(ok);
-        }
-        self.free_temps(mark);
-        Ok(())
+    fn emit_super_set(&mut self, base: u8, key: u8, value: u8, recv: u8, span: Span) {
+        let payload = u32::from(base) | (u32::from(key) << 8) | (u32::from(recv) << 16);
+        self.emit_ext(ExtOp::SetSuperElem, u16::from(value), payload, span);
     }
 
     fn emit_super_lvalue(
         &mut self,
         property: MemberProp,
         span: Span,
-    ) -> Result<(u8, u8, u8, bool), JsError> {
+    ) -> Result<(u8, u8, u8), JsError> {
         let recv = self.alloc_temp(span)?;
         self.emit_super_receiver(recv, span)?;
         let key = self.alloc_temp(span)?;
-        let computed = if let MemberProp::Expr(expr) = property {
+        if let MemberProp::Expr(expr) = property {
             self.compile_expr_to(expr, key)?;
-            true
         } else {
             let (k, _) = self.emit_key_register(property, span)?;
             self.emit_mov(key, k, span);
-            false
-        };
+        }
         let base = self.alloc_temp(span)?;
         self.emit_ext(ExtOp::GetSuperBase, base as u16, 0, span);
-        Ok((recv, base, key, computed))
+        Ok((recv, base, key))
     }
 
     fn emit_super_member_get(
@@ -335,9 +290,8 @@ impl<'a> Compiler<'a> {
             let payload = recv as u32 | ((idx as u32) << 8);
             self.emit_ext(ExtOp::GetSuperProp, dst as u16, payload, span);
         } else {
-            let (recv, base, key, computed) = self.emit_super_lvalue(property, span)?;
-            self.emit_super_key(base, key, computed, span)?;
-            self.emit_reflect("get", dst, &[base, key, recv], span)?;
+            let (recv, base, key) = self.emit_super_lvalue(property, span)?;
+            self.emit_super_get(dst, base, key, recv, span);
         }
         self.free_temps(mark);
         Ok(())
@@ -368,10 +322,9 @@ impl<'a> Compiler<'a> {
             self.emit_super_member_get(base, property, span)?;
             self.emit_super_receiver(base + 1, span)?;
         } else {
-            let (recv, super_base, key, computed) = self.emit_super_lvalue(property, span)?;
+            let (recv, super_base, key) = self.emit_super_lvalue(property, span)?;
             self.emit_mov(base + 1, recv, span);
-            self.emit_super_key(super_base, key, computed, span)?;
-            self.emit_reflect("get", base, &[super_base, key, base + 1], span)?;
+            self.emit_super_get(base, super_base, key, base + 1, span);
         }
         for (index, &arg) in arg_ids.iter().enumerate() {
             let reg = base + 2 + index as u8;
@@ -457,7 +410,7 @@ impl<'a> Compiler<'a> {
         let rest = self.alloc_temp(span)?;
         self.emit_abx(Opcode::NewObject, rest, 0, span);
         let keys = self.alloc_temp(span)?;
-        self.emit_reflect("ownKeys", keys, &[src], span)?;
+        self.emit_global_method_call("Reflect", "ownKeys", keys, &[src], span)?;
         let length = self.alloc_temp(span)?;
         self.emit_get_named_prop(length, keys, "length", span)?;
         let index = self.alloc_temp(span)?;
@@ -535,20 +488,18 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        let (recv, base, key, computed) = self.emit_super_lvalue(property, span)?;
+        let (recv, base, key) = self.emit_super_lvalue(property, span)?;
         if op == AssignOp::Assign {
             let rhs = self.alloc_temp(span)?;
             self.compile_expr_to(value, rhs)?;
-            self.emit_super_key(base, key, computed, span)?;
-            self.emit_super_store_result(base, key, rhs, recv, span)?;
+            self.emit_super_set(base, key, rhs, recv, span);
             self.emit_mov(dst, rhs, span);
             self.free_temps(mark);
             return Ok(());
         }
-        self.emit_super_key(base, key, computed, span)?;
         if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) {
             let old = self.alloc_temp(span)?;
-            self.emit_reflect("get", old, &[base, key, recv], span)?;
+            self.emit_super_get(old, base, key, recv, span);
             let end = self.new_label();
             match op {
                 AssignOp::And => self.emit_jmp_if_false_label(old, end, span),
@@ -559,7 +510,7 @@ impl<'a> Compiler<'a> {
             }
             let rhs = self.alloc_temp(span)?;
             self.compile_expr_to(value, rhs)?;
-            self.emit_super_store_result(base, key, rhs, recv, span)?;
+            self.emit_super_set(base, key, rhs, recv, span);
             self.emit_mov(dst, rhs, span);
             let done = self.new_label();
             self.emit_jmp_label(done, span);
@@ -573,12 +524,12 @@ impl<'a> Compiler<'a> {
             JsError::new(ErrorKind::InternalError, "unsupported super assignment")
         })?;
         let old = self.alloc_temp(span)?;
-        self.emit_reflect("get", old, &[base, key, recv], span)?;
+        self.emit_super_get(old, base, key, recv, span);
         let rhs = self.alloc_temp(span)?;
         self.compile_expr_to(value, rhs)?;
         let new_reg = self.alloc_temp(span)?;
         self.emit_binary_regs(new_reg, binary, old, rhs, span);
-        self.emit_super_store_result(base, key, new_reg, recv, span)?;
+        self.emit_super_set(base, key, new_reg, recv, span);
         self.emit_mov(dst, new_reg, span);
         self.free_temps(mark);
         Ok(())
@@ -722,7 +673,7 @@ impl<'a> Compiler<'a> {
             ExprKind::Member {
                 object, property, ..
             } if matches!(self.arena.expr(*object).kind, ExprKind::Super) => {
-                let (recv, base, key, _) = self.emit_super_lvalue(*property, span)?;
+                let (recv, base, key) = self.emit_super_lvalue(*property, span)?;
                 Ok(super::LValue::Super { recv, base, key })
             }
             ExprKind::Member {
@@ -813,8 +764,7 @@ impl<'a> Compiler<'a> {
                 self.emit_ext(ExtOp::GetPrivate, dst as u16, payload, span);
             }
             super::LValue::Super { recv, base, key } => {
-                self.emit_super_key(*base, *key, true, span)?;
-                self.emit_reflect("get", dst, &[*base, *key, *recv], span)?;
+                self.emit_super_get(dst, *base, *key, *recv, span);
             }
         }
         Ok(())
@@ -862,8 +812,7 @@ impl<'a> Compiler<'a> {
                 self.emit_ext(ExtOp::SetPrivate, 0, payload, span);
             }
             super::LValue::Super { recv, base, key } => {
-                self.emit_super_key(*base, *key, true, span)?;
-                self.emit_super_store_result(*base, *key, value, *recv, span)?;
+                self.emit_super_set(*base, *key, value, *recv, span);
             }
         }
         Ok(())

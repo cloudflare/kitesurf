@@ -705,23 +705,25 @@ fn run_ext(
                 Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
-        ExtOp::GetSuperProp => {
-            let chunk = match top_chunk(vm) {
-                Some(chunk) => chunk,
-                None => return ExtOutcome::Unhandled,
+        ExtOp::GetSuperProp | ExtOp::GetSuperElem | ExtOp::SetSuperElem => {
+            let result = if op == ExtOp::GetSuperProp {
+                let Some(chunk) = top_chunk(vm) else {
+                    return ExtOutcome::Unhandled;
+                };
+                let recv = read_reg(vm, base, args.b0());
+                let atom = chunk_atom(vm, chunk, (payload >> 8) as u16);
+                atom.and_then(|key| super::reflect_api::super_named(vm, host, recv, key))
+            } else {
+                let target = read_reg(vm, base, args.b0());
+                let key = base + usize::from(args.b1());
+                let recv = read_reg(vm, base, args.b2());
+                let value = (op == ExtOp::SetSuperElem).then(|| read_reg(vm, base, args.reg0()));
+                super::reflect_api::super_element(vm, host, target, key, recv, value)
             };
-            let recv = read_reg(vm, base, args.b0());
-            let atom = match chunk_atom(vm, chunk, (payload >> 8) as u16) {
-                Ok(atom) => atom,
-                Err(error) => return error_outcome(vm, instr_pc, error),
-            };
-            let Some(target) = upvalue::super_base(vm).as_object() else {
-                let error = JsError::new(ErrorKind::TypeError, "super base is not an object");
-                return error_outcome(vm, instr_pc, error);
-            };
-            match property::get_super_property(vm, host, target, recv, atom) {
+            match result {
+                Ok(_) if op == ExtOp::SetSuperElem => ExtOutcome::Continue,
                 Ok(value) => {
-                    set_dest(vm, base + usize::from(args.reg0()), value);
+                    write_reg(vm, base, args.reg0(), value);
                     ExtOutcome::Continue
                 }
                 Err(error) => error_outcome(vm, instr_pc, error),
