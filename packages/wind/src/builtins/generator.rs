@@ -208,7 +208,7 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     }
     let async_fn_run = vm
         .eval_source(
-            "(function(){var P=Promise;return function(g){return new P(function(res,rej){function s(m,a){var r;try{r=g[m](a);}catch(e){rej(e);return;}if(r.done){res(r.value);return;}P.resolve(r.value).then(function(v){s('next',v);},function(e){s('throw',e);});}s('next',undefined);});};})()",
+            "(function(){var P=Promise;return function(g){return new P(function(res,rej){function s(m,x){var r;try{r=g[m](x);if(r.done){res(r.value);return;}__ks_promise_await_reaction(r.value,function(v){s('next',v);},function(e){s('throw',e);});}catch(e){rej(e);}}s('next',undefined);});};})()",
             &mut host,
         )
         .expect("async fn runner compiles");

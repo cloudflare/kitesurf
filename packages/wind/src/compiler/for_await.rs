@@ -200,7 +200,13 @@ impl<'a> Compiler<'a> {
         let value_atom = self.atoms.intern("value");
         self.emit_get_prop_atom(val, result, value_atom, span)?;
         if kind == IterKind::Await {
+            let await_val = self.new_label();
+            let val_ready = self.new_label();
+            self.emit_jmp_if_false_label(async_mode, await_val, span);
+            self.emit_jmp_label(val_ready, span);
+            self.bind_label(await_val);
             self.emit_ext(ExtOp::Await, val as u16, val as u32, span);
+            self.bind_label(val_ready);
         }
 
         let assigned = self.assign_for_of_head(left, val, span, ctx);
@@ -754,6 +760,36 @@ mod tests {
             closes + ":" + message;
             "#);
         assert_eq!(result, "1:next");
+    }
+
+    #[test]
+    fn for_await_async_iterator_value_is_not_awaited() {
+        let sync_next = r#"
+            var actual = [];
+            var p = Promise.resolve(0);
+            var iterable = { [Symbol.asyncIterator]() { return { next() { if (this.done) return {done: true}; this.done = true; return {done: false, value: p}; } }; } };
+            async function f(){ actual.push('pre'); for await (var x of iterable) { actual.push('loop:' + (x === p)); } actual.push('post'); }
+            Promise.resolve(0).then(function(){ actual.push('tick 1'); }).then(function(){ actual.push('tick 2'); });
+            Object.defineProperty(Promise.prototype, 'constructor', { get: function(){ actual.push('ctor'); return Promise; }, configurable: true });
+            f();
+            "#;
+        assert_eq!(
+            run_settled(sync_next, "actual.join(',')"),
+            "pre,tick 1,loop:true,tick 2,post"
+        );
+        let promise_next = r#"
+            var actual = [];
+            var p = Promise.resolve(0);
+            var iterable = { [Symbol.asyncIterator]() { var done = false; return { next() { if (done) return Promise.resolve({done: true}); done = true; return Promise.resolve({done: false, value: p}); } }; } };
+            async function f(){ actual.push('pre'); for await (var x of iterable) { actual.push('loop:' + (x === p)); } actual.push('post'); }
+            Promise.resolve(0).then(function(){ actual.push('tick 1'); }).then(function(){ actual.push('tick 2'); });
+            Object.defineProperty(Promise.prototype, 'constructor', { get: function(){ actual.push('ctor'); return Promise; }, configurable: true });
+            f();
+            "#;
+        assert_eq!(
+            run_settled(promise_next, "actual.join(',')"),
+            "pre,ctor,tick 1,loop:true,ctor,tick 2,post"
+        );
     }
 
     #[test]

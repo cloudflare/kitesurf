@@ -172,6 +172,16 @@ const PROMISE_PRELUDE: &str = r#"(function(hostThen) {
   function performThen(p, onF, onR, cap) {
     addHandler(p, {onF: isCallable(onF) ? onF : null, onR: isCallable(onR) ? onR : null, resolve: cap.resolve, reject: cap.reject});
   }
+  function noop() {}
+  function awaitReaction(value, onFulfilled, onRejected) {
+    var p = promiseResolve(Promise, value);
+    if (!isPromiseRecord(p)) {
+      // A host promise is not a promise record, so only the host can subscribe to it.
+      hostThen(p, onFulfilled, onRejected);
+      return;
+    }
+    addHandler(p, {onF: isCallable(onFulfilled) ? onFulfilled : null, onR: isCallable(onRejected) ? onRejected : null, resolve: noop, reject: noop});
+  }
   defMethod(Promise.prototype, "then", function(onFulfilled, onRejected) {
     if (new.target !== undefined) { throw new TypeError("not a constructor"); }
     if (!isPromiseRecord(this)) { return hostThen(this, onFulfilled, onRejected); }
@@ -416,7 +426,7 @@ const PROMISE_PRELUDE: &str = r#"(function(hostThen) {
     Object.defineProperty(String.prototype, "constructor", {value: String, writable: true, enumerable: false, configurable: true});
   }
   initFn(Promise, "Promise", 1);
-  return {promise: Promise, init: initPromise};
+  return {promise: Promise, init: initPromise, awaitReaction: awaitReaction};
 })"#;
 
 /// FIFO microtask queue for standalone scheduling and tests.
@@ -637,6 +647,11 @@ pub fn install_promise_builtins(vm: &mut Vm) {
     vm.root_temp(init);
     let ctor_key = vm.atoms.intern(JS_CTOR_KEY);
     vm.declare_global(ctor_key, init, true);
+    let await_key = vm.atoms.intern("awaitReaction");
+    let await_reaction = get_property(vm, &mut host, result, await_key).expect("await reaction");
+    vm.root_temp(await_reaction);
+    let await_atom = vm.atoms.intern("__ks_promise_await_reaction");
+    vm.declare_global(await_atom, await_reaction, true);
     let promise_atom = vm.atoms.intern("Promise");
     let native = vm.register_native(promise_atom, promise_controller);
     let native_id = native.as_object().expect("native promise constructor");
@@ -667,7 +682,7 @@ mod tests {
     use crate::vm::ops;
 
     #[derive(Default)]
-    struct RecordingHost {
+    pub(super) struct RecordingHost {
         events: Vec<(ObjectId, RejectionOp)>,
     }
 
@@ -677,7 +692,7 @@ mod tests {
         }
     }
 
-    fn make_realm() -> Realm {
+    pub(super) fn make_realm() -> Realm {
         let mut realm = Realm::new().expect("realm");
         let mut vm = std::mem::take(&mut realm.vm);
         crate::builtins::generator::install_iterator_builtins(&mut vm);
@@ -690,7 +705,7 @@ mod tests {
         realm.vm.eval_source(src, host)
     }
 
-    fn eval_drain(realm: &mut Realm, host: &mut RecordingHost, src: &str) -> R<String> {
+    pub(super) fn eval_drain(realm: &mut Realm, host: &mut RecordingHost, src: &str) -> R<String> {
         let value = eval_value(realm, host, src)?;
         let text = ops::to_string_value_with_host(&mut realm.vm, host, value)?;
         let id = text
@@ -951,3 +966,7 @@ mod tests {
         assert_eq!(empty.expect("empty"), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "promise_await_tests.rs"]
+mod await_tests;
