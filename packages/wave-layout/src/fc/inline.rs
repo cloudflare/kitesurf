@@ -875,7 +875,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     );
     let mut local_oofs = Vec::new();
     for &(id, mut pos, fixed, owner) in &s.oofs {
-        let span_rect = if fixed { None } else { owner.and_then(|owner| relative_cb_rect(&s.relative_fragments, owner, direction, mode)) };
+        let span_rect = owner.and_then(|owner| relative_cb_rect(&s.relative_fragments, owner, direction, mode));
         let Some(span_rect) = span_rect else {
             pos.inline_cb_rect = Some(cb);
             ctx.oof_candidates.push(OofCandidate { box_id: id, static_pos: pos, is_fixed: fixed, inline_cb_owner: Some(box_id) });
@@ -962,14 +962,14 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
         let node_style = ctx.boxes.style_by_id(node.style_id);
         if oof(node_style) {
             let fixed = node_style.position == PositionKind::Fixed;
-            let owner = if fixed { None } else { relative_inline_owner(ctx, node.node_id, root_node_id, s) };
+            let owner = inline_cb_owner(ctx, node.node_id, root_node_id, fixed, s);
             if node_style.original_inline_level() { s.raw.push(Raw::Oof(id, fixed, owner)); }
             else { s.raw.push(Raw::OofBlock(id, fixed, owner)); }
             continue;
         }
         match node.kind {
             BoxKind::Text => {
-                let owner = relative_inline_owner(ctx, node.node_id, root_node_id, s);
+                let owner = inline_cb_owner(ctx, node.node_id, root_node_id, false, s);
                 let parent = text_parent_metrics(ctx, id, node_style);
                 push_collapsed_text(s, ctx.box_text(id), node.node_id, node.style_id, node_style.white_space, &mut seen, &mut prior_space, off_x, off_y, owner, parent);
             }
@@ -1003,7 +1003,7 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
                 for &cid in s.child_buf.iter().rev() { s.visit_stack.push(Visit::Enter(cid, cur_x, cur_y)); }
             }
             _ if is_inline_level_box(node.kind, node_style.display) => {
-                let owner = relative_inline_owner(ctx, node.node_id, root_node_id, s);
+                let owner = inline_cb_owner(ctx, node.node_id, root_node_id, false, s);
                 s.raw.push(Raw::Atomic(id, owner));
                 seen = true;
                 prior_space = false;
@@ -1019,7 +1019,7 @@ fn is_br_node(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>) -> bool {
     ctx.doc.is_some_and(|doc| doc.element(node_id).is_some_and(|el| &*el.local_name == "br"))
 }
 
-fn relative_inline_owner(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, root_node: Option<NodeId>, s: &mut InlineScratch) -> Option<NodeId> {
+fn inline_cb_owner(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, root_node: Option<NodeId>, fixed: bool, s: &mut InlineScratch) -> Option<NodeId> {
     let doc = ctx.doc?;
     let mut current = node_id.and_then(|id| flat_parent(doc, id));
     while let Some(anc) = current {
@@ -1027,7 +1027,11 @@ fn relative_inline_owner(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, root_node
         current = flat_parent(doc, anc);
         if doc.element(anc).is_none() { continue; }
         let Some(style) = doc.with_computed_style(anc, extract_box_style) else { continue };
-        if style.position != PositionKind::Relative || style.display != DisplayMode::Inline { continue; }
+        if style.display != DisplayMode::Inline { continue; }
+        // A filter establishes a containing block even when its pixels are unchanged.
+        // Relative positioning alone only captures absolutely positioned descendants.
+        let filtered = style.has_filter() || style.has_backdrop_filter();
+        if !filtered && (fixed || style.position != PositionKind::Relative) { continue; }
         if !s.relative_owners.iter().any(|(node, _)| *node == anc) {
             let sid = resolve_dom_style(doc, ctx.boxes, s, anc).unwrap_or_else(|| s.push_dom_style(ctx.boxes, style));
             s.relative_owners.push((anc, sid));

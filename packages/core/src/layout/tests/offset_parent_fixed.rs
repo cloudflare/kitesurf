@@ -69,6 +69,27 @@ fn a_fixed_box_returns_the_ancestor_that_establishes_its_containing_block() {
 }
 
 #[test]
+fn inline_filters_capture_fixed_and_absolute_descendants() {
+    for filter in ["brightness(100%)", "blur(0px)"] {
+        let html = format!(
+            r#"<!doctype html><div style="margin:40px;padding:12px">
+            <span id="f" style="filter:{filter}">ABC<span id="a"
+            style="position:absolute;left:1px;top:3px;width:10px;height:10px"></span><span id="b"
+            style="position:fixed;left:5px;top:7px;width:10px;height:10px"></span></span></div>"#
+        );
+        let dom = DomHandle::new(&html, "https://example.test/");
+        dom.resolve_layout();
+        let rect = |selector| dom.test_bounding_rect(query_selector_id(&dom, selector));
+        let (x, y, _, _) = rect("#f");
+        for (child, dx, dy) in [("#a", 1.0, 3.0), ("#b", 5.0, 7.0)] {
+            let (left, top, _, _) = rect(child);
+            assert!((left - x - dx).abs() < 1.0, "{filter} {child}: {left} {x}");
+            assert!((top - y - dy).abs() < 1.0, "{filter} {child}: {top} {y}");
+        }
+    }
+}
+
+#[test]
 fn a_fixed_box_directly_in_body_has_no_offset_parent() {
     let html = r#"<!DOCTYPE html><body style="margin:0">
       <div id="t" style="position:fixed;left:12px;top:8px;width:20px;height:20px"></div>
