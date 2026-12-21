@@ -148,3 +148,28 @@ fn reshaping_many_paragraphs_visits_inline_nodes_once() {
         "4x the paragraphs took {small} -> {large} steps"
     );
 }
+
+#[test]
+fn first_layout_looks_up_in_proportion_to_the_page() {
+    for (name, open, repeated) in [
+        ("flex column", "<div class='column'>", "<div>x</div>"),
+        ("inline images", "<div>", "<img width='4' height='4'>"),
+        (
+            "mixed directions",
+            "<div class='rtl'>",
+            "<span>abc \u{05D0}\u{05D1} 12</span> ",
+        ),
+    ] {
+        let [small, large] = [64, 256].map(|count| {
+            let body = format!("{open}{}</div>", repeated.repeat(count));
+            during(|| {
+                Page::new(&body);
+            })
+        });
+        assert!(small > 0, "{name}: no lookup was counted");
+        assert!(
+            large <= small * 5,
+            "{name}: 4x the boxes took {small} -> {large} steps"
+        );
+    }
+}
