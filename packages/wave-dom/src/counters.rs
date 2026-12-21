@@ -243,13 +243,9 @@ pub fn format_counter_value(value: i32, style: CounterStyleKind) -> String {
     }
 }
 
+// The minus sign counts towards the two characters, so -7 needs no zero.
 fn decimal_leading_zero(value: i32) -> String {
-    match value {
-        0 => "00".to_owned(),
-        1..=9 => format!("0{value}"),
-        -9..=-1 => format!("-0{}", value.unsigned_abs()),
-        _ => value.to_string(),
-    }
+    format!("{value:02}")
 }
 
 const ROMAN_TABLE: [(i32, &str); 13] = [
@@ -474,7 +470,7 @@ mod tests {
     #[test]
     fn decimal_leading_zero_and_symbols() {
         let style = Style::DecimalLeadingZero;
-        assert_cases(style, &[(-5, "-05"), (0, "00"), (7, "07"), (12, "12")]);
+        assert_cases(style, &[(-5, "-5"), (0, "00"), (7, "07"), (12, "12")]);
         assert_cases(Style::Decimal, &[(-3, "-3"), (42, "42")]);
         assert_eq!(format_counter_value(1, Style::Disc), "\u{2022}");
         assert_eq!(format_counter_value(1, Style::Circle), "\u{25E6}");
