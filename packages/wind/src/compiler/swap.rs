@@ -167,7 +167,6 @@ fn write_pics(pics: &[PicTable], w: &mut Writer) {
             w.u32(entry.shape.0);
             w.u32(entry.slot_or_target);
             w.u32(entry.aux);
-            w.u64(entry.cached_val.to_bits());
         }
     }
 }
@@ -302,7 +301,6 @@ fn read_pics(r: &mut Reader<'_>) -> Result<Vec<PicTable>, JsError> {
             entry.shape = crate::value::ShapeId(r.u32()?);
             entry.slot_or_target = r.u32()?;
             entry.aux = r.u32()?;
-            entry.cached_val = Value::from_bits(r.u64()?);
         }
         out.push(pic);
     }

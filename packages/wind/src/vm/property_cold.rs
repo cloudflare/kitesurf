@@ -51,8 +51,8 @@ fn element_flags(header: ObjHeader) -> PropertyFlags {
     flags
 }
 fn dense_element(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<Value> {
-    let index = atom_index(vm, atom)?;
     let elements = header.elements?;
+    let index = atom_index(vm, atom)?;
     let value = vm.heap.elements.get_elem(elements, index)?;
     (!value.is_empty()).then_some(value)
 }
@@ -843,7 +843,7 @@ fn host_enumerable_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, header: ObjHe
     vm.exit_roots(base); Ok(out)
 }
 #[rustfmt::skip]
-fn closure_has_prototype(vm: &mut Vm, header: ObjHeader) -> bool {
+pub(super) fn closure_has_prototype(vm: &Vm, header: ObjHeader) -> bool {
     if header.flags & crate::builtins::FLAG_NON_CONSTRUCTIBLE != 0 { return false; }
     let Some(flags) = vm.heap.closures.get_raw(header.payload as u32).and_then(|data| data.chunk).and_then(|chunk| vm.chunks.get(chunk)).and_then(|entry| entry.as_resident()).map(|body| body.flags.0) else { return false; };
     const BOUND: u16 = 1 << 15; const NON_CTOR: u16 = crate::compiler::bytecode::ChunkFlags::ARROW | crate::compiler::bytecode::ChunkFlags::ASYNC | crate::compiler::bytecode::ChunkFlags::METHOD; const CTORS: u16 = crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR | crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR;

@@ -175,6 +175,8 @@ impl AtomTable {
 
     /// Interns a UTF-8 string and returns its stable `Atom`.
     pub fn intern(&mut self, s: &str) -> Atom {
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::Intern);
         let bytes = s.as_bytes();
         let hash = hash_bytes(bytes);
         let Self {

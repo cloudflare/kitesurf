@@ -31,6 +31,7 @@ impl Vm {
         if live_len < self.atoms_watermark.saturating_add(min_growth) {
             return 0;
         }
+        self.proto_cache.clear();
         let mut live = vec![false; self.atoms.len()];
         let pinned = self.pinned_atoms_end.min(live.len());
         for slot in &mut live[..pinned] {
@@ -47,11 +48,6 @@ impl Vm {
         }
         for native in &self.natives {
             mark(&mut live, native.name);
-        }
-        for entry in &self.proto_cache {
-            if entry.valid {
-                mark(&mut live, Atom(entry.atom));
-            }
         }
         self.heap.shapes.for_each_atom(|atom| mark(&mut live, atom));
         for (_, dict) in self.heap.dicts.iter_live() {
