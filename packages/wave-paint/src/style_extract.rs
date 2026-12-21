@@ -17,6 +17,7 @@ use style::values::generics::image::{
     Circle, Ellipse, EndingShape, GradientFlags, GradientItem, ShapeExtent,
 };
 use style::values::generics::length::GenericLengthPercentageOrAuto;
+use style::values::specified::box_::WillChangeBits;
 use style::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentTree};
@@ -28,11 +29,33 @@ use crate::backgrounds_text::{
 use crate::borders_shadows::{BorderSpec, BorderStyleKind, CornerRadius};
 use crate::effects_replaced::EffectLayerSpec;
 use crate::{
-    BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientStop, PaintResourceProvider, Rgba8,
+    BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientSpace, GradientStop,
+    PaintResourceProvider, Rgba8,
 };
 
 /// Maximum gradient stops retained per gradient.
 pub const MAX_GRADIENT_STOPS: usize = 256;
+
+fn gradient_space(space: style::color::ColorSpace) -> GradientSpace {
+    use style::color::ColorSpace as Css;
+    match space {
+        Css::Srgb => GradientSpace::Srgb,
+        Css::Hsl => GradientSpace::Hsl,
+        Css::Hwb => GradientSpace::Hwb,
+        Css::Lab => GradientSpace::Lab,
+        Css::Lch => GradientSpace::Lch,
+        Css::Oklab => GradientSpace::Oklab,
+        Css::Oklch => GradientSpace::Oklch,
+        Css::SrgbLinear => GradientSpace::LinearSrgb,
+        Css::DisplayP3 => GradientSpace::DisplayP3,
+        Css::DisplayP3Linear => GradientSpace::LinearSrgb,
+        Css::A98Rgb => GradientSpace::A98Rgb,
+        Css::ProphotoRgb => GradientSpace::ProphotoRgb,
+        Css::Rec2020 => GradientSpace::Rec2020,
+        Css::XyzD50 => GradientSpace::XyzD50,
+        Css::XyzD65 => GradientSpace::XyzD65,
+    }
+}
 
 /// Convert an absolute Stylo color to sRGB 8-bit RGBA.
 pub fn absolute_to_rgba8(color: &AbsoluteColor) -> Rgba8 {
@@ -518,6 +541,39 @@ fn geometry_box_rect(
     }
 }
 
+fn resolve_ellipse_radius(
+    radius: &ShapeRadius,
+    reference: f32,
+    center: [f32; 2],
+    box_rect: PhysicalRect,
+    horizontal: bool,
+) -> f32 {
+    match radius {
+        ShapeRadius::Length(lp) => lp.0.resolve(Length::new(reference)).px().max(0.0),
+        ShapeRadius::ClosestSide => {
+            if horizontal {
+                let cx = center[0] - box_rect.x;
+                cx.min(box_rect.width - cx).max(0.0)
+            } else {
+                let cy = center[1] - box_rect.y;
+                cy.min(box_rect.height - cy).max(0.0)
+            }
+        }
+        ShapeRadius::FarthestSide => {
+            if horizontal {
+                let cx = center[0] - box_rect.x;
+                cx.max(box_rect.width - cx).max(0.0)
+            } else {
+                let cy = center[1] - box_rect.y;
+                cy.max(box_rect.height - cy).max(0.0)
+            }
+        }
+        ShapeRadius::ClosestCorner | ShapeRadius::FarthestCorner => {
+            resolve_shape_radius(radius, reference, center, box_rect)
+        }
+    }
+}
+
 fn resolve_shape_radius(
     radius: &ShapeRadius,
     reference: f32,
@@ -620,14 +676,8 @@ fn shape_to_clip(shape: &BasicShape, rect: PhysicalRect) -> Option<ClipShape> {
         }
         BasicShape::Ellipse(ellipse) => {
             let center = resolve_shape_center(&ellipse.position, rect);
-            let rx = match &ellipse.semiaxis_x {
-                ShapeRadius::Length(lp) => lp.0.resolve(Length::new(rect.width)).px().max(0.0),
-                other => resolve_shape_radius(other, rect.width, center, rect),
-            };
-            let ry = match &ellipse.semiaxis_y {
-                ShapeRadius::Length(lp) => lp.0.resolve(Length::new(rect.height)).px().max(0.0),
-                other => resolve_shape_radius(other, rect.height, center, rect),
-            };
+            let rx = resolve_ellipse_radius(&ellipse.semiaxis_x, rect.width, center, rect, true);
+            let ry = resolve_ellipse_radius(&ellipse.semiaxis_y, rect.height, center, rect, false);
             if rx <= 0.0 || ry <= 0.0 {
                 return None;
             }
@@ -783,7 +833,12 @@ fn build_effect_spec(
             border,
             padding,
         ),
-        isolation: matches!(cv.get_box().isolation, Isolation::Isolate),
+        isolation: matches!(cv.get_box().isolation, Isolation::Isolate)
+            || cv
+                .get_box()
+                .will_change
+                .bits
+                .intersects(WillChangeBits::BACKDROP_ROOT),
         transform,
         border_rect,
         border_radii: radii.map(|r| r.rx.max(r.ry).max(0.0)),
@@ -1439,6 +1494,7 @@ fn extract_image_layer(
                     direction,
                     items,
                     flags,
+                    color_interpolation_method,
                     ..
                 } => {
                     let angle_deg =
@@ -1451,6 +1507,7 @@ fn extract_image_layer(
                         rect: g.paint_rect,
                         angle_deg,
                         stops,
+                        space: gradient_space(color_interpolation_method.space),
                         repeating: flags.contains(GradientFlags::REPEATING),
                         repeat: g.repeat,
                         clip: Some(g.clip),
@@ -1461,6 +1518,7 @@ fn extract_image_layer(
                     position,
                     items,
                     flags,
+                    color_interpolation_method,
                     ..
                 } => {
                     let center = [
@@ -1505,6 +1563,7 @@ fn extract_image_layer(
                         center,
                         radii: [rx, ry],
                         stops: normalize_stops(raw),
+                        space: gradient_space(color_interpolation_method.space),
                         repeating: flags.contains(GradientFlags::REPEATING),
                         repeat: g.repeat,
                         clip: Some(g.clip),
@@ -1515,6 +1574,7 @@ fn extract_image_layer(
                     position,
                     items,
                     flags,
+                    color_interpolation_method,
                     ..
                 } => {
                     let center = [
@@ -1528,6 +1588,7 @@ fn extract_image_layer(
                         center,
                         angle_deg: angle.degrees(),
                         stops: gradient_stops_conic(items, current),
+                        space: gradient_space(color_interpolation_method.space),
                         repeating: flags.contains(GradientFlags::REPEATING),
                         repeat: g.repeat,
                         clip: Some(g.clip),
@@ -1584,18 +1645,76 @@ pub fn extract_background_layers_with_viewport(
     provider: Option<&dyn PaintResourceProvider>,
     viewport_rect: Option<PhysicalRect>,
 ) -> Vec<BackgroundLayer> {
+    extract_background_layers_inner(
+        cv,
+        node,
+        border_rect,
+        padding_rect,
+        content_rect,
+        radii,
+        border,
+        padding,
+        provider,
+        viewport_rect,
+        false,
+    )
+}
+
+/// Extract only the background layers whose `background-clip` is `text`.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_background_clip_text_layers(
+    cv: &ComputedValues,
+    node: Option<NodeId>,
+    border_rect: PhysicalRect,
+    padding_rect: PhysicalRect,
+    content_rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+    border: PhysicalEdges,
+    padding: PhysicalEdges,
+    provider: Option<&dyn PaintResourceProvider>,
+    viewport_rect: Option<PhysicalRect>,
+) -> Vec<BackgroundLayer> {
+    extract_background_layers_inner(
+        cv,
+        node,
+        border_rect,
+        padding_rect,
+        content_rect,
+        radii,
+        border,
+        padding,
+        provider,
+        viewport_rect,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_background_layers_inner(
+    cv: &ComputedValues,
+    node: Option<NodeId>,
+    border_rect: PhysicalRect,
+    padding_rect: PhysicalRect,
+    content_rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+    border: PhysicalEdges,
+    padding: PhysicalEdges,
+    provider: Option<&dyn PaintResourceProvider>,
+    viewport_rect: Option<PhysicalRect>,
+    text_clip: bool,
+) -> Vec<BackgroundLayer> {
     let bg = cv.get_background();
     let current = current_color(cv);
     let lists = background_lists(cv);
     let mut layers = Vec::new();
     let solid = resolve_color(&bg.background_color, &current);
-    if !solid.is_transparent() {
-        let clip_kind = lists
-            .clip
-            .last()
-            .copied()
-            .unwrap_or(BackgroundClip::BorderBox);
-        let clip = match clip_kind {
+    let solid_clip = lists
+        .clip
+        .last()
+        .copied()
+        .unwrap_or(BackgroundClip::BorderBox);
+    if !solid.is_transparent() && matches!(solid_clip, BackgroundClip::Text) == text_clip {
+        let clip = match solid_clip {
             BackgroundClip::BorderBox => None,
             BackgroundClip::PaddingBox => Some(rounded_clip_shape(
                 padding_rect,
@@ -1614,6 +1733,12 @@ pub fn extract_background_layers_with_viewport(
         let Some(image) = lists.images.get(index) else {
             continue;
         };
+        let clip_kind = nth_layer(lists.clip, index)
+            .copied()
+            .unwrap_or(BackgroundClip::BorderBox);
+        if matches!(clip_kind, BackgroundClip::Text) != text_clip {
+            continue;
+        }
         let fixed = background_attachment_fixed(cv, index);
         let fixed_viewport = if fixed { viewport_rect } else { None };
         if let Some(layer) = extract_image_layer(

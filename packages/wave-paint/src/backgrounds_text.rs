@@ -7,17 +7,17 @@
 use crate::borders_shadows::{build_contour_path_elliptical, CornerRadius};
 use crate::effects_replaced::{pop_effects, push_effects, EffectLayerSpec};
 use crate::style_extract::{
-    absolute_to_rgba8, border_radii, computed_border_widths,
+    absolute_to_rgba8, border_radii, computed_border_widths, extract_background_clip_text_layers,
     extract_background_layers_with_viewport, extract_border_spec, extract_text_decoration,
     extract_text_shadows, resolve_element_node,
 };
 use crate::{
-    BlendModeKind, ClipShape, FilterOp, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind,
-    PaintResourceProvider, PaintSink, Rgba8,
+    BlendModeKind, ClipShape, FilterOp, GradientSpace, GradientStop, PaintGlyph, PaintGlyphRun,
+    PaintPartKind, PaintResourceProvider, PaintSink, Rgba8,
 };
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
-use wave_layout::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize};
+use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 
 /// Hard per-axis tile cap for repeating background images.
 pub const MAX_TILES_PER_AXIS: usize = 512;
@@ -41,9 +41,9 @@ const MAX_DECORATION_SEGMENTS: usize = 4096;
 #[rustfmt::skip]
 pub enum BackgroundLayer {
     Solid { color: Rgba8, clip: Option<ClipShape> },
-    LinearGradient { rect: PhysicalRect, angle_deg: f32, stops: Vec<GradientStop>, repeating: bool, repeat: [bool; 2], clip: Option<ClipShape> },
-    RadialGradient { rect: PhysicalRect, center: [f32; 2], radii: [f32; 2], stops: Vec<GradientStop>, repeating: bool, repeat: [bool; 2], clip: Option<ClipShape> },
-    ConicGradient { rect: PhysicalRect, center: [f32; 2], angle_deg: f32, stops: Vec<GradientStop>, repeating: bool, repeat: [bool; 2], clip: Option<ClipShape> },
+    LinearGradient { rect: PhysicalRect, angle_deg: f32, stops: Vec<GradientStop>, space: GradientSpace, repeating: bool, repeat: [bool; 2], clip: Option<ClipShape> },
+    RadialGradient { rect: PhysicalRect, center: [f32; 2], radii: [f32; 2], stops: Vec<GradientStop>, space: GradientSpace, repeating: bool, repeat: [bool; 2], clip: Option<ClipShape> },
+    ConicGradient { rect: PhysicalRect, center: [f32; 2], angle_deg: f32, stops: Vec<GradientStop>, space: GradientSpace, repeating: bool, repeat: [bool; 2], clip: Option<ClipShape> },
     TiledImage {
         image_hash: u64,
         tile_size: PhysicalSize,
@@ -273,10 +273,12 @@ pub fn paint_backgrounds_bounded<S: PaintSink>(
                     rect: layer_rect,
                     angle_deg,
                     stops,
+                    space,
                     repeating,
                     repeat,
                     clip,
                 } => {
+                    sink.set_gradient_space(*space);
                     paint_gradient_tiles(
                         sink,
                         border_rect,
@@ -300,10 +302,12 @@ pub fn paint_backgrounds_bounded<S: PaintSink>(
                     center,
                     radii: layer_radii,
                     stops,
+                    space,
                     repeating,
                     repeat,
                     clip,
                 } => {
+                    sink.set_gradient_space(*space);
                     paint_gradient_tiles(
                         sink,
                         border_rect,
@@ -332,10 +336,12 @@ pub fn paint_backgrounds_bounded<S: PaintSink>(
                     center,
                     angle_deg,
                     stops,
+                    space,
                     repeating,
                     repeat,
                     clip,
                 } => {
+                    sink.set_gradient_space(*space);
                     paint_gradient_tiles(
                         sink,
                         border_rect,
@@ -687,9 +693,11 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                         paint_text_run(
                             sink,
                             tree,
+                            frag,
+                            items,
                             line,
                             item,
-                            ctx.abs_origin,
+                            ctx,
                             style,
                             glyph_scratch,
                         );
@@ -1150,12 +1158,119 @@ fn resolve_text_run_style(
     })
 }
 
+struct TextClipBackground {
+    bounds: PhysicalRect,
+    radii: [CornerRadius; 4],
+    layers: Vec<BackgroundLayer>,
+}
+
+fn text_run_rtl_override(ctx: &LinePaintContext<'_>, node_id: Option<NodeId>) -> bool {
+    let Some(doc) = ctx.doc else {
+        return false;
+    };
+    let Some(element) = node_id.and_then(|id| resolve_element_node(doc, id)) else {
+        return false;
+    };
+    doc.with_computed_style(element, |cv| {
+        use style::values::computed::{DirectionProperty, UnicodeBidi};
+        let overridden = matches!(
+            *cv.get_unicode_bidi(),
+            UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride
+        );
+        overridden
+            && matches!(
+                *cv.get_inherited_box().get_direction(),
+                DirectionProperty::Rtl
+            )
+    })
+    .unwrap_or(false)
+}
+
+fn text_clip_background(
+    ctx: &LinePaintContext<'_>,
+    tree: &FragmentTree,
+    frag: &Fragment,
+    items: &[LineItem],
+    line: &LineBox,
+    item: &LineItem,
+) -> Option<TextClipBackground> {
+    let LineItem::TextRun {
+        node_id: Some(node),
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let doc = ctx.doc?;
+    let element = resolve_element_node(doc, *node)?;
+    let (border_rect, padding_rect, content_rect, border, padding) =
+        if ctx.frag_node == Some(element) && frag.node_id == Some(element) {
+            let border_rect = PhysicalRect {
+                x: ctx.abs_origin.x,
+                y: ctx.abs_origin.y,
+                width: frag.border_rect.width,
+                height: frag.border_rect.height,
+            };
+            let border = frag.border(tree);
+            let padding = frag.padding(tree);
+            let padding_rect = PhysicalRect {
+                x: border_rect.x + border.left,
+                y: border_rect.y + border.top,
+                width: (border_rect.width - border.left - border.right).max(0.0),
+                height: (border_rect.height - border.top - border.bottom).max(0.0),
+            };
+            let content_rect = PhysicalRect {
+                x: padding_rect.x + padding.left,
+                y: padding_rect.y + padding.top,
+                width: (padding_rect.width - padding.left - padding.right).max(0.0),
+                height: (padding_rect.height - padding.top - padding.bottom).max(0.0),
+            };
+            (border_rect, padding_rect, content_rect, border, padding)
+        } else {
+            let target = inline_decoration_rect(items, element, ctx.abs_origin)
+                .or_else(|| line_bounds(ctx, line))
+                .unwrap_or_else(|| text_run_rect(ctx, line, item));
+            let border = doc
+                .with_computed_style(element, computed_border_widths)
+                .unwrap_or_default();
+            (target, target, target, border, PhysicalEdges::default())
+        };
+    let radii = doc
+        .with_computed_style(element, |cv| border_radii(cv, border_rect))
+        .unwrap_or([CornerRadius::ZERO; 4]);
+    let layers = doc.with_computed_style(element, |cv| {
+        extract_background_clip_text_layers(
+            cv,
+            Some(element),
+            border_rect,
+            padding_rect,
+            content_rect,
+            radii,
+            border,
+            padding,
+            ctx.provider,
+            Some(ctx.viewport_clip),
+        )
+    })?;
+    if layers.is_empty() {
+        return None;
+    }
+    Some(TextClipBackground {
+        bounds: border_rect,
+        radii,
+        layers,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_text_run<S: PaintSink>(
     sink: &mut S,
     tree: &FragmentTree,
+    frag: &Fragment,
+    items: &[LineItem],
     line: &LineBox,
     item: &LineItem,
-    abs_origin: PhysicalPoint,
+    ctx: &LinePaintContext<'_>,
     style: ResolvedTextRunStyle,
     glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
@@ -1178,17 +1293,29 @@ fn paint_text_run<S: PaintSink>(
     let start = *glyph_start as usize;
     let end = start.saturating_add(*glyph_len as usize);
     let source = tree.glyphs().get(start..end).unwrap_or(&[]);
-    let (bx, by) = (abs_origin.x + *x, abs_origin.y + line.baseline);
+    let (bx, by) = (ctx.abs_origin.x + *x, ctx.abs_origin.y + line.baseline);
     let vert = *is_vertical;
     let se = *source_end;
+    let rtl_override = text_run_rtl_override(ctx, *node_id);
+    let rtl = *is_rtl || rtl_override;
+    let ascending = source
+        .windows(2)
+        .all(|pair| pair[0].cluster <= pair[1].cluster);
+    let reverse_source = rtl && ascending && source.len() > 1;
     glyph_scratch.clear();
     glyph_scratch.reserve(source.len());
     let mut pen = 0.0;
     let mut prev = None;
-    for (i, glyph) in source.iter().enumerate() {
+    let count = source.len();
+    for index in 0..count {
+        let glyph = if reverse_source {
+            &source[count - 1 - index]
+        } else {
+            &source[index]
+        };
         let cluster = glyph.cluster;
-        let next = source.get(i + 1).map(|g| g.cluster);
-        let next = if *is_rtl { prev } else { next };
+        let next = source.get(index + 1).map(|g| g.cluster);
+        let next = if rtl { prev } else { next };
         let end = next
             .map_or(se, |c| if c > cluster { c } else { se })
             .max(cluster);
@@ -1202,6 +1329,37 @@ fn paint_text_run<S: PaintSink>(
         });
         pen += glyph.advance;
         prev = Some(cluster);
+    }
+    let text_hint = ctx
+        .doc
+        .and_then(|doc| (*node_id).and_then(|id| doc.text(id)));
+    if let Some(bg) = text_clip_background(ctx, tree, frag, items, line, item) {
+        sink.push_layer(BlendModeKind::Normal, 1.0, Some(ClipShape::Rect(bg.bounds)));
+        paint_backgrounds(
+            sink,
+            None,
+            bg.bounds,
+            bg.radii,
+            ctx.viewport_clip,
+            &bg.layers,
+        );
+        sink.push_mask_layer(ClipShape::Rect(bg.bounds));
+        if vert {
+            sink.push_transform([0.0, 1.0, -1.0, 0.0, f64::from(bx), f64::from(by)]);
+        }
+        sink.draw_glyph_run(PaintGlyphRun {
+            font_id: *font_id,
+            font_size_px: *font_size_px,
+            color: Rgba8::new(255, 255, 255, 255),
+            baseline_y: by,
+            is_vertical: vert,
+            glyphs: glyph_scratch.as_slice(),
+        });
+        if vert {
+            sink.pop_transform();
+        }
+        sink.pop_mask_layer();
+        sink.pop_layer();
     }
     if vert {
         sink.push_transform([0.0, 1.0, -1.0, 0.0, f64::from(bx), f64::from(by)]);
@@ -1243,6 +1401,9 @@ fn paint_text_run<S: PaintSink>(
     if let Some(node) = node_id {
         sink.begin_part(*node, PaintPartKind::Text);
     }
+    if let Some(text) = text_hint {
+        sink.begin_text_run_hint(text);
+    }
     sink.draw_glyph_run(PaintGlyphRun {
         font_id: *font_id,
         font_size_px: *font_size_px,
@@ -1251,6 +1412,9 @@ fn paint_text_run<S: PaintSink>(
         is_vertical: vert,
         glyphs: glyph_scratch.as_slice(),
     });
+    if text_hint.is_some() {
+        sink.end_text_run_hint();
+    }
     if node_id.is_some() {
         sink.end_part();
     }
@@ -1537,7 +1701,7 @@ mod tests {
     use super::{BackgroundLayer, FormControlPaintSpec, LinePaintContext, TextDecorationFlags, TextDecorationSpec, MAX_GRADIENT_TILE_STOPS, MAX_TILES_PER_AXIS, MAX_TOTAL_TILES};
     use crate::borders_shadows::CornerRadius;
     use crate::ksc0_sink::{Ksc0Sink, HEADER_SIZE};
-    use crate::{BlendModeKind, ClipShape, FilterOp, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintSink, Rgba8};
+    use crate::{BlendModeKind, ClipShape, FilterOp, GradientSpace, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintSink, Rgba8};
     use wave_dom::{Document, NodeId};
     use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree, LineBox, LineItem};
     use wave_layout::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize}; use wave_layout::BoxId;
@@ -1656,9 +1820,9 @@ mod tests {
         let mut sink = RecordingSink::default();
         let border = rect(0.0, 0.0, 100.0, 50.0);
         let layers = [
-            BackgroundLayer::LinearGradient { rect: border, angle_deg: 90.0, stops: Vec::new(), repeating: false, repeat: [true, true], clip: None },
-            BackgroundLayer::RadialGradient { rect: border, center: [50.0, 25.0], radii: [25.0, 25.0], stops: Vec::new(), repeating: false, repeat: [true, true], clip: None },
-            BackgroundLayer::ConicGradient { rect: border, center: [50.0, 25.0], angle_deg: 0.0, stops: Vec::new(), repeating: false, repeat: [true, true], clip: None },
+            BackgroundLayer::LinearGradient { rect: border, angle_deg: 90.0, stops: Vec::new(), space: GradientSpace::Srgb, repeating: false, repeat: [true, true], clip: None },
+            BackgroundLayer::RadialGradient { rect: border, center: [50.0, 25.0], radii: [25.0, 25.0], stops: Vec::new(), space: GradientSpace::Srgb, repeating: false, repeat: [true, true], clip: None },
+            BackgroundLayer::ConicGradient { rect: border, center: [50.0, 25.0], angle_deg: 0.0, stops: Vec::new(), space: GradientSpace::Srgb, repeating: false, repeat: [true, true], clip: None },
         ];
         paint_backgrounds(&mut sink, Some(node(0)), border, [CornerRadius::ZERO; 4], border, &layers);
         assert_eq!(sink.gradients.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(), ["linear", "radial", "conic"]);
@@ -1861,7 +2025,7 @@ mod tests {
         let layer = BackgroundLayer::LinearGradient {
             rect: tile, angle_deg: 90.0,
             stops: vec![GradientStop { offset: 0.0, color: Rgba8::BLACK }, GradientStop { offset: 0.25, color: Rgba8::WHITE }],
-            repeating: true, repeat: [true, true], clip: None,
+            space: GradientSpace::Srgb, repeating: true, repeat: [true, true], clip: None,
         };
         let mut sink = RecordingSink::default();
         paint_backgrounds(&mut sink, Some(node(0)), border, [CornerRadius::ZERO; 4], border, &[layer]);
@@ -1872,7 +2036,7 @@ mod tests {
         assert_close(stops[0].offset, 0.0);
         assert_close(stops[1].offset, 0.25);
         let no_repeat = BackgroundLayer::LinearGradient {
-            rect: tile, angle_deg: 90.0, stops: Vec::new(), repeating: false, repeat: [false, false], clip: None,
+            rect: tile, angle_deg: 90.0, stops: Vec::new(), space: GradientSpace::Srgb, repeating: false, repeat: [false, false], clip: None,
         };
         let mut single = RecordingSink::default();
         paint_backgrounds(&mut single, Some(node(0)), border, [CornerRadius::ZERO; 4], border, &[no_repeat]);
@@ -1888,9 +2052,9 @@ mod tests {
             GradientStop { offset: 0.25, color: Rgba8::WHITE },
         ];
         let make_layer = |kind: u8, repeating: bool| match kind {
-            0 => BackgroundLayer::LinearGradient { rect: border, angle_deg: 90.0, stops: stops.clone(), repeating, repeat: [false, false], clip: None },
-            1 => BackgroundLayer::RadialGradient { rect: border, center: [50.0, 50.0], radii: [25.0, 25.0], stops: stops.clone(), repeating, repeat: [false, false], clip: None },
-            _ => BackgroundLayer::ConicGradient { rect: border, center: [50.0, 50.0], angle_deg: 0.0, stops: stops.clone(), repeating, repeat: [false, false], clip: None },
+            0 => BackgroundLayer::LinearGradient { rect: border, angle_deg: 90.0, stops: stops.clone(), space: GradientSpace::Srgb, repeating, repeat: [false, false], clip: None },
+            1 => BackgroundLayer::RadialGradient { rect: border, center: [50.0, 50.0], radii: [25.0, 25.0], stops: stops.clone(), space: GradientSpace::Srgb, repeating, repeat: [false, false], clip: None },
+            _ => BackgroundLayer::ConicGradient { rect: border, center: [50.0, 50.0], angle_deg: 0.0, stops: stops.clone(), space: GradientSpace::Srgb, repeating, repeat: [false, false], clip: None },
         };
         let cases = [(0u8, 26usize), (1, 34), (2, 26)];
         for (kind, stop_count_offset) in cases {
@@ -2010,7 +2174,7 @@ mod tests {
             .collect();
         let layer = BackgroundLayer::LinearGradient {
             rect: rect(0.0, 0.0, 1.0, 1.0), angle_deg: 90.0, stops,
-            repeating: false, repeat: [true, true], clip: None,
+            space: GradientSpace::Srgb, repeating: false, repeat: [true, true], clip: None,
         };
         let border = rect(0.0, 0.0, 100.0, 100.0);
         let mut sink = RecordingSink::default();

@@ -166,6 +166,7 @@ pub fn push_effects<S: PaintSink>(
     let needs_layer = spec.opacity < 1.0
         || spec.blend_mode != BlendModeKind::Normal
         || spec.isolation
+        || spec.clip_path.is_some()
         || has_filters;
     if needs_layer && *layer_budget_remaining > 0 {
         *layer_budget_remaining -= 1;
@@ -176,10 +177,18 @@ pub fn push_effects<S: PaintSink>(
         } else {
             None
         };
-        if has_filters {
-            sink.push_layer_filter(&spec.filters);
+        let isolation_only = (spec.isolation || spec.clip_path.is_some())
+            && alpha >= 1.0
+            && spec.blend_mode == BlendModeKind::Normal
+            && !has_filters;
+        if isolation_only {
+            sink.push_isolation_layer();
+        } else {
+            if has_filters {
+                sink.push_layer_filter(&spec.filters);
+            }
+            sink.push_layer(spec.blend_mode, alpha, layer_clip);
         }
-        sink.push_layer(spec.blend_mode, alpha, layer_clip);
         guard.pushed_layer = true;
     }
     guard

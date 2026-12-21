@@ -163,6 +163,26 @@ pub struct GradientStop {
     pub color: Rgba8,
 }
 
+/// Color space a gradient interpolates its stops in.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GradientSpace {
+    #[default]
+    Srgb,
+    LinearSrgb,
+    Lab,
+    Lch,
+    Hsl,
+    Hwb,
+    Oklab,
+    Oklch,
+    DisplayP3,
+    A98Rgb,
+    ProphotoRgb,
+    Rec2020,
+    XyzD50,
+    XyzD65,
+}
+
 /// Decoded image resource supplied by the host.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImageResource {
@@ -232,6 +252,15 @@ pub trait PaintSink {
     fn pop_transform(&mut self);
     fn push_clip(&mut self, clip: ClipShape);
     fn pop_clip(&mut self);
+    fn push_mask_layer(&mut self, clip: ClipShape) {
+        self.push_clip(clip);
+    }
+    fn pop_mask_layer(&mut self) {
+        self.pop_clip();
+    }
+    fn push_isolation_layer(&mut self) {
+        self.push_layer(BlendModeKind::Normal, 1.0, None);
+    }
     fn push_opacity(&mut self, alpha: f32);
     fn pop_opacity(&mut self);
     fn push_layer_filter(&mut self, filters: &[FilterOp]) {
@@ -274,6 +303,7 @@ pub trait PaintSink {
     fn draw_glyph_run(&mut self, run: PaintGlyphRun<'_>) {
         let _ = run;
     }
+    fn set_gradient_space(&mut self, _space: GradientSpace) {}
     fn draw_linear_gradient(
         &mut self,
         rect: PhysicalRect,
