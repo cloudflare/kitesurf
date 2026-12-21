@@ -190,6 +190,7 @@ impl BinaryConstOp {
 }
 
 pub(crate) const WIDE_SLOT_BASE: u16 = 256;
+pub(crate) const DEFINE_FUNCTION_NAME: u16 = 1;
 
 /// Cold/extended sub-opcodes dispatched through `Opcode::Ext`.
 #[repr(u16)]

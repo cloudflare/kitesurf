@@ -88,3 +88,23 @@ fn compound_member_addition_keeps_plus_semantics() {
     let error = crate::eval_fresh("var o = { b: 1n }; o.b += 1").expect_err("mixed add");
     assert_eq!(error.kind, ErrorKind::TypeError);
 }
+
+#[test]
+fn function_names_do_not_call_the_public_define_property() {
+    let source = r#"
+        var original = Object.defineProperty, calls = 0, f, g;
+        Object.defineProperty = function () {
+            calls++;
+            return original.apply(Object, arguments);
+        };
+        try {
+            f = (x) => x;
+            g = function named() {};
+        } finally {
+            Object.defineProperty = original;
+        }
+        var d = Object.getOwnPropertyDescriptor(f, "name");
+        [calls, f.name, f.length, g.name, d.writable, d.enumerable, d.configurable].join()
+    "#;
+    assert_eq!(eval(source), "0,f,1,named,false,false,true");
+}

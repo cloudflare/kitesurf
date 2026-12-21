@@ -127,20 +127,8 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_define_data_prop_atom(
-        &mut self,
-        target: u8,
-        value: u8,
-        atom: Atom,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let atom_idx = self.chunk_atom_idx(atom)?;
-        let payload = target as u32 | ((value as u32) << 8) | ((atom_idx as u32) << 16);
-        self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
-        Ok(())
-    }
-
-    /// Defines the own `name` property with the standard function attributes.
+    // SetFunctionName is an internal definition, not a call through the page's
+    // replaceable Object.defineProperty. Only the name itself needs a temporary.
     pub(crate) fn emit_define_function_name(
         &mut self,
         value_reg: u8,
@@ -148,28 +136,12 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        let key = self.alloc_temp(span)?;
-        let name_atom = self.atoms.intern("name");
-        self.emit_atom_key_const(name_atom, key, span)?;
-        let name_val = self.alloc_temp(span)?;
-        self.emit_atom_key_const(name, name_val, span)?;
-        let desc = self.alloc_temp(span)?;
-        self.emit_abx(Opcode::NewObject, desc, 0, span);
-        let value_atom = self.atoms.intern("value");
-        self.emit_define_data_prop_atom(desc, name_val, value_atom, span)?;
-        let falsity = self.alloc_temp(span)?;
-        self.emit_bool(false, falsity, span);
-        let truth = self.alloc_temp(span)?;
-        self.emit_bool(true, truth, span);
-        for (atom_name, value) in [
-            ("writable", falsity),
-            ("enumerable", falsity),
-            ("configurable", truth),
-        ] {
-            let atom = self.atoms.intern(atom_name);
-            self.emit_define_data_prop_atom(desc, value, atom, span)?;
-        }
-        self.emit_object_call("defineProperty", value_reg, &[value_reg, key, desc], span)?;
+        let text = self.alloc_temp(span)?;
+        self.emit_atom_key_const(name, text, span)?;
+        let key = self.atoms.intern("name");
+        let index = self.chunk_atom_idx(key)?;
+        let payload = u32::from(value_reg) | (u32::from(text) << 8) | (u32::from(index) << 16);
+        self.emit_ext(ExtOp::DefineDataProp, DEFINE_FUNCTION_NAME, payload, span);
         self.free_temps(mark);
         Ok(())
     }
