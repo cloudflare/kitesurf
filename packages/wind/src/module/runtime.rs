@@ -21,10 +21,12 @@ use crate::module::namespace::{
     mangle_atom, ns_atom, run_chunk,
 };
 use crate::module::options::import_request;
-use crate::module::rewrite::{ImmutableBinding, compile_source, predeclare_source, rewrite_chunks};
+use crate::module::rewrite::{
+    ImmutableBinding, SourceChunks, compile_source, predeclare_source, rewrite_chunks,
+};
 use crate::parser::parse_script;
 use crate::realm::{Intrinsics, Realm};
-use crate::value::{ChunkId, Value};
+use crate::value::Value;
 use crate::vm::{Vm, get_property, set_property};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
@@ -67,7 +69,7 @@ pub trait ModuleSourceLoader {
 
 #[derive(Clone, Copy)]
 enum ModuleKind {
-    Source(ChunkId),
+    Source(SourceChunks),
     Json(Value),
     Text(Value),
     Namespace(Value),
@@ -164,11 +166,11 @@ fn prepare_module(
             ModuleKind::Text(Value::from_string(vm.heap.strings.intern_str(&text)))
         }
         (ModuleSource::Source(text), None) => {
-            let (info, chunk, immutable) = compile_source(vm, &text)?;
+            let (info, chunks, immutable) = compile_source(vm, &text)?;
             return Ok((
                 info,
                 PreparedModule {
-                    kind: ModuleKind::Source(chunk),
+                    kind: ModuleKind::Source(chunks),
                     immutable,
                 },
             ));
@@ -529,7 +531,7 @@ impl ModuleHost for EvalHost<'_, '_> {
             .ok_or_else(|| internal("missing module"))?;
         self.1.referrer = graph.record(module).url.clone();
         match kind {
-            ModuleKind::Source(chunk) => match run_chunk(self.0, chunk, &mut self.1) {
+            ModuleKind::Source(chunks) => match run_chunk(self.0, chunks.body, &mut self.1) {
                 Ok(_) => Ok(()),
                 Err(error) => {
                     if let Some(value) = self.0.take_thrown_value(&error) {
@@ -846,11 +848,11 @@ impl ModuleRuntime {
                 .ok_or_else(|| internal("missing prepared module"))?;
             let kind = prepared.kind;
             match kind {
-                ModuleKind::Source(chunk) => {
+                ModuleKind::Source(chunks) => {
                     let meta = self.build_import_meta(vm, seed, id, &key.0)?;
-                    let rename = predeclare_source(vm, seed, &self.graph, id, chunk)?;
+                    let rename = predeclare_source(vm, seed, &self.graph, id, chunks.link)?;
                     let throw_helper = vm.atoms.intern(IMMUTABLE_ASSIGN_HELPER);
-                    rewrite_chunks(vm, chunk, &rename, meta, &prepared.immutable, throw_helper)?;
+                    rewrite_chunks(vm, chunks, &rename, meta, &prepared.immutable, throw_helper)?;
                 }
                 ModuleKind::Json(value) | ModuleKind::Text(value) => {
                     let global = mangle_atom(vm, seed, id, default_atom);
@@ -870,7 +872,14 @@ impl ModuleRuntime {
             }
             self.modules.insert(id, kind);
         }
-        self.build_namespaces(vm, seed, &new_ids)
+        self.build_namespaces(vm, seed, &new_ids)?;
+        // Functions exist before any body runs, because a cycle can call them first.
+        for id in new_ids {
+            if let ModuleKind::Source(chunks) = self.modules[&id] {
+                run_chunk(vm, chunks.link, &mut crate::DefaultHost)?;
+            }
+        }
+        Ok(())
     }
 
     fn unprocessed(&self, entry: ModuleId) -> Vec<ModuleId> {

@@ -33,6 +33,7 @@ pub(crate) use verify::instruction_words;
 use crate::atom::AtomTable;
 use crate::compiler::bytecode::ChunkArena;
 use crate::compiler::emit::Compiler;
+use crate::compiler::module::ModulePart;
 use crate::error::JsError;
 use crate::heap::Heap;
 use crate::parser::PError;
@@ -208,7 +209,7 @@ fn compile_script_inner(
         chunks,
         strict,
     );
-    compiler.compile_root(program, false, strict)
+    compiler.compile_root(program, None, strict)
 }
 
 /// Compiles a parsed ES module into a new entry chunk (always strict).
@@ -218,11 +219,24 @@ pub fn compile_module(
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
 ) -> Result<ChunkId, JsError> {
-    compile_module_inner(program, heap, atoms, chunks).map_err(PError::into_inner)
+    compile_module_part(program, ModulePart::Whole, heap, atoms, chunks).map_err(PError::into_inner)
 }
 
-fn compile_module_inner(
+/// Compiles a parsed ES module into a link chunk and the body chunk that must run after it.
+pub(crate) fn compile_linked_module(
     program: &Program,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+) -> Result<(ChunkId, ChunkId), JsError> {
+    let mut part =
+        |part| compile_module_part(program, part, heap, atoms, chunks).map_err(PError::into_inner);
+    Ok((part(ModulePart::Link)?, part(ModulePart::Body)?))
+}
+
+fn compile_module_part(
+    program: &Program,
+    part: ModulePart,
     heap: &mut Heap,
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
@@ -235,5 +249,5 @@ fn compile_module_inner(
         chunks,
         true,
     );
-    compiler.compile_root(program, true, true)
+    compiler.compile_root(program, Some(part), true)
 }

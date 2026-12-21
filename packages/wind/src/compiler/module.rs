@@ -24,14 +24,30 @@ pub(super) enum ModItem {
     Skip,
 }
 
+/// The part of a module that one chunk runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModulePart {
+    Whole,
+    /// Declares the bindings and creates the functions, so import cycles can call them early.
+    Link,
+    /// The statements, which need the `Link` chunk to have run.
+    Body,
+}
+
 impl<'a> Compiler<'a> {
-    pub(crate) fn compile_module_root(&mut self, program: &Program) -> Result<(), JsError> {
+    pub(crate) fn compile_module_root(
+        &mut self,
+        program: &Program,
+        part: ModulePart,
+    ) -> Result<(), JsError> {
         let span = Span::default();
         self.validate_module_exports(program)?;
-        self.hoist_module(program, span)?;
-        let default_atom = self.atoms.intern("*default*");
-        let items = self.collect_module_items(program);
-        self.compile_module_items_with_using(&items, default_atom)?;
+        self.hoist_module(program, part, span)?;
+        if part != ModulePart::Link {
+            let default_atom = self.atoms.intern("*default*");
+            let items = self.collect_module_items(program);
+            self.compile_module_items_with_using(&items, default_atom)?;
+        }
         let mark = self.temp_mark();
         let dst = self.alloc_temp(span)?;
         self.emit_undefined(dst, span);
@@ -61,7 +77,12 @@ impl<'a> Compiler<'a> {
         out
     }
 
-    fn hoist_module(&mut self, program: &Program, span: Span) -> Result<(), JsError> {
+    fn hoist_module(
+        &mut self,
+        program: &Program,
+        part: ModulePart,
+        span: Span,
+    ) -> Result<(), JsError> {
         let mut decls: Vec<(Atom, BindingKind)> = Vec::new();
         let mut functions: Vec<(Atom, FnId, Option<Atom>)> = Vec::new();
         let default_binding = self.atoms.intern("*default*");
@@ -116,12 +137,18 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             self.bind_local(atom, kind, 0, 0, false, true)?;
+            if part == ModulePart::Body {
+                continue;
+            }
             let idx = self.chunk_atom_idx(atom)?;
             let op = match kind {
                 BindingKind::Var | BindingKind::Function => ExtOp::DeclareGlobalVar,
                 _ => ExtOp::DeclareGlobalLex,
             };
             self.emit_ext(op, 0, idx as u32, span);
+        }
+        if part == ModulePart::Body {
+            return Ok(());
         }
         for (atom, func, display_name) in functions {
             let mark = self.temp_mark();

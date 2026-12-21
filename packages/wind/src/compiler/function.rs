@@ -7,6 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
+use crate::compiler::module::ModulePart;
 use crate::compiler::scope::{
     analyze_lexicals, collect_block_lexicals, collect_function_vars, BindingKind,
 };
@@ -830,12 +831,13 @@ impl<'a> Compiler<'a> {
     pub(crate) fn compile_root(
         &mut self,
         program: &Program,
-        is_module: bool,
+        module: Option<ModulePart>,
         strict: bool,
     ) -> Result<ChunkId, JsError> {
-        let name = self
-            .atoms
-            .intern(if is_module { "module" } else { "script" });
+        let name = self.atoms.intern(match module {
+            Some(_) => "module",
+            None => "script",
+        });
         let strict_flag = strict || program.strict;
         self.push_func(None, strict_flag, false, name);
         self.ctx_mut().source_span = Span::new(0, u32::MAX);
@@ -850,8 +852,8 @@ impl<'a> Compiler<'a> {
         let scope_idx = self.push_scope_frame(0);
         self.ctx_mut().func_scope = scope_idx;
         self.bind_local(self.atom_this, BindingKind::Param, 0, 0, false, false)?;
-        if is_module {
-            self.compile_module_root(program)?;
+        if let Some(part) = module {
+            self.compile_module_root(program, part)?;
         } else {
             self.compile_script_root(program)?;
             self.record_eval_scope("script", 0, None);

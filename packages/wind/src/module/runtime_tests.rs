@@ -543,3 +543,32 @@ fn hoisted_default_functions_are_named_before_evaluation() {
     let want: Vec<&str> = cases.iter().map(|case| case.2).collect();
     assert_eq!(got, want);
 }
+
+#[test]
+fn functions_are_ready_before_any_module_of_a_cycle_runs() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    // `b` runs first: it calls into `a`, whose body has not started.
+    l.source(
+        "a",
+        "import { seen } from 'b'; import * as self from 'a';\
+         export function named() { return later === undefined ? 'named' : later; }\
+         export async function pending() {}\
+         export default function () { return typeof set; }\
+         export var later; function set(v) { later = v; } export { set, seen, self };\
+         export let value = 1; export function readValue() { return value; }",
+    );
+    l.source(
+        "b",
+        "import dflt, { named, set, pending, readValue, self } from 'a';\
+         let early; try { readValue(); early = 'no error' } catch (e) { early = e.name }\
+         const first = named(); set('set early');\
+         export const seen = [first, named(), dflt(), dflt.name, pending() instanceof Promise,\
+           self.named === named, early].join();",
+    );
+    let ns = load_typed(&mut rt, &mut r, &mut l, "a", None);
+    let seen = get(&mut r.vm, ns, "seen");
+    let want = "named,set early,function,default,true,true,ReferenceError";
+    assert_eq!(as_text(&r.vm, seen), want);
+    let later = get(&mut r.vm, ns, "later");
+    assert_eq!(as_text(&r.vm, later), "set early");
+}

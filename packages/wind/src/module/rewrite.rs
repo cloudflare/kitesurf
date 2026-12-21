@@ -8,7 +8,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::{
     ChunkBody, ExtOp, Opcode, decode_a, decode_bx, decode_op, encode_abc, encode_abx,
 };
-use crate::compiler::{compile_module, instruction_words};
+use crate::compiler::{compile_linked_module, instruction_words};
 use crate::error::{ErrorKind, JsError, Span};
 use crate::module::graph::{BindingName, ModuleGraph, ModuleId, ModuleStaticInfo, extract_module_info};
 use crate::module::namespace::mangle_atom;
@@ -24,6 +24,13 @@ type Res<T> = Result<T, JsError>;
 pub(crate) struct ImmutableBinding {
     pub(crate) atom: Atom,
     pub(crate) init_span: Option<Span>,
+}
+
+/// The chunks of one source module: `link` declares its bindings and functions.
+#[derive(Clone, Copy)]
+pub(crate) struct SourceChunks {
+    pub(crate) link: ChunkId,
+    pub(crate) body: ChunkId,
 }
 
 fn internal(message: &str) -> JsError {
@@ -84,12 +91,13 @@ pub(crate) fn collect_immutable(program: &Program) -> Vec<ImmutableBinding> {
 pub(crate) fn compile_source(
     vm: &mut Vm,
     source: &str,
-) -> Res<(ModuleStaticInfo, ChunkId, Vec<ImmutableBinding>)> {
+) -> Res<(ModuleStaticInfo, SourceChunks, Vec<ImmutableBinding>)> {
     let program = parse_module(source, &mut vm.atoms)?;
     let info = extract_module_info(&program, &mut vm.atoms)?;
     let immutable = collect_immutable(&program);
-    let chunk = compile_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?;
-    Ok((info, chunk, immutable))
+    let (link, body) =
+        compile_linked_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?;
+    Ok((info, SourceChunks { link, body }, immutable))
 }
 
 fn collect_root_bindings(vm: &Vm, chunk: ChunkId) -> Res<Vec<(Atom, bool)>> {
@@ -213,13 +221,13 @@ fn rewrite_body(
 
 pub(crate) fn rewrite_chunks(
     vm: &mut Vm,
-    root: ChunkId,
+    source: SourceChunks,
     rename: &FxHashMap<Atom, Atom>,
     meta: Atom,
     immutable: &[ImmutableBinding],
     throw_helper: Atom,
 ) -> Res<()> {
-    let (mut stack, mut seen) = (vec![root], FxHashSet::default());
+    let (mut stack, mut seen) = (vec![source.link, source.body], FxHashSet::default());
     while let Some(chunk) = stack.pop() {
         if !seen.insert(chunk) {
             continue;
