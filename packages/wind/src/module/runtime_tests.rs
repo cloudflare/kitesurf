@@ -290,11 +290,12 @@ fn reclaim_atoms_preserves_live_global_namespace_keys() {
             &mut crate::DefaultHost,
         )
         .expect("host ns");
-    l.sources.insert(
-        ("baked".to_owned(), None),
-        ModuleSource::Namespace(host_ns),
+    l.sources
+        .insert(("baked".to_owned(), None), ModuleSource::Namespace(host_ns));
+    l.source(
+        "importer",
+        "import { other } from './baked'; export const v = other;",
     );
-    l.source("importer", "import { other } from './baked'; export const v = other;");
     let _ = load_typed(&mut rt, &mut r, &mut l, "importer", None);
     let _ = r.vm.reclaim_atoms(0);
     let g18 = "var d = Object.defineProperty;\n\

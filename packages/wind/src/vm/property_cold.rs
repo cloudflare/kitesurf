@@ -477,19 +477,34 @@ pub(super) fn try_set_own(
             }
             return Ok(false);
         }
-        let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux) else { return Ok(false); };
-        if let Some(entry) = dict.get_mut(atom) { entry.value = value; bump_proto_if_needed(vm, id); }
+        let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux) else {
+            return Ok(false);
+        };
+        if let Some(entry) = dict.get_mut(atom) {
+            entry.value = value;
+            bump_proto_if_needed(vm, id);
+        }
         return Ok(true);
     }
-    let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else { return Ok(false); };
-    if slot.flags.is_accessor() { return Ok(false); }
-    if !slot.flags.is_writable() { return if strict { Err(type_error("property is not writable")) } else { Ok(false) }; }
+    let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else {
+        return Ok(false);
+    };
+    if slot.flags.is_accessor() {
+        return Ok(false);
+    }
+    if !slot.flags.is_writable() {
+        return if strict {
+            Err(type_error("property is not writable"))
+        } else {
+            Ok(false)
+        };
+    }
     write_own_slot(vm, id, slot.offset, value)?;
     bump_proto_if_needed(vm, id);
     Ok(true)
 }
 #[rustfmt::skip]
-fn set_on_host_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, proto: ObjectId, recv: Value, atom: Atom, value: Value, strict: bool) -> Result<Option<bool>, JsError> {
+fn set_on_host_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, (id, proto): (ObjectId, ObjectId), recv: Value, atom: Atom, value: Value, strict: bool) -> Result<Option<bool>, JsError> {
     let (handle, key) = (vm.heap.header(proto).host_handle(), atom_key_value(vm, atom));
     if let Some(desc) = host.host_get_own_prop_desc(vm, handle, key)? {
         if desc.get.is_some() || desc.set.is_some() {
@@ -513,7 +528,7 @@ pub(super) fn set_on_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: Object
     while let Some(proto) = current {
         let header = vm.heap.header(proto);
         if header.kind == ObjectKind::Host {
-            if let Some(handled) = set_on_host_proto(vm, host, id, proto, recv, atom, value, strict)? { return Ok(handled); }
+            if let Some(handled) = set_on_host_proto(vm, host, (id, proto), recv, atom, value, strict)? { return Ok(handled); }
             current = host.host_get_proto(vm, header.host_handle())?;
             continue;
         }
