@@ -1123,7 +1123,12 @@ impl Document {
                     self.refresh_base_url();
                 }
             }
-            Some(tracked) if tracked == node => self.refresh_base_url(),
+            Some(tracked) if tracked == node => {
+                self.refresh_base_url();
+                // The shim resolves href with the platform's URL parser, which keeps a file: host
+                // that ours drops, so baseURI can change while our own base URL stays equal.
+                self.bump_base_epoch();
+            }
             Some(tracked) => {
                 let connected = self.is_node_connected(node);
                 if connected
