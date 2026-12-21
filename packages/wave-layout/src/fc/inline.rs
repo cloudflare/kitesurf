@@ -1005,6 +1005,8 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
             _ if is_inline_level_box(node.kind, node_style.display) => {
                 let owner = relative_inline_owner(ctx, node.node_id, root_node_id, s);
                 s.raw.push(Raw::Atomic(id, owner));
+                seen = true;
+                prior_space = false;
             }
             _ => {}
         }
@@ -2333,10 +2335,12 @@ fn make_plans(input: PlanInput<'_>, plans: &mut Vec<Plan>) {
                 }
             }
             used += width;
-            plan_height = plan_height.max(item_line_height(item, parts_pool, 0.0));
+            plan_height = plan_height.max(item_line_height(item, parts_pool, 0.0, quirks));
             shown |= item.visible();
             if !matches!(item, Item::Edge(_)) && !item.is_bidi_marker(parts_pool) {
-                tail = item.trailing();
+                if !matches!(item, Item::Oof(_, _, _) | Item::OofBlock(_, _, _)) {
+                    tail = item.trailing();
+                }
                 prev_break_after = item.break_after(wrap);
                 if prev_break_after && !item.mandatory() {
                     last_break = Some((index + 1, used, tail, plan_height, shown));
@@ -3159,6 +3163,17 @@ fn justify_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, extra: f32, 
     let e = s.saturating_add(len as usize).min(glyphs.len());
     for glyph in &mut glyphs[s..e] { if vertical { glyph.y_advance += each; } else { glyph.x_advance += each; } }
 }
+fn trailing_only_items(items: &[Item], pool: &[Part], mut index: usize, end: usize) -> bool {
+    while index < end {
+        match items.get(index) {
+            Some(Item::Edge(_) | Item::Oof(_, _, _) | Item::OofBlock(_, _, _)) => {}
+            Some(item) if item.is_bidi_marker(pool) => {}
+            _ => return false,
+        }
+        index += 1;
+    }
+    true
+}
 fn build_visuals(items: &[Item], pool: &[Part], plan: Plan, align: TextAlign, extras: &mut Vec<f32>, out: &mut Vec<VisualItem>) {
     out.clear();
     let span = plan.end.saturating_sub(plan.start);
@@ -3182,7 +3197,7 @@ fn build_visuals(items: &[Item], pool: &[Part], plan: Plan, align: TextAlign, ex
                 if text.conditional_hyphen && !(i + 1 == plan.end && (plan.end < items.len() || plan.wrapped)) { continue; }
                 for (part_index, part) in text.parts(pool).iter().enumerate() {
                 if part.soft_hyphen && !(i + 1 == plan.end && (plan.end < items.len() || plan.wrapped)) { continue; }
-                let trim_trailing = i + 1 == plan.end && plan.trailing > 0.0 && part.trailing_width > 0.0;
+                let trim_trailing = trailing_only_items(items, pool, i + 1, plan.end) && plan.trailing > 0.0 && part.trailing_width > 0.0;
                 let trimmed = if trim_trailing { part.trailing_width } else { 0.0 };
                 let extra = if !do_justify || part.trailing_len == 0 || trim_trailing { 0.0 } else { extras[i - plan.start] };
                 let width = (part.width(logical) - trimmed).max(0.0) + extra;
@@ -3405,10 +3420,10 @@ fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
 fn strut_line_height(style: &BoxStyle, fonts: &wave_text::fonts::FontRegistry) -> f32 {
     style_metrics(fonts, style).2.max(0.0)
 }
-fn item_line_height(item: &Item, pool: &[Part], strut: f32) -> f32 {
+fn item_line_height(item: &Item, pool: &[Part], strut: f32, quirks: bool) -> f32 {
     let mut height = strut.max(0.0);
     match item {
-        Item::Text(text) if !text.conditional_hyphen => for part in text.parts(pool) { if !part.bidi_only { height = height.max(part.line_height); } },
+        Item::Text(text) if !text.conditional_hyphen && !(quirks && !text.visible) => for part in text.parts(pool) { if !part.bidi_only { height = height.max(part.line_height); } },
         Item::Atomic(atom) => height = height.max(atom.block).max(atom.ascent_metric() + atom.descent_metric()),
         _ => {}
     }

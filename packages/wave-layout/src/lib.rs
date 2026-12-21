@@ -613,7 +613,17 @@ impl LayoutEngine {
         if new_id == old_id {
             return false;
         }
+        let new_rect = self
+            .fragments
+            .get(new_id)
+            .map(|fragment| fragment.border_rect);
         self.fragments.replace_fragment_content(old_id, new_id);
+        let root_rect = new_rect.map_or(old_unrounded, |rect| PhysicalRect {
+            x: old_unrounded.x,
+            y: old_unrounded.y,
+            width: rect.width,
+            height: rect.height,
+        });
         let grid = self.round_grid.unwrap_or((1.0, 1.0));
         round_grid::round_subtree(
             &mut self.fragments,
@@ -621,7 +631,7 @@ impl LayoutEngine {
             grid,
             &mut self.round_backup,
             old_id,
-            old_unrounded,
+            root_rect,
             parent_origin,
         );
         if self.round_grid.is_none() {

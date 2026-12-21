@@ -337,6 +337,11 @@ fn node_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> Vec<Ph
         .filter_map(|&frag_id| absolute_border_rect(tree, frag_id, scroll))
         .collect();
     let Some(frag_id) = tree.inline_fragment_for_node(node) else {
+        if rects.is_empty() {
+            if let Some(evicted) = sole_evicted_inline_rect(tree, scroll) {
+                rects.push(evicted);
+            }
+        }
         return rects;
     };
     let Some(fragment) = tree.get(frag_id) else {
@@ -359,6 +364,23 @@ fn node_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> Vec<Ph
         }
     }
     rects
+}
+
+fn sole_evicted_inline_rect(tree: &FragmentTree, scroll: &ScrollState) -> Option<PhysicalRect> {
+    let root = tree.root()?;
+    let mut found = None;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let fragment = tree.get(id)?;
+        if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
+            if found.is_some() {
+                return None;
+            }
+            found = absolute_border_rect(tree, id, scroll);
+        }
+        stack.extend(tree.children(id));
+    }
+    found
 }
 
 fn collect_line_item_rect(
@@ -840,9 +862,11 @@ fn sticky_containing_block(
     };
     let Some(cb_id) = cb_id else {
         return Some(inset_by_sticky_margins(
-            sticky_fragment,
             tree,
+            frag_id,
+            sticky_fragment,
             constraint.containing_block,
+            scroll,
         ));
     };
     let fragment = tree.get(cb_id)?;
@@ -866,20 +890,52 @@ fn sticky_containing_block(
             (border.height - edges.top - edges.bottom - padding.top - padding.bottom).max(0.0),
         )
     };
-    Some(inset_by_sticky_margins(sticky_fragment, tree, cb))
+    Some(inset_by_sticky_margins(
+        tree,
+        frag_id,
+        sticky_fragment,
+        cb,
+        scroll,
+    ))
 }
 
 fn inset_by_sticky_margins(
-    sticky_fragment: &crate::fragment::Fragment,
     tree: &FragmentTree,
+    frag_id: FragmentId,
+    sticky_fragment: &crate::fragment::Fragment,
     cb: PhysicalRect,
+    scroll: &ScrollState,
 ) -> PhysicalRect {
     let margin = sticky_fragment.margin(tree);
+    let base = layout_point(tree, frag_id).unwrap_or_else(|| point(cb.x, cb.y));
+    let ancestor = sticky_layout_shift(tree, frag_id, scroll, false).unwrap_or_default();
+    let origin = point(base.x + ancestor.x, base.y + ancestor.y);
+    let size = (
+        sticky_fragment.border_rect.width,
+        sticky_fragment.border_rect.height,
+    );
+    let effective = |value: f32, distance: f32| {
+        if distance < value {
+            distance.max(0.0)
+        } else {
+            value
+        }
+    };
+    let left = effective(margin.left, origin.x - margin.left - cb.x);
+    let right = effective(
+        margin.right,
+        cb.x + cb.width - (origin.x + size.0 + margin.right),
+    );
+    let top = effective(margin.top, origin.y - margin.top - cb.y);
+    let bottom = effective(
+        margin.bottom,
+        cb.y + cb.height - (origin.y + size.1 + margin.bottom),
+    );
     rect(
-        cb.x + margin.left,
-        cb.y + margin.top,
-        (cb.width - margin.left - margin.right).max(0.0),
-        (cb.height - margin.top - margin.bottom).max(0.0),
+        cb.x + left,
+        cb.y + top,
+        (cb.width - left - right).max(0.0),
+        (cb.height - top - bottom).max(0.0),
     )
 }
 

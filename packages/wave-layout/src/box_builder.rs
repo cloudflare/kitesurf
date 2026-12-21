@@ -23,8 +23,8 @@ use crate::box_tree::{
     BOX_FLAG_INLINE_DOM_DIRECT,
 };
 use crate::style_extract::{
-    extract_box_style, BoxStyle, ContentPiece, DisplayMode, FlexDirection, FloatSide,
-    LengthPctAuto, ListStyleType, PositionKind, RareBoxStyle, VerticalAlign,
+    extract_box_style, BorderCollapse, BoxStyle, ContentPiece, DisplayMode, FlexDirection,
+    FloatSide, LengthPct, LengthPctAuto, ListStyleType, PositionKind, RareBoxStyle, VerticalAlign,
 };
 use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
@@ -468,6 +468,12 @@ impl Builder<'_> {
                 return id;
             }
             let mut style = extract_box_style(computed);
+            // CSS 2.1 §17.6.2: the collapsing border model ignores table padding.
+            if matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable)
+                && style.border_collapse == BorderCollapse::Collapse
+            {
+                style.padding = [LengthPct::Px(0.0); 4];
+            }
             let display = *computed.get_box().get_display();
             if display.inside() == DisplayInside::WebkitBox {
                 style.display = DisplayMode::Flex;

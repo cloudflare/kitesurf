@@ -300,10 +300,15 @@ pub fn layout_oof_candidates(
             },
             None => (spec_w, spec_h),
         };
-        let mut content_w =
-            pref_w.or_else(|| stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w));
-        let mut content_h =
-            pref_h.or_else(|| stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h));
+        let is_table = matches!(kind, BoxKind::Table | BoxKind::AnonymousTableWrapper);
+        let mut content_w = pref_w;
+        let mut content_h = pref_h;
+        if !is_table {
+            content_w = content_w
+                .or_else(|| stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w));
+            content_h = content_h
+                .or_else(|| stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h));
+        }
         let both_auto = spec_w.is_none() && spec_h.is_none();
         if ratio.is_some() && both_auto {
             if mode.is_vertical() {
@@ -374,45 +379,53 @@ pub fn layout_oof_candidates(
                 });
             }
         }
-        if content_w.is_none() {
-            let mut measure_space =
-                ConstraintSpace::for_viewport(cb_w, cb_h, mode, style.direction, false);
-            measure_space.pct_inline = Some(if mode.is_vertical() { cb_h } else { cb_w });
-            measure_space.fixed_inline = Some(if mode.is_vertical() { cb_h } else { cb_w });
-            let intrinsic = ctx.measure_intrinsic(candidate.box_id, &measure_space);
-            let available = if mode.is_vertical() {
-                (cb_h
+        if mode.is_vertical() {
+            if content_h.is_none() {
+                let available = (cb_h
                     - v_insets[0].unwrap_or(0.0)
                     - v_insets[1].unwrap_or(0.0)
                     - margin[0].unwrap_or(0.0)
                     - margin[2].unwrap_or(0.0)
                     - extra_h)
-                    .max(0.0)
-            } else {
-                (cb_w
-                    - h_insets[0].unwrap_or(0.0)
-                    - h_insets[1].unwrap_or(0.0)
-                    - margin[3].unwrap_or(0.0)
-                    - margin[1].unwrap_or(0.0)
-                    - extra_w)
-                    .max(0.0)
-            };
-            let shrink = intrinsic
-                .min_content
-                .max(intrinsic.max_content.min(available))
-                .max(0.0);
-            let vertical_ratio = mode.is_vertical() && ratio.is_some() && both_auto;
-            if vertical_ratio {
-                let h = shrink.clamp(eff_min_h, eff_max_h);
-                content_h = Some(h);
-                content_w = ratio.map(|r| {
-                    ratio_content_w_from_h(r, h, extra_w, extra_h, border_box)
-                        .clamp(eff_min_w, eff_max_w)
-                });
-            } else {
-                content_w = Some(shrink.clamp(eff_min_w, eff_max_w));
+                    .max(0.0);
+                let shrink = shrink_inline_size(
+                    ctx,
+                    candidate.box_id,
+                    cb_w,
+                    cb_h,
+                    mode,
+                    style.direction,
+                    available,
+                );
+                content_h = Some(shrink.clamp(eff_min_h, eff_max_h));
             }
-            if !vertical_ratio && content_h.is_none() {
+            if content_w.is_none() {
+                if let Some(r) = ratio {
+                    content_w = content_h.map(|h| {
+                        ratio_content_w_from_h(r, h, extra_w, extra_h, border_box)
+                            .clamp(eff_min_w, eff_max_w)
+                    });
+                }
+            }
+        } else if content_w.is_none() {
+            let available = (cb_w
+                - h_insets[0].unwrap_or(0.0)
+                - h_insets[1].unwrap_or(0.0)
+                - margin[3].unwrap_or(0.0)
+                - margin[1].unwrap_or(0.0)
+                - extra_w)
+                .max(0.0);
+            let shrink = shrink_inline_size(
+                ctx,
+                candidate.box_id,
+                cb_w,
+                cb_h,
+                mode,
+                style.direction,
+                available,
+            );
+            content_w = Some(shrink.clamp(eff_min_w, eff_max_w));
+            if content_h.is_none() {
                 if let Some(r) = ratio {
                     content_h = content_w.map(|w| {
                         ratio_content_h_from_w(r, w, extra_w, extra_h, border_box)
@@ -432,27 +445,35 @@ pub fn layout_oof_candidates(
             && spec_h.is_none();
         let height_definite = content_h.is_some() && !ratio_auto_block;
         let used_content_h = if ratio_auto_block { None } else { content_h };
-        let content_w_value = content_w.unwrap_or(0.0);
-        let space =
-            child_constraint_space(cb, style, content_w_value, used_content_h, height_definite);
+        let space = child_constraint_space(cb, style, content_w, used_content_h, height_definite);
         let oof_before = ctx.oof_candidates.len();
         let frag_id = ctx.layout_child(candidate.box_id, &space, &mut ExclusionSpace::new());
         if cb_is_fixed_cb && ctx.oof_candidates.len() > oof_before {
             pending.extend(ctx.oof_candidates.drain(oof_before..));
         }
         let frag = ctx.fragments.get(frag_id);
-        let width = border_w.unwrap_or_else(|| frag.map_or(0.0, |f| f.border_rect.width));
+        let width = border_w.unwrap_or_else(|| {
+            let w = frag.map_or(0.0, |f| f.border_rect.width);
+            if mode.is_vertical() {
+                (w - extra_w).clamp(eff_min_w, eff_max_w) + extra_w
+            } else {
+                w
+            }
+        });
         let height = if ratio_auto_block {
             frag.map_or(0.0, |f| f.border_rect.height)
         } else {
             border_h.unwrap_or_else(|| frag.map_or(0.0, |f| f.border_rect.height))
         };
-        horizontal.size = horizontal.size.or(border_w);
-        vertical.size = vertical.size.or(if ratio_auto_block {
-            Some(height)
-        } else {
-            border_h
-        });
+        horizontal.size = horizontal.size.or(border_w).or(Some(width));
+        vertical.size = vertical
+            .size
+            .or(if ratio_auto_block {
+                Some(height)
+            } else {
+                border_h
+            })
+            .or(Some(height));
         let viewport_fixed = candidate.is_fixed && ctx.boxes.root() == Some(cb_box);
         let (hm_start, hm_end, h_pos) = solve_axis(&horizontal, width);
         let (vm_start, vm_end, v_pos) = solve_axis(&vertical, height);
@@ -861,6 +882,9 @@ pub fn record_sticky_constraint_in(
     };
     let box_id = fragment.box_id;
     let size = (fragment.border_rect.width, fragment.border_rect.height);
+    style.resolve_deferred_transform(size.0, size.1);
+    ctx.fragments
+        .set_transform(frag_id, style.transform(), style.transform_origin_pct());
     let kind = ctx.boxes.get(box_id).map(|node| node.kind);
     let table_part = matches!(
         kind,
@@ -1486,38 +1510,59 @@ fn apply_replaced_constraints(
     }
 }
 
+fn shrink_inline_size(
+    ctx: &mut LayoutCtx<'_>,
+    box_id: BoxId,
+    cb_w: f32,
+    cb_h: f32,
+    mode: WritingMode,
+    direction: Direction,
+    available: f32,
+) -> f32 {
+    let mut measure_space = ConstraintSpace::for_viewport(cb_w, cb_h, mode, direction, false);
+    let inline_cb = if mode.is_vertical() { cb_h } else { cb_w };
+    measure_space.pct_inline = Some(inline_cb);
+    measure_space.fixed_inline = Some(inline_cb);
+    let intrinsic = ctx.measure_intrinsic(box_id, &measure_space);
+    intrinsic
+        .min_content
+        .max(intrinsic.max_content.min(available))
+        .max(0.0)
+}
+
 fn child_constraint_space(
     cb: PhysicalRect,
     style: &BoxStyle,
-    content_w: f32,
+    content_w: Option<f32>,
     content_h: Option<f32>,
     height_definite: bool,
 ) -> ConstraintSpace {
     let mode = style.writing_mode;
-    let content_w = content_w.max(0.0);
+    let content_w_avail = content_w.unwrap_or(cb.width).max(0.0);
     let content_h_avail = content_h.unwrap_or(cb.height).max(0.0);
     let (inline, block) = if mode.is_vertical() {
-        (content_h_avail, content_w)
+        (content_h_avail, content_w_avail)
     } else {
-        (content_w, content_h_avail)
+        (content_w.unwrap_or(0.0).max(0.0), content_h_avail)
+    };
+    let block_definite = if mode.is_vertical() {
+        content_w.is_some()
+    } else {
+        height_definite
     };
     let mut space =
         ConstraintSpace::for_viewport(cb.width, cb.height, mode, style.direction, false);
     space.available = crate::geometry::LogicalSize { inline, block };
     space.pct_inline = Some(inline);
-    space.pct_block = height_definite.then_some(block);
+    space.pct_block = block_definite.then_some(block);
     space.fixed_inline = Some(inline);
-    space.fixed_block = height_definite.then_some(block);
+    space.fixed_block = block_definite.then_some(block);
     space.used_inline = if mode.is_vertical() {
         height_definite.then_some(inline)
     } else {
         Some(inline)
     };
-    space.used_block = if mode.is_vertical() {
-        Some(block)
-    } else {
-        height_definite.then_some(block)
-    };
+    space.used_block = block_definite.then_some(block);
     space.is_new_bfc = true;
     space
 }

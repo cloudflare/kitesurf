@@ -911,7 +911,10 @@ fn collect_fixed_cells(boxes: &BoxTree, st: &Structure, col: Option<&Collapsed>,
         if cell.col >= end { continue; }
         let Some(target) = fixed_cell_target(style, content_width, inset) else { continue };
         if cell.col_span == 1 {
-            apply_fixed_single_cell(style, &mut slots[cell.col], target, inset);
+            // CSS 2.1 §17.5.2.1: a column element width wins over a first-row cell width.
+            if slots[cell.col].is_none() {
+                apply_fixed_single_cell(style, &mut slots[cell.col], target, inset);
+            }
             continue;
         }
         let span = end - cell.col;
@@ -986,10 +989,21 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
     let definite = width_is_definite(table_style.width);
     let col_basis = explicit.map(to_content).unwrap_or(basis);
     let sx = if collapse { 0.0 } else { table_style.border_spacing.0 };
-    let cols = run.columns(&st, collapsed.as_ref(), col_basis, definite, sx);
     let spacing = sx * if st.cols == 0 { 2.0 } else { st.cols as f32 + 1.0 };
-    let mut min = cols.0.iter().sum::<f32>() + spacing;
-    let mut max = cols.1.iter().sum::<f32>() + spacing;
+    let fixed_layout = table_style.table_layout == TableLayoutMode::Fixed && definite;
+    let (mut min, mut max) = if fixed_layout {
+        let content = explicit.map(to_content).unwrap_or(basis);
+        let grid_avail = (content - spacing).max(0.0);
+        let widths = run.fixed(&st, collapsed.as_ref(), grid_avail, content, basis, sx);
+        let sum = widths.iter().sum::<f32>() + spacing;
+        (sum, sum)
+    } else {
+        let cols = run.columns(&st, collapsed.as_ref(), col_basis, definite, sx);
+        (
+            cols.0.iter().sum::<f32>() + spacing,
+            cols.1.iter().sum::<f32>() + spacing,
+        )
+    };
     let mut caption_min = 0.0f32;
     let mut caption_max = 0.0f32;
     for caption in st.top_caps.iter().chain(&st.bottom_caps) {
@@ -1081,7 +1095,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     }
     let fixed_layout = style.table_layout == TableLayoutMode::Fixed && definite_width;
     let caption_cap = if st.cells.is_empty() { caption_max } else { caption_min };
-    let min_b = (if fixed_layout { 0.0 } else { grid_min } + bp).max(caption_min);
+    let min_b = ((if fixed_layout { 0.0 } else { grid_min }) + bp).max(caption_min);
     let max_b = (grid_max_probe + bp).max(caption_cap).max(min_b);
     let width = match style.width.resolve(Some(basis)) {
         Some(w) => box_border_size(style, w.max(0.0), bp).max(min_b),
