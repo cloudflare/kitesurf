@@ -181,3 +181,44 @@ fn schedules_top_level_await_and_propagates_errors() {
     g.async_module_rejected(a2, internal("boom"));
     assert!(g.evaluate(e2, &mut h).is_err());
 }
+
+#[test]
+fn await_using_marks_module_async_and_eager_under_defer() {
+    let mut atoms = AtomTable::new();
+    let tla = [
+        "await using r = null;",
+        "if (true) { await using r = null; }",
+        "for (await using r of []);",
+        "for (await using r = null; ; ) break;",
+    ];
+    for src in tla {
+        assert!(info(src, &mut atoms).has_tla, "{src}");
+    }
+    let sync = [
+        "using r = null;",
+        "async function f() { await using r = null; }",
+    ];
+    for src in sync {
+        assert!(!info(src, &mut atoms).has_tla, "{src}");
+    }
+    let (g, _, entry) = setup(
+        vec![
+            (
+                "entry",
+                None,
+                r#"import defer * as ns from "d";export{ns};"#,
+            ),
+            ("d", None, "await using r = null;"),
+        ],
+        "entry",
+    );
+    let d = g.lookup_module("d", None).unwrap();
+    g.link(entry).unwrap();
+    let mut h = H(Vec::new(), Vec::new());
+    assert_eq!(
+        g.evaluate(entry, &mut h).unwrap(),
+        ModuleStatus::EvaluatingAsync
+    );
+    assert_eq!(h.1, vec![d]);
+    assert!(h.0.is_empty());
+}
