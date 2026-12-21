@@ -1017,6 +1017,7 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
         let Some(node) = ctx.boxes.get(id) else { continue };
         let node_style = ctx.boxes.style_by_id(node.style_id);
         if oof(node_style) {
+            if node.is_outside_marker() { continue; }
             let fixed = node_style.position == PositionKind::Fixed;
             let owner = inline_cb_owner(ctx, node.node_id, root_node_id, fixed, s);
             if node_style.original_inline_level() { s.raw.push(Raw::Oof(id, fixed, owner)); }
@@ -3461,7 +3462,7 @@ fn resolve_style_font_text(
     }
     fonts.resolve_ordered_detailed_cluster(&families, style.font_weight, style.font_style, style.font_stretch, text, options)
 }
-fn style_font_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> wave_text::fonts::FontMetrics {
+pub(crate) fn style_font_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> wave_text::fonts::FontMetrics {
     let id = resolve_style_font(fonts, style, None).map(|resolved| resolved.id);
     rounded_metrics(fonts, id, style.font_size)
 }
@@ -4572,5 +4573,5 @@ mod tests {
     }
 }
 }
-pub(crate) use inner::control_text_size;
+pub(crate) use inner::{control_text_size, style_font_metrics};
 pub use inner::{layout_inline, measure_inline, InlineScratch};

@@ -7,6 +7,7 @@
 use wave_dom::NodeId;
 use wave_layout::box_tree::{BoxKind, BoxTree};
 use wave_layout::fragment::FragmentTree;
+use wave_layout::geometry::PhysicalRect;
 use wave_layout::style_extract::PositionKind;
 use wave_layout::{BoxId, FragmentId};
 
@@ -66,7 +67,7 @@ fn marker_box(dom: &DomHandle, selector: &str) -> Option<BoxId> {
     })
 }
 
-fn marker_width(dom: &DomHandle, selector: &str) -> f32 {
+fn marker_rect(dom: &DomHandle, selector: &str) -> PhysicalRect {
     let marker = marker_box(dom, selector).expect("outside marker");
     let doc = dom.doc_for_test().borrow();
     let tree = doc.layout.fragments();
@@ -79,7 +80,11 @@ fn marker_width(dom: &DomHandle, selector: &str) -> f32 {
             .any(|line| line.rect.height > 0.0),
         "marker has a line"
     );
-    fragment.border_rect.width
+    fragment.border_rect
+}
+
+fn marker_width(dom: &DomHandle, selector: &str) -> f32 {
+    marker_rect(dom, selector).width
 }
 
 #[test]
@@ -96,6 +101,32 @@ fn an_outside_marker_is_shaped_from_its_items_style() {
         disc, number,
         "each item's marker text and font size are used"
     );
+}
+
+/// Digits, periods and spaces take different shares of the em in these fonts, so a width guessed
+/// from the font size leaves some of these markers short of their item or overlapping it.
+#[test]
+fn counter_markers_end_on_the_content_edge_in_every_font() {
+    let mut widths = Vec::new();
+    for font in ["serif", "sans-serif", "monospace"] {
+        let dom = DomHandle::new(
+            &format!(
+                "<!DOCTYPE html><body style='margin:0;font:16px {font}'>\
+                 <ol start=9><li id=a>x</li><li id=b>x</li></ol></body>"
+            ),
+            "https://example.com/",
+        );
+        dom.set_viewport(400, 300);
+        dom.resolve_layout();
+        let (nine, ten) = (marker_rect(&dom, "#a"), marker_rect(&dom, "#b"));
+        for marker in [nine, ten] {
+            let end = marker.x + marker.width;
+            assert!(end.abs() < 0.01, "{font}: {marker:?} ends at {end}");
+        }
+        assert!(ten.width > nine.width, "{font}: {ten:?} has one more digit");
+        widths.push(nine.width);
+    }
+    assert!(widths[2] > widths[0], "monospace is wider: {widths:?}");
 }
 
 #[test]

@@ -773,7 +773,7 @@ impl LayoutEngine {
 mod tests {
     use super::{BoxId, FragmentId, LayoutCacheEntry, LayoutEngine};
     use crate::box_tree::BoxKind;
-    use crate::fragment::FragmentPayload;
+    use crate::fragment::{Fragment, FragmentPayload};
     use crate::geometry::PhysicalRect;
     use crate::query;
     use crate::style_extract::PositionKind;
@@ -1126,17 +1126,30 @@ mod tests {
         }
     }
 
-    fn outside_marker_rect(engine: &LayoutEngine, item: NodeId) -> PhysicalRect {
+    fn item_fragment(engine: &LayoutEngine, item: NodeId) -> Fragment {
         let fragments = engine.fragments();
-        let item_frag = fragments.fragments_for_node(item)[0];
-        fragments
-            .children(item_frag)
-            .find_map(|id| {
-                let fragment = fragments.get(id)?;
-                let node = engine.boxes().get(fragment.box_id)?;
-                node.is_outside_marker().then_some(fragment.border_rect)
+        let id = fragments.fragments_for_node(item)[0];
+        *fragments.get(id).expect("item fragment")
+    }
+
+    fn outside_marker(engine: &LayoutEngine, item: NodeId) -> Fragment {
+        let first = item_fragment(engine, item).first_child;
+        let marker = first.and_then(|id| engine.fragments().get(id).copied());
+        marker
+            .filter(|marker| {
+                let node = engine.boxes().get(marker.box_id);
+                node.is_some_and(|node| node.is_outside_marker())
             })
-            .expect("the list item lays out its outside marker")
+            .expect("the list item lays out its outside marker below its content")
+    }
+
+    fn outside_marker_rect(engine: &LayoutEngine, item: NodeId) -> PhysicalRect {
+        outside_marker(engine, item).border_rect
+    }
+
+    fn outside_marker_baseline(engine: &LayoutEngine, item: NodeId) -> f32 {
+        let marker = outside_marker(engine, item);
+        marker.border_rect.y + marker.first_baseline().expect("marker baseline")
     }
 
     #[test]
@@ -1147,12 +1160,141 @@ mod tests {
              <ol style='direction:rtl;padding:0 40px 0 10px'><li id='rtl'>item</li></ol>\
              <ol style='padding:0 0 0 40px'><li id='ltr'>item</li></ol></body></html>",
         );
-        for (id, expected_x) in [("rtl", 310.0), ("ltr", 40.0)] {
+        for (id, expected_x) in [("rtl", 310.0), ("ltr", 11.2)] {
             let item = node_id(&doc, id);
             let marker = outside_marker_rect(&engine, item);
             close(rect_of(&doc, &engine, id).x + marker.x, expected_x);
-            close(marker.width, 0.0);
+            close(marker.width, 28.8);
         }
+    }
+
+    #[test]
+    fn outside_markers_end_on_the_content_edge_at_their_measured_width() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0} #spaced{letter-spacing:5px}\
+             #styled::marker{font-size:40px;content:'(' counter(list-item) ') '}\
+             #boxed{padding:7px 9px;border:3px solid;text-indent:30px;text-align:center}\
+             #bidi{list-style-type:'א 1. '}</style></head><body><ol start='9'>\
+             <li id='plain'>x</li><li id='wide'>x</li><li id='spaced'>x</li>\
+             <li id='styled'>x</li><li id='boxed'>x</li><li id='bidi'>x</li></ol></body></html>",
+        );
+        for (id, edge, width) in [
+            ("plain", 0.0, 28.8),
+            ("wide", 0.0, 38.4),
+            ("spaced", 0.0, 58.4),
+            ("styled", 0.0, 120.0),
+            ("boxed", 12.0, 38.4),
+            ("bidi", 0.0, 48.0),
+        ] {
+            let marker = outside_marker_rect(&engine, node_id(&doc, id));
+            close(marker.width, width);
+            close(marker.x + marker.width, edge);
+        }
+    }
+
+    #[test]
+    fn outside_symbols_are_centred_in_the_box_chrome_gives_them() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0} #rtl{direction:rtl}\
+             #open{list-style-type:disclosure-open} #text::marker{content:'\\2022'}</style></head>\
+             <body><ul><li id='disc'>x</li><li id='rtl'>x</li><li id='open'>x</li>\
+             <li id='text'>x</li></ul></body></html>",
+        );
+        let centre = |id: &str| {
+            let marker = outside_marker_rect(&engine, node_id(&doc, id));
+            marker.x + marker.width * 0.5
+        };
+        close(centre("disc"), -13.0);
+        close(centre("rtl"), rect_of(&doc, &engine, "rtl").width + 13.0);
+        close(centre("open"), -13.28);
+        close(centre("text"), -4.8);
+    }
+
+    #[test]
+    fn outside_markers_share_the_baseline_of_the_first_line() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body,p{margin:0} #tall span{font-size:40px}\
+             #leading{line-height:50px} #padded{padding-top:5.3px}\
+             #block p{padding-top:20px} #moved p{position:relative;top:7px}\
+             #image canvas{display:block;width:10px;height:50px}</style></head><body><ol>\
+             <li id='tall'><span>x</span></li><li id='leading'>x</li>\
+             <li id='padded'>x</li><li id='block'><p>x</p></li><li id='moved'><p>x</p></li>\
+             <li id='image'><canvas></canvas>x</li></ol></body></html>",
+        );
+        for (id, baseline) in [
+            ("tall", 32.0),
+            ("leading", 30.0),
+            ("padded", 18.3),
+            ("block", 33.0),
+            ("moved", 13.0),
+            ("image", 63.0),
+        ] {
+            let item = node_id(&doc, id);
+            close(outside_marker_baseline(&engine, item), baseline);
+        }
+    }
+
+    #[test]
+    fn outside_markers_stay_beside_a_first_line_that_a_float_narrows() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body,ol{margin:0} div{float:left;height:20px}\
+             </style></head><body><div style='width:90px'></div><ol><li id='outer'>x</li>\
+             <li id='own' style='clear:both'><div style='width:30px'></div>x</li></ol>\
+             </body></html>",
+        );
+        for (id, edge) in [("outer", 50.0), ("own", 30.0)] {
+            let marker = outside_marker_rect(&engine, node_id(&doc, id));
+            close(marker.x + marker.width, edge);
+        }
+    }
+
+    #[test]
+    fn outside_markers_follow_vertical_lines() {
+        for mode in ["vertical-rl", "vertical-lr"] {
+            let (doc, engine) = layout_html(&format!(
+                "<!doctype html><html><head><style>body{{margin:0}} #rtl{{direction:rtl}}\
+                 ol{{writing-mode:{mode};height:300px;margin:0;padding:60px 0}}\
+                 #big::marker{{font-size:48px}}</style></head><body><ol><li id='ltr'>x</li>\
+                 <li id='rtl'>x</li><li id='big'>x</li></ol></body></html>"
+            ));
+            for id in ["ltr", "rtl", "big"] {
+                let item = item_fragment(&engine, node_id(&doc, id)).border_rect;
+                let marker = outside_marker_rect(&engine, node_id(&doc, id));
+                assert!(marker.height > 20.0, "{mode} {id}: {marker:?}");
+                close(marker.x + marker.width * 0.5, item.width * 0.5);
+                if id == "rtl" {
+                    close(marker.y, item.height);
+                } else {
+                    close(marker.y + marker.height, 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn outside_markers_keep_their_place_when_an_evicted_item_is_reshaped() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>body{margin:0} li{padding-top:5px}</style></head>\
+             <body><ol>",
+        );
+        for i in 0..400 {
+            html.push_str(&format!("<li id='i{i}'>item {i}</li>"));
+        }
+        html.push_str("</ol></body></html>");
+        let (doc, mut engine) = layout_html(&html);
+        let item = node_id(&doc, "i300");
+        let evicted = item_fragment(&engine, item).payload();
+        assert!(matches!(evicted, FragmentPayload::EvictedInline { .. }));
+        let before = outside_marker_rect(&engine, item);
+        close(outside_marker_baseline(&engine, item), 18.0);
+        let root = engine.fragments().root().expect("root fragment");
+        let scroll = crate::geometry::PhysicalPoint { x: 0.0, y: 6300.0 };
+        engine.scroll_mut().set(root, scroll);
+        let reshaped = engine.ensure_visible_inline_shaped(&doc, &mut TextContext::new());
+        assert!(reshaped > 0, "reshaped={reshaped}");
+        let shaped = item_fragment(&engine, item).payload();
+        assert!(matches!(shaped, FragmentPayload::LineRange { .. }));
+        assert_eq!(outside_marker_rect(&engine, item), before);
     }
 
     #[test]

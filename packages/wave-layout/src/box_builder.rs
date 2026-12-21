@@ -10,7 +10,6 @@ use style::selector_parser::PseudoElement;
 use style::values::computed::{Content, Quotes};
 use crate::counters::{format_marker, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle};
 use crate::counters::CounterStyleAliases;
-use crate::geometry::Direction;
 use wave_dom::element::{ElementData, FormControlState, ReplacedData};
 use wave_dom::flat_tree::{flat_children, flat_parent, for_each_flat_child, light_children};
 use wave_dom::{Document, NodeId, NodeKind};
@@ -24,7 +23,8 @@ use crate::box_tree::{
 };
 use crate::style_extract::{
     extract_box_style, BorderCollapse, BoxStyle, ContentPiece, DisplayMode, FlexDirection,
-    FloatSide, LengthPct, LengthPctAuto, ListStyleType, PositionKind, RareBoxStyle, VerticalAlign,
+    FloatSide, LengthPct, LengthPctAuto, ListStyleType, PositionKind, TextAlign,
+    VerticalAlign,
 };
 use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
@@ -1146,12 +1146,16 @@ impl Builder<'_> {
             .as_deref()
             .zip(marker_pseudo.as_ref())
             .and_then(|(cv, marker)| self.eval_content(marker, cv.get_quotes()));
+        let symbol = match content {
+            Some(_) => None,
+            None => symbol_list_style(&marker_style),
+        };
         let ordinal = self.counters.value("list-item");
         let text = content.or_else(|| format_marker(&marker_style, ordinal));
         if !ops.is_empty() {
             self.counters.exit_pseudo();
         }
-        let Some(text) = text.filter(|text| !text.is_empty()) else {
+        let Some(mut text) = text.filter(|text| !text.is_empty()) else {
             return;
         };
         let base_style = match marker_pseudo {
@@ -1161,10 +1165,11 @@ impl Builder<'_> {
         let text_style = self.text_style_for(base_style);
         let marker_text_style = if inside {
             text_style
-        } else if matches!(marker_style, MarkerStyle::Text(_)) && !text_has_bidi(&text) {
-            self.outside_string_marker_style(text_style)
         } else {
-            self.outside_marker_style(text_style, &text)
+            if symbol.is_some() {
+                text.truncate(text.trim_end().len());
+            }
+            self.outside_marker_style(text_style, symbol)
         };
         let marker = self.tree.alloc_synthetic_text(text, marker_text_style);
         if !inside {
@@ -1188,46 +1193,16 @@ impl Builder<'_> {
         marker_style_from_box(self.tree.style_by_id(style).list_style_type)
     }
 
-    fn outside_marker_style(&mut self, base: StyleId, text: &str) -> StyleId {
-        let mut style = self.tree.style_by_id(base).clone();
-        style.position = PositionKind::Absolute;
-        style.white_space = WhiteSpaceMode::Pre;
-        let chars = text.chars().count() as f32;
-        let sign = if style.direction == Direction::Rtl {
-            1.0
-        } else {
-            -1.0
-        };
-        let shift = sign * style.font_size * (0.6 * chars + 0.2);
-        style.rare = Some(std::sync::Arc::new(RareBoxStyle {
-            transform: Some([1.0, 0.0, 0.0, 1.0, shift, 0.0]),
-            transform_origin_pct: [0.5, 0.5],
-            content_text: None,
-            content_pieces: Box::new([]),
-            content_none: false,
-            grid: None,
-        }));
-        self.tree.push_style(style)
-    }
-
-    fn outside_string_marker_style(&mut self, base: StyleId) -> StyleId {
+    /// Without a `::marker` rule `base` is the item's own style, whose padding, size, alignment
+    /// and indent would move text that has to end on the item's content edge.
+    fn outside_marker_style(&mut self, base: StyleId, symbol: Option<ListStyleType>) -> StyleId {
         let parent = self.tree.style_by_id(base);
         let mut style = BoxStyle::inherited_for_anonymous(parent, DisplayMode::InlineBlock);
         style.position = PositionKind::Absolute;
-        style.width = LengthPctAuto::Px(0.0);
-        style.direction = match style.direction {
-            Direction::Ltr => Direction::Rtl,
-            Direction::Rtl => Direction::Ltr,
-        };
         style.white_space = WhiteSpaceMode::Pre;
-        style.rare = Some(std::sync::Arc::new(RareBoxStyle {
-            transform: None,
-            transform_origin_pct: [0.5, 0.5],
-            content_text: None,
-            content_pieces: Box::new([]),
-            content_none: false,
-            grid: None,
-        }));
+        style.text_align = TextAlign::Start;
+        style.text_indent = LengthPct::Px(0.0);
+        style.list_style_type = symbol.unwrap_or(ListStyleType::None);
         self.tree.push_style(style)
     }
 
@@ -1592,6 +1567,22 @@ fn marker_style_from_computed(value: &CounterStyle, aliases: &CounterStyleAliase
     }
 }
 
+/// The symbol `marker` draws, resolved here because layout sizes an outside symbol by its kind
+/// and the computed name can be an alias of a built-in style.
+fn symbol_list_style(marker: &MarkerStyle) -> Option<ListStyleType> {
+    let MarkerStyle::BuiltIn(kind) = marker else {
+        return None;
+    };
+    match kind {
+        CounterStyleKind::Disc => Some(ListStyleType::Disc),
+        CounterStyleKind::Circle => Some(ListStyleType::Circle),
+        CounterStyleKind::Square => Some(ListStyleType::Square),
+        CounterStyleKind::DisclosureOpen => Some(ListStyleType::DisclosureOpen),
+        CounterStyleKind::DisclosureClosed => Some(ListStyleType::DisclosureClosed),
+        _ => None,
+    }
+}
+
 fn marker_style_from_box(value: ListStyleType) -> MarkerStyle {
     let kind = match value {
         ListStyleType::None => return MarkerStyle::None,
@@ -1936,18 +1927,6 @@ fn reversed_auto_start(
         }
     }
     scan.start_value()
-}
-
-fn text_has_bidi(text: &str) -> bool {
-    text.chars().any(|ch| {
-        matches!(
-            ch as u32,
-            0x0590..=0x08FF
-                | 0x200E..=0x206F
-                | 0xFB1D..=0xFDFF
-                | 0xFE70..=0xFEFF
-        )
-    })
 }
 
 fn list_item_value(doc: &Document, node: NodeId) -> Option<i32> {
