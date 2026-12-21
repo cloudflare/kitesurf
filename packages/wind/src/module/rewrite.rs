@@ -8,7 +8,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::{
     ChunkBody, ExtOp, Opcode, decode_a, decode_bx, decode_op, encode_abc, encode_abx,
 };
-use crate::compiler::compile_module;
+use crate::compiler::{compile_module, instruction_words};
 use crate::error::{ErrorKind, JsError, Span};
 use crate::module::graph::{BindingName, ModuleGraph, ModuleId, ModuleStaticInfo, extract_module_info};
 use crate::module::namespace::mangle_atom;
@@ -102,7 +102,7 @@ fn collect_root_bindings(vm: &Vm, chunk: ChunkId) -> Res<Vec<(Atom, bool)>> {
     while pc < body.code.len() {
         let word = body.code[pc];
         if decode_op(word) != Opcode::Ext {
-            pc += 1;
+            pc += instruction_words(word);
             continue;
         }
         let op = decode_extop(decode_a(word));
@@ -157,7 +157,7 @@ fn rewrite_body(
                 let index = remap_atom(&mut body.atoms, decode_bx(word), rename)?;
                 body.code[pc] = encode_abx(Opcode::GetGlobalIc, decode_a(word), index);
             }
-            pc += 1;
+            pc += instruction_words(word);
             continue;
         }
         let header = word;
@@ -266,4 +266,36 @@ pub(crate) fn predeclare_source(
         rename.insert(atom, replacement);
     }
     Ok(rename)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::bytecode::BinaryConstOp;
+
+    #[test]
+    fn module_linker_skips_constant_payloads_that_look_like_headers() {
+        let mut vm = Vm::new();
+        let name = vm.intern("binding");
+        let alias = vm.intern("alias");
+        let mut body = ChunkBody {
+            atoms: vec![name],
+            consts: vec![Value::TRUE; Opcode::Ext as usize + 1],
+            ..ChunkBody::default()
+        };
+        let add = encode_abc(Opcode::BinaryConst, 0, 0, BinaryConstOp::Add as u8);
+        let declare = encode_abx(Opcode::Ext, ExtOp::DeclareGlobalVar as u8, 0);
+        let read = encode_abx(Opcode::GetGlobalIc, 0, 0);
+        let index = Opcode::Ext as u32;
+        body.code = vec![add, index, declare, 0, add, index, read];
+        let id = vm.chunks.push(body.clone());
+        let roots = collect_root_bindings(&vm, id).expect("bindings");
+        assert_eq!(roots, vec![(name, true)]);
+
+        let mut rename = FxHashMap::default();
+        rename.insert(name, alias);
+        rewrite_body(&mut body, &rename, alias, &[], alias).expect("rewrite");
+        assert_eq!(body.atoms[body.code[3] as usize], alias);
+        assert_eq!(body.atoms[decode_bx(body.code[6]) as usize], alias);
+    }
 }

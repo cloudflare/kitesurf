@@ -25,6 +25,7 @@ mod tests;
 
 pub use emit::verify_chunk;
 pub use swap::{crc32, deserialize_chunk, evict_chunk, restore_chunk, serialize_chunk};
+pub(crate) use verify::instruction_words;
 
 use crate::atom::AtomTable;
 use crate::compiler::bytecode::ChunkArena;
