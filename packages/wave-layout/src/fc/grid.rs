@@ -31,36 +31,8 @@ type E4 = [f32; 4];
 
 thread_local! {
     static PROBE_DEPTH: Cell<u8> = const { Cell::new(0) };
-    static GRID_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static PROBE_HEIGHTS: RefCell<
-        FxHashMap<(BoxId, u32, u32, u32), (f32, Option<f32>, Option<f32>)>,
-    > = RefCell::new(FxHashMap::default());
-    static OOF_SIZES: RefCell<FxHashMap<(BoxId, u32, u32), PhysicalSize>> =
-        RefCell::new(FxHashMap::default());
     static SUBGRID_NAMES: RefCell<FxHashMap<(BoxId, bool), Vec<Vec<String>>>> =
         RefCell::new(FxHashMap::default());
-}
-
-struct GridDepthGuard;
-
-impl GridDepthGuard {
-    fn enter() -> Self {
-        GRID_DEPTH.with(|depth| {
-            let value = depth.get();
-            if value == 0 {
-                PROBE_HEIGHTS.with(|cache| cache.borrow_mut().clear());
-                OOF_SIZES.with(|cache| cache.borrow_mut().clear());
-            }
-            depth.set(value.saturating_add(1));
-        });
-        Self
-    }
-}
-
-impl Drop for GridDepthGuard {
-    fn drop(&mut self) {
-        GRID_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
 }
 
 struct ProbeGuard;
@@ -372,7 +344,6 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let Some(container) = ctx.boxes.get(id) else {
         return ctx.layout_child(id, space, &mut ExclusionSpace::new());
     };
-    let _depth = GridDepthGuard::enter();
     let style = ctx.boxes.style_by_id(container.style_id);
     let (mode, dir) = (style.writing_mode, style.direction);
     let basis = space.pct_inline.or(Some(space.available.inline));
@@ -1192,22 +1163,7 @@ fn probe_orthogonal_block(
     cs.is_new_bfc = true;
     cs.subgrid_cols = None;
     cs.subgrid_rows = None;
-    let mark = ctx.fragments.mark();
-    let oof_mark = ctx.oof_candidates.len();
-    let prev_suppress = ctx.suppress_cache;
-    ctx.suppress_cache = true;
-    let frag = ctx.layout_child(id, &cs, &mut ExclusionSpace::new());
-    let block = ctx.fragments.get(frag).map_or(0.0, |f| {
-        if s.writing_mode.is_vertical() {
-            f.border_rect.width
-        } else {
-            f.border_rect.height
-        }
-    });
-    ctx.fragments.rollback(mark);
-    ctx.oof_candidates.truncate(oof_mark);
-    ctx.suppress_cache = prev_suppress;
-    block
+    ctx.probe(id, &cs).block_size(s.writing_mode)
 }
 
 fn contribution(
@@ -2801,31 +2757,6 @@ fn contribution_of(i: &Item, a: Axis) -> (f32, f32) {
     }
 }
 
-fn block_axis_baseline(
-    ctx: &LayoutCtx<'_>,
-    frag: FragmentId,
-    mode: WritingMode,
-    block_border: f32,
-    last: bool,
-) -> Option<f32> {
-    let f = ctx.fragments.get(frag)?;
-    if !mode.is_vertical() {
-        return if last {
-            f.last_baseline().or_else(|| f.first_baseline())
-        } else {
-            f.first_baseline().or_else(|| f.last_baseline())
-        };
-    }
-    let lines = ctx.fragments.lines_for(f);
-    let line = if last { lines.last() } else { lines.first() }?;
-    let from_left = line.rect.x + line.rect.width - line.ascent;
-    if matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl) {
-        Some((block_border - from_left).max(0.0))
-    } else {
-        Some(from_left)
-    }
-}
-
 fn probe_item_block(
     ctx: &mut LayoutCtx<'_>,
     item: &Item,
@@ -2878,25 +2809,12 @@ fn probe_item_block(
     cs.orthogonal = false;
     cs.subgrid_cols = None;
     cs.subgrid_rows = None;
-    let mark = ctx.fragments.mark();
-    let oof_mark = ctx.oof_candidates.len();
-    let prev_suppress = ctx.suppress_cache;
-    ctx.suppress_cache = true;
-    let frag = ctx.layout_child(item.id, &cs, &mut ExclusionSpace::new());
-    let block = ctx.fragments.get(frag).map_or(0.0, |f| {
-        if mode.is_vertical() {
-            f.border_rect.width
-        } else {
-            f.border_rect.height
-        }
-    });
-    let first = block_axis_baseline(ctx, frag, mode, block, false);
-    let last = block_axis_baseline(ctx, frag, mode, block, true);
-    let result = (block, first, last);
-    ctx.fragments.rollback(mark);
-    ctx.oof_candidates.truncate(oof_mark);
-    ctx.suppress_cache = prev_suppress;
-    result
+    let probed = ctx.probe(item.id, &cs);
+    (
+        probed.block_size(mode),
+        probed.block_baseline(mode, false),
+        probed.block_baseline(mode, true),
+    )
 }
 
 fn measure_auto_row_heights(
@@ -2949,22 +2867,7 @@ fn measure_auto_row_heights(
         let Some(_probe) = ProbeGuard::enter() else {
             continue;
         };
-        let key = (
-            item.id,
-            ai.to_bits(),
-            style.justify_items as u32,
-            space.direction as u32,
-        );
-        let cached = PROBE_HEIGHTS.with(|cache| cache.borrow().get(&key).copied());
-        let (height, baseline, last_baseline) = if let Some(result) = cached {
-            result
-        } else {
-            let result = probe_item_block(ctx, item, s, space, style, ai);
-            PROBE_HEIGHTS.with(|cache| {
-                cache.borrow_mut().insert(key, result);
-            });
-            result
-        };
+        let (height, baseline, last_baseline) = probe_item_block(ctx, item, s, space, style, ai);
         let p = s.padding.map(|v| v.resolve_or_zero(Some(ai)).max(0.0));
         let b = s.border.map(|v| v.max(0.0));
         let pb = logical(add(p, b), mode, dir);
@@ -3286,12 +3189,16 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let baseline = if orthogonal {
         hb + ib
     } else {
-        block_axis_baseline(ctx, frag, mode, hb + ib, false).unwrap_or(hb + ib)
+        ctx.measure_fragment(frag)
+            .block_baseline(mode, false)
+            .unwrap_or(hb + ib)
     };
     let last_baseline = if orthogonal {
         hb + ib
     } else {
-        block_axis_baseline(ctx, frag, mode, hb + ib, true).unwrap_or(hb + ib)
+        ctx.measure_fragment(frag)
+            .block_baseline(mode, true)
+            .unwrap_or(hb + ib)
     };
     let (rel_x, rel_y) = relative_offset(s, ai, Some(ab));
     Some(Laid {
@@ -4287,14 +4194,7 @@ fn oof_child_size(
     }
     let mut inline = oof_axis_size(style, mode, dir, Axis::Columns, area_i);
     let mut block = oof_axis_size(style, mode, dir, Axis::Rows, area_b);
-    // Each nested grid measures its child before layout, so an uncached size costs 2^depth.
-    let key = (id, cb.width.to_bits(), cb.height.to_bits());
-    let cached = OOF_SIZES.with(|cache| cache.borrow().get(&key).copied());
-    if let Some(size) = cached {
-        let logical = size.to_logical(mode);
-        inline = inline.or(Some(logical.inline));
-        block = block.or(Some(logical.block));
-    } else if inline.is_none() || block.is_none() {
+    if inline.is_none() || block.is_none() {
         let basis = if style.writing_mode.is_vertical() {
             cb.height
         } else {
@@ -4335,24 +4235,9 @@ fn oof_child_size(
             content_h,
             content_h.is_some(),
         );
-        let mark = ctx.fragments.mark();
-        let oof_mark = ctx.oof_candidates.len();
-        let prev_suppress = ctx.suppress_cache;
-        ctx.suppress_cache = true;
-        let frag = ctx.layout_child(id, &space, &mut ExclusionSpace::new());
-        let size = ctx.fragments.get(frag).map(|f| PhysicalSize {
-            width: f.border_rect.width,
-            height: f.border_rect.height,
-        });
-        ctx.fragments.rollback(mark);
-        ctx.oof_candidates.truncate(oof_mark);
-        ctx.suppress_cache = prev_suppress;
-        if let Some(size) = size {
-            OOF_SIZES.with(|cache| cache.borrow_mut().insert(key, size));
-            let logical = size.to_logical(mode);
-            inline = inline.or(Some(logical.inline));
-            block = block.or(Some(logical.block));
-        }
+        let logical = ctx.probe(id, &space).size.to_logical(mode);
+        inline = inline.or(Some(logical.inline));
+        block = block.or(Some(logical.block));
     }
     (inline, block)
 }

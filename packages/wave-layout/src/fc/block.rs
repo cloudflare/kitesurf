@@ -162,6 +162,12 @@ mod inner {
             let max = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m;
             accum.add(child_style, min, max);
         }
+        let inline_style = if mode.is_vertical() { node_style.height } else { node_style.width };
+        if let (true, Some(ratio), Some(block)) = (inline_style.is_auto(), node_style.aspect_ratio, explicit_block) {
+            let border_box = ratio_border_box(node_style);
+            let inline = ratio_inline_from_block(ratio, block, pb_inline, pb_block, mode.is_vertical(), border_box);
+            (accum.min, accum.max) = (inline, inline);
+        }
         finalize_intrinsic(node_style, space.pct_inline, pb_inline, accum, mode)
     }
 
@@ -1124,19 +1130,7 @@ mod inner {
         cs.orthogonal = false;
         cs.subgrid_cols = None;
         cs.subgrid_rows = None;
-        let mark = ctx.fragments.mark();
-        let oof_mark = ctx.oof_candidates.len();
-        let prev_suppress = ctx.suppress_cache;
-        ctx.suppress_cache = true;
-        let mut exclusions = ExclusionSpace::new();
-        let frag = ctx.layout_child(box_id, &cs, &mut exclusions);
-        let block = ctx.fragments.get(frag).map_or(0.0, |f| {
-            if style.writing_mode.is_vertical() { f.border_rect.width } else { f.border_rect.height }
-        });
-        ctx.fragments.rollback(mark);
-        ctx.oof_candidates.truncate(oof_mark);
-        ctx.suppress_cache = prev_suppress;
-        block
+        ctx.probe(box_id, &cs).block_size(style.writing_mode)
     }
 
     fn inline_line_used_width(ctx: &LayoutCtx<'_>, fragment: FragmentId) -> Option<f32> {

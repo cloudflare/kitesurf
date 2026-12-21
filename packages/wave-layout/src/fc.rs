@@ -9,6 +9,7 @@ pub mod flex;
 pub mod fragmentation;
 pub mod grid;
 pub mod inline;
+mod probe;
 pub mod replaced_oof;
 pub mod table;
 
@@ -50,6 +51,7 @@ pub struct LayoutCtx<'a> {
     pub cache_hits: u32,
     pub cache_misses: u32,
     pub oof_candidates: Vec<OofCandidate>,
+    probes: rustc_hash::FxHashMap<(BoxId, u64), probe::Probed>,
     pub last_block_is_solid: bool,
     pub(crate) has_cell_rows: bool,
     pub(crate) inline_scratch: Option<Box<inline::InlineScratch>>,
@@ -79,6 +81,7 @@ impl<'a> LayoutCtx<'a> {
             cache_hits: 0,
             cache_misses: 0,
             oof_candidates: Vec::new(),
+            probes: rustc_hash::FxHashMap::default(),
             last_block_is_solid: false,
             has_cell_rows: false,
             inline_scratch: None,

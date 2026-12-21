@@ -602,27 +602,36 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         }
     }
     fn probe_leaf_height(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, force_content: bool) -> f32 {
+        let mut child = self.leaf_space(id, width, p, b, force_content);
+        child.abs_block_y = abs_y;
+        self.ctx.probe(id, &child).size.height
+    }
+    /// Whether an anonymous cell is laid out from a copy with the table's writing mode.
+    fn needs_normalize(&self, cell_id: BoxId) -> bool {
+        let orig_mode = style_of(self.boxes, cell_id).map_or(self.table_mode, |s| s.writing_mode);
+        self.boxes.get(cell_id).is_some_and(|n| n.node_id.is_none())
+            && (orig_mode != self.table_mode || cell_needs_inline_grouping(self.boxes, cell_id))
+    }
+    fn probe_cell_width(&mut self, cell_id: BoxId, child: &ConstraintSpace) -> f32 {
+        if !self.needs_normalize(cell_id) {
+            return self.ctx.probe(cell_id, child).size.width;
+        }
         let mark = self.ctx.fragments.mark();
         let oof_mark = self.ctx.oof_candidates.len();
         let prev_suppress = self.ctx.suppress_cache;
         self.ctx.suppress_cache = true;
-        let mut child = self.leaf_space(id, width, p, b, force_content);
-        child.abs_block_y = abs_y;
-        let frag = self.ctx.layout_child(id, &child, &mut self.exclusions);
-        let height = self.ctx.fragments.get(frag).map_or(0.0, |f| f.border_rect.height);
+        let frag = self.layout_cell(cell_id, child);
+        let width = self.ctx.fragments.get(frag).map_or(0.0, |f| f.border_rect.width);
         self.ctx.fragments.rollback(mark);
         self.ctx.oof_candidates.truncate(oof_mark);
         self.ctx.suppress_cache = prev_suppress;
-        height
+        width
     }
     fn layout_cell(&mut self, cell_id: BoxId, child: &ConstraintSpace) -> FragmentId {
-        let node = self.boxes.get(cell_id);
-        let orig_mode = style_of(self.boxes, cell_id).map_or(self.table_mode, |s| s.writing_mode);
-        let anonymous = node.is_some_and(|n| n.node_id.is_none());
-        let needs_normalize = anonymous && (orig_mode != self.table_mode || cell_needs_inline_grouping(self.boxes, cell_id));
-        if !needs_normalize {
+        if !self.needs_normalize(cell_id) {
             return self.ctx.layout_child(cell_id, child, &mut self.exclusions);
         }
+        let orig_mode = style_of(self.boxes, cell_id).map_or(self.table_mode, |s| s.writing_mode);
         let mut temp_boxes = BoxTree::new();
         let mut map = Vec::new();
         let temp_cell = copy_cell_subtree(self.boxes, cell_id, &mut temp_boxes, self.table_mode, orig_mode, &mut map, true);
@@ -1230,19 +1239,10 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let p = laid[idx].padding;
                 let b = laid[idx].border;
                 let content_h = (laid[idx].width - p[0] - p[2] - b[0] - b[2]).max(0.0);
-                let mark = run.ctx.fragments.mark();
-                let oof_mark = run.ctx.oof_candidates.len();
-                let prev_suppress = run.ctx.suppress_cache;
-                run.ctx.suppress_cache = true;
                 let mut child = run.cell_space(cell.box_id, 0.0, content_h, true, false);
                 child.border_override = Some(laid[idx].border);
                 child.abs_block_y = abs_y;
-                let frag = run.layout_cell(cell.box_id, &child);
-                let width = run.ctx.fragments.get(frag).map_or(0.0, |f| f.border_rect.width);
-                run.ctx.fragments.rollback(mark);
-                run.ctx.oof_candidates.truncate(oof_mark);
-                run.ctx.suppress_cache = prev_suppress;
-                width
+                run.probe_cell_width(cell.box_id, &child)
             } else {
                 run.probe_leaf_height(cell.box_id, laid[idx].width, laid[idx].padding, laid[idx].border, abs_y, laid[idx].force_content)
             };

@@ -361,6 +361,7 @@ impl ConstraintSpace {
         hasher.write_bool(self.quirks_mode);
         hasher.write_bool(self.stretch_collapses.0);
         hasher.write_bool(self.stretch_collapses.1);
+        hasher.write_bool(self.orthogonal);
         hasher.write_f32(self.bfc_inline_offset);
         hasher.write_f32(self.bfc_container_inline);
     }
