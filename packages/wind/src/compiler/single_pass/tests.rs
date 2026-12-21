@@ -160,6 +160,26 @@ fn single_pass_matches_ast_for_numeric_updates() {
             "snumber56",
         ),
         ("var g = '5'; var r = g--; typeof r + r + g", "snumber54"),
+        (
+            "function f(x) { var old = x++; return typeof old + old + x; } f('5')",
+            "snumber56",
+        ),
+        (
+            "function f(x) { var old = x--; return typeof old + old + x; } f(BigInt(5))",
+            "sbigint54",
+        ),
+        (
+            "function f(x) { ++x; return typeof x + x; } f('5') + f(BigInt(5))",
+            "snumber6bigint6",
+        ),
+        (
+            "function f(x) { for (var i = 0; i < 1; x++) i++; return typeof x + x; } f('2')",
+            "snumber3",
+        ),
+        (
+            "function f(x) { x = x++; return typeof x + x; } f('5')",
+            "snumber5",
+        ),
     ] {
         assert_parity(source);
         assert_eq!(run_ast(source).as_deref(), Ok(expected), "{source}");

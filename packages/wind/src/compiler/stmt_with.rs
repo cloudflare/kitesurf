@@ -47,7 +47,8 @@ fn op_width(op: Opcode) -> usize {
         Opcode::LtJmpFalseImm
         | Opcode::LeJmpFalseImm
         | Opcode::EqJmpFalseImm
-        | Opcode::AddIntImmJmp => 2,
+        | Opcode::AddIntImmJmp
+        | Opcode::UpdateNumericJmp => 2,
         _ => 1,
     }
 }
@@ -623,7 +624,8 @@ impl<'a> Compiler<'a> {
                 Opcode::LtJmpFalseImm
                 | Opcode::LeJmpFalseImm
                 | Opcode::EqJmpFalseImm
-                | Opcode::AddIntImmJmp => Some(i as i64 + 2 + sign_extend_24(old_code[i + 1])),
+                | Opcode::AddIntImmJmp
+                | Opcode::UpdateNumericJmp => Some(i as i64 + 2 + sign_extend_24(old_code[i + 1])),
                 Opcode::Ext => {
                     let sub = decode_a(word);
                     if sub == ExtOp::IterNext as u8
@@ -680,7 +682,8 @@ impl<'a> Compiler<'a> {
                 | Opcode::LtJmpFalseImm
                 | Opcode::LeJmpFalseImm
                 | Opcode::EqJmpFalseImm
-                | Opcode::AddIntImmJmp => {
+                | Opcode::AddIntImmJmp
+                | Opcode::UpdateNumericJmp => {
                     let delta = (target - (new_pc as i64 + 2)) as i32;
                     if new_pc + 1 < new_code.len() {
                         new_code[new_pc + 1] =

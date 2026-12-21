@@ -247,7 +247,8 @@ fn instruction_words(op: Opcode) -> usize {
         | Opcode::LtJmpFalseImm
         | Opcode::LeJmpFalseImm
         | Opcode::EqJmpFalseImm
-        | Opcode::AddIntImmJmp => 2,
+        | Opcode::AddIntImmJmp
+        | Opcode::UpdateNumericJmp => 2,
         _ => 1,
     }
 }

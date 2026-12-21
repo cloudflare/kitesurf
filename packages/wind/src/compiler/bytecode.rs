@@ -66,12 +66,14 @@ pub enum Opcode {
     LeJmpFalseImm = 49,
     EqJmpFalseImm = 50,
     AddIntImmJmp = 51,
-    Invalid = 52,
+    UpdateNumeric = 52,
+    UpdateNumericJmp = 53,
+    Invalid = 54,
 }
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 53;
+    pub const COUNT: usize = 55;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -129,6 +131,8 @@ impl Opcode {
             49 => Self::LeJmpFalseImm,
             50 => Self::EqJmpFalseImm,
             51 => Self::AddIntImmJmp,
+            52 => Self::UpdateNumeric,
+            53 => Self::UpdateNumericJmp,
             _ => Self::Invalid,
         }
     }

@@ -262,7 +262,7 @@ impl SinglePass<'_> {
         let imm: i8 = if inc { 1 } else { -1 };
         if let Ev::Local { reg, .. } = target {
             if prefix {
-                self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
+                self.emit_abci(Opcode::UpdateNumeric, reg, reg, imm, span);
                 return Ok(Ev::LocalValue(reg));
             }
             return Ok(Ev::PostUpdate { reg, imm, span });
@@ -270,6 +270,15 @@ impl SinglePass<'_> {
         let dst = self.alloc_temp()?;
         self.emit_update_into(target, inc, prefix, Some(dst), span)?;
         Ok(Ev::Temp(dst))
+    }
+
+    pub(super) fn emit_post_update(&mut self, dst: u8, reg: u8, imm: i8, span: Span) {
+        // A zero step returns ToNumeric, so the result and the write share one coercion.
+        // In x = x++, the surrounding assignment writes that result back to x.
+        self.emit_abci(Opcode::UpdateNumeric, dst, reg, 0, span);
+        if dst != reg {
+            self.emit_abci(Opcode::UpdateNumeric, reg, dst, imm, span);
+        }
     }
 
     pub(super) fn emit_update_into(
@@ -280,25 +289,7 @@ impl SinglePass<'_> {
         dst: Option<u8>,
         span: Span,
     ) -> R<()> {
-        let imm: i8 = if inc { 1 } else { -1 };
         match target {
-            Ev::Local { reg, .. } => {
-                if dst.is_none() || prefix {
-                    self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
-                    if let Some(d) = dst {
-                        self.emit_mov(d, reg, span);
-                    }
-                    return Ok(());
-                }
-                let d = dst.unwrap_or(reg);
-                if d == reg {
-                    self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
-                } else {
-                    self.emit_mov(d, reg, span);
-                    self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
-                }
-                Ok(())
-            }
             Ev::Upval(index) => {
                 let old = self.alloc_temp()?;
                 self.emit_abx(Opcode::GetUpval, old, index, span);

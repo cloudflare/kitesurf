@@ -426,7 +426,7 @@ impl Vm {
                     let result = mod_op(self, host, left, right, ipc);
                     apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }
-                Opcode::AddIntImm => {
+                Opcode::AddIntImm | Opcode::UpdateNumeric => {
                     let a = decode_a(word);
                     let source = pin.reg(reg_base + usize::from(decode_b(word)));
                     let imm = i32::from(decode_imm8(word));
@@ -438,8 +438,7 @@ impl Vm {
                         };
                         pin.set_reg(reg_base + usize::from(a), value);
                     } else {
-                        let imm_value = Value::from_i32(imm);
-                        let result = super::ops::add_slow(self, host, source, imm_value, ipc);
+                        let result = super::ops::add_imm_slow(self, host, op, source, imm, ipc);
                         apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                     }
                 }
@@ -837,7 +836,7 @@ impl Vm {
                         apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                     }
                 }
-                Opcode::AddIntImmJmp => {
+                Opcode::AddIntImmJmp | Opcode::UpdateNumericJmp => {
                     let a = decode_a(word);
                     let source = pin.reg(reg_base + usize::from(decode_b(word)));
                     let imm = i32::from(decode_imm8(word));
@@ -855,8 +854,7 @@ impl Vm {
                         };
                         pin.set_reg(reg_base + usize::from(a), value);
                     } else {
-                        let imm_value = Value::from_i32(imm);
-                        let result = super::ops::add_slow(self, host, source, imm_value, ipc);
+                        let result = super::ops::add_imm_slow(self, host, op, source, imm, ipc);
                         match result {
                             OpResult::Value(value) => {
                                 pin.reload_regs(self);

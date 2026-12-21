@@ -12,7 +12,7 @@ use crate::parser::ast::{ExprId, ExprKind, MemberProp, UpdateOp};
 use crate::value::Value;
 
 impl Compiler<'_> {
-    pub(crate) fn emit_update(
+    pub(crate) fn emit_update_ast(
         &mut self,
         dst: u8,
         op: UpdateOp,
@@ -76,16 +76,14 @@ impl Compiler<'_> {
         span: Span,
     ) -> Result<(), JsError> {
         if prefix {
-            self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
+            self.emit_abci(Opcode::UpdateNumeric, reg, reg, imm, span);
             self.emit_mov(dst, reg, span);
-            return Ok(());
+        } else {
+            self.emit_abci(Opcode::UpdateNumeric, dst, reg, 0, span);
+            if dst != reg {
+                self.emit_abci(Opcode::UpdateNumeric, reg, dst, imm, span);
+            }
         }
-        if dst == reg {
-            self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
-            return Ok(());
-        }
-        self.emit_mov(dst, reg, span);
-        self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
         Ok(())
     }
 
