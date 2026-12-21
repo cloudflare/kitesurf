@@ -1768,6 +1768,7 @@ fn paint_replaced_fallback<S: PaintSink>(
                     FormControlState::TextInput { .. }
                         | FormControlState::TextArea { .. }
                         | FormControlState::Range { .. }
+                        | FormControlState::Select { .. }
                 )
             });
             default_state.as_ref()
@@ -2062,7 +2063,9 @@ fn form_control_spec(
         FormControlState::Select { label, .. } | FormControlState::Button { label } => {
             Spec::Select {
                 label: label.clone(),
-                accent: ctx.accent,
+                text_color: ctx.text_color,
+                font_size: ctx.font_size,
+                draw_box: ctx.draw_box,
             }
         }
     }

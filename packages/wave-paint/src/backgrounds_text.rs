@@ -194,7 +194,12 @@ pub enum FormControlPaintSpec {
     Checkbox { checked: bool, accent: Rgba8 },
     Radio { checked: bool, accent: Rgba8 },
     Range { fraction: f32, accent: Rgba8 },
-    Select { label: String, accent: Rgba8 },
+    Select {
+        label: String,
+        text_color: Rgba8,
+        font_size: f32,
+        draw_box: bool,
+    },
 }
 
 fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
@@ -2066,18 +2071,25 @@ pub fn paint_form_control<S: PaintSink>(
             let x = control.x + fraction * (control.width - thumb).max(0.0);
             sink.fill_rect(rect(x, control.y, thumb, thumb), *accent);
         }
-        FormControlPaintSpec::Select { label, accent } => {
-            paint_control_box(sink, control, *accent);
-            let height = control.height.max(0.0);
-            let chevron_h = height * 0.25;
-            let pad = height * 0.25;
-            let max_width = (control.width - pad * 2.0).max(0.0);
-            let chevron_w = (height * 0.5).min(max_width);
-            let x = control.x + control.width - pad - chevron_w;
-            let y = control.y + (control.height - chevron_h) * 0.5;
-            sink.fill_rect(rect(x, y, chevron_w, chevron_h), *accent);
-            if !label.is_empty() {
-                sink.draw_form_control_text(inset_rect(control), label, Rgba8::BLACK);
+        FormControlPaintSpec::Select {
+            label,
+            text_color,
+            font_size,
+            draw_box,
+        } => {
+            if *draw_box {
+                paint_control_box(sink, control, SELECT_BORDER_COLOR);
+            }
+            paint_select_arrow(sink, control, *text_color);
+            let size = positive_or(*font_size, 0.0).min(control.height.max(0.0));
+            let width = control.width - SELECT_LABEL_INSET - SELECT_ARROW_SPACE;
+            if !label.is_empty() && size > 0.0 && width > 0.0 {
+                // The text sits on the bottom of its box, and Latin text centers a little above it.
+                let y = control.y + (control.height - size) * 0.5 - size * 0.12;
+                let text_rect = rect(control.x + SELECT_LABEL_INSET, y, width, size);
+                sink.push_clip(ClipShape::Rect(control));
+                sink.draw_form_control_text(text_rect, label, *text_color);
+                sink.pop_clip();
             }
         }
     }
@@ -2085,6 +2097,11 @@ pub fn paint_form_control<S: PaintSink>(
         sink.end_part();
     }
 }
+
+const SELECT_BORDER_COLOR: Rgba8 = Rgba8::new(118, 118, 118, 255);
+/// Space before the label of a dropdown, and space after it that its arrow takes.
+const SELECT_LABEL_INSET: f32 = 5.0;
+const SELECT_ARROW_SPACE: f32 = 17.0;
 
 /// UA default placeholder colour used when no ::placeholder rule matches.
 pub const PLACEHOLDER_COLOR: Rgba8 = Rgba8::new(117, 117, 117, 255);
@@ -2549,6 +2566,25 @@ fn inset_text_box(control: PhysicalRect) -> PhysicalRect {
     )
 }
 
+/// The chevron that marks a dropdown, placed and sized as in Chrome.
+fn paint_select_arrow<S: PaintSink>(sink: &mut S, control: PhysicalRect, color: Rgba8) {
+    let center_x = f64::from(control.x + control.width - 9.5);
+    let center_y = f64::from(control.y + control.height * 0.5);
+    if control.width < SELECT_ARROW_SPACE || control.height < 6.0 {
+        return;
+    }
+    let (half_width, half_height, thickness) = (4.0, 2.0, 1.8);
+    let mut path = kurbo::BezPath::new();
+    path.move_to((center_x - half_width, center_y - half_height));
+    path.line_to((center_x, center_y + half_height));
+    path.line_to((center_x + half_width, center_y - half_height));
+    path.line_to((center_x + half_width, center_y - half_height + thickness));
+    path.line_to((center_x, center_y + half_height + thickness));
+    path.line_to((center_x - half_width, center_y - half_height + thickness));
+    path.close_path();
+    sink.fill_path(&path, color);
+}
+
 fn paint_control_box<S: PaintSink>(sink: &mut S, control: PhysicalRect, accent: Rgba8) {
     sink.fill_rect(control, Rgba8::WHITE);
     sink.stroke_rect(control, BORDER_WIDTH, accent);
@@ -2811,11 +2847,16 @@ mod tests {
         assert_eq!(unchecked.parts, [PaintPartKind::Checkbox { checked: false }]);
         let radio = paint_control(4, rect(0.0, 0.0, 16.0, 16.0), &FormControlPaintSpec::Radio { checked: true, accent });
         assert_eq!(radio.parts, [PaintPartKind::Radio { checked: true }]);
-        let select_spec = FormControlPaintSpec::Select { label: "Choice".to_owned(), accent };
-        let select = paint_control(2, rect(0.0, 0.0, 120.0, 21.0), &select_spec);
+        let text_color = Rgba8::new(9, 8, 7, 255);
+        let select_spec = |draw_box| FormControlPaintSpec::Select { label: "Choice".to_owned(), text_color, font_size: 12.0, draw_box };
+        let select = paint_control(2, rect(0.0, 0.0, 120.0, 21.0), &select_spec(true));
         assert_eq!(select.parts, [PaintPartKind::FormControl]);
-        assert_rect_close(select.fills[1].0, rect(104.25, 7.875, 10.5, 5.25)); assert_eq!(select.fills[1].1, accent);
+        assert_eq!(select.fills[0].0, rect(0.0, 0.0, 120.0, 21.0));
         assert_eq!(select.form_texts.len(), 1); assert_eq!(select.form_texts[0].1, "Choice");
+        assert_rect_close(select.form_texts[0].0, rect(5.0, 3.06, 98.0, 12.0)); assert_eq!(select.form_texts[0].2, text_color);
+        let author_box = paint_control(2, rect(0.0, 0.0, 120.0, 21.0), &select_spec(false));
+        assert!(!author_box.fills.iter().any(|(fill, _)| fill.width == 120.0));
+        assert_eq!(author_box.form_texts.len(), 1);
         let text_spec = FormControlPaintSpec::TextField {
             text: "hello".to_owned(), placeholder: "hint".to_owned(), is_placeholder: false, accent,
             text_color: Rgba8::BLACK, placeholder_color: super::PLACEHOLDER_COLOR, caret: None,
