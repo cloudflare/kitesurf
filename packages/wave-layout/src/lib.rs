@@ -432,6 +432,51 @@ impl LayoutEngine {
         candidates
     }
 
+    fn unrounded_content_size(&self, id: FragmentId) -> Option<PhysicalSize> {
+        let fragment = self.fragments.get(id)?;
+        let rect = self
+            .round_backup
+            .unrounded_rect(id)
+            .unwrap_or(fragment.border_rect);
+        let (border, padding) = self.round_backup.unrounded_edges(id).unwrap_or((
+            fragment.border(&self.fragments),
+            fragment.padding(&self.fragments),
+        ));
+        let width = rect.width - border.left - border.right - padding.left - padding.right;
+        let height = rect.height - border.top - border.bottom - padding.top - padding.bottom;
+        Some(PhysicalSize {
+            width: width.max(0.0),
+            height: height.max(0.0),
+        })
+    }
+
+    fn cumulative_origins(&self, id: FragmentId) -> (f32, f32, f32, f32) {
+        let mut chain = Vec::new();
+        let mut current = Some(id);
+        while let Some(fragment_id) = current {
+            let Some(fragment) = self.fragments.get(fragment_id) else {
+                break;
+            };
+            chain.push(fragment_id);
+            current = fragment.parent;
+        }
+        let (mut ux, mut uy, mut rx, mut ry) = (0.0, 0.0, 0.0, 0.0);
+        for fragment_id in chain.into_iter().rev() {
+            let Some(fragment) = self.fragments.get(fragment_id) else {
+                continue;
+            };
+            let rect = self
+                .round_backup
+                .unrounded_rect(fragment_id)
+                .unwrap_or(fragment.border_rect);
+            ux += rect.x;
+            uy += rect.y;
+            rx += fragment.border_rect.x;
+            ry += fragment.border_rect.y;
+        }
+        (ux, uy, rx, ry)
+    }
+
     fn reshape_evicted_inline(
         &mut self,
         doc: &Document,
@@ -443,6 +488,13 @@ impl LayoutEngine {
         let Some(fragment) = self.fragments.get(old_id).copied() else {
             return false;
         };
+        let old_unrounded = self
+            .round_backup
+            .unrounded_rect(old_id)
+            .unwrap_or(fragment.border_rect);
+        let parent_origin = fragment.parent.map_or((0.0, 0.0, 0.0, 0.0), |parent| {
+            self.cumulative_origins(parent)
+        });
         let box_id = fragment.box_id;
         let Some(node) = self.boxes.get(box_id) else {
             return false;
@@ -460,14 +512,9 @@ impl LayoutEngine {
             .and_then(|parent| self.boxes.get(parent.box_id))
             .map(|parent_node| self.boxes.style_by_id(parent_node.style_id).writing_mode)
             .unwrap_or(mode);
-        let parent_phys = parent_fragment
-            .map(|parent| {
-                let rect = parent.content_rect(&self.fragments);
-                PhysicalSize {
-                    width: rect.width,
-                    height: rect.height,
-                }
-            })
+        let parent_phys = fragment
+            .parent
+            .and_then(|parent| self.unrounded_content_size(parent))
             .unwrap_or_else(|| {
                 let viewport = doc.viewport();
                 PhysicalSize {
@@ -489,12 +536,14 @@ impl LayoutEngine {
                         !parent_style.height.is_auto()
                     }
                 });
-        let old_content = fragment.content_rect(&self.fragments);
-        let old_logical = PhysicalSize {
-            width: old_content.width,
-            height: old_content.height,
-        }
-        .to_logical(mode);
+        let old_content = self.unrounded_content_size(old_id).unwrap_or_else(|| {
+            let rect = fragment.content_rect(&self.fragments);
+            PhysicalSize {
+                width: rect.width,
+                height: rect.height,
+            }
+        });
+        let old_logical = old_content.to_logical(mode);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
         let (available_inline, pct_inline, used_inline) = if is_flex_or_grid_item {
             let used = old_logical.inline.max(0.0);
@@ -537,6 +586,16 @@ impl LayoutEngine {
             return false;
         }
         self.fragments.replace_fragment_content(old_id, new_id);
+        let grid = self.round_grid.unwrap_or((1.0, 1.0));
+        round_grid::round_subtree(
+            &mut self.fragments,
+            &self.boxes,
+            grid,
+            &mut self.round_backup,
+            old_id,
+            old_unrounded,
+            parent_origin,
+        );
         true
     }
 

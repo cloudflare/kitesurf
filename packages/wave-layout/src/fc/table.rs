@@ -364,7 +364,8 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         let node = self.boxes.get(cell_id);
         let orig_mode = style_of(self.boxes, cell_id).map_or(self.table_mode, |s| s.writing_mode);
         let anonymous = node.is_some_and(|n| n.node_id.is_none());
-        if !anonymous || orig_mode == self.table_mode {
+        let needs_normalize = anonymous && (orig_mode != self.table_mode || cell_needs_inline_grouping(self.boxes, cell_id));
+        if !needs_normalize {
             return self.ctx.layout_child(cell_id, child, &mut self.exclusions);
         }
         let mut temp_boxes = BoxTree::new();
@@ -796,8 +797,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let mut run = Run { ctx, boxes, space, table_mode, table_dir, exclusions: ExclusionSpace::new() };
     let basis = run.basis();
     let (border, padding, sx, sy) = table_edges(style, collapsed.as_ref(), basis);
-    let bp = border[1] + border[3] + padding[1] + padding[3];
-    let pb_block = border[0] + border[2] + padding[0] + padding[2];
+    let layout_border = if collapse { [0.0; 4] } else { border };
+    let bp = layout_border[1] + layout_border[3] + padding[1] + padding[3];
+    let pb_block = layout_border[0] + layout_border[2] + padding[0] + padding[2];
     let min_h = style.min_height.resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(pb_block).max(pb_block);
     let max_h = style.max_height.resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(f32::INFINITY).max(min_h);
     let block_basis = style.height.resolve(space.pct_block).filter(|v| v.is_finite());
@@ -1585,6 +1587,28 @@ fn cell_oof_delta(dx: f32, dy: f32, mode: WritingMode, dir: Direction) -> (f32, 
     } else {
         (dx, dy)
     }
+}
+
+fn cell_needs_inline_grouping(boxes: &BoxTree, cell_id: BoxId) -> bool {
+    let (mut has_block, mut has_inline) = (false, false);
+    for child in boxes.children(cell_id) {
+        let Some(cnode) = boxes.get(child) else {
+            continue;
+        };
+        let cstyle = boxes.style_by_id(cnode.style_id);
+        if matches!(
+            cstyle.position,
+            PositionKind::Absolute | PositionKind::Fixed
+        ) {
+            continue;
+        }
+        if crate::box_tree::is_inline_level_box(cnode.kind, cstyle.display) {
+            has_inline = true;
+        } else {
+            has_block = true;
+        }
+    }
+    has_block && has_inline
 }
 
 fn copy_cell_subtree(

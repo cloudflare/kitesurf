@@ -524,26 +524,35 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         let Item::Pending(id, owner) = s.items[idx] else { continue };
         let mut atom = atomic_dimensions(ctx, id, &child_space, mode);
         atom.span_owner = owner;
-        let (child_height_auto, kind, overflow_visible, child_vertical) = ctx.boxes.get(id).map_or((true, BoxKind::Block, true, false), |node| {
+        let (child_block_auto, kind, overflow_visible, child_vertical, child_mode, child_dir) = ctx.boxes.get(id).map_or((true, BoxKind::Block, true, false, mode, direction), |node| {
             let st = ctx.boxes.style_by_id(node.style_id);
-            (st.height.is_auto(), node.kind, st.overflow_x == OverflowMode::Visible && st.overflow_y == OverflowMode::Visible, st.writing_mode.is_vertical())
+            let vertical = st.writing_mode.is_vertical();
+            let block_auto = if vertical { st.width.is_auto() } else { st.height.is_auto() };
+            (block_auto, node.kind, st.overflow_x == OverflowMode::Visible && st.overflow_y == OverflowMode::Visible, vertical, st.writing_mode, st.direction)
         });
         let is_replaced = kind == BoxKind::Replaced;
-        let child_edges = phys_extent(atom.padding, atom.border, mode, direction);
+        let child_edges = phys_extent(atom.padding, atom.border, child_mode, child_dir);
         let pb_inline_child = child_edges.inline_start + child_edges.inline_end;
         let pb_block_child = child_edges.block_start + child_edges.block_end;
-        let content_inline_child = (atom.inline - pb_inline_child).max(0.0);
-        let content_block_child = (atom.block - pb_block_child).max(0.0);
-        let height_definite = is_replaced || !child_height_auto;
-        let mut atom_space = child_space.clone();
+        let child_size = atom.size.to_logical(child_mode);
+        let content_inline_child = (child_size.inline - pb_inline_child).max(0.0);
+        let content_block_child = (child_size.block - pb_block_child).max(0.0);
+        let block_definite = is_replaced || !child_block_auto;
+        let mut atom_space = if child_mode != mode || child_dir != direction {
+            reproject_space(&child_space, child_mode, child_dir)
+        } else {
+            child_space.clone()
+        };
+        atom_space.writing_mode = child_mode;
+        atom_space.direction = child_dir;
         atom_space.pct_inline = Some(content_inline_child);
         atom_space.fixed_inline = Some(content_inline_child);
         atom_space.fixed_block = None;
-        atom_space.available = LogicalSize { inline: content_inline_child, block: if height_definite { content_block_child } else { 0.0 } };
+        atom_space.available = LogicalSize { inline: content_inline_child, block: if block_definite { content_block_child } else { 0.0 } };
         atom_space.used_inline = Some(content_inline_child);
-        atom_space.used_block = if height_definite { Some(content_block_child) } else { None };
-        atom_space.pct_block = if height_definite { Some(content_block_child) } else { None };
-        atom_space.definite_block = height_definite;
+        atom_space.used_block = if block_definite { Some(content_block_child) } else { None };
+        atom_space.pct_block = if block_definite { Some(content_block_child) } else { None };
+        atom_space.definite_block = block_definite;
         let fragment = ctx.layout_child(id, &atom_space, exclusions);
         ctx.fragments.set_inline_level(fragment, true);
         atom.fragment = Some(fragment);
@@ -1201,7 +1210,9 @@ fn shape_text(
         if soft_hyphen {
             visible_end -= 2;
         }
-        let trim = if style.white_space.collapses_spaces() {
+        let trim = if style.white_space.collapses_spaces()
+            || (style.white_space.allows_wrap() && !br.mandatory && !is_sentinel)
+        {
             trim_end_ws_len(&source[..visible_end])
         } else {
             visible_end
@@ -1890,6 +1901,7 @@ fn emit_line_items(
     }
     reset_trailing_line_ws_levels(&s.collapsed_buf, style.direction == Direction::Rtl, &s.line_ranges, &mut s.levels);
     visual_reorder_levels_into(&s.levels, &mut s.order);
+    if style.writing_mode == WritingMode::SidewaysLr { s.order.reverse(); }
     let parent = parent_metrics(&ctx.text.fonts, style);
     if retain_lines {
         for span in s.active_spans.iter_mut() {
@@ -2048,10 +2060,11 @@ fn record_relative_fragments(
             let basis = if style.writing_mode.is_vertical() { container.height } else { container.width };
             (fm.ascent, fm.descent, padding(st, Some(basis)))
         };
+        let line_block = block.round();
         let x0 = min_x - pad.left;
         let x1 = max_x + pad.right;
-        let y0 = block + line_ascent - ascent - pad.top;
-        let y1 = block + line_ascent + descent + pad.bottom;
+        let y0 = line_block + line_ascent - ascent - pad.top;
+        let y1 = line_block + line_ascent + descent + pad.bottom;
         s.relative_fragments.push((owner, PhysicalRect { x: x0, y: y0, width: (x1 - x0).max(0.0), height: (y1 - y0).max(0.0) }));
     }
     s.relative_line_extents.clear();
@@ -2470,7 +2483,12 @@ fn root_margins(style: &BoxStyle, available: f32, basis: f32, content: f32, pb: 
     let auto_allowed = matches!(style.display, DisplayMode::Block | DisplayMode::ListItem | DisplayMode::FlowRoot | DisplayMode::TableCell);
     if auto_allowed {
         let free = available - (content + pb) - first0 - second0;
-        solve_auto_margins(first_raw, second_raw, free, cb_direction)
+        let margin_dir = if style.writing_mode == WritingMode::SidewaysLr {
+            match cb_direction { Direction::Ltr => Direction::Rtl, Direction::Rtl => Direction::Ltr }
+        } else {
+            cb_direction
+        };
+        solve_auto_margins(first_raw, second_raw, free, margin_dir)
     } else {
         (first0, second0)
     }

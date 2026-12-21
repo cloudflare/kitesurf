@@ -202,24 +202,26 @@ fn orthogonal_items_match_their_inline_block_reference() {
     );
     dom.resolve_layout();
 
+    let grid_top = border_box(&dom, "#grid").1;
+    let line_top = border_box(&dom, "#line").1;
     let bottom = |id: &str| {
         let (_, y, _, h) = border_box(&dom, id);
         y + h
     };
-    let grid_bottom = bottom("#g1");
-    let line_bottom = bottom("#l1");
+    let grid_bottom = bottom("#g1") - grid_top;
+    let line_bottom = bottom("#l1") - line_top;
     for id in ["#g2", "#g3"] {
         assert!(
-            (bottom(id) - grid_bottom).abs() < 0.5,
+            ((bottom(id) - grid_top) - grid_bottom).abs() < 0.5,
             "every grid item must share the row baseline, got {grid_bottom} and {}",
-            bottom(id)
+            bottom(id) - grid_top
         );
     }
     for id in ["#l2", "#l3"] {
         assert!(
-            (bottom(id) - line_bottom).abs() < 0.5,
+            ((bottom(id) - line_top) - line_bottom).abs() < 0.5,
             "every reference item must share the line baseline, got {line_bottom} and {}",
-            bottom(id)
+            bottom(id) - line_top
         );
     }
     // The two paths round the text advance differently by up to a pixel.
