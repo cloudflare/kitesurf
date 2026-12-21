@@ -65,6 +65,7 @@ import {
   DocumentTypeNode,
   GenericNode,
   SUBTREE_FLAGS,
+  SUBTREE_UNKNOWN,
   SUBTREE_HAS_RESOURCE,
   applyNodeInfo,
 } from "./node-base.js";
@@ -523,7 +524,8 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
         internedLocal === "script" ||
         internedLocal === "link" ||
         internedLocal === "track";
-      node[SUBTREE_FLAGS] = hasResource ? SUBTREE_HAS_RESOURCE : 0;
+      node[SUBTREE_FLAGS] =
+        internedLocal === "template" ? SUBTREE_UNKNOWN : hasResource ? SUBTREE_HAS_RESOURCE : 0;
       if (internedLocal === "form" || internedLocal === "select") {
         node = makeNamedAccessProxy(node, internedLocal);
       }

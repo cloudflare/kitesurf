@@ -321,3 +321,70 @@ test("hardens topology exports, template cycle checks, prototype overrides, and 
     secondRemoveErr: "NotFoundError",
   });
 });
+
+test("pending created IDs do not shadow higher Rust-minted nodes from innerHTML or cloneNode", async ({
+  page,
+}) => {
+  await setContent(page, `<!doctype html><html><body><ul id="list"></ul></body></html>`);
+
+  const result = await page.evaluate(() => {
+    const list = document.getElementById("list")!;
+    // Reserve the first external-ID chunk so Rust's next_external jumps past it.
+    const firstBatchNode = document.createElement("div");
+    // innerHTML flushes firstBatchNode and mints <li> nodes above the reserved chunk.
+    list.innerHTML = `<li id="a">one</li><li id="b">two</li>`;
+    const liA = list.firstElementChild!;
+    const liB = list.lastElementChild!;
+    const cloned = liB.cloneNode(true) as HTMLElement;
+    list.appendChild(cloned);
+
+    // Trigger a read so cloned is flushed into the topology table, then create a new
+    // batched node whose ID comes from the earlier reserved chunk (lower than liA/liB/cloned).
+    const countBefore = list.children.length;
+    const pending = document.createElement("span");
+
+    const parentMatches = liA.parentNode === list;
+    const containsLiA = list.contains(liA);
+    const connectedLiA = liA.isConnected;
+    const clonedParentMatches = cloned.parentNode === list;
+    const pendingParentNull = pending.parentNode === null;
+    const removed = list.removeChild(liA);
+    const removedOk = removed === liA && liA.parentNode === null && !liA.isConnected;
+
+    // Also roll over the 256-ID chunk in a single batch and confirm liB stays attached.
+    const parent = document.createElement("div");
+    for (let i = 0; i < 270; i++) {
+      const item = document.createElement("i");
+      item.textContent = String(i);
+      parent.appendChild(item);
+    }
+    const liBStillAttached = liB.parentNode === list && liB.isConnected;
+    list.appendChild(parent);
+
+    return {
+      firstTag: firstBatchNode.tagName,
+      countBefore,
+      parentMatches,
+      containsLiA,
+      connectedLiA,
+      clonedParentMatches,
+      pendingParentNull,
+      removedOk,
+      liBStillAttached,
+      rolledChildren: parent.children.length,
+    };
+  });
+
+  expect(result).toEqual({
+    firstTag: "DIV",
+    countBefore: 3,
+    parentMatches: true,
+    containsLiA: true,
+    connectedLiA: true,
+    clonedParentMatches: true,
+    pendingParentNull: true,
+    removedOk: true,
+    liBStillAttached: true,
+    rolledChildren: 270,
+  });
+});

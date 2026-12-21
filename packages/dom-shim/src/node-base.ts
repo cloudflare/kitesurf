@@ -966,11 +966,13 @@ function assertNotAncestor(parent: TreeParent, node: TreeArg | null | undefined,
   const nodeId = typeof rawNodeId === "number" ? rawNodeId : null;
   const nodeDom = parsedHandle(node);
   // A known-empty non-template leaf in the same DOM can only be an inclusive ancestor of itself.
+  // Templates carry SUBTREE_UNKNOWN from creation (and when content is attached), so this check
+  // avoids calling dom.nodeInfo (which would flush a pending write batch on every append).
   if (
     !nodeDom &&
     node instanceof NodeBase &&
     (node[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_CHILDREN)) === 0 &&
-    (nodeId === null || (!templateContentFragment.has(nodeId) && !isTemplateElement(nodeId)))
+    (nodeId === null || !templateContentFragment.has(nodeId))
   ) {
     const parentId = treeId(parent);
     const same =
@@ -1375,12 +1377,12 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       const curChildSeq = ksState().childSeq | 0;
       const parentHadCache = this._parentIdSeq === curChildSeq && this._parentIdCache !== -2;
       const knownEmpty = (this[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_CHILDREN)) === 0;
+      const mayHaveChildId = (this[SUBTREE_FLAGS] & (SUBTREE_UNKNOWN | SUBTREE_HAS_ID)) !== 0;
       const needsSyncIdPrune =
         !knownEmpty &&
         hasInstalledNamedGlobals() &&
-        ((this[SUBTREE_FLAGS] & SUBTREE_HAS_ID) !== 0 ||
-          ((this[SUBTREE_FLAGS] & SUBTREE_UNKNOWN) !== 0 &&
-            topoSubtreeHasAnyId(this._id) !== false));
+        mayHaveChildId &&
+        topoSubtreeHasAnyId(this._id) !== false;
       if (!knownEmpty || text.length > 0) {
         enqueueSetTextContent(this._id, text);
         if (needsSyncIdPrune) flushWriteBuffer();

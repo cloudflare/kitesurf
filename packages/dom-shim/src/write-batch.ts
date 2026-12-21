@@ -39,7 +39,10 @@ const MAX_PENDING_WRAPPED = 4096;
 
 // Capture intrinsics at module load so page scripts cannot hijack encoding or flushing.
 const NativeUint8Array = Uint8Array;
-const u8Subarray = Uint8Array.prototype.subarray;
+const u8Buffer = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  "buffer",
+)!.get!;
 const u8Set = Uint8Array.prototype.set;
 const setAdd = Set.prototype.add;
 const setHas = Set.prototype.has;
@@ -104,7 +107,9 @@ let bufPos = 0;
 let pendingTreeDirty = false;
 let pendingChildInsertDirty = false;
 let pendingIdAttrDirty = false;
-let minPendingCreatedId = Infinity;
+// Contiguous half-open [start, end) ranges of IDs created in the current unflushed batch.
+const pendingCreatedRanges: number[] = [];
+let pendingCreatedRangesLen = 0;
 let pendingOpSeq = 0;
 const pendingAttrDirty = new Set<number>();
 const pendingTextDirty = new Set<number>();
@@ -133,13 +138,38 @@ function clearPendingTrackers(): void {
   pendingTreeDirty = false;
   pendingChildInsertDirty = false;
   pendingIdAttrDirty = false;
-  minPendingCreatedId = Infinity;
+  pendingCreatedRangesLen = 0;
+  if (pendingCreatedRanges.length > 64) pendingCreatedRanges.length = 0;
   pendingOpSeq = 0;
   reflectApply(setClear, pendingAttrDirty, []);
   reflectApply(setClear, pendingTextDirty, []);
   reflectApply(mapClear, pendingParentMap, []);
   reflectApply(mapClear, pendingParentSeq, []);
   reflectApply(mapClear, pendingClearSeq, []);
+}
+
+function recordPendingCreatedId(id: number): void {
+  if (pendingCreatedRangesLen > 0 && pendingCreatedRanges[pendingCreatedRangesLen - 1] === id) {
+    pendingCreatedRanges[pendingCreatedRangesLen - 1] = id + 1;
+    return;
+  }
+  pendingCreatedRanges[pendingCreatedRangesLen] = id;
+  pendingCreatedRanges[pendingCreatedRangesLen + 1] = id + 1;
+  pendingCreatedRangesLen += 2;
+}
+
+function isPendingCreatedId(nodeId: number): boolean {
+  for (let i = 0; i < pendingCreatedRangesLen; i += 2) {
+    if (nodeId >= pendingCreatedRanges[i] && nodeId < pendingCreatedRanges[i + 1]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function bufSliceView(start: number, len: number): Uint8Array {
+  const ab = reflectApply(u8Buffer, buf, []) as ArrayBuffer;
+  return new NativeUint8Array(ab, start, len);
 }
 
 function resetBatchState(): void {
@@ -159,8 +189,7 @@ function ensureCap(extra: number): void {
   while (nextCap < needed) nextCap *= 2;
   const nextBuf = new NativeUint8Array(nextCap);
   if (bufPos > 0) {
-    const used = reflectApply(u8Subarray, buf, [0, bufPos]) as Uint8Array;
-    reflectApply(u8Set, nextBuf, [used, 0]);
+    reflectApply(u8Set, nextBuf, [bufSliceView(0, bufPos), 0]);
   }
   buf = nextBuf;
 }
@@ -204,7 +233,7 @@ function writeStr(s: string): void {
   }
   if (i < len) {
     const tail = callStrSlice(s, i);
-    const dst = reflectApply(u8Subarray, buf, [bufPos]) as Uint8Array;
+    const dst = bufSliceView(bufPos, buf.length - bufPos);
     const res = reflectApply(encodeInto, textEncoder, [tail, dst]) as { written?: number };
     bufPos += res.written ?? 0;
   }
@@ -232,9 +261,7 @@ function allocReservedNodeId(): number {
     reservedEnd = start + count;
     if (reserveChunk < MAX_RESERVE_CHUNK) reserveChunk <<= 1;
   }
-  const id = nextReservedId++;
-  if (id < minPendingCreatedId) minPendingCreatedId = id;
-  return id;
+  return nextReservedId++;
 }
 
 export function flushWriteBuffer(): void {
@@ -258,7 +285,7 @@ export function flushWriteBuffer(): void {
   const len = bufPos;
   let flags = 0;
   try {
-    const view = reflectApply(u8Subarray, buf, [0, len]) as Uint8Array;
+    const view = bufSliceView(0, len);
     flags = reflectApply(rawApplyBinaryOps, activeDom, [view]) as number;
   } catch (err) {
     clearPendingTrackers();
@@ -317,6 +344,7 @@ export function enqueueCreateElement(tag: string): number {
     encoding = false;
   }
   pendingTreeDirty = true;
+  recordPendingCreatedId(id);
   return id;
 }
 
@@ -337,6 +365,7 @@ export function enqueueCreateText(text: string): number {
     encoding = false;
   }
   pendingTreeDirty = true;
+  recordPendingCreatedId(id);
   return id;
 }
 
@@ -357,6 +386,7 @@ export function enqueueCreateComment(text: string): number {
     encoding = false;
   }
   pendingTreeDirty = true;
+  recordPendingCreatedId(id);
   return id;
 }
 
@@ -569,7 +599,7 @@ export function lookupPendingParent(nodeId: number): number | undefined {
     }
     return p;
   }
-  if (nodeId >= minPendingCreatedId) return -1;
+  if (isPendingCreatedId(nodeId)) return -1;
   return undefined;
 }
 
@@ -588,7 +618,7 @@ export function flushPendingTreeWrites(): void {
 export function flushPendingAttrWrite(nodeId: number): void {
   if (
     bufPos > 0 &&
-    (nodeId >= minPendingCreatedId || reflectApply(setHas, pendingAttrDirty, [nodeId]))
+    (isPendingCreatedId(nodeId) || reflectApply(setHas, pendingAttrDirty, [nodeId]))
   ) {
     flushWriteBuffer();
   }
@@ -644,7 +674,7 @@ export function installWriteBatch(handle: DomHandle): void {
       wrapped = function (this: unknown, nodeId: number) {
         if (
           bufPos > 0 &&
-          (nodeId >= minPendingCreatedId || reflectApply(setHas, pendingAttrDirty, [nodeId]))
+          (isPendingCreatedId(nodeId) || reflectApply(setHas, pendingAttrDirty, [nodeId]))
         ) {
           flushWriteBuffer();
         }
