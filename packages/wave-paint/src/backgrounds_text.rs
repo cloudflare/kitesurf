@@ -1163,13 +1163,15 @@ fn resolve_text_run_style(
         }
         return Some(fallback(fallback_decorations(ctx.decoration)));
     };
-    let Some(node) = node_id else {
-        if ctx.fragment_hidden {
-            return None;
-        }
+    // Generated text has no DOM text node. Inherit its line owner's paint
+    // style rather than silently drawing shaped bold text at normal weight.
+    if node_id.is_none() && ctx.fragment_hidden {
+        return None;
+    }
+    let Some(node) = node_id.or(ctx.frag_node) else {
         return Some(fallback(fallback_decorations(ctx.decoration)));
     };
-    let Some(element) = resolve_element_node(doc, *node) else {
+    let Some(element) = resolve_element_node(doc, node) else {
         return Some(fallback(fallback_decorations(ctx.decoration)));
     };
     let Some((visible, color, shadows, (weight, font_style, stretch))) =
@@ -2621,6 +2623,25 @@ mod tests {
         let mut budget = 128usize;
         paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
         assert!(sink.fills.is_empty());
+    }
+
+    #[test]
+    fn generated_text_inherits_the_line_owners_glyph_style() {
+        let (doc, heading) = styled_doc(
+            "<!doctype html><h3 style='font-weight:700;font-style:italic'>Title</h3>", "h3",
+        );
+        let mut run = text_run(0, 0, 1, 1, false);
+        if let LineItem::TextRun { node_id, .. } = &mut run { *node_id = None; }
+        let mut ctx = LinePaintContext {
+            doc: Some(&doc), frag_node: Some(heading), abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
+            text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
+            viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
+        };
+        let style = super::resolve_text_run_style(&ctx, &run).expect("visible generated text");
+        assert_close(style.glyph_style.weight, 700.0);
+        assert!(style.glyph_style.italic);
+        ctx.fragment_hidden = true;
+        assert!(super::resolve_text_run_style(&ctx, &run).is_none());
     }
 
     #[test]
