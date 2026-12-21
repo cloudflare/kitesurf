@@ -14,6 +14,61 @@ use crate::value::Value;
 
 use super::Vm;
 
+pub(super) fn super_named(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    receiver: Value,
+    atom: crate::atom::Atom,
+) -> Result<Value, JsError> {
+    let Some(target) = super::upvalue::super_base(vm).as_object() else {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "super base is not an object",
+        ));
+    };
+    super::property::get_super_property(vm, host, target, receiver, atom)
+}
+
+pub(super) fn super_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key_slot: usize,
+    receiver: Value,
+    value: Option<Value>,
+) -> Result<Value, JsError> {
+    use crate::builtins::reflect::{atom_key, object_get, object_set};
+
+    if !target.is_object() {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "super base is not an object",
+        ));
+    }
+    let key = vm.regs[key_slot];
+    let atom = property_key_atom(vm, host, key)?;
+    let Some(value) = value else {
+        // A compound assignment must reuse the converted key after the RHS runs.
+        // The compiler reserves a temporary even for a local key expression.
+        if key.is_object() {
+            vm.regs[key_slot] = atom_key(vm, atom);
+        }
+        return object_get(vm, host, target, atom, receiver);
+    };
+    let written = object_set(vm, host, target, atom, value, receiver)?;
+    let strict = vm
+        .frames
+        .last()
+        .is_some_and(|f| f.has_flag(super::frame::FRAME_IS_STRICT));
+    if !written && strict {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "cannot set super property",
+        ));
+    }
+    Ok(value)
+}
+
 /// Defines or updates an own property on `target` using ordinary/exotic JS semantics.
 pub fn define_own_property(
     vm: &mut Vm,

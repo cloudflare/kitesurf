@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use crate::compiler::bytecode::{BinaryConstOp, ExtOp, Opcode};
+use crate::compiler::bytecode::{BinaryConstOp, Opcode};
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;
 use crate::error::Span;
@@ -93,16 +93,12 @@ impl Compiler<'_> {
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        let (recv, base, key, computed) = self.emit_super_lvalue(property, span)?;
-        self.emit_check_not_nullish(base, span)?;
-        if computed {
-            self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
-        }
+        let (recv, base, key) = self.emit_super_lvalue(property, span)?;
         let old = self.alloc_temp(span)?;
-        self.emit_reflect("get", old, &[base, key, recv], span)?;
+        self.emit_super_get(old, base, key, recv, span);
         let new_reg = self.alloc_temp(span)?;
         self.emit_update_step(new_reg, old, op, prefix, span)?;
-        self.emit_super_store_result(base, key, new_reg, recv, span)?;
+        self.emit_super_set(base, key, new_reg, recv, span);
         self.emit_mov(dst, if prefix { new_reg } else { old }, span);
         self.free_temps(mark);
         Ok(())

@@ -262,6 +262,8 @@ pub enum ExtOp {
     GetWideLocal = 62,
     SetWideLocal = 63,
     GetSuperBase = 64,
+    GetSuperElem = 65,
+    SetSuperElem = 66,
 }
 
 /// Immediate operand tags for `Opcode::LoadPrim`.

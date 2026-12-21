@@ -100,6 +100,46 @@ fn super_destructuring_and_loop_targets_set_through_home_object() {
 }
 
 #[test]
+fn super_reads_calls_and_writes_do_not_consult_global_reflect() {
+    let source = r#"
+        var calls = 0;
+        Reflect.get = function () { calls++; return 100; };
+        Reflect.set = function () { calls++; return true; };
+        var p = { get x() { return this.v; }, set x(n) { this.v = n; },
+                  run(n) { return this.v + n; } };
+        var o = { __proto__: p, m(k) {
+            var a = super[k]++;
+            super.x += 2;
+            super[k] ||= 42;
+            var b = super[k];
+            super.x = 9;
+            return [a, b, super["run"](3), calls].join();
+        }};
+        var other = { v: 3, m: o.m };
+        other.m("x")
+    "#;
+    assert_eq!(eval(source), "3,6,12,0");
+}
+
+#[test]
+fn super_element_preserves_proxy_receiver_symbol_and_strict_failure() {
+    let source = r#"
+        var s = Symbol(), log = [];
+        var key = { [Symbol.toPrimitive](hint) { log.push(hint); return s; } };
+        var p = new Proxy({}, {
+            get(t, k, r) { log.push(k === s, r === other); return 2; },
+            set(t, k, v, r) { log.push(k === s, v, r === other); return false; }
+        });
+        var o = { m() { "use strict"; super[key] += 3; } };
+        Object.setPrototypeOf(o, p);
+        var other = { m: o.m };
+        try { other.m(); } catch (e) { log.push(e.name); }
+        log.join()
+    "#;
+    assert_eq!(eval(source), "string,true,true,true,5,true,TypeError");
+}
+
+#[test]
 fn super_home_object_survives_collection() {
     let source = "function make() { \
             return { __proto__: { v: 'kept' }, m() { return super.v; } }.m; \

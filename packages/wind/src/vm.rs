@@ -176,6 +176,8 @@ pub(crate) fn decode_extop(byte: u8) -> Option<ExtOp> {
         62 => ExtOp::GetWideLocal,
         63 => ExtOp::SetWideLocal,
         64 => ExtOp::GetSuperBase,
+        65 => ExtOp::GetSuperElem,
+        66 => ExtOp::SetSuperElem,
         _ => return None,
     })
 }
