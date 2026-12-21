@@ -133,7 +133,10 @@ fn utf8_outer_html_strips_the_marker_and_restores_the_doctype() {
 
     assert!(plain.starts_with("<!--m--><!--c--><html>"));
     assert_eq!(serialize("", ""), plain);
-    assert_eq!(serialize("", "<!DOCTYPE html>"), format!("<!DOCTYPE html>{plain}"));
+    assert_eq!(
+        serialize("", "<!DOCTYPE html>"),
+        format!("<!DOCTYPE html>{plain}")
+    );
     assert_eq!(serialize("<!--m-->", ""), plain.replacen("<!--m-->", "", 1));
     assert_eq!(
         serialize("<!--m-->", "<!DOCTYPE html>"),

@@ -1270,7 +1270,8 @@ impl AxTraversal {
                 if has_children
                     && (!self.full || depth_limit.is_none_or(|limit| frame.depth < limit))
                 {
-                    self.stack.push(ChildCursor::new(frame.node.owner(), inherited));
+                    self.stack
+                        .push(ChildCursor::new(frame.node.owner(), inherited));
                 }
             }
         }
@@ -1279,7 +1280,8 @@ impl AxTraversal {
 
     fn skip_unmatched(&mut self, context: &Context<'_>, frame: BuildFrame) {
         if let Some(inherited) = context.descendant_inherited(frame) {
-            self.stack.push(ChildCursor::new(frame.node.owner(), inherited));
+            self.stack
+                .push(ChildCursor::new(frame.node.owner(), inherited));
         }
     }
 

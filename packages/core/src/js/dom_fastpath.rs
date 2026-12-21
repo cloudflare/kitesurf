@@ -1099,7 +1099,10 @@ fn fast_get_sibling(nid: u32, op: u8, ctx: &mut Context) -> Option<BoaValue> {
                     let forward = op == OP_NEXT_SIBLING || op == OP_NEXT_ELEM_SIBLING;
                     let elements_only = op == OP_NEXT_ELEM_SIBLING || op == OP_PREV_ELEM_SIBLING;
                     Some(crate::dom::tree::adjacent_sibling(
-                        doc, internal, forward, elements_only,
+                        doc,
+                        internal,
+                        forward,
+                        elements_only,
                     ))
                 })?;
                 match found {

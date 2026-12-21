@@ -572,13 +572,19 @@ fn button_input_labels_are_ax_children_only() {
     assert_eq!(label["parentId"], button.to_string());
     assert!(label.get("backendDOMNodeId").is_none());
     let query = read(serde_json::json!({"method":"query","role":"StaticText"}));
-    let names: Vec<_> = query["nodes"].as_array().unwrap().iter()
+    let names: Vec<_> = query["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
         .map(|node| node["name"]["value"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["Go", "Submit", "Reset"]);
     let full = ax_request("full");
     let stream = start_accessibility_with_budget(&dom, &full, 1 << 20).unwrap();
-    assert_eq!(drain_start(stream, &dom, 7), build_json(&dom, &full).unwrap().as_bytes());
+    assert_eq!(
+        drain_start(stream, &dom, 7),
+        build_json(&dom, &full).unwrap().as_bytes()
+    );
     assert!(dom.set_attribute(button, "value", "New"));
     let updated = children();
     assert_eq!(updated["nodes"][0]["nodeId"], label["nodeId"]);

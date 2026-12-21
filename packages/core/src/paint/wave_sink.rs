@@ -490,8 +490,8 @@ impl<'a> WaveRecordingSink<'a> {
         child.resolve_layout(0.0);
         let mut builder = std::mem::take(&mut child.paint);
         let provider = WaveResourceProvider { doc: &child };
-        let transform = self.current_transform()
-            * Affine::translate((f64::from(rect.x), f64::from(rect.y)));
+        let transform =
+            self.current_transform() * Affine::translate((f64::from(rect.x), f64::from(rect.y)));
         self.push_clip(ClipShape::Rect(rect));
         let mut sink = WaveRecordingSink::new(self.scene, &child);
         sink.in_srcdoc = true;
@@ -500,7 +500,11 @@ impl<'a> WaveRecordingSink<'a> {
             &child.dom,
             child.layout.fragments(),
             child.layout.scroll(),
-            PhysicalRect { x: 0.0, y: 0.0, ..rect },
+            PhysicalRect {
+                x: 0.0,
+                y: 0.0,
+                ..rect
+            },
             &mut sink,
             Some(&provider),
         );

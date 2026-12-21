@@ -1483,7 +1483,9 @@ fn paint_replaced_content<S: PaintSink>(
     }
     let iframe = matches!(replaced, Some(ReplacedData::Iframe { .. }))
         || matches!(resource, Some(ReplacedResource::Iframe { .. }))
-        || doc.element(node).is_some_and(|el| el.ns.is_html() && &*el.local_name == "iframe");
+        || doc
+            .element(node)
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "iframe");
     if iframe {
         sink.begin_part(node, PaintPartKind::Iframe);
     }
