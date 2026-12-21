@@ -45,7 +45,7 @@ fn client_point_in_viewport(doc: &WaveDoc, x: f32, y: f32) -> bool {
 
 fn top_hit_node(doc: &WaveDoc, x: f32, y: f32) -> Option<NodeId> {
     let point = viewport_point(doc, x, y);
-    for hit in doc.layout.hit_test_stack(point) {
+    for hit in doc.layout.hit_candidates(point) {
         let Some(node) = hit.node_id else {
             continue;
         };
@@ -738,7 +738,7 @@ impl DomHandle {
             }
             let point = viewport_point(&doc, x, y);
             let mut out = Vec::new();
-            for hit in doc.layout.hit_test_stack(point) {
+            for hit in doc.layout.hit_candidates(point) {
                 let Some(node) = hit.node_id else {
                     continue;
                 };
