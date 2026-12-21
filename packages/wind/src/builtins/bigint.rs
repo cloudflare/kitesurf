@@ -210,13 +210,18 @@ fn bigint_value_of(
 
 fn bigint_to_locale_string(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _args: &[Value],
+    args: &[Value],
 ) -> R<Value> {
     let value = this_bigint(vm, this)?;
-    let text = bigint_ops::to_string_radix(&value, 10)?;
-    Ok(sval(vm, &text))
+    let bigint = if this.as_bigint().is_some() {
+        this
+    } else {
+        let id = vm.heap.alloc_bigint(value);
+        Value::from_bigint(id)
+    };
+    crate::builtins::intl::format_with_intl_number_format(vm, host, bigint, args)
 }
 
 /// Installs the `BigInt` constructor, `asIntN`/`asUintN`, and prototype methods.

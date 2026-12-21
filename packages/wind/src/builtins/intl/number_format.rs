@@ -940,4 +940,48 @@ mod tests {
             "-1.1"
         );
     }
+    #[test]
+    fn locale_string_uses_intrinsic_constructors() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "(88776655n).toLocaleString('en-US',{maximumSignificantDigits:4})",
+                "88,780,000",
+            ),
+            (
+                "[(88776655n).toLocaleString(), (88776655n).toLocaleString('de-DE'), (0n).toLocaleString('en-US')].join('|')",
+                "88,776,655|88.776.655|0",
+            ),
+            (
+                "(12345n).toLocaleString() === new Intl.NumberFormat().format(12345n)",
+                "true",
+            ),
+            (
+                "(function(){var out=[];for(var pair of [[null],[[NaN]],['de_DE'],[undefined,{style:'invalid'}],[undefined,{style:'currency'}]]){try{(0n).toLocaleString.apply(0n,pair);out.push('none')}catch(e){out.push(e.name)}}return out.join(',')})()",
+                "TypeError,TypeError,RangeError,RangeError,TypeError",
+            ),
+            (
+                "(function(){var saved=Intl.NumberFormat;Object.defineProperty(Intl,'NumberFormat',{get:function(){throw new Error('tainted')},configurable:true});try{return [(1234.5).toLocaleString('en-US'),(1234n).toLocaleString('en-US')].join('|')}finally{Object.defineProperty(Intl,'NumberFormat',{value:saved,writable:true,enumerable:false,configurable:true})}})()",
+                "1,234.5|1,234",
+            ),
+            (
+                "(function(){var saved=Intl.DateTimeFormat;Object.defineProperty(Intl,'DateTimeFormat',{get:function(){throw new Error('tainted')},configurable:true});try{return [typeof new Date(0).toLocaleString('en-US'),typeof new Date(0).toLocaleDateString('en-US'),typeof new Date(0).toLocaleTimeString('en-US')].join('|')}finally{Object.defineProperty(Intl,'DateTimeFormat',{value:saved,writable:true,enumerable:false,configurable:true})}})()",
+                "string|string|string",
+            ),
+            (
+                "(function(){var out=[];try{BigInt.prototype.toLocaleString.call(1)}catch(e){out.push(e.name)}out.push(String(123n.toLocaleString('en-US')));return out.join('|')})()",
+                "TypeError|123",
+            ),
+            (
+                "(1234567.891).toLocaleString('en-US',{style:'currency',currency:'USD'})",
+                "$1,234,567.89",
+            ),
+            (
+                "(function(){var saved=Intl.NumberFormat;Object.defineProperty(Intl,'NumberFormat',{get:function(){throw new Error('tainted')},configurable:true});try{return [(1234.5).toLocaleString('en-US'),(1234n).toLocaleString('en-US')].join(',')}finally{Object.defineProperty(Intl,'NumberFormat',{value:saved,writable:true,enumerable:false,configurable:true})}})()",
+                "1,234.5,1,234",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
+    }
 }

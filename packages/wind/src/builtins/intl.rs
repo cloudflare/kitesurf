@@ -52,9 +52,15 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
     vm.global_binding(atom).filter(|binding| binding.defined).map(|binding| binding.value)
 }
 #[rustfmt::skip] pub(super) fn default_proto(vm: &mut Vm, ctor: &str) -> R<ObjectId> {
-    let intl = get_global_value(vm, "Intl").ok_or_else(|| err(ErrorKind::Error, "Intl missing"))?;
-    let ctor = get_prop(vm, &mut crate::DefaultHost, intl, ctor)?;
-    let proto = get_prop(vm, &mut crate::DefaultHost, ctor, "prototype")?;
+    let hidden = match ctor { "NumberFormat" => Some("__ks_intl_number_format"), "DateTimeFormat" => Some("__ks_intl_date_time_format"), _ => None };
+    let ctor_value = match hidden.and_then(|name| intrinsic_intl_ctor(vm, name)) {
+        Some(value) => value,
+        None => {
+            let intl = get_global_value(vm, "Intl").ok_or_else(|| err(ErrorKind::Error, "Intl missing"))?;
+            get_prop(vm, &mut crate::DefaultHost, intl, ctor)?
+        }
+    };
+    let proto = get_prop(vm, &mut crate::DefaultHost, ctor_value, "prototype")?;
     proto.as_object().ok_or_else(|| err(ErrorKind::TypeError, "prototype missing"))
 }
 #[rustfmt::skip] pub(super) fn proto_for_call(vm: &mut Vm, this: Value, func: NativeFnPtr, ctor: &str) -> R<ObjectId> {
@@ -873,8 +879,8 @@ const OPTION_KEYS: &[&str] = &[
             add_defaults(vm, &["year", "month", "day", "hour", "minute", "second"])?;
         }
         if provided.is_object() { copy_dtf_options(vm, host, provided, options)?; }
-        let intl = get_global_value(vm, "Intl").ok_or_else(|| err(ErrorKind::Error, "Intl missing"))?;
-        let ctor = get_prop(vm, host, intl, "DateTimeFormat")?;
+        let ctor = intrinsic_intl_ctor(vm, "__ks_intl_date_time_format")
+            .ok_or_else(|| err(ErrorKind::Error, "Intl.DateTimeFormat missing"))?;
         let locales = arg(args, 0);
         let dtf = vm.call_value(ctor, Value::UNDEFINED, &[locales, options], host)?;
         vm.root_temp(dtf);
@@ -889,14 +895,34 @@ const OPTION_KEYS: &[&str] = &[
 #[rustfmt::skip] fn number_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let number = this.as_f64().or_else(|| crate::builtins::number::boxed_number_value(vm, this))
         .ok_or_else(|| err(ErrorKind::TypeError, "Number.prototype.toLocaleString called on non-Number"))?;
+    format_with_intl_number_format(vm, host, Value::from_number(number), args)
+}
+#[rustfmt::skip] fn intrinsic_intl_ctor(vm: &mut Vm, hidden: &str) -> Option<Value> {
+    let atom = vm.atoms.intern(hidden);
+    vm.global_binding(atom).map(|binding| binding.value)
+}
+
+/// Formats `value` (Number or BigInt) with the intrinsic `Intl.NumberFormat`.
+#[rustfmt::skip] pub(crate) fn format_with_intl_number_format(
+    vm: &mut Vm,
+    host: Host<'_>,
+    value: Value,
+    args: &[Value],
+) -> R<Value> {
+    let ctor = intrinsic_intl_ctor(vm, "__ks_intl_number_format")
+        .ok_or_else(|| err(ErrorKind::Error, "Intl.NumberFormat missing"))?;
     with_roots(vm, |vm| {
-        let intl = get_global_value(vm, "Intl").ok_or_else(|| err(ErrorKind::Error, "Intl missing"))?;
-        let ctor = get_prop(vm, host, intl, "NumberFormat")?;
-        let formatter = vm.call_value(ctor, Value::UNDEFINED, &[arg(args, 0), arg(args, 1)], host)?;
+        vm.root_temp(ctor);
+        vm.root_temp(value);
+        let locales = arg(args, 0);
+        let options = arg(args, 1);
+        vm.root_temp(locales);
+        vm.root_temp(options);
+        let formatter = vm.call_value(ctor, Value::UNDEFINED, &[locales, options], host)?;
         vm.root_temp(formatter);
         let format = get_prop(vm, host, formatter, "format")?;
         vm.root_temp(format);
-        vm.call_value(format, formatter, &[Value::from_number(number)], host)
+        vm.call_value(format, formatter, &[value], host)
     })
 }
 #[rustfmt::skip] fn install_locale_string_overrides(vm: &mut Vm) {
@@ -945,6 +971,15 @@ const OPTION_KEYS: &[&str] = &[
     add_accessor(vm, proto_value, "firstDayOfWeek", Some(locale_first_day_prop), None);
     define_to_string_tag(vm, locale_proto, "Intl.Locale");
     number_format::install(vm, intl); date_time_format::install(vm, intl); misc::install(vm, intl);
+    for (name, hidden) in [
+        ("NumberFormat", "__ks_intl_number_format"),
+        ("DateTimeFormat", "__ks_intl_date_time_format"),
+    ] {
+        if let Ok(ctor) = get_prop(vm, &mut crate::DefaultHost, intl, name) {
+            let atom = vm.atoms.intern(hidden);
+            vm.declare_global(atom, ctor, true);
+        }
+    }
     let atom = vm.atoms.intern("Intl"); vm.declare_global(atom, intl, true);
     install_locale_string_overrides(vm);
 }
