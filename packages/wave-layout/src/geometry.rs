@@ -175,7 +175,32 @@ pub struct PhysicalRect {
     pub height: f32,
 }
 
+/// Round a paint coordinate to a whole pixel, absorbing float noise below 1/64 px.
+pub fn snap_to_pixel(value: f32) -> f32 {
+    ((value * 64.0).round() / 64.0 + 0.5).floor()
+}
+
+fn snap_extent(start: f32, extent: f32) -> f32 {
+    let snapped = snap_to_pixel(start + extent) - snap_to_pixel(start);
+    if snapped == 0.0 && extent > 4.0 / 64.0 {
+        1.0
+    } else {
+        snapped.max(0.0)
+    }
+}
+
 impl PhysicalRect {
+    /// Round both edges of each axis to whole pixels, as Chrome does when it paints a box.
+    /// Layout geometry stays fractional, and a visible box keeps at least one pixel.
+    pub fn pixel_snapped(self) -> Self {
+        Self {
+            x: snap_to_pixel(self.x),
+            y: snap_to_pixel(self.y),
+            width: snap_extent(self.x, self.width),
+            height: snap_extent(self.y, self.height),
+        }
+    }
+
     /// Convert this rectangle to logical coordinates within `container`.
     pub fn to_logical(
         self,
@@ -598,5 +623,30 @@ mod tests {
             assert_close(logical.size.inline, rect.size.inline);
             assert_close(logical.size.block, rect.size.block);
         }
+    }
+}
+
+#[cfg(test)]
+mod snap_tests {
+    use super::PhysicalRect;
+
+    #[test]
+    fn pixel_snapping_rounds_edges_and_keeps_thin_boxes_visible() {
+        let snap = |x, width| {
+            let rect = PhysicalRect {
+                x,
+                y: 0.0,
+                width,
+                height: 1.0,
+            }
+            .pixel_snapped();
+            (rect.x, rect.width)
+        };
+        // Chrome 159 paints a 20.3px box at 10.4 as 21 columns, and a 20px one at 10.5 as 20.
+        assert_eq!(snap(10.4, 20.3), (10.0, 21.0));
+        assert_eq!(snap(10.5, 20.0), (11.0, 20.0));
+        assert_eq!(snap(-0.5, 1.0), (0.0, 1.0));
+        assert_eq!(snap(10.1, 0.2), (10.0, 1.0));
+        assert_eq!(snap(10.1, 0.0), (10.0, 0.0));
     }
 }

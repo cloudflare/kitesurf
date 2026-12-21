@@ -334,7 +334,8 @@ impl<'a> WaveRecordingSink<'a> {
         let doc = self.doc;
         let fragments = doc.layout.fragments();
         let border_rect =
-            wave_layout::query::bounding_client_rect(fragments, masked, doc.layout.scroll())?;
+            wave_layout::query::bounding_client_rect(fragments, masked, doc.layout.scroll())?
+                .pixel_snapped();
         let frag_id = fragments
             .fragments_for_node(masked)
             .first()

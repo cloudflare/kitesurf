@@ -1377,7 +1377,8 @@ pub fn extract_effect_spec(
         y: abs_origin.y,
         width: fragment.border_rect.width,
         height: fragment.border_rect.height,
-    };
+    }
+    .pixel_snapped();
     let border = fragment.border(tree);
     let padding = fragment.padding(tree);
     let padding_rect = PhysicalRect {
@@ -1402,8 +1403,8 @@ pub fn extract_effect_spec(
     let transform = tree.transform(fragment_id).map(|m| {
         let matrix = m.map(f64::from);
         let pct = tree.transform_origin_pct(fragment_id);
-        let ox = abs_origin.x + pct[0] * border_rect.width;
-        let oy = abs_origin.y + pct[1] * border_rect.height;
+        let ox = abs_origin.x + pct[0] * fragment.border_rect.width;
+        let oy = abs_origin.y + pct[1] * fragment.border_rect.height;
         bake_transform_origin(matrix, ox, oy)
     });
     let radii = border_radii(cv, border_rect);

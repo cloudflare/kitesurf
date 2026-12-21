@@ -11,7 +11,7 @@ use style::values::computed::{LengthOrAuto, Overflow};
 use style::values::generics::ClipRectOrAuto;
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree, LineItem};
-use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
+use wave_layout::geometry::{snap_to_pixel, PhysicalPoint, PhysicalRect};
 use wave_layout::query::{compute_sticky_offset, ScrollState};
 use wave_layout::FragmentId;
 
@@ -764,7 +764,18 @@ impl<'a> PlanBuilder<'a> {
             origin.x += self.root_scroll.x;
             origin.y += self.root_scroll.y;
         }
-        origin
+        self.transform_paint_origin(id, origin)
+    }
+
+    // A transform that is not a pure translation cannot carry a subpixel paint offset.
+    fn transform_paint_origin(&self, id: FragmentId, origin: PhysicalPoint) -> PhysicalPoint {
+        match self.tree.transform(id) {
+            Some([a, b, c, d, _, _]) if [a, b, c, d] != [1.0, 0.0, 0.0, 1.0] => PhysicalPoint {
+                x: snap_to_pixel(origin.x),
+                y: snap_to_pixel(origin.y),
+            },
+            _ => origin,
+        }
     }
 
     fn resolve_legacy_clip(&self, id: FragmentId, origin: PhysicalPoint) -> Option<PhysicalRect> {
@@ -1485,7 +1496,8 @@ impl<'a> PlanBuilder<'a> {
                             width: frag.border_rect.width,
                             height: frag.border_rect.height,
                         })
-                    });
+                    })
+                    .map(PhysicalRect::pixel_snapped);
                 ScopeMarkerKind::BeginEffectScope {
                     fragment_id: fragment,
                     abs_origin,
@@ -1576,7 +1588,7 @@ impl<'a> PlanBuilder<'a> {
         } else {
             pending.parent_clip
         };
-        (origin, clip)
+        (self.transform_paint_origin(pending.id, origin), clip)
     }
 }
 
@@ -1700,6 +1712,7 @@ fn absolute_padding_rect(
         width: padding.width,
         height: padding.height,
     }
+    .pixel_snapped()
 }
 
 fn rect_is_empty(rect: PhysicalRect) -> bool {

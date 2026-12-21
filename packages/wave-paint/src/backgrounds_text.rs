@@ -18,7 +18,7 @@ use crate::{
 use wave_text::fonts::FontStyle;
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
-use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
+use wave_layout::geometry::{snap_to_pixel, PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 
 /// Hard per-axis tile cap for repeating background images.
 pub const MAX_TILES_PER_AXIS: usize = 512;
@@ -781,7 +781,7 @@ fn decoration_target(
     margin_offset_x: f32,
 ) -> PhysicalRect {
     let x = ctx.abs_origin.x + local.x + margin_offset_x;
-    rect(x, ctx.abs_origin.y + local.y, local.width, local.height)
+    rect(x, ctx.abs_origin.y + local.y, local.width, local.height).pixel_snapped()
 }
 
 fn text_run_effects(
@@ -1389,13 +1389,13 @@ fn paint_text_run<S: PaintSink>(
     let vert = *is_vertical;
     let (bx, by) = if vert {
         (
-            ctx.abs_origin.x + *x + line.rect.width * 0.5,
+            snap_to_pixel(ctx.abs_origin.x + *x + line.rect.width * 0.5),
             ctx.abs_origin.y + *y,
         )
     } else {
         (
             ctx.abs_origin.x + *x,
-            ctx.abs_origin.y + line.rect.y + line.baseline,
+            snap_to_pixel(ctx.abs_origin.y + line.rect.y + line.baseline),
         )
     };
     let se = *source_end;
@@ -1895,7 +1895,7 @@ fn paint_text_run_selection<S: PaintSink>(
     } else {
         rect(bx + sel_lo, line_top, sel_hi - sel_lo, line_height)
     };
-    sink.fill_rect(highlight, SELECTION_HIGHLIGHT_COLOR);
+    sink.fill_rect(highlight.pixel_snapped(), SELECTION_HIGHLIGHT_COLOR);
 }
 
 fn dom_ancestor_path(doc: &Document, mut node: NodeId) -> Vec<NodeId> {
@@ -2538,7 +2538,7 @@ mod tests {
         paint_line_boxes(&mut sink, &tree, &frag, PhysicalPoint { x: 100.0, y: 200.0 }, Rgba8::new(10, 20, 30, 255), 0.5, Some(spec), &mut glyph_scratch);
         assert_eq!(sink.parts, [PaintPartKind::Text, PaintPartKind::TextDecoration, PaintPartKind::Text, PaintPartKind::TextDecoration]);
         assert_eq!(sink.opacities, [0.25]);
-        assert_rect_close(sink.fills[0].0, rect(103.5, 203.0, 10.0, 4.0));
+        assert_rect_close(sink.fills[0].0, rect(104.0, 203.0, 10.0, 4.0));
         assert_eq!(sink.fills[0].1, spec.color);
         let (color, baseline_y, _, glyphs) = &sink.glyph_runs[0];
         assert_eq!(*color, Rgba8::new(10, 20, 30, 128)); assert_close(*baseline_y, 212.0);

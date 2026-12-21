@@ -1788,11 +1788,8 @@ fn part_metrics(
     font: Option<FontId>,
     style: &BoxStyle,
 ) -> (f32, f32, f32) {
-    let metrics = font
-        .and_then(|id| fonts.metrics(id, style.font_size))
-        .unwrap_or_else(|| wave_text::fonts::FontRegistry::fallback_metrics(style.font_size));
-    let ascent = metrics.ascent.round();
-    let descent = metrics.descent.round();
+    let metrics = rounded_metrics(fonts, font, style.font_size);
+    let (ascent, descent) = (metrics.ascent, metrics.descent);
     let normal = (ascent + descent + metrics.line_gap.round()).max(0.0);
     let line_height = style.line_height.unwrap_or(normal);
     let lead = ((line_height - (ascent + descent)) * 0.5).floor();
@@ -2884,11 +2881,10 @@ fn record_relative_fragments(
             let basis = if style.writing_mode.is_vertical() { container.height } else { container.width };
             (fm.ascent, fm.descent, padding(st, Some(basis)))
         };
-        let line_block = block.round();
         let x0 = min_x - pad.left;
         let x1 = max_x + pad.right;
-        let y0 = line_block + line_ascent - ascent - pad.top;
-        let y1 = line_block + line_ascent + descent + pad.bottom;
+        let y0 = block + line_ascent - ascent - pad.top;
+        let y1 = block + line_ascent + descent + pad.bottom;
         s.relative_fragments.push((owner, PhysicalRect { x: x0, y: y0, width: (x1 - x0).max(0.0), height: (y1 - y0).max(0.0) }));
     }
     s.relative_line_extents.clear();
@@ -3308,7 +3304,16 @@ fn resolve_style_font_text(
 }
 fn style_font_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> wave_text::fonts::FontMetrics {
     let id = resolve_style_font(fonts, style, None).map(|resolved| resolved.id);
-    id.and_then(|id| fonts.metrics(id, style.font_size)).unwrap_or_else(|| wave_text::fonts::FontRegistry::fallback_metrics(style.font_size))
+    rounded_metrics(fonts, id, style.font_size)
+}
+/// Font metrics with a whole-pixel ascent and descent, which Chrome uses for all line layout.
+fn rounded_metrics(fonts: &wave_text::fonts::FontRegistry, font: Option<FontId>, font_size: f32) -> wave_text::fonts::FontMetrics {
+    let mut metrics = font
+        .and_then(|id| fonts.metrics(id, font_size))
+        .unwrap_or_else(|| wave_text::fonts::FontRegistry::fallback_metrics(font_size));
+    metrics.ascent = metrics.ascent.round();
+    metrics.descent = metrics.descent.round();
+    metrics
 }
 fn style_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> (f32, f32, f32) {
     let id = resolve_style_font(fonts, style, None).map(|resolved| resolved.id);

@@ -516,8 +516,17 @@ body { margin: 0; }
     assert_eq!(abs_y1, abs_y0 + 40.0);
 }
 
+fn assert_rect_near(got: (f32, f32, f32, f32), want: (f32, f32, f32, f32)) {
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    let same = near(got.0, want.0) && near(got.1, want.1);
+    assert!(
+        same && near(got.2, want.2) && near(got.3, want.3),
+        "got {got:?}, want {want:?}"
+    );
+}
+
 #[test]
-fn incremental_rounding_updates_horizontal_subtree_resized_in_vertical_placer() {
+fn incremental_layout_updates_horizontal_subtree_resized_in_vertical_placer() {
     let (dom, t) = laid_out(
         r#"<!DOCTYPE html><style>
 body { margin: 0; }
@@ -527,17 +536,16 @@ body { margin: 0; }
 </style><div id="v"><div id="h"><div id="t"></div></div></div>"#,
     );
     let h = element(&dom, "#h");
-    assert_eq!(dom.test_bounding_rect(t), (40.0, 0.0, 21.0, 11.0));
+    assert_rect_near(dom.test_bounding_rect(t), (40.2, 0.0, 20.4, 10.6));
 
-    // Resizing a horizontal box inside a vertical-rl placer shifts its physical x from
-    // 40.2 to 40.0, changing its child's rounded width from 21 to 20.
+    // Resizing a horizontal box inside a vertical-rl placer shifts its physical x.
     assert!(dom.set_attribute(h, "style", "width: 60.6px"));
     dom.resolve_layout();
-    assert_eq!(dom.test_bounding_rect(t), (40.0, 0.0, 20.0, 11.0));
+    assert_rect_near(dom.test_bounding_rect(t), (40.0, 0.0, 20.4, 10.6));
 }
 
 #[test]
-fn incremental_rounding_updates_inline_reparented_out_of_anonymous_block() {
+fn incremental_layout_updates_inline_reparented_out_of_anonymous_block() {
     let (dom, _t) = laid_out(
         r#"<!DOCTYPE html><style>
 body { margin: 0; }
@@ -547,13 +555,12 @@ body { margin: 0; }
     );
     let b = element(&dom, "#b");
     let t = element(&dom, "#t");
-    assert_eq!(dom.test_bounding_rect(t), (0.0, 25.0, 102.0, 45.0));
+    assert_rect_near(dom.test_bounding_rect(t), (0.0, 25.4, 102.0, 44.4));
 
-    // Hiding the block sibling removes the anonymous wrapper and reparents #t to body at y=0
-    // without changing #t's own unrounded_layout; rounded height must drop from 45 to 44.
+    // Hiding the block sibling removes the anonymous wrapper and reparents #t to body at y=0.
     assert!(dom.set_attribute(b, "style", "display: none"));
     dom.resolve_layout();
-    assert_eq!(dom.test_bounding_rect(t), (0.0, 0.0, 102.0, 44.0));
+    assert_rect_near(dom.test_bounding_rect(t), (0.0, 0.0, 102.0, 44.4));
 }
 
 #[test]

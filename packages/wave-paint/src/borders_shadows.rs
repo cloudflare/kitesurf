@@ -2631,13 +2631,18 @@ fn collapsed_v_extent(
     (y0 - top, y1 + bottom)
 }
 
-fn snapped_collapsed_band_start(center: f32, width: f32) -> f32 {
-    let start = center - width * 0.5;
-    let integral = (width - width.round()).abs() <= 1e-4 && (center - center.round()).abs() <= 1e-4;
-    if integral {
-        start.floor()
-    } else {
-        start
+// Half-pixel edges go to the lower pixel, so odd-width borders split as Chrome splits them.
+fn snap_collapsed_edge(value: f32) -> f32 {
+    ((value * 64.0).round() / 64.0 - 0.5).ceil()
+}
+
+fn snapped_collapsed_band(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
+    let (left, top) = (snap_collapsed_edge(x), snap_collapsed_edge(y));
+    PhysicalRect {
+        x: left,
+        y: top,
+        width: (snap_collapsed_edge(x + width) - left).max(0.0),
+        height: (snap_collapsed_edge(y + height) - top).max(0.0),
     }
 }
 
@@ -2660,12 +2665,7 @@ fn paint_collapsed_horizontal_edges<S: PaintSink>(
             let (x0, x1) =
                 collapsed_h_extent(c, r, cols, rows, origin.x + xs[c], origin.x + xs[c + 1], v);
             let line_y = origin.y + ys[r];
-            let band = PhysicalRect {
-                x: x0,
-                y: snapped_collapsed_band_start(line_y, edge.width),
-                width: (x1 - x0).max(0.0),
-                height: edge.width,
-            };
+            let band = snapped_collapsed_band(x0, line_y - edge.width * 0.5, x1 - x0, edge.width);
             let side = if edge.side == 2 { 2 } else { 0 };
             paint_collapsed_border_edge(sink, band, side, edge.width, edge.style, edge.color);
         }
@@ -2691,12 +2691,7 @@ fn paint_collapsed_vertical_edges<S: PaintSink>(
             let (y0, y1) =
                 collapsed_v_extent(c, r, cols, rows, origin.y + ys[r], origin.y + ys[r + 1], h);
             let line_x = origin.x + xs[c];
-            let band = PhysicalRect {
-                x: snapped_collapsed_band_start(line_x, edge.width),
-                y: y0,
-                width: edge.width,
-                height: (y1 - y0).max(0.0),
-            };
+            let band = snapped_collapsed_band(line_x - edge.width * 0.5, y0, edge.width, y1 - y0);
             let side = if edge.side == 1 { 1 } else { 3 };
             paint_collapsed_border_edge(sink, band, side, edge.width, edge.style, edge.color);
         }
@@ -3313,10 +3308,9 @@ mod tests {
         assert_close(spread[0].rx, 60.0); assert_close(spread[0].ry, 35.0);
     }
     #[test]
-    fn collapsed_band_start_floors_half_pixel_centers() {
-        assert_close(super::snapped_collapsed_band_start(21.0, 25.0), 8.0);
-        assert_close(super::snapped_collapsed_band_start(96.0, 25.0), 83.0);
-        assert_close(super::snapped_collapsed_band_start(21.0, 24.0), 9.0);
-        assert_close(super::snapped_collapsed_band_start(21.0, 25.5), 8.25);
+    fn collapsed_bands_split_odd_widths_toward_the_lower_pixel() {
+        assert_eq!(super::snapped_collapsed_band(8.5, 0.0, 25.0, 10.0), rect(8.0, 0.0, 25.0, 10.0));
+        assert_eq!(super::snapped_collapsed_band(9.0, 0.5, 24.0, 5.0), rect(9.0, 0.0, 24.0, 5.0));
+        assert_eq!(super::snapped_collapsed_band(19.656, 0.0, 3.0, 9.4), rect(20.0, 0.0, 3.0, 9.0));
     }
 }

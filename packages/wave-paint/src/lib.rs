@@ -911,12 +911,13 @@ fn canvas_position_box(
         y: origin.y,
         width,
         height,
-    };
+    }
+    .pixel_snapped();
     let padding_rect = PhysicalRect {
         x: border_rect.x + border.left,
         y: border_rect.y + border.top,
-        width: (width - border.left - border.right).max(0.0),
-        height: (height - border.top - border.bottom).max(0.0),
+        width: (border_rect.width - border.left - border.right).max(0.0),
+        height: (border_rect.height - border.top - border.bottom).max(0.0),
     };
     let content_rect = PhysicalRect {
         x: padding_rect.x + padding.left,
@@ -1089,7 +1090,8 @@ fn paint_fragment_entry<S: PaintSink>(
         y: paint_origin.y,
         width: paint_border_rect.width,
         height: paint_border_rect.height,
-    };
+    }
+    .pixel_snapped();
     let border_widths =
         grid_child.map_or_else(|| frag.border(fragments), |child| child.border(fragments));
     let padding_widths =
@@ -1435,7 +1437,8 @@ fn paint_table_column_box<S: PaintSink>(
         y: grid_origin.y + ys[0],
         width: (xs[end] - xs[start]).max(0.0),
         height: (ys[ys.len() - 1] - ys[0]).max(0.0),
-    };
+    }
+    .pixel_snapped();
     if bounds.width <= 0.0 || bounds.height <= 0.0 {
         return;
     }
@@ -1496,6 +1499,7 @@ fn local_to_abs(
         width: local.width,
         height: local.height,
     }
+    .pixel_snapped()
 }
 
 fn hash_str(value: &str) -> u64 {
