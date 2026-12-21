@@ -130,16 +130,7 @@ fn bare_tag_query_selector_all_matches_stylo_across_html_svg_template_and_shadow
     dom.set_attribute(shadow_link, "id", "sl");
     assert!(dom.append_child_node(shadow, shadow_link));
 
-    let ext_to_id = |ext_ids: Vec<i32>| -> Vec<String> {
-        let doc = dom.doc.borrow();
-        ext_ids
-            .into_iter()
-            .map(|eid| {
-                let nid = dom.resolve_node_id(eid as u32).expect("valid id");
-                doc.attr(nid, &local_name!("id")).unwrap_or("").into()
-            })
-            .collect()
-    };
+    let ext_to_id = |handles: Vec<i32>| id_attrs(&dom, handles);
 
     for sel in [
         "link",
@@ -182,6 +173,130 @@ fn bare_tag_query_selector_all_matches_stylo_across_html_svg_template_and_shadow
         ext_to_id(dom.query_selector_all("div > my-el").unwrap()),
         ["c1"]
     );
+}
+
+fn element(dom: &DomHandle, selector: &str) -> u32 {
+    let id = dom.query_selector(selector).expect("query ok");
+    assert!(id >= 0, "{selector} found");
+    id as u32
+}
+
+fn create_with_id(dom: &DomHandle, tag: &str, id: &str) -> u32 {
+    let node = dom.create_element(tag);
+    assert!(dom.set_attribute(node, "id", id));
+    node
+}
+
+fn id_attrs(dom: &DomHandle, handles: Vec<i32>) -> Vec<String> {
+    let doc = dom.doc.borrow();
+    handles
+        .into_iter()
+        .map(|handle| {
+            let node = dom.resolve_node_id(handle as u32).expect("live handle");
+            doc.attr(node, &local_name!("id")).unwrap_or("").into()
+        })
+        .collect()
+}
+
+fn tag_ids(dom: &DomHandle, tag: &str) -> Vec<String> {
+    id_attrs(dom, dom.query_selector_all(tag).expect("query ok"))
+}
+
+fn subtree_tag_ids(dom: &DomHandle, root: u32, tag: &str) -> Vec<String> {
+    let handles = dom.query_selector_all_in_subtree(root, tag);
+    id_attrs(dom, handles.expect("query ok"))
+}
+
+const NESTED_TEMPLATES: &str = concat!(
+    r#"<div id="a"><template id="t1"><p id="p1"></p>"#,
+    r#"<template id="t2"><p id="p2"><b id="b2"></b></p></template><p id="p3"></p></template>"#,
+    r#"<template id="t3"></template><p id="p4"></p></div><p id="p5"></p>"#,
+);
+
+#[test]
+fn bare_tag_walk_enters_template_contents_only_with_scripting() {
+    let scripted = DomHandle::scripted(
+        &format!("<!DOCTYPE html><body>{NESTED_TEMPLATES}"),
+        "https://example.com/",
+    );
+    let plain = page(NESTED_TEMPLATES);
+    for dom in [&scripted, &plain] {
+        for tag in ["p", "template", "b"] {
+            assert_eq!(tag_ids(dom, tag), ids(dom, tag), "tag {tag:?}");
+        }
+    }
+    assert_eq!(tag_ids(&scripted, "p"), ["p1", "p2", "p3", "p4", "p5"]);
+    assert_eq!(tag_ids(&scripted, "template"), ["t1", "t2", "t3"]);
+    assert_eq!(tag_ids(&scripted, "b"), ["b2"]);
+    assert_eq!(tag_ids(&plain, "p"), ["p4", "p5"]);
+    assert_eq!(tag_ids(&plain, "template"), ["t1", "t3"]);
+    assert!(tag_ids(&plain, "b").is_empty());
+
+    let subtree =
+        |selector: &str, tag: &str| subtree_tag_ids(&scripted, element(&scripted, selector), tag);
+    assert_eq!(subtree("#a", "p"), ["p1", "p2", "p3", "p4"]);
+    assert_eq!(subtree("#t1", "p"), ["p1", "p2", "p3"]);
+    assert_eq!(subtree("#t2", "p"), ["p2"]);
+    assert_eq!(subtree("#p2", "b"), ["b2"]);
+    for selector in ["#p1", "#p2", "#t3"] {
+        assert!(subtree(selector, "p").is_empty(), "{selector}");
+    }
+}
+
+#[test]
+fn bare_tag_subtree_walk_stays_inside_detached_and_deep_roots() {
+    const DEPTH: usize = 200;
+    let dom = page(r#"<span id="attached"></span>"#);
+    let holder = create_with_id(&dom, "div", "holder");
+    let root = create_with_id(&dom, "section", "root");
+    assert!(dom.append_child_node(holder, root));
+    let mut parent = root;
+    for _ in 0..DEPTH {
+        let div = dom.create_element("div");
+        assert!(dom.append_child_node(parent, div));
+        parent = div;
+    }
+    let deep = create_with_id(&dom, "span", "deep");
+    let tail = create_with_id(&dom, "span", "tail");
+    let outside = create_with_id(&dom, "span", "outside");
+    assert!(dom.append_child_node(parent, deep));
+    assert!(dom.append_child_node(root, tail));
+    assert!(dom.append_child_node(holder, outside));
+
+    assert_eq!(subtree_tag_ids(&dom, root, "span"), ["deep", "tail"]);
+    assert!(subtree_tag_ids(&dom, root, "section").is_empty());
+    assert_eq!(subtree_tag_ids(&dom, root, "div").len(), DEPTH);
+    let in_holder = subtree_tag_ids(&dom, holder, "span");
+    assert_eq!(in_holder, ["deep", "tail", "outside"]);
+    assert_eq!(subtree_tag_ids(&dom, holder, "section"), ["root"]);
+    assert_eq!(subtree_tag_ids(&dom, parent, "span"), ["deep"]);
+    assert_eq!(tag_ids(&dom, "span"), ["attached"]);
+}
+
+#[test]
+fn bare_tag_walk_does_not_cross_shadow_roots_or_follow_slot_assignment() {
+    let dom = page(r#"<div id="host"><span id="light"></span></div><span id="after"></span>"#);
+    let host = element(&dom, "#host");
+    let shadow = dom.attach_shadow(host, "open");
+    assert!(shadow >= 0, "attach shadow");
+    let shadow = shadow as u32;
+    let slot = create_with_id(&dom, "slot", "slot");
+    let fallback = create_with_id(&dom, "span", "fallback");
+    let inner = create_with_id(&dom, "span", "inner");
+    assert!(dom.append_child_node(slot, fallback));
+    assert!(dom.append_child_node(shadow, slot));
+    assert!(dom.append_child_node(shadow, inner));
+    let light = element(&dom, "#light");
+    assert_eq!(dom.assigned_slot_of(light), slot as i32);
+
+    assert_eq!(tag_ids(&dom, "span"), ["light", "after"]);
+    assert_eq!(tag_ids(&dom, "span"), ids(&dom, "span"));
+    assert!(tag_ids(&dom, "slot").is_empty());
+    assert_eq!(subtree_tag_ids(&dom, host, "span"), ["light"]);
+    let in_shadow = subtree_tag_ids(&dom, shadow, "span");
+    assert_eq!(in_shadow, ["fallback", "inner"]);
+    assert_eq!(subtree_tag_ids(&dom, shadow, "slot"), ["slot"]);
+    assert_eq!(subtree_tag_ids(&dom, slot, "span"), ["fallback"]);
 }
 
 #[test]
