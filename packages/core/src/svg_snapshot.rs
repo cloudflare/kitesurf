@@ -333,8 +333,15 @@ pub(crate) struct ParsedSvg {
     pub aspect_ratio: Option<f32>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PREFIX_CHOICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Choose a synthetic id prefix that no author id in `doc` starts with.
 pub(crate) fn choose_id_prefix(doc: &Document) -> String {
+    #[cfg(test)]
+    PREFIX_CHOICES.set(PREFIX_CHOICES.get() + 1);
     let mut occupied = false;
     let pool = doc.attr_pool();
     let strings = doc.strings();

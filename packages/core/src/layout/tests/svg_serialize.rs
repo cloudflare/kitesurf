@@ -148,3 +148,15 @@ fn identity_transform_is_not_stamped() {
         "transform none",
     );
 }
+
+#[test]
+fn a_resolve_reads_the_document_once_to_pick_ids_for_every_svg() {
+    use crate::svg_snapshot::PREFIX_CHOICES;
+    let icon = r#"<svg width="10" height="10"><rect width="5" height="5"/></svg>"#;
+    let dom = DomHandle::new(&icon.repeat(12), "https://test.example/");
+    dom.resolve_layout();
+    let before = PREFIX_CHOICES.get();
+    let _ = dom.doc_for_test().borrow_mut().resolve_style(0.0);
+    assert_eq!(PREFIX_CHOICES.get() - before, 1);
+    assert_eq!(dom.doc_for_test().borrow().svg_snapshots.len(), 12);
+}
