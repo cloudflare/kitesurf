@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::paint::screenshot::ks_render_html_to_png;
+use crate::paint::screenshot::{ks_render_html_to_png, layout_and_paint, ImageFormat};
 
 fn data_url(svg: &str) -> String {
     format!("data:image/svg+xml;utf8,{}", percent_encode(svg))
@@ -99,9 +99,16 @@ fn count_color(png: &[u8], rgb: [u8; 3]) -> usize {
 /// than the scene budget, so the page paints without it and never errors.
 #[test]
 fn repeated_svg_background_work_is_bounded() {
-    let svg = triangles_svg(200, "black");
+    let html = page(&triangles_svg(200, "black"), 1, 64, 8);
+    let base = "https://test.example/";
+    let mut document = crate::parse_html_document(&html, base, true, 800, 600, false);
+    document.handle_messages();
+    // Every screenshot test paints under this lock, so waiting for it must not count as work.
+    let _cascade_guard = crate::STYLE_CASCADE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let started = Instant::now();
-    let png = render_png(&page(&svg, 1, 64, 8), 800, 600);
+    let png = layout_and_paint(&mut document, 800, 600, ImageFormat::Png, 80).expect("paint");
     let elapsed = started.elapsed();
     assert!(
         count_color(&png, [0, 0, 0]) == 0,

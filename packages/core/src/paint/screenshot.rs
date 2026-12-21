@@ -798,11 +798,23 @@ fn try_render(
     let _cascade_guard = crate::STYLE_CASCADE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    layout_and_paint(&mut document, width, height, format, quality)
+}
+
+/// Lay out a parsed document and encode one frame of it.
+#[cfg(feature = "blitz")]
+pub(crate) fn layout_and_paint(
+    document: &mut crate::wave_doc::WaveDoc,
+    width: u32,
+    height: u32,
+    format: ImageFormat,
+    quality: u8,
+) -> Result<Vec<u8>, String> {
     document.resolve_layout(0.0);
     document.handle_messages();
     document.resolve_layout(0.0);
 
-    paint_document_to_image(&mut document, width, height, format, quality)
+    paint_document_to_image(document, width, height, format, quality)
 }
 
 pub(crate) fn encode_webp(buffer: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
