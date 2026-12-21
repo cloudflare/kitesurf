@@ -12,7 +12,7 @@ use crate::geometry::{PhysicalPoint, PhysicalRect};
 use crate::query::{
     collect_stacking, fragment_to_viewport, mat_apply, mat_invert, origin,
     point_in_clipping_ancestors, raw_fragment_to_viewport, rect, rect_contains, scroll_metrics,
-    sticky_offset, transform_local_rect, union_rects, HitTestResult, ScrollState, IDENTITY,
+    sticky_offset, transform_local_rect, union_rects, HitTestResult, Mat, ScrollState, IDENTITY,
 };
 use crate::FragmentId;
 
@@ -22,6 +22,8 @@ fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragm
     };
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
+        #[cfg(test)]
+        crate::lookup_steps::record();
         let Some(fragment) = tree.get(id) else {
             continue;
         };
@@ -38,21 +40,43 @@ fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragm
     }
 }
 
-fn fragments_with_lines_for(tree: &FragmentTree, node: NodeId) -> Vec<FragmentId> {
-    let mut ids = Vec::new();
-    if let Some(id) = tree.inline_fragment_for_node(node) {
-        if tree.get(id).is_some_and(|f| !tree.lines_for(f).is_empty()) {
-            ids.push(id);
-        }
+/// The fragment whose lines hold `node`. Layout registers each text run and decoration there, so
+/// a node it does not know has no lines at all, and searching the tree for some finds nothing.
+pub fn fragment_with_lines_for(tree: &FragmentTree, node: NodeId) -> Option<FragmentId> {
+    let has_lines = |id: &FragmentId| tree.get(*id).is_some_and(|f| !tree.lines_for(f).is_empty());
+    let registered = tree.inline_fragment_for_node(node).filter(has_lines);
+    registered.or_else(|| {
+        let own = tree.fragments_for_node(node).iter();
+        own.copied().find_map(|id| line_holder_of_box(tree, id))
+    })
+}
+
+fn placed_lines_for<'a>(
+    tree: &'a FragmentTree,
+    node: NodeId,
+    scroll: &ScrollState,
+) -> Option<(&'a [LineBox], Mat)> {
+    let frag_id = fragment_with_lines_for(tree, node)?;
+    let lines = tree.lines_for(tree.get(frag_id)?);
+    Some((lines, fragment_to_viewport(tree, frag_id, Some(scroll))?))
+}
+
+/// The fragment whose lines place the inline-level box `id`, which is its parent. A sticky parent
+/// has a constraint in the slot for lines and keeps them in an unnamed child of its own box.
+fn line_holder_of_box(tree: &FragmentTree, id: FragmentId) -> Option<FragmentId> {
+    let has_lines = |fragment: &Fragment| !tree.lines_for(fragment).is_empty();
+    let parent_id = tree.get(id)?.parent?;
+    let parent = tree.get(parent_id)?;
+    if has_lines(parent) {
+        return Some(parent_id);
     }
-    if ids.is_empty() {
-        walk_fragments(tree, &mut |id, fragment| {
-            if !tree.lines_for(fragment).is_empty() {
-                ids.push(id);
-            }
-        });
+    if !matches!(parent.payload(), FragmentPayload::Sticky(_)) {
+        return None;
     }
-    ids
+    tree.children(parent_id).find(|&child| {
+        tree.get(child)
+            .is_some_and(|f| f.node_id.is_none() && f.box_id == parent.box_id && has_lines(f))
+    })
 }
 
 fn inline_hit_at(
@@ -485,19 +509,12 @@ pub fn text_node_rect(
     node: NodeId,
     scroll: &ScrollState,
 ) -> Option<PhysicalRect> {
+    let (lines, matrix) = placed_lines_for(tree, node, scroll)?;
     let mut rects = Vec::new();
-    for frag_id in fragments_with_lines_for(tree, node) {
-        let Some(fragment) = tree.get(frag_id) else {
-            continue;
-        };
-        let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
-            continue;
-        };
-        for line in tree.lines_for(fragment) {
-            let mut local = Vec::new();
-            text_run_rects_for_line(tree, node, line, &mut local);
-            rects.extend(local.into_iter().map(|r| transform_local_rect(matrix, r)));
-        }
+    for line in lines {
+        let mut local = Vec::new();
+        text_run_rects_for_line(tree, node, line, &mut local);
+        rects.extend(local.into_iter().map(|r| transform_local_rect(matrix, r)));
     }
     union_rects(rects.into_iter())
 }
@@ -609,21 +626,14 @@ pub fn text_range_rects(
     if start_byte >= end_byte {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for frag_id in fragments_with_lines_for(tree, node) {
-        let Some(fragment) = tree.get(frag_id) else {
-            continue;
-        };
-        let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
-            continue;
-        };
-        for line in tree.lines_for(fragment) {
-            if let Some(local) = line_range_rect(tree, node, line, start_byte, end_byte) {
-                out.push(transform_local_rect(matrix, local));
-            }
-        }
-    }
-    out
+    let Some((lines, matrix)) = placed_lines_for(tree, node, scroll) else {
+        return Vec::new();
+    };
+    lines
+        .iter()
+        .filter_map(|line| line_range_rect(tree, node, line, start_byte, end_byte))
+        .map(|local| transform_local_rect(matrix, local))
+        .collect()
 }
 
 fn inline_line_rect(tree: &FragmentTree, node: NodeId, line: &LineBox) -> Option<PhysicalRect> {
@@ -691,18 +701,11 @@ pub fn inline_line_rects(
     scroll: &ScrollState,
 ) -> Vec<PhysicalRect> {
     let mut out = Vec::new();
-    for frag_id in fragments_with_lines_for(tree, node) {
-        let Some(fragment) = tree.get(frag_id) else {
-            continue;
-        };
-        let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
-            continue;
-        };
-        for line in tree.lines_for(fragment) {
-            if let Some(local) = inline_line_rect(tree, node, line) {
-                out.push(transform_local_rect(matrix, local));
-            }
-        }
+    if let Some((lines, matrix)) = placed_lines_for(tree, node, scroll) {
+        let local = lines
+            .iter()
+            .filter_map(|line| inline_line_rect(tree, node, line));
+        out.extend(local.map(|rect| transform_local_rect(matrix, rect)));
     }
     if out.is_empty() {
         return crate::query::client_rects(tree, node, scroll);

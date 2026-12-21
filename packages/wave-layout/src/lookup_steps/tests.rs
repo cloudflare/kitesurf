@@ -121,7 +121,7 @@ fn styles_that_share_a_hash_stay_distinct() {
 }
 
 #[test]
-fn reshaping_many_paragraphs_visits_inline_nodes_once() {
+fn reshaping_many_paragraphs_costs_one_walk_of_the_page() {
     let spacer = "<div style='height:5000px'></div>";
     let paragraph = "<p>text <b>block</b> <span>more</span></p>";
     let [small, large] = [64, 256].map(|count| {

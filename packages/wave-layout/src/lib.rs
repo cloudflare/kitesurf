@@ -17,6 +17,8 @@ pub mod geometry;
 mod lookup_steps;
 pub mod query;
 mod query_ext;
+#[cfg(test)]
+mod reshape_tests;
 pub mod round_grid;
 #[cfg(test)]
 mod sibling_visits;
@@ -33,7 +35,7 @@ use crate::box_builder::{build_box_tree, form_control_metadata_changed, sync_dir
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
-use crate::fragment::{FragmentInit, FragmentPayload, FragmentTree, LayoutCache, ReplacedFragments};
+use crate::fragment::{Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache};
 use crate::geometry::{Direction, LogicalSize, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query::ScrollState;
 use crate::style_extract::{FlexDirection, LengthPctAuto};
@@ -124,6 +126,26 @@ pub struct LayoutEngine {
     round_grid: Option<(f32, f32)>,
     round_backup: round_grid::RoundBackup,
     scroll_by_node: HashMap<NodeId, (BoxId, PhysicalPoint)>,
+}
+
+/// Layout position, scroll offset and visible rows that a fragment passes to its children, from
+/// which their own position on screen and the text to keep shaped around them follow.
+#[derive(Clone, Copy)]
+struct BandFrame {
+    y: f32,
+    scroll: f32,
+    band: (f32, f32),
+}
+
+impl BandFrame {
+    fn at_root(viewport_height: f32) -> Self {
+        let vh = viewport_height.max(1.0);
+        Self {
+            y: 0.0,
+            scroll: 0.0,
+            band: (-2.0 * vh, 3.0 * vh),
+        }
+    }
 }
 
 fn intersects_range(y: f32, height: f32, range: (f32, f32)) -> bool {
@@ -376,69 +398,114 @@ impl LayoutEngine {
         let Some(root) = self.fragments.root() else {
             return 0;
         };
-        let vh = doc.viewport().height.max(1.0);
-        let band = (-2.0 * vh, 3.0 * vh);
         let candidates = self.collect_reshape_candidates(
             root,
-            band,
+            BandFrame::at_root(doc.viewport().height),
             self.inline_keep_extent,
             self.inline_eviction_disabled,
         );
         let mut reshaped = 0usize;
-        let mut replaced = ReplacedFragments::default();
         for (old_id, abs_y, reshape_band) in candidates {
             // Reshaping a paragraph lays out the inline blocks in it again. Reshaping their old
             // fragments too would point their text at fragments that are no longer in the tree.
-            if replaced.contains_key(&old_id) {
+            if self.fragments.is_detached(old_id) {
                 continue;
             }
-            if self.reshape_evicted_inline(doc, text, old_id, abs_y, reshape_band, &mut replaced) {
+            if self.reshape_evicted_inline(doc, text, old_id, abs_y, reshape_band) {
                 reshaped += 1;
             }
         }
-        self.fragments.relink_inline_nodes(&replaced);
         reshaped
+    }
+
+    /// Re-shape the evicted text around `id` and nothing else on the page. The outermost evicted
+    /// fragment is the one to lay out, since only that gives the inline blocks in it their size.
+    pub fn ensure_inline_shaped(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        id: FragmentId,
+    ) -> bool {
+        let mut path = Vec::new();
+        let (mut top, mut current) = (0.0f32, Some(id));
+        while let Some(step) = current {
+            #[cfg(test)]
+            crate::lookup_steps::record();
+            let Some(fragment) = self.fragments.get(step).copied() else {
+                break;
+            };
+            top += fragment.border_rect.y;
+            path.push((step, fragment));
+            current = fragment.parent;
+        }
+        let is_evicted = |(_, fragment): &(FragmentId, Fragment)| {
+            matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
+        };
+        let Some(outermost) = path.iter().rposition(is_evicted) else {
+            return false;
+        };
+        let mut frame = BandFrame::at_root(doc.viewport().height);
+        for (step, fragment) in path[outermost + 1..].iter().rev() {
+            frame = self.band_frame_inside(*step, fragment, frame);
+        }
+        let (target, fragment) = path[outermost];
+        let abs_y = frame.y + fragment.border_rect.y - frame.scroll;
+        let extent = (top, top + path[0].1.border_rect.height.max(1.0));
+        let disabled = self.inline_eviction_disabled;
+        let band = reshape_band_for(frame.band, Some(extent), frame.scroll, disabled);
+        self.reshape_evicted_inline(doc, text, target, abs_y, band)
+    }
+
+    fn band_frame_inside(
+        &self,
+        id: FragmentId,
+        fragment: &Fragment,
+        outer: BandFrame,
+    ) -> BandFrame {
+        let y = outer.y + fragment.border_rect.y;
+        let is_root = Some(id) == self.fragments.root();
+        if !fragment.clips_overflow() && !is_root {
+            return BandFrame { y, ..outer };
+        }
+        let visual_y = y - outer.scroll;
+        let scroll = outer.scroll + self.scroll.get(id).y;
+        if is_root {
+            return BandFrame { y, scroll, ..outer };
+        }
+        let viewport = fragment.border_rect.height.max(1.0);
+        let own = (visual_y - 2.0 * viewport, visual_y + 3.0 * viewport);
+        let band = (outer.band.0.max(own.0), outer.band.1.min(own.1));
+        BandFrame { y, scroll, band }
     }
 
     fn collect_reshape_candidates(
         &self,
         root: FragmentId,
-        root_band: (f32, f32),
+        root_frame: BandFrame,
         keep: Option<(f32, f32)>,
         eviction_disabled: bool,
     ) -> Vec<(FragmentId, f32, (f32, f32))> {
         let mut candidates = Vec::new();
-        let mut stack = vec![(root, 0.0f32, 0.0f32, root_band)];
-        while let Some((id, parent_y, accum_scroll, band)) = stack.pop() {
+        let mut stack = vec![(root, root_frame)];
+        while let Some((id, frame)) = stack.pop() {
+            #[cfg(test)]
+            crate::lookup_steps::record();
             let Some(fragment) = self.fragments.get(id) else {
                 continue;
             };
-            let layout_y = parent_y + fragment.border_rect.y;
-            let visual_y = layout_y - accum_scroll;
+            let BandFrame { scroll, band, .. } = frame;
+            let layout_y = frame.y + fragment.border_rect.y;
+            let visual_y = layout_y - scroll;
             let height = fragment.border_rect.height;
             let band_hit = eviction_disabled || intersects_range(visual_y, height, band);
             let keep_hit = keep.is_some_and(|range| intersects_range(layout_y, height, range));
             if (band_hit || keep_hit)
                 && matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
             {
-                let reshape_band = reshape_band_for(band, keep, accum_scroll, eviction_disabled);
+                let reshape_band = reshape_band_for(band, keep, scroll, eviction_disabled);
                 candidates.push((id, visual_y, reshape_band));
             }
-            let is_root = Some(id) == self.fragments.root();
-            let clips = fragment.clips_overflow() || is_root;
-            let (child_scroll, child_band) = if clips {
-                let scroll = self.scroll.get(id).y;
-                let child_scroll = accum_scroll + scroll;
-                if is_root {
-                    (child_scroll, band)
-                } else {
-                    let viewport = height.max(1.0);
-                    let own = (visual_y - 2.0 * viewport, visual_y + 3.0 * viewport);
-                    (child_scroll, (band.0.max(own.0), band.1.min(own.1)))
-                }
-            } else {
-                (accum_scroll, band)
-            };
+            let inside = self.band_frame_inside(id, fragment, frame);
             let mut children = Vec::new();
             let mut child = fragment.first_child;
             while let Some(child_id) = child {
@@ -449,7 +516,7 @@ impl LayoutEngine {
                     .and_then(|node| node.next_sibling);
             }
             for child_id in children.into_iter().rev() {
-                stack.push((child_id, layout_y, child_scroll, child_band));
+                stack.push((child_id, inside));
             }
         }
         candidates
@@ -507,7 +574,6 @@ impl LayoutEngine {
         old_id: FragmentId,
         abs_y: f32,
         band: (f32, f32),
-        replaced: &mut ReplacedFragments,
     ) -> bool {
         let Some(fragment) = self.fragments.get(old_id).copied() else {
             return false;
@@ -629,8 +695,7 @@ impl LayoutEngine {
             .fragments
             .get(new_id)
             .map(|fragment| fragment.border_rect);
-        self.fragments
-            .replace_fragment_content(old_id, new_id, replaced);
+        self.fragments.replace_fragment_content(old_id, new_id);
         let root_rect = new_rect.map_or(old_unrounded, |rect| PhysicalRect {
             x: old_unrounded.x,
             y: old_unrounded.y,

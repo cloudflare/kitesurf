@@ -319,20 +319,13 @@ fn document_scroll_excess(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
     let root_origin = query::absolute_layout_rect(tree, start).map_or((0.0, 0.0), |r| (r.x, r.y));
     let (mut max_x, mut max_y) = (viewport.width, viewport.height);
     let mut min_x = 0.0f32;
-    let mut stack: Vec<FragmentId> = tree.children(start).collect();
     let mut visited = 0usize;
-    while let Some(id) = stack.pop() {
+    let start_matrix = query::composed_transform(tree, start);
+    query::visit_placed_fragments(tree, start, start_matrix, |_, fragment, matrix| {
         visited += 1;
-        if visited > 100_000 {
-            break;
+        if visited > 100_000 || fragment_is_fixed(&doc.dom, fragment) {
+            return false;
         }
-        let Some(fragment) = tree.get(id) else {
-            continue;
-        };
-        if fragment_is_fixed(&doc.dom, fragment) {
-            continue;
-        }
-        let matrix = query::composed_transform(tree, id);
         let (bx0, _, bx1, by1) = transformed_box_bounds(
             matrix,
             fragment.border_rect.width,
@@ -352,10 +345,8 @@ fn document_scroll_excess(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
             max_x = max_x.max(bx1 - root_origin.0 + margin.right.max(0.0));
             max_y = max_y.max(by1 - root_origin.1 + margin.bottom.max(0.0));
         }
-        if !fragment.clips_overflow() {
-            stack.extend(tree.children(id));
-        }
-    }
+        !fragment.clips_overflow()
+    });
     let excess_x = if document_is_rtl(&doc.dom, node) {
         (max_x - viewport.width).max(0.0) + (-min_x).max(0.0)
     } else {
