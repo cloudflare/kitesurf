@@ -789,59 +789,55 @@ pub(crate) fn get_super_property(
     }
     Ok(Value::UNDEFINED)
 }
-/// Copies own enumerable properties for object spread and rest destructuring.
 pub(crate) fn copy_data_properties(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     dest: Value,
     source: Value,
 ) -> Result<(), JsError> {
+    use crate::builtins::reflect::{is_proxy, object_get_own_descriptor, object_own_keys};
     let Some(dest_id) = dest.as_object() else {
         return Err(type_error("not an object"));
     };
-    let is_proxy = source.as_object().is_some_and(|id| {
-        let header = vm.heap.header(id);
-        header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
-    });
-    if is_proxy {
-        let Some(id) = source.as_object() else {
-            return Ok(());
-        };
-        let header = vm.heap.header(id);
-        if header.shape == ShapeId::PROXY {
-            let mut next = header;
-            next.shape = ShapeId::EMPTY;
-            vm.heap.set_header(id, &next);
-        }
-        let keys = crate::builtins::proxy::proxy_own_keys(vm, host, id)?;
-        for key in keys {
-            vm.root_temp(key);
-            let desc = get_own_property_desc(vm, host, source, key)?;
-            if !desc.is_some_and(|desc| desc.enumerable.unwrap_or(false)) {
-                continue;
-            }
-            copy_source_property(vm, host, dest_id, source, key)?;
+    let flags = PropertyFlags::DEFAULT;
+    if let Some(text) = source.as_string() {
+        let len = vm.heap.strings.len(text);
+        vm.charge_work(u64::from(len) * 8)?;
+        for index in 0..len {
+            let atom = vm.atoms.intern(&index.to_string());
+            let value = Value::from_string(vm.heap.strings.slice(text, index, 1));
+            define_data_property(vm, host, dest_id, atom, value, flags)?;
         }
         return Ok(());
     }
-    let keys = own_enumerable_keys(vm, host, source)?;
-    for key in keys {
-        copy_source_property(vm, host, dest_id, source, key)?;
-    }
-    Ok(())
-}
-fn copy_source_property(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    dest_id: ObjectId,
-    source: Value,
-    key: Value,
-) -> Result<(), JsError> {
-    vm.root_temp(key);
-    let value = get_element(vm, host, source, key)?;
-    let atom = super::ops::value_to_atom(vm, host, key)?;
-    define_data_property(vm, host, dest_id, atom, value, PropertyFlags::DEFAULT)?;
-    Ok(())
+    let Some(id) = source.as_object() else {
+        return Ok(());
+    };
+    let exotic = is_proxy(vm, id) || vm.heap.header(id).kind == ObjectKind::Host;
+    crate::builtins::with_roots(vm, |vm| {
+        let keys = object_own_keys(vm, host, source)?;
+        for &key in &keys {
+            vm.root_temp(key);
+        }
+        // A getter may delete a later key or change its enumerability.
+        // Only the list of keys is a snapshot, not their descriptors.
+        for key in keys {
+            let atom = super::ops::value_to_atom(vm, host, key)?;
+            let Some(desc) = object_get_own_descriptor(vm, host, source, atom)? else {
+                continue;
+            };
+            if desc.enumerable != Some(true) {
+                continue;
+            }
+            let value = if exotic || desc.is_accessor() {
+                get_property(vm, host, source, atom)?
+            } else {
+                desc.value.unwrap_or(Value::UNDEFINED)
+            };
+            define_data_property(vm, host, dest_id, atom, value, flags)?;
+        }
+        Ok(())
+    })
 }
 #[cfg(test)]
 #[rustfmt::skip]

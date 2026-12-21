@@ -82,6 +82,54 @@ fn run(source: &str) -> String {
 }
 
 #[test]
+fn object_spread_orders_keys_and_rechecks_each_descriptor() {
+    let source = r#"
+        var log = [], sym = Symbol("end");
+        var src = {
+            get z() {
+                log.push("z");
+                delete this.gone;
+                Object.defineProperty(this, "hidden", { enumerable: true });
+                this.newKey = 7;
+                return 2;
+            },
+            get [sym]() { log.push("sym"); return 3; },
+            gone: 4,
+            get 1() { log.push("1"); return 1; },
+        };
+        Object.defineProperty(src, "hidden", { value: 5, configurable: true });
+        var copy = { ...src };
+        [log.join(), Object.keys(copy).join(), copy[sym], copy.hidden].join("|")
+    "#;
+    assert_eq!(run(source), "1,z,sym|1,z,hidden|3|5");
+}
+
+#[test]
+fn object_spread_copies_string_code_units_and_typed_indices() {
+    let source = r#"
+        var text = { ...null, ...undefined, ..."a😀" };
+        var bytes = { ...new Uint8Array([4, 5]) };
+        [Object.keys(text).join(), text[0], text[1] + text[2], bytes[0], bytes[1]].join("|")
+    "#;
+    assert_eq!(run(source), "0,1,2|a|😀|4|5");
+}
+
+#[test]
+fn object_spread_reads_host_values_after_descriptors() {
+    let mut realm = Realm::new().expect("realm");
+    let mut host = ObjectHost::default();
+    let object = realm.vm.alloc_host_object(HostHandle::new(21), false);
+    let atom = realm.vm.intern("hostObj");
+    realm.vm.declare_global(atom, object, true);
+    let result = eval(&mut realm, &mut host, "var o = { ...hostObj }; o.a + o.b");
+    assert_eq!(result, "3");
+    assert_eq!(
+        (host.own_keys_calls, host.desc_calls, host.get_calls),
+        (1, 2, 2)
+    );
+}
+
+#[test]
 fn object_builtins_route_host_keys_and_descriptors() {
     let mut realm = Realm::new().expect("realm");
     let mut host = ObjectHost::default();
