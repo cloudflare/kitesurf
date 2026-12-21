@@ -599,7 +599,18 @@ impl DomHandle {
             return Some(CdpComputedProp::resolved(name, value, computed, None));
         }
 
-        let mut value = resolved_value(styles, id)?;
+        let mut value = match resolved_value(styles, id) {
+            Some(value) => value,
+            None => {
+                let used = used_box_metric(doc, node, styles, id, "", cx)?;
+                return Some(CdpComputedProp::resolved(
+                    cssom_property_name(id),
+                    used,
+                    computed,
+                    None,
+                ));
+            }
+        };
         if let Some(used) = used_box_metric(doc, node, styles, id, &value, cx) {
             value = used;
         }
@@ -917,7 +928,7 @@ fn used_box_metric(
 
     use style_traits::ToCss as _;
     type CLen = ::style::values::computed::Length;
-    let px = |v: f32| CLen::new(v).to_css_string();
+    let px = |v: f32| CLen::new(if v.is_nan() { 0.0 } else { v }).to_css_string();
     let tree = doc.layout.fragments();
     let &frag_id = tree.fragments_for_node(node).first()?;
     let fragment = tree.get(frag_id)?;
@@ -933,11 +944,14 @@ fn used_box_metric(
         border_rect.width - padding.left - padding.right - border.left - border.right;
     let content_height =
         border_rect.height - padding.top - padding.bottom - border.top - border.bottom;
-    let (used_width, used_height) = if border_box {
+    let (mut used_width, used_height) = if border_box {
         (border_rect.width, border_rect.height)
     } else {
         (content_width, content_height)
     };
+    if let Some(width) = resolved_calc_width(doc, node, styles) {
+        used_width = width;
+    }
     let margin_at = |side: LogicalSide| -> f32 {
         match side.to_physical(wm) {
             PhysicalSide::Top => margin.top,
@@ -985,6 +999,27 @@ fn used_box_metric(
         LonghandId::PaddingInlineEnd => px(padding_at(LogicalSide::InlineEnd)),
         _ => unreachable!(),
     })
+}
+
+/// Resolve a `calc()` width against the parent content box for non-linear functions.
+fn resolved_calc_width(
+    doc: &WaveDoc,
+    node: NodeId,
+    styles: &::style::properties::ComputedValues,
+) -> Option<f32> {
+    use ::style::values::computed::length_percentage::Unpacked;
+    use ::style::values::computed::{Length, Size};
+    let Size::LengthPercentage(lp) = &styles.get_position().width else {
+        return None;
+    };
+    let Unpacked::Calc(calc) = lp.0.unpack() else {
+        return None;
+    };
+    let parent = flat_tree::flat_parent(doc, node)?;
+    let tree = doc.layout.fragments();
+    let &frag_id = tree.fragments_for_node(parent).first()?;
+    let basis = tree.get(frag_id)?.content_rect(tree).width;
+    Some(calc.resolve(Length::new(basis)).px().max(0.0))
 }
 
 /// `min-*: auto` reads as `0px` outside a flex or grid item, where Stylo leaves it unresolved.

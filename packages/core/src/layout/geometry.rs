@@ -21,6 +21,7 @@ use wave_dom::element::ReplacedData;
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
 use wave_layout::query;
+use wave_layout::query::ScrollState;
 
 use crate::layout::scroll::{
     flat_tree_parent, generates_box, is_body_element, is_display_contents, is_scroll_container,
@@ -189,11 +190,16 @@ fn has_rendered_box_chain(doc: &Document, node: NodeId) -> bool {
     if node == doc.root() {
         return true;
     }
-    let mut cur = links.parent;
+    let mut cur = flat_tree_parent(doc, node);
+    let mut seen = HashSet::new();
+    seen.insert(node);
     for _ in 0..4096 {
         let Some(id) = cur else {
             return false;
         };
+        if !seen.insert(id) {
+            return false;
+        }
         if let Some(styles) = doc.primary_styles(id) {
             let display = *styles.get_display();
             if display.outside() == DisplayOutside::None && display.inside() == DisplayInside::None
@@ -204,7 +210,7 @@ fn has_rendered_box_chain(doc: &Document, node: NodeId) -> bool {
         if id == doc.root() {
             return true;
         }
-        cur = doc.links(id).and_then(|links| links.parent);
+        cur = flat_tree_parent(doc, id);
     }
     false
 }
@@ -269,8 +275,12 @@ pub(crate) fn layout_box_rect(doc: &WaveDoc, node: NodeId) -> Rect {
 }
 
 pub(crate) fn text_node_rect(doc: &WaveDoc, node: NodeId) -> Option<Rect> {
+    text_node_rect_with_scroll(doc, node, doc.layout.scroll())
+}
+
+fn text_node_rect_with_scroll(doc: &WaveDoc, node: NodeId, scroll: &ScrollState) -> Option<Rect> {
     let page = page_scroll(doc);
-    let rect = query::text_node_rect(doc.layout.fragments(), node, doc.layout.scroll())?;
+    let rect = query::text_node_rect(doc.layout.fragments(), node, scroll)?;
     Some(rect_from_viewport(rect, page))
 }
 
@@ -305,9 +315,52 @@ pub(crate) fn node_y_ranges(doc: &WaveDoc) -> Vec<(NodeId, f32, f32)> {
     query::node_y_ranges(doc.layout.fragments())
 }
 
-pub(crate) fn bounding_rect_for_node(doc: &WaveDoc, node: NodeId) -> Rect {
+fn is_table_row_or_group(doc: &Document, node: NodeId) -> bool {
+    doc.primary_styles(node).is_some_and(|styles| {
+        matches!(
+            (*styles.get_display()).inside(),
+            DisplayInside::TableRow
+                | DisplayInside::TableRowGroup
+                | DisplayInside::TableHeaderGroup
+                | DisplayInside::TableFooterGroup
+        )
+    })
+}
+
+fn table_part_cell_rects(doc: &WaveDoc, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {
     let tree = doc.layout.fragments();
-    let scroll = doc.layout.scroll();
+    let mut rects = Vec::new();
+    let mut stack: Vec<NodeId> = doc.children(node).to_vec();
+    while let Some(id) = stack.pop() {
+        let Some(styles) = doc.primary_styles(id) else {
+            continue;
+        };
+        let inside = (*styles.get_display()).inside();
+        if inside == DisplayInside::TableCell {
+            if composed_transform_for_node(doc, id).is_some() {
+                if let Some(rect) = query::bounding_client_rect(tree, id, scroll) {
+                    rects.push(rect);
+                }
+            }
+            continue;
+        }
+        if doc.element(id).is_some() {
+            stack.extend(doc.children(id).iter().copied());
+        }
+    }
+    rects
+}
+
+pub(crate) fn bounding_rect_for_node(doc: &WaveDoc, node: NodeId) -> Rect {
+    bounding_rect_for_node_with_scroll(doc, node, doc.layout.scroll())
+}
+
+pub(crate) fn bounding_rect_for_node_with_scroll(
+    doc: &WaveDoc,
+    node: NodeId,
+    scroll: &ScrollState,
+) -> Rect {
+    let tree = doc.layout.fragments();
     let page = page_scroll(doc);
     let Some(links) = doc.links(node) else {
         return Rect::ZERO;
@@ -316,7 +369,7 @@ pub(crate) fn bounding_rect_for_node(doc: &WaveDoc, node: NodeId) -> Rect {
         return Rect::ZERO;
     }
     if links.kind == NodeKind::Text {
-        return text_node_rect(doc, node).unwrap_or(Rect::ZERO);
+        return text_node_rect_with_scroll(doc, node, scroll).unwrap_or(Rect::ZERO);
     }
     if links.kind != NodeKind::Element {
         return Rect::ZERO;
@@ -333,7 +386,14 @@ pub(crate) fn bounding_rect_for_node(doc: &WaveDoc, node: NodeId) -> Rect {
     if let Some(rect) = svg_descendant_rect_for_node(doc, node, true, false) {
         return rect;
     }
-    if let Some(rect) = query::bounding_client_rect(tree, node, scroll) {
+    let base = query::bounding_client_rect(tree, node, scroll);
+    if is_table_row_or_group(&doc.dom, node) {
+        let cells = table_part_cell_rects(doc, node, scroll);
+        if let Some(union) = union_physical(base.into_iter().chain(cells)) {
+            return rect_from_viewport(union, page);
+        }
+    }
+    if let Some(rect) = base {
         return rect_from_viewport(rect, page);
     }
     if let Some(union) = union_physical(query::inline_line_rects(tree, node, scroll).into_iter()) {

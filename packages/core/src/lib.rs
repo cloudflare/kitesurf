@@ -1315,14 +1315,28 @@ impl DomHandle {
                 !waapi.is_empty() && waapi.sample(&mut doc.dom, now * 1000.0)
             };
             self.pending_redraw.store(false, Ordering::Relaxed);
+            if doc.dom.has_size_container() {
+                let _ = sync_container_sizes(&mut doc);
+            }
             let style_done = doc.resolve_style_only(now);
-            let laid_out = !style_only || !style_done;
+            let has_container = doc.dom.has_size_container();
+            let laid_out = !style_only || !style_done || has_container;
             if laid_out {
                 if style_only {
                     self.count_resolve(false);
                 }
                 self.pending_redraw.store(false, Ordering::Relaxed);
                 doc.layout_only();
+                if has_container {
+                    let main_damage = doc.last_resolve_damage;
+                    let main_layout = doc.last_resolve_layout_changed;
+                    let main_construct = doc.last_resolve_had_construct_damage;
+                    let (settle_damage, settle_layout, settle_construct) =
+                        settle_container_queries(&mut doc, now);
+                    doc.last_resolve_damage = main_damage.union(settle_damage);
+                    doc.last_resolve_layout_changed = main_layout || settle_layout;
+                    doc.last_resolve_had_construct_damage = main_construct || settle_construct;
+                }
             }
             // Inside the same borrow: stylo retires a finished transition
             // during resolve, so the diff has to run before anything else.
@@ -1349,7 +1363,7 @@ impl DomHandle {
                     doc.last_resolve_damage,
                     doc.last_resolve_layout_changed,
                     doc.last_resolve_had_construct_damage,
-                    doc.take_background_attachment_changed(),
+                    doc.dom.take_background_attachment_changed(),
                 )
             } else {
                 (Damage::NONE, false, false, false)
@@ -1435,6 +1449,7 @@ impl DomHandle {
                     crate::layout::scroll::StickyResolve::Skip
                 };
                 self.apply_sticky_after_resolve(sticky_mode);
+                self.refresh_root_scroll_excess_cache();
             }
             Err(_) => {
                 self.cascade_panicked.set(true);
@@ -1444,6 +1459,58 @@ impl DomHandle {
                 }
             }
         }
+    }
+
+    fn refresh_root_scroll_excess_cache(&self) {
+        let Ok(doc) = self.doc.try_borrow() else {
+            return;
+        };
+        let epoch = self.layout_epoch.get();
+        let scale = f64::from(doc.viewport().hidpi_scale);
+        let scale_bits = scale.to_bits();
+        if matches!(
+            self.root_scroll_excess.get(),
+            Some((cached_epoch, cached_scale, _, _))
+                if cached_epoch == epoch && cached_scale == scale_bits
+        ) {
+            return;
+        }
+        let Some(root) = crate::layout::scroll::root_element(&doc.dom) else {
+            return;
+        };
+        let tree = doc.layout.fragments();
+        let metrics = wave_layout::query::scroll_metrics(tree, root, doc.layout.scroll());
+        let (width, height) = metrics.map_or((0.0, 0.0), |metrics| {
+            let fragment = tree
+                .fragments_for_node(root)
+                .first()
+                .and_then(|&id| tree.get(id));
+            let (border_w, border_h, border_right, border_bottom) = fragment.map_or(
+                (metrics.client_width, metrics.client_height, 0.0, 0.0),
+                |fragment| {
+                    let border = fragment.border(tree);
+                    (
+                        fragment.border_rect.width,
+                        fragment.border_rect.height,
+                        border.right,
+                        border.bottom,
+                    )
+                },
+            );
+            let excess = |extent: f32, border_box: f32, border_end: f32| {
+                if extent <= border_box {
+                    0.0
+                } else {
+                    (extent - border_box + border_end).max(0.0)
+                }
+            };
+            (
+                excess(metrics.scroll_width, border_w, border_right),
+                excess(metrics.scroll_height, border_h, border_bottom),
+            )
+        });
+        self.root_scroll_excess
+            .set(Some((epoch, scale_bits, width, height)));
     }
 
     /// Count one resolve in the mutation-driven or animation-only slot.
@@ -1521,6 +1588,52 @@ impl DomHandle {
     pub(crate) fn doc_for_test(&self) -> &RefCell<crate::wave_doc::WaveDoc> {
         &self.doc
     }
+}
+
+/// Update recorded query-container sizes from the laid-out fragments.
+fn sync_container_sizes(doc: &mut crate::wave_doc::WaveDoc) -> Vec<NodeId> {
+    let nodes = doc.dom.size_container_nodes();
+    let mut entries = Vec::with_capacity(nodes.len());
+    {
+        let tree = doc.layout.fragments();
+        for node in nodes {
+            let Some(&frag_id) = tree.fragments_for_node(node).first() else {
+                continue;
+            };
+            let Some(fragment) = tree.get(frag_id) else {
+                continue;
+            };
+            let rect = fragment.content_rect(tree);
+            entries.push((node, rect.width.max(0.0), rect.height.max(0.0)));
+        }
+    }
+    doc.dom.set_container_sizes(&entries)
+}
+
+/// Restyle and lay out until every query container matches the size it was styled against.
+fn settle_container_queries(doc: &mut crate::wave_doc::WaveDoc, now: f64) -> (Damage, bool, bool) {
+    const MAX_SETTLE_PASSES: usize = 8;
+    let mut damage = Damage::NONE;
+    let mut layout_changed = false;
+    let mut construct_changed = false;
+    for _ in 0..MAX_SETTLE_PASSES {
+        let changed = sync_container_sizes(doc);
+        if changed.is_empty() {
+            break;
+        }
+        for node in changed {
+            doc.dom.set_restyle_hint(
+                node,
+                ::style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
+            );
+        }
+        let _ = doc.resolve_style_only(now);
+        damage = damage.union(doc.last_resolve_damage);
+        layout_changed |= doc.last_resolve_layout_changed;
+        construct_changed |= doc.last_resolve_had_construct_damage;
+        doc.layout_only();
+    }
+    (damage, layout_changed, construct_changed)
 }
 
 fn clear_unstyled_cascade(doc: &mut crate::wave_doc::WaveDoc) -> u32 {

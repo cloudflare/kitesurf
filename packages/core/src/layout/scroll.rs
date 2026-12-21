@@ -238,6 +238,21 @@ pub(crate) enum StickyResolve {
     RescanAndApply,
 }
 
+fn is_table_box(doc: &Document, node: NodeId) -> bool {
+    doc.primary_styles(node)
+        .is_some_and(|styles| (*styles.get_display()).inside() == DisplayInside::Table)
+}
+
+fn scroll_excess(extent: f32, border_box: f32, border_end: f32, table: bool) -> f64 {
+    if table {
+        return f64::from((extent - border_box).max(0.0));
+    }
+    if extent <= border_box {
+        return 0.0;
+    }
+    f64::from((extent - border_box + border_end).max(0.0))
+}
+
 fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
     let links = doc.links(node)?;
     if !matches!(links.kind, NodeKind::Element | NodeKind::Document) {
@@ -265,12 +280,19 @@ fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
         ),
         None => (PhysicalEdges::default(), PhysicalEdges::default(), 0.0, 0.0),
     };
-    let scroll_width = metrics.map_or(0.0, |m| f64::from(m.scroll_width - m.client_width));
-    let scroll_height = metrics.map_or(0.0, |m| f64::from(m.scroll_height - m.client_height));
+    let table = is_table_box(&doc.dom, node);
+    let scroll_width = metrics.map_or(0.0, |m| {
+        scroll_excess(m.scroll_width, border_w, border.right, table)
+    });
+    let scroll_height = metrics.map_or(0.0, |m| {
+        scroll_excess(m.scroll_height, border_h, border.bottom, table)
+    });
     let scroll_left = metrics.map_or(0.0, |m| f64::from(m.scroll_left));
     let scroll_top = metrics.map_or(0.0, |m| f64::from(m.scroll_top));
     let single_line_input = is_single_line_input(&doc.dom, node);
-    let (client_width, client_height, client_top, client_left) = if single_line_input {
+    let (client_width, client_height, client_top, client_left) = if table {
+        (border_w, border_h, 0.0, 0.0)
+    } else if single_line_input {
         (
             (border_w - border.left - border.right - padding.left - padding.right).max(0.0),
             (border_h - border.top - border.bottom).max(0.0),

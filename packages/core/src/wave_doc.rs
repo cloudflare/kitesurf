@@ -16,14 +16,17 @@ use style::font_face::{
     FontStyleRange, Source, SourceList,
 };
 use style::invalidation::element::restyle_hints::RestyleHint;
+use style::selector_parser::PseudoElement;
 use url::Url;
 use wave_dom::element::{ImageResourceState, ReplacedData, SvgSnapshot};
 use wave_dom::{Damage, Document, NodeId, NodeKind, Viewport};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
-use wave_layout::style_extract::{extract_box_style, FontFamilyEntry};
+use wave_layout::style_extract::{
+    extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry,
+};
 use wave_layout::LayoutEngine;
 use wave_paint::DisplayListBuilder;
-use wave_text::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, UnicodeRange};
+use wave_text::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFamily, UnicodeRange};
 use wave_text::TextContext;
 
 use crate::paint::scene_record::RecordingScene;
@@ -150,8 +153,11 @@ pub struct WaveDoc {
     pub net_provider: Option<Arc<KitesurfNetProvider>>,
     pub pending_critical_resources: usize,
     pub pending_font_faces: Vec<PendingFontFace>,
+    pub declared_font_faces: Vec<PendingFontFace>,
     pub seen_font_faces: FxHashSet<(String, String, u16, u16, u8)>,
     pub loaded_stylesheets: FxHashMap<NodeId, usize>,
+    pub pending_link_stylesheets: FxHashMap<NodeId, (String, bool)>,
+    pub last_font_face_style_epoch: u32,
     pub pending_font_invalidation: bool,
     pub non_latin_text_writes: u32,
     pub svg_non_latin_text_writes: u32,
@@ -225,6 +231,7 @@ impl WaveDoc {
     pub fn from_document(dom: Document, fonts: FontRegistry) -> Self {
         let mut text = TextContext::new();
         text.fonts = fonts;
+        let style_epoch = dom.style_text_epoch();
         Self {
             dom,
             text,
@@ -252,8 +259,11 @@ impl WaveDoc {
             net_provider: None,
             pending_critical_resources: 0,
             pending_font_faces: Vec::new(),
+            declared_font_faces: Vec::new(),
             seen_font_faces: FxHashSet::default(),
             loaded_stylesheets: FxHashMap::default(),
+            pending_link_stylesheets: FxHashMap::default(),
+            last_font_face_style_epoch: style_epoch,
             pending_font_invalidation: false,
             non_latin_text_writes: 0,
             svg_non_latin_text_writes: 0,
@@ -273,6 +283,52 @@ impl WaveDoc {
         doc.pending_redraw = pending_redraw;
         doc.dims_only_images = dims_only_images;
         doc
+    }
+
+    /// Append `child` and scan any resources that became connected.
+    pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
+        if self
+            .dom
+            .links(child)
+            .and_then(|links| links.parent)
+            .is_some()
+        {
+            self.on_subtree_detached(child);
+        }
+        let ok = self.dom.append_child(parent, child);
+        if ok {
+            self.scan_inserted_subtree(child);
+        }
+        ok
+    }
+
+    /// Insert `child` before `reference` and scan any resources that became connected.
+    pub fn insert_before(&mut self, reference: NodeId, child: NodeId) -> bool {
+        if self
+            .dom
+            .links(child)
+            .and_then(|links| links.parent)
+            .is_some()
+        {
+            self.on_subtree_detached(child);
+        }
+        let ok = self.dom.insert_before(reference, child);
+        if ok {
+            self.scan_inserted_subtree(child);
+        }
+        ok
+    }
+
+    /// Detach `node` and drop resource state for its subtree.
+    pub fn detach_node(&mut self, node: NodeId) {
+        self.on_subtree_detached(node);
+        self.dom.detach_node(node);
+    }
+
+    /// Remove and free `node`'s subtree, dropping its resource state first.
+    pub fn remove_node(&mut self, node: NodeId) {
+        self.on_subtree_detached(node);
+        self.dom.remove_node(node);
     }
 
     /// Parse HTML parts, set the viewport, and enqueue initial subresources.
@@ -328,16 +384,18 @@ impl WaveDoc {
     }
 
     /// Drain settled resource deliveries into the document.
-    pub fn handle_messages(&mut self) {
+    pub fn handle_messages(&mut self) -> usize {
         self.pending_redraw.store(false, Ordering::Relaxed);
         let deliveries = self
             .net_provider
             .as_ref()
             .map(|provider| provider.take_deliveries())
             .unwrap_or_default();
+        let count = deliveries.len();
         for delivery in deliveries {
             self.apply_delivery(delivery);
         }
+        count
     }
 
     /// Whether render-blocking stylesheets are still in flight.
@@ -403,8 +461,16 @@ impl WaveDoc {
 
     /// Resolve styles at timeline time `now` and record layout damage flags.
     pub fn resolve_style(&mut self, now: f64) -> bool {
+        self.reconcile_link_stylesheets();
         self.dom.resolve_styles_at(now);
+        self.pending_font_invalidation = false;
+        let epoch = self.dom.style_text_epoch();
+        if epoch != self.last_font_face_style_epoch {
+            self.last_font_face_style_epoch = epoch;
+            self.queue_font_faces_from_document();
+        }
         self.refresh_inline_svg_snapshots();
+        self.discover_background_images();
         let damage = self.dom.damage();
         let construct = damage.contains(Damage::CONSTRUCT_BOX);
         let root = self.dom.root();
@@ -443,6 +509,41 @@ impl WaveDoc {
     pub fn resolve_layout(&mut self, now: f64) {
         let _ = self.resolve_style(now);
         self.layout_only();
+        self.settle_container_queries(now);
+    }
+
+    fn settle_container_queries(&mut self, now: f64) {
+        const MAX_SETTLE_PASSES: usize = 8;
+        if !self.dom.has_size_container() {
+            return;
+        }
+        for _ in 0..MAX_SETTLE_PASSES {
+            let nodes = self.dom.size_container_nodes();
+            let mut entries = Vec::with_capacity(nodes.len());
+            {
+                let tree = self.layout.fragments();
+                for node in nodes {
+                    let Some(&frag_id) = tree.fragments_for_node(node).first() else {
+                        continue;
+                    };
+                    let Some(fragment) = tree.get(frag_id) else {
+                        continue;
+                    };
+                    let rect = fragment.content_rect(tree);
+                    entries.push((node, rect.width.max(0.0), rect.height.max(0.0)));
+                }
+            }
+            let changed = self.dom.set_container_sizes(&entries);
+            if changed.is_empty() {
+                break;
+            }
+            for node in changed {
+                self.dom
+                    .set_restyle_hint(node, RestyleHint::restyle_subtree());
+            }
+            let _ = self.resolve_style(now);
+            self.layout_only();
+        }
     }
 
     /// Resolve styles and force a full layout pass without cached subtrees.
@@ -533,11 +634,19 @@ impl WaveDoc {
             return;
         };
         if let Some(node) = node_id {
-            if self.loaded_stylesheets.contains_key(&node) {
+            if !self.link_wants_stylesheet(node)
+                || self.loaded_stylesheets.contains_key(&node)
+                || self.pending_link_stylesheets.contains_key(&node)
+            {
                 return;
             }
+            let critical = self.link_media_matches(node);
             self.dom.set_linked_stylesheet_url(node, &resolved);
-            self.pending_critical_resources += 1;
+            self.pending_link_stylesheets
+                .insert(node, (resolved.clone(), critical));
+            if critical {
+                self.pending_critical_resources += 1;
+            }
         } else if !self.requested_stylesheets.insert(resolved.clone()) {
             return;
         }
@@ -546,13 +655,29 @@ impl WaveDoc {
 
     /// Request an image URL for backgrounds and masks.
     pub fn request_image_url(&mut self, url: &str) {
-        let Some(resolved) = self.resolve_url(url) else {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
             return;
+        }
+        let resolved = if trimmed.starts_with("data:") {
+            trimmed.to_string()
+        } else {
+            let Some(resolved) = self.resolve_url(trimmed) else {
+                return;
+            };
+            resolved
         };
         if self.image_cache_urls.contains(&resolved)
+            || self.bg_images.contains_key(&resolved)
             || self.pending_images.contains_key(&resolved)
             || self.pending_background_images.contains(&resolved)
         {
+            return;
+        }
+        if resolved.starts_with("data:") {
+            if let Ok(bytes) = crate::resources::net::decode_data_url(&resolved) {
+                self.deliver_image(&resolved, None, &bytes);
+            }
             return;
         }
         self.pending_background_images.insert(resolved.clone());
@@ -602,35 +727,221 @@ impl WaveDoc {
         if wanted.is_empty() {
             return;
         }
-        let declared: Vec<(String, bool, (u16, u16))> = self
-            .pending_font_faces
-            .iter()
-            .map(|face| {
-                (
-                    face.family_lc.clone(),
+        let mut keys = Vec::new();
+        for want in &wanted {
+            let family_declared = self.declared_styles(want);
+            if family_declared.is_empty() {
+                continue;
+            }
+            for face in &self.pending_font_faces {
+                if &face.family_lc != want {
+                    continue;
+                }
+                let matches_style = face_matches_css_selection(
+                    &family_declared,
+                    italic,
+                    weight,
                     face.italic,
                     (face.weight_min, face.weight_max),
-                )
-            })
-            .collect();
+                );
+                if matches_style && face_covers_text(face.unicode_ranges.as_deref(), text) {
+                    keys.push(face.key());
+                }
+            }
+        }
+        self.fetch_pending_keys(&keys);
+    }
+
+    /// Start pending faces whose families appear in computed styles.
+    pub fn flush_needed_font_faces(&mut self) {
+        if self.pending_font_faces.is_empty() {
+            return;
+        }
+        let mut active_text = String::new();
+        let mut demands: Vec<(Vec<String>, FontStyle, u16, bool)> = Vec::new();
+        for (id, links) in self.dom.iter_nodes() {
+            if !self.dom.is_in_document(id) {
+                continue;
+            }
+            match links.kind {
+                NodeKind::Text => {
+                    if self.text_node_renders(id) {
+                        if let Some(value) = self.dom.text(id) {
+                            active_text.push_str(value);
+                        }
+                    }
+                }
+                NodeKind::Element => {
+                    self.collect_element_font_demands(id, &mut active_text, &mut demands);
+                }
+                _ => {}
+            }
+        }
+        for (families, style, weight, load_all) in demands {
+            self.demand_families_in_order(&families, style, weight, &active_text, load_all);
+        }
+    }
+
+    fn collect_element_font_demands(
+        &self,
+        id: NodeId,
+        active_text: &mut String,
+        out: &mut Vec<(Vec<String>, FontStyle, u16, bool)>,
+    ) {
+        if !self.element_renders(id) || self.in_display_none_subtree(id) {
+            return;
+        }
+        if let Some(computed) = self.dom.primary_styles(id) {
+            let style = extract_box_style(&computed);
+            if style.display != DisplayMode::None {
+                let families = named_families(&style);
+                if !families.is_empty() {
+                    let weight = style.font_weight.round().clamp(1.0, 1000.0) as u16;
+                    let load_all = has_generic(&style);
+                    out.push((families, style.font_style, weight, load_all));
+                }
+            }
+        }
+        let Some(el) = self.dom.element(id) else {
+            return;
+        };
+        let data = el.stylo_data.borrow();
+        for pseudo in [PseudoElement::Before, PseudoElement::After] {
+            let Some(cv) = data.styles.pseudos.get(&pseudo) else {
+                continue;
+            };
+            let style = extract_box_style(cv);
+            if style.display == DisplayMode::None || style.content_none() {
+                continue;
+            }
+            let text = pseudo_content_text(&style);
+            if text.is_empty() {
+                continue;
+            }
+            active_text.push_str(&text);
+            let families = named_families(&style);
+            if !families.is_empty() {
+                let weight = style.font_weight.round().clamp(1.0, 1000.0) as u16;
+                let load_all = has_generic(&style);
+                out.push((families, style.font_style, weight, load_all));
+            }
+        }
+    }
+
+    fn text_node_renders(&self, id: NodeId) -> bool {
+        let mut current = self.dom.links(id).and_then(|links| links.parent);
+        while let Some(node) = current {
+            if let Some(el) = self.dom.element(node) {
+                if el.ns.is_html()
+                    && matches!(
+                        &*el.local_name,
+                        "script" | "style" | "noscript" | "template" | "title" | "head"
+                    )
+                {
+                    return false;
+                }
+                if let Some(styles) = self.dom.primary_styles(node) {
+                    if extract_box_style(&styles).display == DisplayMode::None {
+                        return false;
+                    }
+                }
+            }
+            current = self.dom.links(node).and_then(|links| links.parent);
+        }
+        true
+    }
+
+    fn demand_families_in_order(
+        &mut self,
+        families: &[String],
+        style: FontStyle,
+        weight: u16,
+        text: &str,
+        load_all: bool,
+    ) {
+        let mut first = true;
+        for family in families {
+            let family_lc = family.to_ascii_lowercase();
+            let outcome = self.demand_font_family(family, &family_lc, style, weight, text, first);
+            if outcome != FamilyDemandOutcome::Absent && !load_all {
+                break;
+            }
+            first = false;
+        }
+    }
+
+    fn demand_font_family(
+        &mut self,
+        family: &str,
+        family_lc: &str,
+        style: FontStyle,
+        weight: u16,
+        text: &str,
+        allow_empty: bool,
+    ) -> FamilyDemandOutcome {
+        let italic = matches!(style, FontStyle::Italic | FontStyle::Oblique(_));
+        let family_declared = self.declared_styles(family_lc);
+        if !family_declared.is_empty() {
+            let mut keys = Vec::new();
+            let mut pending_selected = false;
+            for face in &self.pending_font_faces {
+                if face.family_lc != family_lc {
+                    continue;
+                }
+                let matches_style = face_matches_css_selection(
+                    &family_declared,
+                    italic,
+                    weight,
+                    face.italic,
+                    (face.weight_min, face.weight_max),
+                );
+                if !matches_style {
+                    continue;
+                }
+                pending_selected = true;
+                let covers = if text.is_empty() {
+                    allow_empty && face.unicode_ranges.is_none()
+                } else {
+                    face_covers_text(face.unicode_ranges.as_deref(), text)
+                };
+                if covers {
+                    keys.push(face.key());
+                }
+            }
+            self.fetch_pending_keys(&keys);
+            if pending_selected {
+                return FamilyDemandOutcome::Pending;
+            }
+            if self.family_registered(family)
+                && self.registered_family_covers(family, weight, style, text)
+            {
+                return FamilyDemandOutcome::Covered;
+            }
+            return FamilyDemandOutcome::Absent;
+        }
+        if self.family_registered(family)
+            && self.registered_family_covers(family, weight, style, text)
+        {
+            return FamilyDemandOutcome::Covered;
+        }
+        FamilyDemandOutcome::Absent
+    }
+
+    fn declared_styles(&self, family_lc: &str) -> Vec<(bool, (u16, u16))> {
+        self.declared_font_faces
+            .iter()
+            .filter(|face| face.family_lc == family_lc)
+            .map(|face| (face.italic, (face.weight_min, face.weight_max)))
+            .collect()
+    }
+
+    fn fetch_pending_keys(&mut self, keys: &[(String, String, u16, u16, u8)]) {
+        if keys.is_empty() {
+            return;
+        }
         let mut ready = Vec::new();
         self.pending_font_faces.retain(|face| {
-            if !wanted.iter().any(|want| want == &face.family_lc) {
-                return true;
-            }
-            let family_declared: Vec<(bool, (u16, u16))> = declared
-                .iter()
-                .filter(|(family, _, _)| family == &face.family_lc)
-                .map(|(_, italic, range)| (*italic, *range))
-                .collect();
-            let matches_style = face_matches_css_selection(
-                &family_declared,
-                italic,
-                weight,
-                face.italic,
-                (face.weight_min, face.weight_max),
-            );
-            if matches_style && face_covers_text(face.unicode_ranges.as_deref(), text) {
+            if keys.contains(&face.key()) {
                 ready.push(face.clone());
                 false
             } else {
@@ -642,47 +953,72 @@ impl WaveDoc {
         }
     }
 
-    /// Start pending faces whose families appear in computed styles.
-    pub fn flush_needed_font_faces(&mut self) {
-        if self.pending_font_faces.is_empty() {
-            return;
+    fn element_renders(&self, id: NodeId) -> bool {
+        let Some(el) = self.dom.element(id) else {
+            return false;
+        };
+        if !el.ns.is_html() {
+            return true;
         }
-        let mut used_text = String::new();
-        for (id, links) in self.dom.iter_nodes() {
-            if links.kind == NodeKind::Text {
-                if let Some(text) = self.dom.text(id) {
-                    used_text.push_str(text);
-                    used_text.push(' ');
+        !matches!(
+            &*el.local_name,
+            "script" | "style" | "noscript" | "template" | "title" | "head"
+        )
+    }
+
+    fn in_display_none_subtree(&self, id: NodeId) -> bool {
+        let mut current = Some(id);
+        while let Some(node) = current {
+            if let Some(styles) = self.dom.primary_styles(node) {
+                if extract_box_style(&styles).display == DisplayMode::None {
+                    return true;
                 }
             }
+            current = self.dom.links(node).and_then(|links| links.parent);
         }
-        let mut demands: Vec<(Vec<String>, bool, u16)> = Vec::new();
-        for (id, links) in self.dom.iter_nodes() {
-            if links.kind != NodeKind::Element {
-                continue;
-            }
-            let Some(computed) = self.dom.primary_styles(id) else {
-                continue;
+        false
+    }
+
+    fn family_registered(&self, family: &str) -> bool {
+        self.text
+            .fonts
+            .families_summary()
+            .iter()
+            .any(|summary| summary.name.eq_ignore_ascii_case(family))
+    }
+
+    fn registered_family_covers(
+        &self,
+        family: &str,
+        weight: u16,
+        style: FontStyle,
+        text: &str,
+    ) -> bool {
+        if !self.family_registered(family) {
+            return false;
+        }
+        const ABSENT: &str = "__ks_absent_font_family__";
+        let weight = f32::from(weight);
+        for ch in text
+            .chars()
+            .filter(|ch| !ch.is_whitespace() && !ch.is_control())
+        {
+            let Some(id) =
+                self.text
+                    .fonts
+                    .resolve(&[family], GenericFamily::Serif, weight, style, Some(ch))
+            else {
+                return false;
             };
-            let style = extract_box_style(&computed);
-            let families: Vec<String> = style
-                .font_families
-                .iter()
-                .filter_map(|family| match family {
-                    FontFamilyEntry::Named(name) => Some(name.to_string()),
-                    FontFamilyEntry::Generic(_) => None,
-                })
-                .collect();
-            if families.is_empty() {
-                continue;
+            let fallback =
+                self.text
+                    .fonts
+                    .resolve(&[ABSENT], GenericFamily::Serif, weight, style, Some(ch));
+            if Some(id) == fallback {
+                return false;
             }
-            let italic = matches!(style.font_style, FontStyle::Italic | FontStyle::Oblique(_));
-            let weight = style.font_weight.round().clamp(1.0, 1000.0) as u16;
-            demands.push((families, italic, weight));
         }
-        for (families, italic, weight) in demands {
-            self.demand_font_faces(&families, italic, weight, &used_text);
-        }
+        true
     }
 
     /// Whether a previously registered font family became stale.
@@ -812,7 +1148,6 @@ impl WaveDoc {
             self.dom.add_linked_stylesheet(node, css, media.as_deref());
             let index = self.dom.author_stylesheets().count().saturating_sub(1);
             self.loaded_stylesheets.insert(node, index);
-            self.pending_critical_resources = self.pending_critical_resources.saturating_sub(1);
         } else {
             self.dom.add_author_stylesheet(css);
         }
@@ -887,7 +1222,13 @@ impl WaveDoc {
 
     /// Deliver and register a font face for `family`.
     pub fn deliver_font(&mut self, family: &str, bytes: Vec<u8>) {
-        if bytes.is_empty() || family.is_empty() {
+        if family.is_empty() {
+            return;
+        }
+        if bytes.is_empty() {
+            if self.family_registered(family) {
+                self.pending_font_invalidation = true;
+            }
             return;
         }
         let ok = crate::resources::fonts::register_delivered_font(
@@ -910,7 +1251,16 @@ impl WaveDoc {
         bytes: Vec<u8>,
         descriptors: Option<FontFaceDescriptors>,
     ) {
-        if bytes.is_empty() || family.is_empty() {
+        if family.is_empty() {
+            return;
+        }
+        if bytes.is_empty() {
+            let family_lc = family.to_ascii_lowercase();
+            self.declared_font_faces
+                .retain(|face| face.family_lc != family_lc);
+            if self.family_registered(family) {
+                self.pending_font_invalidation = true;
+            }
             return;
         }
         let ok = crate::resources::fonts::register_delivered_font(
@@ -928,6 +1278,22 @@ impl WaveDoc {
     fn apply_delivery(&mut self, delivery: Delivery) {
         match delivery.kind {
             "Stylesheet" => {
+                let pending = delivery
+                    .node_id
+                    .and_then(|node| self.pending_link_stylesheets.remove(&node));
+                if let Some(node) = delivery.node_id {
+                    if !self.link_accepts_stylesheet(node, &delivery.url) {
+                        if pending.is_some_and(|(_, critical)| critical) {
+                            self.pending_critical_resources =
+                                self.pending_critical_resources.saturating_sub(1);
+                        }
+                        return;
+                    }
+                }
+                if pending.is_some_and(|(_, critical)| critical) {
+                    self.pending_critical_resources =
+                        self.pending_critical_resources.saturating_sub(1);
+                }
                 let css = String::from_utf8_lossy(&delivery.bytes).into_owned();
                 self.deliver_stylesheet(delivery.node_id, &delivery.url, &css);
             }
@@ -1028,6 +1394,9 @@ impl WaveDoc {
         self.dom.refresh_base_url();
         let nodes: Vec<NodeId> = self.dom.iter_nodes().map(|(id, _)| id).collect();
         for node in nodes {
+            if !self.dom.is_in_document(node) {
+                continue;
+            }
             let Some(element) = self.dom.element(node) else {
                 continue;
             };
@@ -1043,6 +1412,184 @@ impl WaveDoc {
             }
         }
         self.queue_font_faces_from_document();
+        self.last_font_face_style_epoch = self.dom.style_text_epoch();
+    }
+
+    fn link_wants_stylesheet(&self, node: NodeId) -> bool {
+        let Some(el) = self.dom.element(node) else {
+            return false;
+        };
+        if !(el.ns.is_html() && &*el.local_name == "link") {
+            return false;
+        }
+        if !self.dom.is_in_document(node) {
+            return false;
+        }
+        if self.dom.attr(node, &local_name!("disabled")).is_some() {
+            return false;
+        }
+        self.dom.attr(node, &local_name!("rel")).is_some_and(|rel| {
+            rel.split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+        })
+    }
+
+    fn link_media_matches(&self, node: NodeId) -> bool {
+        let viewport = self.dom.viewport();
+        media_query_matches(
+            self.dom.attr(node, &local_name!("media")),
+            viewport.width,
+            viewport.height,
+            self.dom.is_print_media(),
+        )
+    }
+
+    fn link_accepts_stylesheet(&self, node: NodeId, url: &str) -> bool {
+        if !self.link_wants_stylesheet(node) {
+            return false;
+        }
+        let Some(href) = self.dom.attr(node, &local_name!("href")) else {
+            return false;
+        };
+        self.resolve_url(href).as_deref() == Some(url)
+    }
+
+    fn reconcile_link_stylesheets(&mut self) {
+        let nodes: Vec<NodeId> = self.loaded_stylesheets.keys().copied().collect();
+        for node in nodes {
+            let valid = self.link_wants_stylesheet(node)
+                && self.dom.attr(node, &local_name!("href")).is_some();
+            if valid {
+                continue;
+            }
+            self.dom.remove_stylesheet_for_node(node);
+            self.loaded_stylesheets.remove(&node);
+        }
+    }
+
+    /// Remove resource state for a subtree leaving the document tree.
+    pub fn on_subtree_detached(&mut self, root: NodeId) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let children = self.child_nodes(id);
+            stack.extend(children);
+            if let Some((_, critical)) = self.pending_link_stylesheets.remove(&id) {
+                if critical {
+                    self.pending_critical_resources =
+                        self.pending_critical_resources.saturating_sub(1);
+                }
+            }
+            self.loaded_stylesheets.remove(&id);
+            self.dom.remove_stylesheet_for_node(id);
+        }
+    }
+
+    /// Scan link and image nodes in a subtree that just entered the document.
+    pub fn scan_inserted_subtree(&mut self, root: NodeId) {
+        if !self.dom.is_in_document(root) {
+            return;
+        }
+        let mut stack = vec![root];
+        let mut saw_style = false;
+        while let Some(id) = stack.pop() {
+            let children = self.child_nodes(id);
+            let tag = self
+                .dom
+                .element(id)
+                .map(|el| (el.ns.is_html(), el.ns.is_svg(), el.local_name.clone()));
+            if let Some((html, svg, name)) = tag {
+                if html && &*name == "link" {
+                    self.scan_link_node(id);
+                } else if html && &*name == "img" {
+                    self.scan_img_node(id);
+                } else if html && &*name == "style" {
+                    saw_style = true;
+                } else if svg
+                    && &*name == "svg"
+                    && crate::svg_snapshot::is_inline_svg_root(&self.dom, id)
+                {
+                    self.refresh_svg_snapshot(id);
+                }
+            }
+            stack.extend(children);
+        }
+        if saw_style {
+            self.last_font_face_style_epoch = self.dom.style_text_epoch();
+            self.queue_font_faces_from_document();
+        }
+    }
+
+    fn child_nodes(&self, id: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut child = self.dom.links(id).and_then(|links| links.first_child);
+        while let Some(cid) = child {
+            out.push(cid);
+            child = self.dom.links(cid).and_then(|links| links.next_sibling);
+        }
+        out
+    }
+
+    pub(crate) fn refresh_link_attributes(&mut self, node: NodeId) {
+        let Some(el) = self.dom.element(node) else {
+            return;
+        };
+        if !(el.ns.is_html() && &*el.local_name == "link") {
+            return;
+        }
+        if let Some((_, critical)) = self.pending_link_stylesheets.remove(&node) {
+            if critical {
+                self.pending_critical_resources = self.pending_critical_resources.saturating_sub(1);
+            }
+        }
+        if !self.link_wants_stylesheet(node) {
+            self.loaded_stylesheets.remove(&node);
+            self.dom.remove_stylesheet_for_node(node);
+            return;
+        }
+        let Some(href) = self
+            .dom
+            .attr(node, &local_name!("href"))
+            .map(str::to_string)
+        else {
+            self.loaded_stylesheets.remove(&node);
+            self.dom.remove_stylesheet_for_node(node);
+            return;
+        };
+        let Some(resolved) = self.resolve_url(&href) else {
+            return;
+        };
+        if self.loaded_stylesheets.contains_key(&node) {
+            if self.dom.linked_stylesheet_url(node) == Some(resolved.as_str()) {
+                return;
+            }
+            self.loaded_stylesheets.remove(&node);
+            self.dom.remove_stylesheet_for_node(node);
+        }
+        self.request_stylesheet(Some(node), &href);
+    }
+
+    fn discover_background_images(&mut self) {
+        let mut urls = Vec::new();
+        for (id, links) in self.dom.iter_nodes() {
+            if links.kind != NodeKind::Element {
+                continue;
+            }
+            if let Some(styles) = self.dom.primary_styles(id) {
+                collect_background_urls(&styles, &mut urls);
+            }
+            let Some(el) = self.dom.element(id) else {
+                continue;
+            };
+            let data = el.stylo_data.borrow();
+            for pseudo in [PseudoElement::Before, PseudoElement::After] {
+                if let Some(styles) = data.styles.pseudos.get(&pseudo) {
+                    collect_background_urls(styles, &mut urls);
+                }
+            }
+        }
+        for url in urls {
+            self.request_image_url(&url);
+        }
     }
 
     fn scan_link_node(&mut self, node: NodeId) {
@@ -1122,9 +1669,13 @@ impl WaveDoc {
         drop(guard);
         for face in faces {
             let key = face.key();
-            if self.seen_font_faces.insert(key) {
-                self.pending_font_faces.push(face);
+            if self.seen_font_faces.insert(key.clone()) {
+                self.pending_font_faces.push(face.clone());
+                self.declared_font_faces.push(face);
+                continue;
             }
+            merge_face_ranges(&mut self.pending_font_faces, &key, &face.unicode_ranges);
+            merge_face_ranges(&mut self.declared_font_faces, &key, &face.unicode_ranges);
         }
     }
 
@@ -1245,6 +1796,147 @@ impl WaveDoc {
             );
         }
         self.paint = builder;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FamilyDemandOutcome {
+    Absent,
+    Pending,
+    Covered,
+}
+
+fn collect_background_urls(styles: &style::properties::ComputedValues, urls: &mut Vec<String>) {
+    let background = styles.get_background();
+    for image in &background.background_image.0 {
+        let style::values::computed::Image::Url(url) = image else {
+            continue;
+        };
+        if let Some(parsed) = url.url() {
+            urls.push(parsed.as_str().to_string());
+        }
+    }
+}
+
+fn has_generic(style: &BoxStyle) -> bool {
+    style
+        .font_families
+        .iter()
+        .any(|family| matches!(family, FontFamilyEntry::Generic(_)))
+}
+
+fn named_families(style: &BoxStyle) -> Vec<String> {
+    style
+        .font_families
+        .iter()
+        .filter_map(|family| match family {
+            FontFamilyEntry::Named(name) => Some(name.to_string()),
+            FontFamilyEntry::Generic(_) => None,
+        })
+        .collect()
+}
+
+fn pseudo_content_text(style: &BoxStyle) -> String {
+    let mut text = String::new();
+    if let Some(value) = style.content_text() {
+        text.push_str(value);
+    }
+    for piece in style.content_pieces() {
+        if let ContentPiece::String(value) = piece {
+            text.push_str(value);
+        }
+    }
+    text
+}
+
+fn merge_face_ranges(
+    faces: &mut [PendingFontFace],
+    key: &(String, String, u16, u16, u8),
+    ranges: &Option<Vec<(u32, u32)>>,
+) {
+    let Some(face) = faces.iter_mut().find(|face| &face.key() == key) else {
+        return;
+    };
+    match (&mut face.unicode_ranges, ranges) {
+        (Some(current), Some(added)) => {
+            for &range in added {
+                if !current.contains(&range) {
+                    current.push(range);
+                }
+            }
+        }
+        (slot, None) => *slot = None,
+        (None, _) => {}
+    }
+}
+
+fn media_query_matches(media: Option<&str>, width: f32, height: f32, print_media: bool) -> bool {
+    let Some(raw) = media.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    raw.split(',')
+        .any(|query| single_media_query_matches(query.trim(), width, height, print_media))
+}
+
+fn single_media_query_matches(query: &str, width: f32, height: f32, print_media: bool) -> bool {
+    let lower = query.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    let mut negate = false;
+    if let Some(stripped) = rest.strip_prefix("not ") {
+        negate = true;
+        rest = stripped.trim();
+    } else if let Some(stripped) = rest.strip_prefix("only ") {
+        rest = stripped.trim();
+    }
+    let mut parts = rest.split(" and ");
+    let first = parts.next().unwrap_or_default().trim();
+    let mut matched = if first.starts_with('(') {
+        media_condition_matches(first, width, height)
+    } else {
+        match first {
+            "all" | "screen" => !print_media,
+            "print" => print_media,
+            "" => true,
+            _ => false,
+        }
+    };
+    if matched {
+        matched = parts.all(|part| media_condition_matches(part.trim(), width, height));
+    }
+    if negate {
+        !matched
+    } else {
+        matched
+    }
+}
+
+fn media_condition_matches(condition: &str, width: f32, height: f32) -> bool {
+    let inner = condition
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim();
+    let Some((name, value)) = inner.split_once(':') else {
+        return true;
+    };
+    let name = name.trim();
+    let value = value.trim();
+    let px = value
+        .strip_suffix("px")
+        .and_then(|number| number.trim().parse::<f32>().ok());
+    match name {
+        "min-width" => px.is_some_and(|limit| width >= limit),
+        "max-width" => px.is_some_and(|limit| width <= limit),
+        "width" => px.is_some_and(|limit| (width - limit).abs() < 0.01),
+        "min-height" => px.is_some_and(|limit| height >= limit),
+        "max-height" => px.is_some_and(|limit| height <= limit),
+        "height" => px.is_some_and(|limit| (height - limit).abs() < 0.01),
+        "orientation" => match value {
+            "portrait" => height >= width,
+            "landscape" => width > height,
+            _ => true,
+        },
+        _ => true,
     }
 }
 

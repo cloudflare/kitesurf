@@ -205,6 +205,16 @@ impl KitesurfNetProvider {
             .unwrap_or_default()
     }
 
+    pub fn has_pending_sync_image(&self) -> bool {
+        self.sync_image_urls
+            .lock()
+            .is_ok_and(|urls| !urls.is_empty())
+    }
+
+    pub fn has_pending_sync_layout_resource(&self) -> bool {
+        self.sync_layout_resource_delivered.load(Ordering::Relaxed)
+    }
+
     pub fn pending_request_count(&self) -> usize {
         self.pending.lock().map_or(0, |pending| pending.len())
     }

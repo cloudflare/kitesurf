@@ -7,21 +7,21 @@
 use std::sync::Arc;
 
 use anyrender::{
-    AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, GlyphPixelSnap, PaintRef, PaintScene as _,
-    ScenePart,
+    AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, GlyphPixelSnap, MaskMode, PaintRef,
+    PaintScene as _, ScenePart,
 };
-use kurbo::{Affine, BezPath, Rect, Stroke, Vec2};
+use kurbo::{Affine, BezPath, Rect, Shape as _, Stroke, Vec2};
 use peniko::{
-    BlendMode, Blob, Brush, BrushRef, Color, Extend, Fill, FontData, Gradient, ImageAlphaType,
-    ImageBrush, ImageData, ImageFormat,
+    color::ColorSpaceTag, BlendMode, Blob, Brush, BrushRef, Color, Extend, Fill, FontData,
+    Gradient, ImageAlphaType, ImageBrush, ImageData, ImageFormat,
 };
 use wave_dom::NodeId;
 use wave_layout::geometry::PhysicalRect;
 use wave_paint::borders_shadows::{build_contour_path, build_contour_path_elliptical, CornerShape};
 use wave_paint::{
-    BlendModeKind, BoxShadowParams, CanvasResource, ClipShape, FilterOp, GradientStop,
-    ImageResource, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintResourceProvider, PaintSink,
-    ReplacedResource, Rgba8, SvgResource,
+    BlendModeKind, BoxShadowParams, CanvasResource, ClipShape, FilterOp, GradientSpace,
+    GradientStop, ImageResource, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintResourceProvider,
+    PaintSink, ReplacedResource, Rgba8, SvgResource,
 };
 use wave_text::fonts::{FontId, FontStyle, GenericFamily};
 use wave_text::shape::{ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
@@ -31,6 +31,9 @@ use crate::wave_doc::{CoreImageData, WaveDoc};
 
 const LAYER_CLIP_BOUND: f64 = 1.0e5;
 const DEFAULT_FORM_FONT_SIZE: f32 = 16.0;
+const MAX_PATTERN_DEPTH: usize = 16;
+const MAX_PATTERN_TILES: usize = 4096;
+const ISOLATION_ALPHA: f32 = 1.0 - f32::EPSILON;
 
 enum ResolvedClip {
     Rect(Rect),
@@ -128,6 +131,13 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
             } => Some((*hash, *width, *height)),
         }
     }
+
+    fn background_image_work(&self, _node: NodeId, url: &str) -> Option<u64> {
+        match self.doc.bg_images.get(url)? {
+            CoreImageData::Svg { tree, .. } => Some(svg_tree_work(tree)),
+            CoreImageData::Raster { .. } => None,
+        }
+    }
 }
 
 /// Bridges `wave_paint` sink calls onto `RecordingScene` ops.
@@ -141,6 +151,8 @@ pub(crate) struct WaveRecordingSink<'a> {
     shaped: ShapedBuffer,
     form_glyphs: Vec<PaintGlyph>,
     text_hint: Option<String>,
+    gradient_space: ColorSpaceTag,
+    pattern_stack: Vec<usize>,
 }
 
 impl<'a> WaveRecordingSink<'a> {
@@ -156,6 +168,8 @@ impl<'a> WaveRecordingSink<'a> {
             shaped: ShapedBuffer::default(),
             form_glyphs: Vec::new(),
             text_hint: None,
+            gradient_space: ColorSpaceTag::Srgb,
+            pattern_stack: Vec::new(),
         }
     }
 
@@ -346,6 +360,10 @@ impl<'a> WaveRecordingSink<'a> {
         let Some(fill) = path.fill() else {
             return;
         };
+        if let usvg::Paint::Pattern(pattern) = fill.paint() {
+            self.paint_svg_pattern_fill(fill, pattern, bez, affine);
+            return;
+        }
         let Some((brush, brush_transform)) = svg_brush(fill.paint(), fill.opacity().get()) else {
             return;
         };
@@ -357,6 +375,73 @@ impl<'a> WaveRecordingSink<'a> {
         let paint = PaintRef::from(brush_ref);
         self.scene
             .fill(rule, affine, paint, brush_transform, bez, aa);
+    }
+
+    fn paint_svg_pattern_fill(
+        &mut self,
+        fill: &usvg::Fill,
+        pattern: &Arc<usvg::Pattern>,
+        bez: &BezPath,
+        affine: Affine,
+    ) {
+        let key = Arc::as_ptr(pattern) as usize;
+        if self.pattern_stack.len() >= MAX_PATTERN_DEPTH || self.pattern_stack.contains(&key) {
+            return;
+        }
+        let rect = pattern.rect();
+        let width = f64::from(rect.width());
+        let height = f64::from(rect.height());
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let pattern_transform = usvg_transform(pattern.transform());
+        let grid = pattern_transform
+            .inverse()
+            .transform_rect_bbox(bez.bounding_box());
+        if !grid.x0.is_finite()
+            || !grid.y0.is_finite()
+            || !grid.x1.is_finite()
+            || !grid.y1.is_finite()
+        {
+            return;
+        }
+        let origin_x = f64::from(rect.x());
+        let origin_y = f64::from(rect.y());
+        let start_x = ((grid.x0 - origin_x) / width).floor() as i64;
+        let end_x = ((grid.x1 - origin_x) / width).ceil() as i64;
+        let start_y = ((grid.y0 - origin_y) / height).floor() as i64;
+        let end_y = ((grid.y1 - origin_y) / height).ceil() as i64;
+        if end_x <= start_x || end_y <= start_y {
+            return;
+        }
+        let rule = match fill.rule() {
+            usvg::FillRule::NonZero => Fill::NonZero,
+            usvg::FillRule::EvenOdd => Fill::EvenOdd,
+        };
+        let opacity = fill.opacity().get();
+        self.scene.push_clip_layer(rule, affine, bez);
+        if opacity < 1.0 {
+            self.push_scene_layer(BlendModeKind::Normal, opacity, None, None, None);
+        }
+        self.pattern_stack.push(key);
+        let mut painted = 0usize;
+        'tiles: for j in start_y..end_y {
+            for i in start_x..end_x {
+                if painted >= MAX_PATTERN_TILES {
+                    break 'tiles;
+                }
+                painted += 1;
+                let tx = origin_x + i as f64 * width;
+                let ty = origin_y + j as f64 * height;
+                let tile = affine * pattern_transform * Affine::translate((tx, ty));
+                self.paint_svg_group(pattern.root(), tile);
+            }
+        }
+        self.pattern_stack.pop();
+        if opacity < 1.0 {
+            self.scene.pop_layer();
+        }
+        self.scene.pop_layer();
     }
 
     fn paint_svg_stroke(
@@ -412,9 +497,10 @@ impl<'a> WaveRecordingSink<'a> {
     fn paint_gradient_rect(
         &mut self,
         rect: PhysicalRect,
-        gradient: Gradient,
+        mut gradient: Gradient,
         brush_transform: Option<Affine>,
     ) {
+        gradient.interpolation_cs = self.gradient_space;
         let transform = self.current_transform();
         let shape = to_kurbo_rect(rect);
         self.scene.fill(
@@ -601,6 +687,28 @@ impl PaintSink for WaveRecordingSink<'_> {
         self.scene.pop_layer();
     }
 
+    fn push_mask_layer(&mut self, clip: ClipShape) {
+        let transform = self.current_transform();
+        match ResolvedClip::from_clip(clip) {
+            ResolvedClip::Rect(rect) => {
+                self.scene
+                    .push_mask_layer(Fill::NonZero, MaskMode::Alpha, transform, &rect);
+            }
+            ResolvedClip::Path(path) => {
+                self.scene
+                    .push_mask_layer(Fill::NonZero, MaskMode::Alpha, transform, &path);
+            }
+        }
+    }
+
+    fn pop_mask_layer(&mut self) {
+        self.scene.pop_layer();
+    }
+
+    fn push_isolation_layer(&mut self) {
+        self.push_scene_layer(BlendModeKind::Normal, ISOLATION_ALPHA, None, None, None);
+    }
+
     fn push_opacity(&mut self, alpha: f32) {
         self.push_scene_layer(BlendModeKind::Normal, alpha, None, None, None);
     }
@@ -746,6 +854,10 @@ impl PaintSink for WaveRecordingSink<'_> {
 
     fn draw_glyph_run(&mut self, run: PaintGlyphRun<'_>) {
         self.draw_glyph_run_inner(run);
+    }
+
+    fn set_gradient_space(&mut self, space: GradientSpace) {
+        self.gradient_space = to_peniko_space(space);
     }
 
     fn draw_linear_gradient(
@@ -995,6 +1107,42 @@ fn to_kurbo_rect(rect: PhysicalRect) -> Rect {
 
 fn to_peniko_color(color: Rgba8) -> Color {
     Color::from_rgba8(color.0[0], color.0[1], color.0[2], color.0[3])
+}
+
+fn to_peniko_space(space: GradientSpace) -> ColorSpaceTag {
+    match space {
+        GradientSpace::Srgb => ColorSpaceTag::Srgb,
+        GradientSpace::LinearSrgb => ColorSpaceTag::LinearSrgb,
+        GradientSpace::Lab => ColorSpaceTag::Lab,
+        GradientSpace::Lch => ColorSpaceTag::Lch,
+        GradientSpace::Hsl => ColorSpaceTag::Hsl,
+        GradientSpace::Hwb => ColorSpaceTag::Hwb,
+        GradientSpace::Oklab => ColorSpaceTag::Oklab,
+        GradientSpace::Oklch => ColorSpaceTag::Oklch,
+        GradientSpace::DisplayP3 => ColorSpaceTag::DisplayP3,
+        GradientSpace::A98Rgb => ColorSpaceTag::A98Rgb,
+        GradientSpace::ProphotoRgb => ColorSpaceTag::ProphotoRgb,
+        GradientSpace::Rec2020 => ColorSpaceTag::Rec2020,
+        GradientSpace::XyzD50 => ColorSpaceTag::XyzD50,
+        GradientSpace::XyzD65 => ColorSpaceTag::XyzD65,
+    }
+}
+
+fn svg_tree_work(tree: &usvg::Tree) -> u64 {
+    let mut work = 1u64;
+    count_svg_group(tree.root(), &mut work);
+    work
+}
+
+fn count_svg_group(group: &usvg::Group, work: &mut u64) {
+    for node in group.children() {
+        *work = work.saturating_add(1);
+        match node {
+            usvg::Node::Group(child) => count_svg_group(child, work),
+            usvg::Node::Text(text) => count_svg_group(text.flattened(), work),
+            _ => {}
+        }
+    }
 }
 
 fn to_u32(value: f32) -> u32 {

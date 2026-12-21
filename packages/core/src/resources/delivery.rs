@@ -189,8 +189,10 @@ impl DomHandle {
             return;
         }
         if let Ok(mut d) = self.doc.try_borrow_mut() {
-            self.drain_document_messages(&mut *d);
-            self.layout_dirty.set(true);
+            let applied = d.handle_messages();
+            if applied > 0 {
+                self.layout_dirty.set(true);
+            }
         }
     }
 
@@ -208,7 +210,13 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "discoverPendingImages")]
     pub fn discover_pending_images(&self) -> u32 {
-        if self.layout_dirty.get() || self.redraw_pending() {
+        if self.net_provider.has_pending_sync_image() {
+            self.layout_dirty.set(true);
+        }
+        if self.layout_dirty.get()
+            || self.redraw_pending()
+            || self.net_provider.has_pending_sync_layout_resource()
+        {
             self.resolve_until_images_settle();
         }
         match self.doc.try_borrow() {

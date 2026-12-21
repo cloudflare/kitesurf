@@ -367,18 +367,21 @@ pub(crate) fn serialized_children(
     node: NodeId,
     entered: &mut Vec<NodeId>,
 ) -> Option<NodeId> {
-    let is_template = || {
-        doc.element(node)
-            .is_some_and(|data| &*data.local_name == "template")
-    };
-    if templates.is_empty() || !is_template() {
+    let is_template = doc
+        .element(node)
+        .is_some_and(|data| &*data.local_name == "template");
+    if !is_template {
         return Some(node);
     }
-    let Some(contents) = templates
+    let contents = templates
         .get(&node)
         .copied()
         .filter(|&id| doc.links(id).is_some())
-    else {
+        .or_else(|| {
+            doc.template_contents(node)
+                .filter(|&id| doc.links(id).is_some())
+        });
+    let Some(contents) = contents else {
         return Some(node);
     };
     if entered.contains(&node) {
@@ -386,6 +389,19 @@ pub(crate) fn serialized_children(
     }
     entered.push(node);
     Some(contents)
+}
+
+/// The node whose light children DOM reads expose: a parsed template's contents fragment.
+fn children_parent(doc: &Document, node: NodeId) -> NodeId {
+    let is_template = doc
+        .element(node)
+        .is_some_and(|data| data.ns.is_html() && &*data.local_name == "template");
+    if !is_template {
+        return node;
+    }
+    doc.template_contents(node)
+        .filter(|&id| doc.links(id).is_some())
+        .unwrap_or(node)
 }
 
 /// Serializer output. A [`ByteCount`] pass sizes the `String` exactly, because growing a
@@ -1990,7 +2006,7 @@ impl DomHandle {
         if doc.links(internal_id).is_none() {
             return Vec::new();
         }
-        doc.children(internal_id)
+        doc.children(children_parent(&doc, internal_id))
             .into_iter()
             .map(|id| self.external_node_id(id))
             .collect()
@@ -2006,7 +2022,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return 0,
         };
-        let count = doc.child_count(internal_id);
+        let count = doc.child_count(children_parent(&doc, internal_id));
         drop(doc);
         u32::try_from(count).unwrap_or(u32::MAX)
     }
@@ -2022,7 +2038,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -1,
         };
-        let child = doc.child_at(internal_id, index as usize);
+        let child = doc.child_at(children_parent(&doc, internal_id), index as usize);
         drop(doc);
         child.map_or(-1, |id| self.external_node_id_i32(id))
     }
@@ -2047,7 +2063,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -1,
         };
-        let kids = doc.children(internal_id);
+        let kids = doc.children(children_parent(&doc, internal_id));
         let found = if from_end {
             kids.into_iter()
                 .rev()
@@ -2070,7 +2086,7 @@ impl DomHandle {
             Err(_) => return 0,
         };
         let count = doc
-            .children(internal_id)
+            .children(children_parent(&doc, internal_id))
             .into_iter()
             .filter(|&cid| is_dom_element(&doc, cid))
             .count();
@@ -2089,7 +2105,7 @@ impl DomHandle {
             Err(_) => return Vec::new(),
         };
         let ids: Vec<u32> = doc
-            .children(internal_id)
+            .children(children_parent(&doc, internal_id))
             .into_iter()
             .filter(|&cid| is_dom_element(&doc, cid))
             .map(|cid| self.external_node_id(cid))

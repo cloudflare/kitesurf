@@ -1134,7 +1134,10 @@ pub(crate) fn register_author_face(family: &str, weight: f32, style: &str, bytes
     if processed.len() > cap {
         return false;
     }
-    if processed.is_empty() || !has_outline_tables(&processed) {
+    if processed.is_empty() || !is_plain_sfnt(&processed) {
+        return false;
+    }
+    if font_mode() != FontMode::Lazy && !has_outline_tables(&processed) {
         return false;
     }
     let style_tag = wave_style_tag(style);

@@ -11,7 +11,7 @@ use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::fragment::{FragmentTree, LineBox, LineItem};
 use wave_layout::query;
 
-use crate::layout::geometry::bounding_rect_for_node;
+use crate::layout::geometry::{bounding_rect_for_node, bounding_rect_for_node_with_scroll};
 use crate::DomHandle;
 
 fn debug_write_pseudo_child(
@@ -612,7 +612,18 @@ impl DomHandle {
             Ok(doc) => doc,
             Err(_) => return (0.0, 0.0, 0.0, 0.0),
         };
-        let rect = bounding_rect_for_node(&doc, node_id);
-        (rect.x, rect.y, rect.width, rect.height)
+        let tree = doc.layout.fragments();
+        let mut scroll = query::ScrollState::default();
+        if let Some(root) = tree.root() {
+            scroll.set(root, doc.layout.scroll().get(root));
+        }
+        let rect = bounding_rect_for_node_with_scroll(&doc, node_id, &scroll);
+        let round = |value: f32| (value * 1000.0).round() / 1000.0;
+        (
+            round(rect.x),
+            round(rect.y),
+            round(rect.width),
+            round(rect.height),
+        )
     }
 }
