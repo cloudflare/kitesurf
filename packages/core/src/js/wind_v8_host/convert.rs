@@ -14,6 +14,7 @@ use wind::value::{ObjectId, StringId, SymbolId, Value};
 use wind::vm::{Vm, get_element, get_property, set_element};
 
 use super::backend::V8Host;
+use super::classes;
 use super::handles::{SharedRef, V8_ERROR_NAMES, wind_error_intrinsic, with_active_vm};
 use super::proxy_traps;
 use crate::js::wind_bridge::WindBridgeHost;
@@ -62,18 +63,10 @@ pub(super) fn prop_named(
     get_property(vm, host, target, atom).ok()
 }
 
-fn v8_global_proto(name: &str) -> Option<JsValue> {
-    let global = js_sys::global();
-    let ctor = Reflect::get(&global, &JsValue::from_str(name)).ok()?;
-    let proto = Reflect::get(&ctor, &JsValue::from_str("prototype")).ok()?;
-    proto.is_object().then_some(proto)
-}
-
 fn wind_intrinsic_to_v8(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     shared: &SharedRef,
-    value: Value,
     id: ObjectId,
 ) -> Option<JsValue> {
     let (object_proto, array_proto, function_proto, error_proto) = {
@@ -102,30 +95,12 @@ fn wind_intrinsic_to_v8(
             return Some(shared.borrow().v8_error_protos[index].clone());
         }
     }
-    if vm.intrinsics.regexp_proto == Some(id) {
-        return v8_global_proto("RegExp");
-    }
     if vm.heap.kind_of(id) == wind::heap::ObjectKind::NativeFn {
         if let Some(method) = proxy_traps::function_prototype_method(vm, host, shared, id) {
             return Some(method);
         }
     }
-    if vm.heap.header(id).flags & wind::heap::FLAG_IS_PROTO == 0 {
-        return None;
-    }
-    let proto_atom = vm.atoms.intern("prototype");
-    for name in ["Map", "Set", "Date", "Promise"] {
-        let Some(ctor) = global_value(vm, name) else {
-            continue;
-        };
-        let Some(proto) = get_property(vm, host, ctor, proto_atom).ok() else {
-            continue;
-        };
-        if proto.to_bits() == value.to_bits() {
-            return v8_global_proto(name);
-        }
-    }
-    None
+    classes::wind_class_to_v8(vm, shared, id)
 }
 
 fn utf16_to_v8(units: &[u16]) -> JsValue {
@@ -355,7 +330,7 @@ pub(super) fn v8_intrinsic_proto(
         let atom = vm.atoms.intern(name);
         return get_property(vm, &mut wind::DefaultHost, proto, atom).ok();
     }
-    None
+    classes::v8_class_to_wind(vm, shared, value)
 }
 
 fn read_wind_bytes(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, view: Value) -> Option<Vec<u8>> {
@@ -633,7 +608,7 @@ pub(super) fn wind_to_v8_in(
             return converted;
         }
     }
-    if let Some(intrinsic) = wind_intrinsic_to_v8(vm, host, shared, value, id) {
+    if let Some(intrinsic) = wind_intrinsic_to_v8(vm, host, shared, id) {
         return intrinsic;
     }
     proxy_for_value(vm, host, shared, value, kind)
@@ -831,7 +806,7 @@ fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue, receiver: &JsV
         }
         if proxy_traps::is_wind_callable(vm, out) {
             if let Some(id) = out.as_object() {
-                if let Some(intrinsic) = wind_intrinsic_to_v8(vm, host, shared, out, id) {
+                if let Some(intrinsic) = wind_intrinsic_to_v8(vm, host, shared, id) {
                     return intrinsic;
                 }
             }

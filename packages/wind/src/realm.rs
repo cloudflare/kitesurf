@@ -10,7 +10,7 @@ use crate::builtins::install_bootstrap_realm;
 use crate::error::JsError;
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
-use crate::vm::Vm;
+use crate::vm::{HostClassIds, Vm};
 
 /// `TypedArrayData::kind` for `Int8Array`.
 pub const TYPED_INT8: u8 = 0;
@@ -77,6 +77,7 @@ pub struct Intrinsics {
     pub int32_array_proto: Option<ObjectId>,
     pub float64_array_proto: Option<ObjectId>,
     pub data_view_proto: Option<ObjectId>,
+    pub host_classes: HostClassIds,
 }
 
 struct BootstrapHost;

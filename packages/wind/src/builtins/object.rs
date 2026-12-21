@@ -925,6 +925,7 @@ fn proto_value_of(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> 
 fn proto_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     if this.is_undefined() { return Ok(sval(vm, "[object Undefined]")); }
     if this.is_null() { return Ok(sval(vm, "[object Null]")); }
+    if is_host_object(vm, this) && let Some(tag) = host.host_call_builtin(vm, "Object", "toString", this, &[]) { return tag; }
     let builtin = builtin_tag(vm, this);
     let atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     let raw = get_property(vm, host, this, atom)?;
