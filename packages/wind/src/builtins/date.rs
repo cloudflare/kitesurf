@@ -230,6 +230,9 @@ fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R
     {
         return Ok(f64::from_bits(vm.heap.header(id).payload));
     }
+    if let Some(time) = crate::vm::host_date_time(vm, host, value) {
+        return Ok(time);
+    }
     let primitive = to_primitive(vm, host, value, "default")?;
     if primitive.is_string() {
         let text = to_text(vm, primitive)?;

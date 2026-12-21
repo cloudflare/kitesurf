@@ -387,6 +387,9 @@ fn receiver_flags(vm: &Vm, this: V) -> R<Option<Flags>> {
     if Some(id) == vm.intrinsics.regexp_proto {
         return Ok(None);
     }
+    if vm.heap.kind_of(id) == ObjectKind::Host {
+        return Err(type_err(BAD));
+    }
     let mut proto = vm.heap.header(id).proto;
     while let Some(current) = proto {
         if Some(current) == vm.intrinsics.regexp_proto {

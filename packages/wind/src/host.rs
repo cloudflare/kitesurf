@@ -162,6 +162,19 @@ pub trait HostHooks<V = ()> {
         None
     }
 
+    /// Calls the embedder's own `class.prototype[key]`, or its getter, on one of its objects.
+    /// `None` means the embedder has no such builtin, so the caller reports a bad receiver.
+    fn host_call_builtin(
+        &mut self,
+        _vm: &mut V,
+        _class: &str,
+        _key: &str,
+        _this: Value,
+        _args: &[Value],
+    ) -> Option<Result<Value, JsError>> {
+        None
+    }
+
     /// Evaluates `lhs instanceof host_ctor`; `None` falls back to prototype walk.
     fn host_instanceof(
         &mut self,

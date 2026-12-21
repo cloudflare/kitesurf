@@ -11,7 +11,6 @@ use std::collections::HashMap;
 
 use wind::atom::Atom;
 use wind::error::{ErrorKind, JsError};
-use wind::heap::{FLAG_CALLABLE, ObjectKind};
 use wind::host::{HostHandle, HostHooks, PropDesc, RejectionOp};
 use wind::value::{ObjectId, StringId, Value};
 use wind::vm::Vm;
@@ -118,6 +117,18 @@ pub trait V8HostCallbacks {
         this: Value,
         args: &[Value],
     ) -> Result<Value, JsError>;
+    /// Calls V8's own `class.prototype[key]` on a V8 object, so that a Wind built-in method
+    /// works on it; `None` means V8 has no such method.
+    fn call_builtin(
+        &mut self,
+        _vm: &mut Vm,
+        _class: &str,
+        _key: &str,
+        _this: Value,
+        _args: &[Value],
+    ) -> Option<Result<Value, JsError>> {
+        None
+    }
     /// Constructs a V8 constructor slot.
     fn construct(
         &mut self,
@@ -766,6 +777,21 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         Some(self.finish_v8(vm, result))
     }
 
+    fn host_call_builtin(
+        &mut self,
+        vm: &mut Vm,
+        class: &str,
+        key: &str,
+        this: Value,
+        args: &[Value],
+    ) -> Option<Result<Value, JsError>> {
+        if let Err(error) = self.flush_dirty_leases(vm) {
+            return Some(Err(error));
+        }
+        let result = self.backend.call_builtin(vm, class, key, this, args)?;
+        Some(self.finish_v8(vm, result))
+    }
+
     fn host_instanceof(
         &mut self,
         vm: &mut Vm,
@@ -963,38 +989,5 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         opts: Value,
     ) -> Result<ObjectId, JsError> {
         self.backend.host_import_dynamic(vm, spec, referrer, opts)
-    }
-}
-
-impl<B: V8HostCallbacks> WindBridgeHost<B> {
-    /// Calls a V8 host function directly, matching Kitesurf's call_host_fn.
-    pub fn call_host_fn(
-        &mut self,
-        vm: &mut Vm,
-        h: HostHandle,
-        this: Value,
-        args: &[Value],
-    ) -> Result<Value, JsError> {
-        self.host_call(vm, h, this, args)
-    }
-
-    /// Reads a key and calls a host method, matching Kitesurf's method helper.
-    pub fn call_host_method(
-        &mut self,
-        vm: &mut Vm,
-        h: HostHandle,
-        key: Atom,
-        this: Value,
-        args: &[Value],
-    ) -> Result<Value, JsError> {
-        let callee = self.host_get_prop(vm, h, this, key)?;
-        let Some(id) = callee.as_object() else {
-            return Err(type_error("host property is not callable"));
-        };
-        let header = vm.heap.header(id);
-        if header.kind != ObjectKind::Host || header.flags & FLAG_CALLABLE == 0 {
-            return Err(type_error("host property is not callable"));
-        }
-        self.host_call(vm, header.host_handle(), this, args)
     }
 }

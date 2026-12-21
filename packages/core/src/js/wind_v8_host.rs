@@ -13,6 +13,8 @@ mod handles;
 mod realm;
 #[path = "wind_v8_host/convert.rs"]
 mod convert;
+#[path = "wind_v8_host/classes.rs"]
+mod classes;
 #[path = "wind_v8_host/proxy_traps.rs"]
 mod proxy_traps;
 #[path = "wind_v8_host/backend.rs"]

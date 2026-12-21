@@ -137,6 +137,14 @@ impl<H: HostHooks<Vm>> HostHooks<Vm> for CycleHost<H> {
             args: &[Value],
         ) -> Option<Result<Value, JsError>>
     );
+    forward_host!(
+        host_call_builtin(
+            class: &str,
+            key: &str,
+            this: Value,
+            args: &[Value],
+        ) -> Option<Result<Value, JsError>>
+    );
     forward_host!(host_instanceof(lhs: Value, h: HostHandle) -> Option<Result<bool, JsError>>);
     forward_host!(
         host_construct(h: HostHandle, new_target: Value, args: &[Value]) -> Result<Value, JsError>

@@ -81,6 +81,34 @@ impl V8Host {
         }
         Some(wind_to_v8(vm, &self.shared, recv))
     }
+
+    fn apply(
+        &self,
+        vm: &mut Vm,
+        function: &Function,
+        this: &JsValue,
+        args: &[Value],
+    ) -> Result<Value, JsError> {
+        if super::handles::reentry_depth() >= 12 {
+            return Err(JsError::new(
+                wind::error::ErrorKind::RangeError,
+                "RuntimeLimitError: Maximum call stack size exceeded",
+            ));
+        }
+        let array = Array::new();
+        for &arg in args {
+            array.push(&wind_to_v8(vm, &self.shared, arg));
+        }
+        let result = {
+            let _swap = VmSwap::enter(vm, self.shared.clone());
+            Reflect::apply(function, this, &array)
+        };
+        crate::js::wind_dom_fastpath::arm_v8_ran();
+        match result {
+            Ok(value) => Ok(v8_to_wind(vm, &self.shared, &value)),
+            Err(error) => Err(v8_error_to_wind(vm, &self.shared, &error)),
+        }
+    }
 }
 
 fn should_bind_method(
@@ -385,12 +413,6 @@ impl V8HostCallbacks for V8Host {
         this: Value,
         args: &[Value],
     ) -> Result<Value, JsError> {
-        if super::handles::reentry_depth() >= 12 {
-            return Err(JsError::new(
-                wind::error::ErrorKind::RangeError,
-                "RuntimeLimitError: Maximum call stack size exceeded",
-            ));
-        }
         let Some(callee) = self.value(fn_slot) else {
             return Err(type_error("host value is not callable"));
         };
@@ -407,19 +429,29 @@ impl V8HostCallbacks for V8Host {
             None
         };
         let this_js = default_receiver.unwrap_or_else(|| wind_to_v8(vm, &self.shared, this));
-        let array = Array::new();
-        for &arg in args {
-            array.push(&wind_to_v8(vm, &self.shared, arg));
-        }
-        let result = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
-            Reflect::apply(&function, &this_js, &array)
+        self.apply(vm, &function, &this_js, args)
+    }
+
+    fn call_builtin(
+        &mut self,
+        vm: &mut Vm,
+        class: &str,
+        key: &str,
+        this: Value,
+        args: &[Value],
+    ) -> Option<Result<Value, JsError>> {
+        let proto = {
+            let state = self.shared.borrow();
+            match class {
+                "Object" => state.v8_object_proto.clone(),
+                _ => state.v8_classes.proto(class)?.clone(),
+            }
         };
-        crate::js::wind_dom_fastpath::arm_v8_ran();
-        match result {
-            Ok(value) => Ok(v8_to_wind(vm, &self.shared, &value)),
-            Err(error) => Err(v8_error_to_wind(vm, &self.shared, &error)),
-        }
+        let desc = own_descriptor(&proto, &JsValue::from_str(key))?;
+        let method = field_js(&desc, &FIELD_GET).or_else(|| field_js(&desc, &FIELD_VALUE))?;
+        let method: Function = method.dyn_into().ok()?;
+        let this_js = wind_to_v8(vm, &self.shared, this);
+        Some(self.apply(vm, &method, &this_js, args))
     }
 
     fn construct(

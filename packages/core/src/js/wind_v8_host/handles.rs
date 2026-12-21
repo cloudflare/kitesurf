@@ -15,6 +15,8 @@ use wind::error::JsError;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
+use super::classes::V8Classes;
+
 pub(crate) type SharedRef = Rc<RefCell<Shared>>;
 
 /// One V8 value held behind a Wind host handle.
@@ -114,6 +116,7 @@ pub(crate) struct Shared {
     pub v8_array_keys: JsValue,
     pub v8_array_values: JsValue,
     pub v8_array_for_each: JsValue,
+    pub v8_classes: Rc<V8Classes>,
     pub v8_errors: Vec<(JsError, JsValue)>,
 }
 
@@ -149,14 +152,15 @@ struct V8IntrinsicSnapshot {
     array_keys: JsValue,
     array_values: JsValue,
     array_for_each: JsValue,
+    classes: Rc<V8Classes>,
 }
 
-fn global_value(name: &str) -> JsValue {
+pub(super) fn global_value(name: &str) -> JsValue {
     let global = js_sys::global();
     js_sys::Reflect::get(&global, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
 }
 
-fn prop_of(obj: &JsValue, name: &str) -> JsValue {
+pub(super) fn prop_of(obj: &JsValue, name: &str) -> JsValue {
     js_sys::Reflect::get(obj, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
 }
 
@@ -205,6 +209,7 @@ impl V8IntrinsicSnapshot {
             function_proto,
             error_proto,
             error_protos,
+            classes: Rc::new(V8Classes::capture()),
         }
     }
 }
@@ -292,6 +297,7 @@ impl Shared {
             v8_array_keys: snap.array_keys,
             v8_array_values: snap.array_values,
             v8_array_for_each: snap.array_for_each,
+            v8_classes: snap.classes,
             v8_errors: Vec::new(),
         }
     }

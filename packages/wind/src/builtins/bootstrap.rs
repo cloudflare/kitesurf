@@ -745,6 +745,7 @@ pub(crate) fn install(
         int32_array_proto: Some(int32_array_proto),
         float64_array_proto: Some(float64_array_proto),
         data_view_proto: Some(data_view_proto),
+        ..Intrinsics::default()
     };
     vm.intrinsics = intrinsics;
     super::install::install_global_object(vm, object_proto);

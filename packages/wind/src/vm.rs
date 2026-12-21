@@ -14,6 +14,7 @@ mod dispatch_cold;
 mod eval_scope;
 mod exception;
 mod frame;
+mod host_class;
 mod ic;
 mod ic_cold;
 mod iter;
@@ -40,6 +41,8 @@ pub use reflect_api::{
     define_own_property, delete_element, has_element, is_extensible, own_property_keys,
     prevent_extensions,
 };
+pub use host_class::{HostClassIds, NativeFn, host_class_names};
+pub(crate) use host_class::{host_date_time, install as install_host_classes};
 pub use upvalue::OpenUpvalue;
 pub(crate) use upvalue::{materialize_closure_meta, observe_closure_meta};
 
@@ -201,13 +204,6 @@ pub(crate) enum ReturnOutcome {
 pub type NativeFnPtr =
     fn(&mut Vm, &mut dyn HostHooks<Vm>, Value, &[Value]) -> Result<Value, JsError>;
 
-/// One entry in the VM native function table.
-#[derive(Clone, Copy)]
-pub struct NativeFn {
-    pub name: Atom,
-    pub func: NativeFnPtr,
-}
-
 /// One global environment binding.
 #[derive(Clone, Copy, Debug)]
 pub struct GlobalBinding {
@@ -326,7 +322,11 @@ impl Vm {
     /// Registers a native function and returns its callable object value.
     pub fn register_native(&mut self, name: Atom, func: NativeFnPtr) -> Value {
         let index = self.natives.len() as u32;
-        self.natives.push(NativeFn { name, func });
+        self.natives.push(NativeFn {
+            name,
+            func,
+            branded: None,
+        });
         let mut header = ObjHeader::new(ObjectKind::NativeFn);
         header.aux_u32 = index;
         header.proto = self.intrinsics.function_proto;
@@ -525,6 +525,7 @@ impl Vm {
             self.intrinsics.data_view_proto,
         ]
         .into_iter()
+        .chain(self.intrinsics.host_classes.into_iter().flatten())
         .flatten()
         {
             visit(Value::from_object(id));

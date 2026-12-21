@@ -17,7 +17,7 @@ use super::{FLAG_NON_CONSTRUCTIBLE, R, arg, err, global_fn, to_bool, with_roots}
 
 const JS_CTOR_KEY: &str = "\0ks_promise_ctor_impl";
 
-const PROMISE_PRELUDE: &str = r#"(function() {
+const PROMISE_PRELUDE: &str = r#"(function(hostThen) {
   var __windQueueMicrotask = queueMicrotask;
   function isObject(v) { return v !== null && (typeof v === "object" || typeof v === "function"); }
   function isCallable(v) { return typeof v === "function"; }
@@ -174,7 +174,7 @@ const PROMISE_PRELUDE: &str = r#"(function() {
   }
   defMethod(Promise.prototype, "then", function(onFulfilled, onRejected) {
     if (new.target !== undefined) { throw new TypeError("not a constructor"); }
-    if (!isPromiseRecord(this)) { throw new TypeError("Promise.prototype.then called on non-promise"); }
+    if (!isPromiseRecord(this)) { return hostThen(this, onFulfilled, onRejected); }
     var cap = newPromiseCapability(speciesConstructor(this, Promise));
     performThen(this, onFulfilled, onRejected, cap);
     return cap.promise;
@@ -417,7 +417,7 @@ const PROMISE_PRELUDE: &str = r#"(function() {
   }
   initFn(Promise, "Promise", 1);
   return {promise: Promise, init: initPromise};
-})()"#;
+})"#;
 
 /// FIFO microtask queue for standalone scheduling and tests.
 #[derive(Default, Debug)]
@@ -532,6 +532,28 @@ fn report_promise(
     Ok(Value::UNDEFINED)
 }
 
+// Resolving with a host promise finds this `then` on the shared prototype, so it has to
+// subscribe through the host: that promise's state is not in the record the prelude reads.
+fn host_promise_then(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let promise = arg(args, 0);
+    let reactions = args.get(1..).unwrap_or(&[]);
+    promise
+        .as_object()
+        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::Host)
+        .and_then(|_| host.host_call_builtin(vm, "Promise", "then", promise, reactions))
+        .unwrap_or_else(|| {
+            Err(err(
+                ErrorKind::TypeError,
+                "Promise.prototype.then called on non-promise",
+            ))
+        })
+}
+
 fn mark_promise_methods(vm: &mut Vm, promise: ObjectId, proto: ObjectId) {
     for id in [promise, proto] {
         for key in own_keys(vm, id) {
@@ -591,9 +613,15 @@ pub fn install_promise_builtins(vm: &mut Vm) {
     let report_atom = vm.atoms.intern("__ks_promise_report");
     let report_fn = vm.register_native(report_atom, report_promise);
     vm.declare_global(report_atom, report_fn, true);
-    let result = vm
+    let factory = vm
         .eval_source(PROMISE_PRELUDE, &mut host)
         .expect("promise prelude compiles");
+    vm.root_temp(factory);
+    let then_atom = vm.atoms.intern("then");
+    let host_then = vm.register_native(then_atom, host_promise_then);
+    let result = vm
+        .call_value(factory, Value::UNDEFINED, &[host_then], &mut host)
+        .expect("promise prelude runs");
     vm.root_temp(result);
     let promise_key = vm.atoms.intern("promise");
     let promise = get_property(vm, &mut host, result, promise_key).expect("promise constructor");

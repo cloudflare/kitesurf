@@ -385,6 +385,18 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
             .as_deref_mut()
             .and_then(|o| o.host_call_method(vm, h, recv, p, args))
     }
+    fn host_call_builtin(
+        &mut self,
+        vm: &mut Vm,
+        class: &str,
+        key: &str,
+        this: Value,
+        args: &[Value],
+    ) -> Option<Res<Value>> {
+        self.outer
+            .as_deref_mut()
+            .and_then(|o| o.host_call_builtin(vm, class, key, this, args))
+    }
     fn host_instanceof(&mut self, vm: &mut Vm, lhs: Value, h: HostHandle) -> Option<Res<bool>> {
         self.outer
             .as_deref_mut()

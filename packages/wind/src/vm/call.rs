@@ -580,7 +580,7 @@ fn dispatch_window_call(
             let Some(native) = vm.natives.get(aux as usize).copied() else {
                 return fail_kind(vm, instr_pc, ErrorKind::InternalError, ERR_NATIVE_MISSING);
             };
-            (native.func)(vm, host, this, &args)
+            native.call(vm, host, this, &args)
         }
         ObjectKind::Host if word3 & u64::from(FLAG_CALLABLE) != 0 => {
             host.host_call(vm, HostHandle::new(payload), this, &args)
@@ -833,7 +833,7 @@ pub(crate) fn call_value_inner(
             let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
                 return Err(JsError::new(ErrorKind::InternalError, ERR_NATIVE_MISSING));
             };
-            (native.func)(vm, host, this, args)
+            native.call(vm, host, this, args)
         }
         ObjectKind::Host if is_host_callable(&header) => {
             host.host_call(vm, header.host_handle(), this, args)
