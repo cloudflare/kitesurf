@@ -495,6 +495,9 @@ pub fn offset_metrics(tree: &FragmentTree, node: NodeId) -> Option<OffsetMetrics
 }
 
 fn transformed_scroll_extent(tree: &FragmentTree, container: FragmentId) -> (f32, f32) {
+    if !tree.has_transforms() {
+        return (0.0, 0.0);
+    }
     let mut max_x = 0.0f32;
     let mut max_y = 0.0f32;
     let mut has_transform = false;

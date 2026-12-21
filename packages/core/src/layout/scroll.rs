@@ -410,22 +410,24 @@ fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
     let is_root = root_element(&doc.dom) == Some(node);
     let inline = is_non_replaced_inline(doc, node, fragment);
     let viewport = doc.viewport();
-    let (scroll_width, scroll_height) = if is_root {
-        let base = match (metrics, query::scroll_overflow_excess(tree, node, scroll)) {
-            (Some(_), Some((ex, ey))) if !table => (f64::from(ex), f64::from(ey)),
-            _ => table_or_fallback_excess(metrics, border_w, border_h, border, table),
-        };
-        let extra = document_scroll_excess(doc, node).unwrap_or((0.0, 0.0));
-        (
-            base.0.max(f64::from(extra.0)),
-            base.1.max(f64::from(extra.1)),
-        )
-    } else if inline {
+    let (scroll_width, scroll_height) = if inline && !is_root {
         (0.0, 0.0)
     } else {
-        match (metrics, query::scroll_overflow_excess(tree, node, scroll)) {
-            (Some(_), Some((ex, ey))) if !table => (f64::from(ex), f64::from(ey)),
-            _ => table_or_fallback_excess(metrics, border_w, border_h, border, table),
+        let excess = metrics
+            .filter(|_| !table)
+            .and_then(|m| query::scroll_excess_from_metrics(tree, node, m));
+        let base = match excess {
+            Some((ex, ey)) => (f64::from(ex), f64::from(ey)),
+            None => table_or_fallback_excess(metrics, border_w, border_h, border, table),
+        };
+        if is_root {
+            let extra = document_scroll_excess(doc, node).unwrap_or((0.0, 0.0));
+            (
+                base.0.max(f64::from(extra.0)),
+                base.1.max(f64::from(extra.1)),
+            )
+        } else {
+            base
         }
     };
     let (scroll_left, scroll_top) = if is_root {

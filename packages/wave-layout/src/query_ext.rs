@@ -751,10 +751,22 @@ pub fn scroll_overflow_excess(
     scroll: &ScrollState,
 ) -> Option<(f32, f32)> {
     let metrics = scroll_metrics(tree, node, scroll)?;
+    scroll_excess_from_metrics(tree, node, metrics)
+}
+
+pub fn scroll_excess_from_metrics(
+    tree: &FragmentTree,
+    node: NodeId,
+    metrics: crate::query::ScrollMetrics,
+) -> Option<(f32, f32)> {
     let frag_id = tree.fragments_for_node(node).first().copied()?;
     let fragment = tree.get(frag_id)?;
     let border = fragment.border(tree);
-    let (raw_w, raw_h) = child_overflow_extent(tree, frag_id);
+    let (raw_w, raw_h) = if border.right > 0.0 || border.bottom > 0.0 {
+        child_overflow_extent(tree, frag_id)
+    } else {
+        (0.0, 0.0)
+    };
     let border_w = fragment.border_rect.width;
     let border_h = fragment.border_rect.height;
     Some((

@@ -825,6 +825,10 @@ impl FragmentTree {
         }
     }
 
+    pub(crate) fn has_transforms(&self) -> bool {
+        !self.transforms.is_empty()
+    }
+
     pub fn transform(&self, id: FragmentId) -> Option<[f32; 6]> {
         self.transforms.get(&id).map(|transform| transform.matrix)
     }
@@ -1834,7 +1838,9 @@ mod tests {
         let child = tree.alloc_fragment(empty_fragment(1, Some(1)));
         tree.append_child(root, child);
         let matrix = [1.0, 0.0, 0.0, 1.0, 12.0, 34.0];
+        assert!(!tree.has_transforms());
         tree.set_transform(child, Some(matrix), [0.25, 0.75]);
+        assert!(tree.has_transforms());
         assert_eq!(tree.transform(child), Some(matrix));
         assert_eq!(tree.transform_origin_pct(child), [0.25, 0.75]);
         assert_eq!(tree.transform(root), None);
@@ -1849,6 +1855,9 @@ mod tests {
         assert_eq!(copy.transform(new_root), None);
         assert_eq!(copy.transform(new_child), Some(matrix));
         assert_eq!(copy.transform_origin_pct(new_child), [0.25, 0.75]);
+        assert!(copy.has_transforms());
+        copy.set_transform(new_child, None, [0.5, 0.5]);
+        assert!(!copy.has_transforms());
     }
     #[test]
     fn replace_fragment_content_detaches_old_children() {
