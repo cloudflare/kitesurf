@@ -28,6 +28,7 @@ use style::values::generics::image::{
 use style::values::generics::length::GenericLengthPercentageOrAuto;
 use style::values::specified::box_::WillChangeBits;
 use style::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
+use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentTree};
 use wave_layout::geometry::{PhysicalEdges, PhysicalRect};
@@ -114,14 +115,29 @@ pub fn current_color(cv: &ComputedValues) -> AbsoluteColor {
     cv.get_inherited_text().color
 }
 
-/// Nearest element (or ancestor element for text nodes) with a computed style.
+/// The element whose computed style `node` takes: itself, or a text node's flat-tree parent.
+/// Slotted text inherits from its slot, not from the light-tree parent it is written in.
 pub fn resolve_element_node(doc: &Document, node: NodeId) -> Option<NodeId> {
+    nearest_styled_element(doc, node, |_| true)
+}
+
+/// The nearest element around `node` that has a box, for values that are not inherited. A slot
+/// is `display: contents`, so the text in it sits directly in the box around the slot.
+pub fn resolve_box_element(doc: &Document, node: NodeId) -> Option<NodeId> {
+    nearest_styled_element(doc, node, |cv| !cv.get_box().display.is_contents())
+}
+
+fn nearest_styled_element(
+    doc: &Document,
+    node: NodeId,
+    accept: impl Fn(&ComputedValues) -> bool,
+) -> Option<NodeId> {
     let mut current = Some(node);
     while let Some(id) = current {
-        if doc.with_computed_style(id, |_| ()).is_some() {
+        if doc.with_computed_style(id, &accept) == Some(true) {
             return Some(id);
         }
-        current = doc.links(id).and_then(|links| links.parent);
+        current = flat_parent(doc, id);
     }
     None
 }

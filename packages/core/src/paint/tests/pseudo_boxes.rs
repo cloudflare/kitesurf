@@ -9,8 +9,8 @@ use crate::DomHandle;
 
 mod shadow;
 
-const WIDTH: u32 = 200;
-const HEIGHT: u32 = 120;
+pub(super) const WIDTH: u32 = 200;
+pub(super) const HEIGHT: u32 = 120;
 const GREEN_1X1: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgaGAAAAEEAIFOCxQJAAAAAElFTkSuQmCC";
 const BOX: &str = "display:block;width:20px;height:20px;background:red";
@@ -24,9 +24,10 @@ fn dom(html: &str) -> DomHandle {
     dom
 }
 
-fn pixels(dom: &DomHandle) -> Vec<u8> {
+pub(super) fn pixels(dom: &DomHandle) -> Vec<u8> {
     let scene = dom.render_scene_raw(0, 0, 0, 0, false, false);
     let raster = crate::paint::scene_replay::SceneRasterizer::new();
+    raster.put_resources(&dom.render_scene_inline_resources(&scene, &[], &[]));
     let image = raster.rasterize(&scene, "rgba", 80, false);
     let (header, pixels) = image.split_at(image.len() - (WIDTH * HEIGHT * 4) as usize);
     assert_eq!(
