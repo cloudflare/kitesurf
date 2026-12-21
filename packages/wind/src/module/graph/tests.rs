@@ -32,7 +32,7 @@ fn setup(src: Vec<Src>, entry: &str) -> (ModuleGraph, L, ModuleId) {
 }
 struct H(Vec<ModuleId>, Vec<ModuleId>);
 impl ModuleHost for H {
-    fn execute(&mut self, _: &ModuleGraph, m: ModuleId) -> Res<()> {
+    fn execute(&mut self, _: &ModuleGraph, m: ModuleId) -> EvalRes<()> {
         self.0.push(m);
         Ok(())
     }
@@ -178,7 +178,7 @@ fn schedules_top_level_await_and_propagates_errors() {
         g.evaluate(e2, &mut h).unwrap(),
         ModuleStatus::EvaluatingAsync
     );
-    g.async_module_rejected(a2, internal("boom"));
+    g.async_module_rejected(a2, internal("boom").into());
     assert!(g.evaluate(e2, &mut h).is_err());
 }
 

@@ -12,8 +12,8 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::{ObjHeader, ObjectKind, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::module::graph::{
-    BindingName, ModuleGraph, ModuleHost, ModuleId, ModuleLoader, ModuleRequest, ModuleStaticInfo,
-    ModuleStatus,
+    BindingName, EvaluationError, ModuleGraph, ModuleHost, ModuleId, ModuleKey, ModuleLoader,
+    ModuleRequest, ModuleStaticInfo, ModuleStatus,
 };
 use crate::module::host_namespace::{prepare_namespace, register_live_exports};
 use crate::module::namespace::{
@@ -87,7 +87,9 @@ enum HostEntry {
     Deferred(ModuleId),
 }
 
-type ErrorList = Rc<RefCell<Vec<(JsError, Value)>>>;
+/// Failures shared with the runtimes that nested `import()` calls create. The namespace
+/// cache alone would let those runtimes fulfil imports of a module that already threw.
+type Failures = Rc<RefCell<FxHashMap<ModuleKey, EvaluationError>>>;
 
 pub struct ModuleRuntime {
     graph: ModuleGraph,
@@ -97,7 +99,7 @@ pub struct ModuleRuntime {
     deferred_namespaces: FxHashMap<ModuleId, Value>,
     host_entries: Vec<HostEntry>,
     host_base: u32,
-    errors: ErrorList,
+    failures: Failures,
     seed: u32,
 }
 
@@ -111,7 +113,7 @@ impl Default for ModuleRuntime {
             deferred_namespaces: FxHashMap::default(),
             host_entries: Vec::new(),
             host_base: next_host_base(),
-            errors: ErrorList::default(),
+            failures: Failures::default(),
             seed: 0,
         }
     }
@@ -214,7 +216,7 @@ fn ensure_helpers(vm: &mut Vm) -> Res<()> {
     Ok(())
 }
 
-type Prepared = FxHashMap<(String, Option<String>), PreparedModule>;
+type Prepared = FxHashMap<ModuleKey, PreparedModule>;
 type Modules = FxHashMap<ModuleId, ModuleKind>;
 type Loader<'a> = &'a mut dyn ModuleSourceLoader;
 
@@ -255,7 +257,7 @@ struct EvalHooks<'a, 'h> {
     local: Option<Box<ModuleRuntime>>,
     graph: &'a ModuleGraph,
     modules: &'a Modules,
-    errors: ErrorList,
+    failures: Failures,
     outer: Option<&'a mut (dyn HostHooks<Vm> + 'h)>,
 }
 
@@ -267,7 +269,7 @@ fn eval_hooks<'a, 'h>(
     intrinsics: Intrinsics,
     graph: &'a ModuleGraph,
     modules: &'a Modules,
-    errors: ErrorList,
+    failures: Failures,
     outer: Option<&'a mut (dyn HostHooks<Vm> + 'h)>,
 ) -> EvalHooks<'a, 'h> {
     EvalHooks {
@@ -279,18 +281,25 @@ fn eval_hooks<'a, 'h>(
         local: None,
         graph,
         modules,
-        errors,
+        failures,
         outer,
     }
 }
 
-fn thrown_for(errors: &ErrorList, error: &JsError) -> Option<Value> {
-    errors
-        .borrow()
-        .iter()
-        .rev()
-        .find(|(entry, _)| entry == error)
-        .map(|(_, value)| *value)
+/// Hands the recorded value to the caller through the VM, which matches it by error.
+/// A `JsError` cannot carry it, and two modules may throw errors that compare equal.
+fn raise(vm: &mut Vm, failure: EvaluationError) -> JsError {
+    if let Some(value) = failure.thrown {
+        vm.record_thrown_value(failure.error.clone(), value);
+    }
+    failure.error
+}
+
+fn share_failures(graph: &ModuleGraph, failures: &Failures) {
+    let mut shared = failures.borrow_mut();
+    for (key, failure) in graph.failures() {
+        shared.entry(key).or_insert(failure);
+    }
 }
 
 impl EvalHooks<'_, '_> {
@@ -301,7 +310,7 @@ impl EvalHooks<'_, '_> {
     fn ensure_deferred(&mut self, vm: &mut Vm, module: ModuleId) -> Res<()> {
         let modules = self.modules;
         let graph = self.graph;
-        let errors = Rc::clone(&self.errors);
+        let failures = Rc::clone(&self.failures);
         let mut async_results = Vec::new();
         let hooks = EvalHooks {
             loader: &mut *self.loader,
@@ -312,11 +321,15 @@ impl EvalHooks<'_, '_> {
             local: None,
             graph,
             modules,
-            errors,
+            failures,
             outer: self.outer.as_deref_mut(),
         };
         let mut host = EvalHost(vm, hooks, modules, &mut async_results);
-        graph.ensure_deferred(module, &mut host)
+        let result = graph.ensure_deferred(module, &mut host);
+        result.map_err(|failure| {
+            share_failures(graph, &self.failures);
+            raise(vm, failure)
+        })
     }
     fn resolve_url(&mut self, vm: &mut Vm, referrer: &str, args: &[Value]) -> Res<Value> {
         let spec = args.first().copied().unwrap_or(Value::UNDEFINED);
@@ -388,15 +401,9 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         if let Some(entry) = self.entry_for(raw) {
             return match entry {
                 HostEntry::ResolveUrl(referrer) => self.resolve_url(vm, &referrer, args),
-                HostEntry::Deferred(module) => match self.ensure_deferred(vm, module) {
-                    Ok(()) => Ok(Value::UNDEFINED),
-                    Err(error) => {
-                        if let Some(value) = thrown_for(&self.errors, &error) {
-                            vm.record_thrown_value(error.clone(), value);
-                        }
-                        Err(error)
-                    }
-                },
+                HostEntry::Deferred(module) => {
+                    self.ensure_deferred(vm, module).map(|()| Value::UNDEFINED)
+                }
             };
         }
         let local_entry = self
@@ -412,31 +419,13 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         match entry {
             HostEntry::ResolveUrl(referrer) => self.resolve_url(vm, &referrer, args),
             HostEntry::Deferred(module) => {
-                let local_errors = self
-                    .local
-                    .as_ref()
-                    .map(|runtime| Rc::clone(&runtime.errors));
-                let result = {
-                    let loader = &mut *self.loader;
-                    let intrinsics = self.intrinsics;
-                    let Some(runtime) = self.local.as_ref() else {
-                        return Err(err(ErrorKind::TypeError, "unknown module host hook"));
-                    };
-                    runtime.ensure_deferred_module(vm, intrinsics, loader, module)
+                let Some(runtime) = self.local.as_ref() else {
+                    return Err(err(ErrorKind::TypeError, "unknown module host hook"));
                 };
-                match result {
-                    Ok(()) => Ok(Value::UNDEFINED),
-                    Err(error) => {
-                        let thrown = local_errors
-                            .as_ref()
-                            .and_then(|errors| thrown_for(errors, &error))
-                            .or_else(|| thrown_for(&self.errors, &error));
-                        if let Some(value) = thrown {
-                            vm.record_thrown_value(error.clone(), value);
-                        }
-                        Err(error)
-                    }
-                }
+                let (loader, outer) = (&mut *self.loader, self.outer.as_deref_mut());
+                runtime
+                    .ensure_deferred_module(vm, self.intrinsics, loader, outer, module)
+                    .map(|()| Value::UNDEFINED)
             }
         }
     }
@@ -453,26 +442,13 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         let request = import_request(vm, self, spec, opts);
         let runtime = self
             .local
-            .get_or_insert_with(|| Box::new(ModuleRuntime::new()));
+            .get_or_insert_with(|| Box::new(ModuleRuntime::nested(&self.failures)));
         let outcome = request.and_then(|request| {
-            let loader = &mut *self.loader;
-            runtime.import_module(vm, self.intrinsics, loader, referrer.as_deref(), request)
+            let (loader, outer) = (&mut *self.loader, self.outer.as_deref_mut());
+            let referrer = referrer.as_deref();
+            runtime.import_module(vm, self.intrinsics, loader, outer, referrer, request)
         });
-        let runtime_errors = Rc::clone(&runtime.errors);
-        let (value, fulfilled) = match outcome {
-            Ok(namespace) => (namespace, true),
-            Err(error) => {
-                let thrown = vm
-                    .take_thrown_value(&error)
-                    .or_else(|| thrown_for(&runtime_errors, &error))
-                    .or_else(|| thrown_for(&self.errors, &error));
-                match thrown {
-                    Some(value) => (value, false),
-                    None => (error_value(vm, &error), false),
-                }
-            }
-        };
-        promise_from_value(vm, value, fulfilled)?
+        settle_import(vm, outcome)?
             .as_object()
             .ok_or_else(|| internal("dynamic import did not return a promise"))
     }
@@ -513,7 +489,19 @@ fn promise_from_value(vm: &mut Vm, value: Value, fulfilled: bool) -> Res<Value> 
     Ok(result)
 }
 
-type AsyncResult = (ModuleId, Option<JsError>);
+fn settle_import(vm: &mut Vm, outcome: Res<Value>) -> Res<Value> {
+    match outcome {
+        Ok(namespace) => promise_from_value(vm, namespace, true),
+        Err(error) => {
+            let reason = vm
+                .take_thrown_value(&error)
+                .unwrap_or_else(|| error_value(vm, &error));
+            promise_from_value(vm, reason, false)
+        }
+    }
+}
+
+type AsyncResult = (ModuleId, Option<EvaluationError>);
 
 struct EvalHost<'a, 'h>(
     &'a mut Vm,
@@ -523,7 +511,7 @@ struct EvalHost<'a, 'h>(
 );
 
 impl ModuleHost for EvalHost<'_, '_> {
-    fn execute(&mut self, graph: &ModuleGraph, module: ModuleId) -> Res<()> {
+    fn execute(&mut self, graph: &ModuleGraph, module: ModuleId) -> Result<(), EvaluationError> {
         let kind = self
             .2
             .get(&module)
@@ -534,12 +522,11 @@ impl ModuleHost for EvalHost<'_, '_> {
             ModuleKind::Source(chunks) => match run_chunk(self.0, chunks.body, &mut self.1) {
                 Ok(_) => Ok(()),
                 Err(error) => {
-                    if let Some(value) = self.0.take_thrown_value(&error) {
+                    let thrown = self.0.take_thrown_value(&error);
+                    if let Some(value) = thrown {
                         self.0.heap.keep_alive_until_job_end(value);
-                        self.1.errors.borrow_mut().push((error.clone(), value));
-                        self.0.record_thrown_value(error.clone(), value);
                     }
-                    Err(error)
+                    Err(EvaluationError { error, thrown })
                 }
             },
             ModuleKind::Json(_) | ModuleKind::Text(_) | ModuleKind::Namespace(_) => Ok(()),
@@ -554,6 +541,13 @@ impl ModuleHost for EvalHost<'_, '_> {
 impl ModuleRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn nested(failures: &Failures) -> Self {
+        Self {
+            failures: Rc::clone(failures),
+            ..Self::default()
+        }
     }
 
     pub fn load_and_evaluate(
@@ -636,14 +630,14 @@ impl ModuleRuntime {
         Ok(raw)
     }
 
-    fn ensure_deferred_module(
+    fn ensure_deferred_module<'h>(
         &self,
         vm: &mut Vm,
         intrinsics: Intrinsics,
         loader: &mut dyn ModuleSourceLoader,
+        outer: Option<&mut (dyn HostHooks<Vm> + 'h)>,
         module: ModuleId,
     ) -> Res<()> {
-        let errors = Rc::clone(&self.errors);
         let mut async_results = Vec::new();
         let hooks = eval_hooks(
             loader,
@@ -652,11 +646,15 @@ impl ModuleRuntime {
             intrinsics,
             &self.graph,
             &self.modules,
-            errors,
-            None,
+            Rc::clone(&self.failures),
+            outer,
         );
         let mut host = EvalHost(vm, hooks, &self.modules, &mut async_results);
-        self.graph.ensure_deferred(module, &mut host)
+        let result = self.graph.ensure_deferred(module, &mut host);
+        result.map_err(|failure| {
+            share_failures(&self.graph, &self.failures);
+            raise(vm, failure)
+        })
     }
 
     pub fn dynamic_import(
@@ -667,28 +665,38 @@ impl ModuleRuntime {
         specifier: Value,
         options: Value,
     ) -> Res<Value> {
-        let request = import_request(&mut realm.vm, &mut crate::DefaultHost, specifier, options);
-        let outcome = request.and_then(|request| {
-            let vm = &mut realm.vm;
-            self.import_module(vm, realm.intrinsics, loader, referrer_url, request)
-        });
-        match outcome {
-            Ok(namespace) => promise_from_value(&mut realm.vm, namespace, true),
-            Err(error) => {
-                let value = realm
-                    .vm
-                    .take_thrown_value(&error)
-                    .unwrap_or_else(|| error_value(&mut realm.vm, &error));
-                promise_from_value(&mut realm.vm, value, false)
-            }
-        }
+        let vm = &mut realm.vm;
+        self.dynamic_import_vm_with_host(vm, None, loader, referrer_url, specifier, options)
     }
 
-    fn import_module(
+    /// Runs `import()` with the caller's hooks: without them the imported modules see no
+    /// host objects and a clock stuck at zero, so a loop on elapsed time never ends.
+    pub fn dynamic_import_vm_with_host<'a, 'h>(
+        &mut self,
+        vm: &mut Vm,
+        mut host: Option<&'a mut (dyn HostHooks<Vm> + 'h)>,
+        loader: &mut dyn ModuleSourceLoader,
+        referrer_url: Option<&str>,
+        specifier: Value,
+        options: Value,
+    ) -> Res<Value> {
+        let request = match host.as_deref_mut() {
+            Some(host) => import_request(vm, host, specifier, options),
+            None => import_request(vm, &mut crate::DefaultHost, specifier, options),
+        };
+        let intrinsics = vm.intrinsics;
+        let outcome = request.and_then(|request| {
+            self.import_module(vm, intrinsics, loader, host, referrer_url, request)
+        });
+        settle_import(vm, outcome)
+    }
+
+    fn import_module<'a, 'h>(
         &mut self,
         vm: &mut Vm,
         intrinsics: Intrinsics,
         loader: &mut dyn ModuleSourceLoader,
+        outer: Option<&'a mut (dyn HostHooks<Vm> + 'h)>,
         referrer_url: Option<&str>,
         (text, mod_type): (String, Option<String>),
     ) -> Res<Value> {
@@ -698,6 +706,11 @@ impl ModuleRuntime {
             .lookup_module(&url, mod_type.as_deref())
             .is_none()
         {
+            let key = (url.clone(), mod_type.clone());
+            let failure = self.failures.borrow().get(&key).cloned();
+            if let Some(failure) = failure {
+                return Err(raise(vm, failure));
+            }
             let atom = namespace_cache_atom(vm, &url, mod_type.as_deref());
             if let Some(binding) = vm.global_binding(atom)
                 && binding.defined
@@ -707,7 +720,7 @@ impl ModuleRuntime {
             }
         }
         let (_, namespace) =
-            self.evaluate_vm(vm, intrinsics, loader, None, &url, mod_type.as_deref())?;
+            self.evaluate_vm(vm, intrinsics, loader, outer, &url, mod_type.as_deref())?;
         Ok(namespace)
     }
 
@@ -735,11 +748,11 @@ impl ModuleRuntime {
         mod_type: Option<&str>,
     ) -> Res<(ModuleId, Value)> {
         if let Some(id) = self.graph.lookup_module(url, mod_type) {
-            let ready = {
-                let record = self.graph.record(id);
-                record.status == ModuleStatus::Evaluated && record.evaluation_error.is_none()
-            };
-            if ready && let Some(namespace) = self.namespaces.get(&id).copied() {
+            let settled = self.graph.settled_status(id);
+            let status = settled.map_err(|failure| raise(vm, failure))?;
+            if status == ModuleStatus::Evaluated
+                && let Some(namespace) = self.namespaces.get(&id).copied()
+            {
                 return Ok((id, namespace));
             }
         }
@@ -775,9 +788,10 @@ impl ModuleRuntime {
         self.graph.link(id)?;
         self.process_reachable(vm, seed, id)?;
         ensure_helpers(vm)?;
-        let errors = Rc::clone(&self.errors);
         let mut async_results: Vec<AsyncResult> = Vec::new();
-        {
+        // A synchronous failure rejects the entry only. Its async dependencies keep running,
+        // and dropping their results would leave their other importers unevaluated for good.
+        let started = {
             let hooks = eval_hooks(
                 &mut *loader,
                 &self.host_entries,
@@ -785,12 +799,12 @@ impl ModuleRuntime {
                 intrinsics,
                 &self.graph,
                 &self.modules,
-                Rc::clone(&errors),
+                Rc::clone(&self.failures),
                 outer.as_deref_mut(),
             );
             let mut host = EvalHost(vm, hooks, &self.modules, &mut async_results);
-            self.graph.evaluate(id, &mut host)?;
-        }
+            self.graph.evaluate(id, &mut host)
+        };
         while !async_results.is_empty() {
             for (module, error) in std::mem::take(&mut async_results) {
                 if let Some(error) = error {
@@ -804,25 +818,17 @@ impl ModuleRuntime {
                     intrinsics,
                     &self.graph,
                     &self.modules,
-                    Rc::clone(&errors),
+                    Rc::clone(&self.failures),
                     outer.as_deref_mut(),
                 );
                 let mut host = EvalHost(vm, hooks, &self.modules, &mut async_results);
                 self.graph.async_module_fulfilled(module, &mut host);
             }
         }
-        let hooks = eval_hooks(
-            &mut *loader,
-            &self.host_entries,
-            self.host_base,
-            intrinsics,
-            &self.graph,
-            &self.modules,
-            Rc::clone(&errors),
-            outer,
-        );
-        let mut host = EvalHost(vm, hooks, &self.modules, &mut async_results);
-        self.graph.evaluate(id, &mut host)?;
+        if let Err(failure) = started.and_then(|_| self.graph.settled_status(id)) {
+            share_failures(&self.graph, &self.failures);
+            return Err(raise(vm, failure));
+        }
         let namespace = self
             .namespaces
             .get(&id)
