@@ -49,6 +49,7 @@ pub struct LayoutCtx<'a> {
     pub cache_hits: u32,
     pub cache_misses: u32,
     pub oof_candidates: Vec<OofCandidate>,
+    pub(crate) has_cell_rows: bool,
     pub(crate) inline_scratch: Option<Box<inline::InlineScratch>>,
     flag_scratch: Vec<FragmentId>,
     flex_scratch_pool: Vec<flex::FlexScratch>,
@@ -76,6 +77,7 @@ impl<'a> LayoutCtx<'a> {
             cache_hits: 0,
             cache_misses: 0,
             oof_candidates: Vec::new(),
+            has_cell_rows: false,
             inline_scratch: None,
             flag_scratch: Vec::new(),
             flex_scratch_pool: Vec::new(),
@@ -494,10 +496,7 @@ impl<'a> LayoutCtx<'a> {
         space: &ConstraintSpace,
     ) {
         let boxes = self.boxes;
-        let Some(marker) = boxes
-            .children(item)
-            .find(|&id| boxes.get(id).is_some_and(BoxNode::is_outside_marker))
-        else {
+        let Some(marker) = self.outside_marker(item) else {
             return;
         };
         let (Some(item_style), Some(style), Some(item_fragment)) = (
@@ -551,6 +550,54 @@ impl<'a> LayoutCtx<'a> {
         self.fragments.prepend_child(item_frag, frag);
     }
 
+    fn outside_marker(&self, item: BoxId) -> Option<BoxId> {
+        let boxes = self.boxes;
+        boxes
+            .children(item)
+            .find(|&id| boxes.get(id).is_some_and(BoxNode::is_outside_marker))
+    }
+
+    /// The outside marker that takes part in the first line of `item`. Terminal rows all have the
+    /// height of a cell, so there a marker must not change the height of its item.
+    fn line_marker(&self, item: BoxId) -> Option<BoxId> {
+        let node = self.boxes.get(item)?;
+        let display = self.boxes.style_by_id(node.style_id).display;
+        let is_item = node.kind == BoxKind::Block && display == DisplayMode::ListItem;
+        if self.has_cell_rows || !is_item {
+            return None;
+        }
+        self.outside_marker(item)
+    }
+
+    /// Whether lines of `marker` and `other` have the same strut, so that the marker fits without
+    /// being measured. Most markers inherit their font and line height, and lists are common.
+    fn shares_strut(&self, marker: BoxId, other: BoxId) -> bool {
+        let (Some(a), Some(b)) = (self.boxes.style(marker), self.boxes.style(other)) else {
+            return false;
+        };
+        a.font_size == b.font_size
+            && a.line_height == b.line_height
+            && a.font_weight == b.font_weight
+            && a.font_style == b.font_style
+            && a.font_stretch == b.font_stretch
+            && a.generic_family == b.generic_family
+            && a.font_families == b.font_families
+    }
+
+    /// Measure the line box of `marker` from its own font and line height. Fallback fonts do not
+    /// count: finding them takes a layout of the marker, which no item should have to wait for.
+    fn marker_strut(&self, marker: BoxId) -> MarkerStrut {
+        #[cfg(test)]
+        MARKER_STRUTS.with(|count| count.set(count.get() + 1));
+        let Some(style) = self.boxes.style(marker) else {
+            return MarkerStrut::default();
+        };
+        let (ascent, _, size) = inline::style_metrics(&self.text.fonts, style);
+        let is_vertical = style.writing_mode.is_vertical();
+        let ascent = if is_vertical { size * 0.5 } else { ascent };
+        MarkerStrut { ascent, size }
+    }
+
     /// Find the line an outside marker of `id` aligns with. Replaced blocks have no line, and
     /// relative positioning moves a child without moving the marker.
     fn first_marker_line(
@@ -572,6 +619,7 @@ impl<'a> LayoutCtx<'a> {
                     line.rect.y + line.ascent
                 },
                 float_edge: if is_beside_float { start } else { 0.0 },
+                strut_of: (!mode.is_vertical()).then_some(fragment.box_id),
             });
         }
         let kind = self.boxes.get(fragment.box_id)?.kind;
@@ -583,6 +631,7 @@ impl<'a> LayoutCtx<'a> {
             return fragment.first_baseline().map(|baseline| MarkerLine {
                 baseline,
                 float_edge: 0.0,
+                strut_of: is_evicted.then_some(fragment.box_id),
             });
         }
         self.fragments.children(id).find_map(|child_id| {
@@ -596,11 +645,15 @@ impl<'a> LayoutCtx<'a> {
             let mut line = self.first_marker_line(child_id, mode, direction)?;
             let rect = child.border_rect;
             let (shift_x, shift_y) = block::relative_offset(style, size.width, None);
-            line.baseline += if mode.is_vertical() {
+            let offset = if mode.is_vertical() {
                 rect.x - shift_x
             } else {
                 rect.y - shift_y
             };
+            line.baseline += offset;
+            if offset < 0.0 {
+                line.strut_of = None;
+            }
             if line.float_edge > 0.0 {
                 line.float_edge += rect.to_logical(size, mode, direction).origin.inline;
             }
@@ -752,6 +805,20 @@ impl<'a> LayoutCtx<'a> {
 struct MarkerLine {
     baseline: f32,
     float_edge: f32,
+    strut_of: Option<BoxId>, // Set if the strut of this box is known to fit above `baseline`.
+}
+
+/// The line box of an outside marker on the block axis: the extent above its baseline, which is
+/// central in vertical text, and its size. Chrome merges it into the first line of the item.
+#[derive(Clone, Copy, Default)]
+struct MarkerStrut {
+    ascent: f32,
+    size: f32,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MARKER_STRUTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn border_size(fragment: &Fragment) -> PhysicalSize {

@@ -222,6 +222,16 @@ fn lh_is_one_row_and_ch_is_one_column() {
 }
 
 #[test]
+fn list_markers_do_not_change_any_row() {
+    let html = "<body style='margin:0'><ul><li>x</li><li id=a></li><li id=b><p>x</p></li>\
+                <li id=c>x</li></ul></body>";
+    let rows = |css: &str| layout(html, css, true).rows;
+    let bare = rows("ul { list-style: none !important; }");
+    assert_eq!(rows(""), bare);
+    assert_eq!(rows("li::marker { font-size: 40px; }"), bare);
+}
+
+#[test]
 fn snapping_is_off_unless_asked_for() {
     let html = "<body><p id=a>one</p></body>";
     let (_, y, _, _) = layout(html, "", false).get("#a");
