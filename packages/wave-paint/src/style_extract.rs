@@ -138,6 +138,22 @@ pub fn has_background(cv: &ComputedValues) -> bool {
         .any(|image| !matches!(image, Image::None))
 }
 
+/// Whether an opaque border-box background hides anything painted beneath the border shape.
+pub fn background_covers_border_box(cv: &ComputedValues) -> bool {
+    let bg = cv.get_background();
+    let current = current_color(cv);
+    if resolve_color(&bg.background_color, &current).0[3] < 255 {
+        return false;
+    }
+    let lists = background_lists(cv);
+    let clip = lists
+        .clip
+        .last()
+        .copied()
+        .unwrap_or(BackgroundClip::BorderBox);
+    matches!(clip, BackgroundClip::BorderBox)
+}
+
 /// Extract computed border radii resolved against `border_rect`.
 pub fn border_radii(cv: &ComputedValues, border_rect: PhysicalRect) -> [CornerRadius; 4] {
     let border = cv.get_border();

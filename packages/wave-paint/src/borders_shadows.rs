@@ -712,9 +712,14 @@ fn segment_intersection((a0, a1): (Point, Point), (b0, b1): (Point, Point)) -> O
 }
 
 fn clamp_radii_elliptical(width: f64, height: f64, radii: [CornerRadius; 4]) -> [CornerRadius; 4] {
-    let mut out: [CornerRadius; 4] = radii.map(|r| CornerRadius {
-        rx: non_negative(r.rx) as f32,
-        ry: non_negative(r.ry) as f32,
+    let mut out: [CornerRadius; 4] = radii.map(|r| {
+        let rx = non_negative(r.rx);
+        let ry = non_negative(r.ry);
+        if rx <= 0.0 || ry <= 0.0 {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::new(rx as f32, ry as f32)
+        }
     });
     let mut scale = 1.0_f64;
     let edges = [
@@ -1394,9 +1399,9 @@ fn spread_shadow_radii(
     } else {
         0.0
     };
-    radii.map(|r| {
-        let rx = non_negative(r.rx);
-        let ry = non_negative(r.ry);
+    clamp_radii_elliptical(width, height, radii).map(|r| {
+        let rx = f64::from(r.rx);
+        let ry = f64::from(r.ry);
         if rx <= 0.0 || ry <= 0.0 {
             return CornerRadius::ZERO;
         }
@@ -1415,11 +1420,21 @@ fn spread_shadow_radii(
     })
 }
 
+/// Whether an outset box shadow is clipped outside the element's border shape.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutsetShadowClip {
+    /// Clip the shadow outside the border-box shape so transparent backgrounds show through.
+    ToBorderShape,
+    /// Skip the clip when an opaque border-box background covers the shadow anyway.
+    Unclipped,
+}
+
 fn paint_round_outset_shadow<S: PaintSink>(
     sink: &mut S,
     bounds: PhysicalRect,
     radii: [CornerRadius; 4],
     shadow: &BoxShadowParams,
+    clip: OutsetShadowClip,
 ) {
     let offset = offset_rect(bounds, shadow.offset_x, shadow.offset_y);
     let shadow_rect = inset_rect(offset, -shadow.spread_radius);
@@ -1428,6 +1443,10 @@ fn paint_round_outset_shadow<S: PaintSink>(
     }
     let adjusted = spread_shadow_radii(radii, bounds, shadow.spread_radius);
     let path = build_contour_path_elliptical(shadow_rect, adjusted, CornerShape::Round);
+    if clip == OutsetShadowClip::Unclipped {
+        sink.fill_path(&path, shadow.color);
+        return;
+    }
     let x0 = bounds.x.min(shadow_rect.x);
     let y0 = bounds.y.min(shadow_rect.y);
     let x1 = (bounds.x + bounds.width).max(shadow_rect.x + shadow_rect.width);
@@ -1449,6 +1468,7 @@ pub fn paint_box_shadows<S: PaintSink>(
     radii: [f32; 4],
     shape: CornerShape,
     shadows: &[BoxShadowParams],
+    outset_clip: OutsetShadowClip,
 ) {
     for shadow in shadows.iter().rev() {
         if shadow.color.is_transparent() {
@@ -1466,7 +1486,7 @@ pub fn paint_box_shadows<S: PaintSink>(
                     ]
                 },
             );
-            paint_round_outset_shadow(sink, bounds, elliptical, shadow);
+            paint_round_outset_shadow(sink, bounds, elliptical, shadow, outset_clip);
             continue;
         }
         if shadow.blur_radius <= 0.0 && shape != CornerShape::Round {
@@ -2591,6 +2611,16 @@ fn collapsed_v_extent(
     (y0 - top, y1 + bottom)
 }
 
+fn snapped_collapsed_band_start(center: f32, width: f32) -> f32 {
+    let start = center - width * 0.5;
+    let integral = (width - width.round()).abs() <= 1e-4 && (center - center.round()).abs() <= 1e-4;
+    if integral {
+        start.floor()
+    } else {
+        start
+    }
+}
+
 fn paint_collapsed_horizontal_edges<S: PaintSink>(
     sink: &mut S,
     h: &[CollapsedCandidate],
@@ -2612,7 +2642,7 @@ fn paint_collapsed_horizontal_edges<S: PaintSink>(
             let line_y = origin.y + ys[r];
             let band = PhysicalRect {
                 x: x0,
-                y: line_y - edge.width * 0.5,
+                y: snapped_collapsed_band_start(line_y, edge.width),
                 width: (x1 - x0).max(0.0),
                 height: edge.width,
             };
@@ -2642,7 +2672,7 @@ fn paint_collapsed_vertical_edges<S: PaintSink>(
                 collapsed_v_extent(c, r, cols, rows, origin.y + ys[r], origin.y + ys[r + 1], h);
             let line_x = origin.x + xs[c];
             let band = PhysicalRect {
-                x: line_x - edge.width * 0.5,
+                x: snapped_collapsed_band_start(line_x, edge.width),
                 y: y0,
                 width: edge.width,
                 height: (y1 - y0).max(0.0),
@@ -2713,6 +2743,87 @@ pub fn table_columns_for_paint(
         .into_iter()
         .map(|col| (col.node, col.group))
         .collect()
+}
+
+fn nearest_dom_ancestor(
+    doc: &Document,
+    fragments: &FragmentTree,
+    frag_id: FragmentId,
+) -> Option<NodeId> {
+    let mut current = fragments.get(frag_id)?.parent;
+    for _ in 0..4096 {
+        let id = current?;
+        let fragment = fragments.get(id)?;
+        if let Some(node) = fragment.node_id {
+            if doc.primary_styles(node).is_some() {
+                return Some(node);
+            }
+        }
+        current = fragment.parent;
+    }
+    None
+}
+
+/// Whether an anonymous fragment sits under a DOM ancestor using collapsed borders.
+pub fn anonymous_fragment_has_collapsed_dom_ancestor(
+    doc: &Document,
+    fragments: &FragmentTree,
+    frag_id: FragmentId,
+) -> bool {
+    nearest_dom_ancestor(doc, fragments, frag_id).is_some_and(|node| {
+        doc.primary_styles(node).is_some_and(|cv| {
+            matches!(
+                cv.get_inherited_table().border_collapse,
+                BorderCollapse::Collapse
+            )
+        })
+    })
+}
+
+fn is_table_internal_display(display: Display) -> bool {
+    matches!(
+        display,
+        Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+            | Display::TableRow
+            | Display::TableCell
+            | Display::TableColumn
+            | Display::TableColumnGroup
+    )
+}
+
+/// Whether `frag_id` is the anonymous table fragment that roots a collapsed grid.
+pub fn is_anonymous_collapsed_table_root(
+    doc: &Document,
+    fragments: &FragmentTree,
+    frag_id: FragmentId,
+) -> bool {
+    let Some(fragment) = fragments.get(frag_id) else {
+        return false;
+    };
+    if fragment.node_id.is_some() {
+        return false;
+    }
+    let grid_child = fragment
+        .parent
+        .and_then(|id| fragments.get(id))
+        .is_some_and(|parent| parent.node_id.is_none() && parent.box_id == fragment.box_id);
+    if grid_child || !anonymous_fragment_has_collapsed_dom_ancestor(doc, fragments, frag_id) {
+        return false;
+    }
+    fragments.children(frag_id).any(|child_id| {
+        let Some(child) = fragments.get(child_id) else {
+            return false;
+        };
+        if child.node_id.is_none() && child.box_id == fragment.box_id {
+            return true;
+        }
+        child
+            .node_id
+            .and_then(|node| doc.primary_styles(node))
+            .is_some_and(|cv| is_table_internal_display(*cv.get_box().get_display()))
+    })
 }
 
 fn collapsed_table_ancestor(doc: &Document, node: NodeId) -> Option<NodeId> {
@@ -2811,46 +2922,78 @@ fn collapsed_cell_grid(
     None
 }
 
+fn named_collapsed_table_grid(
+    doc: &Document,
+    fragments: &FragmentTree,
+    node: NodeId,
+    grid_frag: FragmentId,
+    grid_origin: PhysicalPoint,
+) -> Option<(NodeId, FragmentId, PhysicalPoint)> {
+    let style_cv = doc.primary_styles(node)?;
+    let is_cell = matches!(*style_cv.get_box().get_display(), Display::TableCell);
+    if !is_cell {
+        if last_visible_table_cell(doc, node).is_some() {
+            return None;
+        }
+        return Some((node, grid_frag, grid_origin));
+    }
+    let table = collapsed_table_ancestor(doc, node)?;
+    if last_visible_table_cell(doc, table) != Some(node) {
+        return None;
+    }
+    let (grid_frag, grid_origin) = collapsed_cell_grid(fragments, grid_frag, table, grid_origin)?;
+    Some((table, grid_frag, grid_origin))
+}
+
 /// Resolve and paint all collapsed border edges for one table grid.
 pub fn paint_collapsed_table_borders<S: PaintSink>(
     sink: &mut S,
     doc: &Document,
     fragments: &FragmentTree,
-    table_node: NodeId,
+    table_node: Option<NodeId>,
     grid_frag: FragmentId,
     grid_origin: PhysicalPoint,
 ) {
-    let Some(style_cv) = doc.primary_styles(table_node) else {
-        return;
-    };
-    let is_cell = matches!(*style_cv.get_box().get_display(), Display::TableCell);
-    let (table_node, grid_frag, grid_origin) = if is_cell {
-        let Some(table) = collapsed_table_ancestor(doc, table_node) else {
-            return;
-        };
-        if last_visible_table_cell(doc, table) != Some(table_node) {
-            return;
-        }
-        let Some((grid_frag, grid_origin)) =
-            collapsed_cell_grid(fragments, grid_frag, table, grid_origin)
+    let (table_node, grid_frag, grid_origin) = if let Some(node) = table_node {
+        let Some((table, grid_frag, grid_origin)) =
+            named_collapsed_table_grid(doc, fragments, node, grid_frag, grid_origin)
         else {
             return;
         };
-        (table, grid_frag, grid_origin)
+        (Some(table), grid_frag, grid_origin)
     } else {
-        if last_visible_table_cell(doc, table_node).is_some() {
-            return;
+        (None, grid_frag, grid_origin)
+    };
+    let (rtl, table_edges, columns) = match table_node {
+        Some(table) => {
+            let Some(table_cv) = doc.primary_styles(table) else {
+                return;
+            };
+            let rtl = matches!(
+                *table_cv.get_inherited_box().get_direction(),
+                DirectionProperty::Rtl
+            );
+            (
+                rtl,
+                border_edges_from_cv(&*table_cv),
+                collect_collapsed_columns(doc, table),
+            )
         }
-        (table_node, grid_frag, grid_origin)
+        None => {
+            let dom_node = nearest_dom_ancestor(doc, fragments, grid_frag);
+            let rtl = dom_node
+                .and_then(|node| doc.primary_styles(node))
+                .is_some_and(|cv| {
+                    matches!(
+                        *cv.get_inherited_box().get_direction(),
+                        DirectionProperty::Rtl
+                    )
+                });
+            let columns =
+                dom_node.map_or_else(Vec::new, |node| collect_collapsed_columns(doc, node));
+            (rtl, [CollapsedEdge::EMPTY; 4], columns)
+        }
     };
-    let Some(table_cv) = doc.primary_styles(table_node) else {
-        return;
-    };
-    let rtl = matches!(
-        *table_cv.get_inherited_box().get_direction(),
-        DirectionProperty::Rtl
-    );
-    let table_edges = border_edges_from_cv(&*table_cv);
     let mut cells = Vec::new();
     collect_collapsed_cells(doc, fragments, grid_frag, &mut cells);
     if cells.is_empty() {
@@ -2874,7 +3017,7 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     if (rows + 1) * cols + rows * (cols + 1) > 100_000 {
         return;
     }
-    let mut columns = collect_collapsed_columns(doc, table_node);
+    let mut columns = columns;
     if rtl {
         columns.reverse();
     }
@@ -2934,10 +3077,14 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     for cell in &mapped {
         offer_collapsed_cell_edges(&mut h, &mut v, cols, rtl, cell);
     }
-    sink.begin_part(table_node, crate::PaintPartKind::TableBorder);
+    if let Some(node) = table_node {
+        sink.begin_part(node, crate::PaintPartKind::TableBorder);
+    }
     paint_collapsed_horizontal_edges(sink, &h, &v, &xs, &ys, grid_origin, cols, rows);
     paint_collapsed_vertical_edges(sink, &h, &v, &xs, &ys, grid_origin, cols, rows);
-    sink.end_part();
+    if table_node.is_some() {
+        sink.end_part();
+    }
 }
 
 #[cfg(test)]
@@ -2974,7 +3121,7 @@ mod tests {
     }
     fn shadows(shape: CornerShape, list: &[BoxShadowParams]) -> RecordingSink {
         let mut sink = RecordingSink::default();
-        paint_box_shadows(&mut sink, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], shape, list);
+        paint_box_shadows(&mut sink, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], shape, list, super::OutsetShadowClip::ToBorderShape);
         sink
     }
     #[test]
@@ -3113,5 +3260,28 @@ mod tests {
         let rounded = shadow(Rgba8::new(0, 255, 0, 255), 0.0, 4.0, true);
         let sink = shadows(CornerShape::Round, &[rounded]);
         assert_eq!(sink.shadows.len(), 1); assert!(sink.shadows[0].inset);
+    }
+    #[test]
+    fn outset_shadow_clip_can_be_skipped_for_opaque_backgrounds() {
+        let plain = shadow(Rgba8::new(0, 0, 0, 255), 0.0, 10.0, false);
+        let mut clipped = RecordingSink::default();
+        paint_box_shadows(&mut clipped, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], CornerShape::Round, &[plain], super::OutsetShadowClip::ToBorderShape);
+        assert_eq!(clipped.paths.len(), 1); assert_eq!(clipped.clips.len(), 1);
+        let mut unclipped = RecordingSink::default();
+        paint_box_shadows(&mut unclipped, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], CornerShape::Round, &[plain], super::OutsetShadowClip::Unclipped);
+        assert_eq!(unclipped.paths.len(), 1); assert!(unclipped.clips.is_empty());
+    }
+    #[test]
+    fn spread_radii_clamp_overlapping_border_radii_first() {
+        let bounds = rect(0.0, 0.0, 100.0, 50.0);
+        let spread = super::spread_shadow_radii([CornerRadius::new(80.0, 40.0); 4], bounds, 10.0);
+        assert_close(spread[0].rx, 60.0); assert_close(spread[0].ry, 35.0);
+    }
+    #[test]
+    fn collapsed_band_start_floors_half_pixel_centers() {
+        assert_close(super::snapped_collapsed_band_start(21.0, 25.0), 8.0);
+        assert_close(super::snapped_collapsed_band_start(96.0, 25.0), 83.0);
+        assert_close(super::snapped_collapsed_band_start(21.0, 24.0), 9.0);
+        assert_close(super::snapped_collapsed_band_start(21.0, 25.5), 8.25);
     }
 }

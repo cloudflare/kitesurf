@@ -1042,16 +1042,15 @@ fn paint_fragment_entry<S: PaintSink>(
     if hidden {
         return;
     }
-    let grid_child_id =
-        if frag.node_id.is_some() && entry.phase == stacking::PaintPhase::BackgroundAndBorders {
-            fragments.children(entry.fragment_id).find(|&id| {
-                fragments
-                    .get(id)
-                    .is_some_and(|child| child.box_id == frag.box_id && child.node_id.is_none())
-            })
-        } else {
-            None
-        };
+    let grid_child_id = if entry.phase == stacking::PaintPhase::BackgroundAndBorders {
+        fragments.children(entry.fragment_id).find(|&id| {
+            fragments
+                .get(id)
+                .is_some_and(|child| child.box_id == frag.box_id && child.node_id.is_none())
+        })
+    } else {
+        None
+    };
     let grid_child = grid_child_id.and_then(|id| fragments.get(id));
     let paint_origin = match grid_child {
         Some(child) => PhysicalPoint {
@@ -1123,9 +1122,26 @@ fn paint_fragment_entry<S: PaintSink>(
     } else {
         Vec::new()
     };
+    let outset_shadow_clip = if style.is_some_and(|cv| {
+        frag.node_id
+            .is_some_and(|node| Some(node) != propagated_node)
+            && cv.get_effects().opacity >= 1.0
+            && style_extract::background_covers_border_box(cv)
+    }) {
+        borders_shadows::OutsetShadowClip::Unclipped
+    } else {
+        borders_shadows::OutsetShadowClip::ToBorderShape
+    };
     if shadows.iter().any(|shadow| !shadow.inset) {
         let outset: Vec<_> = shadows.iter().copied().filter(|s| !s.inset).collect();
-        borders_shadows::paint_box_shadows(sink, bounds, circular_radii, corner_shape, &outset);
+        borders_shadows::paint_box_shadows(
+            sink,
+            bounds,
+            circular_radii,
+            corner_shape,
+            &outset,
+            outset_shadow_clip,
+        );
     }
     if let Some(cv) = style.filter(|_| !suppress_empty_table) {
         if frag.node_id != propagated_node {
@@ -1201,6 +1217,7 @@ fn paint_fragment_entry<S: PaintSink>(
             padding_circular,
             corner_shape,
             &inset,
+            borders_shadows::OutsetShadowClip::ToBorderShape,
         );
     }
     if let Some(cv) = style {
@@ -1211,7 +1228,7 @@ fn paint_fragment_entry<S: PaintSink>(
                     sink,
                     doc,
                     fragments,
-                    node,
+                    Some(node),
                     grid_id,
                     paint_origin,
                 );
@@ -1235,6 +1252,17 @@ fn paint_fragment_entry<S: PaintSink>(
                 }
             }
         }
+    } else if borders_shadows::is_anonymous_collapsed_table_root(doc, fragments, entry.fragment_id)
+    {
+        let grid_id = grid_child_id.unwrap_or(entry.fragment_id);
+        borders_shadows::paint_collapsed_table_borders(
+            sink,
+            doc,
+            fragments,
+            None,
+            grid_id,
+            paint_origin,
+        );
     }
     paint_replaced_content(
         sink,
@@ -1264,6 +1292,9 @@ fn has_collapsed_table_ancestor(
                     return true;
                 }
             }
+        } else if borders_shadows::anonymous_fragment_has_collapsed_dom_ancestor(doc, fragments, id)
+        {
+            return true;
         }
         current = parent.parent;
     }
