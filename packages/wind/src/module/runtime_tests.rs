@@ -262,3 +262,35 @@ fn module_await_using_settles_disposal_before_importer_runs() {
     load_typed(&mut rt, &mut r, &mut l, "entry", None);
     assert_eq!(eval_text(&mut r, "seen"), "body,sync,async");
 }
+
+#[test]
+fn reclaim_atoms_preserves_live_global_namespace_keys() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    r.vm.pin_bootstrap_atoms();
+    let host_ns = r
+        .eval_value(
+            "({ btoken: 'baked-token', other: 1 })",
+            &mut crate::DefaultHost,
+        )
+        .expect("host ns");
+    l.sources.insert(
+        ("baked".to_owned(), None),
+        ModuleSource::Namespace(host_ns),
+    );
+    l.source("importer", "import { other } from './baked'; export const v = other;");
+    let _ = load_typed(&mut rt, &mut r, &mut l, "importer", None);
+    let _ = r.vm.reclaim_atoms(0);
+    let g18 = "var d = Object.defineProperty;\n\
+        var w = (t, e) => { for (var k in e) d(t, k, { get: e[k], enumerable: true }); };\n\
+        var NS = {};\n\
+        w(NS, { Provider: () => P });\n\
+        class P { static instance() { return 'static-ns'; } }\n\
+        export { NS };";
+    l.source("g18", g18);
+    let ns = load_typed(&mut rt, &mut r, &mut l, "g18", None);
+    let inner = get(&mut r.vm, ns, "NS");
+    let provider = get(&mut r.vm, inner, "Provider");
+    let instance_fn = get(&mut r.vm, provider, "instance");
+    let got = call(&mut r.vm, instance_fn);
+    assert_eq!(as_text(&r.vm, got), "static-ns");
+}

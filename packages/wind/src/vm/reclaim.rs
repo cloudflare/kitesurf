@@ -40,6 +40,11 @@ impl Vm {
         for binding in &self.globals {
             mark(&mut live, binding.atom);
         }
+        for (&key, &(ns_atom, prop_atom)) in &self.live_globals {
+            mark(&mut live, key);
+            mark(&mut live, ns_atom);
+            mark(&mut live, prop_atom);
+        }
         for native in &self.natives {
             mark(&mut live, native.name);
         }
