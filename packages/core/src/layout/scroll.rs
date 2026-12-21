@@ -827,6 +827,82 @@ mod tests {
     }
 
     #[test]
+    fn only_in_flow_margin_edges_get_the_scrollers_end_padding() {
+        for display in ["block", "flex"] {
+            let dom = document(&format!(
+                r#"<!doctype html><style>
+                section {{display:{display};flex-direction:column;overflow:hidden;
+                         width:200px;height:40px;padding:0 40px 50px 0;border:1px solid}}
+                div {{flex:none;width:250px;height:150px}}
+                article {{flex:none;width:60px;height:30px}}
+                </style>
+                <section id="direct"><div></div></section>
+                <section id="nested"><article><div></div></article></section>
+                <section id="negative"><div style="margin:0 -10px -20px 0"></div></section>"#
+            ));
+            for (selector, expected) in [
+                ("#direct", (290.0, 200.0)),
+                ("#nested", (250.0, 150.0)),
+                ("#negative", (280.0, 180.0)),
+            ] {
+                let info = scroll_info(&dom, selector);
+                let width = info.client_width + info.scroll_width;
+                let height = info.client_height + info.scroll_height;
+                assert_eq!((width, height), expected, "{display} {selector}");
+            }
+        }
+    }
+
+    #[test]
+    fn propagated_body_overflow_does_not_create_a_second_scroll_range() {
+        for (root, expected) in [("visible", 0.0), ("hidden", 200.0)] {
+            let dom = document(&format!(
+                r#"<!doctype html><html style="overflow:{root}">
+                <body style="margin:0;padding:4000px;overflow:hidden">
+                <div style="width:200px;height:200px"></div></body></html>"#
+            ));
+            let info = scroll_info(&dom, "body");
+            assert_eq!(info.client_width, 8000.0);
+            assert_eq!(info.scroll_width, expected, "{root}");
+        }
+    }
+
+    #[test]
+    fn end_padding_follows_the_scroll_direction() {
+        for mode in ["horizontal-tb", "vertical-lr", "vertical-rl"] {
+            for dir in ["ltr", "rtl"] {
+                let dom = document(&format!(
+                    r#"<!doctype html><section style="width:100px;height:100px;overflow:hidden;
+                    padding:7px 20px 13px 5px;writing-mode:{mode};direction:{dir}">
+                    <div style="width:180px;height:180px"></div></section>"#
+                ));
+                let s = scroll_info(&dom, "section");
+                assert_eq!(
+                    (s.scroll_width, s.scroll_height),
+                    (80.0, 80.0),
+                    "{mode} {dir}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn margins_do_not_add_scroll_range_to_an_auto_height_box() {
+        for display in ["block", "flex"] {
+            for overflow in ["visible", "clip", "hidden"] {
+                let dom = document(&format!(
+                    r#"<!doctype html><style>
+                    section {{display:{display};overflow:{overflow}}}
+                    div {{height:20px;min-width:20px;margin:20px 10px}}
+                    </style><section><div><div></div> </div><div></div> </section>"#
+                ));
+                let info = scroll_info(&dom, "section");
+                assert_eq!(info.scroll_height, 0.0, "{display} {overflow}");
+            }
+        }
+    }
+
+    #[test]
     fn negative_margins_keep_scrollable_overflow_past_the_padding_box() {
         let dom = document(
             r#"<!DOCTYPE html><body style="margin:0">
