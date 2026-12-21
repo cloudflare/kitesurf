@@ -891,7 +891,7 @@ pub(super) fn backward_slow(
     target: u32,
     pc: &mut u32,
     back_edges: &mut u32,
-    threshold: &mut u32,
+    threshold: u32,
 ) -> BackwardOutcome {
     if vm.fuel != u64::MAX {
         vm.fuel = vm.fuel.saturating_sub(1);
@@ -906,15 +906,13 @@ pub(super) fn backward_slow(
         let _ = vm.collect_garbage(host);
     }
     *back_edges = (*back_edges).wrapping_add(1);
-    if *back_edges >= *threshold {
-        if vm.tier_up.note_threshold() {
-            vm.tier_up_yields = vm.tier_up_yields.saturating_add(1);
-            if let Some(frame) = vm.frames.last_mut() {
-                frame.pc = target;
-            }
-            return BackwardOutcome::Yield;
+    if *back_edges >= threshold {
+        vm.tier_up.lengthen();
+        vm.tier_up_yields = vm.tier_up_yields.saturating_add(1);
+        if let Some(frame) = vm.frames.last_mut() {
+            frame.pc = target;
         }
-        (*threshold, *back_edges) = (u32::MAX, 0);
+        return BackwardOutcome::Yield;
     }
     *pc = target;
     BackwardOutcome::Continue

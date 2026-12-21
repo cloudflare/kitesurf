@@ -124,7 +124,7 @@ macro_rules! backward_jump {
                 target,
                 &mut $pc,
                 &mut $back_edges,
-                &mut $threshold,
+                $threshold,
             ) {
                 BackwardOutcome::Continue => {
                     $pin.reload_cells($vm);
@@ -311,7 +311,7 @@ impl Vm {
         let mut chunk_id = top.chunk;
         let mut reg_base = top.reg_base as usize;
         let mut pc = top.pc;
-        let mut tier_threshold = self.tier_up.threshold;
+        let tier_threshold = self.tier_up.threshold;
         let mut back_edges: u32 = 0;
         let Some(mut pin) = Pin::new(self, chunk_id) else {
             exception::fetch_error(self, chunk_id, pc);
