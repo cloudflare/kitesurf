@@ -174,9 +174,10 @@ fn over_budget_svg_layer_is_skipped_and_the_rest_of_the_page_paints() {
 fn text_heavy_repeated_svg_is_charged_by_its_glyphs() {
     let html = page(&text_svg(200, "black"), 8, 1000, 1);
     let png = render_png(&html, 800, 600);
+    // Glyphs this small never reach pure black, so any other color means the layer painted.
     assert_eq!(
-        count_color(&png, [0, 0, 0]),
-        0,
+        count_color(&png, [255, 255, 255]),
+        800 * 600,
         "the text-heavy SVG layer painted"
     );
 }

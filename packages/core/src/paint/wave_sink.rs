@@ -1668,7 +1668,15 @@ fn count_svg_group(group: &usvg::Group, work: &mut u64) {
         *work = work.saturating_add(1);
         match node {
             usvg::Node::Group(child) => count_svg_group(child, work),
-            usvg::Node::Text(text) => count_svg_group(text.flattened(), work),
+            // Flattening merges a span into one path, so charge its glyph outlines instead.
+            usvg::Node::Text(text) => {
+                let glyphs: usize = text
+                    .layouted()
+                    .iter()
+                    .map(|span| span.positioned_glyphs.len())
+                    .sum();
+                *work = work.saturating_add(glyphs as u64);
+            }
             _ => {}
         }
     }
