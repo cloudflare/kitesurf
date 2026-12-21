@@ -504,6 +504,9 @@ impl ChunkFlags {
     pub const HAS_RUN: u16 = 1 << 8;
     /// Concise method or accessor: non-constructible and no own prototype.
     pub const METHOD: u16 = 1 << 9;
+    /// `max_regs` includes the 256 registers `reserve_eval_slots` added, so the static
+    /// register count is still known on later calls.
+    pub const EVAL_SLOTS: u16 = 1 << 10;
 
     /// Returns `true` when `flag` is set.
     #[inline]
@@ -538,6 +541,21 @@ impl ChunkBody {
         core::iter::once(self.name)
             .chain(self.atoms.iter().copied())
             .chain(self.ics.iter().map(|ic| ic.atom))
+    }
+
+    /// Makes room for eval-declared names and returns the static register count. Adding 256
+    /// puts callees above the slots and keeps `with` scratch registers, found modulo 256.
+    pub(crate) fn reserve_eval_slots(&mut self) -> Option<u16> {
+        if self.flags.has(ChunkFlags::EVAL_SLOTS) {
+            return self.max_regs.checked_sub(WIDE_SLOT_BASE);
+        }
+        let fixed = self.max_regs;
+        if fixed >= 255 {
+            return None;
+        }
+        self.flags.0 |= ChunkFlags::EVAL_SLOTS;
+        self.max_regs = fixed + WIDE_SLOT_BASE;
+        Some(fixed)
     }
 }
 

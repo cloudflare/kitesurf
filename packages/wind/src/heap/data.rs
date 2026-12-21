@@ -189,4 +189,7 @@ pub struct GeneratorData {
     pub saved: Vec<Value>,
     /// Upvalues captured by the frame, paired with their register offsets.
     pub saved_upvalues: Vec<(u16, UpvalId)>,
+    /// Names direct eval declared in the body. The frame's own environment link holds the
+    /// generator, and these have to outlive each suspension.
+    pub eval_scope: Option<ObjectId>,
 }

@@ -91,6 +91,7 @@ fn dynamic_scope_of(vm: &Vm, frame: CallFrame) -> Option<crate::value::ObjectId>
     if !frame.has_cold() { return None; }
     let id = vm.cold_frames.get(frame.cold_idx as usize)?.dynamic_env?;
     let h = vm.heap.header(id);
+    if h.kind == ObjectKind::Generator { return vm.heap.generators.get_raw(h.payload as u32)?.eval_scope; }
     if h.kind != ObjectKind::Ordinary || h.shape != ShapeId::DICT { return None; }
     let marked = vm.heap.dicts.get_raw(h.aux)?.iter()
         .any(|e| vm.atoms.resolve(e.atom) == Some(DYNAMIC_SCOPE_MARKER) && e.value == Value::TRUE);
@@ -100,33 +101,32 @@ fn dynamic_scope_of(vm: &Vm, frame: CallFrame) -> Option<crate::value::ObjectId>
 fn ensure_dynamic_scope(vm: &mut Vm, frame_index: usize) -> Option<crate::value::ObjectId> {
     let frame = *vm.frames.get(frame_index)?;
     if let Some(id) = dynamic_scope_of(vm, frame) { return Some(id); }
-    if frame.has_cold() && let Some(id) = vm.cold_frames.get(frame.cold_idx as usize).and_then(|c| c.dynamic_env)
-        && vm.heap.header(id).kind != ObjectKind::Ordinary { return None; }
-    if frame_index + 1 != vm.frames.len() { return None; }
-    let cold_idx = call::ensure_cold_frame_for_init(vm) as usize;
+    let env = if frame.has_cold() { vm.cold_frames.get(frame.cold_idx as usize)?.dynamic_env } else { None };
+    let holder = env.map(|id| vm.heap.header(id)).filter(|h| h.kind != ObjectKind::Ordinary);
+    if holder.is_some_and(|h| h.kind != ObjectKind::Generator) || frame_index + 1 != vm.frames.len() { return None; }
     let object = alloc_scope_object(vm)?;
     let marker = vm.atoms.intern(DYNAMIC_SCOPE_MARKER);
     scope_set(vm, object, marker, Value::TRUE);
+    if let Some(h) = holder { vm.heap.generators.get_raw_mut(h.payload as u32)?.eval_scope = Some(object); return Some(object); }
+    let cold_idx = call::ensure_cold_frame_for_init(vm) as usize;
     vm.cold_frames.get_mut(cold_idx)?.dynamic_env = Some(object);
     Some(object)
 }
-/// Allocates a caller register slot for a new sloppy direct-eval binding.
+/// Allocates a caller register slot for a new sloppy direct-eval binding. Only names this
+/// frame already holds decide the slot, so earlier calls never use up the range.
 #[rustfmt::skip]
 fn add_dynamic_binding(vm: &mut Vm, frame_index: usize, atom: Atom) -> Option<u8> {
     let frame = *vm.frames.get(frame_index)?;
-    if let Some(scope) = dynamic_scope_of(vm, frame)
-        && let Some(slot) = scope_get(vm, scope, atom).and_then(Value::as_i32) {
-        return u8::try_from(slot).ok();
-    }
+    let held = dynamic_scope_of(vm, frame).and_then(|scope| scope_get(vm, scope, atom)).and_then(Value::as_i32);
+    if let Some(slot) = held { return u8::try_from(slot).ok(); }
     if frame_index + 1 != vm.frames.len() { return None; }
-    let old_max = vm.chunks.get(frame.chunk).and_then(|e| e.as_resident()).map_or(1, |b| b.max_regs);
-    if old_max >= 255 { return None; }
-    let slot = old_max.max(240);
+    let fixed = iter::reserve_eval_slots(vm, frame)?;
     let scope = ensure_dynamic_scope(vm, frame_index)?;
-    let body = vm.chunks.get_mut(frame.chunk).and_then(|e| e.as_resident_mut())?;
-    body.max_regs = slot + 1;
-    let index = frame.reg_base as usize + usize::from(slot);
-    if vm.regs.len() <= index { vm.regs.resize(index + 1, Value::UNDEFINED); } else { vm.regs[index] = Value::UNDEFINED; }
+    let names = vm.heap.dicts.get_raw(vm.heap.header(scope).aux)?;
+    let slot = (fixed.max(240)..255).find(|&slot| names.iter().all(|e| e.value.as_i32() != Some(i32::from(slot))))?;
+    let top = call::caller_top(vm, frame);
+    if vm.regs.len() < top { vm.regs.resize(top, Value::UNDEFINED); }
+    vm.regs[frame.reg_base as usize + usize::from(slot)] = Value::UNDEFINED;
     scope_set(vm, scope, atom, Value::from_i32(i32::from(slot)));
     Some(slot as u8)
 }

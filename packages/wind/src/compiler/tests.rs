@@ -8,6 +8,7 @@ mod arrow_arguments;
 mod assignment_aliasing;
 mod boa_cases;
 mod completion;
+mod eval_slots;
 mod features;
 mod super_home;
 mod updates;

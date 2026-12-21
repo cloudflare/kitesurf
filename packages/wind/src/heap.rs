@@ -852,6 +852,9 @@ impl Heap {
                     for &value in &generator.saved {
                         visit(value);
                     }
+                    if let Some(scope) = generator.eval_scope {
+                        visit(Value::from_object(scope));
+                    }
                 }
             }
             _ => {}

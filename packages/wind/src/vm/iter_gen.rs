@@ -387,6 +387,22 @@ fn build_prologue_chunk(
     Ok(vm.chunks.push(chunk))
 }
 
+/// Reserves eval slots for `frame` and returns its static register count. Generator parameters
+/// run in a copy of the chunk, so the original that resumes the body has to match it.
+pub(crate) fn reserve_eval_slots(vm: &mut Vm, frame: CallFrame) -> Option<u16> {
+    let payload = vm.heap.header(frame.closure).payload as u32;
+    let own = vm.heap.closures.get_raw(payload)?.chunk?;
+    let mut fixed = None;
+    for chunk in [own, frame.chunk] {
+        fixed = vm
+            .chunks
+            .get_mut(chunk)?
+            .as_resident_mut()?
+            .reserve_eval_slots();
+    }
+    fixed
+}
+
 fn chunk_id_from_value(value: Value) -> Option<ChunkId> {
     let raw = u32::try_from(value.as_i32()?).ok()?;
     core::num::NonZeroU32::new(raw).map(ChunkId::new)

@@ -341,7 +341,8 @@ pub(crate) fn iter_next_register(
 #[path = "iter_gen.rs"]
 mod iter_gen;
 pub(crate) use iter_gen::{
-    array_from_values, collect_window_values, spread_arguments, template_concat_values,
+    array_from_values, collect_window_values, reserve_eval_slots, spread_arguments,
+    template_concat_values,
 };
 
 #[rustfmt::skip] mod gen_impl {
@@ -450,11 +451,7 @@ fn create_generator(vm: &mut Vm, closure: ObjectId, argc: u16, meta: GenMeta, st
     let mut header = ObjHeader::new(ObjectKind::Generator); header.shape = ShapeId::EMPTY; header.proto = proto_override.or(vm.intrinsics.object_proto);
     let id = vm.rooted_alloc_object(SlabClass::Class3, header);
     let value = Value::from_object(id); vm.root_temp(value);
-    let gen_raw = vm.heap.generators.alloc_raw(GeneratorData {
-        state,
-        saved,
-        saved_upvalues: Vec::new(),
-    });
+    let gen_raw = vm.heap.generators.alloc_raw(GeneratorData { state, saved, ..GeneratorData::default() });
     let mut patched = vm.heap.header(id); patched.payload = u64::from(gen_raw); vm.heap.set_header(id, &patched);
     vm.exit_roots(base); Ok(value)
 }
