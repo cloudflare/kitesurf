@@ -692,7 +692,15 @@ fn inline_line_rect_local(
 ) -> Option<PhysicalRect> {
     let items = tree.line_items(line);
     let mut bounds = None;
-    let mut decorations: Vec<(f32, f32)> = Vec::new();
+    // Inline decorations already carry the span's border box. Overlapping text
+    // can belong to another element and its line height can exceed that box.
+    let run_rect = |x, y, advance, vertical| {
+        if vertical {
+            physical_rect(x, y, line.rect.width, advance)
+        } else {
+            physical_rect(x, y, advance, line.rect.height)
+        }
+    };
     for item in items {
         match item {
             LineItem::TextRun {
@@ -700,14 +708,11 @@ fn inline_line_rect_local(
                 x,
                 y,
                 width,
+                is_vertical,
                 ..
             } if *nid == node => {
-                bounds = union_physical(bounds.into_iter().chain([physical_rect(
-                    *x,
-                    *y,
-                    *width,
-                    line.rect.height,
-                )]));
+                let rect = run_rect(*x, *y, *width, *is_vertical);
+                bounds = union_physical(bounds.into_iter().chain([rect]));
             }
             LineItem::InlineBoxDecoration {
                 node_id: Some(nid),
@@ -715,7 +720,6 @@ fn inline_line_rect_local(
                 ..
             } if *nid == node => {
                 bounds = union_physical(bounds.into_iter().chain([*local]));
-                decorations.push((local.x, local.x + local.width));
             }
             LineItem::AtomicBox { fragment_id, x, y }
                 if tree.get(*fragment_id).and_then(|f| f.node_id) == Some(node) =>
@@ -730,32 +734,6 @@ fn inline_line_rect_local(
                 );
             }
             _ => {}
-        }
-    }
-    for item in items {
-        let LineItem::TextRun {
-            node_id: Some(nid),
-            x,
-            y,
-            width,
-            ..
-        } = item
-        else {
-            continue;
-        };
-        if *nid == node {
-            continue;
-        }
-        let overlaps = decorations
-            .iter()
-            .any(|(dx0, dx1)| *x < *dx1 && *x + *width > *dx0);
-        if overlaps {
-            bounds = union_physical(bounds.into_iter().chain([physical_rect(
-                *x,
-                *y,
-                *width,
-                line.rect.height,
-            )]));
         }
     }
     bounds
