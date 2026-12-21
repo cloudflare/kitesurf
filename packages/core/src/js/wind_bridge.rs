@@ -86,10 +86,17 @@ pub trait V8HostCallbacks {
         &mut self,
         vm: &mut Vm,
         slot: u32,
+        recv: Value,
         key_id: u32,
     ) -> Result<(Value, HostPropInfo), JsError>;
     /// Reads a V8 property with a runtime key value and no lease.
-    fn get_prop_value(&mut self, vm: &mut Vm, slot: u32, key: Value) -> Result<Value, JsError>;
+    fn get_prop_value(
+        &mut self,
+        vm: &mut Vm,
+        slot: u32,
+        recv: Value,
+        key: Value,
+    ) -> Result<Value, JsError>;
     /// Writes a named V8 property.
     fn set_prop(
         &mut self,
@@ -136,7 +143,7 @@ pub trait V8HostCallbacks {
         recv: Value,
         args: &[Value],
     ) -> Result<Value, JsError> {
-        let (callee, info) = self.get_prop(vm, slot, key_id)?;
+        let (callee, info) = self.get_prop(vm, slot, recv, key_id)?;
         if info.is_fn && info.fn_slot != 0 {
             return self.call(vm, info.fn_slot, recv, args);
         }
@@ -319,32 +326,26 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             active_leases: false,
         }
     }
-
     /// Returns the published linear-memory metadata.
     pub fn linear(&self) -> &LinearMem {
         &self.linear
     }
-
     /// Returns the published linear-memory metadata mutably.
     pub fn linear_mut(&mut self) -> &mut LinearMem {
         &mut self.linear
     }
-
     /// Refreshes published linear-memory metadata from `vm`.
     pub fn sync_linear(&mut self, vm: &Vm) {
         self.linear.sync(vm);
     }
-
     /// Returns the backend for host-side conversion or test inspection.
     pub fn backend(&self) -> &B {
         &self.backend
     }
-
     /// Returns the backend mutably for host-side conversion.
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
     }
-
     /// Invalidates leases and flushes dirty writes when V8 code may have run.
     pub fn v8_entry(&mut self, vm: &mut Vm) -> Result<(), JsError> {
         let pending = self.dirty_leases
@@ -361,7 +362,6 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         self.invalidate_leases();
         Ok(())
     }
-
     /// Flushes dirty wind-to-V8 property writes before returning to V8.
     pub fn v8_exit(&mut self, vm: &mut Vm) -> Result<(), JsError> {
         self.flush_linear_elements(vm)?;
@@ -371,7 +371,6 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         self.invalidate_leases();
         Ok(())
     }
-
     fn flush_linear_elements(&mut self, vm: &mut Vm) -> Result<(), JsError> {
         let dirty = self.linear.take_dirty_mirrors();
         for (obj_id, values) in dirty {
@@ -589,10 +588,11 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         &mut self,
         vm: &mut Vm,
         handle: HostHandle,
+        recv: Value,
         key: Value,
     ) -> Result<Value, JsError> {
         self.flush_dirty_leases(vm)?;
-        let result = self.backend.get_prop_value(vm, handle.raw(), key);
+        let result = self.backend.get_prop_value(vm, handle.raw(), recv, key);
         self.finish_v8(vm, result)
     }
 }
@@ -602,11 +602,11 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         &mut self,
         vm: &mut Vm,
         h: HostHandle,
-        _recv: Value,
+        recv: Value,
         key: Atom,
     ) -> Result<Value, JsError> {
         if let Some(sym) = key.symbol_id() {
-            return self.dynamic_get(vm, h, Value::from_symbol(sym));
+            return self.dynamic_get(vm, h, recv, Value::from_symbol(sym));
         }
         let Some(key_id) = self.key_id_for(vm, key) else {
             return Ok(Value::UNDEFINED);
@@ -623,7 +623,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
             self.leases.remove(slot, key_id, epoch);
         }
         self.flush_dirty_leases(vm)?;
-        let result = self.backend.get_prop(vm, slot, key_id);
+        let result = self.backend.get_prop(vm, slot, recv, key_id);
         let (value, info) = result?;
         if info.ran_js {
             let _ = self.flush_linear_elements(vm);
@@ -741,7 +741,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         }
         let result = match self.dom.lookup(h.raw(), key_id, self.epoch) {
             Some(fn_slot) => self.backend.call(vm, fn_slot, recv, args),
-            None => match self.backend.get_prop(vm, h.raw(), key_id) {
+            None => match self.backend.get_prop(vm, h.raw(), recv, key_id) {
                 Err(error) => return Some(self.finish_v8(vm, Err(error))),
                 Ok((_, info)) if info.is_fn && info.fn_slot != 0 => {
                     self.backend.call(vm, info.fn_slot, recv, args)
@@ -789,10 +789,10 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         &mut self,
         vm: &mut Vm,
         h: HostHandle,
-        _recv: Value,
+        recv: Value,
         key: Value,
     ) -> Result<Value, JsError> {
-        self.dynamic_get(vm, h, key)
+        self.dynamic_get(vm, h, recv, key)
     }
 
     fn host_has_prop(&mut self, vm: &mut Vm, h: HostHandle, key: Value) -> Result<bool, JsError> {

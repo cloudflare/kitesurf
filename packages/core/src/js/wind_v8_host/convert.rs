@@ -14,9 +14,15 @@ use wind::value::{ObjectId, StringId, SymbolId, Value};
 use wind::vm::{Vm, get_element, get_property, set_element};
 
 use super::backend::V8Host;
-use super::handles::{wind_error_intrinsic, SharedRef, V8_ERROR_NAMES};
+use super::handles::{SharedRef, V8_ERROR_NAMES, wind_error_intrinsic};
 use super::proxy_traps;
 use crate::js::wind_bridge::WindBridgeHost;
+
+#[path = "convert_helpers.rs"]
+mod helpers;
+
+pub(super) use helpers::closure_declared_length;
+use helpers::{attach_host_proto, js_has_surrogates, wind_string_lossy};
 
 const MAX_DEPTH: u32 = 32;
 const UTF16_CHUNK_UNITS: usize = 8192;
@@ -258,11 +264,17 @@ pub(crate) fn host_object_value(
             && header.kind == wind::heap::ObjectKind::Host
             && header.host_handle().raw() == raw
         {
+            if !callable && header.proto.is_none() {
+                attach_host_proto(vm, shared, value, id);
+            }
             return Value::from_object(id);
         }
     }
     let wrapper = vm.alloc_host_object(HostHandle::new(raw), callable);
     if let Some(id) = wrapper.as_object() {
+        if !callable {
+            attach_host_proto(vm, shared, value, id);
+        }
         shared.borrow_mut().wind_objs.insert(raw, id);
     }
     wrapper
@@ -453,11 +465,6 @@ impl V8TypedArray {
     }
 }
 
-fn wind_string_lossy(vm: &Vm, value: Value) -> Option<String> {
-    let id = value.as_string()?;
-    Some(String::from_utf16_lossy(&vm.heap.string_code_units(id)))
-}
-
 fn wind_typed_array_kind(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -488,17 +495,6 @@ fn wind_uint8_to_v8(
     };
     let length = u32::try_from(bytes.len() / kind.elem_size()).ok()?;
     Some(kind.view(&buffer_js, length))
-}
-
-fn js_has_surrogates(value: &JsValue) -> bool {
-    let regexp = js_sys::RegExp::new(r"[\uD800-\uDFFF]", "");
-    let Ok(test) = Reflect::get(&regexp, &JsValue::from_str("test")) else {
-        return true;
-    };
-    let Ok(test) = test.dyn_into::<js_sys::Function>() else {
-        return true;
-    };
-    Reflect::apply(&test, &regexp, &Array::of1(value)).map_or(true, |found| found.is_truthy())
 }
 
 pub(crate) fn v8_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value {
@@ -822,12 +818,19 @@ fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue, receiver: &JsV
         let key_wind = key_to_wind(vm, &mut host, shared, key);
         let receiver_wind = v8_to_wind_in(vm, &mut host, shared, receiver, 0);
         ensure_closure_meta(vm, &mut host, value, key, key_wind);
-        let out = if receiver_wind.to_bits() == value.to_bits() {
+        let mut out = if receiver_wind.to_bits() == value.to_bits() {
             get_element(vm, &mut host, value, key_wind).unwrap_or(Value::UNDEFINED)
         } else {
             proxy_traps::reflect_call(vm, &mut host, "get", &[value, key_wind, receiver_wind])
                 .unwrap_or(Value::UNDEFINED)
         };
+        if key.as_string().as_deref() == Some("length") {
+            if let Some(observed) = out.as_f64() {
+                if let Some(length) = closure_declared_length(vm, &mut host, value, observed) {
+                    out = Value::from_number(length);
+                }
+            }
+        }
         if constructor_key {
             if let Some(intrinsic) = v8_intrinsic_constructor(vm, out) {
                 return intrinsic;

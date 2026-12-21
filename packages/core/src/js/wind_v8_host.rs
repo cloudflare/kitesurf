@@ -23,6 +23,8 @@ mod dom;
 mod modules;
 #[path = "wind_v8_host/error.rs"]
 mod error;
+#[path = "wind_v8_host/cc.rs"]
+mod cc;
 #[path = "wind_v8_host/runtime.rs"]
 mod runtime;
 

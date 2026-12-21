@@ -39,20 +39,10 @@ struct FrameRealm {
     realm: RealmHandle,
 }
 
-#[derive(Default)]
-struct CycleState {
-    runs: u64,
-    dead: u64,
-    skipped: u64,
-    last_alloc: Option<u64>,
-    last_ms: f64,
-}
-
 pub(crate) struct V8Runtime {
     page: RealmHandle,
     frames: HashMap<String, FrameRealm>,
     store: StoreBridge,
-    cycle: CycleState,
 }
 
 /// Removes Wind's shadowing `queueMicrotask` binding so the V8 global resolves it.
@@ -80,8 +70,14 @@ impl V8Runtime {
             page,
             frames: HashMap::new(),
             store: StoreBridge::default(),
-            cycle: CycleState::default(),
         })
+    }
+
+    fn realm_handles(&self) -> Vec<RealmHandle> {
+        let mut handles = Vec::with_capacity(1 + self.frames.len());
+        handles.push(self.page.clone());
+        handles.extend(self.frames.values().map(|frame| frame.realm.clone()));
+        handles
     }
 
     fn ensure_frame_handle(
@@ -157,14 +153,6 @@ fn read_realm<T>(handle: &RealmHandle, fallback: T, run: impl FnOnce(&Vm) -> T) 
     run(lease.vm_ref())
 }
 
-fn total_alloc_count(runtime: &V8Runtime) -> u64 {
-    let mut total = read_realm(&runtime.page, 0, |vm| vm.heap.alloc_count());
-    for frame in runtime.frames.values() {
-        total += read_realm(&frame.realm, 0, |vm| vm.heap.alloc_count());
-    }
-    total
-}
-
 fn total_live_bytes(runtime: &V8Runtime) -> usize {
     let mut total = read_realm(&runtime.page, 0, |vm| vm.heap.live_bytes());
     for frame in runtime.frames.values() {
@@ -227,6 +215,10 @@ fn with_booted_runtime<T>(run: impl FnOnce(&mut V8Runtime) -> T) -> Option<T> {
         let runtime = slot.as_mut()?;
         Some(run(runtime))
     })
+}
+
+pub(super) fn cycle_handles() -> Option<Vec<RealmHandle>> {
+    with_booted_runtime(|runtime| runtime.realm_handles())
 }
 
 pub(crate) fn fire_rejection(
@@ -610,38 +602,11 @@ pub(crate) fn spawn_call_cdp(
 }
 
 pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
-    with_booted_runtime(|runtime| {
-        if idle_skip {
-            let live = total_live_bytes(runtime);
-            let threshold = total_threshold(runtime);
-            if live < threshold || runtime.cycle.last_alloc == Some(total_alloc_count(runtime)) {
-                runtime.cycle.skipped += 1;
-                return 0.0;
-            }
-        }
-        let started = js_sys::Date::now();
-        let swept = collect_all(runtime) as u64;
-        runtime.cycle.runs += 1;
-        runtime.cycle.dead += swept;
-        runtime.cycle.last_alloc = Some(total_alloc_count(runtime));
-        let elapsed = (js_sys::Date::now() - started).max(0.0);
-        runtime.cycle.last_ms = elapsed;
-        elapsed
-    })
-    .unwrap_or(0.0)
+    super::cc::cycle_collect(idle_skip)
 }
 
 pub(crate) fn cycle_stats() -> String {
-    with_booted_runtime(|runtime| {
-        let cycle = &runtime.cycle;
-        format!(
-            "{{\"ccRuns\":{},\"ccGrayPins\":0,\"ccWeakV8\":0,\"ccDeadV8\":{},\"ccWeakened\":0,\"ccRevoked\":0,\"ccDeadReads\":0,\"ccLastMs\":{},\"ccSkipped\":{},\"ccCarried\":0}}",
-            cycle.runs, cycle.dead, cycle.last_ms, cycle.skipped
-        )
-    })
-    .unwrap_or_else(|| {
-        "{\"ccRuns\":0,\"ccGrayPins\":0,\"ccWeakV8\":0,\"ccDeadV8\":0,\"ccWeakened\":0,\"ccRevoked\":0,\"ccDeadReads\":0,\"ccLastMs\":0,\"ccSkipped\":0,\"ccCarried\":0}".to_owned()
-    })
+    super::cc::cycle_stats()
 }
 
 pub(crate) fn force_collect() -> String {

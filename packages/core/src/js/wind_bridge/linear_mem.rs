@@ -369,6 +369,7 @@ mod tests {
             &mut self,
             _vm: &mut Vm,
             _slot: u32,
+            _recv: Value,
             _key_id: u32,
         ) -> Result<(Value, HostPropInfo), JsError> {
             self.gets.set(self.gets.get() + 1);
@@ -387,6 +388,7 @@ mod tests {
             &mut self,
             _vm: &mut Vm,
             _slot: u32,
+            _recv: Value,
             _key: Value,
         ) -> Result<Value, JsError> {
             Ok(Value::from_number(self.value.get()))
