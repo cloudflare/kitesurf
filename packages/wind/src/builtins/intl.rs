@@ -198,6 +198,9 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
         let chunk = bound_chunk(vm);
         let bound = alloc_bound_closure(vm, chunk, [target, bound_this, helper])?; vm.root_temp(bound);
         if let Some(bound_id) = bound.as_object() {
+            let mut header = vm.heap.header(bound_id);
+            header.flags = (header.flags & !FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+            vm.heap.set_header(bound_id, &header);
             let length_atom = vm.atoms.intern("length");
             let _ = define_data(vm, bound_id, length_atom, Value::from_i32(length as i32), PropertyFlags::CONFIGURABLE);
             let name_atom = vm.atoms.intern("name"); let name_value = sval(vm, name); vm.root_temp(name_value);
