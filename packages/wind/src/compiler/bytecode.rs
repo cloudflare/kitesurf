@@ -71,12 +71,13 @@ pub enum Opcode {
     // An update must write through the same reference even if key coercion has side effects.
     // Unlike GetElem, this instruction owns the key temporary and can replace its value.
     GetElemRef = 54,
-    Invalid = 55,
+    DefinePropIc = 55,
+    Invalid = 56,
 }
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 56;
+    pub const COUNT: usize = 57;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -137,6 +138,7 @@ impl Opcode {
             52 => Self::UpdateNumeric,
             53 => Self::UpdateNumericJmp,
             54 => Self::GetElemRef,
+            55 => Self::DefinePropIc,
             _ => Self::Invalid,
         }
     }

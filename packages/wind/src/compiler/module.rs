@@ -630,9 +630,11 @@ impl<'a> Compiler<'a> {
     fn emit_object_prop(&mut self, obj: u8, prop_id: PropId, span: Span) -> Result<(), JsError> {
         let prop = &self.arena.props[prop_id.0 as usize];
         match prop {
-            PropAst::Init { key, value, .. } => {
-                self.emit_define_prop_value(obj, *key, *value, span)
-            }
+            PropAst::Init {
+                key,
+                value,
+                shorthand,
+            } => self.emit_define_prop_value(obj, *key, *value, *shorthand, span),
             PropAst::Method { key, kind, func } => {
                 let mark = self.temp_mark();
                 let value_reg = self.alloc_temp(span)?;
@@ -654,14 +656,7 @@ impl<'a> Compiler<'a> {
                 let mark = self.temp_mark();
                 let value_reg = self.alloc_temp(span)?;
                 self.compile_expr_to(*init, value_reg)?;
-                let ic = self.ic_slot(*name);
-                let result = match ic {
-                    Some(slot) => {
-                        self.emit_abc(Opcode::SetPropIc, obj, value_reg, slot, span);
-                        Ok(())
-                    }
-                    None => self.emit_set_prop_dynamic(obj, value_reg, *name, span),
-                };
+                let result = self.emit_literal_data(obj, value_reg, *name, span);
                 self.free_temps(mark);
                 result
             }
@@ -683,11 +678,29 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    fn emit_literal_data(
+        &mut self,
+        obj: u8,
+        value: u8,
+        atom: Atom,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if let Some(slot) = self.ctx_mut().literal_ic_slot(atom) {
+            self.emit_abc(Opcode::DefinePropIc, obj, value, slot, span);
+            return Ok(());
+        }
+        let idx = self.chunk_atom_idx(atom)?;
+        let payload = u32::from(obj) | (u32::from(value) << 8) | (u32::from(idx) << 16);
+        self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
+        Ok(())
+    }
+
     fn emit_define_prop_value(
         &mut self,
         obj: u8,
         key: PropKey,
         value: ExprId,
+        shorthand: bool,
         span: Span,
     ) -> Result<(), JsError> {
         if let PropKey::Computed(key_expr) = key {
@@ -714,12 +727,13 @@ impl<'a> Compiler<'a> {
                 tmp
             }
         };
-        let result = match self.ic_slot(atom) {
-            Some(slot) => {
-                self.emit_abc(Opcode::SetPropIc, obj, value_reg, slot, span);
-                Ok(())
-            }
-            None => self.emit_set_prop_dynamic(obj, value_reg, atom, span),
+        let result = if !shorthand && self.atoms.resolve(atom) == Some("__proto__") {
+            let scratch = self.alloc_temp(span)?;
+            let payload = u32::from(obj) | (u32::from(value_reg) << 8);
+            self.emit_ext(ExtOp::SetProto, u16::from(scratch), payload, span);
+            Ok(())
+        } else {
+            self.emit_literal_data(obj, value_reg, atom, span)
         };
         self.free_temps(mark);
         result
@@ -754,19 +768,13 @@ impl<'a> Compiler<'a> {
         let atom = self
             .prop_key_atom(key)?
             .ok_or_else(|| JsError::new(crate::error::ErrorKind::InternalError, "computed key"))?;
-        let atom_idx = self.chunk_atom_idx(atom)?;
-        let payload = obj as u32 | ((value_reg as u32) << 8) | ((atom_idx as u32) << 16);
-        if (kind == MethodKind::Method || kind == MethodKind::Constructor)
-            && let Some(slot) = self.ic_slot(atom)
-        {
-            self.emit_abc(Opcode::SetPropIc, obj, value_reg, slot, span);
-            return Ok(());
-        }
         let op = match kind {
             MethodKind::Get => ExtOp::DefineGetter,
             MethodKind::Set => ExtOp::DefineSetter,
-            _ => ExtOp::DefineDataProp,
+            _ => return self.emit_literal_data(obj, value_reg, atom, span),
         };
+        let atom_idx = self.chunk_atom_idx(atom)?;
+        let payload = obj as u32 | ((value_reg as u32) << 8) | ((atom_idx as u32) << 16);
         self.emit_ext(op, 0, payload, span);
         Ok(())
     }

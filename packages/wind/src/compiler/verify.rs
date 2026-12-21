@@ -512,7 +512,7 @@ fn verify_instruction(
             let target = (pc as i64) + 1 + i64::from(decode_imm8(word));
             jumps.push((pc, target));
         }
-        Opcode::GetPropIc | Opcode::SetPropIc => {
+        Opcode::GetPropIc | Opcode::SetPropIc | Opcode::DefinePropIc => {
             check_reg2(a, b, max)?;
             check_index(u32::from(c), body.ics.len(), "ic")?;
         }

@@ -100,6 +100,24 @@ const SMALL_MAP_LIMIT: usize = 8;
 const CODE_HINT: usize = 24;
 
 impl FuncCtx {
+    // A literal transition may shadow an inherited setter. Assignment must never
+    // borrow that cache, even after the byte-sized slot table fills up.
+    pub(crate) fn literal_ic_slot(&mut self, atom: Atom) -> Option<u8> {
+        let slot = u8::try_from(self.ics.len()).ok()?;
+        self.ics.push(InlineCache {
+            slot_or_pic: u32::MAX,
+            ..InlineCache::new(atom)
+        });
+        Some(slot)
+    }
+
+    pub(crate) fn shared_ic_slot(&self, atom: Atom) -> Option<u8> {
+        self.ics
+            .iter()
+            .position(|ic| ic.atom == atom && ic.slot_or_pic != u32::MAX)
+            .map(|idx| idx as u8)
+    }
+
     fn new(parent: Option<usize>, strict: bool, is_arrow: bool, name: Atom) -> Self {
         let _ = is_arrow;
         Self {
@@ -582,8 +600,7 @@ impl<'a> Compiler<'a> {
             f.ics.push(InlineCache::new(atom));
             return Some(idx);
         }
-        let existing = f.ics.iter().position(|ic| ic.atom == atom);
-        existing.map(|idx| idx as u8)
+        f.shared_ic_slot(atom)
     }
 
     /// Returns a string constant value for dynamic property fallbacks.

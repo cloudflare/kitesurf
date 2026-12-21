@@ -298,10 +298,7 @@ impl<'a> SinglePass<'a> {
             f.ics.push(InlineCache::new(atom));
             return Some(idx);
         }
-        f.ics
-            .iter()
-            .position(|ic| ic.atom == atom)
-            .map(|idx| idx as u8)
+        f.shared_ic_slot(atom)
     }
 
     pub(super) fn push_child_chunk(&mut self, parent: usize, child: ChunkId) -> R<u16> {
