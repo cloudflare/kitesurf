@@ -18,6 +18,7 @@ use super::dispatch_cold::{
     fast_read_upval, fast_return, fast_set_elem, fast_sub, fast_write_upval, mod_op,
     own_inline_get, strict_eq_fast,
 };
+use super::fast_ops::loose_eq_fast;
 use super::ic::{fast_get_other, fast_set_prop};
 use super::{CallOutcome, OpResult, ReturnOutcome, RunStep, Vm};
 
@@ -961,6 +962,12 @@ impl Vm {
                             let left = pin.reg(reg_base + usize::from(payload as u8));
                             let right = pin.reg(reg_base + usize::from((payload >> 8) as u8));
                             Some(ext_strict_not_eq(self, left, right))
+                        }
+                        op if op == ExtOp::Eq as u8 || op == ExtOp::NotEq as u8 => {
+                            let left = pin.reg(reg_base + usize::from(payload as u8));
+                            let right = pin.reg(reg_base + usize::from((payload >> 8) as u8));
+                            loose_eq_fast(self, left, right)
+                                .map(|equal| equal == (op == ExtOp::Eq as u8))
                         }
                         _ => None,
                     } {
