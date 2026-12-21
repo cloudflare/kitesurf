@@ -192,16 +192,6 @@ pub(crate) fn to_int32_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> R
     Ok(modulo as u32 as i32)
 }
 
-/// Converts `value` to a signed 32-bit integer using the default host.
-pub(crate) fn to_int32(vm: &mut Vm, value: Value) -> Res<i32> {
-    to_int32_with_host(vm, &mut crate::DefaultHost, value)
-}
-
-/// Converts `value` to a string value using the default host.
-pub(crate) fn to_string_value(vm: &mut Vm, value: Value) -> Res<Value> {
-    to_string_value_with_host(vm, &mut crate::DefaultHost, value)
-}
-
 /// Converts `value` to a string value, interning the result.
 pub(crate) fn to_string_value_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<Value> {
     if value.is_string() {

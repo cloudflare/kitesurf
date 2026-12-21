@@ -7,11 +7,12 @@
 use num_bigint::BigInt;
 
 use super::object::{define_data, is_callable};
-use super::symbol::{SYMBOL_TO_PRIMITIVE, SYMBOL_TO_STRING_TAG};
+use super::convert::to_primitive;
+use super::symbol::SYMBOL_TO_STRING_TAG;
 use super::typed_array_ops::TypedArrayKind;
 use super::{
-    FALSE, R, TRUE, arg, bigint_ops, err, fresh_object, number_ops, set_prop, sval, to_bool,
-    to_num, with_roots,
+    FALSE, Host, R, TRUE, arg, bigint_ops, err, fresh_object, number_ops, set_prop, sval, to_bool,
+    to_num_with_host, with_roots,
 };
 use crate::atom::Atom;
 use crate::error::ErrorKind;
@@ -150,11 +151,11 @@ fn require_shared(target: &Target) -> R<()> {
     Err(type_error("Atomics wait requires a SharedArrayBuffer"))
 }
 
-fn access_index(vm: &mut Vm, target: &Target, value: Value) -> R<usize> {
+fn access_index(vm: &mut Vm, host: Host<'_>, target: &Target, value: Value) -> R<usize> {
     let number = if let Some(int) = value.as_i32() {
         f64::from(int)
     } else {
-        to_num(vm, value)?
+        to_num_with_host(vm, host, value)?
     };
     let trunc = if number.is_nan() { 0.0 } else { number.trunc() };
     if !trunc.is_finite() || !(0.0..=MAX_SAFE_INTEGER).contains(&trunc) {
@@ -248,48 +249,8 @@ fn low_bits(big: &BigInt) -> u64 {
         .unwrap_or(0)
 }
 
-fn to_primitive_number(vm: &mut Vm, value: Value) -> R<Value> {
-    if !value.is_object() {
-        return Ok(value);
-    }
-    let base = vm.enter_roots();
-    vm.root_temp(value);
-    let result = to_primitive_object_number(vm, value);
-    vm.exit_roots(base);
-    result
-}
-
-fn to_primitive_object_number(vm: &mut Vm, value: Value) -> R<Value> {
-    let mut host = crate::DefaultHost;
-    let exotic_key = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
-    let exotic = get_property(vm, &mut host, value, exotic_key)?;
-    if !exotic.is_nullish() {
-        if !is_callable(vm, exotic) {
-            return Err(type_error("toPrimitive is not a function"));
-        }
-        let hint = sval(vm, "number");
-        let result = vm.call_value(exotic, value, &[hint], &mut host)?;
-        if result.is_object() {
-            return Err(type_error("Cannot convert object to primitive value"));
-        }
-        return Ok(result);
-    }
-    for name in ["valueOf", "toString"] {
-        let atom = vm.atoms.intern(name);
-        let method = get_property(vm, &mut host, value, atom)?;
-        if !is_callable(vm, method) {
-            continue;
-        }
-        let result = vm.call_value(method, value, &[], &mut host)?;
-        if !result.is_object() {
-            return Ok(result);
-        }
-    }
-    Err(type_error("Cannot convert object to primitive value"))
-}
-
-fn to_bigint_primitive(vm: &mut Vm, value: Value) -> R<Value> {
-    let primitive = to_primitive_number(vm, value)?;
+fn to_bigint_primitive(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
+    let primitive = to_primitive(vm, host, value, false)?;
     if primitive.is_bigint() {
         return Ok(primitive);
     }
@@ -319,12 +280,12 @@ fn bigint_bits(vm: &Vm, value: Value) -> R<u64> {
     Ok(low_bits(big))
 }
 
-fn value_bits(vm: &mut Vm, kind: TypedArrayKind, value: Value) -> R<u64> {
+fn value_bits(vm: &mut Vm, host: Host<'_>, kind: TypedArrayKind, value: Value) -> R<u64> {
     if kind.is_bigint() {
-        let converted = to_bigint_primitive(vm, value)?;
+        let converted = to_bigint_primitive(vm, host, value)?;
         return Ok(bigint_bits(vm, converted)? & mask_for(kind));
     }
-    let number = to_num(vm, value)?;
+    let number = to_num_with_host(vm, host, value)?;
     let integer = number_ops::to_integer_or_infinity(number);
     let bits = u64::from(number_ops::to_int32(integer) as u32);
     Ok(bits & mask_for(kind))
@@ -354,43 +315,43 @@ fn apply_op(op: ModifyOp, old: u64, operand: u64, mask: u64) -> u64 {
 
 fn atomics_load(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
     let target = validate_target(vm, arg(args, 0), false)?;
-    let index = access_index(vm, &target, arg(args, 1))?;
+    let index = access_index(vm, host, &target, arg(args, 1))?;
     let raw = read_raw(vm, &target, index)?;
     element_value(vm, target.kind, raw)
 }
 
 fn atomics_store(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
     let target = validate_target(vm, arg(args, 0), false)?;
-    let index = access_index(vm, &target, arg(args, 1))?;
+    let index = access_index(vm, host, &target, arg(args, 1))?;
     let value = arg(args, 2);
     if target.kind.is_bigint() {
-        let converted = to_bigint_primitive(vm, value)?;
+        let converted = to_bigint_primitive(vm, host, value)?;
         let raw = bigint_bits(vm, converted)?;
         write_raw(vm, &target, index, raw)?;
         return Ok(converted);
     }
-    let number = to_num(vm, value)?;
+    let number = to_num_with_host(vm, host, value)?;
     let integer = number_ops::to_integer_or_infinity(number);
     let raw = u64::from(number_ops::to_int32(integer) as u32);
     write_raw(vm, &target, index, raw)?;
     Ok(Value::from_number(integer))
 }
 
-fn atomic_modify(vm: &mut Vm, args: &[Value], op: ModifyOp) -> R<Value> {
+fn atomic_modify(vm: &mut Vm, host: Host<'_>, args: &[Value], op: ModifyOp) -> R<Value> {
     let target = validate_target(vm, arg(args, 0), false)?;
-    let index = access_index(vm, &target, arg(args, 1))?;
+    let index = access_index(vm, host, &target, arg(args, 1))?;
     let mask = mask_for(target.kind);
-    let operand = value_bits(vm, target.kind, arg(args, 2))?;
+    let operand = value_bits(vm, host, target.kind, arg(args, 2))?;
     let old = read_raw(vm, &target, index)?;
     write_raw(vm, &target, index, apply_op(op, old, operand, mask))?;
     element_value(vm, target.kind, old)
@@ -401,11 +362,11 @@ macro_rules! atomics_modify {
         $(
             fn $native(
                 vm: &mut Vm,
-                _host: &mut dyn HostHooks<Vm>,
+                host: &mut dyn HostHooks<Vm>,
                 _this: Value,
                 args: &[Value],
             ) -> R<Value> {
-                atomic_modify(vm, args, ModifyOp::$op)
+                atomic_modify(vm, host, args, ModifyOp::$op)
             }
         )*
     };
@@ -422,14 +383,14 @@ atomics_modify! {
 
 fn atomics_compare_exchange(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
     let target = validate_target(vm, arg(args, 0), false)?;
-    let index = access_index(vm, &target, arg(args, 1))?;
-    let expected = value_bits(vm, target.kind, arg(args, 2))?;
-    let replacement = value_bits(vm, target.kind, arg(args, 3))?;
+    let index = access_index(vm, host, &target, arg(args, 1))?;
+    let expected = value_bits(vm, host, target.kind, arg(args, 2))?;
+    let replacement = value_bits(vm, host, target.kind, arg(args, 3))?;
     let old = read_raw(vm, &target, index)?;
     if old == expected {
         write_raw(vm, &target, index, replacement)?;
@@ -439,11 +400,11 @@ fn atomics_compare_exchange(
 
 fn atomics_is_lock_free(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let number = to_num(vm, arg(args, 0))?;
+    let number = to_num_with_host(vm, host, arg(args, 0))?;
     let size = number_ops::to_integer_or_infinity(number);
     let locked = matches!(size, 1.0 | 2.0 | 4.0 | 8.0);
     Ok(if locked { TRUE } else { FALSE })
@@ -456,12 +417,12 @@ struct WaitParams {
     timeout: f64,
 }
 
-fn prepare_wait(vm: &mut Vm, args: &[Value]) -> R<WaitParams> {
+fn prepare_wait(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<WaitParams> {
     let target = validate_target(vm, arg(args, 0), true)?;
     require_shared(&target)?;
-    let index = access_index(vm, &target, arg(args, 1))?;
-    let expected = value_bits(vm, target.kind, arg(args, 2))?;
-    let timeout_number = to_num(vm, arg(args, 3))?;
+    let index = access_index(vm, host, &target, arg(args, 1))?;
+    let expected = value_bits(vm, host, target.kind, arg(args, 2))?;
+    let timeout_number = to_num_with_host(vm, host, arg(args, 3))?;
     let timeout = if timeout_number.is_nan() {
         f64::INFINITY
     } else {
@@ -506,11 +467,11 @@ fn call_wait_helper(
 
 fn atomics_wait(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let wait = prepare_wait(vm, args)?;
+    let wait = prepare_wait(vm, host, args)?;
     let outcome = if wait.equal { "timed-out" } else { "not-equal" };
     Ok(sval(vm, outcome))
 }
@@ -550,7 +511,7 @@ fn atomics_wait_async(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let wait = prepare_wait(vm, args)?;
+    let wait = prepare_wait(vm, host, args)?;
     if !wait.equal {
         let value = sval(vm, "not-equal");
         return wait_async_result(vm, host, false, value);
@@ -566,11 +527,11 @@ fn atomics_wait_async(
     wait_async_result(vm, host, true, promise)
 }
 
-fn notify_count(vm: &mut Vm, value: Value) -> R<f64> {
+fn notify_count(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
     if value.is_undefined() {
         return Ok(f64::INFINITY);
     }
-    let number = to_num(vm, value)?;
+    let number = to_num_with_host(vm, host, value)?;
     Ok(number_ops::to_integer_or_infinity(number).max(0.0))
 }
 
@@ -581,8 +542,8 @@ fn atomics_notify(
     args: &[Value],
 ) -> R<Value> {
     let target = validate_target(vm, arg(args, 0), true)?;
-    let index = access_index(vm, &target, arg(args, 1))?;
-    let count = notify_count(vm, arg(args, 2))?;
+    let index = access_index(vm, host, &target, arg(args, 1))?;
+    let count = notify_count(vm, host, arg(args, 2))?;
     if !target.shared {
         return Ok(Value::from_i32(0));
     }
@@ -594,7 +555,7 @@ fn atomics_notify(
 
 fn atomics_pause(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -602,7 +563,7 @@ fn atomics_pause(
     if count.is_undefined() {
         return Ok(Value::UNDEFINED);
     }
-    let number = to_num(vm, count)?;
+    let number = to_num_with_host(vm, host, count)?;
     let value = number_ops::to_integer_or_infinity(number);
     if !(0.0..=MAX_SAFE_INTEGER).contains(&value) {
         return Err(range_error("Atomics.pause count is out of range"));

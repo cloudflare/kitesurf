@@ -790,7 +790,7 @@ mod runtime_tests {
     use crate::module::runtime::{ModuleRuntime, ModuleSource, ModuleSourceLoader};
     use crate::realm::Realm;
     use crate::value::Value;
-    use crate::vm::ops::to_string_value;
+    use crate::vm::ops::to_string_value_with_host;
     use crate::vm::{Vm, get_property, own_enumerable_keys, set_property};
     use rustc_hash::FxHashMap;
 
@@ -869,7 +869,8 @@ mod runtime_tests {
             .collect()
     }
     fn as_text(vm: &mut Vm, value: Value) -> String {
-        let text = to_string_value(vm, value).expect("string");
+        let mut host = crate::DefaultHost;
+        let text = to_string_value_with_host(vm, &mut host, value).expect("string");
         let id = text.as_string().expect("string value");
         vm.heap.strings.to_rust_string_lossy(id)
     }

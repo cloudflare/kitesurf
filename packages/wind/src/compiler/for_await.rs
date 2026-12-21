@@ -563,7 +563,8 @@ mod tests {
             .vm
             .eval_source(expr, &mut host)
             .unwrap_or_else(|e| panic!("{expr}: {e}"));
-        let text = crate::vm::ops::to_string_value(&mut realm.vm, val).expect("toString");
+        let text = crate::vm::ops::to_string_value_with_host(&mut realm.vm, &mut host, val);
+        let text = text.expect("toString");
         let id = text.as_string().expect("string");
         String::from_utf16_lossy(&realm.vm.heap.string_code_units(id))
     }

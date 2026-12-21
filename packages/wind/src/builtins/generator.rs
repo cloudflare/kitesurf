@@ -211,7 +211,7 @@ mod tests {
     fn eval_js(realm: &mut Realm, src: &str) -> R<String> {
         let mut host = crate::DefaultHost;
         let value = realm.vm.eval_source(src, &mut host)?;
-        let text = ops::to_string_value(&mut realm.vm, value)?;
+        let text = ops::to_string_value_with_host(&mut realm.vm, &mut host, value)?;
         let id = text
             .as_string()
             .ok_or_else(|| err(ErrorKind::TypeError, "no string"))?;
