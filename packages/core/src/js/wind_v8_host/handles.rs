@@ -257,7 +257,14 @@ impl Shared {
         let index = self
             .v8_errors
             .iter()
-            .position(|(pending, _)| pending == error)?;
+            .rposition(|(pending, _)| {
+                pending.kind == error.kind && pending.message == error.message
+            })
+            .or_else(|| {
+                self.v8_errors
+                    .iter()
+                    .rposition(|(pending, _)| pending.message == error.message)
+            })?;
         Some(self.v8_errors.remove(index).1)
     }
 

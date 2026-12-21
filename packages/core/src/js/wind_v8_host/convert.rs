@@ -76,7 +76,7 @@ fn fresh_v8_symbol(description: &str) -> JsValue {
         .and_then(|value| value.dyn_into::<js_sys::Function>().ok());
     if let Some(ctor) = ctor {
         let args = Array::of1(&JsValue::from_str(description));
-        if let Ok(symbol) = Reflect::construct(&ctor, &args) {
+        if let Ok(symbol) = Reflect::apply(&ctor, &JsValue::UNDEFINED, &args) {
             return symbol;
         }
     }

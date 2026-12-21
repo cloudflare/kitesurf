@@ -261,6 +261,11 @@ pub(super) fn proxy_gopd(shared: &SharedRef, target: &JsValue, key: &JsValue) ->
             .flatten();
         let Some(desc) = desc else {
             if let Some(shell) = target.dyn_ref::<Object>() {
+                let slot =
+                    Reflect::get_own_property_descriptor(shell, key).unwrap_or(JsValue::UNDEFINED);
+                if slot.is_object() && !desc_field(&slot, "configurable").is_truthy() {
+                    return slot;
+                }
                 prune_stale_shell_key(shell, key);
             }
             return JsValue::UNDEFINED;
