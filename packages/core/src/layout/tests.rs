@@ -15,6 +15,7 @@ mod counters_scope;
 mod cssom_view_geometry;
 mod display_none_release;
 mod float_cache_incremental;
+mod float_placement;
 mod float_relative_insets;
 mod float_with_trailing_comment;
 mod grid_baseline;

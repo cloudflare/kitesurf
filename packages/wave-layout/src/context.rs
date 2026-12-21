@@ -54,6 +54,10 @@ pub struct FloatExclusion {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExclusionSpace {
     floats: Vec<FloatExclusion>,
+    /// Floats from this index on sit in blocks whose top margins can still collapse and move them.
+    open_from: usize,
+    /// The collapsed margin the positions of those floats already count.
+    open_margin: f32,
 }
 
 impl ExclusionSpace {
@@ -72,6 +76,35 @@ impl ExclusionSpace {
     /// Record one float exclusion.
     pub fn add_float(&mut self, exclusion: FloatExclusion) {
         self.floats.push(exclusion);
+        self.open_from = self.floats.len();
+    }
+    /// Record a float that a later margin can still move, placed with `margin` counted.
+    pub fn add_open_float(&mut self, exclusion: FloatExclusion, margin: f32) {
+        self.move_open_floats(margin);
+        self.floats.push(exclusion);
+    }
+    /// Fix the open floats in place now that `margin` is final. Returns whether any moved.
+    pub fn settle(&mut self, margin: f32) -> bool {
+        let moved = self.open_from < self.floats.len() && margin != self.open_margin;
+        self.move_open_floats(margin);
+        self.open_from = self.floats.len();
+        moved
+    }
+    /// Whether clearing the given sides clears a float that is still open.
+    pub fn clears_open_float(&self, clear_left: bool, clear_right: bool) -> bool {
+        self.floats[self.open_from..]
+            .iter()
+            .any(|exclusion| match exclusion.side {
+                FloatBandSide::Left => clear_left,
+                FloatBandSide::Right => clear_right,
+            })
+    }
+    /// Move the open floats to where they sit if their block's top margin sums to `margin`.
+    pub fn move_open_floats(&mut self, margin: f32) {
+        for exclusion in &mut self.floats[self.open_from..] {
+            exclusion.rect.origin.block += margin - self.open_margin;
+        }
+        self.open_margin = margin;
     }
     /// Return the free inline band across `[block_start, block_start + block_size)`.
     pub fn available_band(
@@ -199,6 +232,9 @@ pub struct ConstraintSpace {
     pub quirks_mode: bool,
     pub fragmentainer_block_size: Option<f32>,
     pub fragmentainer_offset: f32,
+    /// Margins adjoining this box's top edge, its own included. `fragmentainer_offset` counts
+    /// their sum, so a block whose first child collapses through can correct it.
+    pub top_strut: MarginStrut,
     pub abs_block_y: f32,
     pub bfc_inline_offset: f32,
     pub bfc_container_inline: f32,
@@ -233,6 +269,7 @@ impl ConstraintSpace {
             quirks_mode,
             fragmentainer_block_size: None,
             fragmentainer_offset: 0.0,
+            top_strut: MarginStrut::default(),
             abs_block_y: 0.0,
             bfc_inline_offset: 0.0,
             bfc_container_inline: available.inline,
@@ -280,6 +317,8 @@ impl ConstraintSpace {
         let mut hasher = Fnv1a::new();
         self.write_common_constraints(&mut hasher);
         hasher.write_f32(self.fragmentainer_offset);
+        hasher.write_f32(self.top_strut.positive);
+        hasher.write_f32(self.top_strut.negative);
         hasher.write_f32(self.keep_inline_band.0);
         hasher.write_f32(self.keep_inline_band.1);
         self.write_keep_extent(&mut hasher);
@@ -317,6 +356,8 @@ impl ConstraintSpace {
         self.write_common_constraints(&mut hasher);
         hasher.write_option_f32(self.fragmentainer_block_size);
         hasher.write_f32(self.fragmentainer_offset);
+        hasher.write_f32(self.top_strut.positive);
+        hasher.write_f32(self.top_strut.negative);
         hasher.write_option_f32(self.used_inline);
         hasher.write_option_f32(self.used_block);
         hasher.write_subgrid(self.subgrid_cols.as_ref());

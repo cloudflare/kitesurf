@@ -320,6 +320,9 @@ mod inner {
             let y = if reverse_y { padding[0] } else { padding[2] };
             crate::fc::ScrollEnd::new(style, x, y)
         };
+        if !collapse_top && !establishes {
+            exclusions.settle(space.top_strut.sum());
+        }
         let mut walker = Walker {
             ctx, exclusions, space, content_inline, content_phys: provisional_phys,
             definite_content_block: explicit_content, child_pct_block,
@@ -329,6 +332,7 @@ mod inner {
             inline_line: None,
             container_frag: fragment_id, cursor: 0.0, pending: MarginStrut::default(),
             collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
+            open_strut: if collapse_top { space.top_strut } else { MarginStrut::default() },
             parent_margin_bottom: margin_block_end_initial,
             bfc_inline_offset, bfc_block_offset, bfc_container_inline,
             first_baseline: None, last_baseline: None,
@@ -456,6 +460,16 @@ mod inner {
         (fragment_id, intrinsic)
     }
 
+    /// How an in-flow child is laid out, resolved before the recursion.
+    struct InFlowPlan {
+        edges: ResolvedEdges,
+        space: ConstraintSpace,
+        /// Margins adjoining the child's top edge.
+        top_strut: MarginStrut,
+        avoid_floats: bool,
+        child_bfc: bool,
+    }
+
     struct Walker<'a, 'b> {
         ctx: &'a mut LayoutCtx<'b>, exclusions: &'a mut ExclusionSpace, space: &'a ConstraintSpace,
         content_inline: f32, content_phys: PhysicalSize, definite_content_block: Option<f32>, child_pct_block: Option<f32>,
@@ -464,6 +478,8 @@ mod inner {
         mode: WritingMode, dir: Direction, inline_line: Option<(f32, f32)>,
         container_frag: FragmentId, cursor: f32, pending: MarginStrut,
         collapse_top_open: bool, collapse_bottom_allowed: bool, collapsed_top: MarginStrut,
+        /// Margins already counted in `bfc_block_offset` while the top edge can still collapse.
+        open_strut: MarginStrut,
         parent_margin_bottom: f32,
         bfc_inline_offset: f32, bfc_block_offset: f32, bfc_container_inline: f32,
         first_baseline: Option<f32>, last_baseline: Option<f32>,
@@ -552,28 +568,35 @@ mod inner {
             }
         }
 
-        fn local_float_band(&self, start_block: f32, outer_inline: f32, outer_block: f32) -> (f32, f32, f32) {
+        /// Find where a box fits beside the floats, as its block position and local inline band.
+        /// `margins` may overlap floats, so each only counts where it reaches past them.
+        fn local_float_band(&self, start_block: f32, inline: f32, block: f32, margins: (f32, f32)) -> (f32, f32, f32) {
             let container = (self.bfc_inline_offset + self.content_inline).max(0.0);
             let max_end = self.exclusions.max_float_block_end();
             let mut at = self.bfc_block_offset + start_block;
             loop {
-                let (y, gs, ge) = self.exclusions.find_band_for_box(at, outer_inline, outer_block, container);
-                let local_start = (gs - self.bfc_inline_offset).clamp(0.0, self.content_inline);
-                let local_end = (ge - self.bfc_inline_offset).clamp(local_start, self.content_inline);
-                if local_end - local_start >= outer_inline - FIT_SLACK || outer_inline > self.content_inline || y >= max_end {
+                let (y, gs, ge) = self.exclusions.find_band_for_box(at, inline, block, container);
+                let (local_start, local_end) = self.margin_band(gs, ge, margins);
+                if local_end - local_start >= inline - FIT_SLACK || inline + margins.0 + margins.1 > self.content_inline || y >= max_end {
                     return (y, local_start, local_end);
                 }
                 let width = (ge - gs).max(0.0);
-                let (next_y, _, _) = self.exclusions.find_band_for_box(y + FIT_SLACK, width + FIT_SLACK, outer_block, container);
+                let (next_y, _, _) = self.exclusions.find_band_for_box(y + FIT_SLACK, width + FIT_SLACK, block, container);
                 if next_y <= y + FIT_SLACK {
-                    let (fallback, _, _) = self.exclusions.find_band_for_box(max_end, outer_inline, outer_block, container);
-                    let (fg_s, fg_e) = self.exclusions.available_band(fallback, outer_block, container);
-                    let fs = (fg_s - self.bfc_inline_offset).clamp(0.0, self.content_inline);
-                    let fe = (fg_e - self.bfc_inline_offset).clamp(fs, self.content_inline);
+                    let (fallback, _, _) = self.exclusions.find_band_for_box(max_end, inline, block, container);
+                    let (fg_s, fg_e) = self.exclusions.available_band(fallback, block, container);
+                    let (fs, fe) = self.margin_band(fg_s, fg_e, margins);
                     return (fallback, fs, fe);
                 }
                 at = next_y;
             }
+        }
+
+        /// The part of a formatting-context band inside this block and its child's inline margins.
+        fn margin_band(&self, start: f32, end: f32, margins: (f32, f32)) -> (f32, f32) {
+            let start = (start - self.bfc_inline_offset).clamp(0.0, self.content_inline).max(margins.0);
+            let end = (end - self.bfc_inline_offset).min(self.content_inline - margins.1);
+            (start, end.max(start))
         }
 
         fn layout_float(&mut self, child: BoxId, style: &BoxStyle) {
@@ -614,18 +637,26 @@ mod inner {
             let outer_block = (child_block + margins.block_start.unwrap_or(0.0) + margins.block_end.unwrap_or(0.0)).max(0.0);
             let inline_line = self.inline_line;
             let place_on_line = inline_line.is_some_and(|(_, used)| style.clear == ClearSide::None && self.exclusions.is_empty() && used + outer_inline <= self.content_inline + FIT_SLACK);
-            let mut start_block = if place_on_line { inline_line.map_or(self.cursor, |(top, _)| top) } else { self.cursor };
+            // While the top edge is open the pending margins move this block, not the float in it.
+            let open_strut = self.strut_before_child();
+            let top_shift = if self.collapse_top_open { open_strut.sum() - self.open_strut.sum() } else { 0.0 };
+            let flow_block = self.cursor + if self.collapse_top_open { top_shift } else { self.pending.sum() };
+            let mut start_block = if place_on_line { inline_line.map_or(flow_block, |(top, _)| top) } else { flow_block };
             let (clear_left, clear_right) = clear_flags(style.clear);
             if clear_left || clear_right {
                 start_block = self.exclusions.clearance_offset(clear_left, clear_right, self.bfc_block_offset + start_block) - self.bfc_block_offset;
             }
-            let (band_y_bfc, local_start, local_end) = self.local_float_band(start_block, outer_inline, outer_block);
-            let band_y = (band_y_bfc - self.bfc_block_offset).max(0.0);
+            let (band_y_bfc, local_start, local_end) = self.local_float_band(start_block, outer_inline, outer_block, (0.0, 0.0));
+            let band_y = (band_y_bfc - self.bfc_block_offset - top_shift).max(0.0);
             let side = if style.float == FloatSide::Right { FloatBandSide::Right } else { FloatBandSide::Left };
             let line_offset = if place_on_line { inline_line.map_or(0.0, |(_, used)| used) } else { 0.0 };
             let inline_pos = match side { FloatBandSide::Left => local_start.max(line_offset), FloatBandSide::Right => (local_end - outer_inline).max(local_start) };
             let rect = LogicalRect { origin: LogicalPoint { inline: self.bfc_inline_offset + inline_pos, block: band_y_bfc }, size: LogicalSize { inline: outer_inline, block: outer_block } };
-            self.exclusions.add_float(FloatExclusion { rect, side });
+            if self.collapse_top_open {
+                self.exclusions.add_open_float(FloatExclusion { rect, side }, open_strut.sum());
+            } else {
+                self.exclusions.add_float(FloatExclusion { rect, side });
+            }
             let (rel_x, rel_y) = relative_offset(style, self.content_inline, self.definite_content_block);
             let (rel_inline, rel_block) = physical_delta_to_logical(rel_x, rel_y, self.mode, self.dir);
             let inline_origin = inline_pos + margins.inline_start.unwrap_or(0.0);
@@ -666,15 +697,52 @@ mod inner {
         }
 
         fn layout_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind) {
+            let plan = self.plan_in_flow(child, style, kind);
+            let oof_mark = self.ctx.oof_candidates.len();
+            let (mut fragment, mut intrinsic) = layout_box_intrinsic(self.ctx, child, &plan.space, self.exclusions);
+            if self.collapse_top_open && kind == BoxKind::AnonymousBlock && self.settle_before_lines(style, fragment, &plan) {
+                self.ctx.oof_candidates.truncate(oof_mark);
+                (fragment, intrinsic) = layout_box_intrinsic(self.ctx, child, &plan.space, self.exclusions);
+            }
+            self.place_in_flow(child, style, kind, &plan, oof_mark, fragment, intrinsic);
+        }
+
+        /// Margins adjoining this block's top edge, without the ones of the child being placed.
+        fn strut_before_child(&self) -> MarginStrut {
+            let mut strut = self.open_strut;
+            strut.combine(self.pending);
+            strut
+        }
+
+        /// Lines close the block's top edge. Returns whether that moved floats the lines avoid.
+        #[inline(never)]
+        fn settle_before_lines(&mut self, style: &BoxStyle, fragment: FragmentId, plan: &InFlowPlan) -> bool {
+            let has_lines = self.ctx.fragments.get(fragment).is_some_and(|f| !is_self_collapsing(style, &f.border_rect, &plan.edges));
+            has_lines && self.exclusions.settle(plan.top_strut.sum())
+        }
+
+        /// Resolve the constraints an in-flow child is laid out with. Kept out of the recursive
+        /// frame, as is `place_in_flow`, so deep trees use less stack.
+        #[inline(never)]
+        fn plan_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind) -> InFlowPlan {
             let edges = resolve_edges(style, self.content_inline, self.mode, self.dir);
             let margin_block_start = edges.logical.margin.block_start.unwrap_or(0.0);
             let margin_inline_start = edges.logical.margin.inline_start.unwrap_or(0.0);
             let margin_inline_end = edges.logical.margin.inline_end.unwrap_or(0.0);
-            let base_pending = self.pending;
-            let mut provisional_pending = base_pending;
+            let mut provisional_pending = self.pending;
             provisional_pending.append(margin_block_start);
             let (clear_left, clear_right) = clear_flags(style.clear);
-            let provisional_top = self.cursor + provisional_pending.sum();
+            let mut top_strut = self.open_strut;
+            top_strut.combine(provisional_pending);
+            // Clearing a float at this block's top edge keeps the child's margin from moving it.
+            let clears_open = self.exclusions.clears_open_float(clear_left, clear_right);
+            let top_margin = if clears_open { self.strut_before_child() } else { top_strut };
+            let provisional_top = self.cursor + top_margin.sum() - self.open_strut.sum();
+            let child_bfc = establishes_bfc_ctx(self.ctx, child, style);
+            let avoid_floats = kind == BoxKind::Replaced || child_bfc;
+            if self.collapse_top_open && (avoid_floats || clear_left || clear_right) {
+                self.exclusions.move_open_floats(top_margin.sum());
+            }
             let provisional_border_top = if clear_left || clear_right {
                 self.exclusions.clearance_offset(clear_left, clear_right, self.bfc_block_offset + provisional_top) - self.bfc_block_offset
             } else {
@@ -682,22 +750,32 @@ mod inner {
             };
             let mut space = self.child_space(style);
             space.fragmentainer_offset = self.bfc_block_offset + provisional_border_top;
+            space.top_strut = if provisional_border_top > provisional_top { MarginStrut::default() } else { top_strut };
             space.bfc_inline_offset = self.bfc_inline_offset + margin_inline_start;
             space.bfc_container_inline = self.bfc_container_inline;
-            let child_bfc = establishes_bfc_ctx(self.ctx, child, style);
-            let avoid_floats = kind == BoxKind::Replaced || child_bfc;
             if child_bfc && style.writing_mode == self.mode && !self.exclusions.is_empty() {
-                let mb_top = self.cursor + base_pending.sum();
-                let (band_start, band_end) = self.exclusions.available_band(self.bfc_block_offset + mb_top, 1.0, self.bfc_container_inline);
-                let local_start = (band_start - self.bfc_inline_offset).clamp(0.0, self.content_inline);
-                let local_end = (band_end - self.bfc_inline_offset).clamp(local_start, self.content_inline);
-                let available = (local_end - local_start - margin_inline_start - margin_inline_end).max(0.0);
+                let (band_start, band_end) = self.exclusions.available_band(self.bfc_block_offset + provisional_border_top, 1.0, self.bfc_container_inline);
+                let (local_start, local_end) = self.margin_band(band_start, band_end, (margin_inline_start, margin_inline_end));
+                // The child subtracts its own margins from the available size.
+                let available = local_end - local_start + margin_inline_start + margin_inline_end;
                 space.available.inline = available;
                 space.fixed_inline = Some(available);
-                space.pct_inline = Some(available);
+                // An auto size fills the band; any other size still resolves against this block.
+                let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
+                if inline_style.is_auto() {
+                    space.pct_inline = Some(available);
+                }
             }
-            let oof_mark = self.ctx.oof_candidates.len();
-            let (fragment, intrinsic) = layout_box_intrinsic(self.ctx, child, &space, self.exclusions);
+            InFlowPlan { edges, space, top_strut, avoid_floats, child_bfc }
+        }
+
+        #[inline(never)]
+        #[allow(clippy::too_many_arguments)]
+        fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, oof_mark: usize, fragment: FragmentId, intrinsic: IntrinsicSizes) {
+            let InFlowPlan { edges, space, avoid_floats, child_bfc, .. } = plan;
+            let (avoid_floats, child_bfc) = (*avoid_floats, *child_bfc);
+            let base_pending = self.pending;
+            let (clear_left, clear_right) = clear_flags(style.clear);
             let Some(fragment_ref) = self.ctx.fragments.get(fragment) else { return };
             let mut margin = fragment_ref.margin(self.ctx.fragments);
             let border_rect = fragment_ref.border_rect;
@@ -729,28 +807,65 @@ mod inner {
                 margin = logical_to_physical_margins(margin_logical, self.mode, self.dir);
                 self.ctx.fragments.set_margin(fragment, margin);
             }
-            let outer_inline = (child_inline + margin_logical.inline_start.unwrap_or(0.0) + margin_logical.inline_end.unwrap_or(0.0)).max(0.0);
-            let outer_block = (child_block + margin_logical.block_start.unwrap_or(0.0) + margin_logical.block_end.unwrap_or(0.0)).max(0.0);
             let mut combined_pending = base_pending;
             combined_pending.append(margin_logical.block_start.unwrap_or(0.0));
-            let pre_clear_top = self.cursor + combined_pending.sum();
+            let clears_open = self.exclusions.clears_open_float(clear_left, clear_right);
+            let pre_clear_top = if clears_open {
+                self.strut_before_child().sum() - self.open_strut.sum()
+            } else {
+                self.cursor + combined_pending.sum()
+            };
             let mut border_top = pre_clear_top;
             if clear_left || clear_right {
                 border_top = self.exclusions.clearance_offset(clear_left, clear_right, self.bfc_block_offset + border_top) - self.bfc_block_offset;
             }
-            let has_clearance = border_top > pre_clear_top;
-            let self_collapsing = matches!(kind, BoxKind::Block | BoxKind::AnonymousBlock) && !child_bfc && is_self_collapsing(style, &border_rect, &edges);
+            let has_clearance = clears_open || border_top > pre_clear_top;
+            let self_collapsing = matches!(kind, BoxKind::Block | BoxKind::AnonymousBlock) && !child_bfc && is_self_collapsing(style, &border_rect, edges);
             let mut placed_border_top = border_top;
+            // How far the child's margins move this block when they collapse through its top edge.
+            let mut closed_strut = self.open_strut;
+            closed_strut.combine(combined_pending);
+            let mut top_shift = closed_strut.sum() - self.open_strut.sum();
             let mut inline_shift = 0.0;
             if avoid_floats {
-                let mb_top = border_top - margin_logical.block_start.unwrap_or(0.0);
-                let (band_y_bfc, local_start, _) = self.local_float_band(mb_top, outer_inline, outer_block);
-                placed_border_top = (band_y_bfc - self.bfc_block_offset) + margin_logical.block_start.unwrap_or(0.0);
-                inline_shift = local_start;
+                // Only the border box avoids floats, so moving past one absorbs the start margin.
+                let collapses = self.collapse_top_open && !has_clearance;
+                let search_top = if collapses { top_shift } else { border_top };
+                // An over-constrained end margin was already solved against this block, so use the
+                // specified ones. Auto margins split what is left of the band.
+                let (start, end) = (edges.logical.margin.inline_start, edges.logical.margin.inline_end);
+                let inline_margins = (start.unwrap_or(0.0), end.unwrap_or(0.0));
+                let mut band = self.local_float_band(search_top, child_inline, child_block, inline_margins);
+                if collapses && band.0 > self.bfc_block_offset + search_top {
+                    // Pushed down by a float, so the start margin no longer reaches the top edge.
+                    combined_pending = base_pending;
+                    closed_strut = self.strut_before_child();
+                    top_shift = closed_strut.sum() - self.open_strut.sum();
+                    self.exclusions.move_open_floats(closed_strut.sum());
+                    band = self.local_float_band(top_shift, child_inline, child_block, inline_margins);
+                }
+                let (band_y_bfc, local_start, local_end) = band;
+                placed_border_top = band_y_bfc - self.bfc_block_offset;
+                let used_start = margin_logical.inline_start.unwrap_or(0.0);
+                if start.is_some() {
+                    inline_shift = local_start - used_start;
+                } else if !self.exclusions.is_empty() {
+                    let free = (local_end - local_start - child_inline).max(0.0);
+                    inline_shift = local_start + if end.is_none() { free / 2.0 } else { free } - used_start;
+                }
             }
             let mut advance_cursor = true;
             if has_clearance {
+                if self.collapse_top_open {
+                    let before = self.strut_before_child().sum();
+                    self.exclusions.settle(before);
+                    let shift = before - self.open_strut.sum();
+                    self.collapsed_top.combine(base_pending);
+                    self.bfc_block_offset += shift;
+                    placed_border_top -= shift;
+                }
                 self.collapse_top_open = false;
+                self.open_strut = MarginStrut::default();
             } else if self.collapse_top_open {
                 if self_collapsing {
                     self.pending = combined_pending;
@@ -761,10 +876,14 @@ mod inner {
                     self.collapsed_top.combine(combined_pending);
                     self.pending = MarginStrut::default();
                     self.collapse_top_open = false;
+                    // The child's margins moved this block, so later floats use its final offset.
+                    self.exclusions.settle(closed_strut.sum());
+                    self.bfc_block_offset += top_shift;
+                    self.open_strut = MarginStrut::default();
                     if !avoid_floats {
                         placed_border_top = 0.0;
                     } else {
-                        placed_border_top -= margin_logical.block_start.unwrap_or(0.0);
+                        placed_border_top -= top_shift;
                     }
                 }
             }
@@ -802,7 +921,7 @@ mod inner {
             } else {
                 self.inline_line = None;
             }
-            let outer_pb = logical_inline_extent(&edges);
+            let outer_pb = logical_inline_extent(edges);
             let outer_m = margin_logical.inline_start.unwrap_or(0.0) + margin_logical.inline_end.unwrap_or(0.0);
             let cmin = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
             let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m;
@@ -1288,6 +1407,17 @@ mod inner {
                 close(find(&result.fragments, result.root, second).border_rect.y, 10.0 + gap);
                 close(find(&result.fragments, result.root, root).border_rect.height, (20.0 + gap).max(0.0));
             }
+        }
+
+        #[test]
+        fn float_starts_below_the_pending_margin_of_the_previous_sibling() {
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0), overflow_x: OverflowMode::Hidden, overflow_y: OverflowMode::Hidden });
+            alloc(&mut tree, Some(root), BoxKind::Block, style! { height: p(20.0), margin: [p(0.0), p(0.0), p(16.0), p(0.0)] });
+            let float = alloc(&mut tree, Some(root), BoxKind::Block, style! { float: FloatSide::Left, width: p(50.0), height: p(10.0) });
+            let result = run(&tree, root, &viewport());
+            rect(find(&result.fragments, result.root, float), 0.0, 36.0, 50.0, 10.0);
+            rect(find(&result.fragments, result.root, root), 0.0, 0.0, 200.0, 46.0);
         }
 
         #[test]
