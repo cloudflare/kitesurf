@@ -542,8 +542,7 @@ pub(crate) fn element_value_to_index(vm: &Vm, key: Value) -> Option<u32> {
     }
     if key.is_f64() {
         let number = key.as_f64_unchecked();
-        if number.is_finite() && number >= 0.0 && number.fract() == 0.0 && number <= u32::MAX as f64
-        {
+        if (0.0..f64::from(u32::MAX)).contains(&number) && number.fract() == 0.0 {
             return Some(number as u32);
         }
     }
