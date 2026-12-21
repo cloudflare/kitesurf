@@ -17,7 +17,7 @@ use crate::geometry::{
 };
 use crate::style_extract::{
     BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, LengthPctAuto, OverflowMode,
-    PositionKind,
+    PositionKind, TextAlign,
 };
 use crate::{BoxId, FragmentId};
 
@@ -113,6 +113,21 @@ mod inner {
             let explicit = bound_content(style.height, block_basis, pb_block, style.box_sizing).map(|height| height.max(min_h).min(max_h));
             (min_h, max_h, explicit)
         };
+        let elem_named = |name: &str| node_id.and_then(|id| ctx.doc.and_then(|d| d.element(id))).is_some_and(|el| &*el.local_name == name);
+        let is_html = elem_named("html");
+        let is_body = elem_named("body");
+        let body_fill = is_body
+            && space.quirks_mode
+            && style.height.is_auto()
+            && style.float == FloatSide::None
+            && matches!(style.display, DisplayMode::Block | DisplayMode::FlowRoot)
+            && matches!(style.position, PositionKind::Static | PositionKind::Relative);
+        let html_fill = is_html && space.quirks_mode && style.height.is_auto();
+        if (html_fill || body_fill) && space.used_block.is_none() && explicit_content.is_none() {
+            let fill_basis = space.pct_block.or(space.fixed_block).unwrap_or(space.available.block);
+            let fill = (fill_basis - margin_top_initial - margin_bottom_initial - pb_block).max(0.0);
+            explicit_content = Some(fill.max(min_h).min(max_h));
+        }
         let vertical = style.writing_mode.is_vertical();
         let width_definite = space.used_inline.is_some()
             || width_intrinsic
@@ -299,7 +314,28 @@ mod inner {
         }
 
         fn push_oof(&mut self, child: BoxId, style: &BoxStyle) {
-            let inline_offset = if self.direction == Direction::Rtl { self.padding_right } else { self.padding_left };
+            let mut inline_offset = if self.direction == Direction::Rtl { self.padding_right } else { self.padding_left };
+            if style.original_inline_level() {
+                let bfc_y = self.bfc_block_offset + self.cursor + self.pending.sum();
+                let (band_start, band_end) = self.exclusions.available_band(bfc_y, 1.0, self.bfc_container_inline);
+                let local_start = (band_start - self.bfc_inline_offset).clamp(0.0, self.content_inline);
+                let local_end = (band_end - self.bfc_inline_offset).clamp(local_start, self.content_inline);
+                let indent = if self.cursor == 0.0 { style.text_indent.resolve_or_zero(Some(self.content_inline)) } else { 0.0 };
+                let free = (local_end - local_start - indent).max(0.0);
+                let align = match style.text_align {
+                    TextAlign::Center => free * 0.5,
+                    TextAlign::End => free,
+                    TextAlign::Left if self.direction == Direction::Rtl => free,
+                    TextAlign::Right if self.direction == Direction::Ltr => free,
+                    _ => 0.0,
+                };
+                let content_x = local_start + indent + align;
+                inline_offset = if self.direction == Direction::Rtl {
+                    self.padding_right + (self.content_inline - content_x)
+                } else {
+                    self.padding_left + content_x
+                };
+            }
             let static_pos = OofStaticPosition {
                 inline_offset,
                 block_offset: self.padding_top + self.cursor + self.pending.sum(),

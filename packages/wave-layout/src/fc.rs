@@ -502,12 +502,16 @@ impl<'a> LayoutCtx<'a> {
         }
         let mut saw_any = false;
         for child_id in self.boxes.children(box_id) {
+            let Some(child) = self.boxes.get(child_id) else {
+                continue;
+            };
+            let style = self.boxes.style_by_id(child.style_id);
+            if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) {
+                continue;
+            }
             saw_any = true;
-            if let Some(child) = self.boxes.get(child_id) {
-                let display = self.boxes.style_by_id(child.style_id).display;
-                if !is_inline_level_box(child.kind, display) {
-                    return false;
-                }
+            if !is_inline_level_box(child.kind, style.display) {
+                return false;
             }
         }
         saw_any

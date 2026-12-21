@@ -12,7 +12,7 @@ use rustc_hash::FxHasher;
 pub use wave_text::bidi_segment::{LineBreakStrictnessMode, OverflowWrap, WordBreak};
 use wave_text::bidi_segment::WhiteSpaceMode;
 use wave_text::fonts::{FontStyle, GenericFamily};
-use wave_dom::counters::CounterStyleKind;
+use crate::counters::CounterStyleKind;
 
 use style::counter_style::CounterStyle;
 use style::properties::ComputedValues;
@@ -82,7 +82,7 @@ simple_enums! {
     #[doc = "Border collapse model."] BorderCollapse default Separate { Separate, Collapse };
     #[doc = "Table caption side."] CaptionSide default Top { Top, Bottom };
     #[doc = "Fragmentation break behavior."] BreakValue default Auto { Auto, Avoid, Always, Page };
-    #[doc = "List marker style."] ListStyleType default Disc { None, Disc, Circle, Square, Decimal, LowerRoman, UpperRoman, LowerAlpha, UpperAlpha, Other };
+    #[doc = "List marker style."] ListStyleType default Disc { None, Disc, Circle, Square, Decimal, DecimalLeadingZero, LowerRoman, UpperRoman, LowerAlpha, UpperAlpha, LowerGreek, Armenian, Georgian, DisclosureOpen, DisclosureClosed, Other };
 }
 
 /// Vertical alignment of inline content relative to the line box.
@@ -116,6 +116,8 @@ pub const FLAG_HAS_CONTAIN_CB: u16 = 1 << 10;
 pub const FLAG_HAS_WILL_CHANGE_STACKING: u16 = 1 << 11;
 pub const FLAG_CLIPS_PAINT_CONTAIN: u16 = 1 << 12;
 pub const FLAG_ASPECT_RATIO_AUTO: u16 = 1 << 13;
+pub const FLAG_INLINE_LIST_ITEM: u16 = 1 << 14;
+pub const FLAG_ORIGINAL_INLINE_LEVEL: u16 = 1 << 15;
 
 /// Length or percentage resolved against an optional percentage basis.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -539,6 +541,18 @@ impl BoxStyle {
         self.flag(FLAG_ASPECT_RATIO_AUTO)
     }
 
+    /// Whether this box is an inline-level list item.
+    #[inline]
+    pub fn is_inline_list_item(&self) -> bool {
+        self.flag(FLAG_INLINE_LIST_ITEM)
+    }
+
+    /// Whether the element's original display was inline-level before blockification.
+    #[inline]
+    pub fn original_inline_level(&self) -> bool {
+        self.flag(FLAG_ORIGINAL_INLINE_LEVEL)
+    }
+
     /// Whether `content` was explicitly set to `none`.
     #[inline]
     pub fn content_none(&self) -> bool {
@@ -950,6 +964,11 @@ impl StyleHasher {
             CounterStyleKind::Circle => 7,
             CounterStyleKind::Square => 8,
             CounterStyleKind::None => 9,
+            CounterStyleKind::LowerGreek => 10,
+            CounterStyleKind::Armenian => 11,
+            CounterStyleKind::Georgian => 12,
+            CounterStyleKind::DisclosureOpen => 13,
+            CounterStyleKind::DisclosureClosed => 14,
         };
         self.u8(tag);
     }
@@ -1221,6 +1240,16 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     if pos.aspect_ratio.auto && aspect_ratio_value.is_some() {
         flags |= FLAG_ASPECT_RATIO_AUTO;
     }
+    if box_style.display.is_list_item() && box_style.display.outside() == DisplayOutside::Inline {
+        flags |= FLAG_INLINE_LIST_ITEM;
+    }
+    if matches!(
+        position_kind(box_style.position),
+        PositionKind::Absolute | PositionKind::Fixed
+    ) && box_style.original_display.outside() == DisplayOutside::Inline
+    {
+        flags |= FLAG_ORIGINAL_INLINE_LEVEL;
+    }
     let transform = if transform_list_has {
         static_transform_matrix(
             &box_style.transform,
@@ -1439,10 +1468,16 @@ fn list_style_type(value: &CounterStyle) -> ListStyleType {
                 "circle" => ListStyleType::Circle,
                 "square" => ListStyleType::Square,
                 "decimal" => ListStyleType::Decimal,
+                "decimal-leading-zero" => ListStyleType::DecimalLeadingZero,
                 "lower-roman" => ListStyleType::LowerRoman,
                 "upper-roman" => ListStyleType::UpperRoman,
                 "lower-alpha" | "lower-latin" => ListStyleType::LowerAlpha,
                 "upper-alpha" | "upper-latin" => ListStyleType::UpperAlpha,
+                "lower-greek" => ListStyleType::LowerGreek,
+                "armenian" => ListStyleType::Armenian,
+                "georgian" => ListStyleType::Georgian,
+                "disclosure-open" => ListStyleType::DisclosureOpen,
+                "disclosure-closed" => ListStyleType::DisclosureClosed,
                 _ => ListStyleType::Other,
             }
         }
@@ -1498,17 +1533,7 @@ fn counter_style_kind(value: &CounterStyle) -> CounterStyleKind {
         CounterStyle::None => CounterStyleKind::None,
         CounterStyle::Name(name) => {
             let name: &str = &name.0;
-            match name {
-                "decimal-leading-zero" => CounterStyleKind::DecimalLeadingZero,
-                "lower-roman" => CounterStyleKind::LowerRoman,
-                "upper-roman" => CounterStyleKind::UpperRoman,
-                "lower-alpha" | "lower-latin" => CounterStyleKind::LowerAlpha,
-                "upper-alpha" | "upper-latin" => CounterStyleKind::UpperAlpha,
-                "disc" => CounterStyleKind::Disc,
-                "circle" => CounterStyleKind::Circle,
-                "square" => CounterStyleKind::Square,
-                _ => CounterStyleKind::Decimal,
-            }
+            CounterStyleKind::from_name(name).unwrap_or(CounterStyleKind::Decimal)
         }
         _ => CounterStyleKind::Decimal,
     }

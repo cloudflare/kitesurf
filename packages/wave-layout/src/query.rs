@@ -78,10 +78,13 @@ pub(crate) fn mat_apply(m: Mat, x: f32, y: f32) -> (f32, f32) {
 
 pub(crate) fn mat_invert(m: Mat) -> Option<Mat> {
     let det = m[0] * m[3] - m[1] * m[2];
-    if det.abs() < 1e-9 {
+    if det == 0.0 || !det.is_finite() {
         return None;
     }
     let inv = 1.0 / det;
+    if !inv.is_finite() {
+        return None;
+    }
     let a = m[3] * inv;
     let b = -m[1] * inv;
     let c = -m[2] * inv;
@@ -447,6 +450,56 @@ pub fn offset_metrics(tree: &FragmentTree, node: NodeId) -> Option<OffsetMetrics
     })
 }
 
+fn transformed_scroll_extent(tree: &FragmentTree, container: FragmentId) -> (f32, f32) {
+    let mut max_x = 0.0f32;
+    let mut max_y = 0.0f32;
+    let mut has_transform = false;
+    let mut stack: Vec<(FragmentId, Mat)> = tree
+        .children(container)
+        .map(|child| (child, IDENTITY))
+        .collect();
+    while let Some((id, parent_m)) = stack.pop() {
+        let Some(fragment) = tree.get(id) else {
+            continue;
+        };
+        if fragment.is_fixed_position() {
+            continue;
+        }
+        let local_m = mat_translate(fragment.border_rect.x, fragment.border_rect.y);
+        let m = match tree.transform(id) {
+            Some(transform) => {
+                has_transform = true;
+                let origin = tree.transform_origin_pct(id);
+                let ox = fragment.border_rect.width * origin[0];
+                let oy = fragment.border_rect.height * origin[1];
+                let own = mat_mul(local_m, transform_about(transform, ox, oy));
+                mat_mul(parent_m, own)
+            }
+            None => mat_mul(parent_m, local_m),
+        };
+        let local = rect(
+            0.0,
+            0.0,
+            fragment.border_rect.width,
+            fragment.border_rect.height,
+        );
+        let bbox = transform_local_rect(m, local);
+        max_x = max_x.max(bbox.x + bbox.width);
+        max_y = max_y.max(bbox.y + bbox.height);
+        if fragment.clips_overflow() {
+            continue;
+        }
+        for child in tree.children(id) {
+            stack.push((child, m));
+        }
+    }
+    if has_transform {
+        (max_x, max_y)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 pub fn scroll_metrics(
     tree: &FragmentTree,
     node: NodeId,
@@ -466,7 +519,10 @@ pub fn scroll_metrics(
     };
     let fragment = tree.get(frag_id)?;
     let border = fragment.border(tree);
-    let scroll_overflow = fragment.scroll_overflow(tree);
+    let mut scroll_overflow = fragment.scroll_overflow(tree);
+    let (extent_w, extent_h) = transformed_scroll_extent(tree, frag_id);
+    scroll_overflow.width = scroll_overflow.width.max(extent_w);
+    scroll_overflow.height = scroll_overflow.height.max(extent_h);
     let client_width = (fragment.border_rect.width - border.left - border.right).max(0.0);
     let client_height = (fragment.border_rect.height - border.top - border.bottom).max(0.0);
     let offset = scroll.get(frag_id);
@@ -563,7 +619,9 @@ fn collect_participants(
         let Some(fragment) = tree.get(child) else {
             continue;
         };
-        let order = *counter;
+        let order = fragment
+            .node_id
+            .map_or(u32::MAX as usize + *counter, |node| node.index() as usize);
         *counter += 1;
         if fragment.is_stacking_context() {
             let zval = fragment.z_index(tree).unwrap_or(0);

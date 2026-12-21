@@ -9,6 +9,7 @@
 pub mod box_builder;
 pub mod box_tree;
 pub mod context;
+pub mod counters;
 pub mod fc;
 pub mod fragment;
 pub mod geometry;
@@ -170,7 +171,8 @@ impl LayoutEngine {
         let viewport = doc.viewport();
         let viewport_key = (viewport.width, viewport.height);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
-        let structural = doc.damage().contains(Damage::CONSTRUCT_BOX);
+        let structural =
+            doc.damage().contains(Damage::CONSTRUCT_BOX) || doc.damage().contains(Damage::COUNTERS);
         let viewport_changed =
             !self.has_laid_out || self.last_viewport != viewport_key || self.last_quirks != quirks;
         let style_epoch = doc.style_epoch();
@@ -367,11 +369,6 @@ impl LayoutEngine {
         };
         let style = self.boxes.style_by_id(node.style_id);
         let (mode, dir) = (style.writing_mode, style.direction);
-        let inline_auto = if mode.is_vertical() {
-            style.height.is_auto()
-        } else {
-            style.width.is_auto()
-        };
         let parent_fragment = fragment
             .parent
             .and_then(|pid| self.fragments.get(pid).copied());
@@ -379,6 +376,10 @@ impl LayoutEngine {
             .and_then(|parent| self.boxes.get(parent.box_id))
             .map(|parent_node| parent_node.kind);
         let is_flex_or_grid_item = matches!(parent_kind, Some(BoxKind::Flex | BoxKind::Grid));
+        let parent_mode = parent_fragment
+            .and_then(|parent| self.boxes.get(parent.box_id))
+            .map(|parent_node| self.boxes.style_by_id(parent_node.style_id).writing_mode)
+            .unwrap_or(mode);
         let parent_phys = parent_fragment
             .map(|parent| {
                 let rect = parent.content_rect(&self.fragments);
@@ -394,7 +395,7 @@ impl LayoutEngine {
                     height: viewport.height,
                 }
             });
-        let parent_logical = parent_phys.to_logical(mode);
+        let parent_logical = parent_phys.to_logical(parent_mode);
         let parent_block_definite = fragment.parent.is_none()
             || fragment
                 .parent
@@ -415,29 +416,26 @@ impl LayoutEngine {
         }
         .to_logical(mode);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
-        let (basis_inline, used_inline) = if is_flex_or_grid_item {
+        let (available_inline, pct_inline, used_inline) = if is_flex_or_grid_item {
             let used = old_logical.inline.max(0.0);
-            (used, Some(used))
+            (used, parent_logical.inline, Some(used))
         } else {
-            (
-                parent_logical.inline,
-                inline_auto.then_some(old_logical.inline),
-            )
+            (parent_logical.inline, parent_logical.inline, None)
         };
         let mut space =
             ConstraintSpace::for_viewport(parent_phys.width, parent_phys.height, mode, dir, quirks);
         space.available = LogicalSize {
-            inline: basis_inline,
+            inline: available_inline,
             block: parent_logical.block,
         };
-        space.pct_inline = Some(basis_inline);
-        space.fixed_inline = Some(basis_inline);
+        space.pct_inline = Some(pct_inline);
+        space.fixed_inline = Some(available_inline);
         space.pct_block = parent_block_definite.then_some(parent_logical.block);
         space.fixed_block = parent_block_definite.then_some(parent_logical.block);
         space.used_inline = used_inline;
         space.is_new_bfc = fragment.parent.is_none();
         space.bfc_inline_offset = 0.0;
-        space.bfc_container_inline = basis_inline;
+        space.bfc_container_inline = available_inline;
         space.fragmentainer_offset = 0.0;
         space.keep_inline_band = band;
         space.keep_inline_extent = None;

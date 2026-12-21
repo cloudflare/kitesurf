@@ -55,32 +55,106 @@ fn fragments_with_lines_for(tree: &FragmentTree, node: NodeId) -> Vec<FragmentId
     ids
 }
 
-fn hit_in_fragment(
+fn inline_hit_at(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    fragment: &Fragment,
+    point: PhysicalPoint,
+) -> Option<HitTestResult> {
+    let mut text_hit = None;
+    let mut box_hit = None;
+    for line in tree.lines_for(fragment) {
+        for item in tree.line_items(line) {
+            match item {
+                LineItem::TextRun {
+                    node_id: Some(node_id),
+                    x,
+                    y,
+                    width,
+                    ..
+                } if rect_contains(rect(*x, *y, *width, line.rect.height), point) => {
+                    text_hit = Some(HitTestResult {
+                        fragment_id: frag_id,
+                        node_id: Some(*node_id),
+                    });
+                }
+                LineItem::InlineBoxDecoration {
+                    node_id: Some(node_id),
+                    rect: local,
+                    ..
+                } if rect_contains(*local, point) => {
+                    box_hit = Some(HitTestResult {
+                        fragment_id: frag_id,
+                        node_id: Some(*node_id),
+                    });
+                }
+                LineItem::AtomicBox { fragment_id, x, y } => {
+                    let Some(child) = tree.get(*fragment_id) else {
+                        continue;
+                    };
+                    let child_rect =
+                        rect(*x, *y, child.border_rect.width, child.border_rect.height);
+                    if rect_contains(child_rect, point) {
+                        box_hit = Some(HitTestResult {
+                            fragment_id: *fragment_id,
+                            node_id: child.node_id,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    text_hit.or(box_hit)
+}
+
+fn hits_in_fragment(
     tree: &FragmentTree,
     frag_id: FragmentId,
     hit_point: PhysicalPoint,
     scroll: &ScrollState,
-) -> Option<HitTestResult> {
-    let fragment = tree.get(frag_id)?;
+) -> Vec<HitTestResult> {
+    let Some(fragment) = tree.get(frag_id) else {
+        return Vec::new();
+    };
     if fragment.visibility_hidden() || fragment.pointer_events_none() {
-        return None;
+        return Vec::new();
     }
     if !point_in_clipping_ancestors(tree, frag_id, hit_point, scroll) {
-        return None;
+        return Vec::new();
     }
-    let matrix = fragment_to_viewport(tree, frag_id, Some(scroll))?;
-    let inv = mat_invert(matrix)?;
+    let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
+        return Vec::new();
+    };
+    let Some(inv) = mat_invert(matrix) else {
+        return Vec::new();
+    };
     let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
+    let local_point = crate::query::point(lx, ly);
     let local = rect(
         0.0,
         0.0,
         fragment.border_rect.width,
         fragment.border_rect.height,
     );
-    rect_contains(local, crate::query::point(lx, ly)).then_some(HitTestResult {
+    if !rect_contains(local, local_point) {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    if let Some(inline) = inline_hit_at(tree, frag_id, fragment, local_point) {
+        hits.push(inline);
+    }
+    let base = HitTestResult {
         fragment_id: frag_id,
         node_id: fragment.node_id,
-    })
+    };
+    if hits
+        .last()
+        .is_none_or(|hit| hit.node_id != base.node_id || hit.fragment_id != base.fragment_id)
+    {
+        hits.push(base);
+    }
+    hits
 }
 
 /// Return every fragment under the point, topmost first in visual stacking order.
@@ -96,9 +170,7 @@ pub fn hit_test_stack(
     collect_stacking(tree, root, &mut order);
     let mut hits = Vec::new();
     for &frag_id in order.iter().rev() {
-        if let Some(hit) = hit_in_fragment(tree, frag_id, hit_point, scroll) {
-            hits.push(hit);
-        }
+        hits.extend(hits_in_fragment(tree, frag_id, hit_point, scroll));
     }
     hits
 }

@@ -4,11 +4,11 @@
 
 //! CSS box tree construction from the DOM flat tree.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
+use style::counter_style::CounterStyle;
 use style::selector_parser::PseudoElement;
-use wave_dom::counters::{format_counter_value, CounterOp, CounterResolver, CounterStyleKind};
+use crate::counters::{format_marker, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle};
 use wave_dom::element::{ElementData, FormControlState, ReplacedData};
 use wave_dom::flat_tree::{flat_parent, for_each_flat_child};
 use wave_dom::{Document, NodeId, NodeKind};
@@ -64,10 +64,6 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
         child_stack: Vec::new(),
         counters: CounterResolver::new(),
         quote_depth: 0,
-        list_ordinal: 1,
-        list_step: 1,
-        pending_list_ordinal: None,
-        current_list_ordinal: None,
     };
     let root_kind = BoxKind::AnonymousBlock;
     let mark = builder.child_stack.len();
@@ -98,10 +94,6 @@ struct Builder<'a> {
     child_stack: Vec<BoxId>,
     counters: CounterResolver,
     quote_depth: u32,
-    list_ordinal: i32,
-    list_step: i32,
-    pending_list_ordinal: Option<i32>,
-    current_list_ordinal: Option<i32>,
 }
 
 impl Builder<'_> {
@@ -141,8 +133,8 @@ impl Builder<'_> {
         self.depth += 1;
         match node_kind {
             NodeKind::Element => {
-                let ops = self.element_counter_ops(node);
-                self.counters.enter_element(node, &ops, false, None);
+                let (ops, is_list_item) = self.element_counter_ops(node);
+                self.counters.enter_element(node, &ops, is_list_item);
                 self.build_element(node, kind);
                 self.counters.exit_element(node);
             }
@@ -155,23 +147,17 @@ impl Builder<'_> {
 
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         let doc = self.doc;
-        let saved_ordinal = self.list_ordinal;
-        let saved_step = self.list_step;
-        let (start, step) = list_start(doc, node);
-        self.list_ordinal = start;
-        self.list_step = step;
         for_each_flat_child(doc, node, |child| {
-            self.pending_list_ordinal = Some(self.list_ordinal);
             self.build_node(child, style, kind);
-            self.pending_list_ordinal = None;
         });
-        self.list_ordinal = saved_ordinal;
-        self.list_step = saved_step;
     }
 
-    fn element_counter_ops(&mut self, node: NodeId) -> Vec<CounterOp> {
+    fn element_counter_ops(&mut self, node: NodeId) -> (Vec<CounterOp>, bool) {
         let doc = self.doc;
-        let mut ops = inline_counter_ops(doc, node);
+        let mut ops = style_counter_ops(doc, node);
+        if ops.is_empty() {
+            ops = inline_counter_ops(doc, node);
+        }
         if ops.is_empty() {
             for rule in &self.counter_rules {
                 if rule.nodes.contains(&node) {
@@ -179,29 +165,39 @@ impl Builder<'_> {
                 }
             }
         }
-        if ops.is_empty() {
-            ops = style_counter_ops(doc, node);
-        }
-        let mut display = None;
+        let mut is_list_item = false;
         if let Some(el) = doc.element(node) {
             let sid = self.element_style(node, el);
-            display = Some(self.tree.style_by_id(sid).display);
-        }
-        if display == Some(DisplayMode::ListItem) {
-            let mut ordinal = self.pending_list_ordinal.unwrap_or(self.list_ordinal);
-            if let Some(value) = list_item_value(self.doc, node) {
-                ordinal = value;
+            let style = self.tree.style_by_id(sid);
+            is_list_item = style.display == DisplayMode::ListItem || style.is_inline_list_item();
+            let name: &str = &el.local_name;
+            let has_author_reset = ops
+                .iter()
+                .any(|op| matches!(op, CounterOp::Reset { name, .. } if name == "list-item"));
+            if name == "ol" && !has_author_reset {
+                let op = implicit_ol_op(doc, node);
+                ops.insert(0, op);
             }
-            self.list_ordinal = ordinal.saturating_add(self.list_step);
-            self.current_list_ordinal = Some(ordinal);
-            ops.push(CounterOp::Set {
-                name: "list-item".to_string(),
-                value: ordinal,
-            });
-        } else {
-            self.current_list_ordinal = None;
+            if name == "li" {
+                if let Some(value) = list_item_value(doc, node) {
+                    ops.push(CounterOp::Set {
+                        name: "list-item".to_string(),
+                        value,
+                    });
+                }
+            }
         }
-        ops
+        for op in &mut ops {
+            if let CounterOp::Reset {
+                value, reversed, ..
+            } = op
+            {
+                if *reversed && *value == i32::MIN {
+                    *value = reversed_auto_start(doc, node).saturating_add(1);
+                }
+            }
+        }
+        (ops, is_list_item)
     }
 
     fn build_text(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
@@ -250,11 +246,18 @@ impl Builder<'_> {
             self.push_pseudo(node, PseudoElement::After);
             return;
         }
-        let Some(kind) = box_kind_for_element(el, display) else {
-            return;
+        let style_data = self.tree.style_by_id(style);
+        let is_list_item = display == DisplayMode::ListItem || style_data.is_inline_list_item();
+        let kind = if style_data.is_inline_list_item() {
+            BoxKind::Inline
+        } else {
+            let Some(kind) = box_kind_for_element(el, display) else {
+                return;
+            };
+            kind
         };
         let extra_idx = self.element_meta_idx(node, el, kind);
-        let needs_full = display == DisplayMode::ListItem || self.has_generated_pseudo(node);
+        let needs_full = is_list_item || self.has_generated_pseudo(node);
         if is_direct_inline_host(kind) && !needs_full && self.is_pure_inline_dom_subtree(node, 0) {
             let mut box_node = BoxNode::new(kind, Some(node), style);
             box_node.extra_idx = extra_idx;
@@ -265,7 +268,7 @@ impl Builder<'_> {
         }
         let mark = self.child_stack.len();
         self.push_pseudo(node, PseudoElement::Before);
-        if display == DisplayMode::ListItem {
+        if is_list_item {
             self.push_list_marker(node, style);
         }
         self.build_children(node, style, kind);
@@ -485,7 +488,11 @@ impl Builder<'_> {
         let mut has_block = false;
         let mut has_inline = false;
         for i in mark..self.child_stack.len() {
-            if self.is_inline_level_box(self.child_stack[i]) {
+            let child = self.child_stack[i];
+            if self.box_is_oof(child) {
+                continue;
+            }
+            if self.is_inline_level_box(child) {
                 has_inline = true;
             } else {
                 has_block = true;
@@ -502,14 +509,17 @@ impl Builder<'_> {
         let mut write = mark;
         while read < end {
             let child = self.child_stack[read];
-            if !self.is_inline_level_box(child) {
+            if self.box_is_oof(child) || !self.is_inline_level_box(child) {
                 self.child_stack[write] = child;
                 write += 1;
                 read += 1;
                 continue;
             }
             let wrapper = self.alloc_anonymous(BoxKind::AnonymousBlock, style);
-            while read < end && self.is_inline_level_box(self.child_stack[read]) {
+            while read < end
+                && !self.box_is_oof(self.child_stack[read])
+                && self.is_inline_level_box(self.child_stack[read])
+            {
                 let inline_child = self.child_stack[read];
                 self.tree.append_child(wrapper, inline_child);
                 read += 1;
@@ -528,10 +538,19 @@ impl Builder<'_> {
         is_inline_level_box(node.kind, display)
     }
 
+    fn box_is_oof(&self, id: BoxId) -> bool {
+        self.tree.get(id).is_some_and(|node| {
+            matches!(
+                self.tree.style_by_id(node.style_id).position,
+                PositionKind::Absolute | PositionKind::Fixed
+            )
+        })
+    }
+
     fn has_block_child(&self, mark: usize) -> bool {
         self.child_stack[mark..]
             .iter()
-            .any(|&child| !self.is_inline_level_box(child))
+            .any(|&child| !self.box_is_oof(child) && !self.is_inline_level_box(child))
     }
 
     fn has_generated_pseudo(&self, node: NodeId) -> bool {
@@ -595,14 +614,30 @@ impl Builder<'_> {
         if style.display == DisplayMode::None || style.content_none() {
             return;
         }
+        let Some(kind) = BoxKind::from_display(style.display) else {
+            return;
+        };
+        let mut ops = self.pseudo_counter_ops(node, pseudo);
+        for op in &mut ops {
+            if let CounterOp::Reset {
+                value, reversed, ..
+            } = op
+            {
+                if *reversed && *value == i32::MIN {
+                    *value = reversed_auto_start(self.doc, node).saturating_add(1);
+                }
+            }
+        }
+        self.counters.enter_pseudo(&ops);
         let content = match self.eval_content(node, &style) {
-            Some(content) => content,
+            Some(content) => Some(content),
             None => match raw.as_deref() {
-                Some(pieces) => self.eval_pieces(node, pieces),
-                None => return,
+                Some(pieces) => Some(self.eval_pieces(node, pieces)),
+                None => None,
             },
         };
-        let Some(kind) = BoxKind::from_display(style.display) else {
+        let Some(content) = content else {
+            self.counters.exit_pseudo();
             return;
         };
         let style_id = self.tree.push_style(style);
@@ -612,7 +647,19 @@ impl Builder<'_> {
             let text = self.tree.alloc_synthetic_text(content, text_style);
             self.tree.append_child(pseudo_box, text);
         }
+        self.counters.exit_pseudo();
         self.child_stack.push(pseudo_box);
+    }
+
+    fn pseudo_counter_ops(&self, node: NodeId, pseudo: PseudoElement) -> Vec<CounterOp> {
+        let Some(el) = self.doc.element(node) else {
+            return Vec::new();
+        };
+        let data = el.stylo_data.borrow();
+        let Some(cv) = data.styles.pseudos.get(&pseudo) else {
+            return Vec::new();
+        };
+        counter_ops_from_computed(cv)
     }
 
     fn eval_content(&mut self, node: NodeId, style: &BoxStyle) -> Option<String> {
@@ -671,8 +718,9 @@ impl Builder<'_> {
     }
 
     fn push_list_marker(&mut self, node: NodeId, style: StyleId) {
-        let list_style = self.tree.style_by_id(style).list_style_type;
-        let inside = self.tree.style_by_id(style).list_style_inside;
+        let marker_style = self.marker_style_for_node(node, style);
+        let style_data = self.tree.style_by_id(style);
+        let inside = style_data.list_style_inside || style_data.is_inline_list_item();
         let raw_marker = self.attr_marker(node);
         let marker_pseudo = match self.pseudo_style(node, PseudoElement::Marker) {
             Some(marker) => Some(marker),
@@ -698,10 +746,10 @@ impl Builder<'_> {
             })
         });
         let text = match content {
-            Some(text) => Cow::Owned(text),
+            Some(text) => text,
             None => {
-                let ordinal = self.current_list_ordinal.unwrap_or(1);
-                match default_marker_text(list_style, ordinal) {
+                let ordinal = self.counters.value("list-item");
+                match format_marker(&marker_style, ordinal) {
                     Some(text) => text,
                     None => return,
                 }
@@ -715,15 +763,23 @@ impl Builder<'_> {
             None => style,
         };
         let text_style = self.text_style_for(base_style);
-        let marker_style = if inside {
+        let marker_text_style = if inside {
             text_style
         } else {
             self.outside_marker_style(text_style, &text)
         };
-        let marker = self
-            .tree
-            .alloc_synthetic_text(text.into_owned(), marker_style);
+        let marker = self.tree.alloc_synthetic_text(text, marker_text_style);
         self.child_stack.push(marker);
+    }
+
+    fn marker_style_for_node(&self, node: NodeId, style: StyleId) -> MarkerStyle {
+        let computed = self.doc.with_computed_style(node, |cv| {
+            marker_style_from_computed(&cv.get_list().list_style_type.0)
+        });
+        if let Some(marker) = computed {
+            return marker;
+        }
+        marker_style_from_box(self.tree.style_by_id(style).list_style_type)
     }
 
     fn node_style_id(&mut self, node: NodeId) -> Option<StyleId> {
@@ -1021,61 +1077,109 @@ fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option
     })
 }
 
-fn default_marker_text(list_style: ListStyleType, ordinal: i32) -> Option<Cow<'static, str>> {
-    let text = match list_style {
-        ListStyleType::None => return None,
-        ListStyleType::Disc => Cow::Borrowed("\u{2022} "),
-        ListStyleType::Circle => Cow::Borrowed("\u{25E6} "),
-        ListStyleType::Square => Cow::Borrowed("\u{25AA} "),
-        ListStyleType::Decimal => {
-            let value = format_counter_value(ordinal, CounterStyleKind::Decimal);
-            Cow::Owned(format!("{value}. "))
-        }
-        ListStyleType::LowerRoman => {
-            let value = format_counter_value(ordinal, CounterStyleKind::LowerRoman);
-            Cow::Owned(format!("{value}. "))
-        }
-        ListStyleType::UpperRoman => {
-            let value = format_counter_value(ordinal, CounterStyleKind::UpperRoman);
-            Cow::Owned(format!("{value}. "))
-        }
-        ListStyleType::LowerAlpha => {
-            let value = format_counter_value(ordinal, CounterStyleKind::LowerAlpha);
-            Cow::Owned(format!("{value}. "))
-        }
-        ListStyleType::UpperAlpha => {
-            let value = format_counter_value(ordinal, CounterStyleKind::UpperAlpha);
-            Cow::Owned(format!("{value}. "))
-        }
-        ListStyleType::Other => Cow::Owned(format!("{ordinal}. ")),
-    };
-    Some(text)
+fn marker_style_from_computed(value: &CounterStyle) -> MarkerStyle {
+    match value {
+        CounterStyle::None => MarkerStyle::None,
+        CounterStyle::String(text) => MarkerStyle::Text(text.to_string()),
+        CounterStyle::Name(name) => MarkerStyle::from_name(&name.0),
+        CounterStyle::Symbols { .. } => MarkerStyle::Unknown,
+    }
 }
 
-fn list_start(doc: &Document, node: NodeId) -> (i32, i32) {
-    let is_ol = doc.element(node).is_some_and(|el| &*el.local_name == "ol");
-    if !is_ol {
-        return (1, 1);
-    }
+fn marker_style_from_box(value: ListStyleType) -> MarkerStyle {
+    let kind = match value {
+        ListStyleType::None => return MarkerStyle::None,
+        ListStyleType::Disc => CounterStyleKind::Disc,
+        ListStyleType::Circle => CounterStyleKind::Circle,
+        ListStyleType::Square => CounterStyleKind::Square,
+        ListStyleType::Decimal => CounterStyleKind::Decimal,
+        ListStyleType::DecimalLeadingZero => CounterStyleKind::DecimalLeadingZero,
+        ListStyleType::LowerRoman => CounterStyleKind::LowerRoman,
+        ListStyleType::UpperRoman => CounterStyleKind::UpperRoman,
+        ListStyleType::LowerAlpha => CounterStyleKind::LowerAlpha,
+        ListStyleType::UpperAlpha => CounterStyleKind::UpperAlpha,
+        ListStyleType::LowerGreek => CounterStyleKind::LowerGreek,
+        ListStyleType::Armenian => CounterStyleKind::Armenian,
+        ListStyleType::Georgian => CounterStyleKind::Georgian,
+        ListStyleType::DisclosureOpen => CounterStyleKind::DisclosureOpen,
+        ListStyleType::DisclosureClosed => CounterStyleKind::DisclosureClosed,
+        ListStyleType::Other => return MarkerStyle::Unknown,
+    };
+    MarkerStyle::BuiltIn(kind)
+}
+
+fn implicit_ol_op(doc: &Document, node: NodeId) -> CounterOp {
     let reversed = doc.attr(node, &LocalName::from("reversed")).is_some();
     let explicit = doc
         .attr(node, &LocalName::from("start"))
         .and_then(|raw| raw.trim().parse::<i32>().ok());
     if reversed {
-        let start = explicit.unwrap_or_else(|| count_list_items(doc, node));
-        return (start, -1);
+        let value = explicit
+            .map(|start| start.saturating_add(1))
+            .unwrap_or_else(|| reversed_auto_start(doc, node).saturating_add(1));
+        return CounterOp::Reset {
+            name: "list-item".to_string(),
+            value,
+            reversed: true,
+        };
     }
-    (explicit.unwrap_or(1), 1)
+    let start = explicit.unwrap_or(1);
+    CounterOp::Reset {
+        name: "list-item".to_string(),
+        value: start.saturating_sub(1),
+        reversed: false,
+    }
 }
 
-fn count_list_items(doc: &Document, node: NodeId) -> i32 {
+fn resets_list_item(doc: &Document, node: NodeId) -> bool {
+    if doc.element(node).is_some_and(|el| &*el.local_name == "ol") {
+        return true;
+    }
+    doc.with_computed_style(node, |cv| {
+        cv.get_counters()
+            .counter_reset
+            .iter()
+            .any(|pair| pair.name.0.to_string() == "list-item")
+    })
+    .unwrap_or(false)
+}
+
+fn reversed_auto_start(doc: &Document, node: NodeId) -> i32 {
     let mut count = 0i32;
-    for_each_flat_child(doc, node, |child| {
-        if doc.element(child).is_some_and(|el| &*el.local_name == "li") {
-            count = count.saturating_add(1);
-        }
-    });
+    count_reversed_node(doc, node, true, &mut count);
+    if let Some(parent) = flat_parent(doc, node) {
+        let mut after = false;
+        for_each_flat_child(doc, parent, |child| {
+            if child == node {
+                after = true;
+                return;
+            }
+            if after {
+                count_reversed_node(doc, child, false, &mut count);
+            }
+        });
+    }
     count
+}
+
+fn count_reversed_node(doc: &Document, node: NodeId, is_origin: bool, count: &mut i32) {
+    if doc.links(node).is_none() {
+        return;
+    }
+    let is_element = doc.element(node).is_some();
+    if is_element && !is_origin && resets_list_item(doc, node) {
+        return;
+    }
+    if is_element
+        && doc
+            .with_computed_style(node, |cv| cv.get_box().display.is_list_item())
+            .unwrap_or(false)
+    {
+        *count = count.saturating_add(1);
+    }
+    for_each_flat_child(doc, node, |child| {
+        count_reversed_node(doc, child, false, count);
+    });
 }
 
 fn list_item_value(doc: &Document, node: NodeId) -> Option<i32> {
@@ -1083,32 +1187,34 @@ fn list_item_value(doc: &Document, node: NodeId) -> Option<i32> {
         .and_then(|raw| raw.trim().parse::<i32>().ok())
 }
 
+fn counter_ops_from_computed(computed: &style::properties::ComputedValues) -> Vec<CounterOp> {
+    let counters = computed.get_counters();
+    let mut ops = Vec::new();
+    for pair in counters.counter_reset.iter() {
+        ops.push(CounterOp::Reset {
+            name: pair.name.0.to_string(),
+            value: pair.value,
+            reversed: pair.is_reversed,
+        });
+    }
+    for pair in counters.counter_increment.iter() {
+        ops.push(CounterOp::Increment {
+            name: pair.name.0.to_string(),
+            delta: pair.value,
+        });
+    }
+    for pair in counters.counter_set.iter() {
+        ops.push(CounterOp::Set {
+            name: pair.name.0.to_string(),
+            value: pair.value,
+        });
+    }
+    ops
+}
+
 fn style_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
-    doc.with_computed_style(node, |computed| {
-        let counters = computed.get_counters();
-        let mut ops = Vec::new();
-        for pair in counters.counter_reset.iter() {
-            ops.push(CounterOp::Reset {
-                name: pair.name.0.to_string(),
-                value: pair.value,
-                reversed: pair.is_reversed,
-            });
-        }
-        for pair in counters.counter_increment.iter() {
-            ops.push(CounterOp::Increment {
-                name: pair.name.0.to_string(),
-                delta: pair.value,
-            });
-        }
-        for pair in counters.counter_set.iter() {
-            ops.push(CounterOp::Set {
-                name: pair.name.0.to_string(),
-                value: pair.value,
-            });
-        }
-        ops
-    })
-    .unwrap_or_default()
+    doc.with_computed_style(node, counter_ops_from_computed)
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1248,6 +1354,7 @@ fn parse_counter_pairs(value: &str, kind: CounterPairKind, ops: &mut Vec<Counter
             index += 1;
         }
         let amount = next.unwrap_or(match kind {
+            CounterPairKind::Reset if reversed => i32::MIN,
             CounterPairKind::Reset => 0,
             CounterPairKind::Increment => 1,
             CounterPairKind::Set => 0,
@@ -1427,6 +1534,7 @@ fn parse_content_value(value: &str) -> Vec<ContentPiece> {
             continue;
         }
         let mut ident = String::new();
+        ident.push(ch);
         while let Some(&next) = chars.peek() {
             if next.is_alphanumeric() || next == '-' || next == '_' {
                 ident.push(next);
@@ -1574,18 +1682,7 @@ fn parse_px(value: &str) -> Option<f32> {
 }
 
 fn counter_style_name(name: &str) -> CounterStyleKind {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "decimal-leading-zero" => CounterStyleKind::DecimalLeadingZero,
-        "lower-roman" => CounterStyleKind::LowerRoman,
-        "upper-roman" => CounterStyleKind::UpperRoman,
-        "lower-alpha" | "lower-latin" => CounterStyleKind::LowerAlpha,
-        "upper-alpha" | "upper-latin" => CounterStyleKind::UpperAlpha,
-        "disc" => CounterStyleKind::Disc,
-        "circle" => CounterStyleKind::Circle,
-        "square" => CounterStyleKind::Square,
-        "none" => CounterStyleKind::None,
-        _ => CounterStyleKind::Decimal,
-    }
+    CounterStyleKind::from_name(name).unwrap_or(CounterStyleKind::Decimal)
 }
 
 /// Refresh styles of layout-dirty boxes in place for incremental layout.
