@@ -581,6 +581,7 @@ var __ks_set_iterator_ctor;
   function asyncInjectReturn(st, value) {
     st.sentinelActive = true;
     st.returnValue = value;
+    asyncReturnSentinel.__ksValue = value;
     return asyncResumeThrow(st, asyncReturnSentinel);
   }
   function asyncRunRequest(st, req) {

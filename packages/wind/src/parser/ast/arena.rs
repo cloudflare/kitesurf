@@ -225,19 +225,19 @@ impl AstArena {
         if hint < 256 {
             return arena;
         }
-        arena.exprs.reserve(hint / 7);
-        arena.expr_list.reserve(hint / 96);
-        arena.stmts.reserve(hint / 32);
-        arena.stmt_list.reserve(hint / 40);
-        arena.pats.reserve(hint / 45);
-        arena.pat_list.reserve(hint / 80);
-        arena.functions.reserve(hint / 96);
-        arena.classes.reserve(hint / 768);
-        arena.class_elem_list.reserve(hint / 192);
-        arena.props.reserve(hint / 112);
-        arena.prop_list.reserve(hint / 112);
-        arena.declarator_list.reserve(hint / 96);
-        arena.array_elem_list.reserve(hint / 384);
+        arena.exprs.reserve(hint / 24);
+        arena.expr_list.reserve(hint / 128);
+        arena.stmts.reserve(hint / 64);
+        arena.stmt_list.reserve(hint / 80);
+        arena.pats.reserve(hint / 96);
+        arena.pat_list.reserve(hint / 160);
+        arena.functions.reserve(hint / 192);
+        arena.classes.reserve(hint / 1024);
+        arena.class_elem_list.reserve(hint / 384);
+        arena.props.reserve(hint / 224);
+        arena.prop_list.reserve(hint / 224);
+        arena.declarator_list.reserve(hint / 192);
+        arena.array_elem_list.reserve(hint / 512);
         arena
     }
 

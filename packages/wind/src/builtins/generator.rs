@@ -132,19 +132,11 @@ fn prelude_entry(
 pub fn install_iterator_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();
-    let prelude = format!(
-        "{}{}",
-        prelude::ITERATOR_PRELUDE_CORE,
-        sequencing::ITERATOR_PRELUDE_SEQUENCING
-    )
-    .replace(
-        "function asyncInjectReturn(st, value) {\n    st.sentinelActive = true;\n    st.returnValue = value;\n    return asyncResumeThrow(st, asyncReturnSentinel);\n  }",
-        "function asyncInjectReturn(st, value) {\n    st.sentinelActive = true;\n    st.returnValue = value;\n    asyncReturnSentinel.__ksValue = value;\n    return asyncResumeThrow(st, asyncReturnSentinel);\n  }",
-    )
-    .replace(
-        "return [Iterator, proto, generatorProto, asyncGenProto, asyncFromSyncProto, AsyncGeneratorFunction, wrapAsyncGen, tryCall, tryGet, meta];",
-        "return [Iterator, proto, generatorProto, asyncGenProto, asyncFromSyncProto, AsyncGeneratorFunction, wrapAsyncGen, tryCall, tryGet, meta, asyncReturnSentinel];",
+    let mut prelude = String::with_capacity(
+        prelude::ITERATOR_PRELUDE_CORE.len() + sequencing::ITERATOR_PRELUDE_SEQUENCING.len(),
     );
+    prelude.push_str(prelude::ITERATOR_PRELUDE_CORE);
+    prelude.push_str(sequencing::ITERATOR_PRELUDE_SEQUENCING);
     let result = vm
         .eval_source(&prelude, &mut host)
         .expect("iterator prelude compiles");
