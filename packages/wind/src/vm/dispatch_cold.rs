@@ -316,7 +316,6 @@ fn typed_get_fast(pin: &Pin, vm: &Vm, payload: u32, index: u32) -> Option<Value>
     if matches!(
         kind,
         crate::realm::TYPED_DATA_VIEW
-            | crate::realm::TYPED_FLOAT32
             | crate::realm::TYPED_FLOAT16
             | crate::realm::TYPED_BIGINT64
             | crate::realm::TYPED_BIGUINT64
@@ -351,12 +350,14 @@ fn typed_get_fast(pin: &Pin, vm: &Vm, payload: u32, index: u32) -> Option<Value>
             Some(&b) => Value::from_i32(i32::from(b)),
             None => Value::UNDEFINED,
         }
-    } else if kind == crate::realm::TYPED_UINT32 || kind == crate::realm::TYPED_INT32 {
+    } else if crate::realm::typed_elem_size(kind) == 4 {
         let start = offset + index as usize * 4;
         match bytes.get(start..start + 4) {
             Some(slice) => {
                 let raw = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
-                if kind == crate::realm::TYPED_INT32 || raw <= i32::MAX as u32 {
+                if kind == crate::realm::TYPED_FLOAT32 {
+                    Value::from_number(f64::from(f32::from_bits(raw)))
+                } else if kind == crate::realm::TYPED_INT32 || raw <= i32::MAX as u32 {
                     Value::from_i32(raw as i32)
                 } else {
                     Value::from_f64(f64::from(raw))
@@ -402,7 +403,6 @@ fn typed_set_fast(pin: &Pin, vm: &mut Vm, payload: u32, index: u32, value: Value
     if matches!(
         kind,
         crate::realm::TYPED_DATA_VIEW
-            | crate::realm::TYPED_FLOAT32
             | crate::realm::TYPED_FLOAT16
             | crate::realm::TYPED_BIGINT64
             | crate::realm::TYPED_BIGUINT64
@@ -410,7 +410,7 @@ fn typed_set_fast(pin: &Pin, vm: &mut Vm, payload: u32, index: u32, value: Value
         return None;
     }
     let size = crate::realm::typed_elem_size(kind);
-    let is_float = kind == crate::realm::TYPED_FLOAT64;
+    let is_float = kind == crate::realm::TYPED_FLOAT32 || kind == crate::realm::TYPED_FLOAT64;
     if (!is_float && !value.is_i32()) || (!value.is_i32() && !value.is_f64()) {
         return None;
     }
@@ -433,11 +433,7 @@ fn typed_set_fast(pin: &Pin, vm: &mut Vm, payload: u32, index: u32, value: Value
     let Some(data) = vm.heap.array_buffers.get_raw_mut(bpayload) else {
         return Some(true);
     };
-    let int = if value.is_i32() {
-        value.as_i32_unchecked()
-    } else {
-        0
-    };
+    let int = value.as_i32().unwrap_or(0);
     let start = view.byte_offset as usize + index as usize * size;
     let Some(dst) = data.bytes.get_mut(start..start + size) else {
         return Some(true);
@@ -448,13 +444,17 @@ fn typed_set_fast(pin: &Pin, vm: &mut Vm, payload: u32, index: u32, value: Value
         dst.copy_from_slice(&int.to_le_bytes());
     } else if kind == crate::realm::TYPED_UINT32 {
         dst.copy_from_slice(&(int as u32).to_le_bytes());
-    } else if kind == crate::realm::TYPED_FLOAT64 {
+    } else if is_float {
         let number = if value.is_i32() {
             f64::from(int)
         } else {
             value.as_f64_unchecked()
         };
-        dst.copy_from_slice(&number.to_le_bytes());
+        if kind == crate::realm::TYPED_FLOAT32 {
+            dst.copy_from_slice(&(number as f32).to_le_bytes());
+        } else {
+            dst.copy_from_slice(&number.to_le_bytes());
+        }
     } else if kind == crate::realm::TYPED_UINT8_CLAMPED {
         dst[0] = int.clamp(0, 255) as u8;
     } else if kind == crate::realm::TYPED_INT8 {

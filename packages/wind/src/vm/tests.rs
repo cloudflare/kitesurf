@@ -18,6 +18,8 @@ use super::*;
 
 #[path = "async_upvalue_tests.rs"]
 mod async_upvalue_tests;
+#[path = "float32_element_tests.rs"]
+mod float32_element_tests;
 
 #[path = "operand_root_tests.rs"]
 mod operand_root_tests;
