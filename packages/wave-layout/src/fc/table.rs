@@ -628,6 +628,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         let mut temp_ctx = LayoutCtx::new(self.ctx.doc, &temp_boxes, &mut *self.ctx.text, &mut *self.ctx.fragments, &mut cache);
         temp_ctx.suppress_cache = true;
         temp_ctx.cache_enabled = false;
+        temp_ctx.has_cell_rows = self.ctx.has_cell_rows;
         let frag = temp_ctx.layout_child(temp_cell, child, &mut exclusions);
         let temp_oofs = std::mem::take(&mut temp_ctx.oof_candidates);
         drop(temp_ctx);

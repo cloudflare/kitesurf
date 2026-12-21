@@ -260,6 +260,7 @@ impl LayoutEngine {
             let prev = &self.prev_fragments;
             let mut ctx = LayoutCtx::new(Some(doc), boxes, text, fragments, cache);
             ctx.cache_enabled = reuse_allowed || incremental;
+            ctx.has_cell_rows = self.round_grid.is_some();
             if reuse_allowed {
                 ctx = ctx.with_prev_fragments(prev);
             }
@@ -623,6 +624,7 @@ impl LayoutEngine {
             );
             ctx.suppress_cache = true;
             ctx.cache_enabled = false;
+            ctx.has_cell_rows = self.round_grid.is_some();
             ctx.layout_child(box_id, &space, &mut exclusions)
         };
         if new_id == old_id {
@@ -1243,16 +1245,17 @@ mod tests {
     fn outside_markers_share_the_baseline_of_the_first_line() {
         let (doc, engine) = layout_html(
             "<!doctype html><html><head><style>body,p{margin:0} #tall span{font-size:40px}\
-             #leading{line-height:50px} #padded{padding-top:5.3px}\
+             #leading{line-height:50px} #big::marker{font-size:40px} #padded{padding-top:5.3px}\
              #block p{padding-top:20px} #moved p{position:relative;top:7px}\
              #image canvas{display:block;width:10px;height:50px}</style></head><body><ol>\
-             <li id='tall'><span>x</span></li><li id='leading'>x</li>\
+             <li id='tall'><span>x</span></li><li id='leading'>x</li><li id='big'>x</li>\
              <li id='padded'>x</li><li id='block'><p>x</p></li><li id='moved'><p>x</p></li>\
              <li id='image'><canvas></canvas>x</li></ol></body></html>",
         );
         for (id, baseline) in [
             ("tall", 32.0),
             ("leading", 30.0),
+            ("big", 32.0),
             ("padded", 18.3),
             ("block", 33.0),
             ("moved", 13.0),
@@ -1277,6 +1280,199 @@ mod tests {
         }
     }
 
+    /// List items on 40px lines with their baseline at 25px. The 40px markers get an ascent of
+    /// 32px from these fallback fonts, one pixel less than from common serif fonts.
+    fn line_items(rules: &str, items: &str) -> (Document, LayoutEngine) {
+        layout_html(&format!(
+            "<!doctype html><html><head><style>body,div,p,ul{{margin:0}} ul{{font-size:16px;\
+             line-height:40px}} {rules}</style></head><body><ul>{items}</ul></body></html>"
+        ))
+    }
+
+    /// The height of an item and its first baseline, which the marker must share. Without a line
+    /// the marker starts where the content of the item does.
+    fn item_line(doc: &Document, engine: &LayoutEngine, id: &str) -> (f32, Option<f32>) {
+        let node = node_id(doc, id);
+        let item = item_fragment(engine, node);
+        match item.first_baseline() {
+            Some(baseline) => close(outside_marker_baseline(engine, node), baseline),
+            None => close(outside_marker_rect(engine, node).y, 0.0),
+        }
+        (item.border_rect.height, item.first_baseline())
+    }
+
+    /// Compare the items and their first fragments, which are markers unless the item has none,
+    /// with those of a page that was never edited.
+    fn assert_items_match_fresh(doc: &Document, engine: &LayoutEngine, ids: &[&str]) {
+        let mut fresh = LayoutEngine::new();
+        let _ = fresh.layout_document(doc, &mut TextContext::new());
+        let first = |engine: &LayoutEngine, id: &str| {
+            let child = item_fragment(engine, node_id(doc, id)).first_child?;
+            engine.fragments().get(child).map(|child| child.border_rect)
+        };
+        for id in ids {
+            assert_eq!(rect_of(doc, engine, id), rect_of(doc, &fresh, id), "{id}");
+            assert_eq!(first(engine, id), first(&fresh, id), "in {id}");
+        }
+    }
+
+    #[test]
+    fn the_line_box_of_an_outside_marker_joins_the_first_line() {
+        let (doc, engine) = line_items(
+            "#large::marker,#tight::marker,#normal::marker,#lines::marker{font-size:40px}\
+             #tight,#leading,#block div,#clip div{line-height:20px} #normal{line-height:normal}\
+             #leading::marker{line-height:60px} #small::marker{font-size:8px}\
+             #clip div{overflow:hidden}",
+            "<li id='plain'>x</li><li id='large'>x</li><li id='tight'>x</li>\
+             <li id='normal'>x</li><li id='leading'>x</li><li id='small'>x</li>\
+             <li id='lines'>x<br>y</li><li id='block'><div id='child'>x</div></li>\
+             <li id='clip'><div>x</div></li>",
+        );
+        for (id, height, baseline) in [
+            ("plain", 40.0, 25.0),
+            ("large", 47.0, 32.0),
+            ("tight", 27.0, 22.0),
+            ("normal", 35.0, 32.0),
+            ("leading", 40.0, 35.0),
+            ("small", 40.0, 25.0),
+            ("lines", 87.0, 32.0),
+            ("block", 30.0, 25.0),
+            ("clip", 30.0, 25.0),
+        ] {
+            let line = item_line(&doc, &engine, id);
+            assert_eq!(line, (height, Some(baseline)), "{id}");
+        }
+        let (item, child) = (
+            rect_of(&doc, &engine, "block"),
+            rect_of(&doc, &engine, "child"),
+        );
+        assert_eq!((child.y - item.y, child.height), (10.0, 20.0));
+    }
+
+    #[test]
+    fn an_item_without_a_line_is_as_tall_as_the_line_of_its_marker() {
+        let (doc, engine) = line_items(
+            "#tight{line-height:20px} #bare::marker{content:none} #none{list-style:none}\
+             #hidden{display:none} #through p{margin:10px 0}",
+            "<li id='empty'></li><li id='blank'> </li><li id='tight'></li>\
+             <li id='low'><div style='height:20px'></div></li>\
+             <li id='high'><div style='height:90px'></div></li>\
+             <li id='none'></li><li id='bare'></li><li id='hidden'></li><li id='last'>x</li>\
+             <li id='through'><p></p></li>",
+        );
+        for (id, height) in [
+            ("empty", 40.0),
+            ("blank", 40.0),
+            ("tight", 20.0),
+            ("low", 40.0),
+            ("high", 90.0),
+            ("through", 40.0),
+        ] {
+            assert_eq!(item_line(&doc, &engine, id), (height, None), "{id}");
+        }
+        let top = |id: &str| rect_of(&doc, &engine, id).y;
+        close(top("none") - top("empty"), 40.0 + 40.0 + 20.0 + 40.0 + 90.0);
+        close(top("last") - top("none"), 0.0);
+        close(top("through") - top("last"), 50.0);
+    }
+
+    #[test]
+    fn terminal_rows_ignore_the_lines_of_markers() {
+        let ids = ["plain", "empty", "large", "block", "last"];
+        let rows = |list_style: &str| {
+            let mut doc = Document::from_html(&format!(
+                "<!doctype html><html><head><style>body,p,ul{{margin:0}} ul{{font-size:13.3333px;\
+                 line-height:17px;list-style:{list_style}}} #large::marker{{font-size:40px}}\
+                 </style></head><body><ul><li id='plain'>x</li><li id='empty'></li>\
+                 <li id='large'>x</li><li id='block'><p>x</p></li><li id='last'>x</li></ul>\
+                 </body></html>"
+            ));
+            doc.resolve_styles();
+            let mut engine = LayoutEngine::new();
+            engine.set_round_grid(Some((8.0, 17.0)));
+            engine.layout_document(&doc, &mut TextContext::new());
+            ids.map(|id| rect_of(&doc, &engine, id))
+        };
+        assert_eq!(rows("disc"), rows("none"));
+    }
+
+    #[test]
+    fn ordinary_markers_are_not_measured_and_no_marker_is_laid_out_twice() {
+        let items = "<li>x</li><li><p>x</p></li>".repeat(20);
+        let count = |rules: &str| {
+            crate::fc::MARKER_STRUTS.with(|count| count.set(0));
+            let (_, engine) = line_items(rules, &items);
+            let measured = crate::fc::MARKER_STRUTS.with(|count| count.get());
+            (engine.fragments().len(), measured)
+        };
+        let (bare, measured) = count("ul{list-style:none}");
+        assert_eq!(measured, 0);
+        assert_eq!(count(""), (bare + 40, 0), "one fragment for each marker");
+        assert_eq!(count("li::marker{font-size:40px}"), (bare + 40, 40));
+    }
+
+    #[test]
+    fn editing_an_item_leaves_the_lines_of_other_markers_alone() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>body,p,ul{margin:0} ul{line-height:20px}\
+             li::marker{font-size:40px}</style></head><body><ul>",
+        );
+        for i in (0..60).step_by(2) {
+            let next = i + 1;
+            html.push_str(&format!(
+                "<li id='i{i}'>x</li><li id='i{next}'><p>x</p></li>"
+            ));
+        }
+        html.push_str("</ul></body></html>");
+        let (mut doc, mut text, mut engine) = incremental_layout(&html);
+        let item = node_id(&doc, "i30");
+        let child = doc.links(item).and_then(|links| links.first_child);
+        assert!(doc.set_text(child.expect("text child"), "word"));
+        doc.resolve_styles();
+        crate::fc::MARKER_STRUTS.with(|count| count.set(0));
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        assert_eq!(engine.last_cache_hits(), 59, "clean list items are reused");
+        let measured = crate::fc::MARKER_STRUTS.with(|count| count.get());
+        assert_eq!(measured, 1, "only the edited item measures its marker");
+        assert_items_match_fresh(&doc, &engine, &["i0", "i29", "i30", "i31", "i59"]);
+    }
+
+    #[test]
+    fn marker_lines_stay_fresh_through_edits() {
+        let (mut doc, mut text, mut engine) = incremental_layout(
+            "<!doctype html><html><head><style>body,p,ul{margin:0} ul{line-height:40px}\
+             p{line-height:20px} li::marker{font-size:40px}</style></head><body><ul id='list'>\
+             <li id='line'>x</li><li id='block'><p>x</p></li><li id='empty'></li>\
+             <li id='last'>x</li></ul></body></html>",
+        );
+        let ids = ["line", "block", "empty", "last"];
+        let height = |engine: &LayoutEngine, item: NodeId| {
+            let item = item_fragment(engine, item);
+            item.border_rect.height
+        };
+        let item = node_id(&doc, "line");
+        close(height(&engine, item), 47.0);
+        let child = doc.links(item).and_then(|links| links.first_child);
+        assert!(doc.set_text(child.expect("text child"), ""));
+        doc.resolve_styles();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        assert_items_match_fresh(&doc, &engine, &ids);
+        close(height(&engine, item), 40.0);
+        for (style, expected) in [("line-height:20px", 20.0), ("list-style:none", 0.0)] {
+            assert!(doc.set_attr(
+                node_id(&doc, "list"),
+                style_attr(),
+                wave_dom::element::NamespaceId::None,
+                None,
+                style
+            ));
+            doc.resolve_styles();
+            let _ = engine.layout_document_incremental(&mut doc, &mut text);
+            assert_items_match_fresh(&doc, &engine, &ids);
+            close(height(&engine, item), expected);
+        }
+    }
+
     #[test]
     fn outside_markers_follow_vertical_lines() {
         for mode in ["vertical-rl", "vertical-lr"] {
@@ -1290,7 +1486,10 @@ mod tests {
                 let item = item_fragment(&engine, node_id(&doc, id)).border_rect;
                 let marker = outside_marker_rect(&engine, node_id(&doc, id));
                 assert!(marker.height > 20.0, "{mode} {id}: {marker:?}");
-                close(marker.x + marker.width * 0.5, item.width * 0.5);
+                close(item.width, if id == "big" { 32.0 } else { 16.0 });
+                let is_from_left = mode == "vertical-lr";
+                let centre = if is_from_left { item.width - 8.0 } else { 8.0 };
+                close(marker.x + marker.width * 0.5, centre);
                 if id == "rtl" {
                     close(marker.y, item.height);
                 } else {

@@ -327,6 +327,7 @@ mod inner {
         // direction, which puts the inline-start padding on the wrong side when they differ.
         let own_padding = physical_edges_to_logical(edges_to_physical(padding), mode, box_dir);
         let mut walker = Walker {
+            marker: ctx.line_marker(box_id),
             ctx, exclusions, space, content_inline, content_phys: provisional_phys,
             definite_content_block: explicit_content, child_pct_block,
             mode, dir: box_dir, content_origin_x, content_origin_y,
@@ -343,6 +344,7 @@ mod inner {
             max_x: 0.0, max_y: 0.0, min_x: 0.0, min_y: 0.0, intrinsic: IntrinsicAccum::default(),
         };
         walker.walk(box_id);
+        walker.finish_marker();
         let Walker { ctx, exclusions, cursor, pending, first_baseline, last_baseline, ink, max_x, max_y, min_x, min_y, intrinsic, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, .. } = walker;
         let used_height_zero = explicit_content.unwrap_or(0.0).max(min_h).min(max_h).max(0.0) <= 0.0;
         let self_collapsing_parent = !establishes
@@ -474,6 +476,7 @@ mod inner {
     }
 
     struct Walker<'a, 'b> {
+        marker: Option<BoxId>,
         ctx: &'a mut LayoutCtx<'b>, exclusions: &'a mut ExclusionSpace, space: &'a ConstraintSpace,
         content_inline: f32, content_phys: PhysicalSize, definite_content_block: Option<f32>, child_pct_block: Option<f32>,
         content_origin_x: f32, content_origin_y: f32, logical_padding: LogicalEdges,
@@ -919,6 +922,7 @@ mod inner {
                     }
                 }
             }
+            placed_border_top += self.marker_push(fragment, child_block, self_collapsing);
             let (rel_x, rel_y) = relative_offset(style, self.content_inline, self.definite_content_block);
             let (rel_inline, rel_block) = physical_delta_to_logical(rel_x, rel_y, self.mode, self.dir);
             let inline_origin = inline_shift + margin_logical.inline_start.unwrap_or(0.0);
@@ -959,6 +963,28 @@ mod inner {
             let cmin = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
             let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m;
             self.intrinsic.add(style, cmin, cmax);
+        }
+
+        /// How far a child moves so that the line of this item's marker, which shares the child's
+        /// first baseline, starts no higher than the child. A child without a line stays in place.
+        fn marker_push(&mut self, fragment: FragmentId, child_block: f32, self_collapsing: bool) -> f32 {
+            let Some(marker) = self.marker else { return 0.0 };
+            let Some(line) = self.ctx.first_marker_line(fragment, self.mode, self.dir) else { return 0.0 };
+            self.marker = None;
+            let fits = line.strut_of.is_some_and(|owner| self.ctx.shares_strut(marker, owner));
+            if fits || self_collapsing { return 0.0; }
+            let from_end = matches!(self.mode, WritingMode::VerticalRl | WritingMode::SidewaysRl);
+            let ascent = if from_end { child_block - line.baseline } else { line.baseline };
+            (self.ctx.marker_strut(marker).ascent - ascent).max(0.0)
+        }
+
+        /// A marker that no child took forms the only line of the item. It gives the item a height
+        /// and keeps the margins from collapsing through it.
+        fn finish_marker(&mut self) {
+            let Some(marker) = self.marker else { return };
+            if self.collapse_top_open { self.collapsed_top.combine(std::mem::take(&mut self.pending)); }
+            let margin = if self.collapse_bottom_allowed { 0.0 } else { self.pending.sum() };
+            self.cursor = self.cursor.max(self.ctx.marker_strut(marker).size - margin);
         }
 
         fn update_baselines(&mut self, fragment_id: FragmentId) {
