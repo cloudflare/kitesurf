@@ -31,6 +31,7 @@ fn is_property_key_start(kind: TokenKind) -> bool {
             | TokenKind::Keyword(_)
             | TokenKind::String
             | TokenKind::Number { .. }
+            | TokenKind::BigInt
             | TokenKind::Punct(Punct::LBracket)
     )
 }

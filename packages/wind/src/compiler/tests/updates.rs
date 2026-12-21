@@ -34,6 +34,26 @@ fn rejected_const_stores_do_not_overwrite_the_binding() {
 }
 
 #[test]
+fn bigint_property_names_use_exact_decimal_strings() {
+    let source = r#"
+        let obj = { 9_007_199_254_740_993n: 1, 0x10n() { return 2; }, get 0b11n() { return 3; } };
+        let { 0x20_0000_0000_0001n: exact, 0o20n: method } = obj;
+        class C {
+            1n() { return 4; }
+            static get 0xFn() { return 5; }
+            0b1_10n = 6;
+        }
+        let c = new C();
+        [obj['9007199254740993'], exact, method(), obj[3], c[1](), C[15], c[6]].join();
+    "#;
+    assert_eq!(eval(source), "1,1,2,3,4,5,6");
+    for source in ["({1n})", "({-1n: 1})", "let {1n} = {};"] {
+        let error = crate::eval_fresh(source).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::SyntaxError, "{source}");
+    }
+}
+
+#[test]
 fn large_numeric_keys_keep_their_unsigned_names_on_element_misses() {
     let source = r#"
         var o = { "2147483648": 11, "-2147483648": 22, "4294967295": 33, "-1": 44 };

@@ -33,6 +33,7 @@ fn is_property_key_start(kind: TokenKind) -> bool {
             | TokenKind::Keyword(_)
             | TokenKind::String
             | TokenKind::Number { .. }
+            | TokenKind::BigInt
             | TokenKind::Punct(Punct::LBracket)
     )
 }
@@ -58,6 +59,23 @@ impl Parser<'_> {
                 let (id, _) = self.parse_string_token()?;
                 Ok(ParsedKey {
                     key: PropKey::String(id),
+                    shorthand: None,
+                })
+            }
+            TokenKind::BigInt => {
+                let span = self.bump()?;
+                let digits = self.slice(span).trim_end_matches('n').replace('_', "");
+                // Decimal tokens are already canonical. Convert only prefixed literals,
+                // without rounding their values through the Number representation.
+                let name = if digits.starts_with('0') && digits.len() > 1 {
+                    crate::builtins::bigint_ops::from_str_ecma(&digits)
+                        .ok_or_else(|| JsError::syntax("Invalid BigInt literal", span))?
+                        .to_string()
+                } else {
+                    digits
+                };
+                Ok(ParsedKey {
+                    key: PropKey::String(self.arena.intern_str(&name)),
                     shorthand: None,
                 })
             }
