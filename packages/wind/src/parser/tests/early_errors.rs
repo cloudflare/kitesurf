@@ -158,6 +158,27 @@ fn break_continue_and_labels() {
 }
 
 #[test]
+fn directive_prologue_strict_escapes() {
+    for source in [
+        r#"function f() { "\1"; "use strict"; }"#,
+        r#"(function () { "\052"; "use strict"; });"#,
+        r#"function f() { "\8"; "use strict"; }"#,
+        r#"function f() { "\01"; "use strict"; }"#,
+    ] {
+        parse_err(source);
+    }
+    for source in [
+        r#"function f() { "\1"; 0; "use strict"; }"#,
+        r#"function f() { "\0"; "use strict"; }"#,
+        r#"{ "use strict"; } with ({}) {}"#,
+        r#"function f() { { "\1"; "use strict"; } }"#,
+        r#"function f() { 5; "\145"; function g() { "use strict"; } }"#,
+    ] {
+        parse_ok(source);
+    }
+}
+
+#[test]
 fn deep_nesting_returns_syntax_error_without_overflow() {
     let parens = format!("{}1{}", "(".repeat(1000), ")".repeat(1000));
     assert!(parse_program(&parens, false).is_err());

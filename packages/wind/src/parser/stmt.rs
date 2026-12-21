@@ -10,8 +10,8 @@ pub(crate) use decl::{FunctionMode, MethodOptions, ParamArity};
 
 use smallvec::SmallVec;
 
-use super::ast::{CatchClause, ExprId, ExprKind, StmtId, StmtKind, VarKind};
-use super::lexer::{Kw, Punct, TokenKind};
+use super::ast::{AstArena, CatchClause, ExprId, ExprKind, StmtId, StmtKind, VarKind};
+use super::lexer::{Kw, Punct, TokenKind, decode_string};
 use super::{Parser, Token};
 use crate::atom::Atom;
 use crate::parser::PError as JsError;
@@ -53,8 +53,17 @@ impl Parser<'_> {
         &mut self,
         stop_at_brace: bool,
     ) -> Result<(SmallVec<[StmtId; 8]>, bool), JsError> {
+        self.parse_statement_list_inner(stop_at_brace, true)
+    }
+
+    fn parse_statement_list_inner(
+        &mut self,
+        stop_at_brace: bool,
+        allow_directives: bool,
+    ) -> Result<(SmallVec<[StmtId; 8]>, bool), JsError> {
         let mut stmts: SmallVec<[StmtId; 8]> = SmallVec::new();
-        let mut in_prologue = true;
+        let mut in_prologue = allow_directives;
+        let mut directive_spans: SmallVec<[Span; 4]> = SmallVec::new();
         let mut had_use_strict = false;
         loop {
             if self.at_eof() || (stop_at_brace && self.at_punct(Punct::RBrace)) {
@@ -65,8 +74,15 @@ impl Parser<'_> {
             let raw_use_strict = directive_candidate && self.raw_is_use_strict(dir_span);
             let stmt = self.parse_statement(false)?;
             if directive_candidate && self.is_directive_stmt(stmt, dir_span) {
+                directive_spans.push(dir_span);
                 if raw_use_strict {
-                    self.strict = true;
+                    if !self.strict {
+                        for &span in &directive_spans {
+                            let mut scratch = AstArena::new();
+                            let _ = decode_string(&mut scratch, self.source, span, true)?;
+                        }
+                        self.strict = true;
+                    }
                     had_use_strict = true;
                 }
             } else {
@@ -269,7 +285,7 @@ impl Parser<'_> {
         let saved_top_level = self.module_top_level;
         self.module_top_level = false;
         let result = (|| {
-            let (stmts, _) = self.parse_statement_list(true)?;
+            let (stmts, _) = self.parse_statement_list_inner(true, false)?;
             let end = self.expect_punct(Punct::RBrace)?.end;
             let range = self.arena.append_stmts(&stmts);
             Ok(self
