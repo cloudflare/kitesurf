@@ -82,6 +82,31 @@ fn run(source: &str) -> String {
 }
 
 #[test]
+fn array_length_survives_dictionary_storage() {
+    for (setup, expected) in [
+        ("a.x = 1; a.y = 2; delete a.x;", "3,3,3"),
+        ("Reflect.defineProperty(a, 'x', { value: 1 });", "3,3,3"),
+        ("def(a, 'x', { value: 1 });", "3,3,3"),
+        ("def(a, 'x', { get() { return 1; } });", "3,3,3"),
+        ("for (let i = 0; i < 100; i++) a['k' + i] = i;", "3,3,3"),
+        ("a.x = 1; a.y = 2; delete a.x; a.push(4);", "4,4,4"),
+        ("def(a, 'x', { value: 1 }); a.push(4);", "4,4,4"),
+        ("def(a, 'x', { value: 1 }); a[5] = 4;", "6,6,6"),
+        ("def(a, 'x', { value: 1 }); a.length = 1;", "1,1,1"),
+        ("a.x = 1; a.y = 2; delete a.x; a.length = 1;", "1,1,1"),
+    ] {
+        let source = format!(
+            "const def = Object.defineProperty; let a = [1, 2, 3]; {setup} let n = 0; \
+             for (let i = 0; i < a.length; i++) n++; \
+             [n, a.length, Reflect.get(a, 'length')].join()"
+        );
+        assert_eq!(crate::eval_fresh(&source).unwrap(), expected, "{setup}");
+    }
+    let typed = "let a = new Uint8Array(3); a.x = 1; a.y = 2; delete a.x; a.length";
+    assert_eq!(crate::eval_fresh(typed).unwrap(), "3");
+}
+
+#[test]
 fn plain_spread_owns_its_slots_and_preserves_the_destination_prototype() {
     let source = r#"
         var base = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10 };
