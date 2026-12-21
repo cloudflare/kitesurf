@@ -5,7 +5,7 @@
 //! Direct eval compilation: caller scope bindings, Annex B hoisting, and eval AST wrapping.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ChunkFlags, ExtOp, Opcode};
+use crate::compiler::bytecode::{ChunkFlags, ExtOp, Opcode, UpvalueDesc};
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::{
     analyze_lexicals, collect_block_lexicals, collect_function_vars, pattern_names, BindingKind,
@@ -345,6 +345,16 @@ fn eval_binding_kind(code: u8) -> BindingKind {
     }
 }
 
+/// Binds a name the caller holds as an upvalue unless a caller local shadows it; eval then
+/// shares the caller closure's cell rather than reading a caller register.
+fn bind_captured(c: &mut Compiler<'_>, atom: Atom) -> Result<Option<u32>, JsError> {
+    if c.local_binding(atom).is_some() {
+        return Ok(None);
+    }
+    c.bind_local(atom, BindingKind::Var, 0, 0, false, false)?;
+    Ok(c.local_binding(atom).map(|binding| binding.id))
+}
+
 fn compile_eval_statements(
     c: &mut Compiler<'_>,
     arena: &AstArena,
@@ -396,7 +406,12 @@ impl Program {
         c.push_func(None, false, false, Atom::INVALID);
         let parent_scope = c.push_scope_frame(0);
         c.ctx_mut().func_scope = parent_scope;
+        let mut captured: SmallVec<[(u32, u16); 1]> = SmallVec::new();
         for &(atom, slot, code) in bindings {
+            if code == 6 {
+                captured.extend(bind_captured(&mut c, atom)?.map(|id| (id, slot)));
+                continue;
+            }
             let kind = eval_binding_kind(code);
             if let Ok(reg) = u8::try_from(slot) {
                 c.bind_local(atom, kind, reg, 0, false, false)?;
@@ -405,6 +420,14 @@ impl Program {
             }
         }
         c.push_func(Some(0), strict, true, Atom::INVALID);
+        for (id, index) in captured {
+            let ctx = c.ctx_mut();
+            ctx.upvalue_cache.push((id, ctx.upvalues.len() as u16));
+            ctx.upvalues.push(UpvalueDesc {
+                is_local: false,
+                index,
+            });
+        }
         c.ctx_mut().name = c.atom_eval;
         let mut flags = 0u16;
         if strict {
@@ -428,7 +451,12 @@ impl Program {
             nested_funcs
                 .iter()
                 .copied()
-                .filter(|atom| bindings.iter().any(|entry| entry.0 == *atom))
+                .filter(|atom| {
+                    let rebound = hoisted.iter().any(|(name, _)| name == atom);
+                    bindings
+                        .iter()
+                        .any(|entry| entry.0 == *atom && (entry.2 != 6 || rebound))
+                })
                 .collect()
         } else {
             SmallVec::new()

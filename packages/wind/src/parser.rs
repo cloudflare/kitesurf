@@ -360,7 +360,9 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn restore_scope(&mut self, saved: SavedContext) {
-        let inner_mentions_arguments = self.mentions_arguments;
+        // Direct eval in an arrow can name `arguments`, which resolves outside the arrow; the
+        // enclosing function must create the object so the arrow can capture it for eval.
+        let inner_mentions_arguments = self.mentions_arguments || self.has_dynamic_env;
         self.strict = saved.strict;
         self.ctx = saved.ctx;
         self.labels = saved.labels;

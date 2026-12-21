@@ -4,6 +4,7 @@
 
 //! Compiler, verifier, and swap tests.
 
+mod arrow_arguments;
 mod boa_cases;
 mod features;
 mod super_home;
