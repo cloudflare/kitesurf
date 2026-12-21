@@ -24,6 +24,8 @@ fn startup_scan_collects_all_buckets_and_skips_inert_templates() {
   <svg><g><use href="/sprite.svg#a"></use></g></svg>
   <use href="#outside-svg"></use>
   <iframe srcdoc=""></iframe>
+  <select></select><select size="2"></select><select multiple></select>
+  <template><select multiple></select></template>
   <script>1</script>
 </body>
 </html>"##;
@@ -56,5 +58,6 @@ fn startup_scan_collects_all_buckets_and_skips_inert_templates() {
     assert_eq!(scan.svg_uses.len(), 1);
     assert_eq!(scan.preload_links.len(), 2);
     assert_eq!(scan.iframes.len(), 1);
+    assert_eq!(scan.sized_selects, to_u32("select[size],select[multiple]"));
     assert_eq!(scan.scripts.len(), 2);
 }

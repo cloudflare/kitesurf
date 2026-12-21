@@ -10,6 +10,8 @@ import {
   HTMLOptionsCollectionCls,
   OPTIONS_OWNER_SYM,
   elementDocument,
+  elementFor,
+  dom,
   ksGlobal,
 } from "../../state.js";
 import { optionSelected, optionsCache } from "../../registries.js";
@@ -334,5 +336,27 @@ class HTMLOptGroupElement extends HTMLElement implements Idl.HTMLOptGroupElement
 installValidityMixin(HTMLSelectElement);
 
 defineReflectedUnsignedLong(HTMLSelectElement.prototype, "size", "size", 0);
+
+// Reveal the initial selection at the first rendering opportunity, after
+// parser scripts can set offsets. Later user scrolling must stick.
+export function revealInitialListboxSelections(ids: readonly number[]): void {
+  const owner = dom;
+  ksGlobal.requestAnimationFrame?.(() => {
+    if (owner !== dom) return;
+    for (const id of ids) {
+      const select = elementFor(id);
+      if (!(select instanceof HTMLSelectElement) || !select.isConnected) continue;
+      if (!select.multiple && select.size <= 1) continue;
+      const option = selectedOptionsOf(select)[0];
+      if (!option) continue;
+      const top = select.getBoundingClientRect().top + select.clientTop;
+      const bottom = top + select.clientHeight;
+      const row = option.getBoundingClientRect();
+      if (row.top < top) select.scrollTop += row.top - top;
+      else if (row.bottom > bottom) select.scrollTop += row.bottom - bottom;
+      if (select.scrollLeft !== 0) select.scrollLeft = 0;
+    }
+  });
+}
 
 export { HTMLOptGroupElement, HTMLOptionElement, HTMLSelectElement };
