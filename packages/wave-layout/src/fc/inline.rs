@@ -1416,9 +1416,14 @@ fn resolve_paragraph_bidi(s: &mut InlineScratch, plaintext: bool, base_rtl: bool
 fn clip_bidi_runs(global: &[BidiRun], start: usize, end: usize, out: &mut Vec<BidiRun>) {
     out.clear();
     if start >= end { return; }
-    for run in global {
+    // Runs are in text order and a text item overlaps few of them. Every item of a paragraph asks,
+    // so starting from the first run would cost items times runs in mixed-direction text.
+    let first = global.partition_point(|run| run.end as usize <= start);
+    for run in &global[first..] {
+        #[cfg(test)]
+        crate::lookup_steps::record();
         let (rs, re) = (run.start as usize, run.end as usize);
-        if re <= start || rs >= end { continue; }
+        if rs >= end { break; }
         let (a, b) = (rs.max(start) - start, re.min(end) - start);
         if a < b {
             out.push(BidiRun {

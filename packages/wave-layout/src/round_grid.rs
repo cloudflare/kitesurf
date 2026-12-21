@@ -13,35 +13,49 @@ use crate::FragmentId;
 /// The unit Chrome stores layout in, so edges that should meet are exactly equal.
 pub(crate) const LAYOUT_UNIT: (f32, f32) = (1.0 / 64.0, 1.0 / 64.0);
 
-/// Saved pre-rounding state so incremental cache reuse sees unrounded geometry.
+/// Saved pre-rounding state so incremental cache reuse sees unrounded geometry. The fragment
+/// index is the slot, because every flex item and inline image looks up its own rect.
 #[derive(Debug, Default)]
 pub(crate) struct RoundBackup {
-    rects: Vec<(FragmentId, PhysicalRect)>,
-    cells: Vec<CellBackup>,
+    rects: Vec<Option<PhysicalRect>>,
+    cells: Vec<Option<CellBackup>>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct CellBackup {
-    id: FragmentId,
     border: PhysicalEdges,
     padding: PhysicalEdges,
     payload: FragmentPayload,
 }
 
+fn save<T>(slots: &mut Vec<Option<T>>, id: FragmentId, value: T) {
+    let index = id.index() as usize;
+    if index >= slots.len() {
+        slots.resize_with(index + 1, || None);
+    }
+    slots[index] = Some(value);
+}
+
+fn saved<T: Copy>(slots: &[Option<T>]) -> impl Iterator<Item = (FragmentId, T)> + '_ {
+    (0u32..)
+        .zip(slots)
+        .filter_map(|(index, slot)| FragmentId::from_index(index).zip(*slot))
+}
+
 impl RoundBackup {
     /// Restore the previous pass's unrounded fragment geometry.
     pub(crate) fn restore(&mut self, tree: &mut FragmentTree) {
-        for &(id, rect) in &self.rects {
+        for (id, rect) in saved(&self.rects) {
             if let Some(fragment) = tree.get_mut(id) {
                 fragment.border_rect = rect;
             }
         }
-        for backup in &self.cells {
-            if let Some(fragment) = tree.get_mut(backup.id) {
+        for (id, backup) in saved(&self.cells) {
+            if let Some(fragment) = tree.get_mut(id) {
                 fragment.set_payload(backup.payload);
             }
-            tree.set_border(backup.id, backup.border);
-            tree.set_padding(backup.id, backup.padding);
+            tree.set_border(id, backup.border);
+            tree.set_padding(id, backup.padding);
         }
         self.clear();
     }
@@ -54,18 +68,15 @@ impl RoundBackup {
 
     /// Unrounded border rect recorded for `id`, when present.
     pub(crate) fn unrounded_rect(&self, id: FragmentId) -> Option<PhysicalRect> {
-        self.rects
-            .iter()
-            .rev()
-            .find_map(|&(fragment, rect)| (fragment == id).then_some(rect))
+        #[cfg(test)]
+        crate::lookup_steps::record();
+        self.rects.get(id.index() as usize).copied().flatten()
     }
 
     /// Unrounded border and padding edges recorded for `id`.
     pub(crate) fn unrounded_edges(&self, id: FragmentId) -> Option<(PhysicalEdges, PhysicalEdges)> {
-        self.cells
-            .iter()
-            .rev()
-            .find_map(|cell| (cell.id == id).then_some((cell.border, cell.padding)))
+        let cell = self.cells.get(id.index() as usize).copied().flatten()?;
+        Some((cell.border, cell.padding))
     }
 }
 
@@ -257,16 +268,17 @@ fn round_fragment(
         width: (rounded_far.0 - rounded_pos.0).max(0.0),
         height: (rounded_far.1 - rounded_pos.1).max(0.0),
     };
-    backup.rects.push((id, rect));
+    save(&mut backup.rects, id, rect);
     if use_cell_grid {
         let border = fragment.border(tree);
         let padding = fragment.padding(tree);
-        backup.cells.push(CellBackup {
-            id,
+        let payload = fragment.payload();
+        let cell = CellBackup {
             border,
             padding,
-            payload: fragment.payload(),
-        });
+            payload,
+        };
+        save(&mut backup.cells, id, cell);
         apply_cell_grid(tree, id, pos, far, steps, border, padding);
     }
     if let Some(target) = tree.get_mut(id) {
