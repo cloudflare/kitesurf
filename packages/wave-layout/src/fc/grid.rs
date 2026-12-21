@@ -393,11 +393,12 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .max(0.0)
     });
     let width_value = axis_value(style, mode, Axis::Columns);
-    let intrinsic_inline = matches!(
+    let orthogonal_auto_inline = space.orthogonal && width_value.is_auto();
+    let intrinsic_inline = (matches!(
         width_value,
         LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent
-    )
-    .then(|| ctx.measure_intrinsic(id, space));
+    ) || orthogonal_auto_inline)
+        .then(|| ctx.measure_intrinsic(id, space));
     let border_i = if let Some(sizes) = intrinsic_inline {
         let avail_content =
             used_content_i.map_or_else(|| (avail_i - margin_i - inset_i).max(0.0), |value| value);
@@ -405,6 +406,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             LengthPctAuto::MinContent => sizes.min_content,
             LengthPctAuto::MaxContent => sizes.max_content,
             LengthPctAuto::FitContent => {
+                sizes.max_content.min(avail_content).max(sizes.min_content)
+            }
+            LengthPctAuto::Auto if orthogonal_auto_inline => {
                 sizes.max_content.min(avail_content).max(sizes.min_content)
             }
             _ => sizes.max_content,
@@ -549,6 +553,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let fixed_rows = fixed_row_tracks(&row_defs, definite_b);
     let mut item_space = space.clone();
     item_space.pct_inline = Some(content_i);
+    item_space.orthogonal = false;
     let (mut items, mut oof) = collect(
         ctx,
         id,
@@ -1225,6 +1230,7 @@ fn contribution(
         let mb = m.block_start.unwrap_or(0.0) + m.block_end.unwrap_or(0.0);
         let mut measure_space = space.clone();
         measure_space.pct_block = block_basis;
+        measure_space.orthogonal = false;
         let size =
             crate::fc::replaced_oof::resolve_replaced_size(s, ctx.boxes.meta(id), &measure_space);
         let logical_size = PhysicalSize {
@@ -1281,6 +1287,7 @@ fn contribution(
         measure_space.pct_block = block_basis;
     }
     measure_space.pct_inline = None;
+    measure_space.orthogonal = false;
     let intrinsic = ctx.measure_intrinsic(id, &measure_space);
     let orthogonal = s.writing_mode.is_vertical() != mode.is_vertical();
     let (intrinsic_i_min, intrinsic_i_max, intrinsic_b_min, intrinsic_b_max) = if orthogonal {
@@ -2868,6 +2875,7 @@ fn probe_item_block(
     cs.is_new_bfc = true;
     cs.fragmentainer_offset = 0.0;
     cs.bfc_inline_offset = 0.0;
+    cs.orthogonal = false;
     cs.subgrid_cols = None;
     cs.subgrid_rows = None;
     let mark = ctx.fragments.mark();
@@ -3235,6 +3243,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         cs.used_inline = Some(hb);
         cs.used_block = width_definite.then_some(wi);
         cs.definite_block = width_definite;
+        cs.orthogonal = false;
     } else {
         cs.available = LogicalSize {
             inline: wi,
@@ -3247,6 +3256,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         cs.used_inline = Some(wi);
         cs.used_block = height_definite.then_some(hb);
         cs.definite_block = height_definite;
+        cs.orthogonal = false;
     }
     cs.is_new_bfc = true;
     cs.fragmentainer_offset = 0.0;

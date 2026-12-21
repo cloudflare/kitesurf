@@ -34,6 +34,7 @@ const DISCLOSURE_MARKER_EM: f32 = 0.66;
 pub(crate) const CACHE_FLAG_EVICTED: u32 = 1;
 pub(crate) const CACHE_FLAG_SHAPED: u32 = 2;
 pub(crate) const CACHE_FLAG_UNRESOLVED_OOF: u32 = 4;
+pub(crate) const CACHE_FLAG_SOLID: u32 = 8;
 
 /// Shared layout pass state threaded through every formatting context.
 pub struct LayoutCtx<'a> {
@@ -49,6 +50,7 @@ pub struct LayoutCtx<'a> {
     pub cache_hits: u32,
     pub cache_misses: u32,
     pub oof_candidates: Vec<OofCandidate>,
+    pub last_block_is_solid: bool,
     pub(crate) has_cell_rows: bool,
     pub(crate) inline_scratch: Option<Box<inline::InlineScratch>>,
     flag_scratch: Vec<FragmentId>,
@@ -77,6 +79,7 @@ impl<'a> LayoutCtx<'a> {
             cache_hits: 0,
             cache_misses: 0,
             oof_candidates: Vec::new(),
+            last_block_is_solid: false,
             has_cell_rows: false,
             inline_scratch: None,
             flag_scratch: Vec::new(),
@@ -185,6 +188,7 @@ impl<'a> LayoutCtx<'a> {
         let oof_mark = self.oof_candidates.len();
         let prev_invalidate = self.invalidate_descendant_cache;
         self.invalidate_descendant_cache = invalidate_descendants;
+        self.last_block_is_solid = false;
         let frag_id = match kind {
             BoxKind::Block
             | BoxKind::AnonymousBlock
@@ -212,6 +216,8 @@ impl<'a> LayoutCtx<'a> {
             BoxKind::TableColumn | BoxKind::TableColumnGroup => self.alloc_empty_fragment(box_id),
             BoxKind::Replaced => replaced_oof::layout_replaced(self, box_id, space),
         };
+        let block_solid =
+            matches!(kind, BoxKind::Block | BoxKind::AnonymousBlock) && self.last_block_is_solid;
         if is_cb && self.oof_candidates.len() > oof_mark {
             self.resolve_oof_for_cb(box_id, frag_id, oof_mark, space);
         }
@@ -230,6 +236,9 @@ impl<'a> LayoutCtx<'a> {
             }
             if unresolved_oof != 0 {
                 flags |= CACHE_FLAG_UNRESOLVED_OOF;
+            }
+            if block_solid {
+                flags |= CACHE_FLAG_SOLID;
             }
             let (width, height, content_width, content_height, first_baseline, last_baseline) =
                 self.fragments
@@ -355,6 +364,7 @@ impl<'a> LayoutCtx<'a> {
                 self.cache.remap_fragment(src.box_id, *old, *new);
             }
         }
+        self.last_block_is_solid = entry.flags & CACHE_FLAG_SOLID != 0;
         self.cache_hits += 1;
         Some(root)
     }

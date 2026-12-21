@@ -599,9 +599,12 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         .and_then(|id| ctx.doc.and_then(|d| d.element(id)))
         .is_some_and(|el| &*el.local_name == "html");
     let cb_direction = if is_root_box { direction } else { space.direction };
-    let local_space;
+    let mut local_space;
     let space = if space.writing_mode != mode || space.direction != direction {
         local_space = reproject_space(space, mode, direction);
+        if is_root_box {
+            local_space.orthogonal = false;
+        }
         &local_space
     } else {
         space
@@ -618,12 +621,16 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let (pb_inline, pb_block) = extents(raw_edges.logical);
     let inline_value = if vertical { style.height } else { style.width };
     let inline_intrinsic = matches!(inline_value, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
-    let measured_inline = inline_intrinsic.then(|| ctx.measure_intrinsic(box_id, space));
+    let shrink_inline = space.orthogonal
+        || style.float != FloatSide::None
+        || matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
+    let measured_inline = (inline_intrinsic || (shrink_inline && inline_value.is_auto()))
+        .then(|| ctx.measure_intrinsic(box_id, space));
     let (mut inline, mut margin_a, mut margin_b) = if let Some(used) = space.used_inline {
         let m = style.margin.map(|v| v.resolve(Some(basis)));
         if vertical { (used.max(0.0), m[0].unwrap_or(0.0), m[2].unwrap_or(0.0)) } else { (used.max(0.0), m[3].unwrap_or(0.0), m[1].unwrap_or(0.0)) }
     } else {
-        root_inline_plan(style, available, basis, pb_inline, cb_direction, measured_inline)
+        root_inline_plan(style, available, basis, pb_inline, cb_direction, measured_inline, shrink_inline)
     };
     let block_basis = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block };
     let min_h = bound_inline_height(style.min_height, block_basis, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
@@ -677,6 +684,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let mut child_space = space.clone();
     child_space.writing_mode = mode;
     child_space.direction = direction;
+    child_space.orthogonal = false;
     child_space.available = LogicalSize { inline, block: definite_block.unwrap_or(space.available.block) };
     child_space.pct_inline = Some(inline);
     child_space.fixed_inline = Some(inline);
@@ -3669,7 +3677,7 @@ fn root_margins(style: &BoxStyle, available: f32, basis: f32, content: f32, pb: 
         (first0, second0)
     }
 }
-fn root_inline_plan(style: &BoxStyle, available: f32, basis: f32, pb: f32, cb_direction: Direction, intrinsic: Option<IntrinsicSizes>) -> (f32, f32, f32) {
+fn root_inline_plan(style: &BoxStyle, available: f32, basis: f32, pb: f32, cb_direction: Direction, intrinsic: Option<IntrinsicSizes>, shrink: bool) -> (f32, f32, f32) {
     let vertical = style.writing_mode.is_vertical();
     let (value, min, max) = if vertical { (style.height, style.min_height, style.max_height) } else { (style.width, style.min_width, style.max_width) };
     let resolve = |value: LengthPctAuto| value.resolve(Some(basis)).filter(|v| v.is_finite()).map(|v| if style.box_sizing == BoxSizing::BorderBox { (v - pb).max(0.0) } else { v.max(0.0) });
@@ -3684,6 +3692,7 @@ fn root_inline_plan(style: &BoxStyle, available: f32, basis: f32, pb: f32, cb_di
             (LengthPctAuto::MinContent, Some(sizes)) => sizes.min_content.max(min).min(max),
             (LengthPctAuto::MaxContent, Some(sizes)) => sizes.max_content.max(min).min(max),
             (LengthPctAuto::FitContent, Some(sizes)) => sizes.max_content.min(available_content).max(sizes.min_content).max(min).min(max),
+            (_, Some(sizes)) if shrink => sizes.max_content.min(available_content).max(sizes.min_content).max(min).min(max),
             _ => available_content.max(min).min(max),
         },
     };

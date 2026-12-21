@@ -106,6 +106,7 @@ fn measure_space(
     child.pct_inline = Some(pct_inline);
     child.fixed_inline = Some(available_inline);
     child.available.inline = available_inline;
+    child.orthogonal = false;
     child
 }
 
@@ -130,6 +131,7 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let (inline_pb, inline_m) = (pad[1] + pad[3] + border[1] + border[3], margin[1] + margin[3]);
         let mut child_space = space.clone();
         child_space.pct_inline = None;
+        child_space.orthogonal = false;
         let intrinsic = ctx.measure_intrinsic(child, &child_space);
         let min_w = resolve_box(s.min_width, Some(basis), inline_pb, s.box_sizing);
         let max_w = resolve_box(s.max_width, Some(basis), inline_pb, s.box_sizing);
@@ -1048,7 +1050,7 @@ mod helpers {
             writing_mode: mode, direction: dir, available: LogicalSize { inline, block }, pct_inline: Some(cfg.content_inline.max(0.0)),
             pct_block: block_known.then_some(block), fixed_inline: Some(inline), fixed_block: block_known.then_some(block),
             used_inline: Some(inline), used_block: block_known.then_some(block),
-            is_new_bfc: true, definite_block: false, stretch_collapses: (false, false), subgrid_cols: None, subgrid_rows: None, ..cfg.space.clone()
+            is_new_bfc: true, definite_block: false, stretch_collapses: (false, false), orthogonal: false, subgrid_cols: None, subgrid_rows: None, ..cfg.space.clone()
         }
     }
     pub(super) fn item_child_space(ctx: &Ctx<'_>, cfg: &Cfg<'_>, box_id: BoxId, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {
@@ -1076,6 +1078,7 @@ mod helpers {
         cs.used_block = None;
         cs.definite_block = false;
         cs.is_new_bfc = true;
+        cs.orthogonal = false;
         let mark = ctx.fragments.mark();
         let oof_mark = ctx.oof_candidates.len();
         let prev = ctx.suppress_cache;

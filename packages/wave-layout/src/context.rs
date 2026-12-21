@@ -51,13 +51,32 @@ pub struct FloatExclusion {
 }
 
 /// Float shelf tracker threaded down and returned up through layout.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ExclusionSpace {
     floats: Vec<FloatExclusion>,
     /// Floats from this index on sit in blocks whose top margins can still collapse and move them.
     open_from: usize,
     /// The collapsed margin the positions of those floats already count.
     open_margin: f32,
+    /// Greatest block start of all tracked floats.
+    max_block_start: f32,
+    /// Greatest block start of the floats before `open_from`.
+    closed_max_block_start: f32,
+    /// Greatest block start of the floats from `open_from` on.
+    open_max_block_start: f32,
+}
+
+impl Default for ExclusionSpace {
+    fn default() -> Self {
+        Self {
+            floats: Vec::new(),
+            open_from: 0,
+            open_margin: 0.0,
+            max_block_start: f32::NEG_INFINITY,
+            closed_max_block_start: f32::NEG_INFINITY,
+            open_max_block_start: f32::NEG_INFINITY,
+        }
+    }
 }
 
 impl ExclusionSpace {
@@ -77,17 +96,24 @@ impl ExclusionSpace {
     pub fn add_float(&mut self, exclusion: FloatExclusion) {
         self.floats.push(exclusion);
         self.open_from = self.floats.len();
+        self.closed_max_block_start = self.max_block_start.max(exclusion.rect.origin.block);
+        self.max_block_start = self.closed_max_block_start;
+        self.open_max_block_start = f32::NEG_INFINITY;
     }
     /// Record a float that a later margin can still move, placed with `margin` counted.
     pub fn add_open_float(&mut self, exclusion: FloatExclusion, margin: f32) {
         self.move_open_floats(margin);
         self.floats.push(exclusion);
+        self.open_max_block_start = self.open_max_block_start.max(exclusion.rect.origin.block);
+        self.max_block_start = self.closed_max_block_start.max(self.open_max_block_start);
     }
     /// Fix the open floats in place now that `margin` is final. Returns whether any moved.
     pub fn settle(&mut self, margin: f32) -> bool {
         let moved = self.open_from < self.floats.len() && margin != self.open_margin;
         self.move_open_floats(margin);
         self.open_from = self.floats.len();
+        self.closed_max_block_start = self.max_block_start;
+        self.open_max_block_start = f32::NEG_INFINITY;
         moved
     }
     /// Whether clearing the given sides clears a float that is still open.
@@ -101,9 +127,12 @@ impl ExclusionSpace {
     }
     /// Move the open floats to where they sit if their block's top margin sums to `margin`.
     pub fn move_open_floats(&mut self, margin: f32) {
+        let delta = margin - self.open_margin;
         for exclusion in &mut self.floats[self.open_from..] {
-            exclusion.rect.origin.block += margin - self.open_margin;
+            exclusion.rect.origin.block += delta;
         }
+        self.open_max_block_start += delta;
+        self.max_block_start = self.closed_max_block_start.max(self.open_max_block_start);
         self.open_margin = margin;
     }
     /// Return the free inline band across `[block_start, block_start + block_size)`.
@@ -171,8 +200,18 @@ impl ExclusionSpace {
     }
     /// Return the block position after clearing the requested float sides.
     pub fn clearance_offset(&self, clear_left: bool, clear_right: bool, current_block: f32) -> f32 {
+        self.clearance_offset_before(clear_left, clear_right, current_block, self.floats.len())
+    }
+    /// Clearance against only the floats that existed before a child's layout.
+    pub fn clearance_offset_before(
+        &self,
+        clear_left: bool,
+        clear_right: bool,
+        current_block: f32,
+        limit: usize,
+    ) -> f32 {
         let mut result = current_block;
-        for exclusion in &self.floats {
+        for exclusion in &self.floats[..limit.min(self.floats.len())] {
             let cleared = match exclusion.side {
                 FloatBandSide::Left => clear_left,
                 FloatBandSide::Right => clear_right,
@@ -183,6 +222,25 @@ impl ExclusionSpace {
             }
         }
         result
+    }
+    /// Whether clearing hits an open float that existed before a child's layout.
+    pub fn clears_open_float_before(
+        &self,
+        clear_left: bool,
+        clear_right: bool,
+        limit: usize,
+    ) -> bool {
+        let limit = limit.min(self.floats.len());
+        self.floats[self.open_from.min(limit)..limit]
+            .iter()
+            .any(|exclusion| match exclusion.side {
+                FloatBandSide::Left => clear_left,
+                FloatBandSide::Right => clear_right,
+            })
+    }
+    /// Return the greatest block start of all tracked floats.
+    pub fn max_float_block_start(&self) -> f32 {
+        self.max_block_start
     }
     /// Return the greatest block end of all tracked floats.
     pub fn max_float_block_end(&self) -> f32 {
@@ -247,6 +305,7 @@ pub struct ConstraintSpace {
     pub definite_block: bool,
     /// Whether the parent's block-start and block-end edges collapse with this box's margins.
     pub stretch_collapses: (bool, bool),
+    pub orthogonal: bool,
     pub subgrid_cols: Option<SubgridTracks>,
     pub subgrid_rows: Option<SubgridTracks>,
 }
@@ -284,6 +343,7 @@ impl ConstraintSpace {
             keep_inline_extent: None,
             definite_block: false,
             stretch_collapses: (false, false),
+            orthogonal: false,
             subgrid_cols: None,
             subgrid_rows: None,
         }

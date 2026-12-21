@@ -487,6 +487,7 @@ fn table_layout_space(
     let mut out = space.clone();
     out.writing_mode = mode;
     out.direction = dir;
+    out.orthogonal = false;
     out.available = LogicalSize {
         inline: ai,
         block: ab,
@@ -586,6 +587,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.used_block = None;
         child.border_override = Some(b);
         child.is_new_bfc = true;
+        child.orthogonal = false;
         let node = self.boxes.get(id);
         let style = style_of(self.boxes, id);
         let child_mode = match (node, style) {
@@ -665,6 +667,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         let mut child = self.space.clone();
         child.writing_mode = child_mode;
         child.direction = child_dir;
+        child.orthogonal = false;
         child.available = LogicalSize { inline, block };
         child.pct_inline = Some(inline);
         child.fixed_inline = Some(inline);
