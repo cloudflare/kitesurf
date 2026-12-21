@@ -358,18 +358,11 @@ fn fragment_document_affine(
             }
         }
     }
-    let mut current = Some(frag_id);
-    while let Some(id) = current {
-        let Some(fragment) = tree.get(id) else {
-            break;
-        };
-        if matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
-            let shift = wave_layout::query::compute_sticky_offset(tree, id, scroll);
-            if shift.x != 0.0 || shift.y != 0.0 {
-                affine = Affine::translate((f64::from(shift.x), f64::from(shift.y))) * affine;
-            }
+    let sticky = wave_layout::query::sticky_chain(tree, frag_id, scroll);
+    for (_, shift) in sticky.into_iter().rev() {
+        if shift.x != 0.0 || shift.y != 0.0 {
+            affine = Affine::translate((f64::from(shift.x), f64::from(shift.y))) * affine;
         }
-        current = fragment.parent;
     }
     Affine::translate((f64::from(root_offset.x), f64::from(root_offset.y))) * affine
 }
