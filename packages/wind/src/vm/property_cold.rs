@@ -401,10 +401,6 @@ pub(super) fn get_on_object(
         return Ok(Some((Some(value), None)));
     }
     let header = super::observe_closure_meta(vm, id, header, atom);
-    let proto_closure = header.kind == ObjectKind::Closure && atom_text_is(vm, atom, "prototype");
-    if proto_closure && !closure_has_prototype(vm, header) {
-        return Ok(Some((None, header.proto)));
-    }
     if header.kind == ObjectKind::TypedArray
         && is_integer_indexed(vm, id)
         && let Some(index) = canonical_numeric_index(vm, atom)
@@ -884,7 +880,6 @@ pub fn get_own_property_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: 
         let value = if typed_numeric_index_valid(vm, id, index) { typed_array_get(vm, id, index as u32) } else { None };
         return Ok(value.map(|value| PropDesc::data(value, true, true, true)));
     }
-    if header.kind == ObjectKind::Closure && atom_text_is(vm, atom, "prototype") && !closure_has_prototype(vm, header) { return Ok(None); }
     if let Some(value) = dense_element(vm, header, atom) { let flags = element_flags(header); return Ok(Some(PropDesc::data(value, flags.is_writable(), flags.contains(PropertyFlags::ENUMERABLE), flags.contains(PropertyFlags::CONFIGURABLE)))); }
     if header.shape == ShapeId::DICT {
         if let Some(dict) = vm.heap.dicts.get_raw(header.aux) && let Some(entry) = dict.get(atom) {
@@ -964,21 +959,14 @@ pub(crate) fn has_property_full(
         {
             return Ok(true);
         }
-        let mut hidden_prototype = header.kind == ObjectKind::Closure;
-        if hidden_prototype {
-            hidden_prototype =
-                atom_text_is(vm, atom, "prototype") && !closure_has_prototype(vm, header);
-        }
-        if !hidden_prototype {
-            if header.shape == ShapeId::DICT {
-                if let Some(dict) = vm.heap.dicts.get_raw(header.aux)
-                    && dict.contains_key(atom)
-                {
-                    return Ok(true);
-                }
-            } else if vm.heap.shapes.lookup(header.shape, atom).is_some() {
+        if header.shape == ShapeId::DICT {
+            if let Some(dict) = vm.heap.dicts.get_raw(header.aux)
+                && dict.contains_key(atom)
+            {
                 return Ok(true);
             }
+        } else if vm.heap.shapes.lookup(header.shape, atom).is_some() {
+            return Ok(true);
         }
         if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
             return Ok(true);

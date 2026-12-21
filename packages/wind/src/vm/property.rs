@@ -884,6 +884,15 @@ mod tests {
         assert_eq!(eval("new Array(2).length"), "2");
     }
     #[test]
+    fn functions_without_a_prototype_keep_one_that_is_assigned() {
+        eval_cases(&[
+            (r#"(() => { const f = () => {}; f.prototype = 5; return [f.prototype, "prototype" in f, Object.keys(f)].join(); })()"#, "5,true,prototype"),
+            (r#"(() => { const { m } = { m() {} }; m.prototype = { a: 1 }; return m.prototype.a; })()"#, "1"),
+            (r#"(() => { const b = (function () {}).bind(); Object.defineProperty(b, "prototype", { get: () => 9 }); return b.prototype; })()"#, "9"),
+            (r#"[(() => 1).prototype, "prototype" in (() => 1), (function () {}).bind().prototype, "prototype" in function () {}].join()"#, ",false,,true"),
+        ]);
+    }
+    #[test]
     fn delete_dense_element_leaves_a_hole() {
         eval_cases(&[
             (r#"(() => { const a = [1, 2]; const ok = delete a[0]; return [ok, 0 in a, 1 in a, a[0] === undefined, a[1], a.length].join(); })()"#, "true,false,true,true,2,2"),
