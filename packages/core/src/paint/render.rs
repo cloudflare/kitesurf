@@ -642,6 +642,16 @@ fn push_damage_nodes(
     }
 }
 
+/// Drops damage a full frame already painted so a later partial summary cannot replay it.
+fn clear_full_frame_damage(doc: &mut WaveDoc) {
+    doc.pending_summary_damage = Damage::NONE;
+    doc.last_resolve_damage = Damage::NONE;
+    doc.last_resolve_changed_nodes.clear();
+    doc.last_resolve_paint_nodes.clear();
+    doc.last_resolve_ink_nodes.clear();
+    doc.scroll_damage_nodes.clear();
+}
+
 fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSummary {
     let resolved = doc.pending_summary_damage | doc.last_resolve_damage;
     let flags = resolved | doc.dom.take_damage();
@@ -1348,7 +1358,9 @@ impl DomHandle {
             }
             scene.finish_framed()
         }));
-        result.unwrap_or_default()
+        let scene = result.unwrap_or_default();
+        clear_full_frame_damage(&mut doc);
+        scene
     }
 
     #[wasm_bindgen(js_name = "renderRbiResources")]
