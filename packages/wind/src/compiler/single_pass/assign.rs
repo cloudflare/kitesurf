@@ -6,6 +6,7 @@
 
 use crate::compiler::bytecode::*;
 use crate::error::Span;
+use crate::value::Value;
 
 use super::expr::Ev;
 use super::lexer::{Kw, P, Tk};
@@ -302,7 +303,7 @@ impl SinglePass<'_> {
                 let old = self.alloc_temp()?;
                 self.emit_abx(Opcode::GetUpval, old, index, span);
                 let new = self.alloc_temp()?;
-                self.emit_abci(Opcode::AddIntImm, new, old, imm, span);
+                self.emit_update_step(new, old, inc, prefix, span)?;
                 self.emit_abx(Opcode::SetUpval, new, index, span);
                 let result = if prefix { new } else { old };
                 if let Some(d) = dst {
@@ -315,7 +316,7 @@ impl SinglePass<'_> {
                 let old = self.alloc_temp()?;
                 self.emit_abx(Opcode::GetGlobalIc, old, idx, span);
                 let new = self.alloc_temp()?;
-                self.emit_abci(Opcode::AddIntImm, new, old, imm, span);
+                self.emit_update_step(new, old, inc, prefix, span)?;
                 self.emit_ext(ExtOp::SetGlobalIc, u16::from(new), u32::from(idx), span);
                 let result = if prefix { new } else { old };
                 if let Some(d) = dst {
@@ -334,7 +335,7 @@ impl SinglePass<'_> {
                 let old = self.alloc_temp()?;
                 self.load_prop(old, stable, slot, atom, pspan)?;
                 let new = self.alloc_temp()?;
-                self.emit_abci(Opcode::AddIntImm, new, old, imm, pspan);
+                self.emit_update_step(new, old, inc, prefix, pspan)?;
                 self.store_prop(stable, new, slot, atom, pspan)?;
                 let result = if prefix { new } else { old };
                 if let Some(d) = dst {
@@ -354,7 +355,7 @@ impl SinglePass<'_> {
                 let old = self.alloc_temp()?;
                 self.emit_abc(Opcode::GetElem, old, stable_obj, stable_key, espan);
                 let new = self.alloc_temp()?;
-                self.emit_abci(Opcode::AddIntImm, new, old, imm, espan);
+                self.emit_update_step(new, old, inc, prefix, espan)?;
                 self.emit_abc(Opcode::SetElem, stable_obj, stable_key, new, espan);
                 let result = if prefix { new } else { old };
                 if let Some(d) = dst {
@@ -364,5 +365,17 @@ impl SinglePass<'_> {
             }
             _ => Err(()),
         }
+    }
+
+    /// Mirrors the AST update step: `+` would concatenate strings and reject BigInts, and the
+    /// postfix result is `old` converted once in place.
+    fn emit_update_step(&mut self, new: u8, old: u8, inc: bool, prefix: bool, span: Span) -> R<()> {
+        let spec = BinaryConstOp::NumericSub;
+        if !prefix {
+            self.emit_binary_const_fused(spec, old, Value::from_i32(0), false, span, Some(old))?;
+        }
+        let step = Value::from_i32(if inc { -1 } else { 1 });
+        self.emit_binary_const_fused(spec, old, step, false, span, Some(new))?;
+        Ok(())
     }
 }

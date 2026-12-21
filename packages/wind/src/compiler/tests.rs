@@ -6,6 +6,7 @@
 
 mod boa_cases;
 mod features;
+mod updates;
 
 use super::*;
 use crate::atom::AtomTable;

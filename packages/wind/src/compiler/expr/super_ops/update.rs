@@ -1,0 +1,115 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use crate::compiler::bytecode::{BinaryConstOp, ExtOp, Opcode};
+use crate::compiler::emit::Compiler;
+use crate::compiler::expr::unwrap_paren;
+use crate::compiler::scope::Resolved;
+use crate::error::Span;
+use crate::parser::PError as JsError;
+use crate::parser::ast::{ExprId, ExprKind, MemberProp, UpdateOp};
+use crate::value::Value;
+
+impl Compiler<'_> {
+    pub(crate) fn emit_update(
+        &mut self,
+        dst: u8,
+        op: UpdateOp,
+        prefix: bool,
+        arg: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let imm: i8 = match op {
+            UpdateOp::Increment => 1,
+            UpdateOp::Decrement => -1,
+        };
+        let target = unwrap_paren(self.arena, arg);
+        if let ExprKind::Member {
+            object, property, ..
+        } = self.arena.expr(target).kind
+            && matches!(self.arena.expr(object).kind, ExprKind::Super)
+        {
+            return self.emit_super_update(dst, op, prefix, property, span);
+        }
+        if let ExprKind::Identifier(atom) = self.arena.expr(target).kind
+            && let Resolved::Local { reg, .. } = self.resolve_name(atom)?
+        {
+            return self.emit_update_local(dst, reg, imm, prefix, span);
+        }
+        let mark = self.temp_mark();
+        let lv = self.prepare_lvalue(target, span, false)?;
+        let old = self.alloc_temp(span)?;
+        self.load_lvalue(&lv, old, span)?;
+        let new_reg = self.alloc_temp(span)?;
+        self.emit_update_step(new_reg, old, op, prefix, span)?;
+        self.store_lvalue(&lv, new_reg, span)?;
+        self.emit_mov(dst, if prefix { new_reg } else { old }, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Writes ToNumeric(`old`) +/- 1 to `new_reg`; postfix first converts `old` in place, as it
+    /// is the result, so the step reads a numeric value and valueOf runs once.
+    fn emit_update_step(
+        &mut self,
+        new_reg: u8,
+        old: u8,
+        op: UpdateOp,
+        prefix: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let spec = BinaryConstOp::NumericSub;
+        if !prefix {
+            self.emit_binary_const(old, spec, old, Value::from_i32(0), false, span)?;
+        }
+        let step = Value::from_i32(if op == UpdateOp::Increment { -1 } else { 1 });
+        self.emit_binary_const(new_reg, spec, old, step, false, span)
+    }
+
+    fn emit_update_local(
+        &mut self,
+        dst: u8,
+        reg: u8,
+        imm: i8,
+        prefix: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if prefix {
+            self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
+            self.emit_mov(dst, reg, span);
+            return Ok(());
+        }
+        if dst == reg {
+            self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
+            return Ok(());
+        }
+        self.emit_mov(dst, reg, span);
+        self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
+        Ok(())
+    }
+
+    fn emit_super_update(
+        &mut self,
+        dst: u8,
+        op: UpdateOp,
+        prefix: bool,
+        property: MemberProp,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let (recv, base, key, computed) = self.emit_super_lvalue(property, span)?;
+        self.emit_check_not_nullish(base, span)?;
+        if computed {
+            self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
+        }
+        let old = self.alloc_temp(span)?;
+        self.emit_reflect("get", old, &[base, key, recv], span)?;
+        let new_reg = self.alloc_temp(span)?;
+        self.emit_update_step(new_reg, old, op, prefix, span)?;
+        self.emit_super_store_result(base, key, new_reg, recv, span)?;
+        self.emit_mov(dst, if prefix { new_reg } else { old }, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+}

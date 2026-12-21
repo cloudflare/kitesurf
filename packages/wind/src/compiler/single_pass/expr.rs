@@ -518,7 +518,7 @@ impl SinglePass<'_> {
         Ok(())
     }
 
-    fn emit_binary_const_fused(
+    pub(super) fn emit_binary_const_fused(
         &mut self,
         spec: BinaryConstOp,
         reg: u8,

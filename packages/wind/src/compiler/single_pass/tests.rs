@@ -147,6 +147,25 @@ fn single_pass_matches_ast_for_functions_closures_and_classes() {
     }
 }
 
+#[test]
+fn single_pass_matches_ast_for_numeric_updates() {
+    for (source, expected) in [
+        (
+            "var o = { p: BigInt(1) }; var k = 'p'; var a = o.p++; var b = ++o[k]; \
+             String(a) + String(b) + typeof o.p",
+            "s13bigint",
+        ),
+        (
+            "var o = { s: '5' }; var r = o.s++; typeof r + r + o.s",
+            "snumber56",
+        ),
+        ("var g = '5'; var r = g--; typeof r + r + g", "snumber54"),
+    ] {
+        assert_parity(source);
+        assert_eq!(run_ast(source).as_deref(), Ok(expected), "{source}");
+    }
+}
+
 #[track_caller]
 fn assert_bails(source: &str) {
     let mut atoms = AtomTable::new();

@@ -454,7 +454,7 @@ impl<'a> Compiler<'a> {
                 pc += 2;
                 continue;
             }
-            pc += 1;
+            pc += op_width(op);
         }
         Ok(())
     }

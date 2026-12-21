@@ -12,6 +12,8 @@ use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
+mod update;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExcludedKey {
     Atom(Atom),
@@ -699,38 +701,6 @@ impl<'a> Compiler<'a> {
         self.emit_binary_regs(new_reg, binary, old, rhs, span);
         self.emit_super_store_result(base, key, new_reg, recv, span)?;
         self.emit_mov(dst, new_reg, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    pub(crate) fn emit_super_update(
-        &mut self,
-        dst: u8,
-        op: UpdateOp,
-        prefix: bool,
-        property: MemberProp,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let imm: i8 = match op {
-            UpdateOp::Increment => 1,
-            UpdateOp::Decrement => -1,
-        };
-        let mark = self.temp_mark();
-        let (recv, base, key, computed) = self.emit_super_lvalue(property, span)?;
-        self.emit_check_not_nullish(base, span)?;
-        if computed {
-            self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
-        }
-        let old = self.alloc_temp(span)?;
-        self.emit_reflect("get", old, &[base, key, recv], span)?;
-        let new_reg = self.alloc_temp(span)?;
-        self.emit_abci(Opcode::AddIntImm, new_reg, old, imm, span);
-        self.emit_super_store_result(base, key, new_reg, recv, span)?;
-        if prefix {
-            self.emit_mov(dst, new_reg, span);
-        } else {
-            self.emit_mov(dst, old, span);
-        }
         self.free_temps(mark);
         Ok(())
     }
