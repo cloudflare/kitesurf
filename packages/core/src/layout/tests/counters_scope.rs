@@ -9,7 +9,7 @@
 
 #![cfg(test)]
 
-use crate::DomHandle;
+use crate::{test_support::query_selector_id, DomHandle};
 
 fn setup(html: &str) -> DomHandle {
     let dom = DomHandle::new(html, "https://test.example/");
@@ -183,4 +183,35 @@ fn out_of_range_counter_styles_fall_back_to_decimal() {
     // Negative control: armenian's range is 1..9999 and lower-greek is
     // alphabetic (>= 1), so values outside them render as decimal.
     assert_eq!(bracketed_texts(&dom), vec!["10000", "0"]);
+}
+
+#[test]
+fn shadow_trees_count_and_quote_in_flat_tree_order() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><html><head><style>
+          body { counter-reset: c; quotes: "a" "z" "b" "y"; }
+          #host::before, p::before {
+            counter-increment: c; content: "[" attr(id) counter(c) open-quote "]";
+          }
+          #host::after, p::after {
+            counter-increment: c; content: "[" attr(id) counter(c) close-quote "]";
+          }
+        </style></head><body><div id="host">
+          <p id="last" slot="two"></p><p id="first" slot="one"></p><p id="lost" slot="none"></p>
+        </div></body></html>"#,
+        "https://test.example/",
+    );
+    let host = query_selector_id(&dom, "#host");
+    let root = dom.attach_shadow(host, "open") as u32;
+    for name in ["one", "two"] {
+        let slot = dom.create_element("slot");
+        assert!(dom.set_attribute(slot, "name", name));
+        assert!(dom.append_child_node(root, slot));
+    }
+    // DOM order would number `last` before `first`, and an unassigned child, which has no
+    // boxes, must not count at all.
+    assert_eq!(
+        bracketed_texts(&dom),
+        ["host1a", "first2b", "first3y", "last4b", "last5y", "host6z"]
+    );
 }
