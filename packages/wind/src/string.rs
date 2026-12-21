@@ -94,12 +94,18 @@ impl Pending {
 #[derive(Clone, Debug, Default)]
 pub struct StringArena {
     pub(crate) dynamic: Arena<JsStringData>,
+    live_bytes: usize,
 }
 
 impl StringArena {
     /// Creates an empty string arena.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns total live payload bytes held by dynamic strings.
+    pub fn live_bytes(&self) -> usize {
+        self.live_bytes
     }
 
     #[inline]
@@ -129,7 +135,9 @@ impl StringArena {
     }
 
     fn alloc(&mut self, kind: StringKind) -> StringId {
+        let bytes = payload_bytes(&kind);
         let raw = self.dynamic.alloc_raw(JsStringData { hash: 0, kind });
+        self.live_bytes += bytes;
         Self::id_from_raw(raw)
     }
 
@@ -297,10 +305,14 @@ impl StringArena {
             let Some(kind) = self.materialize(current, &pending) else {
                 continue;
             };
+            let new_bytes = payload_bytes(&kind);
+            let mut old_bytes = 0usize;
             if let Some(data) = self.get_mut(current) {
+                old_bytes = payload_bytes(&data.kind);
                 data.kind = kind;
                 data.hash = 0;
             }
+            self.live_bytes = self.live_bytes.saturating_sub(old_bytes) + new_bytes;
         }
     }
 
@@ -444,8 +456,21 @@ impl StringArena {
 
     pub(crate) fn free_dynamic(&mut self, id: StringId) {
         if let Some(raw) = Self::raw(id) {
+            let bytes = self
+                .dynamic
+                .get_raw(raw)
+                .map_or(0, |data| payload_bytes(&data.kind));
+            self.live_bytes = self.live_bytes.saturating_sub(bytes);
             self.dynamic.free_raw(raw);
         }
+    }
+}
+
+fn payload_bytes(kind: &StringKind) -> usize {
+    match kind {
+        StringKind::Latin1(bytes) => bytes.len(),
+        StringKind::Utf16(units) => units.len() * 2,
+        StringKind::Slice { .. } | StringKind::Rope { .. } => 0,
     }
 }
 
@@ -648,5 +673,29 @@ mod tests {
         assert_eq!(arena.children(joined), [Some(base), Some(cut)]);
         assert_eq!(arena.children(base), [None, None]);
         assert_eq!(arena.children(StringId(5)), [None, None]);
+    }
+
+    #[test]
+    fn live_bytes_tracks_payloads_through_flatten_and_sweep() {
+        use crate::gc::collect;
+        use crate::heap::Heap;
+        use crate::host::NoopHostHooks;
+        use crate::value::Value;
+
+        let mut heap = Heap::new();
+        let kept = heap.alloc_latin1(b"keep");
+        let big = heap.alloc_latin1(&vec![b'x'; 30_000]);
+        heap.roots.push(Value::from_string(kept));
+        heap.roots.push(Value::from_string(big));
+        let rope = heap.strings.rope(kept, big);
+        heap.strings.flatten(rope);
+        assert_eq!(heap.strings.live_bytes(), 4 + 30_000 + 30_004);
+        assert_eq!(heap.live_bytes(), heap.strings.live_bytes());
+        while heap.roots.pop().is_some() {}
+        let mut hooks = NoopHostHooks;
+        collect(&mut heap, &[], &mut hooks);
+        assert!(heap.strings.get(big).is_none());
+        assert_eq!(heap.strings.live_bytes(), 0);
+        assert_eq!(heap.live_bytes(), 0);
     }
 }

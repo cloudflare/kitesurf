@@ -539,6 +539,7 @@ pub enum ChunkStorage {
 #[derive(Clone, Debug)]
 pub struct Chunk {
     pub active_frames: u32,
+    pub source_url: Option<String>,
     pub storage: ChunkStorage,
 }
 
@@ -547,6 +548,7 @@ impl Chunk {
     pub fn resident(body: ChunkBody) -> Self {
         Self {
             active_frames: 0,
+            source_url: None,
             storage: ChunkStorage::Resident(Box::new(body)),
         }
     }
@@ -599,6 +601,13 @@ impl ChunkArena {
     /// Records the fast-register high-water mark used while compiling `id`.
     pub(crate) fn set_fast_regs(&mut self, id: ChunkId, high: u16) {
         self.fast_regs.insert(id, high);
+    }
+
+    /// Assigns `url` to every chunk pushed at or after 0-based index `first`.
+    pub(crate) fn set_source_url(&mut self, first: usize, url: &str) {
+        for chunk in self.chunks.iter_mut().skip(first) {
+            chunk.source_url = Some(url.to_owned());
+        }
     }
 
     /// Returns the fast-register high-water mark for chunk `id`, when known.

@@ -167,7 +167,10 @@ fn append_stack_frames(vm: &Vm, text: &mut String) {
     const MAX_STACK_FRAMES: usize = 64;
     let mut count = 0usize;
     for frame in vm.frames.iter().rev() {
-        let Some(body) = vm.chunks.get(frame.chunk).and_then(|entry| entry.as_resident()) else {
+        let Some(entry) = vm.chunks.get(frame.chunk) else {
+            continue;
+        };
+        let Some(body) = entry.as_resident() else {
             continue;
         };
         let name = vm.atoms.resolve(body.name).unwrap_or("");
@@ -178,6 +181,11 @@ fn append_stack_frames(vm: &Vm, text: &mut String) {
         };
         text.push_str("\n    at ");
         text.push_str(label);
+        if let Some(url) = entry.source_url.as_deref() {
+            text.push_str(" (");
+            text.push_str(url);
+            text.push(')');
+        }
         count += 1;
         if count >= MAX_STACK_FRAMES {
             break;
@@ -481,6 +489,62 @@ pub use imp::install_error_builtins;
 #[rustfmt::skip]
 mod tests {
     use crate::Engine;
+    use crate::error::{ErrorKind, JsError};
+    use crate::host::HostHooks;
+    use crate::realm::Realm;
+    use crate::value::{ObjectId, Value};
+    use crate::vm::Vm;
+
+    struct ReferrerHost {
+        referrer: Option<String>,
+    }
+
+    impl HostHooks<Vm> for ReferrerHost {
+        fn host_import_dynamic(
+            &mut self,
+            _vm: &mut Vm,
+            _spec: Value,
+            referrer: Option<&str>,
+            _opts: Value,
+        ) -> Result<ObjectId, JsError> {
+            self.referrer = referrer.map(str::to_owned);
+            Err(JsError::new(ErrorKind::TypeError, "dynamic import unsupported"))
+        }
+    }
+
+    #[test]
+    fn named_eval_source_threads_url_to_stack_and_dynamic_import() {
+        let mut realm = Realm::new().expect("realm");
+        let mut host = ReferrerHost { referrer: None };
+        let url = "https://example.test/app.js";
+        let script = "function inner() { return new Error('boom').stack; } inner();";
+        let value = realm
+            .vm
+            .eval_source_named(&mut host, script, Some(url))
+            .expect("stack");
+        let id = value.as_string().expect("stack string");
+        let text = realm.vm.heap.strings.to_rust_string_lossy(id);
+        assert!(text.starts_with("Error: boom"), "{text}");
+        assert!(text.contains(&format!("at inner ({url})")), "{text}");
+        assert!(text.contains(&format!("at <main> ({url})")), "{text}");
+        let error = realm
+            .vm
+            .eval_source_named(&mut host, "import('./dep.js');", Some(url))
+            .expect_err("dynamic import fails");
+        assert_eq!(error.kind, ErrorKind::TypeError);
+        assert_eq!(host.referrer.as_deref(), Some(url));
+        let _ = realm.vm.eval_source_named(&mut host, "import('./dep.js');", None);
+        assert_eq!(host.referrer, None);
+        let plain = realm
+            .vm
+            .eval_source_named(&mut host, "new Error('plain').stack", None)
+            .expect("plain stack");
+        let plain_id = plain.as_string().expect("plain string");
+        let plain_text = realm.vm.heap.strings.to_rust_string_lossy(plain_id);
+        assert!(plain_text.contains("\n    at <main>"), "{plain_text}");
+        assert!(!plain_text.contains("at <main> ("), "{plain_text}");
+    }
+
     fn run(source: &str) -> String {
         let mut engine = Engine::new().expect("engine");
         engine.eval_script(source).unwrap_or_else(|error| panic!("{source}: {error}"))

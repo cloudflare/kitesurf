@@ -538,6 +538,9 @@ pub(crate) fn object_own_keys(
         return proxy::proxy_own_keys(vm, host, id);
     }
     let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Host {
+        return host.host_own_keys(vm, header.host_handle());
+    }
     let mut dense_indices: Vec<u32> = Vec::new();
     if let Some(count) = reflect_ta::own_index_count(vm, id) {
         dense_indices.extend(0..count);

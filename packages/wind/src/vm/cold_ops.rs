@@ -865,7 +865,8 @@ fn run_ext(
             } else {
                 Value::UNDEFINED
             };
-            match host.host_import_dynamic(vm, spec, None, opts) {
+            let referrer = vm.active_source_url().map(String::from);
+            match host.host_import_dynamic(vm, spec, referrer.as_deref(), opts) {
                 Ok(object) => {
                     set_dest(
                         vm,

@@ -592,16 +592,27 @@ impl Vm {
         src: &str,
         host: &mut dyn HostHooks<Vm>,
     ) -> Result<Value, JsError> {
+        self.eval_source_named(host, src, None)
+    }
+
+    /// Parses, compiles, and executes a script with an optional source URL.
+    pub fn eval_source_named(
+        &mut self,
+        host: &mut dyn HostHooks<Vm>,
+        source: &str,
+        url: Option<&str>,
+    ) -> Result<Value, JsError> {
+        let first = self.chunks.len();
         let chunk = if let Some(result) =
             crate::compiler::single_pass::try_compile_script_single_pass(
-                src,
+                source,
                 &mut self.heap,
                 &mut self.atoms,
                 &mut self.chunks,
             ) {
             result?
         } else {
-            let program = crate::parser::parse_script(src, &mut self.atoms, false)?;
+            let program = crate::parser::parse_script(source, &mut self.atoms, false)?;
             crate::compiler::compile_script(
                 &program,
                 &mut self.heap,
@@ -610,6 +621,9 @@ impl Vm {
                 false,
             )?
         };
+        if let Some(url) = url {
+            self.chunks.set_source_url(first, url);
+        }
         let this = self
             .global_object
             .map_or(Value::UNDEFINED, Value::from_object);
@@ -682,6 +696,14 @@ impl Vm {
     #[inline]
     pub(crate) fn top_frame(&self) -> Option<&CallFrame> {
         self.frames.last()
+    }
+
+    /// Returns the source URL of the innermost active frame's chunk.
+    pub(crate) fn active_source_url(&self) -> Option<&str> {
+        let frame = self.frames.last()?;
+        self.chunks
+            .get(frame.chunk)
+            .and_then(|chunk| chunk.source_url.as_deref())
     }
 
     /// Returns the register base of the top frame.

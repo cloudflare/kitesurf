@@ -361,10 +361,10 @@ impl Heap {
         }
     }
 
-    /// Returns live object cell bytes.
+    /// Returns live object cell and string payload bytes.
     #[inline]
     pub fn live_bytes(&self) -> usize {
-        self.live_bytes
+        self.live_bytes + self.strings.live_bytes()
     }
 
     /// Returns the total number of object allocations.
@@ -387,7 +387,7 @@ impl Heap {
 
     pub(crate) fn record_gc(&mut self) {
         self.gc_count += 1;
-        self.gc_threshold = (self.live_bytes.saturating_mul(10) / 7).max(MIN_GC_THRESHOLD);
+        self.gc_threshold = (self.live_bytes().saturating_mul(10) / 7).max(MIN_GC_THRESHOLD);
     }
 
     /// Returns per-class allocation counts since the last collection.
@@ -909,7 +909,7 @@ impl Heap {
 impl core::fmt::Debug for Heap {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Heap")
-            .field("live_bytes", &self.live_bytes)
+            .field("live_bytes", &self.live_bytes())
             .field("alloc_count", &self.alloc_count)
             .field("gc_count", &self.gc_count)
             .finish()

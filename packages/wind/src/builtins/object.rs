@@ -12,7 +12,7 @@ use crate::host::{HostHooks, PropDesc};
 use crate::realm::Realm;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_property, set_element, set_property};
+use crate::vm::{NativeFnPtr, Vm, get_own_property_desc, get_property, set_element, set_property};
 use super::{
     FALSE, R, TRUE, arg, array_len, ctor, err, fresh_object, make_array, make_array_owned, proxy,
     set_prop, sval, to_bool, with_roots,
@@ -580,7 +580,7 @@ fn collect_kinds(vm: &mut Vm, host: Host<'_>, args: &[Value], mode: u8) -> R<Val
         let host_object = is_host_object(vm, target);
         let mut out = Vec::with_capacity(0);
         for key in keys_of(vm, host, target, false)? {
-            if !host_object { let Some(entry) = own_lookup(vm, host, target, key)? else { continue }; if !entry.flags.contains(ENUM) { continue; } }
+            if host_object { let kv = key_value(vm, key); vm.root_temp(kv); let Some(desc) = get_own_property_desc(vm, host, target, kv)? else { continue }; if desc.enumerable != Some(true) { continue; } } else { let Some(entry) = own_lookup(vm, host, target, key)? else { continue }; if !entry.flags.contains(ENUM) { continue; } }
             let value = if mode == 0 { key_value(vm, key) } else { own_get(vm, host, target, key)? };
             vm.root_temp(value);
             if mode == 2 {
@@ -604,7 +604,7 @@ fn assign(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
             vm.root_temp(source);
             let host_source = is_host_object(vm, source);
             for key in own_key_list(vm, host, source)? {
-                if !host_source { let Some(entry) = own_lookup(vm, host, source, key)? else { continue }; if !entry.flags.contains(ENUM) { continue; } }
+                if host_source { let kv = key_value(vm, key); vm.root_temp(kv); let Some(desc) = get_own_property_desc(vm, host, source, kv)? else { continue }; if desc.enumerable != Some(true) { continue; } } else { let Some(entry) = own_lookup(vm, host, source, key)? else { continue }; if !entry.flags.contains(ENUM) { continue; } }
                 let value = own_get(vm, host, source, key)?; vm.root_temp(value);
                 own_set(vm, host, target, key, value)?;
             }

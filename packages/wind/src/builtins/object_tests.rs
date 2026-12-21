@@ -112,7 +112,7 @@ fn object_builtins_route_host_keys_and_descriptors() {
     assert_eq!(result, "a,b|a,b|1,2|a:1;b:2|1|true|true|true|1:2");
     assert_eq!(
         (host.own_keys_calls, host.desc_calls, host.get_calls),
-        (5, 1, 6)
+        (5, 9, 6)
     );
     assert_eq!(host.last_handle, Some(HostHandle::new(21)));
     let before = (host.own_keys_calls, host.desc_calls, host.get_calls);
