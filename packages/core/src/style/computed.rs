@@ -888,7 +888,7 @@ impl DomHandle {
         if let Some(used) = min_size_used_value(doc, node, id, &value, cx) {
             value = used;
         }
-        if let Some(used) = self.sticky_inset_used_value(node, styles, id, cx) {
+        if let Some(used) = self.sticky_inset_used_value(doc, node, styles, id, cx) {
             value = used;
         }
 
@@ -901,9 +901,10 @@ impl DomHandle {
         ))
     }
 
-    /// A sticky element's inset reports the offset layout actually applied to it.
+    /// A sticky element's inset reports its resolved offset before over-constraint adjustment.
     fn sticky_inset_used_value(
         &self,
+        doc: &WaveDoc,
         node: NodeId,
         styles: &::style::properties::ComputedValues,
         id: LonghandId,
@@ -936,8 +937,29 @@ impl DomHandle {
         };
         use style_traits::ToCss as _;
         type CLen = ::style::values::computed::Length;
-        let insets = self.sticky_resolved_insets(node)?;
+        let insets =
+            Self::raw_sticky_insets(doc, node).or_else(|| self.sticky_resolved_insets(node))?;
         Some(CLen::new(insets[index]?).to_css_string())
+    }
+
+    /// Sticky insets resolved against the per-axis scrollport before adjustment.
+    fn raw_sticky_insets(doc: &WaveDoc, node: NodeId) -> Option<[Option<f32>; 4]> {
+        let tree = doc.layout.fragments();
+        let fragment = tree
+            .fragments_for_node(node)
+            .iter()
+            .copied()
+            .find_map(|frag_id| {
+                let fragment = tree.get(frag_id)?;
+                matches!(fragment.payload(), FragmentPayload::Sticky(_)).then_some(fragment)
+            })?;
+        let box_style = doc.layout.boxes().style(fragment.box_id)?;
+        let viewport = doc.viewport();
+        let viewport = wave_layout::geometry::PhysicalSize {
+            width: viewport.width,
+            height: viewport.height,
+        };
+        wave_layout::query::sticky_raw_insets(tree, node, box_style.inset, viewport)
     }
 
     // `--name`'s computed value with var() substituted, "" when unset. Scripts parseInt() CSS

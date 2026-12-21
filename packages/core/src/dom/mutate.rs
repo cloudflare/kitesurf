@@ -783,11 +783,6 @@ impl DomHandle {
             .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style");
         doc.detach_node(node_id);
         if is_style {
-            let mut child = doc.links(node_id).and_then(|links| links.first_child);
-            while let Some(id) = child {
-                child = doc.links(id).and_then(|links| links.next_sibling);
-                doc.remove_node(id);
-            }
             doc.dom.release_scratch();
         }
         refresh_svg_ancestors(&mut doc, &svg);

@@ -318,23 +318,7 @@ impl WaveDoc {
             .collect();
         selects.sort_unstable();
         for select in selects {
-            let mut chosen = None;
-            let mut first = None;
-            for child in self.dom.children(select) {
-                let Some(el) = self.dom.element(child) else {
-                    continue;
-                };
-                if !(el.ns.is_html() && &*el.local_name == "option") {
-                    continue;
-                }
-                if first.is_none() {
-                    first = Some(child);
-                }
-                if chosen.is_none() && self.dom.attr(child, &local_name!("selected")).is_some() {
-                    chosen = Some(child);
-                }
-            }
-            let text = chosen.or(first).map(|option| self.dom.text_content(option));
+            let text = parse_select_label(&self.dom, select);
             write_select_label_child(&mut self.dom, select, text.as_deref());
         }
     }
@@ -1631,6 +1615,23 @@ impl WaveDoc {
                     natural_height: parsed.natural_height,
                     aspect_ratio: parsed.aspect_ratio,
                 });
+            }
+        }
+        if self.dims_only_images {
+            let dimensions = image::ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|reader| reader.into_dimensions().ok());
+            if let Some((width, height)) = dimensions {
+                if rgba_fits((width, height), MAX_IMAGE_RGBA_BYTES) {
+                    return Some(CoreImageData::Raster {
+                        hash,
+                        width,
+                        height,
+                        rgba: Arc::new(bytes.to_vec()),
+                    });
+                }
+                return None;
             }
         }
         let (width, height, rgba) = decode_raster(bytes)?;
@@ -3113,6 +3114,66 @@ fn looks_like_svg(url: &str, bytes: &[u8]) -> bool {
 
 fn rgba_fits((width, height): (u32, u32), max_rgba_bytes: u64) -> bool {
     u128::from(width) * u128::from(height) * 4 <= u128::from(max_rgba_bytes)
+}
+
+/// Resolve the parse-time label of a select from its option attributes.
+fn parse_select_label(doc: &Document, select: NodeId) -> Option<String> {
+    let multiple = doc.attr(select, &local_name!("multiple")).is_some();
+    let display_size = doc
+        .attr(select, &local_name!("size"))
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let mut chosen = None;
+    let mut first_option = None;
+    let mut first_enabled = None;
+    let mut pending: Vec<(NodeId, bool)> = doc
+        .children(select)
+        .into_iter()
+        .rev()
+        .map(|id| (id, false))
+        .collect();
+    while let Some((child, disabled_group)) = pending.pop() {
+        let Some(el) = doc.element(child) else {
+            continue;
+        };
+        if !el.ns.is_html() {
+            continue;
+        }
+        match &*el.local_name {
+            "option" => {
+                if first_option.is_none() {
+                    first_option = Some(child);
+                }
+                let disabled =
+                    disabled_group || doc.attr(child, &local_name!("disabled")).is_some();
+                if !disabled && first_enabled.is_none() {
+                    first_enabled = Some(child);
+                }
+                let selected = doc.attr(child, &local_name!("selected")).is_some();
+                if selected && (!multiple || chosen.is_none()) {
+                    chosen = Some(child);
+                }
+            }
+            "optgroup" => {
+                let group_disabled =
+                    disabled_group || doc.attr(child, &local_name!("disabled")).is_some();
+                pending.extend(
+                    doc.children(child)
+                        .into_iter()
+                        .rev()
+                        .map(|id| (id, group_disabled)),
+                );
+            }
+            _ => {}
+        }
+    }
+    let default_option = if !multiple && display_size <= 1 {
+        first_enabled
+    } else {
+        None
+    };
+    let option = chosen.or(default_option).or(first_option)?;
+    Some(doc.text_content(option))
 }
 
 fn write_select_label_child(doc: &mut Document, select: NodeId, text: Option<&str>) {

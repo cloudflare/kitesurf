@@ -29,7 +29,7 @@ use wave_paint::{
 use wave_text::fonts::{FontFamilyRef, FontId, FontStyle, GenericFamily};
 use wave_text::shape::{ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
 
-use crate::paint::scene_record::RecordingScene;
+use crate::paint::scene_record::{RecordingScene, ENGINE_KEY_MARKER};
 use crate::svg_snapshot::decode_svg_raster;
 use crate::wave_doc::{CoreImageData, WaveDoc};
 
@@ -301,8 +301,8 @@ impl<'a> WaveRecordingSink<'a> {
             if let Some(color) = doc.dom.with_computed_style(id, |cv| {
                 let text = cv.get_inherited_text();
                 let normal = wave_paint::style_extract::absolute_to_rgba8(&text.color);
-                let has_shadow = !text.text_shadow.0.is_empty();
-                if has_shadow && fallback != normal {
+                // A caller-chosen colour (placeholder, shadow, mask) keeps its RGB.
+                if fallback.0[..3] != normal.0[..3] {
                     return fallback;
                 }
                 let resolved = wave_paint::style_extract::resolve_color(
@@ -368,19 +368,47 @@ impl<'a> WaveRecordingSink<'a> {
         }
     }
 
-    fn paint_raster(&mut self, rect: PhysicalRect, width: u32, height: u32, rgba: &Arc<Vec<u8>>) {
+    fn image_transform(&self, rect: PhysicalRect, width: u32, height: u32) -> Option<Affine> {
         let img_w = f64::from(width);
         let img_h = f64::from(height);
         if img_w <= 0.0 || img_h <= 0.0 {
+            return None;
+        }
+        Some(
+            self.current_transform()
+                * Affine::translate((f64::from(rect.x), f64::from(rect.y)))
+                * Affine::scale_non_uniform(
+                    f64::from(rect.width) / img_w,
+                    f64::from(rect.height) / img_h,
+                ),
+        )
+    }
+
+    fn paint_raster(&mut self, rect: PhysicalRect, width: u32, height: u32, rgba: &Arc<Vec<u8>>) {
+        let Some(transform) = self.image_transform(rect, width, height) else {
+            return;
+        };
+        self.paint_raster_transformed(transform, width, height, rgba);
+    }
+
+    fn paint_raster_image(
+        &mut self,
+        rect: PhysicalRect,
+        width: u32,
+        height: u32,
+        rgba: &Arc<Vec<u8>>,
+        hash: u64,
+    ) {
+        if rgba.is_empty() && hash & ENGINE_KEY_MARKER != 0 {
+            let Some(transform) = self.image_transform(rect, width, height) else {
+                return;
+            };
+            let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(Vec::<u8>::new());
+            let blob = Blob::from_raw_parts(data, hash);
+            self.paint_image_blob(transform, width, height, blob);
             return;
         }
-        let transform = self.current_transform()
-            * Affine::translate((f64::from(rect.x), f64::from(rect.y)))
-            * Affine::scale_non_uniform(
-                f64::from(rect.width) / img_w,
-                f64::from(rect.height) / img_h,
-            );
-        self.paint_raster_transformed(transform, width, height, rgba);
+        self.paint_raster(rect, width, height, rgba);
     }
 
     fn paint_raster_transformed(
@@ -390,16 +418,15 @@ impl<'a> WaveRecordingSink<'a> {
         height: u32,
         rgba: &Arc<Vec<u8>>,
     ) {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || rgba.is_empty() {
             return;
         }
-        let expected = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
-        if rgba.len() != expected {
-            return;
-        }
+        // A payload whose length differs from RGBA holds encoded container bytes.
         let data = Blob::new(rgba.clone());
+        self.paint_image_blob(transform, width, height, data);
+    }
+
+    fn paint_image_blob(&mut self, transform: Affine, width: u32, height: u32, data: Blob<u8>) {
         let image = ImageData {
             data,
             format: ImageFormat::Rgba8,
@@ -731,11 +758,11 @@ impl<'a> WaveRecordingSink<'a> {
     fn paint_image_data(&mut self, rect: PhysicalRect, image: &CoreImageData) {
         match image {
             CoreImageData::Raster {
+                hash,
                 width,
                 height,
                 rgba,
-                ..
-            } => self.paint_raster(rect, *width, *height, rgba),
+            } => self.paint_raster_image(rect, *width, *height, rgba, *hash),
             CoreImageData::Svg { tree, .. } => self.paint_svg_tree(rect, tree),
         }
     }
@@ -1182,7 +1209,7 @@ impl PaintSink for WaveRecordingSink<'_> {
     fn draw_image_ref(&mut self, rect: PhysicalRect, image_hash: u64) {
         let doc = self.doc;
         if let Some((width, height, rgba)) = find_raster_by_hash(doc, image_hash) {
-            self.paint_raster(rect, width, height, rgba);
+            self.paint_raster_image(rect, width, height, rgba, image_hash);
             return;
         }
         if let Some(tree) = find_svg_by_hash(doc, image_hash) {
