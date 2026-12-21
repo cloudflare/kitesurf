@@ -13,6 +13,7 @@ mod dispatch;
 mod dispatch_cold;
 mod eval_scope;
 mod exception;
+mod fast_ops;
 mod frame;
 mod host_class;
 mod ic;

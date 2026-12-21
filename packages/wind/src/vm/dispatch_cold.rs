@@ -10,6 +10,7 @@ use crate::error::JsError;
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
+use super::fast_ops::overwrite_array_element;
 use super::dispatch::{bool_value, cell_base};
 use super::property::{is_integer_indexed, typed_numeric_index_valid};
 use super::frame::{
@@ -250,6 +251,9 @@ pub(super) fn fast_set_elem(
         return typed_set_fast(pin, vm, payload, index, value);
     }
     let elements_raw = word1 as u32;
+    if kind == ObjectKind::Array as u64 {
+        return overwrite_array_element(vm, id, word3, elements_raw, index, value);
+    }
     if elements_raw == 0
         || kind == ObjectKind::Host as u64
         || word3 & u64::from(FLAG_EXTENSIBLE) == 0

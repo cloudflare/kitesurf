@@ -1,0 +1,121 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Checks that let the interpreter loop finish common operations without a slow call.
+
+use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO};
+use crate::value::{ElementsId, ObjectId, ShapeId, Value};
+
+use super::{Vm, ops};
+
+/// Overwrites an existing array element. Holes, appends and prototypes return `None`: they
+/// can reach a setter, change the length or invalidate a cache, which needs the full path.
+#[inline(always)]
+pub(super) fn overwrite_array_element(
+    vm: &mut Vm,
+    id: ObjectId,
+    header_word: u64,
+    elements: u32,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
+    let checked = u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO);
+    let (shape, _, _) = vm.heap.shape_aux_cap_of(id);
+    if shape != ShapeId::DENSE_ARRAY || header_word & checked != u64::from(FLAG_EXTENSIBLE) {
+        return None;
+    }
+    let position = index as usize;
+    match vm.heap.elements.get_mut(ElementsId::from_raw(elements)?)? {
+        ElementsKind::PackedF64(data) => *data.get_mut(position)? = value.as_f64()?,
+        ElementsKind::PackedI32(data) => *data.get_mut(position)? = value.as_i32()?,
+        ElementsKind::PackedValues(data) => {
+            let slot = data.get_mut(position)?;
+            if slot.is_empty() {
+                return None;
+            }
+            *slot = value;
+        }
+        _ => return None,
+    }
+    Some(true)
+}
+
+/// Compares with `==` when neither operand needs a conversion.
+#[inline(always)]
+pub(super) fn loose_eq_fast(vm: &Vm, left: Value, right: Value) -> Option<bool> {
+    if Value::both_i32(left, right) {
+        return Some(left.to_bits() == right.to_bits());
+    }
+    if left.is_nullish() || right.is_nullish() {
+        return Some(left.is_nullish() && right.is_nullish());
+    }
+    if left.is_object() && right.is_object() {
+        return Some(ops::strict_eq_value(vm, left, right));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn array_elements_are_overwritten_in_every_representation() {
+        let source = "function put(a, i, v) { a[i] = v; return a } \
+            const ints = [1, 2, 3], floats = [1.5, 2.5], mixed = ['a', {}, null]; \
+            put(ints, 1, 9); put(ints, 2, 0.5); put(ints, 0, 'x'); \
+            put(floats, 0, 7); put(floats, 1, NaN); put(floats, 1, undefined); \
+            put(mixed, 0, 'b'); put(mixed, 1, 2); put(mixed, 3, 'end'); \
+            [ints.join(), floats.join(), mixed.join(), mixed.length].join('|')";
+        assert_eq!(eval(source), "x,9,0.5|7,|b,2,,end|4");
+    }
+
+    #[test]
+    fn protected_array_elements_still_take_the_full_path() {
+        for (setup, expected) in [
+            ("const a = Object.freeze([1, 2]);", "1"),
+            ("const a = Object.seal([1, 2]);", "5"),
+            (
+                "const a = [1, 2]; Object.defineProperty(a, 0, { writable: false });",
+                "1",
+            ),
+            (
+                "const a = [1, 2]; Object.defineProperty(a, 0, { get: () => 8, set() {} });",
+                "8",
+            ),
+            ("const a = Object.preventExtensions([1, 2]);", "5"),
+        ] {
+            let source = format!("{setup} for (let i = 0; i < 3; i++) a[0] = 5; String(a[0])");
+            assert_eq!(eval(&source), expected, "{setup}");
+        }
+        let hole = "let seen = 0; const proto = Object.create(Array.prototype, \
+            { 0: { set() { seen++ }, configurable: true } }); \
+            const a = Object.setPrototypeOf([, 1], proto); \
+            for (let i = 0; i < 3; i++) a[0] = 5; [seen, Object.hasOwn(a, 0)].join()";
+        assert_eq!(eval(hole), "3,false");
+    }
+
+    #[test]
+    fn writes_to_an_array_prototype_reach_cached_readers() {
+        let source = "const base = [1], child = Object.create(base); \
+            const read = () => child[0]; const seen = [read(), read()]; \
+            base[0] = 2; seen.push(read()); base[0] = 3; seen.push(read()); seen.join()";
+        assert_eq!(eval(source), "1,1,2,3");
+    }
+
+    #[test]
+    fn loose_equality_matches_the_full_comparison() {
+        let source = "const o = {}, p = {}; const v = [0, -0, 1, NaN, 1.5, '', '1', null, \
+                undefined, false, true, 1n, o, p, [1]]; \
+            let out = ''; for (const a of v) { for (const b of v) \
+                out += (a == b ? 1 : 0) + ((a != b) === !(a == b) ? '' : '!'); out += ' ' } out";
+        let expected = "110001000100000 110001000100000 001000100011001 000000000000000 \
+            000010000000000 110001000100000 001000100011001 000000011000000 000000011000000 \
+            110001000100000 001000100011001 001000100011001 000000000000100 000000000000010 \
+            001000100011001 ";
+        assert_eq!(eval(source), expected);
+    }
+}
