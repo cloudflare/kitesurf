@@ -178,7 +178,7 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
         header.proto = vm.intrinsics.function_proto; header.flags |= FLAG_CALLABLE;
         let object = vm.rooted_alloc_object(SlabClass::Class2, header);
         let object_value = Value::from_object(object); vm.root_temp(object_value);
-        let upvalues: Vec<UpvalId> = values.iter().map(|&value| vm.heap.alloc_upvalue(UpvalueCell { value })).collect();
+        let upvalues: Vec<UpvalId> = values.iter().map(|&value| vm.heap.alloc_upvalue(UpvalueCell { value, open: false })).collect();
         let index = vm.heap.alloc_closure(ClosureData { chunk: Some(chunk), env: None, upvalues, home: None });
         let mut patched = vm.heap.header(object); patched.payload = u64::from(index);
         vm.heap.set_header(object, &patched); Ok(object_value)

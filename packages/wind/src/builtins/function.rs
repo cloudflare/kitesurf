@@ -329,10 +329,11 @@ fn alloc_bound_closure(
         vm.root_temp(object_value);
         let mut upvalues: Vec<UpvalId> = values
             .iter()
-            .map(|&value| vm.heap.alloc_upvalue(UpvalueCell { value }))
+            .map(|&value| vm.heap.alloc_upvalue(UpvalueCell { value, open: false }))
             .collect();
         let self_upvalue = vm.heap.alloc_upvalue(UpvalueCell {
             value: Value::UNDEFINED,
+            open: false,
         });
         upvalues.push(self_upvalue);
         let index = vm.heap.alloc_closure(ClosureData {

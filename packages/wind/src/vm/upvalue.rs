@@ -34,6 +34,7 @@ fn mark_closed(vm: &mut Vm, raw: u32) {
     if let Some(slot) = vm.open_by_upval.get_mut(raw as usize) {
         *slot = CLOSED_SLOT;
     }
+    set_cell_open(vm, raw, false);
 }
 
 fn register_open(vm: &mut Vm, raw: u32, slot: u32) {
@@ -42,6 +43,13 @@ fn register_open(vm: &mut Vm, raw: u32, slot: u32) {
         vm.open_by_upval.resize(index + 1, CLOSED_SLOT);
     }
     vm.open_by_upval[index] = slot;
+    set_cell_open(vm, raw, true);
+}
+
+fn set_cell_open(vm: &mut Vm, raw: u32, open: bool) {
+    if let Some(cell) = vm.heap.upvalues.get_raw_mut(raw) {
+        cell.open = open;
+    }
 }
 
 /// Captures register `slot`, reusing an existing open cell when present.
@@ -54,7 +62,7 @@ pub(crate) fn capture_upvalue(vm: &mut Vm, slot: u32) -> UpvalId {
         .get(slot as usize)
         .copied()
         .unwrap_or(Value::UNDEFINED);
-    let upval = vm.heap.alloc_upvalue(UpvalueCell { value });
+    let upval = vm.heap.alloc_upvalue(UpvalueCell { value, open: true });
     let raw = upval.raw();
     register_open(vm, raw, slot);
     vm.open_upvals.push(OpenUpvalue { upval, slot });

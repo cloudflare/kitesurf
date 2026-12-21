@@ -108,6 +108,7 @@ fn strings_symbols_bigints_closures_and_upvalues_are_swept_and_marked() {
     let upvalue_string = heap.alloc_latin1(b"captured");
     let upvalue = heap.alloc_upvalue(UpvalueCell {
         value: Value::from_string(upvalue_string),
+        open: false,
     });
     let closure_index = heap.closures.alloc_raw(ClosureData {
         chunk: None,
@@ -417,4 +418,19 @@ fn unrooted_handle_is_poisoned_by_gc_zeal_allocation() {
     assert!(!heap.is_live(stale));
     assert_eq!(heap.get_inline(stale, 0), Some(Value::DEAD_POISON));
     assert_eq!(heap.alloc_count(), 2);
+}
+
+#[test]
+fn captured_variables_outlive_the_closure_that_captured_them() {
+    let source = r#"
+        function cells() {
+            var n = 1, m = 2;
+            (() => n)();
+            var box = {};
+            var a = () => n, b = () => m;
+            return [a(), b()].join(":");
+        }
+        cells()
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "1:2");
 }

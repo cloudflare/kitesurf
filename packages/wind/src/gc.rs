@@ -234,6 +234,10 @@ pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHoo
     work.extend_from_slice(heap.roots.values());
     work.extend_from_slice(extra_roots);
     work.extend_from_slice(&heap.keep_during_job);
+    for (raw, cell) in heap.upvalues.iter_live().filter(|(_, cell)| cell.open) {
+        marks.upvalues.set(raw);
+        work.push(cell.value);
+    }
     let mut context = MarkWork::default();
     drain_worklist(heap, &mut marks, &mut work, &mut context);
     process_ephemerons(heap, &mut marks, &mut work, &mut context);

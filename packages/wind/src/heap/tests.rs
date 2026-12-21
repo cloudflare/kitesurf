@@ -255,7 +255,10 @@ fn arena_symbols_bigints_and_helpers_roundtrip() {
     );
     let closure = heap.alloc_closure(ClosureData::default());
     assert_eq!(closure, 1);
-    let upvalue = heap.alloc_upvalue(UpvalueCell { value: Value::TRUE });
+    let upvalue = heap.alloc_upvalue(UpvalueCell {
+        value: Value::TRUE,
+        open: false,
+    });
     assert_eq!(upvalue.raw(), 1);
     let dict = {
         let mut d = DictObject::new();
