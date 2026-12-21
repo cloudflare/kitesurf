@@ -121,7 +121,7 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
     }
 
     fn background_image(&self, _node: NodeId, url: &str) -> Option<(u64, f32, f32)> {
-        match self.doc.bg_images.get(url)? {
+        match self.doc.image_cache.get(url)? {
             CoreImageData::Raster {
                 hash,
                 width,
@@ -143,7 +143,7 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
     }
 
     fn background_image_work(&self, _node: NodeId, url: &str) -> Option<u64> {
-        match self.doc.bg_images.get(url)? {
+        match self.doc.image_cache.get(url)? {
             CoreImageData::Svg { tree, .. } => Some(svg_tree_work(tree)),
             CoreImageData::Raster { .. } => None,
         }
@@ -1435,7 +1435,7 @@ impl PaintSink for WaveRecordingSink<'_> {
 
     fn draw_image_node(&mut self, node: NodeId, rect: PhysicalRect, src: &str) -> bool {
         let doc = self.doc;
-        if let Some(image) = doc.images.get(&node).or_else(|| doc.bg_images.get(src)) {
+        if let Some(image) = doc.images.get(&node).or_else(|| doc.image_cache.get(src)) {
             self.paint_image_data(rect, image);
             return true;
         }
@@ -1813,7 +1813,7 @@ fn find_raster_by_hash(doc: &WaveDoc, hash: u64) -> Option<(u32, u32, &Arc<Vec<u
             return Some((image.width, image.height, &image.rgba));
         }
     }
-    for image in doc.images.values().chain(doc.bg_images.values()) {
+    for image in doc.image_cache.values().chain(doc.images.values()) {
         if let CoreImageData::Raster {
             hash: image_hash,
             width,
@@ -1830,7 +1830,7 @@ fn find_raster_by_hash(doc: &WaveDoc, hash: u64) -> Option<(u32, u32, &Arc<Vec<u
 }
 
 fn find_svg_by_hash(doc: &WaveDoc, hash: u64) -> Option<(&usvg::Tree, Option<f32>)> {
-    for image in doc.images.values().chain(doc.bg_images.values()) {
+    for image in doc.image_cache.values().chain(doc.images.values()) {
         if let CoreImageData::Svg {
             hash: image_hash,
             tree,

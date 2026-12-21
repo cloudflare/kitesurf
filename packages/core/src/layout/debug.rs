@@ -361,12 +361,7 @@ impl DomHandle {
                     style::values::computed::Image::Url(url) => {
                         let url_str = url.url().map(|u| u.as_str().to_string());
                         match url_str {
-                            Some(url)
-                                if doc.bg_images.contains_key(&url)
-                                    || doc.image_cache_has(&url) =>
-                            {
-                                "Some"
-                            }
+                            Some(url) if doc.image_cache_has(&url) => "Some",
                             _ => "None",
                         }
                     }

@@ -28,6 +28,7 @@ mod render_scene_resolve_loop;
 mod repeated_raster_background;
 mod repeated_svg_background_budget;
 mod scene_determinism;
+mod shared_image_urls;
 mod svg_geometry_properties;
 mod svg_mutation_resnapshot;
 mod svg_pattern_fallbacks;
