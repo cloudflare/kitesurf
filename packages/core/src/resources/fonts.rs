@@ -1581,29 +1581,123 @@ pub fn register_script_font(bytes: Vec<u8>, script_tag: String) -> bool {
     true
 }
 
+fn wave_face_axis_info(bytes: &[u8], face_index: u32) -> (bool, f32, u32) {
+    use skrifa::{FontRef, MetadataProvider, Tag};
+    let Ok(font) = FontRef::from_index(bytes, face_index) else {
+        return (false, 400.0, 0);
+    };
+    let axes = font.axes();
+    let wght = axes.get_by_tag(Tag::new(b"wght"));
+    (
+        wght.is_some(),
+        wght.map_or(400.0, |axis| axis.default_value()),
+        axes.len() as u32,
+    )
+}
+
+fn wave_face_families(
+    registry: &wave_text::fonts::FontRegistry,
+) -> HashMap<String, Vec<(bool, f32, u32)>> {
+    let mut family_by_index: HashMap<u32, String> = HashMap::new();
+    WAVE_AUTHOR_IDS.with(|cell| {
+        for ((family_lower, _, _), ids) in cell.borrow().iter() {
+            for id in ids {
+                family_by_index.insert(id.index(), family_lower.clone());
+            }
+        }
+    });
+    let special_paths: [(&str, &str); 4] = [
+        (CjkRegion::Sc.path(), CjkRegion::Sc.chain_name()),
+        (CjkRegion::Jp.path(), CjkRegion::Jp.chain_name()),
+        (CjkRegion::Tc.path(), CjkRegion::Tc.chain_name()),
+        ("/fonts/noto-color-emoji.woff2", "Kitesurf Emoji"),
+    ];
+    WAVE_PATH_IDS.with(|cell| {
+        for (path, ids) in cell.borrow().iter() {
+            let Some((_, family)) = special_paths.iter().find(|(p, _)| *p == path) else {
+                continue;
+            };
+            let lower = family.to_ascii_lowercase();
+            for (id, _) in ids {
+                family_by_index
+                    .entry(id.index())
+                    .or_insert_with(|| lower.clone());
+            }
+        }
+    });
+    let mut out: HashMap<String, Vec<(bool, f32, u32)>> = HashMap::new();
+    for index in 0..registry.len() {
+        let Some(id) = WaveFontId::from_index(index as u32) else {
+            continue;
+        };
+        let Some((blob, face_index)) = registry.font_blob(id) else {
+            continue;
+        };
+        let family = family_by_index.get(&id.index()).cloned().or_else(|| {
+            wave_font_family_name(blob.data(), face_index).map(|name| name.to_ascii_lowercase())
+        });
+        let Some(family) = family else {
+            continue;
+        };
+        out.entry(family)
+            .or_default()
+            .push(wave_face_axis_info(blob.data(), face_index));
+    }
+    out
+}
+
 /// Return each registered family and its face attributes as JSON.
 #[wasm_bindgen]
 pub fn font_families_json() -> String {
     with_wave_font_registry(|registry| {
-        let families: Vec<serde_json::Value> = registry
-            .families_summary()
-            .into_iter()
-            .map(|summary| {
+        let summaries = registry.families_summary();
+        let faces_by_family = wave_face_families(registry);
+        let mut resolved: Vec<Option<Vec<(bool, f32, u32)>>> = Vec::with_capacity(summaries.len());
+        for summary in &summaries {
+            let key = summary.name.to_ascii_lowercase();
+            let info = faces_by_family.get(&key).cloned().or_else(|| {
+                resolved
+                    .iter()
+                    .zip(summaries.iter())
+                    .find_map(|(prev_info, prev_summary)| {
+                        let prev_info = prev_info.as_ref()?;
+                        (prev_summary.face_count == summary.face_count
+                            && prev_summary.weights == summary.weights
+                            && prev_summary.styles == summary.styles
+                            && prev_summary.has_variable_wght == summary.has_variable_wght)
+                            .then(|| prev_info.clone())
+                    })
+            });
+            resolved.push(info);
+        }
+        let families: Vec<serde_json::Value> = summaries
+            .iter()
+            .zip(resolved.iter())
+            .map(|(summary, info)| {
                 let faces: Vec<serde_json::Value> = summary
                     .weights
                     .iter()
                     .zip(summary.styles.iter())
-                    .map(|(weight, style)| {
+                    .enumerate()
+                    .map(|(index, (weight, style))| {
                         let style = match style {
                             WaveFontStyle::Normal => "Normal",
                             _ => "Italic",
                         };
+                        let (weight, has_wght, axis_count) =
+                            match info.as_ref().and_then(|faces| faces.get(index).copied()) {
+                                Some((true, default_wght, axis_count)) => {
+                                    (default_wght, true, axis_count)
+                                }
+                                Some((has_wght, _, axis_count)) => (*weight, has_wght, axis_count),
+                                None => (*weight, summary.has_variable_wght, 0),
+                            };
                         serde_json::json!({
                             "weight": weight,
                             "style": style,
                             "width": 1.0,
-                            "hasWghtAxis": summary.has_variable_wght,
-                            "axisCount": 0,
+                            "hasWghtAxis": has_wght,
+                            "axisCount": axis_count,
                         })
                     })
                     .collect();

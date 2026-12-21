@@ -16,6 +16,7 @@ use style::font_face::{
     FontStyleRange, Source, SourceList,
 };
 use style::invalidation::element::restyle_hints::RestyleHint;
+use style::properties::{ComputedValues, NonCustomPropertyId, PropertyDeclarationId};
 use style::selector_parser::PseudoElement;
 use url::Url;
 use wave_dom::element::{ImageResourceState, NamespaceId, ReplacedData, SvgSnapshot};
@@ -153,6 +154,11 @@ pub struct WaveDoc {
     pub dims_only_images: bool,
     pub round_grid: Option<(f32, f32)>,
     pub last_resolve_damage: Damage,
+    pub last_resolve_changed_nodes: Vec<NodeId>,
+    pub last_resolve_paint_nodes: Vec<NodeId>,
+    pub last_resolve_ink_nodes: Vec<NodeId>,
+    pub last_resolve_now: f64,
+    pub replaced_layout_dirty: bool,
     pub background_attachment_changed: bool,
     pub net_provider: Option<Arc<KitesurfNetProvider>>,
     pub pending_critical_resources: usize,
@@ -265,6 +271,11 @@ impl WaveDoc {
             dims_only_images: false,
             round_grid: None,
             last_resolve_damage: Damage::NONE,
+            last_resolve_changed_nodes: Vec::new(),
+            last_resolve_paint_nodes: Vec::new(),
+            last_resolve_ink_nodes: Vec::new(),
+            last_resolve_now: 0.0,
+            replaced_layout_dirty: false,
             background_attachment_changed: false,
             net_provider: None,
             pending_critical_resources: 0,
@@ -359,8 +370,18 @@ impl WaveDoc {
 
     /// Replace a node's text and record non-Latin writes for on-demand faces.
     pub fn set_text(&mut self, node: NodeId, text: &str) -> bool {
+        let detached = !self.dom.is_in_document(node);
+        let prior = if detached {
+            self.dom.take_damage()
+        } else {
+            Damage::NONE
+        };
         let ok = self.dom.set_text(node, text);
         if ok {
+            if detached {
+                let _ = self.dom.take_damage();
+                self.dom.mark_damage(prior);
+            }
             self.note_non_latin_text_if_needed(node, text);
         }
         ok
@@ -368,8 +389,18 @@ impl WaveDoc {
 
     /// Append text to a text node and record non-Latin writes.
     pub fn append_text_in_place(&mut self, node: NodeId, extra: &str) -> bool {
+        let detached = !self.dom.is_in_document(node);
+        let prior = if detached {
+            self.dom.take_damage()
+        } else {
+            Damage::NONE
+        };
         let ok = self.dom.append_text_in_place(node, extra);
         if ok {
+            if detached {
+                let _ = self.dom.take_damage();
+                self.dom.mark_damage(prior);
+            }
             self.note_non_latin_text_if_needed(node, extra);
         }
         ok
@@ -377,15 +408,43 @@ impl WaveDoc {
 
     /// Detach `node` and drop resource state for its subtree.
     pub fn detach_node(&mut self, node: NodeId) {
+        let had_style = self.subtree_has_active_style_sheet(node);
         self.on_subtree_detached(node);
         self.dom.detach_node(node);
+        if had_style {
+            self.flush_style_invalidations();
+        }
     }
 
     /// Remove and free `node`'s subtree, dropping its resource state first.
     pub fn remove_node(&mut self, node: NodeId) {
+        let had_style = self.subtree_has_active_style_sheet(node);
         self.on_subtree_detached(node);
         self.dom.remove_node(node);
         self.dom.release_scratch();
+        if had_style {
+            self.flush_style_invalidations();
+        }
+    }
+
+    fn subtree_has_active_style_sheet(&self, root: NodeId) -> bool {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let active = self.dom.element(id).is_some_and(|el| {
+                el.ns.is_html()
+                    && &*el.local_name == "style"
+                    && el.flags & wave_dom::element::EL_HAS_STYLESHEET != 0
+            });
+            if active {
+                return true;
+            }
+            stack.extend(self.child_nodes(id));
+        }
+        false
+    }
+
+    fn flush_style_invalidations(&mut self) {
+        let _ = self.dom.resolve_styles_at(self.last_resolve_now);
     }
 
     /// Parse HTML parts, set the viewport, and enqueue initial subresources.
@@ -542,6 +601,25 @@ impl WaveDoc {
 
     /// Resolve styles at timeline time `now` and record layout damage flags.
     pub fn resolve_style(&mut self, now: f64) -> bool {
+        self.last_resolve_now = now;
+        let had_font_invalidation = self.pending_font_invalidation;
+        let previous_had_damage = !self.last_resolve_damage.is_empty();
+        let replaced_dirty = std::mem::take(&mut self.replaced_layout_dirty);
+        let style_dirty =
+            collect_dirty_nodes(&self.dom, STYLE_DIRTY_BITS, wave_dom::NODE_STYLE_DIRTY);
+        let layout_dirty_nodes =
+            collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS, wave_dom::NODE_LAYOUT_DIRTY);
+        let mut old_styles = Vec::new();
+        for &id in &style_dirty {
+            if self.dom.element(id).is_none() {
+                continue;
+            }
+            if let Some(style) = self.dom.computed_style(id) {
+                let before = eager_pseudo_style(&self.dom, id, &PseudoElement::Before);
+                let after = eager_pseudo_style(&self.dom, id, &PseudoElement::After);
+                old_styles.push((id, style, before, after));
+            }
+        }
         self.reconcile_link_stylesheets();
         self.dom.resolve_styles_at(now);
         self.pending_font_invalidation = false;
@@ -550,19 +628,103 @@ impl WaveDoc {
             self.last_font_face_style_epoch = epoch;
             self.queue_font_faces_from_document();
         }
-        self.refresh_inline_svg_snapshots();
+        let svg_changed = self.refresh_inline_svg_snapshots();
         self.discover_background_images();
-        let damage = self.dom.damage();
-        let construct = damage.contains(Damage::CONSTRUCT_BOX);
+        let mut damage = self.dom.damage();
+        if replaced_dirty {
+            damage.insert(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
+        let mut changed_nodes = Vec::new();
+        let mut paint_nodes = Vec::new();
+        let mut ink_nodes = Vec::new();
+        let mut layout_style_changed = svg_changed;
+        for (id, old, old_before, old_after) in old_styles {
+            let Some(new) = self.dom.computed_style(id) else {
+                continue;
+            };
+            let new_before = eager_pseudo_style(&self.dom, id, &PseudoElement::Before);
+            let new_after = eager_pseudo_style(&self.dom, id, &PseudoElement::After);
+            if pseudo_style_changed(old_before.as_deref(), new_before.as_deref())
+                || pseudo_style_changed(old_after.as_deref(), new_after.as_deref())
+            {
+                changed_nodes.push(id);
+                layout_style_changed = true;
+                continue;
+            }
+            match classify_style_change(&old, &new) {
+                StyleChange::None => {}
+                StyleChange::Paint => {
+                    changed_nodes.push(id);
+                    paint_nodes.push(id);
+                }
+                StyleChange::Ink => {
+                    changed_nodes.push(id);
+                    paint_nodes.push(id);
+                    ink_nodes.push(id);
+                }
+                StyleChange::Layout => {
+                    changed_nodes.push(id);
+                    layout_style_changed = true;
+                }
+            }
+        }
+        let style_dirty_set: FxHashSet<NodeId> = style_dirty.into_iter().collect();
+        let post_layout_dirty =
+            collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS, wave_dom::NODE_LAYOUT_DIRTY);
+        let layout_from_style_only = !layout_dirty_nodes.is_empty()
+            && layout_dirty_nodes
+                .iter()
+                .all(|id| style_dirty_set.contains(id))
+            && post_layout_dirty
+                .iter()
+                .all(|id| style_dirty_set.contains(id))
+            && !damage.contains(Damage::COUNTERS)
+            && !damage.contains(Damage::SLOTS)
+            && !layout_style_changed
+            && !replaced_dirty
+            && !had_font_invalidation;
+        let mut refined = damage;
+        if layout_from_style_only {
+            refined
+                .remove(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::COUNTERS | Damage::SLOTS);
+            refined.insert(Damage::PAINT);
+            if paint_nodes.is_empty() && ink_nodes.is_empty() {
+                paint_nodes = layout_dirty_nodes
+                    .iter()
+                    .copied()
+                    .filter(|&id| self.dom.element(id).is_some())
+                    .collect();
+                changed_nodes = paint_nodes.clone();
+            }
+        }
+        if replaced_dirty {
+            self.layout.release_scratch();
+        }
+        let construct = refined.contains(Damage::CONSTRUCT_BOX);
         let root = self.dom.root();
-        let layout_dirty = damage.contains(Damage::LAYOUT)
+        let layout_dirty = refined.contains(Damage::LAYOUT)
             || self.dom.is_layout_dirty(root)
             || self.dom.has_dirty_layout_descendants(root);
-        self.last_resolve_damage = damage;
+        let layout_changed = layout_dirty && !layout_from_style_only;
+        self.last_resolve_damage = refined;
+        if refined != damage {
+            let _ = self.dom.take_damage();
+            self.dom.mark_damage(refined);
+        }
         self.background_attachment_changed = damage.contains(Damage::STYLE) || construct;
         self.last_resolve_had_construct_damage = construct;
-        self.last_resolve_layout_changed = layout_dirty;
-        layout_dirty || construct
+        self.last_resolve_layout_changed = layout_changed;
+        if !changed_nodes.is_empty()
+            || !paint_nodes.is_empty()
+            || !ink_nodes.is_empty()
+            || refined.is_empty()
+            || !previous_had_damage
+        {
+            self.last_resolve_changed_nodes = changed_nodes;
+            self.last_resolve_paint_nodes = paint_nodes;
+            self.last_resolve_ink_nodes = ink_nodes;
+        }
+        layout_changed || construct
     }
 
     /// Run a style-only resolve pass and start demanded font faces.
@@ -951,6 +1113,7 @@ impl WaveDoc {
         if let Some(slot) = self.dom.replaced_mut(node) {
             *slot = None;
         }
+        self.replaced_layout_dirty = true;
         self.dom.mark_node_dirty(node, false, true);
         self.dom
             .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
@@ -1482,7 +1645,7 @@ impl WaveDoc {
         true
     }
 
-    fn refresh_inline_svg_snapshots(&mut self) {
+    fn refresh_inline_svg_snapshots(&mut self) -> bool {
         let roots: Vec<NodeId> = self
             .dom
             .iter_nodes()
@@ -1493,9 +1656,11 @@ impl WaveDoc {
                 crate::svg_snapshot::is_inline_svg_root(&self.dom, id).then_some(id)
             })
             .collect();
+        let mut changed = false;
         for root in roots {
-            self.refresh_svg_snapshot_inner(root, false);
+            changed |= self.refresh_svg_snapshot_inner(root, false);
         }
+        changed
     }
 
     /// Deliver a fetched stylesheet and queue its imports and font faces.
@@ -2295,6 +2460,7 @@ impl WaveDoc {
                 *slot = Some(Box::new(ReplacedData::Image(state)));
             }
         }
+        self.replaced_layout_dirty = true;
         self.dom.mark_node_dirty(node, false, true);
         self.dom
             .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
@@ -2325,7 +2491,11 @@ impl WaveDoc {
         builder.set_omit_background(omit_bg);
         {
             let provider = WaveResourceProvider { doc: self };
-            let mut sink = WaveRecordingSink::new(scene, self);
+            let mut sink = WaveRecordingSink::new_at_origin(
+                scene,
+                self,
+                [f64::from(clip.x), f64::from(clip.y)],
+            );
             builder.paint_document_with_resources(
                 &self.dom,
                 self.layout.fragments(),
@@ -3101,6 +3271,346 @@ fn extract_css_import_urls(css: &str) -> Vec<String> {
         rest = &rest[index + 1..];
     }
     urls
+}
+
+const STYLE_DIRTY_BITS: u8 = wave_dom::NODE_STYLE_DIRTY
+    | wave_dom::NODE_STYLE_DESCENDANT_DIRTY
+    | wave_dom::NODE_STYLE_SUBTREE_DIRTY;
+const LAYOUT_DIRTY_BITS: u8 = wave_dom::NODE_LAYOUT_DIRTY | wave_dom::NODE_LAYOUT_DESCENDANT_DIRTY;
+
+fn collect_dirty_nodes(dom: &Document, bits: u8, self_bit: u8) -> Vec<NodeId> {
+    let root = dom.root();
+    let Some(root_links) = dom.links(root) else {
+        return Vec::new();
+    };
+    if root_links.flags & bits == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![(root, false)];
+    while let Some((id, forced)) = stack.pop() {
+        let Some(links) = dom.links(id) else {
+            continue;
+        };
+        if !forced && links.flags & bits == 0 {
+            continue;
+        }
+        let descend_all = forced
+            || (bits & wave_dom::NODE_STYLE_SUBTREE_DIRTY != 0
+                && links.flags & wave_dom::NODE_STYLE_SUBTREE_DIRTY != 0);
+        if links.flags & self_bit != 0 || (descend_all && dom.element(id).is_some()) {
+            out.push(id);
+        }
+        let mut child = links.first_child;
+        while let Some(child_id) = child {
+            let Some(child_links) = dom.links(child_id) else {
+                break;
+            };
+            if descend_all || child_links.flags & bits != 0 {
+                stack.push((child_id, descend_all));
+            }
+            child = child_links.next_sibling;
+        }
+        if let Some(shadow) = dom.element(id).and_then(|el| el.shadow_root()) {
+            let push_shadow = dom
+                .links(shadow)
+                .is_some_and(|links| descend_all || links.flags & bits != 0);
+            if push_shadow {
+                stack.push((shadow, descend_all));
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+enum StyleChange {
+    None,
+    Paint,
+    Ink,
+    Layout,
+}
+
+#[derive(Clone, Copy)]
+struct ClassifiedLonghand {
+    id: style::properties::LonghandId,
+    struct_bit: u32,
+    overflow: bool,
+}
+
+const CLASSIFIED_PROPERTIES: &str = concat!(
+    "border.layout=-moz-float-edge,border-block-end-style,border-block-end-width,",
+    "border-block-start-style,border-block-start-width,border-bottom-style,",
+    "border-bottom-width,border-inline-end-style,border-inline-end-width,",
+    "border-inline-start-style,border-inline-start-width,border-left-style,",
+    "border-left-width,border-right-style,border-right-width,border-top-style,",
+    "border-top-width,box-decoration-break;",
+    "box.layout=-moz-orient,-moz-scrollbar-inset-block,-moz-scrollbar-inset-inline,",
+    "-moz-top-layer,-servo-top-layer,alignment-baseline,baseline-shift,baseline-source,",
+    "block-step-align,block-step-insert,block-step-round,block-step-size,break-after,",
+    "break-before,break-inside,clear,contain,container-type,content-visibility,display,",
+    "fit-tolerance,float,line-clamp,overflow-block,overflow-inline,overflow-x,overflow-y,",
+    "position,reading-flow,reading-order,resize,scrollbar-gutter,shape-image-threshold,",
+    "shape-margin,shape-outside,will-change,zoom;",
+    "box.overflow=offset-anchor,offset-distance,offset-path,offset-position,offset-rotate,",
+    "perspective,perspective-origin,rotate,scale,transform,transform-box,transform-origin,",
+    "transform-style,translate;",
+    "column.layout=column-count,column-fill,column-rule-width,column-span,column-width;",
+    "counters.layout=content,counter-increment,counter-reset,counter-set;",
+    "effects.overflow=backdrop-filter,box-shadow,clip,filter;",
+    "font.layout=-moz-math-variant,-moz-min-font-size-ratio,-x-lang,-x-text-scale,",
+    "font-family,font-feature-settings,font-kerning,font-language-override,",
+    "font-optical-sizing,font-palette,font-size,font-size-adjust,font-style,",
+    "font-synthesis-position,font-synthesis-small-caps,font-synthesis-style,",
+    "font-synthesis-weight,font-variant-alternates,font-variant-caps,",
+    "font-variant-east-asian,font-variant-emoji,font-variant-ligatures,",
+    "font-variant-numeric,font-variant-position,font-variation-settings,font-weight,",
+    "font-width,line-height,math-shift,math-style;",
+    "inherited_box.layout=-moz-box-collapse,direction,dominant-baseline,image-orientation,",
+    "orphans,text-orientation,widows,writing-mode;",
+    "inherited_svg.layout=marker-end,marker-mid,marker-start,stroke-linecap,",
+    "stroke-linejoin,stroke-miterlimit,stroke-width,text-anchor;",
+    "inherited_table.layout=border-collapse,border-spacing,caption-side;",
+    "inherited_text.layout=-moz-control-character-visibility,-moz-text-size-adjust,",
+    "-webkit-text-security,hyphenate-character,hyphenate-limit-chars,hyphens,",
+    "letter-spacing,line-break,overflow-wrap,ruby-align,ruby-position,tab-size,text-align,",
+    "text-align-all,text-align-last,text-autospace,text-autospace-size,text-box-edge,",
+    "text-combine-upright,text-emphasis-position,text-group-align,text-indent,text-justify,",
+    "text-rendering,text-transform,text-wrap-mode,text-wrap-style,white-space-collapse,",
+    "word-break,word-spacing;",
+    "inherited_text.overflow=-webkit-text-stroke-width,text-decoration-skip-ink,",
+    "text-emphasis-style,text-shadow,text-underline-offset,text-underline-position;",
+    "list.layout=list-style-image,list-style-position,list-style-type,quotes;",
+    "margin.layout=margin-block-end,margin-block-start,margin-bottom,margin-inline-end,",
+    "margin-inline-start,margin-left,margin-right,margin-top,margin-trim;",
+    "margin.overflow=overflow-clip-margin;",
+    "outline.overflow=outline-offset,outline-style,outline-width;",
+    "padding.layout=padding-block-end,padding-block-start,padding-bottom,",
+    "padding-inline-end,padding-inline-start,padding-left,padding-right,padding-top;",
+    "page.layout=page,page-orientation,size;",
+    "position.layout=align-content,align-items,align-self,aspect-ratio,block-size,bottom,",
+    "box-sizing,column-gap,contain-intrinsic-block-size,contain-intrinsic-height,",
+    "contain-intrinsic-inline-size,contain-intrinsic-width,flex-basis,flex-direction,",
+    "flex-grow,flex-line-count,flex-shrink,flex-wrap,grid-auto-columns,grid-auto-flow,",
+    "grid-auto-rows,grid-column-end,grid-column-start,grid-row-end,grid-row-start,",
+    "grid-template-areas,grid-template-columns,grid-template-rows,height,inline-size,",
+    "inset-block-end,inset-block-start,inset-inline-end,inset-inline-start,justify-content,",
+    "justify-items,justify-self,left,max-block-size,max-height,max-inline-size,max-width,",
+    "min-block-size,min-height,min-inline-size,min-width,object-fit,object-position,order,",
+    "position-anchor,position-area,position-try-fallbacks,position-try-order,",
+    "position-visibility,right,row-gap,top,width;",
+    "svg.layout=cx,cy,d,r,rx,ry,vector-effect,x,y;",
+    "table.layout=-x-span,table-layout;",
+    "text.layout=initial-letter,text-box-trim,unicode-bidi;",
+    "text.overflow=text-decoration-inset,text-decoration-line,text-decoration-style,",
+    "text-decoration-thickness;",
+    "ui.layout=-moz-force-broken-image-icon,field-sizing,scrollbar-width;",
+    "ui.overflow=-moz-window-shadow,-moz-window-transform;",
+    "xul.layout=-moz-box-align,-moz-box-direction,-moz-box-flex,-moz-box-ordinal-group,",
+    "-moz-box-orient,-moz-box-pack;"
+);
+
+const STYLE_STRUCT_NAMES: [&str; 23] = [
+    "background",
+    "border",
+    "box",
+    "column",
+    "counters",
+    "effects",
+    "font",
+    "inherited_box",
+    "inherited_svg",
+    "inherited_table",
+    "inherited_text",
+    "inherited_ui",
+    "list",
+    "margin",
+    "outline",
+    "padding",
+    "page",
+    "position",
+    "svg",
+    "table",
+    "text",
+    "ui",
+    "xul",
+];
+
+std::thread_local! {
+    static CLASSIFIED_LONGHANDS: Vec<ClassifiedLonghand> = build_classified_longhands();
+}
+
+fn build_classified_longhands() -> Vec<ClassifiedLonghand> {
+    let mut spec: FxHashMap<&str, (u32, bool)> = FxHashMap::default();
+    for entry in CLASSIFIED_PROPERTIES.split(';') {
+        let Some((key, names)) = entry.split_once('=') else {
+            continue;
+        };
+        let Some((struct_name, kind)) = key.split_once('.') else {
+            continue;
+        };
+        let Some(bit) = STYLE_STRUCT_NAMES
+            .iter()
+            .position(|name| *name == struct_name)
+            .map(|index| 1u32 << index)
+        else {
+            continue;
+        };
+        let overflow = kind == "overflow";
+        for name in names.split(',') {
+            spec.insert(name, (bit, overflow));
+        }
+    }
+    let mut out = Vec::new();
+    for non_custom in NonCustomPropertyId::iter() {
+        let Some(id) = non_custom.as_longhand() else {
+            continue;
+        };
+        if let Some(&(struct_bit, overflow)) = spec.get(id.name()) {
+            out.push(ClassifiedLonghand {
+                id,
+                struct_bit,
+                overflow,
+            });
+        }
+    }
+    out
+}
+
+fn same_style_struct<T: PartialEq>(old: &T, new: &T) -> bool {
+    std::ptr::eq(old, new) || old == new
+}
+
+fn eager_pseudo_style(
+    dom: &Document,
+    id: NodeId,
+    pseudo: &PseudoElement,
+) -> Option<style::servo_arc::Arc<ComputedValues>> {
+    let el = dom.element(id)?;
+    let data = el.stylo_data.borrow();
+    let style = data.styles.pseudos.get(pseudo).cloned();
+    drop(data);
+    style
+}
+
+fn pseudo_style_changed(old: Option<&ComputedValues>, new: Option<&ComputedValues>) -> bool {
+    match (old, new) {
+        (None, None) => false,
+        (Some(old), Some(new)) => !matches!(classify_style_change(old, new), StyleChange::None),
+        _ => true,
+    }
+}
+
+fn changed_struct_mask(old: &ComputedValues, new: &ComputedValues) -> u32 {
+    let mut mask = 0u32;
+    if !same_style_struct(old.get_background(), new.get_background()) {
+        mask |= 1 << 0;
+    }
+    if !same_style_struct(old.get_border(), new.get_border()) {
+        mask |= 1 << 1;
+    }
+    if !same_style_struct(old.get_box(), new.get_box()) {
+        mask |= 1 << 2;
+    }
+    if !same_style_struct(old.get_column(), new.get_column()) {
+        mask |= 1 << 3;
+    }
+    if !same_style_struct(old.get_counters(), new.get_counters()) {
+        mask |= 1 << 4;
+    }
+    if !same_style_struct(old.get_effects(), new.get_effects()) {
+        mask |= 1 << 5;
+    }
+    if !same_style_struct(old.get_font(), new.get_font()) {
+        mask |= 1 << 6;
+    }
+    if !same_style_struct(old.get_inherited_box(), new.get_inherited_box()) {
+        mask |= 1 << 7;
+    }
+    if !same_style_struct(old.get_inherited_svg(), new.get_inherited_svg()) {
+        mask |= 1 << 8;
+    }
+    if !same_style_struct(old.get_inherited_table(), new.get_inherited_table()) {
+        mask |= 1 << 9;
+    }
+    if !same_style_struct(old.get_inherited_text(), new.get_inherited_text()) {
+        mask |= 1 << 10;
+    }
+    if !same_style_struct(old.get_inherited_ui(), new.get_inherited_ui()) {
+        mask |= 1 << 11;
+    }
+    if !same_style_struct(old.get_list(), new.get_list()) {
+        mask |= 1 << 12;
+    }
+    if !same_style_struct(old.get_margin(), new.get_margin()) {
+        mask |= 1 << 13;
+    }
+    if !same_style_struct(old.get_outline(), new.get_outline()) {
+        mask |= 1 << 14;
+    }
+    if !same_style_struct(old.get_padding(), new.get_padding()) {
+        mask |= 1 << 15;
+    }
+    if !same_style_struct(old.get_page(), new.get_page()) {
+        mask |= 1 << 16;
+    }
+    if !same_style_struct(old.get_position(), new.get_position()) {
+        mask |= 1 << 17;
+    }
+    if !same_style_struct(old.get_svg(), new.get_svg()) {
+        mask |= 1 << 18;
+    }
+    if !same_style_struct(old.get_table(), new.get_table()) {
+        mask |= 1 << 19;
+    }
+    if !same_style_struct(old.get_text(), new.get_text()) {
+        mask |= 1 << 20;
+    }
+    if !same_style_struct(old.get_ui(), new.get_ui()) {
+        mask |= 1 << 21;
+    }
+    if !same_style_struct(old.get_xul(), new.get_xul()) {
+        mask |= 1 << 22;
+    }
+    mask
+}
+
+fn classify_style_change(old: &ComputedValues, new: &ComputedValues) -> StyleChange {
+    if std::ptr::eq(old, new) {
+        return StyleChange::None;
+    }
+    let mask = changed_struct_mask(old, new);
+    if mask == 0 {
+        return StyleChange::None;
+    }
+    let (layout, overflow) = CLASSIFIED_LONGHANDS.with(|properties| {
+        let mut layout = false;
+        let mut overflow = false;
+        for prop in properties {
+            if mask & prop.struct_bit == 0 {
+                continue;
+            }
+            let old_value = old.computed_value_to_string(PropertyDeclarationId::Longhand(prop.id));
+            let new_value = new.computed_value_to_string(PropertyDeclarationId::Longhand(prop.id));
+            if old_value == new_value {
+                continue;
+            }
+            if prop.overflow {
+                overflow = true;
+            } else {
+                layout = true;
+                break;
+            }
+        }
+        (layout, overflow)
+    });
+    if layout {
+        StyleChange::Layout
+    } else if overflow {
+        StyleChange::Ink
+    } else {
+        StyleChange::Paint
+    }
 }
 
 fn looks_like_svg(url: &str, bytes: &[u8]) -> bool {

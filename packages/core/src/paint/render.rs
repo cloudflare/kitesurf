@@ -82,7 +82,6 @@ struct DamageSummary {
 pub(crate) struct DamageFanout {
     owed: Option<DamageSummary>,
     marked: Option<(Vec<NodeId>, bool)>,
-    style_ptrs: HashMap<NodeId, usize>,
 }
 
 fn merge_damage_ids(into: &mut Vec<NodeId>, overflow: &mut bool, from: &[NodeId], cap: usize) {
@@ -622,62 +621,94 @@ pub(crate) fn has_evicted_inline(tree: &FragmentTree) -> bool {
     found
 }
 
-fn wave_damage_summary(doc: &mut WaveDoc, fan: &mut DamageFanout) -> DamageSummary {
-    let flags = doc.last_resolve_damage | doc.dom.take_damage();
+fn push_damage_nodes(
+    dom: &wave_dom::Document,
+    ids: &[NodeId],
+    out: &mut Vec<NodeId>,
+    overflow: &mut bool,
+) {
+    for &id in ids {
+        if dom.element(id).is_none() || !dom.is_in_document(id) {
+            continue;
+        }
+        if out.contains(&id) {
+            continue;
+        }
+        if out.len() >= SCREENCAST_DAMAGE_CAP {
+            *overflow = true;
+            break;
+        }
+        out.push(id);
+    }
+}
+
+fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSummary {
+    let resolved = doc.last_resolve_damage;
+    let flags = resolved | doc.dom.take_damage();
     doc.last_resolve_damage = Damage::NONE;
     if flags.is_empty() {
         return DamageSummary::default();
     }
-    let mut ids = Vec::new();
-    let mut changed_ids = Vec::new();
-    let mut overflow = false;
-    let mut changed_overflow = false;
-    let mut style_ptrs = HashMap::new();
-    for (id, _) in doc.dom.iter_nodes() {
-        if doc.dom.element(id).is_none() {
-            continue;
-        }
-        let ptr = doc
-            .computed_style(id)
-            .map_or(0, |style| &*style as *const _ as usize);
-        let changed = fan.style_ptrs.get(&id).is_none_or(|old| *old != ptr);
-        style_ptrs.insert(id, ptr);
-        if ids.len() < SCREENCAST_DAMAGE_CAP {
-            ids.push(id);
-        } else {
-            overflow = true;
-        }
-        if changed {
-            if changed_ids.len() < SCREENCAST_DAMAGE_CAP {
-                changed_ids.push(id);
-            } else {
-                changed_overflow = true;
-            }
-        }
-    }
-    fan.style_ptrs = style_ptrs;
-    let mut summary = DamageSummary::default();
     let layout = flags.contains(Damage::CONSTRUCT_BOX)
         || flags.contains(Damage::LAYOUT)
         || flags.contains(Damage::STYLE)
         || flags.contains(Damage::COUNTERS)
         || flags.contains(Damage::SLOTS);
+    let resolved_nodes = !resolved.is_empty();
+    let mut summary = DamageSummary::default();
     if layout {
-        if changed_ids.is_empty() {
-            summary.layout_nodes = ids;
-            summary.layout_overflow = overflow;
+        if resolved_nodes && !doc.last_resolve_changed_nodes.is_empty() {
+            push_damage_nodes(
+                &doc.dom,
+                &doc.last_resolve_changed_nodes,
+                &mut summary.layout_nodes,
+                &mut summary.layout_overflow,
+            );
         } else {
-            summary.layout_nodes = changed_ids;
-            summary.layout_overflow = changed_overflow;
+            for (id, _) in doc.dom.iter_nodes() {
+                if doc.dom.element(id).is_none() {
+                    continue;
+                }
+                if summary.layout_nodes.len() >= SCREENCAST_DAMAGE_CAP {
+                    summary.layout_overflow = true;
+                    break;
+                }
+                summary.layout_nodes.push(id);
+            }
         }
     } else if flags.contains(Damage::PAINT) {
-        if changed_ids.is_empty() {
-            summary.paint_nodes = ids;
-            summary.paint_overflow = overflow;
+        if resolved_nodes
+            && (!doc.last_resolve_paint_nodes.is_empty() || !doc.last_resolve_ink_nodes.is_empty())
+        {
+            push_damage_nodes(
+                &doc.dom,
+                &doc.last_resolve_paint_nodes,
+                &mut summary.paint_nodes,
+                &mut summary.paint_overflow,
+            );
+            push_damage_nodes(
+                &doc.dom,
+                &doc.last_resolve_ink_nodes,
+                &mut summary.ink_nodes,
+                &mut summary.ink_overflow,
+            );
         } else {
-            summary.paint_nodes = changed_ids;
-            summary.paint_overflow = changed_overflow;
+            for (id, _) in doc.dom.iter_nodes() {
+                if doc.dom.element(id).is_none() {
+                    continue;
+                }
+                if summary.paint_nodes.len() >= SCREENCAST_DAMAGE_CAP {
+                    summary.paint_overflow = true;
+                    break;
+                }
+                summary.paint_nodes.push(id);
+            }
         }
+    }
+    if resolved_nodes {
+        doc.last_resolve_changed_nodes.clear();
+        doc.last_resolve_paint_nodes.clear();
+        doc.last_resolve_ink_nodes.clear();
     }
     summary
 }
@@ -822,6 +853,7 @@ impl DomHandle {
         let _ = document_crop;
         doc.layout.set_page_scroll(sx as f32, sy as f32);
         ensure_visible_shaped(&mut doc);
+        doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let mut scene = if client_wire {
                 RecordingScene::new()
@@ -831,8 +863,8 @@ impl DomHandle {
             scene.raw_images = raw_images;
             scene.set_render_region(sy, h);
             let clip_rect = PhysicalRect {
-                x: 0.0,
-                y: 0.0,
+                x: sx as f32 - entry_scroll.x,
+                y: sy as f32 - entry_scroll.y,
                 width: w as f32,
                 height: h as f32,
             };

@@ -170,6 +170,77 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
             })
             .unwrap_or(false)
     }
+
+    fn measure_form_text(&self, node: NodeId, text: &str, font_size_px: f32) -> Option<f32> {
+        if text.is_empty() {
+            return Some(0.0);
+        }
+        let resolved = resolve_form_font(self.doc, Some(node), text.chars().next())?;
+        let (blob, face_index) = self.doc.text.fonts.font_blob(resolved)?;
+        let size_px = if font_size_px.is_finite() {
+            font_size_px.clamp(1.0, 256.0)
+        } else {
+            DEFAULT_FORM_FONT_SIZE
+        };
+        let mut shaper = Shaper::new();
+        let mut shaped = ShapedBuffer::default();
+        let params = ShapeRunParams {
+            font_id: resolved.index(),
+            font_generation: self.doc.text.fonts.generation(),
+            font_bytes: blob.data(),
+            font_blob: Some(blob),
+            face_index,
+            font_size_px: size_px,
+            text,
+            source_offset: 0,
+            is_rtl: false,
+            is_vertical: false,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            options: ShapeRunOptions::default(),
+        };
+        shaper.shape_run(params, &mut shaped);
+        Some(shaped.glyphs.iter().map(|glyph| glyph.x_advance).sum())
+    }
+}
+
+fn resolve_form_font(doc: &WaveDoc, node: Option<NodeId>, sample: Option<char>) -> Option<FontId> {
+    if let Some(node_id) = node {
+        let resolved = doc
+            .dom
+            .with_computed_style(node_id, |cv| {
+                let box_style = extract_box_style(cv);
+                let families: Vec<FontFamilyRef<'_>> = box_style
+                    .font_families
+                    .iter()
+                    .map(|family| match family {
+                        FontFamilyEntry::Named(name) => FontFamilyRef::Named(name.as_ref()),
+                        FontFamilyEntry::Generic(generic) => FontFamilyRef::Generic(*generic),
+                    })
+                    .collect();
+                doc.text
+                    .fonts
+                    .resolve_ordered_detailed(
+                        &families,
+                        box_style.font_weight,
+                        box_style.font_style,
+                        box_style.font_stretch,
+                        sample,
+                    )
+                    .map(|face| face.id)
+            })
+            .flatten();
+        if resolved.is_some() {
+            return resolved;
+        }
+    }
+    doc.text.fonts.resolve(
+        &[],
+        GenericFamily::SansSerif,
+        400.0,
+        FontStyle::Normal,
+        sample,
+    )
 }
 
 struct ActivePart {
@@ -215,6 +286,19 @@ impl<'a> WaveRecordingSink<'a> {
             gradient_space: ColorSpaceTag::Srgb,
             pattern_stack: Vec::new(),
         }
+    }
+
+    /// Create a sink whose scene coordinates start at `origin` in viewport space.
+    pub(crate) fn new_at_origin(
+        scene: &'a mut RecordingScene,
+        doc: &'a WaveDoc,
+        origin: [f64; 2],
+    ) -> Self {
+        let mut sink = Self::new(scene, doc);
+        if origin[0] != 0.0 || origin[1] != 0.0 {
+            sink.transforms = vec![Affine::translate((-origin[0], -origin[1]))];
+        }
+        sink
     }
 
     fn current_transform(&self) -> Affine {
@@ -448,19 +532,20 @@ impl<'a> WaveRecordingSink<'a> {
 
     fn paint_svg_tree(&mut self, rect: PhysicalRect, tree: &usvg::Tree) {
         let size = tree.size();
-        let sx = if size.width() > 0.0 {
-            f64::from(rect.width) / f64::from(size.width())
-        } else {
-            1.0
-        };
-        let sy = if size.height() > 0.0 {
-            f64::from(rect.height) / f64::from(size.height())
-        } else {
-            1.0
-        };
+        let tree_w = f64::from(size.width());
+        let tree_h = f64::from(size.height());
+        let rect_w = f64::from(rect.width);
+        let rect_h = f64::from(rect.height);
+        if tree_w <= 0.0 || tree_h <= 0.0 || rect_w <= 0.0 || rect_h <= 0.0 {
+            return;
+        }
+        // Default preserveAspectRatio (xMidYMid meet): fit inside the box and center.
+        let scale = (rect_w / tree_w).min(rect_h / tree_h);
+        let offset_x = (rect_w - tree_w * scale) * 0.5;
+        let offset_y = (rect_h - tree_h * scale) * 0.5;
         let base = self.current_transform()
-            * Affine::translate((f64::from(rect.x), f64::from(rect.y)))
-            * Affine::scale_non_uniform(sx, sy);
+            * Affine::translate((f64::from(rect.x) + offset_x, f64::from(rect.y) + offset_y))
+            * Affine::scale_non_uniform(scale, scale);
         self.paint_svg_group(tree.root(), base);
     }
 
@@ -1282,13 +1367,8 @@ impl PaintSink for WaveRecordingSink<'_> {
             return;
         }
         let doc = self.doc;
-        let Some(resolved) = doc.text.fonts.resolve(
-            &[],
-            GenericFamily::SansSerif,
-            400.0,
-            FontStyle::Normal,
-            text.chars().next(),
-        ) else {
+        let active_node = self.part_stack.last().map(|part| part.node);
+        let Some(resolved) = resolve_form_font(doc, active_node, text.chars().next()) else {
             return;
         };
         let Some((blob, face_index)) = doc.text.fonts.font_blob(resolved) else {
