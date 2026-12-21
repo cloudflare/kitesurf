@@ -390,24 +390,14 @@ fn s_iter_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Val
         .ok_or_else(|| terr("invalid String iterator"))?;
     let index_value = fget(vm, host, this, INDEX)?;
     let index = to_index(vm, index_value)?;
-    let len = vm.heap.strings.len(input);
-    if index >= len {
+    let Some((id, next)) = vm.heap.strings.next_code_point(input, index) else {
         return iter_result(vm, host, Value::UNDEFINED, true);
-    }
-    let units = vm.heap.strings.code_units(input);
-    let end = (index as usize).saturating_add(2);
-    let pair = units.get(index as usize..end).unwrap_or_default();
-    let lead = pair.first().is_some_and(|&u| u & 0xFC00 == 0xD800);
-    let take = if lead && pair.get(1).is_some_and(|&u| u & 0xFC00 == 0xDC00) {
-        2
-    } else {
-        1
     };
-    let piece = slice_range(&mut vm.heap, input, &(index..index + take));
+    let piece = sv(id);
     with_roots(vm, |vm| {
         vm.root_temp(piece);
         let h = &mut *host;
-        fset(vm, h, this, INDEX, vnum(index + take))?;
+        fset(vm, h, this, INDEX, vnum(next))?;
         iter_result(vm, h, piece, false)
     })
 }
@@ -848,6 +838,25 @@ mod tests {
     use crate::atom::Atom;
     use crate::error::ErrorKind;
     use crate::value::Value;
+
+    #[test]
+    fn string_iterator_preserves_unpaired_units_and_cross_rope_pairs() {
+        let src = r#"
+            var a = String.fromCharCode(120, 55296, 55296);
+            var b = String.fromCharCode(56320, 56320, 55296);
+            var it = (a + b)[Symbol.iterator](), result = [], step;
+            while (!(step = it.next()).done) {
+                result.push(step.value.codePointAt(0));
+            }
+            var items = [...(a + b)];
+            result.push(it.next().done, items.length, items[2].codePointAt(0));
+            result.join()
+        "#;
+        assert_eq!(
+            crate::eval_fresh(src).unwrap(),
+            "120,55296,65536,56320,55296,true,5,65536"
+        );
+    }
 
     #[test]
     fn regexp_replace_split_match_and_iterators() {

@@ -384,6 +384,22 @@ impl StringArena {
             .map(u16::from)
     }
 
+    pub(crate) fn next_code_point(&mut self, id: StringId, index: u32) -> Option<(StringId, u32)> {
+        let first = self.code_unit_at(id, index)?;
+        if (0xD800..=0xDBFF).contains(&first)
+            && let Some(second) = self.code_unit_at(id, index + 1)
+            && (0xDC00..=0xDFFF).contains(&second)
+        {
+            return Some((self.intern_utf16(&[first, second]), index + 2));
+        }
+        let piece = if let Ok(byte) = u8::try_from(first) {
+            self.intern_latin1(&[byte])
+        } else {
+            self.intern_utf16(&[first])
+        };
+        Some((piece, index + 1))
+    }
+
     /// Resolves `id` into UTF-16 code units without mutating the arena.
     pub fn code_units(&self, id: StringId) -> Vec<u16> {
         let mut out = Vec::with_capacity(self.len(id) as usize);
