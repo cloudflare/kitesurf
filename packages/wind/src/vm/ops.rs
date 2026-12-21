@@ -561,6 +561,20 @@ pub(crate) fn sub_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
     OpResult::Value(Value::from_number(a - b))
 }
 
+pub(crate) fn add_imm_slow(
+    vm: &mut Vm,
+    host: Host<'_>,
+    op: Opcode,
+    source: Value,
+    imm: i32,
+    pc: u32,
+) -> Op {
+    if matches!(op, Opcode::UpdateNumeric | Opcode::UpdateNumericJmp) {
+        return numeric_sub_slow(vm, host, source, Value::from_i32(-imm), pc);
+    }
+    add_slow(vm, host, source, Value::from_i32(imm), pc)
+}
+
 pub(crate) fn numeric_sub_slow(
     vm: &mut Vm,
     host: Host<'_>,

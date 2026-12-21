@@ -90,7 +90,8 @@ fn instruction_words(word: u32) -> usize {
         | Opcode::LtJmpFalseImm
         | Opcode::LeJmpFalseImm
         | Opcode::EqJmpFalseImm
-        | Opcode::AddIntImmJmp => 2,
+        | Opcode::AddIntImmJmp
+        | Opcode::UpdateNumericJmp => 2,
         _ => 1,
     }
 }
@@ -104,7 +105,9 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
     let mut candidate = false;
     while scan + 1 < len {
         let word = body.code[scan];
-        if decode_op(word) == Opcode::AddIntImm && decode_op(body.code[scan + 1]) == Opcode::Jmp {
+        if matches!(decode_op(word), Opcode::AddIntImm | Opcode::UpdateNumeric)
+            && decode_op(body.code[scan + 1]) == Opcode::Jmp
+        {
             candidate = true;
             break;
         }
@@ -134,7 +137,8 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
             Opcode::LtJmpFalseImm
             | Opcode::LeJmpFalseImm
             | Opcode::EqJmpFalseImm
-            | Opcode::AddIntImmJmp => {
+            | Opcode::AddIntImmJmp
+            | Opcode::UpdateNumericJmp => {
                 let payload = body.code.get(pc + 1).copied().unwrap_or(0);
                 let delta = i64::from((payload as i32) << 8 >> 8);
                 target = Some((pc as i64) + 2 + delta);
@@ -171,12 +175,16 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
     let mut pc = 0usize;
     while pc + 1 < len {
         let word = body.code[pc];
-        if decode_op(word) == Opcode::AddIntImm
+        if matches!(decode_op(word), Opcode::AddIntImm | Opcode::UpdateNumeric)
             && !jump_target[pc + 1]
             && decode_op(body.code[pc + 1]) == Opcode::Jmp
         {
             let delta = body.code[pc + 1] >> 8;
-            body.code[pc] = (word & !0xFF) | Opcode::AddIntImmJmp as u32;
+            let fused = match decode_op(word) {
+                Opcode::UpdateNumeric => Opcode::UpdateNumericJmp,
+                _ => Opcode::AddIntImmJmp,
+            };
+            body.code[pc] = (word & !0xFF) | fused as u32;
             body.code[pc + 1] = delta;
             pc += 2;
             continue;
@@ -465,6 +473,7 @@ fn verify_instruction(
             check_reg3(a, b, c, max)?;
         }
         Opcode::AddIntImm
+        | Opcode::UpdateNumeric
         | Opcode::BitAndImm
         | Opcode::BitOrImm
         | Opcode::BitXorImm
@@ -543,7 +552,7 @@ fn verify_instruction(
             jumps.push((pc, (pc as i64) + 2 + delta));
             return Ok(pc + 2);
         }
-        Opcode::AddIntImmJmp => {
+        Opcode::AddIntImmJmp | Opcode::UpdateNumericJmp => {
             if pc + 1 >= body.code.len() {
                 return Err(invalid("truncated AddIntImmJmp instruction"));
             }

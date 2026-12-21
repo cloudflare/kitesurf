@@ -404,8 +404,7 @@ impl SinglePass<'_> {
             }
             Ev::PostUpdate { reg, imm, span: u } => {
                 let tmp = self.alloc_temp()?;
-                self.emit_mov(tmp, reg, u);
-                self.emit_abci(Opcode::AddIntImm, reg, reg, imm, u);
+                self.emit_post_update(tmp, reg, imm, u);
                 Ok(Ev::Temp(tmp))
             }
             other => {
@@ -643,8 +642,7 @@ impl SinglePass<'_> {
                 imm,
                 span: uspan,
             } => {
-                self.emit_mov(dst, reg, uspan);
-                self.emit_abci(Opcode::AddIntImm, reg, reg, imm, uspan);
+                self.emit_post_update(dst, reg, imm, uspan);
                 Ok(())
             }
         }
@@ -689,7 +687,7 @@ impl SinglePass<'_> {
                     imm,
                     span: uspan,
                 } => {
-                    self.emit_abci(Opcode::AddIntImm, reg, reg, imm, uspan);
+                    self.emit_abci(Opcode::UpdateNumeric, reg, reg, imm, uspan);
                     Ok(())
                 }
                 other => {

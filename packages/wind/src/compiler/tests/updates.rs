@@ -9,6 +9,16 @@ fn eval(source: &str) -> String {
 }
 
 #[test]
+fn local_updates_convert_once_and_keep_the_original_on_throw() {
+    let source = "var calls = 0; function f(x) { var before = x++; return [before, x]; } \
+        var pair = f({ valueOf() { calls++; return 7n; } }); \
+        function g(x) { try { x--; } catch (e) { return x === e; } } \
+        var o = { valueOf() { throw this; } }; \
+        [calls, typeof pair[0], ...pair, g(o), Object.is(f(-0)[0], -0)].join()";
+    assert_eq!(eval(source), "1,bigint,7,8,true,true");
+}
+
+#[test]
 fn bigint_member_updates_step_by_one_n() {
     let source = "var o = { p: 1n }, k = 'p'; \
         var r = [o.p++, o.p, ++o.p, o.p--, --o.p, o[k]++, ++o[k], o[k]--, --o[k], o.p]; \
