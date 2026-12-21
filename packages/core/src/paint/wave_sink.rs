@@ -253,6 +253,7 @@ struct ActivePart {
 pub(crate) struct WaveRecordingSink<'a> {
     scene: &'a mut RecordingScene,
     doc: &'a WaveDoc,
+    in_srcdoc: bool,
     transforms: Vec<Affine>,
     pending_layer_filter: Option<Arc<anyrender::Filter>>,
     part_stack: Vec<ActivePart>,
@@ -273,6 +274,7 @@ impl<'a> WaveRecordingSink<'a> {
         Self {
             scene,
             doc,
+            in_srcdoc: false,
             transforms: vec![Affine::IDENTITY],
             pending_layer_filter: None,
             part_stack: Vec::new(),
@@ -466,6 +468,44 @@ impl<'a> WaveRecordingSink<'a> {
                     f64::from(rect.height) / img_h,
                 ),
         )
+    }
+
+    fn paint_srcdoc(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
+        // A srcdoc without a frame bitmap has no renderer of its own. Keep this fallback
+        // to one level so nested markup cannot recurse on the Wasm stack.
+        if self.in_srcdoc || !(rect.width > 0.0 && rect.height > 0.0) {
+            return false;
+        }
+        let Some(html) = self.doc.attr(node, &html5ever::LocalName::from("srcdoc")) else {
+            return false;
+        };
+        let mut child = crate::parse_html_document(
+            html,
+            self.doc.base_url().as_str(),
+            false,
+            rect.width.ceil() as u32,
+            rect.height.ceil() as u32,
+            self.doc.is_dark_color_scheme(),
+        );
+        child.resolve_layout(0.0);
+        let mut builder = std::mem::take(&mut child.paint);
+        let provider = WaveResourceProvider { doc: &child };
+        let transform = self.current_transform()
+            * Affine::translate((f64::from(rect.x), f64::from(rect.y)));
+        self.push_clip(ClipShape::Rect(rect));
+        let mut sink = WaveRecordingSink::new(self.scene, &child);
+        sink.in_srcdoc = true;
+        sink.transforms[0] = transform;
+        builder.paint_document_with_resources(
+            &child.dom,
+            child.layout.fragments(),
+            child.layout.scroll(),
+            PhysicalRect { x: 0.0, y: 0.0, ..rect },
+            &mut sink,
+            Some(&provider),
+        );
+        self.pop_clip();
+        true
     }
 
     fn paint_raster(&mut self, rect: PhysicalRect, width: u32, height: u32, rgba: &Arc<Vec<u8>>) {
@@ -1352,7 +1392,7 @@ impl PaintSink for WaveRecordingSink<'_> {
             return true;
         }
         let Some(image) = doc.images.get(&node) else {
-            return false;
+            return self.paint_srcdoc(node, rect);
         };
         self.paint_image_data(rect, image);
         true
@@ -1466,12 +1506,14 @@ impl PaintSink for WaveRecordingSink<'_> {
     }
 
     fn begin_part(&mut self, node: NodeId, part: PaintPartKind) {
+        // The parent frame already owns these drawing operations. Child node IDs belong
+        // to a different document and could alias an unrelated node in the embedding page.
         let scene_part_emitted = match scene_part(part) {
-            Some(scene_part) => {
+            Some(scene_part) if !self.in_srcdoc => {
                 self.scene.begin_part(u64::from(node.raw()), scene_part);
                 true
             }
-            None => false,
+            _ => false,
         };
         let mask = self.part_mask_for(node);
         if let Some(spec) = &mask {

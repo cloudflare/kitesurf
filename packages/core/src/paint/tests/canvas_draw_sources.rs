@@ -50,6 +50,31 @@ fn a_canvas_still_draws_another_canvas() {
 }
 
 #[test]
+fn srcdoc_paints_inside_the_content_box_until_a_frame_bitmap_arrives() {
+    let dom = DomHandle::new(
+        r#"<!doctype html><style>body{margin:0;background:lime}iframe{display:block;border:2px solid black}</style>
+        <iframe width=30 height=20 srcdoc="<style>body{margin:0}div{width:60px;height:60px;background:blue}</style><div></div>"></iframe>"#,
+        "https://page.test/",
+    );
+    dom.set_viewport(80, 60);
+    dom.resolve_layout();
+    let raster = crate::paint::scene_replay::SceneRasterizer::new();
+    let render = || {
+        let scene = dom.render_scene_raw(0, 0, 0, 0, false, false);
+        raster.rasterize(&scene, "rgba", 80, false)
+    };
+    let pixel = |x: usize| 8 + (10 * 80 + x) * 4; // Skip the RGBA width and height.
+    let rgba = render();
+    assert_eq!(&rgba[pixel(1)..pixel(2)], &[0, 0, 0, 255]);
+    assert_eq!(&rgba[pixel(5)..pixel(6)], &[0, 0, 255, 255]);
+    assert_eq!(&rgba[pixel(40)..pixel(41)], &[0, 255, 0, 255]);
+
+    let iframe = dom.query_selector("iframe").unwrap() as u32;
+    assert_eq!(dom.set_iframe_image(iframe, 30, 20, &red(30, 20)), 1);
+    assert_eq!(&render()[pixel(5)..pixel(6)], &[255, 0, 0, 255]);
+}
+
+#[test]
 fn set_iframe_image_matching_resolved_box_skips_relayout_and_paints() {
     let dom = DomHandle::new(
         "<!doctype html><style>body{margin:0}iframe{border:0;display:block}</style><iframe width=20 height=10></iframe>",
