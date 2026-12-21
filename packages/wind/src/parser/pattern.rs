@@ -102,6 +102,12 @@ impl Parser<'_> {
             name.len() == 9 && name == "arguments"
         };
         if mentions_arguments {
+            if self.ctx.class_init {
+                return Err(JsError::syntax(
+                    "'arguments' is not allowed in class field initializer or static initialization block",
+                    span,
+                ));
+            }
             self.mentions_arguments = true;
         }
         if !has_escape && !self.strict && !self.ctx.await_reserved && !self.ctx.yield_reserved {

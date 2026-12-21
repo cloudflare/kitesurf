@@ -11,12 +11,12 @@ use crate::host::HostHooks;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ChunkId, ShapeId, SymbolId, Value};
 
+use crate::vm::eval_scope::eval_scope_bindings;
 use crate::vm::frame::{CallFrame, FRAME_IS_INVOKE, FRAME_IS_STRICT};
 use crate::vm::{call, iter, property, property_cold, upvalue, CallOutcome, ExtOutcome, Vm};
 
 use super::{error_outcome, read_reg, set_dest, ExtArgs};
 
-const EVAL_SCOPE_MARKER: &str = "\u{1}ks-eval-scope|";
 const EVAL_LEX_SCOPE_PREFIX: &str = "\u{1}ks-eval-lex-scope|";
 const EVAL_STATE_PREFIX: &str = "\u{1}ks-eval-state|";
 const DYNAMIC_SCOPE_MARKER: &str = "\u{1}ks-dynamic-scope";
@@ -401,57 +401,6 @@ fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
         .is_some_and(|native| vm.atoms.resolve(native.name) == Some("eval"))
 }
 
-fn eval_scope_bindings(vm: &mut Vm, chunk: ChunkId) -> (bool, bool, u32, Vec<(Atom, u16, u8)>) {
-    let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
-        return (false, false, 0, Vec::new());
-    };
-    let text = body.consts.iter().find_map(|value| {
-        let id = value.as_string()?;
-        let text = vm.heap.strings.to_rust_string_lossy(id);
-        text.starts_with(EVAL_SCOPE_MARKER).then_some(text)
-    });
-    let Some(text) = text else {
-        return (false, false, 0, Vec::new());
-    };
-    let mut parts = text[EVAL_SCOPE_MARKER.len()..].split('|');
-    let kind = parts.next().unwrap_or("");
-    let arrow = kind == "arrow";
-    let script = kind == "script";
-    let param_end = parts.next().and_then(|text| text.parse().ok()).unwrap_or(0);
-    let mut bindings = Vec::new();
-    let (regs, upvalues) = (usize::from(body.max_regs), body.upvalues.len());
-    for entry in parts
-        .next()
-        .unwrap_or("")
-        .split(';')
-        .filter(|entry| !entry.is_empty())
-    {
-        let mut fields = entry.split('=');
-        let (Some(name), Some(slot), Some(tag)) = (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        let Ok(slot) = slot.parse::<u16>() else {
-            continue;
-        };
-        let limit = if tag == "u" { upvalues } else { regs };
-        if usize::from(slot) >= limit {
-            continue;
-        }
-        let kind = match tag {
-            "v" => 0,
-            "f" => 2,
-            "p" => 3,
-            "a" => 4,
-            "c" => 5,
-            "u" => 6,
-            _ => 1,
-        };
-        bindings.push((vm.atoms.intern(name), slot, kind));
-    }
-    (arrow, script, param_end, bindings)
-}
-
 #[rustfmt::skip]
 fn pat_names(arena: &crate::parser::ast::AstArena, pat: crate::parser::ast::PatId, out: &mut Vec<Atom>) {
     use crate::parser::ast::{PatKind, PatProp};
@@ -668,9 +617,6 @@ pub(super) fn direct_eval(
         }
     }
     let result = (|| -> Result<Value, JsError> {
-        let in_method = upvalue::closure_home(vm, frame.closure).is_some();
-        let mut program =
-            crate::parser::parse_direct_eval(&source, &mut vm.atoms, strict, in_method)?;
         let current_index = vm.frames.len() - 1;
         let mut env_index = current_index;
         while env_index > 0 && chunk_named(vm, vm.frames[env_index].chunk, "eval") {
@@ -678,6 +624,13 @@ pub(super) fn direct_eval(
         }
         let env_frame = vm.frames[env_index];
         let (arrow, script, param_end, mut bindings) = eval_scope_bindings(vm, env_frame.chunk);
+        let new_target = vm.atoms.intern("new.target");
+        let rules = crate::parser::EvalRules {
+            allow_super: upvalue::closure_home(vm, frame.closure).is_some(),
+            allow_new_target: bindings.iter().any(|entry| entry.0 == new_target),
+            class_init: args.b2() != 0,
+        };
+        let mut program = crate::parser::parse_direct_eval(&source, &mut vm.atoms, strict, rules)?;
         let in_params = env_index == current_index && instr_pc < param_end;
         let mut param_old = None;
         if in_params && arrow {
@@ -781,6 +734,7 @@ pub(super) fn direct_eval(
                 in_params,
                 arrow,
                 script,
+                rules.class_init,
             )
             .map_err(crate::parser::PError::into_inner)?;
         let closure = make_eval_closure(vm, chunk, env_index)?;

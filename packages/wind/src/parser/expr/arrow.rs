@@ -250,6 +250,7 @@ impl Parser<'_> {
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, true, had_use_strict)?;
         let mentions_arguments = self.mentions_arguments;
+        let mentions_new_target = self.mentions_new_target;
         let has_dynamic_env = self.has_dynamic_env;
         let has_var = self.has_var;
         self.restore_scope(saved);
@@ -265,6 +266,7 @@ impl Parser<'_> {
             is_arrow: true,
             span,
             mentions_arguments,
+            mentions_new_target,
             has_dynamic_env,
             has_var,
         });

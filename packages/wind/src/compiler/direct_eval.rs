@@ -392,6 +392,7 @@ impl Program {
         in_params: bool,
         caller_arrow: bool,
         caller_script: bool,
+        class_init: bool,
     ) -> Result<ChunkId, JsError> {
         let strict = self.strict;
         let sloppy = !strict;
@@ -401,6 +402,7 @@ impl Program {
         let stmts = self.statements();
         let mut c = Compiler::new(arena, &arena.strings, heap, atoms, chunks, strict);
         c.push_func(None, false, false, Atom::INVALID);
+        c.ctx_mut().class_init = class_init;
         let parent_scope = c.push_scope_frame(0);
         c.ctx_mut().func_scope = parent_scope;
         let mut captured: SmallVec<[(u32, u16); 1]> = SmallVec::new();

@@ -817,14 +817,17 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_meta(&mut self, dst: u8, property: Atom, span: Span) -> Result<(), JsError> {
-        let text = self.atoms.resolve(property).unwrap_or("");
-        let op = if text == "meta" {
-            ExtOp::GetImportMeta
-        } else {
-            ExtOp::GetNewTarget
-        };
-        self.emit_ext(op, dst as u16, 0, span);
-        Ok(())
+        if self.atoms.resolve(property) == Some("meta") {
+            self.emit_ext(ExtOp::GetImportMeta, dst as u16, 0, span);
+            return Ok(());
+        }
+        // A class initializer is its own function, so it must not see the outer `new.target`.
+        let new_target = self.atom_new_target;
+        if self.ctx().class_init || matches!(self.resolve_name(new_target)?, Resolved::Global) {
+            self.emit_undefined(dst, span);
+            return Ok(());
+        }
+        self.emit_identifier_into(new_target, span.start, span, dst)
     }
 
     /// Emits `if !truthy(expr) jump label`, fusing compare+jump when possible.

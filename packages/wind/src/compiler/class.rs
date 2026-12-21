@@ -434,6 +434,7 @@ impl<'a> Compiler<'a> {
         self.push_func(Some(parent), true, false, Atom::INVALID);
         self.ctx_mut().source_span = span;
         self.ctx_mut().flags = ChunkFlags::STRICT;
+        self.ctx_mut().class_init = true;
         let scope_idx = self.push_scope_frame(0);
         self.ctx_mut().func_scope = scope_idx;
         self.bind_local(self.atom_this, BindingKind::Param, 0, 0, false, false)

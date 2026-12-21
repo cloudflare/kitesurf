@@ -328,10 +328,11 @@ impl Parser<'_> {
             self.record_private_name(state, atom, 1, is_static, self.cur.span)?;
         }
         let value = if self.eat_punct(Punct::Assign)? {
-            let outer = (self.ctx.allow_super, self.ctx.allow_super_call);
+            let outer = self.ctx;
             (self.ctx.allow_super, self.ctx.allow_super_call) = (true, false);
+            (self.ctx.in_function, self.ctx.class_init) = (true, true);
             let value = self.parse_assignment_expression();
-            (self.ctx.allow_super, self.ctx.allow_super_call) = outer;
+            self.ctx = outer;
             value?
         } else {
             ExprId::NONE
@@ -402,6 +403,7 @@ impl Parser<'_> {
         self.ctx.await_reserved = true;
         self.ctx.allow_await = false;
         self.ctx.yield_reserved = true;
+        self.ctx.class_init = true;
         let block = self.parse_block_statement()?;
         let body = match &self.arena.stmt(block).kind {
             StmtKind::Block { body } => *body,

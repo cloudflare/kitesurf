@@ -9,6 +9,7 @@ mod assignment_aliasing;
 mod boa_cases;
 mod completion;
 mod features;
+mod new_target;
 mod super_home;
 mod updates;
 mod wide_local_calls;

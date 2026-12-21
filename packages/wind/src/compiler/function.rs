@@ -293,7 +293,7 @@ impl<'a> Compiler<'a> {
             self.emit_ext(
                 ExtOp::CallDirectEval,
                 base as u16,
-                base as u32 | ((argc as u32) << 8),
+                base as u32 | ((argc as u32) << 8) | (u32::from(self.ctx().class_init) << 16),
                 span,
             );
         } else {
@@ -527,6 +527,7 @@ impl<'a> Compiler<'a> {
         let span = func.span;
         let func_mentions_arguments = func.mentions_arguments;
         let func_has_dynamic_env = func.has_dynamic_env;
+        let stores_new_target = !is_arrow && (func.mentions_new_target || func_has_dynamic_env);
         let func_has_var = func.has_var;
         let param_pats = arena.pat_items(params_range);
         let body_stmts = arena.stmt_items(body_range);
@@ -612,6 +613,7 @@ impl<'a> Compiler<'a> {
                 self.emit_ext(ExtOp::RestParams, plan.slot as u16, leading as u32, span);
             }
         }
+        let new_target_reg = self.bind_new_target(stores_new_target, span)?;
         let separate = Self::has_parameter_expressions(&plans);
         let sloppy = !strict;
         let hoisted: SmallVec<[(Atom, BindingKind); 8]> = if func_has_var {
@@ -626,17 +628,18 @@ impl<'a> Compiler<'a> {
             flags |= ChunkFlags::HAS_DYNAMIC_ENV;
         }
         let uses_arguments = !is_arrow && (func_mentions_arguments || func_has_dynamic_env);
-        let captured_arguments =
-            self.capture_lexical_arguments(is_arrow && func_has_dynamic_env)?;
+        let eval_in_arrow = is_arrow && func_has_dynamic_env;
+        let captured = [
+            self.capture_for_eval(eval_in_arrow, self.atom_arguments)?,
+            self.capture_for_eval(eval_in_arrow, self.atom_new_target)?,
+        ];
         if separate {
             let arguments_reg = self.bind_arguments_object(uses_arguments, span)?;
             if arguments_reg.is_some() {
                 flags |= ChunkFlags::NEEDS_ARGUMENTS;
             }
             self.ctx_mut().flags = flags;
-            if let Some(reg) = arguments_reg {
-                self.emit_ext(ExtOp::CreateArguments, reg as u16, 0, span);
-            }
+            self.emit_call_objects(arguments_reg, new_target_reg, span);
             self.emit_params_prologue(&plans, span)?;
             let param_values = self.param_binding_regs();
             let body_scope = self.push_scope_frame(self.ctx().locals_next as u8);
@@ -705,11 +708,9 @@ impl<'a> Compiler<'a> {
                 flags |= ChunkFlags::NEEDS_ARGUMENTS;
             }
             self.ctx_mut().flags = flags;
+            self.emit_call_objects(arguments_reg, new_target_reg, span);
             for &(reg, wide) in resets.iter() {
                 self.emit_reset_local(reg, wide, span)?;
-            }
-            if let Some(reg) = arguments_reg {
-                self.emit_ext(ExtOp::CreateArguments, reg as u16, 0, span);
             }
             self.emit_params_prologue(&plans, span)?;
         }
@@ -758,7 +759,7 @@ impl<'a> Compiler<'a> {
         }
         if func_has_dynamic_env {
             let kind = if is_arrow { "arrow" } else { "fn" };
-            self.record_eval_scope(kind, param_end, captured_arguments);
+            self.record_eval_scope(kind, param_end, &captured);
         }
         self.finalize_current()
     }
@@ -856,7 +857,7 @@ impl<'a> Compiler<'a> {
             self.compile_module_root(program, part)?;
         } else {
             self.compile_script_root(program)?;
-            self.record_eval_scope("script", 0, None);
+            self.record_eval_scope("script", 0, &[]);
         }
         self.finalize_current()
     }
@@ -916,7 +917,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn record_eval_scope(&mut self, kind: &str, param_end: u32, captured_arguments: Option<u16>) {
+    fn record_eval_scope(&mut self, kind: &str, param_end: u32, captured: &[Option<(Atom, u16)>]) {
         let cur = self.cur;
         let mut text = format!("\u{1}ks-eval-scope|{kind}|{param_end}|");
         let mut first = true;
@@ -948,8 +949,9 @@ impl<'a> Compiler<'a> {
             let slot = binding.wide_slot.map_or(u32::from(binding.reg), u32::from);
             text.push_str(&format!("{name}={slot}={tag}"));
         }
-        if let Some(index) = captured_arguments {
-            text.push_str(&format!(";arguments={index}=u"));
+        for &(atom, index) in captured.iter().flatten() {
+            let name = self.atoms.resolve(atom).unwrap_or_default();
+            text.push_str(&format!(";{name}={index}=u"));
         }
         let id = self.heap.strings.intern_str(&text);
         let value = crate::value::Value::from_string(id);

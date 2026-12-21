@@ -7,7 +7,7 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{Opcode, PrimKind};
+use crate::compiler::bytecode::{ExtOp, Opcode, PrimKind};
 use crate::compiler::emit::Compiler;
 use crate::compiler::function::{ParamKind, ParamPlan};
 use crate::compiler::scope::{
@@ -66,17 +66,49 @@ impl<'a> Compiler<'a> {
         Ok(Some(reg))
     }
 
-    /// Captures the enclosing `arguments` binding so direct eval in an arrow shares it; there
-    /// is no upvalue when a local binding shadows the name or it resolves as a global.
-    pub(super) fn capture_lexical_arguments(
+    /// Binds a hidden local for `new.target`, where inner arrows and direct eval can find it.
+    pub(super) fn bind_new_target(
         &mut self,
         needed: bool,
-    ) -> Result<Option<u16>, JsError> {
-        if !needed || self.local_binding(self.atom_arguments).is_some() {
+        span: Span,
+    ) -> Result<Option<u8>, JsError> {
+        if !needed {
             return Ok(None);
         }
-        match self.resolve_name(self.atom_arguments)? {
-            Resolved::Upval { index, .. } => Ok(Some(index)),
+        let reg = self.alloc_hidden_local(span)?;
+        let atom = self.atom_new_target;
+        self.bind_local(atom, BindingKind::Const, reg, 0, false, false)?;
+        Ok(Some(reg))
+    }
+
+    /// Fills the registers of `arguments` and `new.target`. Arguments past the last parameter
+    /// arrive in the registers of the locals, so nothing may write to a local before this.
+    pub(super) fn emit_call_objects(
+        &mut self,
+        arguments: Option<u8>,
+        new_target: Option<u8>,
+        span: Span,
+    ) {
+        if let Some(reg) = arguments {
+            self.emit_ext(ExtOp::CreateArguments, u16::from(reg), 0, span);
+        }
+        if let Some(reg) = new_target {
+            self.emit_ext(ExtOp::GetNewTarget, u16::from(reg), 0, span);
+        }
+    }
+
+    /// Captures an enclosing `arguments` or `new.target` so direct eval in an arrow shares it;
+    /// there is no upvalue when a local binding shadows the name or it resolves as a global.
+    pub(super) fn capture_for_eval(
+        &mut self,
+        needed: bool,
+        atom: Atom,
+    ) -> Result<Option<(Atom, u16)>, JsError> {
+        if !needed || self.ctx().class_init || self.local_binding(atom).is_some() {
+            return Ok(None);
+        }
+        match self.resolve_name(atom)? {
+            Resolved::Upval { index, .. } => Ok(Some((atom, index))),
             _ => Ok(None),
         }
     }

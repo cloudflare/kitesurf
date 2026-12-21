@@ -239,6 +239,7 @@ impl Parser<'_> {
                 span,
             ));
         }
+        self.mentions_new_target = true;
         let meta = self.intern_text("new");
         let property = self.intern_text("target");
         Ok(self

@@ -60,7 +60,10 @@ pub const MAX_PARSE_DEPTH: u32 = 512;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FuncContext {
+    /// Inside a non-arrow function or class initializer, where `new.target` is allowed.
     pub(crate) in_function: bool,
+    /// Inside a class field initializer or static block, where `arguments` is not.
+    pub(crate) class_init: bool,
     pub(crate) in_generator: bool,
     pub(crate) allow_await: bool,
     pub(crate) await_reserved: bool,
@@ -90,6 +93,7 @@ pub(crate) struct SavedContext {
     allow_in: bool,
     module_top_level: bool,
     mentions_arguments: bool,
+    mentions_new_target: bool,
     has_dynamic_env: bool,
     has_var: bool,
     inner_is_arrow: bool,
@@ -108,6 +112,7 @@ pub(crate) struct Checkpoint {
     allow_in: bool,
     module_top_level: bool,
     mentions_arguments: bool,
+    mentions_new_target: bool,
     has_dynamic_env: bool,
     has_var: bool,
 }
@@ -127,32 +132,43 @@ pub(crate) struct Parser<'a> {
     pub(crate) depth: u32,
     pub(crate) labels: SmallVec<[(Atom, bool); 4]>,
     pub(crate) mentions_arguments: bool,
+    pub(crate) mentions_new_target: bool,
     pub(crate) has_dynamic_env: bool,
     pub(crate) has_var: bool,
 }
 
 /// Parses a script with the given initial strictness.
 pub fn parse_script(source: &str, atoms: &mut AtomTable, strict: bool) -> Result<Program, JsError> {
-    parse_script_inner(source, atoms, strict, false).map_err(PError::into_inner)
+    parse_script_inner(source, atoms, strict, EvalRules::default()).map_err(PError::into_inner)
+}
+
+/// What direct eval source may name, taken from the code that calls it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EvalRules {
+    pub(crate) allow_super: bool,
+    pub(crate) allow_new_target: bool,
+    pub(crate) class_init: bool,
 }
 
 pub(crate) fn parse_direct_eval(
     source: &str,
     atoms: &mut AtomTable,
     strict: bool,
-    in_method: bool,
+    rules: EvalRules,
 ) -> Result<Program, JsError> {
-    parse_script_inner(source, atoms, strict, in_method).map_err(PError::into_inner)
+    parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
 }
 
 fn parse_script_inner(
     source: &str,
     atoms: &mut AtomTable,
     strict: bool,
-    allow_super: bool,
+    rules: EvalRules,
 ) -> PResult<Program> {
     let mut parser = Parser::new(source, atoms, strict, false)?;
-    parser.ctx.allow_super = allow_super;
+    parser.ctx.allow_super = rules.allow_super;
+    parser.ctx.in_function = rules.allow_new_target || rules.class_init;
+    parser.ctx.class_init = rules.class_init;
     parser.parse_script_program()
 }
 
@@ -227,6 +243,7 @@ impl<'a> Parser<'a> {
         let cur = lexer.next_token()?;
         let ctx = FuncContext {
             in_function: false,
+            class_init: false,
             in_generator: false,
             allow_await: is_module,
             await_reserved: is_module,
@@ -252,6 +269,7 @@ impl<'a> Parser<'a> {
             depth: 0,
             labels: SmallVec::new(),
             mentions_arguments: false,
+            mentions_new_target: false,
             has_dynamic_env: false,
             has_var: false,
         })
@@ -293,11 +311,13 @@ impl<'a> Parser<'a> {
             allow_in: self.allow_in,
             module_top_level: self.module_top_level,
             mentions_arguments: self.mentions_arguments,
+            mentions_new_target: self.mentions_new_target,
             has_dynamic_env: self.has_dynamic_env,
             has_var: self.has_var,
             inner_is_arrow: enter.is_arrow,
         };
         self.mentions_arguments = false;
+        self.mentions_new_target = false;
         self.has_dynamic_env = false;
         self.has_var = false;
         let outer_allow_await = self.ctx.allow_await;
@@ -310,7 +330,8 @@ impl<'a> Parser<'a> {
         self.module_top_level = false;
         let _ = outer_allow_await;
         self.ctx = FuncContext {
-            in_function: true,
+            in_function: !enter.is_arrow || self.ctx.in_function,
+            class_init: enter.is_arrow && self.ctx.class_init,
             in_generator: if enter.is_arrow {
                 false
             } else {
@@ -349,7 +370,6 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn enter_arrow_body_context(&mut self, is_async: bool) {
-        self.ctx.in_function = true;
         self.ctx.in_generator = false;
         self.ctx.allow_await = is_async;
         self.ctx.await_reserved = is_async || self.is_module;
@@ -360,9 +380,10 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn restore_scope(&mut self, saved: SavedContext) {
-        // Direct eval in an arrow can name `arguments`, which resolves outside the arrow; the
-        // enclosing function must create the object so the arrow can capture it for eval.
+        // Direct eval in an arrow can name `arguments` and `new.target`, which resolve outside
+        // the arrow; the enclosing function must store both so the arrow can capture them.
         let inner_mentions_arguments = self.mentions_arguments || self.has_dynamic_env;
+        let inner_mentions_new_target = self.mentions_new_target || self.has_dynamic_env;
         self.strict = saved.strict;
         self.ctx = saved.ctx;
         self.labels = saved.labels;
@@ -370,6 +391,8 @@ impl<'a> Parser<'a> {
         self.module_top_level = saved.module_top_level;
         self.mentions_arguments =
             saved.mentions_arguments || (saved.inner_is_arrow && inner_mentions_arguments);
+        self.mentions_new_target =
+            saved.mentions_new_target || (saved.inner_is_arrow && inner_mentions_new_target);
         self.has_dynamic_env = saved.has_dynamic_env;
         self.has_var = saved.has_var;
     }
@@ -387,6 +410,7 @@ impl<'a> Parser<'a> {
             allow_in: self.allow_in,
             module_top_level: self.module_top_level,
             mentions_arguments: self.mentions_arguments,
+            mentions_new_target: self.mentions_new_target,
             has_dynamic_env: self.has_dynamic_env,
             has_var: self.has_var,
         }
@@ -404,6 +428,7 @@ impl<'a> Parser<'a> {
         self.allow_in = cp.allow_in;
         self.module_top_level = cp.module_top_level;
         self.mentions_arguments = cp.mentions_arguments;
+        self.mentions_new_target = cp.mentions_new_target;
         self.has_dynamic_env = cp.has_dynamic_env;
         self.has_var = cp.has_var;
     }

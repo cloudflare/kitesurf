@@ -98,6 +98,8 @@ pub(crate) struct FuncCtx {
     /// Leading immutable primitive constants keyed by local register.
     pub const_regs: FxHashMap<u8, Value>,
     pub const_scan_done: bool,
+    /// Compiles a class field initializer or static block, or an arrow inside one.
+    pub class_init: bool,
 }
 
 const SMALL_MAP_LIMIT: usize = 8;
@@ -143,6 +145,7 @@ impl FuncCtx {
             break_stack: SmallVec::new(),
             const_regs: FxHashMap::default(),
             const_scan_done: false,
+            class_init: false,
         }
     }
 
@@ -175,6 +178,7 @@ pub(crate) struct Compiler<'a> {
     pub next_binding_id: u32,
     pub atom_this: Atom,
     pub atom_arguments: Atom,
+    pub atom_new_target: Atom,
     pub atom_eval: Atom,
     pub atom_push: Atom,
     pub const_atoms: FxHashSet<Atom>,
@@ -196,6 +200,8 @@ impl<'a> Compiler<'a> {
     ) -> Self {
         let atom_this = atoms.intern("this");
         let atom_arguments = atoms.intern("arguments");
+        // The dot keeps the hidden binding apart from every identifier.
+        let atom_new_target = atoms.intern("new.target");
         let atom_eval = atoms.intern("eval");
         let atom_push = atoms.intern("push");
         Self {
@@ -209,6 +215,7 @@ impl<'a> Compiler<'a> {
             next_binding_id: 1,
             atom_this,
             atom_arguments,
+            atom_new_target,
             atom_eval,
             atom_push,
             const_atoms: FxHashSet::default(),
@@ -237,7 +244,9 @@ impl<'a> Compiler<'a> {
         name: Atom,
     ) {
         let index = self.funcs.len();
-        self.funcs.push(FuncCtx::new(parent, strict, arrow, name));
+        let mut ctx = FuncCtx::new(parent, strict, arrow, name);
+        ctx.class_init = arrow && parent.is_some_and(|parent| self.funcs[parent].class_init);
+        self.funcs.push(ctx);
         self.cur = index;
     }
 
