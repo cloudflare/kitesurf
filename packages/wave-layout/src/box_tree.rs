@@ -269,18 +269,17 @@ impl BoxTree {
         id
     }
 
-    /// Find an existing style with the same hash and value.
+    /// Find the first style with this hash and value. The index holds the first style of every
+    /// hash, so a new hash costs no search and only a collision looks at the styles after it.
     pub fn find_style_with_hash(&self, style: &BoxStyle, hash: u64) -> Option<StyleId> {
-        if let Some(&id) = self.style_hash_index.get(&hash) {
-            if self.styles.get(id.0 as usize) == Some(style) {
-                return Some(id);
-            }
-        }
-        self.style_hashes
-            .iter()
-            .enumerate()
-            .find(|(index, cached)| **cached == hash && self.styles[*index] == *style)
-            .map(|(index, _)| StyleId(index as u32))
+        let first = self.style_hash_index.get(&hash)?.0 as usize;
+        (first..self.styles.len())
+            .find(|&index| {
+                #[cfg(test)]
+                crate::lookup_steps::record();
+                self.style_hashes[index] == hash && self.styles[index] == *style
+            })
+            .map(|index| StyleId(index as u32))
     }
 
     /// Borrow a [`BoxStyle`] by its [`StyleId`].
