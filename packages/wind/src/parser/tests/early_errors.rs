@@ -203,6 +203,28 @@ fn directive_prologue_strict_escapes() {
 }
 
 #[test]
+fn let_declaration_across_newline() {
+    for source in [
+        "let\nlet;",
+        "let\nlet = 1;",
+        "async function f() { let\nawait 0; }",
+        "function* g() { let\nyield 0; }",
+        "let let = 1;",
+    ] {
+        parse_err(source);
+    }
+    for source in [
+        "let\nx = 1;",
+        "let\nx;",
+        "let\n;",
+        "let\n{a} = obj;",
+        "let\n[a] = arr;",
+    ] {
+        parse_ok(source);
+    }
+}
+
+#[test]
 fn deep_nesting_returns_syntax_error_without_overflow() {
     let parens = format!("{}1{}", "(".repeat(1000), ")".repeat(1000));
     assert!(parse_program(&parens, false).is_err());

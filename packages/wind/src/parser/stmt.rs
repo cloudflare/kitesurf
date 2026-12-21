@@ -237,9 +237,11 @@ impl Parser<'_> {
         }
         if self.at_contextual("let") && self.let_starts_declaration()? {
             let next = self.peek()?;
-            let declaration = matches!(next.kind, TokenKind::Punct(Punct::LBracket))
-                || !next.line_terminator_before;
-            if declaration {
+            // In a single-statement slot, a newline after `let` starts an ASI expression statement.
+            let asi_expression = pos.single
+                && next.line_terminator_before
+                && !matches!(next.kind, TokenKind::Punct(Punct::LBracket));
+            if !asi_expression {
                 if pos.single {
                     return Err(JsError::syntax(
                         "Lexical declaration cannot appear in a single-statement context",
