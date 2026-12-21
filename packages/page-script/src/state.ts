@@ -31,6 +31,7 @@ export interface PageScriptState {
   /** The current document's URL. Unlike pageUrl, a pending cross-document
    *  location write does not change it, so it backs CSP 'self'. */
   documentUrl: string;
+  documentCharset: string;
 
   /** The committed document origin serialized, or "" for an opaque sandboxed origin. */
   documentOrigin: string;
@@ -142,6 +143,7 @@ export const state: PageScriptState = {
   blobUrls: new Map(),
   pageUrl: "",
   documentUrl: "",
+  documentCharset: "UTF-8",
   documentOrigin: "",
   sandbox: SANDBOX_ALLOW_ALL,
   scriptExecutionDisabled: false,

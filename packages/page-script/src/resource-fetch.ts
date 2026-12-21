@@ -10,7 +10,7 @@ import {
   KITESURF_NOSNIFF_HEADER,
   responseIsOpaque,
 } from "@kitesurf/script-gate/gateway-headers";
-import { encodingFromContentType } from "@kitesurf/dom-shim/html-encoding";
+import { encodingFromContentType, stylesheetUtf8Bytes } from "@kitesurf/dom-shim/html-encoding";
 import { __setBridgeFetchResource, DomHandle } from "./wasm-glue.js";
 import {
   CLASS_IMAGE_VIEWPORT,
@@ -653,7 +653,14 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
       url.startsWith("data:") || responseHeaderGet(response, "x-kitesurf-cors") === "clean"
         ? ("clean" as const)
         : ("opaque" as const);
-    const bytes = new NativeUint8Array(await responseArrayBuffer(response));
+    let bytes: Uint8Array = new NativeUint8Array(await responseArrayBuffer(response));
+    if (kind === "Stylesheet") {
+      bytes = stylesheetUtf8Bytes(
+        bytes,
+        extractMimeType(responseHeaderGet(response, "content-type")),
+        state.documentCharset,
+      );
+    }
     const slotMs = slotStartedAt - queuedAt;
     const fetchMs = Date.now() - slotStartedAt;
     fetchPhaseStats.count++;
