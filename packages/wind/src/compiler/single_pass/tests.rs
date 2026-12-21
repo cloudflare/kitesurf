@@ -217,6 +217,17 @@ fn single_pass_matches_ast_for_numeric_updates() {
     }
 }
 
+#[test]
+fn member_assignment_fixes_object_local_before_global_rhs() {
+    let source = "function f() { var o = {}, other = {}, first = o, k = 'y'; \
+        Object.defineProperty(globalThis, 'g', \
+            { get: function () { o = other; return 5; }, configurable: true }); \
+        o.x = g; o = first; o[k] = g; \
+        return typeof other.x + typeof other.y + first.x + first.y; } f()";
+    assert_parity(source);
+    assert_eq!(run_ast(source).as_deref(), Ok("sundefinedundefined55"));
+}
+
 #[track_caller]
 fn assert_bails(source: &str) {
     let mut atoms = AtomTable::new();

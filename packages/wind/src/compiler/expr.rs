@@ -921,26 +921,6 @@ pub(crate) enum LValue {
     Private { obj: u8, atom: Atom, constant: bool },
 }
 
-pub(crate) fn is_pure_leaf(arena: &AstArena, expr: ExprId) -> bool {
-    if expr.is_none() {
-        return true;
-    }
-    let id = unwrap_paren(arena, expr);
-    matches!(
-        arena.expr(id).kind,
-        ExprKind::Identifier(_)
-            | ExprKind::Number(_)
-            | ExprKind::String(_)
-            | ExprKind::Boolean(_)
-            | ExprKind::Null
-            | ExprKind::This
-            | ExprKind::BigInt(_)
-            | ExprKind::RegExp { .. }
-            | ExprKind::Function(_)
-            | ExprKind::Arrow(_)
-    )
-}
-
 pub(crate) fn compound_binary(op: AssignOp) -> Option<BinaryOp> {
     Some(match op {
         AssignOp::Add => BinaryOp::Add,
