@@ -222,22 +222,24 @@ pub(crate) fn get_iter(
 }
 
 /// Starts a for-in enumerator over own and inherited enumerable keys.
-pub(crate) fn for_in_start(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    source: Value,
-    _instr_pc: u32,
-) -> Result<Value, JsError> {
-    let mut keys = property::own_enumerable_keys(vm, host, source)?;
-    if let Some(id) = source.as_object() {
-        let mut current = vm.heap.header(id).proto;
-        while let Some(proto) = current {
-            let inherited = property::own_enumerable_keys(vm, host, Value::from_object(proto))?;
-            keys.extend(inherited);
-            current = vm.heap.header(proto).proto;
+#[rustfmt::skip]
+pub(crate) fn for_in_start(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value, _instr_pc: u32) -> Result<Value, JsError> {
+    let base = vm.enter_roots(); vm.root_temp(source);
+    let outcome = (|| -> Result<Value, JsError> {
+        let (mut keys, mut seen): (Vec<Value>, std::collections::HashSet<Atom>) = (Vec::new(), Default::default()); let mut current = source;
+        for _ in 0..256 {
+            let own_keys = match current.as_object() { Some(id) if vm.heap.header(id).kind == ObjectKind::Host => { let handle = vm.heap.header(id).host_handle(); host.host_own_keys(vm, handle)? }, Some(_) => super::own_property_keys(vm, host, current)?, None => Vec::new() }; for &key in &own_keys { vm.root_temp(key); }
+            for &key in &own_keys { if !key.is_string() { continue; } let Some(id) = key.as_string() else { continue }; let text = vm.heap.strings.to_rust_string_lossy(id); let atom = vm.atoms.intern(&text);
+                if !seen.insert(atom) { continue; }
+                if let Some(desc) = property_cold::get_own_property_desc(vm, host, current, key)? && desc.enumerable == Some(true) { keys.push(key); }
+            }
+            let Some(id) = current.as_object() else { break }; let header = vm.heap.header(id);
+            let next = if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY { crate::builtins::proxy::proxy_get_prototype_of(vm, host, id)? } else if header.kind == ObjectKind::Host { host.host_get_proto(vm, header.host_handle())? } else { header.proto };
+            let Some(next) = next else { break }; current = Value::from_object(next); vm.root_temp(current);
         }
-    }
-    push_state(vm, host, IteratorState::Keys { keys, index: 0 })
+        push_state(vm, host, IteratorState::Keys { keys, index: 0 })
+    })();
+    vm.exit_roots(base); outcome
 }
 
 /// Advances an iterator, returning `(value, done)`.

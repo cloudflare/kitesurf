@@ -25,6 +25,7 @@ const SLOT_QUEUE_HEAD: u32 = 30;
 const JS_CTOR_KEY: &str = "\0ks_promise_ctor_impl";
 
 const PROMISE_PRELUDE: &str = r#"(function() {
+  var __windQueueMicrotask = queueMicrotask;
   function isObject(v) { return v !== null && (typeof v === "object" || typeof v === "function"); }
   function isCallable(v) { return typeof v === "function"; }
   function report(p, rejected) { __ks_promise_report(p, rejected); }
@@ -91,10 +92,10 @@ const PROMISE_PRELUDE: &str = r#"(function() {
   }
   function isPromiseRecord(p) { return isObject(p) && typeof p.__ks_state === "number" && p.__ks_handlers !== undefined; }
   function maybeReport(p) {
-    queueMicrotask(function() { if (!p.__ks_handled && !p.__ks_reported && p.__ks_state === 2) { p.__ks_reported = true; report(p, true); } });
+    __windQueueMicrotask(function() { if (!p.__ks_handled && !p.__ks_reported && p.__ks_state === 2) { p.__ks_reported = true; report(p, true); } });
   }
   function scheduleReaction(handler, state, value) {
-    queueMicrotask(function() {
+    __windQueueMicrotask(function() {
       var callback = state === 1 ? handler.onF : handler.onR;
       if (callback === null) {
         callArgs(state === 1 ? handler.resolve : handler.reject, [value]);
@@ -121,7 +122,7 @@ const PROMISE_PRELUDE: &str = r#"(function() {
     var called = false;
     var onResolve = initFn((value) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } if (called) { return; } called = true; resolvePromise(p, value); }, "", 1);
     var onReject = initFn((reason) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } if (called) { return; } called = true; settle(p, 2, reason); }, "", 1);
-    queueMicrotask(function() {
+    __windQueueMicrotask(function() {
       try { callMethod(then, resolution, [onResolve, onReject]); }
       catch (error) { onReject(error); }
     });

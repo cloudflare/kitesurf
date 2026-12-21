@@ -26,6 +26,7 @@ const AB_SHARED_FLAG: u16 = 1 << 9;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const WAIT_HELPER_GLOBAL: &str = "__ks_atomics_wait_helpers";
 const WAIT_HELPER_PRELUDE: &str = r#"(function() {
+  var __windQueueMicrotask = queueMicrotask;
   var waiters = [];
   function settle(waiter, outcome) {
     if (waiter.done) { return false; }
@@ -39,7 +40,7 @@ const WAIT_HELPER_PRELUDE: &str = r#"(function() {
       var waiter = { buffer: buffer, index: index, done: false, resolve: cap.resolve };
       waiters.push(waiter);
       if (timeout !== Infinity) {
-        queueMicrotask(function() { settle(waiter, "timed-out"); });
+        __windQueueMicrotask(function() { settle(waiter, "timed-out"); });
       }
       return cap.promise;
     },

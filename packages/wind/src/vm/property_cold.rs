@@ -753,7 +753,7 @@ pub fn own_enumerable_keys(
     };
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
-        return host.host_own_keys(vm, header.host_handle());
+        return host_enumerable_keys(vm, host, header);
     }
     if is_proxy_object(header) {
         normalize_proxy(vm, id, header);
@@ -808,75 +808,75 @@ pub fn own_enumerable_keys(
     }
     Ok(keys)
 }
+#[rustfmt::skip]
+fn host_enumerable_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, header: ObjHeader) -> Result<Vec<Value>, JsError> {
+    let handle = header.host_handle(); let all_keys = host.host_own_keys(vm, handle)?; let base = vm.enter_roots(); let mut out = Vec::new();
+    for key in all_keys { if !key.is_string() { continue; } vm.root_temp(key); if let Some(desc) = host.host_get_own_prop_desc(vm, handle, key)? && desc.enumerable == Some(true) { out.push(key); } }
+    vm.exit_roots(base); Ok(out)
+}
+#[rustfmt::skip]
+fn closure_constructible(vm: &Vm, header: ObjHeader) -> bool {
+    if header.flags & crate::builtins::FLAG_NON_CONSTRUCTIBLE != 0 { return false; }
+    let Some(flags) = vm.heap.closures.get_raw(header.payload as u32).and_then(|data| data.chunk).and_then(|chunk| vm.chunks.get(chunk)).and_then(|entry| entry.as_resident()).map(|body| body.flags.0) else { return false; };
+    const BOUND: u16 = 1 << 15; const NON_CTOR: u16 = crate::compiler::bytecode::ChunkFlags::ARROW | crate::compiler::bytecode::ChunkFlags::GENERATOR | crate::compiler::bytecode::ChunkFlags::ASYNC; const CTORS: u16 = crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR | crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR;
+    flags & (BOUND | NON_CTOR) == 0 && (header.flags & crate::heap::FLAG_CTOR != 0 || flags & CTORS == 0)
+}
+#[rustfmt::skip]
+fn materialize_function_prototype(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> Result<Value, JsError> {
+    let base = vm.enter_roots(); let closure_value = Value::from_object(id); vm.root_temp(closure_value); let mut proto_header = ObjHeader::new(ObjectKind::Ordinary); proto_header.shape = ShapeId::EMPTY; proto_header.proto = vm.intrinsics.object_proto; proto_header.flags |= crate::heap::FLAG_IS_PROTO;
+    let proto_id = vm.rooted_alloc_object(SlabClass::Class1, proto_header); let proto_value = Value::from_object(proto_id); vm.root_temp(proto_value);
+    let outcome = (|| -> Result<(), JsError> { let constructor_atom = vm.atoms.intern("constructor"); define_data_property(vm, host, proto_id, constructor_atom, closure_value, PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE)?; let prototype_atom = vm.atoms.intern("prototype"); define_data_property(vm, host, id, prototype_atom, proto_value, PropertyFlags::WRITABLE)?; Ok(()) })();
+    vm.exit_roots(base); outcome.map(|()| proto_value)
+}
+#[rustfmt::skip]
+fn synthetic_own_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, header: ObjHeader, atom: Atom) -> Result<Option<PropDesc>, JsError> {
+    if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") { let writable = header.flags & FLAG_FROZEN == 0; return Ok(Some(PropDesc::data(Value::from_f64(f64::from(array_length(vm, id))), writable, false, false))); }
+    let (is_prototype, is_length, is_name) = (atom_text_is(vm, atom, "prototype"), atom_text_is(vm, atom, "length"), atom_text_is(vm, atom, "name"));
+    if !(matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn) && (is_prototype || is_length || is_name)) { return Ok(None); }
+    if is_prototype {
+        let constructible = if header.kind == ObjectKind::Closure { closure_constructible(vm, header) } else { header.flags & crate::heap::FLAG_CTOR != 0 && header.flags & crate::builtins::FLAG_NON_CONSTRUCTIBLE == 0 };
+        if !constructible { return Ok(None); }
+        let proto_value = materialize_function_prototype(vm, host, id)?;
+        return Ok(Some(PropDesc::data(proto_value, true, false, false)));
+    }
+    if header.kind == ObjectKind::Closure {
+        let body = vm.heap.closures.get_raw(header.payload as u32).and_then(|data| data.chunk).and_then(|chunk| vm.chunks.get(chunk)).and_then(|entry| entry.as_resident());
+        if is_length { return Ok(Some(PropDesc::data(Value::from_i32(i32::from(body.map_or(0, |body| body.param_count))), false, false, true))); } let name = body.and_then(|body| vm.atoms.resolve(body.name)).unwrap_or("").to_owned();
+        return Ok(Some(PropDesc::data(Value::from_string(vm.heap.strings.intern_str(&name)), false, false, true)));
+    }
+    if is_length { return Ok(Some(PropDesc::data(Value::from_i32(0), false, false, true))); } let name = vm.natives.get(header.aux_u32 as usize).and_then(|native| vm.atoms.resolve(native.name)).unwrap_or("").to_owned();
+    Ok(Some(PropDesc::data(Value::from_string(vm.heap.strings.intern_str(&name)), false, false, true)))
+}
 /// Reads an own property descriptor as a `PropDesc` for internal callers.
-pub fn get_own_property_desc(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    key: Value,
-) -> Result<Option<PropDesc>, JsError> {
-    let Some(id) = target.as_object() else {
-        return Ok(None);
-    };
+#[rustfmt::skip]
+pub fn get_own_property_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, key: Value) -> Result<Option<PropDesc>, JsError> {
+    let Some(id) = target.as_object() else { return Ok(None); };
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
-        let base = vm.enter_roots();
-        vm.root_temp(key);
-        let result = host.host_get_own_prop_desc(vm, header.host_handle(), key);
-        vm.exit_roots(base);
-        return result;
+        let base = vm.enter_roots(); vm.root_temp(key); let result = host.host_get_own_prop_desc(vm, header.host_handle(), key); vm.exit_roots(base); return result;
     }
     if is_proxy_object(header) {
-        normalize_proxy(vm, id, header);
-        let atom = if let Ok(atom) = super::ops::value_to_atom(vm, host, key) {
-            atom
-        } else {
-            return Ok(None);
-        };
+        normalize_proxy(vm, id, header); let atom = if let Ok(atom) = super::ops::value_to_atom(vm, host, key) { atom } else { return Ok(None); };
         return proxy::proxy_get_own_property_descriptor(vm, host, id, atom);
     }
     let atom = super::ops::value_to_atom(vm, host, key)?;
     if let Some(value) = dense_element(vm, header, atom) {
         let flags = element_flags(header);
-        return Ok(Some(PropDesc::data(
-            value,
-            flags.is_writable(),
-            flags.contains(PropertyFlags::ENUMERABLE),
-            flags.contains(PropertyFlags::CONFIGURABLE),
-        )));
+        return Ok(Some(PropDesc::data(value, flags.is_writable(), flags.contains(PropertyFlags::ENUMERABLE), flags.contains(PropertyFlags::CONFIGURABLE))));
     }
     if header.shape == ShapeId::DICT {
-        if let Some(dict) = vm.heap.dicts.get_raw(header.aux)
-            && let Some(entry) = dict.get(atom)
-        {
+        if let Some(dict) = vm.heap.dicts.get_raw(header.aux) && let Some(entry) = dict.get(atom) {
             let flags = entry.flags;
-            if flags.is_accessor() {
-                return Ok(Some(PropDesc::accessor(
-                    entry.value,
-                    entry.setter,
-                    flags.contains(PropertyFlags::ENUMERABLE),
-                    flags.contains(PropertyFlags::CONFIGURABLE),
-                )));
-            }
-            return Ok(Some(PropDesc::data(
-                entry.value,
-                flags.is_writable(),
-                flags.contains(PropertyFlags::ENUMERABLE),
-                flags.contains(PropertyFlags::CONFIGURABLE),
-            )));
+            if flags.is_accessor() { return Ok(Some(PropDesc::accessor(entry.value, entry.setter, flags.contains(PropertyFlags::ENUMERABLE), flags.contains(PropertyFlags::CONFIGURABLE)))); }
+            return Ok(Some(PropDesc::data(entry.value, flags.is_writable(), flags.contains(PropertyFlags::ENUMERABLE), flags.contains(PropertyFlags::CONFIGURABLE))));
         }
-        return Ok(None);
+        return synthetic_own_desc(vm, host, id, header, atom);
     }
-    let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else {
-        return Ok(None);
-    };
-    let value = read_own_slot(vm, id, header, slot.offset);
-    Ok(Some(PropDesc::data(
-        value,
-        slot.flags.is_writable(),
-        slot.flags.contains(PropertyFlags::ENUMERABLE),
-        slot.flags.contains(PropertyFlags::CONFIGURABLE),
-    )))
+    if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
+        let value = read_own_slot(vm, id, header, slot.offset);
+        return Ok(Some(PropDesc::data(value, slot.flags.is_writable(), slot.flags.contains(PropertyFlags::ENUMERABLE), slot.flags.contains(PropertyFlags::CONFIGURABLE))));
+    }
+    synthetic_own_desc(vm, host, id, header, atom)
 }
 /// Builds an iterator result object `{ value, done }`.
 pub(crate) fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Result<Value, JsError> {

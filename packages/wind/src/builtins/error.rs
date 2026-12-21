@@ -163,6 +163,31 @@ fn make_error(
     Ok((id, value))
 }
 
+fn append_stack_frames(vm: &Vm, text: &mut String) {
+    const MAX_STACK_FRAMES: usize = 64;
+    let mut count = 0usize;
+    for frame in vm.frames.iter().rev() {
+        let Some(body) = vm.chunks.get(frame.chunk).and_then(|entry| entry.as_resident()) else {
+            continue;
+        };
+        let name = vm.atoms.resolve(body.name).unwrap_or("");
+        let label = if name.is_empty() || matches!(name, "script" | "module") {
+            "<main>"
+        } else {
+            name
+        };
+        text.push_str("\n    at ");
+        text.push_str(label);
+        count += 1;
+        if count >= MAX_STACK_FRAMES {
+            break;
+        }
+    }
+    if count == 0 {
+        text.push_str("\n    at <main>");
+    }
+}
+
 fn stack_text(vm: &mut Vm, host: Host<'_>, this: Value) -> R<String> {
     let name_atom = atom(vm, "name");
     let name_value = get_property(vm, host, this, name_atom)?;
@@ -170,7 +195,10 @@ fn stack_text(vm: &mut Vm, host: Host<'_>, this: Value) -> R<String> {
     let message_atom = atom(vm, "message");
     let message_value = get_property(vm, host, this, message_atom)?;
     let message = if message_value.is_undefined() { String::new() } else { to_text(vm, message_value)? };
-    if message.is_empty() { Ok(name) } else { Ok(format!("{name}: {message}")) }
+    let with_frames = name != "SuppressedError";
+    let mut text = if message.is_empty() { name } else { format!("{name}: {message}") };
+    if with_frames { append_stack_frames(vm, &mut text); }
+    Ok(text)
 }
 
 fn stack_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
@@ -483,7 +511,12 @@ mod tests {
         assert_eq!(run("Object.prototype.hasOwnProperty.call(new Error('m', { cause: undefined }), 'cause')"), "true");
         assert_eq!(run("Object.keys(new TypeError('m')).length"), "0");
         assert_eq!(run("new TypeError('m').stack.indexOf('TypeError: m') === 0"), "true");
-        assert_eq!(run("new Error().stack"), "Error");
+        let empty_stack = run("new Error().stack");
+        assert!(empty_stack.starts_with("Error"), "{empty_stack}");
+        assert!(empty_stack.contains("\n    at <main>"), "{empty_stack}");
+        let probe_stack = run("new Error('probe').stack");
+        assert!(probe_stack.starts_with("Error: probe"), "{probe_stack}");
+        assert!(probe_stack.contains("\n    at <main>"), "{probe_stack}");
         assert_eq!(run("new Error().message"), "");
         assert_eq!(run("typeof new Error('m').stack"), "string");
     }
