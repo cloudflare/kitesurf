@@ -464,7 +464,6 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   declare _doctype: DocumentTypeNode | undefined;
   declare _writtenDoctype: { name: string; publicId: string; systemId: string } | null | undefined;
   declare _docChildNodes: NodeListCls<NodeBase> | undefined;
-  declare _doctypeMarker: string | null;
   declare _implementation: DOMImplementationCls | undefined;
   // Set on createHTMLDocument documents; undefined on the live document.
   declare _baseUrl: string;
@@ -601,7 +600,6 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     applyLocalCookieWrite(raw);
     cookieWrites.push(raw);
   }
-  // Blitz drops doctypes during parse, so keep a synthetic node for this document.
   get doctype(): DocumentTypeNode | null {
     if (this._writtenDoctype === undefined) {
       const real = wasmDoctypeChild(this._id);
@@ -622,9 +620,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       }
     }
     const info = this._writtenDoctype !== undefined ? this._writtenDoctype : opts?.doctypeInfo;
-    // A null hint says the source has no doctype; undefined keeps the
-    // marker-based fallback for callers that do not pass the hint.
-    if (info === null && !this._doctypeMarker) return null;
+    if (info === null) return null;
     if (!this._doctype) {
       const { name, publicId, systemId } = info ?? { name: "html", publicId: "", systemId: "" };
       const synth: DocumentTypeNode = Object.create(DocumentTypeNode.prototype);
@@ -665,7 +661,6 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     }
     return this._doctype;
   }
-  // Keep the synthetic doctype at its source position without changing Blitz's XHTML sniff.
   get childNodes(): NodeListCls<NodeBase> {
     if (!this._docChildNodes) {
       const self = this;
@@ -673,21 +668,11 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       const list = makeNodeList(() => {
         const ids = Array.from(dom.childIds(id));
         const wasmKids = ids.map((cid) => nodeFor(cid)).filter((n): n is NodeBase => n !== null);
-        // Keep the marker at its source position; leading comments alter Blitz's XHTML sniff.
-        let doctypeIdx = self._doctypeMarker
-          ? wasmKids.findIndex(
-              (n) => n?.nodeType === COMMENT_NODE && n.data === self._doctypeMarker,
-            )
-          : -1;
-        if (doctypeIdx >= 0) {
-          wasmKids.splice(doctypeIdx, 1);
-        } else {
-          doctypeIdx = wasmKids.findIndex((n) => n && n.nodeType === ELEMENT_NODE);
-          if (doctypeIdx < 0) doctypeIdx = wasmKids.length;
-        }
         const doctype = self.doctype;
         if (!doctype || syntheticParent.get(doctype) !== self) return wasmKids;
-        return [...wasmKids.slice(0, doctypeIdx), doctype, ...wasmKids.slice(doctypeIdx)];
+        const index = wasmKids.findIndex((n) => n.nodeType === ELEMENT_NODE);
+        wasmKids.splice(index < 0 ? wasmKids.length : index, 0, doctype);
+        return wasmKids;
       });
       Object.defineProperty(this, "_docChildNodes", {
         value: list,
@@ -1397,15 +1382,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     try {
       for (const cid of dom.childIds(this._id)) {
         const n = nodeFor(cid);
-        if (!n) continue;
-        const isMarker =
-          this._doctypeMarker !== null &&
-          n.nodeType === COMMENT_NODE &&
-          n.nodeValue === this._doctypeMarker;
-        if (n.nodeType === DOCTYPE_NODE || isMarker) dom.removeNode(cid);
+        if (n?.nodeType === DOCTYPE_NODE) dom.removeNode(cid);
       }
     } catch {}
-    this._doctypeMarker = null;
     this._writeAnchors.clear();
     return this;
   }

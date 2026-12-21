@@ -47,7 +47,7 @@ export interface PageScriptState {
   /** One opaque identity per committed opaque document, so "null" origins never compare equal. */
   opaqueOriginId: string;
 
-  sourceDoctype: { markup: string; marker: string } | null;
+  sourceDoctype: string | null;
 
   connectionId: string;
 

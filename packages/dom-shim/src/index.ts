@@ -542,7 +542,6 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   installIdlHandlersOn(DocumentImpl.prototype);
 
   const document = new DocumentImpl();
-  document._doctypeMarker = opts.doctypeMarker ?? null;
   cache.set(DOCUMENT_ID, document);
   setDocumentImpl(document);
 
