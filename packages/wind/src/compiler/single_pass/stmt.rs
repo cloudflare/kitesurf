@@ -346,7 +346,7 @@ impl<'a> SinglePass<'a> {
         if fresh_local {
             self.parse_assignment_into_fresh(reg)?;
         } else {
-            self.parse_assignment_into(reg)?;
+            self.parse_local_store(reg, span)?;
         }
         Ok(())
     }

@@ -81,6 +81,8 @@ pub(super) struct SinglePass<'a> {
     cond_jumped: bool,
     ternary_labels: Option<(usize, usize)>,
     pending_dst: Option<u8>,
+    /// Live local that receives the next assignment expression's value.
+    store_dst: Option<u8>,
     fresh_dst: Option<u8>,
     dst_stack: Vec<Option<u8>>,
     fresh_stack: Vec<Option<u8>>,
@@ -129,6 +131,7 @@ impl<'a> SinglePass<'a> {
             cond_jumped: false,
             ternary_labels: None,
             pending_dst: None,
+            store_dst: None,
             fresh_dst: None,
             dst_stack: Vec::new(),
             fresh_stack: Vec::new(),

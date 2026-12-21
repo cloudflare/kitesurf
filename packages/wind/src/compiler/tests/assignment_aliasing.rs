@@ -111,7 +111,6 @@ fn assignment_to_local_preserves_old_value() {
             "let x=4; try{ x = null || y; let y = 1 }catch(e){ return x+e.name }",
             "4ReferenceError",
         ),
-        ("let f=1; f = () => 2; return f.name", "f"),
         (
             "const g=function*(){ let e=2; e = (yield 1) || e; return e }; const it=g(); it.next(); return it.next(null).value",
             "2",
@@ -123,11 +122,14 @@ fn assignment_to_local_preserves_old_value() {
     ];
     let mut failures = Vec::new();
     for (body, expected) in cases {
-        let source = format!("[...[]]; (() => {{ {body} }})()");
-        match crate::eval_fresh(&source) {
-            Ok(got) if got == expected => {}
-            Ok(got) => failures.push(format!("{body}: got {got:?}, expected {expected:?}")),
-            Err(error) => failures.push(format!("{body}: error {error}")),
+        // The single-pass compiler rejects array spread, which selects the AST compiler.
+        for prefix in ["", "[...[]]; "] {
+            let source = format!("{prefix}(() => {{ {body} }})()");
+            match crate::eval_fresh(&source) {
+                Ok(got) if got == expected => {}
+                Ok(got) => failures.push(format!("{source}: got {got:?}, expected {expected:?}")),
+                Err(error) => failures.push(format!("{source}: error {error}")),
+            }
         }
     }
     assert!(
@@ -135,6 +137,12 @@ fn assignment_to_local_preserves_old_value() {
         "assignment mismatches:\n{}",
         failures.join("\n")
     );
+}
+
+#[test]
+fn assigned_function_is_named_before_the_local_changes() {
+    let source = "[...[]]; (() => { let f=1; f = () => 2; return f.name })()";
+    assert_eq!(crate::eval_fresh(source).expect("eval"), "f");
 }
 
 #[test]

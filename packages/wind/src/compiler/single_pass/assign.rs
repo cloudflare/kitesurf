@@ -39,6 +39,49 @@ impl SinglePass<'_> {
         Ok(pure)
     }
 
+    /// Parses a value for the live local `reg`, which keeps its old value until the end.
+    pub(super) fn parse_local_store(&mut self, reg: u8, span: Span) -> R<()> {
+        let mark = self.temp_mark();
+        let tmp = self.alloc_temp()?;
+        let prev_dst = self.pending_dst;
+        self.pending_dst = Some(tmp);
+        self.store_dst = Some(reg);
+        let value = self.parse_assignment()?;
+        self.pending_dst = prev_dst;
+        self.store_local(value, reg, span)?;
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    pub(super) fn store_local(&mut self, value: Ev, reg: u8, span: Span) -> R<()> {
+        if let Ev::Temp(tmp) = value
+            && self.ctx_mut().retarget_last(0, tmp, reg)
+        {
+            return Ok(());
+        }
+        self.load_to(value, reg, span)
+    }
+
+    /// Whether the next operand ends the expression and can neither throw nor read `reg`.
+    pub(super) fn rhs_inert_leaf(&mut self, reg: u8) -> R<bool> {
+        let inert = match self.cur.kind {
+            Tk::Number(_)
+            | Tk::Str
+            | Tk::Keyword(Kw::True)
+            | Tk::Keyword(Kw::False)
+            | Tk::Keyword(Kw::Null) => true,
+            Tk::Ident(atom) => self
+                .local_binding(atom)
+                .is_some_and(|binding| !binding.global && binding.reg != reg),
+            _ => false,
+        };
+        Ok(inert
+            && matches!(
+                self.peek()?.kind,
+                Tk::Eof | Tk::Punct(P::Semicolon | P::Comma | P::RParen | P::RBrace)
+            ))
+    }
+
     fn load_prop(
         &mut self,
         dst: u8,
@@ -125,7 +168,7 @@ impl SinglePass<'_> {
     fn emit_plain_assign(&mut self, target: Ev, pure: bool, span: Span) -> R<Ev> {
         match target {
             Ev::Local { reg, .. } => {
-                self.parse_assignment_into(reg)?;
+                self.parse_local_store(reg, span)?;
                 Ok(Ev::LocalValue(reg))
             }
             Ev::Upval(index) => {

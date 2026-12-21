@@ -112,7 +112,7 @@ impl SinglePass<'_> {
                 self.emit_abx(Opcode::Not, res, u16::from(reg), span);
                 Ev::Temp(res)
             };
-            let ev = self.parse_binary(neg, 0, None)?;
+            let ev = self.parse_binary(neg, 0, None, None)?;
             if self.at_p(P::Question) {
                 return Err(());
             }
@@ -205,6 +205,7 @@ impl SinglePass<'_> {
     }
 
     fn parse_assignment_inner(&mut self) -> R<Ev> {
+        let store = self.store_dst.take();
         let fuse = if self.cond_top {
             self.cond_top = false;
             self.cond_target
@@ -251,7 +252,7 @@ impl SinglePass<'_> {
             self.bump()?;
             return self.emit_assign(left, p, span);
         }
-        let mut ev = self.parse_binary(left, 0, fuse)?;
+        let mut ev = self.parse_binary(left, 0, fuse, store)?;
         if self.cond_jumped {
             return Ok(ev);
         }
@@ -267,6 +268,19 @@ impl SinglePass<'_> {
                     (else_label, end_label)
                 }
             };
+            if let Some(reg) = store {
+                self.store_dst = Some(reg);
+                let cons = self.parse_assignment()?;
+                self.store_local(cons, reg, span)?;
+                self.expect_p(P::Colon)?;
+                self.emit_jmp_label(end_label, span);
+                self.bind_label(else_label);
+                self.store_dst = Some(reg);
+                let alt = self.parse_assignment()?;
+                self.store_local(alt, reg, span)?;
+                self.bind_label(end_label);
+                return Ok(Ev::LocalValue(reg));
+            }
             let res = match self.pending_dst {
                 Some(d) => d,
                 None => self.alloc_temp()?,
@@ -287,7 +301,21 @@ impl SinglePass<'_> {
         Ok(ev)
     }
 
-    fn parse_binary(&mut self, mut left: Ev, min_prec: u8, fuse: Option<usize>) -> R<Ev> {
+    fn emit_logical_jump(&mut self, op: Op, reg: u8, end: usize, span: Span) {
+        match op {
+            Op::And => self.emit_jmp_if_false_label(reg, end, span),
+            Op::Or => self.emit_jmp_if_true_label(reg, end, span),
+            _ => self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, reg, end, span),
+        }
+    }
+
+    fn parse_binary(
+        &mut self,
+        mut left: Ev,
+        min_prec: u8,
+        fuse: Option<usize>,
+        store: Option<u8>,
+    ) -> R<Ev> {
         while let Tk::Punct(p) = self.cur.kind {
             let Some((prec, op)) = op_from_token(p) else {
                 break;
@@ -298,17 +326,24 @@ impl SinglePass<'_> {
             let span = self.cur_span();
             self.bump()?;
             if matches!(op, Op::And | Op::Or | Op::Nullish) {
+                if let Some(reg) = store
+                    && self.rhs_inert_leaf(reg)?
+                {
+                    let end = self.new_label();
+                    self.store_local(left, reg, span)?;
+                    self.emit_logical_jump(op, reg, end, span);
+                    let rhs = self.parse_unary()?;
+                    self.load_to(rhs, reg, span)?;
+                    self.bind_label(end);
+                    return Ok(Ev::LocalValue(reg));
+                }
                 let res = match self.pending_dst {
                     Some(d) => d,
                     None => self.alloc_temp()?,
                 };
                 self.finish(left, Some(res), span)?;
                 let end = self.new_label();
-                match op {
-                    Op::And => self.emit_jmp_if_false_label(res, end, span),
-                    Op::Or => self.emit_jmp_if_true_label(res, end, span),
-                    _ => self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, res, end, span),
-                }
+                self.emit_logical_jump(op, res, end, span);
                 let saved_dst = self.pending_dst;
                 self.pending_dst = Some(res);
                 let rhs = (|| -> R<Ev> {
@@ -317,7 +352,7 @@ impl SinglePass<'_> {
                         && let Some((next_prec, _)) = op_from_token(next_p)
                         && next_prec > prec
                     {
-                        self.parse_binary(rhs, prec + 1, None)
+                        self.parse_binary(rhs, prec + 1, None, None)
                     } else {
                         Ok(rhs)
                     }
@@ -339,7 +374,7 @@ impl SinglePass<'_> {
                     && let Some((next_prec, _)) = op_from_token(next_p)
                     && next_prec >= right_prec
                 {
-                    self.parse_binary(rhs, right_prec, None)
+                    self.parse_binary(rhs, right_prec, None, None)
                 } else {
                     Ok(rhs)
                 }
