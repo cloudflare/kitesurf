@@ -689,6 +689,22 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
                 let mut header = vm.heap.header(thrower_id);
                 header.flags = (header.flags & !FLAG_CTOR) | FLAG_NON_CONSTRUCTIBLE;
                 vm.heap.set_header(thrower_id, &header);
+                let name_atom = vm.atoms.intern("name");
+                let length_atom = vm.atoms.intern("length");
+                let empty_name = sval(vm, "");
+                vm.root_temp(empty_name);
+                let _ = define_data(
+                    vm,
+                    thrower_id,
+                    length_atom,
+                    Value::from_i32(0),
+                    PropertyFlags::NONE,
+                );
+                let _ = define_data(vm, thrower_id, name_atom, empty_name, PropertyFlags::NONE);
+                let mut header = vm.heap.header(thrower_id);
+                header.flags &= !crate::heap::FLAG_EXTENSIBLE;
+                header.flags |= crate::heap::FLAG_SEALED | crate::heap::FLAG_FROZEN;
+                vm.heap.set_header(thrower_id, &header);
             }
             vm.declare_global(thrower_key, value, true);
             value
@@ -925,5 +941,46 @@ mod tests {
             ),
             "true"
         );
+    }
+
+    #[test]
+    fn throw_type_error_is_frozen_builtin() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;return Object.isFrozen(T)})()",
+                "true",
+            ),
+            (
+                "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;return Object.isExtensible(T)})()",
+                "false",
+            ),
+            (
+                "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;var l=Object.getOwnPropertyDescriptor(T,'length');return [l.value,l.writable,l.enumerable,l.configurable].join('|')})()",
+                "0|false|false|false",
+            ),
+            (
+                "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;var n=Object.getOwnPropertyDescriptor(T,'name');return [String(n.value),n.writable,n.enumerable,n.configurable].join('|')})()",
+                "|false|false|false",
+            ),
+            (
+                "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;var p=Object.getOwnPropertyNames(T);return p.indexOf('length')+','+p.indexOf('name')})()",
+                "0,1",
+            ),
+            (
+                "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;var d1=Object.getOwnPropertyDescriptor(Function.prototype,'caller'),d2=Object.getOwnPropertyDescriptor(Function.prototype,'arguments');return [T===d1.get,T===d1.set,T===d2.get,T===d2.set].join('|')})()",
+                "true|true|true|true",
+            ),
+            (
+                "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;var r=[];try{T()}catch(e){r.push(e instanceof TypeError)}return r.join('|')})()",
+                "true",
+            ),
+            (
+                "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;return [String(T.name),T.length,String(T.prototype),typeof T,Object.getPrototypeOf(T)===Function.prototype].join('|')})()",
+                "|0|undefined|function|true",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
     }
 }
