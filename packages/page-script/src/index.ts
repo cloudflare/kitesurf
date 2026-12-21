@@ -7193,6 +7193,7 @@ type QueryDomRecordSceneRender =
   | {
       kind: "rendered";
       scene: Uint8Array;
+      seq: number;
       emittedPartial: boolean;
       partialClip: ReturnType<typeof planPartialScene>["partialClip"];
       extraPatches: ScenePatch[];
@@ -7397,6 +7398,7 @@ function renderQueryDomScene(context: QueryDomRecordSceneContext): QueryDomRecor
   let emittedPartial = false;
   let partialClip = context.partialPlan.partialClip;
   const extraPatches: ScenePatch[] = [];
+  const startSeq = getInternalState().mutationSeq | 0;
   try {
     const memory = coreWasmMemory;
     const renderScene = rawImages
@@ -7447,7 +7449,7 @@ function renderQueryDomScene(context: QueryDomRecordSceneContext): QueryDomRecor
       kind: "response",
       response: {
         scene: new Uint8Array(0),
-        seq: getInternalState().mutationSeq | 0,
+        seq: startSeq,
         error: errorMessage(e),
         scrollX: state.scrollX,
         scrollY: state.scrollY,
@@ -7461,14 +7463,14 @@ function renderQueryDomScene(context: QueryDomRecordSceneContext): QueryDomRecor
       kind: "response",
       response: {
         scene: new Uint8Array(0),
-        seq: getInternalState().mutationSeq | 0,
+        seq: startSeq,
         error: "renderScene returned empty",
         scrollX: state.scrollX,
         scrollY: state.scrollY,
       } satisfies QueryDomResult<"recordScene">,
     };
   }
-  return { kind: "rendered", scene, emittedPartial, partialClip, extraPatches };
+  return { kind: "rendered", scene, seq: startSeq, emittedPartial, partialClip, extraPatches };
 }
 
 function finishQueryDomRecordScene(
@@ -7476,9 +7478,8 @@ function finishQueryDomRecordScene(
   rendered: Extract<QueryDomRecordSceneRender, { kind: "rendered" }>,
 ): QueryDomResult<"recordScene"> {
   const { internalState, paint } = context;
-  const { scene } = rendered;
+  const { scene, seq: outSeq } = rendered;
   const { inkIds, inkNow, pinnedNow } = context.partialPlan;
-  const outSeq = getInternalState().mutationSeq | 0;
   internalState.damageNodes.clear();
   internalState.layoutDirtySinceRecord = false;
   internalState.lastRecordSeq = outSeq;
