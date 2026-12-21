@@ -272,9 +272,8 @@ fn next_tab_stop_robust(x: f32, space: f32, size: f32, length: bool) -> f32 {
     if !x.is_finite() { return x; }
     let advance = if length { size } else { size * space };
     if !advance.is_finite() || advance <= 0.0 { return x; }
-    let ratio = x / advance;
-    let nearest = (ratio + 0.5).floor();
-    let stop = ((nearest + 1.0) * advance).max(x);
+    let ratio = (x + advance * 1e-5) / advance;
+    let stop = ((ratio.floor() + 1.0) * advance).max(x);
     if stop.is_finite() && stop > x { stop } else { x }
 }
 fn is_bidi_control_char(ch: char) -> bool {
@@ -376,6 +375,10 @@ impl Item {
     }
     #[inline]
     fn mandatory(&self) -> bool { matches!(self, Self::Text(TextAtom { mandatory: true, .. })) }
+    #[inline]
+    fn is_bidi_marker(&self, pool: &[Part]) -> bool {
+        matches!(self, Self::Text(text) if text.part_len > 0 && text.parts(pool).iter().all(|part| part.bidi_only))
+    }
 }
 #[derive(Clone, Copy)]
 struct Edges { padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, logical: LogicalEdges, border_logical: LogicalEdges, margin_logical: LogicalEdges }
@@ -2248,7 +2251,7 @@ fn make_plans(input: PlanInput<'_>, plans: &mut Vec<Plan>) {
             used += width;
             plan_height = plan_height.max(item_line_height(item, parts_pool, 0.0));
             shown |= item.visible();
-            if !matches!(item, Item::Edge(_)) {
+            if !matches!(item, Item::Edge(_)) && !item.is_bidi_marker(parts_pool) {
                 tail = item.trailing();
                 prev_break_after = item.break_after(wrap);
                 if prev_break_after && !item.mandatory() {
@@ -3092,10 +3095,21 @@ fn vertical_shift(valign: VerticalAlign, ascent: f32, descent: f32, parent: Pare
         VerticalAlign::Bottom => line_descent - descent,
     }
 }
+fn merge_metrics(ascent: &mut f32, descent: &mut f32, has_metrics: &mut bool, candidate: (f32, f32)) {
+    if *has_metrics {
+        *ascent = ascent.max(candidate.0);
+        *descent = descent.max(candidate.1);
+    } else {
+        *ascent = candidate.0;
+        *descent = candidate.1;
+        *has_metrics = true;
+    }
+}
 fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[Part], plan: Plan, style: &BoxStyle, height: f32, quirks: bool) -> (f32, f32) {
     if quirks && plan.start == plan.end { return (0.0, 0.0); }
     let (base_ascent, base_descent, base_line_height) = if quirks { (0.0, 0.0, 0.0) } else { style_metrics(fonts, style) };
     let (mut ascent, mut descent) = (base_ascent, base_descent);
+    let mut has_metrics = !quirks;
     let (mut max_top, mut max_bottom) = (0.0f32, 0.0f32);
     let (mut has_visible, mut break_ascent, mut break_descent) = (false, 0.0f32, 0.0f32);
     for item in items.get(plan.start..plan.end).unwrap_or(&[]) {
@@ -3116,8 +3130,7 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
                         max_bottom = max_bottom.max(part.ascent + part.descent);
                     } else {
                         let shift = vertical_shift(part.valign, part.ascent, part.descent, part.parent, part.run.font_size_px, part.line_height, 0.0, 0.0);
-                        ascent = ascent.max(part.ascent - shift);
-                        descent = descent.max(part.descent + shift);
+                        merge_metrics(&mut ascent, &mut descent, &mut has_metrics, (part.ascent - shift, part.descent + shift));
                     }
                 }
             }
@@ -3129,8 +3142,7 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
                     max_bottom = max_bottom.max(a + d);
                 } else {
                     let shift = vertical_shift(atom.valign, a, d, atom.parent, atom.font_size, atom.line_height, 0.0, 0.0);
-                    ascent = ascent.max(a - shift);
-                    descent = descent.max(d + shift);
+                    merge_metrics(&mut ascent, &mut descent, &mut has_metrics, (a - shift, d + shift));
                 }
             }
             _ => {}
@@ -3138,6 +3150,10 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
     }
     if quirks && style.display != DisplayMode::ListItem && !has_visible && (break_ascent > 0.0 || break_descent > 0.0) {
         return (break_ascent, break_descent);
+    }
+    if !has_metrics {
+        ascent = 0.0;
+        descent = 0.0;
     }
     let (mut ascent, mut descent) = (ascent, descent);
     if max_top > ascent + descent {

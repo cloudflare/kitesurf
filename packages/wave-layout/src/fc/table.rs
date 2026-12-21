@@ -190,8 +190,8 @@ fn box_visibility_collapse(boxes: &BoxTree, doc: Option<&Document>, id: Option<B
 #[rustfmt::skip]
 fn candidate_wins(a: &LayoutCandidate, b: &LayoutCandidate) -> bool {
     if a.edge.hidden != b.edge.hidden { return a.edge.hidden; }
-    if a.edge.style_rank != b.edge.style_rank { return a.edge.style_rank > b.edge.style_rank; }
     if (a.edge.width - b.edge.width).abs() > 1e-4 { return a.edge.width > b.edge.width; }
+    if a.edge.style_rank != b.edge.style_rank { return a.edge.style_rank > b.edge.style_rank; }
     if a.elem != b.elem { return a.elem > b.elem; }
     a.order < b.order
 }
@@ -201,11 +201,11 @@ fn offer_candidate(slots: &mut [LayoutCandidate], index: usize, candidate: Layou
     if candidate_wins(&candidate, slot) { *slot = candidate; }
 }
 #[rustfmt::skip]
-fn horizontal_order(side: usize) -> u32 { if side == 2 { 0 } else { 1 } }
+fn horizontal_order(side: usize) -> u32 { if side == 0 { 0 } else { 1 } }
 #[rustfmt::skip]
 fn vertical_order(dir: Direction, side: usize) -> u32 {
     match (dir, side) {
-        (Direction::Ltr, 1) | (Direction::Rtl, 3) => 0,
+        (Direction::Ltr, 3) | (Direction::Rtl, 1) => 0,
         _ => 1,
     }
 }
@@ -999,9 +999,8 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
         caption_min = caption_min.max(m.min_content.max(0.0) + extra);
         caption_max = caption_max.max(m.max_content.max(0.0) + extra);
     }
-    let caption_cap = if st.cells.is_empty() { caption_max } else { caption_min };
     min = min.max(caption_min);
-    max = max.max(caption_cap);
+    max = max.max(caption_max);
     if let Some(raw) = explicit {
         let content = to_content(raw);
         min = min.max(content);
@@ -1079,10 +1078,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         caption_min = caption_min.max(m.min_content.max(0.0) + extra);
         caption_max = caption_max.max(m.max_content.max(0.0) + extra);
     }
-    let caption_cap = if st.cells.is_empty() { caption_max } else { caption_min };
-    let min_b = (grid_min + bp).max(caption_min);
-    let max_b = (grid_max_probe + bp).max(caption_cap).max(min_b);
-    let width_explicit = style.width.resolve(Some(basis)).is_some();
+    let fixed_layout = style.table_layout == TableLayoutMode::Fixed && definite_width;
+    let min_b = (if fixed_layout { 0.0 } else { grid_min } + bp).max(caption_min);
+    let max_b = (grid_max_probe + bp).max(caption_max).max(min_b);
     let width = match style.width.resolve(Some(basis)) {
         Some(w) => box_border_size(style, w.max(0.0), bp).max(min_b),
         None => max_b.min(avail.max(min_b)).max(min_b),
@@ -1092,12 +1090,17 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let border_box_width = width.max(min_w).min(max_w).max(bp);
     let content_width = (border_box_width - bp).max(0.0);
     let grid_avail = (content_width - spacing).max(0.0);
-    let fixed_layout = style.table_layout == TableLayoutMode::Fixed && definite_width;
     let final_cols = run.columns(&st, collapsed.as_ref(), content_width, definite_width, sx);
     let widths = if fixed_layout {
         run.fixed(&st, collapsed.as_ref(), grid_avail, content_width, basis, sx)
     } else {
         auto_widths(&final_cols, grid_avail)
+    };
+    let border_box_width = if fixed_layout {
+        let fixed_sum: f32 = widths.iter().sum();
+        border_box_width.max(fixed_sum + spacing + bp)
+    } else {
+        border_box_width
     };
     let mut margin = margin_edges(style.margin, basis);
     let absolute = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
@@ -1468,8 +1471,8 @@ fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: BoxId) -> S
                 for col_child in boxes.children(child) {
                     if boxes.get(col_child).map(|n| n.kind) == Some(BoxKind::TableColumn) {
                         ensure_col_id(&mut st.col_ids, col_cursor, Some(col_child));
-                        st.col_specs.push((col_cursor, child));
                         st.col_specs.push((col_cursor, col_child));
+                        st.col_specs.push((col_cursor, child));
                         col_cursor += 1;
                         had_col = true;
                     }
@@ -1521,6 +1524,7 @@ fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: BoxId) -> S
     }
     let mut occ = OccGrid::default();
     for (row, rid, limit) in placements { add_row_cells(boxes, &mut st, &mut occ, row, rid, limit); }
+    st.cols = st.cols.max(col_cursor);
     let mut collapsed_cols = vec![false; st.cols];
     for c in 0..st.cols {
         if box_visibility_collapse(boxes, doc, st.col_ids.get(c).copied().flatten()) {

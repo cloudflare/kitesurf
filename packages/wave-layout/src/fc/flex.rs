@@ -131,8 +131,14 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let intrinsic = ctx.measure_intrinsic(child, &child_space);
         let min_w = resolve_box(s.min_width, Some(basis), inline_pb, s.box_sizing);
         let max_w = resolve_box(s.max_width, Some(basis), inline_pb, s.box_sizing);
-        let explicit = non_pct_box(s.width, Some(basis), inline_pb, s.box_sizing);
-        let flex_basis = if is_row { non_pct_box(s.flex_basis, Some(basis), inline_pb, s.box_sizing) } else { None };
+        let explicit = if node.kind == BoxKind::Replaced {
+            resolve_box(s.width, Some(basis), inline_pb, s.box_sizing)
+        } else {
+            non_pct_box(s.width, Some(basis), inline_pb, s.box_sizing)
+        };
+        let flex_basis = if is_row && s.flex_shrink == 0.0 {
+            non_pct_box(s.flex_basis, Some(basis), inline_pb, s.box_sizing)
+        } else { None };
         let preferred = flex_basis.or(explicit);
         let (lo_min, hi_max) = (min_w.unwrap_or(0.0), max_w.unwrap_or(f32::INFINITY).max(min_w.unwrap_or(0.0)));
         let lo = preferred.unwrap_or(intrinsic.min_content.max(0.0)).max(lo_min).min(hi_max);
@@ -546,6 +552,7 @@ mod helpers {
             (style.height, style.width, style.min_height, style.max_height, style.min_width, style.max_width)
         };
         let main_prop = resolve_box(main_style, main_basis, main_pb, sizing);
+        let basis_prop = resolve_box(style.flex_basis, main_basis, main_pb, sizing);
         let cross_prop = resolve_box(cross_style, cross_basis, cross_pb, sizing);
         let mut min_main = resolve_box(min_main_style, main_basis, main_pb, sizing).unwrap_or(0.0);
         let max_main = resolve_box(max_main_style, main_basis, main_pb, sizing).unwrap_or(f32::INFINITY).max(min_main);
@@ -554,13 +561,13 @@ mod helpers {
         if auto_min_main && cfg.is_row {
             let has_content = node.kind == BoxKind::Replaced || ctx.has_only_inline_children(child) || ctx.boxes.children(child).next().is_some();
             let intrinsic_min = if has_content { ctx.measure_intrinsic(child, &measure).min_content.max(0.0) } else { 0.0 };
-            let clamped = intrinsic_min.min(max_main).min(main_prop.unwrap_or(f32::INFINITY));
+            let specified = basis_prop.or(main_prop).unwrap_or(f32::INFINITY);
+            let clamped = intrinsic_min.min(max_main).min(specified);
             min_main = min_main.max(clamped);
         }
         let min_cross = resolve_box(min_cross_style, cross_basis, cross_pb, sizing).unwrap_or(0.0);
         let max_cross = resolve_box(max_cross_style, cross_basis, cross_pb, sizing).unwrap_or(f32::INFINITY).max(min_cross);
         let ratio = style.aspect_ratio.or(boxes.meta_of(node).aspect_ratio).filter(|v| v.is_finite() && *v > 0.0);
-        let basis_prop = resolve_box(style.flex_basis, main_basis, main_pb, sizing);
         let cross_pre = if cfg.is_row { 0.0 } else if let Some(value) = cross_prop { value } else {
             let align = effective_align(style.align_self, cfg.style.align_items);
             let has_auto = cross_margin[0].is_none() || cross_margin[1].is_none();
@@ -780,9 +787,11 @@ mod helpers {
         let end = start.opposite();
         let horizontal = matches!(start, PhysSide::Left | PhysSide::Right);
         let side = match align {
-            AlignValue::Start | AlignValue::Baseline | AlignValue::Normal | AlignValue::Stretch => start,
+            AlignValue::Start | AlignValue::Baseline => start,
             AlignValue::End | AlignValue::LastBaseline => end,
-            AlignValue::FlexStart => if ctx.reverse { end } else { start },
+            AlignValue::Normal | AlignValue::Stretch | AlignValue::FlexStart => {
+                if ctx.reverse { end } else { start }
+            }
             AlignValue::FlexEnd => if ctx.reverse { start } else { end },
             AlignValue::SpaceBetween | AlignValue::SpaceAround | AlignValue::SpaceEvenly => {
                 if ctx.reverse { end } else { start }
@@ -791,8 +800,7 @@ mod helpers {
             AlignValue::SelfEnd => self_start_side(ctx).opposite(),
             AlignValue::Left if horizontal => PhysSide::Left,
             AlignValue::Right if horizontal => PhysSide::Right,
-            AlignValue::Left => start,
-            AlignValue::Right => end,
+            AlignValue::Left | AlignValue::Right => start,
             _ => return None,
         };
         Some(if side == start { AlignSide::Start } else { AlignSide::End })

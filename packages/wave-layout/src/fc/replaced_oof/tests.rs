@@ -118,8 +118,8 @@ fn replaced_size_defaults_and_natural_fallbacks() {
     let base = BoxStyle::default();
     let cases = [
         (meta(None, None, None), 300.0, 150.0),
-        (meta(None, None, Some(4.0)), 300.0, 75.0),
-        (meta(None, None, Some(1.5)), 225.0, 150.0),
+        (meta(None, None, Some(4.0)), 800.0, 200.0),
+        (meta(None, None, Some(1.5)), 800.0, 800.0 / 1.5),
         (meta(Some(120.0), None, Some(2.0)), 120.0, 60.0),
         (meta(None, Some(90.0), Some(2.0)), 180.0, 90.0),
     ];
@@ -260,8 +260,17 @@ fn sticky_constraint_records_resolved_insets() {
     let mut cache = LayoutCache::new();
     let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
     let space = viewport_space();
-    let frag = ctx.layout_child(box_id, &space, &mut ExclusionSpace::new());
-    let scroll = ctx.layout_child(box_id, &space, &mut ExclusionSpace::new());
+    let frag_space =
+        ConstraintSpace::for_viewport(50.0, 20.0, WritingMode::HorizontalTb, Direction::Ltr, false);
+    let frag = ctx.layout_child(box_id, &frag_space, &mut ExclusionSpace::new());
+    let scroll_space = ConstraintSpace::for_viewport(
+        200.0,
+        100.0,
+        WritingMode::HorizontalTb,
+        Direction::Ltr,
+        false,
+    );
+    let scroll = ctx.layout_child(box_id, &scroll_space, &mut ExclusionSpace::new());
     let cb_rect = rect(2.0, 3.0, 200.0, 100.0);
     let right = LengthPctAuto::Percent(0.25);
     let left = LengthPctAuto::Calc { px: 5.0, pct: 0.1 };

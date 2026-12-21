@@ -263,15 +263,6 @@ pub fn layout_oof_candidates(
             resolve_length(bottom, Some(cb_h)),
         ];
         let (sx, sy) = static_offsets(candidate.static_pos, mode);
-        let horizontal_reversed = match mode {
-            WritingMode::HorizontalTb => cb_direction == Direction::Rtl,
-            WritingMode::VerticalRl | WritingMode::SidewaysRl => true,
-            WritingMode::VerticalLr | WritingMode::SidewaysLr => false,
-        };
-        let vertical_reversed = match mode {
-            WritingMode::HorizontalTb => false,
-            _ => cb_direction == Direction::Rtl,
-        };
         let mut horizontal = AxisInput {
             cb: cb_w,
             insets: h_insets,
@@ -279,7 +270,7 @@ pub fn layout_oof_candidates(
                 .map(|v| to_border_box(v.max(0.0), extra_w, style.box_sizing)),
             margins: [margin[3], margin[1]],
             static_offset: sx,
-            reversed: horizontal_reversed,
+            reversed: cb_direction == Direction::Rtl,
         };
         let mut vertical = AxisInput {
             cb: cb_h,
@@ -288,7 +279,7 @@ pub fn layout_oof_candidates(
                 .map(|v| to_border_box(v.max(0.0), extra_h, style.box_sizing)),
             margins: [margin[0], margin[2]],
             static_offset: sy,
-            reversed: vertical_reversed,
+            reversed: false,
         };
         let spec_w = resolve_size(style.width, Some(cb_w), extra_w, style.box_sizing);
         let spec_h = resolve_size(style.height, Some(cb_h), extra_h, style.box_sizing);
@@ -596,11 +587,12 @@ pub fn record_sticky_constraint_in(
         kind,
         Some(BoxKind::TableCell | BoxKind::Table | BoxKind::TableRow)
     );
-    let vertical = ancestor_scroll_container(ctx, box_id, false).or(scroll_container);
+    let fallback_scroll = scroll_container.filter(|&sc| Some(sc) != ctx.fragments.root());
+    let vertical = ancestor_scroll_container(ctx, box_id, false).or(fallback_scroll);
     let horizontal = if table_part {
         vertical
     } else {
-        ancestor_scroll_container(ctx, box_id, true)
+        ancestor_scroll_container(ctx, box_id, true).or(vertical)
     };
     let cb_box = cb_fragment
         .and_then(|id| ctx.fragments.get(id))
@@ -670,7 +662,7 @@ fn ancestor_scroll_container(
         }
         current = containing_block_parent(ctx, node.parent, style);
     }
-    ctx.fragments.root()
+    None
 }
 
 fn ancestor_clips_axis(
@@ -792,23 +784,22 @@ fn scrollport_axis_size(
         return Some(fallback);
     }
     let border = fragment.border(ctx.fragments);
-    let padding = fragment.padding(ctx.fragments);
-    let content = if horizontal {
-        fragment.border_rect.width - border.left - border.right - padding.left - padding.right
+    let padding_box = if horizontal {
+        fragment.border_rect.width - border.left - border.right
     } else {
-        fragment.border_rect.height - border.top - border.bottom - padding.top - padding.bottom
+        fragment.border_rect.height - border.top - border.bottom
     };
-    if content > 0.0 {
-        return Some(content);
+    if padding_box > 0.0 {
+        return Some(padding_box);
     }
-    styled_content_axis(ctx, fragment.box_id, horizontal).or(Some(fallback))
+    styled_padding_axis(ctx, fragment.box_id, horizontal).or(Some(fallback))
 }
 
-fn styled_content_axis(ctx: &LayoutCtx<'_>, box_id: BoxId, horizontal: bool) -> Option<f32> {
+fn styled_padding_axis(ctx: &LayoutCtx<'_>, box_id: BoxId, horizontal: bool) -> Option<f32> {
     let style = ctx.boxes.style(box_id)?;
     let padding = resolved_padding(style, None);
     let border = resolved_border(style);
-    let (value, extra, border_extra) = if horizontal {
+    let (value, padding_extra, border_extra) = if horizontal {
         (
             absolute_length(style.width),
             padding.left + padding.right,
@@ -822,8 +813,12 @@ fn styled_content_axis(ctx: &LayoutCtx<'_>, box_id: BoxId, horizontal: bool) -> 
         )
     };
     let value = value?;
-    let border_box = to_border_box(value.max(0.0), extra + border_extra, style.box_sizing);
-    Some((border_box - extra - border_extra).max(0.0))
+    let border_box = to_border_box(
+        value.max(0.0),
+        padding_extra + border_extra,
+        style.box_sizing,
+    );
+    Some((border_box - border_extra).max(0.0))
 }
 
 fn adjust_overconstrained_axis(
@@ -992,21 +987,31 @@ fn shrink_replaced_inline(
     min_w: Option<f32>,
     (mut w, mut h): (f32, f32),
 ) -> (f32, f32) {
-    let authored_width = spec_w.is_some()
-        || (spec_h.is_some() && ratio.is_some())
-        || (meta.has_natural_size && !meta.is_form_control)
-        || authored_canvas_natural_size(style, meta);
-    if authored_width || space.writing_mode.is_vertical() {
+    if space.writing_mode.is_vertical() {
         return (w, h);
     }
     let margin = style
         .margin
         .map(|v| v.resolve(space.pct_inline).unwrap_or(0.0));
     let available = (space.available.inline - margin[1] - margin[3]).max(0.0);
-    if available <= 0.0 || w + extra_w <= available + 1e-4 {
+    let content_avail = (available - extra_w).max(0.0);
+    let no_natural_dims = meta.natural_width.is_none() && meta.natural_height.is_none();
+    if spec_w.is_none() && spec_h.is_none() && no_natural_dims {
+        if let (Some(r), true) = (ratio, content_avail > 0.0) {
+            let width = content_avail.max(min_w.unwrap_or(0.0));
+            let height = ratio_content_h_from_w(r, width, extra_w, extra_h, border_box);
+            return (width, height);
+        }
         return (w, h);
     }
-    let clamped = (available - extra_w).max(0.0).max(min_w.unwrap_or(0.0));
+    let shrinkable = !meta.has_natural_size
+        && !meta.is_form_control
+        && spec_w.is_none()
+        && !(spec_h.is_some() && ratio.is_some());
+    if !shrinkable || content_avail <= 0.0 || w + extra_w <= content_avail + 1e-4 {
+        return (w, h);
+    }
+    let clamped = content_avail.max(min_w.unwrap_or(0.0));
     if clamped >= w {
         return (w, h);
     }
@@ -1017,13 +1022,6 @@ fn shrink_replaced_inline(
         }
     }
     (w, h)
-}
-
-fn authored_canvas_natural_size(style: &BoxStyle, meta: &BoxMetadata) -> bool {
-    style.width.is_auto()
-        && style.height.is_auto()
-        && meta.natural_width == Some(DEFAULT_REPLACED_WIDTH)
-        && meta.natural_height == Some(DEFAULT_REPLACED_HEIGHT)
 }
 
 fn natural_replaced_size(

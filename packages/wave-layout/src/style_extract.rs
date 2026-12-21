@@ -23,13 +23,13 @@ use style::values::computed::length_percentage::Unpacked;
 use style::values::computed::table::CaptionSide as StyloCaptionSide;
 use style::values::computed::{
     AlignmentBaseline, AspectRatio, BaselineShift, Blend, BorderCollapse as StyloBorderCollapse,
-    BorderSideWidth, BorderStyle, BoxSizing as StyloBoxSizing, BreakBetween, BreakWithin, Clear,
-    Contain, Content, ContentItem, DirectionProperty, Display as StyloDisplay, FlexBasis,
-    FlexDirection as StyloFlexDirection, FlexWrap as StyloFlexWrap, Float, FontFamily, FontKerning,
-    FontStyle as StyloFontStyle, FontVariantLigatures, GridAutoFlow, GridLine as StyloGridLine,
-    GridTemplateAreas, GridTemplateComponent, Image, ImplicitGridTracks, Inset, Isolation, Length,
-    LengthPercentage, LineBreak as StyloLineBreak, LineClamp, LineHeight, ListStylePosition,
-    Margin, MaxSize, NonNegativeLengthOrNumber, Overflow as StyloOverflow,
+    BorderSideWidth, BorderStyle, BoxOrient, BoxSizing as StyloBoxSizing, BreakBetween,
+    BreakWithin, Clear, Contain, Content, ContentItem, DirectionProperty, Display as StyloDisplay,
+    FlexBasis, FlexDirection as StyloFlexDirection, FlexWrap as StyloFlexWrap, Float, FontFamily,
+    FontKerning, FontStyle as StyloFontStyle, FontVariantLigatures, GridAutoFlow,
+    GridLine as StyloGridLine, GridTemplateAreas, GridTemplateComponent, Image, ImplicitGridTracks,
+    Inset, Isolation, Length, LengthPercentage, LineBreak as StyloLineBreak, LineClamp, LineHeight,
+    ListStylePosition, Margin, MaxSize, NonNegativeLengthOrNumber, Overflow as StyloOverflow,
     OverflowWrap as StyloOverflowWrap, Perspective, PointerEvents, PositionProperty, Rotate, Scale,
     Size, TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextTransform,
     TextWrapMode, TrackList as StyloTrackList, TransformOperation, Translate, Visibility,
@@ -1501,6 +1501,15 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         NonNegativeLengthOrNumber::Length(length) => (length.px(), true),
     };
     let clamp = box_style.slow_clone_line_clamp();
+    let webkit_box = box_style.display.inside() == DisplayInside::WebkitBox;
+    let flex_dir = if webkit_box {
+        match cv.get_xul().slow_clone__moz_box_orient() {
+            BoxOrient::Vertical => FlexDirection::Column,
+            _ => FlexDirection::Row,
+        }
+    } else {
+        flex_direction(pos.flex_direction)
+    };
     let (font_families, generic_family) = font_families(&font.font_family);
     let transform_list_has = !box_style.transform.0.is_empty()
         || !matches!(box_style.translate, Translate::None)
@@ -1802,7 +1811,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         opacity: effects.opacity,
         flags,
         order: *cv.get_order(),
-        flex_direction: flex_direction(pos.flex_direction),
+        flex_direction: flex_dir,
         flex_wrap: flex_wrap(pos.flex_wrap),
         flex_grow: pos.flex_grow.0,
         flex_shrink: pos.flex_shrink.0,
@@ -2469,7 +2478,7 @@ fn calc_parts(
     (first - pct * LARGE, pct)
 }
 
-map_fn!(display_mode(display: StyloDisplay) -> DisplayMode; _ if display.is_list_item() => DisplayMode::ListItem, StyloDisplay::None => DisplayMode::None, StyloDisplay::Contents => DisplayMode::Contents, StyloDisplay::Block => DisplayMode::Block, StyloDisplay::Inline => DisplayMode::Inline, StyloDisplay::InlineBlock => DisplayMode::InlineBlock, StyloDisplay::Flex => DisplayMode::Flex, StyloDisplay::InlineFlex => DisplayMode::InlineFlex, StyloDisplay::Grid => DisplayMode::Grid, StyloDisplay::InlineGrid => DisplayMode::InlineGrid, StyloDisplay::Table => DisplayMode::Table, StyloDisplay::InlineTable => DisplayMode::InlineTable, StyloDisplay::TableRowGroup => DisplayMode::TableRowGroup, StyloDisplay::TableHeaderGroup => DisplayMode::TableHeaderGroup, StyloDisplay::TableFooterGroup => DisplayMode::TableFooterGroup, StyloDisplay::TableRow => DisplayMode::TableRow, StyloDisplay::TableCell => DisplayMode::TableCell, StyloDisplay::TableColumn => DisplayMode::TableColumn, StyloDisplay::TableColumnGroup => DisplayMode::TableColumnGroup, StyloDisplay::TableCaption => DisplayMode::TableCaption, StyloDisplay::FlowRoot => DisplayMode::FlowRoot, _ => display_fallback(display));
+map_fn!(display_mode(display: StyloDisplay) -> DisplayMode; _ if display.is_list_item() => DisplayMode::ListItem, StyloDisplay::None => DisplayMode::None, StyloDisplay::Contents => DisplayMode::Contents, StyloDisplay::Block => DisplayMode::Block, StyloDisplay::Inline => DisplayMode::Inline, StyloDisplay::InlineBlock => DisplayMode::InlineBlock, StyloDisplay::Flex => DisplayMode::Flex, StyloDisplay::InlineFlex => DisplayMode::InlineFlex, StyloDisplay::Grid => DisplayMode::Grid, StyloDisplay::InlineGrid => DisplayMode::InlineGrid, StyloDisplay::Table => DisplayMode::Table, StyloDisplay::InlineTable => DisplayMode::InlineTable, StyloDisplay::TableRowGroup => DisplayMode::TableRowGroup, StyloDisplay::TableHeaderGroup => DisplayMode::TableHeaderGroup, StyloDisplay::TableFooterGroup => DisplayMode::TableFooterGroup, StyloDisplay::TableRow => DisplayMode::TableRow, StyloDisplay::TableCell => DisplayMode::TableCell, StyloDisplay::TableColumn => DisplayMode::TableColumn, StyloDisplay::TableColumnGroup => DisplayMode::TableColumnGroup, StyloDisplay::TableCaption => DisplayMode::TableCaption, StyloDisplay::FlowRoot => DisplayMode::FlowRoot, StyloDisplay::WebkitBox => DisplayMode::Flex, StyloDisplay::WebkitInlineBox => DisplayMode::InlineFlex, _ => display_fallback(display));
 
 #[cold]
 fn display_fallback(display: StyloDisplay) -> DisplayMode {
@@ -2480,6 +2489,7 @@ fn display_fallback(display: StyloDisplay) -> DisplayMode {
             DisplayInside::Flex => DisplayMode::InlineFlex,
             DisplayInside::Grid => DisplayMode::InlineGrid,
             DisplayInside::Table => DisplayMode::InlineTable,
+            DisplayInside::WebkitBox => DisplayMode::InlineFlex,
             _ => DisplayMode::Inline,
         },
         _ => match display.inside() {
@@ -2488,6 +2498,7 @@ fn display_fallback(display: StyloDisplay) -> DisplayMode {
             DisplayInside::Flex => DisplayMode::Flex,
             DisplayInside::Grid => DisplayMode::Grid,
             DisplayInside::Table => DisplayMode::Table,
+            DisplayInside::WebkitBox => DisplayMode::Flex,
             _ => DisplayMode::Block,
         },
     }
@@ -2500,10 +2511,10 @@ map_fn!(box_sizing(value: StyloBoxSizing) -> BoxSizing; StyloBoxSizing::ContentB
 map_fn!(writing_mode(value: WritingModeProperty) -> WritingMode; WritingModeProperty::HorizontalTb => WritingMode::HorizontalTb, WritingModeProperty::VerticalRl => WritingMode::VerticalRl, WritingModeProperty::VerticalLr => WritingMode::VerticalLr, WritingModeProperty::SidewaysRl => WritingMode::SidewaysRl, WritingModeProperty::SidewaysLr => WritingMode::SidewaysLr);
 map_fn!(direction(value: DirectionProperty) -> Direction; DirectionProperty::Ltr => Direction::Ltr, DirectionProperty::Rtl => Direction::Rtl);
 
-map_fn!(size_value(value: &Size) -> LengthPctAuto; Size::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), Size::Auto | Size::Stretch | Size::WebkitFillAvailable => LengthPctAuto::Auto, Size::MinContent => LengthPctAuto::MinContent, Size::MaxContent => LengthPctAuto::MaxContent, Size::FitContent | Size::FitContentFunction(_) => LengthPctAuto::FitContent, Size::AnchorSizeFunction(_) | Size::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
-map_fn!(max_size_value(value: &MaxSize) -> LengthPctAuto; MaxSize::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), MaxSize::MinContent => LengthPctAuto::MinContent, MaxSize::MaxContent => LengthPctAuto::MaxContent, MaxSize::FitContent | MaxSize::FitContentFunction(_) => LengthPctAuto::FitContent, MaxSize::None | MaxSize::Stretch | MaxSize::WebkitFillAvailable | MaxSize::AnchorSizeFunction(_) | MaxSize::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
-map_fn!(margin_value(value: &Margin) -> LengthPctAuto; Margin::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Margin::Auto | Margin::AnchorSizeFunction(_) | Margin::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
-map_fn!(inset_value(value: &Inset) -> LengthPctAuto; Inset::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Inset::Auto | Inset::AnchorFunction(_) | Inset::AnchorSizeFunction(_) | Inset::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
+map_fn!(size_value(value: &Size) -> LengthPctAuto; Size::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), Size::Auto | Size::Stretch | Size::WebkitFillAvailable => LengthPctAuto::Auto, Size::MinContent => LengthPctAuto::MinContent, Size::MaxContent => LengthPctAuto::MaxContent, Size::FitContent | Size::FitContentFunction(_) => LengthPctAuto::FitContent, Size::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, size_value), Size::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
+map_fn!(max_size_value(value: &MaxSize) -> LengthPctAuto; MaxSize::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), MaxSize::MinContent => LengthPctAuto::MinContent, MaxSize::MaxContent => LengthPctAuto::MaxContent, MaxSize::FitContent | MaxSize::FitContentFunction(_) => LengthPctAuto::FitContent, MaxSize::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, max_size_value), MaxSize::None | MaxSize::Stretch | MaxSize::WebkitFillAvailable | MaxSize::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
+map_fn!(margin_value(value: &Margin) -> LengthPctAuto; Margin::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Margin::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, margin_value), Margin::Auto | Margin::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
+map_fn!(inset_value(value: &Inset) -> LengthPctAuto; Inset::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Inset::AnchorFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::Auto | Inset::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
 fn aspect_ratio(value: AspectRatio) -> Option<f32> {
     match value.ratio {
         PreferredRatio::Ratio(ratio) if !ratio.is_degenerate() => Some(ratio.0 .0 / ratio.1 .0),

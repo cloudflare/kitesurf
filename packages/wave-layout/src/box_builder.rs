@@ -23,10 +23,12 @@ use crate::box_tree::{
     BOX_FLAG_INLINE_DOM_DIRECT,
 };
 use crate::style_extract::{
-    extract_box_style, BoxStyle, ContentPiece, DisplayMode, FloatSide, LengthPctAuto,
-    ListStyleType, PositionKind, RareBoxStyle, VerticalAlign,
+    extract_box_style, BoxStyle, ContentPiece, DisplayMode, FlexDirection, FloatSide,
+    LengthPctAuto, ListStyleType, PositionKind, RareBoxStyle, VerticalAlign,
 };
 use crate::BoxId;
+use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
+use style::values::specified::box_::DisplayInside;
 
 const MAX_TABLE_SPAN: i64 = 1000;
 const CHECKBOX_SIZE: (f32, f32) = (14.0, 14.0);
@@ -348,6 +350,17 @@ impl Builder<'_> {
         self.build_children(node, style, kind);
         self.push_pseudo(node, PseudoElement::After);
         if kind == BoxKind::Inline && self.has_block_child(mark) {
+            if self.has_shadow_block_child(node, mark) {
+                let marker = self.alloc_anonymous_display(
+                    BoxKind::AnonymousBlock,
+                    style,
+                    DisplayMode::Block,
+                );
+                if let Some(marker_node) = self.tree.get_mut(marker) {
+                    marker_node.node_id = Some(node);
+                }
+                self.child_stack.insert(mark, marker);
+            }
             return;
         }
         if !(kind == BoxKind::TableRow && parent_kind == BoxKind::TableRow) {
@@ -461,7 +474,16 @@ impl Builder<'_> {
             if let Some(id) = self.tree.style_id_for_computed(key) {
                 return id;
             }
-            let id = self.tree.push_style(extract_box_style(computed));
+            let mut style = extract_box_style(computed);
+            let display = *computed.get_box().get_display();
+            if display.inside() == DisplayInside::WebkitBox {
+                style.display = DisplayMode::Flex;
+                style.flex_direction = match computed.get_xul().slow_clone__moz_box_orient() {
+                    BoxOrient::Vertical => FlexDirection::Column,
+                    _ => FlexDirection::Row,
+                };
+            }
+            let id = self.tree.push_style(style);
             self.tree.cache_computed_style(key, id);
             id
         }) {
@@ -483,22 +505,37 @@ impl Builder<'_> {
         if self.child_stack.len() == mark {
             return;
         }
-        match kind {
+        let children: Vec<BoxId> = self.child_stack[mark..].to_vec();
+        let out = self.normalize_vec(kind, children, style);
+        self.child_stack.truncate(mark);
+        self.child_stack.extend(out);
+    }
+
+    fn normalize_vec(&mut self, kind: BoxKind, children: Vec<BoxId>, style: StyleId) -> Vec<BoxId> {
+        if children.is_empty() {
+            return children;
+        }
+        let mut out = match kind {
             BoxKind::Table
             | BoxKind::TableRowGroup
             | BoxKind::TableHeaderGroup
-            | BoxKind::TableFooterGroup => self.fixup_table_children(mark, style, kind),
-            BoxKind::TableRow => self.fixup_row_children(mark, style),
-            BoxKind::TableColumnGroup => {}
-            _ => self.wrap_orphan_table_children(mark, style),
-        }
+            | BoxKind::TableFooterGroup => self.fixup_table_children(children, style, kind),
+            BoxKind::TableRow => self.fixup_row_children(children, style),
+            BoxKind::TableColumnGroup => children,
+            _ => self.wrap_orphan_table_children(children, style),
+        };
         if is_block_container(kind) {
-            self.wrap_mixed_children(mark, style);
+            out = self.wrap_mixed_children(out, style);
         }
+        out
     }
 
-    fn fixup_table_children(&mut self, mark: usize, style: StyleId, container: BoxKind) {
-        let children: Vec<BoxId> = self.child_stack[mark..].to_vec();
+    fn fixup_table_children(
+        &mut self,
+        children: Vec<BoxId>,
+        style: StyleId,
+        container: BoxKind,
+    ) -> Vec<BoxId> {
         let mut out = Vec::with_capacity(children.len());
         let mut i = 0usize;
         while i < children.len() {
@@ -536,8 +573,7 @@ impl Builder<'_> {
             }
             out.push(row);
         }
-        self.child_stack.truncate(mark);
-        self.child_stack.extend(out);
+        out
     }
 
     fn is_valid_table_child(&self, id: BoxId) -> bool {
@@ -564,15 +600,21 @@ impl Builder<'_> {
                 i += 1;
                 continue;
             }
+            let start = i;
+            while i < children.len()
+                && !matches!(self.box_kind(children[i]), Some(BoxKind::TableCell))
+            {
+                i += 1;
+            }
+            let run = &children[start..i];
+            if run.iter().all(|&id| self.is_ignorable_row_whitespace(id)) {
+                continue;
+            }
             let cell = self.alloc_anonymous(BoxKind::TableCell, style);
-            while i < children.len() {
-                let next = children[i];
-                if matches!(self.box_kind(next), Some(BoxKind::TableCell)) {
-                    break;
-                }
+            let mut normalized = self.wrap_mixed_children(run.to_vec(), style);
+            for next in normalized.drain(..) {
                 self.inline_invalid_replaced(next);
                 self.tree.append_child(cell, next);
-                i += 1;
             }
             out.push(cell);
         }
@@ -611,23 +653,20 @@ impl Builder<'_> {
         }
     }
 
-    fn fixup_row_children(&mut self, mark: usize, style: StyleId) {
-        let children: Vec<BoxId> = self.child_stack[mark..].to_vec();
+    fn fixup_row_children(&mut self, children: Vec<BoxId>, style: StyleId) -> Vec<BoxId> {
         let mut out = Vec::with_capacity(children.len());
         self.group_row_cells(&children, style, &mut out);
-        self.child_stack.truncate(mark);
-        self.child_stack.extend(out);
+        out
     }
 
-    fn wrap_orphan_table_children(&mut self, mark: usize, style: StyleId) {
-        let has_orphans = self.child_stack[mark..]
+    fn wrap_orphan_table_children(&mut self, children: Vec<BoxId>, style: StyleId) -> Vec<BoxId> {
+        let has_orphans = children
             .iter()
             .any(|&child| self.is_orphan_table_internal(child));
         if !has_orphans {
-            return;
+            return children;
         }
         let inline_parent = matches!(self.tree.style_by_id(style).display, DisplayMode::Inline);
-        let children: Vec<BoxId> = self.child_stack[mark..].to_vec();
         let mut out = Vec::with_capacity(children.len());
         let mut i = 0usize;
         while i < children.len() {
@@ -657,11 +696,14 @@ impl Builder<'_> {
             };
             let table = self.alloc_anonymous_display(BoxKind::Table, style, display);
             self.append_orphan_table_items(&children[start..i], table, style);
-            let wrapper = self.wrap_box(table, BoxKind::AnonymousTableWrapper, style);
-            out.push(wrapper);
+            if inline_parent {
+                out.push(table);
+            } else {
+                let wrapper = self.wrap_box(table, BoxKind::AnonymousTableWrapper, style);
+                out.push(wrapper);
+            }
         }
-        self.child_stack.truncate(mark);
-        self.child_stack.extend(out);
+        out
     }
 
     fn append_orphan_table_items(&mut self, items: &[BoxId], table: BoxId, style: StyleId) {
@@ -712,6 +754,18 @@ impl Builder<'_> {
         })
     }
 
+    fn is_ignorable_row_whitespace(&self, id: BoxId) -> bool {
+        if !self.is_ignorable_table_whitespace(id) {
+            return false;
+        }
+        self.tree.get(id).is_some_and(|node| {
+            self.tree
+                .style_by_id(node.style_id)
+                .white_space
+                .collapses_spaces()
+        })
+    }
+
     fn is_orphan_table_internal(&self, id: BoxId) -> bool {
         matches!(
             self.box_kind(id),
@@ -728,11 +782,10 @@ impl Builder<'_> {
         )
     }
 
-    fn wrap_mixed_children(&mut self, mark: usize, style: StyleId) {
+    fn wrap_mixed_children(&mut self, children: Vec<BoxId>, style: StyleId) -> Vec<BoxId> {
         let mut has_block = false;
         let mut has_inline = false;
-        for i in mark..self.child_stack.len() {
-            let child = self.child_stack[i];
+        for &child in &children {
             if self.box_is_oof(child) {
                 continue;
             }
@@ -746,32 +799,29 @@ impl Builder<'_> {
             }
         }
         if !(has_block && has_inline) {
-            return;
+            return children;
         }
-        let end = self.child_stack.len();
-        let mut read = mark;
-        let mut write = mark;
-        while read < end {
-            let child = self.child_stack[read];
+        let mut out = Vec::with_capacity(children.len());
+        let mut read = 0usize;
+        while read < children.len() {
+            let child = children[read];
             if self.box_is_oof(child) || !self.is_inline_level_box(child) {
-                self.child_stack[write] = child;
-                write += 1;
+                out.push(child);
                 read += 1;
                 continue;
             }
             let wrapper = self.alloc_anonymous(BoxKind::AnonymousBlock, style);
-            while read < end
-                && !self.box_is_oof(self.child_stack[read])
-                && self.is_inline_level_box(self.child_stack[read])
+            while read < children.len()
+                && !self.box_is_oof(children[read])
+                && self.is_inline_level_box(children[read])
             {
-                let inline_child = self.child_stack[read];
+                let inline_child = children[read];
                 self.tree.append_child(wrapper, inline_child);
                 read += 1;
             }
-            self.child_stack[write] = wrapper;
-            write += 1;
+            out.push(wrapper);
         }
-        self.child_stack.truncate(write);
+        out
     }
 
     fn is_inline_level_box(&self, id: BoxId) -> bool {
@@ -795,6 +845,38 @@ impl Builder<'_> {
         self.child_stack[mark..]
             .iter()
             .any(|&child| !self.box_is_oof(child) && !self.is_inline_level_box(child))
+    }
+
+    fn has_shadow_block_child(&self, node: NodeId, mark: usize) -> bool {
+        self.child_stack[mark..].iter().any(|&child| {
+            if self.box_is_oof(child) || self.is_inline_level_box(child) {
+                return false;
+            }
+            let Some(child_node) = self.tree.get(child).and_then(|n| n.node_id) else {
+                return false;
+            };
+            !self.is_light_descendant(node, child_node)
+        })
+    }
+
+    fn is_light_descendant(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let mut current = node;
+        for _ in 0..4096 {
+            if current == ancestor {
+                return true;
+            }
+            let Some(links) = self.doc.links(current) else {
+                return false;
+            };
+            if links.kind == NodeKind::ShadowRoot {
+                return false;
+            }
+            let Some(parent) = links.parent else {
+                return false;
+            };
+            current = parent;
+        }
+        false
     }
 
     fn has_generated_pseudo(&self, node: NodeId) -> bool {
@@ -1205,7 +1287,9 @@ fn is_replaced_tag(el: &ElementData) -> bool {
     )
 }
 
-const TEXT_FIELD_CHAR_EM: f32 = 0.48;
+const TEXT_FIELD_AVG_CHAR_EM: f32 = 0.5625;
+const TEXT_FIELD_WIDEST_CHAR_EM: f32 = 3.4375;
+const TEXT_FIELD_UA_EXTRA: f32 = 6.0;
 const TEXT_FIELD_INPUT_HEIGHT_EM: f32 = 1.3125;
 const TEXT_FIELD_LINE_HEIGHT_EM: f32 = 1.125;
 
@@ -1226,8 +1310,15 @@ fn parse_html_integer(value: Option<&str>, default: u32) -> u32 {
 }
 
 fn text_field_width(font_size: f32, chars: u32) -> f32 {
-    let width = font_size.max(0.0) * TEXT_FIELD_CHAR_EM * chars as f32;
-    width.is_finite().then_some(width.floor()).unwrap_or(0.0)
+    let size = font_size.max(0.0);
+    let average = (size * TEXT_FIELD_AVG_CHAR_EM).round();
+    let widest = (size * TEXT_FIELD_WIDEST_CHAR_EM).round();
+    let mut width = (average * chars as f32).ceil();
+    if widest > 0.0 {
+        width += widest - average;
+    }
+    let width = width + TEXT_FIELD_UA_EXTRA;
+    width.is_finite().then_some(width).unwrap_or(0.0)
 }
 
 fn text_input_intrinsic(doc: &Document, node: NodeId, font_size: f32) -> (f32, f32) {
@@ -2605,7 +2696,7 @@ mod tests {
         };
         let txt = meta_for(&tree, &doc, "txt");
         assert!(txt.is_form_control);
-        assert_eq!(dims("txt"), (Some(153.0), Some(21.0)));
+        assert_eq!(dims("txt"), (Some(232.0), Some(21.0)));
         assert_eq!(dims("box"), (Some(14.0), Some(14.0)));
         assert_eq!(dims("range"), (Some(129.0), Some(21.0)));
         assert_eq!(meta_for(&tree, &doc, "icon").aspect_ratio, Some(2.0));

@@ -530,6 +530,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .start
             .map_or(ro, |v| normalize(v, ro, item.row.span));
     }
+    let mut col_keep: Option<Vec<bool>> = None;
+    let mut row_keep: Option<Vec<bool>> = None;
     if let Some(keep) = collapsed_auto_fit(
         &style.grid_template_columns,
         co,
@@ -541,10 +543,11 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         apply_auto_fit_collapse(&keep, co, &mut oof, Axis::Columns);
         col_defs = col_defs
             .into_iter()
-            .zip(keep)
+            .zip(keep.iter().copied())
             .filter_map(|(t, kept)| kept.then_some(t))
             .collect();
         size.cols = max_end.max(co + col_defs.len()).clamp(1, MAX_TRACKS);
+        col_keep = Some(keep);
     }
     if let Some(keep) = collapsed_auto_fit(
         &style.grid_template_rows,
@@ -557,10 +560,11 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         apply_auto_fit_collapse(&keep, ro, &mut oof, Axis::Rows);
         row_defs = row_defs
             .into_iter()
-            .zip(keep)
+            .zip(keep.iter().copied())
             .filter_map(|(t, kept)| kept.then_some(t))
             .collect();
         size.rows = max_end.max(ro + row_defs.len()).clamp(1, MAX_TRACKS);
+        row_keep = Some(keep);
     }
     let col_auto_tracks = auto_tracks(style, Axis::Columns);
     let row_auto_tracks = auto_tracks(style, Axis::Rows);
@@ -658,12 +662,20 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         mode,
         dir,
     );
+    let (info_cpos, info_cols) = match &col_keep {
+        Some(keep) => expand_collapsed_tracks(&cols, &cpos, co, keep),
+        None => (cpos.clone(), cols.clone()),
+    };
+    let (info_rpos, info_rows) = match &row_keep {
+        Some(keep) => expand_collapsed_tracks(&rows, &rpos, ro, keep),
+        None => (rpos.clone(), rows.clone()),
+    };
     let index = ctx.fragments.push_grid_info(DetailedGridInfo {
-        col_positions: cpos.clone(),
-        col_sizes: cols.clone(),
+        col_positions: info_cpos,
+        col_sizes: info_cols,
         col_gutter: gap_c,
-        row_positions: rpos.clone(),
-        row_sizes: rows.clone(),
+        row_positions: info_rpos,
+        row_sizes: info_rows,
         row_gutter: final_gap_r,
     });
     let is_oof = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
@@ -1177,8 +1189,8 @@ fn resolve_axis(
         (Axis::Rows, Some(grid)) => (grid.row_start.as_ref(), grid.row_end.as_ref()),
         _ => (None, None),
     };
-    let a = axis_line(lines.0, named_start, names, count);
-    let b = axis_line(lines.1, named_end, names, count);
+    let a = axis_line(lines.0, named_start, names, count, true);
+    let b = axis_line(lines.1, named_end, names, count, false);
     let (start, span) = match (a, b) {
         (AxisLine::Line(x), AxisLine::Line(y)) if y > x => (Some(x), (y - x) as usize),
         (AxisLine::Line(x), AxisLine::Line(y)) if y < x => (Some(y), (x - y) as usize),
@@ -1208,6 +1220,7 @@ fn axis_line(
     named: Option<&NamedGridLine>,
     names: &[Vec<String>],
     count: usize,
+    is_start: bool,
 ) -> AxisLine {
     if let Some(named) = named {
         if named.is_span {
@@ -1216,6 +1229,19 @@ fn axis_line(
                 count,
                 name: Some(named.name.clone()),
             };
+        }
+        if named.line_num == 0 {
+            let start_name = format!("{}-start", named.name);
+            let end_name = format!("{}-end", named.name);
+            let has_line = |name: &str| names.iter().any(|list| list.iter().any(|n| n == name));
+            if has_line(&start_name) && has_line(&end_name) {
+                let target = if is_start { &start_name } else { &end_name };
+                let index = names
+                    .iter()
+                    .position(|list| list.iter().any(|n| n == target))
+                    .unwrap_or(count);
+                return AxisLine::Line(index as isize);
+            }
         }
         let occurrences: Vec<isize> = names
             .iter()
@@ -1421,6 +1447,22 @@ fn fixed_track_px(track: &TrackSize, basis: Option<f32>) -> Option<f32> {
         _ => None,
     }
 }
+fn auto_repeat_px(track: &TrackSize, basis: f32) -> Option<f32> {
+    match track {
+        TrackSize::Px(px) => Some((*px).max(0.0)),
+        TrackSize::Percent(pct) => Some((basis * pct).max(0.0)),
+        TrackSize::Calc { px, pct } => Some((px + basis * pct).max(0.0)),
+        TrackSize::MinMax(min, max) => {
+            let min_px = auto_repeat_px(min, basis);
+            match auto_repeat_px(max, basis) {
+                Some(max_px) => Some(max_px.max(min_px.unwrap_or(0.0))),
+                None => min_px,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn auto_repeat_count(
     repeated: &[TrackSize],
     before: &[TrackSize],
@@ -1438,12 +1480,12 @@ fn auto_repeat_count(
     let fixed = |tracks: &[TrackSize]| {
         tracks
             .iter()
-            .filter_map(|t| fixed_track_px(t, Some(basis)))
+            .filter_map(|t| auto_repeat_px(t, basis))
             .sum::<f32>()
     };
     let repeat_sum: f32 = repeated
         .iter()
-        .map(|t| fixed_track_px(t, Some(basis)).unwrap_or(0.0))
+        .map(|t| auto_repeat_px(t, basis).unwrap_or(0.0))
         .sum();
     if repeat_sum <= 0.0 {
         return 1;
@@ -1455,7 +1497,7 @@ fn auto_repeat_count(
     if denominator <= 0.0 {
         return 1;
     }
-    let numerator = basis - fixed_non_repeat - gap * fixed_count.saturating_sub(1) as f32;
+    let numerator = basis - fixed_non_repeat - gap * (fixed_count as f32 - 1.0);
     let raw = (numerator / denominator).max(0.0);
     let count = if round_up {
         raw.ceil() as usize
@@ -1825,7 +1867,7 @@ fn auto_def(
     let index = if grid_index < offset {
         grid_index
     } else {
-        grid_index.saturating_sub(explicit_defs)
+        grid_index.saturating_sub(offset.saturating_add(explicit_defs))
     };
     if auto.is_empty() {
         return &AUTO_TRACK;
@@ -3151,7 +3193,7 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, input: OofRouteInput<'_>) {
             area_i,
             area_b,
         );
-        let basis = Some(if child_mode.is_vertical() {
+        let basis = Some(if mode.is_vertical() {
             cb_rect.height
         } else {
             cb_rect.width
@@ -3355,6 +3397,36 @@ fn positions_aligned(
     }
     out
 }
+/// Reinsert collapsed auto-fit tracks as zero-sized tracks for computed-style reporting.
+fn expand_collapsed_tracks(
+    sizes: &[f32],
+    positions: &[f32],
+    offset: usize,
+    keep: &[bool],
+) -> (Vec<f32>, Vec<f32>) {
+    let kept = keep.iter().filter(|kept| **kept).count();
+    let prefix = offset.min(sizes.len());
+    let explicit_end = offset.saturating_add(kept).min(sizes.len());
+    let mut out_sizes = sizes[..prefix].to_vec();
+    let mut out_positions = positions[..prefix.min(positions.len())].to_vec();
+    let mut src = offset;
+    for &kept in keep {
+        if kept {
+            out_sizes.push(sizes.get(src).copied().unwrap_or(0.0));
+            out_positions.push(positions.get(src).copied().unwrap_or(0.0));
+            src += 1;
+            continue;
+        }
+        let next = positions.get(src).copied();
+        let end = positions.last().copied().unwrap_or(0.0) + sizes.last().copied().unwrap_or(0.0);
+        out_sizes.push(0.0);
+        out_positions.push(next.unwrap_or(end));
+    }
+    out_sizes.extend_from_slice(&sizes[explicit_end..]);
+    out_positions.extend_from_slice(&positions[explicit_end.min(positions.len())..]);
+    (out_positions, out_sizes)
+}
+
 fn collapsed_auto_fit(
     list: &GridTrackList,
     offset: usize,
@@ -4031,7 +4103,7 @@ mod tests {
         let item = child(&mut t, fit, BoxStyle::default());
         let (f, r) = layout(&t, fit, &space(800.0, 600.0));
         let g = info(&f, r);
-        assert_eq!(g.col_sizes.len(), 1);
+        assert_eq!(g.col_sizes, vec![400.0, 0.0, 0.0, 0.0]);
         close(find(&f, r, item).border_rect.width, 400.0);
     }
 
