@@ -5328,10 +5328,60 @@ impl Document {
             self.rebuild_dirty_shadow_styles();
             flat_tree::assign_all_dirty_slots(self);
         }
+        let mut animated_nodes: Vec<(NodeId, Option<ServoArc<style::properties::ComputedValues>>)> =
+            self.active_animation_nodes()
+                .into_iter()
+                .map(|node| (node, self.computed_style(node)))
+                .collect();
         let fixed_cb_snapshot = self.snapshot_fixed_cb_styles();
         let _live_value_guard = LiveInputValueGuard::enter();
         stylo_bridge::resolve_styles_at(self, now);
+        // Animation-only restyles skip layout damage, so sync box styles here.
+        for node in self.active_animation_nodes() {
+            if !animated_nodes.iter().any(|(id, _)| *id == node) {
+                animated_nodes.push((node, None));
+            }
+        }
+        for (node, old) in animated_nodes {
+            if !self.is_in_document(node) {
+                continue;
+            }
+            let new = self.computed_style(node);
+            let unchanged = old.as_ref().is_some_and(|o| {
+                new.as_ref().is_some_and(|n| {
+                    std::ptr::eq(&**o, &**n)
+                        || (o.get_box() == n.get_box()
+                            && o.get_position() == n.get_position()
+                            && o.get_margin() == n.get_margin()
+                            && o.get_padding() == n.get_padding()
+                            && o.get_border() == n.get_border())
+                })
+            });
+            if !unchanged {
+                self.mark_layout_dirty(node);
+            }
+        }
+        self.stylist.remove_unique_author_data_cache_entries();
         self.apply_fixed_cb_layout_damage(fixed_cb_snapshot);
+    }
+
+    fn active_animation_nodes(&self) -> Vec<NodeId> {
+        let sets = self.animations.sets.read();
+        let mut nodes = Vec::new();
+        for (key, set) in sets.iter() {
+            let active = set.needs_animation_ticks() || set.has_active_animation();
+            if !active {
+                continue;
+            }
+            let raw = key.node.id();
+            let Some(node) = u32::try_from(raw).ok().and_then(NodeId::from_raw) else {
+                continue;
+            };
+            if self.is_in_document(node) && !nodes.contains(&node) {
+                nodes.push(node);
+            }
+        }
+        nodes
     }
 
     fn has_dirty_shadow_roots(&self) -> bool {
