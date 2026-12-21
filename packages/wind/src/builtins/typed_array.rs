@@ -962,3 +962,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "typed_array/extra_tests.rs"]
+mod extra_tests;

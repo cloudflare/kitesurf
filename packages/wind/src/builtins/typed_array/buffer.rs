@@ -16,7 +16,7 @@ use crate::builtins::proxy::is_constructor_value;
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::typed_array_ops::data_view;
 use crate::builtins::typed_array_ops::TypedArrayKind as Kind;
-use crate::builtins::{FALSE, R, TRUE, arg, to_bool, with_roots};
+use crate::builtins::{FALSE, R, TRUE, arg, to_bool, to_num_with_host, with_roots};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
@@ -203,12 +203,26 @@ fn named_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str) -> Option<
         .and_then(|value| value.as_object())
 }
 
+/// ToIndex that keeps the full 2^53 - 1 range for buffer lengths.
+fn to_index_wide(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
+    const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
+    let number = to_num_with_host(vm, host, value)?;
+    if number.is_nan() {
+        return Ok(0);
+    }
+    let trunc = number.trunc();
+    if !(0.0..=MAX_INDEX).contains(&trunc) {
+        return Err(re("invalid integer index"));
+    }
+    Ok(trunc as u64)
+}
+
 fn max_option(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     options: Value,
-    len: u32,
-) -> R<Option<u32>> {
+    len: u64,
+) -> R<Option<u64>> {
     if !options.is_object() {
         return Ok(None);
     }
@@ -217,7 +231,7 @@ fn max_option(
     if value.is_undefined() {
         return Ok(None);
     }
-    let max = to_index(vm, host, value)?;
+    let max = to_index_wide(vm, host, value)?;
     if max < len {
         return Err(re("maxByteLength is too small"));
     }
@@ -233,11 +247,16 @@ pub(super) fn ab_ctor(
     let len = if args.is_empty() {
         0
     } else {
-        to_index(vm, host, arg(args, 0))?
+        to_index_wide(vm, host, arg(args, 0))?
     };
     let max = max_option(vm, host, arg(args, 1), len)?;
     let default = vm.intrinsics.array_buffer_proto;
     let proto = ctor_or_super_proto(vm, host, this, TAG_AB, default)?;
+    let len = u32::try_from(len).map_err(|_| re("ArrayBuffer allocation failed"))?;
+    let max = match max {
+        Some(max) => Some(u32::try_from(max).map_err(|_| re("ArrayBuffer allocation failed"))?),
+        None => None,
+    };
     let id = new_buffer(vm, len, max, false, Some(proto))?;
     Ok(Value::from_object(id))
 }
@@ -251,11 +270,18 @@ pub(super) fn sab_ctor(
     let len = if args.is_empty() {
         0
     } else {
-        to_index(vm, host, arg(args, 0))?
+        to_index_wide(vm, host, arg(args, 0))?
     };
     let max = max_option(vm, host, arg(args, 1), len)?;
     let default = named_proto(vm, host, "SharedArrayBuffer");
     let proto = ctor_or_super_proto(vm, host, this, TAG_SAB, default)?;
+    let len = u32::try_from(len).map_err(|_| re("SharedArrayBuffer allocation failed"))?;
+    let max = match max {
+        Some(max) => {
+            Some(u32::try_from(max).map_err(|_| re("SharedArrayBuffer allocation failed"))?)
+        }
+        None => None,
+    };
     let id = new_buffer(vm, len, max, true, Some(proto))?;
     Ok(Value::from_object(id))
 }
@@ -337,7 +363,7 @@ pub(super) fn ab_slice(
     if buffer_ref(vm, id)?.detached {
         return Err(te("detached ArrayBuffer"));
     }
-    let default = default_array_buffer_ctor(vm)?;
+    let default = default_buffer_ctor(vm, "ArrayBuffer")?;
     let species = array_buffer_species(vm, host, this, default)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
@@ -390,11 +416,11 @@ pub(super) fn ab_slice(
     })
 }
 
-fn default_array_buffer_ctor(vm: &mut Vm) -> R<Value> {
-    let atom = vm.atoms.intern("ArrayBuffer");
+fn default_buffer_ctor(vm: &mut Vm, name: &str) -> R<Value> {
+    let atom = vm.atoms.intern(name);
     vm.global_binding(atom)
         .map(|binding| binding.value)
-        .ok_or_else(|| te("missing ArrayBuffer constructor"))
+        .ok_or_else(|| te("missing buffer constructor"))
 }
 
 fn array_buffer_species(
@@ -572,11 +598,39 @@ pub(super) fn sab_slice(
     let total = buffer_ref(vm, id)?.bytes.len() as u32;
     let start = norm_rel(vm, host, arg(args, 0), total, 0)?;
     let end = norm_rel(vm, host, arg(args, 1), total, total)?.max(start);
-    let data = buffer_ref(vm, id)?;
-    let bytes = data.bytes[start as usize..end as usize].to_vec();
-    let proto = named_proto(vm, host, "SharedArrayBuffer");
-    let id = alloc_buffer_parts(vm, bytes, end - start, false, true, false, proto);
-    Ok(Value::from_object(id))
+    let new_len = end - start;
+    let default = default_buffer_ctor(vm, "SharedArrayBuffer")?;
+    let species = array_buffer_species(vm, host, this, default)?;
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        vm.root_temp(species);
+        let length_value = Value::from_number(f64::from(new_len));
+        let result = construct_value_inner(vm, host, species, &[length_value])?;
+        vm.root_temp(result);
+        if result.as_object() == Some(id) {
+            return Err(te("species returned the same SharedArrayBuffer"));
+        }
+        let new_id = result
+            .as_object()
+            .filter(|&id| vm.heap.kind_of(id) == ObjectKind::ArrayBuffer)
+            .ok_or_else(|| te("species constructor returned a non-SharedArrayBuffer"))?;
+        if !buffer_is_shared(vm, new_id) {
+            return Err(te("species returned a non-SharedArrayBuffer"));
+        }
+        let new_total = buffer_ref(vm, new_id)?.bytes.len() as u32;
+        if new_total < new_len {
+            return Err(te("species returned a SharedArrayBuffer that is too small"));
+        }
+        let copied = {
+            let data = buffer_ref(vm, id)?;
+            data.bytes[start as usize..end as usize].to_vec()
+        };
+        if !copied.is_empty() {
+            let data = buffer_mut(vm, new_id)?;
+            data.bytes[..copied.len()].copy_from_slice(&copied);
+        }
+        Ok(result)
+    })
 }
 
 pub(super) fn sab_grow(

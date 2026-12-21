@@ -16,7 +16,7 @@ use super::{DETACHED, callback_this, kind_name};
 use crate::atom::Atom;
 use crate::builtins::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES};
 use crate::builtins::typed_array_ops::{self, TypedArrayKind as Kind, TypedElement};
-use crate::builtins::{FALSE, R, TRUE, arg, array_len, sval, to_bool, to_text, with_roots};
+use crate::builtins::{FALSE, R, TRUE, arg, array_len, number_ops, sval, to_bool, to_text, with_roots};
 use crate::builtins::to_num_with_host;
 use crate::error::JsError;
 use crate::heap::{FLAG_CALLABLE, ObjectKind};
@@ -25,14 +25,7 @@ use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, construct_value_inner, get_element, get_property};
 
 pub(super) fn is_callable(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    matches!(
-        header.kind,
-        ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
-    ) || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
+    crate::builtins::proxy::is_callable_value(vm, value)
 }
 
 fn ta_from_buffer(
@@ -565,16 +558,15 @@ pub(super) fn ta_of(
 }
 
 fn set_source_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<u32> {
-    if let Some(id) = source.as_string() {
-        return Ok(vm.heap.strings.len(id));
+    if source.is_object() {
+        return source_length(vm, host, source);
     }
-    if !source.is_object() {
-        if source.is_nullish() {
-            return Err(te("source is null or undefined"));
-        }
-        return Ok(0);
-    }
-    source_length(vm, host, source)
+    // ToObject(source): primitive wrappers inherit length and indexed properties
+    // from Number.prototype, String.prototype, etc.
+    let atom = vm.atoms.intern("length");
+    let value = get_property(vm, host, source, atom)?;
+    let length = to_length(vm, host, value)?;
+    u32::try_from(length).map_err(|_| re("invalid typed array length"))
 }
 
 fn store_current(vm: &mut Vm, this: Value, index: u32, element: TypedElement) -> R<()> {
@@ -598,14 +590,17 @@ pub(super) fn ta_set(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    ta_checked_write(vm, this)?;
     let offset_value = arg(args, 1);
-    let offset = if offset_value.is_undefined() {
-        0
+    let offset_int = if offset_value.is_undefined() {
+        0.0
     } else {
-        to_index(vm, host, offset_value)?
+        let number = to_num_with_host(vm, host, offset_value)?;
+        number_ops::to_integer_or_infinity(number)
     };
-    let target = ta_checked(vm, this)?;
+    if offset_int < 0.0 {
+        return Err(re("offset is out of bounds"));
+    }
+    let target = ta_checked_write(vm, this)?;
     let source = arg(args, 0);
     if source.is_object()
         && let Ok(src_parts) = resolve_ta(vm, source)
@@ -617,12 +612,10 @@ pub(super) fn ta_set(
             return Err(te("cannot convert between BigInt and Number TypedArrays"));
         }
         let source_len = src_parts.view.length;
-        let end = offset
-            .checked_add(source_len)
-            .ok_or_else(|| re("source is too large"))?;
-        if end > target.view.length {
+        if offset_int + f64::from(source_len) > f64::from(target.view.length) {
             return Err(re("source is too large"));
         }
+        let offset = offset_int as u32;
         let raw = ta_elems(vm, &src_parts, 0, source_len)?;
         let elems = convert_elems(src_parts.kind, target.kind, raw)?;
         ta_store(vm, &target, offset, &elems)?;
@@ -631,14 +624,11 @@ pub(super) fn ta_set(
     if source.is_nullish() {
         return Err(te("source is null or undefined"));
     }
-    let target_len = target.view.length;
     let source_len = set_source_length(vm, host, source)?;
-    let end = offset
-        .checked_add(source_len)
-        .ok_or_else(|| re("source is too large"))?;
-    if end > target_len {
+    if offset_int + f64::from(source_len) > f64::from(target.view.length) {
         return Err(re("source is too large"));
     }
+    let offset = offset_int as u32;
     for index in 0..source_len {
         let key = Value::from_number(f64::from(index));
         let value = get_element(vm, host, source, key)?;
