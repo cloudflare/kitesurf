@@ -764,19 +764,26 @@ impl LayoutEngine {
 
     /// All hit-test results at a viewport point, topmost first.
     pub fn hit_test_stack(&self, hit_point: PhysicalPoint) -> Vec<query::HitTestResult> {
-        let mut hits = query::hit_test_stack(&self.fragments, hit_point, &self.scroll);
-        for hit in &mut hits {
+        self.hit_candidates(hit_point).collect()
+    }
+
+    /// The caller can reject a clipped hit and keep searching without
+    /// testing geometry behind the first accepted candidate.
+    pub fn hit_candidates(
+        &self,
+        hit_point: PhysicalPoint,
+    ) -> impl Iterator<Item = query::HitTestResult> + '_ {
+        query::hit_candidates(&self.fragments, hit_point, &self.scroll).map(|mut hit| {
             let Some(fragment) = self.fragments.get(hit.fragment_id) else {
-                continue;
+                return hit;
             };
-            if !matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
-                continue;
+            if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
+                if let Some(node) = self.evicted_inline_hit_node(fragment.box_id) {
+                    hit.node_id = Some(node);
+                }
             }
-            if let Some(node) = self.evicted_inline_hit_node(fragment.box_id) {
-                hit.node_id = Some(node);
-            }
-        }
-        hits
+            hit
+        })
     }
 
     fn evicted_inline_hit_node(&self, box_id: BoxId) -> Option<NodeId> {

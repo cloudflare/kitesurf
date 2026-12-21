@@ -113,22 +113,13 @@ fn hits_in_fragment(
     frag_id: FragmentId,
     hit_point: PhysicalPoint,
     scroll: &ScrollState,
-) -> Vec<HitTestResult> {
-    let Some(fragment) = tree.get(frag_id) else {
-        return Vec::new();
-    };
+) -> Option<(Option<HitTestResult>, HitTestResult)> {
+    let fragment = tree.get(frag_id)?;
     if fragment.visibility_hidden() || fragment.pointer_events_none() {
-        return Vec::new();
+        return None;
     }
-    if !point_in_clipping_ancestors(tree, frag_id, hit_point, scroll) {
-        return Vec::new();
-    }
-    let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
-        return Vec::new();
-    };
-    let Some(inv) = mat_invert(matrix) else {
-        return Vec::new();
-    };
+    let matrix = fragment_to_viewport(tree, frag_id, Some(scroll))?;
+    let inv = mat_invert(matrix)?;
     let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
     let local_point = crate::query::point(lx, ly);
     let local = rect(
@@ -137,24 +128,17 @@ fn hits_in_fragment(
         fragment.border_rect.width,
         fragment.border_rect.height,
     );
-    if !rect_contains(local, local_point) {
-        return Vec::new();
-    }
-    let mut hits = Vec::new();
-    if let Some(inline) = inline_hit_at(tree, frag_id, fragment, local_point) {
-        hits.push(inline);
+    if !rect_contains(local, local_point)
+        || !point_in_clipping_ancestors(tree, frag_id, hit_point, scroll)
+    {
+        return None;
     }
     let base = HitTestResult {
         fragment_id: frag_id,
         node_id: fragment.node_id,
     };
-    if hits
-        .last()
-        .is_none_or(|hit| hit.node_id != base.node_id || hit.fragment_id != base.fragment_id)
-    {
-        hits.push(base);
-    }
-    hits
+    let inline = inline_hit_at(tree, frag_id, fragment, local_point).filter(|hit| *hit != base);
+    Some((inline, base))
 }
 
 #[derive(Default)]
@@ -262,16 +246,23 @@ pub fn hit_test_stack(
     hit_point: PhysicalPoint,
     scroll: &ScrollState,
 ) -> Vec<HitTestResult> {
-    let Some(root) = tree.root() else {
-        return Vec::new();
-    };
+    hit_candidates(tree, hit_point, scroll).collect()
+}
+
+pub(crate) fn hit_candidates<'a>(
+    tree: &'a FragmentTree,
+    hit_point: PhysicalPoint,
+    scroll: &'a ScrollState,
+) -> impl Iterator<Item = HitTestResult> + 'a {
     let mut order = Vec::new();
-    collect_hit_order(tree, root, &mut order);
-    let mut hits = Vec::new();
-    for &frag_id in order.iter().rev() {
-        hits.extend(hits_in_fragment(tree, frag_id, hit_point, scroll));
+    if let Some(root) = tree.root() {
+        collect_hit_order(tree, root, &mut order);
     }
-    hits
+    order
+        .into_iter()
+        .rev()
+        .filter_map(move |id| hits_in_fragment(tree, id, hit_point, scroll))
+        .flat_map(|(inline, base)| inline.into_iter().chain([base]))
 }
 
 fn glyph_groups(
