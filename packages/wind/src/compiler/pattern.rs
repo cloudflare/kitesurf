@@ -16,7 +16,8 @@ use crate::parser::PError as JsError;
 use crate::error::Span;
 use crate::parser::ast::*;
 
-struct IterState {
+#[derive(Clone, Copy)]
+pub(super) struct IterState {
     iter: u8,
     next: u8,
     done: u8,
@@ -175,6 +176,7 @@ impl<'a> Compiler<'a> {
         handler: (u8, usize, usize, usize),
         span: Span,
     ) -> Result<(), JsError> {
+        self.ctx_mut().yield_cleanups.pop();
         let (catch_reg, try_start, try_end, handler_label) = handler;
         self.bind_label(try_end);
         self.ctx_mut().handlers_pending.push(PendingHandler {
@@ -212,7 +214,9 @@ impl<'a> Compiler<'a> {
         let next_atom = self.atoms.intern("next");
         self.get_prop_ic(next, iter, next_atom, span)?;
         self.free_temps(mark);
-        Ok(IterState { iter, next, done })
+        let state = IterState { iter, next, done };
+        self.push_yield_cleanup(super::stmt::YieldCleanup::Iterator(state));
+        Ok(state)
     }
 
     fn emit_iter_step(&mut self, iter: &IterState, val_reg: u8, span: Span) -> Result<(), JsError> {
@@ -258,9 +262,12 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_iter_close(&mut self, iter: &IterState, span: Span) -> Result<(), JsError> {
+    pub(super) fn emit_iter_close(&mut self, iter: &IterState, span: Span) -> Result<(), JsError> {
         let skip = self.new_label();
         self.emit_jmp_if_true_label(iter.done, skip, span);
+        // A return injected at a yield still lies inside the pattern's exception guard.
+        // A throwing close must not make that guard call return a second time.
+        self.emit_bool(true, iter.done, span);
         let mark = self.temp_mark();
         let return_atom = self.atoms.intern("return");
         let ret = self.alloc_temp(span)?;
@@ -271,7 +278,6 @@ impl<'a> Compiler<'a> {
         self.call0_into(ret, iter.iter, result, span)?;
         self.emit_check_object(result, span)?;
         self.bind_label(skip_call);
-        self.emit_bool(true, iter.done, span);
         self.free_temps(mark);
         self.bind_label(skip);
         Ok(())

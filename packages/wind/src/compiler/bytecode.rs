@@ -189,6 +189,9 @@ impl BinaryConstOp {
     }
 }
 
+// Yield and YieldStar reserve the high byte above the destination register.
+// A return resumes one word past the normal jump to enter cleanup code.
+pub(crate) const YIELD_RETURN_PATH: u16 = 1 << 8;
 pub(crate) const WIDE_SLOT_BASE: u16 = 256;
 
 /// Cold/extended sub-opcodes dispatched through `Opcode::Ext`.

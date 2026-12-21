@@ -40,6 +40,12 @@ const STATE_RETURN: i32 = 1;
 const STATE_THROW: i32 = 2;
 const STATE_JUMP_BASE: i32 = 3;
 
+#[derive(Clone, Copy)]
+pub(super) enum YieldCleanup {
+    Iterator(super::pattern::IterState),
+    Finally { state: u8, value: u8, label: usize },
+}
+
 struct FinalizerFrame {
     state_reg: u8,
     value_reg: u8,
@@ -80,6 +86,70 @@ fn stmt_terminates(a: &AstArena, s: StmtId) -> bool {
 }
 
 impl<'a> Compiler<'a> {
+    pub(super) fn push_yield_cleanup(&mut self, cleanup: YieldCleanup) {
+        let flags = self.ctx().flags;
+        if flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC) == ChunkFlags::GENERATOR {
+            self.ctx_mut().yield_cleanups.push(cleanup);
+        }
+    }
+
+    fn push_finalizer(&mut self, ctx: &mut Ctx, state: u8, value: u8, label: usize) {
+        self.push_yield_cleanup(YieldCleanup::Finally {
+            state,
+            value,
+            label,
+        });
+        ctx.finalizers.push(FinalizerFrame {
+            state_reg: state,
+            value_reg: value,
+            finally_label: label,
+            break_base: self.ctx().break_stack.len(),
+            jumps: Vec::new(),
+        });
+    }
+
+    fn pop_finalizer(&mut self, ctx: &mut Ctx) -> Option<FinalizerFrame> {
+        self.ctx_mut().yield_cleanups.pop();
+        ctx.finalizers.pop()
+    }
+
+    pub(super) fn emit_yield_with_cleanup(&mut self, op: ExtOp, dst: u8, src: u8, span: Span) -> R {
+        if self.ctx().yield_cleanups.is_empty() {
+            self.emit_ext(op, u16::from(dst), u32::from(src), span);
+            return Ok(());
+        }
+
+        // Normal resumption jumps over the return path. An injected return uses
+        // the source temporary so a suspended assignment never writes its target.
+        let normal = self.new_label();
+        self.emit_ext(op, u16::from(src) | YIELD_RETURN_PATH, u32::from(src), span);
+        self.emit_jmp_label(normal, span);
+        self.emit_yield_return(src, span)?;
+        self.bind_label(normal);
+        self.emit_mov(dst, src, span);
+        Ok(())
+    }
+
+    fn emit_yield_return(&mut self, src: u8, span: Span) -> R {
+        for index in (0..self.ctx().yield_cleanups.len()).rev() {
+            match self.ctx().yield_cleanups[index] {
+                YieldCleanup::Iterator(iter) => self.emit_iter_close(&iter, span)?,
+                YieldCleanup::Finally {
+                    state,
+                    value,
+                    label,
+                } => {
+                    self.emit_mov(value, src, span);
+                    self.emit_number(state, f64::from(STATE_RETURN), span)?;
+                    self.emit_jmp_label(label, span);
+                    return Ok(());
+                }
+            }
+        }
+        self.emit_abx(Opcode::Return, src, 0, span);
+        Ok(())
+    }
+
     pub(crate) fn compile_statements(&mut self, stmts: &[StmtId]) -> Result<(), JsError> {
         self.ensure_annex_b_arguments(stmts)?;
         let mut ctx = Ctx::default();
@@ -717,13 +787,7 @@ impl<'a> Compiler<'a> {
             Some(_) => self.alloc_hidden_local(span)?,
             None => throw_reg,
         };
-        ctx.finalizers.push(FinalizerFrame {
-            state_reg,
-            value_reg,
-            finally_label,
-            break_base: self.ctx().break_stack.len(),
-            jumps: Vec::new(),
-        });
+        self.push_finalizer(ctx, state_reg, value_reg, finally_label);
         self.ctx_mut().handlers_pending.push(PendingHandler {
             try_start,
             try_end,
@@ -755,7 +819,7 @@ impl<'a> Compiler<'a> {
         self.emit_mov(value_reg, throw_reg, span);
         self.emit_number(state_reg, f64::from(STATE_THROW), span)?;
         self.emit_jmp_label(finally_label, span);
-        let frame = ctx.finalizers.pop().expect("finalizer frame");
+        let frame = self.pop_finalizer(ctx).expect("finalizer frame");
         self.bind_label(finally_label);
         self.compile_stmt_with(finalizer, ctx)?;
         let mark = self.temp_mark();

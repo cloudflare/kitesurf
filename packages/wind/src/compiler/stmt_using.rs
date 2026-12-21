@@ -210,14 +210,7 @@ impl<'a> Compiler<'a> {
         let try_end = self.new_label();
         let trap_label = self.new_label();
         let finally_label = self.new_label();
-        let break_base = self.ctx().break_stack.len();
-        ctx.finalizers.push(FinalizerFrame {
-            state_reg,
-            value_reg,
-            finally_label,
-            break_base,
-            jumps: Vec::new(),
-        });
+        self.push_finalizer(ctx, state_reg, value_reg, finally_label);
         self.ctx_mut().handlers_pending.push(PendingHandler {
             try_start,
             try_end,
@@ -238,7 +231,7 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn finish_using_scope(&mut self, ctx: &mut Ctx, enter: UsingEnter, span: Span) -> R {
-        let frame = ctx.finalizers.pop().ok_or_else(|| {
+        let frame = self.pop_finalizer(ctx).ok_or_else(|| {
             JsError::new(
                 crate::error::ErrorKind::InternalError,
                 "missing using finalizer frame",

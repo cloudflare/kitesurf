@@ -814,7 +814,7 @@ fn run_ext(
                 host,
                 value,
                 dest,
-                args.reg0(),
+                args.arg0,
                 op == ExtOp::YieldStar,
                 instr_pc,
             )

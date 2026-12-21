@@ -160,14 +160,7 @@ impl<'a> Compiler<'a> {
         let try_end = self.new_label();
         let trap_label = self.new_label();
         let finally_label = self.new_label();
-        let break_base = self.ctx().break_stack.len();
-        ctx.finalizers.push(FinalizerFrame {
-            state_reg,
-            value_reg,
-            finally_label,
-            break_base,
-            jumps: Vec::new(),
-        });
+        self.push_finalizer(ctx, state_reg, value_reg, finally_label);
         self.ctx_mut().handlers_pending.push(PendingHandler {
             try_start,
             try_end,
@@ -213,7 +206,7 @@ impl<'a> Compiler<'a> {
         let assigned = self.assign_for_of_head(left, val, span, ctx);
         self.free_temps(iter_mark);
         if let Err(err) = assigned {
-            ctx.finalizers.pop();
+            self.pop_finalizer(ctx);
             return Err(err);
         }
         self.ctx_mut()
@@ -222,7 +215,7 @@ impl<'a> Compiler<'a> {
         let body_result = self.compile_for_body_with_using(ctx, body, using.take(), span);
         self.ctx_mut().break_stack.pop();
         if let Err(err) = body_result {
-            ctx.finalizers.pop();
+            self.pop_finalizer(ctx);
             return Err(err);
         }
         self.bind_label(cont_label);
@@ -239,7 +232,7 @@ impl<'a> Compiler<'a> {
         self.emit_number(state_reg, f64::from(STATE_THROW), span)?;
         self.emit_jmp_label(finally_label, span);
 
-        let frame = ctx.finalizers.pop().expect("for-of finalizer frame");
+        let frame = self.pop_finalizer(ctx).expect("for-of finalizer frame");
         self.bind_label(finally_label);
         let skip_close = self.new_label();
         self.emit_jmp_if_true_label(exhausted, skip_close, span);

@@ -278,6 +278,7 @@ impl<'a> SinglePass<'a> {
             upvalues: Vec::new(),
             upvalue_cache: Vec::new(),
             handlers_pending: Vec::new(),
+            yield_cleanups: Vec::new(),
             child_chunks: Vec::new(),
             labels: SmallVec::new(),
             fixups: SmallVec::new(),
