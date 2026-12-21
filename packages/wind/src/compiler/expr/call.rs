@@ -644,15 +644,18 @@ mod tests {
     }
 
     #[test]
-    fn wide_locals_eval_scope_does_not_alias_register_zero() {
+    fn wide_locals_eval_captures_the_caller_slot() {
         let mut source = String::from("var v299 = 42; (() => {");
         for index in 0..300 {
             source.push_str(&format!("let v{index} = {index};"));
         }
-        source.push_str("return eval('v299'); })()");
+        source.push_str(
+            "const read = eval('() => v299'); const before = eval('v299'); \
+             eval('v299 += v1'); return [before, v299, read(), v0]; })().concat(v299).join()",
+        );
         assert_eq!(
             eval_fresh(&source).expect("wide local eval descriptor"),
-            "42"
+            "299,300,300,0,42"
         );
     }
 

@@ -401,14 +401,11 @@ fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
         .is_some_and(|native| vm.atoms.resolve(native.name) == Some("eval"))
 }
 
-fn eval_scope_bindings(vm: &mut Vm, chunk: ChunkId) -> (bool, bool, u32, Vec<(Atom, u8, u8)>) {
-    let consts: Vec<Value> = vm
-        .chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .map(|body| body.consts.clone())
-        .unwrap_or_default();
-    let text = consts.iter().find_map(|value| {
+fn eval_scope_bindings(vm: &mut Vm, chunk: ChunkId) -> (bool, bool, u32, Vec<(Atom, u16, u8)>) {
+    let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
+        return (false, false, 0, Vec::new());
+    };
+    let text = body.consts.iter().find_map(|value| {
         let id = value.as_string()?;
         let text = vm.heap.strings.to_rust_string_lossy(id);
         text.starts_with(EVAL_SCOPE_MARKER).then_some(text)
@@ -433,9 +430,12 @@ fn eval_scope_bindings(vm: &mut Vm, chunk: ChunkId) -> (bool, bool, u32, Vec<(At
         else {
             continue;
         };
-        let Ok(slot) = slot.parse::<u8>() else {
+        let Ok(slot) = slot.parse::<u16>() else {
             continue;
         };
+        if slot >= body.max_regs {
+            continue;
+        }
         let kind = match tag {
             "v" => 0,
             "f" => 2,
@@ -507,7 +507,7 @@ const PARAM_OLD: &str = "\u{1}ks-param-old";
 const PARAM_NEW: &str = "\u{1}ks-param-new";
 const PARAM_END: &str = "\u{1}ks-param-end";
 #[rustfmt::skip]
-fn record_param_remap(vm: &mut Vm, frame_index: usize, old_slot: u8, new_slot: u8, end: u32) {
+fn record_param_remap(vm: &mut Vm, frame_index: usize, old_slot: u16, new_slot: u8, end: u32) {
     let Some(scope) = ensure_dynamic_scope(vm, frame_index) else { return; };
     for (name, value) in [(PARAM_OLD, old_slot as i32), (PARAM_NEW, new_slot as i32), (PARAM_END, end as i32)] {
         let atom = vm.atoms.intern(name);
@@ -737,7 +737,7 @@ pub(super) fn direct_eval(
                     continue;
                 }
                 if let Some(slot) = add_dynamic_binding(vm, env_index, atom) {
-                    bindings.push((atom, slot, 0));
+                    bindings.push((atom, u16::from(slot), 0));
                     if atom == args_atom {
                         args_new = Some(slot);
                     }
