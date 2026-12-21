@@ -405,6 +405,17 @@ pub trait PaintSink {
     fn draw_image_ref(&mut self, rect: PhysicalRect, image_hash: u64) {
         let _ = (rect, image_hash);
     }
+    /// Fill `area` with `image_hash` drawn into `tile` and repeated on that tile's grid.
+    /// Return false when the sink cannot repeat an image in one draw, so the caller draws tiles.
+    fn fill_image_repeat(
+        &mut self,
+        area: PhysicalRect,
+        tile: PhysicalRect,
+        image_hash: u64,
+    ) -> bool {
+        let _ = (area, tile, image_hash);
+        false
+    }
     fn draw_svg_node(&mut self, _node: NodeId, _rect: PhysicalRect) -> bool {
         false
     }
