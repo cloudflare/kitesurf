@@ -1382,6 +1382,66 @@ fn paint_contour_shadow<S: PaintSink>(
     sink.fill_path(&path, shadow.color);
 }
 
+fn spread_shadow_radii(
+    radii: [CornerRadius; 4],
+    bounds: PhysicalRect,
+    spread: f32,
+) -> [CornerRadius; 4] {
+    let width = non_negative(bounds.width);
+    let height = non_negative(bounds.height);
+    let spread = if spread.is_finite() {
+        f64::from(spread)
+    } else {
+        0.0
+    };
+    radii.map(|r| {
+        let rx = non_negative(r.rx);
+        let ry = non_negative(r.ry);
+        if rx <= 0.0 || ry <= 0.0 {
+            return CornerRadius::ZERO;
+        }
+        let coverage = (2.0 * rx / width).min(2.0 * ry / height);
+        let coverage = if coverage.is_finite() { coverage } else { 0.0 };
+        let adjust = |value: f64| -> f64 {
+            if spread < 0.0 {
+                (value + spread).max(0.0)
+            } else if value < spread && coverage <= 1.0 {
+                value + spread * (1.0 - (1.0 - value / spread).powi(3) * (1.0 - coverage.powi(3)))
+            } else {
+                value + spread
+            }
+        };
+        CornerRadius::new(adjust(rx) as f32, adjust(ry) as f32)
+    })
+}
+
+fn paint_round_outset_shadow<S: PaintSink>(
+    sink: &mut S,
+    bounds: PhysicalRect,
+    radii: [CornerRadius; 4],
+    shadow: &BoxShadowParams,
+) {
+    let offset = offset_rect(bounds, shadow.offset_x, shadow.offset_y);
+    let shadow_rect = inset_rect(offset, -shadow.spread_radius);
+    if shadow_rect.width <= 0.0 || shadow_rect.height <= 0.0 {
+        return;
+    }
+    let adjusted = spread_shadow_radii(radii, bounds, shadow.spread_radius);
+    let path = build_contour_path_elliptical(shadow_rect, adjusted, CornerShape::Round);
+    let x0 = bounds.x.min(shadow_rect.x);
+    let y0 = bounds.y.min(shadow_rect.y);
+    let x1 = (bounds.x + bounds.width).max(shadow_rect.x + shadow_rect.width);
+    let y1 = (bounds.y + bounds.height).max(shadow_rect.y + shadow_rect.height);
+    let area_rect = rect(x0, y0, x1 - x0, y1 - y0);
+    let mut area =
+        build_contour_path_elliptical(area_rect, [CornerRadius::ZERO; 4], CornerShape::Round);
+    let hole = build_contour_path_elliptical(bounds, radii, CornerShape::Round);
+    area.extend(hole.reverse_subpaths().elements().iter().copied());
+    sink.push_clip(ClipShape::Path(area));
+    sink.fill_path(&path, shadow.color);
+    sink.pop_clip();
+}
+
 /// Paint box shadows bottommost first, preserving CSS list ordering.
 pub fn paint_box_shadows<S: PaintSink>(
     sink: &mut S,
@@ -1392,6 +1452,21 @@ pub fn paint_box_shadows<S: PaintSink>(
 ) {
     for shadow in shadows.iter().rev() {
         if shadow.color.is_transparent() {
+            continue;
+        }
+        if shadow.blur_radius <= 0.0 && !shadow.inset && shape == CornerShape::Round {
+            let elliptical = shadow.radii_xy.map_or_else(
+                || radii.map(CornerRadius::circular),
+                |xy| {
+                    [
+                        CornerRadius::new(xy[0], xy[1]),
+                        CornerRadius::new(xy[2], xy[3]),
+                        CornerRadius::new(xy[4], xy[5]),
+                        CornerRadius::new(xy[6], xy[7]),
+                    ]
+                },
+            );
+            paint_round_outset_shadow(sink, bounds, elliptical, shadow);
             continue;
         }
         if shadow.blur_radius <= 0.0 && shape != CornerShape::Round {
