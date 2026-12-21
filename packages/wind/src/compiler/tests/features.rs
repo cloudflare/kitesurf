@@ -69,6 +69,18 @@ fn count_op(body: &ChunkBody, op: Opcode) -> usize {
 }
 
 #[test]
+fn script_hoists_the_last_declaration_of_each_function() {
+    let source = r#"
+        var before = f() + g();
+        function f() { return 1; }
+        function g() { return 2; }
+        function \u0066() { return 3; }
+        [before, f(), g()].join(',');
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "5,3,2");
+}
+
+#[test]
 fn destination_driven_assignment_emits_zero_movs() {
     let (chunks, atoms) = compile_chunks("function f(a, b, x) { x = a + b; }");
     let f = body_named(&chunks, &atoms, "f");
