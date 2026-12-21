@@ -788,6 +788,15 @@ pub fn own_enumerable_keys(
         return Ok(out);
     }
     let mut keys: Vec<Value> = Vec::new();
+    // Typed array elements live outside the element storage walked below, and an index past
+    // a shrunken or detached buffer no longer names a property.
+    let typed_length = typed_view(vm, id).map_or(0, |view| view.length);
+    for index in 0..typed_length {
+        if is_integer_indexed(vm, id) && typed_numeric_index_valid(vm, id, f64::from(index)) {
+            let text = vm.heap.strings.intern_latin1(index.to_string().as_bytes());
+            keys.push(Value::from_string(text));
+        }
+    }
     let element_length = array_length(vm, id);
     for index in 0..element_length {
         let Some(elements_id) = header.elements else {
