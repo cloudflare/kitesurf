@@ -662,3 +662,56 @@ fn typed_array_integrity_and_reflect_prevent_extensions() {
         .expect_err("expected error");
     assert_eq!(error.kind, crate::error::ErrorKind::TypeError);
 }
+
+#[test]
+fn array_length_define_property_order() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "(function(){try{Object.defineProperty([],'length',{value:-1,configurable:true});return 'none'}catch(e){return e.name}})()",
+            "RangeError",
+        ),
+        (
+            "(function(){try{Object.defineProperty([],'length',{value:NaN,enumerable:true});return 'none'}catch(e){return e.name}})()",
+            "RangeError",
+        ),
+        (
+            "(function(){try{Object.defineProperty({},'length',{value:-1,configurable:true});return 'none'}catch(e){return e.name}})()",
+            "none",
+        ),
+        (
+            "(function(){var calls=0;var value={valueOf:function(){calls++;return -1}};var r;try{Object.defineProperty([],'length',{value:value,configurable:true});r='none'}catch(e){r=e.name}return r+'|'+calls})()",
+            "RangeError|2",
+        ),
+        (
+            "(function(){var calls=0;var value={valueOf:function(){calls++;return 0}};var a=[1,2];Object.defineProperty(a,'length',{value:value});return a.length+'|'+calls})()",
+            "0|2",
+        ),
+        (
+            "(function(){var a=[1,2];var calls=0;var length={valueOf:function(){calls++;if(calls===2)Object.defineProperty(a,'length',{writable:false});return a.length}};var r;try{Object.defineProperty(a,'length',{value:length,writable:true});r='none'}catch(e){r=e.name}return r+'|'+calls+'|'+a.length+'|'+Object.getOwnPropertyDescriptor(a,'length').writable})()",
+            "TypeError|2|2|false",
+        ),
+        (
+            "(function(){var a=[];Object.defineProperty(a,'length',{value:0,writable:false});var c=0;var conv={valueOf:function(){c++;return 0}};Object.defineProperty(a,'length',{value:conv});Object.defineProperty(a,'length',{value:conv});return a.length+'|'+c})()",
+            "0|4",
+        ),
+        (
+            "(function(){var a=[];Object.defineProperty(a,'length',{value:0,writable:false});Object.defineProperty(a,'length',{value:''});return a.length+'|'+Object.getOwnPropertyDescriptor(a,'length').writable})()",
+            "0|false",
+        ),
+        (
+            "(function(){var a=[];Object.defineProperty(a,'length',{value:0,writable:false});var c=0;var conv={valueOf:function(){c++;if(c>2)return 0;throw new SyntaxError('fnord')}};var r;try{Object.defineProperty(a,'length',{value:conv,writable:true,configurable:true,enumerable:true});r='none'}catch(e){r=e.name}return r+'|'+c+'|'+a.length})()",
+            "SyntaxError|1|0",
+        ),
+        (
+            "(function(){var a=[1,2,3];Object.defineProperty(a,'length',{value:1});return a.length+'|'+a[0]+'|'+(1 in a)+'|'+a.hasOwnProperty(1)+'|'+Object.keys(a).join(',')})()",
+            "1|1|false|false|0",
+        ),
+        (
+            "(function(){try{Object.defineProperty([1,2],'length',{get:function(){return 1}});return 'none'}catch(e){return e.name}})()",
+            "TypeError",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(run(source), *expected, "{source}");
+    }
+}

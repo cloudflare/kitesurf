@@ -311,16 +311,18 @@ fn array_length_writable(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     true
 }
 fn define_array_length(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
-    let current_len = super::array_len(vm, id);
-    let writable = array_length_writable(vm, id, atom);
-    let cur = OwnEntry { flags: if writable { WRITE } else { PropertyFlags::NONE }, value: Value::from_number(f64::from(current_len)), setter: Value::UNDEFINED };
-    let Some(merged) = merge_desc(vm, cur, desc) else { return Ok(false) };
-    let mut new_len = current_len;
-    if desc.value.is_some() {
-        let number = crate::builtins::to_num(vm, merged.value)?;
-        if !number.is_finite() || number < 0.0 || number.fract() != 0.0 || number > 4294967295.0 { return Err(err(ErrorKind::RangeError, "Invalid array length")); }
-        new_len = number as u32;
+    if desc.accessor() { return Ok(false); }
+    let mut requested: Option<u32> = None;
+    if let Some(raw) = desc.value {
+        let new_len = crate::builtins::number_ops::to_uint32(crate::builtins::to_num(vm, raw)?);
+        if f64::from(new_len) != crate::builtins::to_num(vm, raw)? { return Err(err(ErrorKind::RangeError, "Invalid array length")); }
+        requested = Some(new_len);
     }
+    let current_len = super::array_len(vm, id); let writable = array_length_writable(vm, id, atom);
+    let normalized = Desc { value: requested.map(|len| Value::from_number(f64::from(len))), get: None, set: None, writable: desc.writable, enumerable: desc.enumerable, configurable: desc.configurable };
+    let cur = OwnEntry { flags: if writable { WRITE } else { PropertyFlags::NONE }, value: Value::from_number(f64::from(current_len)), setter: Value::UNDEFINED };
+    let Some(merged) = merge_desc(vm, cur, &normalized) else { return Ok(false) };
+    let mut new_len = requested.unwrap_or(current_len);
     let new_writable = merged.flags.is_writable();
     let flags = if new_writable { WRITE } else { PropertyFlags::NONE };
     if new_len > current_len && new_len > MAX_ARRAY_LEN {
