@@ -7,6 +7,8 @@
 
 use crate::DomHandle;
 
+mod shadow;
+
 pub(super) const WIDTH: u32 = 200;
 pub(super) const HEIGHT: u32 = 120;
 const GREEN_1X1: &str =
