@@ -226,7 +226,6 @@ struct Part {
     trailing_start: u16,
     trailing_len: u16,
     trailing_width: f32,
-    break_trailing_width: f32,
     line_height: f32,
     ascent: f32,
     descent: f32,
@@ -240,7 +239,7 @@ struct Part {
 #[derive(Clone, Copy)]
 struct TextAtom { part_start: u32, part_len: u16, trailing_width: f32, visible: bool, break_after: bool, mandatory: bool, conditional_hyphen: bool, break_metrics: (f32, f32) }
 #[derive(Clone, Copy)]
-struct Atomic { fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, valign: VerticalAlign, font_size: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId> }
+struct Atomic { fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, valign: VerticalAlign, font_size: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, break_after: bool }
 #[derive(Clone, Copy)]
 enum Item { Text(TextAtom), Edge(Edge), Pending(BoxId, Option<NodeId>), Atomic(Atomic), Oof(BoxId, bool, Option<NodeId>) }
 
@@ -300,18 +299,12 @@ impl Item {
     #[inline]
     fn trailing(&self) -> f32 { if let Self::Text(text) = self { text.trailing_width } else { 0.0 } }
     #[inline]
-    fn break_trailing(&self, pool: &[Part]) -> f32 {
-        if let Self::Text(text) = self {
-            if text.conditional_hyphen { 0.0 } else { text.parts(pool).last().map_or(0.0, |part| part.break_trailing_width) }
-        } else { 0.0 }
-    }
-    #[inline]
     fn visible(&self) -> bool {
         match self { Self::Text(text) => text.visible, Self::Edge(edge) => edge.width != 0.0, Self::Atomic(_) | Self::Pending(_, _) => true, Self::Oof(_, _, _) => false }
     }
     #[inline]
     fn break_after(&self, wrap: bool) -> bool {
-        match self { Self::Text(text) => text.break_after, Self::Edge(edge) => edge.break_after, Self::Atomic(_) | Self::Pending(_, _) | Self::Oof(_, _, _) => wrap }
+        match self { Self::Text(text) => text.break_after, Self::Edge(edge) => edge.break_after, Self::Atomic(atom) => atom.break_after, Self::Pending(_, _) | Self::Oof(_, _, _) => wrap }
     }
     #[inline]
     fn mandatory(&self) -> bool { matches!(self, Self::Text(TextAtom { mandatory: true, .. })) }
@@ -773,7 +766,6 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
     s.child_buf.extend(ctx.boxes.children(root));
     for &id in s.child_buf.iter().rev() { s.visit_stack.push(Visit::Enter(id, 0.0, 0.0)); }
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
-    let block_basis = space.pct_block.or(space.fixed_block);
     let (mut seen, mut prior_space) = (false, false);
     while let Some(visit) = s.visit_stack.pop() {
         let (id, off_x, off_y) = match visit {
@@ -798,9 +790,16 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
                     s.raw.push(Raw::Break(node.style_id));
                     continue;
                 }
-                let (rx, ry) = relative_inline_offset(node_style, basis, block_basis);
+                let (rx, ry) = relative_inline_offset_plain(node_style, basis);
                 let (cur_x, cur_y) = (off_x + rx, off_y + ry);
-                {
+                let skip_edges = !node_style.has_inline_edges()
+                    && node.node_id.is_some_and(|nid| {
+                        ctx.doc.is_some_and(|doc| {
+                            doc.element(nid)
+                                .is_some_and(|el| &*el.local_name == "li")
+                        })
+                    });
+                if !skip_edges {
                     let start = inline_edge(node.node_id, node_style, basis, true, cur_x, cur_y);
                     let end = inline_edge(node.node_id, node_style, basis, false, cur_x, cur_y);
                     s.raw.push(Raw::Edge(start, true));
@@ -848,6 +847,15 @@ fn relative_inline_offset(style: &BoxStyle, basis: f32, block_basis: Option<f32>
     let [top, right, bottom, left] = style.inset;
     let (left, right) = (left.resolve(Some(basis)), right.resolve(Some(basis)));
     let (top, bottom) = (top.resolve(block_basis), bottom.resolve(block_basis));
+    let x = match style.direction { Direction::Ltr => left.or(right.map(|value| -value)), Direction::Rtl => right.map(|value| -value).or(left) }.unwrap_or(0.0);
+    let y = top.or(bottom.map(|value| -value)).unwrap_or(0.0);
+    (x, y)
+}
+fn relative_inline_offset_plain(style: &BoxStyle, basis: f32) -> (f32, f32) {
+    if style.position != PositionKind::Relative { return (0.0, 0.0); }
+    let [top, right, bottom, left] = style.inset;
+    let (left, right) = (left.resolve(Some(basis)), right.resolve(Some(basis)));
+    let (top, bottom) = (top.resolve(None), bottom.resolve(None));
     let x = match style.direction { Direction::Ltr => left.or(right.map(|value| -value)), Direction::Rtl => right.map(|value| -value).or(left) }.unwrap_or(0.0);
     let y = top.or(bottom.map(|value| -value)).unwrap_or(0.0);
     (x, y)
@@ -924,16 +932,20 @@ fn collect_direct_dom(
                     s.raw.push(Raw::Break(sid));
                     continue;
                 }
-                let (display, rx, ry, start, end) = {
+                let is_li = doc.element(nid).is_some_and(|el| &*el.local_name == "li");
+                let (display, rx, ry, start, end, skip_edges) = {
                     let st = style_by_id(ctx.boxes, &s.dom_styles, sid);
                     let (rx, ry) = relative_inline_offset(st, basis, block_basis);
                     let (cur_x, cur_y) = (off_x + rx, off_y + ry);
-                    (st.display, rx, ry, inline_edge(Some(nid), st, basis, true, cur_x, cur_y), inline_edge(Some(nid), st, basis, false, cur_x, cur_y))
+                    let skip = is_li && !st.has_inline_edges();
+                    (st.display, rx, ry, inline_edge(Some(nid), st, basis, true, cur_x, cur_y), inline_edge(Some(nid), st, basis, false, cur_x, cur_y), skip)
                 };
                 if display == DisplayMode::None { continue; }
                 let (cur_x, cur_y) = (off_x + rx, off_y + ry);
-                s.raw.push(Raw::Edge(start, true));
-                s.dom_stack.push(DomVisit::Exit(end));
+                if !skip_edges {
+                    s.raw.push(Raw::Edge(start, true));
+                    s.dom_stack.push(DomVisit::Exit(end));
+                }
                 push_dom_children_rev(doc, nid, sid, cur_x, cur_y, s);
             }
             NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {}
@@ -1288,7 +1300,6 @@ fn shape_text(
                     trailing_start: u16::MAX,
                     trailing_len: 0,
                     trailing_width: 0.0,
-                    break_trailing_width: 0.0,
                     line_height,
                     ascent,
                     descent,
@@ -1482,7 +1493,6 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
             trailing_start: u16::MAX,
             trailing_len: 0,
             trailing_width,
-            break_trailing_width: trailing_width,
             line_height,
             ascent,
             descent,
@@ -1502,16 +1512,11 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
     let mut trailing_start = u16::MAX;
     let mut trailing_len = 0u16;
     let mut trailing_width = 0.0;
-    let mut break_trailing_width = 0.0;
     if tab.is_none() {
-        let break_trim = start + trim_end_ws_len(&input.source[start..end]);
         for i in glyph_start..input.out.glyphs.len() {
             let glyph = &input.out.glyphs[i];
             let cluster = usize::try_from(glyph.cluster).unwrap_or(usize::MAX);
             let advance = if input.is_vertical { glyph.y_advance } else { glyph.x_advance };
-            if cluster >= break_trim && cluster < end {
-                break_trailing_width += advance;
-            }
             if input.trim < end && cluster >= input.trim && cluster < end {
                 let rel = u16::try_from(i - glyph_start).unwrap_or(u16::MAX);
                 if trailing_start == u16::MAX {
@@ -1534,7 +1539,6 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         trailing_start,
         trailing_len,
         trailing_width,
-        break_trailing_width,
         line_height,
         ascent,
         descent,
@@ -1548,7 +1552,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
 }
 fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace, parent_mode: WritingMode) -> Atomic {
     let boxes = ctx.boxes;
-    let Some(node) = boxes.get(id) else { return Atomic { fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, margin_before: 0.0, margin_after: 0.0, baseline: 0.0, level: 0, valign: VerticalAlign::Baseline, font_size: 16.0, offset_x: 0.0, offset_y: 0.0, span_owner: None } };
+    let Some(node) = boxes.get(id) else { return Atomic { fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, margin_before: 0.0, margin_after: 0.0, baseline: 0.0, level: 0, valign: VerticalAlign::Baseline, font_size: 16.0, offset_x: 0.0, offset_y: 0.0, span_owner: None, break_after: true } };
     let (style, meta, kind) = (boxes.style_by_id(node.style_id), *boxes.meta_of(node), node.kind);
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
     let block_basis = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block };
@@ -1556,7 +1560,7 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
     let border = phys(style.border);
     let margin = margins(style, Some(basis));
     let margin_logical = margin.to_logical(parent_mode, style.direction);
-    let size = if kind == BoxKind::Replaced {
+    let mut size = if kind == BoxKind::Replaced {
         crate::fc::replaced_oof::resolve_replaced_size(style, &meta, space)
     } else {
         let intrinsic = ctx.measure_intrinsic(id, space);
@@ -1603,11 +1607,21 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
         }
         LogicalSize { inline: inline + pi, block: block + pb }.to_physical(mode)
     };
+    if kind == BoxKind::Replaced
+        && meta.is_form_control
+        && style.width.is_auto()
+        && !style.writing_mode.is_vertical()
+    {
+        let available = (basis - margin_logical.inline_start - margin_logical.inline_end).max(0.0);
+        if available > 0.0 && size.width > available {
+            size.width = available;
+        }
+    }
     let logical = size.to_logical(parent_mode);
     let (rx, ry) = relative_inline_offset(style, basis, block_basis);
     let (ox, oy) = if parent_mode.is_vertical() { (ry, rx) } else { (rx, ry) };
     let baseline = logical.block + margin_logical.block_end;
-    Atomic { fragment: None, size, padding, border, margin, inline: logical.inline, block: logical.block, margin_start: margin_logical.inline_start, margin_end: margin_logical.inline_end, margin_before: margin_logical.block_start, margin_after: margin_logical.block_end, baseline, level: u8::from(style.direction == Direction::Rtl), valign: style.vertical_align, font_size: style.font_size, offset_x: ox, offset_y: oy, span_owner: None }
+    Atomic { fragment: None, size, padding, border, margin, inline: logical.inline, block: logical.block, margin_start: margin_logical.inline_start, margin_end: margin_logical.inline_end, margin_before: margin_logical.block_start, margin_after: margin_logical.block_end, baseline, level: u8::from(style.direction == Direction::Rtl), valign: style.vertical_align, font_size: style.font_size, offset_x: ox, offset_y: oy, span_owner: None, break_after: style.white_space.allows_wrap() }
 }
 fn measure_items(items: &[Item], pool: &[Part], indent: f32, wrap: bool) -> IntrinsicSizes {
     let (mut min, mut max, mut segment, mut line, mut trailing) =
@@ -1677,8 +1691,8 @@ fn make_plans(input: PlanInput<'_>, plans: &mut Vec<Plan>) {
                     break;
                 }
             }
-            let trailing_break = if style.white_space.collapses_spaces() { 0.0 } else { item.break_trailing(parts_pool) };
-            let over = used - tail + width - trailing_break > band_width - first_indent + FIT_SLACK;
+            let trailing_break = item.trailing();
+            let over = used + width - trailing_break > band_width - first_indent + FIT_SLACK;
             if shown && index > start && prev_break_after && over { wrapped = true; break; }
             used += width;
             plan_height = plan_height.max(item_line_height(item, parts_pool, 0.0));

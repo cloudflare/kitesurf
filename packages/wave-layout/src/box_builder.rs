@@ -27,10 +27,8 @@ use crate::style_extract::{
 use crate::BoxId;
 
 const MAX_TABLE_SPAN: i64 = 1000;
-const TEXT_INPUT_SIZE: (f32, f32) = (153.0, 21.0);
 const CHECKBOX_SIZE: (f32, f32) = (13.0, 13.0);
 const RANGE_SIZE: (f32, f32) = (129.0, 16.0);
-const TEXTAREA_SIZE: (f32, f32) = (153.0, 36.0);
 const SELECT_SIZE: (f32, f32) = (120.0, 21.0);
 const BUTTON_SIZE: (f32, f32) = (60.0, 21.0);
 const MAX_BOX_DEPTH: usize = 256;
@@ -69,10 +67,27 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
     let mark = builder.child_stack.len();
     builder.build_children(doc.root(), root_style, root_kind);
     builder.normalize_children(root_kind, mark, root_style);
+    let end = builder.child_stack.len();
+    if end == mark + 1 {
+        let only = builder.child_stack[mark];
+        let is_html = builder
+            .tree
+            .get(only)
+            .and_then(|node| node.node_id)
+            .and_then(|node_id| doc.element(node_id))
+            .is_some_and(|el| &*el.local_name == "html");
+        if is_html {
+            if let Some(node) = builder.tree.get_mut(only) {
+                node.parent = None;
+            }
+            builder.child_stack.truncate(mark);
+            builder.tree.set_root(only);
+            return builder.tree;
+        }
+    }
     let root = builder
         .tree
         .alloc_box(BoxNode::new(root_kind, None, root_style));
-    let end = builder.child_stack.len();
     for i in mark..end {
         let child = builder.child_stack[i];
         builder.tree.append_child(root, child);
@@ -256,7 +271,8 @@ impl Builder<'_> {
             };
             kind
         };
-        let extra_idx = self.element_meta_idx(node, el, kind);
+        let font_size = self.tree.style_by_id(style).font_size;
+        let extra_idx = self.element_meta_idx(node, el, kind, font_size);
         let needs_full = is_list_item || self.has_generated_pseudo(node);
         if is_direct_inline_host(kind) && !needs_full && self.is_pure_inline_dom_subtree(node, 0) {
             let mut box_node = BoxNode::new(kind, Some(node), style);
@@ -276,7 +292,9 @@ impl Builder<'_> {
         if kind == BoxKind::Inline && self.has_block_child(mark) {
             return;
         }
-        self.normalize_children(kind, mark, style);
+        if !(kind == BoxKind::TableRow && parent_kind == BoxKind::TableRow) {
+            self.normalize_children(kind, mark, style);
+        }
         let mut box_node = BoxNode::new(kind, Some(node), style);
         box_node.extra_idx = extra_idx;
         let box_id = self.tree.alloc_box(box_node);
@@ -355,7 +373,13 @@ impl Builder<'_> {
         ok && (depth > 0 || saw_content)
     }
 
-    fn element_meta_idx(&mut self, node: NodeId, el: &ElementData, kind: BoxKind) -> u32 {
+    fn element_meta_idx(
+        &mut self,
+        node: NodeId,
+        el: &ElementData,
+        kind: BoxKind,
+        font_size: f32,
+    ) -> u32 {
         if kind != BoxKind::TableCell && kind != BoxKind::Replaced {
             return crate::box_tree::NO_EXTRA;
         }
@@ -368,7 +392,7 @@ impl Builder<'_> {
             meta.col_span = parse_table_span(self.doc, node, "colspan");
             meta.row_span = parse_table_span(self.doc, node, "rowspan");
         } else {
-            populate_replaced_metadata(self.doc, node, el, &mut meta);
+            populate_replaced_metadata(self.doc, node, el, &mut meta, font_size);
         }
         self.tree.push_meta(meta)
     }
@@ -415,39 +439,125 @@ impl Builder<'_> {
     }
 
     fn fixup_table_children(&mut self, mark: usize, style: StyleId, container: BoxKind) {
-        let mut i = mark;
-        while i < self.child_stack.len() {
-            let child = self.child_stack[i];
-            let replacement = match self.box_kind(child) {
-                Some(BoxKind::TableRow) if container != BoxKind::Table => child,
-                Some(
-                    BoxKind::TableRowGroup
+        let children: Vec<BoxId> = self.child_stack[mark..].to_vec();
+        let mut out = Vec::with_capacity(children.len());
+        let mut i = 0usize;
+        while i < children.len() {
+            let child = children[i];
+            if container == BoxKind::Table && self.is_valid_table_child(child) {
+                out.push(child);
+                i += 1;
+                continue;
+            }
+            if container != BoxKind::Table
+                && matches!(self.box_kind(child), Some(BoxKind::TableRow))
+            {
+                out.push(child);
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < children.len() {
+                let next = children[i];
+                let valid = if container == BoxKind::Table {
+                    self.is_valid_table_child(next)
+                } else {
+                    matches!(self.box_kind(next), Some(BoxKind::TableRow))
+                };
+                if valid {
+                    break;
+                }
+                i += 1;
+            }
+            let row = self.alloc_anonymous(BoxKind::TableRow, style);
+            let mut cells = Vec::new();
+            self.group_row_cells(&children[start..i], style, &mut cells);
+            for cell in cells {
+                self.tree.append_child(row, cell);
+            }
+            out.push(row);
+        }
+        self.child_stack.truncate(mark);
+        self.child_stack.extend(out);
+    }
+
+    fn is_valid_table_child(&self, id: BoxId) -> bool {
+        matches!(
+            self.box_kind(id),
+            Some(
+                BoxKind::TableRowGroup
                     | BoxKind::TableHeaderGroup
                     | BoxKind::TableFooterGroup
-                    | BoxKind::TableCaption,
-                ) if container == BoxKind::Table => child,
-                Some(BoxKind::TableColumn | BoxKind::TableColumnGroup)
-                    if matches!(container, BoxKind::Table | BoxKind::TableColumnGroup) =>
-                {
-                    child
+                    | BoxKind::TableRow
+                    | BoxKind::TableColumn
+                    | BoxKind::TableColumnGroup
+                    | BoxKind::TableCaption
+            )
+        )
+    }
+
+    fn group_row_cells(&mut self, children: &[BoxId], style: StyleId, out: &mut Vec<BoxId>) {
+        let mut i = 0usize;
+        while i < children.len() {
+            let child = children[i];
+            if matches!(self.box_kind(child), Some(BoxKind::TableCell)) {
+                out.push(child);
+                i += 1;
+                continue;
+            }
+            let cell = self.alloc_anonymous(BoxKind::TableCell, style);
+            while i < children.len() {
+                let next = children[i];
+                if matches!(self.box_kind(next), Some(BoxKind::TableCell)) {
+                    break;
                 }
-                Some(BoxKind::TableCell) => self.wrap_box(child, BoxKind::TableRow, style),
-                _ => self.wrap_cell_in_row(child, style),
-            };
-            self.child_stack[i] = replacement;
-            i += 1;
+                self.inline_invalid_replaced(next);
+                self.tree.append_child(cell, next);
+                i += 1;
+            }
+            out.push(cell);
+        }
+    }
+
+    fn inline_invalid_replaced(&mut self, child: BoxId) {
+        if self.box_kind(child) != Some(BoxKind::Replaced) {
+            return;
+        }
+        let Some(node) = self.tree.get(child) else {
+            return;
+        };
+        let style_id = node.style_id;
+        let display = self.tree.style_by_id(style_id).display;
+        let table_internal = matches!(
+            display,
+            DisplayMode::Table
+                | DisplayMode::InlineTable
+                | DisplayMode::TableRowGroup
+                | DisplayMode::TableHeaderGroup
+                | DisplayMode::TableFooterGroup
+                | DisplayMode::TableRow
+                | DisplayMode::TableCell
+                | DisplayMode::TableColumn
+                | DisplayMode::TableColumnGroup
+                | DisplayMode::TableCaption
+        );
+        if !table_internal {
+            return;
+        }
+        let mut cloned = self.tree.style_by_id(style_id).clone();
+        cloned.display = DisplayMode::Inline;
+        let sid = self.tree.push_style(cloned);
+        if let Some(node) = self.tree.get_mut(child) {
+            node.style_id = sid;
         }
     }
 
     fn fixup_row_children(&mut self, mark: usize, style: StyleId) {
-        let mut i = mark;
-        while i < self.child_stack.len() {
-            let child = self.child_stack[i];
-            if !matches!(self.box_kind(child), Some(BoxKind::TableCell)) {
-                self.child_stack[i] = self.wrap_box(child, BoxKind::TableCell, style);
-            }
-            i += 1;
-        }
+        let children: Vec<BoxId> = self.child_stack[mark..].to_vec();
+        let mut out = Vec::with_capacity(children.len());
+        self.group_row_cells(&children, style, &mut out);
+        self.child_stack.truncate(mark);
+        self.child_stack.extend(out);
     }
 
     fn wrap_orphan_table_children(&mut self, mark: usize, style: StyleId) {
@@ -825,11 +935,6 @@ impl Builder<'_> {
         self.tree.get(id).map(|node| node.kind)
     }
 
-    fn wrap_cell_in_row(&mut self, child: BoxId, style: StyleId) -> BoxId {
-        let cell = self.wrap_box(child, BoxKind::TableCell, style);
-        self.wrap_box(cell, BoxKind::TableRow, style)
-    }
-
     fn alloc_anonymous(&mut self, kind: BoxKind, base_style: StyleId) -> BoxId {
         let display = match kind {
             BoxKind::Table => DisplayMode::Table,
@@ -907,11 +1012,52 @@ fn is_replaced_tag(el: &ElementData) -> bool {
     )
 }
 
+const TEXT_FIELD_CHAR_EM: f32 = 0.48;
+const TEXT_FIELD_INPUT_HEIGHT_EM: f32 = 1.3125;
+const TEXT_FIELD_LINE_HEIGHT_EM: f32 = 1.125;
+
+fn parse_html_integer(value: Option<&str>, default: u32) -> u32 {
+    let Some(value) = value else {
+        return default;
+    };
+    let trimmed = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let trimmed = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    let digits = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let parsed = trimmed[..digits].parse::<u32>().ok();
+    match parsed {
+        Some(value) if (1..=i32::MAX as u32).contains(&value) => value,
+        _ => default,
+    }
+}
+
+fn text_field_width(font_size: f32, chars: u32) -> f32 {
+    let width = font_size.max(0.0) * TEXT_FIELD_CHAR_EM * chars as f32;
+    width.is_finite().then_some(width.floor()).unwrap_or(0.0)
+}
+
+fn text_input_intrinsic(doc: &Document, node: NodeId, font_size: f32) -> (f32, f32) {
+    let size = parse_html_integer(doc.attr(node, &LocalName::from("size")), 20);
+    let width = text_field_width(font_size, size);
+    let height = (font_size.max(0.0) * TEXT_FIELD_INPUT_HEIGHT_EM).round();
+    (width, height)
+}
+
+fn textarea_intrinsic(doc: &Document, node: NodeId, font_size: f32) -> (f32, f32) {
+    let cols = parse_html_integer(doc.attr(node, &LocalName::from("cols")), 20);
+    let rows = parse_html_integer(doc.attr(node, &LocalName::from("rows")), 2);
+    let width = text_field_width(font_size, cols);
+    let height = (font_size.max(0.0) * TEXT_FIELD_LINE_HEIGHT_EM * rows as f32).round();
+    (width, height)
+}
+
 fn populate_replaced_metadata(
     doc: &Document,
     node: NodeId,
     el: &ElementData,
     meta: &mut BoxMetadata,
+    font_size: f32,
 ) {
     let has_natural_size = match el.replaced() {
         Some(ReplacedData::Image(image)) => {
@@ -936,12 +1082,12 @@ fn populate_replaced_metadata(
         }
         Some(ReplacedData::FormControl(state)) => {
             meta.is_form_control = true;
-            let (width, height) = form_control_intrinsic(state);
+            let (width, height) = form_control_intrinsic(doc, node, state, font_size);
             set_natural_dimensions(meta, width, height);
             width > 0.0 && height > 0.0
         }
         None => {
-            apply_default_form_control(doc, node, el, meta);
+            apply_default_form_control(doc, node, el, meta, font_size);
             meta.is_form_control && meta.natural_width.is_some() && meta.natural_height.is_some()
         }
     };
@@ -962,6 +1108,7 @@ fn apply_default_form_control(
     node: NodeId,
     el: &ElementData,
     meta: &mut BoxMetadata,
+    font_size: f32,
 ) {
     let input_type = doc.attr(node, &LocalName::from("type")).unwrap_or("");
     let input_type = input_type.to_ascii_lowercase();
@@ -972,8 +1119,8 @@ fn apply_default_form_control(
         ("input", "checkbox" | "radio") => CHECKBOX_SIZE,
         ("input", "range") => RANGE_SIZE,
         ("input", "button" | "submit" | "reset") => BUTTON_SIZE,
-        ("input", _) => TEXT_INPUT_SIZE,
-        ("textarea", _) => TEXTAREA_SIZE,
+        ("input", _) => text_input_intrinsic(doc, node, font_size),
+        ("textarea", _) => textarea_intrinsic(doc, node, font_size),
         ("select", _) => SELECT_SIZE,
         ("button", _) => BUTTON_SIZE,
         _ => return,
@@ -982,10 +1129,15 @@ fn apply_default_form_control(
     set_natural_dimensions(meta, size.0, size.1);
 }
 
-fn form_control_intrinsic(state: &FormControlState) -> (f32, f32) {
+fn form_control_intrinsic(
+    doc: &Document,
+    node: NodeId,
+    state: &FormControlState,
+    font_size: f32,
+) -> (f32, f32) {
     match state {
-        FormControlState::TextInput { .. } => TEXT_INPUT_SIZE,
-        FormControlState::TextArea { .. } => TEXTAREA_SIZE,
+        FormControlState::TextInput { .. } => text_input_intrinsic(doc, node, font_size),
+        FormControlState::TextArea { .. } => textarea_intrinsic(doc, node, font_size),
         FormControlState::Checkbox { .. } | FormControlState::Radio { .. } => CHECKBOX_SIZE,
         FormControlState::Range { .. } => RANGE_SIZE,
         FormControlState::Select { .. } => SELECT_SIZE,

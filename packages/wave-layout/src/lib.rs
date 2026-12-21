@@ -119,6 +119,15 @@ fn intersects_range(y: f32, height: f32, range: (f32, f32)) -> bool {
     y + height >= range.0 && y <= range.1
 }
 
+fn has_dirty_form_control(doc: &Document) -> bool {
+    doc.iter_nodes().any(|(node, _)| {
+        doc.is_layout_dirty(node)
+            && doc
+                .element(node)
+                .is_some_and(|el| matches!(&*el.local_name, "input" | "textarea"))
+    })
+}
+
 fn reshape_band_for(
     band: (f32, f32),
     keep: Option<(f32, f32)>,
@@ -171,8 +180,9 @@ impl LayoutEngine {
         let viewport = doc.viewport();
         let viewport_key = (viewport.width, viewport.height);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
-        let structural =
-            doc.damage().contains(Damage::CONSTRUCT_BOX) || doc.damage().contains(Damage::COUNTERS);
+        let structural = doc.damage().contains(Damage::CONSTRUCT_BOX)
+            || doc.damage().contains(Damage::COUNTERS)
+            || has_dirty_form_control(doc);
         let viewport_changed =
             !self.has_laid_out || self.last_viewport != viewport_key || self.last_quirks != quirks;
         let style_epoch = doc.style_epoch();

@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition, SubgridTracks};
-use crate::fc::block::solve_auto_margins;
+use crate::fc::block::{ratio_block_from_inline, ratio_border_box, solve_auto_margins};
 use crate::fc::LayoutCtx;
 use crate::fragment::{DetailedGridInfo, FragmentInit, FragmentPayload};
 use crate::geometry::{
@@ -133,6 +133,8 @@ struct Occupancy {
 struct Laid {
     id: FragmentId,
     row: usize,
+    col: usize,
+    mode: WritingMode,
     inline: f32,
     block: f32,
     padding: PhysicalEdges,
@@ -141,8 +143,10 @@ struct Laid {
     y: f32,
     im: [f32; 2],
     bm: [f32; 2],
+    align_i: AlignValue,
     align_b: AlignValue,
     baseline: f32,
+    inline_baseline: f32,
     rel_x: f32,
     rel_y: f32,
 }
@@ -180,6 +184,9 @@ struct OofRouteInput<'a> {
     col_gap: f32,
     row_gap: f32,
     origin: LogicalPoint,
+    padding_start: LogicalPoint,
+    justify_items: AlignValue,
+    align_items: AlignValue,
     mode: WritingMode,
     direction: Direction,
     physical: PhysicalSize,
@@ -201,28 +208,39 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         return IntrinsicSizes::default();
     };
     let style = ctx.boxes.style_by_id(container.style_id);
-    let basis = space.pct_inline.or(Some(space.available.inline));
+    let basis = None;
+    let auto_basis = transferred_inline_min(style, space);
+    let round_up = auto_basis.is_some();
     let inherited = subgrid(&style.grid_template_columns, space.subgrid_cols.as_ref());
     let gap = inherited.map_or_else(
-        || style.column_gap.resolve_or_zero(basis).max(0.0),
+        || style.column_gap.resolve(basis.unwrap_or(0.0)).max(0.0),
         |g| g.gutter,
     );
     let inherited_r = subgrid(&style.grid_template_rows, space.subgrid_rows.as_ref());
     let row_gap = inherited_r.map_or_else(
-        || style.row_gap.resolve_or_zero(space.pct_block).max(0.0),
+        || {
+            style
+                .row_gap
+                .resolve(space.pct_block.unwrap_or(0.0))
+                .max(0.0)
+        },
         |g| g.gutter,
     );
     let nc = track_count(
         &style.grid_template_columns,
         space.subgrid_cols.as_ref(),
         basis,
+        auto_basis,
         gap,
+        round_up,
     );
     let nr = track_count(
         &style.grid_template_rows,
         space.subgrid_rows.as_ref(),
         space.pct_block,
+        None,
         row_gap,
+        false,
     );
     let (mut items, _) = collect(ctx, id, space, nc, nr);
     let (ro, co) = offsets(&items);
@@ -234,8 +252,10 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         co,
         nc,
         basis,
+        auto_basis,
         inherited,
         gap,
+        round_up,
     );
     let max_tracks = tracks(
         &style.grid_template_columns,
@@ -244,8 +264,10 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         co,
         nc,
         basis,
+        auto_basis,
         inherited,
         gap,
+        round_up,
     );
     let min = size_tracks(
         min_tracks,
@@ -292,14 +314,34 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         .fixed_inline
         .unwrap_or(space.available.inline)
         .max(0.0);
-    let border_i = container_size(
-        style,
-        mode,
-        Axis::Columns,
-        basis,
-        inset_i,
-        (avail_i - margin_i).max(inset_i),
-    );
+    let width_value = axis_value(style, mode, Axis::Columns);
+    let intrinsic_inline = matches!(
+        width_value,
+        LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent
+    )
+    .then(|| ctx.measure_intrinsic(id, space));
+    let border_i = match intrinsic_inline {
+        Some(sizes) => {
+            let avail_content = (avail_i - margin_i - inset_i).max(0.0);
+            let content = match width_value {
+                LengthPctAuto::MinContent => sizes.min_content,
+                LengthPctAuto::MaxContent => sizes.max_content,
+                LengthPctAuto::FitContent => {
+                    sizes.max_content.min(avail_content).max(sizes.min_content)
+                }
+                _ => sizes.max_content,
+            };
+            container_size_forced(style, mode, Axis::Columns, basis, inset_i, content)
+        }
+        None => container_size(
+            style,
+            mode,
+            Axis::Columns,
+            basis,
+            inset_i,
+            (avail_i - margin_i).max(inset_i),
+        ),
+    };
     if axis_value(style, mode, Axis::Columns)
         .resolve(basis)
         .is_some()
@@ -340,33 +382,67 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         .map(|v| border_size(style, v.max(0.0), inset_b))
         .map(|v| (v - inset_b).max(0.0))
         .map(|v| v.max(min_b).min(max_b));
+    let derived_b = style
+        .aspect_ratio
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .and_then(|ratio| {
+            if explicit_b.is_some() || !axis_value(style, mode, Axis::Rows).is_auto() {
+                return None;
+            }
+            let derived = ratio_block_from_inline(
+                ratio,
+                content_i,
+                inset_i,
+                inset_b,
+                mode.is_vertical(),
+                ratio_border_box(style),
+            );
+            Some(derived.max(min_b).min(max_b))
+        });
+    let definite_b = explicit_b.or(derived_b);
     let inherited_c = subgrid(&style.grid_template_columns, space.subgrid_cols.as_ref());
     let inherited_r = subgrid(&style.grid_template_rows, space.subgrid_rows.as_ref());
     let gap_c = inherited_c.map_or_else(
-        || style.column_gap.resolve_or_zero(Some(content_i)).max(0.0),
+        || style.column_gap.resolve(content_i).max(0.0),
         |g| g.gutter,
     );
     let gap_r = inherited_r.map_or_else(
-        || style.row_gap.resolve_or_zero(explicit_b).max(0.0),
+        || style.row_gap.resolve(definite_b.unwrap_or(0.0)).max(0.0),
         |g| g.gutter,
     );
     let nc = track_count(
         &style.grid_template_columns,
         space.subgrid_cols.as_ref(),
         Some(content_i),
+        Some(content_i),
         gap_c,
+        false,
     );
     let nr = track_count(
         &style.grid_template_rows,
         space.subgrid_rows.as_ref(),
-        explicit_b,
+        definite_b,
+        definite_b,
         gap_r,
+        false,
     );
     let (mut items, oof) = collect(ctx, id, space, nc, nr);
     let (ro, co) = offsets(&items);
     let mut size = place(&mut items, style, nr, nc, ro, co);
-    let mut col_defs = expanded_tracks(&style.grid_template_columns, Some(content_i), gap_c);
-    let mut row_defs = expanded_tracks(&style.grid_template_rows, explicit_b, gap_r);
+    let mut col_defs = expanded_tracks(
+        &style.grid_template_columns,
+        Some(content_i),
+        Some(content_i),
+        gap_c,
+        false,
+    );
+    let mut row_defs = expanded_tracks(
+        &style.grid_template_rows,
+        definite_b,
+        definite_b,
+        gap_r,
+        false,
+    );
     if let Some(keep) = collapsed_auto_fit(
         &style.grid_template_columns,
         co,
@@ -405,8 +481,10 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             co,
             nc,
             Some(content_i),
+            Some(content_i),
             inherited_c,
             gap_c,
+            false,
         )
     } else {
         tracks_from_defs(
@@ -424,12 +502,14 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             size.rows,
             ro,
             nr,
-            explicit_b,
+            definite_b,
+            definite_b,
             inherited_r,
             gap_r,
+            false,
         )
     } else {
-        tracks_from_defs(&row_defs, &style.grid_auto_rows, size.rows, ro, explicit_b)
+        tracks_from_defs(&row_defs, &style.grid_auto_rows, size.rows, ro, definite_b)
     };
     let cols = size_tracks(
         ctracks,
@@ -441,18 +521,18 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         style.justify_content,
     );
     measure_auto_row_heights(ctx, &mut items, style, space, &cols, gap_c, &rtracks);
-    let row_avail = explicit_b.or_else(|| (min_b > 0.0).then_some(min_b));
+    let row_avail = definite_b.or_else(|| (min_b > 0.0).then_some(min_b));
     let rows = size_tracks(
         rtracks,
         &items,
         Axis::Rows,
         gap_r,
         row_avail,
-        explicit_b.is_none(),
+        definite_b.is_none(),
         style.align_content,
     );
     let auto_b = rows.iter().sum::<f32>() + gap_r * rows.len().saturating_sub(1) as f32;
-    let content_b = explicit_b
+    let content_b = definite_b
         .unwrap_or(auto_b)
         .max(min_b)
         .min(max_b.max(min_b));
@@ -464,6 +544,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let root_rect = rect(0.0, 0.0, physical.width, physical.height);
     let ox = pb.inline_start;
     let oy = pb.block_start;
+    let pad_log = logical(padding, mode, dir);
     let cpos = positions_aligned(&cols, gap_c, ox, content_i, style.justify_content);
     let rpos = positions_aligned(&rows, gap_r, oy, content_b, style.align_content);
     let index = ctx.fragments.push_grid_info(DetailedGridInfo {
@@ -508,6 +589,12 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 inline: ox,
                 block: oy,
             },
+            padding_start: LogicalPoint {
+                inline: pad_log.inline_start,
+                block: pad_log.block_start,
+            },
+            justify_items: style.justify_items,
+            align_items: style.align_items,
             mode,
             direction: dir,
             physical,
@@ -561,12 +648,23 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         }
     }
     let baselines = row_baselines(&laid, size.rows);
+    let inline_baselines = col_inline_baselines(&laid, size.cols);
     let (mut ink, mut max_x, mut max_y) = (root_rect, root_rect.width, root_rect.height);
     let (mut first, mut last) = (None, None);
     for child in &mut laid {
         if child.align_b == AlignValue::Baseline {
-            child.y +=
-                baselines.get(child.row).copied().unwrap_or(0.0) - child.baseline - child.bm[0];
+            let base = baselines
+                .get(child.row)
+                .and_then(|groups| groups.iter().find(|(mode, _)| *mode == child.mode))
+                .map_or(0.0, |(_, value)| *value);
+            child.y += base - child.baseline - child.bm[0];
+        }
+        if child.align_i == AlignValue::Baseline {
+            let base = inline_baselines
+                .get(child.col)
+                .and_then(|groups| groups.iter().find(|(mode, _)| *mode == child.mode))
+                .map_or(0.0, |(_, value)| *value);
+            child.x += base - child.inline_baseline;
         }
         let logical = LogicalRect {
             origin: LogicalPoint {
@@ -831,6 +929,33 @@ fn resolve_non_pct(value: LengthPctAuto) -> Option<f32> {
     }
 }
 
+fn transferred_inline_min(s: &BoxStyle, space: &ConstraintSpace) -> Option<f32> {
+    let ratio = s.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0)?;
+    let mode = s.writing_mode;
+    let inline_value = axis_value(s, mode, Axis::Columns);
+    if !matches!(
+        inline_value,
+        LengthPctAuto::Auto
+            | LengthPctAuto::MinContent
+            | LengthPctAuto::MaxContent
+            | LengthPctAuto::FitContent
+    ) {
+        return None;
+    }
+    let min_block = axis_min(s, mode, Axis::Rows)
+        .resolve(space.pct_block)
+        .filter(|v| v.is_finite())?;
+    let p = s.padding.map(|v| v.resolve_or_zero(None).max(0.0));
+    let b = s.border.map(|v| v.max(0.0));
+    let pb = logical(add(p, b), mode, s.direction);
+    let inset_b = pb.block_start + pb.block_end;
+    let content_min_b = content_size(s, min_block.max(0.0), inset_b);
+    if content_min_b <= 0.0 {
+        return None;
+    }
+    Some(inline_from_block(content_min_b, ratio, mode).max(0.0))
+}
+
 fn grid_axis(lines: (GridLine, GridLine), count: usize) -> Placement {
     let (a, b) = (line_index(lines.0, count), line_index(lines.1, count));
     let (sa, sb) = (span(lines.0), span(lines.1));
@@ -876,6 +1001,7 @@ fn auto_repeat_count(
     after: &[TrackSize],
     basis: Option<f32>,
     gap: f32,
+    round_up: bool,
 ) -> usize {
     if repeated.is_empty() {
         return 1;
@@ -904,12 +1030,23 @@ fn auto_repeat_count(
         return 1;
     }
     let numerator = basis - fixed_non_repeat - gap * fixed_count.saturating_sub(1) as f32;
-    let count = (numerator / denominator).floor().max(0.0) as usize;
+    let raw = (numerator / denominator).max(0.0);
+    let count = if round_up {
+        raw.ceil() as usize
+    } else {
+        raw.floor() as usize
+    };
     count
         .max(1)
         .min((MAX_TRACKS / repeated.len().max(1)).max(1))
 }
-fn expanded_tracks(list: &GridTrackList, basis: Option<f32>, gap: f32) -> Vec<TrackSize> {
+fn expanded_tracks(
+    list: &GridTrackList,
+    pct_basis: Option<f32>,
+    auto_basis: Option<f32>,
+    gap: f32,
+    round_up: bool,
+) -> Vec<TrackSize> {
     match list {
         GridTrackList::Tracks(v) => v.clone(),
         GridTrackList::AutoRepeat {
@@ -918,7 +1055,14 @@ fn expanded_tracks(list: &GridTrackList, basis: Option<f32>, gap: f32) -> Vec<Tr
             after,
             ..
         } => {
-            let count = auto_repeat_count(repeated, before, after, basis, gap);
+            let count = auto_repeat_count(
+                repeated,
+                before,
+                after,
+                auto_basis.or(pct_basis),
+                gap,
+                round_up,
+            );
             let mut out = before.clone();
             for _ in 0..count {
                 for track in repeated {
@@ -943,11 +1087,15 @@ fn track_count(
     list: &GridTrackList,
     parent: Option<&SubgridTracks>,
     basis: Option<f32>,
+    auto_basis: Option<f32>,
     gap: f32,
+    round_up: bool,
 ) -> usize {
     match list {
         GridTrackList::Tracks(v) => v.len().min(MAX_TRACKS),
-        GridTrackList::AutoRepeat { .. } => expanded_tracks(list, basis, gap).len().min(MAX_TRACKS),
+        GridTrackList::AutoRepeat { .. } => expanded_tracks(list, basis, auto_basis, gap, round_up)
+            .len()
+            .min(MAX_TRACKS),
         GridTrackList::Subgrid => parent.map_or(0, |v| v.track_sizes.len().min(MAX_TRACKS)),
     }
 }
@@ -1251,8 +1399,10 @@ fn tracks(
     offset: usize,
     explicit: usize,
     basis: Option<f32>,
+    auto_basis: Option<f32>,
     inherited: Option<&SubgridTracks>,
     gap: f32,
+    round_up: bool,
 ) -> Vec<Track> {
     if matches!(list, GridTrackList::Subgrid) {
         if let Some(parent) = inherited {
@@ -1264,7 +1414,7 @@ fn tracks(
                 .collect();
         }
     }
-    let expanded = expanded_tracks(list, basis, gap);
+    let expanded = expanded_tracks(list, basis, auto_basis, gap, round_up);
     let defs = expanded.as_slice();
     (0..count.min(MAX_TRACKS))
         .map(|i| {
@@ -1833,8 +1983,13 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         (None, None, Some(r)) if ja == AlignValue::Stretch => (ia, block_from_inline(ia, r, mode)),
         (None, None, Some(r)) if aa == AlignValue::Stretch => (inline_from_block(ba, r, mode), ba),
         (None, None, Some(r)) => {
-            let w = ((i.contribution.max_i - ii - im[0] - im[1]).max(0.0)).min(ia);
-            (w, block_from_inline(w, r, mode))
+            let max_i = ((i.contribution.max_i - ii - im[0] - im[1]).max(0.0)).min(ia);
+            let h = if max_i <= 0.0 {
+                (i.contribution.max_b - ib - bm[0] - bm[1]).max(0.0)
+            } else {
+                block_from_inline(max_i, r, mode)
+            };
+            (max_i, h)
         }
         (None, None, None) => (
             if ja == AlignValue::Stretch && ic == 0 {
@@ -1901,15 +2056,21 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     cs.subgrid_rows = sub_r;
     cs.abs_block_y = parent.abs_block_y + y;
     let frag = ctx.layout_child(i.id, &cs, &mut ExclusionSpace::new());
-    let baseline = ctx
-        .fragments
-        .get(frag)
-        .and_then(|f| f.first_baseline())
-        .unwrap_or(hb + ib);
+    let orthogonal = s.writing_mode.is_vertical() != mode.is_vertical();
+    let baseline = if orthogonal {
+        hb + ib
+    } else {
+        ctx.fragments
+            .get(frag)
+            .and_then(|f| f.first_baseline())
+            .unwrap_or(hb + ib)
+    };
     let (rel_x, rel_y) = relative_offset(s, ai, Some(ab));
     Some(Laid {
         id: frag,
         row: i.y,
+        col: i.x,
+        mode: s.writing_mode,
         inline: wi + ii,
         block: hb + ib,
         padding: pe(p),
@@ -1918,8 +2079,10 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         y,
         im: mi,
         bm: mb,
+        align_i: ja,
         align_b: aa,
         baseline,
+        inline_baseline: pb.inline_start,
         rel_x,
         rel_y,
     })
@@ -1970,11 +2133,31 @@ fn auto_margins(a: Option<f32>, b: Option<f32>, free: f32) -> ([f32; 2], f32) {
     let share = free.max(0.0) / n as f32;
     ([a.unwrap_or(share), b.unwrap_or(share)], 0.0)
 }
-fn row_baselines(items: &[Laid], rows: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; rows];
+fn row_baselines(items: &[Laid], rows: usize) -> Vec<Vec<(WritingMode, f32)>> {
+    let mut out: Vec<Vec<(WritingMode, f32)>> = vec![Vec::new(); rows];
     for i in items.iter().filter(|i| i.align_b == AlignValue::Baseline) {
-        if let Some(v) = out.get_mut(i.row) {
-            *v = v.max(i.bm[0] + i.baseline);
+        if let Some(groups) = out.get_mut(i.row) {
+            let value = i.bm[0] + i.baseline;
+            if let Some((_, existing)) = groups.iter_mut().find(|(mode, _)| *mode == i.mode) {
+                *existing = existing.max(value);
+            } else {
+                groups.push((i.mode, value));
+            }
+        }
+    }
+    out
+}
+
+fn col_inline_baselines(items: &[Laid], cols: usize) -> Vec<Vec<(WritingMode, f32)>> {
+    let mut out: Vec<Vec<(WritingMode, f32)>> = vec![Vec::new(); cols];
+    for i in items.iter().filter(|i| i.align_i == AlignValue::Baseline) {
+        if let Some(groups) = out.get_mut(i.col) {
+            let value = i.inline_baseline;
+            if let Some((_, existing)) = groups.iter_mut().find(|(mode, _)| *mode == i.mode) {
+                *existing = existing.max(value);
+            } else {
+                groups.push((i.mode, value));
+            }
         }
     }
     out
@@ -1993,41 +2176,120 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, input: OofRouteInput<'_>) {
         col_gap: gc,
         row_gap: gr,
         origin,
+        padding_start,
+        justify_items,
+        align_items,
         mode,
         direction: dir,
         physical,
         padding_box,
     } = input;
+    let pb_log = LogicalPoint {
+        inline: origin.inline - padding_start.inline,
+        block: origin.block - padding_start.block,
+    };
+    let pad_size = PhysicalSize {
+        width: padding_box.width,
+        height: padding_box.height,
+    }
+    .to_logical(mode);
     for i in items {
-        let auto_axis = i.col.start.is_none() || i.row.start.is_none();
-        let c = i
-            .col
-            .start
-            .map(|v| normalize(v, co, i.col.span))
-            .unwrap_or(co);
-        let r = i
-            .row
-            .start
-            .map(|v| normalize(v, ro, i.row.span))
-            .unwrap_or(ro);
-        let (inline_offset, block_offset, cb_rect) = if auto_axis {
-            (0.0, 0.0, padding_box)
+        let Some(node) = ctx.boxes.get(i.id) else {
+            continue;
+        };
+        let child_style = ctx.boxes.style_by_id(node.style_id);
+        let replaced = node.kind == BoxKind::Replaced;
+        let ja = effective(child_style.justify_self, justify_items, replaced);
+        let aa = effective(child_style.align_self, align_items, replaced);
+        let col_start = i.col.start.map(|v| normalize(v, co, i.col.span));
+        let row_start = i.row.start.map(|v| normalize(v, ro, i.row.span));
+        let c = col_start.unwrap_or(co);
+        let r = row_start.unwrap_or(ro);
+        let inline_area = at(cp, c, origin.inline);
+        let block_area = at(rp, r, origin.block);
+        let area_i = span_size(cols, c, i.col.span, gc);
+        let area_b = span_size(rows, r, i.row.span, gr);
+        let child_i = oof_axis_size(child_style, mode, Axis::Columns, area_i);
+        let child_b = oof_axis_size(child_style, mode, Axis::Rows, area_b);
+        let align_i = if col_start.is_some() {
+            align_offset(ja, area_i - child_i.unwrap_or(0.0))
         } else {
-            let inline = at(cp, c, origin.inline);
-            let block = at(rp, r, origin.block);
+            0.0
+        };
+        let align_b = if row_start.is_some() {
+            align_offset(aa, area_b - child_b.unwrap_or(0.0))
+        } else {
+            0.0
+        };
+        let mut desired_i = inline_area + align_i;
+        let mut desired_b = block_area + align_b;
+        if let Some(width) = child_i {
+            let start = pb_log.inline;
+            let end = start + pad_size.inline;
+            let aligned = matches!(ja, AlignValue::End | AlignValue::Center);
+            if aligned && (desired_i < start - EPSILON || desired_i + width > end + EPSILON) {
+                desired_i = start;
+            }
+        }
+        if let Some(height) = child_b {
+            let start = pb_log.block;
+            let end = start + pad_size.block;
+            let aligned = matches!(aa, AlignValue::End | AlignValue::Center);
+            if aligned && (desired_b < start - EPSILON || desired_b + height > end + EPSILON) {
+                desired_b = start;
+            }
+        }
+        let both = col_start.is_some() && row_start.is_some();
+        let (target_i, target_b, cb_rect) = if both {
             let logical = LogicalRect {
-                origin: LogicalPoint { inline, block },
+                origin: LogicalPoint {
+                    inline: inline_area,
+                    block: block_area,
+                },
                 size: LogicalSize {
-                    inline: span_size(cols, c, i.col.span, gc),
-                    block: span_size(rows, r, i.row.span, gr),
+                    inline: area_i,
+                    block: area_b,
                 },
             };
-            (inline, block, logical.to_physical(physical, mode, dir))
+            (
+                desired_i,
+                desired_b,
+                logical.to_physical(physical, mode, dir),
+            )
+        } else {
+            (
+                if col_start.is_some() {
+                    desired_i
+                } else {
+                    origin.inline
+                },
+                if row_start.is_some() {
+                    desired_b
+                } else {
+                    origin.block
+                },
+                padding_box,
+            )
         };
-        let fixed = ctx
-            .boxes
-            .style(i.id)
-            .is_some_and(|s| s.position == PositionKind::Fixed);
+        let desired_phys = LogicalRect {
+            origin: LogicalPoint {
+                inline: target_i,
+                block: target_b,
+            },
+            size: LogicalSize {
+                inline: child_i.unwrap_or(0.0),
+                block: child_b.unwrap_or(0.0),
+            },
+        }
+        .to_physical(physical, mode, dir);
+        let dx = desired_phys.x - cb_rect.x;
+        let dy = desired_phys.y - cb_rect.y;
+        let (inline_offset, block_offset) = if mode.is_vertical() {
+            (dy, dx)
+        } else {
+            (dx, dy)
+        };
+        let fixed = child_style.position == PositionKind::Fixed;
         ctx.oof_candidates.push(OofCandidate {
             box_id: i.id,
             is_fixed: fixed,
@@ -2039,6 +2301,24 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, input: OofRouteInput<'_>) {
             },
         });
     }
+}
+
+fn oof_axis_size(s: &BoxStyle, mode: WritingMode, axis: Axis, basis: f32) -> Option<f32> {
+    let value = axis_value(s, mode, axis)
+        .resolve(Some(basis))
+        .filter(|v| v.is_finite())?;
+    let p = s.padding.map(|v| v.resolve_or_zero(Some(basis)).max(0.0));
+    let b = s.border.map(|v| v.max(0.0));
+    let pb = logical(add(p, b), mode, s.direction);
+    let inset = if axis == Axis::Columns {
+        pb.inline_start + pb.inline_end
+    } else {
+        pb.block_start + pb.block_end
+    };
+    Some(match s.box_sizing {
+        BoxSizing::BorderBox => value.max(inset),
+        BoxSizing::ContentBox => value + inset,
+    })
 }
 fn subgrid_slice(v: &[f32], start: usize, span: usize, gutter: f32) -> SubgridTracks {
     let end = start.saturating_add(span).min(v.len());
@@ -2216,6 +2496,29 @@ fn container_size(
     let preferred = axis_value(s, mode, a)
         .resolve(basis)
         .filter(|v| v.is_finite());
+    let content = preferred.map_or((auto - inset).max(0.0), |v| {
+        content_size(s, v.max(0.0), inset)
+    });
+    clamp_container_content(s, mode, a, basis, inset, content)
+}
+fn container_size_forced(
+    s: &BoxStyle,
+    mode: WritingMode,
+    a: Axis,
+    basis: Option<f32>,
+    inset: f32,
+    content: f32,
+) -> f32 {
+    clamp_container_content(s, mode, a, basis, inset, content.max(0.0))
+}
+fn clamp_container_content(
+    s: &BoxStyle,
+    mode: WritingMode,
+    a: Axis,
+    basis: Option<f32>,
+    inset: f32,
+    content: f32,
+) -> f32 {
     let min = axis_min(s, mode, a)
         .resolve(basis)
         .filter(|v| v.is_finite())
@@ -2227,9 +2530,6 @@ fn container_size(
         .map(|v| content_size(s, v.max(0.0), inset))
         .unwrap_or(f32::INFINITY)
         .max(min);
-    let content = preferred.map_or((auto - inset).max(0.0), |v| {
-        content_size(s, v.max(0.0), inset)
-    });
     (content.max(min).min(max) + inset).max(inset)
 }
 fn content_size(s: &BoxStyle, v: f32, inset: f32) -> f32 {
