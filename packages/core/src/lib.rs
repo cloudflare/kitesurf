@@ -1337,6 +1337,8 @@ impl DomHandle {
                     doc.last_resolve_layout_changed = main_layout || settle_layout;
                     doc.last_resolve_had_construct_damage = main_construct || settle_construct;
                 }
+            } else if doc.last_resolve_had_construct_damage || doc.last_resolve_layout_changed {
+                doc.dom.mark_preserve_damage();
             }
             // Inside the same borrow: stylo retires a finished transition
             // during resolve, so the diff has to run before anything else.

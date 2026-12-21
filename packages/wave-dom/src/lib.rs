@@ -2398,7 +2398,9 @@ impl Document {
             .is_some_and(|rare| std::mem::take(&mut rare.preserve_damage))
     }
 
-    fn mark_preserve_damage(&mut self) {
+    /// When layout is deferred, the next cascade's style diff cannot tell which boxes
+    /// were still waiting for construction or layout after the previous cascade.
+    pub fn mark_preserve_damage(&mut self) {
         self.rare_doc_mut().preserve_damage = true;
     }
 
