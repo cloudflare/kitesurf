@@ -4,24 +4,96 @@
 
 //! Module resolution, dynamic import delegation, and the `ks_import` promise.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 
-use js_sys::{Array, Function, Promise, Reflect};
+use js_sys::{Array, Function, Object, Promise, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 use wind::atom::AtomTable;
 use wind::error::{ErrorKind, JsError};
 use wind::module::graph::extract_module_info;
-use wind::module::runtime::{ModuleSource, ModuleSourceLoader};
+use wind::module::runtime::{ModuleRuntime, ModuleSource, ModuleSourceLoader};
 use wind::parser::parse_module;
+use wind::value::Value;
 use wind::vm::Vm;
 
-use super::backend::v8_error_to_wind;
+use super::backend::{V8Host, v8_error_to_wind};
 use super::handles::{SharedRef, VmSwap};
+use super::realm::{convert_in, convert_out};
+use super::runtime::{RuntimeError, with_page_realm};
+use crate::js::wind_bridge::WindBridgeHost;
 
 const DEFAULT_BASE: &str = "https://kitesurf.local/";
+
+type ModuleKey = (String, Option<String>);
+
+#[derive(Clone)]
+enum CachedSource {
+    Source(String),
+    Json(String),
+    Text(String),
+    NativeNamespace(JsValue),
+}
+
+impl CachedSource {
+    fn into_module_source(self, vm: &mut Vm, shared: &SharedRef) -> ModuleSource {
+        match self {
+            CachedSource::Source(text) => ModuleSource::Source(text),
+            CachedSource::Json(text) => ModuleSource::Json(text),
+            CachedSource::Text(text) => ModuleSource::Text(text),
+            CachedSource::NativeNamespace(namespace) => {
+                ModuleSource::Namespace(convert_in(vm, shared, &namespace))
+            }
+        }
+    }
+}
+
+struct ModuleState {
+    runtime: ModuleRuntime,
+    namespaces: HashMap<ModuleKey, JsValue>,
+    inflight: HashMap<ModuleKey, Promise>,
+    source_inflight: HashMap<ModuleKey, Promise>,
+    sources: HashMap<ModuleKey, CachedSource>,
+}
+
+impl ModuleState {
+    fn new() -> Self {
+        Self {
+            runtime: ModuleRuntime::new(),
+            namespaces: HashMap::new(),
+            inflight: HashMap::new(),
+            source_inflight: HashMap::new(),
+            sources: HashMap::new(),
+        }
+    }
+}
+
+thread_local! {
+    static MODULE_STATE: RefCell<Option<ModuleState>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn reset_module_state() {
+    MODULE_STATE.with(|cell| *cell.borrow_mut() = None);
+}
+
+fn with_module_state<T>(run: impl FnOnce(&mut ModuleState) -> T) -> T {
+    MODULE_STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let state = slot.get_or_insert_with(ModuleState::new);
+        run(state)
+    })
+}
+
+fn try_with_module_state<T>(run: impl FnOnce(&mut ModuleState) -> T) -> Option<T> {
+    MODULE_STATE.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        let state = slot.get_or_insert_with(ModuleState::new);
+        Some(run(state))
+    })
+}
 
 fn page_base_url() -> Option<String> {
     let global = js_sys::global();
@@ -244,17 +316,117 @@ async fn fetch_module(
 
 type PrefetchFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
 
-type SourceMap = HashMap<(String, Option<String>), ModuleSource>;
+type SourceMap = HashMap<ModuleKey, CachedSource>;
 
-fn module_source_from_payload(url: &str, payload: FetchedModule) -> Result<ModuleSource, String> {
+fn cached_from_payload(url: &str, payload: FetchedModule) -> Result<CachedSource, String> {
     match payload {
-        FetchedModule::Source(text) => Ok(ModuleSource::Source(text)),
-        FetchedModule::Json(text) => Ok(ModuleSource::Json(text)),
-        FetchedModule::Text(text) => Ok(ModuleSource::Text(text)),
+        FetchedModule::Source(text) => Ok(CachedSource::Source(text)),
+        FetchedModule::Json(text) => Ok(CachedSource::Json(text)),
+        FetchedModule::Text(text) => Ok(CachedSource::Text(text)),
         FetchedModule::Namespace => Err(format!(
             "module body for {url} is neither source nor a namespace"
         )),
     }
+}
+
+fn encode_cached_source(source: &CachedSource) -> JsValue {
+    let (kind, payload) = match source {
+        CachedSource::NativeNamespace(namespace) => ("ns", namespace.clone()),
+        CachedSource::Source(text) => ("source", JsValue::from_str(text)),
+        CachedSource::Json(text) => ("json", JsValue::from_str(text)),
+        CachedSource::Text(text) => ("text", JsValue::from_str(text)),
+    };
+    Array::of2(&JsValue::from_str(kind), &payload).into()
+}
+
+fn decode_cached_source(value: JsValue) -> Result<CachedSource, String> {
+    let array: Array = value
+        .dyn_into()
+        .map_err(|_| "module load returned a non-array".to_owned())?;
+    let kind = array.get(0).as_string().unwrap_or_default();
+    let payload = array.get(1);
+    let text = || {
+        payload
+            .as_string()
+            .ok_or_else(|| "module load payload is not a string".to_owned())
+    };
+    match kind.as_str() {
+        "ns" => Ok(CachedSource::NativeNamespace(payload)),
+        "source" => Ok(CachedSource::Source(text()?)),
+        "json" => Ok(CachedSource::Json(text()?)),
+        "text" => Ok(CachedSource::Text(text()?)),
+        other => Err(format!("unknown module load kind {other}")),
+    }
+}
+
+async fn await_source_promise(promise: Promise) -> Result<CachedSource, String> {
+    let value = wasm_bindgen_futures::JsFuture::from(promise)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    decode_cached_source(value)
+}
+
+async fn load_source_once(
+    url: &str,
+    referrer: &str,
+    module_type: Option<&str>,
+    allow_native: bool,
+) -> Result<CachedSource, String> {
+    if allow_native {
+        if let Some(namespace) = try_native_import(url, module_type).await {
+            return Ok(CachedSource::NativeNamespace(namespace));
+        }
+    }
+    let payload = fetch_module(url, referrer, module_type).await?;
+    cached_from_payload(url, payload)
+}
+
+enum LoadPlan {
+    Cached(CachedSource),
+    Pending(Promise),
+    Start,
+}
+
+async fn load_source_shared(
+    url: String,
+    referrer: String,
+    module_type: Option<String>,
+    allow_native: bool,
+) -> Result<CachedSource, String> {
+    let key = (url.clone(), module_type.clone());
+    let plan = try_with_module_state(|state| {
+        if let Some(source) = state.sources.get(&key) {
+            return LoadPlan::Cached(source.clone());
+        }
+        if let Some(promise) = state.source_inflight.get(&key) {
+            return LoadPlan::Pending(promise.clone());
+        }
+        LoadPlan::Start
+    })
+    .unwrap_or(LoadPlan::Start);
+    match plan {
+        LoadPlan::Cached(source) => return Ok(source),
+        LoadPlan::Pending(promise) => return await_source_promise(promise).await,
+        LoadPlan::Start => {}
+    }
+    let task_key = key.clone();
+    let promise = wasm_bindgen_futures::future_to_promise(AssertUnwindSafe(async move {
+        let outcome = load_source_once(&url, &referrer, module_type.as_deref(), allow_native).await;
+        try_with_module_state(|state| {
+            state.source_inflight.remove(&task_key);
+            if let Ok(source) = &outcome {
+                state.sources.insert(task_key.clone(), source.clone());
+            }
+        });
+        match outcome {
+            Ok(source) => Ok(encode_cached_source(&source)),
+            Err(message) => Err(JsValue::from_str(&message)),
+        }
+    }));
+    let _ = try_with_module_state(|state| {
+        state.source_inflight.insert(key.clone(), promise.clone());
+    });
+    await_source_promise(promise).await
 }
 
 fn requests_of(source: &str) -> Result<Vec<(String, Option<String>)>, String> {
@@ -273,7 +445,7 @@ fn prefetch<'a>(
     referrer: String,
     module_type: Option<String>,
     map: &'a mut SourceMap,
-    seen: &'a mut HashSet<(String, Option<String>)>,
+    seen: &'a mut HashSet<ModuleKey>,
     depth: u32,
 ) -> PrefetchFuture<'a> {
     Box::pin(async move {
@@ -281,12 +453,12 @@ fn prefetch<'a>(
         if !seen.insert(key.clone()) || depth > 64 {
             return Ok(());
         }
-        let payload = fetch_module(&url, &referrer, module_type.as_deref()).await?;
-        let requests = match &payload {
-            FetchedModule::Source(source) => requests_of(source)?,
+        let loaded =
+            load_source_shared(url.clone(), referrer, module_type.clone(), depth > 0).await?;
+        let requests = match &loaded {
+            CachedSource::Source(source) => requests_of(source)?,
             _ => Vec::new(),
         };
-        let loaded = module_source_from_payload(&url, payload)?;
         map.insert(key, loaded);
         for (specifier, dep_type) in requests {
             let resolved = resolve_module(&specifier, Some(&url), dep_type.as_deref())?;
@@ -297,7 +469,7 @@ fn prefetch<'a>(
 }
 
 struct CacheLoader<'a> {
-    sources: &'a SourceMap,
+    sources: &'a HashMap<ModuleKey, ModuleSource>,
 }
 
 impl ModuleSourceLoader for CacheLoader<'_> {
@@ -322,9 +494,93 @@ impl ModuleSourceLoader for CacheLoader<'_> {
     }
 }
 
-fn evaluate_sources(entry_url: &str, sources: &mut SourceMap) -> Result<JsValue, String> {
-    let mut loader = CacheLoader { sources };
-    super::runtime::evaluate_module(entry_url, &mut loader)
+fn define_module_tag(object: &Object) {
+    let descriptor = Object::new();
+    let value = JsValue::from_str("Module");
+    let enumerable = JsValue::FALSE;
+    if Reflect::set(&descriptor, &JsValue::from_str("value"), &value).is_err() {
+        return;
+    }
+    if Reflect::set(&descriptor, &JsValue::from_str("enumerable"), &enumerable).is_err() {
+        return;
+    }
+    let tag: JsValue = js_sys::Symbol::to_string_tag().into();
+    let _ = Reflect::define_property(object, &tag, &descriptor);
+}
+
+fn convert_namespace(
+    vm: &mut Vm,
+    host: &mut WindBridgeHost<V8Host>,
+    shared: &SharedRef,
+    namespace: Value,
+) -> Result<JsValue, RuntimeError> {
+    let keys = wind::vm::own_enumerable_keys(vm, host, namespace)
+        .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
+    let object = Object::new();
+    for key in keys {
+        let value = wind::vm::get_element(vm, host, namespace, key)
+            .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
+        let key_js = convert_out(vm, shared, key);
+        let value_js = convert_out(vm, shared, value);
+        let _ = Reflect::set(&object, &key_js, &value_js);
+    }
+    define_module_tag(&object);
+    let _ = vm.reclaim_atoms(64);
+    Ok(object.into())
+}
+
+fn evaluate_sources(
+    entry_url: &str,
+    module_type: Option<&str>,
+    sources: &mut SourceMap,
+) -> Result<JsValue, String> {
+    let cached = std::mem::take(sources);
+    with_page_realm(|vm, host, shared| {
+        let mut converted = HashMap::with_capacity(cached.len());
+        for (key, source) in cached {
+            converted.insert(key, source.into_module_source(vm, shared));
+        }
+        let mut loader = CacheLoader {
+            sources: &converted,
+        };
+        let namespace = with_module_state(|state| {
+            let host_hooks: &mut dyn wind::host::HostHooks<Vm> = host;
+            state
+                .runtime
+                .load_and_evaluate_vm_with_host_typed(
+                    vm,
+                    Some(host_hooks),
+                    entry_url,
+                    module_type,
+                    &mut loader,
+                )
+                .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))
+        })?;
+        convert_namespace(vm, host, shared, namespace)
+    })
+    .map_err(|error| error.stack)
+}
+
+async fn import_entry(
+    resolved: String,
+    referrer_url: String,
+    module_type: Option<String>,
+) -> Result<JsValue, String> {
+    if let Some(namespace) = try_native_import(&resolved, module_type.as_deref()).await {
+        return Ok(namespace);
+    }
+    let mut map = SourceMap::new();
+    let mut seen = HashSet::new();
+    prefetch(
+        resolved.clone(),
+        referrer_url,
+        module_type.clone(),
+        &mut map,
+        &mut seen,
+        0,
+    )
+    .await?;
+    evaluate_sources(&resolved, module_type.as_deref(), &mut map)
 }
 
 pub(crate) fn spawn_import(
@@ -332,24 +588,55 @@ pub(crate) fn spawn_import(
     referrer_url: String,
     module_type: Option<String>,
 ) -> Promise {
-    wasm_bindgen_futures::future_to_promise(AssertUnwindSafe(async move {
-        let resolved = resolve_module(&specifier, Some(&referrer_url), module_type.as_deref())
-            .map_err(|message| JsValue::from_str(&message))?;
-        if let Some(namespace) = try_native_import(&resolved, module_type.as_deref()).await {
-            return Ok(namespace);
+    let resolved = match resolve_module(&specifier, Some(&referrer_url), module_type.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(message) => {
+            return wasm_bindgen_futures::future_to_promise(AssertUnwindSafe(async move {
+                Err(JsValue::from_str(&message))
+            }));
         }
-        let mut map = SourceMap::new();
-        let mut seen = HashSet::new();
-        prefetch(
-            resolved.clone(),
-            referrer_url,
-            module_type,
-            &mut map,
-            &mut seen,
-            0,
-        )
-        .await
-        .map_err(|message| JsValue::from_str(&message))?;
-        evaluate_sources(&resolved, &mut map).map_err(|message| JsValue::from_str(&message))
-    }))
+    };
+    let key = (resolved.clone(), module_type.clone());
+    enum Plan {
+        Cached(JsValue),
+        Pending(Promise),
+        Start,
+    }
+    let plan = try_with_module_state(|state| {
+        if let Some(namespace) = state.namespaces.get(&key) {
+            return Plan::Cached(namespace.clone());
+        }
+        if let Some(promise) = state.inflight.get(&key) {
+            return Plan::Pending(promise.clone());
+        }
+        Plan::Start
+    })
+    .unwrap_or(Plan::Start);
+    match plan {
+        Plan::Cached(namespace) => Promise::resolve(&namespace),
+        Plan::Pending(promise) => promise,
+        Plan::Start => {
+            let task_key = key.clone();
+            let promise = wasm_bindgen_futures::future_to_promise(AssertUnwindSafe(async move {
+                let cached =
+                    try_with_module_state(|state| state.namespaces.get(&task_key).cloned())
+                        .flatten();
+                let outcome = match cached {
+                    Some(namespace) => Ok(namespace),
+                    None => import_entry(resolved, referrer_url, module_type).await,
+                };
+                try_with_module_state(|state| {
+                    state.inflight.remove(&task_key);
+                    if let Ok(namespace) = &outcome {
+                        state.namespaces.insert(task_key.clone(), namespace.clone());
+                    }
+                });
+                outcome.map_err(|message| JsValue::from_str(&message))
+            }));
+            let _ = try_with_module_state(|state| {
+                state.inflight.insert(key.clone(), promise.clone());
+            });
+            promise
+        }
+    }
 }

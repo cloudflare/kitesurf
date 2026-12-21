@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::panic::AssertUnwindSafe;
 
-use js_sys::{Array, Function, Object, Promise, Reflect};
+use js_sys::{Array, Function, Object, Promise};
 use wasm_bindgen::{JsCast, JsValue};
 use wind::compiler::evict_chunk;
 use wind::error::ErrorKind;
@@ -69,6 +69,7 @@ fn drop_wind_queue_microtask(vm: &mut Vm) {
 
 impl V8Runtime {
     fn new() -> Result<Self, RuntimeError> {
+        super::modules::reset_module_state();
         let target: JsValue = js_sys::global().into();
         let page = build_realm(target)?;
         with_active_vm(&page.shared, (), |vm| {
@@ -269,32 +270,11 @@ pub(crate) fn eval_page(src: &str, url: Option<&str>) -> Result<JsValue, Runtime
     })
 }
 
-pub(crate) fn evaluate_module(
-    entry_url: &str,
-    loader: &mut dyn wind::module::runtime::ModuleSourceLoader,
-) -> Result<JsValue, String> {
-    let handle = with_runtime(|runtime| Ok(runtime.page.clone())).map_err(|error| error.stack)?;
-    with_realm(&handle, |vm, host, shared, _code| {
-        let intrinsics = vm.intrinsics;
-        let mut module_runtime = wind::module::runtime::ModuleRuntime::new();
-        let namespace = module_runtime
-            .load_and_evaluate_vm_with_host(vm, intrinsics, loader, host, entry_url)
-            .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-        let keys = wind::vm::own_enumerable_keys(vm, host, namespace)
-            .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-        let object = Object::new();
-        for key in keys {
-            let value = wind::vm::get_element(vm, host, namespace, key)
-                .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-            let key_js = convert_out(vm, shared, key);
-            let value_js = convert_out(vm, shared, value);
-            let _ = Reflect::set(&object, &key_js, &value_js);
-        }
-        drop(module_runtime);
-        let _ = vm.reclaim_atoms(64);
-        Ok(object.into())
-    })
-    .map_err(|error| error.stack)
+pub(super) fn with_page_realm<T>(
+    run: impl FnOnce(&mut Vm, &mut WindBridgeHost<V8Host>, &SharedRef) -> Result<T, RuntimeError>,
+) -> Result<T, RuntimeError> {
+    let handle = with_runtime(|runtime| Ok(runtime.page.clone()))?;
+    with_realm(&handle, |vm, host, shared, _code| run(vm, host, shared))
 }
 
 pub(crate) fn eval_sync(src: &str) -> String {
