@@ -78,8 +78,8 @@ pub(crate) struct Shared {
     pub entries: Vec<Option<HandleEntry>>,
     pub free: Vec<u32>,
     pub objects: js_sys::WeakMap<JsValue, JsValue>,
-    pub keys: Vec<String>,
-    key_ids: HashMap<String, u32>,
+    keys: Vec<Rc<str>>,
+    key_ids: HashMap<Rc<str>, u32>,
     pub wind_objs: HashMap<u32, ObjectId>,
     pub proxy_handles: Vec<Option<ProxyEntry>>,
     pub proxy_by_target: js_sys::WeakMap<JsValue, JsValue>,
@@ -390,15 +390,23 @@ impl Shared {
             return id;
         }
         let id = self.keys.len() as u32 + 1;
-        self.keys.push(key.to_owned());
-        self.key_ids.insert(key.to_owned(), id);
+        let text: Rc<str> = Rc::from(key);
+        self.keys.push(text.clone());
+        self.key_ids.insert(text, id);
         id
     }
 
-    /// Returns the text interned under a bridge key id.
-    pub(crate) fn key_text(&self, key_id: u32) -> Option<String> {
+    // A getter can reenter the bridge and intern another key. Keep the text alive
+    // without holding a borrow of Shared or copying its bytes on every access.
+    pub(crate) fn key_text(&self, key_id: u32) -> Option<Rc<str>> {
         let index = (key_id as usize).checked_sub(1)?;
         self.keys.get(index).cloned()
+    }
+
+    pub(crate) fn fast_key(&self, key_id: u32) -> Option<Rc<str>> {
+        let index = (key_id as usize).checked_sub(1)?;
+        let key = self.keys.get(index)?;
+        crate::js::wind_dom_fastpath::is_fast_key(key).then(|| key.clone())
     }
 
     /// Registers a Wind value behind a fresh proxy id and returns the id.
