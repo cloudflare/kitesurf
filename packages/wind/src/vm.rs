@@ -92,7 +92,7 @@ pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = 65_536;
 /// Maximum nested native or Rust-entry calls before `RangeError`.
 pub(crate) const MAX_NATIVE_DEPTH: u32 = 512;
 pub const FUEL_EXHAUSTED_MESSAGE: &str =
-    "RuntimeLimitError: reached the maximum number of iteration loops";
+    "RuntimeLimitError: reached the maximum number of iteration loops on this execution";
 /// Native work units per fuel step: one dense element or string code unit is a unit, and an
 /// element access through the property protocol (`ELEMENT_ACCESS_WORK`) is a quarter step.
 pub(crate) const NATIVE_WORK_PER_STEP: u64 = 32;

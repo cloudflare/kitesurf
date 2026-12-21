@@ -891,7 +891,7 @@ mod tests {
         assert_eq!(err_kind("'x'.repeat(-1)"), ErrorKind::RangeError);
     }
 
-    const LOOPS: &str = "RuntimeLimitError: reached the maximum number of iteration loops";
+    const LOOPS: &str = crate::vm::FUEL_EXHAUSTED_MESSAGE;
 
     #[test]
     fn string_kernels_spend_and_exhaust_back_edge_fuel() {

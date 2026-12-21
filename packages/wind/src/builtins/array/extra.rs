@@ -931,7 +931,7 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::RangeError, "{source}");
         }
     }
-    const LOOPS: &str = "RuntimeLimitError: reached the maximum number of iteration loops";
+    const LOOPS: &str = crate::vm::FUEL_EXHAUSTED_MESSAGE;
     fn eval_with_fuel(source: &str, fuel: u64) -> (String, u64) {
         let mut engine = crate::Engine::new().expect("engine");
         engine.realm_mut().vm.fuel = fuel;

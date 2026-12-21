@@ -156,20 +156,6 @@ fn force_collect() -> Result<String, RuntimeError> {
     with_runtime(|runtime| runtime.force_collect())
 }
 
-pub(crate) fn error_name(kind: ErrorKind) -> &'static str {
-    match kind {
-        ErrorKind::Error => "Error",
-        ErrorKind::SyntaxError => "SyntaxError",
-        ErrorKind::TypeError => "TypeError",
-        ErrorKind::ReferenceError => "ReferenceError",
-        ErrorKind::RangeError => "RangeError",
-        ErrorKind::UriError => "URIError",
-        ErrorKind::EvalError => "EvalError",
-        ErrorKind::AggregateError => "AggregateError",
-        ErrorKind::InternalError => "InternalError",
-    }
-}
-
 pub(crate) fn push_json_string(out: &mut String, text: &str) {
     for ch in text.chars() {
         match ch {
@@ -254,8 +240,6 @@ mod tests {
         let syntax = eval_page_at("let x = ;", "https://example.test/app.js").expect_err("syntax");
         assert_eq!(syntax.kind, ErrorKind::SyntaxError);
         assert!(syntax.stack.contains("https://example.test/app.js:1:"));
-        assert_eq!(error_name(ErrorKind::TypeError), "TypeError");
-        assert_eq!(error_name(ErrorKind::RangeError), "RangeError");
         let src = "var hits = 0; queueMicrotask(function() { hits++; }); \
                    Promise.resolve(1).then(function() { hits += 10; }); hits";
         assert_eq!(eval_page(src).expect("schedule").as_i32(), Some(0));

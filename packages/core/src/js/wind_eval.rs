@@ -405,10 +405,10 @@ pub fn is_budget_exhausted(error: &JsError) -> bool {
         && (error.message == FUEL_EXHAUSTED_MESSAGE || error.message == MICROTASK_BUDGET_MESSAGE)
 }
 
-/// Returns the ECMAScript error class name for `kind`.
+/// Returns the ECMAScript error class name for `kind`. JavaScript has no `InternalError`.
 pub fn error_kind_name(kind: ErrorKind) -> &'static str {
     match kind {
-        ErrorKind::Error => "Error",
+        ErrorKind::Error | ErrorKind::InternalError => "Error",
         ErrorKind::SyntaxError => "SyntaxError",
         ErrorKind::TypeError => "TypeError",
         ErrorKind::ReferenceError => "ReferenceError",
@@ -416,7 +416,6 @@ pub fn error_kind_name(kind: ErrorKind) -> &'static str {
         ErrorKind::UriError => "URIError",
         ErrorKind::EvalError => "EvalError",
         ErrorKind::AggregateError => "AggregateError",
-        ErrorKind::InternalError => "InternalError",
     }
 }
 
@@ -645,7 +644,7 @@ mod tests {
         assert!(is_budget_exhausted(&error));
         assert_eq!(
             format_js_error(&error),
-            "InternalError: microtask budget exhausted"
+            "Error: microtask budget exhausted"
         );
         limited.set_budget(EvalBudget::default());
         assert_eq!(
@@ -682,7 +681,7 @@ mod tests {
         assert_eq!(ctx.stats().fuel_used, 10);
         assert_eq!(
             format_js_error(&error),
-            format!("InternalError: {FUEL_EXHAUSTED_MESSAGE}")
+            format!("Error: {FUEL_EXHAUSTED_MESSAGE}")
         );
         ctx.set_budget(EvalBudget::default());
         let done = ctx.eval_script(src).expect("unbounded loop");

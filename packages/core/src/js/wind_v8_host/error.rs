@@ -99,9 +99,6 @@ pub(crate) fn error_to_js(error: &RuntimeError) -> JsValue {
         }
         ErrorKind::Error | ErrorKind::InternalError => js_sys::Error::new(&error.message).into(),
     };
-    if error.kind == ErrorKind::InternalError {
-        set_string_prop(&value, "name", "InternalError");
-    }
     // Keep a Wind source location; plain messages keep V8's generated stack.
     if error.stack.contains('\n') || error.kind == ErrorKind::InternalError {
         set_string_prop(&value, "stack", &error.stack);

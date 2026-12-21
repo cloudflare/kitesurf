@@ -573,7 +573,8 @@ pub(crate) fn reentry_stats() -> (u32, u32, u32) {
     (depth, max, unchap)
 }
 
-const DEFAULT_LOOP_FUEL: u64 = 5_000_000;
+/// Loop iterations allowed per outermost entry before a runaway script is stopped.
+const DEFAULT_LOOP_FUEL: u64 = 50_000_000;
 
 /// Makes `vm` available to V8 callbacks for a realm's shared state.
 pub(crate) fn return_parked_vm(vm: Vm, shared: &SharedRef) {
