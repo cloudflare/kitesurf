@@ -64,10 +64,6 @@ fn slot_offset(cache: &InlineCache) -> u16 {
     (cache.slot_or_pic & SLOT_MASK) as u16
 }
 
-fn overflow_slot(cache: &InlineCache) -> bool {
-    cache.slot_or_pic & OVERFLOW_BIT != 0
-}
-
 fn pack_kind(kind: IcKind) -> u32 {
     kind as u32
 }
@@ -92,19 +88,12 @@ fn entry_meta(entry: &PicEntry) -> u32 {
     entry.aux >> 8
 }
 
-fn read_own_value(
-    vm: &Vm,
-    id: ObjectId,
-    header: ObjHeader,
-    offset: u16,
-    overflow: bool,
-) -> Option<Value> {
-    if !overflow {
-        return Some(vm.heap.inline_value(id, offset as u8));
-    }
+/// Reads the property at `offset`. Objects of one shape can have different inline capacities, so
+/// the receiver decides whether the slot is inline, not the object that filled the cache.
+fn read_own_value(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u16) -> Option<Value> {
     let inline = u16::from(header.inline_cap);
     if offset < inline {
-        return None;
+        return Some(vm.heap.inline_value(id, offset as u8));
     }
     vm.heap
         .overflows
@@ -117,9 +106,7 @@ fn try_fast_get(vm: &mut Vm, cache: InlineCache, id: ObjectId, header: ObjHeader
         return None;
     }
     match cache.kind() {
-        IcKind::OwnInline if !overflow_slot(&cache) => {
-            Some(vm.heap.inline_value(id, slot_offset(&cache) as u8))
-        }
+        IcKind::OwnInline => read_own_value(vm, id, header, slot_offset(&cache)),
         IcKind::ArrayLength if header.kind == ObjectKind::Array => Some(Value::from_number(
             f64::from(property::array_length(vm, id)),
         )),
@@ -159,12 +146,8 @@ fn try_mono_get(vm: &mut Vm, cache: InlineCache, id: ObjectId, header: ObjHeader
         return None;
     }
     match cache.kind() {
-        IcKind::OwnInline => let_read_inline(vm, id, cache),
-        IcKind::OwnOverflow => {
-            if !overflow_slot(&cache) {
-                return None;
-            }
-            read_own_value(vm, id, header, slot_offset(&cache), true)
+        IcKind::OwnInline | IcKind::OwnOverflow => {
+            read_own_value(vm, id, header, slot_offset(&cache))
         }
         IcKind::ProtoConst => super::ic::fast_proto_get(vm, cache, header.proto),
         IcKind::ArrayLength => {
@@ -180,14 +163,6 @@ fn try_mono_get(vm: &mut Vm, cache: InlineCache, id: ObjectId, header: ObjHeader
     }
 }
 
-fn let_read_inline(vm: &Vm, id: ObjectId, cache: InlineCache) -> Option<Value> {
-    let offset = slot_offset(&cache);
-    if overflow_slot(&cache) {
-        return None;
-    }
-    Some(vm.heap.inline_value(id, offset as u8))
-}
-
 fn try_pic_get(
     vm: &Vm,
     table: &PicTable,
@@ -201,17 +176,9 @@ fn try_pic_get(
             continue;
         }
         match entry_kind(&entry) {
-            IcKind::OwnInline => {
-                if let Some(value) = vm
-                    .heap
-                    .get_inline(id, (entry.slot_or_target & SLOT_MASK) as u8)
-                {
-                    return Some(value);
-                }
-            }
-            IcKind::OwnOverflow => {
+            IcKind::OwnInline | IcKind::OwnOverflow => {
                 let offset = (entry.slot_or_target & SLOT_MASK) as u16;
-                if let Some(value) = read_own_value(vm, id, header, offset, true) {
+                if let Some(value) = read_own_value(vm, id, header, offset) {
                     return Some(value);
                 }
             }
@@ -466,24 +433,7 @@ fn try_mono_set(
         return false;
     }
     match cache.kind() {
-        IcKind::OwnInline => {
-            let Some(slot) = vm.heap.shapes.lookup(header.shape, cache.atom) else {
-                return false;
-            };
-            if slot.flags.is_accessor() || !slot.flags.is_writable() {
-                return false;
-            }
-            let offset = slot_offset(&cache);
-            if property::write_own_slot(vm, id, offset, value).is_err() {
-                return false;
-            }
-            bump_if_proto(vm, id);
-            true
-        }
-        IcKind::OwnOverflow => {
-            if !overflow_slot(&cache) {
-                return false;
-            }
+        IcKind::OwnInline | IcKind::OwnOverflow => {
             let Some(slot) = vm.heap.shapes.lookup(header.shape, cache.atom) else {
                 return false;
             };
@@ -549,6 +499,11 @@ fn try_pic_set(
             IcKind::TransitionInline => {
                 let next_shape = ShapeId(entry.slot_or_target);
                 let offset = entry_meta(&entry) as u16;
+                if header.flags & crate::heap::FLAG_EXTENSIBLE == 0
+                    || offset >= u16::from(header.inline_cap)
+                {
+                    continue;
+                }
                 let mut next_header = header;
                 next_header.shape = next_shape;
                 vm.heap.set_header(id, &next_header);
@@ -893,5 +848,65 @@ pub(crate) fn set_prop_ic(
         }
         Ok(false) => OpResult::Value(Value::FALSE),
         Err(error) => exception::raise_error(vm, instr_pc, error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Runs `body` for every ordered pair of ways to build `{ p: 1, q: 2 }`.
+    fn for_each_pair(body: &str) -> String {
+        let source = format!(
+            "(() => {{ 'use strict'; \
+             const make = [() => ({{ p: 1, q: 2 }}), () => ({{ ...{{ p: 1, q: 2 }} }}), \
+                 () => {{ const o = {{}}; o.p = 1; o.q = 2; return o }}, \
+                 () => Object.assign({{}}, {{ p: 1, q: 2 }}), () => JSON.parse('{{\"p\":1,\"q\":2}}'), \
+                 () => {{ const {{ ...o }} = {{ p: 1, q: 2 }}; return o }}, \
+                 () => new (class {{ p = 1; q = 2 }})]; \
+             const bad = []; \
+             make.forEach((a, i) => make.forEach((b, j) => {{ \
+                 const got = (() => {{ {body} }})(); if (got !== 'ok') bad.push([i, j, got]) }})); \
+             return bad.join(';') }})()"
+        );
+        crate::eval_fresh(&source).expect("eval")
+    }
+
+    #[test]
+    fn cached_reads_find_slots_in_objects_built_another_way() {
+        // A fresh function has an empty cache; `z` first makes the second one polymorphic.
+        let reads = "const get = eval('(o) => o.p * 10 + o.q'); WARM get(a()); get(a()); \
+                     const got = [get(b()), get(b()), get(a())].join(); \
+                     return got === '12,12,12' ? 'ok' : got";
+        assert_eq!(for_each_pair(&reads.replace("WARM", "")), "");
+        assert_eq!(
+            for_each_pair(&reads.replace("WARM", "get({ z: 0, p: 0, q: 0 });")),
+            ""
+        );
+    }
+
+    #[test]
+    fn cached_writes_find_slots_in_objects_built_another_way() {
+        let writes = "const set = eval('(o, v) => { o.p = v; o.q = v + 1 }'); WARM \
+                      const x = a(), y = b(); set(x, 3); set(x, 4); set(y, 5); set(y, 6); \
+                      const got = JSON.stringify([x, y]); \
+                      return got === '[{\"p\":4,\"q\":5},{\"p\":6,\"q\":7}]' ? 'ok' : got";
+        assert_eq!(for_each_pair(&writes.replace("WARM", "")), "");
+        assert_eq!(
+            for_each_pair(&writes.replace("WARM", "set({ z: 0, p: 0, q: 0 }, 1);")),
+            ""
+        );
+    }
+
+    #[test]
+    fn cached_additions_respect_objects_that_cannot_grow() {
+        let source = "(() => { const add = (o) => { o.p = 1 }; \
+            for (let i = 0; i < 3; i++) { add({ a: 1 }); add({ b: 1 }) } \
+            const out = []; \
+            for (const o of [{ a: 1 }, { ...{ b: 1 } }]) { Object.preventExtensions(o); add(o); \
+                out.push(JSON.stringify(o)) } \
+            return out.join() })()";
+        assert_eq!(
+            crate::eval_fresh(source).expect("eval"),
+            "{\"a\":1},{\"b\":1}"
+        );
     }
 }
