@@ -650,11 +650,11 @@ fn layout_origin_untransformed(tree: &FragmentTree, frag_id: FragmentId) -> Opti
     let mut x = 0.0f32;
     let mut y = 0.0f32;
     let mut current = Some(frag_id);
-    let mut seen = HashSet::new();
+    // A valid parent chain can't visit more fragments than the arena holds.
+    // Bound the walk without allocating a visited set for every offset read.
+    let mut remaining = tree.len();
     while let Some(id) = current {
-        if !seen.insert(id) {
-            return None;
-        }
+        remaining = remaining.checked_sub(1)?;
         let fragment = tree.get(id)?;
         x += fragment.border_rect.x;
         y += fragment.border_rect.y;
@@ -1377,17 +1377,22 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
     if !in_rendered_flat_tree(doc, node) {
         return None;
     }
+    // Without shadow roots, each flat-tree ancestor is a DOM ancestor too.
+    // Only slotted content needs the extra walk to exclude shadow-only parents.
+    let has_shadow_roots = doc.has_shadow_roots();
     let mut ancestors = HashSet::new();
-    let mut cur = doc.links(node).and_then(|links| links.parent);
-    for _ in 0..4096 {
-        let Some(id) = cur else {
-            break;
-        };
-        ancestors.insert(id);
-        cur = doc
-            .links(id)
-            .and_then(|links| links.parent)
-            .or_else(|| flat_tree_parent(doc, id));
+    if has_shadow_roots {
+        let mut cur = doc.links(node).and_then(|links| links.parent);
+        for _ in 0..4096 {
+            let Some(id) = cur else {
+                break;
+            };
+            ancestors.insert(id);
+            cur = doc
+                .links(id)
+                .and_then(|links| links.parent)
+                .or_else(|| flat_tree_parent(doc, id));
+        }
     }
     let mut need_fixed_cb = own_position == Position::Fixed;
     let mut cur = flat_tree_parent(doc, node);
@@ -1402,7 +1407,7 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
             let p_position = doc
                 .primary_styles(pid)
                 .map_or(Position::Static, |styles| *styles.get_box().get_position());
-            let p_is_ancestor = ancestors.contains(&pid);
+            let p_is_ancestor = !has_shadow_roots || ancestors.contains(&pid);
             if need_fixed_cb {
                 if !is_fixed_offset_parent(doc, pid) {
                     cur = flat_tree_parent(doc, pid);
