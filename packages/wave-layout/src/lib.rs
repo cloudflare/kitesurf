@@ -260,14 +260,12 @@ impl LayoutEngine {
             (frag, ctx.cache_hits, ctx.cache_misses)
         };
         self.fragments.set_root(root_frag);
-        if let Some(grid) = self.round_grid {
-            round_grid::round_tree(
-                &mut self.fragments,
-                &self.boxes,
-                grid,
-                &mut self.round_backup,
-            );
-        }
+        round_grid::round_tree(
+            &mut self.fragments,
+            &self.boxes,
+            self.round_grid.unwrap_or(round_grid::LAYOUT_UNIT),
+            &mut self.round_backup,
+        );
         self.restore_scroll_offsets();
         self.cache_hits = hits;
         self.cache_misses = misses;
@@ -332,7 +330,7 @@ impl LayoutEngine {
         (-2.0 * vh, 3.0 * vh)
     }
 
-    /// Set the fragment rounding grid, or `None` for whole-pixel rounding.
+    /// Set the fragment rounding grid, or `None` for Chrome's 1/64 px layout unit.
     pub fn set_round_grid(&mut self, grid: Option<(f32, f32)>) {
         let ok = |v: f32| v.is_finite() && v >= 1.0;
         self.round_grid = grid.filter(|&(w, h)| ok(w) && ok(h));
@@ -621,19 +619,15 @@ impl LayoutEngine {
             width: rect.width,
             height: rect.height,
         });
-        if let Some(grid) = self.round_grid {
-            round_grid::round_subtree(
-                &mut self.fragments,
-                &self.boxes,
-                grid,
-                &mut self.round_backup,
-                old_id,
-                root_rect,
-                parent_origin,
-            );
-        } else if let Some(slot) = self.fragments.get_mut(old_id) {
-            slot.border_rect = root_rect;
-        }
+        round_grid::round_subtree(
+            &mut self.fragments,
+            &self.boxes,
+            self.round_grid.unwrap_or(round_grid::LAYOUT_UNIT),
+            &mut self.round_backup,
+            old_id,
+            root_rect,
+            parent_origin,
+        );
         true
     }
 

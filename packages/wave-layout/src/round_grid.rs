@@ -10,6 +10,9 @@ use crate::geometry::{PhysicalEdges, PhysicalRect};
 use crate::style_extract::BorderCollapse;
 use crate::FragmentId;
 
+/// The unit Chrome stores layout in, so edges that should meet are exactly equal.
+pub(crate) const LAYOUT_UNIT: (f32, f32) = (1.0 / 64.0, 1.0 / 64.0);
+
 /// Saved pre-rounding state so incremental cache reuse sees unrounded geometry.
 #[derive(Debug, Default)]
 pub(crate) struct RoundBackup {
@@ -70,11 +73,7 @@ fn snap(value: f32, step: f32) -> f32 {
     if !value.is_finite() {
         return value;
     }
-    if step <= 1.0 {
-        value.round()
-    } else {
-        (value / step).round() * step
-    }
+    (value / step).round() * step
 }
 
 fn pixel_edge(value: f32) -> f32 {
@@ -233,33 +232,6 @@ fn apply_cell_grid(
     shift_fragment_lines(tree, id, dx, dy);
 }
 
-fn preserve_inline_axis(
-    fragment: &crate::fragment::Fragment,
-    boxes: &BoxTree,
-    rect: PhysicalRect,
-    rounded: &mut PhysicalRect,
-) {
-    if !fragment.is_inline_level() {
-        return;
-    }
-    let Some(node) = boxes.get(fragment.box_id) else {
-        return;
-    };
-    if !matches!(
-        node.kind,
-        BoxKind::InlineBlock | BoxKind::Flex | BoxKind::Grid | BoxKind::Table
-    ) {
-        return;
-    }
-    let style = boxes.style_by_id(node.style_id);
-    // Inline-level atomic sizes come from shaping; rounding them disagrees with text runs.
-    if style.writing_mode.is_vertical() {
-        rounded.height = rect.height;
-    } else {
-        rounded.width = rect.width;
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn round_fragment(
     tree: &mut FragmentTree,
@@ -279,15 +251,12 @@ fn round_fragment(
     let steps = cell_steps(&fragment, boxes, grid);
     let rounded_pos = (snap(pos.0, steps.0), snap(pos.1, steps.1));
     let rounded_far = (snap(far.0, steps.0), snap(far.1, steps.1));
-    let mut new_rect = PhysicalRect {
+    let new_rect = PhysicalRect {
         x: rounded_pos.0 - rounded_parent_x,
         y: rounded_pos.1 - rounded_parent_y,
         width: (rounded_far.0 - rounded_pos.0).max(0.0),
         height: (rounded_far.1 - rounded_pos.1).max(0.0),
     };
-    if !use_cell_grid {
-        preserve_inline_axis(&fragment, boxes, rect, &mut new_rect);
-    }
     backup.rects.push((id, rect));
     if use_cell_grid {
         let border = fragment.border(tree);

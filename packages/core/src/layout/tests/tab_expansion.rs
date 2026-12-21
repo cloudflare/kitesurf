@@ -91,6 +91,9 @@ fn layout_lines(style: &str, text: &str) -> Vec<Vec<GlyphPos>> {
     line_glyphs(&document(style, text))
 }
 
+/// Box sizes are rounded to 1/64 px, so a sum of two can be one unit off each way.
+const SIZE_ROUNDING: f32 = 1.0 / 32.0;
+
 #[test]
 fn tab_advances_to_tab_stops() {
     let lines = layout_lines("", "\tA\n\t\tB");
@@ -138,7 +141,7 @@ fn intrinsic_max_width_includes_the_tab_stop() {
     let letter = max_content_width("", "X");
     let tabbed = max_content_width("", "\tX");
     assert!(
-        (tabbed - (letter + stop)).abs() < 0.01,
+        (tabbed - (letter + stop)).abs() <= SIZE_ROUNDING,
         "max content width of \"\\tX\" ({tabbed}) != \"X\" ({letter}) + one stop ({stop})"
     );
 
@@ -184,7 +187,7 @@ fn tab_near_a_stop_advances_to_the_following_stop() {
     let letter = max_content_width("", "X");
     let near_width = max_content_width("", "        \tX");
     assert!(
-        (near_width - (2.0 * stop + letter)).abs() < 0.01,
+        (near_width - (2.0 * stop + letter)).abs() <= SIZE_ROUNDING,
         "intrinsic width ({near_width}) must use the following stop ({})",
         2.0 * stop + letter
     );
@@ -216,7 +219,7 @@ fn constrained_break_accounts_for_the_expanded_tab() {
         .map(|glyph| glyph.x + glyph.advance)
         .fold(0.0_f32, f32::max);
     assert!(
-        used >= stop + word && used <= max_advance + space + 0.01,
+        used >= stop + word - SIZE_ROUNDING && used <= max_advance + space + 0.01,
         "first line width ({used}) must include the expanded tab"
     );
 }
