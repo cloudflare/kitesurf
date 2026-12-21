@@ -154,18 +154,18 @@ getrandom_03 = { workspace = true }
 serde-wasm-bindgen = "0.6"
 
 console_error_panic_hook = { workspace = true, optional = true }
-wave-dom = { path = "../wave-dom", optional = true }
-wave-text = { path = "../wave-text", optional = true }
-wave-layout = { path = "../wave-layout", optional = true }
-wave-paint = { path = "../wave-paint", optional = true }
+wave-dom = { path = "../wave-dom" }
+wave-text = { path = "../wave-text" }
+wave-layout = { path = "../wave-layout" }
+wave-paint = { path = "../wave-paint" }
 
 [features]
 native-host = []
 scene-rasterizer-wasm = []
-default = ["console_error_panic_hook", "blitz", "pdf"]
+default = ["console_error_panic_hook", "blitz", "engine-wave", "pdf"]
 blitz = []
-engine-wave = ["dep:wave-dom", "dep:wave-text", "dep:wave-layout", "dep:wave-paint"]
-pdf = ["blitz"]
+engine-wave = []
+pdf = []
 
 [dev-dependencies]
 

@@ -18,6 +18,11 @@ use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::paint::font_container::{inflate_font_container, FontContainer, MAX_DECOMPRESSED_FONT_BYTES};
 use crate::paint::scene_record::{font_data_key, fx_hash_u64};
+use wave_text::fonts::{
+    FontFaceDescriptors as WaveFontFaceDescriptors, FontId as WaveFontId,
+    FontRegistry as WaveFontRegistry, FontStyle as WaveFontStyle,
+    GenericFamily as WaveGenericFamily,
+};
 
 thread_local! {
     static SHARED_FONT_CONTEXT: RefCell<Option<FontContext>> = const { RefCell::new(None) };
@@ -64,6 +69,602 @@ thread_local! {
     // identical faces do not accumulate duplicate blobs in the shared collection.
     static AUTHOR_FACE_KEYS: RefCell<HashSet<(String, u32, u8, u64)>> =
         RefCell::new(HashSet::new());
+
+    static SHARED_WAVE_FONTS: RefCell<Option<WaveFontRegistry>> = const { RefCell::new(None) };
+    static WAVE_FONT_OPS: RefCell<Vec<WaveFontOp>> = const { RefCell::new(Vec::new()) };
+    static WAVE_PATH_IDS: RefCell<HashMap<String, Vec<(WaveFontId, u32)>>> =
+        RefCell::new(HashMap::new());
+    static WAVE_AUTHOR_IDS: RefCell<HashMap<(String, u32, u8), Vec<WaveFontId>>> =
+        RefCell::new(HashMap::new());
+    static WAVE_ALIAS_KEYS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static WAVE_CJK_CHAINS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    static WAVE_EMOJI_FAMILY: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone)]
+enum WaveFontOp {
+    Auto {
+        start: u32,
+    },
+    Descriptors {
+        start: u32,
+        desc: WaveFontFaceDescriptors,
+    },
+    SetGeneric {
+        generic: WaveGenericFamily,
+        family: String,
+    },
+    Alias {
+        alias: String,
+        target: String,
+    },
+    AppendFallback {
+        family: String,
+    },
+    SetScriptFallbacks {
+        script: String,
+        families: Vec<String>,
+    },
+}
+
+fn wave_font_family_name(bytes: &[u8], face_index: u32) -> Option<String> {
+    use skrifa::string::StringId;
+    use skrifa::MetadataProvider;
+    let font = skrifa::FontRef::from_index(bytes, face_index).ok()?;
+    font.localized_strings(StringId::FAMILY_NAME)
+        .english_or_first()
+        .map(|name| name.to_string())
+}
+
+fn wave_register_auto_into(
+    reg: &mut WaveFontRegistry,
+    ops: &mut Vec<WaveFontOp>,
+    bytes: Vec<u8>,
+) -> Vec<WaveFontId> {
+    let Ok(ids) = reg.register_font_bytes(bytes, None, Vec::new()) else {
+        return Vec::new();
+    };
+    if let Some(first) = ids.first() {
+        ops.push(WaveFontOp::Auto {
+            start: first.index(),
+        });
+    }
+    ids
+}
+
+fn wave_register_descriptors_into(
+    reg: &mut WaveFontRegistry,
+    ops: &mut Vec<WaveFontOp>,
+    bytes: Vec<u8>,
+    desc: WaveFontFaceDescriptors,
+) -> Vec<WaveFontId> {
+    let Ok(ids) = reg.register_font_with_descriptors(bytes, desc.clone()) else {
+        return Vec::new();
+    };
+    if let Some(first) = ids.first() {
+        ops.push(WaveFontOp::Descriptors {
+            start: first.index(),
+            desc,
+        });
+    }
+    ids
+}
+
+fn wave_set_generic_into(
+    reg: &mut WaveFontRegistry,
+    ops: &mut Vec<WaveFontOp>,
+    generic: WaveGenericFamily,
+    family: &str,
+) {
+    reg.set_generic_family(generic, family);
+    ops.push(WaveFontOp::SetGeneric {
+        generic,
+        family: family.to_string(),
+    });
+}
+
+fn wave_add_alias_into(
+    reg: &mut WaveFontRegistry,
+    ops: &mut Vec<WaveFontOp>,
+    alias: &str,
+    target: &str,
+) {
+    reg.register_family_alias(alias, target);
+    ops.push(WaveFontOp::Alias {
+        alias: alias.to_string(),
+        target: target.to_string(),
+    });
+}
+
+fn wave_append_fallback_into(reg: &mut WaveFontRegistry, ops: &mut Vec<WaveFontOp>, family: &str) {
+    let before = reg.generation();
+    reg.append_fallback_family(family);
+    if reg.generation() != before {
+        ops.push(WaveFontOp::AppendFallback {
+            family: family.to_string(),
+        });
+    }
+}
+
+fn wave_set_script_fallbacks_into(
+    reg: &mut WaveFontRegistry,
+    ops: &mut Vec<WaveFontOp>,
+    script: &str,
+    families: &[&str],
+) {
+    reg.set_script_fallbacks(script, families);
+    ops.push(WaveFontOp::SetScriptFallbacks {
+        script: script.to_string(),
+        families: families.iter().map(|name| (*name).to_string()).collect(),
+    });
+}
+
+fn record_wave_path_ids(reg: &WaveFontRegistry, path: &str, ids: &[WaveFontId]) {
+    let entries: Vec<(WaveFontId, u32)> = ids
+        .iter()
+        .filter_map(|id| reg.font_blob(*id).map(|(_, face_index)| (*id, face_index)))
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    WAVE_PATH_IDS.with(|cell| {
+        cell.borrow_mut()
+            .entry(path.to_string())
+            .or_default()
+            .extend(entries);
+    });
+}
+
+fn with_wave_cells<R>(f: impl FnOnce(&mut WaveFontRegistry, &mut Vec<WaveFontOp>) -> R) -> R {
+    SHARED_WAVE_FONTS.with(|fonts_cell| {
+        let mut fonts = fonts_cell.borrow_mut();
+        if fonts.is_none() {
+            let (registry, ops) = build_initial_wave_fonts();
+            *fonts = Some(registry);
+            WAVE_FONT_OPS.with(|ops_cell| *ops_cell.borrow_mut() = ops);
+        }
+        WAVE_FONT_OPS.with(|ops_cell| {
+            let mut ops = ops_cell.borrow_mut();
+            f(fonts.as_mut().expect("wave font registry"), &mut ops)
+        })
+    })
+}
+
+fn ensure_wave_fonts_initialized() {
+    SHARED_WAVE_FONTS.with(|cell| {
+        if cell.borrow().is_some() {
+            return;
+        }
+        let (registry, ops) = build_initial_wave_fonts();
+        *cell.borrow_mut() = Some(registry);
+        WAVE_FONT_OPS.with(|ops_cell| *ops_cell.borrow_mut() = ops);
+    });
+}
+
+fn build_initial_wave_fonts() -> (WaveFontRegistry, Vec<WaveFontOp>) {
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut reg = WaveFontRegistry::new();
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut ops = Vec::new();
+    #[cfg(test)]
+    populate_test_wave_fonts(&mut reg, &mut ops);
+    (reg, ops)
+}
+
+#[cfg(test)]
+fn populate_test_wave_fonts(reg: &mut WaveFontRegistry, ops: &mut Vec<WaveFontOp>) {
+    let faces: [(&[u8], &str); 6] = [
+        (NOTO_SANS_TEST_BYTES, "Noto Sans"),
+        (NOTO_SANS_ITALIC_TEST_BYTES, "Noto Sans"),
+        (NOTO_SERIF_TEST_BYTES, "Noto Serif"),
+        (NOTO_SANS_MONO_TEST_BYTES, "Noto Sans Mono"),
+        (NOTO_SANS_SYMBOLS_TEST_BYTES, "Noto Sans Symbols"),
+        (NOTO_SANS_SYMBOLS2_TEST_BYTES, "Noto Sans Symbols 2"),
+    ];
+    let mut names: Vec<String> = Vec::new();
+    for (bytes, fallback_name) in faces {
+        let name = wave_font_family_name(bytes, 0).unwrap_or_else(|| fallback_name.to_string());
+        let ids = wave_register_auto_into(reg, ops, bytes.to_vec());
+        if !ids.is_empty() {
+            names.push(name);
+        }
+    }
+    let sans = "Noto Sans";
+    let serif = "Noto Serif";
+    let mono = "Noto Sans Mono";
+    for (generic, family) in [
+        (WaveGenericFamily::SansSerif, sans),
+        (WaveGenericFamily::SystemUi, sans),
+        (WaveGenericFamily::Serif, serif),
+        (WaveGenericFamily::Monospace, mono),
+        (WaveGenericFamily::Cursive, sans),
+        (WaveGenericFamily::Fantasy, sans),
+        (WaveGenericFamily::Emoji, sans),
+    ] {
+        wave_set_generic_into(reg, ops, generic, family);
+    }
+    let mut base: Vec<String> = Vec::new();
+    for name in [
+        sans,
+        serif,
+        mono,
+        "Noto Sans Symbols",
+        "Noto Sans Symbols 2",
+    ] {
+        if !base
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            base.push(name.to_string());
+        }
+    }
+    for name in &base {
+        wave_append_fallback_into(reg, ops, name);
+    }
+}
+
+fn wave_mirror_auto(
+    bytes: Vec<u8>,
+    path: Option<&'static str>,
+) -> (Vec<WaveFontId>, Option<String>) {
+    let family = wave_font_family_name(&bytes, 0);
+    let ids = with_wave_cells(|reg, ops| {
+        let ids = wave_register_auto_into(reg, ops, bytes);
+        if let Some(path) = path {
+            record_wave_path_ids(reg, path, &ids);
+        }
+        ids
+    });
+    (ids, family)
+}
+
+fn wave_add_alias(alias: &str, target: &str) {
+    WAVE_ALIAS_KEYS.with(|cell| {
+        cell.borrow_mut().insert(alias.to_ascii_lowercase());
+    });
+    with_wave_cells(|reg, ops| wave_add_alias_into(reg, ops, alias, target));
+}
+
+fn wave_append_fallback(family: &str) {
+    with_wave_cells(|reg, ops| wave_append_fallback_into(reg, ops, family));
+}
+
+fn wave_set_script_fallbacks(script: &str, families: &[&str]) {
+    with_wave_cells(|reg, ops| wave_set_script_fallbacks_into(reg, ops, script, families));
+}
+
+fn wave_set_generic(generic: WaveGenericFamily, family: &str) {
+    with_wave_cells(|reg, ops| wave_set_generic_into(reg, ops, generic, family));
+}
+
+fn wave_register_ua_family(
+    faces: Vec<(Vec<u8>, &'static str)>,
+    aliases: &[&'static str],
+) -> Option<String> {
+    let first_present = faces
+        .first()
+        .is_some_and(|(bytes, path)| !bytes.is_empty() && !path.is_empty());
+    if !first_present {
+        return None;
+    }
+    let mut family_name: Option<String> = None;
+    for (bytes, path) in faces {
+        if bytes.is_empty() || path.is_empty() {
+            continue;
+        }
+        let (ids, name) = wave_mirror_auto(bytes, Some(path));
+        if !ids.is_empty() && family_name.is_none() {
+            family_name = name;
+        }
+    }
+    let family_name = family_name?;
+    for alias in aliases {
+        wave_add_alias(alias, &family_name);
+    }
+    Some(family_name)
+}
+
+fn wave_populate_ua_fonts(faces: UaFontBytes, profile: &UaFontProfile) {
+    let [sans_bytes, sans_italic] = faces.sans;
+    let [system_bytes, system_italic] = faces.system;
+    let [serif_bytes, serif_bold, serif_italic] = faces.serif;
+    let [georgia_bytes, georgia_italic] = faces.georgia;
+    let sans = wave_register_ua_family(
+        vec![
+            (sans_bytes, profile.sans[0]),
+            (sans_italic, profile.sans[1]),
+        ],
+        profile.sans_aliases,
+    );
+    let system = wave_register_ua_family(
+        vec![
+            (system_bytes, profile.system[0]),
+            (system_italic, profile.system[1]),
+        ],
+        profile.system_aliases,
+    );
+    let serif = wave_register_ua_family(
+        vec![
+            (serif_bytes, profile.serif[0]),
+            (serif_bold, profile.serif[1]),
+            (serif_italic, profile.serif[2]),
+        ],
+        profile.serif_aliases,
+    );
+    wave_register_ua_family(
+        vec![
+            (georgia_bytes, profile.georgia[0]),
+            (georgia_italic, profile.georgia[1]),
+        ],
+        profile.georgia_aliases,
+    );
+    let mono = wave_register_ua_family(vec![(faces.mono, MONO_PATH)], &[]);
+    let Some(sans) = sans else { return };
+    let system = system.unwrap_or_else(|| sans.clone());
+    let serif = serif.unwrap_or_else(|| sans.clone());
+    let mono = mono.unwrap_or_else(|| sans.clone());
+    let emoji = WAVE_EMOJI_FAMILY
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(|| sans.clone());
+    for (generic, family) in [
+        (WaveGenericFamily::SansSerif, sans.as_str()),
+        (WaveGenericFamily::SystemUi, system.as_str()),
+        (WaveGenericFamily::Serif, serif.as_str()),
+        (WaveGenericFamily::Monospace, mono.as_str()),
+        (WaveGenericFamily::Cursive, sans.as_str()),
+        (WaveGenericFamily::Fantasy, sans.as_str()),
+        (WaveGenericFamily::Emoji, emoji.as_str()),
+    ] {
+        wave_set_generic(generic, family);
+    }
+    let mut base: Vec<String> = Vec::new();
+    for name in [&sans, &system, &serif, &mono] {
+        if !base
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            base.push(name.clone());
+        }
+    }
+    for name in &base {
+        wave_append_fallback(name);
+    }
+}
+
+fn wave_rebuild_cjk_script_fallbacks() {
+    let chains = WAVE_CJK_CHAINS.with(|cell| cell.borrow().clone());
+    let find = |name: &str| chains.iter().copied().find(|chain| *chain == name);
+    let sc = find("Kitesurf CJK SC");
+    let jp = find("Kitesurf CJK JP");
+    let tc = find("Kitesurf CJK TC");
+    let han: Vec<&str> = sc.or(jp).or(tc).into_iter().collect();
+    if !han.is_empty() {
+        wave_set_script_fallbacks("Hani", &han);
+    }
+    let kana: Vec<&str> = jp.into_iter().chain(sc).collect();
+    if !kana.is_empty() {
+        wave_set_script_fallbacks("Hira", &kana);
+        wave_set_script_fallbacks("Kana", &kana);
+    }
+    let hang: Vec<&str> = sc.into_iter().collect();
+    if !hang.is_empty() {
+        wave_set_script_fallbacks("Hang", &hang);
+    }
+}
+
+fn wave_mirror_cjk_region(bytes: Vec<u8>, region: CjkRegion) {
+    let chain_name = region.chain_name();
+    let desc = WaveFontFaceDescriptors {
+        family: Some(chain_name.to_string()),
+        ..WaveFontFaceDescriptors::default()
+    };
+    let ids = with_wave_cells(|reg, ops| {
+        let ids = wave_register_descriptors_into(reg, ops, bytes, desc);
+        if !ids.is_empty() {
+            record_wave_path_ids(reg, region.path(), &ids);
+        }
+        ids
+    });
+    if ids.is_empty() {
+        return;
+    }
+    for alias in region.aliases() {
+        wave_add_alias(alias, chain_name);
+    }
+    wave_append_fallback(chain_name);
+    WAVE_CJK_CHAINS.with(|cell| {
+        let mut chains = cell.borrow_mut();
+        if !chains.contains(&chain_name) {
+            chains.push(chain_name);
+        }
+    });
+    wave_rebuild_cjk_script_fallbacks();
+}
+
+fn wave_mirror_emoji(bytes: Vec<u8>, aliases: &[&str]) {
+    let chain_name = "Kitesurf Emoji";
+    let desc = WaveFontFaceDescriptors {
+        family: Some(chain_name.to_string()),
+        ..WaveFontFaceDescriptors::default()
+    };
+    let ids = with_wave_cells(|reg, ops| {
+        let ids = wave_register_descriptors_into(reg, ops, bytes, desc);
+        if !ids.is_empty() {
+            record_wave_path_ids(reg, "/fonts/noto-color-emoji.woff2", &ids);
+        }
+        ids
+    });
+    if ids.is_empty() {
+        return;
+    }
+    for alias in aliases {
+        if *alias != chain_name {
+            wave_add_alias(alias, chain_name);
+        }
+    }
+    wave_set_generic(WaveGenericFamily::Emoji, chain_name);
+    wave_append_fallback(chain_name);
+    WAVE_EMOJI_FAMILY.with(|cell| *cell.borrow_mut() = Some(chain_name.to_string()));
+}
+
+fn wave_mirror_symbol_face(bytes: Vec<u8>, face: SymbolFace) {
+    let (ids, family) = wave_mirror_auto(bytes, Some(face.path()));
+    if ids.is_empty() {
+        return;
+    }
+    if let Some(family) = family {
+        wave_append_fallback(&family);
+    }
+}
+
+fn wave_mirror_script_font(bytes: Vec<u8>, script_tag: &str, path: &'static str, latin: bool) {
+    let (ids, family) = wave_mirror_auto(bytes, Some(path));
+    if ids.is_empty() {
+        return;
+    }
+    let Some(family) = family else { return };
+    if latin {
+        wave_append_fallback(&family);
+        wave_set_script_fallbacks("Latn", &[family.as_str()]);
+    } else {
+        wave_set_script_fallbacks(script_tag, &[family.as_str()]);
+    }
+}
+
+fn wave_mirror_author_face(family: &str, weight: f32, style: &str, bytes: Vec<u8>) {
+    let (wave_style, style_tag) = match style {
+        "italic" => (WaveFontStyle::Italic, 1u8),
+        "oblique" => (WaveFontStyle::Oblique(14.0), 2u8),
+        _ => (WaveFontStyle::Normal, 0u8),
+    };
+    let desc = WaveFontFaceDescriptors {
+        family: Some(family.to_string()),
+        weight_min: Some(weight),
+        weight_max: Some(weight),
+        style: Some(wave_style),
+        stretch: Some(100.0),
+        unicode_ranges: Vec::new(),
+    };
+    let ids = with_wave_cells(|reg, ops| wave_register_descriptors_into(reg, ops, bytes, desc));
+    if ids.is_empty() {
+        return;
+    }
+    let key = (family.to_ascii_lowercase(), weight.to_bits(), style_tag);
+    WAVE_AUTHOR_IDS.with(|cell| {
+        cell.borrow_mut().entry(key).or_default().extend(ids);
+    });
+    let is_alias =
+        WAVE_ALIAS_KEYS.with(|cell| cell.borrow().contains(&family.to_ascii_lowercase()));
+    if is_alias {
+        wave_add_alias(family, family);
+    }
+}
+
+fn parley_style_tag(style: parley::fontique::FontStyle) -> u8 {
+    match style {
+        parley::fontique::FontStyle::Normal => 0,
+        parley::fontique::FontStyle::Italic => 1,
+        _ => 2,
+    }
+}
+
+fn wave_replace_author_face(key: &(String, u32, u8), bytes: &[u8]) {
+    let ids = WAVE_AUTHOR_IDS.with(|cell| cell.borrow().get(key).cloned());
+    let Some(ids) = ids else { return };
+    with_wave_cells(|reg, _ops| {
+        for id in ids {
+            let face_index = reg.font_blob(id).map_or(0, |(_, index)| index);
+            reg.replace_font_bytes(id, bytes.to_vec(), face_index);
+        }
+    });
+}
+
+fn wave_upgrade_path(path: &str, full_bytes: Vec<u8>) -> bool {
+    let full_bytes = if full_bytes.starts_with(b"wOF2") {
+        wuff::decompress_woff2(&full_bytes).unwrap_or(full_bytes)
+    } else {
+        full_bytes
+    };
+    if full_bytes.is_empty() || !has_outline_tables(&full_bytes) {
+        return false;
+    }
+    let entries = WAVE_PATH_IDS.with(|cell| cell.borrow().get(path).cloned());
+    let Some(entries) = entries else {
+        return false;
+    };
+    if entries.is_empty() {
+        return false;
+    }
+    with_wave_cells(|reg, _ops| {
+        let mut any = false;
+        for (id, face_index) in entries {
+            any |= reg.replace_font_bytes(id, full_bytes.clone(), face_index);
+        }
+        any
+    })
+}
+
+#[allow(dead_code)]
+fn clone_wave_registry_from(src: &WaveFontRegistry, ops: &[WaveFontOp]) -> WaveFontRegistry {
+    let mut reg = WaveFontRegistry::new();
+    for op in ops {
+        match op {
+            WaveFontOp::Auto { start } => {
+                let Some(id) = WaveFontId::from_index(*start) else {
+                    continue;
+                };
+                let Some((bytes, _)) = src.font_data(id) else {
+                    continue;
+                };
+                let _ = reg.register_font_bytes(bytes.to_vec(), None, Vec::new());
+            }
+            WaveFontOp::Descriptors { start, desc } => {
+                let Some(id) = WaveFontId::from_index(*start) else {
+                    continue;
+                };
+                let Some((bytes, _)) = src.font_data(id) else {
+                    continue;
+                };
+                let _ = reg.register_font_with_descriptors(bytes.to_vec(), desc.clone());
+            }
+            WaveFontOp::SetGeneric { generic, family } => {
+                reg.set_generic_family(*generic, family);
+            }
+            WaveFontOp::Alias { alias, target } => {
+                reg.register_family_alias(alias, target);
+            }
+            WaveFontOp::AppendFallback { family } => {
+                reg.append_fallback_family(family);
+            }
+            WaveFontOp::SetScriptFallbacks { script, families } => {
+                let refs: Vec<&str> = families.iter().map(String::as_str).collect();
+                reg.set_script_fallbacks(script, &refs);
+            }
+        }
+    }
+    reg
+}
+
+/// Borrow the shared wave font registry, initializing it with test fonts in tests.
+pub(crate) fn with_wave_font_registry<R>(
+    f: impl FnOnce(&wave_text::fonts::FontRegistry) -> R,
+) -> R {
+    ensure_wave_fonts_initialized();
+    SHARED_WAVE_FONTS.with(|cell| {
+        let borrow = cell.borrow();
+        f(borrow.as_ref().expect("wave font registry"))
+    })
+}
+
+/// Return a snapshot of the shared wave font registry rebuilt from its registrations.
+#[allow(dead_code)]
+pub(crate) fn clone_wave_font_registry() -> wave_text::fonts::FontRegistry {
+    ensure_wave_fonts_initialized();
+    SHARED_WAVE_FONTS.with(|cell| {
+        let borrow = cell.borrow();
+        let src = borrow.as_ref().expect("wave font registry");
+        WAVE_FONT_OPS.with(|ops_cell| clone_wave_registry_from(src, &ops_cell.borrow()))
+    })
 }
 
 /// Upper bound on distinct author `FontFace` registrations per isolate. A page that keeps
@@ -398,7 +999,9 @@ pub fn upgrade_author_font_face(url: String, full_bytes: Vec<u8>) -> bool {
     if let Some(key) = engine_key_for_url(&url) {
         note_font_engine_key(&processed, &key);
     }
-    SHARED_FONT_CONTEXT.with(|cell| {
+    let wave_bytes = processed.clone();
+    let mut wave_keys: Vec<(String, u32, u8)> = Vec::new();
+    let any = SHARED_FONT_CONTEXT.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(font_ctx) = borrow.as_mut() else {
             return false;
@@ -410,6 +1013,16 @@ pub fn upgrade_author_font_face(url: String, full_bytes: Vec<u8>) -> bool {
                 .collection
                 .family_name(face.family)
                 .map(|n| n.to_string());
+            if let Some(name) = family_name.as_deref() {
+                let key = (
+                    name.to_ascii_lowercase(),
+                    face.weight.value().to_bits(),
+                    parley_style_tag(face.style),
+                );
+                if !wave_keys.contains(&key) {
+                    wave_keys.push(key);
+                }
+            }
             font_ctx
                 .collection
                 .unregister_font(face.family, face.width, face.style, face.weight);
@@ -426,7 +1039,13 @@ pub fn upgrade_author_font_face(url: String, full_bytes: Vec<u8>) -> bool {
             any = any || !registered.is_empty();
         }
         any
-    })
+    });
+    if any {
+        for key in &wave_keys {
+            wave_replace_author_face(key, &wave_bytes);
+        }
+    }
+    any
 }
 
 /// JS-callable: register a face a page built with `new FontFace(...)`.
@@ -447,7 +1066,8 @@ pub(crate) fn register_author_face(family: &str, weight: f32, style: &str, bytes
     if processed.is_empty() || !has_outline_tables(&processed) {
         return false;
     }
-    let (style, style_tag) = match style {
+    let style_value = style;
+    let (style, style_tag) = match style_value {
         "italic" => (parley::fontique::FontStyle::Italic, 1u8),
         "oblique" => (parley::fontique::FontStyle::Oblique(None), 2u8),
         _ => (parley::fontique::FontStyle::Normal, 0u8),
@@ -464,6 +1084,7 @@ pub(crate) fn register_author_face(family: &str, weight: f32, style: &str, bytes
     if AUTHOR_FACE_KEYS.with(|keys| keys.borrow().len() >= MAX_AUTHOR_FACES) {
         return false;
     }
+    let wave_bytes = processed.clone();
     let ok = SHARED_FONT_CONTEXT.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(font_ctx) = borrow.as_mut() else {
@@ -480,6 +1101,7 @@ pub(crate) fn register_author_face(family: &str, weight: f32, style: &str, bytes
         registered.iter().any(|(_, faces)| !faces.is_empty())
     });
     if ok {
+        wave_mirror_author_face(family, weight, style_value, wave_bytes);
         AUTHOR_FACE_KEYS.with(|keys| {
             keys.borrow_mut().insert(dedupe_key);
         });
@@ -757,13 +1379,18 @@ pub fn upgrade_font_face(path: String, full_bytes: Vec<u8>) -> bool {
     if font_mode() != FontMode::Lazy {
         return false;
     }
-    SHARED_FONT_CONTEXT.with(|cell| {
+    let wave_bytes = full_bytes.clone();
+    let upgraded = SHARED_FONT_CONTEXT.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(font_ctx) = borrow.as_mut() else {
             return false;
         };
         upgrade_recorded_face(font_ctx, &path, full_bytes)
-    })
+    });
+    if upgraded {
+        wave_upgrade_path(&path, wave_bytes);
+    }
+    upgraded
 }
 
 /// JS-callable: flip Lazy→Full once every recorded face has been
@@ -841,6 +1468,7 @@ pub fn register_emoji_font(bytes: &[u8]) -> bool {
     }
 
     note_font_asset(&opentype_bytes, "/fonts/noto-color-emoji.woff2");
+    let wave_bytes = opentype_bytes.clone();
 
     SHARED_FONT_CONTEXT.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -882,6 +1510,7 @@ pub fn register_emoji_font(bytes: &[u8]) -> bool {
         }
         rebuild_common_fallbacks(font_ctx);
     });
+    wave_mirror_emoji(wave_bytes, &aliases);
 
     EMOJI_FONT_REGISTERED.with(|c| c.set(true));
     true
@@ -991,7 +1620,8 @@ fn register_cjk_region(bytes: &[u8], region: CjkRegion) -> bool {
     // As for UA faces: a full-mode page paints canvas and SVG text here, so it keeps outlines.
     let opentype =
         maybe_strip_for_session(wuff::decompress_woff2(bytes).unwrap_or_else(|_| bytes.to_vec()));
-    SHARED_FONT_CONTEXT.with(|cell| {
+    let wave_bytes = opentype.clone();
+    let ok = SHARED_FONT_CONTEXT.with(|cell| {
         let mut borrow = cell.borrow_mut();
         // PageScript registers the UA faces, and with them the context, before any CJK face.
         let Some(font_ctx) = borrow.as_mut() else {
@@ -1038,7 +1668,11 @@ fn register_cjk_region(bytes: &[u8], region: CjkRegion) -> bool {
         region.ids().with(|c| *c.borrow_mut() = ids);
         rebuild_cjk_fallbacks(font_ctx);
         true
-    })
+    });
+    if ok {
+        wave_mirror_cjk_region(wave_bytes, region);
+    }
+    ok
 }
 
 /// Register Noto Sans CJK SC, the Han default, when content needs CJK. It has no Hangul
@@ -1141,6 +1775,7 @@ pub fn register_script_font(bytes: Vec<u8>, script_tag: String) -> bool {
     let script = Script::from_bytes(tag_bytes);
     let bytes = maybe_strip_for_session(bytes);
     note_font_asset(&bytes, path);
+    let wave_bytes = bytes.clone();
 
     SHARED_FONT_CONTEXT.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -1163,6 +1798,7 @@ pub fn register_script_font(bytes: Vec<u8>, script_tag: String) -> bool {
                 .append_fallbacks(script, ids.iter().copied());
         }
     });
+    wave_mirror_script_font(wave_bytes, &script_tag, path, latin);
 
     SCRIPT_FONTS_REGISTERED.with(|c| {
         c.borrow_mut().insert(script_tag);
@@ -1171,6 +1807,7 @@ pub fn register_script_font(bytes: Vec<u8>, script_tag: String) -> bool {
 }
 
 pub fn get_or_init_font_context() -> FontContext {
+    ensure_wave_fonts_initialized();
     SHARED_FONT_CONTEXT.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if borrow.is_none() {
@@ -1526,11 +2163,13 @@ fn add_symbol_fonts(font_ctx: &mut FontContext, symbols_bytes: Vec<u8>, symbols2
 fn register_symbol_face(bytes: Vec<u8>, face: SymbolFace) {
     let bytes = maybe_strip_for_session(bytes);
     note_font_asset(&bytes, face.path());
+    let wave_bytes = bytes.clone();
     SHARED_FONT_CONTEXT.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let font_ctx = borrow.get_or_insert_with(make_empty_font_context);
         add_symbol_face(font_ctx, bytes, face);
     });
+    wave_mirror_symbol_face(wave_bytes, face);
 }
 
 /// Lazily register the symbol fallback faces. Symbols bytes register the first face; Symbols 2
@@ -1657,12 +2296,20 @@ pub fn register_ua_fonts(
             note_font_asset(bytes, path);
         }
     }
+    let wave_faces = UaFontBytes {
+        sans: faces.sans.clone(),
+        system: faces.system.clone(),
+        serif: faces.serif.clone(),
+        georgia: faces.georgia.clone(),
+        mono: faces.mono.clone(),
+    };
 
     SHARED_FONT_CONTEXT.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let font_ctx = borrow.get_or_insert_with(make_empty_font_context);
         populate_ua_fonts(font_ctx, profile, faces);
     });
+    wave_populate_ua_fonts(wave_faces, profile);
 
     UA_FONT_PROFILE.with(|c| c.set(Some(profile)));
     UA_FONTS_REGISTERED.with(|c| c.set(true));

@@ -38,6 +38,16 @@ use vello_cpu::{
 };
 
 use crate::paint::screenshot::encode_png;
+use crate::resources::fonts::with_wave_font_registry;
+use wave_text::bidi_segment::{
+    grapheme_boundaries, resolve_bidi_runs_into, utf8_to_utf16_offset, visual_reorder_levels,
+    BidiRun,
+};
+use wave_text::fonts::{
+    FontFamilyRef, FontId, FontStyle as WaveFontStyle, GenericFamily as WaveGenericFamily,
+    ResolvedFont,
+};
+use wave_text::shape::{ShapeFeatures, ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
 
 pub const MAX_CANVAS_DIM: u32 = 4096;
 
@@ -840,7 +850,7 @@ impl CanvasSurface {
         if !x.is_finite() || !y.is_finite() {
             return;
         }
-        let layout = match shape_text(
+        let shaped = match shape_text(
             &self.state.font,
             text,
             &self.state.lang,
@@ -849,7 +859,7 @@ impl CanvasSurface {
             Some(l) => l,
             None => return,
         };
-        let width = layout.full_width() as f64;
+        let width = shaped.width as f64;
         if width <= 0.0 && text.is_empty() {
             return;
         }
@@ -858,12 +868,7 @@ impl CanvasSurface {
             Some(mw) if width > mw && width > 0.0 => mw / width,
             _ => 1.0,
         };
-        let (ascent, descent, x_height) = layout_font_metrics(&layout, self.state.font.size_px);
-        let layout_baseline = layout
-            .lines()
-            .next()
-            .map(|l| l.metrics().baseline)
-            .unwrap_or(ascent) as f64;
+        let (ascent, descent, x_height) = (shaped.ascent, shaped.descent, shaped.x_height);
         let rtl = self.state.direction == "rtl";
         let offset = -(width * sx);
         let align_dx = match self.state.text_align.as_str() {
@@ -888,8 +893,8 @@ impl CanvasSurface {
             "ideographic" => ideographic_dy,
             _ => 0.0,
         };
-        let local = Affine::translate((x + align_dx, y + baseline_dy - layout_baseline))
-            * Affine::scale_non_uniform(sx, 1.0);
+        let local =
+            Affine::translate((x + align_dx, y + baseline_dy)) * Affine::scale_non_uniform(sx, 1.0);
         let tf = self.ctm() * local;
         self.rctx.set_transform(tf);
         let layered = self.begin_unbounded_blend();
@@ -910,30 +915,35 @@ impl CanvasSurface {
         } else {
             self.rctx.set_fill_rule(Fill::NonZero);
         }
-        for line in layout.lines() {
-            for item in line.items() {
-                let parley::layout::PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+        with_wave_font_registry(|registry| {
+            for run in &shaped.runs {
+                let Some(font_id) = run.font_id else {
                     continue;
                 };
-                let run = glyph_run.run();
-                let font = run.font();
-                let font_size = run.font_size();
-                let synthesis = run.synthesis();
-                let glyph_tf = synthesis
-                    .skew()
-                    .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0))
-                    .unwrap_or(Affine::IDENTITY);
-                let glyphs = glyph_run.positioned_glyphs().map(|g| vello_cpu::Glyph {
-                    id: g.id,
-                    x: g.x,
-                    y: g.y,
-                });
+                let Some((blob, face_index)) = registry.font_blob(font_id) else {
+                    continue;
+                };
+                let font = peniko::FontData::new(blob.clone(), face_index);
+                let glyph_tf = if run.synthetic_oblique {
+                    Affine::skew(SYNTHETIC_OBLIQUE_DEGREES.to_radians().tan(), 0.0)
+                } else {
+                    Affine::IDENTITY
+                };
+                let end = run.glyph_start.saturating_add(run.glyph_len);
+                let glyphs =
+                    shaped.glyphs[run.glyph_start..end]
+                        .iter()
+                        .map(|glyph| vello_cpu::Glyph {
+                            id: glyph.glyph_id,
+                            x: glyph.x,
+                            y: glyph.y,
+                        });
                 let builder = self
                     .rctx
-                    .glyph_run(&mut self.resources, font)
-                    .font_size(font_size)
+                    .glyph_run(&mut self.resources, &font)
+                    .font_size(run.size_px)
                     .hint(false)
-                    .normalized_coords(bytemuck::cast_slice(run.normalized_coords()))
+                    .normalized_coords(&run.coords)
                     .glyph_transform(glyph_tf);
                 // A glyph that fails to render is skipped; the rest of the
                 // run still draws, as in anyrender_vello_cpu.
@@ -943,7 +953,7 @@ impl CanvasSurface {
                     builder.fill_glyphs(glyphs)
                 };
             }
-        }
+        });
         if needs_layer {
             self.rctx.pop_layer();
         }
@@ -2779,8 +2789,6 @@ fn parse_css_length(s: &str) -> Option<f32> {
     None
 }
 
-type Brush = u32;
-
 /// Canvas preprocesses text before shaping: horizontal tab, line feed, form
 /// feed and carriage return become U+0020 without collapsing runs, and U+0000
 /// is removed entirely.
@@ -2802,62 +2810,266 @@ fn normalize_text(text: &str) -> Cow<'_, str> {
     )
 }
 
-fn shape_text(
-    font: &FontSpec,
+const SYNTHETIC_OBLIQUE_DEGREES: f64 = 14.0;
+
+enum CanvasFamily {
+    Named(String),
+    Generic(WaveGenericFamily),
+}
+
+struct CanvasGlyph {
+    glyph_id: u32,
+    cluster: u32,
+    cluster_end: u32,
+    x: f32,
+    y: f32,
+}
+
+struct CanvasTextRun {
+    glyph_start: usize,
+    glyph_len: usize,
+    font_id: Option<FontId>,
+    size_px: f32,
+    synthetic_oblique: bool,
+    rtl: bool,
+    coords: Vec<i16>,
+}
+
+struct CanvasText {
+    glyphs: Vec<CanvasGlyph>,
+    runs: Vec<CanvasTextRun>,
+    width: f32,
+    ascent: f32,
+    descent: f32,
+    x_height: Option<f32>,
+}
+
+struct RawFontRun {
+    start: usize,
+    end: usize,
+    level: u8,
+    resolved: Option<ResolvedFont>,
+}
+
+fn generic_family_from_name(name: &str) -> Option<WaveGenericFamily> {
+    match name.to_ascii_lowercase().as_str() {
+        "serif" | "ui-serif" | "fangsong" => Some(WaveGenericFamily::Serif),
+        "sans-serif" | "math" => Some(WaveGenericFamily::SansSerif),
+        "monospace" | "ui-monospace" => Some(WaveGenericFamily::Monospace),
+        "cursive" => Some(WaveGenericFamily::Cursive),
+        "fantasy" => Some(WaveGenericFamily::Fantasy),
+        "system-ui" | "ui-sans-serif" | "ui-rounded" => Some(WaveGenericFamily::SystemUi),
+        "emoji" => Some(WaveGenericFamily::Emoji),
+        _ => None,
+    }
+}
+
+fn parse_canvas_families(families: &str) -> Vec<CanvasFamily> {
+    let mut out = Vec::new();
+    for item in families.split(',') {
+        let name = item.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let unquoted = strip_family_quotes(name);
+        if let Some(generic) = generic_family_from_name(unquoted) {
+            out.push(CanvasFamily::Generic(generic));
+        } else {
+            out.push(CanvasFamily::Named(unquoted.to_string()));
+        }
+    }
+    if out.is_empty() {
+        out.push(CanvasFamily::Generic(WaveGenericFamily::SansSerif));
+    }
+    out
+}
+
+fn strip_family_quotes(name: &str) -> &str {
+    let quoted = name.len() >= 2
+        && ((name.starts_with('"') && name.ends_with('"'))
+            || (name.starts_with('\'') && name.ends_with('\'')));
+    if quoted {
+        &name[1..name.len() - 1]
+    } else {
+        name
+    }
+}
+
+fn canvas_family_ref(family: &CanvasFamily) -> FontFamilyRef<'_> {
+    match family {
+        CanvasFamily::Named(name) => FontFamilyRef::Named(name),
+        CanvasFamily::Generic(generic) => FontFamilyRef::Generic(*generic),
+    }
+}
+
+fn resolve_raw_runs(
     text: &str,
-    lang: &str,
-    kerning: bool,
-) -> Option<parley::Layout<Brush>> {
+    families: &[FontFamilyRef<'_>],
+    font: &FontSpec,
+    style: WaveFontStyle,
+    registry: &wave_text::fonts::FontRegistry,
+) -> Vec<RawFontRun> {
+    let mut bidi_runs: Vec<BidiRun> = Vec::new();
+    resolve_bidi_runs_into(text, false, &mut bidi_runs);
+    let mut raw_runs: Vec<RawFontRun> = Vec::new();
+    for bidi in &bidi_runs {
+        let start = bidi.start as usize;
+        let end = bidi.end as usize;
+        let Some(slice) = text.get(start..end) else {
+            continue;
+        };
+        let mut cursor = start;
+        for ch in slice.chars() {
+            let next = cursor + ch.len_utf8();
+            let resolved =
+                registry.resolve_ordered_detailed(families, font.weight, style, 100.0, Some(ch));
+            let same = raw_runs.last_mut().filter(|run| {
+                run.level == bidi.level && run.end == cursor && run.resolved == resolved
+            });
+            if let Some(run) = same {
+                run.end = next;
+            } else {
+                raw_runs.push(RawFontRun {
+                    start: cursor,
+                    end: next,
+                    level: bidi.level,
+                    resolved,
+                });
+            }
+            cursor = next;
+        }
+    }
+    raw_runs
+}
+
+fn assign_cluster_ends(glyphs: &mut [CanvasGlyph], source_end: u32) {
+    let clusters: Vec<u32> = glyphs.iter().map(|glyph| glyph.cluster).collect();
+    for glyph in glyphs.iter_mut() {
+        let next = clusters
+            .iter()
+            .copied()
+            .filter(|&cluster| cluster > glyph.cluster)
+            .min()
+            .unwrap_or(source_end);
+        glyph.cluster_end = next;
+    }
+}
+
+fn shape_text(font: &FontSpec, text: &str, lang: &str, kerning: bool) -> Option<CanvasText> {
     let text = normalize_text(text);
     if text.is_empty() {
         return None;
     }
-    let mut fcx = crate::resources::fonts::get_or_init_font_context();
-    let mut lcx: parley::LayoutContext<Brush> = parley::LayoutContext::new();
-    let mut style = parley::style::TextStyle::<'_, '_, Brush>::default();
-    style.font_family = parley::style::FontFamily::Source(Cow::Owned(font.families.clone()));
-    style.font_size = font.size_px;
-    style.font_weight = parley::style::FontWeight::new(font.weight);
-    style.locale = parley::Language::parse(lang).ok();
-    if font.italic {
-        style.font_style = parley::style::FontStyle::Italic;
-    }
-    // `small-caps` is the only caps value the `font` shorthand accepts, and
-    // `smcp` is the OpenType feature that substitutes the small-cap forms.
-    // Disabling kerning turns off the font's `kern` feature.
-    let mut features = Vec::with_capacity(2);
-    if font.small_caps {
-        features.push(parley::style::FontFeature::new(
-            parley::setting::Tag::from_bytes(*b"smcp"),
-            1,
-        ));
-    }
-    if !kerning {
-        features.push(parley::style::FontFeature::new(
-            parley::setting::Tag::from_bytes(*b"kern"),
-            0,
-        ));
-    }
-    if !features.is_empty() {
-        style.font_features = parley::style::FontFeatures::List(Cow::Owned(features));
-    }
-    let mut tb = lcx.tree_builder(&mut fcx, 1.0, true, &style);
-    tb.push_text(&text);
-    let (mut layout, _text) = tb.build();
-    layout.break_all_lines(None);
-    Some(layout)
-}
-
-fn layout_font_metrics(layout: &parley::Layout<Brush>, size_px: f32) -> (f32, f32, Option<f32>) {
-    for line in layout.lines() {
-        for item in line.items() {
-            if let parley::layout::PositionedLayoutItem::GlyphRun(gr) = item {
-                let m = gr.run().font_metrics();
-                return (m.ascent, m.descent, m.x_height);
+    let parsed_families = parse_canvas_families(&font.families);
+    let families: Vec<FontFamilyRef<'_>> = parsed_families.iter().map(canvas_family_ref).collect();
+    let style = if font.italic {
+        WaveFontStyle::Italic
+    } else {
+        WaveFontStyle::Normal
+    };
+    let features = ShapeFeatures {
+        small_caps: font.small_caps,
+        extra_features: Box::default(),
+        language: (!lang.is_empty()).then(|| lang.into()),
+    };
+    let mut shaper = Shaper::new();
+    let mut shaped = ShapedBuffer::default();
+    let mut glyphs: Vec<CanvasGlyph> = Vec::new();
+    let mut runs: Vec<CanvasTextRun> = Vec::new();
+    let mut pen_x = 0.0f32;
+    let mut ascent = font.size_px * 0.8;
+    let mut descent = font.size_px * 0.2;
+    let mut x_height = None;
+    with_wave_font_registry(|registry| {
+        let raw_runs = resolve_raw_runs(&text, &families, font, style, registry);
+        let levels: Vec<u8> = raw_runs.iter().map(|run| run.level).collect();
+        let order = visual_reorder_levels(&levels);
+        for index in order {
+            let Some(raw) = raw_runs.get(index) else {
+                continue;
+            };
+            let Some(slice) = text.get(raw.start..raw.end) else {
+                continue;
+            };
+            shaped.clear();
+            let resolved = raw.resolved;
+            let weight = resolved.map_or(font.weight, |value| value.weight);
+            let font_id = resolved.map(|value| value.id);
+            let synthetic_oblique = resolved.is_some_and(|value| value.synthetic_oblique);
+            let (font_bytes, font_blob, face_index) = match font_id {
+                Some(id) => match registry.font_data(id) {
+                    Some((bytes, face)) => {
+                        (bytes, registry.font_blob(id).map(|(blob, _)| blob), face)
+                    }
+                    None => (&[][..], None, 0),
+                },
+                None => (&[][..], None, 0),
+            };
+            let params = ShapeRunParams {
+                font_id: font_id.map_or(0, FontId::index),
+                font_generation: registry.generation(),
+                font_bytes,
+                font_blob,
+                face_index,
+                font_size_px: font.size_px,
+                text: slice,
+                source_offset: raw.start as u32,
+                is_rtl: raw.level & 1 == 1,
+                is_vertical: false,
+                letter_spacing: 0.0,
+                word_spacing: 0.0,
+                options: ShapeRunOptions {
+                    weight,
+                    optical_size: true,
+                    kerning,
+                    ligatures: true,
+                },
+            };
+            shaper.shape_run_with_features(params, &features, &mut shaped);
+            let coords = font_id.map_or_else(Vec::new, |id| {
+                registry.normalized_coords(id, weight, Some(font.size_px))
+            });
+            let glyph_start = glyphs.len();
+            for glyph in &shaped.glyphs {
+                glyphs.push(CanvasGlyph {
+                    glyph_id: glyph.glyph_id,
+                    cluster: glyph.cluster,
+                    cluster_end: glyph.cluster,
+                    x: pen_x + glyph.x_offset,
+                    y: glyph.y_offset,
+                });
+                pen_x += glyph.x_advance;
+            }
+            let glyph_len = glyphs.len() - glyph_start;
+            assign_cluster_ends(&mut glyphs[glyph_start..], raw.end as u32);
+            if glyph_len > 0 {
+                runs.push(CanvasTextRun {
+                    glyph_start,
+                    glyph_len,
+                    font_id,
+                    size_px: font.size_px,
+                    synthetic_oblique,
+                    rtl: raw.level & 1 == 1,
+                    coords,
+                });
+            }
+            if x_height.is_none() {
+                if let Some(metrics) = font_id.and_then(|id| registry.metrics(id, font.size_px)) {
+                    ascent = metrics.ascent;
+                    descent = metrics.descent;
+                    x_height = Some(metrics.x_height);
+                }
             }
         }
-    }
-    (size_px * 0.8, size_px * 0.2, None)
+    });
+    Some(CanvasText {
+        glyphs,
+        runs,
+        width: pen_x,
+        ascent,
+        descent,
+        x_height,
+    })
 }
 
 /// Splits the em box between its ascent and descent halves. The em box is one
@@ -2897,21 +3109,64 @@ struct TextCluster {
     spacing: f32,
 }
 
+fn accumulate_glyph_cluster(
+    clusters: &mut [TextCluster],
+    graphemes: &[(usize, usize)],
+    run: &CanvasTextRun,
+    glyph: &CanvasGlyph,
+    text: &str,
+    registry: &wave_text::fonts::FontRegistry,
+) {
+    let Some(font_id) = run.font_id else {
+        return;
+    };
+    let range_start = glyph.cluster as usize;
+    let range_end = glyph.cluster_end as usize;
+    // The grapheme whose start is at or before the glyph's cluster.
+    let index = graphemes
+        .partition_point(|&(start, _)| start <= range_start)
+        .saturating_sub(1);
+    let Some(cluster) = clusters.get_mut(index) else {
+        return;
+    };
+    cluster.x = cluster.x.min(glyph.x);
+    cluster.has_glyph = true;
+    cluster.rtl = run.rtl;
+    let advance = registry
+        .glyph_advance(font_id, glyph.glyph_id, run.size_px, &run.coords)
+        .unwrap_or(0.0);
+    cluster.advance_right = cluster.advance_right.max(glyph.x + advance);
+    let whitespace = text
+        .get(range_start..range_end)
+        .is_some_and(|s| !s.is_empty() && s.chars().all(char::is_whitespace));
+    if whitespace {
+        return;
+    }
+    let Some(bounds) = registry.glyph_ink_bounds(font_id, glyph.glyph_id, run.size_px, &run.coords)
+    else {
+        return;
+    };
+    cluster.ink_left = cluster.ink_left.min(glyph.x + bounds[0]);
+    cluster.ink_right = cluster.ink_right.max(glyph.x + bounds[2]);
+    cluster.ink_ascent = cluster.ink_ascent.max(bounds[3]);
+    cluster.ink_descent = cluster.ink_descent.max(-bounds[1]);
+    cluster.has_ink = true;
+}
+
 /// Splits the laid-out glyphs into UAX #29 grapheme clusters and assigns each
 /// one its advance and ink box. The shaper may split a grapheme or merge
 /// several, so each glyph goes to the cluster containing its text range, which
 /// keeps canvas clusters aligned with JavaScript's string indexes.
 fn text_clusters(
-    layout: &parley::Layout<Brush>,
+    shaped: &CanvasText,
     text: &str,
     letter_spacing_px: f32,
     word_spacing_px: f32,
 ) -> Vec<TextCluster> {
-    use unicode_segmentation::UnicodeSegmentation;
-
-    let graphemes: Vec<(usize, usize)> = text
-        .grapheme_indices(true)
-        .map(|(start, grapheme)| (start, start + grapheme.len()))
+    let boundaries = grapheme_boundaries(text);
+    let graphemes: Vec<(usize, usize)> = boundaries
+        .windows(2)
+        .map(|window| (window[0] as usize, window[1] as usize))
         .collect();
     let mut clusters: Vec<TextCluster> = graphemes
         .iter()
@@ -2931,57 +3186,17 @@ fn text_clusters(
             spacing: 0.0,
         })
         .collect();
-    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
-    for line in layout.lines() {
-        for item in line.items() {
-            let parley::layout::PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+    with_wave_font_registry(|registry| {
+        for run in &shaped.runs {
+            let end = run.glyph_start.saturating_add(run.glyph_len);
+            let Some(run_glyphs) = shaped.glyphs.get(run.glyph_start..end) else {
                 continue;
             };
-            let run = glyph_run.run();
-            let font = run.font();
-            let Ok(font_ref) = skrifa::FontRef::from_index(font.data.as_ref(), font.index) else {
-                continue;
-            };
-            let metrics = skrifa::metrics::GlyphMetrics::new(
-                &font_ref,
-                skrifa::prelude::Size::new(run.font_size()),
-                skrifa::prelude::LocationRef::default(),
-            );
-            let rtl = run.is_rtl();
-            ranges.clear();
-            glyph_run.glyph_text_ranges(&mut ranges);
-            for (glyph, range) in glyph_run.positioned_glyphs().zip(ranges.iter()) {
-                // The grapheme whose start is at or before the glyph's range.
-                let index = graphemes
-                    .partition_point(|&(start, _)| start <= range.start)
-                    .saturating_sub(1);
-                let Some(cluster) = clusters.get_mut(index) else {
-                    continue;
-                };
-                cluster.x = cluster.x.min(glyph.x);
-                cluster.has_glyph = true;
-                cluster.rtl = rtl;
-                let advance = metrics
-                    .advance_width(skrifa::GlyphId::new(glyph.id))
-                    .unwrap_or(0.0);
-                cluster.advance_right = cluster.advance_right.max(glyph.x + advance);
-                let whitespace = text
-                    .get(range.clone())
-                    .is_some_and(|s| !s.is_empty() && s.chars().all(char::is_whitespace));
-                if whitespace {
-                    continue;
-                }
-                let Some(bounds) = metrics.bounds(skrifa::GlyphId::new(glyph.id)) else {
-                    continue;
-                };
-                cluster.ink_left = cluster.ink_left.min(glyph.x + bounds.x_min);
-                cluster.ink_right = cluster.ink_right.max(glyph.x + bounds.x_max);
-                cluster.ink_ascent = cluster.ink_ascent.max(bounds.y_max);
-                cluster.ink_descent = cluster.ink_descent.max(-bounds.y_min);
-                cluster.has_ink = true;
+            for glyph in run_glyphs {
+                accumulate_glyph_cluster(&mut clusters, &graphemes, run, glyph, text, registry);
             }
         }
-    }
+    });
     // A grapheme the shaper did not emit (a zero-width joiner that folded into
     // the previous glyph) still occupies the pen position its predecessor
     // reached, so it stays in the list with a zero advance.
@@ -3001,7 +3216,7 @@ fn text_clusters(
             Some(next) => next.x - clusters[i].x,
             // The last cluster reaches the layout's advance, which is the same
             // value `width` reports.
-            None => layout.full_width() - clusters[i].x,
+            None => shaped.width - clusters[i].x,
         };
         let chars = text
             .get(clusters[i].start..clusters[i].end)
@@ -3146,7 +3361,7 @@ pub fn measure_text_styled(
     let font = parse_font_shorthand(font_shorthand).unwrap_or_default();
     let normalized = normalize_text(text);
     let kerning = kerning.as_deref() != Some("none");
-    let Some(layout) = shape_text(
+    let Some(shaped) = shape_text(
         &font,
         &normalized,
         lang.as_deref().unwrap_or_default(),
@@ -3168,12 +3383,12 @@ pub fn measure_text_styled(
         .map_or(0.0, |value| parse_css_spacing(value, font.size_px));
     let spacing_delta = letter_spacing_px * text.chars().count() as f32
         + word_spacing_px * word_separator_count(text) as f32;
-    let width = finite_metric(layout.full_width() + spacing_delta);
+    let width = finite_metric(shaped.width + spacing_delta);
     // Letter spacing follows each glyph but the last, so the ink box grows by
     // one fewer spacing step than the advance does.
     let ink_delta = letter_spacing_px * text.chars().count().saturating_sub(1) as f32
         + word_spacing_px * word_separator_count(text) as f32;
-    let (ascent, descent, x_height) = layout_font_metrics(&layout, font.size_px);
+    let (ascent, descent, x_height) = (shaped.ascent, shaped.descent, shaped.x_height);
     let (ascent, descent) = (finite_metric(ascent), finite_metric(descent));
     let x_height = x_height.map(finite_metric);
     // The em box always spans the font size: a font whose ascent and descent
@@ -3182,7 +3397,7 @@ pub fn measure_text_styled(
     // One cluster pass serves both the ink extents and the serialized clusters;
     // spacing only moves the pen, never the ink.
     let clusters = text_clusters(
-        &layout,
+        &shaped,
         normalized.as_ref(),
         letter_spacing_px,
         word_spacing_px,
@@ -3215,13 +3430,20 @@ pub fn measure_text_styled(
         units += ch.len_utf16();
     }
     byte_to_utf16[normalized.len()] = units;
+    let cluster_utf16 = |offset: usize| {
+        if normalized.len() == text.len() {
+            utf8_to_utf16_offset(text, offset)
+        } else {
+            byte_to_utf16[offset]
+        }
+    };
     let mut clusters_json = String::new();
     for (i, cluster) in clusters.iter().enumerate() {
         if i > 0 {
             clusters_json.push(',');
         }
-        let start = byte_to_utf16[cluster.start];
-        let end = byte_to_utf16[cluster.end];
+        let start = cluster_utf16(cluster.start);
+        let end = cluster_utf16(cluster.end);
         let _ = write!(
             clusters_json,
             "{{\"start\":{start},\"end\":{end},\"x\":{x},\"width\":{w},\
