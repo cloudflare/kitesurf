@@ -83,7 +83,7 @@ pub(super) fn ext_op_from_byte(raw: u8) -> Option<ExtOp> {
     })
 }
 
-fn instruction_words(word: u32) -> usize {
+pub(crate) fn instruction_words(word: u32) -> usize {
     match decode_op(word) {
         Opcode::Ext
         | Opcode::BinaryConst
