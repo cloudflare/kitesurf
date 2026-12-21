@@ -10,7 +10,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, PendingHandler};
 use crate::compiler::expr::super_ops::ExcludedKey;
-use crate::compiler::expr::{compound_binary, is_pure_leaf, unwrap_paren};
+use crate::compiler::expr::{compound_binary, unwrap_paren};
 use crate::compiler::scope::{BindingKind, Resolved};
 use crate::parser::PError as JsError;
 use crate::error::Span;
@@ -783,7 +783,8 @@ impl<'a> Compiler<'a> {
         }
         if op == AssignOp::Assign {
             let mark = self.temp_mark();
-            let lv = self.prepare_lvalue(target, span, is_pure_leaf(self.arena, value))?;
+            let inert = self.rhs_is_inert(value)?;
+            let lv = self.prepare_lvalue(target, span, inert)?;
             let result = match self.try_direct_local(value)? {
                 Some(reg) => self.store_lvalue(&lv, reg, span),
                 None => {
@@ -804,6 +805,25 @@ impl<'a> Compiler<'a> {
         let result = self.emit_assign(dst, op, target, value, span);
         self.free_temps(mark);
         result
+    }
+
+    /// Whether evaluating `value` leaves the object local of the assignment target intact: a
+    /// global or `with` name may run a getter that reassigns that local through a closure.
+    fn rhs_is_inert(&mut self, value: ExprId) -> Result<bool, JsError> {
+        let inert = match self.arena.expr(unwrap_paren(self.arena, value)).kind {
+            ExprKind::Identifier(atom) => !matches!(self.resolve_name(atom)?, Resolved::Global),
+            ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::Null
+            | ExprKind::This
+            | ExprKind::BigInt(_)
+            | ExprKind::RegExp { .. }
+            | ExprKind::Function(_)
+            | ExprKind::Arrow(_) => true,
+            _ => false,
+        };
+        Ok(inert)
     }
 
     fn emit_plain_assign(
@@ -889,7 +909,8 @@ impl<'a> Compiler<'a> {
             }
         }
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span, is_pure_leaf(self.arena, value))?;
+        let inert = self.rhs_is_inert(value)?;
+        let lv = self.prepare_lvalue(target, span, inert)?;
         let result = self.compile_expr_to(value, dst);
         if result.is_ok() {
             if let Some(name) = name {

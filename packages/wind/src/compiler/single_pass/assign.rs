@@ -23,12 +23,16 @@ impl SinglePass<'_> {
             | Tk::Keyword(Kw::False)
             | Tk::Keyword(Kw::Null)
             | Tk::Keyword(Kw::This) => true,
-            Tk::Ident(_) => {
+            Tk::Ident(atom) => {
                 let next = self.peek()?;
-                matches!(
+                let ends = matches!(
                     next.kind,
                     Tk::Eof | Tk::Punct(P::Semicolon | P::Comma | P::RParen | P::RBrace)
-                ) || next.line_before
+                ) || next.line_before;
+                // A global read may run a getter that reassigns the target's object local
+                // through a closure, so only a local of this function leaves it intact.
+                let local = self.local_binding(atom).is_some_and(|b| !b.global);
+                ends && local
             }
             _ => false,
         };
