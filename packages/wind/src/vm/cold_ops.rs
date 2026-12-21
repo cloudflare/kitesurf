@@ -68,7 +68,7 @@ impl ExtArgs {
 fn bool_value(value: bool) -> Value {
     if value { Value::TRUE } else { Value::FALSE }
 }
-fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> ExtOutcome {
+pub(super) fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> ExtOutcome {
     match exception::raise_error(vm, instr_pc, error) {
         OpResult::Caught => ExtOutcome::Caught,
         _ => ExtOutcome::Unhandled,
@@ -81,12 +81,12 @@ fn from_op_result(result: OpResult) -> ExtOutcome {
         OpResult::Unhandled => ExtOutcome::Unhandled,
     }
 }
-fn set_dest(vm: &mut Vm, dest: usize, value: Value) {
+pub(super) fn set_dest(vm: &mut Vm, dest: usize, value: Value) {
     if let Some(slot) = vm.regs.get_mut(dest) {
         *slot = value;
     }
 }
-fn read_reg(vm: &Vm, base: usize, index: u8) -> Value {
+pub(super) fn read_reg(vm: &Vm, base: usize, index: u8) -> Value {
     vm.regs
         .get(base + usize::from(index))
         .copied()
@@ -745,25 +745,12 @@ fn run_ext(
             upvalue::set_closure_home(vm, read_reg(vm, base, args.reg0()), home);
             ExtOutcome::Continue
         }
-        ExtOp::SetPrivate => {
-            let chunk = match top_chunk(vm) {
-                Some(chunk) => chunk,
-                None => return ExtOutcome::Unhandled,
-            };
-            let target = read_reg(vm, base, args.b0());
-            let value = read_reg(vm, base, args.b1());
-            let atom = match chunk_atom(vm, chunk, args.atom_hi16()) {
-                Ok(atom) => private_atom(atom),
-                Err(error) => return error_outcome(vm, instr_pc, error),
-            };
-            let strict = vm
-                .frames
-                .last()
-                .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT));
-            match property::set_property(vm, host, target, atom, value, strict) {
-                Ok(_) => ExtOutcome::Continue,
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+        ExtOp::CreatePrivateKey
+        | ExtOp::GetPrivateKey
+        | ExtOp::SetPrivateKey
+        | ExtOp::HasPrivateKey
+        | ExtOp::DefinePrivateKey => {
+            super::private_ops::exec(vm, host, op, args.arg0, payload, instr_pc, base)
         }
         ExtOp::SuperConstruct => {
             let Some(frame) = vm.frames.last().copied() else {
@@ -778,33 +765,22 @@ fn run_ext(
                 Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
-        ExtOp::GetPrivate | ExtOp::HasPrivate => {
+        ExtOp::GetPrivate => {
             let chunk = match top_chunk(vm) {
                 Some(chunk) => chunk,
                 None => return ExtOutcome::Unhandled,
             };
             let target = read_reg(vm, base, args.b0());
             let atom = match chunk_atom(vm, chunk, (payload >> 8) as u16) {
-                Ok(atom) => atom,
+                Ok(atom) => private_atom(atom),
                 Err(error) => return error_outcome(vm, instr_pc, error),
             };
-            let atom = private_atom(atom);
-            if op == ExtOp::GetPrivate {
-                match property::get_property(vm, host, target, atom) {
-                    Ok(value) => {
-                        set_dest(vm, base + usize::from(args.reg0()), value);
-                        ExtOutcome::Continue
-                    }
-                    Err(error) => error_outcome(vm, instr_pc, error),
+            match property::get_property(vm, host, target, atom) {
+                Ok(value) => {
+                    set_dest(vm, base + usize::from(args.reg0()), value);
+                    ExtOutcome::Continue
                 }
-            } else {
-                match property_cold::has_property_full(vm, host, target, atom) {
-                    Ok(result) => {
-                        set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
-                        ExtOutcome::Continue
-                    }
-                    Err(error) => error_outcome(vm, instr_pc, error),
-                }
+                Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
         ExtOp::Yield | ExtOp::YieldStar | ExtOp::Await => {

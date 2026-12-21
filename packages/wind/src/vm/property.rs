@@ -223,7 +223,7 @@ pub fn get_property(
         let property = vm.atoms.resolve(atom).unwrap_or("<symbol>");
         return Err(nullish_error(recv, property, false));
     }
-    if super::call_cold::private_raw_atom(atom).is_some() {
+    if super::call_cold::is_private_atom(atom) {
         return super::call_cold::get_private(vm, host, recv, atom);
     }
     let Some(id) = recv.as_object() else {
@@ -254,7 +254,7 @@ pub fn set_property(
         let property = vm.atoms.resolve(atom).unwrap_or("<symbol>");
         return Err(nullish_error(target, property, true));
     }
-    if super::call_cold::private_raw_atom(atom).is_some() {
+    if super::call_cold::is_private_atom(atom) {
         return super::call_cold::set_private(vm, host, target, atom, value);
     }
     let Some(id) = target.as_object() else {
@@ -326,6 +326,9 @@ pub fn has_property(
     value: Value,
     atom: Atom,
 ) -> Result<bool, JsError> {
+    if super::call_cold::is_private_atom(atom) {
+        return super::call_cold::has_private(vm, value, atom);
+    }
     let Some(mut current) = value.as_object() else {
         if value.is_string() && atom_text_is(vm, atom, "length") {
             return Ok(true);

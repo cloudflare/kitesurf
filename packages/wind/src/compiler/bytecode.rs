@@ -257,8 +257,6 @@ pub enum ExtOp {
     SetHomeObject = 38,
     SuperConstruct = 39,
     GetPrivate = 40,
-    SetPrivate = 41,
-    HasPrivate = 42,
     CallSpread = 43,
     ConstructSpread = 44,
     CallDirectEval = 45,
@@ -283,6 +281,11 @@ pub enum ExtOp {
     GetSuperBase = 64,
     GetSuperElem = 65,
     SetSuperElem = 66,
+    CreatePrivateKey = 67,
+    GetPrivateKey = 68,
+    SetPrivateKey = 69,
+    HasPrivateKey = 70,
+    DefinePrivateKey = 71,
 }
 
 /// Immediate operand tags for `Opcode::LoadPrim`.

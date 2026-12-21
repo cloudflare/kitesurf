@@ -113,45 +113,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn enclosing_method_fid(&self) -> Option<(FnId, Option<ClassId>)> {
-        let mut cursor = Some(self.cur);
-        while let Some(index) = cursor {
-            let ctx = &self.funcs[index];
-            cursor = ctx.parent;
-            if (ctx.flags & ChunkFlags::ARROW) != 0 {
-                continue;
-            }
-            let span = ctx.source_span;
-            let fid = self
-                .arena
-                .functions
-                .iter()
-                .position(|func| func.span.start == span.start && func.span.end == span.end)?;
-            let fid = FnId(fid as u32);
-            let class_id = self.arena.classes.iter().position(|class| {
-                self.arena.class_elems(class.elems).iter().any(
-                    |elem| matches!(elem, ClassElementAst::Method { func, .. } if *func == fid),
-                )
-            });
-            return Some((fid, class_id.map(|idx| ClassId(idx as u32))));
-        }
-        None
-    }
-
-    pub(crate) fn is_private_method_here(&self, atom: Atom) -> bool {
-        let Some((_, Some(class_id))) = self.enclosing_method_fid() else {
-            return false;
-        };
-        let class = &self.arena.classes[class_id.0 as usize];
-        self.arena.class_elems(class.elems).iter().any(|elem| {
-            matches!(elem, ClassElementAst::Method {
-                key: PropKey::Private(name),
-                kind: MethodKind::Method,
-                ..
-            } if *name == atom)
-        })
-    }
-
     fn super_this_uninitialized(&self, at: u32) -> bool {
         if (self.ctx().flags & ChunkFlags::DERIVED_CTOR) == 0 {
             return false;
@@ -629,11 +590,7 @@ impl<'a> Compiler<'a> {
                             Ok(super::LValue::Elem { obj, key })
                         }
                     }
-                    MemberProp::Private(atom) => Ok(super::LValue::Private {
-                        obj,
-                        atom: *atom,
-                        constant: self.is_private_method_here(*atom),
-                    }),
+                    MemberProp::Private(atom) => Ok(super::LValue::Private { obj, atom: *atom }),
                     MemberProp::Expr(key_expr) => {
                         let key = self.alloc_temp(span)?;
                         self.compile_expr_to(*key_expr, key)?;
@@ -675,10 +632,8 @@ impl<'a> Compiler<'a> {
             super::LValue::Elem { obj, key } => {
                 self.emit_abc(Opcode::GetElemRef, dst, *obj, *key, span);
             }
-            super::LValue::Private { obj, atom, .. } => {
-                let idx = self.chunk_atom_idx(*atom)?;
-                let payload = *obj as u32 | ((idx as u32) << 8);
-                self.emit_ext(ExtOp::GetPrivate, dst as u16, payload, span);
+            super::LValue::Private { obj, atom } => {
+                self.emit_private_get(dst, *obj, *atom, span)?;
             }
             super::LValue::Super { recv, base, key } => {
                 self.emit_super_get(dst, *base, *key, *recv, span);
@@ -697,8 +652,7 @@ impl<'a> Compiler<'a> {
             super::LValue::Local { constant, .. }
             | super::LValue::WideLocal { constant, .. }
             | super::LValue::Upval { constant, .. }
-            | super::LValue::Global { constant, .. }
-            | super::LValue::Private { constant, .. } => *constant,
+            | super::LValue::Global { constant, .. } => *constant,
             _ => false,
         };
         if constant {
@@ -723,10 +677,8 @@ impl<'a> Compiler<'a> {
             super::LValue::Elem { obj, key } => {
                 self.emit_abc(Opcode::SetElem, *obj, *key, value, span);
             }
-            super::LValue::Private { obj, atom, .. } => {
-                let idx = self.chunk_atom_idx(*atom)?;
-                let payload = *obj as u32 | ((value as u32) << 8) | ((idx as u32) << 16);
-                self.emit_ext(ExtOp::SetPrivate, 0, payload, span);
+            super::LValue::Private { obj, atom } => {
+                self.emit_private_set(*obj, *atom, value, span)?;
             }
             super::LValue::Super { recv, base, key } => {
                 self.emit_super_set(*base, *key, value, *recv, span);

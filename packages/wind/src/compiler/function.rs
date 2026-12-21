@@ -248,9 +248,7 @@ impl<'a> Compiler<'a> {
                     self.free_temps(inner);
                 }
                 MemberProp::Private(atom) => {
-                    let idx = self.chunk_atom_idx(atom)?;
-                    let payload = (base + 1) as u32 | ((idx as u32) << 8);
-                    self.emit_ext(ExtOp::GetPrivate, base as u16, payload, cspan);
+                    self.emit_private_get(base, base + 1, atom, cspan)?;
                 }
             }
         } else {

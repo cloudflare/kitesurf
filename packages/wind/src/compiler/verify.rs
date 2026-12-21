@@ -57,8 +57,6 @@ pub(super) fn ext_op_from_byte(raw: u8) -> Option<ExtOp> {
         38 => ExtOp::SetHomeObject,
         39 => ExtOp::SuperConstruct,
         40 => ExtOp::GetPrivate,
-        41 => ExtOp::SetPrivate,
-        42 => ExtOp::HasPrivate,
         43 => ExtOp::CallSpread,
         44 => ExtOp::ConstructSpread,
         45 => ExtOp::CallDirectEval,
@@ -83,6 +81,11 @@ pub(super) fn ext_op_from_byte(raw: u8) -> Option<ExtOp> {
         64 => ExtOp::GetSuperBase,
         65 => ExtOp::GetSuperElem,
         66 => ExtOp::SetSuperElem,
+        67 => ExtOp::CreatePrivateKey,
+        68 => ExtOp::GetPrivateKey,
+        69 => ExtOp::SetPrivateKey,
+        70 => ExtOp::HasPrivateKey,
+        71 => ExtOp::DefinePrivateKey,
         _ => return None,
     })
 }
@@ -343,9 +346,21 @@ fn verify_ext(
             }
             check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
         }
-        ExtOp::DeleteProp | ExtOp::GetSuperProp | ExtOp::GetPrivate | ExtOp::HasPrivate => {
+        ExtOp::DeleteProp | ExtOp::GetSuperProp | ExtOp::GetPrivate => {
             check_reg2(arg0 as u8, b0, max)?;
             check_index(atom_idx, body.atoms.len(), "atom")?;
+        }
+        ExtOp::CreatePrivateKey => {
+            check_reg(arg0 as u8, max)?;
+        }
+        ExtOp::GetPrivateKey | ExtOp::HasPrivateKey => {
+            check_reg3(arg0 as u8, b0, b1, max)?;
+        }
+        ExtOp::SetPrivateKey => {
+            check_reg3(b0, b1, b2, max)?;
+        }
+        ExtOp::DefinePrivateKey => {
+            check_reg3(b0, b1, b2, max)?;
         }
         ExtOp::GetSuperElem | ExtOp::SetSuperElem => {
             check_reg3(arg0 as u8, b0, b1, max)?;
@@ -390,7 +405,7 @@ fn verify_ext(
             let delta = sign_extend_24(payload);
             jumps.push((pc, (pc as i64) + 2 + delta));
         }
-        ExtOp::DefineDataProp | ExtOp::DefineGetter | ExtOp::DefineSetter | ExtOp::SetPrivate => {
+        ExtOp::DefineDataProp | ExtOp::DefineGetter | ExtOp::DefineSetter => {
             check_reg2(b0, b1, max)?;
             check_index(payload >> 16, body.atoms.len(), "atom")?;
         }

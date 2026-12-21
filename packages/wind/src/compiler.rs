@@ -16,6 +16,7 @@ pub mod lazy;
 mod module;
 mod operand_order;
 mod pattern;
+mod private_names;
 mod retarget;
 mod scope;
 pub mod single_pass;

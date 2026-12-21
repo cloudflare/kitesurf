@@ -543,6 +543,9 @@ pub(crate) fn object_own_keys(
     let mut symbols: Vec<Atom> = Vec::new();
     let mut aliases: Vec<(u32, Atom)> = Vec::new();
     for atom in atoms {
+        if crate::vm::is_private_atom(atom) {
+            continue;
+        }
         if atom.is_symbol() {
             symbols.push(atom);
         } else if let Some(index) = atom_index(vm, atom) {

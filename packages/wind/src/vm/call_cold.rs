@@ -28,7 +28,8 @@ const NEW_TARGET_ATOM: &str = "\0ks_new_target";
 const FALLBACK_PROTO_ATOM: &str = "\0ks_new_target_fallback";
 const PROTOTYPE_READ_ATOM: &str = "\0ks_new_target_read";
 const PROTOTYPE_GETTER_ATOM: &str = "\0ks_new_target_getter";
-const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
+pub(crate) const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
+pub(crate) const PRIVATE_KEY_BIT: u32 = 0x2000_0000;
 const BOUND_CHUNK_FLAG: u16 = 1 << 15;
 const CTOR_FLAGS: u16 = ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR;
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
@@ -39,14 +40,24 @@ fn fail<T>(message: &str) -> Result<T, JsError> {
 }
 pub(crate) fn private_raw_atom(atom: Atom) -> Option<Atom> {
     let symbol = atom.symbol_id()?;
-    (symbol.0 & PRIVATE_SYMBOL_BIT != 0).then_some(Atom(symbol.0 & !PRIVATE_SYMBOL_BIT))
+    (symbol.0 & PRIVATE_SYMBOL_BIT != 0 && symbol.0 & PRIVATE_KEY_BIT == 0)
+        .then_some(Atom(symbol.0 & !PRIVATE_SYMBOL_BIT))
+}
+pub(crate) fn is_private_key(atom: Atom) -> bool {
+    atom.symbol_id().is_some_and(|symbol| {
+        symbol.0 & (PRIVATE_SYMBOL_BIT | PRIVATE_KEY_BIT) == PRIVATE_SYMBOL_BIT | PRIVATE_KEY_BIT
+    })
+}
+pub(crate) fn is_private_atom(atom: Atom) -> bool {
+    atom.symbol_id()
+        .is_some_and(|symbol| symbol.0 & PRIVATE_SYMBOL_BIT != 0)
 }
 fn hidden_private(vm: &Vm, atom: Atom) -> bool {
     private_raw_atom(atom)
         .is_some_and(|raw| vm.atoms.resolve(raw).is_some_and(|t| t.starts_with('\0')))
 }
 pub(crate) fn is_user_private(vm: &Vm, atom: Atom) -> bool {
-    private_raw_atom(atom).is_some() && !hidden_private(vm, atom)
+    is_private_key(atom) || (private_raw_atom(atom).is_some() && !hidden_private(vm, atom))
 }
 fn private_owner(vm: &Vm, target: Value, atom: Atom, no_brand: &str) -> R<(ObjectId, Entry)> {
     let id = target.as_object().ok_or_else(|| {

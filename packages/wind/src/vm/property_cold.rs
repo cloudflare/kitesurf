@@ -830,7 +830,7 @@ pub fn own_enumerable_keys(
             .collect()
     };
     for atom in props {
-        if !atom.is_symbol() {
+        if !atom.is_symbol() && !super::call_cold::is_private_atom(atom) {
             keys.push(atom_key_value(vm, atom));
         }
     }

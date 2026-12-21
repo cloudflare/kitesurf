@@ -7,6 +7,7 @@
 mod call;
 mod call_cold;
 pub(crate) use call_cold::construct_value as construct_value_inner;
+pub(crate) use call_cold::is_private_atom;
 mod cold_ops;
 mod dispatch;
 mod dispatch_cold;
@@ -17,6 +18,7 @@ mod ic;
 mod ic_cold;
 mod iter;
 pub(crate) mod ops;
+mod private_ops;
 mod property;
 mod property_cold;
 mod reclaim;
@@ -154,8 +156,6 @@ pub(crate) fn decode_extop(byte: u8) -> Option<ExtOp> {
         38 => ExtOp::SetHomeObject,
         39 => ExtOp::SuperConstruct,
         40 => ExtOp::GetPrivate,
-        41 => ExtOp::SetPrivate,
-        42 => ExtOp::HasPrivate,
         43 => ExtOp::CallSpread,
         44 => ExtOp::ConstructSpread,
         45 => ExtOp::CallDirectEval,
@@ -180,6 +180,11 @@ pub(crate) fn decode_extop(byte: u8) -> Option<ExtOp> {
         64 => ExtOp::GetSuperBase,
         65 => ExtOp::GetSuperElem,
         66 => ExtOp::SetSuperElem,
+        67 => ExtOp::CreatePrivateKey,
+        68 => ExtOp::GetPrivateKey,
+        69 => ExtOp::SetPrivateKey,
+        70 => ExtOp::HasPrivateKey,
+        71 => ExtOp::DefinePrivateKey,
         _ => return None,
     })
 }
@@ -331,6 +336,7 @@ pub struct Vm {
     pub tier_up_yields: u32,
     pub(crate) iterators: Vec<Option<iter::IteratorState>>,
     pub(crate) proto_cache: [ic::ProtoCacheEntry; ic::PROTO_CACHE_LEN],
+    pub(crate) next_private_key: u32,
 }
 
 impl Default for Vm {
@@ -380,6 +386,7 @@ impl Vm {
             tier_up_yields: 0,
             iterators: Vec::new(),
             proto_cache: [ic::ProtoCacheEntry::EMPTY; ic::PROTO_CACHE_LEN],
+            next_private_key: 1,
         }
     }
 

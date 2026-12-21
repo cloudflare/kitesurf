@@ -603,6 +603,17 @@ impl<'a> Compiler<'a> {
         right: ExprId,
         span: Span,
     ) -> Result<(), JsError> {
+        if op == BinaryOp::In
+            && let ExprKind::PrivateName(atom) = self.arena.expr(left).kind
+        {
+            let mark = self.temp_mark();
+            let obj = self.alloc_temp(span)?;
+            let result = self
+                .compile_expr_to(right, obj)
+                .and_then(|_| self.emit_private_has(dst, obj, atom, span));
+            self.free_temps(mark);
+            return result;
+        }
         if let Some(imm) = self.add_imm(op, right) {
             let mark = self.temp_mark();
             let lreg = self.binary_left_operand(left, right, dst, span)?;
@@ -763,12 +774,11 @@ impl<'a> Compiler<'a> {
             MemberProp::Private(atom) => {
                 let mark = self.temp_mark();
                 let obj = self.alloc_temp(span)?;
-                self.compile_expr_to(object, obj)?;
-                let idx = self.chunk_atom_idx(atom)?;
-                let payload = obj as u32 | ((idx as u32) << 8);
-                self.emit_ext(ExtOp::GetPrivate, dst as u16, payload, span);
+                let result = self
+                    .compile_expr_to(object, obj)
+                    .and_then(|_| self.emit_private_get(dst, obj, atom, span));
                 self.free_temps(mark);
-                Ok(())
+                result
             }
             MemberProp::Expr(key_expr) => {
                 let mark = self.temp_mark();
@@ -937,7 +947,7 @@ pub(crate) enum LValue {
     Global { atom: Atom, constant: bool },
     Prop { obj: u8, ic: Option<u8>, atom: Atom },
     Elem { obj: u8, key: u8 },
-    Private { obj: u8, atom: Atom, constant: bool },
+    Private { obj: u8, atom: Atom },
     Super { recv: u8, base: u8, key: u8 },
 }
 

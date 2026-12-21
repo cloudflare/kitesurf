@@ -178,6 +178,7 @@ pub(crate) fn own_keys(vm: &mut Vm, id: ObjectId) -> Vec<KeyKind> {
     if h.kind == ObjectKind::Array { strings.push(KeyKind::Atom(vm.atoms.intern("length"))); }
     let mut symbols: Vec<KeyKind> = Vec::new();
     for atom in atoms {
+        if crate::vm::is_private_atom(atom) { continue; }
         if atom.is_symbol() {
             symbols.push(KeyKind::Atom(atom));
             continue;

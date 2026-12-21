@@ -12,7 +12,7 @@ use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 use crate::shape::PropertyFlags;
-use crate::value::{ChunkId, SymbolId, Value};
+use crate::value::ChunkId;
 
 use super::class_fields_patch::{
     hidden_field_load, insert_fields_after_super, instruction_width, prepend_code, push_chunk_atom,
@@ -46,7 +46,7 @@ pub(super) struct PrivateMethodInit {
 }
 
 impl<'a> Compiler<'a> {
-    pub(super) fn intern_hidden(&mut self, class_id: ClassId, tag: &str, index: usize) -> Atom {
+    pub(crate) fn intern_hidden(&mut self, class_id: ClassId, tag: &str, index: usize) -> Atom {
         let name = format!("\u{0}ks_{}_{}_{}", tag, class_id.0, index);
         self.atoms.intern(&name)
     }
@@ -57,7 +57,7 @@ impl<'a> Compiler<'a> {
             .ok_or_else(|| JsError::new(ErrorKind::InternalError, "missing hidden class binding"))
     }
 
-    pub(super) fn load_name_to(&mut self, atom: Atom, dst: u8, span: Span) -> Result<(), JsError> {
+    pub(crate) fn load_name_to(&mut self, atom: Atom, dst: u8, span: Span) -> Result<(), JsError> {
         match self.resolve_name(atom)? {
             Resolved::Local { reg, .. } => self.emit_mov(dst, reg, span),
             Resolved::WideLocal { slot, .. } => self.emit_get_wide_local(dst, slot, span),
@@ -388,12 +388,8 @@ impl<'a> Compiler<'a> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        if matches!(key, PropKey::Private(_)) {
-            let atom = self.key_atom(key)?;
-            let atom_idx = self.chunk_atom_idx(atom)?;
-            let payload = (value_reg as u32) << 8 | ((atom_idx as u32) << 16);
-            self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
-            return Ok(());
+        if let PropKey::Private(raw) = key {
+            return self.emit_private_define(0, raw, value_reg, 0, span);
         }
         let mark = self.temp_mark();
         let atom = self.key_atom(key)?;
@@ -490,22 +486,7 @@ impl<'a> Compiler<'a> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let key_reg = self.alloc_temp(span)?;
-        let atom = private_atom(raw_atom);
-        let Some(symbol) = atom.symbol_id() else {
-            self.free_temps(mark);
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "private key is not a symbol",
-            ));
-        };
-        let value = Value::from_symbol(SymbolId(symbol.0));
-        let result = self.emit_const_value(key_reg, value, span).and_then(|_| {
-            self.emit_descriptor(target_reg, key_reg, value_reg, PropertyFlags::NONE.0, span)
-        });
-        self.free_temps(mark);
-        result
+        self.emit_private_define(target_reg, raw_atom, value_reg, 1, span)
     }
 
     pub(super) fn chunk_uses_private_env(&self, chunk: ChunkId) -> bool {
@@ -518,8 +499,10 @@ impl<'a> Compiler<'a> {
             if decode_op(word) == Opcode::Ext {
                 let sub = decode_a(word);
                 if sub == ExtOp::GetPrivate as u8
-                    || sub == ExtOp::SetPrivate as u8
-                    || sub == ExtOp::HasPrivate as u8
+                    || sub == ExtOp::GetPrivateKey as u8
+                    || sub == ExtOp::SetPrivateKey as u8
+                    || sub == ExtOp::HasPrivateKey as u8
+                    || sub == ExtOp::DefinePrivateKey as u8
                     || sub == ExtOp::GetSuperProp as u8
                 {
                     return true;
@@ -563,16 +546,12 @@ impl<'a> Compiler<'a> {
                 self.free_temps(mark);
                 result?;
             }
-            FieldKey::Literal(key @ PropKey::Private(_)) if accessor => {
-                let atom = self.key_atom(key)?;
-                let atom_idx = self.chunk_atom_idx(atom)?;
-                let payload = obj as u32 | ((value as u32) << 8) | ((atom_idx as u32) << 16);
-                let op = if kind == MethodKind::Get {
-                    ExtOp::DefineGetter
-                } else {
-                    ExtOp::DefineSetter
-                };
-                self.emit_ext(op, 0, payload, span);
+            FieldKey::Literal(PropKey::Private(raw)) if accessor => {
+                let mode = if kind == MethodKind::Get { 2 } else { 3 };
+                self.emit_private_define(obj, raw, value, mode, span)?;
+            }
+            FieldKey::Literal(PropKey::Private(raw)) => {
+                self.emit_private_define(obj, raw, value, 1, span)?;
             }
             FieldKey::Literal(key) if accessor => {
                 let mark = self.temp_mark();
@@ -601,10 +580,8 @@ impl<'a> Compiler<'a> {
         value: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        if let FieldKey::Literal(prop_key) = key
-            && matches!(prop_key, PropKey::Private(_))
-        {
-            return self.define_field(obj, prop_key, value, span);
+        if let FieldKey::Literal(PropKey::Private(raw)) = key {
+            return self.emit_private_define(obj, raw, value, 0, span);
         }
         match key {
             FieldKey::Computed(atom) => {
@@ -633,24 +610,6 @@ impl<'a> Compiler<'a> {
                 result
             }
         }
-    }
-
-    fn define_field(
-        &mut self,
-        obj: u8,
-        key: PropKey,
-        value: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let atom = self.key_atom(key)?;
-        if let Some(slot) = self.ic_slot(atom) {
-            self.emit_abc(Opcode::SetPropIc, obj, value, slot, span);
-            return Ok(());
-        }
-        let atom_idx = self.chunk_atom_idx(atom)?;
-        let payload = obj as u32 | ((value as u32) << 8) | ((atom_idx as u32) << 16);
-        self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
-        Ok(())
     }
 
     fn emit_descriptor(

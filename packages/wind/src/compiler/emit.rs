@@ -187,6 +187,7 @@ pub(crate) struct Compiler<'a> {
     /// Resolve hidden with-body bindings for fallback emission.
     pub(crate) resolve_hidden: bool,
     pub(crate) with_chunk_fallbacks: FxHashMap<ChunkId, FxHashMap<Atom, Resolved>>,
+    pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -223,6 +224,7 @@ impl<'a> Compiler<'a> {
             pending_instance_fields: Vec::new(),
             resolve_hidden: false,
             with_chunk_fallbacks: FxHashMap::default(),
+            private_scopes: Vec::new(),
         }
     }
 
@@ -934,12 +936,7 @@ impl<'a> Compiler<'a> {
                 self.free_temps(mark);
                 Ok(())
             }
-            MemberProp::Private(atom) => {
-                let idx = self.chunk_atom_idx(atom)?;
-                let payload = obj as u32 | ((idx as u32) << 8);
-                self.emit_ext(ExtOp::GetPrivate, dst as u16, payload, span);
-                Ok(())
-            }
+            MemberProp::Private(atom) => self.emit_private_get(dst, obj, atom, span),
             MemberProp::Expr(key_expr) => {
                 let mark = self.temp_mark();
                 let key = self.alloc_temp(span)?;

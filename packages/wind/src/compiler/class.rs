@@ -159,13 +159,14 @@ impl<'a> Compiler<'a> {
             heritage_reg = u16::from(reg);
         }
         let start_reg = self.ctx().locals_next as u8;
-        let _name_scope = self.push_scope_frame(start_reg);
+        let name_scope = self.push_scope_frame(start_reg);
         let mut class_name_reg = None;
         if let Some(atom) = class_name {
             let (reg, wide) = self.alloc_local_slot(span)?;
             self.bind_local_slot(atom, BindingKind::Const, reg, wide, 0, false, false)?;
             class_name_reg = Some((reg, wide));
         }
+        self.declare_private_names(class_id, elems, span)?;
         let result = (|| {
             let hidden_fields = if instance_fields.is_empty() && instance_private_methods.is_empty()
             {
@@ -224,6 +225,9 @@ impl<'a> Compiler<'a> {
             self.emit_class_definition_ops(class_id, elems, &computed_keys, dst, proto_reg, span)?;
             self.emit_static_ops(&static_entries, dst, span)
         })();
+        self.private_scopes.pop();
+        let close_start = start_reg.max(dst.saturating_add(1));
+        self.emit_scope_close_if_captured(name_scope, close_start, span);
         self.pop_scope_frame();
         self.free_temps(mark);
         result
@@ -711,13 +715,7 @@ impl<'a> Compiler<'a> {
                 self.compile_expr_to(value, value_reg)?;
             }
             let result: Result<(), JsError> = match key {
-                PropKey::Private(atom) => {
-                    let atom_idx = self.chunk_atom_idx(atom)?;
-                    let payload =
-                        this_reg as u32 | ((value_reg as u32) << 8) | ((atom_idx as u32) << 16);
-                    self.emit_ext(ExtOp::SetPrivate, 0, payload, span);
-                    Ok(())
-                }
+                PropKey::Private(atom) => self.emit_private_set(this_reg, atom, value_reg, span),
                 PropKey::Computed(key_expr) => {
                     let key_reg = self.alloc_temp(span)?;
                     self.compile_expr_to(key_expr, key_reg)?;
