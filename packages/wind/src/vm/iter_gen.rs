@@ -475,7 +475,7 @@ pub(super) fn run_prologue_frame(
         vm.pending_throw = None;
         Err(error)
     } else if let Some(value) = vm.pending_throw.take() {
-        Err(crate::vm::exception::thrown_to_error(vm, value))
+        Err(crate::vm::exception::thrown_to_error(vm, host, value))
     } else {
         Ok(())
     };

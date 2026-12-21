@@ -23,22 +23,23 @@ use crate::vm::{
 
 const RAW_JSON_TAG: u32 = 0x4b53_6a01;
 const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
+const REVOKED_PROXY: &str = "Cannot perform 'isArray' on a proxy that has been revoked";
 
-fn is_array_value(vm: &Vm, value: Value) -> R<bool> {
+fn is_array_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<bool> {
     let Some(mut id) = value.as_object() else {
         return Ok(false);
     };
     loop {
         let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Host {
+            return host.host_is_array(vm, header.host_handle());
+        }
         if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
             let Some(data) = vm.heap.proxies.get_raw(header.payload as u32) else {
                 return Err(err(ErrorKind::TypeError, "invalid proxy object"));
             };
             if data.revoked {
-                return Err(err(
-                    ErrorKind::TypeError,
-                    "Cannot perform 'isArray' on a proxy that has been revoked",
-                ));
+                return Err(err(ErrorKind::TypeError, REVOKED_PROXY));
             }
             let Some(target) = data.target.as_object() else {
                 return Err(err(ErrorKind::TypeError, "invalid proxy target"));
@@ -254,7 +255,7 @@ fn internalize(
     let value = holder_get(vm, host, holder, name)?;
     vm.root_temp(value);
     if value.is_object() {
-        if is_array_value(vm, value)? {
+        if is_array_value(vm, host, value)? {
             let length = length_of(vm, host, value)?;
             let mut index = 0u64;
             while index < length {
@@ -398,6 +399,7 @@ fn contains_special(
     visited.push(id);
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Proxy
+        || header.kind == ObjectKind::Host
         || header.shape == ShapeId::PROXY
         || is_raw_json(vm, id)
         || is_boxed_wrapper(vm, id)
@@ -409,7 +411,7 @@ fn contains_special(
     if has_property(vm, host, value, to_json)? {
         return Ok(true);
     }
-    if is_array_value(vm, value)? {
+    if is_array_value(vm, host, value)? {
         let length = length_of(vm, host, value)?;
         let mut index = 0u64;
         while index < length {
@@ -441,7 +443,7 @@ fn build_property_list(
     host: &mut dyn HostHooks<Vm>,
     replacer: Value,
 ) -> R<Option<Vec<Value>>> {
-    if !is_array_value(vm, replacer)? {
+    if !is_array_value(vm, host, replacer)? {
         return Ok(None);
     }
     let length = length_of(vm, host, replacer)?;
@@ -625,7 +627,7 @@ fn serialize_property(
         ));
     }
     state.stack.push(id);
-    let result = if is_array_value(vm, value)? {
+    let result = if is_array_value(vm, host, value)? {
         serialize_array(vm, host, state, value, depth)
     } else {
         serialize_object(vm, host, state, value, depth)
@@ -865,10 +867,7 @@ mod tests {
             eval("JSON.stringify({1:9, a:1}, ['a', 1, '1', 'a'])"),
             r#"{"a":1,"1":9}"#
         );
-        assert_eq!(
-            eval("JSON.stringify({a:1,b:2}, {})"),
-            r#"{"a":1,"b":2}"#
-        );
+        assert_eq!(eval("JSON.stringify({a:1,b:2}, {})"), r#"{"a":1,"b":2}"#);
         assert_eq!(eval("JSON.stringify({a:1}, null, 2)"), "{\n  \"a\": 1\n}");
         assert_eq!(eval("JSON.stringify([1,2], null, 4)"), "[\n    1,\n    2\n]");
         assert_eq!(eval("JSON.stringify({a:1}, null, '--')"), "{\n--\"a\": 1\n}");

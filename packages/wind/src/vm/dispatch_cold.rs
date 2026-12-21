@@ -981,7 +981,7 @@ fn settle_async_promise(
     let promise_atom = vm.atoms.intern("Promise");
     let Some(binding) = vm.global_binding(promise_atom) else {
         return if rejected {
-            Err(exception::thrown_to_error(vm, value))
+            Err(exception::thrown_to_error(vm, host, value))
         } else {
             Ok(value)
         };

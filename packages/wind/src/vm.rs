@@ -757,7 +757,7 @@ impl<'a> VmRunGuard<'a> {
                         return Err(error);
                     }
                     if let Some(thrown) = self.vm.pending_throw.take() {
-                        return Err(exception::thrown_to_error(self.vm, thrown));
+                        return Err(exception::thrown_to_error(self.vm, host, thrown));
                     }
                     return Ok(value);
                 }

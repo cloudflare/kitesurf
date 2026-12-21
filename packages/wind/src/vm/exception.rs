@@ -7,6 +7,7 @@
 use crate::compiler::bytecode::{ChunkBody, ExceptionHandler};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ObjHeader, ObjectKind, SlabClass};
+use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ShapeId, Value};
 
@@ -51,18 +52,17 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
     let id = vm.rooted_alloc_object(SlabClass::Class2, header);
     let value = Value::from_object(id);
     vm.root_temp(value);
-    let mut host = crate::DefaultHost;
     let label = error_label(error.kind);
     let name_atom = vm.atoms.intern("name");
     let name = Value::from_string(vm.heap.strings.intern_latin1(label.as_bytes()));
     vm.root_temp(name);
-    let _ = super::property::define_data_property(vm, &mut host, id, name_atom, name, HIDDEN);
+    let _ = crate::builtins::object::define_data(vm, id, name_atom, name, HIDDEN);
     if !error.message.is_empty() {
         let atom = vm.atoms.intern("message");
         let text = error.message.clone();
         let message = Value::from_string(vm.heap.strings.intern_str(&text));
         vm.root_temp(message);
-        let _ = super::property::define_data_property(vm, &mut host, id, atom, message, HIDDEN);
+        let _ = crate::builtins::object::define_data(vm, id, atom, message, HIDDEN);
     }
     let stack_atom = vm.atoms.intern("stack");
     let stack_text = if error.message.is_empty() {
@@ -72,7 +72,7 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
     };
     let stack = Value::from_string(vm.heap.strings.intern_str(&stack_text));
     vm.root_temp(stack);
-    let _ = super::property::define_data_property(vm, &mut host, id, stack_atom, stack, HIDDEN);
+    let _ = crate::builtins::object::define_data(vm, id, stack_atom, stack, HIDDEN);
     vm.exit_roots(base);
     value
 }
@@ -166,6 +166,7 @@ pub(crate) fn take_pending_completion(
 pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, error: JsError) -> OpResult {
     vm.pending_error = None;
     if let Some(value) = vm.take_thrown_value(&error) {
+        vm.pending_thrown_error = Some(error);
         vm.pending_throw = Some(value);
         return propagate(vm, instruction_pc);
     }
@@ -199,6 +200,7 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
                 let completion = pending_completion(vm);
                 let value = completion_value(vm, &completion);
                 store_pending_completion(vm, frame_index, completion);
+                vm.clear_pending_thrown();
                 bind_catch(vm, frame_index, handler.catch_reg, value);
             } else {
                 let value = exception_value(vm);
@@ -230,20 +232,25 @@ fn bind_catch(vm: &mut Vm, frame_index: usize, catch_reg: u8, value: Value) {
     }
 }
 
-fn error_text_property(vm: &mut Vm, value: Value, name: &str) -> Option<String> {
+fn error_text_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    name: &str,
+) -> Option<String> {
     let atom = vm.atoms.intern(name);
-    let mut host = crate::DefaultHost;
-    let prop = super::property::get_property(vm, &mut host, value, atom).ok()?;
+    let prop = super::property::get_property(vm, host, value, atom).ok()?;
     let id = prop.as_string()?;
     Some(vm.heap.strings.to_rust_string_lossy(id))
 }
 
 /// Converts an uncaught thrown value into a reportable error.
-pub(crate) fn thrown_to_error(vm: &mut Vm, value: Value) -> JsError {
+pub(crate) fn thrown_to_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> JsError {
     let base = vm.enter_roots();
     vm.root_temp(value);
+    let recorded = vm.pending_thrown_error.take();
     let error = if value.is_object()
-        && let Some(name) = error_text_property(vm, value, "name")
+        && let Some(name) = error_text_property(vm, host, value, "name")
         && !name.is_empty()
     {
         let kind = match name.as_str() {
@@ -257,8 +264,18 @@ pub(crate) fn thrown_to_error(vm: &mut Vm, value: Value) -> JsError {
             "InternalError" => ErrorKind::InternalError,
             _ => ErrorKind::Error,
         };
-        let message = error_text_property(vm, value, "message").unwrap_or_default();
+        let message = error_text_property(vm, host, value, "message")
+            .or_else(|| recorded.as_ref().map(|error| error.message.clone()))
+            .unwrap_or_default();
         JsError::new(kind, message)
+    } else if value.is_object() {
+        if let Some(recorded) = recorded {
+            recorded
+        } else if let Some(message) = error_text_property(vm, host, value, "message") {
+            JsError::new(ErrorKind::Error, message)
+        } else {
+            JsError::new(ErrorKind::Error, format!("uncaught exception: {value:?}"))
+        }
     } else if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         JsError::new(ErrorKind::Error, text)
@@ -339,7 +356,79 @@ pub(crate) fn pop_cold_frame(vm: &mut Vm, frame_index: usize, has_cold: bool, co
 
 #[cfg(test)]
 mod tests {
+    use super::{raise_error, thrown_to_error, OpResult, Vm};
+    use crate::atom::Atom;
+    use crate::error::{ErrorKind, JsError};
     use crate::eval_fresh;
+    use crate::host::{HostHandle, HostHooks};
+    use crate::value::Value;
+
+    struct HostErrorHost;
+
+    impl HostHooks<Vm> for HostErrorHost {
+        fn host_get_prop(
+            &mut self,
+            vm: &mut Vm,
+            _handle: HostHandle,
+            _recv: Value,
+            key: Atom,
+        ) -> Result<Value, JsError> {
+            if vm.atoms.resolve(key) == Some("name") {
+                return Ok(Value::from_string(vm.heap.strings.intern_str("TypeError")));
+            }
+            if vm.atoms.resolve(key) == Some("message") {
+                return Ok(Value::from_string(
+                    vm.heap.strings.intern_str("broken styles"),
+                ));
+            }
+            Ok(Value::UNDEFINED)
+        }
+    }
+
+    struct FailingHost;
+
+    impl HostHooks<Vm> for FailingHost {
+        fn host_get_prop(
+            &mut self,
+            _vm: &mut Vm,
+            _handle: HostHandle,
+            _recv: Value,
+            _key: Atom,
+        ) -> Result<Value, JsError> {
+            Err(JsError::new(ErrorKind::TypeError, "host read failed"))
+        }
+    }
+
+    #[test]
+    fn uncaught_host_error_uses_active_host_name_and_message() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        let object = realm.vm.alloc_host_object(HostHandle::new(7), false);
+        realm.vm.root_temp(object);
+        let atom = realm.vm.intern("hostErr");
+        realm.vm.declare_global(atom, object, true);
+        let mut host = HostErrorHost;
+        let error = realm
+            .vm
+            .eval_source("throw hostErr;", &mut host)
+            .expect_err("uncaught host error");
+        assert_eq!(error, JsError::new(ErrorKind::TypeError, "broken styles"));
+    }
+
+    #[test]
+    fn uncaught_host_error_preserves_recorded_error_when_read_fails() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        let object = realm.vm.alloc_host_object(HostHandle::new(8), false);
+        realm.vm.root_temp(object);
+        let recorded = JsError::new(
+            ErrorKind::RangeError,
+            "RuntimeLimitError: Maximum call stack size exceeded",
+        );
+        realm.vm.record_thrown_value(recorded.clone(), object);
+        let outcome = raise_error(&mut realm.vm, 0, recorded.clone());
+        assert!(matches!(outcome, OpResult::Unhandled));
+        let error = thrown_to_error(&mut realm.vm, &mut FailingHost, object);
+        assert_eq!(error, recorded);
+    }
 
     #[test]
     fn string_coercion_throw_preserves_value_identity() {

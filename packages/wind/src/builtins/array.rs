@@ -278,38 +278,52 @@ fn array_ctor(
 
 fn array_is_array(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let is_array = is_array_value(vm, arg(args, 0))?;
+    let is_array = is_array_with_host(vm, host, arg(args, 0))?;
     Ok(if is_array { TRUE } else { FALSE })
 }
 
 /// ECMA-262 7.2.2 `IsArray`, unwrapping live proxy targets and rejecting revoked proxies.
 fn is_array_value(vm: &Vm, value: Value) -> R<bool> {
-    let Some(mut id) = value.as_object() else {
+    Ok(proxy_target(vm, value)?.is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Array))
+}
+
+fn is_array_with_host(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<bool> {
+    let Some(id) = proxy_target(vm, value)? else {
         return Ok(false);
+    };
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Host {
+        return Ok(header.kind == ObjectKind::Array);
+    }
+    host.host_is_array(vm, header.host_handle())
+}
+
+fn proxy_target(vm: &Vm, value: Value) -> R<Option<ObjectId>> {
+    let Some(mut id) = value.as_object() else {
+        return Ok(None);
     };
     loop {
         let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-            let Some(data) = vm.heap.proxies.get_raw(header.payload as u32) else {
-                return Err(err(ErrorKind::TypeError, "invalid proxy object"));
-            };
-            if data.revoked {
-                return Err(err(
-                    ErrorKind::TypeError,
-                    "Cannot perform 'isArray' on a proxy that has been revoked",
-                ));
-            }
-            let Some(target) = data.target.as_object() else {
-                return Err(err(ErrorKind::TypeError, "invalid proxy target"));
-            };
-            id = target;
-            continue;
+        if header.kind != ObjectKind::Proxy && header.shape != ShapeId::PROXY {
+            return Ok(Some(id));
         }
-        return Ok(header.kind == ObjectKind::Array);
+        let Some(data) = vm.heap.proxies.get_raw(header.payload as u32) else {
+            return Err(err(ErrorKind::TypeError, "invalid proxy object"));
+        };
+        if data.revoked {
+            return Err(err(
+                ErrorKind::TypeError,
+                "Cannot perform 'isArray' on a proxy that has been revoked",
+            ));
+        }
+        let Some(target) = data.target.as_object() else {
+            return Err(err(ErrorKind::TypeError, "invalid proxy target"));
+        };
+        id = target;
     }
 }
 
@@ -955,4 +969,30 @@ pub(super) fn copy_position(
         delete_at(vm, host, target_value, to)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+mod host_array_tests {
+    use super::*;
+    use crate::error::JsError;
+    use crate::host::HostHandle;
+    use crate::realm::Realm;
+    struct ArrayHost;
+    impl HostHooks<Vm> for ArrayHost {
+        fn host_is_array(&mut self, _vm: &mut Vm, h: HostHandle) -> Result<bool, JsError> { Ok(h == HostHandle::new(7)) }
+        fn host_get_prop(&mut self, vm: &mut Vm, h: HostHandle, _recv: Value, key: Atom) -> Result<Value, JsError> { Ok(if h == HostHandle::new(7) && vm.atoms.resolve(key) == Some("length") { Value::from_i32(2) } else { Value::UNDEFINED }) }
+        fn host_get_elem(&mut self, _vm: &mut Vm, _h: HostHandle, idx: u32) -> Result<Value, JsError> { Ok(Value::from_i32(idx as i32 + 1)) }
+        fn host_has_prop(&mut self, _vm: &mut Vm, _h: HostHandle, _key: Value) -> Result<bool, JsError> { Ok(false) }
+        fn host_own_keys(&mut self, _vm: &mut Vm, _h: HostHandle) -> Result<Vec<Value>, JsError> { Ok(Vec::new()) }
+    }
+    #[test]
+    fn host_is_array_drives_is_array_and_json_stringify() {
+        let mut realm = Realm::new().expect("realm"); let mut host = ArrayHost;
+        for (handle, name) in [(7, "hostArr"), (8, "hostObj")] { let value = realm.vm.alloc_host_object(HostHandle::new(handle), false); let atom = realm.vm.intern(name); realm.vm.declare_global(atom, value, true); }
+        let source = r#"Array.isArray(hostArr) + "|" + Array.isArray(hostObj) + "|" + Array.isArray(new Proxy(hostArr, {})) + "|" + JSON.stringify(hostArr) + "|" + JSON.stringify(hostObj)"#;
+        let value = realm.vm.eval_source(source, &mut host).expect("eval host array");
+        let text = crate::builtins::to_text_with_host(&mut realm.vm, &mut host, value).expect("text");
+        assert_eq!(text, "true|false|true|[1,2]|{}");
+    }
 }

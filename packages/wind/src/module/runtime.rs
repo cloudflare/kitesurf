@@ -342,6 +342,7 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         host_get_proto(vm: &mut Vm, h: HostHandle) -> Res<Option<crate::value::ObjectId>>;
         host_set_proto(vm: &mut Vm, h: HostHandle, proto: Option<crate::value::ObjectId>) -> Res<bool>;
         host_is_extensible(vm: &mut Vm, h: HostHandle) -> Res<bool>;
+        host_is_array(vm: &mut Vm, h: HostHandle) -> Res<bool>;
         random_f64() -> f64;
     }
     fn host_call_method(

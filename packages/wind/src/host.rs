@@ -255,6 +255,11 @@ pub trait HostHooks<V = ()> {
         Err(unsupported_host_op())
     }
 
+    /// Reports whether a native host object is an Array (for `Array.isArray` and `JSON.stringify`).
+    fn host_is_array(&mut self, _vm: &mut V, _h: HostHandle) -> Result<bool, JsError> {
+        Ok(false)
+    }
+
     /// Notifies the host that a native host object was swept by the GC.
     fn on_host_object_swept(&mut self, _h: HostHandle) {}
 

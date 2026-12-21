@@ -289,7 +289,7 @@ fn await_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Resul
                 Some(1) => return property::get_property(vm, host, promise, value_atom),
                 Some(2) => {
                     let reason = property::get_property(vm, host, promise, value_atom)?;
-                    return Err(exception::thrown_to_error(vm, reason));
+                    return Err(exception::thrown_to_error(vm, host, reason));
                 }
                 _ => {}
             }
