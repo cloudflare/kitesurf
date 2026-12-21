@@ -2,10 +2,19 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::runtime::{ModuleRuntime, ModuleSource, ModuleSourceLoader};
+use std::cell::Cell;
+use std::collections::VecDeque;
+
+use super::runtime::{
+    ImportProgress, ModuleId, ModuleRuntime, ModuleSource, ModuleSourceLoader, error_value,
+    import_request, take_thrown_value,
+};
+use crate::builtins::promise::drain_microtasks;
+use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
+use crate::host::{HostHandle, HostHooks};
 use crate::realm::Realm;
-use crate::value::Value;
+use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, get_property, set_property};
 use rustc_hash::FxHashMap;
 
@@ -64,6 +73,323 @@ pub(super) fn realm() -> Realm {
     Realm::new().expect("realm")
 }
 
+pub(super) struct QueuedImport {
+    pub(super) referrer: Option<String>,
+    pub(super) specifier: String,
+    pub(super) module_type: Option<String>,
+    pub(super) promise: Value,
+    pub(super) resolve: Value,
+    pub(super) reject: Value,
+}
+
+pub(super) struct ActiveImport {
+    pub(super) id: ModuleId,
+    pub(super) promise: Value,
+    pub(super) resolve: Value,
+    pub(super) reject: Value,
+    pub(super) waiting: Vec<Value>,
+}
+
+pub(super) struct EntryRun {
+    pub(super) id: ModuleId,
+    pub(super) outcome: Option<Result<Value, JsError>>,
+    pub(super) waiting: Vec<Value>,
+}
+
+pub(super) struct TestHost {
+    now: Cell<f64>,
+    queue: VecDeque<QueuedImport>,
+    active: Vec<ActiveImport>,
+    entry: Option<EntryRun>,
+    has_prop_calls: Cell<usize>,
+    get_prop_calls: Cell<usize>,
+}
+
+impl TestHost {
+    pub(super) fn new() -> Self {
+        Self {
+            now: Cell::new(0.0),
+            queue: VecDeque::new(),
+            active: Vec::new(),
+            entry: None,
+            has_prop_calls: Cell::new(0),
+            get_prop_calls: Cell::new(0),
+        }
+    }
+}
+
+impl HostHooks<Vm> for TestHost {
+    fn now_ms(&self) -> f64 {
+        self.now.set(self.now.get() + 1.0);
+        self.now.get()
+    }
+    fn host_get_prop(
+        &mut self,
+        _vm: &mut Vm,
+        _h: HostHandle,
+        _recv: Value,
+        _key: Atom,
+    ) -> Result<Value, JsError> {
+        self.get_prop_calls.set(self.get_prop_calls.get() + 1);
+        Ok(Value::UNDEFINED)
+    }
+    fn host_has_prop(
+        &mut self,
+        _vm: &mut Vm,
+        _h: HostHandle,
+        _key: Value,
+    ) -> Result<bool, JsError> {
+        self.has_prop_calls.set(self.has_prop_calls.get() + 1);
+        Ok(false)
+    }
+    fn host_get_own_prop_desc(
+        &mut self,
+        _vm: &mut Vm,
+        _h: HostHandle,
+        _key: Value,
+    ) -> Result<Option<crate::host::PropDesc>, JsError> {
+        Ok(None)
+    }
+    fn host_set_prop(
+        &mut self,
+        _vm: &mut Vm,
+        _h: HostHandle,
+        _recv: Value,
+        _key: Atom,
+        _value: Value,
+    ) -> Result<bool, JsError> {
+        Ok(true)
+    }
+    fn host_import_dynamic(
+        &mut self,
+        vm: &mut Vm,
+        spec: Value,
+        referrer: Option<&str>,
+        opts: Value,
+    ) -> Result<ObjectId, JsError> {
+        let (promise, resolve, reject) = promise_capability(vm, self)?;
+        vm.native_objects.push(promise);
+        vm.native_objects.push(resolve);
+        vm.native_objects.push(reject);
+        let promise_id = match promise.as_object() {
+            Some(id) => id,
+            None => {
+                unroot_three(vm, promise, resolve, reject);
+                return Err(JsError::new(
+                    ErrorKind::InternalError,
+                    "import() did not return an object",
+                ));
+            }
+        };
+        match import_request(vm, self, spec, opts) {
+            Ok((specifier, module_type)) => {
+                self.queue.push_back(QueuedImport {
+                    referrer: referrer.map(str::to_owned),
+                    specifier,
+                    module_type,
+                    promise,
+                    resolve,
+                    reject,
+                });
+                Ok(promise_id)
+            }
+            Err(error) => {
+                let reason =
+                    take_thrown_value(vm, &error).unwrap_or_else(|| error_value(vm, &error));
+                let _ = vm.call_value(reject, Value::UNDEFINED, &[reason], self);
+                unroot_three(vm, promise, resolve, reject);
+                Ok(promise_id)
+            }
+        }
+    }
+}
+
+fn promise_capability(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+) -> Result<(Value, Value, Value), JsError> {
+    let promise_atom = vm.atoms.intern("Promise");
+    let ctor = vm
+        .global_binding(promise_atom)
+        .filter(|b| b.defined)
+        .map(|b| b.value)
+        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "Promise constructor is missing"))?;
+    let base = vm.enter_roots();
+    vm.root_temp(ctor);
+    let outcome = (|| -> Result<(Value, Value, Value), JsError> {
+        let wr_atom = vm.atoms.intern("withResolvers");
+        let with_resolvers = get_property(vm, host, ctor, wr_atom)?;
+        vm.root_temp(with_resolvers);
+        let cap = vm.call_value(with_resolvers, ctor, &[], host)?;
+        vm.root_temp(cap);
+        let promise_atom = vm.atoms.intern("promise");
+        let resolve_atom = vm.atoms.intern("resolve");
+        let reject_atom = vm.atoms.intern("reject");
+        let promise = get_property(vm, host, cap, promise_atom)?;
+        let resolve = get_property(vm, host, cap, resolve_atom)?;
+        let reject = get_property(vm, host, cap, reject_atom)?;
+        Ok((promise, resolve, reject))
+    })();
+    vm.exit_roots(base);
+    outcome
+}
+
+fn same_values(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|x| b.iter().any(|y| x.to_bits() == y.to_bits()))
+        && b.iter()
+            .all(|y| a.iter().any(|x| x.to_bits() == y.to_bits()))
+}
+
+fn unroot_three(vm: &mut Vm, promise: Value, resolve: Value, reject: Value) {
+    for value in [promise, resolve, reject] {
+        if let Some(index) = vm
+            .native_objects
+            .iter()
+            .rposition(|v| v.to_bits() == value.to_bits())
+        {
+            vm.native_objects.remove(index);
+        }
+    }
+}
+
+fn reject_with(
+    vm: &mut Vm,
+    host: &mut TestHost,
+    reject: Value,
+    error: &JsError,
+) -> Result<(), JsError> {
+    let reason = take_thrown_value(vm, error).unwrap_or_else(|| error_value(vm, error));
+    vm.call_value(reject, Value::UNDEFINED, &[reason], host)
+        .map(|_| ())
+}
+
+pub(super) fn drive(
+    rt: &mut ModuleRuntime,
+    r: &mut Realm,
+    loader: &mut Loader,
+    host: &mut TestHost,
+) -> Result<(), JsError> {
+    loop {
+        let mut progressed = drain_microtasks(&mut r.vm, host, 4096)? > 0;
+        while let Some(item) = host.queue.pop_front() {
+            progressed = true;
+            let resolved = loader.resolve_specifier(
+                &item.specifier,
+                item.referrer.as_deref(),
+                item.module_type.as_deref(),
+            );
+            let started = match resolved {
+                Ok(url) => rt.start_import(
+                    &mut r.vm,
+                    Some(host),
+                    loader,
+                    &url,
+                    item.module_type.as_deref(),
+                ),
+                Err(error) => Err(error),
+            };
+            match started {
+                Ok(id) => host.active.push(ActiveImport {
+                    id,
+                    promise: item.promise,
+                    resolve: item.resolve,
+                    reject: item.reject,
+                    waiting: Vec::new(),
+                }),
+                Err(error) => {
+                    reject_with(&mut r.vm, host, item.reject, &error)?;
+                    unroot_three(&mut r.vm, item.promise, item.resolve, item.reject);
+                }
+            }
+        }
+        let mut index = 0;
+        while index < host.active.len() {
+            let id = host.active[index].id;
+            let previous = host.active[index].waiting.clone();
+            match rt.poll_import(&mut r.vm, Some(host), loader, id) {
+                Ok(ImportProgress::Done(namespace)) => {
+                    let item = host.active.remove(index);
+                    let _ =
+                        r.vm.call_value(item.resolve, Value::UNDEFINED, &[namespace], host)?;
+                    unroot_three(&mut r.vm, item.promise, item.resolve, item.reject);
+                    progressed = true;
+                }
+                Err(error) => {
+                    let item = host.active.remove(index);
+                    reject_with(&mut r.vm, host, item.reject, &error)?;
+                    unroot_three(&mut r.vm, item.promise, item.resolve, item.reject);
+                    progressed = true;
+                }
+                Ok(ImportProgress::Waiting(promises)) => {
+                    if !same_values(&previous, &promises) {
+                        progressed = true;
+                    }
+                    host.active[index].waiting = promises;
+                    index += 1;
+                }
+            }
+        }
+        if let Some((id, previous)) = host
+            .entry
+            .as_ref()
+            .filter(|entry| entry.outcome.is_none())
+            .map(|entry| (entry.id, entry.waiting.clone()))
+        {
+            match rt.poll_import(&mut r.vm, Some(host), loader, id) {
+                Ok(ImportProgress::Done(namespace)) => {
+                    if let Some(entry) = host.entry.as_mut() {
+                        entry.outcome = Some(Ok(namespace));
+                    }
+                    progressed = true;
+                }
+                Err(error) => {
+                    if let Some(entry) = host.entry.as_mut() {
+                        entry.outcome = Some(Err(error));
+                    }
+                    progressed = true;
+                }
+                Ok(ImportProgress::Waiting(promises)) => {
+                    if !same_values(&previous, &promises) {
+                        progressed = true;
+                    }
+                    if let Some(entry) = host.entry.as_mut() {
+                        entry.waiting = promises;
+                    }
+                }
+            }
+        }
+        if !progressed {
+            return Ok(());
+        }
+    }
+}
+
+pub(super) fn run_module(
+    rt: &mut ModuleRuntime,
+    r: &mut Realm,
+    loader: &mut Loader,
+    url: &str,
+    module_type: Option<&str>,
+    host: &mut TestHost,
+) -> Result<Value, JsError> {
+    let id = rt.start_import(&mut r.vm, Some(host), loader, url, module_type)?;
+    host.entry = Some(EntryRun {
+        id,
+        outcome: None,
+        waiting: Vec::new(),
+    });
+    drive(rt, r, loader, host)?;
+    match host.entry.take().and_then(|entry| entry.outcome) {
+        Some(outcome) => outcome,
+        None => Err(JsError::new(
+            ErrorKind::InternalError,
+            "module evaluation is still waiting on pending promises",
+        )),
+    }
+}
+
 fn load_typed(
     rt: &mut ModuleRuntime,
     r: &mut Realm,
@@ -71,8 +397,8 @@ fn load_typed(
     spec: &str,
     mt: Option<&str>,
 ) -> Value {
-    rt.load_and_evaluate_vm_with_host_typed(&mut r.vm, None, spec, mt, l)
-        .expect("load typed")
+    let mut host = TestHost::new();
+    run_module(rt, r, l, spec, mt, &mut host).expect("load typed")
 }
 
 fn get(vm: &mut Vm, object: Value, name: &str) -> Value {
@@ -367,7 +693,7 @@ fn module_object_key_and_pattern_await_evaluates_eagerly_under_defer() {
     load_typed(&mut rt, &mut r, &mut l, "entry", None);
     assert_eq!(
         eval_text(&mut r, "order"),
-        "obj:v;decl:vd;catch:c;loop:l;entry;"
+        "obj:v;catch:c;loop:l;decl:vd;entry;"
     );
 }
 
@@ -542,6 +868,27 @@ fn hoisted_default_functions_are_named_before_evaluation() {
     }
     let want: Vec<&str> = cases.iter().map(|case| case.2).collect();
     assert_eq!(got, want);
+}
+
+#[test]
+fn module_link_uses_the_active_host_with_a_host_backed_global() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source("a.js", "export function f(){ return 7 }");
+    l.source(
+        "entry.js",
+        "import * as ns from './a.js'; export const v = ns.f();",
+    );
+    let global = r.vm.global_object.expect("global object");
+    let host_obj = r.vm.alloc_host_object(HostHandle::new(1), false);
+    let host_id = host_obj.as_object().expect("host object");
+    let mut header = r.vm.heap.header(global);
+    header.proto = Some(host_id);
+    r.vm.heap.set_header(global, &header);
+    r.vm.heap.shapes.bump_proto_for_object(global);
+    let mut host = TestHost::new();
+    let ns = run_module(&mut rt, &mut r, &mut l, "entry.js", None, &mut host).expect("entry");
+    assert_eq!(get(&mut r.vm, ns, "v").as_i32(), Some(7));
+    assert!(host.has_prop_calls.get() > 0);
 }
 
 #[test]

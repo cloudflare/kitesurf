@@ -48,8 +48,7 @@ pub type ImportEntry = (usize, ImportName, Atom);
 pub type LocalExportEntry = (String, Atom);
 pub type IndirectExportEntry = (String, usize, ImportName);
 pub type ImportAttribute = (String, String);
-/// Resolved URL and import type. Module ids are local to one graph, so this is what
-/// identifies a module when nested runtimes share its outcome.
+/// Resolved URL and import type, the module map key.
 pub(crate) type ModuleKey = (String, Option<String>);
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -545,18 +544,6 @@ impl ModuleGraph {
             Some(error) => Err(error.clone()),
             None => Ok(record.status),
         }
-    }
-    /// Lists every module that importers must see as failed, keyed like the module cache.
-    /// Nested runtimes have their own graphs and learn about failures only through this.
-    pub(crate) fn failures(&self) -> Vec<(ModuleKey, EvaluationError)> {
-        let count = self.state.borrow().records.len() as u32;
-        (0..count)
-            .filter_map(|index| {
-                let error = self.settled_status(ModuleId(index)).err()?;
-                let record = self.record(ModuleId(index));
-                Some(((record.url.clone(), record.mod_type.clone()), error))
-            })
-            .collect()
     }
     fn inner_evaluate(
         &self,

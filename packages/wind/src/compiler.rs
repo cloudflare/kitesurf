@@ -33,10 +33,11 @@ pub use swap::{crc32, deserialize_chunk, evict_chunk, restore_chunk, serialize_c
 pub(crate) use verify::instruction_words;
 
 use crate::atom::AtomTable;
-use crate::compiler::bytecode::ChunkArena;
+use crate::compiler::bytecode::{ChunkArena, ChunkFlags};
 use crate::compiler::emit::Compiler;
 use crate::compiler::module::ModulePart;
 use crate::error::JsError;
+use crate::module::tla::contains_module_top_level_await;
 use crate::heap::Heap;
 use crate::parser::PError;
 use crate::parser::ast::Program;
@@ -251,5 +252,12 @@ fn compile_module_part(
         chunks,
         true,
     );
-    compiler.compile_root(program, Some(part), true)
+    let id = compiler.compile_root(program, Some(part), true)?;
+    if part != ModulePart::Link
+        && contains_module_top_level_await(program)
+        && let Some(body) = chunks.get_mut(id).and_then(|chunk| chunk.as_resident_mut())
+    {
+        body.flags.0 |= ChunkFlags::ASYNC;
+    }
+    Ok(id)
 }
