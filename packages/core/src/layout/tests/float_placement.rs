@@ -154,3 +154,14 @@ fn clearing_a_float_at_the_top_edge_ignores_the_cleared_margin() {
     let settled = after("<div style='height:1px'></div>", "89px");
     assert_eq!(settled[0], [8.0, 98.0, 784.0, 3.0]);
 }
+
+#[test]
+fn replaced_elements_keep_their_size_in_a_narrow_container() {
+    let natural = "<div style='width:200px'><canvas class=r width=400 height=300></canvas></div>";
+    assert_eq!(rects(natural), [[8.0, 8.0, 400.0, 300.0]]);
+    // The height limit does not shrink a specified width through the ratio.
+    let specified = "<canvas class=r style='width:300px;max-height:40px;display:block'></canvas>";
+    assert_eq!(rects(specified), [[8.0, 8.0, 300.0, 40.0]]);
+    let limited = "<canvas class=r style='max-width:100px;display:block'></canvas>";
+    assert_eq!(rects(limited), [[8.0, 8.0, 100.0, 50.0]]);
+}

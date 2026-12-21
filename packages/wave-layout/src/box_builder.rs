@@ -1518,7 +1518,10 @@ fn populate_replaced_metadata(
         }
         // A canvas without a context still has a natural size, which its attributes override.
         None if &*el.local_name == "canvas" => {
-            set_u32_dimensions(meta, CANVAS_SIZE.0, CANVAS_SIZE.1);
+            let mut size = (Some(CANVAS_SIZE.0 as f32), Some(CANVAS_SIZE.1 as f32));
+            apply_dimension_attr(doc, node, "width", &mut size.0);
+            apply_dimension_attr(doc, node, "height", &mut size.1);
+            set_natural_dimensions(meta, size.0.unwrap_or(0.0), size.1.unwrap_or(0.0));
             true
         }
         None => {

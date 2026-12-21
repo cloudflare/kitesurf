@@ -684,7 +684,11 @@ mod inner {
             self.include_child(fragment, physical_margin);
         }
 
-        fn layout_float_box(&mut self, child: BoxId, _kind: BoxKind, space: &ConstraintSpace, content_width: f32, pb_inline: f32, orthogonal: bool) -> (FragmentId, IntrinsicSizes) {
+        fn layout_float_box(&mut self, child: BoxId, kind: BoxKind, space: &ConstraintSpace, content_width: f32, pb_inline: f32, orthogonal: bool) -> (FragmentId, IntrinsicSizes) {
+            if kind == BoxKind::Replaced {
+                // A replaced float has its own size, not a shrink-to-fit one.
+                return layout_box_intrinsic(self.ctx, child, space, self.exclusions);
+            }
             let mut space = space.clone();
             let border_width = (content_width + pb_inline).max(0.0);
             if orthogonal {

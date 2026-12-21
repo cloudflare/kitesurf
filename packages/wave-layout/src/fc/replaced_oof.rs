@@ -57,6 +57,15 @@ fn resolve_replaced_size_inner(
     let border_box = ratio_border_box(style);
     let spec_w = resolve_size(style.width, wb, extra_w, sizing);
     let spec_h = resolve_size(style.height, hb, extra_h, sizing);
+    let min_w = resolve_size(style.min_width, wb, extra_w, sizing);
+    let max_w = resolve_size(style.max_width, wb, extra_w, sizing);
+    let min_h = resolve_size(style.min_height, hb, extra_h, sizing);
+    let max_h = resolve_size(style.max_height, hb, extra_h, sizing);
+    let clamp = |v: f32, lo: Option<f32>, hi: Option<f32>| {
+        v.min(hi.unwrap_or(f32::INFINITY)).max(lo.unwrap_or(0.0))
+    };
+    let spec_w = spec_w.map(|w| clamp(w, min_w, max_w));
+    let spec_h = spec_h.map(|h| clamp(h, min_h, max_h));
     let (mut w, mut h) = match (spec_w, spec_h) {
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) => (
@@ -73,10 +82,6 @@ fn resolve_replaced_size_inner(
         ),
         (None, None) => (natural.width, natural.height),
     };
-    let min_w = resolve_size(style.min_width, wb, extra_w, sizing);
-    let max_w = resolve_size(style.max_width, wb, extra_w, sizing);
-    let min_h = resolve_size(style.min_height, hb, extra_h, sizing);
-    let max_h = resolve_size(style.max_height, hb, extra_h, sizing);
     if shrink {
         (w, h) = shrink_replaced_inline(
             style,
@@ -92,8 +97,12 @@ fn resolve_replaced_size_inner(
             (w, h),
         );
     }
-    let (content_w, content_h) =
-        apply_replaced_constraints(w, h, min_w, max_w, min_h, max_h, ratio);
+    // The ratio only carries a constraint across when neither axis has a size of its own.
+    let (content_w, content_h) = if spec_w.is_none() && spec_h.is_none() {
+        apply_replaced_constraints(w, h, min_w, max_w, min_h, max_h, ratio)
+    } else {
+        (clamp(w, min_w, max_w), clamp(h, min_h, max_h))
+    };
     PhysicalSize {
         width: content_w.max(0.0) + extra_w,
         height: content_h.max(0.0) + extra_h,
@@ -279,51 +288,20 @@ fn used_replaced_size(
     } else {
         (space.used_inline, space.used_block)
     };
-    let (wb, hb) = if mode.is_vertical() {
-        (space.pct_block, space.pct_inline)
-    } else {
-        (space.pct_inline, space.pct_block)
-    };
-    let sizing = style.box_sizing;
-    let styled = |preferred, min, max, basis, extra, fallback: f32| {
-        let size = resolve_size(preferred, basis, extra, sizing).unwrap_or(fallback);
-        let size = resolve_size(max, basis, extra, sizing).map_or(size, |v| size.min(v));
-        resolve_size(min, basis, extra, sizing).map_or(size, |v| size.max(v))
-    };
     let (w, h) = match (content_w, content_h) {
         (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => {
-            let h = ratio.map_or(natural.height, |r| {
+        (Some(w), None) => (
+            w,
+            ratio.map_or(natural.height, |r| {
                 ratio_content_h_from_w(r, w, extra_w, extra_h, border_box)
-            });
-            (
-                w,
-                styled(
-                    style.height,
-                    style.min_height,
-                    style.max_height,
-                    hb,
-                    extra_h,
-                    h,
-                ),
-            )
-        }
-        (None, Some(h)) => {
-            let w = ratio.map_or(natural.width, |r| {
+            }),
+        ),
+        (None, Some(h)) => (
+            ratio.map_or(natural.width, |r| {
                 ratio_content_w_from_h(r, h, extra_w, extra_h, border_box)
-            });
-            (
-                styled(
-                    style.width,
-                    style.min_width,
-                    style.max_width,
-                    wb,
-                    extra_w,
-                    w,
-                ),
-                h,
-            )
-        }
+            }),
+            h,
+        ),
         (None, None) => (natural.width, natural.height),
     };
     PhysicalSize {
@@ -1521,7 +1499,7 @@ fn shrink_replaced_inline(
     extra_h: f32,
     border_box: bool,
     min_w: Option<f32>,
-    (mut w, mut h): (f32, f32),
+    (w, h): (f32, f32),
 ) -> (f32, f32) {
     if space.writing_mode.is_vertical() {
         return (w, h);
@@ -1537,24 +1515,6 @@ fn shrink_replaced_inline(
             let width = content_avail.max(min_w.unwrap_or(0.0));
             let height = ratio_content_h_from_w(r, width, extra_w, extra_h, border_box);
             return (width, height);
-        }
-        return (w, h);
-    }
-    let shrinkable = meta.has_natural_size
-        && !meta.is_form_control
-        && spec_w.is_none()
-        && !(spec_h.is_some() && ratio.is_some());
-    if !shrinkable || content_avail <= 0.0 || w + extra_w <= content_avail + 1e-4 {
-        return (w, h);
-    }
-    let clamped = content_avail.max(min_w.unwrap_or(0.0));
-    if clamped >= w {
-        return (w, h);
-    }
-    w = clamped;
-    if spec_h.is_none() {
-        if let Some(r) = ratio {
-            h = ratio_content_h_from_w(r, w, extra_w, extra_h, border_box);
         }
     }
     (w, h)
