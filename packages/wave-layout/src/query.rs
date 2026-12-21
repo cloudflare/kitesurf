@@ -426,16 +426,13 @@ pub fn bounding_client_rect(
     node: NodeId,
     scroll: &ScrollState,
 ) -> Option<PhysicalRect> {
-    let mut rects = node_rects(tree, node, scroll).into_iter();
-    let mut bounds = rects.next()?;
-    for next in rects {
-        let x0 = bounds.x.min(next.x);
-        let y0 = bounds.y.min(next.y);
-        let x1 = (bounds.x + bounds.width).max(next.x + next.width);
-        let y1 = (bounds.y + bounds.height).max(next.y + next.height);
-        bounds = rect(x0, y0, x1 - x0, y1 - y0);
+    if let [id] = tree.fragments_for_node(node) {
+        if tree.inline_fragment_for_node(node).is_none() {
+            return absolute_border_rect(tree, *id, scroll)
+                .or_else(|| sole_evicted_inline_rect(tree, scroll));
+        }
     }
-    Some(bounds)
+    union_rects(node_rects(tree, node, scroll).into_iter())
 }
 
 pub fn client_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {
