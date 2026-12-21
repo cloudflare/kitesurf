@@ -71,6 +71,17 @@ impl Page {
     }
 }
 
+fn is_attached(tree: &FragmentTree, id: FragmentId) -> bool {
+    let mut current = id;
+    while let Some(parent) = tree.get(current).and_then(|fragment| fragment.parent) {
+        if !tree.children(parent).any(|child| child == current) {
+            return false;
+        }
+        current = parent;
+    }
+    tree.root() == Some(current)
+}
+
 #[test]
 fn moving_every_absolute_box_looks_at_one_style_for_each() {
     let count = 200;
@@ -107,4 +118,33 @@ fn styles_that_share_a_hash_stay_distinct() {
     assert_eq!(tree.find_style_with_hash(&style(1.0), 9), None);
     tree.clear();
     assert_eq!(tree.find_style_with_hash(&style(1.0), 7), None);
+}
+
+#[test]
+fn reshaping_many_paragraphs_visits_inline_nodes_once() {
+    let spacer = "<div style='height:5000px'></div>";
+    let paragraph = "<p>text <b>block</b> <span>more</span></p>";
+    let [small, large] = [64, 256].map(|count| {
+        let body = format!("{spacer}{}", paragraph.repeat(count));
+        let mut page = Page::new(&body);
+        page.engine.set_inline_eviction_enabled(false);
+        let Page { doc, text, engine } = &mut page;
+        let mut reshaped = 0;
+        let steps = during(|| reshaped = engine.ensure_visible_inline_shaped(doc, text));
+        assert_eq!(reshaped, count, "an inline block goes with its paragraph");
+        let blocks = page.select("b");
+        let tree = page.engine.fragments();
+        for &block in &blocks {
+            let label = page.doc.links(block).and_then(|links| links.first_child);
+            let shaped = label.and_then(|text| tree.inline_fragment_for_node(text));
+            assert!(shaped.is_some_and(|id| is_attached(tree, id)), "{block:?}");
+        }
+        page.assert_matches_fresh_layout(&page.select("p, b, span"));
+        steps
+    });
+    assert!(small > 0);
+    assert!(
+        large <= small * 5,
+        "4x the paragraphs took {small} -> {large} steps"
+    );
 }
