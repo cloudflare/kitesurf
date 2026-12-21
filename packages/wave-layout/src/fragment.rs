@@ -1318,6 +1318,20 @@ impl FragmentTree {
             parent_fragment.last_child = Some(child);
         }
     }
+    pub fn prepend_child(&mut self, parent: FragmentId, child: FragmentId) {
+        let Some(first_child) = self.get(parent).and_then(|fragment| fragment.first_child) else {
+            self.append_child(parent, child);
+            return;
+        };
+        let Some(fragment) = self.get_mut(child) else {
+            return;
+        };
+        fragment.parent = Some(parent);
+        fragment.next_sibling = Some(first_child);
+        if let Some(parent_fragment) = self.get_mut(parent) {
+            parent_fragment.first_child = Some(child);
+        }
+    }
     #[inline]
     pub fn get(&self, id: FragmentId) -> Option<&Fragment> {
         self.fragments.get(id.index())

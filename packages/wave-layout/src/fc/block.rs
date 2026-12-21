@@ -24,7 +24,7 @@ use crate::{BoxId, FragmentId};
 pub use inner::{layout_block, measure_block};
 pub(crate) use inner::{
     logical_place, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block,
-    reproject_space, root_effective_mode_dir, solve_auto_margins,
+    relative_offset, reproject_space, root_effective_mode_dir, solve_auto_margins,
 };
 
 #[rustfmt::skip]
@@ -484,7 +484,10 @@ mod inner {
             let boxes = self.ctx.boxes;
             let Some(node) = boxes.get(child) else { return };
             let style = boxes.style_by_id(node.style_id);
-            if is_oof(style) { self.push_oof(child, style); return; }
+            if is_oof(style) {
+                if !node.is_outside_marker() { self.push_oof(child, style); }
+                return;
+            }
             if matches!(style.float, FloatSide::Left | FloatSide::Right) { self.layout_float(child, style); return; }
             self.layout_in_flow(child, style, node.kind);
         }
@@ -1174,7 +1177,7 @@ mod inner {
         match clear { ClearSide::Left => (true, false), ClearSide::Right => (false, true), ClearSide::Both => (true, true), ClearSide::None => (false, false) }
     }
 
-    fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
+    pub(crate) fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
         if style.position != PositionKind::Relative { return (0.0, 0.0); }
         let [top, right, bottom, left] = style.inset;
         let (left, right) = (left.resolve(Some(cb_inline)), right.resolve(Some(cb_inline)));

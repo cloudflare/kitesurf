@@ -260,6 +260,41 @@ fn preserve_inline_axis(
     }
 }
 
+/// An item's text keeps its fraction inside the item's rounded box, so a marker rounded on its
+/// own would leave the text it touches. Only a line in a child block has a rounded baseline.
+fn preserve_marker_rect(
+    tree: &FragmentTree,
+    boxes: &BoxTree,
+    fragment: &crate::fragment::Fragment,
+    rect: PhysicalRect,
+    rounded: &mut PhysicalRect,
+) {
+    let Some(node) = boxes
+        .get(fragment.box_id)
+        .filter(|node| node.is_outside_marker())
+    else {
+        return;
+    };
+    let item_has_lines = fragment
+        .parent
+        .and_then(|item| tree.get(item))
+        .is_some_and(|item| {
+            matches!(
+                item.payload(),
+                FragmentPayload::LineRange { .. } | FragmentPayload::EvictedInline { .. }
+            )
+        });
+    if item_has_lines {
+        *rounded = rect;
+    } else if boxes.style_by_id(node.style_id).writing_mode.is_vertical() {
+        rounded.y = rect.y;
+        rounded.height = rect.height;
+    } else {
+        rounded.x = rect.x;
+        rounded.width = rect.width;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn round_fragment(
     tree: &mut FragmentTree,
@@ -287,6 +322,7 @@ fn round_fragment(
     };
     if !use_cell_grid {
         preserve_inline_axis(&fragment, boxes, rect, &mut new_rect);
+        preserve_marker_rect(tree, boxes, &fragment, rect, &mut new_rect);
     }
     backup.rects.push((id, rect));
     if use_cell_grid {

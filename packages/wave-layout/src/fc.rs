@@ -15,14 +15,22 @@ pub mod table;
 use wave_dom::Document;
 use wave_text::TextContext;
 
-use crate::box_tree::{is_inline_level_box, BoxKind, BoxTree, StyleId};
+use crate::box_tree::{is_inline_level_box, BoxKind, BoxNode, BoxTree, StyleId};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate};
-use crate::fragment::{FragmentInit, FragmentTree, LayoutCache, SubtreeFlags};
-use crate::geometry::{IntrinsicSizes, PhysicalRect, PhysicalSize};
-use crate::style_extract::{BoxStyle, DisplayMode, FloatSide, OverflowMode, PositionKind};
+use crate::fragment::{
+    Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache, SubtreeFlags,
+};
+use crate::geometry::{
+    Direction, IntrinsicSizes, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize, WritingMode,
+};
+use crate::style_extract::{
+    BoxStyle, DisplayMode, FloatSide, ListStyleType, OverflowMode, PositionKind,
+};
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 
 const MAX_FLEX_SCRATCH_DEPTH: usize = 16;
+const SYMBOL_MARKER_GAP: f32 = 8.0; // Chrome's 7px marker padding plus one.
+const DISCLOSURE_MARKER_EM: f32 = 0.66;
 pub(crate) const CACHE_FLAG_EVICTED: u32 = 1;
 pub(crate) const CACHE_FLAG_SHAPED: u32 = 2;
 pub(crate) const CACHE_FLAG_UNRESOLVED_OOF: u32 = 4;
@@ -204,10 +212,11 @@ impl<'a> LayoutCtx<'a> {
         };
         if is_cb && self.oof_candidates.len() > oof_mark {
             self.resolve_oof_for_cb(box_id, frag_id, oof_mark, space);
-        } else if self.oof_candidates.len() > oof_mark
+        }
+        if kind == BoxKind::Block
             && self.boxes.style_by_id(style_id).display == DisplayMode::ListItem
         {
-            self.resolve_outside_marker(box_id, frag_id, oof_mark, space);
+            self.layout_outside_marker(box_id, frag_id, space);
         }
         self.apply_style_flags(box_id, frag_id);
         let added_uncontained_floats = exclusions.len() > exclusions_before;
@@ -470,31 +479,127 @@ impl<'a> LayoutCtx<'a> {
         replaced_oof::layout_oof_candidates(self, cb_frag, cb_padding_rect, viewport, owned);
     }
 
-    /// Lay out a list item's outside marker as if the item were its containing block, so the
-    /// marker uses the item's direction, stays under the item's clips and caches with it.
-    fn resolve_outside_marker(
+    /// The item lays its marker out after its own content, because the marker follows the first
+    /// line; keeping it out of the out-of-flow candidates lets a clean item be reused whole.
+    fn layout_outside_marker(
         &mut self,
         item: BoxId,
         item_frag: FragmentId,
-        oof_mark: usize,
         space: &ConstraintSpace,
     ) {
         let boxes = self.boxes;
-        let Some(offset) = self.oof_candidates[oof_mark..]
-            .iter()
-            .position(|candidate| {
-                boxes
-                    .get(candidate.box_id)
-                    .is_some_and(|node| node.parent == Some(item) && node.is_outside_marker())
-            })
+        let Some(marker) = boxes
+            .children(item)
+            .find(|&id| boxes.get(id).is_some_and(BoxNode::is_outside_marker))
         else {
             return;
         };
-        let marker = self.oof_candidates.remove(oof_mark + offset);
-        let others = self.oof_candidates.split_off(oof_mark);
-        self.oof_candidates.push(marker);
-        self.resolve_oof_for_cb(item, item_frag, oof_mark, space);
-        self.oof_candidates.extend(others);
+        let (Some(item_style), Some(style), Some(item_fragment)) = (
+            boxes.style(item),
+            boxes.style(marker),
+            self.fragments.get(item_frag),
+        ) else {
+            return;
+        };
+        let (mode, direction) = (item_style.writing_mode, item_style.direction);
+        let container = border_size(item_fragment);
+        let content = content_origin(item_fragment, self.fragments, mode, direction);
+        let line = self.first_marker_line(item_frag, mode, direction);
+
+        let mut marker_space = ConstraintSpace::for_viewport(
+            container.width,
+            container.height,
+            mode,
+            style.direction,
+            space.quirks_mode,
+        );
+        let inline_size = self.measure_intrinsic(marker, &marker_space).max_content;
+        marker_space.used_inline = Some(inline_size);
+        let frag = self.layout_child(marker, &marker_space, &mut ExclusionSpace::new());
+        let own_line = self.first_marker_line(frag, mode, direction);
+
+        let edge = line.map_or(content.inline, |line| content.inline.max(line.float_edge));
+        let inline = match symbol_marker_box(style, &self.text.fonts) {
+            Some((distance, width)) => edge - distance + (width - inline_size) * 0.5,
+            None => edge - inline_size,
+        };
+        let Some(fragment) = self.fragments.get_mut(frag) else {
+            return;
+        };
+        let origin = LogicalPoint {
+            inline,
+            block: content.block,
+        };
+        let size = border_size(fragment).to_logical(mode);
+        let placed = LogicalRect { origin, size }.to_physical(container, mode, direction);
+        fragment.border_rect.x = placed.x;
+        fragment.border_rect.y = placed.y;
+        if let (Some(line), Some(own_line)) = (line, own_line) {
+            let block = line.baseline - own_line.baseline;
+            if mode.is_vertical() {
+                fragment.border_rect.x = block;
+            } else {
+                fragment.border_rect.y = block;
+            }
+        }
+        self.fragments.prepend_child(item_frag, frag);
+    }
+
+    /// Find the line an outside marker of `id` aligns with. Replaced blocks have no line, and
+    /// relative positioning moves a child without moving the marker.
+    fn first_marker_line(
+        &self,
+        id: FragmentId,
+        mode: WritingMode,
+        direction: Direction,
+    ) -> Option<MarkerLine> {
+        let fragment = self.fragments.get(id)?;
+        let size = border_size(fragment);
+        if let Some(line) = self.fragments.lines_for(fragment).first() {
+            let start = line.rect.to_logical(size, mode, direction).origin.inline;
+            let content = content_origin(fragment, self.fragments, mode, direction);
+            let is_beside_float = start > content.inline + 1e-3;
+            return Some(MarkerLine {
+                baseline: if mode.is_vertical() {
+                    line.rect.x + line.rect.width * 0.5
+                } else {
+                    line.rect.y + line.ascent
+                },
+                float_edge: if is_beside_float { start } else { 0.0 },
+            });
+        }
+        let kind = self.boxes.get(fragment.box_id)?.kind;
+        let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
+        if is_evicted || !matches!(kind, BoxKind::Block | BoxKind::AnonymousBlock) {
+            if mode.is_vertical() || kind == BoxKind::Replaced {
+                return None;
+            }
+            return fragment.first_baseline().map(|baseline| MarkerLine {
+                baseline,
+                float_edge: 0.0,
+            });
+        }
+        self.fragments.children(id).find_map(|child_id| {
+            let child = self.fragments.get(child_id)?;
+            let style = self.boxes.style(child.box_id)?;
+            if child.is_float()
+                || matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+            {
+                return None;
+            }
+            let mut line = self.first_marker_line(child_id, mode, direction)?;
+            let rect = child.border_rect;
+            let (shift_x, shift_y) = block::relative_offset(style, size.width, None);
+            line.baseline += if mode.is_vertical() {
+                rect.x - shift_x
+            } else {
+                rect.y - shift_y
+            };
+            if line.float_edge > 0.0 {
+                line.float_edge += rect.to_logical(size, mode, direction).origin.inline;
+            }
+            Some(line)
+        })
     }
 
     /// Allocate an empty leaf fragment when a stale or missing `BoxId` is passed.
@@ -633,6 +738,56 @@ impl<'a> LayoutCtx<'a> {
         }
         self.fragments.root()
     }
+}
+
+/// The line an outside marker aligns with: its baseline, or centre in vertical text, on the
+/// physical block axis, and its logical start when a float narrows it, else zero.
+#[derive(Clone, Copy)]
+struct MarkerLine {
+    baseline: f32,
+    float_edge: f32,
+}
+
+fn border_size(fragment: &Fragment) -> PhysicalSize {
+    PhysicalSize {
+        width: fragment.border_rect.width,
+        height: fragment.border_rect.height,
+    }
+}
+
+fn content_origin(
+    fragment: &Fragment,
+    fragments: &FragmentTree,
+    mode: WritingMode,
+    direction: Direction,
+) -> LogicalPoint {
+    let padding = fragment.padding(fragments).to_logical(mode, direction);
+    let border = fragment.border(fragments).to_logical(mode, direction);
+    LogicalPoint {
+        inline: padding.inline_start + border.inline_start,
+        block: padding.block_start + border.block_start,
+    }
+}
+
+/// Distance before the content edge and inline size of the box Chrome draws a symbol in. The
+/// glyph is centred there because fonts disagree on a bullet's advance and side bearings.
+fn symbol_marker_box(
+    style: &BoxStyle,
+    fonts: &wave_text::fonts::FontRegistry,
+) -> Option<(f32, f32)> {
+    let (offset, size) = match style.list_style_type {
+        ListStyleType::Disc | ListStyleType::Circle | ListStyleType::Square => {
+            let ascent = inline::style_font_metrics(fonts, style).ascent.round();
+            let offset = (ascent * 2.0 / 3.0).floor();
+            (offset, ((offset + 1.0) / 2.0).floor() + 2.0)
+        }
+        ListStyleType::DisclosureOpen | ListStyleType::DisclosureClosed => {
+            let size = style.font_size * DISCLOSURE_MARKER_EM;
+            (size, size)
+        }
+        _ => return None,
+    };
+    Some((offset + SYMBOL_MARKER_GAP, size))
 }
 
 fn combine_cache_hash(constraint_hash: u64, style_hash: u64) -> u64 {
