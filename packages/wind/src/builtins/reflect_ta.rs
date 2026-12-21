@@ -234,4 +234,37 @@ ok = ok && Reflect.set(ta, "0", 4, receiver) === true && receiver[0] === 4 && ta
 ok ? "ok" : "fail";
 "#; assert_eq!(eval(source), "ok");
     }
+    fn own_keys_engine(setup: &str, fuel: u64) -> Engine {
+        let mut engine = Engine::from_snapshot(RealmSnapshot::shared().expect("snapshot"));
+        engine.eval_script(setup).expect("setup");
+        engine.realm_mut().vm.reset_fuel(fuel);
+        engine
+    }
+    #[test]
+    fn own_keys_fuel_charges_each_key_once() {
+        for (setup, expected) in [
+            ("var x = new Uint8Array(256)", ("256", 936)),
+            ("var x = new Uint8Array(252); x.a = 1; x.b = 2; x.c = 3; x[Symbol.iterator] = 4", ("256", 936)),
+            ("var x = new Proxy(new Uint8Array(256), {})", ("256", 936)),
+            ("var x = []; for (var i = 0; i < 256; i++) x.push(i)", ("257", 936)),
+            ("var x = [, 1, , 3, , 5, , 7]", ("5", 998)),
+            ("var x = []; x[1e5] = 1; x[1e6] = 2; x[1e7] = 3; x[2e9 - 1] = 4", ("5", 999)),
+            ("var x = { a: 1, b: 2, c: 3, [Symbol.iterator]: 4 }", ("4", 999)),
+        ] {
+            let mut engine = own_keys_engine(setup, 1_000);
+            let text = engine.eval_script("Reflect.ownKeys(x).length").unwrap_or_else(|e| e.message);
+            assert_eq!((text.as_str(), engine.realm().vm.fuel), expected, "{setup}");
+        }
+    }
+    #[test]
+    fn own_keys_fuel_stops_typed_arrays_before_materializing_keys() {
+        let mut engine = own_keys_engine("var x = new Uint8Array(65536)", u64::MAX);
+        let target = engine.eval_value("x").expect("typed array");
+        let vm = &mut engine.realm_mut().vm;
+        vm.reset_fuel(1_000);
+        let before = vm.heap.strings.live_bytes();
+        let error = super::super::object_own_keys(vm, &mut crate::DefaultHost, target).err();
+        let outcome = (error.map(|e| e.message), vm.fuel, vm.heap.strings.live_bytes());
+        assert_eq!(outcome, (Some(crate::vm::FUEL_EXHAUSTED_MESSAGE.to_owned()), 0, before));
+    }
 }
