@@ -702,10 +702,9 @@ pub(crate) fn object_set_proto(
             return Ok(false);
         }
         if is_proxy(vm, current) {
-            cursor = proxy::proxy_get_prototype_of(vm, host, current)?;
-        } else {
-            cursor = vm.heap.header(current).proto;
+            break;
         }
+        cursor = vm.heap.header(current).proto;
     }
     let mut next = header;
     next.proto = proto;

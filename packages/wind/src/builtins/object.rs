@@ -737,7 +737,7 @@ fn ordinary_set_proto(vm: &mut Vm, id: ObjectId, proto: Option<ObjectId>) -> boo
     if h.proto == proto { return true; }
     if h.flags & FLAG_EXTENSIBLE == 0 { return false; }
     let mut cursor = proto;
-    while let Some(next) = cursor { if next == id { return false; } cursor = vm.heap.header(next).proto; }
+    while let Some(next) = cursor { if next == id { return false; } let header = vm.heap.header(next); if is_proxy_header(header) { break; } cursor = header.proto; }
     let mut next = h; next.proto = proto;
     vm.heap.set_header(id, &next);
     vm.heap.shapes.bump_all_proto_epochs();

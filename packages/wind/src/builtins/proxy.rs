@@ -285,8 +285,8 @@ pub(crate) fn create_list_from_array_like(
     let length_atom = vm.atoms.intern("length");
     let length_value = object_get(vm, host, value, length_atom, value)?;
     let number = to_num(vm, length_value)?;
-    let length = if number.is_infinite() {
-        MAX_SAFE
+    let length = if number.is_nan() {
+        0.0
     } else {
         number.max(0.0).trunc().min(MAX_SAFE)
     };

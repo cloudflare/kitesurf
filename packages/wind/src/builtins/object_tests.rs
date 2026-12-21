@@ -760,6 +760,69 @@ fn in_operator_requires_object_right_operand() {
 }
 
 #[test]
+fn create_list_from_array_like_clamps_length() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "function count(){ return arguments.length } Reflect.apply(count, undefined, {length: -Infinity})",
+            "0",
+        ),
+        (
+            "function count(){ return arguments.length } Reflect.apply(count, undefined, {length: NaN})",
+            "0",
+        ),
+        (
+            "function count(){ return arguments.length } Reflect.apply(count, undefined, {length: -1})",
+            "0",
+        ),
+        (
+            "function count(){ return arguments.length } Reflect.apply(count, undefined, {length: 2})",
+            "2",
+        ),
+        (
+            "function count(){ return arguments.length } try { Reflect.apply(count, undefined, {length: Infinity}); \"no\" } catch(e) { e.constructor.name }",
+            "RangeError",
+        ),
+        (
+            "function count(){ return arguments.length } Reflect.construct(count, {length: -Infinity}).length",
+            "undefined",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(run(source), *expected, "{source}");
+    }
+}
+
+#[test]
+fn ordinary_set_proto_stops_cycle_check_at_proxy() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "var obj = {}; var proxy = new Proxy(Object.create(obj), {}); Reflect.setPrototypeOf(obj, proxy)",
+            "true",
+        ),
+        (
+            "var obj = {}; var proxy = new Proxy(Object.create(obj), {}); Reflect.setPrototypeOf(obj, proxy); Reflect.getPrototypeOf(obj) === proxy",
+            "true",
+        ),
+        ("var a = {}; Reflect.setPrototypeOf(a, a)", "false"),
+        (
+            "var a = {}, b = Object.create(a); Reflect.setPrototypeOf(a, b)",
+            "false",
+        ),
+        (
+            "var proto = {}, obj = Object.preventExtensions(Object.create(proto)); Reflect.setPrototypeOf(obj, {})",
+            "false",
+        ),
+        (
+            "var proto = {}, obj = Object.preventExtensions(Object.create(proto)); Reflect.setPrototypeOf(obj, proto)",
+            "true",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(run(source), *expected, "{source}");
+    }
+}
+
+#[test]
 fn object_prototype_set_proto_is_immutable() {
     let rows: &[(&str, &str)] = &[
         (
