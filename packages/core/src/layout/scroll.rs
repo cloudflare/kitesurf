@@ -13,6 +13,7 @@ use style::values::computed::{DirectionProperty, Overflow, OverscrollBehavior};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wasm_bindgen::prelude::*;
 use wave_dom::{Damage, Document, NodeId, NodeKind};
+use wave_layout::box_tree::BoxKind;
 use wave_layout::fragment::Fragment;
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint};
 use wave_layout::query;
@@ -363,7 +364,7 @@ fn document_scroll_excess(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
     Some((excess_x, (max_y - viewport.height).max(0.0)))
 }
 
-fn is_non_replaced_inline(doc: &Document, node: NodeId) -> bool {
+fn is_non_replaced_inline(doc: &WaveDoc, node: NodeId, fragment: Option<&Fragment>) -> bool {
     let Some(styles) = doc.primary_styles(node) else {
         return false;
     };
@@ -371,8 +372,11 @@ fn is_non_replaced_inline(doc: &Document, node: NodeId) -> bool {
     if display.outside() != DisplayOutside::Inline || display.inside() != DisplayInside::Flow {
         return false;
     }
-    doc.element(node)
-        .is_some_and(|element| element.replaced().is_none())
+    // Replaced elements have a padding box even when no bitmap has arrived.
+    // The layout box, not the resource attached to the DOM element, decides this.
+    fragment
+        .and_then(|frag| doc.layout.boxes().get(frag.box_id))
+        .is_none_or(|layout_box| layout_box.kind != BoxKind::Replaced)
 }
 
 fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
@@ -404,7 +408,7 @@ fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
     };
     let table = is_table_box(&doc.dom, node);
     let is_root = root_element(&doc.dom) == Some(node);
-    let inline = is_non_replaced_inline(&doc.dom, node);
+    let inline = is_non_replaced_inline(doc, node, fragment);
     let viewport = doc.viewport();
     let (scroll_width, scroll_height) = if is_root {
         let base = match (metrics, query::scroll_overflow_excess(tree, node, scroll)) {

@@ -6,6 +6,34 @@ import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 import pageHtml from "./html/offset-geometry.html?raw";
 
+test("inline replaced elements expose their padding box even before a bitmap arrives", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><style>
+      .box { display:inline; box-sizing:content-box; width:120px; height:70px;
+             padding:4px; border:3px solid }
+    </style><iframe></iframe><iframe class=box></iframe><canvas class=box></canvas>
+    <video class=box></video><span class=box>text</span>`,
+  );
+  const sizes = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("iframe, .box"), (el) => [
+      el.clientWidth,
+      el.clientHeight,
+      el.clientLeft,
+      el.clientTop,
+    ]),
+  );
+  expect(sizes).toEqual([
+    [300, 150, 2, 2],
+    [128, 78, 3, 3],
+    [128, 78, 3, 3],
+    [128, 78, 3, 3],
+    [0, 0, 0, 0],
+  ]);
+});
+
 test("offsetParent/offsetTop/offsetLeft follow CSSOM-View", async ({ page }) => {
   await page.setViewport({ width: 800, height: 600 });
   await setContent(page, pageHtml, { waitUntil: "domcontentloaded" });
