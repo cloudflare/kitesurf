@@ -80,7 +80,7 @@ fn remove_element(vm: &mut Vm, id: ObjectId, index: u32) -> R<()> {
     match kind { ElementsKind::PackedValues(values) => { if let Some(slot) = values.get_mut(index as usize) { *slot = Value::EMPTY; } } ElementsKind::Sparse(map) => { map.remove(&index); } _ => {} }
     bump_proto(vm, id); Ok(())
 }
-fn parse_index_string(text: &str) -> Option<u32> { if text.is_empty() || text.len() > 10 || (text != "0" && text.starts_with('0')) || !text.bytes().all(|b| b.is_ascii_digit()) { return None; } let index = text.parse::<u32>().ok()?; (index != u32::MAX).then_some(index) }
+pub(crate) fn parse_index_string(text: &str) -> Option<u32> { if text.is_empty() || text.len() > 10 || (text != "0" && text.starts_with('0')) || !text.bytes().all(|b| b.is_ascii_digit()) { return None; } let index = text.parse::<u32>().ok()?; (index != u32::MAX).then_some(index) }
 fn key_primitive(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     with_roots(vm, |vm| {
         vm.root_temp(value);
@@ -991,8 +991,8 @@ pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
     Desc, KeyKind, add_accessor, add_method, define_data, define_own, get_global,
-    install_stdlib_tags, is_callable, key_kind, key_value, own_entry, own_keys, property_key_atom,
-    set_function_meta, str_idx,
+    install_stdlib_tags, is_callable, key_kind, key_value, own_entry, own_keys, parse_index_string,
+    property_key_atom, set_function_meta, str_idx,
 };
 #[cfg(test)]
 #[path = "object_tests.rs"]
