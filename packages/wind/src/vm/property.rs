@@ -294,6 +294,7 @@ pub fn set_property(
     {
         return set_ordinary_index(vm, host, id, target, index, value, strict);
     }
+    let header = super::observe_closure_meta(vm, id, header, atom);
     if own_read_only(vm, id, atom) {
         if strict {
             return Err(type_error("Cannot assign to read only property"));
@@ -332,7 +333,7 @@ pub fn has_property(
         return Ok(false);
     };
     while let Some(id) = Some(current) {
-        let header = vm.heap.header(id);
+        let header = super::observe_closure_meta(vm, id, vm.heap.header(id), atom);
         if header.kind == ObjectKind::Host {
             let base = vm.enter_roots();
             let key = atom_key_value(vm, atom);

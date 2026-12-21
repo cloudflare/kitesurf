@@ -136,7 +136,7 @@ fn define_data_prop(
         return error_outcome(vm, instr_pc, property::type_error("not an object"));
     };
     let result = if args.arg0 == DEFINE_FUNCTION_NAME {
-        crate::builtins::object::define_data(vm, id, atom, value, PropertyFlags::CONFIGURABLE)
+        upvalue::name_function(vm, id, atom, value)
     } else {
         property::define_data_property(vm, host, id, atom, value, member_flags(vm, id))
     };

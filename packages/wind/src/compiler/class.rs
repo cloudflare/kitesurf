@@ -323,7 +323,7 @@ impl<'a> Compiler<'a> {
                     self.emit_ext(ExtOp::NewClosure, value as u16, child_idx as u32, span);
                     self.emit_ext(ExtOp::SetHomeObject, value as u16, target as u32, span);
                     let (PropKey::Private(raw_atom), MethodKind::Method) = (prop_key, kind) else {
-                        self.apply_method_metadata(field_key, kind, func, value, span)?;
+                        self.apply_method_metadata(field_key, kind, value, span)?;
                         return self.define_member_key(target, field_key, kind, value, span);
                     };
                     if needs_binding && !is_static {
@@ -333,10 +333,12 @@ impl<'a> Compiler<'a> {
                     if needs_binding {
                         let bound = self.alloc_temp(span)?;
                         self.emit_bind_receiver(bound, value, class, span)?;
-                        self.apply_method_metadata(field_key, kind, func, bound, span)?;
+                        let params = self.arena.functions[func.0 as usize].params;
+                        self.apply_length(bound, self.function_length(params), span)?;
+                        self.apply_method_metadata(field_key, kind, bound, span)?;
                         return self.define_private_readonly_prop(class, raw_atom, bound, span);
                     }
-                    self.apply_method_metadata(field_key, kind, func, value, span)?;
+                    self.apply_method_metadata(field_key, kind, value, span)?;
                     self.define_private_readonly_prop(target, raw_atom, value, span)
                 })();
                 self.free_temps(mark);

@@ -11,7 +11,7 @@ use crate::host::CodeStore;
 use crate::value::{ChunkId, Value};
 
 const MAGIC: &[u8; 4] = b"KSJB";
-const VERSION: u16 = 1;
+pub(crate) const SWAP_VERSION: u16 = 2;
 
 fn corrupt(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
@@ -111,6 +111,7 @@ fn write_body(body: &ChunkBody, w: &mut Writer) -> Result<(), JsError> {
     w.u32(body.name.0);
     w.u16(body.flags.0);
     w.u16(body.param_count);
+    w.u16(body.length);
     w.u16(body.max_regs);
     w.u32(body.code.len() as u32);
     for &word in &body.code {
@@ -198,7 +199,7 @@ pub fn serialize_chunk(body: &ChunkBody) -> Vec<u8> {
     let checksum = crc32(&payload_bytes);
     let mut out = Writer::new(payload_bytes.len() + 16);
     out.out.extend_from_slice(MAGIC);
-    out.u16(VERSION);
+    out.u16(SWAP_VERSION);
     out.u32(payload_bytes.len() as u32);
     out.out.extend_from_slice(&payload_bytes);
     out.u32(checksum);
@@ -210,6 +211,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     let name = Atom(r.u32()?);
     let flags = ChunkFlags(r.u16()?);
     let param_count = r.u16()?;
+    let length = r.u16()?;
     let max_regs = r.u16()?;
     let code = read_code(&mut r)?;
     let consts = read_consts(&mut r)?;
@@ -230,6 +232,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
         name,
         flags,
         param_count,
+        length,
         max_regs,
         code,
         consts,
@@ -366,7 +369,7 @@ pub fn deserialize_chunk(bytes: &[u8]) -> Result<ChunkBody, JsError> {
         return Err(corrupt("invalid swapped chunk magic"));
     }
     let version = r.u16()?;
-    if version != VERSION {
+    if version != SWAP_VERSION {
         return Err(corrupt("unsupported swapped chunk version"));
     }
     let payload_len = r.len()?;

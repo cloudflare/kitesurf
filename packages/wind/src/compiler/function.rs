@@ -761,7 +761,7 @@ impl<'a> Compiler<'a> {
             let kind = if is_arrow { "arrow" } else { "fn" };
             self.record_eval_scope(kind, param_end, &captured);
         }
-        self.finalize_current()
+        self.finalize_function(params_range)
     }
 
     /// Builds a minimal constructor chunk for classes without an explicit ctor.

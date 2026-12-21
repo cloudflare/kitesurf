@@ -19,7 +19,7 @@ use crate::value::{ChunkId, ShapeId, Value};
 use crate::vm::Vm;
 
 const BUNDLE_MAGIC: &[u8; 4] = b"KSCB";
-pub const WIND_BYTECODE_VERSION: u32 = 1;
+pub const WIND_BYTECODE_VERSION: u32 = 2;
 const S_TAG: u64 = 0xFFF8_0001_0000_0000;
 const B_TAG: u64 = 0xFFF8_0002_0000_0000;
 const TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
@@ -419,7 +419,7 @@ fn decode_swap_chunk(payload: &[u8]) -> Result<ChunkBody, JsError> {
         return Err(corrupt("chunk"));
     }
     let version = u16::from_le_bytes([payload[4], payload[5]]);
-    if version != 1 {
+    if version != crate::compiler::SWAP_VERSION {
         return Err(corrupt("chunk version"));
     }
     let body_len = u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]) as usize;
@@ -430,6 +430,7 @@ fn decode_swap_chunk(payload: &[u8]) -> Result<ChunkBody, JsError> {
     let name = Atom(r.u32()?);
     let flags = ChunkFlags(r.u16()?);
     let param_count = r.u16()?;
+    let length = r.u16()?;
     let max_regs = r.u16()?;
     let code = read_table(&mut r, |r| r.u32())?;
     let consts = read_table(&mut r, read_value)?;
@@ -452,6 +453,7 @@ fn decode_swap_chunk(payload: &[u8]) -> Result<ChunkBody, JsError> {
         name,
         flags,
         param_count,
+        length,
         max_regs,
         code,
         consts,

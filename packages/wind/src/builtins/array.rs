@@ -363,22 +363,6 @@ pub(super) fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value
     to_length(vm, value)
 }
 
-/// Returns a closure's parameter count when it has no own `length` property.
-pub(super) fn function_param_count(vm: &Vm, value: Value) -> Option<u32> {
-    let id = value.as_object()?;
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Closure {
-        return None;
-    }
-    let chunk = vm
-        .heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)?;
-    let body = vm.chunks.get(chunk).and_then(|entry| entry.as_resident())?;
-    Some(u32::from(body.param_count))
-}
-
 fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<Value> {
     if target.is_nullish() {
         return Err(err(
@@ -404,13 +388,6 @@ fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<V
         return Ok(Value::from_number(f64::from(vm.heap.strings.len(id))));
     }
     let atom = vm.atoms.intern("length");
-    if let Some(id) = target.as_object()
-        && vm.heap.header(id).kind == ObjectKind::Closure
-        && crate::builtins::object::own_entry(vm, id, atom).is_none()
-        && let Some(length) = function_param_count(vm, target)
-    {
-        return Ok(Value::from_number(f64::from(length)));
-    }
     get_property(vm, host, target, atom)
 }
 

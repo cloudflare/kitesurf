@@ -397,6 +397,13 @@ fn populate_get_ic(
     {
         return cache;
     }
+    // A new closure can share this shape while its own length and name are still lazy,
+    // so an inherited result cached for one closure would hide them on the next.
+    if header.kind == ObjectKind::Closure
+        && matches!(vm.atoms.resolve(atom), Some("length" | "name"))
+    {
+        return cache;
+    }
     if let Some((proto_raw, epoch, slot_offset)) = describe_proto_get(vm, header, atom) {
         let entry_aux = IcKind::ProtoConst as u32 | (epoch << 8);
         let mut entry = make_entry(header.shape, proto_raw, entry_aux);

@@ -400,6 +400,7 @@ pub(super) fn get_on_object(
         let value = proxy::proxy_get(vm, host, id, atom, recv)?;
         return Ok(Some((Some(value), None)));
     }
+    let header = super::observe_closure_meta(vm, id, header, atom);
     let proto_closure = header.kind == ObjectKind::Closure && atom_text_is(vm, atom, "prototype");
     if proto_closure && !closure_has_prototype(vm, header) {
         return Ok(Some((None, header.proto)));
@@ -643,7 +644,7 @@ fn named_own_configurable(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<bool
     }
 }
 fn delete_own_key(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<bool, JsError> {
-    let header = vm.heap.header(id);
+    let header = super::observe_closure_meta(vm, id, vm.heap.header(id), atom);
     if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
         return Ok(false);
     }
@@ -864,10 +865,7 @@ fn synthetic_own_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, h
         if !has_proto { return Ok(None); }
         let proto_value = materialize_function_prototype(vm, host, id)?; return Ok(Some(PropDesc::data(proto_value, true, false, false)));
     }
-    if header.kind == ObjectKind::Closure {
-        let body = vm.heap.closures.get_raw(header.payload as u32).and_then(|data| data.chunk).and_then(|chunk| vm.chunks.get(chunk)).and_then(|entry| entry.as_resident());
-        if is_length { return Ok(Some(PropDesc::data(Value::from_i32(i32::from(body.map_or(0, |body| body.param_count))), false, false, true))); } let name = body.and_then(|body| vm.atoms.resolve(body.name)).unwrap_or("").to_owned(); return Ok(Some(PropDesc::data(Value::from_string(vm.heap.strings.intern_str(&name)), false, false, true)));
-    }
+    if header.kind == ObjectKind::Closure { return Ok(None); }
     if is_length { return Ok(Some(PropDesc::data(Value::from_i32(0), false, false, true))); } let name = vm.natives.get(header.aux_u32 as usize).and_then(|native| vm.atoms.resolve(native.name)).unwrap_or("").to_owned();
     Ok(Some(PropDesc::data(Value::from_string(vm.heap.strings.intern_str(&name)), false, false, true)))
 }
@@ -881,7 +879,7 @@ pub fn get_own_property_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: 
     if is_proxy_object(header) {
         normalize_proxy(vm, id, header); let atom = if let Ok(atom) = super::ops::value_to_atom(vm, host, key) { atom } else { return Ok(None); }; return proxy::proxy_get_own_property_descriptor(vm, host, id, atom);
     }
-    let atom = super::ops::value_to_atom(vm, host, key)?;
+    let atom = super::ops::value_to_atom(vm, host, key)?; let header = super::observe_closure_meta(vm, id, header, atom);
     if header.kind == ObjectKind::Closure && atom_text_is(vm, atom, "prototype") && !closure_has_prototype(vm, header) { return Ok(None); }
     if let Some(value) = dense_element(vm, header, atom) { let flags = element_flags(header); return Ok(Some(PropDesc::data(value, flags.is_writable(), flags.contains(PropertyFlags::ENUMERABLE), flags.contains(PropertyFlags::CONFIGURABLE)))); }
     if header.shape == ShapeId::DICT {
@@ -936,7 +934,7 @@ pub(crate) fn has_property_full(
         return Ok(false);
     };
     loop {
-        let header = vm.heap.header(current);
+        let header = super::observe_closure_meta(vm, current, vm.heap.header(current), atom);
         if header.kind == ObjectKind::Host {
             let base = vm.enter_roots();
             let key = atom_key_value(vm, atom);

@@ -282,6 +282,19 @@ impl<'a> Compiler<'a> {
         Some(atom)
     }
 
+    pub(crate) fn finalize_function(&mut self, params: Range) -> Result<ChunkId, JsError> {
+        let length = self.function_length(params) as u16;
+        let id = self.finalize_current()?;
+        if let Some(body) = self
+            .chunks
+            .get_mut(id)
+            .and_then(|entry| entry.as_resident_mut())
+        {
+            body.length = length;
+        }
+        Ok(id)
+    }
+
     pub(super) fn function_length(&self, params: Range) -> usize {
         let mut length = 0usize;
         for &pat in self.arena.pat_items(params) {
@@ -300,13 +313,9 @@ impl<'a> Compiler<'a> {
         &mut self,
         key: FieldKey,
         kind: MethodKind,
-        func: FnId,
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        let params = self.arena.functions[func.0 as usize].params;
-        let length = self.function_length(params);
-        self.apply_length(value_reg, length, span)?;
         match key {
             FieldKey::Literal(prop_key) => {
                 let Some(base) = self.field_key_name_atom(FieldKey::Literal(prop_key)) else {
@@ -348,19 +357,6 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         if value_expr.is_none() {
             return Ok(());
-        }
-        let mut id = value_expr;
-        while let ExprKind::Paren { inner } = self.arena.expr(id).kind {
-            id = inner;
-        }
-        let length = match self.arena.expr(id).kind {
-            ExprKind::Arrow(func) | ExprKind::Function(func) => {
-                Some(self.function_length(self.arena.functions[func.0 as usize].params))
-            }
-            _ => None,
-        };
-        if let Some(length) = length {
-            self.apply_length(value_reg, length, span)?;
         }
         if value_expr.is_none() || !self.is_anonymous_function_definition(value_expr) {
             return Ok(());
