@@ -7,7 +7,8 @@
 /// Compact standards-mode HTML UA stylesheet for Stylo cascade resolution.
 pub const HTML_UA_CSS: &str = r#"
 @namespace url(http://www.w3.org/1999/xhtml);
-head, title, base, link, meta, style, script, template, param, source, track, datalist, area {
+head, title, base, link, meta, style, script, template, param, datalist, area, basefont, noembed,
+noframes, audio:not([controls]) {
   display: none;
 }
 [hidden]:not([hidden="until-found" i]) {
@@ -19,8 +20,20 @@ head, title, base, link, meta, style, script, template, param, source, track, da
 dialog:not([open]) {
   display: none;
 }
-[popover]:not(:popover-open) {
+[popover]:not(:popover-open):not(dialog[open]) {
   display: none;
+}
+[popover] {
+  position: fixed;
+  inset: 0;
+  width: fit-content;
+  height: fit-content;
+  margin: auto;
+  border: solid;
+  padding: 0.25em;
+  overflow: auto;
+  color: CanvasText;
+  background-color: Canvas;
 }
 input[type="hidden"] {
   display: none;
@@ -30,13 +43,15 @@ slot {
 }
 html, body, div, p, section, article, aside, header, footer, main, nav, figure, figcaption,
 address, blockquote, details, dialog, fieldset, legend, form, hgroup, search,
-h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, pre, hr, center, dir, menu, listing, plaintext, xmp {
+h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, pre, hr, center, dir, menu, listing, plaintext, xmp,
+optgroup, option, frame, frameset {
   display: block;
 }
 summary { display: list-item; }
 details:not([open]) > :not(summary) { display: none; }
 body { display: block; margin: 8px; }
-p, blockquote, figure, ul, ol, dl, pre, listing, plaintext, xmp { margin-block: 1em; }
+p, blockquote, figure, ul, ol, dir, menu, dl, pre, listing, plaintext, xmp { margin-block: 1em; }
+:is(ul, ol, dir, menu, dl) :is(ul, ol, dir, menu, dl) { margin-block: 0; }
 blockquote, figure { margin-inline: 40px; }
 center { text-align: -moz-center; }
 dd { margin-inline-start: 40px; }
@@ -47,33 +62,82 @@ h4 { font-weight: bold; margin-block: 1.33em; }
 h5 { font-size: 0.83em; font-weight: bold; margin-block: 1.67em; }
 h6 { font-size: 0.67em; font-weight: bold; margin-block: 2.33em; }
 li { display: list-item; }
-ul, ol { padding-inline-start: 40px; }
-ul { list-style-type: disc; }
+ul, ol, dir, menu { padding-inline-start: 40px; }
+ul, dir, menu { list-style-type: disc; }
 ol { list-style-type: decimal; }
-ul ul, ol ul { list-style-type: circle; }
-ul ul ul, ol ul ul, ul ol ul, ol ol ul { list-style-type: square; }
-b, strong { font-weight: bold; }
+:is(ul, ol, dir, menu) :is(ul, dir, menu) { list-style-type: circle; }
+:is(ul, ol, dir, menu) :is(ul, ol, dir, menu) :is(ul, dir, menu) { list-style-type: square; }
+b, strong { font-weight: bolder; }
+optgroup { font-weight: bold; }
+option { padding: 0 2px 1px; white-space: nowrap; }
 i, em, cite, dfn, var, address { font-style: italic; }
 u, ins { text-decoration: underline; }
 s, strike, del { text-decoration: line-through; }
-a:any-link { color: #0000EE; text-decoration: underline; }
+abbr[title], acronym[title] { text-decoration: dotted underline; }
+a:any-link { color: #0000EE; text-decoration: underline; cursor: pointer; }
+label { cursor: default; }
+q::before { content: open-quote; }
+q::after { content: close-quote; }
+nobr { white-space: nowrap; }
+marquee { display: inline-block; overflow: hidden; white-space: nowrap; text-align: initial; }
 mark { background-color: yellow; color: black; }
 pre, code, kbd, samp, tt, listing, plaintext, xmp { font-family: monospace; }
 pre, listing, plaintext, xmp { white-space: pre; }
 small { font-size: smaller; }
+big { font-size: larger; }
 sub { vertical-align: sub; font-size: smaller; }
 sup { vertical-align: super; font-size: smaller; }
-hr { border-style: inset; border-width: 1px; margin-block: 0.5em; }
-table { display: table; border-collapse: separate; border-spacing: 2px; box-sizing: border-box; }
-caption { display: table-caption; text-align: center; }
+hr { color: gray; border: 1px inset; margin: 0.5em auto; overflow: hidden; }
+fieldset {
+  margin-inline: 2px;
+  border: 2px groove #efefef;
+  padding: 0.35em 0.75em 0.625em;
+  min-inline-size: min-content;
+}
+legend { padding-inline: 2px; }
+dialog {
+  position: absolute;
+  inset-inline: 0;
+  width: fit-content;
+  height: fit-content;
+  margin: auto;
+  border: solid;
+  padding: 1em;
+  color: CanvasText;
+  background-color: Canvas;
+}
+dialog:modal {
+  position: fixed;
+  inset-block: 0;
+  max-width: calc(100% - 6px - 2em);
+  max-height: calc(100% - 6px - 2em);
+  overflow: auto;
+}
+meter, progress { display: inline-block; box-sizing: border-box; vertical-align: -0.2em; height: 1em; }
+meter { width: 5em; }
+progress { width: 10em; }
+table { display: table; border-collapse: separate; border-spacing: 2px; box-sizing: border-box; text-indent: 0; }
+caption { display: table-caption; text-align: -moz-center; }
 colgroup { display: table-column-group; }
 col { display: table-column; }
 thead { display: table-header-group; }
 tbody { display: table-row-group; }
 tfoot { display: table-footer-group; }
-tr { display: table-row; }
+tr { display: table-row; vertical-align: inherit; }
+thead, tbody, tfoot, table > tr { vertical-align: middle; }
+thead, tbody, tfoot, tr { border-color: inherit; }
 td, th { display: table-cell; padding: 1px; vertical-align: inherit; }
-th { font-weight: bold; text-align: center; }
+th { font-weight: bold; text-align: -moz-center-or-inherit; }
+:is(:where(table[border]:not([border="0"], [border="0px"])) > tr, :where(table[border]:not([border="0"], [border="0px"])) > * > tr) > :is(td, th) { border: 1px inset; border-color: inherit; }
+:is(table[bordercolor] > tr, table[bordercolor] > * > tr) > :is(td, th) { border-style: solid; }
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) { border-collapse: collapse; }
+:is(table[rules="none" i] > tr, table[rules="none" i] > * > tr) > :is(td, th) { border-style: none; }
+:is(table[rules="all" i] > tr, table[rules="all" i] > * > tr) > :is(td, th) { border: 1px solid; border-color: inherit; }
+:is(table[rules="cols" i] > tr, table[rules="cols" i] > * > tr) > :is(td, th) { border: solid; border-width: 0 1px; border-style: none solid; border-color: inherit; }
+:is(table[rules="rows" i] > tr, table[rules="rows" i] > * > tr) > :is(td, th) { border: solid; border-width: 1px 0; border-style: solid none; border-color: inherit; }
+:is(table[rules="groups" i] > tr, table[rules="groups" i] > * > tr) > :is(td, th) { border-style: none; }
+table[rules="groups" i] > colgroup { border: solid; border-width: 0 1px; }
+table[rules="groups" i] > :is(thead, tbody, tfoot) { border: solid; border-width: 1px 0; }
 button, input, select, textarea { display: inline-block; }
 button, select { box-sizing: border-box; }
 select:is([multiple], [size]:not([size="0"], [size="1"])) {
@@ -103,10 +167,11 @@ iframe { border: 2px inset; }
 *|svg:not(:root) { overflow: hidden; }
 ::placeholder { color: #757575; }
 rp { display: none; }
-rt { font-size: 50%; }
+video { object-fit: contain; }
+ruby > rt { font-size: 50%; }
 [dir="ltr" i], [dir="rtl" i], [dir="auto" i] { unicode-bidi: isolate; }
 bdo, bdo[dir] { unicode-bidi: isolate-override; }
-address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend,
+address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend, search,
 listing, main, p, plaintext, pre, summary, xmp, article, aside, h1, h2, h3, h4, h5, h6,
 hgroup, nav, section, table, caption, colgroup, col, thead, tbody, tfoot, tr, td, th,
 dir, dd, dl, dt, menu, ol, ul, li, bdi, output {
@@ -124,7 +189,20 @@ pub const SCRIPTING_UA_CSS: &str = r#"
 noscript { display: none !important; }
 "#;
 
-/// Extra UA rule applied in quirks mode: table text inherits from the body.
+/// Extra UA rules applied in quirks mode.
 pub const QUIRKS_UA_CSS: &str = r#"
-table { color: -moz-inherit-from-body; }
+@namespace url(http://www.w3.org/1999/xhtml);
+table {
+  color: -moz-inherit-from-body;
+  font-weight: initial;
+  font-style: initial;
+  font-variant: initial;
+  font-size: initial;
+  line-height: initial;
+  white-space: initial;
+  text-align: initial;
+}
+form { margin-block-end: 1em; }
+img[align="left" i] { margin-right: 3px; }
+img[align="right" i] { margin-left: 3px; }
 "#;

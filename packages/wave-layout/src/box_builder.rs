@@ -1434,6 +1434,7 @@ fn is_replaced_tag(el: &ElementData) -> bool {
     )
 }
 
+const CANVAS_SIZE: (u32, u32) = (300, 150);
 const TEXT_FIELD_AVG_CHAR_EM: f32 = 0.5625;
 const TEXT_FIELD_WIDEST_CHAR_EM: f32 = 3.4375;
 const TEXT_FIELD_UA_EXTRA: f32 = 6.0;
@@ -1514,6 +1515,11 @@ fn populate_replaced_metadata(
             let (width, height) = form_control_intrinsic(doc, node, state, font_size);
             set_natural_dimensions(meta, width, height);
             width > 0.0 && height > 0.0
+        }
+        // A canvas without a context still has a natural size, which its attributes override.
+        None if &*el.local_name == "canvas" => {
+            set_u32_dimensions(meta, CANVAS_SIZE.0, CANVAS_SIZE.1);
+            true
         }
         None => {
             apply_default_form_control(doc, node, el, meta, font_size);

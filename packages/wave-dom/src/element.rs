@@ -879,6 +879,22 @@ pub(crate) fn is_presentational_hint_attr(local: &LocalName, ns: NamespaceId) ->
                 | "face"
                 | "cellpadding"
                 | "cellspacing"
+                | "background"
+                | "bordercolor"
+                | "clear"
+                | "frame"
+                | "frameborder"
+                | "hspace"
+                | "leftmargin"
+                | "marginheight"
+                | "marginwidth"
+                | "noshade"
+                | "rules"
+                | "text"
+                | "topmargin"
+                | "type"
+                | "vspace"
+                | "wrap"
         )
 }
 

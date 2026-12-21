@@ -443,307 +443,8 @@ impl<'a> WaveNode<'a> {
     }
 
     fn hint_css(&self) -> Option<String> {
-        let el = self.element()?;
-        if !el.ns.is_html() {
-            return None;
-        }
-        let doc = self.doc();
-        let node = self.node_id();
-        let name: &str = &el.local_name;
-        let mut css = String::new();
-        if matches!(
-            name,
-            "img"
-                | "iframe"
-                | "table"
-                | "td"
-                | "th"
-                | "hr"
-                | "embed"
-                | "object"
-                | "video"
-                | "canvas"
-                | "input"
-                | "marquee"
-                | "col"
-                | "colgroup"
-        ) {
-            for (attr, prop) in [("width", "width"), ("height", "height")] {
-                if let Some(value) = doc.attr(node, &M5LocalName::from(attr)) {
-                    if let Some(valid) = validate_html_dimension(value) {
-                        css.push_str(prop);
-                        css.push(':');
-                        css.push_str(&valid);
-                        css.push(';');
-                    }
-                }
-            }
-        }
-        if matches!(name, "img" | "video" | "iframe") {
-            if let Some((width, height)) = html_aspect_ratio_attrs(doc, node) {
-                css.push_str(&format!("aspect-ratio:auto {width}/{height};"));
-            }
-        }
-        if matches!(
-            name,
-            "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "marquee"
-        ) {
-            if let Some(value) = doc.attr(node, &local_name!("bgcolor")) {
-                if let Some(color) = validate_html_color(value) {
-                    css.push_str("background-color:");
-                    css.push_str(&color);
-                    css.push(';');
-                }
-            }
-        }
-        if let Some(value) = doc.attr(node, &local_name!("align")) {
-            push_align_hint(&mut css, name, value);
-        }
-        if matches!(
-            name,
-            "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "col" | "colgroup"
-        ) {
-            if let Some(value) = doc.attr(node, &local_name!("valign")) {
-                let lower = value.trim().to_ascii_lowercase();
-                if matches!(lower.as_str(), "top" | "middle" | "bottom" | "baseline") {
-                    css.push_str("vertical-align:");
-                    css.push_str(&lower);
-                    css.push(';');
-                }
-            }
-        }
-        if let Some(value) = doc.attr(node, &local_name!("dir")) {
-            let lower = value.trim().to_ascii_lowercase();
-            if lower == "ltr" {
-                css.push_str("direction:ltr;");
-            } else if lower == "rtl" {
-                css.push_str("direction:rtl;");
-            } else if lower == "auto" {
-                css.push_str("direction:");
-                css.push_str(auto_direction(doc, node).unwrap_or("ltr"));
-                css.push(';');
-            }
-        } else if name == "bdi" {
-            css.push_str("direction:");
-            css.push_str(auto_direction(doc, node).unwrap_or("ltr"));
-            css.push(';');
-        }
-        if name == "table" {
-            if let Some(value) = doc.attr(node, &local_name!("border")) {
-                if let Some(width) = parse_positive_border(value) {
-                    css.push_str("border-style:outset;border-width:");
-                    css.push_str(&width.to_string());
-                    css.push_str("px;");
-                }
-            }
-            if let Some(value) = doc.attr(node, &local_name!("cellspacing")) {
-                if let Some(space) = validate_html_dimension(value) {
-                    css.push_str("border-spacing:");
-                    css.push_str(&space);
-                    css.push(';');
-                }
-            }
-        }
-        if matches!(name, "td" | "th") && doc.attr(node, &local_name!("nowrap")).is_some() {
-            css.push_str("white-space:nowrap;");
-        }
-        if matches!(name, "td" | "th") {
-            if let Some(value) = table_cellpadding_for(doc, node) {
-                if let Some(padding) = validate_html_dimension(value) {
-                    css.push_str("padding:");
-                    css.push_str(&padding);
-                    css.push(';');
-                }
-            }
-        }
-        if name == "font" {
-            if let Some(value) = doc.attr(node, &local_name!("color")) {
-                if let Some(color) = validate_html_color(value) {
-                    css.push_str("color:");
-                    css.push_str(&color);
-                    css.push(';');
-                }
-            }
-            if let Some(value) = doc.attr(node, &local_name!("face")) {
-                if let Some(family) = validate_font_family(value) {
-                    css.push_str("font-family:");
-                    css.push_str(&family);
-                    css.push(';');
-                }
-            }
-            if let Some(value) = doc.attr(node, &local_name!("size")) {
-                if let Some(size) = parse_font_size(value) {
-                    css.push_str("font-size:");
-                    css.push_str(size);
-                    css.push(';');
-                }
-            }
-        }
-        (!css.is_empty()).then_some(css)
+        crate::presentational_hints::hint_css(self.doc(), self.node_id(), self.element()?)
     }
-}
-
-/// Append the presentational declarations an HTML `align` attribute maps to.
-/// https://html.spec.whatwg.org/multipage/rendering.html#the-align-attribute
-fn push_align_hint(css: &mut String, name: &str, value: &str) {
-    let lower = value.trim().to_ascii_lowercase();
-    if name == "table" {
-        match lower.as_str() {
-            "left" => css.push_str("float:left;"),
-            "right" => css.push_str("float:right;text-align:start;"),
-            "center" => css.push_str("margin-left:auto;margin-right:auto;"),
-            _ => {}
-        }
-        return;
-    }
-    let text_align = match lower.as_str() {
-        "left" => "-moz-left",
-        "right" => "-moz-right",
-        "center" => "-moz-center",
-        "justify" => "justify",
-        _ => return,
-    };
-    if !matches!(
-        name,
-        "p" | "div"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "tr"
-            | "td"
-            | "th"
-            | "thead"
-            | "tbody"
-            | "tfoot"
-            | "col"
-            | "colgroup"
-            | "caption"
-    ) {
-        return;
-    }
-    css.push_str("text-align:");
-    css.push_str(text_align);
-    css.push(';');
-}
-
-fn html_aspect_ratio_attrs(doc: &Document, node: NodeId) -> Option<(u64, u64)> {
-    let width = doc
-        .attr(node, &local_name!("width"))
-        .and_then(parse_positive_integer_attr)?;
-    let height = doc
-        .attr(node, &local_name!("height"))
-        .and_then(parse_positive_integer_attr)?;
-    Some((width, height))
-}
-
-fn parse_positive_integer_attr(raw: &str) -> Option<u64> {
-    let value = raw.trim();
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let parsed: u64 = value.parse().ok()?;
-    (parsed > 0).then_some(parsed)
-}
-
-fn validate_html_dimension(raw: &str) -> Option<String> {
-    let value = raw.trim();
-    if value.is_empty()
-        || value
-            .bytes()
-            .any(|byte| matches!(byte, b';' | b'{' | b'}' | b':'))
-    {
-        return None;
-    }
-    let bytes = value.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() && bytes[index].is_ascii_digit() {
-        index += 1;
-    }
-    if index == 0 {
-        return None;
-    }
-    if index < bytes.len() && bytes[index] == b'.' {
-        let mut end = index + 1;
-        while end < bytes.len() && bytes[end].is_ascii_digit() {
-            end += 1;
-        }
-        if end > index + 1 {
-            index = end;
-        }
-    }
-    let number = &value[..index];
-    let percent = bytes.get(index) == Some(&b'%');
-    let mut out = String::with_capacity(number.len() + 3);
-    out.push_str(number);
-    out.push_str(if percent { "%" } else { "px" });
-    Some(out)
-}
-
-fn validate_html_color(raw: &str) -> Option<String> {
-    let value = raw.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let color = style::servo::attr::parse_legacy_color(value).ok()?;
-    let lower = value.to_ascii_lowercase();
-    let simple_hex = value.strip_prefix('#').is_some_and(|digits| {
-        matches!(digits.len(), 3 | 6) && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
-    });
-    if simple_hex {
-        return Some(lower);
-    }
-    if value.bytes().all(|byte| byte.is_ascii_alphabetic())
-        && cssparser::color::parse_named_color(&lower).is_ok()
-    {
-        return Some(lower);
-    }
-    if value
-        .bytes()
-        .any(|byte| byte.is_ascii_whitespace() || (byte.is_ascii_punctuation() && byte != b'#'))
-    {
-        return None;
-    }
-    use style_traits::ToCss as _;
-    Some(color.to_css_string())
-}
-
-fn validate_font_family(raw: &str) -> Option<String> {
-    let value = raw.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let safe = value
-        .chars()
-        .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | ',' | '-' | '_' | '.'));
-    safe.then(|| value.to_owned())
-}
-
-fn parse_font_size(raw: &str) -> Option<&'static str> {
-    const SIZES: [&str; 7] = ["10px", "13px", "16px", "18px", "24px", "32px", "48px"];
-    let value = raw.trim();
-    let value = value.strip_prefix('+').unwrap_or(value);
-    let index = value.parse::<usize>().ok()?;
-    if (1..=7).contains(&index) {
-        Some(SIZES[index - 1])
-    } else {
-        None
-    }
-}
-
-fn table_cellpadding_for(doc: &Document, node: NodeId) -> Option<&str> {
-    let mut current = doc.links(node).and_then(|links| links.parent);
-    while let Some(id) = current {
-        if let Some(el) = doc.element(id) {
-            if el.ns.is_html() && &*el.local_name == "table" {
-                return doc.attr(id, &local_name!("cellpadding"));
-            }
-        }
-        current = doc.links(id).and_then(|links| links.parent);
-    }
-    None
 }
 
 fn directionality_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
@@ -1091,7 +792,7 @@ fn compute_auto_direction(doc: &Document, root: NodeId, caching: bool) -> Option
     })
 }
 
-fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
+pub(crate) fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
     let caching = AUTO_DIR_CACHING.with(|caching| caching.get());
     if caching {
         match lookup_auto_dir_cache(node) {
@@ -1107,21 +808,6 @@ fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
         });
     }
     result
-}
-
-fn parse_positive_border(raw: &str) -> Option<u32> {
-    let value = raw.trim();
-    if value
-        .bytes()
-        .any(|byte| matches!(byte, b';' | b'{' | b'}' | b':'))
-    {
-        return None;
-    }
-    let digits: String = value.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u32>().ok().filter(|width| *width > 0)
 }
 
 fn namespace_atom(ns: NamespaceId) -> &'static M5Namespace {
@@ -1727,7 +1413,7 @@ impl<'doc> TElement for WaveNode<'doc> {
         }
         if matches!(&*el.local_name, "td" | "th" | "bdi") {
             return &*el.local_name == "bdi"
-                || table_cellpadding_for(self.doc(), self.node_id()).is_some();
+                || crate::presentational_hints::table_cellpadding_for(self.doc(), self.node_id()).is_some();
         }
         false
     }
@@ -4007,7 +3693,7 @@ mod tests {
             "font",
             &[
                 ("face", "Arial; color: red"),
-                ("size", "9"),
+                ("size", "big"),
                 ("color", "rgb(1, 2, 3)"),
             ],
         );
@@ -4037,8 +3723,7 @@ mod tests {
         assert!(!bad_css.contains("font-size:"), "{bad_css}");
         assert!(!bad_css.contains("color:"), "{bad_css}");
         let table_css = hint_css_for(&doc, table).expect("table hints");
-        assert!(table_css.contains("border-style:outset;"), "{table_css}");
-        assert!(table_css.contains("border-width:2px;"), "{table_css}");
+        assert!(table_css.contains("border:2px outset;"), "{table_css}");
         assert!(table_css.contains("border-spacing:5px;"), "{table_css}");
         assert!(table_css.contains("margin-left:auto;"), "{table_css}");
         assert!(table_css.contains("margin-right:auto;"), "{table_css}");

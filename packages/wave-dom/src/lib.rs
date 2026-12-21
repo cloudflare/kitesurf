@@ -12,6 +12,7 @@ mod css_compat;
 pub mod element;
 pub mod flat_tree;
 pub mod parse;
+mod presentational_hints;
 pub mod stylo_bridge;
 pub mod text_buf;
 pub mod ua_css;
