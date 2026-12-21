@@ -1474,6 +1474,15 @@ impl Document {
         self.propagate_descendant_flags(root, NODE_STYLE_DESCENDANT_DIRTY);
     }
 
+    /// A moved node arrives with descendants matched under its old ancestors, so `:dir()`,
+    /// `:lang()` and descendant selectors need all of it matched again; new nodes always are.
+    fn mark_inserted_dirty(&mut self, child: NodeId) {
+        self.mark_node_dirty(child, true, true);
+        if stylo_bridge::with_computed_style(self, child, |_| ()).is_some() {
+            self.mark_style_subtree_dirty(child);
+        }
+    }
+
     fn mark_slot_style_path_dirty(&mut self, slot: NodeId) {
         if self.links(slot).is_none() {
             return;
@@ -1515,11 +1524,10 @@ impl Document {
         if !el.ns.is_html() {
             return false;
         }
-        if &*el.local_name == "bdi" {
-            return true;
+        match stylo_bridge::dir_state(self, node) {
+            Some(state) => state == stylo_bridge::DirState::Auto,
+            None => &*el.local_name == "bdi",
         }
-        self.attr(node, &local_name!("dir"))
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("auto"))
     }
 
     pub(crate) fn mark_style_change_at(&mut self, node: NodeId) {
@@ -4103,8 +4111,7 @@ impl Document {
         if !self.is_html_tag(node, "input") {
             return None;
         }
-        let dir = self.attr(node, &local_name!("dir"))?;
-        if !dir.trim().eq_ignore_ascii_case("auto") {
+        if stylo_bridge::dir_state(self, node) != Some(stylo_bridge::DirState::Auto) {
             return None;
         }
         match self.form_control_state(node)? {
@@ -4873,7 +4880,7 @@ impl Document {
             self.refresh_element_state(child);
         }
         self.mark_node_dirty(parent, true, true);
-        self.mark_node_dirty(child, true, true);
+        self.mark_inserted_dirty(child);
         self.mark_child_list_change(parent, new_range);
         if let Some(old) = old_parent {
             self.mark_node_dirty(old, true, true);
@@ -5000,7 +5007,7 @@ impl Document {
             self.refresh_element_state(child);
         }
         self.mark_node_dirty(parent, true, true);
-        self.mark_node_dirty(child, true, true);
+        self.mark_inserted_dirty(child);
         self.mark_child_list_change(parent, new_range);
         if let Some(old) = old_parent {
             self.mark_node_dirty(old, true, true);
