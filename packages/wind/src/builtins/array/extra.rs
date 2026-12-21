@@ -81,6 +81,15 @@ pub(super) fn install_extra(
     );
     let iterator_proto_value = Value::from_object(iterator_proto);
     vm.root_temp(iterator_proto_value);
+    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
+    let tag_value = crate::builtins::sval(vm, "Array Iterator");
+    let _ = crate::builtins::object::define_data(
+        vm,
+        iterator_proto,
+        tag_atom,
+        tag_value,
+        PropertyFlags::CONFIGURABLE,
+    );
     let next_atom = vm.atoms.intern("next");
     let next_fn = vm.register_native(next_atom, ops::iter_next);
     crate::builtins::object::set_function_meta(vm, next_fn, "next", 0);

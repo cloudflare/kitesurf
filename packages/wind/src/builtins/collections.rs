@@ -460,10 +460,6 @@ fn set_iter_next(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Va
     )
 }
 
-fn iter_self(_vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(this)
-}
-
 fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let items = arg(args, 0);
     let callback = arg(args, 1);
@@ -814,17 +810,18 @@ fn install_species(vm: &mut Vm, host: Host<'_>, ctor: Value, proto: ObjectId) {
     let _ = crate::builtins::object::define_data(vm, id, proto_atom, Value::from_object(proto), PropertyFlags::NONE);
 }
 
-fn install_iter_proto(
-    vm: &mut Vm,
-    proto: ObjectId,
-    next: NativeFnPtr,
-    sym: crate::value::SymbolId,
-) {
+fn install_iter_proto(vm: &mut Vm, proto: ObjectId, next: NativeFnPtr, tag: &str) {
     let next_atom = vm.atoms.intern("next");
     define_method(vm, proto, next_atom, next);
-    let self_name = vm.atoms.intern("[Symbol.iterator]");
-    let self_fn = vm.register_native(self_name, iter_self);
-    set_dict_entry(vm, proto, Atom::from_symbol(sym), METHOD_FLAGS, self_fn);
+    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
+    let tag_value = crate::builtins::sval(vm, tag);
+    let _ = crate::builtins::object::define_data(
+        vm,
+        proto,
+        tag_atom,
+        tag_value,
+        PropertyFlags::CONFIGURABLE,
+    );
 }
 
 #[rustfmt::skip]
@@ -848,9 +845,13 @@ fn install_all(vm: &mut Vm) {
     root(vm, map_proto);
     let set_proto = create_dict_proto(vm, object_proto);
     root(vm, set_proto);
-    let map_iter_proto = create_dict_proto(vm, object_proto);
+    let prototype_atom = vm.atoms.intern("prototype");
+    let iterator_proto = crate::builtins::object::get_global(vm, "Iterator")
+        .and_then(|value| get_property(vm, &mut host, value, prototype_atom).ok())
+        .and_then(Value::as_object);
+    let map_iter_proto = create_dict_proto(vm, iterator_proto.or(object_proto));
     root(vm, map_iter_proto);
-    let set_iter_proto = create_dict_proto(vm, object_proto);
+    let set_iter_proto = create_dict_proto(vm, iterator_proto.or(object_proto));
     root(vm, set_iter_proto);
     let map_ctor_value = ctor(vm, &mut host, "Map", map_ctor, Some(map_proto));
     vm.root_temp(map_ctor_value);
@@ -900,8 +901,8 @@ fn install_all(vm: &mut Vm) {
         set_iter_proto,
     );
     install_species(vm, &mut host, set_ctor_value, set_proto);
-    install_iter_proto(vm, map_iter_proto, map_iter_next, sym);
-    install_iter_proto(vm, set_iter_proto, set_iter_next, sym);
+    install_iter_proto(vm, map_iter_proto, map_iter_next, "Map Iterator");
+    install_iter_proto(vm, set_iter_proto, set_iter_next, "Set Iterator");
     add_named_method(vm, map_proto, "getOrInsert", map_get_or_insert, 2);
     add_named_method(vm, map_proto, "getOrInsertComputed", map_get_or_insert_computed, 2);
     method(vm, &mut host, map_ctor_value, "groupBy", map_group_by);

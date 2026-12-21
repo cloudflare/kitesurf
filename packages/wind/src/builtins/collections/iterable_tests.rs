@@ -89,3 +89,48 @@ fn weak_constructors_use_proto_methods_and_descriptors_are_fixed() {
         assert_eq!(&eval_fresh_text(script), expected, "{script}");
     }
 }
+
+#[test]
+fn collection_and_array_iterator_prototypes_have_tags_and_ancestry() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"(function(){function d(o){var x=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(o),Symbol.toStringTag);return [x.value,x.writable,x.enumerable,x.configurable].join('|')}return [d([].values()),d(new Map().entries()),d(new Set().values())].join(';')})()"#,
+            "Array Iterator|false|false|true;Map Iterator|false|false|true;Set Iterator|false|false|true",
+        ),
+        (
+            r#"[Object.getPrototypeOf([].values())[Symbol.toStringTag], Object.getPrototypeOf(new Map().entries())[Symbol.toStringTag], Object.getPrototypeOf(new Set().values())[Symbol.toStringTag]].join('|')"#,
+            "Array Iterator|Map Iterator|Set Iterator",
+        ),
+        (
+            r#"[Object.getPrototypeOf(Object.getPrototypeOf([].values()))===Iterator.prototype, Object.getPrototypeOf(Object.getPrototypeOf(new Map().entries()))===Iterator.prototype, Object.getPrototypeOf(Object.getPrototypeOf(new Set().values()))===Iterator.prototype].join('|')"#,
+            "true|true|true",
+        ),
+        (
+            r#"[Object.prototype.toString.call([].values()), Object.prototype.toString.call(new Map().entries()), Object.prototype.toString.call(new Set().values())].join('|')"#,
+            "[object Array Iterator]|[object Map Iterator]|[object Set Iterator]",
+        ),
+        (
+            r#"(function(){var a=Object.getPrototypeOf([].values());Object.defineProperty(a,Symbol.toStringTag,{configurable:true,value:null});var r1=Object.prototype.toString.call([].values());delete a[Symbol.toStringTag];return r1+'|'+Object.prototype.toString.call([].values())})()"#,
+            "[object Object]|[object Iterator]",
+        ),
+        (
+            r#"(function(){var m=Object.getPrototypeOf(new Map().entries());Object.defineProperty(m,Symbol.toStringTag,{configurable:true,get:function(){return new String('x')}});var r1=Object.prototype.toString.call(new Map().entries());delete m[Symbol.toStringTag];return r1+'|'+Object.prototype.toString.call(new Map().entries())})()"#,
+            "[object Object]|[object Iterator]",
+        ),
+        (
+            r#"(function(){var m=Object.getPrototypeOf(new Map().entries()),s=Object.getPrototypeOf(new Set().values());return [Reflect.ownKeys(m).map(String).join(','),Reflect.ownKeys(s).map(String).join(','),typeof m[Symbol.iterator],m[Symbol.iterator]()===m,typeof s[Symbol.iterator],s[Symbol.iterator]()===s].join('|')})()"#,
+            "next,Symbol(Symbol.toStringTag)|next,Symbol(Symbol.toStringTag)|function|true|function|true",
+        ),
+        (
+            r#"(function(){var it=[1,2].values(),out=[];for(var v of it)out.push(v);return [out.join(','),[...new Map([[1,2]]).entries()][0].join(':'),[...new Set([3])].join('')].join('|')})()"#,
+            "1,2|1:2|3",
+        ),
+        (
+            r#"[[].values()[Symbol.toStringTag], new Map().entries()[Symbol.toStringTag], new Set().values()[Symbol.toStringTag]].join('|')+'|'+[1,2].values().map(function(x){return x*2}).toArray().join(',')"#,
+            "Array Iterator|Map Iterator|Set Iterator|2,4",
+        ),
+    ];
+    for (script, expected) in cases {
+        assert_eq!(&eval_fresh_text(script), expected, "{script}");
+    }
+}
