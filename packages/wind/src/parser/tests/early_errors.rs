@@ -225,6 +225,24 @@ fn let_declaration_across_newline() {
 }
 
 #[test]
+fn for_await_requires_for_of() {
+    for source in [
+        "async function* g() { for await (;;) ; }",
+        "async function* g() { for await (a = 0;;) ; }",
+        "async function g() { for await (a in null) ; }",
+        "function f() { for await (;;) ; }",
+    ] {
+        parse_err(source);
+    }
+    for source in [
+        "async function* g() { for await (const x of y) {} }",
+        "async function* g() { for await (a of []) ; }",
+    ] {
+        parse_ok(source);
+    }
+}
+
+#[test]
 fn deep_nesting_returns_syntax_error_without_overflow() {
     let parens = format!("{}1{}", "(".repeat(1000), ")".repeat(1000));
     assert!(parse_program(&parens, false).is_err());

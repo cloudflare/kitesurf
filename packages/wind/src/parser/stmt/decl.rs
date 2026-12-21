@@ -7,7 +7,8 @@
 use smallvec::SmallVec;
 
 use super::super::ast::{
-    ForHead, ForInit, FunctionAst, FnId, PatKind, Range, StmtId, StmtKind, VarDeclarator, VarKind,
+    ExprKind, ForHead, ForInit, FunctionAst, FnId, PatKind, Range, StmtId, StmtKind, VarDeclarator,
+    VarKind,
 };
 use super::super::lexer::{Kw, Punct, Token, TokenKind};
 use super::super::pattern::BoundName;
@@ -318,7 +319,15 @@ impl Parser<'_> {
         };
         self.expect_punct(Punct::LParen)?;
         match self.cur.kind {
-            TokenKind::Punct(Punct::Semicolon) => self.finish_for_classic(start, ForInit::None),
+            TokenKind::Punct(Punct::Semicolon) => {
+                if is_await {
+                    return Err(JsError::syntax(
+                        "for-await can only be used with for-of loops",
+                        self.cur.span,
+                    ));
+                }
+                self.finish_for_classic(start, ForInit::None)
+            }
             TokenKind::Keyword(Kw::Var | Kw::Const) => self.parse_for_var_head(start, is_await),
             TokenKind::Ident { .. } => {
                 let declaration = if self.at_contextual("using") {
@@ -450,6 +459,16 @@ impl Parser<'_> {
                 .push_stmt(StmtKind::ForIn { left, right, body }, Span::new(start, end)));
         }
         if self.at_contextual("of") {
+            let of_span = self.cur.span;
+            if !is_await
+                && matches!(self.arena.expr(expr).kind, ExprKind::Identifier(_))
+                && self.slice(self.arena.expr(expr).span) == "async"
+            {
+                return Err(JsError::syntax(
+                    "The left-hand side of a for-of loop may not be 'async'",
+                    of_span,
+                ));
+            }
             self.bump()?;
             let left = ForHead::Expr(expr);
             self.check_for_in_of_target(&left)?;

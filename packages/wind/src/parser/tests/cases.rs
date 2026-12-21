@@ -158,6 +158,21 @@ fn arrow_body_in_for_head() {
 }
 
 #[test]
+fn for_of_async_head_early_error() {
+    for source in ["for (async of [1]);", "var async; for (async of [1]) {}"] {
+        parse_err(source);
+    }
+    for source in [
+        "var async; for ((async) of [1]);",
+        "var async; for (async in { a: 1 });",
+        r"var async; for (\u0061sync of [1]);",
+        "for (async of => 1;;) break;",
+    ] {
+        parse_ok(source);
+    }
+}
+
+#[test]
 fn optional_chaining_and_member_forms() {
     parse_ok("a?.b?.[c]?.(d);");
     parse_ok("a?.b?.c;");
