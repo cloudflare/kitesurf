@@ -1375,6 +1375,10 @@ impl WaveDoc {
                 _ => {}
             }
         }
+        // A demand asks only whether any or all characters are covered, and every element makes
+        // one, so each of them would otherwise read the whole text of the page again.
+        let mut seen = FxHashSet::default();
+        active_text.retain(|ch| seen.insert(ch));
         for (families, style, weight, load_all) in demands {
             self.demand_families_in_order(&families, style, weight, &active_text, load_all);
         }
