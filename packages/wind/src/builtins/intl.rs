@@ -4,9 +4,9 @@
 
 //! ECMA-402 `Intl` namespace, locale identifiers, and `Intl.Locale`.
 
-#[rustfmt::skip] mod date_time_format;
-#[rustfmt::skip] mod misc;
-#[rustfmt::skip] mod number_format;
+mod date_time_format;
+mod misc;
+mod number_format;
 
 use crate::atom::Atom;
 use crate::builtins::object::{add_accessor, add_method, define_data, own_entry};
