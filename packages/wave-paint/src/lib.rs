@@ -278,6 +278,12 @@ pub trait PaintResourceProvider {
     fn measure_form_text(&self, _node: NodeId, _text: &str, _font_size_px: f32) -> Option<f32> {
         None
     }
+
+    /// Element whose style node-less text in `box_id`, such as an outside list marker, inherits:
+    /// the DOM node of `box_id` or else of its nearest box ancestor that has one.
+    fn generated_text_origin(&self, _box_id: wave_layout::BoxId) -> Option<NodeId> {
+        None
+    }
 }
 
 /// Direct paint sink bypassing `anyrender` translation layers.
@@ -3184,6 +3190,43 @@ mod tests {
         assert!(
             sink.glyph_colors.iter().any(|color| color.0[3] == 128),
             "text must not double-apply ancestor opacity: {:?}",
+            sink.glyph_colors
+        );
+    }
+
+    #[test]
+    fn generated_text_paints_with_the_inherited_text_fill() {
+        struct OriginProvider(NodeId);
+        impl PaintResourceProvider for OriginProvider {
+            fn generated_text_origin(&self, _box_id: wave_layout::BoxId) -> Option<NodeId> {
+                Some(self.0)
+            }
+        }
+        let (doc, layout) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}\
+             :root{color:rgb(255,0,0);-webkit-text-fill-color:rgb(0,255,0)}\
+             #gen::before{content:'x'} li span{visibility:hidden}</style></head><body>\
+             <div id='gen'></div><ol><li id='item'><span>a</span></li></ol></body></html>",
+        );
+        let item = doc.query_selector(doc.root(), "#item").unwrap().unwrap();
+        let mut builder = DisplayListBuilder::new();
+        let mut sink = RecordingSink::default();
+        builder.paint_document_with_resources(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut sink,
+            Some(&OriginProvider(item)),
+        );
+        assert!(
+            sink.glyph_colors.len() >= 2,
+            "::before and marker runs: {:?}",
+            sink.glyph_colors
+        );
+        assert!(
+            sink.glyph_colors.iter().all(|color| color.0 == green()),
+            "node-less text must take the fill, not color or black: {:?}",
             sink.glyph_colors
         );
     }

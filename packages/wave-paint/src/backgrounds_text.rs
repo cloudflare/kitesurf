@@ -9,7 +9,7 @@ use crate::effects_replaced::{pop_effects, push_effects, EffectLayerSpec};
 use crate::style_extract::{
     absolute_to_rgba8, border_radii, computed_border_widths, extract_background_clip_text_layers,
     extract_background_layers_with_viewport, extract_border_spec, extract_text_decoration,
-    extract_text_shadows, resolve_element_node, text_run_font,
+    extract_text_shadows, resolve_color, resolve_element_node, text_run_font,
 };
 use crate::{
     BlendModeKind, ClipShape, FilterOp, GlyphRunStyle, GradientSpace, GradientStop, PaintGlyph,
@@ -727,7 +727,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
         }
         for item in items {
             if matches!(item, LineItem::TextRun { .. }) {
-                if let Some(style) = resolve_text_run_style(ctx, item) {
+                if let Some(style) = resolve_text_run_style(ctx, frag.box_id, item) {
                     let effects = text_run_effects(ctx, items, line, item);
                     paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
                         paint_text_run(
@@ -1110,8 +1110,31 @@ fn fallback_decorations(decoration: Option<TextDecorationSpec>) -> DecorationLis
     decorations
 }
 
+fn generated_text_fill(cv: &style::properties::ComputedValues) -> Rgba8 {
+    let text = cv.get_inherited_text();
+    resolve_color(&text._webkit_text_fill_color, &text.color)
+}
+
+fn glyph_run_style(
+    ctx: &LinePaintContext<'_>,
+    element: NodeId,
+    (weight, font_style, stretch): (f32, FontStyle, f32),
+) -> GlyphRunStyle {
+    let italic = font_style != FontStyle::Normal;
+    let synthetic_oblique = italic
+        && ctx.provider.is_some_and(|provider| {
+            provider.synthetic_oblique(element, weight, font_style, stretch)
+        });
+    GlyphRunStyle {
+        weight,
+        italic,
+        synthetic_oblique,
+    }
+}
+
 fn resolve_text_run_style(
     ctx: &LinePaintContext<'_>,
+    box_id: wave_layout::BoxId,
     item: &LineItem,
 ) -> Option<ResolvedTextRunStyle> {
     let fallback = |decorations| ResolvedTextRunStyle {
@@ -1141,36 +1164,44 @@ fn resolve_text_run_style(
         return None;
     }
     let Some(node) = node_id.or(ctx.frag_node) else {
-        return Some(fallback(fallback_decorations(ctx.decoration)));
+        let mut style = fallback(fallback_decorations(ctx.decoration));
+        // An outside marker's box has no element either. It shares its list item's
+        // glyphs and fill, but decorations do not reach out-of-flow boxes.
+        let origin = ctx
+            .provider
+            .and_then(|provider| provider.generated_text_origin(box_id));
+        let inherited = origin.and_then(|element| {
+            doc.with_computed_style(element, |cv| {
+                (element, generated_text_fill(cv), text_run_font(cv))
+            })
+        });
+        if let Some((element, fill, font)) = inherited {
+            style.color = fill;
+            style.glyph_style = glyph_run_style(ctx, element, font);
+        }
+        return Some(style);
     };
     let Some(element) = resolve_element_node(doc, node) else {
         return Some(fallback(fallback_decorations(ctx.decoration)));
     };
-    let Some((visible, color, shadows, (weight, font_style, stretch))) =
-        doc.with_computed_style(element, |cv| {
-            (
-                matches!(
-                    cv.get_inherited_box().visibility,
-                    style::values::computed::Visibility::Visible
-                ),
-                absolute_to_rgba8(&cv.get_inherited_text().color),
-                extract_text_shadows(cv),
-                text_run_font(cv),
-            )
-        })
-    else {
+    let Some((visible, color, shadows, font)) = doc.with_computed_style(element, |cv| {
+        (
+            matches!(
+                cv.get_inherited_box().visibility,
+                style::values::computed::Visibility::Visible
+            ),
+            if node_id.is_none() {
+                generated_text_fill(cv)
+            } else {
+                absolute_to_rgba8(&cv.get_inherited_text().color)
+            },
+            extract_text_shadows(cv),
+            text_run_font(cv),
+        )
+    }) else {
         return Some(fallback(fallback_decorations(ctx.decoration)));
     };
-    let italic = font_style != FontStyle::Normal;
-    let synthetic_oblique = italic
-        && ctx.provider.is_some_and(|provider| {
-            provider.synthetic_oblique(element, weight, font_style, stretch)
-        });
-    let glyph_style = GlyphRunStyle {
-        weight,
-        italic,
-        synthetic_oblique,
-    };
+    let glyph_style = glyph_run_style(ctx, element, font);
     if !visible {
         return None;
     }
@@ -1260,15 +1291,11 @@ fn text_clip_background(
     line: &LineBox,
     item: &LineItem,
 ) -> Option<TextClipBackground> {
-    let LineItem::TextRun {
-        node_id: Some(node),
-        ..
-    } = item
-    else {
+    let LineItem::TextRun { node_id, .. } = item else {
         return None;
     };
     let doc = ctx.doc?;
-    let element = resolve_element_node(doc, *node)?;
+    let element = resolve_element_node(doc, node_id.or(ctx.frag_node)?)?;
     let (border_rect, padding_rect, content_rect, border, padding) =
         if ctx.frag_node == Some(element) && frag.node_id == Some(element) {
             let border_rect = PhysicalRect {
@@ -2537,10 +2564,16 @@ mod tests {
         assert!(sink.fills.is_empty());
     }
 
+    struct OriginProvider(NodeId);
+    impl crate::PaintResourceProvider for OriginProvider {
+        fn generated_text_origin(&self, _box_id: BoxId) -> Option<NodeId> { Some(self.0) }
+    }
+
     #[test]
     fn generated_text_inherits_the_line_owners_glyph_style() {
         let (doc, heading) = styled_doc(
-            "<!doctype html><h3 style='font-weight:700;font-style:italic'>Title</h3>", "h3",
+            "<!doctype html><h3 style='font-weight:700;font-style:italic;text-decoration:underline;\
+             color:red;-webkit-text-fill-color:rgb(0,128,0)'>Title</h3>", "h3",
         );
         let mut run = text_run(0, 0, 1, 1, false);
         if let LineItem::TextRun { node_id, .. } = &mut run { *node_id = None; }
@@ -2549,11 +2582,19 @@ mod tests {
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
         };
-        let style = super::resolve_text_run_style(&ctx, &run).expect("visible generated text");
+        let box_id = fragment(FragmentPayload::None).box_id;
+        let style = super::resolve_text_run_style(&ctx, box_id, &run).expect("visible generated text");
         assert_close(style.glyph_style.weight, 700.0);
         assert!(style.glyph_style.italic);
+        let provider = OriginProvider(heading);
+        ctx.provider = Some(&provider);
+        ctx.frag_node = None;
+        let style = super::resolve_text_run_style(&ctx, box_id, &run).expect("visible marker");
+        assert_close(style.glyph_style.weight, 700.0);
+        assert_eq!(style.color, Rgba8::new(0, 128, 0, 255));
+        assert!(style.decorations.is_empty());
         ctx.fragment_hidden = true;
-        assert!(super::resolve_text_run_style(&ctx, &run).is_none());
+        assert!(super::resolve_text_run_style(&ctx, box_id, &run).is_none());
     }
 
     #[test]
