@@ -1840,7 +1840,9 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let mut data = unsafe { element.ensure_data() };
         recalc_style_at(self, context, element, &mut data, note_child);
         let bits = data.damage.bits();
-        let layout_changed = !had_style || (bits & !ServoRestyleDamage::REPAINT.bits()) != 0;
+        let layout_changed =
+            !had_style || (bits & !ServoRestyleDamage::RECALCULATE_OVERFLOW.bits()) != 0;
+        let overflow_changed = !layout_changed && (bits & !ServoRestyleDamage::REPAINT.bits()) != 0;
         let primary = data.styles.get_primary();
         let new_display = primary.map(|style| *style.get_box().get_display());
         let new_position = primary.map(|style| *style.get_box().get_position());
@@ -1882,6 +1884,10 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         if layout_changed {
             RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(node_id));
             RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(true));
+        } else if overflow_changed {
+            // Overflow-only damage (transform, filter, shadow) keeps boxes but the
+            // fragment style must still sync through incremental layout.
+            RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(node_id));
         }
         if construct_changed {
             RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(true));
@@ -2252,11 +2258,14 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         }
     }
     let restyled = RESTYLED_LAYOUT_DIRTY.with(|dirty| std::mem::take(&mut *dirty.borrow_mut()));
+    let had_restyled = !restyled.is_empty();
     for id in restyled {
         doc.mark_layout_dirty(id);
     }
     let any_layout = RESTYLE_LAYOUT_CHANGED.with(|flag| flag.replace(false));
-    if should_traverse && !preserve_damage && !any_layout {
+    // Overflow-only restyles keep layout dirty so wave-layout syncs the fragment style;
+    // clearing here would drop that sync before layout runs.
+    if should_traverse && !preserve_damage && !any_layout && !had_restyled {
         doc.clear_all_layout_dirty();
     }
     let any_construct = RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.replace(false));

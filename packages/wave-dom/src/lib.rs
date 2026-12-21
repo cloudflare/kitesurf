@@ -5126,9 +5126,32 @@ impl Document {
             .attrs
             .len()
             .saturating_add(self.attr_pool.classes.len());
-        if text_bytes > live.saturating_mul(512) || pool_slots > live.saturating_mul(16) {
+        let pool_heavy = pool_slots > live.saturating_mul(16);
+        let text_heavy = text_bytes > live.saturating_mul(512) && self.dead_text_exceeds_live();
+        if pool_heavy || text_heavy {
             self.compact_pools();
         }
+    }
+
+    /// Whether dead text bytes outnumber live text bytes in the text arena.
+    fn dead_text_exceeds_live(&self) -> bool {
+        let mut live = 0usize;
+        let count = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+        for index in 0..count {
+            let Some(links) = self.nodes.get(index) else {
+                continue;
+            };
+            if !matches!(links.kind, NodeKind::Text | NodeKind::Comment)
+                || links.payload_idx == NO_PAYLOAD
+            {
+                continue;
+            }
+            if let Some(span) = self.text_spans.get(links.payload_idx) {
+                live = live.saturating_add(span.len as usize);
+            }
+        }
+        let total = self.text_buf.total_bytes();
+        total.saturating_sub(live) > live
     }
 
     /// Rebuild text, attribute, class, and string pools from live nodes only.
