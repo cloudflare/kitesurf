@@ -1161,10 +1161,10 @@ mod inner {
         let inline_style = if mode.is_vertical() { style.height } else { style.width };
         let min_inline = if mode.is_vertical() { style.min_height } else { style.min_width };
         let max_inline = if mode.is_vertical() { style.max_height } else { style.max_width };
-        let explicit = bound_content(inline_style, basis, pb_inline, style.box_sizing);
+        let explicit = if inline_style.has_percentage() { None } else { bound_content(inline_style, basis, pb_inline, style.box_sizing) };
         let (mut min, mut max) = match explicit { Some(width) => (width, width), None => (accum.min, accum.max.max(accum.min)) };
-        let min_w = bound_content(min_inline, basis, pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
-        let max_w = bound_content(max_inline, basis, pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
+        let min_w = if min_inline.has_percentage() { 0.0 } else { bound_content(min_inline, basis, pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0) };
+        let max_w = if max_inline.has_percentage() { f32::INFINITY } else { bound_content(max_inline, basis, pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w) };
         min = min.max(min_w).min(max_w).max(0.0);
         max = max.max(min).max(min_w).min(max_w).max(min);
         IntrinsicSizes { min_content: min, max_content: max }

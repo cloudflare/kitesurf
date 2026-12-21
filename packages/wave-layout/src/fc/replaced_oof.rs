@@ -154,8 +154,10 @@ pub fn measure_replaced(
     } else {
         w
     };
+    // Inline replaced percentages resolve against the containing block, not min-content.
     let cyclic_percent = space.pct_inline.is_none()
         && !meta.is_form_control
+        && !crate::box_tree::is_inline_level_box(BoxKind::Replaced, style.display)
         && has_percent_inline_size(style, space.writing_mode);
     IntrinsicSizes {
         min_content: if cyclic_percent { 0.0 } else { inline },
