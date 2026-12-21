@@ -104,14 +104,15 @@ fn a_box_that_stops_being_sticky_gives_its_pin_back() {
 #[test]
 fn layout_resolves_and_clears_relative_percentage_insets() {
     let dom = departure_dom();
+    let cb = dom.query_selector("#cb").unwrap() as u32;
     let rel = dom.query_selector("#rel").unwrap() as u32;
-    let shifted = head_y(&dom, rel);
+    let shifted = head_y(&dom, rel) - head_y(&dom, cb);
     assert_eq!(shifted, 100.0, "relative percentage inset resolved twice");
 
     dom.set_attribute(rel, "style", "top: auto");
     dom.resolve_layout();
     assert_eq!(
-        head_y(&dom, rel),
+        head_y(&dom, rel) - head_y(&dom, cb),
         0.0,
         "top:auto should clear the relative percentage shift"
     );

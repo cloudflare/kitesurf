@@ -99,17 +99,34 @@ fn multi_doc_font_marker_clearing_is_doc_scoped() {
         !doc2.has_pending_font_invalidation(),
         "failed delivery must not upgrade doc 2"
     );
-    let resolve = |doc: &WaveDoc| {
+    let resolve = |doc: &WaveDoc, families: &[&str]| {
         doc.text.fonts.resolve(
-            &["repro-f8-fam"],
+            families,
             GenericFamily::Serif,
             400.0,
             FontStyle::Normal,
             None,
         )
     };
-    assert!(resolve(&doc1).is_some(), "doc 1 resolves its face");
-    assert!(resolve(&doc2).is_none(), "doc 2 must not see doc 1's face");
+    let fallback = resolve(&doc2, &["__ks_absent_font_family__"]);
+    assert!(
+        resolve(&doc1, &["repro-f8-fam"]) != fallback,
+        "doc 1 resolves its author face, not the generic fallback"
+    );
+    assert_eq!(
+        resolve(&doc2, &["repro-f8-fam"]),
+        fallback,
+        "doc 2 must not see doc 1's face"
+    );
+    assert!(
+        !doc2
+            .text
+            .fonts
+            .families_summary()
+            .iter()
+            .any(|summary| summary.name.eq_ignore_ascii_case("repro-f8-fam")),
+        "doc 2 must not register doc 1's family"
+    );
     assert!(
         doc2.pending_font_faces
             .iter()

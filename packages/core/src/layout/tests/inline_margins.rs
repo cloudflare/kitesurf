@@ -388,8 +388,9 @@ fn percentage_inline_margin_resolves_against_content_box_width() {
     assert_eq!(lines.len(), 1);
     let spans = &lines[0];
     // 10% of 200px content-box width = 20px (not 30px from 300px border-box width).
+    // Line items store border-box x: 50px padding + 20px margin.
     assert!(
-        (spans[0].x - 20.0).abs() < 0.5,
+        (spans[0].x - 50.0 - 20.0).abs() < 0.5,
         "expected 20px margin from content box width, got {spans:?}"
     );
 }

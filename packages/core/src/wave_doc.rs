@@ -380,7 +380,10 @@ impl WaveDoc {
 
     /// Store the terminal cell rounding grid.
     pub fn set_round_grid(&mut self, cw: f32, ch: f32) {
-        self.round_grid = Some((cw, ch));
+        let ok = |v: f32| v.is_finite() && v >= 1.0;
+        let grid = (ok(cw) && ok(ch)).then_some((cw, ch));
+        self.round_grid = grid;
+        self.layout.set_round_grid(grid);
     }
 
     /// Drain settled resource deliveries into the document.
@@ -552,6 +555,7 @@ impl WaveDoc {
         self.dom.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT);
         self.layout.release_scratch();
         self.layout_only();
+        self.settle_container_queries(now);
         self.last_resolve_had_construct_damage = true;
         self.last_resolve_layout_changed = true;
     }

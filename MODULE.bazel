@@ -136,14 +136,6 @@ cargo_workspaces.patched(
         "anyrender-0.16.0": "ead7ef659da41a3b57213b8600e3761ab8f92a009111e1178702ce8671d812fe",
         "anyrender_vello_cpu-0.20.0":
             "fd9b8ee302a2072fddb9c45ffc891e9acf1fae75dab4734c4a4b4f4cb4b6ff0f",
-        "blitz-dom-0.3.0-beta.7":
-            "6ea79505496cf8419bf0e6709dbc7fc6a937d8740f432bb0f6f861e09cda4182",
-        "blitz-html-0.3.0-beta.7":
-            "87cd3cd98dcd00d8361dbd4880d216ac5a762e0f6fd1dbce1d037448984226ef",
-        "blitz-paint-0.3.0-beta.7":
-            "3e2899b9d1f52a9e96654b14b81a7ccef6cd8ba7a7d2b1e878ca1d8ca5bcb324",
-        "blitz-traits-0.3.0-beta.7":
-            "b07bc550cfc2fd2adfef0099f5b9d2e188337ae94b3ad0ef479d5e868020223c",
         "boa_ast-0.22.0": "9221b0a090572b4a118b46c5874c0781fe4bc9546b85f0a615b8bfb609ca4ed7",
         "boa_engine-0.22.0": "5d6aaf7fdc4299df68adb67e1a5440a51d34630a1f5271b9698fd74bc97b60d9",
         "boa_gc-0.22.0": "af82119558ab1002d1978c8459b53a3ebb506177d29a3aca37c07c1777b1d966",
@@ -153,15 +145,10 @@ cargo_workspaces.patched(
         "cssparser-0.38.0": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
         "html5ever-0.40.1": "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
         "jpeg-encoder-0.7.0": "0b0b36cbb4e6704f12f5b5d7b01dac593982c6550859ebd5a66fb15c9ea27fd5",
-        "parley-0.14.0": "61c998861be0826caf644770d2c2471af7c8167d39094dc863fa02e46de7ae73",
-        "parley_engine-0.14.0": "69dd62a75f25b47df7b5eebb57206a701b92b253b99500169b7aa9c7480d06b9",
         "ratatui-image-8.1.1": "3ecc67e9f7d0ac69e0f712f58b1a9d5a04d8daeeb3628f4d6b67580abb88b7cb",
         "selectors-0.43.0": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
         "string_cache-0.11.0": "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6",
         "stylo-0.25.0": "3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3",
-        "stylo_taffy-0.3.0-beta.7":
-            "5dd6b776d102f11412332558d977f16ee2fd212f5d1c98a597ffebb5e550f25d",
-        "taffy-0.16.1": "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b",
         "usvg-0.51.0": "df9fda038c83cfdaa2e872e0ca3256df6e5c31961285e316e642520c66d72074",
         "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
         "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
@@ -337,23 +324,6 @@ rust_library(
     crate = "vello_cpu",
     repositories = ["crates"],
 )
-crate.annotation(
-    additive_build_file_content = """
-rust_library(
-    name = "slotmap_std",
-    crate_features = ["std"],
-    crate_name = "slotmap",
-    crate_root = "src/lib.rs",
-    deps = existing_rule("slotmap")["deps"],
-    edition = existing_rule("slotmap")["edition"],
-    rustc_env_files = [":cargo_toml_env_vars"],
-    srcs = glob(["src/**/*.rs"]),
-    tags = ["manual"],
-)
-""",
-    crate = "slotmap",
-    repositories = ["crates"],
-)
 use_repo(
     crate,
     "crates",
@@ -370,8 +340,6 @@ use_repo(
     "crates_hotpath__hotpath-macros-0.34.0",
     "crates__boa_gc-0.22.0",
     "crates__boa_interner-0.22.0",
-    "crates__slotmap-1.1.1",
-    "crates__taffy-0.16.1",
     "crates__vello_common-0.5.0",
     "crates__vello_cpu-0.5.0",
 )
