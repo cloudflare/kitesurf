@@ -64,15 +64,7 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
         vm.root_temp(message);
         let _ = crate::builtins::object::define_data(vm, id, atom, message, HIDDEN);
     }
-    let stack_atom = vm.atoms.intern("stack");
-    let stack_text = if error.message.is_empty() {
-        label.to_owned()
-    } else {
-        format!("{label}: {}", error.message)
-    };
-    let stack = Value::from_string(vm.heap.strings.intern_str(&stack_text));
-    vm.root_temp(stack);
-    let _ = crate::builtins::object::define_data(vm, id, stack_atom, stack, HIDDEN);
+    crate::builtins::error::stack::capture(vm, id);
     vm.exit_roots(base);
     value
 }

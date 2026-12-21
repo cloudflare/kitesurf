@@ -130,7 +130,9 @@ pub fn install_bootstrap_realm(
     host: &mut dyn HostHooks<Vm>,
 ) -> Result<Intrinsics, JsError> {
     let intrinsics = super::bootstrap::install(vm, host)?;
-    Ok(install_all(vm, host, intrinsics))
+    let intrinsics = install_all(vm, host, intrinsics);
+    vm.chunks.mark_builtins();
+    Ok(intrinsics)
 }
 
 /// Installs all extended builtin namespaces on top of the bootstrap realm.

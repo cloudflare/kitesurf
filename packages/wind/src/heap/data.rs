@@ -4,6 +4,8 @@
 
 //! Kind-specific payload structs owned by the heap's typed arenas.
 
+use smallvec::SmallVec;
+
 use crate::value::{ChunkId, ObjectId, StringId, UpvalId, Value};
 
 /// Dynamic symbol payload.
@@ -186,4 +188,13 @@ pub struct GeneratorData {
     pub saved: Vec<Value>,
     /// Upvalues captured by the frame, paired with their register offsets.
     pub saved_upvalues: Vec<(u16, UpvalId)>,
+}
+
+/// Stack of an error object: compact until something reads it, since most are never read.
+#[derive(Clone, Debug)]
+pub enum StackTraceData {
+    /// Chunks of the frames that were running at construction, innermost first.
+    Frames(SmallVec<[ChunkId; 8]>),
+    /// Text rendered by the first read.
+    Text(StringId),
 }
