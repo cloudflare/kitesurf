@@ -192,35 +192,23 @@ fn prepare_module(
     ))
 }
 
-const DEFAULT_NAME_HELPER: &str = "$ks_default_name";
 const IMMUTABLE_ASSIGN_HELPER: &str = "$ks_immutable_assign";
 
 fn ensure_helpers(vm: &mut Vm) -> Res<()> {
-    let helpers = [
-        (
-            DEFAULT_NAME_HELPER,
-            "(function(o,n){if(typeof o==='function'&&Object.getOwnPropertyDescriptor(o,'name')===undefined){Object.defineProperty(o,'name',{value:n,configurable:true});}return o;})",
-        ),
-        (
-            IMMUTABLE_ASSIGN_HELPER,
-            "(function(){throw new TypeError('Assignment to constant variable');})",
-        ),
-    ];
-    for (name, source) in helpers {
-        let atom = vm.atoms.intern(name);
-        if vm.global_binding(atom).is_some() {
-            continue;
-        }
-        let program = parse_script(source, &mut vm.atoms, true)?;
-        let chunk = {
-            let heap = &mut vm.heap;
-            let atoms = &mut vm.atoms;
-            crate::compiler::compile_script(&program, heap, atoms, &mut vm.chunks, true)?
-        };
-        let value = vm.execute_chunk(chunk, Value::UNDEFINED, &[], &mut crate::DefaultHost)?;
-        vm.heap.keep_alive_until_job_end(value);
-        vm.declare_global(atom, value, true);
+    let atom = vm.atoms.intern(IMMUTABLE_ASSIGN_HELPER);
+    if vm.global_binding(atom).is_some() {
+        return Ok(());
     }
+    let source = "(function(){throw new TypeError('Assignment to constant variable');})";
+    let program = parse_script(source, &mut vm.atoms, true)?;
+    let chunk = {
+        let heap = &mut vm.heap;
+        let atoms = &mut vm.atoms;
+        crate::compiler::compile_script(&program, heap, atoms, &mut vm.chunks, true)?
+    };
+    let value = vm.execute_chunk(chunk, Value::UNDEFINED, &[], &mut crate::DefaultHost)?;
+    vm.heap.keep_alive_until_job_end(value);
+    vm.declare_global(atom, value, true);
     Ok(())
 }
 

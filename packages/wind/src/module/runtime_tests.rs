@@ -469,3 +469,77 @@ fn default_exports_keep_explicit_and_static_names() {
     let want: Vec<&str> = cases.iter().map(|case| case.1).collect();
     assert_eq!(got, want);
 }
+
+fn hoisted_default(
+    rt: &mut ModuleRuntime,
+    r: &mut Realm,
+    l: &mut Loader,
+    index: usize,
+    decl: &str,
+    probe: &str,
+) -> String {
+    let url = format!("hoisted{index}");
+    let text = format!(
+        "import d from './{url}'; globalThis.out = 'not run'; let early;\
+        try {{ early = String({probe}); }} catch (e) {{ early = 'error ' + e; }}\n\
+        export default {decl}\n\
+        import('./{url}').then((ns) => {{ out = early + '|' + (ns.default === d); }},\
+        (e) => {{ out = 'error ' + e; }});"
+    );
+    l.source(&url, &text);
+    load_typed(rt, r, l, &url, None);
+    eval_text(r, "out")
+}
+
+#[test]
+fn hoisted_default_functions_are_named_before_evaluation() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let cases = [
+        (
+            "function () { return 7; }",
+            "d.name + ':' + d()",
+            "default:7|true",
+        ),
+        (
+            "function* () { yield 8; }",
+            "d.name + ':' + d().next().value",
+            "default:8|true",
+        ),
+        (
+            "async function () {}",
+            "d.name + ':' + (d() instanceof Promise)",
+            "default:true|true",
+        ),
+        (
+            "async function* () {}",
+            "d.name + ':' + typeof d().next",
+            "default:function|true",
+        ),
+        (
+            "function fName() { return 7; }",
+            "d.name + ':' + d()",
+            "fName:7|true",
+        ),
+        (
+            "function* gName() {}",
+            "d.name + ':' + typeof d",
+            "gName:function|true",
+        ),
+        (
+            "async function aName() {}",
+            "d.name + ':' + typeof d",
+            "aName:function|true",
+        ),
+        (
+            "async function* agName() {}",
+            "d.name + ':' + typeof d",
+            "agName:function|true",
+        ),
+    ];
+    let mut got = Vec::new();
+    for (index, (decl, probe, _)) in cases.iter().enumerate() {
+        got.push(hoisted_default(&mut rt, &mut r, &mut l, index, decl, probe));
+    }
+    let want: Vec<&str> = cases.iter().map(|case| case.2).collect();
+    assert_eq!(got, want);
+}
