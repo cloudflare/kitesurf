@@ -19,7 +19,19 @@ const BLOCKED_GLOBAL_NAMES = new Set([
   "self",
 ]);
 
-// Mirror classic top-level declarations onto window so Boa inserts share the page global.
+// An inserted script runs on a separate global. Its var writes, including later writes
+// from closures, must reach the same window properties that parser scripts read.
+function bindWindowVars(names: readonly string[]): string {
+  const head = predeclareVarsHead(names, "window");
+  const aliases =
+    `${JSON.stringify(names)}.forEach(function (name) {` +
+    "if (Object.prototype.hasOwnProperty.call(globalThis, name)) return;" +
+    "Object.defineProperty(globalThis, name, { configurable: true, enumerable: true," +
+    "get: function () { return window[name]; }, set: function (v) { window[name] = v; } });" +
+    "});";
+  return head + aliases;
+}
+
 export function globalizeForBoa(source: string): string {
   const scan = extractTopLevelDecls(source);
   const retainedNames = new Set<string>();
@@ -49,8 +61,7 @@ export function globalizeForBoa(source: string): string {
   const declarationPrelude =
     hoistedVarNames.length === 0
       ? ""
-      : (hasUseStrictDirective(source) ? '"use strict"; ' : "") +
-        predeclareVarsHead(hoistedVarNames, "window");
+      : (hasUseStrictDirective(source) ? '"use strict"; ' : "") + bindWindowVars(hoistedVarNames);
   const hoistedVarNameSet = new Set(hoistedVarNames);
   const declarationNames = scan.names.filter(
     (name) => !hoistedVarNameSet.has(name) && !BLOCKED_GLOBAL_NAMES.has(name),
