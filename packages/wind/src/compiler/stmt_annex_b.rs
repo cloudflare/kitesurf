@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use super::Ctx;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
-use crate::compiler::scope::{collect_block_lexicals, has_annex_b_function};
+use crate::compiler::scope::{analyze_switch_lexicals, collect_block_lexicals, has_annex_b_function};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -156,6 +156,7 @@ impl Compiler<'_> {
             flat.extend(arena.stmt_items(consequent).iter().copied());
         }
         let mut decls = collect_block_lexicals(arena, &flat);
+        analyze_switch_lexicals(arena, &case_items, span.end, &mut decls);
         let exit = if decls.is_empty() {
             None
         } else {

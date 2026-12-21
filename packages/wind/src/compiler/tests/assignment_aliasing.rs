@@ -6,7 +6,7 @@
 
 use super::compile_source;
 use crate::compiler::bytecode::{
-    ChunkArena, ChunkBody, Opcode, decode_a, decode_b, decode_bx, decode_c, decode_op,
+    ChunkArena, ChunkBody, ExtOp, Opcode, decode_a, decode_b, decode_bx, decode_c, decode_op,
 };
 use crate::compiler::instruction_words;
 use crate::value::{ChunkId, Value};
@@ -413,4 +413,63 @@ fn declared_functions_take_the_variable_name() {
             "{body}"
         );
     }
+}
+
+#[test]
+fn switch_declarations_throw_when_their_case_was_skipped() {
+    let run = |body: &str| {
+        let source = format!("((n) => {{ try {{ {body} }} catch (e) {{ return e.name }} }})(1)");
+        crate::eval_fresh(&source).expect("eval")
+    };
+    let cases = [
+        (
+            "switch(n){ case 0: let q; case 1: q; return 'no' }",
+            "ReferenceError",
+        ),
+        (
+            "switch(n){ case 0: let q=1; case 1: q=2; return 'no' }",
+            "ReferenceError",
+        ),
+        (
+            "switch(n){ case 0: class K{} case 1: return new K }",
+            "ReferenceError",
+        ),
+        (
+            "switch(n){ case 0: let q=1; case 1: return (()=>q)() }",
+            "ReferenceError",
+        ),
+        ("switch(n){ case q: let q=1 } return 'no'", "ReferenceError"),
+        ("switch(n){ case 1: let q=3; case 2: return q }", "3"),
+        (
+            "switch(n){ case 1: let q; case 2: return typeof q }",
+            "undefined",
+        ),
+        (
+            "switch(n){ case 0: let q=1; case 1: q: return 'label' }",
+            "label",
+        ),
+        (
+            "switch(n){ case 1: let q=4; return q; case 2: return 0 }",
+            "4",
+        ),
+        (
+            "switch(n){ case 0: function f(){ return 6 } case 1: return f() }",
+            "6",
+        ),
+    ];
+    for (body, expected) in cases {
+        assert_eq!(run(body), expected, "{body}");
+    }
+}
+
+#[test]
+fn switch_declarations_used_in_one_case_are_not_checked() {
+    let source = "function g(n){ switch(n){ case 0: let q=n+1; return q*q; case 1: return 0 } }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let g = body_named(&chunks, &atoms, "g");
+    let checks = g
+        .code
+        .iter()
+        .filter(|&&word| decode_op(word) == Opcode::Ext && decode_a(word) == ExtOp::CheckTdz as u8);
+    assert_eq!(checks.count(), 0, "{:?}", g.code);
 }

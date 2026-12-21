@@ -11,6 +11,7 @@ use super::{BindingKind, LexDecl};
 use crate::atom::Atom;
 use crate::parser::ast::*;
 
+#[derive(Clone)]
 enum RefTracker {
     Small(SmallVec<[(Atom, u32); 16]>),
     Large(FxHashMap<Atom, u32>),
@@ -409,7 +410,58 @@ pub(crate) fn analyze_lexicals(arena: &AstArena, stmts: &[StmtId], decls: &mut [
     }
     for decl in decls.iter_mut() {
         let eligible = decl.kind.is_lexical() && decl.kind != BindingKind::Function;
-        decl.needs_tdz = eligible && scanner.tracker.min_start(decl.atom) < decl.init_pos;
+        decl.needs_tdz |= eligible && scanner.tracker.min_start(decl.atom) < decl.init_pos;
+    }
+}
+
+/// Keeps TDZ checks until the switch ends at `end` for a declaration that a case test or
+/// another case refers to, since either can run when the declaration did not.
+pub(crate) fn analyze_switch_lexicals(
+    arena: &AstArena,
+    cases: &[(ExprId, Range)],
+    end: u32,
+    decls: &mut [LexDecl],
+) {
+    if decls.is_empty() {
+        return;
+    }
+    let unread = RefTracker::new(decls.iter().map(|decl| decl.atom));
+    let scanner = || BodyScanner {
+        arena,
+        tracker: unread.clone(),
+        max_pos: end,
+    };
+    let mut tests = scanner();
+    let mut bodies = Vec::with_capacity(cases.len());
+    for &(test, body) in cases {
+        tests.expr(test);
+        let stmts = arena.stmt_items(body);
+        let Some(&last) = stmts.last() else {
+            continue;
+        };
+        let mut scan = scanner();
+        for &stmt in stmts {
+            scan.stmt(stmt);
+        }
+        bodies.push((arena.stmt(last).span.end, scan.tracker));
+    }
+    for decl in decls.iter_mut() {
+        if !decl.kind.is_lexical() || decl.kind == BindingKind::Function {
+            continue;
+        }
+        // Cases before the declaration are ordinary early references.
+        let later = bodies
+            .iter()
+            .filter(|(body_end, _)| *body_end >= decl.init_pos)
+            .skip(1);
+        let shared = later
+            .map(|(_, tracker)| tracker)
+            .chain([&tests.tracker])
+            .any(|tracker| tracker.min_start(decl.atom) != u32::MAX);
+        if shared {
+            decl.init_pos = end;
+            decl.needs_tdz = true;
+        }
     }
 }
 

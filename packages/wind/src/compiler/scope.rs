@@ -17,7 +17,7 @@ use crate::parser::ast::*;
 
 mod refscan;
 
-pub(crate) use refscan::{analyze_lexicals, analyze_params};
+pub(crate) use refscan::{analyze_lexicals, analyze_params, analyze_switch_lexicals};
 
 /// Bound name with its source span.
 pub(crate) type NameList = SmallVec<[(Atom, Span); 8]>;
