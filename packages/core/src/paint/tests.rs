@@ -39,3 +39,4 @@ mod svg_pattern_fallbacks;
 mod svg_sprite_use;
 mod svg_view_fragment;
 mod svg_zero_viewbox;
+mod untouched_controls;

@@ -1854,6 +1854,8 @@ fn paint_replaced_fallback<S: PaintSink>(
                         | FormControlState::TextArea { .. }
                         | FormControlState::Range { .. }
                         | FormControlState::Select { .. }
+                        | FormControlState::Checkbox { .. }
+                        | FormControlState::Radio { .. }
                 )
             });
             default_state.as_ref()
