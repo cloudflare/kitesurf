@@ -13,10 +13,10 @@ use rustc_hash::{FxHashMap, FxHasher};
 pub use wave_text::bidi_segment::{LineBreakStrictnessMode, OverflowWrap, WordBreak};
 use wave_text::bidi_segment::WhiteSpaceMode;
 use wave_text::fonts::{FontStyle, GenericFamily};
-use crate::counters::CounterStyleKind;
 
 use style::counter_style::CounterStyle;
 use style::properties::ComputedValues;
+use style::Atom;
 use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
 use style::values::computed::length::NonNegativeLengthPercentageOrNormal;
 use style::values::computed::length_percentage::{CalcLengthPercentage, Unpacked};
@@ -317,12 +317,12 @@ pub enum ContentPiece {
     String(String),
     Counter {
         name: String,
-        style: CounterStyleKind,
+        style: Atom,
     },
     Counters {
         name: String,
         separator: String,
-        style: CounterStyleKind,
+        style: Atom,
     },
     OpenQuote,
     CloseQuote,
@@ -1267,27 +1267,6 @@ impl StyleHasher {
         }
     }
 
-    fn counter_style(&mut self, value: CounterStyleKind) {
-        let tag = match value {
-            CounterStyleKind::Decimal => 0,
-            CounterStyleKind::DecimalLeadingZero => 1,
-            CounterStyleKind::LowerRoman => 2,
-            CounterStyleKind::UpperRoman => 3,
-            CounterStyleKind::LowerAlpha => 4,
-            CounterStyleKind::UpperAlpha => 5,
-            CounterStyleKind::Disc => 6,
-            CounterStyleKind::Circle => 7,
-            CounterStyleKind::Square => 8,
-            CounterStyleKind::None => 9,
-            CounterStyleKind::LowerGreek => 10,
-            CounterStyleKind::Armenian => 11,
-            CounterStyleKind::Georgian => 12,
-            CounterStyleKind::DisclosureOpen => 13,
-            CounterStyleKind::DisclosureClosed => 14,
-        };
-        self.u8(tag);
-    }
-
     fn font_style(&mut self, value: FontStyle) {
         match value {
             FontStyle::Normal => self.u8(0),
@@ -1388,7 +1367,7 @@ impl StyleHasher {
             ContentPiece::Counter { name, style } => {
                 self.u8(2);
                 self.str(name);
-                self.counter_style(*style);
+                self.str(style);
             }
             ContentPiece::Counters {
                 name,
@@ -1398,7 +1377,7 @@ impl StyleHasher {
                 self.u8(3);
                 self.str(name);
                 self.str(separator);
-                self.counter_style(*style);
+                self.str(style);
             }
             ContentPiece::OpenQuote => self.u8(4),
             ContentPiece::CloseQuote => self.u8(5),
@@ -2043,12 +2022,12 @@ fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
             ContentItem::String(value) => ContentPiece::String(value.to_string()),
             ContentItem::Counter(name, style) => ContentPiece::Counter {
                 name: name.0.to_string(),
-                style: counter_style_kind(style),
+                style: counter_style_name(style),
             },
             ContentItem::Counters(name, separator, style) => ContentPiece::Counters {
                 name: name.0.to_string(),
                 separator: separator.to_string(),
-                style: counter_style_kind(style),
+                style: counter_style_name(style),
             },
             ContentItem::OpenQuote => ContentPiece::OpenQuote,
             ContentItem::CloseQuote => ContentPiece::CloseQuote,
@@ -2061,14 +2040,13 @@ fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
     pieces.into_boxed_slice()
 }
 
-fn counter_style_kind(value: &CounterStyle) -> CounterStyleKind {
+/// The name to look up at box construction, when author rules are known. Forms that name no
+/// style format as decimal.
+fn counter_style_name(value: &CounterStyle) -> Atom {
     match value {
-        CounterStyle::None => CounterStyleKind::None,
-        CounterStyle::Name(name) => {
-            let name: &str = &name.0;
-            CounterStyleKind::from_name(name).unwrap_or(CounterStyleKind::Decimal)
-        }
-        _ => CounterStyleKind::Decimal,
+        CounterStyle::Name(name) => name.0.clone(),
+        CounterStyle::None => Atom::from("none"),
+        CounterStyle::String(_) | CounterStyle::Symbols { .. } => Atom::from("decimal"),
     }
 }
 
@@ -3382,7 +3360,7 @@ mod tests {
                 ContentPiece::String("a".to_string()),
                 ContentPiece::Counter {
                     name: "item".to_string(),
-                    style: CounterStyleKind::UpperRoman,
+                    style: Atom::from("upper-roman"),
                 },
                 ContentPiece::String("b".to_string()),
             ]

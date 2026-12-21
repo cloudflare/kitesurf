@@ -8,8 +8,9 @@ use style::counter_style::CounterStyle;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use style::values::computed::{Content, Image, Quotes};
-use crate::counters::{format_marker, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle};
-use crate::counters::CounterStyleAliases;
+use crate::counters::{
+    format_marker, AuthorCounterStyles, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle,
+};
 use wave_dom::element::{ElementData, FormControlState, ReplacedData};
 use wave_dom::flat_tree::{flat_children, flat_parent, for_each_flat_child, light_children};
 use wave_dom::{Document, NaturalSize, NodeId, NodeKind};
@@ -56,7 +57,7 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
         style_css.to_ascii_lowercase()
     };
     let counter_rules = parse_counter_rules(doc, &style_css, &style_css_lower);
-    let counter_styles = CounterStyleAliases::from_document(doc);
+    let counter_styles = AuthorCounterStyles::new(doc);
     let mut builder = Builder {
         doc,
         tree,
@@ -109,7 +110,7 @@ struct Builder<'a> {
     doc: &'a Document,
     tree: BoxTree,
     counter_rules: Vec<CounterRule>,
-    counter_styles: CounterStyleAliases,
+    counter_styles: AuthorCounterStyles<'a>,
     display_override_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     anonymous_style_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     default_display_cache: FxHashMap<DisplayMode, StyleId>,
@@ -1090,14 +1091,17 @@ impl Builder<'_> {
             match piece {
                 ContentPiece::String(value) => out.push_str(value),
                 ContentPiece::Counter { name, style } => {
-                    out.push_str(&self.counters.format_counter(name, *style));
+                    let value = self.counters.value(name);
+                    out.push_str(&self.counter_styles.format(style, value));
                 }
                 ContentPiece::Counters {
                     name,
                     separator,
                     style,
                 } => {
-                    out.push_str(&self.counters.format_counters(name, separator, *style));
+                    let styles = &mut self.counter_styles;
+                    let format = |value| styles.format(style, value);
+                    out.push_str(&self.counters.format_counters(name, separator, format));
                 }
                 ContentPiece::OpenQuote => self.push_quote(&mut out, true, quotes),
                 ContentPiece::CloseQuote => self.push_quote(&mut out, false, quotes),
@@ -1167,7 +1171,8 @@ impl Builder<'_> {
             ),
         };
         let ordinal = self.counters.value("list-item");
-        let text = content.or_else(|| format_marker(&marker_style, ordinal));
+        let styles = &mut self.counter_styles;
+        let text = content.or_else(|| format_marker(&marker_style, ordinal, styles));
         if !ops.is_empty() {
             self.counters.exit_pseudo();
         }
@@ -1204,9 +1209,9 @@ impl Builder<'_> {
     }
 
     fn marker_style_for_node(&self, node: NodeId, style: StyleId) -> MarkerStyle {
-        let aliases = &self.counter_styles;
+        let author = &self.counter_styles;
         let computed = self.doc.with_computed_style(node, |cv| {
-            marker_style_from_computed(&cv.get_list().list_style_type.0, aliases)
+            marker_style_from_computed(&cv.get_list().list_style_type.0, author)
         });
         if let Some(marker) = computed {
             return marker;
@@ -1625,20 +1630,21 @@ fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option
     })
 }
 
-fn marker_style_from_computed(value: &CounterStyle, aliases: &CounterStyleAliases) -> MarkerStyle {
+fn marker_style_from_computed(
+    value: &CounterStyle,
+    author: &AuthorCounterStyles<'_>,
+) -> MarkerStyle {
     match value {
         CounterStyle::None => MarkerStyle::None,
         CounterStyle::String(text) => MarkerStyle::Text(text.to_string()),
-        CounterStyle::Name(name) => match aliases.resolve(&name.0) {
-            Some(kind) => MarkerStyle::BuiltIn(kind),
-            None => MarkerStyle::from_name(&name.0),
-        },
+        CounterStyle::Name(name) if author.defines(&name.0) => MarkerStyle::Author(name.0.clone()),
+        CounterStyle::Name(name) => MarkerStyle::from_name(&name.0),
         CounterStyle::Symbols { .. } => MarkerStyle::Unknown,
     }
 }
 
-/// The symbol `marker` draws, resolved here because layout sizes an outside symbol by its kind
-/// and the computed name can be an alias of a built-in style.
+/// The built-in symbol `marker` draws, which layout sizes by its kind when it is outside. An
+/// author style is text even when it extends a symbol, because its rule can change that text.
 fn symbol_list_style(marker: &MarkerStyle) -> Option<ListStyleType> {
     let MarkerStyle::BuiltIn(kind) = marker else {
         return None;
@@ -2935,20 +2941,42 @@ mod tests {
     }
 
     #[test]
-    fn list_markers_follow_counter_style_extends_aliases() {
-        let doc = parse_resolved(
-            "<style>@counter-style my-circle { system: extends circle; }\
-             @counter-style paren { system: extends decimal; suffix: ') '; }</style>\
-             <style media=\"print\">@counter-style printed { system: extends square; }</style>\
-             <ul style=\"list-style:my-circle inside\"><li id=\"a\">a</li></ul>\
-             <ol style=\"list-style-type:paren\"><li id=\"b\">b</li></ol>\
+    fn markers_and_counters_follow_author_counter_styles() {
+        let mut doc = parse_resolved(
+            "<style>@counter-style paren { system: extends decimal; suffix: ') '; }\
+             #b::before { content: counter(list-item, paren) counters(list-item, '.', paren); }\
+             </style>\
+             <style id=\"last\">@counter-style paren { system: cyclic; symbols: x y; }</style>\
+             <style media=\"print\">@counter-style paren { system: extends square; }\
+             @counter-style printed { system: extends square; }</style>\
+             <ol style=\"list-style-type:paren\"><li id=\"a\">a</li><li id=\"b\">b</li>\
+             <li id=\"image\" style=\"list-style-image:linear-gradient(red,red)\">d</li></ol>\
              <ul style=\"list-style-type:printed\"><li id=\"c\">c</li></ul>",
         );
         let tree = build_box_tree(&doc);
-        let texts = |id: &str| child_texts(&tree, &doc, box_for(&tree, &doc, id));
-        assert!(texts("a").contains(&"\u{25E6} "), "{:?}", texts("a"));
-        assert!(texts("b").contains(&"\u{25A1}"), "{:?}", texts("b"));
-        assert!(texts("c").contains(&"\u{25A1}"), "{:?}", texts("c"));
+        assert_eq!(marker_texts(&tree, &doc, &["a", "b"]), ["x. ", "y. "]);
+        assert_eq!(pseudo_text(&tree, &doc, "b").as_deref(), Some("yy"));
+        assert_eq!(marker_text(&tree, &doc, "c"), "1. ");
+        assert_eq!(
+            marker_text(&tree, &doc, "image"),
+            "",
+            "the image replaces the text"
+        );
+        let mut children = tree.children(box_for(&tree, &doc, "image"));
+        assert!(children.any(|id| tree.get(id).is_some_and(BoxNode::is_marker_image)));
+
+        let last = find_by_id(&doc, "last");
+        let epoch = doc.style_epoch();
+        assert!(doc.set_stylesheet_disabled(last, true));
+        doc.resolve_styles();
+        assert_ne!(
+            doc.style_epoch(),
+            epoch,
+            "layout rebuilds boxes on a new epoch"
+        );
+        let tree = build_box_tree(&doc);
+        assert_eq!(marker_texts(&tree, &doc, &["a", "b"]), ["1) ", "2) "]);
+        assert_eq!(pseudo_text(&tree, &doc, "b").as_deref(), Some("22"));
     }
 
     #[test]

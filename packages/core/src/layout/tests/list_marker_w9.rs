@@ -268,11 +268,8 @@ fn armenian_georgian_and_lower_greek_markers() {
 }
 
 #[test]
-fn an_unknown_list_style_keeps_the_fallback_glyph() {
-    let dom = page("<ul style='list-style-type:not-a-counter-style'><li id=item>x</li></ul>");
-    assert_eq!(
-        marker_text(&dom, "#item"),
-        "□",
-        "an unknown named style with no @counter-style rule keeps the old fallback"
-    );
+fn an_undefined_list_style_counts_in_decimal() {
+    let dom =
+        page("<ol start=5 style='list-style-type:not-a-counter-style'><li id=item>x</li></ol>");
+    assert_eq!(marker_text(&dom, "#item"), "5. ");
 }

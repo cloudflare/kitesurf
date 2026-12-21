@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Mon, 21 Dec 2026 22:58:00 +0000
+Subject: [PATCH] Parse @counter-style in the servo build
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The rule was gated to the gecko engine although its parser, its cascade
+order and the stylist's map of effective rules all build for servo.
+Without the gate an embedder can format list markers and counters from
+that map instead of scanning style sheets for the rule itself.
+
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ stylesheets/rule_parser.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
+index 8991cee..52b8bcc 100644
+--- a/stylesheets/rule_parser.rs
++++ b/stylesheets/rule_parser.rs
+@@ -282,7 +282,7 @@ impl AtRuleType {
+             "font-face" => Self::FontFace,
+             "font-feature-values" => Self::FontFeatureValues,
+             "font-palette-values" if crate::pref!("layout.css.font-palette.enabled", gecko = true) => Self::FontPaletteValues,
+-            "counter-style" if cfg!(feature = "gecko") => Self::CounterStyle,
++            "counter-style" => Self::CounterStyle,
+             "media" => Self::Media,
+             "custom-media" if crate::pref!("layout.css.custom-media.enabled") => Self::CustomMedia,
+             "container" => Self::Container,

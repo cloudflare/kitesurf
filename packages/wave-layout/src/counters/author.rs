@@ -1,0 +1,596 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use std::iter;
+use std::rc::Rc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use style::counter_style::{CounterBound, CounterStyleRule, Fallback, Negative, Pad, Symbol, System};
+use style::values::specified::Integer;
+use style::values::CustomIdent;
+use style::Atom;
+use wave_dom::Document;
+use wave_text::bidi_segment::grapheme_boundaries;
+
+use super::{
+    format_counter_value, CounterStyleKind, ARMENIAN_TABLE, GEORGIAN_TABLE, GREEK_TABLE,
+    ROMAN_TABLE,
+};
+
+/// The spec lets a style defer to its fallback past 60 characters. This higher cap keeps
+/// a huge value in a symbolic, additive or padded style from allocating without bound.
+const MAX_GENERATED_CHARS: u64 = 120;
+
+/// The author `@counter-style` rules in effect for one box build, resolved on first use.
+/// Without any such rule `doc` is `None`, so formatting never looks a name up.
+#[derive(Default)]
+pub(crate) struct AuthorCounterStyles<'a> {
+    doc: Option<&'a Document>,
+    resolved: FxHashMap<Atom, Rc<ResolvedStyle>>,
+}
+
+impl<'a> AuthorCounterStyles<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        Self {
+            doc: doc.has_counter_style_rules().then_some(doc),
+            resolved: FxHashMap::default(),
+        }
+    }
+
+    pub(crate) fn defines(&self, name: &Atom) -> bool {
+        self.read_rule(name, |_| ()).is_some()
+    }
+
+    /// Format `value` as `counter()` does, without the prefix and suffix that only markers
+    /// show. A name that no rule or built-in style defines formats as decimal.
+    pub(crate) fn format(&mut self, name: &Atom, value: i32) -> String {
+        if !self.defines(name) {
+            let kind = CounterStyleKind::from_name(name).unwrap_or(CounterStyleKind::Decimal);
+            return format_counter_value(value, kind);
+        }
+        let mut tried = FxHashSet::default();
+        let mut current = name.clone();
+        while &*current != "decimal" && tried.insert(current.clone()) {
+            let style = self.resolve(&current);
+            if let Some(text) = style.represent(value) {
+                return text;
+            }
+            current = style.fallback.clone();
+        }
+        value.to_string()
+    }
+
+    /// Format a list marker: the affixes stay those of `name` even when the value itself
+    /// comes from a fallback style.
+    pub(crate) fn format_marker(&mut self, name: &Atom, value: i32) -> String {
+        let text = self.format(name, value);
+        let style = self.resolve(name);
+        format!("{}{text}{}", style.prefix, style.suffix)
+    }
+
+    fn read_rule<R>(&self, name: &Atom, read: impl FnOnce(&CounterStyleRule) -> R) -> Option<R> {
+        self.doc?.with_counter_style_rule(name, read)
+    }
+
+    fn resolve(&mut self, name: &Atom) -> Rc<ResolvedStyle> {
+        let mut chain: Vec<(Atom, CounterStyleRule)> = Vec::new();
+        let mut positions = FxHashMap::default();
+        let mut current = name.clone();
+        let mut style = loop {
+            if let Some(style) = self.resolved.get(&current) {
+                break Rc::clone(style);
+            }
+            // Every member of an `extends` cycle extends decimal instead of the next member, so
+            // none of them may pass its descriptors on to another.
+            if let Some(&first) = positions.get(&current) {
+                let decimal = Rc::new(ResolvedStyle::predefined(CounterStyleKind::Decimal));
+                for (name, rule) in chain.drain(first + 1..) {
+                    self.extend(name, &decimal, &rule);
+                }
+                break decimal;
+            }
+            let Some(rule) = self.read_rule(&current, CounterStyleRule::clone) else {
+                let kind = CounterStyleKind::from_name(&current);
+                let kind = kind.unwrap_or(CounterStyleKind::Decimal);
+                let style = Rc::new(ResolvedStyle::predefined(kind));
+                self.resolved.insert(current, Rc::clone(&style));
+                break style;
+            };
+            let base = match rule.resolved_system() {
+                System::Extends(base) => Some(base.0.clone()),
+                _ => None,
+            };
+            positions.insert(current.clone(), chain.len());
+            chain.push((current, rule));
+            match base {
+                Some(base) => current = base,
+                None => break Rc::new(ResolvedStyle::initial()),
+            }
+        };
+        for (name, rule) in chain.into_iter().rev() {
+            style = self.extend(name, &style, &rule);
+        }
+        style
+    }
+
+    fn extend(
+        &mut self,
+        name: Atom,
+        base: &ResolvedStyle,
+        rule: &CounterStyleRule,
+    ) -> Rc<ResolvedStyle> {
+        let mut style = base.clone();
+        style.apply(rule);
+        let style = Rc::new(style);
+        self.resolved.insert(name, Rc::clone(&style));
+        style
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Algorithm {
+    Cyclic,
+    Fixed(i64),
+    Symbolic,
+    Alphabetic,
+    Numeric,
+    Additive,
+}
+
+/// A counter style with every descriptor filled in, from its own rule, the styles it extends
+/// and the initial values. Empty `ranges` mean `auto`, which depends on the algorithm.
+#[derive(Clone, Debug)]
+struct ResolvedStyle {
+    algorithm: Algorithm,
+    symbols: Rc<[String]>,
+    additive: Rc<[(i64, String)]>,
+    negative: (String, String),
+    prefix: String,
+    suffix: String,
+    ranges: Rc<[(i64, i64)]>,
+    pad: (usize, String),
+    fallback: Atom,
+}
+
+impl ResolvedStyle {
+    fn initial() -> Self {
+        Self {
+            algorithm: Algorithm::Symbolic,
+            symbols: Rc::new([]),
+            additive: Rc::new([]),
+            negative: ("-".to_owned(), String::new()),
+            prefix: String::new(),
+            suffix: ". ".to_owned(),
+            ranges: Rc::new([]),
+            pad: (0, String::new()),
+            fallback: Atom::from("decimal"),
+        }
+    }
+
+    /// A built-in style in the terms of an author rule, so that a rule extending it can
+    /// replace any descriptor of it.
+    fn predefined(kind: CounterStyleKind) -> Self {
+        let initial = Self::initial();
+        match kind {
+            CounterStyleKind::Decimal | CounterStyleKind::None => Self {
+                algorithm: Algorithm::Numeric,
+                symbols: ('0'..='9').map(String::from).collect(),
+                ..initial
+            },
+            CounterStyleKind::DecimalLeadingZero => Self {
+                pad: (2, "0".to_owned()),
+                ..Self::predefined(CounterStyleKind::Decimal)
+            },
+            CounterStyleKind::LowerAlpha => Self {
+                algorithm: Algorithm::Alphabetic,
+                symbols: ('a'..='z').map(String::from).collect(),
+                ..initial
+            },
+            CounterStyleKind::UpperAlpha => Self {
+                algorithm: Algorithm::Alphabetic,
+                symbols: ('A'..='Z').map(String::from).collect(),
+                ..initial
+            },
+            CounterStyleKind::LowerGreek => Self {
+                algorithm: Algorithm::Alphabetic,
+                symbols: GREEK_TABLE.iter().copied().map(String::from).collect(),
+                ..initial
+            },
+            CounterStyleKind::LowerRoman => {
+                Self::predefined_additive(&ROMAN_TABLE, 3999, str::to_ascii_lowercase)
+            }
+            CounterStyleKind::UpperRoman => {
+                Self::predefined_additive(&ROMAN_TABLE, 3999, str::to_owned)
+            }
+            CounterStyleKind::Armenian => {
+                Self::predefined_additive(&ARMENIAN_TABLE, 9999, str::to_owned)
+            }
+            CounterStyleKind::Georgian => {
+                Self::predefined_additive(&GEORGIAN_TABLE, 19_999, str::to_owned)
+            }
+            CounterStyleKind::Disc
+            | CounterStyleKind::Circle
+            | CounterStyleKind::Square
+            | CounterStyleKind::DisclosureOpen
+            | CounterStyleKind::DisclosureClosed => Self {
+                algorithm: Algorithm::Cyclic,
+                symbols: Rc::new([format_counter_value(1, kind)]),
+                suffix: " ".to_owned(),
+                ..initial
+            },
+        }
+    }
+
+    fn predefined_additive(
+        table: &[(i32, &str)],
+        max: i64,
+        symbol: impl Fn(&str) -> String,
+    ) -> Self {
+        let tuple = |&(weight, text): &(i32, &str)| (i64::from(weight), symbol(text));
+        Self {
+            algorithm: Algorithm::Additive,
+            additive: table.iter().map(tuple).collect(),
+            ranges: Rc::new([(1, max)]),
+            ..Self::initial()
+        }
+    }
+
+    fn apply(&mut self, rule: &CounterStyleRule) {
+        self.algorithm = match rule.resolved_system() {
+            System::Extends(_) => self.algorithm,
+            System::Cyclic => Algorithm::Cyclic,
+            System::Fixed { first_symbol_value } => {
+                let first = first_symbol_value.as_ref().and_then(Integer::resolve);
+                Algorithm::Fixed(first.map_or(1, i64::from))
+            }
+            System::Symbolic => Algorithm::Symbolic,
+            System::Alphabetic => Algorithm::Alphabetic,
+            System::Numeric => Algorithm::Numeric,
+            System::Additive => Algorithm::Additive,
+        };
+        let descriptors = rule.descriptors();
+        if let Some(symbols) = &descriptors.symbols {
+            self.symbols = symbols.0.iter().map(symbol_text).collect();
+        }
+        if let Some(tuples) = &descriptors.additive_symbols {
+            let weight = |integer: &Integer| integer.resolve().map_or(0, i64::from);
+            let tuples = tuples.0.iter();
+            self.additive = tuples
+                .map(|tuple| (weight(&tuple.weight), symbol_text(&tuple.symbol)))
+                .collect();
+        }
+        if let Some(Negative(before, after)) = &descriptors.negative {
+            let after = after.as_ref().map(symbol_text);
+            self.negative = (symbol_text(before), after.unwrap_or_default());
+        }
+        if let Some(prefix) = &descriptors.prefix {
+            self.prefix = symbol_text(prefix);
+        }
+        if let Some(suffix) = &descriptors.suffix {
+            self.suffix = symbol_text(suffix);
+        }
+        if let Some(ranges) = &descriptors.range {
+            let ranges = ranges.0.iter();
+            self.ranges = ranges
+                .map(|range| (bound(&range.start, i64::MIN), bound(&range.end, i64::MAX)))
+                .collect();
+        }
+        if let Some(Pad(length, symbol)) = &descriptors.pad {
+            let length = length.resolve().and_then(|n| usize::try_from(n).ok());
+            self.pad = (length.unwrap_or(0), symbol_text(symbol));
+        }
+        if let Some(Fallback(CustomIdent(name))) = &descriptors.fallback {
+            self.fallback = name.clone();
+        }
+    }
+
+    fn in_range(&self, value: i64) -> bool {
+        if !self.ranges.is_empty() {
+            let mut ranges = self.ranges.iter();
+            return ranges.any(|&(start, end)| (start..=end).contains(&value));
+        }
+        match self.algorithm {
+            Algorithm::Cyclic | Algorithm::Fixed(_) | Algorithm::Numeric => true,
+            Algorithm::Symbolic | Algorithm::Alphabetic => value >= 1,
+            Algorithm::Additive => value >= 0,
+        }
+    }
+
+    /// The text of `value` without affixes, or `None` when the fallback style must format it.
+    /// Both parts of the negative sign count towards the padded length.
+    fn represent(&self, value: i32) -> Option<String> {
+        let value = i64::from(value);
+        if !self.in_range(value) {
+            return None;
+        }
+        let unsigned = matches!(self.algorithm, Algorithm::Cyclic | Algorithm::Fixed(_));
+        let signed = value < 0 && !unsigned;
+        let body = self.generate(if signed { -value } else { value })?;
+        let (min_length, pad_symbol) = &self.pad;
+        let mut text = String::new();
+        if *min_length > 0 {
+            let mut length = graphemes(&body);
+            if signed {
+                length += graphemes(&self.negative.0) + graphemes(&self.negative.1);
+            }
+            let missing = min_length.saturating_sub(length) as u64;
+            text = concat(iter::once((pad_symbol.as_str(), missing)))?;
+        }
+        text.push_str(&body);
+        if signed {
+            text.insert_str(0, &self.negative.0);
+            text.push_str(&self.negative.1);
+        }
+        Some(text)
+    }
+
+    fn generate(&self, value: i64) -> Option<String> {
+        let count = self.symbols.len() as i64;
+        match self.algorithm {
+            Algorithm::Cyclic => {
+                let index = (value - 1).checked_rem_euclid(count)?;
+                self.symbols.get(index as usize).cloned()
+            }
+            Algorithm::Fixed(first) => {
+                let index = usize::try_from(value - first).ok()?;
+                self.symbols.get(index).cloned()
+            }
+            Algorithm::Symbolic => {
+                let index = u64::try_from(value - 1).ok()?;
+                let repeats = index.checked_div(count as u64)? + 1;
+                let symbol = self.symbols.get((index % count as u64) as usize)?;
+                concat(iter::once((symbol.as_str(), repeats)))
+            }
+            Algorithm::Alphabetic if value < 1 => None,
+            Algorithm::Alphabetic => self.positional(value, 1),
+            Algorithm::Numeric => self.positional(value, 0),
+            Algorithm::Additive => self.sum(value),
+        }
+    }
+
+    /// Digits of `value` in base `symbols.len()`. `lowest` is the value of the first symbol:
+    /// zero for numeric styles, one for alphabetic styles, which have no zero digit.
+    fn positional(&self, value: i64, lowest: i64) -> Option<String> {
+        let base = self.symbols.len() as i64;
+        if base < 2 {
+            return None;
+        }
+        let mut digits = Vec::with_capacity(8);
+        let mut rest = value;
+        loop {
+            rest -= lowest;
+            digits.push(self.symbols.get((rest % base) as usize)?);
+            rest /= base;
+            if rest == 0 {
+                break;
+            }
+        }
+        concat(digits.into_iter().rev().map(|digit| (digit.as_str(), 1)))
+    }
+
+    fn sum(&self, value: i64) -> Option<String> {
+        if value == 0 {
+            let zero = self.additive.iter().find(|(weight, _)| *weight == 0)?;
+            return Some(zero.1.clone());
+        }
+        let mut rest = value;
+        let mut parts = Vec::new();
+        for (weight, symbol) in self.additive.iter() {
+            if (1..=rest).contains(weight) {
+                parts.push((symbol.as_str(), (rest / weight) as u64));
+                rest %= weight;
+            }
+        }
+        if rest != 0 {
+            return None;
+        }
+        concat(parts.into_iter())
+    }
+}
+
+/// Repeat each symbol its number of times, or give `None` past the length cap. The cap is
+/// checked before each symbol is repeated, so an oversized count allocates nothing.
+fn concat<'a>(parts: impl Iterator<Item = (&'a str, u64)>) -> Option<String> {
+    let mut out = String::new();
+    let mut total = 0u64;
+    for (symbol, count) in parts {
+        let chars = symbol.chars().count() as u64;
+        total = total.saturating_add(chars.saturating_mul(count));
+        if total > MAX_GENERATED_CHARS {
+            return None;
+        }
+        if chars > 0 {
+            out.extend(iter::repeat_n(symbol, count as usize));
+        }
+    }
+    Some(out)
+}
+
+fn graphemes(text: &str) -> usize {
+    grapheme_boundaries(text).len().saturating_sub(1)
+}
+
+fn symbol_text(symbol: &Symbol) -> String {
+    match symbol {
+        Symbol::String(text) => text.to_string(),
+        Symbol::Ident(ident) => ident.0.to_string(),
+    }
+}
+
+fn bound(bound: &CounterBound, infinite: i64) -> i64 {
+    match bound {
+        CounterBound::Integer(value) => value.resolve().map_or(infinite, i64::from),
+        CounterBound::Infinite => infinite,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AuthorCounterStyles;
+    use style::Atom;
+    use wave_dom::Document;
+
+    fn document(css: &str) -> Document {
+        let mut doc = Document::from_html(&format!(
+            "<!doctype html><html><head><style>{css}</style></head><body></body></html>"
+        ));
+        doc.resolve_styles();
+        doc
+    }
+
+    fn assert_counters(css: &str, expected: &[(&str, i32, &str)]) {
+        let doc = document(css);
+        let mut styles = AuthorCounterStyles::new(&doc);
+        for &(name, value, text) in expected {
+            let actual = styles.format(&Atom::from(name), value);
+            assert_eq!(actual, text, "{name} {value}");
+        }
+    }
+
+    #[test]
+    fn systems_generate_their_representations() {
+        assert_counters(
+            "@counter-style cyc { system: cyclic; symbols: a b c; }\
+             @counter-style fix { system: fixed; symbols: a b; }\
+             @counter-style fix5 { system: fixed 5; symbols: a b; }\
+             @counter-style sym { symbols: '*' '+'; }\
+             @counter-style alpha { system: alphabetic; symbols: x y; }\
+             @counter-style num { system: numeric; symbols: o i; }\
+             @counter-style add { system: additive; additive-symbols: 6 vi, 5 v, 1 i; }\
+             @counter-style zero { system: additive; additive-symbols: 5 v, 0 nil; }",
+            &[
+                ("cyc", 1, "a"),
+                ("cyc", 4, "a"),
+                ("cyc", 0, "c"),
+                ("cyc", -1, "b"),
+                ("fix", 2, "b"),
+                ("fix", 3, "3"),
+                ("fix5", 5, "a"),
+                ("fix5", 1, "1"),
+                ("sym", 2, "+"),
+                ("sym", 5, "***"),
+                ("sym", 0, "0"),
+                ("alpha", 2, "y"),
+                ("alpha", 3, "xx"),
+                ("alpha", 6, "yy"),
+                ("num", 0, "o"),
+                ("num", 5, "ioi"),
+                ("num", -2, "-io"),
+                ("add", 13, "vivii"),
+                ("add", 0, "0"),
+                ("zero", 0, "nil"),
+                ("zero", 10, "vv"),
+                ("zero", 7, "7"),
+            ],
+        );
+    }
+
+    #[test]
+    fn negative_range_pad_and_fallback_descriptors_apply() {
+        assert_counters(
+            "@counter-style neg { system: numeric; symbols: '0' '1'; negative: '(' ')'; }\
+             @counter-style pad { system: extends decimal; pad: 4 '0'; }\
+             @counter-style both { system: extends pad; pad: 5 '0'; negative: '(' ')'; }\
+             @counter-style mark { system: extends decimal; pad: 3 'e\u{301}'; }\
+             @counter-style few { system: cyclic; symbols: x; range: 1 2, 5 infinite;\
+               fallback: lower-roman; }\
+             @counter-style loop-a { system: fixed; symbols: a; fallback: loop-b; }\
+             @counter-style loop-b { system: fixed 2; symbols: b; fallback: loop-a; }\
+             @counter-style lost { system: fixed; symbols: a; fallback: nowhere; }",
+            &[
+                ("neg", -2, "(10)"),
+                ("neg", i32::MIN, "(10000000000000000000000000000000)"),
+                ("pad", 7, "0007"),
+                ("pad", 12345, "12345"),
+                ("pad", -7, "-007"),
+                ("pad", -1234, "-1234"),
+                ("both", -7, "(007)"),
+                ("both", 7, "00007"),
+                ("mark", 7, "e\u{301}e\u{301}7"),
+                ("few", 2, "x"),
+                ("few", 3, "iii"),
+                ("few", 9, "x"),
+                ("loop-a", 2, "b"),
+                ("loop-a", 3, "3"),
+                ("lost", 2, "2"),
+            ],
+        );
+    }
+
+    #[test]
+    fn extends_inherits_descriptors_and_breaks_cycles() {
+        assert_counters(
+            "@counter-style base { system: cyclic; symbols: x; range: 1 3; pad: 2 '_'; }\
+             @counter-style derived { system: extends base; pad: 3 '.'; }\
+             @counter-style wide { system: extends lower-roman; range: auto; }\
+             @counter-style cycle-a { system: extends cycle-b; pad: 3 a; negative: '~'; }\
+             @counter-style cycle-b { system: extends cycle-a; pad: 4 b; }\
+             @counter-style outside { system: extends cycle-a; pad: 4 c; }\
+             @counter-style orphan { system: extends nowhere; pad: 2 '0'; }\
+             @counter-style lower-roman { system: extends upper-roman; }",
+            &[
+                ("derived", 1, "..x"),
+                ("derived", 4, "4"),
+                ("wide", 4001, "MMMMI"),
+                ("outside", -1, "~cc1"),
+                ("cycle-a", -1, "~a1"),
+                ("cycle-b", -1, "-bb1"),
+                ("orphan", 5, "05"),
+                ("lower-roman", 4, "IV"),
+            ],
+        );
+    }
+
+    #[test]
+    fn oversized_representations_use_the_fallback() {
+        assert_counters(
+            "@counter-style sym { system: symbolic; symbols: '*'; }\
+             @counter-style add { system: additive; additive-symbols: 1 i; }\
+             @counter-style pad { system: extends decimal; pad: 2000000000 '0'; }\
+             @counter-style empty { system: symbolic; symbols: ''; }",
+            &[
+                ("sym", 120, "*".repeat(120).as_str()),
+                ("sym", 121, "121"),
+                ("sym", i32::MAX, "2147483647"),
+                ("add", i32::MAX, "2147483647"),
+                ("pad", 1, "1"),
+                ("empty", i32::MAX, ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_winning_active_rule_defines_a_name() {
+        assert_counters(
+            "@counter-style twice { system: cyclic; symbols: first; }\
+             @counter-style twice { system: cyclic; symbols: last; }\
+             @counter-style twice { system: cyclic; }\
+             @media print { @counter-style twice { system: cyclic; symbols: print; } }\
+             @media screen { @counter-style nested { system: cyclic; symbols: screen; } }\
+             @counter-style layered { system: cyclic; symbols: unlayered; }\
+             @layer low { @counter-style layered { system: cyclic; symbols: low; } }",
+            &[
+                ("twice", 1, "last"),
+                ("nested", 1, "screen"),
+                ("layered", 1, "unlayered"),
+            ],
+        );
+    }
+
+    #[test]
+    fn only_markers_show_the_affixes_of_the_named_style() {
+        let doc = document(
+            "@counter-style paren { system: fixed; symbols: a; prefix: '('; suffix: ') ';\
+               fallback: bare; }\
+             @counter-style bare { system: extends decimal; prefix: '<'; suffix: '>'; }\
+             @counter-style dot { system: extends disc; }",
+        );
+        let mut styles = AuthorCounterStyles::new(&doc);
+        let mut marker = |name: &str, value| styles.format_marker(&Atom::from(name), value);
+        assert_eq!(marker("paren", 1), "(a) ");
+        assert_eq!(marker("paren", 2), "(2) ");
+        assert_eq!(marker("bare", 1), "<1>");
+        assert_eq!(marker("dot", 1), "\u{2022} ");
+    }
+}
