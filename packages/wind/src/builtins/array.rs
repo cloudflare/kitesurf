@@ -28,12 +28,13 @@ use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, SymbolId, Value};
-use crate::vm::{Vm, get_element, get_property, set_property};
+use crate::vm::{ELEMENT_ACCESS_WORK, Vm, get_element, get_property, set_property};
 use from::{array_from, array_of};
 use generic::{
-    array_length_writable, coerce_callback_this, construct_species, create_data_property_or_throw,
-    define_values, delete_at, dense_mutable, elements_have_holes, has_at, index_atom, is_callable,
-    is_constructor, proto_range_clear, put_at, species_info, to_object,
+    array_length_writable, charged_dense, coerce_callback_this, construct_species,
+    create_data_property_or_throw, define_values, delete_at, dense_mutable, elements_have_holes,
+    has_at, index_atom, is_callable, is_constructor, proto_range_clear, put_at, species_info,
+    to_object,
 };
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
@@ -533,6 +534,7 @@ pub(super) fn get_at(
     target: Value,
     index: u64,
 ) -> R<Value> {
+    vm.charge_work(ELEMENT_ACCESS_WORK)?;
     if index <= i32::MAX as u64 {
         return get_element(vm, host, target, index_key(index));
     }
@@ -714,15 +716,13 @@ fn array_shift(
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        if let Some(id) = this
-            .as_object()
-            .filter(|&id| dense_mutable(vm, id) && !elements_have_holes(vm, id))
+        let len = length_of(vm, host, this)?;
+        if let Some(id) = charged_dense(vm, this, len)?
             && let Some(elements) = vm.heap.elements_of(id)
             && let Some(kind) = vm.heap.elements.get_mut(elements)
         {
             return Ok(array_ops::shift_dense(kind).unwrap_or(Value::UNDEFINED));
         }
-        let len = length_of(vm, host, this)?;
         if len == 0 {
             write_length(vm, host, this, 0)?;
             return Ok(Value::UNDEFINED);
@@ -762,6 +762,7 @@ fn array_unshift(
             && let Some(id) = this.as_object().filter(|&id| dense_mutable(vm, id))
         {
             let len = array_len(vm, id);
+            vm.charge_work(u64::from(len) + count)?;
             if let Some(total) = len.checked_add(count32)
                 && total <= MAX_DENSE_ARRAY_LEN
                 && proto_range_clear(vm, id, 0, total)
@@ -820,16 +821,14 @@ pub(super) fn array_reverse(
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        if let Some(id) = this
-            .as_object()
-            .filter(|&id| dense_mutable(vm, id) && !elements_have_holes(vm, id))
+        let len = length_of(vm, host, this)?;
+        if let Some(id) = charged_dense(vm, this, len)?
             && let Some(elements) = vm.heap.elements_of(id)
             && let Some(kind) = vm.heap.elements.get_mut(elements)
             && array_ops::reverse_dense(kind)
         {
             return Ok(this);
         }
-        let len = length_of(vm, host, this)?;
         let mut lower = 0u64;
         let middle = len / 2;
         while lower < middle {
@@ -880,9 +879,7 @@ fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
         let end = normalize_index_u64(vm, arg(args, 2), len, len)?;
         if start < end
             && let (Ok(start32), Ok(end32)) = (u32::try_from(start), u32::try_from(end))
-            && let Some(id) = this
-                .as_object()
-                .filter(|&id| dense_mutable(vm, id) && !elements_have_holes(vm, id))
+            && let Some(id) = charged_dense(vm, this, end - start)?
             && proto_range_clear(vm, id, start32, end32 - start32)
             && let Some(elements) = vm.heap.elements_of(id)
             && let Some(kind) = vm.heap.elements.get_mut(elements)
@@ -918,9 +915,7 @@ fn array_copy_within(
             u32::try_from(start),
             u32::try_from(target),
             u32::try_from(count),
-        ) && let Some(id) = this
-            .as_object()
-            .filter(|&id| dense_mutable(vm, id) && !elements_have_holes(vm, id))
+        ) && let Some(id) = charged_dense(vm, this, count)?
             && let Some(elements) = vm.heap.elements_of(id)
             && let Some(kind) = vm.heap.elements.get_mut(elements)
             && array_ops::copy_within_dense(kind, start32, target32, count32)

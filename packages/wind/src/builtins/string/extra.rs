@@ -669,8 +669,10 @@ fn replace_re(
             break;
         };
         let (start, end) = (m.range.start as usize, m.range.end as usize);
+        let written = out.len();
         out.extend_from_slice(&units[last_end..start]);
         apply(vm, host, repl, input, &units, &m, &mut out)?;
+        vm.charge_work((out.len() - written + end - start) as u64)?;
         last_end = end;
         cursor = if start == end {
             advance(&units, m.range.end, arg.flags.0 & UNICODE_MASK != 0) as usize
@@ -796,7 +798,9 @@ fn s_split(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
         if separator.is_undefined() {
             return make_array_owned(vm, vec![input_value]);
         }
+        vm.charge_work(u64::from(vm.heap.strings.len(input)))?;
         let parts = string_ops::split_str(&mut vm.heap, input, Some(separator_id), lim as usize);
+        vm.charge_work(parts.len() as u64)?;
         let values = parts.into_iter().map(sv).collect();
         make_array_owned(vm, values)
     })

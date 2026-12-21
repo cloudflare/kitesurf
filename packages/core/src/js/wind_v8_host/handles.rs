@@ -637,7 +637,7 @@ impl VmLease {
             cur
         });
         if prev == 0 {
-            vm.fuel = DEFAULT_LOOP_FUEL;
+            vm.reset_fuel(DEFAULT_LOOP_FUEL);
         }
         Some(Self {
             shared: shared.clone(),

@@ -187,12 +187,14 @@ fn s_raw(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]
         let key = Value::from_number(index as f64);
         let segment = crate::vm::get_element(vm, host, raw, key)?;
         let id = to_str(vm, segment)?;
+        vm.charge_work(crate::vm::ELEMENT_ACCESS_WORK + u64::from(vm.heap.strings.len(id)))?;
         out.extend_from_slice(&vm.heap.strings.code_units(id));
         if index + 1 == count {
             break;
         }
         if index < substitutions {
             let id = to_str(vm, args[index + 1])?;
+            vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
             out.extend_from_slice(&vm.heap.strings.code_units(id));
         }
     }
@@ -297,8 +299,17 @@ fn s_includes(vm: &mut Vm, h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
     let search = to_str(vm, search_value)?;
     let len = vm.heap.strings.len(id) as usize;
     let position = to_integer_or_infinity(vm, arg(args, 1))?;
-    let found = string_ops::includes(&mut vm.heap, id, search, clamp_len(position, len) as i64);
-    Ok(if found { TRUE } else { FALSE })
+    let found = search_forward(vm, id, search, clamp_len(position, len))?;
+    Ok(if found.is_some() { TRUE } else { FALSE })
+}
+
+fn search_forward(vm: &mut Vm, id: StringId, search: StringId, start: usize) -> R<Option<usize>> {
+    let found = string_ops::index_of(&mut vm.heap, id, search, start as i64);
+    let end = found.map_or(vm.heap.strings.len(id) as usize, |index| {
+        index + vm.heap.strings.len(search) as usize
+    });
+    vm.charge_work(end.saturating_sub(start) as u64)?;
+    Ok(found)
 }
 
 fn s_index_of(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
@@ -306,7 +317,7 @@ fn s_index_of(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, args: &[Valu
     let search = to_str(vm, arg(args, 0))?;
     let len = vm.heap.strings.len(id) as usize;
     let position = to_integer_or_infinity(vm, arg(args, 1))?;
-    let found = string_ops::index_of(&mut vm.heap, id, search, clamp_len(position, len) as i64);
+    let found = search_forward(vm, id, search, clamp_len(position, len))?;
     Ok(Value::from_i32(found.map_or(-1, |index| index as i32)))
 }
 
@@ -327,6 +338,8 @@ fn s_last_of(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
         len as f64
     };
     let found = string_ops::last_index_of(&mut vm.heap, id, search, position as i64);
+    let end = (position as usize).saturating_add(vm.heap.strings.len(search) as usize);
+    vm.charge_work(len.min(end).saturating_sub(found.unwrap_or(0)) as u64)?;
     Ok(Value::from_i32(found.map_or(-1, |index| index as i32)))
 }
 
@@ -449,6 +462,12 @@ fn s_pad(vm: &mut Vm, this: Value, args: &[Value], at_start: bool) -> R<Value> {
     } else {
         to_str(vm, arg(args, 1))?
     };
+    if target > i64::from(vm.heap.strings.len(id))
+        && target <= i64::from(u32::MAX)
+        && !vm.heap.strings.is_empty(fill)
+    {
+        vm.charge_work(target as u64)?;
+    }
     let result = if at_start {
         string_ops::pad_start(&mut vm.heap, id, target, fill)?
     } else {
@@ -471,18 +490,24 @@ fn s_repeat(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]
     if count < 0.0 || count == f64::INFINITY {
         return Err(err(ErrorKind::RangeError, "invalid repeat count"));
     }
+    let size = u64::from(vm.heap.strings.len(id)).saturating_mul(count as u64);
+    if size <= u64::from(u32::MAX) {
+        vm.charge_work(size)?;
+    }
     let result = string_ops::repeat(&mut vm.heap, id, count as i64)?;
     Ok(Value::from_string(result))
 }
 
 fn s_lower(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
     let id = this_string_id(vm, this)?;
+    vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
     let result = string_ops::to_lower_case(&mut vm.heap, id);
     Ok(Value::from_string(result))
 }
 
 fn s_upper(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
     let id = this_string_id(vm, this)?;
+    vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
     let result = string_ops::to_upper_case(&mut vm.heap, id);
     Ok(Value::from_string(result))
 }
@@ -864,5 +889,27 @@ mod tests {
         ]);
         assert_eq!(err_kind("'abc'.includes(/b/)"), ErrorKind::TypeError);
         assert_eq!(err_kind("'x'.repeat(-1)"), ErrorKind::RangeError);
+    }
+
+    const LOOPS: &str = "RuntimeLimitError: reached the maximum number of iteration loops";
+
+    #[test]
+    fn string_kernels_spend_and_exhaust_back_edge_fuel() {
+        let mut env = TestEnv::new();
+        env.vm.reset_fuel(1_000);
+        let source = "var s = 'ab'.repeat(320); \
+                      s.toUpperCase().indexOf('C') + s.lastIndexOf('c') + s.padStart(704).length";
+        assert_eq!(env.text(source), "702");
+        assert_eq!(env.vm.fuel, 898);
+        let exhausted = (ErrorKind::InternalError, 0, LOOPS.to_owned());
+        for source in [
+            "'a'.repeat(100000).replaceAll('a', \"$'\")",
+            "String.raw({ raw: { length: 2 ** 32 - 1 } })",
+        ] {
+            env.vm.reset_fuel(10_000);
+            let error = env.eval(source).expect_err(source);
+            let outcome = (error.kind, env.vm.fuel, error.message);
+            assert_eq!(outcome, exhausted, "{source}");
+        }
     }
 }
