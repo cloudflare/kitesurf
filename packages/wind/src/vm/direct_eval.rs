@@ -67,6 +67,7 @@ fn eval_lex_scope(vm: &mut Vm, chunk: ChunkId) -> Option<crate::value::ObjectId>
 #[rustfmt::skip]
 fn ensure_eval_lex_scope(vm: &mut Vm, chunk: ChunkId) -> Option<crate::value::ObjectId> {
     if let Some(id) = eval_lex_scope(vm, chunk) { return Some(id); }
+    vm.global_cache.eval_scopes = true;
     let value = Value::from_object(alloc_scope_object(vm)?);
     let key = eval_key(vm, EVAL_LEX_SCOPE_PREFIX, chunk);
     vm.declare_global(key, value, true);
@@ -106,6 +107,7 @@ fn ensure_dynamic_scope(vm: &mut Vm, frame_index: usize) -> Option<crate::value:
     let cold_idx = call::ensure_cold_frame_for_init(vm) as usize;
     let object = alloc_scope_object(vm)?;
     let marker = vm.atoms.intern(DYNAMIC_SCOPE_MARKER);
+    vm.global_cache.eval_scopes = true;
     scope_set(vm, object, marker, Value::TRUE);
     vm.cold_frames.get_mut(cold_idx)?.dynamic_env = Some(object);
     Some(object)
@@ -132,6 +134,7 @@ fn add_dynamic_binding(vm: &mut Vm, frame_index: usize, atom: Atom) -> Option<u8
 }
 #[rustfmt::skip]
 fn dynamic_lookup(vm: &Vm, atom: Atom) -> Option<Value> {
+    if !vm.global_cache.eval_scopes { return None; }
     for &frame in vm.frames.iter().rev() {
         let Some(scope) = dynamic_scope_of(vm, frame) else { continue; };
         let Some(slot) = scope_get(vm, scope, atom).and_then(Value::as_i32) else { continue; };
@@ -141,6 +144,7 @@ fn dynamic_lookup(vm: &Vm, atom: Atom) -> Option<Value> {
 }
 #[rustfmt::skip]
 fn dynamic_store(vm: &mut Vm, atom: Atom, value: Value) -> bool {
+    if !vm.global_cache.eval_scopes { return false; }
     for index in (0..vm.frames.len()).rev() {
         let frame = vm.frames[index];
         let Some(scope) = dynamic_scope_of(vm, frame) else { continue; };
@@ -150,25 +154,15 @@ fn dynamic_store(vm: &mut Vm, atom: Atom, value: Value) -> bool {
     false
 }
 #[rustfmt::skip]
-fn eval_chunks(vm: &Vm) -> Vec<ChunkId> {
-    let frames: Vec<CallFrame> = vm.frames.iter().copied().rev().collect();
-    frames.into_iter().filter(|f| is_indirect_eval_frame(vm, *f)).map(|f| f.chunk).collect()
-}
-#[rustfmt::skip]
-fn ephemeral_scope_lookup(vm: &mut Vm, atom: Atom) -> Option<Value> {
-    for chunk in eval_chunks(vm) {
-        let Some(scope) = eval_lex_scope(vm, chunk) else { continue; };
-        if let Some(value) = scope_get(vm, scope, atom) { return Some(value); }
+fn ephemeral_binding(vm: &mut Vm, atom: Atom) -> Option<(crate::value::ObjectId, Value)> {
+    if !vm.global_cache.eval_scopes { return None; }
+    for index in (0..vm.frames.len()).rev() {
+        let frame = vm.frames[index];
+        if !is_indirect_eval_frame(vm, frame) { continue; }
+        let Some(scope) = eval_lex_scope(vm, frame.chunk) else { continue; };
+        if let Some(value) = scope_get(vm, scope, atom) { return Some((scope, value)); }
     }
     None
-}
-#[rustfmt::skip]
-fn ephemeral_scope_store(vm: &mut Vm, atom: Atom, value: Value) -> bool {
-    for chunk in eval_chunks(vm) {
-        let Some(scope) = eval_lex_scope(vm, chunk) else { continue; };
-        if scope_get(vm, scope, atom).is_some() { scope_set(vm, scope, atom, value); return true; }
-    }
-    false
 }
 
 const LEXICAL_MARKER_BIT: u32 = 0x4000_0000;
@@ -220,7 +214,7 @@ pub(crate) fn lookup_global(
     if let Some(value) = dynamic_lookup(vm, atom) {
         return Ok(GlobalLookup::Value(value));
     }
-    if let Some(value) = ephemeral_scope_lookup(vm, atom) {
+    if let Some((_, value)) = ephemeral_binding(vm, atom) {
         return Ok(if value.is_empty() {
             GlobalLookup::Tdz
         } else {
@@ -228,6 +222,7 @@ pub(crate) fn lookup_global(
         });
     }
     if let Some(binding) = vm.global_binding(atom) {
+        vm.remember_global(atom);
         return Ok(if binding.defined {
             GlobalLookup::Value(binding.value)
         } else {
@@ -352,7 +347,8 @@ pub(crate) fn declare_global_var(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom
 }
 #[rustfmt::skip]
 pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom, value: Value, strict: bool) -> Result<bool, JsError> {
-    if dynamic_store(vm, atom, value) || ephemeral_scope_store(vm, atom, value) { return Ok(true); }
+    if dynamic_store(vm, atom, value) { return Ok(true); }
+    if let Some((scope, _)) = ephemeral_binding(vm, atom) { return Ok(scope_set(vm, scope, atom, value)); }
     if is_lexical_global(vm, atom) { vm.declare_global(atom, value, true); return Ok(true); }
     let has_binding = vm.global_binding(atom).is_some();
     let Some(global) = vm.global_object else {

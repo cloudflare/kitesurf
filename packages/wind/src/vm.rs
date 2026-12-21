@@ -14,6 +14,7 @@ mod dispatch_cold;
 mod eval_scope;
 mod exception;
 mod frame;
+mod global_cache;
 mod ic;
 mod ic_cold;
 mod iter;
@@ -317,6 +318,7 @@ pub struct Vm {
     pub global_index: FxHashMap<Atom, u32>,
     /// Mangled module binding atom -> (namespace global atom, export atom).
     pub live_globals: FxHashMap<Atom, (Atom, Atom)>,
+    global_cache: global_cache::GlobalCache,
     pub open_upvals: Vec<OpenUpvalue>,
     pub open_upvals_top: u32,
     pub open_by_upval: Vec<u32>,
@@ -369,6 +371,7 @@ impl Vm {
             globals: Vec::new(),
             global_index: FxHashMap::default(),
             live_globals: FxHashMap::default(),
+            global_cache: global_cache::GlobalCache::default(),
             open_upvals: Vec::new(),
             open_upvals_top: 0,
             open_by_upval: Vec::new(),
