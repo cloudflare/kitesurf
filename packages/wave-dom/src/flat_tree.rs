@@ -8,7 +8,7 @@ use markup5ever::{local_name, LocalName};
 use rustc_hash::FxHashMap;
 
 use crate::element::{ElementData, NamespaceId};
-use crate::{Document, NodeId, NodeKind};
+use crate::{Document, NodeId, NodeKind, TreeLinks};
 
 const VOID_ELEMENTS: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
@@ -271,25 +271,54 @@ pub fn containing_shadow_root(doc: &Document, node: NodeId) -> Option<NodeId> {
 
 /// Concatenate the text of `node`'s descendants in the light tree.
 pub fn text_content(doc: &Document, node: NodeId) -> String {
+    let Some(links) = doc.links(node) else {
+        return String::new();
+    };
+    match links.kind {
+        NodeKind::Text => return doc.text(node).unwrap_or_default().to_owned(),
+        kind if !is_text_container(kind) => return String::new(),
+        _ => {}
+    }
     let mut out = String::new();
-    let mut stack = vec![node];
-    while let Some(current) = stack.pop() {
-        let Some(links) = doc.links(current) else {
-            continue;
+    let mut current = links.first_child;
+    while let Some(id) = current {
+        let Some(links) = doc.links(id) else {
+            break;
         };
         match links.kind {
-            NodeKind::Text => {
-                if let Some(text) = doc.text(current) {
-                    out.push_str(text);
-                }
-            }
-            NodeKind::Element | NodeKind::ShadowRoot | NodeKind::Document => {
-                push_light_children_reversed(doc, current, &mut stack);
+            NodeKind::Text => out.push_str(doc.text(id).unwrap_or_default()),
+            kind if is_text_container(kind) && links.first_child.is_some() => {
+                current = links.first_child;
+                continue;
             }
             _ => {}
         }
+        current = skip_light_subtree(doc, node, links);
     }
     out
+}
+
+fn is_text_container(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Element | NodeKind::ShadowRoot | NodeKind::Document
+    )
+}
+
+// Parent links replace the stack of pending siblings. Stop at the requested
+// root even if its following siblings would otherwise be reachable.
+fn skip_light_subtree<'a>(
+    doc: &'a Document,
+    root: NodeId,
+    mut links: &'a TreeLinks,
+) -> Option<NodeId> {
+    loop {
+        if links.next_sibling.is_some() {
+            return links.next_sibling;
+        }
+        let parent = links.parent.filter(|&parent| parent != root)?;
+        links = doc.links(parent)?;
+    }
 }
 
 enum SerializeStep {
@@ -1133,5 +1162,102 @@ mod tests {
         assert_eq!(serialize_outer_html(&doc, shadow), "<span></span>");
         assert_eq!(serialize_inner_html(&doc, shadow), "<span></span>");
         assert_eq!(text_content(&doc, host), "");
+    }
+
+    fn append_element(doc: &mut Document, parent: NodeId, name: &str) -> NodeId {
+        let node = html_element(doc, name);
+        assert!(doc.append_child(parent, node));
+        node
+    }
+
+    fn append_text(doc: &mut Document, parent: NodeId, text: &str) {
+        let node = text_node(doc, text);
+        assert!(doc.append_child(parent, node));
+    }
+
+    #[test]
+    fn text_content_reads_light_descendants_in_order_within_the_root() {
+        let mut doc = Document::new();
+        let root = doc.root();
+        let outer = append_element(&mut doc, root, "section");
+        let div = append_element(&mut doc, outer, "div");
+        append_text(&mut doc, div, "a");
+        let span = append_element(&mut doc, div, "span");
+        append_text(&mut doc, span, "b");
+        let em = append_element(&mut doc, span, "em");
+        append_text(&mut doc, em, "c");
+        let comment = doc.create_comment("skip");
+        doc.append_child(div, comment);
+        append_text(&mut doc, div, "d");
+        let empty = append_element(&mut doc, div, "p");
+        append_text(&mut doc, div, "e");
+        append_text(&mut doc, outer, "outside");
+
+        assert_eq!(text_content(&doc, div), "abcde");
+        assert_eq!(text_content(&doc, span), "bc");
+        assert_eq!(text_content(&doc, em), "c");
+        assert_eq!(text_content(&doc, empty), "");
+        assert_eq!(text_content(&doc, root), "abcdeoutside");
+    }
+
+    #[test]
+    fn text_content_of_leaves_empty_and_stale_nodes() {
+        let mut doc = Document::new();
+        let text = text_node(&mut doc, "leaf");
+        let blank = text_node(&mut doc, "");
+        let comment = doc.create_comment("note");
+        let pi = doc.create_processing_instruction("pi", "data");
+        assert_eq!(text_content(&doc, text), "leaf");
+        assert_eq!(text_content(&doc, blank), "");
+        assert_eq!(text_content(&doc, comment), "");
+        assert_eq!(text_content(&doc, pi), "");
+
+        let holder = html_element(&mut doc, "div");
+        assert_eq!(text_content(&doc, holder), "");
+        for child in [blank, comment, pi] {
+            assert!(doc.append_child(holder, child));
+        }
+        let shell = append_element(&mut doc, holder, "span");
+        assert_eq!(text_content(&doc, shell), "");
+        assert_eq!(text_content(&doc, holder), "");
+        doc.append_child(holder, text);
+        assert_eq!(text_content(&doc, holder), "leaf");
+
+        doc.remove_node(holder);
+        assert_eq!(text_content(&doc, holder), "");
+        assert_eq!(text_content(&doc, text), "");
+    }
+
+    #[test]
+    fn text_content_excludes_template_contents_and_shadow_trees() {
+        let mut doc = Document::new();
+        let root = doc.root();
+        let template = append_element(&mut doc, root, "template");
+        let contents = doc.create_node(NodeKind::Document);
+        doc.element_mut(template)
+            .expect("template element")
+            .ensure_rare()
+            .template_contents = Some(contents);
+        let inner = append_element(&mut doc, contents, "span");
+        append_text(&mut doc, inner, "inner");
+        append_text(&mut doc, template, "direct");
+        assert_eq!(text_content(&doc, template), "direct");
+        assert_eq!(text_content(&doc, contents), "inner");
+
+        let (host, shadow) = shadow_host(&mut doc);
+        append_text(&mut doc, shadow, "shadow ");
+        let slot = append_element(&mut doc, shadow, "slot");
+        append_text(&mut doc, slot, "fallback");
+        let tail = append_element(&mut doc, shadow, "b");
+        append_text(&mut doc, tail, " tail");
+        let light = append_element(&mut doc, host, "p");
+        append_text(&mut doc, light, "light");
+        assign_slots(&mut doc, shadow);
+        assert_eq!(flat_children(&doc, slot), vec![light]);
+
+        assert_eq!(text_content(&doc, host), "light");
+        assert_eq!(text_content(&doc, shadow), "shadow fallback tail");
+        assert_eq!(text_content(&doc, slot), "fallback");
+        assert_eq!(text_content(&doc, root), "directlight");
     }
 }
