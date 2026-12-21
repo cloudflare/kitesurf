@@ -187,7 +187,7 @@ impl<'a> Compiler<'a> {
             let this_atom = self.atom_this;
             for frame in hidden.iter_mut() {
                 let start_reg = frame.start_reg;
-                let mut fresh = ScopeFrame::new(start_reg);
+                let mut fresh = ScopeFrame::new(start_reg, frame.wide_start);
                 for binding in &frame.bindings {
                     if binding.atom == this_atom {
                         fresh.push_binding(*binding);

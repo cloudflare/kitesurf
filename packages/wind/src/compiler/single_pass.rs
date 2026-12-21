@@ -282,7 +282,7 @@ impl<'a> SinglePass<'a> {
             labels: SmallVec::new(),
             fixups: SmallVec::new(),
             locals_next: 1,
-            wide_locals_next: 256,
+            wide_locals_next: WIDE_SLOT_BASE,
             temp_live: 0,
             max_regs: 1,
             max_fast_regs: 1,
@@ -312,7 +312,8 @@ impl<'a> SinglePass<'a> {
 
     pub(super) fn enter_scope(&mut self, start_reg: u8) -> usize {
         let f = &mut self.funcs[self.cur_func];
-        f.scopes.push(ScopeFrame::new(start_reg));
+        let frame = ScopeFrame::new(start_reg, f.wide_locals_next);
+        f.scopes.push(frame);
         let idx = f.scopes.len() - 1;
         if let Some(list) = self.unresolved.last_mut() {
             list.push(SmallVec::new());

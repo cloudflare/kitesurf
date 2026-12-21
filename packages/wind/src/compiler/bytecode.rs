@@ -181,6 +181,8 @@ impl BinaryConstOp {
     }
 }
 
+pub(crate) const WIDE_SLOT_BASE: u16 = 256;
+
 /// Cold/extended sub-opcodes dispatched through `Opcode::Ext`.
 #[repr(u16)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -209,6 +211,8 @@ pub enum ExtOp {
     NewRegExp = 21,
     Throw = 22,
     CheckTdz = 23,
+    /// Fast registers and wide slots grow separately, so each needs its own cutoff.
+    /// A zero payload preserves the single-pass compiler's contiguous range from arg0.
     CloseUpvals = 24,
     GetIter = 25,
     IterNext = 26,
