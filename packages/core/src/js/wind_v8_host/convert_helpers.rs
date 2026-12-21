@@ -2,16 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Host prototype mirroring and declared function length for converted values.
-
-use core::num::NonZeroU32;
-
 use js_sys::{Array, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
-use wind::compiler::bytecode::{ChunkBody, ExtOp, Opcode, decode_a, decode_op};
-use wind::host::{HostHandle, HostHooks};
-use wind::value::{ChunkId, ObjectId, Value};
-use wind::vm::{Vm, get_property};
+use wind::host::HostHandle;
+use wind::value::{ObjectId, Value};
+use wind::vm::Vm;
 
 use super::super::handles::{SharedRef, VmSwap};
 
@@ -79,76 +74,4 @@ pub(crate) fn host_object_for_slot(
         shared.borrow_mut().wind_objs.insert(slot, id);
     }
     wrapper
-}
-
-fn rest_params_leading(body: &ChunkBody) -> Option<u16> {
-    let mut index = 0;
-    while index < body.code.len() {
-        let word = body.code[index];
-        if decode_op(word) == Opcode::Ext {
-            if index + 1 >= body.code.len() {
-                break;
-            }
-            if decode_a(word) == ExtOp::RestParams as u8 {
-                let leading = u16::try_from(body.code[index + 1]).ok()?;
-                return (leading < body.param_count).then_some(leading);
-            }
-            index += 2;
-        } else {
-            index += 1;
-        }
-    }
-    None
-}
-
-/// Wind's `param_count` includes a trailing rest parameter; report the declared `length` instead.
-pub(crate) fn closure_declared_length(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    observed: f64,
-) -> Option<f64> {
-    if !observed.is_finite() || observed < 1.0 || observed.fract() != 0.0 {
-        return None;
-    }
-    let id = value.as_object()?;
-    if vm.heap.kind_of(id) != wind::heap::ObjectKind::Closure {
-        return None;
-    }
-    let name_atom = vm.atoms.intern("name");
-    let name_value = get_property(vm, host, value, name_atom).ok()?;
-    let name = wind_string_lossy(vm, name_value)?;
-    let total = vm.chunks.len();
-    let mut found: Option<u16> = None;
-    for raw in 1..=total {
-        let Some(raw_id) = NonZeroU32::new(raw as u32) else {
-            continue;
-        };
-        let Some(entry) = vm.chunks.get(ChunkId::new(raw_id)) else {
-            continue;
-        };
-        let Some(body) = entry.as_resident() else {
-            continue;
-        };
-        if f64::from(body.param_count) != observed {
-            continue;
-        }
-        let Some(leading) = rest_params_leading(body) else {
-            continue;
-        };
-        let chunk_name = vm.atoms.resolve(body.name).unwrap_or("");
-        let matches = if name.is_empty() {
-            chunk_name.is_empty()
-        } else {
-            chunk_name == name
-        };
-        if !matches {
-            continue;
-        }
-        if found.is_some_and(|previous| previous != leading) {
-            return None;
-        }
-        found = Some(leading);
-    }
-    found.map(f64::from)
 }

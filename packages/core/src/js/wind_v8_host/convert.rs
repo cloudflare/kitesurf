@@ -9,7 +9,7 @@ use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wind::builtins::bigint_ops;
-use wind::host::{HostHandle, HostHooks, PropDesc};
+use wind::host::{HostHandle, HostHooks};
 use wind::value::{ObjectId, StringId, SymbolId, Value};
 use wind::vm::{Vm, get_element, get_property, set_element};
 
@@ -21,7 +21,7 @@ use crate::js::wind_bridge::WindBridgeHost;
 #[path = "convert_helpers.rs"]
 mod helpers;
 
-pub(super) use helpers::{closure_declared_length, host_object_for_slot};
+pub(super) use helpers::host_object_for_slot;
 use helpers::{attach_host_proto, js_has_surrogates, wind_string_lossy};
 
 const MAX_DEPTH: u32 = 32;
@@ -809,26 +809,6 @@ fn v8_intrinsic_constructor(vm: &Vm, value: Value) -> Option<JsValue> {
     candidate.is_function().then_some(candidate)
 }
 
-pub(super) fn ensure_closure_meta(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    key: &JsValue,
-    key_wind: Value,
-) {
-    if !matches!(key.as_string().as_deref(), Some("length" | "name")) {
-        return;
-    }
-    let Some(id) = value.as_object() else {
-        return;
-    };
-    if vm.heap.kind_of(id) != wind::heap::ObjectKind::Closure {
-        return;
-    }
-    // Wind installs closure length and name lazily; an empty define triggers that setup.
-    let _ = wind::vm::define_own_property(vm, host, value, key_wind, &PropDesc::default());
-}
-
 fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue, receiver: &JsValue) -> JsValue {
     let Some(value) = proxy_value_for_target(shared, target) else {
         return JsValue::UNDEFINED;
@@ -837,20 +817,12 @@ fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue, receiver: &JsV
     with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
         let key_wind = key_to_wind(vm, host, shared, key);
         let receiver_wind = v8_to_wind_in(vm, host, shared, receiver, 0);
-        ensure_closure_meta(vm, host, value, key, key_wind);
-        let mut out = if receiver_wind.to_bits() == value.to_bits() {
+        let out = if receiver_wind.to_bits() == value.to_bits() {
             get_element(vm, host, value, key_wind).unwrap_or(Value::UNDEFINED)
         } else {
             proxy_traps::reflect_call(vm, host, "get", &[value, key_wind, receiver_wind])
                 .unwrap_or(Value::UNDEFINED)
         };
-        if key.as_string().as_deref() == Some("length") {
-            if let Some(observed) = out.as_f64() {
-                if let Some(length) = closure_declared_length(vm, host, value, observed) {
-                    out = Value::from_number(length);
-                }
-            }
-        }
         if constructor_key {
             if let Some(intrinsic) = v8_intrinsic_constructor(vm, out) {
                 return intrinsic;
