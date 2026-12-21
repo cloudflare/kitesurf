@@ -273,6 +273,11 @@ pub trait PaintResourceProvider {
     ) -> bool {
         false
     }
+
+    /// Measure the horizontal advance of `text` in `node`'s computed font, if known.
+    fn measure_form_text(&self, _node: NodeId, _text: &str, _font_size_px: f32) -> Option<f32> {
+        None
+    }
 }
 
 /// Direct paint sink bypassing `anyrender` translation layers.
@@ -1091,11 +1096,26 @@ fn paint_fragment_entry<S: PaintSink>(
         }
         return;
     }
+    let suppress_empty_table = style.is_some_and(|cv| {
+        let collapsed = matches!(
+            *cv.get_box().get_display(),
+            style::values::computed::Display::TableCell
+        ) && has_collapsed_table_ancestor(fragments, doc, entry.fragment_id);
+        borders_shadows::should_suppress_empty_table_part(
+            doc,
+            fragments,
+            entry.fragment_id,
+            frag,
+            cv,
+            collapsed,
+        )
+    });
     let circular_radii = borders_shadows::shadow_radii(radii);
     let corner_shape = style.map_or(borders_shadows::CornerShape::Round, |cv| {
         uniform_corner_shape(style_extract::border_corner_shapes(cv))
     });
-    let has_shadows = style.is_some_and(|cv| !cv.get_effects().box_shadow.0.is_empty());
+    let has_shadows =
+        !suppress_empty_table && style.is_some_and(|cv| !cv.get_effects().box_shadow.0.is_empty());
     let shadows = if has_shadows {
         style.map_or_else(Vec::new, |cv| {
             style_extract::extract_box_shadows(cv, bounds, radii)
@@ -1107,7 +1127,7 @@ fn paint_fragment_entry<S: PaintSink>(
         let outset: Vec<_> = shadows.iter().copied().filter(|s| !s.inset).collect();
         borders_shadows::paint_box_shadows(sink, bounds, circular_radii, corner_shape, &outset);
     }
-    if let Some(cv) = style {
+    if let Some(cv) = style.filter(|_| !suppress_empty_table) {
         if frag.node_id != propagated_node {
             let (padding_local, content_local) = match grid_child {
                 Some(child) => (child.padding_rect(fragments), child.content_rect(fragments)),
@@ -1203,7 +1223,8 @@ fn paint_fragment_entry<S: PaintSink>(
                 || border_widths.left > 0.0;
             let collapsed_cell = borders_shadows::is_collapsed_border_cell_style(cv)
                 && has_collapsed_table_ancestor(fragments, doc, entry.fragment_id);
-            if has_border && !collapsed_cell {
+            let borderless_part = borders_shadows::is_separated_borderless_table_part(cv);
+            if has_border && !collapsed_cell && !suppress_empty_table && !borderless_part {
                 let spec = style_extract::extract_border_spec(cv, border_widths, bounds);
                 if let Some(node) = frag.node_id {
                     sink.begin_part(node, PaintPartKind::Border);
@@ -1454,6 +1475,12 @@ fn paint_replaced_content<S: PaintSink>(
     if let Some(clip) = clip {
         sink.push_clip(clip);
     }
+    let overflow_clip =
+        svg_overflow_clip(doc, node, content_box, style, replaced, resource.as_ref());
+    let overflow_clipped = overflow_clip.is_some();
+    if let Some(clip) = overflow_clip {
+        sink.push_clip(clip);
+    }
     let iframe = matches!(replaced, Some(ReplacedData::Iframe { .. }))
         || matches!(resource, Some(ReplacedResource::Iframe { .. }));
     if iframe {
@@ -1474,6 +1501,7 @@ fn paint_replaced_content<S: PaintSink>(
             style,
             replaced,
             resource.as_ref(),
+            resources,
             fit,
             object_position,
         );
@@ -1481,9 +1509,37 @@ fn paint_replaced_content<S: PaintSink>(
     if iframe {
         sink.end_part();
     }
+    if overflow_clipped {
+        sink.pop_clip();
+    }
     if clipped {
         sink.pop_clip();
     }
+}
+
+fn svg_overflow_clip(
+    doc: &Document,
+    node: NodeId,
+    content_box: PhysicalRect,
+    style: Option<&style::properties::ComputedValues>,
+    replaced: Option<&ReplacedData>,
+    resource: Option<&ReplacedResource>,
+) -> Option<ClipShape> {
+    let is_svg = matches!(replaced, Some(ReplacedData::Svg(_)))
+        || matches!(resource, Some(ReplacedResource::Svg(_)));
+    if !is_svg {
+        return None;
+    }
+    let is_html_img = doc.element(node).is_some_and(|el| {
+        let local: &str = &el.local_name;
+        el.ns.is_html() && local.eq_ignore_ascii_case("img")
+    });
+    let (clip_x, clip_y) = if is_html_img {
+        (true, true)
+    } else {
+        style.map_or((true, true), style_extract::overflow_clips_axes)
+    };
+    effects_replaced::replaced_overflow_clip_shape(content_box, clip_x, clip_y)
 }
 
 fn draw_replaced_hook<S: PaintSink>(
@@ -1517,6 +1573,7 @@ fn paint_replaced_fallback<S: PaintSink>(
     style: Option<&style::properties::ComputedValues>,
     replaced: Option<&ReplacedData>,
     resource: Option<&ReplacedResource>,
+    resources: Option<&dyn PaintResourceProvider>,
     fit: effects_replaced::ObjectFit,
     object_position: [style::values::computed::LengthPercentage; 2],
 ) {
@@ -1576,7 +1633,9 @@ fn paint_replaced_fallback<S: PaintSink>(
             default_state = doc.default_form_control_state(node).filter(|state| {
                 matches!(
                     state,
-                    FormControlState::TextInput { .. } | FormControlState::TextArea { .. }
+                    FormControlState::TextInput { .. }
+                        | FormControlState::TextArea { .. }
+                        | FormControlState::Range { .. }
                 )
             });
             default_state.as_ref()
@@ -1586,15 +1645,52 @@ fn paint_replaced_fallback<S: PaintSink>(
     if let Some(state) = form_state {
         let accent = style.map_or(Rgba8::new(0, 95, 204, 255), style_extract::accent_color);
         let text_color = control_text_color(style);
+        let caret_color = style.map_or(text_color, style_extract::caret_color);
+        let (font_size, line_height) =
+            style.map_or((16.0, 19.2), style_extract::form_control_metrics);
+        let bidi = style.map_or(
+            backgrounds_text::TextControlBidi::Ltr,
+            style_extract::text_control_bidi,
+        );
         let placeholder = match state {
             FormControlState::TextInput { .. } | FormControlState::TextArea { .. } => {
                 placeholder_color(doc, node)
             }
             _ => backgrounds_text::PLACEHOLDER_COLOR,
         };
-        let focused = doc.get_focussed_node_id() == Some(node);
-        let spec = form_control_spec(state, accent, text_color, placeholder, focused);
-        backgrounds_text::paint_form_control(sink, Some(node), bounds, &spec);
+        let has_author_box = style.is_some_and(|cv| {
+            let borders = style_extract::computed_border_widths(cv);
+            style_extract::has_background(cv)
+                || borders.top > 0.0
+                || borders.right > 0.0
+                || borders.bottom > 0.0
+                || borders.left > 0.0
+        });
+        let draw_box = !has_author_box;
+        let is_text_field = matches!(
+            state,
+            FormControlState::TextInput { .. } | FormControlState::TextArea { .. }
+        );
+        let control_rect = if is_text_field && !draw_box {
+            content_box
+        } else {
+            bounds
+        };
+        let ctx = FormControlContext {
+            node,
+            accent,
+            text_color,
+            caret_color,
+            placeholder_color: placeholder,
+            focused: doc.get_focussed_node_id() == Some(node),
+            font_size,
+            line_height,
+            bidi,
+            draw_box,
+            resources,
+        };
+        let spec = form_control_spec(state, &ctx);
+        backgrounds_text::paint_form_control(sink, Some(node), control_rect, &spec);
     }
 }
 
@@ -1648,29 +1744,102 @@ fn paint_svg_resource<S: PaintSink>(
     sink.end_part();
 }
 
+struct FormControlContext<'a> {
+    node: NodeId,
+    accent: Rgba8,
+    text_color: Rgba8,
+    caret_color: Rgba8,
+    placeholder_color: Rgba8,
+    focused: bool,
+    font_size: f32,
+    line_height: f32,
+    bidi: backgrounds_text::TextControlBidi,
+    draw_box: bool,
+    resources: Option<&'a dyn PaintResourceProvider>,
+}
+
+fn byte_to_char_offset(value: &str, byte_offset: usize) -> usize {
+    let clamped = byte_offset.min(value.len());
+    value
+        .char_indices()
+        .take_while(|&(index, _)| index < clamped)
+        .count()
+}
+
+fn selection_char_range(value: &str, selection: (usize, usize)) -> Option<(usize, usize)> {
+    let a = byte_to_char_offset(value, selection.0);
+    let b = byte_to_char_offset(value, selection.1);
+    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+    (start < end).then_some((start, end))
+}
+
 fn caret_paint(
     value: &str,
     selection: (usize, usize),
     color: Rgba8,
     focused: bool,
 ) -> Option<backgrounds_text::CaretPaint> {
-    if !focused {
+    if !focused || selection.0 != selection.1 {
         return None;
     }
-    let byte_offset = selection.1.min(value.len());
-    let offset = value
-        .char_indices()
-        .take_while(|&(index, _)| index < byte_offset)
-        .count();
+    let offset = byte_to_char_offset(value, selection.1);
     Some(backgrounds_text::CaretPaint { offset, color })
+}
+
+fn char_prefix(text: &str, char_count: usize) -> &str {
+    match text.char_indices().nth(char_count) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
+}
+
+fn caret_line_prefix(text: &str, char_offset: usize, multiline: bool) -> &str {
+    if !multiline {
+        return char_prefix(text, char_offset);
+    }
+    let mut seen = 0usize;
+    for raw_line in text.split('\n') {
+        let len = raw_line.chars().count();
+        if char_offset <= seen + len {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            return char_prefix(line, char_offset - seen);
+        }
+        seen += len + 1;
+    }
+    ""
+}
+
+fn measure_caret_x(
+    ctx: &FormControlContext<'_>,
+    text: &str,
+    multiline: bool,
+    caret: Option<backgrounds_text::CaretPaint>,
+) -> Option<f32> {
+    let provider = ctx.resources?;
+    let caret = caret?;
+    let prefix = caret_line_prefix(text, caret.offset, multiline);
+    provider.measure_form_text(ctx.node, prefix, ctx.font_size)
+}
+
+fn measure_selection_x(
+    ctx: &FormControlContext<'_>,
+    text: &str,
+    multiline: bool,
+    selection: Option<(usize, usize)>,
+) -> Option<(f32, f32)> {
+    if multiline && text.contains('\n') {
+        return None;
+    }
+    let provider = ctx.resources?;
+    let (start, end) = selection?;
+    let x0 = provider.measure_form_text(ctx.node, char_prefix(text, start), ctx.font_size)?;
+    let x1 = provider.measure_form_text(ctx.node, char_prefix(text, end), ctx.font_size)?;
+    Some((x0, x1))
 }
 
 fn form_control_spec(
     state: &FormControlState,
-    accent: Rgba8,
-    text_color: Rgba8,
-    placeholder_color: Rgba8,
-    focused: bool,
+    ctx: &FormControlContext<'_>,
 ) -> backgrounds_text::FormControlPaintSpec {
     use backgrounds_text::FormControlPaintSpec as Spec;
     match state {
@@ -1686,14 +1855,26 @@ fn form_control_spec(
             } else {
                 value.clone()
             };
+            let caret = caret_paint(value, *selection, ctx.caret_color, ctx.focused);
+            let sel = selection_char_range(value, *selection);
+            let caret_x = measure_caret_x(ctx, &text, false, caret);
+            let selection_x = measure_selection_x(ctx, &text, false, sel);
             Spec::TextField {
                 is_placeholder: value.is_empty(),
                 text,
                 placeholder: placeholder.clone(),
-                accent,
-                text_color,
-                placeholder_color,
-                caret: caret_paint(value, *selection, text_color, focused),
+                accent: ctx.accent,
+                text_color: ctx.text_color,
+                placeholder_color: ctx.placeholder_color,
+                caret,
+                selection: sel,
+                font_size: ctx.font_size,
+                line_height: ctx.line_height,
+                multiline: false,
+                bidi: ctx.bidi,
+                draw_box: ctx.draw_box,
+                caret_x,
+                selection_x,
             }
         }
         FormControlState::TextArea {
@@ -1701,22 +1882,36 @@ fn form_control_spec(
             placeholder,
             selection,
             ..
-        } => Spec::TextField {
-            is_placeholder: value.is_empty(),
-            text: value.clone(),
-            placeholder: placeholder.clone(),
-            accent,
-            text_color,
-            placeholder_color,
-            caret: caret_paint(value, *selection, text_color, focused),
-        },
+        } => {
+            let caret = caret_paint(value, *selection, ctx.caret_color, ctx.focused);
+            let sel = selection_char_range(value, *selection);
+            let caret_x = measure_caret_x(ctx, value, true, caret);
+            let selection_x = measure_selection_x(ctx, value, true, sel);
+            Spec::TextField {
+                is_placeholder: value.is_empty(),
+                text: value.clone(),
+                placeholder: placeholder.clone(),
+                accent: ctx.accent,
+                text_color: ctx.text_color,
+                placeholder_color: ctx.placeholder_color,
+                caret,
+                selection: sel,
+                font_size: ctx.font_size,
+                line_height: ctx.line_height,
+                multiline: true,
+                bidi: ctx.bidi,
+                draw_box: ctx.draw_box,
+                caret_x,
+                selection_x,
+            }
+        }
         FormControlState::Checkbox { checked, .. } => Spec::Checkbox {
             checked: *checked,
-            accent,
+            accent: ctx.accent,
         },
         FormControlState::Radio { checked } => Spec::Radio {
             checked: *checked,
-            accent,
+            accent: ctx.accent,
         },
         FormControlState::Range {
             value, min, max, ..
@@ -1727,12 +1922,15 @@ fn form_control_spec(
             } else {
                 0.0
             };
-            Spec::Range { fraction, accent }
+            Spec::Range {
+                fraction,
+                accent: ctx.accent,
+            }
         }
         FormControlState::Select { label, .. } | FormControlState::Button { label } => {
             Spec::Select {
                 label: label.clone(),
-                accent,
+                accent: ctx.accent,
             }
         }
     }
@@ -3145,7 +3343,7 @@ mod tests {
     #[test]
     fn replaced_hooks_run_ahead_of_provider_and_fallback_painting() {
         let mut doc = Document::from_html(
-            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+            "<!doctype html><html><head><style>body{margin:0}iframe{border:0}</style></head><body>\
              <img id='pic' src='a.png' width='40' height='20'>\
              <canvas id='cv' width='30' height='30'></canvas>\
              <svg id='svg' width='20' height='20'></svg>\
@@ -3406,5 +3604,106 @@ mod tests {
         let bytes = sink.finish();
         let flags = u32::from_le_bytes(bytes[41..45].try_into().unwrap());
         assert_eq!(flags & (1 << 2), 0, "omitted background stays transparent");
+    }
+
+    #[test]
+    fn empty_cells_hide_suppresses_empty_cell_and_preserves_visible_content() {
+        let red = Rgba8::new(255, 0, 0, 255);
+        let green = Rgba8::new(0, 128, 0, 255);
+        let sink = paint_html(
+            "<!doctype html><html><head><style>\
+             table{border-collapse:separate;empty-cells:hide}\
+             td{width:20px;height:20px}\
+             .e{background:rgb(255,0,0);border:2px solid rgb(255,0,0)}\
+             .v{background:rgb(0,128,0);border:2px solid rgb(0,128,0)}\
+             </style></head><body><table><tr>\
+             <td class='e'> </td>\
+             <td class='e'><span style='visibility:hidden'>x</span></td>\
+             <td class='v'>&nbsp;</td>\
+             </tr></table></body></html>",
+            viewport(),
+        );
+        assert!(
+            !sink.fills.iter().any(|(_, c)| *c == red),
+            "empty cells must suppress background and border: {:?}",
+            sink.fills
+        );
+        assert!(
+            sink.fills.iter().any(|(_, c)| *c == green),
+            "cell with &nbsp; must still paint background"
+        );
+    }
+
+    #[test]
+    fn range_input_uses_accent_color_without_explicit_form_state() {
+        let pink = Rgba8::new(255, 0, 128, 255);
+        let sink = paint_html(
+            "<!doctype html><html><body style='margin:0'>\
+             <input type='range' value='50' style='accent-color:rgb(255,0,128);width:200px;height:24px'>\
+             </body></html>",
+            viewport(),
+        );
+        assert!(
+            sink.fills.iter().any(|(_, c)| *c == pink),
+            "range input must paint track/thumb with accent-color: {:?}",
+            sink.fills
+        );
+    }
+
+    #[test]
+    fn svg_overflow_clips_hidden_and_img_but_not_visible_inline_svg() {
+        struct SvgProvider([NodeId; 3]);
+        impl PaintResourceProvider for SvgProvider {
+            fn replaced(&self, node: NodeId) -> Option<ReplacedResource> {
+                self.0.contains(&node).then(|| {
+                    ReplacedResource::Svg(SvgResource {
+                        commands: Vec::new(),
+                        natural_width: 40.0,
+                        natural_height: 40.0,
+                    })
+                })
+            }
+        }
+        let (doc, layout) = layout_html(
+            "<!doctype html><html><body style='margin:0'>\
+             <img id='i' width='40' height='40' src='a.svg'>\
+             <svg id='h' width='40' height='40' style='overflow:hidden'></svg>\
+             <svg id='v' width='40' height='40' style='overflow:visible'></svg>\
+             </body></html>",
+        );
+        let nodes = [
+            doc.query_selector(doc.root(), "#i").unwrap().unwrap(),
+            doc.query_selector(doc.root(), "#h").unwrap().unwrap(),
+            doc.query_selector(doc.root(), "#v").unwrap().unwrap(),
+        ];
+        let mut builder = DisplayListBuilder::new();
+        let mut sink = RecordingSink::default();
+        let provider = SvgProvider(nodes);
+        builder.paint_document_with_resources(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut sink,
+            Some(&provider),
+        );
+        let rect_clips: Vec<PhysicalRect> = sink
+            .clips
+            .iter()
+            .filter_map(|c| match c {
+                ClipShape::Rect(r)
+                    if (r.width - 40.0).abs() < 0.5 && (r.height - 40.0).abs() < 0.5 =>
+                {
+                    Some(*r)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rect_clips.len(),
+            2,
+            "img SVG and overflow:hidden SVG clip to 40x40; overflow:visible SVG does not: {:?}",
+            sink.clips
+        );
     }
 }

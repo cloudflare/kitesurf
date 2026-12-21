@@ -1594,8 +1594,10 @@ impl IntrinsicSize {
             Self::Size([width, height]) if width > 0.0 && height > 0.0 => [width, height],
             Self::Width(width) if width > 0.0 => [width, area[1]],
             Self::Height(height) if height > 0.0 => [area[0], height],
-            Self::Ratio(ratio) if ratio > 0.0 && area[0] > 0.0 && area[1] > 0.0 => {
-                if area[0] / area[1] > ratio {
+            Self::Ratio(ratio) if ratio > 0.0 => {
+                if area[0] <= 0.0 || area[1] <= 0.0 {
+                    [0.0, 0.0]
+                } else if area[0] / area[1] > ratio {
                     [area[1] * ratio, area[1]]
                 } else {
                     [area[0], area[0] / ratio]
@@ -1607,21 +1609,32 @@ impl IntrinsicSize {
 
     fn cover_or_contain(self, area: [f32; 2], cover: bool) -> [f32; 2] {
         let Some(ratio) = self.ratio() else {
-            return self.auto(area);
+            return area;
         };
-        if ratio <= 0.0 || area[0] <= 0.0 || area[1] <= 0.0 {
-            return self.auto(area);
+        if area[0] <= 0.0 && area[1] <= 0.0 {
+            return [0.0, 0.0];
         }
-        let (width, height) = if area[0] / area[1] > ratio {
-            (area[1] * ratio, area[1])
-        } else {
-            (area[0], area[0] / ratio)
-        };
         if !cover {
-            return [width, height];
+            if area[0] <= 0.0 || area[1] <= 0.0 {
+                return [0.0, 0.0];
+            }
+            return if area[0] / area[1] > ratio {
+                [area[1] * ratio, area[1]]
+            } else {
+                [area[0], area[0] / ratio]
+            };
         }
-        let scale = (area[0] / width).max(area[1] / height);
-        [width * scale, height * scale]
+        if area[1] <= 0.0 {
+            return [area[0], area[0] / ratio];
+        }
+        if area[0] <= 0.0 {
+            return [area[1] * ratio, area[1]];
+        }
+        if area[0] / area[1] > ratio {
+            [area[0], area[0] / ratio]
+        } else {
+            [area[1] * ratio, area[1]]
+        }
     }
 
     fn explicit_auto_axis(self, given: f32, horizontal: bool, area: [f32; 2]) -> f32 {
@@ -1640,6 +1653,8 @@ impl IntrinsicSize {
                     given * ratio
                 }
             }
+            Self::Height(height) if horizontal && height > 0.0 => height,
+            Self::Width(width) if !horizontal && width > 0.0 => width,
             _ => {
                 if horizontal {
                     area[1]
@@ -1715,7 +1730,7 @@ fn layer_geometry(
         .cloned()
         .unwrap_or_else(BackgroundSize::auto);
     let area = [origin_rect.width.max(0.0), origin_rect.height.max(0.0)];
-    let (mut width, mut height) = match size_kind {
+    let (width, height) = match size_kind {
         BackgroundSize::ExplicitSize { width, height } => {
             let w = resolve_size_component(&width, origin_rect.width);
             let h = resolve_size_component(&height, origin_rect.height);
@@ -1738,12 +1753,16 @@ fn layer_geometry(
             (size[0], size[1])
         }
     };
-    if !width.is_finite() || width <= 0.0 {
-        width = origin_rect.width.max(0.0);
-    }
-    if !height.is_finite() || height <= 0.0 {
-        height = origin_rect.height.max(0.0);
-    }
+    let width = if width.is_finite() {
+        width.max(0.0)
+    } else {
+        0.0
+    };
+    let height = if height.is_finite() {
+        height.max(0.0)
+    } else {
+        0.0
+    };
     let pos_x = nth_layer(bg.position_x, index)
         .map_or(0.0, |lp| resolve_position_lp(lp, origin_rect.width - width));
     let pos_y = nth_layer(bg.position_y, index).map_or(0.0, |lp| {
@@ -2090,6 +2109,9 @@ fn extract_image_layer(
                 .and_then(|p| node.and_then(|n| p.background_image_work(n, url_str)))
                 .or_else(|| data_svg_work(url_str));
             let g = geometry(IntrinsicSize::from_provider(natural_width, natural_height));
+            if g.tile_size[0] <= 0.0 || g.tile_size[1] <= 0.0 {
+                return None;
+            }
             Some(BackgroundLayer::TiledImage {
                 image_hash: hash,
                 tile_size: wave_layout::geometry::PhysicalSize {
@@ -2108,6 +2130,9 @@ fn extract_image_layer(
         }
         Image::Gradient(gradient) => {
             let g = geometry(IntrinsicSize::None);
+            if g.tile_size[0] <= 0.0 || g.tile_size[1] <= 0.0 {
+                return None;
+            }
             match gradient.as_ref() {
                 style::values::computed::Gradient::Linear {
                     direction,
@@ -2485,6 +2510,59 @@ pub fn accent_color(cv: &ComputedValues) -> Rgba8 {
         ColorOrAuto::Color(color) => resolve_color(color, &current),
         ColorOrAuto::Auto => Rgba8::new(0, 95, 204, 255),
     }
+}
+
+/// Extract the computed `caret-color`, falling back to `currentColor` for `auto`.
+pub fn caret_color(cv: &ComputedValues) -> Rgba8 {
+    let current = current_color(cv);
+    match &cv.get_inherited_ui().caret_color.0 {
+        ColorOrAuto::Color(color) => resolve_color(color, &current),
+        ColorOrAuto::Auto => absolute_to_rgba8(&current),
+    }
+}
+
+/// Extract computed `(font_size, line_height)` in CSS pixels for form controls.
+pub fn form_control_metrics(cv: &ComputedValues) -> (f32, f32) {
+    use style::values::computed::LineHeight;
+    let font = cv.get_font();
+    let raw_size = font.font_size.used_size.0.px();
+    let font_size = if raw_size.is_finite() && raw_size > 0.0 {
+        raw_size
+    } else {
+        16.0
+    };
+    let line_height = match font.line_height {
+        LineHeight::Normal => font_size * 1.2,
+        LineHeight::Number(number) => (font_size * number.0).max(1.0),
+        LineHeight::Length(length) => length.px().max(1.0),
+    };
+    (font_size, line_height)
+}
+
+/// Extract the visual bidi mode for a text form control.
+pub fn text_control_bidi(cv: &ComputedValues) -> crate::backgrounds_text::TextControlBidi {
+    use crate::backgrounds_text::TextControlBidi;
+    use style::values::computed::{DirectionProperty, UnicodeBidi};
+    if matches!(*cv.get_unicode_bidi(), UnicodeBidi::Plaintext) {
+        return TextControlBidi::Plaintext;
+    }
+    if matches!(
+        *cv.get_inherited_box().get_direction(),
+        DirectionProperty::Rtl
+    ) {
+        TextControlBidi::Rtl
+    } else {
+        TextControlBidi::Ltr
+    }
+}
+
+/// Return `(clip_x, clip_y)` indicating whether CSS `overflow` clips each axis.
+pub fn overflow_clips_axes(cv: &ComputedValues) -> (bool, bool) {
+    use style::values::computed::Overflow;
+    (
+        *cv.get_overflow_x() != Overflow::Visible,
+        *cv.get_overflow_y() != Overflow::Visible,
+    )
 }
 
 #[cfg(test)]
@@ -3120,5 +3198,89 @@ mod tests {
             Some([10.0, 5.0, 10.0, 5.0, 10.0, 5.0, 10.0, 5.0])
         );
         assert!(shadows[0].radii.iter().all(|r| (*r - 10.0).abs() < 1e-3));
+    }
+
+    #[test]
+    fn calc_background_size_clamped_to_zero_omits_layer() {
+        struct SingleBgProvider(f32, f32);
+        impl PaintResourceProvider for SingleBgProvider {
+            fn background_image(&self, _node: NodeId, _url: &str) -> Option<(u64, f32, f32)> {
+                Some((42, self.0, self.1))
+            }
+        }
+        let rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 50.0,
+        };
+        let (doc, node) = style_of(
+            "background-image: url(a.png); background-repeat: no-repeat; \
+             background-size: calc(50px + 50%) calc(10px - 50%)",
+        );
+        let provider = SingleBgProvider(32.0, 32.0);
+        let layers = doc
+            .with_computed_style(node, |cv| {
+                extract_background_layers(
+                    cv,
+                    Some(node),
+                    rect,
+                    rect,
+                    rect,
+                    [CornerRadius::ZERO; 4],
+                    PhysicalEdges::default(),
+                    PhysicalEdges::default(),
+                    Some(&provider),
+                )
+            })
+            .expect("computed style");
+        assert!(layers.is_empty(), "zero-height calc() omits background");
+    }
+
+    #[test]
+    fn intrinsic_size_one_sided_and_cover_contain_match_css_backgrounds() {
+        let area = [80.0, 100.0];
+        let only_w = IntrinsicSize::from_provider(60.0, 0.0);
+        assert_eq!(only_w.auto(area), [60.0, 100.0]);
+        assert_eq!(only_w.cover_or_contain(area, false), [80.0, 100.0]);
+        assert_eq!(only_w.cover_or_contain(area, true), [80.0, 100.0]);
+        assert_close(only_w.explicit_auto_axis(50.0, false, area), 60.0);
+        assert_close(only_w.explicit_auto_axis(50.0, true, area), 100.0);
+
+        let only_h = IntrinsicSize::from_provider(0.0, 60.0);
+        assert_eq!(only_h.auto(area), [80.0, 60.0]);
+        assert_eq!(only_h.cover_or_contain(area, false), [80.0, 100.0]);
+        assert_eq!(only_h.cover_or_contain(area, true), [80.0, 100.0]);
+        assert_close(only_h.explicit_auto_axis(50.0, true, area), 60.0);
+        assert_close(only_h.explicit_auto_axis(50.0, false, area), 80.0);
+
+        let ratio = IntrinsicSize::from_provider(-(4.0 / 6.0), 0.0);
+        let contain = ratio.cover_or_contain(area, false);
+        assert_close(contain[0], 200.0 / 3.0);
+        assert_close(contain[1], 100.0);
+        let cover = ratio.cover_or_contain(area, true);
+        assert_close(cover[0], 80.0);
+        assert_close(cover[1], 120.0);
+    }
+
+    #[test]
+    fn caret_color_and_form_metrics_extract_computed_values() {
+        let (doc, node) = style_of(
+            "color: transparent; caret-color: rgb(255, 0, 0); font: 16px/24px monospace; \
+             direction: rtl",
+        );
+        let (caret, metrics, bidi) = doc
+            .with_computed_style(node, |cv| {
+                (
+                    caret_color(cv),
+                    form_control_metrics(cv),
+                    text_control_bidi(cv),
+                )
+            })
+            .expect("computed style");
+        assert_eq!(caret, Rgba8::new(255, 0, 0, 255));
+        assert_close(metrics.0, 16.0);
+        assert_close(metrics.1, 24.0);
+        assert_eq!(bidi, crate::backgrounds_text::TextControlBidi::Rtl);
     }
 }

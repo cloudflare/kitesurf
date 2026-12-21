@@ -4,16 +4,17 @@
 
 //! CSS border geometry, outlines, and box-shadow painting.
 
-use crate::style_extract::{current_color, resolve_color};
+use crate::style_extract::{current_color, resolve_color, resolve_element_node};
 use crate::{BoxShadowParams, ClipShape, PaintSink, Rgba8};
 use kurbo::{BezPath, Point, Vec2};
 use style::color::AbsoluteColor;
 use style::properties::ComputedValues;
 use style::values::computed::{
-    BorderCollapse, BorderSideWidth, BorderStyle, Color, DirectionProperty, Display, Visibility,
+    BorderCollapse, BorderSideWidth, BorderStyle, Color, DirectionProperty, Display, EmptyCells,
+    Visibility, WhiteSpaceCollapse,
 };
-use wave_dom::{Document, NodeId};
-use wave_layout::fragment::FragmentTree;
+use wave_dom::{Document, NodeId, NodeKind};
+use wave_layout::fragment::{Fragment, FragmentTree, LineItem};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
 use wave_layout::FragmentId;
 
@@ -1409,6 +1410,260 @@ pub fn shadow_radii(radii: [CornerRadius; 4]) -> [f32; 4] {
     circular_radii(radii)
 }
 
+/// Whether a table part cannot paint individual borders in the separated model.
+pub fn is_separated_borderless_table_part(cv: &ComputedValues) -> bool {
+    matches!(
+        *cv.get_box().get_display(),
+        Display::TableRow
+            | Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+            | Display::TableColumn
+            | Display::TableColumnGroup
+    )
+}
+
+/// Whether a table part or cell must suppress its background and borders.
+pub fn should_suppress_empty_table_part(
+    doc: &Document,
+    fragments: &FragmentTree,
+    frag_id: FragmentId,
+    frag: &Fragment,
+    cv: &ComputedValues,
+    collapsed_ancestor: bool,
+) -> bool {
+    match *cv.get_box().get_display() {
+        Display::TableColumn | Display::TableColumnGroup => true,
+        Display::TableRow
+        | Display::TableRowGroup
+        | Display::TableHeaderGroup
+        | Display::TableFooterGroup => !table_part_has_cell_fragment(doc, fragments, frag_id),
+        Display::TableCell => {
+            if collapsed_ancestor
+                || !matches!(
+                    cv.get_inherited_table().border_collapse,
+                    BorderCollapse::Separate
+                )
+                || !matches!(cv.get_inherited_table().empty_cells, EmptyCells::Hide)
+            {
+                return false;
+            }
+            is_empty_table_cell(doc, fragments, frag_id, frag)
+        }
+        _ => false,
+    }
+}
+
+fn table_part_has_cell_fragment(
+    doc: &Document,
+    fragments: &FragmentTree,
+    root_frag: FragmentId,
+) -> bool {
+    let mut stack: Vec<FragmentId> = fragments.children(root_frag).collect();
+    while let Some(id) = stack.pop() {
+        let Some(child) = fragments.get(id) else {
+            continue;
+        };
+        let is_container = child.node_id.is_some_and(|node| {
+            doc.with_computed_style(node, is_separated_borderless_table_part)
+                .unwrap_or(false)
+        });
+        if is_container {
+            stack.extend(fragments.children(id));
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_empty_table_cell(
+    doc: &Document,
+    fragments: &FragmentTree,
+    frag_id: FragmentId,
+    frag: &Fragment,
+) -> bool {
+    if cell_has_visible_line_content(doc, fragments, frag) {
+        return false;
+    }
+    if cell_has_visible_child_fragment(doc, fragments, frag_id) {
+        return false;
+    }
+    if let Some(cell_node) = frag.node_id {
+        if cell_dom_has_visible_content(doc, cell_node) {
+            return false;
+        }
+    }
+    true
+}
+
+fn text_is_non_empty_for_empty_cells(text: &str, collapse: WhiteSpaceCollapse) -> bool {
+    match collapse {
+        WhiteSpaceCollapse::Preserve
+        | WhiteSpaceCollapse::BreakSpaces
+        | WhiteSpaceCollapse::PreserveSpaces => !text.is_empty(),
+        WhiteSpaceCollapse::PreserveBreaks => text
+            .chars()
+            .any(|ch| !matches!(ch, ' ' | '\t' | '\r' | '\x0C')),
+        WhiteSpaceCollapse::Collapse => text
+            .chars()
+            .any(|ch| !matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0C')),
+    }
+}
+
+fn text_node_is_visible_non_empty(
+    doc: &Document,
+    text_node: NodeId,
+    range: Option<(usize, usize)>,
+) -> bool {
+    let Some(owner) = resolve_element_node(doc, text_node) else {
+        return false;
+    };
+    let Some((visible, collapse)) = doc.with_computed_style(owner, |cv| {
+        (
+            matches!(cv.get_inherited_box().visibility, Visibility::Visible),
+            cv.get_inherited_text().white_space_collapse,
+        )
+    }) else {
+        return false;
+    };
+    if !visible {
+        return false;
+    }
+    let Some(full) = doc.text(text_node) else {
+        return false;
+    };
+    let slice = match range {
+        Some((start, end)) => full.get(start..end).unwrap_or(full),
+        None => full,
+    };
+    text_is_non_empty_for_empty_cells(slice, collapse)
+}
+
+fn element_visibility_visible(doc: &Document, node: NodeId) -> bool {
+    let Some(owner) = resolve_element_node(doc, node) else {
+        return true;
+    };
+    doc.with_computed_style(owner, |cv| {
+        matches!(cv.get_inherited_box().visibility, Visibility::Visible)
+    })
+    .unwrap_or(true)
+}
+
+fn line_item_is_visible_content(doc: &Document, item: &LineItem) -> bool {
+    match item {
+        LineItem::TextRun {
+            node_id,
+            glyph_len,
+            source_start,
+            source_end,
+            ..
+        } if *glyph_len > 0 => match *node_id {
+            Some(node) if doc.text(node).is_some() => text_node_is_visible_non_empty(
+                doc,
+                node,
+                Some((*source_start as usize, *source_end as usize)),
+            ),
+            Some(node) => element_visibility_visible(doc, node),
+            None => true,
+        },
+        LineItem::InlineBoxDecoration { node_id, .. } => {
+            node_id.is_none_or(|node| element_visibility_visible(doc, node))
+        }
+        _ => false,
+    }
+}
+
+fn cell_has_visible_line_content(
+    doc: &Document,
+    fragments: &FragmentTree,
+    frag: &Fragment,
+) -> bool {
+    for line in fragments.lines_for(frag) {
+        if fragments
+            .line_items(line)
+            .iter()
+            .any(|item| line_item_is_visible_content(doc, item))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cell_has_visible_child_fragment(
+    doc: &Document,
+    fragments: &FragmentTree,
+    root_frag: FragmentId,
+) -> bool {
+    let mut stack: Vec<FragmentId> = fragments.children(root_frag).collect();
+    while let Some(id) = stack.pop() {
+        let Some(child) = fragments.get(id) else {
+            continue;
+        };
+        let Some(node) = child.node_id else {
+            if cell_has_visible_line_content(doc, fragments, child) {
+                return true;
+            }
+            stack.extend(fragments.children(id));
+            continue;
+        };
+        let is_abs = doc
+            .with_computed_style(node, |cv| cv.get_box().position.is_absolutely_positioned())
+            .unwrap_or(false);
+        if is_abs {
+            continue;
+        }
+        if !child.visibility_hidden() && element_visibility_visible(doc, node) {
+            return true;
+        }
+        stack.extend(fragments.children(id));
+    }
+    false
+}
+
+fn cell_dom_has_visible_content(doc: &Document, cell_node: NodeId) -> bool {
+    let mut stack: Vec<NodeId> = doc.children(cell_node);
+    while let Some(id) = stack.pop() {
+        let Some(links) = doc.links(id) else {
+            continue;
+        };
+        match links.kind {
+            NodeKind::Text => {
+                if text_node_is_visible_non_empty(doc, id, None) {
+                    return true;
+                }
+            }
+            NodeKind::Element => {
+                if check_cell_element_child(doc, id, &mut stack) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn check_cell_element_child(doc: &Document, node: NodeId, stack: &mut Vec<NodeId>) -> bool {
+    let Some((skip, contents, visible)) = doc.with_computed_style(node, |cv| {
+        let display = *cv.get_box().get_display();
+        let skip = display.is_none() || cv.get_box().position.is_absolutely_positioned();
+        let visible = matches!(cv.get_inherited_box().visibility, Visibility::Visible);
+        (skip, display.is_contents(), visible)
+    }) else {
+        return false;
+    };
+    if skip {
+        return false;
+    }
+    if contents || !visible {
+        stack.extend(doc.children(node));
+        return false;
+    }
+    true
+}
+
 /// Whether a computed style is a table box.
 pub fn is_table_style(cv: &ComputedValues) -> bool {
     matches!(
@@ -1604,7 +1859,7 @@ fn offer_collapsed(slots: &mut [CollapsedCandidate], index: usize, candidate: Co
 
 fn paint_vertical_order(rtl: bool, side: usize) -> u32 {
     match (rtl, side) {
-        (false, 3) | (true, 1) => 0,
+        (false, 1) | (true, 3) => 0,
         _ => 1,
     }
 }

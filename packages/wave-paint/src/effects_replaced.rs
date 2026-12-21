@@ -334,6 +334,35 @@ pub fn replaced_clip_shape(
     })
 }
 
+/// Build a content-box clip for replaced SVG/img overflow when either axis clips.
+#[must_use]
+pub fn replaced_overflow_clip_shape(
+    content_box: PhysicalRect,
+    clip_x: bool,
+    clip_y: bool,
+) -> Option<ClipShape> {
+    const UNCLIPPED_REACH: f32 = 1.0e6;
+    if !clip_x && !clip_y {
+        return None;
+    }
+    let (x, width) = if clip_x {
+        (content_box.x, content_box.width.max(0.0))
+    } else {
+        (-UNCLIPPED_REACH, UNCLIPPED_REACH * 2.0)
+    };
+    let (y, height) = if clip_y {
+        (content_box.y, content_box.height.max(0.0))
+    } else {
+        (-UNCLIPPED_REACH, UNCLIPPED_REACH * 2.0)
+    };
+    Some(ClipShape::Rect(PhysicalRect {
+        x,
+        y,
+        width,
+        height,
+    }))
+}
+
 fn rect_overflows(rect: PhysicalRect, bounds: PhysicalRect) -> bool {
     rect.x < bounds.x
         || rect.y < bounds.y
@@ -626,13 +655,17 @@ fn mask_layer_geometry(
         .cloned()
         .unwrap_or_else(BackgroundSize::auto);
     let extent = natural.unwrap_or([origin_rect.width, origin_rect.height]);
-    let (mut width, mut height) = resolve_mask_size(&size, origin_rect, extent);
-    if !width.is_finite() || width <= 0.0 {
-        width = origin_rect.width.max(0.0);
-    }
-    if !height.is_finite() || height <= 0.0 {
-        height = origin_rect.height.max(0.0);
-    }
+    let (width, height) = resolve_mask_size(&size, origin_rect, extent);
+    let width = if width.is_finite() {
+        width.max(0.0)
+    } else {
+        0.0
+    };
+    let height = if height.is_finite() {
+        height.max(0.0)
+    } else {
+        0.0
+    };
     let pos_x = nth_layer(&svg.mask_position_x.0, index)
         .map_or(0.0, |lp| resolve_position_lp(lp, origin_rect.width - width));
     let pos_y = nth_layer(&svg.mask_position_y.0, index).map_or(0.0, |lp| {
@@ -870,6 +903,9 @@ fn mask_gradient_layer(
     current: &AbsoluteColor,
 ) -> Option<BackgroundLayer> {
     let rect = geometry.paint_rect;
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return None;
+    }
     match gradient {
         style::values::computed::Gradient::Linear {
             direction,
