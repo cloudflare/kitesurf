@@ -9,6 +9,7 @@ use std::panic;
 use kurbo::{Affine, BezPath, Point, Shape};
 use style::computed_values::pointer_events::T as PointerEvents;
 use style::computed_values::visibility::T as Visibility;
+use style::selector_parser::PseudoElement;
 use style::values::computed::basic_shape::{BasicShape, ClipPath, ShapeRadius};
 use style::values::computed::{Length, LengthPercentage, PositionOrAuto};
 use style::values::generics::basic_shape::{ShapeBox, ShapeGeometryBox};
@@ -16,6 +17,7 @@ use wasm_bindgen::prelude::*;
 use wave_dom::element::FormControlState;
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
+use wave_layout::query::HitTestResult;
 
 use crate::layout::scroll::{flat_tree_parent, is_display_contents, page_scroll, root_element};
 use crate::wave_doc::WaveDoc;
@@ -43,17 +45,16 @@ fn client_point_in_viewport(doc: &WaveDoc, x: f32, y: f32) -> bool {
     client_x >= 0.0 && client_y >= 0.0 && client_x < viewport.width && client_y < viewport.height
 }
 
-fn top_hit_node(doc: &WaveDoc, x: f32, y: f32) -> Option<NodeId> {
+fn top_hit(doc: &WaveDoc, x: f32, y: f32) -> Option<HitTestResult> {
     let point = viewport_point(doc, x, y);
-    for hit in doc.layout.hit_candidates(point) {
-        let Some(node) = hit.node_id else {
-            continue;
-        };
-        if !clip_excludes_hit(doc, node, x, y) {
-            return Some(node);
-        }
-    }
-    None
+    doc.layout.hit_candidates(point).find(|hit| {
+        hit.node_id
+            .is_some_and(|node| !clip_excludes_hit(doc, node, x, y))
+    })
+}
+
+fn top_hit_node(doc: &WaveDoc, x: f32, y: f32) -> Option<NodeId> {
+    top_hit(doc, x, y)?.node_id
 }
 
 fn is_slot_element(doc: &Document, node: NodeId) -> bool {
@@ -814,29 +815,14 @@ impl DomHandle {
             Err(_) => return 0,
         };
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let point = viewport_point(&doc, x, y);
-            let Some(mut id) = doc.layout.hit_test(point).and_then(|hit| hit.node_id) else {
-                return 0;
-            };
-            for _ in 0..MAX_ANCESTOR_DEPTH {
-                let Some(links) = doc.links(id) else {
-                    return 0;
-                };
-                let Some(parent) = links.parent else {
-                    return 0;
-                };
-                if doc.pe_by_index(parent, 1) == Some(id) {
-                    return 1;
-                }
-                if doc.pe_by_index(parent, 0) == Some(id) {
-                    return 2;
-                }
-                match links.kind {
-                    NodeKind::Text => id = parent,
-                    _ => return 0,
-                }
+            // Use the hit elementAtDocumentPoint uses: the raw top hit can be a clipped-out box,
+            // which would report a pseudo-element that the event target search skipped.
+            let pseudo = top_hit(&doc, x, y).and_then(|hit| doc.layout.hit_pseudo(hit));
+            match pseudo {
+                Some(PseudoElement::Before) => 1,
+                Some(PseudoElement::After) => 2,
+                _ => 0,
             }
-            0
         }));
         result.unwrap_or(0)
     }

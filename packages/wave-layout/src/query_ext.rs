@@ -212,12 +212,16 @@ fn collect_hit_participants(
         let Some(fragment) = tree.get(child) else {
             continue;
         };
-        // A generated box can be laid out under a different ancestor. Its
-        // source order still belongs with the element that generated it.
+        // A generated box can be laid out under a different ancestor. Its source order is still
+        // right after its own element, or a tie would put the element's box on top of it.
         let order = fragment
             .node_id
-            .or_else(|| boxes?.pseudo_origin(fragment.box_id))
-            .map_or(u32::MAX as usize + *counter, |node| node.index() as usize);
+            .map(|node| node.index() as usize * 2)
+            .or_else(|| {
+                let origin = boxes?.pseudo_origin(fragment.box_id)?;
+                Some(origin.index() as usize * 2 + 1)
+            })
+            .unwrap_or(u32::MAX as usize + *counter);
         *counter += 1;
         if fragment.is_stacking_context() {
             let zval = fragment.z_index(tree).unwrap_or(0);
