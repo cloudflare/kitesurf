@@ -1296,8 +1296,12 @@ fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)
             union.height,
         ));
     }
-    let union = union_physical(untransformed_inline_rects(doc, node).into_iter())?;
-    Some((union.x, union.y, union.width, union.height))
+    if let Some(union) = union_physical(untransformed_inline_rects(doc, node).into_iter()) {
+        return Some((union.x, union.y, union.width, union.height));
+    }
+    // A block can split a positioned inline without leaving an inline fragment.
+    // The empty first line still supplies the offset parent's origin.
+    phantom_inline_origin(doc, node).map(|origin| (origin.x, origin.y, 0.0, 0.0))
 }
 
 /// Whether `node` is rendered in the flat tree, not an unassigned light child or slot fallback.

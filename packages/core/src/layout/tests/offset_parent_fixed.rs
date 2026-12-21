@@ -49,6 +49,23 @@ fn fixed_in_ancestor(declaration: &str) -> String {
 }
 
 #[test]
+fn a_block_keeps_its_positioned_inline_offset_parent() {
+    let dom = DomHandle::new(
+        r#"<!doctype html><section style="padding:20px 35px;border:4px solid">
+           <span id="parent" style="position:relative"><div id="target"
+           style="width:110px;height:26px;margin:10px 0 0 12px"></div></span></section>"#,
+        "https://example.test/",
+    );
+    dom.resolve_layout();
+    let parent = query_selector_id(&dom, "#parent");
+    let target = query_selector_id(&dom, "#target");
+    let metrics = dom.offset_metrics_for(target).unwrap();
+    assert_eq!(metrics.parent, f64::from(parent));
+    assert_eq!((metrics.left, metrics.top), (12.0, 10.0));
+    assert_eq!((metrics.width, metrics.height), (110.0, 26.0));
+}
+
+#[test]
 fn a_fixed_box_returns_the_ancestor_that_establishes_its_containing_block() {
     for (label, declaration) in CONTAINING_BLOCKS {
         let html = fixed_in_ancestor(declaration);
