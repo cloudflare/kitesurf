@@ -202,6 +202,7 @@ impl<'a> Compiler<'a> {
                 let child_idx = self.push_child_chunk(chunk)?;
                 let closure = self.alloc_temp(span)?;
                 self.emit_ext(ExtOp::NewClosure, closure as u16, child_idx as u32, span);
+                self.emit_ext(ExtOp::SetHomeObject, closure as u16, proto_reg as u32, span);
                 let atom_idx = self.chunk_atom_idx(hidden)?;
                 let payload =
                     proto_reg as u32 | ((closure as u32) << 8) | ((atom_idx as u32) << 16);
@@ -297,6 +298,7 @@ impl<'a> Compiler<'a> {
                 let child_idx = self.push_child_chunk(child_id)?;
                 let result = (|| {
                     self.emit_ext(ExtOp::NewClosure, value as u16, child_idx as u32, span);
+                    self.emit_ext(ExtOp::SetHomeObject, value as u16, target as u32, span);
                     let (PropKey::Private(raw_atom), MethodKind::Method) = (prop_key, kind) else {
                         self.apply_method_metadata(field_key, kind, func, value, span)?;
                         return self.define_member_key(target, field_key, kind, value, span);
@@ -340,6 +342,7 @@ impl<'a> Compiler<'a> {
                         let call_mark = self.temp_mark();
                         let base = self.alloc_temps(2, span)?;
                         self.emit_ext(ExtOp::NewClosure, base as u16, child_idx as u32, span);
+                        self.emit_ext(ExtOp::SetHomeObject, base as u16, class as u32, span);
                         self.emit_mov(base + 1, class, span);
                         self.emit_abc(Opcode::Call, base, 0, 0, span);
                         self.emit_mov(value_reg, base, span);
@@ -360,6 +363,7 @@ impl<'a> Compiler<'a> {
                     let mark = self.temp_mark();
                     let base = self.alloc_temps(2, span)?;
                     self.emit_ext(ExtOp::NewClosure, base as u16, child_idx as u32, span);
+                    self.emit_ext(ExtOp::SetHomeObject, base as u16, class as u32, span);
                     self.emit_mov(base + 1, class, span);
                     self.emit_abc(Opcode::Call, base, 0, 0, span);
                     self.free_temps(mark);

@@ -75,6 +75,7 @@ fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
         chunk: Some(chunk),
         env: None,
         upvalues: Vec::new(),
+        home: None,
     });
     let mut patched = vm.heap.header(object);
     patched.payload = u64::from(index);

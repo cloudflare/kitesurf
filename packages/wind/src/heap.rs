@@ -862,8 +862,8 @@ impl Heap {
         let Some(closure) = self.closures.get_raw(index) else {
             return;
         };
-        if let Some(env) = closure.env {
-            visit(Value::from_object(env));
+        for object in closure.env.into_iter().chain(closure.home) {
+            visit(Value::from_object(object));
         }
         for &upvalue in &closure.upvalues {
             if let Some(cell) = self.upvalues.get_raw(upvalue.raw()) {

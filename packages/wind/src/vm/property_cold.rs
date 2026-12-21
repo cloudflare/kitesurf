@@ -902,39 +902,6 @@ pub(crate) fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Result<
     vm.exit_roots(base);
     Ok(result)
 }
-/// Finds the prototype holding `closure` on `recv`'s prototype chain.
-pub(crate) fn home_object_for_closure(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    recv: Value,
-    closure: ObjectId,
-) -> Option<ObjectId> {
-    let closure_value = Value::from_object(closure);
-    let id = recv.as_object()?;
-    let mut current = vm.heap.header(id).proto;
-    while let Some(proto) = current {
-        let header = vm.heap.header(proto);
-        if proto_owns_closure(vm, proto, header, closure_value) {
-            return Some(proto);
-        }
-        current = header.proto;
-    }
-    None
-}
-fn proto_owns_closure(vm: &Vm, proto: ObjectId, header: ObjHeader, closure_value: Value) -> bool {
-    if header.shape == ShapeId::DICT {
-        let Some(dict) = vm.heap.dicts.get_raw(header.aux) else {
-            return false;
-        };
-        return dict.iter().any(|entry| {
-            entry.value == closure_value
-                || (entry.flags.is_accessor() && entry.setter == closure_value)
-        });
-    }
-    shape_chain_props(vm, header.shape)
-        .into_iter()
-        .any(|(_, slot, _)| read_own_slot(vm, proto, header, slot) == closure_value)
-}
 /// Implements the `in` operator with dense elements and proxy support.
 pub(crate) fn has_property_full(
     vm: &mut Vm,

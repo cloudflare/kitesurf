@@ -637,6 +637,7 @@ impl<'a> Compiler<'a> {
                 let mark = self.temp_mark();
                 let value_reg = self.alloc_temp(span)?;
                 self.compile_closure_flags(*func, value_reg, ChunkFlags::METHOD, span)?;
+                self.emit_ext(ExtOp::SetHomeObject, value_reg as u16, obj as u32, span);
                 let result = self.emit_method_define(obj, *key, *kind, value_reg, span);
                 self.free_temps(mark);
                 result

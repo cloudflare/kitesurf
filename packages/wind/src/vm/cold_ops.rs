@@ -714,14 +714,9 @@ fn run_ext(
                 Ok(atom) => atom,
                 Err(error) => return error_outcome(vm, instr_pc, error),
             };
-            let closure = vm.frames.last().map(|frame| frame.closure);
-            let target = closure
-                .and_then(|closure| property_cold::home_object_for_closure(vm, host, recv, closure))
-                .and_then(|home| vm.heap.header(home).proto)
-                .or_else(|| super::call::super_proto_target(vm, recv));
-            let Some(target) = target else {
-                set_dest(vm, base + usize::from(args.reg0()), Value::UNDEFINED);
-                return ExtOutcome::Continue;
+            let Some(target) = upvalue::super_base(vm).as_object() else {
+                let error = JsError::new(ErrorKind::TypeError, "super base is not an object");
+                return error_outcome(vm, instr_pc, error);
             };
             match property::get_super_property(vm, host, target, recv, atom) {
                 Ok(value) => {
@@ -731,7 +726,16 @@ fn run_ext(
                 Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
-        ExtOp::SetSuperProp | ExtOp::SetPrivate => {
+        ExtOp::GetSuperBase => {
+            set_dest(vm, base + usize::from(args.reg0()), upvalue::super_base(vm));
+            ExtOutcome::Continue
+        }
+        ExtOp::SetHomeObject => {
+            let home = read_reg(vm, base, args.b0());
+            upvalue::set_closure_home(vm, read_reg(vm, base, args.reg0()), home);
+            ExtOutcome::Continue
+        }
+        ExtOp::SetPrivate => {
             let chunk = match top_chunk(vm) {
                 Some(chunk) => chunk,
                 None => return ExtOutcome::Unhandled,
@@ -739,13 +743,8 @@ fn run_ext(
             let target = read_reg(vm, base, args.b0());
             let value = read_reg(vm, base, args.b1());
             let atom = match chunk_atom(vm, chunk, args.atom_hi16()) {
-                Ok(atom) => atom,
+                Ok(atom) => private_atom(atom),
                 Err(error) => return error_outcome(vm, instr_pc, error),
-            };
-            let atom = if op == ExtOp::SetPrivate {
-                private_atom(atom)
-            } else {
-                atom
             };
             let strict = vm
                 .frames
@@ -761,7 +760,7 @@ fn run_ext(
                 return ExtOutcome::Unhandled;
             };
             let values = iter::collect_window_values(vm, base, args.b0(), args.b1());
-            match super::call::super_construct(vm, host, frame.closure, &values) {
+            match super::call_cold::super_construct(vm, host, frame.closure, &values) {
                 Ok(value) => {
                     set_dest(vm, base + usize::from(args.reg0()), value);
                     ExtOutcome::Continue

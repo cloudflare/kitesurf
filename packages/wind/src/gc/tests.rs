@@ -113,6 +113,7 @@ fn strings_symbols_bigints_closures_and_upvalues_are_swept_and_marked() {
         chunk: None,
         env: None,
         upvalues: vec![upvalue],
+        home: None,
     });
     let mut header = heap.header(closure);
     header.payload = u64::from(closure_index);

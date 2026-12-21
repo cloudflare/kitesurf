@@ -149,7 +149,7 @@ pub(crate) fn decode_extop(byte: u8) -> Option<ExtOp> {
         35 => ExtOp::CopyDataProps,
         36 => ExtOp::CreateClass,
         37 => ExtOp::GetSuperProp,
-        38 => ExtOp::SetSuperProp,
+        38 => ExtOp::SetHomeObject,
         39 => ExtOp::SuperConstruct,
         40 => ExtOp::GetPrivate,
         41 => ExtOp::SetPrivate,
@@ -175,6 +175,7 @@ pub(crate) fn decode_extop(byte: u8) -> Option<ExtOp> {
         61 => ExtOp::TemplateConcat,
         62 => ExtOp::GetWideLocal,
         63 => ExtOp::SetWideLocal,
+        64 => ExtOp::GetSuperBase,
         _ => return None,
     })
 }
@@ -854,6 +855,7 @@ pub(crate) fn make_closure_value(vm: &mut Vm, chunk: ChunkId) -> ObjectId {
         chunk: Some(chunk),
         env: None,
         upvalues: Vec::new(),
+        home: None,
     };
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;

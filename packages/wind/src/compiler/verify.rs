@@ -53,7 +53,7 @@ pub(super) fn ext_op_from_byte(raw: u8) -> Option<ExtOp> {
         35 => ExtOp::CopyDataProps,
         36 => ExtOp::CreateClass,
         37 => ExtOp::GetSuperProp,
-        38 => ExtOp::SetSuperProp,
+        38 => ExtOp::SetHomeObject,
         39 => ExtOp::SuperConstruct,
         40 => ExtOp::GetPrivate,
         41 => ExtOp::SetPrivate,
@@ -79,6 +79,7 @@ pub(super) fn ext_op_from_byte(raw: u8) -> Option<ExtOp> {
         61 => ExtOp::TemplateConcat,
         62 => ExtOp::GetWideLocal,
         63 => ExtOp::SetWideLocal,
+        64 => ExtOp::GetSuperBase,
         _ => return None,
     })
 }
@@ -312,6 +313,7 @@ fn verify_ext(
         | ExtOp::ToObject
         | ExtOp::ToPropertyKey
         | ExtOp::CopyDataProps
+        | ExtOp::SetHomeObject
         | ExtOp::Yield
         | ExtOp::YieldStar
         | ExtOp::Await => {
@@ -369,11 +371,7 @@ fn verify_ext(
             let delta = sign_extend_24(payload);
             jumps.push((pc, (pc as i64) + 2 + delta));
         }
-        ExtOp::DefineDataProp
-        | ExtOp::DefineGetter
-        | ExtOp::DefineSetter
-        | ExtOp::SetSuperProp
-        | ExtOp::SetPrivate => {
+        ExtOp::DefineDataProp | ExtOp::DefineGetter | ExtOp::DefineSetter | ExtOp::SetPrivate => {
             check_reg2(b0, b1, max)?;
             check_index(payload >> 16, body.atoms.len(), "atom")?;
         }
@@ -395,7 +393,10 @@ fn verify_ext(
                 check_reg(heritage as u8, max)?;
             }
         }
-        ExtOp::GetNewTarget | ExtOp::GetImportMeta | ExtOp::CreateArguments => {
+        ExtOp::GetNewTarget
+        | ExtOp::GetImportMeta
+        | ExtOp::CreateArguments
+        | ExtOp::GetSuperBase => {
             check_reg(arg0 as u8, max)?;
         }
         ExtOp::RestParams | ExtOp::TemplateConcat => {

@@ -24,6 +24,9 @@ pub struct ClosureData {
     pub env: Option<ObjectId>,
     /// Captured upvalue cells.
     pub upvalues: Vec<UpvalId>,
+    /// `[[HomeObject]]` of a method; arrow and eval closures copy their creator's, as
+    /// `super` resolves through the nearest non-arrow function.
+    pub home: Option<ObjectId>,
 }
 
 /// Closed upvalue cell.

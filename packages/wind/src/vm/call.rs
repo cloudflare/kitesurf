@@ -13,8 +13,7 @@ use super::frame::{
     CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_INVOKE,
     FRAME_IS_STRICT, MAX_CALL_DEPTH,
 };
-use super::{CallOutcome, OpResult, Vm};
-use super::{exception, ic, property};
+use super::{CallOutcome, OpResult, Vm, exception, ic, property};
 const ERR_NOT_FUNCTION: &str = "value is not a function";
 const ERR_NOT_CONSTRUCTOR: &str = "value is not a constructor";
 const ERR_NATIVE_MISSING: &str = "native function is missing";
@@ -261,7 +260,6 @@ pub(crate) fn push_construct_fast(
 }
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,
-    super_construct, super_proto_target,
 };
 #[inline]
 pub(crate) fn caller_top(vm: &Vm, frame: CallFrame) -> usize {

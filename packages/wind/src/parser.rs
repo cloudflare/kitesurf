@@ -133,11 +133,26 @@ pub(crate) struct Parser<'a> {
 
 /// Parses a script with the given initial strictness.
 pub fn parse_script(source: &str, atoms: &mut AtomTable, strict: bool) -> Result<Program, JsError> {
-    parse_script_inner(source, atoms, strict).map_err(PError::into_inner)
+    parse_script_inner(source, atoms, strict, false).map_err(PError::into_inner)
 }
 
-fn parse_script_inner(source: &str, atoms: &mut AtomTable, strict: bool) -> PResult<Program> {
+pub(crate) fn parse_direct_eval(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    in_method: bool,
+) -> Result<Program, JsError> {
+    parse_script_inner(source, atoms, strict, in_method).map_err(PError::into_inner)
+}
+
+fn parse_script_inner(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    allow_super: bool,
+) -> PResult<Program> {
     let mut parser = Parser::new(source, atoms, strict, false)?;
+    parser.ctx.allow_super = allow_super;
     parser.parse_script_program()
 }
 

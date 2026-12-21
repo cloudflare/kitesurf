@@ -20,15 +20,6 @@ pub(crate) enum ExcludedKey {
     Reg(u8),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SuperSite {
-    ObjectMethod,
-    ClassInstance,
-    ClassStatic,
-    NullBase,
-    Unknown,
-}
-
 impl<'a> Compiler<'a> {
     pub(crate) fn emit_load_named_global(
         &mut self,
@@ -241,46 +232,6 @@ impl<'a> Compiler<'a> {
         None
     }
 
-    fn classify_super_site(&self) -> SuperSite {
-        let Some((fid, class_id)) = self.enclosing_method_fid() else {
-            return SuperSite::Unknown;
-        };
-        let Some(class_id) = class_id else {
-            let is_object = self
-                .arena
-                .props
-                .iter()
-                .any(|prop| matches!(prop, PropAst::Method { func, .. } if *func == fid));
-            return if is_object {
-                SuperSite::ObjectMethod
-            } else {
-                SuperSite::Unknown
-            };
-        };
-        let class = &self.arena.classes[class_id.0 as usize];
-        let null_heritage = !class.heritage.is_none() && {
-            let heritage = super::unwrap_paren(self.arena, class.heritage);
-            matches!(self.arena.expr(heritage).kind, ExprKind::Null)
-        };
-        for elem in self.arena.class_elems(class.elems) {
-            if let ClassElementAst::Method {
-                func, is_static, ..
-            } = elem
-                && *func == fid
-            {
-                if *is_static {
-                    return SuperSite::ClassStatic;
-                }
-                return if null_heritage {
-                    SuperSite::NullBase
-                } else {
-                    SuperSite::ClassInstance
-                };
-            }
-        }
-        SuperSite::Unknown
-    }
-
     pub(crate) fn is_private_method_here(&self, atom: Atom) -> bool {
         let Some((_, Some(class_id))) = self.enclosing_method_fid() else {
             return false;
@@ -315,48 +266,6 @@ impl<'a> Compiler<'a> {
         self.emit_this(recv, span)
     }
 
-    fn emit_super_get_proto(&mut self, dst: u8, obj: u8, span: Span) -> Result<(), JsError> {
-        self.emit_reflect("getPrototypeOf", dst, &[obj], span)
-    }
-
-    fn emit_super_base(
-        &mut self,
-        dst: u8,
-        recv: u8,
-        site: SuperSite,
-        span: Span,
-    ) -> Result<(), JsError> {
-        if site == SuperSite::NullBase {
-            self.emit_load_prim(PrimKind::Null, dst, span);
-            return Ok(());
-        }
-        if site != SuperSite::ClassInstance {
-            return self.emit_super_get_proto(dst, recv, span);
-        }
-        let mark = self.temp_mark();
-        let key = self.alloc_temp(span)?;
-        let constructor = self.atoms.intern("constructor");
-        self.emit_atom_key_const(constructor, key, span)?;
-        let desc = self.alloc_temp(span)?;
-        self.emit_object_call("getOwnPropertyDescriptor", desc, &[recv, key], span)?;
-        let undef = self.alloc_temp(span)?;
-        self.emit_load_prim(PrimKind::Undefined, undef, span);
-        let cmp = self.alloc_temp(span)?;
-        self.emit_abc(Opcode::StrictEq, cmp, desc, undef, span);
-        let no_own = self.new_label();
-        let done = self.new_label();
-        self.emit_jmp_if_true_label(cmp, no_own, span);
-        self.emit_super_get_proto(dst, recv, span)?;
-        self.emit_jmp_label(done, span);
-        self.bind_label(no_own);
-        let mid = self.alloc_temp(span)?;
-        self.emit_super_get_proto(mid, recv, span)?;
-        self.emit_super_get_proto(dst, mid, span)?;
-        self.bind_label(done);
-        self.free_temps(mark);
-        Ok(())
-    }
-
     fn emit_key_register(
         &mut self,
         property: MemberProp,
@@ -381,6 +290,20 @@ impl<'a> Compiler<'a> {
         self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, reg, ok, span);
         self.emit_raise_type_error(span)?;
         self.bind_label(ok);
+        Ok(())
+    }
+
+    fn emit_super_key(
+        &mut self,
+        base: u8,
+        key: u8,
+        computed: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        self.emit_check_not_nullish(base, span)?;
+        if computed {
+            self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
+        }
         Ok(())
     }
 
@@ -421,17 +344,11 @@ impl<'a> Compiler<'a> {
             self.emit_mov(key, k, span);
             false
         };
-        let site = self.classify_super_site();
         let base = self.alloc_temp(span)?;
-        self.emit_super_base(base, recv, site, span)?;
+        self.emit_ext(ExtOp::GetSuperBase, base as u16, 0, span);
         Ok((recv, base, key, computed))
     }
-    fn super_uses_home(&self) -> bool {
-        matches!(
-            self.classify_super_site(),
-            SuperSite::ClassInstance | SuperSite::ClassStatic
-        )
-    }
+
     fn emit_super_member_get(
         &mut self,
         dst: u8,
@@ -439,9 +356,7 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        if let MemberProp::Ident(atom) = property
-            && self.super_uses_home()
-        {
+        if let MemberProp::Ident(atom) = property {
             let recv = self.alloc_temp(span)?;
             self.emit_super_receiver(recv, span)?;
             let idx = self.chunk_atom_idx(atom)?;
@@ -449,9 +364,7 @@ impl<'a> Compiler<'a> {
             self.emit_ext(ExtOp::GetSuperProp, dst as u16, payload, span);
         } else {
             let (recv, base, key, computed) = self.emit_super_lvalue(property, span)?;
-            if computed {
-                self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
-            }
+            self.emit_super_key(base, key, computed, span)?;
             self.emit_reflect("get", dst, &[base, key, recv], span)?;
         }
         self.free_temps(mark);
@@ -479,17 +392,13 @@ impl<'a> Compiler<'a> {
         let has_spread = self.args_have_spread(args);
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + argc, span)?;
-        if let MemberProp::Ident(_) = property
-            && self.super_uses_home()
-        {
+        if let MemberProp::Ident(_) = property {
             self.emit_super_member_get(base, property, span)?;
             self.emit_super_receiver(base + 1, span)?;
         } else {
             let (recv, super_base, key, computed) = self.emit_super_lvalue(property, span)?;
             self.emit_mov(base + 1, recv, span);
-            if computed {
-                self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
-            }
+            self.emit_super_key(super_base, key, computed, span)?;
             self.emit_reflect("get", base, &[super_base, key, base + 1], span)?;
         }
         for (index, &arg) in arg_ids.iter().enumerate() {
@@ -654,19 +563,13 @@ impl<'a> Compiler<'a> {
         if op == AssignOp::Assign {
             let rhs = self.alloc_temp(span)?;
             self.compile_expr_to(value, rhs)?;
-            self.emit_check_not_nullish(base, span)?;
-            if computed {
-                self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
-            }
+            self.emit_super_key(base, key, computed, span)?;
             self.emit_super_store_result(base, key, rhs, recv, span)?;
             self.emit_mov(dst, rhs, span);
             self.free_temps(mark);
             return Ok(());
         }
-        self.emit_check_not_nullish(base, span)?;
-        if computed {
-            self.emit_ext(ExtOp::ToPropertyKey, key as u16, key as u32, span);
-        }
+        self.emit_super_key(base, key, computed, span)?;
         if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) {
             let old = self.alloc_temp(span)?;
             self.emit_reflect("get", old, &[base, key, recv], span)?;
@@ -842,6 +745,12 @@ impl<'a> Compiler<'a> {
             },
             ExprKind::Member {
                 object, property, ..
+            } if matches!(self.arena.expr(*object).kind, ExprKind::Super) => {
+                let (recv, base, key, _) = self.emit_super_lvalue(*property, span)?;
+                Ok(super::LValue::Super { recv, base, key })
+            }
+            ExprKind::Member {
+                object, property, ..
             } => {
                 let immutable_object = (self.ctx().flags & ChunkFlags::DERIVED_CTOR) == 0
                     && matches!(
@@ -944,6 +853,10 @@ impl<'a> Compiler<'a> {
                 let payload = *obj as u32 | ((idx as u32) << 8);
                 self.emit_ext(ExtOp::GetPrivate, dst as u16, payload, span);
             }
+            super::LValue::Super { recv, base, key } => {
+                self.emit_super_key(*base, *key, true, span)?;
+                self.emit_reflect("get", dst, &[*base, *key, *recv], span)?;
+            }
         }
         Ok(())
     }
@@ -988,6 +901,10 @@ impl<'a> Compiler<'a> {
                 let idx = self.chunk_atom_idx(*atom)?;
                 let payload = *obj as u32 | ((value as u32) << 8) | ((idx as u32) << 16);
                 self.emit_ext(ExtOp::SetPrivate, 0, payload, span);
+            }
+            super::LValue::Super { recv, base, key } => {
+                self.emit_super_key(*base, *key, true, span)?;
+                self.emit_super_store_result(*base, *key, value, *recv, span)?;
             }
         }
         Ok(())
