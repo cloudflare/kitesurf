@@ -650,4 +650,39 @@ mod tests {
         );
         assert_eq!(yielding.complete(sent), GeneratorAction::Done(sent));
     }
+
+    #[test]
+    fn iterator_helpers_close_only_after_their_own_failures() {
+        let run = |setup: &str| {
+            let source = format!(
+                "(() => {{ let closed = 0; const make = (next) => ({{ __proto__: Iterator.prototype, \
+                 next, return() {{ closed++; return {{}} }} }}); \
+                 const boom = () => {{ throw 1 }}, one = () => ({{ done: false, value: 1 }}); \
+                 let error = 'none'; try {{ {setup} }} catch (e) {{ error = e.name ?? e }} \
+                 return error + ':' + closed }})()"
+            );
+            crate::eval_fresh(&source).expect(setup)
+        };
+        for (setup, want) in [
+            ("make(boom).every(() => true)", "1:0"),
+            ("make(boom).reduce(() => 1)", "1:0"),
+            ("make(() => 0).map((x) => x).next()", "TypeError:0"),
+            (
+                "make(() => ({ get done() { throw 2 } })).filter(one).next()",
+                "2:0",
+            ),
+            (
+                "make(() => ({ get value() { throw 3 } })).drop(1).next()",
+                "3:0",
+            ),
+            ("make(one).every(boom)", "1:1"),
+            ("make(one).map(boom).next()", "1:1"),
+            ("make(one).flatMap(() => ({ next: boom })).next()", "1:1"),
+            ("make(one).flatMap(() => ({})).next()", "TypeError:1"),
+            ("make(one).take(0n)", "TypeError:1"),
+            ("make(one).take(1.5).next()", "none:0"),
+        ] {
+            assert_eq!(run(setup), want, "{setup}");
+        }
+    }
 }

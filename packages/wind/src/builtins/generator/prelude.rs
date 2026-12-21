@@ -113,16 +113,14 @@ var __ks_set_iterator_ctor;
     if (!isObject(result)) { throw new TypeError("iterator return result is not an object"); }
     return {value: undefined, done: true};
   }
-  function stepRecord(record, noClose) {
+  function stepRecord(record) {
     if (record.done) { return {value: undefined, done: true}; }
-    try {
-      var fn = record.next;
-      if (typeof fn !== "function") { throw new TypeError("iterator next is not callable"); }
-      var r = reflectApply(fn, record.iterator, []);
-      if (!isObject(r)) { throw new TypeError("iterator result is not an object"); }
-      if (r["done"]) { record.done = true; return {value: undefined, done: true}; }
-      return {value: r["value"], done: false};
-    } catch (e) { if (!noClose) { closeAbrupt(record); } throw e; }
+    var fn = record.next;
+    if (typeof fn !== "function") { throw new TypeError("iterator next is not callable"); }
+    var r = reflectApply(fn, record.iterator, []);
+    if (!isObject(r)) { throw new TypeError("iterator result is not an object"); }
+    if (r["done"]) { record.done = true; return {value: undefined, done: true}; }
+    return {value: r["value"], done: false};
   }
   function requireObject(value) { if (!isObject(value)) { throw new TypeError("Iterator helper requires an object receiver"); } }
   function invalidCallback(thisValue, callback) {
@@ -249,7 +247,10 @@ var __ks_set_iterator_ctor;
   }, 1);
   function readLimit(value, receiverObj) {
     var num;
-    try { num = Number(value); }
+    try {
+      if (typeof value === "bigint") { throw new TypeError("Cannot convert a BigInt value to a number"); }
+      num = Number(value);
+    }
     catch (e) { closeValidation(receiverObj); throw e; }
     if (num === Infinity) { return num; }
     var integer = num === 0 ? 0 : (num < 0 ? Math.ceil(num) : Math.floor(num));
@@ -292,7 +293,7 @@ var __ks_set_iterator_ctor;
     return makeHelper(function() {
       while (true) {
         if (inner !== null) {
-          var ir = stepRecord(inner);
+          var ir = applyOrClose(record, function() { return stepRecord(inner); });
           if (!ir.done) { return {value: ir.value, done: false}; }
           inner = null;
         }
@@ -414,7 +415,7 @@ var __ks_set_iterator_ctor;
     }
     var record = getIteratorDirect(this); var out = ""; var first = true;
     while (true) {
-      var r = stepRecord(record, true);
+      var r = stepRecord(record);
       if (r.done) { return out; }
       var text;
       try { text = (r.value === null || r.value === undefined) ? "" : String(r.value); }
