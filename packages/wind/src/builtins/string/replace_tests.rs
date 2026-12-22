@@ -175,3 +175,14 @@ fn the_length_limit_is_checked_before_copying() {
         return errors.join() === 'Invalid string length,Invalid string length'",
     );
 }
+
+#[test]
+fn short_texts_are_replaced_like_long_ones() {
+    let source = "const pad = 'x'.repeat(80), cases = [['a-b-c', '-', '+'], ['abc', '', '>'], ['abc', 'abc', ''],
+            ['abc', 'z', 'y'], ['', '', 'q'], ['aab', 'ab', 'AB'], ['a-b', '-', '$&$&'], ['a-b', '-', '$'],
+            ['a\\u00e9b', '\\u00e9', 'e'], ['a\\u4f60b', 'b', '\\u4f60'], ['a' + 'b', 'ab', 'long enough for a slot of its own']];
+        cases.every(([text, from, to]) => text.replace(from, to) + pad === (text + pad).replace(from, to)
+            || text.replace(from, to) === text && (text + pad).replace(from, to) === text + pad)
+            + 'a-b-c'.replace('-', '+') + 'a-b'.replace('-', '$') + 'a-b'.replace('-', '$&$&')";
+    assert_eq!(crate::eval_fresh(source).expect("eval"), "truea+b-ca$ba--b");
+}
