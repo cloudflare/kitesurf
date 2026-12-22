@@ -27,6 +27,7 @@ mod grid_auto_repeat;
 mod grid_baseline_and_sizing;
 mod grid_container;
 mod grid_form_stretch;
+mod grid_item_axes;
 mod grid_item_sizes;
 mod grid_minmax;
 mod grid_placement;
