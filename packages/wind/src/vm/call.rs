@@ -397,9 +397,23 @@ fn call_other(
     callee: ObjectId,
     site: CallSite,
 ) -> Other {
-    let (callee, site) = forward::resolve(vm, callee, site);
-    if enter::push_call(vm, MAX_CALL_DEPTH, callee, site).is_some() {
-        return Other::Done(CallOutcome::Pushed);
+    #[cfg(test)]
+    count_slow_call(vm, callee);
+    let (mut callee, mut site) = (callee, site);
+    // `apply` can be given itself and its own arguments, so this stops early and leaves the rest to
+    // the native functions. Most functions need a frame at most, so that comes before all else.
+    for _ in 0..8 {
+        match Native::find(vm, callee) {
+            Some(native) if !native.forwards() => return Other::BuiltIn(native, site),
+            None if enter::push_call(vm, MAX_CALL_DEPTH, callee, site).is_some() => {
+                return Other::Done(CallOutcome::Pushed);
+            }
+            _ => {}
+        }
+        let Some(next) = forward::forwarded(vm, callee, site) else {
+            break;
+        };
+        (callee, site) = next;
     }
     if let Some(native) = Native::find(vm, callee) {
         return Other::BuiltIn(native, site);
@@ -421,6 +435,15 @@ fn call_other(
         Ok(value) => CallOutcome::Value(value),
         Err(error) => fail_call(vm, site.instr_pc, error),
     })
+}
+/// Counts functions that the loop did not call itself. A bound one always comes here, and only what
+/// it is bound to counts.
+#[cfg(test)]
+fn count_slow_call(vm: &mut Vm, callee: ObjectId) {
+    let is_closure = vm.heap.kind_of(callee) == ObjectKind::Closure;
+    if is_closure && forward::bound_function(vm, callee).is_none() {
+        crate::counters::count(crate::counters::Event::SlowCall);
+    }
 }
 /// Calls whatever `callee` is, with the arguments in the caller's window. Built-ins come first,
 /// as the loop has already called every function that only needs a frame.
