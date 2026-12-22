@@ -104,3 +104,44 @@ fn variables_beyond_the_registers_start_undefined() {
     );
     check(&[(source.as_str(), "true")]);
 }
+
+#[test]
+fn variables_of_a_strict_eval_start_undefined() {
+    let names: Vec<String> = (0..300).map(|n| format!("v{n}")).collect();
+    let list = names.join(",");
+    let many =
+        format!("eval('\"use strict\"; var {list}; [{list}].every((x) => x === undefined)')");
+    check(&[
+        (
+            "var hidden = 17, assigned = 42; \
+             eval('\"use strict\"; var hidden\\u2028assigned = 5; typeof hidden') + assigned",
+            "undefined5",
+        ),
+        (
+            "(function (a, b, c) { return eval('\"use strict\"; var t; if (0) var u = 1; [t, u].map(String).join()') })(1, 2, 3)",
+            "undefined,undefined",
+        ),
+        (
+            "(function () { 'use strict'; return eval('var t; const read = () => String(t); var early = read(); t = 1; early + t') })()",
+            "undefined1",
+        ),
+        (
+            "(0, eval)('\"use strict\"; var t; for (var i = 0; i < 1; i++) var u; [t, u, i].map(String).join()')",
+            "undefined,undefined,1",
+        ),
+        (
+            "eval('\"use strict\"; var f; function f() {} typeof f')",
+            "function",
+        ),
+        (many.as_str(), "true"),
+    ]);
+}
+
+#[test]
+fn variables_of_a_static_block_start_undefined() {
+    check(&[(
+        "var seen; class A { static { var t; if (0) { var u = 1 } function f() {} \
+         seen = [t, u, typeof f].map(String).join() } } seen",
+        "undefined,undefined,function",
+    )]);
+}

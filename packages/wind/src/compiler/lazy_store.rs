@@ -493,7 +493,8 @@ pub(crate) fn compile_lazy_entry(
     Ok(chunk_id)
 }
 
-/// Compiles the deferred function behind `lazy_id` into its stub chunk slot in place.
+/// Compiles the deferred function behind `lazy_id` into its stub chunk slot in place. A frame
+/// that runs the stub refers to code that is gone after that, so the caller has to renew it.
 pub(crate) fn compile_lazy_at(
     vm: &mut crate::vm::Vm,
     lazy_id: u32,
@@ -540,18 +541,6 @@ pub(crate) fn compile_lazy_at(
                 return Err(error);
             }
         };
-        let max_regs = vm
-            .chunks
-            .get(root)
-            .and_then(|chunk| chunk.as_resident())
-            .map_or(1, |body| usize::from(body.max_regs).max(1));
-        let window = match crate::vm::lazy::lazy_frame_window(vm, max_regs) {
-            Ok(window) => window,
-            Err(error) => {
-                undo(vm, store, entry);
-                return Err(error);
-            }
-        };
         if !vm.chunks.replace_lazy_chunk(chunk_id, root) {
             undo(vm, store, entry);
             return Err(JsError::new(
@@ -559,7 +548,6 @@ pub(crate) fn compile_lazy_at(
                 "lazy chunk replacement failed",
             ));
         }
-        crate::vm::lazy::apply_lazy_frame_window(vm, window);
         vm.lazy_compiled = vm.lazy_compiled.wrapping_add(1);
         vm.lazy_compiled_bytes = vm.lazy_compiled_bytes.wrapping_add(u64::from(
             entry

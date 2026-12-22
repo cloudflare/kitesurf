@@ -68,9 +68,7 @@ fn call_in_window(
     if end > usize::from(u8::MAX) {
         return None;
     }
-    if vm.regs.len() < base + end {
-        vm.regs.resize(base + end, Value::UNDEFINED);
-    }
+    vm.claim_registers(base + end);
     vm.regs[base + first..base + end].copy_from_slice(values);
     let argc = values.len() as u8;
     let resume_pc = instr_pc + 2;
@@ -90,6 +88,11 @@ fn call_in_window(
 #[cfg(test)]
 mod tests {
     use crate::counters::{Event, total};
+    use crate::error::JsError;
+    use crate::heap::SlabClass;
+    use crate::host::HostHooks;
+    use crate::value::{ShapeId, Value};
+    use crate::vm::Vm;
 
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
@@ -215,6 +218,32 @@ mod tests {
         ] {
             assert_eq!(eval(source), expected, "{source}");
         }
+    }
+
+    fn collect_and_pick(
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        _this: Value,
+        args: &[Value],
+    ) -> Result<Value, JsError> {
+        vm.collect_garbage(host);
+        for size in [SlabClass::Class0, SlabClass::Class1, SlabClass::Class2].repeat(60) {
+            vm.alloc_plain_object(size, ShapeId::EMPTY);
+        }
+        Ok(args[20])
+    }
+
+    /// There are more arguments than registers, and nothing but the call refers to them.
+    #[test]
+    fn arguments_survive_a_collection_in_a_native_function() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        let atom = vm.intern("pick");
+        let pick = vm.register_native(atom, collect_and_pick);
+        vm.declare_global(atom, pick, true);
+        let source = "function* fresh() { for (let i = 0; i < 40; i++) yield { v: i } }
+             const f = () => pick(...fresh()).v; [f(), f(), f()].join()";
+        assert_eq!(engine.eval_script(source).expect("calls"), "20,20,20");
     }
 
     #[test]

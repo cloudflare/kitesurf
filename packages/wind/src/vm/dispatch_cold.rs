@@ -3,18 +3,13 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Hot per-opcode element, typed-array, arithmetic, compare, and upvalue helpers.
 use crate::builtins::number_ops::to_int32;
-use crate::compiler::bytecode::{
-    BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode, WIDE_SLOT_BASE, decode_a, decode_op,
-};
+use crate::compiler::bytecode::{BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode};
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
 use super::fast_ops::{append_array_element, overwrite_array_element, set_lone_element};
 use super::dispatch::{bool_value, cell_base};
-use super::frame::{
-    CallFrame, CallFrameCold, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR,
-    FRAME_IS_INVOKE, FRAME_IS_SUPER,
-};
+use super::frame::CallFrame;
 use super::ops::strict_eq_value;
 use super::{ops, OpResult, Vm};
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
@@ -30,38 +25,25 @@ pub(super) struct Pin {
     pub(super) cells: *mut u64,
     pub(super) upvals: *const crate::value::UpvalId,
     pub(super) upvals_len: u32,
-    validated: u32,
-    /// The frame has locals above the call window, so a callee has to go past them.
-    pub(super) wide: bool,
-}
-/// Whether the last instruction of `body` leaves it. The loop relies on that instead of
-/// comparing the position with the length for every instruction.
-pub(super) fn ends_safely(body: &ChunkBody) -> bool {
-    let code = &body.code;
-    let returns = code.last().is_some_and(|w| decode_op(*w) == Opcode::Return);
-    returns
-        || code.len() >= 2 && {
-            let header = code[code.len() - 2];
-            decode_op(header) == Opcode::Ext && decode_a(header) == ExtOp::Throw as u8
-        }
+    pub(super) call_depth: usize,
 }
 impl Pin {
+    /// Points the loop at the function of `frame`, whose `body` must not be zero. The registers
+    /// and the cells belong to all functions, so they stay as they are.
     #[inline(always)]
-    fn point_at(&mut self, body: &ChunkBody) {
-        self.body = body as *const ChunkBody;
-        self.code = body.code.as_ptr();
-        self.ics = body.ics.as_ptr();
-        self.wide = body.max_regs > WIDE_SLOT_BASE;
-    }
-    /// Points the loop at a function that the call has already looked up.
-    #[inline(always)]
-    pub(super) fn enter(&mut self, body: &ChunkBody, upvalues: &[crate::value::UpvalId]) {
-        self.point_at(body);
-        self.upvals = upvalues.as_ptr();
-        self.upvals_len = upvalues.len() as u32;
+    pub(super) fn follow(&mut self, frame: &CallFrame) {
+        self.body = core::ptr::with_exposed_provenance(frame.body);
+        let body = self.body();
+        let (code, ics) = (body.code.as_ptr(), body.ics.as_ptr());
+        self.code = code;
+        self.ics = ics;
+        self.upvals = core::ptr::with_exposed_provenance(frame.upvals);
+        self.upvals_len = frame.upvals_len;
+        self.call_depth = frame.call_depth();
     }
     #[inline]
-    pub(super) fn new(vm: &mut Vm, chunk: ChunkId) -> Option<Self> {
+    pub(super) fn new(vm: &mut Vm) -> Option<Self> {
+        let frame = vm.frames.last().copied().filter(|frame| frame.body != 0)?;
         let mut pin = Self {
             body: core::ptr::null(),
             code: core::ptr::null(),
@@ -70,54 +52,10 @@ impl Pin {
             cells: vm.heap.cells.as_mut_ptr() as *mut u64,
             upvals: core::ptr::null(),
             upvals_len: 0,
-            validated: 0,
-            wide: false,
+            call_depth: 0,
         };
-        if !pin.reload_chunk(vm, chunk) {
-            return None;
-        }
-        if let Some(frame) = vm.frames.last() {
-            let closure = frame.closure;
-            pin.reload_closure(vm, closure);
-        }
+        pin.follow(&frame);
         Some(pin)
-    }
-    #[inline]
-    pub(super) fn reload_closure(&mut self, vm: &Vm, closure: ObjectId) {
-        let base = cell_base(closure);
-        // SAFETY: the closure ObjectId comes from alloc_object cells, which
-        // never shrink; its payload word lies inside the cell.
-        let payload = unsafe { *self.cells.add((base + 2) as usize) } as u32;
-        if let Some(data) = vm.heap.closures.get_raw(payload) {
-            self.upvals = data.upvalues.as_ptr();
-            self.upvals_len = data.upvalues.len() as u32;
-        } else {
-            self.upvals = core::ptr::null();
-            self.upvals_len = 0;
-        }
-    }
-    #[inline]
-    pub(super) fn reload_chunk(&mut self, vm: &Vm, chunk: ChunkId) -> bool {
-        let Some(entry) = vm.chunks.get(chunk) else {
-            return false;
-        };
-        let Some(body) = entry.as_resident() else {
-            return false;
-        };
-        let id = chunk.0.get();
-        if !entry.checked && self.validated != id {
-            if !ends_safely(body) {
-                return false;
-            }
-            self.validated = id;
-        }
-        self.point_at(body);
-        true
-    }
-    /// Returns the resident body for a chunk pinned by an active frame.
-    #[inline]
-    fn pinned_chunk(vm: &Vm, chunk: ChunkId) -> Option<&ChunkBody> {
-        vm.chunks.get(chunk)?.as_resident()
     }
     #[inline]
     pub(super) fn reload_regs(&mut self, vm: &mut Vm) {
@@ -140,20 +78,22 @@ impl Pin {
         unsafe { *self.regs.add(index) = value }
     }
     #[inline(always)]
+    fn body(&self) -> &ChunkBody {
+        // SAFETY: the address comes from an active frame. evict_chunk spares those, and
+        // lazy_op renews the frame of the stub it replaces, which is the only one of it.
+        unsafe { &*self.body }
+    }
+    #[inline(always)]
     pub(super) fn const_at(&self, index: u16) -> Value {
-        // SAFETY: the active frame pins the chunk body, so its consts slice
-        // stays resident; verify_chunk bounds every const index.
-        let body = unsafe { &*self.body };
-        unsafe { *body.consts.as_ptr().add(usize::from(index)) }
+        // SAFETY: verify_chunk bounds every const index, and the consts slice
+        // stays resident with the body.
+        unsafe { *self.body().consts.as_ptr().add(usize::from(index)) }
     }
     #[inline(always)]
     pub(super) fn raw(&self) -> super::ic::RawView {
-        // SAFETY: the active frame pins the chunk body so its pics pointer
-        // stays valid and current while no allocating helper runs.
-        let body = unsafe { &*self.body };
         super::ic::RawView {
             cells: self.cells,
-            pics: body.pics.as_ptr(),
+            pics: self.body().pics.as_ptr(),
         }
     }
     #[inline(always)]
@@ -161,6 +101,33 @@ impl Pin {
         // SAFETY: the active frame pins the chunk body, whose IC storage stays
         // fixed while resident; verify_chunk bounds every IC index.
         unsafe { *self.ics.add(usize::from(index)) }
+    }
+}
+impl Pin {
+    /// Continues in the top frame after anything but the fast paths has changed the frames: an
+    /// exception, an accessor, `super()` or a call that had to prepare something.
+    #[inline(never)]
+    pub(super) fn reload_top(
+        &mut self,
+        vm: &mut Vm,
+        chunk: &mut ChunkId,
+        pc: &mut u32,
+        base: &mut usize,
+    ) -> bool {
+        let Some(frame) = vm.frames.last().copied() else {
+            return false;
+        };
+        *pc = frame.pc;
+        *chunk = frame.chunk;
+        *base = frame.reg_base as usize;
+        if frame.body == 0 {
+            super::exception::fetch_error(vm, frame.chunk, frame.pc);
+            return false;
+        }
+        self.follow(&frame);
+        self.reload_regs(vm);
+        self.reload_cells(vm);
+        true
     }
 }
 #[derive(Clone, Copy)]
@@ -699,93 +666,6 @@ pub(super) fn compare_verdict(
         OpResult::Caught => CompareVerdict::Caught,
         OpResult::Unhandled => CompareVerdict::Unhandled,
     }
-}
-#[inline(always)]
-pub(super) fn fast_return(
-    vm: &mut Vm,
-    pin: &mut Pin,
-    value: Value,
-    pc: &mut u32,
-    chunk_id: &mut ChunkId,
-    reg_base: &mut usize,
-) -> bool {
-    let frames_len = vm.frames.len();
-    if frames_len < 2 {
-        return false;
-    }
-    let frame = vm.frames[frames_len - 1];
-    if frame.flags & (FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR) != 0 {
-        return false;
-    }
-    if frame.has_cold() {
-        let Some(cold) = vm.cold_frames.get(frame.cold_idx as usize) else {
-            return false;
-        };
-        if cold.pending_completion.is_some() {
-            return false;
-        }
-    }
-    let mut value = value;
-    if frame.has_flag(FRAME_IS_CONSTRUCT) {
-        let instance = pin.reg(frame.reg_base as usize);
-        if !value.is_object() {
-            // A subclass may return nothing else than `undefined`, and only after `super()`.
-            // The slow path throws the errors for that.
-            let invalid = !value.is_undefined() || instance.is_empty();
-            if invalid && super::call::chunk_is_derived_ctor(vm, frame.chunk) {
-                return false;
-            }
-            value = instance;
-        }
-        super::call::instance::learn(vm, instance);
-    }
-    let caller: CallFrame = vm.frames[frames_len - 2];
-    let Some(caller_body) = Pin::pinned_chunk(vm, caller.chunk) else {
-        return false;
-    };
-    pin.point_at(caller_body);
-    let caller_has_upvals = !caller_body.upvalues.is_empty();
-    let top = (caller.reg_base as usize).saturating_add(usize::from(caller_body.max_regs));
-    if vm.open_upvals_top > frame.reg_base {
-        super::upvalue::close_upvalues(vm, frame.reg_base);
-    }
-    if let Some(entry) = vm.chunks.get_mut(frame.chunk) {
-        entry.active_frames = entry.active_frames.saturating_sub(1);
-    }
-    if frame.has_cold() {
-        let index = frame.cold_idx as usize;
-        if index + 1 == vm.cold_frames.len() {
-            vm.cold_frames.pop();
-        } else if let Some(cold) = vm.cold_frames.get_mut(index) {
-            *cold = CallFrameCold::new();
-        }
-    }
-    vm.frames.pop();
-    vm.active_frames = vm.active_frames.saturating_sub(1);
-    if vm.regs.len() < top {
-        vm.regs.resize(top, Value::UNDEFINED);
-        pin.reload_regs(vm);
-    } else {
-        vm.regs.truncate(top);
-    }
-    *pc = caller.pc;
-    *chunk_id = caller.chunk;
-    *reg_base = caller.reg_base as usize;
-    pin.reload_cells(vm);
-    if caller_has_upvals {
-        pin.reload_closure(vm, caller.closure);
-    } else {
-        pin.upvals = core::ptr::null();
-        pin.upvals_len = 0;
-    }
-    let dest = caller.reg_base as usize + usize::from(frame.ret_dst);
-    if dest < top {
-        pin.set_reg(dest, value);
-    }
-    if frame.has_flag(FRAME_IS_SUPER) {
-        pin.set_reg(caller.reg_base as usize, value);
-    }
-    true
 }
 #[inline(always)]
 pub(super) fn fast_mod_value(left: Value, right: Value) -> Option<Value> {

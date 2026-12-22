@@ -5,15 +5,13 @@
 //! Runs getters and setters in the current interpreter loop. Most of them only read or write
 //! one field, so starting a nested loop for each would take several times as long as its work.
 
-use crate::compiler::bytecode::{ChunkFlags, InlineCache};
-use crate::heap::{FLAG_CTOR, ObjectKind};
+use crate::compiler::bytecode::InlineCache;
 use crate::value::Value;
 
 use super::super::Vm;
-use super::super::call_cold::BOUND_CHUNK_FLAG;
-use super::super::dispatch_cold::ends_safely;
-use super::super::frame::{CallFrame, FRAME_IS_STRICT, MAX_CALL_DEPTH, NO_RESULT};
+use super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
 use super::super::ic::{cached_getter, cached_setter};
+use super::start::{Place, find_plain, push};
 
 struct Call {
     function: Value,
@@ -65,54 +63,42 @@ pub(crate) fn enter_setter(
     enter(vm, call).is_some()
 }
 
+/// Starts the function that sets the fields of `object`. It gets registers above all others, so
+/// the arguments of the constructor stay where they are, however many there are.
+pub(crate) fn enter_field_init(vm: &mut Vm, init: Value, object: Value, instr_pc: u32) -> bool {
+    let call = Call {
+        function: init,
+        this: object,
+        argument: None,
+        dest: NO_RESULT,
+        resume_pc: instr_pc + 2,
+    };
+    enter(vm, call).is_some()
+}
+
 /// `this` is always an object here, so sloppy functions need no conversion. Classes, bound
 /// functions, generators and async functions do more than to run a frame, or throw.
 fn enter(vm: &mut Vm, call: Call) -> Option<()> {
-    const OTHER: u16 = ChunkFlags::GENERATOR | ChunkFlags::ASYNC | BOUND_CHUNK_FLAG;
     let callee = call.function.as_object()?;
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return None;
     }
-    let (kind, payload, header_flags) = vm.heap.callee_words(callee);
-    if kind != ObjectKind::Closure || header_flags & FLAG_CTOR != 0 {
-        return None;
-    }
-    let closure = vm.heap.closures.get_raw(payload)?;
-    let chunk = closure.chunk?;
-    let entry = vm.chunks.get_mut(chunk)?;
-    let checked = entry.checked;
-    let body = entry.as_resident_mut()?;
-    let flags = body.flags.0;
-    if flags & OTHER != 0 || !(checked || ends_safely(body)) {
-        return None;
-    }
-    let size = usize::from(body.max_regs).max(2);
-    body.flags.0 |= ChunkFlags::HAS_RUN;
-    entry.checked = true;
-    entry.active_frames = entry.active_frames.saturating_add(1);
+    let target = find_plain(vm, callee)?;
     // A call may reuse the registers after its arguments, but in the middle of an expression
     // any of them can hold a value that is still needed.
-    let base = vm.regs.len();
-    vm.regs.resize(base + size, Value::UNDEFINED);
+    let base = vm.register_top();
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = call.resume_pc;
+    }
+    let place = Place {
+        ret_dst: call.dest,
+        ..Place::new(base, usize::from(call.argument.is_some()))
+    };
+    push(vm, &target, place);
     vm.regs[base] = call.this;
     if let Some(argument) = call.argument {
         vm.regs[base + 1] = argument;
     }
-    if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = call.resume_pc;
-    }
-    let strict = flags & ChunkFlags::STRICT != 0;
-    vm.frames.push(CallFrame {
-        chunk,
-        closure: callee,
-        pc: 0,
-        reg_base: base as u32,
-        ret_dst: call.dest,
-        argc: u16::from(call.argument.is_some()),
-        flags: if strict { FRAME_IS_STRICT } else { 0 },
-        cold_idx: u16::MAX,
-    });
-    vm.active_frames = vm.active_frames.saturating_add(1);
     Some(())
 }
 

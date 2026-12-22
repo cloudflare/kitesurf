@@ -99,7 +99,6 @@ impl Compiler<'_> {
         }
         ctx.wide_locals_next = result_slot + 1;
         ctx.max_regs = ctx.max_regs.max(result_slot + 1);
-        ctx.max_fast_regs = ctx.max_fast_regs.max(end);
         let saved = (locals..end).map(|reg| reg as u8).zip(wide..);
         for (reg, slot) in saved.clone() {
             self.emit_set_wide_local(reg, slot, span);

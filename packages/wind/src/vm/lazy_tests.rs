@@ -7,13 +7,15 @@
 use std::cell::RefCell;
 
 use super::*;
-use crate::compiler::bytecode::{Opcode, decode_op};
+use crate::compiler::bytecode::{Entry, Opcode, decode_op};
 use crate::compiler::lazy_store::LazyPlan;
 use crate::compiler::{evict_chunk, restore_chunk};
 use crate::error::ErrorKind;
-use crate::host::CodeStore as SwapStore;
+use crate::heap::SlabClass;
+use crate::host::{CodeStore as SwapStore, HostHooks};
 use crate::realm::Realm;
-use crate::value::{ChunkId, Value};
+use crate::value::{ChunkId, ShapeId, Value};
+use crate::vm::NativeFnPtr;
 use crate::{DefaultHost, Engine};
 
 fn lazy_engine() -> Engine {
@@ -86,6 +88,44 @@ fn stub_chunk(vm: &Vm) -> ChunkId {
     panic!("missing lazy stub chunk");
 }
 
+/// The deferred function that captures a variable. Tests give it a wrong plan, which is the
+/// only way to make the compilation of parsed code fail.
+fn capturing_entry(vm: &Vm) -> u32 {
+    let entries = vm.lazy_store.entries.iter().enumerate();
+    entries
+        .filter(|(_, slot)| {
+            let entry = slot.as_ref();
+            entry.is_some_and(|entry| !entry.plan.pairs.is_empty())
+        })
+        .map(|(index, _)| index as u32)
+        .next()
+        .expect("holder entry")
+}
+
+fn declare_native(engine: &mut Engine, name: &str, function: NativeFnPtr) {
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.intern(name);
+    let value = vm.register_native(atom, function);
+    vm.declare_global(atom, value, true);
+}
+
+/// Each case has an engine to itself, because the first call of its functions is the one that
+/// matters.
+fn check(natives: &[(&str, NativeFnPtr)], cases: &[(&str, &str)]) {
+    for (source, expected) in cases {
+        for mut engine in [Engine::new().expect("engine"), lazy_engine()] {
+            for &(name, function) in natives {
+                declare_native(&mut engine, name, function);
+            }
+            let lazy = engine.realm().vm.lazy_compilation_enabled();
+            let actual = engine
+                .eval_script(source)
+                .unwrap_or_else(|error| error.to_string());
+            assert_eq!(actual, *expected, "lazy {lazy}: {source}");
+        }
+    }
+}
+
 #[test]
 fn first_call_paths_compile_once() {
     let mut engine = lazy_engine();
@@ -156,16 +196,7 @@ fn compile_error_repeats_and_keeps_source() {
         )
         .expect("setup");
     let vm = &mut engine.realm_mut().vm;
-    let entry_id = vm
-        .lazy_store
-        .entries
-        .iter()
-        .enumerate()
-        .find_map(|(index, slot)| {
-            let entry = slot.as_ref()?;
-            (!entry.plan.pairs.is_empty()).then_some(index as u32)
-        })
-        .expect("holder entry");
+    let entry_id = capturing_entry(vm);
     let script = vm.lazy_store.entries[entry_id as usize]
         .as_ref()
         .expect("entry")
@@ -236,10 +267,10 @@ fn swap_skips_stubs_and_evicts_compiled_chunks() {
     let vm = &mut engine.realm_mut().vm;
     let stub = stub_chunk(vm);
     let store = MemStore::default();
-    assert!(!evict_chunk(&mut vm.chunks, stub, &store).expect("stub evict"));
+    assert!(!evict_chunk(&mut vm.chunks, &vm.frames, stub, &store).expect("stub evict"));
     assert_eq!(engine.eval_script("f()").expect("call"), "7");
     let vm = &mut engine.realm_mut().vm;
-    assert!(evict_chunk(&mut vm.chunks, stub, &store).expect("compiled evict"));
+    assert!(evict_chunk(&mut vm.chunks, &vm.frames, stub, &store).expect("compiled evict"));
     restore_chunk(&mut vm.chunks, stub, &store).expect("restore");
     assert_eq!(engine.eval_script("f()").expect("again"), "7");
 }
@@ -417,4 +448,397 @@ fn a_function_inside_a_late_one_has_its_own_text() {
     let text = lazy_engine().eval_script(source);
     let expected = "function inner() { return () => 1 }|() => 1";
     assert_eq!(text.as_deref(), Ok(expected));
+}
+
+#[test]
+fn first_calls_keep_all_arguments_and_clear_the_missing_ones() {
+    check(
+        &[],
+        &[
+            (
+                "function f(a, ...rest) { var u; return [a, u, ...rest].map(String).join() }
+                 f(1, 2, 3, 4, 5, 6, 7, 8, 9)",
+                "1,undefined,2,3,4,5,6,7,8,9",
+            ),
+            (
+                "function f() { let own = 'x'; return [...arguments, own].join('') }
+                 f(1, 2, 3, 4, 5, 6, 7, 8, 9)",
+                "123456789x",
+            ),
+            (
+                "function fill(a, b, c, d, e, f, g, h) { return a + h }
+                 function f(a, b, c, d, e) { let u; return [a, b, c, d, e, u].map(String).join() }
+                 fill(1, 2, 3, 4, 5, 6, 7, 8) + f(1)",
+                "91,undefined,undefined,undefined,undefined,undefined",
+            ),
+            (
+                "function f(...a) { return a.length + a[299] } f(...Array(300).fill(7))",
+                "307",
+            ),
+            (
+                "function g() { return 5 }
+                 function f(a = g(), b = a + 1, ...rest) { return [a, b, ...rest].join() }
+                 f(undefined, undefined, 3, 4, 5, 6, 7, 8, 9)",
+                "5,6,3,4,5,6,7,8,9",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn functions_compile_whichever_way_they_are_first_called() {
+    const BASE: &str = "function P(...a) { this.a = a.join(''); this.t = new.target } ";
+    let with_base = |rest: &str| format!("{BASE}{rest}");
+    check(
+        &[],
+        &[
+            (
+                "function P(a, b) { var u; this.s = [a, b, u, arguments.length, new.target === P].map(String).join() }
+                 new P(1).s",
+                "1,undefined,undefined,1,true",
+            ),
+            (
+                &with_base(
+                    "class B extends P { constructor(a, b) { super(a, b, 3, 4, 5, 6) } }
+                     const b = new B(1, 2); b.a + (b.t === B)",
+                ),
+                "123456true",
+            ),
+            (
+                &with_base(
+                    "class B extends P { f = 7 } const b = new B(1, 2, 3, 4, 5, 6, 7, 8, 9);
+                     b.a + b.f + (b.t === B)",
+                ),
+                "1234567897true",
+            ),
+            (
+                &with_base(
+                    "class B extends P { constructor(...a) { super(...a, 'z') } }
+                     new B(1, 2, 3, 4, 5, 6, 7, 8, 9).a",
+                ),
+                "123456789z",
+            ),
+            (
+                &with_base("Reflect.construct(P, [1, 2, 3], Array).t === Array"),
+                "true",
+            ),
+            (
+                "function inner(a, b) { return [a, b, ...arguments].join() }
+                 function outer() { return inner.apply(this, arguments) }
+                 outer(1, 2, 3, 4) + ';' + outer(1, 2, 3, 4, 5, 6, 7, 8, 9)",
+                "1,2,1,2,3,4;1,2,1,2,3,4,5,6,7,8,9",
+            ),
+            (
+                "function f(a) { 'use strict'; return typeof this + a + arguments.length }
+                 f.apply('s', [1, 2, 3])",
+                "string13",
+            ),
+            (
+                "function f(a) { 'use strict'; return typeof this + a + arguments.length }
+                 f.bind('s', 1)(2, 3)",
+                "string13",
+            ),
+            (
+                "function f(a) { return typeof this + a + arguments.length } f.call('s', 1, 2)",
+                "object12",
+            ),
+            (
+                "function f() { return this === globalThis } function g() { 'use strict'; return this }
+                 [f(), String(g())].join()",
+                "true,undefined",
+            ),
+            (
+                "[1, 2, 3].map(function (v, i, all) { var u; return v + i + all.length + String(u) }).join()",
+                "4undefined,6undefined,8undefined",
+            ),
+            (
+                "'abc'.replace(/b/, function (m, at, all) { return m + at + all + arguments.length })",
+                "ab1abc3c",
+            ),
+            (
+                "[3, 1, 2].sort(function (a, b) { let d = a - b; return d }).join('')",
+                "123",
+            ),
+            (
+                "new Proxy(function (a) { return a + arguments.length }, {})(1, 2)",
+                "3",
+            ),
+        ],
+    );
+}
+
+/// The caches of these reads, writes and calls are filled by the first function. The next ones
+/// then have their first call in the fast path, which has looked at nothing but the stub.
+#[test]
+fn accessors_and_methods_may_be_new_to_a_filled_cache() {
+    check(
+        &[],
+        &[
+            (
+                "const p = {}, o = Object.create(p), seen = [];
+                 for (const get of [function () { return this === o && 'a' },
+                     function () { var u; return 'b' + u }, function () { let n = 1, m = 2; return n + m }]) {
+                     Object.defineProperty(p, 'x', { configurable: true, get });
+                     for (let i = 0; i < 3; i++) seen.push(o.x);
+                 }
+                 seen.join()",
+                "a,a,a,bundefined,bundefined,bundefined,3,3,3",
+            ),
+            (
+                "const p = {}, o = Object.create(p), seen = [];
+                 for (const set of [function (v) { let w; this.s = [v, w].map(String).join() },
+                     function (v, extra) { this.s = v + String(extra) }]) {
+                     Object.defineProperty(p, 'x', { configurable: true, set });
+                     for (let i = 0; i < 3; i++) { const kept = [i, o.x = i, i]; seen.push(o.s + kept.join('')) }
+                 }
+                 seen.join('|')",
+                "0,undefined000|1,undefined111|2,undefined222|0undefined000|1undefined111|2undefined222",
+            ),
+            (
+                "const o = {}, seen = [];
+                 for (const m of [function () { return 1 }, function (a, b) { let c = 3; return c + String(b) }, () => 5]) {
+                     o.m = m; for (let i = 0; i < 3; i++) seen.push(o.m(i));
+                 }
+                 seen.join()",
+                "1,1,1,3undefined,3undefined,3undefined,5,5,5",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn first_calls_may_recurse_and_throw() {
+    check(
+        &[],
+        &[
+            (
+                "function f(n) { let own = n; return n ? f(n - 1) + own : 0 } f(50)",
+                "1275",
+            ),
+            (
+                "function even(n) { return n === 0 || odd(n - 1) }
+                 function odd(n) { return n !== 0 && even(n - 1) } even(301)",
+                "false",
+            ),
+            (
+                "function walk(n) { const sub = function (k) { return k + n }; return n ? sub(n) + walk(n - 1) : 0 }
+                 walk(10)",
+                "110",
+            ),
+            (
+                "var seen = [];
+                 function f(n) { try { if (n) f(n - 1); else throw 'deep' } catch (e) { return e + n } finally { seen.push(n) } return n }
+                 [f(2), ...seen].join()",
+                "2,0,1,2",
+            ),
+            (
+                "const names = [];
+                 for (const run of [() => (function () { throw 'call' })(), () => new (function () { throw 'new' }),
+                     () => [1].map(function () { throw 'map' }), () => (function () { throw 'apply' }).apply(null, [1, 2])])
+                     try { run() } catch (e) { names.push(e) }
+                 names.join()",
+                "call,new,map,apply",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn closures_made_from_a_stub_run_the_compiled_function() {
+    check(
+        &[],
+        &[
+            (
+                "function make(n) { const own = { n }; return function (d) { var u; own.n += d; return own.n + String(u) } }
+                 const a = make(1), b = make(10), c = make(100); [b(1), a(1), c(1), b(1)].join()",
+                "11undefined,2undefined,101undefined,12undefined",
+            ),
+            (
+                "function make() { return function inner(a, b = 1) { this.v = a } }
+                 const a = make(), b = make(), proto = b.prototype; a.call({}, 1); const x = new b(4);
+                 [x.v, Object.getPrototypeOf(x) === proto, x instanceof b, x instanceof a, b.length, b.name].join()",
+                "4,true,true,false,1,inner",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn callers_with_many_locals_can_make_the_first_call() {
+    let list: Vec<String> = (0..300).map(|n| format!("v{n} = {n}")).collect();
+    let source = format!(
+        "function id(a, b, ...rest) {{ let c; return [a.v, b.v, rest.length, c].map(String).join('') }}
+         function P(a) {{ let c = a.v; this.p = c }}
+         function last(a) {{ return a.v }}
+         function wide() {{ let {}; return [id({{ v: 1 }}, {{ v: 2 }}, 3, 4, 5), new P({{ v: v298 }}).p,
+             last.apply(null, [{{ v: 3 }}, 4]), [{{ v: 5 }}].map(last), v299].join() }}
+         wide() + ';' + wide()",
+        list.join(", ")
+    );
+    let once = "123undefined,298,3,5,299";
+    check(&[], &[(&source, &format!("{once};{once}"))]);
+}
+
+fn collect(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    vm.collect_garbage(host);
+    for size in [SlabClass::Class0, SlabClass::Class1, SlabClass::Class2].repeat(60) {
+        vm.alloc_plain_object(size, ShapeId::EMPTY);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+/// The stub has two registers. If the frame still ended there, a collection would free what the
+/// others refer to.
+#[test]
+fn a_collection_in_the_first_call_sees_all_registers() {
+    check(
+        &[("collect", collect)],
+        &[
+            (
+                "function f(a) { const own = { v: 5 }, other = { v: 6 }; collect(); return a.v + own.v + other.v }
+                 f({ v: 1 })",
+                "12",
+            ),
+            (
+                "function g(...a) { return a.map((o) => o.v).join('') }
+                 function f() { collect(); return g.apply(this, arguments) }
+                 f({ v: 1 }, { v: 2 }, { v: 3 }, { v: 4 }, { v: 5 })",
+                "12345",
+            ),
+            (
+                "function f(a, b) { const sum = () => a.v + b.v; collect(); return sum() }
+                 [[{ v: 1 }, { v: 2 }]].map((pair) => f(...pair)).join()",
+                "3",
+            ),
+        ],
+    );
+}
+
+/// Describes the frame of the function that calls it.
+fn frame_shape(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let frame = vm.frames.last().expect("caller");
+    let parts = [
+        frame.reg_end - frame.reg_base,
+        u32::from(frame.argc),
+        u32::from(frame.flags),
+        frame.upvals_len,
+    ];
+    let shape = parts
+        .iter()
+        .fold(0.0, |all, &part| all * 1024.0 + f64::from(part));
+    Ok(Value::from_f64(shape))
+}
+
+#[test]
+fn the_first_call_gets_the_same_frame_as_the_next() {
+    check(
+        &[("shape", frame_shape)],
+        &[(
+            "const shapes = []; let captured = 1;
+             const all = [
+                 [function (a, b) { let x = a, y = b; return shape() }, []],
+                 [function (a, b) { let x = a, y = b, z = [x, y]; return shape() }, [1]],
+                 [function (a, b) { let x = a, y = b; return shape() }, Array(40).fill(1)],
+                 [function (a) { 'use strict'; return shape() }, [1, 2]],
+                 [function () { captured++; return shape() }, []],
+                 [(a, ...rest) => shape(), [1, 2, 3]],
+             ];
+             for (const [f, args] of all) shapes.push(f(...args) === f(...args));
+             function F(a) { let x = a; this.s = shape() } shapes.push(new F(1).s === new F(1).s);
+             shapes.join()",
+            "true,true,true,true,true,true,true",
+        )],
+    );
+}
+
+/// A call decides from the stub how to enter the function, so the two must agree on all but
+/// the number of registers.
+#[test]
+fn a_stub_promises_what_the_function_keeps() {
+    const FLAGS: [u64; 7] = [
+        Entry::RUNS,
+        Entry::CALLS,
+        Entry::CONSTRUCTS,
+        Entry::CONSTRUCTS_CLASS,
+        Entry::STRICT,
+        Entry::CONVERTS_THIS,
+        Entry::CAPTURES,
+    ];
+    for function in [
+        "function () { return 1 }",
+        "function (a, b = 1, ...c) { return arguments.length }",
+        "function (a) { 'use strict'; return this }",
+        "function ({ a, b }, [c]) { with_ = a; return new.target }",
+        "() => 1",
+        "(a, b) => { 'use strict'; return a }",
+        "function () { return outer++ }",
+        "() => outer + this.x",
+    ] {
+        let mut engine = lazy_engine();
+        let setup = format!("var with_, f; (() => {{ let outer = 1; f = {function} }})(); 0");
+        engine.eval_script(&setup).expect("setup");
+        let known = |engine: &mut Engine| {
+            let vm = &mut engine.realm_mut().vm;
+            let atom = vm.intern("f");
+            let id = vm.global_binding(atom).expect("f").value.as_object();
+            let index = vm.heap.header(id.expect("function")).payload as u32;
+            let chunk = vm.heap.closures.get_raw(index).expect("data").chunk;
+            let chunk = vm.chunks.get_mut(chunk.expect("chunk")).expect("chunk");
+            let (entry, body) = chunk.enter(Entry::RUNS).expect("code");
+            let stub = decode_op(body.code[0]) == Opcode::CompileLazy;
+            (stub, FLAGS.map(|flag| entry.has(flag)), entry.parameters())
+        };
+        let before = known(&mut engine);
+        engine.eval_script("f({}, []); 0").expect(function);
+        let after = known(&mut engine);
+        assert_eq!((before.0, after.0), (true, false), "{function}");
+        assert_eq!((before.1, before.2), (after.1, after.2), "{function}");
+    }
+}
+
+#[test]
+fn a_failed_first_call_leaves_nothing_behind_and_can_be_repeated() {
+    let mut engine = lazy_engine();
+    let setup = "var holder; function make() { let secret = 41;
+             holder = function (a, b) { return [secret, this === globalThis, arguments.length].join() } }
+         make(); 0";
+    engine.eval_script(setup).expect("setup");
+    let vm = &mut engine.realm_mut().vm;
+    let id = capturing_entry(vm) as usize;
+    let entry = vm.lazy_store.entries[id].as_mut().expect("entry");
+    let plan = std::mem::take(&mut entry.plan);
+    let compiled = vm.lazy_run_stats().1;
+    for call in [
+        "holder(1, 2, 3)",
+        "new holder(1)",
+        "new (class extends holder {})(1, 2, 3)",
+        "Reflect.construct(holder, [1], Array)",
+        "holder.call({}, 1)",
+        "holder.apply(null, [1, 2, 3])",
+        "holder.bind(null, 1)(2)",
+        "[1, 2].map(holder)",
+        "Object.defineProperty({}, 'x', { get: holder }).x",
+    ] {
+        let source = format!("try {{ {call}; 'none' }} catch (e) {{ e.message }}");
+        let message = engine.eval_script(&source).expect(call);
+        assert_eq!(message, "lazy upvalue plan missed capture", "{call}");
+        let vm = &engine.realm().vm;
+        assert!(vm.frames.is_empty() && vm.cold_frames.is_empty(), "{call}");
+        assert_eq!(vm.native_depth, 0, "{call}");
+    }
+    let vm = &mut engine.realm_mut().vm;
+    assert_eq!(vm.lazy_run_stats().1, compiled);
+    vm.lazy_store.entries[id].as_mut().expect("entry").plan = plan;
+    let first = engine.eval_script("holder(1, 2, 3)").expect("compiles");
+    assert_eq!(first, "41,true,3");
 }

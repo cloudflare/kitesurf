@@ -4,31 +4,9 @@
 
 //! Constructor field-patch bytecode helpers for class field initialization.
 
-use crate::atom::Atom;
 use crate::compiler::bytecode::*;
-use crate::error::{ErrorKind, Span};
+use crate::error::Span;
 use crate::parser::PError as JsError;
-
-pub(super) fn push_chunk_atom(body: &mut ChunkBody, atom: Atom) -> Result<u16, JsError> {
-    if let Some(index) = body.atoms.iter().position(|&entry| entry == atom) {
-        return Ok(index as u16);
-    }
-    if body.atoms.len() >= u16::MAX as usize {
-        return Err(JsError::new(
-            ErrorKind::InternalError,
-            "class chunk table overflow",
-        ));
-    }
-    body.atoms.push(atom);
-    Ok((body.atoms.len() - 1) as u16)
-}
-
-pub(super) fn hidden_field_load(dst: u8, atom_idx: u16) -> [u32; 2] {
-    [
-        encode_abx(Opcode::Ext, ExtOp::GetFieldInit as u8, u16::from(dst)),
-        (atom_idx as u32) << 8,
-    ]
-}
 
 pub(super) fn prepend_code(body: &mut ChunkBody, prefix: &[u32], span: Span) {
     body.code.splice(0..0, prefix.iter().copied());
