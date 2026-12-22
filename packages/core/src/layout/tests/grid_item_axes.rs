@@ -146,3 +146,64 @@ fn a_percentage_minimum_counts_repeated_columns() {
     let html = "<div style=\"width:100px\"><b style=\"display:inline-grid;height:10px;min-width:60%;grid-template-columns:repeat(auto-fill,50px)\"></b></div>";
     assert_close(rects(html, "b")[0][2], 100.0);
 }
+
+#[test]
+fn a_replaced_item_with_a_percentage_limit_shrinks_its_track() {
+    let sizes = |container: &str, item: &str| {
+        let html = format!(
+            "<div class=g style=\"display:grid;width:100px;{container}\">\
+             <canvas width=500 height=500 style=\"{item}\"></canvas></div>"
+        );
+        let [grid, canvas] = [".g", "canvas"].map(|selector| rects(&html, selector)[0]);
+        [grid[3], canvas[2], canvas[3]]
+    };
+    assert_eq!(sizes("", "max-width:100%"), [100.0; 3]);
+    assert_eq!(sizes("", "width:200px;max-width:100%"), [100.0; 3]);
+    assert_eq!(sizes("", "max-width:50%"), [50.0; 3]);
+    let min_content = "grid-template-columns:min-content";
+    assert_eq!(sizes(min_content, "max-width:80%"), [0.0; 3]);
+}
+
+#[test]
+fn columns_are_sized_again_once_an_automatic_row_is_known() {
+    let width = |item: &str, canvas: &str| {
+        let html = format!(
+            "<div style=\"display:grid;width:0;grid-template:auto/auto auto\">\
+             <b style=\"{item}\"><canvas width=10 height=10 style=\"{canvas}\"></canvas></b>\
+             <div style=\"height:100px\"></div></div>"
+        );
+        rects(&html, "b")[0][2]
+    };
+    assert_close(width("height:100%", "height:100%"), 100.0);
+    assert_close(width("height:50%", "height:100%"), 50.0);
+    assert_close(width("", "height:100%"), 100.0);
+    assert_close(width("height:100%", ""), 10.0);
+}
+
+#[test]
+fn a_spanning_item_shares_the_last_baseline_of_its_last_row() {
+    let ys = |container: &str, first: &str, second: &str| {
+        let html = format!(
+            "<style>b{{display:block}}</style><div style=\"display:grid;\
+             grid-template-columns:50px 50px;font:16px/20px monospace;{container}\">\
+             <b style=\"{first}\">x</b><b style=\"{second}\"></b></div>"
+        );
+        rects(&html, "b").iter().map(|r| r[1]).collect::<Vec<_>>()
+    };
+    // The first box keeps 84px under its baseline, so the second row takes 104px.
+    let last = "align-items:last baseline";
+    let spanning = "grid-row:1/span 2;height:100px";
+    assert_eq!(ys(last, spanning, "grid-row:2;height:20px"), vec![4.0, 0.0]);
+    assert_eq!(ys(last, spanning, "grid-row:1;height:20px"), vec![0.0, 0.0]);
+    let first = "align-items:baseline";
+    let padded = "grid-row:1/span 2;height:40px;padding-top:60px";
+    assert_eq!(ys(first, padded, "grid-row:1;height:20px"), vec![0.0, 56.0]);
+    assert_eq!(
+        ys(
+            "align-items:last baseline;grid-template-rows:200px",
+            "",
+            "height:50px"
+        ),
+        vec![180.0, 146.0]
+    );
+}

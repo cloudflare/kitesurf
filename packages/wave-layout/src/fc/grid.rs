@@ -116,6 +116,7 @@ struct Occupancy {
 struct Laid {
     id: FragmentId,
     row: usize,
+    last_row: usize,
     col: usize,
     mode: WritingMode,
     inline: f32,
@@ -126,6 +127,7 @@ struct Laid {
     y: f32,
     im: [f32; 2],
     bm: [f32; 2],
+    area_end: f32,
     align_i: AlignValue,
     align_b: AlignValue,
     baseline: f32,
@@ -793,17 +795,36 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         let row_dep = child_style.writing_mode.is_vertical() != mode.is_vertical()
             || child_style.aspect_ratio.is_some()
             || matches!(node.kind, BoxKind::Replaced);
-        if !row_dep {
+        let basis = row_span_size(&rows, item.y, item.row.span, final_gap_r);
+        // An indefinite row resolves percentage heights below the item only now.
+        if !row_dep && basis == row_span_basis(&fixed_rows, item.y, item.row.span, gap_r) {
             continue;
         }
-        let basis = row_span_size(&rows, item.y, item.row.span, final_gap_r);
-        let old_min = item.contribution.min_b;
-        let old_max = item.contribution.max_b;
-        let mut updated = contribution(ctx, item.id, child_style, &item_space, mode, dir, basis);
+        let Contribution {
+            min_i: old_min_i,
+            max_i: old_max_i,
+            min_b: old_min,
+            max_b: old_max,
+            natural_b,
+            ..
+        } = item.contribution;
+        let mut updated = contribution(
+            ctx,
+            item.id,
+            child_style,
+            &item_space,
+            mode,
+            dir,
+            style.align_items,
+            basis,
+        );
         updated.min_b = updated.min_b.max(old_min);
         updated.max_b = updated.max_b.max(old_max);
+        updated.natural_b = natural_b;
+        needs_col_reresolve |= row_dep
+            || (updated.min_i - old_min_i).abs() > EPSILON
+            || (updated.max_i - old_max_i).abs() > EPSILON;
         item.contribution = updated;
-        needs_col_reresolve = true;
     }
     if needs_col_reresolve {
         cols = size_tracks(
@@ -998,17 +1019,20 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             AlignValue::Baseline | AlignValue::LastBaseline
         ) {
             let last = child.align_b == AlignValue::LastBaseline;
-            let table = if last { &last_baselines } else { &baselines };
-            let own = if last {
-                child.last_baseline
+            let (table, row) = if last {
+                (&last_baselines, child.last_row)
             } else {
-                child.baseline
+                (&baselines, child.row)
             };
             let base = table
-                .get(child.row)
+                .get(row)
                 .and_then(|groups| groups.iter().find(|(mode, _)| *mode == child.mode))
                 .map_or(0.0, |(_, value)| *value);
-            child.y += base - own - child.bm[0];
+            if last {
+                child.y = child.area_end - base - child.last_baseline;
+            } else {
+                child.y += base - child.baseline - child.bm[0];
+            }
         }
         if matches!(
             child.align_i,
@@ -1179,7 +1203,16 @@ fn collect(
         let contribution = if oof {
             Contribution::default()
         } else {
-            contribution(ctx, child_id, child_style, space, mode, dir, block_basis)
+            contribution(
+                ctx,
+                child_id,
+                child_style,
+                space,
+                mode,
+                dir,
+                parent_style.align_items,
+                block_basis,
+            )
         };
         let item = Item {
             id: child_id,
@@ -1238,6 +1271,7 @@ fn contribution(
     space: &ConstraintSpace,
     mode: WritingMode,
     dir: Direction,
+    align_items: AlignValue,
     block_basis: Option<f32>,
 ) -> Contribution {
     let p = s.padding.map(|v| v.resolve_or_zero(None).max(0.0));
@@ -1266,7 +1300,9 @@ fn contribution(
             LengthPctAuto::Calc { pct, .. } => pct != 0.0,
             _ => false,
         };
-        let width_pct = pct(axis_value(s, mode, Axis::Columns));
+        // A percentage limit lets the box shrink with its area just as a percentage size does.
+        let width_pct =
+            pct(axis_value(s, mode, Axis::Columns)) || pct(axis_max(s, mode, Axis::Columns));
         let height_pct = pct(axis_value(s, mode, Axis::Rows));
         let width_auto = axis_value(s, mode, Axis::Columns).is_auto()
             || axis_value(s, mode, Axis::Columns).has_percentage();
@@ -1308,6 +1344,17 @@ fn contribution(
     let mut measure_space = space.clone();
     if block_basis.is_some() {
         measure_space.pct_block = block_basis;
+    }
+    let stretched = block_basis.filter(|_| {
+        s.writing_mode.is_vertical() == mode.is_vertical()
+            && axis_value(s, mode, Axis::Rows).is_auto()
+            && effective(s.align_self, align_items, false) == AlignValue::Stretch
+            && auto_count(m.block_start, m.block_end) == 0
+    });
+    if let Some(area) = stretched {
+        let height = (area - mb - pb.block_start - pb.block_end).max(0.0);
+        measure_space.pct_block = Some(height);
+        measure_space.definite_block = true;
     }
     measure_space.pct_inline = None;
     measure_space.orthogonal = false;
@@ -3025,8 +3072,28 @@ fn measure_auto_row_heights(
         };
         let sub_c = (s.grid_template_columns == GridTrackList::Subgrid)
             .then(|| subgrid_slice(cols, item.x, item.col.span, gap_c));
-        let (height, baseline, last_baseline) =
-            probe_item_block(ctx, item, s, space, style, ai, sub_c);
+        let auto_inline_stretches = auto_inline
+            && effective(
+                s.justify_self,
+                style.justify_items,
+                alignment_replaced(ctx, item.id),
+            ) == AlignValue::Stretch;
+        let (height, baseline, last_baseline) = if replaced && !auto_inline_stretches {
+            let area = ConstraintSpace {
+                pct_inline: Some(ai),
+                pct_block: None,
+                used_inline: None,
+                fixed_inline: None,
+                orthogonal: false,
+                ignore_preferred_inline: false,
+                ..space.clone()
+            };
+            let size =
+                crate::fc::replaced_oof::resolve_replaced_size(s, boxes.meta_of(node), &area);
+            (size.to_logical(mode).block, None, None)
+        } else {
+            probe_item_block(ctx, item, s, space, style, ai, sub_c)
+        };
         let p = s.padding.map(|v| v.resolve_or_zero(Some(ai)).max(0.0));
         let b = s.border.map(|v| v.max(0.0));
         let pb = logical(add(p, b), mode, dir);
@@ -3050,12 +3117,18 @@ fn measure_auto_row_heights(
             item.contribution.min_b = item.contribution.min_b.max(outer);
             item.contribution.max_b = item.contribution.max_b.max(outer);
         }
-        if aligned && item.row.span == 1 {
+        if aligned {
             let last = align_b == AlignValue::LastBaseline;
             let base = if last { last_baseline } else { baseline }.unwrap_or(height);
             let from_margin = m.block_start.unwrap_or(0.0) + base;
             let descent = (outer - from_margin).max(0.0);
-            baseline_entries.push((item.y, s.writing_mode, last, from_margin, descent, idx));
+            // A spanning item shares the first baseline of its first row or the last of its last.
+            let row = if last {
+                item.y + item.row.span.max(1) - 1
+            } else {
+                item.y
+            };
+            baseline_entries.push((row, s.writing_mode, last, from_margin, descent, idx));
         }
     }
     let mut groups: Vec<(usize, WritingMode, bool, f32, f32)> = Vec::new();
@@ -3233,6 +3306,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         }
         (None, None, Some(r)) => {
             let max_i = ((i.contribution.max_i - ii - im[0] - im[1]).max(0.0)).min(ia);
+            let max_i = clamp(max_i, inline_min, inline_max);
             let h = if max_i <= 0.0 {
                 (natural_b - ib - bm[0] - bm[1]).max(0.0)
             } else {
@@ -3395,6 +3469,8 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     Some(Laid {
         id: frag,
         row: i.y,
+        last_row: i.y + i.row.span.max(1) - 1,
+        area_end: sb + ab,
         col: i.x,
         mode: s.writing_mode,
         inline: wi + ii,
@@ -3801,6 +3877,8 @@ fn container_baseline(ctx: &LayoutCtx<'_>, laid: &[Laid], last: bool) -> Option<
     aligned_pos.or(fallback)
 }
 
+/// For each row, the largest distance its aligned items keep between their baseline and the
+/// row's start, or its end for last baselines.
 fn row_baselines(items: &[Laid], rows: usize, last: bool) -> Vec<Vec<(WritingMode, f32)>> {
     let target = if last {
         AlignValue::LastBaseline
@@ -3809,8 +3887,12 @@ fn row_baselines(items: &[Laid], rows: usize, last: bool) -> Vec<Vec<(WritingMod
     };
     let mut out: Vec<Vec<(WritingMode, f32)>> = vec![Vec::new(); rows];
     for i in items.iter().filter(|i| i.align_b == target) {
-        if let Some(groups) = out.get_mut(i.row) {
-            let value = i.bm[0] + if last { i.last_baseline } else { i.baseline };
+        if let Some(groups) = out.get_mut(if last { i.last_row } else { i.row }) {
+            let value = if last {
+                i.block - i.last_baseline + i.bm[1]
+            } else {
+                i.bm[0] + i.baseline
+            };
             if let Some((_, existing)) = groups.iter_mut().find(|(mode, _)| *mode == i.mode) {
                 *existing = existing.max(value);
             } else {

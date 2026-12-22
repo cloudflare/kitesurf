@@ -23,8 +23,9 @@ use crate::{BoxId, FragmentId};
 
 pub use inner::{layout_block, measure_block};
 pub(crate) use inner::{
-    clear_flags, logical_place, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block,
-    relative_offset, reproject_space, root_effective_mode_dir, solve_auto_margins,
+    intrinsic_block_basis, clear_flags, logical_place, ratio_block_from_inline, ratio_border_box,
+    ratio_inline_from_block, relative_offset, reproject_space, root_effective_mode_dir,
+    solve_auto_margins,
 };
 
 #[rustfmt::skip]
@@ -123,6 +124,26 @@ mod inner {
         }
     }
 
+    fn explicit_block_size(style: &BoxStyle, space: &ConstraintSpace, pb_block: f32, mode: WritingMode) -> Option<f32> {
+        let basis = height_basis(space);
+        let (size, min, max) = if mode.is_vertical() {
+            (style.width, style.min_width, style.max_width)
+        } else {
+            (style.height, style.min_height, style.max_height)
+        };
+        let min = bound_content(min, basis, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
+        let max = bound_content(max, basis, pb_block, style.box_sizing).unwrap_or(f32::INFINITY).max(min);
+        bound_content(size, basis, pb_block, style.box_sizing).map(|size| size.max(min).min(max))
+    }
+
+    /// What percentage heights in a box resolve against while its inline sizes are measured: its
+    /// own height, or its container's for an anonymous box, which has no height of its own.
+    pub(crate) fn intrinsic_block_basis(kind: BoxKind, style: &BoxStyle, space: &ConstraintSpace, pb_block: f32, mode: WritingMode) -> Option<f32> {
+        if kind == BoxKind::AnonymousBlock { return space.pct_block; }
+        let from_space = (space.definite_block || space.quirks_mode).then(|| space.pct_block.or(space.fixed_block)).flatten();
+        explicit_block_size(style, space, pb_block, mode).or(from_space)
+    }
+
     /// Measure the content-box min-content and max-content inline sizes of a block.
     pub fn measure_block(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
         let boxes = ctx.boxes;
@@ -138,17 +159,10 @@ mod inner {
         let edges = resolve_edges(node_style, basis, mode, dir);
         let pb_inline = logical_inline_extent(&edges);
         let pb_block = logical_block_extent(&edges);
-        let block_basis = height_basis(space);
-        let block_style = if mode.is_vertical() { node_style.width } else { node_style.height };
-        let min_block = if mode.is_vertical() { node_style.min_width } else { node_style.min_height };
-        let max_block = if mode.is_vertical() { node_style.max_width } else { node_style.max_height };
-        let min_h = bound_content(min_block, block_basis, pb_block, node_style.box_sizing).unwrap_or(0.0).max(0.0);
-        let max_h = bound_content(max_block, block_basis, pb_block, node_style.box_sizing).unwrap_or(f32::INFINITY).max(min_h);
-        let explicit_block = bound_content(block_style, block_basis, pb_block, node_style.box_sizing).map(|height| height.max(min_h).min(max_h));
-        let definite_from_space = if space.definite_block { space.pct_block.or(space.fixed_block) } else { None };
-        let quirks_inherited = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { None };
+        let explicit_block = explicit_block_size(node_style, space, pb_block, mode);
         let mut child_space = space.clone();
-        child_space.pct_block = explicit_block.or(definite_from_space).or(quirks_inherited);
+        child_space.pct_block = intrinsic_block_basis(node.kind, node_style, space, pb_block, mode);
+        child_space.definite_block = false;
         child_space.orthogonal = false;
         child_space.ignore_preferred_inline = false;
         let mut accum = IntrinsicAccum::default();

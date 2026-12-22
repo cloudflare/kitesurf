@@ -534,7 +534,7 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
         root_edges.border = phys(border);
         recompute_logical(&mut root_edges, mode, direction);
     }
-    let (pb_inline, _) = extents(root_edges.logical);
+    let (pb_inline, pb_block) = extents(root_edges.logical);
     let sizing = style.box_sizing;
     let (inline_value, min_inline_value, max_inline_value) = if mode.is_vertical() {
         (style.height, style.min_height, style.max_height)
@@ -547,6 +547,10 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
     shape_items(ctx, &mut s, true, None, root_plaintext, direction == Direction::Rtl);
     let mut atomic_space = space.clone();
     atomic_space.ignore_preferred_inline = false;
+    if let Some(node) = boxes.get(box_id) {
+        atomic_space.pct_block = crate::fc::block::intrinsic_block_basis(node.kind, style, space, pb_block, mode);
+        atomic_space.definite_block = false;
+    }
     for idx in 0..s.items.len() {
         let Item::Pending(id, owner, base, _) = s.items[idx] else { continue };
         s.items[idx] = Item::Atomic(Atomic { span_owner: owner, base, ..atomic_dimensions(ctx, id, &atomic_space, mode) });
