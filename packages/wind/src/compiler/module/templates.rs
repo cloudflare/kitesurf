@@ -137,13 +137,16 @@ impl<'a> Compiler<'a> {
         quasi_ids: &[(Option<StrId>, StrId)],
         span: Span,
     ) -> Result<(), JsError> {
-        let count = quasi_ids.len() as u16;
-        let first = self.ctx().consts.len();
-        if first + 1 + 2 * usize::from(count) > u16::MAX as usize {
-            return Err(JsError::new(
+        let overflow = || {
+            JsError::new(
                 crate::error::ErrorKind::InternalError,
                 "constant pool overflow",
-            ));
+            )
+        };
+        let count = u16::try_from(quasi_ids.len()).map_err(|_| overflow())?;
+        let first = self.ctx().consts.len();
+        if first + 1 + 2 * usize::from(count) > 0xFF_FFFF {
+            return Err(overflow());
         }
         self.ctx_mut().consts.push(Value::UNDEFINED);
         for &(cooked, raw) in quasi_ids {
@@ -155,8 +158,9 @@ impl<'a> Compiler<'a> {
             self.ctx_mut().consts.push(cooked_value);
             self.ctx_mut().consts.push(raw_value);
         }
-        let payload = u32::from(first as u16) | (u32::from(count) << 16);
-        self.emit_ext(ExtOp::GetTemplate, u16::from(dst), payload, span);
+        let payload = ((first as u32) & 0xFFFF) | (u32::from(count) << 16);
+        let arg0 = u16::from(dst) | (((first >> 16) as u16) << 8);
+        self.emit_ext(ExtOp::GetTemplate, arg0, payload, span);
         Ok(())
     }
 

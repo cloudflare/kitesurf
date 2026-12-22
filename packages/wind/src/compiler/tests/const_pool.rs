@@ -7,7 +7,10 @@
 use std::sync::{Mutex, MutexGuard};
 
 use super::compile_source;
-use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, decode_a, decode_op};
+use crate::atom::AtomTable;
+use crate::compiler::bytecode::{
+    ChunkArena, ChunkBody, ExtOp, Opcode, decode_a, decode_bx, decode_op, encode_abx,
+};
 use crate::compiler::{instruction_words, verify_chunk};
 use crate::value::ChunkId;
 
@@ -23,6 +26,31 @@ fn root_body(chunks: &ChunkArena, id: ChunkId) -> &ChunkBody {
         .get(id)
         .and_then(|chunk| chunk.as_resident())
         .expect("resident root chunk")
+}
+
+fn named_body<'a>(chunks: &'a ChunkArena, atoms: &AtomTable, name: &str) -> &'a ChunkBody {
+    for index in 1..=chunks.len() {
+        let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
+        let id = ChunkId::new(raw);
+        if let Some(body) = chunks.get(id).and_then(|chunk| chunk.as_resident())
+            && atoms.resolve(body.name) == Some(name)
+        {
+            return body;
+        }
+    }
+    panic!("chunk named {name} not found");
+}
+
+fn template_at(body: &ChunkBody) -> (usize, u32, u32) {
+    let mut pc = 0usize;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == Opcode::Ext && decode_a(word) == ExtOp::GetTemplate as u8 {
+            return (pc, word, body.code[pc + 1]);
+        }
+        pc += instruction_words(word);
+    }
+    panic!("GetTemplate not found");
 }
 
 fn has_opcode(body: &ChunkBody, target: Opcode) -> bool {
@@ -173,6 +201,65 @@ fn ordinary_literals_keep_narrow_instructions() {
     assert!(!has_new_ext_op(body));
     assert!(!has_opcode(body, Opcode::AddIntImm));
     assert_eq!(eval(source), "3|xy|x|gi");
+}
+
+#[test]
+fn wide_tagged_template_keeps_strings_raw_values_and_identity() {
+    let _guard = heavy();
+    let source = format!(
+        "var first; \
+         function t(strings, v) {{ \
+           var same = first === undefined || first === strings; \
+           first = strings; \
+           return [strings.length, strings.join(\",\"), strings.raw.join(\",\"), v, same] \
+             .join(\"|\"); \
+         }} \
+         function f() {{ \
+           var a = [{}]; \
+           var out = []; \
+           for (var i = 0; i < 2; i++) out.push(t`a${{1}}b`); \
+           return out.join(\";\"); \
+         }} f()",
+        numbered(32_768, 70_000)
+    );
+    let (chunks, atoms, _) = compile_source(&source).expect("compile");
+    let body = named_body(&chunks, &atoms, "f");
+    verify_chunk(body).expect("verify");
+    let (_pc, header, payload) = template_at(body);
+    let first = (payload & 0xFFFF) | (u32::from(decode_bx(header) >> 8) << 16);
+    assert!(first > 65_535, "template first {first} was narrow");
+    assert_eq!(eval(&source), "2|a,b|a,b|1|true;2|a,b|a,b|1|true");
+}
+
+#[test]
+fn small_tagged_template_keeps_narrow_instruction_words() {
+    let source = "function f(t){ return t`a${1}b`; }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let body = named_body(&chunks, &atoms, "f");
+    verify_chunk(body).expect("verify");
+    let (_pc, header, payload) = template_at(body);
+    assert_eq!(decode_bx(header) >> 8, 0);
+    assert_eq!(payload & 0xFFFF, 0);
+    assert_eq!(payload >> 16, 2);
+}
+
+#[test]
+fn verifier_rejects_template_first_outside_constants() {
+    let source = "function f(t){ return t`a${1}b`; }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let base = named_body(&chunks, &atoms, "f").clone();
+    verify_chunk(&base).expect("baseline verifies");
+    let (pc, header, payload) = template_at(&base);
+
+    let mut bad_low = base.clone();
+    bad_low.code[pc + 1] = (payload & 0xFFFF_0000) | bad_low.consts.len() as u32;
+    assert!(verify_chunk(&bad_low).is_err());
+
+    let mut bad_high = base;
+    let arg0 = decode_bx(header);
+    let bad_arg0 = (arg0 & 0xFF) | (1 << 8);
+    bad_high.code[pc] = encode_abx(Opcode::Ext, ExtOp::GetTemplate as u8, bad_arg0);
+    assert!(verify_chunk(&bad_high).is_err());
 }
 
 #[test]

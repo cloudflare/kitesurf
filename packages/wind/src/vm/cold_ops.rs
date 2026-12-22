@@ -1018,7 +1018,7 @@ fn run_ext(
             let Some(chunk) = top_chunk(vm) else {
                 return ExtOutcome::Unhandled;
             };
-            let first = (payload & 0xFFFF) as usize;
+            let first = ((payload & 0xFFFF) | (u32::from(args.arg0 >> 8) << 16)) as usize;
             let count = (payload >> 16) as usize;
             let cached = vm
                 .chunks
