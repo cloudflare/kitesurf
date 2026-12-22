@@ -44,7 +44,7 @@ fn store_canvas_pixels(
         doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         1
     } else {
-        doc.mark_damage(Damage::PAINT);
+        doc.mark_repainted(node);
         0
     }
 }

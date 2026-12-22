@@ -1145,7 +1145,7 @@ impl FragmentTree {
         }
     }
 
-    pub(crate) fn has_perspective(&self) -> bool {
+    pub fn has_perspective(&self) -> bool {
         self.has_perspective
     }
 

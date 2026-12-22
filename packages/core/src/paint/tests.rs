@@ -16,6 +16,7 @@ mod clip_path_shapes;
 mod column_rules;
 mod counter_damage_gate;
 mod css_filters;
+mod damage_area;
 mod damaged_subtree_skip;
 mod fieldset_border;
 mod filter_and_svg_sizes;

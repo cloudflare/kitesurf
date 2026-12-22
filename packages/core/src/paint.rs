@@ -18,6 +18,7 @@ pub(crate) mod pdf;
     any(feature = "scene-rasterizer-wasm", feature = "native-host", test)
 ))]
 pub(crate) mod pdf_paint;
+pub(crate) mod damage;
 pub(crate) mod render;
 pub(crate) mod canvas;
 pub(crate) mod print;
