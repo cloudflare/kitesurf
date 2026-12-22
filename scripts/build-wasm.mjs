@@ -14,7 +14,6 @@ import {
   mkdirSync,
   renameSync,
 } from "node:fs";
-import { copyFileSync } from "node:fs";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { minifyBundle } from "../packages/dom-shim/scripts/minify.mjs";
