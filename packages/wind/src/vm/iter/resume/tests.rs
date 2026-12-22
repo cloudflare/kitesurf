@@ -94,6 +94,92 @@ fn steps_need_neither_a_nested_loop_nor_an_object() {
     }
 }
 
+/// Most steps are a `yield` to a spread, a loop or a call right below. The general way does
+/// several times as much, and nothing but a count tells when a step falls back to it.
+#[test]
+fn most_steps_take_the_short_way() {
+    const COUNT: &str = "function* count(n) { for (let i = 0; i < n; i++) yield i }";
+    for (body, is_short) in [
+        (
+            "let s = 0; for (const v of count(n)) s += v; return s",
+            true,
+        ),
+        (
+            "const it = count(n); let s = 0; for (let r; !(r = it.next()).done;) s += r.value; return s",
+            true,
+        ),
+        (
+            "function* sums() { let s = 0; while (true) s += yield s } const it = sums(); it.next(); let s; for (let i = 0; i < n; i++) s = it.next(i).value; return s",
+            true,
+        ),
+        (
+            "function* doubled() { for (const v of count(n)) yield v * 2 } let s = 0; for (const v of doubled()) s += v; return s",
+            true,
+        ),
+        (
+            "function* many(a, b, c) { for (let i = 0; i < n; i++) yield Math.max.apply(null, [i, i]) } let s = 0; for (const v of many()) s += v; return s",
+            true,
+        ),
+        (
+            "function* shared() { for (let i = 0; i < n; i++) { const get = () => i; yield get } } let s = 0; for (const get of shared()) s += get(); return s",
+            false,
+        ),
+        (
+            "function* outer() { yield* count(n) } let s = 0; for (const v of outer()) s += v; return s",
+            false,
+        ),
+        ("return [...count(n)].length", true),
+        ("return Array.from(count(n)).length", false),
+    ] {
+        let mut engine = Engine::new().expect("engine");
+        let setup = format!("{COUNT} function f(n) {{ {body} }}");
+        engine.eval_script(&setup).expect(body);
+        let mut unusual = |steps: u32| {
+            let before = total(Event::UnusualStep);
+            engine.eval_script(&format!("f({steps})")).expect(body);
+            total(Event::UnusualStep) - before
+        };
+        let more = unusual(110) - unusual(10);
+        assert_eq!(more == 0, is_short, "{body}: {more}");
+    }
+}
+
+/// The short way leaves the list of saved registers as it is, and the general way cuts it. A
+/// generator can change between them at every step, and collections come in between.
+#[test]
+fn a_generator_can_change_between_the_ways_at_every_step() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "
+        var g = function* (a, b) {
+            const own = { v: a.v + b.v }; let got = yield own.v; const all = [got];
+            for (let i = 0; i < 40; i++) {
+                const kept = { v: i }; got = i % 5 ? yield kept.v : yield* [kept.v];
+                if (got) all.push(got.v);
+            }
+            const read = () => all.length; yield read; all.push(own); yield read() + a.v;
+        };
+        var it = g({ v: 1 }, { v: 2 });
+        var ways = [
+            () => it.next({ v: 'n' }).value,
+            () => { for (const v of { [Symbol.iterator]: () => ({ next: () => it.next() }) }) return v },
+            () => Reflect.apply(it.next, it, [{ v: 'r' }]).value,
+            () => { const [v] = { [Symbol.iterator]: () => it, __proto__: null }; return v },
+            () => { for (const v of it) return v },
+        ];
+        it.return = undefined; 0";
+    engine.eval_script(setup).expect("setup");
+    for step in 0..41 {
+        engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+        let way = [0, 4, 4, 0, 2, 4, 3, 1][step % 8];
+        let value = engine.eval_script(&format!("String(ways[{way}]())"));
+        let expected = if step == 0 { 3 } else { step - 1 };
+        assert_eq!(value.expect("step"), expected.to_string(), "{step}");
+    }
+    let rest = "const [read] = [it.next().value]; const before = read(); [typeof read, it.next().value === before + 2, it.next().done].join()";
+    let rest = engine.eval_script(rest).expect("rest");
+    assert_eq!(rest, "function,true,true");
+}
+
 #[test]
 fn the_buffers_of_a_generator_last_for_all_its_steps() {
     for source in [

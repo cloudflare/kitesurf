@@ -99,6 +99,9 @@ pub struct Intrinsics {
     /// `Iterator.prototype[Symbol.iterator]`, which only returns its receiver. Generators and
     /// all other built-in iterators inherit it.
     pub iterator_self: Option<ObjectId>,
+    /// The shape of the objects that the `next` methods of built-in iterators return. Shapes are
+    /// never freed, so this needs no root.
+    pub iter_result_shape: Option<ShapeId>,
     pub error_ctor: Option<ObjectId>,
     pub error_stack_getter: Option<ObjectId>,
     pub error_stack_setter: Option<ObjectId>,
