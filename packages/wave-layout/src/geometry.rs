@@ -18,6 +18,21 @@ impl WritingMode {
     pub fn is_vertical(self) -> bool {
         !matches!(self, Self::HorizontalTb)
     }
+
+    /// Whether the line's over side is the physical right edge.
+    pub fn over_is_right(self) -> bool {
+        matches!(self, Self::VerticalRl | Self::VerticalLr | Self::SidewaysRl)
+    }
+
+    /// Whether the block-start edge is the line's over side.
+    pub fn block_start_is_over(self) -> bool {
+        !matches!(self, Self::VerticalLr)
+    }
+
+    /// Whether the block-start edge is the physical right edge.
+    pub fn starts_right(self) -> bool {
+        matches!(self, Self::VerticalRl | Self::SidewaysRl)
+    }
 }
 
 /// Inline direction for logical geometry.

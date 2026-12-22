@@ -390,6 +390,7 @@ mod inner {
             definite_content_block: explicit_content, child_pct_block,
             mode, dir: box_dir, content_origin_x, content_origin_y,
             logical_padding: own_padding,
+            border_block_start: edges.logical.border.block_start,
             scroll_end, reverse_x, reverse_y,
             inline_line: None,
             container_frag: fragment_id, cursor: 0.0, pending: MarginStrut::default(),
@@ -545,6 +546,7 @@ mod inner {
         ctx: &'a mut LayoutCtx<'b>, exclusions: &'a mut ExclusionSpace, space: &'a ConstraintSpace,
         content_inline: f32, content_phys: PhysicalSize, definite_content_block: Option<f32>, child_pct_block: Option<f32>,
         content_origin_x: f32, content_origin_y: f32, logical_padding: LogicalEdges,
+        border_block_start: f32,
         scroll_end: crate::fc::ScrollEnd, reverse_x: bool, reverse_y: bool,
         mode: WritingMode, dir: Direction, inline_line: Option<(f32, f32)>,
         container_frag: FragmentId, cursor: f32, pending: MarginStrut,
@@ -1083,7 +1085,7 @@ mod inner {
                 let scroll = self.ctx.scroll_container_fragment(child);
                 crate::fc::replaced_oof::record_sticky_constraint_in(self.ctx, fragment, style, cb_rect, Some(self.container_frag), scroll);
             }
-            self.update_baselines(fragment);
+            self.update_baselines(fragment, placed_border_top);
             // Solving an over-constrained width can turn a zero end margin
             // negative. That adjustment only positions the box, not its overflow.
             let scroll_margin = logical_to_physical_margins(edges.logical.margin, self.mode, self.dir);
@@ -1123,7 +1125,18 @@ mod inner {
             self.cursor = self.cursor.max(self.ctx.marker_strut(marker).size - margin);
         }
 
-        fn update_baselines(&mut self, fragment_id: FragmentId) {
+        fn update_baselines(&mut self, fragment_id: FragmentId, block_offset: f32) {
+            if self.mode.is_vertical() {
+                let probed = self.ctx.measure_fragment(fragment_id);
+                let base = probed.block_baseline(self.mode, false);
+                let last = probed.block_baseline(self.mode, true);
+                let offset = self.border_block_start + self.logical_padding.block_start + block_offset;
+                if let Some(base) = base {
+                    if self.first_baseline.is_none() { self.first_baseline = Some(offset + base); }
+                    self.last_baseline = last.map(|value| offset + value);
+                }
+                return;
+            }
             let Some((base, last, y)) = self.ctx.fragments.get(fragment_id).map(|f| {
                 (f.first_baseline().or(f.last_baseline()), f.last_baseline().or(f.first_baseline()), f.border_rect.y)
             }) else { return };

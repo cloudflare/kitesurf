@@ -284,6 +284,11 @@ pub trait PaintResourceProvider {
         None
     }
 
+    /// Rounded ascent and descent of a run's font, as layout uses them.
+    fn rounded_font_metrics(&self, _font_id: u32, _font_size_px: f32) -> Option<(f32, f32)> {
+        None
+    }
+
     /// Pseudo-element that generated `box_id` or the pseudo box around it, whose style paints
     /// text without a DOM node; `None` for a box that belongs to an element.
     fn generating_pseudo(&self, _box_id: wave_layout::BoxId) -> Option<PseudoSource> {

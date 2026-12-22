@@ -6,7 +6,6 @@
 
 use super::LayoutCtx;
 use crate::context::{ConstraintSpace, ExclusionSpace};
-use crate::fragment::LineBox;
 use crate::geometry::{PhysicalSize, WritingMode};
 use crate::{BoxId, FragmentId};
 
@@ -16,8 +15,7 @@ pub(crate) struct Probed {
     pub(crate) size: PhysicalSize,
     pub(crate) first_baseline: Option<f32>,
     pub(crate) last_baseline: Option<f32>,
-    /// Distance from the left edge to the baseline of the first and last own line.
-    vertical_baselines: Option<(f32, f32)>,
+    mode: WritingMode,
 }
 
 impl Probed {
@@ -32,19 +30,21 @@ impl Probed {
 
     /// The baseline measured from the block-start edge of a container in `mode`.
     pub(crate) fn block_baseline(&self, mode: WritingMode, last: bool) -> Option<f32> {
-        if !mode.is_vertical() {
-            return if last {
-                self.last_baseline.or(self.first_baseline)
-            } else {
-                self.first_baseline.or(self.last_baseline)
-            };
-        }
-        let (first_line, last_line) = self.vertical_baselines?;
-        let from_left = if last { last_line } else { first_line };
-        if matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl) {
-            Some((self.size.width - from_left).max(0.0))
+        let value = if last {
+            self.last_baseline.or(self.first_baseline)
         } else {
-            Some(from_left)
+            self.first_baseline.or(self.last_baseline)
+        }?;
+        if !mode.is_vertical() {
+            return Some(value);
+        }
+        if self.mode.is_vertical() != mode.is_vertical() {
+            return None;
+        }
+        if self.mode.starts_right() == mode.starts_right() {
+            Some(value)
+        } else {
+            Some(self.size.width - value)
         }
     }
 }
@@ -75,8 +75,6 @@ impl LayoutCtx<'_> {
         let Some(fragment) = self.fragments.get(id) else {
             return Probed::default();
         };
-        let from_left = |line: &LineBox| line.rect.x + line.rect.width - line.ascent;
-        let lines = self.fragments.lines_for(fragment);
         Probed {
             size: PhysicalSize {
                 width: fragment.border_rect.width,
@@ -84,10 +82,10 @@ impl LayoutCtx<'_> {
             },
             first_baseline: fragment.first_baseline(),
             last_baseline: fragment.last_baseline(),
-            vertical_baselines: lines
-                .first()
-                .zip(lines.last())
-                .map(|(first, last)| (from_left(first), from_left(last))),
+            mode: self
+                .boxes
+                .style(fragment.box_id)
+                .map_or(WritingMode::HorizontalTb, |style| style.writing_mode),
         }
     }
 }

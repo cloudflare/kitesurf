@@ -97,6 +97,7 @@ mod transform_2d_subset;
 mod transform_scroll_overflow;
 mod nested_probe_cost;
 mod ua_styles;
+mod vertical_baselines;
 mod vertical_static_position;
 mod word_shaping;
 mod zero_size_block_rect;

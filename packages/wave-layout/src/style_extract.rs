@@ -32,8 +32,9 @@ use style::values::computed::{
     ListStylePosition, Margin, MaxSize, NonNegativeLengthOrNumber, Overflow as StyloOverflow,
     OverflowWrap as StyloOverflowWrap, Perspective, PointerEvents, PositionProperty, Rotate, Scale,
     Size, TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextTransform,
-    TextWrapMode, TrackList as StyloTrackList, TransformOperation, Translate, Visibility,
-    WhiteSpaceCollapse, WillChange, WordBreak as StyloWordBreak, WritingModeProperty, ZIndex,
+    TextOrientation as StyloTextOrientation, TextWrapMode, TrackList as StyloTrackList,
+    TransformOperation, Translate, Visibility, WhiteSpaceCollapse, WillChange,
+    WordBreak as StyloWordBreak, WritingModeProperty, ZIndex,
 };
 use style::values::computed::basic_shape::ClipPath;
 use style::values::generics::box_::BaselineShiftKeyword;
@@ -88,6 +89,7 @@ simple_enums! {
     #[doc = "Table caption side."] CaptionSide default Top { Top, Bottom };
     #[doc = "Fragmentation break behavior."] BreakValue default Auto { Auto, Avoid, Always, Page };
     #[doc = "List marker style."] ListStyleType default Disc { None, Disc, Circle, Square, Decimal, DecimalLeadingZero, LowerRoman, UpperRoman, LowerAlpha, UpperAlpha, LowerGreek, Armenian, Georgian, DisclosureOpen, DisclosureClosed, Other };
+    #[doc = "CSS `text-orientation` value."] TextOrientation default Mixed { Mixed, Upright, Sideways };
 }
 
 /// Vertical alignment of inline content relative to the line box.
@@ -426,6 +428,7 @@ pub struct BoxStyle {
     pub clear: ClearSide,
     pub box_sizing: BoxSizing,
     pub writing_mode: WritingMode,
+    pub text_orientation: TextOrientation,
     pub direction: Direction,
     pub width: LengthPctAuto,
     pub height: LengthPctAuto,
@@ -509,6 +512,7 @@ impl Default for BoxStyle {
             clear: ClearSide::None,
             box_sizing: BoxSizing::ContentBox,
             writing_mode: WritingMode::HorizontalTb,
+            text_orientation: TextOrientation::Mixed,
             direction: Direction::Ltr,
             width: LengthPctAuto::Auto,
             height: LengthPctAuto::Auto,
@@ -897,6 +901,14 @@ impl BoxStyle {
             || self.has_contain_cb()
     }
 
+    /// Whether lines in this box use the central baseline as their dominant baseline.
+    pub fn uses_central_baseline(&self) -> bool {
+        matches!(
+            self.writing_mode,
+            WritingMode::VerticalRl | WritingMode::VerticalLr
+        ) && self.text_orientation != TextOrientation::Sideways
+    }
+
     /// Fast deterministic 64-bit hash of every field that affects layout.
     pub fn hash64(&self) -> u64 {
         let mut h = StyleHasher::new();
@@ -906,6 +918,7 @@ impl BoxStyle {
         h.hash(&self.clear);
         h.hash(&self.box_sizing);
         h.hash(&self.writing_mode);
+        h.hash(&self.text_orientation);
         h.hash(&self.direction);
         h.lpa(self.width);
         h.lpa(self.height);
@@ -1040,6 +1053,7 @@ impl BoxStyle {
             line_break: parent.line_break,
             direction: parent.direction,
             writing_mode: parent.writing_mode,
+            text_orientation: parent.text_orientation,
             tab_size: parent.tab_size,
             tab_size_is_length: parent.tab_size_is_length,
             letter_spacing: parent.letter_spacing,
@@ -1794,6 +1808,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         clear: clear_side(box_style.clear, ltr),
         box_sizing: box_sizing(*cv.get_box_sizing()),
         writing_mode: writing_mode(*inherited_box.get_writing_mode()),
+        text_orientation: text_orientation(*inherited_box.get_text_orientation()),
         direction,
         width: size_value(&pos.width),
         height: size_value(&pos.height),
@@ -2621,6 +2636,7 @@ map_fn!(float_side(value: Float, ltr: bool) -> FloatSide; Float::None => FloatSi
 map_fn!(clear_side(value: Clear, ltr: bool) -> ClearSide; Clear::None => ClearSide::None, Clear::Left => ClearSide::Left, Clear::Right => ClearSide::Right, Clear::Both => ClearSide::Both, Clear::InlineStart if ltr => ClearSide::Left, Clear::InlineStart => ClearSide::Right, Clear::InlineEnd if ltr => ClearSide::Right, Clear::InlineEnd => ClearSide::Left);
 map_fn!(box_sizing(value: StyloBoxSizing) -> BoxSizing; StyloBoxSizing::ContentBox => BoxSizing::ContentBox, StyloBoxSizing::BorderBox => BoxSizing::BorderBox);
 map_fn!(writing_mode(value: WritingModeProperty) -> WritingMode; WritingModeProperty::HorizontalTb => WritingMode::HorizontalTb, WritingModeProperty::VerticalRl => WritingMode::VerticalRl, WritingModeProperty::VerticalLr => WritingMode::VerticalLr, WritingModeProperty::SidewaysRl => WritingMode::SidewaysRl, WritingModeProperty::SidewaysLr => WritingMode::SidewaysLr);
+map_fn!(text_orientation(value: StyloTextOrientation) -> TextOrientation; StyloTextOrientation::Mixed => TextOrientation::Mixed, StyloTextOrientation::Upright => TextOrientation::Upright, StyloTextOrientation::Sideways => TextOrientation::Sideways);
 map_fn!(direction(value: DirectionProperty) -> Direction; DirectionProperty::Ltr => Direction::Ltr, DirectionProperty::Rtl => Direction::Rtl);
 
 map_fn!(size_value(value: &Size) -> LengthPctAuto; Size::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), Size::Auto => LengthPctAuto::Auto, Size::Stretch | Size::WebkitFillAvailable => LengthPctAuto::Stretch, Size::MinContent => LengthPctAuto::MinContent, Size::MaxContent => LengthPctAuto::MaxContent, Size::FitContent | Size::FitContentFunction(_) => LengthPctAuto::FitContent, Size::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, size_value), Size::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);

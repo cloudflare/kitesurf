@@ -163,6 +163,7 @@ struct ItemLayoutInput<'a> {
     justify_items_safe: bool,
     align_items_safe: bool,
     container_border: LogicalPoint,
+    central_baseline: bool,
     col_names: &'a [Vec<String>],
     row_names: &'a [Vec<String>],
 }
@@ -1000,6 +1001,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                     inline: border_log.inline_start,
                     block: border_log.block_start,
                 },
+                central_baseline: style.uses_central_baseline(),
                 col_names: &col_names,
                 row_names: &row_names,
             },
@@ -1101,8 +1103,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             max_y = max_y.max(fragment.border_rect.y + fragment.border_rect.height + margin.bottom);
         }
     }
-    let first = container_baseline(ctx, &laid, false);
-    let last = container_baseline(ctx, &laid, true);
+    let first = container_baseline(ctx, &laid, false, mode);
+    let last = container_baseline(ctx, &laid, true, mode);
     if let Some(fragment) = ctx.fragments.get_mut(root) {
         fragment.set_first_baseline(first);
         fragment.set_last_baseline(last);
@@ -3171,6 +3173,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         justify_items_safe: ji_safe,
         align_items_safe: al_safe,
         container_border,
+        central_baseline,
         col_names,
         row_names,
     } = input;
@@ -3451,19 +3454,31 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         SUBGRID_NAMES.with(|map| map.borrow_mut().remove(&(i.id, true)));
     }
     translate_item_oof(ctx, oof_mark, i.id, x, y, mode, dir, container_border);
+    let block = hb + ib;
+    let fallback = if central_baseline {
+        (block + bm[1] - bm[0]) * 0.5
+    } else if mode.is_vertical() {
+        if mode.block_start_is_over() {
+            block + bm[1]
+        } else {
+            -bm[0]
+        }
+    } else {
+        block
+    };
     let baseline = if orthogonal {
-        hb + ib
+        fallback
     } else {
         ctx.measure_fragment(frag)
             .block_baseline(mode, false)
-            .unwrap_or(hb + ib)
+            .unwrap_or(fallback)
     };
     let last_baseline = if orthogonal {
-        hb + ib
+        fallback
     } else {
         ctx.measure_fragment(frag)
             .block_baseline(mode, true)
-            .unwrap_or(hb + ib)
+            .unwrap_or(fallback)
     };
     let (rel_x, rel_y) = relative_offset(s, ai, Some(ab));
     Some(Laid {
@@ -3842,7 +3857,12 @@ fn auto_margins(a: Option<f32>, b: Option<f32>, free: f32) -> ([f32; 2], f32) {
     let share = free.max(0.0) / n as f32;
     ([a.unwrap_or(share), b.unwrap_or(share)], 0.0)
 }
-fn container_baseline(ctx: &LayoutCtx<'_>, laid: &[Laid], last: bool) -> Option<f32> {
+fn container_baseline(
+    ctx: &LayoutCtx<'_>,
+    laid: &[Laid],
+    last: bool,
+    mode: WritingMode,
+) -> Option<f32> {
     let row = if last {
         laid.iter().map(|c| c.row).max()?
     } else {
@@ -3856,15 +3876,24 @@ fn container_baseline(ctx: &LayoutCtx<'_>, laid: &[Laid], last: bool) -> Option<
     let mut aligned_pos: Option<f32> = None;
     let mut fallback: Option<f32> = None;
     for child in laid.iter().filter(|c| c.row == row) {
-        let Some(fragment) = ctx.fragments.get(child.id) else {
-            continue;
-        };
-        let base = if last {
-            child.last_baseline
+        let pos = if mode.is_vertical() {
+            child.y
+                + if last {
+                    child.last_baseline
+                } else {
+                    child.baseline
+                }
         } else {
-            child.baseline
+            let Some(fragment) = ctx.fragments.get(child.id) else {
+                continue;
+            };
+            fragment.border_rect.y
+                + if last {
+                    child.last_baseline
+                } else {
+                    child.baseline
+                }
         };
-        let pos = fragment.border_rect.y + base;
         if child.align_b == aligned && !child.auto_bm {
             aligned_pos = Some(aligned_pos.map_or(pos, |value| value.max(pos)));
         }

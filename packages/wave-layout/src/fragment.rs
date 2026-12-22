@@ -97,6 +97,7 @@ pub struct LineBox {
     pub item_start: u32,
     pub item_len: u32,
     pub truncated_by_line_clamp: bool,
+    pub central_baseline: bool,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum FragmentPayload {
@@ -1165,10 +1166,23 @@ impl FragmentTree {
         item
     }
 
-    pub fn shift_lines_and_items(&mut self, frag_id: FragmentId, delta: f32) {
+    pub fn shift_lines_and_items(
+        &mut self,
+        frag_id: FragmentId,
+        delta: f32,
+        mode: crate::geometry::WritingMode,
+    ) {
         if delta.abs() < 1e-6 {
             return;
         }
+        let (dx, dy) =
+            match mode {
+                crate::geometry::WritingMode::HorizontalTb => (0.0, delta),
+                crate::geometry::WritingMode::VerticalRl
+                | crate::geometry::WritingMode::SidewaysRl => (-delta, 0.0),
+                crate::geometry::WritingMode::VerticalLr
+                | crate::geometry::WritingMode::SidewaysLr => (delta, 0.0),
+            };
         let Some(fragment) = self.get(frag_id) else {
             return;
         };
@@ -1177,13 +1191,14 @@ impl FragmentTree {
             let end = start.saturating_add(len as usize).min(self.lines.len());
             for line_index in start..end {
                 if let Some(line) = self.lines.get_mut(line_index) {
-                    line.rect.y += delta;
+                    line.rect.x += dx;
+                    line.rect.y += dy;
                     let item_start = line.item_start as usize;
                     let item_end = item_start
                         .saturating_add(line.item_len as usize)
                         .min(self.line_items.len());
                     for item in &mut self.line_items[item_start..item_end] {
-                        shift_line_item(item, delta);
+                        shift_line_item(item, dx, dy);
                     }
                 }
             }
@@ -1192,7 +1207,8 @@ impl FragmentTree {
         while let Some(child_id) = child {
             let next = self.get(child_id).and_then(|f| f.next_sibling);
             if let Some(child_frag) = self.get_mut(child_id) {
-                child_frag.border_rect.y += delta;
+                child_frag.border_rect.x += dx;
+                child_frag.border_rect.y += dy;
             }
             child = next;
         }
@@ -1550,11 +1566,20 @@ fn u32_len(len: usize) -> u32 {
     u32::try_from(len).expect("layout storage length exceeds u32")
 }
 
-fn shift_line_item(item: &mut LineItem, delta: f32) {
+fn shift_line_item(item: &mut LineItem, dx: f32, dy: f32) {
     match item {
-        LineItem::TextRun { y, .. } => *y += delta,
-        LineItem::InlineBoxDecoration { rect, .. } => rect.y += delta,
-        LineItem::AtomicBox { y, .. } => *y += delta,
+        LineItem::TextRun { x, y, .. } => {
+            *x += dx;
+            *y += dy;
+        }
+        LineItem::InlineBoxDecoration { rect, .. } => {
+            rect.x += dx;
+            rect.y += dy;
+        }
+        LineItem::AtomicBox { x, y, .. } => {
+            *x += dx;
+            *y += dy;
+        }
     }
 }
 

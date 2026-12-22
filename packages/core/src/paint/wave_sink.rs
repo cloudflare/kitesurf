@@ -174,6 +174,19 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
             .is_some_and(|resolved| resolved.synthetic_oblique)
     }
 
+    fn rounded_font_metrics(&self, font_id: u32, font_size_px: f32) -> Option<(f32, f32)> {
+        let id = FontId::from_index(font_id)?;
+        let mut metrics = self
+            .doc
+            .text
+            .fonts
+            .metrics(id, font_size_px)
+            .unwrap_or_else(|| wave_text::fonts::FontRegistry::fallback_metrics(font_size_px));
+        metrics.ascent = metrics.ascent.round();
+        metrics.descent = metrics.descent.round();
+        Some((metrics.ascent, metrics.descent))
+    }
+
     fn measure_form_text(&self, node: NodeId, text: &str, font_size_px: f32) -> Option<f32> {
         if text.is_empty() {
             return Some(0.0);

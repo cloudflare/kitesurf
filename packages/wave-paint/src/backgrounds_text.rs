@@ -881,19 +881,48 @@ fn pseudo_effect_specs(
     specs
 }
 
+fn vertical_baseline_x(
+    ctx: &LinePaintContext<'_>,
+    line: &LineBox,
+    font_id: u32,
+    font_size_px: f32,
+) -> f32 {
+    let shift = if line.central_baseline {
+        ctx.provider
+            .and_then(|provider| provider.rounded_font_metrics(font_id, font_size_px))
+            .map_or(0.0, |(ascent, descent)| (ascent - descent) * 0.5)
+    } else {
+        0.0
+    };
+    line.rect.x + line.rect.width - (line.baseline + shift)
+}
+
 fn text_run_rect(ctx: &LinePaintContext<'_>, line: &LineBox, item: &LineItem) -> PhysicalRect {
     let LineItem::TextRun {
         x,
+        y,
         width,
+        font_id,
         font_size_px,
+        is_vertical,
         ..
     } = item
     else {
         return rect(0.0, 0.0, 0.0, 0.0);
     };
     let height = positive_or(*font_size_px, line.rect.height);
-    let top = ctx.abs_origin.y + line.rect.y + line.baseline - height * 0.8;
-    rect(ctx.abs_origin.x + *x, top, width.max(0.0), height)
+    if *is_vertical {
+        let bx = ctx.abs_origin.x + vertical_baseline_x(ctx, line, *font_id, *font_size_px);
+        rect(
+            bx - height * 0.2,
+            ctx.abs_origin.y + *y,
+            height,
+            width.max(0.0),
+        )
+    } else {
+        let top = ctx.abs_origin.y + line.rect.y + line.baseline - height * 0.8;
+        rect(ctx.abs_origin.x + *x, top, width.max(0.0), height)
+    }
 }
 
 fn inline_decoration_rect(
@@ -1651,7 +1680,9 @@ fn paint_text_run<S: PaintSink>(
     let vert = *is_vertical;
     let (bx, by) = if vert {
         (
-            snap_to_pixel(ctx.abs_origin.x + line.rect.x + line.rect.width - line.baseline),
+            snap_to_pixel(
+                ctx.abs_origin.x + vertical_baseline_x(ctx, line, *font_id, *font_size_px),
+            ),
             ctx.abs_origin.y + *y,
         )
     } else {

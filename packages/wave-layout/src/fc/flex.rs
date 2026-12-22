@@ -387,9 +387,9 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
                 if !is_row && known { cs.definite_block = true; }
                 ensure_frag(ctx, item, &cs, &mut exclusions);
             }
-            let raw = item.frag.and_then(|frag| ctx.fragments.get(frag)).and_then(|f| f.first_baseline()).unwrap_or(item.border_cross);
+            let raw = item.frag.and_then(|frag| ctx.measure_fragment(frag).block_baseline(mode, false)).unwrap_or(item.border_cross);
             item.baseline = (if is_row && cross_reverse { (item.border_cross - raw).max(0.0) } else { raw }).clamp(0.0, item.border_cross.max(0.0));
-            let raw_last = item.frag.and_then(|frag| ctx.fragments.get(frag)).and_then(|f| f.last_baseline()).unwrap_or(item.border_cross);
+            let raw_last = item.frag.and_then(|frag| ctx.measure_fragment(frag).block_baseline(mode, true)).unwrap_or(item.border_cross);
             item.last_baseline = (if is_row && cross_reverse { (item.border_cross - raw_last).max(0.0) } else { raw_last }).clamp(0.0, item.border_cross.max(0.0));
         }
         let (mut outer, mut baseline, mut descent, mut has_baseline) = (0.0f32, 0.0f32, 0.0f32, false);
@@ -539,27 +539,38 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             {
                 crate::fc::replaced_oof::refresh_sticky_constraint(ctx, frag, container_frag);
             }
-            if let Some(fragment) = ctx.fragments.get(frag) {
-                let ink_overflow = fragment.ink_overflow(ctx.fragments);
-                let margin = fragment.margin(ctx.fragments);
-                let size = scroll_end.child_size(fragment, ctx.fragments, margin.right, margin.bottom);
-                let ink_parent = PhysicalRect {
-                    x: fragment.border_rect.x + ink_overflow.x,
-                    y: fragment.border_rect.y + ink_overflow.y,
-                    width: ink_overflow.width,
-                    height: ink_overflow.height,
-                };
-                ink = union_rect(ink, ink_parent);
-                max_x = max_x.max(fragment.border_rect.x + size.width);
-                max_y = max_y.max(fragment.border_rect.y + size.height);
-                (min_x, min_y) = (min_x.min(ink_parent.x).min(fragment.border_rect.x), min_y.min(ink_parent.y).min(fragment.border_rect.y));
-                let base = fragment.first_baseline().unwrap_or(fragment.border_rect.height) + fragment.border_rect.y;
-                fallback_baseline.get_or_insert(base);
-                if is_row && line_index == 0 && align == AlignValue::Baseline && first_baseline.is_none() {
-                    first_baseline = Some(base);
+            let probed = ctx.measure_fragment(frag);
+            let Some(fragment) = ctx.fragments.get(frag) else { continue };
+            let ink_overflow = fragment.ink_overflow(ctx.fragments);
+            let margin = fragment.margin(ctx.fragments);
+            let size = scroll_end.child_size(fragment, ctx.fragments, margin.right, margin.bottom);
+            let ink_parent = PhysicalRect {
+                x: fragment.border_rect.x + ink_overflow.x,
+                y: fragment.border_rect.y + ink_overflow.y,
+                width: ink_overflow.width,
+                height: ink_overflow.height,
+            };
+            ink = union_rect(ink, ink_parent);
+            max_x = max_x.max(fragment.border_rect.x + size.width);
+            max_y = max_y.max(fragment.border_rect.y + size.height);
+            (min_x, min_y) = (min_x.min(ink_parent.x).min(fragment.border_rect.x), min_y.min(ink_parent.y).min(fragment.border_rect.y));
+            let offset = if mode.is_vertical() {
+                let border = fragment.border_rect;
+                if mode.starts_right() {
+                    container_phys.width - (border.x + border.width)
+                } else {
+                    border.x
                 }
-                last_baseline = Some(base);
+            } else {
+                fragment.border_rect.y
+            };
+            let raw = probed.block_baseline(mode, false);
+            let base = offset + raw.unwrap_or(if mode.is_vertical() { fragment.border_rect.width } else { fragment.border_rect.height });
+            fallback_baseline.get_or_insert(base);
+            if is_row && line_index == 0 && align == AlignValue::Baseline && first_baseline.is_none() {
+                first_baseline = Some(base);
             }
+            last_baseline = Some(base);
         }
     }
     let oof_before = ctx.fragments.children(container_frag).count();

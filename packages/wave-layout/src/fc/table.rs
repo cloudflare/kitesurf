@@ -253,12 +253,13 @@ fn ensure_col_id(col_ids: &mut Vec<Option<BoxId>>, index: usize, id: Option<BoxI
 fn row_table_baseline(
     row_cells: &[usize], laid: &[CellPlan], cell_rects: &[PhysicalRect], st: &Structure,
     row_y: f32, row_height: f32, has_baseline: bool, row_baseline: f32,
+    phys_table_size: PhysicalSize, mode: WritingMode, dir: Direction,
 ) -> Option<f32> {
-    let first_y = row_cells.iter()
+    let first_block = row_cells.iter()
         .filter(|&&idx| cell_visible(st, &laid[idx].cell))
-        .map(|&idx| cell_rects[idx].y)
-        .fold(None, |acc: Option<f32>, y| Some(acc.map_or(y, |old| old.min(y))))?;
-    if has_baseline { Some(first_y + row_baseline) } else { Some(row_y + row_height) }
+        .map(|&idx| cell_rects[idx].to_logical(phys_table_size, mode, dir).origin.block)
+        .fold(None, |acc: Option<f32>, block| Some(acc.map_or(block, |old| old.min(block))))?;
+    if has_baseline { Some(first_block + row_baseline) } else { Some(row_y + row_height) }
 }
 #[rustfmt::skip]
 fn cell_visible(st: &Structure, cell: &Cell) -> bool {
@@ -1393,7 +1394,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let w = laid[idx].width;
                 let h = cell_heights[idx];
                 let cr = cell_rects[idx];
-                let cell_pb = laid[idx].border[0] + laid[idx].border[2] + laid[idx].padding[0] + laid[idx].padding[2];
+                let cell_mode = style_of(boxes, cell.box_id).map_or(table_mode, |s| s.writing_mode);
+                let cell_dir = style_of(boxes, cell.box_id).map_or(table_dir, |s| s.direction);
+                let cell_pb = cell_block_edges(laid[idx].padding, laid[idx].border, cell_mode, cell_dir);
                 let cell_content_h = (h - cell_pb).max(0.0);
                 let definite = row_definite.get(r).copied().unwrap_or(false);
                 let cell_oof_mark = run.ctx.oof_candidates.len();
@@ -1432,6 +1435,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 if visible && baseline_aligned(va) {
                     let baseline = cell_baseline(
                         run.ctx.fragments, frag, laid[idx].natural, laid[idx].padding, laid[idx].border,
+                        cell_mode, cell_dir,
                     );
                     row_baseline = row_baseline.max(baseline);
                     has_baseline = true;
@@ -1449,19 +1453,23 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 table_baseline = row_table_baseline(
                     &row_cells[r], &laid, &cell_rects, &st, row_y, row_h,
                     has_baseline && has_content_baseline, row_baseline,
+                    phys_table_size, table_mode, table_dir,
                 );
             }
             for &idx in &row_cells[r] {
                 let Some(frag) = laid[idx].frag else { continue };
                 let cell = laid[idx].cell;
                 let h = cell_heights[idx];
-                let cell_pb = laid[idx].border[0] + laid[idx].border[2] + laid[idx].padding[0] + laid[idx].padding[2];
+                let cell_mode = style_of(boxes, cell.box_id).map_or(table_mode, |s| s.writing_mode);
+                let cell_dir = style_of(boxes, cell.box_id).map_or(table_dir, |s| s.direction);
+                let cell_pb = cell_block_edges(laid[idx].padding, laid[idx].border, cell_mode, cell_dir);
                 let cell_content_h = (h - cell_pb).max(0.0);
                 let va = style_of(boxes, cell.box_id).map_or(VerticalAlign::Baseline, |s| s.vertical_align);
                 let baseline = cell_baseline(
                     run.ctx.fragments, frag, laid[idx].natural, laid[idx].padding, laid[idx].border,
+                    cell_mode, cell_dir,
                 );
-                apply_cell_vertical_align(run.ctx, boxes, frag, va, cell_content_h, laid[idx].natural, cell_pb, row_baseline, baseline);
+                apply_cell_vertical_align(run.ctx, boxes, frag, va, cell_content_h, laid[idx].natural, cell_pb, row_baseline, baseline, cell_mode);
             }
             let row_style = st.rows[r].0.and_then(|id| style_of(boxes, id));
             let group_style = st.rows[r].1.and_then(|id| style_of(boxes, id));
@@ -2248,9 +2256,12 @@ fn apply_cell_vertical_align(
     pb_block: f32,
     row_baseline: f32,
     cell_baseline: f32,
+    mode: WritingMode,
 ) {
     let used = match va {
-        VerticalAlign::Middle | VerticalAlign::Bottom => in_flow_content_height(ctx, boxes, frag),
+        VerticalAlign::Middle | VerticalAlign::Bottom => {
+            in_flow_content_height(ctx, boxes, frag, mode)
+        }
         _ => (natural - pb_block).max(0.0),
     };
     let delta = match va {
@@ -2262,13 +2273,44 @@ fn apply_cell_vertical_align(
         _ => 0.0,
     };
     if delta.abs() > 1e-4 {
-        ctx.fragments.shift_lines_and_items(frag, delta);
+        ctx.fragments.shift_lines_and_items(frag, delta, mode);
     }
 }
-fn in_flow_content_height(ctx: &Ctx<'_>, boxes: &BoxTree, frag: FragmentId) -> f32 {
+fn in_flow_content_height(
+    ctx: &Ctx<'_>,
+    boxes: &BoxTree,
+    frag: FragmentId,
+    mode: WritingMode,
+) -> f32 {
     let Some(fragment) = ctx.fragments.get(frag) else {
         return 0.0;
     };
+    if mode.is_vertical() {
+        let content = fragment.content_rect(ctx.fragments);
+        let (mut lo, mut hi) = (content.x, content.x + content.width);
+        for line in ctx.fragments.lines_for(fragment) {
+            lo = lo.min(line.rect.x);
+            hi = hi.max(line.rect.x + line.rect.width);
+        }
+        for child in ctx.fragments.children(frag) {
+            let Some(child_frag) = ctx.fragments.get(child) else {
+                continue;
+            };
+            let out_of_flow = boxes.get(child_frag.box_id).is_some_and(|node| {
+                matches!(
+                    boxes.style_by_id(node.style_id).position,
+                    PositionKind::Absolute | PositionKind::Fixed
+                )
+            });
+            if out_of_flow {
+                continue;
+            }
+            let margin = child_frag.margin(ctx.fragments);
+            lo = lo.min(child_frag.border_rect.x - margin.left);
+            hi = hi.max(child_frag.border_rect.x + child_frag.border_rect.width + margin.right);
+        }
+        return (hi - lo).max(0.0);
+    }
     let top = fragment.content_rect(ctx.fragments).y;
     let mut bottom = top;
     for line in ctx.fragments.lines_for(fragment) {
@@ -2301,9 +2343,19 @@ fn cell_baseline(
     natural_height: f32,
     padding: E4,
     border: E4,
+    mode: WritingMode,
+    dir: Direction,
 ) -> f32 {
+    let p = pe(padding).to_logical(mode, dir);
+    let b = pe(border).to_logical(mode, dir);
     fragments.get(frag).and_then(|f| f.first_baseline())
-        .unwrap_or_else(|| (natural_height - border[2] - padding[2]).max(border[0] + padding[0]))
+        .unwrap_or_else(|| (natural_height - b.block_end - p.block_end).max(b.block_start + p.block_start))
+}
+#[rustfmt::skip]
+fn cell_block_edges(padding: E4, border: E4, mode: WritingMode, dir: Direction) -> f32 {
+    let p = pe(padding).to_logical(mode, dir);
+    let b = pe(border).to_logical(mode, dir);
+    p.block_start + p.block_end + b.block_start + b.block_end
 }
 #[rustfmt::skip]
 fn caption_extra(style: &BoxStyle, basis: f32) -> f32 {

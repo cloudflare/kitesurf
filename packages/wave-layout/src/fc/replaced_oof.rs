@@ -2181,6 +2181,7 @@ mod round2_tests {
             item_start,
             item_len,
             truncated_by_line_clamp: false,
+            central_baseline: false,
         };
         let (start, len) = fragments.push_lines([line]);
         if let Some(f) = fragments.get_mut(frag) {

@@ -191,6 +191,7 @@ pub struct InlineScratch {
     relative_line_owners: Vec<NodeId>,
     dom_styles: Vec<BoxStyle>,
     dom_text_styles: Vec<(StyleId, StyleId)>,
+    central_baseline: bool,
 }
 
 impl InlineScratch {
@@ -543,6 +544,7 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
     };
     let mut s = ctx.inline_scratch.take().unwrap_or_else(new_inline_scratch);
     s.clear_for_pass();
+    s.central_baseline = style.uses_central_baseline();
     collect(ctx, box_id, space, &mut s);
     shape_items(ctx, &mut s, true, None, root_plaintext, direction == Direction::Rtl);
     let mut atomic_space = space.clone();
@@ -730,6 +732,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         || ctx.doc.is_some_and(|d| d.quirks_mode() != style::context::QuirksMode::NoQuirks);
     let mut s = ctx.inline_scratch.take().unwrap_or_else(new_inline_scratch);
     s.clear_for_pass();
+    s.central_baseline = style.uses_central_baseline();
     collect(ctx, box_id, &child_space, &mut s);
     shape_items(ctx, &mut s, false, Some(inline), root_plaintext, direction == Direction::Rtl);
     for idx in 0..s.items.len() {
@@ -769,7 +772,6 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         atom.oof_end = u32::try_from(ctx.oof_candidates.len()).unwrap_or(u32::MAX);
         ctx.fragments.set_inline_level(fragment, true);
         atom.fragment = Some(fragment);
-        let mut child_baselines = (None, None);
         if let Some(child) = ctx.fragments.get(fragment) {
             let laid = PhysicalSize { width: child.border_rect.width, height: child.border_rect.height };
             if laid.width > 0.0 || laid.height > 0.0 {
@@ -778,25 +780,30 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 atom.inline = logical.inline;
                 atom.block = logical.block;
             }
-            child_baselines = (child.first_baseline(), child.last_baseline());
         }
-        let bottom_margin_edge = atom.block + atom.margin_after;
+        let probed = ctx.measure_fragment(fragment);
+        let first_baseline = probed.block_baseline(mode, false);
+        let last_baseline = probed.block_baseline(mode, true);
+        let under_margin_edge = block_baseline(mode, atom.block + atom.margin_after, -atom.margin_before);
+        let center_baseline = (atom.block + atom.margin_after - atom.margin_before) * 0.5;
         let orthogonal = child_vertical != mode.is_vertical();
-        let baseline = if is_replaced || (kind == BoxKind::InlineBlock && orthogonal) {
-            bottom_margin_edge
+        let line_central = style.uses_central_baseline();
+        let fallback = if line_central { center_baseline } else { under_margin_edge };
+        let baseline = if is_replaced {
+            fallback
         } else if kind == BoxKind::Table {
-            child_baselines.0.or(child_baselines.1).unwrap_or(0.0)
+            first_baseline.or(last_baseline).unwrap_or(fallback)
         } else if kind == BoxKind::InlineBlock {
-            if overflow_visible {
-                child_baselines.1.or(child_baselines.0).unwrap_or(bottom_margin_edge)
+            if orthogonal || !overflow_visible {
+                fallback
             } else {
-                bottom_margin_edge
+                last_baseline.or(first_baseline).unwrap_or(fallback)
             }
         } else {
-            child_baselines.0.or(child_baselines.1).unwrap_or(bottom_margin_edge)
+            first_baseline.or(last_baseline).unwrap_or(fallback)
         };
         // Items may overflow a grid or a flex container, and their baseline with them.
-        atom.baseline = baseline.max(0.0);
+        atom.baseline = if mode.is_vertical() { baseline } else { baseline.max(0.0) };
         ctx.fragments.set_padding(fragment, atom.padding);
         ctx.fragments.set_border(fragment, atom.border);
         ctx.fragments.set_margin(fragment, atom.margin);
@@ -941,7 +948,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             );
             if let Some(line) = line {
                 ink = union_rect(ink, line.rect);
-                let bl = line.rect.y + line.baseline;
+                let block_ascent = block_baseline(style.writing_mode, line.ascent, line.descent);
+                let bl = edges.logical.block_start + plan.block + synthetic_offset.1 + block_ascent;
                 if first_baseline.is_none() {
                     first_baseline = Some(bl);
                 }
@@ -1120,7 +1128,12 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
                 let (rx, ry) = relative_inline_offset_plain(node_style, basis);
                 let (cur_x, cur_y) = (off_x + rx, off_y + ry);
                 let metrics = style_font_metrics(&ctx.text.fonts, node_style);
-                let extents = leading_extents(&metrics, node_style);
+                let mut extents = leading_extents(&metrics, node_style);
+                if s.central_baseline {
+                    let (over, under) = central_split(extents.over, extents.under);
+                    extents.over = over;
+                    extents.under = under;
+                }
                 let base = base.child(node_style.vertical_align, extents, || {
                     let parent = node.parent.and_then(|parent| ctx.boxes.get(parent)).map_or(node.style_id, |parent| parent.style_id);
                     parent_metrics(&ctx.text.fonts, ctx.boxes.style_by_id(parent))
@@ -1134,7 +1147,8 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
                     });
                 if !skip_edges {
                     let generated_by = node.node_id.is_none().then_some(id);
-                    let edge = |start| Edge { generated_by, extents, base, ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, metrics.ascent, metrics.descent) };
+                    let central = s.central_baseline;
+                    let edge = |start| Edge { generated_by, extents, base, ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, metrics.ascent, metrics.descent, central) };
                     let (start, end) = (edge(true), edge(false));
                     let (open, close) = inline_bidi_wrap(ctx.doc, node.node_id, node_style.direction);
                     s.raw.push(Raw::Edge(start, true));
@@ -1354,9 +1368,15 @@ fn collect_direct_dom(
                     let (rx, ry) = relative_inline_offset(st, basis, block_basis);
                     let (cur_x, cur_y) = (off_x + rx, off_y + ry);
                     let skip = is_li && !st.has_inline_edges();
-                    let extents = leading_extents(&metrics, st);
+                    let mut extents = leading_extents(&metrics, st);
+                    if s.central_baseline {
+                        let (over, under) = central_split(extents.over, extents.under);
+                        extents.over = over;
+                        extents.under = under;
+                    }
                     let base = base.child(st.vertical_align, extents, || parent_metrics(&ctx.text.fonts, style_by_id(ctx.boxes, &s.dom_styles, parent_style)));
-                    let edge = |start| Edge { extents, base, ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, metrics.ascent, metrics.descent) };
+                    let central = s.central_baseline;
+                    let edge = |start| Edge { extents, base, ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, metrics.ascent, metrics.descent, central) };
                     (st.display, st.direction, rx, ry, base, edge(true), edge(false), skip)
                 };
                 if display == DisplayMode::None { continue; }
@@ -2684,23 +2704,14 @@ fn plan_baseline(
     s: &InlineScratch,
     style: &BoxStyle,
     edges: Edges,
-    container: PhysicalSize,
+    _container: PhysicalSize,
     height: f32,
     quirks: bool,
     plan: Plan,
 ) -> f32 {
-    let block = edges.logical.block_start + plan.block;
-    let rect = logical_rect(
-        edges.logical.inline_start + plan.band.0,
-        block,
-        plan.band.1 - plan.band.0,
-        height,
-        container,
-        style.writing_mode,
-        style.direction,
-    );
-    let (ascent, _) = metrics(ctx, &s.items, &s.parts_pool, plan, style, height, quirks);
-    rect.y + ascent
+    let (over, under) = metrics(ctx, &s.items, &s.parts_pool, plan, style, height, quirks);
+    let block_baseline = block_baseline(style.writing_mode, over, under);
+    edges.logical.block_start + plan.block + block_baseline
 }
 
 fn render_line(
@@ -2725,8 +2736,8 @@ fn render_line(
     };
     if !plan.visible { return None; }
     let rect = logical_rect(edges.logical.inline_start + plan.band.0, block, plan.band.1 - plan.band.0, line_height, container, style.writing_mode, style.direction);
-    let baseline = ascent;
-    Some(LineBox { rect, baseline, ascent, descent, item_start, item_len, truncated_by_line_clamp: plan.truncated })
+    let baseline = if style.writing_mode.is_vertical() && !style.writing_mode.over_is_right() { descent } else { ascent };
+    Some(LineBox { rect, baseline, ascent, descent, item_start, item_len, truncated_by_line_clamp: plan.truncated, central_baseline: style.uses_central_baseline() })
 }
 
 fn extend_scroll_for_plan(scroll: &mut PhysicalSize, plan: Plan, style: &BoxStyle, edges: Edges, container: PhysicalSize, line_height: f32) {
@@ -2745,6 +2756,7 @@ struct EllipsisShape {
     advance: f32,
     font_id: u32,
     ascent: f32,
+    descent: f32,
     is_vertical: bool,
 }
 fn shape_ellipsis(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, style: &BoxStyle) -> Option<EllipsisShape> {
@@ -2752,7 +2764,7 @@ fn shape_ellipsis(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, style: &BoxSty
     let resolved = resolve_style_font(fonts, style, Some('\u{2026}'));
     let font = resolved.map(|value| value.id);
     let weight = resolved.map_or(style.font_weight, |value| value.weight);
-    let (ascent, _, _) = part_metrics(fonts, font, style);
+    let (ascent, descent, _) = part_metrics(fonts, font, style);
     let font_blob = font.and_then(|id| fonts.font_blob(id)).map(|(blob, _)| blob);
     let (font_id, bytes, face) = if fonts.is_empty() {
         (0, &[][..], 0)
@@ -2782,7 +2794,7 @@ fn shape_ellipsis(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, style: &BoxSty
     ctx.text.shaper.shape_run(params, &mut s.shaped);
     let advance = s.shaped.runs.get(run_index).map_or(0.0, |run| run.advance);
     let glyph_len = u32::try_from(s.shaped.glyphs.len()).unwrap_or(0).saturating_sub(glyph_start);
-    Some(EllipsisShape { glyph_start, glyph_len, advance, font_id, ascent, is_vertical })
+    Some(EllipsisShape { glyph_start, glyph_len, advance, font_id, ascent, descent, is_vertical })
 }
 fn fit_text_visual(s: &InlineScratch, visual: VisualItem, limit: f32) -> Option<(usize, f32)> {
     let Visual::Text(item, part_idx) = visual.item else { return None };
@@ -2835,13 +2847,21 @@ fn emit_ellipsis_visual(
     container: PhysicalSize,
     style: &BoxStyle,
     line_ascent: f32,
+    line_descent: f32,
     line_height: f32,
 ) {
     let start = shape.glyph_start as usize;
     let end = start.saturating_add(shape.glyph_len as usize);
     let src = s.shaped.glyphs.get(start..end).unwrap_or(&[]);
     let (glyph_start, glyph_len) = ctx.fragments.push_shaped_glyphs(src, shape.is_vertical);
-    let item_block = block + (line_ascent - shape.ascent);
+    let line_block_baseline = block_baseline(style.writing_mode, line_ascent, line_descent);
+    let (over, under) = if style.uses_central_baseline() {
+        central_split(shape.ascent, shape.descent)
+    } else {
+        (shape.ascent, shape.descent)
+    };
+    let block_edge = block_baseline(style.writing_mode, over, under);
+    let item_block = block + line_block_baseline - block_edge;
     let rect = physical_inline_rect(cursor, item_block, shape.advance, line_height, container, style.writing_mode, style.direction);
     s.line_items.push(LineItem::TextRun {
         node_id: None,
@@ -2873,6 +2893,7 @@ fn emit_line_items(
     scroll: &mut PhysicalSize,
 ) -> (u32, u32) {
     let LineRenderInput { plan, style, edges, container, retain_lines, .. } = input;
+    let line_block_baseline = block_baseline(style.writing_mode, line_ascent, line_descent);
     s.line_items.clear();
     build_visuals(&s.items, &s.parts_pool, plan, style.text_align, &mut s.extras, &mut s.visuals);
     let available = (plan.band.1 - plan.band.0 - plan.indent).max(0.0);
@@ -2931,7 +2952,7 @@ fn emit_line_items(
     let mut cursor = if high_start { container_inline - origin - line_used - ellipsis_width } else { origin };
     if high_start {
         if let Some(shape) = ellipsis.as_ref() {
-            emit_ellipsis_visual(ctx, s, shape, cursor, block, container, style, line_ascent, line_height);
+            emit_ellipsis_visual(ctx, s, shape, cursor, block, container, style, line_ascent, line_descent, line_height);
             cursor += shape.advance;
         }
     }
@@ -2949,9 +2970,9 @@ fn emit_line_items(
             }
             Visual::Atomic(item) => {
                 if let Some(Item::Atomic(atom)) = s.items.get(item).copied() {
-                    let shift = atom.shift().resolve(line_ascent, line_descent);
+                    let shift = atom.shift(style.writing_mode).resolve(line_ascent, line_descent);
                     let cursor_x = cursor + atom.cursor_margin(style.writing_mode) + atom.offset_x;
-                    let block_y = block + line_ascent - atom.baseline + shift + atom.offset_y;
+                    let block_y = block + line_block_baseline + block_shift(style.writing_mode, shift) - atom.baseline + atom.offset_y;
                     emit_atomic_visual(ctx, s, item, cursor_x, block_y, container, style, edges, retain_lines, scroll);
                 }
             }
@@ -2972,7 +2993,7 @@ fn emit_line_items(
     }
     if !high_start {
         if let Some(shape) = ellipsis.as_ref() {
-            emit_ellipsis_visual(ctx, s, shape, cursor, block, container, style, line_ascent, line_height);
+            emit_ellipsis_visual(ctx, s, shape, cursor, block, container, style, line_ascent, line_descent, line_height);
             cursor += shape.advance;
         }
     }
@@ -3184,16 +3205,38 @@ fn record_relative_fragments(
     for owner in s.relative_line_owners.drain(..) {
         let Some(state) = s.relative_owners.get_mut(&owner) else { continue };
         let Some((min_x, max_x)) = state.line.take() else { continue };
-        let (ascent, descent, pad) = {
+        let (mut ascent, mut descent, pad) = {
             let st = style_by_id(boxes, &s.dom_styles, state.style_id);
             let fm = style_font_metrics(fonts, st);
             let basis = if style.writing_mode.is_vertical() { container.height } else { container.width };
-            (fm.ascent, fm.descent, padding(st, Some(basis)))
+            let (a, d) = if style.uses_central_baseline() {
+                central_split(fm.ascent, fm.descent)
+            } else {
+                (fm.ascent, fm.descent)
+            };
+            (a, d, padding(st, Some(basis)))
         };
-        let baseline = block + line_ascent + state.base.resolve(line_ascent, line_descent) + state.offset_y;
-        let y0 = baseline - ascent - pad.top;
-        let y1 = baseline + descent + pad.bottom;
-        state.add_fragment(PhysicalRect { x: min_x, y: y0, width: (max_x - min_x).max(0.0), height: (y1 - y0).max(0.0) });
+        let pad_log = pad.to_logical(style.writing_mode, style.direction);
+        let pb_over = block_baseline(style.writing_mode, pad_log.block_start, pad_log.block_end);
+        let pb_under = block_baseline(style.writing_mode, pad_log.block_end, pad_log.block_start);
+        ascent += pb_over;
+        descent += pb_under;
+        let shift = state.base.resolve(line_ascent, line_descent);
+        let baseline = block + block_baseline(style.writing_mode, line_ascent, line_descent) + block_shift(style.writing_mode, shift) + state.offset_y;
+        let edge = block_baseline(style.writing_mode, ascent, descent);
+        let start = baseline - edge;
+        let size = (ascent + descent).max(0.0);
+        let inline_len = (max_x - min_x).max(0.0);
+        if style.writing_mode.is_vertical() {
+            let x = if style.writing_mode.starts_right() {
+                container.width - start - size
+            } else {
+                start
+            };
+            state.add_fragment(PhysicalRect { x, y: min_x, width: size, height: inline_len });
+        } else {
+            state.add_fragment(PhysicalRect { x: min_x, y: start, width: inline_len, height: size });
+        }
     }
 }
 
@@ -3255,8 +3298,10 @@ fn emit_span_decoration(
 ) {
     let x = span.min_x;
     let width = (span.max_x - span.min_x).max(0.0);
-    let baseline = block + line_ascent + span.base.resolve(line_ascent, line_descent) + span.offset_y;
-    let (top, height) = (baseline - span.ascent, (span.ascent + span.descent).max(0.0));
+    let shift = span.base.resolve(line_ascent, line_descent);
+    let baseline = block + block_baseline(style.writing_mode, line_ascent, line_descent) + block_shift(style.writing_mode, shift) + span.offset_y;
+    let edge = block_baseline(style.writing_mode, span.ascent, span.descent);
+    let (top, height) = (baseline - edge, (span.ascent + span.descent).max(0.0));
     let rect = physical_inline_rect(x, top, width, height, container, style.writing_mode, style.direction);
     s.line_items.push(LineItem::InlineBoxDecoration { node_id: span.node, generated_by: span.generated_by, rect, margin_offset_x: 0.0, opacity: span.opacity });
     if let Some(node_id) = span.node { mark_seen(s, node_id); }
@@ -3290,11 +3335,11 @@ fn emit_text_visual(
         Some(limit) => &src[..limit.min(src.len())],
         None => src,
     };
-    let extra_shift = shift + part.offset_y;
     let needs_mut = part.tab.is_some()
         || (entry.trim_trailing && part.trailing_len > 0)
         || (entry.extra > 0.0 && part.trailing_len > 0)
-        || extra_shift != 0.0;
+        || shift != 0.0
+        || part.offset_y != 0.0;
     let (glyph_start, glyph_len) = if !needs_mut {
         ctx.fragments.push_shaped_glyphs(src, part.run.is_vertical)
     } else {
@@ -3303,7 +3348,14 @@ fn emit_text_visual(
         if part.tab.is_some() { set_tab_advance(&mut s.glyph_tmp, entry.width, part.run.is_vertical); }
         if entry.trim_trailing && part.trailing_len > 0 { trim_glyphs(&mut s.glyph_tmp, part.trailing_start, part.trailing_len, part.run.is_vertical); }
         if entry.extra > 0.0 && part.trailing_len > 0 { justify_glyphs(&mut s.glyph_tmp, part.trailing_start, part.trailing_len, entry.extra, part.run.is_vertical); }
-        if extra_shift != 0.0 { shift_glyphs(&mut s.glyph_tmp, extra_shift, part.run.is_vertical); }
+        if part.offset_y != 0.0 {
+            if part.run.is_vertical {
+                for glyph in &mut s.glyph_tmp { glyph.x_offset += part.offset_y; }
+            } else {
+                for glyph in &mut s.glyph_tmp { glyph.y_offset += part.offset_y; }
+            }
+        }
+        if shift != 0.0 { shift_glyphs(&mut s.glyph_tmp, shift, style.writing_mode); }
         let sum: f32 = s.glyph_tmp.iter().map(|g| if part.run.is_vertical { g.y_advance } else { g.x_advance }).sum();
         let delta = entry.width - sum + 1e-4;
         if let Some(last) = s.glyph_tmp.last_mut() {
@@ -3311,7 +3363,14 @@ fn emit_text_visual(
         }
         ctx.fragments.push_shaped_glyphs(&s.glyph_tmp, part.run.is_vertical)
     };
-    let item_block = block + part.offset_y + (line_ascent - part.ascent + shift);
+    let line_block_baseline = block_baseline(style.writing_mode, line_ascent, line_descent);
+    let (over, under) = if style.uses_central_baseline() {
+        central_split(part.ascent, part.descent)
+    } else {
+        (part.ascent, part.descent)
+    };
+    let block_edge = block_baseline(style.writing_mode, over, under);
+    let item_block = block + part.offset_y + line_block_baseline + block_shift(style.writing_mode, shift) - block_edge;
     let rect = physical_inline_rect(cursor + part.offset_x, item_block, entry.width, line_height, container, style.writing_mode, style.direction);
     let can_merge = allow_merge && part.offset_x == 0.0 && part.offset_y == 0.0 && shift == 0.0 && !part.soft_hyphen;
     if let Some(node_id) = part.node_id { mark_seen(s, node_id); }
@@ -3325,9 +3384,11 @@ fn emit_text_visual(
         s.line_items.push(LineItem::TextRun { node_id: part.node_id, generated_by, font_id: part.run.font_id, font_size_px: part.run.font_size_px, glyph_start, glyph_len, source_start: part.run.source_start, source_end: part.run.source_end, x: rect.x, y: rect.y, width: entry.width, is_rtl: part.run.is_rtl, is_vertical: part.run.is_vertical });
     }
 }
-fn shift_glyphs(glyphs: &mut [ShapedGlyph], shift: f32, vertical: bool) {
+fn shift_glyphs(glyphs: &mut [ShapedGlyph], shift: f32, mode: WritingMode) {
+    let vertical = mode.is_vertical();
+    let sign = if vertical && !mode.over_is_right() { -1.0 } else { 1.0 };
     for glyph in glyphs {
-        if vertical { glyph.x_offset += shift; } else { glyph.y_offset += shift; }
+        if vertical { glyph.y_offset += shift * sign; } else { glyph.y_offset += shift; }
     }
 }
 fn coalesce_text_run(items: &mut [LineItem], part: Part, generated: Option<BoxId>, glyph_start: u32, glyph_len: u32, rect: PhysicalRect, width: f32) -> bool {
@@ -3384,15 +3445,20 @@ fn emit_atomic_visual(
 
 impl Atomic {
     #[inline]
-    fn ascent_metric(&self) -> f32 { self.margin_before + self.baseline }
+    fn over_under(&self, mode: WritingMode) -> (f32, f32) {
+        if mode.block_start_is_over() {
+            (self.margin_before + self.baseline, self.block + self.margin_after - self.baseline)
+        } else {
+            (self.block + self.margin_after - self.baseline, self.margin_before + self.baseline)
+        }
+    }
     // The line cursor moves from the physical left or top in every direction and writing mode, so
     // the margin it meets first depends on neither the box's bidi level nor its own direction.
     #[inline]
     fn cursor_margin(&self, mode: WritingMode) -> f32 { if mode.is_vertical() { self.margin.top } else { self.margin.left } }
-    #[inline]
-    fn descent_metric(&self) -> f32 { self.block + self.margin_after - self.baseline }
-    fn shift(&self) -> BaselineShift {
-        let extents = BoxExtents { over: self.ascent_metric(), under: self.descent_metric(), line_height: self.line_height };
+    fn shift(&self, mode: WritingMode) -> BaselineShift {
+        let (over, under) = self.over_under(mode);
+        let extents = BoxExtents { over, under, line_height: self.line_height };
         self.base.child(self.valign, extents, || self.parent)
     }
 }
@@ -3645,12 +3711,23 @@ pub(crate) fn style_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxS
 }
 fn parent_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> ParentMetrics {
     let m = style_font_metrics(fonts, style);
-    ParentMetrics { ascent: m.ascent, descent: m.descent, x_height: m.x_height, font_size: style.font_size }
+    let (ascent, descent) = if style.uses_central_baseline() {
+        central_split(m.ascent, m.descent)
+    } else {
+        (m.ascent, m.descent)
+    };
+    ParentMetrics { ascent, descent, x_height: m.x_height, font_size: style.font_size }
 }
 
 fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[Part], plan: Plan, style: &BoxStyle, height: f32, quirks: bool) -> (f32, f32) {
     if quirks && plan.start == plan.end { return (0.0, 0.0); }
+    let central = style.uses_central_baseline();
     let (base_ascent, base_descent, base_line_height) = if quirks { (0.0, 0.0, 0.0) } else { style_metrics(fonts, style) };
+    let (base_ascent, base_descent) = if central {
+        central_split(base_ascent, base_descent)
+    } else {
+        (base_ascent, base_descent)
+    };
     let mut extents = LineExtents::new((!quirks).then_some((base_ascent, base_descent)));
     let (mut has_visible, mut break_ascent, mut break_descent) = (false, 0.0f32, 0.0f32);
     let slice = items.get(plan.start..plan.end).unwrap_or(&[]);
@@ -3671,10 +3748,18 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
                 for part in text.parts(pool) {
                     if part.bidi_only { continue; }
                     if !quirks && part.base == BaselineShift::default() && part.line_height <= base_line_height + FIT_SLACK { continue; }
-                    extents.add(part.base, part.ascent, part.descent);
+                    if central {
+                        let (over, under) = central_split(part.ascent, part.descent);
+                        extents.add(part.base, over, under);
+                    } else {
+                        extents.add(part.base, part.ascent, part.descent);
+                    }
                 }
             }
-            Item::Atomic(atom) => extents.add(atom.shift(), atom.ascent_metric(), atom.descent_metric()),
+            Item::Atomic(atom) => {
+                let (over, under) = atom.over_under(style.writing_mode);
+                extents.add(atom.shift(style.writing_mode), over, under);
+            }
             // In standards mode an inline box has a strut, even when only its children have text.
             Item::Edge(edge) if edge.start && !quirks => extents.add(edge.base, edge.extents.over, edge.extents.under),
             _ => {}
@@ -3699,6 +3784,13 @@ fn align(style: &BoxStyle, plan: Plan) -> f32 {
         TextAlign::Right if style.direction == Direction::Ltr && !style.writing_mode.is_vertical() => free,
         _ => 0.0
     }
+}
+fn central_split(over: f32, under: f32) -> (f32, f32) { let half = (over + under) * 0.5; (half, half) }
+fn block_baseline(mode: WritingMode, over: f32, under: f32) -> f32 {
+    if mode.block_start_is_over() { over } else { under }
+}
+fn block_shift(mode: WritingMode, shift: f32) -> f32 {
+    if mode.block_start_is_over() { shift } else { -shift }
 }
 fn logical_rect(inline: f32, block: f32, inline_size: f32, block_size: f32, container: PhysicalSize, mode: WritingMode, direction: Direction) -> PhysicalRect {
     LogicalRect { origin: LogicalPoint { inline, block }, size: LogicalSize { inline: inline_size.max(0.0), block: block_size.max(0.0) } }.to_physical(container, mode, direction)
@@ -3730,7 +3822,7 @@ fn item_line_height(item: &Item, pool: &[Part], strut: f32, quirks: bool) -> f32
     let mut height = strut.max(0.0);
     match item {
         Item::Text(text) if !text.conditional_hyphen && !(quirks && !text.visible) => for part in text.parts(pool) { if !part.bidi_only { height = height.max(part.line_height); } },
-        Item::Atomic(atom) => height = height.max(atom.block).max(atom.ascent_metric() + atom.descent_metric()),
+        Item::Atomic(atom) => height = height.max(atom.block).max(atom.margin_before + atom.block + atom.margin_after),
         _ => {}
     }
     height
@@ -3824,12 +3916,21 @@ fn edges(style: &BoxStyle, basis: f32, mode: WritingMode, direction: Direction) 
     let b = border.to_logical(mode, direction);
     Edges { padding, border, margin, logical: LogicalEdges { inline_start: p.inline_start + b.inline_start, inline_end: p.inline_end + b.inline_end, block_start: p.block_start + b.block_start, block_end: p.block_end + b.block_end }, border_logical: b, margin_logical: margin.to_logical(mode, direction) }
 }
-fn inline_edge(node_id: Option<NodeId>, s: &BoxStyle, basis: f32, start: bool, offset_x: f32, offset_y: f32, ascent: f32, descent: f32) -> Edge {
+fn inline_edge(node_id: Option<NodeId>, s: &BoxStyle, basis: f32, start: bool, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, central: bool) -> Edge {
     let p = padding(s, Some(basis)).to_logical(s.writing_mode, s.direction);
     let b = phys(s.border).to_logical(s.writing_mode, s.direction);
     let m = margins(s, Some(basis)).to_logical(s.writing_mode, s.direction);
     let (width, margin) = if start { (p.inline_start + b.inline_start + m.inline_start, m.inline_start) } else { (p.inline_end + b.inline_end + m.inline_end, m.inline_end) };
-    Edge { node_id, generated_by: None, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: ascent + p.block_start + b.block_start, descent: descent + p.block_end + b.block_end }
+    let (mut over, mut under) = if central {
+        central_split(ascent, descent)
+    } else {
+        (ascent, descent)
+    };
+    let pb_over = block_baseline(s.writing_mode, p.block_start + b.block_start, p.block_end + b.block_end);
+    let pb_under = block_baseline(s.writing_mode, p.block_end + b.block_end, p.block_start + b.block_start);
+    over += pb_over;
+    under += pb_under;
+    Edge { node_id, generated_by: None, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: over, descent: under }
 }
 
 fn phys_extent(padding: PhysicalEdges, border: PhysicalEdges, mode: WritingMode, direction: Direction) -> LogicalEdges {

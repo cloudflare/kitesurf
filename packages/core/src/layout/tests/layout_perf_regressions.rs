@@ -838,7 +838,8 @@ fn root_table_vertical_resize_repositions_root() {
     dom.resolve_layout();
     assert_eq!(rect_of(&dom, "#h"), (63.0, 0.0, 300.0, 200.0));
     assert_eq!(rect_of(&dom, "#b"), (63.0, 0.0, 300.0, 200.0));
-    assert_eq!(rect_of(&dom, "#s"), (343.0, 0.0, 20.0, 10.0));
+    // The box is centred on the baseline of its 22px line.
+    assert_eq!(rect_of(&dom, "#s"), (342.0, 0.0, 20.0, 10.0));
 }
 
 #[test]
