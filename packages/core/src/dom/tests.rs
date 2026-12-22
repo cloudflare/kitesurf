@@ -17,6 +17,7 @@ mod lang_selector;
 mod node_handle;
 mod noscript;
 mod outer_html;
+mod pending_images;
 mod scan;
 mod selector_queries;
 mod shadow_dom;

@@ -214,7 +214,9 @@ pub struct WaveDoc {
     pub canvas_images: FxHashMap<NodeId, CoreRasterImage>,
     pub iframe_images: FxHashMap<NodeId, CoreRasterImage>,
     pub(crate) svgs: InlineSvgs,
-    pub pending_images: FxHashMap<String, Vec<NodeId>>,
+    /// The nodes that wait for each URL. `image_node_urls` has the URL of a node, so that none of
+    /// the others is looked at when it goes.
+    pub pending_images: FxHashMap<String, FxHashSet<NodeId>>,
     pub image_node_urls: FxHashMap<NodeId, String>,
     pub pending_background_images: FxHashSet<String>,
     pub pending_svg_images: FxHashSet<String>,
@@ -663,8 +665,9 @@ impl WaveDoc {
     }
 
     /// Nodes waiting on an image URL.
-    pub fn pending_image_nodes(&self, url: &str) -> &[NodeId] {
-        self.pending_images.get(url).map_or(&[], Vec::as_slice)
+    pub fn pending_image_nodes(&self, url: &str) -> Vec<NodeId> {
+        let waiting = self.pending_images.get(url);
+        in_id_order(waiting.into_iter().flatten().copied())
     }
 
     /// Number of image URLs currently pending.
@@ -692,9 +695,9 @@ impl WaveDoc {
 
     /// Whether `node` is waiting on an in-flight image.
     pub fn node_has_pending_image(&self, node: NodeId) -> bool {
-        self.pending_images
-            .values()
-            .any(|waiting| waiting.contains(&node))
+        let url = self.image_node_urls.get(&node);
+        let waiting = url.and_then(|url| self.pending_images.get(url));
+        waiting.is_some_and(|waiting| waiting.contains(&node))
     }
 
     /// Natural dimensions for a loaded image node.
@@ -802,6 +805,7 @@ impl WaveDoc {
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn resolve_style_and_svgs(&mut self, now: f64, update: SvgUpdate) -> bool {
         self.last_resolve_now = now;
+        self.dom.settle_child_lists();
         let had_font_invalidation = self.pending_font_invalidation;
         let replaced_dirty = self.replaced_layout_dirty;
         let style_dirty =
@@ -1412,7 +1416,7 @@ impl WaveDoc {
         self.pending_images
             .entry(resolved.clone())
             .or_default()
-            .push(node);
+            .insert(node);
         self.set_image_placeholder(node, &resolved);
         if !pending_exists {
             self.fetch_resource(resolved, "Image", Some(node), None);
@@ -1446,10 +1450,16 @@ impl WaveDoc {
     }
 
     fn remove_pending_image_node(&mut self, node: NodeId) {
-        self.pending_images.retain(|_, waiting| {
-            waiting.retain(|&id| id != node);
-            !waiting.is_empty()
-        });
+        let Some(url) = self.image_node_urls.get(&node) else {
+            return;
+        };
+        let Some(waiting) = self.pending_images.get_mut(url) else {
+            return;
+        };
+        waiting.remove(&node);
+        if waiting.is_empty() {
+            self.pending_images.remove(url);
+        }
     }
 
     fn clear_image_for_node(&mut self, node: NodeId) {
@@ -2099,7 +2109,7 @@ impl WaveDoc {
         resource_key: u64,
         dims: Option<(u32, u32)>,
     ) {
-        let waiting = self.pending_images.remove(url).unwrap_or_default();
+        let waiting = in_id_order(self.pending_images.remove(url).into_iter().flatten());
         let background = self.pending_background_images.remove(url);
         self.pending_svg_images.remove(url);
         let svg_refs = self.svg_image_refs.get(url).cloned().unwrap_or_default();
@@ -2504,7 +2514,10 @@ impl WaveDoc {
             self.clear_loaded_link(id);
             detached.insert(id);
         }
+        let mut holds_svg = false;
         for &id in &detached {
+            holds_svg |= self.dom.element(id).is_some_and(|el| el.ns.is_svg());
+            self.remove_pending_image_node(id);
             self.images.remove(&id);
             self.image_node_urls.remove(&id);
             self.canvas_images.remove(&id);
@@ -2513,14 +2526,12 @@ impl WaveDoc {
             self.svgs.leave(id);
             self.svg_measurements.drop_svg(id);
         }
-        self.pending_images.retain(|_, waiting| {
-            waiting.retain(|id| !detached.contains(id));
-            !waiting.is_empty()
-        });
-        self.svg_image_refs.retain(|_, refs| {
-            refs.retain(|(root, _)| !detached.contains(root));
-            !refs.is_empty()
-        });
+        if holds_svg {
+            self.svg_image_refs.retain(|_, refs| {
+                refs.retain(|(root, _)| !detached.contains(root));
+                !refs.is_empty()
+            });
+        }
     }
 
     /// Scan link, image, SVG, and text nodes in a subtree that just entered the document.
@@ -2879,7 +2890,7 @@ impl WaveDoc {
     }
 
     fn fail_image_delivery(&mut self, url: &str, node_id: Option<NodeId>) {
-        let mut targets = self.pending_images.remove(url).unwrap_or_default();
+        let mut targets = in_id_order(self.pending_images.remove(url).into_iter().flatten());
         self.pending_background_images.remove(url);
         self.pending_svg_images.remove(url);
         if let Some(node) = node_id {
@@ -3788,6 +3799,14 @@ const STYLE_DIRTY_BITS: u8 = wave_dom::NODE_STYLE_DIRTY
     | wave_dom::NODE_STYLE_DESCENDANT_DIRTY
     | wave_dom::NODE_STYLE_SUBTREE_DIRTY;
 const LAYOUT_DIRTY_BITS: u8 = wave_dom::NODE_LAYOUT_DIRTY | wave_dom::NODE_LAYOUT_DESCENDANT_DIRTY;
+
+/// The nodes of a set, lowest id first. The order in a hash set depends on what it held before,
+/// and nothing that a page can see should.
+fn in_id_order(nodes: impl Iterator<Item = NodeId>) -> Vec<NodeId> {
+    let mut nodes: Vec<NodeId> = nodes.collect();
+    nodes.sort_unstable_by_key(|node| node.raw());
+    nodes
+}
 
 fn collect_dirty_nodes(dom: &Document, bits: u8, self_bit: u8) -> Vec<NodeId> {
     let root = dom.root();

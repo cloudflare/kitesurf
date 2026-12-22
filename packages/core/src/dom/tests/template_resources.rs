@@ -7,7 +7,7 @@ use wave_dom::{Document, NamespaceId};
 
 use crate::wave_doc::WaveDoc;
 
-fn offline_document(html: &str) -> WaveDoc {
+pub(super) fn offline_document(html: &str) -> WaveDoc {
     crate::style::cssom::init_style_prefs();
     let base = url::Url::parse("https://template.test/").expect("base url parses");
     let dom = Document::parse_html_parts_deferred(

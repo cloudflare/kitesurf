@@ -277,11 +277,13 @@ impl Document {
         added: SelectorFeatures,
         removed: &[CssRule],
     ) {
+        self.note_end_reach(added);
         let entry = &self.author_stylesheets[index];
         let features = if removed.is_empty() {
             SelectorFeatures {
                 has_relative: entry.has_has_selector || added.has_relative,
                 has_sibling: entry.has_sibling_selector || added.has_sibling,
+                ..added
             }
         } else {
             self.selector_features(&entry.sheet)
