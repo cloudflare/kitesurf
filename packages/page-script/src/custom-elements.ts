@@ -5,7 +5,7 @@
 // The page's custom element registry: definitions, upgrades and the choice of callbacks. dom-shim
 // runs them, because only it knows when the operation that caused them is done.
 
-import { getInternals } from "./internal-state.js";
+import { getInternals, type FormState } from "./internal-state.js";
 
 // In the order that define() reads them, which a page can observe.
 // https://html.spec.whatwg.org/#dom-customelementregistry-define
@@ -15,7 +15,15 @@ const CALLBACK_NAMES = [
   "adoptedCallback",
   "attributeChangedCallback",
 ] as const;
-type CallbackName = (typeof CALLBACK_NAMES)[number];
+const FORM_CALLBACK_NAMES = [
+  "formAssociatedCallback",
+  "formResetCallback",
+  "formDisabledCallback",
+  "formStateRestoreCallback",
+] as const;
+type CallbackName = (typeof CALLBACK_NAMES)[number] | (typeof FORM_CALLBACK_NAMES)[number];
+
+const NO_FORM_STATE: FormState = { form: null, disabled: false };
 
 type ListOf<T> = Iterable<T> | ArrayLike<T>;
 
@@ -23,6 +31,8 @@ interface ElementClass {
   new (): object;
   readonly prototype: object;
   readonly observedAttributes?: ListOf<unknown>;
+  readonly disabledFeatures?: ListOf<unknown>;
+  readonly formAssociated?: unknown;
 }
 
 interface Definition {
@@ -31,6 +41,8 @@ interface Definition {
   readonly prototype: object;
   readonly callbacks: ReadonlyMap<CallbackName, Function>;
   readonly observedAttributes: ReadonlySet<string>;
+  readonly disabledFeatures: ReadonlySet<string>;
+  readonly formAssociated: boolean;
 }
 
 interface PageAttribute {
@@ -64,13 +76,31 @@ export interface CustomElementRegistry {
 function readDefinition(tagName: string, elementClass: ElementClass): Definition {
   const { prototype } = elementClass;
   const callbacks = new Map<CallbackName, Function>();
-  for (const name of CALLBACK_NAMES) {
-    const callback: unknown = Reflect.get(prototype, name);
-    if (typeof callback === "function") callbacks.set(name, callback);
-  }
+  const readCallbacks = (names: readonly CallbackName[]): void => {
+    for (const name of names) {
+      const callback: unknown = Reflect.get(prototype, name);
+      if (typeof callback === "function") callbacks.set(name, callback);
+    }
+  };
+  readCallbacks(CALLBACK_NAMES);
   const observed = callbacks.has("attributeChangedCallback") ? elementClass.observedAttributes : [];
   const observedAttributes = new Set(Array.from(observed || [], String));
-  return { tagName, elementClass, prototype, callbacks, observedAttributes };
+  const disabledFeatures = new Set(Array.from(elementClass.disabledFeatures || [], String));
+  const formAssociated = Boolean(elementClass.formAssociated);
+  if (formAssociated) readCallbacks(FORM_CALLBACK_NAMES);
+  return {
+    tagName,
+    elementClass,
+    prototype,
+    callbacks,
+    observedAttributes,
+    disabledFeatures,
+    formAssociated,
+  };
+}
+
+function hearsFormState({ callbacks }: Definition): boolean {
+  return callbacks.has("formAssociatedCallback") || callbacks.has("formDisabledCallback");
 }
 
 export function createCustomElementRegistry(host: CustomElementHost): CustomElementRegistry {
@@ -83,12 +113,26 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
   const connectedElements = new WeakSet<object>();
   const queuedAttributeChanges = new WeakMap<object, unknown[][]>();
   const whenDefinedResolvers = new Map<string, Array<(elementClass: ElementClass) => void>>();
+  // What an element's form callbacks last heard, so that they hear of a change once.
+  // Elements with nothing to hear are not in it.
+  const formStates = new WeakMap<object, FormState>();
+  let followsFormStates = false;
 
   const definitionOf = (element: object): Definition | undefined =>
     definitions.get(String(Reflect.get(element, "localName") || ""));
 
   const isInstance = (element: object, definition: Definition): boolean =>
     definition.prototype.isPrototypeOf(element) && !failedElements.has(element);
+
+  const isAutonomousElement = (element: object): boolean => {
+    const definition = definitionOf(element);
+    return !!definition && isInstance(element, definition);
+  };
+
+  const isFormAssociated = (element: object): boolean => {
+    const definition = definitionOf(element);
+    return !!definition?.formAssociated && isInstance(element, definition);
+  };
 
   const reportCallbackError = (callback: string, tagName: string, error: unknown): void => {
     ksInternals.reportException?.(error);
@@ -115,6 +159,28 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
 
   const queue = (element: object, reactions: Array<() => void>): void => {
     if (reactions.length > 0) ksInternals.queueReactions?.(element, reactions);
+  };
+
+  // The state is read when the step is queued, not when the callbacks run: a move takes the element
+  // out of its form before it is anywhere else, and the element hears of both.
+  const formStateReaction = (
+    element: object,
+    definition: Definition,
+    leavingId?: number,
+  ): Array<() => void> => {
+    if (!hearsFormState(definition)) return [];
+    const last = formStates.get(element) ?? NO_FORM_STATE;
+    const state = ksInternals.formStateOf?.(element, leavingId) ?? last;
+    const { form, disabled } = state;
+    formStates.set(element, state);
+    const reactions: Array<() => void> = [];
+    if (form !== last.form) {
+      reactions.push(...callbackReaction(element, definition, "formAssociatedCallback", [form]));
+    }
+    if (disabled !== last.disabled) {
+      reactions.push(...callbackReaction(element, definition, "formDisabledCallback", [disabled]));
+    }
+    return reactions;
   };
 
   const constructWithoutUpgradeTarget = (element: object, elementClass: ElementClass): boolean => {
@@ -178,6 +244,10 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
         connectedElements.add(element);
         reactions.push(...callbackReaction(element, definition, "connectedCallback"));
       }
+      reactions.push(...formStateReaction(element, definition));
+      // A form keeps its list of controls until something changes, and an upgrade adds a control
+      // without a change to the tree.
+      if (definition.formAssociated) ksInternals.noteStyleChange?.();
       queue(element, reactions);
     } catch (error) {
       console.warn("[kitesurf] custom element upgrade failed for " + definition.tagName, error);
@@ -242,13 +312,32 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
     if (failedElements.has(element) || upgradingElements.has(element)) return;
     connectedElements.add(element);
     queue(element, callbackReaction(element, definition, "connectedCallback"));
+    queue(element, formStateReaction(element, definition));
   };
 
-  const queueDisconnected = (elements: readonly object[]): void => {
+  const queueDisconnected = (elements: readonly object[], leavingId: number): void => {
     for (const element of elements) {
       const definition = definitionOf(element);
       if (!definition || !connectedElements.delete(element)) continue;
       queue(element, callbackReaction(element, definition, "disconnectedCallback"));
+      queue(element, formStateReaction(element, definition, leavingId));
+    }
+  };
+
+  // `form` and `disabled` change the state of the element that has them, and `disabled` on a
+  // fieldset that of the elements inside it.
+  const changesFormState = (element: object, name: string): boolean => {
+    if (!followsFormStates || (name !== "disabled" && name !== "form")) return false;
+    if (isFormAssociated(element)) return true;
+    return name === "disabled" && Reflect.get(element, "localName") === "fieldset";
+  };
+
+  const queueFormStates = (root: PageElement): void => {
+    for (const element of candidatesUnder(root._id, true, "")) {
+      const definition = definitionOf(element);
+      if (!definition || !isInstance(element, definition)) continue;
+      if (upgradingElements.has(element)) continue;
+      queue(element, formStateReaction(element, definition));
     }
   };
 
@@ -265,10 +354,11 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
     const definition = definitions.get(tagName);
     if (definition) upgradeCustomElement(element as PageElement, definition, false);
   };
-  ksInternals.customElementObservesAttribute = observesAttribute;
-  ksInternals.notifyCustomElementAttributeChanged = (element, ...change) => {
-    const definition = definitionOf(element);
-    if (!definition || !observesAttribute(element, change[0])) return;
+  const queueAttributeChange = (
+    element: object,
+    definition: Definition,
+    change: unknown[],
+  ): void => {
     if (upgradingElements.has(element)) {
       const queued = queuedAttributeChanges.get(element) ?? [];
       queued.push(change);
@@ -276,6 +366,23 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
       return;
     }
     queue(element, callbackReaction(element, definition, "attributeChangedCallback", change));
+  };
+  ksInternals.customElementObservesAttribute = (element, name) =>
+    observesAttribute(element, name) || changesFormState(element, name);
+  ksInternals.notifyCustomElementAttributeChanged = (element, ...change) => {
+    const [name] = change;
+    const definition = definitionOf(element);
+    if (definition && observesAttribute(element, name)) {
+      queueAttributeChange(element, definition, change);
+    }
+    if (changesFormState(element, name)) queueFormStates(element as PageElement);
+  };
+  ksInternals.isAutonomousElement = isAutonomousElement;
+  ksInternals.customElementDisables = (element, feature) =>
+    definitionOf(element)?.disabledFeatures.has(feature) ?? false;
+  ksInternals.queueFormReset = (element) => {
+    const definition = definitionOf(element);
+    if (definition) queue(element, callbackReaction(element, definition, "formResetCallback"));
   };
   ksInternals.notifyConnected = (root) => {
     const rootElement = root as PageElement;
@@ -290,10 +397,12 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
       const definition = readDefinition(tagName, elementClass);
       definitions.set(tagName, definition);
       ksInternals.upgradeParsedCustomElements = upgradeParsed;
-      if (definition.callbacks.has("disconnectedCallback")) {
+      if (hearsFormState(definition)) followsFormStates = true;
+      if (definition.callbacks.has("disconnectedCallback") || hearsFormState(definition)) {
         ksInternals.queueDisconnected = queueDisconnected;
       }
       if (definition.callbacks.has("adoptedCallback")) ksInternals.queueAdopted = queueAdopted;
+      if (definition.formAssociated) ksInternals.isFormAssociated = isFormAssociated;
       try {
         host.tagNames.set(elementClass, String(tagName));
       } catch {}

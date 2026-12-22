@@ -215,6 +215,13 @@ export interface FontLoadRequest {
   text: string;
 }
 
+// The form owner of a form-associated custom element, and whether it is disabled by itself or by a
+// fieldset around it.
+export interface FormState {
+  readonly form: object | null;
+  readonly disabled: boolean;
+}
+
 // The hooks dom-shim, page-script and the wasm core call each other through. Declared beside the
 // record so both packages type it the same way without importing each other; dom-shim objects are
 // `object` here for the same reason as BundleDiag's `unknown`. All optional: each side installs
@@ -258,8 +265,16 @@ export interface KitesurfInternals {
   upgradeParsedCustomElements?: (nodeIds: readonly number[]) => void;
   // Present once a class with the callback is defined, so a page without one never looks for
   // elements in what it removes. The elements are the upgraded ones, in tree order.
-  queueDisconnected?: (elements: readonly object[]) => void;
+  queueDisconnected?: (elements: readonly object[], leavingId: number) => void;
   queueAdopted?: (elements: readonly object[], from: unknown, to: unknown) => void;
+  // Whether the element is an instance of the class that its own name was defined with.
+  // attachInternals serves no other element.
+  isAutonomousElement?: (element: object) => boolean;
+  customElementDisables?: (element: object, feature: string) => boolean;
+  // Present once a form-associated class is defined, so a form without such a control never asks
+  // about its descendants.
+  isFormAssociated?: (element: object) => boolean;
+  queueFormReset?: (element: object) => void;
   customElementObservesAttribute?: (element: object, name: string) => boolean;
   notifyCustomElementAttributeChanged?: (
     element: object,
@@ -276,6 +291,9 @@ export interface KitesurfInternals {
   // Runs an element's callbacks, in order, when the running DOM operation is done, or at once
   // when none runs. They must not throw.
   queueReactions?: (element: object, reactions: ReadonlyArray<() => void>) => void;
+  // With the id of a root that is about to leave the tree, the state that the element has then.
+  // The tree changes only after the callbacks of a removal are queued.
+  formStateOf?: (element: object, leavingId?: number) => FormState;
   reportException?: (thrown: unknown) => void;
   // The form behind a form's page-facing proxy, whose members no named control overrides.
   formBehindProxy?: <T extends object>(form: T) => T;

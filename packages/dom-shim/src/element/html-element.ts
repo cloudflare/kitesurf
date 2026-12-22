@@ -80,7 +80,7 @@ interface HTMLElement extends InstalledHTMLElementMembers {
 const nonceSlots = new WeakMap<object, string>();
 
 class HTMLElement extends Element implements Idl.HTMLElement {
-  declare attachInternals: () => object;
+  declare attachInternals: () => Idl.ElementInternals;
   static [Symbol.hasInstance](v: unknown): boolean {
     return v != null && this.prototype.isPrototypeOf(v);
   }
@@ -355,25 +355,6 @@ function mergeWithNextTextNode(node: NodeBase | null) {
   next.remove();
 }
 
-HTMLElement.prototype.attachInternals = function () {
-  return {
-    shadowRoot: null,
-    form: null,
-    states: new Set(),
-    willValidate: false,
-    validity: { valid: true },
-    validationMessage: "",
-    labels: [],
-    setFormValue() {},
-    setValidity() {},
-    checkValidity() {
-      return true;
-    },
-    reportValidity() {
-      return true;
-    },
-  };
-};
 HTMLElement.prototype.showPopover = function () {};
 HTMLElement.prototype.hidePopover = function () {};
 HTMLElement.prototype.togglePopover = function (_force) {

@@ -14,15 +14,14 @@ import {
 } from "../../text-encoding.js";
 import { fileInputFiles, binaryString } from "../../file-input.js";
 import { inputTypeOf } from "./input-state.js";
-import { isDisabledInFormContext } from "./listed.js";
+import { isDisabledInFormContext, isFormAssociated } from "./listed.js";
 import { selectedOptionsOf, isOptionEffectivelyDisabled } from "./select-options.js";
-import { Element, elementAttributes } from "../element.js";
+import { type Element, elementAttributes } from "../element.js";
 import { formBehindProxy } from "../../registries.js";
 import { KsEvent } from "../../events/event.js";
 import type { HTMLFormElement } from "./form.js";
 import type { HTMLInputElement } from "./input.js";
 import { isHtmlTag } from "../html-tag.js";
-import { compareTreeOrder, resolveFormOwner } from "./listed.js";
 
 type SubmissionFile = File & { __ksBits?: string };
 type SubmissionEntry = [name: string, value: string | SubmissionFile];
@@ -196,46 +195,8 @@ function dispatchFormDataEvent(
   }
 }
 
-interface QuerySelectorTree {
-  querySelectorAll(selector: string): Iterable<unknown>;
-}
-
-// A document, detached document or shadow root queries only its own tree.
-function isQuerySelectorTree(root: object): root is QuerySelectorTree {
-  return typeof Reflect.get(root, "querySelectorAll") === "function";
-}
-
-// Form-associated custom elements contribute the value set through
-// ElementInternals.setFormValue. They are not in form.elements, so collect the ones this
-// form owns: its descendants plus the controls that associate through its ID, as
-// form.elements does. They merge into the entry list in tree order.
-function formAssociatedControlsFor(form: HTMLFormElement): Element[] {
-  const behind = formBehindProxy(form);
-  const controls: Element[] = [];
-  const seen = new Set<Element>();
-  const collect = (candidate: unknown) => {
-    if (!(candidate instanceof Element) || seen.has(candidate)) return;
-    seen.add(candidate);
-    if (!formAssociatedValues.has(candidate)) return;
-    const owner = resolveFormOwner(candidate);
-    if (owner === null || formBehindProxy(owner) !== behind) return;
-    controls.push(candidate);
-  };
-  try {
-    for (const candidate of behind.querySelectorAll("*")) collect(candidate);
-  } catch {}
-  try {
-    const root = behind.getRootNode();
-    if (isQuerySelectorTree(root)) {
-      for (const candidate of root.querySelectorAll("[form]")) collect(candidate);
-    }
-  } catch {}
-  controls.sort(compareTreeOrder);
-  return controls;
-}
-
-// One control's submission entries. A form-associated custom element whose form owner is
-// another form, or that is disabled, contributes nothing.
+// The value a form-associated custom element set through its ElementInternals, as entries.
+// A disabled one contributes nothing.
 function formAssociatedEntriesFor(control: Element): SubmissionEntry[] {
   const entries: SubmissionEntry[] = [];
   const value = formAssociatedValues.get(control);
@@ -257,22 +218,14 @@ function collectFormEntries(
   encoding: string,
 ): SubmissionEntry[] {
   const entries: SubmissionEntry[] = [];
-  const associated = formAssociatedControlsFor(form);
-  let nextAssociated = 0;
-  // Emit each form-associated control before the next native control in tree order.
-  const appendAssociatedBefore = (control: Element) => {
-    while (nextAssociated < associated.length) {
-      const candidate = associated[nextAssociated];
-      if (compareTreeOrder(candidate, control) >= 0) return;
-      entries.push(...formAssociatedEntriesFor(candidate));
-      nextAssociated++;
-    }
-  };
   // The form behind the proxy: a control named "elements" must not hide the controls.
   const els = formBehindProxy(form).elements;
   for (let i = 0; i < els.length; i++) {
     const el: unknown = els[i];
-    if (el instanceof Element) appendAssociatedBefore(el);
+    if (isFormAssociated(el)) {
+      entries.push(...formAssociatedEntriesFor(el));
+      continue;
+    }
     if (
       !isHtmlTag(el, "input") &&
       !isHtmlTag(el, "textarea") &&
@@ -307,10 +260,6 @@ function collectFormEntries(
     } else if (isHtmlTag(el, "button")) {
       if (el === submitter) entries.push([name, el.value]);
     }
-  }
-  while (nextAssociated < associated.length) {
-    entries.push(...formAssociatedEntriesFor(associated[nextAssociated]));
-    nextAssociated++;
   }
   return dispatchFormDataEvent(form, entries);
 }
@@ -430,7 +379,6 @@ export {
   directionalityOf,
   encodeFormBody,
   endFormDataConstruction,
-  formAssociatedControlsFor,
   formAssociatedEntriesFor,
   formEncoding,
   formStringEntries,

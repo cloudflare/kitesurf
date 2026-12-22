@@ -6,17 +6,15 @@
 
 import type * as Idl from "../../idl/types.generated.js";
 import { DOCUMENT_POSITION_FOLLOWING, DOCUMENT_POSITION_PRECEDING } from "../../constants.js";
+import { ksInternals } from "../../internals.js";
 import { formBehindProxy } from "../../registries.js";
-import { htmlTagOf, isHtmlTag } from "../html-tag.js";
+import { htmlTagOf, isElementWrapper, isHtmlTag } from "../html-tag.js";
 import type { Element } from "../element.js";
+import type { HTMLElement } from "../html-element.js";
 import type { HTMLFormElement } from "./form.js";
 import type { HTMLButtonElement } from "./button.js";
 import type { HTMLFieldSetElement, HTMLLegendElement } from "./fieldset.js";
 import type { HTMLInputElement } from "./input.js";
-import type { HTMLObjectElement } from "../embedded.js";
-import type { HTMLOutputElement } from "./output.js";
-import type { HTMLSelectElement } from "./select.js";
-import type { HTMLTextAreaElement } from "./textarea.js";
 
 interface IdLookupTree {
   getElementById(id: string): Element | null;
@@ -27,13 +25,22 @@ function isIdLookupTree(root: object): root is IdLookupTree {
   return typeof Reflect.get(root, "getElementById") === "function";
 }
 
+type TreeParent = Element["parentNode"];
+
+// The parent that a node keeps when the tree of `leavingId` leaves the one around it.
+// Without that id, the parent it has.
+function keptParent(node: Element | NonNullable<TreeParent>, leavingId?: number): TreeParent {
+  if (leavingId !== undefined && Reflect.get(node, "_id") === leavingId) return null;
+  return node.parentNode;
+}
+
 // https://html.spec.whatwg.org/#reset-the-form-owner
-function resolveFormOwner(control: Element): HTMLFormElement | null {
+function resolveFormOwner(control: Element, leavingId?: number): HTMLFormElement | null {
   const ref = control.getAttribute("form");
   if (ref !== null) {
     // A present form attribute decides the owner outright: an empty or unmatched
     // value never falls back to an ancestor form.
-    if (ref === "" || !control.isConnected) return null;
+    if (ref === "" || leavingId !== undefined || !control.isConnected) return null;
     // The ID names an element in the control's own tree, so a control in a shadow
     // root or a detached tree never resolves a form in the document.
     const root = control.getRootNode();
@@ -41,22 +48,21 @@ function resolveFormOwner(control: Element): HTMLFormElement | null {
     const owner = root.getElementById(ref);
     return isHtmlTag(owner, "form") ? owner : null;
   }
-  let n = control.parentNode;
+  let n = keptParent(control, leavingId);
   while (n) {
     if (isHtmlTag(n, "form")) return n;
-    n = n.parentNode;
+    n = keptParent(n, leavingId);
   }
   return null;
 }
 
-type ListedElement =
-  | HTMLButtonElement
-  | HTMLFieldSetElement
-  | HTMLInputElement
-  | HTMLObjectElement
-  | HTMLOutputElement
-  | HTMLSelectElement
-  | HTMLTextAreaElement;
+// A custom element whose class takes part in forms. It counts as a control wherever the built-in
+// ones do, but its own members say nothing about its state.
+function isFormAssociated(el: unknown): el is HTMLElement {
+  const hook = ksInternals.isFormAssociated;
+  return hook !== undefined && isElementWrapper(el) && hook(el);
+}
+
 // https://html.spec.whatwg.org/#category-listed
 const LISTED_TAGS = new Set([
   "button",
@@ -67,9 +73,9 @@ const LISTED_TAGS = new Set([
   "select",
   "textarea",
 ]);
-function isFormListed(el: unknown): el is ListedElement {
+function isFormListed(el: unknown): el is HTMLElement {
   const tag = htmlTagOf(el);
-  return tag !== null && LISTED_TAGS.has(tag);
+  return (tag !== null && LISTED_TAGS.has(tag)) || isFormAssociated(el);
 }
 
 function isInsideExemptLegend(control: Element, disabledFieldset: HTMLFieldSetElement): boolean {
@@ -92,19 +98,24 @@ function isInsideExemptLegend(control: Element, disabledFieldset: HTMLFieldSetEl
   }
   return false;
 }
-function isDisabledInFormContext(input: object): boolean {
+function isDisabledInFormContext(input: object, leavingId?: number): boolean {
   // Shared callers pass DOM wrappers through a structural AgentControl contract.
   const control = input as Element;
-  if (control.disabled) return true;
-  let p = control.parentNode;
+  if (isFormAssociated(control) ? control.hasAttribute("disabled") : control.disabled) return true;
+  let p = keptParent(control, leavingId);
   while (p) {
     if (isHtmlTag(p, "fieldset") && p.disabled) {
       if (!isInsideExemptLegend(control, p)) return true;
     }
-    p = p.parentNode;
+    p = keptParent(p, leavingId);
   }
   return false;
 }
+
+ksInternals.formStateOf = (element, leavingId) => ({
+  form: resolveFormOwner(element as Element, leavingId),
+  disabled: isDisabledInFormContext(element, leavingId),
+});
 
 // A submit or reset button's activation behavior.
 // https://html.spec.whatwg.org/#the-button-element
@@ -133,8 +144,8 @@ function activateFormButton(
   }
 }
 
-function formListedDescendants(root: Element): ListedElement[] {
-  const out: ListedElement[] = [];
+function formListedDescendants(root: Element): HTMLElement[] {
+  const out: HTMLElement[] = [];
   const walk = (node: Idl.Element) => {
     const kids = node.children;
     if (!kids) return;
@@ -149,8 +160,8 @@ function formListedDescendants(root: Element): ListedElement[] {
   return out;
 }
 
-// Tree order, for merging a form's descendants with the controls outside it and with
-// form-associated custom elements.
+// Tree order, for merging a form's descendants with the controls outside it.
+// Both come from one tree.
 function compareTreeOrder(a: Element, b: Element): number {
   const position = a.compareDocumentPosition(b);
   if (position & DOCUMENT_POSITION_FOLLOWING) return -1;
@@ -163,6 +174,7 @@ export {
   compareTreeOrder,
   formListedDescendants,
   isDisabledInFormContext,
+  isFormAssociated,
   isFormListed,
   resolveFormOwner,
 };
