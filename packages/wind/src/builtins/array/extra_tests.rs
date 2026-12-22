@@ -311,3 +311,17 @@ fn collections_read_holes_and_getters_of_an_array() {
         "1,5,7|1",
     );
 }
+
+/// An array with a restricted property keeps its names in a dictionary, and there only the names
+/// of indices count for its length.
+#[test]
+fn names_that_only_look_like_indices_do_not_count_for_the_length() {
+    for name in ["007", "+5", "00", "4294967295", "1e3", " 1", "-1"] {
+        let source = format!(
+            "const a = [1, 2]; Reflect.defineProperty(a, 'x', {{ value: 1 }}); a['{name}'] = 'name';
+             const before = a.length; a.push(3);
+             [before, a.length, a[2], a['{name}'], a.indexOf(3), a.slice().length, [...a].length].join()"
+        );
+        assert_eq!(eval(&source), "2,3,3,name,2,3,3", "{name}");
+    }
+}
