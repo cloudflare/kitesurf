@@ -1542,7 +1542,7 @@ mod inner {
         space: &ConstraintSpace,
         exclusions: &mut ExclusionSpace,
     ) -> (FragmentId, IntrinsicSizes) {
-        let fragment = ctx.layout_child(box_id, space, exclusions);
+        let fragment = ctx.layout_among_floats(box_id, space, exclusions);
         let w = ctx
             .fragments
             .get(fragment)

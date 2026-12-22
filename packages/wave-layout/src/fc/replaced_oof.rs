@@ -1010,27 +1010,44 @@ pub fn record_sticky_constraint_in(
         style.transform_perspective(),
         style.transform_origin_pct(),
     );
-    let kind = ctx.boxes.get(box_id).map(|node| node.kind);
-    let table_part = matches!(
-        kind,
-        Some(
-            BoxKind::TableCell
-                | BoxKind::Table
-                | BoxKind::TableRow
-                | BoxKind::TableRowGroup
-                | BoxKind::TableHeaderGroup
-                | BoxKind::TableFooterGroup
-        )
-    );
+    let constraint = sticky_constraint(ctx, frag_id, style, cb_rect, cb_fragment, scroll_container);
+    preserve_sticky_inline_payload(ctx, frag_id, box_id);
+    let idx = ctx.fragments.push_sticky(constraint);
+    if let Some(fragment) = ctx.fragments.get_mut(frag_id) {
+        fragment.set_payload(FragmentPayload::Sticky(idx));
+        fragment.set_positioned(true);
+    }
+}
+
+/// Resolve the insets of a sticky box against its scrollports. It reads the fragments around the
+/// box as they are at this point of the layout, which may not have their sizes yet.
+pub(crate) fn sticky_constraint(
+    ctx: &LayoutCtx<'_>,
+    frag_id: FragmentId,
+    style: &BoxStyle,
+    cb_rect: PhysicalRect,
+    cb_fragment: Option<FragmentId>,
+    scroll_container: Option<FragmentId>,
+) -> StickyConstraint {
+    let fragment = ctx.fragments.get(frag_id);
+    let box_id = fragment.map(|fragment| fragment.box_id);
+    let size = fragment.map_or((0.0, 0.0), |fragment| {
+        (fragment.border_rect.width, fragment.border_rect.height)
+    });
+    let port = |horizontal| ancestor_scroll_container_box(ctx, box_id?, horizontal);
+    let kind = box_id
+        .and_then(|id| ctx.boxes.get(id))
+        .map(|node| node.kind);
+    let table_part = kind.is_some_and(super::replay::is_table_part);
     let fallback_scroll = scroll_container.filter(|&sc| Some(sc) != ctx.fragments.root());
-    let vertical_box = ancestor_scroll_container_box(ctx, box_id, false);
+    let vertical_box = port(false);
     let vertical = vertical_box
         .and_then(|(_, frag)| frag)
         .or_else(|| vertical_box.is_none().then_some(fallback_scroll).flatten());
     let horizontal_box = if table_part {
         vertical_box
     } else {
-        ancestor_scroll_container_box(ctx, box_id, true).or(vertical_box)
+        port(true).or(vertical_box)
     };
     let horizontal = if table_part {
         vertical
@@ -1064,8 +1081,7 @@ pub fn record_sticky_constraint_in(
     if horizontal_box.is_some() || horizontal.is_some() {
         adjust_overconstrained_axis(&mut left, &mut right, port_w, size.0, cb_mode, cb_dir, true);
     }
-    preserve_sticky_inline_payload(ctx, frag_id, box_id);
-    let constraint = StickyConstraint {
+    StickyConstraint {
         top,
         right,
         bottom,
@@ -1073,12 +1089,17 @@ pub fn record_sticky_constraint_in(
         containing_block: cb_rect,
         containing_block_fragment: if table_part { cb_fragment } else { horizontal },
         scroll_container_fragment: vertical,
-    };
-    let idx = ctx.fragments.push_sticky(constraint);
-    if let Some(fragment) = ctx.fragments.get_mut(frag_id) {
-        fragment.set_payload(FragmentPayload::Sticky(idx));
-        fragment.set_positioned(true);
     }
+}
+
+/// The box that `sticky` sticks to on an axis, if it is not the viewport. Which box that is does
+/// not depend on how far the layout has got.
+pub(super) fn scroll_container_box(
+    ctx: &LayoutCtx<'_>,
+    sticky: BoxId,
+    horizontal: bool,
+) -> Option<BoxId> {
+    ancestor_scroll_container_box(ctx, sticky, horizontal).map(|(container, _)| container)
 }
 
 fn preserve_sticky_inline_payload(ctx: &mut LayoutCtx<'_>, frag_id: FragmentId, box_id: BoxId) {

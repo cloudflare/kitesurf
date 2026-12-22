@@ -140,6 +140,29 @@ impl ExclusionSpace {
     pub(crate) fn is_mirrored(&self) -> bool {
         self.mirror.is_some()
     }
+    pub(crate) fn mirror_axis(&self) -> Option<f32> {
+        self.mirror
+    }
+    /// Whether no margin can move any of the floats any more. This also holds for an empty space,
+    /// which has none to move.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.open_from == self.floats.len()
+    }
+    /// The floats after the first `count`, as they are stored. They count from the start edge of
+    /// the context in either view.
+    pub(crate) fn floats_from(&self, count: usize) -> &[FloatExclusion] {
+        self.floats.get(count..).unwrap_or(&[])
+    }
+    /// Add `floats` that another space stored, moved by `shift`. Their places are final, as those
+    /// of the floats that `add_float` records.
+    pub(crate) fn add_settled(&mut self, floats: &[FloatExclusion], shift: f32) {
+        let mirror = self.mirror.take();
+        for mut float in floats.iter().copied() {
+            float.rect.origin.block += shift;
+            self.add_float(float);
+        }
+        self.mirror = mirror;
+    }
     fn unmirror_float(&self, mut exclusion: FloatExclusion) -> FloatExclusion {
         if let Some(axis) = self.mirror {
             let rect = &mut exclusion.rect;
@@ -889,6 +912,38 @@ mod tests {
         space.toggle_mirror(300.0);
         assert_eq!(space.available_band(50.0, 10.0, 300.0), (0.0, 220.0));
         assert_eq!(space.clearance_offset(false, true, 0.0), 60.0);
+    }
+
+    #[test]
+    fn settled_floats_move_to_another_space_in_both_views() {
+        let mut space = ExclusionSpace::new();
+        space.add_float(exclusion(0.0, 0.0, 50.0, 10.0, FloatBandSide::Left));
+        space.toggle_mirror(300.0);
+        space.add_open_float(exclusion(0.0, 10.0, 80.0, 40.0, FloatBandSide::Left), 0.0);
+        assert!(
+            !space.is_settled(),
+            "a margin can still move the second one"
+        );
+        space.settle(0.0);
+        assert!(space.is_settled() && space.ends_above(50.0) && !space.ends_above(49.0));
+
+        for is_mirrored in [false, true] {
+            let mut other = ExclusionSpace::new();
+            if is_mirrored {
+                other.toggle_mirror(300.0);
+            }
+            other.add_settled(space.floats_from(1), 5.0);
+            assert_eq!(other.is_mirrored(), is_mirrored);
+            assert!(other.is_settled() && other.ends_above(55.0));
+            assert_eq!(other.max_float_block_start(), 15.0);
+            let band = other.available_band(15.0, 10.0, 300.0);
+            let free = if is_mirrored {
+                (80.0, 300.0)
+            } else {
+                (0.0, 220.0)
+            };
+            assert_eq!(band, free);
+        }
     }
 
     #[test]
