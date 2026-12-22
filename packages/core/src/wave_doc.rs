@@ -14,6 +14,7 @@ mod font_demand;
 
 use html5ever::local_name;
 use rustc_hash::{FxHashMap, FxHashSet};
+use style::data::ElementStyles;
 use style::font_face::{
     Descriptors as FontFaceDescriptorsRule, FontFaceSourceFormat, FontFaceSourceFormatKeyword,
     FontStyleRange, Source, SourceList,
@@ -26,6 +27,7 @@ use url::Url;
 use wave_dom::element::{ImageResourceState, NamespaceId, ReplacedData, SvgSnapshot};
 use wave_dom::{Damage, Document, NaturalSize, NodeId, NodeKind, Viewport, BOX_PSEUDOS};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
+use wave_layout::restyle::RestyleEffect;
 use wave_layout::style_extract::{
     extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry,
 };
@@ -230,6 +232,7 @@ pub struct WaveDoc {
     pub scroll_damage_nodes: Vec<NodeId>,
     scroll_watch: Vec<ScrollWatchEntry>,
     pub background_attachment_changed: bool,
+    restyled: Restyled,
     pub net_provider: Option<Arc<KitesurfNetProvider>>,
     pub pending_critical_resources: usize,
     pub pending_font_faces: Vec<PendingFontFace>,
@@ -259,6 +262,20 @@ impl DerefMut for WaveDoc {
     fn deref_mut(&mut self) -> &mut Document {
         &mut self.dom
     }
+}
+
+/// What style resolution found since the last layout. The nodes in `faded` only have another
+/// opacity, which `LayoutEngine::restyle` can update in place unless `needs_layout` is set.
+#[derive(Default)]
+struct Restyled {
+    is_resolved: bool,
+    needs_layout: bool,
+    faded: Vec<NodeId>,
+}
+
+fn is_form_control(dom: &Document, node: NodeId) -> bool {
+    dom.element(node)
+        .is_some_and(|el| matches!(&*el.local_name, "input" | "textarea" | "select"))
 }
 
 struct DeliveryHandler {
@@ -312,7 +329,8 @@ impl WaveDoc {
     }
 
     /// Wrap an existing document and font registry.
-    pub fn from_document(dom: Document, fonts: FontRegistry) -> Self {
+    pub fn from_document(mut dom: Document, fonts: FontRegistry) -> Self {
+        dom.keep_replaced_styles();
         let mut text = TextContext::new();
         text.fonts = fonts;
         let style_epoch = dom.style_text_epoch();
@@ -351,6 +369,7 @@ impl WaveDoc {
             scroll_damage_nodes: Vec::new(),
             scroll_watch: Vec::new(),
             background_attachment_changed: false,
+            restyled: Restyled::default(),
             net_provider: None,
             pending_critical_resources: 0,
             pending_font_faces: Vec::new(),
@@ -728,25 +747,13 @@ impl WaveDoc {
             collect_dirty_nodes(&self.dom, STYLE_DIRTY_BITS, wave_dom::NODE_STYLE_DIRTY);
         let layout_dirty_nodes =
             collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS, wave_dom::NODE_LAYOUT_DIRTY);
-        let mut old_styles = Vec::new();
-        let mut has_untracked_mutation = false;
-        for &id in &style_dirty {
-            if self.dom.element(id).is_none() {
-                has_untracked_mutation = true;
-                continue;
-            }
-            if let Some(style) = self.dom.computed_style(id) {
-                old_styles.push((id, style, box_pseudo_styles(&self.dom, id)));
-            } else {
-                has_untracked_mutation = true;
-            }
-        }
         self.reconcile_link_stylesheets();
         let font_generation = crate::resources::fonts::stylo_font_metrics_generation();
         if self.stylo_font_metrics_used && self.stylo_font_metrics_generation != font_generation {
             self.dom.request_full_restyle();
         }
         self.dom.resolve_styles_at(now);
+        let restyled = self.dom.take_replaced_styles();
         self.stylo_font_metrics_used = crate::resources::fonts::take_stylo_font_metrics_used();
         self.stylo_font_metrics_generation = font_generation;
         if replaced_dirty {
@@ -769,21 +776,56 @@ impl WaveDoc {
         let mut paint_nodes = Vec::new();
         let mut ink_nodes = Vec::new();
         let mut layout_style_changed = svg_changed || marker_images_changed;
-        for (id, old, old_pseudos) in old_styles {
-            let Some(new) = self.dom.computed_style(id) else {
+        let mut effects_need_layout = false;
+        let mut has_untracked_mutation = false;
+        // Only the changed element itself is dirty. Those that match, follow or inherit from it
+        // get new styles as well, and the oldest style of each is the one on screen.
+        let mut compared = FxHashSet::default();
+        for (id, old_all) in &restyled {
+            let id = *id;
+            if !compared.insert(id) {
+                continue;
+            }
+            let Some(new_all) = element_styles(&self.dom, id) else {
                 continue;
             };
-            let new_pseudos = box_pseudo_styles(&self.dom, id);
-            if old_pseudos
+            let Some(new) = new_all.get_primary() else {
+                continue;
+            };
+            let Some(old) = old_all.get_primary() else {
+                has_untracked_mutation = true;
+                continue;
+            };
+            let pseudo_changed = BOX_PSEUDOS
                 .iter()
-                .zip(&new_pseudos)
-                .any(|(old, new)| pseudo_style_changed(old.as_deref(), new.as_deref()))
-            {
+                .chain([&PseudoElement::FirstLine])
+                .any(|pseudo| {
+                    let old = old_all.pseudos.get(pseudo).map(|style| &**style);
+                    let new = new_all.pseudos.get(pseudo).map(|style| &**style);
+                    pseudo_style_changed(old, new)
+                });
+            if pseudo_changed {
                 changed_nodes.push(id);
+                self.dom.mark_layout_dirty(id);
                 layout_style_changed = true;
                 continue;
             }
-            match classify_style_change(&old, &new) {
+            let change = classify_style_change(old, new);
+            let effect = match change {
+                StyleChange::Paint | StyleChange::Ink => RestyleEffect::between(old, new),
+                StyleChange::None | StyleChange::Layout => RestyleEffect::None,
+            };
+            match effect {
+                RestyleEffect::None => {}
+                RestyleEffect::Opacity => self.restyled.faded.push(id),
+                RestyleEffect::Layout => {
+                    // Stylo leaves the element unmarked if it takes this for a repaint, and
+                    // layout would then keep the old style.
+                    self.dom.mark_layout_dirty(id);
+                    effects_need_layout = true;
+                }
+            }
+            match change {
                 StyleChange::None => {}
                 StyleChange::Paint => {
                     changed_nodes.push(id);
@@ -811,18 +853,21 @@ impl WaveDoc {
                 ink_nodes.push(id);
             }
         }
-        let style_dirty_set: FxHashSet<NodeId> = style_dirty.into_iter().collect();
+        let mut explained = compared;
+        explained.extend(style_dirty);
         let post_layout_dirty =
             collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS, wave_dom::NODE_LAYOUT_DIRTY);
-        let layout_from_style_only = (!layout_dirty_nodes.is_empty()
-            || !post_layout_dirty.is_empty())
+        let mut marked = layout_dirty_nodes.iter().chain(&post_layout_dirty);
+        // A layout mark on something that has no style is not about one: a text has other content,
+        // or the document other style sheets.
+        has_untracked_mutation |= self.dom.has_unstyled_change()
+            || marked.clone().any(|&id| self.dom.element(id).is_none());
+        // Some effects, such as a transform, move what scripts measure without any new box. They
+        // have to count as a layout, or whoever polls the layout epoch misses them.
+        let layout_from_style_only = marked.clone().next().is_some()
             && !has_untracked_mutation
-            && layout_dirty_nodes
-                .iter()
-                .all(|id| style_dirty_set.contains(id))
-            && post_layout_dirty
-                .iter()
-                .all(|id| style_dirty_set.contains(id))
+            && !effects_need_layout
+            && marked.all(|id| explained.contains(id))
             && !damage.contains(Damage::COUNTERS)
             && !damage.contains(Damage::SLOTS)
             && !layout_style_changed
@@ -861,6 +906,18 @@ impl WaveDoc {
         self.background_attachment_changed = damage.contains(Damage::STYLE) || construct;
         self.last_resolve_had_construct_damage = construct;
         self.last_resolve_layout_changed = layout_changed;
+        self.restyled.is_resolved = true;
+        self.restyled.needs_layout |= layout_changed
+            || construct
+            || layout_style_changed
+            || effects_need_layout
+            || has_untracked_mutation
+            || replaced_dirty
+            || had_font_invalidation
+            || layout_dirty_nodes
+                .iter()
+                .chain(&post_layout_dirty)
+                .any(|&id| is_form_control(&self.dom, id));
         if !refined.is_empty() || !previous_had_damage {
             self.last_resolve_changed_nodes.extend(changed_nodes);
             self.last_resolve_paint_nodes.extend(paint_nodes);
@@ -884,9 +941,24 @@ impl WaveDoc {
         true
     }
 
-    /// Run incremental layout without resolving styles again.
+    /// Run incremental layout without resolving styles again, or only finish the restyles since
+    /// the last layout if none of them can change it.
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn layout_only(&mut self) {
+        let restyled = std::mem::take(&mut self.restyled);
+        if restyled.is_resolved
+            && !restyled.needs_layout
+            && self
+                .layout
+                .restyle(&mut self.dom, &self.text, &restyled.faded)
+        {
+            return;
+        }
+        for node in restyled.faded {
+            self.dom.mark_layout_dirty(node);
+        }
+        #[cfg(test)]
+        LAYOUT_PASSES.set(LAYOUT_PASSES.get() + 1);
         self.layout
             .layout_document_incremental(&mut self.dom, &mut self.text);
         self.note_generated_text();
@@ -938,6 +1010,7 @@ impl WaveDoc {
     /// Resolve styles and force a full layout pass without cached subtrees.
     pub fn resolve_layout_full(&mut self, now: f64) {
         let _ = self.resolve_style(now);
+        self.restyled.needs_layout = true;
         self.dom.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT);
         self.layout.release_scratch();
         self.layout_only();
@@ -2631,6 +2704,13 @@ enum FamilyDemandOutcome {
 /// stop at the first that a pending or registered face provides.
 type FontDemand = (Vec<String>, FontStyle, u16, bool);
 
+// A layout costs as much for one restyled element as for the whole page, so tests count the
+// passes to show which changes do without.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LAYOUT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Every demand reads its whole text, so tests count them to bound the work that a long page
 // makes of one font.
 #[cfg(test)]
@@ -3475,23 +3555,10 @@ fn collect_dirty_nodes(dom: &Document, bits: u8, self_bit: u8) -> Vec<NodeId> {
     out
 }
 
-type PseudoStyles = [Option<style::servo_arc::Arc<ComputedValues>>; BOX_PSEUDOS.len() + 1];
-
-fn box_pseudo_styles(dom: &Document, id: NodeId) -> PseudoStyles {
-    let Some(el) = dom.element(id) else {
-        return PseudoStyles::default();
-    };
-    let data = el.stylo_data.borrow();
-    let mut styles = PseudoStyles::default();
-    for (slot, pseudo) in BOX_PSEUDOS
-        .iter()
-        .chain([&PseudoElement::FirstLine])
-        .enumerate()
-    {
-        styles[slot] = data.styles.pseudos.get(pseudo).cloned();
-    }
-    drop(data);
-    styles
+fn element_styles(dom: &Document, id: NodeId) -> Option<ElementStyles> {
+    let element = dom.element(id)?;
+    let data = element.stylo_data.borrow();
+    Some(data.styles.clone())
 }
 
 fn pseudo_style_changed(old: Option<&ComputedValues>, new: Option<&ComputedValues>) -> bool {

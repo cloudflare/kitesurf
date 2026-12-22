@@ -1379,6 +1379,15 @@ impl BoxStyle {
         self.position != PositionKind::Static || self.is_fixed_cb()
     }
 
+    /// This style with the opacity of `new`. Opacity also counts as an inline edge, so the flag
+    /// for edges, which no other box looks at, has to follow it.
+    pub(crate) fn with_opacity_of(&self, new: &Self) -> Self {
+        let mut style = self.clone();
+        style.opacity = new.opacity;
+        style.flags = (self.flags & !FLAG_HAS_INLINE_EDGES) | (new.flags & FLAG_HAS_INLINE_EDGES);
+        style
+    }
+
     /// Canonical stacking-context predicate shared by every formatting context.
     #[inline]
     pub fn creates_stacking_context(&self, is_flex_or_grid_item: bool) -> bool {
