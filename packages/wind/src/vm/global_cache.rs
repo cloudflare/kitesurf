@@ -285,6 +285,10 @@ fn name_globals(body: &mut ChunkBody, globals: &[GlobalBinding]) {
 }
 
 #[cfg(test)]
+#[path = "global_sync_tests.rs"]
+mod sync_tests;
+
+#[cfg(test)]
 mod tests {
     use crate::Engine;
     use crate::counters::{Event, total};

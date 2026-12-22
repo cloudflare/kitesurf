@@ -695,6 +695,12 @@ pub fn delete_property(
     if !result && current_frame_strict(vm) {
         return Err(property_errors::not_deletable(vm, value, atom));
     }
+    if let Some(id) = vm
+        .global_object
+        .filter(|&id| result && value.as_object() == Some(id))
+    {
+        super::sync_global_definition(vm, id, atom);
+    }
     Ok(result)
 }
 /// Deletes an indexed element, returning the boolean delete result.
