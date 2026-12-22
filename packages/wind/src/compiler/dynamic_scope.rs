@@ -16,13 +16,13 @@ use crate::value::Value;
 use crate::vm::eval_scope::{EVAL_SCOPE_PREFIX, EvalKind};
 
 /// One active dynamic `with` scope in a function frame.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DynamicScope {
     pub reg: u8,
     pub frame: usize,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EvalState {
     pub in_params: bool,
     pub eval_vars: Vec<Atom>,

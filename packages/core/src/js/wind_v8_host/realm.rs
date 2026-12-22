@@ -8,7 +8,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use wasm_bindgen::JsValue;
-use wind::code_store::{CodeStore, load_bundle_into_vm};
 use wind::error::JsError;
 use wind::host::HostHandle;
 use wind::realm::{Realm, RealmSnapshot};
@@ -23,6 +22,7 @@ use crate::js::wind_bridge::WindBridgeHost;
 use crate::js::wind_wasm_exports::by_value_envelope;
 
 const MICROTASK_STEPS: usize = 4096;
+const LAZY_MIN_BYTES: u32 = 512;
 
 fn drop_wind_binding(vm: &mut Vm, atom: wind::atom::Atom) {
     let Some(slot) = vm.global_index.remove(&atom) else {
@@ -37,7 +37,6 @@ fn drop_wind_binding(vm: &mut Vm, atom: wind::atom::Atom) {
 pub(crate) struct V8Realm {
     pub host: WindBridgeHost<V8Host>,
     pub shared: SharedRef,
-    pub code: CodeStore,
 }
 
 #[derive(Clone)]
@@ -90,11 +89,11 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
         }
     }
     vm.pin_bootstrap_atoms();
+    vm.enable_lazy_compilation(LAZY_MIN_BYTES);
     return_parked_vm(realm.vm, &shared);
     let inner = V8Realm {
         host,
         shared: shared.clone(),
-        code: CodeStore::default(),
     };
     Ok(RealmHandle {
         shared,
@@ -105,18 +104,13 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
 /// Runs `run` on a realm's Vm and host, using a fresh host on reentry.
 pub(crate) fn with_realm<T>(
     handle: &RealmHandle,
-    run: impl FnOnce(
-        &mut Vm,
-        &mut WindBridgeHost<V8Host>,
-        &SharedRef,
-        Option<&mut CodeStore>,
-    ) -> Result<T, RuntimeError>,
+    run: impl FnOnce(&mut Vm, &mut WindBridgeHost<V8Host>, &SharedRef) -> Result<T, RuntimeError>,
 ) -> Result<T, RuntimeError> {
     if let Ok(mut realm) = handle.inner.try_borrow_mut() {
-        let V8Realm { host, shared, code } = &mut *realm;
+        let V8Realm { host, shared } = &mut *realm;
         let mut lease = VmLease::take(shared).ok_or_else(RuntimeError::busy)?;
         let _ = host.v8_entry(lease.vm());
-        let result = run(lease.vm(), host, shared, Some(code));
+        let result = run(lease.vm(), host, shared);
         let _ = host.v8_exit(lease.vm());
         if result.is_ok() {
             shared.borrow_mut().clear_v8_errors();
@@ -127,7 +121,7 @@ pub(crate) fn with_realm<T>(
     let mut lease = VmLease::take(&shared).ok_or_else(RuntimeError::busy)?;
     let mut host = WindBridgeHost::new(V8Host::from_shared(shared.clone()));
     let _ = host.v8_entry(lease.vm());
-    let result = run(lease.vm(), &mut host, &shared, None);
+    let result = run(lease.vm(), &mut host, &shared);
     let _ = host.v8_exit(lease.vm());
     if result.is_ok() {
         shared.borrow_mut().clear_v8_errors();
@@ -135,47 +129,25 @@ pub(crate) fn with_realm<T>(
     result
 }
 
-/// Compiles and runs `source` in `vm`, falling back to direct compilation.
+/// Compiles and runs `source` in `vm`.
 pub(crate) fn eval_source_in(
     vm: &mut Vm,
     host: &mut WindBridgeHost<V8Host>,
-    code: Option<&mut CodeStore>,
     source: &str,
     is_module: bool,
 ) -> Result<Value, JsError> {
-    eval_source_in_named(vm, host, code, source, is_module, None)
+    eval_source_in_named(vm, host, source, is_module, None)
 }
 
 /// Compiles and runs `source` in `vm` with an optional script `url`.
 pub(crate) fn eval_source_in_named(
     vm: &mut Vm,
     host: &mut WindBridgeHost<V8Host>,
-    code: Option<&mut CodeStore>,
     source: &str,
     is_module: bool,
     url: Option<&str>,
 ) -> Result<Value, JsError> {
-    let first_chunk = vm.chunks.len();
-    let cached = if let Some(store) = code {
-        match store.get_or_compile(source, is_module) {
-            Ok(bundle) => load_bundle_into_vm(&bundle, vm).ok(),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-    let value = match cached {
-        Some(chunk) => {
-            if let Some(name) = url {
-                vm.chunks.set_source_url(first_chunk, name);
-            }
-            let this = vm
-                .global_object
-                .map_or(Value::UNDEFINED, Value::from_object);
-            vm.execute_chunk(chunk, this, &[], host)?
-        }
-        None => eval_direct(vm, host, source, is_module, url)?,
-    };
+    let value = eval_direct(vm, host, source, is_module, url)?;
     drain_in(vm, host, value)?;
     Ok(value)
 }

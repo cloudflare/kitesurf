@@ -70,7 +70,7 @@ impl ModuleSourceLoader for Loader {
 }
 
 pub(super) fn realm() -> Realm {
-    Realm::with_options(crate::realm::RealmOptions { proposals: true }).expect("realm")
+    Realm::with_proposals().expect("realm")
 }
 
 pub(super) struct QueuedImport {
@@ -543,6 +543,28 @@ fn module_code_reaches_every_hook_of_the_host() {
     let seen = get(&mut r.vm, ns, "seen");
     assert_eq!(as_text(&r.vm, seen), "-60,12");
     assert_eq!(host.rejections.get(), 1);
+}
+
+#[test]
+fn large_module_function_keeps_module_referrer_after_module_has_run() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    r.vm.enable_lazy_compilation(512);
+    let body: String = (0..60).map(|i| format!("var p{i} = {i};")).collect();
+    let src = format!("export function load() {{ {body} return import('./dep'); }}");
+    assert!(src.len() > 512);
+    l.source("dir/main", &src);
+    l.source("dir/dep", "export const value = 7;");
+    let ns = load_typed(&mut rt, &mut r, &mut l, "dir/main", None);
+    let load = get(&mut r.vm, ns, "load");
+    let mut host = TestHost::new();
+    let pending =
+        r.vm.call_value(load, Value::UNDEFINED, &[], &mut host)
+            .expect("import() returns a promise");
+    r.vm.native_objects.push(pending);
+    assert_eq!(host.queue[0].referrer.as_deref(), Some("dir/main"));
+    drive(&mut rt, &mut r, &mut l, &mut host).expect("the import settles");
+    let (_, dep) = r.vm.promise_state(pending).expect("promise");
+    assert_eq!(get(&mut r.vm, dep, "value").as_i32(), Some(7));
 }
 
 #[test]

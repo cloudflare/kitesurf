@@ -416,7 +416,7 @@ impl Parser<'_> {
             _ => super::Range::EMPTY,
         };
         let end = self.arena.stmt(block).span.end;
-        self.restore_scope(saved);
+        let _ = self.restore_scope(saved);
         Ok(ClassElementAst::StaticBlock {
             body,
             span: Span::new(start, end),

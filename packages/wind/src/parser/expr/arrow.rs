@@ -4,7 +4,7 @@
 
 //! Arrow function cover grammar and speculative parameter parsing.
 
-use super::super::ast::{ExprId, ExprKind, FunctionAst, Range};
+use super::super::ast::{ExprId, ExprKind, FunctionAst, FunctionKind, Range};
 use super::super::lexer::{Punct, TokenKind};
 use super::super::pattern::FormalParams;
 use super::super::{Parser, SavedContext, ScopeEnter};
@@ -291,7 +291,8 @@ impl Parser<'_> {
         let mentions_new_target = self.mentions_new_target;
         let has_direct_eval = self.has_direct_eval;
         let has_var = self.has_var;
-        self.restore_scope(saved);
+        let lazy = self.function_lazy_bits(true);
+        let lazy_refs = self.restore_scope(saved);
         let span = Span::new(start, body_end);
         let func = self.arena.push_function(FunctionAst {
             name: None,
@@ -302,11 +303,14 @@ impl Parser<'_> {
             is_async,
             is_generator: false,
             is_arrow: true,
+            kind: FunctionKind::Arrow,
             span,
             mentions_arguments,
             mentions_new_target,
             has_direct_eval,
             has_var,
+            lazy,
+            lazy_refs,
         });
         Ok(self.arena.push_expr(ExprKind::Arrow(func), span))
     }

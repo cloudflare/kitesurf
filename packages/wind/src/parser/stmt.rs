@@ -607,6 +607,7 @@ impl Parser<'_> {
                 self.cur.span,
             ));
         }
+        self.has_with = true;
         let start = self.expect_kw(Kw::With)?.start;
         self.expect_punct(Punct::LParen)?;
         let object = self.parse_expression()?;

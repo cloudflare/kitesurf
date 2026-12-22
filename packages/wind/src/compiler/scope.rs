@@ -62,7 +62,7 @@ impl BindingKind {
 }
 
 /// One name bound in a function register or a script/module global slot.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Binding {
     pub atom: Atom,
     pub reg: u8,
@@ -95,6 +95,38 @@ pub(crate) struct ScopeFrame {
 }
 
 const SCOPE_INDEX_THRESHOLD: usize = 12;
+
+/// Copyable snapshot of one scope frame for lazy compilation.
+#[derive(Clone, Debug)]
+pub(crate) struct ScopeSnapshot {
+    pub bindings: Vec<Binding>,
+    pub start_reg: u8,
+    pub wide_start: u16,
+    pub simple_catch: bool,
+    pub own_vars: bool,
+}
+
+impl ScopeFrame {
+    pub(crate) fn snapshot(&self) -> ScopeSnapshot {
+        ScopeSnapshot {
+            bindings: self.bindings.to_vec(),
+            start_reg: self.start_reg,
+            wide_start: self.wide_start,
+            simple_catch: self.simple_catch,
+            own_vars: self.own_vars,
+        }
+    }
+
+    pub(crate) fn from_snapshot(snapshot: ScopeSnapshot) -> Self {
+        let mut frame = ScopeFrame::new(snapshot.start_reg, snapshot.wide_start);
+        frame.simple_catch = snapshot.simple_catch;
+        frame.own_vars = snapshot.own_vars;
+        for binding in snapshot.bindings {
+            frame.push_binding(binding);
+        }
+        frame
+    }
+}
 
 impl ScopeFrame {
     pub(crate) fn new(start_reg: u8, wide_start: u16) -> Self {
@@ -688,6 +720,14 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         {
             return Ok(idx);
         }
+        if let Some((plan_idx, _)) = self.lazy_plan.as_deref()
+            && *plan_idx == func_idx
+        {
+            return Err(JsError::new(
+                ErrorKind::InternalError,
+                "lazy upvalue plan missed capture",
+            ));
+        }
         let parent = self
             .funcs
             .get(func_idx)
@@ -723,6 +763,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         let idx = ctx.upvalues.len() as u16;
         ctx.upvalues.push(desc);
         ctx.upvalue_cache.insert(binding_id, idx);
+        ctx.lazy_version = ctx.lazy_version.wrapping_add(1);
         Ok(idx)
     }
 

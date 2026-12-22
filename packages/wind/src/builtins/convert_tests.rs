@@ -24,8 +24,7 @@ impl HostHooks<Vm> for NumberHost {
 }
 
 fn eval_with_host_object(source: &str) -> String {
-    let mut realm =
-        Realm::with_options(crate::realm::RealmOptions { proposals: true }).expect("realm");
+    let mut realm = Realm::with_proposals().expect("realm");
     let object = realm.vm.alloc_host_object(HostHandle::new(41), false);
     let atom = realm.vm.intern("hostObj");
     realm.vm.declare_global(atom, object, true);
@@ -196,8 +195,7 @@ fn conversion_result(vm: &mut Vm, result: ProbeResult) -> Value {
 }
 
 fn assert_single_conversion(source: &str, result: ProbeResult, expected: &str) {
-    let mut realm =
-        Realm::with_options(crate::realm::RealmOptions { proposals: true }).expect("realm");
+    let mut realm = Realm::with_proposals().expect("realm");
     let callable = realm.vm.alloc_host_object(HostHandle::new(51), true);
     realm.vm.root_temp(callable);
     let object = realm.vm.alloc_host_object(HostHandle::new(52), false);

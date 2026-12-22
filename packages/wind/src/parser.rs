@@ -8,7 +8,7 @@ pub mod ast;
 mod class;
 mod expr;
 mod import_scripts;
-pub mod lazy;
+mod lazy_state;
 mod lexer;
 mod module;
 mod pattern;
@@ -21,6 +21,7 @@ pub use import_scripts::import_scripts_literals;
 
 use crate::atom::{Atom, AtomTable};
 use crate::error::{JsError, Span};
+use lazy_state::LazyRefs;
 use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
@@ -183,6 +184,9 @@ pub(crate) struct SavedContext {
     has_direct_eval: bool,
     has_var: bool,
     inner_is_arrow: bool,
+    lazy_depth: u16,
+    lazy_refs_len: u32,
+    lazy_flags: u8,
 }
 
 #[derive(Clone)]
@@ -202,6 +206,9 @@ pub(crate) struct Checkpoint {
     mentions_new_target: bool,
     has_direct_eval: bool,
     has_var: bool,
+    lazy_refs_len: u32,
+    lazy_depth: u16,
+    lazy_flags: u8,
 }
 
 pub(crate) struct Parser<'a> {
@@ -227,6 +234,11 @@ pub(crate) struct Parser<'a> {
     pub(crate) failed_arrows: FxHashSet<u64>,
     pub(crate) decode_surrogates: bool,
     pub(crate) proposals: bool,
+    pub(crate) lazy_refs: Option<Box<LazyRefs>>,
+    pub(crate) lazy_depth: u32,
+    pub(crate) has_dynamic: bool,
+    pub(crate) has_with: bool,
+    pub(crate) has_private: bool,
 }
 
 /// Parses a script with the given initial strictness.
@@ -248,7 +260,7 @@ pub fn parse_script_with_proposals(
     parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
 }
 
-/// What direct eval source may name, taken from the code that calls it.
+/// What direct eval or lazy function source may name, taken from enclosing code.
 #[derive(Clone, Default)]
 pub(crate) struct EvalRules {
     pub(crate) allow_super: bool,
@@ -257,10 +269,22 @@ pub(crate) struct EvalRules {
     pub(crate) class_init: bool,
     pub(crate) privates: Vec<Atom>,
     pub(crate) decode_surrogates: bool,
+    pub(crate) is_module: bool,
+    pub(crate) await_reserved: bool,
+    pub(crate) yield_reserved: bool,
     pub(crate) proposals: bool,
 }
 
 pub(crate) fn parse_direct_eval(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    rules: EvalRules,
+) -> Result<Program, JsError> {
+    parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
+}
+
+pub(crate) fn parse_script_rules(
     source: &str,
     atoms: &mut AtomTable,
     strict: bool,
@@ -276,11 +300,13 @@ fn parse_script_inner(
     rules: EvalRules,
 ) -> PResult<Program> {
     let _nesting = crate::nesting::start();
-    let mut parser = Parser::new(source, atoms, strict, false)?;
+    let mut parser = Parser::new(source, atoms, strict, rules.is_module)?;
     parser.ctx.allow_super = rules.allow_super;
     parser.ctx.allow_super_call = rules.allow_super_call;
     parser.ctx.in_function = rules.allow_new_target || rules.class_init;
     parser.ctx.class_init = rules.class_init;
+    parser.ctx.await_reserved |= rules.await_reserved;
+    parser.ctx.yield_reserved |= rules.yield_reserved;
     parser.eval_privates = rules.privates;
     parser.decode_surrogates = rules.decode_surrogates;
     parser.proposals = rules.proposals;
@@ -408,6 +434,11 @@ impl<'a> Parser<'a> {
             failed_arrows: FxHashSet::default(),
             decode_surrogates: false,
             proposals: false,
+            lazy_refs: None,
+            lazy_depth: 0,
+            has_dynamic: false,
+            has_with: false,
+            has_private: false,
         })
     }
 
@@ -452,11 +483,18 @@ impl<'a> Parser<'a> {
             has_direct_eval: self.has_direct_eval,
             has_var: self.has_var,
             inner_is_arrow: enter.is_arrow,
+            lazy_depth: self.lazy_depth as u16,
+            lazy_refs_len: self.lazy_refs_len(),
+            lazy_flags: self.lazy_flags(),
         };
         self.mentions_arguments = false;
         self.mentions_new_target = false;
         self.has_direct_eval = false;
         self.has_var = false;
+        self.enter_lazy_scope();
+        self.has_dynamic = false;
+        self.has_with = false;
+        self.has_private = false;
         let outer_allow_await = self.ctx.allow_await;
         let outer_await_reserved = self.ctx.await_reserved;
         let outer_yield_reserved = self.ctx.yield_reserved || self.ctx.in_generator;
@@ -516,11 +554,20 @@ impl<'a> Parser<'a> {
         self.ctx.in_switch = 0;
     }
 
-    pub(crate) fn restore_scope(&mut self, saved: SavedContext) {
+    pub(crate) fn restore_scope(&mut self, saved: SavedContext) -> Vec<Atom> {
         // Direct eval in an arrow can name `arguments` and `new.target`, which resolve outside
         // the arrow; the enclosing function must store both so the arrow can capture them.
         let inner_mentions_arguments = self.mentions_arguments || self.has_direct_eval;
         let inner_mentions_new_target = self.mentions_new_target || self.has_direct_eval;
+        let inner_dynamic =
+            self.has_dynamic || self.has_direct_eval || self.has_with || self.has_private;
+        let inner_with = self.has_with;
+        let inner_private = self.has_private;
+        let saved_dynamic = saved.lazy_flags & 1 != 0;
+        let saved_with = saved.lazy_flags & 2 != 0;
+        let saved_private = saved.lazy_flags & 4 != 0;
+        let saved_depth = u32::from(saved.lazy_depth);
+        let saved_refs_len = saved.lazy_refs_len as usize;
         self.strict = saved.strict;
         self.ctx = saved.ctx;
         self.labels = saved.labels;
@@ -533,8 +580,11 @@ impl<'a> Parser<'a> {
             saved.mentions_new_target || (saved.inner_is_arrow && inner_mentions_new_target);
         self.has_direct_eval = saved.has_direct_eval;
         self.has_var = saved.has_var;
+        self.has_dynamic = saved_dynamic || inner_dynamic;
+        self.has_with = saved_with || inner_with;
+        self.has_private = saved_private || inner_private;
+        self.finish_lazy_scope(saved_depth, saved_refs_len, saved.inner_is_arrow)
     }
-
     pub(crate) fn checkpoint(&mut self) -> Checkpoint {
         Checkpoint {
             lexer: self.lexer.state(),
@@ -552,9 +602,11 @@ impl<'a> Parser<'a> {
             mentions_new_target: self.mentions_new_target,
             has_direct_eval: self.has_direct_eval,
             has_var: self.has_var,
+            lazy_refs_len: self.checkpoint_lazy_len(),
+            lazy_depth: self.lazy_depth as u16,
+            lazy_flags: self.lazy_flags(),
         }
     }
-
     pub(crate) fn restore_checkpoint(&mut self, cp: Checkpoint) {
         self.lexer.restore(cp.lexer);
         self.cur = cp.cur;
@@ -571,6 +623,12 @@ impl<'a> Parser<'a> {
         self.mentions_new_target = cp.mentions_new_target;
         self.has_direct_eval = cp.has_direct_eval;
         self.has_var = cp.has_var;
+        let cp_depth = u32::from(cp.lazy_depth);
+        let cp_refs_len = cp.lazy_refs_len as usize;
+        self.restore_lazy_checkpoint(cp_depth, cp_refs_len);
+        self.has_dynamic = cp.lazy_flags & 1 != 0;
+        self.has_with = cp.lazy_flags & 2 != 0;
+        self.has_private = cp.lazy_flags & 4 != 0;
     }
 
     #[inline]

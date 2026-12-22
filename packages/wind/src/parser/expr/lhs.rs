@@ -115,6 +115,7 @@ impl Parser<'_> {
         let token = self.cur;
         match token.kind {
             TokenKind::PrivateIdent { has_escape } => {
+                self.has_private = true;
                 self.bump()?;
                 let inner_span = Span::new(token.span.start + 1, token.span.end);
                 let atom = if has_escape {
@@ -185,6 +186,7 @@ impl Parser<'_> {
         {
             self.has_direct_eval = true;
         }
+        self.mark_immediate_callee(callee);
         let start = self.arena.expr(callee).span.start;
         let callee = self.method_callee(callee);
         self.arena.push_expr(
@@ -235,6 +237,7 @@ impl Parser<'_> {
             return self.finish_new_target(new_tok.start);
         }
         let callee = self.parse_member_expression_for_new()?;
+        self.mark_immediate_callee(callee);
         if matches!(self.arena.expr(callee).kind, ExprKind::Super) {
             return Err(JsError::syntax(
                 "'super' keyword unexpected here",
@@ -267,6 +270,8 @@ impl Parser<'_> {
         self.mentions_new_target = true;
         let meta = self.intern_text("new");
         let property = self.intern_text("target");
+        let atom = self.intern_text("new.target");
+        self.note_lazy_ref(atom);
         Ok(self
             .arena
             .push_expr(ExprKind::MetaProperty { meta, property }, span))

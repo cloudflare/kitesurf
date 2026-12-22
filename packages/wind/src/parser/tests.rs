@@ -9,6 +9,7 @@ mod cases;
 mod classes_modules;
 mod early_errors;
 mod import_scripts;
+mod lazy_metadata;
 mod lexer_cases;
 
 use super::*;

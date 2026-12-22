@@ -14,12 +14,12 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use wind::error::{ErrorKind, JsError};
-use wind::eval_fresh;
+use wind::eval_fresh_with_options;
 use wind::module::runtime::take_thrown_value;
-use wind::realm::{Realm, RealmOptions};
+use wind::realm::Realm;
 use wind::vm::{Vm, get_property};
 
-use realms::{RealmHost, install_host, normalize_path, value_text};
+use realms::{RealmHost, install_host, normalize_path, test262_options, value_text};
 
 const FUEL_PER_TEST: u64 = 5_000_000;
 const AGENT_DRAIN_MS: u64 = 5_000;
@@ -34,9 +34,14 @@ struct Meta {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let lazy = args.iter().any(|arg| arg == "--lazy");
+    args.retain(|arg| arg != "--lazy");
     if args.first().map(String::as_str) == Some("--eval") {
-        return match eval_fresh(&args.get(1).cloned().unwrap_or_default()) {
+        return match eval_fresh_with_options(
+            &args.get(1).cloned().unwrap_or_default(),
+            test262_options(lazy),
+        ) {
             Ok(text) => {
                 println!("{text}");
                 ExitCode::SUCCESS
@@ -48,7 +53,7 @@ fn main() -> ExitCode {
         };
     }
     match args.first().map(String::as_str) {
-        Some("run") => match run_test262(&args[1..]) {
+        Some("run") => match run_test262(&args[1..], lazy) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
                 eprintln!("{message}");
@@ -57,7 +62,8 @@ fn main() -> ExitCode {
         },
         _ => {
             eprintln!(
-                "usage: wind_test262 --eval <code> | run --test262-path <dir> --output <dir>"
+                "usage: wind_test262 [--lazy] --eval <code> | \
+                 run [--lazy] --test262-path <dir> --output <dir>"
             );
             ExitCode::FAILURE
         }
@@ -72,7 +78,8 @@ fn option_value(args: &[String], index: &mut usize, name: &str) -> Option<String
     None
 }
 
-fn run_test262(args: &[String]) -> Result<(), String> {
+fn run_test262(args: &[String], lazy: bool) -> Result<(), String> {
+    agent::set_lazy(lazy);
     let mut root: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
@@ -114,7 +121,7 @@ fn run_test262(args: &[String]) -> Result<(), String> {
                 continue;
             }
         };
-        let status = evaluate_case(&harness, &path, &source);
+        let status = evaluate_case(&harness, &path, &source, lazy);
         cases.push((case_name, status));
     }
     fs::create_dir_all(&output).map_err(|error| format!("cannot create output dir: {error}"))?;
@@ -290,6 +297,7 @@ fn entry_url_for(path: &Path) -> String {
         .replace('\\', "/")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_script_variant(
     prefix: &str,
     source: &str,
@@ -298,9 +306,10 @@ fn run_script_variant(
     is_async: bool,
     meta: &Meta,
     use_agent: bool,
+    lazy: bool,
 ) -> char {
     let mut host = RealmHost;
-    let mut realm = match Realm::with_options(RealmOptions { proposals: true }) {
+    let mut realm = match Realm::with_options(test262_options(lazy)) {
         Ok(realm) => realm,
         Err(_) => return 'F',
     };
@@ -381,9 +390,10 @@ fn run_module_variant(
     path: &Path,
     is_async: bool,
     meta: &Meta,
+    lazy: bool,
 ) -> char {
     let mut host = RealmHost;
-    let mut realm = match Realm::with_options(RealmOptions { proposals: true }) {
+    let mut realm = match Realm::with_options(test262_options(lazy)) {
         Ok(realm) => realm,
         Err(_) => return 'F',
     };
@@ -429,15 +439,15 @@ fn run_module_variant(
 }
 
 #[rustfmt::skip]
-fn evaluate_case(harness: &Path, path: &Path, source: &str) -> char {
+fn evaluate_case(harness: &Path, path: &Path, source: &str, lazy: bool) -> char {
     let meta = parse_meta(source);
     let raw = meta.flags.iter().any(|f| f == "raw");
     let prefix = if raw { String::new() } else { match harness_source(harness, &meta.includes) { Some(p) => p, None => return 'I' } };
     let is_async = meta.flags.iter().any(|f| f == "async");
-    if meta.flags.iter().any(|f| f == "module") { return run_module_variant(&prefix, source, path, is_async, &meta); }
+    if meta.flags.iter().any(|f| f == "module") { return run_module_variant(&prefix, source, path, is_async, &meta, lazy); }
     let use_agent = meta.includes.iter().any(|i| i == "atomicsHelper.js" || i == "atomicsHelper") || source.contains("$262.agent");
     let strict_variants: Vec<bool> = if raw || meta.flags.iter().any(|f| f == "noStrict") { vec![false] } else if meta.flags.iter().any(|f| f == "onlyStrict") { vec![true] } else { vec![false, true] };
-    for strict in strict_variants { let status = run_script_variant(&prefix, source, path, strict, is_async, &meta, use_agent); if status != 'O' { return status; } }
+    for strict in strict_variants { let status = run_script_variant(&prefix, source, path, strict, is_async, &meta, use_agent, lazy); if status != 'O' { return status; } }
     'O'
 }
 #[rustfmt::skip]

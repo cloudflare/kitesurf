@@ -119,6 +119,9 @@ def run(revision, runner, shared, shard, output):
             os.path.abspath(runner), "run", "--test262-path", str(root),
             "--output", str(report),
         ]
+        # Set WIND_TEST262_LAZY=1 in the action environment to force deferred functions.
+        if os.environ.get("WIND_TEST262_LAZY"):
+            argv.insert(2, "--lazy")
         try:
             completed = subprocess.run(
                 argv,

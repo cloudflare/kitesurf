@@ -119,10 +119,22 @@ struct BootstrapHost;
 impl HostHooks<Vm> for BootstrapHost {}
 
 /// Options that control a realm's installed surface.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RealmOptions {
     /// Installs proposal builtins and parser syntax that pages do not have.
     pub proposals: bool,
+    /// Deferred function compilation policy; the default policy compiles eagerly.
+    pub lazy: crate::compiler::lazy_store::LazyPolicy,
+}
+
+impl RealmOptions {
+    /// Returns options with proposal builtins enabled.
+    pub fn with_proposals() -> Self {
+        Self {
+            proposals: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// One live JavaScript realm: a VM with bootstrap intrinsics installed.
@@ -141,7 +153,12 @@ impl Realm {
 
     /// Builds a fresh realm with the given options from a shared snapshot.
     pub fn with_options(options: RealmOptions) -> Result<Self, JsError> {
-        Ok(RealmSnapshot::shared_with(options)?.instantiate())
+        Ok(RealmSnapshot::shared_with(options)?.instantiate_with(options))
+    }
+
+    /// Builds a fresh realm with proposal builtins enabled.
+    pub fn with_proposals() -> Result<Self, JsError> {
+        Self::with_options(RealmOptions::with_proposals())
     }
 
     /// Builds a fresh realm directly without caching a static snapshot copy.
@@ -156,6 +173,7 @@ impl Realm {
         let mut host = BootstrapHost;
         let intrinsics = install_bootstrap_realm(&mut vm, &mut host)?;
         vm.intrinsics = intrinsics;
+        apply_lazy_options(&mut vm, options.lazy);
         Ok(Self { vm, intrinsics })
     }
 
@@ -216,10 +234,30 @@ impl RealmSnapshot {
 
     /// Clones the initialized VM state into an independent fresh realm.
     pub fn instantiate(&self) -> Realm {
+        self.instantiate_with(RealmOptions::default())
+    }
+
+    /// Clones the initialized VM state and applies `options`.
+    pub fn instantiate_with(&self, options: RealmOptions) -> Realm {
+        let mut vm = self.vm.clone();
+        vm.proposals = options.proposals;
+        apply_lazy_options(&mut vm, options.lazy);
         Realm {
-            vm: self.vm.clone(),
+            vm,
             intrinsics: self.intrinsics,
         }
+    }
+}
+
+fn apply_lazy_options(vm: &mut Vm, lazy: crate::compiler::lazy_store::LazyPolicy) {
+    #[cfg(test)]
+    let force = lazy.force || crate::compiler::lazy_store::force_from_env();
+    #[cfg(not(test))]
+    let force = lazy.force;
+    if force {
+        vm.enable_lazy_compilation_forced();
+    } else if lazy.min_bytes > 0 {
+        vm.enable_lazy_compilation(lazy.min_bytes);
     }
 }
 
@@ -249,7 +287,7 @@ mod tests {
             "undefined,undefined,undefined,undefined,undefined,undefined,undefined"
         );
         assert_eq!(
-            crate::eval_fresh_with_options(probe, RealmOptions { proposals: true })
+            crate::eval_fresh_with_options(probe, RealmOptions::with_proposals())
                 .expect("proposals realm"),
             "function,function,function,function,function,function,function"
         );
@@ -263,12 +301,31 @@ mod tests {
             .eval_value("import.source('./x')", &mut crate::DefaultHost)
             .expect_err("default realm rejects phase import");
         assert_eq!(error.kind, crate::error::ErrorKind::SyntaxError);
-        let mut realm =
-            Realm::with_options(RealmOptions { proposals: true }).expect("proposals realm");
+        let mut realm = Realm::with_proposals().expect("proposals realm");
         let error = realm
             .eval_value("import.defer('./x')", &mut crate::DefaultHost)
             .expect_err("proposals realm parses phase import");
         assert_ne!(error.kind, crate::error::ErrorKind::SyntaxError);
+    }
+
+    #[test]
+    fn lazy_option_controls_deferred_function_compilation() {
+        let lazy = crate::compiler::lazy_store::LazyPolicy {
+            min_bytes: 0,
+            force: true,
+        };
+        let mut realm = Realm::with_options(RealmOptions {
+            proposals: false,
+            lazy,
+        })
+        .expect("lazy realm");
+        let value = realm
+            .eval_value("function f() { return 2 } f()", &mut crate::DefaultHost)
+            .expect("eval");
+        assert_eq!(value.as_i32(), Some(2));
+        let (created, compiled, _) = realm.vm.lazy_run_stats();
+        assert!(created >= 1);
+        assert!(compiled >= 1);
     }
 
     #[test]

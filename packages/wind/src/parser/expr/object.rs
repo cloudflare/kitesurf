@@ -221,6 +221,7 @@ impl Parser<'_> {
             return Err(JsError::syntax("Expected ':'", self.cur.span));
         };
         self.check_identifier_reference(info.atom, info.span, info.has_escape)?;
+        self.note_lazy_ref(info.atom);
         if self.at_punct(Punct::Assign) {
             self.bump()?;
             let init = self.parse_assignment_expression()?;

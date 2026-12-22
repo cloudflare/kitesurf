@@ -34,9 +34,11 @@ impl<'a> Compiler<'a> {
         self.funcs[cur]
             .dynamic_scopes
             .push(DynamicScope { reg: node, frame });
+        self.funcs[cur].lazy_version = self.funcs[cur].lazy_version.wrapping_add(1);
         let result = self.compile_stmt_with(body, ctx);
         if let Some(func) = self.funcs.get_mut(cur) {
             func.dynamic_scopes.pop();
+            func.lazy_version = func.lazy_version.wrapping_add(1);
         }
         self.free_temps(mark);
         result

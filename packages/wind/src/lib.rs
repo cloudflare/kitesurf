@@ -6,7 +6,6 @@
 
 pub mod atom;
 pub mod builtins;
-pub mod code_store;
 pub mod compiler;
 #[cfg(test)]
 mod counters;
@@ -89,7 +88,10 @@ impl Engine {
     /// Creates an engine with the given realm options.
     pub fn with_options(options: crate::realm::RealmOptions) -> Result<Self, JsError> {
         let snapshot = RealmSnapshot::shared_with(options)?;
-        Ok(Self::from_snapshot(snapshot))
+        Ok(Self {
+            realm: snapshot.instantiate_with(options),
+            host: DefaultHost,
+        })
     }
 
     /// Creates an engine by cloning a realm snapshot.
@@ -154,8 +156,7 @@ pub fn eval_fresh_with_options(
     src: &str,
     options: crate::realm::RealmOptions,
 ) -> Result<String, JsError> {
-    let snapshot = RealmSnapshot::shared_with(options)?;
-    let mut engine = Engine::from_snapshot(snapshot);
+    let mut engine = Engine::with_options(options)?;
     engine.eval_script(src)
 }
 

@@ -241,8 +241,8 @@ pub(crate) fn fire_exception(vm: &mut Vm, shared: &SharedRef, error: JsValue) {
 
 pub(crate) fn eval_page(src: &str, url: Option<&str>) -> Result<JsValue, RuntimeError> {
     let handle = with_runtime(|runtime| Ok(runtime.page.clone()))?;
-    with_realm(&handle, |vm, host, shared, code| {
-        let value = eval_source_in_named(vm, host, code, src, false, url).map_err(|error| {
+    with_realm(&handle, |vm, host, shared| {
+        let value = eval_source_in_named(vm, host, src, false, url).map_err(|error| {
             RuntimeError::from_js(&error, Some((src, url.unwrap_or(""))), Some(shared))
         })?;
         let out = convert_out(vm, shared, value);
@@ -255,7 +255,7 @@ pub(super) fn with_page_realm<T>(
     run: impl FnOnce(&mut Vm, &mut WindBridgeHost<V8Host>, &SharedRef) -> Result<T, RuntimeError>,
 ) -> Result<T, RuntimeError> {
     let handle = with_runtime(|runtime| Ok(runtime.page.clone()))?;
-    with_realm(&handle, |vm, host, shared, _code| run(vm, host, shared))
+    with_realm(&handle, |vm, host, shared| run(vm, host, shared))
 }
 
 pub(crate) fn eval_sync(src: &str) -> String {
@@ -275,7 +275,7 @@ pub(crate) fn run_page_jobs() -> Result<usize, RuntimeError> {
     };
     let mut steps = 0;
     for handle in handles {
-        let drained = with_realm(&handle, |vm, host, shared, _code| {
+        let drained = with_realm(&handle, |vm, host, shared| {
             drain_in(vm, host, Value::UNDEFINED)
                 .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))
         });
@@ -402,8 +402,8 @@ fn handle_and_key(
 
 fn prepare_eval(request: &EvalRequest) -> Result<Prepared, RuntimeError> {
     let (handle, key) = handle_and_key(&request.frame)?;
-    with_realm(&handle, |vm, host, shared, code| {
-        let value = eval_source_in(vm, host, code, &request.src, false)
+    with_realm(&handle, |vm, host, shared| {
+        let value = eval_source_in(vm, host, &request.src, false)
             .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
         let prepared = prepare_result(
             vm,
@@ -421,9 +421,9 @@ fn prepare_eval(request: &EvalRequest) -> Result<Prepared, RuntimeError> {
 
 fn prepare_call(request: &CallRequest) -> Result<Prepared, RuntimeError> {
     let (handle, key) = handle_and_key(&request.frame)?;
-    with_realm(&handle, |vm, host, shared, code| {
+    with_realm(&handle, |vm, host, shared| {
         let fn_src = format!("({})", request.fn_src);
-        let callee = eval_source_in(vm, host, code, &fn_src, false)
+        let callee = eval_source_in(vm, host, &fn_src, false)
             .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
         if !wind::vm::is_callable(vm, callee) {
             return Err(RuntimeError {
@@ -515,7 +515,7 @@ async fn drive_prepared(prepared: Prepared) -> Result<JsValue, RuntimeError> {
             if !by_value {
                 return Ok(value);
             }
-            with_realm(&handle, |vm, _host, shared, _code| {
+            with_realm(&handle, |vm, _host, shared| {
                 let wind_value = convert_in(vm, shared, &value);
                 marshal_in(vm, shared, wind_value, true)
             })
@@ -526,7 +526,7 @@ async fn drive_prepared(prepared: Prepared) -> Result<JsValue, RuntimeError> {
             by_value,
         } => {
             let handle = with_runtime(|runtime| runtime.handle_for_key(&key))?;
-            let wait = with_realm(&handle, |vm, host, shared, _code| {
+            let wait = with_realm(&handle, |vm, host, shared| {
                 start_wind_wait(vm, host, shared, value)
             })?;
             let outcome = {
@@ -542,7 +542,7 @@ async fn drive_prepared(prepared: Prepared) -> Result<JsValue, RuntimeError> {
             if !by_value {
                 return Ok(value);
             }
-            with_realm(&handle, |vm, _host, shared, _code| {
+            with_realm(&handle, |vm, _host, shared| {
                 let wind_value = convert_in(vm, shared, &value);
                 marshal_in(vm, shared, wind_value, true)
             })

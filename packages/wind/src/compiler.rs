@@ -15,6 +15,9 @@ mod expr;
 mod function;
 mod ic_slots;
 pub mod lazy;
+mod lazy_free;
+pub mod lazy_store;
+mod lazy_snapshot;
 mod module;
 mod operand_order;
 mod pattern;
@@ -30,7 +33,6 @@ mod verify;
 mod tests;
 
 pub use emit::verify_chunk;
-pub(crate) use swap::SWAP_VERSION;
 pub use swap::{crc32, deserialize_chunk, evict_chunk, restore_chunk, serialize_chunk};
 pub(crate) use verify::instruction_words;
 
@@ -275,6 +277,34 @@ fn compile_script_inner(
         Compiler::new(arena, strings, heap, atoms, chunks, spill)
             .compile_root(program, None, strict)
     })
+}
+
+/// Compiles a parsed script with a lazy store attached to the compiler.
+pub fn compile_script_in_vm(
+    program: &Program,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+    strict: bool,
+    store: &mut Box<lazy_store::LazyStore>,
+    script: u32,
+) -> Result<ChunkId, JsError> {
+    let _nesting = crate::nesting::start();
+    let policy = store.policy;
+    let proposals = store.proposals;
+    let (arena, strings) = (&program.arena, &program.arena.strings);
+    let result = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+        let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
+        compiler.lazy_script = script;
+        compiler.lazy_origin = 0;
+        compiler.lazy_policy = policy;
+        compiler.proposals = proposals;
+        compiler.lazy_store = Some(std::mem::take(store));
+        let result = compiler.compile_root(program, None, strict);
+        *store = compiler.lazy_store.take().unwrap_or_default();
+        result
+    });
+    result.map_err(PError::into_inner)
 }
 
 /// Compiles a parsed ES module into a new entry chunk (always strict).

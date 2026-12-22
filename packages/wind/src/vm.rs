@@ -30,6 +30,7 @@ mod ic_cold;
 mod inherited_set;
 mod iter;
 pub(crate) use iter::{GenOp, generator_method, iterator_ids};
+pub(crate) mod lazy;
 pub(crate) mod ops;
 pub(crate) mod plain_object;
 pub(crate) mod arguments;
@@ -247,6 +248,11 @@ pub struct Vm {
     pub(crate) pinned_atoms_end: usize,
     pub(crate) atoms_watermark: usize,
     pub chunks: ChunkArena,
+    pub(crate) lazy_store: Box<crate::compiler::lazy_store::LazyStore>,
+    pub(crate) lazy_policy: crate::compiler::lazy_store::LazyPolicy,
+    pub(crate) lazy_enabled: bool,
+    pub(crate) lazy_compiled: u64,
+    pub(crate) lazy_compiled_bytes: u64,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
     pub(crate) atom_constructor: Atom,
@@ -317,6 +323,11 @@ impl Vm {
             pinned_atoms_end: 0,
             atoms_watermark: 0,
             chunks: ChunkArena::new(),
+            lazy_store: Box::default(),
+            lazy_policy: crate::compiler::lazy_store::LazyPolicy::default(),
+            lazy_enabled: false,
+            lazy_compiled: 0,
+            lazy_compiled_bytes: 0,
             intrinsics: Intrinsics::default(),
             atom_prototype: Atom::PROTOTYPE,
             atom_constructor: Atom::CONSTRUCTOR,
@@ -749,29 +760,7 @@ impl Vm {
         url: Option<&str>,
     ) -> Result<Value, JsError> {
         let first = self.chunks.len();
-        let chunk = if let Some(result) =
-            crate::compiler::single_pass::try_compile_script_single_pass(
-                source,
-                &mut self.heap,
-                &mut self.atoms,
-                &mut self.chunks,
-            ) {
-            result?
-        } else {
-            let program = crate::parser::parse_script_with_proposals(
-                source,
-                &mut self.atoms,
-                false,
-                self.proposals,
-            )?;
-            crate::compiler::compile_script(
-                &program,
-                &mut self.heap,
-                &mut self.atoms,
-                &mut self.chunks,
-                false,
-            )?
-        };
+        let chunk = crate::vm::lazy::compile_script_chunk(self, source)?;
         if let Some(url) = url {
             self.chunks.set_source_url(first, url);
         }

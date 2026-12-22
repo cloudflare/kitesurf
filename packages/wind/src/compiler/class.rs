@@ -251,6 +251,7 @@ impl<'a> Compiler<'a> {
             self.emit_static_ops(&static_entries, dst, span)
         })();
         self.private_scopes.pop();
+        self.lazy_version = self.lazy_version.wrapping_add(1);
         if result.is_ok() && self.ctx().capture_events != capture_base {
             self.close_upvalues_from(saved_locals, saved_wide, span);
         }
@@ -461,6 +462,7 @@ impl<'a> Compiler<'a> {
         self.ctx_mut().source_span = span;
         self.ctx_mut().flags = ChunkFlags::STRICT;
         self.ctx_mut().class_init = true;
+        self.ctx_mut().lazy_version = self.ctx_mut().lazy_version.wrapping_add(1);
         let scope_idx = self.push_scope_frame(0);
         self.ctx_mut().func_scope = scope_idx;
         self.bind_local(self.atom_this, BindingKind::Param, 0, 0, false, false)

@@ -297,7 +297,7 @@ impl<'a> Compiler<'a> {
         Ok(id)
     }
 
-    pub(super) fn function_length(&self, params: Range) -> usize {
+    pub(crate) fn function_length(&self, params: Range) -> usize {
         let mut length = 0usize;
         for &pat in self.arena.pat_items(params) {
             if matches!(

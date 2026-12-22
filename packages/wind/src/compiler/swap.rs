@@ -408,6 +408,13 @@ pub fn evict_chunk(
     let ChunkStorage::Resident(body) = &chunk.storage else {
         return Ok(false);
     };
+    if body
+        .code
+        .first()
+        .is_some_and(|word| decode_op(*word) == Opcode::CompileLazy)
+    {
+        return Ok(false);
+    }
     let bytes = serialize_chunk(body);
     if bytes.len() < store.min_bytes() {
         return Ok(false);

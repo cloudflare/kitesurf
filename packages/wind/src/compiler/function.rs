@@ -468,6 +468,7 @@ impl<'a> Compiler<'a> {
         self.compile_closure_flags(fn_id, dst, 0, span)
     }
 
+    #[inline(always)]
     pub(crate) fn compile_closure_flags(
         &mut self,
         fn_id: FnId,
@@ -480,20 +481,6 @@ impl<'a> Compiler<'a> {
         let child_idx = self.push_child_chunk(child_id)?;
         self.emit_new_closure(dst, child_idx, span);
         Ok(())
-    }
-
-    pub(crate) fn compile_child_function(
-        &mut self,
-        fn_id: FnId,
-        parent: usize,
-        extra_flags: u16,
-    ) -> Result<ChunkId, JsError> {
-        let result = self.compile_function_chunk(fn_id, parent, extra_flags);
-        if result.is_err() {
-            self.funcs.truncate(parent + 1);
-            self.cur = parent;
-        }
-        result
     }
 
     pub(crate) fn compile_child_empty_constructor(
@@ -551,6 +538,9 @@ impl<'a> Compiler<'a> {
         let body_stmts = arena.stmt_items(body_range);
         self.push_func(Some(parent), strict, is_arrow, name);
         self.ctx_mut().source_span = span;
+        if self.pending_lazy_plan.is_some() {
+            self.apply_pending_lazy_plan();
+        }
         if !body_stmts.is_empty() || !expr_body.is_none() {
             self.reserve_shared_ic_slots();
         }
@@ -600,7 +590,7 @@ impl<'a> Compiler<'a> {
                     f.wide_locals_next = start_slot;
                 }
             }
-            let mut copies: SmallVec<[(u8, u16); 256]> = SmallVec::new();
+            let mut copies: Vec<(u8, u16)> = Vec::new();
             for (index, &pat_id) in param_pats.iter().enumerate() {
                 let PatKind::Ident(atom) = self.arena.pat(pat_id).kind else {
                     return Err(JsError::new(
@@ -944,6 +934,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Compiles the root script or module chunk.
+    #[inline(always)]
     pub(crate) fn compile_root(
         &mut self,
         program: &Program,
@@ -976,6 +967,7 @@ impl<'a> Compiler<'a> {
         self.finalize_current()
     }
 
+    #[inline(always)]
     fn compile_script_root(&mut self, program: &Program) -> Result<(), JsError> {
         let arena = self.arena;
         let stmts = program.statements();

@@ -1,0 +1,480 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Tests for deferred function stubs, snapshots, plans, and lazy-store reuse.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::*;
+use crate::atom::AtomTable;
+use crate::compiler::bytecode::{ChunkBody, Opcode, decode_op};
+use crate::compiler::{compile_script, verify_chunk};
+use crate::heap::Heap;
+use crate::parser::parse_script;
+
+fn atom_name(atoms: &AtomTable, atom: Atom) -> String {
+    if atom.is_invalid() {
+        return "<invalid>".to_owned();
+    }
+    atoms.resolve(atom).unwrap_or("<symbol>").to_owned()
+}
+
+fn canon_consts(body: &ChunkBody, heap: &Heap) -> Vec<String> {
+    body.consts
+        .iter()
+        .map(|value| {
+            if let Some(id) = value.as_string() {
+                format!("str:{}", heap.strings.to_rust_string_lossy(id))
+            } else {
+                format!("bits:{:016x}", value.to_bits())
+            }
+        })
+        .collect()
+}
+
+fn canon_atoms(atoms: &AtomTable, list: &[Atom]) -> Vec<String> {
+    list.iter().map(|&atom| atom_name(atoms, atom)).collect()
+}
+
+struct Side<'a> {
+    atoms: &'a AtomTable,
+    heap: &'a Heap,
+}
+
+fn body_of(chunks: &ChunkArena, id: ChunkId) -> &ChunkBody {
+    chunks
+        .get(id)
+        .and_then(|chunk| chunk.as_resident())
+        .expect("resident chunk")
+}
+
+fn compare_body(
+    left: &ChunkBody,
+    left_side: &Side<'_>,
+    right: &ChunkBody,
+    right_side: &Side<'_>,
+    path: &str,
+) -> Result<(), String> {
+    if atom_name(left_side.atoms, left.name) != atom_name(right_side.atoms, right.name) {
+        return Err(format!("{path}: name"));
+    }
+    if left.flags != right.flags {
+        return Err(format!("{path}: flags"));
+    }
+    if left.param_count != right.param_count {
+        return Err(format!("{path}: param_count"));
+    }
+    if left.length != right.length {
+        return Err(format!("{path}: length"));
+    }
+    if left.max_regs != right.max_regs {
+        return Err(format!("{path}: max_regs"));
+    }
+    if left.code != right.code {
+        return Err(format!("{path}: code"));
+    }
+    if canon_consts(left, left_side.heap) != canon_consts(right, right_side.heap) {
+        return Err(format!("{path}: consts"));
+    }
+    if canon_atoms(left_side.atoms, &left.atoms) != canon_atoms(right_side.atoms, &right.atoms) {
+        return Err(format!("{path}: atoms"));
+    }
+    if left.ics.len() != right.ics.len() {
+        return Err(format!("{path}: ics"));
+    }
+    for (index, (a, b)) in left.ics.iter().zip(right.ics.iter()).enumerate() {
+        if atom_name(left_side.atoms, a.atom) != atom_name(right_side.atoms, b.atom)
+            || (a.shape, a.slot_or_pic, a.aux) != (b.shape, b.slot_or_pic, b.aux)
+        {
+            return Err(format!("{path}: ic {index}"));
+        }
+    }
+    if left.upvalues != right.upvalues {
+        return Err(format!("{path}: upvalues"));
+    }
+    if left.handlers != right.handlers {
+        return Err(format!("{path}: handlers"));
+    }
+    if left.spans != right.spans {
+        return Err(format!("{path}: spans"));
+    }
+    if left.source_span != right.source_span {
+        return Err(format!("{path}: source_span"));
+    }
+    if left.expected_slots != right.expected_slots {
+        return Err(format!("{path}: expected_slots"));
+    }
+    if left.ctor_samples != right.ctor_samples {
+        return Err(format!("{path}: ctor_samples"));
+    }
+    if left.child_chunks.len() != right.child_chunks.len() {
+        return Err(format!("{path}: child count"));
+    }
+    Ok(())
+}
+
+struct CompiledLazy {
+    atoms: AtomTable,
+    heap: Heap,
+    chunks: ChunkArena,
+    store: Box<LazyStore>,
+    compiled: HashMap<u32, (u32, u32, ChunkId)>,
+}
+
+fn compile_lazy(source: &str, policy: LazyPolicy) -> CompiledLazy {
+    let mut atoms = AtomTable::new();
+    let program = parse_script(source, &mut atoms, false).expect("lazy parse");
+    let mut heap = Heap::new();
+    let mut chunks = ChunkArena::new();
+    let mut store = Box::new(LazyStore {
+        policy,
+        ..LazyStore::default()
+    });
+    let script = store.add_script(Arc::from(source));
+    crate::compiler::compile_script_in_vm(
+        &program,
+        &mut heap,
+        &mut atoms,
+        &mut chunks,
+        false,
+        &mut store,
+        script,
+    )
+    .expect("lazy compile");
+    store.drop_empty_script(script);
+    let mut compiled = HashMap::new();
+    let mut cursor = 0usize;
+    while let Some(id) = store
+        .entries
+        .iter()
+        .enumerate()
+        .skip(cursor)
+        .find_map(|(index, slot)| slot.as_ref().map(|_| index as u32))
+    {
+        cursor = id as usize + 1;
+        let entry = store.entries[id as usize]
+            .as_ref()
+            .map(|entry| (**entry).clone())
+            .expect("entry");
+        let source_all = store.script_source(entry.script).expect("script source");
+        let chunk = compile_lazy_entry(
+            &mut store,
+            &entry,
+            &source_all,
+            &mut heap,
+            &mut atoms,
+            &mut chunks,
+        )
+        .unwrap_or_else(|error| panic!("compile lazy entry {id}: {error}"));
+        compiled.insert(id, (entry.span.source_start, entry.span.source_end, chunk));
+    }
+    CompiledLazy {
+        atoms,
+        heap,
+        chunks,
+        store,
+        compiled,
+    }
+}
+
+fn compile_eager(source: &str) -> (AtomTable, Heap, ChunkArena, ChunkId) {
+    let mut atoms = AtomTable::new();
+    let program = parse_script(source, &mut atoms, false).expect("eager parse");
+    let mut heap = Heap::new();
+    let mut chunks = ChunkArena::new();
+    let root =
+        compile_script(&program, &mut heap, &mut atoms, &mut chunks, false).expect("eager compile");
+    (atoms, heap, chunks, root)
+}
+
+fn check_parity(source: &str, policy: LazyPolicy) {
+    let lazy = compile_lazy(source, policy);
+    let (eager_atoms, eager_heap, eager_chunks, _eager_root) = compile_eager(source);
+    let eager_side = Side {
+        atoms: &eager_atoms,
+        heap: &eager_heap,
+    };
+    let lazy_side = Side {
+        atoms: &lazy.atoms,
+        heap: &lazy.heap,
+    };
+    let mut compared = 0usize;
+    for (id, &(start, end, chunk_id)) in &lazy.compiled {
+        let eager_body = (1..=eager_chunks.len())
+            .filter_map(|index| {
+                let raw = core::num::NonZeroU32::new(index as u32)?;
+                let body = body_of(&eager_chunks, ChunkId::new(raw));
+                (body.source_span.start == start && body.source_span.end == end).then_some(body)
+            })
+            .next()
+            .unwrap_or_else(|| panic!("missing eager chunk for entry {id} {start}..{end}"));
+        let lazy_body = body_of(&lazy.chunks, chunk_id);
+        verify_chunk(lazy_body).expect("verify lazy chunk");
+        if let Err(error) = compare_body(eager_body, &eager_side, lazy_body, &lazy_side, "entry") {
+            panic!("parity failed for {source:?} entry {id}: {error}");
+        }
+        compared += 1;
+    }
+    assert!(compared > 0, "expected deferred entries for {source:?}");
+}
+
+fn force() -> LazyPolicy {
+    LazyPolicy {
+        min_bytes: 0,
+        force: true,
+    }
+}
+
+fn entry_count(source: &str, policy: LazyPolicy) -> usize {
+    compile_lazy(source, policy)
+        .store
+        .entries
+        .iter()
+        .flatten()
+        .count()
+}
+
+fn any_plan_descs(source: &str, predicate: impl Fn(u32) -> bool) -> bool {
+    let compiled = compile_lazy(source, force());
+    compiled
+        .store
+        .entries
+        .iter()
+        .flatten()
+        .any(|entry| predicate(entry.span.source_start) && !entry.plan.descs.is_empty())
+}
+
+#[test]
+fn lazy_parity_matches_eager_for_representative_functions() {
+    let cases = [
+        "function f(a, b) { let s = a + b; for (let i = 0; i < 3; i++) s += i; return s }",
+        "function f(a) { return [a, arguments.length, this] }",
+        "function f(t = 1) { return function () { return t } }",
+        "function f() { try { return 1 } catch (e) { return e } finally { } }",
+        "let x = 7; function f() { return x + 1 }",
+        "class B { get x() { return 3 } } class C extends B { m() { return () => super.x } }",
+        "function f() { return () => new.target }",
+        "const o = { a: 1 }; function f(o) { return o.a }",
+        "var o = { f: function (a) { return a }, g: (a) => a }",
+    ];
+    for source in cases {
+        check_parity(source, force());
+    }
+}
+
+#[test]
+fn lazy_policy_threshold_immediate_and_force() {
+    let short = "function f() { return 1 }";
+    assert_eq!(
+        entry_count(
+            short,
+            LazyPolicy {
+                min_bytes: 1000,
+                force: false
+            }
+        ),
+        0
+    );
+    assert_eq!(
+        entry_count(
+            short,
+            LazyPolicy {
+                min_bytes: u32::MAX,
+                force: false
+            }
+        ),
+        0
+    );
+    assert_eq!(
+        entry_count(
+            short,
+            LazyPolicy {
+                min_bytes: 0,
+                force: false
+            }
+        ),
+        1
+    );
+    assert_eq!(
+        entry_count(
+            short,
+            LazyPolicy {
+                min_bytes: u32::MAX,
+                force: true
+            }
+        ),
+        1
+    );
+    let immediate = "(function () { return 1 })()";
+    assert_eq!(
+        entry_count(
+            immediate,
+            LazyPolicy {
+                min_bytes: 0,
+                force: false
+            }
+        ),
+        0
+    );
+    assert_eq!(entry_count(immediate, force()), 1);
+    for source in [
+        "function* g() { yield 1 }",
+        "async function f() { return 1 }",
+        "function f() { eval('1') }",
+        "function f(o) { with (o) { } }",
+        "function f() { class C { #x; m() { return this.#x } } }",
+        "class C { m() { return 1 } get x() { return 2 } }",
+    ] {
+        assert_eq!(entry_count(source, force()), 0, "source {source}");
+    }
+}
+
+#[test]
+fn lazy_snapshots_share_across_siblings_and_omit_globals() {
+    let mut source = String::from("let y = 1;");
+    for i in 0..1000 {
+        source.push_str(&format!("function f{i}() {{ return y + {i} }}"));
+    }
+    let compiled = compile_lazy(&source, force());
+    let mut ptrs = rustc_hash::FxHashSet::default();
+    for entry in compiled.store.entries.iter().flatten() {
+        if let Some(snapshot) = &entry.span.context.compiler {
+            ptrs.insert(Arc::as_ptr(snapshot) as usize);
+        }
+    }
+    assert!(ptrs.len() <= 4, "unique snapshots {}", ptrs.len());
+
+    let mut globals = String::new();
+    for i in 0..100 {
+        globals.push_str(&format!("var v{i} = {i};"));
+    }
+    globals.push_str("function f() { return 1 }");
+    let compiled = compile_lazy(&globals, force());
+    let stats = compiled.store.mem_stats();
+    let limit = 4 * std::mem::size_of::<LazyCompilerSnapshot>() as u64 + 256;
+    assert!(
+        stats.snapshot_bytes < limit,
+        "snapshot bytes {}",
+        stats.snapshot_bytes
+    );
+}
+
+#[test]
+fn lazy_plans_capture_outer_bindings_transitively() {
+    let source = "function root() { let x = 1; function outer() { function mid() { return x } return mid } return outer }";
+    let outer = source.find("function outer").unwrap() as u32;
+    let mid = source.find("function mid").unwrap() as u32;
+    assert!(any_plan_descs(source, |start| start == outer));
+    assert!(any_plan_descs(source, |start| start == mid));
+
+    let arrow = "function f() { return () => this }";
+    assert!(any_plan_descs(arrow, |start| start > 0));
+
+    let new_target = "function f() { return () => new.target }";
+    assert!(any_plan_descs(new_target, |start| start > 0));
+
+    let super_arrow =
+        "class B { get x() { return 2 } } class C extends B { m() { return () => super.x } }";
+    assert!(any_plan_descs(super_arrow, |_| true));
+}
+
+#[test]
+fn lazy_plan_miss_is_reported() {
+    let source = "function root() { let x = 1; function f() { return x } return f }";
+    let mut compiled = compile_lazy(source, force());
+    let f_start = source.find("function f()").unwrap() as u32;
+    let id = compiled
+        .store
+        .entries
+        .iter()
+        .enumerate()
+        .find_map(|(index, slot)| {
+            let entry = slot.as_ref()?;
+            (entry.span.source_start == f_start).then_some(index as u32)
+        })
+        .expect("entry");
+    let mut entry = (*compiled.store.entries[id as usize].as_ref().expect("entry")).clone();
+    entry.plan = LazyPlan::default();
+    let source_all = compiled.store.script_source(entry.script).expect("source");
+    let error = compile_lazy_entry(
+        &mut compiled.store,
+        &entry,
+        &source_all,
+        &mut compiled.heap,
+        &mut compiled.atoms,
+        &mut compiled.chunks,
+    )
+    .expect_err("missing plan");
+    assert_eq!(error.message, "lazy upvalue plan missed capture");
+}
+
+#[test]
+fn lazy_plans_skip_shadowed_locals_and_nested_arguments() {
+    let source = "function outer(param) { var local = 1; \
+                  function inner(param) { \
+                    for (let loop = 0; loop < 1; loop++) { \
+                      let local = 2; return param + local + loop \
+                    } \
+                  } return inner }";
+    let compiled = compile_lazy(source, force());
+    assert!(
+        compiled
+            .store
+            .entries
+            .iter()
+            .flatten()
+            .all(|entry| entry.plan.pairs.is_empty())
+    );
+    let source = "function outer(a) { \
+                  return () => { return function () { return arguments.length } } }";
+    let compiled = compile_lazy(source, force());
+    assert!(
+        compiled
+            .store
+            .entries
+            .iter()
+            .flatten()
+            .all(|entry| entry.plan.pairs.is_empty())
+    );
+}
+
+#[test]
+fn lazy_store_reuses_released_entry_and_script_slots() {
+    let source = "function f() { return 1 }";
+    let mut compiled = compile_lazy(source, force());
+    let entry_id = compiled
+        .store
+        .entries
+        .iter()
+        .enumerate()
+        .find_map(|(index, slot)| slot.as_ref().map(|_| index as u32))
+        .expect("entry");
+    let entry = compiled.store.take_entry(entry_id).expect("take");
+    compiled.store.free_entry(entry_id);
+    let reused = compiled.store.add_entry(*entry);
+    assert_eq!(reused, entry_id);
+}
+
+#[test]
+fn lazy_compiled_chunks_verify_and_stubs_are_untouched() {
+    let source = "function outer() { return function inner() { return 1 } }";
+    let compiled = compile_lazy(source, force());
+    let stub = (1..=compiled.chunks.len())
+        .filter_map(|index| {
+            let raw = core::num::NonZeroU32::new(index as u32)?;
+            let id = ChunkId::new(raw);
+            let body = compiled.chunks.get(id)?.as_resident()?;
+            (decode_op(body.code[0]) == Opcode::CompileLazy).then_some(body)
+        })
+        .next()
+        .expect("stub chunk");
+    assert_eq!(stub.code.len(), 3);
+    for &(start, end, chunk) in compiled.compiled.values() {
+        let body = body_of(&compiled.chunks, chunk);
+        verify_chunk(body).expect("verified");
+        assert_eq!(body.source_span.start, start);
+        assert_eq!(body.source_span.end, end);
+    }
+}

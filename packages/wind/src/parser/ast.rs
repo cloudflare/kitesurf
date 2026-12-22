@@ -541,6 +541,45 @@ pub enum PropKey {
     Private(Atom),
 }
 
+/// Parser-recorded facts for lazy compilation of a function.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LazyBits(pub u16);
+
+impl LazyBits {
+    /// Function or arrow declaration/expression; methods and accessors clear.
+    pub const ALLOWED: u16 = 1 << 0;
+    /// Direct callee of `Call` or `Construct`.
+    pub const IMMEDIATE: u16 = 1 << 1;
+    /// `eval`, `with`, private names, or a dynamic descendant.
+    pub const DYNAMIC: u16 = 1 << 2;
+    pub const ALLOW_SUPER: u16 = 1 << 4;
+    pub const ALLOW_SUPER_CALL: u16 = 1 << 5;
+    pub const CLASS_INIT: u16 = 1 << 6;
+    pub const AWAIT_RESERVED: u16 = 1 << 7;
+    pub const YIELD_RESERVED: u16 = 1 << 8;
+    pub const IN_FUNCTION: u16 = 1 << 9;
+    pub const IS_MODULE: u16 = 1 << 10;
+
+    /// Returns `true` when `flag` is set.
+    pub const fn has(self, flag: u16) -> bool {
+        (self.0 & flag) != 0
+    }
+
+    /// Sets `flag`.
+    pub fn set(&mut self, flag: u16) {
+        self.0 |= flag;
+    }
+}
+
+/// Where a function appeared in the source.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FunctionKind {
+    Declaration,
+    Expression,
+    Arrow,
+    Method,
+}
+
 /// Function node stored in the arena.
 #[derive(Debug)]
 pub struct FunctionAst {
@@ -552,12 +591,15 @@ pub struct FunctionAst {
     pub is_async: bool,
     pub is_generator: bool,
     pub is_arrow: bool,
+    pub kind: FunctionKind,
     pub span: Span,
     pub mentions_arguments: bool,
     /// Reads `new.target` here or in an inner arrow.
     pub mentions_new_target: bool,
     pub has_direct_eval: bool,
     pub has_var: bool,
+    pub lazy: LazyBits,
+    pub lazy_refs: Vec<Atom>,
 }
 
 /// Class node stored in the arena.

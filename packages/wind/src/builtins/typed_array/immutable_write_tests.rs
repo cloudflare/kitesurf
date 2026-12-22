@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 fn run(source: &str) -> String {
-    crate::eval_fresh_with_options(source, crate::RealmOptions { proposals: true })
+    crate::eval_fresh_with_options(source, crate::RealmOptions::with_proposals())
         .unwrap_or_else(|error| panic!("{source}: {error}"))
 }
 

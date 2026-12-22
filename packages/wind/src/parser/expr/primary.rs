@@ -44,6 +44,8 @@ impl Parser<'_> {
             }
             TokenKind::Keyword(Kw::This) => {
                 let span = self.bump()?;
+                let atom = self.atoms.intern("this");
+                self.note_lazy_ref(atom);
                 Ok(self.arena.push_expr(ExprKind::This, span))
             }
             TokenKind::Keyword(Kw::Super) => self.parse_super_expression(),
@@ -93,10 +95,12 @@ impl Parser<'_> {
         self.bump()?;
         let atom = self.intern_ident_span(token.span, has_escape)?;
         self.check_identifier_reference(atom, token.span, has_escape)?;
+        self.note_lazy_ref(atom);
         Ok(self.arena.expr_ident(atom, token.span))
     }
 
     fn parse_private_name_expression(&mut self, has_escape: bool) -> Result<ExprId, JsError> {
+        self.has_private = true;
         let span = self.bump()?;
         let inner_span = Span::new(span.start + 1, span.end);
         let atom = if has_escape {
@@ -118,6 +122,8 @@ impl Parser<'_> {
             ));
         }
         let span = self.bump()?;
+        let atom = self.atoms.intern("this");
+        self.note_lazy_ref(atom);
         Ok(self.arena.push_expr(ExprKind::Super, span))
     }
 

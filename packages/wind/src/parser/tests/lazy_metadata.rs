@@ -1,0 +1,197 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Parser metadata recorded for lazy function compilation.
+
+use super::parse_program;
+use crate::atom::AtomTable;
+use crate::parser::ast::{FunctionAst, LazyBits, Program};
+
+fn refs(func: &FunctionAst, atoms: &AtomTable) -> Vec<String> {
+    func.lazy_refs
+        .iter()
+        .filter_map(|&atom| atoms.resolve(atom).map(str::to_owned))
+        .collect()
+}
+
+fn by_name<'a>(program: &'a Program, atoms: &AtomTable, name: &str) -> &'a FunctionAst {
+    let mut found = None;
+    for func in &program.arena.functions {
+        if func
+            .name
+            .is_some_and(|atom| atoms.resolve(atom) == Some(name))
+        {
+            if let Some(existing) = found {
+                return existing;
+            }
+            found = Some(func);
+        }
+    }
+    found.unwrap_or_else(|| panic!("missing function {name}"))
+}
+
+fn first_arrow(program: &Program) -> &FunctionAst {
+    program
+        .arena
+        .functions
+        .iter()
+        .find(|func| func.is_arrow)
+        .expect("arrow")
+}
+
+#[test]
+fn function_refs_include_outer_and_inner_names() {
+    let source = "function outer(a){ let b=1; function inner(){ return a+b+x } return inner }";
+    let (program, atoms) = parse_program(source, false).expect("parse");
+    let outer = by_name(&program, &atoms, "outer");
+    let inner = by_name(&program, &atoms, "inner");
+    for name in ["a", "b", "x"] {
+        assert!(refs(inner, &atoms).contains(&name.to_owned()));
+        assert!(refs(outer, &atoms).contains(&name.to_owned()));
+    }
+    assert!(outer.lazy.has(LazyBits::ALLOWED));
+    assert!(inner.lazy.has(LazyBits::ALLOWED));
+    assert!(!outer.lazy.has(LazyBits::DYNAMIC));
+    assert!(!inner.lazy.has(LazyBits::DYNAMIC));
+}
+
+#[test]
+fn method_arrow_records_super_and_this_and_method_is_not_allowed() {
+    let source =
+        "class B { get x() { return 1 } } class C extends B { m() { return () => super.x } }";
+    let (program, atoms) = parse_program(source, false).expect("parse");
+    let arrow = first_arrow(&program);
+    assert!(arrow.lazy.has(LazyBits::ALLOWED));
+    assert!(arrow.lazy.has(LazyBits::ALLOW_SUPER));
+    assert!(arrow.lazy.has(LazyBits::IN_FUNCTION));
+    assert!(refs(arrow, &atoms).contains(&"this".to_owned()));
+    let method = program
+        .arena
+        .functions
+        .iter()
+        .find(|func| func.kind == crate::parser::ast::FunctionKind::Method)
+        .expect("method");
+    assert!(!method.lazy.has(LazyBits::ALLOWED));
+}
+
+#[test]
+fn immediate_callees_are_marked() {
+    for source in [
+        "(function(){})();",
+        "!function(){}();",
+        "new (function(){})()",
+    ] {
+        let (program, _atoms) = parse_program(source, false).expect("parse");
+        let func = program
+            .arena
+            .functions
+            .iter()
+            .find(|func| !func.is_arrow)
+            .expect("function");
+        assert!(func.lazy.has(LazyBits::IMMEDIATE), "source {source}");
+    }
+    let (program, _) = parse_program("var f = function(){}", false).expect("parse");
+    let func = program.arena.functions.first().expect("function");
+    assert!(!func.lazy.has(LazyBits::IMMEDIATE));
+    let (program, _) = parse_program("(function(){}.call(null))", false).expect("parse");
+    let func = program.arena.functions.first().expect("function");
+    assert!(!func.lazy.has(LazyBits::IMMEDIATE));
+}
+
+#[test]
+fn dynamic_subtrees_mark_enclosing_functions() {
+    for source in [
+        "function f(){ eval('1') }",
+        "function f(o){ with(o){} }",
+        "function f(){ class C{ #x; m(){ return this.#x } } }",
+        "function outer(){ return () => eval('1') }",
+        "function outer(){ return function () { with ({}) {} } }",
+    ] {
+        let (program, atoms) = parse_program(source, false).expect("parse");
+        let outer = program
+            .arena
+            .functions
+            .iter()
+            .find(|func| func.name.is_some())
+            .expect("named function");
+        assert!(outer.lazy.has(LazyBits::DYNAMIC), "source {source}");
+        let _ = atoms;
+    }
+}
+
+#[test]
+fn context_flags_module_strict_and_in_function() {
+    let source = "function f(){ \"use strict\"; return () => 1 }";
+    let (program, _atoms) = parse_program(source, false).expect("parse");
+    let func = by_name(&program, &_atoms, "f");
+    assert!(func.strict);
+    let arrow = first_arrow(&program);
+    assert!(arrow.lazy.has(LazyBits::IN_FUNCTION));
+
+    let mut atoms = AtomTable::new();
+    let module = crate::parser::parse_module("const f = () => 1;", &mut atoms).expect("module");
+    let arrow = first_arrow(&module);
+    assert!(arrow.lazy.has(LazyBits::IS_MODULE));
+}
+
+#[test]
+fn property_keys_are_not_references_but_property_bases_are() {
+    let source = "function f(obj){ let x = 1; let o = { x(){}, y: x }; return obj.prop }";
+    let (program, atoms) = parse_program(source, false).expect("parse");
+    let func = by_name(&program, &atoms, "f");
+    let names = refs(func, &atoms);
+    assert!(names.contains(&"obj".to_owned()));
+    assert!(names.contains(&"x".to_owned()));
+    assert!(!names.contains(&"prop".to_owned()));
+    let method = program
+        .arena
+        .functions
+        .iter()
+        .find(|func| func.kind == crate::parser::ast::FunctionKind::Method)
+        .expect("method");
+    assert!(!refs(method, &atoms).contains(&"x".to_owned()));
+}
+
+#[test]
+fn lazy_refs_deduplicate_within_one_function() {
+    let mut source = String::from("function f(){ ");
+    for _ in 0..100_000 {
+        source.push_str("x; ");
+    }
+    source.push('}');
+    let (program, atoms) = parse_program(&source, false).expect("parse");
+    let func = by_name(&program, &atoms, "f");
+    assert_eq!(func.lazy_refs.len(), 1);
+    assert_eq!(refs(func, &atoms), vec!["x".to_owned()]);
+}
+
+#[test]
+fn nested_functions_keep_reference_memory_linear() {
+    // The shared nesting budget rejects deeper input; 200 levels exercise propagation.
+    const NESTED: usize = 200;
+    let mut source = String::from("function f0(){ let x = 1; ");
+    for i in 1..NESTED {
+        source.push_str(&format!("function f{i}(){{ x; "));
+    }
+    for _ in 0..NESTED {
+        source.push('}');
+    }
+    let (program, atoms) = parse_program(&source, false).expect("parse");
+    let total: usize = program
+        .arena
+        .functions
+        .iter()
+        .map(|func| func.lazy_refs.len())
+        .sum();
+    assert_eq!(total, NESTED);
+    for func in &program.arena.functions {
+        if let Some(atom) = func.name
+            && atoms
+                .resolve(atom)
+                .is_some_and(|name| name.starts_with('f'))
+        {
+            assert_eq!(func.lazy_refs.len(), 1);
+        }
+    }
+}

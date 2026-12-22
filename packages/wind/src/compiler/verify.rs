@@ -20,7 +20,8 @@ pub(super) fn ext_op_from_byte(raw: u8) -> Option<ExtOp> {
 
 pub(crate) fn instruction_words(word: u32) -> usize {
     match decode_op(word) {
-        Opcode::Ext
+        Opcode::CompileLazy
+        | Opcode::Ext
         | Opcode::BinaryConst
         | Opcode::LtJmpFalseImm
         | Opcode::LeJmpFalseImm
@@ -610,6 +611,12 @@ fn verify_instruction(
             check_reg2(a, b, max)?;
             let delta = sign_extend_24(body.code[pc + 1]);
             jumps.push((pc, (pc as i64) + 2 + delta));
+            return Ok(pc + 2);
+        }
+        Opcode::CompileLazy => {
+            if pc + 1 >= body.code.len() {
+                return Err(invalid("truncated CompileLazy instruction"));
+            }
             return Ok(pc + 2);
         }
         Opcode::Invalid => return Err(invalid("invalid opcode")),

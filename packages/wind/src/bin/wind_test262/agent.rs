@@ -15,12 +15,18 @@ use rustc_hash::FxHashMap;
 use wind::builtins::promise::drain_microtasks;
 use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
-use wind::realm::{Realm, RealmOptions};
+use wind::realm::Realm;
 use wind::value::{ShapeId, Value};
 use wind::vm::{NativeFnPtr, Vm, get_element, get_property, set_element};
 use wind::SlabClass;
 
-use crate::realms::{RealmHost, arg, js_string, string_arg, value_text};
+use crate::realms::{RealmHost, arg, js_string, string_arg, test262_options, value_text};
+
+static LAZY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_lazy(lazy: bool) {
+    LAZY.store(lazy, Ordering::Relaxed);
+}
 
 pub use crate::module_session::{
     begin_module_session, clear_module_session, host_import_dynamic, run_jobs,
@@ -344,7 +350,8 @@ fn run_agent_thread(shared: Arc<AgentShared>, receiver: Receiver<BroadcastMsg>, 
     IN_AGENT_THREAD.with(|flag| flag.set(true));
     AGENT_LEFT.with(|flag| flag.set(false));
     let mut host = RealmHost;
-    let Ok(mut realm) = Realm::with_options(RealmOptions { proposals: true }) else {
+    let lazy = LAZY.load(Ordering::Relaxed);
+    let Ok(mut realm) = Realm::with_options(test262_options(lazy)) else {
         return;
     };
     if install_agent(&mut realm.vm, &mut host).is_err() {

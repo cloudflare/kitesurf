@@ -338,6 +338,7 @@ impl<'a> SinglePass<'a> {
             checks_uninitialized_this: false,
             this_initialized: false,
             prove_this_initialized: false,
+            lazy_version: 0,
         }
     }
 

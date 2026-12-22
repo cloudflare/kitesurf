@@ -724,13 +724,13 @@ mod tests {
     use crate::error::ErrorKind;
 
     fn check(src: &str, expected: &str) {
-        let got = crate::eval_fresh_with_options(src, crate::RealmOptions { proposals: true })
+        let got = crate::eval_fresh_with_options(src, crate::RealmOptions::with_proposals())
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(got, expected);
     }
 
     fn failure(src: &str) -> ErrorKind {
-        crate::eval_fresh_with_options(src, crate::RealmOptions { proposals: true })
+        crate::eval_fresh_with_options(src, crate::RealmOptions::with_proposals())
             .expect_err("expected error")
             .kind
     }

@@ -23,33 +23,6 @@ use super::fast_ops::loose_eq_fast;
 use super::ic::{fast_get_other, fast_set_prop};
 use super::{CallOutcome, OpResult, ReturnOutcome, RunStep, Vm};
 
-impl Pin {
-    #[cold]
-    #[inline(never)]
-    fn reload_after_exception(
-        &mut self,
-        vm: &mut Vm,
-        chunk: &mut ChunkId,
-        pc: &mut u32,
-        base: &mut usize,
-    ) -> bool {
-        let Some(frame) = vm.frames.last().copied() else {
-            return false;
-        };
-        *pc = frame.pc;
-        *chunk = frame.chunk;
-        *base = frame.reg_base as usize;
-        if !self.reload_chunk(vm, frame.chunk) {
-            exception::fetch_error(vm, frame.chunk, frame.pc);
-            return false;
-        }
-        self.reload_regs(vm);
-        self.reload_cells(vm);
-        self.reload_closure(vm, frame.closure);
-        true
-    }
-}
-
 macro_rules! reload_top {
     ($vm:expr, $pin:expr, $pc:expr, $chunk:expr, $base:expr) => {
         if !$pin.reload_after_exception($vm, &mut $chunk, &mut $pc, &mut $base) {
@@ -921,6 +894,18 @@ impl Vm {
                             back_edges,
                             tier_threshold
                         );
+                    }
+                }
+                Opcode::CompileLazy => {
+                    if !super::lazy::lazy_op(
+                        &mut pin,
+                        self,
+                        ipc,
+                        &mut chunk_id,
+                        &mut pc,
+                        &mut reg_base,
+                    ) {
+                        return RunStep::Return(Value::UNDEFINED);
                     }
                 }
                 Opcode::Invalid => return RunStep::Return(Value::UNDEFINED),

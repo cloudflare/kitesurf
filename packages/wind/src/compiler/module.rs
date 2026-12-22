@@ -18,7 +18,7 @@ use crate::error::Span;
 use crate::parser::ast::*;
 use crate::value::Value;
 
-pub(super) enum ModItem {
+pub(crate) enum ModItem {
     Stmt(StmtId),
     DefaultExpr(ExprId),
     DefaultClass(ClassId, Option<Atom>),
@@ -655,6 +655,19 @@ impl<'a> Compiler<'a> {
                 .and_then(|entry| entry.as_resident_mut())
         {
             body.name = atom;
+            if body
+                .code
+                .first()
+                .is_some_and(|word| decode_op(*word) == Opcode::CompileLazy)
+                && let Some(&lazy_id) = body.code.get(1)
+                && let Some(store) = self.lazy_store.as_mut()
+                && let Some(entry) = store
+                    .entries
+                    .get_mut(lazy_id as usize)
+                    .and_then(|slot| slot.as_mut())
+            {
+                entry.name = atom;
+            }
         }
         let idx = self.push_child_chunk(child)?;
         self.emit_ext(ExtOp::NewClosure, dst as u16, idx as u32, span);

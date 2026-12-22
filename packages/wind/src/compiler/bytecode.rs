@@ -78,11 +78,12 @@ pub enum Opcode {
     CmpJmp = 57,
     CmpImmJmp = 58,
     CmpPrimJmp = 59,
+    CompileLazy = 60,
 }
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 60;
+    pub const COUNT: usize = 61;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -147,6 +148,7 @@ impl Opcode {
             57 => Self::CmpJmp,
             58 => Self::CmpImmJmp,
             59 => Self::CmpPrimJmp,
+            60 => Self::CompileLazy,
             _ => Self::Invalid,
         }
     }
@@ -837,6 +839,40 @@ impl ChunkArena {
     /// Records the fast-register high-water mark used while compiling `id`.
     pub(crate) fn set_fast_regs(&mut self, id: ChunkId, high: u16) {
         self.fast_regs.insert(id, high);
+    }
+
+    /// Replaces a stub chunk in place with the newly compiled root popped from the end.
+    pub(crate) fn replace_lazy_chunk(&mut self, target: ChunkId, root: ChunkId) -> bool {
+        if target == root {
+            if let Some(body) = self.get_mut(target).and_then(|c| c.as_resident_mut()) {
+                body.flags.0 |= ChunkFlags::HAS_RUN;
+            }
+            return true;
+        }
+        let Some(last) = self.chunks.pop() else {
+            return false;
+        };
+        let Some(raw) = core::num::NonZeroU32::new(self.chunks.len() as u32 + 1) else {
+            self.chunks.push(last);
+            return false;
+        };
+        let last_id = ChunkId::new(raw);
+        if last_id != root {
+            self.chunks.push(last);
+            return false;
+        }
+        if let Some(value) = self.fast_regs.remove(&root) {
+            self.fast_regs.insert(target, value);
+        }
+        let mut storage = last.storage;
+        if let ChunkStorage::Resident(body) = &mut storage {
+            body.flags.0 |= ChunkFlags::HAS_RUN;
+        }
+        let Some(slot) = self.get_mut(target) else {
+            return false;
+        };
+        slot.storage = storage;
+        true
     }
 
     /// Assigns `url` to every chunk pushed at or after 0-based index `first`.

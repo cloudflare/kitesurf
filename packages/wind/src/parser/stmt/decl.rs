@@ -7,8 +7,8 @@
 use smallvec::SmallVec;
 
 use super::super::ast::{
-    ExprKind, ForHead, ForInit, FunctionAst, FnId, PatKind, Range, StmtId, StmtKind, VarDeclarator,
-    VarKind,
+    ExprKind, ForHead, ForInit, FunctionAst, FunctionKind, FnId, PatKind, Range, StmtId, StmtKind,
+    VarDeclarator, VarKind,
 };
 use super::super::lexer::{Kw, Punct, Token, TokenKind};
 use super::super::pattern::BoundName;
@@ -610,7 +610,8 @@ impl Parser<'_> {
         let mentions_new_target = self.mentions_new_target;
         let has_direct_eval = self.has_direct_eval;
         let has_var = self.has_var;
-        self.restore_scope(saved);
+        let lazy = self.function_lazy_bits(true);
+        let lazy_refs = self.restore_scope(saved);
         let span = Span::new(start, body_span.end);
         let func = self.arena.push_function(FunctionAst {
             name: name.map(|(atom, _)| atom),
@@ -621,11 +622,19 @@ impl Parser<'_> {
             is_async,
             is_generator,
             is_arrow: false,
+            kind: match mode {
+                FunctionMode::Expression => FunctionKind::Expression,
+                FunctionMode::Declaration | FunctionMode::DefaultExport => {
+                    FunctionKind::Declaration
+                }
+            },
             span,
             mentions_arguments,
             mentions_new_target,
             has_direct_eval,
             has_var,
+            lazy,
+            lazy_refs,
         });
         Ok((func, span))
     }
@@ -694,7 +703,8 @@ impl Parser<'_> {
         let mentions_new_target = self.mentions_new_target;
         let has_direct_eval = self.has_direct_eval;
         let has_var = self.has_var;
-        self.restore_scope(saved);
+        let lazy = self.function_lazy_bits(false);
+        let lazy_refs = self.restore_scope(saved);
         let span = Span::new(opts.start, body_span.end);
         Ok(self.arena.push_function(FunctionAst {
             name: None,
@@ -705,11 +715,14 @@ impl Parser<'_> {
             is_async: opts.is_async,
             is_generator: opts.is_generator,
             is_arrow: false,
+            kind: FunctionKind::Method,
             span,
             mentions_arguments,
             mentions_new_target,
             has_direct_eval,
             has_var,
+            lazy,
+            lazy_refs,
         }))
     }
 

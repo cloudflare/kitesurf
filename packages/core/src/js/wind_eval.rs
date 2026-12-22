@@ -2,17 +2,13 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Wind evaluation context: snapshot realms, cached eval, microtask and fuel budgets, error text.
+//! Wind evaluation context: snapshot realms, eval, microtask and fuel budgets, error text.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
 use std::fmt;
 
 use wind::DefaultHost;
 use wind::builtins::number_ops::number_to_string;
-use wind::code_store::{
-    CacheKey, CodeStore, compile_source_detached, load_bundle_into_vm, serialize_bundle,
-};
 use wind::error::{ErrorKind, JsError};
 use wind::host::{HostHandle, HostHooks};
 use wind::realm::{Realm, RealmSnapshot};
@@ -80,12 +76,10 @@ pub struct EvalStats {
     pub microtask_steps: usize,
 }
 
-/// One Wind realm plus its host hooks, code cache, and deterministic budget.
+/// One Wind realm plus its host hooks and deterministic budget.
 pub struct WindEvalContext<H: HostHooks<Vm> = DefaultHost> {
     realm: Realm,
     host: H,
-    code: CodeStore,
-    prefetched: HashMap<String, CacheKey>,
     budget: EvalBudget,
     stats: EvalStats,
     kind: RealmKind,
@@ -126,8 +120,6 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
         Self {
             realm: snapshot.instantiate(),
             host,
-            code: CodeStore::default(),
-            prefetched: HashMap::new(),
             budget: EvalBudget::default(),
             stats: EvalStats::default(),
             kind,
@@ -169,16 +161,6 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
         &mut self.host
     }
 
-    /// Borrows the detached code store.
-    pub fn code_store(&self) -> &CodeStore {
-        &self.code
-    }
-
-    /// Mutably borrows the detached code store.
-    pub fn code_store_mut(&mut self) -> &mut CodeStore {
-        &mut self.code
-    }
-
     /// Returns the active evaluation budget.
     pub fn budget(&self) -> EvalBudget {
         self.budget
@@ -194,35 +176,13 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
         self.stats
     }
 
-    /// Compiles `source` detached while its fetch is in flight and caches it by content.
-    pub fn prefetch_compile_script(
-        &mut self,
-        url: &str,
-        source: &str,
-        is_module: bool,
-    ) -> Result<(), JsError> {
-        let key = CacheKey::for_source(source, is_module);
-        let known = self.prefetched.get(url) == Some(&key);
-        if known && self.code.contains_key(&key) {
-            return Ok(());
-        }
-        self.prefetched.insert(url.to_owned(), key);
-        if self.code.contains_key(&key) {
-            return Ok(());
-        }
-        let bundle = compile_source_detached(source, is_module)?;
-        let bytes = serialize_bundle(&bundle);
-        self.code.insert_bytes(key, bytes);
-        Ok(())
-    }
-
-    /// Loads `source` through the code store, runs it, and drains microtasks under budget.
+    /// Compiles `source`, runs it, and drains microtasks under budget.
     pub fn eval_script_cached(&mut self, source: &str, is_module: bool) -> Result<Value, JsError> {
         self.stats = EvalStats::default();
         self.run_with_fuel(|ctx| ctx.eval_script_inner(source, is_module))
     }
 
-    /// Evaluates a classic script through the code store.
+    /// Evaluates a classic script.
     pub fn eval_script(&mut self, source: &str) -> Result<Value, JsError> {
         self.eval_script_cached(source, false)
     }
@@ -318,15 +278,7 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
     }
 
     fn eval_script_inner(&mut self, source: &str, is_module: bool) -> Result<Value, JsError> {
-        let cached = self
-            .code
-            .get_or_compile(source, is_module)
-            .ok()
-            .and_then(|bundle| load_bundle_into_vm(&bundle, &mut self.realm.vm).ok());
-        let chunk = match cached {
-            Some(chunk) => chunk,
-            None => self.compile_direct(source, is_module)?,
-        };
+        let chunk = self.compile_direct(source, is_module)?;
         let this = self
             .realm
             .vm
@@ -555,34 +507,6 @@ mod tests {
         let median = samples[25];
         eprintln!("wind realm instantiate median {median} ns");
         assert!(median < 5_000_000, "instantiate median {median} ns");
-    }
-
-    #[test]
-    fn cached_eval_hits_prefetch_and_records_misses() {
-        let mut ctx = WindEvalContext::new().expect("context");
-        let source = "function add(a, b) { return a + b; } add(40, 2);";
-        let url = "https://example.test/app.js";
-        ctx.prefetch_compile_script(url, source, false)
-            .expect("prefetch");
-        assert_eq!(ctx.code_store().misses, 0);
-        ctx.prefetch_compile_script(url, source, false)
-            .expect("repeat prefetch");
-        assert_eq!(ctx.code_store().misses, 0);
-        let value = ctx.eval_script_cached(source, false).expect("cached eval");
-        assert_eq!(value.as_i32(), Some(42));
-        assert_eq!(ctx.code_store().hits, 1);
-        assert_eq!(ctx.code_store().misses, 0);
-        let again = ctx.eval_script_cached(source, false).expect("second eval");
-        assert_eq!(again.as_i32(), Some(42));
-        assert_eq!(ctx.code_store().hits, 2);
-        let miss = ctx.eval_script_cached("1 + 2", false).expect("miss eval");
-        assert_eq!(miss.as_i32(), Some(3));
-        assert_eq!(ctx.code_store().misses, 1);
-        ctx.prefetch_compile_script("https://example.test/mod.js", "export const x = 1;", true)
-            .expect("module prefetch");
-        assert!(ctx
-            .code_store()
-            .contains_key(&CacheKey::for_source("export const x = 1;", true)));
     }
 
     #[test]

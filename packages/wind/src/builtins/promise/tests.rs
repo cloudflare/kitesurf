@@ -24,8 +24,7 @@ impl HostHooks<Vm> for RecordingHost {
 }
 
 pub(super) fn make_realm() -> Realm {
-    let mut realm =
-        Realm::with_options(crate::realm::RealmOptions { proposals: true }).expect("realm");
+    let mut realm = Realm::with_proposals().expect("realm");
     let mut vm = std::mem::take(&mut realm.vm);
     vm.installing_builtins = true;
     crate::builtins::generator::install_iterator_builtins(&mut vm);

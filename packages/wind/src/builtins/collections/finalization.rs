@@ -105,7 +105,7 @@ mod tests {
     }
 
     fn engine() -> Engine {
-        Engine::with_options(crate::realm::RealmOptions { proposals: true }).expect("engine")
+        Engine::with_options(crate::realm::RealmOptions::with_proposals()).expect("engine")
     }
 
     #[test]
@@ -167,7 +167,7 @@ mod tests {
             [errors.join(), proto.cleanupSome.name, proto.cleanupSome.length, \
                 Object.getOwnPropertyNames(registry).length].join('|')";
         let result =
-            crate::eval_fresh_with_options(source, crate::realm::RealmOptions { proposals: true })
+            crate::eval_fresh_with_options(source, crate::realm::RealmOptions::with_proposals())
                 .expect("script");
         assert_eq!(result, "true,true,true,true|cleanupSome|0|0");
     }

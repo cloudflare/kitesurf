@@ -13,7 +13,7 @@ use crate::value::{ChunkId, SymbolId, Value};
 
 use crate::parser::ast::Program;
 use crate::vm::eval_scope::{EvalScope, parse_eval_scope};
-use crate::vm::frame::FRAME_IS_STRICT;
+use crate::vm::frame::{CallFrame, FRAME_IS_STRICT};
 use crate::vm::{call, iter, property, property_cold, upvalue, CallOutcome, ExtOutcome, Vm};
 
 use super::global_declarations;
@@ -287,9 +287,7 @@ pub(crate) fn indirect_eval(
         script: true,
         ..EvalScope::default()
     };
-    let chunk = program
-        .compile_direct_eval(&mut vm.heap, &mut vm.atoms, &mut vm.chunks, &scope, false)
-        .map_err(crate::parser::PError::into_inner)?;
+    let chunk = compile_eval_program(&mut program, vm, &scope, false)?;
     let base = vm.enter_roots();
     let closure = crate::builtins::install::alloc_script_closure(vm, chunk);
     vm.root_temp(closure);
@@ -346,6 +344,77 @@ fn make_eval_closure(
     vm.heap.set_header(object, &patched);
     vm.exit_roots(base);
     Ok(value)
+}
+
+#[inline(never)]
+fn compile_eval_program(
+    program: &mut Program,
+    vm: &mut Vm,
+    eval_scope: &EvalScope,
+    class_init: bool,
+) -> Result<ChunkId, JsError> {
+    program
+        .compile_direct_eval(
+            &mut vm.heap,
+            &mut vm.atoms,
+            &mut vm.chunks,
+            eval_scope,
+            class_init,
+        )
+        .map_err(crate::parser::PError::into_inner)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn prepare_direct_eval(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    frame: CallFrame,
+    frame_index: usize,
+    strict: bool,
+    source: &str,
+    decode_surrogates: bool,
+    args: ExtArgs,
+    source_reg: u8,
+) -> Result<(Value, Value), JsError> {
+    let mut eval_scope = parse_eval_scope(vm, frame.chunk, args.atom_hi16());
+    let new_target = vm.atoms.intern("new.target");
+    let private_names: Vec<String> = eval_scope
+        .bindings
+        .iter()
+        .filter_map(|binding| vm.atoms.resolve(binding.atom))
+        .filter_map(|name| name.strip_prefix("\0#").map(str::to_owned))
+        .collect();
+    let privates = private_names
+        .into_iter()
+        .map(|name| vm.atoms.intern(&name))
+        .collect();
+    let class_init = args.b1() & 1 != 0;
+    eval_scope.super_call = args.b1() & 4 != 0;
+    let rules = crate::parser::EvalRules {
+        allow_super: upvalue::closure_home(vm, frame.closure).is_some(),
+        allow_super_call: eval_scope.super_call,
+        allow_new_target: eval_scope.bindings.iter().any(|b| b.atom == new_target),
+        class_init,
+        privates,
+        decode_surrogates,
+        is_module: false,
+        await_reserved: false,
+        yield_reserved: false,
+        proposals: vm.proposals,
+    };
+    let mut program = crate::parser::parse_direct_eval(source, &mut vm.atoms, strict, rules)?;
+    if eval_scope.script {
+        declare_eval_functions(vm, host, &program)?;
+    }
+    let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init)?;
+    let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
+    let this = vm
+        .regs
+        .get(frame.reg_base as usize)
+        .copied()
+        .unwrap_or(Value::UNDEFINED);
+    Ok((closure, this))
 }
 
 pub(super) fn direct_eval(
@@ -422,48 +491,17 @@ pub(super) fn direct_eval(
     }
     let result = (|| -> Result<Value, JsError> {
         let frame_index = vm.frames.len() - 1;
-        let mut eval_scope = parse_eval_scope(vm, frame.chunk, args.atom_hi16());
-        let new_target = vm.atoms.intern("new.target");
-        let private_names: Vec<String> = eval_scope
-            .bindings
-            .iter()
-            .filter_map(|binding| vm.atoms.resolve(binding.atom))
-            .filter_map(|name| name.strip_prefix("\0#").map(str::to_owned))
-            .collect();
-        let privates = private_names
-            .into_iter()
-            .map(|name| vm.atoms.intern(&name))
-            .collect();
-        let class_init = args.b1() & 1 != 0;
-        eval_scope.super_call = args.b1() & 4 != 0;
-        let rules = crate::parser::EvalRules {
-            allow_super: upvalue::closure_home(vm, frame.closure).is_some(),
-            allow_super_call: eval_scope.super_call,
-            allow_new_target: eval_scope.bindings.iter().any(|b| b.atom == new_target),
-            class_init,
-            privates,
+        let (closure, this) = prepare_direct_eval(
+            vm,
+            host,
+            frame,
+            frame_index,
+            strict,
+            &source,
             decode_surrogates,
-            proposals: vm.proposals,
-        };
-        let mut program = crate::parser::parse_direct_eval(&source, &mut vm.atoms, strict, rules)?;
-        if eval_scope.script {
-            declare_eval_functions(vm, host, &program)?;
-        }
-        let chunk = program
-            .compile_direct_eval(
-                &mut vm.heap,
-                &mut vm.atoms,
-                &mut vm.chunks,
-                &eval_scope,
-                class_init,
-            )
-            .map_err(crate::parser::PError::into_inner)?;
-        let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
-        let this = vm
-            .regs
-            .get(frame.reg_base as usize)
-            .copied()
-            .unwrap_or(Value::UNDEFINED);
+            args,
+            source_reg,
+        )?;
         vm.call_value(closure, this, &[], host)
     })();
     match result {

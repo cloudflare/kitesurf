@@ -615,6 +615,20 @@ fn cross_construct_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Valu
     if let Some(proto_id) = proto_id { set_value_proto(vm, result, proto_id); }
     Ok(result)
 }
+pub(crate) fn test262_options(lazy: bool) -> wind::realm::RealmOptions {
+    let policy = if lazy {
+        wind::compiler::lazy_store::LazyPolicy {
+            min_bytes: 0,
+            force: true,
+        }
+    } else {
+        wind::compiler::lazy_store::LazyPolicy::default()
+    };
+    wind::realm::RealmOptions {
+        proposals: true,
+        lazy: policy,
+    }
+}
 #[rustfmt::skip]
 pub(crate) fn arg(args: &[Value], index: usize) -> Value { args.get(index).copied().unwrap_or(Value::UNDEFINED) }
 #[rustfmt::skip]
@@ -637,8 +651,12 @@ fn report_native(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args:
 }
 #[rustfmt::skip]
 pub(crate) fn eval_script_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str) -> Result<Value, JsError> {
-    let program = parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
-    let chunk = compile_script(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks, false)?;
+    let chunk = if vm.lazy_compilation_enabled() {
+        vm.compile_script_deferred(source, None)?
+    } else {
+        let program = parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
+        compile_script(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks, false)?
+    };
     let index = vm.heap.alloc_closure(ClosureData { chunk: Some(chunk), env: None, upvalues: Vec::new(), home: None });
     let mut header = ObjHeader::new(wind::ObjectKind::Closure); header.proto = vm.intrinsics.function_proto; header.flags |= FLAG_CALLABLE;
     let id = vm.heap.alloc_object(SlabClass::Class0, header); let callee = Value::from_object(id); vm.heap.keep_alive_until_job_end(callee);
