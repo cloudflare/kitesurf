@@ -653,7 +653,7 @@ mod tests {
         let last = vm.chunks.len() as u32;
         for raw in last - 2..=last {
             let id = ChunkId(core::num::NonZeroU32::new(raw).expect("chunk"));
-            assert!(evict_chunk(&mut vm.chunks, id, &store).expect("evict"));
+            assert!(evict_chunk(&mut vm.chunks, &vm.frames, id, &store).expect("evict"));
         }
         vm.reclaim_atoms(0);
         vm.collect_garbage(&mut crate::DefaultHost);

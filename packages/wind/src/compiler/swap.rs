@@ -9,6 +9,7 @@ use crate::compiler::bytecode::*;
 use crate::error::{ErrorKind, JsError};
 use crate::host::CodeStore;
 use crate::value::{ChunkId, Value};
+use crate::vm::CallFrame;
 
 const MAGIC: &[u8; 4] = b"KSJB";
 pub(crate) const SWAP_VERSION: u16 = 2;
@@ -394,16 +395,18 @@ pub fn deserialize_chunk(bytes: &[u8]) -> Result<ChunkBody, JsError> {
     read_body(payload)
 }
 
-/// Evicts a resident chunk into `store` when idle and large enough.
+/// Evicts a resident chunk into `store` when it is large enough and none of `frames` runs it.
+/// Those hold addresses into its code, and they are the only record of what is running.
 pub fn evict_chunk(
     chunks: &mut ChunkArena,
+    frames: &[CallFrame],
     id: ChunkId,
     store: &dyn CodeStore,
 ) -> Result<bool, JsError> {
     let Some(chunk) = chunks.get_mut(id) else {
         return Err(corrupt("unknown chunk id for eviction"));
     };
-    if chunk.active_frames > 0 {
+    if frames.iter().any(|frame| frame.chunk == id) {
         return Ok(false);
     }
     let ChunkStorage::Resident(body) = &chunk.storage else {
@@ -463,7 +466,7 @@ pub fn restore_chunk(
     }
     let body = deserialize_chunk(&bytes)?;
     chunk.storage = ChunkStorage::Resident(Box::new(body));
-    chunk.checked = false;
+    chunk.entry = Entry::default();
     store.release(key32, byte_len as usize);
     Ok(())
 }

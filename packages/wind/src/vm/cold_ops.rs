@@ -13,7 +13,6 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, Value};
 
-use super::frame::FRAME_HAS_COLD;
 use super::{
     decode_extop, exception, iter, ops, property, property_cold, sign_extend_24, upvalue,
     ExtOutcome, OpResult, Vm,
@@ -703,15 +702,7 @@ fn run_ext(
                 Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
-        ExtOp::GetFieldInit => {
-            let closure = vm.frames.last().map(|frame| frame.closure);
-            let Some(init) = closure.and_then(|id| super::super_construct::field_init(vm, id))
-            else {
-                return ExtOutcome::Unhandled;
-            };
-            set_dest(vm, base + usize::from(args.reg0()), init);
-            ExtOutcome::Continue
-        }
+        ExtOp::InitFields => super::super_construct::init_fields(vm, host, instr_pc),
         ExtOp::Yield | ExtOp::YieldStar | ExtOp::Await => {
             let value = read_reg(vm, base, args.b0());
             let dest = base + usize::from(args.reg0());
@@ -750,10 +741,7 @@ fn run_ext(
         | ExtOp::VariableScope => with_env::scope_op(vm, host, base, op, args, instr_pc),
         ExtOp::GetNewTarget => {
             let frame = vm.frames.last().copied();
-            let value = frame
-                .filter(|frame| frame.has_flag(FRAME_HAS_COLD))
-                .and_then(|frame| vm.cold_frames.get(frame.cold_idx as usize))
-                .map_or(Value::UNDEFINED, |cold| cold.new_target);
+            let value = frame.map_or(Value::UNDEFINED, |frame| vm.new_target_of(frame));
             set_dest(vm, base + usize::from(args.reg0()), value);
             ExtOutcome::Continue
         }

@@ -5,18 +5,20 @@
 //! Runs parent constructors in the current interpreter loop. A nested loop for each `super()`
 //! costs more than most constructors do, and it uses up the native stack.
 
-use crate::heap::{FLAG_DYNAMIC_CTOR, ObjHeader, ObjectKind};
-use crate::value::{ChunkId, ObjectId, ShapeId, Value};
+use crate::compiler::bytecode::Entry;
+use crate::heap::{FLAG_DYNAMIC_CTOR, ObjectKind};
+use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::Vm;
 use super::super::call_cold::{BOUND_CHUNK_FLAG, closure_is_constructor};
 use super::super::frame::{
-    CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_STRICT, FRAME_IS_SUPER,
+    CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_SAMPLED, FRAME_IS_SUPER,
     MAX_CALL_DEPTH,
 };
+use super::start::{Place, find, push};
 use super::{
-    instance, CallSite, body_of, caller_top, chunk_layout, closure_chunk, fast_prototype,
-    is_default_derived_ctor, pin_chunk,
+    CallSite, body_of, chunk_is_derived_ctor, closure_chunk, fast_prototype, instance,
+    is_default_derived_ctor,
 };
 
 /// What a constructor starts with. Its arguments are still in the registers of the caller.
@@ -44,13 +46,10 @@ pub(crate) fn push_super(
     };
     let base = frame.reg_base as usize;
     let started = vm.regs.get(base).is_none_or(|this| this.is_object());
-    if started || !frame.has_flag(FRAME_IS_CONSTRUCT) || !frame.has_cold() {
+    if started || !frame.has_flag(FRAME_IS_CONSTRUCT) {
         return false;
     }
-    let cold = vm.cold_frames.get(frame.cold_idx as usize);
-    let Some(new_target) = cold.map(|cold| cold.new_target).filter(|v| v.is_object()) else {
-        return false;
-    };
+    let new_target = vm.new_target_of(frame);
     let header = vm.heap.header(frame.closure);
     let Some(parent) = header.proto else {
         return false;
@@ -109,43 +108,26 @@ fn working_constructor(vm: &Vm, mut callee: ObjectId) -> Option<(ObjectId, Chunk
 }
 
 fn push_constructor(vm: &mut Vm, start: Start) -> bool {
-    let Some(caller) = vm.frames.last().copied() else {
-        return false;
-    };
     let Some((callee, chunk)) = working_constructor(vm, start.parent) else {
-        return false;
-    };
-    let Ok((max_regs, strict, _, _, _, derived)) = chunk_layout(vm, chunk) else {
         return false;
     };
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return false;
     }
-    let instance = if derived {
-        Value::EMPTY
+    let index = vm.heap.header(callee).payload as u32;
+    let Some(target) = find(vm, callee, index, chunk, Entry::RUNS) else {
+        return false;
+    };
+    let (this, sampled) = if chunk_is_derived_ctor(vm, chunk) {
+        (Value::EMPTY, FRAME_IS_SAMPLED)
     } else {
         let owner = start.new_target.as_object();
         let own = owner.and_then(|id| fast_prototype(vm, id, vm.atom_prototype));
         let Some(proto) = own.flatten() else {
             return false;
         };
-        let mut header = ObjHeader::new(ObjectKind::Ordinary);
-        header.shape = ShapeId::EMPTY;
-        header.proto = Some(proto);
-        let class = instance::class_for(vm, Some(proto));
-        Value::from_object(vm.rooted_alloc_object(class, header))
+        instance::create(vm, Some(proto))
     };
-    let base = caller_top(vm, caller);
-    let end = base + max_regs.max(start.argc + 1);
-    if vm.regs.len() < end {
-        vm.regs.resize(end, Value::UNDEFINED);
-    }
-    // An implicit constructor can have more arguments than registers, and they then reach into
-    // the new frame. So they move before the rest of it is cleared.
-    vm.regs
-        .copy_within(start.first..start.first + start.argc, base + 1);
-    vm.regs[base] = instance;
-    vm.regs[base + 1 + start.argc..end].fill(Value::UNDEFINED);
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = start.resume_pc;
     }
@@ -153,19 +135,17 @@ fn push_constructor(vm: &mut Vm, start: Start) -> bool {
     let mut cold = CallFrameCold::new();
     cold.new_target = start.new_target;
     vm.cold_frames.push(cold);
-    pin_chunk(vm, chunk);
-    let strict = if strict { FRAME_IS_STRICT } else { 0 };
-    vm.frames.push(CallFrame {
-        chunk,
-        closure: callee,
-        pc: 0,
-        reg_base: base as u32,
+    let base = vm.register_top();
+    let place = Place {
         ret_dst: start.dest,
-        argc: start.argc as u16,
-        flags: FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | strict | start.flags,
+        flags: FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | sampled | start.flags,
         cold_idx,
-    });
-    vm.active_frames = vm.active_frames.saturating_add(1);
+        ..Place::new(base, start.argc)
+    };
+    push(vm, &target, place);
+    vm.regs[base] = this;
+    vm.regs
+        .copy_within(start.first..start.first + start.argc, base + 1);
     true
 }
 

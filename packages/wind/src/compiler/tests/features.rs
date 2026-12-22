@@ -17,7 +17,8 @@ use crate::compiler::tests::compile_source;
 use crate::error::ErrorKind;
 use crate::host::CodeStore;
 use crate::parser::parse_script;
-use crate::value::Value;
+use crate::value::{ObjectId, Value};
+use crate::vm::CallFrame;
 
 fn compile_chunks(source: &str) -> (ChunkArena, AtomTable) {
     let (chunks, atoms, _) = compile_source(source).expect("compile");
@@ -738,7 +739,7 @@ fn swap_preserves_heap_constants_across_collection() {
         consts: vec![Value::from_string(text), Value::from_bigint(integer)],
         ..ChunkBody::default()
     });
-    assert!(evict_chunk(&mut vm.chunks, id, &store).expect("evict"));
+    assert!(evict_chunk(&mut vm.chunks, &[], id, &store).expect("evict"));
     vm.collect_garbage(&mut crate::DefaultHost);
     restore_chunk(&mut vm.chunks, id, &store).expect("restore");
     assert_eq!(vm.heap.bigint(integer), Some(&123.into()));
@@ -762,7 +763,7 @@ fn swap_preserves_atom_ids_until_restore() {
         ics: vec![InlineCache::new(property)],
         ..ChunkBody::default()
     });
-    assert!(evict_chunk(&mut vm.chunks, id, &store).expect("evict"));
+    assert!(evict_chunk(&mut vm.chunks, &[], id, &store).expect("evict"));
     vm.reclaim_atoms(0);
     assert_eq!(vm.atoms.resolve(unused), None);
     restore_chunk(&mut vm.chunks, id, &store).expect("restore");
@@ -776,15 +777,23 @@ fn swap_evict_restore_pin_guard_and_corruption_error() {
     let (mut chunks, _, id) =
         compile_source("function f(a) { let x = a + 1; return x * 2; } f(3);").expect("compile");
     let store = MemStore::new(1);
-    if let Some(chunk) = chunks.get_mut(id) {
-        chunk.active_frames = 1;
-    }
-    assert!(!evict_chunk(&mut chunks, id, &store).expect("pinned evict"));
+    let running = CallFrame {
+        chunk: id,
+        closure: ObjectId::from_raw(1).expect("object"),
+        pc: 0,
+        reg_base: 0,
+        ret_dst: 0,
+        argc: 0,
+        flags: 0,
+        cold_idx: u16::MAX,
+        reg_end: 1,
+        upvals_len: 0,
+        upvals: 0,
+        body: 0,
+    };
+    assert!(!evict_chunk(&mut chunks, &[running], id, &store).expect("pinned evict"));
     assert_eq!(*store.puts.borrow(), 0);
-    if let Some(chunk) = chunks.get_mut(id) {
-        chunk.active_frames = 0;
-    }
-    assert!(evict_chunk(&mut chunks, id, &store).expect("evict"));
+    assert!(evict_chunk(&mut chunks, &[], id, &store).expect("evict"));
     assert!(*store.puts.borrow() >= 1);
     assert!(chunks.get(id).and_then(|c| c.as_resident()).is_none());
     restore_chunk(&mut chunks, id, &store).expect("restore");
@@ -793,24 +802,43 @@ fn swap_evict_restore_pin_guard_and_corruption_error() {
     restore_chunk(&mut chunks, id, &store).expect("resident restore is no-op");
 
     let small = MemStore::new(usize::MAX);
-    assert!(!evict_chunk(&mut chunks, id, &small).expect("below min_bytes"));
+    assert!(!evict_chunk(&mut chunks, &[], id, &small).expect("below min_bytes"));
     assert_eq!(*small.puts.borrow(), 0);
 
     let missing = MemStore::new(1);
-    assert!(evict_chunk(&mut chunks, id, &missing).expect("evict2"));
+    assert!(evict_chunk(&mut chunks, &[], id, &missing).expect("evict2"));
     missing.entries.borrow_mut().clear();
     let err = restore_chunk(&mut chunks, id, &missing).expect_err("missing bytes");
     assert_eq!(err.kind, ErrorKind::InternalError);
 
     restore_chunk(&mut chunks, id, &store).expect("restore from original store");
     let corrupt = MemStore::new(1);
-    assert!(evict_chunk(&mut chunks, id, &corrupt).expect("evict3"));
+    assert!(evict_chunk(&mut chunks, &[], id, &corrupt).expect("evict3"));
     if let Some(Some(bytes)) = corrupt.entries.borrow_mut().first_mut() {
         let last = bytes.len() - 1;
         bytes[last] ^= 0xFF;
     }
     let err = restore_chunk(&mut chunks, id, &corrupt).expect_err("corrupt bytes");
     assert_eq!(err.kind, ErrorKind::InternalError);
+}
+
+#[test]
+fn code_that_comes_back_can_be_called_again() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let source = "function f(a) { return a + 1 } var g = () => f(2); g() + g()";
+    assert_eq!(engine.eval_script(source).expect("calls"), "6");
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.intern("f");
+    let closure = vm.global_binding(atom).expect("f").value.as_object();
+    let index = vm.heap.header(closure.expect("function")).payload as u32;
+    let chunk = vm.heap.closures.get_raw(index).expect("data").chunk;
+    let id = chunk.expect("chunk");
+    let store = MemStore::new(1);
+    assert!(evict_chunk(&mut vm.chunks, &vm.frames, id, &store).expect("evict"));
+    let error = engine.eval_script("g()").expect_err("evicted code");
+    assert_eq!(error.message, "chunk is not resident");
+    restore_chunk(&mut engine.realm_mut().vm.chunks, id, &store).expect("restore");
+    assert_eq!(engine.eval_script("g() + g()").expect("restored"), "6");
 }
 
 #[test]

@@ -303,10 +303,9 @@ impl SinglePass<'_> {
                 let base = self.reuse_dst_window()?;
                 let this = self.alloc_temp()?;
                 self.load_to(other, base, span)?;
-                self.emit_undefined(this, span);
                 let argc = self.parse_args_window(this)?;
                 let full = Span::new(span.start, self.cur.end);
-                self.emit_abc(Opcode::Call, base, argc, 0, full);
+                self.emit_abc(Opcode::Call, base, argc, NO_RECEIVER, full);
                 Ok(Ev::Temp(base))
             }
         }

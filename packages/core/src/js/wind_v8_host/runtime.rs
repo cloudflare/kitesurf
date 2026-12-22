@@ -762,7 +762,7 @@ fn pressure_round() -> usize {
             let Some(raw) = NonZeroU32::new(index as u32) else {
                 break;
             };
-            let _ = evict_chunk(&mut vm.chunks, ChunkId::new(raw), store);
+            let _ = evict_chunk(&mut vm.chunks, &vm.frames, ChunkId::new(raw), store);
         }
         SwapStore::flush(store);
         0

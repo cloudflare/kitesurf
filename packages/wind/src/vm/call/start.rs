@@ -1,0 +1,382 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! The steps that every call has in common: finding the code, making room for the registers
+//! and pushing the frame. Each keeps the number of memory accesses per call low.
+
+use core::num::NonZeroU32;
+
+use crate::compiler::bytecode::Entry;
+use crate::heap::{FLAG_CTOR, ObjectKind};
+use crate::value::{ChunkId, ObjectId, Value};
+
+use super::super::Vm;
+use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_STRICT};
+
+/// Registers added at once when the stack of registers is full. All but one of many calls then
+/// have to compare two numbers and nothing else.
+const ROOM: usize = 1024;
+
+/// A function that can run, in the way its frame remembers it.
+#[derive(Clone, Copy)]
+pub(super) struct Target {
+    pub(super) chunk: ChunkId,
+    pub(super) closure: ObjectId,
+    pub(super) entry: Entry,
+    body: usize,
+    upvals: usize,
+    upvals_len: u32,
+}
+
+/// Where a frame starts and what its caller wants from it.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    pub(crate) base: usize,
+    pub(crate) argc: usize,
+    pub(crate) pc: u32,
+    pub(crate) ret_dst: u16,
+    pub(crate) flags: u16,
+    pub(crate) cold_idx: u16,
+}
+
+impl Place {
+    #[inline(always)]
+    pub(crate) const fn new(base: usize, argc: usize) -> Self {
+        Self {
+            base,
+            argc,
+            pc: 0,
+            ret_dst: 0,
+            flags: 0,
+            cold_idx: u16::MAX,
+        }
+    }
+}
+
+/// A closure names its code next to the index of its data. Calls of functions that capture
+/// nothing can then leave the data alone, which is one more dependent read.
+pub(crate) fn closure_payload(index: u32, chunk: Option<ChunkId>) -> u64 {
+    let chunk = chunk.map_or(0, |chunk| chunk.0.get());
+    u64::from(index) | (u64::from(chunk) << 32)
+}
+
+/// Returns the index of the data, the code and the header flags of a closure.
+#[inline(always)]
+pub(super) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, u16)> {
+    let &[payload, word] = vm.heap.cells.get(callee.raw() as usize + 1)?;
+    if (word >> 16) & 0xFF != ObjectKind::Closure as u64 {
+        return None;
+    }
+    let index = payload as u32;
+    let chunk = match NonZeroU32::new((payload >> 32) as u32) {
+        Some(raw) => ChunkId::new(raw),
+        None => unnamed_chunk(vm, index)?,
+    };
+    Some((index, chunk, word as u16))
+}
+
+/// Built-ins that create a closure themselves do not all name its code.
+#[cold]
+fn unnamed_chunk(vm: &Vm, index: u32) -> Option<ChunkId> {
+    vm.heap.closures.get_raw(index)?.chunk
+}
+
+/// Looks up what a frame needs. `flags` are those of `Entry`, one of which the code must have,
+/// and `index` is where the closure has its data.
+#[inline(always)]
+pub(super) fn find(
+    vm: &mut Vm,
+    closure: ObjectId,
+    index: u32,
+    chunk: ChunkId,
+    flags: u64,
+) -> Option<Target> {
+    let (entry, body) = vm.chunks.get_mut(chunk)?.enter(flags)?;
+    let body = core::ptr::from_ref(body).expose_provenance();
+    let (mut upvals, mut upvals_len) = (0, 0);
+    if entry.has(Entry::CAPTURES) {
+        let captured = &vm.heap.closures.get_raw(index)?.upvalues;
+        upvals = captured.as_ptr().expose_provenance();
+        upvals_len = captured.len() as u32;
+    }
+    Some(Target {
+        chunk,
+        closure,
+        entry,
+        body,
+        upvals,
+        upvals_len,
+    })
+}
+
+/// Finds a function whose call needs a frame and nothing else. Classes, generators, async
+/// functions, bound functions and everything that is not a closure do more, or throw.
+#[inline(always)]
+pub(super) fn find_plain(vm: &mut Vm, callee: ObjectId) -> Option<Target> {
+    let (index, chunk, marks) = closure_parts(vm, callee)?;
+    if marks & FLAG_CTOR != 0 {
+        return None;
+    }
+    find(vm, callee, index, chunk, Entry::CALLS)
+}
+
+/// Pushes the frame of `target`. The arguments may already be in their registers, or follow
+/// before anything can allocate.
+#[inline(always)]
+pub(super) fn push(vm: &mut Vm, target: &Target, place: Place) -> CallFrame {
+    let frame = prepare(vm, target, place);
+    vm.frames.push(frame);
+    frame
+}
+
+/// Makes room for the registers of `target` and gives every parameter a value. Only arguments
+/// that were passed may be in place already.
+#[inline(always)]
+fn prepare(vm: &mut Vm, target: &Target, place: Place) -> CallFrame {
+    let entry = target.entry;
+    let first_free = place.base + 1 + place.argc;
+    let first_local = place.base + 1 + entry.parameters();
+    let end = first_free.max(place.base + entry.registers());
+    make_room(vm, end);
+    if first_free < first_local {
+        clear(vm, first_free, first_local);
+    }
+    #[cfg(test)]
+    leave_garbage(vm, first_free.max(first_local), end);
+    let strict = if entry.has(Entry::STRICT) {
+        FRAME_IS_STRICT
+    } else {
+        0
+    };
+    CallFrame {
+        chunk: target.chunk,
+        closure: target.closure,
+        pc: place.pc,
+        reg_base: place.base as u32,
+        ret_dst: place.ret_dst,
+        argc: place.argc.min(usize::from(u16::MAX)) as u16,
+        flags: place.flags | strict,
+        cold_idx: place.cold_idx,
+        reg_end: end as u32,
+        upvals_len: target.upvals_len,
+        upvals: target.upvals,
+        body: target.body,
+    }
+}
+
+#[inline(always)]
+fn make_room(vm: &mut Vm, end: usize) {
+    // Stress builds collect in every allocation, where the heap does not know the registers.
+    // What such a collection freed must be gone before anything gets registers again.
+    #[cfg(feature = "gc_zeal")]
+    vm.drop_unused_registers();
+    if end > vm.regs.len() {
+        grow(vm, end);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn grow(vm: &mut Vm, end: usize) {
+    vm.regs.resize(end + ROOM, Value::UNDEFINED);
+}
+
+/// A stub has parameters but no registers for them, so they can lie outside of the stack. Its
+/// function clears them again when it starts over, before anything reads them.
+#[inline(never)]
+fn clear(vm: &mut Vm, from: usize, to: usize) {
+    if let Some(missing) = vm.regs.get_mut(from..to) {
+        missing.fill(Value::UNDEFINED);
+    }
+}
+
+/// Only missing arguments are cleared, as the compilers write every other register before they
+/// read it. A test that depends on more than that fails here, and not by chance on some page.
+#[cfg(test)]
+fn leave_garbage(vm: &mut Vm, from: usize, to: usize) {
+    if let Some(unwritten) = vm.regs.get_mut(from..to) {
+        unwritten.fill(Value::from_i32(-559_038_737));
+    }
+}
+
+/// Pushes a frame for code that need not be the closure's own, as with the parameters of a
+/// generator. Code that is not loaded gets a frame too, and running that reports the error.
+pub(crate) fn push_frame(vm: &mut Vm, chunk: ChunkId, closure: ObjectId, place: Place) {
+    let target = find_any(vm, chunk, closure);
+    push(vm, &target, place);
+}
+
+/// Starts the running function over after its stub was replaced. The frame of the stub stays
+/// until the new one is complete, as nothing else keeps the arguments alive.
+pub(crate) fn restart_frame(vm: &mut Vm) {
+    let Some(stub) = vm.frames.last().copied() else {
+        return;
+    };
+    let target = find_any(vm, stub.chunk, stub.closure);
+    let place = Place {
+        ret_dst: stub.ret_dst,
+        flags: stub.flags,
+        cold_idx: stub.cold_idx,
+        ..Place::new(stub.reg_base as usize, usize::from(stub.argc))
+    };
+    let frame = prepare(vm, &target, place);
+    if let Some(running) = vm.frames.last_mut() {
+        *running = frame;
+    }
+}
+
+fn find_any(vm: &mut Vm, chunk: ChunkId, closure: ObjectId) -> Target {
+    let index = vm.heap.header(closure).payload as u32;
+    find(vm, closure, index, chunk, Entry::RUNS).unwrap_or(Target {
+        chunk,
+        closure,
+        entry: Entry::default(),
+        body: 0,
+        upvals: 0,
+        upvals_len: 0,
+    })
+}
+
+impl Vm {
+    /// The first register above the running function. Whatever is there is left over, and a
+    /// call that cannot use the call window of its caller starts there.
+    #[inline]
+    pub(crate) fn register_top(&self) -> usize {
+        self.frames.last().map_or(0, |frame| frame.reg_end as usize)
+    }
+
+    /// The registers of all running functions. Functions that have returned leave their values
+    /// above them, and those need not be alive any more.
+    pub(crate) fn live_registers(&self) -> &[Value] {
+        let ends = self.frames.iter().map(|frame| frame.reg_end as usize);
+        let end = ends.max().unwrap_or(0);
+        self.regs.get(..end).unwrap_or(&self.regs)
+    }
+
+    /// Forgets what is above the registers of all running functions. Every collection must do
+    /// this before it frees anything, because the next call starts with whatever is there.
+    pub fn drop_unused_registers(&mut self) {
+        let live = self.live_registers().len();
+        self.regs.truncate(live);
+    }
+
+    /// Gives the running function the registers up to `end`. Whoever gets arguments there may
+    /// call back or collect garbage before using them, and both spare what belongs to a frame.
+    pub(crate) fn claim_registers(&mut self, end: usize) {
+        make_room(self, end);
+        if let Some(frame) = self.frames.last_mut() {
+            frame.reg_end = frame.reg_end.max(end as u32);
+        }
+    }
+
+    /// `new.target` in `frame`. It is the function itself unless `super()` or a built-in called
+    /// the constructor, and only then is there a record of it.
+    pub(crate) fn new_target_of(&self, frame: CallFrame) -> Value {
+        if !frame.has_flag(FRAME_IS_CONSTRUCT) {
+            return Value::UNDEFINED;
+        }
+        let recorded = self
+            .cold_frames
+            .get(frame.cold_idx as usize)
+            .filter(|cold| frame.has_cold() && !cold.new_target.is_undefined());
+        recorded.map_or(Value::from_object(frame.closure), |cold| cold.new_target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{DefaultHost, Engine, eval_fresh};
+
+    fn check(cases: &[(&str, &str)]) {
+        for (source, expected) in cases {
+            let actual = eval_fresh(source).unwrap_or_else(|error| error.to_string());
+            assert_eq!(actual, *expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn missing_arguments_are_undefined_after_other_calls() {
+        check(&[
+            (
+                "function fill(a, b, c, d) { return [a, b, c, d].join() }
+                 function read(a, b, c) { return [a, b, c].map(String).join() }
+                 const seen = [];
+                 for (let i = 0; i < 3; i++) { fill(1, 2, 3, 4); seen.push(read(), read(i), read(i, i)) }
+                 seen.slice(6).join('|')",
+                "undefined,undefined,undefined|2,undefined,undefined|2,2,undefined",
+            ),
+            (
+                "class P { constructor(x, y) { this.x = x; this.y = y } }
+                 class Q extends P { constructor(x, y) { super(x); this.z = y } }
+                 const all = []; for (let i = 0; i < 3; i++) { new P(7, 8); all.push(new P(i), new Q(i)) }
+                 all.slice(4).map((o) => [o.x, o.y, o.z].map(String).join()).join('|')",
+                "2,undefined,undefined|2,undefined,undefined",
+            ),
+            (
+                "const o = { set x(v) { let w; this.v = [v, w].map(String).join() }, get x() { let u; return this.v + u } };
+                 for (let i = 0; i < 4; i++) o.x = i; o.x",
+                "3,undefinedundefined",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn extra_arguments_survive_until_they_are_collected() {
+        check(&[
+            (
+                "const o = { get g() { const a = 1, b = 2, c = 3; return a + b + c } };
+                 function f(a = o.g + o.g, ...rest) { return [a, ...rest].join() }
+                 for (let i = 0; i < 3; i++) f(undefined, 1);
+                 f(undefined, 1, 2, 3, 4, 5, 6, 7, 8, 9)",
+                "12,1,2,3,4,5,6,7,8,9",
+            ),
+            (
+                "class A { constructor(...a) { this.a = a.join('') } }
+                 class B extends A { f = 7 }
+                 const b = new B(1, 2, 3, 4, 5, 6, 7, 8, 9); b.a + b.f",
+                "1234567897",
+            ),
+        ]);
+    }
+
+    /// `apply` can bring more arguments than the caller has registers. A native function that
+    /// calls back then runs above them, and they have to stay alive.
+    #[test]
+    fn applied_arguments_stay_alive_while_a_native_function_runs() {
+        check(&[(
+            "const parts = () => Array.from({ length: 60 }, (_, i) => ({ toString: () => 'p' + i }));
+             const joined = (list) => String.prototype.concat.apply('', list);
+             let text; for (let i = 0; i < 3; i++) text = joined(parts());
+             [text.length, text.slice(0, 6), text.slice(-6)].join()",
+            "170,p0p1p2,p58p59",
+        )]);
+    }
+
+    #[test]
+    fn a_collection_drops_the_registers_that_nothing_uses() {
+        let mut engine = Engine::new().expect("engine");
+        let source =
+            "function deep(n) { const own = { n }; return n ? deep(n - 1) + own.n : 0 } deep(500)";
+        assert_eq!(engine.eval_script(source).expect("recursion"), "125250");
+        let vm = &mut engine.realm_mut().vm;
+        assert!(vm.live_registers().is_empty() && !vm.regs.is_empty());
+        vm.collect_garbage(&mut DefaultHost);
+        assert!(vm.regs.is_empty());
+        assert_eq!(engine.eval_script(source).expect("again"), "125250");
+    }
+
+    #[test]
+    fn new_target_needs_no_record_for_a_plain_constructor() {
+        check(&[(
+            "function F() { this.t = new.target; const later = () => new.target; this.u = later() }
+             class A { constructor() { this.t = new.target } } class B extends A { constructor() { super(); this.u = new.target } }
+             function G() {} function plain() { return new.target }
+             function H() { try { throw 1 } catch { } finally { this.t = new.target } }
+             const f = new F, a = new A, b = new B, r = Reflect.construct(F, [], G);
+             [f.t === F, f.u === F, a.t === A, b.t === B, b.u === B, r.t === G, r.u === G,
+              Object.getPrototypeOf(r) === G.prototype, plain(), plain.call(f), new H().t === H].join()",
+            "true,true,true,true,true,true,true,true,,,true",
+        )]);
+    }
+}
