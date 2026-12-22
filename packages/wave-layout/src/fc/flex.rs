@@ -389,6 +389,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             } else if is_row {
                 let mut cs = item_child_space(ctx, &cfg, item.box_id, item.target, 0.0, false);
                 cs.abs_block_y = base_abs;
+                apply_cross_percentages(ctx, &cfg, item, &mut cs);
                 if stretchable {
                     deferred_stretch = true;
                     let cross_border = probe_border_height(ctx, item.box_id, &cs);
@@ -850,6 +851,30 @@ mod helpers {
             _ => stretched.or(container_block),
         };
         space.definite_block = stretched.is_some() && item.writing_mode.is_vertical() == vertical;
+    }
+
+    /// Let an item of unknown cross size resolve its own percentages against the row. A table only
+    /// does so where they make it taller: no height or limit makes it smaller than its content.
+    pub(super) fn apply_cross_percentages(ctx: &mut Ctx<'_>, cfg: &Cfg<'_>, item: &mut Item, cs: &mut ConstraintSpace) {
+        let boxes = ctx.boxes;
+        let Some(node) = boxes.get(item.box_id) else { return };
+        let style = boxes.style_by_id(node.style_id);
+        let (size, min, max) = if cfg.style.writing_mode.is_vertical() {
+            (style.width, style.min_width, style.max_width)
+        } else {
+            (style.height, style.min_height, style.max_height)
+        };
+        if cfg.content_block.is_none() || ![size, min, max].iter().any(|value| value.has_percentage()) { return; }
+        match node.kind {
+            BoxKind::Grid | BoxKind::Flex => cs.pct_block = cfg.content_block,
+            BoxKind::Table | BoxKind::AnonymousTableWrapper => {
+                let content = (probe_border_height(ctx, item.box_id, cs) - item.cross_pb).max(0.0);
+                let own = resolve_box(size, cfg.content_block, item.cross_pb, style.box_sizing).unwrap_or(content);
+                if clamp_size(own, item.min_cross, item.max_cross) > content { cs.pct_block = cfg.content_block; }
+                item.min_cross = item.min_cross.max(content);
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn column_content_height(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, cross_pre: f32, running_col_y: f32, main_pb: f32) -> f32 {

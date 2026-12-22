@@ -2742,6 +2742,62 @@ mod tests {
         check(column, shrunk, [510.0, 380.0, 190.0]);
     }
 
+    /// The width and height of `#item`, which does not stretch in its flex container, followed by
+    /// those of `#child`, a block in it. The container is 100px wide.
+    fn unstretched_item_sizes(container: &str, item: &str, child: &str) -> [f32; 4] {
+        let (doc, engine) = layout_html(&format!(
+            "<!doctype html><html><head><style>body{{margin:0}} #flex{{display:flex;width:100px;\
+             {container}}} #item{{align-self:start;{item}}} #child{{{child}}}</style></head><body>\
+             <div id='flex'><div id='item'><div id='child'></div></div></div></body></html>"
+        ));
+        let [item, child] = ["item", "child"].map(|id| rect_of(&doc, &engine, id));
+        [item.width, item.height, child.width, child.height]
+    }
+
+    #[test]
+    fn a_minimum_height_of_an_unstretched_item_stretches_the_content_of_grids_and_rows() {
+        let sizes = |display: &str, style: &str| {
+            let item = format!("display:{display};width:20px;{style}");
+            unstretched_item_sizes("height:200px", &item, "")
+        };
+        let filled = [20.0, 100.0, 20.0, 100.0];
+        assert_eq!(sizes("grid", "min-height:50%"), filled);
+        assert_eq!(sizes("grid", "min-height:100px"), filled);
+        let stretched = [20.0, 200.0, 20.0, 200.0];
+        let stretch = "min-height:50%;align-self:stretch";
+        assert_eq!(sizes("grid", stretch), stretched);
+        assert_eq!(sizes("flex", "min-height:50%"), [20.0, 100.0, 0.0, 100.0]);
+    }
+
+    #[test]
+    fn a_table_that_is_a_flex_item_resolves_percentage_heights_against_the_container() {
+        let small = "width:20px;height:10px";
+        let sizes = |container: &str, style: &str, child: &str| {
+            unstretched_item_sizes(container, &format!("display:table;{style}"), child)
+        };
+        let row = "height:200px";
+        let half = [20.0, 100.0, 20.0, 10.0];
+        assert_eq!(sizes(row, "height:50%", small), half);
+        assert_eq!(sizes(row, "min-height:50%", small), half);
+        assert_eq!(sizes(row, "height:50%", ""), [0.0, 100.0, 0.0, 0.0]);
+        assert_eq!(sizes("", "height:50%", small), [20.0, 10.0, 20.0, 10.0]);
+        let stretched = [20.0, 200.0, 20.0, 10.0];
+        assert_eq!(sizes(row, "align-self:stretch", small), stretched);
+        let column = "height:200px;flex-direction:column";
+        assert_eq!(sizes(column, "height:50%", small), half);
+    }
+
+    #[test]
+    fn a_table_that_is_a_flex_item_is_at_least_as_tall_as_its_content() {
+        let sizes =
+            |style: &str| unstretched_item_sizes("height:200px", style, "width:20px;height:300px");
+        let content = [20.0, 300.0, 20.0, 300.0];
+        assert_eq!(sizes("display:table;max-height:50%"), content);
+        assert_eq!(sizes("display:table;height:50%"), content);
+        let limited = [20.0, 100.0, 20.0, 300.0];
+        assert_eq!(sizes("display:block;max-height:50%"), limited);
+    }
+
     /// The widths of `#item`, a flex container, and of `#child`, which grows to fill it. `body` may
     /// put them in `#outer`, a flex container that is 300px wide.
     fn flex_item_widths(body: &str) -> [f32; 2] {
