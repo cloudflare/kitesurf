@@ -112,7 +112,7 @@ pub fn run_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Job) -> R<()> {
         // Loops check this at their back edge. Code that only chains jobs has no loop, and
         // would otherwise never collect what the finished jobs left behind.
         if vm.heap.live_bytes() >= vm.heap.gc_threshold() {
-            vm.collect_garbage(host);
+            vm.collect_due(host);
         }
         match job.0 {
             Kind::Callback(callback) => run_callback(vm, host, callback),

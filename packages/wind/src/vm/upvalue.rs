@@ -19,9 +19,6 @@ use super::call::closure_payload;
 use super::property_cold::{atom_index, closure_has_prototype};
 
 const CLOSED_SLOT: u32 = u32::MAX;
-/// The word of an object that `ObjHeader::payload` is stored in. Writing only that word saves
-/// decoding and encoding the header of a new closure once more.
-pub(super) const PAYLOAD_WORD: u32 = 2;
 
 /// One open upvalue cell pointing at a live register slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,11 +329,8 @@ pub(crate) fn create_closure(
         upvalues,
         home,
     });
-    vm.heap.set_word(
-        object.raw(),
-        PAYLOAD_WORD,
-        closure_payload(index, Some(chunk)),
-    );
+    vm.heap
+        .set_payload(object, closure_payload(index, Some(chunk)));
     Ok(object)
 }
 
