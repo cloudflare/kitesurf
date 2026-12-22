@@ -99,6 +99,11 @@ impl StringPool {
             .map_or(0, |span| span.len as usize)
     }
 
+    /// The text of `id` as the name of a property, which keeps lone surrogates.
+    pub(crate) fn name(&self, id: StrId) -> String {
+        crate::names::from_units(self.units(id))
+    }
+
     /// Converts `id` to a Rust string, replacing lone surrogates lossily.
     pub fn to_lossy_string(&self, id: StrId) -> String {
         String::from_utf16_lossy(self.units(id))

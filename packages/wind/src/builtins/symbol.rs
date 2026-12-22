@@ -153,8 +153,7 @@ fn symbol_for(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
         let key_id = to_str(vm, host, arg(args, 0))?;
         let key_value = Value::from_string(key_id);
         vm.root_temp(key_value);
-        let text = vm.heap.strings.to_rust_string_lossy(key_id);
-        let atom = vm.atoms.intern(&text);
+        let atom = crate::vm::ops::string_to_atom(vm, key_id);
         let registry = registry_object(vm)
             .ok_or_else(|| err(ErrorKind::InternalError, "missing symbol registry"))?;
         let registry_value = Value::from_object(registry);
@@ -205,7 +204,7 @@ fn symbol_key_for(
 
 /// Looks up or creates a global symbol in the realm's `Symbol.for` registry.
 pub fn symbol_for_key(vm: &mut Vm, key: &str) -> SymbolId {
-    let key_atom = vm.atoms.intern(key);
+    let key_atom = vm.atoms.intern(&crate::names::from_text(key));
     let Some(registry) = registry_object(vm) else {
         let desc = vm.heap.strings.intern_str(key);
         return vm.heap.alloc_symbol(Some(desc), true);

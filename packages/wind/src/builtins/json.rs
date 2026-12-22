@@ -235,7 +235,7 @@ fn source_for<'a>(
 ) -> Option<&'a str> {
     let holder_id = holder.as_object()?;
     let name_id = name.as_string()?;
-    let key = vm.heap.strings.to_rust_string_lossy(name_id);
+    let key = vm.heap.strings.name_text(name_id);
     let entry = sources.find(holder_id, &key)?;
     if crate::builtins::proxy::same_value(vm, entry.value, value) {
         Some(entry.source.as_str())
@@ -309,7 +309,7 @@ fn internalize(
     let context = Value::from_object(context_id);
     vm.root_temp(context);
     if let Some(source) = source_for(vm, holder, name, value, sources) {
-        let source_value = sval(vm, source);
+        let source_value = Value::from_string(vm.heap.strings.intern_name(source));
         vm.root_temp(source_value);
         let atom = vm.atoms.intern("source");
         let _ = define_data(vm, context_id, atom, source_value, PropertyFlags::DEFAULT)?;
@@ -324,7 +324,8 @@ fn parse_native(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let text = to_text(vm, host, arg(args, 0))?;
+    let text = to_str(vm, host, arg(args, 0))?;
+    let text = vm.heap.strings.name_text(text);
     let reviver = arg(args, 1);
     with_roots(vm, |vm| {
         vm.root_temp(reviver);

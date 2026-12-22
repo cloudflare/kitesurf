@@ -152,7 +152,7 @@ fn prepare_module(
         (ModuleSource::Json(text), _) => {
             let base = vm.enter_roots();
             let parsed = json_parse_into_heap(
-                &text,
+                &crate::names::from_text(&text),
                 &mut vm.heap,
                 &mut vm.atoms,
                 intrinsics.object_proto,

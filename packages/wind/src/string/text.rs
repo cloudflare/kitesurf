@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
+use crate::names;
 use crate::value::StringId;
 
 use super::{Pending, StringArena, StringKind};
@@ -120,6 +121,22 @@ impl StringArena {
             Some(text) => read(text),
             None => read(&self.to_rust_string_lossy(id)),
         }
+    }
+
+    /// The text of the string as the name of a property, which keeps lone surrogates.
+    pub(crate) fn name_text(&self, id: StringId) -> String {
+        if self.is_ascii(id) {
+            return self.to_rust_string_lossy(id);
+        }
+        names::from_units(&self.code_units(id))
+    }
+
+    /// The string that has the characters of a name.
+    pub(crate) fn intern_name(&mut self, name: &str) -> StringId {
+        if names::has_stand_in(name) {
+            return self.intern_utf16(&names::to_units(name));
+        }
+        self.intern_str(name)
     }
 
     /// Returns the string as ASCII text when no copy is needed for that. Other Latin-1 text
