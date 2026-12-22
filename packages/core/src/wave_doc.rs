@@ -1170,6 +1170,7 @@ impl WaveDoc {
                 .layout
                 .restyle(&mut self.dom, &self.text, &restyled.faded)
         {
+            self.lay_out_fields();
             self.reveal_caret();
             return;
         }
@@ -1183,7 +1184,18 @@ impl WaveDoc {
         self.note_generated_text();
         self.replaced_layout_dirty = false;
         self.seen_scroll = self.layout.scroll().clone();
+        self.lay_out_fields();
         self.reveal_caret();
+    }
+
+    /// Lay out what the user or a script put into text fields. Their boxes stay, so a letter costs
+    /// no layout of the page, and only the fields are drawn again.
+    fn lay_out_fields(&mut self) {
+        let (dom, text) = (&mut self.dom, &mut self.text);
+        let changed = self.layout.lay_out_changed_fields(dom, text);
+        if !changed.is_empty() {
+            self.repaint_fields(changed);
+        }
     }
 
     fn reveal_caret(&mut self) {
@@ -1192,7 +1204,7 @@ impl WaveDoc {
         let Some(field) = field.filter(|_| field == focused) else {
             return;
         };
-        if self.layout.reveal_caret(&self.dom, field) {
+        if self.layout.reveal_caret(&self.dom, &mut self.text, field) {
             self.repaint_scrolled_field(field);
         }
     }
@@ -1201,8 +1213,12 @@ impl WaveDoc {
     /// would hide the nodes that a new focus restyles in the same frame.
     pub(crate) fn repaint_scrolled_field(&mut self, field: NodeId) {
         self.seen_scroll = self.layout.scroll().clone();
-        self.last_resolve_changed_nodes.extend(vec![field]);
-        self.last_resolve_paint_nodes.extend(vec![field]);
+        self.repaint_fields(vec![field]);
+    }
+
+    fn repaint_fields(&mut self, fields: Vec<NodeId>) {
+        self.last_resolve_changed_nodes.extend(fields.clone());
+        self.last_resolve_paint_nodes.extend(fields);
         self.pending_summary_damage.insert(Damage::PAINT);
         self.dom.mark_damage(Damage::PAINT);
     }
@@ -2904,7 +2920,7 @@ impl WaveDoc {
         // Pages have few marker images, so asking for each of them costs less than a mark.
         let mut markers_changed = false;
         for url in &self.marker_image_urls {
-            if let Some(image) = self.image_cache.get(url) {
+            if let Some(image) = self.image_cache.get(url.as_str()) {
                 markers_changed |= self.dom.set_marker_image_size(url, image.natural_size());
             }
         }
@@ -3119,6 +3135,7 @@ impl WaveDoc {
         clip: PhysicalRect,
         omit_bg: bool,
     ) {
+        self.layout.shape_visible_fields(&self.dom, &mut self.text);
         let viewport = self.dom.viewport();
         let root_scroll = self
             .layout

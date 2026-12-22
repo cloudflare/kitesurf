@@ -50,30 +50,7 @@ function runCloneSteps(src: NodeBase | null, clone: NodeBase | null): void {
       copyScriptStartedFlag(src, clone);
     } catch {}
   }
-  if (tag === "INPUT") {
-    const srcState = inputState.get(src._id);
-    if (srcState) {
-      const cloneState = inputStateOf(clone);
-      cloneState.valueDirty = !!srcState.valueDirty;
-      cloneState.value = srcState.value || "";
-      cloneState.checkedDirty = !!srcState.checkedDirty;
-      cloneState.checked = !!srcState.checked;
-      cloneState.indeterminate = !!srcState.indeterminate;
-      cloneState.userEdited = !!srcState.userEdited;
-      if (cloneState.checkedDirty) {
-        try {
-          dom.setCheckboxChecked(clone._id, cloneState.checked);
-        } catch {}
-      }
-    }
-  } else if (tag === "TEXTAREA") {
-    const srcState = inputState.get(src._id);
-    if (srcState) {
-      const cloneState = inputStateOf(clone);
-      cloneState.valueDirty = !!srcState.valueDirty;
-      cloneState.value = srcState.value || "";
-    }
-  }
+  if (tag === "INPUT" || tag === "TEXTAREA") copyControlState(src, clone);
 }
 
 type ControlNode = Pick<NodeBase, "_id" | typeof KEYED_BY_OBJECT>;
@@ -98,6 +75,24 @@ function inputStateOf(input: ControlNode): InputControlState {
   return s;
 }
 
+function showControlState(element: Element, state: InputControlState): void {
+  if (state.valueDirty) ksPushInputText(element, state.value);
+  if (state.checkedDirty) ksPushChecked(element, state.checked);
+}
+
+// A copy has what was typed or checked in the original.
+// https://html.spec.whatwg.org/#the-input-element:concept-node-clone-ext
+function copyControlState(source: object, copy: object): void {
+  const state = storedInputState(source as ControlNode);
+  if (!state) return;
+  const element = copy as Element;
+  const copied = inputStateOf(element);
+  // The text that the original began with is in an attribute that the copy has.
+  // A script can change that one later.
+  Object.assign(copied, state, { defaultValueAttr: undefined });
+  showControlState(element, copied);
+}
+
 // A control keeps what a script has set on it when it moves out of a parsed document. The page's
 // tree learns of it only here.
 function adoptControlState(node: NodeBase): void {
@@ -106,8 +101,7 @@ function adoptControlState(node: NodeBase): void {
   const state = parsedInputState.get(node);
   if (state) {
     inputState.set(node._id, state);
-    if (state.valueDirty) ksPushInputText(element, state.value);
-    if (state.checkedDirty) ksPushChecked(element, state.checked);
+    showControlState(element, state);
   }
   const selected = parsedOptionSelected.get(node);
   if (selected) {
@@ -150,10 +144,11 @@ function inputTypeOf(input: Pick<Element, "getAttribute">): string {
 function ksPushInputText(el: Element, str: string): void {
   if (el[KEYED_BY_OBJECT]) return;
   try {
-    // This updates the editor buffer without rewriting the value content attribute.
+    // This updates the editor buffer without rewriting the value content attribute. Selectors can
+    // see the value, but no attribute or child list of the page changes with each letter.
     if (dom.setInputText(el._id, str)) {
       markDamageNode(el._id);
-      bumpMutationSeq();
+      bumpMutationSeq("style");
     }
   } catch {}
 }
@@ -205,7 +200,7 @@ function ksCollapseSelectionStart(el: Element): void {
   try {
     if (dom.setInputSelection(el._id, 0, 0)) {
       markDamageNode(el._id);
-      bumpMutationSeq();
+      bumpMutationSeq("paint");
     }
   } catch {}
 }
@@ -295,6 +290,7 @@ function uncheckSiblingRadios(input: Element, name: string): void {
 export {
   SELECTION_TYPES,
   adoptControlState,
+  copyControlState,
   inputStateOf,
   inputTypeOf,
   inputValueMode,

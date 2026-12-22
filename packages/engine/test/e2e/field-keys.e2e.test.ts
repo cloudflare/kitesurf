@@ -7,8 +7,6 @@ import type { KeyInput, Page } from "@cloudflare/puppeteer";
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
-const MAC_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)";
-
 // "Will iii mmm" wraps before "mmm", so its first line ends at offset 9.
 // That is also where the second line starts.
 const PAGE = `<!doctype html><style>
@@ -100,7 +98,7 @@ test("Shift extends a selection from its caret and typing replaces it", async ({
   await chord(page, ["Shift"], "End");
   expect(await read(page, "text")).toEqual(["Will iii mmm", 5, 12, "forward"]);
   await page.keyboard.type("X");
-  expect(await read(page, "text")).toEqual(["Will X", 6, 6, "none"]);
+  expect(await read(page, "text")).toEqual(["Will X", 6, 6, "forward"]);
   await chord(page, ["Shift"], "Home");
   await page.keyboard.press("ArrowRight");
   expect(await selected(page, "text"), "an arrow key leaves the selection").toEqual([6, 6]);
@@ -120,10 +118,10 @@ test("Control goes by words and to the ends, and deletes words", async ({ page }
     expect(await selected(page, "area"), key).toEqual([offset, offset]);
   }
   await chord(page, ["Control"], "Delete");
-  expect(await read(page, "area")).toEqual([" iii mmm", 0, 0, "none"]);
+  expect(await read(page, "area")).toEqual([" iii mmm", 0, 0, "forward"]);
   await chord(page, ["Control"], "End");
   await chord(page, ["Control"], "Backspace");
-  expect(await read(page, "area")).toEqual([" iii ", 5, 5, "none"]);
+  expect(await read(page, "area")).toEqual([" iii ", 5, 5, "forward"]);
 }, 120_000);
 
 test("a field without a selection API is edited at its caret too", async ({ page }) => {
@@ -161,20 +159,31 @@ test("a key fires its events in order, and a page can cancel it", async ({ page 
   const extended = await taken();
   expect(extended[0]).toBe("text:keydown");
   expect(extended.filter((entry) => /select/.test(entry))).toEqual([
-    "text:selectionchange",
     "text:select",
+    "text:selectionchange",
   ]);
   await page.keyboard.up("Shift");
   await page.keyboard.press("End");
   await taken();
 
   await chord(page, ["Control"], "Backspace");
-  const deleted = (await taken()).filter((entry) => /input|selection/.test(entry));
-  expect(deleted).toEqual([
+  const deleted = async () => (await taken()).filter((entry) => /input|selection/.test(entry));
+  expect(await deleted()).toEqual([
     "text:beforeinput deleteWordBackward",
     "text:input deleteWordBackward",
     "text:selectionchange",
   ]);
+
+  await start(page, "text", "Will iii mmm", 2);
+  await chord(page, ["Shift"], "ArrowRight");
+  await taken();
+  await chord(page, ["Control"], "Backspace");
+  expect(await deleted(), "only the selection goes").toEqual([
+    "text:beforeinput deleteContentBackward",
+    "text:input deleteContentBackward",
+    "text:selectionchange",
+  ]);
+  expect((await read(page, "text"))[0]).toBe("Wil iii mmm");
 
   await start(page, "text", "Will iii", 8);
   await page.evaluate(() =>
@@ -266,33 +275,64 @@ test("a field comes back to its caret with the focus, but not under a click", as
   expect(await scrollLeft()).toBe(0);
 }, 120_000);
 
-test("Option and Command move the caret where the user agent is a Mac", async ({ page }) => {
+test("editing commands take the place of what their key does", async ({ page, cdpSession }) => {
   await setContent(page, PAGE);
-  await start(page, "area", "Will iii mmm", 6);
-  await chord(page, ["Meta"], "ArrowLeft");
-  await chord(page, ["Alt"], "ArrowLeft");
-  expect(await selected(page, "area"), "not a Mac").toEqual([6, 6]);
-
-  await page.setUserAgent(MAC_UA);
-  await setContent(page, PAGE);
-  await start(page, "area", "Will iii mmm", 6);
-  const presses: Array<[KeyInput, KeyInput, number]> = [
-    ["Alt", "ArrowRight", 8],
-    ["Alt", "ArrowLeft", 5],
-    ["Meta", "ArrowRight", 9],
-    ["Meta", "ArrowLeft", 0],
-    ["Meta", "ArrowDown", 12],
-    ["Meta", "ArrowUp", 0],
+  const press = async (key: string, commands?: string[]) => {
+    const event = { key, code: key, modifiers: commands ? 0 : 4 };
+    await cdpSession.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...event, commands });
+    await cdpSession.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
+  };
+  await start(page, "area", "Will iii mmm", 7);
+  await press("ArrowLeft");
+  expect(await selected(page, "area"), "Command alone is no key of ours").toEqual([7, 7]);
+  const moves: Array<[string, number, number]> = [
+    ["moveWordLeft", 5, 5],
+    ["moveToRightEndOfLine", 9, 9],
+    ["moveToBeginningOfLine", 0, 0],
+    ["moveDown", 9, 9],
+    ["moveToEndOfDocumentAndModifySelection", 9, 12],
+    ["selectAll", 0, 12],
   ];
-  for (const [modifier, key, offset] of presses) {
-    await chord(page, [modifier], key);
-    expect(await selected(page, "area"), `${modifier} ${key}`).toEqual([offset, offset]);
+  for (const [command, from, to] of moves) {
+    await press("ArrowLeft", [command]);
+    expect(await selected(page, "area"), command).toEqual([from, to]);
   }
-  await chord(page, ["Meta"], "a");
-  expect(await selected(page, "area")).toEqual([0, 12]);
-  await page.keyboard.press("End");
-  await chord(page, ["Alt"], "Backspace");
-  expect((await read(page, "area"))[0]).toBe("Will iii ");
-  await chord(page, ["Meta"], "Backspace");
-  expect((await read(page, "area"))[0]).toBe("");
+  await start(page, "area", "Will iii mmm", 2);
+  await press("End", ["scrollToEndOfDocument"]);
+  expect(await selected(page, "area"), "a command that only scrolls").toEqual([9, 9]);
+  await start(page, "area", "Will iii mmm", 6);
+  await press("Backspace", ["deleteToBeginningOfLine"]);
+  expect((await read(page, "area"))[0]).toBe("ii mmm");
+}, 120_000);
+
+test("a framework that mirrors the value keeps the text and the caret", async ({ page }) => {
+  await setContent(page, PAGE);
+  await page.evaluate(() => {
+    for (const field of document.querySelectorAll<HTMLInputElement>("#area, #text")) {
+      field.addEventListener("input", () => {
+        field.defaultValue = field.value;
+      });
+    }
+  });
+  for (const id of ["area", "text"] as const) {
+    await start(page, id, "Will iii", 4);
+    await page.keyboard.type("XY");
+    await page.keyboard.press("ArrowLeft");
+    expect(await read(page, id), id).toEqual(["WillXY iii", 5, 5, "forward"]);
+  }
+}, 120_000);
+
+test("a password shows its letters once a page makes it plain text", async ({ page }) => {
+  await setContent(page, PAGE);
+  await page.evaluate(() => document.getElementById("text")!.setAttribute("type", "password"));
+  await start(page, "text", "", 0);
+  await page.keyboard.type("Will iii mmm");
+  // The marks are all as wide as each other, and the letters are not.
+  // So a click at one place is behind another offset.
+  await page.mouse.click(76, 135);
+  const [behindMarks] = await selected(page, "text");
+  await page.evaluate(() => document.getElementById("text")!.setAttribute("type", "text"));
+  await page.mouse.click(76, 135);
+  const [behindLetters] = await selected(page, "text");
+  expect([behindMarks, behindLetters]).toEqual([7, 9]);
 }, 120_000);

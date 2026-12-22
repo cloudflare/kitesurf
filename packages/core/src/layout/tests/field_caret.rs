@@ -10,6 +10,7 @@ use wave_layout::geometry::PhysicalPoint;
 use crate::layout::client_rects::range_rects;
 use crate::layout::hit_test::form_control_caret;
 use crate::test_support::query_selector_id;
+use crate::wave_doc::LAYOUT_PASSES;
 use crate::DomHandle;
 
 const STYLE: &str = "<!DOCTYPE html><style>body{margin:0}\
@@ -143,6 +144,78 @@ fn a_field_that_scrolls_back_does_not_hide_the_damage_of_the_new_focus() {
     let ids = ["layout", "paint"].map(|kind| summary[kind].as_array().expect("ids"));
     let is_painted = |id: &u32| ids.iter().any(|ids| ids.contains(&(*id).into()));
     assert!(fields.iter().all(is_painted), "{summary}");
+}
+
+#[test]
+fn a_letter_lays_out_and_repaints_the_field_only() {
+    let rows = "<p>row</p>".repeat(500);
+    let dom = page(&format!("<textarea id=field>Will</textarea>{rows}"));
+    let field = query_selector_id(&dom, "#field");
+    assert!(dom.set_focus(field));
+    dom.resolve_layout();
+    dom.take_damage_summary();
+    let passes = LAYOUT_PASSES.get();
+    for text in ["Willi", "Willi\nm\nm"] {
+        type_text(&dom, text);
+        assert!(dom.set_attribute(field, "placeholder", text));
+        dom.resolve_layout();
+        let summary: serde_json::Value =
+            serde_json::from_str(&dom.take_damage_summary()).expect("damage summary");
+        assert_eq!(summary["paint"], serde_json::json!([field]), "{summary}");
+        let area = summary["area"].as_array().expect("an area");
+        let bottom = [1, 3].map(|index| area[index].as_f64().expect("a number"));
+        assert!(bottom[0] + bottom[1] <= 40.0, "the field is 30px high");
+    }
+    assert_eq!(LAYOUT_PASSES.get(), passes);
+    let info = dom.read_scroll_info(field).expect("scroll info");
+    assert_eq!(info.scroll_height, 90.0);
+}
+
+#[test]
+fn the_attributes_of_a_live_field_still_count() {
+    let dom = page("<input id=field type=password value=ab><p id=ref>**</p>");
+    let field = query_selector_id(&dom, "#field");
+    let end = || click(&dom, 149.0, 15.0);
+    assert!(dom.set_input_selection(field, 0, 0));
+    assert!(dom.set_attribute(field, "value", "abcd"));
+    dom.resolve_layout();
+    assert_eq!(end(), Some(4), "nobody has edited it");
+    let shown = || {
+        let node = dom.resolve_node_id(field).expect("node");
+        let doc = dom.doc_for_test().borrow();
+        let (_, text) = doc.layout.fragments().field_of(node).expect("a field");
+        text.caret_rect(4.into()).x
+    };
+    let hidden = shown();
+    assert!(dom.set_attribute(field, "type", "text"));
+    dom.resolve_layout();
+    assert!(shown() != hidden, "the letters are wider than the marks");
+    assert!(dom.set_input_text(field, "abcdef"));
+    assert!(dom.set_attribute(field, "value", "x"));
+    dom.resolve_layout();
+    assert_eq!(end(), Some(6), "an edited value stays");
+}
+
+#[test]
+fn the_content_of_a_textarea_is_its_value_until_an_edit() {
+    let dom = page("<textarea id=field>ab</textarea>");
+    let field = query_selector_id(&dom, "#field");
+    let end = || click(&dom, 149.0, 15.0);
+    let set_content = |text: &str| {
+        for child in dom.child_ids(field) {
+            assert!(dom.drop_node(child));
+        }
+        let child = dom.create_text_node(text);
+        assert!(dom.append_child_node(field, child));
+        dom.resolve_layout();
+    };
+    let passes = LAYOUT_PASSES.get();
+    set_content("abcd");
+    assert_eq!(end(), Some(4));
+    assert!(dom.set_input_text(field, "abcdef"));
+    set_content("x");
+    assert_eq!(end(), Some(6));
+    assert_eq!(LAYOUT_PASSES.get(), passes, "it has no boxes");
 }
 
 #[test]

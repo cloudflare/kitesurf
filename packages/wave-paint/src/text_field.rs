@@ -5,10 +5,12 @@
 //! Paint for `<input>` and `<textarea>`. Every place comes from the lines that layout made, which
 //! a click reads too, so the caret is never painted beside the letter that it is at.
 
+use std::ops::Range;
+
 use style::properties::ComputedValues;
 use wave_dom::{Document, NodeId};
 use wave_layout::field_text::{FieldText, CARET_WIDTH};
-use wave_layout::fragment::{Fragment, FragmentTree, LineItem};
+use wave_layout::fragment::{Fragment, FragmentGlyph, FragmentTree, LineItem};
 use wave_layout::geometry::{snap_to_pixel, PhysicalPoint, PhysicalRect};
 
 use crate::backgrounds_text::{glyph_run_style, paint_control_box, SELECTION_HIGHLIGHT_COLOR};
@@ -71,11 +73,13 @@ impl TextField<'_> {
         };
         let (anchor, caret) = self.text.selection(self.doc, self.node);
         let selected = anchor.min(caret.offset)..anchor.max(caret.offset);
-        for letters in self.text.letter_rects(&selected) {
+        let top = clip.y - origin.y;
+        let rows = top..top + clip.height;
+        for letters in self.text.letter_rects(&selected, rows.clone()) {
             let letters = shift_rect(letters, origin.x, origin.y).pixel_snapped();
             sink.fill_rect(letters, SELECTION_HIGHLIGHT_COLOR);
         }
-        self.paint_lines(sink, origin, clip);
+        self.paint_lines(sink, origin, rows);
         let has_focus = self.doc.get_focussed_node_id() == Some(self.node);
         if has_focus && selected.is_empty() {
             let caret = self.text.caret_rect(caret);
@@ -91,29 +95,21 @@ impl TextField<'_> {
         }
     }
 
-    fn paint_lines<S: PaintSink>(&self, sink: &mut S, origin: PhysicalPoint, clip: PhysicalRect) {
+    fn paint_lines<S: PaintSink>(&self, sink: &mut S, origin: PhysicalPoint, rows: Range<f32>) {
         let color = if self.text.shows_placeholder() {
             placeholder_color(self.doc, self.node)
         } else {
             control_text_color(self.style)
         };
-        let (tree, lines) = self.text.shown_lines();
         let mut glyphs = Vec::new();
         sink.set_glyph_run_style(self.style.map(|cv| glyph_run_style(self.provider, cv)));
-        for line in lines {
-            let top = origin.y + line.rect.y;
-            if top + line.rect.height <= clip.y {
-                continue;
-            }
-            if top >= clip.y + clip.height {
-                break;
-            }
+        for line in self.text.shown_lines(rows) {
             let start = PhysicalPoint {
                 x: origin.x,
-                y: snap_to_pixel(top + line.baseline),
+                y: snap_to_pixel(origin.y + line.top() + line.baseline()),
             };
-            for item in tree.line_items(line) {
-                paint_run(sink, tree, item, start, color, &mut glyphs);
+            for item in line.items() {
+                paint_run(sink, line.glyphs(), item, start, color, &mut glyphs);
             }
         }
         sink.set_glyph_run_style(None);
@@ -122,7 +118,7 @@ impl TextField<'_> {
 
 fn paint_run<S: PaintSink>(
     sink: &mut S,
-    tree: &FragmentTree,
+    line_glyphs: &[FragmentGlyph],
     item: &LineItem,
     start: PhysicalPoint,
     color: Rgba8,
@@ -140,7 +136,7 @@ fn paint_run<S: PaintSink>(
         return;
     };
     let first = *glyph_start as usize;
-    let run = tree.glyphs().get(first..first + *glyph_len as usize);
+    let run = line_glyphs.get(first..first + *glyph_len as usize);
     let mut pen = start.x + *x;
     glyphs.clear();
     for glyph in run.unwrap_or_default() {

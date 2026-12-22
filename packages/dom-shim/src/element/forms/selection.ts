@@ -57,12 +57,14 @@ function ksToUint32(v: unknown): number {
 }
 
 const pendingSelectEvent = new Set();
-function ksSetSelectionRange(
+// Returns whether the selection is another one now.
+// The events are left to the caller.
+function ksStoreSelection(
   control: TextControl,
   start: number,
   end: number,
   direction: string | undefined,
-) {
+): boolean {
   const len = String(control.value).length;
   const b = Math.min(end, len);
   const a = Math.min(start, b);
@@ -72,9 +74,22 @@ function ksSetSelectionRange(
   s.start = a;
   s.end = b;
   s.direction = dir;
-  if (!changed) return;
-  ksPushSelectionToWasm(control);
+  if (changed) ksPushSelectionToWasm(control);
+  return changed;
+}
+
+function ksSetSelectionRange(
+  control: TextControl,
+  start: number,
+  end: number,
+  direction: string | undefined,
+) {
+  if (!ksStoreSelection(control, start, end, direction)) return;
   ksFireControlSelectionchange(control);
+  ksFireSelect(control);
+}
+
+function ksFireSelect(control: TextControl) {
   const id = control._id;
   if (pendingSelectEvent.has(id)) return;
   pendingSelectEvent.add(id);
@@ -122,13 +137,13 @@ function ksFireControlSelectionchange(control: TextControl) {
 
 // A page has no selection API on an email address or a number. Setting such a value moves its
 // caret too, but fires nothing, as the page cannot read where the caret went.
-function ksCollapseSelectionTo(control: TextControl, offset: number) {
+function ksCollapseSelectionTo(control: TextControl, offset: number, direction = "none") {
   const position = Math.min(Math.max(offset, 0), String(control.value).length);
   const s = selectionStateOf(control);
-  const changed = s.start !== position || s.end !== position || s.direction !== "none";
+  const changed = s.start !== position || s.end !== position;
   s.start = position;
   s.end = position;
-  s.direction = "none";
+  s.direction = direction;
   ksPushSelectionToWasm(control);
   if (changed && supportsSelection(control)) ksFireControlSelectionchange(control);
 }
@@ -150,7 +165,7 @@ function ksPushSelectionToWasm(control: TextControl) {
     const [anchor, caret] = ksSelectionEnds(control);
     if (dom.setInputSelection(control._id, anchor, caret)) {
       markDamageNode(control._id);
-      bumpMutationSeq();
+      bumpMutationSeq("paint");
     }
   } catch {}
 }
@@ -227,15 +242,18 @@ function installSelectionMixin(Cls: { prototype: SelectionPrototype }): void {
     }
     ksSetSelectionRange(this, ksToUint32(start), ksToUint32(end), direction);
   };
-  // PageScript selects text for the user with these two. The user can do that in every control
-  // that has text, also where the page has no API for it.
+  // PageScript selects text for the user with these two, in every control that has text. A caret
+  // has a direction then too, and `select` comes before `selectionchange`.
   Cls.prototype.__ksSelectionEnds = function (this: TextControl) {
     return ksSelectionEnds(this);
   };
   Cls.prototype.__ksSelect = function (this: TextControl, anchor: number, caret: number) {
-    if (anchor === caret) return ksCollapseSelectionTo(this, caret);
+    if (anchor === caret) return ksCollapseSelectionTo(this, caret, "forward");
+    const [start, end] = [Math.min(anchor, caret), Math.max(anchor, caret)];
     const direction = caret < anchor ? "backward" : "forward";
-    ksSetSelectionRange(this, Math.min(anchor, caret), Math.max(anchor, caret), direction);
+    if (!ksStoreSelection(this, start, end, direction)) return;
+    ksFireSelect(this);
+    ksFireControlSelectionchange(this);
   };
   Cls.prototype.select = function (this: TextControl) {
     if (!supportsSelect(this)) return;

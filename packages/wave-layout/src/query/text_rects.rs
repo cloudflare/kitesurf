@@ -21,7 +21,7 @@ use super::{
     union_rects,
 };
 use crate::fc::inline::run_font_box;
-use crate::fragment::{FragmentGlyph, FragmentTree, LineBox, LineItem};
+use crate::fragment::{FragmentGlyph, LineBox, LineItem};
 use crate::geometry::PhysicalRect;
 use crate::style_extract::{extract_box_style, BoxStyle};
 use crate::{BoxId, LayoutEngine};
@@ -109,7 +109,7 @@ pub(crate) struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    pub(crate) fn new(tree: &'a FragmentTree, item: &LineItem) -> Option<Self> {
+    pub(crate) fn new(glyphs: &'a [FragmentGlyph], item: &LineItem) -> Option<Self> {
         let LineItem::TextRun {
             generated_by,
             font_id,
@@ -128,7 +128,6 @@ impl<'a> Run<'a> {
             return None;
         };
         let first = *glyph_start as usize;
-        let glyphs = tree.glyphs();
         let glyphs = glyphs.get(first..first.saturating_add(*glyph_len as usize));
         Some(Self {
             glyphs: glyphs.unwrap_or_default(),
@@ -282,7 +281,7 @@ impl TextReader<'_> {
     fn run(&self, item: &LineItem) -> Option<Run<'_>> {
         match item {
             LineItem::TextRun { node_id, .. } if *node_id == Some(self.node) => {
-                Run::new(&self.engine.fragments, item)
+                Run::new(self.engine.fragments.glyphs(), item)
             }
             _ => None,
         }

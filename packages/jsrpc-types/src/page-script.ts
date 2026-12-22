@@ -325,6 +325,8 @@ export interface KeyEventInit extends ModifierKeys {
   location?: number;
   repeat?: boolean;
   ttyKeyboard?: boolean;
+  /** Editing commands such as "moveWordLeft" that the client sent along with the key. */
+  commands?: string[];
 }
 
 export interface NavigatePost {

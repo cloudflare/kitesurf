@@ -1170,7 +1170,10 @@ pub fn utf8_to_utf16_offset(text: &str, byte_offset: usize) -> usize {
     while clamped > 0 && !text.is_char_boundary(clamped) {
         clamped -= 1;
     }
-    text[..clamped].chars().map(char::len_utf16).sum()
+    // Each character has one byte that continues no other, and those of four bytes are two units.
+    // Counting bytes is much faster than decoding a long text.
+    let units = |&byte: &u8| usize::from(byte & 0xC0 != 0x80) + usize::from(byte >= 0xF0);
+    text.as_bytes()[..clamped].iter().map(units).sum()
 }
 
 /// Convert a UTF-16 code unit offset in `text` to a UTF-8 byte offset.

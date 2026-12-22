@@ -146,8 +146,9 @@ import {
   type EditInputType,
 } from "./contenteditable-input.ts";
 import {
+  deletionInputType,
   dragInField,
-  fieldCommand,
+  fieldCommands,
   fieldSelection,
   isTextField,
   moveInField,
@@ -3369,7 +3370,8 @@ function deletionRange(control: ShimElement, deletion: FieldDeletion): [string, 
 // A key with nothing to delete fires nothing, so beforeinput never goes without its input. The
 // range is read again after beforeinput, whose handlers may have moved the caret.
 function deleteInTextControl(control: ShimElement, deletion: FieldDeletion): void {
-  const { inputType } = deletion;
+  const unit = hasSelectedText(control) ? "character" : deletion.unit;
+  const inputType = deletionInputType(unit, deletion.way);
   const [, startBefore, endBefore] = deletionRange(control, deletion);
   if (startBefore === endBefore) return;
   if (!dispatchBeforeInput(control, inputType, null)) return;
@@ -3382,13 +3384,14 @@ function deleteInTextControl(control: ShimElement, deletion: FieldDeletion): voi
 // The caret moves in a read-only field too, where only the edits do nothing.
 // A user copies text from there with the keyboard.
 function pressKeyInField(field: ShimElement, init: KeyEventInit): void {
-  const command = fieldCommand(init);
-  if (command?.kind === "all") {
-    selectInField(field, 0, getValueRawOnControl(field).length);
-  } else if (command?.kind === "move") {
-    moveInField(field, command.step, !!init.shiftKey);
-  } else if (command && isTextEntryControl(field)) {
-    deleteInTextControl(field, command.deletion);
+  for (const command of fieldCommands(init)) {
+    if (command.kind === "all") {
+      selectInField(field, 0, getValueRawOnControl(field).length);
+    } else if (command.kind === "move") {
+      moveInField(field, command.step, command.extend);
+    } else if (isTextEntryControl(field)) {
+      deleteInTextControl(field, command.deletion);
+    }
   }
 }
 

@@ -17,6 +17,9 @@ use crate::DomHandle;
 
 /// Converts a JS UTF-16 code unit offset into a UTF-8 byte offset, clamped to `value`.
 fn utf16_offset_to_byte(value: &str, offset: usize) -> usize {
+    if value.is_ascii() {
+        return offset.min(value.len());
+    }
     let mut units = 0;
     for (index, ch) in value.char_indices() {
         if units >= offset {
@@ -155,7 +158,10 @@ impl DomHandle {
         self.ensure_layout();
         let mut doc = self.doc.try_borrow_mut().ok()?;
         let point = viewport_point(&doc, x, y);
-        let clicked = doc.layout.field_range_at(&doc.dom, node, point, unit);
+        let WaveDoc {
+            dom, layout, text, ..
+        } = &mut *doc;
+        let clicked = layout.field_range_at(dom, text, node, point, unit);
         let (range, hint) = clicked?;
         keep_hint(&mut doc, node, range.end, hint);
         Some(vec![range.start as u32, range.end as u32])
@@ -179,7 +185,10 @@ impl DomHandle {
         };
         self.ensure_layout();
         let mut doc = self.doc.try_borrow_mut().ok()?;
-        let (caret, hint) = doc.layout.moved_field_caret(&doc.dom, node, step)?;
+        let WaveDoc {
+            dom, layout, text, ..
+        } = &mut *doc;
+        let (caret, hint) = layout.moved_field_caret(dom, text, node, step)?;
         keep_hint(&mut doc, node, caret, hint);
         Some(caret as u32)
     }

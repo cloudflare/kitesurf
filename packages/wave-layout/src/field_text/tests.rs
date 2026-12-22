@@ -11,6 +11,7 @@ use wave_dom::element::NamespaceId;
 use wave_text::bidi_segment::grapheme_boundaries;
 use wave_text::TextContext;
 
+mod edits;
 mod keys;
 
 const CSS: &str = "body{margin:0} #x,#ref{position:absolute;left:50px;width:200px;margin:0;\
@@ -68,6 +69,7 @@ impl Page {
         self.doc.resolve_styles();
         let (doc, text) = (&mut self.doc, &mut self.text);
         let _ = self.engine.layout_document_incremental(doc, text);
+        let _ = self.engine.lay_out_changed_fields(doc, text);
     }
 
     fn node(&self, selector: &str) -> NodeId {
@@ -97,7 +99,7 @@ impl Page {
         let field = self.node("#x");
         assert!(self.doc.set_text_input_selection(field, end, end));
         self.layout();
-        self.engine.reveal_caret(&self.doc, field);
+        self.engine.reveal_caret(&self.doc, &mut self.text, field);
     }
 
     /// Click at a point in the content box of the field.
@@ -200,7 +202,7 @@ fn a_click_in_a_textarea_finds_the_wrapped_line() {
     let page = Page::textarea("", "WWWWWWWWWWWWWWWWWWWWWWWWiiii");
     page.assert_clicks(NO_SCROLL, |_| false);
     let (_, text) = page.field();
-    assert!(text.size().width <= WIDTH, "a long word breaks");
+    assert!(text.right - text.left <= WIDTH, "a long word breaks");
 }
 
 #[test]
@@ -235,14 +237,14 @@ fn the_caret_and_the_selection_are_where_the_letters_are() {
     let near = |a: f32, b: f32| (a - b).abs() < 0.05;
     for (letter, offsets, place) in page.letters() {
         let caret = text.caret_rect(offsets.start.into());
-        let selected = text.letter_rects(&offsets);
+        let selected = text.letter_rects(&offsets, 0.0..WIDTH);
         assert!(near(caret.x, place.x), "caret before {letter:?}");
         assert_eq!(selected.len(), 1, "{letter:?} is selected");
         let same = near(selected[0].x, place.x) && near(selected[0].width, place.width);
         assert!(same, "{letter:?}: {selected:?} {place:?}");
         assert_eq!(selected[0].y, caret.y, "the line of {letter:?}");
     }
-    assert!(text.letter_rects(&(3..3)).is_empty());
+    assert!(text.letter_rects(&(3..3), 0.0..WIDTH).is_empty());
 }
 
 #[test]
@@ -368,9 +370,8 @@ fn the_caret_of_an_empty_field_does_not_follow_the_placeholder() {
         "",
     );
     let (_, text) = page.field();
-    let (tree, lines) = text.shown_lines();
-    let mut items = tree.line_items(&lines[0]).iter();
-    let run = items.find_map(|item| Run::new(tree, item));
+    let line = text.shown_lines(0.0..LINE).next().expect("a line");
+    let run = line.runs().next();
     assert!(run.is_some_and(|run| run.x < WIDTH * 0.5 && run.width > 0.0));
     assert_eq!(text.caret_rect(0.into()).x, WIDTH * 0.5);
     assert_eq!(page.click(10.0, 15.0), 0);

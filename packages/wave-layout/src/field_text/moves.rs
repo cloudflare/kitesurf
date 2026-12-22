@@ -10,6 +10,7 @@ use std::ops::Range;
 use wave_dom::element::CaretHint;
 use wave_text::bidi_segment::{edge_grapheme, word_segments};
 
+use super::paragraphs::Place;
 use super::FieldText;
 use crate::geometry::PhysicalPoint;
 use crate::query::Run;
@@ -85,18 +86,15 @@ pub struct Step {
     pub extends: bool,
 }
 
-/// The caret nearest to a click, and the letter under the pointer. They differ on the second half
-/// of a letter, where the caret is already at the next one.
-#[derive(Default)]
-struct Hit {
-    caret: Caret,
-    letter: usize,
-}
-
 impl FieldText {
     /// The caret after a key, for a selection that is an anchor and a caret. Every key that moves,
-    /// selects or deletes asks here. The page keys go `page` pixels up or down.
-    pub(super) fn moved(&self, (anchor, caret): (usize, Caret), step: Step, page: f32) -> Caret {
+    /// selects or deletes asks here. The page keys go `page` pixels up or down, or nowhere.
+    pub(super) fn moved(
+        &self,
+        (anchor, caret): (usize, Caret),
+        step: Step,
+        page: Option<f32>,
+    ) -> Caret {
         let is_forward = self.is_forward(caret, step.way);
         let end = |range: Range<usize>| if is_forward { range.end } else { range.start };
         let offset = caret.offset;
@@ -106,24 +104,21 @@ impl FieldText {
             }
             Unit::Letter => self.next_letter(offset, is_forward).into(),
             Unit::Word => self.next_word(offset, is_forward).into(),
-            Unit::Paragraph => {
-                let next = self.next_letter(offset, is_forward);
-                end(self.paragraph_at(next)).into()
-            }
+            Unit::Paragraph => end(self.value.range_at(offset)).into(),
             Unit::All => end(self.all()).into(),
             Unit::LineEnd => {
-                let line = self.line_of(caret);
-                self.caret_on(line, end(self.line_range(line)))
+                let line = self.place_of(caret);
+                self.caret_on(line, end(self.value.bytes_on(line)))
             }
-            Unit::Page if !self.is_multiline() => caret,
+            Unit::Page if page.is_none() => caret,
             Unit::Line | Unit::Page => {
-                let page = (step.unit == Unit::Page).then_some(page);
-                let line = self.next_line(self.line_of(caret), is_forward, page);
+                let page = page.filter(|_| step.unit == Unit::Page);
+                let line = self.next_line(self.place_of(caret), is_forward, page);
                 let goal_x = caret.hint.goal_x;
                 let goal_x = goal_x.unwrap_or_else(|| self.caret_rect(caret).x);
                 let mut moved = line.map_or_else(
                     || Caret::from(end(self.all())),
-                    |line| self.hit(line, goal_x).caret,
+                    |line| self.nearest_caret(line, goal_x),
                 );
                 moved.hint.goal_x = Some(goal_x);
                 moved
@@ -131,25 +126,27 @@ impl FieldText {
         }
     }
 
-    /// What a click selects: the word or the paragraph under the pointer, or nothing at the caret
-    /// that is nearest. Above and below the text, only the distance along the line counts.
+    /// What a click selects: the word or the paragraph at the nearest caret, or nothing there.
+    /// Above and below the text, only the distance along the line counts.
     pub(super) fn range_at(&self, point: PhysicalPoint, unit: Unit) -> (Range<usize>, CaretHint) {
-        let lines = self.value.all();
-        let line = lines.partition_point(|line| line.rect.y + line.rect.height <= point.y);
-        let Hit { caret, letter } = self.hit(line.min(lines.len().saturating_sub(1)), point.x);
+        let caret = self.nearest_caret(self.value.place_at(point.y), point.x);
         match unit {
-            Unit::Word => (self.word_at(letter), CaretHint::default()),
+            Unit::Word => (self.word_at(caret.offset), CaretHint::default()),
             Unit::Paragraph => {
-                let Range { start, end } = self.paragraph_at(caret.offset);
-                let with_break = (end + 1).min(self.key.text.len());
+                let Range { start, end } = self.value.range_at(caret.offset);
+                let with_break = (end + 1).min(self.value.text().len());
                 (start..with_break, CaretHint::default())
             }
             _ => (caret.offset..caret.offset, caret.hint),
         }
     }
 
+    pub(super) fn place_of(&self, caret: Caret) -> Place {
+        self.value.place_of(caret.offset, caret.hint.ends_line)
+    }
+
     fn all(&self) -> Range<usize> {
-        0..self.key.text.len()
+        0..self.value.text().len()
     }
 
     /// Left and right follow the letters on the line. In a line with both directions that of the
@@ -161,8 +158,8 @@ impl FieldText {
             Way::Left => true,
             Way::Right => false,
         };
-        let line = self.value.all().get(self.line_of(caret));
-        let runs = line.into_iter().flat_map(|line| self.value.runs(line));
+        let line = self.line_of(caret);
+        let runs = line.iter().flat_map(|line| line.runs());
         let mut directions = runs.filter_map(|run| run.is_rtl());
         let is_rtl = match directions.next() {
             Some(first) if directions.all(|next| next == first) => first,
@@ -172,7 +169,7 @@ impl FieldText {
     }
 
     fn next_letter(&self, offset: usize, is_forward: bool) -> usize {
-        let (before, after) = self.key.text.split_at(offset);
+        let (before, after) = self.value.text().split_at(offset);
         if is_forward {
             offset + edge_grapheme(after, true).len()
         } else {
@@ -187,52 +184,39 @@ impl FieldText {
             let mut letters = word.chars();
             letters.any(|letter| letter.is_alphanumeric() || letter == '_')
         };
-        let (before, after) = self.key.text.split_at(offset);
+        let text = self.value.text();
+        let (before, after) = text.split_at(offset);
         if is_forward {
             let next = word_segments(after).find(is_word);
-            next.map_or(self.key.text.len(), |(at, word)| offset + at + word.len())
+            next.map_or(text.len(), |(at, word)| offset + at + word.len())
         } else {
             let last = word_segments(before).rev().find(is_word);
             last.map_or(0, |(at, _)| at)
         }
     }
 
-    fn word_at(&self, letter: usize) -> Range<usize> {
-        let paragraph = self.paragraph_at(letter);
-        if self.key.is_password {
+    /// The word that starts or goes on at `offset`, where a line break is one too. At the end of
+    /// the text it is the last word.
+    fn word_at(&self, offset: usize) -> Range<usize> {
+        let paragraph = self.value.range_at(offset);
+        let length = self.value.text().len();
+        if self.look.is_password {
             return paragraph;
         }
-        let words = word_segments(&self.key.text[paragraph.clone()]);
+        if offset == paragraph.end && offset < length {
+            return offset..offset + 1;
+        }
+        let words = word_segments(&self.value.text()[paragraph.clone()]);
         let mut words = words.map(|(at, word)| {
             let start = paragraph.start + at;
             start..start + word.len()
         });
-        let word = words.find(|word| word.end > letter);
-        word.unwrap_or(letter..letter)
+        let word = words.find(|word| word.end > offset || word.end == length);
+        word.unwrap_or(offset..offset)
     }
 
-    /// The text between two line breaks that the user typed.
-    /// A line that only wraps does not end a paragraph.
-    fn paragraph_at(&self, offset: usize) -> Range<usize> {
-        let (before, after) = self.key.text.split_at(offset);
-        let start = before.rfind('\n').map_or(0, |at| at + 1);
-        let end = after.find('\n').unwrap_or(after.len());
-        start..offset + end
-    }
-
-    fn line_range(&self, index: usize) -> Range<usize> {
-        let (text, lines) = (&self.key.text, self.value.all());
-        let start = lines.get(index).map_or(0, |line| self.value.start(line));
-        let next = lines.get(index + 1).map(|line| self.value.start(line));
-        let end = next.map_or(text.len(), |next| {
-            next - usize::from(text[..next].ends_with('\n'))
-        });
-        start..end
-    }
-
-    fn caret_on(&self, index: usize, offset: usize) -> Caret {
-        let next = self.value.all().get(index + 1);
-        let ends_line = next.is_some_and(|line| self.value.start(line) == offset);
+    fn caret_on(&self, line: Place, offset: usize) -> Caret {
+        let ends_line = self.value.wraps(line) && self.value.bytes_on(line).end == offset;
         let hint = CaretHint {
             ends_line,
             goal_x: None,
@@ -242,38 +226,48 @@ impl FieldText {
 
     /// The line that a key goes to, or none beyond the first and the last one. A page key takes
     /// the last line within `page`, and at least the next.
-    fn next_line(&self, from: usize, is_forward: bool, page: Option<f32>) -> Option<usize> {
-        let lines = self.value.all();
-        let next = if is_forward {
-            from + 1
-        } else {
-            from.checked_sub(1)?
+    fn next_line(&self, from: Place, is_forward: bool, page: Option<f32>) -> Option<Place> {
+        let step = |line: Place| {
+            if is_forward {
+                self.value.after(line)
+            } else {
+                self.value.before(line)
+            }
         };
+        let next = step(from)?;
         let Some(page) = page else {
-            return (next < lines.len()).then_some(next);
+            return Some(next);
         };
-        let top = lines.get(from)?.rect.y;
+        let top = |line: Place| self.value.line(line).map(|line| line.top);
         if is_forward {
-            let seen = lines.partition_point(|line| line.rect.y <= top + page);
-            (seen < lines.len()).then(|| next.max(seen - 1))
+            let last = self.value.place_at(top(from)? + page);
+            self.value.after(last).map(|_| last.max(next))
         } else {
-            let first = lines.partition_point(|line| line.rect.y < top - page);
-            (first > 0).then(|| next.min(first))
+            let goal = top(from)? - page;
+            let first = self.value.place_at(goal);
+            let first = if top(first)? < goal {
+                self.value.after(first)?
+            } else {
+                first
+            };
+            (goal > 0.0).then(|| first.min(next))
         }
     }
 
-    fn hit(&self, index: usize, x: f32) -> Hit {
-        let Some(line) = self.value.all().get(index) else {
-            return Hit::default();
+    fn nearest_caret(&self, place: Place, x: f32) -> Caret {
+        let Some(line) = self.value.line(place) else {
+            return self.value.bytes_on(place).start.into();
         };
         // Where the direction of the text changes, the ends of two runs meet at one place but have
         // different offsets. The one in the clicked run counts.
         let distance = |run: &Run<'_>| (run.x - x).max(x - run.x - run.width).max(0.0);
-        let runs = self.value.runs(line);
-        let Some(run) = runs.min_by(|a, b| distance(a).total_cmp(&distance(b))) else {
-            return Hit::default();
+        let run = line
+            .runs()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)));
+        let Some(run) = run else {
+            return line.base.into();
         };
-        let carets = run.carets(&self.key.text);
+        let carets = run.carets(line.text);
         let distance = |at: f32| (run.x + at - x).abs();
         let nearest = carets.iter().map(|&(_, at)| at);
         let nearest = nearest.min_by(|&a, &b| distance(a).total_cmp(&distance(b)));
@@ -290,15 +284,6 @@ impl FieldText {
             here.next()
         };
         let offset = here.map_or(run.source.start, |&(offset, _)| offset);
-        let Range { start, end } = self.line_range(index);
-        let letter = if is_after && offset < end {
-            offset
-        } else {
-            offset - edge_grapheme(&self.key.text[start..offset], false).len()
-        };
-        Hit {
-            caret: self.caret_on(index, offset),
-            letter,
-        }
+        self.caret_on(place, line.base + offset)
     }
 }

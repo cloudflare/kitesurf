@@ -9,7 +9,7 @@ use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate};
 use crate::fc::anchor;
 use crate::fc::block::ratio_border_box;
 use crate::fc::LayoutCtx;
-use crate::field_text::layout_field_text;
+use crate::field_text::Field;
 use crate::fragment::{FragmentInit, FragmentPayload, StickyConstraint};
 use crate::geometry::{
     Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode,
@@ -345,17 +345,21 @@ pub fn layout_replaced(
     let width = (size.width - extra_w).max(0.0);
     let height = (size.height - extra_h).max(0.0);
     let control = node.node_id.filter(|_| meta.is_form_control);
-    let text = control.and_then(|id| layout_field_text(ctx, id, style, width));
-    let mut scroll = size;
-    if let Some(text) = &text {
-        scroll.width += (text.size().width - width).max(0.0);
-    }
-    if let Some(text) = text.as_ref().filter(|text| text.is_multiline()) {
-        // The scroll size of a box ends above its bottom border. A page that makes a textarea as
-        // high as its text reads it, and would add the border to the height each time.
-        let below = resolved_border(style).bottom;
-        scroll.height += (text.size().height - height - below).max(0.0);
-    }
+    let text = control.zip(ctx.doc).and_then(|(node, doc)| {
+        let field = Field {
+            doc,
+            node,
+            style,
+            width,
+            height,
+        };
+        let last = ctx.prev_fragments.and_then(|tree| tree.field_of(node));
+        field.lay_out(ctx.text, last.map(|(_, text)| text), None)
+    });
+    let below = resolved_border(style).bottom;
+    let scroll = text
+        .as_ref()
+        .map_or(size, |text| text.scroll_size(size, height, below));
     let fragment = ctx.fragments.alloc_fragment(
         FragmentInit::new(box_id, node.node_id, border_rect)
             .scroll_overflow(scroll)

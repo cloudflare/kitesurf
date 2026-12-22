@@ -50,7 +50,7 @@ use element::{AttrPool, AttrSpec, ElementData, EL_CONTENTEDITABLE, EL_HAS_STYLES
 use html5ever::{interface::Attribute as HtmlAttribute, QualName};
 use markup5ever::{local_name, LocalName, Namespace, Prefix};
 pub use parse::{is_xhtml_document, is_xhtml_document_prefix, ParseMode, ParseOptions};
-use child_lists::ChildChange;
+use child_lists::{ChildChange, Neighbors};
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_arc::Arc as ServoArc;
 use selector_features::SelectorFeatures;
@@ -389,6 +389,7 @@ pub(crate) struct RareDocumentData {
     pub active_node: Option<NodeId>,
     pub text_selection: Option<TextSelection>,
     pub caret_hint: Option<(NodeId, usize, CaretHint)>,
+    pub changed_fields: FxHashSet<NodeId>,
     pub scripting: bool,
     pub base_epoch: u32,
     pub style_text_epoch: u32,
@@ -462,6 +463,7 @@ impl Default for RareDocumentData {
             active_node: None,
             text_selection: None,
             caret_hint: None,
+            changed_fields: FxHashSet::default(),
             scripting: true,
             base_epoch: 0,
             style_text_epoch: 0,
@@ -2229,10 +2231,8 @@ impl Document {
             "select" => matches!(local, "size" | "multiple"),
             "optgroup" => local == "label",
             "input" => {
-                matches!(local, "type" | "value" | "placeholder")
-                    || (local == "alt" && self.is_button_input(node))
+                local == "type" || (matches!(local, "alt" | "value") && self.is_button_input(node))
             }
-            "textarea" => local == "placeholder",
             "object" => matches!(local, "data" | "type"),
             "canvas" => matches!(local, "width" | "height"),
             "legend" => local == "align",
@@ -2251,6 +2251,17 @@ impl Document {
             self.mark_preserve_damage();
         }
         self.damage.insert(damage);
+    }
+
+    /// Whether the attribute only changes what a control shows in the box that it has. Frameworks
+    /// set `value` again for each letter, which must not cost the page its boxes.
+    fn attr_is_shown_text(&self, node: NodeId, local: &LocalName, ns: NamespaceId) -> bool {
+        let is_placeholder = *local == local_name!("placeholder");
+        if ns != NamespaceId::None || !(is_placeholder || *local == local_name!("value")) {
+            return false;
+        }
+        (self.is_html_tag(node, "input") && !self.is_button_input(node))
+            || (is_placeholder && self.is_html_tag(node, "textarea"))
     }
 
     /// Whether an `<input>` is as wide as the label that its attributes give it.
@@ -2366,6 +2377,9 @@ impl Document {
         if old_is_empty == new_is_empty && self.changes_only_a_sheet(node) {
             return true;
         }
+        if self.note_field_text(parent, node, old_is_empty != new_is_empty) {
+            return true;
+        }
         self.keep_damage();
         self.mark_node_dirty(node, true, true);
         self.damage.insert(Damage::TEXT);
@@ -2407,6 +2421,9 @@ impl Document {
             *span = new_span;
         }
         if old_is_empty == new_is_empty && self.changes_only_a_sheet(node) {
+            return true;
+        }
+        if self.note_field_text(parent, node, old_is_empty != new_is_empty) {
             return true;
         }
         self.keep_damage();
@@ -2715,6 +2732,7 @@ impl Document {
         let affects_generated_content = self.attr_affects_generated_content(node, &local, ns);
         let updates_style_sheet = ns == NamespaceId::None
             && (local == local_name!("media") || local == local_name!("type"));
+        let is_shown_text = self.attr_is_shown_text(node, &local, ns);
         let precise = self.snapshot_before_attribute_change(
             node,
             &local,
@@ -2755,8 +2773,11 @@ impl Document {
             rare.disabled_container_attr_count =
                 rare.disabled_container_attr_count.saturating_add(1);
         }
+        if is_shown_text || local == local_name!("type") {
+            self.follow_attributes(node);
+        }
         self.refresh_element_state(node);
-        self.mark_node_dirty(node, true, true);
+        self.mark_node_dirty(node, true, !is_shown_text);
         if !precise {
             self.mark_style_change_at(node);
         }
@@ -2776,10 +2797,15 @@ impl Document {
         if is_base_href {
             self.maybe_refresh_base_after_href_change(node);
         }
-        let changes_boxes = affects_generated_content || self.attr_changes_boxes(node, &local, ns);
-        let damage = attr_damage(affects_slots, affects_generated_content);
-        self.mark_attr_damage(node, damage, changes_boxes);
-        self.note_layout_attr_change(&local, ns);
+        if is_shown_text && !affects_generated_content {
+            self.damage.insert(Damage::STYLE);
+        } else {
+            let changes_boxes =
+                affects_generated_content || self.attr_changes_boxes(node, &local, ns);
+            let damage = attr_damage(affects_slots, affects_generated_content);
+            self.mark_attr_damage(node, damage, changes_boxes);
+            self.note_layout_attr_change(&local, ns);
+        }
         if updates_style_sheet && is_style_element(self, node) {
             self.update_style_element(node);
         }
@@ -2838,6 +2864,7 @@ impl Document {
             && self.is_html_tag(node, "option");
         let affects_slots = is_slot_attr(local, ns);
         let affects_generated_content = self.attr_affects_generated_content(node, local, ns);
+        let is_shown_text = self.attr_is_shown_text(node, local, ns);
         let precise =
             self.snapshot_before_attribute_change(node, local, ns, custom_ns, exact_custom, None);
         let removed = {
@@ -2865,8 +2892,11 @@ impl Document {
             rare.disabled_container_attr_count =
                 rare.disabled_container_attr_count.saturating_sub(1);
         }
+        if is_shown_text || *local == local_name!("type") {
+            self.follow_attributes(node);
+        }
         self.refresh_element_state(node);
-        self.mark_node_dirty(node, true, true);
+        self.mark_node_dirty(node, true, !is_shown_text);
         if !precise {
             self.mark_style_change_at(node);
         }
@@ -2884,10 +2914,15 @@ impl Document {
         if is_base_href {
             self.maybe_refresh_base_after_href_change(node);
         }
-        let changes_boxes = affects_generated_content || self.attr_changes_boxes(node, local, ns);
-        let damage = attr_damage(affects_slots, affects_generated_content);
-        self.mark_attr_damage(node, damage, changes_boxes);
-        self.note_layout_attr_change(local, ns);
+        if is_shown_text && !affects_generated_content {
+            self.damage.insert(Damage::STYLE);
+        } else {
+            let changes_boxes =
+                affects_generated_content || self.attr_changes_boxes(node, local, ns);
+            let damage = attr_damage(affects_slots, affects_generated_content);
+            self.mark_attr_damage(node, damage, changes_boxes);
+            self.note_layout_attr_change(local, ns);
+        }
         if ns == NamespaceId::None
             && (local == &local_name!("media") || local == &local_name!("type"))
             && is_style_element(self, node)
@@ -3308,6 +3343,85 @@ impl Document {
         None
     }
 
+    /// Give a live control what its attributes say now. Only the value stays once the user or a
+    /// script has set one, and a script can still turn a password into plain text.
+    fn follow_attributes(&mut self, node: NodeId) {
+        self.rare_doc_mut().changed_fields.insert(node);
+        if self.form_control_state(node).is_none() {
+            return;
+        }
+        let Some(mut fresh) = self.default_form_control_state(node) else {
+            return;
+        };
+        let Some(live) = self.form_control_state_mut(node) else {
+            return;
+        };
+        if is_text_field(live) || is_text_field(&fresh) {
+            keep_edits(live, &mut fresh);
+            *live = fresh;
+        }
+    }
+
+    /// A `<textarea>` has other content, which is its value until the user or a script sets one.
+    /// It never has boxes for its content.
+    fn follow_content(&mut self, field: NodeId) {
+        let is_edited = matches!(
+            self.form_control_state(field),
+            Some(FormControlState::TextArea {
+                value_dirty: true,
+                ..
+            })
+        );
+        if !is_edited {
+            self.follow_attributes(field);
+            self.note_field_change(field);
+        }
+    }
+
+    /// Take an edit of a text if it is the content of a text field. For other texts this returns
+    /// false, and those have boxes of their own.
+    fn note_field_text(&mut self, parent: Option<NodeId>, text: NodeId, flips: bool) -> bool {
+        let Some(field) = parent.filter(|&parent| self.is_text_of_field(parent, text)) else {
+            return false;
+        };
+        if flips {
+            self.mark_style_change_at(field);
+            self.damage.insert(Damage::STYLE);
+        }
+        self.follow_content(field);
+        true
+    }
+
+    fn is_text_of_field(&self, parent: NodeId, child: NodeId) -> bool {
+        self.text(child).is_some() && self.is_html_tag(parent, "textarea")
+    }
+
+    /// A field shows other text in the box that it has. The next layout does that text and nothing
+    /// else, and selectors only see a change such as that of `:placeholder-shown`.
+    fn note_field_change(&mut self, node: NodeId) {
+        self.rare_doc_mut().changed_fields.insert(node);
+        let old = self.element(node).map(|el| el.state);
+        // With `dir=auto` the direction comes from the value.
+        // Every edit can change that.
+        if self.state_now(node) == old && !self.is_auto_dir_scope(node) {
+            return;
+        }
+        let precise = self.snapshot_before_change(node, None);
+        self.refresh_element_state(node);
+        self.mark_node_dirty(node, true, false);
+        if !precise {
+            self.mark_style_change_at(node);
+        }
+        self.damage.insert(Damage::STYLE);
+    }
+
+    /// The controls that show something else since this was last asked. No dirty mark tells about
+    /// them, because all of their boxes can stay.
+    pub fn take_changed_fields(&mut self) -> Vec<NodeId> {
+        let rare = self.rare_doc.as_deref_mut();
+        rare.map_or_else(Vec::new, |rare| rare.changed_fields.drain().collect())
+    }
+
     fn refresh_form_control_state(&mut self, node: NodeId) {
         let precise = self.snapshot_before_change(node, None);
         self.refresh_element_state(node);
@@ -3435,7 +3549,7 @@ impl Document {
             }
             _ => return false,
         }
-        self.refresh_form_control_state(node);
+        self.note_field_change(node);
         true
     }
 
@@ -3461,9 +3575,7 @@ impl Document {
             let kept = rare.caret_hint.take();
             rare.caret_hint = kept.filter(|&(field, at, _)| (field, at) == (node, caret));
         }
-        self.mark_preserve_damage();
-        self.mark_node_dirty(node, true, true);
-        self.damage.insert(Damage::LAYOUT | Damage::PAINT);
+        self.rare_doc_mut().changed_fields.insert(node);
         true
     }
 
@@ -4340,7 +4452,7 @@ impl Document {
                 self.maybe_sync_inserted_selectedcontent(parent, child);
             }
         } else if self.is_html_tag(parent, "textarea") {
-            self.refresh_state_and_mark(parent);
+            self.follow_content(parent);
         } else {
             self.maybe_sync_inserted_selectedcontent(parent, child);
         }
@@ -4354,7 +4466,7 @@ impl Document {
                 self.refresh_select_after_child_remove(select, child);
             }
         } else if self.is_html_tag(parent, "textarea") {
-            self.refresh_state_and_mark(parent);
+            self.follow_content(parent);
         }
     }
 
@@ -5367,6 +5479,7 @@ impl Document {
         let old_parent = self.links(child).and_then(|links| links.parent);
         let old_place = self.gap_of_child(child);
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, child));
+        let leaves_field = old_parent.is_some_and(|old| self.is_text_of_field(old, child));
         if old_parent.is_some() {
             self.invalidate_relative_selectors_for_removal(child);
             self.drop_style_snapshots_in_subtree(child);
@@ -5391,13 +5504,9 @@ impl Document {
         if !skip_option_refresh && self.element(child).is_some() {
             self.refresh_element_state(child);
         }
-        self.mark_child_list_dirty(parent);
-        self.mark_inserted_dirty(child);
-        self.mark_child_list_change(parent, child, ChildChange::Inserted);
+        self.mark_child_inserted(parent, child);
         if let Some(old) = old_parent {
-            self.mark_child_list_dirty(old);
-            let neighbors = old_neighbors.unwrap_or_default();
-            self.mark_child_list_change(old, child, ChildChange::Removed(neighbors));
+            self.mark_child_removed(old, child, old_neighbors.unwrap_or_default());
         }
         self.invalidate_relative_selectors_for_insertion(child);
         self.after_child_list_change(parent, old_parent, child);
@@ -5406,10 +5515,12 @@ impl Document {
             self.update_control_after_child_remove(old, child);
         }
         self.maybe_refresh_base_after_insert(child, true);
-        if let Some(old) = old_parent {
+        if let Some(old) = old_parent.filter(|_| !leaves_field) {
             self.note_child_change(old, old_place);
         }
-        self.mark_append_damage(parent, child, old_parent.is_none());
+        if !self.is_text_of_field(parent, child) {
+            self.mark_append_damage(parent, child, old_parent.is_none());
+        }
         self.sync_url_target_after_move(child);
         true
     }
@@ -5563,6 +5674,7 @@ impl Document {
         let old_parent = self.links(child).and_then(|links| links.parent);
         let old_place = self.gap_of_child(child);
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, child));
+        let leaves_field = old_parent.is_some_and(|old| self.is_text_of_field(old, child));
         if old_parent.is_some() {
             self.invalidate_relative_selectors_for_removal(child);
             self.drop_style_snapshots_in_subtree(child);
@@ -5587,13 +5699,9 @@ impl Document {
         if !skip_option_refresh && self.element(child).is_some() {
             self.refresh_element_state(child);
         }
-        self.mark_child_list_dirty(parent);
-        self.mark_inserted_dirty(child);
-        self.mark_child_list_change(parent, child, ChildChange::Inserted);
+        self.mark_child_inserted(parent, child);
         if let Some(old) = old_parent {
-            self.mark_child_list_dirty(old);
-            let neighbors = old_neighbors.unwrap_or_default();
-            self.mark_child_list_change(old, child, ChildChange::Removed(neighbors));
+            self.mark_child_removed(old, child, old_neighbors.unwrap_or_default());
         }
         self.invalidate_relative_selectors_for_insertion(child);
         self.after_child_list_change(parent, old_parent, child);
@@ -5602,10 +5710,12 @@ impl Document {
             self.update_control_after_child_remove(old, child);
         }
         self.maybe_refresh_base_after_insert(child, false);
-        if let Some(old) = old_parent {
+        if let Some(old) = old_parent.filter(|_| !leaves_field) {
             self.note_child_change(old, old_place);
         }
-        self.note_new_child(parent, child);
+        if !self.is_text_of_field(parent, child) {
+            self.note_new_child(parent, child);
+        }
         self.sync_url_target_after_move(child);
         true
     }
@@ -5670,6 +5780,7 @@ impl Document {
         }
         self.flush_pending_inline_style(node);
         let old_parent = self.links(node).and_then(|links| links.parent);
+        let leaves_field = old_parent.is_some_and(|old| self.is_text_of_field(old, node));
         let (place, emptied) = (self.gap_of_child(node), self.emptied_by_removal(node));
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, node));
         self.invalidate_relative_selectors_for_removal(node);
@@ -5685,17 +5796,42 @@ impl Document {
         }
         self.mark_node_dirty(node, true, true);
         if let Some(parent) = old_parent {
-            self.mark_child_list_dirty(parent);
-            let neighbors = old_neighbors.unwrap_or_default();
-            self.mark_child_list_change(parent, node, ChildChange::Removed(neighbors));
+            self.mark_child_removed(parent, node, old_neighbors.unwrap_or_default());
         }
         self.after_child_list_change(old_parent.unwrap_or(node), old_parent, node);
         if let Some(parent) = old_parent {
             self.update_control_after_child_remove(parent, node);
         }
         self.maybe_refresh_base_after_removal(node);
-        self.mark_removal_damage(old_parent, place, emptied);
+        if !leaves_field {
+            self.mark_removal_damage(old_parent, place, emptied);
+        }
         self.sync_url_target_after_move(node);
+    }
+
+    /// Mark what `child` changes in its new parent. The content of a text field has no boxes, so
+    /// only selectors such as `:empty` can tell there.
+    fn mark_child_inserted(&mut self, parent: NodeId, child: NodeId) {
+        let change = ChildChange::Inserted;
+        if self.is_text_of_field(parent, child) {
+            self.restyle_for_child_list_change(parent, child, change);
+            return;
+        }
+        self.mark_child_list_dirty(parent);
+        self.mark_inserted_dirty(child);
+        self.mark_child_list_change(parent, child, change);
+    }
+
+    /// Mark what `child` leaves behind in its old parent. A text field had no boxes for its
+    /// content, so none have to go.
+    fn mark_child_removed(&mut self, parent: NodeId, child: NodeId, neighbors: Neighbors) {
+        let change = ChildChange::Removed(neighbors);
+        if self.is_text_of_field(parent, child) {
+            self.restyle_for_child_list_change(parent, child, change);
+            return;
+        }
+        self.mark_child_list_dirty(parent);
+        self.mark_child_list_change(parent, child, change);
     }
 
     fn emptied_by_removal(&self, text: NodeId) -> Option<Emptied> {
@@ -5722,6 +5858,7 @@ impl Document {
             return false;
         }
         let old_parent = self.links(node).and_then(|links| links.parent);
+        let leaves_field = old_parent.is_some_and(|old| self.is_text_of_field(old, node));
         let (place, emptied) = (self.gap_of_child(node), self.emptied_by_removal(node));
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, node));
         self.invalidate_relative_selectors_for_removal(node);
@@ -5734,9 +5871,7 @@ impl Document {
         }
         self.mark_node_dirty(node, true, true);
         if let Some(parent) = old_parent {
-            self.mark_child_list_dirty(parent);
-            let neighbors = old_neighbors.unwrap_or_default();
-            self.mark_child_list_change(parent, node, ChildChange::Removed(neighbors));
+            self.mark_child_removed(parent, node, old_neighbors.unwrap_or_default());
         }
         if let Some(parent) = old_parent {
             self.update_control_after_child_remove(parent, node);
@@ -5756,7 +5891,9 @@ impl Document {
                 self.update_style_element(parent);
             }
         }
-        self.mark_removal_damage(old_parent, place, emptied);
+        if !leaves_field {
+            self.mark_removal_damage(old_parent, place, emptied);
+        }
         self.sync_url_target_if_dirty();
         true
     }
@@ -6896,13 +7033,11 @@ impl Document {
         }
     }
 
-    fn refresh_element_state(&mut self, node: NodeId) -> bool {
-        let (static_state, old_state) = {
-            let Some(el) = self.element(node) else {
-                return false;
-            };
-            (static_element_state(self, node, el), el.state)
-        };
+    /// The state that selectors have to see, which the element may not have yet.
+    /// This is `None` for a node that is no element.
+    fn state_now(&self, node: NodeId) -> Option<ElementState> {
+        let el = self.element(node)?;
+        let (static_state, old_state) = (static_element_state(self, node, el), el.state);
         let dynamic = self
             .rare_doc
             .as_deref()
@@ -6918,10 +7053,15 @@ impl Document {
         }
         new_state.insert(static_state);
         new_state.insert(dynamic);
-        if let Some(el) = self.element_mut(node) {
-            el.state = new_state;
-        }
-        old_state != new_state
+        Some(new_state)
+    }
+
+    fn refresh_element_state(&mut self, node: NodeId) -> bool {
+        let new_state = self.state_now(node);
+        let Some((el, new_state)) = self.element_mut(node).zip(new_state) else {
+            return false;
+        };
+        std::mem::replace(&mut el.state, new_state) != new_state
     }
 
     fn refresh_state_and_mark(&mut self, node: NodeId) {
@@ -7229,6 +7369,61 @@ fn managed_static_state() -> ElementState {
         | ElementState::INVALID
         | ElementState::OPEN
         | ElementState::UNVISITED
+}
+
+fn is_text_field(state: &FormControlState) -> bool {
+    matches!(
+        state,
+        FormControlState::TextInput { .. } | FormControlState::TextArea { .. }
+    )
+}
+
+/// Take the value over from the old state of a text field if it was edited, and the selection as
+/// far as it fits. An input that was no text field before has neither.
+fn keep_edits(old: &mut FormControlState, new: &mut FormControlState) {
+    use FormControlState::{TextArea, TextInput};
+    let (TextInput {
+        value: old_value,
+        selection: old_selection,
+        value_dirty: is_edited,
+        ..
+    }
+    | TextArea {
+        value: old_value,
+        selection: old_selection,
+        value_dirty: is_edited,
+        ..
+    }) = old
+    else {
+        return;
+    };
+    let (TextInput {
+        value,
+        selection,
+        value_dirty,
+        ..
+    }
+    | TextArea {
+        value,
+        selection,
+        value_dirty,
+        ..
+    }) = new
+    else {
+        return;
+    };
+    if *is_edited {
+        *value = std::mem::take(old_value);
+        *value_dirty = true;
+    }
+    let fit = |end: usize| {
+        if value.is_char_boundary(end) {
+            end
+        } else {
+            value.len()
+        }
+    };
+    *selection = (fit(old_selection.0), fit(old_selection.1));
 }
 
 fn element_value_is_empty(doc: &Document, node: NodeId, name: &str) -> bool {
@@ -9397,6 +9592,58 @@ mod tests {
             FormControlState::TextInput { selection, .. } => assert_eq!(*selection, (0, 0)),
             _ => panic!("expected text input state"),
         }
+    }
+
+    #[test]
+    fn what_a_field_shows_leaves_the_boxes_alone() {
+        let mut doc = Document::from_html(
+            "<!doctype html><input id='a' placeholder='hint'><textarea id='b'>Will</textarea>\
+             <input id='c' type='submit'>",
+        );
+        let [a, b, c] = ["a", "b", "c"].map(|id| doc.get_element_by_id(id).expect("control"));
+        doc.resolve_styles();
+        let settle = |doc: &mut Document| {
+            doc.clear_all_layout_dirty();
+            doc.clear_unstyled_change();
+            let _ = doc.take_damage();
+            doc.take_changed_fields()
+        };
+        let set = |doc: &mut Document, node: NodeId, name: &str, value: &str| {
+            doc.set_attr(node, LocalName::from(name), NamespaceId::None, None, value);
+        };
+        settle(&mut doc);
+        let changes: [(NodeId, &dyn Fn(&mut Document)); 7] = [
+            (a, &|doc| set(doc, a, "value", "Will")),
+            (a, &|doc| set(doc, a, "placeholder", "other")),
+            (a, &|doc| assert!(doc.set_text_input_value(a, "Willi"))),
+            (a, &|doc| assert!(doc.set_text_input_selection(a, 1, 1))),
+            (b, &|doc| {
+                let text = doc.children(b)[0];
+                assert!(doc.set_text(text, "Will\niii"));
+            }),
+            (b, &|doc| {
+                let text = doc.children(b)[0];
+                assert!(doc.append_text_in_place(text, "\nmmm"));
+            }),
+            (b, &|doc| {
+                let text = doc.children(b)[0];
+                doc.remove_node(text);
+                let text = doc.create_text("no");
+                assert!(doc.append_child(b, text));
+            }),
+        ];
+        for (index, (node, change)) in changes.into_iter().enumerate() {
+            change(&mut doc);
+            assert!(doc.layout_dirty_nodes().is_empty(), "change {index}");
+            assert!(!doc.has_unstyled_change(), "change {index}");
+            for damage in [Damage::CONSTRUCT_BOX, Damage::LAYOUT] {
+                assert!(!doc.damage().contains(damage), "change {index}");
+            }
+            assert_eq!(settle(&mut doc), [node], "change {index}");
+        }
+        set(&mut doc, c, "value", "a button is as wide as its label");
+        assert_eq!(doc.layout_dirty_nodes(), [c]);
+        assert!(doc.has_unstyled_change());
     }
 
     #[test]

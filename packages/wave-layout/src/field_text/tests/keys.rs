@@ -16,7 +16,7 @@ impl Page {
         Self::textarea("#x{width:100px}", WRAPPED)
     }
 
-    fn select(&mut self, anchor: usize, caret: usize) {
+    pub(super) fn select(&mut self, anchor: usize, caret: usize) {
         let field = self.node("#x");
         assert!(self.doc.set_text_input_selection(field, anchor, caret));
         self.layout();
@@ -24,16 +24,17 @@ impl Page {
 
     /// Where a key goes, without going there.
     /// The offset counts in UTF-16 units, like `selectionStart`.
-    fn ask(&self, unit: Unit, way: Way, extends: bool) -> (usize, CaretHint) {
+    fn ask(&mut self, unit: Unit, way: Way, extends: bool) -> (usize, CaretHint) {
         let step = Step { unit, way, extends };
         let field = self.node("#x");
-        let moved = self.engine.moved_field_caret(&self.doc, field, step);
+        let (doc, text) = (&self.doc, &mut self.text);
+        let moved = self.engine.moved_field_caret(doc, text, field, step);
         moved.expect("a text field")
     }
 
     /// Press a key in ASCII text and return where the caret is.
     /// The page script also sets the selection after it asked where to.
-    fn press(&mut self, unit: Unit, way: Way) -> usize {
+    pub(super) fn press(&mut self, unit: Unit, way: Way) -> usize {
         let (caret, hint) = self.ask(unit, way, false);
         let field = self.node("#x");
         self.doc.keep_caret_hint(field, caret, hint);
@@ -52,7 +53,8 @@ impl Page {
             x: LEFT + x,
             y: TOP + y,
         };
-        let clicked = self.engine.field_range_at(&self.doc, field, point, unit);
+        let (doc, text) = (&self.doc, &mut self.text);
+        let clicked = self.engine.field_range_at(doc, text, field, point, unit);
         let (range, hint) = clicked.expect("a click in the field");
         self.doc.keep_caret_hint(field, range.end, hint);
         self.select(range.start, range.end);
@@ -128,6 +130,12 @@ fn page_keys_go_by_the_height_of_the_field() {
     assert_eq!(page.presses(&[up, up, up]), [10, 2, 0]);
     let mut page = Page::textarea("textarea#x{height:10px;padding:0}", &text);
     assert_eq!(page.presses(&[down, down, up]), [2, 4, 2]);
+    let mut page = Page::textarea("textarea#x{overflow:hidden}", &text);
+    assert_eq!(
+        page.presses(&[down, down]),
+        [0, 0],
+        "the user cannot scroll it"
+    );
 }
 
 #[test]
@@ -144,8 +152,9 @@ fn paragraph_keys_and_the_ends_of_the_text() {
     let mut page = Page::textarea("", "Will the milliner limit it?\nno\n");
     page.select(3, 3);
     let (up, down) = ((Unit::Paragraph, BACK), (Unit::Paragraph, FORWARD));
-    assert_eq!(page.presses(&[down, down, down]), [27, 30, 31]);
-    assert_eq!(page.presses(&[up, up, up]), [28, 0, 0]);
+    assert_eq!(page.presses(&[down, down, up, up]), [27, 27, 0, 0]);
+    page.select(29, 29);
+    assert_eq!(page.presses(&[down, up]), [30, 28]);
     assert_eq!(page.press(Unit::All, FORWARD), 31);
     assert_eq!(page.press(Unit::All, BACK), 0);
 }
@@ -155,7 +164,7 @@ fn a_selection_collapses_to_an_end_unless_a_key_extends_it() {
     let mut page = Page::wrapped();
     for (anchor, caret) in [(2, 7), (7, 2)] {
         page.select(anchor, caret);
-        let ask = |way, extends| page.ask(Unit::Letter, way, extends).0;
+        let mut ask = |way, extends| page.ask(Unit::Letter, way, extends).0;
         assert_eq!([ask(Way::Left, false), ask(Way::Right, false)], [2, 7]);
         let extended = [ask(Way::Left, true), ask(Way::Right, true)];
         assert_eq!(extended, [caret - 1, caret + 1]);
@@ -194,19 +203,18 @@ fn left_and_right_follow_the_direction_of_the_letters() {
 }
 
 #[test]
-fn two_clicks_select_the_word_under_the_pointer() {
+fn two_clicks_select_the_word_at_the_nearest_caret() {
     let mut page = Page::wrapped();
     let word = |page: &mut Page, x: f32, y: f32| page.click_for(Unit::Word, x, y);
     assert_eq!(word(&mut page, 15.0, 15.0), 0..4);
-    let (_, text) = page.field();
-    let end = text.caret_rect(4.into()).x;
-    assert_eq!(
-        word(&mut page, end - 1.0, 15.0),
-        0..4,
-        "its last half letter"
-    );
-    assert_eq!(word(&mut page, end + 1.0, 15.0), 4..5, "the space");
+    assert_eq!(word(&mut page, 29.0, 15.0), 0..4);
+    assert_eq!(word(&mut page, 31.0, 15.0), 4..5, "the space");
+    assert_eq!(word(&mut page, 36.0, 15.0), 5..8);
+    assert_eq!(word(&mut page, 97.0, 15.0), 9..12, "the next line");
     assert_eq!(word(&mut page, 97.0, 45.0), 9..12, "beside the last word");
+    let mut page = Page::textarea("", "aaa\nbbb");
+    assert_eq!(word(&mut page, 80.0, 15.0), 3..4, "the line break");
+    assert_eq!(word(&mut page, 80.0, 45.0), 4..7);
     let mut empty = Page::input("", "");
     assert_eq!(word(&mut empty, 15.0, 15.0), 0..0);
 }
@@ -218,6 +226,9 @@ fn three_clicks_select_a_paragraph_with_its_line_break() {
     let mut page = Page::textarea("", "Will\n\nmill");
     let click = |line: f32| page.click_for(Unit::Paragraph, 15.0, (line + 0.5) * LINE);
     assert_eq!([0.0, 1.0, 2.0].map(click), [0..5, 5..6, 6..10]);
+    let mut page = Page::textarea("", "aaa\nbbb");
+    let clicks = [15.0, 45.0].map(|y| page.click_for(Unit::Paragraph, 5.0, y));
+    assert_eq!(clicks, [0..4, 4..7]);
 }
 
 #[test]

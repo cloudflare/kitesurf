@@ -749,9 +749,11 @@ fn changed_area(doc: &mut WaveDoc, flags: Damage, is_list_complete: bool) -> Dam
     if flags | Damage::PAINT != Damage::PAINT || !is_list_complete || nodes.is_empty() {
         return DamageArea::WholePage;
     }
-    if doc.layout.fragments().has_evicted() {
+    let tree = doc.layout.fragments();
+    let are_fields = nodes.iter().all(|&node| tree.field_of(node).is_some());
+    if tree.has_evicted() && !are_fields {
         // A layout far down the page leaves its text without lines until a frame needs them.
-        // Without lines, nothing tells where the text is.
+        // Without lines, nothing tells where the text is. The box of a field needs none.
         let (scroll, height) = (root_scroll(doc), doc.dom.viewport().height);
         scroll_to_rows(doc, scroll.x, (scroll.y, scroll.y + height));
     }

@@ -349,6 +349,7 @@ export const inputDomain = defineDomain("Input", {
         location: p.location ?? 0,
         repeat: p.autoRepeat === true,
         ttyKeyboard: ctx.browser.ttyKeyboard || !!ctx.browser.ttyUaCss,
+        ...(p.commands?.length ? { commands: p.commands } : {}),
       };
       const releaseWheelFences = await fenceWheelQueues(
         ctx.browser,

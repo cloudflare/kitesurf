@@ -1626,6 +1626,17 @@ impl FragmentTree {
         self.field_texts.get(&id)
     }
 
+    pub(crate) fn field_text_mut(&mut self, id: FragmentId) -> Option<&mut Rc<FieldText>> {
+        self.field_texts.get_mut(&id)
+    }
+
+    /// The fields that can scroll down. A page has few of them, however many inputs it has.
+    /// Nothing else has lines that a scroll offset can miss.
+    pub(crate) fn textareas(&self) -> impl Iterator<Item = FragmentId> + '_ {
+        let fields = self.field_texts.iter();
+        fields.filter_map(|(&id, text)| text.is_multiline().then_some(id))
+    }
+
     /// The fragment of the text field `node` and the text in it.
     /// This is `None` for every other node.
     pub fn field_of(&self, node: NodeId) -> Option<(FragmentId, &Rc<FieldText>)> {
