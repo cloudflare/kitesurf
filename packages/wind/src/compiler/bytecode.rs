@@ -535,6 +535,9 @@ pub enum IcKind {
     Polymorphic = 8,
     Megamorphic = 9,
     Dictionary = 10,
+    /// A name that a string never has itself, unlike `length` and its indices. Every string
+    /// shares one prototype, so the lookup needs nothing but the name.
+    StringMember = 11,
 }
 
 /// 16-byte power-of-2 inline cache slot (zero STLF stalls).
@@ -575,6 +578,7 @@ impl InlineCache {
             8 => IcKind::Polymorphic,
             9 => IcKind::Megamorphic,
             10 => IcKind::Dictionary,
+            11 => IcKind::StringMember,
             _ => IcKind::Uninitialized,
         }
     }
