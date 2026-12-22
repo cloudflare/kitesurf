@@ -285,7 +285,32 @@ impl<'a> Compiler<'a> {
         binding.global
             && binding.kind.is_lexical()
             && binding.kind != BindingKind::Const
+            && binding.owner == self.cur
             && at < binding.init_pos
+    }
+
+    /// Checks a global lexical binding when the assignment runs from a nested function.
+    pub(crate) fn emit_global_lexical_tdz_check(
+        &mut self,
+        atom: Atom,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let Some(binding) = self.lookup_binding_info(atom) else {
+            return Ok(());
+        };
+        if !binding.global
+            || !binding.kind.is_lexical()
+            || binding.kind == BindingKind::Const
+            || binding.owner == self.cur
+        {
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let tmp = self.alloc_temp(span)?;
+        let idx = self.chunk_atom_idx(atom)?;
+        self.emit_abx(Opcode::GetGlobalIc, tmp, idx, span);
+        self.free_temps(mark);
+        Ok(())
     }
 
     pub(crate) fn emit_object_rest(
@@ -715,6 +740,7 @@ impl<'a> Compiler<'a> {
             }
             super::LValue::Global { atom, .. } => {
                 let idx = self.chunk_atom_idx(*atom)?;
+                self.emit_global_lexical_tdz_check(*atom, span)?;
                 self.emit_ext(ExtOp::SetGlobalIc, value as u16, idx as u32, span);
             }
             super::LValue::Prop { obj, ic, atom } => match ic {

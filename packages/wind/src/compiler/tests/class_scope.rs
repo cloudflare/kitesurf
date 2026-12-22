@@ -46,6 +46,24 @@ fn class_name_binding_is_tdz_in_heritage() {
 }
 
 #[test]
+fn class_name_binding_without_heritage_keeps_inner_binding() {
+    check(&[
+        (
+            r#"var probeBefore = function() { return C; }; var setBefore = function() { C = null; }; class C { probe() { return C; } modify() { C = null; } }; var cls = probeBefore(); setBefore(); [String(probeBefore()), cls.prototype.probe() === cls, (function() { try { cls.prototype.modify(); return "no"; } catch (e) { return e.constructor.name; } })()].join("|")"#,
+            "null|true|TypeError",
+        ),
+        (
+            r#"var f = function() { x = 1; }; var out; try { f(); out = "no"; } catch (e) { out = e.constructor.name; } let x = 2; out + "|" + x"#,
+            "ReferenceError|2",
+        ),
+        (
+            r#"var g = function() { x = 2; }; let x = 1; g(); String(x)"#,
+            "2",
+        ),
+    ]);
+}
+
+#[test]
 fn class_name_binding_works_after_creation() {
     check(&[
         (
