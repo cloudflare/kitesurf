@@ -1695,7 +1695,7 @@ fn default_display_for_element(el: &ElementData) -> DisplayMode {
     }
 }
 
-fn listbox_rows(doc: &Document, node: NodeId, el: &ElementData) -> Option<u32> {
+pub(crate) fn listbox_rows(doc: &Document, node: NodeId, el: &ElementData) -> Option<u32> {
     if &*el.local_name != "select" {
         return None;
     }
@@ -1912,7 +1912,15 @@ fn populate_replaced_metadata(
     fonts: Option<&FontRegistry>,
 ) {
     let img_no_picture = &*el.local_name == "img" && image_without_picture(doc, node, el);
+    let image_input = &*el.local_name == "input"
+        && doc
+            .attr(node, &LocalName::from("type"))
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("image"));
     let has_natural_size = match el.replaced() {
+        Some(ReplacedData::Image(image)) if image_input && !image.loaded => {
+            apply_default_form_control(doc, node, el, meta, style, fonts);
+            meta.is_form_control && meta.natural_width.is_some() && meta.natural_height.is_some()
+        }
         Some(ReplacedData::Image(image)) if img_no_picture || image.failed => {
             populate_image_without_picture(doc, node, meta);
             true
@@ -1982,7 +1990,9 @@ fn populate_replaced_metadata(
         }
     }
     apply_svg_view_box(doc, node, el, meta);
-    let ratio = if (&*el.local_name == "object" && meta.aspect_ratio.is_none()) || img_no_picture {
+    let ratio = if meta.is_form_control {
+        None
+    } else if (&*el.local_name == "object" && meta.aspect_ratio.is_none()) || img_no_picture {
         meta.aspect_ratio
     } else {
         meta.aspect_ratio.or_else(|| {
@@ -2010,7 +2020,7 @@ fn apply_default_form_control(
     let size = match (&*el.local_name, input_type.as_str()) {
         ("input", "checkbox" | "radio") => CHECKBOX_SIZE,
         ("input", "range") => range_size(),
-        ("input", "button" | "submit" | "reset") => BUTTON_SIZE,
+        ("input", "button" | "submit" | "reset" | "image") => BUTTON_SIZE,
         ("input", "date" | "time" | "week" | "month" | "datetime-local") => {
             date_time_intrinsic(input_type.as_str(), style, fonts)
         }
@@ -2051,7 +2061,7 @@ fn set_natural_dimensions(meta: &mut BoxMetadata, width: f32, height: f32) {
     let valid = |value: f32| value.is_finite() && value > 0.0;
     meta.natural_width = valid(width).then_some(width);
     meta.natural_height = valid(height).then_some(height);
-    if valid(width) && valid(height) {
+    if valid(width) && valid(height) && !meta.is_form_control {
         meta.aspect_ratio = Some(width / height);
     }
 }

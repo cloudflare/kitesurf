@@ -183,6 +183,12 @@ pub(crate) fn control_metadata(
             width = width.max(size.width);
             height = height.max(size.height);
         }
+        let is_listbox = doc
+            .element(id)
+            .is_some_and(|el| crate::box_builder::listbox_rows(doc, id, el).is_some());
+        if !is_listbox && super::inline::has_native_look(doc, id) {
+            width += 16.0;
+        }
         meta.natural_width = Some(width.ceil());
         meta.natural_height = Some(height);
         meta.aspect_ratio = None;
@@ -194,18 +200,30 @@ pub(crate) fn control_metadata(
     let kind = doc
         .attr(id, &markup5ever::local_name!("type"))
         .unwrap_or("");
-    let default = if kind.eq_ignore_ascii_case("button") {
-        ""
-    } else if kind.eq_ignore_ascii_case("submit") {
-        "Submit"
-    } else if kind.eq_ignore_ascii_case("reset") {
-        "Reset"
+    let label = if kind.eq_ignore_ascii_case("image") {
+        match doc.attr(id, &markup5ever::local_name!("alt")) {
+            Some(alt) if alt.is_empty() => {
+                meta.natural_width = Some(0.0);
+                meta.natural_height = Some(0.0);
+                meta.aspect_ratio = None;
+                return meta;
+            }
+            Some(alt) => alt,
+            None => "Submit",
+        }
     } else {
-        return meta;
+        let default = if kind.eq_ignore_ascii_case("button") {
+            ""
+        } else if kind.eq_ignore_ascii_case("submit") {
+            "Submit"
+        } else if kind.eq_ignore_ascii_case("reset") {
+            "Reset"
+        } else {
+            return meta;
+        };
+        doc.attr(id, &markup5ever::local_name!("value"))
+            .unwrap_or(default)
     };
-    let label = doc
-        .attr(id, &markup5ever::local_name!("value"))
-        .unwrap_or(default);
     let style = ctx.boxes.style_by_id(node.style_id);
     let size = super::inline::control_text_size(ctx.text, style, label);
     meta.natural_width = Some(size.width);

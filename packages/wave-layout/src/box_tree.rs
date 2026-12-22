@@ -104,7 +104,14 @@ pub const fn is_inline_level_box(kind: BoxKind, display: DisplayMode) -> bool {
     match kind {
         BoxKind::Inline | BoxKind::InlineBlock | BoxKind::Text => true,
         BoxKind::Ruby => matches!(display, DisplayMode::Ruby),
-        BoxKind::Replaced => matches!(display, DisplayMode::Inline | DisplayMode::InlineBlock),
+        BoxKind::Replaced => matches!(
+            display,
+            DisplayMode::Inline
+                | DisplayMode::InlineBlock
+                | DisplayMode::InlineFlex
+                | DisplayMode::InlineGrid
+                | DisplayMode::InlineTable
+        ),
         BoxKind::Flex => matches!(display, DisplayMode::InlineFlex),
         BoxKind::Grid => matches!(display, DisplayMode::InlineGrid),
         BoxKind::Table => matches!(display, DisplayMode::InlineTable),

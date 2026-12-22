@@ -4605,7 +4605,7 @@ pub(crate) fn file_button_metrics(font_size: f32) -> (f32, f32) {
 
 /// A checkbox, radio button or range input sits on its border box. Without its native look it sits
 /// on its margin box, like any empty inline-block.
-fn has_native_look(doc: &wave_dom::Document, node_id: NodeId) -> bool {
+pub(crate) fn has_native_look(doc: &wave_dom::Document, node_id: NodeId) -> bool {
     doc.with_computed_style(node_id, |cv| {
         cv.get_box().appearance != style::values::computed::Appearance::None
     })
@@ -5960,7 +5960,7 @@ mod tests {
 }
 }
 pub(crate) use inner::{
-    control_text_size, style_em_box, style_font_box, style_font_metrics, style_metrics,
-    file_button_metrics, text_field_metrics,
+    control_text_size, has_native_look, style_em_box, style_font_box, style_font_metrics,
+    style_metrics, file_button_metrics, text_field_metrics,
 };
 pub use inner::{layout_inline, measure_inline, InlineScratch};

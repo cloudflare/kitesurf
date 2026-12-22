@@ -221,6 +221,7 @@ textarea {
     white-space: pre-wrap;
 }
 select {
+    appearance: auto;
     border: 1px solid #767676;
     background-color: Field;
     color: FieldText;

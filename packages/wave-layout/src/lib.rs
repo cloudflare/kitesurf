@@ -2632,6 +2632,64 @@ mod tests {
     }
 
     #[test]
+    fn image_input_uses_its_label_and_empty_alt_is_zero() {
+        let (doc, engine) = layout_html(
+            r#"<!doctype html><style>body{margin:0}input{padding:0;border:0;margin:0}</style>
+            <div><input id="image" type="image"><input id="submit" type="submit">
+            <input id="empty" type="image" alt="">
+            <input id="alt" type="image" alt="hello"></div>"#,
+        );
+        let image = rect_of(&doc, &engine, "image");
+        let submit = rect_of(&doc, &engine, "submit");
+        close(image.width, submit.width);
+        close(image.height, submit.height);
+        let empty = rect_of(&doc, &engine, "empty");
+        close(empty.width, 0.0);
+        close(empty.height, 0.0);
+        assert!(rect_of(&doc, &engine, "alt").width > 0.0);
+    }
+
+    #[test]
+    fn select_height_does_not_follow_width_in_flex() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><style>body{margin:0}div{width:300px;display:flex;justify-content:flex-end}</style>\
+             <div><select id='narrow' style='width:100px'><option></option></select></div>\
+             <div><select id='wide' style='width:200px'><option></option></select></div>",
+        );
+        let narrow = rect_of(&doc, &engine, "narrow");
+        let wide = rect_of(&doc, &engine, "wide");
+        close(narrow.width, 100.0);
+        close(wide.width, 200.0);
+        close(narrow.height, wide.height);
+        assert!(wide.height > 0.0);
+    }
+
+    #[test]
+    fn dropdown_select_adds_the_indicator_only_with_native_appearance() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><style>body{margin:0}select{padding:0;border:0}</style>\
+             <div><select id='empty'><option></option></select></div>\
+             <div><select id='plain' style='appearance:none'><option></option></select></div>\
+             <div><select id='list' multiple><option></option></select></div>",
+        );
+        close(rect_of(&doc, &engine, "empty").width, 16.0);
+        close(rect_of(&doc, &engine, "plain").width, 0.0);
+        close(rect_of(&doc, &engine, "list").width, 4.0);
+    }
+
+    #[test]
+    fn replaced_inline_grid_inputs_share_a_line() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><style>body{margin:0}</style>\
+             <div><input id='a' style='display:inline-grid'><input id='b' style='display:inline-grid'></div>",
+        );
+        let a = rect_of(&doc, &engine, "a");
+        let b = rect_of(&doc, &engine, "b");
+        close(a.y, b.y);
+        assert!(b.x > a.x);
+    }
+
+    #[test]
     fn replaced_border_box_aspect_ratio_applies_to_border_box() {
         let (doc, engine) = layout_html(
             "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
