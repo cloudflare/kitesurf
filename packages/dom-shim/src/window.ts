@@ -408,10 +408,14 @@ function buildWindow(document: DocumentImpl) {
 
   const given = opts?.history;
   const historySteps: HistoryStep[] = [];
-  for (const { state, continues, frames: _frames, ...record } of given?.entries ?? []) {
+  for (const record of given?.entries ?? []) {
+    const { state, continues, frames: _frames, ...rest } = record;
     const shared = continues ? historySteps.at(-1)?.entry : undefined;
-    const entry = shared ?? { ...record, state: null, kept: state };
+    const entry = shared ?? { ...rest, state: null, kept: state };
     historySteps.push({ entry, frames: new Map() });
+    // `given` lives as long as the document, and the states of a tab can be megabytes of text.
+    // `kept` is dropped when the page reads the state, and this would keep it.
+    record.state = null;
   }
   if (historySteps.length === 0) {
     const entry: HistoryEntry = {

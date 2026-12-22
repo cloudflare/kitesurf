@@ -328,6 +328,13 @@ it("a document gets its entries back and asks the engine for the others", () => 
   expect(asked).toEqual([-2, 2]);
 });
 
+it("the text of a state is not kept in what the engine gave", () => {
+  const given = page({ page: 1 });
+  openWith(given);
+  expect(given.entries.map(({ state }) => state)).toEqual([null]);
+  expect(history.state).toEqual({ page: 1 });
+});
+
 it("entries of earlier documents go first when the list is full", () => {
   const asked = openWith({ before: 48, after: 0, index: 0, entries: [entry(PAGE, null)] });
   for (let step = 1; step <= 3; step++) history.pushState({ step }, "", `#${step}`);

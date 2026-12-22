@@ -1366,6 +1366,13 @@ impl DomHandle {
         self.staged_scene.borrow().as_ptr() as u32
     }
 
+    /// Drops the staged scene once JS has its copy. It would lie beside the next one until that
+    /// is recorded, and linear memory never gives back what both took.
+    #[wasm_bindgen(js_name = "releaseStagedScene")]
+    pub fn release_staged_scene(&self) {
+        drop(self.staged_scene.take());
+    }
+
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn render_scene_inner(
         &self,

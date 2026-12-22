@@ -708,6 +708,12 @@ export class NetworkEventTracker {
     return this.records.size;
   }
 
+  // For frames whose tab closed or went to another document. No session of theirs is left to ask
+  // for a body, and only 12 MB of bodies are kept for all tabs.
+  dropFrameBodies(frameIds: ReadonlySet<Protocol.Page.FrameId>): void {
+    for (const rec of this.records.values()) if (frameIds.has(rec.frameId)) this.dropBody(rec);
+  }
+
   dropStaleLoaderBodies(frameId: Protocol.Page.FrameId): void {
     const currentLoaderId = this.targetAttributions.get(frameId)?.loaderId;
     if (currentLoaderId === undefined) return;

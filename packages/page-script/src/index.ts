@@ -7304,8 +7304,11 @@ function renderQueryDomScene(context: QueryDomRecordSceneContext): QueryDomRecor
   try {
     const memory = coreWasmMemory;
     const renderScene = rawImages
-      ? (...args: Parameters<typeof paint.renderSceneRaw>) =>
-          renderSceneRawPooled(paint, memory, ...args)
+      ? (...args: Parameters<typeof paint.renderSceneRaw>): Uint8Array => {
+          const copied = renderSceneRawPooled(paint, memory, ...args);
+          paint.releaseStagedScene();
+          return copied;
+        }
       : paint.renderScene.bind(paint);
     const renderClip = (rawImages ? paint.renderSceneClipRaw : paint.renderSceneClip).bind(paint);
     if (context.partialPlan.scrollClips.length > 0 && !hasClip) {

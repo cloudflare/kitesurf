@@ -170,6 +170,8 @@ async function countAfter(ctx: DispatchCtx, round: (index: number) => Promise<vo
 describe("what is left in the engine", () => {
   it("is nothing of a closed tab", async () => {
     const { ctx, send, openTab, isolates, workerBudget } = setup();
+    const other = await openTab(); // with Network enabled, so the engine goes on keeping bodies
+    await send(other.sessionId, "Network.enable");
     const { once, after } = await countAfter(ctx, async (index) => {
       const { targetId, sessionId } = await openTab();
       for (const domain of ENABLES) await send(sessionId, `${domain}.enable`);
@@ -180,6 +182,7 @@ describe("what is left in the engine", () => {
     });
     expect(after).toBe(once);
     expect(ctx.browser.runtimeEnabledSessions.size).toBe(0);
+    expect(ctx.browser.networkEvents.retainedBodyBytes()).toBe(0);
     expect(workerBudget.live).toBe(0);
   }, 30_000);
 
@@ -245,6 +248,19 @@ describe("what is left in the engine", () => {
     expect(created.filter((url) => url === NEXT)).toEqual([]);
     expect(ctx.browser.targets.size).toBe(0);
     expect(workerBudget.live).toBe(0);
+  }, 30_000);
+
+  it("is neither the scan of a loaded page nor a renderer that grew for another", async () => {
+    const { ctx, send, openTab } = setup();
+    const recycleIfIdle = vi.fn(() => false);
+    ctx.browser.rendererManager = { recycleIfIdle } as never;
+    const { target, sessionId } = await openTab();
+    for (let round = 0; round < ROUNDS; round++) {
+      await send(sessionId, "Page.navigate", { url: PAGE });
+      expect(target.docScan).toBeNull();
+    }
+    expect(recycleIfIdle).toHaveBeenCalledTimes(ROUNDS);
+    expect(recycleIfIdle).toHaveBeenCalledWith("wasm high-water recycle", 48 * 1024 * 1024);
   }, 30_000);
 
   it("is a short list of the contexts of earlier documents", async () => {

@@ -4,10 +4,10 @@
 
 // Stores page cookies and selects entries for requests and document.cookie reads.
 
-import { isIpHost, isPublicSuffix, schemefulSite } from "./public-suffix.ts";
+import { isIpHost, isPublicSuffix, schemefulSite, siteKey } from "./public-suffix.ts";
 
 const MAX_COOKIE_BYTES = 4096;
-const MAX_COOKIES_PER_HOST = 180;
+const MAX_COOKIES_PER_SITE = 180;
 const MAX_COOKIES_TOTAL = 3000;
 const MILLISECONDS_PER_SECOND = 1_000;
 
@@ -22,6 +22,8 @@ export interface CookieEntry {
   hostOnly: boolean;
   expiresAt: number | null;
   createdAt: number;
+  /** The jar's count of uses when a request, a script or a write last used the cookie. */
+  lastUse: number;
   /** Scheme of the URL that set the cookie, as CDP reports it. */
   sourceScheme: "Secure" | "NonSecure" | "Unset";
   /** Port of the URL that set the cookie, or -1 when it has none. */
@@ -49,8 +51,24 @@ export interface CookieJar {
   clear(): void;
 }
 
+function isExpired(c: CookieEntry, now: number): boolean {
+  return c.expiresAt !== null && c.expiresAt <= now;
+}
+
+function isSameCookie(a: CookieEntry, b: CookieEntry): boolean {
+  return a.name === b.name && a.path === b.path && a.host === b.host && a.hostOnly === b.hostOnly;
+}
+
+function leastUsed(list: readonly CookieEntry[]): CookieEntry {
+  return list.reduce((a, b) => (a.lastUse <= b.lastUse ? a : b));
+}
+
 export function createCookieJar(): CookieJar {
-  const byHost = new Map<string, CookieEntry[]>();
+  // By registrable domain, because no cookie is sent across two. So a request, a write and the
+  // limit for a site look at one short list, however many sites the jar holds.
+  const bySite = new Map<string, CookieEntry[]>();
+  let total = 0;
+  let uses = 0;
 
   let warned = false;
   function warnOnce(msg: string): void {
@@ -59,25 +77,36 @@ export function createCookieJar(): CookieJar {
     console.warn(`[kitesurf-cookies] ${msg}`);
   }
 
-  function purgeExpired(host: string): void {
-    const list = byHost.get(host);
-    if (!list) return;
+  function putSite(site: string, list: CookieEntry[]): void {
+    total += list.length - (bySite.get(site)?.length ?? 0);
+    if (list.length === 0) bySite.delete(site);
+    else bySite.set(site, list);
+  }
+
+  // A copy, so that putSite can count what a caller changed.
+  // It is without what has expired, which leaves the jar here.
+  function siteEntries(host: string): CookieEntry[] {
+    const site = siteKey(host);
+    const list = bySite.get(site) ?? [];
     const now = Date.now();
-    const kept = list.filter((c) => c.expiresAt == null || c.expiresAt > now);
-    if (kept.length !== list.length) {
-      if (kept.length === 0) byHost.delete(host);
-      else byHost.set(host, kept);
+    const live = list.filter((c) => !isExpired(c, now));
+    if (live.length !== list.length) putSite(site, [...live]);
+    return live;
+  }
+
+  // The cookie just stored is the one used last, so it is never the one to go.
+  // Refusing it instead would leave every later site of a crawl without cookies.
+  function makeRoom(): void {
+    const all = [...bySite.values()].flat();
+    const now = Date.now();
+    const expired = all.filter((c) => isExpired(c, now));
+    for (const old of expired.length > 0 ? expired : [leastUsed(all)]) {
+      const site = siteKey(old.host);
+      putSite(
+        site,
+        (bySite.get(site) ?? []).filter((c) => c !== old),
+      );
     }
-  }
-
-  function totalEntries(): number {
-    let n = 0;
-    for (const list of byHost.values()) n += list.length;
-    return n;
-  }
-
-  function purgeAllExpired(): void {
-    for (const host of [...byHost.keys()]) purgeExpired(host);
   }
 
   function entryBytes(entry: CookieEntry): number {
@@ -89,32 +118,23 @@ export function createCookieJar(): CookieJar {
       warnOnce(`cookie over ${MAX_COOKIE_BYTES} bytes refused (${entry.name})`);
       return null;
     }
-    purgeExpired(entry.host);
-    const list = byHost.get(entry.host) ?? [];
-    const idx = list.findIndex(
-      (c) => c.name === entry.name && c.path === entry.path && c.hostOnly === entry.hostOnly,
-    );
+    const site = siteKey(entry.host);
+    const list = siteEntries(entry.host);
+    const idx = list.findIndex((c) => isSameCookie(c, entry));
+    entry.lastUse = ++uses;
     if (idx >= 0) {
       entry.createdAt = list[idx]!.createdAt;
       list[idx] = entry;
     } else {
-      if (totalEntries() >= MAX_COOKIES_TOTAL) {
-        purgeAllExpired();
-      }
-      if (totalEntries() >= MAX_COOKIES_TOTAL) {
-        warnOnce(`jar at ${MAX_COOKIES_TOTAL} cookies; refusing ${entry.name}@${entry.host}`);
-        return null;
-      }
-      if (list.length >= MAX_COOKIES_PER_HOST) {
+      if (list.length >= MAX_COOKIES_PER_SITE) {
         const nonSecure = list.filter((c) => !c.secure);
         if (nonSecure.length === 0 && !trustworthy) return null;
-        const candidates = nonSecure.length ? nonSecure : list;
-        const oldest = candidates.reduce((a, b) => (a.createdAt <= b.createdAt ? a : b));
-        list.splice(list.indexOf(oldest), 1);
+        list.splice(list.indexOf(leastUsed(nonSecure.length > 0 ? nonSecure : list)), 1);
       }
       list.push(entry);
     }
-    byHost.set(entry.host, list);
+    putSite(site, list);
+    if (total > MAX_COOKIES_TOTAL) makeRoom();
     return entry;
   }
 
@@ -175,18 +195,9 @@ export function createCookieJar(): CookieJar {
   }
 
   function candidateEntries(host: string): CookieEntry[] {
-    purgeExpired(host);
-    const out: CookieEntry[] = [...(byHost.get(host) ?? [])];
-    if (isIpHost(host)) return out;
-    const labels = host.split(".");
-    for (let i = 1; i < labels.length - 1; i++) {
-      const parent = labels.slice(i).join(".");
-      purgeExpired(parent);
-      for (const c of byHost.get(parent) ?? []) {
-        if (!c.hostOnly) out.push(c);
-      }
-    }
-    return out;
+    return siteEntries(host).filter(
+      (c) => c.host === host || (!c.hostOnly && domainMatches(c.host, host)),
+    );
   }
 
   function getForUrl(urlStr: string, ctx?: RequestContext): CookieEntry[] {
@@ -214,6 +225,13 @@ export function createCookieJar(): CookieJar {
   function cookieHeaderForUrl(urlStr: string, ctx?: RequestContext): string | null {
     const cookies = getForUrl(urlStr, ctx);
     if (cookies.length === 0) return null;
+    return usedAsText(cookies);
+  }
+
+  // For a request or a script, not for a client that lists cookies.
+  // What a crawl still sends is what the jar keeps when it is full.
+  function usedAsText(cookies: readonly CookieEntry[]): string {
+    for (const c of cookies) c.lastUse = ++uses;
     return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
   }
 
@@ -337,6 +355,7 @@ export function createCookieJar(): CookieJar {
       sourcePort,
       expiresAt,
       createdAt: Date.now(),
+      lastUse: 0,
     };
   }
 
@@ -363,7 +382,7 @@ export function createCookieJar(): CookieJar {
   // parent or sibling that a Domain write would also reach, so compare the
   // send sets directly.
   function shadowsHttpOnly(entry: CookieEntry): boolean {
-    for (const c of getAll()) {
+    for (const c of siteEntries(entry.host)) {
       if (c.name !== entry.name || !c.httpOnly) continue;
       if (entry.hostOnly) {
         // The new cookie goes to entry.host only.
@@ -384,12 +403,6 @@ export function createCookieJar(): CookieJar {
       }
     }
     return false;
-  }
-
-  function existing(entry: CookieEntry): CookieEntry | undefined {
-    return (byHost.get(entry.host) ?? []).find(
-      (c) => c.name === entry.name && c.path === entry.path && c.hostOnly === entry.hostOnly,
-    );
   }
 
   function store(
@@ -436,7 +449,7 @@ export function createCookieJar(): CookieJar {
 
     if (
       !parts.trustworthy &&
-      getAll().some(
+      siteEntries(entry.host).some(
         (c) =>
           c.secure &&
           c.name === entry.name &&
@@ -446,7 +459,7 @@ export function createCookieJar(): CookieJar {
     ) {
       return null;
     }
-    const prev = existing(entry);
+    const prev = siteEntries(entry.host).find((c) => isSameCookie(c, entry));
     if (prev && fromScript && prev.httpOnly) return null;
     return upsert(entry, parts.trustworthy);
   }
@@ -469,58 +482,35 @@ export function createCookieJar(): CookieJar {
       return true;
     });
     visible.sort((a, b) => b.path.length - a.path.length || a.createdAt - b.createdAt);
-    return visible.map((c) => `${c.name}=${c.value}`).join("; ");
+    return usedAsText(visible);
   }
 
   function getAll(): CookieEntry[] {
-    const out: CookieEntry[] = [];
     const now = Date.now();
-    for (const list of byHost.values()) {
-      for (const c of list) {
-        if (c.expiresAt == null || c.expiresAt > now) out.push(c);
-      }
-    }
-    return out;
+    return [...bySite.values()].flat().filter((c) => !isExpired(c, now));
   }
 
   function remove(opts: { name: string; url?: string; domain?: string; path?: string }): number {
-    const wantName = opts.name;
     let host: string | undefined;
     if (opts.domain) host = opts.domain.toLowerCase().replace(/^\./, "");
-    else if (opts.url) {
-      const parts = urlParts(opts.url);
-      if (parts) host = parts.host;
-    }
-    const wantPath = opts.path;
+    else if (opts.url) host = urlParts(opts.url)?.host;
+    const isWanted = (c: CookieEntry): boolean =>
+      c.name === opts.name &&
+      (!host || c.host === host) &&
+      (opts.path === undefined || c.path === opts.path);
     let removed = 0;
-    if (host) {
-      const list = byHost.get(host);
-      if (!list) return 0;
-      const kept = list.filter((c) => {
-        if (c.name !== wantName) return true;
-        if (wantPath !== undefined && c.path !== wantPath) return true;
-        removed++;
-        return false;
-      });
-      if (kept.length === 0) byHost.delete(host);
-      else byHost.set(host, kept);
-    } else {
-      for (const [h, list] of byHost) {
-        const kept = list.filter((c) => {
-          if (c.name !== wantName) return true;
-          if (wantPath !== undefined && c.path !== wantPath) return true;
-          removed++;
-          return false;
-        });
-        if (kept.length === 0) byHost.delete(h);
-        else byHost.set(h, kept);
-      }
+    for (const site of host ? [siteKey(host)] : [...bySite.keys()]) {
+      const list = bySite.get(site) ?? [];
+      const kept = list.filter((c) => !isWanted(c));
+      removed += list.length - kept.length;
+      putSite(site, kept);
     }
     return removed;
   }
 
   function clear(): void {
-    byHost.clear();
+    bySite.clear();
+    total = 0;
   }
 
   return {

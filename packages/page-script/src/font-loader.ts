@@ -310,10 +310,10 @@ function registerScriptIfNeeded(scriptFont: ScriptFont): Promise<void> {
 }
 
 async function fetchBytes(path: string): Promise<Uint8Array> {
+  // Moved out of its module, which lives as long as the page: core copies the bytes into wasm, so
+  // the module would hold a second copy of every face. A later call fetches the file.
   const inlined = startupInlinedFonts?.[path];
-  if (inlined) {
-    return new Uint8Array(inlined);
-  }
+  if (inlined && inlined.byteLength > 0) return new Uint8Array(inlined.transfer());
   const response = await fetch(ASSET_HOST + path);
   if (!response.ok) {
     throw new Error(`[kitesurf-fonts] ${path}: HTTP ${response.status} ${response.statusText}`);

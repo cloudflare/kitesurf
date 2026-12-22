@@ -28,7 +28,7 @@ function newTracker(): NetworkEventTracker {
 
 function issue(
   tracker: NetworkEventTracker,
-  opts: { loaderId: string; bodyChars: number; url?: string },
+  opts: { loaderId: string; bodyChars: number; url?: string; frameId?: string },
 ): string {
   const url = opts.url ?? `https://example.test/${crypto.randomUUID()}`;
   const id = tracker.beginRequest({
@@ -38,7 +38,7 @@ function issue(
     type: "XHR",
     initiator: { type: "other" },
     loaderId: opts.loaderId,
-    frameId: "frame-1",
+    frameId: opts.frameId ?? "frame-1",
   });
   tracker.completeRequest(id, {
     url,
@@ -97,6 +97,15 @@ describe("NetworkEventTracker retained-body byte budget", () => {
     expect(isolateRetainedBodyBytesTotal()).toBe(0);
     gone.dispose();
     expect(isolateRetainedBodyBytesTotal()).toBe(0);
+  });
+
+  it("drops the bodies of frames that are gone, and keeps the others", () => {
+    const tracker = newTracker();
+    for (let i = 0; i < 100; i++) issue(tracker, { loaderId: "loader-1", bodyChars: 1024 });
+    const other = issue(tracker, { loaderId: "loader-1", bodyChars: 1024, frameId: "frame-2" });
+    tracker.dropFrameBodies(new Set(["frame-1"]));
+    expect(tracker.retainedBodyBytes()).toBe(1024 * 2);
+    expect(tracker.getResponseBody(other)).not.toBeNull();
   });
 
   it("ignores a completion that lands after dispose", () => {

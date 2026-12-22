@@ -204,6 +204,7 @@ import {
   announceOopifTarget,
   destroyOopifTarget,
   pickTarget,
+  recycleRenderer,
 } from "./target.ts";
 import {
   ensureTargetDom,
@@ -2410,6 +2411,7 @@ async function pushNavigateToPageScriptInner(
   }
   target.lastLoadAt = 0;
   dropTargetImages(ctx.connectionId, target.targetId);
+  recycleRenderer(ctx, true);
   target.compiledScripts.length = 0;
   clearStyleSheetsForNavigate(ctx, target);
   clearToolsForNavigate(ctx, target);
@@ -4734,7 +4736,7 @@ function announceParentHostedFrameContext(
   const nextId = ctx.browser.execContextSeq ?? 2;
   ctx.browser.execContextSeq = nextId + 1;
   frame.execContextId = nextId;
-  emitOopifExecutionContext(ctx, frame, target.url);
+  emitOopifExecutionContext(ctx, target, frame);
   drainPendingPostMessagesToFacade(target, frame);
 }
 
@@ -4894,7 +4896,7 @@ async function spawnOopifPipeline(
       for (const p of queued ?? []) deliverPostMessageToChild(f, p);
     }
     f.execContextId = ctx.browser.execContextSeq++;
-    emitOopifExecutionContext(ctx, f, target.url);
+    emitOopifExecutionContext(ctx, target, f);
     announceOopifTarget(ctx, f);
     if (ctx.browser.skipSpeculativeRaster) return;
     const manager = getRendererManager(ctx, target);
@@ -4962,6 +4964,8 @@ export function teardownOopifStubs(
   ctx?: DispatchCtx,
   atClose?: GenerationDeps,
 ): void {
+  const childIds = [...target.frames.keys()].filter((id) => id !== target.frameId);
+  ctx?.browser.networkEvents.dropFrameBodies(new Set(childIds));
   for (const f of target.frames.values()) {
     teardownOopifStubForFrame(target, f, reason, ctx, atClose);
     releaseFrameDom(f);
@@ -4990,7 +4994,7 @@ function teardownOopifStubForFrame(
   const destroyedCtxId = f.execContextId;
   f.execContextId = 0;
   if (ctx && destroyedCtxId > 0) {
-    emitOopifExecutionContextDestroyed(ctx, destroyedCtxId);
+    emitOopifExecutionContextDestroyed(ctx, target, destroyedCtxId);
   }
   if (!f.pageScript) return;
   f.lastRenderSeq = -1;

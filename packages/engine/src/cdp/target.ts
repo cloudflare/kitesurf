@@ -482,23 +482,8 @@ export async function closeTargetInternal(ctx: DispatchCtx, id: string): Promise
   }
   const existed = ctx.browser.targets.delete(id);
   stopSceneStreams(ctx.browser, id);
-  if (ctx.browser.screencasts.size === 0 && ctx.browser.rendererManager) {
-    // Each page uses a unique resource scope, so closed targets leave unreuseable images/fonts
-    // in the renderer's wasm heap. Recycle it once idle and above the wasm high-water threshold.
-    const RENDERER_IDLE_RECYCLE_WASM_BYTES = 36 * 1024 * 1024;
-    const RENDERER_BUSY_RECYCLE_WASM_BYTES = 48 * 1024 * 1024;
-    let hasLivePage = false;
-    for (const remaining of ctx.browser.targets.values()) {
-      if (remaining.pageScript) {
-        hasLivePage = true;
-        break;
-      }
-    }
-    ctx.browser.rendererManager.recycleIfIdle(
-      hasLivePage ? "wasm high-water recycle" : "idle wasm high-water recycle",
-      hasLivePage ? RENDERER_BUSY_RECYCLE_WASM_BYTES : RENDERER_IDLE_RECYCLE_WASM_BYTES,
-    );
-  }
+  const hasLivePage = [...ctx.browser.targets.values()].some((t) => t.pageScript !== null);
+  recycleRenderer(ctx, hasLivePage);
   if (existed) {
     ctx.emit({
       method: "Target.targetDestroyed",
@@ -507,10 +492,24 @@ export async function closeTargetInternal(ctx: DispatchCtx, id: string): Promise
   }
   // The root session may still hold the closed page's requests; a sibling's stay paused.
   if (target) {
-    releaseParkedForFrames(ctx.connectionId, new Set([target.frameId, ...target.frames.keys()]));
+    const frameIds = new Set([target.frameId, ...target.frames.keys()]);
+    releaseParkedForFrames(ctx.connectionId, frameIds);
+    ctx.browser.networkEvents.dropFrameBodies(frameIds);
   }
   await Promise.all(retirements);
   return existed;
+}
+
+// A page that is gone leaves its images and fonts in the renderer's wasm heap, where no other page
+// can use them, and a large screenshot leaves its pixels. The heap shrinks only with its isolate.
+export function recycleRenderer(ctx: DispatchCtx, hasLivePage: boolean): void {
+  const RENDERER_IDLE_RECYCLE_WASM_BYTES = 36 * 1024 * 1024;
+  const RENDERER_BUSY_RECYCLE_WASM_BYTES = 48 * 1024 * 1024;
+  if (ctx.browser.screencasts.size > 0) return;
+  ctx.browser.rendererManager?.recycleIfIdle(
+    hasLivePage ? "wasm high-water recycle" : "idle wasm high-water recycle",
+    hasLivePage ? RENDERER_BUSY_RECYCLE_WASM_BYTES : RENDERER_IDLE_RECYCLE_WASM_BYTES,
+  );
 }
 
 export function createPageTarget(

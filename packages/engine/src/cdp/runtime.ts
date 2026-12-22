@@ -156,17 +156,24 @@ function throwIfContextDestroyed(
   }
 }
 
+// Who hears of the contexts of a tab's frames: the sessions of the tab, and the root session,
+// which stands for no tab in particular. A client takes every context for one of its own page.
+function runtimeSessions(ctx: DispatchCtx, target: TargetState): Array<string | undefined> {
+  const enabled = ctx.browser.runtimeEnabledSessions ?? new Set<string>();
+  const frames = [...target.frames.values()];
+  const own = [target, ...frames].flatMap(({ sessions }) => [...sessions]);
+  return ["", ...own].filter((id) => enabled.has(id)).map((id) => id || undefined);
+}
+
 export function emitOopifExecutionContext(
   ctx: DispatchCtx,
+  target: TargetState,
   frame: FrameState,
-  parentUrl?: string,
 ): void {
   if (frame.execContextId <= 0 || frame.detached) return;
   if (!frame.pageScript && !isParentHostedSameOriginFrame(frame)) return;
-  const origin = frame.sandbox.sameOrigin
-    ? originOf(frame.url) || (parentUrl ? originOf(parentUrl) : "")
-    : "://";
-  for (const sid of ctx.browser.runtimeEnabledSessions ?? []) {
+  const origin = frame.sandbox.sameOrigin ? originOf(frame.url) || originOf(target.url) : "://";
+  for (const sessionId of runtimeSessions(ctx, target)) {
     ctx.emit({
       method: "Runtime.executionContextCreated",
       params: {
@@ -184,21 +191,25 @@ export function emitOopifExecutionContext(
           },
         },
       },
-      sessionId: sid || undefined,
+      sessionId,
     });
   }
 }
 
-export function emitOopifExecutionContextDestroyed(ctx: DispatchCtx, execContextId: number): void {
+export function emitOopifExecutionContextDestroyed(
+  ctx: DispatchCtx,
+  target: TargetState,
+  execContextId: number,
+): void {
   if (execContextId <= 0) return;
-  for (const sid of ctx.browser.runtimeEnabledSessions ?? []) {
+  for (const sessionId of runtimeSessions(ctx, target)) {
     ctx.emit({
       method: "Runtime.executionContextDestroyed",
       params: {
         executionContextId: execContextId,
         executionContextUniqueId: `ctx-oopif-${execContextId}`,
       },
-      sessionId: sid || undefined,
+      sessionId,
     });
   }
 }
