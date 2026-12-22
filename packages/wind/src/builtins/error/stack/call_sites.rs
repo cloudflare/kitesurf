@@ -10,7 +10,7 @@ use crate::builtins::generator::slots::hidden_slot_atom;
 use crate::builtins::object::{define_data, element_value, own_entry, set_function_meta};
 use crate::builtins::{FALSE, R, TRUE, alloc_proto, err, fresh_object, sval, to_text, with_roots};
 use crate::error::ErrorKind;
-use crate::heap::{ObjectKind, SlabClass, StackFrame};
+use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
@@ -19,7 +19,7 @@ use crate::vm::{
     property_cold::define_hidden_slot,
 };
 
-use super::{FrameInfo, frame_infos};
+use super::FrameInfo;
 
 const FORMATTING_SLOT: &str = "\0ksFormattingStack";
 const PROTOTYPE_SLOT: &str = "\0ksCallSitePrototype";
@@ -37,7 +37,7 @@ pub(super) fn prepare(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     error: Value,
-    frames: &[StackFrame],
+    frames: Vec<FrameInfo>,
 ) -> R<Option<Value>> {
     let Some(ctor_id) = vm.intrinsics.error_ctor else {
         return Ok(None);
@@ -71,8 +71,7 @@ pub(super) fn prepare(
     }
 }
 
-fn call_site_array(vm: &mut Vm, ctor_id: ObjectId, frames: &[StackFrame]) -> R<Value> {
-    let rows: Vec<FrameInfo> = frame_infos(vm, frames).collect();
+fn call_site_array(vm: &mut Vm, ctor_id: ObjectId, rows: Vec<FrameInfo>) -> R<Value> {
     with_roots(vm, |vm| {
         let proto = call_site_prototype(vm, ctor_id)?;
         vm.root_temp(Value::from_object(proto));

@@ -38,7 +38,12 @@ pub(super) fn evaluate_script_source(
     host: &mut dyn HostHooks<Vm>,
     source: &str,
 ) -> R<Value> {
-    let first = vm.chunks.len();
+    evaluate(vm, host, source, false)
+}
+
+fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bool) -> R<Value> {
+    vm.collect_if_due(host);
+    let first = vm.chunks.mark();
     let chunk = if let Some(result) = crate::compiler::single_pass::try_compile_script_single_pass(
         source,
         &mut vm.heap,
@@ -58,6 +63,10 @@ pub(super) fn evaluate_script_source(
         )?
     };
     vm.attach_source(first, source);
+    if is_late {
+        // The mark means nothing any more once the script runs.
+        vm.chunks.mark_late_builtins(first);
+    }
     with_roots(vm, |vm| {
         let closure = alloc_script_closure(vm, chunk);
         vm.root_temp(closure);
@@ -75,10 +84,7 @@ pub(super) fn evaluate_late_builtin(
     host: &mut dyn HostHooks<Vm>,
     source: &str,
 ) -> R<Value> {
-    let first = vm.chunks.len();
-    let result = evaluate_script_source(vm, host, source);
-    vm.chunks.mark_late_builtins(first);
-    result
+    evaluate(vm, host, source, true)
 }
 
 pub(crate) fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {

@@ -152,8 +152,8 @@ fn install_error_accessor(vm: &mut Vm, id: ObjectId) {
     let _ = define_accessor(vm, id, atom, get, set, false, true);
 }
 
-/// Marks `id` as an error and keeps the running frames on it. Chunk ids are never reused and
-/// their names and URLs outlive eviction, so an error nobody inspects costs no text.
+/// Marks `id` as an error and keeps the running frames on it. The names and URLs of chunks that
+/// a trace mentions outlive their code, so an error nobody inspects costs no text.
 pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
     let mut header = vm.heap.header(id);
     header.flags |= FLAG_ERROR;
@@ -382,6 +382,9 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
         Some(&StackTraceData::Override(value)) => return Ok(value),
         None => return Ok(Value::UNDEFINED),
     };
+    // The hook below can run code of the page, and a collection may then free what the frames
+    // refer to, because nothing but the trace keeps that.
+    let rows: Vec<FrameInfo> = frame_infos(vm, &frames).collect();
     let with_frames = name != "SuppressedError";
     let mut text = name;
     if !message.is_empty() {
@@ -389,7 +392,7 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
         text.push_str(&message);
     }
     if with_frames {
-        append_frames(vm, &frames, &mut text);
+        append_frames(&rows, &mut text);
     }
     let value = sval(vm, &text);
     if let Some(slot) = trace_slot(vm, id)
@@ -401,7 +404,7 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
     if vm.proposals {
         return Ok(value);
     }
-    let Some(result) = call_sites::prepare(vm, host, error, &frames)? else {
+    let Some(result) = call_sites::prepare(vm, host, error, rows)? else {
         return Ok(value);
     };
     store_override(vm, id, result);
@@ -466,8 +469,8 @@ fn frame_infos<'a>(vm: &'a Vm, frames: &'a [StackFrame]) -> impl Iterator<Item =
 }
 
 /// Writes the frames as V8 does, because pages and error reporters parse this text.
-fn append_frames(vm: &Vm, frames: &[StackFrame], text: &mut String) {
-    for frame in frame_infos(vm, frames) {
+fn append_frames(frames: &[FrameInfo], text: &mut String) {
+    for frame in frames {
         let url = frame.url.as_deref().unwrap_or("<anonymous>");
         text.push_str("\n    at ");
         if let Some(name) = &frame.name {
@@ -778,6 +781,29 @@ mod tests {
         let vm = &mut engine.realm_mut().vm;
         vm.collect_garbage(&mut crate::DefaultHost);
         assert_eq!(names_only(&run(&mut engine, "saved.stack")), text);
+    }
+
+    /// The code is gone when the trace is read, and other code has its number by then. The hook
+    /// is found by a getter, so even that can happen in between.
+    #[test]
+    fn frames_name_the_right_place_after_their_code_was_freed() {
+        let mut engine = Engine::new().expect("engine");
+        run(
+            &mut engine,
+            "var saved, other; eval(`\n\n function gone() { saved = new Error('m') }; gone()`); 0",
+        );
+        let first = "saved.stack.split('\\n').slice(1, 3).join()";
+        let fill = "for (let i = 0; i < 50; i++) (0, eval)('(function other() {})()'); 0";
+        let collect = |engine: &mut Engine| {
+            let vm = &mut engine.realm_mut().vm;
+            vm.collect_garbage(&mut crate::DefaultHost).chunks_freed
+        };
+        assert!(collect(&mut engine) > 0);
+        run(&mut engine, fill);
+        collect(&mut engine);
+        let text = run(&mut engine, first);
+        let expected = "    at gone (<anonymous>:3:28),    at eval (<anonymous>:3:46)";
+        assert_eq!(text, expected);
     }
 
     #[test]

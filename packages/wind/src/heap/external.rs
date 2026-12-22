@@ -39,6 +39,7 @@ pub(crate) struct ExternalBinary {
     views: FxHashMap<u32, ExternalView>,
     bytes: usize,
     wrappers: usize,
+    code: usize,
 }
 
 impl ExternalBinary {
@@ -65,6 +66,13 @@ impl ExternalBinary {
     pub(super) fn trim(&mut self) {
         trim_map(&mut self.buffers);
         trim_map(&mut self.views);
+    }
+
+    /// Compiled code counts like memory of the host. New code makes a collection due, but a page
+    /// with much of it gets no more room for garbage than others.
+    pub(crate) fn set_code_bytes(&mut self, code: usize) {
+        self.bytes = self.bytes - self.code + code;
+        self.code = code;
     }
 
     pub(crate) fn buffer(&self, slot: u32) -> Option<&ExternalBuffer> {
@@ -129,6 +137,6 @@ impl ExternalBinary {
         let buffers = self.buffers.values();
         let lengths: usize = buffers.map(|buffer| buffer.len as usize).sum();
         let entries = self.buffers.len() + self.views.len();
-        lengths + entries * ENTRY_BYTES
+        self.code + lengths + entries * ENTRY_BYTES
     }
 }

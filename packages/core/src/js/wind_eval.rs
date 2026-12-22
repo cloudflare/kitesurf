@@ -295,7 +295,7 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
 
     fn compile_direct(&mut self, source: &str, is_module: bool) -> Result<ChunkId, JsError> {
         let vm = &mut self.realm.vm;
-        let first = vm.chunks.len();
+        let first = vm.chunks.mark();
         let chunk = if is_module {
             let program =
                 wind::parser::parse_module_with_proposals(source, &mut vm.atoms, vm.proposals)?;

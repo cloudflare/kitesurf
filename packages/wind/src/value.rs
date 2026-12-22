@@ -517,6 +517,18 @@ impl ChunkId {
     pub const fn new(raw: NonZeroU32) -> Self {
         Self(raw)
     }
+
+    /// Its place in the table of chunks.
+    /// Lists and bit sets that go by chunk start at zero, unlike the numbers.
+    #[inline(always)]
+    pub(crate) const fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
+
+    #[inline]
+    pub(crate) const fn from_index(index: usize) -> Self {
+        Self(NonZeroU32::MIN.saturating_add(index as u32))
+    }
 }
 
 /// One-based bigint arena handle.

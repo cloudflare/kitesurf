@@ -9,7 +9,9 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::heap::{Edges, Heap, ObjHeader, ObjectKind, Trace, payload_index};
-use crate::value::{ObjectId, SymbolId, UpvalId, Value};
+use crate::value::{ChunkId, ObjectId, SymbolId, UpvalId, Value};
+
+use super::code::ReachedCode;
 
 /// What a collection still has to look at, and the weak collections it came across. Those are
 /// dealt with at the end, when it is known what has died.
@@ -21,6 +23,12 @@ pub(crate) struct Work {
     pub(crate) weak_refs: Vec<u32>,
     pub(super) registries: Vec<ObjectId>,
     pub(super) waiting: FxHashMap<Value, SmallVec<[Value; 1]>>,
+    /// How many of `weak_maps` have been read. Marking comes back to them after it has read some
+    /// code, and there can be more of them then.
+    pub(super) maps_read: usize,
+    /// Set while a full collection also finds out which code is alive.
+    /// Otherwise all of it is, and its constants are among the roots.
+    pub(super) code: Option<ReachedCode>,
     pub(super) visited: usize,
     values: Vec<Value>,
     upvalues: Vec<UpvalId>,
@@ -44,6 +52,19 @@ impl Edges for Work {
     fn weak(&mut self, target: Value) {
         if !self.full {
             self.value(target);
+        }
+    }
+
+    #[inline]
+    fn code(&mut self, id: ChunkId) {
+        if let Some(code) = &mut self.code {
+            code.reach(id);
+        }
+    }
+
+    fn code_name(&mut self, id: ChunkId) {
+        if let Some(code) = &mut self.code {
+            code.keep_name(id);
         }
     }
 }
