@@ -625,6 +625,21 @@ fn apply_l1_ranges(
         if slice.is_empty() {
             continue;
         }
+        if slice.is_ascii() {
+            let bytes = slice.as_bytes();
+            let all_resettable = bytes.iter().all(|&b| b <= 0x20 || b == 0x7f);
+            if !all_resettable {
+                trailing = false;
+                reset_before = bytes.first().is_some_and(|&b| ascii_l1_separator(b));
+                continue;
+            }
+            let has_separator = bytes.iter().any(|&b| ascii_l1_separator(b));
+            if trailing || reset_before || has_separator {
+                levels[i] = base_level;
+            }
+            reset_before = reset_before || has_separator;
+            continue;
+        }
         let all_resettable = slice.chars().all(is_l1_resettable);
         if !all_resettable {
             trailing = false;
@@ -639,9 +654,14 @@ fn apply_l1_ranges(
     }
 }
 
+fn ascii_l1_separator(byte: u8) -> bool {
+    matches!(byte, 0x09 | 0x0a | 0x0b | 0x0d | 0x1c..=0x1f)
+}
+
 fn is_l1_resettable(ch: char) -> bool {
-    if matches!(ch, ' ' | '\t' | '\n') {
-        return true;
+    let code = ch as u32;
+    if code < 0x590 {
+        return matches!(code, 0x0..=0x20 | 0x7f..=0x84 | 0x86..=0x9f | 0xad);
     }
     matches!(
         bidi_class(ch),
@@ -657,7 +677,11 @@ fn is_l1_resettable(ch: char) -> bool {
 }
 
 fn is_l1_separator(ch: char) -> bool {
-    matches!(ch, '\t' | '\n') || matches!(bidi_class(ch), BidiClass::B | BidiClass::S)
+    let code = ch as u32;
+    if code < 0x590 {
+        return matches!(code, 0x09 | 0x0a | 0x0b | 0x0d | 0x1c..=0x1f);
+    }
+    matches!(bidi_class(ch), BidiClass::B | BidiClass::S)
 }
 
 /// Reorder run indices on a line into `order` using UAX #9 rule L2.
@@ -796,8 +820,10 @@ pub fn line_break_opportunities_configured(
     }
     let extras = extra_break_opportunities(text, cfg);
     merge_breaks(out, extras);
-    for item in out.iter_mut() {
-        item.soft_hyphen = is_soft_hyphen_boundary(text, item.byte_offset as usize);
+    if !is_ascii {
+        for item in out.iter_mut() {
+            item.soft_hyphen = is_soft_hyphen_boundary(text, item.byte_offset as usize);
+        }
     }
 }
 
@@ -986,7 +1012,7 @@ enum AsciiBreakClass {
     Qu,
 }
 
-fn ascii_break_class(byte: u8) -> AsciiBreakClass {
+const fn ascii_break_class(byte: u8) -> AsciiBreakClass {
     match byte {
         b'0'..=b'9' => AsciiBreakClass::Nu,
         b'.' | b',' | b':' | b';' => AsciiBreakClass::Is,
@@ -1004,40 +1030,103 @@ fn ascii_break_class(byte: u8) -> AsciiBreakClass {
     }
 }
 
+const fn ascii_class_at(code: u8) -> AsciiBreakClass {
+    match code {
+        1 => AsciiBreakClass::Nu,
+        2 => AsciiBreakClass::Is,
+        3 => AsciiBreakClass::Ex,
+        4 => AsciiBreakClass::Cl,
+        5 => AsciiBreakClass::Cp,
+        6 => AsciiBreakClass::Op,
+        7 => AsciiBreakClass::Hy,
+        8 => AsciiBreakClass::Sy,
+        9 => AsciiBreakClass::Ba,
+        10 => AsciiBreakClass::Pr,
+        11 => AsciiBreakClass::Po,
+        12 => AsciiBreakClass::Qu,
+        _ => AsciiBreakClass::Al,
+    }
+}
+
+const ASCII_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = ascii_break_class(i as u8) as u8;
+        i += 1;
+    }
+    table
+};
+
+const PAIR_BREAKS: [u16; 16] = {
+    let mut table = [0u16; 16];
+    let mut prev = 0usize;
+    while prev < 13 {
+        let mut next = 0usize;
+        while next < 13 {
+            if ascii_pair_breaks(ascii_class_at(prev as u8), ascii_class_at(next as u8)) {
+                table[prev] |= 1u16 << next;
+            }
+            next += 1;
+        }
+        prev += 1;
+    }
+    table
+};
+
+const SPACE_BREAKS: u16 = {
+    let mut mask = 0u16;
+    let mut next = 0usize;
+    while next < 13 {
+        if ascii_space_breaks(ascii_class_at(next as u8)) {
+            mask |= 1u16 << next;
+        }
+        next += 1;
+    }
+    mask
+};
+
 fn ascii_line_breaks_configured(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
-    let is_space = |byte: u8| byte == b' ';
-    let is_break = |byte: u8| byte == b'\n' || byte == b'\r';
-    let first = bytes.first().copied().unwrap_or(0);
-    let mut last_non_space =
-        (!is_space(first) && !is_break(first)).then(|| ascii_break_class(first));
+    const NONE: u8 = u8::MAX;
+    let Some(&first) = bytes.first() else {
+        return;
+    };
+    let mut last_non_space = if first == b' ' || first == b'\n' || first == b'\r' {
+        NONE
+    } else {
+        ASCII_CLASS[first as usize]
+    };
+    let op = AsciiBreakClass::Op as u8;
     for i in 1..bytes.len() {
-        let (prev, next) = (bytes[i - 1], bytes[i]);
+        let prev = bytes[i - 1];
+        let next = bytes[i];
+        let next_class = ASCII_CLASS[next as usize];
         if prev == b'\r' {
             if next != b'\n' {
                 push_break(out, i, true);
             }
         } else if prev == b'\n' {
             push_break(out, i, true);
-        } else if !is_break(next) && !is_space(next) {
-            let breakable = if is_space(prev) {
-                last_non_space != Some(AsciiBreakClass::Op) && ascii_space_breaks(next)
+        } else if next != b'\n' && next != b'\r' && next != b' ' {
+            let breakable = if prev == b' ' {
+                last_non_space != op && (SPACE_BREAKS >> (next_class & 15)) & 1 != 0
             } else {
-                ascii_pair_breaks(ascii_break_class(prev), ascii_break_class(next))
+                let prev_class = ASCII_CLASS[prev as usize] & 15;
+                (PAIR_BREAKS[prev_class as usize] >> (next_class & 15)) & 1 != 0
             };
             if breakable {
                 push_break(out, i, false);
             }
         }
-        if is_break(next) {
-            last_non_space = None;
-        } else if !is_space(next) {
-            last_non_space = Some(ascii_break_class(next));
+        if next == b'\n' || next == b'\r' {
+            last_non_space = NONE;
+        } else if next != b' ' {
+            last_non_space = next_class;
         }
     }
 }
 
-fn ascii_space_breaks(next: u8) -> bool {
-    let class = ascii_break_class(next);
+const fn ascii_space_breaks(class: AsciiBreakClass) -> bool {
     !matches!(
         class,
         AsciiBreakClass::Cl
@@ -1048,12 +1137,12 @@ fn ascii_space_breaks(next: u8) -> bool {
     )
 }
 
-fn ascii_pair_breaks(prev: AsciiBreakClass, next: AsciiBreakClass) -> bool {
+const fn ascii_pair_breaks(prev: AsciiBreakClass, next: AsciiBreakClass) -> bool {
     use AsciiBreakClass::*;
     if matches!(next, Cl | Cp | Ex | Is | Sy) {
         return false;
     }
-    if prev == Op || prev == Qu || next == Qu {
+    if matches!(prev, Op | Qu) || matches!(next, Qu) {
         return false;
     }
     if matches!(next, Ba | Hy) {
