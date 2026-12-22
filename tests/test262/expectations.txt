@@ -244,7 +244,6 @@ F test/language/statements/class/restricted-properties.js
 F test/language/statements/class/static-method-gen-non-configurable-err.js
 F test/language/statements/class/static-method-non-configurable-err.js
 F test/language/statements/do-while/tco-body.js
-F test/language/statements/for-in/head-lhs-cover.js
 F test/language/statements/for/tco-const-body.js
 F test/language/statements/for/tco-let-body.js
 F test/language/statements/for/tco-lhs-body.js
@@ -322,7 +321,6 @@ F test/staging/sm/expressions/destructuring-array-default-function-nested.js
 F test/staging/sm/expressions/destructuring-array-default-function.js
 F test/staging/sm/expressions/destructuring-array-default-simple.js
 F test/staging/sm/expressions/destructuring-array-default-yield.js
-F test/staging/sm/expressions/destructuring-pattern-parenthesized.js
 F test/staging/sm/expressions/nullish-coalescing.js
 F test/staging/sm/extensions/arguments-property-access-in-function.js
 F test/staging/sm/extensions/censor-strict-caller.js

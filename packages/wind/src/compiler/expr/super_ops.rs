@@ -504,7 +504,7 @@ impl<'a> Compiler<'a> {
         span: Span,
         allow_direct: bool,
     ) -> Result<super::LValue, JsError> {
-        let node = self.arena.expr(target);
+        let node = self.arena.expr(super::unwrap_paren(self.arena, target));
         match &node.kind {
             ExprKind::Identifier(atom) => {
                 let (atom, at) = (*atom, node.span.start);

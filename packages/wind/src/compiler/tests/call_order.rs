@@ -71,3 +71,20 @@ fn a_failing_iterator_is_not_closed() {
         ),
     ]);
 }
+
+#[test]
+fn destructuring_accepts_targets_in_parentheses() {
+    check(&[
+        ("var a;[(a)]=[5];a", "5"),
+        ("var a;[((a))=6]=[];a", "6"),
+        ("var o={},k='m';[((o[k]))]=[5];o.m", "5"),
+        ("var o={};({a:(o.k)}={a:5});o.k", "5"),
+        ("var a;[...(a)]=[1,2];a.join()", "1,2"),
+        ("var a;for([(a)] of [[7]]);a", "7"),
+        ("var a;[(a)=function(){}]=[];a.name", ""),
+        (
+            "var r;try{eval('[([a])]=[1]')}catch(e){r=e.name} r",
+            "SyntaxError",
+        ),
+    ]);
+}
