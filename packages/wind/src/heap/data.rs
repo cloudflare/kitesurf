@@ -13,7 +13,8 @@ use crate::value::{ChunkId, ObjectId, ShapeId, StringId, UpvalId, Value};
 /// Dynamic symbol payload.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SymbolData {
-    /// The host remembers this symbol by its id, so the id must not go to another symbol.
+    /// The host or a shape remembers this symbol by its id.
+    /// The id must not go to another symbol.
     pub(crate) pinned: bool,
     /// Optional description string.
     pub description: Option<StringId>,
