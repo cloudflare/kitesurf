@@ -518,6 +518,7 @@ pub(crate) fn sub_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
     OpResult::Value(Value::from_number(a - b))
 }
 
+#[inline(never)]
 pub(crate) fn add_imm_slow(
     vm: &mut Vm,
     host: Host<'_>,
@@ -669,6 +670,7 @@ pub(crate) fn bitwise_slow(
     OpResult::Value(Value::from_i32(result))
 }
 
+#[inline(never)]
 pub(crate) fn neg_slow(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> Op {
     let value = match primitive_arg(vm, host, value, PrimitiveHint::Number, pc) {
         Ok(value) => value,

@@ -165,14 +165,13 @@ pub(crate) fn sign_extend_24(value: u32) -> i64 {
     i64::from((raw << 8) >> 8)
 }
 
-pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> OpResult {
+pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> Value {
     let class = SlabClass::from_u8((bx >> 14) as u8).unwrap_or(SlabClass::Class0);
     let shape = ShapeId(u32::from(bx & 0x3FFF));
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = shape;
     header.proto = vm.intrinsics.object_proto;
-    let id = vm.rooted_alloc_object(class, header);
-    OpResult::Value(Value::from_object(id))
+    Value::from_object(vm.rooted_alloc_object(class, header))
 }
 
 /// Result of one `run_u32` invocation.

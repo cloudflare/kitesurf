@@ -8,49 +8,41 @@
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::Entry;
 use crate::heap::FLAG_CTOR;
-use crate::value::{ChunkId, ObjectId, Value};
+use crate::value::{ObjectId, Value};
 
 use super::super::Vm;
-use super::super::dispatch_cold::Pin;
+use super::super::dispatch_cold::Resume;
 use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT};
 use super::super::instance_of::constructor_prototype;
 use super::start::{Place, closure_parts, find, find_plain, push};
 use super::{CallSite, instance};
 
-/// Pushes a plain JS closure frame when the callee needs no cold state.
+/// Pushes a plain JS closure frame when the callee needs no cold state, and tells the loop where
+/// to continue. `None` leaves everything as it was.
 #[inline(always)]
 pub(crate) fn push_closure_fast(
     vm: &mut Vm,
-    pin: &mut Pin,
     callee: ObjectId,
-    caller_base: usize,
     a: u8,
     argc: u8,
     resume_pc: u32,
-) -> Option<(ChunkId, usize)> {
+) -> Option<Resume> {
     let site = CallSite {
-        caller_base,
+        caller_base: vm.top_reg_base(),
         a,
         argc,
         instr_pc: 0,
         resume_pc,
     };
-    let frame = push_call(vm, pin.call_depth, callee, site)?;
-    pin.follow(&frame);
-    pin.reload_regs(vm);
-    Some((frame.chunk, frame.reg_base as usize))
+    let frame = push_call(vm, callee, site)?;
+    Some(Resume::at(vm, &frame))
 }
 
-/// The same for callers without a `Pin`. `depth` is the `call_depth` of the calling frame, and
-/// `None` leaves everything as it was.
+/// The same for callers outside the loop. The calling frame says how deep the stack may be, and
+/// is read anyway to find its registers and to keep `resume_pc`.
 #[inline(always)]
-pub(super) fn push_call(
-    vm: &mut Vm,
-    depth: usize,
-    callee: ObjectId,
-    site: CallSite,
-) -> Option<CallFrame> {
-    if vm.frames.len() >= depth {
+pub(super) fn push_call(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<CallFrame> {
+    if vm.frames.len() >= vm.top_frame()?.call_depth() {
         return None;
     }
     let target = find_plain(vm, callee)?;
@@ -77,14 +69,12 @@ pub(super) fn push_call(
 #[inline(never)]
 pub(crate) fn push_construct_fast(
     vm: &mut Vm,
-    pin: &mut Pin,
     callee: ObjectId,
-    caller_base: usize,
     a: u8,
     argc: u8,
     resume_pc: u32,
-) -> Option<(ChunkId, usize)> {
-    if vm.frames.len() >= pin.call_depth {
+) -> Option<Resume> {
+    if vm.frames.len() >= vm.top_frame()?.call_depth() {
         return None;
     }
     let (index, chunk, marks) = closure_parts(vm, callee)?;
@@ -99,8 +89,10 @@ pub(crate) fn push_construct_fast(
     let target = find(vm, callee, index, chunk, ways)?;
     let proto = constructor_prototype(vm, callee)?.or(vm.intrinsics.object_proto);
     let (this, sampled) = instance::create(vm, proto);
-    let base = caller_base + usize::from(a);
-    pin.set_reg(base, this);
+    let base = vm.top_reg_base() + usize::from(a);
+    if let Some(register) = vm.regs.get_mut(base) {
+        *register = this;
+    }
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = resume_pc;
     }
@@ -110,10 +102,7 @@ pub(crate) fn push_construct_fast(
         ..Place::new(base, usize::from(argc))
     };
     let frame = push(vm, &target, place);
-    pin.follow(&frame);
-    pin.reload_regs(vm);
-    pin.reload_cells(vm);
-    Some((chunk, base))
+    Some(Resume::at(vm, &frame))
 }
 
 #[cfg(test)]

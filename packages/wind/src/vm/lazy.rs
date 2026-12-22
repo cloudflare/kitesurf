@@ -8,7 +8,7 @@ use crate::compiler::lazy_store::{LazyMemStats, LazyPolicy, compile_lazy_at};
 use crate::error::JsError;
 use crate::value::ChunkId;
 
-use super::dispatch_cold::Pin;
+use super::dispatch_cold::Resume;
 use super::{OpResult, Vm, exception};
 
 impl Vm {
@@ -116,27 +116,20 @@ pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId,
     Ok(chunk)
 }
 
-/// Runs `CompileLazy`: compiles the function in place of its stub and starts it over. `false`
+/// Runs `CompileLazy`: compiles the function in place of its stub and starts it over. `None`
 /// ends the loop, with the error of a compilation that failed and that nothing catches.
 #[cold]
 #[inline(never)]
-pub(super) fn lazy_op(
-    pin: &mut Pin,
-    vm: &mut Vm,
-    ipc: u32,
-    chunk_id: &mut ChunkId,
-    pc: &mut u32,
-    reg_base: &mut usize,
-) -> bool {
-    let lazy_id = pin.second_word(ipc);
-    match compile_lazy_at(vm, lazy_id, *chunk_id) {
+pub(super) fn lazy_op(vm: &mut Vm, lazy_id: u32, instr_pc: u32) -> Option<Resume> {
+    let chunk = vm.top_frame()?.chunk;
+    match compile_lazy_at(vm, lazy_id, chunk) {
         Ok(()) => super::call::restart_frame(vm),
-        Err(error) => match exception::raise_error(vm, ipc, error) {
+        Err(error) => match exception::raise_error(vm, instr_pc, error) {
             OpResult::Caught => {}
-            _ => return false,
+            _ => return None,
         },
     }
-    pin.reload_top(vm, chunk_id, pc, reg_base)
+    Resume::top(vm)
 }
 
 #[cfg(test)]
