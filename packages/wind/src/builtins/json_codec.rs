@@ -32,23 +32,29 @@ impl JsonSource {
 pub struct JsonSources {
     pub entries: Vec<JsonSource>,
     pub root: Option<(Value, String)>,
+    index: rustc_hash::FxHashMap<ObjectId, rustc_hash::FxHashMap<String, usize>>,
 }
 impl JsonSources {
-    fn record(&mut self, owner: ObjectId, key: String, value: Value, source: String) {
-        self.entries
-            .push(JsonSource::new(owner, key, value, source));
+    fn push_entry(&mut self, entry: JsonSource) {
+        let position = self.entries.len();
+        self.index
+            .entry(entry.owner)
+            .or_default()
+            .insert(entry.key.clone(), position);
+        self.entries.push(entry);
     }
+    #[rustfmt::skip]
+    fn record(&mut self, owner: ObjectId, key: String, value: Value, source: String) {
+        self.push_entry(JsonSource::new(owner, key, value, source)); }
     #[rustfmt::skip]
     pub fn attach_root(&mut self, owner: ObjectId, key: String) {
         if let Some((value, source)) = self.root.take() {
-            self.entries.push(JsonSource::new(owner, key, value, source));
+            self.push_entry(JsonSource::new(owner, key, value, source));
         }
     }
     pub fn find(&self, owner: ObjectId, key: &str) -> Option<&JsonSource> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|entry| entry.owner == owner && entry.key == key)
+        let position = *self.index.get(&owner)?.get(key)?;
+        self.entries.get(position)
     }
 }
 const SWAR_H: u64 = 0x8080_8080_8080_8080;
@@ -888,4 +894,45 @@ pub fn json_stringify_value(
     let ctx = Ctx { heap, atoms };
     let wrote = serializer.write_value(value, &ctx, 0)?;
     Ok(wrote.then_some(serializer.out))
+}
+
+#[cfg(test)]
+mod tests {
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn reviver_sources_and_shared_stringify_stay_correct() {
+        assert_eq!(
+            eval(
+                "var log=[]; JSON.parse('{\"a\":1,\"a\":2}', function(k,v,c){ log.push(k+':'+String(c && c.source)); return v }); log.join(',')"
+            ),
+            "a:2,:undefined"
+        );
+        assert_eq!(
+            eval(
+                "var log=[]; JSON.parse('42', function(k,v,c){ log.push((k||'root')+':'+c.source); return v }); log.join(',')"
+            ),
+            "root:42"
+        );
+        assert_eq!(
+            eval(
+                "var log=[]; JSON.parse('{\"a\":1}', function(k,v,c){ log.push((k||'root')+':'+String(c && c.source)); return v }); log.join(',')"
+            ),
+            "a:1,root:undefined"
+        );
+        assert_eq!(
+            eval(
+                "var shared={x:1}; var a=[]; for(var i=0;i<100;i++) a.push(shared); JSON.stringify(a).length"
+            ),
+            "801"
+        );
+        assert_eq!(
+            crate::eval_fresh("var o={}; o.self=o; JSON.stringify(o)")
+                .expect_err("cycle")
+                .kind,
+            crate::error::ErrorKind::TypeError
+        );
+    }
 }

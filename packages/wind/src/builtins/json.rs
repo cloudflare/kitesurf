@@ -386,17 +386,16 @@ fn contains_special(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
-    visited: &mut Vec<ObjectId>,
+    visited: &mut rustc_hash::FxHashSet<ObjectId>,
     depth: usize,
 ) -> R<bool> {
     super::check_json_depth(depth)?;
     let Some(id) = value.as_object() else {
         return Ok(value.is_bigint());
     };
-    if visited.contains(&id) {
+    if !visited.insert(id) {
         return Ok(false);
     }
-    visited.push(id);
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Proxy
         || header.kind == ObjectKind::Host
@@ -738,7 +737,7 @@ fn stringify_native(
         };
         let fast = replacer_fn.is_none()
             && property_list.is_none()
-            && !contains_special(vm, host, value, &mut Vec::new(), 0)?;
+            && !contains_special(vm, host, value, &mut Default::default(), 0)?;
         if fast {
             let space = if gap.is_empty() {
                 None
