@@ -284,14 +284,26 @@ pub fn to_date_string(t: f64) -> String {
         year_utc(parts.year)
     )
 }
-/// Formats `t` like `Date.prototype.toTimeString` for the UTC zone.
-pub fn to_time_string(t: f64) -> String {
+/// Formats the local time `t` like `Date.prototype.toTimeString`. The host tells only the offset
+/// of its time zone, and the specification lets the name be left out.
+pub fn to_time_string(t: f64, offset_ms: i32) -> String {
     let Some(parts) = split_utc(t) else {
         return "Invalid Date".to_owned();
     };
+    let sign = if offset_ms < 0 { '-' } else { '+' };
+    let minutes = offset_ms.unsigned_abs() / 60_000;
+    let zone = if offset_ms == 0 {
+        " (Coordinated Universal Time)"
+    } else {
+        ""
+    };
     format!(
-        "{:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)",
-        parts.hour, parts.min, parts.sec
+        "{:02}:{:02}:{:02} GMT{sign}{:02}{:02}{zone}",
+        parts.hour,
+        parts.min,
+        parts.sec,
+        minutes / 60,
+        minutes % 60
     )
 }
 fn parse_digits(bytes: &[u8], pos: usize, min: usize, max: usize) -> Option<(u32, usize)> {
@@ -997,8 +1009,8 @@ mod tests {
         assert_eq!(to_iso_string(date_from_year_check(10000, 1, 1)).expect("ext"), "+010000-01-01T00:00:00.000Z");
         assert_eq!(to_iso_string(f64::NAN).expect_err("nan").kind, ErrorKind::RangeError);
         assert_eq!(to_utc_string(0.0), "Thu, 01 Jan 1970 00:00:00 GMT"); assert_eq!(to_date_string(0.0), "Thu Jan 01 1970");
-        assert_eq!(to_time_string(0.0), "00:00:00 GMT+0000 (Coordinated Universal Time)");
-        assert_eq!(to_utc_string(f64::NAN), "Invalid Date"); assert_eq!(to_date_string(f64::NAN), "Invalid Date"); assert_eq!(to_time_string(f64::NAN), "Invalid Date");
+        assert_eq!(to_time_string(0.0, 0), "00:00:00 GMT+0000 (Coordinated Universal Time)");
+        assert_eq!(to_utc_string(f64::NAN), "Invalid Date"); assert_eq!(to_date_string(f64::NAN), "Invalid Date"); assert_eq!(to_time_string(f64::NAN, 0), "Invalid Date");
         assert_eq!(to_utc_string(8.64e15), "Sat, 13 Sep 275760 00:00:00 GMT"); assert_eq!(to_utc_string(-8.64e15), "Tue, 20 Apr -271821 00:00:00 GMT");
     }
     #[test]
