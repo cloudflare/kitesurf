@@ -180,7 +180,7 @@ impl fmt::Display for FontError {
 }
 
 /// A font face registered in a [`FontRegistry`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RegisteredFont {
     blob: Blob<u8>,
     face_index: u32,
@@ -256,15 +256,16 @@ pub struct FamilySummary {
     pub has_variable_wght: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct FamilyAlias {
     alias_lower: String,
     alias: String,
     target: String,
 }
 
-/// Registry of loaded font faces with family and generic fallback resolution.
-#[derive(Debug, Default)]
+/// Registry of loaded font faces with family and generic fallback resolution. A clone shares
+/// the font bytes and keeps every id, but later registrations in either stay their own.
+#[derive(Clone, Debug, Default)]
 pub struct FontRegistry {
     fonts: Vec<RegisteredFont>,
     generic_families: [Option<String>; GENERIC_COUNT],
@@ -306,18 +307,37 @@ impl FontRegistry {
         self.register_font_inner(bytes, desc, true)
     }
 
+    /// Register a blob from [`decode_font_blob`] with `@font-face` descriptors. Registries given
+    /// the same blob hold its bytes once.
+    pub fn register_font_blob(
+        &mut self,
+        sfnt: Blob<u8>,
+        desc: FontFaceDescriptors,
+    ) -> Result<Vec<FontId>, FontError> {
+        self.register_sfnt(sfnt, desc, true)
+    }
+
     fn register_font_inner(
         &mut self,
         bytes: Vec<u8>,
         desc: FontFaceDescriptors,
         explicit_face: bool,
     ) -> Result<Vec<FontId>, FontError> {
+        self.register_sfnt(decode_font_blob(bytes)?, desc, explicit_face)
+    }
+
+    fn register_sfnt(
+        &mut self,
+        blob: Blob<u8>,
+        desc: FontFaceDescriptors,
+        explicit_face: bool,
+    ) -> Result<Vec<FontId>, FontError> {
         const MAX_TTC_FACES: u32 = 256;
         const MAX_TOTAL_FONTS: usize = 512;
-        let sfnt = decode_font_container(bytes)?;
+        let sfnt = blob.data();
         let new_total = self
             .total_font_bytes
-            .checked_add(sfnt.len())
+            .checked_add(self.unshared_len(&blob, None))
             .ok_or(FontError::TooManyFonts)?;
         if new_total > MAX_TOTAL_FONT_BYTES {
             return Err(FontError::TooManyFonts);
@@ -350,12 +370,10 @@ impl FontRegistry {
             .map(|range| (range.start, range.end))
             .collect::<Vec<_>>()
             .into();
-        let blob = Blob::from(sfnt);
         let mut ids = Vec::with_capacity(face_count as usize);
         let mut new_fonts = Vec::with_capacity(face_count as usize);
         for face_index in 0..face_count {
-            let font =
-                FontRef::from_index(blob.data(), face_index).map_err(FontError::InvalidFont)?;
+            let font = FontRef::from_index(sfnt, face_index).map_err(FontError::InvalidFont)?;
             let family = match desc.family.as_deref() {
                 Some(name) => name.to_owned(),
                 None => font
@@ -551,40 +569,37 @@ impl FontRegistry {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    /// Replace a registered face's font bytes while keeping its id and family.
-    pub fn replace_font_bytes(&mut self, font_id: FontId, bytes: Vec<u8>, face_index: u32) -> bool {
+    /// Replace a registered face's font bytes while keeping its id and family. Faces given the
+    /// same blob, from [`decode_font_blob`], hold and count its bytes once.
+    pub fn replace_font_blob(&mut self, font_id: FontId, sfnt: Blob<u8>, face_index: u32) -> bool {
         let index = font_id.index() as usize;
         let Some(face) = self.active_font(font_id) else {
             return false;
         };
-        let Ok(sfnt) = decode_font_container(bytes) else {
+        let Ok(font) = FontRef::from_index(sfnt.data(), face_index) else {
             return false;
         };
-        let Ok(font) = FontRef::from_index(&sfnt, face_index) else {
-            return false;
-        };
-        let old_len = face.blob.data().len();
-        let shared = self.blob_is_shared(index);
-        let base_total = if shared {
-            self.total_font_bytes
-        } else {
-            self.total_font_bytes.saturating_sub(old_len)
-        };
-        let Some(new_total) = base_total.checked_add(sfnt.len()) else {
+        let freed = self.unshared_len(&face.blob, Some(index));
+        let added = self.unshared_len(&sfnt, Some(index));
+        let base_total = self.total_font_bytes.saturating_sub(freed);
+        let Some(new_total) = base_total.checked_add(added) else {
             return false;
         };
         if new_total > MAX_TOTAL_FONT_BYTES {
             return false;
         }
         let unit_metrics = unit_metrics_for(&font);
+        let (em_ascender, em_descender) = em_box_units(&font);
         let ascii_mask = ascii_coverage_mask(&font);
         let has_variable_wght = variation_axis(&font, Tag::new(b"wght")).is_some();
         let generation = self.generation.wrapping_add(1);
         let Some(face) = self.fonts.get_mut(index) else {
             return false;
         };
-        face.blob = Blob::from(sfnt);
+        face.blob = sfnt;
         face.face_index = face_index;
+        face.em_ascender = em_ascender;
+        face.em_descender = em_descender;
         face.unit_metrics = unit_metrics;
         face.ascii_mask = ascii_mask;
         face.has_variable_wght = has_variable_wght;
@@ -600,8 +615,7 @@ impl FontRegistry {
         let Some(face) = self.active_font(font_id) else {
             return false;
         };
-        let old_len = face.blob.data().len();
-        let shared = self.blob_is_shared(index);
+        let freed = self.unshared_len(&face.blob, Some(index));
         let generation = self.generation.wrapping_add(1);
         let Some(face) = self.fonts.get_mut(index) else {
             return false;
@@ -609,9 +623,7 @@ impl FontRegistry {
         face.active = false;
         face.blob = Blob::from(Vec::new());
         face.generation = generation;
-        if !shared {
-            self.total_font_bytes = self.total_font_bytes.saturating_sub(old_len);
-        }
+        self.total_font_bytes = self.total_font_bytes.saturating_sub(freed);
         self.generation = generation;
         true
     }
@@ -994,14 +1006,19 @@ impl FontRegistry {
             .filter(|font| font.active)
     }
 
-    fn blob_is_shared(&self, index: usize) -> bool {
-        let Some(face) = self.fonts.get(index) else {
-            return false;
-        };
-        let ptr = face.blob.data().as_ptr();
-        self.fonts.iter().enumerate().any(|(other_index, other)| {
-            other_index != index && other.active && other.blob.data().as_ptr() == ptr
-        })
+    /// Bytes `blob` accounts for beside the faces other than `skip`: none when one of them
+    /// already holds it, so the budget counts what is stored rather than who refers to it.
+    fn unshared_len(&self, blob: &Blob<u8>, skip: Option<usize>) -> usize {
+        let shared = self
+            .fonts
+            .iter()
+            .enumerate()
+            .any(|(index, face)| Some(index) != skip && face.active && face.blob == *blob);
+        if shared {
+            0
+        } else {
+            blob.len()
+        }
     }
 
     fn fallback_in_list(
@@ -1234,6 +1251,12 @@ fn face_match_scores(
         font_style_match_score(style, font),
         weight_match_score_range(weight, font.weight_min, font.weight_max),
     )
+}
+
+/// Decode SFNT, WOFF or WOFF2 bytes once, into a blob that any number of faces and registries
+/// can hold without a copy.
+pub fn decode_font_blob(bytes: Vec<u8>) -> Result<Blob<u8>, FontError> {
+    decode_font_container(bytes).map(Blob::from)
 }
 
 fn decode_font_container(bytes: Vec<u8>) -> Result<Vec<u8>, FontError> {
@@ -1684,9 +1707,9 @@ fn oblique_candidate_rank(requested: f32, candidate: f32, is_italic: bool) -> (u
 #[cfg(test)]
 mod tests {
     use super::{
-        font_style_match_score, metrics_from_skrifa, sanitize_size, stretch_match_score_range,
-        style_match_score, validate_woff2_bounds, weight_match_score, FontError,
-        FontFaceDescriptors, FontFamilyRef, FontId, FontRegistry,
+        decode_font_blob, font_style_match_score, metrics_from_skrifa, sanitize_size,
+        stretch_match_score_range, style_match_score, validate_woff2_bounds, weight_match_score,
+        Blob, FontError, FontFaceDescriptors, FontFamilyRef, FontId, FontRegistry,
         FontStyle::{Italic, Normal, Oblique},
         FontWeight, GenericFamily, UnicodeRange, MAX_FONT_BYTES, MAX_TOTAL_FONT_BYTES,
     };
@@ -2308,6 +2331,86 @@ mod tests {
         ));
         assert!(registry.fonts[0].covers_char(Some('A')));
         assert!(!registry.fonts[0].covers_char(Some('a')));
+    }
+
+    #[test]
+    fn faces_that_hold_one_blob_count_its_bytes_once() {
+        let ttc = build_two_face_ttc(&real_font_bytes("Arimo.ttf"));
+        let mut registry = FontRegistry::new();
+        let ids = registry
+            .register_font_bytes(ttc.clone(), Some("TTC"), Vec::new())
+            .expect("ttc registers");
+        let full = decode_font_blob(real_font_bytes("InterVariable.ttf")).expect("sfnt decodes");
+        assert!(registry.replace_font_blob(ids[0], full.clone(), 0));
+        assert_eq!(registry.total_font_bytes(), ttc.len() + full.len());
+        assert!(registry.replace_font_blob(ids[1], full.clone(), 0));
+        assert_eq!(registry.total_font_bytes(), full.len());
+        assert_eq!(registry.fonts[0].blob, registry.fonts[1].blob);
+        assert!(registry.unregister_font(ids[0]));
+        assert_eq!(registry.total_font_bytes(), full.len());
+        assert!(registry.unregister_font(ids[1]));
+        assert_eq!(registry.total_font_bytes(), 0);
+        for family in ["One", "Two"] {
+            registry
+                .register_font_blob(full.clone(), regular_face(family))
+                .expect("shared blob registers");
+        }
+        assert_eq!(registry.total_font_bytes(), full.len());
+    }
+
+    #[test]
+    fn cloned_registries_share_font_bytes_and_register_apart() {
+        let mut registry = FontRegistry::new();
+        let base = registry
+            .register_font_with_descriptors(
+                real_font_bytes("Arimo.ttf"),
+                FontFaceDescriptors {
+                    family: Some("Base".into()),
+                    unicode_ranges: vec![UnicodeRange {
+                        start: 0x41,
+                        end: 0x5a,
+                    }],
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("base registers")[0];
+        registry.set_generic_family(GenericFamily::Serif, "Base");
+        registry.register_family_alias("Alias", "Base");
+        registry.set_script_fallbacks("Latn", &["Base"]);
+        let (generation, bytes) = (registry.generation(), registry.total_font_bytes());
+
+        let mut first = registry.clone();
+        let mut second = registry.clone();
+        for clone in [&first, &second] {
+            assert_eq!(clone.font_blob(base), registry.font_blob(base));
+            assert_eq!(clone.generation(), generation);
+            assert_eq!(clone.total_font_bytes(), bytes);
+            assert_eq!(clone.families_summary(), registry.families_summary());
+            assert_eq!(clone.metrics(base, 16.0), registry.metrics(base, 16.0));
+        }
+
+        let mono = decode_font_blob(real_font_bytes("NotoSansMono.ttf")).expect("sfnt decodes");
+        let inter = decode_font_blob(real_font_bytes("InterVariable.ttf")).expect("sfnt decodes");
+        let mono_id = first
+            .register_font_blob(mono.clone(), regular_face("Mono"))
+            .expect("mono registers")[0];
+        let inter_id = second
+            .register_font_blob(inter.clone(), regular_face("Inter"))
+            .expect("inter registers")[0];
+        assert_eq!(mono_id, inter_id, "both take the next free id");
+        assert_eq!(first.font_blob(mono_id), Some((&mono, 0)));
+        assert_eq!(second.font_blob(inter_id), Some((&inter, 0)));
+        assert_eq!((registry.len(), registry.generation()), (1, generation));
+        assert_eq!(registry.total_font_bytes(), bytes);
+
+        assert!(first.replace_font_blob(base, mono, 0));
+        assert!(second.unregister_font(base));
+        let resolve = |registry: &FontRegistry| {
+            registry.resolve(&["Alias"], GenericFamily::Serif, 400.0, Normal, Some('A'))
+        };
+        assert_eq!(resolve(&registry), Some(base));
+        assert_eq!(resolve(&second), Some(inter_id));
+        assert_ne!(first.font_blob(base), registry.font_blob(base));
     }
 
     #[test]
@@ -3076,7 +3179,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_font_bytes_keeps_id_and_descriptors() {
+    fn replace_font_blob_keeps_id_and_descriptors() {
         let arimo = real_font_bytes("Arimo.ttf");
         let inter = real_font_bytes("InterVariable.ttf");
         let mut registry = FontRegistry::new();
@@ -3097,7 +3200,8 @@ mod tests {
             )
             .expect("font registers")[0];
         let before_generation = registry.generation();
-        assert!(registry.replace_font_bytes(id, inter.clone(), 0));
+        let inter_blob = Blob::from(inter.clone());
+        assert!(registry.replace_font_blob(id, inter_blob.clone(), 0));
         assert_eq!(registry.len(), 1);
         assert_eq!(registry.generation(), before_generation.wrapping_add(1));
         assert_eq!(registry.total_font_bytes(), inter.len());
@@ -3110,6 +3214,11 @@ mod tests {
             16.0,
         );
         assert_eq!(registry.metrics(id, 16.0).expect("metrics"), expected);
+        let mut fresh = FontRegistry::new();
+        let fresh_id = fresh
+            .register_font_blob(inter_blob.clone(), regular_face("Fresh"))
+            .expect("fresh face registers")[0];
+        assert_eq!(registry.em_box(id, 1000.0), fresh.em_box(fresh_id, 1000.0));
         let face = &registry.fonts[id.index() as usize];
         assert_eq!(face.family, "Upgrade");
         assert_eq!((face.weight_min, face.weight_max), (500.0, 700.0));
@@ -3131,15 +3240,15 @@ mod tests {
         assert_eq!(summary.len(), 1);
         assert_eq!(summary[0].name, "Upgrade");
         assert!(summary[0].has_variable_wght && summary[0].has_italic);
-        assert!(!registry.replace_font_bytes(id, b"bad".to_vec(), 0));
+        assert!(!registry.replace_font_blob(id, Blob::from(b"bad".to_vec()), 0));
         assert_eq!(
             registry.font_data(id).expect("font data").0,
             inter.as_slice()
         );
         let unknown = FontId::from_index(99).expect("id builds");
-        assert!(!registry.replace_font_bytes(unknown, inter.clone(), 0));
+        assert!(!registry.replace_font_blob(unknown, inter_blob.clone(), 0));
         assert!(registry.unregister_font(id));
-        assert!(!registry.replace_font_bytes(id, inter, 0));
+        assert!(!registry.replace_font_blob(id, inter_blob, 0));
         assert_eq!(registry.total_font_bytes(), 0);
     }
 
