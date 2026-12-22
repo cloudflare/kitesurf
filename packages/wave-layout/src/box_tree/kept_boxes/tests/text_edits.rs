@@ -118,6 +118,32 @@ fn an_edited_text_costs_the_same_on_a_longer_page() {
     }
 }
 
+/// A cache with a fixed size would lose boxes at random on a page this large, and lay each of them
+/// out again after every edit. The rows are empty, because only their number matters.
+#[test]
+fn a_change_lays_out_the_same_boxes_on_a_huge_page() {
+    let work = [20_000, 60_000].map(|count| {
+        let rows = "<p class='row'></p>".repeat(count / 2);
+        let body = format!("<div>{rows}<p id='x'>one</p>{rows}</div>");
+        let mut page = Page::new(".row{height:1px}", &body);
+        let element = page.only("#x");
+        page.edit(element, Edit::Set, "another");
+        let (builds, edited) = page.work_of_layout();
+        assert_eq!(builds, 0, "an edit among {count} rows");
+        assert_eq!(page.reused(), (count, 0), "an edit among {count} rows");
+
+        let row = page.create("p", "row", "new");
+        assert!(page.doc.insert_before(element, row));
+        let (_, inserted) = page.work_of_layout();
+        assert_eq!(page.reused(), (count + 1, 0), "a new row among {count}");
+        let boxes = page.engine.boxes().len();
+        assert!(page.engine.cache.len() <= boxes, "one layout for each box");
+        [edited, inserted]
+    });
+    assert_eq!(work[0], work[1], "3x the rows add no layouts");
+    assert!(work[0].iter().all(|&boxes| boxes <= 8), "{work:?}");
+}
+
 /// Containers keep the sizes that they measured until something in the box is dirty. No new boxes
 /// come with an edited text, so nothing else tells them that its size is out of date.
 #[test]
@@ -262,7 +288,7 @@ fn widths_of_older_texts_do_not_pile_up_in_the_cache() {
         page.edit(element, Edit::Set, &"w".repeat(width));
         page.layout();
         let layouts = page.engine.cache.len();
-        assert!(layouts <= 4 * boxes, "{width} letters: {layouts} layouts");
+        assert!(layouts <= boxes, "{width} letters: {layouts} layouts");
     }
     page.assert_same_as_fresh("a wide cell");
 }

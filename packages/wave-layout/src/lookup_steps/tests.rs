@@ -128,7 +128,7 @@ fn moving_boxes_on_every_frame_keeps_only_the_styles_in_use() {
             assert!(live <= all, "frame {frame}: {live} styles");
             assert!(slots <= 3 * all, "frame {frame}: {slots} slots");
             let layouts = page.engine.cache.len();
-            assert!(layouts <= 4 * all, "frame {frame}: {layouts} layouts");
+            assert!(layouts <= all, "frame {frame}: {layouts} layouts");
         }
         page.assert_matches_fresh_layout(&boxes);
     }

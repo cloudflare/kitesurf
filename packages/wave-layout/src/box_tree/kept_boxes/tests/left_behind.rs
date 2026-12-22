@@ -267,6 +267,25 @@ const MOVING: &[Moving] = &[
             <div><i></i>four four four four four</div><p class='t'>five</p></div>",
     },
     Moving {
+        name: "boxes that are laid out beside a float and then below it",
+        css: ".root{display:flow-root;width:110px} i{float:left;width:60px;height:20px}\
+            i.k1{width:40px} i.k2{width:20px;height:40px} .box{overflow:hidden;min-width:70px}\
+            b{display:inline-block;width:30px} p.k1{padding-top:12px} p.k2{height:30px}",
+        body: "<div class='root'><i class='c'></i><div class='box'><p>two</p><p>two</p>\
+            <div><p>six</p><b>a</b> <b>b</b></div><p class='t'>one</p></div><p class='t c'>end</p>\
+            <i class='c'></i><div class='box'><div><p>ten</p><p>ten</p></div></div></div>\
+            <p class='t c'>after</p>",
+    },
+    Moving {
+        name: "lines whose margin moves the floats beside them",
+        css: ".root{display:flow-root;width:110px} i{float:left;width:20px;height:24px}\
+            i.k1{width:50px} i.k2{height:9px} .gap{margin:9px 0} p.k1{padding-top:12px}\
+            p.k2{margin-bottom:14px} b{display:inline-block;width:30px}",
+        body: "<div class='root'><p class='t c'>one</p><div><i class='c'></i><p class='gap'></p>\
+            two two two <b>two</b></div><p class='t'>three</p><div><i></i><p class='gap'></p><div>\
+            four <i class='c'></i>four <b>four</b></div></div><p class='t'>five</p></div>",
+    },
+    Moving {
         name: "containers that try layouts of their items",
         css: ".outer{position:relative} .flex{display:flex} i{position:absolute;left:3px}\
             .column{display:flex;flex-direction:column} u{float:left;width:20px;height:14px}\
