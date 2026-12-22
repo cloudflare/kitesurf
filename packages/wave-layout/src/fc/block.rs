@@ -1233,7 +1233,7 @@ mod inner {
         if overflow_establishes_bfc(style.overflow_x) || overflow_establishes_bfc(style.overflow_y) { return true; }
         if style.float != FloatSide::None { return true; }
         if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) { return true; }
-        if style.has_contain_cb() { return true; }
+        if style.has_contain_cb() || style.is_size_container() { return true; }
         if style.align_content != AlignValue::Normal { return true; }
         matches!(style.display, DisplayMode::InlineBlock | DisplayMode::FlowRoot | DisplayMode::TableCell | DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid | DisplayMode::Table | DisplayMode::InlineTable)
     }

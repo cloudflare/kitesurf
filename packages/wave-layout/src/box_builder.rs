@@ -1495,8 +1495,11 @@ fn populate_replaced_metadata(
         }
     };
     meta.has_natural_size = has_natural_size;
-    apply_dimension_attr(doc, node, "width", &mut meta.natural_width);
-    apply_dimension_attr(doc, node, "height", &mut meta.natural_height);
+    // On other elements these attributes are presentational hints, which auto and revert undo.
+    if matches!(&*el.local_name, "canvas" | "svg") {
+        apply_dimension_attr(doc, node, "width", &mut meta.natural_width);
+        apply_dimension_attr(doc, node, "height", &mut meta.natural_height);
+    }
     if el.ns.is_svg() {
         if let Some(zoom) = doc.with_computed_style(node, |cv| cv.effective_zoom.value()) {
             if zoom != 1.0 {
@@ -2669,7 +2672,7 @@ mod tests {
         let pic = meta_for(&tree, &doc, "pic");
         assert_eq!(
             (pic.natural_width, pic.natural_height, pic.aspect_ratio),
-            (Some(40.0), Some(20.0), Some(2.0))
+            (None, None, None)
         );
         assert!(!pic.is_form_control);
         assert!(!pic.has_natural_size);

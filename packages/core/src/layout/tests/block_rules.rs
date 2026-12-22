@@ -157,6 +157,7 @@ fn zero_height_formatting_context_child_stops_parent_collapse() {
         html_height("<div><div style='overflow:hidden'></div></div>"),
         16.0
     );
+    assert_eq!(html_height("<div style='container-type:inline-size'></div>"), 16.0);
     assert_eq!(html_height("<div></div>"), 8.0);
     assert_eq!(html_height("<div style='float:left'></div>"), 8.0);
 }
