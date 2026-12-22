@@ -501,7 +501,7 @@ impl Builder<'_> {
         }
         let style_data = self.tree.style_by_id(style);
         let is_list_item = display == DisplayMode::ListItem || style_data.is_inline_list_item();
-        let kind = if style_data.is_inline_list_item() {
+        let kind = if style_data.is_inline_list_item() && display != DisplayMode::InlineBlock {
             BoxKind::Inline
         } else {
             let Some(kind) = box_kind_for_element(self.doc, node, el, display, rows.is_some())
@@ -1248,7 +1248,9 @@ impl Builder<'_> {
                 let style_data = self.tree.style_by_id(style_id);
                 (
                     marker_style_from_box(style_data.list_style_type),
-                    style_data.list_style_inside || style_data.is_inline_list_item(),
+                    style_data.list_style_inside
+                        || (style_data.is_inline_list_item()
+                            && style_data.display != DisplayMode::InlineBlock),
                 )
             };
             let symbol = symbol_list_style(&marker_style);
@@ -1263,6 +1265,7 @@ impl Builder<'_> {
                 None,
                 symbol,
             ) {
+                self.tree.set_pseudo_source(marker, node, pseudo);
                 self.tree.append_child(pseudo_box, marker);
             }
         }
@@ -1384,7 +1387,8 @@ impl Builder<'_> {
     fn push_list_marker(&mut self, node: NodeId, style: StyleId) {
         let marker_style = self.marker_style_for_node(node, style);
         let style_data = self.tree.style_by_id(style);
-        let inside = style_data.list_style_inside || style_data.is_inline_list_item();
+        let inside = style_data.list_style_inside
+            || (style_data.is_inline_list_item() && style_data.display != DisplayMode::InlineBlock);
         let computed = self.doc.probe_pseudo_style(node, PseudoElement::Marker);
         let marker_pseudo = computed.as_deref().map(extract_box_style);
         if marker_pseudo.as_ref().is_some_and(BoxStyle::content_none) {
@@ -2223,7 +2227,9 @@ fn implicit_list_op(
     let value = match (reversed, start) {
         (false, start) => start.unwrap_or(1).saturating_sub(1),
         (true, Some(start)) => start.saturating_add(1),
-        (true, None) => reversed_auto_start(doc, rules, node, "list-item", true, false, budget),
+        // The HTML list scope covers only this list, so its auto start must not
+        // read the following siblings of the list (a CSS reversed() scope does).
+        (true, None) => reversed_auto_start(doc, rules, node, "list-item", true, true, budget),
     };
     CounterOp::Reset {
         name: "list-item".to_string(),

@@ -764,9 +764,14 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     child_space.available = LogicalSize { inline, block: definite_block.unwrap_or(space.available.block) };
     child_space.pct_inline = Some(inline);
     child_space.fixed_inline = Some(inline);
-    let quirks_block = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { None };
+    let quirks_block = if space.quirks_mode && !space.pct_block_from_cell {
+        space.pct_block.or(space.fixed_block)
+    } else {
+        None
+    };
     child_space.pct_block = definite_block.or(quirks_block);
     child_space.fixed_block = definite_block.or(quirks_block);
+    child_space.pct_block_from_cell = false;
     child_space.used_inline = None;
     child_space.used_block = None;
     child_space.definite_block = false;
@@ -934,6 +939,17 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         let orthogonal = child_vertical != mode.is_vertical();
         let line_central = style.uses_central_baseline();
         let fallback = if line_central { center_baseline } else { under_margin_edge };
+        let is_control = ctx.boxes.get(id).is_some_and(|node| {
+            ctx.boxes.meta_of(node).is_form_control
+                || node.node_id.is_some_and(|n| {
+                    ctx.doc
+                        .and_then(|doc| doc.element(n))
+                        .is_some_and(|el| &*el.local_name == "button")
+                })
+        });
+        let block_end = phys_extent(atom.padding, atom.border, mode, style.direction).block_end;
+        let content_bottom = atom.margin_before + atom.block - block_end;
+        let empty_control = is_control && !is_replaced && kind == BoxKind::InlineBlock;
         let baseline = if is_replaced {
             let control_style = ctx.boxes.style(id).unwrap_or(style);
             let content_height = (child_size.block - pb_block_child).max(0.0);
@@ -945,7 +961,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             if orthogonal || !overflow_visible {
                 fallback
             } else {
-                last_baseline.or(first_baseline).unwrap_or(fallback)
+                last_baseline.or(first_baseline).unwrap_or(if empty_control { content_bottom } else { fallback })
             }
         } else {
             first_baseline.or(last_baseline).unwrap_or(fallback)

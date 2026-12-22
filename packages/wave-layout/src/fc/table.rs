@@ -693,6 +693,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.pct_block = use_block.then_some(block);
         child.fixed_block = use_block.then_some(block);
         child.definite_block = use_block;
+        child.pct_block_from_cell = use_block;
         child.used_inline = use_inline.then_some(inline);
         child.used_block = use_block.then_some(block);
         child.is_new_bfc = true;
@@ -1438,6 +1439,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                     child.pct_block = definite.then_some(cell_content_h);
                     child.fixed_block = None;
                     child.definite_block = definite;
+                    child.pct_block_from_cell = definite;
                 }
                 let frag = run.layout_cell(cell.box_id, &child);
                 if !visible {

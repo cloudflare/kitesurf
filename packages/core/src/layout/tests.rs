@@ -75,6 +75,7 @@ mod layout_perf_regressions;
 mod line_box_rules;
 mod list_marker;
 mod list_marker_w9;
+mod list_scopes_and_controls;
 mod masking_filters;
 mod nested_inline_abspos;
 mod nested_svg_rect;

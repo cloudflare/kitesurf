@@ -101,14 +101,28 @@ impl CounterResolver {
         }
     }
 
-    /// Exit an element, dropping descendant scopes while keeping its own scopes.
+    /// Exit an element. Descendant scopes go, and the element's own scope goes when an outer
+    /// counter of the same name is still in scope, so following siblings continue that one.
     pub fn exit_element(&mut self, node: NodeId) {
         let Some(position) = self.frames.iter().rposition(|frame| frame.node == node) else {
             return;
         };
         let depth = self.frames[position].depth;
         self.frames.truncate(position);
-        self.counters.retain(|counter| counter.depth <= depth);
+        let mut index = 0;
+        while index < self.counters.len() {
+            let counter = &self.counters[index];
+            let has_outer = counter.depth == depth
+                && self
+                    .counters
+                    .iter()
+                    .any(|outer| outer.depth < depth && outer.name == counter.name);
+            if counter.depth > depth || has_outer {
+                self.counters.remove(index);
+            } else {
+                index += 1;
+            }
+        }
     }
 
     /// Return the innermost value of `name`, or zero when no counter is in scope.
@@ -366,9 +380,9 @@ mod tests {
         assert_eq!(r.value("c"), 3);
         assert_eq!(r.values("c"), vec![0, 7, 3]);
         exit(&mut r, 2);
-        assert_eq!(r.values("c"), vec![0, 7, 3]);
-        exit(&mut r, 1);
         assert_eq!(r.values("c"), vec![0, 7]);
+        exit(&mut r, 1);
+        assert_eq!(r.values("c"), vec![0]);
         enter(&mut r, 3, &[reset("c", 9)]);
         assert_eq!(r.values("c"), vec![0, 9]);
         enter(&mut r, 4, &[inc("c", 1)]);

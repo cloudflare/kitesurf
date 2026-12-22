@@ -267,9 +267,11 @@ impl<'a> LayoutCtx<'a> {
         if is_cb && self.oof_candidates.len() > oof_mark {
             self.resolve_oof_for_cb(box_id, frag_id, oof_mark, space);
         }
-        if kind == BoxKind::Block
-            && self.boxes.style_by_id(style_id).display == DisplayMode::ListItem
-        {
+        let marker_style = self.boxes.style_by_id(style_id);
+        let has_outside_list_marker = (kind == BoxKind::Block
+            && marker_style.display == DisplayMode::ListItem)
+            || (kind == BoxKind::InlineBlock && marker_style.is_inline_list_item());
+        if has_outside_list_marker {
             self.layout_outside_marker(box_id, frag_id, space);
         }
         self.apply_style_flags(box_id, frag_id);

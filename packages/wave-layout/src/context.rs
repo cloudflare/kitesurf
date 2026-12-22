@@ -390,6 +390,8 @@ pub struct ConstraintSpace {
     /// Whether `pct_block` reaches past an auto-height parent. Quirks mode allows that for
     /// percentages only.
     pub quirk_pct_block: bool,
+    /// `pct_block` came from a table cell's own height and stops at this box's children.
+    pub pct_block_from_cell: bool,
     pub orthogonal: bool,
     /// Measure the content size without the root box's preferred inline size.
     pub ignore_preferred_inline: bool,
@@ -431,6 +433,7 @@ impl ConstraintSpace {
             definite_block: false,
             stretch_collapses: (false, false),
             quirk_pct_block: false,
+            pct_block_from_cell: false,
             orthogonal: false,
             ignore_preferred_inline: false,
             subgrid_cols: None,
@@ -451,6 +454,7 @@ impl ConstraintSpace {
         hasher.write_bool(self.stretch_collapses.0);
         hasher.write_bool(self.stretch_collapses.1);
         hasher.write_bool(self.quirk_pct_block);
+        hasher.write_bool(self.pct_block_from_cell);
         hasher.write_bool(self.orthogonal);
         hasher.write_bool(self.ignore_preferred_inline);
         hasher.write_f32(self.bfc_inline_offset);

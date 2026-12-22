@@ -612,7 +612,14 @@ fn a_pseudo_list_item_gets_a_marker() {
     );
     let doc = dom.doc_for_test().borrow();
     let boxes = doc.layout.boxes();
-    let dump = format!("{boxes:?}");
-    let markers = dump.matches("pseudo: Marker").count();
+    let root = boxes.root().expect("root box");
+    let mut stack = vec![root];
+    let mut markers = 0;
+    while let Some(id) = stack.pop() {
+        if boxes.get(id).is_some_and(|node| node.is_outside_marker()) {
+            markers += 1;
+        }
+        stack.extend(boxes.children(id));
+    }
     assert_eq!(markers, 3, "marker boxes: {markers}");
 }

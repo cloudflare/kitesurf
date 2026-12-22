@@ -1957,7 +1957,7 @@ mod tests {
     fn counter_changes_relay_out_the_markers_of_clean_list_items() {
         let mut doc = Document::from_html(
             "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
-             <ol><li id='a'>a</li><li id='b'>b</li><li id='c'>c</li></ol></body></html>",
+             <ol id='list'><li id='a'>a</li><li id='b'>b</li><li id='c'>c</li></ol></body></html>",
         );
         doc.resolve_styles();
         let mut text = TextContext::new();
@@ -1965,7 +1965,7 @@ mod tests {
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
         let before = outside_marker_rect(&engine, node_id(&doc, "c")).width;
         assert!(doc.set_attr(
-            node_id(&doc, "a"),
+            node_id(&doc, "list"),
             markup5ever::LocalName::from("style"),
             wave_dom::element::NamespaceId::None,
             None,

@@ -134,6 +134,11 @@ mod inner {
         (out.pct_inline, out.pct_block) = pick(pw, ph);
         let (fw, fh) = src_phys(space.fixed_inline, space.fixed_block);
         (out.fixed_inline, out.fixed_block) = pick(fw, fh);
+        if space.pct_block_from_cell && !src.is_vertical() && mode.is_vertical() {
+            out.pct_inline = None;
+            out.fixed_inline = None;
+            out.pct_block_from_cell = false;
+        }
         let (uw, uh) = src_phys(space.used_inline, space.used_block);
         (out.used_inline, out.used_block) = pick(uw, uh);
         out
@@ -406,8 +411,9 @@ mod inner {
         let mut local_exclusions = ExclusionSpace::new();
         let exclusions: &mut ExclusionSpace = if establishes { &mut local_exclusions } else { parent_exclusions };
         let (content_origin_x, content_origin_y) = (border[3] + padding[3], border[0] + padding[0]);
-        let quirks_inherited = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { None };
-        let definite_from_space = if space.definite_block { space.pct_block.or(space.fixed_block) } else { None };
+        let from_cell = space.pct_block_from_cell;
+        let quirks_inherited = if space.quirks_mode && !from_cell { space.pct_block.or(space.fixed_block) } else { None };
+        let definite_from_space = if space.definite_block && !from_cell { space.pct_block.or(space.fixed_block) } else { None };
         let look_through = if node.kind == BoxKind::AnonymousBlock { block_basis } else { None };
         let child_pct_block = explicit_content.or(look_through).or(definite_from_space).or(quirks_inherited);
         let margin = logical_to_physical_margins(LogicalMargins {
@@ -495,6 +501,7 @@ mod inner {
             collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
             stretch_collapses: (collapse_top, collapse_bottom),
             quirk_pct_block: explicit_content.or(definite_from_space).is_none(),
+            pct_block_from_cell: node.kind == BoxKind::TableCell,
             open_strut,
             parent_margin_bottom: margin_block_end_initial,
             bfc_inline_offset, bfc_block_offset, bfc_container_inline,
@@ -724,6 +731,7 @@ mod inner {
         collapse_top_open: bool, collapse_bottom_allowed: bool, collapsed_top: MarginStrut,
         stretch_collapses: (bool, bool),
         quirk_pct_block: bool,
+        pct_block_from_cell: bool,
         /// Margins already counted in `bfc_block_offset` while the top edge can still collapse.
         open_strut: MarginStrut,
         parent_margin_bottom: f32,
@@ -800,6 +808,7 @@ mod inner {
             space.direction = self.dir;
             space.stretch_collapses = self.stretch_collapses;
             space.quirk_pct_block = self.quirk_pct_block;
+            space.pct_block_from_cell = self.pct_block_from_cell;
             space.orthogonal = false;
             space.ignore_preferred_inline = false;
             space.available.inline = self.content_inline;
