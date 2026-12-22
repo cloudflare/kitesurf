@@ -155,13 +155,24 @@ pub(crate) fn take_pending_completion(
 }
 
 /// Throws an engine error at `instruction_pc` and unwinds to a handler.
-pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, error: JsError) -> OpResult {
+pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) -> OpResult {
     vm.pending_error = None;
     if let Some(value) = vm.take_thrown_value(&error) {
         vm.pending_thrown_error = Some(error);
         vm.pending_throw = Some(value);
         return propagate(vm, instruction_pc);
     }
+    if error.span.is_none() {
+        error.span = vm.frames.last().and_then(|frame| {
+            let chunk = vm.chunks.get(frame.chunk)?;
+            chunk
+                .as_resident()?
+                .spans
+                .get(instruction_pc as usize)
+                .copied()
+        });
+    }
+    vm.pending_thrown_error = Some(error.clone());
     vm.pending_throw = Some(make_error_value(vm, &error));
     propagate(vm, instruction_pc)
 }
@@ -259,9 +270,21 @@ pub(crate) fn thrown_to_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: 
         let message = error_text_property(vm, host, value, "message")
             .or_else(|| recorded.as_ref().map(|error| error.message.clone()))
             .unwrap_or_default();
-        JsError::new(kind, message)
+        let mut error = JsError::new(kind, message);
+        error.span = recorded.as_ref().and_then(|recorded| recorded.span);
+        if error.span.is_none() {
+            error.stack =
+                error_text_property(vm, host, value, "stack").filter(|text| !text.is_empty());
+        }
+        error
     } else if value.is_object() {
-        if let Some(recorded) = recorded {
+        if let Some(mut recorded) = recorded {
+            if recorded.span.is_none()
+                && let Some(stack) =
+                    error_text_property(vm, host, value, "stack").filter(|text| !text.is_empty())
+            {
+                recorded.stack = Some(stack);
+            }
             recorded
         } else if let Some(message) = error_text_property(vm, host, value, "message") {
             JsError::new(ErrorKind::Error, message)
@@ -445,5 +468,22 @@ mod tests {
                 return e instanceof TypeError && e !== sentinel && e.name === \"TypeError\"; \
             } return false; })()";
         assert_eq!(eval_fresh(source).expect("stale identity guard"), "true");
+    }
+
+    #[test]
+    fn runtime_errors_record_the_instruction_span() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        let mut host = crate::DefaultHost;
+        let source = "var a = null;\na.x;";
+        let error = realm
+            .vm
+            .eval_source_named(&mut host, source, Some("https://example.test/span.js"))
+            .expect_err("type error");
+        let span = error.span.expect("runtime error span");
+        assert!(
+            span.start >= 14,
+            "span {span:?} points into the failing statement"
+        );
+        assert!(span.end > span.start);
     }
 }

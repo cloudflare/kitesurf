@@ -41,6 +41,8 @@ pub struct JsError {
     pub kind: ErrorKind,
     pub message: String,
     pub span: Option<Span>,
+    /// Stack text read from an uncaught Error object, when the host provided one.
+    pub stack: Option<String>,
 }
 
 impl JsError {
@@ -50,6 +52,7 @@ impl JsError {
             kind,
             message: message.into(),
             span: None,
+            stack: None,
         }
     }
 
@@ -59,6 +62,7 @@ impl JsError {
             kind: ErrorKind::SyntaxError,
             message: message.into(),
             span: Some(span),
+            stack: None,
         }
     }
 }

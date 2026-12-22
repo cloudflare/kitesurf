@@ -54,12 +54,15 @@ impl RuntimeError {
             kind: error.kind,
             message: message.clone(),
             span: error.span,
+            stack: error.stack.clone(),
         };
-        let stack = match source {
-            Some((text, url)) if !url.is_empty() => {
-                FormattedError::at_source(&described, text, url).stack
-            }
-            _ => FormattedError::from_js_error(&described).stack,
+        let stack = if let Some(stack) = error.stack.as_deref() {
+            stack.to_owned()
+        } else if let Some((text, url)) = source {
+            let url = if url.is_empty() { "<inline>" } else { url };
+            FormattedError::at_source(&described, text, url).stack
+        } else {
+            FormattedError::from_js_error(&described).stack
         };
         Self {
             kind: error.kind,
@@ -99,8 +102,8 @@ pub(crate) fn error_to_js(error: &RuntimeError) -> JsValue {
         }
         ErrorKind::Error | ErrorKind::InternalError => js_sys::Error::new(&error.message).into(),
     };
-    // Keep a Wind source location; plain messages keep V8's generated stack.
-    if error.stack.contains('\n') || error.kind == ErrorKind::InternalError {
+    // Always use the Wind stack format; V8's stack was captured inside wasm-glue.
+    if !error.stack.is_empty() {
         set_string_prop(&value, "stack", &error.stack);
     }
     value
