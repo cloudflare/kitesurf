@@ -102,10 +102,10 @@ fn target_of(vm: &Vm, value: Value) -> Option<ObjectId> {
     (!class && is_callable(vm, value)).then_some(id)
 }
 
-struct BoundFunction {
-    target: Value,
-    this: Value,
-    args: Args,
+pub(super) struct BoundFunction {
+    pub(super) target: Value,
+    pub(super) this: Value,
+    pub(super) args: Args,
 }
 
 /// Calls a bound function from native code. Kept apart from its caller, whose stack frame is
@@ -126,7 +126,7 @@ pub(super) fn invoke_bound(
 }
 
 /// Reads what `bind` stored in `callee`, or `None` when it is not a bound function.
-fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunction> {
+pub(super) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunction> {
     let header = vm.heap.header(callee);
     if header.kind != ObjectKind::Closure {
         return None;

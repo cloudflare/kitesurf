@@ -98,24 +98,36 @@ fn step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, regs: BuiltinIter) -> Result<
         write(vm, regs.iter, Value::from_i32(position.saturating_add(1)));
         array_item(vm, host, next, position)?
     } else {
-        let intrinsics = &vm.intrinsics;
-        match next.as_object() {
-            None => return Ok(false),
-            id if id == intrinsics.array_iterator.next => array::iterator_step(vm, host, iterator)?,
-            id if id == intrinsics.map_iterator.next => {
-                collections::map_iterator_step(vm, iterator)?
-            }
-            id if id == intrinsics.set_iterator.next => {
-                collections::set_iterator_step(vm, iterator)?
-            }
-            Some(_) => return Ok(false),
-        }
+        let Some(item) = advance_builtin(vm, host, iterator, next)? else {
+            return Ok(false);
+        };
+        item
     };
     write(vm, regs.value, item.unwrap_or(Value::UNDEFINED));
     if item.is_none() {
         write(vm, regs.iter + 2, Value::TRUE);
     }
     Ok(true)
+}
+
+/// Returns the next item of a built-in iterator, which is `None` at its end. The outer `None`
+/// stands for a `next` method of the page, which has to be called.
+#[inline]
+pub(crate) fn advance_builtin(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+    next: Value,
+) -> Result<Option<Option<Value>>, JsError> {
+    let intrinsics = &vm.intrinsics;
+    let item = match next.as_object() {
+        None => return Ok(None),
+        id if id == intrinsics.array_iterator.next => array::iterator_step(vm, host, iterator)?,
+        id if id == intrinsics.map_iterator.next => collections::map_iterator_step(vm, iterator)?,
+        id if id == intrinsics.set_iterator.next => collections::set_iterator_step(vm, iterator)?,
+        Some(_) => return Ok(None),
+    };
+    Ok(Some(item))
 }
 
 fn array_item(
