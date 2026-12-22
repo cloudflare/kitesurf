@@ -14,6 +14,7 @@ pub(crate) use build::TextBuilder;
 pub(crate) use text::Text;
 
 mod build;
+mod key;
 mod text;
 mod view;
 pub(crate) use view::TextView;
@@ -100,8 +101,7 @@ impl StringKind {
 pub struct JsStringData {
     pub hash: u32,
     pub kind: StringKind,
-    /// `true` when every code unit is below `0x80`.
-    pub ascii: bool,
+    traits: key::Traits,
 }
 
 enum Pending {
@@ -180,7 +180,7 @@ impl StringArena {
             JsStringData {
                 hash: 0,
                 kind,
-                ascii,
+                traits: key::Traits::new(ascii),
             },
             bytes,
         );
@@ -204,7 +204,7 @@ impl StringArena {
         if !id.is_gc_managed() {
             return true;
         }
-        self.get(id).is_some_and(|data| data.ascii)
+        self.get(id).is_some_and(|data| data.traits.is_ascii())
     }
 
     /// Returns `true` when every code unit of `id` is below `0x80`.
@@ -321,7 +321,7 @@ impl StringArena {
                     && parent_len > 64
                     && (clamped < 64 || (clamped as usize) * 16 < parent_len as usize);
                 if !small && !(start == 0 && clamped == parent_len) {
-                    let ascii = data.ascii;
+                    let ascii = data.traits.is_ascii();
                     let kind = StringKind::Slice {
                         parent,
                         start,
@@ -390,7 +390,7 @@ impl StringArena {
                 } else {
                     None
                 };
-                Some((parent_data.ascii, copied))
+                Some((parent_data.traits.is_ascii(), copied))
             }
         };
         if let Some((ascii, copied)) = flat {
@@ -436,7 +436,7 @@ impl StringArena {
             return StringId::EMPTY;
         };
         let root_len = data.kind.len();
-        let root_ascii = data.ascii;
+        let root_ascii = data.traits.is_ascii();
         let small = copy_small
             && !matches!(data.kind, StringKind::Utf16(_))
             && root_len > 64
@@ -575,7 +575,7 @@ impl StringArena {
             old_bytes = payload_bytes(&data.kind);
             data.kind = kind;
             data.hash = 0;
-            data.ascii = ascii;
+            data.traits = data.traits.with_ascii(ascii);
         }
         self.live_bytes = self.live_bytes.saturating_sub(old_bytes) + new_bytes;
     }

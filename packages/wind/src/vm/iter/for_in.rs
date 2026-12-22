@@ -20,7 +20,7 @@ pub(crate) fn for_in_start(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Va
         let (mut keys, mut seen): (Vec<Value>, std::collections::HashSet<Atom>) = (Vec::new(), Default::default()); let mut current = source;
         for _ in 0..256 {
             let own_keys = match current.as_object() { Some(id) if vm.heap.header(id).kind == ObjectKind::Host => { let handle = vm.heap.header(id).host_handle(); host.host_own_keys(vm, handle)? }, Some(_) => crate::vm::own_property_keys(vm, host, current)?, None => Vec::new() }; for &key in &own_keys { vm.root_temp(key); }
-            for &key in &own_keys { if !key.is_string() { continue; } let Some(id) = key.as_string() else { continue }; let atom = crate::vm::ops::string_to_atom(vm, id);
+            for &key in &own_keys { if !key.is_string() { continue; } let Some(id) = key.as_string() else { continue }; let atom = ops::string_to_atom(vm, id);
                 if !seen.insert(atom) { continue; }
                 if let Some(desc) = property_cold::get_own_property_desc(vm, host, current, key)? && desc.enumerable == Some(true) { keys.push(key); }
             }
@@ -112,7 +112,7 @@ pub(super) fn for_in_next(
         let Some(id) = key.as_string() else {
             continue;
         };
-        let atom = crate::vm::ops::string_to_atom(vm, id);
+        let atom = ops::string_to_atom(vm, id);
         // The body may have deleted a key that the loop has not reached yet.
         // The specification says that such a key must not be visited.
         if property_cold::has_property_full(vm, host, target, atom)? {

@@ -18,15 +18,13 @@ use super::{
     read_reg, set_dest, top_chunk, write_reg,
 };
 
-const EVAL_VARS_NAME: &str = "\0ks_eval_vars";
-
 fn frame_strict(vm: &Vm) -> bool {
     vm.frames
         .last()
         .is_some_and(|frame| frame.has_flag(FRAME_IS_STRICT))
 }
 
-fn is_variable_object_marker(vm: &Vm, value: Value, marker: Atom) -> bool {
+pub(super) fn is_variable_object(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {
         return false;
     };
@@ -37,7 +35,7 @@ fn is_variable_object_marker(vm: &Vm, value: Value, marker: Atom) -> bool {
     vm.heap
         .dicts
         .get_raw(h.aux)
-        .is_some_and(|dict| dict.get(marker).is_some())
+        .is_some_and(|dict| dict.get(Atom::EVAL_VARS).is_some())
 }
 
 fn variable_object_has(vm: &Vm, value: Value, atom: Atom) -> bool {
@@ -51,16 +49,10 @@ fn variable_object_has(vm: &Vm, value: Value, atom: Atom) -> bool {
         .is_some_and(|dict| dict.get(atom).is_some())
 }
 
-pub(super) fn is_variable_object(vm: &mut Vm, value: Value) -> bool {
-    let marker = vm.atoms.intern(EVAL_VARS_NAME);
-    is_variable_object_marker(vm, value, marker)
-}
-
 fn new_variable_object(vm: &mut Vm) -> Value {
-    let marker = vm.atoms.intern(EVAL_VARS_NAME);
     let mut dict = DictObject::new();
     dict.insert(
-        marker,
+        Atom::EVAL_VARS,
         PropertyFlags::DEFAULT,
         Value::TRUE,
         Value::UNDEFINED,
@@ -184,7 +176,6 @@ fn find_binding(
     atom: Atom,
 ) -> Result<Option<Value>, JsError> {
     let unscopables = Atom::from_symbol(crate::builtins::symbol::SYMBOL_UNSCOPABLES);
-    let marker = vm.atoms.intern(EVAL_VARS_NAME);
     let mut node = source_node(vm, base, source);
     let mut walked = 0u16;
     while let Some(value) = node {
@@ -198,7 +189,7 @@ fn find_binding(
         };
         vm.root_temp(obj);
         vm.root_temp(parent);
-        if is_variable_object_marker(vm, obj, marker) {
+        if is_variable_object(vm, obj) {
             if variable_object_has(vm, obj, atom) {
                 return Ok(Some(obj));
             }
@@ -367,7 +358,6 @@ fn variable_scope(
     let source = (args.arg0 >> 8) as u8;
     let atom = op_atom(vm, args.atom16())?;
     let declare = args.b2() != 0;
-    let marker = vm.atoms.intern(EVAL_VARS_NAME);
     let mut node = source_node(vm, base, source);
     let mut found = Value::UNDEFINED;
     while let Some(value) = node {
@@ -377,7 +367,7 @@ fn variable_scope(
         };
         vm.root_temp(obj);
         vm.root_temp(parent);
-        if is_variable_object_marker(vm, obj, marker) {
+        if is_variable_object(vm, obj) {
             if declare {
                 declare_in_variable_object(vm, obj, atom);
             }

@@ -199,6 +199,8 @@ pub enum ObjectKind {
     TypedArray,
     /// Mapped `arguments` object with parameter cells.
     Arguments,
+    /// `String` object that has not stored its characters as properties.
+    BoxedString,
 }
 
 impl ObjectKind {
@@ -231,6 +233,7 @@ impl ObjectKind {
             18 => Self::ArrayBuffer,
             19 => Self::TypedArray,
             20 => Self::Arguments,
+            21 => Self::BoxedString,
             _ => Self::Free,
         }
     }

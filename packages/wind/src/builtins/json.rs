@@ -9,7 +9,7 @@ use super::json_codec::{
 };
 use super::object::{define_data, is_callable};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
-use crate::atom::AtomTable;
+use crate::atom::{Atom, AtomTable};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, Heap, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
@@ -60,9 +60,7 @@ fn is_raw_json(vm: &Vm, id: ObjectId) -> bool {
 
 fn is_boxed_wrapper(vm: &Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
-    header.kind == ObjectKind::Ordinary
-        && header.shape == ShapeId::DICT
-        && (0x4b53_6201..=0x4b53_6205).contains(&header.aux_u32)
+    super::number::may_be_boxed(header) && (0x4b53_6201..=0x4b53_6205).contains(&header.aux_u32)
 }
 
 fn boxed_bigint(vm: &Vm, id: ObjectId) -> Option<Value> {
@@ -123,7 +121,7 @@ fn to_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> 
 }
 
 fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
-    let length_atom = crate::atom::Atom::LENGTH;
+    let length_atom = Atom::LENGTH;
     let length = get_property(vm, host, value, length_atom)?;
     vm.root_temp(length);
     to_length(vm, host, length)
@@ -519,7 +517,7 @@ fn serialize_property(
     let mut value = holder_get(vm, host, holder, key)?;
     vm.root_temp(value);
     if value.is_object() || value.is_bigint() {
-        let to_json_atom = vm.atoms.intern("toJSON");
+        let to_json_atom = Atom::TO_JSON;
         let to_json = get_property(vm, host, value, to_json_atom)?;
         if is_callable(vm, to_json) {
             let call_args = [key];

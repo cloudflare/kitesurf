@@ -90,7 +90,7 @@ pub(super) fn set_on_proto(
 ) -> Result<Inherited, JsError> {
     let mut current = vm.heap.header(id).proto;
     while let Some(proto) = current {
-        let header = super::observe_closure_meta(vm, proto, vm.heap.header(proto), atom);
+        let header = vm.heap.header(proto);
         if header.kind == ObjectKind::Host {
             if let Some(handled) =
                 set_on_host_proto(vm, host, (id, proto), recv, atom, value, strict)?
@@ -112,6 +112,7 @@ pub(super) fn set_on_proto(
                 Inherited::Refused
             });
         }
+        let header = super::observe_closure_meta(vm, proto, header, atom);
         if header.kind == ObjectKind::TypedArray
             && is_integer_indexed(vm, proto)
             && let Some(index) = canonical_numeric_index(vm, atom)

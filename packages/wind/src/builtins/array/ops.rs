@@ -147,8 +147,7 @@ fn append_object_text(
     out: &mut TextBuilder,
     active: &mut Active,
 ) -> R<()> {
-    for name in ["toString", "valueOf"] {
-        let atom = vm.atoms.intern(name);
+    for atom in [Atom::TO_STRING, Atom::VALUE_OF] {
         let method = get_property(vm, host, value, atom)?;
         if !is_callable(vm, method) {
             continue;
@@ -807,7 +806,7 @@ pub(super) fn make_array_iterator(
         let Some(array_proto) = vm.intrinsics.array_proto else {
             return Err(err(ErrorKind::InternalError, "missing Array.prototype"));
         };
-        let proto_atom = hidden_iter_atom(vm, ITER_PROTO_SLOT);
+        let proto_atom = Atom::ARRAY_ITER_PROTO;
         let proto_value = get_property(vm, host, Value::from_object(array_proto), proto_atom)?;
         let id = fresh_object(
             vm,
@@ -818,9 +817,9 @@ pub(super) fn make_array_iterator(
         );
         let iterator = Value::from_object(id);
         vm.root_temp(iterator);
-        let target_slot = hidden_iter_atom(vm, ITER_TARGET_SLOT);
-        let index_slot = hidden_iter_atom(vm, ITER_INDEX_SLOT);
-        let kind_slot = hidden_iter_atom(vm, ITER_KIND_SLOT);
+        let target_slot = Atom::ARRAY_ITER_TARGET;
+        let index_slot = Atom::ARRAY_ITER_INDEX;
+        let kind_slot = Atom::ARRAY_ITER_KIND;
         // Other attributes would turn the iterator into a dictionary. No script sees the fields.
         let flags = PropertyFlags::DEFAULT;
         crate::builtins::object::define_data(vm, id, target_slot, this, flags)?;
@@ -886,7 +885,7 @@ pub(crate) fn iterator_at(
     position: i32,
 ) -> R<Value> {
     let iterator = make_array_iterator(vm, host, array, 1)?;
-    let slot = hidden_iter_atom(vm, ITER_INDEX_SLOT);
+    let slot = Atom::ARRAY_ITER_INDEX;
     set_property(vm, host, iterator, slot, Value::from_i32(position), false)?;
     Ok(iterator)
 }
@@ -942,7 +941,7 @@ pub(crate) fn iterator_step(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         super::iter_slots::require_own_iterator_slots(vm, this)?;
-        let kind_slot = hidden_iter_atom(vm, ITER_KIND_SLOT);
+        let kind_slot = Atom::ARRAY_ITER_KIND;
         let kind_value = get_property(vm, host, this, kind_slot)?;
         let Some(kind) = kind_value.as_i32() else {
             return Err(err(
@@ -950,7 +949,7 @@ pub(crate) fn iterator_step(
                 "Array Iterator next called on incompatible receiver",
             ));
         };
-        let target_slot = hidden_iter_atom(vm, ITER_TARGET_SLOT);
+        let target_slot = Atom::ARRAY_ITER_TARGET;
         let target = get_property(vm, host, this, target_slot)?;
         if target.is_undefined() {
             return Ok(None);
@@ -960,7 +959,7 @@ pub(crate) fn iterator_step(
             Some(len) => len,
             None => length_of(vm, host, target)?,
         };
-        let index_slot = hidden_iter_atom(vm, ITER_INDEX_SLOT);
+        let index_slot = Atom::ARRAY_ITER_INDEX;
         let index_value = get_property(vm, host, this, index_slot)?;
         let index = to_length(vm, host, index_value)?;
         if index >= len {

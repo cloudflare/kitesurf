@@ -27,6 +27,38 @@ fn index_of_respects_length_change_and_proxy_has() {
 }
 
 #[test]
+fn an_array_iterator_keeps_its_place_however_it_is_advanced() {
+    let rows = [
+        (
+            "const it = [1, 2, 3, 4].values(), log = [it.next().value]; \
+             it.extra = 1; log.push(it.next().value); Object.freeze(it); \
+             for (const item of it) log.push(item); log.push(it.next().done); log.join()",
+            "1,2,3,4,true",
+        ),
+        (
+            "const it = new Uint8Array([1, 2, 3]).values(), log = [it.next().value]; \
+             Object.freeze(it); log.push(...it); log.push(it.next().done); log.join()",
+            "1,2,3,true",
+        ),
+        (
+            "const it = [1, 2].values(); \
+             const seen = [Object.keys(it).length, JSON.stringify([it]), it.next().value]; \
+             try { it.next.call({ ...it }) } catch (e) { seen.push(e.name) } seen.join()",
+            "0,[{}],1,TypeError",
+        ),
+        (
+            "function* list() { yield* [1, 2, 3] } const it = list(), log = [it.next().value]; \
+             Object.getPrototypeOf([].values()).return = function () { \
+             log.push(this.next().value); return {} }; it.return(); log.join()",
+            "1,2",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), expected, "{source}");
+    }
+}
+
+#[test]
 fn array_iterator_next_checks_typed_array_bounds() {
     let throwing = [
         "var rab=new ArrayBuffer(16,{maxByteLength:32});var ta=new Int32Array(rab,0,4);\

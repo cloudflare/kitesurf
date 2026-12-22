@@ -176,10 +176,12 @@ pub(crate) fn inherits_no_index(vm: &mut Vm, start: Option<ObjectId>) -> bool {
     let mut current = Some(start);
     while let Some(id) = current {
         let header = vm.heap.header(id);
-        let own = matches!(header.kind, ObjectKind::Arguments | ObjectKind::TypedArray)
-            || header
-                .elements
-                .is_some_and(|elements| vm.heap.elements.len(elements) > 0);
+        let own = matches!(
+            header.kind,
+            ObjectKind::Arguments | ObjectKind::TypedArray | ObjectKind::BoxedString
+        ) || header
+            .elements
+            .is_some_and(|elements| vm.heap.elements.len(elements) > 0);
         if own || computes_properties(header) {
             return false;
         }

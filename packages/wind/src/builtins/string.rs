@@ -9,9 +9,10 @@ mod replace;
 
 use smallvec::SmallVec;
 
+use crate::atom::Atom;
+use crate::builtins::boxed_string::make_string_wrapper;
 use crate::builtins::number::{
-    BOX_TAG_STRING, boxed_string_id, is_construct_call, make_string_wrapper, mark_boxed_prototype,
-    new_target_prototype,
+    BOX_TAG_STRING, boxed_string_id, is_construct_call, mark_boxed_prototype, new_target_prototype,
 };
 use crate::builtins::object::define_data;
 use crate::error::ErrorKind;
@@ -199,7 +200,7 @@ fn s_raw(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]
     if raw.is_nullish() || (!raw.is_object() && !raw.is_string()) {
         return Err(err(ErrorKind::TypeError, "raw must be an object"));
     }
-    let length_atom = crate::atom::Atom::LENGTH;
+    let length_atom = Atom::LENGTH;
     let length_value = crate::vm::get_property(vm, host, raw, length_atom)?;
     let length = to_length(vm, host, length_value)?;
     if length > u32::MAX as f64 {
@@ -687,7 +688,7 @@ pub(super) fn install_static_and_core(
         let atom = vm.atoms.intern("trimRight");
         let _ = define_data(vm, string_proto, atom, trim_end, method_flags);
     }
-    let constructor_atom = crate::atom::Atom::CONSTRUCTOR;
+    let constructor_atom = Atom::CONSTRUCTOR;
     let _ = define_data(
         vm,
         string_proto,
@@ -695,7 +696,7 @@ pub(super) fn install_static_and_core(
         string_ctor,
         method_flags,
     );
-    let prototype_atom = crate::atom::Atom::PROTOTYPE;
+    let prototype_atom = Atom::PROTOTYPE;
     if let Some(ctor_id) = string_ctor.as_object() {
         let _ = define_data(vm, ctor_id, prototype_atom, proto, PropertyFlags::NONE);
     }
@@ -716,7 +717,7 @@ pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     #[cfg(feature = "annex-b")]
     annex::install(vm, &mut host, proto_value);
     extra::install_extra(vm, &mut host, proto_value);
-    let length_atom = crate::atom::Atom::LENGTH;
+    let length_atom = Atom::LENGTH;
     let _ = define_data(
         vm,
         string_proto,

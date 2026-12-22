@@ -48,23 +48,12 @@ use from::{array_from, array_of};
 use generic::{
     array_length_writable, charged_dense, construct_species, create_data_property_or_throw,
     charged_dense_range, define_values, delete_at, dense_mutable, has_at, index_atom, is_callable,
-    present_at, proto_range_clear, put_at, species_info, to_object, value_at,
+    present_at, proto_range_clear, put_at, shiftable, species_info, to_object, value_at,
 };
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
 const SYMBOL_ITERATOR: SymbolId = WELL_KNOWN_ITERATOR;
-pub(super) const ITER_PROTO_SLOT: &str = "\0ksArrayIterProto";
-pub(super) const ITER_TARGET_SLOT: &str = "\0ksArrayIterTarget";
-pub(super) const ITER_INDEX_SLOT: &str = "\0ksArrayIterIndex";
-pub(super) const ITER_KIND_SLOT: &str = "\0ksArrayIterKind";
-
-const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
-
 #[rustfmt::skip] pub(crate) fn create_array_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, kind: i32) -> R<Value> { ops::make_array_iterator(vm, host, this, kind) }
-pub(super) fn hidden_iter_atom(vm: &mut Vm, name: &str) -> Atom {
-    let raw = vm.atoms.intern(name);
-    Atom::from_symbol(SymbolId(raw.0 | PRIVATE_SYMBOL_BIT))
-}
 pub(super) const MAX_SAFE_LENGTH_U64: u64 = 9_007_199_254_740_991;
 const MAX_SAFE_LENGTH: u64 = MAX_SAFE_LENGTH_U64;
 const MAX_ARRAY_LENGTH: u64 = u32::MAX as u64;
@@ -94,7 +83,7 @@ pub fn install_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     intrinsics.array_values = crate::builtins::object::own_entry(vm, array_proto, values)
         .and_then(|entry| entry.value.as_object());
     vm.intrinsics.array_values = intrinsics.array_values;
-    let slot = hidden_iter_atom(vm, ITER_PROTO_SLOT);
+    let slot = Atom::ARRAY_ITER_PROTO;
     if let Some(entry) = crate::builtins::object::own_entry(vm, array_proto, slot)
         && let Some(proto) = entry.value.as_object()
     {
@@ -737,24 +726,6 @@ fn array_pop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Va
         write_length(vm, host, this, index)?;
         Ok(value)
     })
-}
-
-/// An array whose elements can move down together. Holes move like values when no prototype has
-/// an element that would show through them.
-fn shiftable(vm: &mut Vm, target: Value, len: u64) -> R<Option<ObjectId>> {
-    if let Some(id) = target.as_object()
-        && crate::vm::inherits_no_index(vm, vm.heap.header(id).proto)
-        && dense_mutable(vm, id)
-        && let Some(elements) = vm.heap.elements_of(id)
-        && !matches!(
-            vm.heap.elements.get(elements),
-            Some(ElementsKind::Sparse(_))
-        )
-    {
-        vm.charge_work(len)?;
-        return Ok(Some(id));
-    }
-    charged_dense(vm, target, len)
 }
 
 fn array_shift(

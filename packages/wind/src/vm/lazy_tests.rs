@@ -126,6 +126,49 @@ fn check(natives: &[(&str, NativeFnPtr)], cases: &[(&str, &str)]) {
     }
 }
 
+/// Makes the first call of the function that captures a variable fail, and returns its script.
+/// The chunks that this call has added until then are dropped.
+fn break_plan(vm: &mut Vm) -> u32 {
+    let mut entries = vm.lazy_store.entries.iter_mut().flatten();
+    let entry = entries
+        .find(|entry| !entry.plan.pairs.is_empty())
+        .expect("entry");
+    entry.plan = LazyPlan::default();
+    entry.script
+}
+
+/// Runs `source` with an object `o` that a script uses as a map. Such an object has no shape,
+/// so nothing keeps the name of a property that was deleted.
+fn lazy_engine_with_map(source: &str) -> Engine {
+    let mut engine = lazy_engine();
+    let map = "var o = {}; for (let i = 0; i < 40; i++) o['many' + i] = i;";
+    engine
+        .eval_script(&format!("{map} {source}"))
+        .expect("setup");
+    engine
+}
+
+/// Frees the names that nothing mentions, and gives the place of `name` to another one. A
+/// string that still trusted its old atom would then find the wrong property.
+fn recycle(engine: &mut Engine, name: &str) {
+    let vm = &mut engine.realm_mut().vm;
+    let freed = vm.atoms.find(name).expect("known name");
+    assert!(vm.reclaim_atoms(0) > 0);
+    assert_eq!(vm.atoms.resolve(freed), None);
+    // The script needs names of its own, such as `this`, and would give them the free places if
+    // these did not exist by then.
+    for index in 0..500 {
+        vm.atoms.intern(&format!("fill{index}"));
+    }
+    let fill = "for (let i = 0; i < 500; i++) o['fill' + i] = 'wrong'";
+    engine.eval_script(fill).expect("fill");
+    let taken = engine.realm().vm.atoms.resolve(freed);
+    assert!(
+        taken.is_some_and(|text| text.starts_with("fill")),
+        "{taken:?}"
+    );
+}
+
 #[test]
 fn first_call_paths_compile_once() {
     let mut engine = lazy_engine();
@@ -195,16 +238,7 @@ fn compile_error_repeats_and_keeps_source() {
              make(); 'ready'",
         )
         .expect("setup");
-    let vm = &mut engine.realm_mut().vm;
-    let entry_id = capturing_entry(vm);
-    let script = vm.lazy_store.entries[entry_id as usize]
-        .as_ref()
-        .expect("entry")
-        .script;
-    vm.lazy_store.entries[entry_id as usize]
-        .as_mut()
-        .expect("entry")
-        .plan = LazyPlan::default();
+    let script = break_plan(&mut engine.realm_mut().vm);
 
     let error = engine
         .realm_mut()
@@ -234,6 +268,66 @@ fn reclaim_atoms_keeps_deferred_binding_atoms() {
     let reclaimed = engine.realm_mut().vm.reclaim_atoms(0);
     assert!(reclaimed > 0, "expected atoms to be reclaimed");
     assert_eq!(engine.eval_script("fn()").expect("call"), "42");
+}
+
+#[test]
+fn a_first_call_and_a_string_agree_on_a_name_that_was_freed() {
+    let mut engine = lazy_engine_with_map(
+        "var key = ['late', 'name'].join('_'); o[key] = 1; delete o[key]; \
+         function late(p) { return p.late_name } 0",
+    );
+    recycle(&mut engine, "late_name");
+    let source = "[typeof o[key], key in o, typeof late(o), o[key] = 3, late(o), o[key]].join()";
+    assert_eq!(
+        engine.eval_script(source).expect("first call"),
+        "undefined,false,undefined,3,3,3"
+    );
+}
+
+#[test]
+fn an_evicted_chunk_and_a_string_agree_on_a_name() {
+    let mut engine = lazy_engine_with_map(
+        "var key = ['stored', 'name'].join('_'), gone = ['other', 'name'].join('_'); \
+         o[key] = o[gone] = 1; delete o[key]; delete o[gone]; \
+         function read(p) { return p.stored_name } 0",
+    );
+    let stub = stub_chunk(&engine.realm().vm);
+    assert_eq!(
+        engine.eval_script("typeof read(o)").expect("call"),
+        "undefined"
+    );
+    let store = MemStore::default();
+    let vm = &mut engine.realm_mut().vm;
+    assert!(evict_chunk(&mut vm.chunks, &vm.frames, stub, &store).expect("evict"));
+    let kept = vm.atoms.find("stored_name");
+    assert!(kept.is_some());
+    recycle(&mut engine, "other_name");
+    assert_eq!(engine.realm().vm.atoms.find("stored_name"), kept);
+    engine
+        .eval_script("o[key] = 7; o[gone] = 8")
+        .expect("write");
+    let vm = &mut engine.realm_mut().vm;
+    restore_chunk(&mut vm.chunks, stub, &store).expect("restore");
+    let source = "[read(o), o[key], o[gone], o.other_name].join()";
+    assert_eq!(engine.eval_script(source).expect("read"), "7,7,8,8");
+}
+
+#[test]
+fn a_string_forgets_a_name_that_only_a_dropped_chunk_mentioned() {
+    let mut engine = lazy_engine_with_map(
+        "var key = ['dropped', 'name'].join('_'), holder; \
+         function make() { let secret = 41; \
+             holder = function (p) { return secret + p.dropped_name } } make(); 0",
+    );
+    break_plan(&mut engine.realm_mut().vm);
+    let failing = "try { holder(o) } catch (e) { o[key] = 1; delete o[key]; e.message }";
+    assert_eq!(
+        engine.eval_script(failing).expect("caught"),
+        "lazy upvalue plan missed capture"
+    );
+    recycle(&mut engine, "dropped_name");
+    let source = "o[key] = 3; [o[key], o.dropped_name, key in o].join()";
+    assert_eq!(engine.eval_script(source).expect("read"), "3,3,true");
 }
 
 #[test]
