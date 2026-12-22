@@ -289,23 +289,11 @@ fn finish_results(vm: &mut Vm, target: Option<Value>, results: Vec<Value>) -> R<
     }
 }
 
-/// The elements that `filter` keeps, which go into `target` when there is one.
-struct Kept {
-    target: Option<Value>,
-    values: Vec<Value>,
-    count: u64,
-}
-
-impl Kept {
-    #[inline(never)]
-    fn add(&mut self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<()> {
-        match self.target {
-            Some(target) => create_data_property_or_throw(vm, host, target, self.count, value)?,
-            None => self.values.push(value),
-        }
-        self.count += 1;
-        Ok(())
-    }
+/// Makes the array of the values that `filter` kept as the roots from `start` on.
+#[inline(never)]
+fn rooted_results(vm: &mut Vm, start: usize) -> R<Value> {
+    let results = vm.heap.roots[start..].to_vec();
+    make_array_owned(vm, results)
 }
 
 fn array_map(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
@@ -339,25 +327,29 @@ fn array_filter(
 ) -> R<Value> {
     let this_arg = arg(args, 1);
     with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        let mut kept = Kept {
-            target: species_target(vm, host, list.source, 0)?,
-            values: Vec::new(),
-            count: 0,
-        };
+        let target = species_target(vm, host, list.source, 0)?;
+        let start = vm.heap.roots.len();
+        let mut count = 0;
         for index in 0..list.len {
             let Some(value) = present_at(vm, host, list.source, index)? else {
                 continue;
             };
-            let roots = vm.heap.roots.len();
+            vm.heap.roots.truncate(start + count);
             vm.root_temp(value);
             let keep = list.call(vm, host, index, value)?;
             if !to_bool(vm, keep) {
-                vm.heap.roots.truncate(roots);
                 continue;
             }
-            kept.add(vm, host, value)?;
+            if let Some(result) = target {
+                create_data_property_or_throw(vm, host, result, count as u64, value)?;
+            }
+            count += 1;
         }
-        finish_results(vm, kept.target, kept.values)
+        vm.heap.roots.truncate(start + count);
+        match target {
+            Some(result) => Ok(result),
+            None => rooted_results(vm, start),
+        }
     })
 }
 
