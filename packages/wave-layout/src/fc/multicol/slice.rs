@@ -624,6 +624,9 @@ pub(super) fn split_fragment(
         let origin = tree.transform_origin_pct(frag_id);
         tree.set_transform(bottom_id, Some(transform), origin);
     }
+    if let Some(perspective) = tree.perspective_transform(frag_id) {
+        tree.set_perspective_transform(bottom_id, Some(perspective.matrix), perspective.origin_pct);
+    }
     let top_payload = push_lines(tree, &top_lines, 0.0, axis);
     let bottom_payload = push_lines(tree, &bottom_lines, -cut_local, axis);
     if let Some(top) = tree.get_mut(frag_id) {

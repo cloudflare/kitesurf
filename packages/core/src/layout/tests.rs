@@ -122,6 +122,7 @@ mod textarea_display;
 mod transform_2d_subset;
 mod transform_scroll_overflow;
 mod nested_probe_cost;
+mod perspective_rects;
 mod ua_styles;
 mod vertical_baselines;
 mod vertical_static_position;

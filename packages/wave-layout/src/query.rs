@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use crate::fragment::{FragmentPayload, FragmentTree, LineItem, StickyConstraint};
 use crate::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize};
-use crate::style_extract::LengthPctAuto;
+use crate::style_extract::{mul_mat4, translate_mat4, LengthPctAuto};
 use crate::FragmentId;
 
 pub use crate::query_ext::*;
@@ -117,6 +117,58 @@ pub(crate) fn transform_local_rect(m: Mat, local: PhysicalRect) -> PhysicalRect 
         edge_x.0.abs() + edge_y.0.abs(),
         edge_x.1.abs() + edge_y.1.abs(),
     )
+}
+
+#[derive(Clone, Copy)]
+enum RectTransform {
+    Affine(Mat),
+    Projective([f32; 16]),
+}
+
+fn mat4_identity() -> [f32; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+fn mat4_from_affine(m: Mat) -> [f32; 16] {
+    [
+        m[0], m[1], 0.0, 0.0, m[2], m[3], 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, m[4], m[5], 0.0, 1.0,
+    ]
+}
+
+fn conjugate_mat4_about(matrix: &[f32; 16], ox: f32, oy: f32) -> [f32; 16] {
+    mul_mat4(
+        &translate_mat4(ox, oy, 0.0),
+        &mul_mat4(matrix, &translate_mat4(-ox, -oy, 0.0)),
+    )
+}
+
+fn project_mat4_rect(matrix: &[f32; 16], local: PhysicalRect) -> Option<PhysicalRect> {
+    let x0 = local.x;
+    let y0 = local.y;
+    let x1 = local.x + local.width;
+    let y1 = local.y + local.height;
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+        let w = matrix[3] * x + matrix[7] * y + matrix[15];
+        if w == 0.0 || !w.is_finite() {
+            return None;
+        }
+        let px = (matrix[0] * x + matrix[4] * y + matrix[12]) / w;
+        let py = (matrix[1] * x + matrix[5] * y + matrix[13]) / w;
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    Some(rect(min_x, min_y, max_x - min_x, max_y - min_y))
 }
 
 pub(crate) fn raw_fragment_to_viewport(
@@ -398,20 +450,122 @@ fn push_line_layout_rects(
     }
 }
 
+fn fragment_to_viewport_for_rect(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: Option<&ScrollState>,
+) -> Option<RectTransform> {
+    if !tree.has_perspective() {
+        return Some(RectTransform::Affine(fragment_to_viewport(
+            tree, frag_id, scroll,
+        )?));
+    }
+    let (matrix, saw_perspective) = fragment_to_viewport_projective(tree, frag_id, scroll)?;
+    if !saw_perspective {
+        return Some(RectTransform::Affine(fragment_to_viewport(
+            tree, frag_id, scroll,
+        )?));
+    }
+    Some(RectTransform::Projective(matrix))
+}
+
+fn fragment_to_viewport_projective(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: Option<&ScrollState>,
+) -> Option<([f32; 16], bool)> {
+    let mut m = mat4_identity();
+    let mut current = Some(frag_id);
+    let mut fixed_below = false;
+    let mut sticky = None;
+    let mut saw_perspective = false;
+    while let Some(id) = current {
+        let fragment = tree.get(id)?;
+        if fragment.is_fixed_position() {
+            fixed_below = true;
+        }
+        if let Some(perspective) = tree.perspective_transform(id) {
+            saw_perspective = true;
+            let origin = perspective.origin_pct;
+            let ox = fragment.border_rect.width * origin[0];
+            let oy = fragment.border_rect.height * origin[1];
+            let step = conjugate_mat4_about(&perspective.matrix, ox, oy);
+            m = mul_mat4(&step, &m);
+        } else if let Some(transform) = tree.transform(id) {
+            let origin = tree.transform_origin_pct(id);
+            let ox = fragment.border_rect.width * origin[0];
+            let oy = fragment.border_rect.height * origin[1];
+            let step = mat4_from_affine(transform_about(transform, ox, oy));
+            m = mul_mat4(&step, &m);
+        }
+        let shift = match scroll {
+            Some(scroll) if is_sticky(fragment) => next_sticky_shift(tree, id, scroll, &mut sticky),
+            _ => PhysicalPoint::default(),
+        };
+        m = mul_mat4(
+            &translate_mat4(
+                fragment.border_rect.x + shift.x,
+                fragment.border_rect.y + shift.y,
+                0.0,
+            ),
+            &m,
+        );
+        if id == frag_id && tree.root() == Some(id) && !fixed_below {
+            m = apply_scroll_translate_projective(m, scroll, id);
+        }
+        current = fragment.parent;
+        if let Some(parent_id) = current {
+            let parent = tree.get(parent_id)?;
+            if (parent.clips_overflow() || tree.root() == Some(parent_id)) && !fixed_below {
+                m = apply_scroll_translate_projective(m, scroll, parent_id);
+            }
+        }
+    }
+    Some((m, saw_perspective))
+}
+
+fn apply_scroll_translate_projective(
+    m: [f32; 16],
+    scroll: Option<&ScrollState>,
+    id: FragmentId,
+) -> [f32; 16] {
+    let Some(scroll) = scroll else {
+        return m;
+    };
+    let offset = scroll.get(id);
+    mul_mat4(&translate_mat4(-offset.x, -offset.y, 0.0), &m)
+}
+
+fn transform_client_rect(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: Option<&ScrollState>,
+    transform: RectTransform,
+    local: PhysicalRect,
+) -> Option<PhysicalRect> {
+    match transform {
+        RectTransform::Affine(matrix) => Some(transform_local_rect(matrix, local)),
+        RectTransform::Projective(matrix) => project_mat4_rect(&matrix, local).or_else(|| {
+            let matrix = fragment_to_viewport(tree, frag_id, scroll)?;
+            Some(transform_local_rect(matrix, local))
+        }),
+    }
+}
+
 pub fn absolute_border_rect(
     tree: &FragmentTree,
     frag_id: FragmentId,
     scroll: &ScrollState,
 ) -> Option<PhysicalRect> {
     let fragment = tree.get(frag_id)?;
-    let matrix = fragment_to_viewport(tree, frag_id, Some(scroll))?;
     let local = rect(
         0.0,
         0.0,
         fragment.border_rect.width,
         fragment.border_rect.height,
     );
-    Some(transform_local_rect(matrix, local))
+    let transform = fragment_to_viewport_for_rect(tree, frag_id, Some(scroll))?;
+    transform_client_rect(tree, frag_id, Some(scroll), transform, local)
 }
 
 pub fn compute_sticky_offset(
@@ -458,12 +612,21 @@ fn push_line_rects(
     let Some(fragment) = tree.get(frag_id) else {
         return;
     };
-    let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
+    let Some(transform) = fragment_to_viewport_for_rect(tree, frag_id, Some(scroll)) else {
         return;
     };
     for line in tree.lines_for(fragment) {
         for item in tree.line_items(line) {
-            collect_line_item_rect(tree, node, scroll, matrix, line.rect.height, item, rects);
+            collect_line_item_rect(
+                tree,
+                node,
+                frag_id,
+                scroll,
+                transform,
+                line.rect.height,
+                item,
+                rects,
+            );
         }
     }
 }
@@ -488,8 +651,9 @@ fn sole_evicted_inline_rect(tree: &FragmentTree, scroll: &ScrollState) -> Option
 fn collect_line_item_rect(
     tree: &FragmentTree,
     node: NodeId,
+    frag_id: FragmentId,
     scroll: &ScrollState,
-    matrix: Mat,
+    transform: RectTransform,
     line_height: f32,
     item: &LineItem,
     rects: &mut Vec<PhysicalRect>,
@@ -503,14 +667,18 @@ fn collect_line_item_rect(
             ..
         } if *node_id == Some(node) => {
             let local = rect(*x, *y, *width, line_height);
-            rects.push(transform_local_rect(matrix, local));
+            if let Some(r) = transform_client_rect(tree, frag_id, Some(scroll), transform, local) {
+                rects.push(r);
+            }
         }
         LineItem::InlineBoxDecoration {
             node_id,
             rect: local,
             ..
         } if *node_id == Some(node) => {
-            rects.push(transform_local_rect(matrix, *local));
+            if let Some(r) = transform_client_rect(tree, frag_id, Some(scroll), transform, *local) {
+                rects.push(r);
+            }
         }
         LineItem::AtomicBox { fragment_id, .. }
             if tree.get(*fragment_id).and_then(|f| f.node_id) == Some(node) =>

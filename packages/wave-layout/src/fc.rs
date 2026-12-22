@@ -429,6 +429,13 @@ impl<'a> LayoutCtx<'a> {
             return;
         };
         let style: &BoxStyle = self.boxes.style_by_id(node.style_id);
+        let fragment_size = self
+            .fragments
+            .get(frag_id)
+            .map(|fragment| (fragment.border_rect.width, fragment.border_rect.height));
+        if let Some((width, height)) = fragment_size {
+            style.resolve_deferred_transform(width, height);
+        }
         self.fragments
             .set_visibility_hidden(frag_id, style.visibility_hidden);
         self.fragments
@@ -437,6 +444,11 @@ impl<'a> LayoutCtx<'a> {
             .set_skips_contents(frag_id, style.skips_contents());
         self.fragments
             .set_transform(frag_id, style.transform(), style.transform_origin_pct());
+        self.fragments.set_perspective_transform(
+            frag_id,
+            style.transform_perspective(),
+            style.transform_origin_pct(),
+        );
         let mut is_root_element = false;
         let mut is_body = false;
         if let (Some(node_id), Some(doc)) = (node.node_id, self.doc) {

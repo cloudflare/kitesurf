@@ -639,6 +639,7 @@ pub struct AnchorRare {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RareBoxStyle {
     pub transform: Option<[f32; 6]>,
+    pub transform_perspective: Option<Box<[f32; 16]>>,
     pub transform_origin_pct: [f32; 2],
     pub content_text: Option<String>,
     pub content_pieces: Box<[ContentPiece]>,
@@ -673,6 +674,7 @@ pub struct DeferredTransform {
 struct TransformState {
     deferred: DeferredTransform,
     resolved: Cell<Option<[f32; 6]>>,
+    resolved_perspective: Cell<Option<[f32; 16]>>,
     origin_pct: Cell<[f32; 2]>,
 }
 
@@ -1229,6 +1231,27 @@ impl BoxStyle {
         None
     }
 
+    /// Full transform matrix, when it has a perspective row.
+    #[inline]
+    pub fn transform_perspective(&self) -> Option<[f32; 16]> {
+        if let Some(rare) = &self.rare {
+            let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
+            if let Some(resolved) = DEFERRED_TRANSFORMS
+                .try_with(|map| {
+                    map.borrow()
+                        .get(&key)
+                        .map(|state| state.resolved_perspective.get())
+                })
+                .ok()
+                .flatten()
+            {
+                return resolved;
+            }
+            return rare.transform_perspective.as_deref().copied();
+        }
+        None
+    }
+
     /// Transform origin as fractions of the border box.
     #[inline]
     pub fn transform_origin_pct(&self) -> [f32; 2] {
@@ -1263,19 +1286,29 @@ impl BoxStyle {
                 matrix[i] = deferred.c[i] + deferred.w[i] * width + deferred.h[i] * height;
             }
             let mut origin_pct = deferred.origin_pct;
-            let resolved = project_mat4(&matrix).map(|projected| {
-                if deferred.is_3d {
-                    let ox = origin_pct[0] * width + deferred.origin_px[0];
-                    let oy = origin_pct[1] * height + deferred.origin_px[1];
-                    origin_pct = [0.0, 0.0];
-                    mul_matrix(
-                        [1.0, 0.0, 0.0, 1.0, ox, oy],
-                        mul_matrix(projected, [1.0, 0.0, 0.0, 1.0, -ox, -oy]),
-                    )
-                } else {
-                    conjugate_origin_px(projected, deferred.origin_px)
-                }
-            });
+            let resolved = if matrix[3] != 0.0 || matrix[7] != 0.0 {
+                state.resolved_perspective.set(Some(conjugate_mat4_origin(
+                    &matrix,
+                    deferred.origin_px[0],
+                    deferred.origin_px[1],
+                )));
+                None
+            } else {
+                state.resolved_perspective.set(None);
+                project_mat4(&matrix).map(|projected| {
+                    if deferred.is_3d {
+                        let ox = origin_pct[0] * width + deferred.origin_px[0];
+                        let oy = origin_pct[1] * height + deferred.origin_px[1];
+                        origin_pct = [0.0, 0.0];
+                        mul_matrix(
+                            [1.0, 0.0, 0.0, 1.0, ox, oy],
+                            mul_matrix(projected, [1.0, 0.0, 0.0, 1.0, -ox, -oy]),
+                        )
+                    } else {
+                        conjugate_origin_px(projected, deferred.origin_px)
+                    }
+                })
+            };
             state.resolved.set(resolved);
             state.origin_pct.set(origin_pct);
         });
@@ -1864,6 +1897,15 @@ impl StyleHasher {
             }
             None => self.u8(0),
         }
+        match &rare.transform_perspective {
+            Some(matrix) => {
+                self.u8(1);
+                for value in matrix.iter() {
+                    self.f32(*value);
+                }
+            }
+            None => self.u8(0),
+        }
         self.f32(rare.transform_origin_pct[0]);
         self.f32(rare.transform_origin_pct[1]);
         match &rare.content_text {
@@ -2312,6 +2354,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let transform_origin_px = [origin_px_x, origin_px_y];
     let mut transform_origin_pct = [origin_pct_x, origin_pct_y];
     let mut transform_state: Option<TransformState> = None;
+    let mut transform_perspective: Option<Box<[f32; 16]>> = None;
     let transform = if transform_list_has {
         compose_transform_mat4(
             &box_style.transform,
@@ -2350,6 +2393,14 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
                 for i in 0..16 {
                     matrix[i] += coeff_w[i] * width + coeff_h[i] * height;
                 }
+                if matrix[3] != 0.0 || matrix[7] != 0.0 {
+                    transform_perspective = Some(Box::new(conjugate_mat4_origin(
+                        &matrix,
+                        transform_origin_px[0],
+                        transform_origin_px[1],
+                    )));
+                    return None;
+                }
                 let projected = project_mat4(&matrix)?;
                 if is_3d {
                     let ox = transform_origin_pct[0] * width + transform_origin_px[0];
@@ -2361,7 +2412,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
                     ));
                 }
                 Some(conjugate_origin_px(projected, transform_origin_px))
-            } else if has_percent || is_3d {
+            } else if has_percent || is_3d || base[3] != 0.0 || base[7] != 0.0 {
                 transform_state = Some(TransformState {
                     deferred: DeferredTransform {
                         c: base,
@@ -2372,6 +2423,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
                         origin_px: transform_origin_px,
                     },
                     resolved: Cell::new(None),
+                    resolved_perspective: Cell::new(None),
                     origin_pct: Cell::new(transform_origin_pct),
                 });
                 None
@@ -2394,6 +2446,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let anchor_rare_value = anchor_rare(cv, &pos, align_self_flags, justify_self_flags);
     let align_content_unsafe = align_content_flags.contains(AlignFlags::UNSAFE);
     let has_rare = transform.is_some()
+        || transform_perspective.is_some()
         || transform_state.is_some()
         || transform_origin_pct != [0.5, 0.5]
         || content_text.is_some()
@@ -2415,6 +2468,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let rare = has_rare.then(|| {
         Arc::new(RareBoxStyle {
             transform,
+            transform_perspective,
             transform_origin_pct,
             content_text,
             content_pieces,
@@ -2868,12 +2922,12 @@ fn transform_reference_size(
     )
 }
 
-type Mat4 = [f32; 16];
+pub(crate) type Mat4 = [f32; 16];
 const IDENTITY4: Mat4 = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
-fn mul_mat4(lhs: &Mat4, rhs: &Mat4) -> Mat4 {
+pub(crate) fn mul_mat4(lhs: &Mat4, rhs: &Mat4) -> Mat4 {
     let mut out = [0.0f32; 16];
     for col in 0..4 {
         for row in 0..4 {
@@ -2910,10 +2964,17 @@ fn project_mat4(matrix: &Mat4) -> Option<[f32; 6]> {
         .then_some(affine)
 }
 
-fn translate_mat4(x: f32, y: f32, z: f32) -> Mat4 {
+pub(crate) fn translate_mat4(x: f32, y: f32, z: f32) -> Mat4 {
     [
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0,
     ]
+}
+
+fn conjugate_mat4_origin(matrix: &Mat4, ox: f32, oy: f32) -> Mat4 {
+    mul_mat4(
+        &translate_mat4(ox, oy, 0.0),
+        &mul_mat4(matrix, &translate_mat4(-ox, -oy, 0.0)),
+    )
 }
 
 fn scale_mat4(x: f32, y: f32, z: f32) -> Mat4 {

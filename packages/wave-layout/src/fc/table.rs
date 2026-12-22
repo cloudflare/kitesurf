@@ -1923,6 +1923,7 @@ fn alloc_column_fragment(ctx: &mut Ctx<'_>, boxes: &BoxTree, grid_frag: Fragment
             .positioned(style.position != PositionKind::Static),
     );
     ctx.fragments.set_transform(frag, style.transform(), style.transform_origin_pct());
+    ctx.fragments.set_perspective_transform(frag, style.transform_perspective(), style.transform_origin_pct());
     ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden);
     ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none);
     ctx.fragments.append_child(grid_frag, frag);
@@ -1953,6 +1954,7 @@ fn allocate_empty_group_fragments(
                 .positioned(style.position != PositionKind::Static),
         );
         ctx.fragments.set_transform(frag, style.transform(), style.transform_origin_pct());
+        ctx.fragments.set_perspective_transform(frag, style.transform_perspective(), style.transform_origin_pct());
         ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden);
         ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none);
         ctx.fragments.append_child(grid_frag, frag);
@@ -1975,6 +1977,7 @@ fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, g
             let local = rect(group_rect.x, group_rect.y - top_total, group_rect.width, group_rect.height);
             let frag = ctx.fragments.alloc_fragment(FragmentInit::new(id, node.node_id, local).z_index(style.z_index).stacking_context(style.creates_stacking_context(false)).positioned(style.position != PositionKind::Static));
             ctx.fragments.set_transform(frag, style.transform(), style.transform_origin_pct());
+            ctx.fragments.set_perspective_transform(frag, style.transform_perspective(), style.transform_origin_pct());
             ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden);
             ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none);
             ctx.fragments.append_child(grid_frag, frag);
@@ -1987,11 +1990,12 @@ fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, g
             let Some(rid) = st.rows[r].0 else { continue };
             let Some(node) = boxes.get(rid) else { continue };
             let row_style = style_of(boxes, rid);
-            let (z, sc, transform, origin_pct, positioned, vis, pe) = row_style.map_or((None, false, None, [0.5, 0.5], false, false, false), |s| (s.z_index, s.creates_stacking_context(false), s.transform(), s.transform_origin_pct(), s.position != PositionKind::Static, s.visibility_hidden, s.pointer_events_none));
+            let (z, sc, transform, perspective, origin_pct, positioned, vis, pe) = row_style.map_or((None, false, None, None, [0.5, 0.5], false, false, false), |s| (s.z_index, s.creates_stacking_context(false), s.transform(), s.transform_perspective(), s.transform_origin_pct(), s.position != PositionKind::Static, s.visibility_hidden, s.pointer_events_none));
             let (parent, parent_origin) = match group_frag { Some(g) => (g, group_origin), None => (grid_frag, (0.0, top_total)) };
             let local = rect(row_rect.x - parent_origin.0, row_rect.y - parent_origin.1, row_rect.width, row_rect.height);
             let frag = ctx.fragments.alloc_fragment(FragmentInit::new(rid, node.node_id, local).z_index(z).stacking_context(sc).positioned(positioned));
             ctx.fragments.set_transform(frag, transform, origin_pct);
+            ctx.fragments.set_perspective_transform(frag, perspective, origin_pct);
             ctx.fragments.set_visibility_hidden(frag, vis);
             ctx.fragments.set_pointer_events_none(frag, pe);
             ctx.fragments.append_child(parent, frag);
@@ -2973,6 +2977,7 @@ mod tests {
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle { width: LengthPctAuto::Px(100.0), ..BoxStyle::default() });
         let rare = std::sync::Arc::new(crate::style_extract::RareBoxStyle {
             transform: Some([1.0, 0.0, 0.0, 1.0, 4.0, 0.0]),
+            transform_perspective: None,
             transform_origin_pct: [0.5, 0.5],
             content_text: None,
             content_pieces: Box::new([]),

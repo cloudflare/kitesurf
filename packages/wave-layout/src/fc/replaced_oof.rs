@@ -945,6 +945,11 @@ pub fn record_sticky_constraint_in(
     style.resolve_deferred_transform(size.0, size.1);
     ctx.fragments
         .set_transform(frag_id, style.transform(), style.transform_origin_pct());
+    ctx.fragments.set_perspective_transform(
+        frag_id,
+        style.transform_perspective(),
+        style.transform_origin_pct(),
+    );
     let kind = ctx.boxes.get(box_id).map(|node| node.kind);
     let table_part = matches!(
         kind,

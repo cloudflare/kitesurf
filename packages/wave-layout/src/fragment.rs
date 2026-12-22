@@ -169,6 +169,13 @@ pub struct FragmentTransform {
     pub origin_pct: [f32; 2],
 }
 
+/// Full transform matrix with a perspective row, stored sparsely per fragment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FragmentPerspective {
+    pub matrix: [f32; 16],
+    pub origin_pct: [f32; 2],
+}
+
 /// Cold fragment fields stored out of line so `Fragment` fits one cache line.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FragmentRare {
@@ -690,6 +697,8 @@ pub struct FragmentTree {
     grid_infos: Vec<DetailedGridInfo>,
     column_infos: Vec<ColumnInfo>,
     transforms: FxHashMap<FragmentId, FragmentTransform>,
+    perspectives: FxHashMap<FragmentId, FragmentPerspective>,
+    has_perspective: bool,
     /// Positive and negative parts of a self-collapsing block's margin strut.
     collapsed_margins: FxHashMap<FragmentId, crate::context::MarginStrut>,
     /// Baseline records a subgrid hands to the grid that holds its shared tracks.
@@ -946,6 +955,36 @@ impl FragmentTree {
             .map_or([0.5, 0.5], |transform| transform.origin_pct)
     }
 
+    pub fn set_perspective_transform(
+        &mut self,
+        id: FragmentId,
+        matrix: Option<[f32; 16]>,
+        origin_pct: [f32; 2],
+    ) {
+        match matrix {
+            Some(matrix) => {
+                self.perspectives
+                    .insert(id, FragmentPerspective { matrix, origin_pct });
+                self.has_perspective = true;
+            }
+            None => self.remove_perspective(id),
+        }
+    }
+
+    fn remove_perspective(&mut self, id: FragmentId) {
+        if self.perspectives.remove(&id).is_some() && self.perspectives.is_empty() {
+            self.has_perspective = false;
+        }
+    }
+
+    pub(crate) fn has_perspective(&self) -> bool {
+        self.has_perspective
+    }
+
+    pub(crate) fn perspective_transform(&self, id: FragmentId) -> Option<FragmentPerspective> {
+        self.perspectives.get(&id).copied()
+    }
+
     pub fn set_fixed_position(&mut self, id: FragmentId, value: bool) {
         if let Some(fragment) = self.get_mut(id) {
             fragment.set_fixed_position(value);
@@ -1157,6 +1196,7 @@ impl FragmentTree {
                     self.unregister_node(node, id);
                 }
                 self.transforms.remove(&id);
+                self.remove_perspective(id);
                 self.collapsed_margins.remove(&id);
                 self.subgrid_baselines.remove(&id);
                 self.split_blocks.remove(&id);
@@ -1250,6 +1290,10 @@ impl FragmentTree {
         let new_id = self.push_fragment(fragment);
         if let Some(transform) = src.transforms.get(&src_id).copied() {
             self.transforms.insert(new_id, transform);
+        }
+        if let Some(perspective) = src.perspectives.get(&src_id).copied() {
+            self.perspectives.insert(new_id, perspective);
+            self.has_perspective = true;
         }
         if let Some(&margin) = src.collapsed_margins.get(&src_id) {
             self.collapsed_margins.insert(new_id, margin);
@@ -1528,6 +1572,10 @@ impl FragmentTree {
         if let Some(transform) = self.transforms.remove(&new_id) {
             self.transforms.insert(old_id, transform);
         }
+        if let Some(perspective) = self.perspectives.remove(&new_id) {
+            self.perspectives.insert(old_id, perspective);
+            self.has_perspective = true;
+        }
         if let Some(node) = self.split_blocks.remove(&new_id) {
             self.split_blocks.insert(old_id, node);
         }
@@ -1588,6 +1636,7 @@ impl FragmentTree {
                 grandchild = self.get(next_id).and_then(|f| f.next_sibling);
             }
             self.transforms.remove(&id);
+            self.remove_perspective(id);
             self.split_blocks.remove(&id);
             replaced.insert(id, None);
         }
