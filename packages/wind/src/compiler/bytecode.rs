@@ -777,7 +777,16 @@ pub enum ChunkStorage {
 pub struct Chunk {
     pub(crate) entry: Entry,
     pub source_url: Option<String>,
+    pub(crate) prologue: Option<Prologue>,
     pub storage: ChunkStorage,
+}
+
+/// Where the body of a generator starts after the code for its parameters, and the chunk with
+/// only that code. Finding out reads the whole function, so the first call remembers it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Prologue {
+    pub(crate) end: u32,
+    pub(crate) chunk: Option<ChunkId>,
 }
 
 impl Chunk {
@@ -786,6 +795,7 @@ impl Chunk {
         Self {
             entry: Entry::default(),
             source_url: None,
+            prologue: None,
             storage: ChunkStorage::Resident(Box::new(body)),
         }
     }

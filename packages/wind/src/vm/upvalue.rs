@@ -21,7 +21,7 @@ use super::property_cold::closure_has_prototype;
 const CLOSED_SLOT: u32 = u32::MAX;
 /// The word of an object that `ObjHeader::payload` is stored in. Writing only that word saves
 /// decoding and encoding the header of a new closure once more.
-const PAYLOAD_WORD: u32 = 2;
+pub(super) const PAYLOAD_WORD: u32 = 2;
 
 /// One open upvalue cell pointing at a live register slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,12 +229,18 @@ fn close(vm: &mut Vm, entry: OpenUpvalue) {
 /// Closes open upvalues at or above `frame_base`, keeping their register offsets.
 pub(crate) fn suspend_upvalues(vm: &mut Vm, frame_base: u32) -> Vec<(u16, UpvalId)> {
     let mut saved = Vec::new();
+    suspend_into(vm, frame_base, &mut saved);
+    saved
+}
+
+/// Like `suspend_upvalues`, for a generator that has a list from its last suspension. It
+/// suspends once per value, and each time would allocate another one.
+pub(crate) fn suspend_into(vm: &mut Vm, frame_base: u32, saved: &mut Vec<(u16, UpvalId)>) {
     close_upvalues_where(vm, frame_base, |entry| {
         let offset = (entry.slot - frame_base).min(u32::from(u16::MAX)) as u16;
         saved.push((offset, entry.upval));
         true
     });
-    saved
 }
 
 /// Copies closed upvalue values back into registers and re-opens them.
