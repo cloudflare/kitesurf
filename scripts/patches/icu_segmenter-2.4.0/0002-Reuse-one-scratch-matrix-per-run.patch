@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 20:12:01 +0000
+Subject: [PATCH] Reuse one scratch matrix per run
+
+compute_hc allocated a fresh 4 by hunits matrix for s_t on every character. Keep one MatrixOwned per BiesIterator, pass it in, and overwrite all its entries before use, so a run allocates it once instead of once per character.
+---
+ src/complex/lstm/matrix.rs | 16 ++++++++--------
+ src/complex/lstm/mod.rs    | 23 +++++++++++++++--------
+ 2 files changed, 23 insertions(+), 16 deletions(-)
+
+diff --git a/src/complex/lstm/matrix.rs b/src/complex/lstm/matrix.rs
+index 4379ad4..e0da1e3 100644
+--- a/src/complex/lstm/matrix.rs
++++ b/src/complex/lstm/matrix.rs
+@@ -342,6 +342,14 @@ impl MatrixBorrowedMut<'_, 2> {
+         }
+     }
+
++    /// Overwrite each entry with the bias.
++    pub(super) fn set_from(&mut self, b: MatrixZero<'_, 2>) {
++        debug_assert_eq!(self.dims, b.dims);
++        for (dest, bias) in self.data.iter_mut().zip(b.data.iter()) {
++            *dest = bias;
++        }
++    }
++
+     /// Overwrite each entry with the bias plus a precomputed input product.
+     pub(super) fn set_b_plus_pre(&mut self, b: MatrixZero<'_, 2>, pre: &[f32]) {
+         debug_assert_eq!(self.dims, b.dims);
+@@ -427,14 +435,6 @@ impl<'a> From<&'a crate::provider::LstmMatrix3<'a>> for MatrixZero<'a, 3> {
+ }
+
+ impl<'a, const D: usize> MatrixZero<'a, D> {
+-    #[expect(clippy::wrong_self_convention)] // same convention as slice::to_vec
+-    pub(super) fn to_owned(&self) -> MatrixOwned<D> {
+-        MatrixOwned {
+-            data: self.data.iter().collect(),
+-            dims: self.dims,
+-        }
+-    }
+-
+     pub(super) fn as_slice(&self) -> &ZeroSlice<f32> {
+         self.data
+     }
+diff --git a/src/complex/lstm/mod.rs b/src/complex/lstm/mod.rs
+index 0697f3e..3d741ce 100644
+--- a/src/complex/lstm/mod.rs
++++ b/src/complex/lstm/mod.rs
+@@ -351,6 +351,7 @@ struct BiesIterator<'data> {
+     h_bw: MatrixOwned<2>,
+     curr_fw: MatrixOwned<1>,
+     c_fw: MatrixOwned<1>,
++    s_t: MatrixOwned<2>,
+ }
+
+ impl<'data> BiesIterator<'data> {
+@@ -378,6 +379,7 @@ impl<'data> BiesIterator<'data> {
+         // Backward LSTM
+         let mut c_bw = MatrixOwned::<1>::new_zero([hunits]);
+         let mut h_bw = MatrixOwned::<2>::new_zero([input_seq.len(), hunits]);
++        let mut s_t = MatrixOwned::<2>::new_zero([4, hunits]);
+         for (i, &g_id) in input_seq.iter().enumerate().rev() {
+             if i + 1 < input_seq.len() {
+                 h_bw.as_mut().copy_submatrix::<1>(i + 1, i);
+@@ -389,7 +391,7 @@ impl<'data> BiesIterator<'data> {
+                 .and_then(|all| all.get(4 * hunits..));
+             #[expect(clippy::unwrap_used)] // shape (input_seq.len(), hunits)
+             let h_bw_i = h_bw.submatrix_mut(i).unwrap();
+-            compute_hc(emb, pre, h_bw_i, c_bw.as_mut(), bw_w, bw_u, bw_b);
++            compute_hc(emb, pre, h_bw_i, c_bw.as_mut(), bw_w, bw_u, bw_b, &mut s_t);
+         }
+
+         Self {
+@@ -405,6 +407,7 @@ impl<'data> BiesIterator<'data> {
+             timew_bw,
+             time_b,
+             model_pre,
++            s_t,
+         }
+     }
+ }
+@@ -427,6 +430,7 @@ impl Iterator for BiesIterator<'_> {
+             self.fw_w,
+             self.fw_u,
+             self.fw_b,
++            &mut self.s_t,
+         );
+
+         #[expect(clippy::unwrap_used)] // shape (input_seq.len(), hunits)
+@@ -456,6 +460,7 @@ fn compute_hc<'a>(
+     w: MatrixZero<'a, 3>,
+     u: MatrixZero<'a, 3>,
+     b: MatrixZero<'a, 2>,
++    s_t: &mut MatrixOwned<2>,
+ ) {
+     #[cfg(debug_assertions)]
+     {
+@@ -467,14 +472,16 @@ fn compute_hc<'a>(
+         b.debug_assert_dims([4, hunits]);
+     }
+
+-    let mut s_t = b.to_owned();
+-
+-    if let Some(pre) = pre {
+-        s_t.as_mut().set_b_plus_pre(b, pre);
+-    } else {
+-        s_t.as_mut().add_dot_3d_2(x_t, w);
++    {
++        let mut s_t = s_t.as_mut();
++        if let Some(pre) = pre {
++            s_t.set_b_plus_pre(b, pre);
++        } else {
++            s_t.set_from(b);
++            s_t.add_dot_3d_2(x_t, w);
++        }
++        s_t.add_dot_3d_1(h_tm1.as_borrowed(), u);
+     }
+-    s_t.as_mut().add_dot_3d_1(h_tm1.as_borrowed(), u);
+
+     #[expect(clippy::unwrap_used)] // first dimension is 4
+     s_t.submatrix_mut::<1>(0).unwrap().sigmoid_transform();
