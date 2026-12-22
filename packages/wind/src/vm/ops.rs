@@ -266,7 +266,7 @@ pub(crate) fn string_to_atom(vm: &mut Vm, id: StringId) -> Atom {
     if let Some(text) = vm.heap.strings.short_ascii(id, &mut buffer) {
         return vm.atoms.intern(text);
     }
-    vm.atoms.intern(&vm.heap.strings.to_rust_string_lossy(id))
+    vm.atoms.intern(&vm.heap.strings.name_text(id))
 }
 
 fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {

@@ -426,7 +426,7 @@ fn materialize_named_closure(vm: &mut Vm, id: ObjectId, name: Option<Value>) -> 
     define_closure_meta(vm, id, Atom::LENGTH, length, flags);
     let name = name.unwrap_or_else(|| {
         let text = vm.atoms.resolve(own_name).unwrap_or("");
-        Value::from_string(vm.heap.strings.intern_str(text))
+        Value::from_string(vm.heap.strings.intern_name(text))
     });
     vm.root_temp(name);
     define_closure_meta(vm, id, Atom::NAME, name, flags);

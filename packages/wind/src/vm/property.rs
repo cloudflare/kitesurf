@@ -34,7 +34,7 @@ pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
         return Value::from_string(id);
     }
     let text = vm.atoms.resolve(atom).unwrap_or("");
-    let id = vm.heap.strings.intern_str(text);
+    let id = vm.heap.strings.intern_name(text);
     vm.heap.key_strings.insert(atom, id);
     Value::from_string(id)
 }
