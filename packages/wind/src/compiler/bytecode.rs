@@ -236,6 +236,9 @@ impl ExtOp {
             78 => Self::GetTemplate,
             80 => Self::LoadConstWide,
             81 => Self::NewRegExpRegs,
+            82 => Self::IterOpen,
+            83 => Self::IterStep,
+            84 => Self::IterSkipClose,
             _ => return None,
         })
     }
@@ -392,6 +395,11 @@ pub enum ExtOp {
     GetTemplate = 78,
     LoadConstWide = 80,
     NewRegExpRegs = 81,
+    /// These three jump when a built-in iterator needs no call. The registers after the
+    /// iterator hold its `next` method and whether it is done.
+    IterOpen = 82,
+    IterStep = 83,
+    IterSkipClose = 84,
 }
 
 /// How `CmpJmp` and `CmpImmJmp` compare their operands.

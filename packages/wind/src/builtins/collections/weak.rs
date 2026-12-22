@@ -9,7 +9,7 @@ use super::iterable_fast::{
     array_fast_path_ok, capture_array_iterator_originals, for_each_array, for_each_string,
     string_fast_path_ok,
 };
-use crate::builtins::{FALSE, R, TRUE, arg, ctor, err, fresh_object, to_bool};
+use crate::builtins::{FALSE, R, TRUE, arg, ctor, err, to_bool};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{
     FinalizationRegistration, FinalizationRegistryData, FLAG_IS_PROTO, ObjHeader, ObjectKind,
@@ -18,7 +18,7 @@ use crate::heap::{
 use crate::host::HostHooks;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_element, get_property, set_property};
+use crate::vm::{NativeFnPtr, Vm, get_element, get_property};
 
 pub(crate) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 pub(super) type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;
@@ -280,29 +280,6 @@ pub(crate) fn for_each_iterable(
     }
     let iterator = vm.call_value(iter_fn, iterable, &[], host)?;
     for_each_iterator(vm, host, iterator, &mut f)
-}
-
-pub(super) fn iter_result(vm: &mut Vm, host: Host<'_>, value: Value, done: bool) -> R<Value> {
-    let base = vm.enter_roots();
-    vm.root_temp(value);
-    let id = fresh_object(
-        vm,
-        ObjectKind::Ordinary,
-        SlabClass::Class2,
-        ShapeId::EMPTY,
-        vm.intrinsics.object_proto,
-    );
-    let result = Value::from_object(id);
-    vm.root_temp(result);
-    let value_atom = vm.atoms.intern("value");
-    let done_atom = vm.atoms.intern("done");
-    let outcome = (|| -> R<Value> {
-        let _ = set_property(vm, host, result, value_atom, value, false)?;
-        let _ = set_property(vm, host, result, done_atom, bool_value(done), false)?;
-        Ok(result)
-    })();
-    vm.exit_roots(base);
-    outcome
 }
 
 fn can_be_held_weakly(vm: &Vm, value: Value) -> bool {

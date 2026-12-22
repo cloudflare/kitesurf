@@ -151,13 +151,12 @@ impl<'a> Compiler<'a> {
         resets: &smallvec::SmallVec<[(u8, Option<u16>); 4]>,
     ) -> R {
         let mut using = self.prepare_for_head_using(ctx, left, span)?;
-        let iter = self.alloc_hidden_local(span)?;
-        let next = self.alloc_hidden_local(span)?;
+        let iter = self.alloc_hidden_locals(3, span)?;
+        let (next, exhausted) = (iter + 1, iter + 2);
         let async_mode = match kind {
             IterKind::Sync => u8::MAX,
             IterKind::Await => self.alloc_hidden_local(span)?,
         };
-        let exhausted = self.alloc_hidden_local(span)?;
         self.emit_bool(false, exhausted, span);
         match kind {
             IterKind::Sync => self.emit_sync_iterator_setup(iter, next, obj, span)?,
@@ -188,6 +187,11 @@ impl<'a> Compiler<'a> {
         self.bind_label(loop_label);
         self.reset_prepared_using(using.as_ref(), span);
         let iter_mark = self.temp_mark();
+        let val = self.alloc_temp(span)?;
+        let stepped = self.new_label();
+        if kind == IterKind::Sync {
+            self.emit_iter_jump(ExtOp::IterStep, val, iter, stepped, span);
+        }
         let result = self.alloc_temp(span)?;
         if kind == IterKind::Await {
             let sync_step = self.new_label();
@@ -202,7 +206,7 @@ impl<'a> Compiler<'a> {
         } else {
             self.emit_call_zero(result, next, iter, span)?;
         }
-        self.emit_require_object(result, span)?;
+        self.emit_check_object(result, span);
         let done_reg = self.alloc_temp(span)?;
         let done_atom = self.atoms.intern("done");
         self.emit_get_prop_atom(done_reg, result, done_atom, span)?;
@@ -211,7 +215,6 @@ impl<'a> Compiler<'a> {
         self.emit_bool(true, exhausted, span);
         self.emit_jmp_label(loop_exit, span);
         self.bind_label(not_done);
-        let val = self.alloc_temp(span)?;
         let value_atom = self.atoms.intern("value");
         self.emit_get_prop_atom(val, result, value_atom, span)?;
         if kind == IterKind::Await {
@@ -222,6 +225,9 @@ impl<'a> Compiler<'a> {
             self.bind_label(await_val);
             self.emit_ext(ExtOp::Await, val as u16, val as u32, span);
             self.bind_label(val_ready);
+        } else {
+            self.bind_label(stepped);
+            self.emit_jmp_if_true_label(exhausted, loop_exit, span);
         }
         // An error from the iterator itself must not call its return method.
         self.bind_label(try_start);
@@ -314,6 +320,8 @@ impl<'a> Compiler<'a> {
         obj: u8,
         span: Span,
     ) -> Result<(), JsError> {
+        let ready = self.new_label();
+        self.emit_iter_jump(ExtOp::IterOpen, obj, iter, ready, span);
         let mark = self.temp_mark();
         let method = self.alloc_temp(span)?;
         self.emit_iterator_method(method, obj, SYMBOL_ITERATOR, span)?;
@@ -322,10 +330,10 @@ impl<'a> Compiler<'a> {
         self.emit_throw_type_error(span)?;
         self.bind_label(present);
         self.emit_call_zero(iter, method, obj, span)?;
-        self.emit_require_object(iter, span)?;
-        let next_atom = self.atoms.intern("next");
-        self.emit_get_prop_atom(next, iter, next_atom, span)?;
+        self.emit_check_object(iter, span);
+        self.emit_get_prop_atom(next, iter, Atom::NEXT, span)?;
         self.free_temps(mark);
+        self.bind_label(ready);
         Ok(())
     }
 
@@ -387,7 +395,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_iterator_method(
+    pub(in crate::compiler) fn emit_iterator_method(
         &mut self,
         method: u8,
         obj: u8,
@@ -435,6 +443,9 @@ impl<'a> Compiler<'a> {
         let try_end = self.new_label();
         let trap = self.new_label();
         let done = self.new_label();
+        if !is_async {
+            self.emit_iter_jump(ExtOp::IterSkipClose, iter, iter, done, span);
+        }
         let mark = self.temp_mark();
         let err_reg = self.alloc_temp(span)?;
         self.ctx_mut().handlers_pending.push(PendingHandler {

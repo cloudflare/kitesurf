@@ -87,7 +87,7 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
             Opcode::Ext => {
                 let payload = body.code.get(pc + 1).copied().unwrap_or(0);
                 let raw = decode_a(word);
-                if matches!(raw, 26 | 29 | 57 | 58) {
+                if matches!(raw, 26 | 29 | 57 | 58 | 82..=84) {
                     let delta = i64::from((payload as i32) << 8 >> 8);
                     target = Some((pc as i64) + 2 + delta);
                 }
@@ -381,6 +381,13 @@ fn verify_ext(
             check_reg2((arg0 & 0xFF) as u8, (arg0 >> 8) as u8, max)?;
             let delta = sign_extend_24(payload);
             jumps.push((pc, (pc as i64) + 2 + delta));
+        }
+        ExtOp::IterOpen | ExtOp::IterStep | ExtOp::IterSkipClose => {
+            check_reg(arg0 as u8, max)?;
+            if (arg0 >> 8) + 2 >= max {
+                return Err(invalid("iterator registers out of range"));
+            }
+            jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
         }
         ExtOp::DefineDataProp | ExtOp::DefineGetter | ExtOp::DefineSetter => {
             check_reg2(b0, b1, max)?;

@@ -35,7 +35,7 @@ use weak::{
     ACCESSOR_FLAGS, HIDDEN_INDEX, HIDDEN_ITER_PROTO, HIDDEN_TARGET, Host, MAP_ENTRIES, MAP_KEYS,
     MAP_VALUES, METHOD_FLAGS, SET_ENTRIES, SET_VALUES, create_dict_proto, ctor_proto,
     current_iterator_symbol, define_method, get_dict_value, global_proto, hidden_slot_atom,
-    is_callable_value, iter_result, require_new, set_dict_entry, this_payload, update_dict_value,
+    is_callable_value, require_new, set_dict_entry, this_payload, update_dict_value,
     weak_map_store,
 };
 
@@ -337,14 +337,13 @@ fn set_entries(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Valu
     create_iterator(vm, host, this, "Set", SET_ENTRIES)
 }
 
-fn collection_iter_next(
+fn collection_step(
     vm: &mut Vm,
-    host: Host<'_>,
     this: Value,
     range: core::ops::RangeInclusive<u32>,
     message: &'static str,
     is_map: bool,
-) -> R<Value> {
+) -> R<Option<Value>> {
     let Some(id) = this.as_object() else {
         return Err(err(ErrorKind::TypeError, message));
     };
@@ -368,7 +367,7 @@ fn collection_iter_next(
         .ok_or_else(|| err(ErrorKind::TypeError, message))?;
     let payload = vm.heap.header(target_id).payload as u32;
     let Some(position) = get_dict_value(vm, id, index_atom).and_then(Value::as_f64) else {
-        return iter_result(vm, host, Value::UNDEFINED, true);
+        return Ok(None);
     };
     let mut cursor = position as u64;
     let item = if is_map {
@@ -380,7 +379,7 @@ fn collection_iter_next(
     // so it keeps no position at all.
     let position = item.map_or(Value::UNDEFINED, |_| Value::from_number(cursor as f64));
     update_dict_value(vm, id, index_atom, position);
-    iter_result(vm, host, item.unwrap_or(Value::UNDEFINED), item.is_none())
+    Ok(item)
 }
 
 #[rustfmt::skip]
@@ -395,26 +394,30 @@ fn next_set_item(vm: &mut Vm, payload: u32, cursor: &mut u64, kind: u32) -> R<Op
     Ok(Some(if kind == SET_VALUES { value } else { make_array_owned(vm, vec![value, value])? }))
 }
 
-fn map_iter_next(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
-    collection_iter_next(
-        vm,
-        host,
-        this,
-        MAP_KEYS..=MAP_ENTRIES,
-        "not a Map Iterator",
-        true,
-    )
+/// Advances a Map iterator and returns its next value, or `None` at the end.
+pub(crate) fn map_iterator_step(vm: &mut Vm, this: Value) -> R<Option<Value>> {
+    collection_step(vm, this, MAP_KEYS..=MAP_ENTRIES, "not a Map Iterator", true)
 }
 
-fn set_iter_next(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
-    collection_iter_next(
+/// Advances a Set iterator and returns its next value, or `None` at the end.
+pub(crate) fn set_iterator_step(vm: &mut Vm, this: Value) -> R<Option<Value>> {
+    collection_step(
         vm,
-        host,
         this,
         SET_VALUES..=SET_ENTRIES,
         "not a Set Iterator",
         false,
     )
+}
+
+fn map_iter_next(vm: &mut Vm, _host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+    let item = map_iterator_step(vm, this)?;
+    crate::vm::make_iter_result(vm, item.unwrap_or(Value::UNDEFINED), item.is_none())
+}
+
+fn set_iter_next(vm: &mut Vm, _host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+    let item = set_iterator_step(vm, this)?;
+    crate::vm::make_iter_result(vm, item.unwrap_or(Value::UNDEFINED), item.is_none())
 }
 
 fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
@@ -864,6 +867,8 @@ fn install_all(vm: &mut Vm) {
     install_species(vm, &mut host, set_ctor_value, set_proto);
     install_iter_proto(vm, map_iter_proto, map_iter_next, "Map Iterator");
     install_iter_proto(vm, set_iter_proto, set_iter_next, "Set Iterator");
+    vm.intrinsics.map_iterator = crate::vm::iterator_ids(vm, map_iter_proto);
+    vm.intrinsics.set_iterator = crate::vm::iterator_ids(vm, set_iter_proto);
     add_named_method(vm, map_proto, "getOrInsert", map_get_or_insert, 2);
     add_named_method(vm, map_proto, "getOrInsertComputed", map_get_or_insert_computed, 2);
     method(vm, &mut host, map_ctor_value, "groupBy", map_group_by);

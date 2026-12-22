@@ -1,0 +1,168 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Built-in iterators, advanced without a call of `next` and without a result object. A loop
+//! over an array has no iterator at all: it keeps a position where others keep an object.
+
+use super::*;
+use crate::builtins::object::own_entry;
+use crate::builtins::{array, collections};
+use crate::compiler::bytecode::ExtOp;
+use crate::realm::IteratorIds;
+
+/// Registers of an iterator instruction. `iter` holds the iterator or a position, the next one
+/// its `next` method or the array, and the one after that whether it is done.
+#[derive(Clone, Copy)]
+pub(crate) struct BuiltinIter {
+    pub value: usize,
+    pub iter: usize,
+}
+
+fn read(vm: &Vm, slot: usize) -> Value {
+    vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED)
+}
+
+fn write(vm: &mut Vm, slot: usize, value: Value) {
+    if let Some(register) = vm.regs.get_mut(slot) {
+        *register = value;
+    }
+}
+
+/// Runs one of the iterator instructions. The code after it does the same work with calls, and
+/// runs when this returns false.
+pub(crate) fn run_builtin(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    op: ExtOp,
+    regs: BuiltinIter,
+) -> Result<bool, JsError> {
+    match op {
+        ExtOp::IterOpen => Ok(open(vm, regs)),
+        ExtOp::IterStep => step(vm, host, regs),
+        _ => skip_close(vm, host, regs),
+    }
+}
+
+fn open(vm: &mut Vm, regs: BuiltinIter) -> bool {
+    let source = read(vm, regs.value);
+    let plain = source.as_object().is_some_and(|id| is_plain_array(vm, id));
+    if plain && has_no_return(vm) {
+        write(vm, regs.iter, Value::from_i32(0));
+        write(vm, regs.iter + 1, source);
+        return true;
+    }
+    false
+}
+
+/// Whether nothing has changed how `id` iterates: a page may replace the method that creates
+/// the iterator, on the array or its prototype, or the `next` method of all array iterators.
+fn is_plain_array(vm: &Vm, id: ObjectId) -> bool {
+    let header = vm.heap.header(id);
+    let Some(array_proto) = vm.intrinsics.array_proto else {
+        return false;
+    };
+    let holds = |owner: ObjectId, name: Atom, expected: Option<ObjectId>| {
+        own_entry(vm, owner, name).is_some_and(|entry| {
+            !entry.flags.is_accessor()
+                && entry.value.is_object()
+                && entry.value.as_object() == expected
+        })
+    };
+    let IteratorIds { proto, next } = vm.intrinsics.array_iterator;
+    header.kind == ObjectKind::Array
+        && header.proto == Some(array_proto)
+        && own_entry(vm, id, iterator_atom()).is_none()
+        && holds(array_proto, iterator_atom(), vm.intrinsics.array_values)
+        && proto.is_some_and(|proto| holds(proto, Atom::NEXT, next))
+}
+
+/// Whether leaving a loop over an array early calls nothing. Array iterators inherit no
+/// `return` method unless a page adds one.
+fn has_no_return(vm: &Vm) -> bool {
+    let mut current = vm.intrinsics.array_iterator.proto;
+    while let Some(id) = current {
+        let header = vm.heap.header(id);
+        if header.kind != ObjectKind::Ordinary || own_entry(vm, id, Atom::RETURN).is_some() {
+            return false;
+        }
+        current = header.proto;
+    }
+    true
+}
+
+fn step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, regs: BuiltinIter) -> Result<bool, JsError> {
+    let (iterator, next) = (read(vm, regs.iter), read(vm, regs.iter + 1));
+    // An iterator from a page is always an object, so only a loop over an array has a number.
+    let item = if let Some(position) = iterator.as_i32() {
+        write(vm, regs.iter, Value::from_i32(position.saturating_add(1)));
+        array_item(vm, host, next, position)?
+    } else {
+        let intrinsics = &vm.intrinsics;
+        match next.as_object() {
+            None => return Ok(false),
+            id if id == intrinsics.array_iterator.next => array::iterator_step(vm, host, iterator)?,
+            id if id == intrinsics.map_iterator.next => {
+                collections::map_iterator_step(vm, iterator)?
+            }
+            id if id == intrinsics.set_iterator.next => {
+                collections::set_iterator_step(vm, iterator)?
+            }
+            Some(_) => return Ok(false),
+        }
+    };
+    write(vm, regs.value, item.unwrap_or(Value::UNDEFINED));
+    if item.is_none() {
+        write(vm, regs.iter + 2, Value::TRUE);
+    }
+    Ok(true)
+}
+
+fn array_item(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    array: Value,
+    position: i32,
+) -> Result<Option<Value>, JsError> {
+    let stored = array
+        .as_object()
+        .and_then(|id| vm.heap.elements_of(id))
+        .and_then(|elements| vm.heap.elements.get_elem(elements, position as u32))
+        .filter(|value| !value.is_empty());
+    if stored.is_some() {
+        return Ok(stored);
+    }
+    let length = property::get_property(vm, host, array, Atom::LENGTH)?;
+    if f64::from(position) >= length.as_f64().unwrap_or(0.0) {
+        return Ok(None);
+    }
+    property::get_element(vm, host, array, Value::from_i32(position)).map(Some)
+}
+
+/// A `return` method that appeared during the loop has to run on a real iterator, which then
+/// continues where the loop stopped.
+fn skip_close(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    regs: BuiltinIter,
+) -> Result<bool, JsError> {
+    let Some(position) = read(vm, regs.iter).as_i32() else {
+        return Ok(false);
+    };
+    if has_no_return(vm) {
+        return Ok(true);
+    }
+    let array = read(vm, regs.iter + 1);
+    let iterator = array::iterator_at(vm, host, array, position)?;
+    write(vm, regs.iter, iterator);
+    Ok(false)
+}
+
+/// Remembers an iterator prototype while its `next` method is still the original.
+pub(crate) fn iterator_ids(vm: &Vm, proto: ObjectId) -> IteratorIds {
+    let next = own_entry(vm, proto, Atom::NEXT).and_then(|entry| entry.value.as_object());
+    IteratorIds {
+        proto: Some(proto),
+        next,
+    }
+}

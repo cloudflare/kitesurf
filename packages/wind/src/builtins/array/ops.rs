@@ -743,32 +743,6 @@ pub(super) fn with_index(
     })
 }
 
-fn make_iterator_result(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    done: bool,
-) -> R<Value> {
-    with_roots(vm, |vm| {
-        vm.root_temp(value);
-        let id = fresh_object(
-            vm,
-            ObjectKind::Ordinary,
-            SlabClass::Class0,
-            ShapeId::EMPTY,
-            vm.intrinsics.object_proto,
-        );
-        let result = Value::from_object(id);
-        vm.root_temp(result);
-        let value_atom = vm.atoms.intern("value");
-        let done_atom = vm.atoms.intern("done");
-        let _ = set_property(vm, host, result, value_atom, value, false)?;
-        let flag = if done { TRUE } else { FALSE };
-        let _ = set_property(vm, host, result, done_atom, flag, false)?;
-        Ok(result)
-    })
-}
-
 #[rustfmt::skip]
 pub(super) fn make_array_iterator(
     vm: &mut Vm,
@@ -850,6 +824,29 @@ pub(super) fn iter_next(
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
+    let item = iterator_step(vm, host, this)?;
+    crate::vm::make_iter_result(vm, item.unwrap_or(Value::UNDEFINED), item.is_none())
+}
+
+/// Creates the iterator that a loop over `array` would have at `position`.
+pub(crate) fn iterator_at(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    array: Value,
+    position: i32,
+) -> R<Value> {
+    let iterator = make_array_iterator(vm, host, array, 1)?;
+    let slot = hidden_iter_atom(vm, ITER_INDEX_SLOT);
+    set_property(vm, host, iterator, slot, Value::from_i32(position), false)?;
+    Ok(iterator)
+}
+
+/// Advances an array iterator and returns its next value, or `None` at the end.
+pub(crate) fn iterator_step(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> R<Option<Value>> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
         super::iter_slots::require_own_iterator_slots(vm, this)?;
@@ -864,7 +861,7 @@ pub(super) fn iter_next(
         let target_slot = hidden_iter_atom(vm, ITER_TARGET_SLOT);
         let target = get_property(vm, host, this, target_slot)?;
         if target.is_undefined() {
-            return make_iterator_result(vm, host, Value::UNDEFINED, true);
+            return Ok(None);
         }
         vm.root_temp(target);
         let len = match crate::builtins::typed_array::view::iteration_length(vm, target)? {
@@ -876,7 +873,7 @@ pub(super) fn iter_next(
         let index = to_length(vm, host, index_value)?;
         if index >= len {
             let _ = set_property(vm, host, this, target_slot, Value::UNDEFINED, false)?;
-            return make_iterator_result(vm, host, Value::UNDEFINED, true);
+            return Ok(None);
         }
         let value = match kind {
             0 => index_key(index),
@@ -890,6 +887,6 @@ pub(super) fn iter_next(
         vm.root_temp(value);
         let next_index = Value::from_number((index + 1) as f64);
         let _ = set_property(vm, host, this, index_slot, next_index, false)?;
-        make_iterator_result(vm, host, value, false)
+        Ok(Some(value))
     })
 }

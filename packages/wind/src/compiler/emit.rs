@@ -360,6 +360,21 @@ impl<'a> Compiler<'a> {
         self.add_fixup(pc, label, FixupKind::ExtRel24);
     }
 
+    /// Emits a jump to `label` that is taken when a built-in iterator needs no call. Its `next`
+    /// method and done flag have to be in the two registers after `iter`.
+    pub(crate) fn emit_iter_jump(
+        &mut self,
+        op: ExtOp,
+        reg: u8,
+        iter: u8,
+        label: usize,
+        span: Span,
+    ) {
+        let pc = self.ctx().code.len();
+        self.emit_ext(op, u16::from(reg) | (u16::from(iter) << 8), 0, span);
+        self.add_fixup(pc, label, FixupKind::ExtRel24);
+    }
+
     #[inline(always)]
     pub(crate) fn temp_mark(&self) -> u16 {
         self.ctx().temp_live
@@ -401,17 +416,23 @@ impl<'a> Compiler<'a> {
     /// Reserves a permanent hidden local register (catch slot, iterator, etc.).
     #[inline(always)]
     pub(crate) fn alloc_hidden_local(&mut self, span: Span) -> Result<u8, JsError> {
+        self.alloc_hidden_locals(1, span)
+    }
+
+    /// Reserves `count` hidden locals in a row and returns the first.
+    #[inline(always)]
+    pub(crate) fn alloc_hidden_locals(&mut self, count: u16, span: Span) -> Result<u8, JsError> {
         let f = self.ctx_mut();
         // Place hidden locals above live temporaries so allocating one never clobbers them.
         let reg = f.locals_next + f.temp_live;
-        if reg >= MAX_LOCAL_REG {
+        if reg + count > MAX_LOCAL_REG {
             return Err(JsError::new(
                 ErrorKind::InternalError,
                 super::spill::OUT_OF_LOCALS,
             ));
         }
-        f.locals_next = reg + 1;
-        let high = reg + 1;
+        let high = reg + count;
+        f.locals_next = high;
         if high > f.max_regs {
             f.max_regs = high;
         }

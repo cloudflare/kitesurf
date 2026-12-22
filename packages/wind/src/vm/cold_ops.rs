@@ -749,6 +749,20 @@ fn run_ext(
                 Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
+        ExtOp::IterOpen | ExtOp::IterStep | ExtOp::IterSkipClose => {
+            let regs = iter::BuiltinIter {
+                value: base + usize::from(args.reg0()),
+                iter: base + usize::from(args.arg0 >> 8),
+            };
+            match iter::run_builtin(vm, host, op, regs) {
+                Ok(true) => {
+                    *pc = (i64::from(instr_pc) + 2 + super::sign_extend_24(payload)) as u32;
+                    ExtOutcome::Continue
+                }
+                Ok(false) => ExtOutcome::Continue,
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
         ExtOp::IterClose => {
             let token = read_reg(vm, base, args.reg0());
             iter::iter_close(vm, token);

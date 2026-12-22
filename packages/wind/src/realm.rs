@@ -51,6 +51,13 @@ pub const fn typed_elem_size(kind: u8) -> usize {
     }
 }
 
+/// The prototype of a kind of built-in iterator and the `next` method it started with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IteratorIds {
+    pub proto: Option<ObjectId>,
+    pub next: Option<ObjectId>,
+}
+
 /// Coupling constants between the VM and its bootstrap realm.
 /// The bootstrap installs core prototypes once; fresh realms clone the snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,6 +90,9 @@ pub struct Intrinsics {
     pub float64_array_proto: Option<ObjectId>,
     pub data_view_proto: Option<ObjectId>,
     pub array_values: Option<ObjectId>,
+    pub array_iterator: IteratorIds,
+    pub map_iterator: IteratorIds,
+    pub set_iterator: IteratorIds,
     pub error_ctor: Option<ObjectId>,
     pub error_stack_getter: Option<ObjectId>,
     pub error_stack_setter: Option<ObjectId>,

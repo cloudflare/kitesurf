@@ -12,6 +12,7 @@ mod generic;
 mod iter_slots;
 mod join;
 mod ops;
+pub(crate) use ops::{iterator_at, iterator_step};
 mod sort_host;
 #[cfg(test)]
 mod extra_tests;
@@ -90,6 +91,13 @@ pub fn install_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     intrinsics.array_values = crate::builtins::object::own_entry(vm, array_proto, values)
         .and_then(|entry| entry.value.as_object());
     vm.intrinsics.array_values = intrinsics.array_values;
+    let slot = hidden_iter_atom(vm, ITER_PROTO_SLOT);
+    if let Some(entry) = crate::builtins::object::own_entry(vm, array_proto, slot)
+        && let Some(proto) = entry.value.as_object()
+    {
+        intrinsics.array_iterator = crate::vm::iterator_ids(vm, proto);
+        vm.intrinsics.array_iterator = intrinsics.array_iterator;
+    }
     vm.exit_roots(base);
 }
 
