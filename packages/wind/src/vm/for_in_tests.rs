@@ -100,3 +100,120 @@ fn for_in_visits_enumerable_keys_in_order() {
         assert_eq!(eval(source), expected, "{source}");
     }
 }
+
+#[test]
+fn for_in_follows_names_through_prototypes_and_changes() {
+    for (source, expected) in [
+        (
+            "function Old() { this.own = 1 } Old.prototype.method = function () {}; \
+            class New extends Old { field = 2; #hidden = 3; other() {} } \
+            var r = []; for (var k in new New()) r.push(k); r.join()",
+            "own,field,method",
+        ),
+        (
+            "var p = { a: 1, b: 1 }, o = Object.create(p, { b: { value: 1 } }); o.c = 1; \
+            var r = []; for (var k in o) r.push(k); r.join()",
+            "c,a",
+        ),
+        (
+            "var p = { a: 1, b: 1 }, o = Object.create(p); o.c = 1; \
+            var r = []; for (var k in o) { r.push(k); delete p.b } r.join()",
+            "c,a",
+        ),
+        (
+            "var r = [], o = { a: 1, b: 2, c: 3 }; for (var k in o) { r.push(k); o.b = 9; o['d' + k] = 1 } \
+            r.join()",
+            "a,b,c",
+        ),
+        (
+            "var r = [], o = { x: 0, a: 1, b: 2 }; delete o.x; \
+            for (var k in o) { r.push(k); delete o.b } r.join()",
+            "a",
+        ),
+        (
+            "Object.prototype.late = 1; var r = []; for (var k in { a: 1 }) r.push(k); r.join()",
+            "a,late",
+        ),
+        (
+            "var o = Object.create(null); o.z = 1; o['1.5'] = 1; o['01'] = 1; o[7] = 1; o[Symbol()] = 1; \
+            var r = []; for (var k in o) r.push(k); r.join()",
+            "7,z,1.5,01",
+        ),
+        (
+            "var o = Object.defineProperty({ z: 1 }, '3', { value: 1, enumerable: true }); o.y = 1; \
+            var r = []; for (var k in o) r.push(k); r.join() + Object.keys(o)",
+            "3,z,y3,z,y",
+        ),
+        (
+            "var r = [], o = { a: 1, b: 1 }; for (var k in o) { r.push(k); o = null } r.join()",
+            "a,b",
+        ),
+        (
+            "globalThis.zz1 = 1; var r = []; for (var k in globalThis) if (k == 'zz1') r.push(k); r.join()",
+            "zz1",
+        ),
+    ] {
+        assert_eq!(eval(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn listing_plain_objects_matches_the_general_case() {
+    let describe = "const show = (o) => [Object.keys(o), Object.values(o), Object.entries(o)] \
+        .map((list) => JSON.stringify(list)).join();";
+    for (object, expected) in [
+        (
+            "{ b: 1, a: 'x' }",
+            "[\"b\",\"a\"],[1,\"x\"],[[\"b\",1],[\"a\",\"x\"]]",
+        ),
+        ("{}", "[],[],[]"),
+        (
+            "{ 2: 'two', b: 1, 1: 'one' }",
+            "[\"1\",\"2\",\"b\"],[\"one\",\"two\",1],\
+            [[\"1\",\"one\"],[\"2\",\"two\"],[\"b\",1]]",
+        ),
+        (
+            "Object.defineProperty({ a: 1, c: 2 }, 'c', { enumerable: false })",
+            "[\"a\"],[1],[[\"a\",1]]",
+        ),
+        ("{ get a() { delete this.b; return 1 }, b: 2, c: 3 }", ""),
+        (
+            "Object.assign([7], { x: 8 })",
+            "[\"0\",\"x\"],[7,8],[[\"0\",7],[\"x\",8]]",
+        ),
+        ("new (class { a = 1; #b = 2 })()", "[\"a\"],[1],[[\"a\",1]]"),
+        (
+            "new String('hi')",
+            "[\"0\",\"1\"],[\"h\",\"i\"],[[\"0\",\"h\"],[\"1\",\"i\"]]",
+        ),
+    ] {
+        let shown = eval(&format!("{describe} show({object})"));
+        if !expected.is_empty() {
+            assert_eq!(shown, expected, "{object}");
+        }
+        assert_eq!(
+            eval(&format!(
+                "{describe} show({object}) === show(new Proxy({object}, {{}}))"
+            )),
+            "true",
+            "{object}"
+        );
+    }
+    let getter = "const o = { get a() { delete this.b; return 1 }, b: 2, c: 3 }; \
+        [Object.values(o).join(), Object.keys(o).join()].join(';')";
+    assert_eq!(eval(getter), "1,3;a,c");
+}
+
+#[test]
+fn key_strings_survive_a_collection_only_while_something_uses_them() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "var o = { first: 1, second: 2 }, kept = Object.keys(o); 0";
+    let before = live_after(&mut engine, setup);
+    let again = "Object.keys(o); for (var k in o); [kept.join(), Object.keys(o).join()].join()";
+    assert_eq!(
+        engine.eval_script(again).expect("keys"),
+        "first,second,first,second"
+    );
+    let after = live_after(&mut engine, "k = null; 0");
+    assert!(after <= before + 512, "{before} then {after}");
+}

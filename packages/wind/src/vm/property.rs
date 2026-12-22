@@ -28,8 +28,12 @@ pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
     if let Some(symbol) = atom.symbol_id() {
         return Value::from_symbol(symbol);
     }
+    if let Some(&id) = vm.heap.key_strings.get(&atom) {
+        return Value::from_string(id);
+    }
     let text = vm.atoms.resolve(atom).unwrap_or("");
     let id = vm.heap.strings.intern_str(text);
+    vm.heap.key_strings.insert(atom, id);
     Value::from_string(id)
 }
 /// Reads an own data property at `offset` from an ordinary object.
