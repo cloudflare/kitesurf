@@ -1328,6 +1328,17 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         let child_style = ctx.boxes.style_by_id(child.style_id);
         let child_mode = child_style.writing_mode;
         let child_dir = child_style.direction;
+        let mut margin_extra_i = [0.0, 0.0];
+        let mut margin_extra_b = [0.0, 0.0];
+        if let Some(gaps) = local_gaps.as_ref() {
+            let l0 = item.x.saturating_sub(co);
+            let l1 = l0.saturating_add(item.col.span);
+            margin_extra_i = [gap_extra_at(&gaps.cols, l0), gap_extra_at(&gaps.cols, l1)];
+            let l0 = item.y.saturating_sub(ro);
+            let l1 = l0.saturating_add(item.row.span);
+            margin_extra_b = [gap_extra_at(&gaps.rows, l0), gap_extra_at(&gaps.rows, l1)];
+        }
+        let same_frame = child_mode == mode && child_dir == dir;
         let sub_c = (child_style.grid_template_columns == GridTrackList::Subgrid).then(|| {
             let (axis, reversed) = map_axis(mode, dir, child_mode, child_dir, Axis::Columns);
             let slice = match axis {
@@ -1340,7 +1351,13 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                     subgrid_slice(&rows, item.y, item.row.span, g)
                 }
             };
-            reverse_subgrid(slice, reversed)
+            let extra = match axis {
+                Axis::Columns => margin_extra_i,
+                Axis::Rows => margin_extra_b,
+            };
+            // The items of a subgrid in the same direction leave the room at its end themselves.
+            let extra = [extra[0], if same_frame { 0.0 } else { extra[1] }];
+            reverse_subgrid(without_edge_gaps(slice, extra), reversed)
         });
         let sub_r = (child_style.grid_template_rows == GridTrackList::Subgrid).then(|| {
             let (axis, reversed) = map_axis(mode, dir, child_mode, child_dir, Axis::Rows);
@@ -1354,19 +1371,14 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                     subgrid_slice(&rows, item.y, item.row.span, g)
                 }
             };
-            reverse_subgrid(slice, reversed)
+            let extra = match axis {
+                Axis::Columns => margin_extra_i,
+                Axis::Rows => margin_extra_b,
+            };
+            // The items of a subgrid in the same direction leave the room at its end themselves.
+            let extra = [extra[0], if same_frame { 0.0 } else { extra[1] }];
+            reverse_subgrid(without_edge_gaps(slice, extra), reversed)
         });
-        let mut margin_extra_i = [0.0, 0.0];
-        let mut margin_extra_b = [0.0, 0.0];
-        if let Some(gaps) = local_gaps.as_ref() {
-            let l0 = item.x.saturating_sub(co);
-            let l1 = l0.saturating_add(item.col.span);
-            margin_extra_i = [gap_extra_at(&gaps.cols, l0), gap_extra_at(&gaps.cols, l1)];
-            let l0 = item.y.saturating_sub(ro);
-            let l1 = l0.saturating_add(item.row.span);
-            margin_extra_b = [gap_extra_at(&gaps.rows, l0), gap_extra_at(&gaps.rows, l1)];
-        }
-        let same_frame = child_mode == mode && child_dir == dir;
         let child_gaps = if same_frame && (sub_c.is_some() || sub_r.is_some()) {
             let (cp, cb, _) = edges(child_style, Some(ai));
             let cpb = logical(add(cp, cb), child_mode, child_dir);
@@ -5577,6 +5589,16 @@ fn gap_extra_at(list: &[(i32, usize, f32)], line: usize) -> f32 {
         .filter(|&&(start, count, _)| start < line && line < start + count as i32)
         .map(|&(_, _, delta)| delta)
         .sum()
+}
+/// The tracks of a subgrid that starts or ends at a line where it leaves room for a gap.
+fn without_edge_gaps(mut slice: SubgridTracks, extra: [f32; 2]) -> SubgridTracks {
+    if let Some(first) = slice.track_sizes.first_mut() {
+        *first -= extra[0];
+    }
+    if let Some(last) = slice.track_sizes.last_mut() {
+        *last -= extra[1];
+    }
+    slice
 }
 fn reverse_subgrid(slice: SubgridTracks, reversed: bool) -> SubgridTracks {
     if reversed {

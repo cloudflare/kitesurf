@@ -1144,3 +1144,69 @@ html,body{margin:0}
     assert_close(r[6][3], 100.0);
     assert_close(r[7][0] - r[4][0], 100.0);
 }
+
+/// A subgrid with a gap of its own moves the lines inside it, so its items leave room there. Its
+/// insets are at its own edges only, and one without items still takes them.
+#[test]
+fn only_lines_inside_a_subgrid_leave_room_for_its_gap() {
+    const INSETS: &str = "padding:0 3px 0 7px";
+    let subgrid = |column: &str, style: &str, content: &str| {
+        format!(
+            "<div class=s style='display:grid;grid-template-columns:subgrid;\
+             grid-column:{column};{style}'>{content}</div>"
+        )
+    };
+    let boxes = |gap: &str, content: &str| {
+        let html = format!(
+            "<div style='display:inline-grid;grid-template-columns:auto auto auto;gap:{gap}'>\
+             {content}</div>"
+        );
+        let found = rects(&html, ".s, i");
+        found.iter().map(|b| [b[0], b[2]]).collect::<Vec<_>>()
+    };
+    let item = "<i style='width:8px'></i>";
+    let outer = format!("gap:10px;{INSETS}");
+    let inner = format!("gap:20px;{INSETS}");
+    let leaves = subgrid("span 1", INSETS, "") + &subgrid("span 2", INSETS, "");
+    let nested = |column: &str, content: &str| subgrid(column, &inner, content);
+    let cases: [(&str, String, &[[f32; 2]]); 7] = [
+        ("0", String::new(), &[[0.0, 10.0]]),
+        ("0", item.to_string(), &[[0.0, 23.0], [7.0, 8.0]]),
+        ("0", leaves, &[[0.0, 40.0], [7.0, 10.0], [27.0, 10.0]]),
+        ("0", nested("span 3", ""), &[[0.0, 20.0], [7.0, 10.0]]),
+        (
+            "0",
+            nested("span 2", &item.repeat(2)),
+            &[[0.0, 61.0], [7.0, 46.0], [14.0, 8.0], [42.0, 8.0]],
+        ),
+        (
+            "0",
+            nested("2/span 1", item),
+            &[[0.0, 38.0], [12.0, 18.0], [19.0, 8.0]],
+        ),
+        ("20px", String::new(), &[[0.0, 50.0]]),
+    ];
+    for (gap, content, want) in cases {
+        let got = boxes(gap, &subgrid("span 3", &outer, &content));
+        assert_eq!(got.len(), want.len(), "{content}");
+        for (got, want) in got.iter().zip(want) {
+            let near = (got[0] - want[0]).abs() < 0.05 && (got[1] - want[1]).abs() < 0.05;
+            assert!(near, "{content}: got {got:?}, want {want:?}");
+        }
+    }
+}
+
+/// The same holds for rows, where the gap of the subgrid is smaller than the outer one.
+#[test]
+fn a_smaller_row_gap_takes_room_from_both_sides_of_a_line() {
+    let html = "<div style='display:grid;width:400px;row-gap:16px'>\
+         <div style='grid-row:span 3;display:grid;grid-template-rows:subgrid;row-gap:0'>\
+         <div style='height:100px'></div>\
+         <div id=c style='grid-row:span 2;display:grid;grid-template-rows:subgrid;padding:16px'>\
+         <div id=f style='height:66px'></div><div id=m style='height:5px'></div></div></div></div>";
+    let got: Vec<[f32; 2]> = rects(html, "#c, #f, #m")
+        .iter()
+        .map(|b| [b[1], b[3]])
+        .collect();
+    assert_eq!(got, [[100.0, 106.0], [116.0, 66.0], [182.0, 5.0]]);
+}
