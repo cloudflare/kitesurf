@@ -295,6 +295,153 @@ fn plain_inline_percentage_inset_is_not_shifted() {
     );
 }
 
+const CLASS_STICKY_PAGE: &str = r#"<!DOCTYPE html>
+<html><head><style>
+  body { margin: 0; width: 800px; }
+  #head { height: 60px; }
+  #head.on { position: sticky; top: 0; }
+  #tall { height: 6000px; }
+</style></head><body>
+<div id="head">header</div><div id="tall">content</div>
+</body></html>"#;
+
+#[test]
+fn a_box_that_becomes_sticky_through_a_class_pins() {
+    let dom = DomHandle::new(CLASS_STICKY_PAGE, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
+    dom.resolve_layout();
+
+    let head = dom.query_selector("#head").unwrap() as u32;
+    dom.set_page_scroll(0.0, 1200.0);
+    dom.resolve_layout();
+    assert_eq!(
+        dom.sticky_shift(head)[1],
+        0.0,
+        "a static box must not pin before it becomes sticky"
+    );
+
+    dom.set_attribute(head, "class", "on");
+    dom.resolve_layout();
+    assert_eq!(
+        dom.sticky_shift(head)[1],
+        1200.0,
+        "a box that became sticky through a class must pin"
+    );
+}
+
+#[test]
+fn a_box_that_stops_being_sticky_through_a_class_gives_its_pin_back() {
+    let dom = DomHandle::new(CLASS_STICKY_PAGE, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
+    let head = dom.query_selector("#head").unwrap() as u32;
+    dom.set_attribute(head, "class", "on");
+    dom.resolve_layout();
+
+    let origin = head_y(&dom, head);
+    dom.set_page_scroll(0.0, 1200.0);
+    dom.resolve_layout();
+    assert_eq!(dom.sticky_shift(head)[1], 1200.0);
+
+    dom.set_attribute(head, "class", "");
+    dom.resolve_layout();
+    assert_eq!(dom.sticky_shift(head)[1], 0.0);
+    assert_eq!(head_y(&dom, head), origin);
+}
+
+const EMPTY_STICKY_PAGE: &str = r#"<!DOCTYPE html>
+<html><head><style>
+  body { margin: 0; width: 800px; }
+  .sticky { position: sticky; top: 0; height: 60px; }
+  #tall { height: 6000px; }
+</style></head><body>
+<div id="tall">content</div>
+</body></html>"#;
+
+#[test]
+fn a_sticky_box_added_after_the_first_layout_pins() {
+    let dom = DomHandle::new(EMPTY_STICKY_PAGE, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
+    dom.resolve_layout();
+
+    let body = dom.query_selector("body").unwrap() as u32;
+    let tall = dom.query_selector("#tall").unwrap() as u32;
+    let head = dom.create_element("div");
+    assert!(dom.set_attribute(head, "class", "sticky"));
+    assert!(dom.insert_before_node(body, head, tall));
+    dom.resolve_layout();
+
+    dom.set_page_scroll(0.0, 1200.0);
+    dom.resolve_layout();
+    assert_eq!(dom.sticky_shift(head)[1], 1200.0);
+}
+
+#[test]
+fn a_sticky_box_removed_and_added_again_pins() {
+    let dom = DomHandle::new(EMPTY_STICKY_PAGE, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
+    dom.resolve_layout();
+
+    let body = dom.query_selector("body").unwrap() as u32;
+    let tall = dom.query_selector("#tall").unwrap() as u32;
+    let head = dom.create_element("div");
+    assert!(dom.set_attribute(head, "class", "sticky"));
+    assert!(dom.insert_before_node(body, head, tall));
+    dom.resolve_layout();
+
+    dom.set_page_scroll(0.0, 1200.0);
+    dom.resolve_layout();
+    assert_eq!(dom.sticky_shift(head)[1], 1200.0);
+
+    assert!(dom.remove_node(head));
+    dom.resolve_layout();
+    assert!(dom.insert_before_node(body, head, tall));
+    dom.resolve_layout();
+    assert_eq!(dom.sticky_shift(head)[1], 1200.0);
+}
+
+const BEFORE_STICKY_PAGE: &str = r#"<!DOCTYPE html>
+<html><head><style>
+  body { margin: 0; width: 800px; }
+  #host { height: 6000px; }
+  #host::before {
+    content: "";
+    display: block;
+    position: sticky;
+    top: 0;
+    height: 60px;
+  }
+</style></head><body>
+<div id="host"></div>
+</body></html>"#;
+
+#[test]
+fn a_sticky_before_box_pins() {
+    let dom = DomHandle::new(BEFORE_STICKY_PAGE, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
+    dom.resolve_layout();
+
+    let host = dom.query_selector("#host").unwrap() as u32;
+    let before = {
+        let doc = dom.doc.borrow();
+        let node = doc.as_ref().get_node(crate::blitz_node_id(host)).unwrap();
+        node.before().expect("::before pseudo node")
+    };
+    let pin_y = |dom: &DomHandle| {
+        let doc = dom.doc.borrow();
+        doc.as_ref().get_node(before).unwrap().pin_offset().y
+    };
+    assert_eq!(pin_y(&dom), 0.0);
+
+    dom.set_page_scroll(0.0, 1200.0);
+    dom.resolve_layout();
+    assert_eq!(pin_y(&dom), 1200.0);
+}
+
 #[test]
 fn replaced_inline_percentage_inset_shifts_with_its_box() {
     let dom = DomHandle::new(

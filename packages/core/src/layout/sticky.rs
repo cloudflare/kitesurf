@@ -300,16 +300,8 @@ pub(crate) fn reset_departed_pins(
     previous.extend_from_slice(current);
 }
 
-pub(crate) fn collect_sticky_nodes(doc: &BaseDocument) -> Vec<NodeId> {
-    let mut ids = Vec::new();
-    for (id, node) in doc.tree().iter() {
-        let Some(styles) = node.primary_styles() else {
-            continue;
-        };
-        if *styles.get_box().get_position() == Position::Sticky {
-            ids.push(id);
-        }
-    }
+pub(crate) fn collect_sticky_nodes(doc: &mut BaseDocument) -> Vec<NodeId> {
+    let mut ids = doc.sticky_nodes().to_vec();
     let depth = |mut id: NodeId| -> usize {
         let mut d = 0;
         while let Some(p) = doc.get_node(id).and_then(|n| n.containing_block()) {
@@ -322,6 +314,20 @@ pub(crate) fn collect_sticky_nodes(doc: &BaseDocument) -> Vec<NodeId> {
         d
     };
     ids.sort_by_key(|&id| depth(id));
+    #[cfg(debug_assertions)]
+    {
+        let mut walked = Vec::new();
+        for (id, node) in doc.tree().iter() {
+            let Some(styles) = node.primary_styles() else {
+                continue;
+            };
+            if *styles.get_box().get_position() == Position::Sticky {
+                walked.push(id);
+            }
+        }
+        walked.sort_by_key(|&id| depth(id));
+        debug_assert_eq!(ids, walked);
+    }
     ids
 }
 
