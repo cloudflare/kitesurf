@@ -1379,6 +1379,14 @@ impl BoxStyle {
         self.position != PositionKind::Static || self.is_fixed_cb()
     }
 
+    /// Whether the rect of an inline box takes in the border boxes of its children, as long as it
+    /// paints nothing. Edges, a position or a stacking context of its own rule that out.
+    pub(crate) fn joins_children(&self) -> bool {
+        !self.has_inline_edges()
+            && self.position == PositionKind::Static
+            && !self.creates_stacking_context(false)
+    }
+
     /// This style with the opacity of `new`. Opacity also counts as an inline edge, so the flag
     /// for edges, which no other box looks at, has to follow it.
     pub(crate) fn with_opacity_of(&self, new: &Self) -> Self {
