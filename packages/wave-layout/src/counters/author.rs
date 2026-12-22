@@ -254,7 +254,7 @@ impl ResolvedStyle {
             self.symbols = symbols.0.iter().map(symbol_text).collect();
         }
         if let Some(tuples) = &descriptors.additive_symbols {
-            let weight = |integer: &Integer| integer.resolve().map_or(0, i64::from);
+            let weight = |integer: &Integer| integer.resolve().map_or(0, |n| i64::from(n).max(0));
             let tuples = tuples.0.iter();
             self.additive = tuples
                 .map(|tuple| (weight(&tuple.weight), symbol_text(&tuple.symbol)))
@@ -458,7 +458,8 @@ mod tests {
              @counter-style alpha { system: alphabetic; symbols: x y; }\
              @counter-style num { system: numeric; symbols: o i; }\
              @counter-style add { system: additive; additive-symbols: 6 vi, 5 v, 1 i; }\
-             @counter-style zero { system: additive; additive-symbols: 5 v, 0 nil; }",
+             @counter-style zero { system: additive; additive-symbols: 5 v, 0 nil; }\
+             @counter-style below { system: additive; additive-symbols: 5 v, calc(-1) nil; }",
             &[
                 ("cyc", 1, "a"),
                 ("cyc", 4, "a"),
@@ -482,6 +483,7 @@ mod tests {
                 ("zero", 0, "nil"),
                 ("zero", 10, "vv"),
                 ("zero", 7, "7"),
+                ("below", 0, "nil"),
             ],
         );
     }
