@@ -644,15 +644,18 @@ fn ordinary_set_proto(vm: &mut Vm, id: ObjectId, proto: Option<ObjectId>) -> boo
     vm.heap.shapes.bump_all_proto_epochs();
     true
 }
+/// A page object keeps its prototype in the host, where its properties are looked up as well.
+fn set_proto(vm: &mut Vm, host: Host<'_>, id: ObjectId, proto: Option<ObjectId>) -> R<bool> {
+    let header = vm.heap.header(id);
+    if is_proxy_header(header) { return proxy::proxy_set_prototype_of(vm, host, id, proto); }
+    if header.kind == ObjectKind::Host { return host.host_set_proto(vm, header.host_handle(), proto); }
+    Ok(ordinary_set_proto(vm, id, proto))
+}
 fn object_set_prototype_of(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = nn(arg(args, 0))?;
     let proto = parse_proto(arg(args, 1))?;
     let Some(id) = target.as_object() else { return Ok(target) };
-    if is_proxy_header(vm.heap.header(id)) {
-        if !proxy::proxy_set_prototype_of(vm, host, id, proto)? { return Err(err(ErrorKind::TypeError, "Cannot set prototype of object")); }
-        return Ok(target);
-    }
-    if !ordinary_set_proto(vm, id, proto) { return Err(err(ErrorKind::TypeError, "Cannot set prototype of object")); }
+    if !set_proto(vm, host, id, proto)? { return Err(err(ErrorKind::TypeError, "Cannot set prototype of object")); }
     Ok(target)
 }
 fn object_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
@@ -687,7 +690,8 @@ fn object_is(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Va
 fn object_is_extensible(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let Some(id) = arg(args, 0).as_object() else { return Ok(FALSE) };
     if is_proxy_header(vm.heap.header(id)) { return Ok(b(proxy::proxy_is_extensible(vm, host, id)?)); }
-    let yes = vm.heap.header(id).flags & FLAG_EXTENSIBLE != 0;
+    let header = vm.heap.header(id);
+    let yes = header.flags & FLAG_EXTENSIBLE != 0 && (header.kind != ObjectKind::Host || host.host_is_extensible(vm, header.host_handle())?);
     Ok(b(yes))
 }
 fn materialize_elements(vm: &mut Vm, id: ObjectId) {
@@ -829,13 +833,15 @@ fn proto_property_is_enumerable(vm: &mut Vm, host: Host<'_>, this: Value, args: 
     Ok(b(proto_own_value(vm, host, this, arg(args, 0))?.is_some_and(|e| e.flags.contains(ENUM))))
 }
 fn proto_is_prototype_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let Some(mut current) = arg(args, 0).as_object() else { return Ok(FALSE) };
-    let Some(proto_id) = nn(this)?.as_object() else { return Ok(FALSE) };
-    while let Some(next) = if is_proxy_header(vm.heap.header(current)) { proxy::proxy_get_prototype_of(vm, host, current)? } else { vm.heap.header(current).proto } {
-        if next == proto_id { return Ok(TRUE); }
-        current = next;
-    }
-    Ok(FALSE)
+    let mut current = arg(args, 0);
+    if !current.is_object() { return Ok(FALSE); }
+    let wanted = nn(this)?;
+    with_roots(vm, |vm| loop {
+        current = object_proto_value(vm, host, current)?;
+        if current.is_null() { return Ok(FALSE); }
+        if current.to_bits() == wanted.to_bits() { return Ok(TRUE); }
+        vm.root_temp(current);
+    })
 }
 fn legacy_define(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], getter: bool) -> R<Value> {
     let id = require_object(nn(this)?, "this is not an object")?; let func = arg(args, 1);
@@ -889,10 +895,7 @@ fn proto_proto_setter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
         value if value.is_null() => None,
         value => match value.as_object() { Some(id) => Some(id), None => return Ok(Value::UNDEFINED) },
     };
-    if let Some(id) = this.as_object() {
-        let ok = if is_proxy_header(vm.heap.header(id)) { proxy::proxy_set_prototype_of(vm, host, id, proto)? } else { ordinary_set_proto(vm, id, proto) };
-        if !ok { return Err(err(ErrorKind::TypeError, "Cannot set prototype of object")); }
-    }
+    if let Some(id) = this.as_object() && !set_proto(vm, host, id, proto)? { return Err(err(ErrorKind::TypeError, "Cannot set prototype of object")); }
     Ok(Value::UNDEFINED)
 }
 /// Installs the full `Object` constructor, static methods, and prototype API.
@@ -941,6 +944,9 @@ pub(crate) use imp::{
 };
 #[path = "array_length.rs"]
 pub(crate) mod array_length;
+#[cfg(test)]
+#[path = "object_host_tests.rs"]
+mod object_host_tests;
 #[cfg(test)]
 #[path = "object_tests.rs"]
 mod tests;
