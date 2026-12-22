@@ -225,7 +225,8 @@ impl LayoutCtx<'_> {
     /// Note that a trial layout read this box, whose height can follow from what is in it. A layout
     /// in place does not repeat trials, so it has to stay away from such a box.
     pub(super) fn note_trial(&mut self, box_id: BoxId, style: StyleId, space: &ConstraintSpace) {
-        if !self.suppress_cache || self.is_rerun {
+        let is_trial = self.suppress_cache || self.is_trying;
+        if !is_trial || self.is_rerun {
             return;
         }
         let Some(node) = self.boxes.get(box_id) else {

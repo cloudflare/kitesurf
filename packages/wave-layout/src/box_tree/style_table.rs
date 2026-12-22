@@ -8,7 +8,13 @@
 use rustc_hash::FxHashMap;
 
 use super::StyleId;
-use crate::style_extract::BoxStyle;
+use crate::style_extract::{AnchorRare, BoxStyle};
+
+fn refers_to_anchor(style: &BoxStyle) -> bool {
+    style
+        .anchor_rare()
+        .is_some_and(AnchorRare::refers_to_anchor)
+}
 
 #[derive(Debug)]
 struct StyleEntry {
@@ -37,7 +43,7 @@ pub(super) struct StyleTable {
 
 impl StyleTable {
     pub(super) fn push(&mut self, style: BoxStyle, hash: u64) -> StyleId {
-        self.with_anchors += usize::from(style.anchor_rare().is_some());
+        self.with_anchors += usize::from(refers_to_anchor(&style));
         self.with_vertical_text += usize::from(style.writing_mode.is_vertical());
         let entry = Some(Box::new(StyleEntry {
             style,
@@ -157,7 +163,8 @@ impl StyleTable {
             if self.by_hash.get(&entry.hash) == Some(&StyleId(index)) {
                 self.by_hash.remove(&entry.hash);
             }
-            self.with_anchors -= usize::from(entry.style.anchor_rare().is_some());
+            self.with_anchors -= usize::from(refers_to_anchor(&entry.style));
+            self.with_vertical_text -= usize::from(entry.style.writing_mode.is_vertical());
         }
         self.entries.truncate(end);
     }
@@ -187,7 +194,7 @@ impl StyleTable {
             if self.by_hash.get(&entry.hash) == Some(&id) {
                 self.by_hash.remove(&entry.hash);
             }
-            self.with_anchors -= usize::from(entry.style.anchor_rare().is_some());
+            self.with_anchors -= usize::from(refers_to_anchor(&entry.style));
             self.with_vertical_text -= usize::from(entry.style.writing_mode.is_vertical());
             self.vacant.push(id);
             if let Some(text) = self.inline_text.remove(&id) {

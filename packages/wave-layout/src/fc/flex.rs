@@ -7,6 +7,7 @@
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
 use crate::fc::block::{intrinsic_block_basis, solve_auto_margins};
+use crate::fc::probe::Trial;
 use crate::fc::LayoutCtx;
 use crate::fragment::FragmentInit;
 use crate::geometry::{
@@ -33,6 +34,16 @@ struct Item {
     frag: Option<FragmentId>, frozen: bool, violation: f32, align_self: AlignValue,
     border_main: f32, border_cross: f32, baseline: f32, last_baseline: f32, cross_pre: f32,
     block_offset: f32, cross_auto: bool, main_definite: bool, ortho_cross: Option<f32>,
+    tried: Tried, keeps_own: bool, waiting: (usize, usize),
+}
+
+/// What a trial layout at the height of the content found: the height of the border box, and where
+/// it was. A trial that is still there can become the layout of the item.
+#[derive(Clone, Copy, Debug, Default)]
+struct Tried {
+    own: Option<f32>,
+    abs_block_y: f32,
+    trial: Option<Trial>,
 }
 
 #[rustfmt::skip]
@@ -357,6 +368,9 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         line.main_size = line_main;
         flex_line(items, line.start, line.end, line_main, main_gap);
     }
+    if !is_row {
+        for item in items.iter_mut() { keep_column_height(ctx, &cfg, item); }
+    }
     let column_block = if is_row { 0.0 } else {
         let auto_block = lines.iter().map(|l| line_extent(&items[..], l.start, l.end, main_gap)).fold(0.0, f32::max);
         clamp_size(content_block_explicit.unwrap_or(auto_block), min_block_content, max_block_content)
@@ -365,16 +379,22 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     if !is_row {
         assign_column_offsets(items, &lines[..], style.justify_content, column_block, main_gap, main_reverse, style.writing_mode, style.direction);
     }
+    let mut waiting = if is_row { Vec::new() } else { settle_trials(ctx, &cfg, items) };
     // The only line of a row with a height is as high as the row. How high a stretched item would
     // like to be changes nothing then, and a trial layout for that would do all of it twice.
     let has_one_line = is_row && style.flex_wrap == FlexWrap::NoWrap;
     let row_height = content_block_explicit.filter(|_| has_one_line);
+    let tried_last = if has_one_line && row_height.is_none() { largest_stretched_item(ctx, &cfg, items) } else { None };
     let mut exclusions = ExclusionSpace::new();
     let row_advance = is_row && !cross_reverse && row_line_advance_safe(style.align_content, content_block_explicit, max_block_content, style.writing_mode, style.direction);
     let mut line_cursor = 0.0f32;
     for line in lines.iter_mut() {
         let line_y = if is_row && row_advance { line_cursor } else { 0.0 };
-        for item in &mut items[line.start..line.end] {
+        // Nothing may be laid out after a trial that is to stay. So the item that would cost most
+        // to lay out again comes last.
+        let others = (line.start..line.end).filter(|&index| Some(index) != tried_last);
+        for index in others.chain(tried_last) {
+            let item = &mut items[index];
             let base_abs = space.abs_block_y + content_origin_block + if is_row {
                 line_y + item.cross_margin[0].unwrap_or(0.0).min(0.0)
             } else {
@@ -401,8 +421,8 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
                     (height - item.cross_pb - margin_sum(item.cross_margin)).max(0.0)
                 } else if stretchable {
                     deferred_stretch = true;
-                    let cross_border = probe_border_height(ctx, item.box_id, &cs);
-                    (cross_border - item.cross_pb).max(0.0)
+                    item.tried = try_item(ctx, item.box_id, &cs, Some(index) == tried_last);
+                    (item.tried.own.unwrap_or(0.0) - item.cross_pb).max(0.0)
                 } else {
                     let frag = ensure_frag(ctx, item, &cs, &mut exclusions);
                     let cross_border = ctx.fragments.get(frag).map_or(0.0, |f| {
@@ -416,12 +436,14 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             };
             item.cross = clamp_size(cross, item.min_cross, item.max_cross);
             item.border_cross = item.cross + item.cross_pb;
+            if let Some(own) = item.tried.own.filter(|_| is_row && item.cross == cross) { item.border_cross = own; }
+            if !deferred_stretch { wait_again(ctx, &waiting, item); }
             if item.frag.is_none() && !deferred_stretch {
                 let known = if is_row { true } else { content_block_explicit.is_some() || item.main_definite || (item.target - item.base).abs() > EPS };
                 let (inline, block) = if is_row { (item.target, item.cross) } else { (item.cross, item.target) };
-                let mut cs = item_child_space(ctx, &cfg, item.box_id, inline, block, known);
+                let mut cs = final_space(ctx, &cfg, item, inline, block, known);
                 cs.abs_block_y = base_abs;
-                if !is_row && known { cs.definite_block = true; }
+                if !is_row && known && !item.keeps_own { cs.definite_block = true; }
                 ensure_frag(ctx, item, &cs, &mut exclusions);
             }
             let raw = item.frag.and_then(|frag| ctx.measure_fragment(frag).block_baseline(mode, false)).unwrap_or(item.border_cross);
@@ -472,14 +494,18 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let align = effective_align(item.align_self, style.align_items);
             let has_auto = item.cross_margin[0].is_none() || item.cross_margin[1].is_none();
             if align == AlignValue::Stretch && item.cross_auto && !has_auto {
+                if is_row { item.keeps_own = keeps_row_height(ctx, &cfg, item, line.cross); }
+                if is_row && item.keeps_own { continue; }
                 let content = (line.cross - item.cross_pb - margin_sum(item.cross_margin)).max(0.0);
                 item.cross = clamp_size(content, item.min_cross, item.max_cross);
                 item.border_cross = item.cross + item.cross_pb;
             }
         }
     }
+    if is_row { waiting = settle_trials(ctx, &cfg, items); }
     for line in lines.iter() {
         for item in &mut items[line.start..line.end] {
+            wait_again(ctx, &waiting, item);
             if item.frag.is_some() { continue; }
             let base_abs = space.abs_block_y + content_origin_block + if is_row {
                 line.origin + item.cross_margin[0].unwrap_or(0.0).min(0.0)
@@ -488,8 +514,8 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             };
             let known = if is_row { true } else { content_block_explicit.is_some() || item.main_definite || (item.target - item.base).abs() > EPS };
             let (inline, block) = if is_row { (item.target, item.cross) } else { (item.cross, item.target) };
-            let mut cs = item_child_space(ctx, &cfg, item.box_id, inline, block, known);
-            cs.definite_block = known;
+            let mut cs = final_space(ctx, &cfg, item, inline, block, known);
+            cs.definite_block = known && !item.keeps_own;
             cs.abs_block_y = base_abs;
             let frag = ctx.layout_child(item.box_id, &cs, &mut exclusions);
             item.frag = Some(frag);
@@ -754,8 +780,10 @@ mod helpers {
             };
             clamp_size(size.max(0.0), min_cross, max_cross)
         };
-        let frag = None;
-        let mut probed_height = None;
+        let mut tried = Tried::default();
+        let own_y = cfg.space.abs_block_y + if cfg.main_reverse { 0.0 } else {
+            cfg.content_origin_block + *running_col_y + main_margin[0].unwrap_or(0.0)
+        };
         let base = if let Some(value) = basis_prop { value }
         else if let Some(value) = main_prop { value }
         else if let (Some(ratio), Some(cross)) = (ratio, cross_prop) { if cfg.is_row { cross * ratio } else { cross / ratio } }
@@ -770,18 +798,7 @@ mod helpers {
                 _ => sizes.max_content,
             }.max(0.0)
         }
-        else {
-            let mut cs = item_child_space(ctx, cfg, child, cross_pre, 0.0, false);
-            cs.abs_block_y = if cfg.main_reverse {
-                cfg.space.abs_block_y
-            } else {
-                cfg.space.abs_block_y + cfg.content_origin_block + *running_col_y
-            };
-            let height = probe_border_height(ctx, child, &cs);
-            *running_col_y += height + margin_sum(main_margin) + cfg.main_gap;
-            probed_height = Some(height);
-            (height - main_pb).max(0.0)
-        };
+        else { column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried) };
         let min_intrinsic = matches!(min_main_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
         if min_intrinsic && cfg.is_row {
             if ortho {
@@ -801,37 +818,35 @@ mod helpers {
             let is_replaced = node.kind == BoxKind::Replaced;
             let has_content = is_replaced || ctx.has_only_inline_children(child) || ctx.boxes.children(child).next().is_some();
             let content_h = if ortho { ortho_main.max(0.0) } else if has_content {
-                probed_height.map_or_else(
-                    || column_content_height(ctx, child, cfg, cross_pre, *running_col_y, main_pb),
-                    |height| (height - main_pb).max(0.0),
-                )
+                column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried)
             } else { 0.0 };
             let content_h = content_h.min(max_main).min(main_prop.unwrap_or(f32::INFINITY));
             min_main = min_main.max(content_h);
         }
         if min_intrinsic && !cfg.is_row {
-            let content_h = if ortho { ortho_main.max(0.0) } else { probed_height.map_or_else(
-                || column_content_height(ctx, child, cfg, cross_pre, *running_col_y, main_pb),
-                |height| (height - main_pb).max(0.0),
-            ) };
+            let content_h = if ortho { ortho_main.max(0.0) } else {
+                column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried)
+            };
             min_main = min_main.max(content_h);
         }
         // No limit or shrinking makes a table shorter than its content. A trial layout includes a
         // fixed height, so only a result beyond that height is known to be content.
         if is_table && !cfg.is_row && !ortho && ratio.is_none() {
-            let content = column_content_height(ctx, child, cfg, cross_pre, *running_col_y, main_pb);
+            let content = column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried);
             let fixed = resolve_box(main_style, None, main_pb, sizing).unwrap_or(0.0);
             if content > fixed + EPS { min_main = min_main.max(content); }
         }
         let hyp = clamp_size(base, min_main, max_main);
+        if !cfg.is_row { *running_col_y += hyp + main_pb + margin_sum(main_margin) + cfg.main_gap; }
         let ortho_cross_value = if ortho && cross_prop.is_none() { Some(clamp_size(ortho_cross, min_cross, max_cross)) } else { None };
         let main_definite = basis_prop.is_some() || main_prop.is_some();
         items.push(Item {
             box_id: child, pad, border, main_pb, cross_pb, main_margin, cross_margin, base, hyp,
             min_main, max_main, min_cross, max_cross, grow: style.flex_grow.max(0.0), shrink: style.flex_shrink.max(0.0),
-            target: hyp, cross: 0.0, cross_prop, ratio, frag, frozen: false, violation: 0.0,
+            target: hyp, cross: 0.0, cross_prop, ratio, frag: None, frozen: false, violation: 0.0,
             align_self: style.align_self, border_main: hyp + main_pb, border_cross: cross_pb, baseline: 0.0,
             last_baseline: 0.0, cross_pre, block_offset: 0.0, cross_auto, main_definite, ortho_cross: ortho_cross_value,
+            tried, keeps_own: false, waiting: (0, 0),
         });
     }
 
@@ -901,17 +916,103 @@ mod helpers {
         item.min_cross = item.min_cross.max(probe_border_height(ctx, item.box_id, &cs) - item.cross_pb);
     }
 
-    pub(super) fn column_content_height(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, cross_pre: f32, running_col_y: f32, main_pb: f32) -> f32 {
-        let mut cs = item_child_space(ctx, cfg, child, cross_pre, 0.0, false);
-        cs.pct_block = None;
-        cs.fixed_block = None;
-        cs.abs_block_y = if cfg.main_reverse {
-            cfg.space.abs_block_y
-        } else {
-            cfg.space.abs_block_y + cfg.content_origin_block + running_col_y
+    pub(super) fn column_content_height(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, cross_pre: f32, abs_block_y: f32, main_pb: f32, tried: &mut Tried) -> f32 {
+        if tried.own.is_none() {
+            let mut cs = item_child_space(ctx, cfg, child, cross_pre, 0.0, false);
+            cs.abs_block_y = abs_block_y;
+            *tried = try_item(ctx, child, &cs, cfg.style.flex_wrap == FlexWrap::NoWrap);
+        }
+        (tried.own.unwrap_or(0.0) - main_pb).max(0.0)
+    }
+
+    pub(super) fn try_item(ctx: &mut Ctx<'_>, id: BoxId, cs: &ConstraintSpace, may_stay: bool) -> Tried {
+        let (probed, trial) = if may_stay { ctx.try_out(id, cs) } else { (ctx.probe(id, cs), None) };
+        let own = if cs.writing_mode.is_vertical() { probed.size.width } else { probed.size.height };
+        Tried { own: Some(own), abs_block_y: cs.abs_block_y, trial }
+    }
+
+    /// The stretched item with the most boxes in it, by the numbers that boxes get from the inside
+    /// out. Another choice costs time and nothing else.
+    pub(super) fn largest_stretched_item(ctx: &Ctx<'_>, cfg: &Cfg<'_>, items: &[Item]) -> Option<usize> {
+        let boxes = ctx.boxes;
+        let is_stretched = |item: &Item| {
+            let align = effective_align(item.align_self, cfg.style.align_items);
+            align == AlignValue::Stretch && item.cross_auto
+                && item.cross_margin.iter().all(Option::is_some)
+                && item.cross_prop.is_none() && item.ortho_cross.is_none() && item.ratio.is_none()
+                && boxes.get(item.box_id).is_some_and(|node| !is_table(node.kind))
         };
-        let height = probe_border_height(ctx, child, &cs);
-        (height - main_pb).max(0.0)
+        let size = |item: &Item| {
+            let first_child = |&id: &BoxId| boxes.get(id)?.first_child;
+            let innermost = std::iter::successors(Some(item.box_id), first_child).last();
+            innermost.map_or(0, |innermost| item.box_id.index().saturating_sub(innermost.index()))
+        };
+        let stretched = items.iter().enumerate().filter(|(_, item)| is_stretched(item));
+        stretched.max_by_key(|(_, item)| size(item)).map(|(index, _)| index)
+    }
+
+    /// Whether the item notices the difference between its trial layout and the one that it would
+    /// get. The first has no height, and the second has the same one if `is_given` says so.
+    fn notices_height(ctx: &Ctx<'_>, cfg: &Cfg<'_>, id: BoxId, is_given: bool) -> bool {
+        #[cfg(test)]
+        {
+            if crate::fc::given_height::ALWAYS_NOTICED.get() { return true; }
+        }
+        if is_given { ctx.reads_own_height(id, cfg.space) } else { ctx.reads_free_height(cfg.space) }
+    }
+
+    /// Whether the item of a row is the one that makes its line as high as it is, so that it
+    /// stretches to the height that it has.
+    pub(super) fn keeps_row_height(ctx: &Ctx<'_>, cfg: &Cfg<'_>, item: &Item, line_cross: f32) -> bool {
+        item.tried.own == Some(item.border_cross)
+            && item.border_cross + margin_sum(item.cross_margin) == line_cross
+            && !notices_height(ctx, cfg, item.box_id, true)
+    }
+
+    /// Find out whether an item of a column stays as high as its content. Its width is the one of
+    /// the trial if there is only one line.
+    pub(super) fn keep_column_height(ctx: &Ctx<'_>, cfg: &Cfg<'_>, item: &mut Item) {
+        let Some(own) = item.tried.own else { return };
+        let is_given = cfg.content_block.is_some() || item.main_definite || (item.target - item.base).abs() > EPS;
+        let has_same_width = cfg.style.flex_wrap == FlexWrap::NoWrap && (item.ratio.is_none() || item.cross_prop.is_some());
+        item.keeps_own = has_same_width && item.target == (own - item.main_pb).max(0.0)
+            && !notices_height(ctx, cfg, item.box_id, is_given);
+        if item.keeps_own { item.border_main = own; }
+    }
+
+    /// Keep the trials that turned out to be the layouts of their items, up to the first one that
+    /// did not. Returns the positioned boxes that they left to wait.
+    pub(super) fn settle_trials(ctx: &mut Ctx<'_>, cfg: &Cfg<'_>, items: &mut [Item]) -> Vec<OofCandidate> {
+        let origin = cfg.space.abs_block_y + cfg.content_origin_block;
+        // Text far from the screen has no lines. A trial that took place somewhere else can lack
+        // the ones that its item needs.
+        let is_in_place = |item: &Item| cfg.is_row || (item.tried.abs_block_y - origin - item.block_offset).abs() <= 1.0;
+        let is_lost = |item: &Item| item.tried.trial.is_some() && !(item.keeps_own && is_in_place(item));
+        if let Some(first) = items.iter().position(is_lost) {
+            if let Some(trial) = items[first].tried.trial { ctx.give_up(trial); }
+            for item in &mut items[first..] { item.tried.trial = None; }
+        }
+        let first = items.iter().find_map(|item| item.tried.trial);
+        let first_left = first.map_or(ctx.oof_candidates.len(), |trial| trial.first_left);
+        for item in items.iter_mut() {
+            let Some(trial) = item.tried.trial else { continue };
+            let start = trial.first_left - first_left;
+            item.frag = Some(trial.fragment);
+            item.waiting = (start, start + trial.left);
+        }
+        ctx.oof_candidates.split_off(first_left)
+    }
+
+    /// Queue the positioned boxes of a kept trial where a layout of the item would have. Anchors
+    /// have to be there before the boxes that refer to them.
+    pub(super) fn wait_again(ctx: &mut Ctx<'_>, waiting: &[OofCandidate], item: &mut Item) {
+        let (start, end) = std::mem::take(&mut item.waiting);
+        ctx.oof_candidates.extend_from_slice(waiting.get(start..end).unwrap_or(&[]));
+    }
+
+    pub(super) fn final_space(ctx: &Ctx<'_>, cfg: &Cfg<'_>, item: &Item, inline: f32, block: f32, known: bool) -> ConstraintSpace {
+        let (block, known) = if item.keeps_own { (0.0, false) } else { (block, known) };
+        item_child_space(ctx, cfg, item.box_id, inline, block, known)
     }
 
     pub(super) fn build_lines(items: &[Item], wrap: FlexWrap, definite: bool, container_main: f32, gap: f32, lines: &mut Vec<Line>) {
@@ -938,6 +1039,15 @@ mod helpers {
         let count = end - start;
         let gaps = gap * count.saturating_sub(1) as f32;
         let sum_hyp = (start..end).map(|i| outer_main(&items[i], items[i].hyp)).sum::<f32>() + gaps;
+        // A container that is as long as this line has no space to give or take. What adding up the
+        // gaps leaves of it is a rounding error, and would make an item look flexed.
+        if sum_hyp == container_main {
+            for item in &mut items[start..end] {
+                (item.target, item.frozen) = (item.hyp, true);
+                item.border_main = item.target + item.main_pb;
+            }
+            return;
+        }
         let grow = sum_hyp < container_main;
         for item in &mut items[start..end] {
             let factor = if grow { item.grow } else { item.shrink };

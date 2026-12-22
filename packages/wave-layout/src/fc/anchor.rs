@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use style::Atom;
 use wave_dom::{Document, NodeId};
 
@@ -21,7 +21,7 @@ use crate::style_extract::{
 };
 use crate::{BoxId, FragmentId};
 
-const MAX_ANCHORS_PER_NAME: usize = 4096;
+pub(crate) const MAX_ANCHORS_PER_NAME: usize = 4096;
 
 /// One box that names an anchor.
 #[derive(Clone, Copy)]
@@ -40,11 +40,30 @@ struct AnchorEntry {
 #[derive(Default)]
 pub(crate) struct AnchorMap {
     by_name: FxHashMap<Atom, VecDeque<AnchorEntry>>,
+    around: FxHashSet<BoxId>, // The anchors, and all boxes with one in them.
+    is_cut: bool,             // A name has more anchors than are in here.
 }
 
 impl AnchorMap {
+    /// Whether anchors were left out. Which ones those are depends on the whole page, so the layout
+    /// of any part of it can change with something elsewhere.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.is_cut
+    }
+
+    pub(super) fn is_around_anchor(&self, id: BoxId) -> bool {
+        self.around.contains(&id)
+    }
+
+    fn note_around(&mut self, boxes: &BoxTree, id: BoxId) {
+        let mut current = Some(id);
+        while let Some(id) = current.filter(|&id| self.around.insert(id)) {
+            current = boxes.get(id).and_then(|node| node.parent);
+        }
+    }
+
     /// Walk the box tree once, in pre-order, recording every anchor and the scope around it.
-    fn build(doc: Option<&Document>, boxes: &BoxTree) -> Self {
+    pub(crate) fn build(doc: Option<&Document>, boxes: &BoxTree) -> Self {
         let mut map = Self::default();
         let Some(root) = boxes.root() else {
             return map;
@@ -82,6 +101,7 @@ impl AnchorMap {
                             tree_scope: doc.and_then(|doc| doc.containing_shadow_root_id(node_id)),
                         };
                         push_anchor(&mut map, name, entry);
+                        map.note_around(boxes, box_id);
                     }
                 }
             }
@@ -102,6 +122,7 @@ fn push_anchor(map: &mut AnchorMap, name: &Atom, entry: AnchorEntry) {
     let list = map.by_name.entry(name.clone()).or_default();
     if list.len() == MAX_ANCHORS_PER_NAME {
         list.pop_front();
+        map.is_cut = true;
     }
     list.push_back(entry);
 }

@@ -70,11 +70,11 @@ impl Pair {
     }
 }
 
-/// Anchors and first lines tie a layout to boxes elsewhere on the page. Ruby anywhere on it changes
-/// how lines without ruby are laid out.
+/// First lines tie a layout to boxes elsewhere on the page. Ruby anywhere on it changes how lines
+/// without ruby are laid out.
 fn affects_all_layouts(old: &BoxTree, new: &BoxTree) -> bool {
-    let has_ties = |tree: &BoxTree| tree.uses_anchors() || !tree.first_line_boxes.is_empty();
-    old.has_ruby != new.has_ruby || has_ties(old) || has_ties(new)
+    let has_first_lines = |tree: &BoxTree| !tree.first_line_boxes.is_empty();
+    old.has_ruby != new.has_ruby || has_first_lines(old) || has_first_lines(new)
 }
 
 /// Pair the children of a pair, or none if the two differ, because layout also reads the styles of

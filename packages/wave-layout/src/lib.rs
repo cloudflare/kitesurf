@@ -48,6 +48,7 @@ use crate::box_tree::kept_boxes::KeptBoxes;
 use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::dirty_nodes::DirtyNodes;
+use crate::fc::anchor::AnchorMap;
 use crate::fc::inline::first_line::FirstLineSource;
 use crate::fc::LayoutCtx;
 use crate::fragment::{Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache};
@@ -333,7 +334,10 @@ impl LayoutEngine {
             }
             self.boxes = new_boxes;
         }
-        if self.boxes.uses_anchors() {
+        let uses_anchors = self.boxes.uses_anchors();
+        let anchors = uses_anchors.then(|| AnchorMap::build(Some(doc), &self.boxes));
+        let lacks_anchors = anchors.as_ref().is_some_and(AnchorMap::is_cut);
+        if lacks_anchors {
             reuse_allowed = false;
             self.cache.clear();
         }
@@ -378,6 +382,9 @@ impl LayoutEngine {
             ctx.first_line_sources = first_line_sources;
             ctx.cache_enabled = reuse_allowed || incremental;
             ctx.has_cell_rows = self.round_grid.is_some();
+            if let Some(anchors) = anchors {
+                ctx.anchors = OnceCell::from(anchors);
+            }
             if reuse_allowed {
                 ctx = ctx.with_prev_fragments(&prev_fragments);
             }
@@ -386,6 +393,9 @@ impl LayoutEngine {
             (frag, ctx.copied, ctx.cache_hits, ctx.cache_misses)
         };
         self.follow_copies(&prev_fragments, copied);
+        if lacks_anchors {
+            self.cache.clear();
+        }
         self.fragments
             .keep_wide_spans(&prev_fragments, |node| doc.links(node).is_some());
         // Reuse copies out of the old tree, so nothing reads it from here on. Rounding allocates,

@@ -123,6 +123,18 @@ const REUSES: &[Reuse] = &[
         name: "a sticky flex item",
         css: "h3{position:sticky;top:0;margin:0} section{display:flex}",
         body: "<p id='x'>one</p><section><h3>head</h3>text</section>",
+        is_reused: true,
+    },
+    Reuse {
+        name: "a sticky grid item",
+        css: "h3{position:sticky;top:10%;margin:0} section{display:grid}",
+        body: "<p id='x'>one</p><section><h3>head</h3>text</section>",
+        is_reused: true,
+    },
+    Reuse {
+        name: "a sticky grid item that can stick to both edges",
+        css: "h3{position:sticky;top:0;bottom:0;margin:0} section{display:grid}",
+        body: "<p id='x'>one</p><section><h3>head</h3>text</section>",
         is_reused: false,
     },
     Reuse {
@@ -204,15 +216,15 @@ fn a_float_is_reused_off_the_grid_while_nothing_moves_it() {
     page.assert_fresh("text beside a reused float");
 }
 
-struct Moving {
-    name: &'static str,
-    css: &'static str,
-    body: &'static str,
+pub(super) struct Moving {
+    pub(super) name: &'static str,
+    pub(super) css: &'static str,
+    pub(super) body: &'static str,
 }
 
 /// Pages whose `.t` texts are edited while their `.c` elements take the class `k1`, `k2` or none.
 /// These change the size or the position of boxes, or what they are the containing block of.
-const MOVING: &[Moving] = &[
+pub(super) const MOVING: &[Moving] = &[
     Moving {
         name: "positioned boxes that wait",
         css: "i,.fix{position:absolute} .fix{position:fixed;right:4px} .low{bottom:1px;left:20%}\
@@ -329,6 +341,32 @@ const MOVING: &[Moving] = &[
             <section><div class='stick'><p class='inner'>g</p></div>\
             <p class='t'>five</p></section>",
     },
+    Moving {
+        name: "sticky items of flex and grid containers",
+        css: ".flex{display:flex} .column{display:flex;flex-direction:column}\
+            .grid{display:grid;grid-template-columns:40px 1fr} .stick{position:sticky;top:10%}\
+            .low{position:sticky;bottom:2px} .port{height:60px;overflow:auto} p.k1{height:40px}\
+            .clip{overflow:clip} div.k1{padding:3px} div.k2{overflow:hidden}",
+        body: "<p class='t c'>one</p><div class='c'><div class='flex'><div class='stick'>a</div>\
+            <p class='t'>two</p></div></div><div class='grid'><nav class='stick'><p>b</p></nav>\
+            <div><p class='t'>three</p><p style='height:200px'></p></div></div>\
+            <div class='port c'><div class='grid'><b class='stick'>c</b><p class='low t'>four</p>\
+            </div><p style='height:90px'></p></div><section class='clip'><div class='column'>\
+            <h3 class='stick'>d</h3><p class='t'>five</p></div><div class='grid'>\
+            <i class='stick flex'>e</i><p>f</p></div></section><p style='height:900px'></p>",
+    },
+    Moving {
+        name: "boxes that anchors in other parts of the page place",
+        css: ".a{anchor-name:--a} i{position:absolute;left:anchor(--a right,1px)}\
+            i{top:anchor(--a bottom,2px)} .w{width:anchor-size(--a width,9px);height:3px}\
+            .scope{anchor-scope:--a} .cb{position:relative} .flex{display:flex}\
+            p.k1{padding-top:12px} p.k2{display:none} div.k1{position:relative}\
+            div.k2{anchor-name:--a}",
+        body: "<p class='t c'>one</p><div class='cb'><p class='a t'>two</p><div><i>x</i></div>\
+            </div><div class='c'><p class='t'>three</p><i class='w'>y</i></div>\
+            <div class='flex'><p class='t'>four</p><div><p class='a'>z</p></div></div>\
+            <div class='scope c'><p class='a t'>five</p><i>v</i></div><p class='t'>end</p>",
+    },
 ];
 
 /// How far the page and the boxes that scroll have scrolled. A layout keeps this, and a fresh
@@ -374,7 +412,7 @@ impl Scrolled {
 
 /// Change a text or a class, and return what was done. Classes come up less often, because the
 /// boxes in a restyled element are never reused.
-fn change_page(page: &mut Page, random: &mut Random) -> String {
+pub(super) fn change_page(page: &mut Page, random: &mut Random) -> String {
     let changing = page.select(".c");
     if !changing.is_empty() && random.below(3) == 0 {
         let index = random.below(changing.len());

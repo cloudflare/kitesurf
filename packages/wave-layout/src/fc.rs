@@ -10,6 +10,7 @@ pub(crate) mod block_flow;
 pub mod fieldset;
 pub mod flex;
 pub mod fragmentation;
+pub(crate) mod given_height;
 pub mod grid;
 pub mod inline;
 mod inline_block_baseline;
@@ -35,7 +36,7 @@ use crate::geometry::{
 };
 use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{
-    BoxStyle, DisplayMode, FloatSide, LengthPctAuto, ListStyleType, OverflowMode, PositionKind,
+    BoxStyle, DisplayMode, FloatSide, ListStyleType, OverflowMode, PositionKind,
 };
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 use measure_cache::Question;
@@ -54,7 +55,7 @@ pub(crate) const CACHE_FLAG_SOLID: u32 = 8;
 
 /// How far a pass had got before a layout that its caller may have to take back, because the box
 /// turns out to need other constraints.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct LayoutMark {
     fragments: FragmentMark,
     copied: usize,
@@ -71,6 +72,7 @@ pub struct LayoutCtx<'a> {
     pub cache: &'a mut LayoutCache,
     pub prev_fragments: Option<&'a FragmentTree>,
     pub suppress_cache: bool,
+    pub(crate) is_trying: bool, // The layout is a trial that can still be the one on the page.
     /// Whether this is for a box that is on the page already. Nothing around the box reads what
     /// comes out, so there is nothing to note.
     pub(crate) is_rerun: bool,
@@ -116,6 +118,7 @@ impl<'a> LayoutCtx<'a> {
             cache,
             prev_fragments: None,
             suppress_cache: false,
+            is_trying: false,
             is_rerun: false,
             in_place: None,
             cache_enabled: true,
@@ -155,13 +158,17 @@ impl<'a> LayoutCtx<'a> {
     /// Free the fragments of all layouts since `mark`, and forget everything that names one. Other
     /// boxes get their ids next.
     pub(crate) fn take_back(&mut self, mark: LayoutMark) {
-        for fragment in self.cache.fragments_since(mark.cached) {
-            self.note_layout(fragment);
-        }
         for (from, _) in &self.copied[mark.copied..] {
             if let Some(copied) = self.prev_fragments.and_then(|prev| prev.get(*from)) {
                 self.cache.measures.lose_requests(copied.box_id);
             }
+        }
+        self.free_since(mark);
+    }
+
+    fn free_since(&mut self, mark: LayoutMark) {
+        for fragment in self.cache.fragments_since(mark.cached) {
+            self.note_layout(fragment);
         }
         self.cache.take_back(mark.cached);
         self.copied.truncate(mark.copied);
@@ -212,15 +219,12 @@ impl<'a> LayoutCtx<'a> {
     /// Lines of vertical text are as long as the room below them, and in quirks mode heights go
     /// through any box. Otherwise a block only passes on a height that it has itself.
     fn outer_heights(&self, box_id: BoxId, space: &ConstraintSpace) -> OuterHeights {
-        if space.quirks_mode || self.boxes.has_vertical_text() {
+        if self.reads_free_height(space) {
             return OuterHeights::All;
         }
-        let follows_container =
-            |height: LengthPctAuto| height.has_percentage() || height == LengthPctAuto::Stretch;
         let is_plain_block = self.boxes.get(box_id).is_some_and(|node| {
             let style = self.boxes.style_by_id(node.style_id);
-            let mut heights = [style.height, style.min_height, style.max_height].into_iter();
-            node.kind == BoxKind::Block && !heights.any(follows_container)
+            node.kind == BoxKind::Block && !given_height::follows_container(style)
         });
         if is_plain_block && !space.definite_block {
             OuterHeights::None
@@ -455,6 +459,11 @@ impl<'a> LayoutCtx<'a> {
             if let Some(first) = self.cache.other_fragment(box_id, cache_hash) {
                 self.note_layout(first);
             }
+            // The container keeps what it found in a trial. If the box gets another layout later,
+            // nothing on the page tells what that was.
+            if self.is_trying && !self.is_rerun {
+                self.note_layout(frag_id);
+            }
             let (width, height) = self.fragments.get(frag_id).map_or((0.0, 0.0), |fragment| {
                 (fragment.border_rect.width, fragment.border_rect.height)
             });
@@ -555,11 +564,13 @@ impl<'a> LayoutCtx<'a> {
             self.fragments.rollback(mark);
             return None;
         }
-        // The copy a trial layout makes is thrown away, so the entries keep the old fragments.
-        if self.suppress_cache {
+        if self.suppress_cache || self.is_trying {
             let box_id = prev.get(prev_id).map(|fragment| fragment.box_id);
             self.cache.note_trial_copy(box_id, entry.constraint_hash);
-        } else {
+        }
+        // The copy that a probe makes is thrown away, so the entries keep the old fragments. If a
+        // trial does not stay either, its copies are forgotten with it.
+        if !self.suppress_cache {
             self.copied.extend(copied);
         }
         self.last_block_is_solid = entry.flags & CACHE_FLAG_SOLID != 0;

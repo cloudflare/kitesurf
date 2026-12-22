@@ -637,6 +637,17 @@ pub struct AnchorRare {
     pub align_anchor_center: bool,
 }
 
+impl AnchorRare {
+    /// Whether the box is placed or sized by an anchor. One that only is an anchor, or limits who
+    /// sees the ones in it, looks the same without that.
+    pub fn refers_to_anchor(&self) -> bool {
+        self.default_anchor.is_some()
+            || self.insets.iter().any(Option::is_some)
+            || self.margins.iter().any(Option::is_some)
+            || self.sizes.iter().any(Option::is_some)
+    }
+}
+
 /// Cold style fields stored out of line so [`BoxStyle`] stays compact and cheap to clone.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RareBoxStyle {

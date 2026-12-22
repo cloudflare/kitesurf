@@ -7,7 +7,7 @@
 
 use rustc_hash::FxHashMap;
 
-use super::{replaced_oof, LayoutCtx, CACHE_FLAG_UNRESOLVED_OOF};
+use super::{replaced_oof, LayoutCtx, CACHE_FLAG_EVICTED, CACHE_FLAG_UNRESOLVED_OOF};
 use crate::box_tree::{is_inline_level_box, BoxKind};
 use crate::context::{ConstraintSpace, ExclusionSpace, FloatExclusion, MarginStrut, OofCandidate};
 use crate::fragment::{Fragment, FragmentPayload, FragmentTree, SubtreeFlags};
@@ -161,7 +161,14 @@ impl LayoutCtx<'_> {
         let payload = prev.get(id).map(Fragment::payload);
         let has_sticky = flags & SubtreeFlags::CONTAINS_STICKY != 0
             || matches!(payload, Some(FragmentPayload::Sticky(_)));
-        (!has_pending || prev.pending(id).is_some())
+        // The copy of a text without lines lacks what is in its boxes, and a box anywhere on the
+        // page can look for an anchor there.
+        let has_evicted = flags & CACHE_FLAG_EVICTED != 0;
+        let box_id = prev.get(id).map(|fragment| fragment.box_id);
+        let anchors = self.anchors.get().filter(|_| has_evicted).zip(box_id);
+        let loses_anchor = anchors.is_some_and(|(anchors, id)| anchors.is_around_anchor(id));
+        !loses_anchor
+            && (!has_pending || prev.pending(id).is_some())
             && (!has_floats || self.float_replay.allowed == Some(id))
             && (!has_sticky || self.can_stick_again(prev, id))
     }
@@ -184,7 +191,10 @@ impl LayoutCtx<'_> {
             self.float_replay.copy = Some(root);
         }
         if flags & SubtreeFlags::CONTAINS_STICKY != 0 {
-            for &(_, id) in copied.iter().filter(|&&(_, id)| id != root) {
+            let root_box = self.fragments.get(root).map(|fragment| fragment.box_id);
+            let sticks_itself = root_box.is_some_and(|id| self.is_grid_item(id));
+            let copies = copied.iter().map(|&(_, id)| id);
+            for id in copies.filter(|&id| id != root || sticks_itself) {
                 self.stick_again(id, root);
             }
         }
@@ -281,7 +291,7 @@ impl LayoutCtx<'_> {
 
 impl LayoutCtx<'_> {
     /// Whether every sticky box in `root` is stuck in it, or can be stuck again to what is outside.
-    /// The container of a sticky `root` does that itself if it is a block.
+    /// The container of a sticky `root` does that itself, unless it is a grid.
     fn can_stick_again(&self, prev: &FragmentTree, root: FragmentId) -> bool {
         let Some(root_box) = prev.get(root).map(|fragment| fragment.box_id) else {
             return false;
@@ -295,8 +305,8 @@ impl LayoutCtx<'_> {
             if !matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
                 continue;
             }
-            let can_stick = if id == root {
-                self.is_stuck_by_block(root_box)
+            let can_stick = if id == root && !self.is_grid_item(root_box) {
+                self.is_stuck_by_container(root_box)
             } else {
                 self.is_stuck_within(fragment.box_id, root_box).is_some()
             };
@@ -307,9 +317,20 @@ impl LayoutCtx<'_> {
         true
     }
 
-    /// Whether the block around an in-flow `sticky` box records its constraint. Every other kind of
-    /// container leaves that to the box, which takes sizes from whatever is laid out by then.
-    fn is_stuck_by_block(&self, sticky: BoxId) -> bool {
+    /// A grid leaves the constraint of a sticky item to the item. By then the grid has a fragment
+    /// with its size, so the constraint is the one that a block would record.
+    fn is_grid_item(&self, id: BoxId) -> bool {
+        self.parent_kind(id) == Some(BoxKind::Grid)
+    }
+
+    fn parent_kind(&self, id: BoxId) -> Option<BoxKind> {
+        let parent = self.boxes.get(id)?.parent?;
+        Some(self.boxes.get(parent)?.kind)
+    }
+
+    /// Whether the container of an in-flow `sticky` box is in the tree when the constraint is
+    /// recorded. In any other kind, the box takes sizes from whatever is laid out by then.
+    fn is_stuck_by_container(&self, sticky: BoxId) -> bool {
         let boxes = self.boxes;
         let Some(node) = boxes.get(sticky) else {
             return false;
@@ -329,6 +350,8 @@ impl LayoutCtx<'_> {
                         | BoxKind::InlineBlock
                         | BoxKind::TableCell
                         | BoxKind::TableCaption
+                        | BoxKind::Flex
+                        | BoxKind::Grid
                 );
                 is_block && !self.is_fieldset(parent.node_id)
             })
@@ -336,7 +359,7 @@ impl LayoutCtx<'_> {
 
     /// A fieldset lays out its legend on its own, like a container that is not a block.
     /// Which child that is would take a search.
-    fn is_fieldset(&self, node: Option<wave_dom::NodeId>) -> bool {
+    pub(super) fn is_fieldset(&self, node: Option<wave_dom::NodeId>) -> bool {
         let element = node.and_then(|node| self.doc?.element(node));
         element.is_some_and(|element| &*element.local_name == "fieldset")
     }
@@ -346,7 +369,7 @@ impl LayoutCtx<'_> {
     fn is_stuck_within(&self, sticky: BoxId, root: BoxId) -> Option<bool> {
         let node = self.boxes.get(sticky)?;
         let is_part = is_table_part(node.kind);
-        if !is_part && !self.is_stuck_by_block(sticky) {
+        if !is_part && !self.is_stuck_by_container(sticky) {
             return None;
         }
         let port = |horizontal| replaced_oof::scroll_container_box(self, sticky, horizontal);
@@ -406,13 +429,17 @@ impl LayoutCtx<'_> {
         let (Some(style), Some(old)) = (boxes.style(sticky), self.fragments.sticky(index)) else {
             return;
         };
+        // A flex container does not look for boxes that clip without scrolling.
+        // What sticks in one is stuck to the viewport then.
+        let is_flex_item = self.parent_kind(sticky) == Some(BoxKind::Flex);
+        let clipping = (!is_flex_item).then(|| self.scroll_container_fragment(sticky));
         let constraint = replaced_oof::sticky_constraint(
             self,
             id,
             style,
             old.containing_block,
             old.containing_block_fragment,
-            self.scroll_container_fragment(sticky),
+            clipping.flatten(),
         );
         self.fragments.set_sticky(index, constraint);
     }

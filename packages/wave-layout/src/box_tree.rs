@@ -446,7 +446,8 @@ impl BoxTree {
         self.styles.live_count()
     }
 
-    /// Whether any box in the tree uses or names an anchor.
+    /// Whether an anchor places or sizes any box in the tree. Such a box moves with the anchor, and
+    /// nothing in between has to change for that.
     #[inline]
     pub fn uses_anchors(&self) -> bool {
         self.styles.has_anchors()
