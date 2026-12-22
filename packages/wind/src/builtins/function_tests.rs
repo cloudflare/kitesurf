@@ -1,0 +1,279 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use crate::error::ErrorKind;
+use crate::eval_fresh;
+
+fn eval(source: &str) -> String {
+    eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+fn expect_syntax_error(source: &str) {
+    match eval_fresh(source) {
+        Err(error) => assert_eq!(error.kind, ErrorKind::SyntaxError, "{source}"),
+        Ok(value) => panic!("expected SyntaxError for {source}, got {value}"),
+    }
+}
+
+#[test]
+fn function_constructor_creates_callable_closures() {
+    assert_eq!(eval("new Function('a', 'b', 'return a + b')(3, 4)"), "7");
+    assert_eq!(eval("Function('a,b', 'return a+b')(3, 4)"), "7");
+    assert_eq!(eval("Function('return 42')()"), "42");
+    assert_eq!(eval("Function('a', 'return a')(5)"), "5");
+    assert_eq!(eval("Function('return arguments.length')(1, 2, 3)"), "3");
+    assert_eq!(eval("new Function()() === undefined"), "true");
+    assert_eq!(eval("Function('return this')() === globalThis"), "true");
+    assert_eq!(
+        eval(r#"Function('"use strict"; return this')() === undefined"#),
+        "true"
+    );
+}
+
+#[test]
+fn function_constructor_rejects_invalid_sources() {
+    expect_syntax_error("Function('a)', '')");
+    expect_syntax_error("Function('return 1 } {')");
+    expect_syntax_error("Function('a', 'return 1 } {')");
+    expect_syntax_error("Function(') {}; 1; (function (')");
+    assert_eq!(
+        eval(
+            "var caught = false; try { new Function('a)', ''); } catch (e) { caught = e instanceof SyntaxError; } caught"
+        ),
+        "true"
+    );
+    assert_eq!(eval("Function('a', 'return a')(5)"), "5");
+}
+
+#[test]
+fn function_length_counts_parameters_before_the_first_default_or_rest() {
+    assert_eq!(eval("function f(a,b,c) {} f.length"), "3");
+    assert_eq!(
+        eval(
+            "function f({x = 1}, y, z = 3, t) { return t; }
+             const desc = Object.getOwnPropertyDescriptor(f, 'length');
+             [f.length, desc.value, desc.writable, desc.enumerable, desc.configurable,
+              f({}, 1, 2, 4), f.bind(null, {}).length, ((x, ...xs) => xs).length,
+              Function('a,b = 1,c', '').length, ({ m(a = 1) {} }).m.length].join(',')"
+        ),
+        "2,2,false,false,true,4,1,1,1,0"
+    );
+}
+
+#[test]
+#[rustfmt::skip]
+fn lazy_function_metadata_is_never_observably_missing() {
+    let mut failures = Vec::new();
+    for (source, expected) in [
+        ("Reflect.ownKeys(function f(a) {}).join()", "length,name,prototype"),
+        ("var f = a => a; Reflect.ownKeys(f).join()", "length,name"),
+        ("var f = a => a; f.x = 1; Object.getOwnPropertyNames(f).join()", "length,name,x"),
+        ("var f; f = (a, b = 1) => a; [f.name, f.length, (() => 0).name === ''].join()", "f,1,true"),
+        ("function f(a) {} Object.setPrototypeOf(f, null); ['length' in f, 'name' in f].join()", "true,true"),
+        ("function f(a) {} f.length = 9; f.name = 'g'; [f.length, f.name].join()", "1,f"),
+        ("'use strict'; function f(a) {} var r = 'none'; try { f.length = 9; } catch (e) { r = e.name; } r", "TypeError"),
+        ("function f(a) {} delete f.length; delete f.name; [Object.hasOwn(f, 'length'), Object.hasOwn(f, 'name'), f.name].join('|')", "false|false|"),
+        ("function f(a) {} Object.freeze(f); [f.length, f.name, Object.isFrozen(f)].join()", "1,f,true"),
+        ("class C { constructor(a, b = 1) {} static m(a, b) {} #p(a) {} static q() { return new C().#p.length; } } [C.length, C.m.length, C.q()].join()", "1,2,1"),
+        ("class C { static name() {} } typeof C.name", "function"),
+        ("function g(f) { return f.length; } var a = (x) => x, b = (x, y) => x; delete a.name; delete a.length; [g(a), g(a), g(b), g(a)].join()", "0,0,2,0"),
+        ("function* g(a, b, ...c) {} async function h(a, b = 1) {} [g.length, h.length, g.name, h.name].join()", "2,1,g,h"),
+    ] {
+        let actual = eval_fresh(source).map_err(|error| error.to_string());
+        if actual.as_deref() != Ok(expected) {
+            failures.push(format!("{source}: {actual:?}, expected {expected}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn function_length_respects_deletion_and_redefinition() {
+    let source = "
+        function f(a, b, ...args) {}
+        const before = Reflect.get(f, 'length');
+        delete f.length;
+        const missing = Reflect.getOwnPropertyDescriptor(f, 'length') === undefined;
+        const inherited = f.length;
+        const own = Object.hasOwn(f, 'length');
+        const bound = f.bind(null).length;
+        Object.defineProperty(f, 'length', {value: 7});
+        [before, missing, inherited, own, bound, f.length].join(',')";
+    assert_eq!(eval(source), "2,true,0,false,0,7");
+}
+
+#[test]
+fn function_constructor_sets_length_and_name() {
+    assert_eq!(
+        eval("var f = new Function('a', 'b', 'return a'); [f.length, f.name].join(',')"),
+        "2,anonymous"
+    );
+    assert_eq!(
+        eval("var f = Function(); Object.getOwnPropertyDescriptor(f, 'length').configurable"),
+        "true"
+    );
+}
+
+#[test]
+fn function_prototype_is_callable_with_restricted_accessors() {
+    assert_eq!(eval("Function.prototype()"), "undefined");
+    assert_eq!(
+        eval("Object.prototype.toString.call(Function.prototype)"),
+        "[object Function]"
+    );
+    assert_eq!(eval("var f = function () {}; f.caller"), "undefined");
+    assert_eq!(
+        eval(
+            "var r = 'none'; try { (function () { 'use strict'; return Function.prototype.caller; })(); } catch (e) { r = e.name; } r"
+        ),
+        "TypeError"
+    );
+    assert_eq!(
+        eval(
+            "var d = Object.getOwnPropertyDescriptor(Function.prototype, 'caller'); d.get === d.set && !d.enumerable && d.configurable"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn bind_sets_length_name_and_prototype() {
+    assert_eq!(
+        eval(
+            "var f = Object.defineProperty(function (a, b) {}, 'name', { value: 'f' }); var b = f.bind(null, 1); [b.length, b.name].join(',')"
+        ),
+        "1,bound f"
+    );
+    assert_eq!(
+        eval("function f() {}; Object.getPrototypeOf(f.bind(null)) === Object.getPrototypeOf(f)"),
+        "true"
+    );
+}
+
+#[test]
+fn call_and_apply_coerce_sloppy_this() {
+    assert_eq!(
+        eval(
+            "var s = 'soap'; var r = (function () { this.touched = true; return this; }).call(s); typeof s.touched + ',' + r.touched"
+        ),
+        "undefined,true"
+    );
+    assert_eq!(
+        eval(
+            "var r = (function () { this.__ks_apply_feat = 1; }).apply(null); this.__ks_apply_feat"
+        ),
+        "1"
+    );
+    assert_eq!(
+        eval(
+            "var global = this; function f() { return this === global; } (function () { 'use strict'; return f.bind()(); })()"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn bound_function_delegates_has_instance() {
+    assert_eq!(
+        eval("function C() {}; var c = new C(); C.bind(null)[Symbol.hasInstance](c)"),
+        "true"
+    );
+    assert_eq!(
+        eval(
+            "function C() {}; Object.defineProperty(C, Symbol.hasInstance, { value: function() { return 7 } }); C.bind(null)[Symbol.hasInstance]({})"
+        ),
+        "true"
+    );
+    assert_eq!(
+        eval(
+            "function C() {}; Object.defineProperty(C, Symbol.hasInstance, { value: function() { return 0 } }); C.bind(null)[Symbol.hasInstance]({})"
+        ),
+        "false"
+    );
+}
+
+#[test]
+fn bound_function_constructs_target_and_forwards_new_target() {
+    assert_eq!(
+        eval(
+            "function C(x) { this.x = x; } var B = C.bind(null, 4); var c = new B(); (c.x + ',' + (c instanceof C))"
+        ),
+        "4,true"
+    );
+    assert_eq!(
+        eval("Object.prototype.toString.call(new (Date.bind(null))(1957, 4, 27))"),
+        "[object Date]"
+    );
+    assert_eq!(
+        eval(
+            "var seen; function A() { seen = new.target; } var B = A.bind(); var C = B.bind(); new C(); seen === A"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn throw_type_error_is_frozen_builtin() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;return Object.isFrozen(T)})()",
+            "true",
+        ),
+        (
+            "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;return Object.isExtensible(T)})()",
+            "false",
+        ),
+        (
+            "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;var l=Object.getOwnPropertyDescriptor(T,'length');return [l.value,l.writable,l.enumerable,l.configurable].join('|')})()",
+            "0|false|false|false",
+        ),
+        (
+            "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;var n=Object.getOwnPropertyDescriptor(T,'name');return [String(n.value),n.writable,n.enumerable,n.configurable].join('|')})()",
+            "|false|false|false",
+        ),
+        (
+            "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;var p=Object.getOwnPropertyNames(T);return p.indexOf('length')+','+p.indexOf('name')})()",
+            "0,1",
+        ),
+        (
+            "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;var d1=Object.getOwnPropertyDescriptor(Function.prototype,'caller'),d2=Object.getOwnPropertyDescriptor(Function.prototype,'arguments');return [T===d1.get,T===d1.set,T===d2.get,T===d2.set].join('|')})()",
+            "true|true|true|true",
+        ),
+        (
+            "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;var r=[];try{T()}catch(e){r.push(e instanceof TypeError)}return r.join('|')})()",
+            "true",
+        ),
+        (
+            "(function(){var T=Object.getOwnPropertyDescriptor((function(){'use strict';return arguments})(),'callee').get;return [String(T.name),T.length,String(T.prototype),typeof T,Object.getPrototypeOf(T)===Function.prototype].join('|')})()",
+            "|0|undefined|function|true",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
+
+#[test]
+fn repeated_bind_reuses_trampoline_and_chunk() {
+    let mut one = crate::Engine::new().expect("engine");
+    one.eval_script("function f(x) { return x } var b = f.bind({t: 1}, 2);")
+        .expect("bind");
+    let mut many = crate::Engine::new().expect("engine");
+    many.eval_script("function f(x) { return x } for (var i = 0; i < 1000; i++) f.bind(null, i);")
+        .expect("many binds");
+    assert_eq!(many.realm().vm.chunks.len(), one.realm().vm.chunks.len());
+    assert_eq!(many.realm().vm.natives.len(), one.realm().vm.natives.len());
+    assert_eq!(
+        many.realm().vm.native_objects.len(),
+        one.realm().vm.native_objects.len()
+    );
+    assert_eq!(
+        eval("function f(a,b){return [this.t,a,b].join(',')} var bf=f.bind({t:1},2); bf(3)"),
+        "1,2,3"
+    );
+    assert_eq!(
+        eval("function f(a){} var bf=f.bind(null,1); [bf.length,bf.name].join(',')"),
+        "0,bound f"
+    );
+}
