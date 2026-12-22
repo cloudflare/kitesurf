@@ -265,6 +265,13 @@ fn step_ext(
         }
         return yield_op(vm, host, ExtOp::Yield, args, instr_pc, base);
     }
+    // With a payload it makes the error itself, and the register only holds what that is about.
+    if op_byte == ExtOp::Throw as u8
+        && payload == 0
+        && exception::throw_to_own_catch(vm, instr_pc, read_reg(vm, base, args.reg0()))
+    {
+        return ExtOutcome::Caught;
+    }
     let Some(op) = decode_extop(op_byte) else {
         return error_outcome(
             vm,
