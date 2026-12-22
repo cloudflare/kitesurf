@@ -34,7 +34,6 @@ pub(super) struct FloatFrame {
     pub(super) inline_origin: f32,
     pub(super) block_origin: f32,
     pub(super) inline: f32,
-    pub(super) container_bfc: f32,
     pub(super) direction: Direction,
 }
 
@@ -137,7 +136,8 @@ fn find_float_band(
     let needed = inline.min(frame.inline);
     let mut at = at;
     for _ in 0..=exclusions.len() {
-        let band = exclusions.available_band(at, block.max(FIT_SLACK), frame.container_bfc);
+        let container = (frame.inline_origin, frame.inline_origin + frame.inline);
+        let band = exclusions.available_band(at, block.max(FIT_SLACK), container);
         let (start, end) = local_band(band, frame.inline_origin, frame.inline);
         if end - start >= needed - FIT_SLACK {
             return (at, start, end);

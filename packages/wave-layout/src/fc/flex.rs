@@ -224,6 +224,35 @@ fn non_pct_box(value: LengthPctAuto, basis: Option<f32>, pb: f32, sizing: BoxSiz
     resolve_box(value, basis, pb, sizing)
 }
 
+/// The container's own `aspect-ratio`, between its content box sizes.
+#[rustfmt::skip]
+struct OwnRatio { ratio: f32, edges: (f32, f32), vertical: bool, border_box: bool }
+
+#[rustfmt::skip]
+impl OwnRatio {
+    fn inline_of(&self, block: f32) -> f32 {
+        super::block::ratio_inline_from_block(self.ratio, block, self.edges.0, self.edges.1, self.vertical, self.border_box)
+    }
+
+    fn block_of(&self, inline: f32) -> f32 {
+        super::block::ratio_block_from_inline(self.ratio, inline, self.edges.0, self.edges.1, self.vertical, self.border_box)
+    }
+}
+
+fn own_ratio(style: &BoxStyle, edges: (f32, f32)) -> Option<OwnRatio> {
+    let ratio = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0)?;
+    let (vertical, border_box) = (
+        style.writing_mode.is_vertical(),
+        super::block::ratio_border_box(style),
+    );
+    Some(OwnRatio {
+        ratio,
+        edges,
+        vertical,
+        border_box,
+    })
+}
+
 /// Lay out a flex container and its in-flow children into fragments.
 #[rustfmt::skip]
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
@@ -231,6 +260,8 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let boxes = ctx.boxes;
     let Some(container) = boxes.get(box_id) else { return ctx.layout_child(box_id, space, &mut ExclusionSpace::new()) };
     let style = boxes.style_by_id(container.style_id);
+    let content_sized = space.content_sized_box(box_id, style);
+    let (style, space) = content_sized.as_deref().map_or((style, space), |own| (&own.0, &own.1));
     let oof_mark = ctx.oof_candidates.len();
     let (is_row, main_reverse) = (
         matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse),
@@ -275,8 +306,28 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         own_limit(max_inline_style).map(|v| box_border_size(style, v.max(0.0), pb_inline)),
     );
     let intrinsic_inline = matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. })
-        || (inline_style.is_auto() && space.orthogonal);
+        || (inline_style.is_auto() && (space.orthogonal || super::block::fits_content(ctx, box_id, space)));
     let measured_inline = (intrinsic_inline && space.used_inline.is_none()).then(|| measure_flex(ctx, box_id, space));
+    // A parent that fixes the block size has applied the height and its limits already. It may pass
+    // that size as `pct_block` too, so percentages resolved here would count twice.
+    let own_block = |value: LengthPctAuto| if space.used_block.is_some() { None } else { value.resolve(space.pct_block) };
+    let (min_block, max_block) = (
+        own_block(min_block_style).map(|v| box_border_size(style, v.max(0.0), pb_block)),
+        own_block(max_block_style).map(|v| box_border_size(style, v.max(0.0), pb_block)),
+    );
+    let style_content_block = own_block(block_style).map(|v| {
+        let border = box_border_size(style, v.max(0.0), pb_block);
+        (clamp_border(border, min_block, max_block, pb_block) - pb_block).max(0.0)
+    });
+    let definite_from_space = if space.definite_block { space.pct_block.or(space.fixed_block) } else { None };
+    let given_block = style_content_block
+        .or_else(|| space.used_block.map(|v| v.max(0.0)))
+        .or_else(|| definite_from_space.map(|v| v.max(0.0)));
+    let (min_block_content, max_block_content) = (
+        min_block.map(|v| (v - pb_block).max(0.0)).unwrap_or(0.0),
+        max_block.map(|v| (v - pb_block).max(0.0)).unwrap_or(f32::INFINITY),
+    );
+    let ratio = if content_sized.is_none() { own_ratio(style, (pb_inline, pb_block)) } else { None };
     let auto_content_inline = (inline_basis - margin[1] - margin[3] - pb_inline).max(0.0);
     let content_inline_pre = if let Some(used) = space.used_inline {
         used.max(0.0)
@@ -290,9 +341,22 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             _ => sizes.max_content.min(auto_content_inline).max(sizes.min_content),
         }.max(0.0)
     } else { auto_content_inline };
-    let width_definite = inline_style.resolve(Some(inline_basis)).is_some() || matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
+    let content_inline_pre = match (&ratio, given_block) {
+        (Some(_), _) if space.used_inline.is_some() || !inline_style.is_auto() => content_inline_pre,
+        (Some(ratio), Some(block)) => {
+            let shows_overflow = matches!(if vertical { style.overflow_y } else { style.overflow_x }, OverflowMode::Visible | OverflowMode::Clip);
+            let least = if shows_overflow && min_inline_style.is_auto() { measure_flex(ctx, box_id, space).min_content } else { 0.0 };
+            ratio.inline_of(block).max(least)
+        }
+        (Some(ratio), None) => {
+            let least = if min_block_content > 0.0 { ratio.inline_of(min_block_content) } else { 0.0 };
+            let most = if max_block_content.is_finite() { ratio.inline_of(max_block_content) } else { f32::INFINITY };
+            content_inline_pre.min(most).max(least)
+        }
+        (None, _) => content_inline_pre,
+    };
     let border_inline = clamp_border(content_inline_pre + pb_inline, min_inline, max_inline, pb_inline);
-    if width_definite && space.used_inline.is_none() {
+    if space.used_inline.is_none() {
         let margin_log = logical_margins(margin_raw, mode, dir);
         if margin_log[0].is_none() || margin_log[1].is_none() {
             let free = inline_basis - border_inline - margin_log[0].unwrap_or(0.0) - margin_log[1].unwrap_or(0.0);
@@ -302,25 +366,15 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         }
     }
     let content_inline = (border_inline - pb_inline).max(0.0);
-    // A parent that fixes the block size has applied the height and its limits already. It may pass
-    // that size as `pct_block` too, so percentages resolved here would count twice.
-    let own_block = |value: LengthPctAuto| if space.used_block.is_some() { None } else { value.resolve(space.pct_block) };
-    let (min_block, max_block) = (
-        own_block(min_block_style).map(|v| box_border_size(style, v.max(0.0), pb_block)),
-        own_block(max_block_style).map(|v| box_border_size(style, v.max(0.0), pb_block)),
-    );
-    let style_content_block = own_block(block_style).map(|v| {
-        let border = box_border_size(style, v.max(0.0), pb_block);
-        (clamp_border(border, min_block, max_block, pb_block) - pb_block).max(0.0)
+    let content_block_explicit = given_block.or_else(|| {
+        let mut block = ratio.as_ref()?.block_of(content_inline);
+        let shows_overflow = matches!(if vertical { style.overflow_x } else { style.overflow_y }, OverflowMode::Visible | OverflowMode::Clip);
+        if shows_overflow && min_block_style.is_auto() {
+            let space = ConstraintSpace { content_sized: Some(box_id), used_inline: Some(content_inline), ..space.clone() };
+            block = block.max(ctx.probe(box_id, &space).block_size(mode) - pb_block);
+        }
+        Some(block.min(max_block_content).max(min_block_content))
     });
-    let definite_from_space = if space.definite_block { space.pct_block.or(space.fixed_block) } else { None };
-    let content_block_explicit = style_content_block
-        .or_else(|| space.used_block.map(|v| v.max(0.0)))
-        .or_else(|| definite_from_space.map(|v| v.max(0.0)));
-    let (min_block_content, max_block_content) = (
-        min_block.map(|v| (v - pb_block).max(0.0)).unwrap_or(0.0),
-        max_block.map(|v| (v - pb_block).max(0.0)).unwrap_or(f32::INFINITY),
-    );
     let block_avail = content_block_explicit.unwrap_or(0.0);
     let main_gap = if is_row { style.column_gap.resolve(content_inline) } else { style.row_gap.resolve(block_avail) }.max(0.0);
     let cross_gap = if is_row { style.row_gap.resolve(block_avail) } else { style.column_gap.resolve(content_inline) }.max(0.0);
@@ -418,9 +472,9 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
                 ensure_frag(ctx, item, &cs, &mut exclusions);
             }
             let raw = item.frag.and_then(|frag| ctx.measure_fragment(frag).block_baseline(mode, false)).unwrap_or(item.border_cross);
-            item.baseline = (if is_row && cross_reverse { (item.border_cross - raw).max(0.0) } else { raw }).clamp(0.0, item.border_cross.max(0.0));
+            item.baseline = (if is_row && cross_reverse { item.border_cross - raw } else { raw }).max(0.0);
             let raw_last = item.frag.and_then(|frag| ctx.measure_fragment(frag).block_baseline(mode, true)).unwrap_or(item.border_cross);
-            item.last_baseline = (if is_row && cross_reverse { (item.border_cross - raw_last).max(0.0) } else { raw_last }).clamp(0.0, item.border_cross.max(0.0));
+            item.last_baseline = (if is_row && cross_reverse { item.border_cross - raw_last } else { raw_last }).max(0.0);
         }
         let (mut outer, mut baseline, mut descent, mut has_baseline) = (0.0f32, 0.0f32, 0.0f32, false);
         let (mut last_baseline, mut last_descent, mut has_last_baseline) = (0.0f32, 0.0f32, false);
@@ -535,8 +589,8 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let (item_mode, item_dir) = ctx.boxes.style(item.box_id).map_or((style.writing_mode, style.direction), |s| (s.writing_mode, s.direction));
             let cross_ctx = AxisCtx { is_inline: !is_row, reverse: cross_reverse, mode: style.writing_mode, dir: style.direction, item_mode, item_dir };
             let (line_base, item_base, has_base) = match align {
-                AlignValue::Baseline => (line.baseline, item.baseline, line.has_baseline),
-                AlignValue::LastBaseline => (line.last_baseline, item.last_baseline, line.has_last_baseline),
+                AlignValue::Baseline if is_row => (line.baseline, item.baseline, line.has_baseline),
+                AlignValue::LastBaseline if is_row => (line.last_baseline, item.last_baseline, line.has_last_baseline),
                 _ => (0.0, 0.0, false),
             };
             let local = if auto_cross > 0 { 0.0 } else {
@@ -731,11 +785,15 @@ mod helpers {
             let clamped = intrinsic_min.min(max_main).min(specified);
             min_main = min_main.max(clamped);
         }
+        // Such a box is as wide as the container lets it, before it shrinks.
+        let fills_available = node.kind == BoxKind::Replaced && crate::fc::replaced_oof::fills_available(style, boxes.meta_of(node));
         let cross_pre = if cfg.is_row { 0.0 } else if let Some(value) = cross_prop { clamp_size(value, min_cross, max_cross) }
         else if align == AlignValue::Stretch && cross_auto && !has_auto_cross && cfg.style.flex_wrap == FlexWrap::NoWrap {
             clamp_size((cfg.content_inline - cross_pb - margin_sum(cross_margin)).max(0.0), min_cross, max_cross)
         } else if ortho {
             clamp_size(ortho_cross, min_cross, max_cross)
+        } else if fills_available && cross_auto {
+            clamp_size((cfg.content_inline - cross_pb - margin_sum(cross_margin)).max(0.0), min_cross, max_cross)
         } else {
             let intrinsic = ctx.measure_for_width(child, &measure, cross_style);
             let fit = intrinsic.max_content.max(0.0).min(cfg.content_inline.max(intrinsic.min_content.max(0.0)));
@@ -751,8 +809,9 @@ mod helpers {
         let mut probed_height = None;
         let base = if let Some(value) = basis_prop { value }
         else if let Some(value) = main_prop { value }
-        else if let (Some(ratio), Some(cross)) = (ratio, cross_prop) { if cfg.is_row { cross * ratio } else { cross / ratio } }
+        else if let (Some(ratio), Some(cross)) = (ratio, cross_prop.or(stretched_cross)) { if cfg.is_row { cross * ratio } else { cross / ratio } }
         else if ortho { ortho_main.max(0.0) }
+        else if cfg.is_row && fills_available && main_style.is_auto() { (cfg.content_inline - main_pb - margin_sum(main_margin)).max(0.0) }
         else if cfg.is_row {
             let sizes = ctx.measure_intrinsic(child, &measure);
             match main_style {
@@ -809,12 +868,10 @@ mod helpers {
             ) };
             min_main = min_main.max(content_h);
         }
-        // No limit or shrinking makes a table shorter than its content. A trial layout includes a
-        // fixed height, so only a result beyond that height is known to be content.
+        // No limit or shrinking makes a table shorter than its content.
         if is_table && !cfg.is_row && !ortho && ratio.is_none() {
             let content = column_content_height(ctx, child, cfg, cross_pre, *running_col_y, main_pb);
-            let fixed = resolve_box(main_style, None, main_pb, sizing).unwrap_or(0.0);
-            if content > fixed + EPS { min_main = min_main.max(content); }
+            min_main = min_main.max(content);
         }
         let hyp = clamp_size(base, min_main, max_main);
         let ortho_cross_value = if ortho && cross_prop.is_none() { Some(clamp_size(ortho_cross, min_cross, max_cross)) } else { None };
@@ -896,6 +953,7 @@ mod helpers {
 
     pub(super) fn column_content_height(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, cross_pre: f32, running_col_y: f32, main_pb: f32) -> f32 {
         let mut cs = item_child_space(ctx, cfg, child, cross_pre, 0.0, false);
+        cs.content_sized = Some(child);
         cs.pct_block = None;
         cs.fixed_block = None;
         cs.abs_block_y = if cfg.main_reverse {

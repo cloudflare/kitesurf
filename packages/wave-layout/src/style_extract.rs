@@ -638,7 +638,7 @@ pub struct AnchorRare {
 }
 
 /// Cold style fields stored out of line so [`BoxStyle`] stays compact and cheap to clone.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RareBoxStyle {
     pub transform: Option<[f32; 6]>,
     pub transform_perspective: Option<Box<[f32; 16]>>,
@@ -656,6 +656,9 @@ pub struct RareBoxStyle {
     pub column_wrap: ColumnWrap,
     pub column_span: ColumnSpan,
     pub text_overflow_ellipsis: bool,
+    /// How `<center>` and the `align` attributes align the block-level children: `Left`, `Center`
+    /// or `Right`.
+    pub block_align: Option<AlignValue>,
     pub contain_intrinsic_width: Option<f32>,
     pub contain_intrinsic_height: Option<f32>,
     pub anchor: Option<Box<AnchorRare>>,
@@ -1538,6 +1541,45 @@ impl BoxStyle {
         h.hash(&self.break_after);
         h.hash(&self.break_inside);
         h.finish()
+    }
+
+    /// Style of the anonymous flex or grid container for the content of a fieldset: how it
+    /// arranges its items comes from the fieldset, everything else is initial or inherited.
+    pub fn for_fieldset_content(fieldset: &Self) -> Self {
+        const CONTAINER_FLAGS: u32 = FLAG_SAFE_ALIGN_ITEMS
+            | FLAG_SAFE_ALIGN_CONTENT
+            | FLAG_SAFE_JUSTIFY_CONTENT
+            | FLAG_SAFE_JUSTIFY_ITEMS
+            | FLAG_COLUMN_GAP_NORMAL
+            | FLAG_ROW_GAP_NORMAL;
+        let display = match fieldset.display {
+            DisplayMode::InlineFlex => DisplayMode::Flex,
+            DisplayMode::InlineGrid => DisplayMode::Grid,
+            display => display,
+        };
+        let mut style = Self::inherited_for_anonymous(fieldset, display);
+        style.flags |= fieldset.flags & CONTAINER_FLAGS;
+        style.flex_direction = fieldset.flex_direction;
+        style.flex_wrap = fieldset.flex_wrap;
+        style.align_items = fieldset.align_items;
+        style.align_content = fieldset.align_content;
+        style.justify_content = fieldset.justify_content;
+        style.justify_items = fieldset.justify_items;
+        style.row_gap = fieldset.row_gap;
+        style.column_gap = fieldset.column_gap;
+        style.grid_template_columns = fieldset.grid_template_columns.clone();
+        style.grid_template_rows = fieldset.grid_template_rows.clone();
+        style.grid_auto_columns = fieldset.grid_auto_columns.clone();
+        style.grid_auto_rows = fieldset.grid_auto_rows.clone();
+        style.grid_auto_flow_column = fieldset.grid_auto_flow_column;
+        style.grid_auto_flow_dense = fieldset.grid_auto_flow_dense;
+        if let Some(source) = fieldset.rare.as_ref() {
+            let mut rare = RareBoxStyle::default();
+            rare.grid = source.grid.clone();
+            rare.align_content_unsafe = source.align_content_unsafe;
+            style.rare = Some(Arc::new(rare));
+        }
+        style
     }
 
     /// Build an anonymous box style inheriting only CSS inherited properties.
@@ -2525,6 +2567,12 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let contain_intrinsic_height = contain_intrinsic_length(pos.get_contain_intrinsic_height());
     let anchor_rare_value = anchor_rare(cv, &pos, align_self_flags, justify_self_flags);
     let align_content_unsafe = align_content_flags.contains(AlignFlags::UNSAFE);
+    let block_align = match *cv.get_text_align() {
+        StyloTextAlign::MozLeft => Some(AlignValue::Left),
+        StyloTextAlign::MozCenter => Some(AlignValue::Center),
+        StyloTextAlign::MozRight => Some(AlignValue::Right),
+        _ => None,
+    };
     let has_rare = transform.is_some()
         || transform_perspective.is_some()
         || transform_state.is_some()
@@ -2542,6 +2590,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || column_wrap != ColumnWrap::Auto
         || column_span != ColumnSpan::None
         || text_overflow_ellipsis
+        || block_align.is_some()
         || contain_intrinsic_width.is_some()
         || contain_intrinsic_height.is_some()
         || anchor_rare_value.is_some();
@@ -2563,6 +2612,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             column_wrap,
             column_span,
             text_overflow_ellipsis,
+            block_align,
             contain_intrinsic_width,
             contain_intrinsic_height,
             anchor: anchor_rare_value,

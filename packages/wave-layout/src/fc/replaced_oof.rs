@@ -48,6 +48,21 @@ pub fn resolve_replaced_size(
     resolve_replaced_size_inner(style, meta, space, true)
 }
 
+/// Whether a box is as wide as its container because nothing but a ratio says how big it is.
+pub(crate) fn fills_available(style: &BoxStyle, meta: &BoxMetadata) -> bool {
+    let has_natural_size = meta.natural_width.is_some() || meta.natural_height.is_some();
+    !has_natural_size && !style.writing_mode.is_vertical() && effective_ratio(style, meta).is_some()
+}
+
+/// The size in a container whose own inline size is not known yet.
+pub(crate) fn natural_size_in(
+    style: &BoxStyle,
+    meta: &BoxMetadata,
+    space: &ConstraintSpace,
+) -> PhysicalSize {
+    resolve_replaced_size_inner(style, meta, space, false)
+}
+
 fn resolve_replaced_size_inner(
     style: &BoxStyle,
     meta: &BoxMetadata,
@@ -93,6 +108,7 @@ fn resolve_replaced_size_inner(
             }),
             h,
         ),
+        (None, None) if !shrink && fills_available(style, meta) => (0.0, 0.0),
         (None, None) => (natural.width, natural.height),
     };
     if shrink {
@@ -112,7 +128,8 @@ fn resolve_replaced_size_inner(
     }
     // The ratio only carries a constraint across when neither axis has a size of its own.
     let (content_w, content_h) = if spec_w.is_none() && spec_h.is_none() {
-        let ratio = ratio.or_else(|| (w > 0.0 && h > 0.0).then(|| w / h));
+        let natural = w > 0.0 && h > 0.0 && !meta.is_form_control;
+        let ratio = ratio.or_else(|| natural.then(|| w / h));
         apply_replaced_constraints(
             (w, h),
             (min_w, max_w),
@@ -231,7 +248,12 @@ pub(crate) fn control_metadata(
     let style = ctx.boxes.style_by_id(node.style_id);
     let size = super::inline::control_text_size(ctx.text, style, label);
     meta.natural_width = Some(size.width);
-    meta.natural_height = Some(size.height);
+    meta.natural_height = Some(if super::inline::has_native_look(doc, id) {
+        // The native look ignores the line height.
+        super::inline::text_field_metrics(Some(&ctx.text.fonts), style).2
+    } else {
+        size.height
+    });
     meta.aspect_ratio = None;
     meta
 }
@@ -256,7 +278,11 @@ fn select_option_labels(doc: &Document, select: NodeId, indent: bool) -> Vec<Str
         if name == "option" {
             let text = doc.text_content(id);
             let is_indented = indent && in_group;
-            labels.push(if is_indented { format!("    {text}") } else { text });
+            labels.push(if is_indented {
+                format!("    {text}")
+            } else {
+                text
+            });
         } else if name != "select" && name != "selectedcontent" {
             let in_group = in_group || name == "optgroup";
             stack.extend(doc.children(id).into_iter().rev().map(|id| (id, in_group)));
@@ -276,6 +302,17 @@ pub fn measure_replaced(
     };
     let style = ctx.boxes.style_by_id(node.style_id);
     let meta = control_metadata(ctx, node);
+    let local_space;
+    // A percentage of the size that is being measured counts as `auto`.
+    let space = if has_percent_inline_size(style, space.writing_mode) {
+        local_space = ConstraintSpace {
+            pct_inline: None,
+            ..space.clone()
+        };
+        &local_space
+    } else {
+        space
+    };
     let size = resolve_replaced_size_inner(style, &meta, space, false);
     let (ew, eh) = padding_border_extents(style, space.pct_inline);
     let (w, h) = ((size.width - ew).max(0.0), (size.height - eh).max(0.0));
@@ -295,7 +332,7 @@ pub fn measure_replaced(
     }
 }
 
-fn has_percent_inline_size(style: &BoxStyle, mode: WritingMode) -> bool {
+pub(crate) fn has_percent_inline_size(style: &BoxStyle, mode: WritingMode) -> bool {
     let (preferred, maximum) = if mode.is_vertical() {
         (style.height, style.max_height)
     } else {
@@ -347,6 +384,10 @@ pub fn layout_replaced(
         ));
     };
     let style = ctx.boxes.style_by_id(node.style_id);
+    let content_sized = space.content_sized_box(box_id, style);
+    let (style, space) = content_sized
+        .as_deref()
+        .map_or((style, space), |own| (&own.0, &own.1));
     let meta = &control_metadata(ctx, node);
     let size = if space.used_inline.is_some() || space.used_block.is_some() {
         used_replaced_size(style, meta, space)
@@ -377,6 +418,14 @@ pub fn layout_replaced(
             scroll.width = size.width.max(advance + extra);
         }
     }
+    let (edge, pad) = (
+        resolved_border(style),
+        resolved_padding(style, space.pct_inline),
+    );
+    let content = size.height - edge.top - edge.bottom - pad.top - pad.bottom;
+    let baseline =
+        super::inline::control_baseline(ctx, box_id, edge.top + pad.top, content.max(0.0), style)
+            .map_or(size.height, |baseline| baseline.min(size.height));
     ctx.fragments.alloc_fragment(
         FragmentInit::new(box_id, node.node_id, border_rect)
             .scroll_overflow(scroll)
@@ -384,7 +433,7 @@ pub fn layout_replaced(
             .padding(resolved_padding(style, space.pct_inline))
             .border(resolved_border(style))
             .margin(edges(m[0], m[1], m[2], m[3]))
-            .baselines(Some(size.height), Some(size.height))
+            .baselines(Some(baseline), Some(size.height))
             .z_index(style.z_index)
             .stacking_context(stacking)
             .positioned(style.position != PositionKind::Static)
@@ -447,11 +496,16 @@ pub fn layout_oof_candidates(
 pub(crate) fn place_oof_candidates(
     ctx: &mut LayoutCtx<'_>,
     cb_fragment: FragmentId,
-    cb_padding_rect: PhysicalRect,
+    mut cb_padding_rect: PhysicalRect,
     viewport: PhysicalSize,
     candidates: Vec<OofCandidate>,
 ) -> Vec<PlacedOof> {
     let boxes = ctx.boxes;
+    if !candidates.is_empty() {
+        let inset = super::fieldset::padding_box_inset(ctx, cb_fragment);
+        cb_padding_rect.y += inset;
+        cb_padding_rect.height -= inset;
+    }
     let mut placed = Vec::with_capacity(candidates.len());
     let mut ancestor_offsets = FxHashMap::default();
     let mut pending = candidates;
@@ -1539,9 +1593,8 @@ fn shrink_replaced_inline(
         .map(|v| v.resolve(space.pct_inline).unwrap_or(0.0));
     let available = (space.available.inline - margin[1] - margin[3]).max(0.0);
     let content_avail = (available - extra_w).max(0.0);
-    let no_natural_dims = meta.natural_width.is_none() && meta.natural_height.is_none();
-    if spec_w.is_none() && spec_h.is_none() && no_natural_dims {
-        if let (Some(r), true) = (ratio, content_avail > 0.0) {
+    if spec_w.is_none() && spec_h.is_none() && fills_available(style, meta) {
+        if let Some(r) = ratio {
             let width = content_avail.max(min_w.unwrap_or(0.0));
             let height = ratio_content_h_from_w(r, width, extra_w, extra_h, border_box);
             return (width, height);
@@ -1728,11 +1781,12 @@ fn local_padding_rect(ctx: &LayoutCtx<'_>, fragment: FragmentId) -> Option<Physi
     let f = ctx.fragments.get(fragment)?;
     let border = f.border(ctx.fragments);
     let padding = f.padding_rect(ctx.fragments);
+    let inset = super::fieldset::padding_box_inset(ctx, fragment);
     Some(PhysicalRect {
         x: border.left,
-        y: border.top,
+        y: border.top + inset,
         width: padding.width,
-        height: padding.height,
+        height: padding.height - inset,
     })
 }
 

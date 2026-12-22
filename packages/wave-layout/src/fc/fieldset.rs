@@ -6,7 +6,8 @@
 
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
-use crate::geometry::PhysicalEdges;
+use crate::box_tree::{BoxKind, BoxTree};
+use crate::geometry::{Direction, PhysicalEdges};
 use crate::style_extract::{FloatSide, PositionKind};
 use crate::{BoxId, FragmentId};
 
@@ -39,6 +40,45 @@ pub(crate) fn rendered_legend_child(ctx: &LayoutCtx<'_>, fieldset: BoxId) -> Opt
     None
 }
 
+/// A laid out legend.
+#[derive(Clone, Copy)]
+pub(crate) struct Legend {
+    pub(crate) fragment: FragmentId,
+    /// How far the fieldset's content starts below its top border.
+    pub(crate) inset: f32,
+    margin: PhysicalEdges,
+    is_auto: [bool; 2],
+}
+
+/// The anonymous flex or grid container that holds the content of a fieldset.
+pub(crate) fn content_container(boxes: &BoxTree, fieldset: BoxId) -> Option<BoxId> {
+    boxes.children(fieldset).last().filter(|&child| {
+        boxes.get(child).is_some_and(|child| {
+            child.node_id.is_none() && matches!(child.kind, BoxKind::Flex | BoxKind::Grid)
+        })
+    })
+}
+
+/// How far the legend moves the padding box of the fieldset that `fragment` belongs to down.
+pub(crate) fn padding_box_inset(ctx: &LayoutCtx<'_>, fragment: FragmentId) -> f32 {
+    let Some(fieldset) = ctx.fragments.get(fragment) else {
+        return 0.0;
+    };
+    let Some(legend) = rendered_legend_child(ctx, fieldset.box_id) else {
+        return 0.0;
+    };
+    let legend = ctx
+        .fragments
+        .children(fragment)
+        .filter_map(|child| ctx.fragments.get(child))
+        .find(|child| child.box_id == legend);
+    let border_top = fieldset.border(ctx.fragments).top;
+    legend.map_or(0.0, |legend| {
+        let margin = legend.margin(ctx.fragments);
+        content_inset(border_top, legend.border_rect.height, margin.bottom)
+    })
+}
+
 /// Lay out the legend, fitting its width to its content when the width is `auto`.
 pub(crate) fn prepare_legend(
     ctx: &mut LayoutCtx<'_>,
@@ -46,7 +86,8 @@ pub(crate) fn prepare_legend(
     space: &mut ConstraintSpace,
     exclusions: &mut ExclusionSpace,
     available: f32,
-) -> Option<(FragmentId, f32, PhysicalEdges)> {
+    border_top: f32,
+) -> Option<Legend> {
     if let Some(fit) = legend_fit_content(ctx, legend, space, available) {
         space.used_inline = Some(fit);
     }
@@ -54,7 +95,13 @@ pub(crate) fn prepare_legend(
     let fragment_ref = ctx.fragments.get(fragment)?;
     let height = fragment_ref.border_rect.height;
     let margin = fragment_ref.margin(ctx.fragments);
-    Some((fragment, height, margin))
+    let style = ctx.boxes.style(legend)?;
+    Some(Legend {
+        fragment,
+        inset: content_inset(border_top, height, margin.bottom),
+        margin,
+        is_auto: [style.margin[3].is_auto(), style.margin[1].is_auto()],
+    })
 }
 
 /// The content width of a legend with `width: auto`: fit-content, capped by the fieldset.
@@ -77,32 +124,49 @@ fn legend_fit_content(
     Some(fit.max(0.0))
 }
 
-/// How far the fieldset's content starts below its top border.
-pub(crate) fn content_offset(border_top: f32, legend_height: f32) -> f32 {
-    (legend_height - border_top).max(0.0)
+/// A legend lower than the top border is centred on it.
+fn legend_top(border_top: f32, legend_height: f32) -> f32 {
+    ((border_top - legend_height) * 0.5).max(0.0)
 }
 
-/// The legend's border box origin inside the fieldset's border box.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn legend_position(
-    border_left: f32,
-    padding_left: f32,
-    margin_left: f32,
-    border_top: f32,
-    legend_height: f32,
-    content_width: f32,
-    legend_width: f32,
-    align: Option<&str>,
-) -> (f32, f32) {
-    let content_left = border_left + padding_left;
-    let align = align.map(str::trim).unwrap_or("");
-    let x = if align.eq_ignore_ascii_case("center") {
-        content_left + (content_width - legend_width) * 0.5
-    } else if align.eq_ignore_ascii_case("right") {
-        content_left + content_width - legend_width
-    } else {
-        content_left + margin_left
-    };
-    let y = ((border_top - legend_height) * 0.5).max(0.0);
-    (x, y)
+fn content_inset(border_top: f32, legend_height: f32, margin_bottom: f32) -> f32 {
+    let end = legend_top(border_top, legend_height) + legend_height + margin_bottom;
+    (end - border_top).max(0.0)
+}
+
+impl Legend {
+    /// Put the legend at the top border, in the inline space from `content_left`.
+    pub(crate) fn place(
+        &self,
+        ctx: &mut LayoutCtx<'_>,
+        border_top: f32,
+        content_left: f32,
+        content_width: f32,
+        dir: Direction,
+    ) {
+        let align = ctx
+            .fragments
+            .get(self.fragment)
+            .and_then(|legend| ctx.doc?.attr(legend.node_id?, &"align".into()))
+            .map_or("", str::trim);
+        let is_align = |name: &str| align.eq_ignore_ascii_case(name);
+        let Some(legend) = ctx.fragments.get_mut(self.fragment) else {
+            return;
+        };
+        let free = content_width - legend.border_rect.width;
+        let offset = if is_align("center") {
+            free * 0.5
+        } else if is_align("right") {
+            free
+        } else {
+            match (self.is_auto, dir) {
+                ([true, true], _) => free.max(0.0) * 0.5,
+                ([true, false], _) => free - self.margin.right,
+                ([false, false], Direction::Rtl) => free - self.margin.right,
+                _ => self.margin.left,
+            }
+        };
+        legend.border_rect.x = content_left + offset;
+        legend.border_rect.y = legend_top(border_top, legend.border_rect.height);
+    }
 }

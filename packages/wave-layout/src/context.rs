@@ -227,18 +227,19 @@ impl ExclusionSpace {
         self.max_block_start = self.closed_max_block_start.max(self.open_max_block_start);
         self.open_margin = margin;
     }
-    /// Return the free inline band across `[block_start, block_start + block_size)`.
+    /// Return the free part of the inline range `container` across
+    /// `[block_start, block_start + block_size)`.
     pub fn available_band(
         &self,
         block_start: f32,
         block_size: f32,
-        container_inline: f32,
+        container: (f32, f32),
     ) -> (f32, f32) {
-        let container = container_inline.max(0.0);
+        let container = (container.0, container.1.max(container.0));
         let band_end = block_start + block_size;
         let (mut inline_start, mut inline_end) = match self.mirror {
-            Some(axis) => (axis - container, axis),
-            None => (0.0f32, container),
+            Some(axis) => (axis - container.1, axis - container.0),
+            None => container,
         };
         for exclusion in self.floats.candidates(block_start, band_end) {
             if !overlaps_band(exclusion, block_start, band_end) {
@@ -257,8 +258,8 @@ impl ExclusionSpace {
         if let Some(axis) = self.mirror {
             (inline_start, inline_end) = (axis - inline_end, axis - inline_start);
         }
-        let start = inline_start.clamp(0.0, container);
-        let end = inline_end.clamp(0.0, container).max(start);
+        let start = inline_start.clamp(container.0, container.1);
+        let end = inline_end.clamp(container.0, container.1).max(start);
         (start, end)
     }
     /// Find the lowest band at or below `min_block_start` that fits the box.
@@ -267,17 +268,16 @@ impl ExclusionSpace {
         min_block_start: f32,
         needed_inline: f32,
         needed_block: f32,
-        container_inline: f32,
+        container: (f32, f32),
     ) -> (f32, f32, f32) {
-        let container = container_inline.max(0.0);
-        if needed_inline > container {
+        let container = (container.0, container.1.max(container.0));
+        if needed_inline > container.1 - container.0 {
             let offset = min_block_start.max(self.max_float_block_end());
-            return (offset, 0.0, container);
+            return (offset, container.0, container.1);
         }
         let mut offset = min_block_start;
         loop {
-            let (inline_start, inline_end) =
-                self.available_band(offset, needed_block, container_inline);
+            let (inline_start, inline_end) = self.available_band(offset, needed_block, container);
             if inline_end - inline_start >= needed_inline {
                 return (offset, inline_start, inline_end);
             }
@@ -287,7 +287,7 @@ impl ExclusionSpace {
             offset = next_offset;
         }
         let offset = offset.max(self.max_float_block_end());
-        (offset, 0.0, container)
+        (offset, container.0, container.1)
     }
     /// Return the block position after clearing the requested float sides.
     pub fn clearance_offset(&self, clear_left: bool, clear_right: bool, current_block: f32) -> f32 {
@@ -410,6 +410,8 @@ pub struct ConstraintSpace {
     pub orthogonal: bool,
     /// Measure the content size without the root box's preferred inline size.
     pub ignore_preferred_inline: bool,
+    /// The box that is laid out as if its preferred block size were `auto`, to measure its content.
+    pub(crate) content_sized: Option<BoxId>,
     /// Empty space above the first line of the block, for a ruby annotation that reaches up.
     pub annotation_space: f32,
     pub subgrid_cols: Option<SubgridTracks>,
@@ -455,11 +457,32 @@ impl ConstraintSpace {
             pct_block_from_cell: false,
             orthogonal: false,
             ignore_preferred_inline: false,
+            content_sized: None,
             annotation_space: 0.0,
             subgrid_cols: None,
             subgrid_rows: None,
             subgrid_gaps: None,
         }
+    }
+    /// The style and constraints of `box_id` when it is the box to measure without its own
+    /// preferred block size. Its children are laid out in the returned constraints.
+    pub(crate) fn content_sized_box(
+        &self,
+        box_id: BoxId,
+        style: &crate::style_extract::BoxStyle,
+    ) -> Option<Box<(crate::style_extract::BoxStyle, Self)>> {
+        use crate::style_extract::LengthPctAuto;
+        if self.content_sized != Some(box_id) {
+            return None;
+        }
+        let (mut style, mut space) = (style.clone(), self.clone());
+        if style.writing_mode.is_vertical() {
+            style.width = LengthPctAuto::Auto;
+        } else {
+            style.height = LengthPctAuto::Auto;
+        }
+        space.content_sized = None;
+        Some(Box::new((style, space)))
     }
     /// These constraints without those that only say where the box is. They do not change how its
     /// text is laid out, and text in many places can share the rest.
@@ -496,6 +519,7 @@ impl ConstraintSpace {
         hasher.write_bool(self.pct_block_from_cell);
         hasher.write_bool(self.orthogonal);
         hasher.write_bool(self.ignore_preferred_inline);
+        hasher.write_bool(self.content_sized.is_some());
         hasher.write_f32(self.annotation_space);
         hasher.write_f32(self.bfc_inline_offset);
         hasher.write_f32(self.bfc_container_inline);
@@ -843,18 +867,25 @@ mod tests {
         space.add_float(exclusion(260.0, 10.0, 40.0, 60.0, FloatBandSide::Right));
         assert_eq!(space.len(), 2);
         assert!(!space.is_empty());
-        assert_eq!(space.available_band(0.0, 40.0, 300.0), (40.0, 260.0));
-        assert_eq!(space.available_band(80.0, 20.0, 300.0), (0.0, 300.0));
+        let all = (0.0, 300.0);
+        assert_eq!(space.available_band(0.0, 40.0, all), (40.0, 260.0));
+        assert_eq!(space.available_band(80.0, 20.0, all), all);
+        assert_eq!(space.available_band(0.0, 40.0, (60.0, 90.0)), (60.0, 90.0));
+        assert_eq!(space.available_band(0.0, 40.0, (-15.0, 20.0)), (20.0, 20.0));
+        assert_eq!(
+            space.available_band(80.0, 20.0, (-15.0, 20.0)),
+            (-15.0, 20.0)
+        );
 
         let mut left = ExclusionSpace::new();
         left.add_float(exclusion(0.0, 0.0, 100.0, 30.0, FloatBandSide::Left));
-        let band = left.find_band_for_box(0.0, 250.0, 20.0, 300.0);
+        let band = left.find_band_for_box(0.0, 250.0, 20.0, all);
         assert_band(band, (30.0, 0.0, 300.0));
 
         let mut stacked = ExclusionSpace::new();
         stacked.add_float(exclusion(0.0, 0.0, 100.0, 30.0, FloatBandSide::Left));
         stacked.add_float(exclusion(200.0, 0.0, 100.0, 50.0, FloatBandSide::Right));
-        let band = stacked.find_band_for_box(0.0, 250.0, 20.0, 300.0);
+        let band = stacked.find_band_for_box(0.0, 250.0, 20.0, all);
         assert_band(band, (50.0, 0.0, 300.0));
     }
 
@@ -863,7 +894,7 @@ mod tests {
         let mut space = ExclusionSpace::new();
         space.add_float(exclusion(0.0, 10.0, 80.0, 40.0, FloatBandSide::Left));
         space.add_float(exclusion(150.0, 0.0, 50.0, 70.0, FloatBandSide::Right));
-        let band = space.find_band_for_box(0.0, 400.0, 20.0, 300.0);
+        let band = space.find_band_for_box(0.0, 400.0, 20.0, (0.0, 300.0));
         assert_band(band, (70.0, 0.0, 300.0));
         assert_eq!(space.max_float_block_end(), 70.0);
     }
@@ -876,18 +907,19 @@ mod tests {
         space.add_open_float(float, 0.0);
         assert!(space.clears_open_float(false, true));
         assert!(!space.clears_open_float(true, false));
-        assert_eq!(space.available_band(0.0, 10.0, 300.0), (0.0, 220.0));
+        let all = (0.0, 300.0);
+        assert_eq!(space.available_band(0.0, 10.0, all), (0.0, 220.0));
 
         space.toggle_mirror(300.0);
         assert!(space.clears_open_float(true, false));
         assert!(!space.clears_open_float(false, true));
         assert!(space.settle(20.0));
-        assert_eq!(space.available_band(0.0, 10.0, 300.0), (0.0, 300.0));
-        assert_eq!(space.available_band(50.0, 10.0, 300.0), (80.0, 300.0));
+        assert_eq!(space.available_band(0.0, 10.0, all), all);
+        assert_eq!(space.available_band(50.0, 10.0, all), (80.0, 300.0));
         assert_eq!(space.clearance_offset(true, false, 0.0), 60.0);
 
         space.toggle_mirror(300.0);
-        assert_eq!(space.available_band(50.0, 10.0, 300.0), (0.0, 220.0));
+        assert_eq!(space.available_band(50.0, 10.0, all), (0.0, 220.0));
         assert_eq!(space.clearance_offset(false, true, 0.0), 60.0);
     }
 

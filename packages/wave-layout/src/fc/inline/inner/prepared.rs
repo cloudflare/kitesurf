@@ -174,7 +174,11 @@ pub(super) fn prepare(
             return;
         }
     }
-    collect(ctx, root, space, key.relative_block, s);
+    let space = ConstraintSpace {
+        pct_inline: Some(key.basis),
+        ..space.clone()
+    };
+    collect(ctx, root, &space, key.relative_block, s);
     shape_items(ctx, s, false, key.available, key.plaintext, key.base_rtl);
     let content = Content {
         key,
