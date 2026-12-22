@@ -9,6 +9,8 @@ mod duration;
 mod format;
 #[cfg(test)]
 mod bound_function_tests;
+#[cfg(test)]
+mod percent_style_tests;
 
 use super::{
     BRAND_NUMBER_FORMAT, BOUND_SLOT, DEFAULT_LOCALE, Host, add_method, brand_state,

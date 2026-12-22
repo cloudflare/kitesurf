@@ -12,6 +12,22 @@ use crate::builtins::{R, to_num, to_text};
 use crate::value::Value;
 use crate::vm::Vm;
 
+fn percent_needs_nbsp(locale: &str) -> bool {
+    let Some(parsed) = canonicalize_tag(locale) else {
+        return false;
+    };
+    let region = parsed.region.as_deref().unwrap_or("");
+    match parsed.language.as_str() {
+        "de" => !matches!(region, "CH" | "LI"),
+        "fr" => region != "CH",
+        "es" => matches!(region, "" | "ES" | "IC" | "EA" | "GQ" | "CA"),
+        "ca" | "gl" => matches!(region, "" | "ES"),
+        "lt" | "cs" | "sk" | "ro" | "ru" | "hr" | "sl" | "mk" | "sv" | "da" | "fi" | "nb"
+        | "nn" | "no" => true,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum Special {
     Nan,
@@ -161,6 +177,9 @@ pub(super) fn format_parsed_parts(config: &Config, parsed: &ParsedValue) -> Vec<
         };
         parts.push((kind.to_owned(), text));
         if config.style == "percent" {
+            if percent_needs_nbsp(&config.locale) {
+                parts.push(("literal".to_owned(), "\u{a0}".to_owned()));
+            }
             parts.push(("percentSign".to_owned(), "%".to_owned()));
         }
         return parts;
@@ -175,6 +194,9 @@ pub(super) fn format_parsed_parts(config: &Config, parsed: &ParsedValue) -> Vec<
     if config.style == "percent" {
         working_dec.point += 2;
         working_approx *= 100.0;
+        if percent_needs_nbsp(&config.locale) {
+            suffix.push(("literal".to_owned(), "\u{a0}".to_owned()));
+        }
         suffix.push(("percentSign".to_owned(), "%".to_owned()));
     }
     if config.notation == "compact" && working_approx >= 1000.0 {
