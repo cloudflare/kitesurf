@@ -12,7 +12,7 @@ use super::runtime::{
 use crate::builtins::promise::drain_microtasks;
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
-use crate::host::{HostHandle, HostHooks};
+use crate::host::{HostHandle, HostHooks, RejectionOp};
 use crate::realm::Realm;
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, get_property, set_property};
@@ -103,6 +103,7 @@ pub(super) struct TestHost {
     entry: Option<EntryRun>,
     has_prop_calls: Cell<usize>,
     get_prop_calls: Cell<usize>,
+    rejections: Cell<usize>,
 }
 
 impl TestHost {
@@ -114,11 +115,21 @@ impl TestHost {
             entry: None,
             has_prop_calls: Cell::new(0),
             get_prop_calls: Cell::new(0),
+            rejections: Cell::new(0),
         }
     }
 }
 
 impl HostHooks<Vm> for TestHost {
+    fn local_tz_offset_ms(&self, _utc_ms: f64) -> i32 {
+        3_600_000
+    }
+    fn on_promise_rejection(&mut self, _vm: &mut Vm, _promise: ObjectId, _op: RejectionOp) {
+        self.rejections.set(self.rejections.get() + 1);
+    }
+    fn host_buffer_len(&mut self, _vm: &mut Vm, _h: HostHandle) -> Option<(u32, bool)> {
+        Some((12, false))
+    }
     fn now_ms(&self) -> f64 {
         self.now.set(self.now.get() + 1.0);
         self.now.get()
@@ -504,6 +515,34 @@ fn functions_import_relative_to_their_module_after_it_has_run() {
     drive(&mut rt, &mut r, &mut l, &mut host).expect("the import settles");
     let (_, dep) = r.vm.promise_state(pending).expect("promise");
     assert_eq!(get(&mut r.vm, dep, "value").as_i32(), Some(7));
+}
+
+#[test]
+fn module_code_reaches_every_hook_of_the_host() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let proto = r.vm.intrinsics.array_buffer_proto;
+    let buffer = crate::builtins::typed_array::view::alloc_external_buffer(
+        &mut r.vm,
+        HostHandle::new(1),
+        12,
+        0,
+        false,
+        false,
+        false,
+        proto,
+    );
+    let atom = r.vm.atoms.intern("shared");
+    r.vm.declare_global(atom, Value::from_object(buffer), true);
+    l.source(
+        "main",
+        "Promise.reject(1);
+         export const seen = [new Date(0).getTimezoneOffset(), shared.byteLength].join();",
+    );
+    let mut host = TestHost::new();
+    let ns = run_module(&mut rt, &mut r, &mut l, "main", None, &mut host).expect("module");
+    let seen = get(&mut r.vm, ns, "seen");
+    assert_eq!(as_text(&r.vm, seen), "-60,12");
+    assert_eq!(host.rejections.get(), 1);
 }
 
 #[test]

@@ -11,7 +11,7 @@ use crate::builtins::promise::Job;
 use crate::builtins::sval;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ObjHeader, ObjectKind, PromiseState, SlabClass};
-use crate::host::{HostHandle, HostHooks};
+use crate::host::{BufferViewSpec, HostHandle, HostHooks, RejectionOp};
 pub use crate::module::graph::ModuleId;
 use crate::module::graph::{
     BindingName, EvaluationError, ModuleGraph, ModuleHost, ModuleKey, ModuleLoader, ModuleRequest,
@@ -358,6 +358,22 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         host_is_array(vm: &mut Vm, h: HostHandle) -> Res<bool>;
         random_f64() -> f64;
         queue_microtask(vm: &mut Vm, job: Job) -> Option<()>;
+        host_buffer_len(vm: &mut Vm, h: HostHandle) -> Option<(u32, bool)>;
+        host_view_len(vm: &mut Vm, h: HostHandle, is_data_view: bool) -> Option<(u32, u32)>;
+        host_buffer_read(vm: &mut Vm, h: HostHandle, offset: u32, out: &mut [u8]) -> bool;
+        host_buffer_write(vm: &mut Vm, h: HostHandle, offset: u32, src: &[u8]) -> bool;
+        host_buffer_op(vm: &mut Vm, h: HostHandle, view: Option<BufferViewSpec>, method: &str, args: &[Value]) -> Option<Res<Value>>;
+        resolve_module(spec: &str, referrer: Option<&str>, mod_type: Option<&str>) -> Result<String, String>;
+        before_gc(vm: &mut Vm) -> ();
+        on_host_object_swept(h: HostHandle) -> ();
+        on_external_object_swept(h: HostHandle) -> ();
+        on_promise_rejection(vm: &mut Vm, promise: crate::value::ObjectId, op: RejectionOp) -> ();
+    }
+    fn local_tz_offset_ms(&self, utc_ms: f64) -> i32 {
+        match self.outer.as_deref() {
+            Some(o) => o.local_tz_offset_ms(utc_ms),
+            None => crate::DefaultHost.local_tz_offset_ms(utc_ms),
+        }
     }
     fn host_call_method(
         &mut self,
