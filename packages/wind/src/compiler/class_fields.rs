@@ -432,29 +432,22 @@ impl<'a> Compiler<'a> {
         body.max_regs = body.max_regs.max(scratch3 + 1);
         let load = hidden_field_load(scratch3 as u8, atom_idx);
         let insert = [
+            load[0],
+            load[1],
             encode_abx(Opcode::Mov, scratch1 as u8, scratch3),
             encode_abx(Opcode::Mov, scratch2 as u8, 0),
             encode_abc(Opcode::Call, scratch1 as u8, 0, 0),
         ];
         if empty_derived {
-            let prefix = [
-                load[0],
-                load[1],
-                encode_abx(Opcode::Ext, ExtOp::SuperConstruct as u8, 0),
-                0,
-                insert[0],
-                insert[1],
-                insert[2],
-            ];
-            prepend_code(body, &prefix, span);
+            prepend_code(body, &insert, span);
+            let super_call = encode_abx(Opcode::Ext, ExtOp::SuperConstruct as u8, 0);
+            prepend_code(body, &[super_call, 0], span);
             return Ok(());
         }
         if body.flags.has(ChunkFlags::DERIVED_CTOR) {
-            prepend_code(body, &load, span);
             return insert_fields_after_super(body, &insert, span);
         }
-        let prefix = [load[0], load[1], insert[0], insert[1], insert[2]];
-        prepend_code(body, &prefix, span);
+        prepend_code(body, &insert, span);
         Ok(())
     }
 
@@ -648,6 +641,16 @@ mod tests {
             [calls.join("/"), count, C.name, C.tag, a.n, b.n, d.enumerable, d.configurable].join()
         "#;
         assert_eq!(run(src), ",1,C,2,3,1,false,true");
+    }
+
+    #[test]
+    fn each_super_call_defines_the_fields_even_after_the_registers_were_reused() {
+        let src = "var n = 0; class A { constructor(o) { return o; } } \
+            class B extends A { f = ++n; constructor(a, b) { \
+                super(a); let x = [1, 2, 3].map((v) => v * 2); \
+                try { super(b); } catch (e) { x.push(e.name); } return { x }; } } \
+            var p = {}, q = {}; var r = new B(p, q); [p.f, q.f, n, r.x].join()";
+        assert_eq!(run(src), "1,,1,2,4,6,ReferenceError");
     }
 
     #[test]
