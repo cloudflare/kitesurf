@@ -829,7 +829,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
             }
         }
         for item in items {
-            if matches!(item, LineItem::TextRun { .. }) {
+            if matches!(item, LineItem::TextRun { .. }) && !item.is_newline() {
                 let generated = generated_text_for(ctx, frag, item, &mut last_generated);
                 if let Some(style) = resolve_text_run_style(ctx, generated, item) {
                     let effects = text_run_effects(ctx, items, line, item, generated);

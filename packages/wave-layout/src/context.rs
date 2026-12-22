@@ -458,6 +458,23 @@ impl ConstraintSpace {
             subgrid_gaps: None,
         }
     }
+    /// These constraints without those that only say where the box is. They do not change how its
+    /// text is laid out, and text in many places can share the rest.
+    pub(crate) fn without_position(&self) -> Self {
+        let paginates = self.fragmentainer_block_size.is_some();
+        Self {
+            fragmentainer_offset: if paginates {
+                self.fragmentainer_offset
+            } else {
+                0.0
+            },
+            top_strut: MarginStrut::default(),
+            abs_block_y: 0.0,
+            keep_inline_band: (f32::NEG_INFINITY, f32::INFINITY),
+            keep_inline_extent: None,
+            ..self.clone()
+        }
+    }
     fn write_common_constraints(&self, hasher: &mut Fnv1a) {
         hasher.write_f32(self.available.inline);
         hasher.write_f32(self.available.block);
@@ -539,6 +556,7 @@ impl ConstraintSpace {
         hasher.write_f32(self.keep_inline_band.1);
         self.write_keep_extent(&mut hasher);
         hasher.write_bool(self.definite_block);
+        hasher.write_bool(self.top_strut.ignores_quirky);
         hasher.write_option_f32(self.used_inline);
         hasher.write_option_f32(self.used_block);
         self.write_border_override(&mut hasher);
