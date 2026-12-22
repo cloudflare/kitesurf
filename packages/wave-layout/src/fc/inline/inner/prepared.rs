@@ -706,79 +706,19 @@ fn mix(hash: &mut u64, value: u64) {
 
 fn style_hash(style: &BoxStyle) -> u64 {
     let mut hash = 0u64;
-    mix(&mut hash, style.display as u8 as u64);
-    mix(&mut hash, style.position as u8 as u64);
-    mix(&mut hash, style.float as u8 as u64);
-    mix(&mut hash, style.clear as u8 as u64);
-    mix(&mut hash, style.box_sizing as u8 as u64);
-    mix(&mut hash, style.writing_mode as u8 as u64);
-    mix(&mut hash, style.text_orientation as u8 as u64);
-    mix(&mut hash, style.direction as u8 as u64);
-    mix(&mut hash, style.overflow_x as u8 as u64);
-    mix(&mut hash, style.overflow_y as u8 as u64);
-    mix(&mut hash, style.text_align as u8 as u64);
-    mix(&mut hash, style.flex_direction as u8 as u64);
-    mix(&mut hash, style.flex_wrap as u8 as u64);
-    mix(&mut hash, style.table_layout as u8 as u64);
-    mix(&mut hash, style.border_collapse as u8 as u64);
-    mix(&mut hash, style.caption_side as u8 as u64);
-    mix(&mut hash, style.list_style_type as u8 as u64);
-    mix(&mut hash, style.break_before as u8 as u64);
-    mix(&mut hash, style.break_after as u8 as u64);
-    mix(&mut hash, style.break_inside as u8 as u64);
-    mix(&mut hash, style.flags as u64);
     mix(&mut hash, style.font_size.to_bits() as u64);
+    mix(&mut hash, style.font_weight.to_bits() as u64);
     mix(
         &mut hash,
         style
             .line_height
             .map_or(u32::MAX as u64, |value| value.to_bits() as u64),
     );
-    mix(&mut hash, style.font_weight.to_bits() as u64);
-    mix(&mut hash, style.font_stretch.to_bits() as u64);
-    mix(&mut hash, style.opacity.to_bits() as u64);
-    mix(&mut hash, style.order as u32 as u64);
-    mix(&mut hash, style.flex_grow.to_bits() as u64);
-    mix(&mut hash, style.flex_shrink.to_bits() as u64);
+    mix(&mut hash, style.display as u8 as u64);
+    mix(&mut hash, style.position as u8 as u64);
+    mix(&mut hash, style.writing_mode as u8 as u64);
+    mix(&mut hash, style.flags as u64);
     mix(&mut hash, style.letter_spacing.to_bits() as u64);
-    mix(&mut hash, style.word_spacing.to_bits() as u64);
-    mix(&mut hash, style.tab_size.to_bits() as u64);
-    mix(&mut hash, style.orphans as u64);
-    mix(&mut hash, style.widows as u64);
-    mix(
-        &mut hash,
-        style
-            .line_clamp
-            .map_or(u32::MAX as u64, |value| value as u64),
-    );
-    mix(
-        &mut hash,
-        style
-            .aspect_ratio
-            .map_or(u32::MAX as u64, |value| value.to_bits() as u64),
-    );
-    mix(
-        &mut hash,
-        style
-            .z_index
-            .map_or(u32::MAX as u64, |value| value as u32 as u64),
-    );
-    for value in style.border {
-        mix(&mut hash, value.to_bits() as u64);
-    }
-    mix(&mut hash, style.border_spacing.0.to_bits() as u64);
-    mix(&mut hash, style.border_spacing.1.to_bits() as u64);
-    let bools = (style.font_kerning as u64)
-        | ((style.font_ligatures as u64) << 1)
-        | ((style.tab_size_is_length as u64) << 2)
-        | ((style.visibility_hidden as u64) << 3)
-        | ((style.pointer_events_none as u64) << 4)
-        | ((style.list_style_inside as u64) << 5)
-        | ((style.ruby_under as u64) << 6)
-        | ((style.ruby_align_start as u64) << 7)
-        | ((style.grid_auto_flow_column as u64) << 8)
-        | ((style.grid_auto_flow_dense as u64) << 9);
-    mix(&mut hash, bools);
     hash
 }
 
@@ -791,15 +731,39 @@ fn styles_hash(styles: &[BoxStyle]) -> u64 {
     hash
 }
 
+struct StyleSlot {
+    list: Box<[BoxStyle]>,
+    uses: u32,
+    hash: u64,
+}
+
 #[derive(Default)]
 struct Store {
     contents: FxHashMap<BoxId, Content>,
-    styles: Vec<Box<[BoxStyle]>>,
+    styles: Vec<Option<StyleSlot>>,
     style_buckets: FxHashMap<u64, Vec<u32>>,
+    free_styles: Vec<u32>,
     bytes: usize,
 }
 
 impl Store {
+    fn style_added_bytes(&self, styles: &[BoxStyle]) -> usize {
+        if styles.is_empty() {
+            return 0;
+        }
+        let hash = styles_hash(styles);
+        if let Some(ids) = self.style_buckets.get(&hash) {
+            for &id in ids {
+                if let Some(slot) = &self.styles[(id - 1) as usize] {
+                    if slot.list.as_ref() == styles {
+                        return 0;
+                    }
+                }
+            }
+        }
+        std::mem::size_of_val(styles)
+    }
+
     fn intern_styles(&mut self, styles: &[BoxStyle]) -> u32 {
         if styles.is_empty() {
             return 0;
@@ -807,25 +771,75 @@ impl Store {
         let hash = styles_hash(styles);
         if let Some(ids) = self.style_buckets.get(&hash) {
             for &id in ids {
-                if self.styles[(id - 1) as usize].as_ref() == styles {
-                    return id;
+                if let Some(slot) = &mut self.styles[(id - 1) as usize] {
+                    if slot.list.as_ref() == styles {
+                        slot.uses += 1;
+                        return id;
+                    }
                 }
             }
         }
-        let id = (self.styles.len() + 1) as u32;
         let boxed: Box<[BoxStyle]> = styles.into();
-        self.bytes += boxed.len() * size_of::<BoxStyle>();
-        self.styles.push(boxed);
+        self.bytes += std::mem::size_of_val(boxed.as_ref());
+        let id = if let Some(id) = self.free_styles.pop() {
+            self.styles[(id - 1) as usize] = Some(StyleSlot {
+                list: boxed,
+                uses: 1,
+                hash,
+            });
+            id
+        } else {
+            self.styles.push(Some(StyleSlot {
+                list: boxed,
+                uses: 1,
+                hash,
+            }));
+            self.styles.len() as u32
+        };
         self.style_buckets.entry(hash).or_default().push(id);
         id
     }
 
+    fn release_styles(&mut self, id: u32) {
+        if id == 0 {
+            return;
+        }
+        let index = (id - 1) as usize;
+        let Some(slot) = self.styles[index].as_mut() else {
+            return;
+        };
+        debug_assert!(slot.uses > 0);
+        slot.uses -= 1;
+        if slot.uses > 0 {
+            return;
+        }
+        let Some(slot) = self.styles[index].take() else {
+            return;
+        };
+        let released = std::mem::size_of_val(slot.list.as_ref());
+        debug_assert!(self.bytes >= released);
+        self.bytes -= released;
+        let mut empty = false;
+        if let Some(ids) = self.style_buckets.get_mut(&slot.hash) {
+            if let Some(at) = ids.iter().position(|&other| other == id) {
+                ids.swap_remove(at);
+            }
+            empty = ids.is_empty();
+        }
+        if empty {
+            self.style_buckets.remove(&slot.hash);
+        }
+        self.free_styles.push(id);
+    }
+
     fn styles_of(&self, id: u32) -> &[BoxStyle] {
         if id == 0 {
-            &[]
-        } else {
-            &self.styles[(id - 1) as usize]
+            return &[];
         }
+        self.styles
+            .get((id - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+            .map_or(&[], |slot| slot.list.as_ref())
     }
 
     fn insert(&mut self, root: BoxId, mut content: Content, styles: &[BoxStyle]) {
@@ -833,13 +847,27 @@ impl Store {
         self.bytes += content.bytes();
         if let Some(old) = self.contents.insert(root, content) {
             self.bytes -= old.bytes();
+            self.release_styles(old.styles);
         }
+        debug_assert_eq!(self.bytes, self.held_bytes());
     }
 
     fn remove(&mut self, root: BoxId) {
         if let Some(old) = self.contents.remove(&root) {
             self.bytes -= old.bytes();
+            self.release_styles(old.styles);
         }
+        debug_assert_eq!(self.bytes, self.held_bytes());
+    }
+
+    fn held_bytes(&self) -> usize {
+        self.contents.values().map(Content::bytes).sum::<usize>()
+            + self
+                .styles
+                .iter()
+                .flatten()
+                .map(|slot| std::mem::size_of_val(slot.list.as_ref()))
+                .sum::<usize>()
     }
 }
 
@@ -917,7 +945,7 @@ impl PreparedInlines {
         can_outlive_pass: bool,
     ) {
         self.kept.remove(root);
-        let style_bytes = std::mem::size_of_val(styles);
+        let style_bytes = self.kept.style_added_bytes(styles);
         if can_outlive_pass && self.kept.bytes + content.bytes() + style_bytes <= MAX_KEPT_BYTES {
             self.recent.remove(root);
             self.kept.insert(root, content, styles);
