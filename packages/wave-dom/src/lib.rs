@@ -5221,7 +5221,7 @@ impl Document {
             self.trim_style_text(node);
             return;
         }
-        let SheetSource { css, media, base } = source;
+        let linked_rules::SheetSource { css, media, base } = source;
         // An edit leaves a linked sheet what it was: disabled or not, and in the document's list
         // even if the link is in a shadow tree.
         let linked = self.linked_sheet(node);
