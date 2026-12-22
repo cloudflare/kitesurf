@@ -100,6 +100,7 @@ All plumbing git invocations run with `GIT_CONFIG_GLOBAL=/dev/null` /
 | `wasm-bindgen-macro-support` | `0.2.130`      | `wasm-bindgen/wasm-bindgen`, path `crates/macro-support/` | registry tarball |
 | `wasm-bindgen-cli-support`   | `0.2.130`      | `wasm-bindgen/wasm-bindgen`, path `crates/cli-support/`   | registry tarball |
 | `js-sys`                     | `0.3.107`      | `wasm-bindgen/wasm-bindgen`, path `crates/js-sys/`        | registry tarball |
+| `icu_segmenter`              | `2.4.0`        | `unicode-org/icu4x`, path `components/segmenter/`         | registry tarball |
 
 fontique is no longer patched: 0.12 offers every face with the best match's
 attributes, which is what our unicode-range-subset patch did. anyrender_svg is

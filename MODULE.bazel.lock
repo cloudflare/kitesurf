@@ -303,9 +303,9 @@
     "//bazel/rust:crates.bzl%cargo_workspaces": {
       "general": {
         "bzlTransitiveDigest": "BYfR5sve+NPu+jyKNHFH2VLCH5jr8ww/c7Wh++nSsKU=",
-        "usagesDigest": "Bm5/OBkvix2bFzZThFy98KYGZ6d8qWVzCT046VmVPbE=",
+        "usagesDigest": "6ZA5cDgAF2jdkO0EiNMcqwyPs1KJ+iMDauwfhqHxrzQ=",
         "recordedInputs": [
-          "FILE:@@//Cargo.toml f12a440e694957e8ed03708fadf4e155aebb5c534c0cfc67a207de3ddbd383a6"
+          "FILE:@@//Cargo.toml 51f74236cfb4149a6d42545dceecdeea09c0987cc2c7a367ed8f3910a82e1387"
         ],
         "generatedRepoSpecs": {
           "patched_vello_cpu-0.5.0": {
@@ -470,6 +470,15 @@
               "patches_marker": "@@//scripts:patches/README.md"
             }
           },
+          "patched_icu_segmenter-2.4.0": {
+            "repoRuleId": "@@//bazel/rust:crates.bzl%_patched_crate",
+            "attributes": {
+              "crate": "icu_segmenter",
+              "version": "2.4.0",
+              "sha256": "61b195dc605f81aa181bec9b3bd14e26cc71b903e4644f6af578ca9772c7a710",
+              "patches_marker": "@@//scripts:patches/README.md"
+            }
+          },
           "patched_wasm-bindgen-0.2.130": {
             "repoRuleId": "@@//bazel/rust:crates.bzl%_patched_crate",
             "attributes": {
@@ -554,6 +563,7 @@
                 "jpeg-encoder-0.7.0": "@@+cargo_workspaces+patched_jpeg-encoder-0.7.0//:BUILD.bazel",
                 "html5ever-0.40.1": "@@+cargo_workspaces+patched_html5ever-0.40.1//:BUILD.bazel",
                 "cssparser-0.38.0": "@@+cargo_workspaces+patched_cssparser-0.38.0//:BUILD.bazel",
+                "icu_segmenter-2.4.0": "@@+cargo_workspaces+patched_icu_segmenter-2.4.0//:BUILD.bazel",
                 "wasm-bindgen-0.2.130": "@@+cargo_workspaces+patched_wasm-bindgen-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-macro-support-0.2.130": "@@+cargo_workspaces+patched_wasm-bindgen-macro-support-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-cli-support-0.2.130": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
@@ -592,6 +602,7 @@
                 "jpeg-encoder": "jpeg-encoder-0.7.0",
                 "html5ever": "html5ever-0.40.1",
                 "cssparser": "cssparser-0.38.0",
+                "icu_segmenter": "icu_segmenter-2.4.0",
                 "wasm-bindgen": "wasm-bindgen-0.2.130",
                 "wasm-bindgen-macro-support": "wasm-bindgen-macro-support-0.2.130",
                 "wasm-bindgen-cli-support": "wasm-bindgen-cli-support-0.2.130",
@@ -616,6 +627,7 @@
                 "jpeg-encoder": "@@+cargo_workspaces+patched_jpeg-encoder-0.7.0//:BUILD.bazel",
                 "html5ever": "@@+cargo_workspaces+patched_html5ever-0.40.1//:BUILD.bazel",
                 "cssparser": "@@+cargo_workspaces+patched_cssparser-0.38.0//:BUILD.bazel",
+                "icu_segmenter": "@@+cargo_workspaces+patched_icu_segmenter-2.4.0//:BUILD.bazel",
                 "wasm-bindgen": "@@+cargo_workspaces+patched_wasm-bindgen-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-macro-support": "@@+cargo_workspaces+patched_wasm-bindgen-macro-support-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-cli-support": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
@@ -633,6 +645,7 @@
                 "boa_string-0.22.0": "30bf86c2bcff5bf2547acbfc516c5d3108ca527cb131511d749bf6fbef762c0e",
                 "cssparser-0.38.0": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
                 "html5ever-0.40.1": "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
+                "icu_segmenter-2.4.0": "61b195dc605f81aa181bec9b3bd14e26cc71b903e4644f6af578ca9772c7a710",
                 "jpeg-encoder-0.7.0": "0b0b36cbb4e6704f12f5b5d7b01dac593982c6550859ebd5a66fb15c9ea27fd5",
                 "ratatui-image-8.1.1": "3ecc67e9f7d0ac69e0f712f58b1a9d5a04d8daeeb3628f4d6b67580abb88b7cb",
                 "selectors-0.43.0": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
@@ -675,6 +688,7 @@
                 "jpeg-encoder": "jpeg-encoder-0.7.0",
                 "html5ever": "html5ever-0.40.1",
                 "cssparser": "cssparser-0.38.0",
+                "icu_segmenter": "icu_segmenter-2.4.0",
                 "wasm-bindgen": "wasm-bindgen-0.2.130",
                 "wasm-bindgen-macro-support": "wasm-bindgen-macro-support-0.2.130",
                 "wasm-bindgen-cli-support": "wasm-bindgen-cli-support-0.2.130",
@@ -699,6 +713,7 @@
                 "jpeg-encoder": "@@+cargo_workspaces+patched_jpeg-encoder-0.7.0//:BUILD.bazel",
                 "html5ever": "@@+cargo_workspaces+patched_html5ever-0.40.1//:BUILD.bazel",
                 "cssparser": "@@+cargo_workspaces+patched_cssparser-0.38.0//:BUILD.bazel",
+                "icu_segmenter": "@@+cargo_workspaces+patched_icu_segmenter-2.4.0//:BUILD.bazel",
                 "wasm-bindgen": "@@+cargo_workspaces+patched_wasm-bindgen-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-macro-support": "@@+cargo_workspaces+patched_wasm-bindgen-macro-support-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-cli-support": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
@@ -716,6 +731,7 @@
                 "boa_string-0.22.0": "30bf86c2bcff5bf2547acbfc516c5d3108ca527cb131511d749bf6fbef762c0e",
                 "cssparser-0.38.0": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
                 "html5ever-0.40.1": "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
+                "icu_segmenter-2.4.0": "61b195dc605f81aa181bec9b3bd14e26cc71b903e4644f6af578ca9772c7a710",
                 "jpeg-encoder-0.7.0": "0b0b36cbb4e6704f12f5b5d7b01dac593982c6550859ebd5a66fb15c9ea27fd5",
                 "ratatui-image-8.1.1": "3ecc67e9f7d0ac69e0f712f58b1a9d5a04d8daeeb3628f4d6b67580abb88b7cb",
                 "selectors-0.43.0": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
@@ -758,6 +774,7 @@
                 "jpeg-encoder": "jpeg-encoder-0.7.0",
                 "html5ever": "html5ever-0.40.1",
                 "cssparser": "cssparser-0.38.0",
+                "icu_segmenter": "icu_segmenter-2.4.0",
                 "wasm-bindgen": "wasm-bindgen-0.2.130",
                 "wasm-bindgen-macro-support": "wasm-bindgen-macro-support-0.2.130",
                 "wasm-bindgen-cli-support": "wasm-bindgen-cli-support-0.2.130",
@@ -782,6 +799,7 @@
                 "jpeg-encoder": "@@+cargo_workspaces+patched_jpeg-encoder-0.7.0//:BUILD.bazel",
                 "html5ever": "@@+cargo_workspaces+patched_html5ever-0.40.1//:BUILD.bazel",
                 "cssparser": "@@+cargo_workspaces+patched_cssparser-0.38.0//:BUILD.bazel",
+                "icu_segmenter": "@@+cargo_workspaces+patched_icu_segmenter-2.4.0//:BUILD.bazel",
                 "wasm-bindgen": "@@+cargo_workspaces+patched_wasm-bindgen-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-macro-support": "@@+cargo_workspaces+patched_wasm-bindgen-macro-support-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-cli-support": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
@@ -799,6 +817,7 @@
                 "boa_string-0.22.0": "30bf86c2bcff5bf2547acbfc516c5d3108ca527cb131511d749bf6fbef762c0e",
                 "cssparser-0.38.0": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
                 "html5ever-0.40.1": "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
+                "icu_segmenter-2.4.0": "61b195dc605f81aa181bec9b3bd14e26cc71b903e4644f6af578ca9772c7a710",
                 "jpeg-encoder-0.7.0": "0b0b36cbb4e6704f12f5b5d7b01dac593982c6550859ebd5a66fb15c9ea27fd5",
                 "ratatui-image-8.1.1": "3ecc67e9f7d0ac69e0f712f58b1a9d5a04d8daeeb3628f4d6b67580abb88b7cb",
                 "selectors-0.43.0": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
@@ -841,6 +860,7 @@
                 "jpeg-encoder": "jpeg-encoder-0.7.0",
                 "html5ever": "html5ever-0.40.1",
                 "cssparser": "cssparser-0.38.0",
+                "icu_segmenter": "icu_segmenter-2.4.0",
                 "wasm-bindgen": "wasm-bindgen-0.2.130",
                 "wasm-bindgen-macro-support": "wasm-bindgen-macro-support-0.2.130",
                 "wasm-bindgen-cli-support": "wasm-bindgen-cli-support-0.2.130",
@@ -865,6 +885,7 @@
                 "jpeg-encoder": "@@+cargo_workspaces+patched_jpeg-encoder-0.7.0//:BUILD.bazel",
                 "html5ever": "@@+cargo_workspaces+patched_html5ever-0.40.1//:BUILD.bazel",
                 "cssparser": "@@+cargo_workspaces+patched_cssparser-0.38.0//:BUILD.bazel",
+                "icu_segmenter": "@@+cargo_workspaces+patched_icu_segmenter-2.4.0//:BUILD.bazel",
                 "wasm-bindgen": "@@+cargo_workspaces+patched_wasm-bindgen-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-macro-support": "@@+cargo_workspaces+patched_wasm-bindgen-macro-support-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-cli-support": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
@@ -882,6 +903,7 @@
                 "boa_string-0.22.0": "30bf86c2bcff5bf2547acbfc516c5d3108ca527cb131511d749bf6fbef762c0e",
                 "cssparser-0.38.0": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
                 "html5ever-0.40.1": "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
+                "icu_segmenter-2.4.0": "61b195dc605f81aa181bec9b3bd14e26cc71b903e4644f6af578ca9772c7a710",
                 "jpeg-encoder-0.7.0": "0b0b36cbb4e6704f12f5b5d7b01dac593982c6550859ebd5a66fb15c9ea27fd5",
                 "ratatui-image-8.1.1": "3ecc67e9f7d0ac69e0f712f58b1a9d5a04d8daeeb3628f4d6b67580abb88b7cb",
                 "selectors-0.43.0": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
@@ -1236,18 +1258,18 @@
           "REPO_MAPPING:rules_rust+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock ff042412dc7d5560760057f920fcf2e1b72ae1997fb4f8ef4559db93f0c0104a",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 1782feea3820b29fc5da4193549cdaeee5dc2bcb119938cd6f77366c95972695",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json ea98731c41087cce58851bd75f9fd68c5b464f18df7e134b612dd0476ed56403",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock f7b942afc0777f8cf0ad20cfb16ec5fbc97c5612dd0219c31497c8aef4f8fe32",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml b5e9638070edb8c8ef05160ed605d45e4ecb957529720bb4a32470eb9031a201",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json ea98731c41087cce58851bd75f9fd68c5b464f18df7e134b612dd0476ed56403",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock fcde62a66f3ba1b58c2769f65dcf0c4347dca88086308a60cf81f78339d70bc6",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 113fc90f088142eeafd7ca877be25cbdfc8163538d383a2d8a3c39a4ff31b641",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json ea98731c41087cce58851bd75f9fd68c5b464f18df7e134b612dd0476ed56403",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.lock 8d7c08c3f4e3c99d795d7b636c22bb8c071f08a253f8ad2f7e1df5aa71feed0d",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml e3967865e514e9dc8f56478a8ccdc90c90f751b28159674a1e6659b210a029d5",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json ea98731c41087cce58851bd75f9fd68c5b464f18df7e134b612dd0476ed56403",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 00431cd1ecf38339ff96cc439588c2d3c64aa99fcfc6fc5eb13ca0dba2b2e968",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml df488501da891d51c63425699fc6273d88408eb55f1cb1af5e63ce6855a4ffa9",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 594d9e67141c2afce46c22af4286f92f3f5e21345d0ce3efdaa1231a84d7c891",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 6770d66d6c8bf90b5a795825810b0dead7e7b1cb015d83e1cf015b0fb666e663",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml d2a7b3e5daa7daaba2a832056c3fde9e98ce59e443f5122cdf201b3dda8e7414",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 594d9e67141c2afce46c22af4286f92f3f5e21345d0ce3efdaa1231a84d7c891",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock 43383a4f96176ff53fb001409714432f0c9135b2b882c6a5828fb1c1d8cea56e",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 1c6e8417408636fc0456af3fe43c8d7337d865591ecf5294b75512f708d31651",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 594d9e67141c2afce46c22af4286f92f3f5e21345d0ce3efdaa1231a84d7c891",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.lock 5a4e36fa078bf5950b11540e62e6e73e58706156ba23b1442e8d9513eb3a9d78",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml d1c3f6855bd846f50ec79dca0c6b052869f0b0256e50d26fd5dea7c7362faafc",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json 594d9e67141c2afce46c22af4286f92f3f5e21345d0ce3efdaa1231a84d7c891",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -3194,6 +3216,15 @@
           "crates__icu_segmenter-2.4.0": {
             "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
             "attributes": {
+              "patch_args": [
+                "-p1"
+              ],
+              "patches": [
+                "@@//scripts:patches/icu_segmenter-2.4.0/0001-Precompute-input-products-per-dictionary-id.patch",
+                "@@//scripts:patches/icu_segmenter-2.4.0/0002-Reuse-one-scratch-matrix-per-run.patch",
+                "@@//scripts:patches/icu_segmenter-2.4.0/0003-Vectorize-dot-products-with-two-f32x4-accumulators.patch",
+                "@@//scripts:patches/icu_segmenter-2.4.0/0004-Memoize-complex-run-breaks-by-model-and-run-bytes.patch"
+              ],
               "remote_patch_strip": 1,
               "sha256": "61b195dc605f81aa181bec9b3bd14e26cc71b903e4644f6af578ca9772c7a710",
               "type": "tar.gz",
@@ -5096,7 +5127,8 @@
                 "@@//scripts:patches/stylo-0.25.0/0056-Raise-only-the-used-size-of-a-font-relative-to-a-key.patch",
                 "@@//scripts:patches/stylo-0.25.0/0057-Drop-the-reversed-function-from-counter-reset-parsin.patch",
                 "@@//scripts:patches/stylo-0.25.0/0058-Parse-column-height-in-the-columns-shorthand.patch",
-                "@@//scripts:patches/stylo-0.25.0/0059-Expose-the-extra-rules-of-one-cascade-data.patch"
+                "@@//scripts:patches/stylo-0.25.0/0059-Expose-the-extra-rules-of-one-cascade-data.patch",
+                "@@//scripts:patches/stylo-0.25.0/0059-Skip-the-cascade-for-before-and-after-without-conten.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3",

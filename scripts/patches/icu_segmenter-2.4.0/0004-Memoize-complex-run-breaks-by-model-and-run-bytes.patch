@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 20:42:02 +0000
+Subject: [PATCH] Memoize complex run breaks by model and run bytes
+
+Repeated runs of the same script and bytes recomputed the whole LSTM pass. Cache their break offsets in a global table keyed by model and exact run bytes, for runs up to 128 bytes, clearing all entries when the table reaches 512 entries or 128 kB. Values depend only on the immutable model data and the bytes, so there is nothing to invalidate.
+---
+ src/complex/lstm/mod.rs  | 93 ++++++++++++++++++++++++++++++++++++++++
+ src/complex/mod.rs       | 10 ++++-
+ src/rule_segmenter_v1.rs | 38 +++++++++++++++-
+ 3 files changed, 138 insertions(+), 3 deletions(-)
+
+diff --git a/src/complex/lstm/mod.rs b/src/complex/lstm/mod.rs
+index 3d741ce..b7f8615 100644
+--- a/src/complex/lstm/mod.rs
++++ b/src/complex/lstm/mod.rs
+@@ -9,6 +9,7 @@ use crate::scaffold::{PotentiallyIllFormedUtf8, RuleBreakType, Utf8, Utf16};
+ use alloc::boxed::Box;
+ use alloc::vec::Vec;
+ use potential_utf::PotentialUtf8;
++use std::collections::HashMap;
+ use std::sync::{Mutex, OnceLock};
+ use utf8_iter::{Utf8CharIndices, Utf8Chars};
+ use zerovec::ZeroSlice;
+@@ -129,6 +130,98 @@ fn model_pre_for(key: ModelKey) -> &'static ModelPre {
+     leaked
+ }
+
++const MEMO_MAX_KEY: usize = 128;
++const MEMO_MAX_ENTRIES: usize = 512;
++const MEMO_MAX_BYTES: usize = 128 * 1024;
++const MEMO_ENTRY_OVERHEAD: usize = 64;
++
++struct MemoEntry {
++    offsets: Vec<usize>,
++}
++
++struct ModelMemo {
++    entries: HashMap<Vec<u8>, MemoEntry>,
++}
++
++struct RunMemo {
++    models: HashMap<ModelKey, ModelMemo>,
++    entries: usize,
++    bytes: usize,
++}
++
++static RUN_MEMO: OnceLock<Mutex<RunMemo>> = OnceLock::new();
++
++fn run_memo() -> &'static Mutex<RunMemo> {
++    RUN_MEMO.get_or_init(|| {
++        Mutex::new(RunMemo {
++            models: HashMap::new(),
++            entries: 0,
++            bytes: 0,
++        })
++    })
++}
++
++pub(crate) fn memo_extend(
++    model: ModelKey,
++    run: &[u8],
++    offset: usize,
++    out: &mut Vec<usize>,
++) -> bool {
++    if run.len() > MEMO_MAX_KEY {
++        return false;
++    }
++    let guard = match run_memo().lock() {
++        Ok(guard) => guard,
++        Err(poisoned) => poisoned.into_inner(),
++    };
++    let Some(model_memo) = guard.models.get(&model) else {
++        return false;
++    };
++    let Some(entry) = model_memo.entries.get(run) else {
++        return false;
++    };
++    out.extend(entry.offsets.iter().map(|&break_offset| break_offset + offset));
++    true
++}
++
++pub(crate) fn memo_insert(model: ModelKey, run: &[u8], breaks: &[usize], offset: usize) {
++    if run.len() > MEMO_MAX_KEY {
++        return;
++    }
++    let offsets: Vec<usize> = breaks
++        .iter()
++        .map(|&break_offset| break_offset - offset)
++        .collect();
++    let key = run.to_vec();
++    let size = key.len() + offsets.len() * size_of::<usize>() + MEMO_ENTRY_OVERHEAD;
++    if size > MEMO_MAX_BYTES {
++        return;
++    }
++    let mut guard = match run_memo().lock() {
++        Ok(guard) => guard,
++        Err(poisoned) => poisoned.into_inner(),
++    };
++    if guard.entries >= MEMO_MAX_ENTRIES || guard.bytes.saturating_add(size) > MEMO_MAX_BYTES {
++        guard.models.clear();
++        guard.entries = 0;
++        guard.bytes = 0;
++    }
++    {
++        let model_memo = guard
++            .models
++            .entry(model)
++            .or_insert_with(|| ModelMemo {
++                entries: HashMap::new(),
++            });
++        if model_memo.entries.contains_key(key.as_slice()) {
++            return;
++        }
++        model_memo.entries.insert(key, MemoEntry { offsets });
++    }
++    guard.entries += 1;
++    guard.bytes += size;
++}
++
+ // A word break iterator using LSTM model. Input string have to be same complex script.
+ #[derive(Debug)]
+ pub(super) struct LstmSegmenterIterator<'data, 's, R: RuleBreakType> {
+diff --git a/src/complex/mod.rs b/src/complex/mod.rs
+index 585409d..c43ad96 100644
+--- a/src/complex/mod.rs
++++ b/src/complex/mod.rs
+@@ -13,7 +13,7 @@ use dictionary::*;
+ #[cfg(feature = "lstm")]
+ mod lstm;
+ #[cfg(feature = "lstm")]
+-use lstm::*;
++pub(crate) use lstm::*;
+
+ #[derive(Debug)]
+ pub struct ComplexIterator<'data, 's, R: RuleBreakType>(ComplexIteratorInner<'data, 's, R>, usize);
+@@ -54,6 +54,14 @@ pub enum ComplexPayloadBorrowed<'data> {
+ }
+
+ impl<'data> ComplexPayloadBorrowed<'data> {
++    #[cfg(feature = "lstm")]
++    pub(crate) fn model_key(&self) -> Option<ModelKey> {
++        match self {
++            Self::Lstm(lstm) => Some(ModelKey::new(lstm)),
++            _ => None,
++        }
++    }
++
+     pub(crate) fn segment_str<'s>(
+         self,
+         input: &'s str,
+diff --git a/src/rule_segmenter_v1.rs b/src/rule_segmenter_v1.rs
+index 2edb6fb..c023fe1 100644
+--- a/src/rule_segmenter_v1.rs
++++ b/src/rule_segmenter_v1.rs
+@@ -2,6 +2,8 @@
+ // called LICENSE at the top level of the ICU4X source tree
+ // (online at: https://github.com/unicode-org/icu4x/blob/main/LICENSE ).
+
++#[cfg(feature = "lstm")]
++use crate::complex::{memo_extend, memo_insert};
+ use crate::complex::ComplexPayloadsBorrowed;
+ use crate::provider::*;
+ use crate::scaffold::{PotentiallyIllFormedUtf8, RuleBreakType, Utf8, Utf16};
+@@ -56,7 +58,23 @@ impl ComplexRunSegmenter for Utf8 {
+         let mut offset = 0;
+         for (slice, complex_script) in ComplexScriptIterator(input) {
+             match complex.select(complex_script) {
+-                Some(d) => result.extend(d.segment_str(slice, complex.grapheme, offset)),
++                Some(d) => {
++                    #[cfg(feature = "lstm")]
++                    if let Some(model) = d.model_key() {
++                        if memo_extend(model, slice.as_bytes(), offset, &mut result) {
++                            offset += slice.len();
++                            continue;
++                        }
++                        let start = result.len();
++                        result.extend(d.segment_str(slice, complex.grapheme, offset));
++                        if let Some(added) = result.get(start..) {
++                            memo_insert(model, slice.as_bytes(), added, offset);
++                        }
++                        offset += slice.len();
++                        continue;
++                    }
++                    result.extend(d.segment_str(slice, complex.grapheme, offset));
++                }
+                 None => result.push(offset + slice.len()),
+             }
+             offset += slice.len();
+@@ -78,7 +96,23 @@ impl ComplexRunSegmenter for PotentiallyIllFormedUtf8 {
+         let mut offset = 0;
+         for (slice, complex_script) in ComplexScriptIteratorUtf8(input) {
+             match complex.select(complex_script) {
+-                Some(d) => result.extend(d.segment_utf8(slice, complex.grapheme, offset)),
++                Some(d) => {
++                    #[cfg(feature = "lstm")]
++                    if let Some(model) = d.model_key() {
++                        if memo_extend(model, slice, offset, &mut result) {
++                            offset += slice.len();
++                            continue;
++                        }
++                        let start = result.len();
++                        result.extend(d.segment_utf8(slice, complex.grapheme, offset));
++                        if let Some(added) = result.get(start..) {
++                            memo_insert(model, slice, added, offset);
++                        }
++                        offset += slice.len();
++                        continue;
++                    }
++                    result.extend(d.segment_utf8(slice, complex.grapheme, offset));
++                }
+                 None => result.push(offset + slice.len()),
+             }
+             offset += slice.len();
