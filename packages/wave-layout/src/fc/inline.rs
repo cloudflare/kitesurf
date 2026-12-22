@@ -505,7 +505,6 @@ struct PlanInput<'a> {
     inline: f32,
     block_origin: f32,
     exclusion_inline_origin: f32,
-    exclusion_container_inline: f32,
     indent: f32,
     strut_height: f32,
     first_line_style: Option<&'a BoxStyle>,
@@ -882,7 +881,6 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 inline,
                 block_origin: 0.0,
                 exclusion_inline_origin: 0.0,
-                exclusion_container_inline: inline,
                 indent,
                 strut_height,
                 first_line_style: None,
@@ -1075,7 +1073,6 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     });
     let exclusion_block_origin = if establishes_bfc { 0.0 } else { space.fragmentainer_offset + edges.logical.block_start };
     let exclusion_inline_origin = if establishes_bfc { 0.0 } else { space.bfc_inline_offset + edges.logical.inline_start };
-    let exclusion_container_inline = if establishes_bfc { inline } else if space.bfc_container_inline > 0.0 { space.bfc_container_inline } else { inline };
     let mut cleared_block = make_plans(
         PlanInput {
             items: &s.items,
@@ -1085,7 +1082,6 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             inline,
             block_origin: exclusion_block_origin,
             exclusion_inline_origin,
-            exclusion_container_inline,
             indent,
             strut_height,
             first_line_style: first_line_style.as_ref(),
@@ -1132,9 +1128,10 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let size = LogicalSize { inline: border_inline, block: border_block }.to_physical(mode);
     style.resolve_deferred_transform(size.width, size.height);
     let container = PhysicalSize { width: size.width, height: size.height };
-    let container_bfc = exclusion_container_inline.max(inline);
-    let float_band = exclusions.available_band(exclusion_block_origin, border_block, container_bfc);
-    let has_float_exclusion = float_band.0 > FIT_SLACK || float_band.1 < container_bfc - FIT_SLACK;
+    let context_inline = if establishes_bfc { inline } else { space.bfc_container_inline };
+    let reach = (exclusion_inline_origin.min(0.0), context_inline.max(exclusion_inline_origin + inline));
+    let float_band = exclusions.available_band(exclusion_block_origin, border_block, reach);
+    let has_float_exclusion = float_band.0 > reach.0 + FIT_SLACK || float_band.1 < reach.1 - FIT_SLACK;
     // A floated letter stays shaped wherever it is, as the text beside its exclusion does.
     // Reshaping either one alone would lose the width that the float shrank to.
     let is_floated_letter = s.text_pieces.iter().any(|piece| piece.letter_box == Some(box_id));
@@ -3280,27 +3277,27 @@ fn float_contribution(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpac
     let min = sizes.min_content.max(0.0);
     IntrinsicSizes { min_content: min + outer, max_content: sizes.max_content.max(min) + outer }
 }
-pub(super) fn local_band(bfc: (f32, f32), origin: f32, inline: f32) -> (f32, f32) {
-    let start = (bfc.0 - origin).clamp(0.0, inline);
-    let end = (bfc.1 - origin).clamp(start, inline);
+/// A free band as offsets in the box that starts at `origin` and is `inline` wide. An end that no
+/// float moved is exactly the one of the box, or a rounding error would move text aligned to it.
+pub(super) fn local_band(band: (f32, f32), origin: f32, inline: f32) -> (f32, f32) {
+    let start = (band.0 - origin).clamp(0.0, inline);
+    let end = if band.1 < origin + inline { (band.1 - origin).clamp(start, inline) } else { inline };
     (start, end)
 }
 /// The part of a box as wide as `inline` that a line at `at` can use. Only floats beside it narrow
 /// it: a negative margin moves the box out of its context, and text that just fits must not wrap.
-fn line_band(exclusions: &ExclusionSpace, at: f32, step: f32, container_bfc: f32, origin: f32, inline: f32) -> (f32, f32) {
+fn line_band(exclusions: &ExclusionSpace, at: f32, step: f32, origin: f32, inline: f32) -> (f32, f32) {
     if exclusions.ends_above(at) { return (0.0, inline); }
-    // Without a float on a side the band ends at the edge of the context there. The box can reach
-    // further, and no float starts before that edge, so a band from 0 on is open at its start.
-    let reach = container_bfc.max(origin + inline);
-    let (start, end) = exclusions.available_band(at, step, reach);
-    let start = if start > 0.0 { start } else { f32::NEG_INFINITY };
-    local_band((start, end), origin, inline)
+    local_band(exclusions.available_band(at, step, (origin, origin + inline)), origin, inline)
 }
-#[allow(clippy::too_many_arguments)]
-fn first_item_retry(exclusions: &ExclusionSpace, at: f32, width: f32, band_width: f32, inline: f32, first_indent: f32, step: f32, container_bfc: f32) -> Option<f32> {
+/// How far a line has to move down for its first item to fit in `within`, the box around it. One
+/// that is wider than the box only has to get past the floats beside it.
+fn first_item_retry(exclusions: &ExclusionSpace, at: f32, width: f32, band_width: f32, first_indent: f32, step: f32, within: (f32, f32)) -> Option<f32> {
+    let inline = within.1 - within.0;
     let over_band = width > band_width - first_indent + FIT_SLACK;
     if !over_band || band_width >= inline - first_indent - FIT_SLACK { return None; }
-    let (next, _, _) = exclusions.find_band_for_box(at, width.max(FIT_SLACK), step, container_bfc);
+    let needed = (width + first_indent).min(inline) - FIT_SLACK;
+    let (next, _, _) = exclusions.find_band_for_box(at, needed, step, within);
     (next > at + FIT_SLACK).then_some(next - at)
 }
 fn wrap_at_previous_break(
@@ -3343,12 +3340,12 @@ fn para_base_rtl(para_base: &[(u32, bool)], offset: u32) -> bool {
 
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut ExclusionSpace, plans: &mut Vec<Plan>) -> f32 {
-    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, exclusion_container_inline, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby } = input;
+    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby } = input;
     plans.clear();
     let mut previous_gap = 0.0f32;
-    let container_bfc = exclusion_container_inline.max(inline);
+    let within = (exclusion_inline_origin, exclusion_inline_origin + inline);
     let first_line_strut = first_line_style.map(|line| strut_line_height(line, fonts));
-    let frame = FloatFrame { inline_origin: exclusion_inline_origin, block_origin, inline, container_bfc, direction: style.direction };
+    let frame = FloatFrame { inline_origin: exclusion_inline_origin, block_origin, inline, direction: style.direction };
     // Floats that did not fit on their line, as a range of `items` that also covers other items.
     let mut waiting: Option<(usize, usize)> = None;
     let (mut index, mut block, mut count) = (0usize, 0.0f32, 0usize);
@@ -3360,9 +3357,9 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
         }
         let step = strut_height.max(FIT_SLACK);
         let at = block_origin + block;
-        let mut band = line_band(exclusions, at, step, container_bfc, exclusion_inline_origin, inline);
-        if band.1 - band.0 <= FIT_SLACK {
-            let (next, _, _) = exclusions.find_band_for_box(at, FIT_SLACK, step, container_bfc);
+        let mut band = line_band(exclusions, at, step, exclusion_inline_origin, inline);
+        if band.1 - band.0 <= FIT_SLACK && inline > FIT_SLACK {
+            let (next, _, _) = exclusions.find_band_for_box(at, FIT_SLACK, step, within);
             if next > at + FIT_SLACK { block += next - at; continue; }
         }
         let (start, mut used, mut tail) = (index, 0.0f32, 0.0f32);
@@ -3391,7 +3388,7 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
                 let outer = floats.get(*float as usize).filter(|float| !float.is_placed()).map(LineFloat::outer_inline);
                 if outer.is_some_and(|outer| waiting.is_none() && (!shown || outer <= free + FIT_SLACK)) {
                     place_floats(&items[index..=index], floats, frame, exclusions, block);
-                    band = line_band(exclusions, at, step, container_bfc, exclusion_inline_origin, inline);
+                    band = line_band(exclusions, at, step, exclusion_inline_origin, inline);
                 } else if outer.is_some() {
                     waiting = Some((waiting.map_or(index, |(from, _)| from), index + 1));
                 }
@@ -3402,7 +3399,7 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
             let width = item.width(first_indent + used, parts_pool);
             let band_width = band.1 - band.0;
             if index == first_content && !shown {
-                if let Some(delta) = first_item_retry(exclusions, at, width, band_width, inline, first_indent, step, container_bfc) {
+                if let Some(delta) = first_item_retry(exclusions, at, width, band_width, first_indent, step, within) {
                     retry_advance = Some(delta);
                     break;
                 }
@@ -3473,7 +3470,7 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
             continue;
         }
         if wrapped && !floats.is_empty() {
-            if withdraw_floats(&items[index..reached.max(index)], floats, exclusions) { band = line_band(exclusions, at, step, container_bfc, exclusion_inline_origin, inline); }
+            if withdraw_floats(&items[index..reached.max(index)], floats, exclusions) { band = line_band(exclusions, at, step, exclusion_inline_origin, inline); }
             waiting = waiting.filter(|&(from, _)| from < index).map(|(from, to)| (from, to.min(index)));
         }
         if index > start && items[index - 1].is_conditional_hyphen() && (index < items.len() || wrapped) {

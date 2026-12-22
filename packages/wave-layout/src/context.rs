@@ -252,57 +252,51 @@ impl ExclusionSpace {
         self.max_block_start = self.closed_max_block_start.max(self.open_max_block_start);
         self.open_margin = margin;
     }
-    /// Return the free inline band across `[block_start, block_start + block_size)`.
+    /// Return the free part of `within` across `[block_start, block_start + block_size)`. A box
+    /// with a negative margin reaches past the edges of its context, and only floats narrow it.
     pub fn available_band(
         &self,
         block_start: f32,
         block_size: f32,
-        container_inline: f32,
+        within: (f32, f32),
     ) -> (f32, f32) {
-        let container = container_inline.max(0.0);
+        let (from, to) = (within.0, within.1.max(within.0));
         let band_end = block_start + block_size;
-        let (mut inline_start, mut inline_end) = match self.mirror {
-            Some(axis) => (axis - container, axis),
-            None => (0.0f32, container),
-        };
+        let (mut inline_start, mut inline_end) = (from, to);
         for exclusion in self.floats.candidates(block_start, band_end) {
             if !overlaps_band(exclusion, block_start, band_end) {
                 continue;
             }
-            match exclusion.side {
-                FloatBandSide::Left => {
-                    let edge = exclusion.rect.origin.inline + exclusion.rect.size.inline;
-                    inline_start = inline_start.max(edge);
-                }
-                FloatBandSide::Right => {
-                    inline_end = inline_end.min(exclusion.rect.origin.inline);
-                }
+            let start = exclusion.rect.origin.inline;
+            let end = start + exclusion.rect.size.inline;
+            match (exclusion.side, self.mirror) {
+                (FloatBandSide::Left, None) => inline_start = inline_start.max(end),
+                (FloatBandSide::Right, None) => inline_end = inline_end.min(start),
+                (FloatBandSide::Left, Some(axis)) => inline_end = inline_end.min(axis - end),
+                (FloatBandSide::Right, Some(axis)) => inline_start = inline_start.max(axis - start),
             }
         }
-        if let Some(axis) = self.mirror {
-            (inline_start, inline_end) = (axis - inline_end, axis - inline_start);
-        }
-        let start = inline_start.clamp(0.0, container);
-        let end = inline_end.clamp(0.0, container).max(start);
+        let start = inline_start.min(to);
+        let end = inline_end.clamp(start, to);
         (start, end)
     }
-    /// Find the lowest band at or below `min_block_start` that fits the box.
+    /// Find the first band of `within` at or below `min_block_start` that fits the box. One that is
+    /// too wide for all of `within` goes below every float.
     pub fn find_band_for_box(
         &self,
         min_block_start: f32,
         needed_inline: f32,
         needed_block: f32,
-        container_inline: f32,
+        within: (f32, f32),
     ) -> (f32, f32, f32) {
-        let container = container_inline.max(0.0);
-        if needed_inline > container {
+        let (from, to) = (within.0, within.1.max(within.0));
+        if needed_inline > to - from {
             let offset = min_block_start.max(self.max_float_block_end());
-            return (offset, 0.0, container);
+            return (offset, from, to);
         }
         let mut offset = min_block_start;
         loop {
-            let (inline_start, inline_end) =
-                self.available_band(offset, needed_block, container_inline);
+            let (inline_start, inline_end) = self.available_band(offset, needed_block, within);
             if inline_end - inline_start >= needed_inline {
                 return (offset, inline_start, inline_end);
             }
@@ -312,7 +306,7 @@ impl ExclusionSpace {
             offset = next_offset;
         }
         let offset = offset.max(self.max_float_block_end());
-        (offset, 0.0, container)
+        (offset, from, to)
     }
     /// Return the block position after clearing the requested float sides.
     pub fn clearance_offset(&self, clear_left: bool, clear_right: bool, current_block: f32) -> f32 {
@@ -921,19 +915,39 @@ mod tests {
         space.add_float(exclusion(260.0, 10.0, 40.0, 60.0, FloatBandSide::Right));
         assert_eq!(space.len(), 2);
         assert!(!space.is_empty());
-        assert_eq!(space.available_band(0.0, 40.0, 300.0), (40.0, 260.0));
-        assert_eq!(space.available_band(80.0, 20.0, 300.0), (0.0, 300.0));
+        assert_eq!(space.available_band(0.0, 40.0, (0.0, 300.0)), (40.0, 260.0));
+        assert_eq!(space.available_band(80.0, 20.0, (0.0, 300.0)), (0.0, 300.0));
 
         let mut left = ExclusionSpace::new();
         left.add_float(exclusion(0.0, 0.0, 100.0, 30.0, FloatBandSide::Left));
-        let band = left.find_band_for_box(0.0, 250.0, 20.0, 300.0);
+        let band = left.find_band_for_box(0.0, 250.0, 20.0, (0.0, 300.0));
         assert_band(band, (30.0, 0.0, 300.0));
 
         let mut stacked = ExclusionSpace::new();
         stacked.add_float(exclusion(0.0, 0.0, 100.0, 30.0, FloatBandSide::Left));
         stacked.add_float(exclusion(200.0, 0.0, 100.0, 50.0, FloatBandSide::Right));
-        let band = stacked.find_band_for_box(0.0, 250.0, 20.0, 300.0);
+        let band = stacked.find_band_for_box(0.0, 250.0, 20.0, (0.0, 300.0));
         assert_band(band, (50.0, 0.0, 300.0));
+    }
+
+    #[test]
+    fn a_band_past_the_edges_of_the_context_is_free_up_to_its_floats() {
+        let mut space = ExclusionSpace::new();
+        let within = (-10.0, 310.0);
+        assert_eq!(space.available_band(0.0, 10.0, within), within);
+        space.add_float(exclusion(-10.0, 0.0, 5.0, 30.0, FloatBandSide::Left));
+        assert_eq!(space.available_band(0.0, 10.0, within), (-5.0, 310.0));
+        assert_eq!(space.available_band(0.0, 10.0, (0.0, 300.0)), (0.0, 300.0));
+        space.add_float(exclusion(260.0, 0.0, 50.0, 20.0, FloatBandSide::Right));
+        assert_eq!(space.available_band(0.0, 10.0, within), (-5.0, 260.0));
+        let band = space.find_band_for_box(0.0, 312.0, 10.0, within);
+        assert_band(band, (20.0, -5.0, 310.0));
+        let band = space.find_band_for_box(0.0, 320.0, 10.0, within);
+        assert_band(band, (30.0, -10.0, 310.0));
+
+        space.toggle_mirror(300.0);
+        assert_eq!(space.available_band(0.0, 10.0, within), (40.0, 305.0));
+        assert_eq!(space.available_band(40.0, 10.0, within), within);
     }
 
     #[test]
@@ -941,7 +955,7 @@ mod tests {
         let mut space = ExclusionSpace::new();
         space.add_float(exclusion(0.0, 10.0, 80.0, 40.0, FloatBandSide::Left));
         space.add_float(exclusion(150.0, 0.0, 50.0, 70.0, FloatBandSide::Right));
-        let band = space.find_band_for_box(0.0, 400.0, 20.0, 300.0);
+        let band = space.find_band_for_box(0.0, 400.0, 20.0, (0.0, 300.0));
         assert_band(band, (70.0, 0.0, 300.0));
         assert_eq!(space.max_float_block_end(), 70.0);
     }
@@ -954,18 +968,21 @@ mod tests {
         space.add_open_float(float, 0.0);
         assert!(space.clears_open_float(false, true));
         assert!(!space.clears_open_float(true, false));
-        assert_eq!(space.available_band(0.0, 10.0, 300.0), (0.0, 220.0));
+        assert_eq!(space.available_band(0.0, 10.0, (0.0, 300.0)), (0.0, 220.0));
 
         space.toggle_mirror(300.0);
         assert!(space.clears_open_float(true, false));
         assert!(!space.clears_open_float(false, true));
         assert!(space.settle(20.0));
-        assert_eq!(space.available_band(0.0, 10.0, 300.0), (0.0, 300.0));
-        assert_eq!(space.available_band(50.0, 10.0, 300.0), (80.0, 300.0));
+        assert_eq!(space.available_band(0.0, 10.0, (0.0, 300.0)), (0.0, 300.0));
+        assert_eq!(
+            space.available_band(50.0, 10.0, (0.0, 300.0)),
+            (80.0, 300.0)
+        );
         assert_eq!(space.clearance_offset(true, false, 0.0), 60.0);
 
         space.toggle_mirror(300.0);
-        assert_eq!(space.available_band(50.0, 10.0, 300.0), (0.0, 220.0));
+        assert_eq!(space.available_band(50.0, 10.0, (0.0, 300.0)), (0.0, 220.0));
         assert_eq!(space.clearance_offset(false, true, 0.0), 60.0);
     }
 
@@ -991,7 +1008,7 @@ mod tests {
             assert_eq!(other.is_mirrored(), is_mirrored);
             assert!(other.is_settled() && other.ends_above(55.0));
             assert_eq!(other.max_float_block_start(), 15.0);
-            let band = other.available_band(15.0, 10.0, 300.0);
+            let band = other.available_band(15.0, 10.0, (0.0, 300.0));
             let free = if is_mirrored {
                 (80.0, 300.0)
             } else {

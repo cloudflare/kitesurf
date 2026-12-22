@@ -964,7 +964,7 @@ mod inner {
             let mut inline_offset = self.logical_padding.inline_start;
             if style.original_inline_level() {
                 let bfc_block = self.bfc_block_offset + self.cursor + self.pending.sum();
-                let (band_start, band_end) = self.exclusions.available_band(bfc_block, 1.0, self.bfc_container_inline);
+                let (band_start, band_end) = self.exclusions.available_band(bfc_block, 1.0, self.reach());
                 let local_start = (band_start - self.bfc_inline_offset).clamp(0.0, self.content_inline);
                 let local_end = (band_end - self.bfc_inline_offset).clamp(local_start, self.content_inline);
                 let indent = if self.cursor == 0.0 { style.text_indent.resolve_or_zero(Some(self.content_inline)) } else { 0.0 };
@@ -1022,24 +1022,31 @@ mod inner {
             }
         }
 
+        /// The edges of the formatting context, or those of this block where it sticks out. Only
+        /// floats narrow what is between them.
+        fn reach(&self) -> (f32, f32) {
+            let end = self.bfc_inline_offset + self.content_inline;
+            (self.bfc_inline_offset.min(0.0), self.bfc_container_inline.max(end))
+        }
+
         /// Find where a box fits beside the floats, as its block position and local inline band.
         /// `margins` may overlap floats, so each only counts where it reaches past them.
         fn local_float_band(&self, start_block: f32, inline: f32, block: f32, margins: (f32, f32)) -> (f32, f32, f32) {
-            let container = (self.bfc_inline_offset + self.content_inline).max(0.0);
+            let within = (self.bfc_inline_offset.min(0.0), self.bfc_inline_offset + self.content_inline);
             let max_end = self.exclusions.max_float_block_end();
             let needed = block.max(1.0);
             let mut at = self.bfc_block_offset + start_block;
             loop {
-                let (y, gs, ge) = self.exclusions.find_band_for_box(at, inline, needed, container);
+                let (y, gs, ge) = self.exclusions.find_band_for_box(at, inline, needed, within);
                 let (local_start, local_end) = self.margin_band(gs, ge, margins);
                 if local_end - local_start >= inline - FIT_SLACK || inline + margins.0 + margins.1 > self.content_inline || y >= max_end {
                     return (y, local_start, local_end);
                 }
                 let width = (ge - gs).max(0.0);
-                let (next_y, _, _) = self.exclusions.find_band_for_box(y + FIT_SLACK, width + FIT_SLACK, needed, container);
+                let (next_y, _, _) = self.exclusions.find_band_for_box(y + FIT_SLACK, width + FIT_SLACK, needed, within);
                 if next_y <= y + FIT_SLACK {
-                    let (fallback, _, _) = self.exclusions.find_band_for_box(max_end, inline, needed, container);
-                    let (fg_s, fg_e) = self.exclusions.available_band(fallback, block, container);
+                    let (fallback, _, _) = self.exclusions.find_band_for_box(max_end, inline, needed, within);
+                    let (fg_s, fg_e) = self.exclusions.available_band(fallback, block, within);
                     let (fs, fe) = self.margin_band(fg_s, fg_e, margins);
                     return (fallback, fs, fe);
                 }
@@ -1193,7 +1200,7 @@ mod inner {
             }
             let (mut fragment, mut intrinsic) = layout_box_intrinsic(self.ctx, child, &plan.space, self.exclusions);
             if self.collapse_top_open && kind == BoxKind::AnonymousBlock && self.settle_before_lines(style, fragment, &plan) {
-                self.ctx.oof_candidates.truncate(mark.waiting);
+                self.ctx.take_back(mark);
                 (fragment, intrinsic) = layout_box_intrinsic(self.ctx, child, &plan.space, self.exclusions);
             }
             if plan.mirrored {
@@ -1257,12 +1264,12 @@ mod inner {
             if child_bfc && style.writing_mode == self.mode && !self.exclusions.is_empty() {
                 let margins = margin_inline_start + margin_inline_end;
                 let band_top = self.bfc_block_offset + provisional_border_top;
-                let mut band = self.exclusions.available_band(band_top, 1.0, self.bfc_container_inline);
+                let mut band = self.exclusions.available_band(band_top, 1.0, self.reach());
                 // A taller child only narrows its band, so equal bands need no height.
-                if band != self.exclusions.available_band(band_top, f32::INFINITY, self.bfc_container_inline) {
+                if band != self.exclusions.available_band(band_top, f32::INFINITY, self.reach()) {
                     let full = (self.content_inline - margins).max(0.0);
                     let block = self.probe_block_at(child, &space, full, inline_style.is_auto()).max(1.0);
-                    band = self.exclusions.available_band(band_top, block, self.bfc_container_inline);
+                    band = self.exclusions.available_band(band_top, block, self.reach());
                 }
                 let (band_start, band_end) = band;
                 let (local_start, local_end) = self.margin_band(band_start, band_end, (margin_inline_start, margin_inline_end));
