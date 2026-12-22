@@ -493,6 +493,10 @@ pub enum ExtOp {
 
 /// Operand of `CmpPrimJmp` that matches `undefined` and `null`, as `== null` does.
 pub(crate) const PRIM_NULLISH: u16 = 6;
+/// From here on the operand of `CmpPrimJmp` numbers a type in the order of `TYPE_NAMES`. Scripts
+/// ask for the type of a value to test it, and need no string for that.
+pub(crate) const PRIM_TYPE: u16 = 8;
+pub(crate) const PRIM_TYPE_LAST: u16 = PRIM_TYPE + 7;
 
 /// Immediate operand tags for `Opcode::LoadPrim`.
 #[repr(u16)]

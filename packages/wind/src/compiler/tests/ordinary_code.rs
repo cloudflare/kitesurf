@@ -68,7 +68,7 @@ fn counted_loops_have_nothing_but_their_body_and_two_instructions() {
         ("if (o instanceof p) s++", &[Ext, JmpIfFalse, UpdateNumeric]),
         (
             "if (typeof o[i % 3] === 'object') s++",
-            &[BinaryConst, GetElem, Ext, CmpConstJmp, UpdateNumeric],
+            &[BinaryConst, GetElem, CmpPrimJmp, UpdateNumeric],
         ),
         (
             "{ const { a, b, c } = o; s += a + b + c }",
