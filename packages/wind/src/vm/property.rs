@@ -257,6 +257,25 @@ pub fn set_property(
     value: Value,
     strict: bool,
 ) -> Result<bool, JsError> {
+    let written = store_property(vm, host, target, atom, value, strict)?;
+    // Code reads globals from a copy, and built-ins can write to the global object as well.
+    // Here they all pass, so none of them has to think of that copy.
+    if let Some(id) = vm
+        .global_object
+        .filter(|&id| written && target.as_object() == Some(id))
+    {
+        super::sync_global_definition(vm, id, atom);
+    }
+    Ok(written)
+}
+fn store_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    atom: Atom,
+    value: Value,
+    strict: bool,
+) -> Result<bool, JsError> {
     if target.is_nullish() {
         let property = vm.atoms.resolve(atom).unwrap_or("<symbol>");
         return Err(nullish_error(target, property, true));
