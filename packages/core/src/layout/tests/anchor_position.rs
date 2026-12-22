@@ -273,6 +273,47 @@ fn moving_an_anchor_moves_its_positioned_box_in_incremental_layout() {
     }
 }
 
+/// An anchor name is visible only to a box in the same tree scope: the document tree and a
+/// shadow root each see their own names, not the other's.
+#[test]
+fn anchor_names_do_not_cross_tree_scopes() {
+    let dom = DomHandle::new(
+        "<!doctype html><style>body{margin:0}\
+         .a{position:absolute;left:10px;top:20px;width:100px;height:50px}\
+         .p{position:absolute;width:20px;height:5px}</style>\
+         <div id=host></div>\
+         <div class=a style='anchor-name:--doc'></div>\
+         <div id=p1 class=p style='left:anchor(--doc end, 37px);top:0'></div>\
+         <div id=p2 class=p style='left:anchor(--up end, 37px);top:0'></div>",
+        "https://example.com/",
+    );
+    dom.set_viewport(800, 600);
+    let host = dom.query_selector("#host").unwrap_or(-1) as u32;
+    let root = dom.attach_shadow(host, "open") as u32;
+    assert!(root > 0, "shadow root attaches");
+    let html = "<style>\
+         .a{position:absolute;left:10px;top:20px;width:100px;height:50px}\
+         .p{position:absolute;width:20px;height:5px}</style>\
+         <div class=a style='anchor-name:--up'></div>\
+         <div id=p3 class=p style='left:anchor(--doc end, 37px);top:0'></div>\
+         <div id=p4 class=p style='left:anchor(--up end, 37px);top:0'></div>";
+    let ops = format!(r#"[{{"kind":"setInnerHtml","node":{root},"html":"{html}"}}]"#);
+    dom.apply_ops(&ops).expect("shadow content parsed");
+    dom.resolve_layout();
+
+    let p1 = dom.query_selector("#p1").unwrap_or(-1) as u32;
+    let p2 = dom.query_selector("#p2").unwrap_or(-1) as u32;
+    let p3 = dom.query_selector_in_subtree(root, "#p3").unwrap_or(-1) as u32;
+    let p4 = dom.query_selector_in_subtree(root, "#p4").unwrap_or(-1) as u32;
+    for (id, expected) in [(p1, 110.0), (p2, 37.0), (p3, 37.0), (p4, 110.0)] {
+        let x = dom.test_get_inline_aware_rect(id).0;
+        assert!(
+            (x - expected).abs() < 1e-2,
+            "box {id}: expected x {expected}, got {x}"
+        );
+    }
+}
+
 /// 2,000 anchors and 2,000 positioned boxes finish layout in under three seconds.
 #[test]
 fn many_anchors_and_positioned_boxes_lay_out_quickly() {
