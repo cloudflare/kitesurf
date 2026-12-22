@@ -34,6 +34,7 @@ mod iter;
 pub(crate) mod known_error;
 pub(crate) mod property_errors;
 pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
+pub(crate) use iter::remember_generators;
 pub(crate) use iter::{array_from_values, new_array, object_with};
 pub(crate) mod lazy;
 pub(crate) mod ops;

@@ -125,7 +125,7 @@ pub(crate) use callback::{Callback, finish_invoked, with_callback};
 pub(crate) use enter::{push_closure_fast, push_construct_fast};
 pub(crate) use forward::apply_arguments;
 pub(crate) use leave::fast_return;
-pub(crate) use start::{Place, closure_payload, push_frame, restart_frame};
+pub(crate) use start::{Place, closure_payload, push_frame, push_generator, restart_frame};
 pub(crate) use super_call::push_super;
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,
@@ -429,6 +429,12 @@ fn dispatch_window_call(
     }
     let payload = cell[0] as u32;
     store_pc(vm, site.resume_pc);
+    let window = caller_base + usize::from(a);
+    if Some(callee_id) == vm.intrinsics.generator.next
+        && let Some(outcome) = super::iter::call_next(vm, host, window, argc, site.resume_pc)
+    {
+        return outcome;
+    }
     let this = vm
         .regs
         .get(caller_base + usize::from(a) + 1)

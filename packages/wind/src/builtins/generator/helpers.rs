@@ -388,6 +388,7 @@ pub(super) fn install_iterator_natives(
             let key = vm.atoms.intern(name);
             define_method(vm, generator_proto, key, name, method, 1)?;
         }
+        crate::vm::remember_generators(vm, generator_proto, proto);
         let async_gen_proto = crate::builtins::object::get_global(vm, "__ks_async_gen_proto")
             .ok_or_else(|| {
                 JsError::new(ErrorKind::InternalError, "async generator proto missing")

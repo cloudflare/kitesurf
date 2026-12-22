@@ -795,7 +795,16 @@ pub struct Chunk {
     /// The script and where the text of the function is in it. It stays when the body is
     /// stored away.
     pub text: Option<(std::sync::Arc<str>, Span)>,
+    pub(crate) prologue: Option<Prologue>,
     pub storage: ChunkStorage,
+}
+
+/// Where the body of a generator starts after the code for its parameters, and the chunk with
+/// only that code, which the first call creates.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Prologue {
+    pub(crate) end: u32,
+    pub(crate) chunk: Option<ChunkId>,
 }
 
 impl Chunk {
@@ -805,6 +814,7 @@ impl Chunk {
             entry: Entry::default(),
             source_url: None,
             text: None,
+            prologue: None,
             storage: ChunkStorage::Resident(Box::new(body)),
         }
     }

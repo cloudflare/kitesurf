@@ -35,6 +35,9 @@ impl Entry {
     /// Strict functions take any receiver as it is, and arrow functions ignore theirs.
     pub(crate) const CONVERTS_THIS: u64 = 1 << 37;
     pub(crate) const CAPTURES: u64 = 1 << 38;
+    /// A generator whose frame can go on in the loop that asks for its next value. Async
+    /// functions and async generators suspend too, but only promise jobs continue those.
+    pub(crate) const RESUMES: u64 = 1 << 39;
 
     /// Returns `None` for code that could run past its end. The interpreter loop relies on the
     /// last instruction, as comparing the position with the length each time would cost more.
@@ -46,6 +49,7 @@ impl Entry {
         const NEVER_NEW: u16 =
             UNUSUAL | ChunkFlags::ARROW | ChunkFlags::METHOD | ChunkFlags::DERIVED_CTOR;
         let flags = body.flags;
+        let resumes = flags.has(ChunkFlags::GENERATOR) && !flags.has(ChunkFlags::ASYNC);
         let constructs = if flags.has(ChunkFlags::CONSTRUCTOR) {
             Self::CONSTRUCTS_CLASS
         } else {
@@ -61,6 +65,7 @@ impl Entry {
                 Self::CONVERTS_THIS,
             ),
             (!body.upvalues.is_empty(), Self::CAPTURES),
+            (resumes, Self::RESUMES),
         ] {
             word |= if applies { bit } else { 0 };
         }
@@ -147,11 +152,13 @@ mod tests {
             (ChunkFlags::DERIVED_CTOR, [true, false, false]),
             (ChunkFlags::GENERATOR, [false; 3]),
             (ChunkFlags::ASYNC | ChunkFlags::ARROW, [false; 3]),
+            (ChunkFlags::ASYNC | ChunkFlags::GENERATOR, [false; 3]),
             (ChunkFlags::BOUND, [false; 3]),
         ] {
             let entry = entry(flags);
             assert_eq!(WAYS.map(|way| entry.has(way)), expected, "{flags:#x}");
             assert_eq!((entry.registers(), entry.parameters()), (300, 7));
+            assert_eq!(entry.has(Entry::RESUMES), flags == ChunkFlags::GENERATOR);
         }
         assert!(entry(0).has(Entry::CONVERTS_THIS));
         assert!(!entry(ChunkFlags::ARROW).has(Entry::CONVERTS_THIS));
