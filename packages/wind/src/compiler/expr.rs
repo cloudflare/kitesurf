@@ -228,6 +228,9 @@ impl<'a> Compiler<'a> {
                     self.emit_check_tdz(dst, span);
                 }
             }
+            Resolved::Global if self.atoms.resolve(atom) == Some("undefined") => {
+                self.emit_undefined(dst, span);
+            }
             Resolved::Global => {
                 let idx = self.chunk_atom_idx(atom)?;
                 self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
@@ -235,6 +238,12 @@ impl<'a> Compiler<'a> {
             Resolved::Dynamic { .. } => return Err(dynamic_error()),
         }
         Ok(())
+    }
+
+    /// Whether `atom` is the global `undefined`, which no page can change or redeclare.
+    pub(super) fn is_global_undefined(&mut self, atom: Atom) -> Result<bool, JsError> {
+        Ok(self.atoms.resolve(atom) == Some("undefined")
+            && matches!(self.resolve_name(atom)?, Resolved::Global))
     }
 
     /// Compiles `expr` directly into register `dst`.

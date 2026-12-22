@@ -19,7 +19,7 @@ use crate::value::{ChunkId, ShapeId, Value};
 use crate::vm::Vm;
 
 const BUNDLE_MAGIC: &[u8; 4] = b"KSCB";
-pub const WIND_BYTECODE_VERSION: u32 = 3;
+pub const WIND_BYTECODE_VERSION: u32 = 4;
 const S_TAG: u64 = 0xFFF8_0001_0000_0000;
 const B_TAG: u64 = 0xFFF8_0002_0000_0000;
 const TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
