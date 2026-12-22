@@ -2,48 +2,93 @@
 # Licensed under the Apache 2.0 license: https://opensource.org/licenses/Apache-2.0
 
 from contextlib import ExitStack
+import hashlib
+import heapq
 import json
 import os
 from pathlib import Path
+import posixpath
+import re
 import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
 import zipfile
-import zlib
 
 RUN_TIMEOUT_SECONDS = 240
 STDERR_TAIL_LINES = 20
+RELATIVE_IMPORT = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s*)['"]([^'"]+)['"]""")
+
+
+def is_test(name):
+    return name.startswith("test/") and name.endswith(".js") and not name.endswith("FIXTURE.js")
+
+
+def has_relative_import(source):
+    return any(match.group(1).startswith(".") for match in RELATIVE_IMPORT.finditer(source))
+
+
+def assign_shards(tests, grouped_dirs, count):
+    by_dir = {}
+    for name in tests:
+        by_dir.setdefault(posixpath.dirname(name), []).append(name)
+    units = []
+    for directory, names in by_dir.items():
+        if directory in grouped_dirs:
+            units.append((directory, sorted(names)))
+        else:
+            units.extend((name, [name]) for name in names)
+    heap = [(0, index) for index in range(count)]
+    heapq.heapify(heap)
+    shard_of = {}
+    def order(unit):
+        name, names = unit
+        return (-len(names), hashlib.sha256(name.encode()).digest())
+
+    for _, names in sorted(units, key=order):
+        load, index = heapq.heappop(heap)
+        for name in names:
+            shard_of[name] = index
+        heapq.heappush(heap, (load + len(names), index))
+    return shard_of
 
 
 def split(revision, archive, shared, *shards):
     prefix = f"test262-{revision}/"
-    with ExitStack() as stack:
+    tests = []
+    grouped_dirs = set()
+    with tarfile.open(archive, "r|gz") as source:
+        for entry in source:
+            if not entry.isfile():
+                continue
+            if not entry.name.startswith(prefix):
+                raise ValueError(f"Test262 archive does not match pin {revision}")
+            name = entry.name[len(prefix):]
+            if not is_test(name):
+                continue
+            tests.append(name)
+            text = source.extractfile(entry).read().decode("utf-8", "ignore")
+            if has_relative_import(text):
+                grouped_dirs.add(posixpath.dirname(name))
+    shard_of = assign_shards(tests, grouped_dirs, len(shards))
+    with ExitStack() as stack, tarfile.open(archive, "r|gz") as source:
         support = stack.enter_context(zipfile.ZipFile(shared, "w"))
         outputs = [stack.enter_context(zipfile.ZipFile(p, "w")) for p in shards]
-        with tarfile.open(archive, "r|gz") as source:
-            for entry in source:
-                if not entry.isfile():
-                    continue
-                if not entry.name.startswith(prefix):
-                    raise ValueError(f"Test262 archive does not match pin {revision}")
-                name = entry.name[len(prefix):]
-                if not name.startswith(("harness/", "test/")):
-                    continue
-                # Modules import sibling tests as well as fixtures. Keep directories
-                # together and give every shard the harness and non-test files.
-                dest = support
-                if (
-                    name.startswith("test/")
-                    and name.endswith(".js")
-                    and not name.endswith("FIXTURE.js")
-                ):
-                    directory = name.rpartition("/")[0].encode()
-                    dest = outputs[zlib.crc32(directory) % len(outputs)]
-                dest.writestr(
-                    zipfile.ZipInfo(name), source.extractfile(entry).read(), zipfile.ZIP_DEFLATED
-                )
+        for entry in source:
+            if not entry.isfile():
+                continue
+            if not entry.name.startswith(prefix):
+                raise ValueError(f"Test262 archive does not match pin {revision}")
+            name = entry.name[len(prefix):]
+            if not name.startswith(("harness/", "test/")):
+                continue
+            # Modules import sibling tests, so files in a directory with a
+            # relative import stay in one shard. Other tests fill shards evenly.
+            dest = outputs[shard_of[name]] if is_test(name) else support
+            dest.writestr(
+                zipfile.ZipInfo(name), source.extractfile(entry).read(), zipfile.ZIP_DEFLATED
+            )
 
 
 def results(suite, prefix=""):
