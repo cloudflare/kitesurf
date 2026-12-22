@@ -357,6 +357,9 @@ pub(crate) fn compile_script_source(
     vm: &mut crate::vm::Vm,
     source: &str,
 ) -> Result<ChunkId, JsError> {
+    if let Some(chunk) = crate::stored::round_trip(vm, source) {
+        return Ok(chunk);
+    }
     let first = vm.chunks.len();
     let program =
         crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;

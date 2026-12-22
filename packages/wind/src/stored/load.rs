@@ -93,6 +93,8 @@ pub(crate) struct StoredScripts {
     /// Sorted, because chunk ids only grow.
     families: Vec<Family>,
     counts: StoredCounts,
+    /// Sends every classic script through a file, for tests.
+    round_trip: bool,
 }
 
 impl Script {
@@ -487,4 +489,32 @@ impl Vm {
     pub fn stored_counts(&self) -> StoredCounts {
         self.stored.counts
     }
+
+    /// Sends every classic script through a file before it runs, for tests.
+    #[doc(hidden)]
+    pub fn store_every_script(&mut self) {
+        self.stored.round_trip = true;
+        self.lazy_enabled = true;
+    }
+}
+
+/// In the test mode, writes `source` and loads the result. `None` leaves the script to the usual
+/// path, which also reports the errors of scripts that do not compile.
+pub(crate) fn round_trip(vm: &mut Vm, text: &str) -> Option<ChunkId> {
+    if !vm.stored.round_trip {
+        return None;
+    }
+    let source = Source {
+        text,
+        hash: [7; 32],
+    };
+    let options = WriteOptions {
+        proposals: vm.proposals,
+        only: None,
+    };
+    let file = StoredFile::from_bytes(write(&source, options).ok()?);
+    assert_eq!(vm.check_stored(&source, &file), Ok(()));
+    // SAFETY: `write` just returned this file.
+    let chunk = unsafe { vm.load_stored(&source, file, None) };
+    Some(chunk.expect("the script compiled a moment ago"))
 }
