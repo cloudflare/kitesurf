@@ -9,6 +9,7 @@ use super::iterable_fast::{
     array_fast_path_ok, capture_array_iterator_originals, for_each_array, for_each_string,
     string_fast_path_ok,
 };
+pub(super) use crate::builtins::proxy::is_callable_value;
 use crate::builtins::{FALSE, R, TRUE, arg, ctor, err, to_bool};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{
@@ -110,17 +111,6 @@ pub(super) fn this_payload(
         .filter(|&id| vm.heap.kind_of(id) == kind)
         .map(|id| vm.heap.header(id).payload as u32)
         .ok_or_else(|| err(ErrorKind::TypeError, message))
-}
-
-pub(super) fn is_callable_value(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    matches!(
-        header.kind,
-        ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
-    ) || (header.kind == ObjectKind::Host && header.flags & crate::heap::FLAG_CALLABLE != 0)
 }
 
 pub(super) fn require_new(vm: &Vm, this: Value, name: &str) -> R<()> {

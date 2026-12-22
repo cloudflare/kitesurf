@@ -10,12 +10,12 @@ use super::{
     with_roots,
 };
 use crate::atom::Atom;
-use crate::builtins::object::{define_data, set_function_meta};
+use crate::builtins::object::{define_data, is_callable, set_function_meta};
 use crate::builtins::symbol::SYMBOL_TO_PRIMITIVE;
 #[cfg(feature = "temporal")]
 use crate::builtins::temporal::instant::create_instant_value;
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, SlabClass};
+use crate::heap::{FLAG_CTOR, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
@@ -42,17 +42,6 @@ fn store_time(vm: &mut Vm, id: ObjectId, time: f64) -> Value {
     header.payload = clipped.to_bits();
     vm.heap.set_header(id, &header);
     Value::from_number(clipped)
-}
-
-fn is_callable(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    matches!(
-        header.kind,
-        ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
-    ) || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
 }
 
 fn ordinary_to_primitive(
