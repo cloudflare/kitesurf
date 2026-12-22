@@ -82,11 +82,15 @@ pub enum Opcode {
     /// `GetGlobalIc` and `SetGlobalIc`, because their operand is a slot of its global table.
     GetGlobalSlot = 60,
     SetGlobalSlot = 61,
+    /// These spare `x.apply(y, arguments)` an object. The first still makes one when a call passes
+    /// more arguments than were kept free for it, the second when more than `apply` would see it.
+    KeepArguments = 62,
+    ApplyArguments = 63,
 }
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 62;
+    pub const COUNT: usize = 64;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -153,6 +157,8 @@ impl Opcode {
             59 => Self::CmpPrimJmp,
             60 => Self::GetGlobalSlot,
             61 => Self::SetGlobalSlot,
+            62 => Self::KeepArguments,
+            63 => Self::ApplyArguments,
             _ => Self::Invalid,
         }
     }

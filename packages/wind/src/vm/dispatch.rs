@@ -687,6 +687,17 @@ impl Vm {
                     let result = super::call::call_known(self, host, callee, a, argc, ipc, pc);
                     apply_call_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }
+                Opcode::KeepArguments => {
+                    let a = decode_a(word);
+                    let result = super::arguments::keep(self, host, decode_b(word), ipc);
+                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                }
+                Opcode::ApplyArguments => {
+                    let (a, list) = (decode_a(word), decode_b(word));
+                    let result =
+                        super::call::apply_arguments(self, host, &mut pin, a, list, ipc, pc);
+                    apply_call_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                }
                 Opcode::Construct => {
                     let a = decode_a(word);
                     let argc = decode_b(word);

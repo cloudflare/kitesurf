@@ -17,6 +17,10 @@ use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::{PatId, PatKind};
 
+/// Every call of the function clears these registers, so there should not be many of them.
+/// Longer argument lists are rare, and still work with an object.
+const KEPT_ARGUMENTS: u16 = 8;
+
 impl<'a> Compiler<'a> {
     /// Returns true when parameters require a separate body environment.
     pub(super) fn has_parameter_expressions(plans: &[ParamPlan]) -> bool {
@@ -91,6 +95,15 @@ impl<'a> Compiler<'a> {
         Ok(Some(reg))
     }
 
+    /// Variables otherwise start right after the parameters, where further arguments arrive.
+    /// Leaving a few registers unused lets those arguments stay until they are passed on.
+    pub(super) fn keep_arguments(&mut self, span: Span) -> Result<u8, JsError> {
+        let params = self.ctx().param_count;
+        let kept = params.max(KEPT_ARGUMENTS);
+        self.alloc_hidden_locals(kept - params, span)?;
+        Ok(kept as u8)
+    }
+
     /// Binds a hidden local for `new.target`, where inner arrows and direct eval can find it.
     pub(super) fn bind_new_target(
         &mut self,
@@ -130,7 +143,10 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) {
         if let Some(reg) = arguments {
-            self.emit_ext(ExtOp::CreateArguments, u16::from(reg), payload, span);
+            match self.ctx().kept_arguments {
+                0 => self.emit_ext(ExtOp::CreateArguments, u16::from(reg), payload, span),
+                kept => self.emit_abc(Opcode::KeepArguments, reg, kept, 0, span),
+            }
         }
         if let Some(reg) = new_target {
             self.emit_ext(ExtOp::GetNewTarget, u16::from(reg), 0, span);
