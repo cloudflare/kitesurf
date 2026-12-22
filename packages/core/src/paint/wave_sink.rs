@@ -954,6 +954,7 @@ impl<'a> WaveRecordingSink<'a> {
                 tree,
                 viewport,
                 background,
+                relative,
                 ..
             } => {
                 // The root is the canvas of the image, so its background also fills the bars that
@@ -961,8 +962,12 @@ impl<'a> WaveRecordingSink<'a> {
                 if let Some(color) = background {
                     self.fill_rect(rect, *color);
                 }
-                let transform =
-                    image_transform(viewport, f64::from(rect.width), f64::from(rect.height));
+                let (width, height) = (f64::from(rect.width), f64::from(rect.height));
+                let relative = relative
+                    .as_ref()
+                    .and_then(|svg| svg.tree(viewport, width, height));
+                let tree = relative.as_ref().unwrap_or(tree);
+                let transform = image_transform(viewport, width, height);
                 self.paint_svg_tree_mapped(rect, tree, transform);
             }
         }

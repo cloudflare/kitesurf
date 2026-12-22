@@ -6,6 +6,7 @@
 
 use std::io::Cursor;
 use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -61,6 +62,7 @@ pub enum CoreImageData {
         aspect_ratio: Option<f32>,
         viewport: crate::svg_snapshot::SvgViewport,
         background: Option<Rgba8>,
+        relative: Option<Rc<crate::svg_snapshot::RelativeSvg>>,
     },
 }
 
@@ -1992,6 +1994,7 @@ impl WaveDoc {
                     aspect_ratio: parsed.aspect_ratio,
                     viewport,
                     background: parsed.background,
+                    relative: parsed.relative,
                 });
             }
         }
