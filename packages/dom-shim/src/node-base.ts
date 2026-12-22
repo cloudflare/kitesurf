@@ -9,7 +9,6 @@ import type * as Idl from "./idl/types.generated.js";
 import {
   ksGlobal,
   dom,
-  documentImpl as document,
   liveDocument,
   liveWindow,
   pageUrl,
@@ -49,6 +48,7 @@ import {
   hasLiveWrapper,
   forgetNodeIds,
   adoptedWrappers,
+  liveAdoptedWrapper,
   weakAdoptedWrappers,
   elemNs,
   noteWasmNameHoldsPrefix,
@@ -68,6 +68,7 @@ import {
   nodeListGetters,
   parsedHandle,
   parsedHandleExactNames,
+  parsedHandleXml,
   parsedNodeCache,
   registerParsedHandle,
   unregisterParsedHandle,
@@ -156,10 +157,29 @@ export function stampOwnerDocument(n: object, doc: NodeOwnerDocument | null): vo
   else nodeOwnerDoc.set(n, doc);
 }
 
-// The adopt steps' ownership half: node and its descendants take doc as their node document.
-// Attrs follow their element (NodeBase.ownerDocument). Callers remove node from its parent.
+// The handle whose nodes the wrapper's id counts. Only a parsed document's wrappers record one;
+// equal ids of two handles are unrelated nodes.
+export function nodeHandle(node: object): DomHandle {
+  return parsedHandle(node) ?? dom;
+}
+
+function sameNode(a: object, b: object): boolean {
+  if (a === b) return true;
+  const id = treeId(a);
+  return typeof id === "number" && id === treeId(b) && nodeHandle(a) === nodeHandle(b);
+}
+
+// The adopt steps: node and its descendants take doc as their node document, after a parsed
+// document's node has moved into the page's handle. Callers remove node from its parent.
 export function adoptSubtree(doc: NodeOwnerDocument, node: NodeBase): void {
   const isLive = doc === liveWindow().document;
+  if (nodeHandle(node) !== dom) {
+    adoptIntoDom(dom, node, doc);
+    if (nodeHandle(node) !== dom) {
+      throw new DOMException("This node cannot move between documents", "NotSupportedError");
+    }
+    if (isLive) return;
+  }
   // contentType covers every document class: a `new Document()` and a DOMParser
   // XML result are XML, while createHTMLDocument and a parsed HTML document are
   // not. ParsedDocument has no _isHtml field, so it must not be read here.
@@ -210,6 +230,12 @@ export function adoptSubtree(doc: NodeOwnerDocument, node: NodeBase): void {
   stamp(node);
 }
 
+// The insertion's record on the fragment it took the children from. Observers know nodes by page
+// id, so a parsed document's fragment has none and must not reach them.
+function recordFragmentEmptied(fragment: NodeBase, kids: NodeBase[]): void {
+  if (nodeHandle(fragment) === dom) recordChildListMutation(fragment, [], kids, null, null);
+}
+
 // The document a child inserted under parent joins.
 function insertionDocument(parent: NodeBase): NodeOwnerDocument | null {
   if (parent.nodeType === DOCUMENT_NODE) return parent as NodeOwnerDocument;
@@ -222,17 +248,27 @@ function insertionDocument(parent: NodeBase): NodeOwnerDocument | null {
   return parent.ownerDocument;
 }
 
-// Insertion adopts each inserted node (a fragment's children) into parent's node document.
+// Insertion adopts each inserted node (a fragment's children) into parent's node document. Every
+// insertion method calls this before it reads an id of the node, which adoption can change.
 function adoptForInsertion(parent: NodeBase, node: NodeBase): void {
-  const doc = insertionDocument(parent);
-  if (!doc) return;
-  if (node.nodeType === DOCUMENT_FRAGMENT_NODE) {
-    for (const k of Array.from<NodeBase>(node.childNodes)) {
-      if (k.ownerDocument !== doc) adoptSubtree(doc, k);
-    }
-    return;
+  const doc = insertionDocument(parent) ?? liveDocument();
+  const nodes: NodeBase[] =
+    node.nodeType === DOCUMENT_FRAGMENT_NODE ? Array.from(node.childNodes) : [node];
+  for (const n of nodes) {
+    if (nodeHandle(n) !== dom || n.ownerDocument !== doc) adoptSubtree(doc, n);
   }
-  if (node.ownerDocument !== doc) adoptSubtree(doc, node);
+}
+
+// Whether the tree has `child` under the page node `parent`. An adopted node's parser wrapper
+// names another wrapper of its parent, so the ids decide when the objects differ.
+function isChildOf(child: NodeBase, parent: NodeBase): boolean {
+  try {
+    if (child.parentNode === parent) return true;
+    if (nodeHandle(child) !== dom || !(child._id >= 0) || !(parent._id >= 0)) return false;
+    return dom.parentId(child._id) === parent._id;
+  } catch {
+    return false;
+  }
 }
 
 // An Attr that leaves its element keeps the element's document.
@@ -362,6 +398,21 @@ type TreeParent = NodeBase | DetachedDocument;
 // parsed handle themselves.
 type TreeArg = TreeParent | ParsedElement;
 
+// The qualified name of an element whose name the core's elementName split into its namespace,
+// prefix and local name.
+function qualifiedName([, prefix, local]: string[]): string {
+  return prefix ? prefix + ":" + local : local;
+}
+
+// A live wrapper reads a name outside the HTML namespace, or with a prefix, from elemNs, so a
+// copied element that has one gets an entry there, as createElementNS gives it.
+function recordElementName(id: number, name: string[]): void {
+  const [ns, prefix] = name;
+  if (ns === HTML_NS && !prefix) return;
+  elemNs.set(id, { qname: qualifiedName(name), ns: ns || null, viaNS: true });
+  fastpathMarkSpecial(id);
+}
+
 // One element, text or comment node of `sourceDom` created in `destDom`, without children; null
 // for any other node type.
 function copyOneNodeAcross(
@@ -378,9 +429,14 @@ function copyOneNodeAcross(
   if (!info) return null;
   try {
     if (info.nodeType === ELEMENT_NODE) {
+      const isForeign = !!info.namespaceURI && info.namespaceURI !== HTML_NS;
+      const exact = isForeign ? sourceDom.elementName(sourceId) : undefined;
       const name = (info.nodeName || "DIV").toLowerCase();
-      const newId = destDom.createElement(name);
-      if (name !== info.localName.toLowerCase()) noteWasmNameHoldsPrefix();
+      const newId = exact
+        ? destDom.createElementNS(exact[0], qualifiedName(exact))
+        : destDom.createElement(name);
+      if (exact && destDom === dom) recordElementName(newId, exact);
+      if (!exact && name !== info.localName.toLowerCase()) noteWasmNameHoldsPrefix();
       for (const a of parsedAttrs(sourceDom, sourceId)) {
         try {
           destDom.setAttribute(newId, a.name, a.value);
@@ -400,43 +456,100 @@ function copyOneNodeAcross(
   return null;
 }
 
+// The ids of the nodes a copy was made from and of their copies, the root's first.
+// A node type that cannot be copied is left out with its subtree.
+type CopiedNodes = Array<[sourceId: number, copyId: number]>;
+
 // Copies an XML element's subtree into the live document with each name's namespace and prefix.
-// A live wrapper reads a name outside the HTML namespace from elemNs, so each copy that has one
-// gets an entry there, as createElementNS gives it. Null for a node that is not an element.
-function importXmlSubtree(sourceDom: DomHandle, sourceId: number): number | null {
+// Null for a node that is not an element.
+function importXmlSubtree(sourceDom: DomHandle, sourceId: number): CopiedNodes | null {
   const ids = dom.importSubtree(sourceDom, sourceId);
   if (ids.length === 0) return null;
   for (const id of ids) {
     const name = dom.elementName(id);
-    if (!name) continue;
-    const [ns, prefix, local] = name;
-    if (ns === HTML_NS && !prefix) continue;
-    elemNs.set(id, { qname: prefix ? prefix + ":" + local : local, ns: ns || null, viaNS: true });
-    fastpathMarkSpecial(id);
+    if (name) recordElementName(id, name);
   }
-  return ids[0] ?? null;
+  // The core lists only the elements it copied. Both trees have the same order, so they pair up
+  // unless a node was left out; then only the root's pair is certain.
+  const sourceIds = sourceDom.descendantsOf(sourceId);
+  const copyIds = dom.descendantsOf(ids[0]);
+  const copied: CopiedNodes = [[sourceId, ids[0]]];
+  if (sourceIds.length === copyIds.length) {
+    for (let i = 0; i < sourceIds.length; i++) copied.push([sourceIds[i], copyIds[i]]);
+  }
+  return copied;
 }
 
-// A deep copy of `sourceId`'s subtree in `destDom`, built with an explicit stack so a deeply
-// nested parsed document cannot overflow the call stack. Skipped node types drop their subtree.
-function copyNodeAcross(sourceDom: DomHandle, sourceId: number, destDom: DomHandle): number | null {
+// A deep copy of `sourceId`'s subtree in `destDom`. The list doubles as the work queue, so a
+// deeply nested parsed document cannot overflow the call stack.
+export function copyNodeAcross(
+  sourceDom: DomHandle,
+  sourceId: number,
+  destDom: DomHandle,
+): CopiedNodes | null {
   if (destDom === dom && weakSetContains(parsedHandleExactNames, sourceDom)) {
-    const copied = importXmlSubtree(sourceDom, sourceId);
-    if (copied !== null) return copied;
+    const imported = importXmlSubtree(sourceDom, sourceId);
+    if (imported !== null) return imported;
   }
   const rootId = copyOneNodeAcross(sourceDom, sourceId, destDom);
   if (rootId === null) return null;
-  const pending: Array<[number, number]> = [[sourceId, rootId]];
-  for (let next = pending.pop(); next; next = pending.pop()) {
-    const [fromId, toId] = next;
+  const copied: CopiedNodes = [[sourceId, rootId]];
+  for (let next = 0; next < copied.length; next++) {
+    const [fromId, toId] = copied[next];
     for (const childId of sourceDom.childIds(fromId)) {
       const copyId = copyOneNodeAcross(sourceDom, childId, destDom);
       if (copyId === null) continue;
       destDom.appendChildNode(toId, copyId);
-      pending.push([childId, copyId]);
+      copied.push([childId, copyId]);
     }
   }
-  return rootId;
+  return copied;
+}
+
+// DOMParser gives XML to the HTML parser, so the page has no exact names for its elements and only
+// their parser wrapper knows them. Every other parsed node can be an ordinary page node.
+function becomesLive(sourceDom: DomHandle): boolean {
+  return (
+    !weakSetContains(parsedHandleXml, sourceDom) ||
+    weakSetContains(parsedHandleExactNames, sourceDom)
+  );
+}
+
+function parserWrapper(handle: DomHandle, id: number): ParsedElement | undefined {
+  if (handle === dom) return liveAdoptedWrapper(id);
+  return weakMapLookup(parsedNodeCache, handle)?.get(id);
+}
+
+// Points a wrapper at the copy of its node in `destDom`. The source must forget the wrapper, or the
+// adopted tree could not be freed before the parsed document.
+function rebindWrapper(
+  wrapper: AdoptableNode,
+  sourceDom: DomHandle,
+  sourceId: number,
+  destDom: DomHandle,
+  newId: number,
+  destOwnerDoc?: NodeOwnerDocument | null,
+): void {
+  registerParsedHandle(wrapper, destDom);
+  if (sourceDom === dom) {
+    if (cache.get(sourceId) === wrapper) cache.delete(sourceId);
+    adoptedWrappers.delete(sourceId);
+    weakAdoptedWrappers.delete(sourceId);
+  } else {
+    weakMapLookup(parsedNodeCache, sourceDom)?.delete(sourceId);
+  }
+  wrapper._id = newId;
+  nodeListCache.delete(wrapper);
+  if (destDom === dom && becomesLive(sourceDom)) {
+    becomeLiveWrapper(wrapper, newId);
+    if (destOwnerDoc !== undefined) stampOwnerDocument(wrapper, destOwnerDoc);
+    return;
+  }
+  // SAFETY: only parser.ts registers handles, so this is a ParsedElement or a ParsedFragment, and
+  // readers of this map use only what the two share.
+  const wrappers = destDom === dom ? adoptedWrappers : weakMapLookup(parsedNodeCache, destDom);
+  wrappers?.set(newId, wrapper as ParsedElement);
+  if (destOwnerDoc !== undefined) wrapper.ownerDocument = destOwnerDoc;
 }
 
 export function adoptIntoDom(
@@ -450,54 +563,43 @@ export function adoptIntoDom(
   if (!sourceDom || sourceDom === destDom) return;
   // wasm-bindgen converts a node id argument to a number; do it here.
   const sourceId = Number(wrapper._id);
-  const exactNames = weakSetContains(parsedHandleExactNames, sourceDom);
-  const newId = copyNodeAcross(sourceDom, sourceId, destDom);
-  if (newId === null) return;
+  const copied = copyNodeAcross(sourceDom, sourceId, destDom);
+  if (copied === null) return;
   // Adoption moves the node out of its old tree. Leaving it there made
   // `while (src.firstChild) dest.appendChild(src.firstChild)` loop forever.
   try {
     sourceDom.removeNode(sourceId);
   } catch {}
-  registerParsedHandle(wrapper, destDom);
-  if (cache.get(sourceId) === wrapper) cache.delete(sourceId);
-  // The wrapper no longer stands for the source node. If the source kept it, the adopted tree could
-  // not be freed before the parsed document.
-  if (sourceDom === dom) {
-    adoptedWrappers.delete(sourceId);
-    weakAdoptedWrappers.delete(sourceId);
-  } else {
-    weakMapLookup(parsedNodeCache, sourceDom)?.delete(sourceId);
+  for (const [fromId, toId] of copied) {
+    const moved = fromId === sourceId ? wrapper : parserWrapper(sourceDom, fromId);
+    if (moved) rebindWrapper(moved, sourceDom, fromId, destDom, toId, destOwnerDoc);
   }
-  wrapper._id = newId;
-  nodeListCache.delete(wrapper);
-  if (destDom === dom) {
-    if (exactNames && !NodeBase.prototype.isPrototypeOf(wrapper)) {
-      becomeLiveWrapper(wrapper, newId);
-      if (destOwnerDoc !== undefined) stampOwnerDocument(wrapper, destOwnerDoc);
-      return;
-    }
-    // SAFETY: only parser.ts registers handles, so this is a ParsedElement or a ParsedFragment, and
-    // readers of this map use only what the two share.
-    adoptedWrappers.set(newId, wrapper as ParsedElement);
-    if (wrapper instanceof NodeBase) cache.set(newId, wrapper);
-  }
-  if (destOwnerDoc !== undefined) {
-    // Write through the adoptable shape: a live wrapper's `ownerDocument` is a getter, and the
-    // `instanceof` above narrows `wrapper` to the class whose property is read-only.
-    const adoptable: AdoptableNode = wrapper;
-    adoptable.ownerDocument = destOwnerDoc;
-  }
+  const [, newId] = copied[0];
+  if (parsedHandle(wrapper) === dom && wrapper instanceof NodeBase) cache.set(newId, wrapper);
 }
 
+// What a parser wrapper keeps as its own properties; the live classes have getters for them.
+// Any other property is the page's and stays.
+const PARSER_FIELDS = [
+  "nodeType",
+  "nodeName",
+  "tagName",
+  "localName",
+  "namespaceURI",
+  "prefix",
+  "ownerDocument",
+  "parentNode",
+];
+
 // Turns a parser-owned wrapper into the live wrapper of its copy at `id`, so the adopted node
-// keeps its identity and gets the live element's full surface, as a browser's adopted node does.
-// Its own fields would shadow the live class's getters, so they go before the live ones come in.
+// keeps its identity and gets the live node's full surface.
 function becomeLiveWrapper(wrapper: object, id: number): void {
   cache.delete(id);
+  if (Reflect.get(wrapper, "nodeType") === DOCUMENT_FRAGMENT_NODE) fragmentIds.add(id);
   const live = nodeFor(id);
   if (!live) return;
   unregisterParsedHandle(wrapper);
-  for (const key of Reflect.ownKeys(wrapper)) Reflect.deleteProperty(wrapper, key);
+  for (const key of PARSER_FIELDS) Reflect.deleteProperty(wrapper, key);
   Object.setPrototypeOf(wrapper, Object.getPrototypeOf(live));
   Object.assign(wrapper, live);
   cache.set(id, wrapper as NodeBase);
@@ -914,17 +1016,9 @@ function assertNotTextIntoDocument(
 
 function assertNotAncestor(parent: TreeParent, node: TreeArg | null | undefined, op: string): void {
   if (!node) return;
-  const rawNodeId = treeId(node);
-  const nodeId = typeof rawNodeId === "number" ? rawNodeId : null;
-  const nodeDom = parsedHandle(node);
   let cur: TreeParent | null = parent;
   while (cur) {
-    const curDom = parsedHandle(cur);
-    const curId = treeId(cur);
-    const sharesDom = !nodeDom || !curDom || nodeDom === curDom;
-    const same =
-      nodeId !== null && typeof curId === "number" && sharesDom ? curId === nodeId : cur === node;
-    if (same) {
+    if (sameNode(cur, node)) {
       throw new DOMException(
         op + ": new child is an inclusive ancestor of parent",
         "HierarchyRequestError",
@@ -941,6 +1035,19 @@ function contentHost(node: TreeParent): TreeParent | null {
   const id = treeId(node);
   const template = typeof id === "number" ? templateOfContent.get(id) : undefined;
   return template === undefined ? null : nodeFor(template);
+}
+
+// The fragment's children take the place of `oldChild`, under one mutation record.
+// https://dom.spec.whatwg.org/#concept-node-replace
+function replaceChildWithFragment(parent: NodeBase, fragment: NodeBase, oldChild: NodeBase): void {
+  const added = Array.from(fragment.childNodes);
+  const previous = oldChild.previousSibling;
+  const next = oldChild.nextSibling;
+  suppressChildListMutations(parent, () => {
+    parent.insertBefore(fragment, oldChild);
+    parent.removeChild(oldChild);
+  });
+  recordChildListMutation(parent, added, [oldChild], previous, next);
 }
 
 const LEAF_PARENT_TYPES = new Set<number>([
@@ -1323,7 +1430,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     const sp = syntheticParent.get(other);
     if (sp === (this as object)) return true;
     const otherId: unknown = Reflect.get(Object(other), "_id");
-    if (typeof otherId !== "number") return false;
+    if (typeof otherId !== "number" || nodeHandle(other) !== dom) return false;
     let cur = otherId;
     let safety = 0;
     while (safety < MAX_NODE_ANCESTOR_HOPS) {
@@ -1462,16 +1569,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     assertDoctypeOnlyInDocument(this, child, "appendChild");
     assertNotTextIntoDocument(this, child, "appendChild");
     assertOneElementChild(this, child, "appendChild");
-    // A DOMParser node carries its handle in the private registry; validate above before
-    // adopting so a rejected appendChild never mutates the source parsed document.
-    const childDom = parsedHandle(child);
-    if (childDom && childDom !== dom) {
-      try {
-        adoptIntoDom(dom, child, document);
-      } catch {}
-    } else {
-      assertNotAncestor(this, child, "appendChild");
-    }
+    assertNotAncestor(this, child, "appendChild");
     let childNT;
     try {
       childNT = child.nodeType;
@@ -1508,7 +1606,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         });
         prevForCdp = k._id;
       }
-      recordChildListMutation(child, [], kids, null, null);
+      recordFragmentEmptied(child, kids);
       recordChildListMutation(this, kids, [], prevSiblingForAdd, null);
       for (const k of kids) {
         installConnectedNamedGlobals(k._id);
@@ -1601,26 +1699,11 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     assertCanHaveChildren(this, "insertBefore");
     assertNotAncestor(this, newChild, "insertBefore");
-    if (refChild && typeof refChild._id === "number" && refChild._id >= 0) {
-      let refParent: NodeBase | DetachedDocument | null = null;
-      try {
-        refParent = refChild.parentNode;
-      } catch {
-        refParent = null;
-      }
-      let parentMatches = refParent === this;
-      if (!parentMatches && typeof this._id === "number" && this._id >= 0) {
-        try {
-          const wp = dom.parentId(refChild._id);
-          parentMatches = wp >= 0 && wp === this._id;
-        } catch {}
-      }
-      if (!parentMatches) {
-        throw new DOMException(
-          "insertBefore: reference child is not a child of parent",
-          "NotFoundError",
-        );
-      }
+    if (refChild && refChild._id >= 0 && !isChildOf(refChild, this)) {
+      throw new DOMException(
+        "insertBefore: reference child is not a child of parent",
+        "NotFoundError",
+      );
     }
     assertNotDocumentChild(newChild, "insertBefore");
     assertNotAttrChild(newChild, "insertBefore");
@@ -1673,7 +1756,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         });
         prevForCdp = k._id;
       }
-      recordChildListMutation(newChild, [], kids, null, null);
+      recordFragmentEmptied(newChild, kids);
       recordChildListMutation(this, kids, [], prevSiblingForAdd, nextSiblingForAdd);
       for (const k of kids) {
         installConnectedNamedGlobals(k._id);
@@ -1683,8 +1766,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       ksInternals.documentRootChildrenChanged?.(this);
       return newChild;
     }
-    const newId = newChild._id;
-    if (typeof newId !== "number" || newId < 0) {
+    if (typeof newChild._id !== "number" || newChild._id < 0) {
       if (typeof newChild._serializeForAppend === "function") {
         if (refChild == null) {
           const html = newChild._serializeForAppend();
@@ -1696,6 +1778,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       throw notSupported("insertBefore: unsupported new child");
     }
     adoptForInsertion(this, newChild);
+    const newId = newChild._id;
     if (refChild === newChild) {
       const next = newChild.nextSibling;
       if (next) refChild = next;
@@ -1782,23 +1865,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (typeof child._id !== "number" || child._id < 0) {
       throw new DOMException("removeChild: child is not a child of parent", "NotFoundError");
     }
-    {
-      let pn: TreeParent | null = null;
-      try {
-        pn = child.parentNode;
-      } catch {
-        pn = null;
-      }
-      let parentMatches = pn === this;
-      if (!parentMatches && typeof this._id === "number" && this._id >= 0) {
-        try {
-          const wp = dom.parentId(child._id);
-          parentMatches = wp >= 0 && wp === this._id;
-        } catch {}
-      }
-      if (!parentMatches) {
-        throw new DOMException("removeChild: child is not a child of parent", "NotFoundError");
-      }
+    if (!isChildOf(child, this)) {
+      throw new DOMException("removeChild: child is not a child of parent", "NotFoundError");
     }
     // Adjust iterators and ranges before detaching, while the old tree position is still available.
     runIteratorPreRemove(child);
@@ -1831,29 +1899,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (!oldChild) {
       throw new TypeError("replaceChild: second argument is not a Node");
     }
-    {
-      let oldParent: TreeParent | null = null;
-      try {
-        oldParent = oldChild.parentNode;
-      } catch {
-        oldParent = null;
-      }
-      let parentMatches = oldParent === this;
-      if (
-        !parentMatches &&
-        typeof this._id === "number" &&
-        this._id >= 0 &&
-        typeof oldChild._id === "number" &&
-        oldChild._id >= 0
-      ) {
-        try {
-          const wp = dom.parentId(oldChild._id);
-          parentMatches = wp >= 0 && wp === this._id;
-        } catch {}
-      }
-      if (!parentMatches) {
-        throw new DOMException("replaceChild: old child is not a child of parent", "NotFoundError");
-      }
+    if (!isChildOf(oldChild, this)) {
+      throw new DOMException("replaceChild: old child is not a child of parent", "NotFoundError");
     }
     assertNotDocumentChild(newChild, "replaceChild");
     assertNotAttrChild(newChild, "replaceChild");
@@ -1864,6 +1911,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     if (typeof oldChild._id !== "number" || oldChild._id < 0) {
       throw notSupported("replaceChild: invalid old child");
+    }
+    if (newChild.nodeType === DOCUMENT_FRAGMENT_NODE) {
+      replaceChildWithFragment(this, newChild, oldChild);
+      return oldChild;
     }
     adoptForInsertion(this, newChild);
     const swapPrev = oldChild.previousSibling || null;
@@ -2225,9 +2276,7 @@ Object.assign(NodeBase, NODE_CONSTANTS);
 Object.assign(NodeBase.prototype, NODE_CONSTANTS);
 
 NodeBase.prototype.isSameNode = function (other) {
-  if (!other) return false;
-  // Object() so a primitive reads undefined, as `other._id` did.
-  return this === other || this._id === treeId(Object(other));
+  return !!other && sameNode(this, Object(other));
 };
 NodeBase.prototype.isEqualNode = function (other) {
   return isEqualNode(this, other);
@@ -2525,7 +2574,7 @@ function compareDocumentPosition(self: Idl.Node, other: Idl.Node): number {
   }
   const a = chain(self);
   const b = chain(other);
-  if (a[0] !== b[0]) {
+  if (!sameNode(a[0], b[0])) {
     const flag = DOCUMENT_POSITION_DISCONNECTED | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC;
     return (
       flag |
@@ -2535,7 +2584,7 @@ function compareDocumentPosition(self: Idl.Node, other: Idl.Node): number {
     );
   }
   let i = 0;
-  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  while (i < a.length && i < b.length && sameNode(a[i], b[i])) i++;
   if (i === a.length) {
     return DOCUMENT_POSITION_FOLLOWING | DOCUMENT_POSITION_CONTAINED_BY;
   }
@@ -2548,13 +2597,9 @@ function compareDocumentPosition(self: Idl.Node, other: Idl.Node): number {
   const bChild = b[i];
   for (let k = 0; k < kids.length; k++) {
     const kid = kids[k];
-    const kidId = kid ? treeId(kid) : undefined;
-    if (kids[k] === aChild || (kidId != null && kidId === treeId(aChild))) {
-      return DOCUMENT_POSITION_FOLLOWING;
-    }
-    if (kids[k] === bChild || (kidId != null && kidId === treeId(bChild))) {
-      return DOCUMENT_POSITION_PRECEDING;
-    }
+    if (!kid) continue;
+    if (sameNode(kid, aChild)) return DOCUMENT_POSITION_FOLLOWING;
+    if (sameNode(kid, bChild)) return DOCUMENT_POSITION_PRECEDING;
   }
   return DOCUMENT_POSITION_DISCONNECTED;
 }
