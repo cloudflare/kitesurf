@@ -407,6 +407,11 @@ pub(super) fn dense_mutable(vm: &mut Vm, id: ObjectId) -> bool {
 
 /// Returns true when an array's elements storage contains a hole.
 pub(super) fn elements_have_holes(vm: &Vm, id: ObjectId) -> bool {
+    range_has_holes(vm, id, 0..u64::MAX)
+}
+
+/// Returns true when `range` contains a hole, or when the storage is sparse.
+fn range_has_holes(vm: &Vm, id: ObjectId, range: core::ops::Range<u64>) -> bool {
     let Some(kind) = vm
         .heap
         .elements_of(id)
@@ -416,7 +421,11 @@ pub(super) fn elements_have_holes(vm: &Vm, id: ObjectId) -> bool {
     };
     match kind {
         ElementsKind::Sparse(_) => true,
-        ElementsKind::PackedValues(data) => data.iter().any(|value| value.is_empty()),
+        ElementsKind::PackedValues(data) => {
+            let end = range.end.min(data.len() as u64) as usize;
+            let start = range.start.min(end as u64) as usize;
+            data[start..end].iter().any(|value| value.is_empty())
+        }
         _ => false,
     }
 }
@@ -424,10 +433,21 @@ pub(super) fn elements_have_holes(vm: &Vm, id: ObjectId) -> bool {
 /// Returns a mutable dense array without holes after charging the `units` its fast path does;
 /// the generic fallback is charged per element access instead.
 pub(super) fn charged_dense(vm: &mut Vm, target: Value, units: u64) -> R<Option<ObjectId>> {
+    charged_dense_range(vm, target, units, 0..u64::MAX)
+}
+
+/// Like `charged_dense`, for an operation that touches only the elements in `range`. Looking for
+/// holes in the others would make each small change to a long array linear.
+pub(super) fn charged_dense_range(
+    vm: &mut Vm,
+    target: Value,
+    units: u64,
+    range: core::ops::Range<u64>,
+) -> R<Option<ObjectId>> {
     let Some(id) = target.as_object() else {
         return Ok(None);
     };
-    if !dense_mutable(vm, id) || elements_have_holes(vm, id) {
+    if !dense_mutable(vm, id) || range_has_holes(vm, id, range) {
         return Ok(None);
     }
     vm.charge_work(units)?;
