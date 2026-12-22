@@ -77,7 +77,6 @@ if (values["save-baseline"]) {
   process.exit(0);
 }
 
-if (values.pages && values.profile) throw new Error("--profile does not work with --pages yet");
 const known = names(values.pages ? "PAGES" : "WORKLOADS");
 const subset = values.pages ? "PAGE_SUBSET" : "SUBSET";
 const selected = positionals.length ? positionals : values.all ? known : names(subset);
@@ -116,7 +115,13 @@ function table(title, summaries, key, rows) {
     console.log(`${percent.toFixed(2).padStart(6)}%  ${name.slice(0, 140)}`);
   }
 }
-if (values.profile) {
+if (values.profile && values.pages) {
+  for (const { name, profiles } of results) {
+    table(`${name}: CPU time by part`, profiles, "areas", 12);
+    table(`${name}: CPU time by function`, profiles, "self", 40);
+    table(`${name}: CPU time by function and what it calls`, profiles, "inclusive", 70);
+  }
+} else if (values.profile) {
   const cpu = results.map((result) => result.cpu);
   table("CPU time by part", cpu, "areas", 30);
   table("CPU time by function", cpu, "self", 40);

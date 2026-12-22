@@ -2,15 +2,16 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// node page-run.mjs <speedometer> <engine dist> <page> <load | insert> [rounds]
+// node page-run.mjs <speedometer> <engine dist> <page> <load | insert> [rounds] [--profile]
 // Loads one page in the engine on workerd. Prints one line of JSON with the wall time and the CPU
 // time of workerd for each round, for the load and for the work on the page.
 
 import { readFileSync, readdirSync } from "node:fs";
 import { startEngine } from "../engine-server/server.mjs";
+import { startProfile } from "./page-profile.mjs";
 import { PAGES, servePages } from "./pages.mjs";
 
-const [root, dist, name, mode, rounds = "5"] = process.argv.slice(2);
+const [root, dist, name, mode, rounds = "5", profiled] = process.argv.slice(2);
 const page = PAGES[name];
 if (!page) throw new Error("unknown page: " + name);
 const TIMEOUT_MS = 60_000;
@@ -93,10 +94,12 @@ const server = await servePages(root);
 const { miniflare, url } = await startEngine({
   dist,
   port: 0,
+  inspectorPort: profiled ? 0 : undefined,
   handleStructuredLogs({ level, message }) {
     if (process.env.DEBUG_ENGINE) console.error(level, message.slice(0, 600));
   },
 });
+const profiles = [];
 const phases = { load: { wall: [], cpu: [] }, work: { wall: [], cpu: [] } };
 function record(phase, [wall, cpu]) {
   const now = [performance.now(), cpuMs()];
@@ -119,13 +122,15 @@ try {
     if (errorText) throw new Error(errorText);
     await until(client, `(${loaded}) && ${page.ready}`, "ready");
     const ready = record("load", start);
+    const stop = profiled && (await startProfile(await miniflare.getInspectorURL(), connect));
     await evaluate(client, page.work);
     await until(client, page.done, "done");
     record("work", ready);
+    if (stop) profiles.push(await stop());
   }
   const { byTarget } = await client.call("Kitesurf.getMemoryStats", {});
   const memoryBytes = Math.max(...Object.values(byTarget).map(wasmBytes));
-  console.log(JSON.stringify({ name, mode, phases, memoryBytes }));
+  console.log(JSON.stringify({ name, mode, phases, memoryBytes, profiles }));
   client.close();
 } finally {
   await miniflare.dispose();

@@ -16,9 +16,9 @@ const built = resolve(import.meta.dirname, "../engine");
 const saved = resolve(import.meta.dirname, "baseline-engine");
 const ROUNDS = mode === "quick" ? 3 : 6;
 
-function run(engine, scripts) {
+function run(engine, scripts, ...options) {
   const args = [resolve(import.meta.dirname, "page-run.mjs"), root, resolve(engine, "dist")];
-  const child = spawnSync(process.execPath, [...args, page, scripts, String(ROUNDS)], {
+  const child = spawnSync(process.execPath, [...args, page, scripts, String(ROUNDS), ...options], {
     encoding: "utf8",
     maxBuffer: 1 << 28,
   });
@@ -27,6 +27,12 @@ function run(engine, scripts) {
     throw new Error(`${page} (${scripts}): ${child.signal ?? ""} ${child.stderr.slice(-3000)}`);
   }
   return JSON.parse(line);
+}
+
+if (mode === "profile") {
+  const { profiles } = run(built, "insert", "--profile");
+  console.log(`WIND_RESULT:${invocation}:${JSON.stringify({ name: page, profiles })}`);
+  process.exit(0);
 }
 
 const environment = { cpu: cpus()[0].model, node: process.version };
