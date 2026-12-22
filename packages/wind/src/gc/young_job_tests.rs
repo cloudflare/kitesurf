@@ -121,6 +121,50 @@ fn an_old_async_generator_keeps_young_requests() {
     assert_seen(locals, "it.next($)", "it.next()");
 }
 
+/// A function keeps one record for all its waits. The record gets old in the first of them, and
+/// has to hold young registers and variables again in each of the others.
+#[test]
+fn a_function_that_waits_several_times_keeps_old_and_young_values() {
+    let script = "var seen = [], open;
+        const gate = () => new Promise((resolve, reject) => { open = [resolve, reject] });
+        const steps = async (first) => {
+            const all = []; let last = first; const get = () => last;
+            for (let i = 0; i < 4; i++) {
+                const own = $; all.push(own); last = own;
+                let sent; try { sent = await gate() } catch (reason) { sent = reason }
+                seen.push([first, own, get(), sent, ...all].map(read).join(''));
+            }
+            return $;
+        };
+        (async () => {
+            const kept = $, result = await steps($);
+            seen.push([kept, result].map(read).join(''));
+        })(); 0";
+    let kinds = ["young()", "full()", "full(); young()", "young(); full()"];
+    for &source in sources() {
+        for first in 0..kinds.len() {
+            let mut engine = engine();
+            run(&mut engine, &script.replace('$', source));
+            for step in 0..4 {
+                let collect = kinds[(first + step) % kinds.len()];
+                run(
+                    &mut engine,
+                    &format!("{collect}; churn(); young(); churn(); 0"),
+                );
+                // Every other wait ends with an error.
+                // The frame then goes on in the `catch`.
+                run(&mut engine, &format!("open[{}]({source}); 0", step % 2));
+            }
+            let expected = "77777,777777,7777777,77777777,77";
+            assert_eq!(
+                run(&mut engine, "seen.join()"),
+                expected,
+                "{source} {first}"
+            );
+        }
+    }
+}
+
 /// An embedder can have its own queue. The jobs in it are kept by the VM as well.
 struct Queueing {
     accepts: bool,

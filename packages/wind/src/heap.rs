@@ -29,7 +29,7 @@ pub use elements::{ElementsArena, ElementsKind, SparseElements};
 pub(crate) use ordered::{Entry, MapData, SetData};
 pub(crate) use promise::{
     AsyncQueue, AsyncRequest, AsyncStage, AsyncState, CombinatorKind, Completion, ElementOutcome,
-    NativeSlots, Reaction, ReactionTarget,
+    NativeSlots, Phase, Reaction, ReactionTarget,
 };
 pub use promise::{PromiseData, PromiseState};
 pub(crate) use trace::{Edges, Trace};

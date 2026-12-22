@@ -302,14 +302,6 @@ const META_CLOSURE: usize = 0; const META_ARGC: usize = 1; pub(super) const META
 pub(super) const META_YIELDED: usize = 4; pub(super) const META_DELEGATE: usize = 5; pub(super) const META_NEXT: usize = 6; pub(super) const META_YIELDSTAR: usize = 7; pub(super) const META_INITIAL: usize = 8; pub(super) const META_AWAIT: usize = 9;
 const HIDDEN_ASYNC_PROTO: &str = "__ks_async_gen_proto";
 
-/// Returns whether the top call frame is a suspendable async function frame.
-pub(crate) fn is_async_fn_frame(vm: &Vm) -> bool {
-    let Some(frame) = vm.frames.last().copied() else { return false; };
-    if !frame.has_flag(FRAME_IS_GENERATOR) { return false; }
-    vm.chunks.get(frame.chunk).and_then(|e| e.as_resident()).is_some_and(|b| {
-        b.flags.has(ChunkFlags::ASYNC) && !b.flags.has(ChunkFlags::GENERATOR)
-    })
-}
 /// Returns whether the top call frame is an async generator frame.
 pub(crate) fn is_async_gen_frame(vm: &Vm) -> bool {
     let Some(frame) = vm.frames.last().copied() else { return false; };
@@ -326,7 +318,7 @@ pub(super) enum Delegation { Yield(Value), CompleteReturn(Value), ResumeBody(Val
 pub(super) enum StepResult { Done(Value), Yield(Value), Raw(Value) }
 enum GenRun { Return(Value), Throw(Value), Error(JsError) }
 /// Where a resumed body stopped. What it yielded stays in the frame, because callers differ
-/// in what they make of it: generators build a result object, async functions subscribe.
+/// in what they make of it: generators build a result object, async generators subscribe.
 pub(super) enum Ran { Suspended, Returned(Value), Thrown(Value) }
 
 fn hidden_global(vm: &mut Vm, name: &str) -> Option<Value> { let atom = vm.atoms.intern(name); vm.global_binding(atom).map(|b| b.value) }
@@ -382,7 +374,7 @@ pub(super) fn create_generator(vm: &mut Vm, closure: ObjectId, argc: u16, meta: 
     let base = vm.enter_roots(); vm.root_temp(Value::from_object(closure));
     for &value in &saved { vm.root_temp(value); }
     let mut header = ObjHeader::new(ObjectKind::Generator); header.shape = ShapeId::EMPTY; header.proto = proto_override.or(vm.intrinsics.object_proto);
-    let id = vm.rooted_alloc_object(SlabClass::Class3, header);
+    let id = vm.rooted_alloc_object(SlabClass::Class0, header);
     let value = Value::from_object(id); vm.root_temp(value);
     let gen_raw = vm.heap.generators.alloc_raw(GeneratorData {
         state,
@@ -937,13 +929,13 @@ pub(crate) fn generator_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: 
     outcome?.map_err(|thrown| crate::vm::exception::thrown_to_error(vm, host, thrown))
 }
 }
-pub(crate) use async_fn::{call_async_fn, resume_async_fn};
+pub(crate) use async_fn::{await_in_async_fn, call_async_fn, is_async_fn_frame, resume_async_fn};
 pub(crate) use async_gen::{
     async_generator_next, async_generator_return, async_generator_throw, resume_async_generator,
 };
 pub(crate) use gen_impl::{
     GenOp, create_suspended_generator, generator_method, handle_await, handle_yield,
-    is_async_fn_frame, is_async_gen_frame,
+    is_async_gen_frame,
 };
 #[cfg(test)]
 mod tests;

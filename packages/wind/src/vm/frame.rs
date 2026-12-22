@@ -41,6 +41,10 @@ pub const FRAME_IS_DELEGATE: u16 = 1 << 10;
 /// them on the handle stack and goes on at once.
 pub const FRAME_COLLECTS: u16 = 1 << 11;
 
+/// An async function. Its `await` ends the loop that runs it and leaves the frame in place, for
+/// the code that started the loop to put away.
+pub const FRAME_IS_ASYNC: u16 = 1 << 12;
+
 /// Names no register, as a frame always has fewer. A setter returns to it, because assignments
 /// ignore what the setter returns.
 pub const NO_RESULT: u16 = u16::MAX;

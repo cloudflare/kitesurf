@@ -198,7 +198,7 @@ impl<'a> Compiler<'a> {
             let result_ready = self.new_label();
             self.emit_jmp_if_false_label(async_mode, sync_step, span);
             self.emit_call_zero(result, next, iter, span)?;
-            self.emit_ext(ExtOp::Await, result as u16, result as u32, span);
+            self.emit_await_op(result, result, span);
             self.emit_jmp_label(result_ready, span);
             self.bind_label(sync_step);
             self.emit_call_zero(result, next, iter, span)?;
@@ -223,7 +223,7 @@ impl<'a> Compiler<'a> {
             self.emit_jmp_if_false_label(async_mode, await_val, span);
             self.emit_jmp_label(val_ready, span);
             self.bind_label(await_val);
-            self.emit_ext(ExtOp::Await, val as u16, val as u32, span);
+            self.emit_await_op(val, val, span);
             self.bind_label(val_ready);
         } else {
             self.bind_label(stepped);
@@ -464,7 +464,7 @@ impl<'a> Compiler<'a> {
         let result = self.alloc_temp(span)?;
         self.emit_call_zero(result, ret, iter, span)?;
         if is_async {
-            self.emit_ext(ExtOp::Await, result as u16, result as u32, span);
+            self.emit_await_op(result, result, span);
         }
         self.emit_require_object(result, span)?;
         self.bind_label(skip_call);

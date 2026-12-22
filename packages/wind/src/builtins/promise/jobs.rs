@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use crate::builtins::{R, arg, err, with_roots};
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_CALLABLE, ObjectKind, PromiseState, Reaction};
+use crate::heap::{FLAG_CALLABLE, ObjectKind, Reaction};
 use crate::host::{HostHooks, RejectionOp};
 use crate::value::{ObjectId, Value};
 use crate::vm::{NATIVE_WORK_PER_STEP, Vm};
@@ -26,27 +26,32 @@ enum Kind {
     Callback(Value),
     React {
         reaction: Reaction,
-        state: PromiseState,
+        rejected: bool,
         result: Value,
     },
     CallThen {
         promise: ObjectId,
-        thenable: Value,
-        then: Value,
+        thenable: ObjectId,
+        then: ObjectId,
     },
     ReportRejection(ObjectId),
 }
 
+// A page that starts many promises at once has a job for each of them in the queue, which grows
+// by doubling. So one more word per job can cost it a megabyte.
+const _: () = assert!(size_of::<Job>() == 32);
+
 impl Job {
-    pub(super) fn react(reaction: Reaction, state: PromiseState, result: Value) -> Self {
+    pub(super) fn react(reaction: Reaction, outcome: Result<Value, Value>) -> Self {
+        let (Ok(result) | Err(result)) = outcome;
         Self(Kind::React {
             reaction,
-            state,
+            rejected: outcome.is_err(),
             result,
         })
     }
 
-    pub(super) fn call_then(promise: ObjectId, thenable: Value, then: Value) -> Self {
+    pub(super) fn call_then(promise: ObjectId, thenable: ObjectId, then: ObjectId) -> Self {
         Self(Kind::CallThen {
             promise,
             thenable,
@@ -72,9 +77,9 @@ impl Job {
                 thenable,
                 then,
             } => {
-                visit(Value::from_object(promise));
-                visit(thenable);
-                visit(then);
+                for id in [promise, thenable, then] {
+                    visit(Value::from_object(id));
+                }
             }
             Kind::ReportRejection(promise) => visit(Value::from_object(promise)),
         }
@@ -85,6 +90,16 @@ pub(super) fn enqueue(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Job) {
     if host.queue_microtask(vm, job).is_none() {
         vm.microtasks.push_back(job);
     }
+}
+
+/// Takes the oldest job. A burst of jobs should not hold on to its memory once the queue is
+/// empty again.
+fn next_job(queue: &mut VecDeque<Job>) -> Option<Job> {
+    let job = queue.pop_front();
+    if queue.is_empty() && queue.capacity() > 1024 {
+        queue.shrink_to_fit();
+    }
+    job
 }
 
 fn is_callable(vm: &Vm, value: Value) -> bool {
@@ -118,14 +133,11 @@ pub fn run_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Job) -> R<()> {
             Kind::Callback(callback) => run_callback(vm, host, callback),
             Kind::React {
                 reaction,
-                state,
+                rejected,
                 result,
             } => {
                 vm.charge_work(NATIVE_WORK_PER_STEP)?;
-                let outcome = match state {
-                    PromiseState::Rejected => Err(result),
-                    _ => Ok(result),
-                };
+                let outcome = if rejected { Err(result) } else { Ok(result) };
                 reactions::run(vm, host, reaction, outcome)
             }
             Kind::CallThen {
@@ -134,7 +146,8 @@ pub fn run_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Job) -> R<()> {
                 then,
             } => {
                 vm.charge_work(NATIVE_WORK_PER_STEP)?;
-                reactions::call_then(vm, host, promise, thenable, then)
+                reactions::call_then(vm, host, promise, thenable, then);
+                Ok(())
             }
             Kind::ReportRejection(promise) => {
                 if state::note_unhandled(vm, promise) {
@@ -151,7 +164,7 @@ pub fn run_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Job) -> R<()> {
 pub fn drain_microtasks(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, max_steps: usize) -> R<usize> {
     let mut count = 0usize;
     while count < max_steps {
-        let Some(job) = vm.microtasks.pop_front() else {
+        let Some(job) = next_job(&mut vm.microtasks) else {
             break;
         };
         run_job(vm, host, job)?;
@@ -184,14 +197,10 @@ impl Vm {
         self.host_microtasks.push_back(job);
     }
 
-    /// Pops the oldest accepted microtask for the embedder callback to run. A burst of jobs
-    /// should not hold on to its memory once the queue is empty again.
+    /// Pops the oldest accepted microtask for the embedder callback to run. Whatever the job
+    /// refers to is no longer a root until `run_job` gets it.
     pub fn pop_host_microtask(&mut self) -> Option<Job> {
-        let job = self.host_microtasks.pop_front();
-        if self.host_microtasks.is_empty() && self.host_microtasks.capacity() > 1024 {
-            self.host_microtasks.shrink_to_fit();
-        }
-        job
+        next_job(&mut self.host_microtasks)
     }
 
     /// Drops the newest accepted job when the embedder could not schedule it. Any other job

@@ -35,8 +35,8 @@ impl Entry {
     /// Strict functions take any receiver as it is, and arrow functions ignore theirs.
     pub(crate) const CONVERTS_THIS: u64 = 1 << 37;
     pub(crate) const CAPTURES: u64 = 1 << 38;
-    /// A generator whose frame can go on in the loop that asks for its next value. Async
-    /// functions and async generators suspend too, but only promise jobs continue those.
+    /// The frame can go on after it was suspended: a generator in the loop that asks for its next
+    /// value, an async function in a job. Async generators do more, and go another way.
     pub(crate) const RESUMES: u64 = 1 << 39;
 
     /// Returns `None` for code that could run past its end. The interpreter loop relies on the
@@ -49,7 +49,7 @@ impl Entry {
         const NEVER_NEW: u16 =
             UNUSUAL | ChunkFlags::ARROW | ChunkFlags::METHOD | ChunkFlags::DERIVED_CTOR;
         let flags = body.flags;
-        let resumes = flags.has(ChunkFlags::GENERATOR) && !flags.has(ChunkFlags::ASYNC);
+        let resumes = flags.has(ChunkFlags::GENERATOR) != flags.has(ChunkFlags::ASYNC);
         let constructs = if flags.has(ChunkFlags::CONSTRUCTOR) {
             Self::CONSTRUCTS_CLASS
         } else {
@@ -158,7 +158,9 @@ mod tests {
             let entry = entry(flags);
             assert_eq!(WAYS.map(|way| entry.has(way)), expected, "{flags:#x}");
             assert_eq!((entry.registers(), entry.parameters()), (300, 7));
-            assert_eq!(entry.has(Entry::RESUMES), flags == ChunkFlags::GENERATOR);
+            const SUSPENDS: u16 = ChunkFlags::GENERATOR | ChunkFlags::ASYNC;
+            let resumes = !matches!(flags & SUSPENDS, 0 | SUSPENDS);
+            assert_eq!(entry.has(Entry::RESUMES), resumes, "{flags:#x}");
         }
         assert!(entry(0).has(Entry::CONVERTS_THIS));
         assert!(!entry(ChunkFlags::ARROW).has(Entry::CONVERTS_THIS));
