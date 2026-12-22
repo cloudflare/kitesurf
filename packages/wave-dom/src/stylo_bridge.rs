@@ -95,6 +95,8 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static PART_COLLECTION_DEPTH: Cell<u32> = const { Cell::new(0) };
     static RESTYLED_LAYOUT_DIRTY: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
+    static REPLACED_STYLES: RefCell<Vec<(NodeId, ElementStyles)>> =
+        const { RefCell::new(Vec::new()) };
     static RESTYLE_LAYOUT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static RESTYLE_CONSTRUCT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static RESTYLE_COUNTERS_CHANGED: Cell<bool> = const { Cell::new(false) };
@@ -304,6 +306,23 @@ fn has_fixed_background_attachment(style: &ComputedValues) -> bool {
 
 fn generated_styles(styles: &ElementStyles) -> [Option<&ServoArc<ComputedValues>>; 3] {
     crate::BOX_PSEUDOS.map(|pseudo| styles.pseudos.get(&pseudo))
+}
+
+/// Whether nothing was cascaded between the two, not even to an equal style. Whoever keeps
+/// something made from a style only has to look again if this is false.
+fn are_same_styles(old: &ElementStyles, new: &ElementStyles) -> bool {
+    let first_line = &PseudoElement::FirstLine;
+    generated_styles(old)
+        .into_iter()
+        .zip(generated_styles(new))
+        .chain([
+            (old.get_primary(), new.get_primary()),
+            (old.pseudos.get(first_line), new.pseudos.get(first_line)),
+        ])
+        .all(|pair| match pair {
+            (Some(old), Some(new)) => ServoArc::ptr_eq(old, new),
+            (old, new) => old.is_none() && new.is_none(),
+        })
 }
 
 /// Whether the element or one of its pseudo-elements has a fixed background, any of which
@@ -1767,6 +1786,7 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let paint_changed =
             bits != 0 || !had_style || old_fixed_bg != new_fixed_bg || first_line_changed;
         let node_id = element.node_id();
+        let is_restyled = !are_same_styles(&old_styles, &data.styles);
         data.clear_restyle_flags_and_damage();
         drop(data);
         if layout_changed {
@@ -1798,6 +1818,9 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         if is_restyled_item {
             let old_primary = old_styles.get_primary().cloned();
             RESTYLED_ITEMS.with(|items| items.borrow_mut().push((node_id, old_primary)));
+        }
+        if is_restyled {
+            REPLACED_STYLES.with(|styles| styles.borrow_mut().push((node_id, old_styles)));
         }
     }
 
@@ -2040,6 +2063,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     let _auto_dir_guard = AutoDirCacheGuard::enter();
     HINT_BLOCKS.with(|blocks| blocks.borrow_mut().clear());
     RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().clear());
+    REPLACED_STYLES.with(|styles| styles.borrow_mut().clear());
     RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(false));
     RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(false));
     RESTYLE_COUNTERS_CHANGED.with(|flag| flag.set(false));
@@ -2211,6 +2235,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         }
     }
     doc.note_restyled_markers(markers);
+    doc.note_replaced_styles(REPLACED_STYLES.take());
     let restyled = RESTYLED_LAYOUT_DIRTY.with(|dirty| std::mem::take(&mut *dirty.borrow_mut()));
     let had_restyled = !restyled.is_empty();
     for id in restyled {

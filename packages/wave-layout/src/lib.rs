@@ -21,6 +21,7 @@ pub mod query;
 mod query_ext;
 #[cfg(test)]
 mod reshape_tests;
+pub mod restyle;
 pub mod round_grid;
 #[cfg(test)]
 mod sibling_visits;
@@ -135,6 +136,7 @@ pub struct LayoutEngine {
     /// them visits every box of the page.
     first_line_sources: FxHashMap<BoxId, FirstLineSource>,
     scroll_by_node: HashMap<NodeId, (BoxId, PhysicalPoint)>,
+    laid_out_with: Option<restyle::LayoutInputs>,
 }
 
 /// Layout position, scroll offset and visible rows that a fragment passes to its children, from
@@ -226,6 +228,7 @@ impl LayoutEngine {
         let _ = self.layout_pass(doc, text, true);
         doc.clear_all_layout_dirty();
         doc.clear_replaced_texts();
+        doc.clear_unstyled_change();
         // Counters and slots only matter to the boxes, which are up to date now. Left in place,
         // they would ask every later resolve for new boxes until something painted.
         let mut damage = doc.take_damage();
@@ -241,6 +244,7 @@ impl LayoutEngine {
         text: &mut TextContext,
         incremental: bool,
     ) -> &FragmentTree {
+        self.laid_out_with = Some(self.inputs(doc, text));
         let viewport = doc.viewport();
         let viewport_key = (viewport.width, viewport.height);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;

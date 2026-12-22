@@ -130,6 +130,27 @@ fn a_restyled_pseudo_element_is_damage_beside_another_restyle() {
 }
 
 #[test]
+fn a_sibling_that_a_rule_restyles_is_damage() {
+    let page = "<!DOCTYPE html><style>#a.on ~ #c{color:#c00}</style>\
+        <body><p id=a>a</p><p id=b>b</p><p id=c>c</p>";
+    let dom = DomHandle::new(page, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    dom.take_damage_summary();
+    let [changed, between, restyled] =
+        ["#a", "#b", "#c"].map(|id| dom.query_selector(id).unwrap() as u32);
+    dom.set_attribute(changed, "class", "on");
+    dom.resolve_layout();
+    let summary = dom.take_damage_summary();
+    let damaged = screencast_ids(&summary);
+    assert!(
+        damaged.contains(&restyled),
+        "a partial frame must repaint it: {summary}"
+    );
+    assert!(!damaged.contains(&between), "only what changed: {summary}");
+}
+
+#[test]
 fn recoloring_a_shadow_wrapper_damages_the_elements_slotted_in_it() {
     let page = "<!DOCTYPE html><body><div id=h><p id=x>slotted</p></div><p id=other>other</p>";
     let dom = DomHandle::new(page, "https://example.com/");
