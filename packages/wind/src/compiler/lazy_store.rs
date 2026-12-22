@@ -773,7 +773,7 @@ impl<'a> Compiler<'a> {
         let strict = func.strict || self.funcs[parent].strict;
         let bits = func.lazy;
         let params = func.params;
-        let refs = func.lazy_refs.clone();
+        let refs = self.arena.names(func.lazy_refs).to_vec();
         let func_kind = func.kind;
         let parse_flags = lazy_span_flags(func, strict);
         let free_refs = free_reference_atoms(

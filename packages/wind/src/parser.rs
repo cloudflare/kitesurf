@@ -548,7 +548,7 @@ impl<'a> Parser<'a> {
         self.ctx.in_switch = 0;
     }
 
-    pub(crate) fn restore_scope(&mut self, saved: SavedContext) -> Vec<Atom> {
+    pub(crate) fn restore_scope(&mut self, saved: SavedContext) -> Range {
         // Direct eval in an arrow can name `arguments` and `new.target`, which resolve outside
         // the arrow; the enclosing function must store both so the arrow can capture them.
         let inner_mentions_arguments = self.mentions_arguments || self.has_direct_eval;
