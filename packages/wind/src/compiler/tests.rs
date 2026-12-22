@@ -14,11 +14,13 @@ mod eval_scope;
 mod eval_slots;
 mod features;
 mod function_names;
+mod global_tdz;
 mod new_target;
 mod private_names;
 mod register_reuse;
 mod super_home;
 mod tagged_template;
+mod typeof_parens;
 mod updates;
 mod wide_local_calls;
 

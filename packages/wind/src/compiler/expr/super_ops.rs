@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
-use crate::compiler::scope::{Binding, BindingKind, NameList, Resolved, pattern_names};
+use crate::compiler::scope::{Binding, BindingKind, Resolved};
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -278,35 +278,14 @@ impl<'a> Compiler<'a> {
         None
     }
 
-    /// Copies own enumerable properties excluding `excluded` into a new object.
     pub(crate) fn global_lexical_tdz(&self, atom: Atom, at: u32) -> bool {
         let Some(binding) = self.lookup_binding_info(atom) else {
             return false;
         };
-        if !binding.global
-            || !binding.kind.is_lexical()
-            || binding.kind == crate::compiler::scope::BindingKind::Const
-        {
-            return false;
-        }
-        for stmt in &self.arena.stmts {
-            let StmtKind::VarDecl { kind, decls } = &stmt.kind else {
-                continue;
-            };
-            if matches!(kind, VarKind::Var) {
-                continue;
-            }
-            for declarator in self.arena.declarators(*decls) {
-                let mut names = NameList::new();
-                pattern_names(self.arena, declarator.pat, &mut names);
-                if names.iter().any(|&(name, _)| name == atom)
-                    && at < self.arena.pat(declarator.pat).span.start
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        binding.global
+            && binding.kind.is_lexical()
+            && binding.kind != BindingKind::Const
+            && at < binding.init_pos
     }
 
     pub(crate) fn emit_object_rest(

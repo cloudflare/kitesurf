@@ -83,3 +83,49 @@ fn object_literal_member_names() {
         assert_eq!(eval(source), *expected, "{source}");
     }
 }
+
+#[test]
+fn named_function_expression_binding_assignments() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"let r; let f = function F(){ F = 1; return F }; (f() === f) + ":" + (typeof F === "undefined")"#,
+            "true:true",
+        ),
+        (
+            r#"let r; let f = function F(){ r = (F = 1); return F }; (f() === f) + ":" + (r === 1)"#,
+            "true:true",
+        ),
+        (
+            r#"let r; let f = function F(){ r = (F &&= 5); return F }; (f() === f) + ":" + (r === 5)"#,
+            "true:true",
+        ),
+        (
+            r#"let r; let f = function F(){ (() => { F = 1 })(); r = F; return F }; (f() === f) + ":" + (r === f)"#,
+            "true:true",
+        ),
+        (
+            r#"let n = 0; let f = function F(){ n += (F = 2); return F }; (f() === f) + ":" + (n === 2)"#,
+            "true:true",
+        ),
+        (
+            r#"let f = function F(){ F++; return F }; f() === f"#,
+            "true",
+        ),
+        (
+            r#"let f = function F(){ "use strict"; F = 1 }; try { f(); "no" } catch(e) { e.constructor.name }"#,
+            "TypeError",
+        ),
+        (
+            r#"let f = function F(){ "use strict"; F++; return F }; try { f(); "no" } catch(e) { e.constructor.name }"#,
+            "TypeError",
+        ),
+        (
+            r#"let f = function F(){ "use strict"; F &&= 1 }; try { f(); "no" } catch(e) { e.constructor.name }"#,
+            "TypeError",
+        ),
+        (r#"var f = function F(){ return F }; f() === f"#, "true"),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}

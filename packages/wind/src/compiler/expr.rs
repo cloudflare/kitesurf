@@ -564,8 +564,13 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_typeof(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
-        if let ExprKind::Identifier(atom) = self.arena.expr(arg).kind {
-            let arg_span = self.arena.expr(arg).span;
+        let mut inner = arg;
+        while let ExprKind::Paren { inner: next } = &self.arena.expr(inner).kind {
+            inner = *next;
+        }
+        if let ExprKind::Identifier(atom) = &self.arena.expr(inner).kind {
+            let atom = *atom;
+            let arg_span = self.arena.expr(inner).span;
             match self.resolve_name(atom)? {
                 Resolved::Dynamic { depth } => {
                     return self.emit_dynamic_typeof(atom, depth, dst, span, arg_span);

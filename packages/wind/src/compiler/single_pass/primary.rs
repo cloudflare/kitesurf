@@ -55,6 +55,9 @@ impl SinglePass<'_> {
             Tk::Keyword(Kw::Typeof) => {
                 let span = self.cur_span();
                 self.bump()?;
+                if matches!(self.cur.kind, Tk::Punct(P::LParen)) {
+                    return Err(());
+                }
                 let (arg, _) = self.parse_unary()?;
                 if let Ev::Const(cv) = &arg {
                     let text = match cv {
