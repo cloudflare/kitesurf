@@ -47,7 +47,7 @@ fn has_op(body: &ChunkBody, op: Opcode) -> bool {
     let mut pc = 0usize;
     while pc < body.code.len() {
         let word = body.code[pc];
-        if crate::compiler::pairs::single_op(word) == op {
+        if decode_op(word) == op {
             return true;
         }
         pc += if decode_op(word) == Opcode::Ext { 2 } else { 1 };
@@ -60,7 +60,7 @@ fn count_op(body: &ChunkBody, op: Opcode) -> usize {
     let mut pc = 0usize;
     while pc < body.code.len() {
         let word = body.code[pc];
-        if crate::compiler::pairs::single_op(word) == op {
+        if decode_op(word) == op {
             count += 1;
         }
         pc += if decode_op(word) == Opcode::Ext { 2 } else { 1 };

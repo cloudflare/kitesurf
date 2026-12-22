@@ -196,9 +196,9 @@ fn own_overflow_set(vm: &mut Vm, shape: ShapeId, slot: u32, id: ObjectId, value:
         return false;
     }
     let index = (slot & 0x7FFF).checked_sub(u32::from(header.inline_cap));
-    let values = vm.heap.overflows.get_raw_mut(header.aux);
+    let values = vm.heap.overflows.get_raw_mut_same_bytes(header.aux);
     match index.zip(values) {
-        Some((index, values)) if (index as usize) < values.len() => {
+        Some((index, mut values)) if (index as usize) < values.len() => {
             values[index as usize] = value;
             true
         }

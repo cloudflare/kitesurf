@@ -911,7 +911,6 @@ impl<'a> Compiler<'a> {
             ctor_samples: f.ctor_samples,
         };
         crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
-        crate::compiler::pairs::mark_pairs(&mut body.code);
         verify_chunk_inner(&body)?;
         let fast_regs = f.max_fast_regs;
         self.cur = f.parent.unwrap_or(0);

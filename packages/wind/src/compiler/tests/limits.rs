@@ -515,7 +515,7 @@ fn short_chains_and_private_in_keep_their_paths() {
     let gets = body
         .code
         .iter()
-        .filter(|&&word| crate::compiler::pairs::single_op(word) == Opcode::GetPropIc)
+        .filter(|&&word| crate::compiler::bytecode::decode_op(word) == Opcode::GetPropIc)
         .count();
     assert_eq!(gets, 2, "code={:?}", body.code);
     let (chunks, _, id) = super::compile_source("a&&b").expect("compile");

@@ -138,15 +138,6 @@ fn invalid(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
 }
 
-/// The first half of a pair reads the operands of the second without looking at its opcode.
-/// The second is an instruction of its own, so its operands are checked when its turn comes.
-fn check_next(body: &ChunkBody, pc: usize, expected: Opcode) -> Result<(), JsError> {
-    match body.code.get(pc + 1) {
-        Some(&next) if decode_op(next) == expected => Ok(()),
-        _ => Err(invalid("incomplete instruction pair")),
-    }
-}
-
 #[inline]
 fn check_reg(reg: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(reg) < max_regs {
@@ -489,15 +480,6 @@ fn verify_instruction(
     match op {
         Opcode::Mov => {
             check_reg2(a, b, max)?;
-        }
-        Opcode::MovPair => {
-            check_reg2(a, b, max)?;
-            check_next(body, pc, Opcode::Mov)?;
-        }
-        Opcode::GetPropPair => {
-            check_reg2(a, b, max)?;
-            check_index(u32::from(c), body.ics.len(), "ic")?;
-            check_next(body, pc, Opcode::GetPropIc)?;
         }
         Opcode::LoadConst => {
             check_reg(a, max)?;

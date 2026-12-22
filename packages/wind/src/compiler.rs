@@ -16,7 +16,6 @@ mod ic_slots;
 pub mod lazy;
 mod module;
 mod operand_order;
-mod pairs;
 mod pattern;
 mod private_names;
 mod retarget;

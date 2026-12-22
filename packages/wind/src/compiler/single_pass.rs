@@ -705,7 +705,6 @@ impl<'a> SinglePass<'a> {
             ctor_samples: f.ctor_samples,
         };
         super::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
-        super::pairs::mark_pairs(&mut body.code);
         super::verify::verify_chunk_inner(&body).map_err(|_| ())?;
         let raw = self.base_chunk + self.built.len() as u32 + 1;
         let id = ChunkId::new(core::num::NonZeroU32::new(raw).ok_or(())?);
