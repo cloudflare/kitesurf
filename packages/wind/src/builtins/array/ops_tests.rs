@@ -13,6 +13,20 @@ fn failure(source: &str) -> ErrorKind {
 }
 
 #[test]
+#[rustfmt::skip]
+fn index_of_respects_length_change_and_proxy_has() {
+    let rows: &[(&str, &str)] = &[
+        ("(function(){var log=[];var arr=[1,null,3];Object.setPrototypeOf(arr,new Proxy(Array.prototype,new Proxy({has:function(t,pk){log.push('Has:'+String(pk));return Reflect.has(t,pk)}},{get:function(t,pk,r){if(pk in t)return Reflect.get(t,pk,r);throw new Error('Unexpected trap '+String(pk))}})));Array.prototype.indexOf.call(arr,100,{valueOf:function(){arr.length=0;return 0}});return log.join(',')})()", "Has:0,Has:1,Has:2"),
+        ("(function(){var log=[];var arr=[5,undefined,7];Object.setPrototypeOf(arr,new Proxy(Array.prototype,new Proxy({has:function(t,pk){log.push('Has:'+String(pk));return Reflect.has(t,pk)}},{get:function(t,pk,r){if(pk in t)return Reflect.get(t,pk,r);throw new Error('trap')}})));Array.prototype.lastIndexOf.call(arr,100,{valueOf:function(){arr.length=0;return 2}});return log.join(',')})()", "Has:2,Has:1,Has:0"),
+        ("[1,2,3].indexOf(2)+'|'+[1,2,3].lastIndexOf(2)+'|'+[1,2,3].includes(2)+'|'+[1,2,3].indexOf(9)", "1|1|true|-1"),
+        ("(function(){var a=[1,2,3];var r=a.indexOf(3,{valueOf:function(){a.length=1;return 0}});return r+'|'+a.indexOf(1)})()", "-1|0"),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
+
+#[test]
 fn array_iterator_next_checks_typed_array_bounds() {
     let throwing = [
         "var rab=new ArrayBuffer(16,{maxByteLength:32});var ta=new Int32Array(rab,0,4);\

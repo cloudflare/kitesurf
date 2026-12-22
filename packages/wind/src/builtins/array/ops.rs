@@ -562,6 +562,7 @@ fn dense_search(
     target: Value,
     search: Value,
     from: u64,
+    len: u64,
     mode: IndexEqMode,
 ) -> Option<Option<u32>> {
     let id = target.as_object()?;
@@ -572,11 +573,17 @@ fn dense_search(
         return None;
     };
     let from = from32;
+    if u64::from(crate::builtins::array_len(vm, id)) != len {
+        return None;
+    }
     let elements = vm.heap.elements_of(id)?;
     let kind = vm.heap.elements.get(elements)?;
     let found = match kind {
         ElementsKind::Sparse(_) => return None,
-        ElementsKind::Empty => None,
+        ElementsKind::Empty => {
+            if len != 0 { return None; }
+            None
+        }
         ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_) => {
             array_ops::index_of_dense(kind, search, from, mode)
         }
@@ -630,7 +637,7 @@ pub(super) fn index_of(
     }
     let search = arg(args, 0);
     let from = from_index(vm, arg(args, 1), len)?;
-    if let Some(found) = dense_search(vm, this, search, from, IndexEqMode::StrictEq) {
+    if let Some(found) = dense_search(vm, this, search, from, len, IndexEqMode::StrictEq) {
         vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
         return Ok(found.map_or(Value::from_i32(-1), index_key));
     }
@@ -695,7 +702,7 @@ pub(super) fn includes(
     }
     let search = arg(args, 0);
     let from = from_index(vm, arg(args, 1), len)?;
-    if let Some(found) = dense_search(vm, this, search, from, IndexEqMode::SameValueZero) {
+    if let Some(found) = dense_search(vm, this, search, from, len, IndexEqMode::SameValueZero) {
         vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
         return Ok(if found.is_some() { TRUE } else { FALSE });
     }

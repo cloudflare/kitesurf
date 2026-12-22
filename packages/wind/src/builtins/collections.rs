@@ -527,14 +527,6 @@ fn set_this_payload(vm: &Vm, this: Value) -> R<u32> {
 }
 
 #[rustfmt::skip]
-fn root_values(vm: &mut Vm, payload: u32) -> Vec<Value> {
-    let mut cursor = 0;
-    let values: Vec<Value> = core::iter::from_fn(|| next_entry(vm, payload, &mut cursor)).collect();
-    for &value in &values { vm.root_temp(value); }
-    values
-}
-
-#[rustfmt::skip]
 fn for_each_live_set(vm: &mut Vm, payload: u32, mut f: impl FnMut(&mut Vm, Value) -> R<bool>) -> R<bool> {
     let mut cursor = 0;
     while let Some(value) = next_entry(vm, payload, &mut cursor) {
@@ -544,12 +536,20 @@ fn for_each_live_set(vm: &mut Vm, payload: u32, mut f: impl FnMut(&mut Vm, Value
 }
 
 #[rustfmt::skip]
-fn scan_record_keys(vm: &mut Vm, host: Host<'_>, record: &SetRecord, mut f: impl FnMut(&mut Vm, Host<'_>, Value) -> R<bool>) -> R<()> {
+fn start_record_keys(vm: &mut Vm, host: Host<'_>, record: &SetRecord) -> R<(Value, Value)> {
     let iterator = vm.call_value(record.keys, record.object, &[], host)?;
-    if iterator.as_object().is_none() { return Err(err(ErrorKind::TypeError, "Set-like keys did not return an object")); }
+    if iterator.as_object().is_none() {
+        return Err(err(ErrorKind::TypeError, "Set-like keys did not return an object"));
+    }
+    let next = weak::iterator_next(vm, host, iterator)?;
+    Ok((iterator, next))
+}
+
+#[rustfmt::skip]
+fn scan_keys_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value, next: Value, mut f: impl FnMut(&mut Vm, Host<'_>, Value) -> R<bool>) -> R<()> {
     with_roots(vm, |vm| {
         vm.root_temp(iterator);
-        let next = weak::iterator_next(vm, host, iterator)?;
+        vm.root_temp(next);
         loop {
             let Some(value) = weak::iterator_step_value(vm, host, iterator, next)? else { return Ok(()); };
             let base = vm.enter_roots();
@@ -562,13 +562,24 @@ fn scan_record_keys(vm: &mut Vm, host: Host<'_>, record: &SetRecord, mut f: impl
 }
 
 #[rustfmt::skip]
+fn scan_record_keys(vm: &mut Vm, host: Host<'_>, record: &SetRecord, f: impl FnMut(&mut Vm, Host<'_>, Value) -> R<bool>) -> R<()> {
+    with_roots(vm, |vm| {
+        let (iterator, next) = start_record_keys(vm, host, record)?;
+        scan_keys_iterator(vm, host, iterator, next, f)
+    })
+}
+
+#[rustfmt::skip]
 fn set_union(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this)?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        let (iterator, next) = start_record_keys(vm, host, &record)?;
+        vm.root_temp(iterator);
+        vm.root_temp(next);
         let (result, out) = copy_set(vm, host, payload)?;
-        scan_record_keys(vm, host, &record, |vm, _, value| {
+        scan_keys_iterator(vm, host, iterator, next, |vm, _, value| {
             set_add_value(vm, out, value);
             Ok(true)
         })?;
@@ -584,11 +595,15 @@ fn set_intersection(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
         vm.root_temp(this);
         let (result, out) = result_set(vm, host, SetData::default())?;
         if (size::<Value>(vm, payload) as f64) <= record.size {
-            for &value in &root_values(vm, payload) {
+            for_each_live_set(vm, payload, |vm, value| {
                 if record_has(vm, host, &record, value)? { set_add_value(vm, out, value); }
-            }
+                Ok(true)
+            })?;
         } else {
-            scan_record_keys(vm, host, &record, |vm, _, value| {
+            let (iterator, next) = start_record_keys(vm, host, &record)?;
+            vm.root_temp(iterator);
+            vm.root_temp(next);
+            scan_keys_iterator(vm, host, iterator, next, |vm, _, value| {
                 if has_entry::<Value>(vm, payload, value) { set_add_value(vm, out, value); }
                 Ok(true)
             })?;
@@ -625,8 +640,11 @@ fn set_symmetric_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Va
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        let (iterator, next) = start_record_keys(vm, host, &record)?;
+        vm.root_temp(iterator);
+        vm.root_temp(next);
         let (result, out) = copy_set(vm, host, payload)?;
-        scan_record_keys(vm, host, &record, |vm, _, value| {
+        scan_keys_iterator(vm, host, iterator, next, |vm, _, value| {
             if has_entry::<Value>(vm, payload, value) { remove::<Value>(vm, out, value); } else { set_add_value(vm, out, value); }
             Ok(true)
         })?;
@@ -872,6 +890,32 @@ mod tests {
 
     #[rustfmt::skip]
     fn eval_i32(src: &str) -> i32 { let v = eval(src).unwrap_or_else(|e| panic!("eval failed for {src}: {e}")); v.as_i32().unwrap_or_else(|| panic!("not i32: {src}")) }
+
+    #[rustfmt::skip]
+    fn eval_text(src: &str) -> String {
+        let mut realm = Realm::new().expect("realm");
+        install_all(&mut realm.vm);
+        let mut host = crate::DefaultHost;
+        let value = realm.eval_value(src, &mut host).unwrap_or_else(|e| panic!("eval failed for {src}: {e}"));
+        let text = crate::vm::ops::to_string_value_with_host(&mut realm.vm, &mut host, value)
+            .unwrap_or_else(|e| panic!("to string failed for {src}: {e}"));
+        let id = text.as_string().expect("string result");
+        realm.vm.heap.strings.to_rust_string_lossy(id)
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn set_algebra_observation_order_and_array_search_traps() {
+        let rows: &[(&str, &str)] = &[
+            ("(function(){var s=new Set([1,2,3]);var like={size:0,has:function(){throw new Error('has')},keys:function(){return {get next(){s.clear();s.add(4);return function(){return {done:true}}}}}};return [...s.union(like)].join(',')})()", "4"),
+            ("(function(){var s=new Set([1,2,3]);var like={size:0,has:function(){throw new Error('has')},keys:function(){return {get next(){s.clear();s.add(4);return function(){return {done:true}}}}}};return [...s.symmetricDifference(like)].join(',')})()", "4"),
+            ("(function(){var seen=[];var s=new Set([1,2,3]);var like={size:100,has:function(v){if(v===2&&seen.indexOf(v)<0){s.delete(v);s.add(v)}seen.push(v);return true},keys:function(){throw new Error('keys')}};var r=[...s.intersection(like)].join(',');return r+'|'+seen.join(',')})()", "1,2,3|1,2,3,2"),
+            ("(function(){var s=new Set([1,2]);return [...s.union(new Set([2,3]))].join(',')+'|'+[...s.intersection(new Set([2,3]))].join(',')+'|'+[...s.symmetricDifference(new Set([2,3]))].join(',')})()", "1,2,3|2|1,3"),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval_text(source), *expected, "{source}");
+        }
+    }
 
     #[test]
     #[rustfmt::skip]
