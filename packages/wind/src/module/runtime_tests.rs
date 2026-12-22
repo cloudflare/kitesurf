@@ -751,6 +751,42 @@ fn reclaim_atoms_preserves_live_global_namespace_keys() {
     assert_eq!(as_text(&r.vm, got), "static-ns");
 }
 
+/// Building one takes a script, and most modules of a page never need theirs.
+#[test]
+fn namespaces_are_built_for_those_who_ask() {
+    let mut l = Loader::default();
+    l.source(
+        "main",
+        "import { a } from 'x'; import * as y from 'y'; out = a + y.z.b",
+    );
+    l.source("x", "export const a = 'a'");
+    l.source("y", "export * as z from 'z'");
+    l.source("z", "export const b = 'b'");
+    let (mut r, mut rt, mut host) = (realm(), ModuleRuntime::new(), TestHost::new());
+    r.eval_value("var out", &mut host).expect("setup");
+    let run = |r: &mut Realm, rt: &mut ModuleRuntime, l: &mut Loader, url| {
+        run_module(rt, r, l, url, None, &mut TestHost::new()).expect(url)
+    };
+    let built = |r: &Realm| {
+        let exists = |id| r.vm.atoms.find(&format!("$ksn$1${id}")).is_some();
+        ["main", "x", "y", "z"]
+            .into_iter()
+            .zip(0..4)
+            .filter(|&(_, id)| exists(id))
+            .map(|m| m.0)
+            .collect::<Vec<_>>()
+    };
+    run(&mut r, &mut rt, &mut l, "main");
+    assert_eq!(built(&r), ["main", "y", "z"]);
+    let out = r.eval_value("out", &mut host).expect("out");
+    assert_eq!(as_text(&r.vm, out), "ab");
+    let x = run(&mut r, &mut rt, &mut l, "x");
+    assert_eq!(built(&r), ["main", "x", "y", "z"]);
+    let atom = r.vm.intern("a");
+    let a = get_property(&mut r.vm, &mut host, x, atom).expect("export");
+    assert_eq!(as_text(&r.vm, a), "a");
+}
+
 #[test]
 fn module_class_computed_key_await_evaluates_eagerly_under_defer() {
     let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
