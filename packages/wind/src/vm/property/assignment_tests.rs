@@ -16,6 +16,24 @@ fn eval_cases(cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn own_accessors_without_a_setter_refuse_writes() {
+    eval_cases(&[
+        (
+            "(function(){var o={get x(){return 1},get 0(){return 2}};o.x=3;o[0]=3;return [Reflect.set(o,'x',3),Reflect.set(o,0,3),o.x,o[0]].join('|')})()",
+            "false|false|1|2",
+        ),
+        (
+            "(function(){'use strict';var o={get x(){return 1},get 0(){return 2}},seen=[];for(var key of ['x',0])try{o[key]=3}catch(e){seen.push(e.name)}return seen.join('|')})()",
+            "TypeError|TypeError",
+        ),
+        (
+            "(function(){var hit=[],o={set x(v){hit.push(v)},set 0(v){hit.push(v)}};return [Reflect.set(o,'x',3),Reflect.set(o,0,4),hit].join('|')})()",
+            "true|true|3,4",
+        ),
+    ]);
+}
+
+#[test]
 fn inherited_setter_and_readonly_prototype_properties() {
     eval_cases(&[
         (
