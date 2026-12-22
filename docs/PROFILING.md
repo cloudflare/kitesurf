@@ -83,11 +83,11 @@ cases. Use `--quick` only to check that the cases work.
 | `style.*`         | `style.cascade` (selector matching), `style.inheritance` (subtree recoloring)                                                                                                                                                                                                                                |
 | `layout.*`        | `layout.initial`, `layout.read` (clean geometry), `layout.reflow` (width change), `layout.grid`, `layout.flex`, `layout.text` (font size and wrapping)                                                                                                                                                       |
 | `paint.*`         | `paint.record` (clean scene), `paint.scroll`, `paint.dirty` (background change)                                                                                                                                                                                                                              |
-| `js.*`            | `js.execution` (Boa evaluation), `js.dom-read`, `js.dom-write` (Boa calling the Wasm DOM bindings), `js.str-out-*` (a Boa string to V8), `js.str-in-*` (a V8 string into Boa), each ASCII, Latin-1 or CJK                                                                                                    |
-| `boa.*`           | [Boa workloads](../scripts/hotpath/boa-cases.mjs), including `boa.numeric`, `boa.crypto`, `boa.compile`, `boa.regexp` and `boa.sort`                                                                                                                                                                         |
+| `js.*`            | `js.execution` (Wind evaluation), `js.dom-read`, `js.dom-write` (Wind calling the Wasm DOM bindings), `js.str-out-*` (a Wind string to V8), `js.str-in-*` (a V8 string into Wind), each ASCII, Latin-1 or CJK                                                                                                    |
+| `boa.*`           | [Wind workloads](../scripts/hotpath/boa-cases.mjs), including `boa.numeric`, `boa.crypto`, `boa.compile`, `boa.regexp` and `boa.sort`                                                                                                                                                                         |
 | `memory.detached` | Clone, attach, detach and explicitly drop a subtree. Check that the node count returns to baseline.                                                                                                                                                                                                          |
 
-Paint cases record scenes, not pixels. The JS cases use the core's Boa
+Paint cases record scenes, not pixels. The JS cases use the core's Wind
 bridge directly, not the full PageScript environment. The `boa.*` cases use
 a fresh context per evaluation and profile context creation, parsing,
 compilation and execution separately. For
@@ -111,7 +111,7 @@ For a normal run:
 times direct JS calls into Wasm, not CDP or full browser
 startup. Confirm user-visible improvements with `pnpm run profile:core`.
 
-## Diagnose Boa work before comparing speed
+## Diagnose Wind work before comparing speed
 
 ```bash
 pnpm run bench:core boa.compile --counters

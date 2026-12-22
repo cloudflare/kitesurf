@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Scans classic scripts for top-level declarations used by the Boa globalizer.
+// Scans classic scripts for top-level declarations used by the Wind globalizer.
 
 export interface TopLevelDeclScan {
   names: string[];

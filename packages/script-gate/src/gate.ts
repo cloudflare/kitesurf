@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // Applies shared CSP, mixed-content, MIME, and SRI rules. The engine prefetchers, module walker,
-// inserted scripts and boa's module fallback all call it, so a refusal cannot be refetched.
+// inserted scripts and Wind's module fallback all call it, so a refusal cannot be refetched.
 
 import { cspAllowsScript, inlineHashAlgorithms, parseCspPolicies, type CspPolicy } from "./csp.ts";
 import {

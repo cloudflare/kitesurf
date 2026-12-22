@@ -453,7 +453,7 @@ export function mintedNode<K extends keyof WrapperByNodeType>(
   return node as WrapperByNodeType[K];
 }
 // nodeFor's cache hit and nothing else (null on a miss). Pure by contract: the
-// boa fast path runs it without re-arming revalidation, see fastpath.ts.
+// Wind fast path runs it without re-arming revalidation, see fastpath.ts.
 let nodePeekFn: ((nodeId: number) => NodeBase | null) | null = null;
 export function setNodePeek(fn: (nodeId: number) => NodeBase | null): void {
   nodePeekFn = fn;

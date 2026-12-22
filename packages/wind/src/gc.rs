@@ -155,7 +155,7 @@ pub struct GcStats {
     pub live_bytes: usize,
 }
 
-/// Strong-edge snapshot matching `packages/core/src/js/boa_cc_graph.rs::condense`.
+/// Strong-edge snapshot matching `packages/core/src/js/wind_cc.rs::condense`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GrayGraphSnapshot {
     /// External pin id mapped to its local node index.

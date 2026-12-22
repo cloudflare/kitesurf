@@ -121,8 +121,8 @@ LABEL org.opencontainers.image.title="Kitesurf" \
   org.opencontainers.image.source="https://github.com/cloudflare/kitesurf" \
   org.opencontainers.image.licenses="Apache-2.0" \
   org.opencontainers.image.version="$VERSION"
-# KITESURF_NATIVE_EVAL runs CDP evaluation and page eval on V8 instead of boa, which only a local
-# runtime allows. An empty value keeps boa, as on Cloudflare. The other engine vars default to
+# KITESURF_NATIVE_EVAL runs CDP evaluation and page eval on V8 instead of Wind, which only a local
+# runtime allows. An empty value keeps Wind, as on Cloudflare. The other engine vars default to
 # the values in env.sh, and workerd's V8 flags are in its config (//docker:workerd_config).
 ENV KITESURF_PORT=8787 \
   KITESURF_NATIVE_EVAL=1 \

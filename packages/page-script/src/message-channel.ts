@@ -57,7 +57,7 @@ export function installMessageChannel(
     const index = (node as Record<string, unknown>)[placeholderKey];
     return typeof index === "number" ? index : null;
   };
-  // A Boa-bridged V8 object exposes a foreign Object.prototype, so a prototype comparison alone
+  // A Wind-bridged V8 object exposes a foreign Object.prototype, so a prototype comparison alone
   // would miss it; the host's bridge check identifies the ones the clone shim materializes.
   const isPlainRecord = (node: object): boolean => {
     const prototype: object | null = Object.getPrototypeOf(node);

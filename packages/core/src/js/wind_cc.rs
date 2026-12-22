@@ -16,7 +16,7 @@ use wind::host::{HostHandle, HostHooks, MethodCall, PropDesc, RejectionOp};
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
-/// Condensed gray graph matching `boa_cc_graph::GrayGraph`'s wire fields.
+/// Condensed gray graph consumed by the V8 host cycle collector.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GrayGraph {
     /// Gray pins paired with the SCC index of their object.

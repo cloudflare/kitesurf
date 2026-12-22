@@ -11,16 +11,6 @@ git commit (author, date, subject, message body), so `git log` in the
 materialised tree reads like the crate's local history and each
 logical change is reviewable on its own.
 
-The Boa crates carry curated, conflict-free series for their upstream baseline
-plus the general core and bridge optimizations. The non-engine crates
-(`boa_ast`, `boa_gc`, `boa_interner`, `boa_parser` and `boa_string`) are three
-logical patches each, with `boa_gc` adding patches for expanded slab classes,
-all-live scan skipping and 32-bit metadata-packed cells. `boa_engine` keeps
-main's `0001..0069` baseline, adds 12 curated
-subsystem patches (`0070..0081`) covering the host crossing hooks, plans,
-compiler, VM, objects, numerics and builtins, and then keeps later
-optimizations as independent logical commits.
-
 Each patch carries its real author. Only the materialiser's own
 `vendor-base` commit and the committer field use the synthetic vendor
 identity.
@@ -94,12 +84,6 @@ All plumbing git invocations run with `GIT_CONFIG_GLOBAL=/dev/null` /
 | `stylo`                      | `0.25.0`       | servo `stylo`                                             | registry tarball |
 | `selectors`                  | `0.43.0`       | servo `selectors`                                         | registry tarball |
 | `string_cache`               | `0.11.0`       | servo `string-cache`                                      | registry tarball |
-| `boa_ast`                    | `0.22.0`       | `boa-dev/boa`, path `core/ast/`                           | registry tarball |
-| `boa_interner`               | `0.22.0`       | `boa-dev/boa`, path `core/interner/`                      | registry tarball |
-| `boa_gc`                     | `0.22.0`       | `boa-dev/boa`, path `core/gc/`                            | registry tarball |
-| `boa_engine`                 | `0.22.0`       | `boa-dev/boa`, path `core/engine/`                        | registry tarball |
-| `boa_parser`                 | `0.22.0`       | `boa-dev/boa`, path `core/parser/`                        | registry tarball |
-| `boa_string`                 | `0.22.0`       | `boa-dev/boa`, path `core/string/`                        | registry tarball |
 | `usvg`                       | `0.51.0`       | `linebender/resvg`, path `crates/usvg/`                   | registry tarball |
 | `vello_common`               | `0.5.0`        | `linebender/vello`, path `vello_common/`                  | registry tarball |
 | `vello_cpu`                  | `0.5.0`        | `linebender/vello`, path `vello_cpu/`                     | registry tarball |
@@ -123,8 +107,6 @@ blitz 0.3.0-beta.7 absorbed three more series' worth of work. Its
 and `<link media>` patches. Its `SvgFontResolver` shapes SVG `<text>` through the
 document's `FontContext`, which replaces our separate usvg font database. usvg
 0.51 applies `pathLength` to dashes itself, so its `pathLength` patch is gone.
-The boa_engine and boa_parser series widen their `icu_normalizer` and
-`icu_properties` pins to 2.4, which parley_engine 0.14 needs.
 
 ## What each series carries
 
@@ -204,19 +186,6 @@ One-line orientation (see each series' patches for the full why):
   animation keeping its `animation-fill-mode: forwards` contribution.
 - **string_cache** — `Atom::hash_str` and `precomputed_hash_str`, which hash a
   string as an atom would without interning it, for stylo's id lookups.
-- **boa_ast / boa_parser / boa_string / boa_interner / boa_gc / boa_engine** —
-  load-bearing fixes for the eval-less runtime path (runtime eval always runs on boa),
-  plus interpreter speed and memory work (each patch's message carries
-  its measurements). The five non-engine crates each carry three logical
-  patches: AST source text, layout/walks and scope/bindings; GC
-  worklist/census, slab pools/sweep and sticky minor GC; interner
-  checkpoint/truncate, symbol lookups and pre-sizing; parser lexer/source,
-  recursion/error frames and statements/declarations; compact/SWAR strings.
-  `boa_engine` adds 12 curated subsystem patches on main's baseline:
-  proxy/host hooks, SmallScalarPlan, SimplePropPlan/call_fast, fast_compile,
-  realm/environments, VM dispatch/IC, objects/shapes, numeric plans,
-  Array/String/JSON/numbers, RegExp, collections/iterators, and
-  typed-arrays/functions/tests.
 - **jpeg-encoder** — wasm SIMD128 color conversion and fused block
   sampling, DCT, quantization and zigzag, plus portable Huffman writer
   speedups, plus even-pixel-only chroma conversion on 4:2:0 rows, for
@@ -235,7 +204,7 @@ One-line orientation (see each series' patches for the full why):
   `self`, which the glue copies before it returns; `passStringToWasm`
   encodes strings longer than 64 units with `encodeInto`; and strings
   cross as UTF-16 or Latin-1 units (`JsValue::from_utf16`, `from_latin1`,
-  `JsString::to_latin1_or_utf16`, `copy_utf16_into`, …), so boa strings
+  `JsString::to_latin1_or_utf16`, `copy_utf16_into`, …), so Wind strings
   skip UTF-8 and keep lone surrogates. The halves only work together:
   `scripts/wasm-bindgen` builds the CLI from the patched support crate, and
   Bazel and `get-wasm-bindgen.mjs` both use it instead of the upstream
@@ -345,9 +314,8 @@ When upstream releases a new version we want:
 ## Why not contribute upstream
 
 We will. Several fixes are marked "should land upstream" in their
-commit messages (stylo invalidation, boa_ast scope analysis, boa_gc
-worklist). The per-commit series makes that mechanical: each patch is
-already a self-contained commit with rationale, ready to cherry-pick
+commit messages (stylo invalidation). The per-commit series makes that mechanical:
+each patch is already a self-contained commit with rationale, ready to cherry-pick
 onto an upstream clone. The parley inline-decoration work goes as a
 follow-up to linebender/parley#208 ("Tracking: Features for Blitz")
 with the algorithm spelled out in a design doc.

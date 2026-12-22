@@ -29,7 +29,7 @@ A pnpm monorepo. One line per package; read the code for details.
   instead (`KitesurfInternals` in `page-script/src/internal-state.ts`).
 - `packages/dom-shim/`: the in-sandbox DOM (`buildDocument` and the Element, Node, Event and CSSOM
   classes), bundled to a string.
-- `packages/core/`: Rust to wasm on Blitz. `DomHandle`, paint and screenshots, PDF, boa eval, the
+- `packages/core/`: Rust to wasm on Blitz. `DomHandle`, paint and screenshots, PDF, Wind eval, the
   network provider and the `tty_*` terminal renderer. `pkg/` is staged by `pnpm run build`.
   The Rust crates form a Cargo workspace rooted at the repository's `Cargo.toml`.
 - `packages/renderer-core/`: the renderer isolate's smaller wasm, the `SceneRasterizer` slice of
@@ -64,7 +64,7 @@ A pnpm monorepo. One line per package; read the code for details.
 Engine-wide invariants. The owning code carries the detail; keep these in sync with it.
 
 - Runtime code generation (`Runtime.evaluate`, `eval`, `new Function`, computed `import()`) runs on
-  boa inside the per-target PageScript isolate, in dev and production, never in the parent Worker.
+  Wind inside the per-target PageScript isolate, in dev and production, never in the parent Worker.
   Only `KITESURF_NATIVE_EVAL=1` on a local workerd (`packages/engine-server`, the Docker image)
   changes this: the loaded workers get workerd's experimental native-eval flag, so the paths that
   try V8 first (CDP evaluation, page `eval` and `new Function`) stay on V8. Cloudflare rejects the
@@ -137,7 +137,7 @@ memprof build (`pnpm run dev:memprof`).
 ## Vendored crate patches
 
 Bazel applies `scripts/patches/<crate>-<version>/` to the registry source itself, so it builds only
-committed patch files. Cargo builds patched crates (blitz, parley, taffy, stylo, selectors, boa and others) through the
+committed patch files. Cargo builds patched crates (blitz, parley, taffy, stylo, selectors and others) through the
 root `Cargo.toml`'s `[patch.crates-io]`, pointing at `packages/core/target/vendor-patched/`.
 `pnpm run vendor:apply` materializes each crate as a git repository: the registry source tagged
 `vendor-base`, then the series from `scripts/patches/<crate>-<version>/` applied with `git am`.
