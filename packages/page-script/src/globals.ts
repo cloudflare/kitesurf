@@ -1257,7 +1257,15 @@ export function installGlobals(
           }
           return false;
         };
-        // Native structuredClone cannot traverse Boa proxies; materialize bridged containers first.
+        // workerd takes only a real array, and an array of a script in Wind is a proxy of one.
+        const cloneOptions = (options: unknown): unknown => {
+          if (options === null || typeof options !== "object") return options;
+          const transfer: unknown = Reflect.get(options, "transfer");
+          if (transfer === null || typeof transfer !== "object") return options;
+          const iterable = typeof Reflect.get(transfer, Symbol.iterator) === "function";
+          return { transfer: iterable ? Array.from(transfer as Iterable<unknown>) : transfer };
+        };
+        // Native structuredClone cannot traverse proxies of Wind objects; materialize bridged containers first.
         const wrapped: StructuredCloneFunction = function structuredClone(
           value: unknown,
           options?: unknown,
@@ -1274,7 +1282,7 @@ export function installGlobals(
           const materializedValue = bridged ? materialize(value, new WeakMap()) : value;
           return options === undefined
             ? nativeSC(materializedValue)
-            : nativeSC(materializedValue, options);
+            : nativeSC(materializedValue, cloneOptions(options));
         };
         pageGlobal.structuredClone = wrapped;
       }
