@@ -14,7 +14,9 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{Found, answered_by_kind, cached_getter, cached_setter, describe, find, may_add};
+use super::ic::{
+    Entered, Found, answered_by_kind, cached_getter, describe, find, may_add, may_have_accessor,
+};
 use super::call::{
     enter_get, enter_get_element, enter_getter, enter_set, enter_set_element, enter_setter,
 };
@@ -496,15 +498,25 @@ pub(crate) fn read_prop_ic(
     };
     let ic_index = usize::from(decode_c(word));
     let dest = decode_a(word);
-    if let Some(cache) = load_ic(vm, chunk, ic_index) {
-        if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
-            return private_ops::read(vm, host, site, obj, Some(dest));
-        }
-        if enter_getter(vm, cache, obj, dest, instr_pc) {
-            return OpResult::Caught;
-        }
+    let Some(cache) = load_ic(vm, chunk, ic_index) else {
+        return error_outcome(
+            vm,
+            instr_pc,
+            JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
+        );
+    };
+    if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
+        return private_ops::read(vm, host, site, obj, Some(dest));
     }
-    get_prop_ic(vm, host, chunk, ic_index, obj, instr_pc)
+    let entered = if may_have_accessor(cache.aux) {
+        match enter_getter(vm, cache, obj, dest, instr_pc) {
+            Entered::Entered => return OpResult::Caught,
+            other => other,
+        }
+    } else {
+        Entered::Absent
+    };
+    get_prop_ic_with(vm, host, chunk, ic_index, cache, obj, instr_pc, entered)
 }
 
 pub(crate) fn get_prop_ic(
@@ -520,8 +532,6 @@ pub(crate) fn get_prop_ic(
     if let Some(site) = cache.and_then(|c| PrivateSite::of(c, chunk, ic_index, instr_pc)) {
         return private_ops::read(vm, host, site, obj, None);
     }
-    #[cfg(test)]
-    crate::counters::count(crate::counters::Event::ReadMiss);
     let Some(cache) = cache else {
         return error_outcome(
             vm,
@@ -529,6 +539,27 @@ pub(crate) fn get_prop_ic(
             JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
         );
     };
+    let entered = if may_have_accessor(cache.aux) {
+        cached_getter(vm, cache, obj).map_or(Entered::Absent, Entered::Failed)
+    } else {
+        Entered::Absent
+    };
+    get_prop_ic_with(vm, host, chunk, ic_index, cache, obj, instr_pc, entered)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_prop_ic_with(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: ChunkId,
+    ic_index: usize,
+    cache: InlineCache,
+    obj: Value,
+    instr_pc: u32,
+    entered: Entered,
+) -> OpResult {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::ReadMiss);
     if let Some(id) = obj.as_string()
         && cache.atom == Atom::LENGTH
     {
@@ -569,7 +600,7 @@ pub(crate) fn get_prop_ic(
         {
             return OpResult::Value(length);
         }
-        if let Some(getter) = cached_getter(vm, cache, obj) {
+        if let Entered::Failed(getter) = entered {
             if !property::is_callable(vm, getter) {
                 return OpResult::Value(Value::UNDEFINED);
             }
@@ -825,9 +856,14 @@ pub(crate) fn set_prop_ic(
     }
     let strict = is_strict_frame(vm);
     // A definition replaces an accessor, but it can share its cache with an assignment.
-    if !defines && enter_setter(vm, cache, target, value, instr_pc) {
-        return OpResult::Caught;
-    }
+    let entered = if !defines && may_have_accessor(cache.aux) {
+        match enter_setter(vm, cache, target, value, instr_pc) {
+            Entered::Entered => return OpResult::Caught,
+            other => other,
+        }
+    } else {
+        Entered::Absent
+    };
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::WriteMiss);
     if defines && !defines_in_place(vm, target, cache.atom) {
@@ -845,7 +881,7 @@ pub(crate) fn set_prop_ic(
             return set_elsewhere(vm, host, site, cache, target, value, instr_pc);
         }
         if !defines
-            && let Some(setter) = cached_setter(vm, cache, target)
+            && let Entered::Failed(setter) = entered
             && property::is_callable(vm, setter)
         {
             return match vm.call_value(setter, target, &[value], host) {

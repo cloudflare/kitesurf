@@ -43,6 +43,15 @@ pub(super) fn is_own(aux: u32) -> bool {
     kind == IcKind::OwnInline as u32 || kind == IcKind::OwnOverflow as u32
 }
 
+/// Whether a site can have found an accessor, so the miss path has to ask for one.
+#[inline(always)]
+pub(crate) fn may_have_accessor(aux: u32) -> bool {
+    let kind = aux & 0xFF;
+    kind == IcKind::Accessor as u32
+        || kind == IcKind::Polymorphic as u32
+        || kind == IcKind::Megamorphic as u32
+}
+
 /// No property has the value `EMPTY`, so it can stand for `None` when a function returns. An
 /// `Option<Value>` does not fit in the one result of a Wasm function and would go through memory.
 #[inline(always)]
@@ -575,37 +584,55 @@ pub(crate) fn fast_get_other(
     }
 }
 
+/// What happened when the miss path tried to run a cached accessor in the current loop.
+#[derive(Clone, Copy)]
+#[allow(clippy::enum_variant_names)]
+pub(crate) enum Entered {
+    Entered,
+    Absent,
+    Failed(Value),
+}
+
+/// Whether a polymorphic site holds an accessor entry for `shape`.
+#[inline(never)]
+fn pic_promises_accessor(vm: &Vm, cache: InlineCache, shape: ShapeId) -> bool {
+    let Some(chunk) = vm.frames.last().map(|frame| frame.chunk) else {
+        return false;
+    };
+    let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
+        return false;
+    };
+    let Some(table) = body.pics.get(cache.slot_or_pic as usize) else {
+        return false;
+    };
+    let len = usize::from(table.len);
+    table
+        .entries
+        .iter()
+        .take(len)
+        .any(|entry: &PicEntry| entry.shape == shape && entry.aux & 0xFF == IcKind::Accessor as u32)
+}
+
 /// Returns the accessor that `cache` promises for objects like this one. The chunk of the
 /// running frame has to own the cache, because that is where its table is.
 fn cached_accessor(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<Accessor> {
-    let kind = cache.kind();
-    if !matches!(
-        kind,
-        IcKind::Accessor | IcKind::Polymorphic | IcKind::Megamorphic
-    ) {
-        return None;
-    }
+    debug_assert!(may_have_accessor(cache.aux));
+    let kind = cache.aux & 0xFF;
     let id = object.as_object()?;
     let shape = vm.heap.shape_of(id);
-    let expected = match kind {
-        IcKind::Accessor => cache.shape == shape,
-        IcKind::Megamorphic => cache.aux_meta() != 0,
-        _ => {
-            let body = vm.chunks.get(vm.frames.last()?.chunk)?.as_resident()?;
-            let table = body.pics.get(cache.slot_or_pic as usize)?;
-            let promises = |entry: &PicEntry| {
-                entry.shape == shape && entry.aux & 0xFF == IcKind::Accessor as u32
-            };
-            let len = usize::from(table.len);
-            table.entries.iter().take(len).any(promises)
-        }
+    let expected = if kind == IcKind::Accessor as u32 {
+        cache.shape == shape
+    } else if kind == IcKind::Megamorphic as u32 {
+        cache.aux_meta() != 0
+    } else {
+        pic_promises_accessor(vm, cache, shape)
     };
     if !expected {
         return None;
     }
     // `caller` and `arguments` of all functions share one function that throws, as getter and as
     // setter. The general path knows the functions for which it has to answer instead.
-    proto_cache::accessor(vm, id, cache.atom, kind == IcKind::Megamorphic)
+    proto_cache::accessor(vm, id, cache.atom, kind == IcKind::Megamorphic as u32)
         .filter(|found| found.getter.to_bits() != found.setter.to_bits())
 }
 

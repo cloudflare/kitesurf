@@ -164,6 +164,16 @@ fn own_accessors_are_found_in_every_kind_of_object() {
     assert_eq!(crate::eval_fresh(source).expect("own accessors"), "");
 }
 
+/// A data site on a dictionary never asks for an accessor, so it reports no miss after warm-up.
+#[test]
+fn dictionary_data_sites_report_no_misses() {
+    assert_fast(
+        "var d = {}; for (let i = 0; i < 20; i++) d['k' + i] = i; d.a = 1; \
+         var o = { get x() { return 1 }, a: 1 };",
+        "d.a = d.a + 1; o.a; d.missing",
+    );
+}
+
 #[test]
 fn one_site_serves_accessors_and_data() {
     let setup = "class A { constructor() { this.v = 1 } get x() { return this.v } } \
