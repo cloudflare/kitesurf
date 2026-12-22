@@ -852,15 +852,19 @@ impl Document {
         self.sync_url_target();
     }
 
-    /// Set the document URL, updating the base URL and `:target` state.
+    /// Navigate to `url` in this document, as a fragment navigation or a history traversal does:
+    /// the document URL and the base URL follow it, and so does the element `:target` matches.
     pub fn set_url(&mut self, url: Url) {
         self.rare_doc_mut().url_fragment_names = fragment_names(&url);
-        self.document_url = Some(Box::new(url));
-        self.refresh_base_url();
+        self.set_history_url(url);
         self.sync_url_target();
-        self.full_restyle_needed = true;
-        self.damage
-            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+    }
+
+    /// Take the URL of a pushed or replaced history entry, which is not a navigation: `:target`
+    /// stays. Nothing restyles, because a style keeps the URLs it resolved when it was parsed.
+    pub fn set_history_url(&mut self, url: Url) {
+        self.document_url = Some(Box::new(url));
+        self.update_base_url();
     }
 
     /// Point `:target` at the element named by the document URL fragment.
@@ -928,6 +932,14 @@ impl Document {
 
     /// Recompute the document base URL from the first connected non-inert `<base href>`.
     pub fn refresh_base_url(&mut self) {
+        if self.update_base_url() {
+            self.full_restyle_needed = true;
+            self.damage
+                .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
+    }
+
+    fn update_base_url(&mut self) -> bool {
         let original = self
             .document_url
             .as_deref()
@@ -950,20 +962,21 @@ impl Document {
             if old_first != first_id {
                 self.bump_base_epoch();
             }
-            return;
+            return false;
         }
         if self.document_url.is_none() {
             self.document_url = Some(Box::new(original));
         }
         self.url_extra_data = UrlExtraData::from(target.clone());
         *self.base_url = target;
-        self.full_restyle_needed = true;
-        self.damage
-            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         self.bump_base_epoch();
+        true
     }
 
     fn find_first_base_href_entry(&self) -> Option<(NodeId, String)> {
+        if !self.has_base_elements() {
+            return None;
+        }
         let mut stack = vec![(self.root, false)];
         while let Some((id, inert)) = stack.pop() {
             let Some(links) = self.links(id) else {

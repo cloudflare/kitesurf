@@ -1231,21 +1231,36 @@ impl DomHandle {
         &self.base_url
     }
 
-    /// Update the document URL; its fragment decides which element `:target` matches. Returns
-    /// `false` for an unparseable URL, leaving the document unchanged.
+    /// Navigate to `url` within the document; its fragment decides which element `:target`
+    /// matches. Returns `false` for an unparseable URL, leaving the document unchanged.
     #[wasm_bindgen(js_name = "setUrl")]
     pub fn set_url(&mut self, url: &str) -> bool {
+        let updated = self.update_url(url, Document::set_url);
+        if updated {
+            self.layout_dirty.set(true);
+        }
+        updated
+    }
+
+    /// Take the URL of a pushed or replaced history entry: relative URLs resolve against it, but
+    /// `:target` stays. Returns `false` for an unparseable URL, as `setUrl` does.
+    #[wasm_bindgen(js_name = "setHistoryUrl")]
+    pub fn set_history_url(&mut self, url: &str) -> bool {
+        self.update_url(url, Document::set_history_url)
+    }
+
+    fn update_url(&mut self, url: &str, update: fn(&mut Document, url::Url)) -> bool {
         let Ok(parsed) = url::Url::parse(url) else {
             return false;
         };
+        let parsed = Self::hierarchical_url(parsed);
         let document_url = parsed.to_string();
         let Ok(mut doc) = self.doc.try_borrow_mut() else {
             return false;
         };
-        doc.set_url(parsed);
+        update(&mut doc, parsed);
         drop(doc);
         self.base_url = document_url;
-        self.layout_dirty.set(true);
         true
     }
 

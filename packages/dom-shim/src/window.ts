@@ -108,6 +108,9 @@ export function locationMutate(
       if (component === "hash") {
         const stripped = value.startsWith("#") ? value.slice(1) : value;
         next.hash = stripped;
+        // Setting the fragment that is already there does not navigate, so `:target` stays even
+        // when pushState brought that fragment.
+        if (next.toString() === cur.toString()) return;
         kind = "hash";
       } else if (component === "pathname") {
         next.pathname = value;
