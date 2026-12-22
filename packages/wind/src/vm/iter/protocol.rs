@@ -30,8 +30,7 @@ pub(super) fn iterator_pair(
     if !iterator.is_object() {
         return Err(type_error("iterator is not an object"));
     }
-    let next_atom = vm.atoms.intern("next");
-    let next = property::get_property(vm, host, iterator, next_atom)?;
+    let next = property::get_property(vm, host, iterator, Atom::NEXT)?;
     if !property::is_callable(vm, next) {
         return Err(type_error("iterator next is not a function"));
     }
@@ -50,8 +49,7 @@ pub(crate) fn get_iterator(
     if !iterator.is_object() {
         return Err(type_error("iterator is not an object"));
     }
-    let next_atom = vm.atoms.intern("next");
-    let next = property::get_property(vm, host, iterator, next_atom)?;
+    let next = property::get_property(vm, host, iterator, Atom::NEXT)?;
     if !property::is_callable(vm, next) {
         return Err(type_error("iterator next is not a function"));
     }
@@ -62,9 +60,7 @@ pub(crate) fn get_iterator(
 pub(crate) fn protocol_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value, next: Value) -> Result<(Value, bool), JsError> {
     let step = vm.call_value(next, iterator, &[], host)?;
     if !step.is_object() { return Err(type_error("iterator result is not an object")); }
-    let done_atom = vm.atoms.intern("done");
-    let done = property::get_property(vm, host, step, done_atom)?;
+    let done = property::get_property(vm, host, step, Atom::DONE)?;
     if ops::to_boolean(vm, done) { return Ok((Value::UNDEFINED, true)); }
-    let value_atom = vm.atoms.intern("value");
-    Ok((property::get_property(vm, host, step, value_atom)?, false))
+    Ok((property::get_property(vm, host, step, Atom::VALUE)?, false))
 }

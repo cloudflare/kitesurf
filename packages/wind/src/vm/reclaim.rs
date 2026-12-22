@@ -44,7 +44,9 @@ impl Vm {
         for slot in &mut live[..pinned] {
             *slot = true;
         }
-        mark(&mut live, self.atom_prototype);
+        for name in 0..Atom::KNOWN_COUNT {
+            mark(&mut live, Atom(name));
+        }
         for binding in &self.globals {
             mark(&mut live, binding.atom);
         }

@@ -176,7 +176,7 @@ pub(crate) fn ordinary_own_descriptor(
             configurable,
         )));
     }
-    if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
+    if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
         let value = crate::vm::property::current_array_length(vm, id, header, atom);
         let writable = super::object::array_length::array_length_writable(vm, id, atom);
         return Ok(Some(PropDesc::data(value, writable, false, false)));

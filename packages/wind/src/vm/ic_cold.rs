@@ -4,6 +4,7 @@
 
 //! Inline-cache population, slow property reads/writes, and metadata helpers.
 
+use crate::atom::Atom;
 use crate::compiler::bytecode::{IcKind, InlineCache, Opcode, PicEntry, PicTable, decode_c, decode_op};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ObjectKind, ObjHeader};
@@ -11,7 +12,7 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{answered_by_kind, describe, is_length_atom, lookup, may_add};
+use super::ic::{answered_by_kind, describe, lookup, may_add};
 use super::{OpResult, Vm};
 use super::{exception, property};
 
@@ -191,8 +192,7 @@ fn describe_get(
         let aux = pack_kind(kind) | (u32::from(writable) << 8);
         return Some(make_entry(header.shape, slot, aux));
     }
-    if header.kind == ObjectKind::Array && header.shape != ShapeId::DICT && is_length_atom(vm, atom)
-    {
+    if header.kind == ObjectKind::Array && header.shape != ShapeId::DICT && atom == Atom::LENGTH {
         let aux = pack_kind(IcKind::ArrayLength);
         return Some(make_entry(header.shape, 0, aux));
     }
@@ -409,7 +409,7 @@ pub(crate) fn get_prop_ic(
         );
     };
     if let Some(id) = obj.as_string()
-        && is_length_atom(vm, cache.atom)
+        && cache.atom == Atom::LENGTH
     {
         // Replacing another entry here would discard it each time a site alternates between
         // strings and arrays. The array entry already names `length`, so it serves both.

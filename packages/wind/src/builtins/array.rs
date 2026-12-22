@@ -86,6 +86,10 @@ pub fn install_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
     reset_array_proto(vm, array_proto);
     install_array(vm, &mut host, array_proto, object_proto);
+    let values = Atom::from_symbol(SYMBOL_ITERATOR);
+    intrinsics.array_values = crate::builtins::object::own_entry(vm, array_proto, values)
+        .and_then(|entry| entry.value.as_object());
+    vm.intrinsics.array_values = intrinsics.array_values;
     vm.exit_roots(base);
 }
 

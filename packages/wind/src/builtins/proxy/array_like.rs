@@ -5,6 +5,7 @@
 //! `f.apply(this, arguments)` is how older class libraries construct every object. Reading each
 //! argument by name would intern its index and search the object, so plain elements are copied.
 
+use crate::atom::Atom;
 use crate::builtins::array_len;
 use crate::builtins::object::own_entry;
 use crate::heap::{ElementsKind, ObjHeader, ObjectKind};
@@ -50,8 +51,7 @@ fn stored_length(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<usize> 
     if header.kind != ObjectKind::Ordinary {
         return None;
     }
-    let atom = vm.atoms.intern("length");
-    let entry = own_entry(vm, id, atom)?;
+    let entry = own_entry(vm, id, Atom::LENGTH)?;
     if entry.flags.is_accessor() {
         return None;
     }
