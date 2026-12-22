@@ -130,6 +130,7 @@ const SHORTHANDS: &[&str] = &[
     "text-decoration",
     "transition",
     "white-space",
+    "-webkit-line-clamp",
 ];
 
 #[test]
@@ -148,7 +149,11 @@ fn single_shorthand_matches_the_one_built_from_the_bulk_list() {
         for name in SHORTHANDS {
             if let Some(value) = dom.computed_style_value(node, name) {
                 answered += 1;
-                let expected = crate::style::cssom::ks_get_property_value(&css, name);
+                let listed = bulk.iter().find(|p| p.name == *name);
+                let expected = listed.map_or_else(
+                    || crate::style::cssom::ks_get_property_value(&css, name),
+                    |p| p.value.clone(),
+                );
                 assert_eq!(value, expected, "#{id} {name}");
             }
         }
