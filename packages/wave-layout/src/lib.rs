@@ -373,7 +373,9 @@ impl LayoutEngine {
         let first_line_sources =
             crate::fc::inline::first_line::collect_first_line_sources(doc, &self.boxes);
         let has_measured = !self.cache.prepared.is_empty();
-        self.cache.measures.begin_pass(&self.boxes, doc, has_measured);
+        self.cache
+            .measures
+            .begin_pass(&self.boxes, doc, has_measured);
         self.cache.prepared.begin_pass();
         let (root_frag, copied, hits, misses) = {
             let boxes = &self.boxes;
