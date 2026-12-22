@@ -8,8 +8,6 @@ use super::format::{array_to_locale_string, array_to_string};
 use super::ops;
 use super::*;
 
-const FLAT_MAX_DEPTH: u32 = 256;
-
 pub(super) fn install_extra(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -517,31 +515,50 @@ fn flat_depth(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32>
     Ok(number.trunc().min(f64::from(u32::MAX)) as u32)
 }
 
+struct FlatFrame {
+    source: Value,
+    len: u64,
+    depth: u32,
+    next: u64,
+}
+
 fn flatten_into(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     source: Value,
     len: u64,
     depth: u32,
-    level: u32,
+    _level: u32,
     out: &mut Vec<Value>,
 ) -> R<()> {
-    if level > FLAT_MAX_DEPTH {
-        return Err(err(
-            ErrorKind::RangeError,
-            "Maximum call stack size exceeded",
-        ));
-    }
-    for index in 0..len {
-        if !has_at(vm, host, source, index)? {
+    let mut stack = vec![FlatFrame {
+        source,
+        len,
+        depth,
+        next: 0,
+    }];
+    while let Some(top) = stack.last_mut() {
+        if top.next >= top.len {
+            stack.pop();
             continue;
         }
-        let value = get_at(vm, host, source, index)?;
+        let index = top.next;
+        top.next += 1;
+        let current = top.source;
+        let remaining = top.depth;
+        if !has_at(vm, host, current, index)? {
+            continue;
+        }
+        let value = get_at(vm, host, current, index)?;
         vm.root_temp(value);
-        let nested = depth > 0 && is_array_value(vm, host, value)?;
-        if nested {
+        if remaining > 0 && is_array_value(vm, host, value)? {
             let nested_len = length_of(vm, host, value)?;
-            flatten_into(vm, host, value, nested_len, depth - 1, level + 1, out)?;
+            stack.push(FlatFrame {
+                source: value,
+                len: nested_len,
+                depth: remaining - 1,
+                next: 0,
+            });
         } else {
             out.push(value);
         }

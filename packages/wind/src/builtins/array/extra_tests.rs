@@ -152,3 +152,22 @@ fn map_constructs_species_before_applying_materialize_cap() {
         );
     }
 }
+
+#[test]
+fn flat_is_iterative_for_deep_nesting() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "var x=0; for(var i=0;i<500;i++) x=[x]; String([x].flat(Infinity))",
+            "0",
+        ),
+        ("[[1,[2,[3]]]].flat(2).join(',')", "1,2,3"),
+        ("[1,,3,[,,[4]]].flat(2).length", "3"),
+        (
+            "var x=0; for(var i=0;i<2000;i++) x=[x]; String([x].flat(Infinity))",
+            "0",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
