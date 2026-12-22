@@ -11,6 +11,8 @@ use crate::host::BufferViewSpec;
 use crate::realm::Realm;
 use crate::value::Value;
 
+type HostCall = (Option<BufferViewSpec>, String, Vec<Value>);
+
 struct FakeHost {
     buffers: RefCell<HashMap<u32, Vec<u8>>>,
     detached: RefCell<HashMap<u32, bool>>,
@@ -18,7 +20,7 @@ struct FakeHost {
     swept: RefCell<Vec<HostHandle>>,
     reads: RefCell<u32>,
     writes: RefCell<u32>,
-    ops: RefCell<Vec<(Option<BufferViewSpec>, String, Vec<Value>)>>,
+    ops: RefCell<Vec<HostCall>>,
 }
 
 impl FakeHost {
