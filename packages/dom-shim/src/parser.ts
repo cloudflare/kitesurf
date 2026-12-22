@@ -51,6 +51,7 @@ import {
   styleSheetFields,
   selectorHasPseudoElement,
 } from "./collections.js";
+import { installIdlHandlersOn } from "./element/event-handlers.js";
 import { RangeImpl } from "./range.js";
 import { isInclusiveAncestor, runIteratorPreRemove } from "./traversal.js";
 import {
@@ -67,7 +68,7 @@ import {
   type NodeBase,
   type DocumentTypeNode,
 } from "./node-base.js";
-import { ALL_EVENT_HANDLERS } from "./event-handler-names.js";
+import { shareMember } from "./webidl.js";
 import { createExpression, evaluateXPath } from "./xpath.js";
 type XPathResolver = Parameters<typeof evaluateXPath>[2];
 type ParsedAttribute = ReturnType<typeof parsedAttrs>[number];
@@ -132,7 +133,7 @@ function isParsedObject(value: unknown): value is Record<string, unknown> {
 
 function isParsedNamespaceNode(
   value: unknown,
-): value is Record<string, unknown> & { nodeType: number } {
+): value is AdoptableNode & Record<string, unknown> & { nodeType: number } {
   return isParsedObject(value) && typeof value.nodeType === "number";
 }
 
@@ -673,7 +674,9 @@ abstract class ParsedTreeNode extends KsEventTarget {
     return parsedList(queryAll(this, selectorForName(local)).filter(isNamed));
   }
   getElementsByClassName(names: unknown): ReadonlyArray<ParsedElement> {
-    const classes = String(names).split(/[\t\n\f\r ]+/).filter(Boolean);
+    const classes = String(names)
+      .split(/[\t\n\f\r ]+/)
+      .filter(Boolean);
     if (classes.length === 0) return parsedList([]);
     return parsedList(queryAll(this, classes.map((name) => `.${cssEscape(name)}`).join("")));
   }
@@ -688,7 +691,8 @@ abstract class ParsedTreeNode extends KsEventTarget {
   }
   removeChild<T extends object>(child: T): T {
     if (!isParsedNamespaceNode(child)) throw new TypeError("removeChild: argument is not a Node");
-    if (!(child instanceof ParsedElement) || child.parentNode !== this) {
+    const parent: object | null = child instanceof ParsedElement ? child.parentNode : null;
+    if (!(child instanceof ParsedElement) || parent !== this) {
       throw new DOMException("removeChild: child is not a child of parent", "NotFoundError");
     }
     removeParsed(child);
@@ -1112,8 +1116,7 @@ class ParsedElement extends ParsedTreeNode {
 // The page's own accessors need no more of an element than its attribute methods. What they return
 // belongs to the wrapper, so it keeps working when the node moves into the page.
 for (const name of ["classList", "dataset", "style"] as const) {
-  const accessor = Object.getOwnPropertyDescriptor(Element.prototype, name);
-  if (accessor) Object.defineProperty(ParsedElement.prototype, name, accessor);
+  shareMember(Element.prototype, name, ParsedElement.prototype);
 }
 
 class ParsedFragment extends ParsedTreeNode {
@@ -1546,38 +1549,10 @@ class ParsedDocument extends ParsedTreeNode {
   }
 }
 
-const parsedDocHandlerSlots = new WeakMap<object, Map<string, Function | null>>();
-for (const propName of ALL_EVENT_HANDLERS) {
-  const getter = function (this: object) {
-    return parsedDocHandlerSlots.get(this)?.get(propName) ?? null;
-  };
-  const setter = function (this: object, v: unknown) {
-    let slots = parsedDocHandlerSlots.get(this);
-    if (!slots) {
-      slots = new Map();
-      parsedDocHandlerSlots.set(this, slots);
-    }
-    slots.set(propName, typeof v === "function" ? v : null);
-  };
-  Object.defineProperty(getter, "name", {
-    value: "get " + propName,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
-  Object.defineProperty(setter, "name", {
-    value: "set " + propName,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
-  Object.defineProperty(ParsedDocument.prototype, propName, {
-    configurable: true,
-    enumerable: true,
-    get: getter,
-    set: setter,
-  });
-}
+// A handler is a listener that the wrapper holds, so it moves into the page with it. An attribute
+// of the markup makes none here, as a parsed document runs no scripts.
+installIdlHandlersOn(ParsedElement.prototype);
+installIdlHandlersOn(ParsedDocument.prototype);
 
 Object.assign(ParsedDocument.prototype, {
   ELEMENT_NODE: 1,

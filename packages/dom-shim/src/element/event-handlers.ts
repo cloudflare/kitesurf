@@ -11,6 +11,7 @@ import {
   LEGACY_LENIENT_THIS,
 } from "../event-handler-names.js";
 import type { EventHandlerName } from "../event-handler-names.js";
+import { hasParsedHandle } from "../registries.js";
 import { BRAND_WRAPPED } from "../webidl.js";
 import { setContentAttrHydrator } from "../events/dispatch.js";
 
@@ -191,7 +192,9 @@ function isWindowForwardedReceiver(el: { tagName?: unknown }, propName: string) 
   try {
     tag = String(el.tagName || "").toLowerCase();
   } catch {}
-  return tag === "body" || tag === "frameset";
+  // The body of a parsed document has no window to forward to.
+  // Its handler would otherwise become one of the page's.
+  return (tag === "body" || tag === "frameset") && !hasParsedHandle(el);
 }
 
 function windowHandlerValue(propName: string): unknown {
