@@ -70,6 +70,8 @@ pub(crate) struct FuncCtx {
     pub const_map: FxHashMap<u64, u32>,
     pub chunk_atoms: Vec<Atom>,
     pub atom_map: FxHashMap<Atom, u16>,
+    /// Constants with the text of names that found no place in `chunk_atoms`.
+    pub name_consts: FxHashMap<Atom, u32>,
     pub ics: Vec<InlineCache>,
     pub upvalues: Vec<UpvalueDesc>,
     pub upvalue_cache: UpvalueCache,
@@ -121,6 +123,10 @@ pub(crate) struct FuncCtx {
 }
 
 const SMALL_MAP_LIMIT: usize = 8;
+
+/// Generated data can have more property names than an instruction can address. They leave the
+/// end of the table to global variables, because only a property can be named by a register.
+const PROPERTY_ATOM_LIMIT: usize = 0xC000;
 const CODE_HINT: usize = 24;
 
 impl FuncCtx {
@@ -135,6 +141,7 @@ impl FuncCtx {
             const_map: FxHashMap::default(),
             chunk_atoms: Vec::new(),
             atom_map: FxHashMap::default(),
+            name_consts: FxHashMap::default(),
             ics: Vec::new(),
             upvalues: Vec::new(),
             upvalue_cache: UpvalueCache::default(),
@@ -610,6 +617,10 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let idx = self.intern_const(value)?;
+        self.emit_const_idx(dst, idx, span)
+    }
+
+    fn emit_const_idx(&mut self, dst: u8, idx: u32, span: Span) -> Result<(), JsError> {
         match u16::try_from(idx) {
             Ok(bx) => self.emit_abx(Opcode::LoadConst, dst, bx, span),
             Err(_) => self.emit_ext(ExtOp::LoadConstWide, u16::from(dst), idx, span),
@@ -669,6 +680,34 @@ impl<'a> Compiler<'a> {
             f.atom_map.insert(atom, idx);
         }
         Ok(idx)
+    }
+
+    /// Returns the index of a property name, or `None` when properties have filled their share of
+    /// the table. The name then has to come from `emit_name_const`.
+    pub(crate) fn property_atom_idx(&mut self, atom: Atom) -> Option<u16> {
+        let f = self.ctx();
+        if f.chunk_atoms.len() >= PROPERTY_ATOM_LIMIT {
+            return f.atom_map.get(&atom).copied();
+        }
+        self.chunk_atom_idx(atom).ok()
+    }
+
+    /// Loads the text of a name. All its uses share one constant, because generated data repeats
+    /// the names of a few fields in every record.
+    pub(crate) fn emit_name_const(
+        &mut self,
+        atom: Atom,
+        dst: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if let Some(&idx) = self.ctx().name_consts.get(&atom) {
+            return self.emit_const_idx(dst, idx, span);
+        }
+        let text = self.atoms.resolve(atom).unwrap_or("");
+        let value = Value::from_string(self.heap.strings.intern_str(text));
+        let idx = self.intern_const(value)?;
+        self.ctx_mut().name_consts.insert(atom, idx);
+        self.emit_const_idx(dst, idx, span)
     }
 
     /// Allocates or reuses an inline cache slot for `atom` (u8 index limit).

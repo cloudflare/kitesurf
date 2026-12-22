@@ -293,3 +293,65 @@ fn chunked_array_evaluates_in_order_and_keeps_holes() {
         "before,call,after|32767|32768|4242|70000|false|false|"
     );
 }
+
+#[cfg(not(feature = "gc_zeal"))]
+fn numbered_names(count: usize, value: &str) -> String {
+    let items: Vec<String> = (0..count)
+        .map(|index| format!("k{index}:{}", value.replace('#', &index.to_string())))
+        .collect();
+    items.join(",")
+}
+
+#[test]
+#[cfg(not(feature = "gc_zeal"))]
+fn names_past_the_table_limit_are_taken_from_constants() {
+    let _guard = heavy();
+    let source = format!(
+        "var o={{{},get late(){{return this.k69999+1}},set late(v){{this.k0=v}},\
+         twice(){{return 2*this.k65536}},'5':'five',k3:'again',fresh:()=>1,\
+         __proto__:{{inherited:'yes'}}}}; var after=o.k65535; o.late=-1; \
+         [o.k0,o.k49151,o.k49152,after,o.k69999,o.late,o.twice(),o[5],o.k3,o.fresh.name,\
+         o.twice.name,o.inherited,Object.keys(o).length,Object.keys(o)[69999],\
+         Object.getOwnPropertyDescriptor(o,'late').get.name].join('|')",
+        numbered_names(70_000, "#")
+    );
+    let (chunks, _, id) = compile_source(&source).expect("compile");
+    let body = root_body(&chunks, id);
+    verify_chunk(body).expect("verify");
+    assert!(body.atoms.len() < 65_535);
+    assert!(has_ext_op(body, ExtOp::DefineComputedProp));
+    assert_eq!(
+        eval(&source),
+        "-1|49151|49152|65535|69999|70000|131072|five|again|fresh|twice|yes|70004|k69998|get late"
+    );
+}
+
+#[test]
+#[cfg(not(feature = "gc_zeal"))]
+fn records_after_a_full_name_table_share_the_constants_of_their_fields() {
+    let _guard = heavy();
+    let names = numbered_names(50_000, "0");
+    let compile = |records: usize| {
+        let list = vec!["{late_a:0,late_b:0}"; records].join(",");
+        let source = format!("var o={{{names}}}; var list=[{list}]; list.length");
+        let (chunks, _, id) = compile_source(&source).expect("compile");
+        root_body(&chunks, id).consts.len()
+    };
+    assert_eq!(compile(100), compile(1));
+}
+
+#[test]
+fn a_literal_with_hundreds_of_names_keeps_them_in_the_table() {
+    let items: Vec<String> = (0..600).map(|index| format!("k{index}:{index}")).collect();
+    let source = format!(
+        "var o = {{{},get late(){{return 7}}}}; [o.k0, o.k599, o.late].join()",
+        items.join(",")
+    );
+    let (chunks, _, id) = compile_source(&source).expect("compile");
+    let body = root_body(&chunks, id);
+    verify_chunk(body).expect("verify");
+    assert!(has_ext_op(body, ExtOp::DefineDataProp));
+    assert!(has_ext_op(body, ExtOp::DefineGetter));
+    assert!(!has_ext_op(body, ExtOp::DefineComputedProp));
+    assert_eq!(eval(&source), "0,599,7");
+}
