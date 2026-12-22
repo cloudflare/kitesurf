@@ -44,6 +44,7 @@ mod select_label_paint;
 mod shared_image_urls;
 mod slotted_text;
 mod svg_geometry_properties;
+mod svg_image_percentages;
 mod svg_mutation_resnapshot;
 mod svg_pattern_fallbacks;
 mod svg_root_background;

@@ -36,6 +36,15 @@ pub(crate) struct SvgViewport {
     pub declared_height: Option<SvgLength>,
 }
 
+impl SvgViewport {
+    /// The size in user units of an image that is drawn `width` by `height` without a viewBox.
+    /// It is what `image_transform` stretches over the image, so it is derived from it.
+    pub(crate) fn user_size(&self, width: f64, height: f64) -> [f64; 2] {
+        let [scale_x, _, _, scale_y, _, _] = image_transform(self, width, height).as_coeffs();
+        [width / scale_x, height / scale_y]
+    }
+}
+
 /// Map SVG user units into a `width` by `height` box whose origin is (0, 0).
 pub(crate) fn image_transform(viewport: &SvgViewport, width: f64, height: f64) -> Affine {
     if let Some([x, y, w, h]) = viewport.view_box {
@@ -277,6 +286,26 @@ mod tests {
             [4.0, 20.0, 12.0, 10.0],
             "width=10 height=10%",
         );
+    }
+
+    #[test]
+    fn user_size_is_what_the_root_declares_of_the_image() {
+        let cases = [
+            (None, None, [BOX_W, BOX_H]),
+            (Some(SvgLength::Px(10.0)), None, [10.0, BOX_H]),
+            (None, Some(SvgLength::Percent(50.0)), [BOX_W, 15.0]),
+            (
+                Some(SvgLength::Percent(25.0)),
+                Some(SvgLength::Px(6.0)),
+                [5.0, 6.0],
+            ),
+        ];
+        for (width, height, want) in cases {
+            let spec = viewport(None, PreserveAspect::default(), width, height);
+            let got = spec.user_size(BOX_W, BOX_H);
+            let close = got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+            assert!(close, "{spec:?}: got {got:?}, want {want:?}");
+        }
     }
 
     #[test]

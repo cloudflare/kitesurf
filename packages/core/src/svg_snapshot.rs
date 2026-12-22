@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use html5ever::LocalName;
@@ -29,7 +30,10 @@ use wave_dom::{Document, NodeId, NodeKind, Viewport};
 use wave_paint::style_extract::{current_color, resolve_color};
 use wave_paint::Rgba8;
 
+mod relative;
 mod viewport;
+use relative::has_relative_content;
+pub(crate) use relative::RelativeSvg;
 pub(crate) use viewport::{
     image_transform, parse_preserve_aspect, parse_view_box, PreserveAspect, SvgLength, SvgViewport,
 };
@@ -394,6 +398,7 @@ pub(crate) struct ParsedSvg {
     /// The colour that an image paints over its whole area, behind the tree. It is not in the
     /// tree because `image_transform` can leave parts of the image outside of the viewBox.
     pub background: Option<Rgba8>,
+    pub relative: Option<Rc<RelativeSvg>>,
 }
 
 impl ParsedSvg {
@@ -1729,6 +1734,15 @@ fn parse_svg_text_with_fonts(
     } else {
         None
     };
+    let has_own_size = natural_width.is_some() && natural_height.is_some();
+    let is_relative = role == SvgRole::Image
+        && image_viewbox.is_none()
+        && !has_own_size
+        && has_relative_content(&source);
+    let relative = is_relative.then(|| {
+        let root_style = root.attribute("style").unwrap_or_default();
+        Rc::new(RelativeSvg::new(source, root_style, options))
+    });
     Ok(ParsedSvg {
         tree: Arc::new(tree),
         natural_width,
@@ -1739,6 +1753,7 @@ fn parse_svg_text_with_fonts(
         declared_width: viewport.declared_width,
         declared_height: viewport.declared_height,
         background,
+        relative,
     })
 }
 
