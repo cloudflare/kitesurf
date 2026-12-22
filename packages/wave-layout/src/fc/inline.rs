@@ -1867,11 +1867,10 @@ fn collect_direct_dom(
 fn resolve_dom_style(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, nid: NodeId) -> Option<StyleId> {
     let doc = ctx.doc?;
     let boxes = ctx.boxes;
-    let pass = ctx.cache.measures.pass();
     let prepared = &mut ctx.cache.prepared;
     doc.with_computed_style(nid, |cv| {
         let key = cv as *const _ as usize;
-        if let Some(id) = prepared.computed_style(pass, key) {
+        if let Some(id) = prepared.computed_style(key) {
             return Some(id);
         }
         if let Some(&id) = s.dom_styles_by_computed.get(&key) {
@@ -1880,7 +1879,7 @@ fn resolve_dom_style(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, nid: NodeId
         let style = extract_box_style(cv);
         if let Some(id) = boxes.style_id_for_computed(key) {
             if boxes.style_by_id(id) == &style {
-                prepared.remember_computed_style(pass, key, id);
+                prepared.remember_computed_style(key, id);
                 return Some(id);
             }
         }

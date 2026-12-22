@@ -115,8 +115,9 @@ impl Store {
 pub(crate) struct PreparedInlines {
     kept: Store,
     recent: Store,
-    /// Pass and style ids in the box tree by computed style address.
-    computed_styles: (u32, FxHashMap<usize, StyleId>),
+    /// Style ids in the box tree by the address of the computed style. Only a layout pass has it:
+    /// a restyle after the pass can free a style and give its address to another one.
+    computed_styles: Option<FxHashMap<usize, StyleId>>,
 }
 
 impl std::fmt::Debug for PreparedInlines {
@@ -126,23 +127,18 @@ impl std::fmt::Debug for PreparedInlines {
 }
 
 impl PreparedInlines {
-    pub(crate) fn computed_style(&mut self, pass: u32, key: usize) -> Option<StyleId> {
-        let (stamp, map) = &mut self.computed_styles;
-        if *stamp != pass {
-            *stamp = pass;
-            map.clear();
-            return None;
-        }
-        map.get(&key).copied()
+    pub(crate) fn begin_pass(&mut self) {
+        self.computed_styles = Some(FxHashMap::default());
     }
 
-    pub(crate) fn remember_computed_style(&mut self, pass: u32, key: usize, id: StyleId) {
-        let (stamp, map) = &mut self.computed_styles;
-        if *stamp != pass {
-            *stamp = pass;
-            map.clear();
+    pub(crate) fn computed_style(&self, key: usize) -> Option<StyleId> {
+        self.computed_styles.as_ref()?.get(&key).copied()
+    }
+
+    pub(crate) fn remember_computed_style(&mut self, key: usize, id: StyleId) {
+        if let Some(styles) = &mut self.computed_styles {
+            styles.insert(key, id);
         }
-        map.insert(key, id);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -166,6 +162,7 @@ impl PreparedInlines {
     }
 
     pub(crate) fn end_pass(&mut self) {
+        self.computed_styles = None;
         self.recent = Store::default();
     }
 
