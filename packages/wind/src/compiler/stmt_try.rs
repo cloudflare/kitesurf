@@ -144,9 +144,10 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     ) -> R {
         let saved_locals = self.ctx().locals_next;
         let saved_wide = self.ctx().wide_locals_next;
-        let scope_idx = self.push_scope_frame(saved_locals as u8);
         let pat = cl.param;
         let simple = !pat.is_none() && matches!(self.arena.pat(pat).kind, PatKind::Ident(_));
+        let scope_start = if simple { reg } else { saved_locals as u8 };
+        let scope_idx = self.push_scope_frame(scope_start);
         self.set_current_catch_simple(simple);
         if !pat.is_none() {
             let node = self.arena.pat(pat);
@@ -164,8 +165,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         }
         self.clear_completion(ctx, span);
         let result = self.compile_stmt_with(cl.body, ctx);
-        let start = self.scope_start_reg(scope_idx);
-        self.emit_scope_close_if_captured(scope_idx, start, span);
+        self.emit_scope_close_if_captured(scope_idx, scope_start, span);
         self.pop_scope_frame();
         self.restore_locals(saved_locals, saved_wide);
         result

@@ -4,7 +4,7 @@
 
 //! Unit tests for rooting, mark-sweep, ephemerons, weak refs, and gray graphs.
 
-use super::{collect, RootScope};
+use super::{collect, take_ephemeron_visits, RootScope};
 use crate::heap::{
     ClosureData, FinalizationRegistration, FinalizationRegistryData, Heap, ObjHeader, ObjectKind,
     PromiseData, PromiseState, SlabClass, UpvalueCell, WeakMapData, WeakRefData, PAGE_GRANULES,
@@ -24,6 +24,26 @@ fn alloc_rooted(scope: &mut RootScope<'_>, class: SlabClass, header: ObjHeader) 
 fn alloc_rooted_standalone(heap: &mut Heap, header: ObjHeader) -> ObjectId {
     let mut scope = RootScope::new(heap);
     scope.heap_mut().alloc_object(SlabClass::Class0, header)
+}
+
+fn alloc_plain(scope: &mut RootScope<'_>) -> ObjectId {
+    alloc_rooted(scope, SlabClass::Class0, plain(ObjectKind::Ordinary))
+}
+
+fn alloc_map(scope: &mut RootScope<'_>, entries: &[(Value, Value)]) -> ObjectId {
+    let raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
+        entries: entries.iter().copied().collect(),
+    });
+    let mut header = ObjHeader::new(ObjectKind::WeakMap);
+    header.payload = u64::from(raw);
+    alloc_rooted(scope, SlabClass::Class0, header)
+}
+
+fn map_entries(heap: &Heap, map: ObjectId) -> usize {
+    let raw = heap.header(map).payload as u32;
+    heap.weak_maps
+        .get_raw(raw)
+        .map_or(0, |data| data.entries.len())
 }
 
 #[test]
@@ -422,6 +442,287 @@ fn unrooted_handle_is_poisoned_by_gc_zeal_allocation() {
     assert!(!heap.is_live(stale));
     assert_eq!(heap.get_inline(stale, 0), Some(Value::DEAD_POISON));
     assert_eq!(heap.alloc_count(), 2);
+}
+
+#[test]
+fn weak_map_chain_processes_each_map_once() {
+    const LENGTH: usize = 20_000;
+    let mut heap = Heap::new();
+    let mut maps = Vec::with_capacity(LENGTH);
+    let mut keys = Vec::with_capacity(LENGTH + 1);
+    {
+        let mut scope = RootScope::new(&mut heap);
+        let mut previous = alloc_plain(&mut scope);
+        keys.push(previous);
+        for _ in 0..LENGTH {
+            let next = alloc_plain(&mut scope);
+            keys.push(next);
+            let map = alloc_map(
+                &mut scope,
+                &[(Value::from_object(previous), Value::from_object(next))],
+            );
+            maps.push(map);
+            previous = next;
+        }
+    }
+    let mut roots: Vec<Value> = maps.iter().map(|&id| Value::from_object(id)).collect();
+    roots.push(Value::from_object(keys[0]));
+    let mut hooks = NoopHostHooks;
+    let stats = collect(&mut heap, &roots, &mut hooks);
+    let visits = take_ephemeron_visits();
+    assert_eq!(stats.objects_freed, 0);
+    assert!(visits <= LENGTH * 3, "visited {visits} entries");
+    assert!(heap.is_live(*keys.last().expect("last key")));
+    assert!(maps.iter().all(|&map| heap.is_live(map)));
+}
+
+#[test]
+fn weak_map_cycles_follow_ephemeron_reachability() {
+    let mut heap = Heap::new();
+    let (first, second, key_a, key_b) = {
+        let mut scope = RootScope::new(&mut heap);
+        let key_a = alloc_plain(&mut scope);
+        let key_b = alloc_plain(&mut scope);
+        let first = alloc_map(
+            &mut scope,
+            &[(Value::from_object(key_a), Value::from_object(key_b))],
+        );
+        let second = alloc_map(
+            &mut scope,
+            &[(Value::from_object(key_b), Value::from_object(key_a))],
+        );
+        (first, second, key_a, key_b)
+    };
+    let mut hooks = NoopHostHooks;
+    let roots = [
+        Value::from_object(first),
+        Value::from_object(second),
+        Value::from_object(key_a),
+    ];
+    collect(&mut heap, &roots, &mut hooks);
+    assert!(heap.is_live(key_a) && heap.is_live(key_b));
+    assert_eq!(map_entries(&heap, first), 1);
+    assert_eq!(map_entries(&heap, second), 1);
+    let map_roots = [Value::from_object(first), Value::from_object(second)];
+    collect(&mut heap, &map_roots, &mut hooks);
+    assert!(!heap.is_live(key_a) && !heap.is_live(key_b));
+    assert_eq!(map_entries(&heap, first), 0);
+    assert_eq!(map_entries(&heap, second), 0);
+}
+
+#[test]
+fn weak_map_dead_key_drops_its_value() {
+    let mut heap = Heap::new();
+    let (map, key, value) = {
+        let mut scope = RootScope::new(&mut heap);
+        let key = alloc_plain(&mut scope);
+        let value = alloc_plain(&mut scope);
+        let map = alloc_map(
+            &mut scope,
+            &[(Value::from_object(key), Value::from_object(value))],
+        );
+        (map, key, value)
+    };
+    let mut hooks = NoopHostHooks;
+    collect(&mut heap, &[Value::from_object(map)], &mut hooks);
+    assert!(!heap.is_live(key));
+    assert!(!heap.is_live(value));
+    assert_eq!(map_entries(&heap, map), 0);
+}
+
+#[test]
+fn weak_map_value_wakes_keys_in_other_maps() {
+    let mut heap = Heap::new();
+    let (first, second, key_a, key_b, value) = {
+        let mut scope = RootScope::new(&mut heap);
+        let key_a = alloc_plain(&mut scope);
+        let key_b = alloc_plain(&mut scope);
+        let value = alloc_plain(&mut scope);
+        let first = alloc_map(
+            &mut scope,
+            &[(Value::from_object(key_a), Value::from_object(key_b))],
+        );
+        let second = alloc_map(
+            &mut scope,
+            &[(Value::from_object(key_b), Value::from_object(value))],
+        );
+        (first, second, key_a, key_b, value)
+    };
+    let mut hooks = NoopHostHooks;
+    let roots = [
+        Value::from_object(first),
+        Value::from_object(second),
+        Value::from_object(key_a),
+    ];
+    collect(&mut heap, &roots, &mut hooks);
+    assert!(heap.is_live(key_b));
+    assert!(heap.is_live(value));
+    let map_roots = [Value::from_object(first), Value::from_object(second)];
+    collect(&mut heap, &map_roots, &mut hooks);
+    assert!(!heap.is_live(key_a));
+    assert!(!heap.is_live(key_b));
+    assert!(!heap.is_live(value));
+    assert_eq!(map_entries(&heap, first), 0);
+    assert_eq!(map_entries(&heap, second), 0);
+}
+
+#[test]
+fn weak_map_self_references_and_shared_keys() {
+    let mut heap = Heap::new();
+    let (map, other, dead_key, shared, own_value, first_value, second_value) = {
+        let mut scope = RootScope::new(&mut heap);
+        let dead_key = alloc_plain(&mut scope);
+        let shared = alloc_plain(&mut scope);
+        let own_value = alloc_plain(&mut scope);
+        let first_value = alloc_plain(&mut scope);
+        let second_value = alloc_plain(&mut scope);
+        let map = alloc_map(&mut scope, &[]);
+        let raw = scope.heap().header(map).payload as u32;
+        let entries = &mut scope
+            .heap_mut()
+            .weak_maps
+            .get_raw_mut(raw)
+            .expect("weak map")
+            .entries;
+        entries.insert(Value::from_object(map), Value::from_object(own_value));
+        entries.insert(Value::from_object(dead_key), Value::from_object(map));
+        entries.insert(Value::from_object(shared), Value::from_object(first_value));
+        let other = alloc_map(
+            &mut scope,
+            &[(Value::from_object(shared), Value::from_object(second_value))],
+        );
+        (
+            map,
+            other,
+            dead_key,
+            shared,
+            own_value,
+            first_value,
+            second_value,
+        )
+    };
+    let mut hooks = NoopHostHooks;
+    let roots = [
+        Value::from_object(map),
+        Value::from_object(other),
+        Value::from_object(shared),
+    ];
+    collect(&mut heap, &roots, &mut hooks);
+    assert!(!heap.is_live(dead_key));
+    assert!(heap.is_live(own_value));
+    assert!(heap.is_live(first_value));
+    assert!(heap.is_live(second_value));
+    assert_eq!(map_entries(&heap, map), 2);
+    assert_eq!(map_entries(&heap, other), 1);
+    let map_roots = [Value::from_object(map), Value::from_object(other)];
+    collect(&mut heap, &map_roots, &mut hooks);
+    assert!(heap.is_live(map) && heap.is_live(other));
+    assert!(heap.is_live(own_value));
+    assert!(!heap.is_live(shared));
+    assert!(!heap.is_live(first_value));
+    assert!(!heap.is_live(second_value));
+    assert_eq!(map_entries(&heap, map), 1);
+    assert_eq!(map_entries(&heap, other), 0);
+}
+
+#[test]
+fn weak_map_symbol_keys_mark_values() {
+    let mut heap = Heap::new();
+    let (map, symbol, description, value) = {
+        let mut scope = RootScope::new(&mut heap);
+        let description = scope.heap_mut().alloc_latin1(b"symbol-key");
+        let symbol = scope.heap_mut().alloc_symbol(Some(description), false);
+        scope.root_val(Value::from_symbol(symbol));
+        let value = alloc_plain(&mut scope);
+        let map = alloc_map(
+            &mut scope,
+            &[(Value::from_symbol(symbol), Value::from_object(value))],
+        );
+        (map, symbol, description, value)
+    };
+    let mut hooks = NoopHostHooks;
+    let roots = [Value::from_object(map), Value::from_symbol(symbol)];
+    collect(&mut heap, &roots, &mut hooks);
+    assert!(heap.symbol(symbol).is_some());
+    assert!(heap.is_live(value));
+    assert_eq!(map_entries(&heap, map), 1);
+    collect(&mut heap, &[Value::from_object(map)], &mut hooks);
+    assert!(heap.symbol(symbol).is_none());
+    assert!(heap.strings.get(description).is_none());
+    assert!(!heap.is_live(value));
+    assert_eq!(map_entries(&heap, map), 0);
+}
+
+#[test]
+fn weak_ref_and_finalization_registry_follow_weak_map_values() {
+    let mut heap = Heap::new();
+    let (map, key, value, weak, registry, held) = {
+        let mut scope = RootScope::new(&mut heap);
+        let key = alloc_plain(&mut scope);
+        let value = alloc_plain(&mut scope);
+        let held = scope.heap_mut().alloc_latin1(b"held");
+        scope.root_val(Value::from_string(held));
+        let weak_raw = scope.heap_mut().weak_refs.alloc_raw(WeakRefData {
+            target: Some(Value::from_object(value)),
+        });
+        let mut weak_header = ObjHeader::new(ObjectKind::WeakRef);
+        weak_header.payload = u64::from(weak_raw);
+        let weak = alloc_rooted(&mut scope, SlabClass::Class0, weak_header);
+        let registry_raw =
+            scope
+                .heap_mut()
+                .finalization_registries
+                .alloc_raw(FinalizationRegistryData {
+                    registrations: vec![FinalizationRegistration {
+                        target: Value::from_object(value),
+                        held: Value::from_string(held),
+                        unregister_token: Value::UNDEFINED,
+                    }],
+                    ..FinalizationRegistryData::default()
+                });
+        let mut registry_header = ObjHeader::new(ObjectKind::FinalizationRegistry);
+        registry_header.payload = u64::from(registry_raw);
+        let registry = alloc_rooted(&mut scope, SlabClass::Class0, registry_header);
+        let map = alloc_map(
+            &mut scope,
+            &[(Value::from_object(key), Value::from_object(value))],
+        );
+        (map, key, value, weak, registry, held)
+    };
+    let mut hooks = NoopHostHooks;
+    let roots = [
+        Value::from_object(map),
+        Value::from_object(key),
+        Value::from_object(weak),
+        Value::from_object(registry),
+    ];
+    collect(&mut heap, &roots, &mut hooks);
+    assert!(heap.is_live(key) && heap.is_live(value));
+    assert_eq!(
+        heap.weak_refs.get_raw(1).and_then(|data| data.target),
+        Some(Value::from_object(value))
+    );
+    assert!(heap.pending_finalizations.is_empty());
+    let roots = [
+        Value::from_object(map),
+        Value::from_object(weak),
+        Value::from_object(registry),
+    ];
+    collect(&mut heap, &roots, &mut hooks);
+    assert!(!heap.is_live(key) && !heap.is_live(value));
+    assert_eq!(heap.weak_refs.get_raw(1).and_then(|data| data.target), None);
+    assert!(heap.strings.get(held).is_some());
+    assert_eq!(
+        heap.pending_finalizations,
+        vec![Value::from_object(registry)]
+    );
+    let raw = heap.header(registry).payload as u32;
+    let ready = heap
+        .finalization_registries
+        .get_raw(raw)
+        .map(|data| data.ready.len());
+    assert_eq!(ready, Some(1));
+    assert_eq!(map_entries(&heap, map), 0);
 }
 
 #[test]

@@ -5,7 +5,8 @@
 //! Non-moving mark-sweep collector, `RootScope`, ephemerons, and gray-graph export.
 
 use hashbrown::HashMap;
-use rustc_hash::FxBuildHasher;
+use rustc_hash::{FxBuildHasher, FxHashMap};
+use smallvec::SmallVec;
 
 use crate::heap::{
     payload_index, Arena, Heap, ObjectKind, ObjHeader, SlabClass, FLAG_EXOTIC, PAGE_GRANULES,
@@ -225,6 +226,17 @@ impl Marks {
 struct MarkWork {
     ephemerons: Vec<u32>,
     registries: Vec<ObjectId>,
+    waiting: FxHashMap<u64, SmallVec<[Value; 1]>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static EPHEMERON_VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_ephemeron_visits() -> usize {
+    EPHEMERON_VISITS.with(|cell| cell.replace(0))
 }
 
 /// Runs a full stop-the-world mark-sweep collection.
@@ -239,6 +251,8 @@ pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHoo
         work.push(cell.value);
     }
     let mut context = MarkWork::default();
+    #[cfg(test)]
+    EPHEMERON_VISITS.with(|cell| cell.set(0));
     drain_worklist(heap, &mut marks, &mut work, &mut context);
     process_ephemerons(heap, &mut marks, &mut work, &mut context);
     prune_weak_collections(heap, &marks);
@@ -287,7 +301,7 @@ fn mark_one(
         return;
     }
     if value.is_symbol() {
-        mark_symbol(heap, marks, work, value);
+        mark_symbol(heap, marks, work, context, value);
         return;
     }
     if value.is_bigint() {
@@ -316,7 +330,13 @@ fn mark_string(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, value: Val
     }
 }
 
-fn mark_symbol(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, value: Value) {
+fn mark_symbol(
+    heap: &Heap,
+    marks: &mut Marks,
+    work: &mut Vec<Value>,
+    context: &mut MarkWork,
+    value: Value,
+) {
     let Some(id) = value.as_symbol() else {
         return;
     };
@@ -326,6 +346,9 @@ fn mark_symbol(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, value: Val
     let raw = id.0 - (SymbolId::WELL_KNOWN_COUNT - 1);
     if !marks.symbols.set(raw) {
         return;
+    }
+    if !context.waiting.is_empty() {
+        wake_waiters(context, work, value);
     }
     if let Some(data) = heap.symbols.get_raw(raw)
         && let Some(description) = data.description
@@ -351,6 +374,9 @@ fn mark_object(
     let header = heap.header(id);
     if header.kind == ObjectKind::Free || !marks.objects.set(raw) {
         return;
+    }
+    if !context.waiting.is_empty() {
+        wake_waiters(context, work, value);
     }
     mark_closure(heap, marks, work, &header);
     if header.kind == ObjectKind::Generator {
@@ -436,6 +462,16 @@ fn is_marked_value(marks: &Marks, value: Value) -> bool {
     false
 }
 
+fn wake_waiters(context: &mut MarkWork, work: &mut Vec<Value>, key: Value) {
+    if let Some(values) = context.waiting.remove(&key.to_bits()) {
+        for value in values {
+            if value.is_gc_managed() {
+                work.push(value);
+            }
+        }
+    }
+}
+
 fn process_ephemerons(
     heap: &Heap,
     marks: &mut Marks,
@@ -443,9 +479,8 @@ fn process_ephemerons(
     context: &mut MarkWork,
 ) {
     loop {
-        let maps = context.ephemerons.clone();
-        for raw in maps {
-            mark_ephemeron_map(heap, marks, work, raw);
+        while let Some(raw) = context.ephemerons.pop() {
+            mark_ephemeron_map(heap, marks, work, context, raw);
         }
         if work.is_empty() {
             break;
@@ -454,16 +489,29 @@ fn process_ephemerons(
     }
 }
 
-fn mark_ephemeron_map(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, raw: u32) {
+fn mark_ephemeron_map(
+    heap: &Heap,
+    marks: &mut Marks,
+    work: &mut Vec<Value>,
+    context: &mut MarkWork,
+    raw: u32,
+) {
     let Some(data) = heap.weak_maps.get_raw(raw) else {
         return;
     };
     for (&key, &value) in &data.entries {
-        if !is_marked_value(marks, key) || is_marked_value(marks, value) {
-            continue;
-        }
-        if value.is_gc_managed() {
-            work.push(value);
+        #[cfg(test)]
+        EPHEMERON_VISITS.with(|cell| cell.set(cell.get() + 1));
+        if is_marked_value(marks, key) {
+            if value.is_gc_managed() && !is_marked_value(marks, value) {
+                work.push(value);
+            }
+        } else {
+            context
+                .waiting
+                .entry(key.to_bits())
+                .or_default()
+                .push(value);
         }
     }
 }

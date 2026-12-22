@@ -842,14 +842,6 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         Some(candidate)
     }
 
-    /// Returns the start register of a scope frame.
-    pub(crate) fn scope_start_reg(&self, scope_idx: usize) -> u8 {
-        self.funcs
-            .get(self.cur)
-            .and_then(|ctx| ctx.scopes.get(scope_idx))
-            .map_or(0, |frame| frame.start_reg)
-    }
-
     /// Returns the current active binding for `atom` if local to this frame.
     pub(crate) fn local_binding(&self, atom: Atom) -> Option<Binding> {
         self.find_in_func_scopes(self.cur, atom)
