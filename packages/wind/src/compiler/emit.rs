@@ -94,6 +94,7 @@ pub(crate) struct FuncCtx {
     pub param_count: u16,
     pub eval: crate::compiler::dynamic_scope::EvalState,
     pub source_span: Span,
+    pub text_span: Span,
     pub expected_slots: u8,
     pub ctor_samples: u8,
     /// `(label atom, break label, continue label)` for enclosing breakable statements.
@@ -156,6 +157,7 @@ impl FuncCtx {
             param_count: 0,
             eval: Default::default(),
             source_span: Span::default(),
+            text_span: Span::default(),
             expected_slots: 0,
             ctor_samples: 0,
             break_stack: SmallVec::new(),
@@ -928,6 +930,7 @@ impl<'a> Compiler<'a> {
             child_chunks: f.child_chunks,
             spans: f.spans,
             source_span: f.source_span,
+            text_span: f.text_span,
             expected_slots: f.expected_slots,
             ctor_samples: f.ctor_samples,
         };

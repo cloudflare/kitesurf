@@ -972,6 +972,35 @@ fn module_link_uses_the_active_host_with_a_host_backed_global() {
 }
 
 #[test]
+fn module_function_to_string_returns_source() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "entry",
+        "export function f(){ return 1 } export const text = f.toString()",
+    );
+    l.source(
+        "class",
+        "export default class { x = 1 }\nexport const y = 2;",
+    );
+    let ns = load_typed(&mut rt, &mut r, &mut l, "entry", None);
+    let text = get(&mut r.vm, ns, "text");
+    assert_eq!(as_text(&r.vm, text), "function f(){ return 1 }");
+    let ns = load_typed(&mut rt, &mut r, &mut l, "class", None);
+    let class = get(&mut r.vm, ns, "default");
+    let id = class
+        .as_object()
+        .and_then(|id| {
+            r.vm.heap
+                .closures
+                .get_raw(r.vm.heap.header(id).payload as u32)
+        })
+        .and_then(|data| data.chunk)
+        .expect("a class");
+    let text = r.vm.chunks.get(id).and_then(|chunk| chunk.source_text());
+    assert_eq!(text, Some("class { x = 1 }"));
+}
+
+#[test]
 fn functions_are_ready_before_any_module_of_a_cycle_runs() {
     let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
     // `b` runs first: it calls into `a`, whose body has not started.

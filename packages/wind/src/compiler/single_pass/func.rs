@@ -66,6 +66,7 @@ impl SinglePass<'_> {
         self.start_function(parent, strict, false, name, flags, span)?;
         self.parse_formal_params_simple()?;
         let terminated = self.parse_function_body_stmts()?;
+        self.ctx_mut().text_span = Span::new(span.start, self.last_end);
         self.finish_block_function(parent, terminated)
     }
 
@@ -133,6 +134,7 @@ impl SinglePass<'_> {
         }
         if self.at_p(P::LBrace) {
             let terminated = self.parse_function_body_stmts()?;
+            self.ctx_mut().text_span = Span::new(span.start, self.last_end);
             let end = self.cur_span();
             let child = self.finish_block_function(parent, terminated)?;
             self.emit_new_closure(parent, res, child, Span::new(span.start, end.end))?;
@@ -145,6 +147,7 @@ impl SinglePass<'_> {
         let value = self.parse_assignment();
         self.pending_dst = prev;
         let value = value?;
+        self.ctx_mut().text_span = Span::new(span.start, self.last_end);
         let end = self.cur_span();
         match value {
             Ev::Local { reg, .. } | Ev::LocalValue(reg) => {

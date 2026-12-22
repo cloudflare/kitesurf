@@ -243,6 +243,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
         child_chunks,
         spans,
         source_span,
+        text_span: crate::error::Span::default(),
         expected_slots,
         ctor_samples,
     })

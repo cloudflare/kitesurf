@@ -4,6 +4,8 @@
 
 //! Frozen fixed-width 32-bit register bytecode ISA, chunks, and inline caches.
 
+mod source_text;
+
 use rustc_hash::FxHashMap;
 
 use crate::atom::Atom;
@@ -687,6 +689,8 @@ pub struct ChunkBody {
     pub child_chunks: Vec<ChunkId>,
     pub spans: Vec<Span>,
     pub source_span: Span,
+    /// Where the text of the function is in its script. Empty for code that the engine adds.
+    pub text_span: Span,
     pub expected_slots: u8,
     pub ctor_samples: u8,
 }
@@ -717,6 +721,7 @@ impl Default for ChunkBody {
             child_chunks: Vec::new(),
             spans: Vec::new(),
             source_span: Span::default(),
+            text_span: Span::default(),
             expected_slots: 0,
             ctor_samples: 0,
         }
@@ -750,6 +755,8 @@ pub struct Chunk {
     /// body, so code that comes back from storage is checked again.
     pub(crate) checked: bool,
     pub source_url: Option<String>,
+    /// The script and where the text of the function is in it. It stays when the body is stored away.
+    pub text: Option<(std::sync::Arc<str>, Span)>,
     pub storage: ChunkStorage,
 }
 
@@ -760,6 +767,7 @@ impl Chunk {
             active_frames: 0,
             checked: false,
             source_url: None,
+            text: None,
             storage: ChunkStorage::Resident(Box::new(body)),
         }
     }

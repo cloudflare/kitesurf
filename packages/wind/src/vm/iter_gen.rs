@@ -412,10 +412,16 @@ fn build_prologue_chunk(
         child_chunks: body.child_chunks.clone(),
         spans,
         source_span: body.source_span,
+        text_span: Span::default(),
         expected_slots: body.expected_slots,
         ctor_samples: body.ctor_samples,
     };
-    Ok(vm.chunks.push(chunk))
+    let text = vm.chunks.get(original).and_then(|entry| entry.text.clone());
+    let id = vm.chunks.push(chunk);
+    if let Some(entry) = vm.chunks.get_mut(id) {
+        entry.text = text;
+    }
+    Ok(id)
 }
 
 fn chunk_id_from_value(value: Value) -> Option<ChunkId> {

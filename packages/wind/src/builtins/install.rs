@@ -38,6 +38,7 @@ pub(super) fn evaluate_script_source(
     host: &mut dyn HostHooks<Vm>,
     source: &str,
 ) -> R<Value> {
+    let first = vm.chunks.len();
     let chunk = if let Some(result) = crate::compiler::single_pass::try_compile_script_single_pass(
         source,
         &mut vm.heap,
@@ -56,6 +57,7 @@ pub(super) fn evaluate_script_source(
             false,
         )?
     };
+    vm.attach_source(first, source);
     with_roots(vm, |vm| {
         let closure = alloc_script_closure(vm, chunk);
         vm.root_temp(closure);

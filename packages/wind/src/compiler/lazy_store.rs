@@ -357,11 +357,13 @@ pub(crate) fn compile_script_source(
     vm: &mut crate::vm::Vm,
     source: &str,
 ) -> Result<ChunkId, JsError> {
+    let first = vm.chunks.len();
     let program =
         crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
     let mut store = std::mem::take(&mut vm.lazy_store);
     store.proposals = vm.proposals;
-    let script = store.add_script(Arc::from(source));
+    let text: Arc<str> = Arc::from(source);
+    let script = store.add_script(Arc::clone(&text));
     let result = crate::compiler::compile_script_in_vm(
         &program,
         &mut vm.heap,
@@ -371,6 +373,9 @@ pub(crate) fn compile_script_source(
         &mut store,
         script,
     );
+    if result.is_ok() {
+        vm.chunks.set_source_text(first, &text);
+    }
     if result.is_err() {
         store.undo_pending();
     }
@@ -565,6 +570,7 @@ pub(crate) fn compile_lazy_at(
         if let Some(url) = url {
             vm.chunks.set_source_url(first_new, &url);
         }
+        vm.chunks.set_source_text(first_new, &source);
         store.free_entry(lazy_id);
         store.release_script(script);
         Ok(())
@@ -878,6 +884,7 @@ impl<'a> Compiler<'a> {
             ],
             upvalues: plan.descs,
             source_span: Span::new(full_start as u32, full_end as u32),
+            text_span: Span::new(full_start as u32, full_end as u32),
             ..ChunkBody::default()
         };
         verify_chunk(&body).map_err(|error| PError::new(error.kind, error.message))?;

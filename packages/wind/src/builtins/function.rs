@@ -23,6 +23,8 @@ use crate::vm::{NativeFn, Vm, encode_ext, get_property};
 mod instance_of;
 pub(crate) use instance_of::instance_of_operator;
 use instance_of::function_has_instance;
+#[cfg(test)]
+mod source_tests;
 
 use super::install::evaluate_script_source;
 use super::object::{add_method, define_data, is_callable, set_function_meta};
@@ -537,6 +539,19 @@ fn function_to_string(
         return Ok(source);
     }
     let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Closure {
+        let text = vm
+            .heap
+            .closures
+            .get_raw(header.payload as u32)
+            .and_then(|data| data.chunk)
+            .and_then(|chunk| vm.chunks.get(chunk))
+            .and_then(|entry| entry.source_text())
+            .map(str::to_owned);
+        if let Some(text) = text {
+            return Ok(sval(vm, &text));
+        }
+    }
     let name = match header.kind {
         ObjectKind::Closure => vm
             .heap

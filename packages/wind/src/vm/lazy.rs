@@ -68,6 +68,24 @@ impl Vm {
     pub fn lazy_mem_stats(&self) -> LazyMemStats {
         self.lazy_store.mem_stats()
     }
+
+    /// Records `source` for the functions compiled from `first` on, when any has a text span.
+    pub fn attach_source(&mut self, first: usize, source: &str) {
+        let has_text = (first..self.chunks.len()).any(|index| {
+            let Some(raw) = core::num::NonZeroU32::new(index as u32 + 1) else {
+                return false;
+            };
+            self.chunks
+                .get(ChunkId::new(raw))
+                .and_then(|chunk| chunk.as_resident())
+                .is_some_and(|body| body.text_span.end > body.text_span.start)
+        });
+        if !has_text {
+            return;
+        }
+        self.chunks
+            .set_source_text(first, &std::sync::Arc::from(source));
+    }
 }
 
 /// Compiles one classic script, choosing the lazy, single-pass, or full path.
@@ -75,17 +93,29 @@ pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId,
     if vm.lazy_enabled && !vm.installing_builtins {
         return crate::compiler::lazy_store::compile_script_source(vm, source);
     }
-    if let Some(result) = crate::compiler::single_pass::try_compile_script_single_pass(
+    let first = vm.chunks.len();
+    let chunk = if let Some(result) = crate::compiler::single_pass::try_compile_script_single_pass(
         source,
         &mut vm.heap,
         &mut vm.atoms,
         &mut vm.chunks,
     ) {
-        return result;
+        result?
+    } else {
+        let program =
+            crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
+        crate::compiler::compile_script(
+            &program,
+            &mut vm.heap,
+            &mut vm.atoms,
+            &mut vm.chunks,
+            false,
+        )?
+    };
+    if !vm.installing_builtins {
+        vm.attach_source(first, source);
     }
-    let program =
-        crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
-    crate::compiler::compile_script(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks, false)
+    Ok(chunk)
 }
 
 /// Executes the `CompileLazy` instruction for `lazy_id`.

@@ -93,7 +93,7 @@ test("deferred functions through window.eval match eager behavior", async ({ pag
     this: "9|true|true",
     superArrow: "15",
     defaults: "10|6",
-    meta: "namedFn|1|function namedFn() { [native code] }",
+    meta: `namedFn|1|function namedFn(a, b = 1, ...rest) {\n    ${PAD}\n    return a + b + rest.length;\n  }`,
   });
 
   const error = await page.evaluate((source) => {

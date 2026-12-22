@@ -146,6 +146,7 @@ impl Parser<'_> {
         let mut is_async = false;
         let mut is_generator = false;
         let mut accessor: Option<MethodKind> = None;
+        let method_start = self.cur.span.start;
         if !is_accessor_field {
             self.parse_method_modifiers(&mut is_async, &mut is_generator, &mut accessor)?;
         }
@@ -159,7 +160,7 @@ impl Parser<'_> {
                 ));
             }
             let elem = self.finish_class_method(
-                start,
+                method_start,
                 key,
                 is_static,
                 is_async,

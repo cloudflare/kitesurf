@@ -147,6 +147,9 @@ pub(crate) fn shift_chunk_spans(
             .and_then(|chunk| chunk.as_resident_mut())
             .ok_or_else(|| CError::new(ErrorKind::InternalError, "missing lazy chunk"))?;
         body.source_span = shift_span(body.source_span, delta)?;
+        if body.text_span.start != body.text_span.end {
+            body.text_span = shift_span(body.text_span, delta)?;
+        }
         for span in &mut body.spans {
             *span = shift_span(*span, delta)?;
         }

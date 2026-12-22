@@ -216,6 +216,14 @@ impl<'a> Compiler<'a> {
             };
             let ctor_chunk =
                 self.compile_constructor_chunk(parent, ctor_func, derived, hidden_fields, span)?;
+            // A class is its constructor, so its text is the text of the whole class.
+            if let Some(body) = self
+                .chunks
+                .get_mut(ctor_chunk)
+                .and_then(|chunk| chunk.as_resident_mut())
+            {
+                body.text_span = self.arena.classes[class_id.0 as usize].span;
+            }
             let ctor_idx = self.push_child_chunk(ctor_chunk)?;
             let payload = ctor_idx as u32 | ((heritage_reg as u32) << 16);
             self.emit_ext(ExtOp::CreateClass, dst as u16, payload, span);

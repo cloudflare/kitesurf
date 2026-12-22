@@ -110,6 +110,7 @@ pub(super) struct SinglePass<'a> {
     depth: u16,
     last_closure: Option<(u32, u32)>,
     last_closure_chunk: Option<ChunkId>,
+    pub(super) last_end: u32,
     pub decode_surrogates: bool,
 }
 
@@ -165,6 +166,7 @@ impl<'a> SinglePass<'a> {
             depth: 0,
             last_closure: None,
             last_closure_chunk: None,
+            last_end: 0,
             decode_surrogates,
         })
     }
@@ -208,6 +210,7 @@ impl<'a> SinglePass<'a> {
             }
         };
         let prev = self.cur;
+        self.last_end = prev.end;
         self.cur = next;
         Ok(prev)
     }
@@ -326,6 +329,7 @@ impl<'a> SinglePass<'a> {
             param_count: 0,
             eval: Default::default(),
             source_span: Span::default(),
+            text_span: Span::default(),
             expected_slots: 0,
             ctor_samples: 0,
             break_stack: SmallVec::new(),
@@ -704,6 +708,7 @@ impl<'a> SinglePass<'a> {
             child_chunks: f.child_chunks,
             spans: f.spans,
             source_span: f.source_span,
+            text_span: f.text_span,
             expected_slots: f.expected_slots,
             ctor_samples: f.ctor_samples,
         };

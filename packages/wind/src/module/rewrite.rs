@@ -92,11 +92,13 @@ pub(crate) fn compile_source(
     vm: &mut Vm,
     source: &str,
 ) -> Res<(ModuleStaticInfo, SourceChunks, Vec<ImmutableBinding>)> {
+    let first = vm.chunks.len();
     let program = parse_module_with_proposals(source, &mut vm.atoms, vm.proposals)?;
     let info = extract_module_info(&program, &mut vm.atoms)?;
     let immutable = collect_immutable(&program);
     let (link, body) =
         compile_linked_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?;
+    vm.attach_source(first, source);
     Ok((info, SourceChunks { link, body }, immutable))
 }
 

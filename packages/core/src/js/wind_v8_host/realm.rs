@@ -172,6 +172,7 @@ fn eval_direct(
     if let Some(name) = url {
         vm.chunks.set_source_url(first_chunk, name);
     }
+    vm.attach_source(first_chunk, source);
     vm.execute_chunk(chunk, this, &[], host)
 }
 

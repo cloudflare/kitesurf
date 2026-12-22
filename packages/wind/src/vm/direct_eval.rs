@@ -281,6 +281,7 @@ pub(crate) fn indirect_eval(
         proposals: vm.proposals,
         ..Default::default()
     };
+    let first = vm.chunks.len();
     let mut program = crate::parser::parse_direct_eval(source, &mut vm.atoms, false, rules)?;
     declare_eval_functions(vm, host, &program)?;
     let scope = EvalScope {
@@ -288,6 +289,9 @@ pub(crate) fn indirect_eval(
         ..EvalScope::default()
     };
     let chunk = compile_eval_program(&mut program, vm, &scope, false)?;
+    if !decode_surrogates {
+        vm.attach_source(first, source);
+    }
     let base = vm.enter_roots();
     let closure = crate::builtins::install::alloc_script_closure(vm, chunk);
     vm.root_temp(closure);
@@ -403,11 +407,15 @@ fn prepare_direct_eval(
         yield_reserved: false,
         proposals: vm.proposals,
     };
+    let first = vm.chunks.len();
     let mut program = crate::parser::parse_direct_eval(source, &mut vm.atoms, strict, rules)?;
     if eval_scope.script {
         declare_eval_functions(vm, host, &program)?;
     }
     let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init)?;
+    if !decode_surrogates {
+        vm.attach_source(first, source);
+    }
     let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
     let this = vm
         .regs

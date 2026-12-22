@@ -538,6 +538,7 @@ impl<'a> Compiler<'a> {
         let body_stmts = arena.stmt_items(body_range);
         self.push_func(Some(parent), strict, is_arrow, name);
         self.ctx_mut().source_span = span;
+        self.ctx_mut().text_span = span;
         if self.pending_lazy_plan.is_some() {
             self.apply_pending_lazy_plan();
         }

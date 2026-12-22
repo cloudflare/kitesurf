@@ -295,27 +295,40 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
 
     fn compile_direct(&mut self, source: &str, is_module: bool) -> Result<ChunkId, JsError> {
         let vm = &mut self.realm.vm;
-        if is_module {
+        let first = vm.chunks.len();
+        let chunk = if is_module {
             let program =
                 wind::parser::parse_module_with_proposals(source, &mut vm.atoms, vm.proposals)?;
-            return wind::compiler::compile_module(
+            wind::compiler::compile_module(
                 &program,
                 &mut vm.heap,
                 &mut vm.atoms,
                 &mut vm.chunks,
-            );
-        }
-        if let Some(result) = wind::compiler::single_pass::try_compile_script_single_pass(
+            )?
+        } else if let Some(result) = wind::compiler::single_pass::try_compile_script_single_pass(
             source,
             &mut vm.heap,
             &mut vm.atoms,
             &mut vm.chunks,
         ) {
-            return result;
-        }
-        let program =
-            wind::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
-        wind::compiler::compile_script(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks, false)
+            result?
+        } else {
+            let program = wind::parser::parse_script_with_proposals(
+                source,
+                &mut vm.atoms,
+                false,
+                vm.proposals,
+            )?;
+            wind::compiler::compile_script(
+                &program,
+                &mut vm.heap,
+                &mut vm.atoms,
+                &mut vm.chunks,
+                false,
+            )?
+        };
+        vm.attach_source(first, source);
+        Ok(chunk)
     }
 
     fn drain_microtasks_inner(&mut self, result: Value) -> Result<usize, JsError> {
