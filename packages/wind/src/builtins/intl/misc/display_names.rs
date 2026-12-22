@@ -4,13 +4,14 @@
 
 //! `Intl.DisplayNames` name resolution and resolved options.
 
+use super::super::formatter::fields;
 use super::super::{
-    BRAND_DISPLAY_NAMES, CALENDARS, CURRENCIES, DEFAULT_LOCALE, Host, add_method, brand_state,
+    BRAND_DISPLAY_NAMES, CALENDARS, CURRENCIES, DEFAULT_LOCALE, Host, add_method,
     canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_enum,
     install_constructor, join_fields, new_object, object_proto, options_object_strict,
-    receiver_for_call, set_data_prop, sorted_list,
+    receiver_for_call, set_data_prop, tables,
 };
-use super::{split_state, supported_locales_of_common, valid_numbering};
+use super::{supported_locales_of_common, valid_numbering};
 use crate::builtins::{R, arg, err, sval, to_text, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
@@ -67,8 +68,7 @@ fn display_names_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     finish_instance(vm, receiver, BRAND_DISPLAY_NAMES, &state)
 }
 fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_DISPLAY_NAMES)?;
-    let fields = split_state(&state);
+    let fields = fields(vm, host, this, BRAND_DISPLAY_NAMES)?;
     let kind = fields.get(2).map(String::as_str).unwrap_or("language");
     let fallback_none = fields.get(3).map(String::as_str) == Some("none");
     let code = to_text(vm, host, arg(args, 0))?;
@@ -151,7 +151,7 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
                 return Err(err(ErrorKind::RangeError, "invalid currency code"));
             }
             let upper = code.to_ascii_uppercase();
-            if sorted_list(CURRENCIES).contains(&upper.as_str()) {
+            if tables::lists(CURRENCIES, &upper) {
                 let name = match upper.as_str() {
                     "USD" => "US dollars",
                     "EUR" => "euros",
@@ -174,7 +174,7 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
                 return Err(err(ErrorKind::RangeError, "invalid calendar code"));
             }
             let lower = code.to_ascii_lowercase();
-            if sorted_list(CALENDARS).contains(&lower.as_str()) || !fallback_none {
+            if tables::lists(CALENDARS, &lower) || !fallback_none {
                 Some(lower)
             } else {
                 None
@@ -204,8 +204,7 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
     Ok(result.map_or(Value::UNDEFINED, |text| sval(vm, &text)))
 }
 fn display_names_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_DISPLAY_NAMES)?;
-    let fields = split_state(&state);
+    let fields = fields(vm, host, this, BRAND_DISPLAY_NAMES)?;
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));
         let object = Value::from_object(id);

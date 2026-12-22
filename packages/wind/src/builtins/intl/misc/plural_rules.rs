@@ -4,36 +4,129 @@
 
 //! `Intl.PluralRules` selection and resolved options.
 
+use std::rc::Rc;
+
+use super::super::formatter::{self, choice, word};
+use super::super::number_format::decimal::Limits;
+use super::super::parts::constant;
 use super::super::{
-    BRAND_PLURAL_RULES, DEFAULT_LOCALE, Host, add_method, brand_state, canonicalize_locale_list,
-    canonicalize_tag, finish_instance, get_option_enum, get_option_number, install_constructor,
-    join_fields, make_array_owned, new_object, object_proto, options_object, receiver_for_call,
-    set_data_prop,
+    BRAND_PLURAL_RULES, DEFAULT_LOCALE, Host, LocaleId, add_method, canonicalize_locale_list,
+    canonicalize_tag, finish_instance, get_option_number, install_constructor, make_array_owned,
+    new_object, object_proto, options_object, parsed_locale, receiver_for_call, set_data_prop,
 };
-use super::plural_data::{categories_into as ruleset_categories, ruleset_id};
-use super::plural_operands::{OperandOptions, select as select_plural};
-use super::{split_state, supported_locales_of_common};
+use super::plural_data::{Rules, range_table, select_range};
+use super::plural_operands::PluralOptions;
+use super::supported_locales_of_common;
 use crate::builtins::{R, arg, err, sval, to_num, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
 
+/// What the constructor found out. `compact_display` is empty without compact notation.
+/// The text of all this is the state of the object.
+struct Config {
+    locale: String,
+    kind: &'static str,
+    compact_display: &'static str,
+    options: PluralOptions,
+}
+
+impl Config {
+    fn encode(&self) -> String {
+        let (options, limits) = (&self.options, &self.options.limits);
+        format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}:{}:{}:{}:{}:{}:{}",
+            self.locale,
+            self.kind,
+            self.compact_display,
+            options.notation,
+            limits.mode,
+            limits.priority,
+            limits.trailing_zero,
+            limits.min_int,
+            limits.min_frac,
+            limits.max_frac,
+            limits.min_sig,
+            limits.max_sig,
+            limits.increment,
+            u32::from(options.compact_auto),
+        )
+    }
+
+    fn decode(state: &str) -> Self {
+        let mut fields = state.split('\u{1f}');
+        let mut next = || fields.next().unwrap_or_default();
+        let locale = next().to_owned();
+        let (kind, compact_display, notation) = (word(next()), word(next()), word(next()));
+        let (mode, priority, trailing_zero) = (word(next()), word(next()), word(next()));
+        let mut numbers = next().split(':').map(|number| number.parse().unwrap_or(0));
+        let mut next = || numbers.next().unwrap_or(0);
+        let limits = Limits {
+            min_int: next(),
+            min_frac: next(),
+            max_frac: next(),
+            min_sig: next(),
+            max_sig: next(),
+            increment: next(),
+            mode,
+            priority,
+            trailing_zero,
+        };
+        Self {
+            locale,
+            kind,
+            compact_display,
+            options: PluralOptions {
+                notation,
+                limits,
+                compact_auto: next() == 1,
+            },
+        }
+    }
+}
+
+/// Everything that `select` needs. The rules of a language are text, and to find and split that
+/// text takes longer than to apply the rules.
+struct PluralRules {
+    config: Config,
+    locale: Rc<LocaleId>,
+    rules: Rules,
+    ranges: &'static [u8],
+}
+
+impl PluralRules {
+    fn read(state: &str) -> Self {
+        let config = Config::decode(state);
+        let locale = parsed_locale(&config.locale);
+        let region = locale.region.as_deref().unwrap_or("");
+        Self {
+            rules: Rules::new(&locale.language, region, config.kind == "ordinal"),
+            ranges: range_table(&locale.language),
+            config,
+            locale,
+        }
+    }
+
+    fn of(vm: &mut Vm, host: Host<'_>, this: Value) -> R<Rc<Self>> {
+        formatter::resolved(vm, host, this, BRAND_PLURAL_RULES, Self::read)
+    }
+
+    fn select(&self, number: f64) -> &'static str {
+        self.config
+            .options
+            .select(&self.rules, &self.locale, number)
+    }
+}
+
 fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = receiver_for_call(vm, host, this, plural_rules_ctor, "PluralRules", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object(vm, arg(args, 1))?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let kind = get_option_enum(vm, host, options, "type", &["cardinal", "ordinal"])?
-        .unwrap_or_else(|| "cardinal".to_owned());
-    let notation = get_option_enum(
-        vm,
-        host,
-        options,
-        "notation",
-        &["standard", "scientific", "engineering", "compact"],
-    )?
-    .unwrap_or_else(|| "standard".to_owned());
-    let compact_display = get_option_enum(vm, host, options, "compactDisplay", &["short", "long"])?;
+    let _matcher = choice(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
+    let kind = choice(vm, host, options, "type", &["cardinal", "ordinal"])?.unwrap_or("cardinal");
+    let notation = choice(vm, host, options, "notation", formatter::NOTATIONS)?;
+    let notation = notation.unwrap_or("standard");
+    let compact_display = choice(vm, host, options, "compactDisplay", &["short", "long"])?;
     let min_int = get_option_number(vm, host, options, "minimumIntegerDigits", 1.0, 21.0)?
         .map_or(1, |v| v as u32);
     let min_frac_option =
@@ -44,155 +137,74 @@ fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -
     let max_frac = max_frac_option.map_or(3, |v| v as u32);
     let min_sig = get_option_number(vm, host, options, "minimumSignificantDigits", 1.0, 21.0)?;
     let max_sig = get_option_number(vm, host, options, "maximumSignificantDigits", 1.0, 21.0)?;
-    let rounding_increment =
-        get_option_number(vm, host, options, "roundingIncrement", 1.0, 5000.0)?
-            .map_or(1, |v| v as u32);
-    let rounding_mode = get_option_enum(
-        vm,
-        host,
-        options,
-        "roundingMode",
-        &[
-            "ceil",
-            "floor",
-            "expand",
-            "trunc",
-            "halfCeil",
-            "halfFloor",
-            "halfExpand",
-            "halfEven",
-            "halfTrunc",
-        ],
-    )?
-    .unwrap_or_else(|| "halfExpand".to_owned());
-    let rounding_priority = get_option_enum(
-        vm,
-        host,
-        options,
-        "roundingPriority",
-        &["auto", "morePrecision", "lessPrecision"],
-    )?;
-    let trailing = get_option_enum(
-        vm,
-        host,
-        options,
-        "trailingZeroDisplay",
-        &["auto", "stripIfInteger"],
-    )?
-    .unwrap_or_else(|| "auto".to_owned());
+    let increment = get_option_number(vm, host, options, "roundingIncrement", 1.0, 5000.0)?
+        .map_or(1, |v| v as u32);
+    let mode = choice(vm, host, options, "roundingMode", formatter::ROUNDING_MODES)?;
+    let priorities = formatter::ROUNDING_PRIORITIES;
+    let priority = choice(vm, host, options, "roundingPriority", priorities)?.unwrap_or("auto");
+    let trailing_zeros = formatter::TRAILING_ZEROS;
+    let trailing_zero = choice(vm, host, options, "trailingZeroDisplay", trailing_zeros)?;
     if max_frac < min_frac {
         return Err(err(ErrorKind::RangeError, "invalid fraction digits"));
     }
+    let has_significant = min_sig.is_some() || max_sig.is_some();
     let has_fraction = min_frac_option.is_some() || max_frac_option.is_some();
-    let compact_rounding = notation == "compact"
-        && min_sig.is_none()
-        && max_sig.is_none()
-        && !has_fraction
-        && !matches!(
-            rounding_priority.as_deref(),
-            Some("morePrecision" | "lessPrecision")
-        );
-    let significant = min_sig.is_some()
-        || max_sig.is_some()
-        || matches!(
-            rounding_priority.as_deref(),
-            Some("morePrecision" | "lessPrecision")
+    let compact_auto =
+        notation == "compact" && !has_significant && !has_fraction && priority == "auto";
+    let (min_sig, max_sig) = if has_significant {
+        (
+            min_sig.unwrap_or(1.0) as u32,
+            max_sig.unwrap_or(21.0) as u32,
         )
-        || compact_rounding;
-    let (min_sig, max_sig) = if significant {
-        let (lo, hi) = if min_sig.is_some() || max_sig.is_some() {
-            (
-                min_sig.unwrap_or(1.0) as u32,
-                max_sig.unwrap_or(21.0) as u32,
-            )
-        } else if compact_rounding {
-            (1, 2)
-        } else {
-            (1, 21)
-        };
-        if hi < lo {
-            return Err(err(ErrorKind::RangeError, "invalid significant digits"));
-        }
-        (lo, hi)
+    } else if compact_auto {
+        (1, 2)
+    } else if priority != "auto" {
+        (1, 21)
     } else {
         (0, 0)
     };
-    let rounding_priority = if compact_rounding {
-        "morePrecision".to_owned()
-    } else {
-        rounding_priority.unwrap_or_else(|| "auto".to_owned())
-    };
-    let requested = locales
-        .first()
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
-    let parsed = canonicalize_tag(&requested).unwrap_or_default();
-    let locale = super::super::resolved_locale_id(&parsed).to_string();
-    let compact = if notation == "compact" {
-        compact_display.unwrap_or_else(|| "short".to_owned())
-    } else {
-        String::new()
-    };
-    let compact_auto = if compact_rounding { "1" } else { "0" };
-    let ruleset = ruleset_id(&locale, &kind).to_string();
-    let state = join_fields(&[
-        locale,
-        kind,
-        notation,
-        min_int.to_string(),
-        format!("{min_frac}:{max_frac}:{min_sig}:{max_sig}"),
-        format!("{rounding_increment}:{rounding_mode}:{rounding_priority}:{trailing}"),
-        compact,
-        compact_auto.to_owned(),
-        ruleset,
-    ]);
-    finish_instance(vm, receiver, BRAND_PLURAL_RULES, &state)
-}
-fn operand_options(fields: &[String]) -> OperandOptions<'_> {
-    let digits = fields.get(4).map(String::as_str).unwrap_or("0:3:0:0");
-    let d: Vec<&str> = digits.split(':').collect();
-    let min_frac = d.first().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let max_frac = d.get(1).and_then(|v| v.parse().ok()).unwrap_or(3);
-    let min_sig = d.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
-    let max_sig = d.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
-    let rounding = fields
-        .get(5)
-        .map(String::as_str)
-        .unwrap_or("1:halfExpand:auto:auto");
-    let r: Vec<&str> = rounding.split(':').collect();
-    let rounding_increment = r.first().and_then(|v| v.parse().ok()).unwrap_or(1);
-    let rounding_mode = r.get(1).copied().unwrap_or("halfExpand");
-    let rounding_priority = r.get(2).copied().unwrap_or("auto");
-    let trailing_zero = r.get(3).copied().unwrap_or("auto");
-    let notation = fields.get(2).map(String::as_str).unwrap_or("standard");
-    let compact_auto = fields.get(7).is_some_and(|value| value == "1");
-    OperandOptions {
-        notation,
-        min_frac,
-        max_frac,
-        min_sig,
-        max_sig,
-        rounding_increment,
-        rounding_mode,
-        rounding_priority,
-        trailing_zero,
-        compact_auto,
+    if max_sig < min_sig {
+        return Err(err(ErrorKind::RangeError, "invalid significant digits"));
     }
+    let requested = locales.first().map_or(DEFAULT_LOCALE, String::as_str);
+    let parsed = canonicalize_tag(requested).unwrap_or_default();
+    let config = Config {
+        locale: super::super::resolved_locale_id(&parsed).to_string(),
+        kind,
+        compact_display: match notation {
+            "compact" => compact_display.unwrap_or("short"),
+            _ => "",
+        },
+        options: PluralOptions {
+            notation,
+            limits: Limits {
+                min_int,
+                min_frac,
+                max_frac,
+                min_sig,
+                max_sig,
+                increment,
+                mode: mode.unwrap_or("halfExpand"),
+                priority: if compact_auto {
+                    "morePrecision"
+                } else {
+                    priority
+                },
+                trailing_zero: trailing_zero.unwrap_or("auto"),
+            },
+            compact_auto,
+        },
+    };
+    finish_instance(vm, receiver, BRAND_PLURAL_RULES, &config.encode())
 }
 
 fn plural_select_method(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_PLURAL_RULES)?;
-    let fields = split_state(&state);
+    let plural = PluralRules::of(vm, host, this)?;
     let number = to_num(vm, host, arg(args, 0))?;
-    let kind = fields.get(1).map(String::as_str).unwrap_or("cardinal");
-    let locale = fields.first().map(String::as_str).unwrap_or("en");
-    let options = operand_options(&fields);
-    let category = select_plural(locale, kind, number, &options);
-    Ok(sval(vm, category))
+    Ok(constant(vm, plural.select(number)))
 }
 fn plural_select_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_PLURAL_RULES)?;
-    let fields = split_state(&state);
+    let plural = PluralRules::of(vm, host, this)?;
     let start_value = arg(args, 0);
     let end_value = arg(args, 1);
     if start_value.is_undefined() || end_value.is_undefined() {
@@ -203,17 +215,13 @@ fn plural_select_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value])
     if start.is_nan() || end.is_nan() {
         return Err(err(ErrorKind::RangeError, "selectRange cannot accept NaN"));
     }
-    let kind = fields.get(1).map(String::as_str).unwrap_or("cardinal");
-    let locale = fields.first().map(String::as_str).unwrap_or("en");
-    let options = operand_options(&fields);
-    let start_category = select_plural(locale, kind, start, &options);
-    let end_category = select_plural(locale, kind, end, &options);
-    let category = super::plural_data::select_range(locale, start_category, end_category);
-    Ok(sval(vm, category))
+    let category = select_range(plural.ranges, plural.select(start), plural.select(end));
+    Ok(constant(vm, category))
 }
 fn plural_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_PLURAL_RULES)?;
-    let fields = split_state(&state);
+    let plural = PluralRules::of(vm, host, this)?;
+    let config = &plural.config;
+    let limits = &config.options.limits;
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));
         let object = Value::from_object(id);
@@ -223,72 +231,25 @@ fn plural_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) ->
             vm.root_temp(value);
             set_data_prop(vm, object, name, value)
         };
-        put(
-            vm,
-            "locale",
-            fields.first().map(String::as_str).unwrap_or("en"),
-        )?;
-        put(
-            vm,
-            "type",
-            fields.get(1).map(String::as_str).unwrap_or("cardinal"),
-        )?;
-        put(
-            vm,
-            "notation",
-            fields.get(2).map(String::as_str).unwrap_or("standard"),
-        )?;
-        if let Some(compact) = fields.get(6)
-            && !compact.is_empty()
-        {
-            put(vm, "compactDisplay", compact)?;
+        let put_number = |vm: &mut Vm, name: &str, number: u32| -> R<()> {
+            set_data_prop(vm, object, name, Value::from_i32(number as i32))
+        };
+        put(vm, "locale", &config.locale)?;
+        put(vm, "type", config.kind)?;
+        put(vm, "notation", config.options.notation)?;
+        if !config.compact_display.is_empty() {
+            put(vm, "compactDisplay", config.compact_display)?;
         }
-        set_data_prop(
-            vm,
-            object,
-            "minimumIntegerDigits",
-            Value::from_i32(fields.get(3).and_then(|v| v.parse().ok()).unwrap_or(1)),
-        )?;
-        let digits = fields.get(4).map(String::as_str).unwrap_or("0:3:0:0");
-        let d: Vec<&str> = digits.split(':').collect();
-        let min_sig: i32 = d.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
-        if min_sig > 0 {
-            set_data_prop(
-                vm,
-                object,
-                "minimumSignificantDigits",
-                Value::from_i32(min_sig),
-            )?;
-            set_data_prop(
-                vm,
-                object,
-                "maximumSignificantDigits",
-                Value::from_i32(d.get(3).and_then(|v| v.parse().ok()).unwrap_or(21)),
-            )?;
+        put_number(vm, "minimumIntegerDigits", limits.min_int)?;
+        if limits.min_sig > 0 {
+            put_number(vm, "minimumSignificantDigits", limits.min_sig)?;
+            put_number(vm, "maximumSignificantDigits", limits.max_sig)?;
         } else {
-            set_data_prop(
-                vm,
-                object,
-                "minimumFractionDigits",
-                Value::from_i32(d.first().and_then(|v| v.parse().ok()).unwrap_or(0)),
-            )?;
-            set_data_prop(
-                vm,
-                object,
-                "maximumFractionDigits",
-                Value::from_i32(d.get(1).and_then(|v| v.parse().ok()).unwrap_or(3)),
-            )?;
+            put_number(vm, "minimumFractionDigits", limits.min_frac)?;
+            put_number(vm, "maximumFractionDigits", limits.max_frac)?;
         }
-        let locale = fields.first().map(String::as_str).unwrap_or("en");
-        let kind = fields.get(1).map(String::as_str).unwrap_or("cardinal");
-        let ruleset = fields
-            .get(8)
-            .and_then(|value| value.parse().ok())
-            .unwrap_or_else(|| ruleset_id(locale, kind));
-        let mut categories = Vec::new();
-        ruleset_categories(ruleset, &mut categories);
-        let mut values = Vec::with_capacity(categories.len());
-        for category in categories {
+        let mut values = Vec::new();
+        for category in plural.rules.categories() {
             let value = sval(vm, category);
             vm.root_temp(value);
             values.push(value);
@@ -296,28 +257,10 @@ fn plural_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) ->
         let array = make_array_owned(vm, values)?;
         vm.root_temp(array);
         set_data_prop(vm, object, "pluralCategories", array)?;
-        let rounding = fields
-            .get(5)
-            .map(String::as_str)
-            .unwrap_or("1:halfExpand:auto:auto");
-        let r: Vec<&str> = rounding.split(':').collect();
-        set_data_prop(
-            vm,
-            object,
-            "roundingIncrement",
-            Value::from_i32(r.first().and_then(|v| v.parse().ok()).unwrap_or(1)),
-        )?;
-        put(
-            vm,
-            "roundingMode",
-            r.get(1).copied().unwrap_or("halfExpand"),
-        )?;
-        put(vm, "roundingPriority", r.get(2).copied().unwrap_or("auto"))?;
-        put(
-            vm,
-            "trailingZeroDisplay",
-            r.get(3).copied().unwrap_or("auto"),
-        )?;
+        put_number(vm, "roundingIncrement", limits.increment)?;
+        put(vm, "roundingMode", limits.mode)?;
+        put(vm, "roundingPriority", limits.priority)?;
+        put(vm, "trailingZeroDisplay", limits.trailing_zero)?;
         Ok(object)
     })
 }
