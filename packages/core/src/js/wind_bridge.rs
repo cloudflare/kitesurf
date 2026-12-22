@@ -104,6 +104,14 @@ pub trait V8HostCallbacks {
         key_id: u32,
         value: Value,
     ) -> Result<bool, JsError>;
+    /// Writes a V8 property with a runtime key value.
+    fn set_prop_value(
+        &mut self,
+        vm: &mut Vm,
+        slot: u32,
+        key: Value,
+        value: Value,
+    ) -> Result<bool, JsError>;
     /// Reads a V8 indexed element.
     fn get_elem(&mut self, vm: &mut Vm, slot: u32, idx: u32) -> Result<Value, JsError>;
     /// Writes a V8 indexed element.
@@ -618,6 +626,13 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         key: Atom,
         val: Value,
     ) -> Result<bool, JsError> {
+        if let Some(sym) = key.symbol_id() {
+            self.flush_dirty_leases(vm)?;
+            let result = self
+                .backend
+                .set_prop_value(vm, h.raw(), Value::from_symbol(sym), val);
+            return self.finish_v8(vm, result);
+        }
         let Some(key_id) = self.key_id_for(vm, key) else {
             return Ok(false);
         };

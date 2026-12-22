@@ -7,6 +7,8 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use wind::atom::Atom;
+use wind::vm::set_property;
 
 #[derive(Clone, Default)]
 #[allow(clippy::type_complexity)]
@@ -21,6 +23,7 @@ struct FakeBackend {
     key_reads: u32,
     desc_reads: u32,
     flushed: Rc<RefCell<Option<(u8, Vec<f64>)>>>,
+    symbol_sets: Rc<RefCell<Vec<(Value, Value)>>>,
 }
 
 impl V8HostCallbacks for FakeBackend {
@@ -73,6 +76,16 @@ impl V8HostCallbacks for FakeBackend {
     ) -> Result<bool, JsError> {
         self.sets.set(self.sets.get() + 1);
         self.value.set(number_of(value).unwrap_or(0.0));
+        Ok(true)
+    }
+    fn set_prop_value(
+        &mut self,
+        _vm: &mut Vm,
+        _slot: u32,
+        key: Value,
+        value: Value,
+    ) -> Result<bool, JsError> {
+        self.symbol_sets.borrow_mut().push((key, value));
         Ok(true)
     }
     fn get_elem(&mut self, _vm: &mut Vm, _slot: u32, _idx: u32) -> Result<Value, JsError> {
@@ -205,6 +218,52 @@ fn reflection_cache_releases_its_handles_at_the_checkpoint() {
         (host.backend().key_reads, host.backend().desc_reads),
         (2, 2)
     );
+}
+
+#[test]
+fn symbol_set_uses_dynamic_set_and_string_stays_leased() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let handle = HostHandle::new(1);
+    let symbol = vm.heap.alloc_symbol(None, false);
+    let atom = Atom::from_symbol(symbol);
+    let symbol_value = Value::from_symbol(symbol);
+    let target = vm.alloc_host_object(handle, false);
+
+    assert!(host
+        .host_set_prop(&mut vm, handle, Value::UNDEFINED, atom, Value::from_i32(9))
+        .unwrap());
+    assert!(set_property(&mut vm, &mut host, target, atom, Value::from_i32(7), true,).unwrap());
+    assert_eq!(
+        *host.backend().symbol_sets.borrow(),
+        vec![
+            (symbol_value, Value::from_i32(9)),
+            (symbol_value, Value::from_i32(7)),
+        ]
+    );
+    assert_eq!(host.backend().sets.get(), 0);
+
+    let string_atom = vm.intern("x");
+    host.backend().value.set(1.0);
+    host.host_get_prop(&mut vm, handle, Value::UNDEFINED, string_atom)
+        .unwrap();
+    assert!(host
+        .host_set_prop(
+            &mut vm,
+            handle,
+            Value::UNDEFINED,
+            string_atom,
+            Value::from_i32(5)
+        )
+        .unwrap());
+    assert_eq!(host.backend().sets.get(), 0);
+    host.v8_exit(&mut vm).unwrap();
+    assert_eq!(host.backend().sets.get(), 1);
+    assert_eq!(host.backend().value.get(), 5.0);
+    assert_eq!(host.backend().symbol_sets.borrow().len(), 2);
 }
 
 #[test]
