@@ -39,6 +39,7 @@ mod engine;
 mod iterator;
 mod legacy;
 mod plain;
+mod split;
 
 type H<'a> = &'a mut dyn HostHooks<Vm>;
 const BAD: &str = "RegExp method called on incompatible receiver";
@@ -432,6 +433,7 @@ pub fn regexp_split(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let input = to_str(vm, host, arg(args, 0))?; let input_value = sv(input); vm.root_temp(input_value);
+        if let Some(pieces) = split::split(vm, this, input, arg(args, 1))? { return Ok(pieces); }
         let ctor = species_constructor(vm, host, this)?; vm.root_temp(ctor);
         let flags = flags_string(vm, host, this)?;
         let new_flags = if flags.contains('y') { flags.clone() } else { format!("{flags}y") };
