@@ -135,7 +135,11 @@ fn hits_in_fragment(
         fragment_id: frag_id,
         node_id: tree.hit_node(frag_id),
     };
-    let inline = inline_hit_at(tree, frag_id, fragment, local_point).filter(|hit| *hit != base);
+    let inline = if fragment.skips_contents() {
+        None
+    } else {
+        inline_hit_at(tree, frag_id, fragment, local_point).filter(|hit| *hit != base)
+    };
     Some((inline, base))
 }
 
@@ -173,6 +177,9 @@ fn collect_hit_order(
     out: &mut Vec<FragmentId>,
 ) {
     out.push(root);
+    if tree.get(root).is_some_and(Fragment::skips_contents) {
+        return;
+    }
     let mut buckets = HitBuckets::default();
     let mut flow = FlowOrder::default();
     let mut counter = 0usize;
@@ -206,6 +213,9 @@ fn collect_hit_participants(
     flow: &mut FlowOrder,
     buckets: &mut HitBuckets,
 ) {
+    if tree.get(parent).is_some_and(Fragment::skips_contents) {
+        return;
+    }
     for child in tree.children(parent) {
         let Some(fragment) = tree.get(child) else {
             continue;

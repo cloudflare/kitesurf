@@ -10,8 +10,7 @@ use ::style::properties::generated::longhands::visibility::computed_value::T as 
 use ::style::values::computed::TextTransform;
 use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
 use html5ever::{local_name, LocalName};
-use wave_dom::element::ElementData;
-use wave_dom::{Document, NamespaceId, NodeId, NodeKind};
+use wave_dom::{Document, NodeId, NodeKind};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -79,6 +78,11 @@ pub(crate) fn inner_text(doc: &Document, node_id: NodeId) -> Option<String> {
         if is_replaced_host(&name) {
             return Some(String::new());
         }
+    }
+    if crate::dom::content_skip::is_content_skipped(doc, node_id)
+        || crate::dom::content_skip::skips_own_contents(doc, node_id)
+    {
+        return Some(String::new());
     }
     let ctx = element_ctx(
         doc,
@@ -162,24 +166,14 @@ fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>) {
                 )
             })
             .unwrap_or(false);
-    // A closed <details> renders only its first <summary>. The UA sheet hides the other element
-    // children, but bare text has no box of its own and would inherit the details' visibility.
-    let is_html =
-        |e: &ElementData, name: LocalName| e.local_name == name && e.ns == NamespaceId::Html;
-    let closed_details_summary = doc
-        .element(id)
-        .filter(|e| is_html(e, local_name!("details")))
-        .filter(|_| doc.attr(id, &local_name!("open")).is_none())
-        .map(|_| {
-            doc.children(id).into_iter().find(|&c| {
-                doc.element(c)
-                    .is_some_and(|e| is_html(e, local_name!("summary")))
-            })
-        });
     let mut saw_cell = false;
     let mut saw_row = false;
     for cid in doc.children(id) {
-        if closed_details_summary.is_some_and(|summary| summary != Some(cid)) {
+        // Skipped contents have no rendered text: a closed details keeps only its first
+        // summary, and content-visibility: hidden keeps nothing.
+        if crate::dom::content_skip::is_skipped_by_parent(doc, cid)
+            || crate::dom::content_skip::skips_own_contents(doc, cid)
+        {
             continue;
         }
         let Some(links) = doc.links(cid) else {

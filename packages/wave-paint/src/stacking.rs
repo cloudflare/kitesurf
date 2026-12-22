@@ -967,7 +967,8 @@ impl<'a> PlanBuilder<'a> {
             }
         }
         let mut buckets = scratch.take_buckets();
-        if self.has_lines(&fragment) {
+        let skips_contents = fragment.skips_contents();
+        if !skips_contents && self.has_lines(&fragment) {
             let fg_clip = self.foreground_clip(entry_clip, id, origin, scratch);
             buckets.foreground.push(ContextItem {
                 id,
@@ -981,7 +982,7 @@ impl<'a> PlanBuilder<'a> {
                 transformed,
             });
         }
-        if let Some(first) = fragment.first_child {
+        if let Some(first) = fragment.first_child.filter(|_| !skips_contents) {
             let clip_ancestor = if fragment.clips_overflow() {
                 Some(id)
             } else {
@@ -1116,7 +1117,8 @@ impl<'a> PlanBuilder<'a> {
                 visible,
                 transformed,
             };
-            let lines = if visible && self.has_lines(&child) {
+            let skips_contents = child.skips_contents();
+            let lines = if visible && !skips_contents && self.has_lines(&child) {
                 let fg_clip = self.foreground_clip(clip, pending.id, origin, scratch);
                 Some(ContextItem {
                     id: pending.id,
@@ -1132,8 +1134,9 @@ impl<'a> PlanBuilder<'a> {
             } else {
                 None
             };
-            let child_group = if atomic && (visible || child.first_child.is_some()) {
-                let needs_group = child.first_child.is_some() || lines.is_some();
+            let has_children = !skips_contents && child.first_child.is_some();
+            let child_group = if atomic && (visible || has_children) {
+                let needs_group = has_children || lines.is_some();
                 let group_index = needs_group.then(|| scratch.alloc_group());
                 if visible || group_index.is_some() {
                     let mut item = background;
@@ -1162,7 +1165,7 @@ impl<'a> PlanBuilder<'a> {
                 }
                 pending.group
             };
-            if let Some(first_child) = child.first_child {
+            if let Some(first_child) = child.first_child.filter(|_| !skips_contents) {
                 scratch.pending.push(PendingFragment {
                     id: first_child,
                     parent_id: pending.id,
@@ -1193,7 +1196,9 @@ impl<'a> PlanBuilder<'a> {
         main: &mut ContextBuckets,
         scratch: &mut PlanScratch,
     ) {
-        let needs_group = child.first_child.is_some() || (visible && self.has_lines(child));
+        let skips_contents = child.skips_contents();
+        let has_children = !skips_contents && child.first_child.is_some();
+        let needs_group = has_children || (visible && !skips_contents && self.has_lines(child));
         let group_index = if needs_group {
             Some(scratch.alloc_group())
         } else {
@@ -1227,7 +1232,7 @@ impl<'a> PlanBuilder<'a> {
         let Some(group_index) = group_index else {
             return;
         };
-        if visible && self.has_lines(child) {
+        if visible && !skips_contents && self.has_lines(child) {
             let fg_clip = self.foreground_clip(clip, id, origin, scratch);
             scratch.groups[group_index].foreground.push(ContextItem {
                 id,
@@ -1241,7 +1246,7 @@ impl<'a> PlanBuilder<'a> {
                 transformed,
             });
         }
-        if let Some(first_child) = child.first_child {
+        if let Some(first_child) = child.first_child.filter(|_| !skips_contents) {
             scratch.pending.push(PendingFragment {
                 id: first_child,
                 parent_id: id,

@@ -77,6 +77,24 @@ fn accessibility_visibility_scan_prunes_display_none_but_visits_hidden_descendan
 }
 
 #[test]
+fn skipped_contents_are_recorded_as_display_none() {
+    let dom = DomHandle::new(
+        "<details id='closed'><p id='inside'>hid</p></details>\
+         <div id='hidden' style='content-visibility:hidden'><span id='child'>cv</span></div>",
+        "https://example.test/",
+    );
+    let inside = node_id(&dom, "#inside");
+    let closed = node_id(&dom, "#closed");
+    let child = node_id(&dom, "#child");
+    let hidden = node_id(&dom, "#hidden");
+    let result = dom.not_rendered_ids();
+    assert!(result.display_none.contains(&inside));
+    assert!(!result.display_none.contains(&closed));
+    assert!(result.display_none.contains(&child));
+    assert!(!result.display_none.contains(&hidden));
+}
+
+#[test]
 fn an_area_outside_a_map_has_no_rendered_link() {
     let dom = DomHandle::new("<area href='/a' alt='a'>", "https://example.test/");
     let area = node_id(&dom, "area");

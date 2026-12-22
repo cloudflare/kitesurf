@@ -48,7 +48,6 @@ optgroup, option, frame, frameset {
   display: block;
 }
 summary { display: list-item; }
-details:not([open]) > :not(summary) { display: none; }
 body { display: block; margin: 8px; }
 p, blockquote, figure, ul, ol, dir, menu, dl, pre, listing, plaintext, xmp { margin-block: 1em; }
 :is(ul, ol, dir, menu, dl) :is(ul, ol, dir, menu, dl) { margin-block: 0; }
@@ -80,7 +79,7 @@ label { cursor: default; }
 q::before { content: open-quote; }
 q::after { content: close-quote; }
 nobr { white-space: nowrap; }
-marquee { display: inline-block; overflow: hidden; white-space: nowrap; text-align: initial; }
+marquee { display: inline-block; width: 100%; overflow: hidden; white-space: nowrap; text-align: initial; }
 mark { background-color: yellow; color: black; }
 pre, code, kbd, samp, tt, listing, plaintext, xmp { font-family: monospace; }
 pre, listing, plaintext, xmp { white-space: pre; }

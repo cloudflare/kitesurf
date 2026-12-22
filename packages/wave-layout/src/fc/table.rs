@@ -2955,6 +2955,9 @@ mod tests {
             column_width: None,
             column_fill: Default::default(),
             column_span: Default::default(),
+            text_overflow_ellipsis: false,
+            contain_intrinsic_width: None,
+            contain_intrinsic_height: None,
         });
         let group = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle { opacity: 0.5, ..BoxStyle::default() });
         let row_style = BoxStyle { opacity: 0.5, rare: Some(rare), ..BoxStyle::default() };

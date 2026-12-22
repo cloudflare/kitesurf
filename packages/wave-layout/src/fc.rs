@@ -421,6 +421,8 @@ impl<'a> LayoutCtx<'a> {
         self.fragments
             .set_pointer_events_none(frag_id, style.pointer_events_none);
         self.fragments
+            .set_skips_contents(frag_id, style.skips_contents());
+        self.fragments
             .set_transform(frag_id, style.transform(), style.transform_origin_pct());
         let mut is_root_element = false;
         let mut is_body = false;

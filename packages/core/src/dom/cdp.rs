@@ -1007,6 +1007,10 @@ impl DomHandle {
             out.display_none.push(self.external_node_id(id));
             return false;
         }
+        if crate::dom::content_skip::is_skipped_by_parent(doc, id) {
+            out.display_none.push(self.external_node_id(id));
+            return false;
+        }
         if styles.get_inherited_box().visibility != StyloVisibility::Visible {
             out.invisible.push(self.external_node_id(id));
         }

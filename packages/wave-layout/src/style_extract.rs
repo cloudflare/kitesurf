@@ -26,7 +26,7 @@ use style::values::computed::{
     AlignmentBaseline, AspectRatio, BaselineShift, Blend, BorderCollapse as StyloBorderCollapse,
     BorderSideWidth, BorderStyle, BoxOrient, BoxSizing as StyloBoxSizing, BreakBetween,
     BreakWithin, Clear, ColumnCount, ColumnFill as StyloColumnFill, ColumnSpan as StyloColumnSpan,
-    Contain, Content, ContentItem, DirectionProperty, Display as StyloDisplay, FlexBasis,
+    Contain, ContainIntrinsicSize, ContainerType, Content, ContentItem, ContentVisibility, DirectionProperty, Display as StyloDisplay, FlexBasis,
     FlexDirection as StyloFlexDirection, FlexWrap as StyloFlexWrap, Float, FontFamily, FontKerning,
     FontStyle as StyloFontStyle, FontVariantLigatures, GridAutoFlow, GridLine as StyloGridLine,
     GridTemplateAreas, GridTemplateComponent, Image, ImplicitGridTracks, Inset, Isolation, Length,
@@ -145,9 +145,11 @@ pub const FLAG_TEXT_TRANSFORM_UPPERCASE: u32 = 1 << 23;
 pub const FLAG_TEXT_TRANSFORM_LOWERCASE: u32 = 1 << 24;
 pub const FLAG_TEXT_TRANSFORM_CAPITALIZE: u32 = 1 << 25;
 pub const FLAG_TEXT_TRANSFORM_FULL_WIDTH: u32 = 1 << 26;
-pub const FLAG_TEXT_OVERFLOW_ELLIPSIS: u32 = 1 << 27;
+pub const FLAG_HAS_INLINE_SIZE_CONTAINMENT: u32 = 1 << 27;
 pub const FLAG_COLUMN_GAP_NORMAL: u32 = 1 << 28;
 pub const FLAG_ROW_GAP_NORMAL: u32 = 1 << 29;
+pub const FLAG_HAS_SIZE_CONTAINMENT: u32 = 1 << 30;
+pub const FLAG_SKIPS_CONTENTS: u32 = 1 << 31;
 const INHERITED_TEXT_TRANSFORM_FLAGS: u32 = FLAG_TEXT_TRANSFORM_UPPERCASE
     | FLAG_TEXT_TRANSFORM_LOWERCASE
     | FLAG_TEXT_TRANSFORM_CAPITALIZE
@@ -549,6 +551,9 @@ pub struct RareBoxStyle {
     pub column_width: Option<f32>,
     pub column_fill: ColumnFill,
     pub column_span: ColumnSpan,
+    pub text_overflow_ellipsis: bool,
+    pub contain_intrinsic_width: Option<f32>,
+    pub contain_intrinsic_height: Option<f32>,
 }
 
 /// Deferred transform coefficients in border-box width and height.
@@ -867,6 +872,55 @@ impl BoxStyle {
         self.flag(FLAG_IS_SIZE_CONTAINER)
     }
 
+    /// Whether size containment makes auto block size ignore the box's contents.
+    #[inline]
+    pub fn has_size_containment(&self) -> bool {
+        self.flag(FLAG_HAS_SIZE_CONTAINMENT)
+    }
+
+    /// Whether inline-size containment makes the intrinsic inline size ignore the contents.
+    #[inline]
+    pub fn has_inline_size_containment(&self) -> bool {
+        self.flag(FLAG_HAS_INLINE_SIZE_CONTAINMENT)
+    }
+
+    /// Content-box intrinsic inline size from `contain-intrinsic-size`, zero when unset.
+    #[inline]
+    pub fn contain_intrinsic_inline(&self, mode: WritingMode) -> f32 {
+        let (width, height) = self.contain_intrinsic_sizes();
+        if mode.is_vertical() {
+            height
+        } else {
+            width
+        }
+    }
+
+    /// Content-box intrinsic block size from `contain-intrinsic-size`, zero when unset.
+    #[inline]
+    pub fn contain_intrinsic_block(&self, mode: WritingMode) -> f32 {
+        let (width, height) = self.contain_intrinsic_sizes();
+        if mode.is_vertical() {
+            width
+        } else {
+            height
+        }
+    }
+
+    fn contain_intrinsic_sizes(&self) -> (f32, f32) {
+        self.rare.as_ref().map_or((0.0, 0.0), |rare| {
+            (
+                rare.contain_intrinsic_width.unwrap_or(0.0),
+                rare.contain_intrinsic_height.unwrap_or(0.0),
+            )
+        })
+    }
+
+    /// Whether the box skips painting and hit testing its contents.
+    #[inline]
+    pub fn skips_contents(&self) -> bool {
+        self.flag(FLAG_SKIPS_CONTENTS)
+    }
+
     /// Whether this box is an inline-level list item.
     #[inline]
     pub fn is_inline_list_item(&self) -> bool {
@@ -960,7 +1014,9 @@ impl BoxStyle {
     /// Whether a clipped single-line block truncates with an ellipsis.
     #[inline]
     pub fn text_overflow_ellipsis(&self) -> bool {
-        self.flag(FLAG_TEXT_OVERFLOW_ELLIPSIS)
+        self.rare
+            .as_ref()
+            .is_some_and(|rare| rare.text_overflow_ellipsis)
     }
 
     /// Whether `column-gap` is the `normal` keyword.
@@ -1686,6 +1742,9 @@ impl StyleHasher {
         self.opt_f32(rare.column_width);
         self.u8(rare.column_fill as u8);
         self.u8(rare.column_span as u8);
+        self.bool(rare.text_overflow_ellipsis);
+        self.opt_f32(rare.contain_intrinsic_width);
+        self.opt_f32(rare.contain_intrinsic_height);
     }
 
     fn grid_rare(&mut self, grid: &GridRareStyle) {
@@ -1742,6 +1801,7 @@ impl StyleHasher {
 /// Extract concrete layout style values from a Stylo computed style.
 pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let box_style = cv.get_box();
+    let display = display_mode(box_style.display);
     let pos = cv.get_position();
     let column = cv.get_column();
     let column_count = match column.column_count {
@@ -1864,10 +1924,14 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         flags |= FLAG_HAS_WILL_CHANGE_STACKING;
     }
     let contain = box_style.contain;
+    let content_visibility = *box_style.get_content_visibility();
+    let skips_contents = content_visibility == ContentVisibility::Hidden;
+    let container_type = box_style.get_container_type();
     let contain_cb = contain.contains(Contain::LAYOUT)
         || contain.contains(Contain::PAINT)
         || contain.contains(Contain::STRICT)
         || contain.contains(Contain::CONTENT)
+        || skips_contents
         || box_style
             .will_change
             .bits
@@ -1877,14 +1941,46 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     }
     let clips_paint_contain = contain.contains(Contain::PAINT)
         || contain.contains(Contain::STRICT)
-        || contain.contains(Contain::CONTENT);
+        || contain.contains(Contain::CONTENT)
+        || skips_contents;
     if clips_paint_contain {
         flags |= FLAG_CLIPS_PAINT_CONTAIN;
+    }
+    let containment_applies = !matches!(
+        display,
+        DisplayMode::Inline
+            | DisplayMode::Table
+            | DisplayMode::InlineTable
+            | DisplayMode::TableRowGroup
+            | DisplayMode::TableHeaderGroup
+            | DisplayMode::TableFooterGroup
+            | DisplayMode::TableRow
+            | DisplayMode::TableCell
+            | DisplayMode::TableColumn
+            | DisplayMode::TableColumnGroup
+            | DisplayMode::TableCaption
+    );
+    let block_size_containment = containment_applies
+        && (contain.contains(Contain::BLOCK_SIZE)
+            || skips_contents
+            || container_type.contains(ContainerType::SIZE));
+    let inline_size_containment = containment_applies
+        && (block_size_containment
+            || contain.contains(Contain::INLINE_SIZE)
+            || container_type.contains(ContainerType::INLINE_SIZE));
+    if block_size_containment {
+        flags |= FLAG_HAS_SIZE_CONTAINMENT;
+    }
+    if inline_size_containment {
+        flags |= FLAG_HAS_INLINE_SIZE_CONTAINMENT;
+    }
+    if skips_contents {
+        flags |= FLAG_SKIPS_CONTENTS;
     }
     if pos.aspect_ratio.auto && aspect_ratio_value.is_some() {
         flags |= FLAG_ASPECT_RATIO_AUTO;
     }
-    if box_style.get_container_type().is_size_container_type() {
+    if container_type.is_size_container_type() {
         flags |= FLAG_IS_SIZE_CONTAINER;
     }
     if box_style.display.is_list_item() && box_style.display.outside() == DisplayOutside::Inline {
@@ -1939,12 +2035,9 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     } else {
         matches!(&text_overflow.first, TextOverflowSide::Ellipsis)
     };
-    if ellipsis_end
+    let text_overflow_ellipsis = ellipsis_end
         && !white_space_value.allows_wrap()
-        && !matches!(overflow_x_value, OverflowMode::Visible)
-    {
-        flags |= FLAG_TEXT_OVERFLOW_ELLIPSIS;
-    }
+        && !matches!(overflow_x_value, OverflowMode::Visible);
     if matches!(&pos.column_gap, NonNegativeLengthPercentageOrNormal::Normal) {
         flags |= FLAG_COLUMN_GAP_NORMAL;
     }
@@ -2054,6 +2147,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let content_image = content_has_image(cv.get_content());
     let content_text = content_text(cv.get_content());
     let content_pieces = content_pieces(cv.get_content());
+    let contain_intrinsic_width = contain_intrinsic_length(pos.get_contain_intrinsic_width());
+    let contain_intrinsic_height = contain_intrinsic_length(pos.get_contain_intrinsic_height());
     let has_rare = transform.is_some()
         || transform_state.is_some()
         || transform_origin_pct != [0.5, 0.5]
@@ -2065,7 +2160,10 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || column_count > 0
         || column_width.is_some()
         || column_fill != ColumnFill::Balance
-        || column_span != ColumnSpan::None;
+        || column_span != ColumnSpan::None
+        || text_overflow_ellipsis
+        || contain_intrinsic_width.is_some()
+        || contain_intrinsic_height.is_some();
     let rare = has_rare.then(|| {
         Arc::new(RareBoxStyle {
             transform,
@@ -2079,6 +2177,9 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             column_width,
             column_fill,
             column_span,
+            text_overflow_ellipsis,
+            contain_intrinsic_width,
+            contain_intrinsic_height,
         })
     });
     if let (Some(state), Some(rare_ref)) = (transform_state, rare.as_ref()) {
@@ -2107,7 +2208,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         GridTrackList::Tracks(Vec::new())
     };
     BoxStyle {
-        display: display_mode(box_style.display),
+        display,
         position: position_kind(box_style.position),
         float: float_side(box_style.float, ltr),
         clear: clear_side(box_style.clear, ltr),
@@ -3071,6 +3172,15 @@ fn aspect_ratio(value: AspectRatio) -> Option<f32> {
     match value.ratio {
         PreferredRatio::Ratio(ratio) if !ratio.is_degenerate() => Some(ratio.0 .0 / ratio.1 .0),
         _ => None,
+    }
+}
+
+fn contain_intrinsic_length(value: &ContainIntrinsicSize) -> Option<f32> {
+    match value {
+        ContainIntrinsicSize::Length(length) | ContainIntrinsicSize::AutoLength(length) => {
+            Some(length.px())
+        }
+        ContainIntrinsicSize::None | ContainIntrinsicSize::AutoNone => None,
     }
 }
 map_fn!(overflow_mode(value: StyloOverflow) -> OverflowMode; StyloOverflow::Visible => OverflowMode::Visible, StyloOverflow::Hidden => OverflowMode::Hidden, StyloOverflow::Clip => OverflowMode::Clip, StyloOverflow::Scroll => OverflowMode::Scroll, StyloOverflow::Auto => OverflowMode::Auto);

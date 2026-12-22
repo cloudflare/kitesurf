@@ -141,6 +141,7 @@ const FLAG_BODY: u32 = 1 << 12;
 const FLAG_TABLE_PART: u32 = 1 << 13;
 const FLAG_IS_FIXED_POSITION: u32 = 1 << 14;
 const FLAG_IS_INLINE_LEVEL: u32 = 1 << 15;
+const FLAG_SKIPS_CONTENTS: u32 = 1 << 16;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -309,6 +310,16 @@ impl Fragment {
     #[inline]
     pub fn set_visibility_hidden(&mut self, value: bool) {
         self.set_flag(FLAG_VISIBILITY_HIDDEN, value);
+    }
+
+    #[inline]
+    pub fn skips_contents(&self) -> bool {
+        self.flags & FLAG_SKIPS_CONTENTS != 0
+    }
+
+    #[inline]
+    pub fn set_skips_contents(&mut self, value: bool) {
+        self.set_flag(FLAG_SKIPS_CONTENTS, value);
     }
 
     #[inline]
@@ -916,6 +927,12 @@ impl FragmentTree {
     pub fn set_pointer_events_none(&mut self, id: FragmentId, value: bool) {
         if let Some(fragment) = self.get_mut(id) {
             fragment.set_pointer_events_none(value);
+        }
+    }
+
+    pub fn set_skips_contents(&mut self, id: FragmentId, value: bool) {
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.set_skips_contents(value);
         }
     }
 

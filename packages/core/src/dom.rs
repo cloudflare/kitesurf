@@ -5,6 +5,7 @@
 //! The document tree: DOM queries, mutation, shadow roots, input state, and the HTML
 //! pre-scan.
 
+pub(crate) mod content_skip;
 pub(crate) mod inner_text;
 pub(crate) mod scan;
 pub(crate) mod source_scan;

@@ -3132,7 +3132,7 @@ mod tests {
         assert!(display(summary).is_list_item());
         assert_eq!(display(until_found), Display::Block);
         assert_eq!(display(hidden), Display::None);
-        assert_eq!(display(details_child), Display::None);
+        assert_eq!(display(details_child), Display::Inline);
         assert_ne!(display(open_child), Display::None);
         assert_eq!(
             *computed_style(&doc, anchor)

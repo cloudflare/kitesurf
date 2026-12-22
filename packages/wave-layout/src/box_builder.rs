@@ -29,6 +29,8 @@ use crate::style_extract::{
     extract_box_style, BorderCollapse, BoxStyle, ContentPiece, DisplayMode, FlexDirection,
     FloatSide, GridLine, GridTrackList, LengthPct, LengthPctAuto, ListStyleType, PositionKind,
     TextAlign, TrackSize, VerticalAlign,
+    FLAG_HAS_CONTAIN_CB, FLAG_HAS_INLINE_SIZE_CONTAINMENT, FLAG_HAS_SIZE_CONTAINMENT,
+    FLAG_SKIPS_CONTENTS,
 };
 use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
@@ -221,16 +223,65 @@ impl Builder<'_> {
 
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         let doc = self.doc;
-        if is_closed_details(doc, node) {
-            // Only the first direct summary occupies the visible slot. An author
-            // display override cannot expose the collapsed content slot.
+        let is_details = doc.element(node)
+            .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details"));
+        if is_details {
             let summary = light_children(doc, node).find(|&child| {
                 doc.element(child)
                     .is_some_and(|c| c.ns.is_html() && c.local_name == local_name!("summary"))
             });
             if let Some(summary) = summary {
                 self.build_node(summary, style, kind);
+            } else {
+                // A details element with no summary child renders a default summary line.
+                let marker_style = self.marker_style_for_node(node, style);
+                let text = format_marker(&marker_style, 1, &mut self.counter_styles)
+                    .unwrap_or_else(|| " ".to_owned());
+                let text_style = self.text_style_for(style);
+                let marker = self.tree.alloc_synthetic_text(text, text_style);
+                self.tree.set_pseudo_source(marker, node, PseudoElement::Marker);
+                self.child_stack.push(marker);
+                // The default summary reads as the marker followed by the label the UA supplies.
+                let label = self
+                    .tree
+                    .alloc_synthetic_text("Details".to_owned(), text_style);
+                self.tree
+                    .set_pseudo_source(label, node, PseudoElement::Marker);
+                self.child_stack.push(label);
             }
+            if is_closed_details(doc, node) {
+                let mark = self.child_stack.len();
+                for child in light_children(doc, node) {
+                    if Some(child) == summary {
+                        continue;
+                    }
+                    self.build_node(child, style, kind);
+                }
+                if self.child_stack.len() > mark {
+                    let mut hidden = BoxStyle::inherited_for_anonymous(
+                        self.tree.style_by_id(style),
+                        DisplayMode::Block,
+                    );
+                    hidden.flags |= FLAG_HAS_SIZE_CONTAINMENT
+                        | FLAG_HAS_INLINE_SIZE_CONTAINMENT
+                        | FLAG_HAS_CONTAIN_CB
+                        | FLAG_SKIPS_CONTENTS;
+                    let hidden_style = self.tree.push_style(hidden);
+                    let wrapper = self.tree.alloc_box(BoxNode::new(BoxKind::Block, None, hidden_style));
+                    let children: Vec<_> = self.child_stack.drain(mark..).collect();
+                    for child in children {
+                        self.tree.append_child(wrapper, child);
+                    }
+                    self.child_stack.push(wrapper);
+                }
+                return;
+            }
+            for_each_flat_child(doc, node, |child| {
+                if Some(child) == summary {
+                    return;
+                }
+                self.build_node(child, style, kind);
+            });
             return;
         }
         let optgroup = doc
@@ -2885,12 +2936,12 @@ mod tests {
     }
 
     #[test]
-    fn closed_details_builds_only_its_first_summary_child() {
+    fn closed_details_keeps_content_boxes_in_a_hidden_wrapper() {
         let doc = parse_resolved(
             "<details id=\"closed\">bare<div style=\"display:contents\">\
              <summary id=\"nested\">nested</summary>wrapped</div>\
              <summary id=\"first\">first</summary><summary id=\"second\">second</summary>\
-             <span style=\"display:block\">forced</span></details>\
+             <span id=\"forced\" style=\"display:block\">forced</span></details>\
              <details id=\"text\">only text</details>\
              <details id=\"open\" open><div style=\"display:contents\">\
              <span id=\"shown\">shown</span></div></details>",
@@ -2906,14 +2957,23 @@ mod tests {
             text
         };
         let closed = subtree_text("closed");
-        assert!(closed.contains("first"), "closed={closed:?}");
-        for hidden in ["bare", "nested", "wrapped", "second", "forced"] {
-            assert!(!closed.contains(hidden), "{hidden} in closed={closed:?}");
+        for content in ["first", "bare", "nested", "wrapped", "second"] {
+            assert!(closed.contains(content), "{content} in closed={closed:?}");
         }
-        assert!(find_box(&tree, find_by_id(&doc, "first")).is_some());
-        assert!(find_box(&tree, find_by_id(&doc, "nested")).is_none());
-        assert!(find_box(&tree, find_by_id(&doc, "second")).is_none());
-        assert_eq!(subtree_text("text"), "");
+        let closed_box = box_for(&tree, &doc, "closed");
+        let first_box = box_for(&tree, &doc, "first");
+        assert_eq!(tree.get(first_box).and_then(|b| b.parent), Some(closed_box));
+        let wrapper = tree
+            .children(closed_box)
+            .find(|&id| tree.get(id).is_some_and(|b| b.node_id.is_none()))
+            .expect("hidden content wrapper");
+        assert!(tree
+            .style(wrapper)
+            .is_some_and(|style| style.has_size_containment() && style.skips_contents()));
+        for content in ["nested", "second", "forced"] {
+            assert!(find_box(&tree, find_by_id(&doc, content)).is_some(), "{content}");
+        }
+        assert!(subtree_text("text").contains("only text"));
         assert!(find_box(&tree, find_by_id(&doc, "shown")).is_some());
         assert!(subtree_text("open").contains("shown"));
     }

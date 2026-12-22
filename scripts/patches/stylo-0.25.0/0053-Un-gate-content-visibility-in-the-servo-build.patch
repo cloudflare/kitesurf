@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 09:57:46 +0000
+Subject: [PATCH] Un-gate content-visibility in the servo build
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ properties/helpers/animated_properties.mako.rs | 5 +----
+ properties/longhands.toml                      | 1 -
+ 2 files changed, 1 insertion(+), 5 deletions(-)
+
+diff --git a/properties/helpers/animated_properties.mako.rs b/properties/helpers/animated_properties.mako.rs
+index 58cc911..1f9c974 100644
+--- a/properties/helpers/animated_properties.mako.rs
++++ b/properties/helpers/animated_properties.mako.rs
+@@ -20,9 +20,9 @@ use crate::properties::{
+ };
+ #[cfg(feature = "gecko")] use crate::properties::{
+     gecko,
+-    longhands::content_visibility::computed_value::T as ContentVisibility,
+     NonCustomPropertyId,
+ };
++use crate::properties::longhands::content_visibility::computed_value::T as ContentVisibility;
+ use std::ptr;
+ use std::mem;
+ use crate::FxHashMap;
+@@ -689,7 +689,6 @@ impl ToAnimatedZero for Display {
+ }
+
+ /// <https://drafts.csswg.org/css-contain-3/#content-visibility-animation>
+-#[cfg(feature = "gecko")]
+ impl Animate for ContentVisibility {
+     #[inline]
+     fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
+@@ -711,7 +710,6 @@ impl Animate for ContentVisibility {
+     }
+ }
+
+-#[cfg(feature = "gecko")]
+ impl ComputeSquaredDistance for ContentVisibility {
+     #[inline]
+     fn compute_squared_distance(&self, other: &Self) -> Result<SquaredDistance, ()> {
+@@ -719,7 +717,6 @@ impl ComputeSquaredDistance for ContentVisibility {
+     }
+ }
+
+-#[cfg(feature = "gecko")]
+ impl ToAnimatedZero for ContentVisibility {
+     #[inline]
+     fn to_animated_zero(&self) -> Result<Self, ()> {
+diff --git a/properties/longhands.toml b/properties/longhands.toml
+index 1a8b5a5..1401a97 100644
+--- a/properties/longhands.toml
++++ b/properties/longhands.toml
+@@ -701,6 +701,5 @@ affects = "layout"
+ type = "ContentVisibility"
+ initial = "computed::ContentVisibility::Visible"
+ struct = "box"
+-engine = "gecko"
+ spec = "https://drafts.csswg.org/css-contain/#content-visibility"
+ affects = "layout"

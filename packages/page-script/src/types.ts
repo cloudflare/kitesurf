@@ -38,6 +38,7 @@ export interface ShimElement extends ShimNode {
   getAttribute?: (name: string) => string | null;
   getBoundingClientRect?: () => DomRect | null;
   getClientRects?: () => ArrayLike<DomRect | null>;
+  checkVisibility?: () => boolean;
   querySelectorAll?: (sel: string) => ArrayLike<ShimElement>;
   querySelector?: (sel: string) => ShimElement | null;
   closest?: (sel: string) => ShimElement | null;

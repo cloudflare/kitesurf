@@ -162,6 +162,11 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         if style.flex_wrap == FlexWrap::NoWrap { min += gap * (count - 1) as f32; }
         max += gap * (count - 1) as f32;
     }
+    if style.has_inline_size_containment() {
+        let intrinsic = style.contain_intrinsic_inline(style.writing_mode);
+        min = intrinsic;
+        max = intrinsic;
+    }
     let (cpad, cborder) = (
         style.padding.map(|v| v.resolve(basis).max(0.0)),
         style.border.map(|v| v.max(0.0)),
@@ -461,7 +466,12 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             item.frag = Some(frag);
         }
     }
-    let (container_main_size, border_block) = (if is_row { content_inline } else { content_block }, content_block + pb_block);
+    let container_main_size = if is_row { content_inline } else { content_block };
+    let border_block = if style.has_size_containment() && block_style.is_auto() {
+        pb_block + style.contain_intrinsic_block(style.writing_mode)
+    } else {
+        content_block + pb_block
+    };
     let container_phys = LogicalSize { inline: border_inline, block: border_block }.to_physical(mode);
     let border_rect = rect(0.0, 0.0, container_phys.width, container_phys.height);
     let container_frag = ctx.fragments.alloc_fragment(

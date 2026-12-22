@@ -51,7 +51,7 @@ import {
   scrollOffset,
   setScrollOffset,
 } from "../layout/scroll.js";
-import { hasLayoutBox, getRect } from "../layout/cheap.js";
+import { hasLayoutBox, isContentSkipped, getRect } from "../layout/cheap.js";
 import { isToolFormActive, isToolSubmitActive } from "../model-context.js";
 import { maybeScheduleSlotchange } from "../events/slotchange.js";
 import { dispatchTrustedEvent } from "../events/dispatch.js";
@@ -2224,7 +2224,7 @@ class Element extends NodeBase implements Idl.Element {
     return makeDomRect(rect.x, rect.y, rect.width, rect.height);
   }
   checkVisibility(options?: CheckVisibilityOptions) {
-    if (!this.isConnected || !hasLayoutBox(this._id)) return false;
+    if (!this.isConnected || !hasLayoutBox(this._id) || isContentSkipped(this._id)) return false;
     const gcs = (el: Element) => ksGlobal.getComputedStyle(el);
     if (options?.checkOpacity || options?.opacityProperty) {
       for (let el: Element | null = this; el; el = flatTreeParentElement(el)) {
@@ -3147,10 +3147,11 @@ class Element extends NodeBase implements Idl.Element {
       },
     });
   }
-  // Fires blur, focusout, focus, then focusin. Limitation: this does not check whether
-  // the element can take focus or scroll it into view.
+  // Fires blur, focusout, focus, then focusin. Boxless and skipped elements do not take focus.
+  // Limitation: this does not scroll the element into view.
   // https://w3c.github.io/uievents/#events-focusevent-event-order
   focus(): void {
+    if (!this.isConnected || !hasLayoutBox(this._id) || isContentSkipped(this._id)) return;
     const old = activeElement;
     if (old === this) return;
     if (old) fireChangeOnFocusLoss(old);

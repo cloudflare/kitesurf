@@ -221,17 +221,23 @@ mod inner {
         child_space.orthogonal = false;
         child_space.ignore_preferred_inline = false;
         let mut accum = IntrinsicAccum::default();
-        for child in boxes.children(box_id) {
-            let Some(child_node) = boxes.get(child) else { continue };
-            let child_style = boxes.style_by_id(child_node.style_id);
-            if is_oof(child_style) { continue; }
-            let intrinsic = measure_box(ctx, child, &child_space);
-            let child_edges = resolve_edges(child_style, basis, mode, dir);
-            let outer_pb = logical_inline_extent(&child_edges);
-            let outer_m = child_edges.logical.margin.inline_start.unwrap_or(0.0) + child_edges.logical.margin.inline_end.unwrap_or(0.0);
-            let min = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
-            let max = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m;
-            accum.add(child_style, min, max);
+        if node_style.has_inline_size_containment() {
+            let intrinsic = node_style.contain_intrinsic_inline(mode);
+            accum.min = intrinsic;
+            accum.max = intrinsic;
+        } else {
+            for child in boxes.children(box_id) {
+                let Some(child_node) = boxes.get(child) else { continue };
+                let child_style = boxes.style_by_id(child_node.style_id);
+                if is_oof(child_style) { continue; }
+                let intrinsic = measure_box(ctx, child, &child_space);
+                let child_edges = resolve_edges(child_style, basis, mode, dir);
+                let outer_pb = logical_inline_extent(&child_edges);
+                let outer_m = child_edges.logical.margin.inline_start.unwrap_or(0.0) + child_edges.logical.margin.inline_end.unwrap_or(0.0);
+                let min = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
+                let max = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m;
+                accum.add(child_style, min, max);
+            }
         }
         let inline_style = if mode.is_vertical() { node_style.height } else { node_style.width };
         if let (true, Some(ratio), Some(block)) = (inline_style.is_auto(), node_style.aspect_ratio, explicit_block) {
@@ -538,7 +544,13 @@ mod inner {
             let auto = if collapse_bottom_allowed { cursor.max(0.0) } else { (cursor + pending.sum()).max(0.0) };
             (auto, top, bottom)
         };
-        let auto_min = if establishes { auto_content.max(exclusions.max_float_block_end()) } else { auto_content };
+        let auto_min = if style.has_size_containment() {
+            style.contain_intrinsic_block(mode)
+        } else if establishes {
+            auto_content.max(exclusions.max_float_block_end())
+        } else {
+            auto_content
+        };
         let ratio_auto_min = if min_block_style.is_auto() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_min } else { 0.0 };
         let mut content_block = if block_auto {
             ratio_derived_block.map_or_else(

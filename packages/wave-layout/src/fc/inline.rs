@@ -591,6 +591,11 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
         s.items[idx] = Item::Atomic(Atomic { span_owner: owner, base, ..atomic_dimensions(ctx, id, &atomic_space, mode) });
     }
     let mut result = measure_items(&s.items, &s.parts_pool, &s.float_sizes, indent, allow_wrap);
+    if style.has_inline_size_containment() {
+        let intrinsic = style.contain_intrinsic_inline(mode);
+        result.min_content = intrinsic;
+        result.max_content = intrinsic;
+    }
     let min_w = bound_inline_height(min_inline_value, space.pct_inline, pb_inline, sizing).unwrap_or(0.0).max(0.0);
     let max_w = bound_inline_height(max_inline_value, space.pct_inline, pb_inline, sizing).unwrap_or(f32::INFINITY).max(min_w);
     let to_content = |value: f32| match sizing { BoxSizing::BorderBox => (value.max(0.0) - pb_inline).max(0.0), BoxSizing::ContentBox => value.max(0.0) };
@@ -1017,6 +1022,13 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         let content_block = space.used_block.map_or(auto_content.max(min_h).min(max_h).max(0.0), |used| used.max(0.0));
         definite_block.map_or(content_block, |block| block.max(0.0))
     };
+    if style.has_size_containment() && style.height.is_auto() {
+        content_block = style
+            .contain_intrinsic_block(mode)
+            .max(min_h)
+            .min(max_h)
+            .max(0.0);
+    }
     if let Some(fill) = quirks_fill_block(ctx, node_id, style, space, vertical, &edges, pb_block, definite_block) {
         content_block = content_block.max(fill);
     }

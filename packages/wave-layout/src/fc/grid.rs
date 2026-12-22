@@ -432,6 +432,12 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     );
     let min_content = min.iter().sum::<f32>() + gap * min.len().saturating_sub(1) as f32;
     let max_content = max.iter().sum::<f32>() + gap * max.len().saturating_sub(1) as f32;
+    let (min_content, max_content) = if style.has_inline_size_containment() {
+        let intrinsic = style.contain_intrinsic_inline(mode);
+        (intrinsic, intrinsic)
+    } else {
+        (min_content, max_content)
+    };
     let explicit_w = col_definite.filter(|_| !space.ignore_preferred_inline);
     let min_w = col_min.unwrap_or(0.0).max(0.0);
     let max_w = col_max.unwrap_or(f32::INFINITY).max(min_w);
@@ -1027,9 +1033,14 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             style.justify_content,
         );
     }
+    let used_content_b = if style.has_size_containment() && axis_value(style, mode, Axis::Rows).is_auto() {
+        style.contain_intrinsic_block(mode)
+    } else {
+        content_b
+    };
     let physical = LogicalSize {
         inline: border_i,
-        block: content_b + inset_b,
+        block: used_content_b + inset_b,
     }
     .to_physical(mode);
     let root_rect = rect(0.0, 0.0, physical.width, physical.height);
