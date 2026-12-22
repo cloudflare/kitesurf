@@ -299,6 +299,31 @@ fn dynamic_import_shares_one_evaluated_dependency() {
 }
 
 #[test]
+fn imports_inside_imported_modules_share_one_module_map() {
+    let sources = [
+        (
+            "shared.js",
+            "globalThis.runs = (globalThis.runs || 0) + 1; export const token = {};",
+        ),
+        ("middle.js", "export const found = import('./shared.js');"),
+        (
+            "left.js",
+            "export const found = import('./middle.js').then((middle) => middle.found);",
+        ),
+        ("right.js", "export const found = import('./shared.js');"),
+        (
+            "entry.js",
+            "const sides = await Promise.all([import('./left.js'), import('./right.js')]);\
+             const [a, b] = await Promise.all(sides.map((side) => side.found));\
+             globalThis.out = [a === b, a.token === b.token, runs].join();",
+        ),
+    ];
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    host.load(&mut r, "entry.js").expect("entry");
+    assert_eq!(eval_text_simple(&mut r, &mut host, "out"), "true,true,1");
+}
+
+#[test]
 fn dynamic_import_cycle_reuses_the_importing_module() {
     let sources = [
         (
