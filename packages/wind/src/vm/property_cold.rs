@@ -146,8 +146,8 @@ pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> 
         let value = read_own_slot(vm, id, header, offset);
         dict.insert(atom, flags, value, Value::UNDEFINED);
     }
-    if header.aux != 0 && header.shape.is_dynamic() {
-        vm.heap.overflows.free_raw(header.aux);
+    if let Some(buffer) = vm.heap.overflow_of(&header) {
+        vm.heap.free_overflow(buffer);
     }
     if header.kind == ObjectKind::Array {
         let length_atom = Atom::LENGTH;
@@ -649,8 +649,8 @@ fn delete_own_key(
                 dict.remove(atom);
             }
         } else {
-            // The collector does not look at values that the shape has no name for, and the next
-            // property to be added would bring the ones behind it back after they were freed.
+            // The place stays, and the collector reads all places. Without this the value would
+            // live for as long as the object does.
             if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
                 write_own_slot(vm, id, slot.offset, Value::UNDEFINED)?;
             }

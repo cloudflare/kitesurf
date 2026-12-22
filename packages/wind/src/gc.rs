@@ -21,6 +21,8 @@ mod weak;
 #[cfg(test)]
 mod young_job_tests;
 #[cfg(test)]
+mod young_outside_tests;
+#[cfg(test)]
 mod young_tests;
 
 /// Stack of GC roots with frame markers for RAII scopes.

@@ -52,10 +52,16 @@ pub(super) fn copy_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool 
         vm.heap.set_inline_value(dest, offset as u8, value);
     }
     if inline < count {
-        let values = (inline..count)
-            .map(|offset| read_own_slot(vm, source, src, offset))
-            .collect();
-        dst.aux = vm.heap.alloc_overflow(values).raw();
+        let outside = usize::from(count - inline);
+        let Some(buffer) = vm.heap.reserve_outside(dest, outside) else {
+            return false;
+        };
+        dst.aux = buffer.raw();
+        for offset in inline..count {
+            let value = read_own_slot(vm, source, src, offset);
+            let index = u32::from(offset - inline);
+            vm.heap.set_outside_value(dest, index, value);
+        }
     }
     dst.shape = src.shape;
     vm.heap.set_header(dest, &dst);

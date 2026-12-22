@@ -11,6 +11,7 @@ pub mod data;
 mod elements;
 pub(crate) mod external;
 mod ordered;
+mod outside;
 mod pace;
 mod pages;
 pub mod promise;
@@ -43,7 +44,7 @@ use crate::host::{HostHandle, HostHooks};
 use crate::shape::{DictObject, ShapeTable};
 use crate::string::StringArena;
 use crate::value::{
-    BigIntId, DictId, ElementsId, ObjectId, OverflowId, ShapeId, StringId, SymbolId, UpvalId, Value,
+    BigIntId, DictId, ElementsId, ObjectId, ShapeId, StringId, SymbolId, UpvalId, Value,
 };
 
 /// Bytes in one 16-byte memory granule.
@@ -254,7 +255,8 @@ pub struct ObjHeader {
     pub proto: Option<ObjectId>,
     /// Indexed elements storage; `None` allocates nothing.
     pub elements: Option<ElementsId>,
-    /// Overflow buffer id, dictionary id, or array length cache.
+    /// `OverflowId` of the values outside the cell, or a dictionary id when the shape is `DICT`.
+    /// An object keeps its buffer when it loses properties, so this can be set without need.
     pub aux: u32,
     /// Kind-specific inline payload (host handle, closure slot, or `Date` bits).
     pub payload: u64,
@@ -327,7 +329,7 @@ pub struct Heap {
     pub(crate) symbols: Arena<SymbolData>,
     pub(crate) bigints: Arena<BigInt>,
     pub(crate) elements: ElementsArena,
-    pub(crate) overflows: Arena<Vec<Value>>,
+    pub(crate) buffers: outside::Buffers,
     pub(crate) dicts: Arena<DictObject>,
     pub(crate) closures: Arena<ClosureData>,
     pub(crate) upvalues: Arena<UpvalueCell>,
@@ -386,7 +388,7 @@ impl Heap {
             symbols: Arena::new(),
             bigints: Arena::new(),
             elements: ElementsArena::new(),
-            overflows: Arena::new(),
+            buffers: outside::Buffers::default(),
             dicts: Arena::new(),
             closures: Arena::new(),
             upvalues: Arena::new(),
@@ -644,8 +646,8 @@ impl Heap {
         self.write_header_raw(id.raw(), header);
     }
 
-    /// Writes only `ObjHeader::shape`. The collector has to hear about it even though a shape is
-    /// no reference, because the shape tells whether the object has values outside its cell.
+    /// Writes only `ObjHeader::shape`, which refers to nothing. The collector hears about it
+    /// anyway, like about every change of a cell, so that nobody has to know which ones matter.
     pub(crate) fn set_shape(&mut self, id: ObjectId, shape: ShapeId) {
         self.note_write(id);
         let word = self.get_word(id.raw(), 0);
@@ -789,11 +791,6 @@ impl Heap {
         self.elements.alloc(kind)
     }
 
-    /// Allocates an overflow property buffer.
-    pub fn alloc_overflow(&mut self, values: Vec<Value>) -> OverflowId {
-        OverflowId::new(self.overflows.alloc_id(values))
-    }
-
     /// Allocates a dictionary object.
     pub fn alloc_dict(&mut self, dict: DictObject) -> DictId {
         DictId::new(self.dicts.alloc_id(dict))
@@ -856,15 +853,6 @@ impl Heap {
     /// Allocates mapping cells for a mapped `arguments` object.
     pub fn alloc_arguments(&mut self, data: ArgumentsData) -> u32 {
         self.arguments.alloc_raw(data)
-    }
-
-    pub(crate) fn overflow_of(&self, header: &ObjHeader) -> Option<OverflowId> {
-        let overflow = OverflowId::from_raw(header.aux)?;
-        if header.shape == ShapeId::DICT {
-            return None;
-        }
-        let shape = self.shapes.shape(header.shape)?;
-        (shape.prop_count() > u16::from(header.inline_cap)).then_some(overflow)
     }
 
     pub(crate) fn dict_of(&self, header: &ObjHeader) -> Option<DictId> {

@@ -553,7 +553,7 @@ fn build_match_array(vm: &mut Vm, host: H<'_>, input: Sid, matched: &RegExpMatch
         if let Some(id) = result.as_object() {
             let mut header = vm.heap.header(id);
             header.shape = plain::match_shape(vm);
-            header.aux = vm.heap.alloc_overflow(vec![num(matched.range.start), input_value, groups]).raw();
+            header.aux = vm.heap.alloc_overflow(&[num(matched.range.start), input_value, groups]).raw();
             vm.heap.set_header(id, &header);
         }
         if matched.indices.is_some() { let indices = build_indices(vm, host, input, matched)?; vm.root_temp(indices); data_prop(vm, host, result, "indices", indices)?; }
