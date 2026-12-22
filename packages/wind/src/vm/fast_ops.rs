@@ -4,7 +4,7 @@
 
 //! Checks that let the interpreter loop finish common operations without a slow call.
 
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO};
+use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
 use super::{MAX_DENSE_ARRAY_LEN, Vm, ops};
@@ -28,6 +28,28 @@ pub(super) fn overwrite_array_element(
     let elements = ElementsId::from_raw(elements)?;
     vm.heap.elements.overwrite(elements, index, value)?;
     Some(true)
+}
+
+/// Writes an element of an object that has no other properties, as maps with numbers for keys do.
+/// Only a new one asks the prototypes, where a setter or a read-only index can be in the way.
+#[inline(never)]
+pub(super) fn set_lone_element(
+    vm: &mut Vm,
+    id: ObjectId,
+    elements: ElementsId,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary {
+        return None;
+    }
+    let current = vm.heap.elements.get_elem(elements, index);
+    let exists = current.is_some_and(|value| !value.is_empty());
+    if !exists && !super::ic::inherits_no_index(vm, header.proto) {
+        return None;
+    }
+    Some(vm.heap.elements.set_elem(elements, index, value))
 }
 
 /// Filling an array by index appends all the time. The slow path would turn each index into a
