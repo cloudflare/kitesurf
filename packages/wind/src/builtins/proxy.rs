@@ -22,7 +22,8 @@ use super::{
     sval, to_bool, to_num, with_roots,
 };
 mod array_like;
-use array_like::{MAX_ITEMS, copy_elements};
+use array_like::MAX_ITEMS;
+pub(crate) use array_like::copy_elements;
 const DF: &str = "enumerable,configurable,value,writable,get,set";
 const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
 fn type_error(message: &str) -> JsError {
@@ -294,7 +295,7 @@ pub(crate) fn create_list_from_array_like(
         return Err(type_error("CreateListFromArrayLike called on non-object"));
     }
     let is_key = |item: &Value| item.is_string() || item.is_symbol();
-    if let Some(list) = copy_elements(vm, value) {
+    if let Some(list) = copy_elements::<Vec<Value>>(vm, value) {
         if keys_only && !list.iter().all(is_key) {
             return Err(type_error("ownKeys keys must be strings or symbols"));
         }

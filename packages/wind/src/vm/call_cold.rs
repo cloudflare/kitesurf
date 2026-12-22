@@ -16,7 +16,7 @@ use super::call::{
 };
 use super::frame::{
     CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED,
-    FRAME_IS_INVOKE, FRAME_IS_STRICT, MAX_CALL_DEPTH, PendingCompletion,
+    FRAME_IS_INVOKE, FRAME_IS_STRICT, FRAME_IS_SUPER, MAX_CALL_DEPTH, PendingCompletion,
 };
 use super::Vm;
 use super::property::{Entry, MISSING, find_private, own_private};
@@ -27,7 +27,7 @@ const PROTOTYPE_READ_ATOM: &str = "\0ks_new_target_read";
 const PROTOTYPE_GETTER_ATOM: &str = "\0ks_new_target_getter";
 pub(crate) const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 pub(crate) const PRIVATE_KEY_BIT: u32 = 0x2000_0000;
-const BOUND_CHUNK_FLAG: u16 = 1 << 15;
+pub(super) const BOUND_CHUNK_FLAG: u16 = 1 << 15;
 const CTOR_FLAGS: u16 = ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR;
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type R<T> = Result<T, JsError>;
@@ -213,6 +213,9 @@ fn finish_return(vm: &mut Vm, frame_index: usize, frame: CallFrame, value: Value
         let dest = caller.reg_base as usize + usize::from(frame.ret_dst);
         if dest < vm.regs.len() {
             vm.regs[dest] = value;
+        }
+        if frame.has_flag(FRAME_IS_SUPER) {
+            vm.regs[caller.reg_base as usize] = value;
         }
     }
     pop_frame_cleanup(vm, frame);

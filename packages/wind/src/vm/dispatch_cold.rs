@@ -4,7 +4,7 @@
 //! Hot per-opcode element, typed-array, arithmetic, compare, and upvalue helpers.
 use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{
-    BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode, decode_a, decode_op,
+    BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode, WIDE_SLOT_BASE, decode_a, decode_op,
 };
 use crate::error::JsError;
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind};
@@ -15,7 +15,7 @@ use super::dispatch::{bool_value, cell_base};
 use super::property::{is_integer_indexed, typed_numeric_index_valid};
 use super::frame::{
     CallFrame, CallFrameCold, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR,
-    FRAME_IS_INVOKE,
+    FRAME_IS_INVOKE, FRAME_IS_SUPER,
 };
 use super::ops::strict_eq_value;
 use super::{exception, ops, property, OpResult, RunStep, Vm};
@@ -33,8 +33,35 @@ pub(super) struct Pin {
     pub(super) upvals: *const crate::value::UpvalId,
     pub(super) upvals_len: u32,
     validated: u32,
+    /// The frame has locals above the call window, so a callee has to go past them.
+    pub(super) wide: bool,
+}
+/// Whether the last instruction of `body` leaves it. The loop relies on that instead of
+/// comparing the position with the length for every instruction.
+pub(super) fn ends_safely(body: &ChunkBody) -> bool {
+    let code = &body.code;
+    let returns = code.last().is_some_and(|w| decode_op(*w) == Opcode::Return);
+    returns
+        || code.len() >= 2 && {
+            let header = code[code.len() - 2];
+            decode_op(header) == Opcode::Ext && decode_a(header) == ExtOp::Throw as u8
+        }
 }
 impl Pin {
+    #[inline(always)]
+    fn point_at(&mut self, body: &ChunkBody) {
+        self.body = body as *const ChunkBody;
+        self.code = body.code.as_ptr();
+        self.ics = body.ics.as_ptr();
+        self.wide = body.max_regs > WIDE_SLOT_BASE;
+    }
+    /// Points the loop at a function that the call has already looked up.
+    #[inline(always)]
+    pub(super) fn enter(&mut self, body: &ChunkBody, upvalues: &[crate::value::UpvalId]) {
+        self.point_at(body);
+        self.upvals = upvalues.as_ptr();
+        self.upvals_len = upvalues.len() as u32;
+    }
     #[inline]
     pub(super) fn new(vm: &mut Vm, chunk: ChunkId) -> Option<Self> {
         let mut pin = Self {
@@ -46,6 +73,7 @@ impl Pin {
             upvals: core::ptr::null(),
             upvals_len: 0,
             validated: 0,
+            wide: false,
         };
         if !pin.reload_chunk(vm, chunk) {
             return None;
@@ -72,27 +100,20 @@ impl Pin {
     }
     #[inline]
     pub(super) fn reload_chunk(&mut self, vm: &Vm, chunk: ChunkId) -> bool {
-        let Some(body) = Self::pinned_chunk(vm, chunk) else {
+        let Some(entry) = vm.chunks.get(chunk) else {
+            return false;
+        };
+        let Some(body) = entry.as_resident() else {
             return false;
         };
         let id = chunk.0.get();
-        if self.validated != id {
-            let ends_in_return = body
-                .code
-                .last()
-                .is_some_and(|w| decode_op(*w) == Opcode::Return);
-            let ends_in_throw = body.code.len() >= 2 && {
-                let header = body.code[body.code.len() - 2];
-                decode_op(header) == Opcode::Ext && decode_a(header) == ExtOp::Throw as u8
-            };
-            if !ends_in_return && !ends_in_throw {
+        if !entry.checked && self.validated != id {
+            if !ends_safely(body) {
                 return false;
             }
             self.validated = id;
         }
-        self.body = body as *const ChunkBody;
-        self.code = body.code.as_ptr();
-        self.ics = body.ics.as_ptr();
+        self.point_at(body);
         true
     }
     /// Returns the resident body for a chunk pinned by an active frame.
@@ -142,24 +163,6 @@ impl Pin {
         // SAFETY: the active frame pins the chunk body, whose IC storage stays
         // fixed while resident; verify_chunk bounds every IC index.
         unsafe { *self.ics.add(usize::from(index)) }
-    }
-    #[inline]
-    pub(super) fn adopt_call(&mut self, vm: &mut Vm, chunk: ChunkId) {
-        let ok = self.reload_chunk(vm, chunk);
-        self.reload_regs(vm);
-        // SAFETY: reload_chunk set `body` to a resident pinned chunk body.
-        if ok && unsafe { (&*self.body).upvalues.is_empty() } {
-            self.upvals = core::ptr::null();
-            self.upvals_len = 0;
-        } else if let Some(frame) = vm.frames.last() {
-            let closure = frame.closure;
-            self.reload_closure(vm, closure);
-        }
-    }
-    #[inline]
-    pub(super) fn adopt(&mut self, vm: &mut Vm, chunk: ChunkId) {
-        self.adopt_call(vm, chunk);
-        self.reload_cells(vm);
     }
 }
 #[derive(Clone, Copy)]
@@ -807,9 +810,7 @@ pub(super) fn fast_return(
     let Some(caller_body) = Pin::pinned_chunk(vm, caller.chunk) else {
         return false;
     };
-    pin.body = caller_body as *const ChunkBody;
-    pin.code = caller_body.code.as_ptr();
-    pin.ics = caller_body.ics.as_ptr();
+    pin.point_at(caller_body);
     let caller_has_upvals = !caller_body.upvalues.is_empty();
     let top = (caller.reg_base as usize).saturating_add(usize::from(caller_body.max_regs));
     if let Some(entry) = vm.chunks.get_mut(frame.chunk) {
@@ -844,6 +845,9 @@ pub(super) fn fast_return(
     let dest = caller.reg_base as usize + usize::from(frame.ret_dst);
     if dest < top {
         pin.set_reg(dest, value);
+    }
+    if frame.has_flag(FRAME_IS_SUPER) {
+        pin.set_reg(caller.reg_base as usize, value);
     }
     true
 }

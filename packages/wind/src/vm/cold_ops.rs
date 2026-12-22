@@ -836,6 +836,13 @@ fn run_ext(
             super::private_ops::exec(vm, host, op, args.arg0, payload, instr_pc, base)
         }
         ExtOp::SuperConstruct => {
+            let first = base + usize::from(args.b0());
+            let argc = usize::from(args.b1());
+            if args.b2() != 1
+                && super::call::push_super(vm, u16::from(args.reg0()), first, argc, instr_pc + 2)
+            {
+                return ExtOutcome::Pushed;
+            }
             let Some(frame) = vm.frames.last().copied() else {
                 return ExtOutcome::Unhandled;
             };

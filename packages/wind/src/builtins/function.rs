@@ -8,7 +8,7 @@
 use crate::atom::Atom;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{
-    ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, encode_abc, encode_abx,
+    ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, UpvalueDesc, encode_abc, encode_abx,
 };
 use crate::error::ErrorKind;
 use crate::heap::{
@@ -337,6 +337,13 @@ fn bound_chunk(vm: &mut Vm) -> crate::value::ChunkId {
     let mut body = ChunkBody {
         flags: ChunkFlags(BOUND_CHUNK_FLAG),
         max_regs: 10,
+        upvalues: vec![
+            UpvalueDesc {
+                is_local: false,
+                index: 0
+            };
+            5
+        ],
         ..ChunkBody::default()
     };
     body.code
@@ -353,6 +360,33 @@ fn bound_chunk(vm: &mut Vm) -> crate::value::ChunkId {
     body.code.push(encode_abc(Opcode::Call, 0, 6, 0));
     body.code.push(encode_abx(Opcode::Return, 0, 0));
     vm.register_chunk(body)
+}
+
+/// Every bound function runs the same code with other captured values. One that nobody can
+/// reach keeps that code and its helper alive, so that `bind` need not create them.
+fn install_bound_template(vm: &mut Vm) -> R<Value> {
+    let name = vm.atoms.intern("boundCall");
+    let helper = vm.register_native(name, bound_call_trampoline);
+    let chunk = bound_chunk(vm);
+    let unset = Value::UNDEFINED;
+    let template = alloc_bound_closure(vm, chunk, [unset, unset, unset, helper], None)?;
+    vm.native_objects.push(template);
+    Ok(template)
+}
+
+fn bound_parts(vm: &Vm) -> R<(crate::value::ChunkId, Value)> {
+    let parts = vm.intrinsics.bound_template.and_then(|template| {
+        let header = vm.heap.header(template);
+        let data = vm.heap.closures.get_raw(header.payload as u32)?;
+        let helper = vm.heap.upvalues.get_raw(data.upvalues.get(3)?.raw())?;
+        Some((data.chunk?, helper.value))
+    });
+    parts.ok_or_else(|| {
+        err(
+            ErrorKind::InternalError,
+            "Function.prototype.bind is not installed",
+        )
+    })
 }
 
 fn alloc_bound_closure(
@@ -465,24 +499,7 @@ fn function_bind(
         let name = target_name(vm, host, this)?;
         let args_array = make_array(vm, &bound_args)?;
         vm.root_temp(args_array);
-        let call_atom = vm.atoms.intern("boundCall");
-        let helper = match vm.bound_trampoline {
-            Some(helper) => helper,
-            None => {
-                let helper = vm.register_native(call_atom, bound_call_trampoline);
-                vm.bound_trampoline = Some(helper);
-                helper
-            }
-        };
-        vm.root_temp(helper);
-        let chunk = match vm.bound_chunk {
-            Some(chunk) => chunk,
-            None => {
-                let chunk = bound_chunk(vm);
-                vm.bound_chunk = Some(chunk);
-                chunk
-            }
-        };
+        let (chunk, helper) = bound_parts(vm)?;
         let bound = alloc_bound_closure(vm, chunk, [this, bound_this, args_array, helper], proto)?;
         vm.root_temp(bound);
         let Some(bound_id) = bound.as_object() else {
@@ -590,11 +607,6 @@ fn throw_restricted_property(
 
 /// Installs the `Function` constructor, prototype methods, and `hasInstance`.
 pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
-    let intrinsics = if intrinsics.function_proto.is_some() {
-        *intrinsics
-    } else {
-        vm.intrinsics
-    };
     let Some(function_proto) = intrinsics.function_proto.or(vm.intrinsics.function_proto) else {
         return;
     };
@@ -654,6 +666,18 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         add_method(vm, proto_value, "call", function_call, 1);
         add_method(vm, proto_value, "apply", function_apply, 2);
         add_method(vm, proto_value, "bind", function_bind, 1);
+        for (name, method) in [
+            ("call", &mut intrinsics.function_call),
+            ("apply", &mut intrinsics.function_apply),
+        ] {
+            let atom = vm.atoms.intern(name);
+            *method = super::object::own_entry(vm, function_proto, atom)
+                .and_then(|entry| entry.value.as_object());
+        }
+        intrinsics.bound_template = install_bound_template(vm)?.as_object();
+        vm.intrinsics.function_call = intrinsics.function_call;
+        vm.intrinsics.function_apply = intrinsics.function_apply;
+        vm.intrinsics.bound_template = intrinsics.bound_template;
         add_method(vm, proto_value, "toString", function_to_string, 0);
         let thrower_key = vm.atoms.intern("__ks_arguments_thrower");
         let thrower = if let Some(binding) = vm.global_binding(thrower_key) {
