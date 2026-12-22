@@ -556,6 +556,12 @@ pub enum IcKind {
     /// The object has or inherits an accessor. The site keeps no function, because the getter
     /// and the setter share it, and either can be replaced while the shape stays the same.
     Accessor = 12,
+    /// The `length` of a typed array, which is not among its properties. The shape only says
+    /// that nobody has given the object another one.
+    TypedLength = 13,
+    /// Adds a property that does not fit in the cell of its object. Constructors with many
+    /// fields do this for all but the first few.
+    TransitionOverflow = 14,
 }
 
 /// 16-byte power-of-2 inline cache slot (zero STLF stalls).
@@ -598,6 +604,8 @@ impl InlineCache {
             10 => IcKind::Dictionary,
             11 => IcKind::StringMember,
             12 => IcKind::Accessor,
+            13 => IcKind::TypedLength,
+            14 => IcKind::TransitionOverflow,
             _ => IcKind::Uninitialized,
         }
     }

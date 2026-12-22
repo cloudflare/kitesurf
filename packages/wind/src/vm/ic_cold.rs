@@ -86,6 +86,8 @@ fn entry_kind(entry: &PicEntry) -> IcKind {
         10 => IcKind::Dictionary,
         11 => IcKind::StringMember,
         12 => IcKind::Accessor,
+        13 => IcKind::TypedLength,
+        14 => IcKind::TransitionOverflow,
         _ => IcKind::Uninitialized,
     }
 }
@@ -150,7 +152,10 @@ fn add_pic_entry(vm: &mut Vm, chunk: ChunkId, cache: InlineCache, entry: PicEntr
         next.aux = pack_kind(IcKind::Megamorphic) | (named << 8);
         return next;
     }
-    table.entries[position] = entry;
+    // A site often runs while objects are being filled, and sees their final shape last. That is
+    // the one it goes on to meet, so the newest entry is the first one to be compared.
+    table.entries[..=position].rotate_right(1);
+    table.entries[0] = entry;
     table.len = table.len.max(position as u8 + 1);
     if polymorphic {
         store_pic(vm, chunk, cache.slot_or_pic, &table);
@@ -205,6 +210,11 @@ fn describe_get(
         let aux = pack_kind(IcKind::ArrayLength);
         return Some(make_entry(header.shape, 0, aux));
     }
+    if atom == Atom::LENGTH && header.shape != ShapeId::DICT && property::is_integer_indexed(vm, id)
+    {
+        let aux = pack_kind(IcKind::TypedLength);
+        return Some(make_entry(header.shape, 0, aux));
+    }
     if header.shape == ShapeId::DICT {
         if answered_by_kind(vm, atom) {
             return None;
@@ -222,6 +232,12 @@ fn describe_get(
         return None;
     }
     let (kind, holder, offset) = describe(vm, header.proto?, atom)?;
+    // A function shares its shape with other objects until something asks for one of these. The
+    // site would then find the property of a prototype, or none, where the function has its own.
+    let created_later = atom == Atom::NAME || atom == Atom::PROTOTYPE;
+    if created_later && kind == IcKind::ProtoConst {
+        return None;
+    }
     let aux = pack_kind(kind) | (u32::from(offset) << 8);
     Some(make_entry(header.shape, holder.0, aux))
 }
@@ -286,7 +302,7 @@ fn try_mono_set(
             if offset >= u16::from(header.inline_cap) {
                 return false;
             }
-            if !defines && !may_add(vm, id, cache.atom) {
+            if !defines && !may_add(vm, header.proto, cache.atom) {
                 return false;
             }
             let mut next_header = header;
@@ -334,7 +350,7 @@ fn try_pic_set(
                 {
                     continue;
                 }
-                if !defines && !may_add(vm, id, atom) {
+                if !defines && !may_add(vm, header.proto, atom) {
                     return false;
                 }
                 let mut next_header = header;
@@ -357,6 +373,37 @@ fn is_strict_frame(vm: &Vm) -> bool {
         .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT))
 }
 
+/// Describes the property that an assignment has just added, if that is all it did. A setter
+/// could have added others as well, and a site that skipped to the same shape would lose them.
+fn describe_addition(
+    vm: &Vm,
+    before: ShapeId,
+    before_inline: u8,
+    header: ObjHeader,
+    atom: Atom,
+) -> Option<PicEntry> {
+    if !header.shape.is_dynamic() || header.flags & crate::heap::FLAG_IS_PROTO != 0 {
+        return None;
+    }
+    let shape = vm.heap.shapes.shape(header.shape)?;
+    let slot = shape.last_slot();
+    if shape.parent() != Some(before)
+        || shape.last_atom() != atom
+        || slot.flags != PropertyFlags::DEFAULT
+    {
+        return None;
+    }
+    let kind = if slot.offset < u16::from(before_inline) {
+        IcKind::TransitionInline
+    } else if matches!(header.kind, ObjectKind::Ordinary | ObjectKind::Array) {
+        IcKind::TransitionOverflow
+    } else {
+        return None;
+    };
+    let aux = pack_kind(kind) | (u32::from(slot.offset) << 8);
+    Some(make_entry(before, header.shape.0, aux))
+}
+
 fn populate_set_ic(
     vm: &mut Vm,
     chunk: ChunkId,
@@ -368,22 +415,11 @@ fn populate_set_ic(
 ) -> InlineCache {
     let header = vm.heap.header(id);
     let atom = cache.atom;
-    let transitionable = before_shape != header.shape
-        && before_shape != ShapeId::DICT
-        && before_shape != ShapeId::HOST_OBJ
-        && before_shape != ShapeId::HOST_FN
-        && before_shape != ShapeId::PROXY
-        && header.shape.is_dynamic()
-        && header.flags & crate::heap::FLAG_IS_PROTO == 0
-        && !property::shape_has_prop(vm, before_shape, atom);
-    if transitionable
-        && let Some(slot) = vm.heap.shapes.lookup(header.shape, atom)
-        && !slot.flags.is_accessor()
-        && slot.flags == PropertyFlags::DEFAULT
-        && slot.offset < u16::from(before_inline)
+    // A new property of the global object is also a new binding, which only the slow path makes.
+    // No other object has a shape like it, so it is enough not to remember any for this one.
+    if vm.global_object != Some(id)
+        && let Some(entry) = describe_addition(vm, before_shape, before_inline, header, atom)
     {
-        let aux = IcKind::TransitionInline as u32 | (u32::from(slot.offset) << 8);
-        let entry = make_entry(before_shape, header.shape.0, aux);
         let next = add_pic_entry(vm, chunk, cache, entry);
         store_ic(vm, chunk, ic_index, next);
         return next;

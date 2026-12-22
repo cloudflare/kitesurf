@@ -259,6 +259,9 @@ pub(crate) fn value_to_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Atom
 }
 
 pub(crate) fn string_to_atom(vm: &mut Vm, id: StringId) -> Atom {
+    if let Some(text) = vm.heap.strings.ascii_text(id) {
+        return vm.atoms.intern_key(id, text);
+    }
     let mut buffer = [0; 40];
     if let Some(text) = vm.heap.strings.short_ascii(id, &mut buffer) {
         return vm.atoms.intern(text);

@@ -296,8 +296,7 @@ pub(crate) fn array_ctor(
     args: &[Value],
 ) -> R<Value> {
     let proto = if crate::builtins::number::is_construct_call(vm, this, array_ctor) {
-        let atom = vm.atoms.intern("prototype");
-        get_property(vm, host, this, atom)?
+        get_property(vm, host, this, Atom::PROTOTYPE)?
             .as_object()
             .or(vm.intrinsics.array_proto)
     } else {
@@ -421,9 +420,8 @@ fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<V
     {
         let header = vm.heap.header(id);
         if header.shape == ShapeId::DICT {
-            let length_atom = vm.atoms.intern("length");
-            if crate::builtins::object::own_entry(vm, id, length_atom).is_some() {
-                return get_property(vm, host, target, length_atom);
+            if crate::builtins::object::own_entry(vm, id, Atom::LENGTH).is_some() {
+                return get_property(vm, host, target, Atom::LENGTH);
             }
             let length = dict_array_length(vm, id);
             return Ok(Value::from_number(length as f64));
@@ -433,8 +431,7 @@ fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<V
     if let Some(id) = target.as_string() {
         return Ok(Value::from_number(f64::from(vm.heap.strings.len(id))));
     }
-    let atom = vm.atoms.intern("length");
-    get_property(vm, host, target, atom)
+    get_property(vm, host, target, Atom::LENGTH)
 }
 
 fn dict_array_length(vm: &Vm, id: ObjectId) -> u64 {
@@ -460,7 +457,7 @@ pub(super) fn write_length(
     target: Value,
     length: u64,
 ) -> R<()> {
-    let atom = vm.atoms.intern("length");
+    let atom = Atom::LENGTH;
     if let Some(id) = target.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Array
     {

@@ -354,8 +354,7 @@ pub(super) fn array_length_writable(vm: &mut Vm, id: ObjectId) -> bool {
     if header.flags & FLAG_FROZEN != 0 {
         return false;
     }
-    let atom = vm.atoms.intern("length");
-    own_entry(vm, id, atom).is_none_or(|entry| entry.flags.is_writable())
+    own_entry(vm, id, Atom::LENGTH).is_none_or(|entry| entry.flags.is_writable())
 }
 
 /// Returns true when an array can take dense-storage mutations directly.
