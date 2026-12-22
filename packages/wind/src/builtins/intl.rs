@@ -678,6 +678,11 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
     }
     apply_keyword_option(vm, host, loc, options, "calendar", "ca")?;
     apply_keyword_option(vm, host, loc, options, "collation", "co")?;
+    if let Some(day) = get_option_string(vm, host, options, "firstDayOfWeek")? {
+        let day = normalize_weekday(&day);
+        if !is_type_value(&day) { return Err(err(ErrorKind::RangeError, "invalid firstDayOfWeek")) }
+        loc.set_keyword("fw", day);
+    }
     if let Some(hour_cycle) = get_option_enum(vm, host, options, "hourCycle", &["h11", "h12", "h23", "h24"])? {
         loc.set_keyword("hc", hour_cycle);
     }
@@ -688,11 +693,6 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
         loc.set_keyword("kn", if numeric { "true" } else { "false" }.to_owned());
     }
     apply_keyword_option(vm, host, loc, options, "numberingSystem", "nu")?;
-    if let Some(day) = get_option_string(vm, host, options, "firstDayOfWeek")? {
-        let day = normalize_weekday(&day);
-        if !is_type_value(&day) { return Err(err(ErrorKind::RangeError, "invalid firstDayOfWeek")) }
-        loc.set_keyword("fw", day);
-    }
     Ok(())
 }
 #[rustfmt::skip] fn normalize_weekday(value: &str) -> String {

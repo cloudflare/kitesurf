@@ -416,6 +416,19 @@ mod tests {
         }
     }
     #[test]
+    fn locale_option_read_order_matches_v8() {
+        assert_eq!(
+            eval(
+                "var log=[]; var p=new Proxy({}, {get:function(t,k){ log.push(String(k)); return undefined; }}); new Intl.Locale('en', p); log.join(',')"
+            ),
+            "language,script,region,variants,calendar,collation,firstDayOfWeek,hourCycle,caseFirst,numeric,numberingSystem"
+        );
+        assert_eq!(
+            eval("new Intl.Locale('en', {firstDayOfWeek: 'mon', hourCycle: 'h23'}).toString()"),
+            "en-u-fw-mon-hc-h23"
+        );
+    }
+    #[test]
     fn collator_and_plural_resolved_options_match_v8() {
         let rows: &[(&str, &str)] = &[
             (
