@@ -379,6 +379,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let align = effective_align(item.align_self, style.align_items);
             let stretchable = align == AlignValue::Stretch && item.cross_auto
                 && item.cross_margin[0].is_some() && item.cross_margin[1].is_some();
+            if is_row { floor_table_cross(ctx, &cfg, item, stretchable, base_abs); }
             let cross = if let Some(value) = item.cross_prop { value }
             else if let Some(value) = item.ortho_cross {
                 if stretchable { deferred_stretch = true; }
@@ -807,6 +808,13 @@ mod helpers {
             ) };
             min_main = min_main.max(content_h);
         }
+        // No limit or shrinking makes a table shorter than its content. A trial layout includes a
+        // fixed height, so only a result beyond that height is known to be content.
+        if is_table && !cfg.is_row && !ortho && ratio.is_none() {
+            let content = column_content_height(ctx, child, cfg, cross_pre, *running_col_y, main_pb);
+            let fixed = resolve_box(main_style, None, main_pb, sizing).unwrap_or(0.0);
+            if content > fixed + EPS { min_main = min_main.max(content); }
+        }
         let hyp = clamp_size(base, min_main, max_main);
         let ortho_cross_value = if ortho && cross_prop.is_none() { Some(clamp_size(ortho_cross, min_cross, max_cross)) } else { None };
         let main_definite = basis_prop.is_some() || main_prop.is_some();
@@ -853,28 +861,36 @@ mod helpers {
         space.definite_block = stretched.is_some() && item.writing_mode.is_vertical() == vertical;
     }
 
-    /// Let an item of unknown cross size resolve its own percentages against the row. A table only
-    /// does so where they make it taller: no height or limit makes it smaller than its content.
-    pub(super) fn apply_cross_percentages(ctx: &mut Ctx<'_>, cfg: &Cfg<'_>, item: &mut Item, cs: &mut ConstraintSpace) {
+    /// Let an item of unknown cross size resolve its own percentages against the row. Blocks need
+    /// none: a limit that only changes their own box does not move their content.
+    pub(super) fn apply_cross_percentages(ctx: &Ctx<'_>, cfg: &Cfg<'_>, item: &Item, cs: &mut ConstraintSpace) {
         let boxes = ctx.boxes;
         let Some(node) = boxes.get(item.box_id) else { return };
         let style = boxes.style_by_id(node.style_id);
+        if !is_table(node.kind) && !matches!(node.kind, BoxKind::Grid | BoxKind::Flex) { return; }
         let (size, min, max) = if cfg.style.writing_mode.is_vertical() {
             (style.width, style.min_width, style.max_width)
         } else {
             (style.height, style.min_height, style.max_height)
         };
-        if cfg.content_block.is_none() || ![size, min, max].iter().any(|value| value.has_percentage()) { return; }
-        match node.kind {
-            BoxKind::Grid | BoxKind::Flex => cs.pct_block = cfg.content_block,
-            BoxKind::Table | BoxKind::AnonymousTableWrapper => {
-                let content = (probe_border_height(ctx, item.box_id, cs) - item.cross_pb).max(0.0);
-                let own = resolve_box(size, cfg.content_block, item.cross_pb, style.box_sizing).unwrap_or(content);
-                if clamp_size(own, item.min_cross, item.max_cross) > content { cs.pct_block = cfg.content_block; }
-                item.min_cross = item.min_cross.max(content);
-            }
-            _ => {}
-        }
+        if [size, min, max].iter().any(|value| value.has_percentage()) { cs.pct_block = cfg.content_block; }
+    }
+
+    pub(super) fn is_table(kind: BoxKind) -> bool { matches!(kind, BoxKind::Table | BoxKind::AnonymousTableWrapper) }
+
+    /// Make the content of a table in a row its minimum cross size, which no height, limit or
+    /// stretching goes below. A table that has none of these ends up at that size anyway.
+    pub(super) fn floor_table_cross(ctx: &mut Ctx<'_>, cfg: &Cfg<'_>, item: &mut Item, stretchable: bool, abs_block_y: f32) {
+        let boxes = ctx.boxes;
+        let Some(node) = boxes.get(item.box_id).filter(|node| is_table(node.kind)) else { return };
+        let style = boxes.style_by_id(node.style_id);
+        let vertical = cfg.style.writing_mode.is_vertical();
+        let (size, max) = if vertical { (style.width, style.max_width) } else { (style.height, style.max_height) };
+        let grows_to_content = !stretchable && size.is_auto() && max.is_auto();
+        if grows_to_content || item.ratio.is_some() || style.writing_mode.is_vertical() != vertical { return; }
+        let mut cs = item_child_space(ctx, cfg, item.box_id, item.target, 0.0, false);
+        cs.abs_block_y = abs_block_y;
+        item.min_cross = item.min_cross.max(probe_border_height(ctx, item.box_id, &cs) - item.cross_pb);
     }
 
     pub(super) fn column_content_height(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, cross_pre: f32, running_col_y: f32, main_pb: f32) -> f32 {
