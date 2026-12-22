@@ -1,0 +1,216 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! The packed list must answer like the plain one that it was made of, and those who read it must
+//! find the same as before.
+
+use super::{INDEXED_RUNS, SpanTable};
+use crate::compiler::bytecode::ChunkId;
+use crate::error::Span;
+use crate::{DefaultHost, Engine};
+
+/// Runs of all lengths that are stored differently, with near and far distances in both
+/// directions, and spans that the compiler gives to code of its own.
+fn samples() -> Vec<Vec<Span>> {
+    let odd = [
+        Span::default(),
+        Span::new(0, u32::MAX),
+        Span::new(u32::MAX, u32::MAX),
+        Span::new(5_000_000, 5_000_090),
+        Span::new(4_999_990, 5_000_000),
+        Span::new(7, 3),
+    ];
+    let repeated = |counts: &[usize]| {
+        let runs = counts.iter().zip(odd.iter().cycle());
+        let runs = runs.flat_map(|(&count, &span)| core::iter::repeat_n(span, count));
+        runs.collect::<Vec<Span>>()
+    };
+    let long = (0..5 * INDEXED_RUNS as u32).flat_map(|at| {
+        let start = 1_000 + at * 7 % 300 + at;
+        core::iter::repeat_n(Span::new(start, start + at % 200), at as usize % 5)
+    });
+    vec![
+        Vec::new(),
+        repeated(&[1]),
+        repeated(&[1, 2, 3, 4, 5, 127, 128, 300, 1, 1]),
+        repeated(&[3; 40]),
+        repeated(&[1; INDEXED_RUNS]),
+        repeated(&[1; INDEXED_RUNS + 1]),
+        long.collect(),
+    ]
+}
+
+#[test]
+fn a_packed_list_answers_like_the_plain_one() {
+    for spans in samples() {
+        let table = SpanTable::pack(&spans);
+        assert_eq!(table.unpack(), spans);
+        assert_eq!(
+            (table.len(), table.is_empty()),
+            (spans.len(), spans.is_empty())
+        );
+        let mut reader = table.reader();
+        for (word, &span) in spans.iter().enumerate() {
+            assert_eq!(table.get(word), Some(span), "{word} of {}", spans.len());
+            assert_eq!(reader.at(word), span, "{word} of {}", spans.len());
+        }
+        assert_eq!(table.get(spans.len()), None);
+        assert_eq!(reader.at(spans.len()), Span::default());
+        for (word, &span) in spans.iter().enumerate().rev().step_by(3) {
+            assert_eq!(reader.at(word), span, "back to {word} of {}", spans.len());
+        }
+    }
+}
+
+#[test]
+fn only_long_lists_have_an_index() {
+    let lengths = samples()
+        .iter()
+        .map(|spans| SpanTable::pack(spans).index.len())
+        .collect::<Vec<_>>();
+    assert_eq!(lengths[..6], [0, 0, 0, 0, 0, 1]);
+    assert!(lengths[6] >= 3);
+}
+
+#[test]
+fn moved_lists_are_the_same_as_lists_of_moved_spans() {
+    let spans: Vec<Span> = (0..600)
+        .map(|at| Span::new(50 + at % 90, 60 + at))
+        .collect();
+    for delta in [0, 1, -50, 4_000_000_000] {
+        let mut table = SpanTable::pack(&spans);
+        assert!(table.shift(delta));
+        let place = |position: u32| (i64::from(position) + delta) as u32;
+        let moved = spans
+            .iter()
+            .map(|span| Span::new(place(span.start), place(span.end)));
+        assert_eq!(
+            table,
+            SpanTable::pack(&moved.collect::<Vec<_>>()),
+            "{delta}"
+        );
+    }
+    for delta in [-51, i64::from(u32::MAX) - 100] {
+        let mut table = SpanTable::pack(&spans);
+        assert!(!table.shift(delta));
+        assert_eq!(table, SpanTable::pack(&spans));
+    }
+}
+
+#[test]
+fn bytes_that_make_no_sense_end_the_list() {
+    let good = SpanTable::pack(&[Span::new(1, 200); 5]);
+    for len in 0..good.runs.len() {
+        let table = SpanTable {
+            runs: good.runs[..len].into(),
+            ..good.clone()
+        };
+        assert_eq!(table.get(2), Some(Span::default()));
+        assert!(table.unpack().is_empty());
+    }
+    let endless = SpanTable {
+        runs: [0xFF; 40].into(),
+        ..good
+    };
+    assert_eq!(endless.get(2), Some(Span::default()));
+}
+
+/// Written like the output of a bundler. A plain list takes eight bytes per word, and more while
+/// it has room to grow.
+#[test]
+fn a_bundle_needs_less_than_three_bytes_per_word() {
+    let module = "function(e,t,n){\"use strict\";var r=n(12),o=n(7);function i(e){return e&&e.__esModule?e:{default:e}}\
+        t.render=function(e,t){if(!e)return null;var n=e.props.children;return n.map(function(e,i){\
+        return o.createElement(r.Item,{key:i,name:e.name||t.fallback,onClick:function(){return t.select(e.id)}})})};\
+        t.sum=function(e){for(var t=0,n=0;n<e.length;n++)t+=e[n].value*(e[n].count||1);return t>1e3?t-t%10:t}}";
+    let mut engine = Engine::new().expect("engine");
+    // A stub has no spans until its function is called.
+    // One of the test builds compiles all functions late.
+    engine.realm_mut().vm.lazy_enabled = false;
+    let first = engine.realm().vm.chunks.len();
+    let source = format!("var modules=[{}];", [module; 20].join(","));
+    engine.eval_script(&source).expect("bundle");
+    let chunks = &engine.realm().vm.chunks;
+    let bodies =
+        (first..chunks.len()).filter_map(|at| chunks.get(ChunkId::from_index(at))?.as_resident());
+    let (words, bytes) = bodies.fold((0, 0), |(words, bytes), body| {
+        assert_eq!(body.spans.len(), body.code.len());
+        (words + body.code.len(), bytes + body.spans.bytes())
+    });
+    assert!(
+        words > 1000 && bytes < words * 3,
+        "{bytes} bytes for {words} words"
+    );
+}
+
+/// The failing instruction is far behind the first entry of the index.
+#[test]
+fn errors_name_the_place_that_failed() {
+    let padding = "count = count + list[1] * 2; ".repeat(200);
+    let body = format!("{padding} return broken.deep");
+    for source in [
+        format!("var broken, count = 0, list = [1, 2]; (() => {{ {body} }})()"),
+        format!("var broken, count = 0, list = [1, 2]; function late() {{ {body} }} late()"),
+        format!("var broken, count = 0, list = [1, 2]; {padding} broken.deep; {padding}"),
+    ] {
+        for lazy in [false, true] {
+            let mut engine = Engine::new().expect("engine");
+            if lazy {
+                engine.realm_mut().vm.enable_lazy_compilation_forced();
+            }
+            let vm = &mut engine.realm_mut().vm;
+            let error = vm
+                .eval_source(&source, &mut DefaultHost)
+                .expect_err("no object");
+            let span = error.span.expect("a place");
+            let text = &source[span.start as usize..span.end as usize];
+            assert!(
+                text.contains("deep") && text.len() < 20,
+                "{text}, lazy: {lazy}"
+            );
+        }
+    }
+}
+
+#[test]
+fn classes_know_whether_their_constructor_is_implicit() {
+    let padding = "count = count + list[1] * 2; ".repeat(200);
+    for (class, is_implicit) in [
+        ("class { }", true),
+        ("class { constructor() {} }", false),
+        ("class { a = 1; static b = 2; #c = 3; m() {} }", true),
+        ("class { a = 1; constructor() {} }", false),
+        ("class extends Array { }", true),
+        ("class extends Array { a = 1 }", true),
+        (
+            "class extends Array { a = 1; constructor() { super() } }",
+            false,
+        ),
+    ] {
+        for source in [
+            class.replacen("class", "(class", 1) + ")",
+            format!("var count = 0, list = [1, 2]; (() => {{ {padding} return {class} }})()"),
+        ] {
+            let mut engine = Engine::new().expect("engine");
+            let value = engine.eval_value(&source).expect(class);
+            let id = value.as_object().expect("a class");
+            let mark = engine.realm().vm.heap.header(id).aux_u32;
+            assert_eq!(mark == 1, is_implicit, "{class}");
+        }
+    }
+}
+
+#[test]
+fn generators_find_the_end_of_their_parameters() {
+    let padding = "count = count + list[1] * 2; ".repeat(200);
+    let source = format!(
+        "var log = [], count = 0, list = [1, 2]; const note = (value) => (log.push(value), value);
+         function* long(a = note(1), {{ b = note(2) }} = {{}}, ...rest) {{ {padding} note('body'); yield a + b + rest.length }}
+         function* short(a = note(3)) {{ yield a }}
+         const first = long(), second = short(); log.push('made');
+         [first.next().value, second.next().value, log.join()].join('|')"
+    );
+    let expected = "3|3|1,2,3,made,body";
+    assert_eq!(crate::eval_fresh(&source).expect("generators"), expected);
+}
