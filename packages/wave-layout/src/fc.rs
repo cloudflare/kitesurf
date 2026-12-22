@@ -22,6 +22,7 @@ pub(crate) mod replay;
 pub mod ruby;
 mod split_inline;
 pub mod table;
+pub(crate) mod waiting;
 
 use wave_dom::Document;
 use wave_text::TextContext;

@@ -211,13 +211,28 @@ impl LayoutCache {
         self.trial_copies.clear();
     }
 
+    /// Keep a layout for other constraints, which come to the same.
+    /// The caller has to know that nothing in the box reads the difference.
+    pub(crate) fn rekey_layout(&mut self, box_id: BoxId, constraint_hash: u64) {
+        self.change_layout(box_id, |entry| entry.constraint_hash = constraint_hash);
+    }
+
     pub(crate) fn resize_layout(&mut self, box_id: BoxId, width: f32, height: f32) {
-        if let Some(entry) = self.last.take(box_id) {
-            let entry = LayoutCacheEntry {
-                width,
-                height,
-                ..entry
-            };
+        self.change_layout(box_id, |entry| {
+            entry.width = width;
+            entry.height = height;
+        });
+    }
+
+    /// Note what a new box means for the layouts around it, which stay. A pass that reuses one of
+    /// them goes by the flags, and does not look for the box.
+    pub(crate) fn add_flags(&mut self, box_id: BoxId, flags: u32) {
+        self.change_layout(box_id, |entry| entry.flags |= flags);
+    }
+
+    fn change_layout(&mut self, box_id: BoxId, change: impl FnOnce(&mut LayoutCacheEntry)) {
+        if let Some(mut entry) = self.last.take(box_id) {
+            change(&mut entry);
             self.last.put(box_id, entry);
         }
     }

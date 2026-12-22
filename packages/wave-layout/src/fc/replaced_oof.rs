@@ -424,8 +424,12 @@ pub fn layout_oof_candidates(
     viewport: PhysicalSize,
     candidates: Vec<OofCandidate>,
 ) {
-    let placed = place_oof_candidates(ctx, cb_fragment, cb_padding_rect, viewport, candidates);
-    attach_in_tree_order(ctx, cb_fragment, &placed);
+    let placed = ctx.place_for_block(cb_fragment, cb_padding_rect, viewport, candidates);
+    if !ctx.is_in_place(cb_fragment) {
+        attach_in_tree_order(ctx, cb_fragment, &placed);
+    } else if let Some(in_place) = ctx.in_place.as_mut() {
+        in_place.placed = placed;
+    }
 }
 
 /// Lay out candidates without linking them, for a caller that resolves several containing
@@ -819,7 +823,7 @@ fn set_oof_local_ink(ctx: &mut LayoutCtx<'_>, frag_id: FragmentId, width: f32, h
     );
 }
 
-fn expand_cb_scroll_overflow(
+pub(super) fn expand_cb_scroll_overflow(
     ctx: &mut LayoutCtx<'_>,
     cb_fragment: FragmentId,
     child_frag: FragmentId,
@@ -1744,7 +1748,7 @@ fn local_padding_rect(ctx: &LayoutCtx<'_>, fragment: FragmentId) -> Option<Physi
     })
 }
 
-fn containing_block_for(
+pub(super) fn containing_block_for(
     ctx: &LayoutCtx<'_>,
     candidate: OofCandidate,
     cb_box: BoxId,

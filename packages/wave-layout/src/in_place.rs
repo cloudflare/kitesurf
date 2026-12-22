@@ -7,6 +7,7 @@
 
 mod blocks;
 mod child_lists;
+mod waiting;
 
 use rustc_hash::FxHashMap;
 use wave_dom::child_changes::ChildChange;
@@ -154,9 +155,11 @@ impl LayoutEngine {
         before: &FragmentMark,
     ) -> bool {
         let box_id = old.fragment.box_id;
-        let parent = self.boxes.get(box_id).and_then(|node| node.parent);
-        let has_flow = |id: FragmentId| self.fragments.flow(id).is_some();
-        let block = parent.filter(|_| old.fragment.parent.is_some_and(has_flow));
+        let around = old.fragment.parent;
+        let around = around.filter(|&id| self.fragments.flow(id).is_some());
+        let around = around.and_then(|id| self.fragments.get(id));
+        let block = around.map(|fragment| fragment.box_id);
+        let block = block.filter(|&id| self.placing_box(box_id) == Some(id));
         let size = self.fragments.get(new).map(Fragment::border_size);
         let (Some(block), Some(size), false) = (block, size, old.fragment.has_moved_content())
         else {
@@ -177,7 +180,7 @@ impl LayoutEngine {
         round_grid::round_moved(tree, &self.boxes, backup, old.id, rect, origin);
         let content = NewContent {
             resized: Some(box_id),
-            is_at_end: self.boxes.get(block).and_then(|node| node.last_child) == Some(box_id),
+            is_at_end: self.is_last_child(block, box_id),
             ..NewContent::default()
         };
         self.lay_out_block(doc, text, block, content)

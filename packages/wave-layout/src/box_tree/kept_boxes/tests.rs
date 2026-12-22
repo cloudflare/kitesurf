@@ -14,12 +14,14 @@ use wave_dom::Document;
 use wave_text::TextContext;
 
 mod anchors;
+mod counted_blocks;
 mod grown_blocks;
 mod in_place;
 mod left_behind;
 mod shells;
 mod text_edits;
 mod trials;
+mod waiting_boxes;
 
 const BASE_CSS: &str =
     "body{margin:0;font:10px/12px Arimo} p,ul,ol{margin:0} ol{padding:0 0 0 30px}";

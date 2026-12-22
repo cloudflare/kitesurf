@@ -21,6 +21,7 @@ use wave_text::fonts::FontRegistry;
 use markup5ever::{local_name, LocalName};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::box_tree::splice::Counters;
 use crate::box_tree::{
     is_inline_level_box, BoxKind, BoxMetadata, BoxNode, BoxTree, StyleId,
     BOX_FLAG_INLINE_DOM_DIRECT, BOX_FLAG_MARKER_IMAGE, BOX_FLAG_OUTSIDE_MARKER,
@@ -54,7 +55,8 @@ const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text, inside and
 const MAX_BOX_DEPTH: usize = 256;
 const PRESCAN_BUDGET: usize = 100_000;
 
-pub(crate) use children::{build_children, NewChildren};
+pub(crate) use children::{build_children, number_before_first, NewChildren};
+pub(crate) use ordinals::list_around;
 
 /// Build a CSS box tree for `doc`, applying CSS anonymous box fixups.
 pub fn build_box_tree(doc: &Document) -> BoxTree {
@@ -133,6 +135,10 @@ struct Builder<'a> {
     has_first_line: bool,
     has_loose_items: bool,
     has_loose_numbers: bool,
+    /// Counters that the elements so far change for those outside of the parent, which has not
+    /// ended yet.
+    changed: Counters,
+    reads_outside: bool, // Text shows a counter that starts in front of the elements built here.
 }
 
 struct ElementCounterState {
@@ -166,6 +172,8 @@ impl<'a> Builder<'a> {
             has_first_line: doc.may_have_pseudo_rules(&PseudoElement::FirstLine),
             has_loose_items: false,
             has_loose_numbers: false,
+            changed: Counters::default(),
+            reads_outside: false,
         }
     }
 }
@@ -258,15 +266,65 @@ impl Builder<'_> {
                     state.is_contents,
                 );
                 self.current_ordinal = state.ordinal.unwrap_or(0);
+                let first = self.child_stack.len();
+                let before = std::mem::take(&mut self.changed);
                 self.build_element(node, kind, inlinize);
                 self.counters.exit_element(node);
                 self.ordinals.exit(node);
+                self.note_counters(node, &state, first, before);
             }
             NodeKind::Text => self.build_text(node, style, kind),
             NodeKind::Document | NodeKind::ShadowRoot => self.build_children(node, style, kind),
             NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {}
         }
         self.depth -= 1;
+    }
+
+    /// Note what an element changed for the boxes after it, by its box. A counter that it resets is
+    /// gone when its parent ends, with all changes to it.
+    #[inline(never)]
+    fn note_counters(
+        &mut self,
+        node: NodeId,
+        state: &ElementCounterState,
+        first: usize,
+        before: Counters,
+    ) {
+        let list = self.ordinals.list().filter(|_| state.is_list_item);
+        if let Some((list, number)) = list {
+            self.tree.counters_mut().note_item(node, list, number);
+        }
+        let (own, reset) = self.counters_of(&state.ops);
+        let changed = self.changed.with(own);
+        let own_box = match self.child_stack.get(first..) {
+            Some(&[id]) => Some(id),
+            _ => None,
+        };
+        self.tree.counters_mut().note_change(own_box, changed);
+        // An element without a box is on one level with its children in the scopes of counters.
+        // So what they change can get out of it, whatever it resets.
+        let mut left = changed;
+        if state.is_list_item {
+            left = left.with(self.tree.counters_mut().of_items());
+        }
+        if !state.is_contents {
+            left = left.without(reset);
+        }
+        self.changed = before.with(left);
+    }
+
+    /// The counters in `ops`, and those of them that get a reset. Changes to the latter end with
+    /// the parent, as a reset makes a new counter.
+    fn counters_of(&mut self, ops: &[CounterOp]) -> (Counters, Counters) {
+        let (mut all, mut reset) = (Counters::default(), Counters::default());
+        for op in ops {
+            let counter = self.tree.counters_mut().of_name(op.name());
+            all = all.with(counter);
+            if matches!(op, CounterOp::Reset { .. }) {
+                reset = reset.with(counter);
+            }
+        }
+        (all, reset)
     }
 
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
@@ -1389,6 +1447,8 @@ impl Builder<'_> {
         } else {
             0
         };
+        let (own, reset) = self.counters_of(&ops);
+        self.changed = self.changed.with(own.without(reset));
         self.counters.enter_pseudo(&ops);
         let quotes = self.pseudo_quotes(node, pseudo);
         let content_tree = self
@@ -1478,13 +1538,8 @@ impl Builder<'_> {
 
     fn eval_pieces(&mut self, pieces: &[ContentPiece], quotes: &Quotes, scope: NodeId) -> String {
         let mut out = String::new();
-        if pieces
-            .iter()
-            .any(|piece| !matches!(piece, ContentPiece::String(_)))
-        {
-            self.tree.note_counter_read();
-        }
         for piece in pieces {
+            self.note_read(piece);
             match piece {
                 ContentPiece::String(value) => out.push_str(value),
                 ContentPiece::Counter { name, style } => {
@@ -1507,6 +1562,31 @@ impl Builder<'_> {
             }
         }
         out
+    }
+
+    /// Note what a piece of text depends on. Every quote changes how deep the next one is, and
+    /// only `counters()` shows the counters around the innermost one.
+    fn note_read(&mut self, piece: &ContentPiece) {
+        let counters = self.tree.counters_mut();
+        match piece {
+            ContentPiece::String(_) => {}
+            ContentPiece::Counter { name, .. } => {
+                counters.note_read(name);
+                self.reads_outside |= !self.counters.is_own(name);
+            }
+            ContentPiece::Counters { name, .. } => {
+                counters.note_read(name);
+                self.reads_outside = true;
+            }
+            ContentPiece::OpenQuote
+            | ContentPiece::CloseQuote
+            | ContentPiece::NoOpenQuote
+            | ContentPiece::NoCloseQuote => {
+                counters.note_quotes_read();
+                self.changed = self.changed.with(Counters::QUOTES);
+                self.reads_outside = true;
+            }
+        }
     }
 
     fn push_quote(&mut self, out: &mut String, open: bool, quotes: &Quotes) {
@@ -1585,7 +1665,8 @@ impl Builder<'_> {
     }
 
     fn note_number(&mut self) {
-        self.tree.note_number();
+        let list = self.ordinals.list().map(|(list, _)| list);
+        self.tree.counters_mut().note_number(list);
         self.has_loose_numbers |= self.ordinals.are_loose();
     }
 

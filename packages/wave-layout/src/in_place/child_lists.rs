@@ -13,7 +13,7 @@ use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
 use super::blocks::NewContent;
-use crate::box_builder::{build_children, NewChildren};
+use crate::box_builder::{build_children, list_around, number_before_first, NewChildren};
 use crate::box_tree::is_inline_level_box;
 use crate::dirty_nodes::DirtyNodes;
 use crate::style_extract::{FloatSide, PositionKind};
@@ -174,15 +174,6 @@ fn is_hidden(doc: &Document, node: NodeId) -> bool {
     })
 }
 
-/// Whether every later item of the list around `parent` is among its children, so that a gap at
-/// the end changes the number of none.
-fn ends_its_list(doc: &Document, parent: NodeId) -> bool {
-    let reversed = markup5ever::LocalName::from("reversed");
-    doc.element(parent).is_some_and(|element| {
-        element.ns.is_html() && matches!(&*element.local_name, "ol" | "ul" | "menu" | "dir")
-    }) && doc.attr(parent, &reversed).is_none()
-}
-
 impl LayoutEngine {
     /// Build and lay out what changed in lists of children. Returns false if one of them is not a
     /// plain list of blocks. The boxes can be wrong then, and all have to be built again.
@@ -195,7 +186,7 @@ impl LayoutEngine {
         let has_far_rules = [PseudoElement::FirstLetter, PseudoElement::FirstLine]
             .iter()
             .any(|pseudo| doc.may_have_pseudo_rules(pseudo));
-        if has_far_rules || self.boxes.reads_counters() || self.is_full_of_dropped() {
+        if has_far_rules || self.is_full_of_dropped() {
             return false;
         }
         for change in std::mem::take(&mut edits.changes) {
@@ -229,16 +220,25 @@ impl LayoutEngine {
         let block = self.block_of(doc, change.parent)?;
         let gap = edits.gap_at(change.place, |node| self.child_block(block, node))?;
         let (gap, removed) = self.boxes_in_gap(block, gap)?;
+        let list = list_around(doc, change.parent);
+        let own_list = list.filter(|&list| list == change.parent);
+        let number = own_list.and_then(|list| self.number_before(doc, list, gap.before));
+        let goes_on_in = own_list.zip(number);
         let fonts = Some(&text.fonts);
-        let new = build_children(&mut self.boxes, doc, fonts, block, &gap.nodes)?;
+        let new = build_children(&mut self.boxes, doc, fonts, block, &gap.nodes, goes_on_in)?;
         for node in &gap.nodes {
             edits.rebuilt.remove(node);
+        }
+        // Some elements have no box, but still count for others.
+        // One that went is not known by name, so any such element is in the way.
+        let changed = self.boxes.changed_by_boxes(&new.boxes);
+        if new.reads_outside || self.boxes.counters().are_read(changed) {
+            return None;
         }
         if removed.is_empty() && new.boxes.is_empty() {
             return Some(());
         }
         let is_plain = self.are_plain_blocks(&gap, &new)
-            && !self.boxes.reads_counters()
             && !self.boxes.has_ruby()
             && !self.boxes.has_split_inlines()
             && !self.boxes.uses_anchors();
@@ -247,24 +247,46 @@ impl LayoutEngine {
         }
         self.boxes
             .replace_between(block, gap.before, gap.after, &new.boxes);
-        let mut has_items = new.has_loose_items;
-        for &id in &removed {
-            has_items |= self.boxes.drop_box(id);
-        }
+        let dropped = self.boxes.drop_boxes(&removed);
         let is_at_end = gap.after.is_none();
-        let keeps_numbers =
-            is_at_end && !new.has_loose_numbers && ends_its_list(doc, change.parent);
-        if has_items && self.boxes.has_numbers() && !keeps_numbers {
+        let counters = self.boxes.counters();
+        // Items at the end of their list change the number of no other one.
+        // They need the number in front of them if they show their own.
+        let has_items = new.has_loose_items || dropped.has_items;
+        let has_numbers = new.has_loose_numbers || counters.shows_numbers(list);
+        let changes_numbers = has_numbers && !(is_at_end && number.is_some());
+        let changes_others = counters.are_read(dropped.counters)
+            || (has_items && (counters.reads_items() || changes_numbers));
+        if changes_others {
             return None;
         }
+        // Waiting boxes go in front of the first layer after them. That stays the first if there is
+        // one in the box before the gap.
+        let has_layers = dropped.has_layers || self.boxes.may_have_layers(&new.boxes);
+        let is_first = !gap.before.is_some_and(|id| self.boxes.has_layers(id));
         let content = NewContent {
             before: gap.before,
             removed,
             added: new.boxes,
             resized: None,
             is_at_end,
+            changes_layers: has_layers && is_first,
         };
         self.lay_out_block(doc, text, block, content).then_some(())
+    }
+
+    /// The number that new items of a list go on from, if it shows any. Only an item in front of
+    /// the gap has one noted, and other elements there can have items in them.
+    fn number_before(&self, doc: &Document, list: NodeId, before: Option<BoxId>) -> Option<i32> {
+        let counters = self.boxes.counters();
+        if !counters.shows_numbers(Some(list)) {
+            return None;
+        }
+        let first = number_before_first(doc, list)?;
+        let Some(before) = before else {
+            return Some(first);
+        };
+        counters.number_after(self.boxes.get(before)?.node_id?)
     }
 
     /// The box of an element with nothing but blocks in it, if that can be laid out in place. Boxes
@@ -327,15 +349,18 @@ impl LayoutEngine {
     /// Whether the block still is a list of blocks. Without any in it, it would lay out lines, and
     /// that is another kind of layout.
     fn are_plain_blocks(&self, gap: &Gap, new: &NewChildren) -> bool {
-        let is_known = |&id: &BoxId| self.boxes.is_made_of_nodes(id) && self.is_block_in_flow(id);
-        let is_of_element = |id: BoxId| {
+        let is_known = |&id: &BoxId| {
+            self.boxes.is_made_of_nodes(id)
+                && (self.is_block_in_flow(id) || self.is_waiting_box(id))
+        };
+        let is_block_of_element = |id: BoxId| {
             let node = self.boxes.get(id).and_then(|node| node.node_id);
-            node.is_some()
+            node.is_some() && self.is_block_in_flow(id)
         };
         let neighbors = gap.before.into_iter().chain(gap.after);
         let has_block = neighbors
             .chain(new.boxes.iter().copied())
-            .any(is_of_element);
+            .any(is_block_of_element);
         has_block && new.boxes.iter().all(is_known)
     }
 }

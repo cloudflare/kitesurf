@@ -29,6 +29,16 @@ pub enum CounterOp {
     Increment { name: String, delta: i32 },
 }
 
+impl CounterOp {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Reset { name, .. } | Self::Set { name, .. } | Self::Increment { name, .. } => {
+                name
+            }
+        }
+    }
+}
+
 /// Built-in counter style used to format a counter value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CounterStyleKind {
@@ -118,6 +128,9 @@ struct ActiveCounter {
     value: i32,
     depth: usize,
     reversed: bool,
+    /// Whether it is the innermost one of that name wherever these elements are on the page. An
+    /// element around them can have one that takes its place, or that it goes on from.
+    is_own: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -230,6 +243,8 @@ impl CounterResolver {
             if counter.depth > depth || has_outer {
                 self.counters.remove(index);
             } else {
+                let counter = &mut self.counters[index];
+                counter.is_own &= counter.depth < depth;
                 index += 1;
             }
         }
@@ -238,6 +253,12 @@ impl CounterResolver {
     /// Return the innermost value of `name`, or zero when no counter is in scope.
     pub fn value(&self, name: &str) -> i32 {
         self.counter(name).map_or(0, |counter| counter.value)
+    }
+
+    /// Whether the value of `name` would be the same if the elements so far were anywhere else on
+    /// the page.
+    pub(crate) fn is_own(&self, name: &str) -> bool {
+        self.counter(name).is_some_and(|counter| counter.is_own)
     }
 
     /// Return the values of `name` from outermost to innermost scope.
@@ -309,6 +330,7 @@ impl CounterResolver {
             value,
             depth,
             reversed,
+            is_own: true,
         });
     }
 
@@ -343,6 +365,7 @@ impl CounterResolver {
             value,
             depth,
             reversed: false,
+            is_own: false,
         });
     }
 }

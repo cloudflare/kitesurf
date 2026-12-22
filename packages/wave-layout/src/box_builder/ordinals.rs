@@ -8,7 +8,7 @@
 use rustc_hash::FxHashMap;
 use style::selector_parser::PseudoElement;
 use wave_dom::element::ElementData;
-use wave_dom::flat_tree::flat_children;
+use wave_dom::flat_tree::{flat_children, flat_parent};
 use wave_dom::{Document, NodeId};
 
 use super::element_display;
@@ -27,6 +27,7 @@ pub(super) struct ListOrdinals {
     lists: Vec<Scope>,
     /// Numbers of items that are in no list, by parent element.
     loose: FxHashMap<NodeId, i32>,
+    outer: usize, // Lists around the part of the page that is built, if one is known.
 }
 
 impl ListOrdinals {
@@ -36,6 +37,13 @@ impl ListOrdinals {
             value: before_first,
             reversed,
         });
+    }
+
+    /// Go on in a list around the part of the page that is built, from the number of the item in
+    /// front of that.
+    pub(super) fn go_on_in(&mut self, list: NodeId, number: i32) {
+        self.enter_list(list, number, false);
+        self.outer = self.lists.len();
     }
 
     /// Pops only when `node` is the innermost list.
@@ -48,7 +56,14 @@ impl ListOrdinals {
     /// Whether an item here is in no list that is being built. If only a part of the page is built,
     /// it can be in one around that.
     pub(super) fn are_loose(&self) -> bool {
-        self.lists.is_empty()
+        self.lists.len() == self.outer
+    }
+
+    /// The innermost list, and the number that it goes on from.
+    /// Items outside of any list count by their parent, and have none.
+    pub(super) fn list(&self) -> Option<(NodeId, i32)> {
+        let scope = self.lists.last()?;
+        Some((scope.owner, scope.value))
     }
 
     /// Count one item and return its number.
@@ -78,6 +93,13 @@ impl ListOrdinals {
         }
         next
     }
+}
+
+/// The list that counts the items in `node`, which can be that itself. Boxes for a part of the
+/// page have to find it here, because they are built without a look at what is around them.
+pub(crate) fn list_around(doc: &Document, node: NodeId) -> Option<NodeId> {
+    let parent = |&node: &NodeId| flat_parent(doc, node);
+    std::iter::successors(Some(node), parent).find(|&node| doc.element(node).is_some_and(is_list))
 }
 
 pub(super) fn is_list(el: &ElementData) -> bool {
