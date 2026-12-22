@@ -306,7 +306,6 @@ impl<'a> Compiler<'a> {
         };
         binding.global
             && binding.kind.is_lexical()
-            && binding.kind != BindingKind::Const
             && binding.owner == self.cur
             && at < binding.init_pos
     }
@@ -320,11 +319,10 @@ impl<'a> Compiler<'a> {
         let Some(binding) = self.lookup_binding_info(atom) else {
             return Ok(());
         };
-        if !binding.global
-            || !binding.kind.is_lexical()
-            || binding.kind == BindingKind::Const
-            || binding.owner == self.cur
-        {
+        // Modules leave out the positions of their bindings. An import among them cannot be
+        // assigned even before it has a value, so the error has to stay a `TypeError`.
+        let of_module = binding.kind == BindingKind::Const && binding.init_pos == 0;
+        if !binding.global || !binding.kind.is_lexical() || of_module || binding.owner == self.cur {
             return Ok(());
         }
         self.emit_global_check(atom, span)
@@ -751,6 +749,9 @@ impl<'a> Compiler<'a> {
             | super::LValue::Global { immutable, .. } => *immutable,
             _ => super::ImmutableAssign::Mutable,
         };
+        if let super::LValue::Global { atom, .. } = lv {
+            self.emit_global_lexical_tdz_check(*atom, span)?;
+        }
         if immutable == super::ImmutableAssign::Const
             || (immutable == super::ImmutableAssign::FunctionName && self.ctx().strict)
         {
@@ -781,7 +782,6 @@ impl<'a> Compiler<'a> {
             }
             super::LValue::Global { atom, .. } => {
                 let idx = self.chunk_atom_idx(*atom)?;
-                self.emit_global_lexical_tdz_check(*atom, span)?;
                 self.emit_ext(ExtOp::SetGlobalIc, value as u16, idx as u32, span);
             }
             super::LValue::Prop { obj, ic, atom } => match ic {
