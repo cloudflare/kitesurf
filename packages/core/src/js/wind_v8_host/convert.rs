@@ -11,6 +11,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wind::builtins::bigint_ops;
 use wind::host::{HostHandle, HostHooks};
 use wind::value::{ObjectId, StringId, SymbolId, Value};
+use wind::DefaultHost;
 use wind::vm::{Vm, get_element, get_property, set_element};
 
 use super::backend::V8Host;
@@ -493,9 +494,7 @@ fn wind_uint8_to_v8(
 
 pub(crate) fn v8_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value {
     super::handles::drain_pending_proxy_drops(vm, shared);
-    with_nested_host(vm, shared, |vm, host| {
-        v8_to_wind_in(vm, host, shared, value, 0)
-    })
+    v8_to_wind_in(vm, &mut DefaultHost, shared, value, 0)
 }
 
 pub(super) fn v8_to_wind_in(
@@ -552,9 +551,44 @@ pub(super) fn v8_to_wind_in(
 
 pub(crate) fn wind_to_v8(vm: &mut Vm, shared: &SharedRef, value: Value) -> JsValue {
     super::handles::drain_pending_proxy_drops(vm, shared);
+    if let Some(converted) = wind_fast_to_v8(vm, shared, value) {
+        return converted;
+    }
     with_nested_host(vm, shared, |vm, host| {
         wind_to_v8_in(vm, host, shared, value, 0)
     })
+}
+
+// Converts primitives and host objects, which need no bridge host.
+fn wind_fast_to_v8(vm: &mut Vm, shared: &SharedRef, value: Value) -> Option<JsValue> {
+    if value.is_undefined() {
+        return Some(JsValue::UNDEFINED);
+    }
+    if value.is_null() {
+        return Some(JsValue::NULL);
+    }
+    if let Some(flag) = value.as_bool() {
+        return Some(JsValue::from_bool(flag));
+    }
+    if let Some(number) = value.as_f64() {
+        return Some(JsValue::from_f64(number));
+    }
+    if let Some(id) = value.as_string() {
+        return Some(wind_string_to_v8(vm, id));
+    }
+    if let Some(id) = value.as_symbol() {
+        return Some(wind_symbol_to_v8(vm, shared, id));
+    }
+    if let Some(id) = value.as_bigint() {
+        return Some(wind_bigint_to_v8(vm, id));
+    }
+    let id = value.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != wind::heap::ObjectKind::Host {
+        return None;
+    }
+    let raw = header.host_handle().raw();
+    Some(shared.borrow().lookup(raw).unwrap_or(JsValue::UNDEFINED))
 }
 
 pub(super) fn wind_to_v8_in(
@@ -564,37 +598,13 @@ pub(super) fn wind_to_v8_in(
     value: Value,
     depth: u32,
 ) -> JsValue {
-    if value.is_undefined() {
-        return JsValue::UNDEFINED;
-    }
-    if value.is_null() {
-        return JsValue::NULL;
-    }
-    if let Some(flag) = value.as_bool() {
-        return JsValue::from_bool(flag);
-    }
-    if let Some(number) = value.as_f64() {
-        return JsValue::from_f64(number);
-    }
-    if let Some(id) = value.as_string() {
-        return wind_string_to_v8(vm, id);
-    }
-    if let Some(id) = value.as_symbol() {
-        return wind_symbol_to_v8(vm, shared, id);
-    }
-    if let Some(id) = value.as_bigint() {
-        return wind_bigint_to_v8(vm, id);
+    if let Some(converted) = wind_fast_to_v8(vm, shared, value) {
+        return converted;
     }
     let Some(id) = value.as_object() else {
         return JsValue::UNDEFINED;
     };
-    let header = vm.heap.header(id);
-    if header.kind == wind::heap::ObjectKind::Host {
-        let raw = header.host_handle().raw();
-        let stored = shared.borrow().lookup(raw);
-        return stored.unwrap_or(JsValue::UNDEFINED);
-    }
-    let kind = header.kind;
+    let kind = vm.heap.header(id).kind;
     if kind == wind::heap::ObjectKind::Date {
         let ms = f64::from_bits(vm.heap.header(id).payload);
         return js_sys::Date::new(&JsValue::from_f64(ms)).into();
