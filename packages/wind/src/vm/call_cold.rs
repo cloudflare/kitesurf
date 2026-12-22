@@ -265,6 +265,7 @@ pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> Retu
             }
             value = instance;
         }
+        super::call::instance::learn(vm, instance);
     }
     upvalue::close_upvalues(vm, frame.reg_base);
     finish_return(vm, frame_index, frame, value)
@@ -787,7 +788,8 @@ fn construct_closure(
         let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
         instance_header.shape = ShapeId::EMPTY;
         instance_header.proto = proto;
-        let instance_id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
+        let class = super::call::instance::class_for(vm, proto);
+        let instance_id = vm.rooted_alloc_object(class, instance_header);
         Value::from_object(instance_id)
     };
     let base = vm.regs.len();

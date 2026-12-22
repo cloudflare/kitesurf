@@ -4,12 +4,13 @@
 //! In-loop JS call/construct dispatch, native and host calls, and frame teardown.
 mod enter;
 mod forward;
+pub(crate) mod instance;
 mod wide;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, Opcode, decode_op};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
+use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader};
 use crate::host::{HostHandle, HostHooks};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use super::frame::{
@@ -354,7 +355,8 @@ fn push_js_frame(
             let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
             instance_header.shape = ShapeId::EMPTY;
             instance_header.proto = proto;
-            let instance_id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
+            let class = instance::class_for(vm, proto);
+            let instance_id = vm.rooted_alloc_object(class, instance_header);
             vm.regs[new_base] = Value::from_object(instance_id);
         }
         cold_idx = vm.cold_frames.len() as u16;

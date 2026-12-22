@@ -7,7 +7,7 @@
 
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::ChunkFlags;
-use crate::heap::{FLAG_CTOR, ObjHeader, ObjectKind, SlabClass};
+use crate::heap::{FLAG_CTOR, ObjHeader, ObjectKind};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::super::Vm;
@@ -16,7 +16,7 @@ use super::super::dispatch_cold::{Pin, ends_safely};
 use super::super::frame::{
     CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_STRICT, MAX_CALL_DEPTH,
 };
-use super::{fast_prototype, reserve_frame_regs};
+use super::{fast_prototype, instance, reserve_frame_regs};
 
 /// Pushes a plain JS closure frame when the callee needs no cold state.
 #[inline(always)]
@@ -132,7 +132,8 @@ pub(crate) fn push_construct_fast(
     let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
     instance_header.shape = ShapeId::EMPTY;
     instance_header.proto = proto;
-    let instance_id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
+    let class = instance::class_for(vm, proto);
+    let instance_id = vm.rooted_alloc_object(class, instance_header);
     vm.regs[new_base] = Value::from_object(instance_id);
     pin.reload_regs(vm);
     pin.reload_cells(vm);

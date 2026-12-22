@@ -164,6 +164,7 @@ pub(crate) fn write_own_slot(
     let overflow_index = (offset - u16::from(header.inline_cap)) as usize;
     let mut header = header;
     let vec_handle = if header.aux == 0 {
+        super::call::instance::outgrown(vm, id, offset + 1);
         let mut values = Vec::with_capacity(overflow_index + 1);
         values.resize(overflow_index + 1, Value::UNDEFINED);
         let overflow = vm.heap.alloc_overflow(values);

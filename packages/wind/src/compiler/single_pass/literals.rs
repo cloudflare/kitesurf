@@ -163,8 +163,10 @@ impl SinglePass<'_> {
 
     pub(super) fn parse_object_literal(&mut self, span: Span) -> R<Ev> {
         let count = self.count_object_keys();
+        // Code that starts with `{}` usually adds properties next, and without any room each
+        // of those objects would need a second allocation.
         let class: u16 = if count == 0 {
-            0
+            2
         } else if count <= 2 {
             1
         } else if count <= 4 {
