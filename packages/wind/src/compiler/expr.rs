@@ -909,8 +909,8 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let src = self.alloc_temp(span)?;
         self.compile_expr_to(arg, src)?;
-        self.emit_ext(ExtOp::Await, dst as u16, src as u32, span);
         self.free_temps(mark);
+        self.emit_await_op(dst, src, span);
         Ok(())
     }
 

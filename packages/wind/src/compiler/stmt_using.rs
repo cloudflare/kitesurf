@@ -550,7 +550,7 @@ impl<'a> Compiler<'a> {
                 self.emit_jmp_if_true_label(resource.async_hint_reg, keep_result, span);
                 self.emit_undefined(result_reg, span);
                 self.bind_label(keep_result);
-                self.emit_ext(ExtOp::Await, result_reg as u16, result_reg as u32, span);
+                self.emit_await_op(result_reg, result_reg, span);
             } else {
                 self.emit_using_call(*resource, result_reg, span)?;
             }
@@ -700,7 +700,7 @@ impl<'a> Compiler<'a> {
         } else {
             self.compile_expr_to(arg, reg)?;
             if async_gen {
-                self.emit_ext(ExtOp::Await, u16::from(reg), u32::from(reg), span);
+                self.emit_await_op(reg, reg, span);
             }
         }
         self.free_temps(mark);

@@ -238,9 +238,9 @@ fn find_any(vm: &mut Vm, chunk: ChunkId, closure: ObjectId) -> Target {
     })
 }
 
-/// Pushes the frame of a suspended generator, whose registers the caller then has to fill. `None`
+/// Pushes the frame of a suspended function, whose registers the caller then has to fill. `None`
 /// leaves everything as it was, for code that is not loaded or that suspends in another way.
-pub(crate) fn push_generator(vm: &mut Vm, closure: ObjectId, place: Place) -> Option<CallFrame> {
+pub(crate) fn push_suspended(vm: &mut Vm, closure: ObjectId, place: Place) -> Option<CallFrame> {
     let (index, chunk, _) = closure_parts(vm, closure)?;
     let target = find(vm, closure, index, chunk, Entry::RESUMES)?;
     Some(push(vm, &target, place))
@@ -267,6 +267,14 @@ impl Vm {
     pub fn drop_unused_registers(&mut self) {
         let live = self.live_registers().len();
         self.regs.truncate(live);
+    }
+
+    /// Clears the registers of the running function that got no argument. A function that suspends
+    /// takes them all along, and what earlier calls left there would stay alive with it.
+    pub(crate) fn clear_leftovers(&mut self, argc: usize) {
+        let first_free = self.top_reg_base() + 1 + argc;
+        let end = self.register_top();
+        clear(self, first_free, end);
     }
 
     /// Gives the running function the registers up to `end`. Whoever gets arguments there may

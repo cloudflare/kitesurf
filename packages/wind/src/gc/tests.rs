@@ -8,9 +8,9 @@ use super::weak::take_ephemeron_visits;
 use super::{RootScope, collect};
 use crate::heap::{
     ClosureData, FinalizationRegistration, FinalizationRegistryData, Heap, ObjHeader, ObjectKind,
-    PromiseData, PromiseState, Reaction, SlabClass, UpvalueCell, WeakMapData, WeakRefData,
-    PAGE_GRANULES,
+    Phase, PromiseData, Reaction, SlabClass, UpvalueCell, WeakMapData, WeakRefData, PAGE_GRANULES,
 };
+use crate::heap::promise::Reactions;
 use crate::host::{HostHandle, HostHooks, NoopHostHooks};
 use crate::value::{ObjectId, SymbolId, Value};
 
@@ -387,29 +387,35 @@ fn gray_graph_exports_unrooted_cycle_edges_and_host_handles() {
 #[test]
 fn promise_data_values_are_traced() {
     let mut heap = Heap::new();
-    let (promise, reaction, result) = {
+    let (roots, reaction, result) = {
         let mut scope = RootScope::new(&mut heap);
         let reaction = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
         let result = scope.heap_mut().alloc_latin1(b"promise-result");
         scope.root_val(Value::from_string(result));
-        let raw = scope.heap_mut().promises.alloc_raw(PromiseData {
-            state: PromiseState::Fulfilled,
-            result: Value::from_string(result),
-            reactions: smallvec::smallvec![Reaction::Adopt(reaction)],
-            ..PromiseData::default()
+        let mut reactions = Reactions::default();
+        reactions.push(Reaction::Adopt(reaction));
+        let phases = [
+            Phase::Fulfilled(Value::from_string(result)),
+            Phase::Pending(reactions),
+        ];
+        let roots = phases.map(|phase| {
+            let raw = scope.heap_mut().promises.alloc_raw(PromiseData {
+                phase,
+                ..PromiseData::default()
+            });
+            let mut header = ObjHeader::new(ObjectKind::Promise);
+            header.payload = u64::from(raw);
+            Value::from_object(alloc_rooted(&mut scope, SlabClass::Class1, header))
         });
-        let mut header = ObjHeader::new(ObjectKind::Promise);
-        header.payload = u64::from(raw);
-        let promise = alloc_rooted(&mut scope, SlabClass::Class1, header);
-        (promise, reaction, result)
+        (roots, reaction, result)
     };
     let mut hooks = NoopHostHooks;
-    collect(&mut heap, &[Value::from_object(promise)], &mut hooks);
+    collect(&mut heap, &roots, &mut hooks);
     assert!(heap.strings.get(result).is_some());
     assert!(heap.is_live(reaction));
     let stats = collect(&mut heap, &[], &mut hooks);
     assert!(stats.strings_freed >= 1);
-    assert!(stats.objects_freed >= 2);
+    assert!(stats.objects_freed >= 3);
 }
 
 #[test]

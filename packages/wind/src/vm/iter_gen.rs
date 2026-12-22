@@ -399,11 +399,7 @@ fn run_prologue_frame_inner(
     let frames_len = vm.frames.len();
     let handles_len = vm.handle_stack.len();
     crate::vm::call::push_invoke_frame(vm, closure, chunk, this, args)?;
-    // The generator takes over all registers of this frame. What earlier calls left in them
-    // would then stay alive for as long as the generator does.
-    let first_free = vm.top_reg_base() + 1 + args.len();
-    let end = vm.register_top();
-    vm.regs[first_free..end].fill(Value::UNDEFINED);
+    vm.clear_leftovers(args.len());
     let cold_idx = vm.cold_frames.len() as u16;
     let mut cold = CallFrameCold::new();
     cold.dynamic_env = Some(gen_id);

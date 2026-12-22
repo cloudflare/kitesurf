@@ -292,9 +292,11 @@ fn verify_ext(
         | ExtOp::TypeOf
         | ExtOp::ToObject
         | ExtOp::ToPropertyKey
-        | ExtOp::SetHomeObject
-        | ExtOp::Await => {
+        | ExtOp::SetHomeObject => {
             check_reg2(arg0 as u8, b0, max)?;
+        }
+        ExtOp::Await => {
+            check_reg3(arg0 as u8, b0, b1.saturating_sub(1), max)?;
         }
         ExtOp::Yield | ExtOp::YieldStar => {
             check_reg2(arg0 as u8, b0, max)?;
