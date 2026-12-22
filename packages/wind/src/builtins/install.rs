@@ -108,7 +108,7 @@ fn sync_global_object_properties(vm: &mut Vm) {
         .iter()
         .filter_map(|binding| {
             let name = vm.atoms.resolve(binding.atom)?;
-            if name.starts_with("__ks_") {
+            if name.starts_with("__ks") {
                 return None;
             }
             let flags = if matches!(name, "undefined" | "NaN" | "Infinity") {
@@ -129,10 +129,12 @@ pub fn install_bootstrap_realm(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
 ) -> Result<Intrinsics, JsError> {
+    vm.installing_builtins = true;
     let intrinsics = super::bootstrap::install(vm, host)?;
     let mut intrinsics = install_all(vm, host, intrinsics);
     crate::vm::install_host_classes(vm, host, &mut intrinsics);
     vm.chunks.mark_builtins();
+    vm.installing_builtins = false;
     Ok(intrinsics)
 }
 
@@ -271,6 +273,51 @@ mod tests {
         let mut engine = Engine::new().expect("engine");
         let error = engine.eval_value("eval('1 +')").expect_err("syntax error");
         assert_eq!(error.kind, ErrorKind::SyntaxError);
+    }
+
+    #[test]
+    fn hidden_engine_globals_are_not_page_visible() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "Object.getOwnPropertyNames(globalThis).filter(function(k){return k.indexOf('__ks')===0}).length",
+                "0",
+            ),
+            (
+                "['__ks_generator_function_impl','__ks_async_generator_function_impl','__ks_set_iterator_ctor','__ksGeneratorProto','__ksGeneratorNext','__ksGeneratorReturn','__ksGeneratorThrow','__ks_try_call','__ks_try_get','__ks_async_gen_proto','__ks_async_from_sync_proto','__ks_async_gen_wrap','__ks_async_fn_run','__ks_async_return_sentinel','__ks_arguments_thrower','__ks_intl_collator','__ks_intl_number_format','__ks_iter_impl_map','__ks_promise_report','__ks_array_from_async_impl'].map(function(n){return typeof globalThis[n]}).join('|')",
+                "undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined",
+            ),
+            (
+                "(function(){var n=['__ks_try_call','__ksGeneratorProto','__ks_generator_function_impl','__ks_async_gen_proto','__ks_arguments_thrower','__ks_promise_report','__ks_iter_impl_map'];var out=[];for(var i=0;i<n.length;i++){out.push(eval('typeof '+n[i]))}return out.join('|')})()",
+                "undefined|undefined|undefined|undefined|undefined|undefined|undefined",
+            ),
+            (
+                "(function(){try{__ks_try_call;return 'none'}catch(e){return e.name}})()",
+                "ReferenceError",
+            ),
+            (
+                "(function(){try{(function(){'use strict';__ks_try_call=1})();return 'none'}catch(e){return e.name}})()",
+                "ReferenceError",
+            ),
+            (
+                "(function(){function* g(){yield 1;yield 2}var it=g(),out=[],s;while(!(s=it.next()).done)out.push(s.value);return out.join(',')+'|'+[...g()].join(',')+'|'+it.next().done})()",
+                "1,2|1,2|true",
+            ),
+            (
+                "(function(){var GF=Object.getPrototypeOf(function*(){}).constructor;return [new GF('a','yield a') instanceof GF, [...new GF('','yield 5')()].join(',')].join('|')})()",
+                "true|5",
+            ),
+            (
+                "(function(){return [Iterator.from([1,2,3]).map(function(x){return x*2}).toArray().join(','),typeof Promise.resolve(1).then].join('|')})()",
+                "2,4,6|function",
+            ),
+            (
+                "(function(){return [(1234567).toLocaleString('en-US'),'a'.localeCompare('b')<0,typeof new Proxy({},{}).x].join('|')})()",
+                "1,234,567|true|undefined",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
     }
 
     #[test]

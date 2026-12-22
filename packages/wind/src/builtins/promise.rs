@@ -704,8 +704,11 @@ mod tests {
     pub(super) fn make_realm() -> Realm {
         let mut realm = Realm::new().expect("realm");
         let mut vm = std::mem::take(&mut realm.vm);
+        vm.installing_builtins = true;
         crate::builtins::generator::install_iterator_builtins(&mut vm);
         install_promise_builtins(&mut vm);
+        vm.chunks.mark_builtins();
+        vm.installing_builtins = false;
         realm.vm = vm;
         realm
     }
@@ -933,12 +936,20 @@ mod tests {
     fn standalone_microtask_queue_is_fifo_and_bounded() {
         let mut realm = make_realm();
         let mut host = RecordingHost::default();
+        let report_atom = realm.vm.atoms.intern("__ks_promise_report");
+        let report = realm
+            .vm
+            .global_binding(report_atom)
+            .expect("report helper")
+            .value;
+        let alias_atom = realm.vm.atoms.intern("testReportPromise");
+        realm.vm.declare_global(alias_atom, report, true);
         let setup = r#"
             var seq = [];
             var fns = [
               function() { seq.push(1); },
               function() { seq.push(2); },
-              function() { seq.push(3); __ks_promise_report(Promise.resolve(3), true); }
+              function() { seq.push(3); testReportPromise(Promise.resolve(3), true); }
             ];
             "ok";
         "#;

@@ -259,7 +259,7 @@ pub fn install_agent(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), Js
     install_native(vm, "__ks_shared_push", shared_push_native);
     install_native(vm, "__ks_shared_wait", shared_wait_native);
     install_native(vm, "__ks_shared_notify", shared_notify_native);
-    vm.eval_source(AGENT_SETUP_SCRIPT, host)?;
+    vm.with_harness_globals(|vm| vm.eval_source(AGENT_SETUP_SCRIPT, host))?;
     Ok(())
 }
 
@@ -359,7 +359,7 @@ fn run_agent_thread(shared: Arc<AgentShared>, receiver: Receiver<BroadcastMsg>, 
     }
     let has_callback = realm
         .vm
-        .eval_source("typeof __ks_agent_cb === 'function'", &mut host)
+        .with_harness_globals(|vm| vm.eval_source("typeof __ks_agent_cb === 'function'", &mut host))
         .ok()
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
@@ -371,7 +371,11 @@ fn run_agent_thread(shared: Arc<AgentShared>, receiver: Receiver<BroadcastMsg>, 
             break;
         };
         let code = format!("__ks_agent_receive({}, {})", message.sid, message.len);
-        if realm.vm.eval_source(&code, &mut host).is_err() {
+        if realm
+            .vm
+            .with_harness_globals(|vm| vm.eval_source(&code, &mut host))
+            .is_err()
+        {
             break;
         }
         if shared

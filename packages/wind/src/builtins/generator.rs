@@ -246,7 +246,10 @@ mod tests {
     fn make_realm() -> Realm {
         let mut realm = Realm::new().expect("realm");
         let mut vm = std::mem::take(&mut realm.vm);
+        vm.installing_builtins = true;
         install_iterator_builtins(&mut vm);
+        vm.chunks.mark_builtins();
+        vm.installing_builtins = false;
         realm.vm = vm;
         realm
     }
@@ -458,7 +461,7 @@ mod tests {
             Object.getPrototypeOf(p);
             Object.getPrototypeOf(fp);
             function* g() {}
-            var isGenProto = Object.getPrototypeOf(g.prototype) === Object.getPrototypeOf(g().constructor.prototype);
+            var isGenProto = Object.getPrototypeOf(g.prototype) === g().constructor.prototype;
             [log.join(","), isGenProto, typeof __ks_is_proxy].join("|");
         "#;
         assert_eq!(

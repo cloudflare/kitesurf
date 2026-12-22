@@ -147,7 +147,9 @@ pub(crate) fn lookup_global(
             GlobalLookup::Value(value)
         });
     }
-    if let Some(binding) = vm.global_binding(atom) {
+    if (!vm.is_hidden_global_atom(atom) || vm.hidden_globals_allowed())
+        && let Some(binding) = vm.global_binding(atom)
+    {
         vm.remember_global(atom);
         return Ok(if binding.defined {
             GlobalLookup::Value(binding.value)
@@ -244,6 +246,12 @@ pub(crate) fn declare_global_var(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom
             return Err(JsError::new(ErrorKind::TypeError, "cannot declare restricted global property"));
         }
     }
+    if vm.is_hidden_global_atom(atom) && vm.hidden_globals_allowed() {
+        if vm.global_binding(atom).is_none_or(|b| !b.defined) {
+            vm.declare_hidden(atom, Value::UNDEFINED);
+        }
+        return Ok(());
+    }
     if vm.global_binding(atom).is_some_and(|b| b.defined) { return Ok(()); }
     let mut value = Value::UNDEFINED;
     if let Some(global) = vm.global_object {
@@ -275,21 +283,27 @@ pub(crate) fn declare_global_var(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom
 pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom, value: Value, strict: bool) -> Result<bool, JsError> {
     if let Some((scope, _)) = ephemeral_binding(vm, atom) { return Ok(scope_set(vm, scope, atom, value)); }
     if is_lexical_global(vm, atom) { vm.declare_global(atom, value, true); return Ok(true); }
-    let has_binding = vm.global_binding(atom).is_some();
+    if vm.is_hidden_global_atom(atom) && vm.hidden_globals_allowed() {
+        vm.declare_hidden(atom, value);
+        return Ok(true);
+    }
+    let page_hidden = vm.is_hidden_global_atom(atom);
+    let has_binding = vm.global_binding(atom).is_some() && !page_hidden;
     let Some(global) = vm.global_object else {
         if strict && !has_binding { return Err(not_defined_error(vm, atom)); }
-        vm.declare_global(atom, value, true);
+        if !page_hidden { vm.declare_global(atom, value, true); }
         return Ok(true);
     };
     let target = Value::from_object(global);
     let has_property = property_cold::has_property_full(vm, host, target, atom)?;
     if strict && !has_binding && !has_property { return Err(not_defined_error(vm, atom)); }
     let written = property::set_property(vm, host, target, atom, value, strict)?;
-    if written { vm.declare_global(atom, value, true); }
+    if written && !page_hidden { vm.declare_global(atom, value, true); }
     Ok(written)
 }
 #[rustfmt::skip]
 pub(crate) fn sync_global_write(vm: &mut Vm, atom: Atom, value: Value) {
+    if vm.is_hidden_global_atom(atom) && !vm.hidden_globals_allowed() { return; }
     if !is_lexical_global(vm, atom) { vm.declare_global(atom, value, true); }
 }
 #[rustfmt::skip]

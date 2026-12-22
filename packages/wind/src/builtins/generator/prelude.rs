@@ -707,7 +707,15 @@ var __ks_async_func_proto;
   originalDefineProperty(asyncGenFuncProto, Symbol.toStringTag, {value: "AsyncGeneratorFunction", writable: false, enumerable: false, configurable: true});
   originalDefineProperty(asyncGenProto, "constructor", {value: asyncGenFuncProto, writable: false, enumerable: false, configurable: true});
   var asyncFuncProto = Object.create(Function.prototype);
-  function AsyncFunction() { return buildDynamicGeneratorFunction(3, arguments); }
+  function AsyncFunction() {
+    var target = new.target;
+    var proto = undefined;
+    if (target !== undefined) {
+      var candidate = target.prototype;
+      proto = isObject(candidate) ? candidate : realmRecordFor(target).asyncFuncProto;
+    }
+    return buildDynamicGeneratorFunction(3, arguments, proto);
+  }
   meta(AsyncFunction, "AsyncFunction", 1);
   originalSetPrototypeOf(AsyncFunction, Function);
   originalDefineProperty(AsyncFunction, "prototype", {value: asyncFuncProto, writable: false, enumerable: false, configurable: false});
@@ -818,7 +826,7 @@ var __ks_async_func_proto;
       }
     });
   }
-  function buildDynamicGeneratorFunction(kind, args) {
+  function buildDynamicGeneratorFunction(kind, args, protoOverride) {
     var body = "";
     var params = "";
     var count = args.length;
@@ -830,7 +838,7 @@ var __ks_async_func_proto;
     }
     var prefix = kind === 3 ? "(async function(" : kind === 2 ? "(async function*(" : "(function*(";
     var fn = globalEval(prefix + params + "){" + body + "\n})");
-    var genFuncProto = kind === 2 ? currentRecord.asyncGenFuncProto : kind === 1 ? currentRecord.generatorFuncProto : currentRecord.asyncFuncProto;
+    var genFuncProto = protoOverride !== undefined ? protoOverride : kind === 2 ? currentRecord.asyncGenFuncProto : kind === 1 ? currentRecord.generatorFuncProto : currentRecord.asyncFuncProto;
     var genProto = kind === 2 ? currentRecord.asyncGenProto : kind === 1 ? currentRecord.generatorProto : null;
     originalSetPrototypeOf(fn, genFuncProto);
     if (kind !== 3 && isObject(fn.prototype)) { originalSetPrototypeOf(fn.prototype, genProto); }

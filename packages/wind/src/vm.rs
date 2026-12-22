@@ -238,6 +238,9 @@ pub struct Vm {
     pub global_object: Option<ObjectId>,
     pub globals: Vec<GlobalBinding>,
     pub global_index: FxHashMap<Atom, u32>,
+    /// Engine-internal globals (`__ks*`) are kept out of the global object and page lookup.
+    pub(crate) hidden_globals: FxHashMap<Atom, Value>,
+    pub(crate) installing_builtins: bool,
     /// Mangled module binding atom -> (namespace global atom, export atom).
     pub live_globals: FxHashMap<Atom, (Atom, Atom)>,
     global_cache: global_cache::GlobalCache,
@@ -292,6 +295,8 @@ impl Vm {
             global_object: None,
             globals: Vec::new(),
             global_index: FxHashMap::default(),
+            hidden_globals: FxHashMap::default(),
+            installing_builtins: false,
             live_globals: FxHashMap::default(),
             global_cache: global_cache::GlobalCache::default(),
             open_upvals: Vec::new(),
@@ -499,6 +504,9 @@ impl Vm {
         for binding in &self.globals {
             visit(binding.value);
         }
+        for &value in self.hidden_globals.values() {
+            visit(value);
+        }
         for &value in self.native_objects.iter().chain(&self.microtasks) {
             visit(value);
         }
@@ -557,6 +565,10 @@ impl Vm {
 
     /// Creates or updates a global binding.
     pub fn declare_global(&mut self, atom: Atom, value: Value, defined: bool) {
+        if self.is_hidden_global_atom(atom) {
+            self.hidden_globals.insert(atom, value);
+            return;
+        }
         if let Some(&slot) = self.global_index.get(&atom) {
             let binding = &mut self.globals[slot as usize];
             binding.value = value;
@@ -574,18 +586,53 @@ impl Vm {
 
     /// Looks up a global binding by atom.
     pub fn global_binding(&self, atom: Atom) -> Option<GlobalBinding> {
-        let slot = *self.global_index.get(&atom)? as usize;
-        self.globals.get(slot).copied()
+        if let Some(&slot) = self.global_index.get(&atom)
+            && let Some(binding) = self.globals.get(slot as usize)
+        {
+            return Some(*binding);
+        }
+        self.hidden_globals.get(&atom).map(|&value| GlobalBinding {
+            atom,
+            value,
+            defined: true,
+        })
     }
 
     /// Removes a temporary bootstrap global binding.
     pub(crate) fn remove_global(&mut self, atom: Atom) {
+        self.hidden_globals.remove(&atom);
         if let Some(slot) = self.global_index.remove(&atom)
             && let Some(binding) = self.globals.get_mut(slot as usize)
         {
             binding.value = Value::UNDEFINED;
             binding.defined = false;
         }
+    }
+
+    pub(crate) fn is_hidden_global_atom(&self, atom: Atom) -> bool {
+        self.atoms
+            .resolve(atom)
+            .is_some_and(|name| name.starts_with("__ks"))
+    }
+
+    pub(crate) fn hidden_globals_allowed(&self) -> bool {
+        self.installing_builtins
+            || self
+                .frames
+                .last()
+                .is_some_and(|frame| self.chunks.is_builtin(frame.chunk))
+    }
+
+    pub(crate) fn declare_hidden(&mut self, atom: Atom, value: Value) {
+        self.hidden_globals.insert(atom, value);
+    }
+
+    /// Replaces the hidden engine globals and returns the previous map.
+    pub fn replace_hidden_globals(
+        &mut self,
+        hidden: FxHashMap<Atom, Value>,
+    ) -> FxHashMap<Atom, Value> {
+        std::mem::replace(&mut self.hidden_globals, hidden)
     }
 
     /// Parses, compiles, and executes a script source string.
@@ -595,6 +642,15 @@ impl Vm {
         host: &mut dyn HostHooks<Vm>,
     ) -> Result<Value, JsError> {
         self.eval_source_named(host, src, None)
+    }
+
+    /// Runs harness setup with hidden engine globals visible, then marks its chunks as engine code.
+    pub fn with_harness_globals<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
+        self.installing_builtins = true;
+        let result = f(self);
+        self.chunks.mark_builtins();
+        self.installing_builtins = false;
+        result
     }
 
     /// Parses, compiles, and executes a script with an optional source URL.

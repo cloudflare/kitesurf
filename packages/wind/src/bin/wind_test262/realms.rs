@@ -225,11 +225,11 @@ fn bytes_module_source(bytes: &[u8]) -> String {
 }
 
 #[rustfmt::skip]
-struct RealmState { intrinsics: Intrinsics, globals: Vec<GlobalBinding>, global_index: FxHashMap<Atom, u32>, global_object: Option<ObjectId> }
+struct RealmState { intrinsics: Intrinsics, globals: Vec<GlobalBinding>, global_index: FxHashMap<Atom, u32>, global_object: Option<ObjectId>, hidden_globals: FxHashMap<Atom, Value> }
 #[rustfmt::skip]
 impl RealmState {
-    fn empty() -> Self { Self { intrinsics: Intrinsics::default(), globals: Vec::new(), global_index: FxHashMap::default(), global_object: None } }
-    fn binding(&self, atom: Atom) -> Option<GlobalBinding> { self.global_index.get(&atom).and_then(|slot| self.globals.get(*slot as usize).copied()) }
+    fn empty() -> Self { Self { intrinsics: Intrinsics::default(), globals: Vec::new(), global_index: FxHashMap::default(), global_object: None, hidden_globals: FxHashMap::default() } }
+    fn binding(&self, atom: Atom) -> Option<GlobalBinding> { self.global_index.get(&atom).and_then(|slot| self.globals.get(*slot as usize).copied()).or_else(|| self.hidden_globals.get(&atom).map(|&value| GlobalBinding { atom, value, defined: true })) }
     fn declare(&mut self, atom: Atom, value: Value) { if let Some(&slot) = self.global_index.get(&atom) { let b = &mut self.globals[slot as usize]; b.value = value; b.defined = true; return; } self.globals.push(GlobalBinding { atom, value, defined: true }); self.global_index.insert(atom, (self.globals.len() - 1) as u32); }
 }
 #[rustfmt::skip]
@@ -241,11 +241,11 @@ struct RealmTable { realms: Vec<RealmState>, active: usize, thrower: Option<Valu
 thread_local! { static REALMS: RefCell<RealmTable> = const { RefCell::new(RealmTable { realms: Vec::new(), active: 0, thrower: None, factory: None, own_keys: None, define_prop: None, set_proto: None, reflect_construct: None, wrappers: Vec::new() }) }; }
 
 #[rustfmt::skip]
-fn take_vm_realm(vm: &mut Vm) -> RealmState { RealmState { intrinsics: vm.intrinsics, globals: std::mem::take(&mut vm.globals), global_index: std::mem::take(&mut vm.global_index), global_object: vm.global_object.take() } }
+fn take_vm_realm(vm: &mut Vm) -> RealmState { RealmState { intrinsics: vm.intrinsics, globals: std::mem::take(&mut vm.globals), global_index: std::mem::take(&mut vm.global_index), global_object: vm.global_object.take(), hidden_globals: vm.replace_hidden_globals(FxHashMap::default()) } }
 #[rustfmt::skip]
-fn install_realm(vm: &mut Vm, state: RealmState) { vm.intrinsics = state.intrinsics; vm.globals = state.globals; vm.global_index = state.global_index; vm.global_object = state.global_object; }
+fn install_realm(vm: &mut Vm, state: RealmState) { vm.intrinsics = state.intrinsics; vm.globals = state.globals; vm.global_index = state.global_index; vm.global_object = state.global_object; let _ = vm.replace_hidden_globals(state.hidden_globals); }
 #[rustfmt::skip]
-fn root_realm(vm: &mut Vm, state: &RealmState) { for b in &state.globals { vm.native_objects.push(b.value); } if let Some(g) = state.global_object { vm.native_objects.push(Value::from_object(g)); } }
+fn root_realm(vm: &mut Vm, state: &RealmState) { for b in &state.globals { vm.native_objects.push(b.value); } if let Some(g) = state.global_object { vm.native_objects.push(Value::from_object(g)); } for &value in state.hidden_globals.values() { vm.native_objects.push(value); } }
 #[rustfmt::skip]
 fn active_realm() -> usize { REALMS.with(|c| c.borrow().active) }
 #[rustfmt::skip]
@@ -467,7 +467,7 @@ fn create_realm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<usize, JsEr
     let id = REALMS.with(|c| { let mut t = c.borrow_mut(); let id = t.realms.len(); t.realms.push(state); id });
     install_realm(vm, saved);
     let previous = switch_to(vm, id);
-    let setup = (|| -> Result<(), JsError> { install_native(vm, "__ks_wrap_value", wrap_value_native); eval_script_value(vm, host, TRAVERSE_SCRIPT)?; sync_global_bindings(vm, host, id) })();
+    let setup = (|| -> Result<(), JsError> { install_native(vm, "__ks_wrap_value", wrap_value_native); vm.with_harness_globals(|vm| eval_script_value(vm, host, TRAVERSE_SCRIPT))?; sync_global_bindings(vm, host, id) })();
     restore_realm(vm, previous); setup?; Ok(id)
 }
 #[rustfmt::skip]
@@ -541,6 +541,9 @@ fn cross_construct_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Valu
     let proto_atom = vm.atoms.intern("prototype"); let proto = get_property(vm, host, new_target, proto_atom)?;
     let proto_id = if let Some(id) = proto.as_object() { Some(id) } else {
         let name_atom = vm.atoms.intern("name"); let name_value = get_property(vm, host, target, name_atom)?; let name = value_text(vm, name_value).unwrap_or_default();
+        let hidden_name = match name.as_str() { "AsyncFunction" => Some("__ks_async_func_proto"), "GeneratorFunction" => Some("__ks_generator_func_proto"), "AsyncGeneratorFunction" => Some("__ks_async_gen_func_proto"), _ => None };
+        let hidden_proto = hidden_name.and_then(|text| { let atom = vm.atoms.intern(text); realm_binding(vm, rid, atom) }).filter(|b| b.defined).and_then(|b| b.value.as_object());
+        if hidden_proto.is_some() { hidden_proto } else {
         let ctor_atom = vm.atoms.intern(&name);
         let mut ctor = realm_binding(vm, rid, ctor_atom).filter(|b| b.defined).map(|b| b.value);
         let intl_atom = vm.atoms.intern("Intl"); let namespace_atom = vm.atoms.intern(&name);
@@ -550,9 +553,15 @@ fn cross_construct_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Valu
         if ctor.is_none() { let object_atom = vm.atoms.intern("Object"); ctor = realm_binding(vm, rid, object_atom).filter(|b| b.defined).map(|b| b.value); }
         let proto_atom = vm.atoms.intern("prototype");
         match ctor { Some(ctor) => get_property(vm, host, ctor, proto_atom)?.as_object(), None => None }
+        }
     };
     let helper = REALMS.with(|c| c.borrow().reflect_construct);
-    let effective_new_target = if proto.is_object() { new_target } else { target };
+    let is_async_function = if proto.is_object() { false } else {
+        let name_atom = vm.atoms.intern("name");
+        let name_value = get_property(vm, host, target, name_atom)?;
+        value_text(vm, name_value).as_deref() == Some("AsyncFunction")
+    };
+    let effective_new_target = if proto.is_object() || is_async_function { new_target } else { target };
     let result = call_helper(vm, host, helper, &[target, call_args, effective_new_target])?;
     if let Some(proto_id) = proto_id { set_value_proto(vm, result, proto_id); }
     Ok(result)
@@ -701,7 +710,7 @@ pub fn install_host(
     install_native(vm, "__ks_set_realm_globalThis", set_realm_global_native);
     install_native(vm, "__ks_function_realm", function_realm_native);
     install_native(vm, "__ks_cross_construct", cross_construct_native);
-    vm.eval_source(SETUP_SCRIPT, host)?;
+    vm.with_harness_globals(|vm| vm.eval_source(SETUP_SCRIPT, host))?;
     let promise_atom = vm.atoms.intern("Promise");
     if let Some(binding) = vm.global_binding(promise_atom) {
         crate::agent::set_original_promise(binding.value);
