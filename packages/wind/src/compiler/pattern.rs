@@ -10,11 +10,13 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, PendingHandler};
 use crate::compiler::expr::super_ops::ExcludedKey;
-use crate::compiler::expr::{compound_binary, unwrap_paren};
+use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::{BindingKind, Resolved};
 use crate::parser::PError as JsError;
 use crate::error::Span;
 use crate::parser::ast::*;
+
+mod assign;
 
 #[derive(Clone, Copy)]
 pub(super) struct IterState {
@@ -616,175 +618,6 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         }
         Ok(Some(reg))
-    }
-
-    pub(crate) fn emit_assign(
-        &mut self,
-        dst: u8,
-        op: AssignOp,
-        target: ExprId,
-        value: ExprId,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let raw_target = target;
-        let inferred = match self.arena.expr(raw_target).kind {
-            ExprKind::Identifier(atom) => Some(atom),
-            _ => None,
-        };
-        let target = unwrap_paren(self.arena, target);
-        if self.call_target_throws(target, span)? {
-            return Ok(());
-        }
-        if let ExprKind::Member {
-            object, property, ..
-        } = self.arena.expr(target).kind
-            && matches!(self.arena.expr(object).kind, ExprKind::Super)
-        {
-            return self.emit_super_assign(dst, op, property, value, span);
-        }
-        if matches!(
-            self.arena.expr(target).kind,
-            ExprKind::Array { .. } | ExprKind::Object { .. }
-        ) {
-            let mark = self.temp_mark();
-            let tmp = self.alloc_temp(span)?;
-            self.compile_expr_to(value, tmp)?;
-            let result = self.assign_destructure_expr(target, tmp, span);
-            if result.is_ok() {
-                self.emit_mov(dst, tmp, span);
-            }
-            self.free_temps(mark);
-            return result;
-        }
-        if op == AssignOp::Assign {
-            return self.emit_plain_assign(dst, target, value, inferred, span);
-        }
-        if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) {
-            return self.emit_logical_assign(dst, op, raw_target, value, span);
-        }
-        let binary = compound_binary(op).ok_or_else(|| {
-            JsError::new(
-                crate::error::ErrorKind::InternalError,
-                "unsupported compound assignment",
-            )
-        })?;
-        if let Some(reg) = self.writable_local(target)? {
-            if let Some(imm) = self.add_imm(binary, value) {
-                self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
-                self.emit_mov(dst, reg, span);
-                return Ok(());
-            }
-            self.compile_local_compound((target, reg), binary, value, span)?;
-            self.emit_mov(dst, reg, span);
-            return Ok(());
-        }
-        let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span, false)?;
-        let old = self.alloc_temp(span)?;
-        self.load_lvalue(&lv, old, span)?;
-        let right = self.operand_reg(value)?.0;
-        let new_reg = self.alloc_temp(span)?;
-        self.emit_binary_regs(new_reg, binary, old, right, span);
-        self.store_lvalue(&lv, new_reg, span)?;
-        self.emit_mov(dst, new_reg, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    pub(crate) fn emit_discard_assign(
-        &mut self,
-        target: ExprId,
-        op: AssignOp,
-        value: ExprId,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let raw_target = target;
-        let target = unwrap_paren(self.arena, target);
-        if self.call_target_throws(target, span)? {
-            return Ok(());
-        }
-        if let ExprKind::Member {
-            object, property, ..
-        } = self.arena.expr(target).kind
-            && matches!(self.arena.expr(object).kind, ExprKind::Super)
-        {
-            let mark = self.temp_mark();
-            let tmp = self.alloc_temp(span)?;
-            let result = self.emit_super_assign(tmp, op, property, value, span);
-            self.free_temps(mark);
-            return result;
-        }
-        if matches!(
-            self.arena.expr(target).kind,
-            ExprKind::Array { .. } | ExprKind::Object { .. }
-        ) {
-            let mark = self.temp_mark();
-            let tmp = self.alloc_temp(span)?;
-            self.compile_expr_to(value, tmp)?;
-            let result = self.assign_destructure_expr(target, tmp, span);
-            self.free_temps(mark);
-            return result;
-        }
-        if let ExprKind::Identifier(atom) = self.arena.expr(target).kind
-            && let Some(reg) = self.writable_local(target)?
-        {
-            if op == AssignOp::Assign {
-                let name = (matches!(self.arena.expr(raw_target).kind, ExprKind::Identifier(_))
-                    && self.is_anonymous_function_definition(value))
-                .then_some(atom);
-                return self.compile_local_store(value, reg, name, span);
-            }
-            if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) {
-                let mark = self.temp_mark();
-                let tmp = self.alloc_temp(span)?;
-                let result = self.emit_logical_assign(tmp, op, raw_target, value, span);
-                self.free_temps(mark);
-                return result;
-            }
-            if let Some(binary) = compound_binary(op) {
-                if let Some(imm) = self.add_imm(binary, value) {
-                    self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
-                    return Ok(());
-                }
-                return self.compile_local_compound((target, reg), binary, value, span);
-            }
-        }
-        if op == AssignOp::Assign && matches!(self.arena.expr(target).kind, ExprKind::Identifier(_))
-        {
-            let inferred = match self.arena.expr(raw_target).kind {
-                ExprKind::Identifier(atom) => Some(atom),
-                _ => None,
-            };
-            let mark = self.temp_mark();
-            let tmp = self.alloc_temp(span)?;
-            let result = self.emit_plain_assign(tmp, target, value, inferred, span);
-            self.free_temps(mark);
-            return result;
-        }
-        if op == AssignOp::Assign {
-            let mark = self.temp_mark();
-            let inert = self.is_inert(value)?;
-            let lv = self.prepare_lvalue(target, span, inert)?;
-            let result = match self.try_direct_local(value)? {
-                Some(reg) => self.store_lvalue(&lv, reg, span),
-                None => {
-                    let tmp = self.alloc_temp(span)?;
-                    let compiled = self.compile_expr_to(value, tmp);
-                    if compiled.is_ok() {
-                        self.store_lvalue(&lv, tmp, span)
-                    } else {
-                        compiled
-                    }
-                }
-            };
-            self.free_temps(mark);
-            return result;
-        }
-        let mark = self.temp_mark();
-        let dst = self.alloc_temp(span)?;
-        let result = self.emit_assign(dst, op, raw_target, value, span);
-        self.free_temps(mark);
-        result
     }
 
     fn assign_local(
