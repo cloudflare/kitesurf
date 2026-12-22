@@ -185,7 +185,7 @@ const SHARED: readonly Shared[] = [
     "value",
   ),
   share(HTMLFieldSetElement, "disabled", "elements", "form", "name", "type"),
-  share(HTMLFormElement, "elements", "encoding", "length"),
+  share(HTMLFormElement, "elements", "encoding", "length", "namedItem"),
   share(
     HTMLInputElement,
     "autocomplete",

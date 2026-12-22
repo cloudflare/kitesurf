@@ -7,7 +7,7 @@
 import type { WebIdlRuntimeInterface } from "./idl/model.js";
 import { WEBIDL_RUNTIME } from "./idl/runtime.generated.js";
 import { notSupported } from "./constants.js";
-import { detachedDocuments, hasParsedHandle } from "./registries.js";
+import { detachedDocuments, formBehindProxy, hasParsedHandle } from "./registries.js";
 
 // A class or interface object: a constructor, so its prototype is an object.
 type InterfaceObject = Function & { readonly prototype: object };
@@ -65,7 +65,7 @@ function makeBrandCheck(proto: object, duck: boolean | undefined): BrandCheck {
 // A node of a parsed document answers with its own member. The page's would look its id up in the
 // page, where another node has it, and a sanitizer calls members of Element.prototype like that.
 function parsedOperation(receiver: object, name: string): Function {
-  const member: unknown = Reflect.get(receiver, name);
+  const member: unknown = Reflect.get(formBehindProxy(receiver), name, receiver);
   if (typeof member !== "function") throw notSupported(`${name} on a node of a parsed document`);
   return member;
 }
@@ -91,7 +91,7 @@ export function shareMember(source: object, name: string, target: object): void 
 
 function setParsedMember(receiver: object, name: string, value: unknown): void {
   if (!(name in receiver)) throw notSupported(`${name} on a node of a parsed document`);
-  Reflect.set(receiver, name, value);
+  Reflect.set(formBehindProxy(receiver), name, value, receiver);
 }
 
 const ANY_RECEIVER: BrandCheck = { own: () => true, other: isNodeLike };
@@ -157,7 +157,8 @@ function brandWrapAccessor(
       if (check.own(this)) return fn.call(this, v);
       if (!check.other(this)) throw new TypeError("Illegal invocation");
       if (!hasParsedHandle(this) || sharedAccessors.has(wrapped)) return fn.call(this, v);
-      return kind === "get" ? Reflect.get(this, key) : setParsedMember(this, key, v);
+      if (kind === "set") return setParsedMember(this, key, v);
+      return Reflect.get(formBehindProxy(this), key, this);
     },
   };
   Object.defineProperty(wrapped, "name", {

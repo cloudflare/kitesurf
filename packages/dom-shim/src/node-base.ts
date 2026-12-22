@@ -65,6 +65,7 @@ import {
   elementOwnerIsHtml,
   hostIdToDoc,
   nodeOwnerDoc,
+  formBehindProxy,
   formPageProxy,
   type NodeOwnerDocument,
   syntheticParent,
@@ -617,14 +618,20 @@ function rebindWrapper(
   newId: number,
   destOwnerDoc?: NodeOwnerDocument | null,
 ): void {
-  registerParsedSource(wrapper, dest);
+  // Scripts have a proxy for a form, and some of its members work on the form behind that.
+  // Both have to know where the node is.
+  const behind = formBehindProxy(wrapper);
+  for (const node of [wrapper, behind]) registerParsedSource(node, dest);
   source.wrappers.delete(sourceId);
   if (source.handle === dom) {
     if (cache.get(sourceId) === wrapper) cache.delete(sourceId);
     weakAdoptedWrappers.delete(sourceId);
   }
   wrapper._id = newId;
-  for (const lists of [nodeListCache, childrenCache, attributesCache]) lists.delete(wrapper);
+  for (const lists of [nodeListCache, childrenCache, attributesCache]) {
+    lists.delete(wrapper);
+    lists.delete(behind);
+  }
   if (dest.handle === dom) moveObservers(wrapper, newId);
   if (dest.handle === dom && becomesLive(source.handle)) {
     becomeLiveWrapper(wrapper, newId);
@@ -690,7 +697,8 @@ function becomeLiveWrapper(wrapper: object, id: number): void {
   if (Reflect.get(wrapper, "nodeType") === DOCUMENT_FRAGMENT_NODE) fragmentIds.add(id);
   const live = nodeFor(id);
   if (!live) return;
-  unregisterParsedSource(wrapper);
+  const behind = formBehindProxy(wrapper);
+  for (const node of [wrapper, behind]) unregisterParsedSource(node);
   for (const key of PARSER_FIELDS) Reflect.deleteProperty(wrapper, key);
   Object.setPrototypeOf(wrapper, Object.getPrototypeOf(live));
   Object.assign(wrapper, live);

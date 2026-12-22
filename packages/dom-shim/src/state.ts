@@ -608,6 +608,17 @@ export function runCloneSteps(...args: Parameters<CloneStep>): void {
 export function runCloneStepsDeep(...args: Parameters<CloneStep>): void {
   wired(cloneStepsDeep, "runCloneStepsDeep")(...args);
 }
+type NamedAccess = (node: Element, localName: string) => object;
+let namedAccess: NamedAccess | null = null;
+export function setNamedAccess(access: NamedAccess): void {
+  namedAccess = access;
+}
+// What scripts get for a form of a parsed document: a control's name reads as a member of it, as
+// for a form of the page.
+export function withNamedAccess<T extends object>(form: T): T {
+  const node: object = form;
+  return wired(namedAccess, "withNamedAccess")(node as Element, "form") as T;
+}
 type AdoptionStep = (node: NodeBase) => void;
 let adoptionStep: AdoptionStep | null = null;
 export function setAdoptionStep(step: AdoptionStep): void {

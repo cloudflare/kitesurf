@@ -50,6 +50,7 @@ import {
   setMakeDOMTokenList,
   setMakeNamedNodeMap,
   setAdoptionStep,
+  setNamedAccess,
   setCloneSteps,
   setParseFragmentInContext,
   setDocumentId,
@@ -194,6 +195,7 @@ import {
   customValidity,
   elemNs,
   fragmentIds,
+  hasParsedHandle,
   registerFormProxy,
 } from "./registries.js";
 import { installDetachedWrapperHooks } from "./detached-wrappers.js";
@@ -283,6 +285,21 @@ const ELEMENT_TREE_MEMBERS = [
   "replaceWith",
   "remove",
 ];
+// A sanitizer reads these of a form in two ways, and drops the form if a control has the name of
+// one. In a parsed document the control comes first, as walks go by parents and siblings only.
+const CHECKED_MEMBERS = new Set([
+  "attributes",
+  "childNodes",
+  "getAttributeNode",
+  "hasChildNodes",
+  "insertBefore",
+  "nodeName",
+  "removeAttribute",
+  "removeAttributeNode",
+  "removeChild",
+  "setAttribute",
+  "textContent",
+]);
 let formOwnMembers: Set<string> | null = null;
 const isFormOwnMember = (name: string): boolean => {
   if (!formOwnMembers) {
@@ -319,15 +336,16 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       const seq = ksState().mutationSeq | 0;
       if (seq === namesSeq) return names;
       const next = new Set<string>();
+      const isParsed = hasParsedHandle(t);
       const list: unknown = Reflect.get(t, "elements", receiver);
       const len = Number(Reflect.get(Object(list), "length")) || 0;
       for (let i = 0; i < len; i++) {
         const el: unknown = Reflect.get(Object(list), i);
         if (!(el instanceof Element)) continue;
-        const id = elementAttributes.get.call(el, "id");
-        if (id) next.add(id);
-        const name = elementAttributes.get.call(el, "name");
-        if (name) next.add(name);
+        for (const key of ["id", "name"]) {
+          const name = isParsed ? el.getAttribute(key) : elementAttributes.get.call(el, key);
+          if (name) next.add(name);
+        }
       }
       names = next;
       namesSeq = seq;
@@ -336,7 +354,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     // The control or RadioNodeList a supported name reads, else undefined.
     const namedOverride = (t: Element, prop: string, receiver: unknown): unknown => {
       if (resolving || prop === "" || prop[0] === "_") return undefined;
-      if (isArrayIndex(prop) || isFormOwnMember(prop)) return undefined;
+      if (isArrayIndex(prop)) return undefined;
+      if (isFormOwnMember(prop) && !(CHECKED_MEMBERS.has(prop) && hasParsedHandle(t))) {
+        return undefined;
+      }
       resolving = true;
       try {
         if (!supportedNames(t, receiver).has(prop)) return undefined;
@@ -350,7 +371,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
         resolving = false;
       }
     };
-    if (isForm) fastpathMarkSpecial(node._id);
+    if (isForm && !hasParsedHandle(node)) fastpathMarkSpecial(node._id);
     const proxy = new Proxy(node, {
       get(t, prop, receiver) {
         if (isForm && typeof prop === "string") {
@@ -509,6 +530,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     return node;
   }
   setNodeFor(nodeFor);
+  setNamedAccess(makeNamedAccessProxy);
   // nodeFor's first branch only. The stamp is read as an own data property so a
   // page-defined _typeCheckSeq accessor (or Object.prototype.value) never runs.
   setNodePeek((nodeId) => {

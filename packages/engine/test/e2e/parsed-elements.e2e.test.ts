@@ -204,3 +204,21 @@ test("a copy of a parsed control has what a script set on it", async ({ page }) 
   const kept = "t,tt,true,a";
   expect(result).toEqual([kept, kept, "t", kept, kept]);
 }, 60_000);
+
+test("the controls of a parsed form come before its members", async ({ page }) => {
+  const result = await run(
+    page,
+    `const find = (object, name) => Object.getOwnPropertyDescriptor(object, name)?.get ??
+      find(Object.getPrototypeOf(object), name);
+    const markup = "<form><input name=username><input name=attributes><input name=action></form>";
+    const doc = new DOMParser().parseFromString(markup, "text/html");
+    const form = doc.querySelector("form");
+    const names = ["username", "attributes", "action"].map((name) => form[name].name);
+    const { length } = find(Element.prototype, "attributes").call(form);
+    document.body.append(form);
+    globalThis.__result = [
+      names, length, form.parentNode === document.body, form.username.name, form.nodeName,
+    ];`,
+  );
+  expect(result).toEqual([["username", "attributes", "action"], 0, true, "username", "FORM"]);
+}, 60_000);

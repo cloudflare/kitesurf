@@ -6,7 +6,7 @@
 // the document's own handle.
 
 import type { DomHandle, XmlDocument } from "../../core/pkg/kitesurf_core";
-import { dom, liveDocument, nodeFor, pageUrl, opts } from "./state.js";
+import { dom, liveDocument, nodeFor, pageUrl, opts, withNamedAccess } from "./state.js";
 import { noteParsedChange } from "./mutations/seq.js";
 import {
   childrenCache,
@@ -133,14 +133,18 @@ function parsedNodeFor(
   const isCurrent = isPage || !ownerDoc || cached?.ownerDocument === ownerDoc;
   if (cached instanceof ParsedElement && isCurrent) return cached;
   const names = namesOf(source.handle, id, ownerDoc);
-  const isElement = names.nodeType === ELEMENT_NODE;
-  const Class = isElement
-    ? parsedClassFor(ParsedElement, names.localName, names.namespaceURI)
-    : ParsedElement;
-  const el = new Class(source, id, names, ownerDoc);
+  const node = new (classOf(names))(source, id, names, ownerDoc);
+  const isForm = names.localName === "form" && names.namespaceURI === HTML_NS;
+  const el = isForm ? withNamedAccess(node) : node;
+  if (isForm) registerParsedSource(el, source);
   source.wrappers.set(id, el);
   return el;
 }
+
+const classOf = ({ nodeType, localName, namespaceURI }: ParsedNames): typeof ParsedElement =>
+  nodeType === ELEMENT_NODE
+    ? parsedClassFor(ParsedElement, localName, namespaceURI)
+    : ParsedElement;
 
 // What a wrapper keeps of its node: its names do not change, and the core has them in another form.
 // A node that the core no longer has reads as an element without a name.
@@ -780,7 +784,7 @@ abstract class ParsedTreeNode extends KsEventTarget {
   }
   prepend(...nodes: unknown[]): void {
     const fragment = fragmentOf(this, nodes);
-    this.insertBefore(fragment, this.firstChild);
+    insertParsed(this, fragment, this.firstChild, "prepend");
   }
   replaceChildren(...nodes: unknown[]): void {
     assertCanHaveChildren(this, "replaceChildren");
@@ -845,6 +849,11 @@ function dropAttribute(element: ParsedElement, name: string): void {
 
 const readAttributes = (element: ParsedElement): ParsedAttribute[] =>
   element.nodeType === ELEMENT_NODE ? parsedAttrs(requireParsedHandle(element), element._id) : [];
+
+// Not read off the element, because a control of a form can have this name. Sanitizers look for
+// such forms, so there it comes before the member.
+const attributesOf = (element: ParsedElement): ParsedElement["attributes"] =>
+  Reflect.get(ParsedElement.prototype, "attributes", element);
 
 const isNamedNS = (namespace: unknown, name: unknown) => (attribute: ParsedAttribute) =>
   attribute.localName === String(name) &&
@@ -925,7 +934,8 @@ class ParsedElement extends ParsedTreeNode {
   }
   set innerHTML(value: unknown) {
     const fragment = parseMarkup(this, this, value);
-    (this.content ?? this).replaceChildren(fragment);
+    const contents = this.localName === "template" ? this.content : undefined;
+    (contents ?? this).replaceChildren(fragment);
   }
   get outerHTML(): string {
     return parsedOuterHTML(requireParsedHandle(this), this._id);
@@ -1001,10 +1011,10 @@ class ParsedElement extends ParsedTreeNode {
   }
   getAttributeNode(name: unknown): AttrCls | null {
     const key = foldName(this, String(name));
-    return [...this.attributes].find((attribute) => attribute.name === key) ?? null;
+    return [...attributesOf(this)].find((attribute) => attribute.name === key) ?? null;
   }
   getAttributeNodeNS(namespace: unknown, name: unknown): AttrCls | null {
-    return [...this.attributes].find(isNamedNS(namespace, name)) ?? null;
+    return [...attributesOf(this)].find(isNamedNS(namespace, name)) ?? null;
   }
   getAttribute(name: unknown): string | null {
     const key = foldName(this, String(name));
@@ -1084,7 +1094,7 @@ class ParsedElement extends ParsedTreeNode {
   }
 
   remove(): void {
-    parentOf(this)?.removeChild(this);
+    if (parentOf(this)) removeParsed(this);
   }
   before(...nodes: unknown[]): void {
     const parent = parentOf(this);
@@ -1092,12 +1102,12 @@ class ParsedElement extends ParsedTreeNode {
     let previous = this.previousSibling;
     while (previous && nodes.includes(previous)) previous = previous.previousSibling;
     const fragment = fragmentOf(this, nodes);
-    parent.insertBefore(fragment, previous ? previous.nextSibling : parent.firstChild);
+    insertParsed(parent, fragment, previous ? previous.nextSibling : parent.firstChild, "before");
   }
   after(...nodes: unknown[]): void {
     const parent = parentOf(this);
     const next = nextOutside(this, nodes);
-    if (parent) parent.insertBefore(fragmentOf(this, nodes), next);
+    if (parent) insertParsed(parent, fragmentOf(this, nodes), next, "after");
   }
   replaceWith(...nodes: unknown[]): void {
     const parent = parentOf(this);
@@ -1107,7 +1117,7 @@ class ParsedElement extends ParsedTreeNode {
     // The node can be one of those that replace it.
     // It is in the fragment then, and only its place is left.
     if (this.parentNode === parent) parent.replaceChild(fragment, this);
-    else parent.insertBefore(fragment, next);
+    else insertParsed(parent, fragment, next, "replaceWith");
   }
   insertAdjacentElement<T extends object>(position: unknown, element: T): T | null {
     if (Reflect.get(element, "nodeType") !== ELEMENT_NODE) {
@@ -1115,12 +1125,13 @@ class ParsedElement extends ParsedTreeNode {
     }
     const [parent, before] = adjacentPlace(this, position, "insertAdjacentElement");
     if (!parent) return null;
-    parent.insertBefore(element, before);
+    insertParsed(parent, element, before, "insertAdjacentElement");
     return element;
   }
   insertAdjacentText(position: unknown, data: unknown): void {
     const [parent, before] = adjacentPlace(this, position, "insertAdjacentText");
-    parent?.insertBefore(createParsedText(this, String(data)), before);
+    const text = createParsedText(this, String(data));
+    if (parent) insertParsed(parent, text, before, "insertAdjacentText");
   }
   // The place decides what the markup parses into, so a cell beside a cell stays a cell.
   // https://html.spec.whatwg.org/#dom-element-insertadjacenthtml
@@ -1131,7 +1142,8 @@ class ParsedElement extends ParsedTreeNode {
       throw new DOMException(reason, "NoModificationAllowedError");
     }
     const context = parent instanceof ParsedElement ? parent : null;
-    parent.insertBefore(parseMarkup(this, context, String(markup)), before);
+    const fragment = parseMarkup(this, context, String(markup));
+    insertParsed(parent, fragment, before, "insertAdjacentHTML");
   }
   setAttribute(name: unknown, value: unknown): void {
     const key = foldName(this, String(name));
