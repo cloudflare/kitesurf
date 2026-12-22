@@ -562,6 +562,9 @@ impl DomHandle {
 
     pub(crate) fn read_scroll_info(&self, node_id: u32) -> Option<ScrollInfo> {
         self.ensure_layout();
+        if self.layout_mode.get() != crate::LayoutMode::Off {
+            self.refresh_root_scroll_excess_cache();
+        }
         let internal_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {

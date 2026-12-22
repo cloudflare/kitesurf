@@ -1535,7 +1535,6 @@ impl DomHandle {
                     crate::layout::scroll::StickyResolve::Skip
                 };
                 self.apply_sticky_after_resolve(sticky_mode);
-                self.refresh_root_scroll_excess_cache();
             }
             Err(_) => {
                 self.cascade_panicked.set(true);
