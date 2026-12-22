@@ -141,6 +141,8 @@ pub const FLAG_TEXT_TRANSFORM_LOWERCASE: u32 = 1 << 24;
 pub const FLAG_TEXT_TRANSFORM_CAPITALIZE: u32 = 1 << 25;
 pub const FLAG_TEXT_TRANSFORM_FULL_WIDTH: u32 = 1 << 26;
 pub const FLAG_TEXT_OVERFLOW_ELLIPSIS: u32 = 1 << 27;
+pub const FLAG_COLUMN_GAP_NORMAL: u32 = 1 << 28;
+pub const FLAG_ROW_GAP_NORMAL: u32 = 1 << 29;
 const INHERITED_TEXT_TRANSFORM_FLAGS: u32 = FLAG_TEXT_TRANSFORM_UPPERCASE
     | FLAG_TEXT_TRANSFORM_LOWERCASE
     | FLAG_TEXT_TRANSFORM_CAPITALIZE
@@ -529,7 +531,7 @@ impl Default for BoxStyle {
             overflow_y: OverflowMode::Visible,
             z_index: None,
             opacity: 1.0,
-            flags: 0,
+            flags: FLAG_COLUMN_GAP_NORMAL | FLAG_ROW_GAP_NORMAL,
             order: 0,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
@@ -779,6 +781,18 @@ impl BoxStyle {
     #[inline]
     pub fn text_overflow_ellipsis(&self) -> bool {
         self.flag(FLAG_TEXT_OVERFLOW_ELLIPSIS)
+    }
+
+    /// Whether `column-gap` is the `normal` keyword.
+    #[inline]
+    pub fn column_gap_normal(&self) -> bool {
+        self.flag(FLAG_COLUMN_GAP_NORMAL)
+    }
+
+    /// Whether `row-gap` is the `normal` keyword.
+    #[inline]
+    pub fn row_gap_normal(&self) -> bool {
+        self.flag(FLAG_ROW_GAP_NORMAL)
     }
 
     /// CSS transform matrix, if the element has one.
@@ -1674,6 +1688,12 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         && !matches!(overflow_x_value, OverflowMode::Visible)
     {
         flags |= FLAG_TEXT_OVERFLOW_ELLIPSIS;
+    }
+    if matches!(&pos.column_gap, NonNegativeLengthPercentageOrNormal::Normal) {
+        flags |= FLAG_COLUMN_GAP_NORMAL;
+    }
+    if matches!(&pos.row_gap, NonNegativeLengthPercentageOrNormal::Normal) {
+        flags |= FLAG_ROW_GAP_NORMAL;
     }
     let auto_columns = implicit_tracks(&pos.grid_auto_columns);
     let auto_rows = implicit_tracks(&pos.grid_auto_rows);

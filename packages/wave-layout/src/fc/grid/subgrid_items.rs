@@ -1,0 +1,828 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::*;
+use crate::box_tree::BoxTree;
+
+#[derive(Clone, Copy)]
+struct AxisMap {
+    root: Axis,
+    start: usize,
+    span: usize,
+    reversed: bool,
+}
+
+impl AxisMap {
+    fn range(&self, local_start: usize, local_span: usize) -> (usize, usize) {
+        let total = self.span.max(1);
+        let span = local_span.clamp(1, total);
+        let start = local_start.min(total.saturating_sub(span));
+        let root_start = if self.reversed {
+            self.start + total - start - span
+        } else {
+            self.start + start
+        };
+        (root_start, span)
+    }
+
+    fn edge(&self, start_edge: bool) -> usize {
+        let high = self.reversed == start_edge;
+        if high {
+            self.start + self.span.max(1) - 1
+        } else {
+            self.start
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Area {
+    x: usize,
+    y: usize,
+    col_span: usize,
+    row_span: usize,
+}
+
+pub(super) struct RootTracks<'a> {
+    pub(super) space: &'a ConstraintSpace,
+    pub(super) fixed_rows: &'a [Option<f32>],
+    pub(super) gap_c: f32,
+    pub(super) gap_r: f32,
+}
+
+pub(super) struct RootGrid<'a> {
+    pub(super) id: BoxId,
+    pub(super) style: &'a BoxStyle,
+    pub(super) cols: usize,
+    pub(super) rows: usize,
+    pub(super) col_names: &'a [Vec<String>],
+    pub(super) row_names: &'a [Vec<String>],
+    pub(super) tracks: RootTracks<'a>,
+}
+
+#[derive(Clone, Copy)]
+struct EdgeInset {
+    start_track: usize,
+    end_track: usize,
+    start: f32,
+    end: f32,
+}
+
+struct SubgridFrame {
+    id: BoxId,
+    map_c: Option<AxisMap>,
+    map_r: Option<AxisMap>,
+    col_names: Vec<Vec<String>>,
+    row_names: Vec<Vec<String>>,
+    nc: usize,
+    nr: usize,
+    mode: WritingMode,
+    dir: Direction,
+    align_items: AlignValue,
+    gap_c: f32,
+    gap_r: f32,
+    col_gap_normal: bool,
+    row_gap_normal: bool,
+    subgrid_cols: bool,
+    subgrid_rows: bool,
+    insets_i: (f32, f32),
+    insets_b: (f32, f32),
+    col_edge: Option<EdgeInset>,
+    ancestors: Vec<EdgeInset>,
+    root_col_range: Option<(usize, usize)>,
+    root_row_range: Option<(usize, usize)>,
+}
+
+struct ChildAxes {
+    pc: Axis,
+    pr: Axis,
+    parent_map_c: Option<AxisMap>,
+    parent_map_r: Option<AxisMap>,
+    pc_start: usize,
+    pc_span: usize,
+    pr_start: usize,
+    pr_span: usize,
+    box_map_c: Option<AxisMap>,
+    box_map_r: Option<AxisMap>,
+    child_sub_c: bool,
+    child_sub_r: bool,
+    child_map_c: Option<AxisMap>,
+    child_map_r: Option<AxisMap>,
+    skip_cols: bool,
+    skip_rows: bool,
+}
+
+fn physical_axis(mode: WritingMode, axis: Axis) -> Axis {
+    if mode.is_vertical() {
+        match axis {
+            Axis::Columns => Axis::Rows,
+            Axis::Rows => Axis::Columns,
+        }
+    } else {
+        axis
+    }
+}
+
+fn axis_starts_high(mode: WritingMode, dir: Direction, axis: Axis) -> bool {
+    if physical_axis(mode, axis) != Axis::Columns {
+        return false;
+    }
+    if mode.is_vertical() {
+        mode.starts_right()
+    } else {
+        dir == Direction::Rtl
+    }
+}
+
+pub(super) fn map_axis(
+    parent_mode: WritingMode,
+    parent_dir: Direction,
+    child_mode: WritingMode,
+    child_dir: Direction,
+    child_axis: Axis,
+) -> (Axis, bool) {
+    let phys = physical_axis(child_mode, child_axis);
+    let parent_axis = if physical_axis(parent_mode, Axis::Columns) == phys {
+        Axis::Columns
+    } else {
+        Axis::Rows
+    };
+    let reversed = axis_starts_high(child_mode, child_dir, child_axis)
+        != axis_starts_high(parent_mode, parent_dir, parent_axis);
+    (parent_axis, reversed)
+}
+
+pub(super) fn synthetic_id() -> BoxId {
+    BoxId::from_index(u32::MAX - 1).expect("box")
+}
+
+fn edge_item(id: BoxId, map: AxisMap, track: usize, value: f32) -> Item {
+    let mut contribution = Contribution::default();
+    let (skip_cols, skip_rows) = if map.root == Axis::Columns {
+        contribution.min_i = value;
+        contribution.max_i = value;
+        (false, true)
+    } else {
+        contribution.min_b = value;
+        contribution.max_b = value;
+        (true, false)
+    };
+    Item {
+        id,
+        col: Placement {
+            start: Some(if map.root == Axis::Columns {
+                track as isize
+            } else {
+                0
+            }),
+            span: 1,
+        },
+        row: Placement {
+            start: Some(if map.root == Axis::Rows {
+                track as isize
+            } else {
+                0
+            }),
+            span: 1,
+        },
+        x: if map.root == Axis::Columns { track } else { 0 },
+        y: if map.root == Axis::Rows { track } else { 0 },
+        contribution,
+        skip_cols,
+        skip_rows,
+        overflow_line: None,
+        inset_i: 0.0,
+    }
+}
+
+fn push_edge_insets(out: &mut Vec<Item>, id: BoxId, map: AxisMap, start: f32, end: f32) {
+    if start == 0.0 && end == 0.0 {
+        return;
+    }
+    let s_idx = map.edge(true);
+    let e_idx = map.edge(false);
+    if s_idx == e_idx {
+        out.push(edge_item(id, map, s_idx, start + end));
+    } else {
+        if start != 0.0 {
+            out.push(edge_item(id, map, s_idx, start));
+        }
+        if end != 0.0 {
+            out.push(edge_item(id, map, e_idx, end));
+        }
+    }
+}
+
+fn frame_insets(style: &BoxStyle, mode: WritingMode, dir: Direction) -> ((f32, f32), (f32, f32)) {
+    let p = style.padding.map(|v| v.resolve_or_zero(None).max(0.0));
+    let b = style.border.map(|v| v.max(0.0));
+    let pb = logical(add(p, b), mode, dir);
+    let m = logical_margins(style.margin, None, mode, dir);
+    let inline = (
+        pb.inline_start + m.inline_start.unwrap_or(0.0),
+        pb.inline_end + m.inline_end.unwrap_or(0.0),
+    );
+    let block = (
+        pb.block_start + m.block_start.unwrap_or(0.0),
+        pb.block_end + m.block_end.unwrap_or(0.0),
+    );
+    (inline, block)
+}
+
+fn add_frame_insets(frame: &SubgridFrame, out: &mut Vec<Item>) {
+    let id = synthetic_id();
+    if let Some(map) = frame.map_c {
+        push_edge_insets(out, id, map, frame.insets_i.0, frame.insets_i.1);
+    }
+    if let Some(map) = frame.map_r {
+        push_edge_insets(out, id, map, frame.insets_b.0, frame.insets_b.1);
+    }
+}
+
+fn root_column_edge(
+    map_c: Option<AxisMap>,
+    map_r: Option<AxisMap>,
+    insets_i: (f32, f32),
+    insets_b: (f32, f32),
+) -> Option<EdgeInset> {
+    let (map, insets) = match (map_c, map_r) {
+        (Some(m), _) if m.root == Axis::Columns => (m, insets_i),
+        (_, Some(m)) if m.root == Axis::Columns => (m, insets_b),
+        _ => return None,
+    };
+    if insets.0 == 0.0 && insets.1 == 0.0 {
+        return None;
+    }
+    Some(EdgeInset {
+        start_track: map.edge(true),
+        end_track: map.edge(false),
+        start: insets.0,
+        end: insets.1,
+    })
+}
+
+fn root_range(
+    map_c: Option<AxisMap>,
+    map_r: Option<AxisMap>,
+    root: Axis,
+) -> Option<(usize, usize)> {
+    let map = match (map_c, map_r) {
+        (Some(m), _) if m.root == root => m,
+        (_, Some(m)) if m.root == root => m,
+        _ => return None,
+    };
+    Some((map.start, map.span))
+}
+
+fn map_child_axes(frame: &SubgridFrame, child_style: &BoxStyle, area: Area) -> ChildAxes {
+    let child_mode = child_style.writing_mode;
+    let child_dir = child_style.direction;
+    let child_sub_c = matches!(child_style.grid_template_columns, GridTrackList::Subgrid);
+    let child_sub_r = matches!(child_style.grid_template_rows, GridTrackList::Subgrid);
+    let (pc, rev_c) = map_axis(frame.mode, frame.dir, child_mode, child_dir, Axis::Columns);
+    let (pr, rev_r) = map_axis(frame.mode, frame.dir, child_mode, child_dir, Axis::Rows);
+    let parent_map_c = if pc == Axis::Columns {
+        frame.map_c
+    } else {
+        frame.map_r
+    };
+    let parent_map_r = if pr == Axis::Columns {
+        frame.map_c
+    } else {
+        frame.map_r
+    };
+    let (pc_start, pc_span) = if pc == Axis::Columns {
+        (area.x, area.col_span)
+    } else {
+        (area.y, area.row_span)
+    };
+    let (pr_start, pr_span) = if pr == Axis::Columns {
+        (area.x, area.col_span)
+    } else {
+        (area.y, area.row_span)
+    };
+    let box_map_c = parent_map_c.map(|m| {
+        let (rs, rspan) = m.range(pc_start, pc_span);
+        AxisMap {
+            root: m.root,
+            start: rs,
+            span: rspan,
+            reversed: m.reversed ^ rev_c,
+        }
+    });
+    let box_map_r = parent_map_r.map(|m| {
+        let (rs, rspan) = m.range(pr_start, pr_span);
+        AxisMap {
+            root: m.root,
+            start: rs,
+            span: rspan,
+            reversed: m.reversed ^ rev_r,
+        }
+    });
+    let child_map_c = if child_sub_c { box_map_c } else { None };
+    let child_map_r = if child_sub_r { box_map_r } else { None };
+    let mut skip_cols = false;
+    let mut skip_rows = false;
+    if child_sub_c {
+        if let Some(map) = parent_map_c {
+            match map.root {
+                Axis::Columns => skip_cols = true,
+                Axis::Rows => skip_rows = true,
+            }
+        }
+    }
+    if child_sub_r {
+        if let Some(map) = parent_map_r {
+            match map.root {
+                Axis::Columns => skip_cols = true,
+                Axis::Rows => skip_rows = true,
+            }
+        }
+    }
+    ChildAxes {
+        pc,
+        pr,
+        parent_map_c,
+        parent_map_r,
+        pc_start,
+        pc_span,
+        pr_start,
+        pr_span,
+        box_map_c,
+        box_map_r,
+        child_sub_c,
+        child_sub_r,
+        child_map_c,
+        child_map_r,
+        skip_cols,
+        skip_rows,
+    }
+}
+
+fn child_names(
+    style: &BoxStyle,
+    axis: Axis,
+    subgrid: bool,
+    parent_names: &[Vec<String>],
+    parent_start: usize,
+    parent_span: usize,
+    gap: f32,
+) -> Vec<Vec<String>> {
+    if subgrid {
+        let inherited = slice_line_names(parent_names, parent_start, parent_span);
+        merge_subgrid_names(inherited, &axis_line_names(style, axis, 0, 0))
+    } else {
+        let list = match axis {
+            Axis::Columns => &style.grid_template_columns,
+            Axis::Rows => &style.grid_template_rows,
+        };
+        let len = expanded_tracks(list, None, None, None, gap).len();
+        let auto = auto_repeat_iterations(style, axis, len);
+        axis_line_names(style, axis, len, auto)
+    }
+}
+
+fn build_child_frame(
+    child_id: BoxId,
+    child_style: &BoxStyle,
+    parent: &SubgridFrame,
+    axes: &ChildAxes,
+) -> Option<SubgridFrame> {
+    if axes.child_map_c.is_none() && axes.child_map_r.is_none() {
+        return None;
+    }
+    let mode = child_style.writing_mode;
+    let dir = child_style.direction;
+    let gap_c = child_style.column_gap.resolve(0.0).max(0.0);
+    let gap_r = child_style.row_gap.resolve(0.0).max(0.0);
+    let subgrid_cols = axes.child_sub_c;
+    let subgrid_rows = axes.child_sub_r;
+    let col_parent_names = if axes.pc == Axis::Columns {
+        &parent.col_names
+    } else {
+        &parent.row_names
+    };
+    let row_parent_names = if axes.pr == Axis::Columns {
+        &parent.col_names
+    } else {
+        &parent.row_names
+    };
+    let col_names = child_names(
+        child_style,
+        Axis::Columns,
+        subgrid_cols,
+        col_parent_names,
+        axes.pc_start,
+        axes.pc_span,
+        gap_c,
+    );
+    let row_names = child_names(
+        child_style,
+        Axis::Rows,
+        subgrid_rows,
+        row_parent_names,
+        axes.pr_start,
+        axes.pr_span,
+        gap_r,
+    );
+    let nc = if subgrid_cols {
+        axes.pc_span.max(1)
+    } else {
+        track_count(
+            &child_style.grid_template_columns,
+            None,
+            None,
+            None,
+            None,
+            gap_c,
+        )
+        .max(area_extent(child_style, Axis::Columns))
+        .max(1)
+    };
+    let nr = if subgrid_rows {
+        axes.pr_span.max(1)
+    } else {
+        track_count(
+            &child_style.grid_template_rows,
+            None,
+            None,
+            None,
+            None,
+            gap_r,
+        )
+        .max(area_extent(child_style, Axis::Rows))
+        .max(1)
+    };
+    let (insets_i, insets_b) = frame_insets(child_style, mode, dir);
+    let col_edge = root_column_edge(axes.box_map_c, axes.box_map_r, insets_i, insets_b);
+    let root_col_range = root_range(axes.box_map_c, axes.box_map_r, Axis::Columns);
+    let root_row_range = root_range(axes.box_map_c, axes.box_map_r, Axis::Rows);
+    let mut ancestors = parent.ancestors.clone();
+    if let Some(edge) = parent.col_edge {
+        ancestors.push(edge);
+    }
+    Some(SubgridFrame {
+        id: child_id,
+        map_c: axes.child_map_c,
+        map_r: axes.child_map_r,
+        col_names,
+        row_names,
+        nc,
+        nr,
+        mode,
+        dir,
+        align_items: child_style.align_items,
+        gap_c,
+        gap_r,
+        col_gap_normal: child_style.column_gap_normal(),
+        row_gap_normal: child_style.row_gap_normal(),
+        subgrid_cols,
+        subgrid_rows,
+        insets_i,
+        insets_b,
+        col_edge,
+        ancestors,
+        root_col_range,
+        root_row_range,
+    })
+}
+
+fn item_inset_i(frame: &SubgridFrame, root_x: usize, root_col_span: usize) -> f32 {
+    let end = root_x.saturating_add(root_col_span);
+    let mut sum = 0.0;
+    for edge in frame.ancestors.iter().chain(frame.col_edge.iter()) {
+        if edge.start_track >= root_x && edge.start_track < end {
+            sum += edge.start;
+        }
+        if edge.end_track >= root_x && edge.end_track < end {
+            sum += edge.end;
+        }
+    }
+    sum
+}
+
+fn build_contribution_item(
+    ctx: &mut LayoutCtx<'_>,
+    child_id: BoxId,
+    child_style: &BoxStyle,
+    frame: &SubgridFrame,
+    axes: &ChildAxes,
+    area: Area,
+    root: &RootTracks<'_>,
+) -> Option<Item> {
+    let block_basis = frame.map_r.and_then(|m| {
+        if m.root == Axis::Rows {
+            let (rs, rspan) = m.range(area.y, area.row_span);
+            row_span_basis(root.fixed_rows, rs, rspan, root.gap_r)
+        } else {
+            None
+        }
+    });
+    let c = contribution(
+        ctx,
+        child_id,
+        child_style,
+        root.space,
+        frame.mode,
+        frame.dir,
+        frame.align_items,
+        block_basis,
+    );
+    let mut contribution = Contribution::default();
+    let mut root_x = frame.root_col_range.map_or(0, |(start, _)| start);
+    let mut root_col_span = frame.root_col_range.map_or(1, |(_, span)| span);
+    let mut root_y = frame.root_row_range.map_or(0, |(start, _)| start);
+    let mut root_row_span = frame.root_row_range.map_or(1, |(_, span)| span);
+    let mut has_col = false;
+    let mut has_row = false;
+    for axis in [Axis::Columns, Axis::Rows] {
+        let (parent_axis, parent_map, local_start, local_span, child_is_sub) =
+            if axis == Axis::Columns {
+                (
+                    axes.pc,
+                    axes.parent_map_c,
+                    axes.pc_start,
+                    axes.pc_span,
+                    axes.child_sub_c,
+                )
+            } else {
+                (
+                    axes.pr,
+                    axes.parent_map_r,
+                    axes.pr_start,
+                    axes.pr_span,
+                    axes.child_sub_r,
+                )
+            };
+        let Some(map) = parent_map else {
+            continue;
+        };
+        let (rs, rspan) = map.range(local_start, local_span);
+        if map.root == Axis::Columns {
+            root_x = rs;
+            root_col_span = rspan;
+        } else {
+            root_y = rs;
+            root_row_span = rspan;
+        }
+        if child_is_sub {
+            continue;
+        }
+        let (mut min, mut max, mut zero, auto) = if parent_axis == Axis::Columns {
+            (c.min_i, c.max_i, c.zero_min_i, c.inline_auto)
+        } else {
+            (c.min_b, c.max_b, c.zero_min_b, c.block_auto)
+        };
+        let (frame_gap, frame_gap_normal) = if parent_axis == Axis::Columns {
+            (frame.gap_c, frame.col_gap_normal)
+        } else {
+            (frame.gap_r, frame.row_gap_normal)
+        };
+        let root_gap = if map.root == Axis::Columns {
+            root.gap_c
+        } else {
+            root.gap_r
+        };
+        let extra = if frame_gap_normal {
+            0.0
+        } else {
+            (frame_gap - root_gap) * 0.5
+        };
+        if extra != 0.0 {
+            let mut add = 0.0;
+            if local_start > 0 {
+                add += extra;
+            }
+            if local_start.saturating_add(local_span) < map.span {
+                add += extra;
+            }
+            min = (min + add).max(0.0);
+            max = (max + add).max(0.0);
+            zero = zero.map(|v| (v + add).max(0.0));
+        }
+        if map.root == Axis::Columns {
+            contribution.min_i = min;
+            contribution.max_i = max;
+            contribution.zero_min_i = zero;
+            contribution.inline_auto = auto;
+            has_col = true;
+        } else {
+            contribution.min_b = min;
+            contribution.max_b = max;
+            contribution.zero_min_b = zero;
+            contribution.block_auto = auto;
+            has_row = true;
+        }
+    }
+    if !has_col && !has_row {
+        return None;
+    }
+    let inset_i = item_inset_i(frame, root_x, root_col_span);
+    Some(Item {
+        id: child_id,
+        col: Placement {
+            start: Some(root_x as isize),
+            span: root_col_span,
+        },
+        row: Placement {
+            start: Some(root_y as isize),
+            span: root_row_span,
+        },
+        x: root_x,
+        y: root_y,
+        contribution,
+        skip_cols: !has_col,
+        skip_rows: !has_row,
+        overflow_line: None,
+        inset_i,
+    })
+}
+
+fn collect_frame_items(frame: &SubgridFrame, boxes: &BoxTree) -> Vec<Item> {
+    let mut raw: Vec<(i32, usize, Item)> = Vec::new();
+    for (index, child_id) in boxes.children(frame.id).enumerate() {
+        let Some(child_node) = boxes.get(child_id) else {
+            continue;
+        };
+        let child_style = boxes.style_by_id(child_node.style_id);
+        if is_oof(child_style) {
+            continue;
+        }
+        let mut col = resolve_axis(
+            child_style.grid_column,
+            child_style.grid_rare(),
+            Axis::Columns,
+            &frame.col_names,
+            frame.nc,
+        );
+        let mut row = resolve_axis(
+            child_style.grid_row,
+            child_style.grid_rare(),
+            Axis::Rows,
+            &frame.row_names,
+            frame.nr,
+        );
+        let col_unclamped = col.start;
+        let row_unclamped = row.start;
+        if frame.subgrid_cols {
+            col = clamp_to_subgrid(col, frame.nc);
+        }
+        if frame.subgrid_rows {
+            row = clamp_to_subgrid(row, frame.nr);
+        }
+        let overflow_line = if row.start != row_unclamped {
+            row_unclamped
+        } else if col.start != col_unclamped {
+            col_unclamped
+        } else {
+            None
+        };
+        raw.push((
+            child_style.order,
+            index,
+            Item {
+                id: child_id,
+                col,
+                row,
+                x: 0,
+                y: 0,
+                contribution: Contribution::default(),
+                skip_cols: false,
+                skip_rows: false,
+                overflow_line,
+                inset_i: 0.0,
+            },
+        ));
+    }
+    raw.sort_by_key(|entry| (entry.0, entry.1));
+    raw.into_iter().map(|entry| entry.2).collect()
+}
+
+fn handle_direct_items(
+    items: &mut [Item],
+    boxes: &BoxTree,
+    root_frame: &SubgridFrame,
+    frames: &mut Vec<SubgridFrame>,
+) {
+    for item in items.iter_mut() {
+        let Some(node) = boxes.get(item.id) else {
+            continue;
+        };
+        let child_style = boxes.style_by_id(node.style_id);
+        if is_oof(child_style) {
+            continue;
+        }
+        let sub_c = matches!(child_style.grid_template_columns, GridTrackList::Subgrid);
+        let sub_r = matches!(child_style.grid_template_rows, GridTrackList::Subgrid);
+        if !sub_c && !sub_r {
+            continue;
+        }
+        let area = Area {
+            x: item.x,
+            y: item.y,
+            col_span: item.col.span,
+            row_span: item.row.span,
+        };
+        let axes = map_child_axes(root_frame, child_style, area);
+        if let Some(child_frame) = build_child_frame(item.id, child_style, root_frame, &axes) {
+            frames.push(child_frame);
+        }
+        item.skip_cols |= axes.skip_cols;
+        item.skip_rows |= axes.skip_rows;
+    }
+}
+
+pub(super) fn collect_subgrid_items(
+    ctx: &mut LayoutCtx<'_>,
+    items: &mut [Item],
+    root: &RootGrid<'_>,
+) -> Vec<Item> {
+    let boxes = ctx.boxes;
+    let has_subgrid = items.iter().any(|item| {
+        boxes.get(item.id).is_some_and(|node| {
+            let s = boxes.style_by_id(node.style_id);
+            matches!(s.grid_template_columns, GridTrackList::Subgrid)
+                || matches!(s.grid_template_rows, GridTrackList::Subgrid)
+        })
+    });
+    if !has_subgrid {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut frames: Vec<SubgridFrame> = Vec::new();
+    let root_frame = SubgridFrame {
+        id: root.id,
+        map_c: Some(AxisMap {
+            root: Axis::Columns,
+            start: 0,
+            span: root.cols.max(1),
+            reversed: false,
+        }),
+        map_r: Some(AxisMap {
+            root: Axis::Rows,
+            start: 0,
+            span: root.rows.max(1),
+            reversed: false,
+        }),
+        col_names: root.col_names.to_vec(),
+        row_names: root.row_names.to_vec(),
+        nc: root.cols.max(1),
+        nr: root.rows.max(1),
+        mode: root.style.writing_mode,
+        dir: root.style.direction,
+        align_items: root.style.align_items,
+        gap_c: root.tracks.gap_c,
+        gap_r: root.tracks.gap_r,
+        col_gap_normal: root.style.column_gap_normal(),
+        row_gap_normal: root.style.row_gap_normal(),
+        subgrid_cols: matches!(root.style.grid_template_columns, GridTrackList::Subgrid),
+        subgrid_rows: matches!(root.style.grid_template_rows, GridTrackList::Subgrid),
+        insets_i: (0.0, 0.0),
+        insets_b: (0.0, 0.0),
+        col_edge: None,
+        ancestors: Vec::new(),
+        root_col_range: Some((0, root.cols.max(1))),
+        root_row_range: Some((0, root.rows.max(1))),
+    };
+    handle_direct_items(items, boxes, &root_frame, &mut frames);
+    while let Some(frame) = frames.pop() {
+        let boxes = ctx.boxes;
+        let Some(frame_node) = boxes.get(frame.id) else {
+            continue;
+        };
+        let frame_style = boxes.style_by_id(frame_node.style_id);
+        add_frame_insets(&frame, &mut out);
+        let mut child_items = collect_frame_items(&frame, boxes);
+        let (ro, co) = offsets(&child_items);
+        let _ = place(&mut child_items, frame_style, frame.nr, frame.nc, ro, co);
+        for child in &child_items {
+            let Some(node) = boxes.get(child.id) else {
+                continue;
+            };
+            let child_style = boxes.style_by_id(node.style_id);
+            let area = Area {
+                x: child.x,
+                y: child.y,
+                col_span: child.col.span,
+                row_span: child.row.span,
+            };
+            let axes = map_child_axes(&frame, child_style, area);
+            if let Some(child_frame) = build_child_frame(child.id, child_style, &frame, &axes) {
+                frames.push(child_frame);
+            }
+            if let Some(item) = build_contribution_item(
+                ctx,
+                child.id,
+                child_style,
+                &frame,
+                &axes,
+                area,
+                &root.tracks,
+            ) {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
