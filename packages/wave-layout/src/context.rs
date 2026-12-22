@@ -13,6 +13,9 @@ use crate::geometry::{
 pub struct MarginStrut {
     pub positive: f32,
     pub negative: f32,
+    /// Largest default start margin folded into the strut.
+    pub quirky: f32,
+    pub ignores_quirky: bool,
 }
 
 impl MarginStrut {
@@ -24,18 +27,24 @@ impl MarginStrut {
             self.negative = self.negative.min(margin);
         }
     }
+    /// Fold one default margin into the quirky part of the strut.
+    pub fn append_quirky(&mut self, margin: f32) {
+        self.quirky = self.quirky.max(margin);
+    }
     /// Fold another strut into this one.
     pub fn combine(&mut self, other: Self) {
         self.positive = self.positive.max(other.positive);
         self.negative = self.negative.min(other.negative);
+        self.quirky = self.quirky.max(other.quirky);
+        self.ignores_quirky |= other.ignores_quirky;
     }
     /// Return the collapsed margin value.
     pub fn sum(self) -> f32 {
-        self.positive + self.negative
+        self.positive.max(if self.ignores_quirky { 0.0 } else { self.quirky }) + self.negative
     }
     /// Return whether the strut has no margin.
     pub fn is_empty(self) -> bool {
-        self.positive == 0.0 && self.negative == 0.0
+        self.positive == 0.0 && self.negative == 0.0 && self.quirky == 0.0
     }
 }
 
@@ -478,6 +487,8 @@ impl ConstraintSpace {
         hasher.write_f32(self.fragmentainer_offset);
         hasher.write_f32(self.top_strut.positive);
         hasher.write_f32(self.top_strut.negative);
+        hasher.write_f32(self.top_strut.quirky);
+        hasher.write_bool(self.top_strut.ignores_quirky);
         hasher.write_f32(self.keep_inline_band.0);
         hasher.write_f32(self.keep_inline_band.1);
         self.write_keep_extent(&mut hasher);
@@ -519,6 +530,8 @@ impl ConstraintSpace {
         hasher.write_f32(self.fragmentainer_offset);
         hasher.write_f32(self.top_strut.positive);
         hasher.write_f32(self.top_strut.negative);
+        hasher.write_f32(self.top_strut.quirky);
+        hasher.write_bool(self.top_strut.ignores_quirky);
         hasher.write_option_f32(self.used_inline);
         hasher.write_option_f32(self.used_block);
         self.write_border_override(&mut hasher);
@@ -744,6 +757,7 @@ mod tests {
         strut.combine(MarginStrut {
             positive: 30.0,
             negative: -4.0,
+            ..MarginStrut::default()
         });
         assert_strut(strut, (30.0, -15.0, 15.0));
         let empty = MarginStrut::default();

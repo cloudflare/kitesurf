@@ -750,8 +750,9 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     child_space.available = LogicalSize { inline, block: definite_block.unwrap_or(space.available.block) };
     child_space.pct_inline = Some(inline);
     child_space.fixed_inline = Some(inline);
-    child_space.pct_block = definite_block;
-    child_space.fixed_block = definite_block;
+    let quirks_block = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { None };
+    child_space.pct_block = definite_block.or(quirks_block);
+    child_space.fixed_block = definite_block.or(quirks_block);
     child_space.used_inline = None;
     child_space.used_block = None;
     child_space.definite_block = false;
@@ -1639,6 +1640,12 @@ fn push_dom_children_rev(doc: &wave_dom::Document, parent: NodeId, style: StyleI
 fn prune(boxes: &BoxTree, s: &mut InlineScratch) {
     let has_edge = s.raw.iter().any(|r| matches!(r, Raw::Edge(_, _)));
     if !has_edge { return; }
+    let has_content = s.raw.iter().any(|item| match item {
+        Raw::Text(t) => content(&s.collapsed_buf[t.start as usize..(t.start + t.len) as usize], style_by_id(boxes, &s.dom_styles, t.style_id).white_space),
+        Raw::Atomic(..) | Raw::Break(_) => true,
+        _ => false,
+    });
+    if has_content { return; }
     s.keep_buf.clear();
     s.keep_buf.resize(s.raw.len(), true);
     s.prune_stack.clear();
@@ -4022,6 +4029,7 @@ fn parent_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> P
 }
 
 fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[Part], plan: Plan, style: &BoxStyle, strut_style: &BoxStyle, height: f32, quirks: bool) -> (f32, f32) {
+    let quirks = quirks && style.display != DisplayMode::ListItem;
     if quirks && plan.start == plan.end { return (0.0, 0.0); }
     let central = strut_style.uses_central_baseline();
     let (base_ascent, base_descent, base_line_height) = if quirks { (0.0, 0.0, 0.0) } else { style_metrics(fonts, strut_style) };
@@ -4121,7 +4129,7 @@ fn item_line_height(item: &Item, pool: &[Part], strut: f32, quirks: bool) -> f32
     let mut height = strut.max(0.0);
     match item {
         Item::Text(text) if !text.conditional_hyphen && !(quirks && !text.visible) => for part in text.parts(pool) { if !part.bidi_only { height = height.max(part.line_height); } },
-        Item::Atomic(atom) => height = height.max(atom.block).max(atom.margin_before + atom.block + atom.margin_after),
+        Item::Atomic(atom) => height = height.max(atom.margin_before + atom.block + atom.margin_after),
         _ => {}
     }
     height
@@ -4588,7 +4596,7 @@ mod tests {
         let (doc, engine) = layout_document("<div id='root' style='width:200px'><span id='ib' style='display:inline-block;width:50%;height:50%'></span></div>");
         let rect = engine.bounding_client_rect(query(&doc, "#ib")).expect("inline block rect");
         assert!((rect.width - 100.0).abs() < 1e-3, "width={}", rect.width);
-        assert!(rect.height.abs() < 1e-3, "auto height should ignore percent: {}", rect.height);
+        assert!((rect.height - 300.0).abs() < 1e-3, "quirks auto height resolves against the viewport: {}", rect.height);
     }
     #[test] fn inline_bfc_root_ignores_caller_exclusions_but_clip_does_not() {
         let mut ex = ExclusionSpace::new();

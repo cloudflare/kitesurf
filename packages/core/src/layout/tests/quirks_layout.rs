@@ -430,3 +430,189 @@ fn standards_table_color_inherits_from_its_parent() {
 
     assert_eq!(computed(&dom, "#table", "color"), "rgb(255, 0, 0)");
 }
+
+// ---- quirks layout fixes ------------------------------------------------
+
+#[test]
+fn quirks_html_grows_with_tall_content() {
+    let dom = document(
+        r#"<!-- quirks mode --><style>body{margin:0}</style><div style="height:2000px"></div>"#,
+    );
+    assert_close(rect(&dom, "html"), (0.0, 0.0, 800.0, 2000.0), "html height");
+    assert_close(rect(&dom, "body"), (0.0, 0.0, 800.0, 2000.0), "body height");
+    assert_close(rect(&dom, "div"), (0.0, 0.0, 800.0, 2000.0), "div height");
+}
+
+#[test]
+fn quirks_percentage_height_passes_through_inline_formatting() {
+    let dom = document(
+        r#"<!-- quirks mode --><style>body{margin:0} .pct{height:75%;min-height:10px;width:50px;display:inline-block}</style><div id=a style="height:40px"><div id=b><div id=p class=pct></div></div></div><div id=c><div id=d><div id=q class=pct></div></div></div>"#,
+    );
+    assert_close(rect(&dom, "#a"), (0.0, 0.0, 800.0, 40.0), "a height");
+    assert_close(rect(&dom, "#b"), (0.0, 0.0, 800.0, 30.0), "b height");
+    assert_close(rect(&dom, "#p"), (0.0, 0.0, 50.0, 30.0), "p height");
+    assert_close(rect(&dom, "#c"), (0.0, 40.0, 800.0, 450.0), "c height");
+    assert_close(rect(&dom, "#d"), (0.0, 40.0, 800.0, 450.0), "d height");
+    assert_close(rect(&dom, "#q"), (0.0, 40.0, 50.0, 450.0), "q height");
+}
+
+#[test]
+fn quirks_inline_block_line_uses_its_margin_box() {
+    let dom = document(
+        r#"<!-- quirks mode --><style>body{margin:0;font:20px/20px monospace} .ib{display:inline-block;width:10px;height:20px}</style><div id=c1><span id=s1 class=ib style="margin-top:-100px"></span></div><div id=c2><span id=s2 class=ib style="margin-top:-5px"></span></div><div id=c3><span id=s3 class=ib style="margin-top:10px"></span></div><div id=c4><span id=s4 class=ib style="margin-bottom:-5px"></span></div>"#,
+    );
+    assert_close(rect(&dom, "#c1"), (0.0, 0.0, 800.0, 0.0), "c1 height");
+    assert_close(rect(&dom, "#s1"), (0.0, -100.0, 10.0, 20.0), "s1 box");
+    assert_close(rect(&dom, "#c2"), (0.0, 0.0, 800.0, 15.0), "c2 height");
+    assert_close(rect(&dom, "#s2"), (0.0, -5.0, 10.0, 20.0), "s2 box");
+    assert_close(rect(&dom, "#c3"), (0.0, 15.0, 800.0, 30.0), "c3 height");
+    assert_close(rect(&dom, "#s3"), (0.0, 25.0, 10.0, 20.0), "s3 box");
+    assert_close(rect(&dom, "#c4"), (0.0, 45.0, 800.0, 15.0), "c4 height");
+    assert_close(rect(&dom, "#s4"), (0.0, 45.0, 10.0, 20.0), "s4 box");
+}
+
+#[test]
+fn quirks_list_item_keeps_its_line_strut() {
+    let dom = document(
+        r#"<!-- quirks mode --><style>body{margin:0;font:20px/50px monospace} #li{display:list-item;list-style:none} #s{display:inline-block;width:1px;height:1px}</style><li id=li><br><span id=s></span></li>"#,
+    );
+    assert_close(rect(&dom, "#li"), (0.0, 0.0, 800.0, 100.0), "li height");
+    assert_close(rect(&dom, "#s"), (0.0, 81.0, 1.0, 1.0), "s box");
+}
+
+#[test]
+fn quirks_reversed_list_skips_a_nested_list_reset() {
+    let html = r#"<!doctype html><style>:root{font:10px/1 monospace} ol{list-style:none} ol::before,li::before{content:counters(list-item,".") "|"}</style><ol reversed><ol reversed><li style="counter-increment:list-item 3"></li><li style="counter-increment:list-item 1"></li><li style="counter-increment:list-item 8"></li></ol><li style="counter-increment:list-item 3"></li><li style="counter-increment:list-item 1"></li><li style="counter-increment:list-item 8"></li></ol>"#;
+    let reference = html.replacen("<ol reversed>", r#"<ol start="-19">"#, 1);
+    let reversed = document(html);
+    let expected = document(&reference);
+    let items = reversed.query_selector_all("li").expect("list items");
+    let expected_items = expected.query_selector_all("li").expect("list items");
+    assert_eq!(items.len(), expected_items.len(), "same list items");
+    for (item, expected_item) in items.iter().zip(expected_items.iter()) {
+        let got = reversed.test_bounding_rect(*item as u32);
+        let want = expected.test_bounding_rect(*expected_item as u32);
+        assert_close(got, want, "list item rect");
+    }
+}
+
+#[test]
+fn empty_inline_in_a_nonempty_line_keeps_its_edges() {
+    let dom = document(
+        r#"<!doctype html><style>body{margin:0;font:10px/1 monospace}</style><div id=d style="margin-left:40px">AB<span id=s></span><span id=q>x</span></div><div id=e style="margin-left:40px"><span id=t></span></div>"#,
+    );
+    let s = rect(&dom, "#s");
+    let q = rect(&dom, "#q");
+    assert!(s.2.abs() <= 0.5, "s width: got {}", s.2);
+    let close = |a: f32, b: f32| (a - b).abs() <= 0.5;
+    assert!(
+        close(s.0, q.0) && close(s.1, q.1) && close(s.3, q.3),
+        "s box {s:?} must match q box {q:?} in x, y and height"
+    );
+    assert_close(rect(&dom, "#t"), (40.0, 10.0, 0.0, 0.0), "t box");
+}
+
+// ---- default margins at the edge of a quirks container -------------------
+
+const QUIRKS_PAGE_START: &str = "<html><style>p,ul{line-height:20px;font-size:16px}td{padding:0}table{border-spacing:0}</style>";
+
+fn quirks_page(body_css: &str, html: &str) -> DomHandle {
+    document(&format!(
+        "{QUIRKS_PAGE_START}<style>body{{{body_css}}}</style>{html}"
+    ))
+}
+
+fn assert_y(body_css: &str, html: &str, selector: &str, want: f32) {
+    let dom = quirks_page(body_css, html);
+    let got = rect(&dom, selector).1;
+    assert!((got - want).abs() <= 0.5, "{html}: y={got}, want {want}");
+}
+
+#[test]
+fn quirks_default_start_margins_are_dropped_at_the_body_edge() {
+    assert_y("margin:0", "<p id=x>x</p>", "#x", 0.0);
+    assert_y("margin:8px", "<p id=x>", "#x", 8.0);
+    assert_y(
+        "margin:0",
+        r#"<p id=x style="margin-top:16px">"#,
+        "#x",
+        16.0,
+    );
+    assert_y(
+        "margin:0",
+        "<style>p{margin-top:16px}</style><p id=x>",
+        "#x",
+        16.0,
+    );
+    assert_y("margin:0", "<div><p id=x>", "#x", 0.0);
+    assert_y(
+        "margin:8px",
+        r#"<div style="margin-top:5px"><p id=x>"#,
+        "#x",
+        8.0,
+    );
+    assert_y(
+        "margin:8px",
+        r#"<div style="margin-top:30px"><p id=x>"#,
+        "#x",
+        30.0,
+    );
+    assert_y("margin:0", "<p></p><p id=x>", "#x", 0.0);
+    assert_y(
+        "margin:8px",
+        r#"<div style="overflow:hidden"><p id=x>"#,
+        "#x",
+        24.0,
+    );
+    assert_y(
+        "margin:8px",
+        r#"<div style="display:flex"><p id=x>"#,
+        "#x",
+        24.0,
+    );
+    assert_y("margin:0;overflow:hidden", "<p id=x>", "#x", 0.0);
+    assert_y(
+        "margin:0",
+        "<p id=x>a</p><p id=y>b</p>",
+        "#y",
+        36.0,
+    );
+}
+
+#[test]
+fn standards_default_start_margins_are_kept_at_the_body_edge() {
+    let dom = document(
+        r#"<!DOCTYPE html><html><style>p,ul{line-height:20px;font-size:16px}td{padding:0}table{border-spacing:0}</style><style>body{margin:0}</style><p id=x>x</p>"#,
+    );
+    assert_close(rect(&dom, "#x"), (0.0, 16.0, 800.0, 20.0), "x box");
+}
+
+fn assert_cell_height(cell: &str, want: f32) {
+    let dom = quirks_page("margin:0", &format!("<table><tr>{cell}</tr></table>"));
+    let got = height(&dom, "#t");
+    assert!((got - want).abs() <= 0.5, "{cell}: height={got}, want {want}");
+}
+
+#[test]
+fn quirks_default_end_margins_are_dropped_at_the_cell_edge() {
+    assert_cell_height("<td id=t><p>x</p></td>", 20.0);
+    assert_cell_height(
+        r#"<td id=t><p style="margin:16px 0">x</p></td>"#,
+        52.0,
+    );
+    assert_cell_height("<td id=t><div><p>x</p></div></td>", 20.0);
+    assert_cell_height("<td id=t><ul><li>x</ul></td>", 36.0);
+    assert_cell_height("<td id=t><p></p><p>x</p></td>", 20.0);
+}
+
+#[test]
+fn a_pseudo_list_item_gets_a_marker() {
+    let dom = document(
+        r#"<!DOCTYPE html><style>li::before,li::after{display:list-item;content:"x"}</style><ol><li id=l>Foo</ol>"#,
+    );
+    let doc = dom.doc_for_test().borrow();
+    let boxes = doc.layout.boxes();
+    let dump = format!("{boxes:?}");
+    let markers = dump.matches("pseudo: Marker").count();
+    assert_eq!(markers, 3, "marker boxes: {markers}");
+}

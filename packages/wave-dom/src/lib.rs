@@ -350,6 +350,7 @@ pub(crate) struct RareDocumentData {
     pub url_target_dirty: bool,
     pub print_media: bool,
     pub dark_color_scheme: bool,
+    pub terminal_ua: bool,
     pub preserve_damage: bool,
     pub has_size_container: bool,
     pub size_container_nodes: Vec<NodeId>,
@@ -392,6 +393,7 @@ impl Default for RareDocumentData {
             url_target_dirty: false,
             print_media: false,
             dark_color_scheme: false,
+            terminal_ua: false,
             preserve_damage: false,
             has_size_container: false,
             size_container_nodes: Vec::new(),
@@ -556,6 +558,7 @@ impl Document {
             AllowImportRules::No,
         );
         let arc = ServoArc::new(sheet);
+        self.rare_doc_mut().terminal_ua = true;
         let guard = self.shared_lock.read();
         self.stylist
             .append_stylesheet(style::stylesheets::DocumentStyleSheet(arc), &guard);
@@ -584,6 +587,14 @@ impl Document {
     #[inline]
     pub fn is_quirks_mode(&self) -> bool {
         self.quirks_mode == QuirksMode::Quirks
+    }
+
+    /// Whether the terminal user-agent stylesheet was appended.
+    #[inline]
+    pub fn is_terminal_mode(&self) -> bool {
+        self.rare_doc
+            .as_deref()
+            .is_some_and(|rare| rare.terminal_ua)
     }
 
     /// Borrow the document's Stylo animation set.

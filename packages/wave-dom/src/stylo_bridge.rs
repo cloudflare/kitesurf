@@ -47,7 +47,10 @@ use style::invalidation::element::relative_selector::{
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::media_queries::MediaType;
 use style::properties::style_structs::Font;
-use style::properties::{parse_style_attribute, ComputedValues, PropertyDeclarationBlock};
+use style::properties::{
+    parse_style_attribute, CSSWideKeyword, ComputedValues, LonghandId, PropertyDeclarationBlock,
+    PropertyDeclarationId,
+};
 use style::queries::values::{
     PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
 };
@@ -2442,6 +2445,69 @@ fn inherited_search_direction(element: WaveNode<'_>) -> ElementSelectorFlags {
 }
 
 impl Document {
+    /// Whether the user agent style sheet gives `node` a block start or end margin.
+    pub fn has_default_margin(&self, node: NodeId, end: bool) -> bool {
+        let Some(el) = self.element(node) else {
+            return false;
+        };
+        if !el.ns.is_html() {
+            return false;
+        }
+        let name = &*el.local_name;
+        let listed = if end {
+            matches!(name, "p" | "pre" | "listing" | "xmp")
+        } else {
+            matches!(
+                name,
+                "p" | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "blockquote"
+                    | "ul"
+                    | "ol"
+                    | "dl"
+                    | "menu"
+                    | "dir"
+                    | "pre"
+                    | "listing"
+                    | "xmp"
+            )
+        };
+        if !listed {
+            return false;
+        }
+        let Some(style) = computed_style(self, node) else {
+            return false;
+        };
+        let Some(rules) = style.rules.as_ref() else {
+            return false;
+        };
+        let guard = self.shared_lock.read();
+        for rule in rules.self_and_ancestors() {
+            let Some(source) = rule.style_source() else {
+                continue;
+            };
+            let declares = source.read(&guard).declarations().iter().any(|decl| {
+                let PropertyDeclarationId::Longhand(id) = decl.id() else {
+                    return false;
+                };
+                let side = if end {
+                    matches!(id, LonghandId::MarginBottom | LonghandId::MarginBlockEnd)
+                } else {
+                    matches!(id, LonghandId::MarginTop | LonghandId::MarginBlockStart)
+                };
+                side && decl.get_css_wide_keyword() != Some(CSSWideKeyword::Revert)
+            });
+            if declares {
+                return rule.cascade_level().origin() == CascadeOrigin::UA;
+            }
+        }
+        false
+    }
+
     /// Whether the document has any relative selector to invalidate.
     pub(crate) fn has_relative_selectors(&self) -> bool {
         self.has_shadow_roots()

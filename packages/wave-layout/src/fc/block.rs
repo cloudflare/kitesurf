@@ -4,7 +4,7 @@
 
 //! Block formatting context layout: intrinsic sizing, margin collapse, floats, and BFCs.
 
-use crate::box_tree::BoxKind;
+use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{
     ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut, OofCandidate,
     OofStaticPosition,
@@ -19,6 +19,8 @@ use crate::style_extract::{
     AlignValue, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, LengthPctAuto,
     OverflowMode, PositionKind, TextAlign,
 };
+use wave_dom::{Document, NodeId};
+
 use crate::{BoxId, FragmentId};
 
 pub use inner::{layout_block, measure_block};
@@ -32,6 +34,58 @@ pub(crate) use inner::{
 #[rustfmt::skip]
 mod inner {
     use super::*;
+
+    fn append_start_margin(strut: &mut MarginStrut, doc: Option<&Document>, node: Option<NodeId>, margin: f32) {
+        if strut.ignores_quirky && node.is_some_and(|node| doc.is_some_and(|doc| doc.has_default_margin(node, false))) {
+            strut.append_quirky(margin);
+        } else {
+            strut.append(margin);
+        }
+    }
+
+    fn append_end_margin(strut: &mut MarginStrut, doc: Option<&Document>, node: Option<NodeId>, margin: f32) {
+        if strut.ignores_quirky && node.is_some_and(|node| doc.is_some_and(|doc| doc.has_default_margin(node, true))) {
+            strut.append_quirky(margin);
+        } else {
+            strut.append(margin);
+        }
+    }
+
+    fn last_in_flow_child(boxes: &BoxTree, box_id: BoxId) -> Option<BoxId> {
+        let mut last = None;
+        let mut child = boxes.get(box_id).and_then(|node| node.first_child);
+        while let Some(id) = child {
+            let Some(node) = boxes.get(id) else { break };
+            let style = boxes.style_by_id(node.style_id);
+            if !is_oof(style) && style.float == FloatSide::None && !node.is_outside_marker() {
+                last = Some(id);
+            }
+            child = node.next_sibling;
+        }
+        last
+    }
+
+    fn quirky_cell_end(ctx: &LayoutCtx<'_>, boxes: &BoxTree, cell: BoxId, basis: f32, mode: WritingMode, dir: Direction) -> MarginStrut {
+        let mut strut = MarginStrut::default();
+        strut.ignores_quirky = true;
+        let doc = ctx.doc;
+        let mut current = last_in_flow_child(boxes, cell);
+        while let Some(box_id) = current {
+            let Some(node) = boxes.get(box_id) else { break };
+            let style = boxes.style_by_id(node.style_id);
+            let edges = resolve_edges(style, basis, mode, dir);
+            append_end_margin(&mut strut, doc, node.node_id, edges.logical.margin.block_end.unwrap_or(0.0));
+            let block_style = if mode.is_vertical() { style.width } else { style.height };
+            let open_bottom = matches!(node.kind, BoxKind::Block | BoxKind::AnonymousBlock)
+                && edges.logical.border.block_end == 0.0
+                && edges.logical.padding.block_end == 0.0
+                && block_style.is_auto()
+                && !establishes_bfc_ctx(ctx, box_id, style, style.is_multicol());
+            if !open_bottom { break; }
+            current = last_in_flow_child(boxes, box_id);
+        }
+        strut
+    }
 
     #[derive(Clone, Copy, Debug, Default)]
     struct LogicalMargins { inline_start: Option<f32>, inline_end: Option<f32>, block_start: Option<f32>, block_end: Option<f32> }
@@ -270,13 +324,14 @@ mod inner {
             && matches!(style.display, DisplayMode::Block | DisplayMode::FlowRoot)
             && matches!(style.position, PositionKind::Static | PositionKind::Relative);
         let html_fill = is_html && space.quirks_mode && block_auto;
-        if html_fill && space.used_block.is_none() && explicit_content.is_none() {
-            let basis = space.pct_block.or(space.fixed_block).unwrap_or(space.available.block);
-            let fill = (basis - margin_block_start_initial - margin_block_end_initial - pb_block).max(0.0);
-            explicit_content = Some(fill.max(min_h).min(max_h));
-        }
+        let html_fill_content = (html_fill && space.used_block.is_none() && explicit_content.is_none())
+            .then(|| {
+                let basis = space.pct_block.or(space.fixed_block).unwrap_or(space.available.block);
+                let fill = (basis - margin_block_start_initial - margin_block_end_initial - pb_block).max(0.0);
+                fill.max(min_h).min(max_h)
+            });
         let fill_basis = (body_fill && space.used_block.is_none() && explicit_content.is_none())
-            .then(|| space.pct_block.or(space.fixed_block).unwrap_or(space.available.block));
+            .then_some(space.available.block);
         let vertical = mode.is_vertical();
         let width_definite = space.used_inline.is_some()
             || width_intrinsic
@@ -365,8 +420,17 @@ mod inner {
             };
             (space.bfc_inline_offset + start_border + start_padding, space.fragmentainer_offset + edges.logical.border.block_start + edges.logical.padding.block_start, if space.bfc_container_inline > 0.0 { space.bfc_container_inline } else { content_inline })
         };
+        let quirks_edges = space.quirks_mode && !ctx.doc.is_some_and(|doc| doc.is_terminal_mode());
+        let quirks_container = quirks_edges && (is_body || node.kind == BoxKind::TableCell);
+        let top_edge_quirky = quirks_container || space.top_strut.ignores_quirky;
+        let walker_quirky = quirks_container || (collapse_top && space.top_strut.ignores_quirky);
         let mut collapsed_top = MarginStrut::default();
-        collapsed_top.append(margin_block_start_initial);
+        collapsed_top.ignores_quirky = top_edge_quirky;
+        append_start_margin(&mut collapsed_top, ctx.doc, node_id, margin_block_start_initial);
+        let mut pending = MarginStrut::default();
+        pending.ignores_quirky = walker_quirky;
+        let mut open_strut = if collapse_top { space.top_strut } else { MarginStrut::default() };
+        open_strut.ignores_quirky |= walker_quirky;
         let oof_mark = ctx.oof_candidates.len();
         let provisional_block = explicit_content.unwrap_or(0.0);
         let provisional_phys = if vertical { PhysicalSize { width: provisional_block, height: layout_inline } } else { PhysicalSize { width: layout_inline, height: provisional_block } };
@@ -393,16 +457,16 @@ mod inner {
             marker: ctx.line_marker(box_id),
             ctx, exclusions, space, content_inline: layout_inline, content_phys: provisional_phys,
             span_inline: multicol_spec.map(|_| content_inline),
-            definite_content_block: explicit_content.or(look_through), child_pct_block,
+            definite_content_block: explicit_content.or(look_through).or(html_fill_content), child_pct_block,
             mode, dir: box_dir, content_origin_x, content_origin_y,
             logical_padding: own_padding,
             border_start: LogicalPoint { inline: edges.logical.border.inline_start, block: edges.logical.border.block_start },
             scroll_end, reverse_x, reverse_y,
-            container_frag: fragment_id, cursor: 0.0, pending: MarginStrut::default(),
+            container_frag: fragment_id, cursor: 0.0, pending,
             collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
             stretch_collapses: (collapse_top, collapse_bottom),
             quirk_pct_block: explicit_content.or(definite_from_space).is_none(),
-            open_strut: if collapse_top { space.top_strut } else { MarginStrut::default() },
+            open_strut,
             parent_margin_bottom: margin_block_end_initial,
             bfc_inline_offset, bfc_block_offset, bfc_container_inline,
             first_baseline: None, last_baseline: None,
@@ -413,6 +477,11 @@ mod inner {
         walker.walk(box_id);
         walker.finish_marker();
         let Walker { ctx, exclusions, cursor, pending, first_baseline, last_baseline, ink, max_x, max_y, min_x, min_y, intrinsic, has_solid_child, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, .. } = walker;
+        let pending = if quirks_edges && node.kind == BoxKind::TableCell {
+            quirky_cell_end(ctx, boxes, box_id, layout_inline, mode, box_dir)
+        } else {
+            pending
+        };
         let used_height_zero = explicit_content.unwrap_or(0.0).max(min_h).min(max_h).max(0.0) <= 0.0;
         let self_collapsing_parent = !establishes
             && edges.logical.border.block_start == 0.0 && edges.logical.padding.block_start == 0.0 && edges.logical.border.block_end == 0.0 && edges.logical.padding.block_end == 0.0
@@ -467,6 +536,11 @@ mod inner {
         });
         if let Some(height) = multicol_height {
             content_block = explicit_content.unwrap_or(height);
+        }
+        if let Some(fill) = html_fill_content {
+            if explicit_content.is_none() && ratio_derived_block.is_none() {
+                content_block = content_block.max(fill);
+            }
         }
         if let Some(fill_basis) = fill_basis {
             if explicit_content.is_none() && ratio_derived_block.is_none() {
@@ -858,7 +932,8 @@ mod inner {
             let margin_inline_start = edges.logical.margin.inline_start.unwrap_or(0.0);
             let margin_inline_end = edges.logical.margin.inline_end.unwrap_or(0.0);
             let mut provisional_pending = self.pending;
-            provisional_pending.append(margin_block_start);
+            let child_node = self.ctx.boxes.get(child).and_then(|node| node.node_id);
+            append_start_margin(&mut provisional_pending, self.ctx.doc, child_node, margin_block_start);
             let (clear_start, clear_end) = clear_flags(style.clear, self.dir);
             let mut top_strut = self.open_strut;
             top_strut.combine(provisional_pending);
@@ -913,6 +988,7 @@ mod inner {
         #[allow(clippy::too_many_arguments)]
         fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, fragment: FragmentId, intrinsic: IntrinsicSizes) {
             let child_is_solid = self.ctx.last_block_is_solid;
+            let child_node = self.ctx.boxes.get(child).and_then(|node| node.node_id);
             let InFlowPlan { edges, space, avoid_floats, child_bfc, floats_before, .. } = plan;
             let (avoid_floats, child_bfc) = (*avoid_floats, *child_bfc);
             let base_pending = self.pending;
@@ -953,7 +1029,7 @@ mod inner {
                 self.ctx.fragments.set_margin(fragment, margin);
             }
             let mut combined_pending = base_pending;
-            combined_pending.append(margin_logical.block_start.unwrap_or(0.0));
+            append_start_margin(&mut combined_pending, self.ctx.doc, child_node, margin_logical.block_start.unwrap_or(0.0));
             let clears_open = self.exclusions.clears_open_float_before(clear_start, clear_end, *floats_before);
             let pre_clear_top = if clears_open {
                 self.strut_before_child().sum() - self.open_strut.sum()
@@ -1015,7 +1091,7 @@ mod inner {
             } else if self.collapse_top_open {
                 if self_collapsing {
                     self.pending = combined_pending;
-                    self.pending.append(margin_logical.block_end.unwrap_or(0.0));
+                    append_end_margin(&mut self.pending, self.ctx.doc, child_node, margin_logical.block_end.unwrap_or(0.0));
                     placed_border_top = 0.0;
                     advance_cursor = false;
                 } else {
@@ -1043,7 +1119,7 @@ mod inner {
             if advance_cursor {
                 if self_collapsing {
                     self.pending = combined_pending;
-                    self.pending.append(margin_logical.block_end.unwrap_or(0.0));
+                    append_end_margin(&mut self.pending, self.ctx.doc, child_node, margin_logical.block_end.unwrap_or(0.0));
                 } else {
                     self.cursor = placed_border_top + child_block.max(0.0);
                     self.pending = MarginStrut::default();

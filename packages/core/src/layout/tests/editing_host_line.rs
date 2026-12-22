@@ -109,14 +109,19 @@ fn an_inherited_editable_element_gets_no_line() {
         body{margin:0;font:16px/30px monospace}
     </style>
     <div contenteditable><div id=child></div></div>
-    <div contenteditable><span id=inline></span></div>
+    <div contenteditable><span id=inline></span></div><span id=ref>x</span>
     "##;
     let dom = DomHandle::new(html, "https://test.example/");
     dom.set_viewport(800, 600);
     dom.resolve_layout();
 
     assert_near(height(&dom, "#child"), 0.0, "inherited editable block");
-    assert_near(height(&dom, "#inline"), 0.0, "inherited editable inline");
+    let inline = height(&dom, "#inline");
+    let reference = height(&dom, "#ref");
+    assert!(
+        (inline - reference).abs() <= 0.5,
+        "inherited editable inline: got {inline}, reference {reference}"
+    );
 }
 
 #[test]

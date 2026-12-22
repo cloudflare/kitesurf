@@ -1072,8 +1072,25 @@ impl Builder<'_> {
         if kind.is_none() && style.display != DisplayMode::Contents {
             return;
         }
+        let is_list_item =
+            style.display == DisplayMode::ListItem || style.is_inline_list_item();
         let mut ops = self.pseudo_counter_ops(node, pseudo);
         self.resolve_reversed_starts(node, &mut ops);
+        if is_list_item
+            && !ops.iter().any(|op| matches!(op, CounterOp::Increment { name, .. } if name == "list-item"))
+        {
+            let at = ops
+                .iter()
+                .position(|op| matches!(op, CounterOp::Set { .. }))
+                .unwrap_or(ops.len());
+            ops.insert(
+                at,
+                CounterOp::Increment {
+                    name: "list-item".to_string(),
+                    delta: 1,
+                },
+            );
+        }
         self.counters.enter_pseudo(&ops);
         let quotes = self.pseudo_quotes(node, pseudo);
         let Some(content) = self.eval_content(&style, &quotes) else {
@@ -1096,6 +1113,29 @@ impl Builder<'_> {
         let scope = self.enter_generated_letter_scope(kind, style_id, &content);
         let pseudo_box = self.tree.alloc_box(BoxNode::new(kind, None, style_id));
         self.tree.set_pseudo_source(pseudo_box, node, pseudo);
+        if is_list_item {
+            let (marker_style, inside) = {
+                let style_data = self.tree.style_by_id(style_id);
+                (
+                    marker_style_from_box(style_data.list_style_type),
+                    style_data.list_style_inside || style_data.is_inline_list_item(),
+                )
+            };
+            let symbol = symbol_list_style(&marker_style);
+            let ordinal = self.counters.value("list-item");
+            let text = format_marker(&marker_style, ordinal, &mut self.counter_styles);
+            if let Some(marker) = self.alloc_marker_box(
+                node,
+                style_id,
+                None,
+                inside,
+                text.unwrap_or_default(),
+                None,
+                symbol,
+            ) {
+                self.tree.append_child(pseudo_box, marker);
+            }
+        }
         if !content.is_empty() {
             let text_style = self.text_style_for(style_id);
             self.append_generated_text(pseudo_box, content, text_style, (node, pseudo));
@@ -1247,10 +1287,36 @@ impl Builder<'_> {
         if !ops.is_empty() {
             self.counters.exit_pseudo();
         }
-        let mut text = text.unwrap_or_default();
-        if image.is_none() && text.is_empty() {
-            return;
+        if let Some(marker) = self.alloc_marker_box(
+            node,
+            style,
+            marker_pseudo,
+            inside,
+            text.unwrap_or_default(),
+            image,
+            symbol,
+        ) {
+            self.child_stack.push(marker);
         }
+    }
+
+    /// Allocate the marker box of a list item from its resolved content. `marker_pseudo` is the
+    /// item's `::marker` style when one matched; a pseudo-element list item passes `None`.
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_marker_box(
+        &mut self,
+        node: NodeId,
+        style: StyleId,
+        marker_pseudo: Option<BoxStyle>,
+        inside: bool,
+        text: String,
+        image: Option<NaturalSize>,
+        symbol: Option<ListStyleType>,
+    ) -> Option<BoxId> {
+        if image.is_none() && text.is_empty() {
+            return None;
+        }
+        let mut text = text;
         let base_style = match marker_pseudo {
             Some(marker) => self.tree.push_style(marker),
             None => style,
@@ -1274,9 +1340,9 @@ impl Builder<'_> {
                 node.flags |= BOX_FLAG_OUTSIDE_MARKER;
             }
         }
-        self.child_stack.push(marker);
         self.tree
             .set_pseudo_source(marker, node, PseudoElement::Marker);
+        Some(marker)
     }
 
     fn marker_style_for_node(&self, node: NodeId, style: StyleId) -> MarkerStyle {
@@ -2056,7 +2122,7 @@ fn scan_children(
             break;
         }
         if resets_counter_name(doc, rules, child, name, is_list_item_counter) {
-            break;
+            continue;
         }
         scan_reversed(doc, rules, child, name, is_list_item_counter, scan, budget);
     }
