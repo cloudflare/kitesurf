@@ -71,7 +71,8 @@ pub(super) fn push_call(
     Some(push(vm, &target, place))
 }
 
-/// Pushes a constructor frame with a fast prototype lookup and allocation.
+/// Pushes a constructor frame with a fast prototype lookup and allocation. `false` leaves
+/// everything as it was, and otherwise the loop finds the frame on top.
 #[inline(never)]
 pub(crate) fn push_construct_fast(
     vm: &mut Vm,
@@ -79,7 +80,7 @@ pub(crate) fn push_construct_fast(
     a: u8,
     argc: u8,
     resume_pc: u32,
-) -> Option<Resume> {
+) -> bool {
     let site = CallSite {
         caller_base: vm.top_reg_base(),
         a,
@@ -88,8 +89,7 @@ pub(crate) fn push_construct_fast(
         resume_pc,
     };
     let limit = vm.heap.call_limit();
-    let frame = push_construct(vm, limit, callee, site)?;
-    Some(Resume::at(vm, &frame))
+    push_construct(vm, limit, callee, site).is_some()
 }
 
 /// Does for `new` what `push_call` does for a call.

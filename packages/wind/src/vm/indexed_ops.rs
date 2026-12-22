@@ -6,7 +6,7 @@
 //! every element, and cuts nearly every sum to 32 bits.
 
 use super::dispatch_cold::{Pin, fast_get_elem, fast_set_elem};
-use super::{OpResult, Vm, ic, ops};
+use super::{ExtOutcome, OpResult, Vm, ic, ops};
 use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{ElemIndex, Opcode, WrapOperand, decode_a, decode_b, decode_c};
 use crate::host::HostHooks;
@@ -14,13 +14,25 @@ use crate::value::{TAG_INT32, Value};
 
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 
-/// How an instruction ended whose work was done outside of the interpreter loop. It fits in a
-/// machine register, unlike an `OpResult`, which would go through memory.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Ran {
+/// How an instruction ended that has stored its own result, as calls and element accesses do. It
+/// fits in a machine register, unlike an `OpResult` or a `CallOutcome`, which go through memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ran {
     Done,
+    /// The loop continues in the top frame, like after `OpResult::Caught`. A call that pushed a
+    /// frame ends in the same way.
     Caught,
     Unhandled,
+}
+
+impl From<Ran> for ExtOutcome {
+    fn from(ran: Ran) -> Self {
+        match ran {
+            Ran::Done => Self::Continue,
+            Ran::Caught => Self::Caught,
+            Ran::Unhandled => Self::Unhandled,
+        }
+    }
 }
 
 /// Leaves with any result that is not a value, as `?` does with errors.
@@ -186,7 +198,10 @@ fn read_at(
     index: ElemIndex,
     pc: u32,
 ) -> OpResult {
-    let value = value_of!(ic::get_elem_slow(vm, host, object, key, None, pc));
+    let mut value = ic::get_elem_by_name(vm, object, key);
+    if value.is_empty() {
+        value = value_of!(ic::get_elem_slow(vm, host, object, key, None, pc));
+    }
     if !index.value_to_int() {
         return OpResult::Value(value);
     }
@@ -209,7 +224,7 @@ pub(super) fn set_at_rest(vm: &mut Vm, word: u32, index: u32, pc: u32, host: Hos
     let value = *register(vm, decode_c(word));
     let place = (vm.top_reg_base() + usize::from(decode_b(word)), index);
     let result = if let Some(key) = number_key(vm, place) {
-        ic::set_elem_slow(vm, host, target, key, value, pc)
+        write_at(vm, host, target, key, value, pc)
     } else {
         let roots = vm.enter_roots();
         vm.root_temp(target);
@@ -217,7 +232,7 @@ pub(super) fn set_at_rest(vm: &mut Vm, word: u32, index: u32, pc: u32, host: Hos
         let result = match convert_key(vm, host, place, pc) {
             OpResult::Value(key) => {
                 vm.root_temp(key);
-                ic::set_elem_slow(vm, host, target, key, value, pc)
+                write_at(vm, host, target, key, value, pc)
             }
             other => other,
         };
@@ -225,6 +240,20 @@ pub(super) fn set_at_rest(vm: &mut Vm, word: u32, index: u32, pc: u32, host: Hos
         result
     };
     settle(vm, result, None)
+}
+
+fn write_at(
+    vm: &mut Vm,
+    host: Host<'_>,
+    target: Value,
+    key: Value,
+    value: Value,
+    pc: u32,
+) -> OpResult {
+    if ic::set_elem_by_name(vm, target, key, value) {
+        return OpResult::Value(value);
+    }
+    ic::set_elem_slow(vm, host, target, key, value, pc)
 }
 
 /// Computes the index for a number and takes the step, with doubles where integers are too small.
@@ -273,16 +302,4 @@ fn convert_key(
         (0, true) => ops::bitwise_slow(vm, host, Opcode::BitOr, moved, shift, pc),
         _ => ops::bitwise_slow(vm, host, Opcode::Shr, moved, shift, pc),
     }
-}
-
-/// Continues after an instruction whose work was done outside of the loop.
-/// The fast paths do not come here, because they never move the registers.
-macro_rules! after_rest {
-    ($vm:expr, $pin:expr, $pc:expr, $ran:expr) => {
-        match $ran {
-            Ran::Done => $pin.regs = Pin::registers($vm),
-            Ran::Caught => resume_top!($vm, $pin, $pc),
-            Ran::Unhandled => return RunStep::Return(Value::UNDEFINED),
-        }
-    };
 }

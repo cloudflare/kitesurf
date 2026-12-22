@@ -48,7 +48,7 @@ impl Resume {
     }
     /// Continues in the top frame after anything but the fast paths has changed the frames: an
     /// exception, an accessor, `super()` or a call that had to prepare something.
-    #[inline(never)]
+    #[inline(always)]
     pub(super) fn top(vm: &mut Vm) -> Option<Self> {
         let frame = vm.frames.last().copied()?;
         if frame.body == 0 {
@@ -61,19 +61,10 @@ impl Resume {
 impl Pin {
     /// Finds the registers of the running function again. Its frame knows where they start, so
     /// the loop does not have to.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub(super) fn registers(vm: &mut Vm) -> *mut Value {
         let base = vm.top_reg_base();
-        vm.regs.as_mut_ptr().wrapping_add(base)
-    }
-    /// Stores what a helper returned and finds the registers again, because the helper may have
-    /// moved them.
-    #[inline(always)]
-    pub(super) fn store_result(vm: &mut Vm, dest: u8, value: Value) -> *mut Value {
-        let base = vm.top_reg_base();
-        if let Some(register) = vm.regs.get_mut(base + usize::from(dest)) {
-            *register = value;
-        }
         vm.regs.as_mut_ptr().wrapping_add(base)
     }
     /// The address of an instruction. Frames and helpers know instructions by their numbers, and

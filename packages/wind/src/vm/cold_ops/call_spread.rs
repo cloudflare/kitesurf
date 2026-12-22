@@ -5,7 +5,7 @@
 //! Spread and holder-array calls.
 
 use super::super::call::{call_ic, construct_ic};
-use super::super::{CallOutcome, ExtOutcome, iter};
+use super::super::{ExtOutcome, iter};
 use super::{ExtArgs, error_outcome, holder_array_values, read_reg, set_dest};
 use crate::host::HostHooks;
 use crate::value::Value;
@@ -72,17 +72,12 @@ fn call_in_window(
     vm.regs[base + first..base + end].copy_from_slice(values);
     let argc = values.len() as u8;
     let resume_pc = instr_pc + 2;
-    let outcome = if construct {
+    let ran = if construct {
         construct_ic(vm, host, callee, argc, instr_pc, resume_pc)
     } else {
         call_ic(vm, host, callee, argc, instr_pc, resume_pc)
     };
-    Some(match outcome {
-        CallOutcome::Pushed => ExtOutcome::Pushed,
-        CallOutcome::Value(_) => ExtOutcome::Continue,
-        CallOutcome::Caught => ExtOutcome::Caught,
-        CallOutcome::Unhandled => ExtOutcome::Unhandled,
-    })
+    Some(ran.into())
 }
 
 #[cfg(test)]
