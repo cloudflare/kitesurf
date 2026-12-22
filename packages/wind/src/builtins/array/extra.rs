@@ -248,24 +248,55 @@ fn array_for_each(
     })
 }
 
+// Callbacks can nest hundreds of levels deep, and each level keeps the frame of its method. The
+// helpers below are not inlined, so that what they need does not stay on the stack.
+
+/// Creates the result object when the array has a species constructor of its own.
+#[inline(never)]
+fn species_target(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: Value,
+    len: u64,
+) -> R<Option<Value>> {
+    let species = species_info(vm, host, source)?;
+    let target = construct_species(vm, host, species, len)?;
+    if let Some(value) = target {
+        vm.root_temp(value);
+    }
+    Ok(target)
+}
+
+#[inline(never)]
+fn empty_results(len: u64) -> R<Vec<Value>> {
+    let too_long = || err(ErrorKind::RangeError, "invalid array length");
+    if len > MAX_ARRAY_MATERIALIZE_LEN {
+        return Err(too_long());
+    }
+    let mut results = Vec::new();
+    results
+        .try_reserve_exact(len as usize)
+        .map_err(|_| too_long())?;
+    results.resize(len as usize, Value::EMPTY);
+    Ok(results)
+}
+
+#[inline(never)]
+fn finish_results(vm: &mut Vm, target: Option<Value>, results: Vec<Value>) -> R<Value> {
+    match target {
+        Some(result) => Ok(result),
+        None => make_array_owned(vm, results),
+    }
+}
+
 fn array_map(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let this_arg = arg(args, 1);
     with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        let species = species_info(vm, host, list.source)?;
-        let target = construct_species(vm, host, species, list.len)?;
-        if target.is_none() && list.len > MAX_ARRAY_MATERIALIZE_LEN {
-            return Err(err(ErrorKind::RangeError, "invalid array length"));
-        }
-        if let Some(value) = target {
-            vm.root_temp(value);
-        }
-        let mut results: Vec<Value> = Vec::new();
-        if target.is_none() {
-            results
-                .try_reserve_exact(list.len as usize)
-                .map_err(|_| err(ErrorKind::RangeError, "invalid array length"))?;
-            results.resize(list.len as usize, Value::EMPTY);
-        }
+        let target = species_target(vm, host, list.source, list.len)?;
+        let mut results = match target {
+            Some(_) => Vec::new(),
+            None => empty_results(list.len)?,
+        };
         for index in 0..list.len {
             let Some(value) = present_at(vm, host, list.source, index)? else {
                 continue;
@@ -277,10 +308,7 @@ fn array_map(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
                 None => results[index as usize] = mapped,
             }
         }
-        match target {
-            Some(result) => Ok(result),
-            None => make_array_owned(vm, results),
-        }
+        finish_results(vm, target, results)
     })
 }
 
@@ -292,11 +320,7 @@ fn array_filter(
 ) -> R<Value> {
     let this_arg = arg(args, 1);
     with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        let species = species_info(vm, host, list.source)?;
-        let target = construct_species(vm, host, species, 0)?;
-        if let Some(value) = target {
-            vm.root_temp(value);
-        }
+        let target = species_target(vm, host, list.source, 0)?;
         let mut results: Vec<Value> = Vec::new();
         let mut count = 0u64;
         for index in 0..list.len {
@@ -316,10 +340,7 @@ fn array_filter(
             }
             count += 1;
         }
-        match target {
-            Some(result) => Ok(result),
-            None => make_array_owned(vm, results),
-        }
+        finish_results(vm, target, results)
     })
 }
 
