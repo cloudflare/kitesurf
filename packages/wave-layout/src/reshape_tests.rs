@@ -1,0 +1,230 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use crate::fragment::FragmentPayload;
+use crate::geometry::{PhysicalPoint, PhysicalRect};
+use crate::{lookup_steps, FragmentId, LayoutEngine};
+use wave_dom::{Document, NodeId};
+use wave_text::TextContext;
+
+const HEAD: &str = "<!doctype html><html><head><style>\
+    body { margin: 0; } p { margin: 0; } b { display: inline-block; text-align: center; }\
+    #port { height: 200px; overflow: auto; } .narrow { width: 60px; }\
+    .pin { position: sticky; top: 0; } .cards p { break-inside: avoid; }\
+    .columns { columns: 3; column-gap: 0; column-fill: auto; width: 180px; height: 50px; }\
+    .cards { height: auto; column-fill: balance; } .columns p { line-height: 20px; }\
+    </style></head><body><div style='height:5000px'></div>";
+
+const PARAGRAPH: &str = "<p>text <b>one<br>longer</b> <span>more</span></p>";
+
+const LINKS: &str = "<p>one <a>line</a></p>\
+    <p class='narrow'>a <a>link that is on many lines</a></p>\
+    <p class='narrow'>an <a>element <i>inside another</i> on many lines</a></p>\
+    <div class='pin'>pinned <a>link</a></div>";
+
+const COLUMNS: &str = "<div class='columns'>\
+    <p>some text that <a>columns cut in several</a> parts</p>\
+    <p>after <a>it</a></p><div><p>nested text that <a>columns cut</a> too</p></div></div>\
+    <div class='columns'>unnamed text that <a>columns cut</a> as well</div>";
+
+struct Page {
+    doc: Document,
+    text: TextContext,
+    engine: LayoutEngine,
+}
+
+impl Page {
+    fn new(body: &str, evict: bool) -> Self {
+        let mut doc = Document::from_html(&format!("{HEAD}{body}</body></html>"));
+        doc.resolve_styles();
+        let (mut text, mut engine) = (TextContext::new(), LayoutEngine::new());
+        engine.set_inline_eviction_enabled(evict);
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        Self { doc, text, engine }
+    }
+
+    fn select(&self, selector: &str) -> Vec<NodeId> {
+        let nodes = self.doc.query_selector_all(self.doc.root(), selector);
+        nodes.expect("valid selector")
+    }
+
+    fn fragment(&self, node: NodeId) -> FragmentId {
+        self.engine.fragments().fragments_for_node(node)[0]
+    }
+
+    fn is_evicted(&self, node: NodeId) -> bool {
+        let fragment = self.engine.fragments().get(self.fragment(node));
+        let payload = fragment.expect("fragment").payload();
+        matches!(payload, FragmentPayload::EvictedInline { .. })
+    }
+
+    fn shape(&mut self, node: NodeId) -> bool {
+        let id = self.fragment(node);
+        let Self { doc, text, engine } = self;
+        engine.ensure_inline_shaped(doc, text, id)
+    }
+
+    fn scroll_to(&mut self, y: f32) -> usize {
+        let Self { doc, text, engine } = self;
+        engine.set_page_scroll(0.0, y);
+        engine.ensure_visible_inline_shaped(doc, text)
+    }
+
+    fn assert_matches_page_without_eviction(&self, body: &str) {
+        let fresh = Self::new(body, false);
+        self.assert_matches(&fresh, "p, b, span, a, i, .columns, .pin");
+    }
+
+    fn assert_matches(&self, fresh: &Self, selector: &str) {
+        let nodes = self.select(selector).into_iter();
+        for (node, fresh_node) in nodes.zip(fresh.select(selector)) {
+            let rects = self.rects(node);
+            assert!(!rects[0].is_empty(), "{node:?}");
+            assert_eq!(rects, fresh.rects(fresh_node), "{node:?}");
+        }
+    }
+
+    fn rects(&self, node: NodeId) -> [Vec<PhysicalRect>; 2] {
+        let content = self.doc.links(node).and_then(|links| links.first_child);
+        let content = content.expect("content");
+        [node, content].map(|node| self.engine.client_rects(node))
+    }
+}
+
+#[test]
+fn shaping_each_paragraph_in_turn_costs_its_own_depth() {
+    let [small, large] = [64, 256].map(|count| {
+        let body = PARAGRAPH.repeat(count);
+        let mut page = Page::new(&body, true);
+        let paragraphs = page.select("p");
+        let steps = lookup_steps::during(|| {
+            for &paragraph in &paragraphs {
+                assert!(page.shape(paragraph), "{paragraph:?}");
+            }
+        });
+        page.assert_matches_page_without_eviction(&body);
+        steps
+    });
+    assert!(small > 0);
+    assert!(
+        large <= small * 5,
+        "4x the paragraphs took {small} -> {large} steps"
+    );
+}
+
+#[test]
+fn shaping_an_inline_block_lays_out_its_paragraph_and_no_other() {
+    let body = PARAGRAPH.repeat(3);
+    let mut page = Page::new(&body, true);
+    let (paragraphs, blocks) = (page.select("p"), page.select("b"));
+    let evicted = page.fragment(blocks[1]);
+    assert!(page.shape(blocks[1]));
+    let (tree, shaped) = (page.engine.fragments(), page.fragment(blocks[1]));
+    assert!(tree.is_detached(evicted) && !tree.is_detached(shaped));
+    let shaped = paragraphs.iter().map(|&node| !page.is_evicted(node));
+    assert_eq!(shaped.collect::<Vec<_>>(), [false, true, false]);
+    assert!(!page.shape(paragraphs[1]), "already shaped");
+    page.shape(paragraphs[0]);
+    page.shape(paragraphs[2]);
+    page.assert_matches_page_without_eviction(&body);
+}
+
+#[test]
+fn scrolling_to_text_leaves_one_box_for_each_line_of_an_inline_element() {
+    let (mut page, mut fresh) = (Page::new(LINKS, true), Page::new(LINKS, false));
+    assert!(page.scroll_to(5000.0) > 0);
+    assert_eq!(fresh.scroll_to(5000.0), 0);
+    page.assert_matches(&fresh, "p, a, i, .pin");
+    let links = page.select("a").into_iter();
+    let lines = links.map(|link| page.engine.client_rects(link).len());
+    let lines: Vec<usize> = lines.collect();
+    assert_eq!((lines[0], lines[3]), (1, 1));
+    assert!(lines[1] > 1 && lines[2] > 1, "{lines:?}");
+    let Page { doc, text, engine } = &mut page;
+    let _ = engine.layout_document_incremental(doc, text);
+    assert!(engine.last_cache_hits() > 0, "shaped text is copied");
+    page.assert_matches(&fresh, "p, p a, i");
+}
+
+#[test]
+fn text_that_columns_cut_is_laid_out_once_with_all_of_them() {
+    let mut page = Page::new(COLUMNS, true);
+    let cut = page.select("p")[0];
+    let parts = page.engine.fragments().fragments_for_node(cut).to_vec();
+    assert!(parts.len() > 1, "the first paragraph is cut");
+    let Page { doc, text, engine } = &mut page;
+    let shaped: Vec<bool> = parts
+        .iter()
+        .map(|&part| engine.ensure_inline_shaped(doc, text, part))
+        .collect();
+    assert!(shaped[0] && !shaped[1..].contains(&true), "{shaped:?}");
+    for paragraph in page.select("p") {
+        assert!(!page.is_evicted(paragraph) && !page.shape(paragraph));
+    }
+    assert_eq!(page.scroll_to(0.0), 0, "the rest is out of sight");
+    assert_eq!(page.scroll_to(5000.0), 1);
+    page.scroll_to(0.0);
+    page.assert_matches_page_without_eviction(COLUMNS);
+}
+
+#[test]
+fn scrolling_to_columns_lays_each_of_them_out_once() {
+    let mut page = Page::new(COLUMNS, true);
+    assert_eq!(page.scroll_to(5000.0), 2);
+    assert_eq!(page.scroll_to(5000.0), 0);
+    page.scroll_to(0.0);
+    page.assert_matches_page_without_eviction(COLUMNS);
+}
+
+#[test]
+fn reading_cards_that_no_column_cuts_shapes_one_at_a_time() {
+    let [small, large] = [64, 256].map(|count| {
+        let cards = "<p>card</p>".repeat(count);
+        let mut page = Page::new(&format!("<div class='columns cards'>{cards}</div>"), true);
+        let cards = page.select("p");
+        assert!(page.shape(cards[0]) && page.is_evicted(cards[1]));
+        lookup_steps::during(|| {
+            for &card in &cards[1..] {
+                assert!(page.shape(card), "{card:?}");
+            }
+        })
+    });
+    assert!(small > 0);
+    assert!(
+        large <= small * 5,
+        "4x the cards took {small} -> {large} steps"
+    );
+}
+
+#[test]
+fn evicted_ruby_takes_the_space_that_shaped_ruby_takes() {
+    let body = "<p>text <ruby>base<rt>longer note</rt></ruby></p>".repeat(3);
+    let (evicted, shaped) = (Page::new(&body, true), Page::new(&body, false));
+    for paragraph in evicted.select("p") {
+        assert!(evicted.is_evicted(paragraph), "{paragraph:?}");
+    }
+    let nodes = evicted.select("p, ruby, rt").into_iter();
+    for (node, shaped_node) in nodes.zip(shaped.select("p, ruby, rt")) {
+        let rect = evicted.engine.bounding_client_rect(node).expect("rect");
+        assert!(rect.width > 0.0 && rect.height > 0.0, "{node:?}: {rect:?}");
+        let on_screen = shaped.engine.bounding_client_rect(shaped_node);
+        assert_eq!(Some(rect), on_screen, "{node:?}");
+    }
+}
+
+#[test]
+fn shaping_inside_a_scrolled_box_matches_a_page_without_eviction() {
+    let body = format!("<div id='port'>{}</div>", PARAGRAPH.repeat(120));
+    let mut page = Page::new(&body, true);
+    let port = page.fragment(page.select("#port")[0]);
+    let scrolled = PhysicalPoint { x: 0.0, y: 900.0 };
+    page.engine.scroll_mut().set(port, scrolled);
+    for paragraph in page.select("p") {
+        page.shape(paragraph);
+        assert!(!page.is_evicted(paragraph), "{paragraph:?}");
+    }
+    let top = PhysicalPoint::default();
+    page.engine.scroll_mut().set(port, top);
+    page.assert_matches_page_without_eviction(&body);
+}
