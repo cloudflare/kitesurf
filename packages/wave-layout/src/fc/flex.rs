@@ -676,6 +676,11 @@ mod helpers {
             measure.fixed_block = Some(cross);
             measure.available.block = cross;
         }
+        // Only a block reads the flag as its own height. A nested flex or grid container would pass
+        // it on to its items, which need not stretch.
+        if cfg.is_row && node.kind == BoxKind::Block {
+            measure.definite_block = stretched_cross.is_some() && !orthogonal;
+        }
         let (ortho, ortho_main, ortho_cross) = if orthogonal {
             let sizes = ctx.measure_intrinsic(child, &measure);
             let inline_size = sizes.max_content.max(sizes.min_content).max(0.0);
