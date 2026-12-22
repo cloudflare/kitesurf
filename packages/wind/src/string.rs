@@ -8,6 +8,8 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::Arena;
 use crate::value::StringId;
 
+mod text;
+
 /// Maximum combined UTF-16 length of one rope allocation.
 pub(crate) const MAX_STRING_UNITS: u32 = 1 << 28;
 
@@ -317,18 +319,39 @@ impl StringArena {
         self.live_bytes = self.live_bytes.saturating_sub(old_bytes) + new_bytes;
     }
 
-    pub(crate) fn code_unit_at(&self, mut id: StringId, mut index: u32) -> Option<u16> {
+    pub(crate) fn code_unit_at(&self, id: StringId, index: u32) -> Option<u16> {
+        self.find_unit(id, index, u32::MAX).unwrap_or(None)
+    }
+
+    /// Reads one unit of a string that a script indexes. Text built by appending is a chain with
+    /// a link for each piece, and a loop over it would otherwise follow that chain every time.
+    pub(crate) fn code_unit_for_index(&mut self, id: StringId, index: u32) -> Option<u16> {
+        const DEEP: u32 = 64;
+        self.find_unit(id, index, DEEP).unwrap_or_else(|| {
+            self.flatten(id);
+            self.code_unit_at(id, index)
+        })
+    }
+
+    /// Returns `None` when the unit is more than `steps` links away. It follows only the selected
+    /// branch, so that a deep rope does not consume the native call stack.
+    fn find_unit(&self, mut id: StringId, mut index: u32, steps: u32) -> Option<Option<u16>> {
         if index >= self.len(id) {
-            return None;
+            return Some(None);
         }
-        // Indexed reads need one unit, not a flattened copy. Follow only the
-        // selected branch so deep ropes do not consume the native call stack.
-        while id.is_gc_managed() {
-            match &self.get(id)?.kind {
+        for _ in 0..steps {
+            if !id.is_gc_managed() {
+                let bytes = Self::static_latin1(id).unwrap_or(&[]);
+                return Some(bytes.get(index as usize).copied().map(u16::from));
+            }
+            let Some(data) = self.get(id) else {
+                return Some(None);
+            };
+            match &data.kind {
                 StringKind::Latin1(bytes) => {
-                    return bytes.get(index as usize).copied().map(u16::from);
+                    return Some(bytes.get(index as usize).copied().map(u16::from));
                 }
-                StringKind::Utf16(units) => return units.get(index as usize).copied(),
+                StringKind::Utf16(units) => return Some(units.get(index as usize).copied()),
                 StringKind::Slice { parent, start, .. } => {
                     index += *start;
                     id = *parent;
@@ -344,10 +367,7 @@ impl StringArena {
                 }
             }
         }
-        Self::static_latin1(id)?
-            .get(index as usize)
-            .copied()
-            .map(u16::from)
+        None
     }
 
     pub(crate) fn next_code_point(&mut self, id: StringId, index: u32) -> Option<(StringId, u32)> {
@@ -413,9 +433,12 @@ impl StringArena {
             return;
         }
         match self.get(parent).map(|data| &data.kind) {
+            // A short piece of a long text must not cost a pass over the whole text.
+            // Parsers cut every token out of their source like this.
             Some(StringKind::Latin1(bytes)) => {
-                let units: Vec<u16> = bytes.iter().map(|&byte| u16::from(byte)).collect();
-                extend_slice(out, &units, start, len);
+                let begin = (start as usize).min(bytes.len());
+                let end = begin.saturating_add(len as usize).min(bytes.len());
+                out.extend(bytes[begin..end].iter().map(|&byte| u16::from(byte)));
             }
             Some(StringKind::Utf16(units)) => extend_slice(out, units, start, len),
             _ => {
@@ -657,6 +680,26 @@ mod tests {
         assert_eq!(arena.code_unit_at(text, 5), None);
         assert_eq!(arena.code_unit_at(StringId::EMPTY, 0), None);
         assert_eq!(arena.live_bytes(), bytes);
+    }
+
+    #[test]
+    fn indexing_a_deep_rope_flattens_it_once() {
+        let mut arena = StringArena::new();
+        let mut text = arena.intern_latin1(b"ab");
+        for index in 0..500u32 {
+            text = arena.rope(text, StringId(1 + 97 + index % 26));
+        }
+        assert_eq!(arena.code_unit_for_index(text, 501), Some(97 + 499 % 26));
+        assert!(matches!(
+            arena.get(text).map(|data| &data.kind),
+            Some(StringKind::Rope { .. })
+        ));
+        assert_eq!(arena.code_unit_for_index(text, 0), Some(97));
+        assert!(matches!(
+            arena.get(text).map(|data| &data.kind),
+            Some(StringKind::Latin1(_))
+        ));
+        assert_eq!(arena.code_unit_for_index(text, 502), None);
     }
 
     #[test]

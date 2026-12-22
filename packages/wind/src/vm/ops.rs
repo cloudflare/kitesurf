@@ -281,16 +281,10 @@ pub(crate) fn value_to_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Atom
     let Some(id) = key.as_string() else {
         return Err(type_error("property key is not a string or symbol"));
     };
-    Ok(vm.atoms.intern(&vm.heap.strings.to_rust_string_lossy(id)))
-}
-
-fn string_eq(vm: &Vm, left: StringId, right: StringId) -> bool {
-    if left == right {
-        return true;
+    if let Some(text) = vm.heap.strings.ascii_text(id) {
+        return Ok(vm.atoms.intern(text));
     }
-    let a = vm.heap.strings.code_units(left);
-    let b = vm.heap.strings.code_units(right);
-    a == b
+    Ok(vm.atoms.intern(&vm.heap.strings.to_rust_string_lossy(id)))
 }
 
 fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
@@ -306,7 +300,7 @@ fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
         return a == b;
     }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        return string_eq(vm, a, b);
+        return vm.heap.strings.same_text(a, b);
     }
     if left.is_bigint() && right.is_bigint() {
         return bigint_value(vm, left) == bigint_value(vm, right);
@@ -404,15 +398,6 @@ fn loose_eq_object(vm: &mut Vm, host: Host<'_>, object: Value, other: Value) -> 
     loose_eq(vm, host, primitive, other)
 }
 
-fn string_compare(vm: &Vm, left: StringId, right: StringId) -> std::cmp::Ordering {
-    if left == right {
-        return std::cmp::Ordering::Equal;
-    }
-    let a = vm.heap.strings.code_units(left);
-    let b = vm.heap.strings.code_units(right);
-    a.cmp(&b)
-}
-
 /// Compares two values for `left < right`; returns `None` for unordered NaN.
 pub(crate) fn less_than(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Cmp {
     compare_order(vm, host, left, right, false)
@@ -421,7 +406,7 @@ pub(crate) fn less_than(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) 
 fn compare_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusive: bool) -> Cmp {
     let (left, right) = to_primitives(vm, host, left, right, PrimitiveHint::Number, false)?;
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        let order = string_compare(vm, a, b);
+        let order = vm.heap.strings.compare(a, b);
         return Ok(Some(if inclusive {
             order.is_le()
         } else {
