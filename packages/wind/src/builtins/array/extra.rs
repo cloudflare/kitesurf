@@ -107,7 +107,7 @@ pub(super) fn install_extra(
         self_fn,
         PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE,
     );
-    let proto_slot = hidden_iter_atom(vm, ITER_PROTO_SLOT);
+    let proto_slot = Atom::ARRAY_ITER_PROTO;
     let _ = crate::builtins::object::define_data(
         vm,
         array_proto,

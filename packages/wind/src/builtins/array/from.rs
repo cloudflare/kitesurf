@@ -29,7 +29,7 @@ pub(super) fn array_of(
         for (index, &item) in args.iter().enumerate() {
             create_data_property_or_throw(vm, host, target, index as u64, item)?;
         }
-        let length_atom = crate::atom::Atom::LENGTH;
+        let length_atom = Atom::LENGTH;
         if !set_property(
             vm,
             host,
@@ -102,7 +102,7 @@ fn close_iterator(
 ) {
     let thrown = vm.take_thrown_value(error);
     vm.root_temp(thrown.unwrap_or(Value::UNDEFINED));
-    let return_atom = crate::atom::Atom::RETURN;
+    let return_atom = Atom::RETURN;
     if let Ok(method) = get_property(vm, host, iterator, return_atom)
         && is_callable(vm, method)
     {

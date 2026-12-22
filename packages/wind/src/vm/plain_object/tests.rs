@@ -6,6 +6,7 @@
 //! shape and on one without.
 
 use crate::Engine;
+use crate::counters::{Event, total};
 use crate::value::ShapeId;
 
 fn eval(source: &str) -> String {
@@ -277,6 +278,83 @@ fn asking_for_unknown_names_does_not_store_them() {
     assert_eq!(engine.eval_script("ask(200)").expect("ask"), "1");
     let stored = engine.realm().vm.atoms.live_len() - before;
     assert!(stored < 5, "{stored} names");
+}
+
+#[test]
+fn a_string_is_looked_up_by_its_text_only_once() {
+    let interns = |turns: u32| {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var text = 'some longer text, and part of it is a key'; \
+                 var keys = ['key_' + text.length, text.slice(5, 11), text + '!', 'caf\u{e9}', \
+                 '\u{3b1}\u{3b2}', 'k', '']; \
+                 var o = {}; for (const key of keys) o[key] = 1; \
+                 function spin(n) { let sum = 0; for (let i = 0; i < n; i++) { \
+                 for (const key of keys) { o[key] = i; sum += o[key] + (key in o) + \
+                 o.hasOwnProperty(key) } \
+                 for (const key in o) sum += o[key]; \
+                 for (const key of Object.keys(o)) sum += o[key] } return sum } spin(2)",
+            )
+            .expect("setup");
+        let before = total(Event::Intern);
+        engine.eval_script(&format!("spin({turns})")).expect("spin");
+        total(Event::Intern) - before
+    };
+    assert_eq!(interns(50), interns(1));
+}
+
+#[test]
+fn a_name_has_one_string_that_knows_its_atom() {
+    let mut engine = Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.atoms.intern("a name to list");
+    let key = crate::vm::atom_key_value(vm, atom);
+    assert_eq!(crate::vm::atom_key_value(vm, atom), key);
+    let before = total(Event::Intern);
+    let id = key.as_string().expect("string");
+    assert_eq!(crate::vm::ops::string_to_atom(vm, id), atom);
+    assert_eq!(total(Event::Intern), before);
+    for text in ["", "x", "7"] {
+        let atom = vm.atoms.intern(text);
+        let key = crate::vm::atom_key_value(vm, atom).as_string();
+        assert_eq!(key, atom.static_text());
+        assert_eq!(
+            key.map(|id| vm.heap.strings.to_rust_string_lossy(id))
+                .as_deref(),
+            Some(text)
+        );
+    }
+}
+
+#[test]
+fn a_used_key_finds_the_same_as_a_new_string() {
+    let source = "const makers = [() => ({}), () => ({ 0: 'x', '01': 'y' }), () => [1, 2], \
+        () => new Uint8Array(2), () => new String('ab'), () => new Proxy([3], {}), \
+        () => function f() {}]; \
+        const texts = ['0', '01', '-0', '1', '1.5', '4294967294', '4294967295', '4294967296', \
+            'NaN', 'length', '', ' ', '\\ud800', 'caf\u{e9}', 'name']; \
+        const wrong = []; \
+        const probe = (o, key) => { const seen = []; const step = (f) => { \
+            try { seen.push(String(f())) } catch (e) { seen.push(e.name) } }; \
+            step(() => o[key()]); step(() => key() in o); step(() => o[key()] = 1); \
+            step(() => o[key()]); step(() => Object.hasOwn(o, key())); \
+            step(() => Object.keys(o).join()); step(() => delete o[key()]); \
+            step(() => o[key()]); step(() => key() in o); return seen.join('|') }; \
+        makers.forEach((make, i) => { for (const text of texts) { \
+            const used = probe(make(), () => text); \
+            const fresh = probe(make(), () => ('x' + text).slice(1)); \
+            if (used !== fresh) wrong.push([i, text, used, fresh].join()) } }); \
+        wrong.join(';')";
+    assert_eq!(eval(source), "");
+}
+
+#[test]
+fn an_object_used_as_a_key_is_converted_once_each_time() {
+    let source = "let calls = 0; const key = { toString() { calls++; return 'k' + 1 } }; \
+        const o = {}, symbol = Symbol('k1'); o[symbol] = 'symbol'; o[key] = 'text'; \
+        [o[key], o[symbol], o.k1, o.hasOwnProperty(key), calls].join()";
+    assert_eq!(eval(source), "text,symbol,text,true,3");
 }
 
 #[test]

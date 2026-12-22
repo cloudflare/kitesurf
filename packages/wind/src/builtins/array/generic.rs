@@ -7,7 +7,7 @@
 
 use crate::atom::Atom;
 use crate::builtins::object::{Desc, KeyKind, define_data, define_own, element_value, own_entry};
-use crate::builtins::proxy;
+use crate::builtins::{boxed_string, proxy};
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::{R, array_len, ensure_elements, err};
 use crate::compiler::bytecode::ChunkFlags;
@@ -116,10 +116,15 @@ pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
             "cannot convert null or undefined to object",
         ));
     }
-    if value.is_object() {
-        return Ok(value);
+    let object = if value.is_object() {
+        value
+    } else {
+        crate::builtins::number::box_primitive(vm, host, value)?
+    };
+    if let Some(id) = object.as_object() {
+        boxed_string::store_characters(vm, id);
     }
-    crate::builtins::number::box_primitive(vm, host, value)
+    Ok(object)
 }
 
 fn is_proxy_header(header: ObjHeader) -> bool {
@@ -155,6 +160,9 @@ fn own_has_element(vm: &Vm, id: ObjectId, header: ObjHeader, index: u64) -> bool
     let Ok(index) = u32::try_from(index) else {
         return false;
     };
+    if boxed_string::has_character(vm, id, index) {
+        return true;
+    }
     header
         .elements
         .and_then(|elements| vm.heap.elements.get_elem(elements, index))
@@ -189,7 +197,7 @@ pub(super) fn has_at(
             return proxy::proxy_has(vm, host, id, atom);
         }
         if header.kind == ObjectKind::TypedArray {
-            let length_atom = crate::atom::Atom::LENGTH;
+            let length_atom = Atom::LENGTH;
             let value = get_property(vm, host, Value::from_object(id), length_atom)?;
             if let Some(length) = value.as_f64()
                 && (index as f64) < length
@@ -203,7 +211,6 @@ pub(super) fn has_at(
             return Ok(true);
         }
         let atom = index_atom(vm, index);
-        let header = crate::vm::observe_closure_meta(vm, id, header, atom);
         if own_has_atom(vm, header, atom) {
             return Ok(true);
         }
@@ -314,7 +321,7 @@ fn proto_set_chain(
             return Ok(false);
         }
         if own_has_element(vm, proto, header, index) {
-            if header.flags & FLAG_FROZEN != 0 {
+            if header.flags & FLAG_FROZEN != 0 || header.kind == ObjectKind::BoxedString {
                 return Err(err(ErrorKind::TypeError, NOT_WRITABLE));
             }
             return Ok(false);
@@ -329,7 +336,7 @@ fn bump_dict_array_length(vm: &mut Vm, id: ObjectId, index: u64) {
     if header.kind != ObjectKind::Array || header.shape != ShapeId::DICT {
         return;
     }
-    let atom = crate::atom::Atom::LENGTH;
+    let atom = Atom::LENGTH;
     let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) else {
         return;
     };
@@ -418,6 +425,24 @@ pub(super) fn charged_dense_range(
     Ok(Some(id))
 }
 
+/// An array whose elements can move down together. Holes move like values when no prototype has
+/// an element that would show through them.
+pub(super) fn shiftable(vm: &mut Vm, target: Value, len: u64) -> R<Option<ObjectId>> {
+    if let Some(id) = target.as_object()
+        && crate::vm::inherits_no_index(vm, vm.heap.header(id).proto)
+        && dense_mutable(vm, id)
+        && let Some(elements) = vm.heap.elements_of(id)
+        && !matches!(
+            vm.heap.elements.get(elements),
+            Some(ElementsKind::Sparse(_))
+        )
+    {
+        vm.charge_work(len)?;
+        return Ok(Some(id));
+    }
+    charged_dense(vm, target, len)
+}
+
 /// Returns true when no prototype in `target`'s chain has an own property at
 /// `index`, so a dense write can skip `[[Set]]` prototype interception.
 pub(super) fn proto_index_clear(vm: &mut Vm, id: ObjectId, index: u64) -> bool {
@@ -430,7 +455,6 @@ pub(super) fn proto_index_clear(vm: &mut Vm, id: ObjectId, index: u64) -> bool {
         {
             return false;
         }
-        let header = crate::vm::observe_closure_meta(vm, proto, header, atom);
         if own_has_element(vm, proto, header, index) || own_has_atom(vm, header, atom) {
             return false;
         }
@@ -444,8 +468,10 @@ fn proto_chain_clear(vm: &Vm, id: ObjectId) -> bool {
     let mut cursor = vm.heap.header(id).proto;
     while let Some(proto) = cursor {
         let header = vm.heap.header(proto);
-        if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy)
-            || header.shape == ShapeId::PROXY
+        if matches!(
+            header.kind,
+            ObjectKind::Host | ObjectKind::Proxy | ObjectKind::BoxedString
+        ) || header.shape == ShapeId::PROXY
         {
             return false;
         }
@@ -732,7 +758,7 @@ pub(super) fn species_info(
     if !target.is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Array) {
         return Ok(Species::Array);
     }
-    let constructor_atom = crate::atom::Atom::CONSTRUCTOR;
+    let constructor_atom = Atom::CONSTRUCTOR;
     let mut ctor = get_property(vm, host, original, constructor_atom)?;
     if crate::builtins::object::get_global(vm, "Array")
         .is_some_and(|array| array.to_bits() == ctor.to_bits())

@@ -298,7 +298,7 @@ pub(crate) fn create_list_from_array_like(
         return Ok(list);
     }
     const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
-    let length_atom = crate::atom::Atom::LENGTH;
+    let length_atom = Atom::LENGTH;
     let length_value = object_get(vm, host, value, length_atom, value)?;
     let number = to_num(vm, host, length_value)?;
     let length = if number.is_nan() {
@@ -341,14 +341,14 @@ fn get_trap(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     handler: Value,
-    name: &str,
+    atom: Atom,
 ) -> R<Option<Value>> {
-    let atom = vm.atoms.intern(name);
     let value = object_get(vm, host, handler, atom, handler)?;
     if value.is_nullish() {
         return Ok(None);
     }
     if !is_callable_value(vm, value) {
+        let name = vm.atoms.resolve(atom).unwrap_or("");
         return Err(type_error(&format!(
             "proxy handler trap {name} is not a function"
         )));
@@ -414,9 +414,9 @@ fn reset_fn_meta(vm: &mut Vm, value: Value, name: &str, length: u32, non_ctor: b
         return Ok(());
     };
     let raw = ensure_dict(vm, id)?;
-    let name_atom = crate::atom::Atom::NAME;
-    let length_atom = crate::atom::Atom::LENGTH;
-    let proto_atom = crate::atom::Atom::PROTOTYPE;
+    let name_atom = Atom::NAME;
+    let length_atom = Atom::LENGTH;
+    let proto_atom = Atom::PROTOTYPE;
     let name_value = sval(vm, name);
     {
         let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else {
@@ -508,7 +508,7 @@ pub fn proxy_apply(
         if !is_callable_value(vm, data.target) {
             return Err(type_error("proxy target is not callable"));
         }
-        let Some(trap) = get_trap(vm, host, data.handler, "apply")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::APPLY)? else {
             return call_function(vm, host, data.target, this_value, args);
         };
         vm.root_temp(trap);
@@ -536,7 +536,7 @@ pub fn proxy_construct(
         if !is_constructor_value(vm, data.target) {
             return Err(type_error("proxy target is not a constructor"));
         }
-        let Some(trap) = get_trap(vm, host, data.handler, "construct")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::CONSTRUCT)? else {
             return construct_function(vm, host, data.target, args, new_target);
         };
         vm.root_temp(trap);
@@ -563,7 +563,7 @@ pub fn proxy_get(
         vm.root_temp(Value::from_object(id));
         vm.root_temp(receiver);
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "get")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::GET)? else {
             return object_get(vm, host, data.target, atom, receiver);
         };
         vm.root_temp(trap);
@@ -603,7 +603,7 @@ pub fn proxy_set(
         vm.root_temp(value);
         vm.root_temp(receiver);
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "set")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::SET)? else {
             return object_set(vm, host, data.target, atom, value, receiver);
         };
         vm.root_temp(trap);
@@ -637,7 +637,7 @@ pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: 
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "has")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::HAS)? else {
             return object_has(vm, host, data.target, atom);
         };
         vm.root_temp(trap);
@@ -672,7 +672,7 @@ pub fn proxy_delete_property(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "deleteProperty")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::DELETE_PROPERTY)? else {
             return object_delete(vm, host, data.target, atom);
         };
         vm.root_temp(trap);
@@ -703,7 +703,7 @@ pub fn proxy_get_prototype_of(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "getPrototypeOf")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::GET_PROTOTYPE_OF)? else {
             return object_get_proto(vm, host, data.target);
         };
         vm.root_temp(trap);
@@ -737,7 +737,7 @@ pub fn proxy_set_prototype_of(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "setPrototypeOf")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::SET_PROTOTYPE_OF)? else {
             return object_set_proto(vm, host, data.target, proto);
         };
         vm.root_temp(trap);
@@ -761,7 +761,7 @@ pub fn proxy_is_extensible(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: Object
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "isExtensible")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::IS_EXTENSIBLE)? else {
             return object_is_extensible(vm, host, data.target);
         };
         vm.root_temp(trap);
@@ -783,7 +783,7 @@ pub fn proxy_prevent_extensions(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "preventExtensions")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::PREVENT_EXTENSIONS)? else {
             return object_prevent_extensions(vm, host, data.target);
         };
         vm.root_temp(trap);
@@ -806,7 +806,8 @@ pub fn proxy_get_own_property_descriptor(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "getOwnPropertyDescriptor")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::GET_OWN_PROPERTY_DESCRIPTOR)?
+        else {
             return object_get_own_descriptor(vm, host, data.target, atom);
         };
         vm.root_temp(trap);
@@ -863,7 +864,7 @@ pub fn proxy_define_own_property(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "defineProperty")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::DEFINE_PROPERTY)? else {
             return object_define_own(vm, host, data.target, atom, desc);
         };
         vm.root_temp(trap);
@@ -911,7 +912,7 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "ownKeys")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::OWN_KEYS)? else {
             return object_own_keys(vm, host, data.target);
         };
         vm.root_temp(trap);

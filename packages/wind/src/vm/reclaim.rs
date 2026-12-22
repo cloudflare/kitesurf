@@ -75,6 +75,9 @@ impl Vm {
         self.lazy_store
             .visit_atoms(&mut |atom| mark(&mut live, atom));
         let freed = self.atoms.reclaim(&live);
+        if freed > 0 {
+            self.heap.strings.forget_keys();
+        }
         if freed == 0 && (min_growth == 0 || live_len != self.atoms_watermark) {
             self.atoms.note_reclaim_pass();
         }
@@ -157,6 +160,31 @@ mod tests {
             "armed"
         );
         assert_eq!(eval(&mut engine, "hout"), "undefined:true");
+    }
+
+    #[test]
+    fn a_string_does_not_keep_an_atom_that_was_freed() {
+        let mut engine = Engine::new().expect("engine");
+        // Shapes keep the names of all properties that an object ever had. An object with this
+        // many computed names has none, so nothing refers to the deleted name.
+        let setup = "var o = {}, key = ['first', 'key'].join('_'); \
+                     var alive = ['kept', 'key'].join('_'); \
+                     for (let i = 0; i < 40; i++) o['many' + i] = i; \
+                     o[key] = 1; delete o[key]; o[alive] = 2; typeof o[key]";
+        assert_eq!(eval(&mut engine, setup), "undefined");
+        let vm = &mut engine.realm_mut().vm;
+        let freed = vm.atoms.intern("first_key");
+        assert!(vm.reclaim_atoms(0) > 0);
+        assert_eq!(vm.atoms.resolve(freed), None);
+        // The names that follow take the places of the freed ones, among them that of the key.
+        // A string that still trusted its old atom would now find one of them.
+        let fill = "for (let i = 0; i < 500; i++) o['fill' + i] = 'wrong'; \
+                    [typeof o[key], o[alive], o.hasOwnProperty(key), key in o].join()";
+        assert_eq!(eval(&mut engine, fill), "undefined,2,false,false");
+        assert_eq!(
+            eval(&mut engine, "o[key] = 3; [o.first_key, o[key]].join()"),
+            "3,3"
+        );
     }
 
     #[test]

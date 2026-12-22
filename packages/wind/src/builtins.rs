@@ -11,6 +11,7 @@ pub mod atomics;
 pub mod bigint;
 pub mod bigint_ops;
 pub mod bootstrap;
+pub(crate) mod boxed_string;
 pub mod collections;
 pub mod collections_ops;
 pub mod console;
