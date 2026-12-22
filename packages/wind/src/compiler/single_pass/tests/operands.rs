@@ -41,3 +41,31 @@ fn a_returned_name_can_be_the_start_of_a_longer_expression() {
         ),
     ]);
 }
+
+#[test]
+fn a_target_keeps_the_object_and_the_key_from_before_its_value() {
+    let setup = "function next(v) { return v; } function f() { \
+        var i = 0, a = [], first = {}, other = {}, o = first;";
+    for (code, expected) in [
+        ("a[i] = 1 + i++; a[i] = 2; return a.join();", "s1,2"),
+        ("a[i] = 'n' + i++; a[i] = 'm'; return a.join();", "sn0,m"),
+        ("a[i] = this.next(i++); a[i] = 2; return a.join();", "s0,2"),
+        ("a[i] = null == i++; a[i] = 2; return a.join();", "sfalse,2"),
+        ("a[i] = i\n+ i++; a[i] = 2; return a.join();", "s0,2"),
+        ("a[i] = 5, i++; a[i] = 6; return a.join();", "s5,6"),
+        (
+            "o.x = 1 + (o = other, 2); return first.x + ':' + other.x;",
+            "s3:undefined",
+        ),
+        (
+            "o.x = 'v' + (o = other, 2); return first.x + ':' + other.x;",
+            "sv2:undefined",
+        ),
+        (
+            "o.x = i\n+ (o = other, 2); return first.x + ':' + other.x;",
+            "s2:undefined",
+        ),
+    ] {
+        assert_single(&[(&format!("{setup} {code} }} f()"), expected)]);
+    }
+}
