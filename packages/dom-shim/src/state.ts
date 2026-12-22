@@ -108,6 +108,16 @@ export interface ListenerEntry {
   detachAbort?: () => void;
 }
 
+// How the page URL changes. "hash" pushed a session history entry and "hashReplace" replaced the
+// current one; "traverse" moved to another entry and comes with the distance.
+export type UrlChangeKind =
+  | "hash"
+  | "hashReplace"
+  | "navigate"
+  | "pushState"
+  | "replaceState"
+  | "traverse";
+
 export interface BuildDocumentOpts {
   pageUrl: string;
   initialCookieString: string;
@@ -127,10 +137,7 @@ export interface BuildDocumentOpts {
   referrer?: string;
   getCurrentUrl?: () => string;
   getDocumentUrl?: () => string;
-  setCurrentUrl?: (
-    newUrl: string,
-    kind: "hash" | "navigate" | "pushState" | "replaceState" | "historyApi",
-  ) => void;
+  setCurrentUrl?: (newUrl: string, kind: UrlChangeKind, historyDelta?: number) => void;
   canonicalizeInlineStyle?: (
     css: string,
   ) => Array<{ name: string; value: string; important?: boolean }>;
@@ -206,7 +213,7 @@ export let topNavigationAllowed: boolean = true;
 export let getCurrentUrl: () => string = () => "";
 export let getDocumentUrl: () => string = () => "";
 export let setCurrentUrl:
-  | ((url: string, kind: "hash" | "navigate" | "pushState" | "replaceState" | "historyApi") => void)
+  | ((url: string, kind: UrlChangeKind, historyDelta?: number) => void)
   | null = null;
 export let getRectByAuthId: ((id: number) => AuthRectSnapshot | null) | null = null;
 export let getScrollInfoByAuthId: ((id: number) => AuthScrollInfoSnapshot | null) | null = null;

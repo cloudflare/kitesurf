@@ -30,7 +30,7 @@ function engineCalls(kind) {
   return { calls, restyles };
 }
 
-for (const kind of ["hash", "historyApi"]) {
+for (const kind of ["hash", "hashReplace", "traverse"]) {
   test(`${kind} navigates the engine's document to the fragment`, () => {
     assert.deepEqual(engineCalls(kind), {
       calls: [["setUrl", URL_WITH_FRAGMENT]],

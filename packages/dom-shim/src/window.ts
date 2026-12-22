@@ -28,6 +28,7 @@ import {
   windowObj as stateWindowObj,
   opts,
   pageUrl,
+  readyState,
   cookieString,
   setCookieString,
 } from "./state.js";
@@ -37,6 +38,7 @@ import {
   DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
   DEFAULT_VIEWPORT_WIDTH_CSS_PX,
   GET_COMPUTED_STYLE_INTERNAL,
+  MAX_SESSION_HISTORY_ENTRIES,
   MS_PER_SECOND,
   notSupported,
 } from "./constants.js";
@@ -54,7 +56,13 @@ import {
 import { scrollOffset, setScrollOffset } from "./layout/scroll.js";
 import { getSelection as selectionSingleton } from "./range.js";
 import { getInternalState } from "./internal-state.js";
-import { KsErrorEvent, KsPopStateEvent, postMessageEvent } from "./events/event.js";
+import { ksInternals } from "./internals.js";
+import {
+  KsErrorEvent,
+  KsHashChangeEvent,
+  KsPopStateEvent,
+  postMessageEvent,
+} from "./events/event.js";
 import type * as Idl from "./idl/types.generated.js";
 import type { DocumentImpl } from "./document.js";
 import { sendUpstreamEvent } from "./internal-state.js";
@@ -90,6 +98,7 @@ export function locUrl(): URL | null {
 export function locationMutate(
   component: "hash" | "pathname" | "search" | "href",
   value: string,
+  replace = false,
 ): void {
   if (!setCurrentUrl) return;
   const cur = locUrl();
@@ -99,10 +108,10 @@ export function locationMutate(
   try {
     if (component === "href") {
       next = new URL(value, cur.toString());
-      const sameDocument =
-        next.toString() !== cur.toString() &&
-        next.toString().split("#")[0] === cur.toString().split("#")[0];
-      kind = sameDocument ? "hash" : "navigate";
+      const samePage = next.toString().split("#")[0] === cur.toString().split("#")[0];
+      // The current URL loads again only when it has no fragment to navigate to.
+      const reloads = next.toString() === cur.toString() && !next.toString().includes("#");
+      kind = samePage && !reloads ? "hash" : "navigate";
     } else {
       next = new URL(cur.toString());
       if (component === "hash") {
@@ -125,7 +134,21 @@ export function locationMutate(
   } catch {
     return;
   }
-  setCurrentUrl(next.toString(), kind);
+  const url = next.toString();
+  if (kind === "navigate") {
+    setCurrentUrl(url, kind);
+    return;
+  }
+  // A document that is still loading takes no new entry, so a router that sets its first
+  // fragment does not trap the back button. https://html.spec.whatwg.org/#location-object-navigate
+  const replaces = replace || readyState !== "complete" || url === cur.toString();
+  ksInternals.enterFragment?.(url, replaces);
+  setCurrentUrl(url, replaces ? "hashReplace" : "hash");
+}
+
+function fragmentOf(url: string): string | null {
+  const hashAt = url.indexOf("#");
+  return hashAt < 0 ? null : url.slice(hashAt + 1);
 }
 
 type LocationSurface = Pick<
@@ -208,18 +231,15 @@ Object.defineProperties(location, {
     configurable: false,
   },
   replace: {
-    value: (url: unknown) => locationMutate("href", String(url)),
+    value: (url: unknown) => locationMutate("href", String(url), true),
     writable: false,
     enumerable: true,
     configurable: false,
   },
   reload: {
     value: () => {
-      try {
-        const cur =
-          opts && typeof opts.getCurrentUrl === "function" ? opts.getCurrentUrl() : pageUrl;
-        locationMutate("href", String(cur));
-      } catch {}
+      const cur = locUrl();
+      if (cur && setCurrentUrl) setCurrentUrl(cur.toString(), "navigate");
     },
     writable: false,
     enumerable: true,
@@ -436,6 +456,54 @@ function buildWindow(document: DocumentImpl) {
     return targetHref;
   };
 
+  const rememberScroll = (): void => {
+    const entry = historyStack[historyIndex];
+    if (!entry) return;
+    entry.scrollX = windowObj.scrollX;
+    entry.scrollY = windowObj.scrollY;
+  };
+
+  const pushEntry = (url: string, state: unknown): void => {
+    rememberScroll();
+    historyStack.length = historyIndex + 1;
+    historyStack.push({ url, state, scrollX: 0, scrollY: 0 });
+    if (historyStack.length > MAX_SESSION_HISTORY_ENTRIES) historyStack.shift();
+    historyIndex = historyStack.length - 1;
+  };
+
+  const queueWindowEvent = (create: () => KsHashChangeEvent | KsPopStateEvent): void => {
+    const dispatch = () => {
+      try {
+        dispatchTrustedOnKey(WINDOW_KEY, create());
+      } catch {}
+    };
+    try {
+      ksGlobal.setTimeout(dispatch, 0);
+    } catch {
+      dispatch();
+    }
+  };
+
+  // popstate first, then hashchange, both for the entry that is current now: a listener may
+  // navigate again. https://html.spec.whatwg.org/#update-document-for-history-step-application
+  const queueHistoryEvents = (oldURL: string): void => {
+    const entry = historyStack[historyIndex];
+    if (!entry) return;
+    const { url: newURL, state } = entry;
+    queueWindowEvent(() => new KsPopStateEvent("popstate", { state }));
+    if (fragmentOf(oldURL) === fragmentOf(newURL)) return;
+    queueWindowEvent(() => new KsHashChangeEvent("hashchange", { oldURL, newURL }));
+  };
+
+  // A fragment entry has no state, not even one that replaces an entry which had it.
+  // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-fragid
+  ksInternals.enterFragment = (url, replace) => {
+    const oldURL = getDocumentUrl();
+    if (replace) historyStack[historyIndex] = { url, state: null, scrollX: 0, scrollY: 0 };
+    else pushEntry(url, null);
+    queueHistoryEvents(oldURL);
+  };
+
   const history = {
     get state() {
       return historyStack[historyIndex]?.state ?? null;
@@ -454,19 +522,7 @@ function buildWindow(document: DocumentImpl) {
     },
     pushState(state: unknown, _title: string, url?: string | null) {
       const target = resolveHistoryUrl(url, "pushState");
-      const current = historyStack[historyIndex];
-      if (current) {
-        current.scrollX = windowObj.scrollX;
-        current.scrollY = windowObj.scrollY;
-      }
-      historyStack.length = historyIndex + 1;
-      historyStack.push({
-        url: target,
-        state: state ?? null,
-        scrollX: 0,
-        scrollY: 0,
-      });
-      historyIndex = historyStack.length - 1;
+      pushEntry(target, state ?? null);
       if (setCurrentUrl) setCurrentUrl(target, "pushState");
     },
     replaceState(state: unknown, _title: string, url?: string | null) {
@@ -482,45 +538,14 @@ function buildWindow(document: DocumentImpl) {
     },
     go(n?: number) {
       const delta = n == null ? 0 : Number(n) | 0;
-      if (delta === 0) return;
-      const target = historyIndex + delta;
-      if (target < 0 || target >= historyStack.length) return;
-      const prevEntry = historyStack[historyIndex];
-      if (prevEntry) {
-        prevEntry.scrollX = windowObj.scrollX;
-        prevEntry.scrollY = windowObj.scrollY;
-      }
-      const prevUrl = prevEntry?.url ?? "";
-      historyIndex = target;
-      const nextEntry = historyStack[historyIndex];
-      const nextUrl = nextEntry?.url ?? "";
-      const sameDoc = prevUrl.split("#")[0] === nextUrl.split("#")[0];
-      if (setCurrentUrl) {
-        setCurrentUrl(nextUrl, sameDoc ? "hash" : "historyApi");
-      }
-      if (nextEntry && scrollRestoration !== "manual") {
-        windowObj.scrollTo(nextEntry.scrollX, nextEntry.scrollY);
-      }
-      const stateForPopstate = nextEntry?.state ?? null;
-      const queuePopstate = (cb: () => void) => {
-        try {
-          ksGlobal.setTimeout(cb, 0);
-        } catch {
-          try {
-            cb();
-          } catch {}
-        }
-      };
-      queuePopstate(() => {
-        try {
-          const ev = new KsPopStateEvent("popstate", {
-            bubbles: false,
-            cancelable: false,
-            state: stateForPopstate,
-          });
-          dispatchTrustedOnKey(WINDOW_KEY, ev);
-        } catch {}
-      });
+      const entry = delta === 0 ? undefined : historyStack[historyIndex + delta];
+      if (!entry) return;
+      rememberScroll();
+      const oldURL = getDocumentUrl();
+      historyIndex += delta;
+      if (setCurrentUrl) setCurrentUrl(entry.url, "traverse", delta);
+      if (scrollRestoration !== "manual") windowObj.scrollTo(entry.scrollX, entry.scrollY);
+      queueHistoryEvents(oldURL);
     },
     back() {
       history.go(-1);
