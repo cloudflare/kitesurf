@@ -2798,8 +2798,49 @@ mod tests {
         let content = [20.0, 300.0, 20.0, 300.0];
         assert_eq!(sizes("display:table;max-height:50%"), content);
         assert_eq!(sizes("display:table;height:50%"), content);
+        assert_eq!(sizes("display:table;height:100px"), content);
+        assert_eq!(sizes("display:table;max-height:100px"), content);
+        assert_eq!(sizes("display:table;align-self:stretch"), content);
         let limited = [20.0, 100.0, 20.0, 300.0];
         assert_eq!(sizes("display:block;max-height:50%"), limited);
+        assert_eq!(sizes("display:block;height:100px"), limited);
+    }
+
+    #[test]
+    fn a_table_in_a_column_does_not_shrink_below_its_content() {
+        let column = "height:200px;flex-direction:column";
+        let tall = "width:20px;height:300px";
+        for style in [
+            "height:50%",
+            "max-height:50%",
+            "height:100px",
+            "max-height:100px",
+            "min-height:0",
+            "height:50%;min-height:0",
+            "flex:1 1 0",
+        ] {
+            let sizes = unstretched_item_sizes(column, &format!("display:table;{style}"), tall);
+            assert_eq!(sizes, [20.0, 300.0, 20.0, 300.0], "{style}");
+        }
+        let block = unstretched_item_sizes(column, "display:block;height:100px", tall);
+        assert_eq!(block, [20.0, 100.0, 20.0, 300.0]);
+    }
+
+    #[test]
+    fn a_table_that_is_a_flex_item_keeps_a_fixed_height_above_its_content() {
+        let small = "width:20px;height:10px";
+        for container in ["height:200px", "height:200px;flex-direction:column"] {
+            let sizes = unstretched_item_sizes(container, "display:table;height:100px", small);
+            assert_eq!(sizes, [20.0, 100.0, 20.0, 10.0], "{container}");
+        }
+    }
+
+    #[test]
+    fn a_table_in_a_column_shrinks_below_its_fixed_height() {
+        let column = "height:200px;flex-direction:column";
+        let table = "display:table;height:400px;min-height:0";
+        let sizes = unstretched_item_sizes(column, table, "width:20px;height:10px");
+        assert_eq!(sizes, [20.0, 200.0, 20.0, 10.0]);
     }
 
     /// The widths of `#item`, a flex container, and of `#child`, which grows to fill it. `body` may
@@ -2979,8 +3020,9 @@ mod tests {
         );
         let image = rect_of(&doc, &engine, "image");
         let submit = rect_of(&doc, &engine, "submit");
-        close(image.width, submit.width);
-        close(image.height, submit.height);
+        // A 16px icon stands before the label.
+        close(image.width, submit.width + 16.0);
+        close(image.height, submit.height.max(16.0));
         let empty = rect_of(&doc, &engine, "empty");
         close(empty.width, 0.0);
         close(empty.height, 0.0);

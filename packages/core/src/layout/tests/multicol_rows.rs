@@ -38,6 +38,91 @@ fn split_multicol_keeps_column_payload() {
     }
 }
 
+fn rects(html: &str, selectors: &[&str]) -> Vec<(f32, f32, f32, f32)> {
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    selectors
+        .iter()
+        .map(|selector| {
+            let id = dom.query_selector(selector).expect("query parses");
+            assert!(id > 0, "selector must match: {selector}");
+            dom.test_get_inline_aware_rect(id as u32)
+        })
+        .collect()
+}
+
+fn assert_rect(actual: (f32, f32, f32, f32), expected: (f32, f32, f32, f32), label: &str) {
+    let near = |a: f32, b: f32| (a - b).abs() < 0.05;
+    assert!(
+        near(actual.0, expected.0)
+            && near(actual.1, expected.1)
+            && near(actual.2, expected.2)
+            && near(actual.3, expected.3),
+        "{label}: got {actual:?}, want {expected:?}"
+    );
+}
+
+fn static_position_html(position: &str, first_height: f32) -> String {
+    format!(
+        "<!DOCTYPE html><body style=\"margin:0\">\
+         <div id=m style=\"columns:2;column-gap:0;width:100px;height:100px;\
+         column-fill:auto\"><div style=\"height:{first_height}px\"></div>\
+         <div id=a style=\"position:{position};width:50px;height:80px\"></div></div>"
+    )
+}
+
+#[test]
+fn abspos_static_position_follows_its_column() {
+    let split = static_position_html("absolute", 120.0);
+    assert_rect(
+        rects(&split, &["#a"])[0],
+        (50.0, 20.0, 50.0, 80.0),
+        "abs in second column",
+    );
+    let first = static_position_html("absolute", 40.0);
+    assert_rect(
+        rects(&first, &["#a"])[0],
+        (0.0, 40.0, 50.0, 80.0),
+        "abs in first column",
+    );
+}
+
+#[test]
+fn fixed_static_position_follows_its_column() {
+    let split = static_position_html("fixed", 120.0);
+    assert_rect(
+        rects(&split, &["#a"])[0],
+        (50.0, 20.0, 50.0, 80.0),
+        "fixed in second column",
+    );
+    let first = static_position_html("fixed", 40.0);
+    assert_rect(
+        rects(&first, &["#a"])[0],
+        (0.0, 40.0, 50.0, 80.0),
+        "fixed in first column",
+    );
+}
+
+#[test]
+fn a_descendant_overflowing_the_column_continues_in_the_next() {
+    let html = "<!DOCTYPE html><body style=\"margin:0\">\
+        <div id=m style=\"columns:2;column-gap:0;width:100px;height:100px;column-fill:auto\">\
+        <div style=\"height:50px\"><div id=i style=\"height:150px\"></div></div></div>";
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let id = dom.query_selector("#i").expect("query parses");
+    assert!(id > 0, "selector must match");
+    let got = dom.test_get_inline_aware_rect(id as u32);
+    let want = (0.0, 0.0, 100.0, 100.0);
+    let near = (got.0 - want.0).abs() < 0.05
+        && (got.1 - want.1).abs() < 0.05
+        && (got.2 - want.2).abs() < 0.05
+        && (got.3 - want.3).abs() < 0.05;
+    assert!(near, "inner rect: {got:?}, want {want:?}");
+}
+
 /// Container height, then the client rects of each child relative to the container.
 fn rows(style: &str, children: &str) -> (f32, Vec<Vec<[f32; 4]>>) {
     let html = format!(

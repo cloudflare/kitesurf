@@ -128,3 +128,33 @@ fn an_absolute_box_anchors_inside_its_laid_out_ancestor() {
     );
     assert_eq!((r[1].0, r[1].1), (15.0, 30.0 + 7.0 + 5.0));
 }
+
+#[test]
+fn a_button_centres_its_content_in_the_block_axis() {
+    let line = "font:10px/10px Ahem;padding:0;border:0;width:90px;height:40px";
+    for (style, content, want) in [
+        ("", "display:block;height:12px", 14.0),
+        ("padding:10px 0 2px", "display:block;height:10px", 19.0),
+        ("height:4px", "display:block;height:10px", 0.0),
+        (
+            "height:auto;min-height:40px",
+            "display:block;height:10px",
+            15.0,
+        ),
+        ("display:block", "display:block;height:10px", 15.0),
+        ("align-content:end", "display:block;height:10px", 15.0),
+        ("", "display:block;margin:8px 0 2px;height:6px", 20.0),
+        ("", "float:left;height:6px", 17.0),
+        ("display:flex;align-items:start", "height:10px", 0.0),
+        ("display:grid", "height:10px", 0.0),
+    ] {
+        let body = format!(
+            "<button id=b style='{line};{style}'><span id=s style='width:8px;{content}'></span></button>"
+        );
+        let got = rects(&body, &["#b", "#s"]);
+        assert!(
+            (got[1].1 - got[0].1 - want).abs() < 0.05,
+            "{style:?} {content:?}: {got:?}"
+        );
+    }
+}

@@ -10,7 +10,9 @@ use rustc_hash::FxHashMap;
 
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition, SubgridTracks};
-use crate::fc::block::{ratio_block_from_inline, ratio_border_box, solve_auto_margins};
+use crate::fc::block::{
+    ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, solve_auto_margins,
+};
 use crate::fc::LayoutCtx;
 use crate::fragment::{DetailedGridInfo, FragmentInit, FragmentPayload};
 use crate::geometry::{
@@ -30,7 +32,9 @@ const MAX_PROBE_DEPTH: u8 = 64;
 type E4 = [f32; 4];
 
 mod subgrid_items;
+mod ratio_items;
 pub(crate) mod shared_baselines;
+use ratio_items::{rowless_inline_size, stretches_explicitly, RatioItem, RowlessInline};
 use shared_baselines::{
     apply_shared, collect_shared, grow_columns_for_baselines, has_inline_baseline,
     inline_baseline_group, raise_tables, record_shared, table_base,
@@ -104,6 +108,8 @@ struct Contribution {
     block_auto: bool,
     zero_min_i: Option<f32>,
     zero_min_b: Option<f32>,
+    /// Column size the item's inline baseline group needs. It widens the column, not the item.
+    baseline_i: f32,
 }
 #[derive(Clone)]
 struct Item {
@@ -1865,6 +1871,7 @@ fn contribution(
             inline_auto: width_auto,
             block_auto: height_auto,
             zero_min_i: None,
+            baseline_i: 0.0,
             zero_min_b: None,
         };
     }
@@ -1980,13 +1987,15 @@ fn contribution(
     let ratio = crate::fc::replaced_oof::effective_ratio(s, ctx.boxes.meta(id))
         .filter(|v| v.is_finite() && *v > 0.0);
     let inset_b = pb.block_start + pb.block_end;
+    let border_box = ratio_border_box(s);
     let block_value = axis_value(s, mode, Axis::Rows);
     let preferred_b = block_value
         .resolve(block_basis)
         .filter(|v| v.is_finite())
         .map(|v| content_size(s, v.max(0.0), inset_b));
     if let (Some(r), true, Some(b)) = (ratio, width_auto, preferred_b.or(stretched_b)) {
-        let transferred = inline_from_block(b, r, mode).max(0.0);
+        let transferred =
+            ratio_inline_from_block(r, b, inset_i, inset_b, mode.is_vertical(), border_box);
         minc = minc.max(transferred).min(max_i);
         maxc = maxc.max(transferred).max(minc).min(max_i);
     }
@@ -2003,10 +2012,10 @@ fn contribution(
             (content_block, content_block)
         }
         None => ratio.map_or((0.0, 0.0), |r| {
-            (
-                block_from_inline(minc, r, mode),
-                block_from_inline(maxc, r, mode),
-            )
+            let block = |inline| {
+                ratio_block_from_inline(r, inline, inset_i, inset_b, mode.is_vertical(), border_box)
+            };
+            (block(minc), block(maxc))
         }),
     };
     let min_b = resolve_non_pct(axis_min(s, mode, Axis::Rows))
@@ -2028,6 +2037,7 @@ fn contribution(
         natural_b: None,
         inline_auto: width_auto,
         block_auto: height_auto,
+        baseline_i: 0.0,
         zero_min_i: (width_auto && axis_min(s, mode, Axis::Columns).is_auto()).then_some(edges_i),
         zero_min_b: (height_auto && axis_min(s, mode, Axis::Rows).is_auto()).then_some(edges_b),
     }
@@ -3641,7 +3651,11 @@ fn start_of(i: &Item, a: Axis) -> usize {
 }
 fn contribution_of(i: &Item, a: Axis) -> (f32, f32) {
     if a == Axis::Columns {
-        (i.contribution.min_i, i.contribution.max_i)
+        let group = i.contribution.baseline_i;
+        (
+            i.contribution.min_i.max(group),
+            i.contribution.max_i.max(group),
+        )
     } else {
         (i.contribution.min_b, i.contribution.max_b)
     }
@@ -3684,6 +3698,19 @@ fn probe_item_space(
             fit_content_inline(item, ii, im, avail)
         }
     });
+    let wi = if style.aspect_ratio.is_some() && !alignment_replaced(ctx, item.id) {
+        let stretches = ja == AlignValue::Stretch && ic == 0 && auto_i;
+        let axis = RowlessInline {
+            area: ai,
+            available: avail,
+            margins: im,
+            size: iw,
+            stretch: stretches.then(|| stretches_explicitly(style.justify_self, justify_items)),
+        };
+        rowless_inline_size(item, style, mode, pb, axis)
+    } else {
+        wi
+    };
     let mut cs = space.clone();
     cs.writing_mode = style.writing_mode;
     cs.direction = style.direction;
@@ -3717,13 +3744,14 @@ fn probe_item_block(
     container: &BoxStyle,
     ai: f32,
     sub_c: Option<SubgridTracks>,
-) -> (f32, Option<f32>, Option<f32>) {
+) -> (f32, Option<f32>, Option<f32>, Option<f32>) {
     let mode = container.writing_mode;
     let probed = probe_item_space(ctx, item, style, space, container, ai, sub_c);
     (
         probed.block_size(mode),
         probed.block_baseline(mode, false),
         probed.block_baseline(mode, true),
+        Some(probed.inline_size(mode)),
     )
 }
 
@@ -3783,9 +3811,7 @@ fn measure_auto_row_heights(
         }
         let ratio = crate::fc::replaced_oof::effective_ratio(s, boxes.meta_of(node))
             .filter(|v| v.is_finite() && *v > 0.0);
-        if ratio.is_some() && !replaced {
-            continue;
-        }
+        let ratio = ratio.filter(|_| !replaced);
         let ai = (span_size(cols, item.x, item.col.span, gap_c) - item.inset_i).max(0.0);
         let m = logical_margins(s.margin, Some(ai), mode, dir);
         let auto_inline = axis_value(s, mode, Axis::Columns).is_auto();
@@ -3794,7 +3820,7 @@ fn measure_auto_row_heights(
             && auto_count(m.block_start, m.block_end) == 0
             && auto_inline
             && axis_value(s, mode, Axis::Rows).is_auto();
-        if stretched_fixed {
+        if stretched_fixed && ratio.is_none() {
             continue;
         }
         let Some(_probe) = ProbeGuard::enter() else {
@@ -3808,7 +3834,8 @@ fn measure_auto_row_heights(
                 style.justify_items,
                 alignment_replaced(ctx, item.id),
             ) == AlignValue::Stretch;
-        let (height, baseline, last_baseline) = if replaced && !auto_inline_stretches {
+        let (height, baseline, last_baseline, probed_inline) = if replaced && !auto_inline_stretches
+        {
             let area = ConstraintSpace {
                 pct_inline: Some(ai),
                 pct_block: None,
@@ -3820,7 +3847,7 @@ fn measure_auto_row_heights(
             };
             let size =
                 crate::fc::replaced_oof::resolve_replaced_size(s, boxes.meta_of(node), &area);
-            (size.to_logical(mode).block, None, None)
+            (size.to_logical(mode).block, None, None, None)
         } else {
             if sub_col {
                 let (axis, reversed) =
@@ -3852,7 +3879,26 @@ fn measure_auto_row_heights(
             .unwrap_or(f32::INFINITY)
             .max(min_b);
         let outer = content_h.max(min_b).min(max_b) + inset_b + mb + item.extra_b;
-        item.contribution.natural_b = Some(outer);
+        let from_ratio = ratio.zip(probed_inline).map(|(ratio, inline)| {
+            let inset_i = pb.inline_start + pb.inline_end;
+            let inline = (inline - inset_i).max(0.0);
+            let border_box = ratio_border_box(s);
+            ratio_block_from_inline(
+                ratio,
+                inline,
+                inset_i,
+                inset_b,
+                mode.is_vertical(),
+                border_box,
+            )
+        });
+        // Only content that is taller than the ratio makes the box taller.
+        let follows_ratio = from_ratio.is_some_and(|block| content_h <= block + EPSILON);
+        item.contribution.natural_b = Some(if follows_ratio {
+            outer - content_h
+        } else {
+            outer
+        });
         if replaced {
             item.contribution.min_b = outer;
             item.contribution.max_b = outer;
@@ -4056,13 +4102,58 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
             .filter(|v| v.is_finite())
             .map(|v| content_size(s, v.max(0.0), ib))
     };
-    let (mut wi, mut hb) = match (iw, bh, ratio) {
-        (Some(w), Some(h), _) => (w, h),
-        (Some(w), None, Some(r)) => (w, block_from_inline(w, r, mode)),
-        (None, Some(_), Some(r)) if ja == AlignValue::Stretch && auto_i && ic == 0 => {
-            (ia, block_from_inline(ia, r, mode))
+    let block_limits = if subgridded_rows {
+        (0.0, f32::INFINITY)
+    } else {
+        let limit = |value: LengthPctAuto| {
+            let value = value.resolve(Some(ab))?;
+            Some(content_size(s, value.max(0.0), ib))
+        };
+        (
+            limit(axis_min(s, mode, Axis::Rows)).unwrap_or(0.0),
+            limit(axis_max(s, mode, Axis::Rows)).unwrap_or(f32::INFINITY),
+        )
+    };
+    let ratio_size = ratio.map(|ratio| {
+        let input = RatioItem {
+            inline: iw,
+            block: bh,
+            area: (ia, ba),
+            stretch: (
+                (ja == AlignValue::Stretch && ic == 0 && auto_i)
+                    .then(|| subgridded_cols || stretches_explicitly(s.justify_self, ji)),
+                (aa == AlignValue::Stretch && bc == 0 && auto_b)
+                    .then(|| subgridded_rows || stretches_explicitly(s.align_self, al)),
+            ),
+            content: (
+                fit_content_inline(i, ii, own_i, ia),
+                if replaced {
+                    0.0
+                } else {
+                    (natural_b - ib - own_b[0] - own_b[1]).max(0.0)
+                },
+            ),
+            limits: (inline_min, inline_max),
+            block_limits: if replaced {
+                (0.0, f32::INFINITY)
+            } else {
+                block_limits
+            },
+            edges: (ii, ib),
+            border_box: ratio_border_box(s),
+            vertical: mode.is_vertical(),
+            ratio,
+        };
+        let size = input.size();
+        if replaced && size == (0.0, 0.0) {
+            // A natural size with a zero axis keeps its other axis.
+            return (0.0, (natural_b - ib - own_b[0] - own_b[1]).max(0.0));
         }
-        (None, Some(h), Some(r)) => (inline_from_block(h, r, mode), h),
+        size
+    });
+    let (mut wi, mut hb) = match (iw, bh, ratio_size) {
+        (Some(w), Some(h), _) => (w, h),
+        (_, _, Some(size)) => size,
         (Some(w), None, None) => (
             w,
             if aa == AlignValue::Stretch && bc == 0 && auto_b {
@@ -4087,32 +4178,6 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
             },
             h,
         ),
-        (None, None, Some(_))
-            if ja == AlignValue::Stretch
-                && aa == AlignValue::Stretch
-                && ic == 0
-                && bc == 0
-                && auto_i
-                && auto_b =>
-        {
-            (ia, ba)
-        }
-        (None, None, Some(r)) if ja == AlignValue::Stretch && ic == 0 && auto_i => {
-            (ia, block_from_inline(ia, r, mode))
-        }
-        (None, None, Some(r)) if aa == AlignValue::Stretch && bc == 0 && auto_b => {
-            (inline_from_block(ba, r, mode), ba)
-        }
-        (None, None, Some(r)) => {
-            let max_i = ((i.contribution.max_i - ii - own_i[0] - own_i[1]).max(0.0)).min(ia);
-            let max_i = clamp(max_i, inline_min, inline_max);
-            let h = if max_i <= 0.0 {
-                (natural_b - ib - own_b[0] - own_b[1]).max(0.0)
-            } else {
-                block_from_inline(max_i, r, mode)
-            };
-            (max_i, h)
-        }
         (None, None, None) => (
             if ja == AlignValue::Stretch && ic == 0 && auto_i {
                 ia
@@ -5753,13 +5818,6 @@ fn finite(v: f32) -> f32 {
 }
 fn clamp(v: f32, min: f32, max: f32) -> f32 {
     finite(v).max(min).min(max.max(min))
-}
-fn block_from_inline(v: f32, r: f32, m: WritingMode) -> f32 {
-    if m.is_vertical() {
-        v * r
-    } else {
-        v / r
-    }
 }
 fn inline_from_block(v: f32, r: f32, m: WritingMode) -> f32 {
     if m.is_vertical() {

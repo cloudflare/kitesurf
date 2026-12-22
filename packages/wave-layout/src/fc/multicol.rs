@@ -7,6 +7,7 @@
 use rustc_hash::FxHashMap;
 
 use crate::box_tree::BoxTree;
+use crate::context::OofCandidate;
 use crate::fragment::{ColumnInfo, FragmentPayload, FragmentTree};
 use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::{BoxStyle, ColumnFill, ColumnSpan, ColumnWrap};
@@ -223,6 +224,9 @@ struct PlacedColumn {
 fn place_segment_columns(
     boxes: &BoxTree,
     tree: &mut FragmentTree,
+    container: FragmentId,
+    oof: &mut [OofCandidate],
+    content_block_origin: f32,
     spec: ColumnSpec,
     mut remaining: Vec<FragmentId>,
     axis: BlockAxis,
@@ -328,19 +332,27 @@ fn place_segment_columns(
                 continue;
             }
             let is_float = tree.get(child_id).is_some_and(|f| f.is_float());
-            if child_bottom <= cut + EPS || hit_budget || is_float {
+            let deepest = breaks.overflow.bottom_of(child_id, child_bottom);
+            if deepest <= cut + EPS || hit_budget || is_float {
                 placed.push((child_id, cursor));
                 continue;
             }
-            let needed = count_splits(tree, child_id, child_top, cut, axis);
+            let needed = count_splits(tree, &breaks.overflow, child_id, child_top, cut, axis);
             if needed > *slice_budget {
                 hit_budget = true;
                 placed.push((child_id, cursor));
                 continue;
             }
             *slice_budget -= needed;
-            if let Some(continuation) = split_fragment(boxes, tree, child_id, child_top, cut, axis)
-            {
+            if let Some(continuation) = split_fragment(
+                boxes,
+                tree,
+                &mut breaks.overflow,
+                child_id,
+                child_top,
+                cut,
+                axis,
+            ) {
                 let source = source_of.get(&child_id).copied().unwrap_or(0);
                 let seq = next_seq;
                 next_seq += 1;
@@ -393,6 +405,7 @@ fn place_segment_columns(
         }
     }
     let mut used_height = 0.0f32;
+    let mut column_shifts: Vec<(f32, f32, f32)> = Vec::with_capacity(columns.len());
     for column in &columns {
         let col_start = column.start;
         let row_offset = places.get(column.row).map_or(0.0, |place| place.offset);
@@ -402,6 +415,11 @@ fn place_segment_columns(
         } else {
             inline_offset
         };
+        column_shifts.push((
+            column.start,
+            inline_shift,
+            seg_output + row_offset - col_start,
+        ));
         for &id in &column.children {
             let Some(fragment) = tree.get(id) else {
                 continue;
@@ -431,6 +449,24 @@ fn place_segment_columns(
             }
         }
     }
+    for candidate in oof.iter_mut() {
+        if candidate.origin.is_some_and(|origin| origin != container) {
+            continue;
+        }
+        let flow = candidate.static_pos.y - content_block_origin - seg_origin_flow;
+        if flow < -EPS || flow > breaks.end + EPS {
+            continue;
+        }
+        let Some(index) = column_shifts
+            .iter()
+            .rposition(|&(start, _, _)| start <= flow + EPS)
+        else {
+            continue;
+        };
+        let (_, inline_shift, block_shift) = column_shifts[index];
+        candidate.static_pos.x += inline_shift;
+        candidate.static_pos.y += block_shift;
+    }
     ordered.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     let ordered_ids = ordered.into_iter().map(|(_, _, id)| id).collect();
     let mut last = places.last().copied().unwrap_or_default();
@@ -455,6 +491,8 @@ pub(crate) fn layout_columns(
     boxes: &BoxTree,
     tree: &mut FragmentTree,
     container: FragmentId,
+    oof: &mut [OofCandidate],
+    content_block_origin: f32,
     style: &BoxStyle,
     spec: ColumnSpec,
     definite_height: Option<f32>,
@@ -537,6 +575,9 @@ pub(crate) fn layout_columns(
                 let (last_row, columns, ordered) = place_segment_columns(
                     boxes,
                     tree,
+                    container,
+                    oof,
+                    content_block_origin,
                     spec,
                     children,
                     axis,

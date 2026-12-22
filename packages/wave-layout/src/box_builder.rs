@@ -5,14 +5,16 @@
 //! CSS box tree construction from the DOM flat tree.
 
 use style::counter_style::CounterStyle;
+use std::sync::Arc;
+
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use style::values::computed::{Display as StyloDisplay, Image, Quotes};
 use crate::counters::{
     format_marker, AuthorCounterStyles, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle,
 };
-use wave_dom::element::{ElementData, FormControlState, ReplacedData};
-use wave_dom::flat_tree::{flat_children, flat_parent, for_each_flat_child, light_children};
+use wave_dom::element::{ElementData, FormControlState, NamespaceId, ReplacedData};
+use wave_dom::flat_tree::{flat_parent, for_each_flat_child, light_children};
 use wave_dom::{Document, NaturalSize, NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
 use wave_text::fonts::FontRegistry;
@@ -26,7 +28,7 @@ use crate::box_tree::{
 };
 use crate::geometry::LogicalEdges;
 use crate::style_extract::{
-    extract_box_style, BorderCollapse, BoxStyle, ContentPiece, DisplayMode, FlexDirection,
+    extract_box_style, AlignValue, BorderCollapse, BoxStyle, ContentPiece, DisplayMode, FlexDirection,
     FloatSide, GridLine, GridTrackList, LengthPct, LengthPctAuto, ListStyleType, PositionKind,
     TextAlign, TrackSize, VerticalAlign, FLAG_HAS_CONTAIN_CB, FLAG_HAS_INLINE_SIZE_CONTAINMENT,
     FLAG_HAS_SIZE_CONTAINMENT, FLAG_SKIPS_CONTENTS,
@@ -81,6 +83,8 @@ pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -
         counter_rules,
         counter_styles,
         display_override_cache: FxHashMap::default(),
+        alt_text_style_cache: FxHashMap::default(),
+        alt_icon_style_cache: FxHashMap::default(),
         anonymous_style_cache: FxHashMap::default(),
         default_display_cache: FxHashMap::default(),
         depth: 0,
@@ -135,6 +139,8 @@ struct Builder<'a> {
     counter_rules: Vec<CounterRule>,
     counter_styles: AuthorCounterStyles<'a>,
     display_override_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
+    alt_text_style_cache: FxHashMap<StyleId, StyleId>,
+    alt_icon_style_cache: FxHashMap<StyleId, StyleId>,
     anonymous_style_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     default_display_cache: FxHashMap<DisplayMode, StyleId>,
     depth: usize,
@@ -215,8 +221,11 @@ impl Builder<'_> {
                 if state.is_list_item {
                     let step = list_item_step(&state.ops);
                     let fixed = list_item_fixed(self.doc, node, &state.ops);
-                    state.ordinal =
-                        Some(self.ordinals.next_item(flat_parent(self.doc, node), step, fixed));
+                    state.ordinal = Some(self.ordinals.next_item(
+                        flat_parent(self.doc, node),
+                        step,
+                        fixed,
+                    ));
                 }
                 let is_list = self.doc.element(node).is_some_and(ordinals::is_list)
                     && element_display(self.doc, node).is_some_and(|(is_none, _)| !is_none);
@@ -230,9 +239,9 @@ impl Builder<'_> {
                         .doc
                         .element(node)
                         .is_some_and(|el| el.ns.is_html() && &*el.local_name == "li")
-                    && !state.ops.iter().any(|op| {
-                        matches!(op, CounterOp::Reset { name, .. } if name == "list-item")
-                    });
+                    && !state.ops.iter().any(
+                        |op| matches!(op, CounterOp::Reset { name, .. } if name == "list-item"),
+                    );
                 self.counters.enter_element(
                     node,
                     &state.ops,
@@ -327,10 +336,22 @@ impl Builder<'_> {
         }
         let alt_text = doc
             .element(node)
-            .filter(|el| image_without_picture(doc, node, el))
+            .filter(|el| shows_alt_text(doc, node, el))
             .and_then(|_| image_alt_text(doc, node))
             .map(str::to_owned);
         if let Some(text) = alt_text {
+            let icon_style = self.alt_icon_style(style);
+            let mut icon = BoxNode::new(BoxKind::Replaced, None, icon_style);
+            icon.extra_idx = self.tree.push_meta(BoxMetadata {
+                natural_width: Some(16.0),
+                natural_height: Some(16.0),
+                has_natural_size: true,
+                col_span: 1,
+                row_span: 1,
+                ..BoxMetadata::default()
+            });
+            let icon_id = self.tree.alloc_box(icon);
+            self.child_stack.push(icon_id);
             let text_style = self.text_style_for(style);
             let id = self.tree.alloc_synthetic_text(text, text_style);
             self.child_stack.push(id);
@@ -486,6 +507,11 @@ impl Builder<'_> {
             return;
         };
         let mut style = self.element_style(node, el);
+        if shows_alt_text(self.doc, node, el)
+            && self.tree.style_by_id(style).display == DisplayMode::Inline
+        {
+            style = self.alt_text_style(style);
+        }
         let blockified_rt = matches!(&*el.local_name, "rt" | "rp") && {
             let current = self.tree.style_by_id(style);
             matches!(
@@ -721,30 +747,7 @@ impl Builder<'_> {
             if let Some(id) = self.tree.style_id_for_computed(key) {
                 return id;
             }
-            let mut style = extract_box_style(computed);
-            let computed_display = *computed.get_box().get_display();
-            if matches!(
-                computed_display,
-                StyloDisplay::RubyBase
-                    | StyloDisplay::RubyBaseContainer
-                    | StyloDisplay::RubyTextContainer
-            ) {
-                style.display = default_display_for_element(el);
-            }
-            // CSS 2.1 §17.6.2: the collapsing border model ignores table padding.
-            if matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable)
-                && style.border_collapse == BorderCollapse::Collapse
-            {
-                style.padding = [LengthPct::Px(0.0); 4];
-            }
-            let display = *computed.get_box().get_display();
-            if display.inside() == DisplayInside::WebkitBox {
-                style.display = DisplayMode::Flex;
-                style.flex_direction = match computed.get_xul().slow_clone__moz_box_orient() {
-                    BoxOrient::Vertical => FlexDirection::Column,
-                    _ => FlexDirection::Row,
-                };
-            }
+            let style = element_box_style(el, computed);
             let id = self.tree.push_style(style);
             self.tree.cache_computed_style(key, id);
             id
@@ -760,6 +763,35 @@ impl Builder<'_> {
             ..BoxStyle::default()
         });
         self.default_display_cache.insert(display, id);
+        id
+    }
+
+    /// An inline image that shows text is an inline-block so its icon can float beside the text,
+    /// and its width and height attributes no longer size the box.
+    fn alt_text_style(&mut self, base: StyleId) -> StyleId {
+        if let Some(&cached) = self.alt_text_style_cache.get(&base) {
+            return cached;
+        }
+        let mut cloned = self.tree.style_by_id(base).clone();
+        cloned.display = DisplayMode::InlineBlock;
+        cloned.width = LengthPctAuto::Auto;
+        cloned.height = LengthPctAuto::Auto;
+        cloned.aspect_ratio = None;
+        let id = self.tree.push_style(cloned);
+        self.alt_text_style_cache.insert(base, id);
+        id
+    }
+
+    /// The broken image icon is a 16px square that floats left of the alt text.
+    fn alt_icon_style(&mut self, base: StyleId) -> StyleId {
+        if let Some(&cached) = self.alt_icon_style_cache.get(&base) {
+            return cached;
+        }
+        let mut style =
+            BoxStyle::inherited_for_anonymous(self.tree.style_by_id(base), DisplayMode::Block);
+        style.float = FloatSide::Left;
+        let id = self.tree.push_style(style);
+        self.alt_icon_style_cache.insert(base, id);
         id
     }
 
@@ -1268,7 +1300,26 @@ impl Builder<'_> {
         Some(extract_box_style(style))
     }
 
+    /// A MathML element in its default display lays out only MathML children, so generated text
+    /// makes no box there. Token elements such as `<mtext>` hold text and keep theirs.
+    fn is_math_container(&self, node: NodeId) -> bool {
+        let Some(el) = self.doc.element(node) else {
+            return false;
+        };
+        el.ns == NamespaceId::MathMl
+            && !matches!(&*el.local_name, "mi" | "mn" | "mo" | "ms" | "mtext")
+            && el
+                .stylo_data
+                .borrow()
+                .styles
+                .get_primary()
+                .is_some_and(|style| *style.get_box().get_display() == StyloDisplay::Inline)
+    }
+
     fn push_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
+        if self.is_math_container(node) {
+            return;
+        }
         let Some(style) = self.pseudo_style(node, pseudo) else {
             return;
         };
@@ -1690,10 +1741,7 @@ fn box_kind_for_element(
     listbox: bool,
 ) -> Option<BoxKind> {
     if !listbox && is_replaced_tag(el) {
-        if &*el.local_name == "img"
-            && image_without_picture(doc, node, el)
-            && image_alt_text(doc, node).is_some()
-        {
+        if shows_alt_text(doc, node, el) {
             return BoxKind::from_display(display);
         }
         if &*el.local_name == "object" && object_natural_size(doc, node).is_none() {
@@ -1746,8 +1794,30 @@ fn object_child_shows_nothing(doc: &Document, child: NodeId) -> bool {
     }
 }
 
+/// An image with no picture and text to show renders an icon and that text, not a replaced box.
+fn shows_alt_text(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    image_without_picture(doc, node, el) && image_alt_text(doc, node).is_some()
+}
+
+fn is_image_input(doc: &Document, node: NodeId) -> bool {
+    doc.attr(node, &LocalName::from("type"))
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
+}
+
 fn image_without_picture(doc: &Document, node: NodeId, el: &ElementData) -> bool {
-    if !el.ns.is_html() || &*el.local_name != "img" {
+    if !el.ns.is_html() {
+        return false;
+    }
+    if &*el.local_name == "input" {
+        if !is_image_input(doc, node) {
+            return false;
+        }
+        return match el.replaced() {
+            Some(ReplacedData::Image(state)) => !state.loaded,
+            _ => true,
+        };
+    }
+    if &*el.local_name != "img" {
         return false;
     }
     let src = doc.attr(node, &LocalName::from("src"));
@@ -1771,7 +1841,25 @@ fn image_without_picture(doc: &Document, node: NodeId, el: &ElementData) -> bool
 
 fn image_alt_text(doc: &Document, node: NodeId) -> Option<&str> {
     let el = doc.element(node)?;
-    if !el.ns.is_html() || &*el.local_name != "img" {
+    if !el.ns.is_html() {
+        return None;
+    }
+    if &*el.local_name == "input" {
+        if !is_image_input(doc, node) {
+            return None;
+        }
+        if let Some(alt) = doc.attr(node, &LocalName::from("alt")) {
+            return (!alt.is_empty()).then_some(alt);
+        }
+        if let Some(value) = doc
+            .attr(node, &LocalName::from("value"))
+            .filter(|value| !value.is_empty())
+        {
+            return Some(value);
+        }
+        return Some("Submit");
+    }
+    if &*el.local_name != "img" {
         return None;
     }
     if let Some(alt) = doc.attr(node, &LocalName::from("alt")) {
@@ -1886,17 +1974,9 @@ fn populate_replaced_metadata(
     style: &BoxStyle,
     fonts: Option<&FontRegistry>,
 ) {
-    let img_no_picture = &*el.local_name == "img" && image_without_picture(doc, node, el);
-    let image_input = &*el.local_name == "input"
-        && doc
-            .attr(node, &LocalName::from("type"))
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("image"));
+    let image_no_picture = image_without_picture(doc, node, el);
     let has_natural_size = match el.replaced() {
-        Some(ReplacedData::Image(image)) if image_input && !image.loaded => {
-            apply_default_form_control(doc, node, el, meta, style, fonts);
-            meta.is_form_control && meta.natural_width.is_some() && meta.natural_height.is_some()
-        }
-        Some(ReplacedData::Image(image)) if img_no_picture || image.failed => {
+        Some(ReplacedData::Image(image)) if image_no_picture || image.failed => {
             populate_image_without_picture(doc, node, meta);
             true
         }
@@ -1941,7 +2021,7 @@ fn populate_replaced_metadata(
                 false
             }
         }
-        None if img_no_picture => {
+        None if image_no_picture => {
             populate_image_without_picture(doc, node, meta);
             true
         }
@@ -1967,7 +2047,7 @@ fn populate_replaced_metadata(
     apply_svg_view_box(doc, node, el, meta);
     let ratio = if meta.is_form_control {
         None
-    } else if (&*el.local_name == "object" && meta.aspect_ratio.is_none()) || img_no_picture {
+    } else if (&*el.local_name == "object" && meta.aspect_ratio.is_none()) || image_no_picture {
         meta.aspect_ratio
     } else {
         meta.aspect_ratio.or_else(|| {
@@ -2106,10 +2186,50 @@ fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> StyleId {
     id
 }
 
+/// The box style of `el`, with what its element or display type changes in the computed style.
+fn element_box_style(el: &ElementData, computed: &ComputedValues) -> BoxStyle {
+    let mut style = extract_box_style(computed);
+    let display = *computed.get_box().get_display();
+    if matches!(
+        display,
+        StyloDisplay::RubyBase | StyloDisplay::RubyBaseContainer | StyloDisplay::RubyTextContainer
+    ) {
+        style.display = default_display_for_element(el);
+    }
+    // CSS 2.1 §17.6.2: the collapsing border model ignores table padding.
+    if matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable)
+        && style.border_collapse == BorderCollapse::Collapse
+    {
+        style.padding = [LengthPct::Px(0.0); 4];
+    }
+    if display.inside() == DisplayInside::WebkitBox {
+        style.display = DisplayMode::Flex;
+        style.flex_direction = match computed.get_xul().slow_clone__moz_box_orient() {
+            BoxOrient::Vertical => FlexDirection::Column,
+            _ => FlexDirection::Row,
+        };
+    }
+    // A button that is not a flex or grid container centres its content in the block axis.
+    let flows = !matches!(
+        style.display,
+        DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid
+    );
+    if flows && el.ns.is_html() && el.local_name == local_name!("button") {
+        style.align_content = AlignValue::Center;
+        if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
+            Arc::make_mut(rare).align_content_unsafe = false;
+        }
+    }
+    style
+}
+
 fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option<StyleId> {
     doc.with_computed_style(node, |computed| {
         let key = computed as *const _ as usize;
-        let style = extract_box_style(computed);
+        let style = match doc.element(node) {
+            Some(el) => element_box_style(el, computed),
+            None => extract_box_style(computed),
+        };
         if let Some(existing) = tree.style_id_for_computed(key) {
             if tree.style_by_id(existing) == &style {
                 return existing;

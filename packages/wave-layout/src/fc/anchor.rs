@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use rustc_hash::FxHashMap;
 use style::Atom;
-use wave_dom::NodeId;
+use wave_dom::{Document, NodeId};
 
 use crate::box_tree::BoxTree;
 use crate::fc::LayoutCtx;
@@ -32,6 +32,8 @@ struct AnchorEntry {
     cb_box: BoxId,
     /// The nearest element whose `anchor-scope` covers this name.
     scope_box: Option<BoxId>,
+    /// The shadow root that holds this anchor; `None` in the document tree.
+    tree_scope: Option<NodeId>,
 }
 
 /// Anchor names of one box tree, in tree order. Built once per layout.
@@ -42,7 +44,7 @@ pub(crate) struct AnchorMap {
 
 impl AnchorMap {
     /// Walk the box tree once, in pre-order, recording every anchor and the scope around it.
-    fn build(boxes: &BoxTree) -> Self {
+    fn build(doc: Option<&Document>, boxes: &BoxTree) -> Self {
         let mut map = Self::default();
         let Some(root) = boxes.root() else {
             return map;
@@ -77,6 +79,7 @@ impl AnchorMap {
                             node_id,
                             cb_box,
                             scope_box: scope_of(&scopes, name),
+                            tree_scope: doc.and_then(|doc| doc.containing_shadow_root_id(node_id)),
                         };
                         push_anchor(&mut map, name, entry);
                     }
@@ -156,7 +159,9 @@ impl Anchors {
         let Some(rare) = style.anchor_rare() else {
             return out;
         };
-        let map = ctx.anchors.get_or_init(|| AnchorMap::build(ctx.boxes));
+        let map = ctx
+            .anchors
+            .get_or_init(|| AnchorMap::build(ctx.doc, ctx.boxes));
         let cb_dir = ctx
             .boxes
             .style(cb_box)
@@ -374,7 +379,11 @@ fn find_anchor(
     name: &Atom,
     positioned: BoxId,
 ) -> Option<AnchorBox> {
+    let positioned_scope = tree_scope(ctx.doc, ctx.boxes, positioned);
     for entry in map.by_name.get(name)?.iter().rev() {
+        if entry.tree_scope != positioned_scope {
+            continue;
+        }
         if !is_descendant_or_self(ctx.boxes, cb_box, entry.cb_box) {
             continue;
         }
@@ -425,6 +434,13 @@ fn is_descendant_or_self(boxes: &BoxTree, ancestor: BoxId, mut box_id: BoxId) ->
         };
         box_id = parent;
     }
+}
+
+/// The shadow root holding `box_id`, or `None` for the document tree. With no document the two
+/// scopes cannot be told apart, so every box shares one.
+fn tree_scope(doc: Option<&Document>, boxes: &BoxTree, box_id: BoxId) -> Option<NodeId> {
+    let node_id = boxes.get(box_id)?.node_id?;
+    doc?.containing_shadow_root_id(node_id)
 }
 
 /// The used length of one inset: the resolved `anchor()`, or the property's fallback.

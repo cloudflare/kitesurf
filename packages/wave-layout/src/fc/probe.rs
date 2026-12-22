@@ -29,6 +29,15 @@ impl Probed {
         }
     }
 
+    /// Border-box size on the inline axis of `mode`.
+    pub(crate) fn inline_size(&self, mode: WritingMode) -> f32 {
+        if mode.is_vertical() {
+            self.size.height
+        } else {
+            self.size.width
+        }
+    }
+
     /// The baseline measured from the block-start edge of a container in `mode`.
     pub(crate) fn block_baseline(&self, mode: WritingMode, last: bool) -> Option<f32> {
         let value = if last {

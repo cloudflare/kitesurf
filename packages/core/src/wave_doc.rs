@@ -3507,11 +3507,16 @@ fn pseudo_style_changed(old: Option<&ComputedValues>, new: Option<&ComputedValue
 }
 
 fn looks_like_svg(url: &str, bytes: &[u8]) -> bool {
-    if url.to_ascii_lowercase().contains(".svg") {
+    let typed = url
+        .get(..18)
+        .is_some_and(|start| start.eq_ignore_ascii_case("data:image/svg+xml"));
+    if typed || url.to_ascii_lowercase().contains(".svg") {
         return true;
     }
     let trimmed = bytes.trim_ascii_start();
-    (trimmed.starts_with(b"<svg") || trimmed.starts_with(b"<?xml"))
+    [&b"<svg"[..], b"<?xml", b"<!--", b"<!DOCTYPE"]
+        .iter()
+        .any(|start| trimmed.starts_with(start))
         && bytes.windows(4).any(|window| window == b"<svg")
 }
 
