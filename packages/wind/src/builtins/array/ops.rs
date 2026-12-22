@@ -780,8 +780,10 @@ pub(super) fn make_array_iterator(
             let class = SlabClass::Class2;
             let id = fresh_object(vm, ObjectKind::Ordinary, class, shape, proto);
             vm.heap.set_inline_value(id, FIELD_TARGET, this);
-            vm.heap.set_inline_value(id, FIELD_INDEX, Value::from_i32(0));
-            vm.heap.set_inline_value(id, FIELD_KIND, Value::from_i32(kind));
+            vm.heap
+                .set_inline_value(id, FIELD_INDEX, Value::from_i32(0));
+            vm.heap
+                .set_inline_value(id, FIELD_KIND, Value::from_i32(kind));
             return Ok(Value::from_object(id));
         }
         let Some(array_proto) = vm.intrinsics.array_proto else {

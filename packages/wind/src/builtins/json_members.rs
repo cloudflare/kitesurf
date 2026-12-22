@@ -205,7 +205,12 @@ fn named_slots(heap: &Heap, shape: ShapeId) -> Vec<(Atom, u16)> {
     slots
 }
 
-pub(crate) fn read_plain_property(heap: &Heap, id: ObjectId, header: &ObjHeader, offset: u16) -> Value {
+pub(crate) fn read_plain_property(
+    heap: &Heap,
+    id: ObjectId,
+    header: &ObjHeader,
+    offset: u16,
+) -> Value {
     if offset < u16::from(header.inline_cap) {
         let inline = heap.get_inline(id, offset as u8);
         return inline.unwrap_or(Value::UNDEFINED);

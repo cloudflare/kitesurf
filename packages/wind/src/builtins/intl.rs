@@ -294,8 +294,15 @@ static LANGUAGE_INDEX: AliasIndex = AliasIndex::new();
 static REGION_INDEX: AliasIndex = AliasIndex::new();
 /// Finds `key` in a table of `name=value` pairs, which the first call indexes.
 fn pair_lookup(index: &AliasIndex, table: &'static str, key: &str) -> Option<String> {
-    let pairs = || table.split_ascii_whitespace().filter_map(|pair| pair.split_once('='));
-    index.get_or_init(|| pairs().collect()).get(key).map(|&value| value.to_owned())
+    let pairs = || {
+        table
+            .split_ascii_whitespace()
+            .filter_map(|pair| pair.split_once('='))
+    };
+    index
+        .get_or_init(|| pairs().collect())
+        .get(key)
+        .map(|&value| value.to_owned())
 }
 #[rustfmt::skip] fn complete_tag_mapping(tag: &str) -> Option<&'static str> { match tag { "art-lojban" => Some("jbo"), "cel-gaulish" => Some("xtg"), "zh-guoyu" => Some("zh"), "zh-hakka" => Some("hak"), "zh-xiang" => Some("hsn"), "sgn-gr" => Some("gss"), _ => None } }
 #[rustfmt::skip] fn complex_region(region: &str, language: &str, script: Option<&str>) -> Option<String> {

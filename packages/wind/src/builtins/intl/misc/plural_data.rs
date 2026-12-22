@@ -314,11 +314,7 @@ fn term_matches(term: &str, operands: &Operands<'_>) -> bool {
         }
         _ => false,
     };
-    if negated {
-        !matched
-    } else {
-        matched
-    }
+    if negated { !matched } else { matched }
 }
 
 fn condition_matches(condition: &str, operands: &Operands<'_>) -> bool {
