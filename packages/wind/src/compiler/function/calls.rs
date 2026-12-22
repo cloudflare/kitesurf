@@ -1,0 +1,289 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Call and super-call lowering.
+
+use crate::atom::Atom;
+use crate::compiler::bytecode::*;
+use crate::compiler::emit::Compiler;
+use crate::error::Span;
+use crate::parser::PError as JsError;
+use crate::parser::ast::*;
+
+impl<'a> Compiler<'a> {
+    pub(crate) fn emit_call_into(
+        &mut self,
+        dst: u8,
+        callee: ExprId,
+        args: Range,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let node = self.arena.expr(callee);
+        if matches!(node.kind, ExprKind::Super) {
+            return self.emit_super_call(dst, args, span);
+        }
+        let arena = self.arena;
+        let arg_ids = arena.expr_items(args);
+        let argc = arg_ids.len() as u16;
+        if arg_ids
+            .iter()
+            .any(|id| matches!(arena.expr(*id).kind, ExprKind::Spread { .. }))
+        {
+            if !self.is_direct_eval_callee(callee) && !self.window_fits(dst, 1 + argc) {
+                if self.is_method_call(callee) {
+                    let mark = self.temp_mark();
+                    let _ = self.emit_large_method_call(dst, callee, arg_ids, true, span)?;
+                    self.free_temps(mark);
+                    return Ok(());
+                }
+                if !matches!(arena.expr(callee).kind, ExprKind::Member { .. }) {
+                    return self.emit_large_plain_call(dst, callee, arg_ids, span);
+                }
+            }
+            return self.emit_spread_call_into(dst, callee, arg_ids, span);
+        }
+        if self.is_method_call(callee) {
+            if self.window_fits(dst, 1 + argc)
+                && self.try_emit_method_chain(dst, callee, args, span)?
+            {
+                return Ok(());
+            }
+            let mark = self.temp_mark();
+            if !self.window_fits(dst, 1 + argc) {
+                let _ = self.emit_large_method_call(dst, callee, arg_ids, true, span)?;
+                self.free_temps(mark);
+                return Ok(());
+            }
+            let base = self.prepare_call_base(dst, span)?;
+            let result = self.fill_method_two_phase(base, callee, arg_ids, span);
+            if result.is_ok() && base != dst {
+                self.emit_mov(dst, base, span);
+            }
+            self.free_temps(mark);
+            return result;
+        }
+        if let ExprKind::Member {
+            object,
+            property: MemberProp::Ident(atom),
+            optional: false,
+        } = node.kind
+            && matches!(self.arena.expr(object).kind, ExprKind::Super)
+        {
+            return self.emit_super_method_call(dst, atom, args, span);
+        }
+        let dynamic_callee = {
+            let inner = crate::compiler::expr::unwrap_paren(self.arena, callee);
+            if let ExprKind::Identifier(atom) = self.arena.expr(inner).kind {
+                matches!(
+                    self.resolve_name(atom)?,
+                    crate::compiler::scope::Resolved::Dynamic { .. }
+                )
+            } else {
+                false
+            }
+        };
+        let mark = self.temp_mark();
+        if dynamic_callee {
+            let base = self.prepare_window_base(dst, 1 + argc, span)?;
+            let result = self.emit_plain_call_window(base, argc, callee, arg_ids, span);
+            if result.is_ok() && base != dst {
+                self.emit_mov(dst, base, span);
+            }
+            self.free_temps(mark);
+            return result;
+        }
+        if !self.is_direct_eval_callee(callee) && !self.window_fits(dst, 1 + argc) {
+            let result = self.emit_large_plain_call(dst, callee, arg_ids, span);
+            self.free_temps(mark);
+            return result;
+        }
+        let base = self.prepare_call_base(dst, span)?;
+        let result = (|| {
+            self.compile_expr_to(callee, base)?;
+            let window = self.alloc_temps(1, span)?;
+            debug_assert_eq!(window, base + 1);
+            self.emit_undefined(base + 1, span);
+            for (offset, &arg) in arg_ids.iter().enumerate() {
+                let reg = self.alloc_temp(span)?;
+                debug_assert_eq!(u16::from(reg), u16::from(base) + 2 + offset as u16);
+                self.compile_expr_to(arg, reg)?;
+            }
+            if self.is_direct_eval_callee(callee) {
+                let in_params = self.ctx().eval.in_params;
+                let scope_const = self.record_eval_scope(in_params)?;
+                let source = self.scope_source().unwrap_or(SCOPE_FROM_CLOSURE);
+                let arg0 = u16::from(base) | (u16::from(source) << 8);
+                let payload = u32::from(argc as u8)
+                    | (u32::from(self.ctx().class_init) << 8)
+                    | (u32::from(scope_const) << 16);
+                self.emit_ext(ExtOp::CallDirectEval, arg0, payload, span);
+            } else {
+                self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
+            }
+            Ok(())
+        })();
+        if result.is_ok() && base != dst {
+            self.emit_mov(dst, base, span);
+        }
+        self.free_temps(mark);
+        result
+    }
+
+    fn emit_spread_call_into(
+        &mut self,
+        dst: u8,
+        callee: ExprId,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<(), JsError> {
+        let argc = arg_ids.len() as u16;
+        let mark = self.temp_mark();
+        let base = self.prepare_window_base(dst, 1 + argc, span)?;
+        let node = self.arena.expr(callee);
+        let cspan = node.span;
+        if let ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = node.kind
+            && !matches!(self.arena.expr(object).kind, ExprKind::Super)
+        {
+            self.compile_expr_to(object, base + 1)?;
+            match property {
+                MemberProp::Ident(atom) => {
+                    if let Some(slot) = self.reusable_ic_slot(atom) {
+                        self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, cspan);
+                    } else {
+                        let inner = self.temp_mark();
+                        let key = self.alloc_temp(cspan)?;
+                        self.emit_atom_key_const(atom, key, cspan)?;
+                        self.emit_abc(Opcode::GetElem, base, base + 1, key, cspan);
+                        self.free_temps(inner);
+                    }
+                }
+                MemberProp::Expr(key_expr) => {
+                    let inner = self.temp_mark();
+                    let key = self.alloc_temp(cspan)?;
+                    self.compile_expr_to(key_expr, key)?;
+                    self.emit_abc(Opcode::GetElem, base, base + 1, key, cspan);
+                    self.free_temps(inner);
+                }
+                MemberProp::Private(atom) => {
+                    self.emit_private_get(base, base + 1, atom, cspan)?;
+                }
+            }
+        } else {
+            self.emit_callee(callee, base, span)?;
+        }
+        for (index, &arg) in arg_ids.iter().enumerate() {
+            let reg = base + 2 + index as u8;
+            if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
+                self.compile_expr_to(inner, reg)?;
+            } else {
+                self.compile_expr_to(arg, reg)?;
+                self.wrap_spread_argument(reg, span);
+            }
+        }
+        let payload = (base + 2) as u32 | ((argc as u32) << 8);
+        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        if base != dst {
+            self.emit_mov(dst, base, span);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_plain_call_window(
+        &mut self,
+        base: u8,
+        argc: u16,
+        callee: ExprId,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<(), JsError> {
+        let is_direct_eval = self.is_direct_eval_callee(callee);
+        self.emit_callee(callee, base, span)?;
+        for (index, &arg) in arg_ids.iter().enumerate() {
+            self.compile_expr_to(arg, base + 2 + index as u8)?;
+        }
+        if is_direct_eval {
+            let in_params = self.ctx().eval.in_params;
+            let scope_const = self.record_eval_scope(in_params)?;
+            let source = self.scope_source().unwrap_or(SCOPE_FROM_CLOSURE);
+            let arg0 = u16::from(base) | (u16::from(source) << 8);
+            let payload = u32::from(argc as u8)
+                | (u32::from(self.ctx().class_init) << 8)
+                | (u32::from(scope_const) << 16);
+            self.emit_ext(ExtOp::CallDirectEval, arg0, payload, span);
+        } else {
+            self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
+        }
+        Ok(())
+    }
+
+    fn is_direct_eval_callee(&self, mut callee: ExprId) -> bool {
+        while let ExprKind::Paren { inner } = self.arena.expr(callee).kind {
+            callee = inner;
+        }
+        matches!(
+            self.arena.expr(callee).kind,
+            ExprKind::Identifier(atom) if atom == self.atom_eval
+        )
+    }
+
+    fn emit_super_call(&mut self, dst: u8, args: Range, span: Span) -> Result<(), JsError> {
+        let arena = self.arena;
+        let arg_ids = arena.expr_items(args);
+        let argc = arg_ids.len() as u16;
+        let mark = self.temp_mark();
+        if self.args_have_spread(args) {
+            self.emit_super_spread_call(dst, args, span)?;
+        } else if !self.temps_fit(argc.max(1)) {
+            let flat = self.alloc_temp(span)?;
+            self.emit_argument_array(flat, arg_ids, span)?;
+            let payload = u32::from(flat) | (1u32 << 16);
+            self.emit_ext(ExtOp::SuperConstruct, dst as u16, payload, span);
+        } else {
+            let base = self.alloc_temps(argc.max(1), span)?;
+            for (index, &arg) in arg_ids.iter().enumerate() {
+                self.compile_expr_to(arg, base + index as u8)?;
+            }
+            let payload = base as u32 | ((argc as u32) << 8);
+            self.emit_ext(ExtOp::SuperConstruct, dst as u16, payload, span);
+        }
+        if self.ctx().flags & ChunkFlags::DERIVED_CTOR != 0
+            && !self.pending_instance_fields.is_empty()
+        {
+            let fields = std::mem::take(&mut self.pending_instance_fields);
+            self.emit_instance_fields(&fields, span)?;
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_super_method_call(
+        &mut self,
+        dst: u8,
+        atom: Atom,
+        args: Range,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let arena = self.arena;
+        let arg_ids = arena.expr_items(args);
+        let argc = arg_ids.len() as u16;
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(2 + argc, span)?;
+        self.emit_this(base + 1, span)?;
+        let atom_idx = self.chunk_atom_idx(atom)?;
+        let payload = (base + 1) as u32 | ((atom_idx as u32) << 8);
+        self.emit_ext(ExtOp::GetSuperProp, base as u16, payload, span);
+        for (index, &arg) in arg_ids.iter().enumerate() {
+            self.compile_expr_to(arg, base + 2 + index as u8)?;
+        }
+        self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
+        self.emit_mov(dst, base, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+}

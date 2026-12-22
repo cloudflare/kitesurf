@@ -700,7 +700,7 @@ fn row53_complex_parameters_unchanged() {
 
 #[test]
 fn spilled_parameters_bind_wide_slots() {
-    let source = format!("function f({}){{return a299;}}", params_names(300));
+    let source = format!("function f({}){{return a69;}}", params_names(70));
     let (chunks, atoms, _root) = compile_source(&source).expect("compile");
     let mut found = None;
     for index in 1..=chunks.len() {
@@ -734,7 +734,8 @@ fn spilled_parameters_bind_wide_slots() {
     }
     assert!(get_wide > 0);
     assert!(set_wide > 0);
-    let _ = chunks.fast_regs(id);
+    let fast_regs = chunks.fast_regs(id).expect("fast_regs");
+    assert!(fast_regs <= 65, "fast_regs {fast_regs}");
 }
 
 #[test]
@@ -790,6 +791,79 @@ fn large_tagged_template_uses_holder_call_spread() {
     }
     assert_eq!(holder_calls, 1);
     assert_eq!(plain_calls, 0);
+}
+
+#[test]
+fn row30_many_locals_and_deep_nested_array() {
+    let mut source = String::from("(function(){");
+    for index in 0..250 {
+        source.push_str(&format!("let v{index}={index};"));
+    }
+    source.push_str("var a=");
+    for _ in 0..60 {
+        source.push('[');
+    }
+    source.push_str("42");
+    for _ in 0..60 {
+        source.push(']');
+    }
+    source
+        .push_str(";var n=0,x=a;while(Array.isArray(x)){x=x[0];n++;}return x+':'+n+':'+v249;})()");
+    assert_eq!(eval(&source), "42:60:249");
+}
+
+#[test]
+fn row31_wide_captured_local_through_arrow() {
+    let mut source = String::from("(function(){");
+    for index in 0..300 {
+        source.push_str(&format!("let v{index}={index};"));
+    }
+    source.push_str("return (()=>v299)(); })()");
+    assert_eq!(eval(&source), "299");
+}
+
+#[test]
+fn row32_small_function_uses_fast_locals() {
+    let source = "function f(a){ let b = 2; return a + b; } f(5)";
+    assert_eq!(eval(source), "7");
+}
+
+#[test]
+fn fast_local_limit_spills_only_large_frames() {
+    let small = "function f(a){ let b = 2; return a + b; }";
+    let (chunks, atoms, _root) = compile_source(small).expect("compile");
+    let body = function_body(&chunks, &atoms, "f");
+    for word in body.code.iter().step_by(1) {
+        if decode_op(*word) == Opcode::Ext {
+            let sub = decode_a(*word);
+            assert!(
+                sub != ExtOp::GetWideLocal as u8 && sub != ExtOp::SetWideLocal as u8,
+                "small function used a wide local"
+            );
+        }
+    }
+    let mut wide = String::from("function g(){");
+    for index in 0..64 {
+        wide.push_str(&format!("let v{index}={index};"));
+    }
+    wide.push_str("return v63;}");
+    let (chunks, atoms, _root) = compile_source(&wide).expect("compile");
+    let body = function_body(&chunks, &atoms, "g");
+    let mut get_wide = 0;
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == Opcode::Ext {
+            if decode_a(word) == ExtOp::GetWideLocal as u8 {
+                get_wide += 1;
+            }
+            pc += 2;
+        } else {
+            pc += 1;
+        }
+    }
+    assert!(get_wide > 0);
+    assert!(body.max_regs >= 257);
 }
 
 fn close_upvals(body: &ChunkBody) -> usize {

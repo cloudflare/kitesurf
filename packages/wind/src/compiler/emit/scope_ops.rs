@@ -1,0 +1,103 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Scope closing, break-target tracking, label binding, and local allocator helpers.
+
+use crate::atom::Atom;
+use crate::compiler::bytecode::ExtOp;
+use crate::compiler::emit::Compiler;
+use crate::error::Span;
+
+impl<'a> Compiler<'a> {
+    pub(crate) fn emit_scope_close_if_captured(
+        &mut self,
+        scope_idx: usize,
+        start_reg: u8,
+        span: Span,
+    ) {
+        if let Some(frame) = self.ctx().scopes.get(scope_idx)
+            && frame.bindings.iter().any(|binding| binding.captured)
+        {
+            let wide_start = u32::from(frame.wide_start);
+            self.emit_ext(ExtOp::CloseUpvals, u16::from(start_reg), wide_start, span);
+        }
+    }
+
+    /// Emits `CloseUpvals` closing every slot at or above `(locals, wide)`.
+    pub(crate) fn close_upvalues_from(&mut self, locals: u16, wide: u16, span: Span) {
+        self.emit_ext(
+            ExtOp::CloseUpvals,
+            u16::from(locals as u8),
+            u32::from(wide),
+            span,
+        );
+    }
+
+    /// Records a breakable statement's exit point and the scope depth at its entry.
+    pub(crate) fn push_break_target(&mut self, label: Option<Atom>, brk: usize, cont: usize) {
+        let depth = self.ctx().scopes.len();
+        let f = self.ctx_mut();
+        f.break_stack.push((label, brk, cont));
+        f.break_depths.push(depth);
+    }
+
+    pub(crate) fn pop_break_target(&mut self) {
+        let f = self.ctx_mut();
+        f.break_stack.pop();
+        f.break_depths.pop();
+    }
+
+    /// Closes every scope that a jump to `break_stack[target]` leaves. A closure written after
+    /// the jump can exist already when an inner loop repeats, so a scope around such a loop is
+    /// closed even if nothing has captured it so far.
+    pub(crate) fn close_exited_scopes(&mut self, target: usize, span: Span) {
+        let ctx = self.ctx();
+        let Some(&depth) = ctx.break_depths.get(target) else {
+            return;
+        };
+        let inner_loop_depth = ctx.break_stack[target + 1..]
+            .iter()
+            .zip(&ctx.break_depths[target + 1..])
+            .filter(|((_, _, cont), _)| *cont != usize::MAX)
+            .map(|(_, depth)| *depth)
+            .max()
+            .unwrap_or(0);
+        let Some((_, frame)) = ctx
+            .scopes
+            .iter()
+            .enumerate()
+            .skip(depth)
+            .find(|(index, frame)| {
+                frame.bindings.iter().any(|binding| binding.captured)
+                    || (*index < inner_loop_depth && !frame.bindings.is_empty())
+            })
+        else {
+            return;
+        };
+        let (reg, wide) = (frame.start_reg, frame.wide_start);
+        self.emit_ext(ExtOp::CloseUpvals, u16::from(reg), u32::from(wide), span);
+    }
+
+    /// Restores the local allocators after a statement.
+    pub(crate) fn restore_locals(&mut self, locals: u16, wide: u16) {
+        let f = self.ctx_mut();
+        f.locals_next = locals;
+        f.wide_locals_next = wide;
+    }
+
+    pub(crate) fn new_label(&mut self) -> usize {
+        let f = self.ctx_mut();
+        f.labels.push(None);
+        f.labels.len() - 1
+    }
+
+    pub(crate) fn bind_label(&mut self, label: usize) -> usize {
+        let pos = self.ctx().code.len();
+        if let Some(slot) = self.ctx_mut().labels.get_mut(label) {
+            *slot = Some(pos);
+        }
+        self.ctx_mut().last_label = Some(pos);
+        pos
+    }
+}

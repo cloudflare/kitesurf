@@ -19,6 +19,8 @@ use super::{
     ExtOutcome, OpResult, Vm,
 };
 
+mod call_spread;
+
 #[path = "direct_eval.rs"]
 mod direct_eval;
 
@@ -237,43 +239,6 @@ fn holder_array_values(vm: &Vm, holder: Value) -> Vec<Value> {
     (0..len)
         .map(|index| crate::builtins::array_get(vm, id, index))
         .collect()
-}
-
-fn call_spread(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    base: usize,
-    args: ExtArgs,
-    construct: bool,
-    instr_pc: u32,
-) -> ExtOutcome {
-    let callee = read_reg(vm, base, args.reg0());
-    let receiver = if construct {
-        Value::UNDEFINED
-    } else {
-        read_reg(vm, base, args.reg0().saturating_add(1))
-    };
-    let flattened = if args.b2() == 1 {
-        let holder = read_reg(vm, base, args.b0());
-        holder_array_values(vm, holder)
-    } else {
-        match iter::spread_arguments(vm, host, base, args.b0(), args.b1()) {
-            Ok(values) => values,
-            Err(error) => return error_outcome(vm, instr_pc, error),
-        }
-    };
-    let result = if construct {
-        super::call::construct_value(vm, host, callee, &flattened)
-    } else {
-        vm.call_value(callee, receiver, &flattened, host)
-    };
-    match result {
-        Ok(value) => {
-            set_dest(vm, base + usize::from(args.reg0()), value);
-            ExtOutcome::Continue
-        }
-        Err(error) => error_outcome(vm, instr_pc, error),
-    }
 }
 
 fn await_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Value, JsError> {
@@ -836,8 +801,8 @@ fn run_ext(
                 instr_pc,
             )
         }
-        ExtOp::CallSpread => call_spread(vm, host, base, args, false, instr_pc),
-        ExtOp::ConstructSpread => call_spread(vm, host, base, args, true, instr_pc),
+        ExtOp::CallSpread => call_spread::call_spread(vm, host, base, args, false, instr_pc),
+        ExtOp::ConstructSpread => call_spread::call_spread(vm, host, base, args, true, instr_pc),
         ExtOp::CallDirectEval => direct_eval::direct_eval(vm, host, base, args, instr_pc),
         ExtOp::PushScope
         | ExtOp::FindScope
