@@ -7,15 +7,26 @@
 
 use super::ops::fused_jump_op;
 use super::{CHAIN_LOOP_THRESHOLD, unwrap_paren};
-use crate::compiler::bytecode::{CompareTest, Opcode, PRIM_NULLISH, encode_abc, encode_abx};
+use crate::compiler::bytecode::{CompareTest, Opcode, PRIM_NULLISH, PRIM_TYPE, encode_abc, encode_abx};
 use crate::compiler::case_table::strict_key;
 use crate::compiler::const_fold::const_truthy;
 use crate::compiler::emit::{Compiler, FixupKind};
+use crate::compiler::scope::Resolved;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::{BinaryOp, ExprId, ExprKind, LogicalOp, UnaryOp};
 use crate::tuning;
 use crate::value::Value;
+use crate::vm::ops::TYPE_NAMES;
+
+/// The operand of `CmpPrimJmp` for the type with this name.
+pub(crate) fn type_operand(name: &[u16]) -> Option<u16> {
+    let units = || name.iter().copied();
+    let index = TYPE_NAMES
+        .iter()
+        .position(|known| known.encode_utf16().eq(units()))?;
+    Some(PRIM_TYPE + index as u16)
+}
 
 impl Compiler<'_> {
     /// Jumps to `label` when `expr` is falsy, and continues with the next instruction otherwise.
@@ -140,6 +151,38 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// Returns what `typeof` is asked about in `test`, and the operand for the type that
+    /// `constant` names. A global stays out, because it may be missing.
+    fn tested_type(
+        &mut self,
+        test: ExprId,
+        constant: ExprId,
+    ) -> Result<Option<(ExprId, u16)>, JsError> {
+        let ExprKind::Unary {
+            op: UnaryOp::Typeof,
+            arg,
+        } = self.arena.expr(unwrap_paren(self.arena, test)).kind
+        else {
+            return Ok(None);
+        };
+        let ExprKind::String(name) = self.arena.expr(unwrap_paren(self.arena, constant)).kind
+        else {
+            return Ok(None);
+        };
+        let Some(prim) = type_operand(self.strings.units(name)) else {
+            return Ok(None);
+        };
+        if let ExprKind::Identifier(atom) = self.arena.expr(unwrap_paren(self.arena, arg)).kind
+            && matches!(
+                self.resolve_name(atom)?,
+                Resolved::Global | Resolved::Dynamic { .. }
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some((arg, prim)))
+    }
+
     /// Tests an equality with a constant on either side, or returns false if there is none. A
     /// loose test converts most values, so only `null` and `undefined` qualify for it.
     fn emit_constant_test(
@@ -151,6 +194,14 @@ impl Compiler<'_> {
         span: Span,
     ) -> Result<bool, JsError> {
         for (value, constant) in [(left, right), (right, left)] {
+            if let Some((value, prim)) = self.tested_type(value, constant)? {
+                let mark = self.temp_mark();
+                let header = encode_abx(Opcode::CmpPrimJmp, self.operand_reg(value)?.0, prim);
+                self.ctx_mut()
+                    .emit_test(header, CompareTest::StrictEq, label, when, span);
+                self.free_temps(mark);
+                return Ok(true);
+            }
             // The name of a type is never equal to anything but the same text, so older code
             // that tests it with `==` gets the same answer from `===`.
             let strict = test == CompareTest::StrictEq || self.is_typeof(value);

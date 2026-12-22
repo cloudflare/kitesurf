@@ -854,17 +854,29 @@ pub(crate) fn new_regexp_object(
 }
 
 pub(crate) fn typeof_value(vm: &mut Vm, value: Value) -> Value {
-    if value.is_detectable_object()
-        && let Some(id) = value.as_object()
-    {
-        let header = vm.heap.header(id);
-        let callable = header.kind == ObjectKind::Closure
-            || header.kind == ObjectKind::NativeFn
-            || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
-            || (header.kind == ObjectKind::Proxy && header.flags & FLAG_CALLABLE != 0);
-        return type_name(vm, if callable { FUNCTION_TYPE } else { OBJECT_TYPE });
-    }
-    type_name(vm, type_index(value))
+    let index = type_of_value(vm, value);
+    type_name(vm, index)
+}
+
+/// Whether `typeof value` is `TYPE_NAMES[index]`. The interpreter loop calls this, as the answer
+/// for an object would be too much code there.
+#[inline(never)]
+pub(super) fn has_type(vm: &Vm, value: Value, index: u16) -> bool {
+    type_of_value(vm, value) == usize::from(index)
+}
+
+#[inline(always)]
+fn type_of_value(vm: &Vm, value: Value) -> usize {
+    let Some(id) = value.as_object().filter(|_| value.is_detectable_object()) else {
+        return type_index(value);
+    };
+    let (kind, _, flags) = vm.heap.callee_words(id);
+    let callable = match kind {
+        ObjectKind::Closure | ObjectKind::NativeFn => true,
+        ObjectKind::Host | ObjectKind::Proxy => flags & FLAG_CALLABLE != 0,
+        _ => false,
+    };
+    if callable { FUNCTION_TYPE } else { OBJECT_TYPE }
 }
 
 /// Scripts compare the type of a value far more often than they keep it, so every result is

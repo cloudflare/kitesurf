@@ -187,9 +187,9 @@ fn a_test_against_a_text_is_one_instruction() {
         pc += instruction_words(word);
     }
     ops.retain(|op| !matches!(op, Opcode::Return | Opcode::LoadPrim));
-    let tests = ops.iter().filter(|&&op| op == Opcode::CmpConstJmp).count();
-    let typeofs = 2;
-    assert_eq!((tests, ops.len()), (6, 6 + typeofs), "{ops:?}");
+    let count = |wanted: Opcode| ops.iter().filter(|&&op| op == wanted).count();
+    let tests = (count(Opcode::CmpConstJmp), count(Opcode::CmpPrimJmp));
+    assert_eq!((tests, ops.len()), ((4, 2), 6), "{ops:?}");
 }
 
 #[test]
