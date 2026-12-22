@@ -175,6 +175,7 @@ fn wind_symbol_to_v8(vm: &mut Vm, shared: &SharedRef, id: SymbolId) -> JsValue {
     if let Some(existing) = shared.borrow().wind_sym_to_v8.get(&id.0).cloned() {
         return existing;
     }
+    vm.heap.pin_symbol(id);
     let description = format!("__ks_wind_symbol_{}", id.0);
     let symbol = fresh_v8_symbol(&description);
     let mut state = shared.borrow_mut();
@@ -204,6 +205,7 @@ fn v8_symbol_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value 
         return Value::from_symbol(SymbolId(raw as u32));
     }
     let id = vm.heap.alloc_symbol(None, false);
+    vm.heap.pin_symbol(id);
     let mut state = shared.borrow_mut();
     state
         .v8_sym_to_wind

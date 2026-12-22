@@ -250,6 +250,11 @@ pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHoo
         marks.upvalues.set(raw);
         work.push(cell.value);
     }
+    for (raw, _) in heap.symbols.iter_live().filter(|(_, data)| data.pinned) {
+        work.push(Value::from_symbol(SymbolId(
+            raw + SymbolId::WELL_KNOWN_COUNT - 1,
+        )));
+    }
     let mut context = MarkWork::default();
     #[cfg(test)]
     EPHEMERON_VISITS.with(|cell| cell.set(0));

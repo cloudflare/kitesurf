@@ -482,8 +482,11 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         self.leases.clear_recorded();
         self.index_leases.clear();
         self.active_leases = false;
-        let next = self.epoch.wrapping_add(1);
-        self.epoch = if next == 0 { 1 } else { next };
+        self.advance_epoch();
+    }
+
+    fn advance_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1).max(1);
     }
 
     fn sync_reflection_job(&mut self, vm: &Vm) {
@@ -901,7 +904,14 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         self.finish_v8(vm, result)
     }
 
+    fn before_gc(&mut self, vm: &mut Vm) {
+        // A collection has no caller to give an error to, and the page's own write had returned.
+        let _ = self.flush_dirty_leases(vm);
+    }
+
     fn on_host_object_swept(&mut self, h: HostHandle) {
+        // The next object to cross can get this handle, and every cache is keyed by it.
+        self.advance_epoch();
         self.index_leases.remove(h.raw());
         self.index_backoff.remove(&h.raw());
         self.backend.on_swept(h.raw());

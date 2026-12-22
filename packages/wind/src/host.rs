@@ -273,6 +273,9 @@ pub trait HostHooks<V = ()> {
         Ok(false)
     }
 
+    /// Runs before each collection, while every host object that is about to be freed still exists.
+    fn before_gc(&mut self, _vm: &mut V) {}
+
     /// Notifies the host that a native host object was swept by the GC.
     fn on_host_object_swept(&mut self, _h: HostHandle) {}
 

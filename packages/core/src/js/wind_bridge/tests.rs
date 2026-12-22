@@ -18,6 +18,8 @@ struct FakeBackend {
     value: Rc<Cell<f64>>,
     leaseable: bool,
     ran_js: bool,
+    method_slot: Rc<Cell<u32>>,
+    called: Rc<RefCell<Vec<u32>>>,
     snapshot: Rc<RefCell<Option<IndexSnapshot>>>,
     index_snaps: Rc<Cell<u32>>,
     key_reads: u32,
@@ -52,8 +54,8 @@ impl V8HostCallbacks for FakeBackend {
             enumerable: true,
             configurable: true,
             leaseable: self.leaseable,
-            is_fn: false,
-            fn_slot: 0,
+            is_fn: self.method_slot.get() != 0,
+            fn_slot: self.method_slot.get(),
             ran_js: self.ran_js,
         };
         Ok((Value::from_number(self.value.get()), info))
@@ -105,10 +107,11 @@ impl V8HostCallbacks for FakeBackend {
     fn call(
         &mut self,
         _vm: &mut Vm,
-        _slot: u32,
+        slot: u32,
         _this: Value,
         _args: &[Value],
     ) -> Result<Value, JsError> {
+        self.called.borrow_mut().push(slot);
         Ok(Value::UNDEFINED)
     }
     fn construct(
@@ -356,4 +359,74 @@ fn index_lease_reads_locally_and_flushes_on_exit() {
     host.v8_exit(&mut vm).unwrap();
     let flushed = host.backend().flushed.borrow().clone().unwrap();
     assert_eq!(flushed, (2, vec![1.0, 3.5]));
+}
+
+#[test]
+fn caches_forget_a_handle_when_its_object_is_freed() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let (method, field) = (vm.intern("method"), vm.intern("field"));
+    let handle = HostHandle::new(4);
+    vm.alloc_host_object(handle, false);
+
+    host.backend().method_slot.set(8);
+    host.host_get_prop(&mut vm, handle, Value::UNDEFINED, method)
+        .unwrap();
+    host.host_call_method(&mut vm, handle, Value::UNDEFINED, method, &[]);
+    host.host_get_prop(&mut vm, handle, Value::UNDEFINED, method)
+        .unwrap();
+    host.host_own_keys(&mut vm, handle).unwrap();
+    vm.collect_garbage(&mut host);
+
+    // Another object now has the handle, with other methods and values.
+    host.backend().method_slot.set(9);
+    host.host_call_method(&mut vm, handle, Value::UNDEFINED, method, &[]);
+    assert_eq!(*host.backend().called.borrow(), [8, 9]);
+    host.host_own_keys(&mut vm, handle).unwrap();
+    assert_eq!(host.backend().key_reads, 2);
+
+    host.backend().method_slot.set(0);
+    host.backend().value.set(1.0);
+    host.host_get_prop(&mut vm, handle, Value::UNDEFINED, field)
+        .unwrap();
+    vm.alloc_host_object(handle, false);
+    vm.collect_garbage(&mut host);
+    host.backend().value.set(2.0);
+    let read = host.host_get_prop(&mut vm, handle, Value::UNDEFINED, field);
+    assert_eq!(read.unwrap(), Value::from_i32(2));
+}
+
+#[test]
+fn a_write_reaches_the_host_before_its_object_is_freed() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        snapshot: Rc::new(RefCell::new(Some(IndexSnapshot {
+            kind: 2,
+            values: vec![1.0, 2.0],
+        }))),
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let atom = vm.intern("x");
+    let handle = HostHandle::new(5);
+    vm.alloc_host_object(handle, false);
+    host.host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+        .unwrap();
+    host.host_set_prop(&mut vm, handle, Value::UNDEFINED, atom, Value::from_i32(7))
+        .unwrap();
+    assert_eq!(host.backend().sets.get(), 0);
+    vm.collect_garbage(&mut host);
+    assert_eq!(host.backend().value.get(), 7.0);
+
+    vm.alloc_host_object(handle, false);
+    host.host_get_elem(&mut vm, handle, 1).unwrap();
+    host.host_set_elem(&mut vm, handle, 1, Value::from_f64(3.5))
+        .unwrap();
+    assert!(host.backend().flushed.borrow().is_none());
+    vm.collect_garbage(&mut host);
+    let flushed = host.backend().flushed.borrow().clone();
+    assert_eq!(flushed, Some((2, vec![1.0, 3.5])));
 }

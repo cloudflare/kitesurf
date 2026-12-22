@@ -165,6 +165,10 @@ impl<H: HostHooks<Vm>> HostHooks<Vm> for CycleHost<H> {
     forward_host!(host_set_proto(h: HostHandle, proto: Option<ObjectId>) -> Result<bool, JsError>);
     forward_host!(host_is_extensible(h: HostHandle) -> Result<bool, JsError>);
 
+    fn before_gc(&mut self, vm: &mut Vm) {
+        self.inner.before_gc(vm);
+    }
+
     fn on_host_object_swept(&mut self, h: HostHandle) {
         self.swept.push(u64::from(h.raw()));
         self.inner.on_host_object_swept(h);

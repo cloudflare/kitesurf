@@ -729,8 +729,20 @@ impl Heap {
         let raw = self.symbols.alloc_raw(SymbolData {
             description,
             registered,
+            pinned: false,
         });
         SymbolId(raw + SymbolId::WELL_KNOWN_COUNT - 1)
+    }
+
+    /// Keeps a symbol alive for as long as the heap, because the host stores its id.
+    pub fn pin_symbol(&mut self, id: SymbolId) {
+        if id.is_gc_managed()
+            && let Some(mut data) = self
+                .symbols
+                .get_raw_mut(id.0 - SymbolId::WELL_KNOWN_COUNT + 1)
+        {
+            data.pinned = true;
+        }
     }
 
     /// Borrows the symbol payload for `id`.

@@ -10,7 +10,7 @@ use crate::heap::{
     PromiseData, PromiseState, SlabClass, UpvalueCell, WeakMapData, WeakRefData, PAGE_GRANULES,
 };
 use crate::host::{HostHandle, HostHooks, NoopHostHooks};
-use crate::value::{ObjectId, Value};
+use crate::value::{ObjectId, SymbolId, Value};
 
 fn plain(kind: ObjectKind) -> ObjHeader {
     ObjHeader::new(kind)
@@ -745,4 +745,22 @@ fn captured_variables_outlive_the_closure_that_captured_them() {
         cells()
     "#;
     assert_eq!(crate::eval_fresh(source).unwrap(), "1:2");
+}
+
+#[test]
+fn a_pinned_symbol_keeps_its_id() {
+    let mut heap = Heap::new();
+    let description = heap.alloc_latin1(b"kept");
+    let pinned = heap.alloc_symbol(Some(description), false);
+    let dropped = heap.alloc_symbol(None, false);
+    heap.pin_symbol(pinned);
+    heap.pin_symbol(SymbolId(0));
+    collect(&mut heap, &[], &mut NoopHostHooks);
+    assert_eq!(
+        heap.symbol(pinned).and_then(|data| data.description),
+        Some(description)
+    );
+    assert!(heap.strings.get(description).is_some());
+    assert!(heap.symbol(dropped).is_none());
+    assert_eq!(heap.alloc_symbol(None, false), dropped);
 }
