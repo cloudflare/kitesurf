@@ -146,12 +146,10 @@ pub(crate) fn new_target_prototype(
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     fallback: Option<ObjectId>,
-) -> Option<ObjectId> {
+) -> R<Option<ObjectId>> {
     let atom = vm.atoms.intern("prototype");
-    get_property(vm, host, this, atom)
-        .ok()
-        .and_then(|value| value.as_object())
-        .or(fallback)
+    let value = get_property(vm, host, this, atom)?;
+    Ok(value.as_object().or(fallback))
 }
 fn boolean_ctor(
     vm: &mut Vm,
@@ -161,7 +159,7 @@ fn boolean_ctor(
 ) -> R<Value> {
     let flag = super::to_bool(vm, arg(args, 0));
     if is_construct_call(vm, this, boolean_ctor) {
-        let proto = new_target_prototype(vm, host, this, vm.intrinsics.boolean_proto);
+        let proto = new_target_prototype(vm, host, this, vm.intrinsics.boolean_proto)?;
         return make_boolean_wrapper(vm, proto, flag);
     }
     Ok(if flag { TRUE } else { FALSE })
@@ -344,7 +342,7 @@ fn number_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         }
     };
     if is_construct_call(vm, this, number_ctor) {
-        let proto = new_target_prototype(vm, host, this, vm.intrinsics.number_proto);
+        let proto = new_target_prototype(vm, host, this, vm.intrinsics.number_proto)?;
         return make_number_wrapper(vm, proto, number);
     }
     Ok(Value::from_number(number))
@@ -742,5 +740,48 @@ mod tests {
         }
         assert_eq!(eval("(NaN).toExponential(101)"), "NaN");
         assert_eq!(eval("(Infinity).toPrecision(0)"), "Infinity");
+    }
+
+    #[test]
+    fn wrapper_constructors_resolve_prototype_once() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "var log=[]; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){log.push('proto'); return Number.prototype;}}); Reflect.construct(Number,[{valueOf:function(){log.push('arg'); return 1;}}],nt); log.join()",
+                "arg,proto",
+            ),
+            (
+                "var log=[]; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){log.push('proto'); return String.prototype;}}); Reflect.construct(String,[{toString:function(){log.push('arg'); return 'x';}}],nt); log.join()",
+                "arg,proto",
+            ),
+            (
+                "var log=[]; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){log.push('proto'); return Boolean.prototype;}}); Reflect.construct(Boolean,[1],nt); log.join()",
+                "proto",
+            ),
+            (
+                "var calls=0; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){calls++; throw new Error('boom');}}); try{Reflect.construct(Number,[1],nt); 'no'}catch(e){e.message+'|'+calls}",
+                "boom|1",
+            ),
+            (
+                "var calls=0; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){calls++; throw new Error('boom');}}); try{Reflect.construct(String,['x'],nt); 'no'}catch(e){e.message+'|'+calls}",
+                "boom|1",
+            ),
+            (
+                "var calls=0; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){calls++; throw new Error('boom');}}); try{Reflect.construct(Boolean,[1],nt); 'no'}catch(e){e.message+'|'+calls}",
+                "boom|1",
+            ),
+            (
+                "var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){return 5;}}); Object.getPrototypeOf(Reflect.construct(Number,[1],nt))===Number.prototype",
+                "true",
+            ),
+            (
+                "class N extends Number{}; var n=new N(5); [n instanceof N, Object.getPrototypeOf(n)===N.prototype, Number.prototype.valueOf.call(n)].join()",
+                "true,true,5",
+            ),
+            ("Number('12')", "12"),
+            ("typeof new String('x')", "object"),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
     }
 }

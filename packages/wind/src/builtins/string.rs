@@ -528,7 +528,7 @@ fn string_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         to_str_with_host(vm, host, args[0])?
     };
     if constructing {
-        let proto = new_target_prototype(vm, host, this, vm.intrinsics.string_proto);
+        let proto = new_target_prototype(vm, host, this, vm.intrinsics.string_proto)?;
         return make_string_wrapper(vm, proto, id);
     }
     Ok(Value::from_string(id))

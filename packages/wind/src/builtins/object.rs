@@ -477,7 +477,7 @@ fn keys_of(vm: &mut Vm, host: Host<'_>, target: Value, symbols: bool) -> R<Vec<K
     Ok(filter_symbol_keys(own_key_list(vm, host, target)?, symbols))
 }
 pub(crate) fn object_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    if crate::builtins::number::is_construct_call(vm, this, object_ctor) && crate::vm::context_new_target(vm, this).is_some() { let proto = crate::builtins::number::new_target_prototype(vm, host, this, vm.intrinsics.object_proto); return with_roots(vm, |vm| Ok(Value::from_object(fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, proto)))); }
+    if crate::builtins::number::is_construct_call(vm, this, object_ctor) && crate::vm::context_new_target(vm, this).is_some() { let proto = crate::builtins::number::new_target_prototype(vm, host, this, vm.intrinsics.object_proto)?; return with_roots(vm, |vm| Ok(Value::from_object(fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, proto)))); }
     let source = arg(args, 0); if source.is_object() { return Ok(source); }
     if !source.is_nullish() { let boxed = crate::builtins::number::box_primitive(vm, host, source)?; if !boxed.is_undefined() { return Ok(boxed); } }
     with_roots(vm, |vm| Ok(Value::from_object(fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, vm.intrinsics.object_proto))))
