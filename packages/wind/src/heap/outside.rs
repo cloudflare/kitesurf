@@ -201,6 +201,8 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn open_buffer_page(&mut self) -> usize {
+        // Free buffers are in memory already, so only a new page makes the heap larger.
+        self.ask_for_look();
         let start = self.cells.len();
         let end = start + PAGE_GRANULES as usize;
         assert!(end <= MAX_GRANULES, "the heap is too large for a buffer");

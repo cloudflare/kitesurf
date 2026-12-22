@@ -9,7 +9,7 @@ use crate::counters::{Event, total};
 use crate::error::JsError;
 use crate::host::HostHooks;
 use crate::value::Value;
-use crate::vm::{NativeFnPtr, Vm};
+use crate::vm::{FUEL_EXHAUSTED_MESSAGE, NativeFnPtr, Vm};
 use crate::{ElementsKind, Engine, eval_fresh};
 
 /// The gc_zeal build collects at every allocation, where all combinations would take minutes. A
@@ -492,12 +492,63 @@ fn a_loop_ends_at_the_same_step_of_its_budget() {
                 engine.realm_mut().vm.reset_fuel(u64::MAX);
                 (result, left, run(&mut engine, "calls"))
             };
-            for fuel in 1..=6 {
+            for fuel in 1..=14 {
                 let plain = spend(&answer.to_lowercase(), fuel);
                 let bound = spend(&format!("bound{answer}"), fuel);
                 assert_eq!(plain, bound, "{list}.{name} with {fuel}");
             }
         }
+    }
+}
+
+/// Each call adds what the next one is for. A function that catches every error must not be able
+/// to go on forever either, and neither must the built-in that calls a bound function itself.
+#[test]
+fn a_loop_that_feeds_itself_ends_with_its_budget() {
+    const FUEL: u64 = 200;
+    for (collection, add) in [
+        ("new Set([0])", "all.add(v + 1)"),
+        ("new Map([[0, 0]])", "all.set(v + 1, v + 1)"),
+    ] {
+        for body in [add.to_owned(), format!("try {{ {add} }} catch {{ }}")] {
+            for bind in ["", ".bind()"] {
+                let mut engine = Engine::new().expect("engine");
+                let setup = format!("var all = {collection}, f = ((v) => {{ {body} }}){bind}; 0");
+                run(&mut engine, &setup);
+                engine.realm_mut().vm.reset_fuel(FUEL);
+                let error = engine.eval_script("all.forEach(f)").expect_err(&setup);
+                assert_eq!(error.message, FUEL_EXHAUSTED_MESSAGE, "{setup}");
+                engine.realm_mut().vm.reset_fuel(u64::MAX);
+                assert_eq!(run(&mut engine, "all.size"), FUEL.to_string(), "{setup}");
+            }
+        }
+    }
+}
+
+#[test]
+fn functions_without_a_loop_collect_their_garbage() {
+    // The gc_zeal build collects at every allocation anyway, which takes minutes here.
+    let count = if cfg!(feature = "gc_zeal") { 4 } else { 50_000 };
+    for (name, bind) in [
+        ("forEach", ""),
+        ("map", ""),
+        ("filter", ""),
+        ("every", ""),
+        ("reduce", ""),
+        ("forEach", ".bind()"),
+        ("map", ".bind()"),
+    ] {
+        let mut engine = Engine::new().expect("engine");
+        let source = format!(
+            "let n = 0; const data = Array(256).fill(1.5);
+             const f = (() => {{ const own = [...data]; n += own.length / 256; return 1 }}){bind};
+             Array({count}).fill(0).{name}(f, 0); n"
+        );
+        assert_eq!(run(&mut engine, &source), count.to_string(), "{name}{bind}");
+        let heap = &engine.realm().vm.heap;
+        let live = heap.live_bytes();
+        assert!(live < 16 << 20, "{name}{bind}: {live} bytes");
+        assert!(heap.gc_count() >= count / 2048, "{name}{bind}");
     }
 }
 

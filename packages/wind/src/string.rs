@@ -140,6 +140,9 @@ pub struct StringArena {
     /// The string of each literal by the hash of its text. It keeps no string alive, so an id
     /// can be that of another string by now, and its text has to be compared.
     literals: FxHashMap<u32, StringId>,
+    /// See `Heap::call_limit`. It is here because strings are created without the heap, and some
+    /// programs create nothing else.
+    pub(crate) call_limit: usize,
 }
 
 impl crate::heap::arena::BufferBytes for JsStringData {
@@ -205,6 +208,9 @@ impl StringArena {
             },
             bytes,
         );
+        if self.dynamic.has_grown() {
+            self.call_limit = 0;
+        }
         Self::id_from_raw(raw)
     }
 

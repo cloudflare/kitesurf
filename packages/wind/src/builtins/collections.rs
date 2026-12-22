@@ -53,6 +53,7 @@ fn has_entry<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
 
 fn alloc_map_instance(vm: &mut Vm, proto: ObjectId) -> Value {
     let raw = vm.heap.maps.alloc_raw(MapData::default());
+    vm.heap.notice_buffers();
     let mut header = ObjHeader::new(ObjectKind::Map);
     header.proto = Some(proto);
     header.payload = u64::from(raw);
@@ -61,6 +62,7 @@ fn alloc_map_instance(vm: &mut Vm, proto: ObjectId) -> Value {
 
 fn alloc_set_instance(vm: &mut Vm, proto: ObjectId, data: SetData) -> Value {
     let raw = vm.heap.sets.alloc_raw(data);
+    vm.heap.notice_buffers();
     let mut header = ObjHeader::new(ObjectKind::Set);
     header.proto = Some(proto);
     header.payload = u64::from(raw);

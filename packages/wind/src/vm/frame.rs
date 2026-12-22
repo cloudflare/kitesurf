@@ -141,14 +141,17 @@ impl CallFrame {
         self.has_flag(FRAME_IS_INVOKE)
     }
 
-    /// How deep the stack may be for a call to stay in the fast path. A callee must not
-    /// overwrite locals above the call window, so a frame that has some never takes it.
+    /// Whether there are locals above the call window. A callee must not overwrite those, so
+    /// it cannot start in that window.
     #[inline(always)]
-    pub(super) const fn call_depth(&self) -> usize {
-        if self.reg_end - self.reg_base > WIDE_SLOT_BASE as u32 {
-            0
-        } else {
-            MAX_CALL_DEPTH
-        }
+    pub(super) const fn is_wide(&self) -> bool {
+        self.reg_end - self.reg_base > WIDE_SLOT_BASE as u32
+    }
+
+    /// How deep the stack may be for a call to stay in the fast path. `limit` is
+    /// `Heap::call_limit`, or the maximum for callers that have looked at the heap already.
+    #[inline(always)]
+    pub(super) const fn call_depth(&self, limit: usize) -> usize {
+        if self.is_wide() { 0 } else { limit }
     }
 }

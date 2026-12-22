@@ -616,8 +616,10 @@ fn every_way_to_read_an_element_spends_the_same_fuel() {
         engine.eval_script(&source).expect(list);
         FUEL - engine.realm().vm.fuel
     };
-    assert_eq!(spent("[1, 2, 3, 4]"), 2);
-    assert_eq!(spent("{ length: 4, 0: 1, 1: 2, 2: 3, 3: 4 }"), 2);
+    // One step for each of the four calls. Another two are for asking whether the elements exist
+    // and for reading them.
+    assert_eq!(spent("[1, 2, 3, 4]"), 6);
+    assert_eq!(spent("{ length: 4, 0: 1, 1: 2, 2: 3, 3: 4 }"), 6);
 }
 
 fn explode(

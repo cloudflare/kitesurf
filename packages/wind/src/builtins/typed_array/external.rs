@@ -242,6 +242,7 @@ pub fn alloc_external_buffer(
             views: Default::default(),
         },
     );
+    vm.heap.ask_for_look();
     let mut header = ObjHeader::new(ObjectKind::ArrayBuffer);
     header.proto = proto;
     header.payload = u64::from(raw);

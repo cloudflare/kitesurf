@@ -147,7 +147,8 @@ pub(crate) fn apply_arguments(
     let mut argc = site.argc;
     if let Some((target, site)) = forwarded_registers(vm, frame, site, list) {
         argc = site.argc;
-        if push_call(vm, target, site).is_some() {
+        let limit = vm.heap.call_limit();
+        if push_call(vm, limit, target, site).is_some() {
             return CallOutcome::Pushed;
         }
     } else {

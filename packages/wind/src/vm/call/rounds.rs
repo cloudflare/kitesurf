@@ -15,10 +15,12 @@ use crate::heap::{ElementsKind, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, Value};
 
-use super::super::frame::{CallFrame, FRAME_IS_INVOKE, FRAME_IS_ROUND, NO_RESULT, PendingCompletion};
+use super::super::frame::{
+    CallFrame, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
+};
 use super::super::{
-    CallOutcome, ELEMENT_ACCESS_WORK, OpResult, ReturnOutcome, TIER_UP_BACK_EDGES, Vm, exception,
-    ops, upvalue,
+    CallOutcome, ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, OpResult, ReturnOutcome,
+    TIER_UP_BACK_EDGES, Vm, exception, ops, upvalue,
 };
 use super::callback::{constant_receiver, missing_code};
 use super::start::{Place, find_plain, pass, push, rewind};
@@ -53,8 +55,8 @@ impl Method {
         (shortcut >= Self::FOR_EACH.0).then_some(Self(shortcut))
     }
 
-    /// Whether this visits a map or a set. Those find their next entry without a budget, and
-    /// have no fixed end because they also visit what the function adds.
+    /// Whether this visits a map or a set. Those have no fixed end, because they also visit what
+    /// the function adds.
     fn visits_entries(self) -> bool {
         matches!(self, Self::FOR_EACH_ENTRY | Self::FOR_EACH_MEMBER)
     }
@@ -98,7 +100,7 @@ pub(super) fn start(
     method: Method,
     site: CallSite,
 ) -> Option<CallOutcome> {
-    let depth = vm.frames.last()?.call_depth();
+    let depth = vm.frames.last()?.call_depth(MAX_CALL_DEPTH);
     let size = usize::from(site.a) + STATE;
     if site.argc == 0 || vm.frames.len() >= depth || size > usize::from(WIDE_SLOT_BASE) {
         return None;
@@ -219,7 +221,7 @@ fn go_on(
         None => next(vm, host, window, &mut running),
     };
     if let Ok(None) = outcome {
-        return count_round(vm);
+        return count_round(vm, host);
     }
     if running {
         vm.frames.pop();
@@ -320,6 +322,9 @@ fn next(
         }
         *so_far = item.0;
     };
+    // A round takes as much of the budget as one of a loop. The error belongs to the built-in, as
+    // a function that catches it could otherwise keep adding to the set it is called for.
+    vm.charge_work(NATIVE_WORK_PER_STEP)?;
     let base = window + STATE;
     if method == Method::REDUCE {
         let so_far = state(vm, window)[RESULT];
@@ -466,9 +471,10 @@ fn throw(vm: &mut Vm, error: JsError) -> ReturnOutcome {
     }
 }
 
-/// V8 never replaces a running Wasm function. Without a new start now and then, a loop over a
-/// long array would stay in the slow code that V8 makes first.
-fn count_round(vm: &mut Vm) -> ReturnOutcome {
+/// Does what a loop does when it jumps back, once the next call has all it needs in registers. V8
+/// never replaces a running Wasm function, so a long loop has to leave it now and then.
+fn count_round(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> ReturnOutcome {
+    vm.safe_point(host);
     vm.tier_up.rounds = vm.tier_up.rounds.wrapping_add(1);
     if !vm.tier_up.rounds.is_multiple_of(TIER_UP_BACK_EDGES) {
         return ReturnOutcome::Resumed;

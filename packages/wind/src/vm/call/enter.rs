@@ -34,15 +34,21 @@ pub(crate) fn push_closure_fast(
         instr_pc: 0,
         resume_pc,
     };
-    let frame = push_call(vm, callee, site)?;
+    let limit = vm.heap.call_limit();
+    let frame = push_call(vm, limit, callee, site)?;
     Some(Resume::at(vm, &frame))
 }
 
-/// The same for callers outside the loop. The calling frame says how deep the stack may be, and
-/// is read anyway to find its registers and to keep `resume_pc`.
+/// The same for callers outside the loop. `limit` is `Heap::call_limit` in the loop, and the real
+/// maximum after a safe point, which the loop may have left the call to.
 #[inline(always)]
-pub(super) fn push_call(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<CallFrame> {
-    if vm.frames.len() >= vm.top_frame()?.call_depth() {
+pub(super) fn push_call(
+    vm: &mut Vm,
+    limit: usize,
+    callee: ObjectId,
+    site: CallSite,
+) -> Option<CallFrame> {
+    if vm.frames.len() >= vm.top_frame()?.call_depth(limit) {
         return None;
     }
     let target = find_plain(vm, callee)?;
@@ -74,7 +80,27 @@ pub(crate) fn push_construct_fast(
     argc: u8,
     resume_pc: u32,
 ) -> Option<Resume> {
-    if vm.frames.len() >= vm.top_frame()?.call_depth() {
+    let site = CallSite {
+        caller_base: vm.top_reg_base(),
+        a,
+        argc,
+        instr_pc: 0,
+        resume_pc,
+    };
+    let limit = vm.heap.call_limit();
+    let frame = push_construct(vm, limit, callee, site)?;
+    Some(Resume::at(vm, &frame))
+}
+
+/// Does for `new` what `push_call` does for a call.
+#[inline(always)]
+pub(super) fn push_construct(
+    vm: &mut Vm,
+    limit: usize,
+    callee: ObjectId,
+    site: CallSite,
+) -> Option<CallFrame> {
+    if vm.frames.len() >= vm.top_frame()?.call_depth(limit) {
         return None;
     }
     let (index, chunk, marks) = closure_parts(vm, callee)?;
@@ -89,20 +115,19 @@ pub(crate) fn push_construct_fast(
     let target = find(vm, callee, index, chunk, ways)?;
     let proto = constructor_prototype(vm, callee)?.or(vm.intrinsics.object_proto);
     let (this, sampled) = instance::create(vm, proto);
-    let base = vm.top_reg_base() + usize::from(a);
+    let base = site.window();
     if let Some(register) = vm.regs.get_mut(base) {
         *register = this;
     }
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
+        caller.pc = site.resume_pc;
     }
     let place = Place {
-        ret_dst: u16::from(a),
+        ret_dst: u16::from(site.a),
         flags: FRAME_IS_CONSTRUCT | sampled,
-        ..Place::new(base, usize::from(argc))
+        ..Place::new(base, usize::from(site.argc))
     };
-    let frame = push(vm, &target, place);
-    Some(Resume::at(vm, &frame))
+    Some(push(vm, &target, place))
 }
 
 #[cfg(test)]

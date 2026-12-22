@@ -827,6 +827,7 @@ impl Vm {
     /// cleans up after a panic, because one guard can cover many calls.
     #[inline]
     fn run_top_frame(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        self.safe_point(host);
         loop {
             let RunStep::Return(value) = self.run_u32(host) else {
                 continue;

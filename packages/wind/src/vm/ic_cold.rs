@@ -473,6 +473,9 @@ pub(crate) fn read_prop_ic(
     obj: Value,
     instr_pc: u32,
 ) -> OpResult {
+    // Getters can read each other without a single call, and setters can assign to each other. All
+    // that this needs is still in the registers of the instruction.
+    vm.safe_point(host);
     let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
         return OpResult::Unhandled;
     };
@@ -620,10 +623,12 @@ fn read_element(
     key: Value,
     instr_pc: u32,
 ) -> OpResult {
-    if is_proxy(vm, object)
-        && let Some(result) = enter_get_element(vm, object, key, instr_pc)
-    {
-        return result;
+    if is_proxy(vm, object) {
+        // Traps can use each other's proxies without a call, just like getters.
+        vm.safe_point(host);
+        if let Some(result) = enter_get_element(vm, object, key, instr_pc) {
+            return result;
+        }
     }
     match property::get_element(vm, host, object, key) {
         Ok(value) => OpResult::Value(value),
@@ -649,10 +654,11 @@ fn write_element(
     strict: bool,
     instr_pc: u32,
 ) -> OpResult {
-    if is_proxy(vm, target)
-        && let Some(result) = enter_set_element(vm, target, key, value, instr_pc)
-    {
-        return result;
+    if is_proxy(vm, target) {
+        vm.safe_point(host);
+        if let Some(result) = enter_set_element(vm, target, key, value, instr_pc) {
+            return result;
+        }
     }
     match property::set_element(vm, host, target, key, value, strict) {
         Ok(_) => OpResult::Value(Value::TRUE),
@@ -767,6 +773,7 @@ pub(crate) fn set_prop_ic(
     value: Value,
     instr_pc: u32,
 ) -> OpResult {
+    vm.safe_point(host);
     let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
         return OpResult::Unhandled;
     };
