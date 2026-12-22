@@ -2731,6 +2731,122 @@ mod tests {
         check(column, shrunk, [510.0, 380.0, 190.0]);
     }
 
+    /// The widths of `#item`, a flex container, and of `#child`, which grows to fill it. `body` may
+    /// put them in `#outer`, a flex container that is 300px wide.
+    fn flex_item_widths(body: &str) -> [f32; 2] {
+        let (doc, engine) = layout_html(&format!(
+            "<!doctype html><html><head><style>body{{margin:0}} #outer{{display:flex;width:300px}}\
+             #item{{display:flex}} #child{{flex:1;height:10px}}</style></head>\
+             <body>{body}</body></html>"
+        ));
+        ["item", "child"].map(|id| rect_of(&doc, &engine, id).width)
+    }
+
+    #[test]
+    fn a_nested_flex_container_fills_the_width_that_its_row_gave_it() {
+        let fixed = "flex:none;width:200px";
+        for (item, sibling, expected) in [
+            ("width:200px;min-width:0", fixed, [100.0, 100.0]),
+            ("width:200px;min-width:0", "width:400px", [100.0, 100.0]),
+            ("width:80%;min-width:0", fixed, [100.0, 100.0]),
+            ("width:100px;flex-grow:1", "", [300.0, 300.0]),
+            ("width:max-content;flex-grow:1", "", [300.0, 300.0]),
+            ("width:0;flex:1", fixed, [100.0, 100.0]),
+            ("flex:1;max-width:80px", "", [80.0, 80.0]),
+            ("flex:1;max-width:50%", "", [150.0, 150.0]),
+            ("width:200px;min-width:120px", fixed, [120.0, 120.0]),
+            (
+                "width:200px;min-width:0;padding:0 10px;box-sizing:border-box",
+                fixed,
+                [100.0, 80.0],
+            ),
+        ] {
+            let widths = flex_item_widths(&format!(
+                "<div id='outer'><div id='item' style='{item}'><div id='child'></div></div>\
+                 <div style='{sibling}'></div></div>"
+            ));
+            assert_eq!(widths, expected, "{item} beside {sibling}");
+        }
+    }
+
+    #[test]
+    fn a_nested_flex_container_two_levels_deep_fills_the_width_of_its_row() {
+        for (item, expected) in [
+            ("width:50%", [50.0, 50.0]),
+            ("width:200px;min-width:0", [100.0, 100.0]),
+            ("width:10px;flex-grow:1", [100.0, 100.0]),
+        ] {
+            let widths = flex_item_widths(&format!(
+                "<div id='outer'><div style='display:flex;width:200px;min-width:0'>\
+                 <div id='item' style='{item}'><div id='child'></div></div></div>\
+                 <div style='flex:none;width:200px'></div></div>"
+            ));
+            assert_eq!(widths, expected, "{item}");
+        }
+    }
+
+    #[test]
+    fn a_nested_flex_container_fills_its_own_width_in_a_column() {
+        for (item, expected) in [
+            ("", [300.0, 300.0]),
+            ("width:200px", [200.0, 200.0]),
+            ("width:50%", [150.0, 150.0]),
+            ("max-width:100px", [100.0, 100.0]),
+            ("max-width:50%", [150.0, 150.0]),
+            ("width:200px;max-width:50%", [150.0, 150.0]),
+            ("width:min-content", [200.0, 200.0]),
+            ("width:max-content", [400.0, 400.0]),
+        ] {
+            let block = "<b style='display:inline-block;width:200px;height:10px'></b>";
+            let widths = flex_item_widths(&format!(
+                "<div id='outer' style='flex-direction:column'><div id='item' style='{item}'>\
+                 <div id='child' style='min-width:0'>{block}{block}</div></div></div>"
+            ));
+            assert_eq!(widths, expected, "{item}");
+        }
+    }
+
+    #[test]
+    fn a_floated_flex_container_takes_its_content_keyword_width() {
+        for (width, expected) in [
+            ("min-content", [200.0, 200.0]),
+            ("max-content", [400.0, 400.0]),
+            ("fit-content", [300.0, 300.0]),
+        ] {
+            let block = "<b style='display:inline-block;width:200px;height:10px'></b>";
+            let widths = flex_item_widths(&format!(
+                "<div style='width:300px'><div id='item' style='float:left;width:{width}'>\
+                 <div id='child' style='min-width:0'>{block}{block}</div></div></div>"
+            ));
+            assert_eq!(widths, expected, "{width}");
+        }
+    }
+
+    #[test]
+    fn a_flex_container_applies_its_width_once_in_every_kind_of_parent() {
+        for parent in ["display:block", "display:grid", "position:relative"] {
+            for (item, expected) in [
+                ("width:50%", [150.0, 150.0]),
+                ("width:200px;max-width:50%", [150.0, 150.0]),
+                ("width:20px;min-width:50%", [150.0, 150.0]),
+                ("width:200px;max-width:100px", [100.0, 100.0]),
+            ] {
+                let kinds: &[&str] = match parent {
+                    "display:block" => &["display:flex", "display:inline-flex", "float:left"],
+                    "display:grid" => &["display:flex"],
+                    _ => &["position:absolute", "position:absolute;left:0;right:0"],
+                };
+                for kind in kinds {
+                    let widths = flex_item_widths(&format!(
+                        "<div style='width:300px;height:50px;{parent}'>\
+                         <div id='item' style='{item};{kind}'><div id='child'></div></div></div>"
+                    ));
+                    assert_eq!(widths, expected, "{item} {kind} in {parent}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn items_of_a_nested_flex_row_that_do_not_stretch_keep_their_natural_size() {
         let natural = [610.0, 600.0, 300.0];
