@@ -591,7 +591,8 @@ fn defines_in_place(vm: &Vm, target: Value, atom: crate::atom::Atom) -> bool {
         ObjectKind::Array => atom == crate::atom::Atom::LENGTH,
         _ => header.shape == ShapeId::PROXY || vm.global_object == Some(id),
     };
-    if special || !header.is_extensible() || super::upvalue::creates_on_first_use(vm, header, atom) {
+    if special || !header.is_extensible() || super::upvalue::creates_on_first_use(vm, header, atom)
+    {
         return false;
     }
     let existing = property::own_private(vm, id, atom);
