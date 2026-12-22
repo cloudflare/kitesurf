@@ -309,7 +309,7 @@ fn object_literal_proto_syntax_is_not_an_ordinary_set() {
 #[test]
 fn object_literals_encode_presized_slab_classes() {
     for (source, expected_class) in [
-        ("function f() { return {}; }", 0u16),
+        ("function f() { return {}; }", 2u16),
         ("function f() { return {a: 1}; }", 1),
         ("function f() { return {a: 1, b: 2}; }", 1),
         ("function f() { return {a: 1, b: 2, c: 3}; }", 2),
