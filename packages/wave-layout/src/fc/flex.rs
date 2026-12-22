@@ -295,12 +295,14 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         }
     }
     let content_inline = (border_inline - pb_inline).max(0.0);
-    let block_basis = space.pct_block;
+    // A parent that fixes the block size has applied the height and its limits already. It may pass
+    // that size as `pct_block` too, so percentages resolved here would count twice.
+    let own_block = |value: LengthPctAuto| if space.used_block.is_some() { None } else { value.resolve(space.pct_block) };
     let (min_block, max_block) = (
-        min_block_style.resolve(block_basis).map(|v| box_border_size(style, v.max(0.0), pb_block)),
-        max_block_style.resolve(block_basis).map(|v| box_border_size(style, v.max(0.0), pb_block)),
+        own_block(min_block_style).map(|v| box_border_size(style, v.max(0.0), pb_block)),
+        own_block(max_block_style).map(|v| box_border_size(style, v.max(0.0), pb_block)),
     );
-    let style_content_block = block_style.resolve(block_basis).map(|v| {
+    let style_content_block = own_block(block_style).map(|v| {
         let border = box_border_size(style, v.max(0.0), pb_block);
         (clamp_border(border, min_block, max_block, pb_block) - pb_block).max(0.0)
     });
