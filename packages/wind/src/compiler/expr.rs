@@ -423,7 +423,7 @@ impl<'a> Compiler<'a> {
                 callee,
                 args,
                 optional: false,
-            } if self.is_method_call(*callee) => {
+            } if self.is_method_call(*callee) && !self.chain_needs_optional(*callee) => {
                 let mark = self.temp_mark();
                 self.emit_method_window(*callee, *args, span)?;
                 self.free_temps(mark);
