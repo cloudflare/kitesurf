@@ -126,9 +126,27 @@ fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) ->
     Err(type_error("Cannot convert object to primitive value"))
 }
 
+/// Two BigInts are already primitive, so this returns them without running user code.
+#[inline]
+fn to_primitives(
+    vm: &mut Vm,
+    host: Host<'_>,
+    left: Value,
+    right: Value,
+    hint: Hint,
+    numeric: bool,
+) -> Res<Pair> {
+    if left.is_bigint() && right.is_bigint() {
+        return Ok((left, right));
+    }
+    convert_operands(vm, host, left, right, hint, numeric)
+}
+
 /// Converts both operands left to right. `right` is rooted first because the left's valueOf
 /// can overwrite the only register that still held it.
-fn to_primitives(
+#[cold]
+#[inline(never)]
+fn convert_operands(
     vm: &mut Vm,
     host: Host<'_>,
     left: Value,
