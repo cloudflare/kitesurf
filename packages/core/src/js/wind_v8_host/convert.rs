@@ -22,7 +22,7 @@ use super::handles::{
     SharedRef, V8_ARRAY_METHODS, V8_ERROR_NAMES, wind_error_intrinsic, with_active_vm,
 };
 use super::proxy_traps;
-use crate::js::wind_bridge::{WindBridgeHost, strings};
+use crate::js::wind_bridge::{BridgeCaches, WindBridgeHost, strings};
 
 #[path = "convert_helpers.rs"]
 mod helpers;
@@ -42,15 +42,38 @@ pub(super) fn with_active_host<T>(
     with_active_vm(shared, fallback, |vm| with_nested_host(vm, shared, run))
 }
 
+const MAX_SPARE_CACHES: usize = 4;
+
+/// Runs `run` on a host built from a parked cache set, then parks the caches again.
+pub(super) fn with_bridge_host<T>(
+    shared: &SharedRef,
+    vm: &mut Vm,
+    run: impl FnOnce(&mut Vm, &mut WindBridgeHost<V8Host>) -> T,
+) -> T {
+    let caches = {
+        let mut state = shared.borrow_mut();
+        state.spare_caches.pop()
+    }
+    .unwrap_or_else(BridgeCaches::new);
+    let mut host = WindBridgeHost::with_caches(V8Host::from_shared(shared.clone()), caches);
+    let result = run(vm, &mut host);
+    if host.v8_exit(vm).is_ok() {
+        let mut caches = host.into_caches();
+        caches.clear_parked();
+        let mut state = shared.borrow_mut();
+        if state.spare_caches.len() < MAX_SPARE_CACHES {
+            state.spare_caches.push(caches);
+        }
+    }
+    result
+}
+
 pub(super) fn with_nested_host<T>(
     vm: &mut Vm,
     shared: &SharedRef,
     run: impl FnOnce(&mut Vm, &mut WindBridgeHost<V8Host>) -> T,
 ) -> T {
-    let mut host = WindBridgeHost::new(V8Host::from_shared(shared.clone()));
-    let result = run(vm, &mut host);
-    let _ = host.v8_exit(vm);
-    result
+    with_bridge_host(shared, vm, run)
 }
 
 pub(crate) fn global_value(vm: &mut Vm, name: &str) -> Option<Value> {
