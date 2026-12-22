@@ -65,7 +65,11 @@ js_library(
 
 js_binary(
     name = "build_tool",
-    data = [":node_modules/esbuild", "//scripts:declaration_twin_guard"],
+    data = [
+        ":node_modules/esbuild",
+        "//packages/dom-shim:minify",
+        "//scripts:declaration_twin_guard",
+    ],
     entry_point = "scripts/build.mjs",
 )
 
