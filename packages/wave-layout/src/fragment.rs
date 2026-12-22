@@ -663,6 +663,8 @@ pub struct FragmentTree {
     grid_infos: Vec<DetailedGridInfo>,
     column_infos: Vec<ColumnInfo>,
     transforms: FxHashMap<FragmentId, FragmentTransform>,
+    /// Positive and negative parts of a self-collapsing block's margin strut.
+    collapsed_margins: FxHashMap<FragmentId, crate::context::MarginStrut>,
     root: Option<FragmentId>,
     node_first_fragment: FxHashMap<NodeId, FragmentId>,
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
@@ -848,6 +850,18 @@ impl FragmentTree {
         if let Some(rare) = self.rare.get_mut(index) {
             rare.z_index = z_index;
         }
+    }
+
+    pub fn set_collapsed_margin(&mut self, id: FragmentId, strut: crate::context::MarginStrut) {
+        if strut.is_empty() {
+            self.collapsed_margins.remove(&id);
+            return;
+        }
+        self.collapsed_margins.insert(id, strut);
+    }
+
+    pub fn collapsed_margin(&self, id: FragmentId) -> crate::context::MarginStrut {
+        self.collapsed_margins.get(&id).copied().unwrap_or_default()
     }
 
     pub fn set_transform(
@@ -1063,6 +1077,7 @@ impl FragmentTree {
                     self.unregister_node(node, id);
                 }
                 self.transforms.remove(&id);
+                self.collapsed_margins.remove(&id);
                 self.split_blocks.remove(&id);
                 self.fragments.free(id.index());
             }
@@ -1146,6 +1161,9 @@ impl FragmentTree {
         let new_id = self.push_fragment(fragment);
         if let Some(transform) = src.transforms.get(&src_id).copied() {
             self.transforms.insert(new_id, transform);
+        }
+        if let Some(&margin) = src.collapsed_margins.get(&src_id) {
+            self.collapsed_margins.insert(new_id, margin);
         }
         let split_node = src.split_block_node(src_id);
         mapping.push((src_id, new_id));

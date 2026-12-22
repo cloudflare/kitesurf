@@ -10,7 +10,7 @@ use crate::context::{
     OofStaticPosition,
 };
 use crate::fc::LayoutCtx;
-use crate::fragment::FragmentInit;
+use crate::fragment::{FragmentInit, FragmentMark};
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
     PhysicalRect, PhysicalSize, WritingMode,
@@ -291,12 +291,27 @@ mod inner {
         let min_block_style = if mode.is_vertical() { style.min_width } else { style.min_height };
         let max_block_style = if mode.is_vertical() { style.max_width } else { style.max_height };
         let overflow_inline = if mode.is_vertical() { style.overflow_y } else { style.overflow_x };
+        let justify_block = space.used_inline.is_none()
+            && forced_inline.is_none()
+            && !space.orthogonal
+            && matches!(style.position, PositionKind::Static | PositionKind::Relative)
+            && style.float == FloatSide::None
+            && matches!(style.display, DisplayMode::Block | DisplayMode::FlowRoot | DisplayMode::ListItem);
+        let (justify, justify_safe) = if justify_block {
+            block_justify(ctx, box_id, style)
+        } else {
+            (AlignValue::Stretch, false)
+        };
+        let inline_auto = matches!(inline_style, LengthPctAuto::Auto | LengthPctAuto::Stretch);
+        let block_fit = justify_block
+            && !matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch)
+            && inline_auto;
         let width_intrinsic = matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
-        let intrinsic_inline = (width_intrinsic || (inline_style.is_auto() && space.orthogonal)).then(|| ctx.measure_intrinsic(box_id, space));
+        let intrinsic_inline = (width_intrinsic || (inline_style.is_auto() && space.orthogonal) || block_fit).then(|| ctx.measure_intrinsic(box_id, space));
         let (mut content_inline, mut margin_inline_start, mut margin_inline_end) = if let Some(used) = space.used_inline {
             (used.max(0.0), edges.logical.margin.inline_start.unwrap_or(0.0), edges.logical.margin.inline_end.unwrap_or(0.0))
         } else {
-            let plan = resolve_inline(style, space, &edges, forced_inline, intrinsic_inline, mode);
+            let plan = resolve_inline(style, space, &edges, forced_inline, intrinsic_inline, mode, justify, justify_safe);
             (plan.content, plan.margin_inline_start, plan.margin_inline_end)
         };
         let margin_block_start_initial = edges.logical.margin.block_start.unwrap_or(0.0);
@@ -478,14 +493,7 @@ mod inner {
             has_solid_child: false,
             skip_child: None,
         };
-        let legend_layout = rendered_legend.and_then(|legend| {
-            let legend_style = walker.ctx.boxes.style_by_id(walker.ctx.boxes.get(legend)?.style_id);
-            let mut space = walker.child_space(legend_style);
-            let prepared = crate::fc::fieldset::prepare_legend(walker.ctx, legend, &mut space, walker.exclusions, walker.content_inline)?;
-            walker.content_origin_y = border[0] + padding[0] + crate::fc::fieldset::content_offset(border[0], prepared.1);
-            walker.skip_child = Some(legend);
-            Some(prepared)
-        });
+        let legend_layout = rendered_legend.and_then(|legend| walker.lay_out_legend(legend, border[0], padding[0]));
         walker.walk(box_id);
         walker.finish_marker();
         let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, .. } = walker;
@@ -514,9 +522,8 @@ mod inner {
         let (auto_content, effective_margin_top, effective_margin_bottom) = if self_collapsing_parent {
             let mut combined = collapsed_top;
             combined.combine(pending);
-            let mut bottom = MarginStrut::default();
-            bottom.append(parent_margin_bottom);
-            combined.combine(bottom);
+            append_end_margin(&mut combined, ctx.doc, node_id, parent_margin_bottom);
+            ctx.fragments.set_collapsed_margin(fragment_id, combined);
             (0.0, combined.sum(), combined.sum())
         } else {
             let top = collapsed_top.sum();
@@ -595,12 +602,7 @@ mod inner {
         if vertical && matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl) {
             let delta = content_block - provisional_block;
             if delta.abs() > 1e-4 {
-                let children: Vec<FragmentId> = ctx.fragments.children(fragment_id).collect();
-                for child in children {
-                    if let Some(fragment) = ctx.fragments.get_mut(child) {
-                        fragment.border_rect.x += delta;
-                    }
-                }
+                shift_children(ctx, fragment_id, delta, 0.0);
             }
         }
         let align_shift = if multicol_spec.is_some() {
@@ -611,22 +613,12 @@ mod inner {
         };
         if align_shift != 0.0 {
             let (dx, dy) = physical_shift(align_shift, mode);
-            let children: Vec<FragmentId> = ctx.fragments.children(fragment_id).collect();
-            for child in children {
-                if let Some(fragment) = ctx.fragments.get_mut(child) {
-                    fragment.border_rect.x += dx;
-                    fragment.border_rect.y += dy;
-                }
-            }
+            shift_children(ctx, fragment_id, dx, dy);
             border_rect.x += dx;
             border_rect.y += dy;
         }
         // Only now is the size known that these positions are converted with.
-        for candidate in ctx.oof_candidates[oof_mark..].iter_mut().filter(|candidate| candidate.origin.is_none()) {
-            let OofStaticPosition { x: inline, y: block, .. } = candidate.static_pos;
-            let point = LogicalPoint { inline, block: block + align_shift };
-            candidate.static_pos = OofStaticPosition::at_start(point, border_phys, mode, style.direction);
-        }
+        resolve_static_positions(&mut ctx.oof_candidates[oof_mark..], align_shift, border_phys, mode, style.direction);
         let border_local = PhysicalRect { x: 0.0, y: 0.0, width: border_phys.width, height: border_phys.height };
         let ink_overflow = union_rect(border_local, ink);
         let scroll_width = max_x.max(border_phys.width) - min_x.min(0.0);
@@ -640,13 +632,40 @@ mod inner {
         ctx.fragments.set_ink_overflow(fragment_id, ink_overflow);
         ctx.fragments.set_scroll_overflow(fragment_id, scroll_overflow);
         if style.position == PositionKind::Sticky {
-            let cb_frag = ctx.ancestor_fragment(box_id);
-            let cb_rect = cb_frag.and_then(|id| ctx.fragments.get(id).map(|f| { let b = f.border(ctx.fragments); let p = f.padding_rect(ctx.fragments); PhysicalRect { x: b.left, y: b.top, width: p.width, height: p.height } })).unwrap_or(PhysicalRect { x: 0.0, y: 0.0, width: content_inline, height: content_block });
-            let scroll = ctx.scroll_container_fragment(box_id);
-            crate::fc::replaced_oof::record_sticky_constraint_in(ctx, fragment_id, style, cb_rect, cb_frag, scroll);
+            record_sticky(ctx, box_id, fragment_id, style, PhysicalSize { width: content_inline, height: content_block });
         }
         ctx.last_block_is_solid = has_solid_child;
         (fragment_id, intrinsic)
+    }
+
+    // The helpers below stay out of `layout_block_inner`: its frame is repeated for every nested
+    // block, and deep trees run out of stack when it holds their temporaries.
+    #[inline(never)]
+    fn shift_children(ctx: &mut LayoutCtx<'_>, parent: FragmentId, dx: f32, dy: f32) {
+        let children: Vec<FragmentId> = ctx.fragments.children(parent).collect();
+        for child in children {
+            if let Some(fragment) = ctx.fragments.get_mut(child) {
+                fragment.border_rect.x += dx;
+                fragment.border_rect.y += dy;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn record_sticky(ctx: &mut LayoutCtx<'_>, box_id: BoxId, fragment_id: FragmentId, style: &BoxStyle, content: PhysicalSize) {
+        let cb_frag = ctx.ancestor_fragment(box_id);
+        let cb_rect = cb_frag.and_then(|id| ctx.fragments.get(id).map(|f| { let b = f.border(ctx.fragments); let p = f.padding_rect(ctx.fragments); PhysicalRect { x: b.left, y: b.top, width: p.width, height: p.height } })).unwrap_or(PhysicalRect { x: 0.0, y: 0.0, width: content.width, height: content.height });
+        let scroll = ctx.scroll_container_fragment(box_id);
+        crate::fc::replaced_oof::record_sticky_constraint_in(ctx, fragment_id, style, cb_rect, cb_frag, scroll);
+    }
+
+    #[inline(never)]
+    fn resolve_static_positions(candidates: &mut [OofCandidate], align_shift: f32, border_phys: PhysicalSize, mode: WritingMode, direction: Direction) {
+        for candidate in candidates.iter_mut().filter(|candidate| candidate.origin.is_none()) {
+            let OofStaticPosition { x: inline, y: block, .. } = candidate.static_pos;
+            let point = LogicalPoint { inline, block: block + align_shift };
+            candidate.static_pos = OofStaticPosition::at_start(point, border_phys, mode, direction);
+        }
     }
 
     /// How an in-flow child is laid out, resolved before the recursion.
@@ -705,6 +724,16 @@ mod inner {
             }
             if matches!(style.float, FloatSide::Left | FloatSide::Right) { self.layout_float(child, style); return; }
             self.layout_in_flow(child, style, node.kind);
+        }
+
+        #[inline(never)]
+        fn lay_out_legend(&mut self, legend: BoxId, border_top: f32, padding_top: f32) -> Option<(FragmentId, f32, PhysicalEdges)> {
+            let boxes = self.ctx.boxes;
+            let mut space = self.child_space(boxes.style_by_id(boxes.get(legend)?.style_id));
+            let prepared = crate::fc::fieldset::prepare_legend(self.ctx, legend, &mut space, self.exclusions, self.content_inline)?;
+            self.content_origin_y = border_top + padding_top + crate::fc::fieldset::content_offset(border_top, prepared.1);
+            self.skip_child = Some(legend);
+            Some(prepared)
         }
 
         fn push_oof(&mut self, child: BoxId, style: &BoxStyle) {
@@ -770,17 +799,18 @@ mod inner {
         fn local_float_band(&self, start_block: f32, inline: f32, block: f32, margins: (f32, f32)) -> (f32, f32, f32) {
             let container = (self.bfc_inline_offset + self.content_inline).max(0.0);
             let max_end = self.exclusions.max_float_block_end();
+            let needed = block.max(1.0);
             let mut at = self.bfc_block_offset + start_block;
             loop {
-                let (y, gs, ge) = self.exclusions.find_band_for_box(at, inline, block, container);
+                let (y, gs, ge) = self.exclusions.find_band_for_box(at, inline, needed, container);
                 let (local_start, local_end) = self.margin_band(gs, ge, margins);
                 if local_end - local_start >= inline - FIT_SLACK || inline + margins.0 + margins.1 > self.content_inline || y >= max_end {
                     return (y, local_start, local_end);
                 }
                 let width = (ge - gs).max(0.0);
-                let (next_y, _, _) = self.exclusions.find_band_for_box(y + FIT_SLACK, width + FIT_SLACK, block, container);
+                let (next_y, _, _) = self.exclusions.find_band_for_box(y + FIT_SLACK, width + FIT_SLACK, needed, container);
                 if next_y <= y + FIT_SLACK {
-                    let (fallback, _, _) = self.exclusions.find_band_for_box(max_end, inline, block, container);
+                    let (fallback, _, _) = self.exclusions.find_band_for_box(max_end, inline, needed, container);
                     let (fg_s, fg_e) = self.exclusions.available_band(fallback, block, container);
                     let (fs, fe) = self.margin_band(fg_s, fg_e, margins);
                     return (fallback, fs, fe);
@@ -907,8 +937,11 @@ mod inner {
         fn mirror_child_space(&mut self, child: BoxId, style: &BoxStyle, space: &mut ConstraintSpace, edges: &ResolvedEdges) {
             let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
             let keyword = matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
-            let intrinsic = keyword.then(|| measure_box(self.ctx, child, space));
-            let plan = resolve_inline(style, space, edges, None, intrinsic, self.mode);
+            let (justify, justify_safe) = block_justify(self.ctx, child, style);
+            let fit = !matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch)
+                && matches!(inline_style, LengthPctAuto::Auto | LengthPctAuto::Stretch);
+            let intrinsic = (keyword || fit).then(|| measure_box(self.ctx, child, space));
+            let plan = resolve_inline(style, space, edges, None, intrinsic, self.mode, justify, justify_safe);
             let far_edge = self.bfc_inline_offset + plan.margin_inline_start + plan.content + logical_inline_extent(edges);
             let axis = if self.exclusions.is_mirrored() { self.bfc_container_inline } else { self.bfc_container_inline.max(far_edge) };
             space.bfc_inline_offset = axis - far_edge;
@@ -918,6 +951,7 @@ mod inner {
         fn layout_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind) {
             let plan = self.plan_in_flow(child, style, kind);
             let oof_mark = self.ctx.oof_candidates.len();
+            let fragment_mark = self.ctx.fragments.mark();
             if plan.mirrored {
                 self.exclusions.toggle_mirror(plan.space.bfc_container_inline);
             }
@@ -929,7 +963,7 @@ mod inner {
             if plan.mirrored {
                 self.exclusions.toggle_mirror(self.bfc_container_inline);
             }
-            self.place_in_flow(child, style, kind, &plan, fragment, intrinsic);
+            self.place_in_flow(child, style, kind, &plan, fragment_mark, oof_mark, fragment, intrinsic);
         }
 
         /// Margins adjoining this block's top edge, without the ones of the child being placed.
@@ -980,15 +1014,18 @@ mod inner {
             space.top_strut = if provisional_border_top > provisional_top { MarginStrut::default() } else { top_strut };
             space.bfc_inline_offset = self.bfc_inline_offset + margin_inline_start;
             space.bfc_container_inline = self.bfc_container_inline;
+            let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
             if child_bfc && style.writing_mode == self.mode && !self.exclusions.is_empty() {
-                let (band_start, band_end) = self.exclusions.available_band(self.bfc_block_offset + provisional_border_top, 1.0, self.bfc_container_inline);
+                let margins = margin_inline_start + margin_inline_end;
+                let full = (self.content_inline - margins).max(0.0);
+                let block = self.probe_block_at(child, &space, full, inline_style.is_auto()).max(1.0);
+                let (band_start, band_end) = self.exclusions.available_band(self.bfc_block_offset + provisional_border_top, block, self.bfc_container_inline);
                 let (local_start, local_end) = self.margin_band(band_start, band_end, (margin_inline_start, margin_inline_end));
                 // The child subtracts its own margins from the available size.
                 let available = local_end - local_start + margin_inline_start + margin_inline_end;
                 space.available.inline = available;
                 space.fixed_inline = Some(available);
                 // An auto size fills the band; any other size still resolves against this block.
-                let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
                 if inline_style.is_auto() {
                     space.pct_inline = Some(available);
                 }
@@ -1008,9 +1045,28 @@ mod inner {
             InFlowPlan { edges, space, top_strut, avoid_floats, child_bfc, floats_before, mirrored }
         }
 
+        // Out of line: a constraint space on the frame of every nested block is too much stack.
+        #[inline(never)]
+        fn probe_block_at(&mut self, child: BoxId, space: &ConstraintSpace, inline: f32, auto_inline: bool) -> f32 {
+            let mut trial = space.clone();
+            trial.available.inline = inline;
+            trial.fixed_inline = Some(inline);
+            if auto_inline { trial.pct_inline = Some(inline); }
+            self.ctx.probe(child, &trial).block_size(self.mode)
+        }
+
+        #[inline(never)]
+        fn layout_in_band(&mut self, child: BoxId, space: &ConstraintSpace, inline: f32) -> (FragmentId, IntrinsicSizes) {
+            let mut space = space.clone();
+            space.available.inline = inline;
+            space.fixed_inline = Some(inline);
+            space.pct_inline = Some(inline);
+            layout_box_intrinsic(self.ctx, child, &space, self.exclusions)
+        }
+
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
-        fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, fragment: FragmentId, intrinsic: IntrinsicSizes) {
+        fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, fragment_mark: FragmentMark, oof_mark: usize, mut fragment: FragmentId, mut intrinsic: IntrinsicSizes) {
             let child_is_solid = self.ctx.last_block_is_solid;
             let child_node = self.ctx.boxes.get(child).and_then(|node| node.node_id);
             let InFlowPlan { edges, space, avoid_floats, child_bfc, floats_before, .. } = plan;
@@ -1019,15 +1075,15 @@ mod inner {
             let (clear_start, clear_end) = clear_flags(style.clear, self.dir);
             let Some(fragment_ref) = self.ctx.fragments.get(fragment) else { return };
             let mut margin = fragment_ref.margin(self.ctx.fragments);
-            let border_rect = fragment_ref.border_rect;
+            let mut border_rect = fragment_ref.border_rect;
             let orthogonal = style.writing_mode != self.mode;
             let mut margin_logical = if orthogonal {
                 edges.logical.margin
             } else {
                 logical_margins_from_physical([Some(margin.top), Some(margin.right), Some(margin.bottom), Some(margin.left)], self.mode, self.dir)
             };
-            let child_inline = if self.mode.is_vertical() { border_rect.height } else { border_rect.width };
-            let child_block = if self.mode.is_vertical() { border_rect.width } else { border_rect.height };
+            let mut child_inline = if self.mode.is_vertical() { border_rect.height } else { border_rect.width };
+            let mut child_block = if self.mode.is_vertical() { border_rect.width } else { border_rect.height };
             let (is_idx, ie_idx, _, _) = margin_side_indices(self.mode, self.dir);
             let has_auto_inline_margin = matches!(style.margin[is_idx], LengthPctAuto::Auto) || matches!(style.margin[ie_idx], LengthPctAuto::Auto);
             let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
@@ -1053,7 +1109,13 @@ mod inner {
                 self.ctx.fragments.set_margin(fragment, margin);
             }
             let mut combined_pending = base_pending;
-            append_start_margin(&mut combined_pending, self.ctx.doc, child_node, margin_logical.block_start.unwrap_or(0.0));
+            let child_strut = self.ctx.fragments.collapsed_margin(fragment);
+            let used_strut = !child_strut.is_empty();
+            if used_strut {
+                combined_pending.combine(child_strut);
+            } else {
+                append_start_margin(&mut combined_pending, self.ctx.doc, child_node, margin_logical.block_start.unwrap_or(0.0));
+            }
             let clears_open = self.exclusions.clears_open_float_before(clear_start, clear_end, *floats_before);
             let pre_clear_top = if clears_open {
                 self.strut_before_child().sum() - self.open_strut.sum()
@@ -1091,6 +1153,29 @@ mod inner {
                     band = self.local_float_band(top_shift, child_inline, child_block, inline_margins);
                 }
                 let (band_y_bfc, local_start, local_end) = band;
+                if child_bfc {
+                    let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
+                    let band_available = local_end - local_start + inline_margins.0 + inline_margins.1;
+                    if inline_style.is_auto()
+                        && band_y_bfc > self.bfc_block_offset + search_top + FIT_SLACK
+                        && (band_available - child_inline).abs() > FIT_SLACK
+                    {
+                        self.ctx.fragments.rollback(fragment_mark);
+                        self.ctx.oof_candidates.truncate(oof_mark);
+                        (fragment, intrinsic) = self.layout_in_band(child, &plan.space, band_available);
+                        if let Some(f) = self.ctx.fragments.get(fragment) {
+                            margin = f.margin(self.ctx.fragments);
+                            border_rect = f.border_rect;
+                        }
+                        child_inline = if self.mode.is_vertical() { border_rect.height } else { border_rect.width };
+                        child_block = if self.mode.is_vertical() { border_rect.width } else { border_rect.height };
+                        margin_logical = if orthogonal {
+                            edges.logical.margin
+                        } else {
+                            logical_margins_from_physical([Some(margin.top), Some(margin.right), Some(margin.bottom), Some(margin.left)], self.mode, self.dir)
+                        };
+                    }
+                }
                 placed_border_top = band_y_bfc - self.bfc_block_offset;
                 let used_start = margin_logical.inline_start.unwrap_or(0.0);
                 if start.is_some() {
@@ -1115,7 +1200,9 @@ mod inner {
             } else if self.collapse_top_open {
                 if self_collapsing {
                     self.pending = combined_pending;
-                    append_end_margin(&mut self.pending, self.ctx.doc, child_node, margin_logical.block_end.unwrap_or(0.0));
+                    if !used_strut {
+                        append_end_margin(&mut self.pending, self.ctx.doc, child_node, margin_logical.block_end.unwrap_or(0.0));
+                    }
                     placed_border_top = 0.0;
                     advance_cursor = false;
                 } else {
@@ -1143,7 +1230,9 @@ mod inner {
             if advance_cursor {
                 if self_collapsing {
                     self.pending = combined_pending;
-                    append_end_margin(&mut self.pending, self.ctx.doc, child_node, margin_logical.block_end.unwrap_or(0.0));
+                    if !used_strut {
+                        append_end_margin(&mut self.pending, self.ctx.doc, child_node, margin_logical.block_end.unwrap_or(0.0));
+                    }
                 } else {
                     self.cursor = placed_border_top + child_block.max(0.0);
                     self.pending = MarginStrut::default();
@@ -1473,7 +1562,78 @@ mod inner {
         bound_content(value, basis, pb_block, sizing)
     }
 
-    fn resolve_inline(style: &BoxStyle, space: &ConstraintSpace, edges: &ResolvedEdges, forced: Option<f32>, intrinsic: Option<IntrinsicSizes>, mode: WritingMode) -> InlinePlan {
+    /// The effective `justify-self` of a block-level box, inherited from its parent's
+    /// `justify-items` when it is `auto`. Anonymous boxes keep the default.
+    fn block_justify(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle) -> (AlignValue, bool) {
+        if ctx.boxes.get(box_id).and_then(|node| node.node_id).is_none() {
+            return (AlignValue::Stretch, false);
+        }
+        let (items, items_safe) = ctx
+            .boxes
+            .get(box_id)
+            .and_then(|node| node.parent)
+            .and_then(|parent| ctx.boxes.get(parent))
+            .map(|parent| {
+                let s = ctx.boxes.style_by_id(parent.style_id);
+                (s.justify_items, s.justify_items_safe())
+            })
+            .unwrap_or((AlignValue::Normal, false));
+        match style.justify_self {
+            AlignValue::Auto => (items, items_safe),
+            value => (value, style.justify_self_safe()),
+        }
+    }
+
+    fn justify_offset(justify: AlignValue, free: f32, safe: bool, mode: WritingMode, dir: Direction) -> f32 {
+        if safe && free < 0.0 {
+            return 0.0;
+        }
+        let start_right = match (mode, dir) {
+            (WritingMode::HorizontalTb, Direction::Ltr) => false,
+            (WritingMode::HorizontalTb, Direction::Rtl) => true,
+            (WritingMode::SidewaysLr, Direction::Ltr) => true,
+            (WritingMode::SidewaysLr, Direction::Rtl) => false,
+            (_, Direction::Ltr) => false,
+            (_, Direction::Rtl) => true,
+        };
+        let horizontal = !mode.is_vertical();
+        let to_end = match justify {
+            AlignValue::Center => return free * 0.5,
+            AlignValue::End | AlignValue::FlexEnd | AlignValue::SelfEnd => true,
+            AlignValue::Left if horizontal => start_right,
+            AlignValue::Right if horizontal => !start_right,
+            AlignValue::Right => true,
+            _ => false,
+        };
+        if to_end { free } else { 0.0 }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn align_inline_margins(
+        basis: f32,
+        content: f32,
+        pb_inline: f32,
+        start: Option<f32>,
+        end: Option<f32>,
+        justify: AlignValue,
+        justify_safe: bool,
+        mode: WritingMode,
+        dir: Direction,
+    ) -> (f32, f32) {
+        let free = basis - (content + pb_inline) - start.unwrap_or(0.0) - end.unwrap_or(0.0);
+        let (mut ms, mut me) = solve_logical_margins(start, end, free);
+        if !matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch)
+            && start.is_some()
+            && end.is_some()
+        {
+            let offset = justify_offset(justify, free, justify_safe, mode, dir);
+            ms += offset;
+            me -= offset;
+        }
+        (ms, me)
+    }
+
+    fn resolve_inline(style: &BoxStyle, space: &ConstraintSpace, edges: &ResolvedEdges, forced: Option<f32>, intrinsic: Option<IntrinsicSizes>, mode: WritingMode, justify: AlignValue, justify_safe: bool) -> InlinePlan {
         let basis = inline_basis(space);
         let pb_inline = logical_inline_extent(edges);
         let inline_style = match if mode.is_vertical() { style.height } else { style.width } {
@@ -1491,25 +1651,28 @@ mod inner {
         let orthogonal_auto = inline_style.is_auto() && space.orthogonal;
         let intrinsic_keyword = matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent) || orthogonal_auto;
         let Some(explicit) = bound_content(inline_style, Some(basis), pb_inline, style.box_sizing) else {
+            let block_fit = !matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch);
             let available = (basis - start.unwrap_or(0.0) - end.unwrap_or(0.0) - pb_inline).max(0.0);
             let content = match (inline_style, intrinsic) {
                 (LengthPctAuto::MinContent, Some(sizes)) => sizes.min_content,
                 (LengthPctAuto::MaxContent, Some(sizes)) => sizes.max_content,
                 (LengthPctAuto::FitContent, Some(sizes)) => sizes.max_content.min(available).max(sizes.min_content),
-                (LengthPctAuto::Auto, Some(sizes)) if orthogonal_auto => sizes.max_content.min(available).max(sizes.min_content),
+                (LengthPctAuto::Auto, Some(sizes)) if orthogonal_auto || block_fit => sizes.max_content.min(available).max(sizes.min_content),
                 _ => available,
             };
             let content = content.max(min).min(max).max(0.0);
-            if intrinsic_keyword {
-                let free = basis - (content + pb_inline) - start.unwrap_or(0.0) - end.unwrap_or(0.0);
-                let (margin_inline_start, margin_inline_end) = solve_logical_margins(start, end, free);
+            if intrinsic_keyword || block_fit {
+                let (margin_inline_start, margin_inline_end) = align_inline_margins(
+                    basis, content, pb_inline, start, end, justify, justify_safe, mode, space.direction,
+                );
                 return InlinePlan { content, margin_inline_start, margin_inline_end };
             }
             return InlinePlan { content, margin_inline_start: start.unwrap_or(0.0), margin_inline_end: end.unwrap_or(0.0) };
         };
         let content = explicit.max(min).min(max).max(0.0);
-        let free = basis - (content + pb_inline) - start.unwrap_or(0.0) - end.unwrap_or(0.0);
-        let (margin_inline_start, margin_inline_end) = solve_logical_margins(start, end, free);
+        let (margin_inline_start, margin_inline_end) = align_inline_margins(
+            basis, content, pb_inline, start, end, justify, justify_safe, mode, space.direction,
+        );
         InlinePlan { content, margin_inline_start, margin_inline_end }
     }
 

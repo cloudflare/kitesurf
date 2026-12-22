@@ -167,8 +167,6 @@ pub struct InlineScratch {
     dom_stack: Vec<DomVisit>,
     dom_child_buf: Vec<NodeId>,
     child_buf: Vec<BoxId>,
-    keep_buf: Vec<bool>,
-    prune_stack: Vec<(usize, bool)>,
     pub(super) items: Vec<Item>,
     pub(super) floats: Vec<LineFloat>,
     pub(super) float_atoms: Vec<Atomic>,
@@ -215,8 +213,6 @@ impl InlineScratch {
         self.dom_stack.clear();
         self.dom_child_buf.clear();
         self.child_buf.clear();
-        self.keep_buf.clear();
-        self.prune_stack.clear();
         self.items.clear();
         self.floats.clear();
         self.float_atoms.clear();
@@ -1232,7 +1228,6 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_b
         if root_node.kind == BoxKind::Text {
             if root_node.is_placeholder_line() {
                 push_break(s, root_node.style_id);
-                prune(ctx.boxes, s);
                 return;
             }
             let original = root_node.style_id;
@@ -1246,7 +1241,6 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_b
             push_collapsed_text(s, ctx.box_text(root), root_node.node_id, Some(root), style_id, white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, BaselineShift::default(), first_line);
             split_first_line_text(s, original, start);
             note_text_piece(ctx, s, root_node, ctx.box_text(root), start);
-            prune(ctx.boxes, s);
             return;
         }
     }
@@ -1363,7 +1357,6 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_b
             _ => {}
         }
     }
-    prune(ctx.boxes, s);
 }
 
 fn is_br_node(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>) -> bool {
@@ -1601,7 +1594,6 @@ fn collect_direct_dom(
             NodeKind::Document | NodeKind::ShadowRoot => {}
         }
     }
-    prune(ctx.boxes, s);
 }
 
 fn resolve_dom_style(doc: &wave_dom::Document, boxes: &BoxTree, s: &mut InlineScratch, nid: NodeId) -> Option<StyleId> {
@@ -1639,48 +1631,6 @@ fn push_dom_children_rev(doc: &wave_dom::Document, parent: NodeId, style: StyleI
     for &cid in s.dom_child_buf.iter().rev() {
         s.dom_stack.push(DomVisit::Enter(cid, style, off_x, off_y, base));
     }
-}
-fn prune(boxes: &BoxTree, s: &mut InlineScratch) {
-    let has_edge = s.raw.iter().any(|r| matches!(r, Raw::Edge(_, _)));
-    if !has_edge { return; }
-    let has_content = s.raw.iter().any(|item| match item {
-        Raw::Text(t) => content(&s.collapsed_buf[t.start as usize..(t.start + t.len) as usize], style_by_id(boxes, &s.dom_styles, t.style_id).white_space),
-        Raw::Atomic(..) | Raw::Break(_) => true,
-        _ => false,
-    });
-    if has_content { return; }
-    s.keep_buf.clear();
-    s.keep_buf.resize(s.raw.len(), true);
-    s.prune_stack.clear();
-    for (i, item) in s.raw.iter().enumerate() {
-        match item {
-            Raw::Edge(_, true) => s.prune_stack.push((i, false)),
-            Raw::Edge(_, false) => if let Some((start, has)) = s.prune_stack.pop() {
-                let relative_edge = |edge: &Edge| edge.node_id.is_some_and(|node| s.relative_owners.contains_key(&node) || boxes.is_split_inline(node));
-                let start_visible = match s.raw.get(start) { Some(Raw::Edge(edge, _)) => edge.width != 0.0 || edge.margin != 0.0 || relative_edge(edge), _ => false };
-                let end_visible = match item { Raw::Edge(edge, _) => edge.width != 0.0 || edge.margin != 0.0 || relative_edge(edge), _ => false };
-                if !has && !start_visible && !end_visible { s.keep_buf[start] = false; s.keep_buf[i] = false; }
-                else if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; }
-            },
-            Raw::Text(t) => {
-                let slice = &s.collapsed_buf[t.start as usize..(t.start + t.len) as usize];
-                if content(slice, style_by_id(boxes, &s.dom_styles, t.style_id).white_space) {
-                    if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; }
-                }
-            }
-            Raw::Atomic(..) => if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; },
-            Raw::Break(_) | Raw::FirstLineBreak(_) => if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; },
-            _ => {}
-        }
-    }
-    let mut write = 0;
-    for read in 0..s.raw.len() {
-        if s.keep_buf[read] {
-            s.raw[write] = s.raw[read];
-            write += 1;
-        }
-    }
-    s.raw.truncate(write);
 }
 fn is_bidi_paragraph_sep(ch: char) -> bool {
     matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}' | '\u{0085}' | '\u{001C}'..='\u{001E}')
