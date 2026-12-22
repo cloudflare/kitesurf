@@ -313,8 +313,11 @@ export interface KitesurfInternals {
   // The document's own entries with their states as text, read when it is unloaded. The engine
   // gives them back to the next document that has them.
   historyEntries?: () => HistoryEntryRecord[];
-  // A frame of the page went to another document after its first: add a step to the history, as
-  // the frame's URLs say. The page's own entry stays the current one.
+  // A child frame's history.length counts the tab's entries, whose number the engine reports.
+  // The frame's own pushes come on top.
+  setHistoryLength?: (length: number) => void;
+  // A frame of the page went to another document after its first: add a step to the history. Both
+  // are named as in HistoryEntryRecord.frames. The page's own entry stays the current one.
   enterFrameStep?: (frame: object, from: string, to: string) => void;
   // Name the frames in the markup, in document order, before a script can move them. The steps
   // that the engine gave back name them by number.

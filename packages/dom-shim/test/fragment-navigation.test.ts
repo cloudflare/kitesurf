@@ -412,6 +412,17 @@ it("a navigated frame adds a step at the page's own entry", () => {
   expect([takeEvents(), history.state]).toEqual([[], { page: 2 }]);
 });
 
+it("history.length in a frame is the tab's, with the frame's own pushes on top", () => {
+  openWith(page(null));
+  ksInternals.setHistoryLength?.(3);
+  expect(history.length).toBe(3);
+  history.pushState(null, "", "#a");
+  ksInternals.setHistoryLength?.(4);
+  expect(history.length).toBe(5);
+  ksInternals.setHistoryLength?.(50);
+  expect(history.length).toBe(50);
+});
+
 it("a move over steps of the page and of frames does both", () => {
   openWith(page(null));
   const [first, second] = [{ isConnected: true }, { isConnected: true }];

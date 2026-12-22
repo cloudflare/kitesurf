@@ -219,7 +219,9 @@ import {
   currentDocument,
   documentHistory,
   joinDocument,
+  keepFrameDocument,
   keepHistoryEntries,
+  keptFrameDocument,
   liveHistory,
   shareEntry,
   sharesDocument,
@@ -642,6 +644,28 @@ function recordFrameStep(target: TargetState): void {
   addHistoryEntry(target, from.url, "manual_subframe");
   const added = target.navigationHistory[target.navigationHistoryIndex];
   if (added) shareEntry(added, from);
+}
+
+// What a frame may know of the tab's history: how many entries are around the current one. The
+// step that its own navigation adds is recorded only once it has loaded, and its scripts see it.
+function tabHistoryFor(target: TargetState, f: FrameState): { before: number; after: number } {
+  const { navigationHistory, navigationHistoryIndex: index } = target;
+  if (f.startedBy?.adds) {
+    return { before: Math.min(index + 1, MAX_SESSION_HISTORY_ENTRIES - 1), after: 0 };
+  }
+  return { before: index, after: navigationHistory.length - 1 - index };
+}
+
+// A frame cannot ask when a script reads history.length, because nothing in an isolate can wait
+// for another one. So each frame that has an isolate is told, and only when the number changes.
+function tellFramesHistoryLength(target: TargetState): void {
+  for (const f of target.frames.values()) {
+    const { before, after } = tabHistoryFor(target, f);
+    const length = before + 1 + after;
+    if (!f.pageScript || f.historyLength === length) continue;
+    f.historyLength = length;
+    void stubQueryDom(f.pageScript, "setHistoryLength", { length }).catch(() => {});
+  }
 }
 
 // For a pushState or a new fragment. Loading the entry later gives it back to its document, which
@@ -4484,10 +4508,7 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
     ...(target.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
     ancestorOrigins: frameAncestorOrigins(f, target.frames, target.url),
     startedBy: f.startedBy?.origin,
-    tabHistory: {
-      before: target.navigationHistoryIndex,
-      after: target.navigationHistory.length - 1 - target.navigationHistoryIndex,
-    },
+    tabHistory: tabHistoryFor(target, f),
     parentOrigin: originOf(embedder ? embedder.url : target.url),
     cookieSiteOrigin: frameCookieSiteOrigin(target, f),
     attributionHeaders: ctx.browser.attributionHeaders,
@@ -4821,6 +4842,8 @@ async function spawnOopifPipeline(
     f.pageScriptUrl = spawn.finalUrl || urlAtStart;
     f.pageScript = spawn.stub;
     f.pageScriptSandbox = args.sandbox;
+    f.historyLength = args.tabHistory && args.tabHistory.before + 1 + args.tabHistory.after;
+    tellFramesHistoryLength(target);
     if (target.scriptExecutionDisabled !== Boolean(args.scriptExecutionDisabled)) {
       try {
         await stubQueryDom(spawn.stub, "setScriptExecutionDisabled", {
@@ -5542,9 +5565,28 @@ async function navigateFrameFromScript(
   if (frame.parentFrameId !== target.frameId || !/^(https?|data):/i.test(url)) return;
   if (from.sandbox.sameOrigin) applyReportedCookieWrites(ctx, target, params, from.url);
   if (isReloadLoop(frame, url)) return;
-  const origin = from.sandbox.sameOrigin ? initiatorOriginOf(from.url) : null;
+  const origin = (from.sandbox.sameOrigin ? initiatorOriginOf(from.url) : null) ?? "null";
+  const document = { url, origin };
+  // The step that a redirecting document was to add is added by the one it goes to, under the
+  // same key. A reload of a document that the embedder chose has no key, and needs none.
+  let { key, adds } = frame.startedBy ?? {};
+  if (params.historyHandling === "replace") key = keepFrameDocument(target, document, key);
+  else if (params.historyHandling !== "reload") {
+    key = keepFrameDocument(target, document);
+    adds = true;
+  }
+  await loadFrameDocument(ctx, target, frame, url, { origin, key, adds });
+}
+
+async function loadFrameDocument(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+  url: string,
+  startedBy: NonNullable<FrameState["startedBy"]>,
+): Promise<void> {
   teardownOopifStubForFrame(target, frame, "frame navigated itself", ctx);
-  frame.startedBy = { origin: origin ?? "null" };
+  frame.startedBy = { ...startedBy, loading: true };
   frame.hasScript = true;
   frame.framePolicyBlocked = false;
   frame.lifecycle = "init";
@@ -5565,9 +5607,13 @@ async function reportFrameLoad(
   target: TargetState,
   frame: FrameState,
 ): Promise<void> {
-  if (!frame.startedBy || frame.lifecycle === "load" || frame.oopifSpawning) return;
+  if (!frame.startedBy?.loading || frame.oopifSpawning) return;
   if (frame.detached || target.frames.get(frame.frameId) !== frame) return;
   frame.lastLoadAt = Date.now();
+  const { key, adds = false } = frame.startedBy;
+  // Before the page reports the step: from then on the tab's list has it, and a document that
+  // this one goes to later must not add it again.
+  Object.assign(frame.startedBy, { loading: false, adds: false });
   await target.pageScript?.installIframeContent({
     frameId: frame.frameId,
     ownerBackendNodeId: frame.ownerBackendNodeId,
@@ -5576,7 +5622,9 @@ async function reportFrameLoad(
     failed: false,
     crossOrigin: true,
     sandbox: frame.sandbox,
+    ...(key ? { ownNavigation: { key, adds } } : {}),
   });
+  tellFramesHistoryLength(target);
   emitChildFrameDclLoad(ctx, target, frame, undefined);
 }
 
@@ -5682,6 +5730,7 @@ function handleUpstreamFrameEvent(
     if (kind === "frameStep") {
       if (params.historyDelta === undefined) recordFrameStep(target);
       else traverseNavigationHistory(target, url, params.historyDelta);
+      tellFramesHistoryLength(target);
       return;
     }
     // Checked against the isolate's url because target.url is what this event would overwrite.
@@ -5697,6 +5746,7 @@ function handleUpstreamFrameEvent(
       }
     } else if (kind === "hash" || kind === "pushState") {
       recordDocumentEntry(target, url);
+      tellFramesHistoryLength(target);
     } else if (kind === "traverse") {
       traverseNavigationHistory(target, url, params.historyDelta);
     }
@@ -5766,6 +5816,14 @@ function handleUpstreamFrameEvent(
     if (event !== "kitesurf.frameNavigated") return;
     frame.detached = false;
     frame.lifecycle = "init";
+  }
+  if (event === "kitesurf.frameRestored") {
+    const document = keptFrameDocument(target, params.key);
+    if (!document) return;
+    const startedBy = { origin: document.origin, key: String(params.key) };
+    const load = loadFrameDocument(ctx, target, frame, document.url, startedBy);
+    ctx.ctx.waitUntil(load.catch(() => {}));
+    return;
   }
   if (event === "kitesurf.frameNavigated") {
     const url = typeof params.url === "string" && params.url ? params.url : frame.url;

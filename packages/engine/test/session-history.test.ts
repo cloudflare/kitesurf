@@ -8,7 +8,9 @@ import { recordDocumentEntry, recordNavigationHistory } from "../src/cdp/page.ts
 import {
   currentDocument,
   documentHistory,
+  keepFrameDocument,
   keepHistoryEntries,
+  keptFrameDocument,
   liveHistory,
   shareEntry,
 } from "../src/cdp/session-history.ts";
@@ -184,4 +186,25 @@ it("a replaced entry keeps its place, and going back skips the document it had",
   expect(target.navigationHistoryIndex).toBe(1);
   recordNavigationHistory(target, A, "link");
   expect(target.navigationHistory.length).toBe(3);
+});
+
+describe("the documents a frame's own script went to", () => {
+  const origin = "https://b.test";
+
+  it("are found by key, in their own tab", () => {
+    const target = openTab(A);
+    const key = keepFrameDocument(target, { url: B, origin })!;
+    expect(keptFrameDocument(target, key)).toEqual({ url: B, origin });
+    expect(keptFrameDocument(openTab(A), key)).toBeUndefined();
+    expect(keepFrameDocument(target, { url: `${B}2`, origin }, key)).toBe(key);
+    expect(keptFrameDocument(target, key)?.url).toBe(`${B}2`);
+  });
+
+  it("are the last hundred, without a very long URL", () => {
+    const target = openTab(A);
+    const keys = Array.from({ length: 101 }, () => keepFrameDocument(target, { url: B, origin }));
+    const found = keys.map((key) => keptFrameDocument(target, key) !== undefined);
+    expect([found[0], found.filter(Boolean).length]).toEqual([false, 100]);
+    expect(keepFrameDocument(target, { url: B + "x".repeat(MIB), origin })).toBeUndefined();
+  });
 });

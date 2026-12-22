@@ -532,3 +532,60 @@ test("history.length in a frame is the tab's", async ({ page }) => {
   await openFramed(page, frame, "onmessage = (event) => (document.title = event.data)");
   await lands(page).toMatchObject({ title: "frame 3", length: 3 });
 });
+
+// A frame that says the tab's length when it loads and when it is asked, and that goes where it
+// is told to, by location.assign or location.replace.
+const MOVING_FRAME = `<script>
+  const say = () => parent.postMessage("frame " + history.length, "*");
+  onmessage = ({ data }) => (data.to ? location[data.by](data.to) : say());
+  say();
+</script>`;
+
+const askFrame = (page: Page, message: { by?: "assign" | "replace"; to?: string }) =>
+  page.evaluate((data) => {
+    document.querySelector("iframe")!.contentWindow!.postMessage(data, "*");
+  }, message);
+
+const movingFrames = (origin: string) =>
+  ["one", "two", "three"].map((name) => doc(`<p>${name}</p>${MOVING_FRAME}`, origin));
+
+const TITLE_FROM_FRAME = "onmessage = (event) => (document.title = event.data)";
+
+for (const origin of ["https://ks.invalid", "https://ks-other.invalid"]) {
+  test(`back undoes what a frame of ${origin} did itself`, async ({ page, cdpSession: cdp }) => {
+    const [one, two, three] = movingFrames(origin) as [string, string, string];
+    await openFramed(page, one, TITLE_FROM_FRAME);
+    const url = page.url();
+    await askFrame(page, { by: "assign", to: two });
+    await frameIsAt(cdp).toBe(two);
+    await lands(page).toMatchObject({ title: "frame 4", length: 4 });
+
+    await page.evaluate(() => history.back());
+    await frameIsAt(cdp).toBe(one);
+    await lands(page).toMatchObject({ title: "frame 4", length: 4 });
+    await page.evaluate(() => history.forward());
+    await frameIsAt(cdp).toBe(two);
+    await page.reload(LOAD);
+    await frameIsAt(cdp).toBe(two);
+
+    await askFrame(page, { by: "replace", to: three });
+    await frameIsAt(cdp).toBe(three);
+    await lands(page).toMatchObject({ title: "frame 4", length: 4 });
+    await page.evaluate(() => history.back());
+    await frameIsAt(cdp).toBe(one);
+    await page.evaluate(() => history.forward());
+    await frameIsAt(cdp).toBe(three);
+    expect(page.url()).toBe(url);
+  });
+}
+
+test("history.length in a frame follows a push of the page", async ({ page }) => {
+  const [one] = movingFrames("https://ks-other.invalid");
+  await openFramed(page, one!, TITLE_FROM_FRAME);
+  await lands(page).toMatchObject({ title: "frame 3", length: 3 });
+  await page.evaluate(() => {
+    history.pushState(1, "", "#pushed");
+    document.querySelector("iframe")!.contentWindow!.postMessage({}, "*");
+  });
+  await lands(page).toMatchObject({ title: "frame 4", length: 4 });
+});

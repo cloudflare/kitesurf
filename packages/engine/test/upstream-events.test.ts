@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ReceivedUpstreamParams, UpstreamEventName } from "@kitesurf/jsrpc-types/page-script";
 import { makeMainFrameState } from "../src/cdp/frames.ts";
 import { installUpstreamEventHandler } from "../src/cdp/page.ts";
@@ -260,6 +260,27 @@ describe("the history that kitesurf.navigatedWithinDocument reports", () => {
     expect(report(h, "frameStep", "#a", 1)).toEqual([["#a", "#a"], 1]);
     expect(report(h, "pushState", "#b")).toEqual([["#a", "#a", "#b"], 2]);
     expect(report(h, "replaceState", "#c")).toEqual([["#a", "#a", "#c"], 2]);
+  });
+
+  it("tells a frame's isolate the length, once for each change", () => {
+    const h = installFor(page);
+    h.target.navigationHistoryScroll = new Map();
+    h.send("kitesurf.frameAttached", {
+      frameId: "child",
+      url: "https://child.test/",
+      ownerBackendNodeId: 7,
+    });
+    const queryDom = vi.fn(async () => ({}));
+    h.target.frames.get("child")!.pageScript = { queryDom } as never;
+    report(h, "pushState", "#a");
+    report(h, "replaceState", "#b");
+    report(h, "traverse", "", -1);
+    report(h, "traverse", "#b", 1);
+    report(h, "frameStep", "#b");
+    expect(queryDom.mock.calls).toEqual([
+      ["setHistoryLength", { length: 2 }],
+      ["setHistoryLength", { length: 3 }],
+    ]);
   });
 
   it("ignores a traversal to an entry with another URL, or to none", () => {

@@ -113,8 +113,8 @@ export interface HistoryEntryRecord {
   // The same entry of the page as the record before, whose state it shares: only a frame was
   // navigated between them.
   continues?: boolean;
-  // The URLs of the frames that were navigated, by their place in the document's markup. They
-  // are the ones the page gave them.
+  // Where the frames that were navigated are, by their place in the document's markup: the URL
+  // the page gave one, or the engine's key for a document that the frame's own script went to.
   frames?: Array<[index: number, url: string]>;
 }
 

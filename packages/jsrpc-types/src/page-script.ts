@@ -251,6 +251,9 @@ export interface IframeContentParams {
   // The doctype of the child's own parse input. The HTML snapshot in `html` drops it, so the
   // identifiers a document type needs arrive here; null when the document declares none.
   doctype?: IframeDoctype | null;
+  // Set when the frame's own script went to the document: the engine's key for it, which the
+  // page's history keeps instead of the URL. `adds` when the navigation adds a step.
+  ownNavigation?: { key: string; adds: boolean };
 }
 
 /** A leading doctype's identifiers, as a DocumentType reports them: absent ids are "". */
@@ -487,6 +490,9 @@ export interface UpstreamEvents {
   "kitesurf.frameDetached": { frameId: string };
   "kitesurf.frameLifecycle": { frameId: string; name: "DOMContentLoaded" | "load" };
   "kitesurf.frameNavigated": { frameId: string; url: string; sandbox?: string | null };
+  // The page's history moves a frame back to a document its own script went to.
+  // `key` is the ownNavigation.key that the engine gave for it.
+  "kitesurf.frameRestored": { frameId: string; key: string };
   "kitesurf.frameStoppedLoading": { frameId: string };
   "kitesurf.insertedScriptRan": { url: string; bytes: number; run: "baked" | "stale" | "boa" };
   // localStorage changes on a page with a seeded area, batched per microtask. The engine applies

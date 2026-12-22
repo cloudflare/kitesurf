@@ -262,9 +262,10 @@ export interface FrameState {
   pendingLoad: Promise<void> | null;
   delaysLoadEvent: boolean;
   readyState: "loading" | "interactive" | "complete";
-  // Set while the frame's document is one that the frame's own script went to: the origin of that
-  // script. Absent when the embedder chose the document.
-  startedBy?: { origin: string };
+  // Set while the frame's document is one that the frame's own script went to. `key` names it in
+  // the tab's history (session-history.ts); `adds`: the page has still to add a step for it.
+  startedBy?: { origin: string; key?: string; adds?: boolean; loading?: boolean };
+  historyLength?: number; // the history.length that the frame's isolate knows
   // The guard against a frame that keeps navigating itself, as TargetState has for the page.
   // Absent until the frame does.
   autoReloadUrl?: string | null;

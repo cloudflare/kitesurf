@@ -26,9 +26,43 @@ interface KeptEntry {
 // whole. An entry that is dropped takes its state with it.
 const kept = new WeakMap<NavigationHistoryEntry, KeptEntry>();
 
-// The URLs of the frames that the page had navigated at an entry, as the page reports them. Not
-// shared: entries that differ only in a frame share everything else.
+// Where the page's frames were at an entry, as the page reports it: URLs and keys of documents
+// below. Not shared: entries that differ only in a frame share everything else.
 const frameUrls = new WeakMap<NavigationHistoryEntry, NonNullable<HistoryEntryRecord["frames"]>>();
+
+// The documents that frames of a tab went to by their own script. The page has a key for each, to
+// bring the frame back to it, and not the URL, which can be another origin's.
+interface FrameDocument {
+  url: string;
+  origin: string; // of the script
+}
+const frameDocuments = new WeakMap<TargetState, Map<string, FrameDocument>>();
+
+// Twice the entries of a tab: each adds one document, and a location.replace can bring another.
+// A data URL can be as large as a file, and one that long is not worth its memory.
+const MAX_FRAME_DOCUMENTS = 100;
+const MAX_FRAME_DOCUMENT_URL_UNITS = 64 * 1024;
+
+// The key is random because the tab's next page could otherwise guess it, and send a frame of its
+// own there. Undefined when the document is not kept.
+export function keepFrameDocument(
+  target: TargetState,
+  document: FrameDocument,
+  key: string = crypto.randomUUID(),
+): string | undefined {
+  let documents = frameDocuments.get(target);
+  if (!documents) frameDocuments.set(target, (documents = new Map()));
+  documents.delete(key);
+  if (document.url.length > MAX_FRAME_DOCUMENT_URL_UNITS) return undefined;
+  documents.set(key, document);
+  const [oldest] = documents.keys();
+  if (oldest !== undefined && documents.size > MAX_FRAME_DOCUMENTS) documents.delete(oldest);
+  return key;
+}
+
+export function keptFrameDocument(target: TargetState, key: unknown): FrameDocument | undefined {
+  return typeof key === "string" ? frameDocuments.get(target)?.get(key) : undefined;
+}
 
 function keptFor(entry: NavigationHistoryEntry): KeptEntry {
   let own = kept.get(entry);

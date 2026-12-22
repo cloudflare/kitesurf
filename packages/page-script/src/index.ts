@@ -1185,13 +1185,13 @@ function warnIframeFailure(error: unknown, context: Record<string, unknown>): vo
   } catch {}
 }
 
-// The document each frame of the page is at: the one that loaded last, or the one that a history
-// move or location.replace is taking it to. Absent before the frame's first load.
+// The document each frame of the page is at, or that a history move or location.replace is taking
+// it to: its URL, or the engine's key for one that the frame's own script went to.
 const frameDocuments = new WeakMap<object, string>();
 const framesReplacing = new WeakSet<object>();
 
-// A frame that goes from one document to another adds a step to the history. An unsaid URL is
-// that of a document the frame's own script went to, which the page may not see.
+// A frame that goes from one document to another after its first adds a step to the history.
+// Nothing is known of a document that the engine names neither by URL nor by key.
 function noteFrameDocument(iframeEl: object, url: string): void {
   const replaces = framesReplacing.delete(iframeEl);
   if (!url) return;
@@ -1204,13 +1204,24 @@ function noteFrameDocument(iframeEl: object, url: string): void {
   ksInternals.enterFrameStep?.(iframeEl, from, url);
 }
 
-// Takes a frame to a document without adding a step, also when a redirect ends at another URL.
-// A step can name a frame that has left the page since.
+// Takes a frame to a document without adding a step, also when a redirect ends at another URL. A
+// step can name a frame that has left the page since. Only URLs have a colon, never keys.
 function replaceFrameDocument(iframeEl: object, url: string): void {
   if (Reflect.get(iframeEl, "isConnected") !== true) return;
   if (frameDocuments.has(iframeEl)) frameDocuments.set(iframeEl, url);
-  handleIframeSrcChange(iframeEl, url);
+  if (url.includes(":")) handleIframeSrcChange(iframeEl, url);
+  else restoreFrameDocument(iframeEl, url);
   framesReplacing.add(iframeEl);
+}
+
+// The engine loads the document and fires the iframe's load event, as when the frame's script
+// went there first. No URL is left for the page to read meanwhile.
+function restoreFrameDocument(iframeEl: object, key: string): void {
+  const frameId: unknown = Reflect.get(iframeEl, "__ks_iframeFrameId");
+  if (typeof frameId !== "string") return;
+  pendingDocumentLoads.delete(iframeEl);
+  installCrossOriginFacade(iframeEl, "");
+  sendUpstreamEvent({ event: "kitesurf.frameRestored", params: { frameId, key } });
 }
 
 function __makeFacadeLocation(iframeEl: object, url: string, contentWindow: object) {
@@ -5466,6 +5477,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       crossOrigin,
       sandbox,
       doctype,
+      ownNavigation,
     } = params ?? {};
     const iframeElement = state.resolveNodeId?.(ownerBackendNodeId);
     if (!iframeElement || String(iframeElement.tagName || "").toLowerCase() !== "iframe") {
@@ -5475,6 +5487,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       installCrossOriginFacade(iframeElement, typeof url === "string" ? url : "");
       (iframeElement as any).__ks_iframeFrameId = frameId;
       unregisterIframe(frameId);
+      if (ownNavigation) {
+        if (!ownNavigation.adds) framesReplacing.add(iframeElement);
+        noteFrameDocument(iframeElement, ownNavigation.key);
+      }
       fireIframeLoad(iframeElement);
       return { ok: true };
     }
@@ -6528,6 +6544,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       case "traverseHistory":
         return await queryDomTraverseHistory(queryArgs);
+      case "setHistoryLength":
+        ksInternals.setHistoryLength?.(Number(queryArgs.length));
+        return { ok: true } satisfies QueryDomResult<"setHistoryLength">;
       case "describeNode":
       case "resolveNode":
       case "getAttributes":

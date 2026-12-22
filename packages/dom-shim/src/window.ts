@@ -430,6 +430,11 @@ function buildWindow(document: DocumentImpl) {
   let entriesBefore = given?.before ?? 0;
   let entriesAfter = given?.after ?? 0;
 
+  ksInternals.setHistoryLength = (length) => {
+    entriesBefore = Math.min(length - 1, MAX_SESSION_HISTORY_ENTRIES - historySteps.length);
+    entriesAfter = 0;
+  };
+
   const stateOf = (entry: HistoryEntry): unknown => {
     if (entry.kept !== undefined) {
       entry.state = decodeHistoryState(entry.kept);
