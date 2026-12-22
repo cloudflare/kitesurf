@@ -5,8 +5,8 @@
 //! Iterator helpers, generator suspension records, and async generator states.
 
 mod helpers;
+mod methods;
 mod prelude;
-mod sequencing;
 pub(crate) mod slots;
 #[cfg(test)]
 mod async_tests;
@@ -214,20 +214,16 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let source_atom = vm.atoms.intern("__ks_set_function_source");
     let source_fn = vm.register_native(source_atom, native_set_function_source);
     vm.declare_global(source_atom, source_fn, true);
-    let mut prelude = String::with_capacity(
-        prelude::ITERATOR_PRELUDE_CORE.len() + sequencing::ITERATOR_PRELUDE_SEQUENCING.len() + 32,
-    );
-    prelude.push_str(if vm.proposals {
-        "var __ks_proposals = true;\n"
-    } else {
-        "var __ks_proposals = false;\n"
-    });
-    prelude.push_str(prelude::ITERATOR_PRELUDE_CORE);
-    prelude.push_str(sequencing::ITERATOR_PRELUDE_SEQUENCING);
-    let result = vm
-        .eval_source(&prelude, &mut host)
-        .expect("iterator prelude compiles");
     let proposals_atom = vm.atoms.intern("__ks_proposals");
+    let proposals = if vm.proposals {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    };
+    vm.declare_global(proposals_atom, proposals, true);
+    let result = vm
+        .eval_source(prelude::ITERATOR_PRELUDE, &mut host)
+        .expect("iterator prelude compiles");
     vm.remove_global(proposals_atom);
     vm.remove_global(mark_atom);
     vm.remove_global(slot_get_atom);
@@ -260,6 +256,7 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let try_get = prelude_entry(vm, &mut host, result, 6, "try get helper");
     let meta_fn = prelude_entry(vm, &mut host, result, 7, "meta helper");
     let async_from_sync_create = prelude_entry(vm, &mut host, result, 8, "async from sync create");
+    let shared = prelude_entry(vm, &mut host, result, 9, "values shared with the methods");
     let iterator_atom = vm.atoms.intern("Iterator");
     vm.declare_global(iterator_atom, iterator, true);
     let hidden = [
@@ -271,6 +268,7 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
         ("__ks_async_from_sync_proto", async_from_sync_proto),
         ("\0ks_async_from_sync_create", async_from_sync_create),
         ("__ks_try_get", try_get),
+        (helpers::SHARED_VALUES, shared),
     ];
     for (name, value) in hidden {
         let atom = vm.atoms.intern(name);
