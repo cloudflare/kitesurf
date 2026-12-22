@@ -95,8 +95,6 @@ export declare function ks_parse_typed_numeric_value(cssText: string): unknown;
 
 export declare function ks_counter_style_rule(css: string, field: string, value: string): unknown;
 
-export declare function ks_serialize_inline_style(css: string): string;
-
 export declare function ks_get_property_value(css: string, property: string): string;
 
 export declare function ks_canonicalize_page_selectors(prelude: string): string | undefined;

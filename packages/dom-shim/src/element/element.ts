@@ -7,7 +7,7 @@
 import type { KsAttributeNamespace } from "../../../core/pkg/kitesurf_core";
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
-import { makeStyleDeclaration, type StyleDeclarationBackend } from "../style-declaration.js";
+import type { StyleDeclaration } from "../style-declaration.js";
 import type { EventHandlerName } from "../event-handler-names.js";
 import type { AttrCls as AttrImpl, DOMTokenListCls, DocumentFragmentImpl } from "../collections.js";
 import {
@@ -37,7 +37,6 @@ import {
   getStickyShiftByAuthId,
   getClientRectsByAuthId,
   getOffsetMetricsByAuthId,
-  opts,
   pageUrl,
   activeElement,
   setActiveElement,
@@ -106,17 +105,13 @@ import {
   MAX_NODE_ANCESTOR_HOPS,
   GET_COMPUTED_STYLE_INTERNAL,
 } from "../constants.js";
+import { asciiLowercase, cssEscape, escapeHtmlText, camelToDash } from "../util/strings.js";
 import {
-  asciiLowercase,
-  cssEscape,
-  escapeHtmlText,
-  parseCssTextInto,
-  cssPropCamelToKebab,
-  cssPropToCamel,
-  serializeStyleData,
-  styleDeclKey,
-  camelToDash,
-} from "../util/strings.js";
+  exactAttributeValue,
+  forgetExactAttribute,
+  recordExactAttribute,
+} from "./exact-attributes.js";
+import { inlineStyleOf } from "./inline-style.js";
 import { validateAttrName, XML_NS, XMLNS_NS } from "../util/validation.js";
 import { normalizeScrollArgs } from "../util/scroll-args.js";
 import { bumpMutationSeq, markDamageNode } from "../mutations/seq.js";
@@ -162,9 +157,6 @@ import { ksInternals } from "../internals.js";
 
 const attributeStyleMaps = new WeakMap<object, StylePropertyMap>();
 const computedStyleMaps = new WeakMap<object, ReturnType<typeof makeComputedStyleMap>>();
-const inlineStyleResync = new WeakMap<object, (text: string | null) => void>();
-const inlineStyleProxies = new WeakMap<object, ReturnType<typeof makeStyleDeclaration>>();
-const longhandKeysCache = new Map<string, string[]>();
 // Cap non-empty `_attrFlatCache` retention across large DOMs without pinning detached wrappers.
 const ATTR_FLAT_CACHE_LIMIT = 512;
 const attrFlatCacheRing: (WeakRef<Element> | null)[] = new Array<WeakRef<Element> | null>(
@@ -323,60 +315,6 @@ function syncParsedAttributeNamespaces(
 const NO_ATTRIBUTES: string[] = [];
 Object.freeze(NO_ATTRIBUTES);
 
-// wasm receives UTF-8, so a lone UTF-16 surrogate in an attribute value reaches the
-// model as U+FFFD. Keep the exact string only for that rare case: reads return it and
-// an ID selector can tell a real U+FFFD from a surrogate that was replaced.
-const exactLoneSurrogateAttrs = new WeakMap<Element, Map<string, string>>();
-
-/** True when `value` contains a high surrogate without a low one, or a bare low surrogate. */
-export function hasLoneSurrogate(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = value.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        i++;
-        continue;
-      }
-      return true;
-    }
-    if (code >= 0xdc00 && code <= 0xdfff) return true;
-  }
-  return false;
-}
-
-// Records the exact value only while it has a lone surrogate; a normal write or a
-// removal clears the entry, so ordinary attributes never allocate.
-export function recordExactAttribute(el: Element, name: string, value: string): void {
-  const exact = exactLoneSurrogateAttrs.get(el);
-  if (!hasLoneSurrogate(value)) {
-    if (exact) {
-      exact.delete(name);
-      if (exact.size === 0) exactLoneSurrogateAttrs.delete(el);
-    }
-    return;
-  }
-  if (exact) {
-    exact.set(name, value);
-  } else {
-    const created = new Map<string, string>();
-    created.set(name, value);
-    exactLoneSurrogateAttrs.set(el, created);
-  }
-}
-
-export function forgetExactAttribute(el: Element, name: string): void {
-  const exact = exactLoneSurrogateAttrs.get(el);
-  if (!exact) return;
-  exact.delete(name);
-  if (exact.size === 0) exactLoneSurrogateAttrs.delete(el);
-}
-
-/** The exact value recorded for a lone-surrogate attribute, or undefined. */
-export function exactAttributeValue(el: Element, name: string): string | undefined {
-  return exactLoneSurrogateAttrs.get(el)?.get(name);
-}
-
 function getFormState(id: number) {
   let s = formState.get(id);
   if (!s) {
@@ -494,8 +432,6 @@ function flatTreeParentElement(el: Element): Element | null {
   const host: unknown = el.parentNode ? Reflect.get(el.parentNode, "host") : null;
   return host instanceof Element ? host : null;
 }
-
-const SVG_GEOMETRY_STYLE_PROPS = new Set(["cx", "cy", "r", "rx", "ry", "x", "y"]);
 
 const PSEUDO_CACHE_MAX = 1024;
 const pseudoElementCache = new Map<string, PseudoElementStub>();
@@ -1390,10 +1326,6 @@ class Element extends NodeBase implements Idl.Element {
     if (customAttributeHook) {
       customAttributeHook(this, finalName, oldValue, strValue, null);
     }
-    if (finalName === "style") {
-      const resync = inlineStyleResync.get(this);
-      if (resync) resync(strValue);
-    }
     if (finalName === "slot") {
       try {
         maybeScheduleSlotchange(dom.parentId(this._id));
@@ -1511,10 +1443,6 @@ class Element extends NodeBase implements Idl.Element {
         null,
         exposedNs,
       );
-    }
-    if (exposedName === "style") {
-      const resync = inlineStyleResync.get(this);
-      if (resync) resync(null);
     }
     if (
       isHtmlElement &&
@@ -2684,377 +2612,8 @@ class Element extends NodeBase implements Idl.Element {
   get currentCSSZoom() {
     return 1;
   }
-  // Cache the [SameObject] CSSStyleProperties proxy.
-  // https://drafts.csswg.org/cssom/#dom-elementcssinlinestyle-style
-  get style(): ReturnType<typeof makeStyleDeclaration> {
-    let st = inlineStyleProxies.get(this);
-    if (!st) {
-      const target = this;
-      const data: Record<string, string> = Object.create(null);
-
-      const canon =
-        opts && typeof opts.canonicalizeInlineStyle === "function"
-          ? opts.canonicalizeInlineStyle
-          : null;
-      const serializeCanon =
-        opts && typeof opts.serializeInlineStyle === "function" ? opts.serializeInlineStyle : null;
-      const getCanonValue =
-        opts && typeof opts.getInlinePropertyValue === "function"
-          ? opts.getInlinePropertyValue
-          : null;
-
-      const rawValues: Record<string, string> = Object.create(null);
-
-      const existing = target.getAttribute && target.getAttribute("style");
-      if (existing) parseCssTextInto(String(existing), data);
-      if (existing) parseCssTextInto(String(existing), rawValues);
-
-      let suspendFlush = false;
-      const shorthandValues: Record<string, string> = Object.create(null);
-      const parsedValues = new Map<
-        string,
-        {
-          value: string;
-          declarations: Array<{ name: string; value: string; important?: boolean }>;
-        }
-      >();
-      function recanonicalize() {
-        if (!canon) return;
-        for (const k of parsedValues.keys()) {
-          if (data[k] === undefined) parsedValues.delete(k);
-        }
-        const preKeys = Object.keys(data);
-        const preValues: Record<string, string> = {};
-        for (const k of preKeys) preValues[k] = String(data[k]);
-        for (const k of preKeys) delete data[k];
-
-        for (const k of preKeys) {
-          const rawVal = preValues[k];
-          if (rawVal == null || rawVal === "") continue;
-          if (SVG_GEOMETRY_STYLE_PROPS.has(k) && String(target.namespaceURI || "") === SVG_NS) {
-            data[k] = rawVal;
-            continue;
-          }
-          const dashName = cssPropCamelToKebab(k);
-          let parsed: Array<{ name: string; value: string; important?: boolean }>;
-          const cached = parsedValues.get(k);
-          if (cached?.value === rawVal) {
-            parsed = cached.declarations;
-          } else {
-            try {
-              parsed = canon(`${dashName}: ${rawVal}`);
-            } catch {
-              parsed = [];
-            }
-            if (!Array.isArray(parsed) || parsed.length === 0) {
-              delete shorthandValues[k];
-              delete rawValues[k];
-              parsedValues.delete(k);
-              continue;
-            }
-            parsedValues.set(k, { value: rawVal, declarations: parsed });
-          }
-          for (const decl of parsed) {
-            if (!decl || typeof decl.name !== "string") continue;
-            const longKey = cssPropToCamel(decl.name);
-            data[longKey] = decl.important ? `${decl.value} !important` : decl.value;
-          }
-          const isLonghandWrite = parsed.length === 1 && cssPropToCamel(parsed[0].name) === k;
-          if (isLonghandWrite) {
-            delete shorthandValues[k];
-          } else {
-            shorthandValues[k] = rawVal;
-          }
-        }
-      }
-      const serializeBlock = (): string => {
-        const raw = serializeStyleData(data);
-        if (!serializeCanon || !raw) return raw;
-        try {
-          const canon = serializeCanon(raw);
-          return canon || raw;
-        } catch {
-          return raw;
-        }
-      };
-      const closeRawValue = (v: string): string => {
-        const closers: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
-        const stack: string[] = [];
-        let quote: string | null = null;
-        let comment = false;
-        for (let i = 0; i < v.length; i++) {
-          const c = v[i];
-          if (comment) {
-            if (c === "*" && v[i + 1] === "/") {
-              comment = false;
-              i++;
-            }
-            continue;
-          }
-          if (quote) {
-            if (c === "\\") i++;
-            else if (c === quote) quote = null;
-            continue;
-          }
-          if (c === "\\") i++;
-          else if (c === '"' || c === "'") quote = c;
-          else if (c === "/" && v[i + 1] === "*") {
-            comment = true;
-            i++;
-          } else if (closers[c]) stack.push(closers[c]);
-          else if (c === stack[stack.length - 1]) stack.pop();
-        }
-        let out = v;
-        if (comment) out += "*/";
-        if (quote) out += quote;
-        while (stack.length) out += stack.pop();
-        return out;
-      };
-      const serializeRawAttr = (): string => {
-        const parts: string[] = [];
-        for (const k of Object.keys(rawValues)) {
-          const dashName = cssPropCamelToKebab(k);
-          parts.push(dashName + ": " + closeRawValue(rawValues[k]) + ";");
-        }
-        return parts.join(" ");
-      };
-      let flushing = false;
-      const flush = () => {
-        if (suspendFlush) return;
-        recanonicalize();
-        const raw = serializeRawAttr();
-        flushing = true;
-        try {
-          target.setAttribute("style", raw || serializeBlock());
-        } finally {
-          flushing = false;
-        }
-      };
-      inlineStyleResync.set(target, (text: string | null) => {
-        if (flushing) return;
-        for (const k of Object.keys(data)) delete data[k];
-        for (const k of Object.keys(rawValues)) delete rawValues[k];
-        for (const k of Object.keys(shorthandValues)) delete shorthandValues[k];
-        if (text) {
-          parseCssTextInto(text, data);
-          parseCssTextInto(text, rawValues);
-        }
-      });
-      const expandCoveringRawKeys = (removedKey: string) => {
-        if (!canon) {
-          for (const k of Object.keys(rawValues)) delete rawValues[k];
-          for (const k of Object.keys(data)) rawValues[k] = String(data[k]);
-          return;
-        }
-        const removedDash = cssPropCamelToKebab(removedKey);
-        for (const k of Object.keys(rawValues)) {
-          if (k === removedKey) continue;
-          const dashName = cssPropCamelToKebab(k);
-          let parsed: Array<{ name: string; value: string; important?: boolean }>;
-          try {
-            parsed = canon(`${dashName}: ${rawValues[k]}`) || [];
-          } catch {
-            parsed = [];
-          }
-          if (parsed.length <= 1) continue;
-          if (!parsed.some((d) => d && d.name === removedDash)) continue;
-          const entries = Object.entries(rawValues);
-          for (const kk of Object.keys(rawValues)) delete rawValues[kk];
-          for (const [kk, vv] of entries) {
-            if (kk !== k) {
-              rawValues[kk] = vv;
-              continue;
-            }
-            for (const d of parsed) {
-              if (!d || typeof d.name !== "string" || d.name === removedDash) continue;
-              const camel = cssPropToCamel(d.name);
-              const dv = data[camel];
-              rawValues[camel] =
-                dv !== undefined ? String(dv) : d.important ? `${d.value} !important` : d.value;
-            }
-          }
-        }
-      };
-      const dropRawKey = (key: string, hadInData: boolean) => {
-        const hadRaw = rawValues[key] !== undefined;
-        if (hadRaw) delete rawValues[key];
-        if (!hadInData && !hadRaw) return;
-        expandCoveringRawKeys(key);
-      };
-      const longhandKeysOf = (key: string): string[] => {
-        if (!canon || key.startsWith("--")) return [];
-        let keys = longhandKeysCache.get(key);
-        if (keys) return keys;
-        let parsed: Array<{ name: string }>;
-        try {
-          parsed = canon(`${cssPropCamelToKebab(key)}: inherit`) || [];
-        } catch {
-          parsed = [];
-        }
-        keys = [];
-        for (const d of parsed) {
-          if (d && typeof d.name === "string") keys.push(cssPropToCamel(d.name));
-        }
-        longhandKeysCache.set(key, keys);
-        return keys;
-      };
-      const removeKey = (key: string) => {
-        const had = data[key] !== undefined;
-        delete data[key];
-        delete shorthandValues[key];
-        dropRawKey(key, had);
-        let touched = had;
-        for (const lh of longhandKeysOf(key)) {
-          if (lh === key || data[lh] === undefined) continue;
-          delete data[lh];
-          dropRawKey(lh, true);
-          touched = true;
-        }
-        if (!touched) return;
-        for (const s of Object.keys(shorthandValues)) {
-          if (longhandKeysOf(s).some((lh) => data[lh] === undefined)) delete shorthandValues[s];
-        }
-      };
-      const setRawKey = (key: string, v: string) => {
-        delete rawValues[key];
-        rawValues[key] = v;
-      };
-      const writeWithRestore = (key: string, v: string) => {
-        const prevData = data[key];
-        const prevRaw = rawValues[key];
-        data[key] = v;
-        setRawKey(key, v);
-        flush();
-        if (prevData === undefined) return;
-        const dropped =
-          data[key] === undefined &&
-          rawValues[key] === undefined &&
-          shorthandValues[key] === undefined;
-        if (!dropped) return;
-        data[key] = prevData;
-        if (prevRaw !== undefined) setRawKey(key, prevRaw);
-        flush();
-      };
-
-      // getPropertyValue and the property reads share this: the declared
-      // value without !important, else Stylo's shorthand assembly, else the
-      // authored shorthand text.
-      const readProperty = (key: string, dashName: string): string => {
-        if (data[key] != null) return String(data[key]).replace(/\s*!important\s*$/i, "");
-        if (getCanonValue) {
-          const raw = serializeStyleData(data);
-          if (raw) {
-            try {
-              const v = getCanonValue(raw, dashName);
-              if (v) return v;
-            } catch {
-              /* fall through */
-            }
-          }
-        }
-        if (shorthandValues[key] != null) return shorthandValues[key];
-        return "";
-      };
-      const setCssText = (text: unknown) => {
-        suspendFlush = true;
-        for (const k of Object.keys(data)) delete data[k];
-        for (const k of Object.keys(rawValues)) delete rawValues[k];
-        parseCssTextInto(String(text == null ? "" : text), data);
-        parseCssTextInto(String(text == null ? "" : text), rawValues);
-        suspendFlush = false;
-        flush();
-      };
-      // [LegacyNullToEmptyString]: an empty value removes the property.
-      const writeProperty = (key: string, value: unknown) => {
-        const v = value == null ? "" : String(value);
-        if (v === "") {
-          removeKey(key);
-          flush();
-        } else {
-          writeWithRestore(key, v);
-        }
-      };
-      const backend: StyleDeclarationBackend = {
-        cssText: serializeBlock,
-        setCssText,
-        length: () => Object.keys(data).length,
-        item(index) {
-          const key = Object.keys(data)[index];
-          return key === undefined ? "" : cssPropCamelToKebab(key);
-        },
-        getPropertyValue(name) {
-          const dashName = String(name);
-          return readProperty(cssPropToCamel(dashName), dashName);
-        },
-        getPropertyPriority(name) {
-          const v = data[cssPropToCamel(String(name))];
-          return v != null && /!important\s*$/i.test(String(v)) ? "important" : "";
-        },
-        setProperty(name, value) {
-          writeProperty(cssPropToCamel(String(name)), value);
-        },
-        removeProperty(name) {
-          const key = cssPropToCamel(String(name));
-          const prev =
-            data[key] != null
-              ? String(data[key])
-              : shorthandValues[key] != null
-                ? shorthandValues[key]
-                : "";
-          removeKey(key);
-          flush();
-          return prev;
-        },
-        parentRule: () => null,
-        *names() {
-          for (const key of Object.keys(data)) yield cssPropCamelToKebab(key);
-        },
-      };
-
-      // The CSS properties, camelCase or kebab-case.
-      st = makeStyleDeclaration(backend, {
-        get(_t, prop) {
-          const key = styleDeclKey(prop);
-          if (typeof key !== "string") return "";
-          return readProperty(key, cssPropCamelToKebab(key));
-        },
-        set(_t, prop, value) {
-          const key = styleDeclKey(prop);
-          if (typeof key !== "string") return false;
-          writeProperty(key, value);
-          return true;
-        },
-        has(_t, prop) {
-          const key = styleDeclKey(prop);
-          if (typeof key !== "string") return false;
-          if (key.startsWith("--") || /^(?:webkit|moz|ms|o)-/.test(String(prop))) return false;
-          if (key in data) return true;
-          if (typeof prop === "string" && !prop.includes("-") && /^(?:moz|ms|o)[A-Z]/.test(prop)) {
-            return false;
-          }
-          return longhandKeysOf(key).length > 0;
-        },
-        deleteProperty(_t, prop) {
-          const key = styleDeclKey(prop);
-          if (typeof key !== "string") return Reflect.deleteProperty(_t, prop);
-          const had = key in data;
-          delete data[key];
-          if (had) {
-            dropRawKey(key, true);
-            flush();
-          }
-          return true;
-        },
-        // The declared properties stay the declaration's own keys.
-        ownKeys: () => Object.keys(data),
-        getOwnPropertyDescriptor(_t, prop) {
-          if (typeof prop !== "string" || !(prop in data)) return undefined;
-          return { value: data[prop], writable: true, enumerable: true, configurable: true };
-        },
-      });
-      inlineStyleProxies.set(this, st);
-    }
-    return st;
+  get style(): StyleDeclaration {
+    return inlineStyleOf(this);
   }
   get attributeStyleMap(): StylePropertyMap {
     let map = attributeStyleMaps.get(this);
@@ -3335,12 +2894,6 @@ const elementAttributes = {
   remove: Element.prototype.removeAttribute,
 };
 
-// The declaration that a node's `style` gave out keeps what it parsed. A parsed node, which writes
-// its attributes itself, has to report a change.
-function syncInlineStyle(target: object, text: string | null): void {
-  inlineStyleResync.get(target)?.(text);
-}
-
 export {
   Element,
   assertXmlFragment,
@@ -3348,5 +2901,4 @@ export {
   isXmlDocument,
   renderedTextFragmentNodes,
   resolveXmlFragmentNamespaces,
-  syncInlineStyle,
 };

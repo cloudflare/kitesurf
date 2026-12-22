@@ -158,7 +158,6 @@ export interface BuildDocumentOpts {
   parseTypedStyleValue?: (property: string, cssText: string) => unknown;
   parseTypedNumericValue?: (cssText: string) => unknown;
   parseCounterStyleRule?: (css: string, field: string, value: string) => unknown;
-  serializeInlineStyle?: (css: string) => string;
   getInlinePropertyValue?: (cssText: string, property: string) => string;
   createRuleStyleDeclaration?: (
     context: "style" | "keyframe" | "font-face" | "page",
@@ -491,7 +490,7 @@ export function nodePeek(nodeId: number): NodeBase | null {
   return nodePeekFn ? nodePeekFn(nodeId) : null;
 }
 
-type MakeNodeList = <T extends NodeBase>(getList: () => T[], childrenOf?: number) => NodeListCls<T>;
+type MakeNodeList = <T extends NodeBase>(source: number | (() => T[])) => NodeListCls<T>;
 type MakeHtmlCollection = {
   (
     getList: () => Element[],
@@ -548,10 +547,9 @@ export function setMakeNamedNodeMap(fn: MakeNamedNodeMap): void {
   makeNamedNodeMapFn = fn;
 }
 export function makeNodeList<T extends NodeBase = NodeBase>(
-  getList: () => T[],
-  childrenOf?: number,
+  source: number | (() => T[]),
 ): NodeListCls<T> {
-  return makeNodeListFn!(getList, childrenOf);
+  return makeNodeListFn!(source);
 }
 export function makeHtmlCollection(
   getList: () => Element[],

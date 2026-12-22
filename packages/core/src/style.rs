@@ -5,6 +5,7 @@
 //! CSS for the page's JavaScript style APIs, computed styles, and CSS animations.
 
 pub(crate) mod cssom;
+mod inline_style;
 pub(crate) mod transitions;
 pub(crate) mod waapi;
 pub(crate) mod computed;

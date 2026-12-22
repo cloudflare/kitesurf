@@ -76,7 +76,7 @@ import {
   attributesCache,
   childrenCache,
   nodeListCache,
-  nodeListGetters,
+  nodeListSources,
   parsedHandle,
   parsedHandleExactNames,
   parsedHandleXml,
@@ -403,13 +403,7 @@ function wrapperFrom(id: number, forward: boolean): NodeBase | null {
 function ownChildNodes(node: NodeBase): NodeListCls<NodeBase> {
   const cached = nodeListCache.get(node);
   if (cached) return cached;
-  const id = node._id;
-  const list = makeNodeList(() => {
-    const ids = Array.from(dom.childIds(id));
-    return ids
-      .map((cid) => cache.get(cid) || nodeFor(cid))
-      .filter((n): n is NodeBase => n !== null);
-  }, id);
+  const list = makeNodeList(node._id);
   nodeListCache.set(node, list);
   return list;
 }
@@ -420,8 +414,7 @@ function ownChildArray(parent: NodeBase | DetachedDocument): ArrayLike<NodeBase>
     return childArray(parent);
   }
   const list = ownChildNodes(parent);
-  const get = nodeListGetters.get(list);
-  return get ? get() : list;
+  return nodeListSources.get(list)?.items() ?? list;
 }
 
 function edgeChild(node: NodeBase, edge: "first" | "last"): NodeBase | null {

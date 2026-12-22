@@ -937,7 +937,7 @@ fn page_property_allowed(id: NonCustomPropertyId) -> bool {
     id.unaliased() != NonCustomPropertyId::from(LonghandId::Transform)
 }
 
-fn property_allowed_in_rule(rule_type: CssRuleType, id: &PropertyId) -> bool {
+pub(super) fn property_allowed_in_rule(rule_type: CssRuleType, id: &PropertyId) -> bool {
     if rule_type != CssRuleType::Page {
         return true;
     }
@@ -957,7 +957,7 @@ fn strip_disallowed_page_declarations(
     }
 }
 
-fn parser_context(url_data: &UrlExtraData, rule_type: CssRuleType) -> ParserContext<'_> {
+pub(super) fn parser_context(url_data: &UrlExtraData, rule_type: CssRuleType) -> ParserContext<'_> {
     ParserContext::new(
         Origin::Author,
         url_data,
@@ -976,6 +976,50 @@ fn parse_font_face_descriptors(css: &str, url_data: &UrlExtraData) -> Descriptor
     let mut parser = Parser::new(css);
     let location = parser.current_source_location();
     parse_font_face_block(&context, &mut parser, location).descriptors
+}
+
+/// `block` with `value` for the property `id`, or nothing if that is invalid or changes nothing.
+/// CSSOM parses the one value, so an `!important` in it is an error.
+pub(super) fn with_property(
+    block: &PropertyDeclarationBlock,
+    id: PropertyId,
+    value: &str,
+    importance: Importance,
+    url_data: &UrlExtraData,
+    rule_type: CssRuleType,
+) -> Option<PropertyDeclarationBlock> {
+    let mut declarations = SourcePropertyDeclaration::default();
+    parse_one_declaration_into(
+        &mut declarations,
+        id,
+        value,
+        Origin::Author,
+        url_data,
+        None,
+        ParsingMode::DEFAULT,
+        QuirksMode::NoQuirks,
+        rule_type,
+    )
+    .ok()?;
+    let mut updates = SourcePropertyDeclarationUpdate::default();
+    if !block.prepare_for_update(&declarations, importance, &mut updates) {
+        return None;
+    }
+    let mut changed = block.clone();
+    changed.update(declarations.drain(), importance, &mut updates);
+    Some(changed)
+}
+
+/// `block` without the property `id`, or nothing if it is not there. A caller that gets nothing has
+/// no change to announce.
+pub(super) fn without_property(
+    block: &PropertyDeclarationBlock,
+    id: &PropertyId,
+) -> Option<PropertyDeclarationBlock> {
+    let first = block.first_declaration_to_remove(id)?;
+    let mut changed = block.clone();
+    changed.remove_property(id, first);
+    Some(changed)
 }
 
 impl RuleStyleDeclarationStore {
@@ -1190,27 +1234,12 @@ impl RuleStyleDeclarationStore {
                 let Some(id) = Self::property_id(&self.url_data, *rule_type, name) else {
                     return false;
                 };
-                let mut declarations = SourcePropertyDeclaration::default();
-                if parse_one_declaration_into(
-                    &mut declarations,
-                    id,
-                    value,
-                    Origin::Author,
-                    &self.url_data,
-                    None,
-                    ParsingMode::DEFAULT,
-                    QuirksMode::NoQuirks,
-                    *rule_type,
-                )
-                .is_err()
-                {
+                let url_data = &self.url_data;
+                let changed = with_property(block, id, value, importance, url_data, *rule_type);
+                let Some(changed) = changed else {
                     return false;
-                }
-                let mut updates = SourcePropertyDeclarationUpdate::default();
-                if !block.prepare_for_update(&declarations, importance, &mut updates) {
-                    return false;
-                }
-                block.update(declarations.drain(), importance, &mut updates);
+                };
+                *block = changed;
                 true
             }
             RuleStyleBacking::FontFace(descriptors) => {
@@ -1280,8 +1309,8 @@ impl RuleStyleDeclarationStore {
                 let Some(id) = Self::property_id(&self.url_data, *rule_type, name) else {
                     return String::new();
                 };
-                if let Some(first) = block.first_declaration_to_remove(&id) {
-                    block.remove_property(&id, first);
+                if let Some(changed) = without_property(block, &id) {
+                    *block = changed;
                     removed = true;
                 }
             }
@@ -1364,29 +1393,6 @@ pub fn ks_parse_typed_numeric_value(css_text: &str) -> Result<JsValue, JsError> 
     .map_err(|_| JsError::new("typed numeric value parsing panicked"))?
     .map_err(|error| JsError::new(&error))?;
     serde_wasm_bindgen::to_value(&parsed).map_err(|error| JsError::new(&error.to_string()))
-}
-
-#[wasm_bindgen]
-pub fn ks_serialize_inline_style(css: &str) -> String {
-    let url_data = match url::Url::parse("about:kitesurf-inline-style") {
-        Ok(u) => UrlExtraData::from(u),
-        Err(_) => return String::new(),
-    };
-    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        let block = parse_style_attribute(
-            css,
-            &url_data,
-            None,
-            QuirksMode::NoQuirks,
-            CssRuleType::Style,
-        );
-        let mut out = String::new();
-        if block.to_css(&mut out).is_err() {
-            return String::new();
-        }
-        out
-    }));
-    result.unwrap_or_default()
 }
 
 #[wasm_bindgen]

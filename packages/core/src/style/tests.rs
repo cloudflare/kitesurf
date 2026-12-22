@@ -20,6 +20,7 @@ mod flat_tree_style;
 mod font_family_parse;
 mod focus_pseudoclass;
 mod has_invalidation;
+mod inline_style_writes;
 mod insertion_invalidation;
 mod lazy_css_parse;
 mod link_style_sharing;

@@ -20,8 +20,9 @@ const idlEventHandlerNames = ALL_EVENT_HANDLERS;
 const idlHandlerSym = Symbol.for("kitesurf.idlEventHandlers");
 
 type HandlerWrapper = (this: HandlerSlotOwner, event: unknown) => unknown;
-type HandlerSlot = { fn: Function; wrapper: HandlerWrapper };
-type HandlerSlots = Record<string, HandlerSlot | undefined>;
+// Null is for a type whose handler the page took away. The content attribute must not bring one
+// back for it, as it does for a type that is not here.
+type HandlerSlots = Record<string, Function | null>;
 type HandlerSlotOwner = { [idlHandlerSym]?: HandlerSlots };
 type HandlerReceiver = HandlerSlotOwner & {
   nodeType: number;
@@ -92,6 +93,8 @@ setContentAttrHydrator((rawTarget: unknown, type: string) => {
     } catch {}
   }
   if (!isContentAttrTarget(target)) return;
+  const slots = target[idlHandlerSym];
+  if (slots && type in slots) return;
   let done = hydratedAttrHandlers.get(target);
   if (done && done.has(type)) return;
   if (!done) {
@@ -99,8 +102,6 @@ setContentAttrHydrator((rawTarget: unknown, type: string) => {
     hydratedAttrHandlers.set(target, done);
   }
   done.add(type);
-  const slots = target[idlHandlerSym];
-  if (slots && slots[type]) return;
   let val: unknown = null;
   try {
     val = target.getAttribute(propName);
@@ -213,6 +214,12 @@ function installIdlHandlersOn(
   for (const propName of names) {
     const eventType = propName.slice(2);
     const lenient = LEGACY_LENIENT_THIS.has(propName);
+    // The one listener of all elements for this type. What it calls is in the slots of the element,
+    // so a page that sets a handler on each row of a list makes no function per row.
+    const callHandler: HandlerWrapper = function (event) {
+      const fn = this[idlHandlerSym]?.[eventType];
+      return fn ? fn.call(this, event) : undefined;
+    };
     const getter = nameHandlerAccessor(function (this: unknown) {
       if (!handlerReceiverOk(this)) {
         if (lenient) return undefined;
@@ -221,18 +228,15 @@ function installIdlHandlersOn(
       if (isWindowForwardedReceiver(this, propName)) {
         return windowHandlerValue(propName);
       }
-      const slots = this[idlHandlerSym];
-      if (!slots) return null;
-      const entry = slots[eventType];
-      return entry ? entry.fn : null;
+      return this[idlHandlerSym]?.[eventType] ?? null;
     }, "get " + propName);
     const setter = nameHandlerAccessor(function (this: unknown, value: unknown) {
       if (!handlerReceiverOk(this)) {
         if (lenient) return;
         throw new TypeError("Illegal invocation");
       }
-      markHandlerExplicitlySet(this, eventType);
       if (isWindowForwardedReceiver(this, propName)) {
+        markHandlerExplicitlySet(this, eventType);
         forwardHandlerToWindow(propName, value);
         return;
       }
@@ -246,20 +250,9 @@ function installIdlHandlersOn(
           writable: false,
         });
       }
-      const prev = slots[eventType];
-      if (prev) {
-        this.removeEventListener?.(eventType, prev.wrapper, false);
-        delete slots[eventType];
-      }
-      if (typeof value !== "function") return;
-      const wrapper: HandlerWrapper = function (event) {
-        const slot = (this[idlHandlerSym] || {})[eventType];
-        const fn = slot && slot.fn;
-        if (typeof fn !== "function") return undefined;
-        return fn.call(this, event);
-      };
-      slots[eventType] = { fn: value, wrapper };
-      this.addEventListener?.(eventType, wrapper, false);
+      if (slots[eventType]) this.removeEventListener?.(eventType, callHandler, false);
+      slots[eventType] = typeof value === "function" ? value : null;
+      if (slots[eventType]) this.addEventListener?.(eventType, callHandler, false);
     }, "set " + propName);
     descs[propName] = {
       configurable: true,

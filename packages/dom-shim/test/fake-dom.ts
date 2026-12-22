@@ -27,6 +27,46 @@ interface FakeNode {
 export const BODY_ID = 2;
 export const FIRST_ID = 3;
 
+// What the fake core knows of CSS, with the bits of the rules that have a name. A value with a "["
+// is invalid, and what shorthands do is for the tests of the core.
+const STYLE_NAMES: Record<string, number> = {
+  color: 1,
+  float: 1,
+  height: 1,
+  left: 1,
+  "margin-top": 3,
+  size: 2,
+  src: 4,
+  top: 1,
+  transform: 1,
+  "-webkit-transform": 1,
+  width: 1,
+};
+const IMPORTANT = /\s*!important$/;
+type Declarations = Map<string, { value: string; important: boolean }>;
+
+const isValidDeclaration = (name: string, value: string): boolean =>
+  (name.startsWith("--") || (STYLE_NAMES[name] & 1) === 1) && value !== "" && !value.includes("[");
+
+function parseDeclarations(cssText: string): Declarations {
+  const found: Declarations = new Map();
+  for (const declaration of cssText.split(";")) {
+    const colon = declaration.indexOf(":");
+    const name = declaration.slice(0, colon).trim();
+    const text = declaration.slice(colon + 1).trim();
+    const important = IMPORTANT.test(text);
+    const value = text.replace(IMPORTANT, "");
+    if (colon > 0 && isValidDeclaration(name, value)) found.set(name, { value, important });
+  }
+  return found;
+}
+
+const serializeDeclarations = (declarations: Declarations): string =>
+  Array.from(
+    declarations,
+    ([name, { value, important }]) => `${name}: ${value}${important ? " !important" : ""};`,
+  ).join(" ");
+
 // A wasm DOM of well-formed tags and text, which drops a leading doctype. Like the core, each
 // document counts its ids from zero, so nodes of two documents have equal ids.
 export class FakeDom {
@@ -108,6 +148,54 @@ export class FakeDom {
     const at = this.attributeIndex(id, name);
     if (at >= 0) this.nodes[id].attributes.splice(at, 2);
     return at >= 0;
+  }
+  styleNameKinds(name: string): number {
+    return STYLE_NAMES[name] ?? 0;
+  }
+  private declarations(id: number): Declarations {
+    const at = this.attributeIndex(id, "style");
+    return parseDeclarations(at < 0 ? "" : this.nodes[id].attributes[at + 1]);
+  }
+  private storeDeclarations(id: number, declarations: Declarations): boolean {
+    const text = serializeDeclarations(declarations);
+    const at = this.attributeIndex(id, "style");
+    if (at < 0) this.nodes[id].attributes.push("style", text);
+    else this.nodes[id].attributes[at + 1] = text;
+    return true;
+  }
+  inlineStyleText(id: number): string {
+    return serializeDeclarations(this.declarations(id));
+  }
+  inlineStyleLength(id: number): number {
+    return this.declarations(id).size;
+  }
+  inlineStyleItem(id: number, index: number): string {
+    return Array.from(this.declarations(id).keys())[index] ?? "";
+  }
+  inlineStyleValue(id: number, name: string): string {
+    return this.declarations(id).get(name)?.value ?? "";
+  }
+  inlineStyleIsImportant(id: number, name: string): boolean {
+    return this.declarations(id).get(name)?.important ?? false;
+  }
+  setInlineStyleProperty(id: number, name: string, value: string, important: boolean): boolean {
+    const declarations = this.declarations(id);
+    const old = declarations.get(name);
+    const isSame = old?.value === value && old.important === important;
+    if (isSame || !isValidDeclaration(name, value)) return false;
+    declarations.set(name, { value, important });
+    return this.storeDeclarations(id, declarations);
+  }
+  removeInlineStyleProperty(id: number, name: string): string | undefined {
+    const declarations = this.declarations(id);
+    const old = declarations.get(name);
+    if (!old) return undefined;
+    declarations.delete(name);
+    this.storeDeclarations(id, declarations);
+    return old.value;
+  }
+  setInlineStyleText(id: number, text: string): boolean {
+    return this.storeDeclarations(id, parseDeclarations(text));
   }
   textContent(id: number): string {
     const node = this.nodes[id];

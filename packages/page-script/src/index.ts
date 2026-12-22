@@ -457,7 +457,6 @@ import {
   ks_parse_typed_numeric_value,
   ks_parse_typed_style_value,
   ks_parse_stylesheet_structured,
-  ks_serialize_inline_style,
   ks_get_property_value,
   ks_canonicalize_page_selectors,
   ks_encoding_name,
@@ -4283,13 +4282,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             return ks_counter_style_rule(css, field, value);
           } catch {
             return null;
-          }
-        },
-        serializeInlineStyle: (css: string) => {
-          try {
-            return ks_serialize_inline_style(css);
-          } catch {
-            return "";
           }
         },
         getInlinePropertyValue: (css: string, property: string) => {

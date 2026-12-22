@@ -136,42 +136,33 @@ export function noteAdoptedListeners(node: object, nodeId: number): void {
   if (byType && hasActivationListener(byType)) activationListenerIds.add(nodeId);
 }
 
-export function listenersFor(
-  key: EventTargetKey,
-  type: string,
-  create: boolean,
-): ListenerEntry[] | null {
+export function listenersFor(key: EventTargetKey, type: string): ListenerEntry[] | null {
   if (typeof key === "number") {
-    const wrapper = liveWrapper(key) ?? (create ? nodeFor(key) : undefined);
-    if (!wrapper) return null;
-    return listenersIn(targetListeners, wrapper, type, create);
+    const wrapper = liveWrapper(key);
+    return (wrapper && targetListeners.get(wrapper)?.get(type)) ?? null;
   }
-  if (isObjectKey(key)) return listenersIn(targetListeners, key, type, create);
-  return listenersIn(listenerRegistry, key, type, create);
+  const byType = isObjectKey(key) ? targetListeners.get(key) : listenerRegistry.get(key);
+  return byType?.get(type) ?? null;
 }
 
-function listenersIn<K>(
-  registry: {
-    get(k: K): Map<string, ListenerEntry[]> | undefined;
-    set(k: K, v: Map<string, ListenerEntry[]>): unknown;
-  },
-  key: K,
-  type: string,
-  create: boolean,
-): ListenerEntry[] | null {
-  let byType = registry.get(key);
+// Most elements with a listener have one for a type. An array that is made with it has room for one
+// entry, where the first push to an empty array makes room for 17.
+function storeListener(key: EventTargetKey, type: string, entry: ListenerEntry): void {
+  const list = listenersFor(key, type);
+  if (list) {
+    list.push(entry);
+    return;
+  }
+  const target = typeof key === "number" ? nodeFor(key) : key;
+  if (target === null) return;
+  const isObject = isObjectKey(target);
+  let byType = isObject ? targetListeners.get(target) : listenerRegistry.get(target);
   if (!byType) {
-    if (!create) return null;
     byType = new Map();
-    registry.set(key, byType);
+    if (isObject) targetListeners.set(target, byType);
+    else listenerRegistry.set(target, byType);
   }
-  let list = byType.get(type);
-  if (!list) {
-    if (!create) return null;
-    list = [];
-    byType.set(type, list);
-  }
-  return list;
+  byType.set(type, [entry]);
 }
 
 export interface NormalizedListenerOptions {
@@ -248,8 +239,7 @@ export function addListener(
   if (!listenerOptionsHadPassive(options)) {
     passive = defaultPassiveFor(key, type);
   }
-  const list = listenersFor(key, type, true)!;
-  for (const entry of list) {
+  for (const entry of listenersFor(key, type) ?? []) {
     if (entry.listener === listener && entry.capture === opts.capture) return;
   }
   const entry: ListenerEntry = {
@@ -264,7 +254,7 @@ export function addListener(
     signal.addEventListener("abort", onAbort, { once: true });
     entry.detachAbort = () => signal.removeEventListener("abort", onAbort);
   }
-  list.push(entry);
+  storeListener(key, type, entry);
   if (typeof key === "number" && ACTIVATION_EVENT_TYPES.has(type)) activationListenerIds.add(key);
   noteListenerType(type);
 }
@@ -311,7 +301,7 @@ export function removeListener(
       capture = !!options;
     }
   }
-  const list = listenersFor(key, type, false);
+  const list = listenersFor(key, type);
   if (!list) return;
   for (let i = 0; i < list.length; i++) {
     const e = list[i];
@@ -799,7 +789,7 @@ function dispatchOnKeyInnerUnsafe(
     if (state.stopPropagation) break;
     const entry = path[i];
     state.eventPhase = entry.target === entry.key ? 2 : 1;
-    const list = listenersFor(entry.key, metadata.type, false);
+    const list = listenersFor(entry.key, metadata.type);
     if (!list || list.length === 0) continue;
     if (!applyRetargeting(event, entry, targetKey, origRelatedId)) continue;
     invokeEntryListeners(entry, list, event, state, true);
@@ -812,7 +802,7 @@ function dispatchOnKeyInnerUnsafe(
     const isAtTarget = entry.target === entry.key;
     if (!isAtTarget && !metadata.bubbles) continue;
     state.eventPhase = isAtTarget ? 2 : 3;
-    const list = listenersFor(entry.key, metadata.type, false);
+    const list = listenersFor(entry.key, metadata.type);
     if (!list || list.length === 0) continue;
     if (!applyRetargeting(event, entry, targetKey, origRelatedId)) continue;
     invokeEntryListeners(entry, list, event, state, false);

@@ -14,6 +14,7 @@ pub mod counters;
 mod css_compat;
 pub mod element;
 pub mod flat_tree;
+mod inline_style;
 pub mod parse;
 mod linked_rules;
 mod presentational_hints;
@@ -1313,6 +1314,13 @@ impl Document {
         }
     }
 
+    /// Return the base that URLs in the document's own declarations are relative to. A declaration
+    /// that a script writes needs it too.
+    #[inline]
+    pub fn url_extra_data(&self) -> &UrlExtraData {
+        &self.url_extra_data
+    }
+
     /// Return the shared Stylo lock.
     #[inline]
     pub fn shared_lock(&self) -> &SharedRwLock {
@@ -2264,6 +2272,30 @@ impl Document {
             || (is_placeholder && self.is_html_tag(node, "textarea"))
     }
 
+    /// Whether no style can depend on such an attribute. A restyle would look at all siblings of
+    /// the field and of everything around it, and find nothing.
+    fn attr_is_only_shown(&self, node: NodeId, local: &LocalName, ns: NamespaceId) -> bool {
+        self.attr_is_shown_text(node, local, ns)
+            && !self.attr_affects_generated_content(node, local, ns)
+            && !self.styles_read_attr(node, local)
+    }
+
+    /// Whether a selector or the last style of `node` reads the attribute. An inline style can do
+    /// so with `attr()`, and no sheet tells about that.
+    fn styles_read_attr(&self, node: NodeId, local: &LocalName) -> bool {
+        let local = style::LocalName::from(&**local);
+        let mut origins = self.stylist.iter_origins();
+        let shadows = 0..self.shadows.len() as u32;
+        let mut shadows = shadows.filter_map(|index| self.shadows.get(index));
+        let reads = |style: &style::properties::ComputedValues| {
+            let names = style.attribute_references.as_ref();
+            names.is_some_and(|names| names.contains_key(&local))
+        };
+        origins.any(|(data, _)| data.might_have_attribute_dependency(&local))
+            || shadows.any(|data| data.cascade_data.might_have_attribute_dependency(&local))
+            || self.with_computed_style(node, reads).unwrap_or(true)
+    }
+
     /// Whether an `<input>` is as wide as the label that its attributes give it.
     fn is_button_input(&self, node: NodeId) -> bool {
         self.attr(node, &local_name!("type")).is_some_and(|kind| {
@@ -2733,14 +2765,16 @@ impl Document {
         let updates_style_sheet = ns == NamespaceId::None
             && (local == local_name!("media") || local == local_name!("type"));
         let is_shown_text = self.attr_is_shown_text(node, &local, ns);
-        let precise = self.snapshot_before_attribute_change(
-            node,
-            &local,
-            ns,
-            custom_ns,
-            ns == NamespaceId::Custom,
-            Some(value),
-        );
+        let is_only_shown = self.attr_is_only_shown(node, &local, ns);
+        let precise = is_only_shown
+            || self.snapshot_before_attribute_change(
+                node,
+                &local,
+                ns,
+                custom_ns,
+                ns == NamespaceId::Custom,
+                Some(value),
+            );
         let is_style = ns == NamespaceId::None && local == local_name!("style");
         if is_style {
             self.rare_doc_mut().unparsed_styles.insert(node);
@@ -2763,6 +2797,12 @@ impl Document {
                 },
                 value,
             );
+        }
+        if is_only_shown {
+            self.follow_attributes(node);
+            self.note_field_change(node);
+            self.compact_grown_attr_pools();
+            return true;
         }
         if is_contenteditable && is_html && !was_contenteditable {
             let rare = self.rare_doc_mut();
@@ -2865,14 +2905,25 @@ impl Document {
         let affects_slots = is_slot_attr(local, ns);
         let affects_generated_content = self.attr_affects_generated_content(node, local, ns);
         let is_shown_text = self.attr_is_shown_text(node, local, ns);
-        let precise =
-            self.snapshot_before_attribute_change(node, local, ns, custom_ns, exact_custom, None);
+        let is_only_shown = self.attr_is_only_shown(node, local, ns);
+        let precise = is_only_shown
+            || self.snapshot_before_attribute_change(
+                node,
+                local,
+                ns,
+                custom_ns,
+                exact_custom,
+                None,
+            );
         let removed = {
             let Some(el) = self.elements.get_mut(idx) else {
                 return false;
             };
             if is_style {
                 el.set_inline_style(None);
+                for attr in el.attrs(&self.attr_pool) {
+                    self.strings.forget_deferred(attr.value);
+                }
             }
             if exact_custom {
                 el.remove_attr_with_custom_ns(&mut self.attr_pool, local, ns, custom_ns)
@@ -2882,6 +2933,11 @@ impl Document {
         };
         if !removed {
             return false;
+        }
+        if is_only_shown {
+            self.follow_attributes(node);
+            self.note_field_change(node);
+            return true;
         }
         if is_contenteditable && is_html {
             let rare = self.rare_doc_mut();
@@ -5995,7 +6051,7 @@ impl Document {
             live += size_of_val(attrs) + size_of_val(el.classes(&self.attr_pool));
             for attr in attrs {
                 if !std::mem::replace(&mut seen[attr.value.index() as usize], true) {
-                    live += self.strings.get(attr.value).len() + size_of::<TextSpan>();
+                    live += self.strings.stored_bytes(attr.value) + size_of::<TextSpan>();
                 }
             }
         }
@@ -6077,8 +6133,7 @@ impl Document {
                 for rel in 0..attr_len {
                     let old_slot = (old_start + rel) as u32;
                     let old_entry = &old_pool.attrs[old_start + rel];
-                    let value = old_strings.get(old_entry.value);
-                    let interned = new_strings.intern_attr_value(value);
+                    let interned = new_strings.adopt_attr_value(old_strings, old_entry.value);
                     let new_slot = new_pool.attrs.len() as u32;
                     new_pool.attrs.push(element::AttrEntry {
                         local: old_entry.local.clone(),
@@ -7172,6 +7227,9 @@ impl Document {
         match links.kind {
             NodeKind::Element => {
                 if let Some(el) = self.elements.free(links.payload_idx) {
+                    for attr in el.attrs(&self.attr_pool) {
+                        self.strings.forget_deferred(attr.value);
+                    }
                     let html = el.ns.is_html();
                     let id_value = el.id_str(&self.attr_pool, &self.strings).map(str::to_owned);
                     let anchor_name = (html && &*el.local_name == "a")

@@ -835,6 +835,11 @@ impl<'a> SvgWriter<'a> {
             }
             if local == "style" {
                 has_style_attr = true;
+                // Declarations that a script changed are written as CSS serializes them, in lower
+                // case, and usvg only knows this keyword with the capital that authors use.
+                if value.contains("currentcolor") {
+                    value = value.replace("currentcolor", "currentColor");
+                }
                 if transform_stamped {
                     value = strip_transform_declarations(&value);
                 }

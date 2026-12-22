@@ -289,6 +289,12 @@ export function mutationObserverCount(): number {
   return mutationObservers.length;
 }
 
+// Whether a record of an attribute change can need the value before it. A style keeps no text, so
+// reading it for the other observers would serialize all declarations for every write.
+export function wantsOldAttributeValues(): boolean {
+  return mutationObservers.some(({ options }) => options.attributeOldValue);
+}
+
 function observerMatchesTarget(entry: ObserverRegistration, targetId: number): boolean {
   return targetMatchesRegistration(targetId, entry.targetId, entry.options.subtree);
 }

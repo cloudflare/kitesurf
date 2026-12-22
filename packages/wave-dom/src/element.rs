@@ -608,7 +608,10 @@ impl ElementData {
         let interned = unchanged.unwrap_or_else(|| pool.store_value(interner, value, affects_id));
         if let Some(rel) = found {
             let slot = (start + rel) as u32;
-            pool.attrs[start + rel].value = interned;
+            let old = std::mem::replace(&mut pool.attrs[start + rel].value, interned);
+            if old != interned {
+                interner.forget_deferred(old);
+            }
             match prefix {
                 Some(p) => {
                     pool.prefixes.insert(slot, p);

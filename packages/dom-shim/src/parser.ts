@@ -13,7 +13,7 @@ import {
   hasParsedHandle,
   liveAdoptedWrapper,
   nodeListCache,
-  nodeListGetters,
+  nodeListSources,
   parsedHandle,
   parsedHandleExactNames,
   parsedHandleXml,
@@ -46,18 +46,20 @@ import {
 } from "./util/validation.js";
 import { asciiLowercase, cssEscape, cssString } from "./util/strings.js";
 import { DOMImplementationCls } from "./document.js";
-import { Element, syncInlineStyle } from "./element/element.js";
+import { Element } from "./element/element.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
 import {
   AttrCls,
   makeHtmlCollection,
   makeNodeList,
+  makeTreeCollection,
   NodeListCls,
   CSSStyleSheetCtor,
   styleSheetFields,
   selectorHasPseudoElement,
 } from "./collections.js";
 import { installIdlHandlersOn } from "./element/event-handlers.js";
+import { copyControlState } from "./element/forms/input-state.js";
 import { parsedClassFor } from "./parsed-elements.js";
 import { RangeImpl } from "./range.js";
 import { isInclusiveAncestor, runIteratorPreRemove } from "./traversal.js";
@@ -383,14 +385,16 @@ const listed = (
   member: () => ParsedCollection,
 ): object => (hasParsedHandle(node) ? read() : Array.from(member()));
 
+// A list that only the tree decides, so that a loop over it can write attributes and does not have
+// the document searched again for each.
 const liveElements = (...list: Parameters<typeof listed>): ParsedCollection =>
-  asParsed(makeHtmlCollection(() => asElements(listed(...list))));
+  asParsed(makeTreeCollection(() => asElements(listed(...list))));
 
 // A list of the nodes there are now. Array methods that NodeList lacks are gone from it, and its
 // item() reads the list through the registry.
 function parsedList(nodes: ParsedElement[]): ReadonlyArray<ParsedElement> {
   const list: unknown = nodes;
-  nodeListGetters.set(nodes, () => list as NodeBase[]);
+  nodeListSources.set(nodes, { items: () => list as NodeBase[] });
   Object.setPrototypeOf(nodes, NodeListCls.prototype);
   return Object.freeze(nodes);
 }
@@ -631,7 +635,7 @@ abstract class ParsedTreeNode extends KsEventTarget {
     const known = childrenCache.get(this);
     if (known) return asParsed(known);
     const read = () => childElementsOf(this);
-    const list = makeHtmlCollection(() => asElements(listed(this, read, () => this.children)));
+    const list = makeTreeCollection(() => asElements(listed(this, read, () => this.children)));
     childrenCache.set(this, list);
     return asParsed(list);
   }
@@ -741,7 +745,8 @@ abstract class ParsedTreeNode extends KsEventTarget {
       .filter(Boolean);
     const selector = classes.map((name) => `.${cssEscape(name)}`).join("");
     const read = () => (selector === "" ? [] : queryAll(this, selector));
-    return liveElements(this, read, () => this.getElementsByClassName(names));
+    const member = () => this.getElementsByClassName(names);
+    return asParsed(makeHtmlCollection(() => asElements(listed(this, read, member))));
   }
 
   appendChild<T extends AdoptableNode | null | undefined>(child: T): T {
@@ -828,16 +833,14 @@ function writeAttribute(
   const { handle } = changeablePlaceOf(element).source;
   if (namespaceURI) handle.setAttributeNS(element._id, namespaceURI, name, text);
   else handle.setAttribute(element._id, name, text);
-  noteParsedChange();
-  if (name === "style") syncInlineStyle(element, text);
+  noteParsedChange(false);
 }
 
 // Takes the name as the element has it. One from XML can have capitals, which a removal by name
 // folds in an HTML document.
 function dropAttribute(element: ParsedElement, name: string): void {
   changeablePlaceOf(element).source.handle.removeAttribute(element._id, name);
-  noteParsedChange();
-  if (name === "style") syncInlineStyle(element, null);
+  noteParsedChange(false);
 }
 
 const readAttributes = (element: ParsedElement): ParsedAttribute[] =>
@@ -1175,9 +1178,28 @@ class ParsedElement extends ParsedTreeNode {
   cloneNode(deep?: boolean): ParsedElement {
     const { source, id, ownerDoc } = changeablePlaceOf(this);
     const { handle } = source;
-    const copy = handle.deepCloneNode(id);
-    if (!deep) for (const child of handle.childIds(copy)) handle.dropNode(child);
-    return parsedNodeFor(source, copy, ownerDoc);
+    const copyId = handle.deepCloneNode(id);
+    if (!deep) for (const child of handle.childIds(copyId)) handle.dropNode(child);
+    const copy = parsedNodeFor(source, copyId, ownerDoc);
+    copyControls(this, copy, Boolean(deep));
+    return copy;
+  }
+}
+
+function controlsIn(node: object, deep: boolean): object[] {
+  const query: unknown = deep ? Reflect.get(node, "querySelectorAll") : undefined;
+  if (typeof query !== "function") return [node];
+  const found: ArrayLike<object> = Reflect.apply(query, node, ["input,textarea"]);
+  return [node, ...Array.from(found)];
+}
+
+// What was typed or checked in a control is in none of its attributes, so a copy of the tree has to
+// get it apart from them.
+function copyControls(from: object, copy: ParsedElement, deep: boolean): void {
+  if (copy.nodeType !== ELEMENT_NODE) return;
+  const copies = controlsIn(copy, deep);
+  for (const [index, control] of controlsIn(from, deep).entries()) {
+    if (copies[index]) copyControlState(control, copies[index]);
   }
 }
 
@@ -1569,10 +1591,12 @@ class ParsedDocument extends ParsedTreeNode {
     const from = nodeHandle(node);
     const id = Number(node._id);
     const isOwn = from === handle;
-    const copy = isOwn ? handle.deepCloneNode(id) : copyNodeAcross(from, id, handle)?.[0][1];
-    if (copy === undefined) throw notSupported("importNode: this kind of node");
-    if (!deep) for (const child of handle.childIds(copy)) handle.dropNode(child);
-    return parsedNodeFor(source, copy, this);
+    const copyId = isOwn ? handle.deepCloneNode(id) : copyNodeAcross(from, id, handle)?.[0][1];
+    if (copyId === undefined) throw notSupported("importNode: this kind of node");
+    if (!deep) for (const child of handle.childIds(copyId)) handle.dropNode(child);
+    const copy = parsedNodeFor(source, copyId, this);
+    copyControls(node, copy, Boolean(deep));
+    return copy;
   }
   // A node of the page gets a new wrapper here, so the page has to use what this returns.
   // Nodes of parsed documents keep theirs.

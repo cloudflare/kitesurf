@@ -33,7 +33,7 @@ import {
 } from "./custom-element-reactions.js";
 import {
   hasParsedHandle,
-  nodeListGetters,
+  nodeListSources,
   nodeOwnerDoc,
   selectionState,
   visibleInputValue,
@@ -123,8 +123,7 @@ function nodeIndexOf(node: BoundaryNode | null | undefined): number {
 
 function childArray(node: NodeBase | DetachedDocument): ArrayLike<NodeBase> {
   const kids = node.childNodes;
-  const get = nodeListGetters.get(kids);
-  return get ? get() : kids;
+  return nodeListSources.get(kids)?.items() ?? kids;
 }
 
 function rootOf(node: BoundaryNode | null | undefined): BoundaryNode | null | undefined {

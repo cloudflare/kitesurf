@@ -7,9 +7,11 @@
 import type * as Idl from "./idl/types.generated.js";
 import {
   CSSStyleDeclarationCls,
-  makeStyleDeclaration,
+  EditableStyle,
+  IN_FONT_FACE_RULE,
+  IN_PAGE_RULE,
+  IN_STYLE_RULE,
   type StyleDeclaration,
-  type StyleDeclarationBackend,
 } from "./style-declaration.js";
 import {
   ksGlobal,
@@ -41,7 +43,8 @@ import {
   elementOwnerIsHtml,
   hasParsedHandle,
   fragmentIds,
-  nodeListGetters,
+  nodeListSources,
+  type NodeListSource,
   sheetCache,
   hasLiveWrapper,
   nodeOwnerDoc,
@@ -53,7 +56,6 @@ import { ATTRIBUTE_NODE, ELEMENT_NODE, DOCUMENT_FRAGMENT_NODE, HTML_NS } from ".
 import {
   cssPropCamelToKebab,
   cssPropToCamel,
-  styleDeclKey,
   parseCssTextInto,
   serializeStyleData,
   cssEscape,
@@ -248,11 +250,7 @@ class NodeListCls<T extends Idl.Node = Idl.Node> implements Idl.NodeList {
   declare reduce: T[]["reduce"];
   declare concat: T[]["concat"];
   item(index: number): Idl.Node | null {
-    const list = nodeListGetters.get(this);
-    if (!list) return null;
-    const arr = list();
-    const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < arr.length ? arr[idx] : null;
+    return nodeListSources.get(this)?.items()[Number(index) >>> 0] ?? null;
   }
 }
 NodeListCls.prototype[Symbol.iterator] = Array.prototype[Symbol.iterator];
@@ -271,12 +269,6 @@ NodeListCls.prototype.some = Array.prototype.some;
 NodeListCls.prototype.every = Array.prototype.every;
 NodeListCls.prototype.reduce = Array.prototype.reduce;
 NodeListCls.prototype.concat = Array.prototype.concat;
-
-function readNodeList(target: NodeListCls): NodeBase[] {
-  const getList = nodeListGetters.get(target);
-  if (getList === undefined) throw new TypeError("dom-shim: NodeList target has no getter");
-  return getList();
-}
 
 // No array has this index or a greater one. Wasm would take a greater one modulo 2^32 and answer
 // with some other child.
@@ -302,38 +294,6 @@ function hiddenDescriptor(value: unknown): PropertyDescriptor {
   return { value, writable: false, enumerable: false, configurable: true };
 }
 
-const nodeListHandler: ProxyHandler<NodeListCls> = {
-  // The indexes and length are read-only; false makes a strict-mode write
-  // throw. Any other write is an ordinary set, so RadioNodeList's value
-  // setter runs and an expando lands on the target.
-  set(t, prop, value, receiver) {
-    if (prop === "length" || isIndexKey(prop)) return false;
-    return Reflect.set(t, prop, value, receiver);
-  },
-  // The target's own keys are the page's expandos. A Proxy must list them,
-  // since Object.defineProperty makes them non-configurable by default.
-  ownKeys(t) {
-    const list = readNodeList(t);
-    const keys: (string | symbol)[] = [];
-    for (let i = 0; i < list.length; i++) keys.push(String(i));
-    keys.push("length");
-    const seen = new Set(keys);
-    for (const key of Reflect.ownKeys(t)) {
-      if (!seen.has(key)) keys.push(key);
-    }
-    return keys;
-  },
-  getOwnPropertyDescriptor(t, prop) {
-    if (prop === "length") return hiddenDescriptor(readNodeList(t).length);
-    if (isIndexKey(prop)) {
-      const index = Number(prop);
-      const list = readNodeList(t);
-      if (index < list.length) return indexDescriptor(list[index]);
-    }
-    return Reflect.getOwnPropertyDescriptor(t, prop);
-  },
-};
-
 // A loop that inserts and reads in turn would list all children again after every insertion. The
 // first reads after a change therefore ask the tree, and only a loop over the children lists them.
 const MAX_TREE_READS = 4;
@@ -349,67 +309,106 @@ function takeTreeRead(reads: TreeReads, seq: number): boolean {
   return reads.treeReads++ < MAX_TREE_READS;
 }
 
-// The list is made again when the document changed. `childrenOf` is for a list of that node's
-// children, which attribute writes do not change; `cls` is for a subclass such as RadioNodeList.
-function makeNodeList<T extends NodeBase = NodeBase>(
-  getList: () => T[],
-  childrenOf?: number,
-): NodeListCls<T>;
+// What a live NodeList lists, and the traps of its proxy. Frameworks read `childNodes` of every
+// element, so one object does both and there is no closure for each list.
+class LiveNodeList implements NodeListSource, ProxyHandler<NodeListCls>, TreeReads {
+  treeReadsSeq = -1;
+  treeReads = 0;
+  // A number is the node whose children these are. Attribute writes do not change those, while any
+  // other list is made again after every change of the document.
+  readonly #source: number | (() => NodeBase[]);
+  #list: NodeBase[] | null = null;
+  #seq = -1;
+  constructor(source: number | (() => NodeBase[])) {
+    this.#source = source;
+  }
+  #currentSeq(): number {
+    const state = ksState();
+    return (typeof this.#source === "number" ? state.childSeq : state.mutationSeq) | 0;
+  }
+  items(): NodeBase[] {
+    const seq = this.#currentSeq();
+    if (this.#list === null || this.#seq !== seq) {
+      this.#list = typeof this.#source === "number" ? childrenOf(this.#source) : this.#source();
+      this.#seq = seq;
+    }
+    return this.#list;
+  }
+  // The node whose children the tree can answer for without the list, or -1. Once the list is there
+  // it answers all reads until the next change.
+  #treeParent(): number {
+    if (typeof this.#source !== "number") return -1;
+    const seq = this.#currentSeq();
+    return this.#seq !== seq && takeTreeRead(this, seq) ? this.#source : -1;
+  }
+
+  get(target: NodeListCls, prop: string | symbol, receiver: unknown): unknown {
+    if (prop === "length") {
+      const parent = this.#treeParent();
+      return parent >= 0 ? dom.childCount(parent) : this.items().length;
+    }
+    if (!isIndexKey(prop)) return Reflect.get(target, prop, receiver);
+    const index = Number(prop);
+    const parent = index < MAX_ARRAY_LENGTH ? this.#treeParent() : -1;
+    return parent >= 0 ? childFor(dom.childIdAt(parent, index)) : this.items()[index];
+  }
+  has(target: NodeListCls, prop: string | symbol): boolean {
+    if (prop === "length") return true;
+    return isIndexKey(prop) ? Number(prop) < this.items().length : prop in target;
+  }
+  // The indexes and length are read-only. Any other write is an ordinary set, so RadioNodeList's
+  // value setter runs and an expando lands on the target.
+  set(target: NodeListCls, prop: string | symbol, value: unknown, receiver: unknown): boolean {
+    if (prop === "length" || isIndexKey(prop)) return false;
+    return Reflect.set(target, prop, value, receiver);
+  }
+  // The target's own keys are the page's expandos. A Proxy must list them,
+  // since Object.defineProperty makes them non-configurable by default.
+  ownKeys(target: NodeListCls): Array<string | symbol> {
+    const keys: (string | symbol)[] = this.items().map((_, index) => String(index));
+    keys.push("length");
+    const seen = new Set(keys);
+    for (const key of Reflect.ownKeys(target)) {
+      if (!seen.has(key)) keys.push(key);
+    }
+    return keys;
+  }
+  getOwnPropertyDescriptor(
+    target: NodeListCls,
+    prop: string | symbol,
+  ): PropertyDescriptor | undefined {
+    const list = this.items();
+    if (prop === "length") return hiddenDescriptor(list.length);
+    const isItem = isIndexKey(prop) && Number(prop) < list.length;
+    if (isItem) return indexDescriptor(list[Number(prop)]);
+    return Reflect.getOwnPropertyDescriptor(target, prop);
+  }
+}
+
+function childrenOf(id: number): NodeBase[] {
+  const children: NodeBase[] = [];
+  for (const childId of dom.childIds(id)) {
+    const child = childFor(childId);
+    if (child) children.push(child);
+  }
+  return children;
+}
+
+// `source` is the id of the node whose children to list, or a function that makes the list. A
+// subclass such as RadioNodeList comes as `cls`.
+function makeNodeList<T extends NodeBase = NodeBase>(source: number | (() => T[])): NodeListCls<T>;
 function makeNodeList<L extends NodeListCls>(
-  getList: () => NodeBase[],
-  childrenOf: number | undefined,
+  source: number | (() => NodeBase[]),
   cls: { prototype: L },
 ): L;
 function makeNodeList(
-  getList: () => NodeBase[],
-  childrenOf = -1,
+  source: number | (() => NodeBase[]),
   cls: { prototype: NodeListCls } = NodeListCls,
 ): NodeListCls {
-  const seqKey = childrenOf >= 0 ? "childSeq" : "mutationSeq";
-  const reads: TreeReads = { treeReadsSeq: -1, treeReads: 0 };
+  const live = new LiveNodeList(source);
   const target: NodeListCls = Object.create(cls.prototype);
-  // Cache contents per mutation sequence so `.length` plus indexed reads
-  // share one wasm call and wrapper walk; the next mutation invalidates it.
-  let cachedList: NodeBase[] | null = null;
-  let cachedSeq = -1;
-  // Concise methods avoid esbuild keepNames name redefinitions and the property
-  // array each redefined closure would retain.
-  const { readsTree, memoGetList } = {
-    readsTree() {
-      const curSeq = ksState()[seqKey] | 0;
-      return childrenOf >= 0 && cachedSeq !== curSeq && takeTreeRead(reads, curSeq);
-    },
-    memoGetList() {
-      const curSeq = ksState()[seqKey] | 0;
-      if (cachedList !== null && cachedSeq === curSeq) return cachedList;
-      cachedList = getList();
-      cachedSeq = curSeq;
-      return cachedList;
-    },
-  };
-  // Keep frequent reads closure-local; only reflection needs a registry lookup.
-  const proxy = new Proxy(target, {
-    ...nodeListHandler,
-    get(t, prop, receiver) {
-      if (prop === "length") return readsTree() ? dom.childCount(childrenOf) : memoGetList().length;
-      if (typeof prop === "string" && /^\d+$/.test(prop)) {
-        const i = +prop;
-        if (i < MAX_ARRAY_LENGTH && readsTree()) return childFor(dom.childIdAt(childrenOf, i));
-        const list = memoGetList();
-        return i < list.length ? list[i] : undefined;
-      }
-      return Reflect.get(t, prop, receiver);
-    },
-    has(t, prop) {
-      if (prop === "length") return true;
-      if (typeof prop === "string" && /^\d+$/.test(prop)) {
-        return +prop < memoGetList().length;
-      }
-      return prop in t;
-    },
-  });
-  nodeListGetters.set(target, memoGetList);
-  nodeListGetters.set(proxy, memoGetList);
+  const proxy = new Proxy(target, live);
+  nodeListSources.set(proxy, live);
   return proxy;
 }
 
@@ -818,7 +817,7 @@ class HTMLFormControlsCollectionCls
     if (matches.length === 0) return null;
     if (matches.length === 1) return matches[0];
     // A RadioNodeList even when the matches aren't all radios.
-    return makeNodeList(() => namedMatches(memoGetList(state), key), undefined, RadioNodeListCls);
+    return makeNodeList(() => namedMatches(memoGetList(state), key), RadioNodeListCls);
   }
 }
 // The named property read uses this even if the page replaces the method.
@@ -2606,12 +2605,18 @@ function changeRuleBlock(
   if (s.onMutate) s.onMutate(rule);
 }
 
-// What `rule.style` shows: its members and the CSS properties, camelCase or kebab-case. A page can
-// hold one for each of thousands of rules, so it only knows its rule and looks up the rest.
-class RuleStyleBackend implements StyleDeclarationBackend, ProxyHandler<object> {
+// What `rule.style` shows. A page can hold one for each of thousands of rules, so it only knows its
+// rule and looks up the rest.
+class RuleStyle extends EditableStyle {
   readonly #rule: CSSRuleInterface;
   constructor(rule: CSSRuleInterface) {
+    super();
     this.#rule = rule;
+  }
+  kind(): number {
+    const { declContext } = unbuiltRuleState(this.#rule);
+    if (declContext === "font-face") return IN_FONT_FACE_RULE;
+    return declContext === "page" ? IN_PAGE_RULE : IN_STYLE_RULE;
   }
   cssText(): string {
     return ruleBlock(this.#rule).cssText();
@@ -2634,9 +2639,10 @@ class RuleStyleBackend implements StyleDeclarationBackend, ProxyHandler<object> 
   getPropertyPriority(name: unknown): string {
     return ruleBlock(this.#rule).getPropertyPriority(String(name));
   }
-  setProperty(name: unknown, value: unknown, priority: unknown = ""): void {
+  setProperty(name: unknown, value: unknown, priority?: unknown): void {
     const text = value == null ? "" : String(value);
-    changeRuleBlock(this.#rule, (block) => block.setProperty(String(name), text, String(priority)));
+    const flag = priority == null ? "" : String(priority);
+    changeRuleBlock(this.#rule, (block) => block.setProperty(String(name), text, flag));
   }
   removeProperty(name: unknown): string {
     let old = "";
@@ -2650,42 +2656,13 @@ class RuleStyleBackend implements StyleDeclarationBackend, ProxyHandler<object> 
   parentRule(): CSSRuleInterface {
     return this.#rule;
   }
-  // The block is looked up for each name: the page runs between two of them, and may read so many
-  // other rules that this one is closed.
-  *names(): Iterator<string> {
-    for (let i = 0; i < this.length(); i++) yield this.item(i);
-  }
-
-  get(_target: object, prop: string | symbol): string | undefined {
-    const key = styleDeclKey(prop);
-    return typeof key === "string" ? this.getPropertyValue(cssPropCamelToKebab(key)) : undefined;
-  }
-  set(_target: object, prop: string | symbol, value: unknown): boolean {
-    const key = styleDeclKey(prop);
-    if (typeof key !== "string") return false;
-    this.setProperty(cssPropCamelToKebab(key), value);
-    return true;
-  }
-  has(_target: object, prop: string | symbol): boolean {
-    const key = styleDeclKey(prop);
-    return typeof key === "string" && ruleBlock(this.#rule).hasProperty(cssPropCamelToKebab(key));
-  }
-  deleteProperty(target: object, prop: string | symbol): boolean {
-    const key = styleDeclKey(prop);
-    if (typeof key !== "string") return Reflect.deleteProperty(target, prop);
-    this.removeProperty(cssPropCamelToKebab(key));
-    return true;
-  }
 }
 
 // The rule keeps the object, so expandos and maps keyed by it last as long as the rule. It is
 // small, and a rule has none until the page reads `rule.style`.
 function ruleStyleOf(rule: CSSRuleInterface): RuleStyleDecl {
   const s = rs(rule);
-  if (!s.style) {
-    const backend = new RuleStyleBackend(rule);
-    s.style = makeStyleDeclaration(backend, backend);
-  }
+  if (!s.style) s.style = new RuleStyle(rule).declaration();
   return s.style;
 }
 
@@ -5035,7 +5012,7 @@ function makeStaticNodeList<T extends NodeBase>(items: ArrayLike<T>): NodeListCl
   for (let i = 0; i < n; i++) writable[i] = snapshot[i];
   writable[nodeListLenSym] = n;
   // item() reads the list through this getter, so give the static list one.
-  nodeListGetters.set(writable, () => snapshot);
+  nodeListSources.set(writable, { items: () => snapshot });
   return writable;
 }
 

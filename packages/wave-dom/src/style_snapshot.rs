@@ -39,7 +39,7 @@ fn precise_invalidation_enabled() -> bool {
 }
 
 impl Document {
-    fn snapshot_fallback_reason(
+    pub(crate) fn snapshot_fallback_reason(
         &self,
         node: NodeId,
         changed: Option<&LocalName>,
