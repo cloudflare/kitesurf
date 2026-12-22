@@ -146,7 +146,7 @@ impl SinglePass<'_> {
             Tk::Str => {
                 let tok = self.cur;
                 let units = self.decode_string_token(tok)?;
-                let text = String::from_utf16_lossy(&units);
+                let text = crate::names::from_units(&units);
                 let atom = self.atoms.intern(&text);
                 self.bump()?;
                 Ok(atom)

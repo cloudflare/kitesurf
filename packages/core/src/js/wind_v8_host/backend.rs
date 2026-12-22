@@ -14,7 +14,9 @@ use wind::host::{BufferViewSpec, HostHandle, PropDesc, RejectionOp};
 use wind::value::{ObjectId, StringId, Value};
 use wind::vm::Vm;
 
-use super::convert::{host_object_for_slot, v8_to_wind, wind_to_v8, wind_to_v8_in, with_nested_host};
+use super::convert::{
+    host_object_for_slot, name_to_v8, v8_to_wind, wind_to_v8, wind_to_v8_in, with_nested_host,
+};
 use super::handles::{Shared, SharedRef, VmSwap, crossing_error};
 use super::prng;
 use crate::js::wind_bridge::{HostOwnDesc, HostOwnKeys, HostPropInfo, V8HostCallbacks};
@@ -331,7 +333,7 @@ impl V8HostCallbacks for V8Host {
             return Ok((Value::UNDEFINED, HostPropInfo::default()));
         };
         let recv_js = self.receiver_v8(vm, slot, recv);
-        let key_js = JsValue::from_str(&key);
+        let key_js = name_to_v8(&key);
         let shared = self.shared.clone();
         let (value_js, desc) = get_v8_property(vm, &shared, &target, &key_js, recv_js.as_ref())?;
         let mut info = prop_info(&desc);
@@ -383,7 +385,7 @@ impl V8HostCallbacks for V8Host {
         let Some(key) = self.shared.borrow().key_text(key_id) else {
             return Ok(false);
         };
-        let key_js = JsValue::from_str(&key);
+        let key_js = name_to_v8(&key);
         self.set_v8_property(vm, slot, &key_js, value)
     }
 

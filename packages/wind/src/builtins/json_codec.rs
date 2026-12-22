@@ -161,6 +161,8 @@ fn push_utf8_units(text: &str, out: &mut Vec<u16>) {
     for character in text.chars() {
         if (character as u32) <= 0x7F {
             out.push(character as u16);
+        } else if let Some(unit) = crate::parser::surrogate_placeholder_unit(character) {
+            out.push(unit);
         } else {
             let mut buffer = [0u16; 2];
             out.extend_from_slice(character.encode_utf16(&mut buffer));
@@ -338,7 +340,7 @@ impl<'a> Parser<'a> {
     fn parse_string_value(&mut self) -> Result<Value, JsError> {
         let id = match self.parse_string_parts()? {
             ParsedStr::Plain(text) if text.is_ascii() => self.heap.alloc_latin1(text.as_bytes()),
-            ParsedStr::Plain(text) => self.heap.strings.intern_str(text),
+            ParsedStr::Plain(text) => self.heap.strings.intern_name(text),
             ParsedStr::Units(units) => self.heap.strings.intern_utf16(&units),
         };
         Ok(Value::from_string(id))
@@ -347,7 +349,7 @@ impl<'a> Parser<'a> {
         let atom = match self.parse_string_parts()? {
             ParsedStr::Plain(text) => self.atoms.intern(text),
             ParsedStr::Units(units) => {
-                let text = String::from_utf16_lossy(&units);
+                let text = crate::names::from_units(&units);
                 self.atoms.intern(&text)
             }
         };
@@ -583,7 +585,8 @@ fn pack_array(values: Vec<Value>) -> ElementsKind {
         ElementsKind::PackedValues(values)
     }
 }
-/// Parses JSON directly into `heap` without an intermediate syntax tree.
+/// Parses JSON directly into `heap` without an intermediate syntax tree. The text can have lone
+/// surrogates, written as [`crate::names`] says.
 pub fn json_parse_into_heap(
     input: &str,
     heap: &mut Heap,
@@ -876,8 +879,7 @@ fn write_json_key(out: &mut String, key: &str) {
     if key.is_ascii() {
         write_latin1_json(out, key.as_bytes());
     } else {
-        let units: Vec<u16> = key.encode_utf16().collect();
-        write_utf16_json(out, &units);
+        write_utf16_json(out, &crate::names::to_units(key));
     }
 }
 /// Serializes `value` as JSON, returning `None` for top-level omitted values.
