@@ -116,6 +116,8 @@ impl Drop for LiveInputValueGuard {
 const _: () = assert!(size_of::<NodeId>() == 4);
 const _: () = assert!(size_of::<Option<NodeId>>() == 4);
 const _: () = assert!(size_of::<TreeLinks>() == 24);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(ChunkedArena::<ElementData>::SLOT_BYTES == 40);
 
 /// Growth below which a pool is left alone. A joined text reserves a whole chunk, so a smaller
 /// limit would compact a small document on nearly every append.
@@ -6274,10 +6276,12 @@ impl Document {
                 live = live.saturating_add(span.len as usize);
             }
         }
-        let unused = self.text_buf.reserved_bytes().saturating_sub(live);
-        if unused > (2 * TEXT_CHUNK_BYTES).max(live / 4) {
+        if crate::text_buf::more_than_eighth_spare(self.text_buf.reserved_bytes(), live) {
             self.compact_text_buffer();
         }
+        self.text_buf.shrink_to_fit();
+        self.strings.shrink_to_fit();
+        self.attr_pool.shrink_to_fit();
         self.restart_attr_pool_growth();
     }
 

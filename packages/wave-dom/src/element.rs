@@ -19,7 +19,7 @@ use style::stylist::CascadeData;
 use style::values::AtomIdent;
 use stylo_dom::ElementState;
 
-use crate::text_buf::{InternedStr, StringInterner, TextSpan};
+use crate::text_buf::{more_than_eighth_spare, InternedStr, StringInterner, TextSpan};
 use crate::NodeId;
 
 const _: () = assert!(size_of::<NamespaceId>() == 1);
@@ -260,6 +260,24 @@ impl AttrPool {
     fn remove_custom_attr_ns(&mut self, slot: u32) {
         if let Some(map) = self.custom_ns.as_deref_mut() {
             map.remove(&slot);
+        }
+    }
+
+    /// Give back spare pool capacity after a parse when more than an eighth is unused.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        if more_than_eighth_spare(self.attrs.capacity(), self.attrs.len()) {
+            self.attrs.shrink_to_fit();
+        }
+        if more_than_eighth_spare(self.classes.capacity(), self.classes.len()) {
+            self.classes.shrink_to_fit();
+        }
+        if more_than_eighth_spare(self.prefixes.capacity(), self.prefixes.len()) {
+            self.prefixes.shrink_to_fit();
+        }
+        if let Some(map) = self.custom_ns.as_deref_mut() {
+            if more_than_eighth_spare(map.capacity(), map.len()) {
+                map.shrink_to_fit();
+            }
         }
     }
 

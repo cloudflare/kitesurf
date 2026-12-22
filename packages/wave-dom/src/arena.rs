@@ -25,6 +25,9 @@ pub struct ChunkedArena<T> {
 }
 
 impl<T> ChunkedArena<T> {
+    /// Byte size of one arena slot, for size assertions at the call sites.
+    pub(crate) const SLOT_BYTES: usize = size_of::<Slot<T>>();
+
     /// Largest power-of-two slot count per chunk that fits within [`CHUNK_TARGET_BYTES`].
     pub const CHUNK_LEN: usize = {
         let raw = match CHUNK_TARGET_BYTES.checked_div(size_of::<Slot<T>>()) {

@@ -15,6 +15,11 @@ use crate::inline_style::DeferredText;
 /// Target byte budget for each text chunk (fits in `u16` offset).
 pub const TEXT_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Whether more than an eighth of a container's capacity is unused.
+pub(crate) fn more_than_eighth_spare(capacity: usize, len: usize) -> bool {
+    capacity.saturating_sub(len) > capacity / 8
+}
+
 const _: () = assert!(size_of::<TextSpan>() == 8);
 const _: () = assert!(size_of::<InternedStr>() == 4);
 
@@ -134,6 +139,19 @@ impl TextBuffer {
         let len = span.len as usize;
         let owns = len > TEXT_CHUNK_BYTES && self.chunks.get(index)?.len() == len;
         owns.then_some(index)
+    }
+
+    /// Give back spare chunk capacity after a parse when more than an eighth is unused.
+    pub fn shrink_to_fit(&mut self) {
+        if !more_than_eighth_spare(self.reserved_bytes(), self.total_bytes()) {
+            return;
+        }
+        for chunk in &mut self.chunks {
+            chunk.shrink_to_fit();
+        }
+        if more_than_eighth_spare(self.chunks.capacity(), self.chunks.len()) {
+            self.chunks.shrink_to_fit();
+        }
     }
 
     /// Drop all chunks and stored text.
@@ -420,6 +438,23 @@ impl StringInterner {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.spans.is_empty()
+    }
+
+    /// Give back spare capacity after a parse when more than an eighth is unused.
+    pub fn shrink_to_fit(&mut self) {
+        self.buffer.shrink_to_fit();
+        if more_than_eighth_spare(self.spans.capacity(), self.spans.len()) {
+            self.spans.shrink_to_fit();
+        }
+        if more_than_eighth_spare(self.buckets.capacity(), self.buckets.len()) {
+            self.buckets.shrink_to_fit();
+        }
+        if more_than_eighth_spare(self.collisions.capacity(), self.collisions.len()) {
+            self.collisions.shrink_to_fit();
+        }
+        if more_than_eighth_spare(self.deferred.texts.capacity(), self.deferred.texts.len()) {
+            self.deferred.texts.shrink_to_fit();
+        }
     }
 
     /// Drop all interned strings and reset the arena.
