@@ -5,14 +5,16 @@
 //! Construction of the per-call `arguments` object and its parameter map.
 
 use crate::atom::Atom;
+use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ArgumentsData, ElementsKind, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::{DictObject, PropertyFlags};
-use crate::value::{ObjectId, ShapeId, SymbolId, UpvalId, Value};
+use crate::value::{ObjectId, ShapeId, UpvalId, Value};
 
 use crate::vm::frame::{CallFrame, FRAME_IS_STRICT};
-use crate::vm::{iter, property, upvalue, Vm};
+use crate::vm::iter::object_with;
+use crate::vm::{upvalue, Vm};
 
 /// Payload bit 0 of `CreateArguments` requests a mapped object.
 pub(crate) const MAPPED_REQUEST: u32 = 1;
@@ -110,25 +112,9 @@ fn strict_thrower(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>) -> Result<Value, J
     if let Some(binding) = vm.global_binding(key) {
         return Ok(binding.value);
     }
-    let name = vm.atoms.intern("callee");
-    let value = vm.register_native(name, arguments_thrower);
+    let value = vm.register_native(Atom::CALLEE, arguments_thrower);
     vm.declare_global(key, value, true);
     Ok(value)
-}
-
-fn symbol_iterator_atom(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Atom {
-    let sym_atom = vm.atoms.intern("Symbol");
-    if let Some(binding) = vm.global_binding(sym_atom)
-        && binding.value.is_object()
-    {
-        let key = vm.atoms.intern("iterator");
-        if let Ok(value) = property::get_property(vm, host, binding.value, key)
-            && let Some(symbol) = value.as_symbol()
-        {
-            return Atom::from_symbol(symbol);
-        }
-    }
-    Atom::from_symbol(SymbolId(0))
 }
 
 /// Builds the arguments object for the frame at `base`; `payload` is `CreateArguments`' word.
@@ -175,48 +161,47 @@ pub(crate) fn create(
             mapping = slots;
         }
     }
-    let empty = iter::array_from_values(vm, &[]);
-    vm.root_temp(empty);
-    let iter_atom = symbol_iterator_atom(vm, host);
-    let array_iter = property::get_property(vm, host, empty, iter_atom)?;
-    vm.root_temp(array_iter);
-    let mut dict = DictObject::new();
+    let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
+    let array_iter = vm
+        .intrinsics
+        .array_values
+        .map_or(Value::UNDEFINED, Value::from_object);
     let elements = if values.is_empty() {
         None
     } else {
         Some(vm.heap.alloc_elements(ElementsKind::PackedValues(values)))
     };
     let hidden = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
-    dict.insert(
-        vm.atoms.intern("length"),
-        hidden,
-        Value::from_i32(argc as i32),
-        Value::UNDEFINED,
-    );
-    if frame.has_flag(FRAME_IS_STRICT) {
-        let thrower = strict_thrower(vm, host)?;
-        vm.root_temp(thrower);
-        dict.insert(
-            vm.atoms.intern("callee"),
-            PropertyFlags::ACCESSOR,
-            thrower,
-            thrower,
-        );
-    } else {
-        dict.insert(
-            vm.atoms.intern("callee"),
-            hidden,
-            Value::from_object(frame.closure),
-            Value::UNDEFINED,
-        );
-    }
-    dict.insert(iter_atom, hidden, array_iter, Value::UNDEFINED);
-    let raw = vm.heap.alloc_dict(dict);
+    let length = Value::from_i32(argc as i32);
+    let callee = Value::from_object(frame.closure);
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
-    header.shape = ShapeId::DICT;
-    header.aux = raw.raw();
     header.elements = elements;
     header.proto = vm.intrinsics.object_proto;
+    let strict = frame.has_flag(FRAME_IS_STRICT);
+    // Only the other two kinds need a dictionary: the strict one has an accessor, and the
+    // mapped one keeps attributes per index.
+    if !strict && mapping.is_empty() {
+        let properties = [
+            (Atom::LENGTH, length),
+            (Atom::CALLEE, callee),
+            (iter_atom, array_iter),
+        ];
+        let id = object_with(vm, SlabClass::Class2, header, hidden, properties);
+        vm.exit_roots(root);
+        return Ok(Value::from_object(id));
+    }
+    let mut dict = DictObject::new();
+    dict.insert(Atom::LENGTH, hidden, length, Value::UNDEFINED);
+    if strict {
+        let thrower = strict_thrower(vm, host)?;
+        vm.root_temp(thrower);
+        dict.insert(Atom::CALLEE, PropertyFlags::ACCESSOR, thrower, thrower);
+    } else {
+        dict.insert(Atom::CALLEE, hidden, callee, Value::UNDEFINED);
+    }
+    dict.insert(iter_atom, hidden, array_iter, Value::UNDEFINED);
+    header.shape = ShapeId::DICT;
+    header.aux = vm.heap.alloc_dict(dict).raw();
     if !mapping.is_empty() {
         header.kind = ObjectKind::Arguments;
         header.payload = u64::from(vm.heap.alloc_arguments(ArgumentsData { map: mapping }));
@@ -224,4 +209,69 @@ pub(crate) fn create(
     let id = vm.rooted_alloc_object(SlabClass::Class3, header);
     vm.exit_roots(root);
     Ok(Value::from_object(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::eval_fresh;
+
+    const DESCRIBE: &str = "
+        const describe = (list) => Reflect.ownKeys(list).map((key) => {
+            const { value, get, set, ...flags } = Object.getOwnPropertyDescriptor(list, key);
+            const held = get ? get === set : typeof value;
+            return [String(key), held, ...Object.values(flags).map(Number)].join(' ');
+        }).join();
+        const describeEach = (...lists) => lists.map(describe).join(' | ');
+    ";
+
+    fn check(source: &str, expected: &str) {
+        let source = format!("{DESCRIBE}{source}");
+        let actual = eval_fresh(&source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(actual, expected, "{source}");
+    }
+
+    #[test]
+    fn every_kind_of_arguments_object_has_the_specified_properties() {
+        let rest = "Symbol(Symbol.iterator) function 1 0 1";
+        let sloppy = format!("0 number 1 1 1,length number 1 0 1,callee function 1 0 1,{rest}");
+        let strict = format!("0 number 1 1 1,length number 1 0 1,callee true 0 0,{rest}");
+        check(
+            "describeEach(
+                (function () { return arguments })(1),
+                (function (a) { a = 2; return arguments })(1),
+                (function () { 'use strict'; return arguments })(1))",
+            &format!("{sloppy} | {sloppy} | {strict}"),
+        );
+    }
+
+    #[test]
+    fn arguments_objects_do_not_share_later_changes() {
+        check(
+            "function make() { return arguments }
+             const [a, b, c] = [make(1, 2), make(3), make()];
+             a.length = 9;
+             b.extra = 'e'; b.other = 'o';
+             delete c.callee;
+             Object.defineProperty(b, 'length', { get: () => 'got' });
+             const d = make(4, 5);
+             [a.length, b.length, b.extra, b.other, 'callee' in c, d.length, d.callee === make,
+              Object.keys(d).join('')].join()",
+            "9,got,e,o,false,2,true,01",
+        );
+    }
+
+    #[test]
+    fn a_page_cannot_change_how_arguments_iterate() {
+        check(
+            "const original = Array.prototype.values;
+             Array.prototype[Symbol.iterator] = function* () { yield 'patched' };
+             delete Array.prototype.values;
+             Symbol = null;
+             (function () {
+                 return [arguments[Object.getOwnPropertySymbols(arguments)[0]] === original,
+                     Array.from(arguments).join('')].join()
+             })(1, 2)",
+            "true,12",
+        );
+    }
 }

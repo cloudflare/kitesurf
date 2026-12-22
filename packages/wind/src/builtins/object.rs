@@ -95,12 +95,11 @@ fn function_tag(vm: &Vm, id: ObjectId) -> &'static str {
     if h.kind == ObjectKind::Closure { let flags = vm.heap.closures.get_raw(h.payload as u32).and_then(|c| c.chunk).and_then(|ch| vm.chunks.get(ch)).and_then(|e| e.as_resident()).map_or(0, |b| b.flags.0); let generator = flags & crate::compiler::bytecode::ChunkFlags::GENERATOR != 0; let asynchronous = flags & crate::compiler::bytecode::ChunkFlags::ASYNC != 0; return match (generator, asynchronous) { (true, true) => "AsyncGeneratorFunction", (true, false) => "GeneratorFunction", (false, true) => "AsyncFunction", _ => "Function" }; }
     if matches!(h.kind, ObjectKind::NativeFn | ObjectKind::BoundFn) || (h.kind == ObjectKind::Host && h.flags & crate::heap::FLAG_CALLABLE != 0) { "Function" } else { "Object" }
 }
-// Arguments objects are dictionary objects with hidden length, callee
-// and Symbol.iterator own properties.
+// Most arguments objects have an ordinary kind, so they are told apart by their hidden length,
+// callee and Symbol.iterator properties.
 fn is_arguments_object(vm: &mut Vm, id: ObjectId) -> bool {
-    let h = vm.heap.header(id); if !matches!(h.kind, ObjectKind::Ordinary | ObjectKind::Arguments) || h.shape != ShapeId::DICT || h.proto != vm.intrinsics.object_proto { return false; }
-    let (length_atom, callee_atom) = (vm.atoms.intern("length"), vm.atoms.intern("callee"));
-    let Some(length) = own_entry(vm, id, length_atom) else { return false; }; let Some(callee) = own_entry(vm, id, callee_atom) else { return false; };
+    let h = vm.heap.header(id); if !matches!(h.kind, ObjectKind::Ordinary | ObjectKind::Arguments) || h.proto != vm.intrinsics.object_proto { return false; }
+    let Some(length) = own_entry(vm, id, Atom::LENGTH) else { return false; }; let Some(callee) = own_entry(vm, id, Atom::CALLEE) else { return false; };
     let iter_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_ITERATOR); let Some(iterator) = own_entry(vm, id, iter_atom) else { return false; };
     !length.flags.contains(ENUM) && !length.flags.is_accessor() && length.value.as_i32().is_some() && !callee.flags.contains(ENUM) && !iterator.flags.contains(ENUM)
 }

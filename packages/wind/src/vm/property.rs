@@ -22,9 +22,6 @@ pub(crate) fn type_error(message: &str) -> JsError {
 }
 pub(crate) use super::ic::element_value_to_index as index_of_key;
 use super::reflect_api::nullish_error;
-pub(crate) fn atom_text_is(vm: &Vm, atom: Atom, name: &str) -> bool {
-    vm.atoms.resolve(atom).is_some_and(|text| text == name)
-}
 pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
     if let Some(symbol) = atom.symbol_id() {
         return Value::from_symbol(symbol);
@@ -270,7 +267,7 @@ pub fn set_property(
         }
         return Ok(written);
     }
-    if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
+    if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
         let wrote = array_set_length::set_array_length(vm, host, id, value)?;
         if !wrote && strict {
             return Err(type_error("Cannot assign to read only property"));
@@ -323,7 +320,7 @@ pub fn has_property(
         return super::call_cold::has_private(vm, value, atom);
     }
     let Some(mut current) = value.as_object() else {
-        if value.is_string() && atom_text_is(vm, atom, "length") {
+        if value.is_string() && atom == Atom::LENGTH {
             return Ok(true);
         }
         return Ok(false);
@@ -359,7 +356,7 @@ pub fn has_property(
         } else if vm.heap.shapes.lookup(header.shape, atom).is_some() {
             return Ok(true);
         }
-        if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
+        if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
             return Ok(true);
         }
         let Some(proto) = header.proto else {

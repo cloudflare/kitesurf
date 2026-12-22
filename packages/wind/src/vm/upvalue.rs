@@ -4,6 +4,7 @@
 
 //! Lua-style open and closed upvalues with stack-slot indirection.
 
+use crate::atom::Atom;
 use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};
 use crate::compiler::bytecode::{ChunkBody, WIDE_SLOT_BASE};
 use crate::error::{ErrorKind, JsError};
@@ -405,7 +406,7 @@ pub(crate) fn materialize_closure_meta(vm: &mut Vm, id: ObjectId) {
 pub(super) fn name_function(
     vm: &mut Vm,
     id: ObjectId,
-    atom: crate::atom::Atom,
+    atom: Atom,
     name: Value,
 ) -> Result<bool, JsError> {
     if materialize_named_closure(vm, id, Some(name)) {
@@ -428,25 +429,21 @@ fn materialize_named_closure(vm: &mut Vm, id: ObjectId, name: Option<Value>) -> 
         .get_raw(header.payload as u32)
         .and_then(|data| data.chunk)
         .and_then(|chunk| resident_body(vm, chunk).ok())
-        .map_or((0, crate::atom::Atom::INVALID), |body| {
-            (body.length, body.name)
-        });
+        .map_or((0, Atom::INVALID), |body| (body.length, body.name));
     let base = vm.enter_roots();
     vm.root_temp(Value::from_object(id));
-    let length_atom = vm.atoms.intern("length");
-    define_closure_meta(vm, id, length_atom, Value::from_i32(i32::from(length)));
-    let name_atom = vm.atoms.intern("name");
+    define_closure_meta(vm, id, Atom::LENGTH, Value::from_i32(i32::from(length)));
     let name = name.unwrap_or_else(|| {
         let text = vm.atoms.resolve(own_name).unwrap_or("");
         Value::from_string(vm.heap.strings.intern_str(text))
     });
     vm.root_temp(name);
-    define_closure_meta(vm, id, name_atom, name);
+    define_closure_meta(vm, id, Atom::NAME, name);
     vm.exit_roots(base);
     true
 }
 
-fn define_closure_meta(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) {
+fn define_closure_meta(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value) {
     if own_entry(vm, id, atom).is_some() {
         return;
     }
@@ -467,11 +464,11 @@ pub(crate) fn observe_closure_meta(
     vm: &mut Vm,
     id: ObjectId,
     header: ObjHeader,
-    atom: crate::atom::Atom,
+    atom: Atom,
 ) -> ObjHeader {
     if header.kind != ObjectKind::Closure
         || header.flags & CLOSURE_META_FLAG != 0
-        || !matches!(vm.atoms.resolve(atom), Some("length" | "name"))
+        || (atom != Atom::LENGTH && atom != Atom::NAME)
     {
         return header;
     }
@@ -482,7 +479,7 @@ pub(crate) fn observe_closure_meta(
 fn define_plain_property(
     vm: &mut Vm,
     id: ObjectId,
-    atom: crate::atom::Atom,
+    atom: Atom,
     value: Value,
     flags: crate::shape::PropertyFlags,
 ) {
@@ -516,8 +513,6 @@ fn attach_function_prototype(
     proto_parent: Option<ObjectId>,
     define_constructor: bool,
 ) {
-    let prototype_atom = vm.atoms.intern("prototype");
-    let constructor_atom = vm.atoms.intern("constructor");
     let mut proto_header = ObjHeader::new(ObjectKind::Ordinary);
     proto_header.shape = ShapeId::EMPTY;
     proto_header.proto = proto_parent;
@@ -528,12 +523,12 @@ fn attach_function_prototype(
     let ctor_flags =
         crate::shape::PropertyFlags::WRITABLE | crate::shape::PropertyFlags::CONFIGURABLE;
     if define_constructor {
-        define_plain_property(vm, proto_id, constructor_atom, closure_value, ctor_flags);
+        define_plain_property(vm, proto_id, Atom::CONSTRUCTOR, closure_value, ctor_flags);
     }
     define_plain_property(
         vm,
         closure,
-        prototype_atom,
+        Atom::PROTOTYPE,
         proto_value,
         crate::shape::PropertyFlags::WRITABLE,
     );

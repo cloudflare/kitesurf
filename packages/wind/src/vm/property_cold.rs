@@ -11,10 +11,10 @@ use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
 use super::Vm;
 use super::property::{
-    MISSING, array_length, atom_key_value, atom_text_is, bump_proto_if_needed,
-    canonical_numeric_index, find_hidden, get_property, is_callable, is_integer_indexed,
-    own_private, read_own_slot, shape_has_prop, type_error, typed_array_get,
-    typed_numeric_index_valid, typed_view, write_own_slot,
+    MISSING, array_length, atom_key_value, bump_proto_if_needed, canonical_numeric_index,
+    find_hidden, get_property, is_callable, is_integer_indexed, own_private, read_own_slot,
+    shape_has_prop, type_error, typed_array_get, typed_numeric_index_valid, typed_view,
+    write_own_slot,
 };
 pub(super) fn is_proxy_object(header: ObjHeader) -> bool {
     header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
@@ -370,7 +370,7 @@ pub(super) fn get_primitive_property(
     atom: Atom,
 ) -> Result<Value, JsError> {
     if let Some(id) = recv.as_string() {
-        if atom_text_is(vm, atom, "length") {
+        if atom == Atom::LENGTH {
             let length = vm.heap.strings.len(id);
             return Ok(Value::from_i32(length as i32));
         }
@@ -449,7 +449,7 @@ pub(super) fn get_on_object(
     if let Some(value) = dense_element(vm, header, atom) {
         return Ok(Some((Some(value), None)));
     }
-    if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
+    if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
         // Very long arrays keep their length only in the dictionary, and an element written
         // past the end updates only the elements, so the larger one is current.
         let dict = (header.shape == ShapeId::DICT).then_some(header.aux);
@@ -468,7 +468,7 @@ pub(super) fn get_on_object(
         return Ok(Some((Some(value), None)));
     }
     if header.kind == ObjectKind::TypedArray
-        && atom_text_is(vm, atom, "length")
+        && atom == Atom::LENGTH
         && let Some(view) = typed_view(vm, id)
         && view.kind != crate::realm::TYPED_DATA_VIEW
     {
@@ -611,7 +611,7 @@ fn named_own_configurable(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<bool
 }
 fn delete_own_key(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<bool, JsError> {
     let header = super::observe_closure_meta(vm, id, vm.heap.header(id), atom);
-    if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
+    if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
         return Ok(false);
     }
     if header.kind == ObjectKind::TypedArray
@@ -675,7 +675,7 @@ fn delete_property_raw(
     if let Some(text) = value.as_string() {
         let index = atom_index(vm, atom);
         let present = index.is_some_and(|i| i < vm.heap.strings.len(text));
-        return Ok(!present && !atom_text_is(vm, atom, "length"));
+        return Ok(!present && atom != Atom::LENGTH);
     }
     let Some(id) = value.as_object() else {
         return Ok(true);
@@ -858,8 +858,8 @@ fn materialize_function_prototype(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id:
 }
 #[rustfmt::skip]
 fn synthetic_own_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, header: ObjHeader, atom: Atom) -> Result<Option<PropDesc>, JsError> {
-    if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") { let writable = header.flags & FLAG_FROZEN == 0; return Ok(Some(PropDesc::data(Value::from_f64(f64::from(array_length(vm, id))), writable, false, false))); }
-    let (is_prototype, is_length, is_name) = (atom_text_is(vm, atom, "prototype"), atom_text_is(vm, atom, "length"), atom_text_is(vm, atom, "name"));
+    if header.kind == ObjectKind::Array && atom == Atom::LENGTH { let writable = header.flags & FLAG_FROZEN == 0; return Ok(Some(PropDesc::data(Value::from_f64(f64::from(array_length(vm, id))), writable, false, false))); }
+    let (is_prototype, is_length, is_name) = (atom == Atom::PROTOTYPE, atom == Atom::LENGTH, atom == Atom::NAME);
     if !(matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn) && (is_prototype || is_length || is_name)) { return Ok(None); }
     if is_prototype {
         let has_proto = if header.kind == ObjectKind::Closure { closure_has_prototype(vm, header) } else { header.flags & crate::heap::FLAG_CTOR != 0 && header.flags & crate::builtins::FLAG_NON_CONSTRUCTIBLE == 0 };
@@ -904,25 +904,13 @@ pub(crate) fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Result<
     let base = vm.enter_roots();
     vm.root_temp(value);
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
-    header.shape = ShapeId::EMPTY;
     header.proto = vm.intrinsics.object_proto;
-    let id = vm.rooted_alloc_object(SlabClass::Class3, header);
-    let result = Value::from_object(id);
-    vm.root_temp(result);
-    let dict_id = vm.heap.alloc_dict(DictObject::new());
-    let value_atom = vm.atoms.intern("value");
-    let done_atom = vm.atoms.intern("done");
-    if let Some(dict) = vm.heap.dicts.get_raw_mut(dict_id.raw()) {
-        dict.insert(value_atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED);
-        let flag = if done { Value::TRUE } else { Value::FALSE };
-        dict.insert(done_atom, PropertyFlags::DEFAULT, flag, Value::UNDEFINED);
-    }
-    let mut patched = vm.heap.header(id);
-    patched.shape = ShapeId::DICT;
-    patched.aux = dict_id.raw();
-    vm.heap.set_header(id, &patched);
+    let done = if done { Value::TRUE } else { Value::FALSE };
+    let properties = [(Atom::VALUE, value), (Atom::DONE, done)];
+    let flags = PropertyFlags::DEFAULT;
+    let id = super::iter::object_with(vm, SlabClass::Class1, header, flags, properties);
     vm.exit_roots(base);
-    Ok(result)
+    Ok(Value::from_object(id))
 }
 /// Implements the `in` operator with dense elements and proxy support.
 pub(crate) fn has_property_full(
@@ -935,7 +923,7 @@ pub(crate) fn has_property_full(
         return super::call_cold::has_private(vm, value, atom);
     }
     let Some(mut current) = value.as_object() else {
-        if value.is_string() && atom_text_is(vm, atom, "length") {
+        if value.is_string() && atom == Atom::LENGTH {
             return Ok(true);
         }
         return Ok(false);
@@ -982,7 +970,7 @@ pub(crate) fn has_property_full(
         } else if vm.heap.shapes.lookup(header.shape, atom).is_some() {
             return Ok(true);
         }
-        if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
+        if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
             return Ok(true);
         }
         let Some(proto) = header.proto else {

@@ -169,7 +169,7 @@ pub(crate) fn ordinary_own_descriptor(
     {
         return Ok(Some(PropDesc::data(value, true, true, true)));
     }
-    if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
+    if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
         let length = header
             .elements
             .map_or(0, |elements| vm.heap.elements.len(elements));
@@ -424,7 +424,7 @@ fn ordinary_define_own(
         };
         return crate::builtins::object::define_mapped_index(vm, id, index, &desc);
     }
-    if vm.heap.header(id).kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
+    if vm.heap.header(id).kind == ObjectKind::Array && atom == Atom::LENGTH {
         let desc = crate::builtins::object::Desc {
             value: desc.value,
             get: desc.get,

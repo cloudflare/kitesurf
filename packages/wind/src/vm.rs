@@ -6,6 +6,7 @@
 
 mod call;
 mod call_cold;
+pub(crate) use call::fast_prototype;
 pub(crate) use call_cold::construct_value as construct_value_inner;
 pub(crate) use call_cold::context_new_target;
 pub(crate) use call_cold::mark_new_target_prototype_read;
@@ -287,16 +288,14 @@ impl Default for Vm {
 impl Vm {
     /// Creates an empty VM.
     pub fn new() -> Self {
-        let mut atoms = AtomTable::new();
-        let atom_prototype = atoms.intern("prototype");
         Self {
             heap: Heap::new(),
-            atoms,
+            atoms: AtomTable::with_known_names(),
             pinned_atoms_end: 0,
             atoms_watermark: 0,
             chunks: ChunkArena::new(),
             intrinsics: Intrinsics::default(),
-            atom_prototype,
+            atom_prototype: Atom::PROTOTYPE,
             regs: Vec::new(),
             frames: Vec::new(),
             cold_frames: Vec::new(),

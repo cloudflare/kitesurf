@@ -20,6 +20,10 @@ use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, UpvalId, Value};
 use crate::vm::{NativeFn, Vm, encode_ext, get_property};
 
+mod instance_of;
+pub(crate) use instance_of::instance_of_operator;
+use instance_of::function_has_instance;
+
 use super::install::evaluate_script_source;
 use super::object::{add_method, define_data, get_global, is_callable, set_function_meta};
 use super::{R, arg, array_get, array_len, ctor, err, make_array, sval, to_bool, to_text, with_roots};
@@ -534,93 +538,6 @@ fn function_to_string(
         format!("function {name}() {{ [native code] }}")
     };
     Ok(sval(vm, &text))
-}
-
-pub(crate) fn instance_of_operator(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    constructor: Value,
-) -> R<Value> {
-    with_roots(vm, |vm| {
-        vm.root_temp(value);
-        vm.root_temp(constructor);
-        let handler_atom = Atom::from_symbol(super::symbol::SYMBOL_HAS_INSTANCE);
-        let handler = get_property(vm, host, constructor, handler_atom)?;
-        vm.root_temp(handler);
-        if !handler.is_nullish() {
-            if !is_callable(vm, handler) {
-                return Err(err(
-                    ErrorKind::TypeError,
-                    "Symbol.hasInstance is not callable",
-                ));
-            }
-            let result = vm.call_value(handler, constructor, &[value], host)?;
-            return Ok(if to_bool(vm, result) {
-                super::TRUE
-            } else {
-                super::FALSE
-            });
-        }
-        if !is_callable(vm, constructor) {
-            return Err(err(
-                ErrorKind::TypeError,
-                "Right-hand side of instanceof is not callable",
-            ));
-        }
-        ordinary_has_instance(vm, host, constructor, value)
-    })
-}
-
-fn ordinary_has_instance(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    constructor: Value,
-    value: Value,
-) -> R<Value> {
-    if !is_callable(vm, constructor) {
-        return Ok(super::FALSE);
-    }
-    if let Some(target) = bound_target(vm, constructor) {
-        return instance_of_operator(vm, host, value, target);
-    }
-    let Some(mut current) = value.as_object() else {
-        return Ok(super::FALSE);
-    };
-    let proto_atom = vm.atoms.intern("prototype");
-    let proto_value = get_property(vm, host, constructor, proto_atom)?;
-    let Some(proto_id) = proto_value.as_object() else {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Function has non-object prototype in instanceof check",
-        ));
-    };
-    loop {
-        let header = vm.heap.header(current);
-        let next = if header.kind == ObjectKind::Proxy {
-            crate::builtins::proxy::proxy_get_prototype_of(vm, host, current)?
-        } else if header.kind == ObjectKind::Host {
-            host.host_get_proto(vm, header.host_handle())?
-        } else {
-            header.proto
-        };
-        let Some(next) = next else {
-            return Ok(super::FALSE);
-        };
-        if next == proto_id {
-            return Ok(super::TRUE);
-        }
-        current = next;
-    }
-}
-
-fn function_has_instance(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    ordinary_has_instance(vm, host, this, arg(args, 0))
 }
 
 fn function_proto_noop(

@@ -127,8 +127,7 @@ pub(crate) fn get_iter(
     if let Some((iterator, next)) = iterator_pair(vm, host, source)? {
         return push_state(vm, host, IteratorState::Protocol { iterator, next });
     }
-    let next_atom = vm.atoms.intern("next");
-    let next = property::get_property(vm, host, source, next_atom)?;
+    let next = property::get_property(vm, host, source, Atom::NEXT)?;
     if property::is_callable(vm, next) {
         return push_state(
             vm,
@@ -313,7 +312,7 @@ pub(crate) fn iter_next_register(
 #[path = "iter_gen.rs"]
 mod iter_gen;
 pub(crate) use iter_gen::{
-    array_from_values, collect_window_values, spread_arguments, template_concat_values,
+    object_with, array_from_values, collect_window_values, spread_arguments, template_concat_values,
 };
 
 #[rustfmt::skip] mod gen_impl {

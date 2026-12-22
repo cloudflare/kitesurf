@@ -12,6 +12,7 @@ use crate::compiler::bytecode::{
     decode_sbx, decode_sjx, encode_abx,
 };
 use crate::error::Span;
+use crate::shape::PropertyFlags;
 
 pub(super) const PROLOGUE_CHUNK_FLAG: u16 = 1 << 15;
 const PROLOGUE_CACHE_GLOBAL: &str = "__ksGeneratorPrologueCache";
@@ -178,6 +179,25 @@ pub(crate) fn spread_arguments(
     flatten_values(vm, host, values)
 }
 
+/// Creates an object with `properties` on a shape that all objects made this way share. The
+/// caller keeps the values alive and picks a `class` with a slot for each of them.
+pub(crate) fn object_with<const N: usize>(
+    vm: &mut Vm,
+    class: SlabClass,
+    mut header: ObjHeader,
+    flags: PropertyFlags,
+    properties: [(Atom, Value); N],
+) -> ObjectId {
+    header.shape = ShapeId::EMPTY;
+    for (atom, _) in properties {
+        header.shape = vm.heap.shapes.transition(header.shape, atom, flags);
+    }
+    let id = vm.rooted_alloc_object(class, header);
+    for (slot, (_, value)) in (0..).zip(properties) {
+        vm.heap.set_inline_value(id, slot, value);
+    }
+    id
+}
 pub(crate) fn array_from_values(vm: &mut Vm, values: &[Value]) -> Value {
     let mut kind = ElementsKind::Empty;
     for (index, &value) in values.iter().enumerate() {
