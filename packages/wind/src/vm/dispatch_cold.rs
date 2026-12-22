@@ -165,6 +165,32 @@ impl Pin {
         unsafe { *self.ics.add(usize::from(index)) }
     }
 }
+impl Pin {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn reload_after_exception(
+        &mut self,
+        vm: &mut Vm,
+        chunk: &mut ChunkId,
+        pc: &mut u32,
+        base: &mut usize,
+    ) -> bool {
+        let Some(frame) = vm.frames.last().copied() else {
+            return false;
+        };
+        *pc = frame.pc;
+        *chunk = frame.chunk;
+        *base = frame.reg_base as usize;
+        if !self.reload_chunk(vm, frame.chunk) {
+            super::exception::fetch_error(vm, frame.chunk, frame.pc);
+            return false;
+        }
+        self.reload_regs(vm);
+        self.reload_cells(vm);
+        self.reload_closure(vm, frame.closure);
+        true
+    }
+}
 #[derive(Clone, Copy)]
 pub(super) enum CompareVerdict {
     Bool(bool),
