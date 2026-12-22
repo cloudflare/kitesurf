@@ -27,7 +27,10 @@ pub(super) fn define_data_prop(
     let result = if args.arg0 == DEFINE_FUNCTION_NAME {
         upvalue::name_function(vm, id, atom, value)
     } else {
-        property::define_data_property(vm, host, id, atom, value, member_flags(vm, id))
+        let flags = member_flags(vm, id);
+        let shape = vm.heap.shape_of(id);
+        vm.heap.shapes.prepare_with(shape, atom, flags);
+        property::define_data_property(vm, host, id, atom, value, flags)
     };
     match result {
         Ok(false) if args.arg0 == DEFINE_FUNCTION_NAME => {
