@@ -662,7 +662,7 @@ pub(crate) fn place_oof_candidates(
         ctx.fragments.set_border(frag_id, border);
         set_oof_local_ink(ctx, frag_id, width, height);
         if !viewport_fixed {
-            expand_cb_scroll_overflow(ctx, cb_box, cb_fragment, frag_id, rect);
+            expand_cb_scroll_overflow(ctx, cb_fragment, frag_id, rect);
         }
         placed.push(PlacedOof {
             fragment: frag_id,
@@ -694,18 +694,10 @@ fn set_oof_local_ink(ctx: &mut LayoutCtx<'_>, frag_id: FragmentId, width: f32, h
 
 fn expand_cb_scroll_overflow(
     ctx: &mut LayoutCtx<'_>,
-    cb_box: BoxId,
     cb_fragment: FragmentId,
     child_frag: FragmentId,
     rect: PhysicalRect,
 ) {
-    if ctx
-        .boxes
-        .style(cb_box)
-        .is_some_and(BoxStyle::has_contain_cb)
-    {
-        return;
-    }
     let Some((child_scroll, child_clips, child_margin)) = ctx.fragments.get(child_frag).map(|f| {
         (
             f.scroll_overflow(ctx.fragments),

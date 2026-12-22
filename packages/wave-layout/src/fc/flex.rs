@@ -546,7 +546,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let Some(fragment) = ctx.fragments.get(frag) else { continue };
             let ink_overflow = fragment.ink_overflow(ctx.fragments);
             let margin = fragment.margin(ctx.fragments);
-            let size = scroll_end.child_size(fragment, ctx.fragments, margin.right, margin.bottom);
+            let size = scroll_end.child_size(fragment, ctx.fragments, margin.right, margin.bottom, (rel_x, rel_y));
             let ink_parent = PhysicalRect {
                 x: fragment.border_rect.x + ink_overflow.x,
                 y: fragment.border_rect.y + ink_overflow.y,

@@ -506,11 +506,7 @@ mod inner {
         let ink_overflow = union_rect(border_local, ink);
         let scroll_width = max_x.max(border_phys.width) - min_x.min(0.0);
         let scroll_height = max_y.max(border_phys.height) - min_y.min(0.0);
-        let scroll_overflow = if style.has_contain_cb() {
-            border_phys
-        } else {
-            PhysicalSize { width: scroll_width, height: scroll_height }
-        };
+        let scroll_overflow = PhysicalSize { width: scroll_width, height: scroll_height };
         if let Some(fragment) = ctx.fragments.get_mut(fragment_id) {
             fragment.border_rect = border_rect;
             fragment.set_first_baseline(first_baseline);
@@ -815,7 +811,7 @@ mod inner {
             let cmin = intrinsic.min_content.max(0.0) + pb_inline + outer_m;
             let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + pb_inline + outer_m;
             self.intrinsic.add(style, cmin, cmax);
-            self.include_child(fragment, physical_margin);
+            self.include_child(fragment, physical_margin, (rel_x, rel_y));
         }
 
         fn layout_float_box(&mut self, child: BoxId, kind: BoxKind, space: &ConstraintSpace, content_width: f32, pb_inline: f32, orthogonal: bool) -> (FragmentId, IntrinsicSizes) {
@@ -1085,7 +1081,7 @@ mod inner {
             // Solving an over-constrained width can turn a zero end margin
             // negative. That adjustment only positions the box, not its overflow.
             let scroll_margin = logical_to_physical_margins(edges.logical.margin, self.mode, self.dir);
-            self.include_child(fragment, scroll_margin);
+            self.include_child(fragment, scroll_margin, (rel_x, rel_y));
             let outer_pb = logical_inline_extent(edges);
             let outer_m = margin_logical.inline_start.unwrap_or(0.0) + margin_logical.inline_end.unwrap_or(0.0);
             let cmin = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
@@ -1136,7 +1132,7 @@ mod inner {
             }
         }
 
-        fn include_child(&mut self, fragment_id: FragmentId, margin: PhysicalEdges) {
+        fn include_child(&mut self, fragment_id: FragmentId, margin: PhysicalEdges, rel: (f32, f32)) {
             let Some(fragment) = self.ctx.fragments.get(fragment_id) else { return };
             let border = fragment.border_rect;
             let ink = fragment.ink_overflow(self.ctx.fragments);
@@ -1150,7 +1146,8 @@ mod inner {
             }
             let margin_x = if self.reverse_x { margin.left } else { margin.right };
             let margin_y = if self.reverse_y { margin.top } else { margin.bottom };
-            let size = self.scroll_end.child_size(fragment, self.ctx.fragments, margin_x, margin_y);
+            let shift = (if self.reverse_x { -rel.0 } else { rel.0 }, if self.reverse_y { -rel.1 } else { rel.1 });
+            let size = self.scroll_end.child_size(fragment, self.ctx.fragments, margin_x, margin_y, shift);
             if self.reverse_x {
                 self.min_x = self.min_x.min(border.x + border.width - size.width);
             } else {
@@ -1199,14 +1196,8 @@ mod inner {
     }
 
     fn is_self_collapsing(style: &BoxStyle, border_rect: &PhysicalRect, edges: &ResolvedEdges) -> bool {
-        let vertical = style.writing_mode.is_vertical();
-        let block_size = if vertical { border_rect.width } else { border_rect.height };
-        let block_style = if vertical { style.width } else { style.height };
-        let min_block = if vertical { style.min_width } else { style.min_height };
+        let block_size = if style.writing_mode.is_vertical() { border_rect.width } else { border_rect.height };
         block_size <= 0.0
-            && (block_style.is_auto() || matches!(block_style, LengthPctAuto::Px(px) if px == 0.0))
-            && (matches!(min_block, LengthPctAuto::Auto)
-                || matches!(min_block, LengthPctAuto::Px(px) if px == 0.0))
             && edges.logical.border.block_start == 0.0 && edges.logical.border.block_end == 0.0
             && edges.logical.padding.block_start == 0.0 && edges.logical.padding.block_end == 0.0
             && !matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable | DisplayMode::TableRowGroup | DisplayMode::TableRow | DisplayMode::TableCell)

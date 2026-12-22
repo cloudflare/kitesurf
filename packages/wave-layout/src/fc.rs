@@ -975,6 +975,7 @@ impl ScrollEnd {
         tree: &FragmentTree,
         margin_x: f32,
         margin_y: f32,
+        shift: (f32, f32),
     ) -> PhysicalSize {
         let rect = child.border_rect;
         let mut size = PhysicalSize {
@@ -986,15 +987,20 @@ impl ScrollEnd {
             size.width = size.width.max(scroll.width);
             size.height = size.height.max(scroll.height);
         }
-        // End padding follows the direct child's margin edge, not descendant
-        // overflow. A positive margin can collapse outside a non-scroller.
+        // End padding follows the direct child's flow margin edge and only a
+        // scroller extends it; a relative offset does not move that edge.
         let margin = |m: f32| if self.include_margins { m } else { m.min(0.0) };
+        let (pad_x, pad_y) = if self.include_margins {
+            (self.padding_x, self.padding_y)
+        } else {
+            (0.0, 0.0)
+        };
         size.width = size
             .width
-            .max(rect.width + margin(margin_x) + self.padding_x);
+            .max(rect.width + margin(margin_x) + pad_x - shift.0);
         size.height = size
             .height
-            .max(rect.height + margin(margin_y) + self.padding_y);
+            .max(rect.height + margin(margin_y) + pad_y - shift.1);
         size
     }
 }

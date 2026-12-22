@@ -2359,7 +2359,16 @@ fn transform_op(
         TransformOperation::Rotate3D(x, y, z, angle) => rotation_mat4(*x, *y, *z, angle.radians()),
         TransformOperation::RotateX(angle) => rotation_mat4(1.0, 0.0, 0.0, angle.radians()),
         TransformOperation::RotateY(angle) => rotation_mat4(0.0, 1.0, 0.0, angle.radians()),
-        TransformOperation::Perspective(_) => return None,
+        TransformOperation::Perspective(p) => {
+            let distance = p.infinity_or(absolute_length);
+            if distance.is_finite() && distance > 0.0 {
+                let mut matrix = IDENTITY4;
+                matrix[11] = -1.0 / distance;
+                matrix
+            } else {
+                IDENTITY4
+            }
+        }
         _ => return None,
     };
     Some((matrix, transform_op_is_3d(op)))
