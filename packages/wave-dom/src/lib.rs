@@ -14,6 +14,7 @@ pub mod flat_tree;
 pub mod parse;
 mod presentational_hints;
 mod simple_query;
+mod style_snapshot;
 pub mod stylo_bridge;
 pub mod text_buf;
 pub mod ua_css;
@@ -108,6 +109,8 @@ pub const NODE_STYLE_DESCENDANT_DIRTY: u8 = 1 << 1;
 pub const NODE_LAYOUT_DIRTY: u8 = 1 << 2;
 pub const NODE_LAYOUT_DESCENDANT_DIRTY: u8 = 1 << 3;
 pub const NODE_STYLE_SUBTREE_DIRTY: u8 = 1 << 4;
+pub const NODE_HAS_SNAPSHOT: u8 = 1 << 5;
+pub const NODE_HANDLED_SNAPSHOT: u8 = 1 << 6;
 
 const NODE_INDEX_BITS: u32 = 24;
 const NODE_INDEX_MASK: u32 = (1 << NODE_INDEX_BITS) - 1;
@@ -213,6 +216,10 @@ impl TreeLinks {
     pub const NODE_LAYOUT_DESCENDANT_DIRTY: u8 = NODE_LAYOUT_DESCENDANT_DIRTY;
     /// Lazy whole-subtree style dirty bit expanded during collection.
     pub const NODE_STYLE_SUBTREE_DIRTY: u8 = NODE_STYLE_SUBTREE_DIRTY;
+    /// Whether the node has a pending style snapshot.
+    pub const NODE_HAS_SNAPSHOT: u8 = NODE_HAS_SNAPSHOT;
+    /// Whether the node's style snapshot was already processed.
+    pub const NODE_HANDLED_SNAPSHOT: u8 = NODE_HANDLED_SNAPSHOT;
 
     /// Create unlinked links for a node of `kind`.
     pub fn new(kind: NodeKind) -> Self {
@@ -497,6 +504,7 @@ pub struct Document {
     damage: Damage,
     pub(crate) inline_styles_dirty: bool,
     pub(crate) full_restyle_needed: bool,
+    pub(crate) style_snapshots: Option<Box<style::selector_parser::SnapshotMap>>,
     style_epoch: u32,
 }
 
@@ -581,6 +589,7 @@ impl Document {
             damage: Damage::ALL,
             inline_styles_dirty: false,
             full_restyle_needed: true,
+            style_snapshots: None,
             style_epoch: 0,
         }
     }
@@ -2331,7 +2340,9 @@ impl Document {
         };
         let parent = self.links(node).and_then(|links| links.parent);
         let old_empty = self.text_buf.get(old_span).trim().is_empty();
+        let old_is_empty = self.text_buf.get(old_span).is_empty();
         let new_empty = text.trim().is_empty();
+        let new_is_empty = text.is_empty();
         let Some(span) = self.text_spans.get_mut(idx) else {
             return false;
         };
@@ -2344,8 +2355,15 @@ impl Document {
             if old_empty != new_empty {
                 self.damage.insert(Damage::CONSTRUCT_BOX);
             }
-            self.refresh_element_state(parent);
-            self.mark_style_change_at(parent);
+            let state_changed = self.refresh_element_state(parent);
+            if old_is_empty != new_is_empty
+                || state_changed
+                || self.has_auto_dir_scope_above(parent)
+            {
+                self.mark_style_change_at(parent);
+            } else {
+                self.mark_node_dirty(parent, true, false);
+            }
             if is_style_element(self, parent) {
                 self.update_style_element(parent);
             }
@@ -2363,8 +2381,10 @@ impl Document {
         };
         let parent = self.links(node).and_then(|links| links.parent);
         let old_empty = self.text_buf.get(old_span).trim().is_empty();
+        let old_is_empty = self.text_buf.get(old_span).is_empty();
         let new_span = self.text_buf.append_in_place(old_span, extra);
         let new_empty = self.text_buf.get(new_span).trim().is_empty();
+        let new_is_empty = self.text_buf.get(new_span).is_empty();
         if let Some(span) = self.text_spans.get_mut(idx) {
             *span = new_span;
         }
@@ -2376,8 +2396,15 @@ impl Document {
             if old_empty != new_empty {
                 self.damage.insert(Damage::CONSTRUCT_BOX);
             }
-            self.refresh_element_state(parent);
-            self.mark_style_change_at(parent);
+            let state_changed = self.refresh_element_state(parent);
+            if old_is_empty != new_is_empty
+                || state_changed
+                || self.has_auto_dir_scope_above(parent)
+            {
+                self.mark_style_change_at(parent);
+            } else {
+                self.mark_node_dirty(parent, true, false);
+            }
             if is_style_element(self, parent) {
                 self.update_style_element(parent);
             }
@@ -2625,6 +2652,14 @@ impl Document {
         let affects_generated_content = self.attr_affects_generated_content(node, &local, ns);
         let updates_style_sheet = ns == NamespaceId::None
             && (local == local_name!("media") || local == local_name!("type"));
+        let precise = self.snapshot_before_attribute_change(
+            node,
+            &local,
+            ns,
+            custom_ns,
+            ns == NamespaceId::Custom,
+            Some(value),
+        );
         {
             let Some(el) = self.elements.get_mut(idx) else {
                 return false;
@@ -2656,7 +2691,9 @@ impl Document {
         }
         self.refresh_element_state(node);
         self.mark_node_dirty(node, true, true);
-        self.mark_style_change_at(node);
+        if !precise {
+            self.mark_style_change_at(node);
+        }
         if is_dir {
             self.mark_style_subtree_dirty(node);
         }
@@ -2750,6 +2787,8 @@ impl Document {
             && self.is_html_tag(node, "option");
         let affects_slots = is_slot_attr(local, ns);
         let affects_generated_content = self.attr_affects_generated_content(node, local, ns);
+        let precise =
+            self.snapshot_before_attribute_change(node, local, ns, custom_ns, exact_custom, None);
         let removed = {
             let Some(el) = self.elements.get_mut(idx) else {
                 return false;
@@ -2780,7 +2819,9 @@ impl Document {
         }
         self.refresh_element_state(node);
         self.mark_node_dirty(node, true, true);
-        self.mark_style_change_at(node);
+        if !precise {
+            self.mark_style_change_at(node);
+        }
         if is_dir {
             self.mark_style_subtree_dirty(node);
         }
@@ -2847,6 +2888,10 @@ impl Document {
             return false;
         }
         let depends = self.style_depends_on_state(state);
+        let state_changed = self
+            .element(node)
+            .is_some_and(|el| el.state.contains(state) != enabled);
+        let precise = depends && (!state_changed || self.snapshot_before_change(node, None));
         let remove_entry = {
             let rare = self.rare_doc_mut();
             let entry = rare
@@ -2875,7 +2920,9 @@ impl Document {
         }
         if depends {
             self.mark_node_dirty(node, true, true);
-            self.mark_style_change_at(node);
+            if !precise {
+                self.mark_style_change_at(node);
+            }
             self.damage
                 .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         }
@@ -3216,9 +3263,12 @@ impl Document {
     }
 
     fn refresh_form_control_state(&mut self, node: NodeId) {
+        let precise = self.snapshot_before_change(node, None);
         self.refresh_element_state(node);
         self.mark_node_dirty(node, true, true);
-        self.mark_style_change_at(node);
+        if !precise {
+            self.mark_style_change_at(node);
+        }
         self.mark_preserve_damage();
         self.damage
             .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
@@ -3233,12 +3283,8 @@ impl Document {
             return false;
         };
         let (is_toggle, changed) = match state {
-            FormControlState::Checkbox { checked: live, .. } => {
-                (true, std::mem::replace(live, checked) != checked)
-            }
-            FormControlState::Radio { checked: live } => {
-                (true, std::mem::replace(live, checked) != checked)
-            }
+            FormControlState::Checkbox { checked: live, .. } => (true, *live != checked),
+            FormControlState::Radio { checked: live } => (true, *live != checked),
             _ => (false, false),
         };
         if !is_toggle {
@@ -3248,10 +3294,20 @@ impl Document {
         if !changed {
             return true;
         }
+        let precise = self.snapshot_before_change(node, None);
+        if let Some(
+            FormControlState::Checkbox { checked: live, .. }
+            | FormControlState::Radio { checked: live },
+        ) = self.ensure_form_control_state(node)
+        {
+            *live = checked;
+        }
         self.refresh_element_state(node);
         // The layout bit feeds the style-only resolve's paint-node fallback.
         self.mark_node_dirty(node, true, true);
-        self.mark_style_change_at(node);
+        if !precise {
+            self.mark_style_change_at(node);
+        }
         self.mark_damage(Damage::STYLE | Damage::PAINT);
         true
     }
@@ -5057,6 +5113,7 @@ impl Document {
         let old_range = old_parent.map(|old| self.child_list_range_for_removal(old, child));
         if old_parent.is_some() {
             self.invalidate_relative_selectors_for_removal(child);
+            self.drop_style_snapshots_in_subtree(child);
         }
         self.detach_links(child);
         self.purge_slot_maps_for_subtree(child);
@@ -5184,6 +5241,7 @@ impl Document {
         let old_range = old_parent.map(|old| self.child_list_range_for_removal(old, child));
         if old_parent.is_some() {
             self.invalidate_relative_selectors_for_removal(child);
+            self.drop_style_snapshots_in_subtree(child);
         }
         self.detach_links(child);
         self.purge_slot_maps_for_subtree(child);
@@ -5294,6 +5352,7 @@ impl Document {
         let old_parent = self.links(node).and_then(|links| links.parent);
         let old_range = old_parent.map(|old| self.child_list_range_for_removal(old, node));
         self.invalidate_relative_selectors_for_removal(node);
+        self.drop_style_snapshots_in_subtree(node);
         self.subtract_connected_styles(node);
         self.detach_links(node);
         self.purge_slot_maps_for_subtree(node);
@@ -5362,6 +5421,14 @@ impl Document {
         }
         self.maybe_refresh_base_after_removal(node);
         self.free_subtree(node, on_drop);
+        if old_parent == Some(self.root)
+            && self
+                .links(self.root)
+                .and_then(|links| links.first_child)
+                .is_none()
+        {
+            self.clear_style_snapshots();
+        }
         if let Some(parent) = old_parent {
             if is_style_element(self, parent) {
                 self.update_style_element(parent);
@@ -6542,10 +6609,14 @@ impl Document {
     }
 
     fn refresh_state_and_mark(&mut self, node: NodeId) {
-        if self.refresh_element_state(node)
-            && self.links(node).is_some_and(|links| links.parent.is_some())
-        {
-            self.mark_style_change_at(node);
+        let mark = self.links(node).is_some_and(|links| links.parent.is_some());
+        let precise = mark && self.snapshot_before_change(node, None);
+        if self.refresh_element_state(node) && mark {
+            if precise {
+                self.mark_node_dirty(node, true, true);
+            } else {
+                self.mark_style_change_at(node);
+            }
         }
     }
 
@@ -6618,6 +6689,7 @@ impl Document {
                 stack.push(child_id);
                 child = next;
             }
+            self.drop_style_snapshot(node);
             let Some(freed) = self.nodes.free(node.index()) else {
                 continue;
             };
@@ -8439,6 +8511,8 @@ mod tests {
         doc.append_child(clean, clean_child);
         doc.add_author_stylesheet("#a.hot { color: red; }");
         doc.resolve_styles();
+        let clean_before = computed_color(&doc, clean);
+        let clean_child_before = computed_color(&doc, clean_child);
         doc.clear_style_dirty();
         doc.set_attr(changed, LocalName::from("id"), NamespaceId::None, None, "a");
         doc.set_attr(
@@ -8448,11 +8522,11 @@ mod tests {
             None,
             "hot",
         );
-        let dirty = doc.collect_style_dirty_elements();
-        assert!(dirty.contains(&changed));
-        assert!(dirty.contains(&changed_child));
-        assert!(!dirty.contains(&clean));
-        assert!(!dirty.contains(&clean_child));
+        doc.resolve_styles();
+        assert_eq!(computed_color(&doc, changed), red());
+        assert_eq!(computed_color(&doc, changed_child), red());
+        assert_eq!(computed_color(&doc, clean), clean_before);
+        assert_eq!(computed_color(&doc, clean_child), clean_child_before);
     }
 
     #[test]

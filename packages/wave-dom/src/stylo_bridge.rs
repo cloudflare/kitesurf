@@ -114,6 +114,17 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     pub(crate) static MARKER_PROBES: Cell<u32> = const { Cell::new(0) };
+    static RESTYLE_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_restyle_count() {
+    RESTYLE_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn restyle_count() -> usize {
+    RESTYLE_COUNT.with(|count| count.get())
 }
 
 struct PartCollectionGuard;
@@ -377,7 +388,7 @@ impl<'a> WaveNode<'a> {
         }
     }
 
-    fn mark_ancestors_dirty(&self) {
+    pub(crate) fn mark_ancestors_dirty(&self) {
         let ptr = self.doc() as *const Document as *mut Document;
         // SAFETY: single-threaded invalidation owns the document.
         unsafe {
@@ -1317,9 +1328,21 @@ impl<'doc> TElement for WaveNode<'doc> {
                 != 0
         })
     }
-    fn has_snapshot(&self) -> bool { false }
-    fn handled_snapshot(&self) -> bool { false }
-    unsafe fn set_handled_snapshot(&self) {}
+    fn has_snapshot(&self) -> bool {
+        self.links().is_some_and(|links| links.flags & crate::NODE_HAS_SNAPSHOT != 0)
+    }
+    fn handled_snapshot(&self) -> bool {
+        self.links().is_some_and(|links| links.flags & crate::NODE_HANDLED_SNAPSHOT != 0)
+    }
+    unsafe fn set_handled_snapshot(&self) {
+        let ptr = self.doc() as *const Document as *mut Document;
+        // SAFETY: single-threaded style invalidation owns the document.
+        unsafe {
+            if let Some(links) = (*ptr).links_mut(self.node_id()) {
+                links.flags |= crate::NODE_HANDLED_SNAPSHOT;
+            }
+        }
+    }
     unsafe fn set_dirty_descendants(&self) {
         let ptr = self.doc() as *const Document as *mut Document;
         // SAFETY: single-threaded style invalidation owns the document.
@@ -1526,6 +1549,14 @@ impl<'doc> TElement for WaveNode<'doc> {
         let flags = self
             .element()
             .map_or_else(ElementSelectorFlags::empty, |el| el.selector_flags());
+        if flags.intersects(
+            ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
+                | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
+        ) {
+            // A fast-rejected `:has()` anchor gets no direction flag, so let the
+            // invalidation reach it and re-match exactly.
+            return ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING;
+        }
         if flags.contains(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING) {
             ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING
         } else if flags.contains(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR) {
@@ -1675,6 +1706,10 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         };
         // SAFETY: the single-threaded traversal owns exclusive access to each node.
         let mut data = unsafe { element.ensure_data() };
+        #[cfg(test)]
+        if !data.hint.is_empty() {
+            RESTYLE_COUNT.with(|count| count.set(count.get() + 1));
+        }
         // When an outer font changes, stylo restyles only what uses font-relative units. It does
         // not see those of a lazy `::marker`, so remember that the item got the hint.
         let has_font_hint = data
@@ -2092,21 +2127,40 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     });
     let mut should_traverse =
         root_id.is_some() && (full_restyle || !dirty_elements.is_empty() || root_dirty);
-    if let Some(root_id) = root_id {
+    // Snapshot handling starts after the stylist flush so any stylesheet step added at the
+    // top of this function is included, and stays self-contained from take to finish.
+    let style_snapshots = if let Some(root_id) = root_id {
         let invalidations = {
             let guard = doc.shared_lock.read();
             let guards = StylesheetGuards::same(&guard);
             doc.stylist.flush(&guards)
         };
+        let style_snapshots = doc.take_style_snapshots();
         if !invalidations.is_empty() {
             let doc_ref: &Document = doc;
             let _doc_guard = DocGuard::set(doc_ref);
             let root = handle(root_id);
-            if invalidations.process_style(root, None) {
+            if invalidations.process_style(root, style_snapshots.as_deref()) {
                 should_traverse = true;
             }
         }
-    }
+        if let Some(snapshots) = style_snapshots.as_deref() {
+            doc.invalidate_relative_selectors(snapshots);
+        }
+        let root_dirty_after = doc.links(root_id).is_some_and(|links| {
+            links.flags
+                & (NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | crate::NODE_STYLE_SUBTREE_DIRTY)
+                != 0
+        }) || doc
+            .element(root_id)
+            .is_some_and(|el| !el.stylo_data.borrow().hint.is_empty());
+        should_traverse |= root_dirty_after;
+        style_snapshots
+    } else {
+        doc.take_style_snapshots()
+    };
+    let empty_snapshots = SnapshotMap::new();
+    let shared_snapshots = style_snapshots.as_deref().unwrap_or(&empty_snapshots);
     if should_traverse {
         let root_id = root_id.expect("root id checked above");
         // All `&mut Document` mutations are complete; derive the shared pointer strictly
@@ -2121,7 +2175,6 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
                 data.hint.insert(RestyleHint::restyle_subtree());
             }
         }
-        let snapshots = SnapshotMap::new();
         let shared = SharedStyleContext {
             stylist: doc_ref.stylist.as_ref(),
             visited_styles_enabled: false,
@@ -2133,7 +2186,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             } else {
                 TraversalFlags::empty()
             },
-            snapshot_map: &snapshots,
+            snapshot_map: shared_snapshots,
             animations: doc_ref.animations().clone(),
             registered_speculative_painters: &NO_PAINTERS,
         };
@@ -2148,6 +2201,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             traverse_dom(&recalc, token, None);
         }
     }
+    doc.finish_style_snapshots(style_snapshots);
     let markers = restyle_markers(doc);
     for &(item, damage) in &markers {
         RESTYLE_PAINT_CHANGED.with(|flag| flag.set(true));
@@ -2459,7 +2513,8 @@ pub fn style_with_parent(
     let _doc_guard = DocGuard::set(doc);
     let guard = doc.shared_lock.read();
     let guards = StylesheetGuards::same(&guard);
-    let snapshots = SnapshotMap::new();
+    let empty_snapshots = SnapshotMap::new();
+    let snapshots = doc.style_snapshots.as_deref().unwrap_or(&empty_snapshots);
     let shared = SharedStyleContext {
         stylist: doc.stylist(),
         visited_styles_enabled: false,
@@ -2467,7 +2522,7 @@ pub fn style_with_parent(
         guards,
         current_time_for_animations: 0.0,
         traversal_flags: TraversalFlags::empty(),
-        snapshot_map: &snapshots,
+        snapshot_map: snapshots,
         animations: doc.animations().clone(),
         registered_speculative_painters: &NO_PAINTERS,
     };
@@ -2500,7 +2555,8 @@ pub fn resolve_undisplayed_style(doc: &Document, node: NodeId) -> Option<ServoAr
     let _doc_guard = DocGuard::set(doc);
     let guard = doc.shared_lock.read();
     let guards = StylesheetGuards::same(&guard);
-    let snapshots = SnapshotMap::new();
+    let empty_snapshots = SnapshotMap::new();
+    let snapshots = doc.style_snapshots.as_deref().unwrap_or(&empty_snapshots);
     let shared = SharedStyleContext {
         stylist: doc.stylist(),
         visited_styles_enabled: false,
@@ -2508,7 +2564,7 @@ pub fn resolve_undisplayed_style(doc: &Document, node: NodeId) -> Option<ServoAr
         guards,
         current_time_for_animations: 0.0,
         traversal_flags: TraversalFlags::empty(),
-        snapshot_map: &snapshots,
+        snapshot_map: snapshots,
         animations: doc.animations().clone(),
         registered_speculative_painters: &NO_PAINTERS,
     };
