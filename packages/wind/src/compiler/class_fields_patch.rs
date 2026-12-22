@@ -32,8 +32,9 @@ pub(super) fn hidden_field_load(dst: u8, atom_idx: u16) -> [u32; 2] {
 
 pub(super) fn prepend_code(body: &mut ChunkBody, prefix: &[u32], span: Span) {
     body.code.splice(0..0, prefix.iter().copied());
-    body.spans
-        .splice(0..0, core::iter::repeat_n(span, prefix.len()));
+    let mut spans = body.spans.unpack();
+    spans.splice(0..0, core::iter::repeat_n(span, prefix.len()));
+    body.spans = SpanTable::pack(&spans);
     let shift = prefix.len() as u32;
     for handler in &mut body.handlers {
         handler.try_start += shift;
@@ -102,7 +103,7 @@ pub(super) fn insert_fields_after_super(
     span: Span,
 ) -> Result<(), JsError> {
     let old_code = core::mem::take(&mut body.code);
-    let old_spans = core::mem::take(&mut body.spans);
+    let old_spans = body.spans.unpack();
     let old_len = old_code.len();
     let mut new_code: Vec<u32> = Vec::with_capacity(old_len + insert.len() * 2);
     let mut new_spans: Vec<Span> = Vec::with_capacity(old_len + insert.len() * 2);
@@ -192,6 +193,6 @@ pub(super) fn insert_fields_after_super(
             .unwrap_or(handler.handler_pc);
     }
     body.code = new_code;
-    body.spans = new_spans;
+    body.spans = SpanTable::pack(&new_spans);
     Ok(())
 }

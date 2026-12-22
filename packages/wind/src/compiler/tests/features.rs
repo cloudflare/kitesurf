@@ -592,7 +592,9 @@ fn verifier_rejects_corrupted_register_const_ic_jump_and_handler() {
     assert!(verify_chunk(&bad_handler).is_err());
 
     let mut bad_span = base;
-    bad_span.spans.pop();
+    let mut spans = bad_span.spans.unpack();
+    spans.pop();
+    bad_span.spans = SpanTable::pack(&spans);
     assert!(verify_chunk(&bad_span).is_err());
 }
 

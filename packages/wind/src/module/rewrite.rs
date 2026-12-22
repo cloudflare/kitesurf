@@ -183,10 +183,10 @@ fn rewrite_body(
                     .atoms
                     .get(atom_index as usize)
                     .ok_or_else(|| internal("module atom index"))?;
-                let span = body.spans.get(pc).copied().unwrap_or_default();
                 let immutable_hit = immutable.iter().find(|entry| entry.atom == old);
                 let is_init = immutable_hit
-                    .is_some_and(|entry| entry.init_span.is_some_and(|init| init == span));
+                    .and_then(|entry| entry.init_span)
+                    .is_some_and(|init| body.spans.get(pc) == Some(init));
                 if immutable_hit.is_some() && !is_init && body.max_regs <= 254 {
                     let base = match scratch {
                         Some(base) => base,

@@ -294,7 +294,7 @@ impl WindRuntime {
                         let pics: usize = body.pics.iter().map(pic_size).sum();
                         let ics = body.ics.len() * std::mem::size_of::<InlineCache>() + pics;
                         ic_bytes += ics as u64;
-                        map_bytes += body.spans.len() as u64 * 8;
+                        map_bytes += body.spans.bytes() as u64;
                         let nested = body.upvalues.len() * std::mem::size_of::<UpvalueDesc>()
                             + body.handlers.len() * std::mem::size_of::<ExceptionHandler>();
                         let atoms = body.atoms.len() * std::mem::size_of::<Atom>();

@@ -16,7 +16,6 @@ use super::{
 };
 use crate::atom::Atom;
 use crate::compiler::lazy_store::LazyStore;
-use crate::error::Span;
 use crate::gc::ReachedCode;
 use crate::heap::trim_list;
 use crate::host::CodeStore;
@@ -376,7 +375,7 @@ impl ChunkArena {
                     body.source_span.end.saturating_sub(body.source_span.start) as usize;
             }
             ic_bytes += body.ics.len() * size_of::<InlineCache>();
-            source_map_bytes += body.spans.len() * size_of::<Span>();
+            source_map_bytes += body.spans.bytes();
             other_bytes += body.consts.len() * size_of::<Value>()
                 + body.atoms.len() * size_of::<Atom>()
                 + body.upvalues.len() * size_of::<UpvalueDesc>()

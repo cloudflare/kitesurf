@@ -12,8 +12,8 @@ use super::*;
 use crate::builtins::array_ops::kind_from_values;
 use crate::error::{ErrorKind, JsError};
 use crate::compiler::bytecode::{
-    ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, decode_a, decode_bx, decode_c, decode_op,
-    decode_sbx, decode_sjx, encode_abx,
+    ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, SpanReader, SpanTable, decode_a, decode_bx,
+    decode_c, decode_op, decode_sbx, decode_sjx, encode_abx,
 };
 use crate::error::Span;
 use crate::shape::PropertyFlags;
@@ -279,10 +279,6 @@ pub(crate) fn template_concat_window(
     Ok(value)
 }
 
-fn span_at(spans: &[Span], index: usize) -> Span {
-    spans.get(index).copied().unwrap_or_default()
-}
-
 fn instruction_words(op: Opcode) -> usize {
     match op {
         Opcode::Ext
@@ -300,12 +296,16 @@ fn instruction_words(op: Opcode) -> usize {
     }
 }
 
-fn default_guard_end(body: &ChunkBody, pc: usize, cmp: u8) -> Option<usize> {
+fn default_guard_end(
+    body: &ChunkBody,
+    mut spans: SpanReader<'_>,
+    pc: usize,
+    cmp: u8,
+) -> Option<usize> {
     let func_span = body.source_span;
     let code = &body.code;
-    let spans = &body.spans;
     let eq = *code.get(pc + 1)?;
-    if span_at(spans, pc + 1) != func_span
+    if spans.at(pc + 1) != func_span
         || decode_op(eq) != Opcode::StrictEq
         || decode_a(eq) != cmp
         || decode_c(eq) != cmp
@@ -313,7 +313,7 @@ fn default_guard_end(body: &ChunkBody, pc: usize, cmp: u8) -> Option<usize> {
         return None;
     }
     let jmp = *code.get(pc + 2)?;
-    if span_at(spans, pc + 2) != func_span {
+    if spans.at(pc + 2) != func_span {
         return None;
     }
     if decode_op(jmp) == Opcode::JmpIfFalse && decode_a(jmp) == cmp {
@@ -324,7 +324,7 @@ fn default_guard_end(body: &ChunkBody, pc: usize, cmp: u8) -> Option<usize> {
         && decode_a(jmp) == cmp
         && decode_bx(jmp) == 1
         && let Some(&tail) = code.get(pc + 3)
-        && span_at(spans, pc + 3) == func_span
+        && spans.at(pc + 3) == func_span
         && decode_op(tail) == Opcode::Jmp
     {
         let target = pc as i64 + 4 + i64::from(decode_sjx(tail));
@@ -333,12 +333,12 @@ fn default_guard_end(body: &ChunkBody, pc: usize, cmp: u8) -> Option<usize> {
     None
 }
 
-fn next_func_span_pc(body: &ChunkBody, start: usize) -> Option<usize> {
+fn next_func_span_pc(body: &ChunkBody, mut spans: SpanReader<'_>, start: usize) -> Option<usize> {
     let func_span = body.source_span;
     let mut pc = start;
     while pc < body.code.len() {
         let op = decode_op(body.code[pc]);
-        if span_at(&body.spans, pc) == func_span {
+        if spans.at(pc) == func_span {
             return Some(pc);
         }
         pc += instruction_words(op);
@@ -346,9 +346,9 @@ fn next_func_span_pc(body: &ChunkBody, start: usize) -> Option<usize> {
     None
 }
 
-fn is_implicit_return(body: &ChunkBody, pc: usize) -> bool {
+fn is_implicit_return(body: &ChunkBody, mut spans: SpanReader<'_>, pc: usize) -> bool {
     let len = body.code.len();
-    if pc + 1 >= len || span_at(&body.spans, pc + 1) != body.source_span {
+    if pc + 1 >= len || spans.at(pc + 1) != body.source_span {
         return false;
     }
     let word = body.code[pc];
@@ -364,13 +364,14 @@ pub(super) fn prologue_end_pc(body: &ChunkBody) -> usize {
         return 0;
     }
     let len = body.code.len();
+    let mut spans = body.spans.reader();
     let mut pc = 0usize;
     while pc < len {
         let word = body.code[pc];
         let op = decode_op(word);
-        if span_at(&body.spans, pc) != func_span {
-            if let Some(next) = next_func_span_pc(body, pc)
-                && !is_implicit_return(body, next)
+        if spans.at(pc) != func_span {
+            if let Some(next) = next_func_span_pc(body, spans, pc)
+                && !is_implicit_return(body, spans, next)
             {
                 pc = next;
                 continue;
@@ -379,7 +380,7 @@ pub(super) fn prologue_end_pc(body: &ChunkBody) -> usize {
         }
         if op == Opcode::LoadPrim && decode_bx(word) == PrimKind::Undefined as u16 {
             let cmp = decode_a(word);
-            if let Some(target) = default_guard_end(body, pc, cmp)
+            if let Some(target) = default_guard_end(body, spans, pc, cmp)
                 && target > pc
                 && target <= len
             {
@@ -408,13 +409,9 @@ fn build_prologue_chunk(
     code.push(encode_abx(Opcode::Ext, ExtOp::Yield as u8, 0));
     code.push(0);
     code.push(encode_abx(Opcode::Return, 0, 0));
-    let mut spans = Vec::with_capacity(end + 3);
-    for index in 0..end {
-        spans.push(span_at(&body.spans, index));
-    }
-    spans.push(body.source_span);
-    spans.push(body.source_span);
-    spans.push(body.source_span);
+    let mut spans = body.spans.unpack();
+    spans.resize(end, Span::default());
+    spans.resize(end + 3, body.source_span);
     let chunk = ChunkBody {
         name: body.name,
         flags: ChunkFlags(body.flags.0 | PROLOGUE_CHUNK_FLAG),
@@ -429,7 +426,7 @@ fn build_prologue_chunk(
         upvalues: body.upvalues.clone(),
         handlers: body.handlers.clone(),
         child_chunks: body.child_chunks.clone(),
-        spans,
+        spans: SpanTable::pack(&spans),
         source_span: body.source_span,
         text_span: Span::default(),
         expected_slots: body.expected_slots,

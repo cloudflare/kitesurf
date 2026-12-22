@@ -11,7 +11,7 @@ use crate::host::CodeStore;
 use crate::value::{ChunkId, Value};
 
 const MAGIC: &[u8; 4] = b"KSJB";
-pub(crate) const SWAP_VERSION: u16 = 2;
+pub(crate) const SWAP_VERSION: u16 = 3;
 
 fn corrupt(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
@@ -130,16 +130,25 @@ fn write_body(body: &ChunkBody, w: &mut Writer) -> Result<(), JsError> {
     for chunk in &body.child_chunks {
         w.u32(chunk.0.get());
     }
-    w.u32(body.spans.len() as u32);
-    for span in &body.spans {
-        w.u32(span.start);
-        w.u32(span.end);
-    }
+    write_spans(&body.spans, w);
     w.u32(body.source_span.start);
     w.u32(body.source_span.end);
     w.u8(body.expected_slots);
     w.u8(body.ctor_samples);
     Ok(())
+}
+
+fn write_spans(spans: &SpanTable, w: &mut Writer) {
+    w.u32(spans.words);
+    w.u32(spans.origin);
+    w.u32(spans.runs.len() as u32);
+    w.out.extend_from_slice(&spans.runs);
+    w.u32(spans.index.len() as u32);
+    for checkpoint in &spans.index {
+        w.u32(checkpoint.word);
+        w.u32(checkpoint.byte);
+        w.u32(checkpoint.start);
+    }
 }
 
 fn write_atoms(atoms: &[Atom], w: &mut Writer) {
@@ -349,13 +358,26 @@ fn read_children(r: &mut Reader<'_>) -> Result<Vec<ChunkId>, JsError> {
     Ok(out)
 }
 
-fn read_spans(r: &mut Reader<'_>) -> Result<Vec<crate::error::Span>, JsError> {
+fn read_spans(r: &mut Reader<'_>) -> Result<SpanTable, JsError> {
+    let words = r.u32()?;
+    let origin = r.u32()?;
     let len = r.len()?;
-    let mut out = Vec::with_capacity(len.min(65_536));
+    let runs = r.take(len)?.into();
+    let len = r.len()?;
+    let mut index = Vec::with_capacity(len.min(4096));
     for _ in 0..len {
-        out.push(crate::error::Span::new(r.u32()?, r.u32()?));
+        index.push(Checkpoint {
+            word: r.u32()?,
+            byte: r.u32()?,
+            start: r.u32()?,
+        });
     }
-    Ok(out)
+    Ok(SpanTable {
+        words,
+        origin,
+        runs,
+        index: index.into(),
+    })
 }
 
 /// Deserializes a chunk serialized by [`serialize_chunk`], validating CRC and bounds.

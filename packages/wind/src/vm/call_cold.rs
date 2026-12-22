@@ -296,6 +296,7 @@ pub(crate) fn create_class(
     dest_reg: u8,
     child_index: u16,
     heritage_reg: u16,
+    instr_pc: u32,
 ) -> Result<(), JsError> {
     let ctor = upvalue::create_closure(
         vm,
@@ -304,6 +305,8 @@ pub(crate) fn create_class(
     )?;
     let ctor_value = Value::from_object(ctor);
     vm.root_temp(ctor_value);
+    // A constructor that the class does not have itself was compiled with the span of the class,
+    // and that is also the span of this instruction.
     let implicit = vm
         .heap
         .closures
@@ -314,7 +317,7 @@ pub(crate) fn create_class(
             vm.frames
                 .last()
                 .and_then(|f| body_of(vm, f.chunk).ok())
-                .is_some_and(|b| b.spans.contains(&span))
+                .is_some_and(|b| b.spans.get(instr_pc as usize) == Some(span))
         });
     let mut null_heritage = false;
     let parent = if heritage_reg == 0xFFFF {

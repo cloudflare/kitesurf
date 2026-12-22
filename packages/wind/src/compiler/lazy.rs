@@ -125,12 +125,13 @@ fn shift_span(span: Span, delta: i64) -> Result<Span, CError> {
     let start = i64::from(span.start) + delta;
     let end = i64::from(span.end) + delta;
     if !(0..=i64::from(u32::MAX)).contains(&start) || !(0..=i64::from(u32::MAX)).contains(&end) {
-        return Err(CError::new(
-            ErrorKind::InternalError,
-            "lazy span shift overflow",
-        ));
+        return Err(shift_overflow());
     }
     Ok(Span::new(start as u32, end as u32))
+}
+
+fn shift_overflow() -> CError {
+    CError::new(ErrorKind::InternalError, "lazy span shift overflow")
 }
 
 pub(crate) fn shift_chunk_spans(
@@ -147,8 +148,8 @@ pub(crate) fn shift_chunk_spans(
         if body.text_span.start != body.text_span.end {
             body.text_span = shift_span(body.text_span, delta)?;
         }
-        for span in &mut body.spans {
-            *span = shift_span(*span, delta)?;
+        if !body.spans.shift(delta) {
+            return Err(shift_overflow());
         }
     }
     Ok(())
