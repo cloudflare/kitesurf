@@ -70,6 +70,7 @@ ol { list-style-type: decimal; }
 b, strong { font-weight: bolder; }
 optgroup { font-weight: bold; }
 option { padding: 0 2px 1px; white-space: nowrap; }
+optgroup > option { padding-left: 20px; }
 i, em, cite, dfn, var, address { font-style: italic; }
 u, ins { text-decoration: underline; }
 s, strike, del { text-decoration: line-through; }
@@ -226,7 +227,8 @@ select:is([multiple], [size]:not([size="0"], [size="1"])) {
 select:is([multiple], [size]:not([size="0"], [size="1"])) option {
     display: block;
     white-space: pre;
-    padding: 0 2px 1px;
+    line-height: normal;
+    min-height: 1.2em;
 }
 select:is([multiple], [size]:not([size="0"], [size="1"])) option:checked { background-color: #cecece; }
 select:is([multiple], [size]:not([size="0"], [size="1"])):focus option:checked { background-color: #1967d2; color: white; }

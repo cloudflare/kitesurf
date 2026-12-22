@@ -42,6 +42,7 @@ const RANGE_WIDTH: f32 = 129.0;
 const RANGE_HEIGHT: f32 = 16.0;
 const SELECT_SIZE: (f32, f32) = (120.0, 21.0);
 const BUTTON_SIZE: (f32, f32) = (60.0, 21.0);
+const COLOR_SIZE: (f32, f32) = (50.0, 27.0);
 const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text, inside and outside.
 const MAX_BOX_DEPTH: usize = 256;
 const MAX_FALLBACK_RULES: usize = 256;
@@ -223,9 +224,46 @@ impl Builder<'_> {
             }
             return;
         }
+        let optgroup = doc
+            .element(node)
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "optgroup");
+        if optgroup {
+            self.push_optgroup_label(node, style);
+        }
         for_each_flat_child(doc, node, |child| {
             self.build_node(child, style, kind);
         });
+    }
+
+    /// An `<optgroup>` shows its `label` as a bold row above its options.
+    fn push_optgroup_label(&mut self, node: NodeId, style: StyleId) {
+        let Some(label) = self.doc.attr(node, &local_name!("label")) else {
+            return;
+        };
+        if label.is_empty() {
+            return;
+        }
+        let parent = self.tree.style_by_id(style);
+        let mut label_style = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Block);
+        label_style.font_weight = 700.0;
+        label_style.line_height = None;
+        label_style.min_height = LengthPctAuto::Px(parent.font_size * 1.2);
+        label_style.padding = [
+            LengthPct::Px(0.0),
+            LengthPct::Px(2.0),
+            LengthPct::Px(1.0),
+            LengthPct::Px(2.0),
+        ];
+        let style_id = self.tree.push_style(label_style);
+        let block = self
+            .tree
+            .alloc_box(BoxNode::new(BoxKind::Block, None, style_id));
+        let text_style = self.text_style_for(style_id);
+        let text = self
+            .tree
+            .alloc_synthetic_text(label.to_string(), text_style);
+        self.tree.append_child(block, text);
+        self.child_stack.push(block);
     }
 
     fn element_counter_ops(&mut self, node: NodeId) -> ElementCounterState {
@@ -354,8 +392,8 @@ impl Builder<'_> {
             let base = self.tree.style_by_id(style);
             if base.height.is_auto() {
                 let mut listbox = base.clone();
-                let line = base.line_height.unwrap_or(base.font_size * 1.2);
-                let mut height = (line + 1.0) * rows as f32;
+                let row = listbox_row_height(base, self.fonts);
+                let mut height = row * rows as f32;
                 if base.box_sizing == crate::style_extract::BoxSizing::BorderBox {
                     height += base.border[0] + base.border[2];
                 }
@@ -365,6 +403,23 @@ impl Builder<'_> {
         }
         let display = self.tree.style_by_id(style).display;
         if display == DisplayMode::None {
+            return;
+        }
+        if self.tree.style_by_id(style).content_image()
+            && box_kind_for_element(self.doc, node, el, display, rows.is_some())
+                != Some(BoxKind::Replaced)
+        {
+            let mut node_box = BoxNode::new(BoxKind::Replaced, Some(node), style);
+            node_box.extra_idx = self.tree.push_meta(BoxMetadata {
+                natural_width: Some(0.0),
+                natural_height: Some(0.0),
+                has_natural_size: true,
+                col_span: 1,
+                row_span: 1,
+                ..BoxMetadata::default()
+            });
+            let id = self.tree.alloc_box(node_box);
+            self.child_stack.push(id);
             return;
         }
         if display == DisplayMode::Contents {
@@ -378,7 +433,8 @@ impl Builder<'_> {
         let kind = if style_data.is_inline_list_item() {
             BoxKind::Inline
         } else {
-            let Some(kind) = box_kind_for_element(el, display, rows.is_some()) else {
+            let Some(kind) = box_kind_for_element(self.doc, node, el, display, rows.is_some())
+            else {
                 return;
             };
             kind
@@ -1510,8 +1566,17 @@ fn listbox_rows(doc: &Document, node: NodeId, el: &ElementData) -> Option<u32> {
     (multiple || size > 1).then_some(size)
 }
 
-fn box_kind_for_element(el: &ElementData, display: DisplayMode, listbox: bool) -> Option<BoxKind> {
+fn box_kind_for_element(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    display: DisplayMode,
+    listbox: bool,
+) -> Option<BoxKind> {
     if !listbox && is_replaced_tag(el) {
+        if &*el.local_name == "object" && !object_is_replaced_box(doc, node) {
+            return BoxKind::from_display(display);
+        }
         return Some(BoxKind::Replaced);
     }
     BoxKind::from_display(display)
@@ -1521,8 +1586,50 @@ fn is_replaced_tag(el: &ElementData) -> bool {
     let name: &str = &el.local_name;
     matches!(
         name,
-        "img" | "svg" | "canvas" | "video" | "iframe" | "input" | "textarea" | "select"
+        "img" | "svg" | "canvas" | "video" | "iframe" | "input" | "textarea" | "select" | "object"
     )
+}
+
+/// Whether an `<object>` is the 300x150 replaced box rather than its fallback content.
+fn object_is_replaced_box(doc: &Document, node: NodeId) -> bool {
+    let data = doc.attr(node, &LocalName::from("data"));
+    if data.is_some_and(|value| value.starts_with("data:")) {
+        return true;
+    }
+    if data.is_some() {
+        return false;
+    }
+    let kind = doc.attr(node, &LocalName::from("type")).unwrap_or("");
+    if kind
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+    {
+        return false;
+    }
+    light_children(doc, node).all(|child| object_child_is_fallback(doc, child))
+}
+
+/// Fallback content of an `<object>` is only whitespace text, `<param>` and comments.
+fn object_child_is_fallback(doc: &Document, child: NodeId) -> bool {
+    let Some(links) = doc.links(child) else {
+        return false;
+    };
+    match links.kind {
+        NodeKind::Text => doc
+            .text(child)
+            .is_some_and(|text| text.chars().all(|c| c.is_ascii_whitespace())),
+        NodeKind::Element => doc
+            .element(child)
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "param"),
+        NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => true,
+        NodeKind::Document | NodeKind::ShadowRoot => false,
+    }
+}
+
+/// Whether an `<img>` names a source to load; one that does not has a 0x0 natural size.
+fn image_has_source(doc: &Document, node: NodeId) -> bool {
+    let src = doc.attr(node, &LocalName::from("src")).unwrap_or("");
+    !src.is_empty() || doc.attr(node, &LocalName::from("srcset")).is_some()
 }
 
 const CANVAS_SIZE: (u32, u32) = (300, 150);
@@ -1547,6 +1654,33 @@ fn text_field_width(average: f32, ascent: f32, chars: u32) -> f32 {
     let chars = chars.max(1) as f32;
     let width = (average * (chars - 1.0)).ceil() + ascent;
     width.is_finite().then_some(width).unwrap_or(0.0)
+}
+
+/// One option row: at least 1.2em, the option's normal line height, plus 1px padding.
+fn listbox_row_height(base: &BoxStyle, fonts: Option<&FontRegistry>) -> f32 {
+    // The option's computed line-height is `normal`, not the select's inherited value.
+    let (_, _, line) = crate::fc::inline::text_field_metrics(fonts, base);
+    line.max(base.font_size * 1.2) + 1.0
+}
+
+/// The date and time editors lay out fixed field slots in the control font:
+/// date 9.4em, time 5.4em, week 9.925em, month 10.9em, datetime-local 12.85em.
+fn date_time_intrinsic(kind: &str, style: &BoxStyle, fonts: Option<&FontRegistry>) -> (f32, f32) {
+    let em = match kind {
+        "date" => 9.4,
+        "time" => 5.4,
+        "week" => 9.925,
+        "month" => 10.9,
+        _ => 12.85,
+    };
+    let (_, _, height) = crate::fc::inline::text_field_metrics(fonts, style);
+    ((em * style.font_size).ceil(), height)
+}
+
+/// The file control's two labels and button frame take 34em of the control font.
+fn file_input_intrinsic(style: &BoxStyle, fonts: Option<&FontRegistry>) -> (f32, f32) {
+    let (_, _, height) = crate::fc::inline::text_field_metrics(fonts, style);
+    (34.0 * style.font_size, height + 5.0)
 }
 
 fn text_input_intrinsic(
@@ -1621,6 +1755,20 @@ fn populate_replaced_metadata(
             set_natural_dimensions(meta, size.0.unwrap_or(0.0), size.1.unwrap_or(0.0));
             true
         }
+        None if &*el.local_name == "object" => {
+            if object_is_replaced_box(doc, node) {
+                meta.natural_width = Some(300.0);
+                meta.natural_height = Some(150.0);
+                true
+            } else {
+                false
+            }
+        }
+        None if &*el.local_name == "img" && !image_has_source(doc, node) => {
+            meta.natural_width = Some(0.0);
+            meta.natural_height = Some(0.0);
+            true
+        }
         None => {
             apply_default_form_control(doc, node, el, meta, style, fonts);
             meta.is_form_control && meta.natural_width.is_some() && meta.natural_height.is_some()
@@ -1641,11 +1789,15 @@ fn populate_replaced_metadata(
         }
     }
     apply_svg_view_box(doc, node, el, meta);
-    let ratio = meta.aspect_ratio.or_else(|| {
-        let (width, height) = (meta.natural_width?, meta.natural_height?);
-        (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
-            .then_some(width / height)
-    });
+    let ratio = if &*el.local_name == "object" && meta.aspect_ratio.is_none() {
+        None
+    } else {
+        meta.aspect_ratio.or_else(|| {
+            let (width, height) = (meta.natural_width?, meta.natural_height?);
+            (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+                .then_some(width / height)
+        })
+    };
     meta.aspect_ratio = ratio;
 }
 
@@ -1666,6 +1818,11 @@ fn apply_default_form_control(
         ("input", "checkbox" | "radio") => CHECKBOX_SIZE,
         ("input", "range") => range_size(),
         ("input", "button" | "submit" | "reset") => BUTTON_SIZE,
+        ("input", "date" | "time" | "week" | "month" | "datetime-local") => {
+            date_time_intrinsic(input_type.as_str(), style, fonts)
+        }
+        ("input", "file") => file_input_intrinsic(style, fonts),
+        ("input", "color") => COLOR_SIZE,
         ("input", _) => text_input_intrinsic(doc, node, style, fonts),
         ("textarea", _) => textarea_intrinsic(doc, node, style, fonts),
         ("select", _) => SELECT_SIZE,
@@ -2810,10 +2967,10 @@ mod tests {
         let pic = meta_for(&tree, &doc, "pic");
         assert_eq!(
             (pic.natural_width, pic.natural_height, pic.aspect_ratio),
-            (None, None, None)
+            (Some(0.0), Some(0.0), None)
         );
         assert!(!pic.is_form_control);
-        assert!(!pic.has_natural_size);
+        assert!(pic.has_natural_size);
         let dims = |id| {
             let meta = meta_for(&tree, &doc, id);
             (meta.natural_width, meta.natural_height)

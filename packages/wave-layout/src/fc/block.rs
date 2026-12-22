@@ -315,6 +315,9 @@ mod inner {
         let block_auto = block_style.is_auto()
             || (block_style == LengthPctAuto::Stretch && explicit_content.is_none());
         let elem_named = |name: &str| node_id.and_then(|id| ctx.doc.and_then(|d| d.element(id))).is_some_and(|el| &*el.local_name == name);
+        let rendered_legend = elem_named("fieldset")
+            .then(|| crate::fc::fieldset::rendered_legend_child(ctx, box_id))
+            .flatten();
         let is_html = elem_named("html");
         let is_body = elem_named("body");
         let body_fill = is_body
@@ -473,10 +476,29 @@ mod inner {
             ink: PhysicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
             max_x: 0.0, max_y: 0.0, min_x: 0.0, min_y: 0.0, intrinsic: IntrinsicAccum::default(),
             has_solid_child: false,
+            skip_child: None,
         };
+        let legend_layout = rendered_legend.and_then(|legend| {
+            let legend_style = walker.ctx.boxes.style_by_id(walker.ctx.boxes.get(legend)?.style_id);
+            let mut space = walker.child_space(legend_style);
+            let prepared = crate::fc::fieldset::prepare_legend(walker.ctx, legend, &mut space, walker.exclusions, walker.content_inline)?;
+            walker.content_origin_y = border[0] + padding[0] + crate::fc::fieldset::content_offset(border[0], prepared.1);
+            walker.skip_child = Some(legend);
+            Some(prepared)
+        });
         walker.walk(box_id);
         walker.finish_marker();
-        let Walker { ctx, exclusions, cursor, pending, first_baseline, last_baseline, ink, max_x, max_y, min_x, min_y, intrinsic, has_solid_child, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, .. } = walker;
+        let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, .. } = walker;
+        if let Some((legend_frag, legend_height, legend_margin)) = legend_layout {
+            let (x, y) = crate::fc::fieldset::legend_position(border[3], padding[3], legend_margin.left, border[0], legend_height);
+            if let Some(fragment) = ctx.fragments.get_mut(legend_frag) {
+                fragment.border_rect.x = x;
+                fragment.border_rect.y = y;
+            }
+            ctx.fragments.append_child(fragment_id, legend_frag);
+            cursor += crate::fc::fieldset::content_offset(border[0], legend_height);
+            has_solid_child = true;
+        }
         let pending = if quirks_edges && node.kind == BoxKind::TableCell {
             quirky_cell_end(ctx, boxes, box_id, layout_inline, mode, box_dir)
         } else {
@@ -659,6 +681,7 @@ mod inner {
         first_baseline: Option<f32>, last_baseline: Option<f32>,
         ink: PhysicalRect, max_x: f32, max_y: f32, min_x: f32, min_y: f32, intrinsic: IntrinsicAccum,
         has_solid_child: bool,
+        skip_child: Option<BoxId>,
     }
 
     impl Walker<'_, '_> {
@@ -672,6 +695,7 @@ mod inner {
         }
 
         fn visit(&mut self, child: BoxId) {
+            if Some(child) == self.skip_child { return; }
             let boxes = self.ctx.boxes;
             let Some(node) = boxes.get(child) else { return };
             let style = boxes.style_by_id(node.style_id);

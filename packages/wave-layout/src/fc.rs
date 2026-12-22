@@ -5,6 +5,7 @@
 //! Formatting context dispatch and shared mutable layout context.
 
 pub mod block;
+pub mod fieldset;
 pub mod flex;
 pub mod fragmentation;
 pub mod grid;

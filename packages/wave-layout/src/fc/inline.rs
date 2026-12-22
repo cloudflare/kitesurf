@@ -920,7 +920,10 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         let line_central = style.uses_central_baseline();
         let fallback = if line_central { center_baseline } else { under_margin_edge };
         let baseline = if is_replaced {
-            fallback
+            let control_style = ctx.boxes.style(id).unwrap_or(style);
+            let content_height = (child_size.block - pb_block_child).max(0.0);
+            text_input_baseline(ctx, id, atom.border.top, atom.padding.top, content_height, control_style)
+                .unwrap_or(fallback)
         } else if kind == BoxKind::Table {
             first_baseline.or(last_baseline).unwrap_or(fallback)
         } else if kind == BoxKind::InlineBlock {
@@ -3935,6 +3938,37 @@ pub(crate) fn control_text_size(text: &mut wave_text::TextContext, style: &BoxSt
         text.shaper.measure_run_advance(params, value.len(), &mut ShapedBuffer::default()).0
     };
     PhysicalSize { width, height }
+}
+
+/// Baseline of a one-line text input's inner text, measured from its border box top.
+fn text_input_baseline(
+    ctx: &LayoutCtx<'_>,
+    id: BoxId,
+    atom_border_top: f32,
+    atom_padding_top: f32,
+    content_height: f32,
+    style: &BoxStyle,
+) -> Option<f32> {
+    let node_id = ctx.boxes.get(id)?.node_id?;
+    let doc = ctx.doc?;
+    let el = doc.element(node_id)?;
+    if !el.ns.is_html() || &*el.local_name != "input" || style.writing_mode.is_vertical() {
+        return None;
+    }
+    let kind = doc
+        .attr(node_id, &markup5ever::LocalName::from("type"))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        kind.as_str(),
+        "checkbox" | "radio" | "range" | "file" | "image" | "hidden" | "color"
+            | "button" | "submit" | "reset"
+    ) {
+        return None;
+    }
+    let (_average, ascent, line_height) = text_field_metrics(Some(&ctx.text.fonts), style);
+    let lead = ((content_height - line_height) * 0.5).max(0.0);
+    Some(atom_border_top + atom_padding_top + lead + ascent)
 }
 
 pub(crate) fn text_field_metrics(

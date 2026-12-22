@@ -402,6 +402,7 @@ pub struct RareBoxStyle {
     pub content_text: Option<String>,
     pub content_pieces: Box<[ContentPiece]>,
     pub content_none: bool,
+    pub content_image: bool,
     pub grid: Option<Box<GridRareStyle>>,
     pub column_count: u16,
     pub column_width: Option<f32>,
@@ -729,6 +730,12 @@ impl BoxStyle {
     #[inline]
     pub fn content_none(&self) -> bool {
         self.rare.as_ref().is_some_and(|rare| rare.content_none)
+    }
+
+    /// Whether `content` is one generated image, which replaces the element's children.
+    #[inline]
+    pub fn content_image(&self) -> bool {
+        self.rare.as_ref().is_some_and(|rare| rare.content_image)
     }
 
     /// Whether `align-items` specified the `safe` overflow keyword.
@@ -1504,6 +1511,7 @@ impl StyleHasher {
             self.content_piece(piece);
         }
         self.bool(rare.content_none);
+        self.bool(rare.content_image);
         match &rare.grid {
             Some(grid) => {
                 self.u8(1);
@@ -1877,6 +1885,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         None
     };
     let content_none = matches!(cv.get_content(), Content::None);
+    let content_image = content_has_image(cv.get_content());
     let content_text = content_text(cv.get_content());
     let content_pieces = content_pieces(cv.get_content());
     let has_rare = transform.is_some()
@@ -1885,6 +1894,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || content_text.is_some()
         || !content_pieces.is_empty()
         || content_none
+        || content_image
         || grid_rare.is_some()
         || column_count > 0
         || column_width.is_some()
@@ -1897,6 +1907,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             content_text,
             content_pieces,
             content_none,
+            content_image,
             grid: grid_rare,
             column_count,
             column_width,
@@ -2120,6 +2131,19 @@ fn list_style_type(value: &CounterStyle) -> ListStyleType {
         }
         _ => ListStyleType::Other,
     }
+}
+
+/// Whether `content` is one generated image, which replaces the element's contents. A `url()`
+/// image keeps the element's children: its natural size is not known here.
+fn content_has_image(value: &Content) -> bool {
+    let Content::Items(items) = value else {
+        return false;
+    };
+    let end = items.alt_start.min(items.items.len());
+    matches!(
+        items.items.get(..end),
+        Some([ContentItem::Image(image)]) if !matches!(image, style::values::generics::image::GenericImage::Url(_))
+    )
 }
 
 fn content_text(value: &Content) -> Option<String> {
