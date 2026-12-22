@@ -301,6 +301,9 @@ pub(crate) const DEFINE_OWN: u8 = 1 << 7;
 pub(crate) const DEFINE_SETTER: u8 = 1 << 6;
 
 pub(crate) const SCOPE_FROM_CLOSURE: u8 = 0xFE;
+/// Marks a `HasPrivateKey` that names a cache instead of the register with the key. It shares
+/// the cache with the accesses that usually follow such a check.
+pub(crate) const HAS_THROUGH_CACHE: u8 = 1;
 
 impl BinaryConstOp {
     /// Decodes a packed sub-opcode byte, rejecting unknown values.

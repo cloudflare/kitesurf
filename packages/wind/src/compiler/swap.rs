@@ -412,7 +412,7 @@ pub fn evict_chunk(
     if frames.iter().any(|frame| frame.chunk == id) {
         return Ok(false);
     }
-    let ChunkStorage::Resident(body) = &chunk.storage else {
+    let ChunkStorage::Resident(body) = &mut chunk.storage else {
         return Ok(false);
     };
     if body
@@ -422,6 +422,9 @@ pub fn evict_chunk(
     {
         return Ok(false);
     }
+    // A second evaluation of a class empties the caches of its private members, and it cannot
+    // reach the ones in a store.
+    body.ics.iter_mut().for_each(InlineCache::forget_private);
     let bytes = serialize_chunk(body);
     if bytes.len() < store.min_bytes() {
         return Ok(false);

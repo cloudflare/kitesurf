@@ -11,7 +11,7 @@ use crate::compiler::bytecode::IcKind;
 use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::shape::PropSlot;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::call_cold::private_raw_atom;
+use crate::vm::call_cold::is_private_atom;
 use crate::vm::property::{Entry as OwnEntry, own_private, read_own_slot};
 use crate::vm::property_cold::{atom_index, closure_has_prototype};
 use crate::vm::Vm;
@@ -321,7 +321,7 @@ pub(crate) fn place(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot>
 
 #[inline(never)]
 fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> bool {
-    if private_raw_atom(atom).is_some() {
+    if is_private_atom(atom) {
         return false;
     }
     let is_length = match vm.atoms.resolve(atom) {
@@ -490,7 +490,7 @@ fn watch(vm: &mut Vm, start: ObjectId, owner: Option<ObjectId>) {
 /// Arrays, strings and typed arrays take these names from their elements, and share shapes
 /// with objects that inherit them. Private names resolve by brand, not by inheritance.
 pub(crate) fn answered_by_kind(vm: &Vm, atom: Atom) -> bool {
-    private_raw_atom(atom).is_some()
+    is_private_atom(atom)
         || vm.atoms.resolve(atom).is_some_and(|name| {
             matches!(name, "length" | "NaN" | "Infinity")
                 || name.starts_with(|first: char| first == '-' || first.is_ascii_digit())

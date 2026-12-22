@@ -2,11 +2,46 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Inline cache slot allocation for function contexts.
+//! Inline cache slot allocation for function contexts, and the caches of private members.
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::InlineCache;
 use crate::compiler::emit::FuncCtx;
+use crate::value::SymbolId;
+
+/// Leaves slots for destructuring and class emitters, whose IC lookups have no uncached fallback.
+/// Everything else that finds no cache below this limit has another way.
+pub(crate) const OWNED_IC_SLOT_LIMIT: usize = 192;
+
+impl InlineCache {
+    /// Set in the name of a private member's cache. Each evaluation of a class makes a new key, so
+    /// the other bits name the captured variable that holds it, and above that how it is used.
+    pub(crate) const PRIVATE_NAME: u32 = 0x6800_0000;
+
+    /// Creates an empty cache for the private member at `place`. No property is ever called that,
+    /// so a lookup by this name finds nothing.
+    pub(crate) const fn private(place: u32) -> Self {
+        Self::new(Atom::from_symbol(SymbolId(place | Self::PRIVATE_NAME)))
+    }
+
+    /// Returns the place of the key if this is the cache of a private member.
+    #[inline]
+    pub(crate) const fn private_place(&self) -> Option<u32> {
+        match self.atom.symbol_id() {
+            Some(SymbolId(name)) if name & Self::PRIVATE_NAME == Self::PRIVATE_NAME => {
+                Some(name & !Self::PRIVATE_NAME)
+            }
+            _ => None,
+        }
+    }
+
+    /// Empties the cache of a private member and leaves all others alone.
+    pub(crate) fn forget_private(&mut self) {
+        if let Some(place) = self.private_place() {
+            *self = Self::private(place);
+        }
+    }
+}
 
 impl FuncCtx {
     // A literal transition may shadow an inherited setter. Assignment must never
@@ -18,6 +53,20 @@ impl FuncCtx {
             ..InlineCache::new(atom)
         });
         Some(slot)
+    }
+
+    /// Returns the cache for a private member, which all equal uses in this function share.
+    /// Without one, the instruction takes the key from a register.
+    pub(crate) fn private_ic_slot(&mut self, place: u32) -> Option<u8> {
+        let unused = InlineCache::private(place);
+        if let Some(slot) = self.ics.iter().position(|ic| ic.atom == unused.atom) {
+            return u8::try_from(slot).ok();
+        }
+        if self.ics.len() >= OWNED_IC_SLOT_LIMIT {
+            return None;
+        }
+        self.ics.push(unused);
+        u8::try_from(self.ics.len() - 1).ok()
     }
 
     pub(crate) fn shared_ic_slot(&self, atom: Atom) -> Option<u8> {
