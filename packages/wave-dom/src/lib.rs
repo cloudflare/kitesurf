@@ -116,6 +116,7 @@ impl Drop for LiveInputValueGuard {
 const _: () = assert!(size_of::<NodeId>() == 4);
 const _: () = assert!(size_of::<Option<NodeId>>() == 4);
 const _: () = assert!(size_of::<TreeLinks>() == 24);
+const _: () = assert!(ChunkedArena::<ElementData>::SLOT_BYTES <= 64);
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(ChunkedArena::<ElementData>::SLOT_BYTES == 40);
 
