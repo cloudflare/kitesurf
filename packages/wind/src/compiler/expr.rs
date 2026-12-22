@@ -853,13 +853,14 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             MemberProp::Private(atom) => {
-                let mark = self.temp_mark();
-                let obj = self.alloc_temp(span)?;
-                let result = self
-                    .compile_expr_to(object, obj)
-                    .and_then(|_| self.emit_private_get(dst, obj, atom, span));
-                self.free_temps(mark);
-                result
+                let obj = match self.try_direct_local(object)? {
+                    Some(reg) => reg,
+                    None => {
+                        self.compile_expr_to(object, dst)?;
+                        dst
+                    }
+                };
+                self.emit_private_get(dst, obj, atom, span)
             }
             MemberProp::Expr(key_expr) => {
                 let mark = self.temp_mark();

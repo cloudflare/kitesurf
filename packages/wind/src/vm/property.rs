@@ -246,7 +246,7 @@ pub fn get_property(
         return Err(nullish_error(recv, property, false));
     }
     if super::call_cold::is_private_atom(atom) {
-        return super::call_cold::get_private(vm, host, recv, atom);
+        return super::private_members::get_private(vm, host, recv, atom);
     }
     let Some(id) = recv.as_object() else {
         return get_primitive_property(vm, host, recv, atom);
@@ -277,7 +277,7 @@ pub fn set_property(
         return Err(nullish_error(target, property, true));
     }
     if super::call_cold::is_private_atom(atom) {
-        return super::call_cold::set_private(vm, host, target, atom, value);
+        return super::private_members::set_private(vm, host, target, atom, value);
     }
     let Some(id) = target.as_object() else {
         return super::inherited_set::set_on_primitive(vm, host, target, atom, value, strict);
@@ -360,7 +360,7 @@ pub fn has_property(
     atom: Atom,
 ) -> Result<bool, JsError> {
     if super::call_cold::is_private_atom(atom) {
-        return super::call_cold::has_private(vm, value, atom);
+        return super::private_members::has_private(vm, value, atom);
     }
     let Some(mut current) = value.as_object() else {
         if value.is_string() && atom == Atom::LENGTH {

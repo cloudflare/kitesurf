@@ -175,7 +175,7 @@ impl<'a> Compiler<'a> {
 
     /// Reads the method into `base` when evaluating `args` could run code that replaces it.
     /// Returns the slot only if the call itself can still read the method.
-    fn load_method_before(
+    pub(super) fn load_method_before(
         &mut self,
         base: u8,
         slot: Option<u8>,
