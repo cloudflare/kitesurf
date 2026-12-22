@@ -13,9 +13,9 @@ use crate::builtins::number_ops::{INT_DIGITS, int_digits};
 use crate::error::JsError;
 use crate::value::{StringId, Value};
 
-/// Longest result that `+` copies. A rope is cheap to make but not to read, and short text is
-/// nearly always read: it is compared, printed or used as a property name.
-const SHORT_CONCAT: u32 = 24;
+/// Longest result that `+` copies. Such short text is nearly always read, as a property name or in
+/// a comparison. Copying longer text costs a `malloc`, for results that are often only joined on.
+const SHORT_CONCAT: u32 = 12;
 
 /// Longest template result that is copied. A template joins several pieces at once, so it can
 /// copy more than `+` before one rope for each piece would be cheaper.
