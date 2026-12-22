@@ -749,7 +749,7 @@ impl<'a> Compiler<'a> {
             return self.emit_const_idx(dst, idx, span);
         }
         let text = self.atoms.resolve(atom).unwrap_or("");
-        let value = Value::from_string(self.heap.strings.intern_str(text));
+        let value = Value::from_string(self.heap.strings.intern_name(text));
         let idx = self.intern_const(value)?;
         self.ctx_mut().name_consts.insert(atom, idx);
         self.emit_const_idx(dst, idx, span)
