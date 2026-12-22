@@ -23,11 +23,10 @@ pub(super) fn sort_generic(
         let mut values: Vec<Value> = Vec::new();
         let mut undefined_count: u64 = 0;
         for index in 0..len {
-            if has_at(vm, host, target, index)? {
-                let value = get_at(vm, host, target, index)?;
-                if value.is_undefined() {
-                    undefined_count += 1;
-                } else {
+            match present_at(vm, host, target, index)? {
+                None => {}
+                Some(value) if value.is_undefined() => undefined_count += 1,
+                Some(value) => {
                     vm.root_temp(value);
                     values.push(value);
                 }
@@ -47,8 +46,11 @@ pub(super) fn sort_defined_values(
     comparator: Value,
 ) -> R<()> {
     if !comparator.is_undefined() {
-        return power_sort_values(values, |left, right| {
-            compare_sort(vm, host, comparator, left, right)
+        let this = Value::UNDEFINED;
+        return with_callback(vm, host, comparator, this, |vm, host, comparator| {
+            power_sort_values(values, |left, right| {
+                compare_sort(vm, host, comparator, left, right)
+            })
         });
     }
     if values
@@ -107,16 +109,19 @@ fn compare_default_sort(
     })
 }
 
+#[inline]
 fn compare_sort(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    comparator: Value,
+    comparator: &Callback,
     left: Value,
     right: Value,
 ) -> R<Ordering> {
     vm.charge_work(ELEMENT_ACCESS_WORK)?;
-    let this_arg = coerce_callback_this(vm, host, comparator, Value::UNDEFINED)?;
-    let result = vm.call_value(comparator, this_arg, &[left, right], host)?;
+    let result = comparator.call(vm, host, [left, right])?;
+    if let Some(order) = result.as_i32() {
+        return Ok(order.cmp(&0));
+    }
     let number = to_num(vm, host, result)?;
     if number.is_nan() || number == 0.0 {
         return Ok(Ordering::Equal);

@@ -24,12 +24,11 @@ use crate::builtins::{
     FALSE, R, TRUE, arg, ctor, err, fresh_object, make_array_owned, method, to_bool, to_num,
     with_roots,
 };
-use crate::compiler::bytecode::ChunkFlags;
 use crate::error::ErrorKind;
 use crate::heap::{Entry, FLAG_CTOR, MapData, ObjHeader, ObjectKind, SetData, SlabClass};
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_element, get_property, set_element};
+use crate::vm::{NativeFnPtr, Vm, get_element, get_property, set_element, with_callback};
 use keyed::{canonical_key, clear, lookup, map_store, next_entry, remove, set_add_value, size};
 use weak::{
     ACCESSOR_FLAGS, HIDDEN_INDEX, HIDDEN_ITER_PROTO, HIDDEN_TARGET, Host, MAP_ENTRIES, MAP_KEYS,
@@ -252,44 +251,42 @@ fn set_clear(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value
     Ok(Value::UNDEFINED)
 }
 
-#[rustfmt::skip]
-fn callback_this(vm: &Vm, callback: Value, this_arg: Value) -> Value {
-    if !this_arg.is_undefined() && !this_arg.is_null() { return this_arg; }
-    let Some(id) = callback.as_object() else { return this_arg; };
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Closure { return this_arg; }
-    let Some(chunk) = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk) else { return this_arg; };
-    let Some(body) = vm.chunks.get(chunk).and_then(|c| c.as_resident()) else { return this_arg; };
-    if body.flags.has(ChunkFlags::ARROW) || body.flags.has(ChunkFlags::STRICT) { return this_arg; }
-    vm.global_object.map_or(this_arg, Value::from_object)
-}
-
-#[rustfmt::skip]
-fn collection_for_each(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], is_map: bool, message: &'static str) -> R<Value> {
-    let kind = if is_map { ObjectKind::Map } else { ObjectKind::Set };
+fn collection_for_each(
+    vm: &mut Vm,
+    host: Host<'_>,
+    this: Value,
+    args: &[Value],
+    kind: ObjectKind,
+) -> R<Value> {
+    let message = match kind {
+        ObjectKind::Map => "Map method on non-Map",
+        _ => "Set method on non-Set",
+    };
     let payload = this_payload(vm, this, kind, message)?;
     let callback = arg(args, 0);
-    if !is_callable_value(vm, callback) { return Err(err(ErrorKind::TypeError, "forEach callback is not callable")); }
-    let this_arg = callback_this(vm, callback, arg(args, 1));
-    let mut cursor = 0;
-    loop {
-        let (key, value) = if is_map {
-            let Some(entry) = next_entry::<MapEntry>(vm, payload, &mut cursor) else { return Ok(Value::UNDEFINED); };
-            entry
-        } else {
-            let Some(value) = next_entry::<Value>(vm, payload, &mut cursor) else { return Ok(Value::UNDEFINED); };
-            (value, value)
-        };
-        vm.call_value(callback, this_arg, &[value, key, this], host)?;
-    }
+    crate::builtins::array::require_callable(vm, callback)?;
+    with_callback(vm, host, callback, arg(args, 1), |vm, host, callback| {
+        let mut cursor = 0;
+        loop {
+            let entry = if kind == ObjectKind::Map {
+                next_entry::<MapEntry>(vm, payload, &mut cursor)
+            } else {
+                next_entry::<Value>(vm, payload, &mut cursor).map(|value| (value, value))
+            };
+            let Some((key, value)) = entry else {
+                return Ok(Value::UNDEFINED);
+            };
+            callback.call(vm, host, [value, key, this])?;
+        }
+    })
 }
 
 fn map_for_each(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    collection_for_each(vm, host, this, args, true, "Map method on non-Map")
+    collection_for_each(vm, host, this, args, ObjectKind::Map)
 }
 
 fn set_for_each(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    collection_for_each(vm, host, this, args, false, "Set method on non-Set")
+    collection_for_each(vm, host, this, args, ObjectKind::Set)
 }
 
 #[rustfmt::skip]

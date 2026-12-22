@@ -47,7 +47,7 @@ fn state_root_values(state: &IteratorState) -> Vec<Value> {
 mod async_fn;
 mod async_gen;
 mod builtin;
-pub(crate) use builtin::iterator_ids;
+pub(crate) use builtin::{advance_builtin, iterator_ids};
 pub(super) use builtin::{BuiltinIter, run_builtin};
 mod delegate;
 mod for_in;

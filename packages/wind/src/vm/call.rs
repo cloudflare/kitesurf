@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 //! In-loop JS call/construct dispatch, native and host calls, and frame teardown.
 mod accessor;
+mod callback;
 mod enter;
 mod forward;
 pub(crate) mod instance;
@@ -155,6 +156,7 @@ pub(super) fn restore_regs(vm: &mut Vm, top: usize) {
     }
 }
 pub(crate) use accessor::{enter_getter, enter_setter};
+pub(crate) use callback::{Callback, finish_invoked, with_callback};
 pub(crate) use enter::{push_closure_fast, push_construct_fast};
 pub(crate) use super_call::push_super;
 pub(crate) use super::call_cold::{
@@ -658,9 +660,7 @@ pub(super) fn push_invoke_frame(
     vm.regs
         .resize(base + max_regs.max(args.len() + 1), Value::UNDEFINED);
     vm.regs[base] = this;
-    for (index, &arg) in args.iter().enumerate() {
-        vm.regs[base + 1 + index] = arg;
-    }
+    vm.regs[base + 1..=base + args.len()].copy_from_slice(args);
     let flags = if strict {
         FRAME_IS_INVOKE | FRAME_IS_STRICT | FRAME_IS_GUARDED
     } else {
