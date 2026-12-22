@@ -24,6 +24,7 @@ use crate::parser::ast::{AstArena, ExprId, ExprKind, PatKind, PropKey, StmtKind,
 use crate::value::{ChunkId, Value};
 
 mod scope_ops;
+mod shared;
 
 const MAX_FOLD_DEPTH: u32 = 512;
 
@@ -53,10 +54,20 @@ pub(crate) struct PendingHandler {
 /// Jump fixup kinds patched after code layout stabilizes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FixupKind {
-    Fused { op: Opcode, a: u8, b: u8 },
-    Rel16 { op: Opcode, a: u8 },
+    Fused {
+        op: Opcode,
+        a: u8,
+        b: u8,
+    },
+    Rel16 {
+        op: Opcode,
+        a: u8,
+    },
     Rel24,
     ExtRel24,
+    /// A jump in the table of a `Switch`, which does not count the rounds of a loop. So it must not
+    /// take the place of one that goes back.
+    Case,
 }
 
 /// One label-relative jump site.
@@ -577,7 +588,7 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let Some(slot) = wide_slot else {
-            self.emit_load_prim(prim, reg, span);
+            self.ctx_mut().emit_prim_run(prim, reg, span);
             return Ok(());
         };
         let mark = self.temp_mark();
@@ -617,32 +628,9 @@ impl<'a> Compiler<'a> {
 
     /// Allocates a constant pool slot, deduplicating by value bits.
     pub(crate) fn intern_const(&mut self, value: Value) -> Result<u32, JsError> {
-        let bits = value.to_bits();
-        let f = self.ctx_mut();
-        if f.consts.len() < SMALL_MAP_LIMIT {
-            if let Some(idx) = f.consts.iter().position(|v| v.to_bits() == bits) {
-                return Ok(idx as u32);
-            }
-        } else if let Some(&idx) = f.const_map.get(&bits) {
-            return Ok(idx);
-        }
-        if f.consts.len() >= u32::MAX as usize {
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "constant pool overflow",
-            ));
-        }
-        let idx = f.consts.len() as u32;
-        if idx as usize == SMALL_MAP_LIMIT && f.const_map.is_empty() {
-            for (i, entry) in f.consts.iter().enumerate() {
-                f.const_map.insert(entry.to_bits(), i as u32);
-            }
-        }
-        f.consts.push(value);
-        if idx as usize >= SMALL_MAP_LIMIT {
-            f.const_map.insert(bits, idx);
-        }
-        Ok(idx)
+        self.ctx_mut()
+            .add_const(value)
+            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "constant pool overflow"))
     }
 
     pub(crate) fn emit_const_value(
@@ -683,8 +671,7 @@ impl<'a> Compiler<'a> {
         units: &[u16],
         span: Span,
     ) -> Result<(), JsError> {
-        let id = self.heap.strings.intern_utf16(units);
-        let value = Value::from_string(id);
+        let value = self.string_const_value(units);
         self.emit_const_value(dst, value, span)
     }
 
@@ -758,8 +745,7 @@ impl<'a> Compiler<'a> {
 
     /// Returns a string constant value for dynamic property fallbacks.
     pub(crate) fn string_const_value(&mut self, units: &[u16]) -> Value {
-        let id = self.heap.strings.intern_utf16(units);
-        Value::from_string(id)
+        Value::from_string(self.heap.strings.literal(units))
     }
 
     /// Adds a scope frame and returns its index.

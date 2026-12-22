@@ -736,11 +736,9 @@ fn a_switch_over_integers_finds_the_first_equal_case() {
     let body = body_named(&chunks, &atoms, "f");
     let compares = |op| count(body, |word, _| decode_op(word) == op);
     assert_eq!(compares(Opcode::StrictEq), 0);
-    // The negative case is the only one that does not fit in the instruction.
-    // Its constant needs a register.
     assert_eq!(
-        (compares(Opcode::CmpImmJmp), compares(Opcode::CmpJmp)),
-        (5, 1)
+        (compares(Opcode::CmpImmJmp), compares(Opcode::Switch)),
+        (0, 1)
     );
 }
 

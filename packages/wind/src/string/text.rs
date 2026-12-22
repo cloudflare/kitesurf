@@ -222,7 +222,9 @@ impl StringArena {
         if left == right || !(left.is_gc_managed() || right.is_gc_managed()) {
             return left == right;
         }
-        self.len(left) == self.len(right) && self.compare(left, right) == Ordering::Equal
+        !self.hashes_differ(left, right)
+            && self.len(left) == self.len(right)
+            && self.compare(left, right) == Ordering::Equal
     }
 
     /// Orders two strings by UTF-16 code units, as the relational operators do.

@@ -7,7 +7,8 @@
 
 use super::ops::fused_jump_op;
 use super::{CHAIN_LOOP_THRESHOLD, unwrap_paren};
-use crate::compiler::bytecode::{CompareTest, Opcode, PRIM_NULLISH, PrimKind, encode_abc, encode_abx};
+use crate::compiler::bytecode::{CompareTest, Opcode, PRIM_NULLISH, encode_abc, encode_abx};
+use crate::compiler::case_table::strict_key;
 use crate::compiler::const_fold::const_truthy;
 use crate::compiler::emit::{Compiler, FixupKind};
 use crate::error::Span;
@@ -102,12 +103,10 @@ impl Compiler<'_> {
                     BinaryOp::Ge => (CompareTest::Ge, when),
                     _ => return self.emit_truth_jump(id, label, when, span),
                 };
-                if matches!(test, CompareTest::StrictEq | CompareTest::LooseEq) {
-                    for (value, constant) in [(left, right), (right, left)] {
-                        if let Some(prim) = self.tested_prim(test, constant)? {
-                            return self.emit_prim_jump(value, prim, label, when, span);
-                        }
-                    }
+                if matches!(test, CompareTest::StrictEq | CompareTest::LooseEq)
+                    && self.emit_constant_test(test, (left, right), label, when, span)?
+                {
+                    return Ok(());
                 }
                 if let Some((test, left, right)) = self.unsigned_test(test, (left, right))? {
                     return self.emit_test_jump(test, (left, right), label, when, node.span);
@@ -141,43 +140,84 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// Returns the constant that an equality test can name in its instruction. A loose test
-    /// converts booleans, so only `null` and `undefined` qualify there, and match each other.
-    fn tested_prim(&mut self, test: CompareTest, expr: ExprId) -> Result<Option<u16>, JsError> {
-        let value = match self.arena.expr(unwrap_paren(self.arena, expr)).kind {
-            ExprKind::Identifier(atom) if self.is_global_undefined(atom)? => Value::UNDEFINED,
-            _ => match self.const_expr_value(expr) {
-                Some(value) => value,
-                None => return Ok(None),
-            },
-        };
-        Ok(match test {
-            CompareTest::LooseEq => value.is_nullish().then_some(PRIM_NULLISH),
-            _ if value.is_undefined() => Some(PrimKind::Undefined as u16),
-            _ if value.is_null() => Some(PrimKind::Null as u16),
-            _ => value.as_bool().map(|value| match value {
-                true => PrimKind::True as u16,
-                false => PrimKind::False as u16,
-            }),
-        })
-    }
-
-    fn emit_prim_jump(
+    /// Tests an equality with a constant on either side, or returns false if there is none. A
+    /// loose test converts most values, so only `null` and `undefined` qualify for it.
+    fn emit_constant_test(
         &mut self,
-        value: ExprId,
-        prim: u16,
+        test: CompareTest,
+        (left, right): (ExprId, ExprId),
         label: usize,
         when: bool,
         span: Span,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let reg = self.operand_reg(value)?.0;
-        let pc = self.ctx().code.len();
-        self.emit_abx(Opcode::CmpPrimJmp, reg, prim, span);
-        self.emit(CompareTest::StrictEq.payload(when), span);
-        self.add_fixup(pc, label, FixupKind::ExtRel24);
-        self.free_temps(mark);
-        Ok(())
+    ) -> Result<bool, JsError> {
+        for (value, constant) in [(left, right), (right, left)] {
+            // The name of a type is never equal to anything but the same text, so older code
+            // that tests it with `==` gets the same answer from `===`.
+            let strict = test == CompareTest::StrictEq || self.is_typeof(value);
+            let Some(constant) = self
+                .strict_constant(constant)?
+                .filter(|constant| strict || constant.is_nullish())
+            else {
+                continue;
+            };
+            let mark = self.temp_mark();
+            let reg = self.operand_reg(value)?.0;
+            if !strict {
+                let header = encode_abx(Opcode::CmpPrimJmp, reg, PRIM_NULLISH);
+                self.ctx_mut()
+                    .emit_test(header, CompareTest::StrictEq, label, when, span);
+            } else if !self
+                .ctx_mut()
+                .emit_constant_jump(reg, constant, label, when, span)
+            {
+                let tmp = self.alloc_temp(span)?;
+                self.emit_const_value(tmp, constant, span)?;
+                self.emit_register_test(CompareTest::StrictEq, (reg, tmp), label, when, span);
+            }
+            self.free_temps(mark);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn is_typeof(&self, expr: ExprId) -> bool {
+        let kind = &self.arena.expr(unwrap_paren(self.arena, expr)).kind;
+        matches!(
+            kind,
+            ExprKind::Unary {
+                op: UnaryOp::Typeof,
+                ..
+            }
+        )
+    }
+
+    /// Returns the constant that `expr` always is, in the form that all equal numbers share.
+    /// NaN counts as unknown, because no value is equal to it.
+    pub(crate) fn strict_constant(&mut self, expr: ExprId) -> Result<Option<Value>, JsError> {
+        let id = unwrap_paren(self.arena, expr);
+        let value = match self.arena.expr(id).kind {
+            ExprKind::String(text) => {
+                let strings = self.strings;
+                Some(self.string_const_value(strings.units(text)))
+            }
+            ExprKind::Identifier(atom) if self.is_global_undefined(atom)? => Some(Value::UNDEFINED),
+            _ => self.const_expr_value(id),
+        };
+        Ok(value.and_then(strict_key))
+    }
+
+    /// Compares two registers and jumps to `label` when the result is `when`. Unlike the older
+    /// instructions for this, it reaches every label and can also jump on a true result.
+    pub(crate) fn emit_register_test(
+        &mut self,
+        test: CompareTest,
+        (left, right): (u8, u8),
+        label: usize,
+        when: bool,
+        span: Span,
+    ) {
+        let header = encode_abc(Opcode::CmpJmp, left, right, 0);
+        self.ctx_mut().emit_test(header, test, label, when, span);
     }
 
     /// Compares two operands and jumps to `label` when the result is `when`.
@@ -192,46 +232,16 @@ impl Compiler<'_> {
         let mark = self.temp_mark();
         let constant = self.const_u16_operand(right);
         let lreg = self.prepare_binary_left(left, right, span)?;
-        let pc = match constant {
+        match constant {
             Some(imm) => {
-                let pc = self.ctx().code.len();
-                self.emit_abx(Opcode::CmpImmJmp, lreg, imm, span);
-                pc
+                let header = encode_abx(Opcode::CmpImmJmp, lreg, imm);
+                self.ctx_mut().emit_test(header, test, label, when, span);
             }
             None => {
                 let rreg = self.operand_reg(right)?.0;
-                let pc = self.ctx().code.len();
-                self.emit_abc(Opcode::CmpJmp, lreg, rreg, 0, span);
-                pc
+                self.emit_register_test(test, (lreg, rreg), label, when, span);
             }
-        };
-        self.emit(test.payload(when), span);
-        self.add_fixup(pc, label, FixupKind::ExtRel24);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    /// Jumps to `label` when `subject` equals the test of a `case`.
-    /// Every constant except a string or a large number is part of the instruction.
-    pub(crate) fn emit_case_jump(
-        &mut self,
-        subject: u8,
-        test: ExprId,
-        label: usize,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let header = if let Some(prim) = self.tested_prim(CompareTest::StrictEq, test)? {
-            encode_abx(Opcode::CmpPrimJmp, subject, prim)
-        } else if let Some(imm) = self.const_u16_operand(test) {
-            encode_abx(Opcode::CmpImmJmp, subject, imm)
-        } else {
-            encode_abc(Opcode::CmpJmp, subject, self.operand_reg(test)?.0, 0)
-        };
-        let pc = self.ctx().code.len();
-        self.emit_op(header, span);
-        self.emit(CompareTest::StrictEq.payload(true), span);
-        self.add_fixup(pc, label, FixupKind::ExtRel24);
+        }
         self.free_temps(mark);
         Ok(())
     }
