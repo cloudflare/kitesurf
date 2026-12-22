@@ -538,6 +538,9 @@ pub enum IcKind {
     /// A name that a string never has itself, unlike `length` and its indices. Every string
     /// shares one prototype, so the lookup needs nothing but the name.
     StringMember = 11,
+    /// The object has or inherits an accessor. The site keeps no function, because the getter
+    /// and the setter share it, and either can be replaced while the shape stays the same.
+    Accessor = 12,
 }
 
 /// 16-byte power-of-2 inline cache slot (zero STLF stalls).
@@ -579,6 +582,7 @@ impl InlineCache {
             9 => IcKind::Megamorphic,
             10 => IcKind::Dictionary,
             11 => IcKind::StringMember,
+            12 => IcKind::Accessor,
             _ => IcKind::Uninitialized,
         }
     }

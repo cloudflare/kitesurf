@@ -4,7 +4,7 @@
 
 //! Parameterized CacheIR-style inline caches for property, element, and global access.
 
-use crate::compiler::bytecode::{IcKind, InlineCache, PicTable};
+use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry, PicTable};
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
@@ -19,10 +19,13 @@ mod length_tests;
 #[cfg(test)]
 mod tests;
 
+use proto_cache::Accessor;
 pub(crate) use proto_cache::{
-    ProtoCache, answered_by_kind, describe, inherits_no_index, lookup,
+    Found, ProtoCache, answered_by_kind, describe, find, inherits_no_index, lookup,
 };
-pub(crate) use super::ic_cold::{get_elem_slow, get_global_ic, get_prop_ic, set_elem_slow, set_prop_ic};
+pub(crate) use super::ic_cold::{
+    get_elem_slow, get_global_ic, get_prop_ic, read_prop_ic, set_elem_slow, set_prop_ic,
+};
 
 /// Raw pinned pointers used by the out-of-line cache-hit fast path.
 #[derive(Clone, Copy)]
@@ -444,6 +447,50 @@ pub(crate) fn fast_get_other(
     } else {
         None
     }
+}
+
+/// Returns the accessor that `cache` promises for objects like this one. The chunk of the
+/// running frame has to own the cache, because that is where its table is.
+fn cached_accessor(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<Accessor> {
+    let kind = cache.kind();
+    if !matches!(
+        kind,
+        IcKind::Accessor | IcKind::Polymorphic | IcKind::Megamorphic
+    ) {
+        return None;
+    }
+    let id = object.as_object()?;
+    let shape = vm.heap.shape_of(id);
+    let expected = match kind {
+        IcKind::Accessor => cache.shape == shape,
+        IcKind::Megamorphic => cache.aux_meta() != 0,
+        _ => {
+            let body = vm.chunks.get(vm.frames.last()?.chunk)?.as_resident()?;
+            let table = body.pics.get(cache.slot_or_pic as usize)?;
+            let promises = |entry: &PicEntry| {
+                entry.shape == shape && entry.aux & 0xFF == IcKind::Accessor as u32
+            };
+            let len = usize::from(table.len);
+            table.entries.iter().take(len).any(promises)
+        }
+    };
+    if !expected {
+        return None;
+    }
+    proto_cache::accessor(vm, id, cache.atom, kind == IcKind::Megamorphic)
+}
+
+pub(crate) fn cached_getter(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<Value> {
+    cached_accessor(vm, cache, object).map(|accessor| accessor.getter)
+}
+
+/// An assignment to the global object can also change a binding outside of it. The general path
+/// takes care of that, so it keeps all assignments to that object.
+pub(crate) fn cached_setter(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<Value> {
+    if object.as_object() == vm.global_object {
+        return None;
+    }
+    cached_accessor(vm, cache, object).map(|accessor| accessor.setter)
 }
 
 #[inline(always)]
