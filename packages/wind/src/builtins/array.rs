@@ -9,6 +9,7 @@ mod format;
 mod from;
 mod from_async;
 mod generic;
+mod iter_slots;
 mod join;
 mod ops;
 #[cfg(test)]

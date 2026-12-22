@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
+use crate::error::{ErrorKind, JsError};
 use crate::compiler::bytecode::{
     ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, decode_a, decode_bx, decode_c, decode_op,
     decode_sbx, decode_sjx, encode_abx,
@@ -157,12 +158,11 @@ fn flatten_values_inner(
                 flatten_array(vm, host, value, id, &mut out)?;
                 continue;
             }
-            if let Some((iterator, next)) = iterator_pair(vm, host, value)? {
-                flatten_iterator(vm, host, iterator, next, &mut out)?;
-                continue;
-            }
+            let (iterator, next) = get_iterator(vm, host, value)?;
+            flatten_iterator(vm, host, iterator, next, &mut out)?;
+            continue;
         }
-        push_rooted(vm, &mut out, value);
+        return Err(JsError::new(ErrorKind::TypeError, "value is not iterable"));
     }
     Ok(out)
 }

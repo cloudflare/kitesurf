@@ -957,6 +957,7 @@ pub(super) fn iter_next(
 ) -> R<Value> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        super::iter_slots::require_own_iterator_slots(vm, this)?;
         let kind_slot = hidden_iter_atom(vm, ITER_KIND_SLOT);
         let kind_value = get_property(vm, host, this, kind_slot)?;
         let Some(kind) = kind_value.as_i32() else {

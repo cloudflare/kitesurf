@@ -185,6 +185,7 @@ impl<'a> Compiler<'a> {
         let method = self.alloc_temp(span)?;
         self.emit_abc(Opcode::GetElem, method, source, sym, span);
         self.call0_into(method, source, iter, span)?;
+        self.emit_check_object(iter, span);
         let next_atom = self.atoms.intern("next");
         self.emit_get_prop_atom(next, iter, next_atom, span)?;
         self.free_temps(mark);
@@ -206,6 +207,7 @@ impl<'a> Compiler<'a> {
         self.bind_label(try_start);
         let step = self.alloc_temp(span)?;
         self.call0_into(iter.next, iter.iter, step, span)?;
+        self.emit_check_object(step, span);
         let done_atom = self.atoms.intern("done");
         let done_val = self.alloc_temp(span)?;
         self.emit_get_prop_atom(done_val, step, done_atom, span)?;

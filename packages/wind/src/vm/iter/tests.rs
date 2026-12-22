@@ -25,6 +25,36 @@ fn run_settled(setup: &str, expr: &str) -> String {
 }
 
 #[test]
+#[rustfmt::skip]
+fn spread_and_iterator_protocol_validate_methods_and_results() {
+    let rows: &[(&str, &str)] = &[
+        ("try{[...{}];'no'}catch(e){e.name}", "TypeError"),
+        ("try{(function(){}(...{}));'no'}catch(e){e.name}", "TypeError"),
+        ("try{new (function(){})(...{});'no'}catch(e){e.name}", "TypeError"),
+        ("var it={[Symbol.iterator]:'potato'};try{[...it];'no'}catch(e){e.name}", "TypeError"),
+        ("var it={[Symbol.iterator](){return 1}};try{[...it];'no'}catch(e){e.name}", "TypeError"),
+        ("var it={[Symbol.iterator](){return {next(){return 1}}}};try{[...it];'no'}catch(e){e.name}", "TypeError"),
+        ("var it=[][Symbol.iterator]();try{Object.create(it).next();'no'}catch(e){e.name}", "TypeError"),
+        ("var it={[Symbol.iterator]:null};try{for(var v of it){};'no'}catch(e){e.name}", "TypeError"),
+        ("try{[...null];'no'}catch(e){e.name}", "TypeError"),
+        ("try{[...undefined];'no'}catch(e){e.name}", "TypeError"),
+        ("function f(){};try{f(...null);'no'}catch(e){e.name}", "TypeError"),
+        ("function F(){};try{new F(...null);'no'}catch(e){e.name}", "TypeError"),
+        ("try{[1,...null];'no'}catch(e){e.name}", "TypeError"),
+        ("try{var [a]={[Symbol.iterator](){return 1}};'no'}catch(e){e.name}", "TypeError"),
+        ("try{var [a]={[Symbol.iterator](){return {next(){return 1}}}};'no'}catch(e){e.name}", "TypeError"),
+        ("[...'ab'].join('|')", "a|b"),
+        ("[...new Map([['a',1],['b',2]])].map(function(e){return e[0]+'='+e[1]}).join('|')", "a=1|b=2"),
+        ("var a=[1,,3];[...a].map(function(v){return String(v)}).join('|')", "1|undefined|3"),
+        ("function* g(){yield 1;yield 2};[...g()].join('|')", "1|2"),
+    ];
+    for (source, expected) in rows {
+        let result = crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(result, *expected, "{source}");
+    }
+}
+
+#[test]
 fn await_suspends_an_async_generator() {
     let rows = [
         (

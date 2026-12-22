@@ -46,42 +46,11 @@ fn state_root_values(state: &IteratorState) -> Vec<Value> {
         IteratorState::Done => Vec::new(),
     }
 }
+mod protocol;
+pub(crate) use protocol::get_iterator;
+use protocol::iterator_pair;
 #[rustfmt::skip]
-fn iterator_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Option<Value>, JsError> {
-    let method = property::get_property(vm, host, value, iterator_atom())?;
-    Ok(if property::is_callable(vm, method) { Some(method) } else { None })
-}
-
-fn iterator_pair(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-) -> Result<Option<(Value, Value)>, JsError> {
-    let Some(method) = iterator_method(vm, host, value)? else {
-        return Ok(None);
-    };
-    let iterator = vm.call_value(method, value, &[], host)?;
-    if !iterator.is_object() {
-        return Err(type_error("iterator is not an object"));
-    }
-    let next_atom = vm.atoms.intern("next");
-    let next = property::get_property(vm, host, iterator, next_atom)?;
-    if !property::is_callable(vm, next) {
-        return Err(type_error("iterator next is not a function"));
-    }
-    Ok(Some((iterator, next)))
-}
-
-#[rustfmt::skip]
-fn protocol_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value, next: Value) -> Result<(Value, bool), JsError> {
-    let step = vm.call_value(next, iterator, &[], host)?;
-    if !step.is_object() { return Err(type_error("iterator result is not an object")); }
-    let done_atom = vm.atoms.intern("done");
-    let done = property::get_property(vm, host, step, done_atom)?;
-    if ops::to_boolean(vm, done) { return Ok((Value::UNDEFINED, true)); }
-    let value_atom = vm.atoms.intern("value");
-    Ok((property::get_property(vm, host, step, value_atom)?, false))
-}
+pub(super) use protocol::protocol_step;
 
 fn push_state(
     vm: &mut Vm,
