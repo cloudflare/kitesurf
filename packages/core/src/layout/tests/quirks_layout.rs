@@ -571,12 +571,7 @@ fn quirks_default_start_margins_are_dropped_at_the_body_edge() {
         24.0,
     );
     assert_y("margin:0;overflow:hidden", "<p id=x>", "#x", 0.0);
-    assert_y(
-        "margin:0",
-        "<p id=x>a</p><p id=y>b</p>",
-        "#y",
-        36.0,
-    );
+    assert_y("margin:0", "<p id=x>a</p><p id=y>b</p>", "#y", 36.0);
 }
 
 #[test]
@@ -590,16 +585,16 @@ fn standards_default_start_margins_are_kept_at_the_body_edge() {
 fn assert_cell_height(cell: &str, want: f32) {
     let dom = quirks_page("margin:0", &format!("<table><tr>{cell}</tr></table>"));
     let got = height(&dom, "#t");
-    assert!((got - want).abs() <= 0.5, "{cell}: height={got}, want {want}");
+    assert!(
+        (got - want).abs() <= 0.5,
+        "{cell}: height={got}, want {want}"
+    );
 }
 
 #[test]
 fn quirks_default_end_margins_are_dropped_at_the_cell_edge() {
     assert_cell_height("<td id=t><p>x</p></td>", 20.0);
-    assert_cell_height(
-        r#"<td id=t><p style="margin:16px 0">x</p></td>"#,
-        52.0,
-    );
+    assert_cell_height(r#"<td id=t><p style="margin:16px 0">x</p></td>"#, 52.0);
     assert_cell_height("<td id=t><div><p>x</p></div></td>", 20.0);
     assert_cell_height("<td id=t><ul><li>x</ul></td>", 36.0);
     assert_cell_height("<td id=t><p></p><p>x</p></td>", 20.0);

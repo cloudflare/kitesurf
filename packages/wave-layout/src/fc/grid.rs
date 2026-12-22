@@ -503,7 +503,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             LengthPctAuto::FitContent => {
                 sizes.max_content.min(avail_content).max(sizes.min_content)
             }
-            LengthPctAuto::CalcSize { .. } => width_value.calc_size_basis(sizes.min_content, sizes.max_content, avail_content, basis).unwrap_or(sizes.max_content),
+            LengthPctAuto::CalcSize { .. } => width_value
+                .calc_size_basis(sizes.min_content, sizes.max_content, avail_content, basis)
+                .unwrap_or(sizes.max_content),
             LengthPctAuto::Auto if orthogonal_auto_inline => {
                 sizes.max_content.min(avail_content).max(sizes.min_content)
             }
@@ -1034,11 +1036,12 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             style.justify_content,
         );
     }
-    let used_content_b = if style.has_size_containment() && axis_value(style, mode, Axis::Rows).is_auto() {
-        style.contain_intrinsic_block(mode)
-    } else {
-        content_b
-    };
+    let used_content_b =
+        if style.has_size_containment() && axis_value(style, mode, Axis::Rows).is_auto() {
+            style.contain_intrinsic_block(mode)
+        } else {
+            content_b
+        };
     let physical = LogicalSize {
         inline: border_i,
         block: used_content_b + inset_b,

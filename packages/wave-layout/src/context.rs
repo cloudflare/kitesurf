@@ -40,7 +40,11 @@ impl MarginStrut {
     }
     /// Return the collapsed margin value.
     pub fn sum(self) -> f32 {
-        self.positive.max(if self.ignores_quirky { 0.0 } else { self.quirky }) + self.negative
+        self.positive.max(if self.ignores_quirky {
+            0.0
+        } else {
+            self.quirky
+        }) + self.negative
     }
     /// Return whether the strut has no margin.
     pub fn is_empty(self) -> bool {

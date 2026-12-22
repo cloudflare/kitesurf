@@ -1531,10 +1531,7 @@ impl<'doc> TElement for WaveNode<'doc> {
     }
 }
 
-fn first_line_style_changed(
-    old: Option<&ComputedValues>,
-    new: Option<&ComputedValues>,
-) -> bool {
+fn first_line_style_changed(old: Option<&ComputedValues>, new: Option<&ComputedValues>) -> bool {
     match (old, new) {
         (None, None) => false,
         (Some(old), Some(new)) => {
@@ -1597,21 +1594,30 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let Some(element) = node.as_element() else {
             return;
         };
-        let (old_styles, had_style, old_display, old_position, old_float, old_fixed_bg, old_first_line) =
-            match element.borrow_data() {
-                Some(data) => {
-                    let old_styles = data.styles.clone();
-                    let primary = old_styles.get_primary();
-                    let had_style = primary.is_some();
-                    let display = primary.map(|style| *style.get_box().get_display());
-                    let position = primary.map(|style| *style.get_box().get_position());
-                    let float = primary.map(|style| *style.get_box().get_float());
-                    let fixed_bg = paints_fixed_background(&old_styles);
-                    let first_line = old_styles.pseudos.get(&PseudoElement::FirstLine).cloned();
-                    (old_styles, had_style, display, position, float, fixed_bg, first_line)
-                }
-                None => (Default::default(), false, None, None, None, false, None),
-            };
+        let (
+            old_styles,
+            had_style,
+            old_display,
+            old_position,
+            old_float,
+            old_fixed_bg,
+            old_first_line,
+        ) = match element.borrow_data() {
+            Some(data) => {
+                let old_styles = data.styles.clone();
+                let primary = old_styles.get_primary();
+                let had_style = primary.is_some();
+                let display = primary.map(|style| *style.get_box().get_display());
+                let position = primary.map(|style| *style.get_box().get_position());
+                let float = primary.map(|style| *style.get_box().get_float());
+                let fixed_bg = paints_fixed_background(&old_styles);
+                let first_line = old_styles.pseudos.get(&PseudoElement::FirstLine).cloned();
+                (
+                    old_styles, had_style, display, position, float, fixed_bg, first_line,
+                )
+            }
+            None => (Default::default(), false, None, None, None, false, None),
+        };
         // SAFETY: the single-threaded traversal owns exclusive access to each node.
         let mut data = unsafe { element.ensure_data() };
         recalc_style_at(self, context, element, &mut data, note_child);
@@ -2382,8 +2388,7 @@ pub fn style_with_parent(
     };
     let element = handle(node);
     context.thread_local.bloom_filter.rebuild(element);
-    context.thread_local.current_dom_depth =
-        context.thread_local.bloom_filter.matching_depth();
+    context.thread_local.current_dom_depth = context.thread_local.bloom_filter.matching_depth();
     let primary = style::style_resolver::StyleResolverForElement::new(
         element,
         &mut context,

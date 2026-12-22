@@ -28,9 +28,8 @@ use crate::geometry::LogicalEdges;
 use crate::style_extract::{
     extract_box_style, BorderCollapse, BoxStyle, ContentPiece, DisplayMode, FlexDirection,
     FloatSide, GridLine, GridTrackList, LengthPct, LengthPctAuto, ListStyleType, PositionKind,
-    TextAlign, TrackSize, VerticalAlign,
-    FLAG_HAS_CONTAIN_CB, FLAG_HAS_INLINE_SIZE_CONTAINMENT, FLAG_HAS_SIZE_CONTAINMENT,
-    FLAG_SKIPS_CONTENTS,
+    TextAlign, TrackSize, VerticalAlign, FLAG_HAS_CONTAIN_CB, FLAG_HAS_INLINE_SIZE_CONTAINMENT,
+    FLAG_HAS_SIZE_CONTAINMENT, FLAG_SKIPS_CONTENTS,
 };
 use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
@@ -225,7 +224,8 @@ impl Builder<'_> {
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         let doc = self.doc;
         let inlinize = self.is_ruby_level_element(node, style);
-        let is_details = doc.element(node)
+        let is_details = doc
+            .element(node)
             .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details"));
         if is_details {
             let summary = light_children(doc, node).find(|&child| {
@@ -241,7 +241,8 @@ impl Builder<'_> {
                     .unwrap_or_else(|| " ".to_owned());
                 let text_style = self.text_style_for(style);
                 let marker = self.tree.alloc_synthetic_text(text, text_style);
-                self.tree.set_pseudo_source(marker, node, PseudoElement::Marker);
+                self.tree
+                    .set_pseudo_source(marker, node, PseudoElement::Marker);
                 self.child_stack.push(marker);
                 // The default summary reads as the marker followed by the label the UA supplies.
                 let label = self
@@ -269,7 +270,9 @@ impl Builder<'_> {
                         | FLAG_HAS_CONTAIN_CB
                         | FLAG_SKIPS_CONTENTS;
                     let hidden_style = self.tree.push_style(hidden);
-                    let wrapper = self.tree.alloc_box(BoxNode::new(BoxKind::Block, None, hidden_style));
+                    let wrapper =
+                        self.tree
+                            .alloc_box(BoxNode::new(BoxKind::Block, None, hidden_style));
                     let children: Vec<_> = self.child_stack.drain(mark..).collect();
                     for child in children {
                         self.tree.append_child(wrapper, child);
@@ -480,8 +483,10 @@ impl Builder<'_> {
         let mut style = self.element_style(node, el);
         let blockified_rt = matches!(&*el.local_name, "rt" | "rp") && {
             let current = self.tree.style_by_id(style);
-            matches!(current.position, PositionKind::Absolute | PositionKind::Fixed)
-                || current.float != FloatSide::None
+            matches!(
+                current.position,
+                PositionKind::Absolute | PositionKind::Fixed
+            ) || current.float != FloatSide::None
         };
         if inlinize && !blockified_rt {
             style = self.inlinized_style(style);
@@ -3109,7 +3114,10 @@ mod tests {
             .style(wrapper)
             .is_some_and(|style| style.has_size_containment() && style.skips_contents()));
         for content in ["nested", "second", "forced"] {
-            assert!(find_box(&tree, find_by_id(&doc, content)).is_some(), "{content}");
+            assert!(
+                find_box(&tree, find_by_id(&doc, content)).is_some(),
+                "{content}"
+            );
         }
         assert!(subtree_text("text").contains("only text"));
         assert!(find_box(&tree, find_by_id(&doc, "shown")).is_some());

@@ -2560,8 +2560,16 @@ pub fn paint_form_control<S: PaintSink>(
             if *draw_box {
                 paint_control_box(sink, control, SELECT_BORDER_COLOR);
             }
-            let inset = if *appearance_none { 0.0 } else { SELECT_LABEL_INSET };
-            let arrow_space = if *appearance_none { 0.0 } else { SELECT_ARROW_SPACE };
+            let inset = if *appearance_none {
+                0.0
+            } else {
+                SELECT_LABEL_INSET
+            };
+            let arrow_space = if *appearance_none {
+                0.0
+            } else {
+                SELECT_ARROW_SPACE
+            };
             if !*appearance_none {
                 paint_select_arrow(sink, control, *text_color);
             }
@@ -2571,7 +2579,9 @@ pub fn paint_form_control<S: PaintSink>(
                 let middle = control.y + control.height * 0.5;
                 let y = sink
                     .form_text_baseline_shift(label, size)
-                    .map_or(middle - size * 0.62, |shift| (middle + shift).round() - size);
+                    .map_or(middle - size * 0.62, |shift| {
+                        (middle + shift).round() - size
+                    });
                 let text_rect = rect(control.x + inset, y, width, size);
                 sink.push_clip(ClipShape::Rect(control));
                 sink.draw_form_control_text(text_rect, label, *text_color);

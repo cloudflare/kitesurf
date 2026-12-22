@@ -2022,10 +2022,9 @@ fn paint_replaced_fallback<S: PaintSink>(
                 || borders.bottom > 0.0
                 || borders.left > 0.0
         });
-        let appearance = style.map_or(
-            style::values::computed::Appearance::None,
-            |cv| cv.get_box().appearance,
-        );
+        let appearance = style.map_or(style::values::computed::Appearance::None, |cv| {
+            cv.get_box().appearance
+        });
         let appearance_none = appearance == style::values::computed::Appearance::None;
         let draw_box = !has_author_box
             && !matches!(
@@ -2308,7 +2307,7 @@ fn form_control_spec(
             font_size: ctx.font_size,
             draw_box: ctx.draw_box,
             appearance_none: false,
-        }
+        },
     }
 }
 

@@ -26,14 +26,15 @@ use style::values::computed::{
     AlignmentBaseline, AspectRatio, BaselineShift, Blend, BorderCollapse as StyloBorderCollapse,
     BorderSideWidth, BorderStyle, BoxOrient, BoxSizing as StyloBoxSizing, BreakBetween,
     BreakWithin, Clear, ColumnCount, ColumnFill as StyloColumnFill, ColumnSpan as StyloColumnSpan,
-    Contain, ContainIntrinsicSize, ContainerType, Content, ContentItem, ContentVisibility, DirectionProperty, Display as StyloDisplay, FlexBasis,
-    FlexDirection as StyloFlexDirection, FlexWrap as StyloFlexWrap, Float, FontFamily, FontKerning,
-    FontStyle as StyloFontStyle, FontVariantLigatures, GridAutoFlow, GridLine as StyloGridLine,
-    GridTemplateAreas, GridTemplateComponent, Image, ImplicitGridTracks, Inset, Isolation, Length,
-    LengthPercentage, LineBreak as StyloLineBreak, LineClamp, LineHeight, ListStylePosition,
-    Margin, MaxSize, NonNegativeLengthOrNumber, Overflow as StyloOverflow,
-    OverflowWrap as StyloOverflowWrap, Perspective, PointerEvents, PositionProperty, Rotate, Scale,
-    Size, TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextTransform,
+    Contain, ContainIntrinsicSize, ContainerType, Content, ContentItem, ContentVisibility,
+    DirectionProperty, Display as StyloDisplay, FlexBasis, FlexDirection as StyloFlexDirection,
+    FlexWrap as StyloFlexWrap, Float, FontFamily, FontKerning, FontStyle as StyloFontStyle,
+    FontVariantLigatures, GridAutoFlow, GridLine as StyloGridLine, GridTemplateAreas,
+    GridTemplateComponent, Image, ImplicitGridTracks, Inset, Isolation, Length, LengthPercentage,
+    LineBreak as StyloLineBreak, LineClamp, LineHeight, ListStylePosition, Margin, MaxSize,
+    NonNegativeLengthOrNumber, Overflow as StyloOverflow, OverflowWrap as StyloOverflowWrap,
+    Perspective, PointerEvents, PositionProperty, Rotate, Scale, Size,
+    TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextTransform,
     TextOrientation as StyloTextOrientation, TextWrapMode, TrackList as StyloTrackList,
     TransformOperation, Translate, Visibility, WhiteSpaceCollapse, WillChange,
     WordBreak as StyloWordBreak, WritingModeProperty, ZIndex,
@@ -292,7 +293,9 @@ impl LengthPctAuto {
         };
         let data = calc_size_data(index)?;
         let pct_term = data.pct * pct_basis.unwrap_or(0.0);
-        Some(clamp_used_length(data.size_coeff * basis_value + data.px + pct_term))
+        Some(clamp_used_length(
+            data.size_coeff * basis_value + data.px + pct_term,
+        ))
     }
 
     /// Resolve a `calc-size()` value from intrinsic sizes and the available inline space.
@@ -3326,8 +3329,7 @@ fn ruby_display(display: StyloDisplay) -> Option<DisplayMode> {
         Some(DisplayMode::Ruby)
     } else if display == StyloDisplay::RubyText {
         Some(DisplayMode::RubyText)
-    } else if display.outside() == DisplayOutside::Block
-        && display.inside() == DisplayInside::Ruby
+    } else if display.outside() == DisplayOutside::Block && display.inside() == DisplayInside::Ruby
     {
         Some(DisplayMode::BlockRuby)
     } else {
@@ -3392,9 +3394,7 @@ fn calc_size_value(
         StyloCalcSizeBasis::MaxContent => CalcSizeBasis::MaxContent,
         StyloCalcSizeBasis::FitContent => CalcSizeBasis::FitContent,
         StyloCalcSizeBasis::Stretch => CalcSizeBasis::Stretch,
-        StyloCalcSizeBasis::LengthPercentage(lp) => {
-            CalcSizeBasis::LengthPct(length_pct(&lp.0))
-        }
+        StyloCalcSizeBasis::LengthPercentage(lp) => CalcSizeBasis::LengthPct(length_pct(&lp.0)),
     };
     let data = CalcSizeData {
         basis,
@@ -3402,7 +3402,9 @@ fn calc_size_value(
         px: value.sum.px,
         pct: value.sum.pct,
     };
-    intern_calc_size(data).map_or(LengthPctAuto::Auto, |index| LengthPctAuto::CalcSize { index })
+    intern_calc_size(data).map_or(LengthPctAuto::Auto, |index| LengthPctAuto::CalcSize {
+        index,
+    })
 }
 
 map_fn!(size_value(value: &Size) -> LengthPctAuto; Size::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), Size::Auto => LengthPctAuto::Auto, Size::Stretch | Size::WebkitFillAvailable => LengthPctAuto::Stretch, Size::MinContent => LengthPctAuto::MinContent, Size::MaxContent => LengthPctAuto::MaxContent, Size::FitContent | Size::FitContentFunction(_) => LengthPctAuto::FitContent, Size::CalcSizeFunction(f) => calc_size_value(f), Size::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, size_value), Size::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);

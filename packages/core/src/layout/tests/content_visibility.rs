@@ -336,7 +336,11 @@ fn containment_comes_from_every_property_that_causes_it() {
     }
     let flex_html = format!("<!DOCTYPE html><style>body{{margin:0}}</style>{flex}");
     let flex_dom = laid_out(&flex_html);
-    assert_eq!(rect(&flex_dom, "#next")[0], 0.0, "next flex item starts at x 0");
+    assert_eq!(
+        rect(&flex_dom, "#next")[0],
+        0.0,
+        "next flex item starts at x 0"
+    );
 }
 
 #[test]
@@ -398,7 +402,10 @@ fn default_summary_line_adds_the_details_label() {
             }
         }
     }
-    assert!(total_width > marker_width, "line {total_width} vs marker {marker_width}");
+    assert!(
+        total_width > marker_width,
+        "line {total_width} vs marker {marker_width}"
+    );
     assert!(total_width > 0.0, "default summary line has text runs");
     assert_ne!(marker_box, label_box);
 }

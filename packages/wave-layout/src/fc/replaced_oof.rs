@@ -171,7 +171,10 @@ pub(crate) fn control_metadata(
     let (Some(doc), Some(id)) = (ctx.doc, node.node_id) else {
         return meta;
     };
-    if doc.element(id).is_some_and(|el| &*el.local_name == "select") {
+    if doc
+        .element(id)
+        .is_some_and(|el| &*el.local_name == "select")
+    {
         let style = ctx.boxes.style_by_id(node.style_id);
         let mut width = 0.0_f32;
         let mut height = 0.0_f32;
