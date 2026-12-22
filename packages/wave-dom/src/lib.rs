@@ -78,6 +78,7 @@ use style::values::specified::box_::WillChangeBits;
 use style::values::specified::font::QueryFontMetricsFlags;
 use style_traits::ParsingMode;
 use stylo_dom::ElementState;
+use rule_change::KnownRules;
 use text_buf::{StringInterner, TextBuffer, TextSpan, TEXT_CHUNK_BYTES};
 use url::Url;
 
@@ -92,6 +93,7 @@ thread_local! {
 thread_local! {
     pub(crate) static LINK_READS: Cell<usize> = const { Cell::new(0) };
     pub(crate) static SHEET_PARSES: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static RULE_SPLITS: Cell<usize> = const { Cell::new(0) };
 }
 
 struct LiveInputValueGuard;
@@ -542,7 +544,7 @@ pub(crate) struct AuthorSheetEntry {
     pub disabled: bool,
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
-    pub rule_texts: Option<rule_change::RuleTexts>,
+    pub rule_texts: Option<KnownRules>,
     pub load: u32,
 }
 
@@ -5340,13 +5342,12 @@ impl Document {
         let sheet = self.build_stylesheet(&css, media.as_deref(), base.as_ref());
         sheet.set_disabled(is_disabled);
         let features = self.selector_features(&sheet);
-        let guard = self.shared_lock.read();
-        let contents = sheet.contents.read_with(&guard);
+        let is_page_text = self.full_restyle_needed && load == 0;
         let rule_texts = match shadow {
             Some(_) => None,
-            None => rule_change::RuleTexts::of(&css, contents, &guard),
+            None if is_page_text => Some(KnownRules::Written(self.style_text_spans(node))),
+            None => KnownRules::hashed(&css, &sheet),
         };
-        drop(guard);
         drop(css);
         self.note_end_reach(features);
         self.note_attr_references(references);
@@ -5381,16 +5382,22 @@ impl Document {
     /// Give back the space that the text of a `<style>` keeps for more rules. Each append may have
     /// doubled it, and the parse that just ran cost more than this copy.
     fn trim_style_text(&mut self, node: NodeId) {
+        for span in self.style_text_spans(node) {
+            self.text_buf.trim(span);
+        }
+    }
+
+    /// Where the text of a `<style>` is, in the pieces that `collect_element_text` joins. A later
+    /// change of the sheet needs the old text, and a copy would double what the sheet takes.
+    fn style_text_spans(&self, node: NodeId) -> Vec<TextSpan> {
+        let mut spans = Vec::new();
         let mut child = self.links(node).and_then(|links| links.first_child);
         while let Some(id) = child {
             child = self.links(id).and_then(|links| links.next_sibling);
-            let span = self
-                .text_payload_idx(id, false)
-                .and_then(|idx| self.text_spans.get(idx).copied());
-            if let Some(span) = span {
-                self.text_buf.trim(span);
-            }
+            let index = self.text_payload_idx(id, false);
+            spans.extend(index.and_then(|index| self.text_spans.get(index)));
         }
+        spans
     }
 
     fn insert_shadow_sheet_for_style(
@@ -6079,13 +6086,21 @@ impl Document {
         self.text_buf.reserved_bytes().saturating_sub(live) > live
     }
 
-    /// Rebuild text, attribute, class, and string pools from live nodes only.
-    pub fn compact_pools(&mut self) {
-        self.compact_text_buffer();
-        self.compact_attr_and_string_pools();
+    /// Give back what the parse of a page left unused. All attributes and texts are in use then, so
+    /// a copy only pays where texts that came in pieces reserve much more than they need.
+    pub fn settle_parsed_pools(&mut self) {
+        let spans = 0..self.text_spans.len() as u32;
+        let spans = spans.filter_map(|index| self.text_spans.get(index));
+        let live: usize = spans.map(|span| span.len as usize).sum();
+        let unused = self.text_buf.reserved_bytes().saturating_sub(live);
+        if unused > (2 * TEXT_CHUNK_BYTES).max(live / 4) {
+            self.compact_text_buffer();
+        }
+        self.restart_attr_pool_growth();
     }
 
     fn compact_text_buffer(&mut self) {
+        self.hash_written_rules();
         let old_text = std::mem::take(&mut self.text_buf);
         let mut new_text = TextBuffer::new();
         let count = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
@@ -8369,7 +8384,8 @@ mod tests {
         assert!(text_before > 50_000, "text_before={text_before}");
         assert!(strings_before > 100_000, "strings_before={strings_before}");
 
-        doc.compact_pools();
+        doc.compact_text_buffer();
+        doc.compact_attr_and_string_pools();
 
         assert_eq!(doc.text(text), Some("live text"));
         assert_eq!(doc.attr(div, &LocalName::from("id")), Some("live-id"));
@@ -8385,6 +8401,33 @@ mod tests {
         assert!(text_after * 10 < text_before);
         assert!(strings_after * 10 < strings_before);
         assert!(doc.outer_html(div).contains("live text"));
+    }
+
+    #[test]
+    fn a_parsed_page_is_copied_only_if_its_texts_reserve_far_more_than_they_need() {
+        let row = "<p class='a b' title='a title of more than thirty-two bytes'>text</p>";
+        let mut doc = Document::from_html(&row.repeat(3_000));
+        let places = |doc: &Document| {
+            let texts = (0..doc.text_spans.len() as u32).filter_map(|i| doc.text_spans.get(i));
+            let texts: Vec<_> = texts.map(|&span| doc.text_buf.get(span).as_ptr()).collect();
+            (texts, doc.attr_pool.attrs.as_ptr())
+        };
+        let parsed = places(&doc);
+        doc.settle_parsed_pools();
+        assert!(places(&doc) == parsed, "nothing moved");
+        assert_eq!(doc.attr_pool.added_bytes, 0);
+
+        // The parser hands on a long text in pieces, and each may double what is reserved for it.
+        // Large inline scripts are common, so this space is worth a copy.
+        let script = "call(1);".repeat(150_000);
+        let mut doc = Document::from_html(&format!("<script>{script}</script>{row}"));
+        doc.settle_parsed_pools();
+        let limit = script.len() + script.len() / 4 + 2 * super::TEXT_CHUNK_BYTES;
+        let reserved = doc.text_buf.reserved_bytes();
+        assert!(reserved <= limit, "{reserved} bytes for {}", script.len());
+        let found = doc.query_selector(doc.root(), "script").expect("selector");
+        let text = doc.last_child(found.expect("script")).expect("text");
+        assert_eq!(doc.text(text), Some(script.as_str()));
     }
 
     /// What the pools of a small document may hold between compactions: the growth that is left
@@ -9670,7 +9713,8 @@ mod tests {
             doc.set_attr(node, LocalName::from(name), NamespaceId::None, None, value);
         };
         settle(&mut doc);
-        let changes: [(NodeId, &dyn Fn(&mut Document)); 7] = [
+        type Change<'a> = &'a dyn Fn(&mut Document);
+        let changes: [(NodeId, Change<'_>); 7] = [
             (a, &|doc| set(doc, a, "value", "Will")),
             (a, &|doc| set(doc, a, "placeholder", "other")),
             (a, &|doc| assert!(doc.set_text_input_value(a, "Willi"))),

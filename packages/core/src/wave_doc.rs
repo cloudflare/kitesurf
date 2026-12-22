@@ -902,13 +902,14 @@ impl WaveDoc {
             collect_dirty_nodes(&self.dom, STYLE_DIRTY_BITS | LAYOUT_DIRTY_BITS);
         self.reconcile_link_stylesheets();
         let font_generation = crate::resources::fonts::stylo_font_metrics_generation();
+        self.stylo_font_metrics_used |= crate::resources::fonts::take_stylo_font_metrics_used();
         if self.stylo_font_metrics_used && self.stylo_font_metrics_generation != font_generation {
             self.dom.request_full_restyle();
         }
         self.dom.resolve_styles_at(now);
         let restyled = self.dom.take_replaced_styles();
         count_visits(restyled.len());
-        self.stylo_font_metrics_used = crate::resources::fonts::take_stylo_font_metrics_used();
+        self.stylo_font_metrics_used |= crate::resources::fonts::take_stylo_font_metrics_used();
         self.stylo_font_metrics_generation = font_generation;
         if replaced_dirty {
             self.dom
@@ -1927,7 +1928,8 @@ impl WaveDoc {
         self.pending_font_invalidation
     }
 
-    /// Mark font-relative styles and SVG snapshots dirty after font changes.
+    /// Lay the page out again with other fonts. A style only depends on them through lengths such
+    /// as `ch`, for which the next flush restyles the page if any style ever used one.
     pub fn fonts_upgraded(&mut self) {
         self.pending_font_invalidation = true;
         self.recheck_font_needs();
@@ -1935,22 +1937,7 @@ impl WaveDoc {
         self.text.fonts = crate::resources::fonts::clone_wave_font_registry();
         self.text.release_scratch();
         self.layout.release_scratch();
-        let root = self.dom.root();
-        let nodes: Vec<NodeId> = self.dom.iter_nodes().map(|(id, _)| id).collect();
-        for node in nodes {
-            // Nothing in an inline SVG has a box to lay out, and its styles are renewed from
-            // outside. A mark would have its picture made again.
-            let is_top = self.dom.links(node).and_then(|links| links.parent) == Some(root);
-            if !is_top && inline_svg_root(&self.dom, node).is_some() {
-                continue;
-            }
-            if self.dom.element(node).is_some() {
-                self.dom
-                    .set_restyle_hint(node, RestyleHint::restyle_subtree());
-            } else {
-                self.dom.mark_node_dirty(node, false, true);
-            }
-        }
+        self.dom.mark_preserve_damage();
         self.dom
             .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         self.svgs.outdate_text();
@@ -2192,8 +2179,8 @@ impl WaveDoc {
         }
     }
 
-    /// Those of `restyled` that make an inline SVG look different. A new font restyles the whole
-    /// page, mostly to equal styles, and pictures with text are made again without this.
+    /// Those of `restyled` that make an inline SVG look different. A new font can restyle all of
+    /// the page, mostly to equal styles, and pictures with text are made again without this.
     fn redrawn_in_svgs(
         &self,
         restyled: &[(NodeId, ElementStyles)],
@@ -2615,7 +2602,9 @@ impl WaveDoc {
     /// Scan initial link, image, and inline SVG nodes and queue their resources.
     pub fn scan_initial_resources(&mut self) {
         self.dom.refresh_base_url();
-        let nodes: Vec<NodeId> = self.dom.iter_nodes().map(|(id, _)| id).collect();
+        let nodes = self.dom.iter_nodes().map(|(id, _)| id);
+        let nodes: Vec<NodeId> = nodes.filter(|&id| may_load(&self.dom, id)).collect();
+        count_visits(nodes.len());
         for node in nodes {
             if !self.dom.is_in_document(node) {
                 continue;
@@ -4089,6 +4078,16 @@ fn collect_dirty_nodes(dom: &Document, bits: u8) -> (Vec<NodeId>, Vec<NodeId>) {
     }
     count_visits(style.len() + layout.len());
     (style, layout)
+}
+
+/// Whether an element can name a resource that the page loads. Few do, and to find out whether an
+/// element is in the document takes a climb to the root.
+fn may_load(dom: &Document, id: NodeId) -> bool {
+    dom.element(id).is_some_and(|element| {
+        let name = &*element.local_name;
+        (element.ns.is_html() && matches!(name, "link" | "img"))
+            || (element.ns.is_svg() && name == "svg")
+    })
 }
 
 fn element_styles(dom: &Document, id: NodeId) -> Option<ElementStyles> {

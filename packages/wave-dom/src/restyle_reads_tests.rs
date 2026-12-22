@@ -79,6 +79,46 @@ fn a_change_of_one_element_reads_the_same_nodes_on_any_page() {
     assert_eq!(small, reads_per_change(8_000));
 }
 
+fn reads_of(run: impl FnOnce()) -> usize {
+    let before = LINK_READS.get();
+    run();
+    LINK_READS.get() - before
+}
+
+#[test]
+fn a_parse_looks_for_shadow_roots_only_in_a_page_with_templates() {
+    let rows = 1_000;
+    let [without, with] = ["", "<template></template>"].map(|template| {
+        let html = format!(
+            "<!doctype html><body>{template}{}",
+            "<p>text</p>".repeat(rows)
+        );
+        reads_of(|| {
+            Document::from_html(&html);
+        })
+    });
+    assert!(without + rows < with, "{without} and {with} reads");
+}
+
+#[test]
+fn a_sheet_that_restyles_the_whole_page_looks_for_none_of_its_elements() {
+    let elements = 2_000;
+    let (mut doc, _) = page("a:hover{color:red}", elements);
+    let mut restyle = |css: Option<&str>| {
+        let reads = reads_of(|| {
+            match css {
+                Some(css) => doc.add_author_stylesheet(css),
+                None => doc.request_full_restyle(),
+            }
+            doc.resolve_styles();
+        });
+        settle(&mut doc);
+        reads
+    };
+    let [_, whole, with_sheet] = [None, None, Some(".unused{color:red}")].map(&mut restyle);
+    assert!(with_sheet < whole + elements, "{whole} -> {with_sheet}");
+}
+
 #[test]
 fn a_new_class_walks_the_siblings_no_more_often_than_a_hover() {
     let reads = |siblings: usize| {

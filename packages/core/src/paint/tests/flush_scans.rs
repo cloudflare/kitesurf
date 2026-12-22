@@ -10,6 +10,7 @@ use crate::test_support::query_selector_id;
 use crate::wave_doc::{FLUSH_VISITS, LAYOUT_PASSES};
 use crate::DomHandle;
 
+const MONO: &[u8] = include_bytes!("../../../../engine/public/fonts/NotoSansMono.ttf");
 const RED: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAEklEQVR4nGP4z8CAB+GTG8HSALfKY52fTcuY\
      AAAAAElFTkSuQmCC";
@@ -304,6 +305,43 @@ fn links_that_fade_together_do_not_order_the_page_on_every_frame() {
     for (visits, _) in hovers(2_000, ".item{transition:color 9s}") {
         assert!(visits < 100, "{visits} nodes");
     }
+}
+
+fn visits(run: impl FnOnce()) -> usize {
+    let before = FLUSH_VISITS.get();
+    run();
+    FLUSH_VISITS.get() - before
+}
+
+#[test]
+fn a_load_looks_for_resources_only_in_elements_that_can_name_some() {
+    let html = format!(
+        "<!doctype html>{}<img src=/a.png>",
+        "<p>b</p>".repeat(1_000)
+    );
+    let looked_at = visits(|| {
+        DomHandle::new(&html, "https://test.example/");
+    });
+    assert!((1..10).contains(&looked_at), "{looked_at} nodes");
+}
+
+#[test]
+fn a_font_that_arrives_restyles_no_element() {
+    let rules = "<style>@font-face{font-family:arriving-face;src:url(/arriving.ttf)}\
+        p,b{font:20px arriving-face,serif}</style>";
+    let rows = "<p>row</p>".repeat(1_000);
+    let dom = laid_out(&format!("{rules}<b id=box>iii</b>{rows}"), 300);
+    let width = || dom.test_client_rects(query_selector_id(&dom, "#box"))[0].2;
+    let fallback = width();
+    let looked_at = visits(|| {
+        assert!(dom.deliver_resource(1, MONO.to_vec()));
+        settle(&dom);
+    });
+    assert!(looked_at < 60, "{looked_at} nodes");
+    assert!(
+        (width() - fallback).abs() > 1.0,
+        "the text has the new font"
+    );
 }
 
 #[test]

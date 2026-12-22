@@ -7,10 +7,10 @@ use crate::box_tree::{BoxKind, BoxNode, BoxTree};
 use crate::far_text::TEXT_BUDGET;
 use crate::fragment::FragmentTree;
 use crate::style_extract::{BoxStyle, LengthPctAuto};
-use crate::{FragmentId, LayoutEngine};
+use crate::{FragmentId, LayoutEngine, KEPT_FOR_BUILD};
 use markup5ever::LocalName;
 use wave_dom::element::NamespaceId;
-use wave_dom::{Document, NodeId};
+use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 const HEAD: &str = "<!doctype html><html><head><style>\
@@ -295,12 +295,48 @@ fn frames_look_for_text_without_lines_once_per_view() {
 }
 
 #[test]
+fn a_layout_that_reuses_nothing_frees_the_last_one_before_it_builds_boxes() {
+    let count = 200;
+    let mut page = Page::new(&"<p>text</p>".repeat(count));
+    page.doc.mark_damage(Damage::CONSTRUCT_BOX);
+    page.layout();
+    let kept = KEPT_FOR_BUILD.get();
+    assert!(
+        kept > count,
+        "{kept} old boxes to compare with the new ones"
+    );
+    page.text.fonts.append_fallback_family("Arrived");
+    page.doc.mark_damage(Damage::CONSTRUCT_BOX);
+    page.layout();
+    assert_eq!(KEPT_FOR_BUILD.get(), 0);
+    page.assert_matches_fresh_layout(&page.select("p"));
+}
+
+#[test]
+fn floats_keep_their_lines_only_near_the_screen() {
+    let float = "<div class=f style='float:left;width:200px;height:200px'>some words</div>";
+    let page = Page::new(&float.repeat(500));
+    let floats = page.select(".f");
+    let tree = page.engine.fragments();
+    let mut kept = 0;
+    for &node in &floats {
+        let id = tree.fragments_for_node(node)[0];
+        let has_lines = !tree.lines_for(tree.get(id).expect("fragment")).is_empty();
+        let rect = page.engine.bounding_client_rect(node).expect("box");
+        assert!(has_lines || rect.y > 1800.0, "no lines at {}", rect.y);
+        kept += usize::from(has_lines);
+    }
+    assert!(kept < 50, "{kept} of 500 floats have their lines");
+    page.assert_matches_fresh_layout(&floats);
+}
+
+#[test]
 fn the_first_frame_keeps_all_lines_of_a_layout_and_walks_nothing() {
-    // A layout knows where a float goes only after its text is laid out. Until then it counts as
-    // being at the top of its block, so all of these have their lines.
-    let words = "some words in a float ".repeat(12);
-    let float = format!("<div style='float:left;width:200px'>{words}</div>");
-    let mut page = Page::new(&float.repeat(500));
+    // Text beside a float cannot lose its lines, as it would be laid out without the float when
+    // it gets them back. So a layout can keep any amount of them.
+    let paragraph = format!("<p>{}</p>", "some words beside a float ".repeat(12));
+    let float = "<div style='float:left;width:50px;height:99999px'></div>";
+    let mut page = Page::new(&format!("{float}{}", paragraph.repeat(500)));
     let bytes = page.engine.fragments().text_bytes();
     assert!(bytes > TEXT_BUDGET, "the page has only {bytes} bytes");
     let Page { doc, text, engine } = &mut page;

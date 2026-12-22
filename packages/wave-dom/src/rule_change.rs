@@ -5,6 +5,7 @@
 //! Finds the rules that a new text of a `<style>` adds or removes. Scripts insert a rule whenever
 //! a component first appears, and restyling the whole page for each costs a first layout.
 
+use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use cssparser::{Delimiter, ParseError, Parser, SourceLocation, Token};
@@ -15,16 +16,35 @@ use style::invalidation::stylesheets::RuleChangeKind;
 use style::properties::ComputedValues;
 use style::selector_parser::{PseudoElement, SelectorImpl};
 use style::shared_lock::SharedRwLockReadGuard;
-use style::stylesheets::{CssRule, DocumentStyleSheet, StylesheetContents};
+use style::stylesheets::{CssRule, DocumentStyleSheet, Stylesheet, StylesheetContents};
 use style::Atom;
 use url::Url;
 
 use crate::linked_rules::SheetSource;
 use crate::selector_features::SelectorFeatures;
+use crate::text_buf::TextSpan;
 use crate::{AuthorSheetEntry, Document, NodeId, BOX_PSEUDOS};
+
+/// What a later change of a `<style>` is compared with. The sheets of most pages never change, so
+/// the hashes of those that came with the page are only made for the first change.
+pub(crate) enum KnownRules {
+    Hashed(RuleTexts),
+    /// Where the text was at the parse. The buffer only adds to its chunks, so it is still there
+    /// after any change, until the buffer is compacted.
+    Written(Vec<TextSpan>),
+}
+
+impl KnownRules {
+    pub(crate) fn hashed(css: &str, sheet: &Stylesheet) -> Option<Self> {
+        let guard = sheet.shared_lock.read();
+        let contents = sheet.contents.read_with(&guard);
+        RuleTexts::of(css, contents, &guard).map(Self::Hashed)
+    }
+}
 
 /// What tells the rules of a `<style>` apart when its text changes: a hash of the text of each
 /// rule, in their order. Keeping the text itself would double what a sheet needs.
+#[derive(Clone)]
 pub(crate) struct RuleTexts(Vec<u64>);
 
 impl RuleTexts {
@@ -72,6 +92,8 @@ impl RuleText<'_> {
 /// Split a sheet where Stylo's parser does, including the rules that Stylo then rejects. The
 /// locations let `rules_by_text` check that both agree.
 fn split_rules(css: &str) -> Vec<RuleText<'_>> {
+    #[cfg(test)]
+    crate::RULE_SPLITS.set(crate::RULE_SPLITS.get() + 1);
     let mut input = Parser::new(css);
     let mut texts = Vec::new();
     loop {
@@ -179,13 +201,38 @@ fn has_tracked_pseudo(selector: &Selector<SelectorImpl>) -> bool {
 }
 
 impl Document {
+    fn rule_texts<'a>(
+        &self,
+        entry: &'a AuthorSheetEntry,
+        guard: &SharedRwLockReadGuard,
+    ) -> Option<Cow<'a, RuleTexts>> {
+        let spans = match entry.rule_texts.as_ref()? {
+            KnownRules::Hashed(texts) => return Some(Cow::Borrowed(texts)),
+            KnownRules::Written(spans) => spans,
+        };
+        let css: String = spans.iter().map(|&span| self.text_buf.get(span)).collect();
+        RuleTexts::of(&css, entry.sheet.contents.read_with(guard), guard).map(Cow::Owned)
+    }
+
+    /// Hash the rules whose text is only in the text buffer, which is about to be compacted. That
+    /// keeps live texts only, and the spans would then point at something else.
+    pub(crate) fn hash_written_rules(&mut self) {
+        let guard = self.shared_lock.read();
+        for index in 0..self.author_stylesheets.len() {
+            let entry = &self.author_stylesheets[index];
+            if matches!(entry.rule_texts, Some(KnownRules::Written(_))) {
+                let texts = self.rule_texts(entry, &guard).map(Cow::into_owned);
+                self.author_stylesheets[index].rule_texts = texts.map(KnownRules::Hashed);
+            }
+        }
+    }
+
     /// How `source` changes the rules of the sheet that `node` has. `None` asks for a new
     /// sheet: there is none yet, or its rules would not be read today as they were then.
     pub(crate) fn rule_change(&self, node: NodeId, source: &SheetSource) -> Option<RuleChange> {
         let mut entries = self.author_stylesheets.iter();
         let index = entries.position(|entry| entry.owner == Some(node))?;
         let entry = &self.author_stylesheets[index];
-        let old = entry.rule_texts.as_ref()?;
         let guard = self.shared_lock.read();
         let contents = entry.sheet.contents.read_with(&guard);
         let base = source.base.as_ref();
@@ -193,6 +240,7 @@ impl Document {
         if !is_current || !self.parses_like(contents, base) {
             return None;
         }
+        let old = self.rule_texts(entry, &guard)?;
         let texts = split_rules(&source.css);
         let hashes: Vec<u64> = texts.iter().map(RuleText::hash).collect();
         let kept = align(&old.0, &hashes);
@@ -253,7 +301,7 @@ impl Document {
         self.note_stylesheet_attr_references(&change.new_css);
         let has_changed = !change.added.is_empty() || !change.removed.is_empty();
         let entry = &mut self.author_stylesheets[change.index];
-        entry.rule_texts = Some(change.texts);
+        entry.rule_texts = Some(KnownRules::Hashed(change.texts));
         let sheet = DocumentStyleSheet(entry.sheet.clone());
         if !has_changed {
             return;
@@ -331,7 +379,7 @@ impl Document {
     pub(crate) fn is_local_sheet(&self, entry: &AuthorSheetEntry) -> bool {
         let guard = self.shared_lock.read();
         let rules = entry.sheet.contents.read_with(&guard).rules(&guard);
-        entry.rule_texts.is_some() && self.are_local(rules.iter(), &guard)
+        self.are_local(rules.iter(), &guard) && self.rule_texts(entry, &guard).is_some()
     }
 
     /// Whether these rules change nothing but the styles of elements that Stylo finds for them.

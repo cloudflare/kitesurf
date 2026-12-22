@@ -1037,7 +1037,7 @@ impl DomHandle {
         pending_redraw: Arc<AtomicBool>,
         scripting: bool,
     ) -> DomHandle {
-        doc.dom.compact_pools();
+        doc.dom.settle_parsed_pools();
         if let Some(sheet) = tty_ua_sheet() {
             doc.add_ua_stylesheet(&sheet);
         }

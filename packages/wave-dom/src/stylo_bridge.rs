@@ -2151,7 +2151,9 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             doc.stylist.flush(&guards)
         };
         let style_snapshots = doc.take_style_snapshots();
-        let has_restyled_rules = !invalidations.is_empty() && {
+        // A sheet that arrives after the page has styles restyles all of it, and then nothing needs
+        // to look for the elements that its rules can match.
+        let has_restyled_rules = !full_restyle && !invalidations.is_empty() && {
             let doc_ref: &Document = doc;
             let _doc_guard = DocGuard::set(doc_ref);
             invalidations.process_style(handle(root_id), style_snapshots.as_deref())

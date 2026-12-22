@@ -583,6 +583,7 @@ pub struct WaveTreeSink<'a> {
     doc: RefCell<&'a mut Document>,
     root_override: Option<NodeId>,
     declarative_templates: RefCell<Vec<NodeId>>,
+    has_templates: Cell<bool>,
 }
 
 impl<'a> WaveTreeSink<'a> {
@@ -592,6 +593,7 @@ impl<'a> WaveTreeSink<'a> {
             doc: RefCell::new(doc),
             root_override: None,
             declarative_templates: RefCell::new(Vec::new()),
+            has_templates: Cell::new(false),
         }
     }
 
@@ -601,6 +603,7 @@ impl<'a> WaveTreeSink<'a> {
             doc: RefCell::new(doc),
             root_override: Some(root),
             declarative_templates: RefCell::new(Vec::new()),
+            has_templates: Cell::new(false),
         }
     }
 }
@@ -892,7 +895,7 @@ impl TreeSink for WaveTreeSink<'_> {
             }
             doc.remove_node(template);
         }
-        if !fragment && doc.scripting() {
+        if !fragment && doc.scripting() && self.has_templates.get() {
             attach_pending_declarative_shadows(doc);
         }
         doc.flush_dirty_controls();
@@ -929,6 +932,7 @@ impl TreeSink for WaveTreeSink<'_> {
             apply_attr(doc, id, attr);
         }
         if flags.template {
+            self.has_templates.set(true);
             let contents = doc.create_node(NodeKind::Document);
             doc.set_template_contents(id, Some(contents));
         }

@@ -6,8 +6,9 @@ use markup5ever::LocalName;
 use style::color::AbsoluteColor;
 use style::Atom;
 
+use super::stylo_bridge::{reset_restyle_count, restyle_count};
 use super::text_buf::TEXT_CHUNK_BYTES;
-use super::{Damage, Document, NamespaceId, NodeId, ShadowRootMode, SHEET_PARSES};
+use super::{Damage, Document, NamespaceId, NodeId, ShadowRootMode, RULE_SPLITS, SHEET_PARSES};
 
 const PAGE: &str = "<!doctype html><html><head><style id=s>i {}</style></head>\
     <body><p id=a>a</p><p id=b>b</p><div id=host></div></body></html>";
@@ -74,6 +75,30 @@ fn a_thousand_appended_rules_are_parsed_once() {
     assert_eq!(parses(|| doc.resolve_styles()), 1);
     assert_eq!(color_of(&doc, by_id(&doc, "a")), rgb(1, 2, 3));
     assert_eq!(parses(|| doc.resolve_styles()), 0);
+}
+
+#[test]
+fn a_sheet_of_the_page_is_split_into_its_rules_only_for_its_first_change() {
+    let rules: String = (0..200).map(|i| format!(".r{i}{{color:red}}")).collect();
+    let html = format!(
+        "<!doctype html><style id=s>{rules}</style><p id=a class=r7>a</p>{}",
+        "<p>b</p>".repeat(50)
+    );
+    for compacts in [false, true] {
+        let before = RULE_SPLITS.get();
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        assert_eq!(RULE_SPLITS.get(), before, "a load reads each sheet once");
+        if compacts {
+            doc.compact_text_buffer();
+        }
+        let text = doc.last_child(by_id(&doc, "s")).expect("style text");
+        reset_restyle_count();
+        append(&mut doc, text, "#a{color:rgb(1,2,3)}");
+        assert_eq!(color(&mut doc, "a"), rgb(1, 2, 3));
+        let restyled = restyle_count();
+        assert!(restyled < 5, "{restyled} elements for one new rule");
+    }
 }
 
 #[test]

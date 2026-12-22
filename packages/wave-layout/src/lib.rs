@@ -172,6 +172,13 @@ impl BandFrame {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The boxes and fragments of the last layout that were there while new boxes were built. Both
+    /// trees of a page at once are what a load needs the most memory for.
+    static KEPT_FOR_BUILD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Columns lay their text out as one strip before they cut it, so its place there does not say
 /// whether it ends up near the screen. Laying them out again keeps all of it shaped.
 const ALL_ROWS: (f32, f32) = (f32::NEG_INFINITY, f32::INFINITY);
@@ -309,8 +316,16 @@ impl LayoutEngine {
             needs_boxes = !self.restyle_boxes(doc, &dirty, &text.fonts);
         }
         if needs_boxes {
-            let new_boxes = build_box_tree_with_fonts(doc, Some(&text.fonts));
             reuse_allowed &= !metadata_changed;
+            if !reuse_allowed {
+                // Nothing reads the old boxes and fragments any more, as when a web font arrives.
+                // Building the new boxes beside them would make this the peak of the load.
+                prev_fragments.clear();
+                self.boxes = BoxTree::new();
+            }
+            #[cfg(test)]
+            KEPT_FOR_BUILD.set(self.boxes.len() + prev_fragments.len());
+            let new_boxes = build_box_tree_with_fonts(doc, Some(&text.fonts));
             if reuse_allowed {
                 self.keep_layouts(&new_boxes, &mut prev_fragments);
             } else {

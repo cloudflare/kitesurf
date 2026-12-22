@@ -1079,7 +1079,11 @@ mod inner {
             let min_w = bound_content(min_style, Some(self.content_inline), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
             let max_w = bound_content(max_style, Some(self.content_inline), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
             let explicit = bound_content(inline_style, Some(self.content_inline), pb_inline, style.box_sizing);
-            let space = self.child_space(style);
+            let mut space = self.child_space(style);
+            // No float starts above an earlier one. Taken to be at the start of the block instead,
+            // thousands of them would all count as near the screen and keep their lines.
+            let first_row = self.exclusions.max_float_block_start() - self.bfc_block_offset;
+            space.abs_block_y += (first_row - self.cursor - self.pending.sum()).max(0.0);
             let orthogonal = style.writing_mode.is_vertical() != self.mode.is_vertical();
             let content_width = match explicit {
                 Some(width) => width.max(min_w).min(max_w).max(0.0),

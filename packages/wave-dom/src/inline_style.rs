@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(doc.strings.len(), strings);
         assert_eq!(doc.strings.deferred_count(), 1);
 
-        doc.compact_pools();
+        doc.compact_attr_and_string_pools();
         assert_eq!(doc.strings.deferred_count(), 1);
         assert_eq!(style_text(&doc, p), Some(""));
 
