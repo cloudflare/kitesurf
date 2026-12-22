@@ -263,6 +263,11 @@ fn step_ext(
         }
         return yield_op(vm, host, ExtOp::Yield, args, instr_pc, base);
     }
+    if op_byte == ExtOp::Throw as u8
+        && exception::throw_to_own_catch(vm, instr_pc, read_reg(vm, base, args.reg0()))
+    {
+        return ExtOutcome::Caught;
+    }
     let Some(op) = decode_extop(op_byte) else {
         return error_outcome(
             vm,
