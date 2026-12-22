@@ -3289,7 +3289,12 @@ pub(super) fn local_band(bfc: (f32, f32), origin: f32, inline: f32) -> (f32, f32
 /// it: a negative margin moves the box out of its context, and text that just fits must not wrap.
 fn line_band(exclusions: &ExclusionSpace, at: f32, step: f32, container_bfc: f32, origin: f32, inline: f32) -> (f32, f32) {
     if exclusions.ends_above(at) { return (0.0, inline); }
-    local_band(exclusions.available_band(at, step, container_bfc), origin, inline)
+    // Without a float on a side the band ends at the edge of the context there. The box can reach
+    // further, and no float starts before that edge, so a band from 0 on is open at its start.
+    let reach = container_bfc.max(origin + inline);
+    let (start, end) = exclusions.available_band(at, step, reach);
+    let start = if start > 0.0 { start } else { f32::NEG_INFINITY };
+    local_band((start, end), origin, inline)
 }
 #[allow(clippy::too_many_arguments)]
 fn first_item_retry(exclusions: &ExclusionSpace, at: f32, width: f32, band_width: f32, inline: f32, first_indent: f32, step: f32, container_bfc: f32) -> Option<f32> {

@@ -210,6 +210,45 @@ fn floats_sit_beside_the_line_that_reaches_them() {
     }
 }
 
+/// The box reaches 10px out of its formatting context on both sides, from -10 to 210. Its last line
+/// is below the floats, and as wide as the box.
+#[test]
+fn only_a_float_shortens_the_lines_of_a_box_that_sticks_out() {
+    let (left, right) = ("<i></i>", "<i style='float:right'></i>");
+    let both = format!("{left}{right}");
+    let below = [-10.0, 40.0, 220.0, 20.0];
+    for (floats, style, width, x, last_x) in [
+        (left, "", 160, 50.0, 50.0),
+        (right, "", 160, -10.0, -10.0),
+        (both.as_str(), "", 100, 50.0, 50.0),
+        (left, "direction:rtl", 160, 50.0, 190.0),
+        (right, "direction:rtl", 160, -10.0, 130.0),
+    ] {
+        let page = Page::new(&format!(
+            "{floats}<div style='margin:0 -10px;{style}'><b style='width:{width}px'></b><b></b>\
+             <b style='width:220px'></b></div>"
+        ));
+        let first = [x, 0.0, width as f32, 20.0];
+        let second = [last_x, 20.0, 20.0, 20.0];
+        let section = [0.0, 0.0, 200.0, 60.0];
+        let case = format!("{floats} {style}");
+        let wanted = [section, first, second, below];
+        assert_rects(&page.bounds("b"), &wanted, &case);
+    }
+}
+
+#[test]
+fn a_line_beside_a_float_as_wide_as_the_context_uses_what_sticks_out() {
+    let page = Page::new(
+        "<i style='width:200px'></i><div style='margin:0 -10px'><b style='width:5px'></b>\
+         <b style='width:220px'></b></div>",
+    );
+    let section = [0.0, 0.0, 200.0, 50.0];
+    let lines = [[200.0, 0.0, 5.0, 20.0], [-10.0, 30.0, 220.0, 20.0]];
+    let wanted = [section, lines[0], lines[1]];
+    assert_rects(&page.bounds("b"), &wanted, "a wide float");
+}
+
 #[test]
 fn a_shrink_to_fit_box_is_wide_enough_for_its_floats_and_what_follows() {
     let float = "<b style='float:left;width:16px;height:16px'></b>";
