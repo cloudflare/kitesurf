@@ -57,86 +57,149 @@ fn target_delta(f: &emit::FuncCtx, fixup: &emit::Fixup) -> CResult<i64> {
     Ok(label_pos(f, fixup.label)? as i64 - (fixup.pc as i64 + 1))
 }
 
-fn find_unfit(f: &emit::FuncCtx, fused: bool) -> Option<usize> {
-    for (idx, fixup) in f.fixups.iter().enumerate() {
-        if !matches!(
-            (fused, fixup.kind),
-            (true, emit::FixupKind::Fused { .. }) | (false, emit::FixupKind::Rel16 { .. })
-        ) {
+struct PendingExpansion {
+    old_pc: usize,
+    replacement: u32,
+    inserted: u32,
+    label: usize,
+    kind: emit::FixupKind,
+    new_pc: usize,
+}
+
+fn expansion_words(f: &mut emit::FuncCtx, kind: emit::FixupKind) -> (u32, u32, emit::FixupKind) {
+    match kind {
+        emit::FixupKind::Fused { op, a, b } => {
+            let cmp = match op {
+                bytecode::Opcode::LtJmpFalse => bytecode::Opcode::Lt,
+                bytecode::Opcode::LeJmpFalse => bytecode::Opcode::Le,
+                bytecode::Opcode::EqJmpFalse => bytecode::Opcode::StrictEq,
+                _ => bytecode::Opcode::Lt,
+            };
+            f.used_scratch = true;
+            (
+                bytecode::encode_abc(cmp, 255, a, b),
+                bytecode::encode_abx(bytecode::Opcode::JmpIfFalse, 255, 0),
+                emit::FixupKind::Rel16 {
+                    op: bytecode::Opcode::JmpIfFalse,
+                    a: 255,
+                },
+            )
+        }
+        emit::FixupKind::Rel16 { op, a } => {
+            let invert = match op {
+                bytecode::Opcode::JmpIfFalse => bytecode::Opcode::JmpIfTrue,
+                bytecode::Opcode::JmpIfTrue => bytecode::Opcode::JmpIfFalse,
+                _ => bytecode::Opcode::JmpIfTrue,
+            };
+            (
+                bytecode::encode_abx(invert, a, 1),
+                bytecode::encode_sjx(bytecode::Opcode::Jmp, 0),
+                emit::FixupKind::Rel24,
+            )
+        }
+        _ => unreachable!("only fused and 16-bit fixups expand"),
+    }
+}
+
+fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
+    let old_fixups = std::mem::take(&mut f.fixups);
+    let mut expansions: Vec<PendingExpansion> = Vec::new();
+    let mut expansion_of: Vec<Option<usize>> = vec![None; old_fixups.len()];
+    for (index, fixup) in old_fixups.iter().enumerate() {
+        let matching = match fixup.kind {
+            emit::FixupKind::Fused { .. } => fused,
+            emit::FixupKind::Rel16 { .. } => !fused,
+            _ => false,
+        };
+        if !matching {
             continue;
         }
         let delta = target_delta(f, fixup).unwrap_or(0);
-        let bad = if fused {
-            delta < i8::MIN as i64 || delta > i8::MAX as i64
+        let fits = if fused {
+            (i8::MIN as i64..=i8::MAX as i64).contains(&delta)
         } else {
-            delta < i16::MIN as i64 || delta > i16::MAX as i64
+            (i16::MIN as i64..=i16::MAX as i64).contains(&delta)
         };
-        if bad {
-            return Some(idx);
+        if fits {
+            continue;
+        }
+        let (replacement, inserted, kind) = expansion_words(f, fixup.kind);
+        expansion_of[index] = Some(expansions.len());
+        expansions.push(PendingExpansion {
+            old_pc: fixup.pc,
+            replacement,
+            inserted,
+            label: fixup.label,
+            kind,
+            new_pc: 0,
+        });
+    }
+    if expansions.is_empty() {
+        f.fixups = old_fixups;
+        return Ok(false);
+    }
+    let mut order: Vec<usize> = (0..expansions.len()).collect();
+    order.sort_by_key(|&index| expansions[index].old_pc);
+    let old_len = f.code.len();
+    let mut new_code = Vec::with_capacity(old_len + expansions.len());
+    let mut new_spans = Vec::with_capacity(old_len + expansions.len());
+    let mut remap = vec![0usize; old_len + 1];
+    let mut next = 0usize;
+    for pc in 0..old_len {
+        remap[pc] = new_code.len();
+        let span = f.spans.get(pc).copied().unwrap_or_default();
+        while next < order.len() && expansions[order[next]].old_pc < pc {
+            next += 1;
+        }
+        let expanded = if next < order.len() && expansions[order[next]].old_pc == pc {
+            let index = order[next];
+            new_code.push(expansions[index].replacement);
+            new_spans.push(span);
+            expansions[index].new_pc = new_code.len();
+            new_code.push(expansions[index].inserted);
+            new_spans.push(span);
+            next += 1;
+            true
+        } else {
+            false
+        };
+        if !expanded {
+            new_code.push(f.code[pc]);
+            new_spans.push(span);
         }
     }
-    None
-}
-
-fn expand_one(f: &mut emit::FuncCtx, index: usize, fused: bool) {
-    let fixup = f.fixups[index];
-    let span = f.spans.get(fixup.pc).copied().unwrap_or_default();
-    if fused {
-        let emit::FixupKind::Fused { op, a, b } = fixup.kind else {
-            return;
+    remap[old_len] = new_code.len();
+    let mut new_fixups = Vec::with_capacity(old_fixups.len());
+    for (index, fixup) in old_fixups.into_iter().enumerate() {
+        let Some(exp_index) = expansion_of[index] else {
+            let pc = fixup.pc.min(old_len);
+            new_fixups.push(emit::Fixup {
+                pc: remap[pc],
+                ..fixup
+            });
+            continue;
         };
-        let cmp = match op {
-            bytecode::Opcode::LtJmpFalse => bytecode::Opcode::Lt,
-            bytecode::Opcode::LeJmpFalse => bytecode::Opcode::Le,
-            bytecode::Opcode::EqJmpFalse => bytecode::Opcode::StrictEq,
-            _ => bytecode::Opcode::Lt,
-        };
-        f.code[fixup.pc] = bytecode::encode_abc(cmp, 255, a, b);
-        f.used_scratch = true;
-        f.fixups.remove(index);
-        f.insert_word(
-            fixup.pc + 1,
-            bytecode::encode_abx(bytecode::Opcode::JmpIfFalse, 255, 0),
-            span,
-        );
-        f.fixups.push(emit::Fixup {
-            pc: fixup.pc + 1,
-            label: fixup.label,
-            kind: emit::FixupKind::Rel16 {
-                op: bytecode::Opcode::JmpIfFalse,
-                a: 255,
-            },
+        let expansion = &expansions[exp_index];
+        new_fixups.push(emit::Fixup {
+            pc: expansion.new_pc,
+            label: expansion.label,
+            kind: expansion.kind,
         });
-        return;
     }
-    let emit::FixupKind::Rel16 { op, a } = fixup.kind else {
-        return;
-    };
-    let invert = match op {
-        bytecode::Opcode::JmpIfFalse => bytecode::Opcode::JmpIfTrue,
-        bytecode::Opcode::JmpIfTrue => bytecode::Opcode::JmpIfFalse,
-        _ => bytecode::Opcode::JmpIfTrue,
-    };
-    f.code[fixup.pc] = bytecode::encode_abx(invert, a, 1);
-    f.fixups.remove(index);
-    f.insert_word(
-        fixup.pc + 1,
-        bytecode::encode_sjx(bytecode::Opcode::Jmp, 0),
-        span,
-    );
-    f.fixups.push(emit::Fixup {
-        pc: fixup.pc + 1,
-        label: fixup.label,
-        kind: emit::FixupKind::Rel24,
-    });
+    for label in f.labels.iter_mut().flatten() {
+        if *label <= old_len {
+            *label = remap[*label];
+        }
+    }
+    f.code = new_code;
+    f.spans = new_spans;
+    f.fixups = smallvec::SmallVec::from_vec(new_fixups);
+    Ok(true)
 }
 
 pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
-    for fused in [true, false] {
-        while let Some(index) = find_unfit(f, fused) {
-            expand_one(f, index, fused);
-        }
-    }
+    while expand_unfit_pass(f, true)? {}
+    while expand_unfit_pass(f, false)? {}
     let fixups = std::mem::take(&mut f.fixups);
     for fixup in fixups {
         let target = label_pos(f, fixup.label)? as i64;

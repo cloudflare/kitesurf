@@ -1,0 +1,197 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Deep-input compiler tests: long jumps, long chains, large scopes, and deep nesting.
+
+use std::thread;
+
+use crate::atom::Atom;
+use crate::atom::AtomTable;
+use crate::compiler::bytecode::{ChunkArena, Opcode, encode_abci, encode_abx};
+use crate::compiler::emit::{Compiler, Fixup, FixupKind};
+use crate::compiler::{compile_script, resolve_jumps, verify_chunk};
+use crate::error::{ErrorKind, Span};
+use crate::heap::Heap;
+use crate::parser::parse_script;
+
+const DEEP_STACK: usize = 1024 * 1024;
+
+fn run_deep<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    thread::Builder::new()
+        .stack_size(DEEP_STACK)
+        .spawn(f)
+        .expect("spawn deep thread")
+        .join()
+        .expect("deep thread panicked")
+}
+
+fn verify_chunks(chunks: &ChunkArena) -> Result<(), String> {
+    for index in 1..=chunks.len() {
+        let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
+        let id = crate::value::ChunkId::new(raw);
+        if let Some(body) = chunks.get(id).and_then(|chunk| chunk.as_resident()) {
+            verify_chunk(body).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn compile_deep(source: String) -> Result<usize, String> {
+    run_deep(move || {
+        let mut atoms = AtomTable::new();
+        let program = parse_script(&source, &mut atoms, false).map_err(|e| e.to_string())?;
+        let mut heap = Heap::new();
+        let mut chunks = ChunkArena::new();
+        compile_script(&program, &mut heap, &mut atoms, &mut chunks, false)
+            .map_err(|e| e.to_string())?;
+        verify_chunks(&chunks)?;
+        let mut words = 0usize;
+        for index in 1..=chunks.len() {
+            let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
+            let id = crate::value::ChunkId::new(raw);
+            if let Some(body) = chunks.get(id).and_then(|chunk| chunk.as_resident()) {
+                words += body.code.len();
+            }
+        }
+        Ok(words)
+    })
+}
+
+fn run_deep_source(source: String) -> String {
+    run_deep(move || super::run_with(&source, false).expect("deep script result"))
+}
+
+fn with_test_ctx(f: impl FnOnce(&mut Compiler<'_>)) {
+    let arena = crate::parser::ast::AstArena::new();
+    let mut heap = Heap::new();
+    let mut atoms = AtomTable::new();
+    let mut chunks = ChunkArena::new();
+    let mut compiler = Compiler::new(
+        &arena,
+        &arena.strings,
+        &mut heap,
+        &mut atoms,
+        &mut chunks,
+        false,
+    );
+    compiler.push_func(None, false, false, Atom::INVALID);
+    f(&mut compiler);
+}
+
+#[test]
+fn switch_loop_and_if_values_are_unchanged() {
+    assert_eq!(
+        crate::eval_fresh("let x=0; switch(3){case 0:x=1;break;case 3:x=7;break;default:x=9;} x")
+            .expect("switch"),
+        "7"
+    );
+    assert_eq!(
+        crate::eval_fresh("let x=0; for(let i=0;i<100000;i++){ if(i===50000){x=2;break;} } x")
+            .expect("loop"),
+        "2"
+    );
+    assert_eq!(
+        crate::eval_fresh("function f(a){if(a)return 1;else return 2;} f(true)+f(false)")
+            .expect("if"),
+        "3"
+    );
+}
+
+fn large_switch_source(cases: usize) -> String {
+    let mut source = String::from("let x=0;switch(3){");
+    for i in 0..cases {
+        source.push_str(&format!("case {i}:x={i};break;"));
+    }
+    source.push_str("default:x=9;}x");
+    source
+}
+
+#[test]
+fn deep_switches_compile_and_verify_on_a_small_stack() {
+    for cases in [30_000usize, 70_000] {
+        let source = large_switch_source(cases);
+        compile_deep(source).unwrap_or_else(|error| panic!("switch {cases}: {error}"));
+    }
+}
+
+#[test]
+fn far_conditional_jumps_keep_their_result() {
+    let mut body = String::from("x = 7;");
+    for _ in 0..40_000 {
+        body.push_str("x = x + 1;");
+    }
+    let fused_true = format!("let x=0; if (0 < 1) {{ {body} }} else {{ x = 9; }} x");
+    assert_eq!(run_deep_source(fused_true), "40007");
+    let fused_false = format!("let x=0; if (0 > 1) {{ {body} }} else {{ x = 9; }} x");
+    assert_eq!(run_deep_source(fused_false), "9");
+    let plain_true = format!("let x=0; let c=true; if (c) {{ {body} }} else {{ x = 9; }} x");
+    assert_eq!(run_deep_source(plain_true), "40007");
+    let words = compile_deep(format!("let x=0; if (0 < 1) {{ {body} }} x")).expect("compile");
+    assert!(
+        words > 32767,
+        "far jump needs a 24-bit expansion, got {words} words"
+    );
+}
+
+#[test]
+fn jumps_within_range_do_not_expand() {
+    with_test_ctx(|compiler| {
+        let f = compiler.ctx_mut();
+        f.code = vec![0, 0, 0];
+        f.spans = vec![Span::default(); 3];
+        f.labels.push(Some(2));
+        f.fixups.push(Fixup {
+            pc: 0,
+            label: 0,
+            kind: FixupKind::Fused {
+                op: Opcode::LtJmpFalse,
+                a: 3,
+                b: 4,
+            },
+        });
+        resolve_jumps(f)
+            .map_err(|e| e.into_inner().to_string())
+            .expect("resolve fused");
+        assert_eq!(f.code.len(), 3);
+        assert!(!f.used_scratch);
+        assert_eq!(f.code[0], encode_abci(Opcode::LtJmpFalse, 3, 4, 1));
+    });
+    with_test_ctx(|compiler| {
+        let f = compiler.ctx_mut();
+        f.code = vec![0, 0, 0];
+        f.spans = vec![Span::default(); 3];
+        f.labels.push(Some(2));
+        f.fixups.push(Fixup {
+            pc: 0,
+            label: 0,
+            kind: FixupKind::Rel16 {
+                op: Opcode::JmpIfFalse,
+                a: 3,
+            },
+        });
+        resolve_jumps(f)
+            .map_err(|e| e.into_inner().to_string())
+            .expect("resolve rel16");
+        assert_eq!(f.code.len(), 3);
+        assert_eq!(f.code[0], encode_abx(Opcode::JmpIfFalse, 3, 1));
+    });
+}
+
+#[test]
+fn impossible_24_bit_jump_reports_the_existing_error() {
+    with_test_ctx(|compiler| {
+        let f = compiler.ctx_mut();
+        f.code = vec![0];
+        f.spans = vec![Span::default()];
+        f.labels.push(Some((1 << 23) + 1));
+        f.fixups.push(Fixup {
+            pc: 0,
+            label: 0,
+            kind: FixupKind::Rel24,
+        });
+        let error = resolve_jumps(f).unwrap_err().into_inner();
+        assert_eq!(error.kind, ErrorKind::InternalError);
+        assert_eq!(error.message, "jump delta out of 24-bit range");
+    });
+}
