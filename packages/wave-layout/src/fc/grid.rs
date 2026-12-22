@@ -1106,6 +1106,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         let Contribution {
             min_i: old_min_i,
             max_i: old_max_i,
+            baseline_i: old_baseline_i,
             min_b: old_min,
             max_b: old_max,
             natural_b,
@@ -1127,6 +1128,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         if col_baselines {
             updated.min_i = updated.min_i.max(old_min_i);
             updated.max_i = updated.max_i.max(old_max_i);
+            updated.baseline_i = old_baseline_i;
         }
         updated.natural_b = natural_b;
         needs_col_reresolve |= row_dep
@@ -1817,6 +1819,42 @@ fn collect(
         }
     }
     (flow, oof)
+}
+
+/// Block size and block-axis baseline of an orthogonal item in a column of `block_available`.
+/// Its rows are not known yet, so its text stays on one line.
+fn probe_orthogonal_item(
+    ctx: &mut LayoutCtx<'_>,
+    id: BoxId,
+    s: &BoxStyle,
+    space: &ConstraintSpace,
+    block_available: f32,
+    last: bool,
+) -> (f32, Option<f32>) {
+    let mut cs = space.clone();
+    cs.writing_mode = s.writing_mode;
+    cs.direction = s.direction;
+    cs.annotation_space = 0.0;
+    cs.available = LogicalSize {
+        inline: ctx.measure_intrinsic(id, space).max_content.max(0.0),
+        block: block_available,
+    };
+    cs.pct_inline = None;
+    cs.pct_block = Some(block_available);
+    cs.fixed_inline = None;
+    cs.fixed_block = None;
+    cs.used_inline = None;
+    cs.used_block = None;
+    cs.definite_block = false;
+    cs.is_new_bfc = true;
+    cs.subgrid_cols = None;
+    cs.subgrid_rows = None;
+    cs.orthogonal = false;
+    let probed = ctx.probe(id, &cs);
+    (
+        probed.block_size(s.writing_mode),
+        probed.block_baseline(s.writing_mode, last),
+    )
 }
 
 fn probe_orthogonal_block(
@@ -3332,6 +3370,7 @@ fn size_tracks(
         .unwrap_or(1)
         .min(tracks.len());
     for span in 2..=max_span {
+        let mut spans: Vec<(usize, usize, f32, f32, bool)> = Vec::new();
         for i in items
             .items
             .iter()
@@ -3365,15 +3404,57 @@ fn size_tracks(
             } else {
                 min
             };
-            let required_min = (min_contrib - gaps).max(0.0);
-            let required_max = (max - gaps).max(0.0);
-            span_update(
-                &mut tracks[start..end],
-                required_min,
-                required_max,
-                intrinsic_max,
+            spans.push((
+                start,
+                end,
+                (min_contrib - gaps).max(0.0),
+                (max - gaps).max(0.0),
                 has_flex,
-            );
+            ));
+        }
+        // One distribution step across every item of the span, in spec order.
+        for &(start, end, required_min, _, has_flex) in &spans {
+            if has_flex {
+                grow_flex_base(&mut tracks[start..end], required_min);
+            } else {
+                grow_base(&mut tracks[start..end], required_min, |t| {
+                    !matches!(t.min, Sizing::Fixed(_))
+                });
+            }
+        }
+        for &(start, end, _, required_max, has_flex) in &spans {
+            if has_flex {
+                if intrinsic_max {
+                    grow_flex_limit(&mut tracks[start..end], required_max);
+                }
+            } else {
+                grow_base(&mut tracks[start..end], required_max, |t| {
+                    matches!(t.min, Sizing::MaxContent)
+                });
+            }
+        }
+        for &(start, end, required_min, _, has_flex) in &spans {
+            if !has_flex {
+                grow_limit(&mut tracks[start..end], required_min, intrinsic_max, |t| {
+                    matches!(
+                        t.max,
+                        Sizing::MinContent
+                            | Sizing::MaxContent
+                            | Sizing::Auto
+                            | Sizing::FitContent(_)
+                    )
+                });
+            }
+        }
+        for &(start, end, _, required_max, has_flex) in &spans {
+            if !has_flex {
+                grow_limit(&mut tracks[start..end], required_max, intrinsic_max, |t| {
+                    matches!(
+                        t.max,
+                        Sizing::MaxContent | Sizing::Auto | Sizing::FitContent(_)
+                    )
+                });
+            }
         }
     }
     for t in &mut tracks {
@@ -3507,35 +3588,6 @@ fn grow_base(ts: &mut [Track], required: f32, eligible: impl Fn(&Track) -> bool)
         }
         extra -= distributed;
     }
-}
-fn span_update(
-    ts: &mut [Track],
-    required_min: f32,
-    required_max: f32,
-    intrinsic_max: bool,
-    has_flex: bool,
-) {
-    if has_flex {
-        grow_flex_base(ts, required_min);
-        if intrinsic_max {
-            grow_flex_limit(ts, required_max);
-        }
-        return;
-    }
-    grow_base(ts, required_min, |t| !matches!(t.min, Sizing::Fixed(_)));
-    grow_base(ts, required_max, |t| matches!(t.min, Sizing::MaxContent));
-    grow_limit(ts, required_min, intrinsic_max, |t| {
-        matches!(
-            t.max,
-            Sizing::MinContent | Sizing::MaxContent | Sizing::Auto | Sizing::FitContent(_)
-        )
-    });
-    grow_limit(ts, required_max, intrinsic_max, |t| {
-        matches!(
-            t.max,
-            Sizing::MaxContent | Sizing::Auto | Sizing::FitContent(_)
-        )
-    });
 }
 fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool, eligible: impl Fn(&Track) -> bool) {
     let used = ts

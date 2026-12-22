@@ -127,11 +127,7 @@ pub(super) fn grow_columns_for_baselines(
             let im1 = m.inline_end.unwrap_or(0.0);
             let orthogonal = s.writing_mode.is_vertical() != mode.is_vertical();
             let (border_i, own) = if orthogonal {
-                let probed = probe_item_space(ctx, item, s, space, style, ai, None);
-                (
-                    probed.block_size(s.writing_mode),
-                    probed.block_baseline(s.writing_mode, last),
-                )
+                probe_orthogonal_item(ctx, item.id, s, space, ai, last)
             } else {
                 let outer = item.contribution.max_i.max(item.contribution.min_i);
                 (outer - im0 - im1, None)
