@@ -792,7 +792,7 @@ fn a_symbol_lives_as_long_as_the_property_it_names() {
             result
         };
         run(&format!("globalThis.o = {holder}; 0"));
-        run("for (let i = 0; i < 9; i++) Symbol('gone')");
+        run("for (let i = 0; i < 9; i++) Symbol('gone'); 0");
         let source = "(() => { const own = Object.getOwnPropertySymbols(o), more = [];
             for (let i = 0; i < 200; i++) more.push(Symbol('other'));
             return [own.length, own[0].description, o[own[0]], more.some((key) => key in o)].join() })()";

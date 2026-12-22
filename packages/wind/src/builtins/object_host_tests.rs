@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use crate::error::JsError;
-use crate::host::{HostHandle, HostHooks};
+use crate::host::{HostHandle, HostHooks, PropDesc};
 use crate::realm::Realm;
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, ops};
@@ -21,6 +21,15 @@ struct PrototypeHost {
 impl HostHooks<Vm> for PrototypeHost {
     fn host_get_proto(&mut self, _vm: &mut Vm, h: HostHandle) -> Result<Option<ObjectId>, JsError> {
         Ok(self.protos.get(&h.raw()).copied().flatten())
+    }
+
+    fn host_get_own_prop_desc(
+        &mut self,
+        _vm: &mut Vm,
+        _h: HostHandle,
+        _key: Value,
+    ) -> Result<Option<PropDesc>, JsError> {
+        Ok(None)
     }
 
     fn host_set_proto(

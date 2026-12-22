@@ -66,7 +66,7 @@ fn an_inherited_element_decides_about_an_assignment() {
             "new,true,new | new,true,new",
         ),
         (
-            "return Object.setPrototypeOf(Object.freeze([0, 1]), Object.defineProperty({}, 1, { set: () => log.push(0) }))",
+            "return Object.freeze(Object.setPrototypeOf([0, 1], Object.defineProperty({}, 1, { set: () => log.push(0) })))",
             "1,false,1 | TypeError,false,1",
         ),
         (
