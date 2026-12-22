@@ -47,6 +47,29 @@ test("speedy insertRule churn keeps wasm memory flat", async ({ page, cdpSession
   expect(after - before).toBeLessThan(16);
 }, 120_000);
 
+test("reading the text of every rule keeps wasm memory flat", async ({ page, cdpSession: cdp }) => {
+  const copies = 20;
+  // A page script reads the rules: evaluated code runs in an interpreter that keeps its own
+  // objects in the memory this test measures.
+  await setContent(
+    page,
+    `<style id=s></style><p class="sc-1">x</p><script>
+      const base = ${JSON.stringify(BASE_RULES.join("\n"))};
+      const st = document.getElementById("s");
+      globalThis.fill = () => {
+        st.textContent = Array(${copies}).fill(base).join("\\n");
+        return getComputedStyle(document.querySelector("p")).display + st.sheet.cssRules.length;
+      };
+      globalThis.readTexts = () => Array.from(st.sheet.cssRules, (rule) => rule.cssText).length;
+    </script>`,
+  );
+  expect(await page.evaluate("fill()")).toBe(`flex${copies * BASE_RULES.length}`);
+  const before = await heapMiB(cdp);
+  expect(await page.evaluate("readTexts()")).toBe(copies * BASE_RULES.length);
+  const after = await heapMiB(cdp);
+  expect(after - before).toBeLessThan(4);
+}, 120_000);
+
 async function textContentChurn(browserFactory: BrowserFactory, observe: "style" | "elsewhere") {
   const browser = await browserFactory();
   const page = await browser.newPage();
