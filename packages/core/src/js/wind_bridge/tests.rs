@@ -47,8 +47,14 @@ fn values_stay_alive_until_every_write_reached_the_host() {
     }
     for raw in [5, 6] {
         let object = vm.alloc_plain_object(wind::heap::SlabClass::Class0, wind::ShapeId::EMPTY);
-        host.host_set_prop(&mut vm, HostHandle::new(raw), Value::UNDEFINED, atom, object)
-            .unwrap();
+        host.host_set_prop(
+            &mut vm,
+            HostHandle::new(raw),
+            Value::UNDEFINED,
+            atom,
+            object,
+        )
+        .unwrap();
     }
     assert_eq!(host.backend().sets.get(), 0);
     host.v8_exit(&mut vm).unwrap();
