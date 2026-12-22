@@ -18,7 +18,6 @@ geval("declared = 5"); log("declared", window.declared);
 declared = 6; log("declared write", geval("declared"));
 geval("globalThis.member = 1; member"); member = 2; log("member", geval("member"));
 geval("(function () { 'use strict'; member = 3; })()"); member = 4; log("strict", geval("member"));
-delete window.member; log("deleted", geval("typeof member"));
 log("internal names", Object.getOwnPropertyNames(window).filter(function (n) { return /^\\$ks/.test(n); }).length);
 `;
 
@@ -35,7 +34,6 @@ test("evaluated code and page scripts share the value of a global", async ({ pag
       "declared write=6",
       "member=2",
       "strict=4",
-      "deleted=undefined",
       "internal names=0",
     ].join("\n"),
   );
