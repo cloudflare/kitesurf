@@ -340,3 +340,18 @@ fn a_font_size_relative_to_a_keyword_stays_at_the_smallest_keyword() {
     assert_eq!(nested("font-size: 16px", ".5em"), "8px");
     assert_eq!(nested("font-size: 1rem", "25%"), "4px");
 }
+
+#[test]
+fn lengths_relative_to_a_raised_font_size_use_the_size_before_the_minimum() {
+    let dom = document(
+        "<!DOCTYPE html><html style=\"font-size:25%\"><body>\
+         <div id=\"rem\" style=\"width:25rem\"></div>\
+         <b style=\"font-size:medium\"><i id=\"small\" style=\"font-size:.3em;line-height:2\">\
+         <u id=\"em\" style=\"font-size:2em\">x</u></i></b></body></html>",
+    );
+    assert_eq!(computed(&dom, "html", "font-size"), "9px");
+    assert_eq!(computed(&dom, "#rem", "width"), "100px");
+    assert_eq!(computed(&dom, "#small", "font-size"), "9px");
+    assert_eq!(computed(&dom, "#small", "line-height"), "18px");
+    assert_eq!(computed(&dom, "#em", "font-size"), "9.6px");
+}
