@@ -369,7 +369,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     );
     let min_content = min.iter().sum::<f32>() + gap * min.len().saturating_sub(1) as f32;
     let max_content = max.iter().sum::<f32>() + gap * max.len().saturating_sub(1) as f32;
-    let explicit_w = col_definite;
+    let explicit_w = col_definite.filter(|_| !space.ignore_preferred_inline);
     let min_w = col_min.unwrap_or(0.0).max(0.0);
     let max_w = col_max.unwrap_or(f32::INFINITY).max(min_w);
     let (mut min_c, mut max_c) = match explicit_w {

@@ -99,3 +99,11 @@ fn the_first_baseline_comes_from_a_baseline_aligned_item() {
     );
     assert_eq!(gap("<b style=\"align-self:flex-end\"></b><b></b>"), 50.0);
 }
+
+#[test]
+fn a_grid_item_may_shrink_to_its_content_below_its_width() {
+    let html = "<div style=\"display:flex;width:60px\">\
+        <b style=\"display:grid;width:200px\"><u style=\"width:40px\"></u></b>\
+        <i style=\"width:10px;flex:none\"></i></div>";
+    assert_eq!(rects(html, "b")[0][2], 50.0);
+}
