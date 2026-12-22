@@ -38,6 +38,7 @@ use wave_paint::{DisplayListBuilder, Rgba8};
 use wave_text::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFamily, UnicodeRange};
 use wave_text::TextContext;
 
+use crate::paint::damage::{damage_area, filter_reach, placed_outside, DamageArea};
 use crate::paint::scene_record::RecordingScene;
 use crate::paint::wave_sink::{WaveRecordingSink, WaveResourceProvider};
 use crate::resources::net::{
@@ -176,6 +177,10 @@ impl NodeLog {
         }
     }
 
+    fn has(&self, node: NodeId) -> bool {
+        self.seen.contains(&node)
+    }
+
     pub(crate) fn clear(&mut self) {
         self.order.clear();
         self.seen.clear();
@@ -230,7 +235,15 @@ pub struct WaveDoc {
     pub last_resolve_ink_nodes: NodeLog,
     pub last_resolve_now: f64,
     pub replaced_layout_dirty: bool,
-    pub scroll_damage_nodes: Vec<NodeId>,
+    /// Nodes that look different without a new style, because what is in them scrolled or is
+    /// another picture.
+    pub repainted_nodes: Vec<NodeId>,
+    /// What was drawn before it changed, of the nodes in `last_resolve_ink_nodes` and of a text
+    /// selection. New ink does not cover the old if something moves or loses a shadow.
+    pub(crate) moved_ink: DamageArea,
+    /// Elements with a filter that carries a change of what is under or in them to pixels around
+    /// it, and how far.
+    filter_reaches: FxHashMap<NodeId, f64>,
     seen_scroll: ScrollState,
     pub background_attachment_changed: bool,
     restyled: Restyled,
@@ -384,7 +397,9 @@ impl WaveDoc {
             last_resolve_ink_nodes: NodeLog::default(),
             last_resolve_now: 0.0,
             replaced_layout_dirty: false,
-            scroll_damage_nodes: Vec::new(),
+            repainted_nodes: Vec::new(),
+            moved_ink: DamageArea::Nothing,
+            filter_reaches: FxHashMap::default(),
             seen_scroll: ScrollState::default(),
             background_attachment_changed: false,
             restyled: Restyled::default(),
@@ -705,6 +720,31 @@ impl WaveDoc {
         self.dom.mark_damage(damage);
     }
 
+    /// Record that `node` shows other pixels in the same box, such as a canvas that a script drew
+    /// on.
+    pub(crate) fn mark_repainted(&mut self, node: NodeId) {
+        if !self.repainted_nodes.contains(&node) {
+            self.repainted_nodes.push(node);
+        }
+        self.mark_damage(Damage::PAINT);
+    }
+
+    pub(crate) fn filters(&self) -> impl Iterator<Item = (NodeId, f64)> + '_ {
+        let reaches = self.filter_reaches.iter();
+        reaches.map(|(&node, &reach)| (node, reach))
+    }
+
+    /// Add what `nodes` drew before the restyle that replaced the styles in `restyled`. Those that
+    /// are listed already were added when they first changed after the frame on screen.
+    fn note_moved_ink(&mut self, nodes: &[NodeId], restyled: &[(NodeId, ElementStyles)]) {
+        let is_new = |node: &NodeId| !self.last_resolve_ink_nodes.has(*node);
+        let nodes: Vec<NodeId> = nodes.iter().copied().filter(is_new).collect();
+        if !nodes.is_empty() {
+            let area = damage_area(self, &nodes, restyled);
+            self.moved_ink.add(area);
+        }
+    }
+
     fn record_changed_scrolls(&mut self) {
         let scroll = self.layout.scroll();
         let moved = scroll.changed_since(&self.seen_scroll);
@@ -718,8 +758,8 @@ impl WaveDoc {
             let Some(node) = fragment.and_then(|fragment| fragment.node_id) else {
                 continue;
             };
-            if tree.root() != Some(id) && !self.scroll_damage_nodes.contains(&node) {
-                self.scroll_damage_nodes.push(node);
+            if tree.root() != Some(id) && !self.repainted_nodes.contains(&node) {
+                self.repainted_nodes.push(node);
             }
         }
     }
@@ -729,7 +769,6 @@ impl WaveDoc {
     pub fn resolve_style(&mut self, now: f64) -> bool {
         self.last_resolve_now = now;
         let had_font_invalidation = self.pending_font_invalidation;
-        let previous_had_damage = !self.pending_summary_damage.is_empty();
         let replaced_dirty = self.replaced_layout_dirty;
         let style_dirty =
             collect_dirty_nodes(&self.dom, STYLE_DIRTY_BITS, wave_dom::NODE_STYLE_DIRTY);
@@ -788,6 +827,12 @@ impl WaveDoc {
             let Some(new) = new_all.get_primary() else {
                 continue;
             };
+            let filter_reach = filter_reach(&new_all);
+            if filter_reach > 0.0 {
+                self.filter_reaches.insert(id, filter_reach);
+            } else {
+                self.filter_reaches.remove(&id);
+            }
             let Some(old) = old_all.get_primary() else {
                 has_untracked_mutation = true;
                 continue;
@@ -827,6 +872,15 @@ impl WaveDoc {
                     self.dom.mark_layout_dirty(id);
                     effects_need_layout = true;
                 }
+            }
+            let is_repaint = matches!(change, StyleChange::Paint | StyleChange::Ink);
+            if is_repaint && !keeps_effects(old, new) {
+                let outside = placed_outside(&self.dom, id);
+                paints_outside_boxes |= outside.is_none();
+                let outside = outside.unwrap_or_default();
+                changed_nodes.extend(&outside);
+                ink_nodes.extend(&outside);
+                paint_nodes.extend(outside);
             }
             match change {
                 StyleChange::None => {}
@@ -894,14 +948,19 @@ impl WaveDoc {
                 .remove(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::COUNTERS | Damage::SLOTS);
             refined.insert(Damage::PAINT);
         }
-        // A control's checked state paints without a style change, so name the marked nodes.
-        if refined == Damage::PAINT && changed_nodes.is_empty() {
-            paint_nodes = layout_dirty_nodes
-                .iter()
-                .copied()
-                .filter(|&id| self.dom.element(id).is_some())
-                .collect();
-            changed_nodes = paint_nodes.clone();
+        if refined == Damage::PAINT {
+            // A control's checked state paints without a style change, whatever else changes. With
+            // no change to name, any marked node may be the one that looks different.
+            let is_named = !changed_nodes.is_empty();
+            let marked = layout_dirty_nodes.iter().copied().filter(|&id| {
+                is_form_control(&self.dom, id) || (!is_named && self.dom.element(id).is_some())
+            });
+            let marked: Vec<NodeId> = marked.collect();
+            changed_nodes.extend(&marked);
+            paint_nodes.extend(marked);
+        }
+        if refined | Damage::PAINT == Damage::PAINT {
+            self.note_moved_ink(&ink_nodes, &restyled);
         }
         if replaced_dirty {
             self.layout.release_scratch();
@@ -933,11 +992,9 @@ impl WaveDoc {
                 .iter()
                 .chain(&post_layout_dirty)
                 .any(|&id| is_form_control(&self.dom, id));
-        if !refined.is_empty() || !previous_had_damage {
-            self.last_resolve_changed_nodes.extend(changed_nodes);
-            self.last_resolve_paint_nodes.extend(paint_nodes);
-            self.last_resolve_ink_nodes.extend(ink_nodes);
-        }
+        self.last_resolve_changed_nodes.extend(changed_nodes);
+        self.last_resolve_paint_nodes.extend(paint_nodes);
+        self.last_resolve_ink_nodes.extend(ink_nodes);
         layout_changed || construct
     }
 
@@ -2332,6 +2389,7 @@ impl WaveDoc {
             self.images.remove(&id);
             self.image_node_urls.remove(&id);
             self.canvas_images.remove(&id);
+            self.filter_reaches.remove(&id);
             self.iframe_images.remove(&id);
             self.svg_snapshots.remove(&id);
             self.svg_snapshot_hashes.remove(&id);
@@ -3690,7 +3748,7 @@ fn has_natural_size_of(old: &ReplacedData, new: &SvgSnapshot) -> bool {
 
 /// Whether nothing that a replaced element draws can be outside of its box. Damage rects are
 /// boxes, so they do not cover the rest.
-fn clips_to_box(dom: &Document, node: NodeId) -> bool {
+pub(crate) fn clips_to_box(dom: &Document, node: NodeId) -> bool {
     use style::values::computed::Overflow;
     dom.with_computed_style(node, |styles| {
         let style = styles.get_box();
@@ -3722,12 +3780,7 @@ fn pseudo_change(
     match style_change(old, new) {
         (StyleChange::None, _) => PseudoChange::None,
         (StyleChange::Paint | StyleChange::Ink, RestyleEffect::None) => {
-            let is_near = match *new.get_box().get_position() {
-                Position::Absolute => *origin.get_box().get_position() != Position::Static,
-                Position::Fixed => false,
-                _ => !origin.get_box().display.is_contents(),
-            };
-            if is_near {
+            if is_near_pseudo(origin, new) {
                 PseudoChange::Near
             } else {
                 PseudoChange::Far
@@ -3735,6 +3788,25 @@ fn pseudo_change(
         }
         _ => PseudoChange::Layout,
     }
+}
+
+/// Whether the box of a pseudo-element is in that of its element. One that is placed can be in any
+/// box further out.
+pub(crate) fn is_near_pseudo(origin: &ComputedValues, pseudo: &ComputedValues) -> bool {
+    match *pseudo.get_box().get_position() {
+        Position::Absolute => *origin.get_box().get_position() != Position::Static,
+        Position::Fixed => false,
+        _ => !origin.get_box().display.is_contents(),
+    }
+}
+
+/// Whether two styles differ in nothing that also applies to boxes placed outside of the element.
+/// Those are drawn with its opacity and clip, and move if it starts to have a transform.
+fn keeps_effects(old: &ComputedValues, new: &ComputedValues) -> bool {
+    old.get_box() == new.get_box()
+        && old.get_effects() == new.get_effects()
+        && old.get_position() == new.get_position()
+        && old.get_svg() == new.get_svg()
 }
 
 /// How a restyle shows, and what it changes in boxes and fragments. One that counts as a layout

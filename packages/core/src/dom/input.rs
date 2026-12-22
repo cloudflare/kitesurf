@@ -8,6 +8,7 @@ use html5ever::local_name;
 use wasm_bindgen::prelude::*;
 use wave_dom::element::FormControlState;
 
+use crate::paint::damage::DamageArea;
 use crate::DomHandle;
 
 /// Converts a JS UTF-16 code unit offset into a UTF-8 byte offset, clamped to `value`.
@@ -197,6 +198,11 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "clearDomSelection")]
     pub fn clear_dom_selection(&self) {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
+            // The selection can span any number of lines, and no list of nodes names them.
+            // Without this, damage to anything else would hide that they changed.
+            if doc.text_selection().is_some() {
+                doc.moved_ink = DamageArea::WholePage;
+            }
             doc.clear_text_selection();
         }
     }

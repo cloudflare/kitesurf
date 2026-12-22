@@ -202,7 +202,7 @@ fn flat_keyframe_animation_tick_keeps_layout_epoch_and_caches_warm() {
     assert_eq!(dom.pinned_rects(), before_pinned);
     assert_eq!(
         dom.take_damage_summary(),
-        "{\"layout\":[],\"paint\":[],\"ink\":[],\"layoutOverflow\":false,\"paintOverflow\":false}"
+        "{\"layout\":[],\"paint\":[],\"ink\":[],\"layoutOverflow\":false,\"paintOverflow\":false,\"area\":[]}"
     );
 }
 
@@ -280,7 +280,7 @@ fn anonymous_table_cells_do_not_leak_permanent_layout_damage_into_summary() {
     dom.resolve_layout();
     assert_eq!(
         dom.take_damage_summary(),
-        "{\"layout\":[],\"paint\":[],\"ink\":[],\"layoutOverflow\":false,\"paintOverflow\":false}",
+        "{\"layout\":[],\"paint\":[],\"ink\":[],\"layoutOverflow\":false,\"paintOverflow\":false,\"area\":[]}",
         "anonymous table cells must not keep reporting layout damage on every animation tick"
     );
 }
@@ -637,10 +637,12 @@ fn checkbox_toggle_summary_names_only_the_checkbox_as_paint() {
         "{moved}"
     );
     assert!(dom.set_checkbox_checked(check, true));
-    assert_eq!(
-        summary(&dom),
-        format!("{{\"layout\":[],\"paint\":[{check}],\"ink\":[],\"layoutOverflow\":false,\"paintOverflow\":false}}")
+    let toggled = summary(&dom);
+    let named = format!(
+        "{{\"layout\":[],\"paint\":[{check}],\"ink\":[],\"layoutOverflow\":false,\
+         \"paintOverflow\":false,\"area\":[1"
     );
+    assert!(toggled.starts_with(&named), "{toggled}");
 }
 
 #[test]

@@ -756,6 +756,27 @@ impl FontRegistry {
         Some([bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max])
     }
 
+    /// Like `glyph_ink_bounds`, but all zero for a blank glyph. `None` means that nothing tells how
+    /// far the glyph reaches, because the font can draw it as a picture.
+    pub fn glyph_extent(
+        &self,
+        font_id: FontId,
+        glyph_id: u32,
+        font_size_px: f32,
+        coords: &[i16],
+    ) -> Option<[f32; 4]> {
+        let face = self.active_font(font_id)?;
+        let font = FontRef::from_index(face.blob.data(), face.face_index).ok()?;
+        let has_pictures =
+            font.colr().is_ok() || font.cbdt().is_ok() || font.sbix().is_ok() || font.svg().is_ok();
+        let has_outline = font.outline_glyphs().get(GlyphId::new(glyph_id)).is_some();
+        if has_pictures || !has_outline {
+            return None;
+        }
+        let bounds = self.glyph_ink_bounds(font_id, glyph_id, font_size_px, coords);
+        Some(bounds.unwrap_or_default())
+    }
+
     /// Return one glyph's pixel advance width with variation coordinates.
     pub fn glyph_advance(
         &self,
@@ -2918,6 +2939,24 @@ mod tests {
         assert!(registry
             .normalized_coords(static_id, 400.0, Some(16.0))
             .is_empty());
+    }
+
+    #[test]
+    fn a_blank_glyph_has_an_extent_without_ink() {
+        for file in ["Arimo.ttf", "InterVariable.ttf"] {
+            let bytes = real_font_bytes(file);
+            let mut registry = FontRegistry::new();
+            let id = registry
+                .register_font_bytes(bytes.clone(), Some("Extent"), Vec::new())
+                .expect("font registers")[0];
+            let font = FontRef::from_index(&bytes, 0).expect("font parses");
+            let glyph = |ch: char| font.charmap().map(ch).expect("a glyph").to_u32();
+            let extent = |glyph: u32| registry.glyph_extent(id, glyph, 16.0, &[]);
+            assert_eq!(extent(glyph(' ')), Some([0.0; 4]), "{file}");
+            let ink = registry.glyph_ink_bounds(id, glyph('A'), 16.0, &[]);
+            assert_eq!(extent(glyph('A')), ink, "{file}");
+            assert_eq!(extent(u32::MAX), None, "{file}");
+        }
     }
 
     #[test]

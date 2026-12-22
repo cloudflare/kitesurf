@@ -2253,27 +2253,11 @@ function leadingDoctypeInfo(
   };
 }
 
-// Transform-only (ink) damage clips each node's ink rect at the last record and now, so the old
-// position is cleared. A node with no recorded rect forces one full frame.
-const inkRects = new Map<number, number[]>();
-const MAX_TRACKED_INK_RECTS = 64;
-const MAX_PARTIAL_DAMAGE_CANDIDATES = 256;
 const MAX_PARTIAL_DAMAGE_COVERAGE = 0.6;
 const MAX_SCENE_CLIP_DIMENSION_PX = 2_560;
 
-function readInkRect(paint: DomHandle, id: number): number[] | undefined {
-  let rect: Float64Array | undefined;
-  try {
-    rect = paint.inkRect(id);
-  } catch {
-    return undefined;
-  }
-  return rect && rect.length === 4 ? Array.from(rect) : undefined;
-}
-
-// Partial clips pad damaged border boxes (or ink rects for transform-only damage) by this much.
-// It is a heuristic: a large box-shadow, outline or filter can paint past it and leave stale
-// pixels until the next full frame, because blitz exposes no ink-overflow rects.
+// Partial clips pad the damaged area by this much. Its rects already have shadows, outlines and
+// glyphs in them, so the padding is only for antialiased edges and whole pixels.
 const DAMAGE_INK_PADDING_PX = 8;
 const MAX_PINNED_SCROLL_RECTS = 8;
 
@@ -2311,6 +2295,7 @@ function scrollPatches(
   viewportWidth: number,
   viewportHeight: number,
   pinnedRects: Map<number, number[]> | undefined,
+  damageClip: SceneClip | null,
 ): number[][] | string {
   if (Math.abs(scrollDeltaX) >= viewportWidth || Math.abs(scrollDeltaY) >= viewportHeight)
     return "scrollFar";
@@ -2351,6 +2336,10 @@ function scrollPatches(
       viewportHeight,
       0,
     );
+  }
+  if (damageClip) {
+    const { x, y, w, h } = damageClip;
+    addRect(x - state.scrollX, y - state.scrollY, w, h, 0);
   }
   for (const [id, [x, y, width, height]] of pinnedRects) {
     const previousRect = pinnedAtRecord.get(id);
@@ -2413,15 +2402,17 @@ function isNumberArray(value: unknown): value is number[] {
 
 interface PartialDamageRead {
   skipReason: string;
-  candidates: Set<number> | null;
-  inkIds: number[];
+  hasNodes: boolean;
+  // What changed on the screen, as [x, y, width, height] in document coordinates. It is empty if
+  // the damage is all out of sight.
+  area: number[];
 }
 
 function partialDamageFailure(skipReason: string): PartialDamageRead {
-  return { skipReason, candidates: null, inkIds: [] };
+  return { skipReason, hasNodes: false, area: [] };
 }
 
-function readPartialDamageSummary(paint: DomHandle, epochDamage: Set<number>): PartialDamageRead {
+function readPartialDamageSummary(paint: DomHandle): PartialDamageRead {
   try {
     if (typeof paint.takeDamageSummary !== "function") return partialDamageFailure("noWasmEntry");
     try {
@@ -2431,50 +2422,20 @@ function readPartialDamageSummary(paint: DomHandle, epochDamage: Set<number>): P
     const summaryValue: unknown = raw ? JSON.parse(raw) : null;
     if (!summaryValue) return partialDamageFailure("noSummary");
     if (!isObjectRecord(summaryValue)) return partialDamageFailure("layoutDamage:");
-    if (summaryValue.layoutOverflow || summaryValue.paintOverflow) {
-      return partialDamageFailure("overflow");
+    const { layout, paint: painted, area } = summaryValue;
+    if (!isUnknownArray(layout) || !isUnknownArray(painted)) {
+      return partialDamageFailure("summaryThrew");
     }
-    const layout = summaryValue.layout;
-    if (!isUnknownArray(layout) || layout.length > 0) {
-      const names: unknown = layout || [];
-      if (!isUnknownArray(names)) return partialDamageFailure("summaryThrew");
-      const MAX_LAYOUT_DAMAGE_NAMES_LOGGED = 6;
-      return partialDamageFailure(
-        "layoutDamage:" + names.slice(0, MAX_LAYOUT_DAMAGE_NAMES_LOGGED).join(","),
-      );
-    }
-    const paintNodes = summaryValue.paint;
-    if (!isUnknownArray(paintNodes)) {
-      return { skipReason: "", candidates: null, inkIds: [] };
-    }
-    const candidates = new Set<number>();
-    for (const id of paintNodes) candidates.add(Number(id) | 0);
-    for (const id of epochDamage) candidates.add(id | 0);
-    const inkIds: number[] = [];
-    if (isUnknownArray(summaryValue.ink)) {
-      for (const id of summaryValue.ink) inkIds.push(Number(id) | 0);
-    }
-    return { skipReason: "", candidates, inkIds };
+    if (isNumberArray(area)) return { skipReason: "", hasNodes: painted.length > 0, area };
+    if (summaryValue.layoutOverflow) return partialDamageFailure("overflow");
+    if (layout.length === 0) return partialDamageFailure("wholePage");
+    const MAX_LAYOUT_DAMAGE_NAMES_LOGGED = 6;
+    return partialDamageFailure(
+      "layoutDamage:" + layout.slice(0, MAX_LAYOUT_DAMAGE_NAMES_LOGGED).join(","),
+    );
   } catch {
     return partialDamageFailure("summaryThrew");
   }
-}
-
-interface PartialDamageRectOptions {
-  paint: DomHandle;
-  candidates: Set<number>;
-  inkIds: number[];
-  inkNow: Map<number, number[]>;
-  viewportWidth: number;
-  viewportHeight: number;
-  sinceSeq: number | null;
-  hasClip: boolean;
-}
-
-interface PartialDamageRectResult {
-  clip: SceneClip | null;
-  offscreen: boolean;
-  skipReason: string;
 }
 
 // wasm-bindgen exposes this `JsValue` as `any`; validate the Rust `Rect` fields at the boundary.
@@ -2522,87 +2483,37 @@ function toViewportRect(rect: { x: number; y: number; width: number; height: num
   };
 }
 
-function readPartialDamageRect(
-  value: unknown,
-): { x: number; y: number; width: number; height: number } | null {
-  if (!value || !isObjectRecord(value)) return null;
-  const width = Number(value.width);
-  const height = Number(value.height);
-  if (!(width > 0) || !(height > 0)) return null;
-  return { x: Number(value.x) || 0, y: Number(value.y) || 0, width, height };
+// The part of the screen to draw again for `area`, or null if there is none. The renderer keeps no
+// pixels around the screen, so a larger clip would only cost more.
+function damageClipOnScreen(
+  area: number[],
+  viewportWidth: number,
+  viewportHeight: number,
+): SceneClip | null {
+  if (area.length !== 4) return null;
+  const [x, y, width, height] = area;
+  const x0 = Math.max(state.scrollX, Math.floor(x - DAMAGE_INK_PADDING_PX));
+  const y0 = Math.max(state.scrollY, Math.floor(y - DAMAGE_INK_PADDING_PX));
+  const x1 = Math.min(state.scrollX + viewportWidth, Math.ceil(x + width + DAMAGE_INK_PADDING_PX));
+  const y1 = Math.min(
+    state.scrollY + viewportHeight,
+    Math.ceil(y + height + DAMAGE_INK_PADDING_PX),
+  );
+  return x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null;
 }
 
-function partialDamageClip(options: PartialDamageRectOptions): PartialDamageRectResult {
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  let ok = true;
-  const addRect = (x: number, y: number, width: number, height: number): void => {
-    if (x < minX) minX = x;
-    if (y < minY) minY = y;
-    if (x + width > maxX) maxX = x + width;
-    if (y + height > maxY) maxY = y + height;
-  };
-  for (const id of options.candidates) {
-    let rawRect: unknown;
-    try {
-      rawRect = options.paint.getBoundingClientRect(id);
-    } catch {
-      ok = false;
-      break;
-    }
-    const rect = readPartialDamageRect(rawRect);
-    if (!rect) {
-      ok = false;
-      break;
-    }
-    addRect(rect.x, rect.y, rect.width, rect.height);
-  }
-  let skipReason = "";
-  for (const id of ok ? options.inkIds : []) {
-    const previousInkRect = inkRects.get(id);
-    const currentInkRect = readInkRect(options.paint, id);
-    if (currentInkRect) options.inkNow.set(id, currentInkRect);
-    if (!previousInkRect) skipReason = "inkFirst";
-    if (!previousInkRect || !currentInkRect) {
-      ok = false;
-      break;
-    }
-    addRect(previousInkRect[0], previousInkRect[1], previousInkRect[2], previousInkRect[3]);
-    addRect(currentInkRect[0], currentInkRect[1], currentInkRect[2], currentInkRect[3]);
-  }
-  if (!ok || maxX <= minX || maxY <= minY) {
-    return { clip: null, offscreen: false, skipReason: skipReason || "rectFail" };
-  }
-  const clipX = Math.max(0, Math.floor(minX - DAMAGE_INK_PADDING_PX));
-  const clipY = Math.max(0, Math.floor(minY - DAMAGE_INK_PADDING_PX));
-  const clipWidth = Math.ceil(maxX + DAMAGE_INK_PADDING_PX) - clipX;
-  const clipHeight = Math.ceil(maxY + DAMAGE_INK_PADDING_PX) - clipY;
-  if (
-    options.sinceSeq !== null &&
-    !options.hasClip &&
-    options.viewportWidth > 0 &&
-    options.viewportHeight > 0 &&
-    (clipX >= state.scrollX + options.viewportWidth ||
-      clipY >= state.scrollY + options.viewportHeight ||
-      clipX + clipWidth <= state.scrollX ||
-      clipY + clipHeight <= state.scrollY)
-  ) {
-    return { clip: null, offscreen: true, skipReason: "" };
-  }
-  const coverage =
-    options.viewportWidth > 0 && options.viewportHeight > 0
-      ? (clipWidth * clipHeight) / (options.viewportWidth * options.viewportHeight)
-      : 1;
-  if (clipWidth > 0 && clipHeight > 0 && coverage <= MAX_PARTIAL_DAMAGE_COVERAGE) {
-    return {
-      clip: { x: clipX, y: clipY, w: clipWidth, h: clipHeight },
-      offscreen: false,
-      skipReason: "",
-    };
-  }
-  return { clip: null, offscreen: false, skipReason: "cutoff" };
+// Whether a clip costs less than a full frame. The renderer cuts longer ones off, which would leave
+// the rest of the damage on the screen.
+function isWorthPartialFrame(
+  clip: SceneClip,
+  viewportWidth: number,
+  viewportHeight: number,
+): boolean {
+  return (
+    clip.w <= MAX_SCENE_CLIP_DIMENSION_PX &&
+    clip.h <= MAX_SCENE_CLIP_DIMENSION_PX &&
+    clip.w * clip.h <= MAX_PARTIAL_DAMAGE_COVERAGE * viewportWidth * viewportHeight
+  );
 }
 
 interface PartialSceneOptions {
@@ -2627,8 +2538,6 @@ interface PartialScenePlan {
   skipReason: string;
   scrollClips: number[][];
   pinnedNow: Map<number, number[]> | undefined;
-  inkIds: number[];
-  inkNow: Map<number, number[]>;
   partialClip: SceneClip | null;
   unchangedReason: "noDamage" | "offscreen" | null;
 }
@@ -2650,71 +2559,47 @@ function planPartialScene(options: PartialSceneOptions): PartialScenePlan {
   }
   let scrollClips: number[][] = [];
   let pinnedNow: Map<number, number[]> | undefined;
-  let inkIds: number[] = [];
-  const inkNow = new Map<number, number[]>();
   let partialClip: SceneClip | null = null;
   let unchangedReason: PartialScenePlan["unchangedReason"] = null;
   const plan = (): PartialScenePlan => ({
     skipReason,
     scrollClips,
     pinnedNow,
-    inkIds,
-    inkNow,
     partialClip,
     unchangedReason,
   });
   if (skipReason !== "") return plan();
 
-  const damage = readPartialDamageSummary(options.paint, options.epochDamage);
+  const damage = readPartialDamageSummary(options.paint);
   skipReason = damage.skipReason;
-  inkIds = damage.inkIds;
   if (skipReason !== "") return plan();
-  let candidates = damage.candidates;
-  if (options.scrolled && candidates) {
-    if (candidates.size > 0 || inkIds.length > 0) {
-      skipReason = "scrollDamage";
-    } else {
-      pinnedNow = readPinnedRects(options.paint);
-      const patchResult = scrollPatches(
-        options.scrollDeltaX,
-        options.scrollDeltaY,
-        options.viewportWidth,
-        options.viewportHeight,
-        pinnedNow,
-      );
-      if (typeof patchResult === "string") skipReason = patchResult;
-      else scrollClips = patchResult;
-    }
-    candidates = null;
-  }
-  if (
-    options.sinceSeq !== null &&
-    candidates &&
-    candidates.size === 0 &&
-    inkIds.length === 0 &&
-    !isAnimating()
-  ) {
-    unchangedReason = "noDamage";
+  const { viewportWidth, viewportHeight } = options;
+  const damageClip = damageClipOnScreen(damage.area, viewportWidth, viewportHeight);
+  if (options.scrolled) {
+    pinnedNow = readPinnedRects(options.paint);
+    const patchResult = scrollPatches(
+      options.scrollDeltaX,
+      options.scrollDeltaY,
+      viewportWidth,
+      viewportHeight,
+      pinnedNow,
+      damageClip,
+    );
+    if (typeof patchResult === "string") skipReason = patchResult;
+    else scrollClips = patchResult;
     return plan();
   }
-  const damageCount = candidates ? candidates.size + inkIds.length : 0;
-  if (candidates && damageCount === 0) skipReason = "noCandidates";
-  if (damageCount > MAX_PARTIAL_DAMAGE_CANDIDATES) skipReason = "tooMany";
-  if (candidates && damageCount > 0 && damageCount <= MAX_PARTIAL_DAMAGE_CANDIDATES) {
-    const rectPlan = partialDamageClip({
-      paint: options.paint,
-      candidates,
-      inkIds,
-      inkNow,
-      viewportWidth: options.viewportWidth,
-      viewportHeight: options.viewportHeight,
-      sinceSeq: options.sinceSeq,
-      hasClip: options.hasClip,
-    });
-    if (rectPlan.offscreen) unchangedReason = "offscreen";
-    else if (rectPlan.clip) partialClip = rectPlan.clip;
-    else if (skipReason === "") skipReason = rectPlan.skipReason;
+  if (!damageClip && options.sinceSeq !== null) {
+    const hasDamage = damage.hasNodes || options.epochDamage.size > 0;
+    if (!hasDamage && !isAnimating()) unchangedReason = "noDamage";
+    else if (!options.hasClip && viewportWidth > 0 && viewportHeight > 0) {
+      unchangedReason = "offscreen";
+    }
+    if (unchangedReason) return plan();
   }
+  if (!damageClip) skipReason = "noCandidates";
+  else if (isWorthPartialFrame(damageClip, viewportWidth, viewportHeight)) partialClip = damageClip;
+  else skipReason = "cutoff";
   return plan();
 }
 
@@ -7454,19 +7339,10 @@ function finishQueryDomRecordScene(
 ): QueryDomResult<"recordScene"> {
   const { internalState, paint } = context;
   const { scene, seq: outSeq } = rendered;
-  const { inkIds, inkNow, pinnedNow } = context.partialPlan;
+  const { pinnedNow } = context.partialPlan;
   internalState.damageNodes.clear();
   internalState.layoutDirtySinceRecord = false;
   internalState.lastRecordSeq = outSeq;
-  for (const id of inkIds) {
-    if (inkRects.size >= MAX_TRACKED_INK_RECTS) break;
-    if (!inkRects.has(id)) inkRects.set(id, []);
-  }
-  for (const id of inkRects.keys()) {
-    const rect = inkNow.get(id) ?? readInkRect(paint, id);
-    if (rect) inkRects.set(id, rect);
-    else inkRects.delete(id);
-  }
   pinnedAtRecord =
     !context.hasClip && context.allowPartial && context.allowScrollShift
       ? (pinnedNow ?? readPinnedRects(paint))
