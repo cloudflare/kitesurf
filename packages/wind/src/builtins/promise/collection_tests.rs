@@ -145,7 +145,9 @@ fn a_chain_of_jobs_without_a_loop_still_collects() {
     drain_microtasks(vm, &mut host, usize::MAX).expect("drain");
     assert!(vm.heap.gc_count() > before.0);
     assert_eq!(vm.heap.gc_count() - before.0, host.announced);
-    assert!(vm.heap.live_bytes() < before.1 + 1024 * 1024);
+    // Young objects have a mebibyte of their own, and the last job can end just before a
+    // collection would be due.
+    assert!(vm.heap.live_bytes() < before.1 + 2 * 1024 * 1024);
     assert_eq!(eval(&mut engine, "left"), "0");
 }
 

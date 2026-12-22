@@ -12,7 +12,7 @@ use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::value::{ObjectId, ShapeId, SymbolId, Value};
+use crate::value::{ObjectId, ShapeId, SymbolId};
 
 mod dict;
 pub use dict::{DictEntry, DictObject};
@@ -283,9 +283,9 @@ impl ShapeTable {
         self.shapes.len() <= ShapeId::FIRST_DYNAMIC as usize
     }
 
-    /// The symbols that name a property in any shape, as roots for the collector.
-    pub(crate) fn symbols(&self) -> impl Iterator<Item = Value> + '_ {
-        self.symbols.iter().copied().map(Value::from_symbol)
+    /// Whether `id` names a property in any shape, which makes it a root for the collector.
+    pub(crate) fn names_symbol(&self, id: SymbolId) -> bool {
+        self.symbols.contains(&id)
     }
 
     /// Visits every atom referenced by the shape tree.

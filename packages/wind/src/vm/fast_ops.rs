@@ -26,23 +26,8 @@ pub(super) fn overwrite_array_element(
     if shape != ShapeId::DENSE_ARRAY || header_word & checked != u64::from(FLAG_EXTENSIBLE) {
         return None;
     }
-    let position = index as usize;
-    match &mut *vm
-        .heap
-        .elements
-        .get_mut_same_bytes(ElementsId::from_raw(elements)?)?
-    {
-        ElementsKind::PackedF64(data) => *data.get_mut(position)? = value.as_f64()?,
-        ElementsKind::PackedI32(data) => *data.get_mut(position)? = value.as_i32()?,
-        ElementsKind::PackedValues(data) => {
-            let slot = data.get_mut(position)?;
-            if slot.is_empty() {
-                return None;
-            }
-            *slot = value;
-        }
-        _ => return None,
-    }
+    let elements = ElementsId::from_raw(elements)?;
+    vm.heap.elements.overwrite(elements, index, value)?;
     Some(true)
 }
 

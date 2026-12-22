@@ -250,24 +250,6 @@ pub struct GeneratorData {
     pub(crate) queue: Option<Box<super::promise::AsyncQueue>>,
 }
 
-impl GeneratorData {
-    /// Visits what the frame needs once it goes on. Captured variables live in their cells,
-    /// so a collector that only read the registers would miss them.
-    pub(super) fn visit(&self, cells: &super::Arena<UpvalueCell>, visit: &mut dyn FnMut(Value)) {
-        for &value in &self.saved {
-            visit(value);
-        }
-        for &(_, upvalue) in &self.saved_upvalues {
-            if let Some(cell) = cells.get_raw(upvalue.raw()) {
-                visit(cell.value);
-            }
-        }
-        if let Some(queue) = &self.queue {
-            queue.visit(visit);
-        }
-    }
-}
-
 /// Mapping cells of a mapped `arguments` object, indexed by element index.
 #[derive(Clone, Debug, Default)]
 pub struct ArgumentsData {
@@ -307,6 +289,8 @@ impl super::arena::BufferBytes for ClosureData {
 impl super::arena::BufferBytes for UpvalueCell {}
 
 impl super::arena::BufferBytes for ArrayBufferData {
+    const HOLDS_VALUES: bool = false;
+
     fn buffer_bytes(&self) -> usize {
         self.bytes.capacity()
     }

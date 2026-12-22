@@ -600,7 +600,7 @@ pub(super) fn fast_write_upval(pin: &Pin, vm: &mut Vm, index: usize, value: Valu
     // SAFETY: `pin.upvals` points into the active frame's closure upvalue
     // vector, refreshed on every frame switch, and the index check bounds it.
     let raw = unsafe { (*pin.upvals.add(index)).raw() };
-    let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) else {
+    let Some(mut cell) = vm.heap.upvalues.get_raw_mut_storing(raw, value) else {
         return false;
     };
     if !cell.open {
@@ -714,7 +714,7 @@ pub(super) enum BackwardOutcome {
 /// has cached, which can call a setter of the page, and its frames need registers as well.
 fn collect_moves_registers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> bool {
     let before = vm.regs.as_ptr();
-    let _ = vm.collect_garbage(host);
+    let _ = vm.collect_due(host);
     vm.regs.as_ptr() != before
 }
 #[cold]

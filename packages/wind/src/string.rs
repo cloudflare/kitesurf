@@ -104,9 +104,21 @@ pub struct JsStringData {
     traits: key::Traits,
 }
 
+impl JsStringData {
+    /// The strings that this one is made of, which have to live as long as it does.
+    /// Flattening it lets go of them.
+    pub(crate) fn children(&self) -> [Option<StringId>; 2] {
+        match self.kind {
+            StringKind::Slice { parent, .. } => [Some(parent), None],
+            StringKind::Rope { left, right, .. } => [Some(left), Some(right)],
+            StringKind::Ascii(_) | StringKind::Latin1(_) | StringKind::Utf16(_) => [None; 2],
+        }
+    }
+}
+
 enum Pending {
     None,
-    Slice(StringId),
+    Slice,
     Rope(StringId, StringId),
 }
 
@@ -121,7 +133,6 @@ enum Piece {
 #[derive(Clone, Debug, Default)]
 pub struct StringArena {
     pub(crate) dynamic: Arena<JsStringData>,
-    live_bytes: usize,
     view: view::ViewCache,
 }
 
@@ -140,7 +151,7 @@ impl StringArena {
     /// Returns total live payload bytes held by dynamic strings.
     #[inline(always)]
     pub fn live_bytes(&self) -> usize {
-        self.live_bytes
+        self.dynamic.buffer_bytes()
     }
 
     #[inline]
@@ -184,7 +195,6 @@ impl StringArena {
             },
             bytes,
         );
-        self.live_bytes += bytes;
         Self::id_from_raw(raw)
     }
 
@@ -551,7 +561,7 @@ impl StringArena {
 
     fn pending_of(&self, id: StringId) -> Pending {
         match self.get(id).map(|data| &data.kind) {
-            Some(StringKind::Slice { parent, .. }) => Pending::Slice(*parent),
+            Some(StringKind::Slice { .. }) => Pending::Slice,
             Some(StringKind::Rope { left, right, .. }) => Pending::Rope(*left, *right),
             _ => Pending::None,
         }
@@ -568,16 +578,12 @@ impl StringArena {
     }
 
     fn replace_kind(&mut self, id: StringId, kind: StringKind) {
-        let new_bytes = payload_bytes(&kind);
         let ascii = self.kind_ascii(&kind);
-        let mut old_bytes = 0usize;
         if let Some(mut data) = self.get_mut(id) {
-            old_bytes = payload_bytes(&data.kind);
             data.kind = kind;
             data.hash = 0;
             data.traits = data.traits.with_ascii(ascii);
         }
-        self.live_bytes = self.live_bytes.saturating_sub(old_bytes) + new_bytes;
     }
 
     pub(crate) fn code_unit_at(&self, id: StringId, index: u32) -> Option<u16> {
@@ -780,31 +786,48 @@ impl StringArena {
         hash
     }
 
-    /// Returns the child string handles that must be traced by the GC.
+    #[cfg(test)]
     pub(crate) fn children(&self, id: StringId) -> [Option<StringId>; 2] {
-        match self.pending_of(id) {
-            Pending::None => [None, None],
-            Pending::Slice(parent) => [Some(parent), None],
-            Pending::Rope(left, right) => [Some(left), Some(right)],
+        self.get(id).map_or([None; 2], JsStringData::children)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn free_dynamic(&mut self, id: StringId) {
+        if let Some(raw) = Self::raw(id) {
+            self.dynamic.free_raw(raw);
+            self.view = view::ViewCache::default();
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn iter_dynamic(&self) -> impl Iterator<Item = (StringId, &JsStringData)> {
         self.dynamic
             .iter_live()
             .map(|(raw, data)| (Self::id_from_raw(raw), data))
     }
 
-    pub(crate) fn free_dynamic(&mut self, id: StringId) {
-        if let Some(raw) = Self::raw(id) {
-            let bytes = self
-                .dynamic
-                .get_raw(raw)
-                .map_or(0, |data| payload_bytes(&data.kind));
-            self.live_bytes = self.live_bytes.saturating_sub(bytes);
-            self.dynamic.free_raw_with_bytes(raw, bytes);
-            self.view.forget(id);
+    /// Returns the text of `id` when the running collection has not seen it yet. Its parts are
+    /// strings too, and have to be kept for as long as it refers to them.
+    #[inline]
+    pub(crate) fn settle(&mut self, id: StringId) -> Option<&JsStringData> {
+        self.dynamic.settle(Self::raw(id)?)
+    }
+
+    pub(crate) fn is_settled(&self, id: StringId) -> bool {
+        Self::raw(id).is_none_or(|raw| self.dynamic.is_clean(raw))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_old(&self, id: StringId) -> bool {
+        Self::raw(id).is_none_or(|raw| self.dynamic.is_old(raw))
+    }
+
+    pub(crate) fn sweep(&mut self, full: bool) -> usize {
+        let freed = self.dynamic.sweep(full, drop);
+        if self.get(self.view.id()).is_none() {
+            self.view = view::ViewCache::default();
         }
+        freed
     }
 }
 
