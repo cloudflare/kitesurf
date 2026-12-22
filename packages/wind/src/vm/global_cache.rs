@@ -156,13 +156,13 @@ impl Vm {
         if !plain || header.shape != ShapeId::DICT {
             return false;
         }
-        let dict = self.heap.dicts.get_raw_mut_same_bytes(header.aux);
-        let binding = self.globals.get_mut(usize::from(slot));
-        let (Some(mut dict), Some(binding)) = (dict, binding) else {
+        let Some(binding) = self.globals.get_mut(usize::from(slot)) else {
             return false;
         };
         let place = usize::from(binding.place);
-        if !dict.overwrite_at(place, binding.atom, value) {
+        let dicts = &mut self.heap.dicts;
+        let dict = dicts.get_raw_mut_storing_at(header.aux, place, value);
+        if !dict.is_some_and(|mut dict| dict.overwrite_at(place, binding.atom, value)) {
             return false;
         }
         binding.value = value;

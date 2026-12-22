@@ -14,6 +14,7 @@ mod ordered;
 mod outside;
 mod pace;
 mod pages;
+mod parts;
 pub mod promise;
 mod trace;
 mod trim;

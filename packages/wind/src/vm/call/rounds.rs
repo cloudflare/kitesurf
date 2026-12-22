@@ -265,10 +265,11 @@ fn judge(vm: &mut Vm, window: usize, value: Value) -> Option<Value> {
 
 fn store(vm: &mut Vm, list: Value, position: Value, value: Value) {
     let elements = list.as_object().and_then(|id| vm.heap.elements_of(id));
+    let index = position.as_i32_unchecked() as u32;
     if let Some(elements) = elements
-        && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
+        && let Some(mut kind) = vm.heap.elements.get_mut_storing_at(elements, index, value)
         && let ElementsKind::PackedValues(values) = &mut *kind
-        && let Some(slot) = values.get_mut(position.as_i32_unchecked() as usize)
+        && let Some(slot) = values.get_mut(index as usize)
     {
         *slot = value;
     }
@@ -276,8 +277,9 @@ fn store(vm: &mut Vm, list: Value, position: Value, value: Value) {
 
 fn append(vm: &mut Vm, list: Value, value: Value) {
     let elements = list.as_object().and_then(|id| vm.heap.elements_of(id));
+    let end = elements.map_or(0, |elements| vm.heap.elements.len(elements));
     if let Some(elements) = elements
-        && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+        && let Some(mut kind) = vm.heap.elements.get_mut_at(elements, end)
         && let ElementsKind::PackedValues(values) = &mut *kind
     {
         values.push(value);

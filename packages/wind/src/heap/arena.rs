@@ -5,9 +5,10 @@
 //! One-based slot arena with free-list reuse shared by all data arenas. All mutable access goes
 //! through it, so it can tell the collector which old slots may refer to something young.
 
-use core::ops::{Deref, DerefMut};
+use core::ops::{Deref, DerefMut, Range};
 
 use super::bits::BitSet;
+use super::parts::Parts;
 use super::trim::MIN_TRIM_BYTES;
 use crate::value::Value;
 
@@ -21,6 +22,12 @@ pub trait BufferBytes {
     /// `false` for plain data, whose writes do not concern the collector. Typed arrays are
     /// written in the hottest loops there are.
     const HOLDS_VALUES: bool = true;
+
+    /// How many entries there are, for a value whose references are all in one list. A write to a
+    /// large list only makes the collector read the part around it.
+    fn entries(&self) -> usize {
+        0
+    }
 
     /// Bytes of heap storage owned outside the slot itself.
     fn buffer_bytes(&self) -> usize {
@@ -114,8 +121,10 @@ pub struct Arena<T: BufferBytes> {
     swept_len: usize,
     // Slots that the last collection reached and that nobody has written to since. They refer
     // to nothing young. While a collection runs, these are the slots that it has seen.
+    // A large one stays among them when it is known which parts of it were written to.
     clean: BitSet,
     written: Vec<u32>,
+    parts: Parts,
     // The buffers of all live values and the slots they are in. A promise owns no buffer and its
     // slot is twice as large as its cell, so without the slots a heap would look half empty.
     bytes: usize,
@@ -135,6 +144,7 @@ impl<T: BufferBytes + Clone> Clone for Arena<T> {
             swept_len: self.swept_len,
             clean: self.clean.clone(),
             written: self.written.clone(),
+            parts: self.parts.clone(),
             bytes: 0,
             notice_at: 0,
             needed: 0,
@@ -162,6 +172,7 @@ impl<T: BufferBytes> Arena<T> {
             swept_len: 1,
             clean: BitSet::default(),
             written: Vec::new(),
+            parts: Parts::default(),
             bytes: 0,
             notice_at: 0,
             needed: 0,
@@ -214,6 +225,35 @@ impl<T: BufferBytes> Arena<T> {
     #[inline]
     pub fn get_raw_mut(&mut self, raw: u32) -> Option<ArenaMut<'_, T>> {
         self.note_write(raw);
+        self.get_raw_mut_removing(raw)
+    }
+
+    /// As `get_raw_mut`, for a change that adds references to the entry `at` only, which may be
+    /// the one behind the last. No other entry may move.
+    #[inline]
+    pub(crate) fn get_raw_mut_at(&mut self, raw: u32, at: usize) -> Option<ArenaMut<'_, T>> {
+        self.note_write_at(raw, at);
+        self.get_raw_mut_removing(raw)
+    }
+
+    /// As `get_raw_mut_at`, for a change that keeps the buffer bytes and stores only `value`.
+    #[inline(always)]
+    pub(crate) fn get_raw_mut_storing_at(
+        &mut self,
+        raw: u32,
+        at: usize,
+        value: Value,
+    ) -> Option<ArenaMutFixed<'_, T>> {
+        if value.is_gc_managed() {
+            self.note_write_at(raw, at);
+        }
+        self.slot_mut(raw).map(ArenaMutFixed::new)
+    }
+
+    /// For a change that adds no reference at all.
+    /// If entries move, the caller has to call `note_write` afterwards.
+    #[inline]
+    pub(crate) fn get_raw_mut_removing(&mut self, raw: u32) -> Option<ArenaMut<'_, T>> {
         let Self { slots, bytes, .. } = self;
         let slot = slots.get_mut(raw as usize)?.as_mut()?;
         let before = slot.buffer_bytes();
@@ -248,10 +288,45 @@ impl<T: BufferBytes> Arena<T> {
     /// Tells the next young collection to read an old slot again. Only the first write after a
     /// collection has to, whatever it stores.
     #[inline(always)]
-    pub(super) fn note_write(&mut self, raw: u32) {
+    pub(crate) fn note_write(&mut self, raw: u32) {
         if T::HOLDS_VALUES && self.clean.contains(raw) {
             self.record_write(raw);
         }
+    }
+
+    /// As `note_write`, when nothing but the entry `at` is written. The check is the same, so this
+    /// costs a write to a young or small container nothing.
+    #[inline(always)]
+    pub(super) fn note_write_at(&mut self, raw: u32, at: usize) {
+        if T::HOLDS_VALUES && self.clean.contains(raw) {
+            self.record_write_at(raw, at);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_write_at(&mut self, raw: u32, at: usize) {
+        let entries = self.get_raw(raw).map_or(0, BufferBytes::entries);
+        if !self.parts.note(raw, at, entries) {
+            self.record_write(raw);
+        }
+    }
+
+    /// Passes on the parts that were written to since the last collection, and forgets them. This
+    /// has to come before `begin_collection`, which counts other values as clean again.
+    pub(super) fn revisit_parts(&mut self, mut revisit: impl FnMut(&T, Range<usize>)) {
+        for (raw, range) in self.parts.take() {
+            if self.clean.contains(raw)
+                && let Some(value) = self.get_raw(raw)
+            {
+                revisit(value, range);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn parts(&self) -> &Parts {
+        &self.parts
     }
 
     #[cold]
@@ -405,6 +480,7 @@ impl<T: BufferBytes> Arena<T> {
         self.slots.capacity() * Self::SLOT_BYTES
             + (self.free.capacity() + self.written.capacity()) * size_of::<u32>()
             + self.clean.capacity_bytes()
+            + self.parts.capacity_bytes()
     }
 
     /// Returns the number of allocated slot entries including slot zero.
