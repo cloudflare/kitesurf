@@ -97,6 +97,12 @@ export class FakeDom {
   descendantsOf(id: number): number[] {
     return this.childIds(id).flatMap((child) => [child, ...this.descendantsOf(child)]);
   }
+  customElementCandidates(root: number, includeRoot: boolean, name: string): number[] {
+    return [root, ...this.descendantsOf(root)].filter((id) => {
+      const { localName } = this.nodes[id];
+      return (includeRoot || id !== root) && (name ? localName === name : localName.includes("-"));
+    });
+  }
   insertedResourceDescendants(): number[] {
     return [];
   }

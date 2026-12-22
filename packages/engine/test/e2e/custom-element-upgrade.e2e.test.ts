@@ -517,3 +517,26 @@ test("an upgraded element takes its class's prototype in super()", async ({ page
   });
   expect(result).toEqual({ seen: [false, true, true], early: false });
 });
+
+test("connectedCallback is the one that the class had at define()", async ({ page }) => {
+  await setContent(page, "<!doctype html><body></body>");
+  const log = await page.evaluate(() => {
+    const calls: string[] = [];
+    class Late extends HTMLElement {}
+    class Early extends HTMLElement {
+      connectedCallback() {
+        calls.push("early");
+      }
+    }
+    customElements.define("x-late", Late);
+    customElements.define("x-early", Early);
+    for (const prototype of [Late.prototype, Early.prototype]) {
+      Reflect.set(prototype, "connectedCallback", () => calls.push("replaced"));
+    }
+    const own = document.createElement("x-early");
+    Reflect.set(own, "connectedCallback", () => calls.push("own"));
+    document.body.append(document.createElement("x-late"), own);
+    return calls;
+  });
+  expect(log).toEqual(["early"]);
+});
