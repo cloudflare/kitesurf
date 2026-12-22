@@ -4,7 +4,7 @@
 
 // KITESURF_NATIVE_EVAL gives page isolates workerd's local native eval, so CDP evaluation and
 // page eval run on V8. Without it they run on boa, as on Cloudflare. A V8 stack names the frame
-// `eval`, a boa one `<main>` or `<eval>`.
+// `eval`, and one of Wind has only a position.
 import { env } from "cloudflare:test";
 import type { CDPSession } from "@cloudflare/puppeteer";
 
@@ -24,7 +24,7 @@ async function evaluate(session: CDPSession, expression: string): Promise<unknow
 }
 
 test("without KITESURF_NATIVE_EVAL, Runtime.evaluate runs on boa", async ({ cdpSession }) => {
-  expect(await evaluate(cdpSession, STACK)).toMatch(/^\s+at <main>/);
+  expect(await evaluate(cdpSession, STACK)).toMatch(/^\s+at <anonymous>:1:1$/);
 });
 
 test("with KITESURF_NATIVE_EVAL, CDP and page evaluation run on V8", async ({ browserFactory }) => {
@@ -46,7 +46,7 @@ test("with KITESURF_NATIVE_EVAL, CDP and page evaluation run on V8", async ({ br
     const [tagName, frame] = called.result.value as [string, string];
     expect(tagName).toBe("BODY");
     expect(frame).toMatch(/^\s+at /);
-    expect(frame).not.toMatch(/at <(?:main|eval)>/);
+    expect(frame).not.toMatch(/at <anonymous>:/);
   } finally {
     await session.detach().catch(() => {});
     await page.close();

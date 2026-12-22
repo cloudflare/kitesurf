@@ -30,6 +30,6 @@ test("Wind eval errors carry a Wind source location", async ({ page }) => {
   expect(out.nullX).toMatch(/^TypeError: [^\n]+\n    at <inline>:1:\d+/);
   expect(out.nullX).not.toContain("wasm-glue.js");
   expect(out.thrown).toContain("Error: boom");
-  expect(out.thrown).toContain("\n    at <main>");
+  expect(out.thrown).toMatch(/\n    at <anonymous>:1:7/);
   expect(out.thrown).not.toContain("wasm-glue.js");
 }, 60_000);
