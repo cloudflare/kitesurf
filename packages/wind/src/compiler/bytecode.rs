@@ -9,6 +9,9 @@ pub use arena::{ChunkArena, ChunkMark};
 pub(crate) use arena::trim_list;
 mod constants;
 mod source_text;
+mod spans;
+pub use spans::SpanTable;
+pub(crate) use spans::{Checkpoint, SpanReader};
 
 use crate::atom::Atom;
 use crate::error::Span;
@@ -629,7 +632,7 @@ pub struct ChunkBody {
     pub upvalues: Vec<UpvalueDesc>,
     pub handlers: Vec<ExceptionHandler>,
     pub child_chunks: Vec<ChunkId>,
-    pub spans: Vec<Span>,
+    pub spans: SpanTable,
     pub source_span: Span,
     /// Where the text of the function is in its script. Empty for code that the engine adds.
     pub text_span: Span,
@@ -668,7 +671,7 @@ impl ChunkBody {
             + list(&self.upvalues)
             + list(&self.handlers)
             + list(&self.child_chunks)
-            + list(&self.spans)
+            + self.spans.bytes()
     }
 }
 
@@ -688,7 +691,7 @@ impl Default for ChunkBody {
             upvalues: Vec::new(),
             handlers: Vec::new(),
             child_chunks: Vec::new(),
-            spans: Vec::new(),
+            spans: SpanTable::default(),
             source_span: Span::default(),
             text_span: Span::default(),
             expected_slots: 0,

@@ -684,7 +684,8 @@ fn run_ext(
         }
         ExtOp::CreateClass => {
             let heritage = (payload >> 16) as u16;
-            match super::call::create_class(vm, host, base, args.reg0(), args.atom16(), heritage) {
+            let (dest, child) = (args.reg0(), args.atom16());
+            match super::call::create_class(vm, host, base, dest, child, heritage, instr_pc) {
                 Ok(()) => ExtOutcome::Continue,
                 Err(error) => error_outcome(vm, instr_pc, error),
             }

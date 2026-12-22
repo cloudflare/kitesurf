@@ -165,11 +165,7 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
     if error.span.is_none() {
         error.span = vm.frames.last().and_then(|frame| {
             let chunk = vm.chunks.get(frame.chunk)?;
-            chunk
-                .as_resident()?
-                .spans
-                .get(instruction_pc as usize)
-                .copied()
+            chunk.as_resident()?.spans.get(instruction_pc as usize)
         });
     }
     vm.pending_thrown_error = Some(error.clone());
