@@ -4,11 +4,14 @@
 
 //! Date and time part assembly and localized field values.
 
+use std::borrow::Cow;
+
 use super::temporal::convert_calendar_parts;
 use super::{Config, DateParts};
 use crate::builtins::date_math;
+use crate::builtins::intl::parts::{Digits, Parts, digits_of};
 
-fn zone_offset_minutes(zone: &str) -> i64 {
+pub(super) fn zone_offset_minutes(zone: &str) -> i64 {
     if zone.starts_with('+') || zone.starts_with('-') {
         let sign = if zone.starts_with('-') { -1 } else { 1 };
         let parts: Vec<&str> = zone[1..].split(':').collect();
@@ -39,7 +42,7 @@ fn zone_offset_minutes(zone: &str) -> i64 {
     }
 }
 pub(super) fn local_components(config: &Config, time: f64) -> DateParts {
-    let t = time + zone_offset_minutes(&config.time_zone) as f64 * 60_000.0;
+    let t = time + config.offset_minutes as f64 * 60_000.0;
     let year = date_math::year_from_time(t) as i64;
     let month = date_math::month_from_time(t) as usize;
     let day = date_math::date_from_time(t) as usize;
@@ -61,27 +64,9 @@ pub(super) fn local_components(config: &Config, time: f64) -> DateParts {
     };
     convert_calendar_parts(&config.calendar, parts)
 }
-pub(super) fn localize(text: &str, system: &str) -> String {
+pub(super) fn date_digits(system: &str) -> Digits {
     const DIGIT_MAP: &str = "adlm=𞥐𞥑𞥒𞥓𞥔𞥕𞥖𞥗𞥘𞥙 arab=٠١٢٣٤٥٦٧٨٩ arabext=۰۱۲۳۴۵۶۷۸۹ beng=০১২৩৪৫৬৭৮৯ deva=०१२३४५६७८९ fullwide=０１２３４５６７８９ gujr=૦૧૨૩૪૫૬૭૮૯ guru=੦੧੨੩੪੫੬੭੮੯ hanidec=〇一二三四五六七八九 khmr=០១២៣៤៥៦៧៨៩ knda=೦೧೨೩೪೫೬೭೮೯ laoo=໐໑໒໓໔໕໖໗໘໙ latn=0123456789 mlym=൦൧൨൩൪൫൬൭൮൯ mymr=၀၁၂၃၄၅၆၇၈၉ orya=୦୧୨୩୪୫୬୭୮୯ taml=௦௧௨௩௪௫௬௭௮௯ telu=౦౧౨౩౪౫౬౭౮౯ thai=๐๑๒๓๔๕๖๗๘๙ tibt=༠༡༢༣༤༥༦༧༨༩";
-    let mut map: Vec<char> = "0123456789".chars().collect();
-    let prefix = format!("{system}=");
-    for entry in DIGIT_MAP.split_ascii_whitespace() {
-        if let Some(rest) = entry.strip_prefix(&prefix)
-            && rest.chars().count() == 10
-        {
-            map = rest.chars().collect();
-            break;
-        }
-    }
-    text.chars()
-        .map(|ch| {
-            if ch.is_ascii_digit() {
-                map[(ch as u8 - b'0') as usize]
-            } else {
-                ch
-            }
-        })
-        .collect()
+    digits_of(DIGIT_MAP, system)
 }
 const MONTHS_SHORT: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -196,9 +181,6 @@ fn hour_display(hour: usize, config: &Config) -> (usize, Option<&'static str>) {
         _ => (hour, None),
     }
 }
-fn pad2(value: usize) -> String {
-    format!("{value:02}")
-}
 
 fn chinese_year_name(year: i64) -> String {
     const STEMS: [char; 10] = ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸'];
@@ -226,14 +208,18 @@ fn era_label(config: &Config, parts: DateParts) -> String {
         ),
     }
 }
-fn push_era(out: &mut Vec<(String, String)>, config: &Config, era_text: &str) {
-    if config.era.is_empty() || era_text.is_empty() {
+fn push_era(out: &mut Parts, config: &Config, parts: DateParts) {
+    if config.era.is_empty() {
+        return;
+    }
+    let text = era_label(config, parts);
+    if text.is_empty() {
         return;
     }
     if !out.is_empty() {
-        out.push(("literal".to_owned(), " ".to_owned()));
+        out.push("literal", " ");
     }
-    out.push(("era".to_owned(), era_text.to_owned()));
+    out.push("era", &text);
 }
 fn hebrew_month_name(code: usize, leap: bool) -> &'static str {
     match (code, leap) {
@@ -260,126 +246,118 @@ fn lunisolar_month_text(parts: &DateParts) -> String {
         parts.cal_month_code.to_string()
     }
 }
-pub(super) fn calendar_month_name(config: &Config, parts: &DateParts, style: &str) -> String {
+pub(super) fn calendar_month_name(
+    config: &Config,
+    parts: &DateParts,
+    style: &str,
+) -> Cow<'static, str> {
     match config.calendar.as_str() {
-        "hebrew" => hebrew_month_name(parts.cal_month_code, parts.cal_leap).to_owned(),
+        "hebrew" => hebrew_month_name(parts.cal_month_code, parts.cal_leap).into(),
         "chinese" | "dangi" => {
             if style == "numeric" || style == "2-digit" {
-                lunisolar_month_text(parts)
+                lunisolar_month_text(parts).into()
             } else {
-                format!("Month {}", lunisolar_month_text(parts))
+                format!("Month {}", lunisolar_month_text(parts)).into()
             }
         }
-        calendar => {
-            month_name(calendar, parts.cal_month.saturating_sub(1).min(11), style).to_owned()
-        }
+        calendar => month_name(calendar, parts.cal_month.saturating_sub(1).min(11), style).into(),
     }
 }
-pub(super) fn month_number_text(config: &Config, parts: &DateParts) -> String {
+fn push_number(out: &mut Parts, config: &Config, kind: &'static str, value: usize, width: usize) {
+    out.push_number(kind, value as i64, width, &config.digits);
+}
+pub(super) fn push_day(out: &mut Parts, config: &Config, parts: &DateParts) {
+    push_number(out, config, "day", parts.cal_day, 1);
+}
+pub(super) fn push_month_number(out: &mut Parts, config: &Config, parts: &DateParts) {
     match config.calendar.as_str() {
-        "chinese" | "dangi" => lunisolar_month_text(parts),
-        "hebrew" => hebrew_month_name(parts.cal_month_code, parts.cal_leap).to_owned(),
-        _ => parts.cal_month.to_string(),
+        "chinese" | "dangi" => {
+            out.push_localized("month", &lunisolar_month_text(parts), &config.digits);
+        }
+        "hebrew" => {
+            let name = hebrew_month_name(parts.cal_month_code, parts.cal_leap);
+            out.push("month", name);
+        }
+        _ => push_number(out, config, "month", parts.cal_month, 1),
     }
 }
-fn year_text(config: &Config, parts: &DateParts) -> String {
-    let display = parts.cal_era_year;
+pub(super) fn push_full_year(out: &mut Parts, config: &Config, parts: &DateParts) {
+    out.push_number("year", parts.cal_era_year, 1, &config.digits);
+}
+pub(super) fn push_short_year(out: &mut Parts, config: &Config, parts: &DateParts) {
+    out.push_number(
+        "year",
+        parts.cal_era_year.rem_euclid(100),
+        2,
+        &config.digits,
+    );
+}
+fn push_year(out: &mut Parts, config: &Config, parts: &DateParts) {
     if config.year == "2-digit" {
-        format!("{:02}", display.rem_euclid(100))
+        push_short_year(out, config, parts);
     } else {
-        display.to_string()
+        push_full_year(out, config, parts);
     }
 }
-fn format_date_parts(config: &Config, parts: DateParts) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    let localize_text = |text: &str| localize(text, &config.numbering_system);
-    let push = |out: &mut Vec<(String, String)>, kind: &str, text: String| {
-        out.push((kind.to_owned(), text));
-    };
-    let era_text = era_label(config, parts);
-    let era_text = era_text.as_str();
+fn format_date_parts(config: &Config, parts: DateParts) -> Parts {
+    let mut out = Parts::roomy();
     let chinese = matches!(config.calendar.as_str(), "chinese" | "dangi");
     if chinese && config.date_style.is_empty() && !config.year.is_empty() {
         let language = config.locale.split('-').next().unwrap_or("en");
-        push(
-            &mut out,
-            "relatedYear",
-            localize_text(&parts.cal_year.to_string()),
-        );
+        out.push_number("relatedYear", parts.cal_year, 1, &config.digits);
         if language == "zh" {
-            push(&mut out, "yearName", chinese_year_name(parts.cal_year));
-            push(&mut out, "literal", "年".to_owned());
+            out.push("yearName", &chinese_year_name(parts.cal_year));
+            out.push("literal", "年");
         } else {
-            push(&mut out, "literal", " ".to_owned());
-            push(&mut out, "yearName", chinese_year_name(parts.cal_year));
+            out.push("literal", " ");
+            out.push("yearName", &chinese_year_name(parts.cal_year));
         }
         let has_month = !config.month.is_empty();
         let has_day = !config.day.is_empty();
         if has_month || has_day {
-            push(&mut out, "literal", " ".to_owned());
+            out.push("literal", " ");
             if has_month {
-                let value = if config.month == "numeric" || config.month == "2-digit" {
-                    lunisolar_month_text(&parts)
-                } else {
-                    calendar_month_name(config, &parts, &config.month)
-                };
-                push(&mut out, "month", localize_text(&value));
+                let value = calendar_month_name(config, &parts, &config.month);
+                out.push_localized("month", &value, &config.digits);
             }
             if has_day {
                 if has_month {
-                    push(&mut out, "literal", "/".to_owned());
+                    out.push("literal", "/");
                 }
-                push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
+                push_day(&mut out, config, &parts);
             }
         }
-        push_era(&mut out, config, era_text);
+        push_era(&mut out, config, parts);
         return out;
     }
     if !config.date_style.is_empty() {
         match config.date_style.as_str() {
             "full" => {
-                push(&mut out, "weekday", WEEKDAYS_LONG[parts.weekday].to_owned());
-                push(&mut out, "literal", ", ".to_owned());
-                push(
-                    &mut out,
-                    "month",
-                    calendar_month_name(config, &parts, "long"),
-                );
-                push(&mut out, "literal", " ".to_owned());
-                push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
-                push(&mut out, "literal", ", ".to_owned());
-                push(&mut out, "year", localize_text(&year_text(config, &parts)));
+                out.push("weekday", WEEKDAYS_LONG[parts.weekday]);
+                out.push("literal", ", ");
+                out.push("month", &calendar_month_name(config, &parts, "long"));
+                out.push("literal", " ");
+                push_day(&mut out, config, &parts);
+                out.push("literal", ", ");
+                push_year(&mut out, config, &parts);
             }
             "long" | "medium" => {
-                push(
-                    &mut out,
-                    "month",
-                    calendar_month_name(
-                        config,
-                        &parts,
-                        if config.date_style == "long" {
-                            "long"
-                        } else {
-                            "short"
-                        },
-                    ),
-                );
-                push(&mut out, "literal", " ".to_owned());
-                push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
-                push(&mut out, "literal", ", ".to_owned());
-                push(&mut out, "year", localize_text(&year_text(config, &parts)));
+                let style = match config.date_style.as_str() {
+                    "long" => "long",
+                    _ => "short",
+                };
+                out.push("month", &calendar_month_name(config, &parts, style));
+                out.push("literal", " ");
+                push_day(&mut out, config, &parts);
+                out.push("literal", ", ");
+                push_year(&mut out, config, &parts);
             }
             _ => {
-                push(
-                    &mut out,
-                    "month",
-                    localize_text(&month_number_text(config, &parts)),
-                );
-                push(&mut out, "literal", "/".to_owned());
-                push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
-                push(&mut out, "literal", "/".to_owned());
-                let two = format!("{:02}", parts.cal_era_year.rem_euclid(100));
-                push(&mut out, "year", localize_text(&two));
+                push_month_number(&mut out, config, &parts);
+                out.push("literal", "/");
+                push_day(&mut out, config, &parts);
+                out.push("literal", "/");
+                push_short_year(&mut out, config, &parts);
             }
         }
         return out;
@@ -391,7 +369,7 @@ fn format_date_parts(config: &Config, parts: DateParts) -> Vec<(String, String)>
             "narrow" => &WEEKDAYS_LONG[parts.weekday][..1],
             _ => WEEKDAYS_SHORT[parts.weekday],
         };
-        push(&mut out, "weekday", name.to_owned());
+        out.push("weekday", name);
         date_written = true;
     }
     let has_year = !config.year.is_empty();
@@ -401,111 +379,91 @@ fn format_date_parts(config: &Config, parts: DateParts) -> Vec<(String, String)>
         && (config.calendar == "hebrew" || !matches!(config.month.as_str(), "numeric" | "2-digit"));
     let numeric_month = !month_is_name;
     if has_month && has_day && !has_year && config.day != "2-digit" && config.calendar != "hebrew" {
-        push(
-            &mut out,
-            "month",
-            localize_text(&month_number_text(config, &parts)),
-        );
-        push(&mut out, "literal", "/".to_owned());
-        push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
-        push_era(&mut out, config, era_text);
+        push_month_number(&mut out, config, &parts);
+        out.push("literal", "/");
+        push_day(&mut out, config, &parts);
+        push_era(&mut out, config, parts);
         return out;
     }
     if has_year && has_month && has_day && numeric_month {
         let language = config.locale.split('-').next().unwrap_or("en");
         if language == "de" {
-            push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
-            push(&mut out, "literal", ".".to_owned());
-            push(
-                &mut out,
-                "month",
-                localize_text(&month_number_text(config, &parts)),
-            );
-            push(&mut out, "literal", ".".to_owned());
-            push(&mut out, "year", localize_text(&year_text(config, &parts)));
+            push_day(&mut out, config, &parts);
+            out.push("literal", ".");
+            push_month_number(&mut out, config, &parts);
+            out.push("literal", ".");
+            push_year(&mut out, config, &parts);
         } else {
-            push(
-                &mut out,
-                "month",
-                localize_text(&month_number_text(config, &parts)),
-            );
-            push(&mut out, "literal", "/".to_owned());
-            push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
-            push(&mut out, "literal", "/".to_owned());
-            push(&mut out, "year", localize_text(&year_text(config, &parts)));
+            push_month_number(&mut out, config, &parts);
+            out.push("literal", "/");
+            push_day(&mut out, config, &parts);
+            out.push("literal", "/");
+            push_year(&mut out, config, &parts);
         }
-        push_era(&mut out, config, era_text);
+        push_era(&mut out, config, parts);
         return out;
     }
     if has_year && has_month && !has_day && numeric_month {
-        push(
-            &mut out,
-            "month",
-            localize_text(&month_number_text(config, &parts)),
-        );
-        push(&mut out, "literal", "/".to_owned());
-        push(&mut out, "year", localize_text(&year_text(config, &parts)));
-        push_era(&mut out, config, era_text);
+        push_month_number(&mut out, config, &parts);
+        out.push("literal", "/");
+        push_year(&mut out, config, &parts);
+        push_era(&mut out, config, parts);
         return out;
     }
     if month_is_name {
         let name = calendar_month_name(config, &parts, &config.month);
         if date_written {
-            push(&mut out, "literal", " ".to_owned());
+            out.push("literal", " ");
         }
-        push(&mut out, "month", name);
+        out.push("month", &name);
         if has_day {
-            push(&mut out, "literal", " ".to_owned());
-            push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
+            out.push("literal", " ");
+            push_day(&mut out, config, &parts);
         }
         if has_year {
-            push(&mut out, "literal", ", ".to_owned());
-            push(&mut out, "year", localize_text(&year_text(config, &parts)));
+            out.push("literal", ", ");
+            push_year(&mut out, config, &parts);
         }
     } else {
         if has_month {
             if date_written {
-                push(&mut out, "literal", " ".to_owned());
+                out.push("literal", " ");
             }
-            push(
-                &mut out,
-                "month",
-                localize_text(&month_number_text(config, &parts)),
-            );
+            push_month_number(&mut out, config, &parts);
             date_written = true;
         }
         if has_day {
             if date_written {
-                push(&mut out, "literal", " ".to_owned());
+                out.push("literal", " ");
             }
-            push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
+            push_day(&mut out, config, &parts);
             date_written = true;
         }
         if has_year {
             if date_written {
-                push(&mut out, "literal", " ".to_owned());
+                out.push("literal", " ");
             }
-            push(&mut out, "year", localize_text(&year_text(config, &parts)));
+            push_year(&mut out, config, &parts);
         }
     }
-    push_era(&mut out, config, era_text);
+    push_era(&mut out, config, parts);
     out
 }
 
-fn format_time_parts(
-    config: &Config,
-    parts: DateParts,
-    include_zone: bool,
-) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    let localize_text = |text: &str| localize(text, &config.numbering_system);
+/// Writes the first digits of the milliseconds.
+/// The rest is cut off, as the time has not come to the next digit yet.
+fn push_fraction(out: &mut Parts, config: &Config, millis: usize) {
+    let width = config.fractional as usize;
+    let value = millis / 10usize.pow(3u32.saturating_sub(config.fractional));
+    push_number(out, config, "fractionalSecond", value, width);
+}
+
+fn format_time_parts(config: &Config, parts: DateParts, include_zone: bool) -> Parts {
+    let mut out = Parts::default();
     let decimal_sep = if matches!(config.numbering_system.as_str(), "arab" | "arabext") {
         "\u{66b}"
     } else {
         "."
-    };
-    let push = |out: &mut Vec<(String, String)>, kind: &str, text: String| {
-        out.push((kind.to_owned(), text));
     };
     let mut wrote = false;
     let time_style = config.time_style.as_str();
@@ -517,77 +475,53 @@ fn format_time_parts(
     if need_hour {
         let (h, marker) = hour_display(parts.hour, config);
         let two_digit = config.hour == "2-digit" || matches!(hour_cycle_of(config), "h23" | "h24");
-        let hour_text = if two_digit { pad2(h) } else { h.to_string() };
-        push(&mut out, "hour", localize_text(&hour_text));
+        push_number(&mut out, config, "hour", h, if two_digit { 2 } else { 1 });
         wrote = true;
         if need_minute {
-            push(&mut out, "literal", ":".to_owned());
-            push(&mut out, "minute", localize_text(&pad2(parts.minute)));
+            out.push("literal", ":");
+            push_number(&mut out, config, "minute", parts.minute, 2);
         }
         if need_second {
-            push(&mut out, "literal", ":".to_owned());
-            push(&mut out, "second", localize_text(&pad2(parts.second)));
+            out.push("literal", ":");
+            push_number(&mut out, config, "second", parts.second, 2);
         }
         if config.fractional > 0 {
-            push(&mut out, "literal", decimal_sep.to_owned());
-            let digits = format!("{:03}", parts.millis);
-            push(
-                &mut out,
-                "fractionalSecond",
-                localize_text(&digits[..config.fractional as usize]),
-            );
+            out.push("literal", decimal_sep);
+            push_fraction(&mut out, config, parts.millis);
         }
         if let Some(marker) = marker {
-            push(&mut out, "literal", " ".to_owned());
+            out.push("literal", " ");
             let value = if !config.day_period.is_empty() {
                 day_period(parts.hour, &config.day_period)
             } else {
                 marker
             };
-            push(&mut out, "dayPeriod", value.to_owned());
+            out.push("dayPeriod", value);
         } else if !config.day_period.is_empty() && time_style.is_empty() {
-            push(&mut out, "literal", " ".to_owned());
-            push(
-                &mut out,
-                "dayPeriod",
-                day_period(parts.hour, &config.day_period).to_owned(),
-            );
+            out.push("literal", " ");
+            out.push("dayPeriod", day_period(parts.hour, &config.day_period));
         }
     } else if !config.day_period.is_empty() && time_style.is_empty() {
-        push(
-            &mut out,
-            "dayPeriod",
-            day_period(parts.hour, &config.day_period).to_owned(),
-        );
+        out.push("dayPeriod", day_period(parts.hour, &config.day_period));
         wrote = true;
     } else if !config.minute.is_empty() {
         if need_second {
-            push(&mut out, "minute", localize_text(&pad2(parts.minute)));
-            push(&mut out, "literal", ":".to_owned());
-            push(&mut out, "second", localize_text(&pad2(parts.second)));
+            push_number(&mut out, config, "minute", parts.minute, 2);
+            out.push("literal", ":");
+            push_number(&mut out, config, "second", parts.second, 2);
             if config.fractional > 0 {
-                push(&mut out, "literal", decimal_sep.to_owned());
-                let digits = format!("{:03}", parts.millis);
-                push(
-                    &mut out,
-                    "fractionalSecond",
-                    localize_text(&digits[..config.fractional as usize]),
-                );
+                out.push("literal", decimal_sep);
+                push_fraction(&mut out, config, parts.millis);
             }
         } else {
-            push(&mut out, "minute", localize_text(&parts.minute.to_string()));
+            push_number(&mut out, config, "minute", parts.minute, 1);
         }
         wrote = true;
     } else if !config.second.is_empty() {
-        push(&mut out, "second", localize_text(&parts.second.to_string()));
+        push_number(&mut out, config, "second", parts.second, 1);
         wrote = true;
     } else if config.fractional > 0 {
-        let digits = format!("{:03}", parts.millis);
-        push(
-            &mut out,
-            "fractionalSecond",
-            localize_text(&digits[..config.fractional as usize]),
-        );
+        push_fraction(&mut out, config, parts.millis);
         wrote = true;
     }
     if include_zone
@@ -602,9 +536,9 @@ fn format_time_parts(
             time_zone_short(&config.time_zone)
         };
         if wrote {
-            push(&mut out, "literal", " ".to_owned());
+            out.push("literal", " ");
         }
-        push(&mut out, "timeZoneName", name);
+        out.push("timeZoneName", &name);
     }
     out
 }
@@ -666,39 +600,29 @@ fn time_zone_long(zone: &str) -> String {
     }
 }
 
-pub(super) fn assemble_parts(
-    config: &Config,
-    parts: DateParts,
-    include_zone: bool,
-) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    if !config.date_style.is_empty() || !config.time_style.is_empty() {
-        if !config.date_style.is_empty() {
-            out.extend(format_date_parts(config, parts));
-        }
-        if !config.time_style.is_empty() {
-            if !out.is_empty() {
-                out.push(("literal".to_owned(), ", ".to_owned()));
-            }
-            out.extend(format_time_parts(config, parts, include_zone));
-        }
-        return out;
-    }
-    let date_parts = format_date_parts(config, parts);
-    let time_parts = format_time_parts(config, parts, include_zone);
-    let has_date = !config.weekday.is_empty()
-        || !config.era.is_empty()
-        || !config.year.is_empty()
-        || !config.month.is_empty()
-        || !config.day.is_empty();
-    if has_date && !time_parts.is_empty() {
-        out.extend(date_parts);
-        out.push(("literal".to_owned(), ", ".to_owned()));
-        out.extend(time_parts);
-    } else if has_date {
-        out.extend(date_parts);
+pub(super) fn assemble_parts(config: &Config, parts: DateParts, include_zone: bool) -> Parts {
+    let styled = !config.date_style.is_empty() || !config.time_style.is_empty();
+    let has_date = if styled {
+        !config.date_style.is_empty()
     } else {
-        out.extend(time_parts);
+        !config.weekday.is_empty()
+            || !config.era.is_empty()
+            || !config.year.is_empty()
+            || !config.month.is_empty()
+            || !config.day.is_empty()
+    };
+    let has_time = !styled || !config.time_style.is_empty();
+    let mut out = if has_date {
+        format_date_parts(config, parts)
+    } else {
+        Parts::default()
+    };
+    if has_time {
+        let time = format_time_parts(config, parts, include_zone);
+        if has_date && !time.is_empty() {
+            out.push("literal", ", ");
+        }
+        out.append(&time);
     }
     out
 }

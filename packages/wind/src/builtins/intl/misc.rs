@@ -11,8 +11,8 @@ mod duration;
 mod list_format;
 mod locale_data;
 mod plural_data;
-pub(in crate::builtins::intl) mod plural_operands;
-pub(in crate::builtins::intl) mod plural_rules;
+mod plural_operands;
+mod plural_rules;
 mod relative_time_format;
 mod segmenter;
 
@@ -20,6 +20,8 @@ pub(super) use collator::install_collator;
 pub(super) use display_names::install_display_names;
 pub(super) use duration::{DURATION_UNITS, duration_fractional_text, duration_values};
 pub(super) use list_format::{install_list_format, list_parts};
+pub(super) use plural_data::Rules;
+pub(super) use plural_operands::PluralOptions;
 pub(super) use locale_data::{
     calendars_for_locale, canonicalize_grandfathered_variants, collations_for_locale,
     hour_cycles_for_locale, maximize_id, minimize_id, numbering_systems_for_locale,
