@@ -472,16 +472,10 @@ fn suppressed_error_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
         vm.root_temp(error);
         vm.root_temp(suppressed);
         vm.root_temp(message);
-        let existing = this.as_object().filter(|&id| {
-            vm.heap.kind_of(id) != ObjectKind::NativeFn && vm.global_object != Some(id)
-        });
-        let object = match existing {
-            Some(id) => id,
-            None => {
-                let proto = ctor_proto(vm, host, this, "SuppressedError")?;
-                fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class2, ShapeId::EMPTY, Some(proto))
-            }
-        };
+        let constructing = crate::builtins::number::is_construct_call(vm, this, suppressed_error_ctor);
+        let class = if constructing { this } else { Value::UNDEFINED };
+        let proto = ctor_proto(vm, host, class, "SuppressedError")?;
+        let object = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class2, ShapeId::EMPTY, Some(proto));
         let value = Value::from_object(object);
         vm.root_temp(value);
         crate::builtins::error::stack::capture(vm, object);
