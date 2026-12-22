@@ -14,9 +14,11 @@ use crate::host::HostHooks;
 use crate::value::{ObjectId, UpvalId, Value};
 
 use super::super::call_cold::BOUND_CHUNK_FLAG;
+use super::super::dispatch_cold::Pin;
+use super::super::frame::CallFrame;
 use super::super::property::is_callable;
-use super::super::Vm;
-use super::{CallSite, body_of, ensure_regs};
+use super::super::{CallOutcome, Vm, arguments};
+use super::{CallSite, body_of, call_ic, current_site, ensure_regs, fail_call, push_closure_fast};
 
 type Args = SmallVec<[Value; 8]>;
 
@@ -77,6 +79,62 @@ fn forwarded(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId,
     Some(enter(vm, target, site, count + argc))
 }
 
+/// Runs `target.apply(this, arguments)` for a function that keeps its arguments in registers.
+/// `list` is the register for the `arguments` object, and stays undefined until a call needs it.
+pub(crate) fn apply_arguments(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    pin: &mut Pin,
+    a: u8,
+    list: u8,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> CallOutcome {
+    let Some((site, frame)) = current_site(vm, a, 2, instr_pc, resume_pc) else {
+        return CallOutcome::Unhandled;
+    };
+    let base = site.caller_base;
+    let list = base + usize::from(list);
+    let mut argc = site.argc;
+    if let Some((target, site)) = forwarded_registers(vm, frame, site, list) {
+        argc = site.argc;
+        if push_closure_fast(vm, pin, target, base, a, argc, resume_pc).is_some() {
+            return CallOutcome::Pushed;
+        }
+    } else {
+        if vm.regs[list].is_undefined() {
+            vm.regs[list] = match arguments::create(vm, host, base, frame, 0) {
+                Ok(object) => object,
+                Err(error) => return fail_call(vm, instr_pc, error),
+            };
+        }
+        vm.regs[base + usize::from(a) + 3] = vm.regs[list];
+    }
+    call_ic(vm, host, a, argc, instr_pc, resume_pc)
+}
+
+/// Undoes the `apply` like `forwarded`, but without a list to copy from. `None` leaves the
+/// registers as they are, so that the call can still be made with an object.
+fn forwarded_registers(
+    vm: &mut Vm,
+    frame: CallFrame,
+    site: CallSite,
+    list: usize,
+) -> Option<(ObjectId, CallSite)> {
+    let window = site.caller_base + usize::from(site.a);
+    let callee = vm.regs[window].as_object()?;
+    if Some(callee) != vm.intrinsics.function_apply || !vm.regs[list].is_undefined() {
+        return None;
+    }
+    let target = target_of(vm, vm.regs[window + 1])?;
+    let argc = usize::from(frame.argc);
+    make_room(vm, site, argc)?;
+    let first = site.caller_base + 1;
+    vm.regs[window + 1] = vm.regs[window + 2];
+    vm.regs.copy_within(first..first + argc, window + 2);
+    Some(enter(vm, target, site, argc))
+}
+
 fn enter(vm: &mut Vm, target: ObjectId, site: CallSite, argc: usize) -> (ObjectId, CallSite) {
     let argc = argc as u8;
     vm.regs[site.caller_base + usize::from(site.a)] = Value::from_object(target);
@@ -97,9 +155,12 @@ fn make_room(vm: &mut Vm, site: CallSite, argc: usize) -> Option<()> {
 /// Leaves everything that throws to the function it was called through, for its message.
 fn target_of(vm: &Vm, value: Value) -> Option<ObjectId> {
     let id = value.as_object()?;
-    let header = vm.heap.header(id);
-    let class = header.kind == ObjectKind::Closure && header.flags & FLAG_CTOR != 0;
-    (!class && is_callable(vm, value)).then_some(id)
+    let (kind, _, flags) = vm.heap.callee_words(id);
+    let callable = match kind {
+        ObjectKind::Closure => flags & FLAG_CTOR == 0,
+        _ => is_callable(vm, value),
+    };
+    callable.then_some(id)
 }
 
 pub(super) struct BoundFunction {
