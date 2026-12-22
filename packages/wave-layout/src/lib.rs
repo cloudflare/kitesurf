@@ -2665,8 +2665,8 @@ mod tests {
             .ensure_rare()
             .replaced = Some(Box::new(ReplacedData::Image(ImageResourceState {
             src: String::new(),
-            natural_width: 20,
-            natural_height: 50,
+            natural_width: 20.0,
+            natural_height: 50.0,
             loaded: true,
             dims_only: false,
             request_id: 0,
@@ -2730,8 +2730,8 @@ mod tests {
                 .ensure_rare()
                 .replaced = Some(Box::new(ReplacedData::Image(ImageResourceState {
                 src: String::new(),
-                natural_width: 600,
-                natural_height: 300,
+                natural_width: 600.0,
+                natural_height: 300.0,
                 loaded: true,
                 dims_only: false,
                 request_id: 0,

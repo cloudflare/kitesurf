@@ -2021,8 +2021,15 @@ fn populate_replaced_metadata(
             true
         }
         Some(ReplacedData::Image(image)) => {
-            set_u32_dimensions(meta, image.natural_width, image.natural_height);
-            image.natural_width > 0 && image.natural_height > 0
+            let zoom = doc
+                .with_computed_style(node, |cv| cv.effective_zoom.value())
+                .unwrap_or(1.0);
+            set_natural_dimensions(
+                meta,
+                image.natural_width * zoom,
+                image.natural_height * zoom,
+            );
+            image.natural_width > 0.0 && image.natural_height > 0.0
         }
         Some(ReplacedData::Svg(snapshot)) => {
             meta.natural_width = snapshot.natural_width.or(meta.natural_width);
@@ -3095,8 +3102,8 @@ mod tests {
             .replaced = Some(Box::new(ReplacedData::Image(
             wave_dom::element::ImageResourceState {
                 src: String::new(),
-                natural_width: 20,
-                natural_height: 50,
+                natural_width: 20.0,
+                natural_height: 50.0,
                 loaded: true,
                 dims_only: false,
                 request_id: 0,
