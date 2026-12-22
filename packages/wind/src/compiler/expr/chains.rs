@@ -13,6 +13,51 @@ use crate::parser::ast::*;
 use super::{CHAIN_LOOP_THRESHOLD, binary_const_op};
 
 impl<'a> Compiler<'a> {
+    pub(super) fn conditional_chain_length(&self, root: ExprId) -> usize {
+        let mut count = 0;
+        let mut cur = root;
+        while count <= CHAIN_LOOP_THRESHOLD {
+            let ExprKind::Conditional { alternate, .. } = self.arena.expr(cur).kind else {
+                break;
+            };
+            count += 1;
+            cur = alternate;
+        }
+        count
+    }
+
+    pub(super) fn emit_conditional_chain(
+        &mut self,
+        dst: u8,
+        root: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mut nodes: Vec<(ExprId, ExprId, Span)> = Vec::new();
+        let mut cur = root;
+        while let ExprKind::Conditional {
+            test,
+            consequent,
+            alternate,
+        } = self.arena.expr(cur).kind
+        {
+            let node_span = self.arena.expr(cur).span;
+            nodes.push((test, consequent, node_span));
+            cur = alternate;
+        }
+        let end_label = self.new_label();
+        for (test, consequent, node_span) in nodes {
+            let else_label = self.new_label();
+            self.emit_branch_false(test, else_label, node_span)?;
+            self.compile_expr_to(consequent, dst)?;
+            self.emit_jmp_label(end_label, node_span);
+            self.bind_label(else_label);
+        }
+        self.compile_expr_to(cur, dst)?;
+        self.bind_label(end_label);
+        let _ = span;
+        Ok(())
+    }
+
     pub(super) fn binary_chain_length(&self, root: ExprId) -> usize {
         let mut count = 0;
         let mut cur = root;

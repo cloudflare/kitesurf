@@ -319,7 +319,13 @@ impl<'a> Compiler<'a> {
                 test,
                 consequent,
                 alternate,
-            } => self.emit_conditional(dst, *test, *consequent, *alternate, span),
+            } => {
+                if self.conditional_chain_length(expr) > CHAIN_LOOP_THRESHOLD {
+                    self.emit_conditional_chain(dst, expr, span)
+                } else {
+                    self.emit_conditional(dst, *test, *consequent, *alternate, span)
+                }
+            }
             ExprKind::Sequence { items } => self.emit_sequence(dst, *items, span),
             ExprKind::Member {
                 object,

@@ -56,9 +56,23 @@ fn stmt_terminates(arena: &AstArena, stmt: StmtId) -> bool {
             alternate,
             ..
         } => {
-            !alternate.is_none()
-                && stmt_terminates(arena, *consequent)
-                && stmt_terminates(arena, *alternate)
+            let mut consequent = *consequent;
+            let mut alternate = *alternate;
+            loop {
+                if alternate.is_none() || !stmt_terminates(arena, consequent) {
+                    return false;
+                }
+                let StmtKind::If {
+                    consequent: next_consequent,
+                    alternate: next_alternate,
+                    ..
+                } = arena.stmt(alternate).kind
+                else {
+                    return stmt_terminates(arena, alternate);
+                };
+                consequent = next_consequent;
+                alternate = next_alternate;
+            }
         }
         _ => false,
     }

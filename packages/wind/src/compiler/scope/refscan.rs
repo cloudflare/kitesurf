@@ -117,15 +117,7 @@ impl BodyScanner<'_> {
                     self.expr(d.init);
                 }
             }
-            StmtKind::If {
-                test,
-                consequent,
-                alternate,
-            } => {
-                self.expr(*test);
-                self.stmt(*consequent);
-                self.stmt(*alternate);
-            }
+            StmtKind::If { .. } => self.if_chain(id),
             StmtKind::For {
                 init,
                 test,
@@ -198,6 +190,34 @@ impl BodyScanner<'_> {
             | StmtKind::Break { .. }
             | StmtKind::Continue { .. }
             | StmtKind::Debugger => {}
+        }
+    }
+
+    fn if_chain(&mut self, first: StmtId) {
+        let arena = self.arena;
+        let mut cur = first;
+        loop {
+            let node = arena.stmt(cur);
+            if node.span.start >= self.max_pos {
+                return;
+            }
+            let (test, consequent, alternate) = match node.kind {
+                StmtKind::If {
+                    test,
+                    consequent,
+                    alternate,
+                } => (test, consequent, alternate),
+                _ => {
+                    self.stmt(cur);
+                    return;
+                }
+            };
+            self.expr(test);
+            self.stmt(consequent);
+            if alternate.is_none() {
+                return;
+            }
+            cur = alternate;
         }
     }
 

@@ -70,7 +70,7 @@ impl Parser<'_> {
         res
     }
 
-    fn parse_assignment_expression_inner(&mut self) -> Result<ExprId, JsError> {
+    fn try_parse_arrow_or_yield(&mut self) -> Result<Option<ExprId>, JsError> {
         let span = self.cur.span;
         let ident_candidate = matches!(self.cur.kind, TokenKind::Ident { .. }) && {
             let next_byte = self.lexer.bytes.get(span.end as usize).copied();
@@ -89,12 +89,28 @@ impl Parser<'_> {
         if (ident_candidate || self.at_punct(Punct::LParen))
             && let Some(arrow) = self.try_parse_arrow()?
         {
-            return Ok(arrow);
+            return Ok(Some(arrow));
         }
         if self.ctx.in_generator && self.at_contextual("yield") {
-            return self.parse_yield_expression();
+            return Ok(Some(self.parse_yield_expression()?));
         }
-        let left = self.parse_conditional_expression()?;
+        Ok(None)
+    }
+
+    fn parse_assignment_expression_inner(&mut self) -> Result<ExprId, JsError> {
+        if let Some(expr) = self.try_parse_arrow_or_yield()? {
+            return Ok(expr);
+        }
+        let left = self.parse_binary_expression(1, self.allow_in)?;
+        let left = if self.at_punct(Punct::Question) {
+            self.parse_conditional_chain(left)?
+        } else {
+            left
+        };
+        self.finish_assignment(left)
+    }
+
+    fn finish_assignment(&mut self, left: ExprId) -> Result<ExprId, JsError> {
         let Some(op) = self.assignment_op() else {
             return Ok(left);
         };
@@ -116,6 +132,49 @@ impl Parser<'_> {
             },
             Span::new(start, end),
         ))
+    }
+
+    fn parse_conditional_chain(&mut self, first_test: ExprId) -> Result<ExprId, JsError> {
+        let mut arms: Vec<(ExprId, ExprId)> = Vec::new();
+        let mut test = first_test;
+        loop {
+            self.bump()?;
+            let consequent = self.with_in_allowed(|p| p.parse_assignment_expression())?;
+            self.expect_punct(Punct::Colon)?;
+            arms.push((test, consequent));
+            if let Some(expr) = self.try_parse_arrow_or_yield()? {
+                let alternate = self.finish_assignment(expr)?;
+                return Ok(self.build_conditional_chain(arms, alternate));
+            }
+            let next_test = self.parse_binary_expression(1, self.allow_in)?;
+            if self.at_punct(Punct::Question) {
+                test = next_test;
+                continue;
+            }
+            let alternate = self.finish_assignment(next_test)?;
+            return Ok(self.build_conditional_chain(arms, alternate));
+        }
+    }
+
+    fn build_conditional_chain(
+        &mut self,
+        arms: Vec<(ExprId, ExprId)>,
+        alternate: ExprId,
+    ) -> ExprId {
+        let mut acc = alternate;
+        for (test, consequent) in arms.into_iter().rev() {
+            let start = self.arena.expr(test).span.start;
+            let end = self.arena.expr(acc).span.end;
+            acc = self.arena.push_expr(
+                ExprKind::Conditional {
+                    test,
+                    consequent,
+                    alternate: acc,
+                },
+                Span::new(start, end),
+            );
+        }
+        acc
     }
 
     fn parse_yield_expression(&mut self) -> Result<ExprId, JsError> {
@@ -140,27 +199,6 @@ impl Parser<'_> {
         Ok(self
             .arena
             .push_expr(ExprKind::Yield { arg, delegate }, Span::new(start, end)))
-    }
-
-    fn parse_conditional_expression(&mut self) -> Result<ExprId, JsError> {
-        let test = self.parse_binary_expression(1, self.allow_in)?;
-        if !self.at_punct(Punct::Question) {
-            return Ok(test);
-        }
-        let start = self.arena.expr(test).span.start;
-        self.bump()?;
-        let consequent = self.with_in_allowed(|p| p.parse_assignment_expression())?;
-        self.expect_punct(Punct::Colon)?;
-        let alternate = self.parse_assignment_expression()?;
-        let end = self.arena.expr(alternate).span.end;
-        Ok(self.arena.push_expr(
-            ExprKind::Conditional {
-                test,
-                consequent,
-                alternate,
-            },
-            Span::new(start, end),
-        ))
     }
 
     pub(crate) fn parse_binary_expression(

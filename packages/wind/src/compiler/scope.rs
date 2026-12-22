@@ -516,8 +516,25 @@ impl AnnexBWalker<'_> {
                 alternate,
                 ..
             } => {
-                self.walk_if_branch(*consequent, ancestors);
-                self.walk_if_branch(*alternate, ancestors);
+                let mut branch = *consequent;
+                let mut next = *alternate;
+                loop {
+                    self.walk_if_branch(branch, ancestors);
+                    if next.is_none() {
+                        break;
+                    }
+                    let StmtKind::If {
+                        consequent: next_branch,
+                        alternate: next_alternate,
+                        ..
+                    } = arena.stmt(next).kind
+                    else {
+                        self.walk_if_branch(next, ancestors);
+                        break;
+                    };
+                    branch = next_branch;
+                    next = next_alternate;
+                }
             }
             StmtKind::For { init, body, .. } => {
                 let base = ancestors.len();

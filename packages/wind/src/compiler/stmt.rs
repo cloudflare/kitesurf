@@ -85,9 +85,23 @@ fn stmt_terminates(a: &AstArena, s: StmtId) -> bool {
             alternate,
             ..
         } => {
-            !alternate.is_none()
-                && stmt_terminates(a, *consequent)
-                && stmt_terminates(a, *alternate)
+            let mut consequent = *consequent;
+            let mut alternate = *alternate;
+            loop {
+                if alternate.is_none() || !stmt_terminates(a, consequent) {
+                    return false;
+                }
+                let StmtKind::If {
+                    consequent: next_consequent,
+                    alternate: next_alternate,
+                    ..
+                } = a.stmt(alternate).kind
+                else {
+                    return stmt_terminates(a, alternate);
+                };
+                consequent = next_consequent;
+                alternate = next_alternate;
+            }
         }
         _ => false,
     }
@@ -445,21 +459,53 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
-        let else_label = self.new_label();
-        let end_label = self.new_label();
-        self.emit_branch_false(test, else_label, span)?;
-        self.compile_if_branch(consequent, span, ctx)?;
-        if alternate.is_none() {
+        let mut test = test;
+        let mut consequent = consequent;
+        let mut alternate = alternate;
+        let mut span = span;
+        let mut pending_ends: Vec<usize> = Vec::new();
+        loop {
+            let else_label = self.new_label();
+            let end_label = self.new_label();
+            self.emit_branch_false(test, else_label, span)?;
+            self.compile_if_branch(consequent, span, ctx)?;
+            if alternate.is_none() {
+                self.bind_label(else_label);
+                for pending in pending_ends.into_iter().rev() {
+                    self.bind_label(pending);
+                }
+                return Ok(());
+            }
+            if !stmt_terminates(self.arena, consequent) {
+                self.emit_jmp_label(end_label, span);
+            }
             self.bind_label(else_label);
-            return Ok(());
+            let StmtKind::If {
+                test: next_test,
+                consequent: next_consequent,
+                alternate: next_alternate,
+            } = self.arena.stmt(alternate).kind
+            else {
+                self.compile_if_branch(alternate, span, ctx)?;
+                self.bind_label(end_label);
+                for pending in pending_ends.into_iter().rev() {
+                    self.bind_label(pending);
+                }
+                return Ok(());
+            };
+            let inner_span = self.arena.stmt(alternate).span;
+            let inner_kind = StmtKind::If {
+                test: next_test,
+                consequent: next_consequent,
+                alternate: next_alternate,
+            };
+            self.reset_completion(ctx, &inner_kind, inner_span);
+            pending_ends.push(end_label);
+            span = inner_span;
+            test = next_test;
+            consequent = next_consequent;
+            alternate = next_alternate;
         }
-        if !stmt_terminates(self.arena, consequent) {
-            self.emit_jmp_label(end_label, span);
-        }
-        self.bind_label(else_label);
-        self.compile_if_branch(alternate, span, ctx)?;
-        self.bind_label(end_label);
-        Ok(())
     }
 
     fn compile_if_branch(&mut self, stmt: StmtId, span: Span, ctx: &mut Ctx) -> R {

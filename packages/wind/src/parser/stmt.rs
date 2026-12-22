@@ -312,29 +312,45 @@ impl Parser<'_> {
     }
 
     fn parse_if_statement(&mut self) -> Result<StmtId, JsError> {
-        let start = self.expect_kw(Kw::If)?.start;
-        self.expect_punct(Punct::LParen)?;
-        let test = self.parse_expression()?;
-        self.expect_punct(Punct::RParen)?;
-        let consequent = self.parse_statement_pos(StmtPos::IF_CLAUSE)?;
-        let alternate = if self.eat_kw(Kw::Else)? {
-            self.parse_statement_pos(StmtPos::IF_CLAUSE)?
-        } else {
-            StmtId::NONE
-        };
-        let end = if alternate.is_none() {
-            self.arena.stmt(consequent).span.end
-        } else {
-            self.arena.stmt(alternate).span.end
-        };
-        Ok(self.arena.push_stmt(
-            StmtKind::If {
-                test,
-                consequent,
-                alternate,
-            },
-            Span::new(start, end),
-        ))
+        let mut start = self.expect_kw(Kw::If)?.start;
+        let mut chain: Vec<(u32, ExprId, StmtId)> = Vec::new();
+        loop {
+            self.expect_punct(Punct::LParen)?;
+            let test = self.parse_expression()?;
+            self.expect_punct(Punct::RParen)?;
+            let consequent = self.parse_statement_pos(StmtPos::IF_CLAUSE)?;
+            chain.push((start, test, consequent));
+            if self.at_kw(Kw::Else) {
+                self.bump()?;
+                if self.at_kw(Kw::If) {
+                    start = self.bump()?.start;
+                    continue;
+                }
+                let alternate = self.parse_statement_pos(StmtPos::IF_CLAUSE)?;
+                return Ok(self.build_if_chain(chain, alternate));
+            }
+            return Ok(self.build_if_chain(chain, StmtId::NONE));
+        }
+    }
+
+    fn build_if_chain(&mut self, chain: Vec<(u32, ExprId, StmtId)>, alternate: StmtId) -> StmtId {
+        let mut acc = alternate;
+        for (start, test, consequent) in chain.into_iter().rev() {
+            let end = if acc.is_none() {
+                self.arena.stmt(consequent).span.end
+            } else {
+                self.arena.stmt(acc).span.end
+            };
+            acc = self.arena.push_stmt(
+                StmtKind::If {
+                    test,
+                    consequent,
+                    alternate: acc,
+                },
+                Span::new(start, end),
+            );
+        }
+        acc
     }
 
     fn parse_while_statement(&mut self) -> Result<StmtId, JsError> {

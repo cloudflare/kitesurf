@@ -188,9 +188,24 @@ fn collect_var_stmt(arena: &AstArena, stmt: StmtId, out: &mut SmallVec<[Atom; 8]
             alternate,
             ..
         } => {
-            collect_var_stmt(arena, *consequent, out);
-            if !alternate.is_none() {
-                collect_var_stmt(arena, *alternate, out);
+            let mut consequent = *consequent;
+            let mut alternate = *alternate;
+            loop {
+                collect_var_stmt(arena, consequent, out);
+                if alternate.is_none() {
+                    break;
+                }
+                let StmtKind::If {
+                    consequent: next_consequent,
+                    alternate: next_alternate,
+                    ..
+                } = arena.stmt(alternate).kind
+                else {
+                    collect_var_stmt(arena, alternate, out);
+                    break;
+                };
+                consequent = next_consequent;
+                alternate = next_alternate;
             }
         }
         StmtKind::For { init, body, .. } => {
@@ -393,12 +408,27 @@ impl Validator<'_> {
                 consequent,
                 alternate,
             } => {
-                self.visit_expr(*test, false)?;
-                self.visit_stmt(*consequent)?;
-                if !alternate.is_none() {
-                    self.visit_stmt(*alternate)?;
+                let mut test = *test;
+                let mut consequent = *consequent;
+                let mut alternate = *alternate;
+                loop {
+                    self.visit_expr(test, false)?;
+                    self.visit_stmt(consequent)?;
+                    if alternate.is_none() {
+                        return Ok(());
+                    }
+                    let StmtKind::If {
+                        test: next_test,
+                        consequent: next_consequent,
+                        alternate: next_alternate,
+                    } = self.arena.stmt(alternate).kind
+                    else {
+                        return self.visit_stmt(alternate);
+                    };
+                    test = next_test;
+                    consequent = next_consequent;
+                    alternate = next_alternate;
                 }
-                Ok(())
             }
             StmtKind::For {
                 init,

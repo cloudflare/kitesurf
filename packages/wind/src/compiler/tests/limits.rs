@@ -537,6 +537,100 @@ fn short_chains_and_private_in_keep_their_paths() {
 }
 
 #[test]
+fn deep_conditional_and_else_if_chains_compile_and_run() {
+    for count in [560usize, 30_000] {
+        let conditional = format!("{}7", "0?0:".repeat(count));
+        assert_eq!(run_deep_source(conditional), "7");
+        let mut else_if = String::from("let r=''; if(0)r='a';");
+        for _ in 0..count {
+            else_if.push_str("else if(0)r='b';");
+        }
+        else_if.push_str("else r='z'; r");
+        assert_eq!(run_deep_source(else_if), "z");
+    }
+}
+
+#[test]
+fn conditional_associativity_and_dangling_else_are_unchanged() {
+    assert_eq!(crate::eval_fresh("0?0:0?0:7").expect("chain"), "7");
+    assert_eq!(
+        crate::eval_fresh("true?1:false?2:3").expect("true arm"),
+        "1"
+    );
+    assert_eq!(
+        crate::eval_fresh("false?1:true?2:3").expect("right assoc"),
+        "2"
+    );
+    assert_eq!(
+        crate::eval_fresh("let x=0; if(true) if(false) x=1; else x=2; x").expect("dangling"),
+        "2"
+    );
+    assert_eq!(
+        crate::eval_fresh("let r=''; if(0)r='a'; else if(0)r='b'; else r='z'; r").expect("else if"),
+        "z"
+    );
+    assert_eq!(
+        crate::eval_fresh("lbl: { if (1) break lbl; } 4").expect("label"),
+        "4"
+    );
+    assert_eq!(
+        crate::eval_fresh("if (0) 'a'; else if (0) 'b'; else 'z'").expect("completion"),
+        "z"
+    );
+}
+
+#[test]
+fn conditional_parse_errors_and_assignment_alternate_are_unchanged() {
+    let error = crate::eval_fresh("a?b:c?").expect_err("incomplete conditional");
+    assert_eq!(error.kind, ErrorKind::SyntaxError);
+    assert_eq!(
+        crate::eval_fresh("let a=false,b=1,c=0,d=5; let r=a?b:c=d; r+','+c")
+            .expect("assign alternate"),
+        "5,5"
+    );
+    let (chunks, _, id) = super::compile_source("a?b:c").expect("compile");
+    let body = chunks
+        .get(id)
+        .and_then(|chunk| chunk.as_resident())
+        .expect("root");
+    let jumps = body
+        .code
+        .iter()
+        .filter(|&&word| crate::compiler::bytecode::decode_op(word) == Opcode::JmpIfFalse)
+        .count();
+    assert_eq!(jumps, 1, "code={:?}", body.code);
+}
+
+#[test]
+fn long_conditional_chains_keep_order_and_skip_dead_arms() {
+    for count in [40usize, 5000] {
+        let mid = count / 2;
+        let mut chain = String::new();
+        for i in 0..count {
+            chain.push_str(&format!("t({i})?v({i}):"));
+        }
+        chain.push_str("42");
+        let source = format!(
+            "let log=[]; function t(i){{log.push('t'+i); return i==={mid};}} \
+             function v(i){{log.push('v'+i); return i;}} let r={chain}; \
+             r+':'+log.join(',')"
+        );
+        let mut expected_log: Vec<String> = (0..=mid).map(|i| format!("t{i}")).collect();
+        expected_log.push(format!("v{mid}"));
+        assert_eq!(
+            run_deep_source(source),
+            format!("{mid}:{}", expected_log.join(","))
+        );
+        let dead = format!(
+            "let o={{get bad(){{throw new Error('bad');}}}}; \
+             let r=1?7:{}o.bad; r",
+            "o.bad?1:".repeat(count - 1)
+        );
+        assert_eq!(run_deep_source(dead), "7");
+    }
+}
+
+#[test]
 fn impossible_24_bit_jump_reports_the_existing_error() {
     with_test_ctx(|compiler| {
         let f = compiler.ctx_mut();
