@@ -21,3 +21,15 @@ fn typeof_results_survive_collections() {
                 && first === 'undefined,object,boolean,number,number,string,symbol,bigint,object,object,function,function,function' })()",
     );
 }
+
+#[test]
+fn own_property_checks_accept_every_kind_of_key() {
+    check(
+        "(() => { const o = { a: 1, 'é': 2, '取': 3, 7: 4, '07': 5, ab: 6, [Symbol.iterator]: 7 };
+            const rope = (x, y) => x + y, cut = 'xaby'.slice(1, 3);
+            const own = ['a', 'é', '取', '7', 7, '07', rope('a', 'b'), cut, Symbol.iterator, { toString: () => 'a' }];
+            const missing = ['b', 'É', 'Ã©', '8', 8, '007', '-7', rope('b', 'a'), Symbol.asyncIterator, 'toString', null];
+            return own.every((k) => o.hasOwnProperty(k) && Object.hasOwn(o, k))
+                && !missing.some((k) => o.hasOwnProperty(k) || Object.hasOwn(o, k)) })()",
+    );
+}

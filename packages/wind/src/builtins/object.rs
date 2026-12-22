@@ -134,7 +134,10 @@ pub(crate) fn install_stdlib_tags(vm: &mut Vm, host: Host<'_>) {
 /// Converts a property key with ToPropertyKey, preserving Symbol results.
 pub(crate) fn property_key_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> R<Atom> {
     if let Some(symbol) = key.as_symbol() { return Ok(Atom::from_symbol(symbol)); }
-    if let Some(id) = key.as_string() { let text = vm.heap.strings.to_rust_string_lossy(id); return Ok(vm.atoms.intern(&text)); }
+    if let Some(id) = key.as_string() {
+        if let Some(text) = vm.heap.strings.ascii_text(id) { return Ok(vm.atoms.intern(text)); }
+        let text = vm.heap.strings.to_rust_string_lossy(id); return Ok(vm.atoms.intern(&text));
+    }
     let primitive = if key.is_object() { key_primitive(vm, host, key)? } else { key };
     if let Some(symbol) = primitive.as_symbol() { return Ok(Atom::from_symbol(symbol)); }
     let text = crate::builtins::to_text(vm, host, primitive)?;
@@ -150,8 +153,8 @@ pub(crate) fn key_kind(vm: &mut Vm, host: Host<'_>, key: Value) -> R<KeyKind> {
     }
     let atom = property_key_atom(vm, host, key)?;
     if atom.is_symbol() { return Ok(KeyKind::Atom(atom)); }
-    let text = vm.atoms.resolve(atom).unwrap_or("").to_owned();
-    Ok(match parse_index_string(&text) { Some(index) => KeyKind::Index(index), None => KeyKind::Atom(atom) })
+    let index = vm.atoms.resolve(atom).and_then(parse_index_string);
+    Ok(index.map_or(KeyKind::Atom(atom), KeyKind::Index))
 }
 /// Converts a canonical key back to its JavaScript value form.
 pub(crate) fn key_value(vm: &mut Vm, key: KeyKind) -> Value {
