@@ -52,3 +52,53 @@ fn inherited_setter_and_readonly_prototype_properties() {
         ),
     ]);
 }
+
+#[test]
+fn array_length_assignment_converts_and_stops_at_nonconfigurable_indices() {
+    eval_cases(&[
+        (
+            "(function(){var c=0;[].length={valueOf:function(){c++;return 1}};return c})()",
+            "2",
+        ),
+        (
+            "(function(){var c=0;[].length={toString:function(){c++;return 1},valueOf:null};return c})()",
+            "2",
+        ),
+        (
+            "(function(){try{[].length={valueOf:{},toString:{}};return 'none'}catch(e){return e.name}})()",
+            "TypeError",
+        ),
+        (
+            "(function(){var e;try{[].length={valueOf:function(){throw 'error'}}}catch(x){e=x}return e})()",
+            "error",
+        ),
+        (
+            "(function(){var array=[1,2,3],hints=[];var length={};length[Symbol.toPrimitive]=function(h){hints.push(h);Object.defineProperty(array,'length',{writable:false});return 0};try{(function(){'use strict';array.length=length})();return 'none'}catch(e){return e.name+'|'+hints.join(',')+'|'+array.length}})()",
+            "TypeError|number,number|3",
+        ),
+        (
+            "(function(){var array=[1,2,3],hints=[];var length={};length[Symbol.toPrimitive]=function(h){hints.push(h);if(hints.length===2)Object.defineProperty(array,'length',{writable:false});return 0};var r=Reflect.set(array,'length',length);return r+'|'+hints.join(',')+'|'+array.length})()",
+            "false|number,number|3",
+        ),
+        (
+            "(function(){var a=[];a[987654321]=1;a.length=8;return [987654321 in a,String(a[987654321]),a.length,Object.keys(a).length].join('|')})()",
+            "false|undefined|8|0",
+        ),
+        (
+            "(function(){var a=[0,,2,,,5];Object.defineProperty(a,27182818,{value:1,writable:false,configurable:false});Object.defineProperty(a,8675309,{value:2,writable:true,configurable:true});a.length=1;return [a.length,27182818 in a,8675309 in a,0 in a,2 in a].join('|')})()",
+            "27182819|true|true|true|true",
+        ),
+        (
+            "(function(){var a=[1,2,3];a.length=2;return [a.length,a.join(','),2 in a].join('|')})()",
+            "2|1,2|false",
+        ),
+        (
+            "(function(){var a=[];a.length=3;return [a.length,Object.keys(a).length,0 in a].join('|')})()",
+            "3|0|false",
+        ),
+        (
+            "(function(){var a=[1];Object.defineProperty(a,'length',{writable:false});try{(function(){'use strict';a.length=1})();return 'none'}catch(e){return e.name+'|'+Reflect.set(a,'length',1)}})()",
+            "TypeError|false",
+        ),
+    ]);
+}
