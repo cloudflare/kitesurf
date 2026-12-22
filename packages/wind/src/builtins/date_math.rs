@@ -858,6 +858,9 @@ fn legacy_result(fields: LegacyFields, local_offset_ms: i32) -> Option<f64> {
     if hour > 24 || minute > 59 || second > 59 {
         return None;
     }
+    if hour == 24 && (minute != 0 || second != 0 || millis != 0) {
+        return None;
+    }
     let year = normalize_year(fields.year.unwrap_or(2001));
     let month = fields.month.unwrap_or(1);
     let day = fields.day.unwrap_or(1);
@@ -987,5 +990,10 @@ mod tests {
             assert!(parse_date(input).is_nan(), "{input} should be invalid");
         }
         assert_eq!(parse_date("99/1/1"), 915_148_800_000.0); assert_eq!(parse_date("1/1/99"), 915_148_800_000.0);
+    }
+    #[test]
+    fn hour_24_needs_zero_subfields() {
+        assert_eq!(parse_date("2000-01-01T24:00:00Z"), 946_771_200_000.0); assert_eq!(parse_date("Jan 1 2000 24:00:00"), 946_771_200_000.0);
+        assert!(parse_date("2000-01-01T24:00:01Z").is_nan()); assert!(parse_date("2000-01-01T24:00:00.001Z").is_nan()); assert!(parse_date("Jan 1 2000 24:01").is_nan());
     }
 }
