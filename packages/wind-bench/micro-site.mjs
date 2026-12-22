@@ -32,6 +32,7 @@ const times = (count, make) => Array.from({ length: count }, (_, i) => make(i)).
 
 /** @type {Record<string, (count: number, other?: number) => string>} */
 export const html = {
+  /** @returns {string} */
   article(count, seed = 1) {
     const r = random(seed);
     return times(
@@ -44,6 +45,7 @@ export const html = {
 </article>`,
     );
   },
+  /** @returns {string} */
   cards(count, seed = 2) {
     const r = random(seed);
     return `<div class="grid">${times(
@@ -54,11 +56,13 @@ export const html = {
 aria-label="${r.words(2)}">${r.words(2)}</button></div></div></div>`,
     )}</div>`;
   },
+  /** @returns {string} */
   table(rows, columns = 8) {
     const r = random(3);
     const cells = (tag) => times(columns, () => `<${tag}>${r.words(2)}</${tag}>`);
     return `<table><thead><tr>${cells("th")}</tr></thead><tbody>${times(rows, () => `<tr>${cells("td")}</tr>`)}</tbody></table>`;
   },
+  /** @returns {string} */
   form(count) {
     const r = random(4);
     return `<form action="/send" method="post">${times(
@@ -70,12 +74,14 @@ aria-label="${r.words(2)}">${r.words(2)}</button></div></div></div>`,
 <textarea name="t${i}" rows="2">${r.words(8)}</textarea><button>${r.words(1)}</button></fieldset>`,
     )}</form>`;
   },
+  /** @returns {string} */
   menu(depth, width) {
     const r = random(5);
     const level = (left) =>
       `<ul>${times(width, () => `<li><a href="/${r.words(1)}">${r.words(2)}</a>${left ? level(left - 1) : ""}</li>`)}</ul>`;
     return `<nav>${level(depth)}</nav>`;
   },
+  /** @returns {string} */
   messy(count) {
     const r = random(6);
     return times(
@@ -85,6 +91,7 @@ aria-label="${r.words(2)}">${r.words(2)}</button></div></div></div>`,
 <li>${r.words(2)}<li>${r.words(2)}<br/><noscript><img src="/t.gif?${i}"></noscript><svg width="9" height="9"><path d="M0 0h9v9z"/></svg>`,
     );
   },
+  /** @returns {string} */
   scripts(count) {
     const text =
       "Привет мир новости сегодня|新聞の見出しと天気予報です|أخبار العالم اليوم والطقس|오늘의 뉴스와 날씨|हिन्दी में आज के समाचार|ข่าววันนี้และอากาศ|🙂🎉👍🏽👨‍👩‍👧|Ελληνικά νέα σήμερα|חדשות היום".split(
@@ -95,6 +102,7 @@ aria-label="${r.words(2)}">${r.words(2)}</button></div></div></div>`,
       (i) => `<p lang="xx">${text[i % text.length]} ${i} ${text[(i + 3) % text.length]}</p>`,
     );
   },
+  /** @returns {string} */
   icons(count) {
     return times(
       count,
@@ -114,6 +122,7 @@ a{color:#06c;text-decoration:none}.grid{display:grid;grid-template-columns:repea
 .row{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap}.media{height:80px;position:relative}
 .badge{position:absolute;top:4px;right:4px;padding:2px 6px}.tags{display:flex;list-style:none;padding:0}
 .tags li{margin-right:8px}.post{max-width:720px;margin:0 auto 24px}.title:hover a{color:red}`,
+  /** @returns {string} */
   utilities(count) {
     const r = random(7);
     const make = [
