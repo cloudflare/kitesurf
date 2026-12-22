@@ -331,34 +331,96 @@ fn lazy_policy_threshold_immediate_and_force() {
     }
 }
 
-#[test]
-fn lazy_snapshots_share_across_siblings_and_omit_globals() {
-    let mut source = String::from("let y = 1;");
-    for i in 0..1000 {
-        source.push_str(&format!("function f{i}() {{ return y + {i} }}"));
-    }
-    let compiled = compile_lazy(&source, force());
-    let mut ptrs = rustc_hash::FxHashSet::default();
-    for entry in compiled.store.entries.iter().flatten() {
-        if let Some(snapshot) = &entry.span.context.compiler {
-            ptrs.insert(Arc::as_ptr(snapshot) as usize);
-        }
-    }
-    assert!(ptrs.len() <= 4, "unique snapshots {}", ptrs.len());
+fn snapshot_bytes_of(source: &str) -> u64 {
+    compile_lazy(source, force())
+        .store
+        .mem_stats()
+        .snapshot_bytes
+}
 
-    let mut globals = String::new();
-    for i in 0..100 {
-        globals.push_str(&format!("var v{i} = {i};"));
+#[test]
+fn snapshots_hold_only_the_names_a_function_mentions() {
+    let siblings = |count: usize| -> String {
+        let body =
+            (0..count).map(|i| format!("const a{i} = {i}; function f{i}() {{ return a{i} }}"));
+        format!("function all() {{ {} }}", body.collect::<String>())
+    };
+    let blocks = |count: usize| -> String {
+        (0..count)
+            .map(|i| format!("{{ const a{i} = {i}; function f{i}() {{ return a{i} }} }}"))
+            .collect()
+    };
+    let nested = |count: usize| -> u64 {
+        let mut compiled = compile_lazy(&siblings(count), force());
+        let entry = compiled.store.entries[0].clone().expect("entry");
+        let source = compiled.store.script_source(entry.script).expect("source");
+        compile_lazy_entry(
+            &mut compiled.store,
+            &entry,
+            &source,
+            &mut compiled.heap,
+            &mut compiled.atoms,
+            &mut compiled.chunks,
+        )
+        .expect("compile");
+        compiled.store.mem_stats().snapshot_bytes
+    };
+    for (small, large) in [
+        (
+            snapshot_bytes_of(&blocks(100)),
+            snapshot_bytes_of(&blocks(400)),
+        ),
+        (nested(50), nested(200)),
+    ] {
+        assert!(small > 0 && large < small * 5, "{small} -> {large}");
     }
-    globals.push_str("function f() { return 1 }");
-    let compiled = compile_lazy(&globals, force());
-    let stats = compiled.store.mem_stats();
-    let limit = 4 * std::mem::size_of::<LazyCompilerSnapshot>() as u64 + 256;
-    assert!(
-        stats.snapshot_bytes < limit,
-        "snapshot bytes {}",
-        stats.snapshot_bytes
+}
+
+#[test]
+fn a_failed_compilation_leaves_nothing_behind() {
+    let params: String = (0..300).map(|i| format!("p{i},")).collect();
+    let source = format!(
+        "function bad() {{ function good() {{ return 1 }} return {{ m({params} q = 1) {{}} }} }}
+         let seen = 0; function call() {{ try {{ bad() }} catch (error) {{ seen++ }} }}"
     );
+    let mut realm = crate::realm::Realm::with_options(crate::realm::RealmOptions {
+        lazy: force(),
+        ..Default::default()
+    })
+    .expect("realm");
+    let mut run = |source: &str| {
+        let value = realm
+            .eval_value(source, &mut crate::DefaultHost)
+            .expect(source);
+        (
+            value.as_i32(),
+            realm.vm.chunks.len(),
+            realm.vm.lazy_store.mem_stats().live_entries,
+        )
+    };
+    run(&source);
+    let (seen, chunks, entries) = run("call(); seen");
+    assert_eq!(seen, Some(1));
+    let (seen, more_chunks, more_entries) = run("for (let i = 0; i < 50; i++) call(); seen");
+    assert_eq!(seen, Some(51));
+    assert!(more_chunks <= chunks + 2, "{chunks} -> {more_chunks}");
+    assert_eq!(more_entries, entries);
+}
+
+#[test]
+fn eval_in_parentheses_sees_the_variables_around_it() {
+    for call in ["(eval)", "((eval))"] {
+        let source = format!(
+            "function outer(x) {{ function f() {{ return {call}('x') + {call}('arguments.length') }} return f(1, 2) }} String(outer(5))"
+        );
+        let mut engine = crate::Engine::with_options(crate::realm::RealmOptions {
+            lazy: force(),
+            ..Default::default()
+        })
+        .expect("engine");
+        assert_eq!(engine.eval_script(&source).expect(&source), "7");
+        assert_eq!(crate::eval_fresh(&source).expect(&source), "7");
+    }
 }
 
 #[test]

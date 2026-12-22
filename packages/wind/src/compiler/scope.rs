@@ -107,9 +107,9 @@ pub(crate) struct ScopeSnapshot {
 }
 
 impl ScopeFrame {
-    pub(crate) fn snapshot(&self) -> ScopeSnapshot {
+    pub(crate) fn snapshot(&self, names: &[Atom]) -> ScopeSnapshot {
         ScopeSnapshot {
-            bindings: self.bindings.to_vec(),
+            bindings: names.iter().filter_map(|&name| self.find(name)).collect(),
             start_reg: self.start_reg,
             wide_start: self.wide_start,
             simple_catch: self.simple_catch,
@@ -763,7 +763,6 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         let idx = ctx.upvalues.len() as u16;
         ctx.upvalues.push(desc);
         ctx.upvalue_cache.insert(binding_id, idx);
-        ctx.lazy_version = ctx.lazy_version.wrapping_add(1);
         Ok(idx)
     }
 

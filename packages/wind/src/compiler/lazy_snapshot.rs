@@ -9,10 +9,16 @@
 use crate::atom::Atom;
 use crate::compiler::emit::{Compiler, FuncCtx};
 use crate::compiler::lazy::{LazyCompilerSnapshot, LazyParentSnapshot};
-use crate::compiler::scope::{BindingKind, ScopeFrame, UpvalueCache};
+use crate::compiler::scope::{BindingKind, ScopeFrame};
 
 impl<'a> Compiler<'a> {
-    pub(crate) fn capture_lazy_snapshot(&mut self, parent: usize) -> LazyCompilerSnapshot {
+    /// Saves what a function that mentions only `refs` can see of the functions around it. A copy
+    /// of all their names for each function would grow with the square of the script.
+    pub(crate) fn capture_lazy_snapshot(
+        &mut self,
+        parent: usize,
+        refs: &[Atom],
+    ) -> LazyCompilerSnapshot {
         let mut indices: Vec<usize> = Vec::new();
         let mut cursor = Some(parent);
         while let Some(index) = cursor {
@@ -32,7 +38,7 @@ impl<'a> Compiler<'a> {
         for (new_index, ctx) in chain.iter().rev().enumerate() {
             let mut scopes = Vec::with_capacity(ctx.scopes.len());
             for frame in &ctx.scopes {
-                let mut snapshot = frame.snapshot();
+                let mut snapshot = frame.snapshot(refs);
                 snapshot.bindings.retain(|binding| {
                     !binding.global
                         || matches!(
@@ -50,15 +56,17 @@ impl<'a> Compiler<'a> {
                 }
                 scopes.push(snapshot);
             }
+            let regs = scopes.iter().flat_map(|scope| &scope.bindings);
+            let const_regs = regs
+                .filter_map(|binding| Some((binding.reg, *ctx.const_regs.get(&binding.reg)?)))
+                .collect();
             parents.push(LazyParentSnapshot {
                 strict: ctx.strict,
                 class_init: ctx.class_init,
                 scopes,
                 dynamic_scopes: ctx.dynamic_scopes.to_vec(),
-                upvalues: ctx.upvalues.clone(),
-                upvalue_cache: ctx.upvalue_cache.pairs(),
                 eval: ctx.eval.clone(),
-                const_regs: ctx.const_regs.clone(),
+                const_regs,
                 const_scan_done: ctx.const_scan_done,
                 func_scope: ctx.func_scope,
                 checks_uninitialized_this: ctx.checks_uninitialized_this,
@@ -69,7 +77,11 @@ impl<'a> Compiler<'a> {
         LazyCompilerSnapshot {
             parents,
             private_scopes: self.private_scopes.clone(),
-            const_atoms: self.const_atoms.clone(),
+            const_atoms: refs
+                .iter()
+                .copied()
+                .filter(|atom| self.const_atoms.contains(atom))
+                .collect(),
             next_binding_id: self.next_binding_id,
         }
     }
@@ -105,8 +117,6 @@ impl<'a> Compiler<'a> {
                 })
                 .collect();
             ctx.dynamic_scopes = parent.dynamic_scopes.iter().copied().collect();
-            ctx.upvalues = parent.upvalues.clone();
-            ctx.upvalue_cache = UpvalueCache::from_pairs(parent.upvalue_cache.clone());
             ctx.eval = parent.eval.clone();
             ctx.const_regs = parent.const_regs.clone();
             ctx.const_scan_done = parent.const_scan_done;

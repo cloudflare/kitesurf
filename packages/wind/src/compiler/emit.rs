@@ -102,8 +102,6 @@ pub(crate) struct FuncCtx {
     pub break_depths: SmallVec<[usize; 4]>,
     /// Incremented each time a binding of this function is captured by a child chunk.
     pub capture_events: u32,
-    /// Bumped whenever lazy-snapshot-relevant state of this frame changes.
-    pub lazy_version: u32,
     /// Leading immutable primitive constants keyed by local register.
     pub const_regs: FxHashMap<u8, Value>,
     pub const_scan_done: bool,
@@ -163,7 +161,6 @@ impl FuncCtx {
             break_stack: SmallVec::new(),
             break_depths: SmallVec::new(),
             capture_events: 0,
-            lazy_version: 0,
             const_regs: FxHashMap::default(),
             const_scan_done: false,
             class_init: false,
@@ -219,13 +216,6 @@ pub(crate) struct Compiler<'a> {
     pub(crate) proposals: bool,
     pub(crate) lazy_plan: Option<Box<(usize, crate::compiler::lazy_store::LazyPlan)>>,
     pub(crate) pending_lazy_plan: Option<Box<crate::compiler::lazy_store::LazyPlan>>,
-    pub(crate) lazy_snapshot_cache: Option<
-        Box<(
-            Vec<u64>,
-            std::sync::Arc<crate::compiler::lazy::LazyCompilerSnapshot>,
-        )>,
-    >,
-    pub(crate) lazy_version: u32,
 }
 
 impl<'a> Compiler<'a> {
@@ -269,8 +259,6 @@ impl<'a> Compiler<'a> {
             proposals: false,
             lazy_plan: None,
             pending_lazy_plan: None,
-            lazy_snapshot_cache: None,
-            lazy_version: 0,
         }
     }
 
@@ -302,7 +290,6 @@ impl<'a> Compiler<'a> {
     }
 
     pub(crate) fn alloc_binding_id(&mut self) -> u32 {
-        self.lazy_version = self.lazy_version.wrapping_add(1);
         let id = self.next_binding_id;
         self.next_binding_id = self.next_binding_id.wrapping_add(1).max(1);
         id
@@ -695,14 +682,12 @@ impl<'a> Compiler<'a> {
         let f = self.ctx_mut();
         let frame = ScopeFrame::new(start_reg, f.wide_locals_next);
         f.scopes.push(frame);
-        f.lazy_version = f.lazy_version.wrapping_add(1);
         f.scopes.len() - 1
     }
 
     pub(crate) fn pop_scope_frame(&mut self) {
         let f = self.ctx_mut();
         f.scopes.pop();
-        f.lazy_version = f.lazy_version.wrapping_add(1);
     }
 
     /// Adds a binding to the current scope frame.
@@ -753,9 +738,6 @@ impl<'a> Compiler<'a> {
         if let Some(frame) = self.ctx_mut().scopes.get_mut(frame_idx) {
             frame.push_binding(binding);
         }
-        if let Some(ctx) = self.funcs.get_mut(owner) {
-            ctx.lazy_version = ctx.lazy_version.wrapping_add(1);
-        }
         Ok(())
     }
 
@@ -798,7 +780,6 @@ impl<'a> Compiler<'a> {
             return;
         }
         self.funcs[owner].const_scan_done = true;
-        self.funcs[owner].lazy_version = self.funcs[owner].lazy_version.wrapping_add(1);
         let span = self.funcs[owner].source_span;
         let arena = self.arena;
         let Some(body) = arena
@@ -840,7 +821,6 @@ impl<'a> Compiler<'a> {
                     && binding.wide_slot.is_none()
                 {
                     self.funcs[owner].const_regs.insert(binding.reg, value);
-                    self.funcs[owner].lazy_version = self.funcs[owner].lazy_version.wrapping_add(1);
                 }
             }
             if !pure {

@@ -290,10 +290,12 @@ pub fn compile_script_in_vm(
     script: u32,
 ) -> Result<ChunkId, JsError> {
     let _nesting = crate::nesting::start();
+    store.begin();
     let policy = store.policy;
     let proposals = store.proposals;
     let (arena, strings) = (&program.arena, &program.arena.strings);
     let result = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+        store.undo_pending();
         let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
         compiler.lazy_script = script;
         compiler.lazy_origin = 0;

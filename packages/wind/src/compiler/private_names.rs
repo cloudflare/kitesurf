@@ -65,7 +65,6 @@ impl<'a> Compiler<'a> {
             frame.push((raw, hidden));
         }
         self.private_scopes.push(frame);
-        self.lazy_version = self.lazy_version.wrapping_add(1);
         Ok(())
     }
 

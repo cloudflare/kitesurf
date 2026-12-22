@@ -68,11 +68,6 @@ impl Vm {
     pub fn lazy_mem_stats(&self) -> LazyMemStats {
         self.lazy_store.mem_stats()
     }
-
-    /// Compiles every deferred function without running it; test helper.
-    pub fn compile_all_lazy_for_test(&mut self) -> Result<(usize, u64), JsError> {
-        crate::compiler::lazy_store::compile_all_lazy(self)
-    }
 }
 
 /// Compiles one classic script, choosing the lazy, single-pass, or full path.

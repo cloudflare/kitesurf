@@ -234,7 +234,10 @@ impl RealmSnapshot {
 
     /// Clones the initialized VM state into an independent fresh realm.
     pub fn instantiate(&self) -> Realm {
-        self.instantiate_with(RealmOptions::default())
+        self.instantiate_with(RealmOptions {
+            proposals: self.vm.proposals,
+            ..Default::default()
+        })
     }
 
     /// Clones the initialized VM state and applies `options`.

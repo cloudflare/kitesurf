@@ -20,8 +20,6 @@ pub(crate) struct LazyParentSnapshot {
     pub(crate) class_init: bool,
     pub(crate) scopes: Vec<crate::compiler::scope::ScopeSnapshot>,
     pub(crate) dynamic_scopes: Vec<crate::compiler::dynamic_scope::DynamicScope>,
-    pub(crate) upvalues: Vec<crate::compiler::bytecode::UpvalueDesc>,
-    pub(crate) upvalue_cache: Vec<(u32, u16)>,
     pub(crate) eval: crate::compiler::dynamic_scope::EvalState,
     pub(crate) const_regs: rustc_hash::FxHashMap<u8, crate::value::Value>,
     pub(crate) const_scan_done: bool,

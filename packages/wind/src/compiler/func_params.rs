@@ -181,10 +181,8 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         self.ctx_mut().eval.in_params = true;
-        self.ctx_mut().lazy_version = self.ctx_mut().lazy_version.wrapping_add(1);
         let result = self.emit_params_prologue_inner(plans, arguments_reg, span);
         self.ctx_mut().eval.in_params = false;
-        self.ctx_mut().lazy_version = self.ctx_mut().lazy_version.wrapping_add(1);
         result
     }
 
@@ -272,10 +270,6 @@ impl<'a> Compiler<'a> {
                 binding.reg = reg;
                 binding.init_pos = decl.init_pos;
                 binding.needs_tdz = true;
-            }
-            let cur = self.cur;
-            if let Some(ctx) = self.funcs.get_mut(cur) {
-                ctx.lazy_version = ctx.lazy_version.wrapping_add(1);
             }
             self.emit_load_prim(PrimKind::Empty, reg, span);
         }

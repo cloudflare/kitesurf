@@ -181,7 +181,11 @@ impl Parser<'_> {
     }
 
     fn make_call(&mut self, callee: ExprId, args: Range, optional: bool, end: u32) -> ExprId {
-        if let ExprKind::Identifier(atom) = self.arena.expr(callee).kind
+        let mut name = callee;
+        while let ExprKind::Paren { inner } = self.arena.expr(name).kind {
+            name = inner;
+        }
+        if let ExprKind::Identifier(atom) = self.arena.expr(name).kind
             && self.atom_is(atom, "eval")
         {
             self.has_direct_eval = true;
