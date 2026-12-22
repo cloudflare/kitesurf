@@ -4,6 +4,8 @@
 
 //! Wind alone in Wasm, for benchmarks: one realm that runs the scripts of a workload in order.
 
+use std::cell::Cell;
+
 use wasm_bindgen::prelude::*;
 use wind::error::JsError as WindError;
 use wind::host::HostHooks;
@@ -14,6 +16,8 @@ use wind::vm::{NativeFnPtr, Vm};
 extern "C" {
     #[wasm_bindgen(js_namespace = performance, js_name = now)]
     fn now() -> f64;
+    #[wasm_bindgen(js_namespace = Date, js_name = now)]
+    fn date_now() -> f64;
     #[wasm_bindgen(js_namespace = benchHost)]
     fn print(text: &str);
     #[wasm_bindgen(js_namespace = benchHost)]
@@ -24,9 +28,23 @@ extern "C" {
 
 struct Host;
 
+thread_local! {
+    static RANDOM_STATE: Cell<u64> = const { Cell::new(0x9E37_79B9_7F4A_7C15) };
+}
+
 impl HostHooks<Vm> for Host {
     fn now_ms(&self) -> f64 {
-        now()
+        date_now()
+    }
+
+    /// xorshift64 from a fixed seed, so that every run of a workload does the same work.
+    fn random_f64(&mut self) -> f64 {
+        let mut state = RANDOM_STATE.get();
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        RANDOM_STATE.set(state);
+        (state >> 11) as f64 / (1u64 << 53) as f64
     }
 }
 
