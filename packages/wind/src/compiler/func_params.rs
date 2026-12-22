@@ -103,6 +103,20 @@ impl<'a> Compiler<'a> {
         self.bind_local_slot(atom, BindingKind::Param, reg, wide_slot, 0, false, false)
     }
 
+    /// Leaves out `var arguments`, which starts with the object of the call and so shares its
+    /// register. A function of that name takes the place of the object instead.
+    pub(super) fn without_own_object(
+        &self,
+        mut hoisted: SmallVec<[(Atom, BindingKind); 8]>,
+        has_object: bool,
+    ) -> SmallVec<[(Atom, BindingKind); 8]> {
+        let name = self.atom_arguments;
+        if has_object && !hoisted.contains(&(name, BindingKind::Function)) {
+            hoisted.retain(|&mut (atom, _)| atom != name);
+        }
+        hoisted
+    }
+
     /// Binds the register for the arguments object unless a parameter or declaration owns
     /// the name; the caller emits `CreateArguments` into the returned register.
     pub(super) fn bind_arguments_object(

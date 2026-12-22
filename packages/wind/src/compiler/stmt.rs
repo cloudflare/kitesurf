@@ -197,7 +197,6 @@ impl<'a> Compiler<'a> {
     }
 
     pub(crate) fn compile_statements(&mut self, stmts: &[StmtId]) -> Result<(), JsError> {
-        self.ensure_annex_b_arguments(stmts)?;
         let mut ctx = Ctx::default();
         let entries = collect_using_stmt_entries(self.arena, stmts);
         if entries.is_empty() {

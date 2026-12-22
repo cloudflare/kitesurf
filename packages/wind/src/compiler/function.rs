@@ -782,7 +782,7 @@ impl<'a> Compiler<'a> {
                 self.emit_reset_local(reg, wide, span)?;
             }
         } else {
-            for (atom, kind) in hoisted {
+            for (atom, kind) in self.without_own_object(hoisted, uses_arguments) {
                 if self.local_binding(atom).is_some() {
                     continue;
                 }
@@ -835,9 +835,6 @@ impl<'a> Compiler<'a> {
             }
             self.push_variable_object_scope(variable_object_reg);
             self.emit_params_prologue(&plans, arguments_reg, span)?;
-            if arguments_reg.is_some() {
-                undefined_vars.retain(|&(atom, ..)| atom != self.atom_arguments);
-            }
         }
         self.emit_undefined_vars(&undefined_vars, func, span)?;
         let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();

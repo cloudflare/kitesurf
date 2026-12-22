@@ -17,6 +17,7 @@ mod class_fields;
 mod class_scope;
 mod completion;
 mod const_pool;
+mod declared_arguments;
 mod derived_this;
 mod dynamic_scope;
 mod early_reads;
