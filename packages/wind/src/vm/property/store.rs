@@ -17,7 +17,7 @@ use super::{bump_proto_if_needed, write_own_slot};
 
 /// Gives up the shape of an object that a script seems to use as a map. Every key of a map would
 /// make another shape, which costs more than an entry in a dictionary and is never freed.
-pub(super) fn leave_shape_of_map(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<(), JsError> {
+pub(crate) fn leave_shape_of_map(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<(), JsError> {
     let header = vm.heap.header(id);
     let is_map = header.kind == ObjectKind::Ordinary
         && header.flags & FLAG_IS_PROTO == 0
