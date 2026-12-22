@@ -92,7 +92,7 @@ impl NativeFn {
     // A branded method checks its receiver before anything else, so it had no effect yet.
     // Calling the receiver's own property instead could reenter an override that called us.
     #[cold]
-    fn call_host(
+    pub(super) fn call_host(
         self,
         vm: &mut Vm,
         host: &mut dyn HostHooks<Vm>,

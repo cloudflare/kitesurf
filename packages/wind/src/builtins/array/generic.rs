@@ -7,6 +7,7 @@
 
 use crate::atom::Atom;
 use crate::builtins::object::{Desc, KeyKind, define_data, define_own, element_value, own_entry};
+use crate::builtins::number::is_construct_call;
 use crate::builtins::{boxed_string, proxy};
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::{R, array_len, ensure_elements, err};
@@ -715,6 +716,9 @@ pub(super) fn species_info(
     host: &mut dyn HostHooks<Vm>,
     original: Value,
 ) -> R<Species> {
+    if makes_plain_arrays(vm, original) {
+        return Ok(Species::Array);
+    }
     // A host array's constructor is another realm's %Array%, which the spec ignores.
     let target = super::proxy_target(vm, original)?;
     if !target.is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Array) {
@@ -738,6 +742,25 @@ pub(super) fn species_info(
         return Ok(Species::Array);
     }
     Ok(Species::Constructor(ctor))
+}
+
+/// Whether `original` is an array that inherits its constructor, and that is still `Array`.
+/// Nearly every array is one, and finding that out takes a single lookup.
+fn makes_plain_arrays(vm: &Vm, original: Value) -> bool {
+    let Some(id) = original.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    let Some(proto) = vm.intrinsics.array_proto else {
+        return false;
+    };
+    if header.shape != ShapeId::DENSE_ARRAY || header.proto != Some(proto) {
+        return false;
+    }
+    let inherited = own_entry(vm, proto, Atom::CONSTRUCTOR);
+    inherited.is_some_and(|entry| {
+        !entry.flags.is_accessor() && is_construct_call(vm, entry.value, super::array_ctor)
+    })
 }
 
 /// Constructs the custom species object when [`Species::Constructor`] is used,

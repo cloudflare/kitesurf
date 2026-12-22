@@ -18,23 +18,9 @@ use super::super::dispatch_cold::Pin;
 use super::super::frame::CallFrame;
 use super::super::property::is_callable;
 use super::super::{CallOutcome, Vm, arguments};
-use super::{CallSite, body_of, call_ic, current_site, fail_call, push_closure_fast};
+use super::{CallSite, body_of, call_known, current_site, fail_call, push_closure_fast};
 
 type Args = SmallVec<[Value; 8]>;
-
-/// Whether `resolve` has anything to look at. Most calls that get this far are of other
-/// built-ins, and reading their arguments twice would be a good part of a short one.
-#[inline]
-pub(super) fn may_forward(vm: &Vm, callee: ObjectId) -> bool {
-    match vm.heap.kind_of(callee) {
-        ObjectKind::Closure => true,
-        ObjectKind::NativeFn => {
-            let forwarding = [vm.intrinsics.function_call, vm.intrinsics.function_apply];
-            forwarding.contains(&Some(callee))
-        }
-        _ => false,
-    }
-}
 
 /// Returns the function that a call of `callee` ends up calling. `apply` can be given itself
 /// and its own arguments, so this stops early and leaves the rest to the native functions.
@@ -66,8 +52,12 @@ fn forwarded(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId,
     if Some(callee) == vm.intrinsics.function_call {
         let target = target_of(vm, *vm.regs.get(window + 1)?)?;
         vm.regs[window + 1] = this;
-        if argc > 1 {
-            vm.regs.copy_within(given + 1..given + argc, given);
+        // Most calls pass one argument, and a bulk copy in Wasm leaves the compiled code even
+        // for a single value.
+        match argc {
+            0 | 1 => {}
+            2 => vm.regs[given] = vm.regs[given + 1],
+            _ => vm.regs.copy_within(given + 1..given + argc, given),
         }
         return Some(enter(vm, target, site, argc.saturating_sub(1)));
     }
@@ -124,7 +114,8 @@ pub(crate) fn apply_arguments(
         }
         vm.regs[base + usize::from(a) + 3] = vm.regs[list];
     }
-    call_ic(vm, host, a, argc, instr_pc, resume_pc)
+    let callee = vm.regs[base + usize::from(a)];
+    call_known(vm, host, callee, a, argc, instr_pc, resume_pc)
 }
 
 /// Undoes the `apply` like `forwarded`, but without a list to copy from. `None` leaves the
@@ -172,6 +163,7 @@ fn target_of(vm: &Vm, value: Value) -> Option<ObjectId> {
     let (kind, _, flags) = vm.heap.callee_words(id);
     let callable = match kind {
         ObjectKind::Closure => flags & FLAG_CTOR == 0,
+        ObjectKind::NativeFn => true,
         _ => is_callable(vm, value),
     };
     callable.then_some(id)

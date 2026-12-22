@@ -1,0 +1,339 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! A shortcut must do what its function does. `Reflect.apply` always calls the function, so
+//! most tests compare the two on every kind of operand.
+
+use super::{MARKS, Native, Shortcut};
+use crate::counters::{Event, total};
+use crate::{ElementsKind, Engine, eval_fresh};
+
+const COMPARE: &str = r#"
+    const bad = [];
+    const show = (value, self) => {
+        if (value === self && typeof value === 'object') return 'self';
+        if (Object.is(value, -0)) return '-0';
+        return typeof value + ' ' + (typeof value === 'object' && value ? '' : String(value));
+    };
+    const direct = [
+        (f, self) => f.call(self),
+        (f, self, a) => f.call(self, a),
+        (f, self, a, b) => f.call(self, a, b),
+        (f, self, a, b, c) => f.call(self, a, b, c),
+    ];
+    const same = (f, one, two, args) => {
+        let found, expected;
+        try { found = show(direct[args.length](f, one, ...args), one) } catch (e) { found = String(e) }
+        try { expected = show(Reflect.apply(f, two, args), two) } catch (e) { expected = String(e) }
+        if (found !== expected) {
+            const shown = [one, ...args].map((value) => typeof value + ' ' + show(value)).join();
+            bad.push(f.name + ' of ' + shown + ' is ' + found + ', not ' + expected);
+        }
+    };
+"#;
+
+/// Runs `source` in a function, which reports each difference between a shortcut and its
+/// function in `bad`.
+fn compare(source: &str) {
+    let source = format!("(() => {{ {COMPARE} {source}; return bad.join(' | ') }})()");
+    let differences = eval_fresh(&source).unwrap_or_else(|error| error.to_string());
+    assert_eq!(differences, "");
+}
+
+fn run(engine: &mut Engine, source: &str) -> String {
+    engine
+        .eval_script(source)
+        .unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+#[test]
+fn every_shortcut_belongs_to_a_built_in() {
+    let engine = Engine::new().expect("engine");
+    let vm = &engine.realm().vm;
+    let objects = vm
+        .native_objects
+        .iter()
+        .filter_map(|value| value.as_object());
+    let marked = objects
+        .filter_map(|id| Native::find(vm, id))
+        .filter(|native| native.shortcut.0 != 0)
+        .count();
+    let named: usize = MARKS.iter().map(|(_, methods)| methods.len()).sum();
+    // The `next` of generators is the one that no name leads to.
+    // It is found by its object, as the realm remembers that for loops.
+    assert_eq!(marked, named + 1);
+    let next = vm.intrinsics.generator.next.expect("next");
+    let next = Native::find(vm, next).expect("built-in");
+    assert_eq!(next.shortcut, Shortcut::NEXT);
+}
+
+#[test]
+fn the_usual_operands_need_no_call() {
+    let mut engine = Engine::new().expect("engine");
+    run(
+        &mut engine,
+        "var list = [1, 2, 3], words = ['a', 'b'], mixed = [{}, 1], o = { x: 1 }, key = {},
+             map = new Map([[1, 2], ['k', 3]]), set = new Set([1]), weak = new WeakMap([[key, 1]]),
+             has = Object.prototype.hasOwnProperty, text = 'some text', pair = [3, 4], holes = ['a', 'b', , 'c'],
+             steps = (function* () { for (;;) yield 1 })();
+         function largest() { return Math.max.apply(Math, arguments) }",
+    );
+    for body in [
+        "Math.floor(i / 2) + Math.ceil(i / 2) + Math.trunc(i / 2) + Math.round(i / 2)",
+        "Math.abs(-i) + Math.sqrt(i) + Math.imul(i, 3)",
+        "Math.min(i, 2) + Math.max(i, 2.5)",
+        "Math.max.apply(null, pair) + Math.max.call(null, i, 1)",
+        "Math.max(...pair) + largest(i, 2)",
+        "text.charCodeAt(i) + text.charAt(i) + String.fromCharCode(65 + i)",
+        "o.hasOwnProperty('x') && has.call(o, 'x') && Object.hasOwn(o, 'y')",
+        "Array.isArray(list) || Array.isArray(o) || Array.isArray(i)",
+        "list.push(i); list.push(i / 2); list.pop()",
+        "words.indexOf('b') + mixed.indexOf(1) + list.indexOf(3)",
+        "words.includes('c') || mixed.includes(1)",
+        "holes.indexOf('b') + holes.includes('a')",
+        "words.join('-') + list.slice.length + pair.join()",
+        "map.set(i, i); map.get('k') + map.get(i); map.has(100)",
+        "set.add(i); set.has(i)",
+        "weak.set(key, i); weak.get(key); weak.has(o)",
+        "Date.now()",
+        "steps.next().value",
+    ] {
+        run(
+            &mut engine,
+            &format!("function spin(n) {{ for (let i = 0; i < n; i++) {{ {body} }} }} spin(3)"),
+        );
+        let before = total(Event::BuiltinCall);
+        run(&mut engine, "spin(10)");
+        assert_eq!(total(Event::BuiltinCall) - before, 0, "{body}");
+    }
+}
+
+/// A collection or a change of any prototype makes the engine forget whether prototypes have
+/// indices. The function would then read all their names again, for the sake of one value.
+#[test]
+fn arrays_grow_without_calls_while_prototypes_change() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "var list = []; function add(v) { list.push(v); list[list.length] = v } add(0)";
+    run(&mut engine, setup);
+    let far = "Object.defineProperty(Object.prototype, 5000, { set() {}, configurable: true }); 0";
+    for change in ["0", far] {
+        run(&mut engine, change);
+        for _ in 0..5 {
+            engine.realm_mut().vm.heap.shapes.bump_all_proto_epochs();
+            let before = total(Event::BuiltinCall);
+            run(&mut engine, "add(1)");
+            assert_eq!(total(Event::BuiltinCall) - before, 0, "{change}");
+        }
+    }
+    assert_eq!(run(&mut engine, "list.length"), "22");
+}
+
+#[test]
+fn numbers_agree_with_the_functions() {
+    compare(
+        "const values = [0, -0, 1, -1, 0.5, -0.5, 1.5, 2.5, -2.5, 0.49999999999999994, 2147483647,
+             -2147483648, 2147483648, -2147483649, 4294967296.5, 1e300, 5e-324, NaN, Infinity,
+             -Infinity, '3', 'x', '', null, undefined, true, [2], {}, 7n, Symbol.iterator];
+         const { floor, ceil, trunc, round, abs, sqrt, min, max, imul } = Math;
+         for (const f of [floor, ceil, trunc, round, abs, sqrt]) {
+             same(f, Math, Math, []);
+             for (const a of values) same(f, Math, Math, [a]);
+             same(f, null, null, [2.5, 1]);
+         }
+         const few = [0, -0, -1, 1.5, 2147483647, 4294967297, NaN, -Infinity, '3', undefined, 7n];
+         for (const f of [min, max, imul]) {
+             same(f, Math, Math, []);
+             same(f, Math, Math, [3, 1, 2]);
+             for (const a of few) { same(f, Math, Math, [a]); for (const b of few) same(f, Math, Math, [a, b]) }
+         }",
+    );
+}
+
+#[test]
+fn text_agrees_with_the_functions() {
+    compare(
+        "const join = (a, b) => a + b;
+         const rope = join('a text that is much too long to be copied ', 'when it is joined');
+         const texts = ['abc', '', 'x', '\\u00e9', 'caf\\u00e9', '\\u6f22\\u5b57x', '\\ud83d\\ude00', rope,
+             'xabcdefghijkx'.slice(1, 12), new String('ab'), 512, null, undefined, {}];
+         const positions = [0, 1, 2, 50, -1, 1.5, -0, NaN, '1', undefined, 4294967296, { valueOf: () => 1 }];
+         for (const f of [''.charCodeAt, ''.charAt]) for (const text of texts) {
+             same(f, text, text, []);
+             for (const at of positions) same(f, text, text, [at]);
+         }
+         for (const code of [65, 0, 233, 0x6f22, 65601, -1, 65.5, '66', undefined, 3n])
+             same(String.fromCharCode, null, null, [code]);
+         same(String.fromCharCode, null, null, []);
+         same(String.fromCharCode, null, null, [72, 105]);",
+    );
+}
+
+#[test]
+fn own_properties_agree_with_the_functions() {
+    compare(
+        "const sparse = { a: 1, b: 2, c: 3 }; delete sparse.a;
+         const trap = () => { throw new RangeError('trap') };
+         const targets = [{ a: 1, b: 2 }, {}, sparse, Object.create({ a: 1 }), Object.create(null),
+             { 7: 1, '07': 2, '-1': 3, [Symbol.iterator]: 4 }, Object.freeze({ a: 1 }), { get a() { return 1 } },
+             [1, 2], 'text', function f(a) {}, class { static a() {} }, Math.max, new Proxy({ a: 1 }, {}),
+             new Proxy({}, { getOwnPropertyDescriptor: trap }), new String('ab'), /a/g, new Uint8Array(2),
+             new Error('x'), new Map(), Math, globalThis, (function () { return arguments })(1), null, 5];
+         const keys = ['a', 'b', 'length', '0', '7', 7, '07', -1, '-1', 'name', 'prototype', 'lastIndex', 'stack',
+             'PI', '', 'xax'.slice(1, 2), Symbol.iterator, null, { toString: () => 'a' }, { toString: trap }];
+         const has = {}.hasOwnProperty;
+         for (const target of targets) {
+             same(has, target, target, []);
+             for (const key of keys) { same(has, target, target, [key]); same(Object.hasOwn, 0, 0, [target, key]) }
+         }
+         const revoked = Proxy.revocable([], {}); revoked.revoke();
+         for (const value of [...targets, new Proxy([], {}), revoked.proxy, Array.prototype])
+             same(Array.isArray, Array, Array, [value]);
+         same(Array.isArray, Array, Array, []);",
+    );
+}
+
+#[test]
+fn arrays_agree_with_the_functions() {
+    for (method, arguments) in [
+        ("push", "[], [5], [5, 6], [1.5], ['s'], [undefined]"),
+        ("pop", "[], [1]"),
+        (
+            "indexOf",
+            "[], [2], [undefined], ['b'], [NaN], [1, 1], [-0]",
+        ),
+        (
+            "includes",
+            "[], [2], [undefined], ['b'], [NaN], [1, 1], [-0]",
+        ),
+        (
+            "join",
+            "[], ['-'], ['\\u00e9'], [''], [0], [{}], ['a', 'b']",
+        ),
+    ] {
+        compare(&format!(
+            "const makers = [() => [], () => [1, 2, 3], () => [1.5, 2, NaN], () => ['a', 'b', null], () => [1, , 3],
+                 () => [2, 1, ,], () => [undefined, {{ toString: () => 'o' }}, [1, [2]]], () => Object.freeze([1]),
+                 () => Object.seal(['b']), () => Object.preventExtensions([1, 2]),
+                 () => Object.defineProperty([1, 2], 'length', {{ writable: false }}),
+                 () => Object.defineProperty([1, 2], 1, {{ get: () => 9, configurable: true }}),
+                 () => Object.assign([1, 2], {{ extra: 1 }}), () => new (class extends Array {{}})(1, 2, 3),
+                 () => Object.setPrototypeOf([1, , 3], [0, 2]), () => Object.create([1, 2]),
+                 () => ({{ length: 2, 0: 'b', 1: 2 }}), () => (function () {{ return arguments }})(1, 2),
+                 () => new Uint8Array([1, 2]), () => new Proxy([1, 2], {{}}), () => 'ab', () => null];
+             const state = (value) => Object.getOwnPropertyNames(Object(value)).map((name) => {{
+                 const property = Object.getOwnPropertyDescriptor(Object(value), name);
+                 return name + ' ' + show(property.value) + property.writable;
+             }}).join();
+             for (const make of makers) for (const args of [{arguments}]) {{
+                 const one = make(), two = make();
+                 same([].{method}, one, two, args);
+                 if (state(one) !== state(two)) bad.push(make + ' leaves ' + state(one));
+             }}"
+        ));
+    }
+}
+
+#[test]
+fn collections_agree_with_the_functions() {
+    compare(
+        "const key = {}, text = (a) => 'a longer key ' + a;
+         const keys = [1, 1.5, -0, 0, NaN, 'a', 'ba'.slice(1), text(1), text(1), '\\u00e9', key, Symbol.iterator,
+             10n, 2n * 5n, undefined, null, true, 2147483648];
+         for (const [make, names] of [[() => new Map, ['get', 'has', 'set']], [() => new Set, ['has', 'add']],
+             [() => new WeakMap, ['get', 'has', 'set']]]) {
+             const one = make(), two = make();
+             for (const round of [1, 2]) for (const name of names) {
+                 same(one[name], one, two, []);
+                 for (const key of keys) same(one[name], one, two, [key, round]);
+             }
+             if (one.size === undefined) continue;
+             const list = (all) => [...all.entries()].flat().map((value) => show(value)).join();
+             if (list(one) !== list(two)) bad.push(list(one));
+             for (const name of names) for (const self of [new Map, new Set, new WeakMap, {}, [], null, 5,
+                 make().constructor.prototype, new Proxy(make(), {})]) same(one[name], self, self, [key]);
+         }
+         for (const name of ['get', 'has', 'set']) same(new WeakMap()[name], new Map, new Map, [key]);",
+    );
+}
+
+#[test]
+fn numbers_that_are_pushed_stay_unboxed() {
+    let mut engine = Engine::new().expect("engine");
+    let source = "(() => { const list = []; list.push(1.5); list.push(2); return list })()";
+    let list = engine.eval_value(source).expect("list").as_object();
+    let heap = &engine.realm().vm.heap;
+    let elements = list.and_then(|id| heap.elements_of(id)).expect("elements");
+    let kind = heap.elements.get(elements).expect("kind");
+    assert!(matches!(kind, ElementsKind::PackedF64(data) if data == &[1.5, 2.0]));
+}
+
+/// The mark is part of the function and not of its name, so it follows a function that a page
+/// moves and is not there for one that a page puts in its place.
+#[test]
+fn a_page_can_replace_and_move_the_methods() {
+    let source = "(() => {
+        const calls = () => [Math.floor(2.5), [1].push(2), 'a'.charCodeAt(0), new Map([[1, 2]]).get(1), ({ a: 1 }).hasOwnProperty('a')];
+        for (let i = 0; i < 3; i++) calls();
+        const { floor } = Math, { get } = Map.prototype;
+        Math.floor = Math.ceil;
+        Array.prototype.push = function () { return 'push' + this.length };
+        String.prototype.charCodeAt = (at) => 'at' + at;
+        Map.prototype.get = function (key) { return get.call(this, key) + 1 };
+        Object.prototype.hasOwnProperty = floor;
+        return calls().join();
+    })()";
+    assert_eq!(eval_fresh(source).expect("calls"), "3,push1,at0,3,NaN");
+}
+
+#[test]
+fn an_error_is_thrown_where_the_call_is() {
+    let source = "(() => {
+        const seen = [], get = Map.prototype.get;
+        for (const self of [new Map([[1, 'one']]), {}, null, new Map([[1, 2]])]) {
+            try { seen.push([0, get.call(self, 1), 9].length + ':' + get.call(self, 1)) } catch (e) { seen.push(e.name) }
+        }
+        try { [1].join(Symbol()) } catch (e) { seen.push(e.name) }
+        return seen.join();
+    })()";
+    let expected = "3:one,TypeError,TypeError,3:2,TypeError";
+    assert_eq!(eval_fresh(source).expect("errors"), expected);
+}
+
+/// A collection cuts the registers off behind the running function. The arguments of its last
+/// call are then followed by nothing, which must not turn into a slow call for ever.
+#[test]
+fn shortcuts_still_apply_where_the_registers_end() {
+    let mut engine = Engine::new().expect("engine");
+    let source = "(function () { let text, sum = 0;
+        for (let i = 0; i < 6000; i++) { if (i % 1000 === 0) text = 'x'.repeat(200000 + i); sum += Math.abs(-1) }
+        return sum + text.length })()";
+    let collections = engine.realm().vm.heap.gc_count();
+    let before = total(Event::BuiltinCall);
+    assert_eq!(run(&mut engine, source), "211000");
+    assert!(engine.realm().vm.heap.gc_count() > collections);
+    assert_eq!(total(Event::BuiltinCall) - before, 6);
+}
+
+#[test]
+fn a_limited_budget_is_spent_alike() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "var list = Array.from({ length: 60 }, (_, i) => 'item' + i)";
+    run(&mut engine, setup);
+    for (short, full) in [
+        ("list.join('ab')", "Reflect.apply(list.join, list, ['ab'])"),
+        (
+            "list.indexOf('x')",
+            "Reflect.apply(list.indexOf, list, ['x'])",
+        ),
+    ] {
+        for fuel in [1, 1000] {
+            let mut spend = |source: &str| {
+                engine.realm_mut().vm.reset_fuel(fuel);
+                let result = engine.eval_script(source).map_err(|error| error.kind);
+                (result, engine.realm().vm.fuel)
+            };
+            assert_eq!(spend(short), spend(full), "{short} with {fuel}");
+        }
+    }
+}

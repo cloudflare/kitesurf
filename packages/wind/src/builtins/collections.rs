@@ -10,8 +10,8 @@ mod iterable_fast;
 mod iterable_tests;
 #[cfg(test)]
 mod hashed_tests;
-mod keyed;
-mod weak;
+pub(crate) mod keyed;
+pub(crate) mod weak;
 #[cfg(test)]
 mod weak_tests;
 

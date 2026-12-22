@@ -27,6 +27,24 @@ fn index_of_respects_length_change_and_proxy_has() {
 }
 
 #[test]
+fn a_part_of_an_array_follows_the_constructor() {
+    let source = "(() => {
+        class Other extends Array {}
+        const log = [], Plain = Array;
+        const cut = (list) => { const part = list.slice(1); log.push(part.constructor.name + part.length) };
+        cut([1, 2, 3]); cut(new Other(1, 2, 3)); cut(Object.assign([1, 2], { constructor: Other }));
+        Array.prototype.constructor = Other; cut([1, 2, 3]);
+        let reads = 0; const get = () => { reads++; return Plain };
+        Object.defineProperty(Array.prototype, 'constructor', { get, configurable: true });
+        cut([1, 2, 3]); log.push(reads);
+        delete Array.prototype.constructor; cut([1, 2, 3]);
+        return log.join();
+    })()";
+    let expected = "Array2,Other2,Other1,Other2,Array2,2,Object2";
+    assert_eq!(eval(source), expected);
+}
+
+#[test]
 fn array_iterator_next_checks_typed_array_bounds() {
     let throwing = [
         "var rab=new ArrayBuffer(16,{maxByteLength:32});var ta=new Int32Array(rab,0,4);\
