@@ -9,9 +9,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::super::regexp_cache::RegExpMatch;
-use crate::heap::Heap;
 use crate::parser::RegExpFlags;
-use crate::value::StringId;
 
 const MAX_REPEAT: u32 = 64;
 const MAX_OWN_REGEX_INSTS: usize = 65_536;
@@ -110,24 +108,15 @@ impl OwnRegex {
         })
     }
 
-    /// Matches a heap string, returning UTF-16 indexed spans.
-    #[allow(dead_code)]
-    pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
-        self.exec_heap_budget(heap, input, start, u64::MAX).0
-    }
-
-    /// Matches within `budget` steps, returning the match, steps spent, and exhaustion.
-    pub fn exec_heap_budget(
+    /// Matches within `budget` steps and returns the match, the steps spent and whether they ran
+    /// out. The unicode and ignore-case flags never get here, so every unit is one character.
+    pub fn exec_units(
         &self,
-        heap: &mut Heap,
-        input: StringId,
+        units: &[u16],
         start: u32,
         budget: u64,
     ) -> (Option<RegExpMatch>, u64, bool) {
-        let units = heap.strings.code_units(input);
-        let Ok(start_index) = usize::try_from(start) else {
-            return (None, 0, false);
-        };
+        let start_index = start as usize;
         if start_index > units.len() {
             return (None, 0, false);
         }
@@ -139,14 +128,11 @@ impl OwnRegex {
             units.len()
         };
         for candidate in start_index..=end {
-            let (matched, spent, exhausted) = self.run_at(&units, candidate, remaining);
+            let (matched, spent, exhausted) = self.run_at(units, candidate, remaining);
             used = used.saturating_add(spent);
             remaining = remaining.saturating_sub(spent);
-            if let Some(matched) = matched {
-                return (Some(matched), used, false);
-            }
-            if exhausted {
-                return (None, used, true);
+            if matched.is_some() || exhausted {
+                return (matched, used, exhausted);
             }
         }
         (None, used, false)
