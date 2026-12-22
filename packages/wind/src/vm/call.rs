@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 //! In-loop JS call/construct dispatch, native and host calls, and frame teardown.
 mod enter;
+mod forward;
 mod wide;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
@@ -241,8 +242,6 @@ fn push_js_frame(
     site: CallSite,
     construct: bool,
 ) -> CallOutcome {
-    #[cfg(test)]
-    crate::counters::count(crate::counters::Event::SlowCall);
     let CallSite {
         caller_base,
         a,
@@ -438,6 +437,10 @@ fn dispatch_window_call(
     callee: Value,
     site: CallSite,
 ) -> CallOutcome {
+    let Some(callee_id) = callee.as_object() else {
+        return fail_kind(vm, site.instr_pc, ErrorKind::TypeError, ERR_NOT_FUNCTION);
+    };
+    let (callee_id, site) = forward::resolve(vm, callee_id, site);
     let CallSite {
         caller_base,
         a,
@@ -445,9 +448,6 @@ fn dispatch_window_call(
         instr_pc,
         ..
     } = site;
-    let Some(callee_id) = callee.as_object() else {
-        return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_FUNCTION);
-    };
     let Some(cell) = vm.heap.cells.get(callee_id.raw() as usize + 1) else {
         return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_FUNCTION);
     };
@@ -540,6 +540,8 @@ pub(crate) fn construct_ic(
     };
     let header = vm.heap.header(callee_id);
     if header.kind == ObjectKind::Closure {
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::SlowCall);
         return push_js_frame(vm, host, callee_id, site, true);
     }
     let args = read_call_args(vm, site.caller_base + usize::from(a) + 1, argc);
@@ -678,6 +680,11 @@ fn invoke_closure_frame(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    if let Some(bound) = forward::bound_function(vm, callee) {
+        let mut all = bound.args;
+        all.extend_from_slice(args);
+        return vm.call_value(bound.target, bound.this, &all, host);
+    }
     let Some(chunk) = closure_chunk(vm, callee) else {
         return Err(JsError::new(ErrorKind::InternalError, ERR_NO_CHUNK));
     };

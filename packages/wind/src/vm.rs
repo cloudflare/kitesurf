@@ -260,8 +260,6 @@ pub struct Vm {
     pub open_by_upval: Vec<u32>,
     pub natives: Vec<NativeFn>,
     pub native_objects: Vec<Value>,
-    pub(crate) bound_chunk: Option<ChunkId>,
-    pub(crate) bound_trampoline: Option<Value>,
     // Jobs belong to the realm, not to its replaceable Promise constructor.
     // A ring buffer reuses drained slots even when jobs continuously enqueue more.
     pub(crate) microtasks: std::collections::VecDeque<Value>,
@@ -322,8 +320,6 @@ impl Vm {
             open_by_upval: Vec::new(),
             natives: Vec::new(),
             native_objects: Vec::new(),
-            bound_chunk: None,
-            bound_trampoline: None,
             microtasks: std::collections::VecDeque::new(),
             host_microtasks: std::collections::VecDeque::new(),
             pending_error: None,
@@ -839,6 +835,8 @@ impl Vm {
 
     /// Runs the tier-up trampoline until the current entry completes.
     pub fn run_to_completion(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::NestedRun);
         self.clear_pending_thrown();
         let mut guard = VmRunGuard::new(self);
         let run = std::panic::catch_unwind(AssertUnwindSafe(|| guard.run_loop(host)));
