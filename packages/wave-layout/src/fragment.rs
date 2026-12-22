@@ -1592,6 +1592,7 @@ impl FragmentTree {
 
     /// Point inline nodes at the fragments that now hold them. This visits every inline node of
     /// the page, which is why it runs once per scroll and not once per reshaped block.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn relink_inline_nodes(&mut self, replaced: &ReplacedFragments) {
         if replaced.is_empty() {
             return;

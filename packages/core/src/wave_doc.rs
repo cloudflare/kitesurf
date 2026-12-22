@@ -721,6 +721,7 @@ impl WaveDoc {
     }
 
     /// Resolve styles at timeline time `now` and record layout damage flags.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn resolve_style(&mut self, now: f64) -> bool {
         self.last_resolve_now = now;
         let had_font_invalidation = self.pending_font_invalidation;
@@ -887,6 +888,7 @@ impl WaveDoc {
     }
 
     /// Run incremental layout without resolving styles again.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn layout_only(&mut self) {
         self.layout
             .layout_document_incremental(&mut self.dom, &mut self.text);
@@ -2579,6 +2581,7 @@ impl WaveDoc {
     }
 
     /// Paint the current layout into `scene`, clipping to `clip`.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn paint_into_recording_scene(
         &mut self,
         scene: &mut RecordingScene,

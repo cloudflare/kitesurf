@@ -140,6 +140,7 @@ impl<'a> LayoutCtx<'a> {
     }
 
     /// Compute intrinsic min/max-content inline sizes for `box_id`.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn measure_intrinsic(&mut self, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
         let Some(node) = self.boxes.get(box_id) else {
             return IntrinsicSizes::default();

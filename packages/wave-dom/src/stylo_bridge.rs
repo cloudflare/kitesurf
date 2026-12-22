@@ -2000,6 +2000,7 @@ pub fn resolve_styles(doc: &mut Document) {
 }
 
 /// Resolve computed styles at `now`, the timeline time for animations.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     crate::init_style_prefs();
     init_extra_style_prefs();

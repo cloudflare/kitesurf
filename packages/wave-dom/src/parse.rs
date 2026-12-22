@@ -96,6 +96,7 @@ fn parse_html_with_scripting(
     parse_html_parts_with_scripting(&[html], base_url, viewport, scripting_enabled)
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn parse_html_parts_with_scripting(
     parts: &[&str],
     base_url: Url,

@@ -110,6 +110,7 @@ impl Demands {
 }
 
 impl WaveDoc {
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn flush_needed_font_faces(&mut self) {
         if self.pending_font_faces.is_empty() {
             return;

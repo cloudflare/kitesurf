@@ -492,6 +492,7 @@ struct LineRenderInput<'a> {
 }
 
 /// Measure an inline formatting context's min-content and max-content sizes.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
     let boxes = ctx.boxes;
     let Some(style) = boxes.style(box_id) else { return IntrinsicSizes::default() };
@@ -637,6 +638,7 @@ fn quirks_fill_block(
     Some((basis - edges.margin_logical.block_start - edges.margin_logical.block_end - pb_block).max(0.0))
 }
 /// Lay out an inline formatting context into line fragments.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> FragmentId {
     let boxes = ctx.boxes;
     let Some(root) = boxes.get(box_id) else { return ctx.layout_child(box_id, space, exclusions) };
@@ -1336,6 +1338,7 @@ fn same_font_box(fonts: &wave_text::fonts::FontRegistry, a: &BoxStyle, b: &BoxSt
     alike || style_font_box(fonts, a) == style_font_box(fonts, b)
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_block: Option<f32>, s: &mut InlineScratch) {
     let style_id = ctx.boxes.get(root).map(|box_node| box_node.style_id);
     let (open, close) = root_bidi_wrap(ctx, root);
@@ -1945,6 +1948,7 @@ fn push_bidi_marker_parts(s: &mut InlineScratch, start: u32, len: u32, is_vertic
     (part_start, part_len)
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: bool, available: Option<f32>, root_plaintext: bool, base_rtl: bool) {
     let boxes = ctx.boxes;
     let doc = ctx.doc;
@@ -3202,6 +3206,7 @@ fn para_base_rtl(para_base: &[(u32, bool)], offset: u32) -> bool {
     para_base.get(index.saturating_sub(1)).is_some_and(|(_, rtl)| *rtl)
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut ExclusionSpace, plans: &mut Vec<Plan>) -> f32 {
     let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, exclusion_container_inline, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby } = input;
     plans.clear();

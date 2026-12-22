@@ -379,6 +379,20 @@ pub fn start() {
     style::cssom::init_style_prefs();
 }
 
+/// Start counting time and allocations per probed function, for the profiling build.
+#[cfg(hotpath_wasm)]
+#[wasm_bindgen]
+pub fn ks_profile_start() {
+    hotpath::start_totals(swap_alloc::alloc_counters);
+}
+
+/// End `ks_profile_start` and return its totals as JSON.
+#[cfg(hotpath_wasm)]
+#[wasm_bindgen]
+pub fn ks_profile_take() -> String {
+    hotpath::take_totals()
+}
+
 fn install_panic_hook() {
     use std::sync::Once;
     static ONCE: Once = Once::new();

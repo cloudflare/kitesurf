@@ -266,6 +266,7 @@ mod inner {
         layout_block_inner(ctx, box_id, space, parent_exclusions, None).0
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn layout_block_inner(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, parent_exclusions: &mut ExclusionSpace, forced_inline: Option<f32>) -> (FragmentId, IntrinsicSizes) {
         let boxes = ctx.boxes;
         let Some(node) = boxes.get(box_id) else { return (ctx.alloc_empty_fragment(box_id), IntrinsicSizes::default()) };
