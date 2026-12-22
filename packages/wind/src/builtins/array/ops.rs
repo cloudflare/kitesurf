@@ -875,7 +875,7 @@ fn make_iterator_result(
 }
 
 #[rustfmt::skip]
-fn make_array_iterator(
+pub(super) fn make_array_iterator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
@@ -971,8 +971,10 @@ pub(super) fn iter_next(
             return make_iterator_result(vm, host, Value::UNDEFINED, true);
         }
         vm.root_temp(target);
-        crate::builtins::typed_array::view::check_iteration_bounds(vm, target)?;
-        let len = length_of(vm, host, target)?;
+        let len = match crate::builtins::typed_array::view::iteration_length(vm, target)? {
+            Some(len) => len,
+            None => length_of(vm, host, target)?,
+        };
         let index_slot = hidden_iter_atom(vm, ITER_INDEX_SLOT);
         let index_value = get_property(vm, host, this, index_slot)?;
         let index = to_length(vm, index_value)?;

@@ -234,3 +234,261 @@ fn buffer_length_and_options_read_prototype_before_allocation_failure() {
         check(&src, expected);
     }
 }
+
+#[test]
+fn t262_16_date_non_iso_parsing() {
+    let equal = [
+        "new Date('1997-03-08 1:1:1.01').getTime()===new Date('1997-03-08T01:01:01.01').getTime()",
+        "new Date('1997-03-08 11:19:20').getTime()===new Date('1997-03-08T11:19:20').getTime()",
+        "new Date('1997-3-08 11:19:20').getTime()===new Date('1997-03-08T11:19:20').getTime()",
+        "new Date('1997-3-8 11:19:20').getTime()===new Date('1997-03-08T11:19:20').getTime()",
+        "new Date('+001997-3-8 11:19:20').getTime()===new Date('1997-03-08T11:19:20').getTime()",
+        "new Date('+001997-03-8 11:19:20').getTime()===new Date('1997-03-08T11:19:20').getTime()",
+        "new Date('1997-03-08 11:19').getTime()===new Date('1997-03-08T11:19').getTime()",
+        "new Date('1997-03-08 1:19').getTime()===new Date('1997-03-08T01:19').getTime()",
+        "new Date('1997-03-08 1:1').getTime()===new Date('1997-03-08T01:01').getTime()",
+        "new Date('1997-03-08 1:1:01').getTime()===new Date('1997-03-08T01:01:01').getTime()",
+        "new Date('1997-03-08 1:1:1').getTime()===new Date('1997-03-08T01:01:01').getTime()",
+        "new Date('1997-03-08 11:19:10-07').getTime()===new Date('1997-03-08 11:19:10-0700').getTime()",
+    ];
+    for src in equal {
+        check(src, "true");
+    }
+    let invalid = [
+        "new Date('1997-03-08 11').getTime()",
+        "new Date('1997-03-08T11').getTime()",
+        "new Date('1997-03-08T11:19:10-07').getTime()",
+        "new Date('1997-03-08T').getTime()",
+        "new Date('1997-3-8T11:19:20').getTime()",
+        "new Date('1997-03-8T11:19:20').getTime()",
+        "new Date('+001997-3-8T11:19:20').getTime()",
+        "new Date('+001997-3-08T11:19:20').getTime()",
+        "new Date('1997-03-08T1:19').getTime()",
+        "new Date('1997-03-08T1:1').getTime()",
+        "new Date('1997-03-08T1:1:01').getTime()",
+        "new Date('1997-03-08T1:1:1').getTime()",
+    ];
+    for src in invalid {
+        check(&format!("Number.isNaN({src})"), "true");
+    }
+    check(
+        "new Date('1997-03-08T11:19:10-07:00').getTime()===new Date('1997-03-08T18:19:10Z').getTime()",
+        "true",
+    );
+}
+
+#[test]
+fn t262_16_data_view_index_range_and_detach_order() {
+    let error = |call: &str| {
+        format!("(function(){{try{{{call};return 'none'}}catch(e){{return e.name}}}})()")
+    };
+    let buffer = "var b=new ArrayBuffer(2),v=new DataView(b);";
+    for fun in ["getInt8", "setInt8", "getInt16", "setInt16"] {
+        for index in [
+            "-10",
+            "-Infinity",
+            "Infinity",
+            "Math.pow(2,53)",
+            "Math.pow(2,54)",
+        ] {
+            check(
+                &format!("{buffer}{}", error(&format!("v.{fun}({index})"))),
+                "RangeError",
+            );
+        }
+    }
+    check(&format!("{buffer}v.getInt8(undefined)"), "0");
+    check(&format!("{buffer}v.getInt8(NaN)"), "0");
+    check(
+        &format!("{buffer}{}", error("v.getInt8(Math.pow(2,53)-1)")),
+        "RangeError",
+    );
+    let detached = "var b=new ArrayBuffer(2),v=new DataView(b);b.transfer();";
+    for call in [
+        "v.getInt8(0)",
+        "v.setInt8(0,0)",
+        "v.getInt8(Math.pow(2,53)-1)",
+        "v.setInt8(Math.pow(2,53)-1,0)",
+    ] {
+        check(&format!("{detached}{}", error(call)), "TypeError");
+    }
+    check(
+        &format!("{detached}{}", error("v.getInt8(-10)")),
+        "RangeError",
+    );
+    check(
+        &format!("{detached}{}", error("v.getInt8(Infinity)")),
+        "RangeError",
+    );
+}
+
+#[test]
+fn t262_16_atanh_accuracy_and_specials() {
+    let rows = [
+        ("Math.atanh(-0.9999983310699463)", "-6.998237084679027"),
+        ("Math.atanh(-0.9999978542327881)", "-6.87257975132917"),
+        ("Math.atanh(1e-300)", "1e-300"),
+    ];
+    for (src, expected) in rows {
+        check(src, expected);
+    }
+    check(
+        "Math.abs(Math.atanh(0.3) - 0.30951960420311175) < 1e-16",
+        "true",
+    );
+    check(
+        "Math.abs(Math.atanh(-0.9999983310699463) - -6.998237084679027) < 1e-12",
+        "true",
+    );
+    check(
+        "[Math.atanh(1),Math.atanh(-1),Math.atanh(2),Object.is(Math.atanh(-0),-0)].join('|')",
+        "Infinity|-Infinity|NaN|true",
+    );
+}
+
+#[test]
+fn t262_16_typed_array_iterator_and_slice_bits() {
+    check(
+        "var a=new Uint8Array(4);a.set([1,2,3,4]);\
+         Object.defineProperty(a,'length',{value:0});\
+         var it=a[Symbol.iterator]();var out=[];var step;\
+         while(!(step=it.next()).done)out.push(step.value);out.join(',')+'|'+it.next().done",
+        "1,2,3,4|true",
+    );
+    check(
+        "var a=new Uint8Array(2);Object.defineProperty(a,'length',{get(){throw TypeError}});\
+         var it=a[Symbol.iterator]();var step;var n=0;\
+         while(!(step=it.next()).done)n++;n",
+        "2",
+    );
+    check(
+        "var a=new Uint8Array(8);Object.defineProperty(a,'length',{value:0});\
+         var it=a[Symbol.iterator]();it.next=Array.prototype[Symbol.iterator]().next;\
+         var n=0;while(!it.next().done)n++;n",
+        "8",
+    );
+    check(
+        "var a=new Uint8Array(1);var it=a[Symbol.iterator]();\
+         [Object.getPrototypeOf(it)===Object.getPrototypeOf([].values()),\
+          Object.prototype.hasOwnProperty.call(it,'next')].join('|')",
+        "true|false",
+    );
+    check(
+        "(function(){var ta=new Uint8Array(4),it=ta[Symbol.iterator]();\
+         try{it.next.call(Object.create(it));return 'none'}catch(e){return e.name}})()",
+        "TypeError",
+    );
+    check(
+        "var bits=[0x7F800001|0,0x7FBFFFFF|0,0x7FC00000|0,0x7FFFFFFF|0,\
+         0xFF800001|0,0xFFBFFFFF|0,0xFFC00000|0,0xFFFFFFFF|0];\
+         var f=new Float32Array(bits.length),i=new Int32Array(f.buffer);\
+         for(var k=0;k<bits.length;k++)i[k]=bits[k];\
+         var r=new Int32Array(f.slice(0).buffer);\
+         bits.every(function(b,k){return r[k]===b})",
+        "true",
+    );
+    check(
+        "var b=new ArrayBuffer(8),f=new Float64Array(b),i=new Int32Array(b);\
+         i[0]=1;i[1]=0x7FF00000|0;var r=new Int32Array(f.slice(0).buffer);\
+         [r[0],r[1]].join(',')",
+        "1,2146435072",
+    );
+    check(
+        "var f=new Float32Array([1.5,2.5]);f.constructor=Float64Array;\
+         Array.from(f.slice(0)).join(',')",
+        "1.5,2.5",
+    );
+}
+
+#[test]
+fn t262_16_typed_array_constructor_detach_order() {
+    let error = |call: &str| {
+        format!("(function(){{try{{{call};return 'none'}}catch(e){{return e.name}}}})()")
+    };
+    let buffer = "var b=new ArrayBuffer(16);";
+    check(
+        &format!(
+            "{buffer}var o={{valueOf(){{throw new RangeError('x')}}}};\
+             {}",
+            error("new Int32Array(b,o,0)")
+        ),
+        "RangeError",
+    );
+    check(
+        &format!(
+            "{buffer}var l={{valueOf(){{throw new RangeError('x')}}}};\
+             {}",
+            error("new Int32Array(b,0,l)")
+        ),
+        "RangeError",
+    );
+    check(
+        &format!(
+            "{buffer}var o={{valueOf(){{b.transfer();return 0}}}},l={{valueOf(){{throw new RangeError('x')}}}};\
+             {}",
+            error("new Int32Array(b,o,l)")
+        ),
+        "RangeError",
+    );
+    check(
+        &format!("{buffer}b.transfer();{}", error("new Int32Array(b,1,0)")),
+        "RangeError",
+    );
+    check(
+        &format!(
+            "{buffer}var o={{valueOf(){{b.transfer();return 1}}}};{}",
+            error("new Int32Array(b,o,0)")
+        ),
+        "RangeError",
+    );
+    check(
+        &format!("{buffer}b.transfer();{}", error("new Int32Array(b,0)")),
+        "TypeError",
+    );
+    check(
+        &format!("{buffer}b.transfer();{}", error("new Int32Array(b,64)")),
+        "TypeError",
+    );
+    check(
+        &format!(
+            "{buffer}var o={{valueOf(){{b.transfer();return 64}}}};{}",
+            error("new Int32Array(b,o)")
+        ),
+        "TypeError",
+    );
+    check(
+        &format!(
+            "{buffer}b.transfer();var l={{valueOf(){{return 64}}}};{}",
+            error("new Int32Array(b,0,l)")
+        ),
+        "TypeError",
+    );
+    check(
+        &format!(
+            "{buffer}var o={{valueOf(){{b.transfer();return 0}}}};{}",
+            error("new Int32Array(b,o,0)")
+        ),
+        "TypeError",
+    );
+    check(
+        &format!(
+            "{buffer}var l={{valueOf(){{b.transfer();return 0}}}};{}",
+            error("new Int32Array(b,0,l)")
+        ),
+        "TypeError",
+    );
+    check(
+        &format!(
+            "{buffer}var p=new Proxy({{}},{{get(){{throw new RangeError('poison')}}}});\
+             var nt=Object.defineProperty(function(){{}}.bind(null),'prototype',\
+             {{get(){{throw new SyntaxError('proto')}}}});\
+             (function(){{try{{Reflect.construct(Int32Array,[b,p,0],nt);return 'none'}}\
+             catch(e){{return e.name}}}})()"
+        ),
+        "SyntaxError",
+    );
+    check(
+        "var view=new Int32Array(new ArrayBuffer(16),4,2);view.length",
+        "2",
+    );
+}

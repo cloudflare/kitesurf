@@ -75,7 +75,11 @@ pub fn atanh(x: f64) -> f64 {
     if x == -1.0 {
         return f64::NEG_INFINITY;
     }
-    x.atanh()
+    if x.abs() < 0.5 {
+        0.5 * (x.ln_1p() - (-x).ln_1p())
+    } else {
+        0.5 * ((1.0 + x).ln() - (1.0 - x).ln())
+    }
 }
 
 pub fn atan2(y: f64, x: f64) -> f64 {

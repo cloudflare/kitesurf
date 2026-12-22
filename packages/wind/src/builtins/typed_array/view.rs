@@ -799,22 +799,22 @@ pub(super) fn ta_checked_write(vm: &Vm, this: Value) -> R<ViewParts> {
     Ok(parts)
 }
 
-/// Validates a TypedArray receiver's live buffer bounds for ArrayIterator next; other values pass.
-pub(crate) fn check_iteration_bounds(vm: &Vm, value: Value) -> R<()> {
+/// Length of a TypedArray receiver for ArrayIterator next; `None` for other values.
+pub(crate) fn iteration_length(vm: &Vm, value: Value) -> R<Option<u64>> {
     let Some(id) = value.as_object() else {
-        return Ok(());
+        return Ok(None);
     };
     if vm.heap.kind_of(id) != ObjectKind::TypedArray {
-        return Ok(());
+        return Ok(None);
     }
     let header = vm.heap.header(id);
     let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32) else {
-        return Ok(());
+        return Ok(None);
     };
     if view.kind == VIEW_KIND {
-        return Ok(());
+        return Ok(None);
     }
-    ta_checked(vm, value).map(|_| ())
+    Ok(Some(u64::from(ta_checked(vm, value)?.view.length)))
 }
 
 value_getter!(ta_buffer, |vm, this| {
@@ -895,7 +895,31 @@ pub(super) fn ta_slice(
     if count == 0 {
         return Ok(result);
     }
-    ta_checked(vm, this)?;
+    let current = ta_checked(vm, this)?;
+    let result_parts =
+        resolve_ta(vm, result).map_err(|_| te("species constructor returned a non-TypedArray"))?;
+    let size = current.kind.elem_size() as usize;
+    if current.kind == result_parts.kind
+        && current.view.length >= end
+        && result_parts.view.length >= count
+        && !buffer_ref(vm, current.buf)?.detached
+        && !buffer_ref(vm, result_parts.buf)?.detached
+    {
+        let src_start = current.view.byte_offset as usize + start as usize * size;
+        let src_end = src_start + count as usize * size;
+        let dst_start = result_parts.view.byte_offset as usize;
+        let bytes = buffer_ref(vm, current.buf)?
+            .bytes
+            .get(src_start..src_end)
+            .map(<[u8]>::to_vec);
+        if let Some(bytes) = bytes {
+            let data = buffer_mut(vm, result_parts.buf)?;
+            if dst_start + bytes.len() <= data.bytes.len() {
+                data.bytes[dst_start..dst_start + bytes.len()].copy_from_slice(&bytes);
+                return Ok(result);
+            }
+        }
+    }
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(result);

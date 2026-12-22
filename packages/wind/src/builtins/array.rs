@@ -51,6 +51,7 @@ pub(super) const ITER_KIND_SLOT: &str = "\0ksArrayIterKind";
 
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 
+#[rustfmt::skip] pub(crate) fn create_array_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, kind: i32) -> R<Value> { ops::make_array_iterator(vm, host, this, kind) }
 pub(super) fn hidden_iter_atom(vm: &mut Vm, name: &str) -> Atom {
     let raw = vm.atoms.intern(name);
     Atom::from_symbol(SymbolId(raw.0 | PRIVATE_SYMBOL_BIT))

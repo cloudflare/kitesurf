@@ -362,7 +362,7 @@ fn build_iso_time(
     Some(time_clip(make_date(day_number, time_ms) - offset_ms))
 }
 fn parse_iso_time_fields(bytes: &[u8], mut pos: usize) -> Option<((u32, u32, u32, u32), usize)> {
-    let (hour, next) = parse_digits(bytes, pos, 1, 2)?;
+    let (hour, next) = parse_digits(bytes, pos, 2, 2)?;
     if hour > 24 || bytes.get(next) != Some(&b':') {
         return None;
     }
@@ -416,7 +416,7 @@ fn parse_iso(input: &str, local_offset_ms: i32) -> Option<f64> {
         return None;
     }
     pos += 1;
-    let (month, next) = parse_digits(bytes, pos, 1, 2)?;
+    let (month, next) = parse_digits(bytes, pos, 2, 2)?;
     if !(1..=12).contains(&month) {
         return None;
     }
@@ -428,7 +428,7 @@ fn parse_iso(input: &str, local_offset_ms: i32) -> Option<f64> {
         return None;
     }
     pos += 1;
-    let (day, next) = parse_digits(bytes, pos, 1, 2)?;
+    let (day, next) = parse_digits(bytes, pos, 2, 2)?;
     if day == 0 || day > 31 {
         return None;
     }
@@ -544,6 +544,13 @@ fn parse_offset_rest(rest: &str, sign: i32) -> Option<i32> {
         }
         return Some(sign * (h as i32 * 60 + m as i32));
     }
+    if rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        let h = rest.parse::<u32>().ok()?;
+        if h > 23 {
+            return None;
+        }
+        return Some(sign * (h as i32 * 60));
+    }
     if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
         let h = rest[..2].parse::<u32>().ok()?;
         let m = rest[2..].parse::<u32>().ok()?;
@@ -654,6 +661,18 @@ fn classify_numeric_part(part: &str) -> Option<(u32, usize)> {
     }
     Some((part.parse::<u32>().ok()?, part.len()))
 }
+fn classify_date_part(part: &str, index: usize) -> Option<(i64, usize)> {
+    if index == 0
+        && let Some(rest) = part.strip_prefix('+').or_else(|| part.strip_prefix('-'))
+        && (4..=6).contains(&rest.len())
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        let value = rest.parse::<i64>().ok()?;
+        let signed = if part.starts_with('-') { -value } else { value };
+        return Some((signed, rest.len()));
+    }
+    classify_numeric_part(part).map(|(value, len)| (i64::from(value), len))
+}
 fn parse_legacy_date_token(token: &str, fields: &mut LegacyFields) -> bool {
     let separator = if token.contains('/') { '/' } else { '-' };
     let parts: Vec<&str> = token.split(separator).collect();
@@ -664,23 +683,23 @@ fn parse_legacy_date_token(token: &str, fields: &mut LegacyFields) -> bool {
         return assign_named_month_parts(&parts, month_pos, fields);
     }
     let mut nums = Vec::with_capacity(parts.len());
-    for part in &parts {
-        let Some(entry) = classify_numeric_part(part) else {
+    for (index, part) in parts.iter().enumerate() {
+        let Some(entry) = classify_date_part(part, index) else {
             return false;
         };
         nums.push(entry);
     }
-    let looks_year = |value: u32, len: usize| len == 4 || value > 31;
+    let looks_year = |value: i64, len: usize| len == 4 || value > 31;
     let (month, day, year) = if looks_year(nums[0].0, nums[0].1) {
-        (nums[1].0, nums[2].0, nums[0].0 as i64)
+        (nums[1].0, nums[2].0, nums[0].0)
     } else {
-        (nums[0].0, nums[1].0, nums[2].0 as i64)
+        (nums[0].0, nums[1].0, nums[2].0)
     };
-    if !(1..=12).contains(&month) || day == 0 || day > 31 {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return false;
     }
-    fields.month = Some(month);
-    fields.day = Some(day);
+    fields.month = Some(month as u32);
+    fields.day = Some(day as u32);
     fields.year = Some(year);
     fields.saw_date = true;
     true
@@ -736,22 +755,14 @@ fn process_zone_token(token: &str, fields: &mut LegacyFields) -> bool {
     }
     false
 }
-fn all_digits_or_dash(text: &str) -> bool {
-    text.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-}
-
 fn process_token(token: &str, fields: &mut LegacyFields) -> bool {
     if token.contains(':') {
-        if let Some(index) = token.find(['T', 't'])
-            && index > 0
-            && all_digits_or_dash(&token[..index])
-        {
-            return process_token(&token[..index], fields)
-                && process_token(&token[index + 1..], fields);
-        }
         return process_time_token(token, fields);
     }
     if token.starts_with('+') || token.starts_with('-') {
+        if token.matches('-').count() >= 2 {
+            return parse_legacy_date_token(token, fields);
+        }
         let Some(offset) = parse_offset_token(token) else {
             return false;
         };
@@ -880,6 +891,13 @@ fn parse_legacy(input: &str, local_offset_ms: i32) -> Option<f64> {
         }
     }
     if !fields.saw_date {
+        return None;
+    }
+    if fields.month.is_some()
+        && fields.day.is_some()
+        && fields.year.is_some()
+        && !fields.numbers.is_empty()
+    {
         return None;
     }
     apply_standalone_numbers(&mut fields);

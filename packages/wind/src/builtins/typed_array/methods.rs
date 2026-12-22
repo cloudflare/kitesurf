@@ -38,50 +38,48 @@ pub(super) fn ta_from_buffer(
     kind: Kind,
     proto: ObjectId,
 ) -> R<Value> {
-    let data = buffer_ref(vm, buf)?;
-    if data.detached {
-        return Err(te(DETACHED));
-    }
     let explicit = args.get(2).is_some_and(|value| !value.is_undefined());
     let offset = if args.get(1).is_some_and(|value| !value.is_undefined()) {
         to_index(vm, host, arg(args, 1))?
     } else {
         0
     };
-    if buffer_ref(vm, buf)?.detached {
-        return Err(te(DETACHED));
-    }
-    let total = buffer_ref(vm, buf)?.bytes.len() as u32;
     let size = kind.elem_size();
     if offset % size != 0 {
         return Err(re("byte offset is not aligned"));
     }
-    if offset > total {
-        return Err(re("byte offset is out of bounds"));
+    let explicit_length = if explicit {
+        Some(to_index(vm, host, arg(args, 2))?)
+    } else {
+        None
+    };
+    if buffer_ref(vm, buf)?.detached {
+        return Err(te(DETACHED));
     }
     let (resizable, _, growable, _) = buffer_meta(vm, buf);
-    let tracking = !explicit && (resizable || growable);
-    let length = if explicit {
-        let length = to_index(vm, host, arg(args, 2))?;
-        if buffer_ref(vm, buf)?.detached {
-            return Err(te(DETACHED));
+    let tracking = explicit_length.is_none() && (resizable || growable);
+    let total = buffer_ref(vm, buf)?.bytes.len() as u32;
+    let length = match explicit_length {
+        Some(length) => {
+            let span = length
+                .checked_mul(size)
+                .and_then(|span| offset.checked_add(span))
+                .ok_or_else(|| re("byte length is out of bounds"))?;
+            if span > total {
+                return Err(re("byte length is out of bounds"));
+            }
+            length
         }
-        length
-    } else {
-        if !tracking && !(total - offset).is_multiple_of(size) {
-            return Err(re("byte length is not a multiple of element size"));
+        None => {
+            if !tracking && !total.is_multiple_of(size) {
+                return Err(re("byte length is not a multiple of element size"));
+            }
+            if offset > total {
+                return Err(re("byte offset is out of bounds"));
+            }
+            (total - offset) / size
         }
-        (total - offset) / size
     };
-    if !tracking {
-        let span = length
-            .checked_mul(size)
-            .and_then(|span| offset.checked_add(span))
-            .ok_or_else(|| re("byte length is out of bounds"))?;
-        if span > total {
-            return Err(re("byte length is out of bounds"));
-        }
-    }
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(buf));
         let view = if tracking {

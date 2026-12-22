@@ -18,23 +18,19 @@ use super::typed_array_ops::TypedArrayKind as Kind;
 use crate::atom::Atom;
 use crate::shape::PropertyFlags;
 use crate::builtins::{
-    FALSE, R, TRUE, arg, ctor, fresh_object, make_array_owned, method, set_prop, sval, to_bool,
-    to_text, with_roots,
+    FALSE, R, TRUE, arg, ctor, fresh_object, method, set_prop, sval, to_bool, to_text, with_roots,
 };
 use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
-use crate::value::{ObjectId, ShapeId, SymbolId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_property, set_property};
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::{NativeFnPtr, Vm, get_property};
 use view::{
-    TAG_AB, TAG_SAB, TAG_TA, buffer_ref, define_getter, dict_proto, element_to_value,
-    install_data_view, install_getter_atom, re, ta_at, ta_buffer, ta_byte_length, ta_byte_offset,
-    ta_checked, ta_fill, ta_length, ta_reverse, ta_reversed, ta_slice, tag_ctor, te, to_index,
+    TAG_AB, TAG_SAB, TAG_TA, define_getter, dict_proto, install_data_view, install_getter_atom, re,
+    ta_at, ta_buffer, ta_byte_length, ta_byte_offset, ta_checked, ta_fill, ta_length, ta_reverse,
+    ta_reversed, ta_slice, tag_ctor, te,
 };
 
-const TA_ITER_TARGET: SymbolId = SymbolId(24);
-const TA_ITER_INDEX: SymbolId = SymbolId(25);
-const TA_ITER_KIND: SymbolId = SymbolId(26);
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 
 const DETACHED: &str = "detached ArrayBuffer";
@@ -126,122 +122,9 @@ fn ta_to_string_tag(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Va
     }
 }
 
-fn make_iter_result(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    done: bool,
-) -> R<Value> {
-    with_roots(vm, |vm| {
-        vm.root_temp(value);
-        let id = fresh_object(
-            vm,
-            ObjectKind::Ordinary,
-            SlabClass::Class0,
-            ShapeId::EMPTY,
-            vm.intrinsics.object_proto,
-        );
-        let result = Value::from_object(id);
-        vm.root_temp(result);
-        let value_atom = vm.atoms.intern("value");
-        let done_atom = vm.atoms.intern("done");
-        set_property(vm, host, result, value_atom, value, false)?;
-        let flag = if done { TRUE } else { FALSE };
-        set_property(vm, host, result, done_atom, flag, false)?;
-        Ok(result)
-    })
-}
-
-fn array_iterator_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<ObjectId> {
-    let Some(array_proto) = vm.intrinsics.array_proto else {
-        return Err(te("missing Array.prototype"));
-    };
-    with_roots(vm, |vm| {
-        let atom = Atom::from_symbol(SYMBOL_ITERATOR);
-        let values = get_property(vm, host, Value::from_object(array_proto), atom)?;
-        vm.root_temp(values);
-        let empty = make_array_owned(vm, Vec::new())?;
-        vm.root_temp(empty);
-        let iter = vm.call_value(values, empty, &[], host)?;
-        let Some(id) = iter.as_object() else {
-            return Err(te("missing iterator prototype"));
-        };
-        vm.heap
-            .proto_of(id)
-            .ok_or_else(|| te("missing iterator prototype"))
-    })
-}
-
 fn ta_make_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, kind: i32) -> R<Value> {
     ta_checked(vm, this)?;
-    let iter_proto = array_iterator_proto(vm, host)?;
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        let id = fresh_object(
-            vm,
-            ObjectKind::Ordinary,
-            SlabClass::Class0,
-            ShapeId::EMPTY,
-            Some(iter_proto),
-        );
-        let iterator = Value::from_object(id);
-        vm.root_temp(iterator);
-        let target_atom = Atom::from_symbol(TA_ITER_TARGET);
-        let index_atom = Atom::from_symbol(TA_ITER_INDEX);
-        let kind_atom = Atom::from_symbol(TA_ITER_KIND);
-        set_property(vm, host, iterator, target_atom, this, false)?;
-        set_property(vm, host, iterator, index_atom, Value::from_i32(0), false)?;
-        set_property(vm, host, iterator, kind_atom, Value::from_i32(kind), false)?;
-        method(vm, host, iterator, "next", ta_iter_next);
-        Ok(iterator)
-    })
-}
-
-fn ta_iter_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        let kind_atom = Atom::from_symbol(TA_ITER_KIND);
-        let kind_value = get_property(vm, host, this, kind_atom)?;
-        let Some(kind) = kind_value.as_i32() else {
-            return Err(te(
-                "TypedArray Iterator next called on incompatible receiver",
-            ));
-        };
-        let target_atom = Atom::from_symbol(TA_ITER_TARGET);
-        let target = get_property(vm, host, this, target_atom)?;
-        if target.is_undefined() {
-            return make_iter_result(vm, host, Value::UNDEFINED, true);
-        }
-        vm.root_temp(target);
-        let parts = ta_checked(vm, target)?;
-        let index_atom = Atom::from_symbol(TA_ITER_INDEX);
-        let index_value = get_property(vm, host, this, index_atom)?;
-        let index = to_index(vm, host, index_value)?;
-        if index >= parts.view.length {
-            set_property(vm, host, this, target_atom, Value::UNDEFINED, false)?;
-            return make_iter_result(vm, host, Value::UNDEFINED, true);
-        }
-        let value = if kind == 0 {
-            Value::from_number(f64::from(index))
-        } else {
-            let data = buffer_ref(vm, parts.buf)?;
-            let element = super::typed_array_ops::get_elem(data, &parts.view, index)?
-                .ok_or_else(|| te("TypedArray view is out of bounds"))?;
-            let value = element_to_value(vm, parts.kind, element)?;
-            vm.root_temp(value);
-            if kind == 1 {
-                value
-            } else {
-                let pair = make_array_owned(vm, vec![Value::from_number(f64::from(index)), value])?;
-                vm.root_temp(pair);
-                pair
-            }
-        };
-        vm.root_temp(value);
-        let next_index = Value::from_number(f64::from(index + 1));
-        set_property(vm, host, this, index_atom, next_index, false)?;
-        make_iter_result(vm, host, value, false)
-    })
+    super::array::create_array_iterator(vm, host, this, kind)
 }
 
 fn ta_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {

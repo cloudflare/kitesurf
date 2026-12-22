@@ -123,27 +123,47 @@ pub(super) fn dv_byte_offset(
     Ok(Value::from_number(f64::from(view.byte_offset)))
 }
 
+const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
+
+fn dv_index(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<f64> {
+    let number = to_num_with_host(vm, host, value)?;
+    if number.is_nan() {
+        return Ok(0.0);
+    }
+    let trunc = number.trunc();
+    if !(0.0..=MAX_INDEX).contains(&trunc) {
+        return Err(re("invalid integer index"));
+    }
+    Ok(trunc)
+}
+
 fn dv_get(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kind) -> R<Value> {
     let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
-    let offset = to_index(vm, host, arg(args, 0))?;
+    let offset = dv_index(vm, host, arg(args, 0))?;
     let little = args.len() > 1 && to_bool(vm, arg(args, 1));
     let view = dv_bounds(vm, buf, view, tracking)?;
     let data = buffer_ref(vm, buf)?;
-    let element = data_view::get_value(data, &view, offset, kind, little)?;
+    if offset > f64::from(u32::MAX) {
+        return Err(re("offset is outside the bounds of the DataView"));
+    }
+    let element = data_view::get_value(data, &view, offset as u32, kind, little)?;
     element_to_value(vm, kind, element)
 }
 
 fn dv_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kind) -> R<Value> {
     let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
+    let offset = dv_index(vm, host, arg(args, 0))?;
     if buffer_is_immutable(vm, buf) {
         return Err(te("immutable ArrayBuffer"));
     }
-    let offset = to_index(vm, host, arg(args, 0))?;
     let little = args.len() > 2 && to_bool(vm, arg(args, 2));
     let element = value_to_element(vm, host, kind, arg(args, 1))?;
     let view = dv_bounds(vm, buf, view, tracking)?;
+    if offset > f64::from(u32::MAX) {
+        return Err(re("offset is outside the bounds of the DataView"));
+    }
     let data = buffer_mut(vm, buf)?;
-    data_view::set_value(data, &view, offset, kind, little, element)?;
+    data_view::set_value(data, &view, offset as u32, kind, little, element)?;
     Ok(Value::UNDEFINED)
 }
 
