@@ -124,15 +124,15 @@ const V8_HELPERS = `<!doctype html><title>bridge fastpath</title><script>
   window.__v8GrabMethod = function (obj) {
     const first = obj.m;
     window.__stashedMethod = first;
-    return [obj.m === first, first(1), first.name, first.length].join("|");
+    return [obj.m === first, first.call(obj, 1), first.name, first.length].join("|");
   };
   window.__v8AfterSwap = function (obj) {
     const fresh = obj.m;
     const stashed = window.__stashedMethod;
     return [
       fresh === obj.m,
-      fresh(2),
-      stashed(3),
+      fresh.call(obj, 2),
+      stashed.call(obj, 3),
       stashed === fresh,
       fresh.name,
       fresh.length,
@@ -141,7 +141,7 @@ const V8_HELPERS = `<!doctype html><title>bridge fastpath</title><script>
   window.__v8AssignMethodFromV8 = function (obj) {
     obj.m = obj.second;
     const m = obj.m;
-    return [m === obj.m, m(4), m.name, m.length].join("|");
+    return [m === obj.m, m.call(obj, 4), m.name, m.length].join("|");
   };
   window.__v8ReadOwn = function (obj) {
     return [obj.num, obj.str, obj.flag, obj.nested.n, obj.nested.label].join("|");

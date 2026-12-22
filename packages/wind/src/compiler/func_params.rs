@@ -237,7 +237,10 @@ impl<'a> Compiler<'a> {
                         self.bind_pattern_from_reg(inner, plan.slot, span)?;
                     }
                 }
-                ParamKind::Destructure => self.bind_pattern_from_reg(plan.pat, plan.slot, span)?,
+                ParamKind::Destructure => {
+                    let span = self.arena.pat(plan.pat).span;
+                    self.bind_pattern_from_reg(plan.pat, plan.slot, span)?;
+                }
             }
         }
         Ok(())
@@ -325,6 +328,7 @@ impl<'a> Compiler<'a> {
         self.bind_label(skip);
         self.free_temps(mark);
         if !self.param_uses_slot(inner, moved) && !inner.is_none() {
+            let span = self.arena.pat(inner).span;
             self.bind_pattern_from_reg(inner, slot, span)?;
         }
         Ok(())

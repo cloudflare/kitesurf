@@ -4,6 +4,9 @@
 
 //! Iterator protocol lookup and next-result validation.
 
+use crate::vm::call_text::value_not_a_function;
+use crate::vm::known_error::{not_an_object, value_not_iterable};
+
 use super::*;
 
 #[rustfmt::skip]
@@ -15,7 +18,7 @@ pub(super) fn iterator_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: 
     if property::is_callable(vm, method) {
         return Ok(Some(method));
     }
-    Err(type_error("@@iterator is not callable"))
+    Err(value_not_iterable(vm, value))
 }
 
 pub(super) fn iterator_pair(
@@ -28,11 +31,11 @@ pub(super) fn iterator_pair(
     };
     let iterator = vm.call_value(method, value, &[], host)?;
     if !iterator.is_object() {
-        return Err(type_error("iterator is not an object"));
+        return Err(not_an_object(vm, iterator, CHECK_ITERATOR));
     }
     let next = property::get_property(vm, host, iterator, Atom::NEXT)?;
     if !property::is_callable(vm, next) {
-        return Err(type_error("iterator next is not a function"));
+        return Err(value_not_a_function(vm, next));
     }
     Ok(Some((iterator, next)))
 }
@@ -43,15 +46,14 @@ pub(crate) fn get_iterator(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
 ) -> Result<(Value, Value), JsError> {
-    let method =
-        iterator_method(vm, host, value)?.ok_or_else(|| type_error("value is not iterable"))?;
+    let method = iterator_method(vm, host, value)?.ok_or_else(|| value_not_iterable(vm, value))?;
     let iterator = vm.call_value(method, value, &[], host)?;
     if !iterator.is_object() {
-        return Err(type_error("iterator is not an object"));
+        return Err(not_an_object(vm, iterator, CHECK_ITERATOR));
     }
     let next = property::get_property(vm, host, iterator, Atom::NEXT)?;
     if !property::is_callable(vm, next) {
-        return Err(type_error("iterator next is not a function"));
+        return Err(value_not_a_function(vm, next));
     }
     Ok((iterator, next))
 }
@@ -59,7 +61,7 @@ pub(crate) fn get_iterator(
 #[rustfmt::skip]
 pub(crate) fn protocol_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value, next: Value) -> Result<(Value, bool), JsError> {
     let step = vm.call_value(next, iterator, &[], host)?;
-    if !step.is_object() { return Err(type_error("iterator result is not an object")); }
+    if !step.is_object() { return Err(not_an_object(vm, step, CHECK_STEP_RESULT)); }
     let done = property::get_property(vm, host, step, Atom::DONE)?;
     if ops::to_boolean(vm, done) { return Ok((Value::UNDEFINED, true)); }
     Ok((property::get_property(vm, host, step, Atom::VALUE)?, false))

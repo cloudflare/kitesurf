@@ -6,7 +6,8 @@
 
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;
-use crate::compiler::bytecode::{DEFINE_FUNCTION_NAME, ExtOp};
+use crate::builtins::describe::value_text;
+use crate::compiler::bytecode::{DEFINE_FUNCTION_NAME, ExtOp, KnownError};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_IS_PROTO, ObjectKind, PromiseState};
 use crate::host::HostHooks;
@@ -15,8 +16,8 @@ use crate::value::{ChunkId, Value};
 
 use super::frame::FRAME_HAS_COLD;
 use super::{
-    decode_extop, exception, iter, ops, property, property_cold, sign_extend_24, upvalue,
-    ExtOutcome, OpResult, Vm,
+    decode_extop, exception, iter, known_error, ops, property, property_cold, sign_extend_24,
+    upvalue, ExtOutcome, OpResult, Vm,
 };
 
 mod call_spread;
@@ -363,10 +364,11 @@ fn run_ext(
             let key = read_reg(vm, base, args.b0());
             let target = read_reg(vm, base, args.b1());
             if !target.is_object() {
-                let error = JsError::new(
-                    ErrorKind::TypeError,
-                    "right-hand side of 'in' is not an object",
-                );
+                let error = property::type_error(&format!(
+                    "Cannot use 'in' operator to search for '{}' in {}",
+                    value_text(vm, key),
+                    value_text(vm, target)
+                ));
                 return error_outcome(vm, instr_pc, error);
             }
             let result = vm.with_root(target, |vm| {
@@ -522,34 +524,28 @@ fn run_ext(
         }
         ExtOp::Throw => {
             let value = read_reg(vm, base, args.reg0());
+            if let Some(known) = KnownError::from_payload(payload) {
+                let error = known_error::known_error(vm, instr_pc, known, value, payload);
+                return error_outcome(vm, instr_pc, error);
+            }
             let result = exception::throw_from_finally(vm, instr_pc, value);
             from_op_result(result)
         }
         ExtOp::CheckTdz => {
             let value = read_reg(vm, base, args.reg0());
             if value.is_empty() {
-                error_outcome(
-                    vm,
-                    instr_pc,
-                    JsError::new(
-                        ErrorKind::ReferenceError,
-                        "Cannot access before initialization",
-                    ),
-                )
-            } else {
-                ExtOutcome::Continue
+                let error = known_error::uninitialized(vm, instr_pc);
+                return error_outcome(vm, instr_pc, error);
             }
+            ExtOutcome::Continue
         }
         ExtOp::CheckObject => {
-            if read_reg(vm, base, args.reg0()).is_object() {
-                ExtOutcome::Continue
-            } else {
-                error_outcome(
-                    vm,
-                    instr_pc,
-                    JsError::new(ErrorKind::TypeError, "iterator result is not an object"),
-                )
+            let value = read_reg(vm, base, args.reg0());
+            if value.is_object() {
+                return ExtOutcome::Continue;
             }
+            let error = known_error::not_an_object(vm, value, payload);
+            error_outcome(vm, instr_pc, error)
         }
         ExtOp::CloseUpvals => {
             let frame = vm.frames.last().copied();
@@ -592,6 +588,11 @@ fn run_ext(
                 value: base + usize::from(args.reg0()),
                 iter: base + usize::from(args.arg0 >> 8),
             };
+            let source = read_reg(vm, base, args.reg0());
+            if op == ExtOp::IterOpen && source.is_nullish() {
+                let error = known_error::not_iterable(vm, instr_pc, source);
+                return error_outcome(vm, instr_pc, error);
+            }
             match iter::run_builtin(vm, host, op, regs) {
                 Ok(true) => {
                     *pc = (i64::from(instr_pc) + 2 + super::sign_extend_24(payload)) as u32;

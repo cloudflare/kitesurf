@@ -59,7 +59,7 @@ pub(crate) fn is_user_private(vm: &Vm, atom: Atom) -> bool {
 fn private_owner(vm: &Vm, target: Value, atom: Atom, no_brand: &str) -> R<(ObjectId, Entry)> {
     let id = target.as_object().ok_or_else(|| {
         if target.is_empty() {
-            JsError::new(ErrorKind::ReferenceError, "uninitialized this")
+            super::known_error::missing_super()
         } else {
             property::type_error(no_brand)
         }
@@ -258,12 +258,14 @@ pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> Retu
         if !value.is_object() {
             if chunk_is_derived_ctor(vm, frame.chunk) {
                 if !value.is_undefined() {
-                    let e = JsError::new(ErrorKind::TypeError, "bad derived return");
+                    let e = JsError::new(
+                        ErrorKind::TypeError,
+                        "Derived constructors may only return object or undefined",
+                    );
                     return construct_return_error(vm, frame, e);
                 }
                 if instance.is_empty() {
-                    let e = JsError::new(ErrorKind::ReferenceError, "must call super");
-                    return construct_return_error(vm, frame, e);
+                    return construct_return_error(vm, frame, super::known_error::missing_super());
                 }
             }
             value = instance;

@@ -2,40 +2,43 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Names the callee in "is not a function" from the source text, in the words that V8 uses.
+//! Names a callee or another expression in an error from the source text, as V8 prints it.
+
+use std::sync::Arc;
 
 use crate::atom::AtomTable;
+use crate::builtins::describe::call_site_text;
 use crate::builtins::number_ops::number_to_string;
 use crate::compiler::expr::unwrap_paren;
-use crate::error::{ErrorKind, JsError};
+use crate::error::{ErrorKind, JsError, Span};
 use crate::parser::ast::{
     ArrayElem, AstArena, BinaryOp, ExprId, ExprKind, LogicalOp, MemberProp, Range, TemplatePart,
     UnaryOp, UpdateOp,
 };
-use crate::parser::parse_callee_text;
+use crate::parser::parse_site_text;
 use crate::value::{ChunkId, Value};
 
 use super::Vm;
 
-/// A longer callee is not worth parsing for a message.
-const MAX_CALLEE_BYTES: usize = 1024;
+/// A longer expression is not worth parsing for a message.
+const MAX_SITE_BYTES: usize = 1024;
 const UNNAMED: &str = "(intermediate value)";
 
 /// The error for calling `callee` with the instruction at `instr_pc`.
 pub(super) fn not_a_function(vm: &mut Vm, instr_pc: u32, callee: Value) -> JsError {
-    let text = callee_text(vm, instr_pc, false).unwrap_or_else(|| value_text(vm, callee));
+    let text = callee_text(vm, instr_pc, false).unwrap_or_else(|| call_site_text(vm, callee));
     JsError::new(ErrorKind::TypeError, format!("{text} is not a function"))
 }
 
 /// The error for `new` with a `callee` that is not a constructor.
 pub(super) fn not_a_constructor(vm: &mut Vm, instr_pc: u32, callee: Value) -> JsError {
-    let text = callee_text(vm, instr_pc, true).unwrap_or_else(|| value_text(vm, callee));
+    let text = callee_text(vm, instr_pc, true).unwrap_or_else(|| call_site_text(vm, callee));
     JsError::new(ErrorKind::TypeError, format!("{text} is not a constructor"))
 }
 
 /// The error for a `callee` that native code calls, which has no text in the script.
 pub(super) fn value_not_a_function(vm: &Vm, callee: Value) -> JsError {
-    let text = value_text(vm, callee);
+    let text = call_site_text(vm, callee);
     JsError::new(ErrorKind::TypeError, format!("{text} is not a function"))
 }
 
@@ -54,52 +57,83 @@ pub(super) fn class_without_new(vm: &Vm, chunk: ChunkId) -> JsError {
     JsError::new(ErrorKind::TypeError, text)
 }
 
-/// Calls that the engine adds, such as those of an iterator, have an empty span and no text.
-fn callee_text(vm: &mut Vm, instr_pc: u32, construct: bool) -> Option<String> {
-    let chunk = vm.chunks.get(vm.frames.last()?.chunk)?;
-    let span = *chunk.as_resident()?.spans.get(instr_pc as usize)?;
-    let (source, _) = chunk.text.clone()?;
+/// The parsed source text of an instruction.
+pub(super) struct Site<'a> {
+    pub(super) arena: &'a AstArena,
+    pub(super) atoms: &'a AtomTable,
+    pub(super) text: &'a str,
+    pub(super) expr: ExprId,
+}
+
+/// Runs `body` on the expression at `instr_pc`. Code that the engine adds, such as the calls of
+/// an iterator, has an empty span and no text.
+pub(super) fn with_site<T>(
+    vm: &mut Vm,
+    instr_pc: u32,
+    body: impl FnOnce(Site<'_>) -> T,
+) -> Option<T> {
+    let (source, span) = site_source(vm, instr_pc)?;
     let text = source.get(span.start as usize..span.end as usize)?;
-    if text.is_empty() {
+    if text.is_empty() || text.len() > MAX_SITE_BYTES {
         return None;
     }
-    if text.len() > MAX_CALLEE_BYTES {
-        return Some(UNNAMED.to_owned());
-    }
-    let (arena, expr) = parse_callee_text(text, &mut vm.atoms)?;
-    let callee = match arena.expr(expr).kind {
-        ExprKind::New { callee, .. } if construct => callee,
-        _ if construct => return None,
-        _ => expr,
-    };
-    let mut printer = Printer {
+    let (arena, expr) = parse_site_text(text, &mut vm.atoms)?;
+    Some(body(Site {
         arena: &arena,
         atoms: &vm.atoms,
         text,
-        out: String::new(),
-    };
-    printer.print(callee);
-    Some(printer.out)
+        expr,
+    }))
 }
 
-fn value_text(vm: &Vm, value: Value) -> String {
-    if let Some(id) = value.as_string() {
-        let text = vm.heap.strings.to_rust_string_lossy(id);
-        return format!("string \"{text}\"");
+fn site_source(vm: &Vm, instr_pc: u32) -> Option<(Arc<str>, Span)> {
+    let chunk = vm.chunks.get(vm.frames.last()?.chunk)?;
+    let span = *chunk.as_resident()?.spans.get(instr_pc as usize)?;
+    let (source, _) = chunk.text.clone()?;
+    Some((source, span))
+}
+
+/// Whether the script holds the text of the instruction, even when it is not an expression.
+pub(super) fn site_has_text(vm: &Vm, instr_pc: u32) -> bool {
+    site_source(vm, instr_pc).is_some_and(|(_, span)| span.end > span.start)
+}
+
+/// The expression at `instr_pc` as V8 prints it. A parameter or a loop variable has the text of
+/// its pattern there, which `is_pattern` finds, and not the text of a value.
+pub(super) fn site_text(
+    vm: &mut Vm,
+    instr_pc: u32,
+    is_pattern: fn(&ExprKind) -> bool,
+) -> Option<String> {
+    with_site(vm, instr_pc, |site| {
+        let found = is_pattern(&site.arena.expr(site.expr).kind);
+        (!found).then(|| site.print(site.expr))
+    })?
+}
+
+fn callee_text(vm: &mut Vm, instr_pc: u32, construct: bool) -> Option<String> {
+    let (_, span) = site_source(vm, instr_pc)?;
+    if (span.end - span.start) as usize > MAX_SITE_BYTES {
+        return Some(UNNAMED.to_owned());
     }
-    if let Some(flag) = value.as_bool() {
-        return format!("boolean {flag}");
+    with_site(vm, instr_pc, |site| match site.arena.expr(site.expr).kind {
+        ExprKind::New { callee, .. } if construct => Some(site.print(callee)),
+        _ if construct => None,
+        _ => Some(site.print(site.expr)),
+    })?
+}
+
+impl Site<'_> {
+    fn print(&self, expr: ExprId) -> String {
+        let mut printer = Printer {
+            arena: self.arena,
+            atoms: self.atoms,
+            text: self.text,
+            out: String::new(),
+        };
+        printer.print(expr);
+        printer.out
     }
-    if let Some(number) = value.as_f64() {
-        return format!("number {}", number_to_string(number, 10));
-    }
-    if value.is_null() {
-        return "object null".to_owned();
-    }
-    if value.is_undefined() {
-        return "undefined".to_owned();
-    }
-    "object".to_owned()
 }
 
 struct Printer<'a> {

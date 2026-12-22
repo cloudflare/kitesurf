@@ -779,7 +779,9 @@ fn instance_of_rooted(
     right: Value,
 ) -> Result<bool, JsError> {
     let Some(ctor) = right.as_object() else {
-        return Err(type_error("right-hand side of instanceof is not callable"));
+        return Err(type_error(
+            "Right-hand side of 'instanceof' is not an object",
+        ));
     };
     let header = vm.heap.header(ctor);
     if header.kind != ObjectKind::Host {
@@ -788,7 +790,9 @@ fn instance_of_rooted(
     }
     let callable = header.flags & FLAG_CALLABLE != 0;
     if !callable {
-        return Err(type_error("right-hand side of instanceof is not callable"));
+        return Err(type_error(
+            "Right-hand side of 'instanceof' is not callable",
+        ));
     }
     if let Some(result) = host.host_instanceof(vm, left, header.host_handle()) {
         return result;

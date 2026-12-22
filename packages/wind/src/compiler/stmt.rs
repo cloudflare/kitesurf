@@ -449,7 +449,8 @@ impl<'a> Compiler<'a> {
         let tmp = self.alloc_temp(span)?;
         let result = self.compile_expr_to(init, tmp);
         if result.is_ok() {
-            self.bind_pattern_from_reg(pat, tmp, span)?;
+            let init_span = self.arena.expr(init).span;
+            self.bind_pattern_from_reg(pat, tmp, init_span)?;
         }
         self.free_temps(mark);
         result

@@ -7,15 +7,18 @@
 use crate::atom::Atom;
 use crate::builtins::generator::GENERATOR_PROTO_GLOBAL;
 use crate::builtins::symbol::{SYMBOL_ASYNC_ITERATOR, SYMBOL_ITERATOR};
-use crate::compiler::bytecode::{ChunkFlags, YIELD_RETURN_PATH};
+use crate::compiler::bytecode::{
+    CHECK_ASYNC_ITERATOR, CHECK_ITERATOR, CHECK_STEP_RESULT, ChunkFlags, YIELD_RETURN_PATH,
+};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, GeneratorData, GeneratorState, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, ShapeId, StringId, SymbolId, Value};
 
 use super::{
-    CallFrame, CallFrameCold, ExtOutcome, FRAME_HAS_COLD, FRAME_IS_GENERATOR, FRAME_IS_GUARDED,
-    FRAME_IS_INVOKE, FRAME_IS_STRICT, OpResult, RunStep, Vm, ops, property, property_cold,
+    call_text, known_error, CallFrame, CallFrameCold, ExtOutcome, FRAME_HAS_COLD,
+    FRAME_IS_GENERATOR, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_STRICT, OpResult, RunStep, Vm,
+    ops, property, property_cold,
 };
 
 /// One live iterator record identified by an internal integer token.
@@ -127,7 +130,7 @@ pub(crate) fn get_iter(
         return push_state(vm, host, IteratorState::String { id, index: 0 });
     }
     let Some(id) = source.as_object() else {
-        return Err(type_error("value is not iterable"));
+        return Err(known_error::value_not_iterable(vm, source));
     };
     if let Some((iterator, next)) = iterator_pair(vm, host, source)? {
         return push_state(vm, host, IteratorState::Protocol { iterator, next });
@@ -538,7 +541,7 @@ fn iterator_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) -> 
     let outcome = (|| -> Result<Value, StepError> {
         let key = crate::builtins::sval(vm, "next");
         let next = user_get(vm, host, iterator, key)?;
-        if !property::is_callable(vm, next) { return Err(StepError::Error(type_error("iterator next is not a function"))); }
+        if !property::is_callable(vm, next) { return Err(StepError::Error(call_text::value_not_a_function(vm, next))); }
         Ok(next)
     })();
     vm.exit_roots(base); outcome
@@ -550,16 +553,16 @@ pub(super) fn iterator_from(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Va
         if !method.is_undefined() && !method.is_null() {
             if !property::is_callable(vm, method) { return Err(StepError::Error(type_error("@@asyncIterator is not callable"))); }
             let iterator = user_call(vm, host, method, value, &[])?;
-            if !iterator.is_object() { return Err(StepError::Error(type_error("iterator is not an object"))); }
+            if !iterator.is_object() { return Err(StepError::Error(known_error::not_an_object(vm, iterator, CHECK_ASYNC_ITERATOR))); }
             let next = iterator_next(vm, host, iterator)?;
             return Ok((iterator, next));
         }
     }
     let method = user_get(vm, host, value, Value::from_symbol(SYMBOL_ITERATOR))?;
-    if method.is_undefined() || method.is_null() { return Err(StepError::Error(type_error("value is not iterable"))); }
-    if !property::is_callable(vm, method) { return Err(StepError::Error(type_error("@@iterator is not callable"))); }
+    if method.is_undefined() || method.is_null() { return Err(StepError::Error(known_error::value_not_iterable(vm, value))); }
+    if !property::is_callable(vm, method) { return Err(StepError::Error(known_error::value_not_iterable(vm, value))); }
     let iterator = user_call(vm, host, method, value, &[])?;
-    if !iterator.is_object() { return Err(StepError::Error(type_error("iterator is not an object"))); }
+    if !iterator.is_object() { return Err(StepError::Error(known_error::not_an_object(vm, iterator, CHECK_ITERATOR))); }
     let next = iterator_next(vm, host, iterator)?;
     if async_gen {
         let wrapper = async_from_sync(vm, host, iterator, next).map_err(StepError::Error)?;
@@ -572,7 +575,7 @@ pub(super) fn iterator_from(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Va
 fn step_result(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, result: Value) -> Result<StepResult, StepError> {
     let base = vm.enter_roots(); vm.root_temp(result);
     let outcome = (|| -> Result<StepResult, StepError> {
-        if !result.is_object() { return Err(StepError::Error(type_error("iterator result is not an object"))); }
+        if !result.is_object() { return Err(StepError::Error(known_error::not_an_object(vm, result, CHECK_STEP_RESULT))); }
         let done_key = crate::builtins::sval(vm, "done");
         let done = user_get(vm, host, result, done_key)?;
         if ops::to_boolean(vm, done) {

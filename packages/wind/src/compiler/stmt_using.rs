@@ -408,7 +408,7 @@ impl<'a> Compiler<'a> {
             self.emit_bool(true, resource.active_reg, span);
             self.emit_jmp_label(done_label, span);
             self.bind_label(missing_label);
-            self.emit_using_type_error(span)?;
+            self.emit_throw_known(KnownError::NoDisposeMethod, 0, span);
             self.bind_label(done_label);
         } else {
             let missing_label = self.new_label();
@@ -427,7 +427,7 @@ impl<'a> Compiler<'a> {
             self.emit_bool(true, resource.active_reg, span);
             self.emit_jmp_label(done_label, span);
             self.bind_label(missing_label);
-            self.emit_using_type_error(span)?;
+            self.emit_throw_known(KnownError::NoDisposeMethod, 0, span);
             self.bind_label(done_label);
         }
         self.free_temps(mark);
@@ -495,7 +495,7 @@ impl<'a> Compiler<'a> {
             self.emit_abc(Opcode::StrictEq, cmp, kind, key, span);
             self.emit_jmp_if_true_label(cmp, ok, span);
         }
-        self.emit_using_type_error(span)?;
+        self.emit_throw_known(KnownError::NotDisposable, 0, span);
         self.bind_label(ok);
         self.free_temps(mark);
         Ok(())
@@ -512,21 +512,8 @@ impl<'a> Compiler<'a> {
         self.emit_abc(Opcode::StrictEq, cmp, kind, key, span);
         let ok = self.new_label();
         self.emit_jmp_if_true_label(cmp, ok, span);
-        self.emit_using_type_error(span)?;
+        self.emit_throw_known(KnownError::NoDisposeMethod, 0, span);
         self.bind_label(ok);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    fn emit_using_type_error(&mut self, span: Span) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(2, span)?;
-        let atom = self.atoms.intern("TypeError");
-        let idx = self.chunk_atom_idx(atom)?;
-        self.emit_abx(Opcode::GetGlobalIc, base, idx, span);
-        self.emit_undefined(base + 1, span);
-        self.emit_abc(Opcode::Call, base, 0, 0, span.point());
-        self.emit_ext(ExtOp::Throw, base as u16, 0, span);
         self.free_temps(mark);
         Ok(())
     }

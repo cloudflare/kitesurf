@@ -6,7 +6,7 @@
 
 use crate::atom::Atom;
 use crate::builtins::symbol::{SYMBOL_ASYNC_ITERATOR, SYMBOL_ITERATOR};
-use crate::compiler::bytecode::{ExtOp, Opcode};
+use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, PendingHandler};
 use crate::compiler::scope::{pattern_names, BindingKind, NameList};
 use crate::error::Span;
@@ -80,7 +80,7 @@ impl<'a> Compiler<'a> {
         let result = self.compile_for_iter_body(
             kind,
             left,
-            obj,
+            (obj, self.arena.expr(right).span),
             body,
             labels,
             span,
@@ -142,7 +142,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         kind: IterKind,
         left: &ForHead,
-        obj: u8,
+        (obj, obj_span): (u8, Span),
         body: StmtId,
         labels: &[Atom],
         span: Span,
@@ -159,8 +159,10 @@ impl<'a> Compiler<'a> {
         };
         self.emit_bool(false, exhausted, span);
         match kind {
-            IterKind::Sync => self.emit_sync_iterator_setup(iter, next, obj, span)?,
-            IterKind::Await => self.emit_async_iterator_setup(iter, next, async_mode, obj, span)?,
+            IterKind::Sync => self.emit_sync_iterator_setup(iter, next, obj, obj_span)?,
+            IterKind::Await => {
+                self.emit_async_iterator_setup(iter, next, async_mode, obj, obj_span)?;
+            }
         }
 
         let loop_label = self.new_label();
@@ -206,7 +208,7 @@ impl<'a> Compiler<'a> {
         } else {
             self.emit_call_zero(result, next, iter, span)?;
         }
-        self.emit_check_object(result, span);
+        self.emit_check_object(result, CHECK_STEP_RESULT, span);
         let done_reg = self.alloc_temp(span)?;
         let done_atom = self.atoms.intern("done");
         self.emit_get_prop_atom(done_reg, result, done_atom, span)?;
@@ -298,6 +300,7 @@ impl<'a> Compiler<'a> {
                     if kind.is_using() {
                         self.emit_using_head_binding(ctx, decl.pat, val, span)?;
                     } else {
+                        let span = self.arena.pat(decl.pat).span;
                         self.bind_pattern_from_reg(decl.pat, val, span)?;
                     }
                 }
@@ -325,12 +328,8 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let method = self.alloc_temp(span)?;
         self.emit_iterator_method(method, obj, SYMBOL_ITERATOR, span)?;
-        let present = self.new_label();
-        self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, method, present, span);
-        self.emit_throw_type_error(span)?;
-        self.bind_label(present);
-        self.emit_call_zero(iter, method, obj, span)?;
-        self.emit_check_object(iter, span);
+        self.emit_create_iterator(iter, method, obj, span)?;
+        self.emit_check_object(iter, CHECK_ITERATOR, span);
         self.emit_get_prop_atom(next, iter, Atom::NEXT, span)?;
         self.free_temps(mark);
         self.bind_label(ready);
@@ -352,7 +351,7 @@ impl<'a> Compiler<'a> {
         let ready = self.new_label();
         self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, method, sync_init, span);
         self.emit_call_zero(iter, method, obj, span)?;
-        self.emit_require_object(iter, span)?;
+        self.emit_check_object(iter, CHECK_ASYNC_ITERATOR, span);
         let next_atom = self.atoms.intern("next");
         self.emit_get_prop_atom(next, iter, next_atom, span)?;
         self.emit_bool(true, async_mode, span);
@@ -361,10 +360,10 @@ impl<'a> Compiler<'a> {
         self.emit_iterator_method(method, obj, SYMBOL_ITERATOR, span)?;
         let present = self.new_label();
         self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, method, present, span);
-        self.emit_throw_type_error(span)?;
+        self.emit_throw_known(KnownError::NotAsyncIterable, obj, span);
         self.bind_label(present);
         self.emit_call_zero(iter, method, obj, span)?;
-        self.emit_require_object(iter, span)?;
+        self.emit_check_object(iter, CHECK_ITERATOR, span);
         self.emit_get_prop_atom(next, iter, next_atom, span)?;
         self.emit_call_hidden_two(method, "\0ks_async_from_sync_create", iter, next, span)?;
         self.emit_mov(iter, method, span);
@@ -466,7 +465,7 @@ impl<'a> Compiler<'a> {
         if is_async {
             self.emit_ext(ExtOp::Await, result as u16, result as u32, span);
         }
-        self.emit_require_object(result, span)?;
+        self.emit_check_object(result, CHECK_STEP_RESULT, span);
         self.bind_label(skip_call);
         self.bind_label(try_end);
         self.emit_jmp_label(done, span);
@@ -518,12 +517,22 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_require_object(&mut self, reg: u8, span: Span) -> Result<(), JsError> {
-        let non_null = self.new_label();
-        self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, reg, non_null, span);
-        self.emit_throw_type_error(span)?;
-        self.bind_label(non_null);
-        self.emit_require_typeof_any(reg, &["object", "function"], span)
+    /// Calls the method that creates an iterator. A failure says that `source` is not iterable.
+    pub(in crate::compiler) fn emit_create_iterator(
+        &mut self,
+        dst: u8,
+        method: u8,
+        source: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(2, span)?;
+        self.emit_mov(base, method, span);
+        self.emit_mov(base + 1, source, span);
+        self.emit_abc(Opcode::Call, base, 0, CALL_ITERATOR_METHOD, span);
+        self.emit_mov(dst, base, span);
+        self.free_temps(mark);
+        Ok(())
     }
 
     fn emit_call_zero(
@@ -558,43 +567,6 @@ impl<'a> Compiler<'a> {
         let key = self.alloc_temp(span)?;
         self.emit_atom_key_const(atom, key, span)?;
         self.emit_abc(Opcode::GetElem, dst, object, key, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    fn emit_require_typeof_any(
-        &mut self,
-        reg: u8,
-        names: &[&str],
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let kind = self.alloc_temp(span)?;
-        let key = self.alloc_temp(span)?;
-        let cmp = self.alloc_temp(span)?;
-        self.emit_ext(ExtOp::TypeOf, kind as u16, reg as u32, span);
-        let ok = self.new_label();
-        for name in names {
-            let atom = self.atoms.intern(name);
-            self.emit_atom_key_const(atom, key, span)?;
-            self.emit_abc(Opcode::StrictEq, cmp, kind, key, span);
-            self.emit_jmp_if_true_label(cmp, ok, span);
-        }
-        self.emit_throw_type_error(span)?;
-        self.bind_label(ok);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    fn emit_throw_type_error(&mut self, span: Span) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(2, span)?;
-        let atom = self.atoms.intern("TypeError");
-        let idx = self.chunk_atom_idx(atom)?;
-        self.emit_abx(Opcode::GetGlobalIc, base, idx, span);
-        self.emit_undefined(base + 1, span);
-        self.emit_abc(Opcode::Call, base, 0, 0, span.point());
-        self.emit_ext(ExtOp::Throw, base as u16, 0, span);
         self.free_temps(mark);
         Ok(())
     }

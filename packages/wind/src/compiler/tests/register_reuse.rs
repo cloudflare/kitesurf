@@ -900,7 +900,7 @@ fn sibling_for_of_loops_reuse_registers_without_closes() {
     let source = format!("function f() {{ {loops} }} f();");
     let (chunks, atoms, _) = compile_source(&source).expect("compile");
     let body = function_body(&chunks, &atoms, "f");
-    assert_eq!(body.max_regs, 17);
+    assert_eq!(body.max_regs, 14);
     assert_eq!(close_upvals(body), 0);
 }
 

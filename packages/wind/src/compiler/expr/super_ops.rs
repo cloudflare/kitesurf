@@ -41,12 +41,9 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(crate) fn emit_raise_type_error(&mut self, span: Span) -> Result<(), JsError> {
-        self.emit_throw_named_error("TypeError", span)
-    }
-
-    pub(crate) fn emit_throw_reference_error(&mut self, span: Span) -> Result<(), JsError> {
-        self.emit_throw_named_error("ReferenceError", span)
+    /// Throws an error of the engine about the value in `reg`, which some kinds ignore.
+    pub(crate) fn emit_throw_known(&mut self, known: KnownError, reg: u8, span: Span) {
+        self.emit_ext(ExtOp::Throw, u16::from(reg), known as u32, span);
     }
 
     /// Evaluates a call assignment target for its side effects, then throws the web-compat
@@ -65,21 +62,8 @@ impl<'a> Compiler<'a> {
         let result = self.compile_expr_to(target, tmp);
         self.free_temps(mark);
         result?;
-        self.emit_throw_reference_error(span)?;
+        self.emit_throw_known(KnownError::InvalidAssignTarget, 0, span);
         Ok(true)
-    }
-
-    fn emit_throw_named_error(&mut self, name: &str, span: Span) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(2, span)?;
-        let ctor = self.alloc_temp(span)?;
-        self.emit_load_named_global(ctor, name, span)?;
-        self.emit_mov(base, ctor, span);
-        self.emit_undefined(base + 1, span);
-        self.emit_abc(Opcode::Call, base, 0, 0, span.point());
-        self.emit_ext(ExtOp::Throw, base as u16, 0, span);
-        self.free_temps(mark);
-        Ok(())
     }
 
     // SetFunctionName is an internal definition, not a call through the page's
@@ -121,9 +105,9 @@ impl<'a> Compiler<'a> {
         self.emit_define_function_name(dst, atom, span)
     }
 
-    /// Throws a TypeError unless `reg` holds an object.
-    pub(crate) fn emit_check_object(&mut self, reg: u8, span: Span) {
-        self.emit_ext(ExtOp::CheckObject, u16::from(reg), 0, span);
+    /// Throws a TypeError unless `reg` holds an object. `what` is one of the `CHECK` constants.
+    pub(crate) fn emit_check_object(&mut self, reg: u8, what: u32, span: Span) {
+        self.emit_ext(ExtOp::CheckObject, u16::from(reg), what, span);
     }
 
     fn super_this_uninitialized(&self, at: u32) -> bool {
@@ -141,7 +125,7 @@ impl<'a> Compiler<'a> {
 
     fn emit_super_receiver(&mut self, recv: u8, span: Span) -> Result<(), JsError> {
         if self.super_this_uninitialized(span.start) {
-            self.emit_throw_reference_error(span)?;
+            self.emit_throw_known(KnownError::MissingSuper, 0, span);
         }
         self.emit_this(recv, span)
     }
@@ -383,7 +367,7 @@ impl<'a> Compiler<'a> {
         if matches!(property, MemberProp::Expr(_)) {
             let _ = self.emit_key_register(property, span)?;
         }
-        self.emit_throw_reference_error(span)?;
+        self.emit_throw_known(KnownError::MissingSuper, 0, span);
         self.emit_bool(true, dst, span);
         self.free_temps(mark);
         Ok(())
@@ -673,7 +657,7 @@ impl<'a> Compiler<'a> {
             }
             Resolved::Global => {
                 if self.global_lexical_tdz(atom, at) {
-                    self.emit_throw_reference_error(span)?;
+                    self.emit_throw_known(KnownError::Uninitialized, 0, span);
                 }
                 let immutable = self
                     .lookup_binding_info(atom)
@@ -757,7 +741,8 @@ impl<'a> Compiler<'a> {
         if immutable == super::ImmutableAssign::Const
             || (immutable == super::ImmutableAssign::FunctionName && self.ctx().strict)
         {
-            return self.emit_raise_type_error(span);
+            self.emit_throw_known(KnownError::ConstAssign, 0, span);
+            return Ok(());
         }
         if immutable == super::ImmutableAssign::FunctionName {
             return Ok(());

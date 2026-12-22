@@ -11,7 +11,9 @@ mod super_call;
 mod wide;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
-use crate::compiler::bytecode::{ChunkBody, ChunkFlags, Opcode, decode_op};
+use crate::compiler::bytecode::{
+    CALL_ITERATOR_METHOD, ChunkBody, ChunkFlags, Opcode, decode_a, decode_c, decode_op,
+};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader};
 use crate::host::{HostHandle, HostHooks};
@@ -20,7 +22,7 @@ use super::frame::{
     CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GUARDED,
     FRAME_IS_INVOKE, FRAME_IS_STRICT, MAX_CALL_DEPTH,
 };
-use super::{CallOutcome, OpResult, Vm, call_text, exception, ic, property};
+use super::{CallOutcome, OpResult, Vm, call_text, exception, ic, known_error, property};
 const ERR_NATIVE_MISSING: &str = "native function is missing";
 pub(crate) const ERR_MAX_STACK: &str = "RuntimeLimitError: Maximum call stack size exceeded";
 const ERR_NO_CHUNK: &str = "closure has no chunk";
@@ -404,8 +406,19 @@ fn fail_kind(vm: &mut Vm, instr_pc: u32, kind: ErrorKind, message: &str) -> Call
     fail_call(vm, instr_pc, JsError::new(kind, message))
 }
 fn fail_callee(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutcome {
-    let error = call_text::not_a_function(vm, instr_pc, callee);
+    let error = match iterated_value(vm, instr_pc) {
+        Some(value) => known_error::not_iterable(vm, instr_pc, value),
+        None => call_text::not_a_function(vm, instr_pc, callee),
+    };
     fail_call(vm, instr_pc, error)
+}
+/// The receiver of the call at `instr_pc` when that is the call that creates an iterator.
+fn iterated_value(vm: &Vm, instr_pc: u32) -> Option<Value> {
+    let frame = vm.frames.last()?;
+    let word = *body_of(vm, frame.chunk).ok()?.code.get(instr_pc as usize)?;
+    let creates = decode_op(word) == Opcode::Call && decode_c(word) == CALL_ITERATOR_METHOD;
+    let receiver = frame.reg_base as usize + usize::from(decode_a(word)) + 1;
+    creates.then(|| vm.regs.get(receiver).copied())?
 }
 fn fail_constructor(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutcome {
     let error = call_text::not_a_constructor(vm, instr_pc, callee);

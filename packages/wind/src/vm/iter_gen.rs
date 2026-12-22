@@ -137,7 +137,7 @@ fn flatten_values_inner(
             continue;
         }
         let Some(id) = value.as_object() else {
-            return Err(JsError::new(ErrorKind::TypeError, "value is not iterable"));
+            return Err(known_error::value_not_iterable(vm, value));
         };
         if let Some(kind) = complete_elements(vm, id) {
             let start = out.len();

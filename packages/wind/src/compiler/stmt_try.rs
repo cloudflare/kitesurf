@@ -160,7 +160,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
                     let (local, wide) = self.alloc_local_slot(span)?;
                     self.bind_local_slot(atom, BindingKind::Catch, local, wide, 0, false, false)?;
                 }
-                self.bind_pattern_from_reg(pat, reg, span)?;
+                self.bind_pattern_from_reg(pat, reg, node.span)?;
             }
         }
         self.clear_completion(ctx, span);

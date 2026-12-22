@@ -916,13 +916,13 @@ mod tests {
     #[test]
     fn nullish_property_and_element_access_throws_type_error() {
         for (source, message) in [
-            ("null.x", "cannot read properties of null (reading 'x')"),
-            ("undefined.x", "cannot read properties of undefined (reading 'x')"),
-            ("null[0]", "cannot read properties of null (reading '0')"),
-            ("undefined[0]", "cannot read properties of undefined (reading '0')"),
-            ("null.x = 1", "cannot set properties of null (setting 'x')"),
-            ("undefined[0] = 1", "cannot set properties of undefined (setting '0')"),
-            ("(() => { const x = null; x['k'] = 1; })()", "cannot set properties of null (setting 'k')"),
+            ("null.x", "Cannot read properties of null (reading 'x')"),
+            ("undefined.x", "Cannot read properties of undefined (reading 'x')"),
+            ("null[0]", "Cannot read properties of null (reading '0')"),
+            ("undefined[0]", "Cannot read properties of undefined (reading '0')"),
+            ("null.x = 1", "Cannot set properties of null (setting 'x')"),
+            ("undefined[0] = 1", "Cannot set properties of undefined (setting '0')"),
+            ("(() => { const x = null; x['k'] = 1; })()", "Cannot set properties of null (setting 'k')"),
         ] {
             let error = crate::eval_fresh(source).expect_err(source);
             assert_eq!(error.kind, ErrorKind::TypeError, "{source}");
@@ -930,7 +930,7 @@ mod tests {
         }
         assert_eq!(
             eval(r#"(() => { const grab = (f) => { try { return f(); } catch (e) { return String(e); } }; return grab(() => { const x = null; x["k"] = 1; }); })()"#),
-            "TypeError: cannot set properties of null (setting 'k')",
+            "TypeError: Cannot set properties of null (setting 'k')",
         );
     }
     #[test]

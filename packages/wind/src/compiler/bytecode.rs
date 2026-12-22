@@ -4,7 +4,13 @@
 
 //! Frozen fixed-width 32-bit register bytecode ISA, chunks, and inline caches.
 
+mod known_error;
 mod source_text;
+
+pub use known_error::KnownError;
+pub(crate) use known_error::{
+    CALL_ITERATOR_METHOD, CHECK_ASYNC_ITERATOR, CHECK_ITERATOR, CHECK_STEP_RESULT,
+};
 
 use rustc_hash::FxHashMap;
 

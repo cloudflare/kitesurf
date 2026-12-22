@@ -43,7 +43,8 @@ impl<'a> Compiler<'a> {
             let mark = self.temp_mark();
             let tmp = self.alloc_temp(span)?;
             self.compile_expr_to(value, tmp)?;
-            let result = self.assign_destructure_expr(target, tmp, span);
+            let value_span = self.arena.expr(value).span;
+            let result = self.assign_destructure_expr(target, tmp, value_span);
             if result.is_ok() {
                 self.emit_mov(dst, tmp, span);
             }
@@ -115,7 +116,8 @@ impl<'a> Compiler<'a> {
             let mark = self.temp_mark();
             let tmp = self.alloc_temp(span)?;
             self.compile_expr_to(value, tmp)?;
-            let result = self.assign_destructure_expr(target, tmp, span);
+            let value_span = self.arena.expr(value).span;
+            let result = self.assign_destructure_expr(target, tmp, value_span);
             self.free_temps(mark);
             return result;
         }

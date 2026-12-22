@@ -6,7 +6,7 @@
 
 mod call;
 mod call_cold;
-mod call_text;
+pub(crate) mod call_text;
 pub(crate) use call::{Callback, fast_prototype, with_callback};
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;
@@ -31,6 +31,7 @@ mod ic;
 mod ic_cold;
 mod inherited_set;
 mod iter;
+pub(crate) mod known_error;
 pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
 pub(crate) use iter::{array_from_values, new_array, object_with};
 pub(crate) mod lazy;

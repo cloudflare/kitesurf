@@ -488,7 +488,7 @@ fn long_member_chains_keep_order_and_errors() {
         );
         assert_eq!(
             run_deep_source(source),
-            "true|TypeError:cannot read properties of undefined (reading 'a')"
+            "true|TypeError:Cannot read properties of undefined (reading 'a')"
         );
     }
 }
@@ -541,7 +541,7 @@ fn short_chains_and_private_in_keep_their_paths() {
     assert_eq!(error.kind, ErrorKind::TypeError);
     assert_eq!(
         error.message,
-        "cannot read properties of undefined (reading 'a')"
+        "Cannot read properties of undefined (reading 'a')"
     );
 }
 

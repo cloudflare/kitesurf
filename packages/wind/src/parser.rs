@@ -313,8 +313,8 @@ fn parse_script_inner(
     parser.parse_script_program()
 }
 
-/// Parses the text of a callee that compiled before, to name it in an error message.
-pub(crate) fn parse_callee_text(text: &str, atoms: &mut AtomTable) -> Option<(AstArena, ExprId)> {
+/// Parses the text of an expression that compiled before, to name it in an error message.
+pub(crate) fn parse_site_text(text: &str, atoms: &mut AtomTable) -> Option<(AstArena, ExprId)> {
     let _nesting = crate::nesting::start();
     let mut parser = Parser::new(text, atoms, false, false).ok()?;
     parser.ctx.in_function = true;

@@ -60,12 +60,26 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_require_object_coercible(&mut self, value_reg: u8, span: Span) -> Result<(), JsError> {
+    fn named_key(&mut self, key: PropKey) -> Option<Atom> {
+        match key {
+            PropKey::Ident(atom) => Some(atom),
+            PropKey::String(id) => {
+                let text = self.arena.strings.to_lossy_string(id);
+                Some(self.atoms.intern(&text))
+            }
+            _ => None,
+        }
+    }
+
+    /// Throws when an object pattern whose first key is `key` gets null or undefined.
+    fn emit_require_object_coercible(&mut self, value_reg: u8, key: Option<Atom>, span: Span) {
         let ok = self.new_label();
         self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, value_reg, ok, span);
-        self.emit_ext(ExtOp::ToObject, value_reg as u16, value_reg as u32, span);
+        let key = key.and_then(|key| self.chunk_atom_idx(key).ok());
+        let key = key.map_or(0, |index| u32::from(index) + 1);
+        let payload = KnownError::NullPattern as u32 | key << 16;
+        self.emit_ext(ExtOp::Throw, u16::from(value_reg), payload, span);
         self.bind_label(ok);
-        Ok(())
     }
     /// Binds a declaration/parameter pattern from a register value.
     pub(crate) fn bind_pattern_from_reg(
@@ -117,7 +131,7 @@ impl<'a> Compiler<'a> {
             let val = self.alloc_temp(span)?;
             self.emit_iter_step(&iter, val, span)?;
             if !item.is_none() {
-                self.bind_pattern_from_reg(item, val, span)?;
+                self.bind_pattern_from_reg(item, val, span.point())?;
             }
             self.free_temps(mark);
             self.restore_locals(saved_locals, saved_wide);
@@ -131,7 +145,7 @@ impl<'a> Compiler<'a> {
             let array = self.alloc_temp(span)?;
             self.emit_ext(ExtOp::NewArray, array as u16, 0, span);
             self.collect_iter_rest(array, &iter, span)?;
-            self.bind_pattern_from_reg(inner, array, span)?;
+            self.bind_pattern_from_reg(inner, array, span.point())?;
             self.free_temps(mark);
         }
         self.emit_iter_guard(&iter, handler, span)
@@ -180,8 +194,8 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let method = self.alloc_temp(span)?;
         self.emit_iterator_method(method, source, SYMBOL_ITERATOR, span)?;
-        self.call0_into(method, source, iter, span)?;
-        self.emit_check_object(iter, span);
+        self.emit_create_iterator(iter, method, source, span)?;
+        self.emit_check_object(iter, CHECK_ITERATOR, span);
         self.emit_get_prop_atom(next, iter, Atom::NEXT, span)?;
         self.free_temps(mark);
         self.bind_label(ready);
@@ -204,7 +218,7 @@ impl<'a> Compiler<'a> {
         self.emit_iter_jump(ExtOp::IterStep, val_reg, iter.iter, after, span);
         let step = self.alloc_temp(span)?;
         self.call0_into(iter.next, iter.iter, step, span)?;
-        self.emit_check_object(step, span);
+        self.emit_check_object(step, CHECK_STEP_RESULT, span);
         let done_atom = self.atoms.intern("done");
         let done_val = self.alloc_temp(span)?;
         self.emit_get_prop_atom(done_val, step, done_atom, span)?;
@@ -250,7 +264,7 @@ impl<'a> Compiler<'a> {
         self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, ret, skip_call, span);
         let result = self.alloc_temp(span)?;
         self.call0_into(ret, iter.iter, result, span)?;
-        self.emit_check_object(result, span);
+        self.emit_check_object(result, CHECK_STEP_RESULT, span);
         self.bind_label(skip_call);
         self.free_temps(mark);
         self.bind_label(skip);
@@ -341,9 +355,16 @@ impl<'a> Compiler<'a> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        self.emit_require_object_coercible(value_reg, span)?;
         let arena = self.arena;
         let entries = arena.pat_props(props);
+        let first = match entries.first() {
+            Some(PatProp::KeyValue { key, .. }) => self.named_key(*key),
+            Some(PatProp::Shorthand { name, .. }) => Some(*name),
+            _ => None,
+        };
+        self.emit_require_object_coercible(value_reg, first, span);
+        // A nested pattern has no text of its own in the script. See `KnownError::NullPattern`.
+        let nested = span.point();
         let mut excluded: SmallVec<[ExcludedKey; 4]> = SmallVec::new();
         for prop in entries {
             let saved_locals = self.ctx().locals_next;
@@ -357,7 +378,7 @@ impl<'a> Compiler<'a> {
                         let mark = self.temp_mark();
                         let out = self.alloc_temp(span)?;
                         self.get_keyed_value(out, value_reg, key, span)?;
-                        self.bind_pattern_from_reg(value, out, span)?;
+                        self.bind_pattern_from_reg(value, out, nested)?;
                         self.free_temps(mark);
                     }
                     PatProp::Shorthand { name, init } => {
@@ -512,9 +533,14 @@ impl<'a> Compiler<'a> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        self.emit_require_object_coercible(value_reg, span)?;
         let arena = self.arena;
         let entries = arena.prop_items(props);
+        let first = match entries.first().map(|prop| &arena.props[prop.0 as usize]) {
+            Some(PropAst::Init { key, .. }) => self.named_key(*key),
+            Some(PropAst::CoverInitialized { name, .. }) => Some(*name),
+            _ => None,
+        };
+        self.emit_require_object_coercible(value_reg, first, span);
         let mut excluded: SmallVec<[ExcludedKey; 4]> = SmallVec::new();
         let saved_locals = self.ctx().locals_next;
         let saved_wide = self.ctx().wide_locals_next;
@@ -628,7 +654,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let kind = &self.arena.expr(target).kind;
         if matches!(kind, ExprKind::Array { .. } | ExprKind::Object { .. }) {
-            return self.assign_destructure_expr(target, value_reg, span);
+            return self.assign_destructure_expr(target, value_reg, span.point());
         }
         self.assign_target_from_reg(target, value_reg, span)
     }
@@ -681,7 +707,7 @@ impl<'a> Compiler<'a> {
             if kind == BindingKind::Const
                 || (kind == BindingKind::FunctionName && self.ctx().strict)
             {
-                self.emit_raise_type_error(span)?;
+                self.emit_throw_known(KnownError::ConstAssign, 0, span);
             } else if kind == BindingKind::FunctionName {
                 self.emit_mov(dst, tmp, span);
             } else {
@@ -716,7 +742,8 @@ impl<'a> Compiler<'a> {
                 if kind == BindingKind::Const
                     || (kind == BindingKind::FunctionName && self.ctx().strict)
                 {
-                    return self.emit_raise_type_error(span);
+                    self.emit_throw_known(KnownError::ConstAssign, 0, span);
+                    return Ok(());
                 }
                 if kind == BindingKind::FunctionName {
                     return Ok(());
@@ -733,7 +760,8 @@ impl<'a> Compiler<'a> {
                 if kind == BindingKind::Const
                     || (kind == BindingKind::FunctionName && self.ctx().strict)
                 {
-                    return self.emit_raise_type_error(span);
+                    self.emit_throw_known(KnownError::ConstAssign, 0, span);
+                    return Ok(());
                 }
                 if kind == BindingKind::FunctionName {
                     return Ok(());
@@ -752,7 +780,8 @@ impl<'a> Compiler<'a> {
                 if kind == BindingKind::Const
                     || (kind == BindingKind::FunctionName && self.ctx().strict)
                 {
-                    return self.emit_raise_type_error(span);
+                    self.emit_throw_known(KnownError::ConstAssign, 0, span);
+                    return Ok(());
                 }
                 if kind == BindingKind::FunctionName {
                     return Ok(());
@@ -761,7 +790,8 @@ impl<'a> Compiler<'a> {
             }
             Resolved::Global => {
                 if self.global_lexical_tdz(atom, at) {
-                    return self.emit_throw_reference_error(span);
+                    self.emit_throw_known(KnownError::Uninitialized, 0, span);
+                    return Ok(());
                 }
                 let immutable = self.lookup_binding_info(atom).map_or(
                     crate::compiler::expr::ImmutableAssign::Mutable,
@@ -777,7 +807,8 @@ impl<'a> Compiler<'a> {
                     || (immutable == crate::compiler::expr::ImmutableAssign::FunctionName
                         && self.ctx().strict)
                 {
-                    return self.emit_raise_type_error(span);
+                    self.emit_throw_known(KnownError::ConstAssign, 0, span);
+                    return Ok(());
                 }
                 if immutable == crate::compiler::expr::ImmutableAssign::FunctionName {
                     return Ok(());
