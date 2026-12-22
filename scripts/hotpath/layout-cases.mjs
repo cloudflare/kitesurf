@@ -215,9 +215,14 @@ export function registerLayoutCases({ run, create, check, laidOut }) {
         return state;
       },
       verify({ doc, p, scene, calls }) {
+        const style = calls % 2 ? HIGHLIGHT : "";
+        // The frame that was just recorded has shown all damage, so make the change once more.
+        doc.setAttribute(p, "style", style ? "" : HIGHLIGHT);
+        doc.resolveLayout();
         const damage = JSON.parse(doc.takeDamageSummary());
         check(damage.layout.length === 0 && damage.paint.includes(p), "not a paint-only change");
-        const style = calls % 2 ? HIGHLIGHT : "";
+        doc.setAttribute(p, "style", style);
+        doc.resolveLayout();
         const edit = (ref) => ref.setAttribute(ref.querySelector("p"), "style", style);
         check(sameFrame(scene, 0, edit), "repainted frame differs from a fresh one");
       },
