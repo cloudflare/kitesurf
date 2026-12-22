@@ -1,0 +1,59 @@
+load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+load("//bazel:executors.bzl", "RUST", "RUST_LTO")
+load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+
+# Wind alone in Wasm, for bench.mjs. The function table is exported and can grow, because a
+# carrier module puts its `take` function there.
+rust_shared_library(
+    name = "stored_bench",
+    srcs = [
+        "lib.rs",
+        "//packages/core:src/small_alloc.rs",
+        "//packages/core:src/swap_alloc.rs",
+    ],
+    crate_root = "lib.rs",
+    # The edition of the allocator, which belongs to the core.
+    edition = "2021",
+    exec_properties = RUST_LTO,
+    platform = "//bazel/rust:wasm32_unwind",
+    rustc_flags = [
+        "-Clto=fat",
+        "-Clink-arg=--export-table",
+        "-Clink-arg=--growable-table",
+    ],
+    tags = ["manual"],
+    deps = ["//packages/wind"],
+)
+
+# The flags of scripts/build-wasm.mjs, so that the code is optimized as in the shipped core.
+genrule(
+    name = "wasm",
+    srcs = [":stored_bench"],
+    outs = ["bench.wasm"],
+    cmd = " ".join([
+        "$(execpath //bazel:wasm_opt) -O3 -g --one-caller-inline-max-function-size=150",
+        "--enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int",
+        "--enable-sign-ext --enable-exception-handling --enable-reference-types",
+        "--enable-mutable-globals --enable-multivalue $< -o $@",
+    ]),
+    exec_properties = RUST,
+    tags = ["manual"],
+    tools = [
+        "//bazel:wasm_opt",
+        "//bazel:wasm_opt_runtime",
+    ],
+)
+
+rust_nesting_test(
+    name = "nesting_test",
+    srcs = ["lib.rs"],
+)
+
+rust_comments_test(
+    name = "comments_test",
+    srcs = ["lib.rs"],
+)
+
+rust_lint_tests(
+    targets = ["stored_bench"],
+)
