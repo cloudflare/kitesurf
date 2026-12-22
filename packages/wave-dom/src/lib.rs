@@ -28,6 +28,7 @@ pub mod ua_css;
 mod url_target_tests;
 
 use std::borrow::Cow;
+use std::rc::Rc;
 use std::cell::Cell;
 use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU32;
@@ -7634,9 +7635,18 @@ struct CachedUaSheets {
     quirks: ServoArc<Stylesheet>,
 }
 
-fn cached_ua_sheets() -> &'static CachedUaSheets {
-    static UA: std::sync::OnceLock<CachedUaSheets> = std::sync::OnceLock::new();
-    UA.get_or_init(|| {
+thread_local! {
+    // Every document takes the lock of these sheets, and a rule change writes under it. Tests run
+    // side by side on threads, where one lock for all of them would make those writes panic.
+    static UA_SHEETS: Rc<CachedUaSheets> = Rc::new(CachedUaSheets::parse());
+}
+
+fn cached_ua_sheets() -> Rc<CachedUaSheets> {
+    UA_SHEETS.with(Rc::clone)
+}
+
+impl CachedUaSheets {
+    fn parse() -> Self {
         let lock = SharedRwLock::new();
         let url = Url::parse("about:ua").expect("static URL must parse");
         let build = |css: &str| {
@@ -7660,13 +7670,13 @@ fn cached_ua_sheets() -> &'static CachedUaSheets {
         );
         let scripting = build(&scripting_css);
         let quirks = build(ua_css::QUIRKS_UA_CSS);
-        CachedUaSheets {
+        Self {
             lock,
             base,
             scripting,
             quirks,
         }
-    })
+    }
 }
 
 /// What the fragment of `url` can name: the fragment as written, then percent-decoded when that
