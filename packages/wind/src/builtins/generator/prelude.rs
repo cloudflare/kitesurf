@@ -512,7 +512,7 @@ var __ks_async_func_proto;
   }
   var generatorFuncProto = Object.create(Function.prototype);
   function GeneratorFunction() {
-    return buildDynamicGeneratorFunction(1, arguments);
+    return buildDynamicGeneratorFunction(1, arguments, new.target);
   }
   meta(GeneratorFunction, "GeneratorFunction", 1);
   originalDefineProperty(GeneratorFunction, "prototype", {value: generatorFuncProto, writable: false, enumerable: false, configurable: false});
@@ -690,7 +690,7 @@ var __ks_async_func_proto;
   originalDefineProperty(asyncGenProto, Symbol.toStringTag, {value: "AsyncGenerator", writable: false, enumerable: false, configurable: true});
   var asyncGenFuncProto = Object.create(Function.prototype);
   function AsyncGeneratorFunction() {
-    return buildDynamicGeneratorFunction(2, arguments);
+    return buildDynamicGeneratorFunction(2, arguments, new.target);
   }
   meta(AsyncGeneratorFunction, "AsyncGeneratorFunction", 1);
   originalDefineProperty(AsyncGeneratorFunction, "prototype", {value: asyncGenFuncProto, writable: false, enumerable: false, configurable: false});
@@ -700,13 +700,7 @@ var __ks_async_func_proto;
   originalDefineProperty(asyncGenProto, "constructor", {value: asyncGenFuncProto, writable: false, enumerable: false, configurable: true});
   var asyncFuncProto = Object.create(Function.prototype);
   function AsyncFunction() {
-    var target = new.target;
-    var proto = undefined;
-    if (target !== undefined) {
-      var candidate = target.prototype;
-      proto = isObject(candidate) ? candidate : realmRecordFor(target).asyncFuncProto;
-    }
-    return buildDynamicGeneratorFunction(3, arguments, proto);
+    return buildDynamicGeneratorFunction(3, arguments, new.target);
   }
   meta(AsyncFunction, "AsyncFunction", 1);
   originalSetPrototypeOf(AsyncFunction, Function);
@@ -855,7 +849,7 @@ var __ks_async_func_proto;
       }
     });
   }
-  function buildDynamicGeneratorFunction(kind, args, protoOverride) {
+  function buildDynamicGeneratorFunction(kind, args, newTarget) {
     var body = "";
     var params = "";
     var count = args.length;
@@ -868,7 +862,16 @@ var __ks_async_func_proto;
     var prefix = kind === 3 ? "async function anonymous(" : kind === 2 ? "async function* anonymous(" : "function* anonymous(";
     var source = prefix + params + "\n) {\n" + body + "\n}";
     var fn = globalEval("(" + source + ")");
-    var genFuncProto = protoOverride !== undefined ? protoOverride : kind === 2 ? currentRecord.asyncGenFuncProto : kind === 1 ? currentRecord.generatorFuncProto : currentRecord.asyncFuncProto;
+    var genFuncProto = kind === 2 ? currentRecord.asyncGenFuncProto : kind === 1 ? currentRecord.generatorFuncProto : currentRecord.asyncFuncProto;
+    if (newTarget !== undefined) {
+      var candidate = newTarget.prototype;
+      if (isObject(candidate)) {
+        genFuncProto = candidate;
+      } else {
+        var record = realmRecordFor(newTarget);
+        genFuncProto = kind === 2 ? record.asyncGenFuncProto : kind === 1 ? record.generatorFuncProto : record.asyncFuncProto;
+      }
+    }
     var genProto = kind === 2 ? currentRecord.asyncGenProto : kind === 1 ? currentRecord.generatorProto : null;
     originalSetPrototypeOf(fn, genFuncProto);
     setFunctionSource(fn, source);

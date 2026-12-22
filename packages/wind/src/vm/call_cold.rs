@@ -672,11 +672,23 @@ fn apply_new_target_prototype(
     result: Value,
     new_target: Value,
 ) -> Result<(), JsError> {
-    let Some(result_id) = result.as_object() else {
+    let Some(mut result_id) = result.as_object() else {
         return Ok(());
     };
     if new_target.as_object().is_none() {
         return Ok(());
+    }
+    let mut hops = 0;
+    while vm.heap.kind_of(result_id) == ObjectKind::Proxy && hops < 8 {
+        let header = vm.heap.header(result_id);
+        let Some(proxy) = vm.heap.proxies.get_raw(header.payload as u32) else {
+            break;
+        };
+        let Some(target) = proxy.target.as_object() else {
+            break;
+        };
+        result_id = target;
+        hops += 1;
     }
     let base = vm.enter_roots();
     vm.root_temp(result);
@@ -706,6 +718,7 @@ fn construct_closure(
     existing: Option<Value>,
 ) -> Result<Value, JsError> {
     let header = vm.heap.header(callee);
+    let dynamic_ctor = header.flags & crate::heap::FLAG_DYNAMIC_CTOR != 0;
     let Some(chunk) = vm
         .heap
         .closures
@@ -744,7 +757,7 @@ fn construct_closure(
         existing
     } else {
         let proto_atom = vm.atom_prototype;
-        let resolved = if new_target.is_object() {
+        let resolved = if !dynamic_ctor && new_target.is_object() {
             property::get_property(vm, host, new_target, proto_atom)?.as_object()
         } else {
             None

@@ -136,6 +136,8 @@ pub const FLAG_CTOR: u16 = 1 << 5;
 pub const FLAG_EXOTIC: u16 = 1 << 6;
 /// Header flag: object can appear on a prototype chain.
 pub const FLAG_IS_PROTO: u16 = 1 << 7;
+/// Header flag: dynamic function constructor that reads `newTarget.prototype` itself.
+pub const FLAG_DYNAMIC_CTOR: u16 = 1 << 15;
 
 /// Kind-specific object behavior stored in `ObjHeader::kind`.
 #[repr(u8)]

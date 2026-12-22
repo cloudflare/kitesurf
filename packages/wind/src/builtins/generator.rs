@@ -10,7 +10,7 @@ mod sequencing;
 pub(crate) mod slots;
 
 use crate::error::{ErrorKind, JsError};
-use crate::heap::ObjectKind;
+use crate::heap::{FLAG_DYNAMIC_CTOR, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -173,6 +173,14 @@ fn native_mark_non_constructible(
     Ok(Value::UNDEFINED)
 }
 
+fn mark_dynamic_ctor(vm: &mut Vm, value: Value) {
+    if let Some(id) = value.as_object() {
+        let mut header = vm.heap.header(id);
+        header.flags |= FLAG_DYNAMIC_CTOR;
+        vm.heap.set_header(id, &header);
+    }
+}
+
 /// Installs `Iterator`, `Iterator.from`, and ES2025 iterator helpers.
 pub fn install_iterator_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
@@ -222,6 +230,11 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let async_func_proto = crate::builtins::object::get_global(vm, "__ks_async_func_proto")
         .expect("async function prototype");
     vm.root_temp(async_func_proto);
+    for proto in [generator_func_proto, async_gen_func_proto, async_func_proto] {
+        let ctor = crate::vm::get_property(vm, &mut host, proto, constructor_atom)
+            .expect("dynamic function constructor");
+        mark_dynamic_ctor(vm, ctor);
+    }
     let async_from_sync_proto = prelude_entry(vm, &mut host, result, 4, "async from sync proto");
     let async_gen_ctor = prelude_entry(vm, &mut host, result, 5, "AsyncGeneratorFunction");
     let wrap_async_gen = prelude_entry(vm, &mut host, result, 6, "async wrap helper");

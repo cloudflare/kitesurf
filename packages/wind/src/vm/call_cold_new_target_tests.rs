@@ -42,3 +42,53 @@ fn array_and_object_use_new_target_prototype() {
         assert_eq!(eval(source), *expected, "{source}");
     }
 }
+
+#[test]
+fn dynamic_function_constructors_parse_before_reading_new_target_prototype() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "(function(){\
+             var names=['Function','GeneratorFunction','AsyncGeneratorFunction','AsyncFunction'];\
+             var ctors=[Function,Object.getPrototypeOf(function*(){}).constructor,\
+             Object.getPrototypeOf(async function*(){}).constructor,async function(){}.constructor];\
+             var out=[];\
+             for(var i=0;i<ctors.length;i++){\
+             var count=0;\
+             var nt=Object.defineProperty(function(){}.bind(),'prototype',\
+             {get:function(){count++;return null;}});\
+             var threw='none';\
+             try{Reflect.construct(ctors[i],['@error'],nt)}catch(e){threw=e.name}\
+             out.push(names[i]+':error:'+threw+':'+count);\
+             count=0;\
+             var fn=Reflect.construct(ctors[i],['return 1'],nt);\
+             out.push(names[i]+':ok:'+typeof fn+':'+count);\
+             }return out.join('|');})()",
+            "Function:error:SyntaxError:0|Function:ok:function:1|GeneratorFunction:error:SyntaxError:0|GeneratorFunction:ok:function:1|AsyncGeneratorFunction:error:SyntaxError:0|AsyncGeneratorFunction:ok:function:1|AsyncFunction:error:SyntaxError:0|AsyncFunction:ok:function:1",
+        ),
+        (
+            "(function(){\
+             var proto={};\
+             var nt=Object.defineProperty(function(){}.bind(),'prototype',\
+             {get:function(){return proto;}});\
+             var ctors=[Function,Object.getPrototypeOf(function*(){}).constructor,\
+             Object.getPrototypeOf(async function*(){}).constructor,async function(){}.constructor];\
+             var out=[];\
+             for(var i=0;i<ctors.length;i++){\
+             var fn=Reflect.construct(ctors[i],['return 1'],nt);\
+             out.push(Object.getPrototypeOf(fn)===proto);\
+             }return out.join('|');})()",
+            "true|true|true|true",
+        ),
+        (
+            "(function(){return [Function('return 2')(),\
+             typeof Object.getPrototypeOf(function*(){}).constructor('yield 1'),\
+             typeof (async function(){}).constructor('return 3'),\
+             typeof Object.getPrototypeOf(async function*(){}).constructor('yield 4')]\
+             .join('|');})()",
+            "2|function|function|function",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
