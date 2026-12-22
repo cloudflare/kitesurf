@@ -599,7 +599,7 @@ pub struct FunctionAst {
     pub has_direct_eval: bool,
     pub has_var: bool,
     pub lazy: LazyBits,
-    pub lazy_refs: Vec<Atom>,
+    pub lazy_refs: Range,
 }
 
 /// Class node stored in the arena.
