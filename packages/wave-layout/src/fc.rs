@@ -517,10 +517,9 @@ impl<'a> LayoutCtx<'a> {
         let (Some(node), Some(doc)) = (node_id, self.doc) else {
             return false;
         };
-        let style_dirty = doc
-            .links(node)
-            .is_some_and(|links| links.flags & wave_dom::TreeLinks::NODE_STYLE_DIRTY != 0);
-        style_dirty || doc.is_layout_dirty(node)
+        // A node that still waits for a restyle keeps its old style here. While a stylesheet loads
+        // nothing is restyled, and such a mark on the root would lay out all of the page each time.
+        doc.is_layout_dirty(node)
     }
 
     fn layout_inline_dispatch(
