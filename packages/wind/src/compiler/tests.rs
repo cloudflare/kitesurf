@@ -9,6 +9,7 @@ mod arrow_arguments;
 mod assignment_aliasing;
 mod boa_cases;
 mod call_order;
+mod class_fields;
 mod class_scope;
 mod completion;
 mod const_pool;
