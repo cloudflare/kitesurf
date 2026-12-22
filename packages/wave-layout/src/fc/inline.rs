@@ -593,10 +593,20 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
     let mut result = measure_items(&s.items, &s.parts_pool, &s.float_sizes, indent, allow_wrap);
     let min_w = bound_inline_height(min_inline_value, space.pct_inline, pb_inline, sizing).unwrap_or(0.0).max(0.0);
     let max_w = bound_inline_height(max_inline_value, space.pct_inline, pb_inline, sizing).unwrap_or(f32::INFINITY).max(min_w);
+    let to_content = |value: f32| match sizing { BoxSizing::BorderBox => (value.max(0.0) - pb_inline).max(0.0), BoxSizing::ContentBox => value.max(0.0) };
+    let calc_bounds = (!space.ignore_preferred_inline && matches!(inline_value, LengthPctAuto::CalcSize { .. })).then(|| {
+        let max_content = result.max_content.max(result.min_content);
+        let lo = inline_value.calc_size_basis(result.min_content, result.min_content, result.min_content, space.pct_inline)?;
+        let hi = inline_value.calc_size_basis(result.min_content, max_content, max_content, space.pct_inline)?;
+        Some((to_content(lo), to_content(hi)))
+    }).flatten();
     let preferred = (!space.ignore_preferred_inline).then(|| bound_inline_height(inline_value, space.pct_inline, pb_inline, sizing)).flatten();
-    let (mut min, mut max) = match preferred {
-        Some(width) => (width, width),
-        None => (result.min_content, result.max_content.max(result.min_content)),
+    let (mut min, mut max) = match calc_bounds {
+        Some((lo, hi)) => (lo, hi),
+        None => match preferred {
+            Some(width) => (width, width),
+            None => (result.min_content, result.max_content.max(result.min_content)),
+        },
     };
     min = min.max(min_w).min(max_w).max(0.0);
     max = max.max(min).max(min_w).min(max_w).max(min);
@@ -680,12 +690,12 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     }
     let (pb_inline, pb_block) = extents(raw_edges.logical);
     let inline_value = if vertical { style.height } else { style.width };
-    let inline_intrinsic = matches!(inline_value, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
+    let inline_intrinsic = matches!(inline_value, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
     let shrink_inline = space.orthogonal
         || style.float != FloatSide::None
         || matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
     let measured_inline = (inline_intrinsic || (shrink_inline && inline_value.is_auto()))
-        .then(|| ctx.measure_intrinsic(box_id, space));
+        .then(|| ctx.measure_for_width(box_id, space, inline_value));
     let (mut inline, mut margin_a, mut margin_b) = if let Some(used) = space.used_inline {
         let m = style.margin.map(|v| v.resolve(Some(basis)));
         if vertical { (used.max(0.0), m[0].unwrap_or(0.0), m[2].unwrap_or(0.0)) } else { (used.max(0.0), m[3].unwrap_or(0.0), m[1].unwrap_or(0.0)) }
@@ -715,7 +725,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             margin_a = first;
             margin_b = second;
         } else if definite_block.is_none() && (inline_definite || !matches!(style.display, DisplayMode::InlineBlock | DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable)) {
-            let inline_auto = matches!(inline_value, LengthPctAuto::Auto | LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
+            let inline_auto = matches!(inline_value, LengthPctAuto::Auto | LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
             if inline_auto {
                 let (min_inline, max_inline) = transfer_ratio_bounds(ratio, min_h, max_h, pb_inline, pb_block, vertical, border_box);
                 let clamped = inline.min(max_inline).max(min_inline).max(inline_min).min(inline_max).max(0.0);
@@ -2714,18 +2724,18 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
     let mut size = if kind == BoxKind::Replaced {
         crate::fc::replaced_oof::resolve_replaced_size(style, &meta, space)
     } else {
-        let intrinsic = ctx.measure_intrinsic(id, space);
         let mode = style.writing_mode;
         let vertical = mode.is_vertical();
-        let logical = phys_extent(padding, border, mode, style.direction);
-        let (pi, pb) = (logical.inline_start + logical.inline_end, logical.block_start + logical.block_end);
-        let available = (basis - margin_logical.inline_start - margin_logical.inline_end - pi).max(0.0);
-        let shrink = intrinsic.min_content.max(intrinsic.max_content.min(available)).max(0.0);
         let (inline_value, inline_min_value, inline_max_value) = if vertical {
             (style.height, style.min_height, style.max_height)
         } else {
             (style.width, style.min_width, style.max_width)
         };
+        let intrinsic = ctx.measure_for_width(id, space, inline_value);
+        let logical = phys_extent(padding, border, mode, style.direction);
+        let (pi, pb) = (logical.inline_start + logical.inline_end, logical.block_start + logical.block_end);
+        let available = (basis - margin_logical.inline_start - margin_logical.inline_end - pi).max(0.0);
+        let shrink = intrinsic.min_content.max(intrinsic.max_content.min(available)).max(0.0);
         let (block_value, block_min_value, block_max_value) = if vertical {
             (style.width, style.min_width, style.max_width)
         } else {
@@ -2738,6 +2748,7 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
             LengthPctAuto::MinContent => Some(intrinsic.min_content),
             LengthPctAuto::MaxContent => Some(intrinsic.max_content),
             LengthPctAuto::FitContent => Some(shrink),
+            LengthPctAuto::CalcSize { .. } => inline_value.calc_size_basis(intrinsic.min_content, intrinsic.max_content, available, Some(basis)),
             _ => None,
         };
         let mut inline = inline_spec.or(inline_intrinsic).unwrap_or(shrink).max(inline_min).min(inline_max);
@@ -4261,6 +4272,7 @@ fn root_inline_plan(style: &BoxStyle, available: f32, basis: f32, pb: f32, cb_di
             (LengthPctAuto::MinContent, Some(sizes)) => sizes.min_content.max(min).min(max),
             (LengthPctAuto::MaxContent, Some(sizes)) => sizes.max_content.max(min).min(max),
             (LengthPctAuto::FitContent, Some(sizes)) => sizes.max_content.min(available_content).max(sizes.min_content).max(min).min(max),
+            (LengthPctAuto::CalcSize { .. }, Some(sizes)) => value.calc_size_basis(sizes.min_content, sizes.max_content, available_content, Some(basis)).unwrap_or(available_content).max(min).min(max),
             (_, Some(sizes)) if shrink => sizes.max_content.min(available_content).max(sizes.min_content).max(min).min(max),
             _ => available_content.max(min).min(max),
         },
@@ -5296,6 +5308,21 @@ mod tests {
         let rect = engine.bounding_client_rect(query(&doc, "#c")).expect("rect");
         assert!((rect.width - 100.0).abs() < 1e-3, "width={}", rect.width);
         assert!((rect.height - 100.0).abs() < 1e-3, "height={}", rect.height);
+    }
+    #[test]
+    fn calc_size_resolves_the_basis_before_adding_the_sum() {
+        let spans = "<span style='display:inline-block;width:20px;height:10px'></span><span style='display:inline-block;width:20px;height:10px'></span>";
+        let html = format!("<!doctype html><style>body{{margin:0}}</style>\
+            <div style='width:100px'><div id=a style='width:fit-content;height:100px'><div id=b style='width:calc-size(fit-content, size + 70px)'>{spans}</div></div></div>\
+            <div style='width:100px'><div id=c style='width:calc-size(max-content, size + 70px)'>{spans}</div></div>\
+            <div style='width:100px'><div id=d style='width:calc-size(min-content, size + 70px)'>{spans}</div></div>\
+            <div style='width:100px'><div id=e style='width:calc-size(auto, size + 70px)'>{spans}</div></div>\
+            <div style='width:100px'><div id=f style='width:calc-size(60px, size + 70px)'></div></div>");
+        let (doc, engine) = layout_document(&html);
+        for (id, want) in [("a", 100.0), ("b", 110.0), ("c", 110.0), ("d", 90.0), ("e", 170.0), ("f", 130.0)] {
+            let rect = engine.bounding_client_rect(query(&doc, &format!("#{id}"))).expect("rect");
+            assert!((rect.width - want).abs() < 1e-2, "{id}: width={} want={want}", rect.width);
+        }
     }
 }
 }

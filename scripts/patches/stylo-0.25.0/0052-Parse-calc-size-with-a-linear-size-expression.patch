@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 09:26:39 +0000
+Subject: [PATCH] Parse calc-size() with a linear size expression
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ values/computed/length.rs  |   2 +
+ values/generics/length.rs  | 178 +++++++++++++++++++++++++++++++++++++
+ values/specified/length.rs | 116 +++++++++++++++++++++++-
+ 3 files changed, 294 insertions(+), 2 deletions(-)
+
+diff --git a/values/computed/length.rs b/values/computed/length.rs
+index 0de3b7b..84aac51 100644
+--- a/values/computed/length.rs
++++ b/values/computed/length.rs
+@@ -518,6 +518,7 @@ impl TryTacticAdjustment for MaxSize {
+                 lp.try_tactic_adjustment(old_side, new_side);
+             },
+             Self::AnchorSizeFunction(s) => s.try_tactic_adjustment(old_side, new_side),
++            Self::CalcSizeFunction(c) => c.try_tactic_adjustment(old_side, new_side),
+             Self::None
+             | Self::MaxContent
+             | Self::MinContent
+@@ -543,6 +544,7 @@ impl TryTacticAdjustment for Size {
+                 lp.try_tactic_adjustment(old_side, new_side);
+             },
+             Self::AnchorSizeFunction(s) => s.try_tactic_adjustment(old_side, new_side),
++            Self::CalcSizeFunction(c) => c.try_tactic_adjustment(old_side, new_side),
+             Self::Auto
+             | Self::MaxContent
+             | Self::MinContent
+diff --git a/values/generics/length.rs b/values/generics/length.rs
+index 68966a8..d63223f 100644
+--- a/values/generics/length.rs
++++ b/values/generics/length.rs
+@@ -130,6 +130,178 @@ impl<LengthPercentage: Parse> Parse for LengthPercentageOrAuto<LengthPercentage>
+     }
+ }
+
++/// The basis of a `calc-size()` expression.
++#[derive(
++    Animate,
++    Clone,
++    ComputeSquaredDistance,
++    Debug,
++    MallocSizeOf,
++    PartialEq,
++    ToAnimatedValue,
++    ToAnimatedZero,
++    ToComputedValue,
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[repr(C, u8)]
++#[typed(todo_derive_fields)]
++pub enum GenericCalcSizeBasis<LengthPercent> {
++    /// `auto`
++    Auto,
++    /// `min-content`
++    MinContent,
++    /// `max-content`
++    MaxContent,
++    /// `fit-content`
++    FitContent,
++    /// `stretch`
++    Stretch,
++    /// A length or percentage.
++    LengthPercentage(LengthPercent),
++}
++
++/// The linear form `size * size_coeff + px + pct * <percentage basis>`.
++#[derive(
++    Animate,
++    Clone,
++    ComputeSquaredDistance,
++    Copy,
++    Debug,
++    Default,
++    MallocSizeOf,
++    PartialEq,
++    ToAnimatedValue,
++    ToAnimatedZero,
++    ToComputedValue,
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[repr(C)]
++#[typed(todo_derive_fields)]
++pub struct GenericCalcSizeSum {
++    /// Multiplier of the basis size.
++    pub size_coeff: f32,
++    /// Added length in pixels.
++    pub px: f32,
++    /// Added percentage of the containing block.
++    pub pct: f32,
++}
++
++/// `calc-size(<calc-size-basis>, <calc-sum>)`: the basis is resolved to a size first and `size`
++/// in the sum stands for it.
++#[derive(
++    Animate,
++    Clone,
++    ComputeSquaredDistance,
++    Debug,
++    MallocSizeOf,
++    PartialEq,
++    ToAnimatedValue,
++    ToAnimatedZero,
++    ToComputedValue,
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[repr(C)]
++#[typed(todo_derive_fields)]
++pub struct GenericCalcSize<LengthPercent> {
++    /// The size the `size` keyword stands for.
++    pub basis: GenericCalcSizeBasis<LengthPercent>,
++    /// The linear sum added to the basis.
++    pub sum: GenericCalcSizeSum,
++}
++
++impl<LengthPercent: TryTacticAdjustment> TryTacticAdjustment
++    for GenericCalcSizeBasis<LengthPercent>
++{
++    fn try_tactic_adjustment(&mut self, old_side: PhysicalSide, new_side: PhysicalSide) {
++        if let Self::LengthPercentage(lp) = self {
++            lp.try_tactic_adjustment(old_side, new_side);
++        }
++    }
++}
++
++impl<LengthPercent: TryTacticAdjustment> TryTacticAdjustment
++    for GenericCalcSize<LengthPercent>
++{
++    fn try_tactic_adjustment(&mut self, old_side: PhysicalSide, new_side: PhysicalSide) {
++        self.basis.try_tactic_adjustment(old_side, new_side);
++    }
++}
++
++impl<LengthPercent: ToCss> ToCss for GenericCalcSizeBasis<LengthPercent> {
++    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> std::fmt::Result
++    where
++        W: Write,
++    {
++        match self {
++            Self::Auto => dest.write_str("auto"),
++            Self::MinContent => dest.write_str("min-content"),
++            Self::MaxContent => dest.write_str("max-content"),
++            Self::FitContent => dest.write_str("fit-content"),
++            Self::Stretch => dest.write_str("stretch"),
++            Self::LengthPercentage(lp) => lp.to_css(dest),
++        }
++    }
++}
++
++impl ToCss for GenericCalcSizeSum {
++    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> std::fmt::Result
++    where
++        W: Write,
++    {
++        let mut printed = false;
++        for (value, kind) in [(self.size_coeff, 0u8), (self.px, 1), (self.pct, 2)] {
++            if value == 0.0 {
++                continue;
++            }
++            let negative = value < 0.0;
++            if printed {
++                dest.write_str(if negative { " - " } else { " + " })?;
++            } else if negative {
++                dest.write_str("- ")?;
++            }
++            let magnitude = value.abs();
++            match kind {
++                0 => {
++                    if magnitude == 1.0 {
++                        dest.write_str("size")?;
++                    } else {
++                        dest.write_str("size * ")?;
++                        magnitude.to_css(dest)?;
++                    }
++                },
++                1 => {
++                    crate::values::computed::CSSPixelLength::new(magnitude).to_css(dest)?;
++                },
++                _ => {
++                    crate::values::computed::Percentage(magnitude).to_css(dest)?;
++                },
++            }
++            printed = true;
++        }
++        if !printed {
++            dest.write_str("size * 0")?;
++        }
++        Ok(())
++    }
++}
++
++impl<LengthPercent: ToCss> ToCss for GenericCalcSize<LengthPercent> {
++    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> std::fmt::Result
++    where
++        W: Write,
++    {
++        self.basis.to_css(dest)?;
++        dest.write_str(", ")?;
++        self.sum.to_css(dest)
++    }
++}
++
+ /// A generic value for the `width`, `height`, `min-width`, or `min-height` property.
+ ///
+ /// Unlike `max-width` or `max-height` properties, a Size can be `auto`,
+@@ -174,6 +346,9 @@ pub enum GenericSize<LengthPercent> {
+     FitContentFunction(LengthPercent),
+     AnchorSizeFunction(Box<GenericAnchorSizeFunction<Self>>),
+     AnchorContainingCalcFunction(LengthPercent),
++    #[animation(error)]
++    #[css(function = "calc-size")]
++    CalcSizeFunction(Box<GenericCalcSize<LengthPercent>>),
+ }
+
+ impl<LengthPercent> SpecifiedValueInfo for GenericSize<LengthPercent>
+@@ -258,6 +433,9 @@ pub enum GenericMaxSize<LengthPercent> {
+     FitContentFunction(LengthPercent),
+     AnchorSizeFunction(Box<GenericAnchorSizeFunction<Self>>),
+     AnchorContainingCalcFunction(LengthPercent),
++    #[animation(error)]
++    #[css(function = "calc-size")]
++    CalcSizeFunction(Box<GenericCalcSize<LengthPercent>>),
+ }
+
+ impl<LP> SpecifiedValueInfo for GenericMaxSize<LP>
+diff --git a/values/specified/length.rs b/values/specified/length.rs
+index 7166764..f16312f 100644
+--- a/values/specified/length.rs
++++ b/values/specified/length.rs
+@@ -19,8 +19,9 @@ use crate::values::computed::{self, CSSPixelLength, Context, FontSize};
+ use crate::values::generics::NonNegative;
+ use crate::values::generics::length as generics;
+ use crate::values::generics::length::{
+-    GenericAnchorSizeFunction, GenericFitTolerance, GenericLengthOrNumber,
+-    GenericLengthPercentageOrNormal, GenericMargin, GenericMaxSize, GenericSize,
++    GenericAnchorSizeFunction, GenericCalcSize, GenericCalcSizeBasis, GenericCalcSizeSum,
++    GenericFitTolerance, GenericLengthOrNumber, GenericLengthPercentageOrNormal, GenericMargin,
++    GenericMaxSize, GenericSize,
+ };
+ use crate::values::specified::NonNegativeNumber;
+ use crate::values::specified::calc::{
+@@ -1818,6 +1819,111 @@ fn is_fit_content_function_enabled() -> bool {
+     crate::pref!("layout.css.fit-content-function.enabled")
+ }
+
++fn parse_calc_size_basis(
++    context: &ParserContext,
++    input: &mut Parser,
++) -> Result<GenericCalcSizeBasis<NonNegativeLengthPercentage>, ParseError> {
++    if let Ok(basis) = input.try_parse(|i| {
++        Ok(try_match_ident_ignore_ascii_case! { i,
++            "auto" => GenericCalcSizeBasis::Auto,
++            "min-content" => GenericCalcSizeBasis::MinContent,
++            "max-content" => GenericCalcSizeBasis::MaxContent,
++            "fit-content" => GenericCalcSizeBasis::FitContent,
++            "stretch" if is_stretch_enabled() => GenericCalcSizeBasis::Stretch,
++        })
++    }) {
++        return Ok(basis);
++    }
++    Ok(GenericCalcSizeBasis::LengthPercentage(
++        NonNegativeLengthPercentage::parse_quirky(context, input, AllowQuirks::No)?,
++    ))
++}
++
++/// `<calc-sum>` terms allowed here: `size`, `<length>` and `<percentage>`, joined by `+` and `-`
++/// and scaled by `* <number>` or `/<number>`. Nested math functions are rejected for now.
++fn parse_calc_size_sum(
++    context: &ParserContext,
++    input: &mut Parser,
++) -> Result<GenericCalcSizeSum, ParseError> {
++    let mut sum = GenericCalcSizeSum::default();
++    let mut first = true;
++    loop {
++        let sign = if input.try_parse(|i| i.expect_delim('+')).is_ok() {
++            1.0
++        } else if input.try_parse(|i| i.expect_delim('-')).is_ok() {
++            -1.0
++        } else if first {
++            1.0
++        } else {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++        };
++        let mut term = if input.try_parse(|i| i.expect_ident_matching("size")).is_ok() {
++            GenericCalcSizeSum {
++                size_coeff: 1.0,
++                px: 0.0,
++                pct: 0.0,
++            }
++        } else if let Ok(length) = input.try_parse(|i| Length::parse_non_negative(context, i)) {
++            let px = length
++                .to_computed_pixel_length_without_context()
++                .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))?;
++            GenericCalcSizeSum {
++                size_coeff: 0.0,
++                px,
++                pct: 0.0,
++            }
++        } else {
++            let pct = crate::values::specified::Percentage::parse_non_negative(context, input)?
++                .resolve()
++                .ok_or_else(|| ParseError::custom(StyleParseErrorKind::UnspecifiedError))?;
++            GenericCalcSizeSum {
++                size_coeff: 0.0,
++                px: 0.0,
++                pct,
++            }
++        };
++        while input.try_parse(|i| i.expect_delim('*')).is_ok() {
++            let factor = Number::parse_non_negative(context, input)?
++                .resolve()
++                .ok_or_else(|| ParseError::custom(StyleParseErrorKind::UnspecifiedError))?;
++            term.size_coeff *= factor;
++            term.px *= factor;
++            term.pct *= factor;
++        }
++        while input.try_parse(|i| i.expect_delim('/')).is_ok() {
++            let divisor = Number::parse_non_negative(context, input)?
++                .resolve()
++                .ok_or_else(|| ParseError::custom(StyleParseErrorKind::UnspecifiedError))?;
++            if divisor == 0.0 {
++                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++            }
++            term.size_coeff /= divisor;
++            term.px /= divisor;
++            term.pct /= divisor;
++        }
++        sum.size_coeff += sign * term.size_coeff;
++        sum.px += sign * term.px;
++        sum.pct += sign * term.pct;
++        first = false;
++        if input.is_exhausted() {
++            return Ok(sum);
++        }
++    }
++}
++
++fn parse_calc_size_function(
++    context: &ParserContext,
++    input: &mut Parser,
++) -> Result<GenericCalcSize<NonNegativeLengthPercentage>, ParseError> {
++    input.expect_function_matching("calc-size")?;
++    input.parse_nested_block(|i| {
++        let basis = parse_calc_size_basis(context, i)?;
++        i.expect_comma()?;
++        let sum = parse_calc_size_sum(context, i)?;
++        Ok(GenericCalcSize { basis, sum })
++    })
++}
++
+ macro_rules! parse_fit_content_function {
+     ($size:ident, $input:expr, $context:expr, $allow_quirks:expr) => {
+         if is_fit_content_function_enabled() {
+@@ -1884,6 +1990,9 @@ impl Size {
+         parse_size_non_length!(Size, input, allow_webkit_fill_available,
+                                "auto" => Auto);
+         parse_fit_content_function!(Size, input, context, allow_quirks);
++        if let Ok(calc_size) = input.try_parse(|i| parse_calc_size_function(context, i)) {
++            return Ok(Size::CalcSizeFunction(Box::new(calc_size)));
++        }
+
+         let allow_anchor = allow_anchor_functions == ParseAnchorFunctions::Yes
+             && crate::pref!("layout.css.anchor-positioning.enabled", gecko = true);
+@@ -1974,6 +2083,9 @@ impl MaxSize {
+         parse_size_non_length!(MaxSize, input, allow_webkit_fill_available,
+                                "none" => None);
+         parse_fit_content_function!(MaxSize, input, context, allow_quirks);
++        if let Ok(calc_size) = input.try_parse(|i| parse_calc_size_function(context, i)) {
++            return Ok(MaxSize::CalcSizeFunction(Box::new(calc_size)));
++        }
+
+         match input
+             .try_parse(|i| NonNegativeLengthPercentage::parse_quirky(context, i, allow_quirks))

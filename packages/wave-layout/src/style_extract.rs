@@ -207,6 +207,27 @@ impl LengthPct {
     }
 }
 
+/// The basis of a `calc-size()` expression.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum CalcSizeBasis {
+    #[default]
+    Auto,
+    MinContent,
+    MaxContent,
+    FitContent,
+    Stretch,
+    LengthPct(LengthPct),
+}
+
+/// The payload of a `calc-size()` value, interned to keep `LengthPctAuto` small.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct CalcSizeData {
+    basis: CalcSizeBasis,
+    size_coeff: f32,
+    px: f32,
+    pct: f32,
+}
+
 /// Auto, length-percentage, or intrinsic sizing keyword.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum LengthPctAuto {
@@ -231,15 +252,21 @@ pub enum LengthPctAuto {
     MaxContent,
     FitContent,
     Stretch,
+    CalcSize {
+        index: u32,
+    },
 }
 
 impl LengthPctAuto {
     /// Resolve against an optional percentage basis; auto and keywords yield `None`.
     pub fn resolve(self, basis: Option<f32>) -> Option<f32> {
         match self {
-            Self::Auto | Self::Stretch | Self::MinContent | Self::MaxContent | Self::FitContent => {
-                None
-            }
+            Self::Auto
+            | Self::Stretch
+            | Self::MinContent
+            | Self::MaxContent
+            | Self::FitContent
+            | Self::CalcSize { .. } => None,
             Self::Px(px) => Some(px),
             Self::Percent(pct) => basis.map(|value| value * pct),
             Self::Calc { px, pct } => basis.map(|value| value * pct + px),
@@ -250,6 +277,38 @@ impl LengthPctAuto {
         .map(clamp_used_length)
     }
 
+    /// Resolve a `calc-size()` sum against an already resolved basis value.
+    pub fn resolve_calc_size(self, basis_value: f32, pct_basis: Option<f32>) -> Option<f32> {
+        let Self::CalcSize { index } = self else {
+            return None;
+        };
+        let data = calc_size_data(index)?;
+        let pct_term = data.pct * pct_basis.unwrap_or(0.0);
+        Some(clamp_used_length(data.size_coeff * basis_value + data.px + pct_term))
+    }
+
+    /// Resolve a `calc-size()` value from intrinsic sizes and the available inline space.
+    pub fn calc_size_basis(
+        self,
+        min_content: f32,
+        max_content: f32,
+        available: f32,
+        pct_basis: Option<f32>,
+    ) -> Option<f32> {
+        let Self::CalcSize { index } = self else {
+            return None;
+        };
+        let data = calc_size_data(index)?;
+        let basis_value = match data.basis {
+            CalcSizeBasis::Auto | CalcSizeBasis::Stretch => available,
+            CalcSizeBasis::MinContent => min_content,
+            CalcSizeBasis::MaxContent => max_content,
+            CalcSizeBasis::FitContent => max_content.min(available).max(min_content),
+            CalcSizeBasis::LengthPct(lp) => lp.resolve_or_zero(pct_basis),
+        };
+        self.resolve_calc_size(basis_value, pct_basis)
+    }
+
     /// Whether this value is the CSS `auto` keyword.
     pub fn is_auto(self) -> bool {
         matches!(self, Self::Auto)
@@ -257,14 +316,27 @@ impl LengthPctAuto {
 
     /// Whether the value contains a percentage component.
     pub fn has_percentage(self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Percent(_)
-                | Self::Calc { .. }
-                | Self::MinConstPct { .. }
-                | Self::MaxConstPct { .. }
-                | Self::CalcExpr(_)
-        )
+            | Self::Calc { .. }
+            | Self::MinConstPct { .. }
+            | Self::MaxConstPct { .. }
+            | Self::CalcExpr(_) => true,
+            Self::CalcSize { index } => calc_size_data(index).is_some_and(|data| {
+                data.pct != 0.0
+                    || matches!(
+                        data.basis,
+                        CalcSizeBasis::LengthPct(
+                            LengthPct::Percent(_)
+                                | LengthPct::Calc { .. }
+                                | LengthPct::MinConstPct { .. }
+                                | LengthPct::MaxConstPct { .. }
+                                | LengthPct::CalcExpr(_)
+                        )
+                    )
+            }),
+            _ => false,
+        }
     }
 
     fn from_lp(lp: &LengthPercentage) -> Self {
@@ -1384,6 +1456,10 @@ impl StyleHasher {
             LengthPctAuto::MaxContent => self.u8(5),
             LengthPctAuto::FitContent => self.u8(6),
             LengthPctAuto::Stretch => self.u8(10),
+            LengthPctAuto::CalcSize { index } => {
+                self.u8(11);
+                self.u32(index);
+            }
         }
     }
 
@@ -2752,6 +2828,31 @@ const MAX_INTERNED_CALCS: usize = 1024;
 
 static INTERNED_CALCS: OnceLock<RwLock<Vec<InternedCalc>>> = OnceLock::new();
 
+static INTERNED_CALC_SIZES: OnceLock<RwLock<Vec<CalcSizeData>>> = OnceLock::new();
+
+fn intern_calc_size(data: CalcSizeData) -> Option<u32> {
+    let table = INTERNED_CALC_SIZES.get_or_init(|| RwLock::new(Vec::new()));
+    let mut entries = table
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(index) = entries.iter().position(|entry| *entry == data) {
+        return u32::try_from(index).ok();
+    }
+    if entries.len() >= MAX_INTERNED_CALCS {
+        return None;
+    }
+    entries.push(data);
+    u32::try_from(entries.len() - 1).ok()
+}
+
+fn calc_size_data(index: u32) -> Option<CalcSizeData> {
+    let table = INTERNED_CALC_SIZES.get()?;
+    let entries = table
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    entries.get(index as usize).copied()
+}
+
 fn intern_calc(calc: &CalcLengthPercentage, px: f32, pct: f32) -> Option<u32> {
     let table = INTERNED_CALCS.get_or_init(|| RwLock::new(Vec::new()));
     let mut entries = table
@@ -2937,8 +3038,33 @@ map_fn!(writing_mode(value: WritingModeProperty) -> WritingMode; WritingModeProp
 map_fn!(text_orientation(value: StyloTextOrientation) -> TextOrientation; StyloTextOrientation::Mixed => TextOrientation::Mixed, StyloTextOrientation::Upright => TextOrientation::Upright, StyloTextOrientation::Sideways => TextOrientation::Sideways);
 map_fn!(direction(value: DirectionProperty) -> Direction; DirectionProperty::Ltr => Direction::Ltr, DirectionProperty::Rtl => Direction::Rtl);
 
-map_fn!(size_value(value: &Size) -> LengthPctAuto; Size::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), Size::Auto => LengthPctAuto::Auto, Size::Stretch | Size::WebkitFillAvailable => LengthPctAuto::Stretch, Size::MinContent => LengthPctAuto::MinContent, Size::MaxContent => LengthPctAuto::MaxContent, Size::FitContent | Size::FitContentFunction(_) => LengthPctAuto::FitContent, Size::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, size_value), Size::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
-map_fn!(max_size_value(value: &MaxSize) -> LengthPctAuto; MaxSize::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), MaxSize::MinContent => LengthPctAuto::MinContent, MaxSize::MaxContent => LengthPctAuto::MaxContent, MaxSize::FitContent | MaxSize::FitContentFunction(_) => LengthPctAuto::FitContent, MaxSize::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, max_size_value), MaxSize::None | MaxSize::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto, MaxSize::Stretch | MaxSize::WebkitFillAvailable => LengthPctAuto::Stretch);
+fn calc_size_value(
+    value: &style::values::generics::length::GenericCalcSize<
+        style::values::computed::NonNegativeLengthPercentage,
+    >,
+) -> LengthPctAuto {
+    use style::values::generics::length::GenericCalcSizeBasis as StyloCalcSizeBasis;
+    let basis = match &value.basis {
+        StyloCalcSizeBasis::Auto => CalcSizeBasis::Auto,
+        StyloCalcSizeBasis::MinContent => CalcSizeBasis::MinContent,
+        StyloCalcSizeBasis::MaxContent => CalcSizeBasis::MaxContent,
+        StyloCalcSizeBasis::FitContent => CalcSizeBasis::FitContent,
+        StyloCalcSizeBasis::Stretch => CalcSizeBasis::Stretch,
+        StyloCalcSizeBasis::LengthPercentage(lp) => {
+            CalcSizeBasis::LengthPct(length_pct(&lp.0))
+        }
+    };
+    let data = CalcSizeData {
+        basis,
+        size_coeff: value.sum.size_coeff,
+        px: value.sum.px,
+        pct: value.sum.pct,
+    };
+    intern_calc_size(data).map_or(LengthPctAuto::Auto, |index| LengthPctAuto::CalcSize { index })
+}
+
+map_fn!(size_value(value: &Size) -> LengthPctAuto; Size::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), Size::Auto => LengthPctAuto::Auto, Size::Stretch | Size::WebkitFillAvailable => LengthPctAuto::Stretch, Size::MinContent => LengthPctAuto::MinContent, Size::MaxContent => LengthPctAuto::MaxContent, Size::FitContent | Size::FitContentFunction(_) => LengthPctAuto::FitContent, Size::CalcSizeFunction(f) => calc_size_value(f), Size::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, size_value), Size::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
+map_fn!(max_size_value(value: &MaxSize) -> LengthPctAuto; MaxSize::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), MaxSize::MinContent => LengthPctAuto::MinContent, MaxSize::MaxContent => LengthPctAuto::MaxContent, MaxSize::FitContent | MaxSize::FitContentFunction(_) => LengthPctAuto::FitContent, MaxSize::CalcSizeFunction(f) => calc_size_value(f), MaxSize::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, max_size_value), MaxSize::None | MaxSize::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto, MaxSize::Stretch | MaxSize::WebkitFillAvailable => LengthPctAuto::Stretch);
 map_fn!(margin_value(value: &Margin) -> LengthPctAuto; Margin::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Margin::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, margin_value), Margin::Auto | Margin::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
 map_fn!(inset_value(value: &Inset) -> LengthPctAuto; Inset::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Inset::AnchorFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::Auto | Inset::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
 fn aspect_ratio(value: AspectRatio) -> Option<f32> {

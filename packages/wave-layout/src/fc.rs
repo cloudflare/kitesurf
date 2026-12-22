@@ -116,6 +116,23 @@ impl<'a> LayoutCtx<'a> {
         }
     }
 
+    /// Intrinsic sizes that resolve the preferred inline size `value` of the box itself. A
+    /// `calc-size()` needs them without its own effect. Out of line to keep recursive frames small.
+    #[inline(never)]
+    pub(crate) fn measure_for_width(
+        &mut self,
+        box_id: BoxId,
+        space: &ConstraintSpace,
+        value: crate::style_extract::LengthPctAuto,
+    ) -> IntrinsicSizes {
+        if !matches!(value, crate::style_extract::LengthPctAuto::CalcSize { .. }) {
+            return self.measure_intrinsic(box_id, space);
+        }
+        let mut space = space.clone();
+        space.ignore_preferred_inline = true;
+        self.measure_intrinsic(box_id, &space)
+    }
+
     /// Compute intrinsic min/max-content inline sizes for `box_id`.
     pub fn measure_intrinsic(&mut self, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
         let Some(node) = self.boxes.get(box_id) else {

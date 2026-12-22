@@ -480,7 +480,10 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let intrinsic_inline = (!subgridded_cols
         && (matches!(
             width_value,
-            LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent
+            LengthPctAuto::MinContent
+                | LengthPctAuto::MaxContent
+                | LengthPctAuto::FitContent
+                | LengthPctAuto::CalcSize { .. }
         ) || orthogonal_auto_inline))
         .then(|| ctx.measure_intrinsic(id, space));
     let mut border_i = if subgridded_cols {
@@ -494,6 +497,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             LengthPctAuto::FitContent => {
                 sizes.max_content.min(avail_content).max(sizes.min_content)
             }
+            LengthPctAuto::CalcSize { .. } => width_value.calc_size_basis(sizes.min_content, sizes.max_content, avail_content, basis).unwrap_or(sizes.max_content),
             LengthPctAuto::Auto if orthogonal_auto_inline => {
                 sizes.max_content.min(avail_content).max(sizes.min_content)
             }
@@ -1862,6 +1866,7 @@ fn transferred_inline_min(s: &BoxStyle, space: &ConstraintSpace) -> Option<f32> 
             | LengthPctAuto::MinContent
             | LengthPctAuto::MaxContent
             | LengthPctAuto::FitContent
+            | LengthPctAuto::CalcSize { .. }
     ) {
         return None;
     }

@@ -251,7 +251,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         min_inline_style.resolve(Some(inline_basis)).map(|v| box_border_size(style, v.max(0.0), pb_inline)),
         max_inline_style.resolve(Some(inline_basis)).map(|v| box_border_size(style, v.max(0.0), pb_inline)),
     );
-    let intrinsic_inline = matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent)
+    let intrinsic_inline = matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. })
         || (inline_style.is_auto() && space.orthogonal);
     let measured_inline = intrinsic_inline.then(|| measure_flex(ctx, box_id, space));
     let auto_content_inline = (inline_basis - margin[1] - margin[3] - pb_inline).max(0.0);
@@ -261,12 +261,13 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         match inline_style {
             LengthPctAuto::MinContent => sizes.min_content,
             LengthPctAuto::MaxContent => sizes.max_content,
+            LengthPctAuto::CalcSize { .. } => inline_style.calc_size_basis(sizes.min_content, sizes.max_content, auto_content_inline, Some(inline_basis)).unwrap_or(auto_content_inline),
             _ => sizes.max_content.min(auto_content_inline).max(sizes.min_content),
         }.max(0.0)
     } else if let Some(used) = space.used_inline {
         used.max(0.0)
     } else { auto_content_inline };
-    let width_definite = inline_style.resolve(Some(inline_basis)).is_some() || matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
+    let width_definite = inline_style.resolve(Some(inline_basis)).is_some() || matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
     let border_inline = clamp_border(content_inline_pre + pb_inline, min_inline, max_inline, pb_inline);
     if width_definite && space.used_inline.is_none() {
         let margin_log = logical_margins(margin_raw, mode, dir);
@@ -719,6 +720,7 @@ mod helpers {
                 LengthPctAuto::MinContent => sizes.min_content,
                 LengthPctAuto::MaxContent => sizes.max_content,
                 LengthPctAuto::FitContent => sizes.max_content.min(cfg.content_inline).max(sizes.min_content),
+                LengthPctAuto::CalcSize { .. } => main_style.calc_size_basis(sizes.min_content, sizes.max_content, cfg.content_inline, Some(cfg.content_inline)).unwrap_or(sizes.max_content),
                 _ => sizes.max_content,
             }.max(0.0)
         }
@@ -734,7 +736,7 @@ mod helpers {
             probed_height = Some(height);
             (height - main_pb).max(0.0)
         };
-        let min_intrinsic = matches!(min_main_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent);
+        let min_intrinsic = matches!(min_main_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
         if min_intrinsic && cfg.is_row {
             if ortho {
                 min_main = min_main.max(ortho_main.max(0.0));
@@ -743,6 +745,7 @@ mod helpers {
                 let value = match min_main_style {
                     LengthPctAuto::MinContent => sizes.min_content,
                     LengthPctAuto::MaxContent => sizes.max_content,
+                    LengthPctAuto::CalcSize { .. } => min_main_style.calc_size_basis(sizes.min_content, sizes.max_content, cfg.content_inline, Some(cfg.content_inline)).unwrap_or(sizes.max_content),
                     _ => sizes.max_content.min(cfg.content_inline).max(sizes.min_content),
                 };
                 min_main = min_main.max(value.max(0.0));

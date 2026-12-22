@@ -4415,6 +4415,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn display_math_computes_to_flow_outside_mathml() {
+        use style_traits::ToCss as _;
+        let mut doc = Document::from_html(
+            "<!doctype html><body>\
+             <div id=a style='display:math'></div>\
+             <div id=b style='display:inline math'></div>\
+             <div id=c style='display:math inline'></div>\
+             <div id=d style='display:block math'></div>\
+             <div id=e style='display:math block'></div>\
+             <svg id=f style='display:math'></svg>\
+             <svg id=g style='display:block math'></svg>\
+             <div id=h style='display:math list-item'></div></body>",
+        );
+        doc.resolve_styles();
+        for (id, want) in [
+            ("a", "inline"),
+            ("b", "inline"),
+            ("c", "inline"),
+            ("d", "block"),
+            ("e", "block"),
+            ("f", "inline"),
+            ("g", "block"),
+            ("h", "block"),
+        ] {
+            let node = query_selector(&doc, doc.root(), &format!("#{id}"))
+                .expect("selector")
+                .expect("element");
+            let display = *computed_style(&doc, node)
+                .expect("style")
+                .get_box()
+                .get_display();
+            assert_eq!(display.to_css_string(), want, "{id}");
+        }
+    }
+
+    #[test]
+    fn calc_size_computed_width_round_trips_through_serialization() {
+        use style_traits::ToCss as _;
+        let mut doc = Document::from_html(
+            "<!doctype html><body>\
+             <div id=a style='width: calc-size(fit-content, size + 70px)'></div></body>",
+        );
+        doc.resolve_styles();
+        let a = query_selector(&doc, doc.root(), "#a")
+            .expect("selector")
+            .expect("element");
+        let width = computed_style(&doc, a)
+            .expect("style")
+            .get_position()
+            .width
+            .clone();
+        let serialized = width.to_css_string();
+        assert_eq!(serialized, "calc-size(fit-content, size + 70px)");
+        let mut round = Document::from_html(&format!(
+            "<!doctype html><body>\
+             <div id=a style='width: {serialized}'></div></body>"
+        ));
+        round.resolve_styles();
+        let b = query_selector(&round, round.root(), "#a")
+            .expect("selector")
+            .expect("element");
+        assert_eq!(
+            computed_style(&round, b)
+                .expect("style")
+                .get_position()
+                .width,
+            width
+        );
+    }
+
     fn by_selector(doc: &Document, selector: &str) -> NodeId {
         query_selector(doc, doc.root(), selector)
             .expect("selector parses")
