@@ -342,6 +342,8 @@ impl LayoutEngine {
             (frag, ctx.copied, ctx.cache_hits, ctx.cache_misses)
         };
         self.follow_copies(&prev_fragments, copied);
+        self.fragments
+            .keep_wide_spans(&prev_fragments, |node| doc.links(node).is_some());
         // Reuse copies out of the old tree, so nothing reads it from here on. Rounding allocates,
         // and so do the caller's next steps: keeping the tree would add its size to their peaks.
         drop(prev_fragments);

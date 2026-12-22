@@ -8,10 +8,10 @@
 use wave_dom::NodeId;
 
 use crate::test_support::query_selector_id;
-use crate::wave_doc::LAYOUT_PASSES;
+use crate::wave_doc::{BOX_STYLE_COMPARISONS, LAYOUT_PASSES};
 use crate::DomHandle;
 
-const SIZE: u32 = 320;
+const SIZE: u32 = 480;
 const RULES: &str = "body{margin:0;font:16px/20px monospace;color:#00f}ul{margin:0}\
     #stack{position:relative;z-index:1;background:#eee}\
     #inner{position:absolute;z-index:2;left:60px;top:5px;width:50px;height:20px;background:#fc0}\
@@ -20,17 +20,40 @@ const RULES: &str = "body{margin:0;font:16px/20px monospace;color:#00f}ul{margin
     #before::before{content:'x';display:inline-block;width:9px;height:9px;background:#f0c}\
     #sticky{position:sticky;top:0;background:#fcc}\
     #fixed{position:fixed;right:0;bottom:0;width:30px;height:30px;background:#0cc}\
-    #hover:hover{color:red}.tint #child{background:#ff0}";
+    #edged{font-weight:400;border:2px solid}#inside{list-style:inside square}\
+    #arrow::before{content:'>'}#arrow::after{content:'!';position:absolute;right:0}\
+    #badge{position:relative}#badge::after{content:'';position:absolute;right:9px;top:0;\
+    width:8px;height:8px;background:currentcolor}\
+    #letter::first-letter{font-size:20px}#line::first-line{letter-spacing:1px}\
+    #hover:hover,#arrow:hover,#badge:hover,#hides:hover{color:red}#link:hover{background:#ff0}\
+    .tint #child{background:#ff0}#arrow.more::before{content:'>>'}.made::before{content:'x'}\
+    #arrow.red::before,#arrow.red::after,#badge.red::after,#letter.red::first-letter,\
+    #line.red::first-line,#item.red::marker,#inside.red::marker{color:red}";
 const BODY: &str = "<div id=grow></div><div id=stack>stack<div id=inner>in</div></div>\
     <div id=block>text <span id=inline>inline <b id=child>bold</b></span> end\
     <i id=loose>loose</i></div>\
     <table><tr id=row><td id=cell>cell<td>next</table>\
     <ul><li id=item>item<li>last</ul><div id=before>generated</div>\
     <div id=flex><div id=part>part</div><div>other</div></div>\
-    <div id=sticky>sticky</div><div id=hover>hover</div><div id=fixed>f</div>";
-const TARGETS: [&str; 12] = [
+    <div id=sticky>sticky</div><div id=hover>hover</div><div id=fixed>f</div>\
+    <div>a <span id=outer>wide <b id=edged>edge</b></span> <a id=link>link</a></div>\
+    <div id=arrow>arrow</div><a id=badge>badge</a><p id=letter>letter</p><p id=line>line</p>\
+    <ul><li id=inside>inside</ul>\
+    <div id=hides>shown<div style='display:none'><b>hidden</b></div></div>";
+const TARGETS: [&str; 15] = [
     "stack", "inner", "block", "inline", "cell", "row", "item", "before", "part", "sticky",
-    "fixed", "loose",
+    "fixed", "outer", "edged", "badge", "loose",
+];
+/// Pseudo-elements that the page has already. A new one always needs a layout, which would hide
+/// what a restyle without one leaves behind.
+const PSEUDOS: [(&str, &str); 7] = [
+    ("arrow", "before"),
+    ("arrow", "after"),
+    ("badge", "after"),
+    ("letter", "first-letter"),
+    ("line", "first-line"),
+    ("item", "marker"),
+    ("inside", "marker"),
 ];
 const GROWN: (&str, &str) = ("grow", "height:15px");
 
@@ -94,12 +117,18 @@ fn laid_out(html: &str) -> DomHandle {
     dom
 }
 
-fn page(styles: &[(&str, &str)]) -> DomHandle {
+fn page_with(rules: &str, name: &str, values: &[(&str, &str)]) -> DomHandle {
     let mut body = BODY.to_owned();
-    for (id, style) in styles {
-        body = body.replace(&format!("id={id}>"), &format!("id={id} style='{style}'>"));
+    for (id, value) in values {
+        body = body.replace(&format!("id={id}>"), &format!("id={id} {name}='{value}'>"));
     }
-    laid_out(&format!("<!doctype html><style>{RULES}</style>{body}"))
+    laid_out(&format!(
+        "<!doctype html><style>{RULES}{rules}</style>{body}"
+    ))
+}
+
+fn page(styles: &[(&str, &str)]) -> DomHandle {
+    page_with("", "style", styles)
 }
 
 fn set(dom: &DomHandle, id: &str, name: &str, value: &str) {
@@ -149,32 +178,46 @@ fn fragments(dom: &DomHandle) -> Vec<Shape> {
     shapes
 }
 
+struct View {
+    fragments: Vec<Shape>,
+    rects: Vec<Vec<(f32, f32, f32, f32)>>,
+    hits: Vec<Vec<u32>>,
+    scene: Vec<u8>,
+}
+
+fn view(dom: &DomHandle) -> View {
+    let ids = TARGETS.iter().chain(&[
+        "child", "loose", "flex", "link", "arrow", "letter", "line", "inside",
+    ]);
+    let points = (0..SIZE / 20).flat_map(|y| (0..SIZE / 40).map(move |x| (x, y)));
+    View {
+        fragments: fragments(dom),
+        rects: ids
+            .map(|id| dom.test_client_rects(query_selector_id(dom, &format!("#{id}"))))
+            .collect(),
+        hits: points
+            .map(|(x, y)| (x as f32 * 40.0 + 5.0, y as f32 * 20.0 + 5.0))
+            .map(|(x, y)| dom.elements_from_point_in_viewport(x, y))
+            .collect(),
+        scene: dom.render_scene(0, 0, 0, 0, false, true),
+    }
+}
+
 /// The parts of the page that differ from `fresh`, which had the same styles from the start.
 /// They are named rather than asserted, so that one run lists every property that is wrong.
-fn differences(live: &DomHandle, fresh: &DomHandle) -> Vec<&'static str> {
-    let rects = |dom: &DomHandle| -> Vec<_> {
-        let ids = TARGETS.iter().chain(&["child", "loose", "flex"]);
-        ids.map(|id| dom.test_client_rects(query_selector_id(dom, &format!("#{id}"))))
-            .collect()
-    };
-    let hits = |dom: &DomHandle| -> Vec<_> {
-        let points = (0..SIZE / 8).flat_map(|y| (0..SIZE / 16).map(move |x| (x, y)));
-        points
-            .map(|(x, y)| dom.elements_from_point_in_viewport(x as f32 * 16.0, y as f32 * 8.0))
-            .collect()
-    };
-    let scene = |dom: &DomHandle| dom.render_scene(0, 0, 0, 0, false, true);
+fn differences(live: &DomHandle, fresh: &View) -> Vec<&'static str> {
+    let live = view(live);
     let mut found = Vec::new();
-    if fragments(live) != fragments(fresh) {
+    if live.fragments != fresh.fragments {
         found.push("fragments");
     }
-    if rects(live) != rects(fresh) {
+    if live.rects != fresh.rects {
         found.push("client rects");
     }
-    if hits(live) != hits(fresh) {
+    if live.hits != fresh.hits {
         found.push("hit tests");
     }
-    if scene(live) != scene(fresh) {
+    if live.scene != fresh.scene {
         found.push("scene");
     }
     found
@@ -201,14 +244,94 @@ fn only_a_change_that_can_move_something_runs_layout() {
         ("no width", "block", "style", "", 1),
         ("a span", "cell", "colspan", "2", 1),
         ("a transform", "stack", "style", "transform:scale(2)", 1),
+        ("no transform", "stack", "style", "", 1),
         (
-            "a box of an inline element",
+            "a background of an inline element",
             "inline",
+            "style",
+            "background:red",
+            0,
+        ),
+        (
+            "an outline of it",
+            "inline",
+            "style",
+            "outline:1px solid red",
+            0,
+        ),
+        (
+            "a shadow of it",
+            "inline",
+            "style",
+            "box-shadow:1px 1px red",
+            0,
+        ),
+        ("no box of it", "inline", "style", "", 0),
+        (
+            "a background of an inline descendant",
+            "block",
+            "class",
+            "tint",
+            0,
+        ),
+        (
+            "a background around a taller child",
+            "outer",
             "style",
             "background:red",
             1,
         ),
-        ("a box of an inline descendant", "block", "class", "tint", 1),
+        ("no background around it", "outer", "style", "", 1),
+        (
+            "a rounded background around a taller child",
+            "outer",
+            "style",
+            "background:red;border-radius:3px",
+            1,
+        ),
+        ("no rounded background around it", "outer", "style", "", 1),
+        (
+            "a background of the taller child",
+            "edged",
+            "style",
+            "background:red",
+            0,
+        ),
+        (
+            "a color that ::before inherits",
+            "arrow",
+            "style",
+            "color:red",
+            0,
+        ),
+        (
+            "a color of ::before and ::after",
+            "arrow",
+            "class",
+            "red",
+            0,
+        ),
+        (
+            "a color of a positioned ::after",
+            "badge",
+            "class",
+            "red",
+            0,
+        ),
+        ("a color of ::first-letter", "letter", "class", "red", 0),
+        ("a color of ::first-line", "line", "class", "red", 0),
+        ("a color of an outside marker", "item", "class", "red", 0),
+        ("a color of an inside marker", "inside", "class", "red", 0),
+        (
+            "a color around hidden content",
+            "hides",
+            "style",
+            "color:red",
+            0,
+        ),
+        ("other content of ::before", "arrow", "class", "more", 1),
+        ("a new ::before", "hover", "class", "made", 1),
+        ("no ::before", "hover", "class", "", 1),
     ];
     for (change, id, name, value, expected) in cases {
         let count = passes(|| set(&dom, id, name, value));
@@ -217,17 +340,63 @@ fn only_a_change_that_can_move_something_runs_layout() {
 }
 
 #[test]
-fn hovering_text_that_only_changes_color_does_not_run_layout() {
+fn hovering_what_only_changes_colors_does_not_run_layout() {
     let dom = page(&[]);
-    let node = query_selector_id(&dom, "#hover");
-    let (x, y, ..) = dom.test_bounding_rect(node);
-    let count = passes(|| {
-        assert!(dom.set_hover_at(x + 5.0, y + 5.0));
-        dom.resolve_layout();
-        assert!(dom.set_hover_at(300.0, 5.0));
-        dom.resolve_layout();
-    });
-    assert_eq!(count, 0);
+    for id in ["hover", "link", "arrow", "badge", "hides"] {
+        let node = query_selector_id(&dom, &format!("#{id}"));
+        let (x, y, ..) = dom.test_client_rects(node)[0];
+        let count = passes(|| {
+            assert!(dom.set_hover_at(x + 5.0, y + 5.0), "{id}");
+            dom.resolve_layout();
+            assert!(dom.set_hover_at(300.0, 5.0), "{id}");
+            dom.resolve_layout();
+        });
+        assert_eq!(count, 0, "{id}");
+    }
+}
+
+#[test]
+fn rules_that_restyle_the_whole_page_do_not_run_layout() {
+    for rule in ["#grow + #hover{color:red}", "#grow:has(b){color:red}"] {
+        let dom = page_with(rule, "class", &[]);
+        let node = query_selector_id(&dom, "#hover");
+        let (x, y, ..) = dom.test_client_rects(node)[0];
+        let count = passes(|| {
+            set(&dom, "block", "style", "color:red");
+            set(&dom, "block", "data-x", "1");
+            assert!(dom.set_hover_at(x + 5.0, y + 5.0), "{rule}");
+            dom.resolve_layout();
+        });
+        assert_eq!(count, 0, "{rule}");
+    }
+}
+
+#[test]
+fn recoloring_an_element_with_many_links_compares_no_box_styles() {
+    let links = "<a>link <b>bold</b></a> ".repeat(500);
+    let dom = laid_out(&format!("<!doctype html><div id=many>{links}</div>"));
+    let before = BOX_STYLE_COMPARISONS.get();
+    let count = passes(|| set(&dom, "many", "style", "color:red"));
+    assert_eq!((count, BOX_STYLE_COMPARISONS.get() - before), (0, 0));
+}
+
+#[test]
+fn a_reused_line_out_of_sight_still_grows_and_shrinks_with_its_background() {
+    let html = |style: &str, height: u32| {
+        format!(
+            "<!doctype html><style>#edged{{font-weight:400;border:2px solid}}</style>\
+             <div id=grow style='height:{height}px'></div><div style='height:9000px'></div>\
+             <p><span id=outer style='{style}'>wide <b id=edged>edge</b></span></p>"
+        )
+    };
+    let live = laid_out(&html("", 10));
+    assert_eq!(passes(|| set(&live, "grow", "style", "height:20px")), 1);
+    for style in ["background:red", ""] {
+        assert_eq!(passes(|| set(&live, "outer", "style", style)), 1);
+        let [live, fresh] = [&live, &laid_out(&html(style, 20))]
+            .map(|dom| dom.test_client_rects(query_selector_id(dom, "#outer")));
+        assert_eq!(live, fresh, "{style}");
+    }
 }
 
 #[test]
@@ -321,18 +490,19 @@ fn an_opacity_can_put_a_box_above_a_positioned_one() {
     let faded = "display:inline-block;opacity:0.5";
     let dom = page(&[("inline", "display:inline-block")]);
     set(&dom, "inline", "style", faded);
-    assert_eq!(differences(&dom, &page(&[("inline", faded)])), [""; 0]);
+    let fresh = view(&page(&[("inline", faded)]));
+    assert_eq!(differences(&dom, &fresh), [""; 0]);
 }
 
 #[test]
 fn every_paint_only_property_matches_a_fresh_page() {
-    let plain = page(&[]);
+    let plain = view(&page(&[]));
     let mut failures = Vec::new();
     for style in PAINT_ONLY {
         let live = page(&[]);
         for id in TARGETS {
             set(&live, id, "style", style);
-            for part in differences(&live, &page(&[(id, style)])) {
+            for part in differences(&live, &view(&page(&[(id, style)]))) {
                 failures.push(format!("{style} on {id}: {part}"));
             }
             set(&live, id, "style", "");
@@ -346,8 +516,32 @@ fn every_paint_only_property_matches_a_fresh_page() {
         }
         styles.push(GROWN);
         set(&live, GROWN.0, "style", GROWN.1);
-        for part in differences(&live, &page(&styles)) {
+        for part in differences(&live, &view(&page(&styles))) {
             failures.push(format!("{style} before a layout: {part}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn every_paint_only_property_of_a_pseudo_element_matches_a_fresh_page() {
+    let mut failures = Vec::new();
+    for style in PAINT_ONLY {
+        let rules = PSEUDOS
+            .map(|(id, pseudo)| format!("#{id}.{pseudo}::{pseudo}{{{style}}}"))
+            .concat();
+        let live = page_with(&rules, "class", &[]);
+        let plain = view(&live);
+        for (id, pseudo) in PSEUDOS {
+            set(&live, id, "class", pseudo);
+            let fresh = view(&page_with(&rules, "class", &[(id, pseudo)]));
+            for part in differences(&live, &fresh) {
+                failures.push(format!("{style} on {id}::{pseudo}: {part}"));
+            }
+            set(&live, id, "class", "");
+            for part in differences(&live, &plain) {
+                failures.push(format!("{style} off {id}::{pseudo}: {part}"));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

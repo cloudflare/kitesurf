@@ -787,6 +787,9 @@ pub struct FragmentTree {
     transforms: FxHashMap<FragmentId, FragmentTransform>,
     perspectives: FxHashMap<FragmentId, FragmentPerspective>,
     has_perspective: bool,
+    /// Inline elements with a child that reaches over their own box. Their rect takes it in only
+    /// while they paint nothing, so of all inline elements these need a layout when that changes.
+    wide_spans: rustc_hash::FxHashSet<NodeId>,
     /// Positive and negative parts of a self-collapsing block's margin strut.
     collapsed_margins: FxHashMap<FragmentId, crate::context::MarginStrut>,
     /// Baseline records a subgrid hands to the grid that holds its shared tracks.
@@ -2223,6 +2226,18 @@ impl FragmentTree {
         self.node_first_fragment
             .get(&node)
             .map_or(&[], std::slice::from_ref)
+    }
+    pub(crate) fn note_wide_spans(&mut self, nodes: &[NodeId]) {
+        self.wide_spans.extend(nodes);
+    }
+    pub(crate) fn is_wide_span(&self, node: NodeId) -> bool {
+        self.wide_spans.contains(&node)
+    }
+    /// Take over the wide spans of the tree that this one copied fragments from. One that is no
+    /// longer wide can be among them, which costs a layout but never leaves a wrong rect.
+    pub(crate) fn keep_wide_spans(&mut self, old: &Self, is_live: impl Fn(NodeId) -> bool) {
+        let kept = old.wide_spans.iter().copied();
+        self.wide_spans.extend(kept.filter(|&node| is_live(node)));
     }
     pub fn set_root(&mut self, id: FragmentId) {
         self.root = Some(id);

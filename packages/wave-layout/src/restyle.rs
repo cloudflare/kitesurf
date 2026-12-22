@@ -25,23 +25,24 @@ pub enum RestyleEffect {
 }
 
 impl RestyleEffect {
-    /// Compare everything that layout reads from the two styles. An inline element has no fragment
-    /// of its own, and whether it paints a box decides how large its rects are.
+    /// Compare everything that layout reads from the two styles, except whether an inline element
+    /// paints a box. `LayoutEngine::is_resized_by_paint` tells for which ones that matters.
     pub fn between(old: &ComputedValues, new: &ComputedValues) -> Self {
         if std::ptr::eq(old, new) {
             return Self::None;
         }
         let (old_box, new_box) = (extract_box_style(old), extract_box_style(new));
-        let is_inline = new_box.display == DisplayMode::Inline;
         let reads_other = old.get_box().appearance != new.get_box().appearance
-            || old.get_inherited_box().visibility != new.get_inherited_box().visibility
-            || (is_inline && paints_own_box(old) != paints_own_box(new));
+            || old.get_inherited_box().visibility != new.get_inherited_box().visibility;
         if reads_other {
             return Self::Layout;
         }
         if is_same_style(&old_box, &new_box) {
             return Self::None;
         }
+        // An inline element has no fragment of its own, and its lines hold copies of the opacity.
+        // Those are not worth a search, so it takes a layout.
+        let is_inline = new_box.display == DisplayMode::Inline;
         if !is_inline && is_same_style(&old_box.with_opacity_of(&new_box), &new_box) {
             Self::Opacity
         } else {
@@ -90,6 +91,19 @@ impl LayoutEngine {
             inline_keep_extent: self.inline_keep_extent,
             inline_eviction_disabled: self.inline_eviction_disabled,
         }
+    }
+
+    /// Whether the rects of `node` change because it starts or stops to paint a box. Only an inline
+    /// element with a child that reaches over its own box reports another rect then.
+    pub fn is_resized_by_paint(
+        &self,
+        node: NodeId,
+        old: &ComputedValues,
+        new: &ComputedValues,
+    ) -> bool {
+        self.fragments.is_wide_span(node)
+            && paints_own_box(old) != paints_own_box(new)
+            && extract_box_style(new).joins_children()
     }
 
     /// Finish a restyle without a layout, or return false if it needs one. The caller has checked
