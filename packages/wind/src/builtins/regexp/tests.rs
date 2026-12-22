@@ -8,6 +8,7 @@ use crate::realm::Realm;
 
 mod budget;
 mod differential;
+mod empty_rounds;
 mod legacy_case;
 mod protocol;
 mod search;
