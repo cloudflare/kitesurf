@@ -2026,6 +2026,15 @@ fn paint_replaced_fallback<S: PaintSink>(
             cv.get_box().appearance
         });
         let appearance_none = appearance == style::values::computed::Appearance::None;
+        // Without its native look a checkbox or radio button is an ordinary box with no mark.
+        if appearance_none
+            && matches!(
+                state,
+                FormControlState::Checkbox { .. } | FormControlState::Radio { .. }
+            )
+        {
+            return;
+        }
         let draw_box = !has_author_box
             && !matches!(
                 appearance,

@@ -25,6 +25,23 @@ fn a_dropdown_paints_the_selected_label() {
     assert_ne!(first, dropdown("<option>"), "a label is painted");
 }
 
+// A page that draws its own checkbox turns the native look off, so no native mark may show.
+#[test]
+fn a_checkbox_without_its_native_look_has_no_mark() {
+    let picture = |kind: &str, look: &str| {
+        let html = format!(
+            "<!DOCTYPE html><style>body{{margin:0}}input{{appearance:{look};margin:0;width:20px;\
+             height:20px}}</style><input type={kind} checked>"
+        );
+        ks_render_html_to_png(&html, "https://test.example/", 40, 40)
+    };
+    let empty = ks_render_html_to_png("<!DOCTYPE html>", "https://test.example/", 40, 40);
+    for kind in ["checkbox", "radio"] {
+        assert_eq!(picture(kind, "none"), empty, "{kind} without its native look");
+        assert_ne!(picture(kind, "auto"), empty, "{kind} with its native look");
+    }
+}
+
 fn print_dom(html: &str, width: u32, height: u32) -> DomHandle {
     let dom = DomHandle::new(html, "https://test.example/");
     dom.set_media_type("print");

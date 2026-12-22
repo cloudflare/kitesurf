@@ -16,6 +16,7 @@ mod box_decorations;
 mod broken_images;
 mod clipped_scroll_width;
 mod content_visibility;
+mod control_sizes;
 mod counter_reversed_and_overflow;
 mod counters_scope;
 mod cssom_view_geometry;

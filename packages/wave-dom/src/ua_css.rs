@@ -152,6 +152,15 @@ textarea {
 button, select { box-sizing: border-box; }
 input, textarea { box-sizing: content-box; }
 input, select, textarea { background-color: Field; }
+input, select, button, textarea {
+    letter-spacing: initial;
+    word-spacing: initial;
+    line-height: initial;
+    text-transform: initial;
+    text-indent: initial;
+    text-shadow: initial;
+}
+input, select, textarea { text-align: initial; }
 input {
     padding: 1px 2px;
     border: 2px inset #767676;
@@ -166,6 +175,8 @@ input[type="month" i], input[type="week" i] {
 }
 input[type="color" i] {
     box-sizing: border-box;
+    width: 50px;
+    height: 27px;
     padding: 1px 2px;
     border: 1px solid #000000;
     background-color: ButtonFace;
@@ -177,6 +188,7 @@ input[type="file" i] {
     white-space: pre;
 }
 input[type="checkbox" i], input[type="radio" i] {
+    appearance: auto;
     box-sizing: border-box;
     padding: 0;
     border: 0;
@@ -186,6 +198,7 @@ input[type="checkbox" i], input[type="radio" i] {
 input[type="checkbox" i] { margin: 3px 3px 3px 4px; }
 input[type="radio" i] { margin: 3px 3px 0 5px; border-radius: 50%; }
 input[type="range" i] {
+    appearance: auto;
     padding: 0;
     border: 0;
     margin: 2px;

@@ -39,7 +39,7 @@ fn date_file_and_color_input_natural_sizes() {
         "<input id=datepad type=date style=\"font-size:16px;padding:3px;border:2px solid\">",
     );
     let dom = laid_out(html);
-    for (id, want) in [("#file10", 340.0), ("#file16", 544.0), ("#file20", 680.0)] {
+    for (id, want) in [("#file10", 195.0), ("#file16", 312.0), ("#file20", 389.0)] {
         let width = rect(&dom, id)[2];
         assert!(
             (width - want).abs() < 0.1,
@@ -53,14 +53,14 @@ fn date_file_and_color_input_natural_sizes() {
     );
     for (id, size) in [("#date16", 16.0_f32), ("#date20", 20.0)] {
         let width = rect(&dom, id)[2];
-        let want = (9.4 * size).ceil();
+        let want = 8.2 * size + 10.0;
         assert!(
             (width - want).abs() < 0.1,
             "{id}: width {width}, want {want}"
         );
     }
     let padded = rect(&dom, "#datepad");
-    let want_padded = (9.4 * 16.0_f32).ceil() + 6.0 + 4.0;
+    let want_padded = 8.2 * 16.0_f32 + 10.0 + 6.0 + 4.0;
     assert!(
         (padded[2] - want_padded).abs() < 0.1,
         "padded date width {}, want {want_padded}",

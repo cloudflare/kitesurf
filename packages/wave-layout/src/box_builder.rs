@@ -311,14 +311,12 @@ impl Builder<'_> {
         });
     }
 
-    /// An `<optgroup>` shows its `label` as a bold row above its options.
+    /// An `<optgroup>` always shows a bold label row above its options, even with no label.
     fn push_optgroup_label(&mut self, node: NodeId, style: StyleId) {
-        let Some(label) = self.doc.attr(node, &local_name!("label")) else {
-            return;
-        };
-        if label.is_empty() {
-            return;
-        }
+        let label = self
+            .doc
+            .attr(node, &local_name!("label"))
+            .unwrap_or("");
         let parent = self.tree.style_by_id(style);
         let mut label_style = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Block);
         label_style.font_weight = 700.0;
@@ -334,11 +332,13 @@ impl Builder<'_> {
         let block = self
             .tree
             .alloc_box(BoxNode::new(BoxKind::Block, None, style_id));
-        let text_style = self.text_style_for(style_id);
-        let text = self
-            .tree
-            .alloc_synthetic_text(label.to_string(), text_style);
-        self.tree.append_child(block, text);
+        if !label.is_empty() {
+            let text_style = self.text_style_for(style_id);
+            let text = self
+                .tree
+                .alloc_synthetic_text(label.to_string(), text_style);
+            self.tree.append_child(block, text);
+        }
         self.child_stack.push(block);
     }
 
@@ -1738,7 +1738,7 @@ fn is_replaced_tag(el: &ElementData) -> bool {
 fn object_natural_size(doc: &Document, node: NodeId) -> Option<(f32, f32)> {
     const DEFAULT_SIZE: (f32, f32) = (300.0, 150.0);
     if let Some(data) = doc.attr(node, &LocalName::from("data")) {
-        return data.starts_with("data:").then_some(DEFAULT_SIZE);
+        return (data.starts_with("data:") || data.starts_with('#')).then_some(DEFAULT_SIZE);
     }
     if !light_children(doc, node).all(|child| object_child_shows_nothing(doc, child)) {
         return None;
@@ -1848,24 +1848,24 @@ fn listbox_row_height(base: &BoxStyle, fonts: Option<&FontRegistry>) -> f32 {
     line.max(base.font_size * 1.2) + 1.0
 }
 
-/// The date and time editors lay out fixed field slots in the control font:
-/// date 9.4em, time 5.4em, week 9.925em, month 10.9em, datetime-local 12.85em.
+/// Date and time editors size their fields linearly in the control font size plus a fixed frame,
+/// and their inner field wrapper adds 2px of height.
 fn date_time_intrinsic(kind: &str, style: &BoxStyle, fonts: Option<&FontRegistry>) -> (f32, f32) {
-    let em = match kind {
-        "date" => 9.4,
-        "time" => 5.4,
-        "week" => 9.925,
-        "month" => 10.9,
-        _ => 12.85,
+    let (slope, offset) = match kind {
+        "date" => (8.2, 10.0),
+        "time" => (4.05, 18.0),
+        "week" => (10.0, 8.0),
+        "month" => (10.6, 8.0),
+        _ => (12.4, 14.0),
     };
     let (_, _, height) = crate::fc::inline::text_field_metrics(fonts, style);
-    ((em * style.font_size).ceil(), height)
+    (slope * style.font_size + offset, height + 2.0)
 }
 
-/// The file control's two labels and button frame take 34em of the control font.
-fn file_input_intrinsic(style: &BoxStyle, fonts: Option<&FontRegistry>) -> (f32, f32) {
-    let (_, _, height) = crate::fc::inline::text_field_metrics(fonts, style);
-    (34.0 * style.font_size, height + 5.0)
+/// The file control's two labels and button frame scale with the control font size.
+fn file_input_intrinsic(style: &BoxStyle) -> (f32, f32) {
+    let (_, height) = crate::fc::inline::file_button_metrics(style.font_size);
+    ((19.45 * style.font_size).ceil(), height)
 }
 
 fn text_input_intrinsic(
@@ -2010,7 +2010,7 @@ fn apply_default_form_control(
         ("input", "date" | "time" | "week" | "month" | "datetime-local") => {
             date_time_intrinsic(input_type.as_str(), style, fonts)
         }
-        ("input", "file") => file_input_intrinsic(style, fonts),
+        ("input", "file") => file_input_intrinsic(style),
         ("input", "color") => COLOR_SIZE,
         ("input", _) => text_input_intrinsic(doc, node, style, fonts),
         ("textarea", _) => textarea_intrinsic(doc, node, style, fonts),

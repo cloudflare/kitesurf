@@ -1032,7 +1032,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 })
         });
         let block_end = phys_extent(atom.padding, atom.border, mode, style.direction).block_end;
-        let content_bottom = atom.margin_before + atom.block - block_end;
+        let content_bottom = atom.block - block_end;
         let empty_control = is_control && !is_replaced && kind == BoxKind::InlineBlock;
         let baseline = if is_replaced {
             let control_style = ctx.boxes.style(id).unwrap_or(style);
@@ -4477,7 +4477,28 @@ pub(crate) fn control_text_size(text: &mut wave_text::TextContext, style: &BoxSt
     PhysicalSize { width, height }
 }
 
-/// Baseline of a one-line text input's inner text, measured from its border box top.
+const COLOR_SWATCH_INSET: f32 = 4.0;
+
+/// Baseline and height of the button inside a file input. The button uses the system font at the
+/// input's size, inside a 3px frame.
+pub(crate) fn file_button_metrics(font_size: f32) -> (f32, f32) {
+    const FRAME: f32 = 3.0;
+    let size = font_size.max(0.0);
+    let ascent = (0.905 * size).round();
+    let line = ascent + (0.212 * size).round() + (0.033 * size).round();
+    (FRAME + ascent, 2.0 * FRAME + line)
+}
+
+/// A checkbox, radio button or range input sits on its border box. Without its native look it sits
+/// on its margin box, like any empty inline-block.
+fn has_native_look(doc: &wave_dom::Document, node_id: NodeId) -> bool {
+    doc.with_computed_style(node_id, |cv| {
+        cv.get_box().appearance != style::values::computed::Appearance::None
+    })
+    .unwrap_or(true)
+}
+
+/// Baseline of an input whose content is one line, measured from its border box top.
 fn text_input_baseline(
     ctx: &LayoutCtx<'_>,
     id: BoxId,
@@ -4496,16 +4517,23 @@ fn text_input_baseline(
         .attr(node_id, &markup5ever::LocalName::from("type"))
         .unwrap_or("")
         .to_ascii_lowercase();
-    if matches!(
-        kind.as_str(),
-        "checkbox" | "radio" | "range" | "file" | "image" | "hidden" | "color"
-            | "button" | "submit" | "reset"
-    ) {
+    if matches!(kind.as_str(), "image" | "hidden") {
         return None;
+    }
+    let content_top = atom_border_top + atom_padding_top;
+    if matches!(kind.as_str(), "checkbox" | "radio" | "range") {
+        return has_native_look(doc, node_id).then_some(content_top + content_height);
+    }
+    if kind == "color" {
+        // The baseline is the bottom of the swatch inside its frame.
+        return Some(content_top + (content_height - COLOR_SWATCH_INSET).max(2.0));
+    }
+    if kind == "file" {
+        return Some(content_top + file_button_metrics(style.font_size).0);
     }
     let (_average, ascent, line_height) = text_field_metrics(Some(&ctx.text.fonts), style);
     let lead = ((content_height - line_height) * 0.5).max(0.0);
-    Some(atom_border_top + atom_padding_top + lead + ascent)
+    Some(content_top + lead + ascent)
 }
 
 pub(crate) fn text_field_metrics(
@@ -5814,6 +5842,6 @@ mod tests {
 }
 pub(crate) use inner::{
     control_text_size, style_em_box, style_font_box, style_font_metrics, style_metrics,
-    text_field_metrics,
+    file_button_metrics, text_field_metrics,
 };
 pub use inner::{layout_inline, measure_inline, InlineScratch};
