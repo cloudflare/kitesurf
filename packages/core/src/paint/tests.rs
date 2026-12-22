@@ -19,6 +19,7 @@ mod css_filters;
 mod damaged_subtree_skip;
 mod fieldset_border;
 mod filter_and_svg_sizes;
+mod flush_scans;
 mod first_letter;
 mod font_variant_caps;
 mod glyph_cache_panic;
