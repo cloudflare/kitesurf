@@ -20,7 +20,7 @@ use wind::parser::parse_module;
 use wind::value::Value;
 use wind::vm::Vm;
 
-use super::backend::{V8Host, v8_error_to_wind};
+use super::backend::{V8Host, js_error_from_v8, v8_error_to_wind};
 use super::handles::{SharedRef, VmSwap};
 use super::realm::{convert_in, convert_out, drain_in};
 use super::runtime::{RuntimeError, with_page_realm};
@@ -130,7 +130,7 @@ fn resolve_with_import_map(specifier: &str, base: &str) -> Result<Option<String>
             &JsValue::from_str(specifier),
             &JsValue::from_str(base),
         )
-        .map_err(|error| format!("module refused for {specifier}: {error:?}"))?;
+        .map_err(|error| format!("module refused for {specifier}: {}", rejection_text(&error)))?;
     resolved
         .as_string()
         .map(Some)
@@ -167,11 +167,18 @@ fn internal_hook(name: &'static str) -> Option<Function> {
     crate::js::internals::get(name).and_then(|value| value.dyn_into::<Function>().ok())
 }
 
+/// Describes a thrown or rejected V8 value for the message of a failed import.
+fn rejection_text(error: &JsValue) -> String {
+    error
+        .as_string()
+        .unwrap_or_else(|| js_error_from_v8(error).to_string())
+}
+
 async fn await_promise(value: &JsValue) -> Result<JsValue, String> {
     let promise = Promise::resolve(value);
     wasm_bindgen_futures::JsFuture::from(promise)
         .await
-        .map_err(|error| format!("{error:?}"))
+        .map_err(|error| rejection_text(&error))
 }
 
 async fn try_native_import(url: &str, module_type: Option<&str>) -> Option<JsValue> {
@@ -219,14 +226,14 @@ fn namespace_to_payload(
     match module_type {
         Some("json") => {
             let default = Reflect::get(&value, &JsValue::from_str("default"))
-                .map_err(|error| format!("module refused for {url}: {error:?}"))?;
+                .map_err(|error| format!("module refused for {url}: {}", rejection_text(&error)))?;
             let text =
                 json_text(&default).ok_or_else(|| format!("module refused for {url}: json"))?;
             Ok(FetchedModule::Json(text))
         }
         Some("text") => {
             let default = Reflect::get(&value, &JsValue::from_str("default"))
-                .map_err(|error| format!("module refused for {url}: {error:?}"))?;
+                .map_err(|error| format!("module refused for {url}: {}", rejection_text(&error)))?;
             let text = default
                 .as_string()
                 .ok_or_else(|| format!("module refused for {url}: text"))?;
@@ -354,7 +361,7 @@ fn decode_cached_source(value: JsValue) -> Result<CachedSource, String> {
 async fn await_source_promise(promise: Promise) -> Result<CachedSource, String> {
     let value = wasm_bindgen_futures::JsFuture::from(promise)
         .await
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| rejection_text(&error))?;
     decode_cached_source(value)
 }
 

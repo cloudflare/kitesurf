@@ -58,6 +58,9 @@ test("module graph resolves through the new module registry", async ({ page }) =
     done: true,
   });
 
+  const { jsonTypedJs, fallbackMalformed } = result as Record<string, string>;
+  expect([jsonTypedJs, fallbackMalformed].join()).not.toContain("JsValue(");
+
   const tla = await page.evaluate(() => (globalThis as { registryTla?: unknown }).registryTla);
   expect(tla, "TLA module resumed after the shim drain and finished before DCL").toEqual({
     greeting: "hello",
