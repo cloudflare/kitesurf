@@ -3213,8 +3213,7 @@ impl Document {
             focus,
             focus_offset,
         });
-        self.mark_preserve_damage();
-        self.damage.insert(Damage::LAYOUT | Damage::PAINT);
+        self.damage.insert(Damage::PAINT);
         true
     }
 

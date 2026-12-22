@@ -182,45 +182,7 @@ function isInclusiveDescendant(
 }
 
 function compareBoundary(aN: BoundaryNode, aO: number, bN: BoundaryNode, bO: number): number {
-  if (aN === bN) {
-    if (aO < bO) return -1;
-    if (aO > bO) return 1;
-    return 0;
-  }
-  if (rootOf(aN) !== rootOf(bN)) return NaN;
-  if (isInclusiveDescendant(bN, aN) && aN !== bN) {
-    let cur = aN;
-    while (cur.parentNode && cur.parentNode !== bN) cur = cur.parentNode;
-    const idx = nodeIndexOf(cur);
-    return idx < bO ? -1 : 1;
-  }
-  if (isInclusiveDescendant(aN, bN) && aN !== bN) {
-    let cur = bN;
-    while (cur.parentNode && cur.parentNode !== aN) cur = cur.parentNode;
-    const idx = nodeIndexOf(cur);
-    return idx < aO ? 1 : -1;
-  }
-  const aAncestors: BoundaryNode[] = [];
-  let cur: BoundaryNode | null = aN;
-  while (cur) {
-    aAncestors.push(cur);
-    cur = cur.parentNode;
-  }
-  let bCur: BoundaryNode | null = bN;
-  while (bCur) {
-    const i = aAncestors.indexOf(bCur);
-    if (i >= 0) {
-      const aChild = i === 0 ? null : aAncestors[i - 1];
-      let bChild = bN;
-      while (bChild.parentNode && bChild.parentNode !== bCur) bChild = bChild.parentNode;
-      const aIdx = aChild ? nodeIndexOf(aChild) : -1;
-      const bIdx = nodeIndexOf(bChild);
-      if (aIdx === bIdx) return 0;
-      return aIdx < bIdx ? -1 : 1;
-    }
-    bCur = bCur.parentNode;
-  }
-  return NaN;
+  return aN === bN || rootOf(aN) === rootOf(bN) ? compareComposed(aN, aO, bN, bO) : NaN;
 }
 
 function rangeAssertNotDoctype(node: BoundaryNode | null | undefined, opName: string): void {
@@ -1011,26 +973,30 @@ function selNotifyRangeMutated(range: Idl.Range, changedEndpoint?: string) {
   if (selectionImpl) notifyRangeMutated(selectionImpl, range, changedEndpoint);
 }
 
-function composedSteps(node: BoundaryNode): { root: BoundaryNode; steps: number[] } {
-  const steps: number[] = [];
-  let cur: BoundaryNode = node;
-  let hops = 0;
-  while (cur && hops++ < MAX_COMPOSED_ANCESTOR_HOPS) {
-    const p = cur.parentNode;
-    if (p) {
-      steps.push(nodeIndexOf(cur));
-      cur = p;
-      continue;
-    }
-    if (isHostedShadowRoot(cur)) {
-      steps.push(-1);
-      cur = cur.host;
-      continue;
-    }
-    break;
+// The nodes around a node down to itself, through the hosts of shadow trees.
+function composedPath(node: BoundaryNode): BoundaryNode[] {
+  const path: BoundaryNode[] = [];
+  let cur: BoundaryNode | null = node;
+  while (cur) {
+    path.push(cur);
+    cur = cur.parentNode ?? (isHostedShadowRoot(cur) ? cur.host : null);
   }
-  steps.reverse();
-  return { root: cur, steps };
+  return path.reverse();
+}
+
+// Whether `a` comes before `b`, which has the same parent. Going on from both finds out as soon as
+// one meets the other, while an index counts from the first child of the parent.
+function isBefore(a: BoundaryNode, b: BoundaryNode): boolean {
+  const [first, second] = [layoutId(a), layoutId(b)];
+  if (first === null || second === null) return nodeIndexOf(a) < nodeIndexOf(b);
+  let [afterA, afterB] = [first, second];
+  while (afterA >= 0 || afterB >= 0) {
+    if (afterA >= 0) afterA = dom.adjacentSiblingId(afterA, true);
+    if (afterA === second) return true;
+    if (afterB >= 0) afterB = dom.adjacentSiblingId(afterB, true);
+    if (afterB === first) return false;
+  }
+  return nodeIndexOf(a) < nodeIndexOf(b);
 }
 
 function compareComposed(
@@ -1041,16 +1007,19 @@ function compareComposed(
 ): number {
   if (aN === bN) return aO < bO ? -1 : aO > bO ? 1 : 0;
   if (!aN || !bN) return NaN;
-  const A = composedSteps(aN);
-  const B = composedSteps(bN);
-  if (A.root !== B.root) return NaN;
-  const n = Math.min(A.steps.length, B.steps.length);
-  for (let i = 0; i < n; i++) {
-    if (A.steps[i] !== B.steps[i]) return A.steps[i] < B.steps[i] ? -1 : 1;
+  const [pathToA, pathToB] = [composedPath(aN), composedPath(bN)];
+  if (pathToA[0] !== pathToB[0]) return NaN;
+  const depth = pathToA.findIndex((node, index) => node !== pathToB[index]);
+  const inA = depth < 0 ? undefined : pathToA[depth];
+  const inB = pathToB[depth < 0 ? pathToA.length : depth];
+  // A shadow tree comes before the children of its host.
+  if (inA && inB) {
+    if (isHostedShadowRoot(inA)) return -1;
+    return !isHostedShadowRoot(inB) && isBefore(inA, inB) ? -1 : 1;
   }
-  if (A.steps.length === B.steps.length) return 0;
-  if (A.steps.length < B.steps.length) return aO <= B.steps[n] ? -1 : 1;
-  return bO <= A.steps[n] ? 1 : -1;
+  const indexOf = (node: BoundaryNode) => (isHostedShadowRoot(node) ? -1 : nodeIndexOf(node));
+  if (inB) return aO <= indexOf(inB) ? -1 : 1;
+  return inA && bO <= indexOf(inA) ? 1 : -1;
 }
 
 // A shadow root whose host is still there.
@@ -1207,6 +1176,21 @@ function selTextControlSelectionText(): string {
 }
 
 let selectionchangeScheduled = false;
+
+function selEditingHostOf(node: BoundaryNode | null): Element | null {
+  let cur = node && !isElementNode(node) ? node.parentNode : node;
+  let hops = 0;
+  let host: Element | null = null;
+  while (cur && hops++ < MAX_SELECTION_ANCESTOR_HOPS) {
+    if (isElementNode(cur) && typeof cur.getAttribute === "function") {
+      const ce = cur.getAttribute("contenteditable");
+      if (ce === "" || ce === "true") host = cur;
+      else if (ce === "false") break;
+    }
+    cur = cur.parentNode;
+  }
+  return host;
+}
 
 class SelectionImpl implements Idl.Selection {
   #range: RangeImpl | null = null;

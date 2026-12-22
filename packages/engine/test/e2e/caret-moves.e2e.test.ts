@@ -85,6 +85,37 @@ test("a caret goes from line to line on the screen and keeps its place", async (
   expect(await walk(page, "#a", 19, ends)).toEqual(["a 21", "a 17"]);
 });
 
+test("a caret does not leave the element that it edits", async ({ page }) => {
+  await setContent(
+    page,
+    `${STYLE}<p id="a">one</p><div id="host" contenteditable><p id="b">two</p>
+    <p id="c">six <i id="island" contenteditable="false">no</i> ten</p></div><p id="d">end</p>`,
+  );
+  for (const granularity of ["character", "word", "line", "paragraph", "documentboundary"]) {
+    expect(await walk(page, "#c", 4, [forward("documentboundary")])).toEqual(["c 4"]);
+    const ends = await page.evaluate((unit: string) => {
+      const selection = getSelection()!;
+      const [first, last] = [document.getElementById("b")!, document.getElementById("c")!];
+      return [first.firstChild!, last.lastChild!].map((text, index) => {
+        selection.collapse(text, index * 4);
+        selection.modify("move", index ? "forward" : "backward", unit);
+        return selection.focusNode === text ? selection.focusOffset : -1;
+      });
+    }, granularity);
+    expect(ends).toEqual([0, 4]);
+  }
+  // The part that cannot be edited is one step, and no caret goes into it.
+  const passed = await page.evaluate(() => {
+    const selection = getSelection()!;
+    const text = document.getElementById("c")!.firstChild!;
+    selection.collapse(text, 4);
+    selection.modify("move", "forward", "character");
+    const { focusNode, focusOffset } = selection;
+    return [focusNode === text.parentNode, focusOffset];
+  });
+  expect(passed).toEqual([true, 2]);
+});
+
 test("a step by line extends a selection from where it began", async ({ page }) => {
   await setContent(page, `${STYLE}<p id="a">one</p><p id="b">two</p><p id="c">six</p>`);
   const text = await page.evaluate(() => {

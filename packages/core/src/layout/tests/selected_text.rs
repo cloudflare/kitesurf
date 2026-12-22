@@ -31,8 +31,8 @@ fn both() -> [DomHandle; 2] {
     [None, Some(2.0)].map(|eviction| setup_with(&page(), eviction))
 }
 
-/// Select from the second letter of a row to the second letter of its last text, and give the page
-/// the layout that a selection asks for.
+/// Select from the second letter of a row to the second letter of its last text, and bring the page
+/// up to date.
 fn select_row(dom: &DomHandle, row: &str) {
     let texts = dom.child_ids(query_selector_id(dom, row));
     let from = SPACE as u32 + 1;

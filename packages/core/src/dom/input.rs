@@ -57,6 +57,12 @@ fn keep_hint(doc: &mut WaveDoc, field: NodeId, caret: usize, hint: CaretHint) {
     doc.keep_caret_hint(field, caret, hint);
 }
 
+/// The selection can span any number of lines, and no list of nodes names them. Without this,
+/// damage to anything else would hide that they changed.
+fn repaint_selection(doc: &mut WaveDoc) {
+    doc.moved_ink = DamageArea::WholePage;
+}
+
 #[wasm_bindgen]
 impl DomHandle {
     /// Update live checkedness and restyle the input and parent for `:checked` siblings.
@@ -266,6 +272,7 @@ impl DomHandle {
         };
         let (anchor_offset, focus_offset) = (anchor_offset as usize, focus_offset as usize);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            repaint_selection(&mut doc);
             doc.set_dom_selection(anchor_id, anchor_offset, focus_id, focus_offset)
         }));
         r.unwrap_or(false)
@@ -274,10 +281,8 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "clearDomSelection")]
     pub fn clear_dom_selection(&self) {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
-            // The selection can span any number of lines, and no list of nodes names them.
-            // Without this, damage to anything else would hide that they changed.
             if doc.text_selection().is_some() {
-                doc.moved_ink = DamageArea::WholePage;
+                repaint_selection(&mut doc);
             }
             doc.clear_text_selection();
         }

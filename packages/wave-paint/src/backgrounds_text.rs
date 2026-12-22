@@ -7,7 +7,7 @@
 use crate::borders_shadows::{build_contour_path_elliptical, CornerRadius};
 use crate::box_styles::{BoxStyles, PseudoBox};
 use crate::effects_replaced::{extract_mask_spec, pop_effects, push_effects, EffectLayerSpec};
-use crate::selected_text::{source_text, split_selected, SourceText};
+use crate::selected_text::{source_text, split_selected, SelectedTexts, SourceText};
 use crate::style_extract::{
     absolute_to_rgba8, border_radii, computed_border_widths, extract_background_clip_text_layers,
     extract_background_layers_with_viewport, extract_border_spec, extract_inline_effect_spec,
@@ -655,6 +655,7 @@ pub struct LinePaintContext<'a> {
     pub fragment_hidden: bool,
     /// Sizes of all pieces of each inline box of this fragment, added up on first use.
     pub inline_piece_totals: InlinePieceTotals,
+    pub selection: Option<&'a SelectedTexts>,
 }
 
 impl LinePaintContext<'_> {
@@ -686,6 +687,7 @@ pub fn paint_line_boxes<S: PaintSink>(
         provider: None,
         fragment_hidden: false,
         inline_piece_totals: InlinePieceTotals::default(),
+        selection: None,
     };
     let mut layer_budget = crate::DEFAULT_MAX_LAYERS as usize;
     paint_line_boxes_with_context(sink, tree, frag, &ctx, &mut layer_budget, glyph_scratch);
@@ -801,7 +803,8 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                 if let Some(style) = resolve_text_run_style(ctx, generated, item) {
                     let effects = text_run_effects(ctx, items, line, item, generated);
                     let inline_pseudo = generated.filter(|text| !text.owns_fragment);
-                    let source = source_text(ctx.doc, item, wants_text, &mut last_source);
+                    let (doc, selection) = (ctx.doc, ctx.selection);
+                    let source = source_text(doc, selection, item, wants_text, &mut last_source);
                     paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
                         if let Some(text) = inline_pseudo {
                             sink.begin_pseudo(text.origin, None);
@@ -2590,6 +2593,7 @@ fn inset_rect(control: PhysicalRect) -> PhysicalRect {
 mod tests {
     use super::{linear_gradient_endpoints, paint_backgrounds, paint_form_control, paint_line_boxes, paint_line_boxes_with_context, rect};
     use super::{BackgroundLayer, FormControlPaintSpec, InlinePieceTotals, LinePaintContext, TextDecorationFlags, TextDecorationSpec, MAX_GRADIENT_TILE_STOPS, MAX_TILES_PER_AXIS, MAX_TOTAL_TILES};
+    use crate::selected_text::SelectedTexts;
     use crate::borders_shadows::CornerRadius;
     use crate::ksc0_sink::{Ksc0Sink, HEADER_SIZE};
     use crate::{BlendModeKind, ClipShape, FilterOp, GradientSpace, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintSink, Rgba8};
@@ -2867,6 +2871,7 @@ mod tests {
             text_color: Rgba8::new(255, 0, 0, 255), opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 100.0, 100.0), provider: None, fragment_hidden: false,
             inline_piece_totals: InlinePieceTotals::default(),
+            selection: None,
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -2892,6 +2897,7 @@ mod tests {
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
             inline_piece_totals: InlinePieceTotals::default(),
+            selection: None,
         };
         let style = super::resolve_text_run_style(&ctx, None, &run).expect("visible generated text");
         assert_close(style.glyph_style.weight, 700.0);
@@ -2927,6 +2933,7 @@ mod tests {
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: Some(&provider), fragment_hidden: false,
             inline_piece_totals: InlinePieceTotals::default(),
+            selection: None,
         };
         let mut last = None;
         let generated = super::generated_text_for(&ctx, &fragment(FragmentPayload::None), &run, &mut last);
@@ -2990,6 +2997,7 @@ mod tests {
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
             inline_piece_totals: InlinePieceTotals::default(),
+            selection: None,
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -3021,6 +3029,7 @@ mod tests {
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
             inline_piece_totals: InlinePieceTotals::default(),
+            selection: None,
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -3043,6 +3052,7 @@ mod tests {
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
             inline_piece_totals: InlinePieceTotals::default(),
+            selection: None,
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -3131,6 +3141,7 @@ mod tests {
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 100.0, 100.0), provider: None, fragment_hidden: false,
             inline_piece_totals: InlinePieceTotals::default(),
+            selection: None,
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -3159,6 +3170,7 @@ mod tests {
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
             inline_piece_totals: InlinePieceTotals::default(),
+            selection: None,
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -3191,6 +3203,7 @@ mod tests {
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
             inline_piece_totals: InlinePieceTotals::default(),
+            selection: None,
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -3241,11 +3254,13 @@ mod tests {
         let lines = [line(&mut tree, 16.0, &[run])];
         let (start, len) = tree.push_lines(lines);
         let frag = fragment(FragmentPayload::LineRange { start, len });
+        let selection = SelectedTexts::of(&doc);
         let ctx = LinePaintContext {
             doc: Some(&doc), frag_node: Some(p), abs_origin: PhysicalPoint { x: 10.0, y: 20.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
             inline_piece_totals: InlinePieceTotals::default(),
+            selection: selection.as_ref(),
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;

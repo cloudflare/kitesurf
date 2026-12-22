@@ -10,10 +10,9 @@ use wave_dom::NodeId;
 use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LineBox, LineItem};
 use crate::geometry::{PhysicalPoint, PhysicalRect};
 use crate::query::{
-    collect_stacking, fragment_to_viewport, mat_apply, mat_invert, origin,
-    point_in_clipping_ancestors, raw_fragment_to_viewport, rect, rect_contains, scroll_metrics,
-    sticky_offset, transform_local_rect, union_rects, HitTestResult, Run, RunText, ScrollState,
-    IDENTITY,
+    fragment_to_viewport, mat_apply, mat_invert, origin, point_in_clipping_ancestors,
+    raw_fragment_to_viewport, rect, rect_contains, scroll_metrics, sticky_offset,
+    transform_local_rect, union_rects, HitTestResult, Places, Run, RunText, ScrollState, IDENTITY,
 };
 use crate::FragmentId;
 
@@ -406,17 +405,15 @@ fn caret_in_letter_beside(
 }
 
 /// Locate the text node and UTF-16 caret offset under a viewport point.
-pub fn caret_from_point(
+pub(crate) fn caret_from_point(
     tree: &FragmentTree,
     doc: &wave_dom::Document,
+    places: &Places,
     hit_point: PhysicalPoint,
     scroll: &ScrollState,
 ) -> Option<(NodeId, usize)> {
-    let root = tree.root()?;
-    let mut order = Vec::new();
-    collect_stacking(tree, root, &mut order);
     let mut nearest: Option<(f32, (NodeId, usize))> = None;
-    for &frag_id in order.iter().rev() {
+    for frag_id in places.at_row(tree, scroll, hit_point.y) {
         let Some(fragment) = tree.get(frag_id) else {
             continue;
         };
@@ -988,33 +985,15 @@ mod tests {
         let root = query_node(&doc, "root");
         let text = first_text_child(&doc, root);
         let bounds = text_node_rect(engine.fragments(), text, engine.scroll()).expect("text rect");
-        let left = caret_from_point(
-            engine.fragments(),
-            &doc,
-            point(bounds.x + 0.1, bounds.y + bounds.height * 0.5),
-            engine.scroll(),
-        );
+        let middle_row = bounds.y + bounds.height * 0.5;
+        let left = engine.caret_from_point(&doc, point(bounds.x + 0.1, middle_row));
         assert_eq!(left, Some((text, 0)));
-        let right = caret_from_point(
-            engine.fragments(),
-            &doc,
-            point(
-                bounds.x + bounds.width - 0.1,
-                bounds.y + bounds.height * 0.5,
-            ),
-            engine.scroll(),
-        );
+        let right = point(bounds.x + bounds.width - 0.1, middle_row);
+        let right = engine.caret_from_point(&doc, right);
         assert_eq!(right, Some((text, 11)));
-        let middle = caret_from_point(
-            engine.fragments(),
-            &doc,
-            point(
-                bounds.x + bounds.width * 0.5,
-                bounds.y + bounds.height * 0.5,
-            ),
-            engine.scroll(),
-        )
-        .expect("middle caret");
+        let middle = point(bounds.x + bounds.width * 0.5, middle_row);
+        let middle = engine.caret_from_point(&doc, middle);
+        let middle = middle.expect("middle caret");
         assert_eq!(middle.0, text);
         assert!(middle.1 > 0 && middle.1 < 11, "offset={}", middle.1);
 
@@ -1025,15 +1004,11 @@ mod tests {
         let root = query_node(&doc, "root");
         let text = first_text_child(&doc, root);
         let bounds = text_node_rect(engine.fragments(), text, engine.scroll()).expect("text rect");
-        let end = caret_from_point(
-            engine.fragments(),
-            &doc,
-            point(
-                bounds.x + bounds.width - 0.1,
-                bounds.y + bounds.height * 0.5,
-            ),
-            engine.scroll(),
+        let end = point(
+            bounds.x + bounds.width - 0.1,
+            bounds.y + bounds.height * 0.5,
         );
+        let end = engine.caret_from_point(&doc, end);
         assert_eq!(end, Some((text, 4)));
     }
 
@@ -1078,7 +1053,7 @@ mod tests {
                     let along = step as f32 + 0.5;
                     let x = if is_rtl { width - along } else { along };
                     let at = point(bounds.x + x, bounds.y + bounds.height * 0.5);
-                    caret_from_point(tree, &doc, at, scroll).expect("caret").1
+                    engine.caret_from_point(&doc, at).expect("caret").1
                 })
                 .collect();
             assert!(carets.is_sorted(), "{direction} {carets:?}");

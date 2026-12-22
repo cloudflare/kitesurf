@@ -8,12 +8,13 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+use wave_dom::element::ShadowRootMode;
 use wave_dom::{Document, NodeId};
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::LayoutEngine;
 use wave_text::TextContext;
 
-use super::Highlight;
+use super::{Highlight, VISITS};
 use crate::{ClipShape, DisplayListBuilder, PaintGlyphRun, PaintPartKind, PaintSink, Rgba8};
 
 #[derive(Default)]
@@ -149,7 +150,11 @@ fn the_page_chooses_the_colours_of_its_highlight() {
         ("p::selection{background:transparent}", None, BLACK),
         ("p::selection{background:#ff0}", Some(YELLOW), BLACK),
         ("p::selection{background:#ff0;color:red}", Some(YELLOW), RED),
-        ("p::selection{background:rgba(255,0,0,.5)}", Some(half_red), BLACK),
+        (
+            "p::selection{background:rgba(255,0,0,.5)}",
+            Some(half_red),
+            BLACK,
+        ),
         ("::selection{background:#ff0}", Some(YELLOW), BLACK),
         ("div::selection{color:lime}", None, LIME),
         ("p::selection{cursor:help}", Some(blue), WHITE),
@@ -169,9 +174,10 @@ fn a_highlight_inherits_from_the_one_of_the_parent() {
     let css = "p::selection{background:#ff0}b::selection{color:lime}b{color:red}i{color:blue}";
     let body = "<p id=x>one <b>two <i>six</i></b> end</p>";
     let (fills, letters) = colors(css, body);
-    assert_eq!(fills, BTreeSet::from([YELLOW.0]), "the colour of the paragraph");
+    assert_eq!(fills, BTreeSet::from([YELLOW.0]), "that of the paragraph");
     let wanted = [(BLACK, "one"), (LIME, "two"), (LIME, "six"), (BLACK, "end")];
-    assert_eq!(letters, wanted.map(|(color, text)| (color, text.to_owned())));
+    let wanted = wanted.map(|(color, text)| (color, text.to_owned()));
+    assert_eq!(letters, wanted);
 }
 
 #[test]
@@ -181,7 +187,8 @@ fn only_selected_letters_change_their_colour() {
     assert!(page.doc.set_dom_selection(text, 6, text, 8));
     let painted = page.paint(true);
     let wanted = [(BLACK, "ab"), (WHITE, "cd"), (BLACK, "ef")];
-    assert_eq!(painted.letters, wanted.map(|(color, text)| (color, text.to_owned())));
+    let wanted = wanted.map(|(color, text)| (color, text.to_owned()));
+    assert_eq!(painted.letters, wanted);
     assert_eq!(glyph_texts(&painted), ["a", "b", "c", "d", "e", "f"]);
 }
 
@@ -202,17 +209,17 @@ const CASES: &[(&str, &str, &str)] = &[
         "",
         "<p id=x>\n      one\n      two <b>\n  three</b>\n   four\n  </p>",
     ),
-    (
-        "kept white space",
-        "",
-        "<pre id=x>a\n  b   c\n\n d </pre>",
-    ),
+    ("kept white space", "", "<pre id=x>a\n  b   c\n\n d </pre>"),
     (
         "kept newlines",
         "#x{white-space:pre-line}",
         "<p id=x>a   b  \n   c</p>",
     ),
-    ("no-break spaces", "", "<p id=x>  a&nbsp;&nbsp; b  &nbsp;c</p>"),
+    (
+        "no-break spaces",
+        "",
+        "<p id=x>  a&nbsp;&nbsp; b  &nbsp;c</p>",
+    ),
     (
         "soft hyphens",
         "#x{width:84px}",
@@ -336,4 +343,79 @@ fn a_picture_does_not_collapse_text_for_nobody() {
     let painted = page.paint(false);
     assert!(!painted.texts.is_empty());
     assert!(painted.texts.iter().all(|(text, _)| text.is_empty()));
+}
+
+#[test]
+fn a_selection_between_elements_ends_at_the_right_nodes() {
+    let body = "<div id=x><p>one</p><p>two <b>six</b></p><p>ten</p></div><p>after</p>";
+    let mut page = Page::new("", body);
+    let [x, root] = ["#x", "html"].map(|selector| {
+        let found = page.doc.query_selector(page.doc.root(), selector);
+        found.expect("valid selector").expect("element")
+    });
+    let second = page.doc.children(x)[1];
+    let texts = page.texts();
+    let letters = |page: &mut Page, ends: [(NodeId, usize); 2]| {
+        let [forward, backward] = [ends, [ends[1], ends[0]]].map(|[from, to]| {
+            assert!(page.doc.set_dom_selection(from.0, from.1, to.0, to.1));
+            let painted = page.paint(false).letters.into_iter();
+            let selected = painted.filter(|(color, _)| *color == WHITE);
+            selected.map(|(_, letters)| letters).collect::<String>()
+        });
+        assert_eq!(forward, backward);
+        forward
+    };
+    assert_eq!(letters(&mut page, [(x, 1), (x, 2)]), "two six");
+    assert_eq!(letters(&mut page, [(second, 1), (texts[3], 2)]), "sixte");
+    assert_eq!(letters(&mut page, [(texts[1], 2), (second, 2)]), "o six");
+    assert_eq!(letters(&mut page, [(x, 3), (texts[3], 1)]), "en");
+    assert_eq!(letters(&mut page, [(root, 2), (texts[3], 0)]), "tenafter");
+    assert_eq!(letters(&mut page, [(x, 1), (x, 1)]), "");
+}
+
+/// The text of a shadow tree comes before the children of its host, and only counts if the ends
+/// are around it.
+#[test]
+fn a_selection_goes_through_the_shadow_trees_in_it() {
+    let mut doc = Document::from_html("<p>one</p><div>two</div><p>six</p>");
+    let nodes = |doc: &Document, selector| {
+        let found = doc.query_selector_all(doc.root(), selector);
+        found.expect("valid selector")
+    };
+    let host = nodes(&doc, "div")[0];
+    let shadow = doc.attach_shadow(host, ShadowRootMode::Open);
+    let inner = doc.create_text("inner");
+    doc.append_child(shadow.expect("a shadow root"), inner);
+    let texts = [nodes(&doc, "p")[0], host, nodes(&doc, "p")[1]];
+    let [one, two, six] = texts.map(|parent| doc.children(parent)[0]);
+    for (from, to, wanted) in [
+        ((one, 1), (six, 1), [true, true]),
+        ((one, 1), (two, 1), [true, true]),
+        ((inner, 2), (six, 1), [true, true]),
+        ((two, 0), (six, 1), [false, true]),
+        ((one, 0), (one, 2), [false, false]),
+    ] {
+        for (from, to) in [(from, to), (to, from)] {
+            assert!(doc.set_dom_selection(from.0, from.1, to.0, to.1));
+            let selection = super::SelectedTexts::of(&doc).expect("a selection");
+            let found = [inner, two].map(|node| selection.offsets_in(node).is_some());
+            assert_eq!(found, wanted, "{from:?} to {to:?}");
+        }
+    }
+}
+
+#[test]
+fn a_frame_looks_at_the_selected_nodes_only() {
+    let [short, long] = [2_000, 8_000].map(|count| {
+        let body = format!("<div id=x>{}</div>", "<p>one <b>two</b></p>".repeat(count));
+        let mut page = Page::new("", &body);
+        let texts = page.texts();
+        assert!(page.doc.set_dom_selection(texts[12], 1, texts[7], 2));
+        let before = VISITS.get();
+        let highlights = page.paint(false).highlights;
+        assert!(highlights.len() >= 5, "{highlights:?}");
+        VISITS.get() - before
+    });
+    assert!(short > 0);
+    assert_eq!(short, long);
 }

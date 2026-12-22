@@ -7,6 +7,7 @@
 
 import {
   documentImpl as document,
+  dom,
   getCaretBeside,
   getCaretLine,
   isElementNode,
@@ -21,7 +22,10 @@ import {
   SEL_WHITESPACE_COLLAPSE,
   SEL_WHITESPACE_PRESERVE,
   type SelTextState,
+  childAt,
+  edgeChild,
   layoutId,
+  nodeBeside,
   nodeText,
   selDisplayOf,
   selIsAtomic,
@@ -40,9 +44,14 @@ const MAX_LINE_HOPS = 100;
 // Stands for an image, a field or whatever else a caret passes in one step.
 // No page text needs it, as it exists for this.
 const OBJECT = "\uFFFC";
+// As the offset of a caret, the end of any node.
+const END = 0xffffffff;
+
+// An offset in a text, or 0 before and 1 after any other node. A caret beside one of those has its
+// index in the parent, which is only counted for the caret that a step ends at.
+type Place = [node: BoundaryNode, offset: number];
 
 // Characters that follow each other both in a node and in the rendered text.
-// The node of an object is its parent, where a caret can be before and after it.
 interface Piece {
   at: number;
   node: BoundaryNode;
@@ -51,243 +60,376 @@ interface Piece {
 }
 
 // The text up to a <br>, a kept newline or the end of a block. It can wrap into several lines on
-// the screen. `empty` is where a caret goes if there is no text.
+// the screen. `empty` is where a caret goes if there is no text. The lines of a page count from the
+// one with the caret, so those above it are at negative places.
 interface Line {
   from: number;
   to: number;
-  empty: Caret;
+  text: string;
+  pieces: Piece[];
+  empty: Place;
 }
 
-interface Mark {
-  at: number;
+// The end of a line. A <br> and a kept newline end one even if there is nothing on it, and are at a
+// place, while the edge of a block is not. After a newline the text goes on at `next`.
+interface Break {
+  kind: "break";
+  place: Place | null;
+  next: Place | null;
 }
 
-// The rendered text of a page, with a newline between its lines, and which node each character
-// is from. White space that collapses is not in it, so no move stops there.
-class RenderedText {
+const EDGE: Break = { kind: "break", place: null, next: null };
+
+type Token =
+  | Break
+  | { kind: "text"; node: NodeBase; from: number; to: number; mode: number }
+  | { kind: "object"; node: BoundaryNode }
+  | { kind: "hidden" }
+  | { kind: "focus" };
+
+// Puts together what is between two breaks. White space that collapses is not in the text, so no
+// move stops there.
+class LineReader {
   text = "";
-  readonly lines: Line[] = [];
-  readonly #pieces: Piece[] = [];
-  readonly #byNode = new Map<BoundaryNode, Piece[]>();
-  readonly #starts = new Map<BoundaryNode, Mark>();
-  readonly #ends = new Map<BoundaryNode, Mark>();
-  #open: Line | null = null;
-  #afterNewline: Caret | null = null;
-  // A space is only rendered if the line goes on after it. The places after it move by one then,
-  // so they wait apart from those before it.
-  #space: Caret | null = null;
+  readonly pieces: Piece[] = [];
+  focus = 0;
+  #first: Place | null = null;
+  // A space is only rendered if the line goes on after it. A focus behind it moves by one then.
+  #space: Place | null = null;
   #isAfterSpace = false;
-  #waiting: Mark[] = [];
-  #waitingAfterSpace: Mark[] = [];
+  #isFocusAfterSpace = false;
 
-  constructor(root: BoundaryNode) {
-    if (isElementNode(root)) {
-      const parent = root.parentNode;
-      if (parent) this.#visitElement(root, parent, 0, SEL_INITIAL_STATE, false);
-    } else {
-      this.#visitChildren(root, SEL_INITIAL_STATE, false);
-    }
-    this.#endLine();
-    this.#settle(this.#waiting);
-  }
-
-  #mark(marks: Map<BoundaryNode, Mark>, node: BoundaryNode): void {
-    const mark = { at: -1 };
-    marks.set(node, mark);
-    (this.#space ? this.#waitingAfterSpace : this.#waiting).push(mark);
-  }
-
-  #settle(marks: Mark[]): void {
-    for (const mark of marks.splice(0)) mark.at = this.text.length;
-  }
-
-  #startLine(place: Caret): void {
-    if (this.#open) return;
-    if (this.lines.length > 0) this.text += "\n";
-    const from = this.text.length;
-    this.#open = { from, to: from, empty: this.#afterNewline ?? place };
-    this.#afterNewline = null;
-    this.lines.push(this.#open);
-  }
-
-  #endLine(): void {
-    const line = this.#open;
-    this.#open = null;
-    this.#afterNewline = null;
-    this.#space = null;
-    this.#isAfterSpace = false;
-    for (const mark of this.#waitingAfterSpace.splice(0)) this.#waiting.push(mark);
-    if (!line) return;
-    this.#settle(this.#waiting);
-    line.to = this.text.length;
-    const [node, offset] = line.empty;
-    if (line.to === line.from && isTextNode(node)) {
-      this.#piecesOf(node).push({ at: line.from, node, offset, length: 0 });
-    }
-  }
-
-  #piecesOf(node: BoundaryNode): Piece[] {
-    let pieces = this.#byNode.get(node);
-    if (!pieces) {
-      pieces = [];
-      this.#byNode.set(node, pieces);
-    }
-    return pieces;
-  }
-
-  #addText(node: BoundaryNode, offset: number, run: string): void {
-    const last = this.#pieces.at(-1);
-    const at = this.text.length;
-    const isNext = last?.node === node && last.offset + last.length === offset;
-    if (last && isNext && last.at + last.length === at) {
+  #add(node: BoundaryNode, offset: number, run: string): void {
+    const last = this.pieces.at(-1);
+    if (last?.node === node && last.offset + last.length === offset) {
       last.length += run.length;
     } else {
-      const piece = { at, node, offset, length: run.length };
-      this.#pieces.push(piece);
-      this.#piecesOf(node).push(piece);
+      this.pieces.push({ at: this.text.length, node, offset, length: run.length });
     }
     this.text += run;
   }
 
   #flushSpace(): void {
     if (!this.#space) return;
-    this.#settle(this.#waiting);
-    this.#addText(this.#space[0], this.#space[1], " ");
-    this.#waiting = this.#waitingAfterSpace;
-    this.#waitingAfterSpace = [];
+    if (this.#isFocusAfterSpace) this.focus++;
+    this.#isFocusAfterSpace = false;
+    this.#add(this.#space[0], this.#space[1], " ");
     this.#space = null;
     this.#isAfterSpace = true;
   }
 
   #push(node: BoundaryNode, offset: number, run: string): void {
-    this.#startLine([node, offset]);
+    this.#first ??= [node, offset];
     this.#flushSpace();
-    this.#settle(this.#waiting);
-    this.#addText(node, offset, run);
+    this.#add(node, offset, run);
     this.#isAfterSpace = false;
   }
 
-  #visitText(node: NodeBase, state: SelTextState): void {
+  read(token: Token): void {
+    if (token.kind === "focus") {
+      this.focus = this.text.length;
+      this.#isFocusAfterSpace = this.#space !== null;
+    } else if (token.kind === "object") {
+      this.#push(token.node, 0, OBJECT);
+    } else if (token.kind === "hidden") {
+      this.#flushSpace();
+    } else if (token.kind === "text") {
+      const { node, from, to, mode } = token;
+      const data = nodeText(node).slice(from, to);
+      for (const { 0: run, index } of data.matchAll(/[ \t\n\f\r]+|[^ \t\n\f\r]+/g)) {
+        if (mode === SEL_WHITESPACE_PRESERVE || !/^[ \t\n\f\r]/.test(run)) {
+          this.#push(node, from + index, run);
+        } else if (this.#first && !this.#isAfterSpace) {
+          this.#space ??= [node, from + index];
+        }
+      }
+    }
+  }
+
+  // The line, or null if there is none, as between the edges of two blocks.
+  finish(start: Break, end: Break): Line | null {
+    const first = this.#first ?? end.place;
+    if (!first) return null;
+    const { text, pieces } = this;
+    const empty = start.next ?? first;
+    if (text === "" && isTextNode(empty[0])) {
+      pieces.push({ at: 0, node: empty[0], offset: empty[1], length: 0 });
+    }
+    return { from: 0, to: text.length, text, pieces, empty };
+  }
+}
+
+// The next kept line break of a text from `from` on, or the last one before `to`.
+function keptBreak(data: string, from: number, to: number, isForward: boolean): number[] | null {
+  if (isForward) {
+    const breaks = /\r\n?|\n/g;
+    breaks.lastIndex = from;
+    const found = breaks.exec(data);
+    return found && found.index < to ? [found.index, breaks.lastIndex] : null;
+  }
+  for (let at = to - 1; at >= from; at--) {
+    const isNewline = data.charAt(at) === "\n";
+    const isPair = isNewline && at > from && data.charAt(at - 1) === "\r";
+    if (isNewline || data.charAt(at) === "\r") return [isPair ? at - 1 : at, at + 1];
+  }
+  return null;
+}
+
+// What an element does to a caret in it.
+interface Inside {
+  state: SelTextState;
+  isEditable: boolean;
+}
+
+function isBlock(node: BoundaryNode): boolean {
+  return isElementNode(node) && selIsBlockDisplay(selDisplayOf(node));
+}
+
+function isObject(el: Element, outer: Inside): boolean {
+  const isIsland = outer.isEditable && el.getAttribute("contenteditable") === "false";
+  if (isIsland || selIsAtomic(el) || /^(BUTTON|svg)$/.test(el.tagName)) return true;
+  return !selStateIn(el, outer.state).selectable;
+}
+
+function insideOf(node: BoundaryNode, outer: Inside): Inside | null {
+  if (!isElementNode(node) || node.tagName === "BR") return null;
+  if (selIsSkipped(node) || isObject(node, outer)) return null;
+  const editable = node.getAttribute("contenteditable");
+  const isEditable = outer.isEditable || editable === "" || editable === "true";
+  return { state: selStateIn(node, outer.state), isEditable };
+}
+
+interface Side {
+  tokens: Iterator<Token>;
+  last: Break;
+  isDone: boolean;
+}
+
+// The rendered text around a caret, with a newline between its lines. A line is only read when a
+// step asks for it, so a step costs the same on a long page as on a short one.
+class RenderedText {
+  // The place of the caret, or null if it is in nothing that is rendered.
+  readonly focus: number | null = null;
+  readonly #root: BoundaryNode;
+  readonly #insides = new Map<BoundaryNode, Inside | null>();
+  readonly #lines: Line[] = [];
+  readonly #sides: Side[] = [];
+
+  constructor(root: BoundaryNode, focus: Caret) {
+    const outer = { state: SEL_INITIAL_STATE, isEditable: false };
+    this.#root = root;
+    this.#insides.set(root, isElementNode(root) ? insideOf(root, outer) : outer);
+    const place = this.#placeOf(focus);
+    if (!place) return;
+    const [before, after] = [false, true].map((isForward) => {
+      const side = { tokens: this.#tokensFrom(place, isForward), last: EDGE, isDone: false };
+      this.#sides.push(side);
+      return this.#readSide(side);
+    });
+    const [back, ahead] = this.#sides;
+    const tokens = [...before.reverse(), { kind: "focus" } as const, ...after];
+    const reader = new LineReader();
+    for (const token of tokens) reader.read(token);
+    const line = reader.finish(back.last, ahead.last);
+    if (line) this.#lines.push(line);
+    this.focus = line ? reader.focus : this.#placeBetweenLines(back.last);
+  }
+
+  // Where a caret is that is on no line. After the last newline of a text it is still on the line
+  // before that, and otherwise it is on the next one.
+  #placeBetweenLines(start: Break): number | null {
+    const next = start.next ? undefined : this.#readLine(true);
+    return next ? next.from : (this.#readLine(false)?.to ?? null);
+  }
+
+  #inside(node: BoundaryNode | null): Inside | null {
+    const path: BoundaryNode[] = [];
+    let cur = node;
+    while (cur && !this.#insides.has(cur)) {
+      path.push(cur);
+      cur = cur.parentNode;
+    }
+    let inside = (cur && this.#insides.get(cur)) ?? null;
+    for (const el of path.reverse()) {
+      inside = inside && insideOf(el, inside);
+      this.#insides.set(el, inside);
+    }
+    return inside;
+  }
+
+  #placeOf([node, offset]: Caret): Place | null {
+    if (this.#inside(node)) {
+      const child = offset < END ? childAt(node, offset) : null;
+      if (child) return [child, 0];
+      const last = edgeChild(node, true);
+      return last && isTextNode(last) ? [last, nodeText(last).length] : [last ?? node, 1];
+    }
+    if (!this.#inside(node.parentNode)) return null;
+    if (isTextNode(node)) return [node, offset];
+    return edgeChild(node, false) ? null : [node, 0];
+  }
+
+  // What a caret passes on its way from a place to an end of the page.
+  *#tokensFrom(start: Place, isForward: boolean): Generator<Token> {
+    let node = start[0];
+    let isPassed = start[1] > 0 === isForward;
+    if (isTextNode(node)) {
+      const ends = isForward ? [start[1], nodeText(node).length] : [0, start[1]];
+      yield* this.#tokensOfText(node, ends[0], ends[1], isForward);
+      isPassed = true;
+    }
+    for (;;) {
+      if (!isPassed) {
+        yield* this.#tokensAt(node, isForward);
+        const child: NodeBase | null = this.#inside(node) && edgeChild(node, !isForward);
+        if (child) {
+          node = child;
+          continue;
+        }
+      }
+      if (node === this.#root) return;
+      const beside = nodeBeside(node, isForward);
+      const next: BoundaryNode | null = beside ?? node.parentNode;
+      if (!next) return;
+      isPassed = beside === null;
+      if (isPassed && isBlock(next)) yield EDGE;
+      node = next;
+    }
+  }
+
+  // What a node is to a caret that comes to it, without its children.
+  *#tokensAt(node: BoundaryNode, isForward: boolean): Generator<Token> {
+    if (isTextNode(node)) {
+      yield* this.#tokensOfText(node, 0, nodeText(node).length, isForward);
+      return;
+    }
+    if (!isElementNode(node) || selIsSkipped(node)) return;
+    if (node.tagName === "BR") {
+      yield { kind: "break", place: [node, 0], next: null };
+      return;
+    }
+    if (isBlock(node)) yield EDGE;
+    const outer = this.#inside(node) ? null : this.#inside(node.parentNode);
+    if (!outer) return;
+    if (selStateIn(node, outer.state).visible) yield { kind: "object", node };
+    if (isBlock(node)) yield EDGE;
+  }
+
+  *#tokensOfText(node: NodeBase, from: number, to: number, isForward: boolean): Generator<Token> {
+    const state = this.#inside(node.parentNode)?.state;
+    if (!state) return;
     const data = nodeText(node);
     if (!state.visible) {
-      if (/[^ \t\n\f\r]/.test(data)) this.#flushSpace();
+      if (/[^ \t\n\f\r]/.test(data.slice(from, to))) yield { kind: "hidden" };
       return;
     }
-    const keepsBreaks = state.mode !== SEL_WHITESPACE_COLLAPSE;
-    const pattern = keepsBreaks
-      ? /\r\n?|\n|[ \t\f]+|[^ \t\n\f\r]+/g
-      : /[ \t\n\f\r]+|[^ \t\n\f\r]+/g;
-    for (const { 0: run, index } of data.matchAll(pattern)) {
-      if (keepsBreaks && /^[\r\n]/.test(run)) {
-        this.#startLine([node, index]);
-        this.#endLine();
-        this.#afterNewline = [node, index + run.length];
-      } else if (state.mode === SEL_WHITESPACE_PRESERVE || !/^[ \t\n\f\r]/.test(run)) {
-        this.#push(node, index, run);
-      } else if (this.#open && !this.#isAfterSpace) {
-        this.#space ??= [node, index];
-      }
+    const { mode } = state;
+    let [start, end] = [from, to];
+    while (mode !== SEL_WHITESPACE_COLLAPSE) {
+      const found = keptBreak(data, start, end, isForward);
+      if (!found) break;
+      const [first, last] = found;
+      const text = isForward ? { from: start, to: first } : { from: last, to: end };
+      yield { kind: "text", node, ...text, mode };
+      yield { kind: "break", place: [node, first], next: [node, last] };
+      if (isForward) start = last;
+      else end = first;
+    }
+    yield { kind: "text", node, from: start, to: end, mode };
+  }
+
+  // The tokens up to the next break, which is the last one of the side afterwards.
+  #readSide(side: Side): Token[] {
+    const tokens: Token[] = [];
+    for (;;) {
+      const { value, done } = side.tokens.next();
+      side.isDone = done === true;
+      side.last = !done && value.kind === "break" ? value : EDGE;
+      if (done || value.kind === "break") return tokens;
+      tokens.push(value);
     }
   }
 
-  #visitChildren(node: BoundaryNode, state: SelTextState, isEditable: boolean): void {
-    const kids = node.childNodes;
-    for (let i = 0; kids && i < kids.length; i++) {
-      const child = kids[i];
-      if (isElementNode(child)) {
-        this.#visitElement(child, node, i, state, isEditable);
-        continue;
-      }
-      this.#mark(this.#starts, child);
-      if (isTextNode(child)) this.#visitText(child, state);
+  // The next line that nobody has asked for yet, on one side of the others.
+  #readLine(isForward: boolean): Line | undefined {
+    const side = this.#sides[isForward ? 1 : 0];
+    while (!side.isDone) {
+      const near = side.last;
+      const tokens = this.#readSide(side);
+      const reader = new LineReader();
+      for (const token of isForward ? tokens : tokens.reverse()) reader.read(token);
+      const line = isForward ? reader.finish(near, side.last) : reader.finish(side.last, near);
+      if (!line) continue;
+      const beside = this.#lines.at(isForward ? -1 : 0);
+      if (beside) line.from = isForward ? beside.to + 1 : beside.from - 1 - line.text.length;
+      line.to = line.from + line.text.length;
+      if (isForward) this.#lines.push(line);
+      else this.#lines.unshift(line);
+      return line;
     }
-    this.#mark(this.#ends, node);
+    return undefined;
   }
 
-  #visitElement(
-    el: Element,
-    parent: BoundaryNode,
-    index: number,
-    outer: SelTextState,
-    isEditable: boolean,
-  ): void {
-    this.#mark(this.#starts, el);
-    if (selIsSkipped(el)) return;
-    if (el.tagName === "BR") {
-      this.#startLine([parent, index]);
-      this.#endLine();
-      return;
-    }
-    const state = selStateIn(el, outer);
-    const editable = el.getAttribute("contenteditable");
-    const isIsland = isEditable && editable === "false";
-    const isBlock = selIsBlockDisplay(selDisplayOf(el));
-    if (isBlock) this.#endLine();
-    if (isIsland || !state.selectable || selIsAtomic(el) || /^(BUTTON|svg)$/.test(el.tagName)) {
-      if (state.visible) this.#push(parent, index, OBJECT);
-    } else {
-      this.#visitChildren(el, state, isEditable || editable === "" || editable === "true");
-    }
-    if (isBlock) this.#endLine();
-  }
-
-  // The place of a caret in the text, or -1 if it is in something that no caret can enter.
-  // In white space that collapsed it is where the next character is.
-  locate(node: BoundaryNode, offset: number): number {
-    if (isTextNode(node)) {
-      const pieces = this.#byNode.get(node) ?? [];
-      for (const piece of pieces) {
-        const inside = offset - piece.offset;
-        if (inside <= piece.length) return piece.at + Math.max(inside, 0);
-      }
-      const last = pieces.at(-1);
-      if (last) return last.at + last.length;
-      return this.#starts.get(node)?.at ?? -1;
-    }
-    const child = node.childNodes[offset];
-    if (child && isTextNode(child)) return this.locate(child, 0);
-    const mark = child ? this.#starts.get(child) : this.#ends.get(node);
-    return (mark ?? this.#starts.get(node))?.at ?? -1;
+  // Whether a caret can be in a text. One that layout finds can be in a button, or in a tree that
+  // this text is not from.
+  holds(node: BoundaryNode): boolean {
+    return this.#inside(node.parentNode) !== null;
   }
 
   lineAt(at: number): Line {
-    return this.lines.find((line) => at <= line.to) ?? this.lines[this.lines.length - 1];
+    return this.#lines.find((line) => at <= line.to) ?? this.#lines[this.#lines.length - 1];
   }
 
   lineBeside(line: Line, isForward: boolean): Line | undefined {
-    return this.lines[this.lines.indexOf(line) + (isForward ? 1 : -1)];
+    const beside = this.#lines[this.#lines.indexOf(line) + (isForward ? 1 : -1)];
+    return beside ?? this.#readLine(isForward);
   }
 
-  #pieceAt(at: number): Piece {
-    let [low, high] = [0, this.#pieces.length - 1];
-    while (low < high) {
-      const middle = (low + high + 1) >> 1;
-      if (this.#pieces[middle].at <= at) low = middle;
-      else high = middle - 1;
-    }
-    return this.#pieces[low];
+  #placeIn(line: Line, at: number): Place {
+    let index = line.pieces.length - 1;
+    while (index > 0 && line.pieces[index].at > at - line.from) index--;
+    const piece = line.pieces[index];
+    return [piece.node, piece.offset + at - line.from - piece.at];
   }
 
-  // The caret before the character at `at`, in the node that has it.
+  // The place before the character at `at`, in the node that has it.
   // At the end of a line it stays behind the last one.
-  before(at: number): Caret {
+  #before(at: number): Place {
     const line = this.lineAt(at);
-    if (at >= line.to) return at > line.from ? this.after(at) : line.empty;
-    const piece = this.#pieceAt(at);
-    return [piece.node, piece.offset + at - piece.at];
+    if (line.from === line.to) return line.empty;
+    return at < line.to ? this.#placeIn(line, at) : this.#after(at);
   }
 
-  // The caret after the character in front of `at`, in the node that has it. A page tells the two
+  // The place after the character in front of `at`, in the node that has it. A page tells the two
   // apart, and so does the style of what is typed there.
-  after(at: number): Caret {
-    if (at <= this.lineAt(at).from) return this.before(at);
-    const piece = this.#pieceAt(at - 1);
-    return [piece.node, piece.offset + at - piece.at];
+  #after(at: number): Place {
+    const line = this.lineAt(at);
+    if (at <= line.from) return this.#before(at);
+    const [node, offset] = this.#placeIn(line, at - 1);
+    return [node, offset + 1];
+  }
+
+  caret(at: number, isForward: boolean): Caret {
+    const [node, offset] = isForward ? this.#after(at) : this.#before(at);
+    const parent = node.parentNode;
+    const id = layoutId(node);
+    if (isTextNode(node) || !parent || id === null) return [node, offset];
+    return [parent, dom.childIndex(id) + offset];
   }
 
   textCaret(at: number): Caret | null {
-    const carets = [this.after(at), this.before(at)];
-    return carets.find(([node]) => isTextNode(node)) ?? null;
+    const places = [this.#after(at), this.#before(at)];
+    return places.find(([node]) => isTextNode(node)) ?? null;
+  }
+
+  // The place of a text offset on a line, or null if nothing of the text is there.
+  // In white space that collapsed it is where the next character is.
+  placeOn(line: Line, node: NodeBase, offset: number): number | null {
+    const pieces = line.pieces.filter((piece) => piece.node === node);
+    const piece = pieces.find((piece) => offset <= piece.offset + piece.length) ?? pieces.at(-1);
+    if (!piece) return null;
+    const within = Math.min(Math.max(offset - piece.offset, 0), piece.length);
+    return line.from + piece.at + within;
   }
 }
 
@@ -300,9 +442,10 @@ function byCharacter(text: RenderedText, at: number, isForward: boolean): number
     const next = text.lineBeside(line, isForward);
     return next ? (isForward ? next.from : next.to) : at;
   }
+  const within = at - line.from;
   const near = isForward
-    ? text.text.slice(at, Math.min(at + LETTER_REACH, line.to))
-    : text.text.slice(Math.max(at - LETTER_REACH, line.from), at);
+    ? line.text.slice(within, within + LETTER_REACH)
+    : line.text.slice(Math.max(within - LETTER_REACH, 0), within);
   const letters = Array.from(letterSegmenter().segment(near), ({ segment }) => segment.length);
   return isForward ? at + letters[0] : at - letters[letters.length - 1];
 }
@@ -315,13 +458,25 @@ const WORD_AFTER = new RegExp(`^${GAP}*(?:${WORD}|${SIGNS})?`, "u");
 const WORD_BEFORE = new RegExp(`(?:${WORD}|${SIGNS})?${GAP}*$`, "u");
 const WORD_REACH = 2000;
 
-function byWord(text: RenderedText, at: number, isForward: boolean): number {
-  if (isForward) {
-    const found = WORD_AFTER.exec(text.text.slice(at, at + WORD_REACH));
-    return at + (found?.[0].length ?? 0);
+const IN_WORD = new RegExp(`[^\\s${OBJECT}]`);
+
+function byWord(text: RenderedText, start: number, isForward: boolean): number {
+  let at = start;
+  let line = text.lineAt(at);
+  for (;;) {
+    const within = at - line.from;
+    const found = isForward
+      ? WORD_AFTER.exec(line.text.slice(within, within + WORD_REACH))
+      : WORD_BEFORE.exec(line.text.slice(Math.max(within - WORD_REACH, 0), within));
+    const passed = found?.[0] ?? "";
+    at += isForward ? passed.length : -passed.length;
+    if (IN_WORD.test(passed)) return at;
+    if (at !== (isForward ? line.to : line.from)) continue;
+    const next = text.lineBeside(line, isForward);
+    if (!next) return at;
+    line = next;
+    at = isForward ? line.from : line.to;
   }
-  const found = WORD_BEFORE.exec(text.text.slice(Math.max(at - WORD_REACH, 0), at));
-  return at - (found?.[0].length ?? 0);
 }
 
 // A sentence ends at ., ! or ? with any closing punctuation, before white space or the end of the
@@ -329,7 +484,7 @@ function byWord(text: RenderedText, at: number, isForward: boolean): number {
 function bySentence(text: RenderedText, at: number, isForward: boolean): number {
   let line = text.lineAt(at);
   if (at === (isForward ? line.to : line.from)) line = text.lineBeside(line, isForward) ?? line;
-  const sentences = text.text.slice(line.from, line.to).matchAll(/[.!?]["')\]\u201d]*(?:\s+|$)/g);
+  const sentences = line.text.matchAll(/[.!?]["')\]\u201d]*(?:\s+|$)/g);
   let start = line.from;
   for (const { 0: end, index } of sentences) {
     const last = line.from + index + end.trimEnd().length;
@@ -359,8 +514,7 @@ function byLine(text: RenderedText, at: number, isForward: boolean, goal: number
     const found = onLineBeside(from, isForward ? 1 : -1, goal);
     if (!found) break;
     [from, goal] = found;
-    const next = text.locate(from[0], from[1]);
-    if (next >= 0) return { at: next, goal, caret: from };
+    if (text.holds(from[0])) return { at, goal, caret: from };
   }
   // Without a layout the lines of the text have to do. On the last one a caret goes to its end.
   // The first one is the same the other way round.
@@ -380,9 +534,7 @@ function byParagraph(text: RenderedText, at: number, isForward: boolean, goal: n
   const edge = isForward ? next.from : next.to;
   const to = text.textCaret(edge);
   const found = to && place !== undefined ? onLineBeside(to, 0, place) : null;
-  if (!found) return { at: edge, goal };
-  const [caret] = found;
-  return { at: text.locate(caret[0], caret[1]), goal: found[1], caret };
+  return found ? { at: edge, goal: found[1], caret: found[0] } : { at: edge, goal };
 }
 
 type LinePart = [node: NodeBase, start: number, end: number, isRtl: boolean];
@@ -402,16 +554,16 @@ function toLineEnd(text: RenderedText, at: number, isForward: boolean): number {
   const line = text.lineAt(at);
   const parts = partsOfLine(text.textCaret(at));
   const ends = parts.flatMap(([node, start, end]) => [
-    text.locate(node, start),
-    text.locate(node, end),
+    text.placeOn(line, node, start),
+    text.placeOn(line, node, end),
   ]);
-  const inLine = ends.filter((end) => end >= line.from && end <= line.to);
+  const inLine = ends.filter((end) => end !== null);
   if (inLine.length === 0) return isForward ? line.to : line.from;
   if (!isForward) return Math.min(...inLine);
   let end = Math.max(...inLine);
   // The space at which a line wraps is not on it any more, and a caret behind that space is on the
   // next line.
-  while (end < line.to && end > line.from && text.text.charAt(end - 1) === " ") end--;
+  while (end < line.to && line.text.charAt(end - line.from - 1) === " ") end--;
   return end;
 }
 
@@ -478,11 +630,23 @@ function moveBy(
       return { at: toLineEnd(text, at, isForward), goal: none };
     case "paragraphboundary":
       return { at: isForward ? line.to : line.from, goal: none };
-    case "documentboundary":
-      return { at: isForward ? text.text.length : 0, goal: none };
     default:
       return { at: bySentence(text, at, isForward), goal: none };
   }
+}
+
+function isWithin(node: BoundaryNode, outer: BoundaryNode): boolean {
+  let cur: BoundaryNode | null = node;
+  while (cur && cur !== outer) cur = cur.parentNode;
+  return cur !== null;
+}
+
+// The first or the last caret in a part of the page, or null if there is no line, as in an empty
+// paragraph. It is read from that end, because the caret that goes there can be far away.
+function edgeOf(root: BoundaryNode, area: BoundaryNode, isLast: boolean): Caret | null {
+  const text = new RenderedText(root, [area, isLast ? END : 0]);
+  const caret = text.focus === null ? null : text.caret(text.focus, isLast);
+  return caret && isWithin(caret[0], area) ? caret : null;
 }
 
 // Where `focus` goes, and the place along the line that further steps by line keep to. That is NaN
@@ -494,18 +658,19 @@ export function moveCaret(
   goal: number,
 ): { caret: Caret; goal: number } | null {
   const root = rootOfText(focus[0]);
-  if (!root) return null;
-  const text = new RenderedText(root);
-  const at = text.lines.length > 0 ? text.locate(focus[0], focus[1]) : -1;
-  if (at < 0) return null;
+  const text = root && new RenderedText(root, focus);
+  if (!text || text.focus === null) return null;
   const isForward = goesForward(focus, direction, granularity);
-  const move = moveBy(text, at, granularity, isForward, goal);
   const host = editingHostOf(focus[0]);
-  let to = move.at;
-  if (host) {
-    const [first, last] = [text.locate(host, 0), text.locate(host, host.childNodes.length)];
-    if (first >= 0 && last >= first) to = Math.min(Math.max(to, first), last);
+  if (granularity === "documentboundary") {
+    return { caret: edgeOf(root, host ?? root, isForward) ?? focus, goal: Number.NaN };
   }
-  if (to === move.at && move.caret) return { caret: move.caret, goal: move.goal };
-  return { caret: isForward ? text.after(to) : text.before(to), goal: move.goal };
+  const move = moveBy(text, text.focus, granularity, isForward, goal);
+  const caret = move.caret ?? text.caret(move.at, isForward);
+  if (!host || isWithin(caret[0], host)) return { caret, goal: move.goal };
+  // The step left the element that is edited, so it ends where that does. A caret that is on no
+  // line can also be outside without a step, and then it stays where it is.
+  const isStep = move.caret !== undefined || move.at !== text.focus;
+  const end = isStep ? edgeOf(root, host, isForward) : null;
+  return { caret: end ?? focus, goal: move.goal };
 }

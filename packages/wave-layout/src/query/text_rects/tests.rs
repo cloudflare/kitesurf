@@ -116,7 +116,10 @@ fn a_click_on_a_caret_finds_its_place_again() {
         ("direction:rtl", "  \u{5d0}\u{5d1}   ab \u{5d2}"),
         ("", "  \u{e9}   \u{6f22}\u{5b57} \u{1f600}a\u{301}b"),
         ("width:100px", "   one   two   three   four"),
-        ("writing-mode:vertical-rl;width:auto;height:60px", "  ab   cd ef  gh"),
+        (
+            "writing-mode:vertical-rl;width:auto;height:60px",
+            "  ab   cd ef  gh",
+        ),
         ("width:auto;display:inline-block", "   one   two"),
     ];
     let letter = "#x::first-letter{font-size:40px}";

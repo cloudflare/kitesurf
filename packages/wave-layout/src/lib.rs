@@ -32,6 +32,7 @@ pub mod round_grid;
 mod sibling_visits;
 pub mod style_extract;
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::num::NonZeroU32;
@@ -51,7 +52,7 @@ use crate::fc::inline::first_line::FirstLineSource;
 use crate::fc::LayoutCtx;
 use crate::fragment::{Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache};
 use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
-use crate::query::ScrollState;
+use crate::query::{Places, ScrollState};
 
 const _: () = assert!(size_of::<BoxId>() == 4);
 const _: () = assert!(size_of::<Option<BoxId>>() == 4);
@@ -139,6 +140,7 @@ pub struct LayoutEngine {
     /// Where no text near the screen lacked its lines when a frame last looked for some. All that
     /// moves boxes or drops lines has to forget it.
     shaped_view: Option<TextView>,
+    places: OnceCell<Places>,
 }
 
 /// What besides the fragments decides which text is near the screen. The size of the screen is not
@@ -256,6 +258,7 @@ impl LayoutEngine {
         incremental: bool,
     ) -> &FragmentTree {
         self.shaped_view = None;
+        self.places.take();
         let inputs = self.inputs(doc, text);
         let has_same_inputs = self.laid_out_with.as_ref() == Some(&inputs);
         self.laid_out_with = Some(inputs);
@@ -914,6 +917,7 @@ impl LayoutEngine {
             band.1.max(abs_y + rect.height + 1.0),
         );
         space.abs_block_y = abs_y;
+        self.forget_places_around(old_id);
         let before = self.fragments.mark();
         let (new_id, _) = self.lay_out_alone(doc, text, fragment.box_id, &space);
         // Where columns cut their text depends on its lines, and so does their height.
@@ -938,7 +942,23 @@ impl LayoutEngine {
             rect,
             parent_origin,
         );
+        self.forget_places_around(old_id);
         true
+    }
+
+    /// Where the fragments are. Finding out takes one walk through the page, and what it finds
+    /// holds until the next layout.
+    pub(crate) fn places(&self) -> &Places {
+        let make = || Places::of(&self.fragments, Some(&self.boxes));
+        self.places.get_or_init(make)
+    }
+
+    /// To call before and after the text in `id` is laid out again. The box of the text stays where
+    /// it is, so only the boxes in it have new fragments, and most text has none.
+    fn forget_places_around(&mut self, id: FragmentId) {
+        if self.fragments.children(id).next().is_some() {
+            self.places.take();
+        }
     }
 
     /// Do something for a box of the last layout, with what that layout had. It changes nothing for
@@ -1118,7 +1138,8 @@ impl LayoutEngine {
         doc: &Document,
         hit_point: PhysicalPoint,
     ) -> Option<(NodeId, usize)> {
-        query::caret_from_point(&self.fragments, doc, hit_point, &self.scroll)
+        let places = self.places();
+        query::caret_from_point(&self.fragments, doc, places, hit_point, &self.scroll)
     }
 
     /// Viewport-space client rects for a DOM node.
@@ -1140,6 +1161,7 @@ impl LayoutEngine {
     pub fn release_scratch(&mut self) {
         self.cache.clear();
         self.round_backup.clear();
+        self.places.take();
     }
 }
 

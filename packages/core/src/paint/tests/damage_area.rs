@@ -512,3 +512,20 @@ fn a_lost_selection_is_damage_beside_a_restyle() {
     });
     assert_is_whole_page("a lost selection", &frames);
 }
+
+#[test]
+fn a_new_selection_is_damage_without_a_layout() {
+    let dom = page("#x.on{color:red}", "<p>selected</p><div id=x>text</div>");
+    let text = dom.child_ids(query_selector_id(&dom, "p"))[0];
+    for restyles in [false, true] {
+        let frames = frames(&dom, 0, |dom| {
+            assert!(dom.set_dom_selection(text, u32::from(restyles), text, 4));
+            if restyles {
+                turn_on(dom, "#x");
+            }
+            dom.resolve_layout();
+        });
+        assert_is_whole_page("a new selection", &frames);
+        assert!(frames.changed.is_some(), "the selection is painted");
+    }
+}

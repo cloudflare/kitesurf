@@ -9,12 +9,10 @@ use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
 use super::{fragment_to_viewport, mat_apply, mat_invert, point, transform_local_rect};
-use super::{Run, RunText};
+use super::{Rows, Run, RunText, EVERYWHERE};
 use crate::fragment::{Fragment, FragmentPayload, LineBox};
 use crate::geometry::{PhysicalPoint, PhysicalRect, WritingMode};
-use crate::query_ext::{
-    caret_on_line, fragments_with_lines_for, has_vertical_lines, text_runs, walk_fragments,
-};
+use crate::query_ext::{caret_on_line, fragments_with_lines_for, has_vertical_lines, text_runs};
 use crate::{FragmentId, LayoutEngine};
 
 #[cfg(test)]
@@ -40,6 +38,12 @@ pub struct LinePart {
 /// Text that had no lines yet has to get them before a caret can go there. Each try gives them to
 /// one more box, and boxes this close to each other are few.
 const MAX_SHAPED: usize = 64;
+
+/// How many lines away the search for the next one goes first, and how much farther each time that
+/// it finds none. The next line is mostly beside the last one, so few others are looked at.
+const SEARCH_STEP: f32 = 8.0;
+/// Nothing on a page is this far away. A search that comes here takes all that is left at once.
+const FARTHEST: f32 = 1e8;
 
 #[derive(Clone, Copy, PartialEq)]
 struct LineRef {
@@ -78,7 +82,8 @@ impl Walk {
     /// The sides of a viewport rect along the way, and those along the line. Upwards all numbers
     /// change their sign, so that whoever compares them only knows one direction.
     fn sides(&self, rect: PhysicalRect) -> [(f32, f32); 2] {
-        let (x, y) = ((rect.x, rect.x + rect.width), (rect.y, rect.y + rect.height));
+        let x = (rect.x, rect.x + rect.width);
+        let y = (rect.y, rect.y + rect.height);
         let (block, inline) = if self.mode.is_vertical() {
             (x, y)
         } else {
@@ -91,20 +96,39 @@ impl Walk {
             [block, inline]
         }
     }
+
+    /// The rows of the viewport between two places on the way. Those of vertical text go across
+    /// all rows.
+    fn rows(&self, from: f32, to: f32) -> Rows {
+        match (self.mode.is_vertical(), self.is_forward) {
+            (true, _) => EVERYWHERE,
+            (false, true) => (from, to),
+            (false, false) => (-to, -from),
+        }
+    }
+
+    /// Whether the boxes around a stop show its middle, if `clip` are the rows that they show.
+    fn shows(&self, stop: &Stop, clip: Rows) -> bool {
+        let (first, last) = self.rows(stop.middle(), stop.middle());
+        first <= clip.1 && last >= clip.0
+    }
 }
 
-/// The stop that is next from `from`. Boxes side by side have lines at about the same height, and
-/// of those the one that the caret is over counts.
-fn next_stop(stops: &[Stop], from: &Stop, goal: f32) -> Option<Stop> {
-    let ahead = stops.iter().filter(|stop| stop.middle() > from.far);
-    let nearest = ahead.clone().min_by(|a, b| a.near.total_cmp(&b.near))?;
-    let beside = ahead.filter(|stop| stop.near < nearest.middle());
-    let key = |stop: &Stop| (stop.distance_to(goal), stop.near);
-    let order = |a: &&Stop, b: &&Stop| {
-        let (a, b) = (key(a), key(b));
-        a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+/// The stop that is next from `from`, and up to where one could still be better. Boxes side by side
+/// have lines at about the same height, and of those the one that the caret is over counts.
+fn next_stop(stops: &[Stop], from: &Stop, goal: f32) -> Option<(Stop, f32)> {
+    let by_place = |a: &&Stop, b: &&Stop| {
+        let order = a.near.total_cmp(&b.near);
+        order.then(a.holder.index().cmp(&b.holder.index()))
     };
-    beside.min_by(order).copied()
+    let ahead = stops.iter().filter(|stop| stop.middle() > from.far);
+    let nearest = ahead.clone().min_by(by_place)?;
+    let beside = ahead.filter(|stop| stop.near < nearest.middle());
+    let best = beside.min_by(|a, b| {
+        let order = a.distance_to(goal).total_cmp(&b.distance_to(goal));
+        order.then(by_place(a, b))
+    })?;
+    Some((*best, nearest.middle()))
 }
 
 impl LayoutEngine {
@@ -182,26 +206,57 @@ impl LayoutEngine {
         })
     }
 
-    /// All lines of the page that have text. Text that has no lines yet is one stop, as high as
-    /// `from` is, because its first line is all that can be next.
-    fn stops_from(&self, doc: &Document, walk: &Walk, from: &Stop) -> Vec<Stop> {
+    /// The lines with text between the end of `from` and a place on the way. A box that clips only
+    /// has those that it shows, unless `from` is in it too, as a caret can scroll its own box.
+    fn stops_until(&self, doc: &Document, walk: &Walk, from: &Stop, end: f32) -> Vec<Stop> {
         let tree = &self.fragments;
+        let parent = |&id: &FragmentId| tree.get(id)?.parent;
+        let around = std::iter::successors(Some(from.holder), parent);
+        let around: Vec<FragmentId> = around.collect();
+        let rows = walk.rows(from.far, end);
         let mut stops = Vec::new();
-        walk_fragments(tree, &mut |holder, fragment| {
-            if fragment.visibility_hidden() {
-                return;
-            }
-            let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
-            if is_evicted {
-                stops.extend(self.stop_of_box(walk, holder, fragment, from));
-            }
-            for (index, line) in tree.lines_for(fragment).iter().enumerate() {
-                if text_runs(tree, doc, line).next().is_some() {
-                    stops.extend(self.stop(walk, LineRef { holder, index }));
-                }
-            }
-        });
+        for placed in self.places().in_rows(tree, &self.scroll, rows, &around) {
+            let found = self.stops_of(doc, walk, from, placed.id).into_iter();
+            stops.extend(found.filter(|stop| walk.shows(stop, placed.clip)));
+        }
         stops
+    }
+
+    /// The lines with text in one fragment. Text that has no lines yet is one stop, as high as
+    /// `from` is, because its first line is all that can be next.
+    fn stops_of(&self, doc: &Document, walk: &Walk, from: &Stop, holder: FragmentId) -> Vec<Stop> {
+        let tree = &self.fragments;
+        let fragment = tree.get(holder);
+        let Some(fragment) = fragment.filter(|fragment| !fragment.visibility_hidden()) else {
+            return Vec::new();
+        };
+        if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
+            return Vec::from_iter(self.stop_of_box(walk, holder, fragment, from));
+        }
+        let lines = tree.lines_for(fragment).iter().enumerate();
+        let lines = lines.filter(|(_, line)| text_runs(tree, doc, line).next().is_some());
+        let stops = lines.map(|(index, _)| self.stop(walk, LineRef { holder, index }));
+        stops.flatten().collect()
+    }
+
+    /// The stop that is next from `from`. The search ends where it has seen all that can be beside
+    /// the nearest one, so it does not depend on how long the page is.
+    fn next_from(&self, doc: &Document, walk: &Walk, from: &Stop, goal: f32) -> Option<Stop> {
+        let mut end = if walk.mode.is_vertical() {
+            f32::INFINITY
+        } else {
+            from.far + SEARCH_STEP * (from.far - from.near).max(1.0)
+        };
+        loop {
+            let stops = self.stops_until(doc, walk, from, end);
+            end = match next_stop(&stops, from, goal) {
+                Some((next, seen)) if seen <= end => return Some(next),
+                Some((_, seen)) => seen,
+                None if end == f32::INFINITY => return None,
+                None if end - from.far < FARTHEST => from.far + SEARCH_STEP * (end - from.far),
+                None => f32::INFINITY,
+            };
+        }
     }
 
     fn stop_of_box(
@@ -254,8 +309,7 @@ impl LayoutEngine {
         let walk = Walk { mode, is_forward };
         for _ in 0..MAX_SHAPED {
             let start = self.stop(&walk, from)?;
-            let stops = self.stops_from(doc, &walk, &start);
-            let next = next_stop(&stops, &start, goal)?;
+            let next = self.next_from(doc, &walk, &start, goal)?;
             if next.line.is_some() {
                 return next.line;
             }

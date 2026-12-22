@@ -5,7 +5,7 @@
 // The text of the page as it is rendered, for Selection.toString() and for carets. The DOM has
 // white space and hidden text that nobody sees, and does not say where a line has to end.
 
-import { liveWindow, isElementNode, isTextNode } from "./state.js";
+import { dom, isDocumentNode, isElementNode, isTextNode, liveWindow, nodeFor } from "./state.js";
 import { hasParsedHandle } from "./registries.js";
 import type { NodeBase } from "./node-base.js";
 import type { DetachedDocument } from "./document.js";
@@ -19,6 +19,23 @@ export type BoundaryNode = NodeBase | DetachedDocument;
 export function layoutId(node: BoundaryNode): number | null {
   const id = "_id" in node && !hasParsedHandle(node) ? node._id : undefined;
   return typeof id === "number" && id >= 0 ? id : null;
+}
+
+export function nodeBeside(node: BoundaryNode, isForward: boolean): NodeBase | null {
+  return isForward ? node.nextSibling : node.previousSibling;
+}
+
+export function edgeChild(node: BoundaryNode, isLast: boolean): NodeBase | null {
+  return isLast ? node.lastChild : node.firstChild;
+}
+
+// The child at an index. Reading it from `childNodes` makes a list of all children first, and a
+// page can have thousands side by side.
+export function childAt(node: BoundaryNode, index: number): NodeBase | null {
+  const id = layoutId(node);
+  if (id === null || isDocumentNode(node)) return node.childNodes[index] ?? null;
+  const found = dom.childIdAt(id, index);
+  return found < 0 ? null : nodeFor(found);
 }
 
 const SEL_SKIP_TAGS = /^(SCRIPT|STYLE|HEAD|TEMPLATE|NOSCRIPT|TITLE|TEXTAREA|SELECT|OPTION)$/;
@@ -277,7 +294,7 @@ export function nodeText(node: NodeBase | null): string {
 function selTextBeside(node: NodeBase, forward: boolean): NodeBase | null {
   let cur = node;
   for (;;) {
-    let next: NodeBase | null = forward ? cur.nextSibling : cur.previousSibling;
+    let next = nodeBeside(cur, forward);
     if (!next) {
       const parent: BoundaryNode | null = cur.parentNode;
       if (!isElementNode(parent) || selIsBlockDisplay(selDisplayOf(parent))) return null;
@@ -288,7 +305,7 @@ function selTextBeside(node: NodeBase, forward: boolean): NodeBase | null {
       const display = selDisplayOf(next);
       if (next.tagName === "BR" || selIsBlockDisplay(display)) return null;
       if (display !== "none" && selIsAtomic(next)) return next;
-      const child: NodeBase | null = forward ? next.firstChild : next.lastChild;
+      const child = edgeChild(next, !forward);
       if (display === "none" || !child) break;
       next = child;
     }
@@ -331,9 +348,9 @@ function selTransform(run: string, transform: string, before: string): string {
 }
 
 function hasCellBefore(cell: Element): boolean {
-  let cur: NodeBase | null = cell.previousSibling;
+  let cur = nodeBeside(cell, false);
   while (cur && !(isElementNode(cur) && selDisplayOf(cur) === "table-cell")) {
-    cur = cur.previousSibling;
+    cur = nodeBeside(cur, false);
   }
   return cur !== null;
 }
@@ -347,8 +364,18 @@ export interface SelectedRange {
   commonAncestor: BoundaryNode | null;
 }
 
-function childCount(node: BoundaryNode): number {
-  return node.childNodes?.length ?? 0;
+// The nodes from a child of `outer` down to `node`.
+function pathBelow(outer: BoundaryNode, node: BoundaryNode): BoundaryNode[] {
+  const path: BoundaryNode[] = [];
+  for (let cur: BoundaryNode | null = node; cur && cur !== outer; cur = cur.parentNode) {
+    path.unshift(cur);
+  }
+  return path;
+}
+
+// Whether nothing in an element is text of the page.
+function selIsLeaf(node: BoundaryNode): boolean {
+  return isElementNode(node) && (selIsSkipped(node) || selIsAtomic(node));
 }
 
 export function selRenderedRangeText(range: SelectedRange): string {
@@ -476,70 +503,87 @@ export function selRenderedRangeText(range: SelectedRange): string {
     return finish();
   }
 
-  const startAnchor = isTextNode(sN) ? sN : sO < childCount(sN) ? sN.childNodes[sO] : null;
-  const endAnchor = isTextNode(eN) ? eN : eO < childCount(eN) ? eN.childNodes[eO] : null;
-  let collecting = false;
-  let done = false;
+  const states = new Map<BoundaryNode, SelTextState>([[ca, rootState]]);
+  const stateIn = (parent: BoundaryNode | null) => (parent && states.get(parent)) ?? rootState;
 
-  const walkElement = (el: Element, state: SelTextState): void => {
-    if (selIsSkipped(el)) return;
+  const enterBlock = (el: Element, display: string) => {
+    if (selIsBlockDisplay(display)) blockBreak(el.tagName === "PRE" ? 2 : 1);
+  };
+  // Start the line that an element asks for, and tell whether there can be text in it.
+  const enter = (el: Element): boolean => {
+    if (selIsSkipped(el)) return false;
+    const state = stateIn(el.parentNode);
     const inner = selStateIn(el, state);
+    states.set(el, inner);
     if (selIsAtomic(el)) {
-      if (!collecting || !inner.visible) return;
+      if (!inner.visible) return false;
       flushSpace();
       atLineStart = false;
-      return;
+      return false;
     }
-    if (collecting && state.selectable && el.tagName === "BR") {
+    if (state.selectable && el.tagName === "BR") {
       newline();
       afterBr = true;
     }
     const display = selDisplayOf(el);
-    const isRow = display === "table-row";
-    const isCell = display === "table-cell";
-    const block = selIsBlockDisplay(display) && !isRow && !isCell;
-    const blockCount = el.tagName === "P" || el.tagName === "PRE" ? 2 : 1;
-    if (collecting && isRow) rowBreak();
-    if (collecting && isCell && hasCellBefore(el)) cellBreak();
-    if (collecting && block) blockBreak(blockCount);
-    const kids = el.childNodes;
-    for (let i = 0; kids && i < kids.length && !done; i++) walk(kids[i], inner);
-    if (collecting && block) blockBreak(blockCount);
-    if (collecting && isRow && !done) {
+    if (display === "table-row") rowBreak();
+    else if (display !== "table-cell") enterBlock(el, display);
+    else if (hasCellBefore(el)) cellBreak();
+    return true;
+  };
+  // A paragraph has a blank line after it but not before it, and other blocks have none, even if
+  // they have margins as a heading does.
+  const leave = (el: BoundaryNode) => {
+    if (!isElementNode(el)) return;
+    const display = selDisplayOf(el);
+    if (display === "table-row") {
       rowBreak();
       afterRow = true;
+    } else if (display !== "table-cell" && selIsBlockDisplay(display)) {
+      blockBreak(el.tagName === "P" || el.tagName === "PRE" ? 2 : 1);
     }
   };
 
-  const walk = (node: NodeBase, state: SelTextState): void => {
-    if (done) return;
-    if (node === startAnchor) collecting = true;
-    if (node === endAnchor && node !== eN) {
-      done = true;
-      return;
-    }
-    if (isTextNode(node)) {
-      const isStart = node === sN;
-      const isEnd = node === eN;
-      if (isStart) collecting = true;
-      if (isEnd) done = true;
-      if (collecting) {
-        const to = isEnd ? eO : nodeText(node).length;
-        emitText(node, isStart ? sO : 0, to, state);
+  const [pathToStart, pathToEnd] = [pathBelow(ca, sN), pathBelow(ca, eN)];
+  const startLeaf = pathToStart.find(selIsLeaf);
+  const endLeaf = pathToEnd.find(selIsLeaf);
+  const startChild = isTextNode(sN) ? sN : childAt(sN, sO);
+  if ((startLeaf && startLeaf === endLeaf) || (sN === ca && !startChild)) return "";
+  for (const el of pathToStart) {
+    if (el === startLeaf) break;
+    if (isElementNode(el)) states.set(el, selStateIn(el, stateIn(el.parentNode)));
+  }
+  const stopBefore = endLeaf ?? (isTextNode(eN) ? null : childAt(eN, eO));
+  const stopAfter = eN === ca ? null : eN;
+
+  let node: BoundaryNode = startLeaf ?? startChild ?? sN;
+  let isPassed = startLeaf !== undefined || !startChild;
+  for (;;) {
+    if (!isPassed) {
+      if (node === stopBefore) break;
+      const child = isElementNode(node) && enter(node) ? edgeChild(node, false) : null;
+      if (child) {
+        node = child;
+        continue;
       }
-      return;
+      if (isTextNode(node)) {
+        const to = node === eN ? eO : nodeText(node).length;
+        emitText(node, node === sN ? sO : 0, to, stateIn(node.parentNode));
+      } else if (!selIsLeaf(node)) {
+        leave(node);
+      }
     }
-    if (!isElementNode(node)) {
-      const kids = node.childNodes;
-      for (let i = 0; kids && i < kids.length && !done; i++) walk(kids[i], state);
-      return;
+    if (node === stopAfter) break;
+    const next = nodeBeside(node, true);
+    isPassed = next === null;
+    if (next) {
+      node = next;
+      continue;
     }
-    walkElement(node, state);
-    if (node === sN) collecting = true;
-    if (node === eN) done = true;
-  };
-
-  const kids = ca.childNodes;
-  for (let i = 0; kids && i < kids.length && !done; i++) walk(kids[i], rootState);
+    const parent: BoundaryNode | null = node.parentNode;
+    if (!parent || parent === ca) break;
+    leave(parent);
+    node = parent;
+  }
   return finish();
 }

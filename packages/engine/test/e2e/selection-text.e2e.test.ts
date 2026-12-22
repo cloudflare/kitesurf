@@ -96,6 +96,35 @@ test("a selection of a whole element gives its text as it is shown", async ({ pa
   expect(await read(hidden, "div")).toBe("one two  btn ");
   const images = "<p>a</p> <img> <p>b</p>";
   expect(await read(images, "body")).toBe("a\n\nb");
+  expect(await read("<p>a <img> b</p>", "body")).toBe("a  b");
+});
+
+test("only a paragraph has a blank line after it", async ({ page }) => {
+  await setContent(page, "<!doctype html><body></body>");
+  const read = (html: string) =>
+    page.evaluate((markup: string) => {
+      document.body.innerHTML = markup;
+      getSelection()!.selectAllChildren(document.body);
+      return getSelection()!.toString();
+    }, html);
+  expect(await read("<h2>a</h2><p>b</p>")).toBe("a\nb");
+  expect(await read("<div>a</div><p>b</p><div>c</div>")).toBe("a\nb\n\nc");
+  expect(await read("<p>x</p><table><tr><td>a</table><p>y</p>")).toBe("x\n\na\ny");
+  const rows = "<table><tr><td>a<td>b<tr><td>c<td>d</table>";
+  expect(await read(`<p>x</p>${rows}<p>y</p>`)).toBe("x\n\na\tb\nc\td\ny");
+  expect(await read("<div>x</div><table><tr><td>a</table><div>y</div>")).toBe("x\na\ny");
+});
+
+test("the ends of a selection can be in text that is not shown", async ({ page }) => {
+  const hidden = '<b style="display:none">hidden</b>';
+  await setContent(page, `<!doctype html><p>${hidden}one</p><p>two ${hidden}</p><p>six</p>`);
+  const text = await page.evaluate(() => {
+    const [first, last] = Array.from(document.querySelectorAll("b"), (b) => b.firstChild!);
+    if (!first || !last) throw new Error("the page has two hidden texts");
+    getSelection()!.setBaseAndExtent(first, 2, last, 3);
+    return getSelection()!.toString();
+  });
+  expect(text).toBe("one\n\ntwo");
 });
 
 test("a selection from the middle of a capitalized word keeps its letters", async ({ page }) => {

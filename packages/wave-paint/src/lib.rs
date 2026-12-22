@@ -617,6 +617,7 @@ impl DisplayListBuilder {
             canvas_painted = true;
         }
         self.glyph_scratch.clear();
+        let selection = selected_text::SelectedTexts::of(doc);
         let mut layer_budget = self.max_layers as usize;
         let mut frames: Vec<ActiveFrame> = Vec::new();
         let mut suppressed_depth: u32 = 0;
@@ -689,6 +690,7 @@ impl DisplayListBuilder {
                 pseudo.as_ref().map(|pseudo| pseudo.origin),
                 propagated_node,
                 resources,
+                selection.as_ref(),
                 &mut layer_budget,
                 &mut self.glyph_scratch,
                 &mut work_budget,
@@ -1142,6 +1144,7 @@ fn paint_fragment_entry<S: PaintSink>(
     pseudo_origin: Option<NodeId>,
     propagated_node: Option<NodeId>,
     resources: Option<&dyn PaintResourceProvider>,
+    selection: Option<&selected_text::SelectedTexts>,
     layer_budget: &mut usize,
     glyph_scratch: &mut Vec<PaintGlyph>,
     work_budget: &mut Option<u64>,
@@ -1169,6 +1172,7 @@ fn paint_fragment_entry<S: PaintSink>(
                 provider: resources,
                 fragment_hidden: hidden,
                 inline_piece_totals: backgrounds_text::InlinePieceTotals::default(),
+                selection,
             };
             backgrounds_text::paint_line_boxes_with_context(
                 sink,

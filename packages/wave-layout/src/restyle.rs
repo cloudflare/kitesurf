@@ -171,6 +171,9 @@ impl LayoutEngine {
     /// Update the boxes too, so that the next layout does not see an old style. The layouts that
     /// have the boxes in them stay valid, because their fragments are updated in place.
     fn fade(&mut self, fades: &[Fade]) {
+        if !fades.is_empty() {
+            self.places.take();
+        }
         let mut restyled = Vec::with_capacity(fades.len());
         for fade in fades {
             let hash = fade.style.hash64();

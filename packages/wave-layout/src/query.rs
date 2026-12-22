@@ -13,10 +13,12 @@ use crate::style_extract::{mul_mat4, translate_mat4, LengthPctAuto};
 use crate::FragmentId;
 
 mod caret_lines;
+mod places;
 mod text_rects;
 
 pub use crate::query_ext::*;
 pub use caret_lines::{Caret, LinePart, LineStep};
+pub(crate) use places::{Places, Rows, EVERYWHERE};
 pub(crate) use text_rects::Run;
 pub use text_rects::RunText;
 
