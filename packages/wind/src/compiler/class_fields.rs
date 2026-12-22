@@ -274,7 +274,7 @@ impl<'a> Compiler<'a> {
                 return Some(self.atoms.intern(&text));
             }
             FieldKey::Literal(PropKey::Number(number)) => {
-                let name = format!("{}", number);
+                let name = crate::builtins::number_ops::number_to_string(number, 10);
                 return Some(self.atoms.intern(&name));
             }
             FieldKey::Literal(PropKey::Computed(_)) | FieldKey::Computed(_) => return None,
