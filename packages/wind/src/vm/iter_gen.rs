@@ -47,19 +47,12 @@ fn flatten_array(
     id: ObjectId,
     out: &mut Vec<Value>,
 ) -> Result<(), JsError> {
-    let header = vm.heap.header(id);
-    let length = property::array_length(vm, id);
-    for index in 0..length {
-        let key = Value::from_i32(index as i32);
-        if let Some(elements) = header.elements
-            && let Some(element) = vm.heap.elements.get_elem(elements, index)
-            && element.is_empty()
-        {
-            push_rooted(vm, out, Value::UNDEFINED);
-            continue;
-        }
-        let item = property::get_element(vm, host, value, key)?;
+    // A hole can have an inherited getter, which can change the length.
+    let mut index = 0;
+    while index < property::array_length(vm, id) {
+        let item = property::get_element(vm, host, value, Value::from_i32(index as i32))?;
         push_rooted(vm, out, item);
+        index += 1;
     }
     Ok(())
 }
@@ -92,6 +85,7 @@ fn flatten_iterator(
         let Some(item) = item else {
             return Ok(());
         };
+        vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
         push_rooted(vm, out, item);
     }
 }
@@ -580,5 +574,26 @@ mod tests {
             crate::eval_fresh("[...[1, 2]].join(',')").expect("dense array"),
             "1,2"
         );
+    }
+
+    #[test]
+    fn an_endless_iterator_uses_up_the_fuel() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1_000);
+        let endless = "[...{ [Symbol.iterator]: () => ({ next: () => ({}) }) }]";
+        let error = engine.eval_script(endless).expect_err("endless");
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    }
+
+    #[test]
+    fn spread_reads_what_a_hole_inherits() {
+        let inherited =
+            "Array.prototype[1] = 'p'; const a = [0, , 2]; [...a, Math.max(...[1, , 3])].join()";
+        assert_eq!(crate::eval_fresh(inherited).as_deref(), Ok("0,p,2,NaN"));
+        let shrinks = "const a = [0, , 2, 3]; Object.defineProperty(Array.prototype, 1,
+            { get() { a.length = 3; return 'g' } }); [...a].join()";
+        assert_eq!(crate::eval_fresh(shrinks).as_deref(), Ok("0,g,2"));
+        let holes = "const seen = []; for (const x of [1, , 3]) seen.push(String(x)); seen.join()";
+        assert_eq!(crate::eval_fresh(holes).as_deref(), Ok("1,undefined,3"));
     }
 }
