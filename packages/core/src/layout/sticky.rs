@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use wave_dom::NodeId;
+use wave_layout::fragment::FragmentPayload;
 use wave_layout::geometry::PhysicalPoint;
 use wave_layout::query;
 
@@ -18,30 +19,41 @@ pub(crate) struct PageScroll {
     pub y: f32,
 }
 
-/// Sticky node ids in fragment-tree order.
-pub(crate) fn collect_sticky_nodes(doc: &WaveDoc) -> Vec<NodeId> {
-    let mut seen = HashSet::new();
-    query::sticky_nodes(doc.layout.fragments())
-        .into_iter()
-        .filter_map(|(_, node_id)| node_id)
-        .filter(|&node_id| seen.insert(node_id))
-        .collect()
-}
-
-/// Record resolved sticky insets for every sticky fragment in the tree.
-pub(crate) fn apply_sticky_positions(
+/// Sticky node ids in fragment-tree order, with the insets of every sticky fragment.
+pub(crate) fn collect_sticky_nodes_and_insets(
     doc: &WaveDoc,
     insets_out: &mut HashMap<NodeId, [Option<f32>; 4]>,
-) {
+) -> Vec<NodeId> {
     let tree = doc.layout.fragments();
-    for (_, node_id) in query::sticky_nodes(tree) {
+    let mut seen = HashSet::new();
+    let mut nodes = Vec::new();
+    for (fragment_id, node_id) in query::sticky_nodes(tree) {
         let Some(node_id) = node_id else {
             continue;
         };
-        if let Some(insets) = query::sticky_resolved_insets(tree, node_id) {
-            insets_out.insert(node_id, insets);
+        if seen.insert(node_id) {
+            nodes.push(node_id);
         }
+        let Some(fragment) = tree.get(fragment_id) else {
+            continue;
+        };
+        let FragmentPayload::Sticky(index) = fragment.payload() else {
+            continue;
+        };
+        let Some(constraint) = tree.sticky(index) else {
+            continue;
+        };
+        insets_out.insert(
+            node_id,
+            [
+                constraint.top,
+                constraint.right,
+                constraint.bottom,
+                constraint.left,
+            ],
+        );
     }
+    nodes
 }
 
 /// Record resolved sticky insets for the listed sticky nodes. Insets do not depend on scroll, and
