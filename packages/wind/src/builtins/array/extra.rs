@@ -289,6 +289,25 @@ fn finish_results(vm: &mut Vm, target: Option<Value>, results: Vec<Value>) -> R<
     }
 }
 
+/// The elements that `filter` keeps, which go into `target` when there is one.
+struct Kept {
+    target: Option<Value>,
+    values: Vec<Value>,
+    count: u64,
+}
+
+impl Kept {
+    #[inline(never)]
+    fn add(&mut self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<()> {
+        match self.target {
+            Some(target) => create_data_property_or_throw(vm, host, target, self.count, value)?,
+            None => self.values.push(value),
+        }
+        self.count += 1;
+        Ok(())
+    }
+}
+
 fn array_map(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let this_arg = arg(args, 1);
     with_elements(vm, host, this, args, this_arg, |vm, host, list| {
@@ -320,9 +339,11 @@ fn array_filter(
 ) -> R<Value> {
     let this_arg = arg(args, 1);
     with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        let target = species_target(vm, host, list.source, 0)?;
-        let mut results: Vec<Value> = Vec::new();
-        let mut count = 0u64;
+        let mut kept = Kept {
+            target: species_target(vm, host, list.source, 0)?,
+            values: Vec::new(),
+            count: 0,
+        };
         for index in 0..list.len {
             let Some(value) = present_at(vm, host, list.source, index)? else {
                 continue;
@@ -334,13 +355,9 @@ fn array_filter(
                 vm.heap.roots.truncate(roots);
                 continue;
             }
-            match target {
-                Some(result) => create_data_property_or_throw(vm, host, result, count, value)?,
-                None => results.push(value),
-            }
-            count += 1;
+            kept.add(vm, host, value)?;
         }
-        finish_results(vm, target, results)
+        finish_results(vm, kept.target, kept.values)
     })
 }
 
