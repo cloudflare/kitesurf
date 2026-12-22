@@ -488,6 +488,25 @@ fn import_conversions_keep_active_host() {
 }
 
 #[test]
+fn functions_import_relative_to_their_module_after_it_has_run() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let src = "export const load = () => import('./dep');";
+    l.source("dir/main", src);
+    l.source("dir/dep", "export const value = 7;");
+    let ns = load_typed(&mut rt, &mut r, &mut l, "dir/main", None);
+    let load = get(&mut r.vm, ns, "load");
+    let mut host = TestHost::new();
+    let pending =
+        r.vm.call_value(load, Value::UNDEFINED, &[], &mut host)
+            .expect("import() returns a promise");
+    r.vm.native_objects.push(pending);
+    assert_eq!(host.queue[0].referrer.as_deref(), Some("dir/main"));
+    drive(&mut rt, &mut r, &mut l, &mut host).expect("the import settles");
+    let dep = get(&mut r.vm, pending, "__ks_value");
+    assert_eq!(get(&mut r.vm, dep, "value").as_i32(), Some(7));
+}
+
+#[test]
 fn namespace_module_reads_live_host_properties() {
     let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
     let host_ns = r

@@ -135,6 +135,7 @@ fn prepare_module(
     mod_type: Option<&str>,
     source: ModuleSource,
     host: &mut dyn HostHooks<Vm>,
+    url: Option<&str>,
 ) -> Res<(ModuleStaticInfo, PreparedModule)> {
     let value = match (source, mod_type) {
         (ModuleSource::Namespace(value), _) => {
@@ -163,7 +164,11 @@ fn prepare_module(
             ModuleKind::Text(Value::from_string(vm.heap.strings.intern_str(&text)))
         }
         (ModuleSource::Source(text), None) => {
+            let first = vm.chunks.len();
             let (info, chunks, immutable) = compile_source(vm, &text)?;
+            if let Some(url) = url {
+                vm.chunks.set_source_url(first, url);
+            }
             return Ok((
                 info,
                 PreparedModule {
@@ -236,7 +241,8 @@ impl ModuleLoader for GraphLoader<'_, '_> {
             Some(host) => host,
             None => &mut crate::DefaultHost,
         };
-        let (info, prepared) = prepare_module(self.vm, self.intrinsics, mod_type, source, host)?;
+        let (info, prepared) =
+            prepare_module(self.vm, self.intrinsics, mod_type, source, host, Some(url))?;
         self.prepared
             .insert((url.to_owned(), mod_type.map(str::to_owned)), prepared);
         Ok(info)
@@ -670,7 +676,7 @@ impl ModuleRuntime {
                         Some(host) => host,
                         None => &mut crate::DefaultHost,
                     };
-                    prepare_module(vm, intrinsics, module_type, source, hooks)?
+                    prepare_module(vm, intrinsics, module_type, source, hooks, Some(url))?
                 };
                 let id = self.graph.add_module(url, module_type, info);
                 self.prepared
