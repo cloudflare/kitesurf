@@ -413,13 +413,14 @@ fn contains_special(
     }
     if is_array_value(vm, host, value)? {
         let length = length_of(vm, host, value)?;
-        let mut index = 0u64;
-        while index < length {
-            let item = get_element(vm, host, value, Value::from_number(index as f64))?;
+        for index in 0..length as u32 {
+            // A hole reads the prototype chain, which the fast writer does not.
+            let Some(item) = super::object::element_value(vm, id, index) else {
+                return Ok(true);
+            };
             if contains_special(vm, host, item, visited, depth + 1)? {
                 return Ok(true);
             }
-            index += 1;
         }
         return Ok(false);
     }

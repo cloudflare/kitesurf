@@ -280,3 +280,21 @@ fn flat_is_iterative_for_deep_nesting() {
         assert_eq!(eval(source), *expected, "{source}");
     }
 }
+
+#[test]
+fn json_stringify_reads_inherited_elements_for_holes() {
+    let rows: &[(&str, &str)] = &[
+        ("JSON.stringify([1,,3])", "[1,null,3]"),
+        (
+            "Array.prototype[1]=77; JSON.stringify([1,,3])+JSON.stringify([,[,2]])",
+            "[1,77,3][null,[null,2]]",
+        ),
+        (
+            "var n=0; Object.defineProperty(Array.prototype,1,{get(){return ++n}}); JSON.stringify([1,,3])+n",
+            "[1,1,3]1",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}

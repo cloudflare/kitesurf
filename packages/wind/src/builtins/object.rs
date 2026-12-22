@@ -62,7 +62,7 @@ fn index_flags(h: ObjHeader) -> PropertyFlags {
     let mut flags = ENUM; if h.flags & FLAG_FROZEN == 0 { flags = flags.union(WRITE); }
     if h.flags & (FLAG_FROZEN | FLAG_SEALED) == 0 { flags = flags.union(CONF); } flags
 }
-fn element_value(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> { let value = vm.heap.elements.get_elem(vm.heap.elements_of(id)?, index)?; (!value.is_empty()).then_some(value) }
+pub(crate) fn element_value(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> { let value = vm.heap.elements.get_elem(vm.heap.elements_of(id)?, index)?; (!value.is_empty()).then_some(value) }
 fn index_atom(vm: &mut Vm, index: u32) -> Atom { vm.atoms.intern(&index.to_string()) }
 fn remove_element(vm: &mut Vm, id: ObjectId, index: u32) -> R<()> {
     if let Some(mut kind) = vm.heap.elements_of(id).and_then(|e| vm.heap.elements.get_mut(e)) {
@@ -995,10 +995,10 @@ pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 }}
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
-    Desc, KeyKind, add_accessor, add_method, define_accessor, define_data, define_mapped_index,
-    define_own, get_global, install_stdlib_tags, is_callable, key_kind, key_value, own_entry,
-    own_keys, parse_index_string, property_key_atom, set_function_meta, str_idx,
-    typed_array_prevent_extensions_blocked,
+    element_value, Desc, KeyKind, add_accessor, add_method, define_accessor, define_data,
+    define_mapped_index, define_own, get_global, install_stdlib_tags, is_callable, key_kind,
+    key_value, own_entry, own_keys, parse_index_string, property_key_atom, set_function_meta,
+    str_idx, typed_array_prevent_extensions_blocked,
 };
 #[path = "array_length.rs"]
 pub(crate) mod array_length;
