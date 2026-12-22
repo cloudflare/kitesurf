@@ -1,0 +1,300 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Bridge host lease and reflection tests.
+
+use super::*;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+#[derive(Clone, Default)]
+#[allow(clippy::type_complexity)]
+struct FakeBackend {
+    gets: Rc<Cell<u32>>,
+    sets: Rc<Cell<u32>>,
+    value: Rc<Cell<f64>>,
+    leaseable: bool,
+    ran_js: bool,
+    snapshot: Rc<RefCell<Option<IndexSnapshot>>>,
+    index_snaps: Rc<Cell<u32>>,
+    key_reads: u32,
+    desc_reads: u32,
+    flushed: Rc<RefCell<Option<(u8, Vec<f64>)>>>,
+}
+
+impl V8HostCallbacks for FakeBackend {
+    fn intern_key(&mut self, _key: &str) -> u32 {
+        1
+    }
+    fn intern_string(&mut self, _vm: &mut Vm, _units: &[u16]) -> Value {
+        Value::UNDEFINED
+    }
+    fn string_units(&self, _vm: &Vm, _id: StringId) -> Vec<u16> {
+        Vec::new()
+    }
+    fn host_fn_value(&mut self, _vm: &mut Vm, _slot: u32) -> Value {
+        Value::UNDEFINED
+    }
+    fn get_prop(
+        &mut self,
+        _vm: &mut Vm,
+        _slot: u32,
+        _recv: Value,
+        _key_id: u32,
+    ) -> Result<(Value, HostPropInfo), JsError> {
+        self.gets.set(self.gets.get() + 1);
+        let info = HostPropInfo {
+            writable: true,
+            enumerable: true,
+            configurable: true,
+            leaseable: self.leaseable,
+            is_fn: false,
+            fn_slot: 0,
+            ran_js: self.ran_js,
+        };
+        Ok((Value::from_number(self.value.get()), info))
+    }
+    fn get_prop_value(
+        &mut self,
+        _vm: &mut Vm,
+        _slot: u32,
+        _recv: Value,
+        _key: Value,
+    ) -> Result<Value, JsError> {
+        Ok(Value::from_number(self.value.get()))
+    }
+    fn set_prop(
+        &mut self,
+        _vm: &mut Vm,
+        _slot: u32,
+        _key_id: u32,
+        value: Value,
+    ) -> Result<bool, JsError> {
+        self.sets.set(self.sets.get() + 1);
+        self.value.set(number_of(value).unwrap_or(0.0));
+        Ok(true)
+    }
+    fn get_elem(&mut self, _vm: &mut Vm, _slot: u32, _idx: u32) -> Result<Value, JsError> {
+        Ok(Value::from_number(self.value.get()))
+    }
+    fn set_elem(
+        &mut self,
+        _vm: &mut Vm,
+        _slot: u32,
+        _idx: u32,
+        value: Value,
+    ) -> Result<bool, JsError> {
+        self.sets.set(self.sets.get() + 1);
+        self.value.set(number_of(value).unwrap_or(0.0));
+        Ok(true)
+    }
+    fn call(
+        &mut self,
+        _vm: &mut Vm,
+        _slot: u32,
+        _this: Value,
+        _args: &[Value],
+    ) -> Result<Value, JsError> {
+        Ok(Value::UNDEFINED)
+    }
+    fn construct(
+        &mut self,
+        _vm: &mut Vm,
+        _slot: u32,
+        _args: &[Value],
+        _new_target: Value,
+    ) -> Result<Value, JsError> {
+        Ok(Value::UNDEFINED)
+    }
+    fn has_key(&mut self, _vm: &mut Vm, _slot: u32, _key: Value) -> Result<bool, JsError> {
+        Ok(false)
+    }
+    fn delete_key(&mut self, _vm: &mut Vm, _slot: u32, _key: Value) -> Result<bool, JsError> {
+        Ok(false)
+    }
+    fn own_keys(&mut self, vm: &mut Vm, _slot: u32) -> Result<HostOwnKeys, JsError> {
+        self.key_reads += 1;
+        Ok(HostOwnKeys {
+            keys: vec![Value::from_string(vm.heap.alloc_latin1(b"cached"))],
+            ran_js: false,
+        })
+    }
+    fn get_own_desc(
+        &mut self,
+        vm: &mut Vm,
+        _slot: u32,
+        _key: Value,
+    ) -> Result<HostOwnDesc, JsError> {
+        self.desc_reads += 1;
+        let getter = vm.alloc_host_object(HostHandle::new(20), true);
+        let setter = vm.alloc_host_object(HostHandle::new(21), true);
+        Ok(HostOwnDesc {
+            desc: Some(PropDesc::accessor(getter, setter, true, true)),
+            ran_js: false,
+        })
+    }
+    fn define_own(
+        &mut self,
+        _vm: &mut Vm,
+        _slot: u32,
+        _key: Value,
+        _desc: PropDesc,
+    ) -> Result<bool, JsError> {
+        Ok(false)
+    }
+    fn get_proto(&mut self, _vm: &mut Vm, _slot: u32) -> Result<Option<ObjectId>, JsError> {
+        Ok(None)
+    }
+    fn set_proto(
+        &mut self,
+        _vm: &mut Vm,
+        _slot: u32,
+        _proto: Option<ObjectId>,
+    ) -> Result<bool, JsError> {
+        Ok(false)
+    }
+    fn is_extensible(&mut self, _vm: &mut Vm, _slot: u32) -> Result<bool, JsError> {
+        Ok(true)
+    }
+    fn index_snapshot(&mut self, _vm: &mut Vm, _slot: u32) -> Option<IndexSnapshot> {
+        self.index_snaps.set(self.index_snaps.get() + 1);
+        self.snapshot.borrow().clone()
+    }
+    fn index_flush(
+        &mut self,
+        _vm: &mut Vm,
+        _slot: u32,
+        kind: u8,
+        values: &[f64],
+    ) -> Result<(), JsError> {
+        *self.flushed.borrow_mut() = Some((kind, values.to_vec()));
+        Ok(())
+    }
+}
+
+#[test]
+fn reflection_cache_releases_its_handles_at_the_checkpoint() {
+    let mut host = WindBridgeHost::new(FakeBackend::default());
+    let mut vm = Vm::new();
+    let handle = HostHandle::new(1);
+    let key = host.host_own_keys(&mut vm, handle).unwrap()[0];
+    let desc = host
+        .host_get_own_prop_desc(&mut vm, handle, key)
+        .unwrap()
+        .unwrap();
+    let getter = desc.get.unwrap().as_object().unwrap();
+    let setter = desc.set.unwrap().as_object().unwrap();
+    vm.collect_garbage(&mut host);
+    assert!(vm.heap.is_live(getter));
+    assert!(vm.heap.is_live(setter));
+    host.host_own_keys(&mut vm, handle).unwrap();
+    host.host_get_own_prop_desc(&mut vm, handle, key).unwrap();
+    assert_eq!(
+        (host.backend().key_reads, host.backend().desc_reads),
+        (1, 1)
+    );
+
+    wind::finish_job(&mut vm, &mut host, Value::UNDEFINED, 64).unwrap();
+    vm.collect_garbage(&mut host);
+    assert!(!vm.heap.is_live(getter));
+    assert!(!vm.heap.is_live(setter));
+    let key = host.host_own_keys(&mut vm, handle).unwrap()[0];
+    host.host_get_own_prop_desc(&mut vm, handle, key).unwrap();
+    assert_eq!(
+        (host.backend().key_reads, host.backend().desc_reads),
+        (2, 2)
+    );
+}
+
+#[test]
+fn leased_read_and_write_flush_once_at_v8_exit() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let atom = vm.intern("x");
+    let handle = HostHandle::new(1);
+    host.backend().value.set(5.0);
+    let first = host
+        .host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+        .unwrap();
+    let second = host
+        .host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+        .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(host.backend().gets.get(), 1);
+    assert!(host
+        .host_set_prop(&mut vm, handle, Value::UNDEFINED, atom, Value::from_i32(7))
+        .unwrap());
+    assert_eq!(host.backend().sets.get(), 0);
+    let third = host
+        .host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+        .unwrap();
+    assert_eq!(third, Value::from_i32(7));
+    host.v8_exit(&mut vm).unwrap();
+    assert_eq!(host.backend().sets.get(), 1);
+    assert_eq!(host.backend().value.get(), 7.0);
+    let fourth = host
+        .host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+        .unwrap();
+    assert_eq!(fourth, Value::from_i32(7));
+    assert_eq!(host.backend().gets.get(), 2);
+}
+
+#[test]
+fn negative_control_accessor_read_is_not_leased() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: false,
+        ran_js: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let atom = vm.intern("next");
+    let handle = HostHandle::new(2);
+    host.backend().value.set(1.0);
+    host.host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+        .unwrap();
+    host.host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+        .unwrap();
+    assert_eq!(host.backend().gets.get(), 2);
+    host.host_set_prop(&mut vm, handle, Value::UNDEFINED, atom, Value::from_i32(4))
+        .unwrap();
+    assert_eq!(host.backend().sets.get(), 1);
+}
+
+#[test]
+fn index_lease_reads_locally_and_flushes_on_exit() {
+    let snapshot = IndexSnapshot {
+        kind: 2,
+        values: vec![1.0, 2.0],
+    };
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        snapshot: Rc::new(RefCell::new(Some(snapshot))),
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let handle = HostHandle::new(3);
+    assert_eq!(
+        host.host_get_elem(&mut vm, handle, 1).unwrap(),
+        Value::from_i32(2)
+    );
+    assert_eq!(
+        host.host_get_elem(&mut vm, handle, 1).unwrap(),
+        Value::from_i32(2)
+    );
+    assert_eq!(host.backend().index_snaps.get(), 1);
+    assert!(host
+        .host_set_elem(&mut vm, handle, 1, Value::from_f64(3.5))
+        .unwrap());
+    assert_eq!(
+        host.host_get_elem(&mut vm, handle, 1).unwrap(),
+        Value::from_f64(3.5)
+    );
+    assert_eq!(host.backend().sets.get(), 0);
+    host.v8_exit(&mut vm).unwrap();
+    let flushed = host.backend().flushed.borrow().clone().unwrap();
+    assert_eq!(flushed, (2, vec![1.0, 3.5]));
+}

@@ -15,13 +15,13 @@ use wind::host::{HostHandle, HostHooks, PropDesc, RejectionOp};
 use wind::value::{ObjectId, StringId, Value};
 use wind::vm::Vm;
 
-#[path = "wind_bridge/linear_mem.rs"]
-pub mod linear_mem;
 #[path = "wind_bridge/strings.rs"]
 pub mod strings;
 #[path = "wind_bridge/dom_fast.rs"]
 pub mod dom_fast;
-pub use linear_mem::LinearMem;
+#[cfg(test)]
+#[path = "wind_bridge/tests.rs"]
+mod tests;
 
 use dom_fast::{DomFast, IndexLease, IndexLeases, OwnDescCache, OwnKeysCache};
 
@@ -318,7 +318,6 @@ pub struct WindBridgeHost<B: V8HostCallbacks> {
     own_keys: OwnKeysCache,
     own_desc: OwnDescCache,
     dom: DomFast,
-    linear: LinearMem,
     dirty_leases: bool,
     active_leases: bool,
 }
@@ -338,22 +337,9 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             own_keys: OwnKeysCache::new(),
             own_desc: OwnDescCache::new(),
             dom: DomFast::new(),
-            linear: LinearMem::new(),
             dirty_leases: false,
             active_leases: false,
         }
-    }
-    /// Returns the published linear-memory metadata.
-    pub fn linear(&self) -> &LinearMem {
-        &self.linear
-    }
-    /// Returns the published linear-memory metadata mutably.
-    pub fn linear_mut(&mut self) -> &mut LinearMem {
-        &mut self.linear
-    }
-    /// Refreshes published linear-memory metadata from `vm`.
-    pub fn sync_linear(&mut self, vm: &Vm) {
-        self.linear.sync(vm);
     }
     /// Returns the backend for host-side conversion or test inspection.
     pub fn backend(&self) -> &B {
@@ -365,47 +351,18 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
     }
     /// Invalidates leases and flushes dirty writes when V8 code may have run.
     pub fn v8_entry(&mut self, vm: &mut Vm) -> Result<(), JsError> {
-        let pending = self.dirty_leases
-            || self.active_leases
-            || self.index_leases.is_used()
-            || self.linear.mirrors_active();
+        let pending = self.dirty_leases || self.active_leases || self.index_leases.is_used();
         if !pending {
             return Ok(());
         }
-        self.flush_linear_elements(vm)?;
-        self.linear.invalidate_mirrors();
-        self.linear.bump_elements_epoch();
         self.flush_dirty_leases(vm)?;
         self.invalidate_leases();
         Ok(())
     }
     /// Flushes dirty wind-to-V8 property writes before returning to V8.
     pub fn v8_exit(&mut self, vm: &mut Vm) -> Result<(), JsError> {
-        self.flush_linear_elements(vm)?;
-        self.linear.invalidate_mirrors();
-        self.linear.bump_elements_epoch();
         self.flush_dirty_leases(vm)?;
         self.invalidate_leases();
-        Ok(())
-    }
-    fn flush_linear_elements(&mut self, vm: &mut Vm) -> Result<(), JsError> {
-        let dirty = self.linear.take_dirty_mirrors();
-        for (obj_id, values) in dirty {
-            let Some(id) = ObjectId::from_raw(obj_id) else {
-                continue;
-            };
-            let target = Value::from_object(id);
-            for (index, value) in values.into_iter().enumerate() {
-                wind::vm::set_element(
-                    vm,
-                    self,
-                    target,
-                    Value::from_i32(index as i32),
-                    Value::from_number(value),
-                    true,
-                )?;
-            }
-        }
         Ok(())
     }
 
@@ -502,7 +459,6 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
     }
 
     fn flush_dirty_leases(&mut self, vm: &mut Vm) -> Result<(), JsError> {
-        self.linear.sync(vm);
         if !self.dirty_leases && !self.index_leases.is_used() {
             return Ok(());
         }
@@ -591,14 +547,9 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         Ok(false)
     }
 
-    fn finish_v8<T>(&mut self, vm: &mut Vm, result: Result<T, JsError>) -> Result<T, JsError> {
-        let flushed = self.flush_linear_elements(vm);
-        self.linear.invalidate_mirrors();
+    fn finish_v8<T>(&mut self, _vm: &mut Vm, result: Result<T, JsError>) -> Result<T, JsError> {
         self.invalidate_leases();
-        match (result, flushed) {
-            (Ok(value), Ok(())) => Ok(value),
-            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
-        }
+        result
     }
 
     /// Reads a host property without leasing; used for runtime keys.
@@ -644,8 +595,6 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         let result = self.backend.get_prop(vm, slot, recv, key_id);
         let (value, info) = result?;
         if info.ran_js {
-            let _ = self.flush_linear_elements(vm);
-            self.linear.invalidate_mirrors();
             self.invalidate_leases();
         }
         if info.leaseable && !info.ran_js {
@@ -866,8 +815,6 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
                 Ok(keys.keys)
             }
             Err(error) => {
-                let _ = self.flush_linear_elements(vm);
-                self.linear.invalidate_mirrors();
                 self.invalidate_leases();
                 Err(error)
             }
@@ -891,8 +838,6 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         match result {
             Ok(desc) => {
                 if desc.ran_js {
-                    let _ = self.flush_linear_elements(vm);
-                    self.linear.invalidate_mirrors();
                     self.invalidate_leases();
                 } else {
                     vm.keep_for_job(key);
@@ -906,8 +851,6 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
                 Ok(desc.desc)
             }
             Err(error) => {
-                let _ = self.flush_linear_elements(vm);
-                self.linear.invalidate_mirrors();
                 self.invalidate_leases();
                 Err(error)
             }
