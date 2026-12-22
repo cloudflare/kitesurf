@@ -303,3 +303,31 @@ fn controls_sit_on_the_baseline_of_their_text() {
         assert!((got - want).abs() < 0.05, "{input}: {got}, want {want}");
     }
 }
+
+#[test]
+fn a_changed_appearance_resizes_and_realigns_the_control() {
+    const PAGE: &str = "<!DOCTYPE html><style>body{margin:0;font:16px/20px Ahem}\
+        .plain{appearance:none}</style><div><select id=s><option>text</select>\
+        <input id=c type=checkbox style=\"width:20px;height:20px;margin:5px\">x</div>";
+    let dom = laid_out_with_ahem(PAGE);
+    let fresh = laid_out_with_ahem(
+        &PAGE
+            .replace("<select", "<select class=plain")
+            .replace("<input", "<input class=plain"),
+    );
+    let rects = |dom: &DomHandle| {
+        ["#s", "#c"]
+            .map(|s| dom.test_get_inline_aware_rect(crate::test_support::query_selector_id(dom, s)))
+    };
+    let before = rects(&dom);
+    for selector in ["#s", "#c"] {
+        dom.set_attribute(
+            crate::test_support::query_selector_id(&dom, selector),
+            "class",
+            "plain",
+        );
+    }
+    dom.resolve_layout();
+    assert_ne!(before, rects(&fresh));
+    assert_eq!(rects(&dom), rects(&fresh));
+}
