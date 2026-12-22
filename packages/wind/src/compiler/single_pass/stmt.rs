@@ -249,7 +249,7 @@ impl<'a> SinglePass<'a> {
             global,
         )?;
         if global {
-            self.hoist_lexical(atom, span)?;
+            self.hoist_lexical(atom, kind == 2, span)?;
         }
         let local_reg = (!global).then_some(reg);
         if self.at_p(P::Assign) {

@@ -186,7 +186,6 @@ F test/language/expressions/logical-or/tco-right.js
 F test/language/expressions/tagged-template/tco-call.js
 F test/language/expressions/tagged-template/tco-member.js
 F test/language/expressions/tco-pos.js
-F test/language/global-code/script-decl-lex.js
 F test/language/identifier-resolution/assign-to-global-undefined.js
 F test/language/import/import-defer/deferred-namespace-object/identity.js
 F test/language/import/import-defer/errors/get-other-while-dep-evaluating-async/main.js

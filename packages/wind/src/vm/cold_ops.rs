@@ -456,7 +456,7 @@ fn run_ext(
             let checked = global_declarations::check_script(vm, host, chunk, instr_pc as usize);
             let declared = checked.and_then(|()| {
                 if op == ExtOp::DeclareGlobalLex {
-                    direct_eval::declare_global_lexical(vm, atom);
+                    direct_eval::declare_global_lexical(vm, atom, args.arg0 == 1);
                     return Ok(());
                 }
                 direct_eval::declare_global_var(vm, host, atom, args.arg0 == 1)

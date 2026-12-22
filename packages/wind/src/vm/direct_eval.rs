@@ -103,11 +103,23 @@ pub(super) fn already_declared(vm: &Vm, atom: Atom) -> JsError {
         format!("Identifier '{name}' has already been declared"),
     )
 }
+/// Whether `atom` is a global `const` that has its value. The write that gives it one looks like
+/// any other, so only the ones after it can be told to be wrong.
+pub(super) fn is_constant_global(vm: &Vm, atom: Atom) -> bool {
+    let marker = vm.global_binding(lexical_marker(atom));
+    marker.is_some_and(|marker| marker.value == Value::TRUE)
+        && vm
+            .global_binding(atom)
+            .is_some_and(|binding| binding.defined)
+}
+
 /// Creates a global lexical binding. `global_declarations::check` has found no conflict.
-pub(crate) fn declare_global_lexical(vm: &mut Vm, atom: Atom) {
+/// The marker of a `const` is true, for scripts that were compiled without seeing it.
+pub(crate) fn declare_global_lexical(vm: &mut Vm, atom: Atom, constant: bool) {
     let marker = lexical_marker(atom);
     if vm.global_binding(marker).is_none() {
-        vm.declare_global(marker, Value::UNDEFINED, true);
+        let constant = if constant { Value::TRUE } else { Value::FALSE };
+        vm.declare_global(marker, constant, true);
     }
     if !vm.global_binding(atom).is_some_and(|b| b.defined) {
         vm.declare_global(atom, Value::EMPTY, false);
@@ -157,6 +169,9 @@ pub(crate) fn declare_global_var(
 }
 #[rustfmt::skip]
 pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom, value: Value, strict: bool) -> Result<bool, JsError> {
+    if is_constant_global(vm, atom) {
+        return Err(JsError::new(ErrorKind::TypeError, "Assignment to constant variable."));
+    }
     if is_lexical_global(vm, atom) { vm.declare_global(atom, value, true); return Ok(true); }
     if vm.is_hidden_global_atom(atom) && vm.hidden_globals_allowed() {
         vm.declare_hidden(atom, value);
