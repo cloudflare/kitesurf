@@ -453,9 +453,7 @@ fn view_elsewhere(vm: &mut Vm, aux: u32, shape: ShapeId, atom: Atom, id: ObjectI
         let length = (current == shape).then(|| typed_length(vm, id));
         return length.flatten().unwrap_or(Value::EMPTY);
     }
-    let by_name = (kind == IcKind::Dictionary as u32 && current == ShapeId::DICT)
-        || (kind == IcKind::Megamorphic as u32 && aux >> 8 != 0);
-    if by_name {
+    if kind == IcKind::Megamorphic as u32 && aux >> 8 != 0 {
         proto_cache::find_by_name(vm, id, atom)
     } else {
         Value::EMPTY
@@ -554,11 +552,14 @@ pub(crate) fn fast_get_other(
         if kind == IcKind::Polymorphic as u32 {
             return view_pic_get(view, vm, cache, id);
         }
-        if kind == IcKind::Dictionary as u32 {
-            return answer(view_dictionary(vm, view, cache, id));
-        }
         let (shape, atom) = (cache.shape, cache.atom);
-        return answer(view_elsewhere(vm, cache.aux, shape, atom, id));
+        return match kind {
+            k if k == IcKind::Dictionary as u32 => answer(view_dictionary(vm, view, cache, id)),
+            k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
+                answer(view_elsewhere(vm, cache.aux, shape, atom, id))
+            }
+            _ => None,
+        };
     }
     let id = obj.as_string()?;
     if kind == IcKind::StringLength as u32 || kind == IcKind::ArrayLength as u32 {
