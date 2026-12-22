@@ -2039,6 +2039,8 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
     let choices = &mut ctx.text.font_choices;
     choices.sync(fonts);
     let shaper = &mut ctx.text.shaper;
+    let lang = markup5ever::LocalName::from("lang");
+    let mut language_cache = None;
     let (mut carried, mut next_language) = (None, None);
     for ri in 0..s.raw.len() {
         match s.raw[ri] {
@@ -2050,7 +2052,9 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     None
                 };
                 let style = fallback.as_ref().unwrap_or_else(|| boxes.style_by_id(text.style_id));
-                let language = next_language.take().unwrap_or_else(|| node_language(doc, text.node_id));
+                let language = next_language
+                    .take()
+                    .unwrap_or_else(|| find_language(doc, text.node_id, &lang, &mut language_cache));
                 let ja_zh_locale = lang_is_ja_zh_text(language);
                 let cfg = LineBreakConfig {
                     word_break: style.word_break,
@@ -2061,7 +2065,10 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                 };
                 let boundary_break = boundary_break_after(&s.raw, ri, &s.collapsed_buf, cfg);
                 let next = if boundary_break { None } else { joinable_text(boxes, s, ri) };
-                let next = next.map(|next| (next, node_language(doc, next.node_id)));
+                let next = next.map(|next| {
+                    let language = find_language(doc, next.node_id, &lang, &mut language_cache);
+                    (next, language)
+                });
                 next_language = next.map(|(_, language)| language);
                 carried = shape_text(text, style, boxes, fonts, choices, shaper, s, advance_only, available, ja_zh_locale, language, boundary_break, carried, next);
             }
@@ -2123,18 +2130,39 @@ pub(crate) fn node_language(
     doc: Option<&wave_dom::Document>,
     node_id: Option<NodeId>,
 ) -> Option<&str> {
-    let (Some(doc), Some(mut node)) = (doc, node_id) else { return None };
-    let lang = markup5ever::LocalName::from("lang");
-    loop {
-        if let Some(value) = doc.attr(node, &lang) {
+    find_language(doc, node_id, &markup5ever::LocalName::from("lang"), &mut None)
+}
+/// The language of `node_id`. `cache` holds the last element asked about and its answer.
+fn find_language<'a>(
+    doc: Option<&'a wave_dom::Document>,
+    node_id: Option<NodeId>,
+    lang: &markup5ever::LocalName,
+    cache: &mut Option<(NodeId, Option<&'a str>)>,
+) -> Option<&'a str> {
+    let (Some(doc), Some(node)) = (doc, node_id) else { return None };
+    let start = if doc.element(node).is_some() {
+        node
+    } else {
+        flat_parent(doc, node)?
+    };
+    if let Some((last, answer)) = *cache {
+        if last == start {
+            return answer;
+        }
+    }
+    let mut node = start;
+    let answer = loop {
+        if let Some(value) = doc.attr(node, lang) {
             let trimmed = value.trim();
-            return (!trimmed.is_empty()).then_some(trimmed);
+            break (!trimmed.is_empty()).then_some(trimmed);
         }
         match flat_parent(doc, node) {
             Some(parent) => node = parent,
-            None => return None,
+            None => break None,
         }
-    }
+    };
+    *cache = Some((start, answer));
+    answer
 }
 fn lang_is_ja_zh_text(language: Option<&str>) -> bool {
     language.is_some_and(|lang| {
