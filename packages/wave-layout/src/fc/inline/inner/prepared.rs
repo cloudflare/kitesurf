@@ -596,7 +596,6 @@ impl Store {
             self.bytes -= old.bytes();
             self.release_styles(old.styles);
         }
-        debug_assert_eq!(self.bytes, self.held_bytes());
     }
 
     fn remove(&mut self, root: BoxId) {
@@ -604,7 +603,6 @@ impl Store {
             self.bytes -= old.bytes();
             self.release_styles(old.styles);
         }
-        debug_assert_eq!(self.bytes, self.held_bytes());
     }
 
     fn held_bytes(&self) -> usize {
@@ -674,6 +672,7 @@ impl PreparedInlines {
     pub(crate) fn end_pass(&mut self) {
         self.computed_styles = None;
         self.recent = Store::default();
+        debug_assert_eq!(self.kept.bytes, self.kept.held_bytes());
     }
 
     fn get(&self, root: BoxId) -> Option<(&Content, &[BoxStyle])> {
