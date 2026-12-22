@@ -316,6 +316,9 @@ pub struct Heap {
     /// One that was written to since then is still old, but also in `written`.
     pub(crate) marks: bits::BitSet,
     pub(crate) written: Vec<ObjectId>,
+    /// How many objects the running collection has made old. A full one marks all of them again,
+    /// so the marks alone would not tell how many of the young ones survived.
+    became_old: i64,
     pub(crate) page_class: Vec<u8>,
     pub(crate) free_heads: [u32; 4],
     pub(crate) bump_next: [u32; 4],
@@ -377,6 +380,7 @@ impl Heap {
             cells: vec![[0u64; 2]; PAGE_GRANULES as usize],
             marks: bits::BitSet::default(),
             written: Vec::new(),
+            became_old: 0,
             page_class: vec![PAGE_RESERVED],
             free_heads: [0; 4],
             bump_next: [0; 4],
@@ -451,13 +455,32 @@ impl Heap {
         self.pace.wants_full()
     }
 
-    pub(crate) fn finish_collection(&mut self, full: bool, bytes_before: usize) {
+    /// Whether a young collection would have been worth it. This is for a full one, between marking
+    /// and sweeping. Old garbage does not count, however much there is.
+    pub(crate) fn enough_young_died(&self) -> bool {
+        let texts = &self.strings.dynamic;
+        let (mut made, mut kept) = (0, self.became_old);
+        for raw in texts.candidates(false) {
+            made += 1;
+            kept += i64::from(texts.is_clean(raw));
+        }
+        made += self
+            .allocs_since_gc
+            .iter()
+            .copied()
+            .map(i64::from)
+            .sum::<i64>();
+        made > 0 && kept * 2 <= made
+    }
+
+    pub(crate) fn finish_collection(&mut self, full: bool, bytes_before: usize, young_died: bool) {
         self.gc_count += 1;
         self.allocs_since_gc = [0; 4];
         let live = self.live_bytes();
         if full {
             self.trim();
-            self.pace.after_full(live, self.external.bytes());
+            self.pace
+                .after_full(live, self.external.bytes(), young_died);
         } else {
             self.pace.after_young(bytes_before, live);
         }
@@ -519,6 +542,7 @@ impl Heap {
             && cell[1] & u64::from(FLAG_CLEAN) == 0
         {
             cell[1] |= u64::from(FLAG_CLEAN);
+            self.became_old += 1;
         }
     }
 

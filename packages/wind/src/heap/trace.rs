@@ -383,6 +383,7 @@ impl Heap {
             cells,
             marks,
             written,
+            became_old,
             strings,
             symbols,
             bigints,
@@ -452,6 +453,9 @@ impl Heap {
         weak_refs.begin_collection(full, |raw, _| work.weak_refs.push(raw));
         marks.resize(cells.len());
         let objects = core::mem::take(written);
+        // These lost their flag to a write and get it back if they are alive.
+        // None of them is new.
+        *became_old = -(objects.len() as i64);
         if full {
             marks.clear();
             return Vec::new();
