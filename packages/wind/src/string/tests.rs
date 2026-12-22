@@ -248,3 +248,23 @@ fn live_bytes_tracks_payloads_through_flatten_and_sweep() {
     assert_eq!(heap.strings.live_bytes(), 0);
     assert_eq!(heap.live_bytes(), 0);
 }
+
+#[test]
+fn indexing_a_deep_rope_flattens_it_once() {
+    let mut arena = StringArena::new();
+    let mut text = arena.intern_latin1(b"ab");
+    for index in 0..500u32 {
+        text = arena.rope(text, StringId(1 + 97 + index % 26));
+    }
+    assert_eq!(arena.code_unit_for_index(text, 501), Some(97 + 499 % 26));
+    assert!(matches!(
+        arena.get(text).map(|data| &data.kind),
+        Some(StringKind::Rope { .. })
+    ));
+    assert_eq!(arena.code_unit_for_index(text, 0), Some(97));
+    assert!(matches!(
+        arena.get(text).map(|data| &data.kind),
+        Some(StringKind::Ascii(_))
+    ));
+    assert_eq!(arena.code_unit_for_index(text, 502), None);
+}
