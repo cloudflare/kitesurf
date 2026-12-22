@@ -198,6 +198,8 @@ impl TierUpState {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum OpResult {
     Value(Value),
+    /// The loop continues in the top frame, wherever that is: at the handler of an exception,
+    /// or at the start of an accessor.
     Caught,
     Unhandled,
 }

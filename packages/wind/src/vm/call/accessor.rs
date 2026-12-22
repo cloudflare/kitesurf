@@ -1,0 +1,291 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Runs getters and setters in the current interpreter loop. Most of them only read or write
+//! one field, so starting a nested loop for each would take several times as long as its work.
+
+use crate::compiler::bytecode::{ChunkFlags, InlineCache};
+use crate::heap::{FLAG_CTOR, ObjectKind};
+use crate::value::Value;
+
+use super::super::Vm;
+use super::super::call_cold::BOUND_CHUNK_FLAG;
+use super::super::dispatch_cold::ends_safely;
+use super::super::frame::{CallFrame, FRAME_IS_STRICT, MAX_CALL_DEPTH, NO_RESULT};
+use super::super::ic::{cached_getter, cached_setter};
+
+struct Call {
+    function: Value,
+    this: Value,
+    argument: Option<Value>,
+    dest: u16,
+    resume_pc: u32,
+}
+
+/// Pushes the frame of a getter that `cache` promises. False leaves everything as it was, and
+/// the general path takes over. The main loop has no code for this, as any would slow it down.
+pub(crate) fn enter_getter(
+    vm: &mut Vm,
+    cache: InlineCache,
+    object: Value,
+    dest: u8,
+    instr_pc: u32,
+) -> bool {
+    let Some(function) = cached_getter(vm, cache, object) else {
+        return false;
+    };
+    let call = Call {
+        function,
+        this: object,
+        argument: None,
+        dest: u16::from(dest),
+        resume_pc: instr_pc + 1,
+    };
+    enter(vm, call).is_some()
+}
+
+pub(crate) fn enter_setter(
+    vm: &mut Vm,
+    cache: InlineCache,
+    object: Value,
+    value: Value,
+    instr_pc: u32,
+) -> bool {
+    let Some(function) = cached_setter(vm, cache, object) else {
+        return false;
+    };
+    let call = Call {
+        function,
+        this: object,
+        argument: Some(value),
+        dest: NO_RESULT,
+        resume_pc: instr_pc + 1,
+    };
+    enter(vm, call).is_some()
+}
+
+/// `this` is always an object here, so sloppy functions need no conversion. Classes, bound
+/// functions, generators and async functions do more than to run a frame, or throw.
+fn enter(vm: &mut Vm, call: Call) -> Option<()> {
+    const OTHER: u16 = ChunkFlags::GENERATOR | ChunkFlags::ASYNC | BOUND_CHUNK_FLAG;
+    let callee = call.function.as_object()?;
+    if vm.frames.len() >= MAX_CALL_DEPTH {
+        return None;
+    }
+    let (kind, payload, header_flags) = vm.heap.callee_words(callee);
+    if kind != ObjectKind::Closure || header_flags & FLAG_CTOR != 0 {
+        return None;
+    }
+    let closure = vm.heap.closures.get_raw(payload)?;
+    let chunk = closure.chunk?;
+    let entry = vm.chunks.get_mut(chunk)?;
+    let checked = entry.checked;
+    let body = entry.as_resident_mut()?;
+    let flags = body.flags.0;
+    if flags & OTHER != 0 || !(checked || ends_safely(body)) {
+        return None;
+    }
+    let size = usize::from(body.max_regs).max(2);
+    body.flags.0 |= ChunkFlags::HAS_RUN;
+    entry.checked = true;
+    entry.active_frames = entry.active_frames.saturating_add(1);
+    // A call may reuse the registers after its arguments, but in the middle of an expression
+    // any of them can hold a value that is still needed.
+    let base = vm.regs.len();
+    vm.regs.resize(base + size, Value::UNDEFINED);
+    vm.regs[base] = call.this;
+    if let Some(argument) = call.argument {
+        vm.regs[base + 1] = argument;
+    }
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = call.resume_pc;
+    }
+    let strict = flags & ChunkFlags::STRICT != 0;
+    vm.frames.push(CallFrame {
+        chunk,
+        closure: callee,
+        pc: 0,
+        reg_base: base as u32,
+        ret_dst: call.dest,
+        argc: u16::from(call.argument.is_some()),
+        flags: if strict { FRAME_IS_STRICT } else { 0 },
+        cold_idx: u16::MAX,
+    });
+    vm.active_frames = vm.active_frames.saturating_add(1);
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Engine;
+    use crate::counters::{Event, total};
+
+    fn check(source: &str) {
+        let source = format!("(() => {{ {source} }})()");
+        let result = crate::eval_fresh(&source).unwrap_or_else(|error| error.to_string());
+        assert_eq!(result, "true", "{source}");
+    }
+
+    /// The caches fill during `f(3)`. After that, only the script that calls `f(50)` may start
+    /// a loop of its own.
+    fn check_single_loop(setup: &str, expected: &str) {
+        let mut engine = Engine::new().expect("engine");
+        engine.eval_script(setup).expect(setup);
+        engine.eval_script("f(3)").expect(setup);
+        let before = total(Event::NestedRun);
+        assert_eq!(engine.eval_script("f(50)").expect(setup), expected);
+        assert_eq!(total(Event::NestedRun) - before, 1, "{setup}");
+    }
+
+    #[test]
+    fn accessors_run_in_the_same_loop() {
+        check_single_loop(
+            "class A { constructor() { this.v = 0 } get x() { return this.v } set x(v) { this.v = v } }
+             class B extends A {} class C extends B {} const all = [new A, new C];
+             function f(n) { let s = 0; for (let i = 0; i < n; i++) for (let j = 0; j < 2; j++) {
+                 const o = all[j]; o.x = i; o.x += 1; o.x++; s += o.x } return s }",
+            "2650",
+        );
+        check_single_loop(
+            "const own = { v: 0, get x() { return this.v }, set x(v) { this.v = v } };
+             class S { static get x() { return 2 } } class T extends S {}
+             function f(n) { let s = 0; for (let i = 0; i < n; i++) {
+                 own.x = i; s += own.x + S.x + T.x } return s }",
+            "1425",
+        );
+        check_single_loop(
+            "class P { get id() { return this.own } set id(v) { this.own = v } } const all = [];
+             for (let i = 0; i < 12; i++) { const o = new P; for (let j = 0; j < i; j++) o['k' + i + '_' + j] = j;
+                 o.own = i; all.push(o) }
+             function f(n) { let s = 0; for (let i = 0; i < n; i++) for (let j = 0; j < 12; j++) {
+                 const o = all[j]; s += o.id; o.id = j } return s }",
+            "3300",
+        );
+    }
+
+    #[test]
+    fn registers_of_the_caller_survive() {
+        for source in [
+            "class A { constructor(v) { this.v = v } get x() { const a = 1, b = 2, c = 3, d = 4; return this.v + a + b + c + d - 10 } }
+                const f = (a, b, c) => [a.x, a.x * b.x + c.x, Math.max(a.x, b.x, c.x), `${a.x}${b.x}`].join('|');
+                const t = [new A(2), new A(3), new A(4)]; let r; for (let i = 0; i < 4; i++) r = f(...t); return r === '2|10|4|23'",
+            "class N { constructor(n) { this.n = n } get next() { return this.n } } const end = new N(null), start = new N(new N(new N(end)));
+                const last = () => { let o = start; o = o.next; o = o.next; o = o.next; return o }; last(); return last() === end && last() === end",
+            "class A { set x(v) { this.v = v; return 99 } } const f = (o, v) => { const before = 'kept', r = (o.x = v); return [before, r, o.v].join() };
+                const o = new A; let r; for (let i = 0; i < 4; i++) r = f(o, i); return r === 'kept,3,3'",
+            "class A { get f() { let v = this.v; const add = () => ++v; add(); return add } } const a = new A; a.v = 1; const read = () => a.f;
+                read(); read(); const one = read(), two = read(); return one() === 3 && one() === 4 && two() === 3",
+            "const locals = Array.from({ length: 300 }, (_, i) => 'v' + i + ' = ' + i).join();
+                const f = eval('(o) => { let ' + locals + '; o.x = v299; const r = o.x + v1; return [r, v0, v255, v299].join() }');
+                const o = Object.create({ get x() { return this.v }, set x(v) { this.v = v } }); f(o); f(o); return f(o) === '300,0,255,299'",
+            "class A { get count() { return arguments.length } set count(v) { this.seen = [arguments.length, arguments[0], v].join() } }
+                const a = new A, f = () => { a.count = 7; return a.count }; f(); f(); return f() === 0 && a.seen === '1,7,7'",
+        ] {
+            check(source);
+        }
+    }
+
+    #[test]
+    fn accessors_work_in_every_kind_of_caller() {
+        for source in [
+            "class A { get x() { return this.v } } const a = new A; const g = function* () { for (let i = 0; i < 4; i++) { a.v = i; yield a.x + a.x } };
+                return [...g()].join() === '0,2,4,6'",
+            "class A { constructor() { this.v = 1 } get x() { return this.v } set x(v) { this.v = v } }
+                class B extends A { constructor(o) { const early = o.x; super(); this.x = early + this.x } }
+                const a = new A; let b; for (let i = 0; i < 4; i++) b = new B(a); return b.v === 2",
+            "class A { get x() { return this.v } } const a = new A; a.v = 2; const read = () => [1, 2, 3].map((n) => n * a.x).join(); read(); return read() === '2,4,6'",
+            "class A { get depth() { return this.parent ? this.parent.depth + 1 : 0 } } let a = new A; for (let i = 0; i < 100; i++) { a.depth; const b = new A; b.parent = a; a = b }
+                return a.depth === 100 && a.depth === 100",
+            "class A { get x() { try { return 1 } finally { this.done = (this.done ?? 0) + 1 } } } const a = new A, read = () => a.x; read(); read();
+                return read() === 1 && a.done === 3",
+        ] {
+            check(source);
+        }
+    }
+
+    #[test]
+    fn errors_reach_the_right_handler() {
+        for source in [
+            "class A { get x() { if (this.bad) throw this; return 1 } set x(v) { if (v) throw this } } const a = new A, seen = [];
+                const read = () => { try { return a.x } catch (e) { return e === a } finally { seen.push('f') } };
+                const write = (v) => { try { a.x = v; return 'stored' } catch (e) { return e === a } };
+                read(); read(); write(0); write(0); a.bad = true; seen.push(read(), read(), write(1), write(1), write(0)); a.bad = false;
+                return seen.join() === 'f,f,f,f,true,true,true,true,stored' && read() === 1",
+            "class A { get x() { return this.next ? this.next.x : this.end() } } const a = new A, b = new A; a.next = b; b.end = () => 1;
+                const read = () => a.x; read(); read(); b.end = () => { throw new RangeError('deep') };
+                try { read() } catch (e) { return e instanceof RangeError && e.message === 'deep' }",
+            "class A { get x() { return this.deep-- > 0 ? this.x : 1 } set y(v) { if (this.deep-- > 0) this.y = v } } const a = new A, seen = [];
+                const read = () => a.x, write = () => { a.y = 1 }; for (const f of [read, write, read, write]) { a.deep = 3; f() } a.deep = Infinity;
+                for (const f of [read, write]) try { f() } catch (e) { seen.push(e.name) } return seen.join() === 'RangeError,RangeError'",
+            "'use strict'; class A { get x() { return 1 } set y(v) {} } const a = new A; const f = () => { try { a.x = 1 } catch (e) { return e.name } };
+                f(); f(); return f() === 'TypeError' && a.x === 1 && a.y === undefined && a.y === undefined",
+            "const a = Object.create({ get x() { return 1 }, set y(v) {} }); const f = () => { a.x = 1; a.y = 2; return [a.x, a.y].join() }; f(); f();
+                return f() === '1,' && Object.keys(a).length === 0",
+        ] {
+            check(source);
+        }
+    }
+
+    #[test]
+    fn unusual_functions_keep_their_own_path() {
+        for source in [
+            "const with_ = (get) => Object.defineProperty({ v: 5 }, 'x', { get, configurable: true });
+                const read = (get) => { const o = Object.create(with_(get)), f = eval('(o) => o.x'); const show = () => { try { return f(o) } catch (e) { return e.name } }; show(); show(); return show() };
+                return [read(class {}), read(function () { return this.v }.bind({ v: 6 })), read(function* () { yield this.v }).next().value,
+                    read(async function () {}) instanceof Promise, read(() => 7), read(new Proxy(function () { return this.v }, {})), typeof read(Date.now) === 'number',
+                    read(undefined)].join() === 'TypeError,6,5,true,7,5,true,'",
+            "const write = (set) => { const o = Object.create(Object.defineProperty({}, 'x', { set })), f = eval('(o, v) => { o.x = v }');
+                    const show = (v) => { try { f(o, v); return o.v } catch (e) { return e.name } }; show(1); show(2); return show(3) };
+                const other = {}; return [write(class {}), write(function (v) { this.v = v }.bind(other)), other.v,
+                    write(new Proxy(function (v) { this.v = v }, {}))].join() === 'TypeError,,3,3'",
+            "const m = new Map([[1, 2]]), size = () => m.size; size(); size(); m.set(3, 4); const t = new Uint16Array(3), bytes = () => t.byteLength;
+                bytes(); bytes(); return size() === 2 && bytes() === 6 && Object.create(Map.prototype) instanceof Map",
+            "const o = {}, p = { tag: 1 }, set = (v) => { o.__proto__ = v }; set({}); set({}); set(p); return Object.getPrototypeOf(o) === p && o.tag === 1",
+        ] {
+            check(source);
+        }
+    }
+
+    #[test]
+    fn primitives_reach_accessors_as_before() {
+        check(
+            "const kinds = []; for (const C of [String, Number, Boolean, Symbol, BigInt]) {
+                 Object.defineProperty(C.prototype, 'strict', { get() { 'use strict'; return typeof this } });
+                 Object.defineProperty(C.prototype, 'sloppy', { get() { return typeof this } }) }
+             const read = (v) => v.strict + v.sloppy; const all = ['a', 1, true, Symbol(), 1n];
+             for (let i = 0; i < 3; i++) kinds.push(all.map(read).join());
+             return kinds.every((k) => k === 'stringobject,numberobject,booleanobject,symbolobject,bigintobject')",
+        );
+    }
+
+    #[test]
+    fn methods_and_super_reach_accessors_as_before() {
+        for source in [
+            "let runs = 0; class A { get m() { runs++; return this.f } } const a = new A; a.f = function (n) { return this === a && n + 1 };
+                const call = () => a.m(1); call(); call(); return call() === 2 && runs === 3",
+            "class A { get x() { return this.v } set x(v) { this.v = v } } class B extends A { get x() { return super.x + 1 } set x(v) { super.x = v * 2 } }
+                const b = new B; const f = (n) => { b.x = n; return b.x }; f(1); f(2); return f(3) === 7 && b.v === 6",
+            "let runs = 0; class A { get x() { runs++; return this.v } set x(v) { runs++; this.v = v } } const a = new A;
+                const f = () => { a.x = null; a.x ??= 1; a.x &&= a.x + 1; const { x } = a; return a?.x + x + a.x-- }; f(); f(); runs = 0;
+                return f() === 6 && a.v === 1 && runs === 10",
+        ] {
+            check(source);
+        }
+    }
+
+    /// In a function with more than 256 names, an assignment and a literal share one cache. A
+    /// class field has its own, but the setter it hides is the one of its parent.
+    #[test]
+    fn definitions_never_call_a_setter() {
+        for source in [
+            "let calls = 0; Object.defineProperty(Object.prototype, 'x', { set(v) { calls++ } });
+                const names = Array.from({ length: 300 }, (_, i) => 'o.q' + i).join(';');
+                const f = eval('(o) => { o.x = 1; ' + names + '; return { x: 2 } }'); f({}); f({}); const made = f({});
+                return calls === 3 && made.x === 2 && Object.hasOwn(made, 'x')",
+            "let calls = 0; class A { set x(v) { calls++ } } class B extends A { x = 1 } new B; new B; const b = new B; return calls === 0 && b.x === 1",
+        ] {
+            check(source);
+        }
+    }
+}

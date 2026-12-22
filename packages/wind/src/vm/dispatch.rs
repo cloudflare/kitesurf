@@ -520,8 +520,7 @@ impl Vm {
                         pin.set_reg(reg_base + usize::from(a), value);
                         continue;
                     }
-                    let result =
-                        super::ic::get_prop_ic(self, host, chunk_id, usize::from(c), obj, ipc);
+                    let result = super::ic::read_prop_ic(self, host, chunk_id, word, obj, ipc);
                     apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }
                 Opcode::SetPropIc | Opcode::DefinePropIc => {
