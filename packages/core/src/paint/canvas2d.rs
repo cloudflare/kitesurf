@@ -43,6 +43,10 @@ pub const MAX_CANVAS_DIM: u32 = 4096;
 
 const FLATTEN_OP_BUDGET: u32 = 50_000;
 
+/// A raster with this many commands behind it replaces them, so that a canvas that is drawn on and
+/// read in turns does not paint its whole history each time.
+const RASTER_FLATTEN_OPS: u32 = 256;
+
 const MAX_ARC_RADIUS: f64 = 1e7;
 
 /// Largest drop-shadow standard deviation kept for the filter, bounded so
@@ -550,6 +554,9 @@ impl CanvasSurface {
         }
         let p = Arc::new(self.render_pixmap());
         self.raster_cache = Some(p.clone());
+        if self.op_count > RASTER_FLATTEN_OPS {
+            self.flatten_onto(p.clone());
+        }
         p
     }
 
@@ -565,6 +572,11 @@ impl CanvasSurface {
             return;
         }
         let pixmap = Arc::new(self.render_pixmap());
+        self.flatten_onto(pixmap);
+    }
+
+    /// Replaces all commands by one that copies `pixmap`, their result.
+    fn flatten_onto(&mut self, pixmap: Arc<Pixmap>) {
         for _ in 0..self.clips.len() {
             self.rctx.pop_clip();
         }
@@ -3420,6 +3432,38 @@ mod encode_png_tests {
         unpremultiply_into(&mut out, &src);
         let want: Vec<u8> = src.iter().flat_map(|p| unpremultiply(*p)).collect();
         assert_eq!(out, want);
+    }
+
+    #[test]
+    fn reading_between_draws_keeps_the_pixels_and_bounds_the_history() {
+        let setup = r#"[{"o":"resize","a":[40,30]},{"o":"save"},{"o":"beginPath"},{"o":"rect","a":[2,2,30,24]},{"o":"clip"}]"#;
+        let step = |i: u32| {
+            format!(
+                r#"[{{"o":"fillStyle","g":{{"k":"color","c":"rgba({},{},90,0.3)"}}}},{{"o":"fillRect","a":[{}.5,{}.25,9,7]}},{{"o":"clearRect","a":[{},4,1,2]}}]"#,
+                i * 7 % 256,
+                i * 13 % 256,
+                i % 33,
+                i % 21,
+                i % 29,
+            )
+        };
+        let (mut read, mut unread) = (CanvasRegistry::default(), CanvasRegistry::default());
+        read.apply_ops(1, setup, &mut no_images);
+        unread.apply_ops(1, setup, &mut no_images);
+        for i in 0..400 {
+            read.apply_ops(1, &step(i), &mut no_images);
+            unread.apply_ops(1, &step(i), &mut no_images);
+            read.get_image_data(1, 0, 0, 1, 1);
+        }
+        assert!(read.surfaces[&1].op_count <= RASTER_FLATTEN_OPS + 2);
+        assert_eq!(unread.surfaces[&1].op_count, 800);
+        let want = unread.get_image_data(1, 0, 0, 40, 30);
+        assert!(want
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] > 0 && p[3] < 255));
+        assert_eq!(read.get_image_data(1, 0, 0, 40, 30), want);
     }
 
     #[test]
