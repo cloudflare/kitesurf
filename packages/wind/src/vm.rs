@@ -7,6 +7,7 @@
 mod call;
 mod call_cold;
 pub(crate) use call::fast_prototype;
+pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;
 pub(crate) use call_cold::context_new_target;
 pub(crate) use call_cold::mark_new_target_prototype_read;

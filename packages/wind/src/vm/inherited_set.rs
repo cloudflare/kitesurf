@@ -125,7 +125,7 @@ pub(super) fn set_on_proto(
             if let Some(dict) = vm.heap.dicts.get_raw(header.aux)
                 && let Some(entry) = dict.get(atom).copied()
             {
-                return invoke_proto_setter(vm, host, entry, recv, value, strict);
+                return invoke_proto_setter(vm, host, entry, atom, recv, value, strict);
             }
         } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
             if !slot.flags.is_writable() {
@@ -146,11 +146,15 @@ fn invoke_proto_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     entry: DictEntry,
+    atom: Atom,
     recv: Value,
     value: Value,
     strict: bool,
 ) -> Result<Inherited, JsError> {
     if entry.flags.is_accessor() {
+        if crate::builtins::function_legacy::restricted_set_ignored(vm, recv, atom, entry.setter) {
+            return Ok(Inherited::Handled);
+        }
         if is_callable(vm, entry.setter) {
             vm.call_value(entry.setter, recv, &[value], host)?;
             return Ok(Inherited::Handled);

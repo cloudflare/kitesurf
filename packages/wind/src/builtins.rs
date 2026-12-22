@@ -20,6 +20,7 @@ pub mod date_math;
 pub mod disposable;
 pub mod error;
 pub mod function;
+pub(crate) mod function_legacy;
 pub mod generator;
 pub mod install;
 pub mod intl;

@@ -117,6 +117,34 @@ fn strict_thrower(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>) -> Result<Value, J
     Ok(value)
 }
 
+/// Builds an unmapped arguments object from the frame's current registers.
+pub(crate) fn for_legacy_frame(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    frame: CallFrame,
+) -> Result<Value, JsError> {
+    let argc = usize::from(frame.argc);
+    let start = (frame.reg_base as usize).saturating_add(1);
+    let end = start.saturating_add(argc).min(vm.regs.len());
+    let mut values: Vec<Value> = vm.regs.get(start..end).unwrap_or(&[]).to_vec();
+    let param_count = vm
+        .chunks
+        .get(frame.chunk)
+        .and_then(|entry| entry.as_resident())
+        .map_or(0, |body| usize::from(body.param_count));
+    // Locals may have overwritten the arguments that have no parameter.
+    for value in values.iter_mut().skip(param_count) {
+        *value = Value::UNDEFINED;
+    }
+    let root = vm.enter_roots();
+    for &value in &values {
+        vm.root_temp(value);
+    }
+    let result = build(vm, host, frame, values, Vec::new());
+    vm.exit_roots(root);
+    result
+}
+
 /// Builds the arguments object for the frame at `base`; `payload` is `CreateArguments`' word.
 pub(crate) fn create(
     vm: &mut Vm,
@@ -161,6 +189,20 @@ pub(crate) fn create(
             mapping = slots;
         }
     }
+    let result = build(vm, host, frame, values, mapping);
+    vm.exit_roots(root);
+    result
+}
+
+/// Builds the arguments object from rooted register values and parameter mappings.
+fn build(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    frame: CallFrame,
+    values: Vec<Value>,
+    mapping: Vec<Option<UpvalId>>,
+) -> Result<Value, JsError> {
+    let argc = usize::from(frame.argc);
     let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
     let array_iter = vm
         .intrinsics
@@ -187,7 +229,6 @@ pub(crate) fn create(
             (iter_atom, array_iter),
         ];
         let id = object_with(vm, SlabClass::Class2, header, hidden, properties);
-        vm.exit_roots(root);
         return Ok(Value::from_object(id));
     }
     let mut dict = DictObject::new();
@@ -207,7 +248,6 @@ pub(crate) fn create(
         header.payload = u64::from(vm.heap.alloc_arguments(ArgumentsData { map: mapping }));
     }
     let id = vm.rooted_alloc_object(SlabClass::Class3, header);
-    vm.exit_roots(root);
     Ok(Value::from_object(id))
 }
 

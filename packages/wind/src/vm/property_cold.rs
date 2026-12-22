@@ -348,6 +348,16 @@ fn get_dict_property(
     };
     if entry.flags.is_accessor() {
         let getter = entry.value;
+        if let Some(value) = crate::builtins::function_legacy::restricted_get(
+            vm,
+            host,
+            recv,
+            atom,
+            getter,
+            entry.setter,
+        )? {
+            return Ok(Some(value));
+        }
         if is_callable(vm, getter) {
             let value = vm.call_value(getter, recv, &[], host)?;
             return Ok(Some(value));

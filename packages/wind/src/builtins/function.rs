@@ -581,28 +581,15 @@ fn function_proto_noop(
 }
 
 fn throw_restricted_property(
-    vm: &mut Vm,
+    _vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
-    this: Value,
+    _this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    let poison = match this.as_object() {
-        Some(id) => {
-            let header = vm.heap.header(id);
-            header.kind != ObjectKind::Closure
-                || closure_is_bound(vm, this)
-                || closure_is_strict(vm, this)
-        }
-        None => true,
-    };
-    if poison {
-        Err(err(
-            ErrorKind::TypeError,
-            "restricted function property access",
-        ))
-    } else {
-        Ok(Value::UNDEFINED)
-    }
+    Err(err(
+        ErrorKind::TypeError,
+        "restricted function property access",
+    ))
 }
 
 /// Installs the `Function` constructor, prototype methods, and `hasInstance`.

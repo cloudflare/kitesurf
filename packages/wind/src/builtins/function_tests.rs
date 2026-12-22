@@ -122,7 +122,7 @@ fn function_prototype_is_callable_with_restricted_accessors() {
         eval("Object.prototype.toString.call(Function.prototype)"),
         "[object Function]"
     );
-    assert_eq!(eval("var f = function () {}; f.caller"), "undefined");
+    assert_eq!(eval("var f = function () {}; f.caller"), "null");
     assert_eq!(
         eval(
             "var r = 'none'; try { (function () { 'use strict'; return Function.prototype.caller; })(); } catch (e) { r = e.name; } r"
@@ -134,6 +134,61 @@ fn function_prototype_is_callable_with_restricted_accessors() {
             "var d = Object.getOwnPropertyDescriptor(Function.prototype, 'caller'); d.get === d.set && !d.enumerable && d.configurable"
         ),
         "true"
+    );
+}
+
+#[test]
+fn sloppy_function_caller_and_arguments_match_v8() {
+    assert_eq!(
+        eval("function g(){ return g.caller } function h(){ return g() } h() === h"),
+        "true"
+    );
+    assert_eq!(
+        eval("function g(){ return g.caller } g.caller === null"),
+        "true"
+    );
+    assert_eq!(
+        eval(
+            "function g(){ return g.caller }
+             (function s(){ 'use strict'; return g() })() === null"
+        ),
+        "true"
+    );
+    assert_eq!(
+        eval(
+            "function g(){ return g.caller }
+             function h2(){ return eval('g()') }
+             h2() === h2"
+        ),
+        "true"
+    );
+    assert_eq!(
+        eval(
+            "function a(x){ return [a.arguments.length, a.arguments[0], a.arguments[1], a.arguments.callee === a].join() } a(1,2,3)"
+        ),
+        "3,1,,true"
+    );
+    assert_eq!(eval("function a(){} a.arguments === null"), "true");
+    assert_eq!(
+        eval("function r(n){ return n ? r(n-1) : r.arguments[0] } r(2)"),
+        "0"
+    );
+    let restricted = eval(
+        "function t(f){ try { f.caller; return 'no' } catch(e) { return e.name } }
+         function u(f){ try { f.arguments; return 'no' } catch(e) { return e.name } }
+         var fs = [()=>{}, ({m(){}}).m, function*(){}, async function(){}, class{}, function(){'use strict'}];
+         fs.map(t).concat(fs.map(u)).join()",
+    );
+    assert_eq!(
+        restricted,
+        "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,\
+         TypeError,TypeError,TypeError,TypeError,TypeError,TypeError"
+    );
+    assert_eq!(
+        eval(
+            "function w(){} w.caller = 1; w.arguments = 2; [w.caller === null, w.arguments === null].join()"
+        ),
+        "true,true"
     );
 }
 
