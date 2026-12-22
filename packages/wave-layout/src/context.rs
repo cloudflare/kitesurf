@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+mod float_index;
+
+use self::float_index::{FloatIndex, block_end};
 use crate::{BoxId, FragmentId};
 use crate::geometry::{
     Direction, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize,
@@ -69,7 +72,7 @@ pub struct FloatExclusion {
 /// Float shelf tracker threaded down and returned up through layout.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExclusionSpace {
-    floats: Vec<FloatExclusion>,
+    floats: FloatIndex,
     /// Floats from this index on sit in blocks whose top margins can still collapse and move them.
     open_from: usize,
     /// The collapsed margin the positions of those floats already count.
@@ -99,7 +102,7 @@ pub struct ExclusionSnapshot {
 impl Default for ExclusionSpace {
     fn default() -> Self {
         Self {
-            floats: Vec::new(),
+            floats: FloatIndex::default(),
             open_from: 0,
             open_margin: 0.0,
             max_block_start: f32::NEG_INFINITY,
@@ -117,12 +120,12 @@ impl ExclusionSpace {
     }
     /// Return whether no floats have been added.
     pub fn is_empty(&self) -> bool {
-        self.floats.is_empty()
+        self.floats.len() == 0
     }
     /// Whether every float ends at or above `offset` and stays there, so that none of them can
     /// touch a box that starts at `offset`.
     pub fn ends_above(&self, offset: f32) -> bool {
-        self.floats.is_empty()
+        self.is_empty()
             || (self.open_from == self.floats.len() && self.max_float_block_end() <= offset)
     }
     /// Return the number of tracked floats.
@@ -207,8 +210,8 @@ impl ExclusionSpace {
     /// The nearest block end of a float below `offset`.
     pub fn next_float_end(&self, offset: f32) -> Option<f32> {
         self.floats
-            .iter()
-            .map(|exclusion| exclusion.rect.origin.block + exclusion.rect.size.block)
+            .candidates(offset, f32::INFINITY)
+            .map(block_end)
             .filter(|&end| end > offset)
             .reduce(f32::min)
     }
@@ -219,9 +222,7 @@ impl ExclusionSpace {
     /// Move the open floats to where they sit if their block's top margin sums to `margin`.
     pub fn move_open_floats(&mut self, margin: f32) {
         let delta = margin - self.open_margin;
-        for exclusion in &mut self.floats[self.open_from..] {
-            exclusion.rect.origin.block += delta;
-        }
+        self.floats.shift(self.open_from, delta);
         self.open_max_block_start += delta;
         self.max_block_start = self.closed_max_block_start.max(self.open_max_block_start);
         self.open_margin = margin;
@@ -239,7 +240,7 @@ impl ExclusionSpace {
             Some(axis) => (axis - container, axis),
             None => (0.0f32, container),
         };
-        for exclusion in &self.floats {
+        for exclusion in self.floats.candidates(block_start, band_end) {
             if !overlaps_band(exclusion, block_start, band_end) {
                 continue;
             }
@@ -301,16 +302,13 @@ impl ExclusionSpace {
         limit: usize,
     ) -> f32 {
         let (clear_left, clear_right) = self.unmirror_sides(clear_left, clear_right);
+        let [left_end, right_end] = self.floats.ends_before(limit);
         let mut result = current_block;
-        for exclusion in &self.floats[..limit.min(self.floats.len())] {
-            let cleared = match exclusion.side {
-                FloatBandSide::Left => clear_left,
-                FloatBandSide::Right => clear_right,
-            };
-            if cleared {
-                let end = exclusion.rect.origin.block + exclusion.rect.size.block;
-                result = result.max(end);
-            }
+        if clear_left {
+            result = result.max(left_end);
+        }
+        if clear_right {
+            result = result.max(right_end);
         }
         result
     }
@@ -323,7 +321,7 @@ impl ExclusionSpace {
     ) -> bool {
         let (clear_left, clear_right) = self.unmirror_sides(clear_left, clear_right);
         let limit = limit.min(self.floats.len());
-        self.floats[self.open_from.min(limit)..limit]
+        self.floats.as_slice()[self.open_from.min(limit)..limit]
             .iter()
             .any(|exclusion| match exclusion.side {
                 FloatBandSide::Left => clear_left,
@@ -336,16 +334,14 @@ impl ExclusionSpace {
     }
     /// Return the greatest block end of all tracked floats.
     pub fn max_float_block_end(&self) -> f32 {
-        self.floats
-            .iter()
-            .map(|exclusion| exclusion.rect.origin.block + exclusion.rect.size.block)
-            .fold(0.0, f32::max)
+        let [left_end, right_end] = self.floats.ends_before(self.floats.len());
+        left_end.max(right_end).max(0.0)
     }
     /// Return a deterministic fingerprint of all tracked floats.
     pub fn fingerprint(&self) -> u64 {
         let mut hasher = Fnv1a::new();
         hasher.write_len(self.floats.len());
-        for exclusion in &self.floats {
+        for exclusion in self.floats.as_slice() {
             hasher.write_byte(exclusion.side as u8);
             hasher.write_rect(exclusion.rect);
         }
