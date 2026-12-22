@@ -4,6 +4,7 @@
 
 use super::during;
 use crate::box_tree::{BoxKind, BoxNode, BoxTree};
+use crate::far_text::TEXT_BUDGET;
 use crate::fragment::FragmentTree;
 use crate::style_extract::{BoxStyle, LengthPctAuto};
 use crate::{FragmentId, LayoutEngine};
@@ -291,6 +292,62 @@ fn frames_look_for_text_without_lines_once_per_view() {
         assert!(frame_at(&mut page, FAR).1 > 0, "lines went far away");
         assert!(frame_at(&mut page, FAR / 2.0).0 > count, "a scroll");
     }
+}
+
+#[test]
+fn the_first_frame_keeps_all_lines_of_a_layout_and_walks_nothing() {
+    // A layout knows where a float goes only after its text is laid out. Until then it counts as
+    // being at the top of its block, so all of these have their lines.
+    let words = "some words in a float ".repeat(12);
+    let float = format!("<div style='float:left;width:200px'>{words}</div>");
+    let mut page = Page::new(&float.repeat(500));
+    let bytes = page.engine.fragments().text_bytes();
+    assert!(bytes > TEXT_BUDGET, "the page has only {bytes} bytes");
+    let Page { doc, text, engine } = &mut page;
+    let steps = during(|| {
+        engine.evict_far_text();
+        engine.ensure_visible_inline_shaped(doc, text);
+    });
+    assert_eq!((steps, engine.fragments().text_bytes()), (0, bytes));
+}
+
+#[test]
+fn sticky_boxes_far_from_the_screen_cost_a_frame_no_offset() {
+    let far = "<div style='height:9000px'></div>";
+    let pin = |inset: &str| format!("<h2 style='position:sticky;{inset}:0'>pinned</h2>");
+    let sections = |inset: &str| {
+        let section = format!("<section>{}<p>text</p></section>", pin(inset));
+        section.repeat(20)
+    };
+    let (top, bottom, pins) = (sections("top"), sections("bottom"), pin("top").repeat(20));
+    let table = "<table><tr><th style='position:sticky;top:0'>head</th></tr></table>".repeat(20);
+    for (name, body, scroll) in [
+        ("below, in sections", format!("{far}{top}"), 0.0),
+        ("below, in one block", format!("{far}{pins}"), 0.0),
+        ("below, with a bottom", format!("{far}{bottom}"), 0.0),
+        ("below, in tables", format!("{far}{table}"), 0.0),
+        ("above, in sections", format!("{top}{far}{top}"), 5000.0),
+    ] {
+        let mut page = Page::new(&body);
+        page.engine.set_page_scroll(0.0, scroll);
+        let tree = page.engine.fragments();
+        assert!(tree.has_evicted(), "{name}: there is nothing to look for");
+        let fragments = count_fragments(tree);
+        let steps = during(|| {
+            page.engine.collect_reshape_candidates();
+        });
+        assert_eq!(steps, fragments, "{name}: one step for each fragment");
+    }
+}
+
+fn count_fragments(tree: &FragmentTree) -> usize {
+    let mut stack = Vec::from_iter(tree.root());
+    let mut count = 0;
+    while let Some(id) = stack.pop() {
+        count += 1;
+        stack.extend(tree.children(id));
+    }
+    count
 }
 
 #[test]

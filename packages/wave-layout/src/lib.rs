@@ -285,7 +285,7 @@ impl LayoutEngine {
                 return &self.fragments;
             }
         }
-        self.text_left = 0;
+        let mut added_text = self.added_text();
         let page_scroll = self.capture_scroll_offsets();
         let mut prev_fragments = std::mem::take(&mut self.fragments);
         self.round_backup.restore(&mut prev_fragments);
@@ -319,6 +319,7 @@ impl LayoutEngine {
             self.fragments.reserve_like(&prev_fragments);
         } else {
             prev_fragments.clear();
+            added_text = 0;
         }
         self.last_style_epoch = style_epoch;
         self.last_font_generation = font_generation;
@@ -376,6 +377,7 @@ impl LayoutEngine {
             self.round_grid.unwrap_or(round_grid::LAYOUT_UNIT),
             &mut self.round_backup,
         );
+        self.text_left = self.fragments.text_bytes().saturating_sub(added_text);
         self.restore_scroll_offsets(doc, page_scroll);
         self.cache_hits = hits;
         self.cache_misses = misses;
@@ -699,19 +701,48 @@ impl LayoutEngine {
     /// The frame of `id` in the one that its parent has for it. What moves a box on screen and not
     /// in the layout counts as scrolling, and a fixed box does not scroll at all.
     fn band_frame_at(&self, id: FragmentId, fragment: &Fragment, outer: BandFrame) -> BandFrame {
-        let y = outer.y + fragment.border_rect.y;
         let mut frame = if fragment.is_fixed_position() {
             self.root_frame()
         } else {
             outer
         };
-        if matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
-            frame.scroll -= query::compute_sticky_offset(&self.fragments, id, &self.scroll).y;
-        }
+        frame.y = outer.y + fragment.border_rect.y;
         if let Some(matrix) = self.fragments.transform(id) {
             frame.scroll -= matrix[5];
         }
-        BandFrame { y, ..frame }
+        if self.can_stick_near(fragment, frame) {
+            frame.scroll -= query::compute_sticky_offset(&self.fragments, id, &self.scroll).y;
+        }
+        frame
+    }
+
+    /// Whether `fragment` is sticky and may be near the screen. It only moves away from sides with
+    /// an inset, inside its parent. Finding where it is reads all boxes around it several times.
+    fn can_stick_near(&self, fragment: &Fragment, frame: BandFrame) -> bool {
+        let FragmentPayload::Sticky(index) = fragment.payload() else {
+            return false;
+        };
+        let Some(sticky) = self.fragments.sticky(index) else {
+            return false;
+        };
+        let top = frame.y - frame.scroll;
+        // The parts of a table stick inside of the table and not of their parent.
+        // How far that is from here is not known.
+        let parent = fragment.parent.filter(|_| !fragment.is_table_part());
+        let parent = parent.and_then(|id| self.fragments.get(id));
+        let (start, end) = parent.map_or(ALL_ROWS, |parent| {
+            let start = top - fragment.border_rect.y;
+            (start, start + self.height_with_overflow(parent))
+        });
+        let highest = sticky.bottom.map_or(top, |_| top.min(start));
+        let lowest = sticky.top.map_or(top, |_| top.max(end));
+        let bottom = lowest + self.height_with_overflow(fragment);
+        highest <= frame.band.1 && bottom >= frame.band.0
+    }
+
+    fn height_with_overflow(&self, fragment: &Fragment) -> f32 {
+        let overflow = fragment.scroll_overflow(&self.fragments).height;
+        fragment.border_rect.height.max(overflow)
     }
 
     fn band_frame_inside(
@@ -764,8 +795,7 @@ impl LayoutEngine {
     /// Whether text has to have its lines where it is now. They can reach out of its box, as those
     /// of a whole page do if it is only as tall as the screen.
     fn is_near(&self, text: &Fragment, frame: BandFrame) -> bool {
-        let overflow = text.scroll_overflow(&self.fragments).height;
-        let height = text.border_rect.height.max(overflow);
+        let height = self.height_with_overflow(text);
         let is_kept = |rows| intersects_range(frame.y, height, rows);
         self.inline_eviction_disabled
             || self.inline_keep_extent.is_some_and(is_kept)
@@ -774,6 +804,9 @@ impl LayoutEngine {
 
     fn collect_reshape_candidates(&self) -> Vec<(FragmentId, f32, (f32, f32))> {
         let mut candidates = Vec::new();
+        if !self.fragments.has_evicted() {
+            return candidates;
+        }
         let mut cut_columns = FxHashSet::default();
         self.visit_frames(|id, fragment, frame| {
             let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });

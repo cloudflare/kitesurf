@@ -5,10 +5,12 @@
 //! Text that was on screen loses its lines again far from it, and gets the same ones back. No page
 //! can tell that they were gone.
 
-use super::containers::{cases, describe_lines, evicted, first_difference, STYLE};
+use super::containers::{cases, describe_lines, evicted, first_difference, fragments, STYLE};
 use super::{Page, PARAGRAPH};
 use crate::far_text::TEXT_BUDGET;
-use crate::geometry::PhysicalPoint;
+use crate::fragment::{Fragment, FragmentPayload};
+use crate::geometry::{PhysicalPoint, PhysicalRect};
+use crate::query::absolute_border_rect;
 use crate::FragmentId;
 use markup5ever::LocalName;
 use wave_dom::element::NamespaceId;
@@ -120,6 +122,26 @@ fn scrolling_400_screens_down_and_up_keeps_few_lines() {
 }
 
 #[test]
+fn layouts_between_frames_do_not_make_far_text_stay() {
+    let words = "some words that fill a line ".repeat(5);
+    let paragraph = format!("<p style='height:150px'>{words}</p>");
+    let paragraphs = paragraph.repeat(SCREENS * PARAGRAPHS_PER_SCREEN);
+    let body = format!("<div style='width:400px'>{paragraphs}</div><p id='last'>text</p>");
+    let mut page = Page::new(&body, true);
+    let last = page.select("#last")[0];
+    for screen in 0..SCREENS {
+        let left = page.frame_at(5000.0 + SCREEN * screen as f32);
+        assert!(left <= TEXT_BUDGET, "{left} bytes left at screen {screen}");
+        if screen % 40 == 0 {
+            let before = page.engine.fragments().text_bytes();
+            page.set_style(last, &format!("height:{}px", 50 + screen));
+            let copied = page.engine.fragments().text_bytes();
+            assert!(copied > before / 2, "{before} -> {copied} bytes");
+        }
+    }
+}
+
+#[test]
 fn going_back_and_forth_leaves_nothing_behind() {
     let mut page = Page::new(&PARAGRAPH.repeat(20), true);
     let mut trips = Vec::new();
@@ -187,6 +209,39 @@ fn text_that_stays_on_screen_keeps_its_lines() {
         .map(|&p| page.is_evicted(p))
         .collect();
     assert_eq!(lost, [false, false, true]);
+}
+
+#[test]
+fn text_that_sticks_to_the_screen_has_its_lines_wherever_it_comes_from() {
+    let body = "<section style='height:4000px'><div class='pin'><p>top</p></div></section>\
+        <section><div style='height:4000px'></div>\
+        <div style='position:sticky;bottom:0'><p>bottom</p></div></section>\
+        <table><tr><th style='position:sticky;top:0'>head</th></tr>\
+        <tr><td style='height:4000px'>cell</td></tr></table>\
+        <div style='height:4000px'></div>\
+        <div style='position:sticky;bottom:0'><p id='last'>last</p></div>";
+    let mut page = Page::new(body, true);
+    let last = page.select("#last")[0];
+    for y in (0..20_000).step_by(700) {
+        page.engine.drop_far_lines();
+        page.scroll_to(y as f32);
+        let missing = evicted_on_screen(&page);
+        assert!(missing.is_empty(), "at {y}: {missing:?}");
+        assert!(!page.is_evicted(last), "it is at the bottom at {y}");
+    }
+}
+
+fn evicted_on_screen(page: &Page) -> Vec<PhysicalRect> {
+    let (tree, scroll) = (page.engine.fragments(), page.engine.scroll());
+    let is_evicted = |id: &FragmentId| {
+        let payload = tree.get(*id).map(Fragment::payload);
+        matches!(payload, Some(FragmentPayload::EvictedInline { .. }))
+    };
+    let evicted = fragments(tree).into_iter().filter(is_evicted);
+    let rects = evicted.filter_map(|id| absolute_border_rect(tree, id, scroll));
+    rects
+        .filter(|rect| rect.y < SCREEN && rect.y + rect.height > 0.0)
+        .collect()
 }
 
 #[test]

@@ -27,6 +27,12 @@ impl LayoutEngine {
         }
     }
 
+    /// Bytes of lines that text got after the last layout or drop. Those that a layout copies still
+    /// count, but not those that it makes, or its first frame would look at the whole page.
+    pub(crate) fn added_text(&self) -> usize {
+        self.fragments.text_bytes().saturating_sub(self.text_left)
+    }
+
     pub(crate) fn drop_far_lines(&mut self) {
         self.shaped_view = None;
         for id in self.far_text() {

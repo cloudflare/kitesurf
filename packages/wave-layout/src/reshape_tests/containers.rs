@@ -310,7 +310,7 @@ fn describe_item(tree: &FragmentTree, item: &LineItem, origin: PhysicalRect) -> 
     }
 }
 
-fn fragments(tree: &FragmentTree) -> Vec<FragmentId> {
+pub(super) fn fragments(tree: &FragmentTree) -> Vec<FragmentId> {
     let (mut found, mut stack) = (Vec::new(), vec![tree.root().expect("root")]);
     while let Some(id) = stack.pop() {
         found.push(id);
