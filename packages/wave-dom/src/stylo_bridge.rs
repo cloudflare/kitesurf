@@ -1777,6 +1777,19 @@ pub fn init_extra_style_prefs() {
     });
 }
 
+type FontMetricsHook = fn(&Font, CSSPixelLength, QueryFontMetricsFlags) -> Option<FontMetrics>;
+
+thread_local! {
+    static FONT_METRICS_HOOK: std::cell::Cell<Option<FontMetricsHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Install the host's font metrics source for font-relative units and
+/// `font-size-adjust: from-font`. Returning `None` keeps the fallback metrics.
+pub fn set_font_metrics_hook(hook: FontMetricsHook) {
+    FONT_METRICS_HOOK.with(|cell| cell.set(Some(hook)));
+}
+
 #[derive(Debug)]
 struct WaveFontMetricsProvider;
 
@@ -1786,8 +1799,13 @@ impl FontMetricsProvider for WaveFontMetricsProvider {
         _vertical: bool,
         font: &Font,
         base_size: CSSPixelLength,
-        _flags: QueryFontMetricsFlags,
+        flags: QueryFontMetricsFlags,
     ) -> FontMetrics {
+        if let Some(metrics) =
+            FONT_METRICS_HOOK.with(|cell| cell.get().and_then(|hook| hook(font, base_size, flags)))
+        {
+            return metrics;
+        }
         let px = base_size.px();
         let ahem = font.font_family.families.iter().any(|family| match family {
             SingleFontFamily::FamilyName(name) => {
@@ -2002,7 +2020,11 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             options: GLOBAL_STYLE_DATA.options.clone(),
             guards,
             current_time_for_animations: now,
-            traversal_flags: TraversalFlags::empty(),
+            traversal_flags: if full_restyle {
+                TraversalFlags::ForCSSRuleChanges
+            } else {
+                TraversalFlags::empty()
+            },
             snapshot_map: &snapshots,
             animations: doc_ref.animations().clone(),
             registered_speculative_painters: &NO_PAINTERS,

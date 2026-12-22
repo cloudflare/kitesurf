@@ -949,3 +949,77 @@ fn renaming_an_animation_keeps_document_order_against_other_nodes() {
         ],
     );
 }
+
+fn animated_color(base_css: &str, appended: Option<&str>) -> String {
+    let html = format!(
+        r##"<!DOCTYPE html><html><head><style>{base_css}</style></head>\
+         <body><div id="t">x</div></body></html>"##
+    );
+    let dom = DomHandle::new(&html, "https://test.example/");
+    dom.resolve_layout();
+    if let Some(css) = appended {
+        let head = dom.query_selector("head").expect("query ok") as u32;
+        let style = dom.create_element("style");
+        let text = dom.create_text_node(css);
+        assert!(dom.append_child_node(style, text));
+        assert!(dom.append_child_node(head, style));
+        dom.resolve_layout();
+    }
+    let id = dom.query_selector("#t").expect("query ok") as u32;
+    computed(&dom, id, LonghandId::BackgroundColor)
+}
+
+#[test]
+fn appending_keyframes_updates_a_running_animation() {
+    let anim = "#t{animation:anim 1s paused}";
+    let green = "rgb(0, 128, 0)";
+    let red = "rgb(255, 0, 0)";
+    let unlayered = format!(
+        "{anim}@keyframes anim{{from{{background-color:green}}}}\
+         @layer{{@keyframes anim{{from{{background-color:red}}}}}}"
+    );
+    assert_eq!(
+        animated_color(&unlayered, None),
+        green,
+        "an unlayered keyframes rule beats a layered one"
+    );
+    let layered = format!(
+        "@layer base, override;{anim}\
+         @layer override{{@keyframes anim{{from{{background-color:green}}}}}}\
+         @layer base{{@keyframes anim{{from{{background-color:red}}}}}}"
+    );
+    assert_eq!(
+        animated_color(&layered, None),
+        green,
+        "layer order decides which keyframes rule wins"
+    );
+    let base = format!(
+        "@layer base, override;{anim}\
+         @layer override{{@keyframes anim{{from{{background-color:green}}}}}}"
+    );
+    assert_eq!(
+        animated_color(
+            &base,
+            Some("@layer base{@keyframes anim{from{background-color:red}}}")
+        ),
+        green,
+        "appending lower-priority keyframes leaves the color unchanged"
+    );
+    let lower = format!(
+        "@layer base, override;{anim}\
+         @layer base{{@keyframes anim{{from{{background-color:red}}}}}}"
+    );
+    assert_eq!(
+        animated_color(
+            &lower,
+            Some("@layer override{@keyframes anim{from{background-color:green}}}")
+        ),
+        green,
+        "appending higher-priority keyframes updates the animation"
+    );
+    assert_eq!(
+        animated_color(&lower, None),
+        red,
+        "without a stylesheet change the animation keeps its keyframes"
+    );
+}

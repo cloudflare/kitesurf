@@ -72,6 +72,7 @@ pub(crate) fn init_style_prefs() {
         stylo_static_prefs::set_pref!("layout.css.filter-urls.enabled", true);
         wave_dom::stylo_bridge::init_extra_style_prefs();
     });
+    wave_dom::stylo_bridge::set_font_metrics_hook(crate::resources::fonts::stylo_font_metrics);
 }
 
 #[derive(serde::Serialize)]

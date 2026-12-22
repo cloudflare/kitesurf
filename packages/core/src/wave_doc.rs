@@ -233,6 +233,8 @@ pub struct WaveDoc {
     pub pending_link_stylesheets: FxHashMap<NodeId, (String, bool)>,
     pub last_font_face_style_epoch: u32,
     pub pending_font_invalidation: bool,
+    pub stylo_font_metrics_generation: u32,
+    pub stylo_font_metrics_used: bool,
     pub non_latin_text_writes: u32,
     pub svg_non_latin_text_writes: u32,
     generated_text_faces: u32,
@@ -353,6 +355,8 @@ impl WaveDoc {
             pending_link_stylesheets: FxHashMap::default(),
             last_font_face_style_epoch: style_epoch,
             pending_font_invalidation: false,
+            stylo_font_metrics_generation: 0,
+            stylo_font_metrics_used: false,
             non_latin_text_writes: 0,
             svg_non_latin_text_writes: 0,
             generated_text_faces: 0,
@@ -732,7 +736,13 @@ impl WaveDoc {
             }
         }
         self.reconcile_link_stylesheets();
+        let font_generation = crate::resources::fonts::stylo_font_metrics_generation();
+        if self.stylo_font_metrics_used && self.stylo_font_metrics_generation != font_generation {
+            self.dom.request_full_restyle();
+        }
         self.dom.resolve_styles_at(now);
+        self.stylo_font_metrics_used = crate::resources::fonts::take_stylo_font_metrics_used();
+        self.stylo_font_metrics_generation = font_generation;
         if replaced_dirty {
             self.dom
                 .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);

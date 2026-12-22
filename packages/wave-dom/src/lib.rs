@@ -1180,7 +1180,7 @@ impl Document {
         self.rebuild_device_and_dirty_styles();
     }
 
-    /// Monotonic counter bumped whenever stylesheet registrations change.
+    /// Monotonic counter bumped whenever stylesheets or font metrics change style inputs.
     #[inline]
     pub fn style_epoch(&self) -> u32 {
         self.style_epoch
@@ -4189,12 +4189,21 @@ impl Document {
         ServoArc::new(self.shared_lock.wrap(list))
     }
 
-    fn build_stylesheet(&self, css: &str, media: Option<&str>) -> ServoArc<Stylesheet> {
+    fn build_stylesheet(
+        &self,
+        css: &str,
+        media: Option<&str>,
+        base_url: Option<&Url>,
+    ) -> ServoArc<Stylesheet> {
         let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css);
         let css = rewritten.as_deref().unwrap_or(css);
+        let url_data = match base_url {
+            Some(url) => UrlExtraData::from(url.clone()),
+            None => self.url_extra_data.clone(),
+        };
         let sheet = Stylesheet::from_str(
             css,
-            self.url_extra_data.clone(),
+            url_data,
             Origin::Author,
             self.parse_media_list(media),
             self.shared_lock.clone(),
@@ -4210,7 +4219,7 @@ impl Document {
     pub fn add_author_stylesheet(&mut self, css: &str) {
         self.note_stylesheet_attr_content(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
-        let arc = self.build_stylesheet(css, None);
+        let arc = self.build_stylesheet(css, None, None);
         let guard = self.shared_lock.read();
         self.stylist
             .append_stylesheet(DocumentStyleSheet(arc.clone()), &guard);
@@ -4350,10 +4359,11 @@ impl Document {
         css: &str,
         media: Option<&str>,
         index: usize,
+        base_url: Option<&Url>,
     ) -> bool {
         self.note_stylesheet_attr_content(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
-        let arc = self.build_stylesheet(css, media);
+        let arc = self.build_stylesheet(css, media, base_url);
         let insert_at = index.min(self.author_stylesheets.len());
         let before = self
             .author_stylesheets
@@ -4402,7 +4412,7 @@ impl Document {
             return false;
         }
         self.remove_stylesheet_for_node(node);
-        self.insert_stylesheet_entry(node, css, media, index)
+        self.insert_stylesheet_entry(node, css, media, index, None)
     }
 
     /// Collect every `@font-face` rule from the document's author stylesheets.
@@ -4430,7 +4440,7 @@ impl Document {
         };
         self.note_stylesheet_attr_content(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
-        let sheet = DocumentStyleSheet(self.build_stylesheet(css, None));
+        let sheet = DocumentStyleSheet(self.build_stylesheet(css, None, None));
         let guard = self.shared_lock.read();
         if let Some(data) = self.shadows.get_mut(payload) {
             data.author_stylesheets
@@ -4455,10 +4465,13 @@ impl Document {
             return;
         }
         self.remove_stylesheet_for_node(node);
+        let base = self
+            .linked_stylesheet_url(node)
+            .and_then(|url| Url::parse(url).ok());
         let len = self.author_stylesheets.len();
         let insert_at =
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
-        self.insert_stylesheet_entry(node, css, media, insert_at);
+        self.insert_stylesheet_entry(node, css, media, insert_at, base.as_ref());
     }
 
     /// Remove every stylesheet owned by `node` from the document or its shadow root.
@@ -4727,7 +4740,7 @@ impl Document {
         } else {
             (false, false)
         };
-        let arc = should_build.then(|| self.build_stylesheet(&css, media.as_deref()));
+        let arc = should_build.then(|| self.build_stylesheet(&css, media.as_deref(), None));
         drop(css);
         if has_attr_content {
             self.rare_doc_mut().has_attr_content = true;
@@ -5445,6 +5458,12 @@ impl Document {
         scripting_enabled: bool,
     ) -> NodeId {
         parse::parse_fragment(self, html, context_local, context_ns, scripting_enabled)
+    }
+
+    /// Request a full restyle on the next style resolution.
+    pub fn request_full_restyle(&mut self) {
+        self.full_restyle_needed = true;
+        self.bump_style_epoch();
     }
 
     /// Run Stylo 0.25 cascade and style resolution on the document.

@@ -165,29 +165,40 @@ impl Default for LengthPct {
     }
 }
 
+/// Largest finite used length; infinite `calc()` results clamp to it.
+const MAX_USED_LENGTH: f32 = 33_554_432.0;
+
+fn clamp_used_length(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(-MAX_USED_LENGTH, MAX_USED_LENGTH)
+    }
+}
+
 impl LengthPct {
     /// Resolve against a percentage basis in pixels.
     pub fn resolve(self, basis: f32) -> f32 {
-        match self {
+        clamp_used_length(match self {
             Self::Px(px) => px,
             Self::Percent(pct) => basis * pct,
             Self::Calc { px, pct } => px + basis * pct,
             Self::MinConstPct { px, pct } => px.min(basis * pct),
             Self::MaxConstPct { px, pct } => px.max(basis * pct),
             Self::CalcExpr(index) => resolve_calc_expr(index, basis),
-        }
+        })
     }
 
     /// Resolve against an optional basis, treating percentages as zero when absent.
     pub fn resolve_or_zero(self, basis: Option<f32>) -> f32 {
-        match self {
+        clamp_used_length(match self {
             Self::Px(px) => px,
             Self::Percent(pct) => basis.map_or(0.0, |value| value * pct),
             Self::Calc { px, pct } => basis.map_or(0.0, |value| px + value * pct),
             Self::MinConstPct { .. } | Self::MaxConstPct { .. } | Self::CalcExpr(_) => {
                 basis.map_or(0.0, |value| self.resolve(value))
             }
-        }
+        })
     }
 }
 
@@ -231,6 +242,7 @@ impl LengthPctAuto {
             Self::MaxConstPct { px, pct } => basis.map(|value| px.max(value * pct)),
             Self::CalcExpr(index) => basis.map(|value| resolve_calc_expr(index, value)),
         }
+        .map(clamp_used_length)
     }
 
     /// Whether this value is the CSS `auto` keyword.
@@ -2525,9 +2537,9 @@ fn resolve_calc_expr(index: u32, basis: f32) -> f32 {
     let entries = table
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    entries
-        .get(index as usize)
-        .map_or(0.0, |entry| entry.calc.resolve(Length::new(basis)).px())
+    entries.get(index as usize).map_or(0.0, |entry| {
+        clamp_used_length(entry.calc.resolve(Length::new(basis)).px())
+    })
 }
 
 fn calc_expr_parts(index: u32) -> (f32, f32) {
@@ -2590,6 +2602,13 @@ fn calc_fits_minmax(sample: &impl Fn(f32) -> f32, const_px: f32, pct: f32, min: 
 #[cold]
 fn calc_length_pct(calc: &CalcLengthPercentage) -> LengthPct {
     let sample = |basis: f32| calc.resolve(Length::new(basis)).px();
+    if [0.0, 1.0, 100.0, 1000.0, 1.0e6]
+        .into_iter()
+        .any(|basis| !sample(basis).is_finite())
+    {
+        let (px, pct) = calc_parts(calc);
+        return intern_calc(calc, px, pct).map_or(LengthPct::Calc { px, pct }, LengthPct::CalcExpr);
+    }
     let (px, pct) = calc_parts(calc);
     if [0.0, 1.0, 100.0, 1000.0, 1.0e6]
         .into_iter()
@@ -2611,7 +2630,7 @@ fn calc_length_pct(calc: &CalcLengthPercentage) -> LengthPct {
 
 #[cold]
 fn calc_parts(calc: &CalcLengthPercentage) -> (f32, f32) {
-    let sample = |basis: f32| calc.resolve(Length::new(basis)).px();
+    let sample = |basis: f32| clamp_used_length(calc.resolve(Length::new(basis)).px());
     let start = sample(0.0);
     let unit = sample(1.0);
     if start != 0.0 && unit != 0.0 {

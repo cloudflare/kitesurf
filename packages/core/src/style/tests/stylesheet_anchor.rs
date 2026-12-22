@@ -148,3 +148,50 @@ fn next_stylesheet_in_scope_wide_siblings_and_deep_nesting() {
         "deeply nested style must beat earlier head style"
     );
 }
+
+#[test]
+fn linked_stylesheet_urls_resolve_against_the_stylesheet_url() {
+    let html = r##"<!DOCTYPE html><html><head>
+    <link id="s" rel="stylesheet" href="support/relative-urls.css">
+    <style>
+      :root { --from-doc: url("images/test.png"); }
+      #d { background-image: url(images/test.png); }
+    </style></head><body>
+    <div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div>
+    <div id="e" style="background-image: url(images/test.png)"></div>
+    </body></html>"##;
+    let dom = DomHandle::new(html, "https://test.example/values-dir/x.html");
+    dom.set_viewport(800, 600);
+    let css = r#"
+        #a { background-image: url(images/test.png); }
+        :root { --from-sheet: url("images/test.png"); }
+        #b { background-image: var(--from-sheet); }
+        #c { background-image: var(--from-doc); }
+    "#;
+    assert!(
+        dom.deliver_resource(1, css.as_bytes().to_vec()),
+        "the pending stylesheet request accepts the sheet"
+    );
+    dom.resolve_layout();
+    for id in ["#a", "#b", "#c"] {
+        let node = query_selector_id(&dom, id);
+        let value = dom
+            .computed_style_value(node, "background-image")
+            .unwrap_or_default();
+        assert!(
+            value.contains("https://test.example/values-dir/support/images/test.png"),
+            "{id}: {value}"
+        );
+    }
+    for id in ["#d", "#e"] {
+        let node = query_selector_id(&dom, id);
+        let value = dom
+            .computed_style_value(node, "background-image")
+            .unwrap_or_default();
+        assert!(
+            value.contains("https://test.example/values-dir/images/test.png"),
+            "{id}: {value}"
+        );
+        assert!(!value.contains("support/images"), "{id}: {value}");
+    }
+}

@@ -63,9 +63,27 @@ thread_local! {
         RefCell::new(HashMap::new());
     static AUTHOR_LAZY: RefCell<Vec<(String, Vec<WaveAuthorKey>)>> =
         const { RefCell::new(Vec::new()) };
+    static STYLO_FONT_METRICS_CACHE: RefCell<StyloFontMetricsCache> =
+        RefCell::new(StyloFontMetricsCache::default());
+    static STYLO_FONT_METRICS_USED: Cell<bool> = const { Cell::new(false) };
 }
 
 type WaveAuthorKey = (String, u32, u8);
+
+#[derive(Clone, Copy)]
+struct StyloFontMetricsEntry {
+    x_height: f32,
+    cap_height: f32,
+    ascent: f32,
+    zero_advance: Option<f32>,
+    ic_width: Option<f32>,
+}
+
+#[derive(Default)]
+struct StyloFontMetricsCache {
+    generation: Option<u32>,
+    by_id: HashMap<WaveFontId, StyloFontMetricsEntry>,
+}
 
 #[derive(Clone)]
 enum WaveFontOp {
@@ -266,6 +284,8 @@ fn reset_shared_wave_fonts() {
     SYMBOL_MATH_REGISTERED.with(|cell| cell.set(false));
     CJK_FONT_REGISTERED.with(|cell| cell.set(false));
     UA_FONT_PROFILE.with(|cell| cell.set(None));
+    STYLO_FONT_METRICS_CACHE.with(|cell| *cell.borrow_mut() = StyloFontMetricsCache::default());
+    STYLO_FONT_METRICS_USED.with(|cell| cell.set(false));
 }
 
 fn with_wave_cells<R>(f: impl FnOnce(&mut WaveFontRegistry, &mut Vec<WaveFontOp>) -> R) -> R {
@@ -793,6 +813,106 @@ fn clone_wave_registry_from(src: &WaveFontRegistry, ops: &[WaveFontOp]) -> WaveF
         }
     }
     reg
+}
+
+/// Real metrics for Stylo font-relative units and `font-size-adjust: from-font`.
+pub(crate) fn stylo_font_metrics(
+    font: &style::properties::style_structs::Font,
+    base_size: style::values::computed::CSSPixelLength,
+    _flags: style::values::specified::font::QueryFontMetricsFlags,
+) -> Option<style::font_metrics::FontMetrics> {
+    use style::values::computed::font::{
+        FontStyle as StyloFontStyle, GenericFontFamily, SingleFontFamily,
+    };
+    STYLO_FONT_METRICS_USED.with(|used| used.set(true));
+    let px = base_size.px();
+    let mut families: Vec<String> = Vec::new();
+    let mut generic = WaveGenericFamily::Serif;
+    let mut has_generic = false;
+    for single in font.font_family.families.iter() {
+        match single {
+            SingleFontFamily::FamilyName(name) => families.push(name.name.to_string()),
+            SingleFontFamily::Generic(g) => {
+                let mapped = match g {
+                    GenericFontFamily::Monospace => WaveGenericFamily::Monospace,
+                    GenericFontFamily::SansSerif => WaveGenericFamily::SansSerif,
+                    GenericFontFamily::Cursive => WaveGenericFamily::Cursive,
+                    GenericFontFamily::Fantasy => WaveGenericFamily::Fantasy,
+                    GenericFontFamily::SystemUi => WaveGenericFamily::SystemUi,
+                    _ => WaveGenericFamily::Serif,
+                };
+                if !has_generic {
+                    generic = mapped;
+                    has_generic = true;
+                }
+            }
+        }
+    }
+    let refs: Vec<&str> = families.iter().map(String::as_str).collect();
+    let weight = font.font_weight.value();
+    let style = if font.font_style == StyloFontStyle::ITALIC {
+        WaveFontStyle::Italic
+    } else {
+        match font.font_style.oblique_degrees() {
+            0.0 => WaveFontStyle::Normal,
+            degrees => WaveFontStyle::Oblique(degrees),
+        }
+    };
+    with_wave_font_registry(|registry| {
+        let id = registry.resolve(&refs, generic, weight, style, Some('0'))?;
+        let entry = cached_stylo_font_metrics(registry, id)?;
+        let length = |value: f32| style::values::computed::Length::new(value);
+        let advance = |ratio: Option<f32>| ratio.map(|ratio| length(ratio * px));
+        Some(style::font_metrics::FontMetrics {
+            x_height: Some(length(entry.x_height * px)),
+            zero_advance_measure: advance(entry.zero_advance),
+            cap_height: Some(length(entry.cap_height * px)),
+            ic_width: advance(entry.ic_width),
+            ascent: length(entry.ascent * px),
+            script_percent_scale_down: None,
+            script_script_percent_scale_down: None,
+        })
+    })
+}
+
+fn cached_stylo_font_metrics(
+    registry: &WaveFontRegistry,
+    id: WaveFontId,
+) -> Option<StyloFontMetricsEntry> {
+    let generation = registry.generation();
+    let cached = STYLO_FONT_METRICS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.generation != Some(generation) {
+            cache.generation = Some(generation);
+            cache.by_id.clear();
+        }
+        cache.by_id.get(&id).copied()
+    });
+    if cached.is_some() {
+        return cached;
+    }
+    let metrics = registry.metrics(id, 1.0)?;
+    let entry = StyloFontMetricsEntry {
+        x_height: metrics.x_height,
+        cap_height: metrics.cap_height,
+        ascent: metrics.ascent,
+        zero_advance: registry.char_advance_per_em(id, '0'),
+        ic_width: registry.char_advance_per_em(id, '水'),
+    };
+    STYLO_FONT_METRICS_CACHE.with(|cell| {
+        cell.borrow_mut().by_id.insert(id, entry);
+    });
+    Some(entry)
+}
+
+/// Whether Stylo queried font metrics since the last call, clearing the flag.
+pub(crate) fn take_stylo_font_metrics_used() -> bool {
+    STYLO_FONT_METRICS_USED.with(|used| used.replace(false))
+}
+
+/// Current generation of the shared font registry.
+pub(crate) fn stylo_font_metrics_generation() -> u32 {
+    with_wave_font_registry(|registry| registry.generation())
 }
 
 /// Borrow the shared wave font registry, initializing it with test fonts in tests.
@@ -3530,6 +3650,121 @@ mod tests {
                 assert!(names.iter().any(|name| name == region.chain_name()));
             }
         });
+        reset_shared_wave_fonts();
+    }
+
+    #[test]
+    fn stylo_font_metrics_reads_the_resolved_face() {
+        reset_shared_wave_fonts();
+        with_wave_cells(|reg, ops| {
+            wave_register_auto_into(reg, ops, NOTO_SANS_TEST_BYTES.to_vec());
+        });
+        let mut font = style::properties::style_structs::Font::initial_values();
+        font.font_family = style::values::computed::FontFamily::generic(
+            style::values::computed::font::GenericFontFamily::SansSerif,
+        )
+        .clone();
+        let metrics = stylo_font_metrics(
+            &font,
+            style::values::computed::CSSPixelLength::new(100.0),
+            style::values::specified::font::QueryFontMetricsFlags::empty(),
+        )
+        .expect("registered face has metrics");
+        let value =
+            |length: Option<style::values::computed::Length>| length.expect("metric present").px();
+        assert!((value(metrics.x_height) - 53.6).abs() < 0.01);
+        assert!((value(metrics.cap_height) - 71.4).abs() < 0.01);
+        assert!((value(metrics.zero_advance_measure) - 57.2).abs() < 0.01);
+        assert!(metrics.ic_width.is_none());
+        reset_shared_wave_fonts();
+    }
+
+    #[test]
+    fn ch_and_font_size_adjust_follow_the_used_face_and_font_delivery() {
+        reset_shared_wave_fonts();
+        with_wave_cells(|reg, ops| {
+            wave_register_auto_into(reg, ops, NOTO_SANS_TEST_BYTES.to_vec());
+        });
+        crate::style::cssom::init_style_prefs();
+        let html = r#"<!DOCTYPE html><style>
+            @font-face { font-family: "Late"; src: url("/late"); }
+            #t { font: 25px "Late", "Noto Sans"; width: 1ch; }
+            .adjust { font-family: "Noto Sans"; font-size: 1000px; }
+        </style>
+        <div id="t">x</div>
+        <div id="ex" class="adjust" style="font-size-adjust: ex-height from-font"></div>
+        <div id="cap" class="adjust" style="font-size-adjust: cap-height from-font"></div>
+        <div id="ch" class="adjust" style="font-size-adjust: ch-width from-font"></div>
+        <div id="ic" class="adjust" style="font-size-adjust: ic-width from-font"></div>"#;
+        let dom = crate::DomHandle::new(html, "https://test.example/");
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        let width_of = |dom: &crate::DomHandle| {
+            let handle = dom.query_selector("#t").expect("query ok") as u32;
+            let node = dom.resolve_node_id(handle).expect("live node");
+            let doc = dom.doc_for_test().borrow();
+            crate::layout::geometry::bounding_rect_for_node(&doc, node).width
+        };
+        let before = width_of(&dom);
+        assert!((before - 14.3).abs() < 0.01, "before load: {before}");
+        assert!(
+            dom.doc_for_test().borrow().stylo_font_metrics_used,
+            "ch and from-font query the metrics hook"
+        );
+        assert!(
+            dom.deliver_font_resource(1, NOTO_SANS_MONO_TEST_BYTES.to_vec(), ""),
+            "the pending @font-face request accepts the bytes"
+        );
+        dom.resolve_layout();
+        let after = width_of(&dom);
+        assert!((after - 15.0).abs() < 0.01, "after load: {after}");
+        let adjust = |id: &str| {
+            let node = dom.query_selector(id).expect("query ok") as u32;
+            dom.computed_style_value(node, "font-size-adjust")
+                .unwrap_or_default()
+        };
+        let ratio = |value: &str, prefix: &str| -> f32 {
+            value
+                .strip_prefix(prefix)
+                .unwrap_or_else(|| panic!("unexpected {value:?}"))
+                .trim()
+                .parse()
+                .expect("ratio parses")
+        };
+        assert!((ratio(&adjust("#ex"), "") - 0.536).abs() < 0.001);
+        assert!((ratio(&adjust("#cap"), "cap-height ") - 0.714).abs() < 0.001);
+        assert!((ratio(&adjust("#ch"), "ch-width ") - 0.572).abs() < 0.001);
+        assert!((ratio(&adjust("#ic"), "ic-width ") - 1.0).abs() < 0.001);
+        reset_shared_wave_fonts();
+    }
+
+    #[test]
+    fn font_delivery_without_font_relative_units_skips_font_metric_restyle() {
+        reset_shared_wave_fonts();
+        with_wave_cells(|reg, ops| {
+            wave_register_auto_into(reg, ops, NOTO_SANS_TEST_BYTES.to_vec());
+        });
+        crate::style::cssom::init_style_prefs();
+        let html = r#"<!DOCTYPE html><style>
+            @font-face { font-family: "Late"; src: url("/late"); }
+            #t { font: 25px "Late", "Noto Sans"; width: 10px; }
+        </style><div id="t">x</div>"#;
+        let dom = crate::DomHandle::new(html, "https://test.example/");
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        assert!(
+            !dom.doc_for_test().borrow().stylo_font_metrics_used,
+            "a document without font-relative units must not record metric use"
+        );
+        assert!(
+            dom.deliver_font_resource(1, NOTO_SANS_MONO_TEST_BYTES.to_vec(), ""),
+            "the pending @font-face request accepts the bytes"
+        );
+        dom.resolve_layout();
+        assert!(
+            !dom.doc_for_test().borrow().stylo_font_metrics_used,
+            "delivering a font must not make the document restyle for metrics"
+        );
         reset_shared_wave_fonts();
     }
 }
