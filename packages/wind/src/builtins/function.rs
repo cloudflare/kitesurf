@@ -494,7 +494,11 @@ fn function_bind(
             f64::INFINITY
         } else {
             let remaining = target_len - bound_args.len() as f64;
-            if remaining > 0.0 { remaining } else { 0.0 }
+            if remaining > 0.0 {
+                remaining
+            } else {
+                0.0
+            }
         };
         let name = target_name(vm, host, this)?;
         let args_array = make_array(vm, &bound_args)?;
