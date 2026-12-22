@@ -6,10 +6,32 @@
 //! collection, because they rely on dead host objects and weak references to be noticed.
 
 use super::Vm;
+use super::frame::MAX_CALL_DEPTH;
 use crate::gc::GcStats;
 use crate::host::HostHooks;
 
+#[cfg(test)]
+mod tests;
+
 impl Vm {
+    /// Notices a due collection where a function is called, as recursive code never jumps back.
+    /// Like at a jump, everything that is still needed has to be in registers or roots.
+    #[inline(always)]
+    pub(crate) fn safe_point(&mut self, host: &mut dyn HostHooks<Vm>) {
+        if self.heap.call_limit() == 0 {
+            self.look_at_heap(host);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn look_at_heap(&mut self, host: &mut dyn HostHooks<Vm>) {
+        self.heap.strings.call_limit = MAX_CALL_DEPTH;
+        if self.heap.live_bytes() >= self.heap.gc_threshold() {
+            self.collect_due(host);
+        }
+    }
+
     /// Makes room for new objects. Usually it is enough to look at the young ones.
     pub(crate) fn collect_due(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
         if self.heap.wants_full_collection() {

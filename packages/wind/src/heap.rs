@@ -459,6 +459,7 @@ impl Heap {
             self.pace.after_young(bytes_before, live);
         }
         self.gc_threshold = self.pace.next_at();
+        self.expect_growth();
     }
 
     /// Tells the next young collection to read an old object again. Only the first write after
@@ -782,12 +783,18 @@ impl Heap {
     /// Allocates an elements buffer.
     #[inline]
     pub fn alloc_elements(&mut self, kind: ElementsKind) -> ElementsId {
-        self.elements.alloc(kind)
+        let id = self.elements.alloc(kind);
+        if self.elements.slots.has_grown() {
+            self.ask_for_look();
+        }
+        id
     }
 
     /// Allocates a dictionary object.
     pub fn alloc_dict(&mut self, dict: DictObject) -> DictId {
-        DictId::new(self.dicts.alloc_id(dict))
+        let raw = self.dicts.alloc_id(dict);
+        self.notice_buffers();
+        DictId::new(raw)
     }
 
     /// Allocates a dynamic string from Latin-1 bytes.
@@ -826,7 +833,9 @@ impl Heap {
 
     /// Allocates a BigInt value.
     pub fn alloc_bigint(&mut self, value: BigInt) -> BigIntId {
-        BigIntId::new(self.bigints.alloc_id(value))
+        let raw = self.bigints.alloc_id(value);
+        self.notice_buffers();
+        BigIntId::new(raw)
     }
 
     /// Borrows the BigInt value for `id`.

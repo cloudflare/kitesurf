@@ -19,7 +19,7 @@ use super::super::frame::{
     FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_GUARDED,
     FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
 };
-use super::super::{Vm, VmRunGuard};
+use super::super::{NATIVE_WORK_PER_STEP, Vm, VmRunGuard};
 use super::start::{Place, find_plain, pass, push, rewind};
 use super::{
     ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, pop_frame_for_unwind,
@@ -121,10 +121,21 @@ impl Direct {
 }
 
 impl Callback {
-    /// Calls the function. The arguments need no roots, but whatever the caller still uses
-    /// afterwards does, because the function may drop the last reference to it.
+    /// Calls the function, for the same part of the budget as in `rounds`. Only what the caller
+    /// still uses afterwards needs a root, because the function may drop the last reference.
     #[inline]
     pub(crate) fn call<const N: usize>(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        args: [Value; N],
+    ) -> Result<Value, JsError> {
+        vm.charge_work(NATIVE_WORK_PER_STEP)?;
+        self.invoke(vm, host, args)
+    }
+
+    #[inline]
+    fn invoke<const N: usize>(
         &self,
         vm: &mut Vm,
         host: &mut dyn HostHooks<Vm>,
@@ -194,7 +205,7 @@ impl Callback {
                 }
                 run(vm, host)?
             }
-            _ => self.call(vm, host, args)?,
+            _ => self.invoke(vm, host, args)?,
         };
         if let Some(order) = result.as_i32() {
             return Ok(order.cmp(&0));

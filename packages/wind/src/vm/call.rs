@@ -322,10 +322,7 @@ fn push_js_frame(
     };
     // The callee must not overwrite locals above the call window. Its arguments move only now,
     // since nothing keeps them alive between leaving that window and belonging to its frame.
-    let wide = vm
-        .frames
-        .last()
-        .is_some_and(|caller| caller.call_depth() == 0);
+    let wide = vm.frames.last().is_some_and(CallFrame::is_wide);
     let base = if wide { vm.register_top() } else { window };
     let place = Place {
         ret_dst: u16::from(a),
@@ -428,7 +425,7 @@ fn call_other(
 ) -> Other {
     let called = Value::from_object(callee);
     let (callee, site) = forward::resolve(vm, callee, site);
-    if enter::push_call(vm, callee, site).is_some() {
+    if enter::push_call(vm, MAX_CALL_DEPTH, callee, site).is_some() {
         return Other::Done(CallOutcome::Pushed);
     }
     if let Some(native) = Native::find(vm, callee) {
@@ -436,6 +433,11 @@ fn call_other(
     }
     let header = vm.heap.header(callee);
     if header.kind == ObjectKind::Closure {
+        // A call that only left the loop to look at the heap is not a slow one.
+        #[cfg(test)]
+        if called.as_object() == Some(callee) {
+            crate::counters::count(crate::counters::Event::SlowCall);
+        }
         return Other::Done(push_js_frame(vm, host, callee, site, false));
     }
     store_pc(vm, site.resume_pc);
@@ -473,6 +475,7 @@ pub(crate) fn call_known(
     let Some(callee) = callee.as_object() else {
         return fail_callee(vm, instr_pc, callee);
     };
+    vm.safe_point(host);
     let (native, site) = match Native::find(vm, callee) {
         Some(native) if !native.forwards() => (native, site),
         _ => match call_other(vm, host, callee, site) {
@@ -525,6 +528,10 @@ pub(crate) fn construct_ic(
     let Some(callee_id) = callee.as_object() else {
         return fail_constructor(vm, instr_pc, callee);
     };
+    vm.safe_point(host);
+    if enter::push_construct(vm, MAX_CALL_DEPTH, callee_id, site).is_some() {
+        return CallOutcome::Pushed;
+    }
     let header = vm.heap.header(callee_id);
     if header.kind == ObjectKind::Closure {
         #[cfg(test)]
