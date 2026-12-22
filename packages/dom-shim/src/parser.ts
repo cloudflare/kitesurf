@@ -7,18 +7,16 @@
 import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import { dom, liveDocument, nodeFor, pageUrl, opts } from "./state.js";
 import {
-  adoptedWrappers,
   liveAdoptedWrapper,
   parsedHandle,
   parsedHandleExactNames,
   parsedHandleXml,
-  parsedNodeCache,
+  parsedSource,
   registerFinalizationHeld,
-  registerParsedHandle,
-  weakMapLookup,
-  weakMapStore,
+  registerParsedSource,
   weakSetContains,
   weakSetInsert,
+  type ParsedSource,
 } from "./registries.js";
 import {
   ELEMENT_NODE,
@@ -75,49 +73,36 @@ function DomHandleCtor(html: string, baseUrl: string): DomHandle {
 // The handle of a wrapper this module created, read from the private registry
 // rather than from the page-visible object.
 function requireParsedHandle(node: object): DomHandle {
-  const handle = parsedHandle(node);
-  if (!handle) throw new TypeError("Illegal invocation: not a parser-owned wrapper");
-  return handle;
+  return requireParsedSource(node).handle;
+}
+
+function requireParsedSource(node: object): ParsedSource {
+  const source = parsedSource(node);
+  if (!source) throw new TypeError("Illegal invocation: not a parser-owned wrapper");
+  return source;
 }
 
 function getOrCreateParsedNode(
-  handle: DomHandle,
+  source: ParsedSource,
   id: number,
   ownerDoc: ParsedOwnerDocumentValue | undefined,
 ): ParsedElement | null {
   if (id == null || id < 0) return null;
-  return parsedNodeFor(handle, id, ownerDoc);
+  return parsedNodeFor(source, id, ownerDoc);
 }
 
 function parsedNodeFor(
-  handle: DomHandle,
+  source: ParsedSource,
   id: number,
   ownerDoc: ParsedOwnerDocumentValue | undefined,
 ): ParsedElement {
   // An adopted wrapper reaches other page nodes through its own members. The sweep has to know the
   // wrappers they return, or it would free a tree that a script still holds one of.
-  if (handle === dom) {
-    const adopted = liveAdoptedWrapper(id);
-    if (adopted) return adopted;
-    const made = new ParsedElement(handle, id, ownerDoc);
-    adoptedWrappers.set(id, made);
-    return made;
-  }
-  let inner = weakMapLookup(parsedNodeCache, handle);
-  if (inner) {
-    const cached = inner.get(id);
-    if (cached) {
-      if (!ownerDoc || cached.ownerDocument === ownerDoc) {
-        return cached;
-      }
-    }
-  }
-  const el = new ParsedElement(handle, id, ownerDoc);
-  if (!inner) {
-    inner = new Map();
-    weakMapStore(parsedNodeCache, handle, inner);
-  }
-  inner.set(id, el);
+  const isPage = source.handle === dom;
+  const cached = isPage ? liveAdoptedWrapper(id) : source.wrappers.get(id);
+  if (cached && (isPage || !ownerDoc || cached.ownerDocument === ownerDoc)) return cached;
+  const el = new ParsedElement(source, id, ownerDoc);
+  source.wrappers.set(id, el);
   return el;
 }
 
@@ -253,10 +238,10 @@ function runParsedQuery<T>(selectorArg: unknown, none: T, query: (selector: stri
   }
 }
 
-// Moves `child` out of its tree into `handle` and returns its id there. A page wrapper's class only
+// Moves `child` out of its tree into `source` and returns its id there. A page wrapper's class only
 // works on the page, so it keeps the removed original and the parsed document gets a copy.
 function moveIntoParsed(
-  handle: DomHandle,
+  source: ParsedSource,
   child: AdoptableNode,
   ownerDoc: ParsedOwnerDocumentValue,
 ): number {
@@ -272,11 +257,11 @@ function moveIntoParsed(
     parent?.removeChild(node);
   }
   if (!isParserWrapper) {
-    const copied = copyNodeAcross(dom, child._id, handle);
+    const copied = copyNodeAcross(dom, child._id, source.handle);
     if (copied) return copied[0][1];
   } else {
-    adoptIntoDom(handle, child, ownerDoc);
-    if (parsedHandle(child) === handle) return child._id;
+    adoptIntoDom(source, child, ownerDoc);
+    if (parsedSource(child) === source) return child._id;
   }
   throw notSupported("appendChild: this node cannot move between documents");
 }
@@ -287,7 +272,7 @@ function appendToParsed(
   parent: { _id: number; ownerDocument: ParsedOwnerDocumentValue },
   child: AdoptableNode,
 ): void {
-  const handle = requireParsedHandle(parent);
+  const source = requireParsedSource(parent);
   if (Reflect.get(child, "nodeType") === DOCUMENT_FRAGMENT_NODE) {
     const kids: unknown = Reflect.get(child, "childNodes");
     for (const kid of Array.from(Object(kids) as ArrayLike<AdoptableNode>)) {
@@ -295,7 +280,8 @@ function appendToParsed(
     }
     return;
   }
-  handle.appendChildNode(parent._id, moveIntoParsed(handle, child, parent.ownerDocument));
+  const childId = moveIntoParsed(source, child, parent.ownerDocument);
+  source.handle.appendChildNode(parent._id, childId);
   if (parsedHandle(child)) child.ownerDocument = parent.ownerDocument;
 }
 
@@ -309,8 +295,9 @@ class ParsedElement {
   declare ownerDocument: ParsedOwnerDocumentValue;
   declare namespaceURI: string | null;
   declare prefix: string | null;
-  constructor(handle: DomHandle, id: number, ownerDoc?: ParsedOwnerDocumentValue) {
-    registerParsedHandle(this, handle);
+  constructor(source: ParsedSource, id: number, ownerDoc?: ParsedOwnerDocumentValue) {
+    registerParsedSource(this, source);
+    const { handle } = source;
     this._id = id;
     let info;
     try {
@@ -485,7 +472,7 @@ class ParsedElement {
         continue;
       }
       if (info && info.nodeType === ELEMENT_NODE)
-        out.push(getOrCreateParsedNode(requireParsedHandle(this), id, this.ownerDocument));
+        out.push(getOrCreateParsedNode(requireParsedSource(this), id, this.ownerDocument));
     }
     return out;
   }
@@ -494,7 +481,7 @@ class ParsedElement {
   }
   get childNodes(): Array<ParsedElement | null> {
     return this._childIds().map((id) =>
-      getOrCreateParsedNode(requireParsedHandle(this), id, this.ownerDocument),
+      getOrCreateParsedNode(requireParsedSource(this), id, this.ownerDocument),
     );
   }
   normalize(): void {
@@ -503,13 +490,13 @@ class ParsedElement {
   get firstChild(): ParsedElement | null {
     const ids = this._childIds();
     return ids.length > 0
-      ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this.ownerDocument)
+      ? getOrCreateParsedNode(requireParsedSource(this), ids[0], this.ownerDocument)
       : null;
   }
   get lastChild(): ParsedElement | null {
     const ids = this._childIds();
     return ids.length > 0
-      ? getOrCreateParsedNode(requireParsedHandle(this), ids[ids.length - 1], this.ownerDocument)
+      ? getOrCreateParsedNode(requireParsedSource(this), ids[ids.length - 1], this.ownerDocument)
       : null;
   }
   get firstElementChild(): ParsedElement | null {
@@ -536,7 +523,7 @@ class ParsedElement {
     }
     if (!info) return null;
     if (info.nodeType === DOCUMENT_NODE) return this.ownerDocument || null;
-    return getOrCreateParsedNode(requireParsedHandle(this), pid, this.ownerDocument);
+    return getOrCreateParsedNode(requireParsedSource(this), pid, this.ownerDocument);
   }
   get parentElement(): ParsedOwnerDocumentValue | ParsedElement {
     const p = this.parentNode;
@@ -563,7 +550,7 @@ class ParsedElement {
     const siblingId = index < 0 ? undefined : siblings[index + offset];
     return siblingId === undefined
       ? null
-      : getOrCreateParsedNode(requireParsedHandle(this), siblingId, this.ownerDocument);
+      : getOrCreateParsedNode(requireParsedSource(this), siblingId, this.ownerDocument);
   }
   querySelector(selector: unknown): ParsedElement | null {
     if (arguments.length === 0) {
@@ -573,7 +560,7 @@ class ParsedElement {
       requireParsedHandle(this).querySelectorInSubtree(this._id, text),
     );
     return id >= 0
-      ? getOrCreateParsedNode(requireParsedHandle(this), id, this.ownerDocument)
+      ? getOrCreateParsedNode(requireParsedSource(this), id, this.ownerDocument)
       : null;
   }
   querySelectorAll(selector: unknown): ReadonlyArray<ParsedElement | null> {
@@ -584,7 +571,7 @@ class ParsedElement {
       Array.from(requireParsedHandle(this).querySelectorAllInSubtree(this._id, text)),
     );
     const arr = ids.map((id) =>
-      getOrCreateParsedNode(requireParsedHandle(this), id, this.ownerDocument),
+      getOrCreateParsedNode(requireParsedSource(this), id, this.ownerDocument),
     );
     Object.setPrototypeOf(arr, NodeListCls.prototype);
     Object.freeze(arr);
@@ -725,7 +712,7 @@ class ParsedElement {
         throw notSupported("cloneNode: wasm trap");
       }
     }
-    return getOrCreateParsedNode(requireParsedHandle(this), newId, this.ownerDocument);
+    return getOrCreateParsedNode(requireParsedSource(this), newId, this.ownerDocument);
   }
   removeAttribute(name: unknown): void {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
@@ -747,8 +734,8 @@ class ParsedFragment {
   declare nodeName: string;
   declare ownerDocument: ParsedOwnerDocumentValue;
   declare parentNode: ParsedNode | ParsedOwnerDocumentValue;
-  constructor(handle: DomHandle, id: number, ownerDoc: ParsedOwnerDocumentValue) {
-    registerParsedHandle(this, handle);
+  constructor(source: ParsedSource, id: number, ownerDoc: ParsedOwnerDocumentValue) {
+    registerParsedSource(this, source);
     this._id = id;
     this.nodeType = DOCUMENT_FRAGMENT_NODE;
     this.nodeName = "#document-fragment";
@@ -766,7 +753,7 @@ class ParsedFragment {
       return [];
     }
     return kids.map((cid) =>
-      getOrCreateParsedNode(requireParsedHandle(this), cid, this.ownerDocument),
+      getOrCreateParsedNode(requireParsedSource(this), cid, this.ownerDocument),
     );
   }
   get children(): Array<ParsedElement | null> {
@@ -785,7 +772,7 @@ class ParsedFragment {
         continue;
       }
       if (info && info.nodeType === ELEMENT_NODE)
-        out.push(getOrCreateParsedNode(requireParsedHandle(this), cid, this.ownerDocument));
+        out.push(getOrCreateParsedNode(requireParsedSource(this), cid, this.ownerDocument));
     }
     return out;
   }
@@ -841,7 +828,7 @@ class ParsedFragment {
       );
     }
     return id >= 0
-      ? getOrCreateParsedNode(requireParsedHandle(this), id, this.ownerDocument)
+      ? getOrCreateParsedNode(requireParsedSource(this), id, this.ownerDocument)
       : null;
   }
   querySelectorAll(selector: unknown): ReadonlyArray<ParsedElement | null> {
@@ -868,7 +855,7 @@ class ParsedFragment {
       );
     }
     const arr = ids.map((id) =>
-      getOrCreateParsedNode(requireParsedHandle(this), id, this.ownerDocument),
+      getOrCreateParsedNode(requireParsedSource(this), id, this.ownerDocument),
     );
     Object.setPrototypeOf(arr, NodeListCls.prototype);
     Object.freeze(arr);
@@ -914,7 +901,8 @@ Object.assign(ParsedElement.prototype, {
   NOTATION_NODE: 12,
 });
 
-// Parsed documents own separate wasm handles; release them when the document becomes unreachable.
+// Parsed documents own separate wasm handles; release one when nothing can reach the document or
+// a wrapper of its nodes any more.
 const domHandleFinalizer =
   typeof FinalizationRegistry !== "undefined"
     ? new FinalizationRegistry((heldHandle: DomHandle) => {
@@ -984,7 +972,11 @@ class ParsedDocument {
   declare parentNode: null;
   declare parentElement: null;
   constructor(handle: DomHandle, baseUrl: string, contentType?: string, compatMode?: string) {
-    registerParsedHandle(this, handle);
+    const source: ParsedSource = { handle, wrappers: new Map() };
+    registerParsedSource(this, source);
+    // The registry holds the handle, so its target must be what every wrapper of the document
+    // holds: a script can keep one node after it lets the document go.
+    if (domHandleFinalizer) registerFinalizationHeld(domHandleFinalizer, source, handle);
     this._baseUrl = baseUrl;
     this._contentType = contentType || "text/html";
     this._characterSet = "UTF-8";
@@ -997,9 +989,6 @@ class ParsedDocument {
     this.defaultView = null;
     this.parentNode = null;
     this.parentElement = null;
-    if (domHandleFinalizer) {
-      registerFinalizationHeld(domHandleFinalizer, this, handle);
-    }
   }
   get URL(): string {
     return this._baseUrl;
@@ -1082,7 +1071,8 @@ class ParsedDocument {
   get styleSheets(): Array<InstanceType<typeof CSSStyleSheetCtor>> {
     const list: Array<InstanceType<typeof CSSStyleSheetCtor>> = [];
     try {
-      const handle = requireParsedHandle(this);
+      const source = requireParsedSource(this);
+      const { handle } = source;
       const ids = Array.from<number>(
         handle.querySelectorAllInSubtree(handle.documentNodeId(), "style, link[rel='stylesheet']"),
       );
@@ -1095,7 +1085,7 @@ class ParsedDocument {
         } catch {}
         if (text) sheet.replaceSync(text);
         try {
-          styleSheetFields(sheet).ownerNode = getOrCreateParsedNode(handle, id, this);
+          styleSheetFields(sheet).ownerNode = getOrCreateParsedNode(source, id, this);
         } catch {}
         list.push(sheet);
       }
@@ -1116,7 +1106,8 @@ class ParsedDocument {
     }
   }
   get documentElement(): ParsedElement | null {
-    const handle = requireParsedHandle(this);
+    const source = requireParsedSource(this);
+    const { handle } = source;
     const rootId = handle.documentNodeId();
     let kids;
     try {
@@ -1132,7 +1123,7 @@ class ParsedDocument {
         continue;
       }
       if (info && info.nodeType === ELEMENT_NODE) {
-        return getOrCreateParsedNode(handle, id, this);
+        return getOrCreateParsedNode(source, id, this);
       }
     }
     return null;
@@ -1148,7 +1139,7 @@ class ParsedDocument {
     } catch {
       return null;
     }
-    return ids.length > 0 ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this) : null;
+    return ids.length > 0 ? getOrCreateParsedNode(requireParsedSource(this), ids[0], this) : null;
   }
   get head(): ParsedElement | null {
     let ids;
@@ -1157,7 +1148,7 @@ class ParsedDocument {
     } catch {
       return null;
     }
-    return ids.length > 0 ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this) : null;
+    return ids.length > 0 ? getOrCreateParsedNode(requireParsedSource(this), ids[0], this) : null;
   }
   get children(): ParsedElement[] {
     const docEl = this.documentElement;
@@ -1167,9 +1158,10 @@ class ParsedDocument {
     normalizeParsedSubtree(this);
   }
   get childNodes(): Array<ParsedElement | null> {
-    const handle = requireParsedHandle(this);
+    const source = requireParsedSource(this);
+    const { handle } = source;
     const ids = Array.from<number>(handle.childIds(handle.documentNodeId()));
-    return ids.map((id) => getOrCreateParsedNode(handle, id, this));
+    return ids.map((id) => getOrCreateParsedNode(source, id, this));
   }
   get firstChild(): ParsedElement | null {
     return this.childNodes[0] ?? null;
@@ -1195,7 +1187,7 @@ class ParsedDocument {
         "SyntaxError",
       );
     }
-    return id >= 0 ? getOrCreateParsedNode(requireParsedHandle(this), id, this) : null;
+    return id >= 0 ? getOrCreateParsedNode(requireParsedSource(this), id, this) : null;
   }
   querySelectorAll(selector: unknown): ReadonlyArray<ParsedElement | null> {
     if (arguments.length === 0) {
@@ -1220,7 +1212,7 @@ class ParsedDocument {
         "SyntaxError",
       );
     }
-    const arr = ids.map((id) => getOrCreateParsedNode(requireParsedHandle(this), id, this));
+    const arr = ids.map((id) => getOrCreateParsedNode(requireParsedSource(this), id, this));
     Object.setPrototypeOf(arr, NodeListCls.prototype);
     Object.freeze(arr);
     return arr;
@@ -1257,7 +1249,7 @@ class ParsedDocument {
     } catch (e) {
       throw new Error("createElement: wasm trap: " + (e instanceof Error ? e.message : String(e)));
     }
-    const el = parsedNodeFor(requireParsedHandle(this), id, this);
+    const el = parsedNodeFor(requireParsedSource(this), id, this);
     el.ownerDocument = this;
     el.namespaceURI = ns;
     return el;
@@ -1277,7 +1269,7 @@ class ParsedDocument {
         "createElementNS: wasm trap: " + (e instanceof Error ? e.message : String(e)),
       );
     }
-    const el = parsedNodeFor(requireParsedHandle(this), id, this);
+    const el = parsedNodeFor(requireParsedSource(this), id, this);
     el.namespaceURI = ns;
     el.prefix = prefix;
     return el;
@@ -1292,7 +1284,7 @@ class ParsedDocument {
     } catch (e) {
       throw new Error("createTextNode: wasm trap: " + (e instanceof Error ? e.message : String(e)));
     }
-    const el = parsedNodeFor(requireParsedHandle(this), id, this);
+    const el = parsedNodeFor(requireParsedSource(this), id, this);
     el.ownerDocument = this;
     return el;
   }
@@ -1308,7 +1300,7 @@ class ParsedDocument {
         "createDocumentFragment: wasm trap: " + (e instanceof Error ? e.message : String(e)),
       );
     }
-    return new ParsedFragment(requireParsedHandle(this), id, this);
+    return new ParsedFragment(requireParsedSource(this), id, this);
   }
   createRange(): RangeImpl {
     return new RangeImpl(this);
