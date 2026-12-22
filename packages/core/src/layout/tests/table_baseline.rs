@@ -506,7 +506,7 @@ fn whitespace_between_cells_creates_no_cell() {
     assert!(close(b.0, a.0 + a.2), "the cells are adjacent: {a:?} {b:?}");
 }
 
-// CSS 2.1 §17.4: caption rows size to their content, so a table's definite height goes to
+// CSS 2.1 §17.4: a caption sits outside the table grid, so a definite height goes to
 // its content rows.
 #[test]
 fn caption_rows_do_not_take_the_tables_definite_height() {
@@ -521,16 +521,16 @@ fn caption_rows_do_not_take_the_tables_definite_height() {
     let (_, cell_top, _, cell_height) = rect(&dom, "#cell");
 
     assert!(
-        close(table_height, 100.0),
-        "the table keeps its height: {table_height}"
+        close(table_height, 120.0),
+        "the caption adds to the table's height: {table_height}"
     );
     assert!(
         close(cap_height, 20.0),
         "the caption keeps its intrinsic height: {cap_height}"
     );
     assert!(
-        close(cell_height, 80.0),
-        "the content row takes the rest: caption {cap_top}+{cap_height}, cell {cell_top}+{cell_height}"
+        close(cell_height, 100.0),
+        "the content row takes the whole height: caption {cap_top}+{cap_height}, cell {cell_top}+{cell_height}"
     );
     assert!(
         close(cell_top + cell_height, table_top + table_height),

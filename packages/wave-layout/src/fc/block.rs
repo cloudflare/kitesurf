@@ -329,7 +329,8 @@ mod inner {
         let (content_origin_x, content_origin_y) = (border[3] + padding[3], border[0] + padding[0]);
         let quirks_inherited = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { None };
         let definite_from_space = if space.definite_block { space.pct_block.or(space.fixed_block) } else { None };
-        let child_pct_block = explicit_content.or(definite_from_space).or(quirks_inherited);
+        let look_through = if node.kind == BoxKind::AnonymousBlock { block_basis } else { None };
+        let child_pct_block = explicit_content.or(look_through).or(definite_from_space).or(quirks_inherited);
         let margin = logical_to_physical_margins(LogicalMargins {
             inline_start: Some(margin_inline_start), inline_end: Some(margin_inline_end),
             block_start: Some(margin_block_start_initial), block_end: Some(margin_block_end_initial),
@@ -392,7 +393,7 @@ mod inner {
             marker: ctx.line_marker(box_id),
             ctx, exclusions, space, content_inline: layout_inline, content_phys: provisional_phys,
             span_inline: multicol_spec.map(|_| content_inline),
-            definite_content_block: explicit_content, child_pct_block,
+            definite_content_block: explicit_content.or(look_through), child_pct_block,
             mode, dir: box_dir, content_origin_x, content_origin_y,
             logical_padding: own_padding,
             border_start: LogicalPoint { inline: edges.logical.border.inline_start, block: edges.logical.border.block_start },

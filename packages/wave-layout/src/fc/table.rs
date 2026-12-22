@@ -47,6 +47,7 @@ struct Structure {
     col_groups: Vec<(usize, usize, BoxId)>,
     collapsed_rows: Vec<bool>,
     collapsed_cols: Vec<bool>,
+    empty_groups: Vec<(usize, BoxId)>,
 }
 #[derive(Default)]
 struct OccGrid {
@@ -260,6 +261,11 @@ fn row_table_baseline(
         .map(|&idx| cell_rects[idx].to_logical(phys_table_size, mode, dir).origin.block)
         .fold(None, |acc: Option<f32>, block| Some(acc.map_or(block, |old| old.min(block))))?;
     if has_baseline { Some(first_block + row_baseline) } else { Some(row_y + row_height) }
+}
+#[rustfmt::skip]
+fn cell_column_visible(st: &Structure, cell: &Cell) -> bool {
+    let col_end = (cell.col + cell.col_span).min(st.cols);
+    (cell.col..col_end).any(|c| !st.collapsed_cols.get(c).copied().unwrap_or(false))
 }
 #[rustfmt::skip]
 fn cell_visible(st: &Structure, cell: &Cell) -> bool {
@@ -521,7 +527,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             for idx in 0..st.cells.len() {
                 let cell = st.cells[idx];
                 if (cell.col_span == 1) != (pass == 0) { continue; }
-                if !cell_visible(st, &cell) { continue; }
+                if !cell_column_visible(st, &cell) { continue; }
                 let Some(style) = style_of(boxes, cell.box_id) else { continue };
                 let p = padding_edges(style, basis);
                 let b = cell_border(style, col, &cell);
@@ -738,15 +744,17 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         }
         laid
     }
-    fn row_offsets(&self, st: &Structure, table: &BoxStyle) -> Vec<(f32, f32)> {
+    // A percentage counts only against the height specified on the direct parent: the row for a
+    // cell, the group for a row, the table for a group.
+    fn row_offsets(&self, st: &Structure, table: &BoxStyle, table_block: Option<f32>) -> Vec<(f32, f32)> {
         let boxes = self.boxes;
-        let (tw, th, dir) = (specified_px(table.width), specified_px(table.height), table.direction);
+        let (tw, dir) = (specified_px(table.width), table.direction);
         st.rows.iter().map(|&(rid, gid)| {
             let group = gid.and_then(|id| style_of(boxes, id));
-            let gh = group.and_then(|s| specified_px(s.height));
-            let (gx, gy) = group.map_or((0.0, 0.0), |s| relative_offset_dir(s, tw, th, dir));
+            let (gx, gy) = group.map_or((0.0, 0.0), |s| relative_offset_dir(s, tw, table_block, dir));
+            let group_block = group.and_then(|s| specified_px(s.height));
             let row = rid.and_then(|id| style_of(boxes, id));
-            let (rx, ry) = row.map_or((0.0, 0.0), |s| relative_offset_dir(s, tw, gh.or(th), dir));
+            let (rx, ry) = row.map_or((0.0, 0.0), |s| relative_offset_dir(s, tw, group_block, dir));
             (gx + rx, gy + ry)
         }).collect()
     }
@@ -1218,7 +1226,8 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let grid_border_top = top_total;
     let grid_top = grid_border_top + top_inset;
     let grid_x = left + sx;
-    let offsets = run.row_offsets(&st, style);
+    let table_block = explicit_border_h.map(|height| (height - pb_block).max(0.0));
+    let offsets = run.row_offsets(&st, style, table_block);
     let mut laid = run.plan_cells(&st, collapsed.as_ref(), &widths, sx);
     let col_x = axis_positions(&widths, grid_x, sx);
     let mut row_cells: Vec<Vec<usize>> = vec![Vec::new(); st.rows.len()];
@@ -1296,10 +1305,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         }
     }
     let base_grid_border = pb_block + if st.rows.is_empty() { 0.0 } else { rows.iter().sum::<f32>() + sy * (st.rows.len() as f32 + 1.0) };
-    let desired_grid = match explicit_border_h {
-        Some(h) => if st.rows.is_empty() { h } else { (h - top_total - bottom_total).max(0.0) },
-        None => base_grid_border,
-    };
+    let desired_grid = explicit_border_h.unwrap_or(base_grid_border);
     let target_grid_border = desired_grid.max(min_h).min(max_h.max(min_h));
     if target_grid_border > base_grid_border + 1e-4 && !rows.is_empty() {
         distribute_row_extra(&mut rows, &row_definite, target_grid_border - base_grid_border);
@@ -1320,9 +1326,21 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let x = col_x.get(cell.col).copied().unwrap_or(grid_x) + ox;
         let y = row_y_positions.get(cell.row).copied().unwrap_or(grid_top + sy) + oy;
         if !cell_visible(&st, &cell) {
-            cell_heights[idx] = 0.0;
-            cell_base_y[idx] = y;
-            cell_rects[idx] = rect(x, y, 0.0, 0.0);
+            let row_end = (cell.row + cell.row_span).min(st.rows.len());
+            let row_collapsed = (cell.row..row_end)
+                .all(|r| st.collapsed_rows.get(r).copied().unwrap_or(false));
+            let col_collapsed = !cell_column_visible(&st, &cell);
+            let spanned = spanned_size(&rows, cell.row, cell.row_span, sy);
+            let w = if col_collapsed { 0.0 } else { laid[idx].width };
+            let h = if row_collapsed { 0.0 } else { spanned };
+            cell_heights[idx] = h;
+            let logical = LogicalRect {
+                origin: crate::geometry::LogicalPoint { inline: x, block: y },
+                size: LogicalSize { inline: w, block: h },
+            };
+            let physical = logical.to_physical(phys_table_size, table_mode, table_dir);
+            cell_base_y[idx] = physical.y;
+            cell_rects[idx] = physical;
             continue;
         }
         let cs = style_of(boxes, cell.box_id);
@@ -1331,7 +1349,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let spanned = spanned_size(&rows, cell.row, cell.row_span, sy);
         let h = if row_def || !explicit_h || definite_width { spanned.max(laid[idx].natural) } else { laid[idx].natural };
         cell_heights[idx] = h;
-        let (rel_x, rel_y) = cs.map_or((0.0, 0.0), |s| relative_offset_table(s, Some(laid[idx].width), Some(h)));
+        let row_style = st.rows.get(cell.row).and_then(|row| row.0).and_then(|id| style_of(boxes, id));
+        let row_block = row_style.and_then(|s| specified_px(s.height));
+        let (rel_x, rel_y) = cs.map_or((0.0, 0.0), |s| relative_offset_table(s, Some(laid[idx].width), row_block));
         let logical = LogicalRect {
             origin: crate::geometry::LogicalPoint { inline: x + rel_x, block: y + rel_y },
             size: LogicalSize { inline: laid[idx].width, block: h },
@@ -1364,13 +1384,17 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         inline: (grid_x, inline_end),
         block: &block,
         offsets: &offsets,
-        basis: (specified_px(style.width), specified_px(style.height)),
+        basis: (specified_px(style.width), table_block),
         relative_dir: style.direction,
         table: phys_table_size,
         mode: table_mode,
         dir: table_dir,
     });
     let parts = allocate_part_fragments(run.ctx, boxes, &st, grid_frag, row_rects, group_rects, top_total);
+    allocate_empty_group_fragments(
+        run.ctx, boxes, &st, grid_frag, grid_x, inline_end, top_total, grid_top, &block,
+        phys_table_size, table_mode, table_dir,
+    );
     let mut table_baseline: Option<f32> = None;
     // Every positioned row and group puts its boxes in this one table fragment, so ordering
     // them per row would scan all the other rows once for each.
@@ -1615,10 +1639,13 @@ fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: BoxId) -> S
         }
         let pstart = placements.len();
         let mut last_anon: Option<usize> = None;
+        let mut had_row = false;
         for raw in boxes.children(child) {
             if boxes.get(raw).map(|n| n.kind) != Some(BoxKind::TableRow) { continue; }
+            had_row = true;
             push_row_placement(boxes, &mut st, &mut placements, raw, Some(child), &mut last_anon);
         }
+        if !had_row { st.empty_groups.push((st.rows.len(), child)); }
         let end = st.rows.len();
         for p in &mut placements[pstart..] { p.2 = end; }
         idx += 1;
@@ -1871,6 +1898,37 @@ fn alloc_column_fragment(ctx: &mut Ctx<'_>, boxes: &BoxTree, grid_frag: Fragment
     ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden);
     ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none);
     ctx.fragments.append_child(grid_frag, frag);
+}
+#[rustfmt::skip]
+fn allocate_empty_group_fragments(
+    ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, grid_frag: FragmentId,
+    x: f32, inline_end: f32, top_total: f32, grid_top: f32, block: &[(f32, f32)],
+    phys_table_size: PhysicalSize, table_mode: WritingMode, table_dir: Direction,
+) {
+    for &(row_index, gid) in &st.empty_groups {
+        let (Some(node), Some(style)) = (boxes.get(gid), style_of(boxes, gid)) else { continue; };
+        let block_y = if row_index == 0 {
+            grid_top
+        } else {
+            block.get(row_index - 1).map_or(grid_top, |row| row.1)
+        };
+        let logical = LogicalRect {
+            origin: crate::geometry::LogicalPoint { inline: x, block: block_y },
+            size: LogicalSize { inline: (inline_end - x).max(0.0), block: 0.0 },
+        };
+        let physical = logical.to_physical(phys_table_size, table_mode, table_dir);
+        let local = rect(physical.x, physical.y - top_total, physical.width, physical.height);
+        let frag = ctx.fragments.alloc_fragment(
+            FragmentInit::new(gid, node.node_id, local)
+                .z_index(style.z_index)
+                .stacking_context(style.creates_stacking_context(false))
+                .positioned(style.position != PositionKind::Static),
+        );
+        ctx.fragments.set_transform(frag, style.transform(), style.transform_origin_pct());
+        ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden);
+        ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none);
+        ctx.fragments.append_child(grid_frag, frag);
+    }
 }
 #[rustfmt::skip]
 fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, grid_frag: FragmentId, row_rects: Vec<PhysicalRect>, group_rects: Vec<PhysicalRect>, top_total: f32) -> PartFrags {
@@ -2636,7 +2694,7 @@ mod tests {
     }
 
     #[test]
-    fn captions_consume_the_tables_definite_height() {
+    fn captions_sit_outside_the_tables_definite_height() {
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
             width: LengthPctAuto::Px(200.0), height: LengthPctAuto::Px(200.0), ..BoxStyle::default()
@@ -2648,10 +2706,10 @@ mod tests {
             caption_side: CaptionSide::Bottom, height: LengthPctAuto::Px(25.0), ..BoxStyle::default()
         });
         let (frags, root) = layout(&tree, table);
-        close(abs_rect(&frags, root, table).height, 200.0);
+        close(abs_rect(&frags, root, table).height, 240.0);
         rect_is(abs_rect(&frags, root, top), (0.0, 0.0, 200.0, 15.0));
-        rect_is(abs_rect(&frags, root, c), (0.0, 15.0, 200.0, 160.0));
-        rect_is(abs_rect(&frags, root, bottom), (0.0, 175.0, 200.0, 25.0));
+        rect_is(abs_rect(&frags, root, c), (0.0, 15.0, 200.0, 200.0));
+        rect_is(abs_rect(&frags, root, bottom), (0.0, 215.0, 200.0, 25.0));
     }
 
     #[test]
@@ -3195,5 +3253,157 @@ mod tests {
         close(frag.border_rect.width, 100.0);
         close(frag.border_rect.height, 100.0);
         close(frag.first_baseline().expect("baseline"), 100.0);
+    }
+
+    fn find_box_by_node(boxes: &BoxTree, node: wave_dom::NodeId) -> BoxId {
+        let root = boxes.root().expect("box root");
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if boxes.get(id).is_some_and(|n| n.node_id == Some(node)) { return id; }
+            stack.extend(boxes.children(id));
+        }
+        panic!("missing box for node");
+    }
+
+    fn layout_document_table(
+        html: &str,
+        selector: &str,
+    ) -> (wave_dom::Document, BoxTree, FragmentTree, FragmentId) {
+        let mut doc = wave_dom::Document::from_html(html);
+        doc.resolve_styles();
+        let boxes = crate::box_builder::build_box_tree(&doc);
+        let node = doc.query_selector(doc.root(), selector).expect("selector").expect("table");
+        let table = find_box_by_node(&boxes, node);
+        let mut text = TextContext::new();
+        let mut fragments = FragmentTree::new();
+        let mut cache = LayoutCache::new();
+        let space = space();
+        let root = {
+            let mut ctx = LayoutCtx::new(Some(&doc), &boxes, &mut text, &mut fragments, &mut cache);
+            layout_table(&mut ctx, table, &space)
+        };
+        (doc, boxes, fragments, root)
+    }
+
+    #[test]
+    fn table_parts_resolve_percent_insets_against_their_parent() {
+        let pct_style = |pct: f32| BoxStyle {
+            position: PositionKind::Relative,
+            inset: [LengthPctAuto::Percent(pct), LengthPctAuto::Auto, LengthPctAuto::Auto, LengthPctAuto::Auto],
+            ..BoxStyle::default()
+        };
+        let mut tree = BoxTree::new();
+        let table = add(&mut tree, None, BoxKind::Table, BoxStyle::default());
+        let r = row(&mut tree, table, BoxStyle::default());
+        let c = cell(&mut tree, r, BoxStyle {
+            width: LengthPctAuto::Px(100.0), height: LengthPctAuto::Px(100.0), ..pct_style(1.0)
+        }, 1, 1);
+        let (frags, root) = layout(&tree, table);
+        close(abs_rect(&frags, root, c).y, 0.0);
+
+        let mut tree = BoxTree::new();
+        let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
+            width: LengthPctAuto::Px(100.0), height: LengthPctAuto::Px(100.0), ..BoxStyle::default()
+        });
+        let r = row(&mut tree, table, BoxStyle::default());
+        let c = cell(&mut tree, r, BoxStyle {
+            width: LengthPctAuto::Px(100.0), height: LengthPctAuto::Px(100.0), ..pct_style(0.5)
+        }, 1, 1);
+        let (frags, root) = layout(&tree, table);
+        close(abs_rect(&frags, root, c).y, 0.0);
+
+        let mut tree = BoxTree::new();
+        let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
+            width: LengthPctAuto::Px(100.0), height: LengthPctAuto::Px(100.0), ..BoxStyle::default()
+        });
+        let r = row(&mut tree, table, pct_style(0.5));
+        let c = cell(&mut tree, r, px(100.0, 100.0), 1, 1);
+        let (frags, root) = layout(&tree, table);
+        close(abs_rect(&frags, root, r).y, 0.0);
+        close(abs_rect(&frags, root, c).y, 0.0);
+
+        let mut tree = BoxTree::new();
+        let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
+            width: LengthPctAuto::Px(100.0), height: LengthPctAuto::Px(100.0), ..BoxStyle::default()
+        });
+        let group = add(&mut tree, Some(table), BoxKind::TableRowGroup, pct_style(0.5));
+        let r = row(&mut tree, group, BoxStyle::default());
+        let c = cell(&mut tree, r, px(100.0, 100.0), 1, 1);
+        let (frags, root) = layout(&tree, table);
+        close(abs_rect(&frags, root, group).y, 50.0);
+        close(abs_rect(&frags, root, r).y, 50.0);
+        close(abs_rect(&frags, root, c).y, 50.0);
+
+        let mut tree = BoxTree::new();
+        let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
+            width: LengthPctAuto::Px(100.0), height: LengthPctAuto::Px(100.0), ..BoxStyle::default()
+        });
+        let r = row(&mut tree, table, BoxStyle::default());
+        let c = cell(&mut tree, r, BoxStyle {
+            width: LengthPctAuto::Px(100.0), height: LengthPctAuto::Px(100.0),
+            position: PositionKind::Relative,
+            inset: [LengthPctAuto::Px(50.0), LengthPctAuto::Auto, LengthPctAuto::Auto, LengthPctAuto::Auto],
+            ..BoxStyle::default()
+        }, 1, 1);
+        let (frags, root) = layout(&tree, table);
+        close(abs_rect(&frags, root, c).y, 50.0);
+    }
+
+    #[test]
+    fn collapsed_row_cells_keep_column_width() {
+        let html = "<!DOCTYPE html><style>body{margin:0}table{border-collapse:separate;border-spacing:0}tr{display:table-row}td{display:table-cell;padding:0}</style>\
+                    <table id=t><tr id=r1 style='visibility:collapse'><td id=a style='height:50px;width:100px'></td></tr>\
+                    <tr id=r2><td id=b style='height:50px;width:20px'></td></tr></table>";
+        let (doc, boxes, frags, root) = layout_document_table(html, "#t");
+        let node = |id: &str| doc.query_selector(doc.root(), &format!("#{id}")).expect("selector").expect("node");
+        let table = find_box_by_node(&boxes, node("t"));
+        let r1 = find_box_by_node(&boxes, node("r1"));
+        let a = find_box_by_node(&boxes, node("a"));
+        let b = find_box_by_node(&boxes, node("b"));
+        close(abs_rect(&frags, root, table).width, 100.0);
+        close(abs_rect(&frags, root, r1).height, 0.0);
+        rect_is(abs_rect(&frags, root, a), (0.0, 0.0, 100.0, 0.0));
+        rect_is(abs_rect(&frags, root, b), (0.0, 0.0, 100.0, 50.0));
+
+        let html = "<!DOCTYPE html><style>body{margin:0}table{border-collapse:separate;border-spacing:0}td{display:table-cell;padding:0}</style>\
+                    <table id=t2><col id=c1 style='visibility:collapse;width:100px'><col id=c2 style='width:30px'>\
+                    <tr><td id=a2 style='height:50px'></td><td id=b2 style='height:50px'></td></tr></table>";
+        let (doc, boxes, frags, root) = layout_document_table(html, "#t2");
+        let node = |id: &str| doc.query_selector(doc.root(), &format!("#{id}")).expect("selector").expect("node");
+        let a = find_box_by_node(&boxes, node("a2"));
+        let b = find_box_by_node(&boxes, node("b2"));
+        rect_is(abs_rect(&frags, root, a), (0.0, 0.0, 0.0, 50.0));
+        rect_is(abs_rect(&frags, root, b), (0.0, 0.0, 30.0, 50.0));
+    }
+
+    #[test]
+    fn empty_row_group_sits_at_grid_origin() {
+        let mut tree = BoxTree::new();
+        let style = BoxStyle { border_spacing: (10.0, 10.0), ..BoxStyle::default() };
+        let table = add(&mut tree, None, BoxKind::Table, style);
+        let empty = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle::default());
+        let body = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle::default());
+        let r = row(&mut tree, body, BoxStyle::default());
+        cell(&mut tree, r, px(100.0, 100.0), 1, 1);
+        let (frags, root) = layout(&tree, table);
+        rect_is(abs_rect(&frags, root, empty), (10.0, 0.0, 100.0, 0.0));
+        rect_is(abs_rect(&frags, root, body), (10.0, 10.0, 100.0, 100.0));
+
+        let mut tree = BoxTree::new();
+        let style = BoxStyle { border_spacing: (10.0, 10.0), ..BoxStyle::default() };
+        let table = add(&mut tree, None, BoxKind::Table, style);
+        let g1 = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle::default());
+        let r1 = row(&mut tree, g1, BoxStyle::default());
+        cell(&mut tree, r1, px(100.0, 100.0), 1, 1);
+        let between = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle::default());
+        let g2 = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle::default());
+        let r2 = row(&mut tree, g2, BoxStyle::default());
+        cell(&mut tree, r2, px(100.0, 100.0), 1, 1);
+        let after = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle::default());
+        let (frags, root) = layout(&tree, table);
+        rect_is(abs_rect(&frags, root, g1), (10.0, 10.0, 100.0, 100.0));
+        rect_is(abs_rect(&frags, root, between), (10.0, 110.0, 100.0, 0.0));
+        rect_is(abs_rect(&frags, root, g2), (10.0, 120.0, 100.0, 100.0));
+        rect_is(abs_rect(&frags, root, after), (10.0, 220.0, 100.0, 0.0));
     }
 }

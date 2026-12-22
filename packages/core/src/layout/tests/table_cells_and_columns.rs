@@ -207,3 +207,109 @@ fn a_row_inside_a_row_keeps_its_own_width() {
     );
     assert_eq!(got, [[100.0, 0.0, 100.0, 10.0]]);
 }
+
+#[test]
+fn table_parts_resolve_percentage_offsets_against_their_direct_parent() {
+    const R: &str = "position:relative;top:50%";
+    // Styles of the table, group, row and cell, and the shift of the part with the offset.
+    let cases = [
+        ("height:200px", "", R, "", 0.0),
+        ("height:200px", "", "", R, 0.0),
+        ("", "height:200px", "", R, 0.0),
+        ("", "", "height:200px", R, 100.0),
+        ("height:200px", "height:100px", R, "", 50.0),
+        ("height:200px", "", "height:100px", R, 50.0),
+        ("height:200px", R, "", "", 100.0),
+        (
+            "height:200px;border:10px solid;box-sizing:border-box",
+            R,
+            "",
+            "",
+            90.0,
+        ),
+        ("min-height:200px", R, "", "", 0.0),
+        ("", "", "height:20px", R, 10.0),
+    ];
+    for (table, group, row, cell, shift) in cases {
+        let page = |offset: &str| {
+            let html = format!(
+                "<!DOCTYPE html><style>body{{margin:0}}table{{border-spacing:0}}td{{padding:0}}\
+                 td>div{{width:50px;height:50px}}</style><table style='{table}'>\
+                 <tbody style='{group}'><tr style='{row}'><td style='{cell}'><div></div></table>"
+            );
+            rects(&html.replace("top:50%", offset), "td")[0][1]
+        };
+        let case = format!("{table}|{group}|{row}|{cell}");
+        assert_eq!(page("top:50%") - page("top:0"), shift, "{case}");
+    }
+}
+
+#[test]
+fn table_captions_sit_outside_the_definite_height() {
+    let html = "<!DOCTYPE html><body style=\"margin:0\"><style>table{border-collapse:separate;border-spacing:0}td{padding:0;width:20px}</style>\
+        <table id=\"t\" style=\"height:100px\"><caption id=\"cap\">cap</caption><tr><td id=\"c\" style=\"height:20px\"></td></tr></table></body>";
+    let table = rects(html, "#t")[0];
+    let cap = rects(html, "#cap")[0];
+    let cell = rects(html, "#c")[0];
+    assert_eq!(cell[3], 100.0);
+    assert_eq!(table[3], cap[3] + 100.0);
+    assert_eq!(cell[1], cap[1] + cap[3]);
+}
+
+#[test]
+fn collapsed_row_and_column_cells_keep_their_other_axis() {
+    let html = "<!DOCTYPE html><body style=\"margin:0\"><style>table{display:table;border-collapse:separate;border-spacing:0}tr{display:table-row}td{display:table-cell;padding:0}</style>\
+        <table id=\"t\"><tr id=\"r1\" style=\"visibility:collapse\"><td id=\"a\" style=\"height:50px;width:100px\"></td></tr>\
+        <tr><td id=\"b\" style=\"height:50px;width:20px\"></td></tr></table></body>";
+    let table = rects(html, "#t")[0];
+    let r1 = rects(html, "#r1")[0];
+    let a = rects(html, "#a")[0];
+    let b = rects(html, "#b")[0];
+    assert_eq!(table[2], 100.0);
+    assert_eq!(r1[3], 0.0);
+    assert_eq!((a[2], a[3]), (100.0, 0.0));
+    assert_eq!((b[2], b[3]), (100.0, 50.0));
+}
+
+#[test]
+fn empty_row_group_sits_at_grid_origin() {
+    let html = "<!DOCTYPE html><body style=\"margin:0\"><style>\
+        x-table{display:table;border-spacing:10px;position:relative}\
+        x-tbody{display:table-row-group}x-tr{display:table-row}x-td{display:table-cell}</style>\
+        <x-table id=\"t\"><x-tbody id=\"e\"></x-tbody><x-tbody id=\"b\"><x-tr><x-td id=\"c\" style=\"padding:50px\"></x-td></x-tr></x-tbody></x-table></body>";
+    let table = rects(html, "#t")[0];
+    let empty = rects(html, "#e")[0];
+    let body = rects(html, "#b")[0];
+    assert_eq!(empty, [table[0] + 10.0, table[1], 100.0, 0.0]);
+    assert_eq!(body, [table[0] + 10.0, table[1] + 10.0, 100.0, 100.0]);
+}
+
+#[test]
+fn percentage_offsets_look_through_anonymous_blocks() {
+    let page = |outer_height: &str, top: &str| {
+        format!(
+            "<!DOCTYPE html><body style=\"margin:0\">\
+             <div id=\"outer\" style=\"height:{outer_height};width:100px\">\
+             <span style=\"position:relative;top:100px;left:100px\">\
+             <div id=\"inner\" style=\"position:relative;top:{top};left:-100%;width:100px;height:100px\"></div>\
+             </span></div></body>"
+        )
+    };
+    let html = page("100px", "-100%");
+    let outer = rects(&html, "#outer")[0];
+    let inner = rects(&html, "#inner")[0];
+    assert_eq!(outer[1], 0.0);
+    assert_eq!(inner[1], 0.0);
+    let html = page("200px", "-100%");
+    let outer = rects(&html, "#outer")[0];
+    let inner = rects(&html, "#inner")[0];
+    assert_eq!(outer[1], 0.0);
+    assert_eq!(inner[1], -100.0);
+    let html = "<!DOCTYPE html><body style=\"margin:0\">\
+         <div id=\"outer\" style=\"width:100px\">\
+         <span style=\"position:relative\">\
+         <div id=\"inner\" style=\"position:relative;top:-100%;width:100px;height:100px\"></div>\
+         </span></div></body>";
+    let inner = rects(html, "#inner")[0];
+    assert_eq!(inner[1], 0.0);
+}

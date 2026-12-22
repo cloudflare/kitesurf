@@ -2595,49 +2595,85 @@ fn collapsed_h_extent(
     rows: usize,
     x0: f32,
     x1: f32,
+    h: &[CollapsedCandidate],
     v: &[CollapsedCandidate],
+    rtl: bool,
 ) -> (f32, f32) {
-    if r != 0 && r != rows {
-        return (x0, x1);
+    let side = h[r * cols + c].edge.side;
+    let vr = if side == 0 {
+        r.min(rows.saturating_sub(1))
+    } else {
+        r.saturating_sub(1)
+    };
+    let left_half = v[vr * (cols + 1) + c].edge.width.max(0.0) * 0.5;
+    let right_half = v[vr * (cols + 1) + c + 1].edge.width.max(0.0) * 0.5;
+    if rtl {
+        let left = x0 - left_half;
+        let right = if c + 1 == cols {
+            x1 + right_half
+        } else {
+            x1 - right_half
+        };
+        (left, right)
+    } else {
+        let left = if c == 0 {
+            x0 - left_half
+        } else {
+            x0 + left_half
+        };
+        (left, x1 + right_half)
     }
-    let vr = if r == 0 { 0 } else { rows - 1 };
-    let left = if c == 0 {
-        v[vr * (cols + 1)].edge.width.max(0.0) * 0.5
-    } else {
-        0.0
-    };
-    let right = if c + 1 == cols {
-        v[vr * (cols + 1) + cols].edge.width.max(0.0) * 0.5
-    } else {
-        0.0
-    };
-    (x0 - left, x1 + right)
 }
 
 fn collapsed_v_extent(
     c: usize,
     r: usize,
     cols: usize,
-    rows: usize,
     y0: f32,
     y1: f32,
     h: &[CollapsedCandidate],
+    v: &[CollapsedCandidate],
 ) -> (f32, f32) {
-    if c != 0 && c != cols {
-        return (y0, y1);
+    let side = v[r * (cols + 1) + c].edge.side;
+    let hc = if side == 3 {
+        c.min(cols.saturating_sub(1))
+    } else {
+        c.saturating_sub(1)
+    };
+    let top_half = h[r * cols + hc].edge.width.max(0.0) * 0.5;
+    let bottom_half = h[(r + 1) * cols + hc].edge.width.max(0.0) * 0.5;
+    (y0 - top_half, y1 + bottom_half)
+}
+
+// Higher rank paints later: inline-start vertical, top, inline-end vertical, bottom.
+fn collapsed_paint_rank(rtl: bool, side: u8) -> u8 {
+    match side {
+        0 => 1,
+        2 => 3,
+        3 => {
+            if rtl {
+                2
+            } else {
+                0
+            }
+        }
+        _ => {
+            if rtl {
+                0
+            } else {
+                2
+            }
+        }
     }
-    let hr = if c == 0 { 0 } else { cols - 1 };
-    let top = if r == 0 {
-        h[hr].edge.width.max(0.0) * 0.5
-    } else {
-        0.0
-    };
-    let bottom = if r + 1 == rows {
-        h[rows * cols + hr].edge.width.max(0.0) * 0.5
-    } else {
-        0.0
-    };
-    (y0 - top, y1 + bottom)
+}
+
+struct CollapsedPaintEdge {
+    band: PhysicalRect,
+    side: usize,
+    width: f32,
+    style: BorderStyleKind,
+    color: Rgba8,
+    rank: u8,
 }
 
 // Half-pixel edges go to the lower pixel, so an odd-width border gives its extra pixel to one side.
@@ -2655,8 +2691,8 @@ fn snapped_collapsed_band(x: f32, y: f32, width: f32, height: f32) -> PhysicalRe
     }
 }
 
-fn paint_collapsed_horizontal_edges<S: PaintSink>(
-    sink: &mut S,
+fn collect_collapsed_horizontal_edges(
+    out: &mut Vec<CollapsedPaintEdge>,
     h: &[CollapsedCandidate],
     v: &[CollapsedCandidate],
     xs: &[f32],
@@ -2664,6 +2700,7 @@ fn paint_collapsed_horizontal_edges<S: PaintSink>(
     origin: PhysicalPoint,
     cols: usize,
     rows: usize,
+    rtl: bool,
 ) {
     for r in 0..=rows {
         for c in 0..cols {
@@ -2671,18 +2708,33 @@ fn paint_collapsed_horizontal_edges<S: PaintSink>(
             if !collapsed_edge_paintable(&edge) {
                 continue;
             }
-            let (x0, x1) =
-                collapsed_h_extent(c, r, cols, rows, origin.x + xs[c], origin.x + xs[c + 1], v);
+            let (x0, x1) = collapsed_h_extent(
+                c,
+                r,
+                cols,
+                rows,
+                origin.x + xs[c],
+                origin.x + xs[c + 1],
+                h,
+                v,
+                rtl,
+            );
             let line_y = origin.y + ys[r];
             let band = snapped_collapsed_band(x0, line_y - edge.width * 0.5, x1 - x0, edge.width);
-            let side = if edge.side == 2 { 2 } else { 0 };
-            paint_collapsed_border_edge(sink, band, side, edge.width, edge.style, edge.color);
+            out.push(CollapsedPaintEdge {
+                band,
+                side: if edge.side == 2 { 2 } else { 0 },
+                width: edge.width,
+                style: edge.style,
+                color: edge.color,
+                rank: collapsed_paint_rank(rtl, edge.side),
+            });
         }
     }
 }
 
-fn paint_collapsed_vertical_edges<S: PaintSink>(
-    sink: &mut S,
+fn collect_collapsed_vertical_edges(
+    out: &mut Vec<CollapsedPaintEdge>,
     h: &[CollapsedCandidate],
     v: &[CollapsedCandidate],
     xs: &[f32],
@@ -2690,6 +2742,7 @@ fn paint_collapsed_vertical_edges<S: PaintSink>(
     origin: PhysicalPoint,
     cols: usize,
     rows: usize,
+    rtl: bool,
 ) {
     for r in 0..rows {
         for c in 0..=cols {
@@ -2698,12 +2751,50 @@ fn paint_collapsed_vertical_edges<S: PaintSink>(
                 continue;
             }
             let (y0, y1) =
-                collapsed_v_extent(c, r, cols, rows, origin.y + ys[r], origin.y + ys[r + 1], h);
+                collapsed_v_extent(c, r, cols, origin.y + ys[r], origin.y + ys[r + 1], h, v);
             let line_x = origin.x + xs[c];
             let band = snapped_collapsed_band(line_x - edge.width * 0.5, y0, edge.width, y1 - y0);
-            let side = if edge.side == 1 { 1 } else { 3 };
-            paint_collapsed_border_edge(sink, band, side, edge.width, edge.style, edge.color);
+            out.push(CollapsedPaintEdge {
+                band,
+                side: if edge.side == 1 { 1 } else { 3 },
+                width: edge.width,
+                style: edge.style,
+                color: edge.color,
+                rank: collapsed_paint_rank(rtl, edge.side),
+            });
         }
+    }
+}
+
+fn paint_collapsed_edges<S: PaintSink>(
+    sink: &mut S,
+    h: &[CollapsedCandidate],
+    v: &[CollapsedCandidate],
+    xs: &[f32],
+    ys: &[f32],
+    origin: PhysicalPoint,
+    cols: usize,
+    rows: usize,
+    rtl: bool,
+) {
+    let capacity = (rows + 1) * cols + rows * (cols + 1);
+    let mut edges: Vec<CollapsedPaintEdge> = Vec::with_capacity(capacity);
+    collect_collapsed_horizontal_edges(&mut edges, h, v, xs, ys, origin, cols, rows, rtl);
+    collect_collapsed_vertical_edges(&mut edges, h, v, xs, ys, origin, cols, rows, rtl);
+    let uniform = edges.first().is_some_and(|first| {
+        edges.iter().all(|edge| {
+            (edge.width - first.width).abs() <= f32::EPSILON
+                && edge.style == first.style
+                && edge.color == first.color
+        })
+    });
+    if !uniform {
+        edges.sort_by(|a, b| a.width.total_cmp(&b.width).then(a.rank.cmp(&b.rank)));
+    }
+    for edge in &edges {
+        paint_collapsed_border_edge(
+            sink, edge.band, edge.side, edge.width, edge.style, edge.color,
+        );
     }
 }
 
@@ -3172,8 +3263,7 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     if let Some(node) = table_node {
         sink.begin_part(node, crate::PaintPartKind::TableBorder);
     }
-    paint_collapsed_horizontal_edges(sink, &h, &v, &xs, &ys, grid_origin, cols, rows);
-    paint_collapsed_vertical_edges(sink, &h, &v, &xs, &ys, grid_origin, cols, rows);
+    paint_collapsed_edges(sink, &h, &v, &xs, &ys, grid_origin, cols, rows, rtl);
     if table_node.is_some() {
         sink.end_part();
     }
@@ -3182,9 +3272,9 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests {
-    use super::{build_contour_path, paint_borders, paint_box_shadows, paint_outline, rect, BorderSpec, BorderStyleKind, CornerRadius, CornerShape};
+    use super::{build_contour_path, paint_borders, paint_box_shadows, paint_collapsed_edges, paint_outline, rect, BorderSpec, BorderStyleKind, CollapsedCandidate, CollapsedEdge, CornerRadius, CornerShape};
     use crate::{BoxShadowParams, ClipShape, PaintPartKind, PaintSink, Rgba8};
-    use wave_dom::NodeId; use wave_layout::geometry::{PhysicalEdges, PhysicalRect}; use kurbo::{BezPath, PathEl, Point, Shape};
+    use wave_dom::NodeId; use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect}; use kurbo::{BezPath, PathEl, Point, Shape};
     #[derive(Default)]
     struct RecordingSink { rects: Vec<(PhysicalRect, Rgba8)>, paths: Vec<(BezPath, Rgba8)>, shadows: Vec<BoxShadowParams>, clips: Vec<ClipShape>, strokes: Vec<(PhysicalRect, f32, Rgba8)>, stroked_paths: Vec<(BezPath, f32, Rgba8)> }
     impl PaintSink for RecordingSink {
@@ -3389,5 +3479,88 @@ mod tests {
         assert_eq!(super::snapped_collapsed_band(8.5, 0.0, 25.0, 10.0), rect(8.0, 0.0, 25.0, 10.0));
         assert_eq!(super::snapped_collapsed_band(9.0, 0.5, 24.0, 5.0), rect(9.0, 0.0, 24.0, 5.0));
         assert_eq!(super::snapped_collapsed_band(19.656, 0.0, 3.0, 9.4), rect(20.0, 0.0, 3.0, 9.0));
+    }
+    fn collapsed_edge(width: f32, color: Rgba8, side: u8) -> CollapsedCandidate {
+        CollapsedCandidate {
+            edge: CollapsedEdge { width, style: BorderStyleKind::Solid, hidden: false, color, side },
+            elem: 5,
+            order: 0,
+        }
+    }
+    fn assert_painted_paths(sink: &RecordingSink, expected: &[(Rgba8, (f32, f32, f32, f32))]) {
+        assert_eq!(sink.paths.len(), expected.len());
+        for (index, (color, bounds)) in expected.iter().enumerate() {
+            let (path, got_color) = &sink.paths[index];
+            assert_eq!(got_color, color, "path {index} color");
+            let b = path.bounding_box();
+            assert_close(b.x0 as f32, bounds.0);
+            assert_close(b.y0 as f32, bounds.1);
+            assert_close((b.x1 - b.x0) as f32, bounds.2);
+            assert_close((b.y1 - b.y0) as f32, bounds.3);
+        }
+    }
+    #[test]
+    fn collapsed_border_corners_follow_width_then_side_order() {
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let green = Rgba8::new(0, 128, 0, 255);
+        let purple = Rgba8::new(128, 0, 128, 255);
+        let orange = Rgba8::new(255, 165, 0, 255);
+        let yellow = Rgba8::new(255, 255, 0, 255);
+        let cyan = Rgba8::new(0, 255, 255, 255);
+        let pink = Rgba8::new(255, 192, 203, 255);
+        let fuchsia = Rgba8::new(255, 0, 255, 255);
+        let black = Rgba8::new(0, 0, 0, 255);
+        let gray = Rgba8::new(128, 128, 128, 255);
+        let olive = Rgba8::new(128, 128, 0, 255);
+        let maroon = Rgba8::new(128, 0, 0, 255);
+        let mut h = vec![super::EMPTY_COLLAPSED_CANDIDATE; 6];
+        let mut v = vec![super::EMPTY_COLLAPSED_CANDIDATE; 6];
+        h[0] = collapsed_edge(20.0, blue, 0);
+        h[1] = collapsed_edge(20.0, yellow, 0);
+        h[2] = collapsed_edge(20.0, purple, 2);
+        h[3] = collapsed_edge(20.0, pink, 2);
+        h[4] = collapsed_edge(20.0, black, 2);
+        h[5] = collapsed_edge(20.0, maroon, 2);
+        v[0] = collapsed_edge(20.0, orange, 3);
+        v[1] = collapsed_edge(20.0, green, 1);
+        v[2] = collapsed_edge(20.0, cyan, 1);
+        v[3] = collapsed_edge(20.0, gray, 3);
+        v[4] = collapsed_edge(20.0, fuchsia, 1);
+        v[5] = collapsed_edge(20.0, olive, 1);
+        let xs = [10.0, 50.0, 90.0];
+        let ys = [10.0, 50.0, 90.0];
+        let origin = PhysicalPoint { x: 0.0, y: 0.0 };
+        let mut ltr = RecordingSink::default();
+        paint_collapsed_edges(&mut ltr, &h, &v, &xs, &ys, origin, 2, 2, false);
+        assert_painted_paths(&ltr, &[
+            (orange, (0.0, 0.0, 20.0, 60.0)),
+            (gray, (0.0, 40.0, 20.0, 60.0)),
+            (blue, (0.0, 0.0, 60.0, 20.0)),
+            (yellow, (60.0, 0.0, 40.0, 20.0)),
+            (green, (40.0, 0.0, 20.0, 60.0)),
+            (cyan, (80.0, 0.0, 20.0, 60.0)),
+            (fuchsia, (40.0, 40.0, 20.0, 60.0)),
+            (olive, (80.0, 40.0, 20.0, 60.0)),
+            (purple, (0.0, 40.0, 60.0, 20.0)),
+            (pink, (60.0, 40.0, 40.0, 20.0)),
+            (black, (0.0, 80.0, 60.0, 20.0)),
+            (maroon, (60.0, 80.0, 40.0, 20.0)),
+        ]);
+        let mut rtl = RecordingSink::default();
+        paint_collapsed_edges(&mut rtl, &h, &v, &xs, &ys, origin, 2, 2, true);
+        assert_painted_paths(&rtl, &[
+            (green, (40.0, 0.0, 20.0, 60.0)),
+            (cyan, (80.0, 0.0, 20.0, 60.0)),
+            (fuchsia, (40.0, 40.0, 20.0, 60.0)),
+            (olive, (80.0, 40.0, 20.0, 60.0)),
+            (blue, (0.0, 0.0, 40.0, 20.0)),
+            (yellow, (40.0, 0.0, 60.0, 20.0)),
+            (orange, (0.0, 0.0, 20.0, 60.0)),
+            (gray, (0.0, 40.0, 20.0, 60.0)),
+            (purple, (0.0, 40.0, 40.0, 20.0)),
+            (pink, (40.0, 40.0, 60.0, 20.0)),
+            (black, (0.0, 80.0, 40.0, 20.0)),
+            (maroon, (40.0, 80.0, 60.0, 20.0)),
+        ]);
     }
 }
