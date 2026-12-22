@@ -154,7 +154,7 @@ impl ExclusionSpace {
     /// The floats after the first `count`, as they are stored. They count from the start edge of
     /// the context in either view.
     pub(crate) fn floats_from(&self, count: usize) -> &[FloatExclusion] {
-        self.floats.get(count..).unwrap_or(&[])
+        self.floats.as_slice().get(count..).unwrap_or(&[])
     }
     /// Add `floats` that another space stored, moved by `shift`. Their places are final, as those
     /// of the floats that `add_float` records.
