@@ -82,6 +82,14 @@ fn classes_keep_their_place_in_a_pattern() {
         "[/\\W/iu.test('\\u017f'),/\\w/iu.test('\\u212a'),/[a-z]/iu.test('\\u017f')].join()",
         "false,true,true",
     );
+    check(
+        "[/[\\u212a]/i.test('\\u212a'),/[\\u017fx]/i.test('S'),/[\\u017fx]/i.test('X')].join()",
+        "true,false,true",
+    );
+    check(
+        "[/(?-i:[ab])c/i.test('AC'),/(?-i:[ab])c/i.test('aC'),/(?i:[ab])c/.test('Ac')].join()",
+        "false,true,true",
+    );
     check("var r=/[\\W_]/i;r.source+r.flags", "[\\W_]i");
     check(
         "try{new RegExp('[z-a]','i')}catch(e){e.name}",
