@@ -16,7 +16,7 @@ use super::call::{
 };
 use super::frame::{
     CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_SAMPLED,
-    FRAME_IS_SUPER, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
+    FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
 };
 use super::Vm;
 use super::{OpResult, ReturnOutcome, exception, property, upvalue};
@@ -134,11 +134,17 @@ fn finish_return(vm: &mut Vm, frame_index: usize, frame: CallFrame, value: Value
         ReturnOutcome::Resumed
     }
 }
-pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> ReturnOutcome {
+pub(crate) fn return_value(vm: &mut Vm, value: Value, instr_pc: u32) -> ReturnOutcome {
     let _ = instr_pc;
     if super::call::finish_invoked(vm) {
         return ReturnOutcome::Invoked(value);
     }
+    return_unusual(vm, value)
+}
+/// Ends generators, traps and whatever else has something to do before it returns. The loop has
+/// only the part for callbacks in it, as these are the ones that return all the time.
+#[inline(never)]
+fn return_unusual(vm: &mut Vm, mut value: Value) -> ReturnOutcome {
     if let Some(outcome) = super::iter::finish_generator(vm, value) {
         return outcome;
     }
@@ -176,6 +182,12 @@ pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> Retu
         if frame.has_flag(FRAME_IS_SAMPLED) {
             instance::learn(vm, instance);
         }
+    }
+    if frame.has_flag(FRAME_IS_TRAP) {
+        value = match super::call::finish_trap(vm, frame, value) {
+            Ok(answer) => answer,
+            Err(error) => return construct_return_error(vm, frame, error),
+        };
     }
     upvalue::close_upvalues(vm, frame.reg_base);
     finish_return(vm, frame_index, frame, value)
@@ -660,6 +672,9 @@ pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {
         return;
     };
     super::iter::abandon_generator(vm, frame);
+    if frame.has_flag(FRAME_IS_TRAP) {
+        super::call::drop_note(vm);
+    }
     if vm.open_upvals_top >= frame.reg_base {
         upvalue::close_upvalues(vm, frame.reg_base);
     }

@@ -13,7 +13,7 @@ use super::Vm;
 mod array_set_length;
 mod spread;
 mod store;
-pub(crate) use store::{add_property, change_attributes, store_in_shape};
+pub(crate) use store::{add_property, change_attributes, leave_shape_of_map, store_in_shape};
 #[cfg(test)]
 mod assignment_tests;
 #[cfg(test)]
@@ -683,7 +683,7 @@ pub fn set_element(
     }
     let atom = super::ops::value_to_atom(vm, host, key)?;
     if let Some(id) = target.as_object() {
-        store::leave_shape_of_map(vm, id, atom)?;
+        leave_shape_of_map(vm, id, atom)?;
     }
     set_property(vm, host, target, atom, value, strict)
 }

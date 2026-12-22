@@ -132,21 +132,19 @@ impl StringArena {
         }
         read(TextView::Wide(&self.view.units))
     }
-
-    /// The bytes of a string that is not stored as UTF-16. Unlike `as_latin1` it leaves a slice
-    /// as it is, so that cutting text out of a subject does not first copy the subject.
-    pub(crate) fn latin1_in_place(&mut self, id: StringId) -> Option<&[u8]> {
-        match self.stored(id) {
-            Stored::Ascii(text) => Some(text.as_bytes()),
-            Stored::Latin1(bytes) => Some(bytes),
-            Stored::Utf16(_) => None,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::string::Text;
+
+    fn latin1(arena: &mut StringArena, id: StringId) -> Option<&[u8]> {
+        match arena.read(id) {
+            Text::Latin1(bytes) => Some(bytes),
+            Text::Utf16(_) => None,
+        }
+    }
 
     fn text(arena: &mut StringArena, id: StringId, wide: bool) -> (bool, Vec<u16>) {
         arena.with_view(id, wide, |view| match view {
@@ -245,7 +243,7 @@ mod tests {
             let adopted = arena.adopt_latin1(bytes.to_vec());
             assert_eq!(arena.code_units(adopted), arena.code_units(interned));
             assert_eq!(arena.is_ascii(adopted), arena.is_ascii(interned));
-            assert_eq!(arena.latin1_in_place(adopted), Some(bytes));
+            assert_eq!(latin1(&mut arena, adopted), Some(bytes));
             let added = if adopted.is_gc_managed() {
                 bytes.len()
             } else {
@@ -260,12 +258,12 @@ mod tests {
         let mut arena = StringArena::new();
         let latin = arena.intern_latin1(b"xxcaf\xe9yy");
         let cut = arena.slice(latin, 2, 4);
-        assert_eq!(arena.latin1_in_place(cut), Some(&b"caf\xe9"[..]));
+        assert_eq!(latin1(&mut arena, cut), Some(&b"caf\xe9"[..]));
         assert_eq!(arena.code_units(cut), [0x63, 0x61, 0x66, 0xe9]);
         assert_eq!(arena.as_latin1(cut), Some(&b"caf\xe9"[..]));
         let wide = arena.intern_utf16(&[0x3b1, 0x61, 0x62, 0x3b2]);
         let narrow = arena.slice(wide, 1, 2);
-        assert_eq!(arena.latin1_in_place(narrow), None);
+        assert_eq!(latin1(&mut arena, narrow), None);
         assert_eq!(arena.code_units(narrow), [0x61, 0x62]);
         assert_eq!(arena.as_latin1(narrow), Some(&b"ab"[..]));
     }

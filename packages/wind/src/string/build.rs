@@ -41,6 +41,19 @@ impl Default for TextBuilder {
 }
 
 impl TextBuilder {
+    pub(crate) fn with_capacity(bytes: usize) -> Self {
+        Self {
+            units: Units::Latin1(SmallVec::with_capacity(bytes)),
+        }
+    }
+
+    pub(crate) fn try_reserve(&mut self, more: usize) -> bool {
+        match &mut self.units {
+            Units::Latin1(bytes) => bytes.try_reserve(more).is_ok(),
+            Units::Utf16(units) => units.try_reserve(more).is_ok(),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         match &self.units {
             Units::Latin1(bytes) => bytes.len(),

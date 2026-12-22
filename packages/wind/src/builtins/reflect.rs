@@ -279,6 +279,9 @@ pub(crate) fn object_has(
     atom: Atom,
 ) -> R<bool> {
     let id = object_id(target)?;
+    if let Some(found) = crate::vm::plain_object::read(vm, id, atom) {
+        return Ok(found.is_some());
+    }
     let mut current = Some(id);
     while let Some(obj) = current {
         if is_proxy(vm, obj) {
@@ -470,6 +473,14 @@ pub(crate) fn object_set(
     }
     if receiver.as_object() == Some(id) {
         return set_property(vm, host, target, atom, value, false);
+    }
+    // An index belongs with the elements, where a definition puts it.
+    // Everything else ends up where an assignment to the target would put it.
+    if proxy::defines_on(vm, receiver, id)
+        && atom_index(vm, atom).is_none()
+        && crate::vm::plain_object::assign(vm, id, atom, value)
+    {
+        return Ok(true);
     }
     with_roots(vm, |vm| {
         vm.root_temp(target);

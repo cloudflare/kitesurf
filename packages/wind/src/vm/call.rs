@@ -11,6 +11,7 @@ mod native;
 mod start;
 pub(crate) mod instance;
 mod super_call;
+mod trap;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, Entry, Opcode, decode_op};
@@ -130,6 +131,9 @@ pub(crate) use leave::fast_return;
 pub(crate) use native::mark_shortcuts;
 pub(crate) use start::{Place, closure_payload, push_frame, push_suspended, restart_frame};
 pub(crate) use super_call::push_super;
+pub(crate) use trap::{
+    drop_note, enter_get, enter_get_element, enter_has, enter_set, enter_set_element, finish_trap,
+};
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,
 };

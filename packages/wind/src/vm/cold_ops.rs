@@ -380,6 +380,12 @@ fn run_ext(
                 );
                 return error_outcome(vm, instr_pc, error);
             }
+            let kind = target.as_object().map(|id| vm.heap.kind_of(id));
+            if kind == Some(ObjectKind::Proxy)
+                && let Some(result) = super::call::enter_has(vm, target, key, instr_pc)
+            {
+                return apply_result(vm, result, base, args.reg0());
+            }
             let result = vm.with_root(target, |vm| {
                 let atom = ops::value_to_atom(vm, host, key)?;
                 property_cold::has_property_full(vm, host, target, atom)

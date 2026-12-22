@@ -48,6 +48,13 @@ fn accepts_writes(flags: PropertyFlags) -> bool {
 /// Reads a property of `id` or its prototypes, or finds that there is none. The outer `None`
 /// means that a getter or an exotic object has to decide.
 pub(crate) fn read(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Option<Value>> {
+    read_inlined(vm, id, atom)
+}
+
+/// The same for objects that a script uses as a map. All others can share one function, which
+/// the compiler would otherwise give to these reads as well.
+#[inline(always)]
+pub(crate) fn read_inlined(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Option<Value>> {
     if is_private_atom(atom) {
         return None;
     }
@@ -173,7 +180,7 @@ pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<bool> {
 
 /// Visits own properties from last to first until `visit` returns false, and tells whether it
 /// saw them all. Objects with elements and exotic objects have others, too.
-fn visit_own(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty) -> bool) -> bool {
+fn visit_own(vm: &Vm, id: ObjectId, visit: impl FnMut(NamedProperty) -> bool) -> bool {
     let header = vm.heap.header(id);
     let elements = header.elements.and_then(|raw| vm.heap.elements.get(raw));
     if header.kind != ObjectKind::Ordinary
@@ -183,6 +190,15 @@ fn visit_own(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty) -> bool
     {
         return false;
     }
+    visit_stored(vm, id, header, visit)
+}
+
+fn visit_stored(
+    vm: &Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    mut visit: impl FnMut(NamedProperty) -> bool,
+) -> bool {
     if header.shape == ShapeId::DICT {
         let dict = vm.heap.dicts.get_raw(header.aux);
         let mut entries = dict.into_iter().flat_map(|dict| dict.iter()).rev();
@@ -215,7 +231,7 @@ fn visit_own(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty) -> bool
 
 /// Visits the own properties with a string name from last to first. Returns false for an object
 /// that has elements, numeric names or internal slots, or whose keys something else decides.
-pub(crate) fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty)) -> bool {
+fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty)) -> bool {
     visit_own(vm, id, |property| {
         if property.name.is_symbol() {
             return private_raw_atom(property.name).is_none();
@@ -226,6 +242,30 @@ pub(crate) fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProp
         visit(property);
         true
     })
+}
+
+/// Whether a shape or dictionary holds all names of this object. That includes arrays, except
+/// for their `length`, and says nothing about elements.
+pub(crate) fn stores_names(vm: &Vm, id: ObjectId, header: ObjHeader) -> bool {
+    matches!(header.kind, ObjectKind::Ordinary | ObjectKind::Array)
+        && header.shape != ShapeId::PROXY
+        && vm.global_object != Some(id)
+}
+
+/// Visits the string names of an object that stores them, from last to first, until `visit`
+/// returns false. The caller has to take care of elements and of names that are indices.
+pub(crate) fn visit_names(
+    vm: &Vm,
+    id: ObjectId,
+    mut visit: impl FnMut(NamedProperty) -> bool,
+) -> bool {
+    let header = vm.heap.header(id);
+    stores_names(vm, id, header)
+        && visit_stored(vm, id, header, |property| {
+            // Hidden slots are named by symbols too and are never keys. They must not end this, as
+            // `Array.prototype` has one and so has the prototype of every class with fields.
+            property.name.is_symbol() || visit(property)
+        })
 }
 
 /// Returns the enumerable own properties of `id` in order, or `None` when it is not plain.

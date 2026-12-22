@@ -15,10 +15,13 @@ use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::ic::{Found, answered_by_kind, cached_getter, cached_setter, describe, find, may_add};
-use super::call::{enter_getter, enter_setter};
+use super::call::{
+    enter_get, enter_get_element, enter_getter, enter_set, enter_set_element, enter_setter,
+};
 use super::private_ops::{self, PrivateSite};
+use super::dispatch::bool_value;
 use super::upvalue::creates_on_first_use;
-use super::{OpResult, Vm};
+use super::{OpResult, Vm, plain_object};
 use super::{exception, property};
 
 const OVERFLOW_BIT: u32 = 1 << 31;
@@ -534,6 +537,11 @@ pub(crate) fn get_prop_ic(
                 Err(error) => exception::raise_error(vm, instr_pc, error),
             };
         }
+        if header.kind == ObjectKind::Proxy
+            && let Some(result) = enter_get(vm, obj, cache.atom, instr_pc)
+        {
+            return result;
+        }
         if let Some(getter) = cached_getter(vm, cache, obj) {
             if !property::is_callable(vm, getter) {
                 return OpResult::Value(Value::UNDEFINED);
@@ -591,8 +599,81 @@ pub(crate) fn get_elem_slow(
         };
         vm.regs[slot] = key;
     }
-    match property::get_element(vm, host, obj, key) {
+    read_element(vm, host, obj, key, instr_pc)
+}
+
+/// The name that a string or a symbol stands for. A number may belong to an element, and an object
+/// has to be converted first, so both are left to the general path.
+#[inline(always)]
+fn key_name(vm: &mut Vm, key: Value) -> Option<Atom> {
+    if let Some(text) = key.as_string() {
+        return Some(super::ops::string_to_atom(vm, text));
+    }
+    key.as_symbol().map(Atom::from_symbol)
+}
+
+/// Everything about an element read that calls something. `get_elem_slow` is part of the loop,
+/// so proxies are noticed here, after a name was looked for in a plain object.
+#[inline(never)]
+fn read_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    object: Value,
+    key: Value,
+    instr_pc: u32,
+) -> OpResult {
+    let mut name = None;
+    if let Some(id) = object.as_object() {
+        name = key_name(vm, key);
+        if let Some(atom) = name
+            && let Some(found) = plain_object::read_inlined(vm, id, atom)
+        {
+            return OpResult::Value(found.unwrap_or(Value::UNDEFINED));
+        }
+        if vm.heap.kind_of(id) == ObjectKind::Proxy
+            && let Some(result) = enter_get_element(vm, object, key, instr_pc)
+        {
+            return result;
+        }
+    }
+    let read = match name {
+        Some(atom) => property::get_property(vm, host, object, atom),
+        None => property::get_element(vm, host, object, key),
+    };
+    match read {
         Ok(value) => OpResult::Value(value),
+        Err(error) => exception::raise_error(vm, instr_pc, error),
+    }
+}
+
+/// The same for an assignment. An object that a script uses as a map gets here all the time, so
+/// a name goes straight to the assignment, without another function in between.
+#[inline(never)]
+fn write_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+    value: Value,
+    strict: bool,
+    instr_pc: u32,
+) -> OpResult {
+    let mut named = None;
+    if let Some(id) = target.as_object() {
+        if vm.heap.kind_of(id) == ObjectKind::Proxy
+            && let Some(result) = enter_set_element(vm, target, key, value, instr_pc)
+        {
+            return result;
+        }
+        named = key_name(vm, key).map(|atom| (id, atom));
+    }
+    let written = match named {
+        Some((id, atom)) => property::leave_shape_of_map(vm, id, atom)
+            .and_then(|()| property::set_property(vm, host, target, atom, value, strict)),
+        None => property::set_element(vm, host, target, key, value, strict),
+    };
+    match written {
+        Ok(_) => OpResult::Value(Value::TRUE),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }
 }
@@ -624,8 +705,47 @@ pub(crate) fn set_elem_slow(
             Err(error) => exception::raise_error(vm, instr_pc, error),
         };
     }
-    match property::set_element(vm, host, target, key, value, strict) {
-        Ok(_) => OpResult::Value(Value::TRUE),
+    write_element(vm, host, target, key, value, strict, instr_pc)
+}
+
+/// Assigns to an object of the embedder or to a proxy. `set_prop_ic` is part of the loop, and
+/// none of this is needed by the assignments that run there.
+#[inline(never)]
+fn set_elsewhere(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    (chunk, ic_index): (ChunkId, usize),
+    cache: InlineCache,
+    target: Value,
+    value: Value,
+    instr_pc: u32,
+) -> OpResult {
+    let strict = is_strict_frame(vm);
+    let header = target.as_object().map(|id| vm.heap.header(id));
+    let written = if let Some(header) = header.filter(|header| header.kind == ObjectKind::Host) {
+        if cache.kind() == IcKind::Uninitialized {
+            let mut next = cache;
+            next.shape = header.shape;
+            next.slot_or_pic = 0;
+            next.aux = pack_kind(IcKind::HostDirect);
+            store_ic(vm, chunk, ic_index, next);
+        }
+        let written = host.host_set_prop(vm, header.host_handle(), target, cache.atom, value);
+        match written {
+            Ok(false) if strict => Err(JsError::new(
+                ErrorKind::TypeError,
+                "cannot set property on host object",
+            )),
+            other => other,
+        }
+    } else {
+        if let Some(result) = enter_set(vm, target, cache.atom, value, instr_pc) {
+            return result;
+        }
+        property::set_property(vm, host, target, cache.atom, value, strict)
+    };
+    match written {
+        Ok(written) => OpResult::Value(bool_value(written)),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }
 }
@@ -691,24 +811,9 @@ pub(crate) fn set_prop_ic(
     }
     if let Some(id) = target.as_object() {
         let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Host {
-            if cache.kind() == IcKind::Uninitialized {
-                let mut next = cache;
-                next.shape = header.shape;
-                next.slot_or_pic = 0;
-                next.aux = pack_kind(IcKind::HostDirect);
-                store_ic(vm, chunk, ic_index, next);
-            }
-            return match host.host_set_prop(vm, header.host_handle(), target, cache.atom, value) {
-                Ok(true) => OpResult::Value(Value::TRUE),
-                Ok(false) if strict => exception::raise_error(
-                    vm,
-                    instr_pc,
-                    JsError::new(ErrorKind::TypeError, "cannot set property on host object"),
-                ),
-                Ok(false) => OpResult::Value(Value::FALSE),
-                Err(error) => exception::raise_error(vm, instr_pc, error),
-            };
+        if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy) {
+            let site = (chunk, ic_index);
+            return set_elsewhere(vm, host, site, cache, target, value, instr_pc);
         }
         if !defines
             && let Some(setter) = cached_setter(vm, cache, target)
