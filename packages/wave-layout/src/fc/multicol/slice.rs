@@ -121,7 +121,9 @@ impl BlockAxis {
 impl Breaks {
     pub(super) fn is_forced(&self, y: f32) -> bool {
         let next = self.forced.partition_point(|&forced| forced < y - EPS);
-        self.forced.get(next).is_some_and(|&forced| forced <= y + EPS)
+        self.forced
+            .get(next)
+            .is_some_and(|&forced| forced <= y + EPS)
     }
 }
 
