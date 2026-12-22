@@ -69,6 +69,13 @@ js_library(
     visibility = ["//packages/dom-shim:__pkg__"],
 )
 
+js_library(
+    name = "custom_elements_source",
+    srcs = ["src/custom-elements.ts"],
+    deps = [":internal_state"],
+    visibility = ["//packages/dom-shim:__pkg__"],
+)
+
 js_binary(
     name = "build_tool",
     data = [":node_modules/esbuild", "//scripts:declaration_twin_guard"],

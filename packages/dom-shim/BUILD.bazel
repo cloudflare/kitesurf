@@ -75,6 +75,7 @@ js_library(
     deps = [
         ":node_modules/vitest",
         ":srcs",
+        "//packages/page-script:custom_elements_source",
         "//packages/page-script:internal_state",
     ],
 )
@@ -95,6 +96,7 @@ tsc_test(
         ":test_srcs",
         "//:node_modules/@cloudflare/workers-types",
         "//packages/core/pkg",
+        "//packages/page-script:custom_elements_source",
         "//packages/page-script:internal_state",
     ],
 )
