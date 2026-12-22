@@ -671,7 +671,7 @@ export function installGlobals(
         ) {
           const body = args.length ? String(args[args.length - 1]) : "";
           const params = args.slice(0, -1).map(String).join(",");
-          const generatedFunction = ks_eval_page("(function(" + params + "){" + body + "})");
+          const generatedFunction = ks_eval_page("(function(" + params + "\n) {\n" + body + "\n})");
           if (typeof generatedFunction === "function") return generatedFunction;
         }
         throw e;

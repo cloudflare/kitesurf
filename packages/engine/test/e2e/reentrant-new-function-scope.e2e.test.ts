@@ -42,3 +42,15 @@ test("new Function binds its parameters when compiled from a live boa frame", as
   expect(r.inFunction).toBe("11/22/11,22|Q");
   expect(r.nested).toBe("11/22/11,22|12");
 });
+
+test("new Function accepts parameters and a body that end in a line comment", async ({ page }) => {
+  await setContent(page, MARKUP);
+
+  const r = await page.evaluate(() => {
+    const mk = (window as typeof window & { mk: (p: string, b: string) => (a: number) => number })
+      .mk;
+    return [mk("a", "return a + 1 //# sourceURL=t.js")(1), mk("a //", "return a + 2")(1)];
+  });
+
+  expect(r).toEqual([2, 3]);
+});
