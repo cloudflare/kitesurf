@@ -10,11 +10,12 @@ use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::call_cold::private_raw_atom;
 use crate::vm::property::own_private;
-use crate::vm::property_cold::closure_has_prototype;
+use crate::vm::property_cold::{atom_index, closure_has_prototype};
 use crate::vm::Vm;
 
 const INDEX_BITS: u32 = 10;
 const ENTRIES: usize = 1 << INDEX_BITS;
+const INDEX_CHAINS: usize = 4;
 /// Stands for "not in the first prototype's shape"; no object can ever have this shape.
 /// The reserved shapes would not do, because a prototype can be a dictionary or empty.
 pub(crate) const NO_HOLDER: ShapeId = ShapeId(u32::MAX);
@@ -63,12 +64,35 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Indices {
+    start: u32,
+    epoch: u32,
+    names: Names,
+}
+
+#[derive(Clone, Copy)]
+enum Names {
+    Unknown,
+    Clear,
+    Some,
+}
+
+impl Indices {
+    const EMPTY: Self = Self {
+        start: 0,
+        epoch: 0,
+        names: Names::Unknown,
+    };
+}
+
 /// Boxed because embedders move the `Vm` in and out of its owner around host callbacks,
 /// and the table would otherwise be copied each time.
 #[derive(Clone)]
 pub(crate) struct ProtoCache {
     entries: Box<[Entry; ENTRIES]>,
     additions: Box<[Addition; ENTRIES]>,
+    indices: [Indices; INDEX_CHAINS],
 }
 
 impl ProtoCache {
@@ -76,13 +100,89 @@ impl ProtoCache {
         Self {
             entries: Box::new([Entry::EMPTY; ENTRIES]),
             additions: Box::new([Addition::EMPTY; ENTRIES]),
+            indices: [Indices::EMPTY; INDEX_CHAINS],
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.entries.fill(Entry::EMPTY);
         self.additions.fill(Addition::EMPTY);
+        self.indices.fill(Indices::EMPTY);
     }
+}
+
+/// Whether no object from `start` up has an index of its own, so that adding any index to an
+/// object that inherits from it needs no lookup. A setter or read-only index would interfere.
+pub(crate) fn inherits_no_index(vm: &mut Vm, start: Option<ObjectId>) -> bool {
+    let Some(start) = start else {
+        return true;
+    };
+    // Built-ins write elements without bumping an epoch, so those are looked at every time.
+    // Names that are indices always go through a definition, which does bump it.
+    let mut current = Some(start);
+    while let Some(id) = current {
+        let header = vm.heap.header(id);
+        let own = matches!(header.kind, ObjectKind::Arguments | ObjectKind::TypedArray)
+            || header
+                .elements
+                .is_some_and(|elements| vm.heap.elements.len(elements) > 0);
+        if own || computes_properties(header) {
+            return false;
+        }
+        current = header.proto;
+    }
+    names_no_index(vm, start)
+}
+
+fn names_no_index(vm: &mut Vm, start: ObjectId) -> bool {
+    let slot = start.raw() as usize % INDEX_CHAINS;
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let known = vm.proto_cache.indices[slot];
+    let mut next = Indices {
+        start: start.raw(),
+        epoch,
+        names: Names::Unknown,
+    };
+    if known.start == next.start && known.epoch == epoch {
+        match known.names {
+            Names::Clear => return true,
+            Names::Some => return false,
+            // Reading every name costs more than one lookup, so it has to be worth it. Code that
+            // changes prototypes between its writes never gets this far.
+            Names::Unknown => next.names = read_names(vm, start),
+        }
+    }
+    vm.proto_cache.indices[slot] = next;
+    matches!(next.names, Names::Clear)
+}
+
+fn read_names(vm: &mut Vm, start: ObjectId) -> Names {
+    watch(vm, start, None);
+    let mut current = Some(start);
+    while let Some(id) = current {
+        let header = vm.heap.header(id);
+        if own_names(vm, header).any(|atom| atom_index(vm, atom).is_some()) {
+            return Names::Some;
+        }
+        current = header.proto;
+    }
+    Names::Clear
+}
+
+fn own_names(vm: &Vm, header: ObjHeader) -> impl Iterator<Item = Atom> + '_ {
+    let dict = (header.shape == ShapeId::DICT).then(|| vm.heap.dicts.get_raw(header.aux));
+    let mut cursor = header.shape;
+    let shape = core::iter::from_fn(move || {
+        let data = cursor
+            .is_dynamic()
+            .then(|| vm.heap.shapes.shape(cursor))??;
+        cursor = data.parent().unwrap_or(ShapeId::EMPTY);
+        Some(data.last_atom())
+    });
+    dict.flatten()
+        .into_iter()
+        .flat_map(|dict| dict.iter().map(|entry| entry.atom))
+        .chain(shape)
 }
 
 /// Whether assigning `atom` to an object that lacks it, and inherits from `start`, creates an

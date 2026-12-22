@@ -61,6 +61,32 @@ fn typeof_results_survive_collections() {
 }
 
 #[test]
+fn appends_meet_indices_that_prototypes_gain_later() {
+    for add in [
+        "a.push(v)",
+        "a[a.length] = v",
+        "a.push(v, v)",
+        "a.splice(a.length, 0, v)",
+        "Reflect.set(a, a.length, v)",
+    ] {
+        check(&format!(
+            "(() => {{ const add = (a, v) => {{ {add} }}, warm = []; let log = '';
+                for (let i = 0; i < 20; i++) add(warm, i);
+                const step = (target, attributes) => {{
+                    Object.defineProperty(target, 3, {{ configurable: true, ...attributes }});
+                    const list = [0, 1, 2]; add(list, 9);
+                    delete target[3];
+                    const after = [0, 1, 2]; add(after, 9);
+                    log += Object.hasOwn(list, 3) + ',' + (after[3] === 9) + ';';
+                }};
+                const set = {{ get() {{ return 5 }}, set(v) {{ log += 'set' + v + ',' }} }};
+                step(Array.prototype, set); step(Object.prototype, set);
+                return log === 'set9,false,true;set9,false,true;' || log }})()"
+        ));
+    }
+}
+
+#[test]
 fn appends_respect_the_array_itself() {
     for source in [
         "'use strict'; const f = (a) => { a[a.length] = 1 }; f([]); f([1]); f([1]); const out = [];
