@@ -1,0 +1,196 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Boxes that span all columns from inside other boxes, and lines kept together at a cut.
+
+use crate::DomHandle;
+
+type Rect = [f32; 4];
+
+fn page(html: &str) -> DomHandle {
+    let page = format!(
+        "<!DOCTYPE html><style>body{{margin:0}}#m{{columns:2;column-gap:0;width:200px}}\
+         s,b,u{{display:block}}s{{column-span:all;height:30px}}b{{height:20px}}</style>{html}"
+    );
+    let dom = DomHandle::new(&page, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    dom
+}
+
+fn client_rects(dom: &DomHandle, selector: &str) -> Vec<Rect> {
+    let ids = dom.query_selector_all(selector).expect("query parses");
+    ids.iter()
+        .flat_map(|&id| dom.test_client_rects(id as u32))
+        .map(|r| [r.0, r.1, r.2, r.3])
+        .collect()
+}
+
+/// Client rects of the wrapper `#w` and of the spanning boxes in it, for a set of columns.
+fn assert_spanned(columns: &str, wrapper: &str, content: &str, height: f32, want: [&[Rect]; 2]) {
+    let html = format!("<div id=m style='{columns}'><u id=w style='{wrapper}'>{content}</u></div>");
+    let dom = page(&html);
+    assert_eq!(client_rects(&dom, "#m")[0][3], height, "height: {html}");
+    assert_eq!(client_rects(&dom, "#w"), want[0], "wrapper: {html}");
+    assert_eq!(client_rects(&dom, "#w s"), want[1], "spanning: {html}");
+}
+
+#[test]
+fn a_spanning_box_cuts_the_boxes_around_it() {
+    let half = [[0.0, 0.0, 100.0, 10.0], [100.0, 0.0, 100.0, 10.0]];
+    let rest = [[0.0, 40.0, 100.0, 10.0], [100.0, 40.0, 100.0, 10.0]];
+    let both = [half[0], half[1], rest[0], rest[1]];
+    let band = [[0.0, 10.0, 200.0, 30.0]];
+    let around = "<b></b><s></s><b></b>";
+    assert_spanned("", "", around, 50.0, [&both, &band]);
+    assert_spanned("", "", "<u><b></b><s></s></u><b></b>", 50.0, [&both, &band]);
+    let empty = [half[0], half[1], [0.0, 40.0, 100.0, 0.0]];
+    assert_spanned("", "", "<b></b><s></s>", 40.0, [&empty, &band]);
+    let first = [
+        [0.0, 0.0, 100.0, 0.0],
+        [0.0, 30.0, 100.0, 10.0],
+        [100.0, 30.0, 100.0, 10.0],
+    ];
+    let top = [[0.0, 0.0, 200.0, 30.0]];
+    assert_spanned("", "", "<s></s><b></b>", 40.0, [&first, &top]);
+    // A percentage width is one of the whole row.
+    let narrow = "<b></b><s style='width:50%'></s><b></b>";
+    let part = [[0.0, 10.0, 100.0, 30.0]];
+    assert_spanned("", "position:relative", narrow, 50.0, [&both, &part]);
+}
+
+#[test]
+fn a_spanning_box_ignores_the_padding_around_it() {
+    let edges = [[0.0, 0.0, 100.0, 4.0], [0.0, 40.0, 100.0, 4.0]];
+    let content = "<s style='margin:3px 5px'></s>";
+    let band = [[5.0, 7.0, 190.0, 30.0]];
+    assert_spanned("", "padding:4px 6px", content, 44.0, [&edges, &band]);
+}
+
+#[test]
+fn a_set_height_goes_on_behind_a_spanning_box() {
+    let content = "<b></b><s></s><b></b>";
+    let wrapper = [
+        [0.0, 0.0, 100.0, 10.0],
+        [100.0, 0.0, 100.0, 10.0],
+        [0.0, 40.0, 100.0, 40.0],
+        [100.0, 40.0, 100.0, 40.0],
+    ];
+    let band = [[0.0, 10.0, 200.0, 30.0]];
+    assert_spanned("", "height:100px", content, 80.0, [&wrapper, &band]);
+}
+
+#[test]
+fn content_before_a_spanning_box_is_balanced() {
+    let wrapper = [
+        [0.0, 0.0, 100.0, 10.0],
+        [100.0, 0.0, 100.0, 10.0],
+        [0.0, 40.0, 100.0, 20.0],
+    ];
+    let band = [[0.0, 10.0, 200.0, 30.0]];
+    let columns = "height:100px;column-fill:auto";
+    let content = "<b></b><s></s><b></b>";
+    assert_spanned(columns, "", content, 100.0, [&wrapper, &band]);
+}
+
+#[test]
+fn scroll_containers_and_edges_are_not_split() {
+    let content = "<b></b><b></b><b></b>";
+    let cases = [
+        ("overflow:hidden", content, vec![60.0]),
+        ("overflow-x:hidden", content, vec![60.0]),
+        ("overflow:hidden;max-height:50px", content, vec![50.0]),
+        ("overflow:clip", content, vec![30.0, 30.0]),
+        ("display:flow-root", content, vec![30.0, 30.0]),
+        ("padding-bottom:20px;height:0", "", vec![20.0]),
+    ];
+    for (style, content, want) in cases {
+        let dom = page(&format!(
+            "<div id=m><div id=w style='{style}'>{content}</div></div>"
+        ));
+        let rects = client_rects(&dom, "#w");
+        let got: Vec<f32> = rects.iter().map(|rect| rect[3]).collect();
+        assert_eq!(got, want, "{style}");
+    }
+}
+
+/// Inside its own formatting context, and in one that holds fixed boxes, the box spans nothing.
+#[test]
+fn a_box_spans_only_the_columns_it_is_in_the_flow_of() {
+    let whole = [[0.0, 0.0, 100.0, 70.0]];
+    let band = [[0.0, 20.0, 100.0, 30.0]];
+    let content = "<b></b><s></s><b></b>";
+    assert_spanned("", "overflow:hidden", content, 70.0, [&whole, &band]);
+    let dom = page(&format!(
+        "<div id=m><u style='transform:rotate(0)'>{content}</u></div>"
+    ));
+    assert_eq!(client_rects(&dom, "s")[0][2], 100.0);
+}
+
+#[test]
+fn a_spanning_box_counts_once_in_the_preferred_width() {
+    let dom = page(
+        "<div id=m style='columns:3;column-gap:16px;width:fit-content'>\
+         <s><b style='width:100px'></b></s></div>\
+         <div id=n style='columns:3;column-gap:16px;width:fit-content'>\
+         <s><b style='width:20px'></b></s></div>",
+    );
+    assert_eq!(client_rects(&dom, "#m, #n")[0][2], 100.0);
+    assert_eq!(client_rects(&dom, "#n")[0][2], 32.0);
+}
+
+/// The height of each piece of a paragraph, in 20px lines. All but the last fill their column.
+fn lines(columns: &str, keep: &str, before: f32, count: usize) -> Vec<f32> {
+    let line = "<i style='display:inline-block;width:100%;height:20px;vertical-align:top'></i>";
+    let dom = page(&format!(
+        "<div id=m style='{columns}'><div style='height:{before}px'></div>\
+         <div id=p style='font-size:0;line-height:20px;{keep}'>{}</div></div>",
+        line.repeat(count)
+    ));
+    let rects = client_rects(&dom, "#p");
+    rects.iter().map(|rect| rect[3] / 20.0).collect()
+}
+
+#[test]
+fn lines_stay_together_at_a_cut_where_they_can() {
+    let filled = |height: u32| format!("height:{height}px;column-fill:auto");
+    let keep = |orphans: u32, widows: u32| format!("orphans:{orphans};widows:{widows}");
+    let cases = [
+        (60, (2, 2), 0.0, 5, vec![3.0, 2.0]),
+        (60, (3, 2), 0.0, 4, vec![3.0, 1.0]),
+        (60, (1, 1), 0.0, 4, vec![3.0, 1.0]),
+        // Two lines stay although only one is left behind them.
+        (60, (2, 2), 20.0, 3, vec![2.0, 1.0]),
+        (40, (2, 2), 0.0, 3, vec![2.0, 1.0]),
+        (40, (3, 2), 0.0, 4, vec![2.0, 2.0]),
+        (40, (2, 2), 0.0, 5, vec![2.0, 2.0, 1.0]),
+    ];
+    for (height, (orphans, widows), before, count, want) in cases {
+        let got = lines(&filled(height), &keep(orphans, widows), before, count);
+        assert_eq!(got, want, "{height}px, {orphans}/{widows}, {count} lines");
+    }
+    // Balanced columns grow instead of leaving too few lines behind.
+    assert_eq!(lines("", &keep(2, 2), 0.0, 2), [2.0]);
+    assert_eq!(lines("", &keep(3, 3), 0.0, 4), [3.0, 1.0]);
+    assert_eq!(lines("", &keep(1, 3), 0.0, 4), [3.0, 3.0]);
+}
+
+/// Lines that do not fit in the rest of a column take a nested set of columns to the next one.
+#[test]
+fn nested_columns_start_where_their_first_lines_fit() {
+    let nested = |keep: &str| {
+        let html = format!(
+            "<div id=m style='column-fill:auto;height:190px;width:100px;line-height:50px'>\
+             <div style='height:100px'></div>\
+             <div id=w style='columns:2;column-gap:0;column-fill:auto;{keep}'>\
+             <s style='column-span:none;display:inline-block;height:50px;width:100%;\
+             vertical-align:top'></s><br><s style='column-span:none;display:inline-block;\
+             height:50px;width:100%;vertical-align:top'></s><br></div></div>"
+        );
+        client_rects(&page(&html), "#w")
+    };
+    assert_eq!(nested(""), [[50.0, 0.0, 50.0, 100.0]]);
+    let split = [[0.0, 100.0, 50.0, 90.0]];
+    assert_eq!(nested("orphans:1;widows:1"), split);
+}

@@ -10,14 +10,16 @@ use crate::box_tree::BoxTree;
 use crate::context::OofCandidate;
 use crate::fragment::{ColumnInfo, FragmentPayload, FragmentTree};
 use crate::geometry::{Direction, WritingMode};
-use crate::style_extract::{BoxStyle, ColumnFill, ColumnSpan, ColumnWrap};
+use crate::style_extract::{BoxStyle, BreakValue, ColumnFill, ColumnWrap};
 use crate::FragmentId;
 
 mod slice;
+mod spanner;
 use slice::{
     continues_after, ColumnCut, choose_cut, collect_breaks, columns_needed_strict, count_splits,
     fill_strict, sort_breaks, split_fragment, BlockAxis, Breaks,
 };
+use spanner::{Lifter, Piece, Spanner};
 
 const MAX_COLUMNS: usize = 1024;
 const MAX_BALANCE_STEPS: u32 = 32;
@@ -128,6 +130,8 @@ struct RowSpec {
     wraps: bool,
     /// The rows are the columns of an outer multi-column box, which cuts this box between them.
     outer: bool,
+    /// Whether content that does not fit in the rest of the first outer column may skip it.
+    may_restart: bool,
     /// Block size that earlier segments already used in the first row.
     used: f32,
     /// Block size of the box that all earlier segments take together.
@@ -152,6 +156,7 @@ impl RowSpec {
             gap,
             wraps,
             outer: false,
+            may_restart: false,
             used: 0.0,
             taken: 0.0,
         }
@@ -164,6 +169,7 @@ impl RowSpec {
             gap: 0.0,
             wraps: true,
             outer: true,
+            may_restart: true,
             used: 0.0,
             taken: 0.0,
         }
@@ -295,8 +301,10 @@ fn place_segment_columns(
     };
     let own_height = definite.unwrap_or(max_height.max(min_height));
     let left = full_height - rows.used;
-    let restarted =
-        rows.outer && rows.used > 0.0 && choose_cut(&breaks, 0.0, left.max(EPS)) > left + EPS;
+    let restarted = rows.may_restart
+        && rows.used > 0.0
+        && breaks.end > EPS
+        && fill_strict(&breaks, 0.0, left.max(EPS), 1).is_none();
     if restarted {
         rows.used = 0.0;
     }
@@ -548,7 +556,61 @@ fn place_segment_columns(
 
 enum Segment {
     Flow(Vec<FragmentId>),
-    Spanner(FragmentId),
+    Spanner(Spanner),
+}
+
+/// Where the lines of the first column start, and whether they run towards smaller positions.
+fn column_start_edge(
+    (x, y): (f32, f32),
+    width: f32,
+    vertical: bool,
+    reversed: bool,
+) -> (f32, bool) {
+    let origin = if vertical { y } else { x };
+    (origin + if reversed { width } else { 0.0 }, reversed)
+}
+
+/// The content of a multi-column box, cut at the boxes that span all columns.
+fn split_at_spanners(
+    boxes: &BoxTree,
+    tree: &mut FragmentTree,
+    container: FragmentId,
+    axis: BlockAxis,
+    edge: (f32, bool),
+) -> Vec<Segment> {
+    let mut segments = Vec::new();
+    let mut flow = Vec::new();
+    let mut lifter = Lifter::new(boxes, axis);
+    let mut pieces = Vec::new();
+    let mut grown = 0.0f32;
+    let children: Vec<FragmentId> = tree.children(container).collect();
+    for id in children {
+        let Some(rect) = tree.get(id).map(|fragment| fragment.border_rect) else {
+            continue;
+        };
+        let start = axis.flow(rect) + grown;
+        grown += lifter.cut(tree, id, start, edge, &mut pieces);
+        for piece in pieces.drain(..) {
+            match piece {
+                Piece::Flow(id, start) => {
+                    if let Some(fragment) = tree.get_mut(id) {
+                        axis.place(&mut fragment.border_rect, start);
+                    }
+                    flow.push(id);
+                }
+                Piece::Spanner(spanner) => {
+                    if !flow.is_empty() {
+                        segments.push(Segment::Flow(std::mem::take(&mut flow)));
+                    }
+                    segments.push(Segment::Spanner(spanner));
+                }
+            }
+        }
+    }
+    if !flow.is_empty() {
+        segments.push(Segment::Flow(flow));
+    }
+    segments
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -590,40 +652,43 @@ pub(crate) fn layout_columns(
     };
     let initial_fragments = tree.len();
     let mut slice_budget = initial_fragments.saturating_mul(4).saturating_add(1024);
-    let children: Vec<FragmentId> = tree.children(container).collect();
-    let is_spanner = |id: FragmentId| -> bool {
-        tree.get(id)
-            .and_then(|f| boxes.get(f.box_id))
-            .is_some_and(|node| boxes.style_by_id(node.style_id).column_span() == ColumnSpan::All)
-    };
-    let mut segments = Vec::new();
-    let mut flow = Vec::new();
-    for id in children {
-        if is_spanner(id) {
-            if !flow.is_empty() {
-                segments.push(Segment::Flow(std::mem::take(&mut flow)));
-            }
-            segments.push(Segment::Spanner(id));
-        } else {
-            flow.push(id);
-        }
-    }
-    if !flow.is_empty() {
-        segments.push(Segment::Flow(flow));
-    }
+    let segments = split_at_spanners(
+        boxes,
+        tree,
+        container,
+        axis,
+        column_start_edge(
+            (content_origin_x, content_origin_y),
+            spec.width,
+            vertical,
+            inline_reversed,
+        ),
+    );
     let mut rows = RowSpec::new(style, inline_size);
     let mut row_start = 0.0f32;
     if let Some((block, offset)) = fragmentainer.filter(|_| !rows.wraps && rows.height.is_none()) {
         rows = RowSpec::of_outer_columns(block);
+        rows.may_restart = style.break_before != BreakValue::Avoid;
         row_start = -offset;
     }
     let mut output_block = 0.0f32;
     let mut tall_cursor = 0.0f32;
     let mut used_columns = 0u32;
     let mut final_children: Vec<FragmentId> = Vec::new();
-    for segment in segments {
+    let mut segments = segments.into_iter().peekable();
+    while let Some(segment) = segments.next() {
         match segment {
             Segment::Flow(children) => {
+                // Content before a spanning box is balanced whatever `column-fill` says.
+                let fill = match segments.peek() {
+                    Some(Segment::Spanner(_)) => ColumnFill::Balance,
+                    _ => style.column_fill(),
+                };
+                let taken = if rows.height.is_none() {
+                    output_block
+                } else {
+                    0.0
+                };
                 let tall_end = children
                     .iter()
                     .filter_map(|&id| tree.get(id))
@@ -654,10 +719,10 @@ pub(crate) fn layout_columns(
                     seg_output,
                     inline_size,
                     inline_reversed,
-                    style.column_fill(),
-                    definite_height,
-                    min_height,
-                    max_height,
+                    fill,
+                    definite_height.map(|height| (height - taken).max(0.0)),
+                    (min_height - taken).max(0.0),
+                    (max_height - taken).max(0.0),
                     rows,
                     &mut slice_budget,
                 );
@@ -672,19 +737,25 @@ pub(crate) fn layout_columns(
                 final_children.extend(ordered);
                 tall_cursor = tall_end;
             }
-            Segment::Spanner(id) => {
-                let Some(spanner) = tree.get(id) else {
-                    continue;
-                };
-                let tall_top = axis.flow(spanner.border_rect);
-                let height = axis.extent(spanner.border_rect);
-                if let Some(spanner) = tree.get_mut(id) {
-                    axis.place(&mut spanner.border_rect, output_block);
+            Segment::Spanner(spanner) => {
+                if let Some(fragment) = tree.get_mut(spanner.id) {
+                    let rect = &mut fragment.border_rect;
+                    axis.place(rect, output_block + spanner.margin_start);
+                    let (origin, position, size) = if vertical {
+                        (content_origin_y, &mut rect.y, rect.height)
+                    } else {
+                        (content_origin_x, &mut rect.x, rect.width)
+                    };
+                    *position = if inline_reversed {
+                        origin + inline_size - spanner.inline - size
+                    } else {
+                        origin + spanner.inline
+                    };
                 }
-                output_block += height;
-                tall_cursor = tall_top + height;
+                output_block += spanner.bottom - spanner.top;
+                tall_cursor = spanner.bottom;
                 used_columns = used_columns.max(1);
-                final_children.push(id);
+                final_children.push(spanner.id);
             }
         }
     }

@@ -27,6 +27,7 @@ use crate::{BoxId, FragmentId};
 pub use inner::{layout_block, measure_block};
 
 pub(crate) use inner::{
+    establishes_bfc,
     intrinsic_block_basis, clear_flags, logical_place, measure_orthogonal_block,
     ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, relative_offset,
     reproject_space, root_effective_mode_dir, solve_auto_margins,
@@ -168,12 +169,24 @@ mod inner {
     const FIT_SLACK: f32 = 1e-3;
 
     #[derive(Clone, Copy, Debug, Default)]
-    struct IntrinsicAccum { min: f32, max: f32, floats: [f32; 2] }
+    struct IntrinsicAccum {
+        min: f32,
+        max: f32,
+        floats: [f32; 2],
+        /// Smallest and largest size of the children that span all columns.
+        spanning: [f32; 2],
+    }
 
     impl IntrinsicAccum {
         /// Add a child whose content and edges are `min` and `max` wide between its `margins`.
         fn add(&mut self, style: &BoxStyle, margins: [f32; 2], min: f32, max: f32, beside: BesideFloats, dir: Direction) {
             let outer = margins[0] + margins[1];
+            if style.spans_columns() {
+                self.clear(ClearSide::Both);
+                let [least, most] = self.spanning;
+                self.spanning = [least.max(min + outer), most.max(max + outer)];
+                return;
+            }
             self.min = self.min.max(min + outer);
             if style.clear != ClearSide::None { self.clear(style.clear); }
             let side = match style.float {
@@ -528,7 +541,7 @@ mod inner {
         let mut walker = Walker {
             marker: ctx.line_marker(box_id),
             ctx, exclusions, space, content_inline: layout_inline, content_phys: provisional_phys,
-            span_inline: multicol_spec.map(|_| content_inline),
+            span_inline: multicol_spec.map(|_| content_inline).or(space.span_inline.filter(|_| !establishes && !style.is_fixed_cb())),
             definite_content_block: explicit_content.or(look_through).or(html_fill_content), child_pct_block,
             multicol_block: multicol_spec.and(explicit_content),
             mode, dir: box_dir, content_origin_x, content_origin_y,
@@ -882,6 +895,7 @@ mod inner {
             space.border_override = None;
             space.fragmentainer_block_size = None;
             space.annotation_space = 0.0;
+            space.span_inline = self.span_inline;
             space.abs_block_y = self.space.abs_block_y + self.logical_padding.block_start + self.cursor + self.pending.sum();
             if child_style.writing_mode != self.mode {
                 reproject_space(&space, child_style.writing_mode, self.dir)
@@ -1142,7 +1156,7 @@ mod inner {
                     space.pct_inline = Some(available);
                 }
             }
-            if style.column_span() == crate::style_extract::ColumnSpan::All {
+            if style.spans_columns() {
                 if let Some(span) = self.span_inline {
                     space.available.inline = span;
                     space.pct_inline = Some(span);
@@ -1224,7 +1238,7 @@ mod inner {
             let (is_idx, ie_idx, _, _) = margin_side_indices(self.mode, self.dir);
             let has_auto_inline_margin = matches!(style.margin[is_idx], LengthPctAuto::Auto) || matches!(style.margin[ie_idx], LengthPctAuto::Auto);
             let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
-            let container_inline = if style.column_span() == crate::style_extract::ColumnSpan::All {
+            let container_inline = if style.spans_columns() {
                 self.span_inline.unwrap_or(self.content_inline)
             } else {
                 self.content_inline
@@ -1559,7 +1573,7 @@ mod inner {
         matches!(mode, OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto)
     }
 
-    fn establishes_bfc(style: &BoxStyle, multicol: bool) -> bool {
+    pub(crate) fn establishes_bfc(style: &BoxStyle, multicol: bool) -> bool {
         if overflow_establishes_bfc(style.overflow_x) || overflow_establishes_bfc(style.overflow_y) { return true; }
         if multicol { return true; }
         if style.float != FloatSide::None { return true; }
@@ -1907,6 +1921,8 @@ mod inner {
                 accum.max = accum.max.max(width);
             }
         }
+        accum.min = accum.min.max(accum.spanning[0]);
+        accum.max = accum.max.max(accum.spanning[1]);
         let available = basis.unwrap_or(accum.max.max(accum.min));
         let calc_size = |value: LengthPctAuto| value
             .calc_size_basis(accum.min, accum.max.max(accum.min), available, basis)

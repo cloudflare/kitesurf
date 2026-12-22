@@ -1862,6 +1862,18 @@ impl FragmentTree {
     pub fn column_info(&self, idx: u32) -> Option<&ColumnInfo> {
         self.column_infos.get(idx as usize)
     }
+    /// Move `next`, the newest fragment of its node, behind `id`, which it continues.
+    pub(crate) fn order_continuation(&mut self, id: FragmentId, next: FragmentId) {
+        let node = self.get(next).and_then(|fragment| fragment.node_id);
+        let list = node.and_then(|node| self.node_extra_fragments.get_mut(&node));
+        let Some(list) = list.filter(|list| list.last() == Some(&next)) else {
+            return;
+        };
+        if let Some(at) = list.iter().rposition(|&fragment| fragment == id) {
+            list[at + 1..].rotate_right(1);
+        }
+    }
+
     pub fn fragments_for_node(&self, node: NodeId) -> &[FragmentId] {
         if !self.node_extra_fragments.is_empty() {
             if let Some(list) = self.node_extra_fragments.get(&node) {

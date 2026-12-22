@@ -1191,6 +1191,13 @@ impl BoxStyle {
 
     /// Whether the element spans all columns.
     #[inline]
+    /// Whether the box spans all columns of the multi-column box it is in the flow of.
+    pub fn spans_columns(&self) -> bool {
+        self.column_span() == ColumnSpan::All
+            && self.float == FloatSide::None
+            && !matches!(self.position, PositionKind::Absolute | PositionKind::Fixed)
+    }
+
     pub fn column_span(&self) -> ColumnSpan {
         self.rare
             .as_ref()
