@@ -22,7 +22,7 @@ mod url_target_tests;
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU32;
 
 use arena::ChunkedArena;
@@ -61,7 +61,7 @@ use style::values::specified::box_::WillChangeBits;
 use style::values::specified::font::QueryFontMetricsFlags;
 use style_traits::ParsingMode;
 use stylo_dom::ElementState;
-use text_buf::{StringInterner, TextBuffer, TextSpan};
+use text_buf::{StringInterner, TextBuffer, TextSpan, TEXT_CHUNK_BYTES};
 use url::Url;
 
 /// Selector list parsed with this crate's Stylo selector implementation.
@@ -94,6 +94,10 @@ impl Drop for LiveInputValueGuard {
 const _: () = assert!(size_of::<NodeId>() == 4);
 const _: () = assert!(size_of::<Option<NodeId>>() == 4);
 const _: () = assert!(size_of::<TreeLinks>() == 24);
+
+/// Growth below which a pool is left alone. A joined text reserves a whole chunk, so a smaller
+/// limit would compact a small document on nearly every append.
+const MIN_POOL_GROWTH: usize = 4 * TEXT_CHUNK_BYTES;
 
 /// Sentinel `payload_idx` for nodes without a typed side-arena payload.
 pub const NO_PAYLOAD: u32 = u32::MAX;
@@ -2706,6 +2710,7 @@ impl Document {
             }
         }
         self.sync_url_target_if_dirty();
+        self.compact_grown_attr_pools();
         true
     }
 
@@ -5396,23 +5401,77 @@ impl Document {
     /// Release temporary scratch allocations retained between resolves.
     pub fn release_scratch(&mut self) {
         let live = self.live_node_count().max(1);
-        let text_bytes = self
-            .text_buf
-            .total_bytes()
-            .saturating_add(self.strings.total_bytes());
+        let text_limit = live.saturating_mul(512).max(MIN_POOL_GROWTH);
+        let text_heavy =
+            self.text_buf.reserved_bytes() > text_limit && self.dead_text_exceeds_live();
+        if text_heavy {
+            self.compact_text_buffer();
+        }
         let pool_slots = self
             .attr_pool
             .attrs
             .len()
             .saturating_add(self.attr_pool.classes.len());
         let pool_heavy = pool_slots > live.saturating_mul(16);
-        let text_heavy = text_bytes > live.saturating_mul(512) && self.dead_text_exceeds_live();
-        if pool_heavy || text_heavy {
-            self.compact_pools();
+        if (pool_heavy || text_heavy) && self.dead_attrs_exceed_live() {
+            self.compact_attr_and_string_pools();
+        } else {
+            self.compact_grown_attr_pools();
         }
     }
 
-    /// Whether dead text bytes outnumber live text bytes in the text arena.
+    /// Reclaim dead attributes once writes have doubled the attribute and string pools. Waiting
+    /// for that much growth pays for the scan and the copy, so a write is constant on average.
+    fn compact_grown_attr_pools(&mut self) {
+        let due = self
+            .attr_pool
+            .kept_bytes
+            .max(self.elements.len())
+            .max(MIN_POOL_GROWTH);
+        if self.attr_pool.added_bytes <= due {
+            return;
+        }
+        if self.dead_attrs_exceed_live() {
+            self.compact_attr_and_string_pools();
+        } else {
+            self.restart_attr_pool_growth();
+        }
+    }
+
+    fn restart_attr_pool_growth(&mut self) {
+        self.attr_pool.kept_bytes = self.attr_pool_bytes();
+        self.attr_pool.added_bytes = 0;
+    }
+
+    fn attr_pool_bytes(&self) -> usize {
+        self.strings.reserved_bytes()
+            + size_of_val(self.attr_pool.attrs.as_slice())
+            + size_of_val(self.attr_pool.classes.as_slice())
+    }
+
+    /// Whether most of the attribute and string pools belongs to no element. Compacting pools that
+    /// are mostly live would need room for a second copy and free little.
+    fn dead_attrs_exceed_live(&self) -> bool {
+        let mut seen = vec![false; self.strings.len()];
+        let mut live = 0usize;
+        let count = u32::try_from(self.elements.len()).unwrap_or(u32::MAX);
+        for index in 0..count {
+            let Some(el) = self.elements.get(index) else {
+                continue;
+            };
+            let attrs = el.attrs(&self.attr_pool);
+            live += size_of_val(attrs) + size_of_val(el.classes(&self.attr_pool));
+            for attr in attrs {
+                if !std::mem::replace(&mut seen[attr.value.index() as usize], true) {
+                    live += self.strings.get(attr.value).len() + size_of::<TextSpan>();
+                }
+            }
+        }
+        self.attr_pool_bytes().saturating_sub(live) > live
+    }
+
+    /// Whether the text arena reserves more for dead text and unused chunk space than for the
+    /// text of live nodes.
     fn dead_text_exceeds_live(&self) -> bool {
         let mut live = 0usize;
         let count = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
@@ -5429,8 +5488,7 @@ impl Document {
                 live = live.saturating_add(span.len as usize);
             }
         }
-        let total = self.text_buf.total_bytes();
-        total.saturating_sub(live) > live
+        self.text_buf.reserved_bytes().saturating_sub(live) > live
     }
 
     /// Rebuild text, attribute, class, and string pools from live nodes only.
@@ -5521,6 +5579,7 @@ impl Document {
         }
         *self.attr_pool = new_pool;
         self.strings = new_strings;
+        self.restart_attr_pool_growth();
     }
 
     /// Parse an HTML document string with the default URL and viewport.
@@ -7651,6 +7710,155 @@ mod tests {
         assert!(text_after * 10 < text_before);
         assert!(strings_after * 10 < strings_before);
         assert!(doc.outer_html(div).contains("live text"));
+    }
+
+    /// What the pools of a small document may hold between compactions: the growth that is left
+    /// alone, a chunk that is being filled, and the live data.
+    const POOL_BOUND: usize = super::MIN_POOL_GROWTH + 2 * super::TEXT_CHUNK_BYTES;
+
+    fn write_attr(doc: &mut Document, node: NodeId, name: &str, value: &str) {
+        assert!(doc.set_attr(node, LocalName::from(name), NamespaceId::None, None, value));
+    }
+
+    fn two_paragraphs() -> (Document, NodeId, NodeId) {
+        let doc = Document::from_html(
+            "<!doctype html><body>\
+             <p id=target class='a b' title='a title of more than thirty-two bytes'>x</p>\
+             <p id=other style='color: rgb(1, 2, 3); width: 10px'>y</p></body>",
+        );
+        let target = doc.get_element_by_id("target").expect("target");
+        let other = doc.get_element_by_id("other").expect("other");
+        (doc, target, other)
+    }
+
+    fn assert_two_paragraphs(doc: &Document, target: NodeId, other: NodeId) {
+        assert_eq!(doc.get_element_by_id("target"), Some(target));
+        assert_eq!(doc.get_element_by_id("other"), Some(other));
+        let read = |node, name: &str| doc.attr(node, &LocalName::from(name));
+        assert_eq!(
+            read(target, "title"),
+            Some("a title of more than thirty-two bytes")
+        );
+        assert_eq!(
+            read(other, "style"),
+            Some("color: rgb(1, 2, 3); width: 10px")
+        );
+        let found = doc.query_selector(doc.root(), "#other[style]");
+        assert_eq!(found, Ok(Some(other)));
+    }
+
+    #[test]
+    fn style_writes_keep_the_string_pool_bounded() {
+        let (mut doc, target, other) = two_paragraphs();
+        let writes = 100_000;
+        let (mut added, mut compactions) = (0, 0);
+        for i in 0..writes {
+            let value = format!("transform: translate({i}px, 0px); opacity: 0.5");
+            let before = doc.strings.total_bytes();
+            write_attr(&mut doc, target, "style", &value);
+            added += value.len() + size_of::<super::TextSpan>();
+            assert_eq!(
+                doc.attr(target, &LocalName::from("style")),
+                Some(value.as_str())
+            );
+            let reserved = doc.strings.reserved_bytes();
+            assert!(reserved <= POOL_BOUND, "write {i}: {reserved} bytes");
+            if doc.strings.total_bytes() < before {
+                compactions += 1;
+                assert_two_paragraphs(&doc, target, other);
+                let classes = doc.query_selector(doc.root(), "#target.a.b");
+                assert_eq!(classes, Ok(Some(target)));
+            }
+        }
+        assert!(compactions > 0);
+        let allowed = added / super::MIN_POOL_GROWTH + 1;
+        assert!(compactions <= allowed, "{compactions} > {allowed}");
+    }
+
+    #[test]
+    fn class_and_presence_writes_keep_the_attribute_pool_bounded() {
+        let (mut doc, target, other) = two_paragraphs();
+        let hidden = LocalName::from("hidden");
+        for i in 0..50_000 {
+            let class = if i % 2 == 0 { "c d e" } else { "f g h" };
+            write_attr(&mut doc, target, "class", class);
+            write_attr(&mut doc, target, "hidden", "");
+            assert!(doc.remove_attr(target, &hidden, NamespaceId::None));
+            let bytes = doc.attr_pool_bytes();
+            assert!(bytes <= POOL_BOUND, "write {i}: {bytes} bytes");
+        }
+        assert_two_paragraphs(&doc, target, other);
+        let classes = doc.query_selector(doc.root(), "#target.f.g.h:not(.a, .c)");
+        assert_eq!(classes, Ok(Some(target)));
+        assert_eq!(doc.attr(target, &hidden), None);
+    }
+
+    #[test]
+    fn unchanged_writes_store_nothing_but_still_count_as_writes() {
+        let (mut doc, target, other) = two_paragraphs();
+        let style = "color: rgb(1, 2, 3); width: 10px";
+        doc.resolve_styles();
+        let bytes = doc.attr_pool_bytes();
+        for _ in 0..1_000 {
+            doc.take_damage();
+            write_attr(&mut doc, other, "style", style);
+            assert!(doc.damage().contains(Damage::STYLE));
+            write_attr(&mut doc, target, "class", "a b");
+            write_attr(&mut doc, target, "id", "target");
+        }
+        assert_eq!(doc.attr_pool_bytes(), bytes);
+        doc.resolve_styles();
+        assert_eq!(
+            computed_color(&doc, other),
+            style::color::AbsoluteColor::srgb_legacy(1, 2, 3, 1.0)
+        );
+        assert_two_paragraphs(&doc, target, other);
+    }
+
+    #[test]
+    fn pools_that_are_mostly_live_are_not_copied() {
+        let mut doc = Document::new();
+        let mut nodes = Vec::new();
+        let mut stored = 0;
+        for i in 0..10_000 {
+            let node = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+            write_attr(&mut doc, node, "title", &format!("{i:0100}"));
+            let bytes = doc.strings.total_bytes();
+            assert_eq!(bytes, stored + 100, "write {i}");
+            stored = bytes;
+            nodes.push(node);
+        }
+        for (i, &node) in nodes.iter().enumerate() {
+            let title = doc.attr(node, &LocalName::from("title"));
+            assert_eq!(title, Some(format!("{i:0100}").as_str()));
+        }
+    }
+
+    #[test]
+    fn joined_texts_do_not_keep_a_chunk_each() {
+        let mut doc = Document::new();
+        let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), div);
+        let joins = 200;
+        let mut nodes = Vec::new();
+        for i in 0..joins {
+            let text = doc.create_text(&i.to_string());
+            doc.append_child(div, text);
+            nodes.push(text);
+        }
+        let mut compactions = 0;
+        for &node in &nodes {
+            assert!(doc.append_text_in_place(node, " more"));
+            let joined = doc.text_buf.reserved_bytes();
+            doc.release_scratch();
+            let reserved = doc.text_buf.reserved_bytes();
+            assert!(reserved <= super::MIN_POOL_GROWTH, "{reserved} bytes");
+            compactions += usize::from(reserved < joined);
+        }
+        assert!(compactions <= joins / 3, "{compactions} compactions");
+        for (i, &node) in nodes.iter().enumerate() {
+            assert_eq!(doc.text(node), Some(format!("{i} more").as_str()));
+        }
     }
 
     #[test]

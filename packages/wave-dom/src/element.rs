@@ -19,7 +19,7 @@ use style::stylist::CascadeData;
 use style::values::AtomIdent;
 use stylo_dom::ElementState;
 
-use crate::text_buf::{InternedStr, StringInterner};
+use crate::text_buf::{InternedStr, StringInterner, TextSpan};
 use crate::NodeId;
 
 const _: () = assert!(size_of::<NamespaceId>() == 1);
@@ -147,6 +147,10 @@ pub struct AttrPool {
     pub(crate) classes: Vec<AtomIdent>,
     pub(crate) prefixes: FxHashMap<u32, Prefix>,
     pub(crate) custom_ns: Option<Box<FxHashMap<u32, Namespace>>>,
+    /// Bytes added to this pool and to the string pool since `kept_bytes` was measured. Writes
+    /// never free anything, so these two decide when a compaction is due.
+    pub(crate) added_bytes: usize,
+    pub(crate) kept_bytes: usize,
 }
 
 impl AttrPool {
@@ -199,12 +203,15 @@ impl AttrPool {
         if let Some(map) = self.custom_ns.as_deref_mut() {
             map.clear();
         }
+        self.added_bytes = 0;
+        self.kept_bytes = 0;
     }
 
     /// Push a freshly parsed attribute entry at the pool tail.
     pub(crate) fn push_attr(&mut self, entry: AttrEntry, prefix: Option<Prefix>) -> u32 {
         let slot = u32::try_from(self.attrs.len()).expect("attribute pool exceeded u32");
         self.attrs.push(entry);
+        self.added_bytes += size_of::<AttrEntry>();
         if let Some(p) = prefix {
             self.prefixes.insert(slot, p);
         }
@@ -217,8 +224,27 @@ impl AttrPool {
             self.classes.push(AtomIdent::from(part));
         }
         let len = self.classes.len() - start as usize;
+        self.added_bytes += len * size_of::<AtomIdent>();
         el.class_start = start;
         el.class_len = u16::try_from(len).unwrap_or(u16::MAX);
+    }
+
+    fn store_value(
+        &mut self,
+        interner: &mut StringInterner,
+        value: &str,
+        is_id: bool,
+    ) -> InternedStr {
+        let stored = interner.len();
+        let interned = if is_id {
+            interner.push_unindexed(value)
+        } else {
+            interner.intern_attr_value(value)
+        };
+        if interner.len() > stored {
+            self.added_bytes += value.len() + size_of::<TextSpan>();
+        }
+        interned
     }
 }
 
@@ -545,28 +571,22 @@ impl ElementData {
         let affects_class = is_class_attr(&local, ns);
         let flag = attr_flag(&local, ns);
         let sets_link = is_link_href(&local, ns) && is_link_element(&self.local_name, self.ns);
-        let interned = if affects_id {
-            interner.push_unindexed(value)
-        } else {
-            interner.intern_attr_value(value)
-        };
         let start = self.attr_start as usize;
         let len = self.attr_len as usize;
-        if let Some(rel) =
-            pool.attrs[start..start + len]
-                .iter()
-                .enumerate()
-                .position(|(rel, attr)| {
-                    if attr.local != local || attr.ns != ns {
-                        return false;
-                    }
-                    if ns == NamespaceId::Custom {
-                        pool.custom_attr_ns((start + rel) as u32) == custom_ns
-                    } else {
-                        true
-                    }
-                })
-        {
+        let found = (0..len).find(|&rel| {
+            let attr = &pool.attrs[start + rel];
+            if attr.local != local || attr.ns != ns {
+                return false;
+            }
+            ns != NamespaceId::Custom || pool.custom_attr_ns((start + rel) as u32) == custom_ns
+        });
+        // Scripts often write the value that is already there. The caller still treats that as a
+        // write, but storing the same text or class list again would only leave the old one dead.
+        let unchanged = found
+            .map(|rel| pool.attrs[start + rel].value)
+            .filter(|&current| interner.get(current) == value);
+        let interned = unchanged.unwrap_or_else(|| pool.store_value(interner, value, affects_id));
+        if let Some(rel) = found {
             let slot = (start + rel) as u32;
             pool.attrs[start + rel].value = interned;
             match prefix {
@@ -610,7 +630,7 @@ impl ElementData {
             } else {
                 self.flags |= EL_HAS_ID;
             }
-        } else if affects_class {
+        } else if affects_class && unchanged.is_none() {
             pool.push_classes(self, value);
         }
     }
@@ -629,11 +649,7 @@ impl ElementData {
         let affects_class = is_class_attr(&local, ns);
         let flag = attr_flag(&local, ns);
         let sets_link = is_link_href(&local, ns) && is_link_element(&self.local_name, self.ns);
-        let interned = if affects_id {
-            interner.push_unindexed(value)
-        } else {
-            interner.intern_attr_value(value)
-        };
+        let interned = pool.store_value(interner, value, affects_id);
         if self.attr_len == 0 {
             self.attr_start = u32::try_from(pool.attrs.len()).expect("attribute pool exceeded u32");
         }
