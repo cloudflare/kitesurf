@@ -194,6 +194,35 @@ genrule(
     for part in range(2)
 ]
 
+# Small operations on content that this package makes, in the whole engine on workerd.
+js_test(
+    name = "micro",
+    size = "large",
+    data = [
+        "cdp.mjs",
+        "cpu.mjs",
+        "micro-loads.mjs",
+        "micro-ops.mjs",
+        "micro-run.mjs",
+        "micro-site.mjs",
+        "page-profile.mjs",
+        "//packages/engine:assets",
+        "//packages/engine:dist",
+        "//packages/engine:e2e_fixture_assets",
+        "//packages/engine:public",
+        "//packages/engine-server:pkg",
+    ] + glob(
+        ["baseline-engine/**"],
+        allow_empty = True,
+    ),
+    entry_point = "micro-case.mjs",
+    shard_count = 45,
+    tags = [
+        "manual",
+        "no-cache",
+    ],
+)
+
 js_test(
     name = "plan_test",
     size = "small",

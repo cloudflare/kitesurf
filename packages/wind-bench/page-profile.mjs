@@ -51,7 +51,9 @@ export async function startProfile(inspector, connect, { follow = false } = {}) 
   return async () => {
     following = false;
     await joined;
-    const summary = { total: 0, isolates: 0, areas: {}, self: {}, inclusive: {} };
+    // Without a prototype, because functions can have names such as `toString`.
+    const table = () => Object.create(null);
+    const summary = { total: 0, isolates: 0, areas: table(), self: table(), inclusive: table() };
     for (const client of clients.values()) {
       const stopped = client.call("Profiler.stop");
       const { profile } = follow ? await stopped.catch(() => ({})) : await stopped;
