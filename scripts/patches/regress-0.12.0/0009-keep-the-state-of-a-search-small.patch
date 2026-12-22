@@ -47,14 +47,14 @@ index d85896e..b0ff542 100644
 +    let (used, exhausted) = executor.budget_used(left);
 +    (matched, passed + used, exhausted)
  }
- 
+
  #[cfg(feature = "backend-pikevm")]
 diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
-index 5ee64a7..a913771 100644
+index 65b4f1c..3daf08d 100644
 --- a/src/classicalbacktrack.rs
 +++ b/src/classicalbacktrack.rs
 @@ -25,10 +25,6 @@ use core::ops::Range;
- 
+
  #[derive(Clone, Debug)]
  enum BacktrackInsn<Input: InputIndexer> {
 -    /// Nothing more to backtrack.
@@ -63,7 +63,7 @@ index 5ee64a7..a913771 100644
 -
      /// Restore the IP and position.
      SetPosition { ip: IP, pos: Input::Position },
- 
+
 @@ -95,7 +91,8 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
      pub(crate) fn new(re: &'a CompiledRegex, entry: Input::Position) -> Self {
          Self {
@@ -75,7 +75,7 @@ index 5ee64a7..a913771 100644
                  loops: vec![LoopData::new(entry); re.loops as usize],
                  groups: vec![GroupData::new(); re.groups as usize],
 @@ -129,7 +126,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
- 
+
      #[inline(always)]
      fn pop_backtrack(&mut self) {
 -        // Note we never pop the last instruction so this will never be empty.
@@ -86,7 +86,7 @@ index 5ee64a7..a913771 100644
 @@ -684,16 +681,11 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
          // Temporarily defeat backtracking.
          let saved_groups = self.s.groups.iat(range.clone()).to_vec();
- 
+
 -        // Start with an "empty" backtrack stack.
 -        // TODO: consider using a stack-allocated array.
 -        let mut saved_bts = vec![BacktrackInsn::Exhausted];
@@ -101,13 +101,13 @@ index 5ee64a7..a913771 100644
 -        // Put back our bts.
 -        core::mem::swap(&mut self.bts, &mut saved_bts);
 +        self.bts.truncate(base);
- 
+
          // If we are a positive lookahead that successfully matched, retain the
          // capture groups (but we need to set up backtracking). Otherwise restore
 @@ -715,7 +707,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
          matched != negate
      }
- 
+
 -    /// Attempt to backtrack.
 +    /// Attempt to backtrack, but not to what was on the stack below `base`.
      /// \return true if we backtracked, false if we exhaust the backtrack stack.
@@ -151,8 +151,8 @@ index 5ee64a7..a913771 100644
          // TODO: we are inconsistent about passing Input by reference or value.
          let input = &inp;
          let re = self.re;
-@@ -1092,11 +1080,14 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
- 
+@@ -1097,11 +1085,14 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+
                      &Insn::ResetCaptureGroup(cg_idx) => {
                          let cg = self.s.groups.mat(cg_idx as usize);
 -                        self.bts.push(BacktrackInsn::SetCaptureGroup {
@@ -170,19 +170,19 @@ index 5ee64a7..a913771 100644
 +                        }
                          next_or_bt!(true)
                      }
- 
-@@ -1250,8 +1241,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+
+@@ -1261,8 +1252,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                      }
- 
+
                      Insn::Goal => {
 -                        // Keep all but the initial give-up bts.
 -                        self.bts.truncate(1);
 +                        self.bts.truncate(base);
                          return Some(pos);
                      }
- 
-@@ -1263,10 +1253,10 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
- 
+
+@@ -1274,10 +1264,10 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+
              // This after the backtrack loop.
              // A break 'backtrack will jump here.
 -            if !self.try_backtrack(input, &mut ip, &mut pos, dir) {
@@ -194,7 +194,7 @@ index 5ee64a7..a913771 100644
                      "Should have exhausted backtrack stack"
                  );
                  return None;
-@@ -1370,17 +1360,10 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+@@ -1381,17 +1371,10 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
      #[cfg(feature = "utf16")]
      fn next_viable_start(&mut self, pos: Input::Position) -> Option<Input::Position> {
          let re = self.matcher.re;
@@ -213,14 +213,14 @@ index 5ee64a7..a913771 100644
 +        self.matcher.charge_passed(&self.input, pos, reached);
 +        start.ok().filter(|_| !self.matcher.exhausted)
      }
- 
+
      /// \return the next match, searching the remaining bytes using the given
 diff --git a/src/hints.rs b/src/hints.rs
 index 27fb931..33ae56d 100644
 --- a/src/hints.rs
 +++ b/src/hints.rs
 @@ -304,7 +304,7 @@ impl Starts {
- 
+
      /// \return whether a match can start at `pos`.
      #[inline(always)]
 -    pub fn allow<Input: InputIndexer>(&self, input: &Input, pos: Input::Position) -> bool {
@@ -230,7 +230,7 @@ index 27fb931..33ae56d 100644
          } else {
 @@ -314,17 +314,18 @@ impl Starts {
      }
- 
+
      /// \return the first position from `pos` on where a match can start, or else the position at
 -    /// which the search for it ended.
 +    /// which the search for it ended. A sticky regex only has `pos` itself.

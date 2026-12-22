@@ -18,7 +18,7 @@ Loops over a character that the input cannot hold now match zero times. They fai
  3 files changed, 350 insertions(+), 20 deletions(-)
 
 diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
-index dfe8c98..a2023f5 100644
+index a953847..642752c 100644
 --- a/src/classicalbacktrack.rs
 +++ b/src/classicalbacktrack.rs
 @@ -5,6 +5,7 @@ use crate::bytesearch;
@@ -41,7 +41,7 @@ index dfe8c98..a2023f5 100644
 @@ -55,11 +58,21 @@ enum BacktrackInsn<Input: InputIndexer> {
          max: Input::Position,
      },
- 
+
 +    #[cfg(not(feature = "utf16"))]
      NonGreedyLoop1Char {
          continuation: IP,
@@ -58,11 +58,11 @@ index dfe8c98..a2023f5 100644
 +        left: usize,
 +    },
  }
- 
+
  #[derive(Debug, Default)]
 @@ -201,7 +214,9 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
      }
- 
+
      // Drive the loop up to \p max times.
 +    // Only builds without utf16 use this and the next four functions: a body can be bytes there.
      // \return the position (min, max), or the last position reached on failure.
@@ -71,7 +71,7 @@ index dfe8c98..a2023f5 100644
      fn run_scm_loop_impl<Dir: Direction, Scm: SingleCharMatcher<Input, Dir>>(
          input: &Input,
 @@ -236,6 +251,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
- 
+
      // Compute the maximum position from a starting position, up to a limit.
      // This is used for lazy computation in non-greedy loops.
 +    #[cfg(not(feature = "utf16"))]
@@ -79,7 +79,7 @@ index dfe8c98..a2023f5 100644
          input: &Input,
          mut pos: Input::Position,
 @@ -255,6 +271,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
- 
+
      // Helper function to extract the duplicated match blocks that handle different instruction types
      // with different matcher functions. This significantly reduces code duplication and compile times.
 +    #[cfg(not(feature = "utf16"))]
@@ -97,7 +97,7 @@ index dfe8c98..a2023f5 100644
                  input,
 @@ -331,6 +348,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
      }
- 
+
      // Helper function for compute_max_pos to avoid duplication
 +    #[cfg(not(feature = "utf16"))]
      fn with_scm_compute_max<Dir: Direction>(
@@ -123,7 +123,7 @@ index dfe8c98..a2023f5 100644
 @@ -492,6 +511,144 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
          Some(continuation)
      }
- 
+
 +    /// \return what is known about the loop at `ip`. The hints are for going forwards.
 +    #[inline(always)]
 +    fn choice<Dir: Direction>(&self, ip: IP) -> Option<&'a Choice> {
@@ -313,7 +313,7 @@ index dfe8c98..a2023f5 100644
 +                    *ip = continuation;
                      return true;
                  }
- 
+
 +                #[cfg(feature = "utf16")]
 +                &mut BacktrackInsn::LazyLoop1Char {
 +                    ip: loop_ip,
@@ -351,10 +351,10 @@ index dfe8c98..a2023f5 100644
                              }
                              .matches(input, dir, &mut pos)
                          )
-@@ -1072,6 +1254,16 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+@@ -1083,6 +1265,16 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
      }
  }
- 
+
 +/// \return whether the match can go on from `pos`, as far as the next character tells.
 +#[inline(always)]
 +fn can_go_on<Input: InputIndexer>(
@@ -379,13 +379,13 @@ index d9c7437..56cbfcb 100644
 -//! go on from there. The matcher then passes over positions where no match can start.
 +//! go on from there. The matcher then passes over positions where no match can start, and a loop
 +//! over one character only stops where the rest of the pattern can match.
- 
+
  use crate::bytesearch::ByteSet;
  use crate::indexing::{ElementType, InputIndexer};
 @@ -361,10 +362,32 @@ impl Starts {
      }
  }
- 
+
 +/// The two ways to go on from an instruction. They only hold when matching forwards, except for
 +/// the characters of a loop over one character.
 +#[derive(Clone, Debug)]
@@ -413,7 +413,7 @@ index d9c7437..56cbfcb 100644
 +    choice_at: Vec<u32>,
 +    choices: Vec<Choice>,
  }
- 
+
  impl Default for Hints {
 @@ -376,17 +399,51 @@ impl Default for Hints {
                  needle: None,
@@ -425,7 +425,7 @@ index d9c7437..56cbfcb 100644
          }
      }
  }
- 
+
 +/// \return where the matcher goes when it enters the loop at `ip`, and where it goes on after it.
 +fn ways(insn: &Insn, ip: IP) -> Option<(IP, IP)> {
 +    match insn {
@@ -484,7 +484,7 @@ index 639de10..4c561ae 100644
  use crate::types::BracketContents;
 +#[cfg(feature = "utf16")]
 +use crate::types::IP;
- 
+
  /// A trait for things that match a single Element.
  pub trait SingleCharMatcher<Input: InputIndexer, Dir: Direction> {
 @@ -45,13 +50,20 @@ impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for Char
@@ -496,7 +496,7 @@ index 639de10..4c561ae 100644
 +    /// searching the ranges.
 +    pub ascii: Option<&'a NextSet>,
  }
- 
+
  impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for Bracket<'_> {
      #[inline(always)]
      fn matches(&self, input: &Input, dir: Dir, pos: &mut Input::Position) -> bool {

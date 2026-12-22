@@ -36,16 +36,16 @@ index 4a8bbff..d85896e 100644
 @@ -108,7 +109,7 @@ pub struct Flags {
      /// Equivalent to the 'v' flag in JavaScript.
      pub unicode_sets: bool,
- 
+
 -    /// If set, the caller enforces sticky start positions; skip optimization is disabled.
 +    /// If set, a match can only start at the position where the search starts.
      pub sticky: bool,
  }
- 
+
 @@ -497,6 +498,16 @@ impl Regex {
          Ok(Regex { cr })
      }
- 
+
 +    /// Forgets what this regex knows about its pattern and about being sticky, so that it tries
 +    /// every position. Tests compare the result with the regex itself.
 +    #[doc(hidden)]
@@ -60,13 +60,13 @@ index 4a8bbff..d85896e 100644
      pub fn find(&self, text: &str) -> Option<Match> {
          self.find_iter(text).next()
 diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
-index a533458..dfe8c98 100644
+index 857fce8..a953847 100644
 --- a/src/classicalbacktrack.rs
 +++ b/src/classicalbacktrack.rs
-@@ -1140,6 +1140,24 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+@@ -1151,6 +1151,24 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
          }
      }
- 
+
 +    /// \return the first position from `pos` on where a match can start. A sticky regex only has
 +    /// `pos` itself.
 +    #[cfg(feature = "utf16")]
@@ -88,7 +88,7 @@ index a533458..dfe8c98 100644
      /// \return the next match, searching the remaining bytes using the given
      /// prefix searcher to quickly find the first potential match location.
      fn next_match_with_prefix_search<PrefixSearch: bytesearch::ByteSearcher>(
-@@ -1156,6 +1174,10 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+@@ -1167,6 +1185,10 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
              if Input::CODE_UNITS_ARE_BYTES {
                  pos = inp.find_bytes(pos, prefix_search)?;
              }
@@ -99,7 +99,7 @@ index a533458..dfe8c98 100644
              self.matcher.leading_loop_end = None;
              if let Some(end) = self.matcher.try_at_pos(inp, 0, pos, Forward::new()) {
                  // If we matched the empty string, we have to increment.
-@@ -1166,7 +1188,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+@@ -1177,7 +1199,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
                  }
                  return Some(self.successful_match(pos, end));
              }
@@ -114,7 +114,7 @@ index 22c46f1..f9f6d56 100644
 +++ b/src/emit.rs
 @@ -1,6 +1,7 @@
  //! Regex compiler back-end: transforms IR into a CompiledRegex
- 
+
  use crate::bytesearch::{AsciiBitmap, ByteArraySet};
 +use crate::hints::Hints;
  use crate::insn::{CompiledRegex, Insn, LoopFields, MAX_BYTE_SEQ_LENGTH, MAX_CHAR_SET_LENGTH};
@@ -541,7 +541,7 @@ index b4b3868..5a59a75 100644
 --- a/src/insn.rs
 +++ b/src/insn.rs
 @@ -5,6 +5,7 @@ use alloc::{boxed::Box, vec::Vec};
- 
+
  use crate::api;
  use crate::bytesearch::{AsciiBitmap, ByteArraySet, ByteBitmap};
 +use crate::hints::Hints;
@@ -551,13 +551,13 @@ index b4b3868..5a59a75 100644
 @@ -201,6 +202,9 @@ pub struct CompiledRegex {
      // character run, or None when that optimization is ineligible.
      pub leading_loop_ip: Option<usize>,
- 
+
 +    // What the instructions tell in advance about the characters they need.
 +    pub hints: Hints,
 +
      // Number of loops, used to populate loop data.
      pub loops: u32,
- 
+
 diff --git a/src/lib.rs b/src/lib.rs
 index 404cbc7..35e9473 100644
 --- a/src/lib.rs

@@ -14,13 +14,13 @@ Each iteration of a loop now costs a step, as it can no longer be charged when t
  2 files changed, 54 insertions(+), 17 deletions(-)
 
 diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
-index a2023f5..5ee64a7 100644
+index 642752c..65b4f1c 100644
 --- a/src/classicalbacktrack.rs
 +++ b/src/classicalbacktrack.rs
 @@ -152,17 +152,19 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
          loop_data.entry = pos;
      }
- 
+
 -    fn run_loop(
 +    fn run_loop<Dir: Direction>(
          &mut self,
@@ -32,18 +32,18 @@ index a2023f5..5ee64a7 100644
 +        let choice = self.choice::<Dir>(ip);
          let loop_data = &mut self.s.loops[loop_fields.loop_id as usize];
          let iteration = loop_data.iters;
- 
+
 -        let do_taken = iteration < loop_fields.max_iters;
 -        let do_not_taken = iteration >= loop_fields.min_iters;
 +        let mut do_taken = iteration < loop_fields.max_iters;
 +        let mut do_not_taken = iteration >= loop_fields.min_iters;
- 
+
          let loop_taken_ip = ip + 1;
          let loop_not_taken_ip = loop_fields.exit as IP;
 @@ -175,6 +177,14 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
              return None;
          }
- 
+
 +        // Leave out what the next character rules out. Trying it would only fail and come back
 +        // here with nothing changed.
 +        if let Some(choice) = choice {
@@ -58,15 +58,15 @@ index a2023f5..5ee64a7 100644
 @@ -511,7 +521,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
          Some(continuation)
      }
- 
+
 -    /// \return what is known about the loop at `ip`. The hints are for going forwards.
 +    /// \return what is known about the loop or alternation at `ip`. The hints are for going forwards.
      #[inline(always)]
      fn choice<Dir: Direction>(&self, ip: IP) -> Option<&'a Choice> {
          self.re.hints.choice(ip).filter(|_| Dir::FORWARD)
-@@ -1163,11 +1173,27 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+@@ -1168,11 +1178,27 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                      }
- 
+
                      &Insn::Alt { secondary } => {
 -                        self.push_backtrack(BacktrackInsn::SetPosition {
 -                            ip: secondary as IP,
@@ -95,20 +95,20 @@ index a2023f5..5ee64a7 100644
 +                        }
 +                        next_or_bt!(first);
                      }
- 
+
                      Insn::EnterLoop(fields) => {
-@@ -1176,7 +1202,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
-                         }
-                         // Entering a loop, not re-entering it.
+@@ -1187,7 +1213,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+                             data,
+                         });
                          self.s.loops.mat(fields.loop_id as usize).iters = 0;
 -                        match self.run_loop(fields, pos, ip) {
 +                        match self.run_loop::<Dir>(input, fields, pos, ip) {
                              Some(next_ip) => {
                                  ip = next_ip;
                                  continue 'nextinsn;
-@@ -1188,8 +1214,15 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+@@ -1199,8 +1225,15 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                      }
- 
+
                      &Insn::LoopAgain { begin } => {
 +                        // An iteration with a single way to go on leaves nothing to backtrack to,
 +                        // so nothing else would charge for it.
@@ -136,7 +136,7 @@ index 56cbfcb..27fb931 100644
 +//! go on from there. The matcher then passes over positions where no match can start, a loop over
 +//! one character only stops where the rest of the pattern can match, and of two alternatives only
 +//! those are tried that the next character allows.
- 
+
  use crate::bytesearch::ByteSet;
  use crate::indexing::{ElementType, InputIndexer};
 @@ -366,11 +367,11 @@ impl Starts {
@@ -148,15 +148,15 @@ index 56cbfcb..27fb931 100644
 +    /// What must be next to enter the loop, or for the first alternative. For a loop over one
 +    /// character these are the characters it takes, and the ASCII part is exact.
      pub inside: NextSet,
- 
+
 -    /// What must be next to go on after the loop.
 +    /// What must be next to go on after the loop, or for the second alternative.
      pub after: NextSet,
- 
+
      /// Whether nothing can be next for both ways, so that only one of them is ever open.
 @@ -407,9 +408,12 @@ impl Default for Hints {
  }
- 
+
  /// \return where the matcher goes when it enters the loop at `ip`, and where it goes on after it.
 +/// For an alternation these are its two alternatives.
  fn ways(insn: &Insn, ip: IP) -> Option<(IP, IP)> {
@@ -170,7 +170,7 @@ index 56cbfcb..27fb931 100644
 @@ -441,7 +445,7 @@ impl Hints {
          }
      }
- 
+
 -    /// \return what is known about the loop at `ip`.
 +    /// \return what is known about the loop or alternation at `ip`.
      #[inline(always)]
