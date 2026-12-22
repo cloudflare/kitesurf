@@ -306,8 +306,35 @@ impl AtomTable {
     pub fn intern(&mut self, s: &str) -> Atom {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Intern);
+        let hash = hash_bytes(s.as_bytes());
+        match self.find_hashed(hash, s.as_bytes()) {
+            Some(atom) => atom,
+            None => self.add(hash, s),
+        }
+    }
+
+    /// Interns UTF-8 text and tells whether it is new. No object can have a property of a name
+    /// that is new, so nobody has to search for it.
+    pub(crate) fn enter(&mut self, name: &[u8]) -> (Atom, bool) {
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::Intern);
+        let hash = hash_bytes(name);
+        match self.find_hashed(hash, name) {
+            Some(atom) => (atom, false),
+            None => (self.add(hash, &String::from_utf8_lossy(name)), true),
+        }
+    }
+
+    #[inline]
+    fn find_hashed(&self, hash: u64, name: &[u8]) -> Option<Atom> {
+        let found = self.table.find(hash, |&id| {
+            bytes_equal(entry_bytes(&self.buf, &self.offsets, id), name)
+        })?;
+        Some(Atom(*found))
+    }
+
+    fn add(&mut self, hash: u64, s: &str) -> Atom {
         let bytes = s.as_bytes();
-        let hash = hash_bytes(bytes);
         let Self {
             buf,
             offsets,
@@ -316,13 +343,6 @@ impl AtomTable {
             live_count,
             ..
         } = self;
-        if let Some(&id) = table.find(hash, |&id| {
-            let (offset, len) = offsets[id as usize];
-            let start = offset as usize;
-            bytes_equal(&buf.as_bytes()[start..start + len as usize], bytes)
-        }) {
-            return Atom(id);
-        }
         let offset = buf.len() as u32;
         let id = if let Some(id) = free.pop() {
             offsets[id as usize] = (offset, bytes.len() as u32);
@@ -341,11 +361,11 @@ impl AtomTable {
     /// Returns the atom of a name that is already known. A page can ask for any number of
     /// names that no object has, and none of them needs to be stored for the answer.
     pub(crate) fn find(&self, name: &str) -> Option<Atom> {
-        let bytes = name.as_bytes();
-        let found = self.table.find(hash_bytes(bytes), |&id| {
-            bytes_equal(entry_bytes(&self.buf, &self.offsets, id), bytes)
-        })?;
-        Some(Atom(*found))
+        self.find_bytes(name.as_bytes())
+    }
+
+    pub(crate) fn find_bytes(&self, name: &[u8]) -> Option<Atom> {
+        self.find_hashed(hash_bytes(name), name)
     }
 
     /// Resolves an `Atom` back to its UTF-8 text.

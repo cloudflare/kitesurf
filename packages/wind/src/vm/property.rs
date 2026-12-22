@@ -13,7 +13,7 @@ use super::Vm;
 mod array_set_length;
 mod spread;
 mod store;
-pub(crate) use store::{add_property, change_attributes, leave_shape_of_map, store_in_shape};
+pub(crate) use store::{add_computed, add_property, change_attributes, close_gap, store_in_shape};
 #[cfg(test)]
 mod assignment_tests;
 #[cfg(test)]
@@ -668,7 +668,7 @@ pub fn set_element(
     }
     let atom = super::ops::value_to_atom(vm, host, key)?;
     if let Some(id) = target.as_object() {
-        leave_shape_of_map(vm, id, atom)?;
+        store::leave_shape_of_map(vm, id, atom)?;
     }
     set_property(vm, host, target, atom, value, strict)
 }
@@ -772,20 +772,24 @@ fn set_ordinary_index(
         }
         return Ok(false);
     }
-    if let Some(elements_id) = header.elements
-        && vm.heap.elements.set_elem(elements_id, index, value)
-    {
-        bump_proto_if_needed(vm, id);
-        return Ok(true);
-    }
-    let mut kind = crate::heap::ElementsKind::Empty;
-    kind.set(index, value);
-    let elements_id: ElementsId = vm.heap.alloc_elements(kind);
-    let mut next = header;
-    next.elements = Some(elements_id);
-    vm.heap.set_header(id, &next);
-    bump_proto_if_needed(vm, id);
+    store_element(vm, id, index, value);
     Ok(true)
+}
+/// Stores an element that the object may have, and that no named property stands for.
+pub(super) fn store_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value) {
+    let header = vm.heap.header(id);
+    let stored = header
+        .elements
+        .is_some_and(|elements| vm.heap.elements.set_elem(elements, index, value));
+    if !stored {
+        let mut kind = crate::heap::ElementsKind::Empty;
+        kind.set(index, value);
+        let elements_id: ElementsId = vm.heap.alloc_elements(kind);
+        let mut next = header;
+        next.elements = Some(elements_id);
+        vm.heap.set_header(id, &next);
+    }
+    bump_proto_if_needed(vm, id);
 }
 /// Reads a `super` property starting at `start` with `recv` as the receiver.
 pub(crate) fn get_super_property(
