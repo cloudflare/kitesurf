@@ -1279,10 +1279,11 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 ink_overflow.height,
             );
             ink = union(ink, ink_parent);
-            max_x = max_x
-                .max(fragment.border_rect.x + fragment.border_rect.width + margin.right + end_x);
-            max_y = max_y
-                .max(fragment.border_rect.y + fragment.border_rect.height + margin.bottom + end_y);
+            // A relative offset moves the box, but not the margin and padding after it.
+            let right = fragment.border_rect.x + fragment.border_rect.width;
+            let bottom = fragment.border_rect.y + fragment.border_rect.height;
+            max_x = max_x.max(right.max(right - child.rel_x + margin.right + end_x));
+            max_y = max_y.max(bottom.max(bottom - child.rel_y + margin.bottom + end_y));
         }
     }
     let first = container_baseline(ctx, &laid, false, mode);

@@ -389,47 +389,6 @@ fn br_rect_for_node(doc: &WaveDoc, node: NodeId, scroll: &ScrollState) -> Option
     })
 }
 
-fn descendant_box_rects(doc: &WaveDoc, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {
-    let tree = doc.layout.fragments();
-    let mut rects = Vec::new();
-    let mut stack: Vec<NodeId> = doc.children(node).iter().rev().copied().collect();
-    while let Some(child) = stack.pop() {
-        match doc.links(child).map(|links| links.kind) {
-            Some(NodeKind::Text) => {
-                if let Some(rect) = query::text_node_rect(tree, child, scroll) {
-                    rects.push(rect);
-                }
-                continue;
-            }
-            Some(NodeKind::Element) => {}
-            _ => continue,
-        }
-        if let Some(styles) = doc.primary_styles(child) {
-            if matches!(
-                *styles.get_box().get_position(),
-                Position::Absolute | Position::Fixed
-            ) {
-                continue;
-            }
-        }
-        if is_display_contents(&doc.dom, child) {
-            stack.extend(doc.children(child).iter().rev().copied());
-            continue;
-        }
-        if let Some(rect) = query::bounding_client_rect(tree, child, scroll) {
-            rects.push(rect);
-            continue;
-        }
-        let lines = query::inline_line_rects(tree, child, scroll);
-        if let Some(rect) = union_physical(lines.into_iter()) {
-            rects.push(rect);
-            continue;
-        }
-        stack.extend(doc.children(child).iter().rev().copied());
-    }
-    rects
-}
-
 fn is_evicted_fragment(tree: &FragmentTree, fragment_id: FragmentId) -> bool {
     tree.get(fragment_id)
         .is_some_and(|fragment| matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }))
@@ -536,12 +495,6 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
     }
     if let Some(union) = union_physical(query::inline_line_rects(tree, node, scroll).into_iter()) {
         return rect_from_viewport(union, page);
-    }
-    if !is_display_contents(&doc.dom, node) {
-        let descendants = descendant_box_rects(doc, node, scroll);
-        if let Some(union) = union_physical(descendants.into_iter()) {
-            return rect_from_viewport(union, page);
-        }
     }
     if let Some(origin) = phantom_inline_origin(doc, node) {
         return Rect::resolved(origin.x, origin.y, 0.0, 0.0);

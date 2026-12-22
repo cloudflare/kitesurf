@@ -417,3 +417,24 @@ fn offsets_of_a_split_inline() {
         assert_rects(&Page::new(content).offsets("u, s, .d"), expected, case);
     }
 }
+
+#[test]
+fn an_inline_element_without_lines_has_an_empty_box_and_a_forced_break_leaves_a_piece() {
+    let floats = Page::new("<u><i></i></u>");
+    assert_eq!(floats.bounds("u")[1], [0.0; 4]);
+    let broken = Page::new("<u style='font-size:20px'><br><i></i></u>");
+    let [x, _, width, height] = broken.bounds("u")[1];
+    assert_eq!([x, width], [0.0, 0.0]);
+    assert!(height > 20.0, "{height}");
+}
+
+/// The static position of a vertical box moves with the horizontal line around it.
+#[test]
+fn a_float_on_a_line_carries_the_static_position_of_a_vertical_box() {
+    let page = Page::new(
+        "<b></b><br><i style='writing-mode:vertical-rl'>\
+         <s style='position:absolute;width:6px;height:8px'></s></i>",
+    );
+    assert_eq!(page.bounds("i")[1], [0.0, 20.0, 50.0, 30.0]);
+    assert_eq!(page.bounds("s")[1], [44.0, 20.0, 6.0, 8.0]);
+}

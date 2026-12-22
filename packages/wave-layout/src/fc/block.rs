@@ -4,13 +4,13 @@
 
 //! Block formatting context layout: intrinsic sizing, margin collapse, floats, and BFCs.
 
-use crate::box_tree::BoxKind;
+use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{
     ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut, OofCandidate,
     OofStaticPosition,
 };
 use crate::fc::LayoutCtx;
-use crate::fragment::{FragmentInit, LineItem};
+use crate::fragment::FragmentInit;
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
     PhysicalRect, PhysicalSize, WritingMode,
@@ -22,6 +22,36 @@ use crate::style_extract::{
 use crate::{BoxId, FragmentId};
 
 pub use inner::{layout_block, measure_block};
+
+/// Move a static position by a distance along the axes of a box around it. The position itself
+/// is stored along the axes of the out-of-flow box, which may be orthogonal to those.
+pub(super) fn move_static_position(
+    boxes: &BoxTree,
+    candidate: &mut OofCandidate,
+    mode: WritingMode,
+    dir: Direction,
+    inline: f32,
+    block: f32,
+) {
+    let is_vertical = boxes
+        .style(candidate.box_id)
+        .is_some_and(|style| style.writing_mode.is_vertical());
+    let position = &mut candidate.static_pos;
+    if is_vertical == mode.is_vertical() {
+        position.inline_offset += inline;
+        position.block_offset += block;
+        return;
+    }
+    let line_reversed = (dir == Direction::Rtl) != (mode == WritingMode::SidewaysLr);
+    let along_line = if line_reversed { -inline } else { inline };
+    let across = if mode.is_vertical() && mode.starts_right() {
+        -block
+    } else {
+        block
+    };
+    position.inline_offset += across;
+    position.block_offset += along_line;
+}
 pub(crate) use inner::{
     intrinsic_block_basis, clear_flags, logical_place, ratio_block_from_inline, ratio_border_box,
     ratio_inline_from_block, relative_offset, reproject_space, root_effective_mode_dir,
@@ -627,39 +657,9 @@ mod inner {
             let border_logical = physical_edges_to_logical(border, self.mode, self.dir);
             let inline_base = self.logical_padding.inline_start + inline_origin + rel_inline + border_logical.inline_start;
             let block_base = self.logical_padding.block_start + block_origin + rel_block + border_logical.block_start;
-            let (dx, dy) = if self.mode.is_vertical() {
-                let dy = match (self.mode, self.dir) {
-                    (WritingMode::SidewaysLr, Direction::Ltr) => -inline_base,
-                    (_, Direction::Ltr) => inline_base,
-                    (WritingMode::SidewaysLr, Direction::Rtl) => inline_base,
-                    (_, Direction::Rtl) => -inline_base,
-                };
-                let dx = match self.mode {
-                    WritingMode::VerticalRl | WritingMode::SidewaysRl => -block_base,
-                    _ => block_base,
-                };
-                (dx, dy)
-            } else {
-                let dx = match self.dir {
-                    Direction::Ltr => inline_base,
-                    Direction::Rtl => -inline_base,
-                };
-                (dx, block_base)
-            };
             let boxes = self.ctx.boxes;
             for candidate in self.ctx.oof_candidates.iter_mut().skip(mark) {
-                let child_vertical = boxes
-                    .get(candidate.box_id)
-                    .is_some_and(|node| boxes.style_by_id(node.style_id).writing_mode.is_vertical());
-                let (ci, cb) = if child_vertical == self.mode.is_vertical() {
-                    (inline_base, block_base)
-                } else if child_vertical {
-                    (dy, dx)
-                } else {
-                    (dx, dy)
-                };
-                candidate.static_pos.inline_offset += ci;
-                candidate.static_pos.block_offset += cb;
+                move_static_position(boxes, candidate, self.mode, self.dir, inline_base, block_base);
             }
         }
 

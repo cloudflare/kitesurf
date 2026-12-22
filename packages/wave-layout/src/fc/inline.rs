@@ -2792,7 +2792,7 @@ fn place_line_floats(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, style: &Box
             let logical = rect.to_logical(container, style.writing_mode, style.direction);
             let inline_delta = logical.origin.inline + border.inline_start - edges.border_logical.inline_start;
             let block_delta = logical.origin.block + border.block_start - edges.border_logical.block_start;
-            translate_oof_range(ctx, id, atom.oof_start as usize, atom.oof_end as usize, inline_delta, block_delta);
+            translate_oof_range(ctx, id, atom.oof_start as usize, atom.oof_end as usize, (style.writing_mode, style.direction), inline_delta, block_delta);
         }
         if let Some(fragment) = ctx.fragments.get_mut(id) {
             fragment.border_rect.x = rect.x;
@@ -3430,7 +3430,7 @@ fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, li
     }
     for index in 0..s.active_spans.len() {
         let span = s.active_spans[index];
-        if span.max_x > span.min_x {
+        if span.max_x >= span.min_x {
             emit_span_decoration(s, span, block, line_ascent, line_descent, container, style);
         }
     }
@@ -3579,7 +3579,7 @@ fn emit_atomic_visual(
         let logical = rect.to_logical(container, style.writing_mode, style.direction);
         let inline_delta = logical.origin.inline + child_border.inline_start - edges.border_logical.inline_start;
         let block_delta = logical.origin.block + child_border.block_start - edges.border_logical.block_start;
-        translate_oof_range(ctx, id, atom.oof_start as usize, atom.oof_end as usize, inline_delta, block_delta);
+        translate_oof_range(ctx, id, atom.oof_start as usize, atom.oof_end as usize, (style.writing_mode, style.direction), inline_delta, block_delta);
     }
     if let Some(fragment) = ctx.fragments.get_mut(id) {
         fragment.border_rect.x = rect.x;
@@ -3629,7 +3629,8 @@ fn oof_cb_inside_atomic(ctx: &LayoutCtx<'_>, candidate: &OofCandidate, atomic: B
     false
 }
 
-fn translate_oof_range(ctx: &mut LayoutCtx<'_>, atomic: FragmentId, start: usize, end: usize, inline_delta: f32, block_delta: f32) {
+fn translate_oof_range(ctx: &mut LayoutCtx<'_>, atomic: FragmentId, start: usize, end: usize, (mode, dir): (WritingMode, Direction), inline_delta: f32, block_delta: f32) {
+    let boxes = ctx.boxes;
     let Some(atomic_box) = ctx.fragments.get(atomic).map(|fragment| fragment.box_id) else { return };
     let end = end.min(ctx.oof_candidates.len());
     if start >= end { return; }
@@ -3640,8 +3641,7 @@ fn translate_oof_range(ctx: &mut LayoutCtx<'_>, atomic: FragmentId, start: usize
         };
         if inside { continue; }
         let candidate = &mut ctx.oof_candidates[index];
-        candidate.static_pos.inline_offset += inline_delta;
-        candidate.static_pos.block_offset += block_delta;
+        crate::fc::block::move_static_position(boxes, candidate, mode, dir, inline_delta, block_delta);
     }
 }
 
