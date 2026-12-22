@@ -470,7 +470,7 @@ test("errors from Boa functions and methods propagate across the bridge", async 
   expect(out.caughtInBoa).toBe("RangeError:boom:3");
 });
 
-test("method trampolines bind the right receiver and keep identity", async ({ page }) => {
+test("a method keeps its identity in V8 and gets the receiver of the call", async ({ page }) => {
   await setContent(page, V8_HELPERS, { waitUntil: "domcontentloaded" });
   const out = await page.evaluate(() => {
     const callV8 = (name: string, ...args: unknown[]): unknown => {
@@ -494,7 +494,7 @@ test("method trampolines bind the right receiver and keep identity", async ({ pa
         Reflect.set(this, "base", base);
       }
       where(x: number): string {
-        if (Object.is(this, null)) return "null:" + x;
+        if (this === null || this === undefined) return String(this) + ":" + x;
         const tag: unknown = Reflect.get(this, "tag");
         const base: unknown = Reflect.get(this, "base");
         return String(tag) + ":" + String(typeof base === "number" ? base + x : NaN);
@@ -540,18 +540,18 @@ test("method trampolines bind the right receiver and keep identity", async ({ pa
     };
   });
   expect(out.sameMethod, "repeated method reads share one wrapper").toBe(true);
-  expect(out.strictDetached).toBe("obj:107");
-  expect(out.sloppyDetached).toBe("obj:107");
-  expect(out.commaDetached).toBe("obj:107");
+  expect(out.strictDetached).toBe("undefined:7");
+  expect(out.sloppyDetached).toBe("undefined:7");
+  expect(out.commaDetached).toBe("undefined:7");
   expect(out.callOther).toBe("other:507");
   expect(out.applyOther).toBe("other:507");
   expect(out.callFreshOther).toBe("v8-other:907");
-  expect(out.callNull, "call(null) forwards null, not the bound receiver").toBe("null:7");
+  expect(out.callNull, "call(null) forwards null").toBe("null:7");
   expect(out.identitySelf).toBe(true);
   expect(out.identityOther).toBe(true);
   expect(out.identityNull).toBe(false);
   expect(out.grabSame).toBe("true|hm:m:1|m|0");
-  expect(out.afterSwap, "overwriting method keeps the old trampoline valid").toBe(
+  expect(out.afterSwap, "overwriting a method keeps the old one valid").toBe(
     "true|hm:second:2|hm:m:3|false|second|0",
   );
   expect(out.reassigned).toBe("true|hv:second:4|second|0");

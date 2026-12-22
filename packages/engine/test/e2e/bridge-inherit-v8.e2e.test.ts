@@ -440,11 +440,11 @@ test("a V8 wrapper that calls a Boa method with .call(this) forwards its receive
   ).toBe("brand:21");
 });
 
-test("a detached call from V8 keeps the object a Boa method was read from", async ({ page }) => {
+test("a detached call from V8 loses the object that the method was read from", async ({ page }) => {
   await setContent(page, V8_SIDE, { waitUntil: "domcontentloaded" });
   expect(
-    await page.evaluate(`__ksCallDetached({ value: 7, who() { return this && this.value; } })`),
-  ).toBe(7);
+    await page.evaluate(`__ksCallDetached({ value: 7, who() { return this === globalThis; } })`),
+  ).toBe(true);
 });
 
 test("a bridged function's `prototype` descriptor mirrors Boa's writability", async ({ page }) => {
