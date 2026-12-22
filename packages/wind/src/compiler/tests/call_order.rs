@@ -88,3 +88,19 @@ fn destructuring_accepts_targets_in_parentheses() {
         ),
     ]);
 }
+
+#[test]
+fn a_method_is_read_before_an_argument_that_throws() {
+    let local = "(function () { var log = []; \
+        var o = { get m() { log.push('get'); return () => 0; } }; \
+        try { o.m(x); } catch (e) { log.push(e.name); } let x; return log.join(); })()";
+    let this = "var log = []; class A extends Object { constructor() { \
+        var o = { get m() { log.push('get'); return () => 0; } }; \
+        try { o.m(this); } catch (e) { log.push(e.name); } super(); } } new A(); log.join()";
+    for source in [local, this] {
+        for prefix in ["", "`d`; "] {
+            let source = source.replacen("{ var", &format!("{{ {prefix}var"), 1);
+            assert_eq!(crate::eval_fresh(&source).unwrap(), "get,ReferenceError");
+        }
+    }
+}

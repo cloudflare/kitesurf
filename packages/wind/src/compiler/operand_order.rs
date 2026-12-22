@@ -29,19 +29,22 @@ impl Compiler<'_> {
         Ok(may_assign(self.arena, right, atom))
     }
 
-    /// Whether evaluating `value` runs no user code: a global or `with` name may run a getter.
+    /// Whether evaluating `value` runs no user code and cannot throw: a global or `with` name may
+    /// run a getter, and a `let` or `this` may not be initialized yet.
     pub(crate) fn is_inert(&mut self, value: ExprId) -> Result<bool, JsError> {
         Ok(
             match self.arena.expr(unwrap_paren(self.arena, value)).kind {
-                ExprKind::Identifier(atom) => !matches!(
-                    self.resolve_name(atom)?,
-                    Resolved::Global | Resolved::Dynamic { .. }
-                ),
+                ExprKind::Identifier(atom) => match self.resolve_name(atom)? {
+                    Resolved::Global | Resolved::Dynamic { .. } => false,
+                    Resolved::Local { needs_tdz, .. }
+                    | Resolved::WideLocal { needs_tdz, .. }
+                    | Resolved::Upval { needs_tdz, .. } => !needs_tdz,
+                },
+                ExprKind::This => !self.ctx().checks_uninitialized_this,
                 ExprKind::Number(_)
                 | ExprKind::String(_)
                 | ExprKind::Boolean(_)
                 | ExprKind::Null
-                | ExprKind::This
                 | ExprKind::BigInt(_)
                 | ExprKind::RegExp { .. }
                 | ExprKind::Function(_)
