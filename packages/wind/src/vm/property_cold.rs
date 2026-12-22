@@ -697,6 +697,12 @@ pub fn delete_property(
     atom: Atom,
 ) -> Result<bool, JsError> {
     let result = delete_property_raw(vm, host, value, atom)?;
+    if let Some(id) = vm
+        .global_object
+        .filter(|&id| result && value.as_object() == Some(id))
+    {
+        super::sync_global_definition(vm, id, atom);
+    }
     throw_if_strict_delete_failed(vm, result)
 }
 /// Deletes an indexed element, returning the boolean delete result.
