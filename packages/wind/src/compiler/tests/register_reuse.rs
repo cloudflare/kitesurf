@@ -941,3 +941,22 @@ fn closing_an_iterator_does_not_call_the_global_object_function() {
     assert_eq!(eval(&close("function(){}")), "1");
     assert_eq!(eval(&close("1")), "TypeError");
 }
+
+#[test]
+fn an_argument_after_a_destructuring_assignment_keeps_its_place() {
+    for (arguments, expected) in [
+        ("([a] = [1]), 5", "1,5"),
+        ("([a, { x: b = 2 }] = [1, {}], b), 5, 6", "2,5,6"),
+        ("({ x: [a] } = { x: [1] }, a), 5", "1,5"),
+        ("([[a], ...b] = [[1], 2], b), ([a] = [7], a), 5", "2,7,5"),
+        ("4, ...([a] = [1]), 5", "4,1,5"),
+    ] {
+        let source = format!(
+            "(function () {{ var a, b; function f(...all) {{ return all.join() }}
+                const plain = f({arguments}), made = new (function (...all) {{ this.x = f(...all) }})({arguments}).x;
+                return plain === made && o.f({arguments}) === plain ? plain : 'they differ' }})()"
+        );
+        let source = format!("var o = {{ f(...all) {{ return all.join() }} }}; {source}");
+        assert_eq!(eval(&source), expected, "{arguments}");
+    }
+}

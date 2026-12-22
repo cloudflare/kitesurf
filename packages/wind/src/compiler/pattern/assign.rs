@@ -44,7 +44,7 @@ impl<'a> Compiler<'a> {
             let tmp = self.alloc_temp(span)?;
             self.compile_expr_to(value, tmp)?;
             let value_span = self.arena.expr(value).span;
-            let result = self.assign_destructure_expr(target, tmp, value_span);
+            let result = self.assign_pattern_value(target, tmp, value_span);
             if result.is_ok() {
                 self.emit_mov(dst, tmp, span);
             }
@@ -86,6 +86,20 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Assigns to a pattern inside an expression. The iterators of the pattern live in locals, and
+    /// the next argument of a call needs the register right after this one.
+    fn assign_pattern_value(
+        &mut self,
+        target: ExprId,
+        value_reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let (locals, wide) = (self.ctx().locals_next, self.ctx().wide_locals_next);
+        self.assign_destructure_expr(target, value_reg, span)?;
+        self.restore_locals(locals, wide);
+        Ok(())
+    }
+
     pub(crate) fn emit_discard_assign(
         &mut self,
         target: ExprId,
@@ -117,7 +131,7 @@ impl<'a> Compiler<'a> {
             let tmp = self.alloc_temp(span)?;
             self.compile_expr_to(value, tmp)?;
             let value_span = self.arena.expr(value).span;
-            let result = self.assign_destructure_expr(target, tmp, value_span);
+            let result = self.assign_pattern_value(target, tmp, value_span);
             self.free_temps(mark);
             return result;
         }
