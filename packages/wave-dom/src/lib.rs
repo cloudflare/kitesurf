@@ -260,6 +260,10 @@ impl Damage {
             | Self::SLOTS.0,
     );
 
+    /// A change of text that leaves every box in place. Anything more makes the next layout build
+    /// all boxes of the page again.
+    const TEXT: Self = Self::STYLE.union(Self::LAYOUT).union(Self::PAINT);
+
     /// Whether no damage flags are set.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
@@ -383,10 +387,20 @@ pub(crate) struct RareDocumentData {
     pub dark_color_scheme: bool,
     pub terminal_ua: bool,
     pub preserve_damage: bool,
+    pub emptied: Option<Emptied>,
+    pub replaced_texts: FxHashMap<NodeId, NodeId>,
     pub has_size_container: bool,
     pub size_container_nodes: Vec<NodeId>,
     pub container_sizes: FxHashMap<NodeId, (f32, f32)>,
     pub background_attachment_changed: bool,
+}
+
+/// An element that just lost `text`, its only child. Other text in its place would leave the
+/// boxes as they are.
+#[derive(Clone, Copy)]
+pub(crate) struct Emptied {
+    parent: NodeId,
+    text: NodeId,
 }
 
 impl Default for RareDocumentData {
@@ -430,6 +444,8 @@ impl Default for RareDocumentData {
             dark_color_scheme: false,
             terminal_ua: false,
             preserve_damage: false,
+            emptied: None,
+            replaced_texts: FxHashMap::default(),
             has_size_container: false,
             size_container_nodes: Vec::new(),
             container_sizes: FxHashMap::default(),
@@ -510,6 +526,12 @@ pub struct Document {
 }
 
 const _: () = assert!(size_of::<Document>() <= 512);
+
+/// Whether every element that shows the text makes the same boxes for it as for any other such
+/// text. White space may collapse away, vanish between boxes or be too little for a line.
+fn always_makes_box(text: &str) -> bool {
+    text.bytes().any(|byte| !byte.is_ascii_whitespace())
+}
 
 /// Whether a computed style establishes a containing block for fixed descendants.
 fn establishes_fixed_cb(style: &style::properties::ComputedValues) -> bool {
@@ -2054,6 +2076,31 @@ impl Document {
         }
     }
 
+    /// Every layout-dirty node of the page. This visits only dirty subtrees, so a small change
+    /// stays cheap, and a dirty node outside of the document does not count.
+    pub fn layout_dirty_nodes(&self) -> Vec<NodeId> {
+        let bits = NODE_LAYOUT_DIRTY | NODE_LAYOUT_DESCENDANT_DIRTY;
+        let has_slots = self.has_shadow_roots();
+        let mut seen = FxHashSet::default();
+        let mut dirty = Vec::new();
+        let mut stack = vec![self.root];
+        while let Some(id) = stack.pop() {
+            // A slotted node comes from its host and from its slot, and slots can nest.
+            // Visiting it from both would double the walk at every level.
+            if has_slots && !seen.insert(id) {
+                continue;
+            }
+            let flags = self.links(id).map_or(0, |links| links.flags);
+            if flags & NODE_LAYOUT_DIRTY != 0 {
+                dirty.push(id);
+            }
+            if flags & NODE_LAYOUT_DESCENDANT_DIRTY != 0 {
+                self.push_dirty_children(id, bits, &mut stack);
+            }
+        }
+        dirty
+    }
+
     /// Clear every layout dirty bit by visiting only dirty subtrees.
     pub fn clear_all_layout_dirty(&mut self) {
         self.clear_dirty_bits(
@@ -2346,20 +2393,20 @@ impl Document {
             return false;
         };
         let parent = self.links(node).and_then(|links| links.parent);
-        let old_empty = self.text_buf.get(old_span).trim().is_empty();
-        let old_is_empty = self.text_buf.get(old_span).is_empty();
-        let new_empty = text.trim().is_empty();
+        let is_comment = self.text_payload_idx(node, false).is_none();
+        let old_text = self.text_buf.get(old_span);
+        let old_is_empty = old_text.is_empty();
         let new_is_empty = text.is_empty();
+        let keeps_boxes = is_comment || (always_makes_box(old_text) && always_makes_box(text));
         let Some(span) = self.text_spans.get_mut(idx) else {
             return false;
         };
         *span = self.text_buf.replace(*span, text);
         self.mark_preserve_damage();
         self.mark_node_dirty(node, true, true);
-        self.damage
-            .insert(Damage::STYLE | Damage::COUNTERS | Damage::LAYOUT | Damage::PAINT);
+        self.damage.insert(Damage::TEXT);
         if let Some(parent) = parent {
-            if old_empty != new_empty {
+            if !keeps_boxes {
                 self.damage.insert(Damage::CONSTRUCT_BOX);
             }
             let state_changed = self.refresh_element_state(parent);
@@ -2387,20 +2434,19 @@ impl Document {
             return false;
         };
         let parent = self.links(node).and_then(|links| links.parent);
-        let old_empty = self.text_buf.get(old_span).trim().is_empty();
-        let old_is_empty = self.text_buf.get(old_span).is_empty();
+        let old_text = self.text_buf.get(old_span);
+        let old_is_empty = old_text.is_empty();
+        let keeps_boxes = always_makes_box(old_text);
         let new_span = self.text_buf.append_in_place(old_span, extra);
-        let new_empty = self.text_buf.get(new_span).trim().is_empty();
         let new_is_empty = self.text_buf.get(new_span).is_empty();
         if let Some(span) = self.text_spans.get_mut(idx) {
             *span = new_span;
         }
         self.mark_preserve_damage();
         self.mark_node_dirty(node, true, true);
-        self.damage
-            .insert(Damage::STYLE | Damage::COUNTERS | Damage::LAYOUT | Damage::PAINT);
+        self.damage.insert(Damage::TEXT);
         if let Some(parent) = parent {
-            if old_empty != new_empty {
+            if !keeps_boxes {
                 self.damage.insert(Damage::CONSTRUCT_BOX);
             }
             let state_changed = self.refresh_element_state(parent);
@@ -5151,9 +5197,67 @@ impl Document {
         }
         self.maybe_refresh_base_after_insert(child, true);
         self.mark_preserve_damage();
-        self.damage.insert(Damage::ALL);
+        self.mark_append_damage(parent, child, old_parent.is_none());
         self.sync_url_target_after_move(child);
         true
+    }
+
+    /// The text in `parent` if it is the only child and sure to have a box. The children of a
+    /// shadow host do not count, because a slot has to take them before they show up.
+    fn only_text(&self, parent: NodeId) -> Option<NodeId> {
+        let is_host = self.element(parent)?.shadow_root().is_some();
+        let child = self.links(parent)?.first_child?;
+        let links = self.links(child)?;
+        let is_only_text = links.kind == NodeKind::Text && links.next_sibling.is_none();
+        let has_box = self.text(child).is_some_and(always_makes_box);
+        (is_only_text && has_box && !is_host).then_some(child)
+    }
+
+    fn emptied(&self) -> Option<Emptied> {
+        self.rare_doc.as_deref()?.emptied
+    }
+
+    /// `textContent` takes the only text out of an element to put another in, and then all boxes
+    /// stay. Until that text is there, `damage` adds what taking out the first one does to them.
+    fn mark_removal_damage(&mut self, emptied: Option<Emptied>) {
+        if emptied.is_none() || self.emptied().is_some() {
+            self.damage.insert(Damage::ALL);
+            return;
+        }
+        self.rare_doc_mut().emptied = emptied;
+        self.damage.insert(Damage::TEXT);
+    }
+
+    fn mark_append_damage(&mut self, parent: NodeId, child: NodeId, was_detached: bool) {
+        let is_only_text = was_detached && self.only_text(parent) == Some(child);
+        let emptied = self.emptied().filter(|emptied| emptied.parent == parent);
+        let Some(emptied) = emptied.filter(|_| is_only_text) else {
+            self.damage.insert(Damage::ALL);
+            return;
+        };
+        self.rare_doc_mut().emptied = None;
+        self.damage.insert(Damage::TEXT);
+        if self.damage.contains(Damage::CONSTRUCT_BOX) {
+            return;
+        }
+        let texts = &mut self.rare_doc_mut().replaced_texts;
+        let laid_out = texts.remove(&emptied.text).unwrap_or(emptied.text);
+        texts.insert(child, laid_out);
+    }
+
+    /// Texts that took the place of another since the last layout, as the node that layout saw and
+    /// the node that is there now. Only meaningful while no damage asks for new boxes.
+    pub fn replaced_texts(&self) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
+        let rare = self.rare_doc.as_deref().into_iter();
+        rare.flat_map(|rare| rare.replaced_texts.iter().map(|(&new, &old)| (old, new)))
+    }
+
+    /// Forget the replaced texts. The caller has given their boxes to the new ones, and the old
+    /// nodes may be in use elsewhere by the next layout.
+    pub fn clear_replaced_texts(&mut self) {
+        if let Some(rare) = self.rare_doc.as_deref_mut() {
+            rare.replaced_texts.clear();
+        }
     }
 
     fn link_child_at_tail(&mut self, parent: NodeId, child: NodeId) {
@@ -5344,6 +5448,7 @@ impl Document {
         }
         self.flush_pending_inline_style(node);
         let old_parent = self.links(node).and_then(|links| links.parent);
+        let emptied = self.emptied_by_removal(node);
         let old_range = old_parent.map(|old| self.child_list_range_for_removal(old, node));
         self.invalidate_relative_selectors_for_removal(node);
         self.drop_style_snapshots_in_subtree(node);
@@ -5370,8 +5475,13 @@ impl Document {
         }
         self.maybe_refresh_base_after_removal(node);
         self.mark_preserve_damage();
-        self.damage.insert(Damage::ALL);
+        self.mark_removal_damage(emptied);
         self.sync_url_target_after_move(node);
+    }
+
+    fn emptied_by_removal(&self, text: NodeId) -> Option<Emptied> {
+        let parent = self.links(text)?.parent?;
+        (self.only_text(parent) == Some(text)).then_some(Emptied { parent, text })
     }
 
     /// Detach `node` and free its entire subtree from the arenas.
@@ -5393,6 +5503,7 @@ impl Document {
             return false;
         }
         let old_parent = self.links(node).and_then(|links| links.parent);
+        let emptied = self.emptied_by_removal(node);
         let old_range = old_parent.map(|old| self.child_list_range_for_removal(old, node));
         self.invalidate_relative_selectors_for_removal(node);
         self.subtract_connected_styles(node);
@@ -5429,7 +5540,7 @@ impl Document {
             }
         }
         self.mark_preserve_damage();
-        self.damage.insert(Damage::ALL);
+        self.mark_removal_damage(emptied);
         self.sync_url_target_if_dirty();
         true
     }
@@ -5437,6 +5548,9 @@ impl Document {
     /// Return the accumulated damage flags.
     #[inline]
     pub fn damage(&self) -> Damage {
+        if self.emptied().is_some() {
+            return Damage::ALL;
+        }
         self.damage
     }
 
@@ -5454,7 +5568,10 @@ impl Document {
     /// Return the accumulated damage flags and reset them to empty.
     #[inline]
     pub fn take_damage(&mut self) -> Damage {
-        let taken = self.damage;
+        let taken = self.damage();
+        if let Some(rare) = self.rare_doc.as_deref_mut() {
+            rare.emptied = None;
+        }
         self.damage.clear();
         taken
     }
@@ -8053,6 +8170,58 @@ mod tests {
         doc.take_damage();
         assert!(doc.set_text(text, ""));
         assert!(doc.damage().contains(Damage::CONSTRUCT_BOX));
+    }
+
+    #[test]
+    fn only_text_in_the_place_of_other_text_keeps_the_boxes() {
+        let mut doc = Document::new();
+        let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        let [first, second, third] = ["one", "two", "three"].map(|text| doc.create_text(text));
+        doc.append_child(doc.root(), div);
+        doc.append_child(div, first);
+        doc.take_damage();
+        let builds_boxes = |doc: &Document| {
+            let damage = doc.damage();
+            assert!(damage.contains(Damage::STYLE | Damage::LAYOUT | Damage::PAINT));
+            damage.contains(Damage::CONSTRUCT_BOX) || damage.contains(Damage::COUNTERS)
+        };
+        doc.detach_node(first);
+        assert!(builds_boxes(&doc), "the text is gone");
+        doc.append_child(div, second);
+        assert!(!builds_boxes(&doc), "another text took its place");
+        doc.remove_node(second);
+        doc.append_child(div, third);
+        assert!(!builds_boxes(&doc));
+        assert!(doc.replaced_texts().eq([(first, third)]));
+
+        doc.detach_node(third);
+        assert_eq!(doc.take_damage(), Damage::ALL);
+        doc.append_child(div, first);
+        assert!(builds_boxes(&doc), "a layout may have run without any text");
+        doc.take_damage();
+        doc.append_child(div, third);
+        doc.take_damage();
+        doc.detach_node(third);
+        assert!(builds_boxes(&doc), "it was not the only child");
+    }
+
+    #[test]
+    fn dirty_nodes_are_found_once_and_only_in_the_document() {
+        let mut doc = Document::from_html("<div><p>slotted</p></div>");
+        let find = |doc: &Document, selector: &str| {
+            let found = doc.query_selector(doc.root(), selector);
+            found.expect("selector").expect("element")
+        };
+        let (host, slotted) = (find(&doc, "div"), find(&doc, "p"));
+        let shadow = doc.attach_shadow(host, ShadowRootMode::Open);
+        assert!(doc.set_inner_html(shadow.expect("shadow"), "<section><slot></slot></section>"));
+        doc.resolve_styles();
+        doc.clear_all_layout_dirty();
+        assert!(doc.layout_dirty_nodes().is_empty());
+        let outside = doc.create_element(LocalName::from("input"), NamespaceId::Html, None);
+        doc.mark_layout_dirty(outside);
+        doc.mark_layout_dirty(slotted);
+        assert_eq!(doc.layout_dirty_nodes(), [slotted]);
     }
 
     #[test]

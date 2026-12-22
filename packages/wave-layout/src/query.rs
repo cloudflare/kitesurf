@@ -30,6 +30,10 @@ impl ScrollState {
     pub fn set(&mut self, fragment_id: FragmentId, offset: PhysicalPoint) {
         self.offsets.insert(fragment_id, offset);
     }
+
+    pub(crate) fn offsets(&self) -> impl Iterator<Item = (FragmentId, PhysicalPoint)> + '_ {
+        self.offsets.iter().map(|(&id, &offset)| (id, offset))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
