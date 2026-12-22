@@ -642,6 +642,10 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         if !self.needs_normalize(cell_id) {
             return self.ctx.layout_child(cell_id, child, &mut self.exclusions);
         }
+        // The copies of the boxes are gone after this layout, so it is the only one that can give
+        // the text its lines, wherever the cell is.
+        let mut child = child.clone();
+        child.keep_inline_band = (f32::NEG_INFINITY, f32::INFINITY);
         let orig_mode = style_of(self.boxes, cell_id).map_or(self.table_mode, |s| s.writing_mode);
         let mut temp_boxes = BoxTree::new();
         let mut map = Vec::new();
@@ -652,7 +656,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         temp_ctx.suppress_cache = true;
         temp_ctx.cache_enabled = false;
         temp_ctx.has_cell_rows = self.ctx.has_cell_rows;
-        let frag = temp_ctx.layout_child(temp_cell, child, &mut exclusions);
+        let frag = temp_ctx.layout_child(temp_cell, &child, &mut exclusions);
         let temp_oofs = std::mem::take(&mut temp_ctx.oof_candidates);
         drop(temp_ctx);
         let sources: FxHashMap<BoxId, BoxId> = map.into_iter().map(|(src, temp)| (temp, src)).collect();
@@ -2386,11 +2390,20 @@ fn in_flow_content_height(
         return (hi - lo).max(0.0);
     }
     let top = fragment.content_rect(ctx.fragments).y;
-    let mut bottom = top;
-    for line in ctx.fragments.lines_for(fragment) {
+    let evicted = ctx.fragments.evicted_layout(frag);
+    let mut bottom = evicted.map_or(top, |layout| top.max(layout.lines_end));
+    // A sticky cell keeps its text in a child that is as high as the cell, so that child does not
+    // tell how high the lines are.
+    let text = ctx.fragments.text_fragment(frag);
+    let holder = text.and_then(|text| ctx.fragments.get(text));
+    for line in holder.map_or(&[][..], |text| ctx.fragments.lines_for(text)) {
         bottom = bottom.max(line.rect.y + line.rect.height);
     }
-    for child in ctx.fragments.children(frag) {
+    for child in ctx
+        .fragments
+        .children(frag)
+        .filter(|&child| text != Some(child))
+    {
         let Some(child_frag) = ctx.fragments.get(child) else {
             continue;
         };

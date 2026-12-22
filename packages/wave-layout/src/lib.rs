@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::num::NonZeroU32;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use style::selector_parser::PseudoElement;
 use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
@@ -38,9 +38,10 @@ use crate::box_builder::{build_box_tree_with_fonts, form_control_metadata_change
 use crate::box_tree::kept_boxes::KeptBoxes;
 use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
 use crate::context::{ConstraintSpace, ExclusionSpace};
+use crate::fc::inline::first_line::FirstLineSource;
 use crate::fc::LayoutCtx;
 use crate::fragment::{Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache};
-use crate::geometry::{Direction, LogicalSize, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
+use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query::ScrollState;
 
 const _: () = assert!(size_of::<BoxId>() == 4);
@@ -127,6 +128,9 @@ pub struct LayoutEngine {
     inline_eviction_disabled: bool,
     round_grid: Option<(f32, f32)>,
     round_backup: round_grid::RoundBackup,
+    /// The first lines of the last layout, for evicted text that gets its lines later. Finding
+    /// them visits every box of the page.
+    first_line_sources: FxHashMap<BoxId, FirstLineSource>,
     scroll_by_node: HashMap<NodeId, (BoxId, PhysicalPoint)>,
 }
 
@@ -330,6 +334,7 @@ impl LayoutEngine {
                 ctx = ctx.with_prev_fragments(&prev_fragments);
             }
             let frag = ctx.layout_child(root_box, &space, &mut exclusions);
+            self.first_line_sources = ctx.first_line_sources;
             (frag, ctx.cache_hits, ctx.cache_misses)
         };
         // Reuse copies out of the old tree, so nothing reads it from here on. Rounding allocates,
@@ -731,120 +736,38 @@ impl LayoutEngine {
         (ux, uy, rx, ry)
     }
 
+    /// Lay the evicted text of `id` out again, in the space it had. Its box stays as its container
+    /// left it, which can have stretched it or moved the text in it.
     fn reshape_evicted_inline(
         &mut self,
         doc: &Document,
         text: &mut TextContext,
-        old_id: FragmentId,
+        id: FragmentId,
         abs_y: f32,
         band: (f32, f32),
     ) -> bool {
+        let old_id = self.fragments.text_owner(id);
         let Some(fragment) = self.fragments.get(old_id).copied() else {
             return false;
         };
-        let old_unrounded = self
-            .round_backup
+        let backup = &self.round_backup;
+        let mut rect = backup
             .unrounded_rect(old_id)
             .unwrap_or(fragment.border_rect);
+        let edges = backup.unrounded_edges(old_id);
         let parent_origin = fragment.parent.map_or((0.0, 0.0, 0.0, 0.0), |parent| {
             self.cumulative_origins(parent)
         });
-        let box_id = fragment.box_id;
-        let Some(node) = self.boxes.get(box_id) else {
+        let layout = self.fragments.evicted_layout(old_id);
+        let shift = layout.map_or((0.0, 0.0), |layout| layout.shift);
+        let space = layout.map(|layout| ConstraintSpace::clone(&layout.space));
+        let Some(mut space) = space.or_else(|| self.space_of_cut_text(doc, old_id)) else {
             return false;
         };
-        let style = self.boxes.style_by_id(node.style_id);
-        let (mode, dir) = (style.writing_mode, style.direction);
-        let parent_fragment = fragment
-            .parent
-            .and_then(|pid| self.fragments.get(pid).copied());
-        let parent_kind = parent_fragment
-            .and_then(|parent| self.boxes.get(parent.box_id))
-            .map(|parent_node| parent_node.kind);
-        let is_flex_or_grid_item = matches!(parent_kind, Some(BoxKind::Flex | BoxKind::Grid));
-        let (parent_mode, parent_dir) = parent_fragment
-            .and_then(|parent| self.boxes.get(parent.box_id))
-            .map(|parent_node| {
-                let st = self.boxes.style_by_id(parent_node.style_id);
-                (st.writing_mode, st.direction)
-            })
-            .unwrap_or((mode, dir));
-        let viewport = doc.viewport();
-        let viewport_phys = PhysicalSize {
-            width: viewport.width,
-            height: viewport.height,
-        };
-        let parent_phys = fragment
-            .parent
-            .and_then(|parent| self.unrounded_content_size(parent))
-            .unwrap_or(viewport_phys);
-        let parent_logical = parent_phys.to_logical(parent_mode);
-        let viewport_logical = viewport_phys.to_logical(mode);
-        let parent_block_definite = fragment.parent.is_none()
-            || fragment
-                .parent
-                .and_then(|pid| self.fragments.get(pid))
-                .and_then(|parent| self.boxes.get(parent.box_id))
-                .map(|parent_node| self.boxes.style_by_id(parent_node.style_id))
-                .is_some_and(|parent_style| {
-                    if mode.is_vertical() {
-                        !parent_style.width.is_auto()
-                    } else {
-                        !parent_style.height.is_auto()
-                    }
-                });
-        let old_content = self.unrounded_content_size(old_id).unwrap_or_else(|| {
-            let rect = fragment.content_rect(&self.fragments);
-            PhysicalSize {
-                width: rect.width,
-                height: rect.height,
-            }
-        });
-        let old_logical = old_content.to_logical(mode);
-        let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
-        let in_columns = parent_fragment
-            .is_some_and(|parent| matches!(parent.payload(), FragmentPayload::Columns(_)));
-        let (available_inline, pct_inline, used_inline) = if is_flex_or_grid_item || in_columns {
-            let used = old_logical.inline.max(0.0);
-            let pct = if in_columns {
-                used
-            } else {
-                parent_logical.inline
-            };
-            (used, pct, Some(used))
-        } else {
-            (parent_logical.inline, parent_logical.inline, None)
-        };
-        let available_block = if parent_block_definite {
-            parent_logical.block
-        } else {
-            viewport_logical.block
-        };
-        let mut space = ConstraintSpace::for_viewport(
-            parent_phys.width,
-            parent_phys.height,
-            mode,
-            parent_dir,
-            quirks,
-        );
-        space.available = LogicalSize {
-            inline: available_inline,
-            block: available_block,
-        };
-        space.pct_inline = Some(pct_inline);
-        space.fixed_inline = Some(available_inline);
-        space.pct_block = parent_block_definite.then_some(parent_logical.block);
-        space.fixed_block = parent_block_definite.then_some(parent_logical.block);
-        space.used_inline = used_inline;
-        space.is_new_bfc = fragment.parent.is_none();
-        space.bfc_inline_offset = 0.0;
-        space.bfc_container_inline = available_inline;
-        space.fragmentainer_offset = 0.0;
         space.keep_inline_band = (
             band.0.min(abs_y - 1.0),
-            band.1.max(abs_y + old_unrounded.height + 1.0),
+            band.1.max(abs_y + rect.height + 1.0),
         );
-        space.keep_inline_extent = None;
         space.abs_block_y = abs_y;
         let mut exclusions = ExclusionSpace::new();
         let before = self.fragments.mark();
@@ -856,36 +779,50 @@ impl LayoutEngine {
                 &mut self.fragments,
                 &mut self.cache,
             );
+            ctx.first_line_sources = std::mem::take(&mut self.first_line_sources);
             ctx.suppress_cache = true;
             ctx.cache_enabled = false;
             ctx.has_cell_rows = self.round_grid.is_some();
-            ctx.layout_child(box_id, &space, &mut exclusions)
+            let new_id = ctx.layout_child(fragment.box_id, &space, &mut exclusions);
+            self.first_line_sources = ctx.first_line_sources;
+            new_id
         };
-        if new_id == old_id {
-            return false;
+        // Where columns cut their text depends on its lines, and so does their height.
+        // Evicted text has the height of its lines already.
+        let is_columns = matches!(fragment.payload(), FragmentPayload::Columns(_));
+        if let Some(new) = self.fragments.get(new_id).filter(|_| is_columns) {
+            (rect.width, rect.height) = (new.border_rect.width, new.border_rect.height);
         }
-        let new_rect = self
-            .fragments
-            .get(new_id)
-            .map(|fragment| fragment.border_rect);
+        self.fragments.shift_content(new_id, shift);
         self.fragments.replace_fragment_content(old_id, new_id);
         self.fragments.drop_stand_ins(&before);
-        let root_rect = new_rect.map_or(old_unrounded, |rect| PhysicalRect {
-            x: old_unrounded.x,
-            y: old_unrounded.y,
-            width: rect.width,
-            height: rect.height,
-        });
+        if let Some((border, padding)) = edges {
+            self.fragments.set_border(old_id, border);
+            self.fragments.set_padding(old_id, padding);
+        }
         round_grid::round_subtree(
             &mut self.fragments,
             &self.boxes,
             self.round_grid.unwrap_or(round_grid::LAYOUT_UNIT),
             &mut self.round_backup,
             old_id,
-            root_rect,
+            rect,
             parent_origin,
         );
         true
+    }
+
+    /// The space for a part of text that a cut left without one. It is as wide as the part, which
+    /// is as wide as the text was before the cut.
+    fn space_of_cut_text(&self, doc: &Document, id: FragmentId) -> Option<ConstraintSpace> {
+        let style = self.boxes.style(self.fragments.get(id)?.box_id)?;
+        let size = self.unrounded_content_size(id)?;
+        let (mode, direction) = (style.writing_mode, style.direction);
+        let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
+        let mut space =
+            ConstraintSpace::for_viewport(size.width, size.height, mode, direction, quirks);
+        space.used_inline = Some(size.to_logical(mode).inline);
+        Some(space)
     }
 
     /// Number of cached subtree hits in the latest layout pass.
