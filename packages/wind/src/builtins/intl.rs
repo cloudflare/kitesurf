@@ -5,10 +5,17 @@
 //! ECMA-402 `Intl` namespace, locale identifiers, and `Intl.Locale`.
 
 mod date_time_format;
+mod formatter;
 #[cfg(test)]
 mod gaps_tests;
 mod misc;
 mod number_format;
+mod parts;
+#[cfg(test)]
+mod reuse_tests;
+mod tables;
+
+use std::rc::Rc;
 
 use crate::atom::Atom;
 use crate::builtins::object::{add_accessor, add_method, define_data, own_entry};
@@ -140,19 +147,8 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
     })
 }
 #[rustfmt::skip] pub(super) fn brand_state(vm: &mut Vm, host: Host<'_>, this: Value, brand: i32) -> R<(ObjectId, String)> {
-    let mut id = this.as_object().ok_or_else(|| err(ErrorKind::TypeError, "invalid receiver"))?;
-    if matches!(brand, BRAND_NUMBER_FORMAT | BRAND_DATE_TIME_FORMAT) && let Some(symbol) = legacy_fallback_symbol(vm) {
-        let atom = Atom::from_symbol(symbol);
-        let unwrapped = get_property(vm, host, this, atom)?;
-        if let Some(unwrapped_id) = unwrapped.as_object()
-            && hidden_value(vm, unwrapped_id, BRAND_SLOT).and_then(Value::as_i32) == Some(brand) { id = unwrapped_id; }
-    }
-    if hidden_value(vm, id, BRAND_SLOT).and_then(Value::as_i32) != Some(brand) {
-        return Err(err(ErrorKind::TypeError, "invalid receiver"))
-    }
-    let state = hidden_value(vm, id, STATE_SLOT).and_then(|value| value.as_string())
-        .map(|string| vm.heap.strings.to_rust_string_lossy(string)).unwrap_or_default();
-    Ok((id, state))
+    let (id, state) = formatter::branded(vm, host, this, brand)?;
+    Ok((id, vm.heap.strings.to_rust_string_lossy(state)))
 }
 #[rustfmt::skip] pub(super) fn make_native(vm: &mut Vm, func: NativeFnPtr, name: &str, length: u32) -> Value {
     let atom = if name.is_empty() { vm.atoms.intern("") } else { vm.atoms.intern(name) };
@@ -284,15 +280,11 @@ const REGION_ALIASES: &str = "004=AF 008=AL 010=AQ 012=DZ 016=AS 020=AD 024=AO 0
 const CALENDARS: &str = "buddhist chinese coptic dangi ethioaa ethiopic gregory hebrew indian islamic-civil islamic-tbla islamic-umalqura iso8601 japanese persian roc";
 const COLLATIONS: &str = "big5han compat dict direct ducet emoji eor gb2312 phonebk phonetic pinyin reformed searchjl stroke trad unihan zhuyin";
 const UNITS: &str = "acre bit byte celsius centimeter day degree fahrenheit fluid-ounce foot gallon gigabit gigabyte gram hectare hour inch kilobit kilobyte kilogram kilometer liter megabit megabyte meter microsecond mile mile-scandinavian milliliter millimeter millisecond minute month nanosecond ounce percent petabyte pound second stone terabit terabyte week yard year";
-const NUMBERING_SYSTEMS: &str = "adlm ahom arab arabext armn armnlow bali beng bhks brah cakm cham cyrl deva diak ethi fullwide gara geor gong gonm grek greklow gujr gukh guru hanidays hanidec hans hansfin hant hantfin hebr hmng hmnp java jpan jpanfin jpanyear kali kawi khmr knda krai lana lanatham laoo latn lepc limb mathbold mathdbl mathmono mathsanb mathsans mlym modi mong mroo mtei mymr mymrepka mymrpao mymrshan mymrtlng nagm newa nkoo olck onao orya osma outlined rohg roman romanlow saur segment shrd sind sinh sora sund sunu takr talu taml tamldec tnsa telu thai tirh tibt tols vaii wara wcho";
+const NUMBERING_SYSTEMS: &str = "adlm ahom arab arabext armn armnlow bali beng bhks brah cakm cham cyrl deva diak ethi fullwide gara geor gong gonm grek greklow gujr gukh guru hanidays hanidec hans hansfin hant hantfin hebr hmng hmnp java jpan jpanfin jpanyear kali kawi khmr knda krai lana lanatham laoo latn lepc limb mathbold mathdbl mathmono mathsanb mathsans mlym modi mong mroo mtei mymr mymrepka mymrpao mymrshan mymrtlng nagm newa nkoo olck onao orya osma outlined rohg roman romanlow saur segment shrd sind sinh sora sund sunu takr talu taml tamldec telu thai tibt tirh tnsa tols vaii wara wcho";
 pub(super) const CURRENCIES: &str = "AUD BRL CAD CHF CNY CZK DKK EUR GBP HKD INR JPY KRW MXN NOK NZD PLN SEK SGD THB TRY USD XTS ZAR";
 const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/Nairobi America/Chicago America/Denver America/Los_Angeles America/Mexico_City America/New_York America/Sao_Paulo America/Toronto Asia/Bangkok Asia/Dubai Asia/Hong_Kong Asia/Jakarta Asia/Kolkata Asia/Manila Asia/Seoul Asia/Shanghai Asia/Singapore Asia/Taipei Asia/Tokyo Australia/Melbourne Australia/Sydney Etc/GMT+1 Etc/GMT+10 Etc/GMT+11 Etc/GMT+12 Etc/GMT+2 Etc/GMT+3 Etc/GMT+4 Etc/GMT+5 Etc/GMT+6 Etc/GMT+7 Etc/GMT+8 Etc/GMT+9 Etc/GMT-1 Etc/GMT-10 Etc/GMT-11 Etc/GMT-12 Etc/GMT-13 Etc/GMT-14 Etc/GMT-2 Etc/GMT-3 Etc/GMT-4 Etc/GMT-5 Etc/GMT-6 Etc/GMT-7 Etc/GMT-8 Etc/GMT-9 Europe/Amsterdam Europe/Berlin Europe/Brussels Europe/Dublin Europe/Lisbon Europe/London Europe/Madrid Europe/Moscow Europe/Paris Europe/Rome Europe/Stockholm Europe/Vienna Europe/Warsaw Europe/Zurich Pacific/Auckland Pacific/Honolulu UTC";
 
 #[rustfmt::skip] pub(super) fn sorted_list(text: &'static str) -> Vec<&'static str> { let mut values: Vec<&'static str> = text.split_ascii_whitespace().collect(); values.sort_unstable(); values }
-#[rustfmt::skip] fn pair_lookup(table: &str, key: &str) -> Option<String> {
-    for pair in table.split_ascii_whitespace() { if let Some((name, value)) = pair.split_once('=') && name == key { return Some(value.to_owned()) } }
-    None
-}
 #[rustfmt::skip] fn complete_tag_mapping(tag: &str) -> Option<&'static str> { match tag { "art-lojban" => Some("jbo"), "cel-gaulish" => Some("xtg"), "zh-guoyu" => Some("zh"), "zh-hakka" => Some("hak"), "zh-xiang" => Some("hsn"), "sgn-gr" => Some("gss"), _ => None } }
 #[rustfmt::skip] fn complex_region(region: &str, language: &str, script: Option<&str>) -> Option<String> {
     let key = match script { Some(script) => format!("{language}-{script}"), None => language.to_owned() };
@@ -470,7 +462,7 @@ const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/N
 }
 #[rustfmt::skip] fn canonicalize_language(loc: &mut LocaleId) {
     let language = loc.language.as_str();
-    if let Some(mapped) = pair_lookup(LANGUAGE_ALIASES, language) { loc.language = mapped; return }
+    if let Some(mapped) = tables::find(LANGUAGE_ALIASES, '=', language) { loc.language = mapped.to_owned(); return }
     let mapped = match language {
         "cnr" => Some(("sr", None, Some("ME"))), "drw" | "prs" | "tnf" => Some(("fa", None, Some("AF"))),
         "hbs" | "sh" => Some(("sr", Some("Latn"), None)), "swc" => Some(("sw", None, Some("CD"))), _ => None,
@@ -484,7 +476,7 @@ const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/N
 #[rustfmt::skip] fn canonicalize_region(loc: &mut LocaleId) {
     let Some(region) = loc.region.clone() else { return };
     let script = loc.script.clone();
-    if let Some(mapped) = pair_lookup(REGION_ALIASES, &region) { loc.region = Some(mapped); }
+    if let Some(mapped) = tables::find(REGION_ALIASES, '=', &region) { loc.region = Some(mapped.to_owned()); }
     else if let Some(mapped) = complex_region(&region, &loc.language, script.as_deref()) { loc.region = Some(mapped); }
 }
 #[rustfmt::skip] fn canonicalize_variants(loc: &mut LocaleId) {
@@ -543,8 +535,11 @@ impl LocaleId {
 }
 
 pub(super) const DEFAULT_LOCALE: &str = "en-US";
-#[rustfmt::skip] pub(super) fn canonicalize_tag(tag: &str) -> Option<LocaleId> {
-    Some(canonicalize_id(parse_tag_parts(tag, true)?))
+#[rustfmt::skip] pub(super) fn canonicalize_tag(tag: &str) -> Option<Rc<LocaleId>> {
+    formatter::recall(tag, |tag| parse_tag_parts(tag, true).map(canonicalize_id).ok_or(())).ok()
+}
+#[rustfmt::skip] pub(super) fn parsed_locale(tag: &str) -> Rc<LocaleId> {
+    canonicalize_tag(tag).unwrap_or_else(|| Rc::new(LocaleId { language: "en".to_owned(), ..LocaleId::default() }))
 }
 #[rustfmt::skip] pub(super) fn locale_object_tag(vm: &Vm, value: Value) -> Option<String> {
     let id = value.as_object()?;
@@ -892,14 +887,7 @@ const OPTION_KEYS: &[&str] = &[
             add_defaults(vm, &["year", "month", "day", "hour", "minute", "second"])?;
         }
         if provided.is_object() { copy_dtf_options(vm, host, provided, options)?; }
-        let ctor = intrinsic_intl_ctor(vm, "__ks_intl_date_time_format")
-            .ok_or_else(|| err(ErrorKind::Error, "Intl.DateTimeFormat missing"))?;
-        let locales = arg(args, 0);
-        let dtf = vm.call_value(ctor, Value::UNDEFINED, &[locales, options], host)?;
-        vm.root_temp(dtf);
-        let format = get_prop(vm, host, dtf, "format")?;
-        vm.root_temp(format);
-        vm.call_value(format, dtf, &[Value::from_number(millis)], host)
+        date_time_format::to_locale_string(vm, host, millis, arg(args, 0), options)
     })
 }
 #[rustfmt::skip] fn date_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { date_locale_string(vm, host, this, args, "full") }
@@ -922,20 +910,13 @@ const OPTION_KEYS: &[&str] = &[
     value: Value,
     args: &[Value],
 ) -> R<Value> {
-    let ctor = intrinsic_intl_ctor(vm, "__ks_intl_number_format")
-        .ok_or_else(|| err(ErrorKind::Error, "Intl.NumberFormat missing"))?;
     with_roots(vm, |vm| {
-        vm.root_temp(ctor);
         vm.root_temp(value);
         let locales = arg(args, 0);
         let options = arg(args, 1);
         vm.root_temp(locales);
         vm.root_temp(options);
-        let formatter = vm.call_value(ctor, Value::UNDEFINED, &[locales, options], host)?;
-        vm.root_temp(formatter);
-        let format = get_prop(vm, host, formatter, "format")?;
-        vm.root_temp(format);
-        vm.call_value(format, formatter, &[value], host)
+        number_format::to_locale_string(vm, host, value, locales, options)
     })
 }
 #[rustfmt::skip] fn install_locale_string_overrides(vm: &mut Vm) {

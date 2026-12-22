@@ -2,15 +2,14 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Compact CLDR plural-rule table generated from CLDR 48 cardinal and ordinal rules.
+//! CLDR 48 plural rules as compact text, and their form for formatters, which use the rules of
+//! one language again and again.
 
-pub(in crate::builtins::intl) struct Operands<'a> {
-    pub integer: &'a str,
-    pub fraction: &'a str,
-    pub exponent: i32,
-}
+use smallvec::SmallVec;
 
-const LOCALE_MAP: &str = "af:1:2 ak:3:0 am:4:2 an:1:2 ar:5:2 ars:5:0 as:4:6 asa:1:0 ast:7:2 az:1:8 bal:1:1 be:9:a bem:1:0 bez:1:0 bg:1:2 bho:3:0 blo:b:c bm:2:0 bn:4:6 bo:2:0 br:d:0 brx:1:0 bs:e:2 ca:f:g ce:1:2 ceb:h:0 cgg:1:0 chr:1:0 ckb:1:0 cs:i:2 csw:3:0 cv:b:2 cy:j:k da:l:2 de:7:2 doi:4:0 dsb:m:2 dv:1:0 dz:2:0 ee:1:0 el:1:2 en:7:n eo:1:0 es:o:2 et:7:2 eu:1:2 fa:4:2 ff:p:0 fi:7:2 fil:h:1 fo:1:0 fr:q:1 fur:1:0 fy:7:2 ga:r:1 gd:s:t gl:7:2 gsw:1:2 gu:4:u guw:3:0 gv:v:0 ha:1:0 haw:1:0 he:w:2 hi:4:u hnj:2:0 hr:e:2 hsb:m:2 hu:1:x hy:p:1 ia:7:2 id:2:2 ie:7:2 ig:2:0 ii:2:0 io:7:0 is:y:2 it:f:z iu:A:0 ja:2:2 jbo:2:0 jgo:1:0 jmc:1:0 jv:2:0 ka:1:B kab:p:0 kaj:1:0 kcg:1:0 kde:2:0 kea:2:0 kk:1:C kkj:1:0 kl:1:0 km:2:2 kn:4:2 ko:2:2 kok:4:D ks:1:0 ksb:1:0 ksh:b:0 ku:1:0 kw:E:F ky:1:2 lag:G:0 lb:1:0 lg:1:0 lij:7:H lkt:2:0 lld:f:z ln:3:0 lo:2:1 lt:I:2 lv:J:2 mas:1:0 mg:3:0 mgo:1:0 mk:K:L ml:1:2 mn:1:2 mr:1:D ms:2:1 mt:M:0 my:2:2 nah:1:0 naq:A:0 nb:1:2 nd:1:0 ne:1:N nl:7:2 nn:1:0 nnh:1:0 no:1:2 nqo:2:0 nr:1:0 nso:3:0 ny:1:0 nyn:1:0 om:1:0 or:1:O os:1:0 osa:2:0 pa:3:2 pap:1:0 pcm:4:0 pl:P:2 prg:J:2 ps:1:2 pt:Q:2 rm:1:0 ro:R:1 rof:1:0 ru:S:2 rwk:1:0 sah:2:0 saq:1:0 sat:A:0 sc:7:z scn:f:H sd:1:2 sdh:1:0 se:A:0 seh:1:0 ses:2:0 sg:2:0 shi:T:0 si:U:2 sk:i:2 sl:V:2 sma:A:0 smi:A:0 smj:A:0 smn:A:0 sms:A:0 sn:1:0 so:1:0 sq:1:W sr:e:2 ss:1:0 ssy:1:0 st:1:0 su:2:0 sv:7:X sw:7:2 syr:1:0 ta:1:2 te:1:2 teo:1:0 th:2:2 ti:3:0 tig:1:0 tk:1:Y tn:1:0 to:2:0 tpi:2:2 tr:1:2 ts:1:0 tzm:Z:0 ug:1:0 uk:S:- ur:7:2 uz:1:2 ve:1:0 vec:f:z vi:2:1 vo:1:0 vun:1:0 wa:3:0 wae:1:0 wo:2:0 xh:1:0 xog:1:0 yi:7:0 yo:2:0 yue:2:2 zh:2:2 zu:4:2 pt-PT:f:2";
+use super::super::tables;
+
+const LOCALE_MAP: &str = "af:1:2 ak:3:0 am:4:2 an:1:2 ar:5:2 ars:5:0 as:4:6 asa:1:0 ast:7:2 az:1:8 bal:1:1 be:9:a bem:1:0 bez:1:0 bg:1:2 bho:3:0 blo:b:c bm:2:0 bn:4:6 bo:2:0 br:d:0 brx:1:0 bs:e:2 ca:f:g ce:1:2 ceb:h:0 cgg:1:0 chr:1:0 ckb:1:0 cs:i:2 csw:3:0 cv:b:2 cy:j:k da:l:2 de:7:2 doi:4:0 dsb:m:2 dv:1:0 dz:2:0 ee:1:0 el:1:2 en:7:n eo:1:0 es:o:2 et:7:2 eu:1:2 fa:4:2 ff:p:0 fi:7:2 fil:h:1 fo:1:0 fr:q:1 fur:1:0 fy:7:2 ga:r:1 gd:s:t gl:7:2 gsw:1:2 gu:4:u guw:3:0 gv:v:0 ha:1:0 haw:1:0 he:w:2 hi:4:u hnj:2:0 hr:e:2 hsb:m:2 hu:1:x hy:p:1 ia:7:2 id:2:2 ie:7:2 ig:2:0 ii:2:0 io:7:0 is:y:2 it:f:z iu:A:0 ja:2:2 jbo:2:0 jgo:1:0 jmc:1:0 jv:2:0 ka:1:B kab:p:0 kaj:1:0 kcg:1:0 kde:2:0 kea:2:0 kk:1:C kkj:1:0 kl:1:0 km:2:2 kn:4:2 ko:2:2 kok:4:D ks:1:0 ksb:1:0 ksh:b:0 ku:1:0 kw:E:F ky:1:2 lag:G:0 lb:1:0 lg:1:0 lij:7:H lkt:2:0 lld:f:z ln:3:0 lo:2:1 lt:I:2 lv:J:2 mas:1:0 mg:3:0 mgo:1:0 mk:K:L ml:1:2 mn:1:2 mr:1:D ms:2:1 mt:M:0 my:2:2 nah:1:0 naq:A:0 nb:1:2 nd:1:0 ne:1:N nl:7:2 nn:1:0 nnh:1:0 no:1:2 nqo:2:0 nr:1:0 nso:3:0 ny:1:0 nyn:1:0 om:1:0 or:1:O os:1:0 osa:2:0 pa:3:2 pap:1:0 pcm:4:0 pl:P:2 prg:J:2 ps:1:2 pt:Q:2 pt-PT:f:2 rm:1:0 ro:R:1 rof:1:0 ru:S:2 rwk:1:0 sah:2:0 saq:1:0 sat:A:0 sc:7:z scn:f:H sd:1:2 sdh:1:0 se:A:0 seh:1:0 ses:2:0 sg:2:0 shi:T:0 si:U:2 sk:i:2 sl:V:2 sma:A:0 smi:A:0 smj:A:0 smn:A:0 sms:A:0 sn:1:0 so:1:0 sq:1:W sr:e:2 ss:1:0 ssy:1:0 st:1:0 su:2:0 sv:7:X sw:7:2 syr:1:0 ta:1:2 te:1:2 teo:1:0 th:2:2 ti:3:0 tig:1:0 tk:1:Y tn:1:0 to:2:0 tpi:2:2 tr:1:2 ts:1:0 tzm:Z:0 ug:1:0 uk:S:- ur:7:2 uz:1:2 ve:1:0 vec:f:z vi:2:1 vo:1:0 vun:1:0 wa:3:0 wae:1:0 wo:2:0 xh:1:0 xog:1:0 yi:7:0 yo:2:0 yue:2:2 zh:2:2 zu:4:2";
 
 const RULES: &str = r#"x
 o:n=1|x:
@@ -93,20 +92,143 @@ xoxxxxxoxxxxxxxxxxxxxxxxxxxxxxxoxxxx
 xxxxxxxxxfxxxxxxxxxfxfxxxxxxxxxxxfxx
 xxxxxxxftfxxxftfxxxftfxxxxxxxxxftfxx"#;
 
-fn range_table_id(locale: &str) -> usize {
-    let parsed = crate::builtins::intl::canonicalize_tag(locale);
-    let language = parsed
-        .as_ref()
-        .map(|value| value.language.as_str())
-        .unwrap_or("en");
-    for entry in RANGE_MAP.split_ascii_whitespace() {
-        let mut fields = entry.split(':');
-        let name = fields.next().unwrap_or("");
-        if name == language {
-            return fields.next().map(decode_id).unwrap_or(0);
-        }
+/// What CLDR rules look at: the number, its integer digits, how many fraction digits it has, their
+/// value with and without trailing zeros, and the exponent of compact and scientific notation.
+const OPERANDS: [char; 6] = ['n', 'i', 'v', 'f', 't', 'e'];
+
+/// The operands of one number, in the order of `OPERANDS`. Nothing equals `NONE`, which stands
+/// for the number itself when it has a fraction, and for a negative exponent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Operands([u64; 6]);
+
+const NONE: u64 = u64::MAX;
+
+impl Operands {
+    pub(super) fn of_integer(value: u64, fraction_zeros: u32) -> Self {
+        Self([value, value, u64::from(fraction_zeros), 0, 0, 0])
     }
-    0
+
+    /// Takes the digits of a rounded number before and after the point, as ASCII text.
+    /// Zeros in front of the number make no difference.
+    pub(super) fn of_digits(integer: &[u8], fraction: &[u8], exponent: i32) -> Self {
+        let whole = value_of(integer);
+        let used = fraction.iter().rposition(|&digit| digit != b'0');
+        let trimmed = used.map_or(&[][..], |last| &fraction[..=last]);
+        Self([
+            if trimmed.is_empty() { whole } else { NONE },
+            whole,
+            fraction.len() as u64,
+            value_of(fraction),
+            value_of(trimmed),
+            u64::try_from(exponent).unwrap_or(NONE),
+        ])
+    }
+}
+
+/// The value of any number of digits, as far as rules can tell. They look at the last six digits
+/// at most, and compare whole values only with smaller ones.
+fn value_of(digits: &[u8]) -> u64 {
+    const PERIOD: u64 = 1_000_000;
+    digits.iter().fold(0, |value, digit| {
+        let value = value * 10 + u64::from(digit - b'0');
+        if value < PERIOD * PERIOD {
+            value
+        } else {
+            value % PERIOD + PERIOD * PERIOD / 10
+        }
+    })
+}
+
+/// One comparison such as `n%100=3..10,13` or `i!0`.
+/// Without a modulus, that field is zero.
+#[derive(Debug)]
+struct Term {
+    operand: usize,
+    modulus: u64,
+    negated: bool,
+    ranges: SmallVec<[(u32, u32); 2]>,
+}
+
+impl Term {
+    fn parse(text: &str) -> Option<Self> {
+        let at = text.find(['=', '!'])?;
+        let (left, right) = text.split_at(at);
+        let mut left = left.chars();
+        let name = left.next()?;
+        let modulus = left.as_str().strip_prefix('%').unwrap_or("0");
+        let range = |part: &str| {
+            let (low, high) = part.split_once("..").unwrap_or((part, part));
+            Some((low.parse().ok()?, high.parse().ok()?))
+        };
+        Some(Self {
+            operand: OPERANDS.iter().position(|&operand| operand == name)?,
+            modulus: modulus.parse().ok()?,
+            negated: right.starts_with('!'),
+            ranges: right[1..].split(',').map(range).collect::<Option<_>>()?,
+        })
+    }
+
+    fn holds(&self, operands: &Operands) -> bool {
+        let value = operands.0[self.operand];
+        let compared = if self.modulus > 0 {
+            value % self.modulus
+        } else {
+            value
+        };
+        let inside =
+            |&(low, high): &(u32, u32)| u64::from(low) <= compared && compared <= u64::from(high);
+        (value != NONE && self.ranges.iter().any(inside)) != self.negated
+    }
+}
+
+/// A category with the conditions for it, of which one has to hold. Each is a list of terms that
+/// must all hold. The last category has no conditions, as it takes all remaining numbers.
+#[derive(Debug)]
+struct Form {
+    category: &'static str,
+    conditions: Vec<Vec<Term>>,
+}
+
+/// The plural rules of one language, for either cardinal or ordinal numbers.
+/// The first form that applies to a number decides.
+#[derive(Debug)]
+pub(in crate::builtins::intl) struct Rules(Vec<Form>);
+
+impl Rules {
+    pub(in crate::builtins::intl) fn new(language: &str, region: &str, ordinal: bool) -> Self {
+        Self::numbered(ruleset(language, region, ordinal))
+    }
+
+    fn numbered(ruleset: usize) -> Self {
+        let text = RULES.split('\n').nth(ruleset).unwrap_or("x");
+        let form = |form: &'static str| {
+            let (code, conditions) = form.split_once(':').unwrap_or((form, ""));
+            let conditions = conditions.split(';').filter(|text| !text.is_empty());
+            Form {
+                category: category_name(code.bytes().next().unwrap_or(b'x')),
+                conditions: conditions
+                    .map(|terms| terms.split('&').filter_map(Term::parse).collect())
+                    .collect(),
+            }
+        };
+        Self(text.split('|').map(form).collect())
+    }
+
+    pub(super) fn categories(&self) -> impl Iterator<Item = &'static str> {
+        self.0.iter().map(|form| form.category)
+    }
+
+    pub(super) fn select(&self, operands: &Operands) -> &'static str {
+        let applies = |form: &&Form| {
+            let mut conditions = form.conditions.iter();
+            form.conditions.is_empty()
+                || conditions.any(|terms| terms.iter().all(|term| term.holds(operands)))
+        };
+        self.0
+            .iter()
+            .find(applies)
+            .map_or("other", |form| form.category)
+    }
 }
 
 fn category_index(category: &str) -> usize {
@@ -120,21 +242,20 @@ fn category_index(category: &str) -> usize {
     }
 }
 
-pub(in crate::builtins::intl) fn select_range(
-    locale: &str,
-    start_category: &str,
-    end_category: &str,
-) -> &'static str {
-    let table_id = range_table_id(locale);
-    let table = RANGE_TABLES.split('\n').nth(table_id).unwrap_or("x");
-    let index = category_index(start_category) * 6 + category_index(end_category);
-    let code = table.as_bytes().get(index).copied().unwrap_or(b'x');
-    category_name(code)
+/// The table of a language for `selectRange`. It has one letter for each pair of categories, of
+/// which the first is the one of the start.
+pub(super) fn range_table(language: &str) -> &'static [u8] {
+    let id = tables::find(RANGE_MAP, ':', language).map_or(0, decode_id);
+    RANGE_TABLES.split('\n').nth(id).unwrap_or("x").as_bytes()
+}
+
+pub(super) fn select_range(table: &[u8], start: &str, end: &str) -> &'static str {
+    let index = category_index(start) * 6 + category_index(end);
+    category_name(table.get(index).copied().unwrap_or(b'x'))
 }
 
 fn decode_id(text: &str) -> usize {
-    let mut value = 0usize;
-    for byte in text.bytes() {
+    text.bytes().fold(0, |value, byte| {
         let digit = match byte {
             b'0'..=b'9' => byte - b'0',
             b'a'..=b'z' => byte - b'a' + 10,
@@ -143,41 +264,23 @@ fn decode_id(text: &str) -> usize {
             b'_' => 63,
             _ => 0,
         };
-        value = value * 64 + digit as usize;
-    }
-    value
+        value * 64 + usize::from(digit)
+    })
 }
 
-pub(in crate::builtins::intl) fn ruleset_id(locale: &str, kind: &str) -> usize {
-    let parsed = crate::builtins::intl::canonicalize_tag(locale);
-    let language = parsed
-        .as_ref()
-        .map(|value| value.language.as_str())
-        .unwrap_or("en");
-    let region = parsed
-        .as_ref()
-        .and_then(|value| value.region.as_deref())
-        .unwrap_or("");
-    let code = if language == "pt" && region == "PT" {
-        "pt-PT"
-    } else {
-        language
+/// The number of the line in `RULES` for a language.
+/// English stands in for those that are not listed.
+fn ruleset(language: &str, region: &str, ordinal: bool) -> usize {
+    let name = match (language, region) {
+        ("pt", "PT") => "pt-PT",
+        _ => language,
     };
-    let ordinal = kind == "ordinal";
-    let mut fallback = if ordinal { 2 } else { 1 };
-    for entry in LOCALE_MAP.split_ascii_whitespace() {
-        let mut fields = entry.split(':');
-        let name = fields.next().unwrap_or("");
-        let card = fields.next().map(decode_id).unwrap_or(0);
-        let ord = fields.next().map(decode_id).unwrap_or(0);
-        if name == "en" {
-            fallback = if ordinal { ord } else { card };
-        }
-        if name == code {
-            return if ordinal { ord } else { card };
-        }
-    }
-    fallback
+    let ids = tables::find(LOCALE_MAP, ':', name);
+    let ids = ids.or_else(|| tables::find(LOCALE_MAP, ':', "en"));
+    let (cardinal, other) = ids
+        .and_then(|ids| ids.split_once(':'))
+        .unwrap_or(("1", "2"));
+    decode_id(if ordinal { other } else { cardinal })
 }
 
 fn category_name(code: u8) -> &'static str {
@@ -191,142 +294,63 @@ fn category_name(code: u8) -> &'static str {
     }
 }
 
-pub(in crate::builtins::intl) fn categories_into(ruleset: usize, out: &mut Vec<&'static str>) {
-    out.clear();
-    let text = RULES.split('\n').nth(ruleset).unwrap_or("x");
-    for piece in text.split('|') {
-        if let Some(code) = piece.as_bytes().first() {
-            out.push(category_name(*code));
-        }
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn digits_mod(digits: &[u8], modulus: u32) -> u32 {
-    let mut value = 0u32;
-    for &byte in digits {
-        value = (value * 10 + u32::from(byte.saturating_sub(b'0'))) % modulus;
+    #[test]
+    fn languages_can_be_searched() {
+        tables::assert_searchable(LOCALE_MAP, ':');
+        tables::assert_searchable(RANGE_MAP, ':');
+        assert_eq!(ruleset("pt", "PT", false), decode_id("f"));
+        assert_eq!(ruleset("pt", "BR", false), decode_id("Q"));
+        assert_eq!(ruleset("uk", "", true), 62);
+        assert_eq!(ruleset("qqq", "", true), ruleset("en", "", true));
+        assert_eq!(range_table("qqq"), range_table("af"));
     }
-    value
-}
 
-fn digits_small(digits: &[u8]) -> Option<u64> {
-    let mut value = 0u64;
-    for &byte in digits {
-        if !byte.is_ascii_digit() {
-            continue;
-        }
-        value = value
-            .saturating_mul(10)
-            .saturating_add(u64::from(byte - b'0'));
-        if value > 1_000_000 {
-            return None;
+    #[test]
+    fn every_term_of_every_rule_is_understood() {
+        for (number, text) in RULES.split('\n').enumerate() {
+            let rules = Rules::numbered(number);
+            let conditions = rules.0.iter().flat_map(|form| &form.conditions);
+            let terms = conditions.map(Vec::len).sum::<usize>();
+            assert_eq!(terms, text.matches(['=', '!']).count(), "{text}");
+            assert_eq!(rules.categories().last(), Some("other"), "{text}");
         }
     }
-    Some(value)
-}
 
-fn ranges_match(ranges: &str, value: u64) -> bool {
-    for part in ranges.split(',') {
-        let (lo, hi) = match part.split_once("..") {
-            Some((lo, hi)) => (lo, hi),
-            None => (part, part),
-        };
-        let lo: u64 = lo.parse().unwrap_or(u64::MAX);
-        let hi: u64 = hi.parse().unwrap_or(0);
-        if value >= lo && value <= hi {
-            return true;
-        }
-    }
-    false
-}
-
-fn digits_match(digits: &[u8], modulus: u32, ranges: &str) -> bool {
-    if modulus > 0 {
-        ranges_match(ranges, u64::from(digits_mod(digits, modulus)))
-    } else {
-        digits_small(digits).is_some_and(|value| ranges_match(ranges, value))
-    }
-}
-
-fn term_matches(term: &str, operands: &Operands<'_>) -> bool {
-    let bytes = term.as_bytes();
-    let Some(&var) = bytes.first() else {
-        return false;
-    };
-    let mut index = 1;
-    let mut modulus = 0u32;
-    if bytes.get(index) == Some(&b'%') {
-        index += 1;
-        let start = index;
-        while index < bytes.len() && bytes[index].is_ascii_digit() {
-            index += 1;
-        }
-        modulus = term[start..index].parse().unwrap_or(0);
-    }
-    let negated = bytes.get(index) == Some(&b'!');
-    if bytes.get(index) == Some(&b'!') {
-        index += 1;
-    }
-    if bytes.get(index) == Some(&b'=') {
-        index += 1;
-    }
-    let ranges = &term[index..];
-    let matched = match var {
-        b'n' => {
-            let fraction_nonzero = operands.fraction.bytes().any(|byte| byte != b'0');
-            !fraction_nonzero && digits_match(operands.integer.as_bytes(), modulus, ranges)
-        }
-        b'i' => digits_match(operands.integer.as_bytes(), modulus, ranges),
-        b'f' => digits_match(operands.fraction.as_bytes(), modulus, ranges),
-        b't' => {
-            let trimmed = operands.fraction.trim_end_matches('0');
-            digits_match(trimmed.as_bytes(), modulus, ranges)
-        }
-        b'v' => ranges_match(ranges, u64::from(operands.fraction.len() as u32)),
-        b'e' => {
-            if operands.exponent < 0 {
-                false
-            } else {
-                let value = operands.exponent as u64;
-                if modulus > 0 {
-                    ranges_match(ranges, value % u64::from(modulus))
-                } else {
-                    ranges_match(ranges, value)
-                }
+    #[test]
+    fn integers_match_their_digits() {
+        let numbers = (0..1200).chain([99_999, 100_000, 999_999, 1_000_000, 1_000_001]);
+        let numbers = numbers.chain([3_000_000, 1 << 40, 123_456_789_012_345]);
+        let operands: Vec<_> = numbers
+            .map(|number: u64| {
+                let digits = number.to_string();
+                let operands = Operands::of_digits(digits.as_bytes(), b"", 0);
+                (Operands::of_integer(number, 0), operands)
+            })
+            .collect();
+        for number in 0..RULES.split('\n').count() {
+            let rules = Rules::numbered(number);
+            for (integer, digits) in &operands {
+                let expected = rules.select(digits);
+                assert_eq!(rules.select(integer), expected, "{number} {integer:?}");
             }
         }
-        _ => false,
-    };
-    if negated { !matched } else { matched }
-}
-
-fn condition_matches(condition: &str, operands: &Operands<'_>) -> bool {
-    for clause in condition.split(';') {
-        let mut all = true;
-        for term in clause.split('&') {
-            if !term_matches(term, operands) {
-                all = false;
-                break;
-            }
-        }
-        if all {
-            return true;
-        }
     }
-    false
-}
 
-pub(in crate::builtins::intl) fn select(ruleset: usize, operands: &Operands<'_>) -> &'static str {
-    let text = RULES.split('\n').nth(ruleset).unwrap_or("x");
-    for piece in text.split('|') {
-        let bytes = piece.as_bytes();
-        let Some(&code) = bytes.first() else {
-            continue;
-        };
-        let condition = if bytes.len() > 2 { &piece[2..] } else { "" };
-        if condition.is_empty() || condition_matches(condition, operands) {
-            return category_name(code);
-        }
+    #[test]
+    fn long_numbers_keep_what_rules_look_at() {
+        let long = "9".repeat(300) + "000021";
+        assert_eq!(value_of(long.as_bytes()) % 1_000_000, 21);
+        assert!(value_of(long.as_bytes()) > 1_000_000);
+        assert_eq!(value_of(b"999999999999"), 999_999_999_999);
+        assert_eq!(value_of(b""), 0);
+        let half = Operands::of_digits(b"0", b"50", -1);
+        assert_eq!(half, Operands([NONE, 0, 2, 50, 5, NONE]));
+        let whole = Operands::of_digits(b"007", b"00", 3);
+        assert_eq!(whole, Operands([7, 7, 2, 0, 0, 3]));
+        assert_eq!(Operands::of_integer(7, 2), Operands([7, 7, 2, 0, 0, 0]));
     }
-    "other"
 }

@@ -4,15 +4,17 @@
 
 //! `Intl.DurationFormat` constructor, formatting, and resolved options.
 
+use super::super::formatter::{fields, word};
 use super::super::misc::{DURATION_UNITS, duration_fractional_text, duration_values, list_parts};
+use super::super::parts::{Parts, TaggedParts};
 use super::super::{
-    BRAND_DURATION_FORMAT, DEFAULT_LOCALE, Host, add_method, brand_state, canonicalize_locale_list,
+    BRAND_DURATION_FORMAT, DEFAULT_LOCALE, Host, add_method, canonicalize_locale_list,
     canonicalize_tag, define_proto_constructor, define_to_string_tag, finish_instance,
     get_option_enum, get_option_number, get_option_string, install_constructor, join_fields,
-    make_array_owned, new_object, object_proto, options_object_strict, receiver_for_call,
-    resolved_locale_id, set_data_prop, split_fields,
+    new_object, object_proto, options_object_strict, receiver_for_call, resolved_locale_id,
+    set_data_prop,
 };
-use super::format::{UnitFormatSpec, format_parts_for};
+use super::format::{ParsedValue, UnitFormatSpec, format_parts_for};
 use super::supported_locales_of;
 use super::{is_supported_numbering_system, valid_type_value};
 use crate::builtins::{R, arg, err, sval, with_roots};
@@ -167,52 +169,32 @@ fn duration_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
 fn format_parsed_duration(
     vm: &mut Vm,
     host: Host<'_>,
-    state: &str,
+    this: Value,
     input: Value,
-) -> R<Vec<(String, String, Option<String>)>> {
-    let fields = split_fields(state);
+) -> R<TaggedParts> {
+    let fields = fields(vm, host, this, BRAND_DURATION_FORMAT)?;
+    let field = |index: usize| fields.get(index).map_or("", String::as_str);
     let values = duration_values(vm, host, input)?;
     let any_negative = values.iter().any(|value| *value < 0.0);
-    let locale = fields.first().cloned().unwrap_or_else(|| "en".to_owned());
-    let numbering = fields.get(1).cloned().unwrap_or_else(|| "latn".to_owned());
-    let style = fields.get(2).cloned().unwrap_or_else(|| "short".to_owned());
-    let fractional_digits: Option<u32> = fields
-        .get(3)
-        .filter(|text| !text.is_empty())
-        .and_then(|text| text.parse().ok());
-    let unit_styles: Vec<String> = (0..DURATION_UNITS.len())
-        .map(|index| {
-            fields
-                .get(4 + index * 2)
-                .cloned()
-                .unwrap_or_else(|| "short".to_owned())
-        })
-        .collect();
-    let displays: Vec<String> = (0..DURATION_UNITS.len())
-        .map(|index| {
-            fields
-                .get(5 + index * 2)
-                .cloned()
-                .unwrap_or_else(|| "auto".to_owned())
-        })
-        .collect();
-    let mut result: Vec<Vec<(String, String, Option<String>)>> = Vec::new();
+    let (locale, numbering, style) = (field(0), field(1), field(2));
+    let fractional_digits: Option<u32> = field(3).parse().ok();
+    let unit_style = |index: usize| field(4 + index * 2);
+    let display = |index: usize| field(5 + index * 2);
+    let mut result: Vec<TaggedParts> = Vec::new();
     let mut need_separator = false;
     let mut display_negative_sign = true;
     for index in 0..DURATION_UNITS.len() {
         let unit = DURATION_UNITS[index];
         let singular = unit.trim_end_matches('s');
-        let unit_style = unit_styles[index].as_str();
-        let display = displays[index].as_str();
+        let unit_style = unit_style(index);
         let mut value = values[index];
         let numeric_style = unit_style == "numeric" || unit_style == "2-digit";
-        let next_style = unit_styles.get(index + 1).map(String::as_str);
         let mut combined_text: Option<String> = None;
         let mut combined_zero = false;
         let mut max_frac = 3u32;
         let mut min_frac = 0u32;
         let mut rounding_mode = "halfExpand";
-        if matches!(index, 6..=8) && next_style == Some("numeric") {
+        if matches!(index, 6..=8) && field(6 + index * 2) == "numeric" {
             let exponent = match index {
                 6 => 9,
                 7 => 6,
@@ -230,7 +212,7 @@ fn format_parsed_duration(
         }
         let display_required = index == 5
             && need_separator
-            && (displays.get(6).map(String::as_str) == Some("always")
+            && (display(6) == "always"
                 || values[6] != 0.0
                 || values[7] != 0.0
                 || values[8] != 0.0
@@ -240,7 +222,7 @@ fn format_parsed_duration(
         } else {
             value == 0.0
         };
-        if value_is_zero && display == "auto" && !display_required {
+        if value_is_zero && display(index) == "auto" && !display_required {
             continue;
         }
         let sign_display = if display_negative_sign {
@@ -252,15 +234,20 @@ fn format_parsed_duration(
         } else {
             "never"
         };
-        let value_arg = match &combined_text {
-            Some(text) => sval(vm, text),
-            None => Value::from_number(value),
+        let number = match &combined_text {
+            Some(text) => ParsedValue::of_text(text),
+            None => Some(ParsedValue::of(value)),
         };
+        let number = number.unwrap_or_else(|| ParsedValue::of(f64::NAN));
         let spec = UnitFormatSpec {
-            locale: &locale,
-            numbering_system: &numbering,
+            locale,
+            numbering_system: numbering,
             unit: if numeric_style { None } else { Some(singular) },
-            unit_display: if numeric_style { "short" } else { unit_style },
+            unit_display: if numeric_style {
+                "short"
+            } else {
+                word(unit_style)
+            },
             min_int: if unit_style == "2-digit" { 2 } else { 1 },
             min_frac,
             max_frac,
@@ -268,97 +255,48 @@ fn format_parsed_duration(
             rounding_mode,
             sign_display,
         };
-        let parts = format_parts_for(vm, host, &spec, value_arg)?;
-        let with_unit: Vec<(String, String, Option<String>)> = parts
-            .into_iter()
-            .map(|(kind, text)| (kind, text, Some(singular.to_owned())))
-            .collect();
-        if !need_separator {
-            result.push(with_unit);
-            if numeric_style {
-                need_separator = true;
-            }
+        let parts = format_parts_for(&spec, &number);
+        if need_separator && let Some(last) = result.last_mut() {
+            last.push("literal", ":", None);
+            last.copy(&parts, 0..parts.len(), Some(singular));
         } else {
-            let last = result
-                .last_mut()
-                .ok_or_else(|| err(ErrorKind::InternalError, "duration list missing"))?;
-            last.push(("literal".to_owned(), ":".to_owned(), None));
-            last.extend(with_unit);
+            let mut first = TaggedParts::default();
+            first.copy(&parts, 0..parts.len(), Some(singular));
+            result.push(first);
+            need_separator = numeric_style;
         }
         if combined_text.is_some() {
             break;
         }
     }
-    let list_style = if style == "digital" {
-        "short"
-    } else {
-        style.as_str()
-    };
-    let strings: Vec<String> = result
-        .iter()
-        .map(|parts| {
-            parts
-                .iter()
-                .map(|(_, text, _)| text.as_str())
-                .collect::<String>()
-        })
-        .collect();
-    let rendered = list_parts(&strings, "unit", list_style, &locale);
-    let mut source_iter = result.into_iter();
-    let mut final_parts = Vec::new();
-    for (kind, text) in rendered {
-        if kind == "element" {
-            if let Some(parts) = source_iter.next() {
-                final_parts.extend(parts);
-            }
-        } else {
-            final_parts.push((kind, text, None));
+    let list_style = if style == "digital" { "short" } else { style };
+    let mut texts = Parts::default();
+    for parts in &result {
+        texts.push("element", parts.text());
+    }
+    let mut elements = result.iter();
+    let mut out = TaggedParts::default();
+    for (kind, text) in list_parts(&texts, "unit", list_style, locale).iter() {
+        if kind == "literal" {
+            out.push(kind, text, None);
+        } else if let Some(parts) = elements.next() {
+            out.append(parts);
         }
     }
-    Ok(final_parts)
+    Ok(out)
 }
 
 fn format_duration(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_DURATION_FORMAT)?;
-    let parts = format_parsed_duration(vm, host, &state, arg(args, 0))?;
-    Ok(sval(
-        vm,
-        &parts
-            .iter()
-            .map(|(_, text, _)| text.as_str())
-            .collect::<String>(),
-    ))
+    let parts = format_parsed_duration(vm, host, this, arg(args, 0))?;
+    Ok(parts.into_value(vm))
 }
 
 fn format_duration_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_DURATION_FORMAT)?;
-    let parts = format_parsed_duration(vm, host, &state, arg(args, 0))?;
-    with_roots(vm, |vm| {
-        let mut values = Vec::with_capacity(parts.len());
-        for (kind, text, unit) in parts {
-            let id = new_object(vm, object_proto(vm));
-            let object = Value::from_object(id);
-            vm.root_temp(object);
-            let kind_value = sval(vm, &kind);
-            vm.root_temp(kind_value);
-            set_data_prop(vm, object, "type", kind_value)?;
-            let text_value = sval(vm, &text);
-            vm.root_temp(text_value);
-            set_data_prop(vm, object, "value", text_value)?;
-            if let Some(unit) = unit {
-                let unit_value = sval(vm, &unit);
-                vm.root_temp(unit_value);
-                set_data_prop(vm, object, "unit", unit_value)?;
-            }
-            values.push(object);
-        }
-        make_array_owned(vm, values)
-    })
+    format_parsed_duration(vm, host, this, arg(args, 0))?.to_array(vm, "unit")
 }
 
 fn duration_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_DURATION_FORMAT)?;
-    let fields = split_fields(&state);
+    let fields = fields(vm, host, this, BRAND_DURATION_FORMAT)?;
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));
         let object = Value::from_object(id);
