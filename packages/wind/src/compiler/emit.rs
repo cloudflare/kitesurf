@@ -90,6 +90,7 @@ pub(crate) struct FuncCtx {
     pub name: Atom,
     pub flags: u16,
     pub param_count: u16,
+    pub eval: crate::compiler::dynamic_scope::EvalState,
     pub source_span: Span,
     pub expected_slots: u8,
     pub ctor_samples: u8,
@@ -139,6 +140,7 @@ impl FuncCtx {
             name,
             flags: 0,
             param_count: 0,
+            eval: Default::default(),
             source_span: Span::default(),
             expected_slots: 0,
             ctor_samples: 0,
@@ -660,7 +662,7 @@ impl<'a> Compiler<'a> {
         needs_tdz: bool,
         global: bool,
     ) -> Result<(), JsError> {
-        if kind == BindingKind::Const {
+        if kind == BindingKind::Const || kind == BindingKind::FunctionName {
             self.const_atoms.insert(atom);
         }
         let id = self.alloc_binding_id();
@@ -698,7 +700,7 @@ impl<'a> Compiler<'a> {
             let found = self.find_in_func_scopes(func, atom);
             if let Some(binding) = found {
                 if binding.global
-                    || binding.kind != BindingKind::Const
+                    || !matches!(binding.kind, BindingKind::Const | BindingKind::FunctionName)
                     || binding.wide_slot.is_some()
                 {
                     return None;
@@ -759,7 +761,7 @@ impl<'a> Compiler<'a> {
                         .iter()
                         .rev()
                         .find_map(|frame| frame.find(atom))
-                    && binding.kind == BindingKind::Const
+                    && matches!(binding.kind, BindingKind::Const | BindingKind::FunctionName)
                     && !binding.global
                     && binding.wide_slot.is_none()
                 {

@@ -187,7 +187,8 @@ impl<'a> Compiler<'a> {
     ) -> Result<BlockExit, JsError> {
         let start = self.ctx().locals_next as u8;
         let scope_idx = self.push_scope_frame(start);
-        analyze_lexicals(self.arena, stmts, decls);
+        let eval_atom = self.atom_eval;
+        analyze_lexicals(self.arena, stmts, decls, eval_atom);
         let mut resets: smallvec::SmallVec<[(u8, Option<u16>); 4]> = smallvec::SmallVec::new();
         for &decl in decls.iter() {
             let needs_tdz = decl.kind.is_lexical() && decl.kind != BindingKind::Function;
@@ -237,7 +238,14 @@ impl<'a> Compiler<'a> {
             Some(using_enter) if result.is_ok() => self.finish_using_scope(ctx, using_enter, span),
             _ => result,
         };
-        self.leave_lexical_scope(exit, span);
+        let terminated = stmts
+            .last()
+            .is_some_and(|&stmt| stmt_terminates(self.arena, stmt));
+        if terminated {
+            self.pop_scope_frame();
+        } else {
+            self.leave_lexical_scope(exit, span);
+        }
         result
     }
 

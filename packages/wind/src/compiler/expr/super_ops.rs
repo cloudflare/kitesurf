@@ -20,6 +20,14 @@ pub(crate) enum ExcludedKey {
     Reg(u8),
 }
 
+fn immutable_assign(kind: BindingKind) -> super::ImmutableAssign {
+    match kind {
+        BindingKind::Const => super::ImmutableAssign::Const,
+        BindingKind::FunctionName => super::ImmutableAssign::FunctionName,
+        _ => super::ImmutableAssign::Mutable,
+    }
+}
+
 impl<'a> Compiler<'a> {
     pub(crate) fn emit_load_named_global(
         &mut self,
@@ -580,7 +588,7 @@ impl<'a> Compiler<'a> {
                 }
                 Ok(super::LValue::Local {
                     reg,
-                    constant: kind == BindingKind::Const,
+                    immutable: immutable_assign(kind),
                 })
             }
             Resolved::WideLocal {
@@ -592,7 +600,7 @@ impl<'a> Compiler<'a> {
                 self.check_wide_local_tdz(slot, kind, init_pos, needs_tdz, at, span)?;
                 Ok(super::LValue::WideLocal {
                     slot,
-                    constant: kind == BindingKind::Const,
+                    immutable: immutable_assign(kind),
                 })
             }
             Resolved::Upval {
@@ -606,17 +614,19 @@ impl<'a> Compiler<'a> {
                 }
                 Ok(super::LValue::Upval {
                     index,
-                    constant: kind == BindingKind::Const,
+                    immutable: immutable_assign(kind),
                 })
             }
             Resolved::Global => {
                 if self.global_lexical_tdz(atom, at) {
                     self.emit_throw_reference_error(span)?;
                 }
-                let constant = self
+                let immutable = self
                     .lookup_binding_info(atom)
-                    .is_some_and(|binding| binding.kind == BindingKind::Const);
-                Ok(super::LValue::Global { atom, constant })
+                    .map_or(super::ImmutableAssign::Mutable, |binding| {
+                        immutable_assign(binding.kind)
+                    });
+                Ok(super::LValue::Global { atom, immutable })
             }
             Resolved::Dynamic { .. } => Err(JsError::new(
                 ErrorKind::InternalError,
@@ -683,15 +693,20 @@ impl<'a> Compiler<'a> {
         value: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        let constant = match lv {
-            super::LValue::Local { constant, .. }
-            | super::LValue::WideLocal { constant, .. }
-            | super::LValue::Upval { constant, .. }
-            | super::LValue::Global { constant, .. } => *constant,
-            _ => false,
+        let immutable = match lv {
+            super::LValue::Local { immutable, .. }
+            | super::LValue::WideLocal { immutable, .. }
+            | super::LValue::Upval { immutable, .. }
+            | super::LValue::Global { immutable, .. } => *immutable,
+            _ => super::ImmutableAssign::Mutable,
         };
-        if constant {
+        if immutable == super::ImmutableAssign::Const
+            || (immutable == super::ImmutableAssign::FunctionName && self.ctx().strict)
+        {
             return self.emit_raise_type_error(span);
+        }
+        if immutable == super::ImmutableAssign::FunctionName {
+            return Ok(());
         }
         match lv {
             super::LValue::Dynamic {

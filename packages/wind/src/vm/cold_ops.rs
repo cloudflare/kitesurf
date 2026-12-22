@@ -19,6 +19,9 @@ use super::{
     ExtOutcome, OpResult, Vm,
 };
 
+#[path = "arguments.rs"]
+mod arguments;
+
 #[path = "direct_eval.rs"]
 mod direct_eval;
 
@@ -590,12 +593,6 @@ fn run_ext(
             match upvalue::create_closure(vm, frame_index, usize::from(args.atom16())) {
                 Ok(object) => {
                     with_env::capture_closure_env(vm, base, payload, object);
-                    direct_eval::remap_param_upvalue(
-                        vm,
-                        object,
-                        instr_pc,
-                        usize::from(args.atom16()),
-                    );
                     set_dest(
                         vm,
                         base + usize::from(args.reg0()),
@@ -832,7 +829,8 @@ fn run_ext(
         | ExtOp::ScopeSet
         | ExtOp::ScopeThis
         | ExtOp::ScopeDelete
-        | ExtOp::GlobalDelete => with_env::scope_op(vm, host, base, op, args, instr_pc),
+        | ExtOp::GlobalDelete
+        | ExtOp::VariableScope => with_env::scope_op(vm, host, base, op, args, instr_pc),
         ExtOp::GetNewTarget => {
             let frame = vm.frames.last().copied();
             let value = frame
@@ -871,7 +869,7 @@ fn run_ext(
             let Some(frame) = vm.frames.last().copied() else {
                 return ExtOutcome::Unhandled;
             };
-            match direct_eval::create_arguments_object(vm, host, base, frame) {
+            match arguments::create_arguments_object(vm, host, base, frame) {
                 Ok(value) => {
                     set_dest(vm, base + usize::from(args.reg0()), value);
                     ExtOutcome::Continue

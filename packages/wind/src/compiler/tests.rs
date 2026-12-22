@@ -9,6 +9,8 @@ mod assignment_aliasing;
 mod boa_cases;
 mod completion;
 mod dynamic_scope;
+mod eval_scope;
+mod eval_slots;
 mod features;
 mod new_target;
 mod private_names;

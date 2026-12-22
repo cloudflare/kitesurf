@@ -6,6 +6,7 @@
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
+use crate::compiler::dynamic_scope::DynamicScope;
 use crate::compiler::emit::Compiler;
 use crate::compiler::module::ModulePart;
 use crate::compiler::scope::{
@@ -286,12 +287,14 @@ impl<'a> Compiler<'a> {
             self.compile_expr_to(arg, base + 2 + index as u8)?;
         }
         if is_direct_eval {
-            self.emit_ext(
-                ExtOp::CallDirectEval,
-                base as u16,
-                base as u32 | ((argc as u32) << 8) | (u32::from(self.ctx().class_init) << 16),
-                span,
-            );
+            let in_params = self.ctx().eval.in_params;
+            let scope_const = self.record_eval_scope(in_params)?;
+            let source = self.scope_source().unwrap_or(SCOPE_FROM_CLOSURE);
+            let arg0 = u16::from(base) | (u16::from(source) << 8);
+            let payload = u32::from(argc as u8)
+                | (u32::from(self.ctx().class_init) << 8)
+                | (u32::from(scope_const) << 16);
+            self.emit_ext(ExtOp::CallDirectEval, arg0, payload, span);
         } else {
             self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
         }
@@ -425,7 +428,7 @@ impl<'a> Compiler<'a> {
             let mark = self.temp_mark();
             let reg = self.alloc_temp(span)?;
             let name_scope = self.push_scope_frame(reg);
-            self.bind_local(name, BindingKind::Const, reg, 0, false, false)?;
+            self.bind_local(name, BindingKind::FunctionName, reg, 0, false, false)?;
             self.compile_closure_into(func, reg, span)?;
             self.emit_closure_default_name(expr, reg, span)?;
             self.emit_scope_close_if_captured(name_scope, reg, span);
@@ -522,8 +525,8 @@ impl<'a> Compiler<'a> {
         let is_generator = func.is_generator;
         let span = func.span;
         let func_mentions_arguments = func.mentions_arguments;
-        let func_has_dynamic_env = func.has_dynamic_env;
-        let stores_new_target = !is_arrow && (func.mentions_new_target || func_has_dynamic_env);
+        let func_has_direct_eval = func.has_direct_eval;
+        let stores_new_target = !is_arrow && (func.mentions_new_target || func_has_direct_eval);
         let func_has_var = func.has_var;
         let param_pats = arena.pat_items(params_range);
         let body_stmts = arena.stmt_items(body_range);
@@ -547,12 +550,7 @@ impl<'a> Compiler<'a> {
         }
         let scope_idx = self.push_scope_frame(0);
         self.ctx_mut().func_scope = scope_idx;
-        // Eval only sees bindings recorded in the caller's frame. An arrow's
-        // receiver comes from its enclosing scope, not the call site's register zero.
-        if is_arrow && func_has_dynamic_env {
-            self.emit_this(0, span)?;
-        }
-        if !is_arrow || func_has_dynamic_env {
+        if !is_arrow {
             self.bind_local(self.atom_this, BindingKind::Param, 0, 0, false, false)?;
         }
         let param_count = param_pats.len() as u16;
@@ -610,6 +608,8 @@ impl<'a> Compiler<'a> {
             }
         }
         let new_target_reg = self.bind_new_target(stores_new_target, span)?;
+        let variable_object_reg =
+            self.bind_variable_object(func_has_direct_eval && !strict, span)?;
         let separate = Self::has_parameter_expressions(&plans);
         let sloppy = !strict;
         let hoisted: SmallVec<[(Atom, BindingKind); 8]> = if func_has_var {
@@ -619,23 +619,20 @@ impl<'a> Compiler<'a> {
         };
         let mut resets: SmallVec<[(u8, Option<u16>); 4]> = SmallVec::new();
         let mut lexicals = collect_block_lexicals(arena, body_stmts);
-        analyze_lexicals(arena, body_stmts, &mut lexicals);
-        if !is_arrow && func_has_dynamic_env {
+        let eval_atom = self.atom_eval;
+        analyze_lexicals(arena, body_stmts, &mut lexicals, eval_atom);
+        if !is_arrow && func_has_direct_eval {
             flags |= ChunkFlags::HAS_DYNAMIC_ENV;
         }
-        let uses_arguments = !is_arrow && (func_mentions_arguments || func_has_dynamic_env);
-        let eval_in_arrow = is_arrow && func_has_dynamic_env;
-        let captured = [
-            self.capture_for_eval(eval_in_arrow, self.atom_arguments)?,
-            self.capture_for_eval(eval_in_arrow, self.atom_new_target)?,
-        ];
+        let uses_arguments = !is_arrow && (func_mentions_arguments || func_has_direct_eval);
         if separate {
             let arguments_reg = self.bind_arguments_object(uses_arguments, span)?;
             if arguments_reg.is_some() {
                 flags |= ChunkFlags::NEEDS_ARGUMENTS;
             }
             self.ctx_mut().flags = flags;
-            self.emit_call_objects(arguments_reg, new_target_reg, span);
+            self.emit_call_objects(arguments_reg, new_target_reg, variable_object_reg, span);
+            self.push_variable_object_scope(variable_object_reg);
             self.emit_params_prologue(&plans, span)?;
             let param_values = self.param_binding_regs();
             let body_scope = self.push_scope_frame(self.ctx().locals_next as u8);
@@ -704,10 +701,11 @@ impl<'a> Compiler<'a> {
                 flags |= ChunkFlags::NEEDS_ARGUMENTS;
             }
             self.ctx_mut().flags = flags;
-            self.emit_call_objects(arguments_reg, new_target_reg, span);
+            self.emit_call_objects(arguments_reg, new_target_reg, variable_object_reg, span);
             for &(reg, wide) in resets.iter() {
                 self.emit_reset_local(reg, wide, span)?;
             }
+            self.push_variable_object_scope(variable_object_reg);
             self.emit_params_prologue(&plans, span)?;
         }
         let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
@@ -723,7 +721,6 @@ impl<'a> Compiler<'a> {
         for (atom, func_id) in func_decls {
             self.emit_hoisted_function(atom, func_id, span)?;
         }
-        let param_end = self.ctx().code.len() as u32;
         if self.ctx().flags & ChunkFlags::CONSTRUCTOR != 0
             && !self.pending_instance_fields.is_empty()
         {
@@ -753,11 +750,15 @@ impl<'a> Compiler<'a> {
                 self.free_temps(mark);
             }
         }
-        if func_has_dynamic_env {
-            let kind = if is_arrow { "arrow" } else { "fn" };
-            self.record_eval_scope(kind, param_end, &captured);
-        }
         self.finalize_function(params_range)
+    }
+
+    fn push_variable_object_scope(&mut self, reg: Option<u8>) {
+        let Some(reg) = reg else { return };
+        let cur = self.cur;
+        self.funcs[cur]
+            .dynamic_scopes
+            .push(DynamicScope { reg, frame: 0 });
     }
 
     /// Builds a minimal constructor chunk for classes without an explicit ctor.
@@ -841,7 +842,6 @@ impl<'a> Compiler<'a> {
             self.compile_module_root(program, part)?;
         } else {
             self.compile_script_root(program)?;
-            self.record_eval_scope("script", 0, &[]);
         }
         self.finalize_current()
     }
@@ -883,7 +883,7 @@ impl<'a> Compiler<'a> {
         for (atom, func_id) in func_decls.into_iter().rev() {
             self.emit_hoisted_global_function(atom, func_id, span)?;
         }
-        self.compile_completion_body(stmts, |_, _| Ok(()))
+        self.compile_completion_body(stmts)
     }
 
     fn emit_hoisted_global_function(
@@ -899,46 +899,5 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
         self.free_temps(mark);
         Ok(())
-    }
-
-    fn record_eval_scope(&mut self, kind: &str, param_end: u32, captured: &[Option<(Atom, u16)>]) {
-        let cur = self.cur;
-        let mut text = format!("\u{1}ks-eval-scope|{kind}|{param_end}|");
-        let mut first = true;
-        let bindings = self
-            .funcs
-            .get(cur)
-            .into_iter()
-            .flat_map(|func| func.scopes.iter().rev())
-            .flat_map(|frame| frame.bindings.iter());
-        for binding in bindings {
-            if binding.global {
-                continue;
-            }
-            let Some(name) = self.atoms.resolve(binding.atom) else {
-                continue;
-            };
-            let tag = match binding.kind {
-                BindingKind::Var => 'v',
-                BindingKind::Function => 'f',
-                BindingKind::Param => 'p',
-                BindingKind::Arguments => 'a',
-                BindingKind::Catch => 'c',
-                BindingKind::Let | BindingKind::Const | BindingKind::Class => 'l',
-            };
-            if !first {
-                text.push(';');
-            }
-            first = false;
-            let slot = binding.wide_slot.map_or(u32::from(binding.reg), u32::from);
-            text.push_str(&format!("{name}={slot}={tag}"));
-        }
-        for &(atom, index) in captured.iter().flatten() {
-            let name = self.atoms.resolve(atom).unwrap_or_default();
-            text.push_str(&format!(";{name}={index}=u"));
-        }
-        let id = self.heap.strings.intern_str(&text);
-        let value = crate::value::Value::from_string(id);
-        self.ctx_mut().consts.push(value);
     }
 }

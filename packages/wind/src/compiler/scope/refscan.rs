@@ -68,12 +68,32 @@ impl RefTracker {
             Self::Large(map) => map.get(&atom).copied().unwrap_or(u32::MAX),
         }
     }
+
+    fn note_all(&mut self, start: u32) {
+        match self {
+            Self::Small(entries) => {
+                for entry in entries.iter_mut() {
+                    if start < entry.1 {
+                        entry.1 = start;
+                    }
+                }
+            }
+            Self::Large(map) => {
+                for min in map.values_mut() {
+                    if start < *min {
+                        *min = start;
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct BodyScanner<'a> {
     arena: &'a AstArena,
     tracker: RefTracker,
     max_pos: u32,
+    eval_atom: Atom,
 }
 
 impl BodyScanner<'_> {
@@ -355,6 +375,14 @@ impl BodyScanner<'_> {
                 }
             }
             ExprKind::Call { callee, args, .. } => {
+                let mut id = *callee;
+                while let ExprKind::Paren { inner } = arena.expr(id).kind {
+                    id = inner;
+                }
+                if matches!(arena.expr(id).kind, ExprKind::Identifier(atom) if atom == self.eval_atom)
+                {
+                    self.tracker.note_all(node.span.start);
+                }
                 self.expr(*callee);
                 for &a in arena.expr_items(*args) {
                     self.expr(a);
@@ -380,7 +408,12 @@ impl BodyScanner<'_> {
 }
 
 /// Sets TDZ flags for lexical declarations from one statement list.
-pub(crate) fn analyze_lexicals(arena: &AstArena, stmts: &[StmtId], decls: &mut [LexDecl]) {
+pub(crate) fn analyze_lexicals(
+    arena: &AstArena,
+    stmts: &[StmtId],
+    decls: &mut [LexDecl],
+    eval_atom: Atom,
+) {
     let mut atoms: SmallVec<[Atom; 8]> = SmallVec::new();
     let mut max_init = 0u32;
     for decl in decls.iter() {
@@ -401,6 +434,7 @@ pub(crate) fn analyze_lexicals(arena: &AstArena, stmts: &[StmtId], decls: &mut [
         arena,
         tracker,
         max_pos: max_init,
+        eval_atom,
     };
     for &stmt in stmts {
         if !stmt.is_none() && arena.stmt(stmt).span.start >= max_init {
@@ -421,6 +455,7 @@ pub(crate) fn analyze_switch_lexicals(
     cases: &[(ExprId, Range)],
     end: u32,
     decls: &mut [LexDecl],
+    eval_atom: Atom,
 ) {
     if decls.is_empty() {
         return;
@@ -430,6 +465,7 @@ pub(crate) fn analyze_switch_lexicals(
         arena,
         tracker: unread.clone(),
         max_pos: end,
+        eval_atom,
     };
     let mut tests = scanner();
     let mut bodies = Vec::with_capacity(cases.len());
@@ -471,6 +507,7 @@ pub(crate) fn analyze_params(
     arena: &AstArena,
     params: impl Iterator<Item = PatId>,
     decls: &mut [LexDecl],
+    eval_atom: Atom,
 ) {
     let Some(max_pos) = decls.iter().map(|decl| decl.init_pos).max() else {
         return;
@@ -480,6 +517,7 @@ pub(crate) fn analyze_params(
         arena,
         tracker,
         max_pos,
+        eval_atom,
     };
     for param in params {
         scanner.binding_pat(param);

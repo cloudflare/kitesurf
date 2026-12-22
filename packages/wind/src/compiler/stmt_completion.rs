@@ -38,20 +38,14 @@ fn resets_completion(arena: &AstArena, kind: &StmtKind) -> bool {
 }
 
 impl Compiler<'_> {
-    /// Compiles top-level script or eval statements and returns their completion value,
-    /// running `after` once each statement other than a trailing expression is compiled.
-    pub(crate) fn compile_completion_body(
-        &mut self,
-        stmts: &[StmtId],
-        mut after: impl FnMut(&mut Self, StmtId) -> Result<(), JsError>,
-    ) -> Result<(), JsError> {
+    /// Compiles top-level script or eval statements and returns their completion value.
+    pub(crate) fn compile_completion_body(&mut self, stmts: &[StmtId]) -> Result<(), JsError> {
         let arena = self.arena;
         if let Some((&last, leading)) = stmts.split_last()
             && let StmtKind::Expr { expr } = arena.stmt(last).kind
         {
             for &stmt in leading {
                 self.compile_stmt(stmt)?;
-                after(self, stmt)?;
             }
             let span = arena.stmt(last).span;
             let mark = self.temp_mark();
@@ -77,7 +71,6 @@ impl Compiler<'_> {
                 ..Ctx::default()
             };
             self.compile_stmt_with(stmt, &mut ctx)?;
-            after(self, stmt)?;
         }
         self.emit_abx(Opcode::Return, reg, 0, span);
         Ok(())

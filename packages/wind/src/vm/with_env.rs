@@ -7,8 +7,10 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ExtOp, SCOPE_FROM_CLOSURE};
 use crate::error::{ErrorKind, JsError};
+use crate::heap::{ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
-use crate::value::Value;
+use crate::shape::{DictObject, PropertyFlags};
+use crate::value::{ShapeId, Value};
 
 use super::super::frame::FRAME_IS_STRICT;
 use super::{
@@ -16,13 +18,81 @@ use super::{
     read_reg, set_dest, top_chunk, write_reg,
 };
 
+const EVAL_VARS_NAME: &str = "\0ks_eval_vars";
+
 fn frame_strict(vm: &Vm) -> bool {
     vm.frames
         .last()
         .is_some_and(|frame| frame.has_flag(FRAME_IS_STRICT))
 }
 
-fn source_node(vm: &Vm, base: usize, source: u8) -> Option<Value> {
+fn is_variable_object_marker(vm: &Vm, value: Value, marker: Atom) -> bool {
+    let Some(id) = value.as_object() else {
+        return false;
+    };
+    let h = vm.heap.header(id);
+    if h.kind != ObjectKind::Ordinary || h.shape != ShapeId::DICT || h.proto.is_some() {
+        return false;
+    }
+    vm.heap
+        .dicts
+        .get_raw(h.aux)
+        .is_some_and(|dict| dict.get(marker).is_some())
+}
+
+fn variable_object_has(vm: &Vm, value: Value, atom: Atom) -> bool {
+    let Some(id) = value.as_object() else {
+        return false;
+    };
+    let h = vm.heap.header(id);
+    vm.heap
+        .dicts
+        .get_raw(h.aux)
+        .is_some_and(|dict| dict.get(atom).is_some())
+}
+
+pub(super) fn is_variable_object(vm: &mut Vm, value: Value) -> bool {
+    let marker = vm.atoms.intern(EVAL_VARS_NAME);
+    is_variable_object_marker(vm, value, marker)
+}
+
+fn new_variable_object(vm: &mut Vm) -> Value {
+    let marker = vm.atoms.intern(EVAL_VARS_NAME);
+    let mut dict = DictObject::new();
+    dict.insert(
+        marker,
+        PropertyFlags::DEFAULT,
+        Value::TRUE,
+        Value::UNDEFINED,
+    );
+    let raw = vm.heap.alloc_dict(dict);
+    let mut h = ObjHeader::new(ObjectKind::Ordinary);
+    h.shape = ShapeId::DICT;
+    h.aux = raw.raw();
+    h.proto = None;
+    let id = vm.rooted_alloc_object(SlabClass::Class3, h);
+    Value::from_object(id)
+}
+
+fn declare_in_variable_object(vm: &mut Vm, value: Value, atom: Atom) {
+    let Some(id) = value.as_object() else {
+        return;
+    };
+    let h = vm.heap.header(id);
+    let Some(dict) = vm.heap.dicts.get_raw_mut(h.aux) else {
+        return;
+    };
+    if dict.get(atom).is_none() {
+        dict.insert(
+            atom,
+            PropertyFlags::DEFAULT,
+            Value::UNDEFINED,
+            Value::UNDEFINED,
+        );
+    }
+}
+
+pub(super) fn source_node(vm: &Vm, base: usize, source: u8) -> Option<Value> {
     if source == SCOPE_FROM_CLOSURE {
         let frame = vm.frames.last().copied()?;
         let header = vm.heap.header(frame.closure);
@@ -114,6 +184,7 @@ fn find_binding(
     atom: Atom,
 ) -> Result<Option<Value>, JsError> {
     let unscopables = Atom::from_symbol(crate::builtins::symbol::SYMBOL_UNSCOPABLES);
+    let marker = vm.atoms.intern(EVAL_VARS_NAME);
     let mut node = source_node(vm, base, source);
     let mut walked = 0u16;
     while let Some(value) = node {
@@ -127,6 +198,13 @@ fn find_binding(
         };
         vm.root_temp(obj);
         vm.root_temp(parent);
+        if is_variable_object_marker(vm, obj, marker) {
+            if variable_object_has(vm, obj, atom) {
+                return Ok(Some(obj));
+            }
+            node = (!parent.is_undefined()).then_some(parent);
+            continue;
+        }
         if property_cold::has_property_full(vm, host, obj, atom)? {
             let unc = property::get_property(vm, host, obj, unscopables)?;
             vm.root_temp(unc);
@@ -201,8 +279,13 @@ fn push_scope(
     args: ExtArgs,
 ) -> Result<(), JsError> {
     let dst = args.reg0();
-    let raw = read_reg(vm, base, args.b0());
-    let obj = to_object(vm, host, raw)?;
+    let object_reg = args.b0();
+    let obj = if object_reg == 0xFF {
+        new_variable_object(vm)
+    } else {
+        let raw = read_reg(vm, base, object_reg);
+        to_object(vm, host, raw)?
+    };
     let parent = source_node(vm, base, args.b1()).unwrap_or(Value::UNDEFINED);
     vm.root_temp(obj);
     vm.root_temp(parent);
@@ -265,6 +348,49 @@ fn scope_delete(
     Ok(())
 }
 
+fn scope_this(vm: &mut Vm, base: usize, args: ExtArgs) -> Result<(), JsError> {
+    let reg = args.reg0();
+    let value = read_reg(vm, base, reg);
+    if is_variable_object(vm, value) {
+        write_reg(vm, base, reg, Value::UNDEFINED);
+    }
+    Ok(())
+}
+
+fn variable_scope(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+) -> Result<(), JsError> {
+    let dst = args.reg0();
+    let source = (args.arg0 >> 8) as u8;
+    let atom = op_atom(vm, args.atom16())?;
+    let declare = args.b2() != 0;
+    let marker = vm.atoms.intern(EVAL_VARS_NAME);
+    let mut node = source_node(vm, base, source);
+    let mut found = Value::UNDEFINED;
+    while let Some(value) = node {
+        vm.root_temp(value);
+        let Some((obj, parent)) = scope_node(vm, value) else {
+            break;
+        };
+        vm.root_temp(obj);
+        vm.root_temp(parent);
+        if is_variable_object_marker(vm, obj, marker) {
+            if declare {
+                declare_in_variable_object(vm, obj, atom);
+            }
+            found = obj;
+            break;
+        }
+        node = (!parent.is_undefined()).then_some(parent);
+    }
+    let _ = host;
+    write_reg(vm, base, dst, found);
+    Ok(())
+}
+
 fn global_delete_op(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -291,9 +417,10 @@ pub(super) fn scope_op(
         ExtOp::FindScope => find_scope(vm, host, base, args),
         ExtOp::ScopeGet => scope_get(vm, host, base, args),
         ExtOp::ScopeSet => scope_set(vm, host, base, args),
-        ExtOp::ScopeThis => Ok(()),
+        ExtOp::ScopeThis => scope_this(vm, base, args),
         ExtOp::ScopeDelete => scope_delete(vm, host, base, args),
         ExtOp::GlobalDelete => global_delete_op(vm, host, base, args),
+        ExtOp::VariableScope => variable_scope(vm, host, base, args),
         _ => return ExtOutcome::Unhandled,
     };
     match result {

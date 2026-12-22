@@ -609,7 +609,7 @@ impl Parser<'_> {
         }
         let mentions_arguments = self.mentions_arguments;
         let mentions_new_target = self.mentions_new_target;
-        let has_dynamic_env = self.has_dynamic_env;
+        let has_direct_eval = self.has_direct_eval;
         let has_var = self.has_var;
         self.restore_scope(saved);
         let span = Span::new(start, body_span.end);
@@ -625,7 +625,7 @@ impl Parser<'_> {
             span,
             mentions_arguments,
             mentions_new_target,
-            has_dynamic_env,
+            has_direct_eval,
             has_var,
         });
         Ok((func, span))
@@ -693,7 +693,7 @@ impl Parser<'_> {
         self.validate_params(&params, final_strict, true, had_use_strict)?;
         let mentions_arguments = self.mentions_arguments;
         let mentions_new_target = self.mentions_new_target;
-        let has_dynamic_env = self.has_dynamic_env;
+        let has_direct_eval = self.has_direct_eval;
         let has_var = self.has_var;
         self.restore_scope(saved);
         let span = Span::new(opts.start, body_span.end);
@@ -709,7 +709,7 @@ impl Parser<'_> {
             span,
             mentions_arguments,
             mentions_new_target,
-            has_dynamic_env,
+            has_direct_eval,
             has_var,
         }))
     }

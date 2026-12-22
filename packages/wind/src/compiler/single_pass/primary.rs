@@ -376,7 +376,7 @@ impl SinglePass<'_> {
                 if let Some(cv) = self.const_values.get(&id) {
                     return Ok(Ev::Const(cv.clone()));
                 }
-                if kind == BindingKind::Const {
+                if matches!(kind, BindingKind::Const | BindingKind::FunctionName) {
                     return Ok(Ev::LocalValue(reg));
                 }
                 Ok(Ev::Local { reg, captured })
@@ -385,7 +385,7 @@ impl SinglePass<'_> {
                 if let Some(cv) = self.const_values.get(&id) {
                     return Ok(Ev::Const(cv.clone()));
                 }
-                if kind == BindingKind::Const {
+                if matches!(kind, BindingKind::Const | BindingKind::FunctionName) {
                     return Ok(Ev::Temp(self.value_reg(Ev::Upval(index), span)?));
                 }
                 Ok(Ev::Upval(index))

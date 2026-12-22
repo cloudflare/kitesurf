@@ -2,374 +2,121 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Direct eval compilation: caller scope bindings, Annex B hoisting, and eval AST wrapping.
+//! Direct eval compilation from the caller's recorded bindings.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ChunkFlags, ExtOp, UpvalueDesc};
+use crate::compiler::bytecode::{ChunkFlags, ExtOp, Opcode};
+use crate::compiler::dynamic_scope::DynamicScope;
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::{
-    analyze_lexicals, collect_block_lexicals, collect_function_vars, pattern_names, BindingKind,
-    NameList,
+    Binding, BindingKind, analyze_lexicals, collect_block_lexicals, collect_function_vars,
 };
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 use crate::value::ChunkId;
+use crate::vm::eval_scope::{EvalBinding, EvalKind, EvalScope};
 use smallvec::SmallVec;
 
-fn collect_lexical_names(arena: &AstArena, stmts: &[StmtId], out: &mut SmallVec<[Atom; 16]>) {
-    for decl in collect_block_lexicals(arena, stmts) {
-        if decl.kind != BindingKind::Function {
-            out.push(decl.atom);
-        }
-    }
-    for &stmt_id in stmts {
-        if stmt_id.is_none() {
-            continue;
-        }
-        let mut names = NameList::new();
-        match &arena.stmt(stmt_id).kind {
-            StmtKind::VarDecl { kind, decls } if *kind != VarKind::Var => {
-                for decl in arena.declarators(*decls) {
-                    pattern_names(arena, decl.pat, &mut names);
-                }
-            }
-            StmtKind::ClassDecl { class } => {
-                if let Some(atom) = arena.classes[class.0 as usize].name {
-                    out.push(atom);
-                }
-            }
-            StmtKind::Block { body } => collect_lexical_names(arena, arena.stmt_items(*body), out),
-            StmtKind::If {
-                consequent,
-                alternate,
-                ..
-            } => {
-                collect_lexical_stmt(arena, *consequent, out);
-                collect_lexical_stmt(arena, *alternate, out);
-            }
-            StmtKind::While { body, .. }
-            | StmtKind::DoWhile { body, .. }
-            | StmtKind::Labeled { body, .. }
-            | StmtKind::With { body, .. } => collect_lexical_stmt(arena, *body, out),
-            StmtKind::For { init, body, .. } => {
-                if let ForInit::Var(VarKind::Let | VarKind::Const, decls) = init {
-                    for decl in arena.declarators(*decls) {
-                        pattern_names(arena, decl.pat, &mut names);
-                    }
-                }
-                collect_lexical_stmt(arena, *body, out);
-            }
-            StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
-                if let ForHead::Var(VarKind::Let | VarKind::Const, decls) = left {
-                    for decl in arena.declarators(*decls) {
-                        pattern_names(arena, decl.pat, &mut names);
-                    }
-                }
-                collect_lexical_stmt(arena, *body, out);
-            }
-            StmtKind::Switch { cases, .. } => {
-                for case in arena.cases(*cases) {
-                    collect_lexical_names(arena, arena.stmt_items(case.consequent), out);
-                }
-            }
-            StmtKind::Try {
-                block,
-                handler,
-                finalizer,
-            } => {
-                if let StmtKind::Block { body } = &arena.stmt(*block).kind {
-                    collect_lexical_names(arena, arena.stmt_items(*body), out);
-                }
-                if let Some(clause) = handler {
-                    if !clause.param.is_none()
-                        && !matches!(arena.pat(clause.param).kind, PatKind::Ident(_))
-                    {
-                        pattern_names(arena, clause.param, &mut names);
-                    }
-                    if let StmtKind::Block { body } = &arena.stmt(clause.body).kind {
-                        collect_lexical_names(arena, arena.stmt_items(*body), out);
-                    }
-                }
-                if !finalizer.is_none()
-                    && let StmtKind::Block { body } = &arena.stmt(*finalizer).kind
-                {
-                    collect_lexical_names(arena, arena.stmt_items(*body), out);
-                }
-            }
-            _ => {}
-        }
-        out.extend(names.into_iter().map(|(atom, _)| atom));
+fn binding_kind_from_eval(kind: EvalKind) -> BindingKind {
+    match kind {
+        EvalKind::Var => BindingKind::Var,
+        EvalKind::Let => BindingKind::Let,
+        EvalKind::Const => BindingKind::Const,
+        EvalKind::FunctionName => BindingKind::FunctionName,
+        EvalKind::Class => BindingKind::Class,
+        EvalKind::Function => BindingKind::Function,
+        EvalKind::Param => BindingKind::Param,
+        EvalKind::Catch => BindingKind::Catch,
+        EvalKind::Arguments => BindingKind::Arguments,
     }
 }
 
-fn collect_lexical_stmt(arena: &AstArena, stmt_id: StmtId, out: &mut SmallVec<[Atom; 16]>) {
-    if !stmt_id.is_none() {
-        collect_lexical_names(arena, &[stmt_id], out);
-    }
-}
-
-fn collect_nested_functions(
-    arena: &AstArena,
-    stmts: &[StmtId],
-    out: &mut SmallVec<[(Atom, FnId); 8]>,
-) {
-    for &stmt_id in stmts {
-        if stmt_id.is_none() {
-            continue;
-        }
-        match &arena.stmt(stmt_id).kind {
-            StmtKind::FunctionDecl { func } => {
-                if let Some(atom) = arena.functions[func.0 as usize].name {
-                    out.push((atom, *func));
-                }
-            }
-            StmtKind::Block { body } => {
-                collect_nested_functions(arena, arena.stmt_items(*body), out);
-            }
-            StmtKind::If {
-                consequent,
-                alternate,
-                ..
-            } => collect_nested_functions(arena, &[*consequent, *alternate], out),
-            StmtKind::While { body, .. }
-            | StmtKind::DoWhile { body, .. }
-            | StmtKind::Labeled { body, .. }
-            | StmtKind::With { body, .. }
-            | StmtKind::For { body, .. }
-            | StmtKind::ForIn { body, .. }
-            | StmtKind::ForOf { body, .. } => collect_nested_functions(arena, &[*body], out),
-            StmtKind::Switch { cases, .. } => {
-                for case in arena.cases(*cases) {
-                    collect_nested_functions(arena, arena.stmt_items(case.consequent), out);
-                }
-            }
-            StmtKind::Try {
-                block,
-                handler,
-                finalizer,
-            } => {
-                collect_nested_functions(arena, &[*block, *finalizer], out);
-                if let Some(clause) = handler {
-                    collect_nested_functions(arena, &[clause.body], out);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn wrap_function_block(arena: &mut AstArena, id: StmtId) -> StmtId {
-    if !matches!(arena.stmt(id).kind, StmtKind::FunctionDecl { .. }) {
-        return id;
-    }
-    let span = arena.stmt(id).span;
-    let range = arena.append_stmts(&[id]);
-    arena.push_stmt(StmtKind::Block { body: range }, span)
-}
-
-fn wrap_block_contents(arena: &mut AstArena, child: StmtId) {
-    let StmtKind::Block { body } = arena.stmt(child).kind else {
-        return;
-    };
-    let ids: SmallVec<[StmtId; 8]> = arena.stmt_items(body).iter().copied().collect();
-    for nested in ids {
-        if !matches!(arena.stmt(nested).kind, StmtKind::FunctionDecl { .. }) {
-            wrap_eval_children(arena, nested);
-        }
-    }
-}
-
-fn hoist_unresolved(
+fn push_eval_binding(
     c: &mut Compiler<'_>,
-    atom: Atom,
+    binding: &EvalBinding,
     kind: BindingKind,
-    caller_script: bool,
-    span: Span,
 ) -> Result<(), JsError> {
-    if !caller_script {
-        let (reg, wide) = c.alloc_local_slot(span)?;
-        c.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
-        return Ok(());
-    }
-    if kind == BindingKind::Var {
-        let idx = c.chunk_atom_idx(atom)?;
-        c.emit_ext(ExtOp::DeclareGlobalVar, 0, u32::from(idx), span);
-    }
-    if c.local_binding(atom).is_none() {
-        c.bind_local(atom, kind, 0, 0, false, true)?;
-    }
-    Ok(())
-}
-
-fn wrap_eval_children(arena: &mut AstArena, id: StmtId) {
-    if id.is_none() {
-        return;
-    }
-    enum Kids {
-        None,
-        Pair(StmtId, StmtId),
-        One(StmtId),
-        Block(Range),
-        Switch(Range),
-        Try(StmtId, Option<StmtId>, StmtId),
-    }
-    let kids = match &arena.stmt(id).kind {
-        StmtKind::If {
-            consequent,
-            alternate,
-            ..
-        } => Kids::Pair(*consequent, *alternate),
-        StmtKind::While { body, .. }
-        | StmtKind::DoWhile { body, .. }
-        | StmtKind::Labeled { body, .. }
-        | StmtKind::With { body, .. }
-        | StmtKind::For { body, .. }
-        | StmtKind::ForIn { body, .. }
-        | StmtKind::ForOf { body, .. } => Kids::One(*body),
-        StmtKind::Block { body } => Kids::Block(*body),
-        StmtKind::Switch { cases, .. } => Kids::Switch(*cases),
-        StmtKind::Try {
-            block,
-            handler,
-            finalizer,
-        } => Kids::Try(
-            *block,
-            handler.as_ref().map(|clause| clause.body),
-            *finalizer,
-        ),
-        _ => Kids::None,
+    let id = c.alloc_binding_id();
+    let (reg, wide_slot) = if binding.upvalue {
+        (0, None)
+    } else if let Ok(reg) = u8::try_from(binding.slot) {
+        (reg, None)
+    } else {
+        (0, Some(binding.slot))
     };
-    match kids {
-        Kids::None => {}
-        Kids::Pair(consequent, alternate) => {
-            let wrap = |arena: &mut AstArena, child: StmtId| {
-                if child.is_none() {
-                    return child;
-                }
-                let wrapped = wrap_function_block(arena, child);
-                if wrapped == child {
-                    wrap_eval_children(arena, child);
-                }
-                wrapped
-            };
-            let (c, a) = (wrap(arena, consequent), wrap(arena, alternate));
-            if let StmtKind::If {
-                consequent: c_slot,
-                alternate: a_slot,
-                ..
-            } = &mut arena.stmts[id.0 as usize].kind
-            {
-                *c_slot = c;
-                *a_slot = a;
-            }
-        }
-        Kids::One(body) => {
-            let wrapped = if body.is_none() {
-                body
-            } else {
-                let wrapped = wrap_function_block(arena, body);
-                if wrapped == body {
-                    wrap_eval_children(arena, body);
-                }
-                wrapped
-            };
-            match &mut arena.stmts[id.0 as usize].kind {
-                StmtKind::While { body, .. }
-                | StmtKind::DoWhile { body, .. }
-                | StmtKind::Labeled { body, .. }
-                | StmtKind::With { body, .. }
-                | StmtKind::For { body, .. }
-                | StmtKind::ForIn { body, .. }
-                | StmtKind::ForOf { body, .. } => *body = wrapped,
-                _ => {}
-            }
-        }
-        Kids::Block(body) => {
-            let ids: SmallVec<[StmtId; 8]> = arena.stmt_items(body).iter().copied().collect();
-            for child in ids {
-                if !matches!(arena.stmt(child).kind, StmtKind::FunctionDecl { .. }) {
-                    wrap_eval_children(arena, child);
-                }
-            }
-        }
-        Kids::Switch(cases) => {
-            let case_range = cases;
-            let count = arena.cases(cases).len();
-            for index in 0..count {
-                let range = arena.case_list[case_range.start as usize + index].consequent;
-                let start = range.start as usize;
-                let len = range.len as usize;
-                let ids: SmallVec<[StmtId; 8]> = arena.stmt_list[start..start + len]
-                    .iter()
-                    .copied()
-                    .collect();
-                for (offset, child) in ids.into_iter().enumerate() {
-                    let wrapped = wrap_function_block(arena, child);
-                    if wrapped == child {
-                        wrap_eval_children(arena, child);
-                    }
-                    arena.stmt_list[start + offset] = wrapped;
-                }
-            }
-        }
-        Kids::Try(block, handler, finalizer) => {
-            for child in [block, finalizer]
-                .into_iter()
-                .chain(handler)
-                .filter(|child| !child.is_none())
-            {
-                wrap_block_contents(arena, child);
-            }
-        }
-    }
-}
-
-fn wrap_eval_arena(arena: &mut AstArena, body: Range) {
-    let ids: SmallVec<[StmtId; 16]> = arena.stmt_items(body).iter().copied().collect();
-    for id in ids {
-        if !matches!(arena.stmt(id).kind, StmtKind::FunctionDecl { .. }) {
-            wrap_eval_children(arena, id);
-        }
-    }
-}
-
-fn eval_binding_kind(code: u8) -> BindingKind {
-    match code {
-        0 => BindingKind::Var,
-        1 => BindingKind::Let,
-        2 => BindingKind::Function,
-        3 => BindingKind::Param,
-        4 => BindingKind::Arguments,
-        _ => BindingKind::Catch,
-    }
-}
-
-/// Binds a name the caller holds as an upvalue unless a caller local shadows it; eval then
-/// shares the caller closure's cell rather than reading a caller register.
-fn bind_captured(c: &mut Compiler<'_>, atom: Atom) -> Result<Option<u32>, JsError> {
-    if c.local_binding(atom).is_some() {
-        return Ok(None);
-    }
-    c.bind_local(atom, BindingKind::Var, 0, 0, false, false)?;
-    Ok(c.local_binding(atom).map(|binding| binding.id))
-}
-
-fn hoist_annex(
-    c: &mut Compiler<'_>,
-    arena: &AstArena,
-    stmt: StmtId,
-    parent_annex: &[Atom],
-    span: Span,
-) -> Result<(), JsError> {
-    let mut contained: SmallVec<[(Atom, FnId); 8]> = SmallVec::new();
-    collect_nested_functions(arena, &[stmt], &mut contained);
-    for (atom, func) in contained {
-        if parent_annex.contains(&atom) {
-            c.emit_hoisted_function(atom, func, span)?;
-        }
+    let entry = Binding {
+        atom: binding.atom,
+        reg,
+        wide_slot,
+        id,
+        owner: if binding.upvalue { usize::MAX } else { 0 },
+        kind,
+        global: false,
+        init_pos: if binding.tdz { u32::MAX } else { 0 },
+        needs_tdz: binding.tdz,
+        captured: false,
+    };
+    let Some(frame) = c.funcs[0].scopes.last_mut() else {
+        return Err(JsError::new(
+            ErrorKind::InternalError,
+            "missing eval scope frame",
+        ));
+    };
+    frame.push_binding(entry);
+    if binding.upvalue {
+        c.funcs[0].upvalue_cache.push((id, binding.slot));
     }
     Ok(())
+}
+
+impl Compiler<'_> {
+    pub(crate) fn store_eval_var(
+        &mut self,
+        atom: Atom,
+        value_reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if let Some((func, binding)) = self.find_own_binding(atom) {
+            if func == self.cur {
+                if binding.global {
+                    let idx = self.chunk_atom_idx(atom)?;
+                    self.emit_ext(
+                        ExtOp::SetGlobalIc,
+                        u16::from(value_reg),
+                        u32::from(idx),
+                        span,
+                    );
+                } else if let Some(slot) = binding.wide_slot {
+                    self.emit_set_wide_local(value_reg, slot, span);
+                } else {
+                    self.emit_mov(binding.reg, value_reg, span);
+                }
+                return Ok(());
+            }
+            let slot = binding.wide_slot.unwrap_or(u16::from(binding.reg));
+            let index = self.ensure_upvalue(self.cur, binding.owner, binding.id, slot)?;
+            self.emit_abx(Opcode::SetUpval, value_reg, index, span);
+            return Ok(());
+        }
+        if self.ctx().eval.eval_script == Some(true) {
+            let idx = self.chunk_atom_idx(atom)?;
+            self.emit_ext(
+                ExtOp::SetGlobalIc,
+                u16::from(value_reg),
+                u32::from(idx),
+                span,
+            );
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let object = self.alloc_temp(span)?;
+        let result = self
+            .emit_variable_scope(atom, object, true, span)
+            .and_then(|_| self.emit_scope_set(value_reg, object, atom, span));
+        self.free_temps(mark);
+        result
+    }
 }
 
 impl Program {
@@ -382,128 +129,133 @@ impl Program {
     }
 
     /// Compiles direct eval source against caller bindings as an isolated scope.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compile_direct_eval(
         &mut self,
         heap: &mut crate::heap::Heap,
         atoms: &mut crate::atom::AtomTable,
         chunks: &mut crate::compiler::bytecode::ChunkArena,
-        bindings: &[(Atom, u16, u8)],
-        in_params: bool,
-        caller_arrow: bool,
-        caller_script: bool,
+        scope: &EvalScope,
         class_init: bool,
     ) -> Result<ChunkId, JsError> {
         let strict = self.strict;
         let sloppy = !strict;
-        let body = self.body;
-        wrap_eval_arena(&mut self.arena, body);
         let arena = &self.arena;
         let stmts = self.statements();
         let mut c = Compiler::new(arena, &arena.strings, heap, atoms, chunks, strict);
+        let private_pairs: Vec<(String, Atom)> = scope
+            .bindings
+            .iter()
+            .filter_map(|binding| {
+                let name = c.atoms.resolve(binding.atom)?;
+                name.strip_prefix("\0#")
+                    .map(|raw| (raw.to_owned(), binding.atom))
+            })
+            .collect();
+        let privates: Vec<(Atom, Atom)> = private_pairs
+            .into_iter()
+            .map(|(raw, atom)| (c.atoms.intern(&raw), atom))
+            .collect();
+        if !privates.is_empty() {
+            c.private_scopes.push(privates);
+        }
         c.push_func(None, false, false, Atom::INVALID);
         c.ctx_mut().class_init = class_init;
-        let parent_scope = c.push_scope_frame(0);
-        c.ctx_mut().func_scope = parent_scope;
-        let mut captured: SmallVec<[(u32, u16); 1]> = SmallVec::new();
-        for &(atom, slot, code) in bindings {
-            if code == 6 {
-                captured.extend(bind_captured(&mut c, atom)?.map(|id| (id, slot)));
-                continue;
+        let bindings = &scope.bindings;
+        let mut groups: Vec<(u8, bool, usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        while start < bindings.len() {
+            let (depth, own) = (bindings[start].depth, bindings[start].own);
+            let mut end = start + 1;
+            while end < bindings.len() && bindings[end].depth == depth && bindings[end].own == own {
+                end += 1;
             }
-            let kind = eval_binding_kind(code);
-            if let Ok(reg) = u8::try_from(slot) {
-                c.bind_local(atom, kind, reg, 0, false, false)?;
-            } else {
-                c.bind_local_slot(atom, kind, 0, Some(slot), 0, false, false)?;
+            groups.push((depth, own, start, end));
+            start = end;
+        }
+        let mut frame_depths: Vec<u8> = Vec::with_capacity(groups.len());
+        for &(depth, own, start, end) in groups.iter().rev() {
+            c.push_scope_frame(0);
+            let frame_idx = c.funcs[0].scopes.len() - 1;
+            c.funcs[0].scopes[frame_idx].own_vars = own;
+            for binding in &bindings[start..end] {
+                push_eval_binding(&mut c, binding, binding_kind_from_eval(binding.kind))?;
             }
+            frame_depths.push(depth);
+        }
+        if !groups.is_empty() {
+            c.ctx_mut().func_scope = 0;
+        }
+        for d in 1..=scope.total {
+            let frame = frame_depths.iter().filter(|&&dep| dep >= d).count();
+            c.funcs[0]
+                .dynamic_scopes
+                .push(DynamicScope { reg: 0, frame });
         }
         c.push_func(Some(0), strict, true, Atom::INVALID);
-        for (id, index) in captured {
-            let ctx = c.ctx_mut();
-            ctx.upvalue_cache.push((id, ctx.upvalues.len() as u16));
-            ctx.upvalues.push(UpvalueDesc {
-                is_local: false,
-                index,
-            });
-        }
         c.ctx_mut().name = c.atom_eval;
+        c.ctx_mut().eval.eval_script = Some(scope.script);
         let mut flags = 0u16;
         if strict {
             flags |= ChunkFlags::STRICT;
         }
         c.ctx_mut().flags = flags;
-        let scope = c.push_scope_frame(0);
-        c.ctx_mut().func_scope = scope;
+        let eval_frame = c.push_scope_frame(0);
+        c.ctx_mut().func_scope = eval_frame;
         let span = Span::default();
-        let hoisted = collect_function_vars(arena, stmts, sloppy);
-        let mut lexical_names: SmallVec<[Atom; 16]> = SmallVec::new();
-        collect_lexical_names(arena, stmts, &mut lexical_names);
-        let mut nested_list: SmallVec<[(Atom, FnId); 8]> = SmallVec::new();
-        for &stmt_id in stmts {
-            if !matches!(arena.stmt(stmt_id).kind, StmtKind::FunctionDecl { .. }) {
-                collect_nested_functions(arena, &[stmt_id], &mut nested_list);
-            }
-        }
-        let nested_funcs: SmallVec<[Atom; 8]> = nested_list.iter().map(|entry| entry.0).collect();
-        let parent_annex: SmallVec<[Atom; 8]> = if sloppy {
-            nested_funcs
-                .iter()
-                .copied()
-                .filter(|atom| {
-                    let rebound = hoisted.iter().any(|(name, _)| name == atom);
-                    bindings
-                        .iter()
-                        .any(|entry| entry.0 == *atom && (entry.2 != 6 || rebound))
-                })
-                .collect()
-        } else {
-            SmallVec::new()
-        };
-        let param_arguments = bindings
-            .iter()
-            .any(|entry| entry.0 == c.atom_arguments && entry.2 == 3);
-        if in_params
-            && (!caller_arrow || param_arguments)
-            && hoisted.iter().any(|(atom, _)| *atom == c.atom_arguments)
-        {
-            return Err(JsError::new(
-                ErrorKind::SyntaxError,
-                "arguments may not be declared in parameter initializers",
-            ));
-        }
-        for &(atom, kind) in &hoisted {
-            let parent = bindings.iter().find(|entry| entry.0 == atom).copied();
-            if sloppy
-                && let Some((_, _, parent_kind)) = parent
-                && matches!(parent_kind, 1 | 5)
-            {
-                return Err(JsError::new(
-                    ErrorKind::SyntaxError,
-                    "Identifier has already been declared",
-                ));
-            }
-            if lexical_names.contains(&atom)
-                && (nested_funcs.contains(&atom) || kind == BindingKind::Function)
-            {
-                continue;
-            }
-            let hoisted = matches!(kind, BindingKind::Var | BindingKind::Function);
-            if hoisted && ((sloppy && parent.is_some()) || (!strict && parent.is_none())) {
-                if !strict && parent.is_none() {
-                    hoist_unresolved(&mut c, atom, kind, caller_script, span)?;
+        let all = collect_function_vars(arena, stmts, sloppy);
+        let real = collect_function_vars(arena, stmts, false);
+        if strict {
+            for &(atom, kind) in &all {
+                if c.local_binding(atom).is_some() {
+                    continue;
                 }
-                continue;
+                let (reg, wide) = c.alloc_local_slot(span)?;
+                c.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
             }
-            if c.local_binding(atom).is_some() {
-                continue;
+        } else {
+            let mut processed: Vec<Atom> = Vec::new();
+            for &(atom, kind) in &all {
+                if processed.contains(&atom) {
+                    continue;
+                }
+                processed.push(atom);
+                let own = bindings.iter().find(|b| b.atom == atom && b.own);
+                let conflict = own.is_some_and(|own| !own.var_like || scope.in_params);
+                let in_real = real.iter().any(|&(name, _)| name == atom);
+                if conflict {
+                    if in_real {
+                        let name = c.atoms.resolve(atom).unwrap_or_default();
+                        return Err(JsError::new(
+                            ErrorKind::SyntaxError,
+                            format!("Identifier '{name}' has already been declared"),
+                        ));
+                    }
+                    continue;
+                }
+                c.ctx_mut().eval.eval_vars.push(atom);
+                if own.is_some() {
+                    continue;
+                }
+                if scope.script {
+                    if kind == BindingKind::Var {
+                        let idx = c.chunk_atom_idx(atom)?;
+                        c.emit_ext(ExtOp::DeclareGlobalVar, 0, u32::from(idx), span);
+                    }
+                    if c.local_binding(atom).is_none() {
+                        c.bind_local(atom, kind, 0, 0, false, true)?;
+                    }
+                } else {
+                    let mark = c.temp_mark();
+                    let tmp = c.alloc_temp(span)?;
+                    c.emit_variable_scope(atom, tmp, true, span)?;
+                    c.free_temps(mark);
+                }
             }
-            let (reg, wide) = c.alloc_local_slot(span)?;
-            c.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
         }
         let mut resets: SmallVec<[(u8, Option<u16>); 4]> = SmallVec::new();
         let mut lexicals = collect_block_lexicals(arena, stmts);
-        analyze_lexicals(arena, stmts, &mut lexicals);
+        let eval_atom = c.atom_eval;
+        analyze_lexicals(arena, stmts, &mut lexicals, eval_atom);
         for decl in lexicals {
             if decl.kind == BindingKind::Function || c.local_binding(decl.atom).is_some() {
                 continue;
@@ -529,11 +281,14 @@ impl Program {
             if let StmtKind::FunctionDecl { func } = &arena.stmt(stmt_id).kind
                 && let Some(atom) = arena.functions[func.0 as usize].name
             {
-                c.emit_hoisted_function(atom, *func, span)?;
+                let mark = c.temp_mark();
+                let tmp = c.alloc_temp(span)?;
+                c.compile_closure_into(*func, tmp, span)?;
+                c.store_eval_var(atom, tmp, span)?;
+                c.free_temps(mark);
             }
         }
-        let annex = &parent_annex[..];
-        c.compile_completion_body(stmts, |c, stmt| hoist_annex(c, arena, stmt, annex, span))?;
+        c.compile_completion_body(stmts)?;
         c.finalize_current()
     }
 }

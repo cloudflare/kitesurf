@@ -8,10 +8,12 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;
-use crate::compiler::scope::Resolved;
+use crate::compiler::scope::{BindingKind, Resolved};
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
+use crate::value::Value;
+use crate::vm::eval_scope::{EVAL_SCOPE_PREFIX, EvalKind};
 
 /// One active dynamic `with` scope in a function frame.
 #[derive(Clone, Copy)]
@@ -20,11 +22,32 @@ pub(crate) struct DynamicScope {
     pub frame: usize,
 }
 
+#[derive(Default)]
+pub(crate) struct EvalState {
+    pub in_params: bool,
+    pub eval_vars: Vec<Atom>,
+    pub eval_script: Option<bool>,
+}
+
 pub(crate) fn dynamic_error() -> JsError {
     JsError::new(
         ErrorKind::InternalError,
         "dynamic binding resolved statically",
     )
+}
+
+fn eval_kind(kind: BindingKind) -> EvalKind {
+    match kind {
+        BindingKind::Var => EvalKind::Var,
+        BindingKind::Let => EvalKind::Let,
+        BindingKind::Const => EvalKind::Const,
+        BindingKind::FunctionName => EvalKind::FunctionName,
+        BindingKind::Class => EvalKind::Class,
+        BindingKind::Function => EvalKind::Function,
+        BindingKind::Param => EvalKind::Param,
+        BindingKind::Catch => EvalKind::Catch,
+        BindingKind::Arguments => EvalKind::Arguments,
+    }
 }
 
 impl<'a> Compiler<'a> {
@@ -345,7 +368,199 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn store_static_name(&mut self, atom: Atom, value_reg: u8, span: Span) -> Result<(), JsError> {
+    pub(crate) fn emit_variable_scope(
+        &mut self,
+        atom: Atom,
+        dst: u8,
+        declare: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let source = self.scope_source().unwrap_or(SCOPE_FROM_CLOSURE);
+        let idx = self.chunk_atom_idx(atom)?;
+        let header = u16::from(dst) | (u16::from(source) << 8);
+        let payload = u32::from(idx) | (u32::from(declare) << 16);
+        self.emit_ext(ExtOp::VariableScope, header, payload, span);
+        Ok(())
+    }
+
+    pub(crate) fn find_own_binding(
+        &self,
+        atom: Atom,
+    ) -> Option<(usize, crate::compiler::scope::Binding)> {
+        let cur = self.cur;
+        let mut cursor = Some(cur);
+        while let Some(index) = cursor {
+            let ctx = self.funcs.get(index)?;
+            if index == cur {
+                if let Some(binding) = ctx
+                    .scopes
+                    .get(ctx.func_scope)
+                    .and_then(|frame| frame.find(atom))
+                {
+                    return Some((index, binding));
+                }
+            } else {
+                for frame in ctx.scopes.iter().rev() {
+                    if frame.own_vars
+                        && let Some(binding) = frame.find(atom)
+                    {
+                        return Some((index, binding));
+                    }
+                }
+            }
+            cursor = ctx.parent;
+        }
+        None
+    }
+
+    pub(crate) fn record_eval_scope(&mut self, in_params: bool) -> Result<u16, JsError> {
+        struct Entry {
+            name: String,
+            binding: crate::compiler::scope::Binding,
+            fi: usize,
+            depth: u8,
+            own: bool,
+            var_like: bool,
+        }
+        let cur = self.cur;
+        let ctx = &self.funcs[cur];
+        let script = ctx.parent.is_none() || ctx.eval.eval_script == Some(true);
+        let eval_code = ctx.eval.eval_script.is_some();
+        let caller_parent = ctx.parent;
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut seen: Vec<Atom> = Vec::new();
+        let mut base_depth = 0usize;
+        let mut func = Some(cur);
+        while let Some(fi) = func {
+            let Some(ctx) = self.funcs.get(fi) else {
+                break;
+            };
+            let root = ctx.scopes.len() == 1;
+            for (frame_idx, frame) in ctx.scopes.iter().enumerate().rev() {
+                let own_depth = ctx
+                    .dynamic_scopes
+                    .iter()
+                    .filter(|scope| scope.frame > frame_idx)
+                    .count();
+                let depth = base_depth.saturating_add(own_depth).min(255) as u8;
+                let own = fi == cur || (eval_code && Some(fi) == caller_parent && frame.own_vars);
+                for binding in &frame.bindings {
+                    if binding.global {
+                        continue;
+                    }
+                    let Some(name) = self.atoms.resolve(binding.atom) else {
+                        continue;
+                    };
+                    if name.starts_with('\0') || seen.contains(&binding.atom) {
+                        continue;
+                    }
+                    seen.push(binding.atom);
+                    let var_like = match binding.kind {
+                        BindingKind::Var | BindingKind::Param | BindingKind::Arguments => true,
+                        BindingKind::Function => {
+                            frame_idx == ctx.func_scope || (root && frame_idx == 0)
+                        }
+                        BindingKind::Catch => frame.simple_catch,
+                        _ => false,
+                    };
+                    entries.push(Entry {
+                        name: name.to_owned(),
+                        binding: *binding,
+                        fi,
+                        depth,
+                        own,
+                        var_like,
+                    });
+                }
+            }
+            base_depth += ctx.dynamic_scopes.len();
+            func = ctx.parent;
+        }
+        let mut seen_private: Vec<Atom> = Vec::new();
+        for frame in self.private_scopes.iter().rev() {
+            for &(raw, hidden) in frame {
+                if seen_private.contains(&raw) {
+                    continue;
+                }
+                seen_private.push(raw);
+                let mut base = 0usize;
+                let mut cursor = Some(cur);
+                while let Some(fi) = cursor {
+                    let Some(ctx) = self.funcs.get(fi) else {
+                        break;
+                    };
+                    if let Some((binding, frame_idx)) = self.lookup_binding(fi, hidden) {
+                        let own_depth = ctx
+                            .dynamic_scopes
+                            .iter()
+                            .filter(|scope| scope.frame > frame_idx)
+                            .count();
+                        let depth = base.saturating_add(own_depth).min(255) as u8;
+                        let own = fi == cur
+                            || (eval_code
+                                && Some(fi) == caller_parent
+                                && ctx.scopes[frame_idx].own_vars);
+                        let raw_name = self.atoms.resolve(raw).unwrap_or_default();
+                        entries.push(Entry {
+                            name: format!("\0#{raw_name}"),
+                            binding,
+                            fi,
+                            depth,
+                            own,
+                            var_like: true,
+                        });
+                        break;
+                    }
+                    base += ctx.dynamic_scopes.len();
+                    cursor = ctx.parent;
+                }
+            }
+        }
+        entries.sort_by_key(|entry| (entry.depth, entry.own));
+        let total = base_depth.min(255) as u8;
+        let mut text = format!(
+            "{EVAL_SCOPE_PREFIX}{}{}|{}|",
+            u8::from(script),
+            u8::from(in_params),
+            total
+        );
+        let mut first = true;
+        for entry in entries {
+            let slot = entry
+                .binding
+                .wide_slot
+                .unwrap_or(u16::from(entry.binding.reg));
+            let (upvalue, encoded_slot) = if entry.fi == cur {
+                self.mark_captured(entry.binding.owner, entry.binding.id);
+                (false, slot)
+            } else {
+                let index =
+                    self.ensure_upvalue(cur, entry.binding.owner, entry.binding.id, slot)?;
+                (true, index)
+            };
+            let tdz = entry.binding.needs_tdz && entry.binding.kind.has_tdz();
+            let flags = u32::from(eval_kind(entry.binding.kind).code())
+                | (u32::from(upvalue) << 4)
+                | (u32::from(tdz) << 5)
+                | (u32::from(entry.own) << 6)
+                | (u32::from(entry.var_like) << 7)
+                | (u32::from(entry.depth) << 8);
+            if !first {
+                text.push(';');
+            }
+            first = false;
+            text.push_str(&format!("{}={encoded_slot}={flags}", entry.name));
+        }
+        let value = Value::from_string(self.heap.strings.intern_str(&text));
+        self.intern_const(value)
+    }
+
+    pub(crate) fn store_static_name(
+        &mut self,
+        atom: Atom,
+        value_reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
         match self.resolve_static(atom)? {
             Resolved::Local { reg, .. } => self.emit_mov(reg, value_reg, span),
             Resolved::WideLocal { slot, .. } => self.emit_set_wide_local(value_reg, slot, span),

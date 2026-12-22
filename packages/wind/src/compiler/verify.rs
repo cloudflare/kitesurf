@@ -233,7 +233,9 @@ fn verify_ext(
         ExtOp::Nop | ExtOp::Debugger => {}
         ExtOp::PushScope => {
             check_reg(arg0 as u8, max)?;
-            check_reg(b0, max)?;
+            if b0 != 0xFF {
+                check_reg(b0, max)?;
+            }
             if b1 != SCOPE_FROM_CLOSURE {
                 check_reg(b1, max)?;
             }
@@ -253,6 +255,14 @@ fn verify_ext(
         ExtOp::ScopeThis => check_reg(arg0 as u8, max)?,
         ExtOp::GlobalDelete => {
             check_reg(arg0 as u8, max)?;
+            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+        }
+        ExtOp::VariableScope => {
+            check_reg(arg0 as u8, max)?;
+            let source = (arg0 >> 8) as u8;
+            if source != SCOPE_FROM_CLOSURE {
+                check_reg(source, max)?;
+            }
             check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
         }
         ExtOp::Pow
@@ -359,7 +369,6 @@ fn verify_ext(
             check_index(payload >> 16, body.atoms.len(), "atom")?;
         }
         ExtOp::SuperConstruct
-        | ExtOp::CallDirectEval
         | ExtOp::DynamicImport
         | ExtOp::CallSpread
         | ExtOp::ConstructSpread => {
@@ -367,6 +376,15 @@ fn verify_ext(
             let start = b0;
             let argc = b1;
             check_window(start, u16::from(argc), max)?;
+        }
+        ExtOp::CallDirectEval => {
+            check_reg(arg0 as u8, max)?;
+            let source = (arg0 >> 8) as u8;
+            if source != SCOPE_FROM_CLOSURE {
+                check_reg(source, max)?;
+            }
+            check_window(arg0 as u8, u16::from(b0) + 2, max)?;
+            check_index(payload >> 16, body.consts.len(), "const")?;
         }
         ExtOp::CreateClass => {
             check_reg(arg0 as u8, max)?;

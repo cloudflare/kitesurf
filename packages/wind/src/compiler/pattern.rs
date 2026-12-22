@@ -607,7 +607,9 @@ impl<'a> Compiler<'a> {
         else {
             return Ok(None);
         };
-        if kind == BindingKind::Const || (needs_tdz && node.span.start < init_pos) {
+        if matches!(kind, BindingKind::Const | BindingKind::FunctionName)
+            || (needs_tdz && node.span.start < init_pos)
+        {
             return Ok(None);
         }
         Ok(Some(reg))
@@ -786,7 +788,8 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let unready = needs_tdz && kind.has_tdz() && at < init_pos;
-        if unready || kind == BindingKind::Const {
+        let immutable = kind == BindingKind::Const || kind == BindingKind::FunctionName;
+        if unready || immutable {
             // In `let x = (x = 1)`, dst is the binding that the check must still see.
             let mark = self.temp_mark();
             let tmp = self.alloc_temp(span)?;
@@ -794,8 +797,12 @@ impl<'a> Compiler<'a> {
             if unready {
                 self.emit_check_tdz(reg, span);
             }
-            if kind == BindingKind::Const {
+            if kind == BindingKind::Const
+                || (kind == BindingKind::FunctionName && self.ctx().strict)
+            {
                 self.emit_raise_type_error(span)?;
+            } else if kind == BindingKind::FunctionName {
+                self.emit_mov(dst, tmp, span);
             } else {
                 if let Some(name) = name {
                     self.emit_define_function_name(tmp, name, span)?;
@@ -828,8 +835,13 @@ impl<'a> Compiler<'a> {
                 if needs_tdz && kind.has_tdz() && at < init_pos {
                     self.emit_check_tdz(reg, span);
                 }
-                if kind == BindingKind::Const {
+                if kind == BindingKind::Const
+                    || (kind == BindingKind::FunctionName && self.ctx().strict)
+                {
                     return self.emit_raise_type_error(span);
+                }
+                if kind == BindingKind::FunctionName {
+                    return Ok(());
                 }
                 self.emit_mov(reg, value_reg, span);
             }
@@ -840,8 +852,13 @@ impl<'a> Compiler<'a> {
                 needs_tdz,
             } => {
                 self.check_wide_local_tdz(slot, kind, init_pos, needs_tdz, at, span)?;
-                if kind == BindingKind::Const {
+                if kind == BindingKind::Const
+                    || (kind == BindingKind::FunctionName && self.ctx().strict)
+                {
                     return self.emit_raise_type_error(span);
+                }
+                if kind == BindingKind::FunctionName {
+                    return Ok(());
                 }
                 self.emit_set_wide_local(value_reg, slot, span);
             }
@@ -854,8 +871,13 @@ impl<'a> Compiler<'a> {
                 if needs_tdz && kind.has_tdz() && at < init_pos {
                     self.emit_check_upval_tdz(index, span)?;
                 }
-                if kind == BindingKind::Const {
+                if kind == BindingKind::Const
+                    || (kind == BindingKind::FunctionName && self.ctx().strict)
+                {
                     return self.emit_raise_type_error(span);
+                }
+                if kind == BindingKind::FunctionName {
+                    return Ok(());
                 }
                 self.emit_abx(Opcode::SetUpval, value_reg, index, span);
             }
@@ -863,11 +885,24 @@ impl<'a> Compiler<'a> {
                 if self.global_lexical_tdz(atom, at) {
                     return self.emit_throw_reference_error(span);
                 }
-                let constant = self
-                    .lookup_binding_info(atom)
-                    .is_some_and(|binding| binding.kind == BindingKind::Const);
-                if constant {
+                let immutable = self.lookup_binding_info(atom).map_or(
+                    crate::compiler::expr::ImmutableAssign::Mutable,
+                    |binding| match binding.kind {
+                        BindingKind::Const => crate::compiler::expr::ImmutableAssign::Const,
+                        BindingKind::FunctionName => {
+                            crate::compiler::expr::ImmutableAssign::FunctionName
+                        }
+                        _ => crate::compiler::expr::ImmutableAssign::Mutable,
+                    },
+                );
+                if immutable == crate::compiler::expr::ImmutableAssign::Const
+                    || (immutable == crate::compiler::expr::ImmutableAssign::FunctionName
+                        && self.ctx().strict)
+                {
                     return self.emit_raise_type_error(span);
+                }
+                if immutable == crate::compiler::expr::ImmutableAssign::FunctionName {
+                    return Ok(());
                 }
                 let atom_idx = self.chunk_atom_idx(atom)?;
                 self.emit_ext(ExtOp::SetGlobalIc, value_reg as u16, atom_idx as u32, span);

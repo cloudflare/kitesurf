@@ -92,6 +92,22 @@ impl Compiler<'_> {
         let Some(atom) = node.name else {
             return Ok(());
         };
+        let eval_tail =
+            self.ctx().eval.eval_script == Some(false) && self.ctx().eval.eval_vars.contains(&atom);
+        if eval_tail && let Some(candidate) = self.eval_annex_b_write(atom) {
+            let mark = self.temp_mark();
+            let value_reg = match candidate.wide_slot {
+                Some(slot) => {
+                    let tmp = self.alloc_temp(span)?;
+                    self.emit_get_wide_local(tmp, slot, span);
+                    tmp
+                }
+                None => candidate.reg,
+            };
+            let result = self.store_eval_var(atom, value_reg, span);
+            self.free_temps(mark);
+            return result;
+        }
         let Some(write) = self.annex_b_outer_write(atom) else {
             return Ok(());
         };
@@ -156,7 +172,8 @@ impl Compiler<'_> {
             flat.extend(arena.stmt_items(consequent).iter().copied());
         }
         let mut decls = collect_block_lexicals(arena, &flat);
-        analyze_switch_lexicals(arena, &case_items, span.end, &mut decls);
+        let eval_atom = self.atom_eval;
+        analyze_switch_lexicals(arena, &case_items, span.end, &mut decls, eval_atom);
         let exit = if decls.is_empty() {
             None
         } else {

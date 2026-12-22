@@ -94,7 +94,7 @@ pub(crate) struct SavedContext {
     module_top_level: bool,
     mentions_arguments: bool,
     mentions_new_target: bool,
-    has_dynamic_env: bool,
+    has_direct_eval: bool,
     has_var: bool,
     inner_is_arrow: bool,
 }
@@ -113,7 +113,7 @@ pub(crate) struct Checkpoint {
     module_top_level: bool,
     mentions_arguments: bool,
     mentions_new_target: bool,
-    has_dynamic_env: bool,
+    has_direct_eval: bool,
     has_var: bool,
 }
 
@@ -133,8 +133,9 @@ pub(crate) struct Parser<'a> {
     pub(crate) labels: SmallVec<[(Atom, bool); 4]>,
     pub(crate) mentions_arguments: bool,
     pub(crate) mentions_new_target: bool,
-    pub(crate) has_dynamic_env: bool,
+    pub(crate) has_direct_eval: bool,
     pub(crate) has_var: bool,
+    pub(crate) eval_privates: Vec<Atom>,
 }
 
 /// Parses a script with the given initial strictness.
@@ -143,11 +144,12 @@ pub fn parse_script(source: &str, atoms: &mut AtomTable, strict: bool) -> Result
 }
 
 /// What direct eval source may name, taken from the code that calls it.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct EvalRules {
     pub(crate) allow_super: bool,
     pub(crate) allow_new_target: bool,
     pub(crate) class_init: bool,
+    pub(crate) privates: Vec<Atom>,
 }
 
 pub(crate) fn parse_direct_eval(
@@ -169,6 +171,7 @@ fn parse_script_inner(
     parser.ctx.allow_super = rules.allow_super;
     parser.ctx.in_function = rules.allow_new_target || rules.class_init;
     parser.ctx.class_init = rules.class_init;
+    parser.eval_privates = rules.privates;
     parser.parse_script_program()
 }
 
@@ -221,7 +224,7 @@ fn parse_function_body_inner(
         is_module: false,
         strict: parser.strict,
     };
-    pattern::validate_program(&program.arena, &program)?;
+    pattern::validate_program(&program.arena, &program, &[])?;
     Ok(program)
 }
 
@@ -270,8 +273,9 @@ impl<'a> Parser<'a> {
             labels: SmallVec::new(),
             mentions_arguments: false,
             mentions_new_target: false,
-            has_dynamic_env: false,
+            has_direct_eval: false,
             has_var: false,
+            eval_privates: Vec::new(),
         })
     }
 
@@ -285,7 +289,7 @@ impl<'a> Parser<'a> {
             is_module: false,
             strict: self.strict,
         };
-        pattern::validate_program(&program.arena, &program)?;
+        pattern::validate_program(&program.arena, &program, &self.eval_privates)?;
         Ok(program)
     }
 
@@ -299,7 +303,7 @@ impl<'a> Parser<'a> {
             is_module: true,
             strict: true,
         };
-        pattern::validate_program(&program.arena, &program)?;
+        pattern::validate_program(&program.arena, &program, &[])?;
         Ok(program)
     }
 
@@ -312,13 +316,13 @@ impl<'a> Parser<'a> {
             module_top_level: self.module_top_level,
             mentions_arguments: self.mentions_arguments,
             mentions_new_target: self.mentions_new_target,
-            has_dynamic_env: self.has_dynamic_env,
+            has_direct_eval: self.has_direct_eval,
             has_var: self.has_var,
             inner_is_arrow: enter.is_arrow,
         };
         self.mentions_arguments = false;
         self.mentions_new_target = false;
-        self.has_dynamic_env = false;
+        self.has_direct_eval = false;
         self.has_var = false;
         let outer_allow_await = self.ctx.allow_await;
         let outer_await_reserved = self.ctx.await_reserved;
@@ -382,8 +386,8 @@ impl<'a> Parser<'a> {
     pub(crate) fn restore_scope(&mut self, saved: SavedContext) {
         // Direct eval in an arrow can name `arguments` and `new.target`, which resolve outside
         // the arrow; the enclosing function must store both so the arrow can capture them.
-        let inner_mentions_arguments = self.mentions_arguments || self.has_dynamic_env;
-        let inner_mentions_new_target = self.mentions_new_target || self.has_dynamic_env;
+        let inner_mentions_arguments = self.mentions_arguments || self.has_direct_eval;
+        let inner_mentions_new_target = self.mentions_new_target || self.has_direct_eval;
         self.strict = saved.strict;
         self.ctx = saved.ctx;
         self.labels = saved.labels;
@@ -393,7 +397,7 @@ impl<'a> Parser<'a> {
             saved.mentions_arguments || (saved.inner_is_arrow && inner_mentions_arguments);
         self.mentions_new_target =
             saved.mentions_new_target || (saved.inner_is_arrow && inner_mentions_new_target);
-        self.has_dynamic_env = saved.has_dynamic_env;
+        self.has_direct_eval = saved.has_direct_eval;
         self.has_var = saved.has_var;
     }
 
@@ -411,7 +415,7 @@ impl<'a> Parser<'a> {
             module_top_level: self.module_top_level,
             mentions_arguments: self.mentions_arguments,
             mentions_new_target: self.mentions_new_target,
-            has_dynamic_env: self.has_dynamic_env,
+            has_direct_eval: self.has_direct_eval,
             has_var: self.has_var,
         }
     }
@@ -429,7 +433,7 @@ impl<'a> Parser<'a> {
         self.module_top_level = cp.module_top_level;
         self.mentions_arguments = cp.mentions_arguments;
         self.mentions_new_target = cp.mentions_new_target;
-        self.has_dynamic_env = cp.has_dynamic_env;
+        self.has_direct_eval = cp.has_direct_eval;
         self.has_var = cp.has_var;
     }
 

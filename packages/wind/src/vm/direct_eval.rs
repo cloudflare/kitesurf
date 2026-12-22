@@ -6,20 +6,19 @@
 
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ClosureData, ElementsKind, FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass};
+use crate::heap::{ClosureData, FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ChunkId, ShapeId, SymbolId, Value};
 
-use crate::vm::eval_scope::eval_scope_bindings;
+use crate::vm::eval_scope::parse_eval_scope;
 use crate::vm::frame::{CallFrame, FRAME_IS_INVOKE, FRAME_IS_STRICT};
-use crate::vm::{call, iter, property, property_cold, upvalue, CallOutcome, ExtOutcome, Vm};
+use crate::vm::{call, property, property_cold, upvalue, CallOutcome, ExtOutcome, Vm};
 
-use super::{error_outcome, read_reg, set_dest, ExtArgs};
+use super::{error_outcome, read_reg, set_dest, with_env, ExtArgs};
 
 const EVAL_LEX_SCOPE_PREFIX: &str = "\u{1}ks-eval-lex-scope|";
 const EVAL_STATE_PREFIX: &str = "\u{1}ks-eval-state|";
-const DYNAMIC_SCOPE_MARKER: &str = "\u{1}ks-dynamic-scope";
 
 #[rustfmt::skip]
 fn last_chunk(vm: &Vm) -> Option<ChunkId> { vm.frames.last().map(|f| f.chunk) }
@@ -81,69 +80,6 @@ fn scope_set(vm: &mut Vm, id: crate::value::ObjectId, atom: Atom, value: Value) 
     let Some(dict) = vm.heap.dicts.get_raw_mut(h.aux) else { return false; };
     dict.insert(atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED);
     true
-}
-#[rustfmt::skip]
-fn dynamic_scope_of(vm: &Vm, frame: CallFrame) -> Option<crate::value::ObjectId> {
-    if !frame.has_cold() { return None; }
-    let id = vm.cold_frames.get(frame.cold_idx as usize)?.dynamic_env?;
-    let h = vm.heap.header(id);
-    if h.kind != ObjectKind::Ordinary || h.shape != ShapeId::DICT { return None; }
-    let marked = vm.heap.dicts.get_raw(h.aux)?.iter()
-        .any(|e| vm.atoms.resolve(e.atom) == Some(DYNAMIC_SCOPE_MARKER) && e.value == Value::TRUE);
-    marked.then_some(id)
-}
-#[rustfmt::skip]
-fn ensure_dynamic_scope(vm: &mut Vm, frame_index: usize) -> Option<crate::value::ObjectId> {
-    let frame = *vm.frames.get(frame_index)?;
-    if let Some(id) = dynamic_scope_of(vm, frame) { return Some(id); }
-    if frame.has_cold() && let Some(id) = vm.cold_frames.get(frame.cold_idx as usize).and_then(|c| c.dynamic_env)
-        && vm.heap.header(id).kind != ObjectKind::Ordinary { return None; }
-    if frame_index + 1 != vm.frames.len() { return None; }
-    let cold_idx = call::ensure_cold_frame_for_init(vm) as usize;
-    let object = alloc_scope_object(vm)?;
-    let marker = vm.atoms.intern(DYNAMIC_SCOPE_MARKER);
-    scope_set(vm, object, marker, Value::TRUE);
-    vm.cold_frames.get_mut(cold_idx)?.dynamic_env = Some(object);
-    Some(object)
-}
-/// Allocates a caller register slot for a new sloppy direct-eval binding.
-#[rustfmt::skip]
-fn add_dynamic_binding(vm: &mut Vm, frame_index: usize, atom: Atom) -> Option<u8> {
-    let frame = *vm.frames.get(frame_index)?;
-    if let Some(scope) = dynamic_scope_of(vm, frame)
-        && let Some(slot) = scope_get(vm, scope, atom).and_then(Value::as_i32) {
-        return u8::try_from(slot).ok();
-    }
-    if frame_index + 1 != vm.frames.len() { return None; }
-    let old_max = vm.chunks.get(frame.chunk).and_then(|e| e.as_resident()).map_or(1, |b| b.max_regs);
-    if old_max >= 255 { return None; }
-    let slot = old_max.max(240);
-    let scope = ensure_dynamic_scope(vm, frame_index)?;
-    let body = vm.chunks.get_mut(frame.chunk).and_then(|e| e.as_resident_mut())?;
-    body.max_regs = slot + 1;
-    let index = frame.reg_base as usize + usize::from(slot);
-    if vm.regs.len() <= index { vm.regs.resize(index + 1, Value::UNDEFINED); } else { vm.regs[index] = Value::UNDEFINED; }
-    scope_set(vm, scope, atom, Value::from_i32(i32::from(slot)));
-    Some(slot as u8)
-}
-#[rustfmt::skip]
-fn dynamic_lookup(vm: &Vm, atom: Atom) -> Option<Value> {
-    for &frame in vm.frames.iter().rev() {
-        let Some(scope) = dynamic_scope_of(vm, frame) else { continue; };
-        let Some(slot) = scope_get(vm, scope, atom).and_then(Value::as_i32) else { continue; };
-        return Some(vm.regs.get(frame.reg_base as usize + slot as usize).copied().unwrap_or(Value::UNDEFINED));
-    }
-    None
-}
-#[rustfmt::skip]
-fn dynamic_store(vm: &mut Vm, atom: Atom, value: Value) -> bool {
-    for index in (0..vm.frames.len()).rev() {
-        let frame = vm.frames[index];
-        let Some(scope) = dynamic_scope_of(vm, frame) else { continue; };
-        let Some(slot) = scope_get(vm, scope, atom).and_then(Value::as_i32) else { continue; };
-        if let Some(reg) = vm.regs.get_mut(frame.reg_base as usize + slot as usize) { *reg = value; return true; }
-    }
-    false
 }
 #[rustfmt::skip]
 fn eval_chunks(vm: &Vm) -> Vec<ChunkId> {
@@ -211,9 +147,6 @@ pub(crate) fn lookup_global(
             return Ok(GlobalLookup::Missing);
         };
         let value = property::get_property(vm, host, namespace, prop_atom)?;
-        return Ok(GlobalLookup::Value(value));
-    }
-    if let Some(value) = dynamic_lookup(vm, atom) {
         return Ok(GlobalLookup::Value(value));
     }
     if let Some(value) = ephemeral_scope_lookup(vm, atom) {
@@ -348,7 +281,7 @@ pub(crate) fn declare_global_var(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom
 }
 #[rustfmt::skip]
 pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom, value: Value, strict: bool) -> Result<bool, JsError> {
-    if dynamic_store(vm, atom, value) || ephemeral_scope_store(vm, atom, value) { return Ok(true); }
+    if ephemeral_scope_store(vm, atom, value) { return Ok(true); }
     if is_lexical_global(vm, atom) { vm.declare_global(atom, value, true); return Ok(true); }
     let has_binding = vm.global_binding(atom).is_some();
     let Some(global) = vm.global_object else {
@@ -393,93 +326,6 @@ fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
 }
 
 #[rustfmt::skip]
-fn pat_names(arena: &crate::parser::ast::AstArena, pat: crate::parser::ast::PatId, out: &mut Vec<Atom>) {
-    use crate::parser::ast::{PatKind, PatProp};
-    if pat.is_none() { return; }
-    match &arena.pat(pat).kind {
-        PatKind::Ident(a) => out.push(*a),
-        PatKind::Array { elems } => for &item in arena.pat_items(*elems) { pat_names(arena, item, out); },
-        PatKind::Object { props } => for prop in arena.pat_props(*props) { match prop {
-            PatProp::KeyValue { value, .. } => pat_names(arena, *value, out),
-            PatProp::Shorthand { name, .. } => out.push(*name),
-            PatProp::Rest(inner) => pat_names(arena, *inner, out),
-        }},
-        PatKind::Default { pat, .. } | PatKind::Rest(pat) => pat_names(arena, *pat, out),
-    }
-}
-#[rustfmt::skip]
-fn decl_pats(arena: &crate::parser::ast::AstArena, range: crate::parser::ast::Range, out: &mut Vec<Atom>) {
-    for decl in arena.declarators(range) { pat_names(arena, decl.pat, out); }
-}
-#[rustfmt::skip]
-fn dynamic_declared_names(program: &crate::parser::ast::Program) -> Vec<Atom> {
-    use crate::parser::ast::{ForHead, ForInit, StmtId, StmtKind, VarKind};
-    fn walk(arena: &crate::parser::ast::AstArena, stmts: &[StmtId], top: bool, out: &mut Vec<Atom>) {
-        for &stmt in stmts {
-            if stmt.is_none() { continue; }
-            match &arena.stmt(stmt).kind {
-                StmtKind::VarDecl { kind: VarKind::Var, decls } => decl_pats(arena, *decls, out),
-                StmtKind::FunctionDecl { func } if top =>
-                    if let Some(atom) = arena.functions[func.0 as usize].name { out.push(atom); },
-                StmtKind::Block { body } => walk(arena, arena.stmt_items(*body), false, out),
-                StmtKind::If { consequent, alternate, .. } => walk(arena, &[*consequent, *alternate], false, out),
-                StmtKind::For { init, body, .. } => {
-                    if let ForInit::Var(VarKind::Var, decls) = init { decl_pats(arena, *decls, out); }
-                    walk(arena, &[*body], false, out);
-                }
-                StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
-                    if let ForHead::Var(VarKind::Var, decls) = left { decl_pats(arena, *decls, out); }
-                    walk(arena, &[*body], false, out);
-                }
-                StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. }
-                | StmtKind::With { body, .. } | StmtKind::Labeled { body, .. } => walk(arena, &[*body], false, out),
-                StmtKind::Switch { cases, .. } => for case in arena.cases(*cases) { walk(arena, arena.stmt_items(case.consequent), false, out); },
-                StmtKind::Try { block, handler, finalizer } => {
-                    walk(arena, &[*block, *finalizer], false, out);
-                    if let Some(c) = handler { walk(arena, &[c.body], false, out); }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(&program.arena, program.statements(), true, &mut out);
-    out
-}
-const PARAM_OLD: &str = "\u{1}ks-param-old";
-const PARAM_NEW: &str = "\u{1}ks-param-new";
-const PARAM_END: &str = "\u{1}ks-param-end";
-#[rustfmt::skip]
-fn record_param_remap(vm: &mut Vm, frame_index: usize, old_slot: u16, new_slot: u8, end: u32) {
-    let Some(scope) = ensure_dynamic_scope(vm, frame_index) else { return; };
-    for (name, value) in [(PARAM_OLD, old_slot as i32), (PARAM_NEW, new_slot as i32), (PARAM_END, end as i32)] {
-        let atom = vm.atoms.intern(name);
-        scope_set(vm, scope, atom, Value::from_i32(value));
-    }
-}
-#[rustfmt::skip]
-pub(super) fn remap_param_upvalue(vm: &mut Vm, object: crate::value::ObjectId, instr_pc: u32, child_index: usize) {
-    let Some(frame) = vm.frames.last().copied() else { return; };
-    let Some(scope) = dynamic_scope_of(vm, frame) else { return; };
-    let old_atom = vm.atoms.intern(PARAM_OLD);
-    let new_atom = vm.atoms.intern(PARAM_NEW);
-    let end_atom = vm.atoms.intern(PARAM_END);
-    let Some(old) = scope_get(vm, scope, old_atom).and_then(Value::as_i32) else { return; };
-    let Some(new) = scope_get(vm, scope, new_atom).and_then(Value::as_i32) else { return; };
-    let Some(end) = scope_get(vm, scope, end_atom).and_then(Value::as_i32) else { return; };
-    if instr_pc >= end as u32 { return; }
-    let Some(child_chunk) = vm.chunks.get(frame.chunk).and_then(|e| e.as_resident())
-        .and_then(|b| b.child_chunks.get(child_index).copied()) else { return; };
-    let descriptors = vm.chunks.get(child_chunk).and_then(|e| e.as_resident()).map(|b| b.upvalues.clone()).unwrap_or_default();
-    let new_up = upvalue::capture_upvalue(vm, frame.reg_base + new as u32);
-    let header = vm.heap.header(object);
-    if let Some(data) = vm.heap.closures.get_raw_mut(header.payload as u32) {
-        for (i, d) in descriptors.iter().enumerate() {
-            if d.is_local && d.index == old as u16 && let Some(slot) = data.upvalues.get_mut(i) { *slot = new_up; }
-        }
-    }
-}
-#[rustfmt::skip]
 fn top_function_names(program: &crate::parser::ast::Program) -> Vec<Atom> {
     use crate::parser::ast::StmtKind;
     let arena = &program.arena;
@@ -490,47 +336,12 @@ fn top_function_names(program: &crate::parser::ast::Program) -> Vec<Atom> {
     }
     out
 }
-#[rustfmt::skip]
-fn strip_conflicting_annex_b(program: &mut crate::parser::ast::Program) {
-    use crate::parser::ast::{StmtId, StmtKind, VarKind};
-    fn walk(arena: &crate::parser::ast::AstArena, stmts: &[StmtId], top: bool, lex: &[Atom], out: &mut Vec<StmtId>) {
-        for &stmt in stmts {
-            if stmt.is_none() { continue; }
-            match &arena.stmt(stmt).kind {
-                StmtKind::FunctionDecl { func } if !top =>
-                    if let Some(atom) = arena.functions[func.0 as usize].name
-                        && lex.contains(&atom) { out.push(stmt); },
-                StmtKind::Block { body } => walk(arena, arena.stmt_items(*body), false, lex, out),
-                StmtKind::If { consequent, alternate, .. } => walk(arena, &[*consequent, *alternate], false, lex, out),
-                StmtKind::For { body, .. } | StmtKind::ForIn { body, .. } | StmtKind::ForOf { body, .. }
-                | StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. }
-                | StmtKind::With { body, .. } | StmtKind::Labeled { body, .. } => walk(arena, &[*body], false, lex, out),
-                StmtKind::Switch { cases, .. } => for case in arena.cases(*cases) { walk(arena, arena.stmt_items(case.consequent), false, lex, out); },
-                StmtKind::Try { block, handler, finalizer } => {
-                    walk(arena, &[*block, *finalizer], false, lex, out);
-                    if let Some(c) = handler { walk(arena, &[c.body], false, lex, out); }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut lex = Vec::new();
-    for &stmt in program.statements() {
-        if stmt.is_none() { continue; }
-        match &program.arena.stmt(stmt).kind {
-            StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } => decl_pats(&program.arena, *decls, &mut lex),
-            StmtKind::ClassDecl { class } =>
-                if let Some(atom) = program.arena.classes[class.0 as usize].name { lex.push(atom); },
-            _ => {}
-        }
-    }
-    if lex.is_empty() { return; }
-    let mut hits = Vec::new();
-    walk(&program.arena, program.statements(), true, &lex, &mut hits);
-    for id in hits { program.arena.stmts[id.0 as usize].kind = StmtKind::Empty; }
-}
-
-fn make_eval_closure(vm: &mut Vm, chunk: ChunkId, frame_index: usize) -> Result<Value, JsError> {
+fn make_eval_closure(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    frame_index: usize,
+    source: u8,
+) -> Result<Value, JsError> {
     let frame = vm.frames[frame_index];
     let descriptors = vm
         .chunks
@@ -538,6 +349,7 @@ fn make_eval_closure(vm: &mut Vm, chunk: ChunkId, frame_index: usize) -> Result<
         .and_then(|entry| entry.as_resident())
         .map(|body| body.upvalues.clone())
         .unwrap_or_default();
+    let env = with_env::source_node(vm, frame.reg_base as usize, source).and_then(Value::as_object);
     let base = vm.enter_roots();
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
@@ -549,7 +361,7 @@ fn make_eval_closure(vm: &mut Vm, chunk: ChunkId, frame_index: usize) -> Result<
     let home = upvalue::closure_home(vm, frame.closure);
     let index = vm.heap.alloc_closure(ClosureData {
         chunk: Some(chunk),
-        env: None,
+        env,
         upvalues,
         home,
     });
@@ -569,7 +381,7 @@ pub(super) fn direct_eval(
 ) -> ExtOutcome {
     let callee = read_reg(vm, base, args.reg0());
     if !is_intrinsic_eval(vm, callee) {
-        let outcome = call::call_ic(vm, host, args.reg0(), args.b1(), instr_pc, instr_pc + 2);
+        let outcome = call::call_ic(vm, host, args.reg0(), args.b0(), instr_pc, instr_pc + 2);
         return match outcome {
             CallOutcome::Pushed => ExtOutcome::Pushed,
             CallOutcome::Value(_) => ExtOutcome::Continue,
@@ -578,7 +390,8 @@ pub(super) fn direct_eval(
         };
     }
     let window = usize::from(args.reg0());
-    let arg = if args.b1() == 0 {
+    let source_reg = (args.arg0 >> 8) as u8;
+    let arg = if args.b0() == 0 {
         Value::UNDEFINED
     } else {
         vm.regs
@@ -608,45 +421,29 @@ pub(super) fn direct_eval(
         }
     }
     let result = (|| -> Result<Value, JsError> {
-        let current_index = vm.frames.len() - 1;
-        let mut env_index = current_index;
-        while env_index > 0 && chunk_named(vm, vm.frames[env_index].chunk, "eval") {
-            env_index -= 1;
-        }
-        let env_frame = vm.frames[env_index];
-        let (arrow, script, param_end, mut bindings) = eval_scope_bindings(vm, env_frame.chunk);
+        let frame_index = vm.frames.len() - 1;
+        let eval_scope = parse_eval_scope(vm, frame.chunk, args.atom_hi16());
         let new_target = vm.atoms.intern("new.target");
+        let private_names: Vec<String> = eval_scope
+            .bindings
+            .iter()
+            .filter_map(|binding| vm.atoms.resolve(binding.atom))
+            .filter_map(|name| name.strip_prefix("\0#").map(str::to_owned))
+            .collect();
+        let privates = private_names
+            .into_iter()
+            .map(|name| vm.atoms.intern(&name))
+            .collect();
+        let class_init = args.b1() != 0;
         let rules = crate::parser::EvalRules {
             allow_super: upvalue::closure_home(vm, frame.closure).is_some(),
-            allow_new_target: bindings.iter().any(|entry| entry.0 == new_target),
-            class_init: args.b2() != 0,
+            allow_new_target: eval_scope.bindings.iter().any(|b| b.atom == new_target),
+            class_init,
+            privates,
         };
         let mut program = crate::parser::parse_direct_eval(&source, &mut vm.atoms, strict, rules)?;
-        let in_params = env_index == current_index && instr_pc < param_end;
-        let mut param_old = None;
-        if in_params && arrow {
-            if let Some(entry) = bindings
-                .iter()
-                .find(|entry| entry.0 == vm.atoms.intern("arguments") && matches!(entry.2, 0..=2))
-            {
-                param_old = Some(entry.1);
-            }
-            bindings.retain(|entry| matches!(entry.2, 3 | 4 | 6));
-        }
-        let declared = if program.strict {
-            Vec::new()
-        } else {
-            program
-                .eval_declared_names()
-                .into_iter()
-                .collect::<Vec<_>>()
-        };
-        let dynamic = if program.strict || script {
-            Vec::new()
-        } else {
-            dynamic_declared_names(&program)
-        };
-        if !program.strict && script {
+        if !program.strict && eval_scope.script {
+            let declared = program.eval_declared_names();
             for &atom in &declared {
                 if is_lexical_global(vm, atom) {
                     let name = global_name(vm, atom);
@@ -670,49 +467,24 @@ pub(super) fn direct_eval(
                     ));
                 }
             }
-        }
-        let args_atom = vm.atoms.intern("arguments");
-        let mut args_new = shadow_captured(vm, env_index, &mut bindings, args_atom, &declared);
-        if !program.strict && !script {
-            for &atom in &dynamic {
-                if bindings.iter().any(|entry| entry.0 == atom) {
-                    continue;
-                }
-                if let Some(slot) = add_dynamic_binding(vm, env_index, atom) {
-                    bindings.push((atom, u16::from(slot), 0));
-                    if atom == args_atom {
-                        args_new = Some(slot);
-                    }
-                }
-            }
-        }
-        if let Some(old_slot) = param_old
-            && let Some(new_slot) = args_new
-        {
-            record_param_remap(vm, env_index, old_slot, new_slot, param_end);
-        }
-        if !program.strict {
-            strip_conflicting_annex_b(&mut program);
-            if script {
-                for atom in top_function_names(&program) {
-                    let Some(global) = vm.global_object else {
-                        break;
-                    };
-                    let key = property::atom_key_value(vm, atom);
-                    if let Ok(Some(desc)) =
-                        property::get_own_property_desc(vm, host, Value::from_object(global), key)
-                        && desc.configurable == Some(true)
-                        && (desc.writable != Some(true) || desc.enumerable != Some(true))
-                    {
-                        let _ = property_cold::define_data_property(
-                            vm,
-                            host,
-                            global,
-                            atom,
-                            desc.value.unwrap_or(Value::UNDEFINED),
-                            PropertyFlags::DEFAULT,
-                        );
-                    }
+            for atom in top_function_names(&program) {
+                let Some(global) = vm.global_object else {
+                    break;
+                };
+                let key = property::atom_key_value(vm, atom);
+                if let Ok(Some(desc)) =
+                    property::get_own_property_desc(vm, host, Value::from_object(global), key)
+                    && desc.configurable == Some(true)
+                    && (desc.writable != Some(true) || desc.enumerable != Some(true))
+                {
+                    let _ = property_cold::define_data_property(
+                        vm,
+                        host,
+                        global,
+                        atom,
+                        desc.value.unwrap_or(Value::UNDEFINED),
+                        PropertyFlags::DEFAULT,
+                    );
                 }
             }
         }
@@ -721,17 +493,14 @@ pub(super) fn direct_eval(
                 &mut vm.heap,
                 &mut vm.atoms,
                 &mut vm.chunks,
-                &bindings,
-                in_params,
-                arrow,
-                script,
-                rules.class_init,
+                &eval_scope,
+                class_init,
             )
             .map_err(crate::parser::PError::into_inner)?;
-        let closure = make_eval_closure(vm, chunk, env_index)?;
+        let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
         let this = vm
             .regs
-            .get(env_frame.reg_base as usize)
+            .get(frame.reg_base as usize)
             .copied()
             .unwrap_or(Value::UNDEFINED);
         vm.call_value(closure, this, &[], host)
@@ -739,125 +508,10 @@ pub(super) fn direct_eval(
     match result {
         Ok(value) => {
             set_dest(vm, base + window, value);
-            upvalue::resume_rebound(vm, frame.closure, instr_pc + 2)
+            ExtOutcome::Continue
         }
         Err(error) => error_outcome(vm, instr_pc, error),
     }
-}
-
-/// A sloppy eval var shadows the binding an arrow captured, so this call's closure gets a
-/// frame slot in its place; without a free slot the var stays local to that eval instead.
-#[rustfmt::skip]
-fn shadow_captured(vm: &mut Vm, env_index: usize, bindings: &mut Vec<(Atom, u16, u8)>, atom: Atom, declared: &[Atom]) -> Option<u8> {
-    let index = bindings.iter().position(|entry| entry.0 == atom).filter(|&i| bindings[i].2 == 6)?;
-    let frame = *vm.frames.get(env_index)?;
-    let shadowed = dynamic_scope_of(vm, frame).and_then(|scope| scope_get(vm, scope, atom)).is_some();
-    if !shadowed && !declared.contains(&atom) { return None; }
-    let Some(slot) = add_dynamic_binding(vm, env_index, atom) else { bindings.remove(index); return None; };
-    if !shadowed && !upvalue::rebind_frame_upvalue(vm, env_index, bindings[index].1, slot) { bindings[index] = (atom, u16::from(slot), 0); }
-    Some(slot)
-}
-
-fn arguments_thrower(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    Err(JsError::new(
-        ErrorKind::TypeError,
-        "restricted property access on strict arguments object",
-    ))
-}
-
-fn strict_thrower(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
-    let key = vm.atoms.intern("__ks_arguments_thrower");
-    if let Some(binding) = vm.global_binding(key) {
-        return Ok(binding.value);
-    }
-    let name = vm.atoms.intern("callee");
-    let value = vm.register_native(name, arguments_thrower);
-    vm.declare_global(key, value, true);
-    Ok(value)
-}
-
-fn symbol_iterator_atom(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Atom {
-    let sym_atom = vm.atoms.intern("Symbol");
-    if let Some(binding) = vm.global_binding(sym_atom)
-        && binding.value.is_object()
-    {
-        let key = vm.atoms.intern("iterator");
-        if let Ok(value) = property::get_property(vm, host, binding.value, key)
-            && let Some(symbol) = value.as_symbol()
-        {
-            return Atom::from_symbol(symbol);
-        }
-    }
-    Atom::from_symbol(SymbolId(0))
-}
-
-pub(super) fn create_arguments_object(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    base: usize,
-    frame: CallFrame,
-) -> Result<Value, JsError> {
-    let argc = usize::from(frame.argc);
-    let start = base.saturating_add(1);
-    let end = start.saturating_add(argc).min(vm.regs.len());
-    let values: Vec<Value> = vm.regs.get(start..end).unwrap_or(&[]).to_vec();
-    let root = vm.enter_roots();
-    for &value in &values {
-        vm.root_temp(value);
-    }
-    let empty = iter::array_from_values(vm, &[]);
-    vm.root_temp(empty);
-    let iter_atom = symbol_iterator_atom(vm, host);
-    let array_iter = property::get_property(vm, host, empty, iter_atom)?;
-    vm.root_temp(array_iter);
-    let mut dict = DictObject::new();
-    let elements = if values.is_empty() {
-        None
-    } else {
-        Some(
-            vm.heap
-                .alloc_elements(ElementsKind::PackedValues(values.clone())),
-        )
-    };
-    let hidden = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
-    dict.insert(
-        vm.atoms.intern("length"),
-        hidden,
-        Value::from_i32(argc as i32),
-        Value::UNDEFINED,
-    );
-    if frame.has_flag(FRAME_IS_STRICT) {
-        let thrower = strict_thrower(vm, host)?;
-        vm.root_temp(thrower);
-        dict.insert(
-            vm.atoms.intern("callee"),
-            PropertyFlags::ACCESSOR,
-            thrower,
-            thrower,
-        );
-    } else {
-        dict.insert(
-            vm.atoms.intern("callee"),
-            hidden,
-            Value::from_object(frame.closure),
-            Value::UNDEFINED,
-        );
-    }
-    dict.insert(iter_atom, hidden, array_iter, Value::UNDEFINED);
-    let raw = vm.heap.alloc_dict(dict);
-    let mut header = ObjHeader::new(ObjectKind::Ordinary);
-    header.shape = ShapeId::DICT;
-    header.aux = raw.raw();
-    header.elements = elements;
-    header.proto = vm.intrinsics.object_proto;
-    let id = vm.rooted_alloc_object(SlabClass::Class3, header);
-    vm.exit_roots(root);
-    Ok(Value::from_object(id))
 }
 
 #[cfg(test)]

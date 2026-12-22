@@ -971,12 +971,19 @@ pub(crate) fn unwrap_paren(arena: &AstArena, mut expr: ExprId) -> ExprId {
     expr
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImmutableAssign {
+    Mutable,
+    Const,
+    FunctionName,
+}
+
 #[rustfmt::skip]
 pub(crate) enum LValue {
-    Local { reg: u8, constant: bool },
-    WideLocal { slot: u16, constant: bool },
-    Upval { index: u16, constant: bool },
-    Global { atom: Atom, constant: bool },
+    Local { reg: u8, immutable: ImmutableAssign },
+    WideLocal { slot: u16, immutable: ImmutableAssign },
+    Upval { index: u16, immutable: ImmutableAssign },
+    Global { atom: Atom, immutable: ImmutableAssign },
     Dynamic { scope: u8, atom: Atom, fallback: Box<LValue> },
     Prop { obj: u8, ic: Option<u8>, atom: Atom },
     Elem { obj: u8, key: u8 },

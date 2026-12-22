@@ -22,7 +22,7 @@ use crate::compiler::scope::{
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
-use crate::value::{ChunkId, Value};
+use crate::value::ChunkId;
 
 use class_fields::{FieldKey, InstanceField, PrivateMethodInit, StaticEntry};
 
@@ -72,12 +72,7 @@ impl<'a> Compiler<'a> {
                 | ClassElementAst::Field {
                     key: PropKey::Computed(_),
                     ..
-                } => {
-                    let atom = self.intern_hidden(class_id, "k", idx);
-                    let (reg, wide) = self.alloc_local_slot(span)?;
-                    self.bind_local_slot(atom, BindingKind::Var, reg, wide, 0, false, false)?;
-                    Some(atom)
-                }
+                } => Some(self.intern_hidden(class_id, "k", idx)),
                 _ => None,
             };
             computed_keys.push(computed);
@@ -97,18 +92,6 @@ impl<'a> Compiler<'a> {
                     func: _,
                 } if *kind != MethodKind::Constructor => {
                     let binding = self.intern_hidden(class_id, "pm", idx);
-                    let (reg, wide) = self.alloc_local_slot(span)?;
-                    match wide {
-                        Some(slot) => {
-                            let mark = self.temp_mark();
-                            let tmp = self.alloc_temp(span)?;
-                            self.emit_undefined(tmp, span);
-                            self.emit_set_wide_local(tmp, slot, span);
-                            self.free_temps(mark);
-                        }
-                        None => self.emit_undefined(reg, span),
-                    }
-                    self.bind_local_slot(binding, BindingKind::Var, reg, wide, 0, false, false)?;
                     instance_private_methods.push(PrivateMethodInit {
                         key: *atom,
                         binding,
@@ -156,6 +139,25 @@ impl<'a> Compiler<'a> {
         }
         let start_reg = self.ctx().locals_next as u8;
         let name_scope = self.push_scope_frame(start_reg);
+        for atom in computed_keys.iter().flatten().copied() {
+            let (reg, wide) = self.alloc_local_slot(span)?;
+            self.bind_local_slot(atom, BindingKind::Var, reg, wide, 0, false, false)?;
+        }
+        for init in &instance_private_methods {
+            let (reg, wide) = self.alloc_local_slot(span)?;
+            match wide {
+                Some(slot) => {
+                    let mark = self.temp_mark();
+                    let tmp = self.alloc_temp(span)?;
+                    self.emit_undefined(tmp, span);
+                    self.emit_set_wide_local(tmp, slot, span);
+                    self.free_temps(mark);
+                }
+                None => self.emit_undefined(reg, span),
+            }
+            let binding = init.binding;
+            self.bind_local_slot(binding, BindingKind::Var, reg, wide, 0, false, false)?;
+        }
         let mut class_name_reg = None;
         if let Some(atom) = class_name {
             let (reg, wide) = self.alloc_local_slot(span)?;
@@ -436,46 +438,12 @@ impl<'a> Compiler<'a> {
     }
 
     fn finish_synthetic(&mut self, span: Span) -> Result<ChunkId, JsError> {
-        self.record_synthetic_eval_scope();
         let mark = self.temp_mark();
         let dst = self.alloc_temp(span)?;
         self.emit_undefined(dst, span);
         self.emit_abx(Opcode::Return, dst, 0, span);
         self.free_temps(mark);
         self.finalize_current()
-    }
-
-    fn record_synthetic_eval_scope(&mut self) {
-        let cur = self.cur;
-        let scope = self.funcs.get(cur).map(|f| f.func_scope).unwrap_or(0);
-        let mut text = String::from("\u{1}ks-eval-scope|fn|0|");
-        let mut first = true;
-        let frame = self.funcs.get(cur).and_then(|f| f.scopes.get(scope));
-        for binding in frame.into_iter().flat_map(|f| f.bindings.iter()) {
-            if binding.global {
-                continue;
-            }
-            let Some(name) = self.atoms.resolve(binding.atom) else {
-                continue;
-            };
-            let tag = match binding.kind {
-                BindingKind::Var => 'v',
-                BindingKind::Function => 'f',
-                BindingKind::Param => 'p',
-                BindingKind::Arguments => 'a',
-                BindingKind::Catch => 'c',
-                BindingKind::Let | BindingKind::Const | BindingKind::Class => 'l',
-            };
-            if !first {
-                text.push(';');
-            }
-            first = false;
-            let slot = binding.wide_slot.map_or(u32::from(binding.reg), u32::from);
-            text.push_str(&format!("{name}={slot}={tag}"));
-        }
-        let id = self.heap.strings.intern_str(&text);
-        let value = Value::from_string(id);
-        self.ctx_mut().consts.push(value);
     }
 
     fn fail_child<T>(&mut self, parent: usize, result: Result<T, JsError>) -> Result<T, JsError> {
@@ -497,7 +465,6 @@ impl<'a> Compiler<'a> {
             let mark = self.temp_mark();
             let dst = self.alloc_temp(span)?;
             self.compile_expr_to(value, dst)?;
-            self.record_synthetic_eval_scope();
             self.emit_abx(Opcode::Return, dst, 0, span);
             self.free_temps(mark);
             self.finalize_current()
@@ -580,7 +547,8 @@ impl<'a> Compiler<'a> {
                 }
             }
             let mut lexicals = collect_block_lexicals(self.arena, &stmts);
-            analyze_lexicals(self.arena, &stmts, &mut lexicals);
+            let eval_atom = self.atom_eval;
+            analyze_lexicals(self.arena, &stmts, &mut lexicals, eval_atom);
             let mut resets: SmallVec<[(u8, Option<u16>); 4]> = SmallVec::new();
             for decl in lexicals {
                 if decl.kind == BindingKind::Function || self.local_binding(decl.atom).is_some() {
@@ -740,6 +708,18 @@ mod tests {
         assert_eq!(
             eval_fresh(source).expect("private method receiver"),
             "7,get,false,true,false,false,false"
+        );
+    }
+
+    #[test]
+    fn private_method_class_expression_as_new_callee() {
+        let source = r#"(() => {
+          var c = new (class { #read() { return 7; } get() { return this.#read(); } })();
+          return c.get();
+        })()"#;
+        assert_eq!(
+            eval_fresh(source).expect("class expression as new callee"),
+            "7"
         );
     }
 

@@ -7,11 +7,11 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ExtOp, Opcode, PrimKind};
+use crate::compiler::bytecode::{ExtOp, Opcode, PrimKind, SCOPE_FROM_CLOSURE};
 use crate::compiler::emit::Compiler;
 use crate::compiler::function::{ParamKind, ParamPlan};
 use crate::compiler::scope::{
-    Binding, BindingKind, LexDecl, LexDecls, NameList, Resolved, analyze_params, pattern_names,
+    Binding, BindingKind, LexDecl, LexDecls, NameList, analyze_params, pattern_names,
 };
 use crate::error::Span;
 use crate::parser::PError as JsError;
@@ -81,12 +81,26 @@ impl<'a> Compiler<'a> {
         Ok(Some(reg))
     }
 
-    /// Fills the registers of `arguments` and `new.target`. Arguments past the last parameter
-    /// arrive in the registers of the locals, so nothing may write to a local before this.
+    /// Allocates the hidden register that holds a sloppy function's eval variable scope node.
+    pub(super) fn bind_variable_object(
+        &mut self,
+        needed: bool,
+        span: Span,
+    ) -> Result<Option<u8>, JsError> {
+        if !needed {
+            return Ok(None);
+        }
+        Ok(Some(self.alloc_hidden_local(span)?))
+    }
+
+    /// Fills the registers of `arguments`, `new.target`, and the eval variable scope.
+    /// Arguments past the last parameter arrive in the registers of the locals, so nothing
+    /// may write to a local before this.
     pub(super) fn emit_call_objects(
         &mut self,
         arguments: Option<u8>,
         new_target: Option<u8>,
+        variable_object: Option<u8>,
         span: Span,
     ) {
         if let Some(reg) = arguments {
@@ -95,21 +109,9 @@ impl<'a> Compiler<'a> {
         if let Some(reg) = new_target {
             self.emit_ext(ExtOp::GetNewTarget, u16::from(reg), 0, span);
         }
-    }
-
-    /// Captures an enclosing `arguments` or `new.target` so direct eval in an arrow shares it;
-    /// there is no upvalue when a local binding shadows the name or it resolves as a global.
-    pub(super) fn capture_for_eval(
-        &mut self,
-        needed: bool,
-        atom: Atom,
-    ) -> Result<Option<(Atom, u16)>, JsError> {
-        if !needed || self.ctx().class_init || self.local_binding(atom).is_some() {
-            return Ok(None);
-        }
-        match self.resolve_name(atom)? {
-            Resolved::Upval { index, .. } => Ok(Some((atom, index))),
-            _ => Ok(None),
+        if let Some(reg) = variable_object {
+            let payload = 0xFFu32 | (u32::from(SCOPE_FROM_CLOSURE) << 8);
+            self.emit_ext(ExtOp::PushScope, u16::from(reg), payload, span);
         }
     }
 
@@ -147,6 +149,17 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn emit_params_prologue(
+        &mut self,
+        plans: &[ParamPlan],
+        span: Span,
+    ) -> Result<(), JsError> {
+        self.ctx_mut().eval.in_params = true;
+        let result = self.emit_params_prologue_inner(plans, span);
+        self.ctx_mut().eval.in_params = false;
+        result
+    }
+
+    fn emit_params_prologue_inner(
         &mut self,
         plans: &[ParamPlan],
         span: Span,
@@ -202,7 +215,12 @@ impl<'a> Compiler<'a> {
                 });
             }
         }
-        analyze_params(self.arena, plans.iter().map(|plan| plan.pat), &mut decls);
+        analyze_params(
+            self.arena,
+            plans.iter().map(|plan| plan.pat),
+            &mut decls,
+            self.atom_eval,
+        );
         let mut moved = SmallVec::new();
         for decl in decls.iter().filter(|decl| decl.needs_tdz) {
             let Some(binding) = self.param_binding_mut(decl.atom) else {

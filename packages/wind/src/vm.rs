@@ -11,7 +11,7 @@ pub(crate) use call_cold::is_private_atom;
 mod cold_ops;
 mod dispatch;
 mod dispatch_cold;
-mod eval_scope;
+pub(crate) mod eval_scope;
 mod exception;
 mod fast_ops;
 mod frame;

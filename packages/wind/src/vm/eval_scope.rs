@@ -8,30 +8,93 @@ use super::Vm;
 use crate::atom::Atom;
 use crate::value::ChunkId;
 
-const EVAL_SCOPE_MARKER: &str = "\u{1}ks-eval-scope|";
+pub(crate) const EVAL_SCOPE_PREFIX: &str = "\u{1}ks-eval-scope|";
 
-pub(super) fn eval_scope_bindings(
-    vm: &mut Vm,
-    chunk: ChunkId,
-) -> (bool, bool, u32, Vec<(Atom, u16, u8)>) {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EvalKind {
+    Var,
+    Let,
+    Const,
+    FunctionName,
+    Class,
+    Function,
+    Param,
+    Catch,
+    Arguments,
+}
+
+impl EvalKind {
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            Self::Var => 0,
+            Self::Let => 1,
+            Self::Const => 2,
+            Self::Class => 3,
+            Self::Function => 4,
+            Self::Param => 5,
+            Self::Catch => 6,
+            Self::Arguments => 7,
+            Self::FunctionName => 8,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => Self::Var,
+            1 => Self::Let,
+            2 => Self::Const,
+            3 => Self::Class,
+            4 => Self::Function,
+            5 => Self::Param,
+            6 => Self::Catch,
+            7 => Self::Arguments,
+            8 => Self::FunctionName,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvalBinding {
+    pub atom: Atom,
+    pub slot: u16,
+    pub kind: EvalKind,
+    pub upvalue: bool,
+    pub tdz: bool,
+    pub own: bool,
+    pub var_like: bool,
+    pub depth: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EvalScope {
+    pub script: bool,
+    pub in_params: bool,
+    pub total: u8,
+    pub bindings: Vec<EvalBinding>,
+}
+
+pub(super) fn parse_eval_scope(vm: &mut Vm, chunk: ChunkId, const_index: u16) -> EvalScope {
     let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
-        return (false, false, 0, Vec::new());
+        return EvalScope::default();
     };
-    let text = body.consts.iter().find_map(|value| {
-        let id = value.as_string()?;
-        let text = vm.heap.strings.to_rust_string_lossy(id);
-        text.starts_with(EVAL_SCOPE_MARKER).then_some(text)
-    });
-    let Some(text) = text else {
-        return (false, false, 0, Vec::new());
+    let Some(value) = body.consts.get(usize::from(const_index)).copied() else {
+        return EvalScope::default();
     };
-    let mut parts = text[EVAL_SCOPE_MARKER.len()..].split('|');
-    let kind = parts.next().unwrap_or("");
-    let arrow = kind == "arrow";
-    let script = kind == "script";
-    let param_end = parts.next().and_then(|text| text.parse().ok()).unwrap_or(0);
+    let Some(id) = value.as_string() else {
+        return EvalScope::default();
+    };
+    let text = vm.heap.strings.to_rust_string_lossy(id);
+    let Some(rest) = text.strip_prefix(EVAL_SCOPE_PREFIX) else {
+        return EvalScope::default();
+    };
+    let mut parts = rest.splitn(3, '|');
+    let header = parts.next().unwrap_or("");
+    let bytes = header.as_bytes();
+    let script = bytes.first() == Some(&b'1');
+    let in_params = bytes.get(1) == Some(&b'1');
+    let total = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
     let mut bindings = Vec::new();
-    let (regs, upvalues) = (usize::from(body.max_regs), body.upvalues.len());
     for entry in parts
         .next()
         .unwrap_or("")
@@ -39,27 +102,31 @@ pub(super) fn eval_scope_bindings(
         .filter(|entry| !entry.is_empty())
     {
         let mut fields = entry.split('=');
-        let (Some(name), Some(slot), Some(tag)) = (fields.next(), fields.next(), fields.next())
+        let (Some(name), Some(slot), Some(flags)) = (fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
-        let Ok(slot) = slot.parse::<u16>() else {
+        let (Ok(slot), Ok(flags)) = (slot.parse::<u16>(), flags.parse::<u32>()) else {
             continue;
         };
-        let limit = if tag == "u" { upvalues } else { regs };
-        if usize::from(slot) >= limit {
+        let Some(kind) = EvalKind::from_code((flags & 0xF) as u8) else {
             continue;
-        }
-        let kind = match tag {
-            "v" => 0,
-            "f" => 2,
-            "p" => 3,
-            "a" => 4,
-            "c" => 5,
-            "u" => 6,
-            _ => 1,
         };
-        bindings.push((vm.atoms.intern(name), slot, kind));
+        bindings.push(EvalBinding {
+            atom: vm.atoms.intern(name),
+            slot,
+            kind,
+            upvalue: (flags >> 4) & 1 != 0,
+            tdz: (flags >> 5) & 1 != 0,
+            own: (flags >> 6) & 1 != 0,
+            var_like: (flags >> 7) & 1 != 0,
+            depth: (flags >> 8) as u8,
+        });
     }
-    (arrow, script, param_end, bindings)
+    EvalScope {
+        script,
+        in_params,
+        total,
+        bindings,
+    }
 }

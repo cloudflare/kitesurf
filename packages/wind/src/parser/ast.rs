@@ -556,7 +556,7 @@ pub struct FunctionAst {
     pub mentions_arguments: bool,
     /// Reads `new.target` here or in an inner arrow.
     pub mentions_new_target: bool,
-    pub has_dynamic_env: bool,
+    pub has_direct_eval: bool,
     pub has_var: bool,
 }
 

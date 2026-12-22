@@ -37,10 +37,18 @@ struct LexName {
 }
 
 /// Runs all post-parse early-error validations over a parsed program.
-pub(crate) fn validate_program(arena: &AstArena, program: &Program) -> Result<(), JsError> {
+pub(crate) fn validate_program(
+    arena: &AstArena,
+    program: &Program,
+    eval_privates: &[Atom],
+) -> Result<(), JsError> {
+    let mut private_scopes = Vec::new();
+    if !eval_privates.is_empty() {
+        private_scopes.push(eval_privates.iter().copied().collect());
+    }
     let mut validator = Validator {
         arena,
-        private_scopes: Vec::new(),
+        private_scopes,
         strict: program.strict,
     };
     if program.is_module {

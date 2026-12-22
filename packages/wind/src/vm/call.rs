@@ -267,19 +267,6 @@ pub(crate) fn caller_top(vm: &Vm, frame: CallFrame) -> usize {
     let max_regs = body_of(vm, frame.chunk).map_or(1, |body| usize::from(body.max_regs));
     (frame.reg_base as usize).saturating_add(max_regs)
 }
-pub(crate) fn ensure_cold_frame_for_init(vm: &mut Vm) -> u16 {
-    let frame_index = vm.frames.len().saturating_sub(1);
-    let frame = vm.frames[frame_index];
-    if frame.has_flag(FRAME_HAS_COLD) {
-        return frame.cold_idx;
-    }
-    let index = vm.cold_frames.len() as u16;
-    vm.cold_frames.push(CallFrameCold::new());
-    let frame = &mut vm.frames[frame_index];
-    frame.flags |= FRAME_HAS_COLD;
-    frame.cold_idx = index;
-    index
-}
 pub(crate) fn pop_frame_cleanup(vm: &mut Vm, frame: CallFrame) {
     unpin_chunk(vm, frame.chunk);
     exception::pop_cold_frame(

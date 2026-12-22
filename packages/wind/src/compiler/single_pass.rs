@@ -316,6 +316,7 @@ impl<'a> SinglePass<'a> {
             name,
             flags: 0,
             param_count: 0,
+            eval: Default::default(),
             source_span: Span::default(),
             expected_slots: 0,
             ctor_samples: 0,

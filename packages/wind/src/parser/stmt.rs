@@ -586,7 +586,6 @@ impl Parser<'_> {
             ));
         }
         let start = self.expect_kw(Kw::With)?.start;
-        self.has_dynamic_env = true;
         self.expect_punct(Punct::LParen)?;
         let object = self.parse_expression()?;
         self.expect_punct(Punct::RParen)?;

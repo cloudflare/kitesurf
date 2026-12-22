@@ -249,50 +249,6 @@ pub(crate) fn resume_upvalues(vm: &mut Vm, frame_base: u32, saved: &[(u16, Upval
     }
 }
 
-/// Gives one call a copy of its closure whose upvalue `index` is the frame register `slot`,
-/// so other calls and closures created earlier keep the captured binding.
-pub(super) fn rebind_frame_upvalue(vm: &mut Vm, frame_index: usize, index: u16, slot: u8) -> bool {
-    let Some(frame) = vm.frames.get(frame_index).copied() else {
-        return false;
-    };
-    let source = vm.heap.header(frame.closure);
-    if source.kind != ObjectKind::Closure {
-        return false;
-    }
-    let Some(mut data) = vm.heap.closures.get_raw(source.payload as u32).cloned() else {
-        return false;
-    };
-    if usize::from(index) >= data.upvalues.len() {
-        return false;
-    }
-    let base = vm.enter_roots();
-    let mut header = ObjHeader::new(ObjectKind::Closure);
-    header.proto = source.proto;
-    header.flags |= crate::heap::FLAG_CALLABLE;
-    let object = vm.heap.alloc_object(SlabClass::Class2, header);
-    vm.heap.roots.push(Value::from_object(object));
-    let register = frame.reg_base.saturating_add(u32::from(slot));
-    data.upvalues[usize::from(index)] = capture_upvalue(vm, register);
-    let mut patched = vm.heap.header(object);
-    patched.payload = u64::from(vm.heap.alloc_closure(data));
-    vm.heap.set_header(object, &patched);
-    vm.frames[frame_index].closure = object;
-    vm.exit_roots(base);
-    true
-}
-
-/// The dispatcher re-pins upvalues only after a frame change, so a call whose closure eval
-/// rebound resumes at its next instruction through that reload path.
-pub(super) fn resume_rebound(vm: &mut Vm, closure: ObjectId, next_pc: u32) -> super::ExtOutcome {
-    match vm.frames.last_mut() {
-        Some(frame) if frame.closure != closure => {
-            frame.pc = next_pc;
-            super::ExtOutcome::Pushed
-        }
-        _ => super::ExtOutcome::Continue,
-    }
-}
-
 /// Creates a closure for child chunk `child_index` of the active chunk.
 pub(crate) fn create_closure(
     vm: &mut Vm,

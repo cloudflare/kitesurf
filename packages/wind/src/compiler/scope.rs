@@ -28,6 +28,8 @@ pub(crate) enum BindingKind {
     Var,
     Let,
     Const,
+    /// A named function expression's immutable inner name; sloppy writes are ignored.
+    FunctionName,
     Class,
     Function,
     Param,
@@ -39,7 +41,10 @@ impl BindingKind {
     /// Returns `true` when the binding has a temporal dead zone before init.
     #[inline]
     pub(crate) fn is_lexical(self) -> bool {
-        matches!(self, Self::Let | Self::Const | Self::Class | Self::Function)
+        matches!(
+            self,
+            Self::Let | Self::Const | Self::FunctionName | Self::Class | Self::Function
+        )
     }
 
     /// Returns `true` when a `needs_tdz` binding of this kind can be read before init.
@@ -78,6 +83,8 @@ pub(crate) struct ScopeFrame {
     pub wide_start: u16,
     /// True when this frame is a catch clause with a simple identifier parameter.
     pub simple_catch: bool,
+    /// True when the frame belongs to the function whose `var`s an eval extends.
+    pub own_vars: bool,
 }
 
 const SCOPE_INDEX_THRESHOLD: usize = 12;
@@ -91,6 +98,7 @@ impl ScopeFrame {
             start_reg,
             wide_start,
             simple_catch: false,
+            own_vars: false,
         }
     }
 
@@ -559,7 +567,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             .map(|(binding, _)| binding)
     }
 
-    fn mark_captured(&mut self, owner: usize, id: u32) {
+    pub(crate) fn mark_captured(&mut self, owner: usize, id: u32) {
         if let Some(ctx) = self.funcs.get_mut(owner) {
             for frame in ctx.scopes.iter_mut().rev() {
                 if let Some(binding) = frame.bindings.iter_mut().find(|b| b.id == id) {
@@ -570,7 +578,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         }
     }
 
-    fn ensure_upvalue(
+    pub(crate) fn ensure_upvalue(
         &mut self,
         func_idx: usize,
         owner: usize,
@@ -759,6 +767,34 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             source_reg: candidate.reg,
             source_wide: candidate.wide_slot,
         })
+    }
+
+    /// Returns the block function binding an eval's var declaration can update directly.
+    pub(crate) fn eval_annex_b_write(&self, atom: Atom) -> Option<Binding> {
+        let ctx = self.funcs.get(self.cur)?;
+        let scope_idx = ctx.scopes.len().checked_sub(1)?;
+        if scope_idx == ctx.func_scope {
+            return None;
+        }
+        let candidate = ctx.scopes[scope_idx].find(atom)?;
+        if candidate.kind != BindingKind::Function {
+            return None;
+        }
+        for (index, frame) in ctx.scopes.iter().enumerate() {
+            if index == scope_idx {
+                continue;
+            }
+            for binding in &frame.bindings {
+                if binding.atom != atom {
+                    continue;
+                }
+                match binding.kind {
+                    BindingKind::Catch if frame.simple_catch => {}
+                    _ => return None,
+                }
+            }
+        }
+        Some(candidate)
     }
 
     /// Returns the start register of a scope frame.

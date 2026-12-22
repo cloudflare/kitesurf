@@ -159,7 +159,7 @@ impl Parser<'_> {
         if let ExprKind::Identifier(atom) = self.arena.expr(callee).kind
             && self.atom_is(atom, "eval")
         {
-            self.has_dynamic_env = true;
+            self.has_direct_eval = true;
         }
         let start = self.arena.expr(callee).span.start;
         self.arena.push_expr(
