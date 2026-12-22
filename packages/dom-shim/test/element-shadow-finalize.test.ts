@@ -47,6 +47,7 @@ it("gives HTMLElement its own click, focus, and blur methods", () => {
     localName: "div",
     nodeValue: "",
   });
+  Object.defineProperty(el, "isConnected", { value: true });
   const events: string[] = [];
   el.dispatchEvent = ((event: { type: string }) => {
     events.push(event.type);
