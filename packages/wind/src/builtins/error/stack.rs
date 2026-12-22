@@ -441,7 +441,7 @@ fn header_part(
 /// One frame's name, URL, position and constructor mark, shared by stack text and call sites.
 struct FrameInfo {
     name: Option<String>,
-    url: Option<String>,
+    url: Option<std::sync::Arc<str>>,
     line: usize,
     column: usize,
     construct: bool,
