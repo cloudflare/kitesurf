@@ -100,7 +100,8 @@ fn one_shape_with_many_prototypes_stays_fast() {
 #[test]
 fn builtins_stored_as_dictionaries_stay_fast() {
     assert_fast(
-        "var list = [1, 2], gone = { a: 1, b: 2, m() { return this.b } }; delete gone.a; \
+        "var list = [1, 2], gone = { get a() { return 1 }, b: 2, m() { return this.b } }; \
+         delete gone.a; \
          const named = function () { return 1 };",
         "Math.sqrt(4); Math.PI; list.indexOf(2); gone.b; gone.m(); gone.hasOwnProperty('b'); \
          named.call(null); named.prototype",

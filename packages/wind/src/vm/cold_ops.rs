@@ -390,6 +390,13 @@ fn run_ext(
                 );
                 return error_outcome(vm, instr_pc, error);
             }
+            let known = target
+                .as_object()
+                .and_then(|id| super::keyed::has(vm, id, key));
+            if let Some(found) = known {
+                set_dest(vm, base + usize::from(args.reg0()), bool_value(found));
+                return ExtOutcome::Continue;
+            }
             let kind = target.as_object().map(|id| vm.heap.kind_of(id));
             if kind == Some(ObjectKind::Proxy)
                 && let Some(result) = super::call::enter_has(vm, target, key, instr_pc)
@@ -429,7 +436,12 @@ fn run_ext(
                 Ok(atom) => atom,
                 Err(error) => return error_outcome(vm, instr_pc, error),
             };
-            match property::delete_property(vm, host, target, atom) {
+            let deleted = if super::keyed::delete_named(vm, target, atom) {
+                Ok(true)
+            } else {
+                property::delete_property(vm, host, target, atom)
+            };
+            match deleted {
                 Ok(result) => {
                     if result && is_global_object(vm, target) {
                         clear_global_identifier(vm, atom);

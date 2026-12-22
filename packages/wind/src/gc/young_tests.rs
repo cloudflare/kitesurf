@@ -231,6 +231,18 @@ fn old_objects_keep_young_values_in_properties() {
         ("const o = { a: 1, b: 2 }; delete o.a", "o.b = $", "o.b"),
         ("const o = { a: 1, b: 2 }; delete o.a", "o.c = $", "o.c"),
         ("const o = { a: 1, b: 2 }", "delete o.a; o.b = $", "o.b"),
+        ("const o = { a: 1, b: 2 }", "o.b = $; delete o.a", "o.b"),
+        (
+            "const o = { get a() { return 1 }, b: 2 }; delete o.a",
+            "o.b = $",
+            "o.b",
+        ),
+        (
+            "const o = { get a() { return 1 }, b: 2 }; delete o.a",
+            "o['c' + 1] = $",
+            "o.c1",
+        ),
+        ("const o = {}", "o['key' + 1] = $", "o.key1"),
         (
             "const o = { a: 1 }",
             "Object.defineProperty(o, 'a', { get: ((v) => () => v)($) })",
@@ -260,6 +272,7 @@ fn old_objects_keep_young_values_in_private_members() {
         "new Proxy({}, {})",
         "{ a: 0, b: 1, c: 2, d: 3, e: 4, f: 5, g: 6, h: 7 }",
         "(() => { const o = { a: 1, b: 2 }; delete o.a; return o })()",
+        "(() => { const o = { get a() { return 1 }, b: 2 }; delete o.a; return o })()",
     ] {
         for (rounds, during) in [(0, "young"), (4, "young"), (4, "full")] {
             let script = format!(

@@ -1,0 +1,272 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Maps have to do what a list of names and values does, whatever holds them at the moment. The
+//! list is written out in the script, so it does not depend on anything that is tested here.
+
+use crate::Engine;
+use crate::value::ShapeId;
+
+fn eval(source: &str) -> String {
+    crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+const MODEL: &str = "
+    var o, names = [], values = [], bad = [], calls = 0, called = 0;
+    const inherited = { setters: [], fixed: [], plain: [] };
+    const random = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) | 0; return (seed >>> 8) % n };
+    const key = (n) => n % 4 === 0 ? 'k' + n : n % 4 === 1 ? '' + n : n % 4 === 2 ? n
+        : 'a longer name for number ' + n;
+    const proto = (kind, universe) => {
+        if (kind === 0) return Object.prototype;
+        if (kind === 1) return null;
+        const p = kind === 2 ? {} : Object.create({ up: 1 });
+        for (let n = 0; n < universe; n += 5) {
+            const name = String(key(n)), which = (n / 5) % 3;
+            if (which === 0) { inherited.setters.push(name);
+                Object.defineProperty(p, name, { get: () => 'got ' + name, set() { calls++ } }) }
+            if (which === 1) { inherited.fixed.push(name); Object.defineProperty(p, name, { value: 'fixed' }) }
+            if (which === 2) { inherited.plain.push(name); p[name] = 'plain' }
+        }
+        return p;
+    };
+    const start = (kind, universe) => { size = universe; o = Object.create(proto(kind, universe)) };
+    const from_above = (name) => inherited.setters.includes(name) ? 'got ' + name
+        : inherited.fixed.includes(name) ? 'fixed' : inherited.plain.includes(name) ? 'plain' : undefined;
+    const write = (k, v) => {
+        const at = names.indexOf(String(k)); o[k] = v;
+        if (at >= 0) values[at] = v;
+        else if (inherited.setters.includes(String(k))) called++;
+        else if (!inherited.fixed.includes(String(k))) { names.push(String(k)); values.push(v) }
+    };
+    const forget = (name) => { const at = names.indexOf(name);
+        if (at >= 0) { names.splice(at, 1); values.splice(at, 1) } };
+    const check = (what, k) => {
+        const at = names.indexOf(String(k)), value = at >= 0 ? values[at] : from_above(String(k));
+        if (o[k] !== value) bad.push(what + ' reads ' + String(k));
+        if ((k in o) !== (value !== undefined)) bad.push(what + ' has ' + String(k));
+        if (Object.hasOwn(o, k) !== (at >= 0)) bad.push(what + ' owns ' + String(k));
+        if (calls !== called) bad.push(what + ' calls ' + String(k));
+    };
+    const list = () => {
+        const index = (name) => /^(0|[1-9][0-9]*)$/.test(name);
+        const order = [...names.filter(index).sort((a, b) => a - b), ...names.filter((name) => !index(name))];
+        const looped = []; for (const k in o) if (Object.hasOwn(o, k)) looped.push(k);
+        const text = order.map((name) => JSON.stringify(name) + ':' + JSON.stringify(values[names.indexOf(name)]));
+        if (Object.keys(o).join() !== order.join()) bad.push('keys ' + Object.keys(o) + ' not ' + order);
+        if (looped.join() !== order.join()) bad.push('loop ' + looped + ' not ' + order);
+        if (JSON.stringify(o) !== '{' + text.join() + '}') bad.push('json ' + JSON.stringify(o));
+        for (const name of order) check('listing', name);
+    };
+    const step = (count) => {
+        for (let i = 0; i < count; i++) {
+            const k = key(random(size)), what = random(16);
+            if (what < 7) write(k, what < 3 ? i : what < 5 ? 'text ' + i : { i });
+            else if (what < 12) { if (!delete o[k]) bad.push('refused ' + String(k)); forget(String(k)) }
+            else if (what === 12) { delete o.k4; forget('k4') }
+            else if (what === 13) { delete o.k0; forget('k0') }
+            else if (what === 14 && names.indexOf('k8') >= 0) { o.k8 = i; values[names.indexOf('k8')] = i }
+            check('step ' + i, k);
+        }
+        list(); return bad.slice(0, 3).join(' | ');
+    };";
+
+#[test]
+fn random_operations_do_what_a_list_does() {
+    let zeal = cfg!(feature = "gc_zeal");
+    let (rounds, steps) = if zeal { (3, 15) } else { (12, 80) };
+    for universe in [6, 20, 60, 200] {
+        for kind in 0..4 {
+            let mut engine = Engine::new().expect("engine");
+            let seed = universe * 31 + kind;
+            let setup = format!("var seed = {seed}, size; {MODEL} start({kind}, {universe}); ''");
+            engine.eval_script(&setup).expect("setup");
+            for round in 0..rounds {
+                let result = engine.eval_script(&format!("step({steps})")).expect("step");
+                assert_eq!(result, "", "{universe} names, prototype {kind}, {round}");
+                let vm = &mut engine.realm_mut().vm;
+                if round % 3 == 2 {
+                    vm.collect_garbage(&mut crate::DefaultHost);
+                } else {
+                    vm.collect_young(&mut crate::DefaultHost);
+                }
+            }
+        }
+    }
+}
+
+/// `Reflect` does not come through here, so it tells what a computed access has to find on
+/// objects of every other kind.
+#[test]
+fn unusual_objects_and_keys_agree_with_reflection() {
+    let source = "const bad = [], log = [], symbol = Symbol('s');
+        class Hidden { #a = 1; b = 2; static is(o) { return #a in o } get c() { return 3 } }
+        const slim = new Hidden(); for (let i = 0; i < 40; i++) slim['x' + i] = i; delete slim.x3;
+        const makers = {
+            array: () => [1, , 3], named: () => Object.assign([1, 2], { b: 3, '-1': 4 }), empty: () => [],
+            fixed: () => Object.freeze({ b: 1, 1: 2 }), sealed: () => Object.seal({ b: 1, 1: 2 }),
+            closed: () => Object.preventExtensions({ b: 1 }), accessor: () => ({ get b() { return 5 }, set b(v) { log.push(v) } }),
+            child: () => Object.create([7, 8]), lower: () => Object.create(Object.freeze({ b: 1, 1: 2 })),
+            hidden: () => new Hidden(), slim: () => slim, call: () => (function () { return arguments })(1, 2),
+            text: () => new String('abc'), bytes: () => new Uint8Array([4, 5]), method: () => function b(a, c) {},
+            proxy: () => new Proxy({ b: 1, 1: 2 }, {}), above: () => Object.create(new Proxy({ b: 1 }, {})),
+            bound: () => (() => 1).bind(), regexp: () => /b/g, elements: () => ({ 1: 'one', b: 2, 70000: 3 }) };
+        const keys = ['b', 'c', 'length', 'name', 'prototype', 'lastIndex', '__proto__', 'toString', '0', '1', '01', '-1',
+            '1.5', '70000', '4294967295', '4294967294', 0, 1, 2, -1, 1.5, 70000, 4294967294, 4294967295, symbol, '', null,
+            undefined, true, 'xbx'.slice(1, 2), { toString: () => 'b' }];
+        const attempt = (f) => { try { const v = f(); return typeof v + String(v) } catch (e) { return e.name } };
+        const all = (o) => Reflect.ownKeys(o).map((k) => { const d = Reflect.getOwnPropertyDescriptor(o, k);
+            return String(k) + typeof d.value + String(d.value) + d.writable + d.enumerable + d.configurable }).join();
+        const same = (what, a, b) => { if (a !== b) bad.push(what + ': ' + a + ' not ' + b) };
+        for (const [name, make] of Object.entries(makers)) for (const k of keys) {
+            const what = name + ' ' + attempt(() => String(k)), one = make(), two = make();
+            same('read ' + what, attempt(() => one[k]), attempt(() => Reflect.get(two, k)));
+            same('has ' + what, attempt(() => k in one), attempt(() => Reflect.has(two, k)));
+            same('write ' + what, attempt(() => { one[k] = 9; return 1 }), attempt(() => { Reflect.set(two, k, 9); return 1 }));
+            if (k !== '__proto__') same('wrote ' + what, all(one), all(two));
+            same('delete ' + what, attempt(() => delete one[k]), attempt(() => Reflect.deleteProperty(two, k)));
+            same('deleted ' + what, all(one), all(two));
+        }
+        same('brand', Hidden.is(slim), true);
+        bad.slice(0, 5).join(' | ')";
+    assert_eq!(eval(source), "");
+}
+
+#[test]
+fn refusals_are_errors_in_strict_code_only() {
+    let body = "const seen = [], attempt = (f) => { try { seen.push(f()) } catch (e) { seen.push(e.name) } };
+        const fixed = Object.freeze({ k1: 1 }), child = Object.create(fixed), k = 'k' + 1;
+        const own = Object.defineProperty({}, 'k1', { value: 1 });
+        const map = Object.defineProperty({}, 'k1', { value: 1 }); for (let i = 2; i < 40; i++) map['k' + i] = i;
+        for (const o of [fixed, own, map]) { attempt(() => delete o[k]); attempt(() => delete o.k1) }
+        for (const o of [fixed, own, map, child]) attempt(() => { o[k] = 2; return o[k] });
+        return seen.join()";
+    let loose = eval(&format!("(function () {{ {body} }})()"));
+    assert_eq!(loose, "false,false,false,false,false,false,1,1,1,1");
+    let strict = eval(&format!("(function () {{ 'use strict'; {body} }})()"));
+    assert_eq!(strict, ["TypeError"; 10].join(","));
+}
+
+/// Nothing here is cached, so a prototype can change at any time. The first assignments have
+/// already found out that nothing above the map is in the way.
+#[test]
+fn a_prototype_that_changes_later_is_noticed() {
+    let source = "const seen = [], m = {}, key = (n) => 'late' + n;
+        for (let i = 0; i < 30; i++) m[key(i)] = i;
+        Object.defineProperty(Object.prototype, 'late50', { set(v) { seen.push(v) }, configurable: true });
+        Object.prototype.late51 = 'above'; Object.prototype[1234] = 'number';
+        m[key(50)] = 'set'; seen.push(Object.hasOwn(m, 'late50'), m[key(51)], key(51) in m, m[1234], 1234 in m);
+        delete Object.prototype.late50; delete Object.prototype.late51; delete Object.prototype[1234];
+        m[key(50)] = 'own'; seen.push(m.late50, m[key(51)], key(51) in m, m[1234]);
+        Object.setPrototypeOf(m, new Proxy({}, { get: (t, k) => 'proxy ' + String(k), has: () => true }));
+        seen.push(m[key(60)], key(60) in m, m[key(1)]); seen.join()";
+    let expected = "set,false,above,true,number,true,own,,false,,proxy late60,true,1";
+    assert_eq!(eval(source), expected);
+}
+
+/// The loop writes to an object that has only elements itself, and a new index can still belong to
+/// a prototype.
+#[test]
+fn a_new_index_asks_the_prototypes() {
+    let source = "const seen = [], log = [], below = (p) => { const o = Object.create(p); o[2] = 'own'; return o };
+        const proto = Object.defineProperties({}, { 30: { get: () => 'got', set(v) { log.push(v) } }, 31: { value: 'fixed' } });
+        const trap = new Proxy({}, { set(t, k, v, r) { log.push(k); return Reflect.set(t, k, v, r) } });
+        for (const p of [proto, trap, {}]) { const o = below(p);
+            for (const i of [30, 31, 2, 3]) { o[i] = i; o[i] = i + 1 }
+            seen.push(Object.keys(o).join('+') + ':' + o[30] + o[31] + o[2] + o[3]) }
+        const text = new String('ab'); text[5] = 1; text[0] = 'x'; seen.push(text[0] + text[5]);
+        seen.join() + '|' + log.join()";
+    let expected = "2+3:gotfixed34,2+3+30+31:313234,2+3+30+31:313234,a1|30,31,2,30,31,3";
+    assert_eq!(eval(source), expected);
+}
+
+#[test]
+fn a_missing_key_leaves_no_name_behind() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "const small = { a: 1 }, map = {}, list = [1], ids = { 5: 1 };
+        for (let i = 0; i < 40; i++) map['key' + i] = i;
+        function ask(from) { let found = 0;
+            for (let i = from; i < from + 50; i++) for (const o of [small, map, list, ids]) {
+                if (o['absent' + i] !== undefined) found++; if ('absent' + i in o) found++;
+                if (o[i] !== undefined || o['' + i] !== undefined || i in o) found++;
+                if (o !== list && !(delete o['absent' + i] && delete o[i])) found++;
+            } return found }
+        ask(1000)";
+    assert_eq!(engine.eval_script(setup).expect("setup"), "0");
+    assert_eq!(engine.eval_script("ask(3000)").expect("ask"), "0");
+    let before = engine.realm().vm.atoms.live_len();
+    assert_eq!(engine.eval_script("ask(5000)").expect("ask"), "0");
+    assert_eq!(engine.realm().vm.atoms.live_len(), before);
+}
+
+fn has_shape(engine: &mut Engine, expression: &str) -> bool {
+    let source = format!("globalThis.probe = {expression}; 0");
+    engine.eval_script(&source).expect(&source);
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.atoms.intern("probe");
+    let value = vm.global_binding(atom).expect("probe").value;
+    vm.heap.shape_of(value.as_object().expect("object")) != ShapeId::DICT
+}
+
+#[test]
+fn an_object_keeps_a_shape_when_it_loses_a_name() {
+    let mut engine = Engine::new().expect("engine");
+    for (body, keeps) in [
+        ("delete o.a", true),
+        ("delete o.b; o.b = 1; delete o.b", true),
+        ("delete o.a; delete o.b; delete o.c", true),
+        ("delete o['c' + '']", true),
+        // The first two names have led to these shapes before.
+        ("delete o['a' + '']", true),
+        (
+            "for (let i = 0; i < 20; i++) o['m' + i] = i; delete o['m' + 3]",
+            false,
+        ),
+        ("o.x1 = 1; o.x2 = 1; delete o['x' + 1]", false),
+    ] {
+        let source = format!("(() => {{ const o = {{ a: 1, b: 2, c: 3 }}; {body}; return o }})()");
+        assert_eq!(has_shape(&mut engine, &source), keeps, "{body}");
+    }
+    let source = "(() => { class P { #hidden = 5; constructor() { this.a = 1; this.b = 2; this.c = 3 }
+            read() { return [this.#hidden, this.a, this.b, this.c].join() } }
+        const seen = [];
+        for (let i = 0; i < 4; i++) { const p = new P(); delete p.a; seen.push(p.read());
+            p.d = 4; p.a = 6; seen.push(p.read(), Object.keys(p).join('')); delete p.d; seen.push(p.read()) }
+        return [...new Set(seen)].join('|') })()";
+    assert_eq!(eval(source), "5,,2,3|5,6,2,3|bcda");
+}
+
+/// Shapes are never freed. A page that gives every request an id of its own must not get one for
+/// each of them, whether it deletes the ids again or uses a new object each time.
+#[test]
+fn keys_that_never_repeat_do_not_pile_up_shapes() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "const pending = {}; let next = 0;
+        function requests(n) { for (let i = 0; i < n; i++) { const id = 'request' + next++;
+            pending[id] = i; if (i % 3) delete pending[id]; else delete pending['request' + (next - 10)];
+            const one = {}; one['only' + next] = 1; one['also' + next] = 2; delete one['only' + next];
+        } return Object.keys(pending).length < 12 }
+        requests(300)";
+    assert_eq!(engine.eval_script(setup).expect("setup"), "true");
+    let before = engine.realm().vm.heap.shapes.len();
+    assert_eq!(engine.eval_script("requests(3000)").expect("more"), "true");
+    let added = engine.realm().vm.heap.shapes.len() - before;
+    assert!(added < 50, "{added} shapes");
+}
+
+#[test]
+fn properties_outside_the_cell_move_up_when_one_is_deleted() {
+    let source = "const bad = [];
+        for (let size = 1; size <= 24; size++) for (let gone = 0; gone < size; gone++) {
+            const o = {}, left = [];
+            for (let i = 0; i < size; i++) { o['p' + i] = { i }; if (i !== gone) left.push('p' + i) }
+            eval('delete o.p' + gone);
+            const same = left.every((name) => o[name].i === Number(name.slice(1)));
+            if (!same || Object.keys(o).join() !== left.join()) bad.push([size, gone]);
+            o.last = 'end';
+            if (o.last !== 'end' || Object.keys(o).length !== size) bad.push(['last', size, gone]);
+        }
+        bad.join(' ')";
+    assert_eq!(eval(source), "");
+}

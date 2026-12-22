@@ -7,9 +7,8 @@ use crate::compiler::bytecode::{BinaryConstOp, ChunkBody, ExtOp, InlineCache, Op
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ElementsId, ShapeId, Value};
-use super::fast_ops::{append_array_element, overwrite_array_element};
+use super::fast_ops::{append_array_element, overwrite_array_element, set_lone_element};
 use super::dispatch::{bool_value, cell_base};
-use super::property::{is_integer_indexed, typed_numeric_index_valid};
 use super::frame::CallFrame;
 use super::ops::strict_eq_value;
 use super::{ops, OpResult, Vm};
@@ -212,55 +211,7 @@ pub(super) fn fast_set_elem(
     {
         return None;
     }
-    let mut proto = vm.heap.header(id).proto;
-    while let Some(next) = proto {
-        if is_integer_indexed(vm, next)
-            && !typed_numeric_index_valid(vm, &mut crate::DefaultHost, next, f64::from(index))
-        {
-            return None;
-        }
-        proto = vm.heap.header(next).proto;
-    }
-    let elements = ElementsId::from_raw(elements_raw)?;
-    let Some(mut kind) = vm.heap.elements.get_mut(elements) else {
-        return Some(false);
-    };
-    let position = index as usize;
-    if let ElementsKind::PackedF64(data) = &mut *kind
-        && value.is_number()
-        && position <= data.len()
-    {
-        let number = value.as_f64().unwrap_or(f64::NAN);
-        if position == data.len() {
-            data.push(number);
-        } else {
-            data[position] = number;
-        }
-        Some(true)
-    } else if let ElementsKind::PackedI32(data) = &mut *kind
-        && value.is_i32()
-        && position <= data.len()
-    {
-        let int = value.as_i32_unchecked();
-        if position == data.len() {
-            data.push(int);
-        } else {
-            data[position] = int;
-        }
-        Some(true)
-    } else if let ElementsKind::PackedValues(data) = &mut *kind
-        && position <= data.len()
-    {
-        if position == data.len() {
-            data.push(value);
-        } else {
-            data[position] = value;
-        }
-        Some(true)
-    } else {
-        kind.set(index, value);
-        Some(true)
-    }
+    set_lone_element(vm, id, ElementsId::from_raw(elements_raw)?, index, value)
 }
 #[inline(always)]
 fn typed_get_fast(pin: &Pin, vm: &Vm, payload: u32, index: u32) -> Option<Value> {
