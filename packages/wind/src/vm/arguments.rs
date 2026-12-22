@@ -18,7 +18,7 @@ use crate::vm::{upvalue, Vm};
 
 /// Payload bit 0 of `CreateArguments` requests a mapped object.
 pub(crate) const MAPPED_REQUEST: u32 = 1;
-/// Set for a function with defaults, patterns or a rest parameter: `callee` throws as in strict code.
+/// Set for a function with defaults, patterns or a rest parameter. Its `callee` throws.
 pub(crate) const RESTRICTED_CALLEE: u32 = 1 << 31;
 
 fn data(vm: &Vm, id: ObjectId) -> Option<&ArgumentsData> {

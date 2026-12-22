@@ -477,7 +477,7 @@ fn construct_with_target(
         )),
     }
 }
-/// Reading `prototype` can revoke a Proxy, and the default prototype then has no realm to come from.
+/// Reading `prototype` can revoke a Proxy. The default prototype then has no realm to come from.
 fn check_function_realm(vm: &Vm, mut function: Value) -> Result<(), JsError> {
     while let Some(id) = function.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Proxy
