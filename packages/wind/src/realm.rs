@@ -93,6 +93,10 @@ pub struct Intrinsics {
     pub array_iterator: IteratorIds,
     pub map_iterator: IteratorIds,
     pub set_iterator: IteratorIds,
+    pub generator: IteratorIds,
+    /// `Iterator.prototype[Symbol.iterator]`, which only returns its receiver. Generators and
+    /// all other built-in iterators inherit it.
+    pub iterator_self: Option<ObjectId>,
     pub error_ctor: Option<ObjectId>,
     pub error_stack_getter: Option<ObjectId>,
     pub error_stack_setter: Option<ObjectId>,

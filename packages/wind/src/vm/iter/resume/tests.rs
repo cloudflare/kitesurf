@@ -1,0 +1,463 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use crate::counters::{Event, total};
+use crate::{DefaultHost, Engine, eval_fresh};
+
+fn check(cases: &[(&str, &str)]) {
+    for (source, expected) in cases {
+        let actual = eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(actual, *expected, "{source}");
+    }
+}
+
+/// All ways to take the values of a generator. The last two call `next` from native code, so
+/// they leave the interpreter loop for all steps or for every other one.
+const WAYS: &str = "
+    const ways = [
+        (g) => [...g()],
+        (g) => { const l = []; for (const v of g()) l.push(v); return l },
+        (g) => { const l = [], it = g(); for (let r; !(r = it.next()).done;) l.push(r.value); return l },
+        (g) => Array.from(g()),
+        (g) => { const s = []; new Map(Array.from(g(), (v, i) => [i, v])).forEach((v) => s.push(v)); return s },
+        (g) => { const l = [], it = g(); for (let r; !(r = Reflect.apply(it.next, it, [])).done;) l.push(r.value); return l },
+        (g) => { const l = [], it = g(); for (let r; !(r = l.length % 2 ? it.next() : Reflect.apply(it.next, it, [])).done;) l.push(r.value); return l },
+    ];
+    const show = (way) => { try { return way(g).map(String).join('|') } catch (e) { return 'threw ' + (e.name ?? e) } };
+";
+
+fn check_all_ways(cases: &[(&str, &str)]) {
+    for (setup, expected) in cases {
+        let source = format!(
+            "(() => {{ {WAYS} {setup}; const all = ways.map(show);
+             return all.every((text) => text === all[0]) ? all[0] : all.join(' # ') }})()"
+        );
+        let actual = eval_fresh(&source).unwrap_or_else(|error| panic!("{setup}: {error}"));
+        assert_eq!(actual, *expected, "{setup}");
+    }
+}
+
+/// How many nested loops and objects `f` needs for a hundred more steps. What it needs once
+/// is in both runs, so it does not count.
+fn cost_of_hundred(setup: &str) -> [u64; 2] {
+    let mut engine = Engine::new().expect("engine");
+    engine.eval_script(setup).expect(setup);
+    let mut run = |steps: u32| {
+        let loops = total(Event::NestedRun);
+        let objects = engine.realm().vm.heap.alloc_count();
+        engine.eval_script(&format!("f({steps})")).expect(setup);
+        let objects = engine.realm().vm.heap.alloc_count() - objects;
+        [u64::from(total(Event::NestedRun) - loops), objects]
+    };
+    run(10);
+    let [short, long] = [run(10), run(110)];
+    [long[0] - short[0], long[1] - short[1]]
+}
+
+#[test]
+fn steps_need_neither_a_nested_loop_nor_an_object() {
+    const COUNT: &str = "function* count(n) { for (let i = 0; i < n; i++) yield i }";
+    for (body, cost) in [
+        (
+            "let s = 0; for (const v of count(n)) s += v; return s",
+            [0, 0],
+        ),
+        ("return [...count(n)].length", [0, 0]),
+        ("return Math.max(...count(n))", [0, 0]),
+        (
+            "function* outer() { yield* count(n) } let s = 0; for (const v of outer()) s += v; return s",
+            [0, 0],
+        ),
+        (
+            "function* outer() { yield* count(n); yield* count(3) } return [...outer(), ...outer()].length",
+            [0, 0],
+        ),
+        (
+            "const l = Array(n).fill(1); function* outer() { yield* l } let s = 0; for (const v of outer()) s += v; return s",
+            [0, 0],
+        ),
+        (
+            "function* doubled() { for (const v of count(n)) yield v * 2 } let s = 0; for (const v of doubled()) s += v; return s",
+            [0, 0],
+        ),
+        (
+            "const it = count(n); let s = 0; for (let r; !(r = it.next()).done;) s += r.value; return s",
+            [0, 100],
+        ),
+        ("return Array.from(count(n)).length", [100, 0]),
+        ("return new Set(count(n)).size", [100, 0]),
+        ("for (let i = 0; i < n; i++) count(i); return 0", [0, 100]),
+    ] {
+        let setup = format!("{COUNT} function f(n) {{ {body} }}");
+        assert_eq!(cost_of_hundred(&setup), cost, "{body}");
+    }
+}
+
+#[test]
+fn the_buffers_of_a_generator_last_for_all_its_steps() {
+    for source in [
+        "function* g() { for (let i = 0;; i++) yield i }",
+        "function* g() { let n = 0; const get = () => n; while (true) { yield get; n++ } }",
+        "function* h() { for (let i = 0;; i++) yield i } function* g() { yield* h() }",
+        "function* g() { yield 1; yield 2; while (true) yield Math.max.apply(null, Array(60).fill(1)) }",
+    ] {
+        let mut engine = Engine::new().expect("engine");
+        let setup = format!("{source} var it = g(); it.next(); it.next(); 0");
+        engine.eval_script(&setup).expect(source);
+        let before = engine.realm().vm.heap.generators.buffer_bytes();
+        let steps = "for (let i = 0; i < 100; i++) it.next(); 0";
+        engine.eval_script(steps).expect(source);
+        let after = engine.realm().vm.heap.generators.buffer_bytes();
+        assert_eq!(after, before, "{source}");
+    }
+}
+
+#[test]
+fn every_way_to_take_the_values_gives_the_same() {
+    check_all_ways(&[
+        ("const g = function* () {}", ""),
+        ("const g = function* () { yield 1; yield; return 3 }", "1|undefined"),
+        (
+            "const g = function* () { let a = 0, b = 1; while (a < 50) { yield a; [a, b] = [b, a + b] } }",
+            "0|1|1|2|3|5|8|13|21|34",
+        ),
+        (
+            "function* range(n) { for (let i = 0; i < n; i++) yield i }
+             function* map(it, f) { for (const v of it) yield f(v) }
+             function* filter(it, f) { for (const v of it) if (f(v)) yield v }
+             const g = () => map(filter(range(10), (v) => v % 2), (v) => v * v)",
+            "1|9|25|49|81",
+        ),
+        (
+            "function* walk(t) { if (t) { yield* walk(t.l); yield t.v; yield* walk(t.r) } }
+             const node = (v, l, r) => ({ v, l, r });
+             const g = () => walk(node(4, node(2, node(1), node(3)), node(6, node(5), node(7))))",
+            "1|2|3|4|5|6|7",
+        ),
+        (
+            "const g = function* () { const r = yield* [1, 2]; yield r; yield* 'ab'; yield* new Set([3]);
+                 yield* new Map([[4, 5]]); yield* []; yield* [, 6]; yield* [7].values() }",
+            "1|2|undefined|a|b|3|4,5|undefined|6|7",
+        ),
+        (
+            "function* inner() { yield 1; return 2 } const g = function* () { yield yield* inner() }",
+            "1|2",
+        ),
+        (
+            "const g = function* () { let n = 0; const bump = () => ++n;
+                 yield* (function* () { yield bump(); yield bump() })(); yield n }",
+            "1|2|2",
+        ),
+        (
+            "const g = () => { const l = []; for (const f of (function* () { for (let i = 0; i < 3; i++) yield () => i })()) l.push(f);
+                 return l.map((f) => f()).values() }",
+            "0|1|2",
+        ),
+        (
+            "const g = function* () { for (let i = 0; i < 2; i++) try { yield i } finally { yield 'f' } }",
+            "0|f|1|f",
+        ),
+        (
+            "class A { constructor() { this.k = 2 } *[Symbol.iterator]() { yield this.k; yield* this.more(1, 2) }
+                 *more(a, b = a + 1, ...rest) { yield arguments.length; yield a + b + rest.length } }
+             const g = () => new A()[Symbol.iterator]()",
+            "2|2|3",
+        ),
+        (
+            "const h = function* (a, ...rest) { yield a; yield arguments[2]; yield rest.length; yield typeof this; yield this === globalThis };
+             const g = () => h(1, 2, 3)",
+            "1|3|2|object|true",
+        ),
+    ]);
+}
+
+#[test]
+fn errors_reach_whoever_waits_for_the_value() {
+    check_all_ways(&[
+        ("const g = function* () { yield 1; throw 'x' }", "threw x"),
+        ("const g = function* () { null.x }", "threw TypeError"),
+        (
+            "function* inner() { yield 1; throw 'x' }
+             const g = function* () { try { yield* inner() } catch (e) { yield 'caught ' + e } yield 2 }",
+            "1|caught x|2",
+        ),
+        (
+            "function* inner() { yield 1; throw 'x' } function* middle() { try { yield* inner() } finally { yield 'm' } }
+             const g = function* () { yield* middle() }",
+            "threw x",
+        ),
+        ("const g = function* () { yield* 5 }", "threw TypeError"),
+        ("const g = function* () { try { yield* null } catch (e) { yield e.name } }", "TypeError"),
+        (
+            "const list = Object.defineProperty([1, 2, 3], 1, { get() { throw 'get' } });
+             const g = function* () { try { yield* list } catch (e) { yield e } }",
+            "1|get",
+        ),
+        (
+            "let it; const h = function* () { try { it.next() } catch (e) { yield e.name } try { for (const v of it) {} } catch (e) { yield e.name }
+                 try { [...it] } catch (e) { yield e.name } try { yield* it } catch (e) { yield e.name } }; const g = () => it = h()",
+            "TypeError|TypeError|TypeError|TypeError",
+        ),
+    ]);
+    check(&[
+        (
+            "const log = []; const make = () => { const it = (function* () { yield 1; throw 'boom' })();
+                 it.return = () => { log.push('return'); return {} }; return it };
+             try { for (const v of make()) log.push(v) } catch (e) { log.push(e) }
+             try { const [a, b, c] = make() } catch (e) { log.push(e) }
+             try { [...make()] } catch (e) { log.push(e) }
+             for (const v of make()) { log.push(v); break }
+             log.join()",
+            "1,boom,boom,boom,1,return",
+        ),
+        (
+            "const bad = (function* () { throw 'bad' })(), log = [];
+             try { bad.next() } catch (e) { log.push(e) } log.push(bad.next().done, [...bad].length); log.join()",
+            "bad,true,0",
+        ),
+    ]);
+}
+
+#[test]
+fn next_return_and_throw_work_in_every_state() {
+    const SHOW: &str = "const show = (f) => { try { const r = f(); return r.value + ':' + r.done } catch (e) { return 'threw ' + (e.name ?? e) } };";
+    for (body, expected) in [
+        (
+            "const log = []; const it = (function* () { log.push(yield 1); log.push(yield 2); return 3 })();
+             return [it.next('x'), it.next('y'), it.next('z'), it.next(), it.return(5), it.next()].map((r) => show(() => r)).concat(log).join()",
+            "1:false,2:false,3:true,undefined:true,5:true,undefined:true,y,z",
+        ),
+        (
+            "const g = function* () { try { yield 1 } catch (e) { yield 'c' + e } finally { yield 'f' } return 'r' }; const a = g(), b = g(), c = g(), d = g();
+             return [show(() => a.throw(1)), show(() => a.next()), show(() => b.next()), show(() => b.throw(2)), show(() => b.next()), show(() => b.next()), show(() => b.next()),
+                 show(() => c.next()), show(() => c.return(7)), show(() => c.next()), show(() => c.next()), show(() => d.return(8)), show(() => d.next())].join()",
+            "threw 1,undefined:true,1:false,c2:false,f:false,r:true,undefined:true,\
+             1:false,f:false,7:true,undefined:true,8:true,undefined:true",
+        ),
+        (
+            "const log = [], inner = function* () { try { yield 1 } catch (e) { log.push('c' + e); yield 2 } finally { log.push('f') } };
+             const outer = function* () { try { yield* inner() } finally { log.push('o') } }; const a = outer(), b = outer();
+             log.push(a.next().value, a.throw('x').value, a.next().done); log.push(b.next().value, b.return(9).value, b.next().done); return log.join()",
+            "cx,f,o,1,2,true,f,o,1,9,true",
+        ),
+        (
+            "const inner = function* () { const got = yield 'a'; return 'r' + got }, it = (function* () { yield yield* inner() })();
+             return [show(() => it.next(4)), show(() => it.next(5)), show(() => it.next())].join()",
+            "a:false,r5:false,undefined:true",
+        ),
+        (
+            "const it = (function* () { yield yield 1 })(); it.next(); return [show(() => it.next(...[5])), show(() => it.next.call(it))].join()",
+            "5:false,undefined:true",
+        ),
+        (
+            "const next = (function* () {})().next; return [show(() => next.call({})), show(() => next.call(undefined)), show(() => next.call([].values()))].join()",
+            "threw TypeError,threw TypeError,threw TypeError",
+        ),
+        (
+            "const next = (function* () {})().next, fresh = (async function* () {})(), ended = (async function* () {})(); ended.return();
+             const all = [fresh, ended].flatMap((it) => { it.next = next; it[Symbol.iterator] = function () { return this };
+                 return [show(() => next.call(it)), show(() => [...it]), show(() => Array.from(it)), show(() => { for (const v of it) return {} })] });
+             return all.length + [...new Set(all)].join()",
+            "8threw TypeError",
+        ),
+        (
+            "const next = (function* () {})().next, all = [], ended = [];
+             for (let i = 0; i < 30; i++) { const g = (function* () {})(); g.next(); ended.push(g);
+                 const m = new Map; m.next = next; m[Symbol.iterator] = function () { return this };
+                 all.push(show(() => [...m]), show(() => Array.from(m))) }
+             return [...new Set(all)].join()",
+            "threw TypeError",
+        ),
+        (
+            "const r = (function* () { yield 1 })().next(); return JSON.stringify(r) + (Object.getPrototypeOf(r) === Object.prototype)",
+            r#"{"value":1,"done":false}true"#,
+        ),
+        (
+            "const it = (function* () { try { yield* [1, 2] } catch (e) { yield e.name } })(); const other = (function* () { yield* [1, 2] })(); other.next();
+             return [show(() => it.next()), show(() => it.throw('x')), show(() => it.next()), show(() => other.return(4)), show(() => other.next())].join()",
+            "1:false,TypeError:false,undefined:true,4:true,undefined:true",
+        ),
+        (
+            "const log = [], proto = Object.getPrototypeOf([].values()), it = (function* () { yield* [1, 2, 3] })();
+             proto.return = function (v) { log.push('r' + v + [...this].join()); return { value: 'own', done: true } };
+             it.next(); log.push(it.return(4).value); delete proto.return; return log.join('|')",
+            "r42,3|own",
+        ),
+    ] {
+        let source = format!("(() => {{ {SHOW} {body} }})()");
+        check(&[(&source, expected)]);
+    }
+}
+
+#[test]
+fn leaving_a_loop_early_closes_the_generator() {
+    check(&[(
+        "const log = []; function* g() { try { yield 1; yield 2 } finally { log.push('closed') } }
+         for (const v of g()) { log.push(v); break }
+         const [a] = g(); log.push(a);
+         log.push((() => { for (const v of g()) return v })());
+         try { for (const v of g()) throw 'x' } catch (e) { log.push(e) }
+         outer: for (const i of [0]) for (const v of g()) continue outer;
+         for (const v of g()) log.push(v);
+         log.join()",
+        "1,closed,closed,1,closed,1,closed,x,closed,1,2,closed",
+    )]);
+}
+
+/// A result object of the page is read by `yield*` and again by whoever gets it, and all of
+/// that can be seen. So these steps must be left to the general path as a whole.
+#[test]
+fn iterators_of_the_page_are_called_and_read_as_before() {
+    const LOG: &str = "const log = [], result = (done, value) => ({ get done() { log.push('d'); return done }, get value() { log.push('v'); return value } });
+        const inner = { [Symbol.iterator]() { log.push('i'); let k = 0; return { next(...a) { log.push('n' + a.join() + a.length); return result(k > 0, k++) } } } };
+        function* g() { return yield* inner }";
+    let expected = "i n1 d d v 0 n1 d v";
+    check(&[
+        (
+            &format!("{LOG} for (const v of g()) log.push(v); log.join(' ')"),
+            expected,
+        ),
+        (
+            &format!("{LOG} log.push(...[...g()].map(() => 'e')); log.join(' ')"),
+            "i n1 d d v n1 d v e",
+        ),
+        (
+            &format!("{LOG} const it = g(); log.push(it.next(7).value, it.next(8).value); log.join(' ')"),
+            "i n1 d v n81 d v 0 1",
+        ),
+        (
+            "let outer; const inner = { [Symbol.iterator]() { return this }, next() {
+                 try { outer.next() } catch (e) { return { value: e.name, done: false } } return { done: true } } };
+             outer = (function* () { yield* inner })(); [outer.next().value, outer.next().value].join()",
+            "TypeError,TypeError",
+        ),
+    ]);
+}
+
+#[test]
+fn replaced_methods_are_called() {
+    check(&[
+        (
+            "const proto = Object.getPrototypeOf(function* () {}).prototype, original = proto.next; function* g() { yield 1; yield 2 }
+             const own = g(); own.next = function () { const r = original.call(this); if (!r.done) r.value *= 10; return r };
+             const out = [[...own].join(), [...g()].join()];
+             proto.next = function () { const r = original.call(this); if (!r.done) r.value += 5; return r };
+             let sum = 0; for (const v of g()) sum += v; const [first] = g(); out.push([...g()].join(), sum, first, [...(function* () { yield* g() })()].join());
+             proto.next = original; out.push([...g()].join()); out.join('|')",
+            "10,20|1,2|6,7|13|6|11,12|1,2",
+        ),
+        (
+            "function* g() { yield 1; yield 2; yield 3 } const it = g(); let sum = 0;
+             for (const v of it) { it.next = () => { throw 1 }; sum += v } sum",
+            "6",
+        ),
+        (
+            "function* g() { yield 1 } const it = g(); it[Symbol.iterator] = () => [7].values(); let sum = 0; for (const v of it) sum += v;
+             g.prototype.next = () => ({ done: true }); [sum, [...it].join(), [...g()].length].join()",
+            "7,7,0",
+        ),
+        (
+            "function* g() {} g.prototype = {}; const a = typeof g().next; g.prototype = null; const b = g();
+             [a, typeof b.next, Object.getPrototypeOf(b) === Object.getPrototypeOf(g).prototype].join()",
+            "undefined,function,true",
+        ),
+    ]);
+}
+
+#[test]
+fn closures_share_variables_with_a_suspended_generator() {
+    check(&[
+        (
+            "function* g() { let n = 0; const get = () => n, set = (v) => { n = v }; while (n < 100) { yield [get, set]; n++ } }
+             const it = g(), [get, set] = it.next().value; set(5); const a = get(); it.next(); const b = get(); set(50); it.next(); [a, b, get()].join()",
+            "5,6,51",
+        ),
+        (
+            "function* g() { let x; const get = () => x; x = yield get; yield x; x = yield 0; yield get() }
+             const it = g(), get = it.next().value; [it.next(1).value, get(), it.next().value, it.next(2).value, get()].join()",
+            "1,1,0,2,2",
+        ),
+        (
+            "let read; function* inner() { yield 1; yield 2 } function* outer() { let n = 0; read = () => n++; yield* inner(); yield n }
+             const it = outer(); it.next(); read(); it.next(); read(); [it.next().value, read()].join()",
+            "2,2",
+        ),
+    ]);
+}
+
+#[test]
+fn suspended_generators_survive_collections_and_are_freed_later() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "function* g(o) { const get = () => o.v; yield get; const own = { v: o.v + 1 }; yield* [own, { v: 5 }]; yield own.v + get() }
+        var it = g({ v: 1 }); it.next(); 0";
+    engine.eval_script(setup).expect("setup");
+    for (source, expected) in [
+        ("it.next().value.v", "2"),
+        ("it.next().value.v", "5"),
+        ("it.next().value", "3"),
+        ("it.next().done", "true"),
+    ] {
+        engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+        assert_eq!(engine.eval_script(source).expect(source), expected);
+    }
+    let mut live = |source: &str| {
+        engine.eval_script(source).expect(source);
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_garbage(&mut DefaultHost);
+        assert_eq!(vm.heap.miscounted(), []);
+        vm.heap.generators.live_len()
+    };
+    let before = live("0");
+    let loops = "for (let i = 0; i < 50; i++) { const it = g({ v: i }); it.next(); if (i % 2) it.next() } 0";
+    assert_eq!(live(loops), before);
+}
+
+#[test]
+fn parameters_with_code_are_prepared_once() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "function* g(from = 0, to = from + 3, { step = 1 } = {}) { for (let i = from; i < to; i += step) yield i }
+        function f(n) { let s = ''; for (let i = 0; i < n; i++) s = [...g(), ...g(5), ...g(1, 9, { step: 4 })].join(); return s }";
+    engine.eval_script(setup).expect("setup");
+    let mut chunks = |source: &str, expected: &str| {
+        let before = engine.realm().vm.chunks.len();
+        assert_eq!(engine.eval_script(source).expect(source), expected);
+        engine.realm().vm.chunks.len() - before
+    };
+    let values = "0,1,2,5,6,7,1,5";
+    chunks("f(1)", values);
+    assert_eq!(chunks("f(5)", values), chunks("5", "5"));
+}
+
+#[test]
+fn endless_generators_run_out_of_steps() {
+    for source in [
+        "for (const v of (function* () { while (true) yield 1 })()) {}",
+        "[...(function* () { while (true) yield 1 })()]",
+        "[...(function* () { yield* (function* () { while (true) yield 1 })() })()]",
+    ] {
+        let mut engine = Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(10_000);
+        let error = engine.eval_script(source).expect_err(source);
+        assert!(error.message.contains("iteration loops"), "{error}");
+        let vm = &mut engine.realm_mut().vm;
+        assert_eq!((vm.frames.len(), vm.handle_stack.len()), (0, 0), "{source}");
+        vm.reset_fuel(u64::MAX);
+        let again = engine.eval_script("[...(function* () { yield 1; yield 2 })()].join()");
+        assert_eq!(again.expect("again"), "1,2");
+    }
+}
+
+#[test]
+fn async_code_uses_generators_as_before() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "var out = []; function* g() { yield Promise.resolve(1); yield 2; return 3 }
+        async function* h() { yield* g(); const r = yield* (async function* () { yield 4; return 5 })(); yield r }
+        const tick = async (n) => { await null; return n * 2 }; function* ticks() { for (let i = 4; i < 7; i++) yield tick(i) }
+        async function run() { for (const v of g()) out.push(await v); for await (const v of g()) out.push(v);
+            for await (const v of h()) out.push(v); for (const p of ticks()) out.push(await p); try { for (const v of g()) { await null; throw 'x' } } catch (e) { out.push(e) } }
+        run().then(() => out.push('end')); 0";
+    engine.eval_script(setup).expect("setup");
+    let result = engine.eval_script("out.join()").expect("result");
+    assert_eq!(result, "1,2,1,2,1,2,4,5,8,10,12,x,end");
+}

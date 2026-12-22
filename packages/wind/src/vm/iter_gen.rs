@@ -12,14 +12,13 @@ use super::*;
 use crate::builtins::array_ops::kind_from_values;
 use crate::error::{ErrorKind, JsError};
 use crate::compiler::bytecode::{
-    ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, decode_a, decode_bx, decode_c, decode_op,
-    decode_sbx, decode_sjx, encode_abx,
+    ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, Prologue, decode_a, decode_bx, decode_c,
+    decode_op, decode_sbx, decode_sjx, encode_abx,
 };
 use crate::error::Span;
 use crate::shape::PropertyFlags;
 
 pub(super) const PROLOGUE_CHUNK_FLAG: u16 = 1 << 15;
-const PROLOGUE_CACHE_GLOBAL: &str = "__ksGeneratorPrologueCache";
 
 pub(crate) fn collect_window_values(vm: &Vm, base: usize, start: u8, count: u8) -> Vec<Value> {
     let mut values = Vec::with_capacity(usize::from(count));
@@ -81,7 +80,13 @@ fn flatten_iterator(
 ) -> Result<(), JsError> {
     vm.root_temp(iterator);
     vm.root_temp(next);
+    let generator = resume::original(vm, iterator, next);
     loop {
+        if let Some(generator) = generator
+            && resume::collect(vm, host, generator, out)?
+        {
+            return Ok(());
+        }
         let item = match builtin::advance_builtin(vm, host, iterator, next)? {
             Some(item) => item,
             None => {
@@ -358,8 +363,19 @@ fn is_implicit_return(body: &ChunkBody, pc: usize) -> bool {
         && decode_op(body.code[pc + 1]) == Opcode::Return
 }
 
+/// What the first call of a generator function found out about the code for its parameters.
+/// `None` means that the code of the function is not in memory.
+pub(super) fn prologue_of(vm: &mut Vm, chunk: ChunkId) -> Option<Prologue> {
+    let entry = vm.chunks.get_mut(chunk)?;
+    if entry.prologue.is_none() {
+        let end = prologue_end_pc(entry.as_resident()?) as u32;
+        entry.prologue = Some(Prologue { end, chunk: None });
+    }
+    entry.prologue
+}
+
 /// Finds the pc of the first generator body instruction after its parameter prologue.
-pub(super) fn prologue_end_pc(body: &ChunkBody) -> usize {
+fn prologue_end_pc(body: &ChunkBody) -> usize {
     let func_span = body.source_span;
     if func_span == Span::default() {
         return 0;
@@ -444,53 +460,24 @@ fn build_prologue_chunk(
     Ok(id)
 }
 
-fn chunk_id_from_value(value: Value) -> Option<ChunkId> {
-    let raw = u32::try_from(value.as_i32()?).ok()?;
-    core::num::NonZeroU32::new(raw).map(ChunkId::new)
-}
-
-/// Returns a cached chunk that executes only the generator parameter prologue.
-pub(super) fn cached_prologue_chunk(
+/// Returns the chunk that executes only the generator parameter prologue. It exists once per
+/// function, because calls would otherwise fill the memory with copies.
+pub(super) fn prologue_chunk(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
     original: ChunkId,
-    prefix_end: usize,
+    prologue: Prologue,
 ) -> Result<ChunkId, JsError> {
-    let key = i32::try_from(original.0.get())
-        .map_err(|_| JsError::new(ErrorKind::InternalError, "generator chunk id out of range"))?;
-    let atom = vm.atoms.intern(PROLOGUE_CACHE_GLOBAL);
-    let base = vm.enter_roots();
-    let cache = match vm.global_binding(atom).map(|binding| binding.value) {
-        Some(value) if value.is_object() => value,
-        _ => {
-            let created = array_from_values(vm, &[]);
-            vm.root_temp(created);
-            vm.declare_global(atom, created, true);
-            created
-        }
-    };
-    vm.root_temp(cache);
-    let outcome = (|| -> Result<ChunkId, JsError> {
-        let existing = property::get_element(vm, host, cache, Value::from_i32(key))?;
-        if let Some(id) = chunk_id_from_value(existing) {
-            return Ok(id);
-        }
-        let built = build_prologue_chunk(vm, original, prefix_end)?;
-        let built_key = i32::try_from(built.0.get()).map_err(|_| {
-            JsError::new(ErrorKind::InternalError, "prologue chunk id out of range")
-        })?;
-        property::set_element(
-            vm,
-            host,
-            cache,
-            Value::from_i32(key),
-            Value::from_i32(built_key),
-            false,
-        )?;
-        Ok(built)
-    })();
-    vm.exit_roots(base);
-    outcome
+    if let Some(chunk) = prologue.chunk {
+        return Ok(chunk);
+    }
+    let built = build_prologue_chunk(vm, original, prologue.end as usize)?;
+    if let Some(entry) = vm.chunks.get_mut(original) {
+        entry.prologue = Some(Prologue {
+            chunk: Some(built),
+            ..prologue
+        });
+    }
+    Ok(built)
 }
 
 /// Runs a generator parameter prologue to its marker yield or completion.
