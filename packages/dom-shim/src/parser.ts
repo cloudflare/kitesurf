@@ -7,9 +7,12 @@
 import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import { dom, liveDocument, pageUrl, opts } from "./state.js";
 import {
+  adoptedWrappers,
+  liveAdoptedWrapper,
   parsedHandle,
   parsedHandleExactNames,
   parsedHandleXml,
+  parsedNodeCache,
   registerFinalizationHeld,
   registerParsedHandle,
   weakMapLookup,
@@ -67,8 +70,6 @@ function DomHandleCtor(html: string, baseUrl: string): DomHandle {
   return new (dom.constructor as typeof DomHandle)(html, baseUrl);
 }
 
-const parsedNodeCache = new WeakMap<object, Map<number, ParsedElement>>();
-
 // The handle of a wrapper this module created, read from the private registry
 // rather than from the page-visible object.
 function requireParsedHandle(node: object): DomHandle {
@@ -91,6 +92,15 @@ function parsedNodeFor(
   id: number,
   ownerDoc: ParsedOwnerDocumentValue | undefined,
 ): ParsedElement {
+  // An adopted wrapper reaches other page nodes through its own members. The sweep has to know the
+  // wrappers they return, or it would free a tree that a script still holds one of.
+  if (handle === dom) {
+    const adopted = liveAdoptedWrapper(id);
+    if (adopted) return adopted;
+    const made = new ParsedElement(handle, id, ownerDoc);
+    adoptedWrappers.set(id, made);
+    return made;
+  }
   let inner = weakMapLookup(parsedNodeCache, handle);
   if (inner) {
     const cached = inner.get(id);
@@ -1492,7 +1502,6 @@ export {
   ParsedElement,
   ParsedFragment,
   ParsedDocument,
-  parsedNodeCache,
   getOrCreateParsedNode,
   makeParseErrorDocument,
 };

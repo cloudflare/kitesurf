@@ -19,7 +19,7 @@ import type {
   NodeListCls,
 } from "./collections.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
-import type { ParsedDocument } from "./parser.js";
+import type { ParsedDocument, ParsedElement } from "./parser.js";
 
 export interface InputControlState {
   valueDirty: boolean;
@@ -35,23 +35,42 @@ export const cache = new Map<number, NodeBase>();
 
 export const weakWrappers = new Map<number, WeakRef<NodeBase>>();
 
-export function liveWrapper(nodeId: number): NodeBase | undefined {
-  const strong = cache.get(nodeId);
+// The parser's wrappers of page nodes: adopted ones, and those their members return. nodeFor can
+// replace an adopted one in `cache`, so only this map tells the sweep that a script may hold it.
+export const adoptedWrappers = new Map<number, ParsedElement>();
+
+export const weakAdoptedWrappers = new Map<number, WeakRef<ParsedElement>>();
+
+function heldOrWeak<T extends object>(
+  held: Map<number, T>,
+  weak: Map<number, WeakRef<T>>,
+  nodeId: number,
+): T | undefined {
+  const strong = held.get(nodeId);
   if (strong) return strong;
-  const ref = weakWrappers.get(nodeId);
+  const ref = weak.get(nodeId);
   if (!ref) return undefined;
   const w = ref.deref();
-  if (w === undefined) weakWrappers.delete(nodeId);
+  if (w === undefined) weak.delete(nodeId);
   return w;
 }
 
+export function liveWrapper(nodeId: number): NodeBase | undefined {
+  return heldOrWeak(cache, weakWrappers, nodeId);
+}
+
+export function liveAdoptedWrapper(nodeId: number): ParsedElement | undefined {
+  return heldOrWeak(adoptedWrappers, weakAdoptedWrappers, nodeId);
+}
+
 export function hasLiveWrapper(nodeId: number): boolean {
-  return liveWrapper(nodeId) !== undefined;
+  return liveWrapper(nodeId) !== undefined || liveAdoptedWrapper(nodeId) !== undefined;
 }
 
 export function forgetNodeIds(ids: Iterable<number>): void {
   for (const id of ids) {
     weakWrappers.delete(id);
+    weakAdoptedWrappers.delete(id);
     formState.delete(id);
     inputState.delete(id);
     optionSelected.delete(id);
@@ -73,8 +92,6 @@ export function forgetNodeIds(ids: Iterable<number>): void {
     activationListenerIds.delete(id);
   }
 }
-
-export const adoptedWrapperIds = new Set<number>();
 
 // Nodes that took a listener for an event a click fires; a superset, since removing one does not
 // update it. `activationListenerNodeIds` re-checks each id against the live listener registry.
@@ -228,6 +245,10 @@ export const postMutationHooks: Array<(hint?: MutationHint) => void> = [];
 
 export const moPendingObservers = new Set<MutationObserverImpl>();
 
+// The wrappers of each parsed document's nodes, by handle. Nodes of the page's own handle are in
+// `adoptedWrappers` instead, since that handle never dies.
+export const parsedNodeCache = new WeakMap<object, Map<number, ParsedElement>>();
+
 export const parsedHandleXml = new WeakSet<object>();
 // XML handles whose elements carry their namespace and prefix (core's XmlDocument), where the
 // other XML handles hold HTML-parsed elements whose namespace the shim infers from xmlns.
@@ -335,7 +356,8 @@ export function setLocalScroll(x: number, y: number): void {
 export function resetRegistries(): void {
   cache.clear();
   weakWrappers.clear();
-  adoptedWrapperIds.clear();
+  adoptedWrappers.clear();
+  weakAdoptedWrappers.clear();
   formState.clear();
   inputState.clear();
   optionSelected.clear();

@@ -42,6 +42,7 @@ import {
   sheetCache,
   hasLiveWrapper,
   nodeOwnerDoc,
+  registerFinalizationHeld,
   type NodeOwnerDocument,
 } from "./registries.js";
 import { getInternalState, getInternals } from "./internal-state.js";
@@ -3861,6 +3862,17 @@ class StyleSheetCls implements Idl.StyleSheet {
   }
 }
 
+type SheetMirrors = Map<number, WeakRef<Element>>;
+
+// A sheet outlives the components that adopt it. Holding a mirror would keep the removed tree
+// around it, so a sheet only knows the mirrors that something else keeps.
+const mirrorFinalizer =
+  typeof FinalizationRegistry !== "undefined"
+    ? new FinalizationRegistry(({ mirrors, id }: { mirrors: SheetMirrors; id: number }) => {
+        mirrors.delete(id);
+      })
+    : null;
+
 // Constructed sheets have no owner; adoption mirrors them into hidden
 // `<style>` elements. `replace()` drops `@import`. The mirror's `media`
 // attribute carries the sheet's MediaList so the cascade gates it, and
@@ -3870,7 +3882,7 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
     super(STYLE_SHEET_TOKEN);
     const rules = makeRuleList([]);
     const ruleTexts: string[] = [];
-    const mirrors = new Set<Element>();
+    const mirrors: SheetMirrors = new Map();
     const fields: StyleSheetFields = {
       ownerNode: null,
       href: null,
@@ -3897,7 +3909,9 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
     const syncMirrors = () => {
       const text = mirrorText();
       const mediaText = fields.media.mediaText;
-      for (const styleEl of mirrors) {
+      for (const mirror of mirrors.values()) {
+        const styleEl = mirror.deref();
+        if (!styleEl) continue;
         try {
           styleEl.textContent = text;
           if (mediaText) styleEl.setAttribute("media", mediaText);
@@ -3968,7 +3982,9 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
         return Promise.resolve(this);
       },
       attachMirror(styleEl) {
-        mirrors.add(styleEl);
+        const id = styleEl._id;
+        mirrors.set(id, new WeakRef(styleEl));
+        if (mirrorFinalizer) registerFinalizationHeld(mirrorFinalizer, styleEl, { mirrors, id });
         // Push the current rules now so the cascade sees them on the next paint,
         // gated by the sheet's media list.
         try {
@@ -3979,7 +3995,7 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
         } catch {}
       },
       detachMirror(styleEl) {
-        mirrors.delete(styleEl);
+        mirrors.delete(styleEl._id);
       },
       disabledChanged: rerender,
     };
