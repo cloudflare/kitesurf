@@ -91,6 +91,9 @@ impl Document {
         {
             return Some("disabled container changes descendant state");
         }
+        if local == &local_name!("cellpadding") && self.is_html_tag(node, "table") {
+            return Some("cells take their padding from the table");
+        }
         if self.is_html_tag(node, "select")
             && (local == &local_name!("multiple")
                 || local == &local_name!("disabled")
