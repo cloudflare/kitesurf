@@ -123,7 +123,7 @@ import {
   registerTransientObservers,
   moveObservers,
 } from "./mutations/observer.js";
-import { addListener, removeListener } from "./events/dispatch.js";
+import { addListener, noteAdoptedListeners, removeListener } from "./events/dispatch.js";
 import { dispatchOnKey } from "./events/dispatch.js";
 import { maybeScheduleSlotchange } from "./events/slotchange.js";
 import { ksInternals } from "./internals.js";
@@ -630,6 +630,7 @@ function becomeLiveWrapper(wrapper: object, id: number): void {
   for (const key of PARSER_FIELDS) Reflect.deleteProperty(wrapper, key);
   Object.setPrototypeOf(wrapper, Object.getPrototypeOf(live));
   Object.assign(wrapper, live);
+  noteAdoptedListeners(wrapper, id);
   cache.set(id, wrapper as NodeBase);
 }
 
@@ -1189,12 +1190,17 @@ function settleTemplateContent(parent: NodeBase): void {
   if (templateContentFragment.has(parent._id) || !isTemplateElement(parent._id)) return;
   ensureTemplateContent(parent._id);
 }
+// On the prototypes of parsed nodes, whose ids another page node can have, so they are their own
+// keys. A node that moves into the page gets another prototype, and its id counts again.
+export const KEYED_BY_OBJECT: unique symbol = Symbol("keyedByObject");
+
 function eventTargetKey(target: KsEventTarget): number | KsEventTarget {
   const id = target._id;
-  return typeof id === "number" ? id : target;
+  return typeof id === "number" && !target[KEYED_BY_OBJECT] ? id : target;
 }
 class KsEventTarget implements Idl.EventTarget {
   declare _id?: number;
+  declare readonly [KEYED_BY_OBJECT]?: true;
   addEventListener(
     type: string,
     listener: Idl.EventListener | null,
