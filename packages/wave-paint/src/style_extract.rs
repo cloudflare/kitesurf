@@ -115,6 +115,20 @@ pub fn current_color(cv: &ComputedValues) -> AbsoluteColor {
     cv.get_inherited_text().color
 }
 
+/// Resolved `column-rule` stroke: width in px and color, or `None` when hidden/none/zero.
+pub fn extract_column_rule(cv: &ComputedValues) -> Option<(f32, Rgba8)> {
+    let column = cv.get_column();
+    if column.column_rule_style.none_or_hidden() {
+        return None;
+    }
+    let width = column.column_rule_width.0.to_f32_px();
+    if width <= 0.0 || !width.is_finite() {
+        return None;
+    }
+    let current = current_color(cv);
+    Some((width, resolve_color(&column.column_rule_color, &current)))
+}
+
 /// The element whose computed style `node` takes: itself, or a text node's flat-tree parent.
 /// Slotted text inherits from its slot, not from the light-tree parent it is written in.
 pub fn resolve_element_node(doc: &Document, node: NodeId) -> Option<NodeId> {

@@ -9,6 +9,7 @@ pub mod flex;
 pub mod fragmentation;
 pub mod grid;
 pub mod inline;
+pub mod multicol;
 mod probe;
 pub mod replaced_oof;
 mod split_inline;

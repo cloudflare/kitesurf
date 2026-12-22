@@ -54,6 +54,14 @@ pub struct DetailedGridInfo {
     pub row_sizes: Vec<f32>,
     pub row_gutter: f32,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColumnInfo {
+    pub count: u32,
+    pub used_columns: u32,
+    pub width: f32,
+    pub gap: f32,
+    pub content_height: f32,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum LineItem {
     TextRun {
@@ -112,6 +120,7 @@ pub enum FragmentPayload {
     },
     Sticky(u32),
     Grid(u32),
+    Columns(u32),
 }
 pub const NO_RARE: u32 = u32::MAX;
 const FLAG_STACKING_CONTEXT: u32 = 1 << 0;
@@ -134,6 +143,7 @@ const PAYLOAD_LINE_RANGE: u32 = 1;
 const PAYLOAD_EVICTED_INLINE: u32 = 2;
 const PAYLOAD_STICKY: u32 = 3;
 const PAYLOAD_GRID: u32 = 4;
+const PAYLOAD_COLUMNS: u32 = 5;
 
 /// Bits describing context-dependent state found anywhere in a fragment subtree.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -369,6 +379,7 @@ impl Fragment {
             },
             PAYLOAD_STICKY => FragmentPayload::Sticky(self.payload_a),
             PAYLOAD_GRID => FragmentPayload::Grid(self.payload_a),
+            PAYLOAD_COLUMNS => FragmentPayload::Columns(self.payload_a),
             _ => FragmentPayload::None,
         }
     }
@@ -396,6 +407,10 @@ impl Fragment {
             FragmentPayload::Grid(index) => {
                 self.payload_a = index;
                 PAYLOAD_GRID
+            }
+            FragmentPayload::Columns(index) => {
+                self.payload_a = index;
+                PAYLOAD_COLUMNS
             }
         };
         self.flags |= kind << PAYLOAD_SHIFT;
@@ -641,11 +656,13 @@ pub struct FragmentTree {
     shaped_glyphs: Vec<FragmentGlyph>,
     sticky_constraints: Vec<StickyConstraint>,
     grid_infos: Vec<DetailedGridInfo>,
+    column_infos: Vec<ColumnInfo>,
     transforms: FxHashMap<FragmentId, FragmentTransform>,
     root: Option<FragmentId>,
     node_first_fragment: FxHashMap<NodeId, FragmentId>,
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
     inline_node_fragment: FxHashMap<NodeId, FragmentId>,
+    inline_node_extra: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
     inline_node_log: Vec<NodeId>,
     /// Fragments of floated first letters, by the text node they start. The rest of that text
     /// has its own fragment in `inline_node_fragment`, which holds one per node.
@@ -906,6 +923,20 @@ impl FragmentTree {
         self.inline_node_log.push(node);
     }
 
+    pub fn register_inline_node_extra(&mut self, node: NodeId, fragment: FragmentId) {
+        let Some(&first) = self.inline_node_fragment.get(&node) else {
+            self.register_inline_node(node, fragment);
+            return;
+        };
+        if first == fragment {
+            return;
+        }
+        let list = self.inline_node_extra.entry(node).or_default();
+        if !list.contains(&fragment) {
+            list.push(fragment);
+        }
+    }
+
     pub fn register_letter_node(&mut self, node: NodeId, fragment: FragmentId) {
         self.letter_fragments.insert(node, fragment);
         self.inline_node_log.push(node);
@@ -926,9 +957,11 @@ impl FragmentTree {
         let single = self.inline_node_fragment.get(&node);
         let single = single.filter(|_| parts.is_empty()).into_iter();
         let is_line = |id: &&FragmentId| self.split_block_node(**id).is_none();
+        let extra = self.inline_node_extra.get(&node).into_iter().flatten();
         letter
             .chain(single)
             .chain(parts.iter().filter(is_line))
+            .chain(extra)
             .copied()
     }
 
@@ -1012,6 +1045,7 @@ impl FragmentTree {
             glyphs: self.shaped_glyphs.len(),
             sticky: self.sticky_constraints.len(),
             grid: self.grid_infos.len(),
+            columns: self.column_infos.len(),
             inline_log: self.inline_node_log.len(),
         }
     }
@@ -1034,6 +1068,11 @@ impl FragmentTree {
         self.shaped_glyphs.truncate(mark.glyphs);
         self.sticky_constraints.truncate(mark.sticky);
         self.grid_infos.truncate(mark.grid);
+        self.column_infos.truncate(mark.columns);
+        self.inline_node_extra.retain(|_, list| {
+            list.retain(|id| self.fragments.get(id.index()).is_some());
+            !list.is_empty()
+        });
         // Only a node registered since the mark can point at a freed fragment. A flex container
         // probes each absolute child, so a scan of the whole map here is one per child.
         for node in self.inline_node_log.drain(mark.inline_log..) {
@@ -1061,7 +1100,22 @@ impl FragmentTree {
     ) -> Option<(FragmentId, Vec<(FragmentId, FragmentId)>)> {
         let mut mapping = Vec::new();
         let root = self.copy_node_from(src, src_id, &mut mapping)?;
+        self.copy_inline_extra_mappings(src, &mapping);
         Some((root, mapping))
+    }
+
+    fn copy_inline_extra_mappings(
+        &mut self,
+        src: &FragmentTree,
+        mapping: &[(FragmentId, FragmentId)],
+    ) {
+        for (&node, list) in &src.inline_node_extra {
+            for &old in list {
+                if let Some(new) = map_fragment(mapping, old) {
+                    self.register_inline_node_extra(node, new);
+                }
+            }
+        }
     }
 
     fn copy_node_from(
@@ -1152,6 +1206,15 @@ impl FragmentTree {
                     f.set_payload(FragmentPayload::Grid(new_index));
                 }
             }
+            FragmentPayload::Columns(index) => {
+                let Some(info) = src.column_info(index).copied() else {
+                    return;
+                };
+                let new_index = self.push_column_info(info);
+                if let Some(f) = self.get_mut(new_id) {
+                    f.set_payload(FragmentPayload::Columns(new_index));
+                }
+            }
             FragmentPayload::LineRange { start, len } => {
                 // Atomic boxes are children of the fragment that owns their line. Pairing the
                 // child lists avoids searching the whole copied subtree for each of them.
@@ -1195,12 +1258,19 @@ impl FragmentTree {
                     .get(src_id)
                     .is_some_and(|f| f.is_float() && f.node_id.is_none());
                 for node in nodes {
+                    let is_extra = src
+                        .inline_node_extra
+                        .get(&node)
+                        .is_some_and(|list| list.contains(&src_id));
+                    let is_split_part = src.split_parts(node).contains(&src_id);
                     if is_floated_letter {
                         self.register_letter_node(node, new_id);
+                    } else if is_extra {
+                        self.register_inline_node_extra(node, new_id);
                     } else {
                         self.register_inline_node(node, new_id);
                     }
-                    if !src.split_parts(node).is_empty() {
+                    if is_split_part {
                         self.register_split_part(node, new_id);
                     }
                 }
@@ -1376,6 +1446,10 @@ impl FragmentTree {
         self.split_parts.retain(|_, parts| {
             parts.retain(relink);
             !parts.is_empty()
+        });
+        self.inline_node_extra.retain(|_, list| {
+            list.retain(relink);
+            !list.is_empty()
         });
     }
 
@@ -1611,6 +1685,14 @@ impl FragmentTree {
     pub fn grid_info(&self, idx: u32) -> Option<&DetailedGridInfo> {
         self.grid_infos.get(idx as usize)
     }
+    pub fn push_column_info(&mut self, info: ColumnInfo) -> u32 {
+        let index = u32_len(self.column_infos.len());
+        self.column_infos.push(info);
+        index
+    }
+    pub fn column_info(&self, idx: u32) -> Option<&ColumnInfo> {
+        self.column_infos.get(idx as usize)
+    }
     pub fn fragments_for_node(&self, node: NodeId) -> &[FragmentId] {
         if !self.node_extra_fragments.is_empty() {
             if let Some(list) = self.node_extra_fragments.get(&node) {
@@ -1695,6 +1777,7 @@ pub struct FragmentMark {
     glyphs: usize,
     sticky: usize,
     grid: usize,
+    columns: usize,
     inline_log: usize,
 }
 

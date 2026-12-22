@@ -2882,6 +2882,10 @@ mod tests {
             content_pieces: Box::new([]),
             content_none: false,
             grid: None,
+            column_count: 0,
+            column_width: None,
+            column_fill: Default::default(),
+            column_span: Default::default(),
         });
         let group = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle { opacity: 0.5, ..BoxStyle::default() });
         let row_style = BoxStyle { opacity: 0.5, rare: Some(rare), ..BoxStyle::default() };

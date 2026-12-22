@@ -819,4 +819,31 @@ impl DomHandle {
             round(rect.height),
         )
     }
+
+    pub fn test_client_rects(&self, node_id: u32) -> Vec<(f32, f32, f32, f32)> {
+        self.ensure_layout();
+        let Some(node_id) = self.resolve_node_id(node_id) else {
+            return Vec::new();
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(doc) => doc,
+            Err(_) => return Vec::new(),
+        };
+        let tree = doc.layout.fragments();
+        let mut scroll = query::ScrollState::default();
+        if let Some(root) = tree.root() {
+            scroll.set(root, doc.layout.scroll().get(root));
+        }
+        query::client_rects(tree, node_id, &scroll)
+            .into_iter()
+            .map(|r| {
+                (
+                    (r.x * 1000.0).round() / 1000.0,
+                    (r.y * 1000.0).round() / 1000.0,
+                    (r.width * 1000.0).round() / 1000.0,
+                    (r.height * 1000.0).round() / 1000.0,
+                )
+            })
+            .collect()
+    }
 }

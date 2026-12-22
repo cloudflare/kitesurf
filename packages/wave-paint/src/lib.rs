@@ -21,7 +21,7 @@ use crate::box_styles::{BoxStyles, PseudoBox};
 use wave_dom::element::{FormControlState, ReplacedData};
 use wave_dom::{Document, NodeId};
 use wave_layout::box_tree::PseudoSource;
-use wave_layout::fragment::{Fragment, FragmentTree};
+use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
 
 /// Premultiplied-independent 8-bit RGBA color.
@@ -1401,6 +1401,29 @@ fn paint_fragment_entry<S: PaintSink>(
             grid_id,
             paint_origin,
         );
+    }
+    if let FragmentPayload::Columns(index) = frag.payload() {
+        if let (Some(info), Some(cv)) = (fragments.column_info(index), style) {
+            if let Some((rule_width, color)) = style_extract::extract_column_rule(cv) {
+                let content_local = match grid_child {
+                    Some(child) => child.content_rect(fragments),
+                    None => frag.content_rect(fragments),
+                };
+                let content_abs = local_to_abs(content_local, paint_border_rect, paint_origin);
+                let used = info.used_columns.min(info.count).max(1);
+                for i in 1..used {
+                    let center =
+                        content_abs.x + i as f32 * (info.width + info.gap) - info.gap * 0.5;
+                    let rect = PhysicalRect {
+                        x: center - rule_width * 0.5,
+                        y: content_abs.y,
+                        width: rule_width,
+                        height: content_abs.height,
+                    };
+                    sink.fill_rect(rect, color);
+                }
+            }
+        }
     }
     if let Some(layer) = marker_image_layer(doc, frag, bounds, resources) {
         backgrounds_text::paint_backgrounds_bounded(
@@ -4097,5 +4120,43 @@ mod tests {
             "img SVG and overflow:hidden SVG clip to 40x40; overflow:visible SVG does not: {:?}",
             sink.clips
         );
+    }
+
+    #[test]
+    fn column_rule_geometry() {
+        let sink = paint_html(
+            "<!doctype html><html><body style='margin:0'>\
+             <div style='width:300px;height:50px;column-count:3;column-gap:10px;\
+             column-rule:4px solid red'>\
+             <div style='height:20px;break-inside:avoid'></div>\
+             <div style='height:20px;break-inside:avoid'></div>\
+             <div style='height:20px;break-inside:avoid'></div>\
+             </div></body></html>",
+            PhysicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 200.0,
+            },
+        );
+        let red = Rgba8::new(255, 0, 0, 255);
+        let rules: Vec<PhysicalRect> = sink
+            .fills
+            .iter()
+            .filter(|(_, color)| *color == red)
+            .map(|(rect, _)| *rect)
+            .collect();
+        assert_eq!(
+            rules.len(),
+            2,
+            "expected two column rules: {:?}",
+            sink.fills
+        );
+        for (rule, expected_x) in rules.iter().zip([96.33_f32, 199.66_f32]) {
+            assert!((rule.x - expected_x).abs() < 0.02, "rule x: {rule:?}");
+            assert!((rule.width - 4.0).abs() < 0.01, "rule width: {rule:?}");
+            assert!((rule.height - 50.0).abs() < 0.01, "rule height: {rule:?}");
+            assert!(rule.y.abs() < 0.01, "rule y: {rule:?}");
+        }
     }
 }

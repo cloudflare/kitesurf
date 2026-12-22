@@ -264,7 +264,8 @@ fn split_inline_rects(
 ) -> Vec<PhysicalRect> {
     let mut rects = Vec::new();
     let mut end_of_blocks = None;
-    for &part in tree.split_parts(node) {
+    let parts = tree.split_parts(node);
+    for &part in parts {
         if tree.split_block_node(part).is_none() {
             let count = rects.len();
             push_lines(part, &mut rects);
@@ -282,6 +283,12 @@ fn split_inline_rects(
         }
         rects.push(block);
         end_of_blocks = Some(rect(block.x, block.y + block.height + below, 0.0, 0.0));
+    }
+    for frag_id in tree.inline_fragments_for_node(node) {
+        if parts.contains(&frag_id) || tree.split_block_node(frag_id).is_some() {
+            continue;
+        }
+        push_lines(frag_id, &mut rects);
     }
     rects.extend(end_of_blocks);
     rects
@@ -336,7 +343,7 @@ fn node_layout_rects(tree: &FragmentTree, node: NodeId) -> Vec<PhysicalRect> {
         .iter()
         .filter_map(|&frag_id| absolute_layout_rect(tree, frag_id))
         .collect();
-    if let Some(frag_id) = tree.inline_fragment_for_node(node) {
+    for frag_id in tree.inline_fragments_for_node(node) {
         push_line_layout_rects(tree, node, frag_id, &mut rects);
     }
     rects
@@ -429,15 +436,15 @@ fn node_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> Vec<Ph
         .iter()
         .filter_map(|&frag_id| absolute_border_rect(tree, frag_id, scroll))
         .collect();
-    let Some(frag_id) = tree.inline_fragment_for_node(node) else {
-        if rects.is_empty() {
-            if let Some(evicted) = sole_evicted_inline_rect(tree, scroll) {
-                rects.push(evicted);
-            }
+    let inline_ids: Vec<FragmentId> = tree.inline_fragments_for_node(node).collect();
+    if inline_ids.is_empty() && rects.is_empty() {
+        if let Some(evicted) = sole_evicted_inline_rect(tree, scroll) {
+            rects.push(evicted);
         }
-        return rects;
-    };
-    push_line_rects(tree, node, frag_id, scroll, &mut rects);
+    }
+    for frag_id in inline_ids {
+        push_line_rects(tree, node, frag_id, scroll, &mut rects);
+    }
     rects
 }
 

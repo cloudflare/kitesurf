@@ -320,7 +320,10 @@ mod inner {
             margin_inline_end = me;
         }
         let border_inline = content_inline + pb_inline;
-        let establishes = establishes_bfc_ctx(ctx, box_id, style) || space.is_new_bfc || is_root_element_box(ctx, box_id, node_id);
+        let multicol = style.is_multicol();
+        let multicol_spec = crate::fc::multicol::column_spec(style, content_inline, multicol);
+        let layout_inline = multicol_spec.map_or(content_inline, |spec| spec.width);
+        let establishes = establishes_bfc_ctx(ctx, box_id, style, multicol) || space.is_new_bfc || is_root_element_box(ctx, box_id, node_id);
         let mut local_exclusions = ExclusionSpace::new();
         let exclusions: &mut ExclusionSpace = if establishes { &mut local_exclusions } else { parent_exclusions };
         let (content_origin_x, content_origin_y) = (border[3] + padding[3], border[0] + padding[0]);
@@ -350,7 +353,7 @@ mod inner {
         let collapse_top = !establishes && edges.logical.border.block_start == 0.0 && edges.logical.padding.block_start == 0.0;
         let collapse_bottom = !establishes && edges.logical.border.block_end == 0.0 && edges.logical.padding.block_end == 0.0;
         let (bfc_inline_offset, bfc_block_offset, bfc_container_inline) = if establishes {
-            (0.0, 0.0, content_inline)
+            (0.0, 0.0, layout_inline)
         } else {
             // `edges` follow the parent's direction, and the offset runs from this box's own start,
             // which is the parent's inline end when the two directions differ.
@@ -365,7 +368,7 @@ mod inner {
         collapsed_top.append(margin_block_start_initial);
         let oof_mark = ctx.oof_candidates.len();
         let provisional_block = explicit_content.unwrap_or(0.0);
-        let provisional_phys = if vertical { PhysicalSize { width: provisional_block, height: content_inline } } else { PhysicalSize { width: content_inline, height: provisional_block } };
+        let provisional_phys = if vertical { PhysicalSize { width: provisional_block, height: layout_inline } } else { PhysicalSize { width: layout_inline, height: provisional_block } };
         let reverse_x = if vertical {
             matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl)
         } else {
@@ -387,7 +390,8 @@ mod inner {
         let own_padding = physical_edges_to_logical(edges_to_physical(padding), mode, box_dir);
         let mut walker = Walker {
             marker: ctx.line_marker(box_id),
-            ctx, exclusions, space, content_inline, content_phys: provisional_phys,
+            ctx, exclusions, space, content_inline: layout_inline, content_phys: provisional_phys,
+            span_inline: multicol_spec.map(|_| content_inline),
             definite_content_block: explicit_content, child_pct_block,
             mode, dir: box_dir, content_origin_x, content_origin_y,
             logical_padding: own_padding,
@@ -445,6 +449,24 @@ mod inner {
         } else {
             explicit_content.unwrap_or(auto_min)
         };
+        let multicol_height = multicol_spec.map(|spec| {
+            let (height, _) = crate::fc::multicol::layout_columns(
+                boxes,
+                &mut *ctx.fragments,
+                fragment_id,
+                style,
+                spec,
+                explicit_content,
+                min_h,
+                max_h,
+                content_origin_x,
+                content_origin_y,
+            );
+            height
+        });
+        if let Some(height) = multicol_height {
+            content_block = explicit_content.unwrap_or(height);
+        }
         if let Some(fill_basis) = fill_basis {
             if explicit_content.is_none() && ratio_derived_block.is_none() {
                 let fill = (fill_basis - effective_margin_top - effective_margin_bottom - pb_block).max(0.0);
@@ -484,8 +506,12 @@ mod inner {
                 }
             }
         }
-        let align_extent = cursor.max(0.0).max(if establishes { exclusions.max_float_block_end() } else { 0.0 });
-        let align_shift = align_content_shift(style, content_block, border_block, pb_block, align_extent);
+        let align_shift = if multicol_spec.is_some() {
+            0.0
+        } else {
+            let align_extent = cursor.max(0.0).max(if establishes { exclusions.max_float_block_end() } else { 0.0 });
+            align_content_shift(style, content_block, border_block, pb_block, align_extent)
+        };
         if align_shift != 0.0 {
             let (dx, dy) = physical_shift(align_shift, mode);
             let children: Vec<FragmentId> = ctx.fragments.children(fragment_id).collect();
@@ -542,7 +568,7 @@ mod inner {
     struct Walker<'a, 'b> {
         marker: Option<BoxId>,
         ctx: &'a mut LayoutCtx<'b>, exclusions: &'a mut ExclusionSpace, space: &'a ConstraintSpace,
-        content_inline: f32, content_phys: PhysicalSize, definite_content_block: Option<f32>, child_pct_block: Option<f32>,
+        content_inline: f32, content_phys: PhysicalSize, span_inline: Option<f32>, definite_content_block: Option<f32>, child_pct_block: Option<f32>,
         content_origin_x: f32, content_origin_y: f32, logical_padding: LogicalEdges,
         border_start: LogicalPoint,
         scroll_end: crate::fc::ScrollEnd, reverse_x: bool, reverse_y: bool,
@@ -839,7 +865,7 @@ mod inner {
             let clears_open = self.exclusions.clears_open_float(clear_start, clear_end);
             let top_margin = if clears_open { self.strut_before_child() } else { top_strut };
             let provisional_top = self.cursor + top_margin.sum() - self.open_strut.sum();
-            let child_bfc = establishes_bfc_ctx(self.ctx, child, style);
+            let child_bfc = establishes_bfc_ctx(self.ctx, child, style, style.is_multicol());
             let avoid_floats = kind == BoxKind::Replaced || child_bfc;
             if self.collapse_top_open && (avoid_floats || clear_start || clear_end) {
                 self.exclusions.move_open_floats(top_margin.sum());
@@ -865,6 +891,14 @@ mod inner {
                 let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
                 if inline_style.is_auto() {
                     space.pct_inline = Some(available);
+                }
+            }
+            if style.column_span() == crate::style_extract::ColumnSpan::All {
+                if let Some(span) = self.span_inline {
+                    space.available.inline = span;
+                    space.pct_inline = Some(span);
+                    space.fixed_inline = Some(span);
+                    space.bfc_container_inline = span;
                 }
             }
             let mirrored = style.direction != self.dir && style.writing_mode == self.mode && !avoid_floats;
@@ -896,14 +930,19 @@ mod inner {
             let (is_idx, ie_idx, _, _) = margin_side_indices(self.mode, self.dir);
             let has_auto_inline_margin = matches!(style.margin[is_idx], LengthPctAuto::Auto) || matches!(style.margin[ie_idx], LengthPctAuto::Auto);
             let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
-            let width_definite = space.used_inline.is_some() || inline_style.resolve(Some(self.content_inline)).filter(|v| v.is_finite()).is_some();
+            let container_inline = if style.column_span() == crate::style_extract::ColumnSpan::All {
+                self.span_inline.unwrap_or(self.content_inline)
+            } else {
+                self.content_inline
+            };
+            let width_definite = space.used_inline.is_some() || inline_style.resolve(Some(container_inline)).filter(|v| v.is_finite()).is_some();
             if has_auto_inline_margin && (kind == BoxKind::Replaced || width_definite) {
                 let start = edges.logical.margin.inline_start;
                 let end = edges.logical.margin.inline_end;
                 let (ms, me) = match (start, end) {
                     (Some(s), Some(e)) => (s, e),
                     _ => {
-                        let free = self.content_inline - child_inline - start.unwrap_or(0.0) - end.unwrap_or(0.0);
+                        let free = container_inline - child_inline - start.unwrap_or(0.0) - end.unwrap_or(0.0);
                         solve_logical_margins(start, end, free)
                     }
                 };
@@ -1165,8 +1204,9 @@ mod inner {
         matches!(mode, OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto)
     }
 
-    fn establishes_bfc(style: &BoxStyle) -> bool {
+    fn establishes_bfc(style: &BoxStyle, multicol: bool) -> bool {
         if overflow_establishes_bfc(style.overflow_x) || overflow_establishes_bfc(style.overflow_y) { return true; }
+        if multicol { return true; }
         if style.float != FloatSide::None { return true; }
         if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) { return true; }
         if style.has_contain_cb() || style.is_size_container() { return true; }
@@ -1185,14 +1225,14 @@ mod inner {
         s.overflow_x == OverflowMode::Visible && s.overflow_y == OverflowMode::Visible
     }
 
-    fn establishes_bfc_ctx(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle) -> bool {
+    fn establishes_bfc_ctx(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle, multicol: bool) -> bool {
         if body_overflow_propagates(ctx, box_id) {
             let mut effective = style.clone();
             effective.overflow_x = OverflowMode::Visible;
             effective.overflow_y = OverflowMode::Visible;
-            return establishes_bfc(&effective);
+            return establishes_bfc(&effective, multicol);
         }
-        establishes_bfc(style)
+        establishes_bfc(style, multicol)
     }
 
     fn clips_overflow_ctx(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle) -> bool {

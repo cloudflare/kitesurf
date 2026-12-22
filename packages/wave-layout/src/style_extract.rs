@@ -24,12 +24,13 @@ use style::values::computed::table::CaptionSide as StyloCaptionSide;
 use style::values::computed::{
     AlignmentBaseline, AspectRatio, BaselineShift, Blend, BorderCollapse as StyloBorderCollapse,
     BorderSideWidth, BorderStyle, BoxOrient, BoxSizing as StyloBoxSizing, BreakBetween,
-    BreakWithin, Clear, Contain, Content, ContentItem, DirectionProperty, Display as StyloDisplay,
-    FlexBasis, FlexDirection as StyloFlexDirection, FlexWrap as StyloFlexWrap, Float, FontFamily,
-    FontKerning, FontStyle as StyloFontStyle, FontVariantLigatures, GridAutoFlow,
-    GridLine as StyloGridLine, GridTemplateAreas, GridTemplateComponent, Image, ImplicitGridTracks,
-    Inset, Isolation, Length, LengthPercentage, LineBreak as StyloLineBreak, LineClamp, LineHeight,
-    ListStylePosition, Margin, MaxSize, NonNegativeLengthOrNumber, Overflow as StyloOverflow,
+    BreakWithin, Clear, ColumnCount, ColumnFill as StyloColumnFill, ColumnSpan as StyloColumnSpan,
+    Contain, Content, ContentItem, DirectionProperty, Display as StyloDisplay, FlexBasis,
+    FlexDirection as StyloFlexDirection, FlexWrap as StyloFlexWrap, Float, FontFamily, FontKerning,
+    FontStyle as StyloFontStyle, FontVariantLigatures, GridAutoFlow, GridLine as StyloGridLine,
+    GridTemplateAreas, GridTemplateComponent, Image, ImplicitGridTracks, Inset, Isolation, Length,
+    LengthPercentage, LineBreak as StyloLineBreak, LineClamp, LineHeight, ListStylePosition,
+    Margin, MaxSize, NonNegativeLengthOrNumber, Overflow as StyloOverflow,
     OverflowWrap as StyloOverflowWrap, Perspective, PointerEvents, PositionProperty, Rotate, Scale,
     Size, TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextTransform,
     TextOrientation as StyloTextOrientation, TextWrapMode, TrackList as StyloTrackList,
@@ -38,6 +39,7 @@ use style::values::computed::{
 };
 use style::values::computed::basic_shape::ClipPath;
 use style::values::generics::box_::BaselineShiftKeyword;
+use style::values::generics::length::LengthPercentageOrAuto as StyloLengthPercentageOrAuto;
 use style::values::generics::grid::{
     RepeatCount, TrackBreadth, TrackListValue, TrackSize as StyloTrackSize,
 };
@@ -87,7 +89,9 @@ simple_enums! {
     #[doc = "Table layout algorithm."] TableLayoutMode default Auto { Auto, Fixed };
     #[doc = "Border collapse model."] BorderCollapse default Separate { Separate, Collapse };
     #[doc = "Table caption side."] CaptionSide default Top { Top, Bottom };
-    #[doc = "Fragmentation break behavior."] BreakValue default Auto { Auto, Avoid, Always, Page };
+    #[doc = "Fragmentation break behavior."] BreakValue default Auto { Auto, Avoid, Always, Page, Column };
+    #[doc = "Multi-column fill mode."] ColumnFill default Balance { Balance, Auto };
+    #[doc = "Whether an element spans all columns."] ColumnSpan default None { None, All };
     #[doc = "List marker style."] ListStyleType default Disc { None, Disc, Circle, Square, Decimal, DecimalLeadingZero, LowerRoman, UpperRoman, LowerAlpha, UpperAlpha, LowerGreek, Armenian, Georgian, DisclosureOpen, DisclosureClosed, Other };
     #[doc = "CSS `text-orientation` value."] TextOrientation default Mixed { Mixed, Upright, Sideways };
 }
@@ -399,6 +403,10 @@ pub struct RareBoxStyle {
     pub content_pieces: Box<[ContentPiece]>,
     pub content_none: bool,
     pub grid: Option<Box<GridRareStyle>>,
+    pub column_count: u16,
+    pub column_width: Option<f32>,
+    pub column_fill: ColumnFill,
+    pub column_span: ColumnSpan,
 }
 
 /// Deferred transform coefficients in border-box width and height.
@@ -799,6 +807,47 @@ impl BoxStyle {
     #[inline]
     pub fn column_gap_normal(&self) -> bool {
         self.flag(FLAG_COLUMN_GAP_NORMAL)
+    }
+
+    /// Requested `column-count`, or zero for `auto`.
+    #[inline]
+    pub fn column_count(&self) -> u16 {
+        self.rare.as_ref().map_or(0, |rare| rare.column_count)
+    }
+
+    /// Requested `column-width` in px, or `None` for `auto`.
+    #[inline]
+    pub fn column_width(&self) -> Option<f32> {
+        self.rare.as_ref().and_then(|rare| rare.column_width)
+    }
+
+    /// Requested `column-fill` mode.
+    #[inline]
+    pub fn column_fill(&self) -> ColumnFill {
+        self.rare
+            .as_ref()
+            .map_or(ColumnFill::Balance, |rare| rare.column_fill)
+    }
+
+    /// Whether the element spans all columns.
+    #[inline]
+    pub fn column_span(&self) -> ColumnSpan {
+        self.rare
+            .as_ref()
+            .map_or(ColumnSpan::None, |rare| rare.column_span)
+    }
+
+    /// Whether this block container establishes a multi-column formatting context.
+    #[inline]
+    pub fn is_multicol(&self) -> bool {
+        (self.column_count() > 0 || self.column_width().is_some())
+            && matches!(
+                self.display,
+                DisplayMode::Block
+                    | DisplayMode::InlineBlock
+                    | DisplayMode::FlowRoot
+                    | DisplayMode::ListItem
+            )
     }
 
     /// Whether `row-gap` is the `normal` keyword.
@@ -1462,6 +1511,10 @@ impl StyleHasher {
             }
             None => self.u8(0),
         }
+        self.u32(u32::from(rare.column_count));
+        self.opt_f32(rare.column_width);
+        self.u8(rare.column_fill as u8);
+        self.u8(rare.column_span as u8);
     }
 
     fn grid_rare(&mut self, grid: &GridRareStyle) {
@@ -1518,6 +1571,23 @@ impl StyleHasher {
 pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let box_style = cv.get_box();
     let pos = cv.get_position();
+    let column = cv.get_column();
+    let column_count = match column.column_count {
+        ColumnCount::Integer(value) => value.0.clamp(1, 1024) as u16,
+        ColumnCount::Auto => 0,
+    };
+    let column_width = match column.column_width {
+        StyloLengthPercentageOrAuto::LengthPercentage(value) => Some(value.px().max(0.0)),
+        StyloLengthPercentageOrAuto::Auto => None,
+    };
+    let column_fill = match column.column_fill {
+        StyloColumnFill::Auto => ColumnFill::Auto,
+        StyloColumnFill::Balance | StyloColumnFill::BalanceAll => ColumnFill::Balance,
+    };
+    let column_span = match column.column_span {
+        StyloColumnSpan::All => ColumnSpan::All,
+        StyloColumnSpan::None => ColumnSpan::None,
+    };
     let margin = cv.get_margin();
     let padding = cv.get_padding();
     let border = cv.get_border();
@@ -1815,7 +1885,11 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || content_text.is_some()
         || !content_pieces.is_empty()
         || content_none
-        || grid_rare.is_some();
+        || grid_rare.is_some()
+        || column_count > 0
+        || column_width.is_some()
+        || column_fill != ColumnFill::Balance
+        || column_span != ColumnSpan::None;
     let rare = has_rare.then(|| {
         Arc::new(RareBoxStyle {
             transform,
@@ -1824,6 +1898,10 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             content_pieces,
             content_none,
             grid: grid_rare,
+            column_count,
+            column_width,
+            column_fill,
+            column_span,
         })
     });
     if let (Some(state), Some(rare_ref)) = (transform_state, rare.as_ref()) {
@@ -2732,7 +2810,7 @@ map_fn!(text_align(value: StyloTextAlign) -> TextAlign; StyloTextAlign::Start =>
 map_fn!(word_break(value: StyloWordBreak) -> WordBreak; StyloWordBreak::BreakAll => WordBreak::BreakAll, StyloWordBreak::KeepAll => WordBreak::KeepAll, _ => WordBreak::Normal);
 map_fn!(overflow_wrap(value: StyloOverflowWrap) -> OverflowWrap; StyloOverflowWrap::Normal => OverflowWrap::Normal, StyloOverflowWrap::BreakWord => OverflowWrap::BreakWord, StyloOverflowWrap::Anywhere => OverflowWrap::Anywhere);
 map_fn!(line_break(value: StyloLineBreak) -> LineBreakStrictnessMode; StyloLineBreak::Auto => LineBreakStrictnessMode::Auto, StyloLineBreak::Loose => LineBreakStrictnessMode::Loose, StyloLineBreak::Normal => LineBreakStrictnessMode::Normal, StyloLineBreak::Strict => LineBreakStrictnessMode::Strict, StyloLineBreak::Anywhere => LineBreakStrictnessMode::Anywhere);
-map_fn!(break_between(value: BreakBetween) -> BreakValue; BreakBetween::Auto => BreakValue::Auto, BreakBetween::Avoid | BreakBetween::AvoidPage | BreakBetween::AvoidColumn | BreakBetween::AvoidRegion => BreakValue::Avoid, BreakBetween::Page => BreakValue::Page, BreakBetween::Always | BreakBetween::Left | BreakBetween::Right | BreakBetween::Recto | BreakBetween::Verso | BreakBetween::Column | BreakBetween::Region => BreakValue::Always);
+map_fn!(break_between(value: BreakBetween) -> BreakValue; BreakBetween::Auto => BreakValue::Auto, BreakBetween::Avoid | BreakBetween::AvoidPage | BreakBetween::AvoidColumn | BreakBetween::AvoidRegion => BreakValue::Avoid, BreakBetween::Page => BreakValue::Page, BreakBetween::Column => BreakValue::Column, BreakBetween::Always | BreakBetween::Left | BreakBetween::Right | BreakBetween::Recto | BreakBetween::Verso | BreakBetween::Region => BreakValue::Always);
 map_fn!(break_within(value: BreakWithin) -> BreakValue; BreakWithin::Auto => BreakValue::Auto, BreakWithin::Avoid | BreakWithin::AvoidPage | BreakWithin::AvoidColumn | BreakWithin::AvoidRegion => BreakValue::Avoid);
 
 map_fn!(border_width(width: &BorderSideWidth, style: BorderStyle) -> f32; _ if style.none_or_hidden() => 0.0, _ => width.0.to_f32_px());
