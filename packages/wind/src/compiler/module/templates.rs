@@ -123,7 +123,8 @@ impl<'a> Compiler<'a> {
         }
         self.free_temps(holder_mark);
         let payload = u32::from(holder) | (1u32 << 8) | (1u32 << 16);
-        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        let tag_span = self.arena.expr(tag).span;
+        self.emit_ext(ExtOp::CallSpread, base as u16, payload, tag_span);
         if base != dst {
             self.emit_mov(dst, base, span);
         }
@@ -223,7 +224,8 @@ impl<'a> Compiler<'a> {
         for (i, expr) in exprs.iter().enumerate() {
             self.compile_expr_to(*expr, base + 3 + i as u8)?;
         }
-        self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
+        let tag_span = self.arena.expr(tag).span;
+        self.emit_abc(Opcode::Call, base, argc as u8, 0, tag_span);
         self.emit_mov(dst, base, span);
         Ok(())
     }

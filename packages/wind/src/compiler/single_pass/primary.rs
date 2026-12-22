@@ -120,19 +120,22 @@ impl SinglePass<'_> {
 
     #[inline]
     fn parse_lhs_chain(&mut self) -> R<Ev> {
+        let start = self.cur.start;
         let ev = self.parse_primary()?;
-        self.parse_postfix(ev, true)
+        self.parse_postfix(ev, true, start)
     }
 
-    pub(super) fn parse_postfix(&mut self, mut ev: Ev, allow_calls: bool) -> R<Ev> {
+    /// Parses what follows the operand `ev`, whose text begins at `start`.
+    pub(super) fn parse_postfix(&mut self, mut ev: Ev, allow_calls: bool, start: u32) -> R<Ev> {
         loop {
             match self.cur.kind {
                 Tk::Punct(P::Dot) => {
-                    let span = self.cur_span();
+                    let span = Span::new(start, self.last_end);
                     self.bump()?;
                     let atom = self.member_name()?;
                     let obj = self.object_reg(ev, span)?;
                     let slot = self.ic_slot(atom);
+                    let span = Span::new(start, self.last_end);
                     ev = Ev::Prop {
                         obj,
                         slot,
@@ -141,7 +144,7 @@ impl SinglePass<'_> {
                     };
                 }
                 Tk::Punct(P::LBracket) => {
-                    let span = self.cur_span();
+                    let span = Span::new(start, self.last_end);
                     self.bump()?;
                     let captured = matches!(ev, Ev::Local { captured: true, .. });
                     let mut obj = self.object_reg(ev, span)?;
@@ -152,10 +155,11 @@ impl SinglePass<'_> {
                     }
                     let key = self.parse_index_key()?;
                     self.expect_p(P::RBracket)?;
+                    let span = Span::new(start, self.last_end);
                     ev = Ev::Elem { obj, key, span };
                 }
                 Tk::Punct(P::LParen) if allow_calls => {
-                    let span = self.cur_span();
+                    let span = Span::new(start, self.last_end);
                     ev = self.emit_call(ev, span)?;
                 }
                 Tk::Punct(P::QuestionDot) => return Err(()),
@@ -252,6 +256,7 @@ impl SinglePass<'_> {
         true
     }
 
+    /// Calls `callee`, whose text is at `span`.
     pub(super) fn emit_call(&mut self, callee: Ev, span: Span) -> R<Ev> {
         match callee {
             Ev::Prop {
@@ -275,13 +280,12 @@ impl SinglePass<'_> {
                     self.emit_abc(Opcode::GetPropIc, base, recv, slot, pspan);
                 }
                 let argc = self.parse_args_window(recv)?;
-                let full = Span::new(span.start, self.cur.end);
                 if let Some(slot) = slot
                     && self.drop_method_load(load)
                 {
-                    self.emit_abc(Opcode::CallMethodIc, base, argc, slot, full);
+                    self.emit_abc(Opcode::CallMethodIc, base, argc, slot, span);
                 } else {
-                    self.emit_abc(Opcode::Call, base, argc, 0, full);
+                    self.emit_abc(Opcode::Call, base, argc, 0, span);
                 }
                 Ok(Ev::Temp(base))
             }
@@ -295,8 +299,7 @@ impl SinglePass<'_> {
                 self.emit_mov(recv, obj, espan);
                 self.emit_abc(Opcode::GetElem, base, recv, key, espan);
                 let argc = self.parse_args_window(recv)?;
-                let full = Span::new(span.start, self.cur.end);
-                self.emit_abc(Opcode::Call, base, argc, 0, full);
+                self.emit_abc(Opcode::Call, base, argc, 0, span);
                 Ok(Ev::Temp(base))
             }
             other => {
@@ -305,8 +308,7 @@ impl SinglePass<'_> {
                 self.load_to(other, base, span)?;
                 self.emit_undefined(this, span);
                 let argc = self.parse_args_window(this)?;
-                let full = Span::new(span.start, self.cur.end);
-                self.emit_abc(Opcode::Call, base, argc, 0, full);
+                self.emit_abc(Opcode::Call, base, argc, 0, span);
                 Ok(Ev::Temp(base))
             }
         }

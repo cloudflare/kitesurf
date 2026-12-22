@@ -69,20 +69,8 @@ impl Vm {
         self.lazy_store.mem_stats()
     }
 
-    /// Records `source` for the functions compiled from `first` on, when any has a text span.
+    /// Records `source` for the code compiled from `first` on.
     pub fn attach_source(&mut self, first: usize, source: &str) {
-        let has_text = (first..self.chunks.len()).any(|index| {
-            let Some(raw) = core::num::NonZeroU32::new(index as u32 + 1) else {
-                return false;
-            };
-            self.chunks
-                .get(ChunkId::new(raw))
-                .and_then(|chunk| chunk.as_resident())
-                .is_some_and(|body| body.text_span.end > body.text_span.start)
-        });
-        if !has_text {
-            return;
-        }
         self.chunks
             .set_source_text(first, &std::sync::Arc::from(source));
     }

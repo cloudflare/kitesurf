@@ -85,6 +85,7 @@ impl Compiler<'_> {
                 args,
                 optional,
             } if !matches!(self.arena.expr(callee).kind, ExprKind::Super) => {
+                let span = self.arena.expr(callee).span;
                 let arg_ids = self.arena.expr_items(args);
                 let mark = self.temp_mark();
                 let next = self.ctx().locals_next + mark;

@@ -6,6 +6,7 @@
 
 mod call;
 mod call_cold;
+mod call_text;
 pub(crate) use call::{Callback, fast_prototype, with_callback};
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;

@@ -481,6 +481,7 @@ pub(crate) fn get_prop_ic(
     obj: Value,
     instr_pc: u32,
 ) -> OpResult {
+    super::call::store_pc(vm, instr_pc + 1);
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::ReadMiss);
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
@@ -562,6 +563,7 @@ pub(crate) fn get_elem_slow(
     key_slot: Option<usize>,
     instr_pc: u32,
 ) -> OpResult {
+    super::call::store_pc(vm, instr_pc + 1);
     // The main loop does not try this itself, as even an unused check there slows down code
     // that only reads arrays.
     if let Some(value) = super::fast_ops::string_char(vm, obj, key) {
@@ -591,6 +593,7 @@ pub(crate) fn set_elem_slow(
     value: Value,
     instr_pc: u32,
 ) -> OpResult {
+    super::call::store_pc(vm, instr_pc + 1);
     let strict = vm
         .frames
         .last()
@@ -645,6 +648,7 @@ pub(crate) fn set_prop_ic(
     value: Value,
     instr_pc: u32,
 ) -> OpResult {
+    super::call::store_pc(vm, instr_pc + 1);
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return error_outcome(

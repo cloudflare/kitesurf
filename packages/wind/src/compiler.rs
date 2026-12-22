@@ -11,7 +11,7 @@ pub(crate) use class::private_atom;
 mod const_fold;
 mod dynamic_scope;
 mod emit;
-mod expr;
+pub(crate) mod expr;
 mod function;
 mod ic_slots;
 pub mod lazy;

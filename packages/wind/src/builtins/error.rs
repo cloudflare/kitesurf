@@ -442,8 +442,8 @@ mod tests {
         let id = value.as_string().expect("stack string");
         let text = realm.vm.heap.strings.to_rust_string_lossy(id);
         assert!(text.starts_with("Error: boom"), "{text}");
-        assert!(text.contains(&format!("at inner ({url}:1:1)")), "{text}");
-        assert!(text.contains(&format!("at <main> ({url}:1:1)")), "{text}");
+        assert!(text.contains(&format!("at inner ({url}:1:27)")), "{text}");
+        assert!(text.contains(&format!("at {url}:1:54")), "{text}");
         let error = realm
             .vm
             .eval_source_named(&mut host, "import('./dep.js');", Some(url))
@@ -458,8 +458,7 @@ mod tests {
             .expect("plain stack");
         let plain_id = plain.as_string().expect("plain string");
         let plain_text = realm.vm.heap.strings.to_rust_string_lossy(plain_id);
-        assert!(plain_text.contains("\n    at <main>"), "{plain_text}");
-        assert!(!plain_text.contains("at <main> ("), "{plain_text}");
+        assert!(plain_text.contains("\n    at <anonymous>:1:1"), "{plain_text}");
     }
 
     fn run(source: &str) -> String {
@@ -494,10 +493,10 @@ mod tests {
         assert_eq!(run("new TypeError('m').stack.indexOf('TypeError: m') === 0"), "true");
         let empty_stack = run("new Error().stack");
         assert!(empty_stack.starts_with("Error"), "{empty_stack}");
-        assert!(empty_stack.contains("\n    at <main>"), "{empty_stack}");
+        assert!(empty_stack.contains("\n    at <anonymous>:1:1"), "{empty_stack}");
         let probe_stack = run("new Error('probe').stack");
         assert!(probe_stack.starts_with("Error: probe"), "{probe_stack}");
-        assert!(probe_stack.contains("\n    at <main>"), "{probe_stack}");
+        assert!(probe_stack.contains("\n    at <anonymous>:1:1"), "{probe_stack}");
         assert_eq!(run("new Error().message"), "");
         assert_eq!(run("typeof new Error('m').stack"), "string");
     }

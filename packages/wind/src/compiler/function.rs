@@ -341,6 +341,7 @@ impl<'a> Compiler<'a> {
                 else {
                     return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
                 };
+                let span = self.arena.expr(step_callee).span;
                 let slot = self.reusable_ic_slot(atom);
                 if slot.is_none() {
                     let key_mark = self.temp_mark();

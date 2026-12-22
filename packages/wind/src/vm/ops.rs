@@ -429,6 +429,7 @@ fn primitive_pair(
     hint: Hint,
     pc: u32,
 ) -> OpRes<(Value, Value)> {
+    super::call::store_pc(vm, pc + 1);
     let numeric = hint == PrimitiveHint::Number;
     to_primitives(vm, host, left, right, hint, numeric)
         .map_err(|e| exception::raise_error(vm, pc, e))

@@ -20,9 +20,7 @@ use super::frame::{
     CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GUARDED,
     FRAME_IS_INVOKE, FRAME_IS_STRICT, MAX_CALL_DEPTH,
 };
-use super::{CallOutcome, OpResult, Vm, exception, ic, property};
-const ERR_NOT_FUNCTION: &str = "value is not a function";
-const ERR_NOT_CONSTRUCTOR: &str = "value is not a constructor";
+use super::{CallOutcome, OpResult, Vm, call_text, exception, ic, property};
 const ERR_NATIVE_MISSING: &str = "native function is missing";
 pub(crate) const ERR_MAX_STACK: &str = "RuntimeLimitError: Maximum call stack size exceeded";
 const ERR_NO_CHUNK: &str = "closure has no chunk";
@@ -271,14 +269,15 @@ fn push_js_frame(
     };
     if construct {
         if !super::call_cold::closure_is_constructor(vm, callee) {
-            return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR);
+            return fail_constructor(vm, instr_pc, Value::from_object(callee));
         }
     } else if header.flags & FLAG_CTOR != 0 {
-        return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR);
+        let error = call_text::class_without_new(vm, chunk);
+        return fail_call(vm, instr_pc, error);
     }
     if generator || is_async {
         if construct {
-            return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR);
+            return fail_constructor(vm, instr_pc, Value::from_object(callee));
         }
         let this = vm
             .regs
@@ -404,6 +403,20 @@ fn fail_call(vm: &mut Vm, instr_pc: u32, error: JsError) -> CallOutcome {
 fn fail_kind(vm: &mut Vm, instr_pc: u32, kind: ErrorKind, message: &str) -> CallOutcome {
     fail_call(vm, instr_pc, JsError::new(kind, message))
 }
+fn fail_callee(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutcome {
+    let error = call_text::not_a_function(vm, instr_pc, callee);
+    fail_call(vm, instr_pc, error)
+}
+fn fail_constructor(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutcome {
+    let error = call_text::not_a_constructor(vm, instr_pc, callee);
+    fail_call(vm, instr_pc, error)
+}
+/// Stores where the running frame continues, so that a stack trace can find its line.
+pub(super) fn store_pc(vm: &mut Vm, resume_pc: u32) {
+    if let Some(frame) = vm.frames.last_mut() {
+        frame.pc = resume_pc;
+    }
+}
 fn set_reg(vm: &mut Vm, slot: usize, value: Value) {
     if slot < vm.regs.len() {
         vm.regs[slot] = value;
@@ -448,7 +461,7 @@ fn dispatch_window_call(
     site: CallSite,
 ) -> CallOutcome {
     let Some(callee_id) = callee.as_object() else {
-        return fail_kind(vm, site.instr_pc, ErrorKind::TypeError, ERR_NOT_FUNCTION);
+        return fail_callee(vm, site.instr_pc, callee);
     };
     let (callee_id, site) = forward::resolve(vm, callee_id, site);
     let CallSite {
@@ -459,7 +472,7 @@ fn dispatch_window_call(
         ..
     } = site;
     let Some(cell) = vm.heap.cells.get(callee_id.raw() as usize + 1) else {
-        return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_FUNCTION);
+        return fail_callee(vm, instr_pc, callee);
     };
     let word3 = cell[1];
     let kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
@@ -467,6 +480,7 @@ fn dispatch_window_call(
         return push_js_frame(vm, host, callee_id, site, false);
     }
     let payload = cell[0] as u32;
+    store_pc(vm, site.resume_pc);
     let this = vm
         .regs
         .get(caller_base + usize::from(a) + 1)
@@ -484,8 +498,10 @@ fn dispatch_window_call(
         ObjectKind::Host if word3 & u64::from(FLAG_CALLABLE) != 0 => {
             host.host_call(vm, HostHandle::new(payload), this, &args)
         }
-        ObjectKind::Proxy => crate::builtins::proxy::proxy_apply(vm, host, callee_id, this, &args),
-        _ => Err(JsError::new(ErrorKind::TypeError, ERR_NOT_FUNCTION)),
+        ObjectKind::Proxy if word3 & u64::from(FLAG_CALLABLE) != 0 => {
+            crate::builtins::proxy::proxy_apply(vm, host, callee_id, this, &args)
+        }
+        _ => return fail_callee(vm, instr_pc, callee),
     };
     let value = match result {
         Ok(value) => value,
@@ -546,7 +562,7 @@ pub(crate) fn construct_ic(
         .copied()
         .unwrap_or(Value::UNDEFINED);
     let Some(callee_id) = callee.as_object() else {
-        return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR);
+        return fail_constructor(vm, instr_pc, callee);
     };
     let header = vm.heap.header(callee_id);
     if header.kind == ObjectKind::Closure {
@@ -554,11 +570,12 @@ pub(crate) fn construct_ic(
         crate::counters::count(crate::counters::Event::SlowCall);
         return push_js_frame(vm, host, callee_id, site, true);
     }
+    store_pc(vm, resume_pc);
     let args = read_call_args(vm, site.caller_base + usize::from(a) + 1, argc);
     let result = match header.kind {
         ObjectKind::NativeFn => {
             if header.flags & FLAG_CTOR == 0 || header.flags & FLAG_NON_CONSTRUCTIBLE != 0 {
-                return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR);
+                return fail_constructor(vm, instr_pc, callee);
             }
             let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
                 return fail_kind(vm, instr_pc, ErrorKind::InternalError, ERR_NATIVE_MISSING);
@@ -571,7 +588,7 @@ pub(crate) fn construct_ic(
         ObjectKind::Proxy => {
             crate::builtins::proxy::proxy_construct(vm, host, callee_id, &args, callee)
         }
-        _ => Err(JsError::new(ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR)),
+        _ => return fail_constructor(vm, instr_pc, callee),
     };
     let value = match result {
         Ok(value) => value,
@@ -605,6 +622,7 @@ fn host_method_call(
         instr_pc,
         ..
     } = site;
+    store_pc(vm, site.resume_pc);
     let args = read_call_args(vm, caller_base + usize::from(a) + 2, argc);
     let result = host.host_call_method(vm, header.host_handle(), receiver, key, &args)?;
     let value = match result {
@@ -695,10 +713,7 @@ fn invoke_closure_frame(
         return forward::invoke_bound(vm, host, callee, args);
     }
     if vm.heap.header(callee).flags & FLAG_CTOR != 0 {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "Class constructor cannot be invoked without 'new'",
-        ));
+        return Err(call_text::class_without_new(vm, chunk));
     }
     let (max_regs, strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk)?;
     let this = coerce_sloppy_this(vm, host, this, strict, arrow)?;
@@ -721,7 +736,7 @@ pub(crate) fn call_value_inner(
     weight: u32,
 ) -> Result<Value, JsError> {
     let Some(id) = callee.as_object() else {
-        return Err(JsError::new(ErrorKind::TypeError, ERR_NOT_FUNCTION));
+        return Err(call_text::value_not_a_function(vm, callee));
     };
     let Some(guard) = super::NativeCallGuard::enter_weighted(vm, weight) else {
         return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
@@ -740,7 +755,7 @@ pub(crate) fn call_value_inner(
             host.host_call(vm, header.host_handle(), this, args)
         }
         ObjectKind::Proxy => crate::builtins::proxy::proxy_apply(vm, host, id, this, args),
-        _ => Err(JsError::new(ErrorKind::TypeError, ERR_NOT_FUNCTION)),
+        _ => Err(call_text::value_not_a_function(vm, callee)),
     }
 }
 #[cfg(test)]

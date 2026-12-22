@@ -32,7 +32,7 @@ impl<'a> Compiler<'a> {
         let base = self.alloc_temps(2, span)?;
         self.emit_mov(base, callee, span);
         self.emit_mov(base + 1, receiver, span);
-        self.emit_abc(Opcode::Call, base, 0, 0, span);
+        self.emit_abc(Opcode::Call, base, 0, 0, span.point());
         self.emit_mov(dst, base, span);
         self.free_temps(mark);
         Ok(())

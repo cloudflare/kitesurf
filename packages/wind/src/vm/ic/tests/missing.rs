@@ -97,7 +97,7 @@ fn calling_a_missing_method_keeps_throwing() {
         class A {} const a = new A(), out = [call(a), call(a), call(a)]; \
         A.prototype.run = () => 'ran'; out.push(call(a)); \
         return [new Set(out.slice(0, 3)).size, out[0], out[3]].join('|') })()";
-    assert_eq!(eval(source), "1|value is not a function|ran");
+    assert_eq!(eval(source), "1|o.run is not a function|ran");
 }
 
 #[test]

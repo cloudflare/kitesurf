@@ -17,8 +17,8 @@ mod tests;
 pub use arena::{Arena, ArenaMut, ArenaMutFixed, BufferBytes};
 pub use data::{
     ArgumentsData, ArrayBufferData, ClosureData, CompiledHandle, FinalizationRegistration,
-    FinalizationRegistryData, GeneratorData, GeneratorState, ProxyData, RegExpData, StackTraceData,
-    SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
+    FinalizationRegistryData, GeneratorData, GeneratorState, ProxyData, RegExpData, StackFrame,
+    StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
 };
 pub(crate) use data::RegExpLookups;
 pub use elements::{ElementsArena, ElementsKind, SparseElements};

@@ -401,7 +401,7 @@ impl<'a> Compiler<'a> {
                         self.emit_new_closure(base, child_idx, span);
                         self.emit_ext(ExtOp::SetHomeObject, base as u16, class as u32, span);
                         self.emit_mov(base + 1, class, span);
-                        self.emit_abc(Opcode::Call, base, 0, 0, span);
+                        self.emit_abc(Opcode::Call, base, 0, 0, span.point());
                         self.emit_mov(value_reg, base, span);
                         self.free_temps(call_mark);
                     }
@@ -422,7 +422,7 @@ impl<'a> Compiler<'a> {
                     self.emit_new_closure(base, child_idx, span);
                     self.emit_ext(ExtOp::SetHomeObject, base as u16, class as u32, span);
                     self.emit_mov(base + 1, class, span);
-                    self.emit_abc(Opcode::Call, base, 0, 0, span);
+                    self.emit_abc(Opcode::Call, base, 0, 0, span.point());
                     self.free_temps(mark);
                 }
             }

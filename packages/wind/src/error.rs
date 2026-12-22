@@ -19,6 +19,12 @@ impl Span {
     pub const fn new(start: u32, end: u32) -> Self {
         Self { start, end }
     }
+
+    /// The position where the span begins, without its text.
+    #[inline]
+    pub const fn point(self) -> Self {
+        Self::new(self.start, self.start)
+    }
 }
 
 /// Native ECMAScript error kinds.

@@ -17,8 +17,10 @@ use super::{R, SinglePass};
 impl SinglePass<'_> {
     pub(super) fn parse_new(&mut self, span: Span) -> R<Ev> {
         self.expect_kw(super::lexer::Kw::New)?;
+        let start = self.cur.start;
         let callee = self.parse_primary()?;
-        let callee = self.parse_postfix(callee, false)?;
+        let callee = self.parse_postfix(callee, false, start)?;
+        let span = Span::new(span.start, self.last_end);
         let has_args = self.at_p(P::LParen);
         let base = self.reuse_dst_window()?;
         self.load_to(callee, base, span)?;
@@ -28,8 +30,7 @@ impl SinglePass<'_> {
             if self.ctx().temp_live - before != u16::from(argc) {
                 return Err(());
             }
-            let end = Span::new(span.start, self.cur.end);
-            self.emit_abc(Opcode::Construct, base, argc, 0, end);
+            self.emit_abc(Opcode::Construct, base, argc, 0, span);
         } else {
             self.emit_abc(Opcode::Construct, base, 0, 0, span);
         }

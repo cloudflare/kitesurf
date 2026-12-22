@@ -275,11 +275,21 @@ pub struct ArgumentsData {
     pub map: Vec<Option<UpvalId>>,
 }
 
+/// One frame of a kept stack. The position is taken at construction, because the code can be
+/// stored away before something reads the stack.
+#[derive(Clone, Copy, Debug)]
+pub struct StackFrame {
+    pub chunk: ChunkId,
+    /// Byte offset in the source of the script.
+    pub offset: u32,
+    pub construct: bool,
+}
+
 /// Stack of an error object: compact until something reads it, since most are never read.
 #[derive(Clone, Debug)]
 pub enum StackTraceData {
-    /// Chunks of the frames that were running at construction, innermost first.
-    Frames(SmallVec<[ChunkId; 8]>),
+    /// The frames that were running at construction, innermost first.
+    Frames(SmallVec<[StackFrame; 4]>),
     /// Text rendered by the first read.
     Text(StringId),
     /// Value assigned through the stack setter.

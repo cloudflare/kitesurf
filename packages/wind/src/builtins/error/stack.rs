@@ -4,16 +4,24 @@
 
 //! `Error` stack traces: frames kept from construction, text rendered on the first read.
 
+use core::fmt::Write as _;
+
 use smallvec::SmallVec;
 
 use crate::builtins::object::{define_accessor, own_entry};
 use crate::builtins::{R, arg, err, sval, to_text};
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_ERROR, FLAG_EXOTIC, FLAG_TRACE, ObjectKind, StackTraceData, payload_index};
+use crate::heap::{
+    FLAG_ERROR, FLAG_EXOTIC, FLAG_TRACE, ObjectKind, StackFrame, StackTraceData, payload_index,
+};
 use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
 use crate::value::{ChunkId, ObjectId, Value};
-use crate::vm::{Vm, get_property};
+use crate::vm::{CallFrame, FRAME_IS_CONSTRUCT, Vm, get_property};
+
+mod position;
+
+type Frames = SmallVec<[StackFrame; 4]>;
 
 const MAX_STACK_FRAMES: usize = 64;
 const DEFAULT_STACK_TRACE_LIMIT: usize = 10;
@@ -44,21 +52,27 @@ fn stack_limit(vm: &mut Vm) -> StackLimit {
     StackLimit::Frames(limit.trunc() as usize)
 }
 
-fn page_frames(vm: &Vm) -> SmallVec<[ChunkId; 8]> {
-    let innermost = vm.frames.iter().rev().map(|frame| frame.chunk);
-    innermost
-        .filter(|&chunk| !vm.chunks.is_builtin(chunk))
-        .collect()
+fn page_frames(vm: &Vm) -> impl Iterator<Item = &CallFrame> {
+    let innermost = vm.frames.iter().rev();
+    innermost.filter(|frame| !vm.chunks.is_builtin(frame.chunk))
 }
 
-fn limited_frames(vm: &Vm, limit: usize) -> SmallVec<[ChunkId; 8]> {
-    page_frames(vm).into_iter().take(limit).collect()
+fn kept_frames<'a>(vm: &Vm, frames: impl Iterator<Item = &'a CallFrame>, limit: usize) -> Frames {
+    let kept = frames.take(limit).map(|frame| StackFrame {
+        chunk: frame.chunk,
+        offset: position::source_offset(vm, frame),
+        construct: frame.has_flag(FRAME_IS_CONSTRUCT),
+    });
+    kept.collect()
 }
 
-fn constructor_frames(vm: &Vm, constructor_opt: Value, limit: usize) -> SmallVec<[ChunkId; 8]> {
-    let frames = page_frames(vm);
+fn limited_frames(vm: &Vm, limit: usize) -> Frames {
+    kept_frames(vm, page_frames(vm), limit)
+}
+
+fn constructor_frames(vm: &Vm, constructor_opt: Value, limit: usize) -> Frames {
     if constructor_opt.is_undefined() {
-        return frames.into_iter().take(limit).collect();
+        return limited_frames(vm, limit);
     }
     let chunk = constructor_opt
         .as_object()
@@ -66,10 +80,8 @@ fn constructor_frames(vm: &Vm, constructor_opt: Value, limit: usize) -> SmallVec
     let Some(chunk) = chunk else {
         return SmallVec::new();
     };
-    let Some(index) = frames.iter().position(|&item| item == chunk) else {
-        return SmallVec::new();
-    };
-    frames[index + 1..].iter().copied().take(limit).collect()
+    let outside = page_frames(vm).skip_while(|frame| frame.chunk != chunk);
+    kept_frames(vm, outside.skip(1), limit)
 }
 
 fn closure_chunk(vm: &Vm, id: ObjectId) -> Option<ChunkId> {
@@ -102,7 +114,7 @@ fn free_existing_trace(vm: &mut Vm, id: ObjectId) {
     }
 }
 
-fn store_trace(vm: &mut Vm, id: ObjectId, frames: Option<SmallVec<[ChunkId; 8]>>) {
+fn store_trace(vm: &mut Vm, id: ObjectId, frames: Option<Frames>) {
     free_existing_trace(vm, id);
     let Some(frames) = frames else {
         return;
@@ -415,16 +427,27 @@ fn header_part(
     to_text(vm, host, value)
 }
 
-fn append_frames(vm: &Vm, frames: &[ChunkId], text: &mut String) {
-    for chunk in frames.iter().filter_map(|&id| vm.chunks.get(id)) {
+/// Writes the frames as V8 does, because pages and error reporters parse this text.
+fn append_frames(vm: &Vm, frames: &[StackFrame], text: &mut String) {
+    let mut lines = position::Lines::default();
+    for frame in frames {
+        let Some(chunk) = vm.chunks.get(frame.chunk) else {
+            continue;
+        };
         let name = vm.atoms.resolve(chunk.name()).unwrap_or("");
-        let main = matches!(name, "" | "script" | "module");
+        let named = !matches!(name, "" | "script" | "module");
+        let url = chunk.source_url.as_deref().unwrap_or("<anonymous>");
+        let source = chunk.text.as_ref().map(|(source, _)| &**source);
+        let (line, column) = lines.locate(source.unwrap_or(""), frame.offset);
         text.push_str("\n    at ");
-        text.push_str(if main { "<main>" } else { name });
-        if let Some(url) = chunk.source_url.as_deref() {
+        if named {
+            text.push_str(if frame.construct { "new " } else { "" });
+            text.push_str(name);
             text.push_str(" (");
-            text.push_str(url);
-            text.push_str(":1:1)");
+        }
+        let _ = write!(text, "{url}:{line}:{column}");
+        if named {
+            text.push(')');
         }
     }
 }
@@ -444,7 +467,19 @@ mod tests {
         let mut engine = Engine::new().expect("engine");
         let source = format!("var saved; {setup}");
         run(&mut engine, &source);
-        run(&mut engine, read)
+        names_only(&run(&mut engine, read))
+    }
+
+    /// Leaves the positions out, which `positions_match_v8` checks.
+    fn names_only(text: &str) -> String {
+        let lines = text.lines().map(|line| {
+            if line.starts_with("    at <anonymous>:") {
+                return "    at <main>";
+            }
+            line.split_once(" (<anonymous>:")
+                .map_or(line, |(name, _)| name)
+        });
+        lines.collect::<Vec<_>>().join("\n")
     }
 
     fn run(engine: &mut Engine, source: &str) -> String {
@@ -474,7 +509,7 @@ mod tests {
                       function o() { return innerFunction() } o().stack";
         let text = crate::eval_fresh(source).expect("returned");
         assert_eq!(
-            text,
+            names_only(&text),
             "Error: m\n    at innerFunction\n    at o\n    at <main>"
         );
         let thrown = "function a() { throw new RangeError('deep') } function b() { a() } \
@@ -537,7 +572,7 @@ mod tests {
         let legacy = "function Old(m) { Error.call(this, m) } \
                       Old.prototype = Object.create(Error.prototype); \
                       function make() { return new Old('m') } saved = make()";
-        assert_saved(legacy, "Error: m", &["Old", "make", "<main>"]);
+        assert_saved(legacy, "Error: m", &["new Old", "make", "<main>"]);
         let reflect = "function make() { return Reflect.construct(Error, ['m'], RangeError) } \
                        saved = make()";
         assert_saved(reflect, "RangeError: m", &["make", "<main>"]);
@@ -604,6 +639,56 @@ mod tests {
         assert_saved(nested, "Nested: m", &["make", "<main>"]);
     }
 
+    /// The positions of the first frames, as d8 15.9 reports them for the same source.
+    #[test]
+    fn positions_match_v8() {
+        let rows = [
+            ("  a.b.c", "1:3"),
+            ("var a={};  a['b'].c", "1:19"),
+            ("var a={};  a.b.c()", "1:16"),
+            ("var a={};  a.b().c", "1:14"),
+            ("var a={};  a . b ( )", "1:16"),
+            ("var a={};  a?.b()", "1:15"),
+            ("var a={};  a.f`x`", "1:14"),
+            ("  zz()", "1:3"),
+            ("var a={};  new a.b(1)", "1:12"),
+            ("  throw   new Error('x')", "1:11"),
+            ("var a={b:{}};\n\n   a\n .b\n   .c()", "5:5"),
+            ("var e;\r\n 'é😀'; null.x", "2:14"),
+            ("'\u{2028}'; null.x", "2:9"),
+            ("function g(){throw new Error('g')}  g()", "1:20 1:37"),
+            ("var o={get g(){throw new Error('g')}};  o.g", "1:22 1:43"),
+            ("  [1].map(()=>{throw new Error('m')})", "1:22 1:7"),
+            (
+                "class A{constructor(){throw new Error('g')}};  new A",
+                "1:29 1:48",
+            ),
+            (
+                "var o={valueOf(){throw new Error('v')}};  1 + o",
+                "1:24 1:43",
+            ),
+            (
+                "function f(){ return [2,1].sort(() => null.x) }; f()",
+                "1:44 1:28 1:50",
+            ),
+        ];
+        for (source, expected) in rows {
+            let mut engine = Engine::new().expect("engine");
+            let vm = &mut engine.realm_mut().vm;
+            let error = vm.eval_source(source, &mut crate::DefaultHost);
+            let error = error.expect_err(source);
+            let value = crate::vm::caught_value(vm, &error);
+            let id = value.as_object().expect("error object");
+            let stack = super::read(vm, &mut crate::DefaultHost, id).expect("stack");
+            let text = crate::builtins::to_text(vm, &mut crate::DefaultHost, stack).expect("text");
+            let positions = text.split("<anonymous>:").skip(1);
+            let found: Vec<&str> = positions
+                .map(|part| part.split(['\n', ')']).next().unwrap_or(""))
+                .collect();
+            assert_eq!(found.join(" "), expected, "{source}: {text}");
+        }
+    }
+
     #[test]
     fn urls_of_unwound_frames_still_appear() {
         let mut realm = crate::realm::Realm::new().expect("realm");
@@ -616,8 +701,8 @@ mod tests {
         let text = crate::builtins::to_text(vm, &mut host, value).expect("text");
         assert_eq!(
             text,
-            "Error: boom\n    at inner (https://example.test/app.js:1:1)\
-             \n    at <main> (https://example.test/app.js:1:1)"
+            "Error: boom\n    at inner (https://example.test/app.js:1:27)\
+             \n    at https://example.test/app.js:1:59"
         );
     }
 
@@ -657,12 +742,12 @@ mod tests {
         }
         vm.reclaim_atoms(0);
         vm.collect_garbage(&mut crate::DefaultHost);
-        let text = run(&mut engine, "saved.stack");
+        let text = names_only(&run(&mut engine, "saved.stack"));
         let names = ["evictedInner", "evictedOuter", "<main>"];
         assert_frames(&text, "Error: m", &names);
         let vm = &mut engine.realm_mut().vm;
         vm.collect_garbage(&mut crate::DefaultHost);
-        assert_eq!(run(&mut engine, "saved.stack"), text);
+        assert_eq!(names_only(&run(&mut engine, "saved.stack")), text);
     }
 
     #[test]
@@ -740,7 +825,7 @@ mod tests {
                        function leaf() { return new Error('m') } \
                        function down(n) { return n ? down(n - 1) : leaf() } saved = down(300)";
         let count = "saved.stack.split('\\n').length - 1 + saved.stack.slice(8, 32)";
-        assert_eq!(after(recurse, count), "64\n    at leaf\n    at down");
+        assert_eq!(after(recurse, count), "64\n    at leaf (<anonymous");
         let overflow = "Error.stackTraceLimit = Infinity; function forever() { forever() } \
                         try { forever() } catch (e) { saved = e }";
         let read = "saved.name + '|' + (saved.stack.split('\\n    at forever').length - 1)";

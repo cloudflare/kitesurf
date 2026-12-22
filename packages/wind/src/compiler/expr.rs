@@ -359,6 +359,7 @@ impl<'a> Compiler<'a> {
                 args,
                 optional,
             } => {
+                let span = self.arena.expr(*callee).span;
                 if *optional || self.chain_needs_optional(expr) {
                     self.emit_optional_chain(expr, dst)
                 } else if let ExprKind::Member {
@@ -389,7 +390,10 @@ impl<'a> Compiler<'a> {
                     self.emit_call_into(dst, *callee, *args, span)
                 }
             }
-            ExprKind::New { callee, args } => self.emit_new(dst, *callee, *args, span),
+            ExprKind::New { callee, args } => {
+                let span = Span::new(span.start, self.arena.expr(*callee).span.end);
+                self.emit_new(dst, *callee, *args, span)
+            }
             ExprKind::Spread { arg } => self.compile_expr_to(*arg, dst),
             ExprKind::Yield { arg, delegate } => self.emit_yield(dst, *arg, *delegate, span),
             ExprKind::Await { arg } => self.emit_await(dst, *arg, span),
@@ -425,6 +429,7 @@ impl<'a> Compiler<'a> {
                 optional: false,
             } if self.is_method_call(*callee) && !self.chain_needs_optional(*callee) => {
                 let mark = self.temp_mark();
+                let span = self.arena.expr(*callee).span;
                 self.emit_method_window(*callee, *args, span)?;
                 self.free_temps(mark);
                 return Ok(());

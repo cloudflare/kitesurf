@@ -462,7 +462,7 @@ impl<'a> Compiler<'a> {
         self.emit_atom_key_const(configurable_atom, key, span)?;
         self.emit_bool(true, flag, span);
         self.emit_abc(Opcode::SetElem, base + 4, key, flag, span);
-        self.emit_abc(Opcode::Call, base, 3, 0, span);
+        self.emit_abc(Opcode::Call, base, 3, 0, span.point());
         self.free_temps(mark);
         Ok(())
     }
@@ -525,7 +525,7 @@ impl<'a> Compiler<'a> {
         let idx = self.chunk_atom_idx(atom)?;
         self.emit_abx(Opcode::GetGlobalIc, base, idx, span);
         self.emit_undefined(base + 1, span);
-        self.emit_abc(Opcode::Call, base, 0, 0, span);
+        self.emit_abc(Opcode::Call, base, 0, 0, span.point());
         self.emit_ext(ExtOp::Throw, base as u16, 0, span);
         self.free_temps(mark);
         Ok(())
@@ -598,7 +598,7 @@ impl<'a> Compiler<'a> {
         let base = self.alloc_temps(2, span)?;
         self.emit_mov(base, resource.method_reg, span);
         self.emit_mov(base + 1, resource.value_reg, span);
-        self.emit_abc(Opcode::Call, base, 0, 0, span);
+        self.emit_abc(Opcode::Call, base, 0, 0, span.point());
         self.emit_mov(dst, base, span);
         self.free_temps(mark);
         Ok(())

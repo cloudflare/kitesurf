@@ -217,6 +217,7 @@ pub(crate) fn exec_ext(
     payload: u32,
 ) -> ExtOutcome {
     *pc = instr_pc + 2;
+    super::call::store_pc(vm, *pc);
     let op_byte = (header >> 8) as u8;
     let Some(op) = decode_extop(op_byte) else {
         return error_outcome(

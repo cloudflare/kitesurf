@@ -76,7 +76,7 @@ impl<'a> Compiler<'a> {
         self.emit_load_named_global(ctor, name, span)?;
         self.emit_mov(base, ctor, span);
         self.emit_undefined(base + 1, span);
-        self.emit_abc(Opcode::Call, base, 0, 0, span);
+        self.emit_abc(Opcode::Call, base, 0, 0, span.point());
         self.emit_ext(ExtOp::Throw, base as u16, 0, span);
         self.free_temps(mark);
         Ok(())
