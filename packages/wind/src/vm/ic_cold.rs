@@ -79,6 +79,7 @@ fn entry_kind(entry: &PicEntry) -> IcKind {
         8 => IcKind::Polymorphic,
         9 => IcKind::Megamorphic,
         10 => IcKind::Dictionary,
+        11 => IcKind::StringMember,
         _ => IcKind::Uninitialized,
     }
 }
@@ -107,7 +108,10 @@ fn add_pic_entry(vm: &mut Vm, chunk: ChunkId, cache: InlineCache, entry: PicEntr
         // Starting over with a new table would leak one each time the site filled it again.
         // A full site stays full, and named reads go through the shared lookup instead.
         IcKind::Megamorphic => return cache,
-        IcKind::Uninitialized | IcKind::HostDirect | IcKind::StringLength => true,
+        IcKind::Uninitialized
+        | IcKind::HostDirect
+        | IcKind::StringLength
+        | IcKind::StringMember => true,
         IcKind::Polymorphic => false,
         _ => same_case(&current, &entry),
     };
@@ -448,7 +452,17 @@ pub(crate) fn get_prop_ic(
         };
     }
     match property::get_property(vm, host, obj, cache.atom) {
-        Ok(value) => OpResult::Value(value),
+        Ok(value) => {
+            if obj.is_string()
+                && cache.kind() == IcKind::Uninitialized
+                && !answered_by_kind(vm, cache.atom)
+            {
+                let mut next = cache;
+                next.aux = pack_kind(IcKind::StringMember);
+                store_ic(vm, chunk, ic_index, next);
+            }
+            OpResult::Value(value)
+        }
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }
 }
