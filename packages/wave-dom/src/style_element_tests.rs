@@ -362,7 +362,7 @@ fn at_rules_written_in_pieces_apply() {
     assert_eq!(count, 1);
     assert!(doc.has_active_animations());
     let name = Atom::from("ks");
-    assert!(doc.with_counter_style_rule(&name, |_| ()).is_some());
+    assert!(doc.counter_style_tree(&name, doc.root()).is_some());
 }
 
 #[test]
@@ -454,7 +454,8 @@ fn a_counter_style_without_symbols_does_not_replace_an_earlier_one() {
     doc.resolve_styles();
     let has_symbols =
         |rule: &style::stylesheets::CounterStyleRule| rule.descriptors().symbols.is_some();
-    let shown = doc.with_counter_style_rule(&Atom::from("c"), has_symbols);
+    let rule = doc.counter_style_rule(&Atom::from("c"), doc.root());
+    let shown = rule.as_ref().map(has_symbols);
     assert_eq!(shown, Some(true));
 }
 

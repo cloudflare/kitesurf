@@ -7,9 +7,10 @@
 
 use rustc_hash::FxHashSet;
 use style::counter_style::CounterStyle;
-use style::properties::ComputedValues;
+use style::properties::{ComputedValues, LonghandId};
+use style::selector_parser::PseudoElement;
 use style::values::computed::{Image, Quotes};
-use wave_dom::Document;
+use wave_dom::{Document, NodeId};
 
 use crate::counters::AuthorCounterStyles;
 use crate::style_extract::{BoxStyle, ContentPiece};
@@ -29,10 +30,11 @@ impl<'a> MarkerChars<'a> {
         }
     }
 
-    /// Add what a marker of list item `item` can show, which is nothing if it draws no text.
+    /// Add what the marker of list item `node` can show, which is nothing if it draws no text.
     /// `content` is the box style of `marker`, which the caller needs for the font anyway.
     pub fn add(
         &mut self,
+        node: NodeId,
         item: &ComputedValues,
         marker: &ComputedValues,
         content: &BoxStyle,
@@ -42,20 +44,22 @@ impl<'a> MarkerChars<'a> {
             return;
         }
         if content.content_text().is_none() {
-            self.add_list_style(item, chars);
+            self.add_list_style(node, item, chars);
             return;
         }
+        let pseudo = Some(PseudoElement::Marker);
+        let scope = self.counter_styles.scope(node, pseudo, LonghandId::Content);
         for piece in content.content_pieces() {
             match piece {
                 ContentPiece::String(text) => chars.extend(text.chars()),
                 ContentPiece::Counter { style, .. } => {
-                    self.counter_styles.add_symbols(style, chars);
+                    self.counter_styles.add_symbols(style, scope, chars);
                 }
                 ContentPiece::Counters {
                     separator, style, ..
                 } => {
                     chars.extend(separator.chars());
-                    self.counter_styles.add_symbols(style, chars);
+                    self.counter_styles.add_symbols(style, scope, chars);
                 }
                 ContentPiece::OpenQuote | ContentPiece::CloseQuote => {
                     add_quotes(marker.get_quotes(), chars);
@@ -65,7 +69,7 @@ impl<'a> MarkerChars<'a> {
         }
     }
 
-    fn add_list_style(&mut self, item: &ComputedValues, chars: &mut FxHashSet<char>) {
+    fn add_list_style(&mut self, node: NodeId, item: &ComputedValues, chars: &mut FxHashSet<char>) {
         let list = item.get_list();
         let has_image = match &list.list_style_image {
             Image::Url(url) => url
@@ -77,14 +81,15 @@ impl<'a> MarkerChars<'a> {
         if has_image {
             return;
         }
-        match &list.list_style_type.0 {
-            CounterStyle::None => {}
-            CounterStyle::String(text) => chars.extend(text.0.chars()),
-            CounterStyle::Name(name) => self.counter_styles.add_marker_symbols(&name.0, chars),
-            CounterStyle::Symbols { .. } => {
-                chars.insert('\u{25A1}'); // What layout draws for it.
-            }
+        let style = &list.list_style_type.0;
+        if let CounterStyle::String(text) = style {
+            chars.extend(text.0.chars());
+            return;
         }
+        let scope = self
+            .counter_styles
+            .scope(node, None, LonghandId::ListStyleType);
+        self.counter_styles.add_marker_symbols(style, scope, chars);
     }
 }
 
@@ -120,7 +125,7 @@ mod tests {
         let marker = marker.expect("marker style");
         let content = extract_box_style(&marker);
         let mut chars = FxHashSet::default();
-        MarkerChars::new(&doc).add(&style, &marker, &content, &mut chars);
+        MarkerChars::new(&doc).add(item, &style, &marker, &content, &mut chars);
         let mut shown: Vec<char> = chars.into_iter().collect();
         shown.sort_unstable();
         shown.into_iter().collect()
@@ -135,6 +140,7 @@ mod tests {
             ("li{list-style-type:unknown}", " -.0123456789"),
             ("li{list-style-type:lower-roman}", " -.0123456789cdilmvx"),
             ("li{list-style-type:'>> '}", " >"),
+            ("li{list-style-type:symbols(cyclic 'p' 'q')}", " pq"),
             ("li{list-style-type:none}", ""),
             ("li{list-style-image:linear-gradient(red,red)}", ""),
         ] {
@@ -175,6 +181,7 @@ mod tests {
             ("''", ""),
             ("'ab' 'ba'", "ab"),
             ("counter(n)", "-0123456789"),
+            ("counter(n,symbols(fixed 'p'))", "-0123456789p"),
             ("'a' counters(n,'/',square)", "/a\u{25AA}"),
             ("open-quote", "<>[]"),
             ("no-open-quote 'a'", "a"),

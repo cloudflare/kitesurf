@@ -6,11 +6,16 @@ use std::iter;
 use std::rc::Rc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use style::counter_style::{CounterBound, CounterStyleRule, Fallback, Negative, Pad, Symbol, System};
+use style::counter_style::{
+    CounterBound, CounterStyle, CounterStyleRule, Fallback, Negative, Pad, Symbol, Symbols,
+    SymbolsType, System,
+};
+use style::properties::LonghandId;
+use style::selector_parser::PseudoElement;
 use style::values::specified::Integer;
 use style::values::CustomIdent;
 use style::Atom;
-use wave_dom::Document;
+use wave_dom::{Document, NodeId};
 use wave_text::bidi_segment::grapheme_boundaries;
 
 use super::{
@@ -22,132 +27,210 @@ use super::{
 /// a huge value in a symbolic, additive or padded style from allocating without bound.
 const MAX_GENERATED_CHARS: u64 = 120;
 
-/// The author `@counter-style` rules in effect for one box build, resolved on first use.
-/// Without any such rule `doc` is `None`, so formatting never looks a name up.
-#[derive(Default)]
+/// A name and the tree to look it up from, which is a shadow root or the document. A style that
+/// is resolved goes by the tree that has its rule.
+type StyleKey = (NodeId, Atom);
+
+/// The author counter styles in effect for one box build, resolved on first use. Most pages have
+/// no rule for one, so formatting does not look any name up there.
 pub(crate) struct AuthorCounterStyles<'a> {
-    doc: Option<&'a Document>,
-    resolved: FxHashMap<Atom, Rc<ResolvedStyle>>,
+    doc: &'a Document,
+    has_rules: bool,
+    has_shadow_rules: bool,
+    resolved: FxHashMap<StyleKey, Rc<ResolvedStyle>>,
 }
 
 impl<'a> AuthorCounterStyles<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
+        let has_shadow_rules = doc.has_shadow_counter_style_rules();
         Self {
-            doc: doc.has_counter_style_rules().then_some(doc),
+            doc,
+            has_rules: has_shadow_rules || doc.has_counter_style_rules(),
+            has_shadow_rules,
             resolved: FxHashMap::default(),
         }
     }
 
-    pub(crate) fn defines(&self, name: &Atom) -> bool {
-        self.read_rule(name, |_| ()).is_some()
+    /// The tree to look the names up from in the value that `node`, or its `pseudo`, has for
+    /// `property`. It costs a walk over rules, which only a page with shadow rules needs.
+    pub(crate) fn scope(
+        &self,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        property: LonghandId,
+    ) -> NodeId {
+        if self.has_shadow_rules {
+            self.doc.declaring_tree(node, pseudo, property)
+        } else {
+            self.doc.root()
+        }
+    }
+
+    /// The style behind `value` if an author made it, by a rule or by `symbols()`. Everything else
+    /// is built in, and does not need the parts that rules can set.
+    pub(crate) fn find(
+        &mut self,
+        value: &CounterStyle,
+        scope: NodeId,
+    ) -> Option<Rc<ResolvedStyle>> {
+        if let CounterStyle::Name(name) = value {
+            if !self.has_rules || self.doc.counter_style_tree(&name.0, scope).is_none() {
+                return None;
+            }
+        }
+        self.describe(value, scope)
+    }
+
+    fn describe(&mut self, value: &CounterStyle, scope: NodeId) -> Option<Rc<ResolvedStyle>> {
+        match value {
+            CounterStyle::Name(name) => Some(self.resolve(scope, &name.0)),
+            CounterStyle::Symbols { ty, symbols } => {
+                Some(Rc::new(ResolvedStyle::anonymous(*ty, symbols)))
+            }
+            CounterStyle::None | CounterStyle::String(_) => None,
+        }
     }
 
     /// Format `value` as `counter()` does, without the prefix and suffix that only markers
     /// show. A name that no rule or built-in style defines formats as decimal.
-    pub(crate) fn format(&mut self, name: &Atom, value: i32) -> String {
-        if !self.defines(name) {
-            let kind = CounterStyleKind::from_name(name).unwrap_or(CounterStyleKind::Decimal);
-            return format_counter_value(value, kind);
+    pub(crate) fn format(&mut self, style: &CounterStyle, scope: NodeId, value: i32) -> String {
+        if let Some(author) = self.find(style, scope) {
+            return self.format_author(&author, value);
         }
+        let kind = match style {
+            CounterStyle::Name(name) => CounterStyleKind::from_name(&name.0),
+            _ => None,
+        };
+        format_counter_value(value, kind.unwrap_or(CounterStyleKind::Decimal))
+    }
+
+    /// Format a list marker: the affixes stay those of `style` even when the value itself comes
+    /// from a fallback style.
+    pub(crate) fn format_marker(&mut self, style: &Rc<ResolvedStyle>, value: i32) -> String {
+        let text = self.format_author(style, value);
+        format!("{}{text}{}", style.prefix, style.suffix)
+    }
+
+    fn format_author(&mut self, style: &Rc<ResolvedStyle>, value: i32) -> String {
         let mut tried = FxHashSet::default();
-        let mut current = name.clone();
-        while &*current != "decimal" && tried.insert(current.clone()) {
-            let style = self.resolve(&current);
+        let mut current = Some(Rc::clone(style));
+        while let Some(style) = current {
             if let Some(text) = style.represent(value) {
                 return text;
             }
-            current = style.fallback.clone();
+            current = self.fallback_of(&style, &mut tried);
         }
         value.to_string()
     }
 
-    /// Format a list marker: the affixes stay those of `name` even when the value itself
-    /// comes from a fallback style.
-    pub(crate) fn format_marker(&mut self, name: &Atom, value: i32) -> String {
-        let text = self.format(name, value);
-        let style = self.resolve(name);
-        format!("{}{text}{}", style.prefix, style.suffix)
+    /// The style to try after `style`. `None` means decimal, which formats every value and is also
+    /// what a loop of fallbacks ends in.
+    fn fallback_of(
+        &mut self,
+        style: &ResolvedStyle,
+        tried: &mut FxHashSet<StyleKey>,
+    ) -> Option<Rc<ResolvedStyle>> {
+        let (scope, name) = style.fallback.as_ref()?;
+        let is_new = tried.insert((*scope, name.clone()));
+        is_new.then(|| self.resolve(*scope, name))
     }
 
-    /// Add every character that `format` can return for `name`. Fonts are requested before layout
+    /// Add every character that `format` can return for `style`. Fonts are requested before layout
     /// counts anything, when the value is not known yet.
-    pub(crate) fn add_symbols(&mut self, name: &Atom, chars: &mut FxHashSet<char>) {
+    pub(crate) fn add_symbols(
+        &mut self,
+        style: &CounterStyle,
+        scope: NodeId,
+        chars: &mut FxHashSet<char>,
+    ) {
+        if let Some(style) = self.describe(style, scope) {
+            self.add_described_symbols(&style, chars);
+        }
+    }
+
+    /// Add every character that a marker of `style` can show. As in `format_marker`, the affixes of
+    /// a fallback style never do.
+    pub(crate) fn add_marker_symbols(
+        &mut self,
+        style: &CounterStyle,
+        scope: NodeId,
+        chars: &mut FxHashSet<char>,
+    ) {
+        if let Some(style) = self.describe(style, scope) {
+            self.add_described_symbols(&style, chars);
+            chars.extend(style.prefix.chars().chain(style.suffix.chars()));
+        }
+    }
+
+    fn add_described_symbols(&mut self, style: &Rc<ResolvedStyle>, chars: &mut FxHashSet<char>) {
         let mut tried = FxHashSet::default();
-        let mut current = name.clone();
-        while &*current != "decimal" && tried.insert(current.clone()) {
-            let style = self.resolve(&current);
+        let mut current = Some(Rc::clone(style));
+        while let Some(style) = current {
             style.add_symbols(chars);
             if style.formats_every_value() {
                 return;
             }
-            current = style.fallback.clone();
+            current = self.fallback_of(&style, &mut tried);
         }
         chars.extend("-0123456789".chars());
     }
 
-    /// Add every character that `format_marker` can return for `name`: as there, the affixes of
-    /// a fallback style never show.
-    pub(crate) fn add_marker_symbols(&mut self, name: &Atom, chars: &mut FxHashSet<char>) {
-        self.add_symbols(name, chars);
-        let style = self.resolve(name);
-        chars.extend(style.prefix.chars().chain(style.suffix.chars()));
-    }
-
-    fn read_rule<R>(&self, name: &Atom, read: impl FnOnce(&CounterStyleRule) -> R) -> Option<R> {
-        self.doc?.with_counter_style_rule(name, read)
-    }
-
-    fn resolve(&mut self, name: &Atom) -> Rc<ResolvedStyle> {
-        let mut chain: Vec<(Atom, CounterStyleRule)> = Vec::new();
+    /// The style that `name` means in `scope`: that of an author rule, or a built-in one. The names
+    /// in a rule are looked up from the tree of that rule, not from `scope`.
+    fn resolve(&mut self, scope: NodeId, name: &Atom) -> Rc<ResolvedStyle> {
+        let doc = self.doc;
+        let mut chain: Vec<(StyleKey, CounterStyleRule)> = Vec::new();
         let mut positions = FxHashMap::default();
-        let mut current = name.clone();
+        let mut next = (scope, name.clone());
         let mut style = loop {
-            if let Some(style) = self.resolved.get(&current) {
+            let tree = doc.counter_style_tree(&next.1, next.0);
+            let key = (tree.unwrap_or(doc.root()), next.1);
+            if let Some(style) = self.resolved.get(&key) {
                 break Rc::clone(style);
             }
             // Every member of an `extends` cycle extends decimal instead of the next member, so
             // none of them may pass its descriptors on to another.
-            if let Some(&first) = positions.get(&current) {
+            if let Some(&first) = positions.get(&key) {
                 let decimal = Rc::new(ResolvedStyle::predefined(CounterStyleKind::Decimal));
-                for (name, rule) in chain.drain(first + 1..) {
-                    self.extend(name, &decimal, &rule);
+                for (key, rule) in chain.drain(first + 1..) {
+                    self.extend(key, &decimal, &rule);
                 }
                 break decimal;
             }
-            let Some(rule) = self.read_rule(&current, CounterStyleRule::clone) else {
-                let kind = CounterStyleKind::from_name(&current);
+            let Some(rule) = doc.counter_style_rule(&key.1, key.0) else {
+                let kind = CounterStyleKind::from_name(&key.1);
                 let kind = kind.unwrap_or(CounterStyleKind::Decimal);
                 let style = Rc::new(ResolvedStyle::predefined(kind));
-                self.resolved.insert(current, Rc::clone(&style));
+                self.resolved.insert(key, Rc::clone(&style));
                 break style;
             };
             let base = match rule.resolved_system() {
-                System::Extends(base) => Some(base.0.clone()),
+                System::Extends(base) => Some((key.0, base.0.clone())),
                 _ => None,
             };
-            positions.insert(current.clone(), chain.len());
-            chain.push((current, rule));
+            positions.insert(key.clone(), chain.len());
+            chain.push((key, rule));
             match base {
-                Some(base) => current = base,
+                Some(base) => next = base,
                 None => break Rc::new(ResolvedStyle::initial()),
             }
         };
-        for (name, rule) in chain.into_iter().rev() {
-            style = self.extend(name, &style, &rule);
+        for (key, rule) in chain.into_iter().rev() {
+            style = self.extend(key, &style, &rule);
         }
         style
     }
 
     fn extend(
         &mut self,
-        name: Atom,
+        key: StyleKey,
         base: &ResolvedStyle,
         rule: &CounterStyleRule,
     ) -> Rc<ResolvedStyle> {
         let mut style = base.clone();
-        style.apply(rule);
+        style.apply(rule, key.0);
         let style = Rc::new(style);
-        self.resolved.insert(name, Rc::clone(&style));
+        self.resolved.insert(key, Rc::clone(&style));
         style
     }
 }
@@ -165,7 +248,7 @@ enum Algorithm {
 /// A counter style with every descriptor filled in, from its own rule, the styles it extends
 /// and the initial values. Empty `ranges` mean `auto`, which depends on the algorithm.
 #[derive(Clone, Debug)]
-struct ResolvedStyle {
+pub(crate) struct ResolvedStyle {
     algorithm: Algorithm,
     symbols: Rc<[String]>,
     additive: Rc<[(i64, String)]>,
@@ -174,7 +257,7 @@ struct ResolvedStyle {
     suffix: String,
     ranges: Rc<[(i64, i64)]>,
     pad: (usize, String),
-    fallback: Atom,
+    fallback: Option<StyleKey>,
 }
 
 impl ResolvedStyle {
@@ -188,7 +271,25 @@ impl ResolvedStyle {
             suffix: ". ".to_owned(),
             ranges: Rc::new([]),
             pad: (0, String::new()),
-            fallback: Atom::from("decimal"),
+            fallback: None,
+        }
+    }
+
+    /// The style that `symbols()` makes. It differs from a rule with the same system and symbols
+    /// in its suffix, which is only a space.
+    fn anonymous(ty: SymbolsType, symbols: &Symbols) -> Self {
+        let algorithm = match ty {
+            SymbolsType::Cyclic => Algorithm::Cyclic,
+            SymbolsType::Numeric => Algorithm::Numeric,
+            SymbolsType::Alphabetic => Algorithm::Alphabetic,
+            SymbolsType::Symbolic => Algorithm::Symbolic,
+            SymbolsType::Fixed => Algorithm::Fixed(1),
+        };
+        Self {
+            algorithm,
+            symbols: symbols.0.iter().map(symbol_text).collect(),
+            suffix: " ".to_owned(),
+            ..Self::initial()
         }
     }
 
@@ -260,7 +361,7 @@ impl ResolvedStyle {
         }
     }
 
-    fn apply(&mut self, rule: &CounterStyleRule) {
+    fn apply(&mut self, rule: &CounterStyleRule, tree: NodeId) {
         self.algorithm = match rule.resolved_system() {
             System::Extends(_) => self.algorithm,
             System::Cyclic => Algorithm::Cyclic,
@@ -305,7 +406,7 @@ impl ResolvedStyle {
             self.pad = (length.unwrap_or(0), symbol_text(symbol));
         }
         if let Some(Fallback(CustomIdent(name))) = &descriptors.fallback {
-            self.fallback = name.clone();
+            self.fallback = Some((tree, name.clone()));
         }
     }
 
@@ -476,6 +577,8 @@ fn bound(bound: &CounterBound, infinite: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::AuthorCounterStyles;
+    use style::counter_style::CounterStyle;
+    use style::values::CustomIdent;
     use style::Atom;
     use wave_dom::Document;
 
@@ -487,11 +590,15 @@ mod tests {
         doc
     }
 
+    fn named(name: &str) -> CounterStyle {
+        CounterStyle::Name(CustomIdent(Atom::from(name)))
+    }
+
     fn assert_counters(css: &str, expected: &[(&str, i32, &str)]) {
         let doc = document(css);
         let mut styles = AuthorCounterStyles::new(&doc);
         for &(name, value, text) in expected {
-            let actual = styles.format(&Atom::from(name), value);
+            let actual = styles.format(&named(name), doc.root(), value);
             assert_eq!(actual, text, "{name} {value}");
         }
     }
@@ -637,7 +744,10 @@ mod tests {
              @counter-style dot { system: extends disc; }",
         );
         let mut styles = AuthorCounterStyles::new(&doc);
-        let mut marker = |name: &str, value| styles.format_marker(&Atom::from(name), value);
+        let mut marker = |name: &str, value| {
+            let style = styles.find(&named(name), doc.root());
+            styles.format_marker(&style.expect("author style"), value)
+        };
         assert_eq!(marker("paren", 1), "(a) ");
         assert_eq!(marker("paren", 2), "(2) ");
         assert_eq!(marker("bare", 1), "<1>");

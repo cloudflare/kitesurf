@@ -4598,31 +4598,53 @@ impl Document {
         self.author_stylesheets.iter().map(|entry| &entry.sheet)
     }
 
-    fn author_counter_styles(
+    /// The `@counter-style` rules in effect in `tree`, a shadow root or the document. Stylo applied
+    /// media, disabled sheets and layer order when styles were last resolved.
+    fn counter_styles_in(
         &self,
-    ) -> Option<&LayerOrderedMap<ServoArc<Locked<CounterStyleRule>>>> {
-        let mut origins = self.stylist.iter_extra_data_origins();
-        let (data, _) = origins.find(|(_, origin)| *origin == Origin::Author)?;
-        Some(&data.counter_styles)
+        tree: NodeId,
+    ) -> &LayerOrderedMap<ServoArc<Locked<CounterStyleRule>>> {
+        let data = match self.shadow_root_data(tree) {
+            Some(shadow) => &*shadow.cascade_data,
+            None => self
+                .stylist
+                .cascade_data()
+                .borrow_for_origin(Origin::Author),
+        };
+        &data.extra_data().counter_styles
     }
 
-    /// Whether any `@counter-style` rule of the document's author sheets is in effect, as of
-    /// the last style resolution.
+    /// Whether any `@counter-style` rule of the document's author sheets is in effect. Shadow trees
+    /// do not count, because `has_shadow_counter_style_rules` asks for those.
     pub fn has_counter_style_rules(&self) -> bool {
-        self.author_counter_styles()
-            .is_some_and(|rules| !rules.is_empty())
+        !self.counter_styles_in(self.root).is_empty()
     }
 
-    /// Read the author `@counter-style` rule that defines `name`. Stylo has already applied
-    /// media conditions, disabled sheets and layer order.
-    pub fn with_counter_style_rule<R>(
-        &self,
-        name: &style::Atom,
-        read: impl FnOnce(&CounterStyleRule) -> R,
-    ) -> Option<R> {
-        let rule = self.author_counter_styles()?.get(name)?;
+    /// Whether any shadow tree has a `@counter-style` rule. Only then can one name mean different
+    /// rules, and only then does it matter which tree uses it.
+    pub fn has_shadow_counter_style_rules(&self) -> bool {
+        (0..self.shadows.len() as u32)
+            .filter_map(|index| self.shadows.get(index))
+            .any(|shadow| !shadow.cascade_data.extra_data().counter_styles.is_empty())
+    }
+
+    /// The tree with the author rule that `name` means in `scope`: that tree itself, or the nearest
+    /// one around it that has a rule. `None` leaves the name to the built-in styles.
+    pub fn counter_style_tree(&self, name: &style::Atom, scope: NodeId) -> Option<NodeId> {
+        let mut tree = scope;
+        while self.counter_styles_in(tree).get(name).is_none() {
+            let host = self.shadow_root_data(tree)?.host;
+            tree = self.containing_shadow_root_id(host).unwrap_or(self.root);
+        }
+        Some(tree)
+    }
+
+    /// The author rule for `name` in `tree` itself, which `counter_style_tree` finds. It is a copy,
+    /// because a caller that resolves `extends` holds several rules at once.
+    pub fn counter_style_rule(&self, name: &style::Atom, tree: NodeId) -> Option<CounterStyleRule> {
+        let rule = self.counter_styles_in(tree).get(name)?;
         let guard = self.shared_lock.read();
-        Some(read(rule.read_with(&guard)))
+        Some(rule.read_with(&guard).clone())
     }
 
     /// Return the media attribute text stored for author stylesheet `index`.
@@ -9563,7 +9585,7 @@ mod tests {
         doc.resolve_styles();
         let defines = |doc: &Document, name: &str| {
             let name = style::Atom::from(name);
-            doc.with_counter_style_rule(&name, |_| ()).is_some()
+            doc.counter_style_tree(&name, doc.root()).is_some()
         };
         assert!(defines(&doc, "one"));
         assert!(!defines(&doc, "two"));
