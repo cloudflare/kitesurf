@@ -1335,7 +1335,8 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     }
     let base_grid_border = pb_block + if st.rows.is_empty() { 0.0 } else { rows.iter().sum::<f32>() + sy * (st.rows.len() as f32 + 1.0) };
     let desired_grid = explicit_border_h.unwrap_or(base_grid_border);
-    let target_grid_border = desired_grid.max(min_h).min(max_h.max(min_h));
+    // A height or a maximum height never makes a table shorter than its rows.
+    let target_grid_border = desired_grid.max(min_h).min(max_h.max(min_h)).max(base_grid_border);
     if target_grid_border > base_grid_border + 1e-4 && !rows.is_empty() {
         distribute_row_extra(&mut rows, &row_definite, target_grid_border - base_grid_border);
         for slot in &mut row_definite { *slot = true; }
@@ -2844,7 +2845,7 @@ mod tests {
         let r = row(&mut tree, table, BoxStyle::default());
         cell(&mut tree, r, px(100.0, 80.0), 1, 1);
         let (frags, root) = layout(&tree, table);
-        close(abs_rect(&frags, root, table).height, 50.0);
+        close(abs_rect(&frags, root, table).height, 80.0);
     }
 
     #[test]
