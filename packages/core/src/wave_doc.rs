@@ -27,7 +27,7 @@ use wave_layout::style_extract::{
     extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry,
 };
 use wave_layout::LayoutEngine;
-use wave_paint::DisplayListBuilder;
+use wave_paint::{DisplayListBuilder, Rgba8};
 use wave_text::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFamily, UnicodeRange};
 use wave_text::TextContext;
 
@@ -60,6 +60,7 @@ pub enum CoreImageData {
         natural_height: Option<f32>,
         aspect_ratio: Option<f32>,
         viewport: crate::svg_snapshot::SvgViewport,
+        background: Option<Rgba8>,
     },
 }
 
@@ -1990,6 +1991,7 @@ impl WaveDoc {
                     natural_height: parsed.natural_height,
                     aspect_ratio: parsed.aspect_ratio,
                     viewport,
+                    background: parsed.background,
                 });
             }
         }

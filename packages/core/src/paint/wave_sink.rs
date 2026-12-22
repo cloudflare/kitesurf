@@ -32,7 +32,7 @@ use wave_text::fonts::{FontFamilyRef, FontId, FontStyle, GenericFamily};
 use wave_text::shape::{ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
 
 use crate::paint::scene_record::{RecordingScene, ENGINE_KEY_MARKER};
-use crate::svg_snapshot::{decode_svg_raster, image_transform, SvgViewport};
+use crate::svg_snapshot::{decode_svg_raster, image_transform};
 use crate::wave_doc::{CoreImageData, WaveDoc};
 
 const LAYER_CLIP_BOUND: f64 = 1.0e5;
@@ -146,7 +146,9 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
 
     fn background_image_work(&self, _node: NodeId, url: &str) -> Option<u64> {
         match self.doc.image_cache.get(url)? {
-            CoreImageData::Svg { tree, .. } => Some(svg_tree_work(tree)),
+            CoreImageData::Svg {
+                tree, background, ..
+            } => Some(svg_tree_work(tree) + u64::from(background.is_some())),
             CoreImageData::Raster { .. } => None,
         }
     }
@@ -948,7 +950,17 @@ impl<'a> WaveRecordingSink<'a> {
                 height,
                 rgba,
             } => self.paint_raster_image(rect, *width, *height, rgba, *hash),
-            CoreImageData::Svg { tree, viewport, .. } => {
+            CoreImageData::Svg {
+                tree,
+                viewport,
+                background,
+                ..
+            } => {
+                // The root is the canvas of the image, so its background also fills the bars that
+                // `preserveAspectRatio` can leave around the viewBox.
+                if let Some(color) = background {
+                    self.fill_rect(rect, *color);
+                }
                 let transform =
                     image_transform(viewport, f64::from(rect.width), f64::from(rect.height));
                 self.paint_svg_tree_mapped(rect, tree, transform);
@@ -1401,10 +1413,8 @@ impl PaintSink for WaveRecordingSink<'_> {
             self.paint_raster_image(rect, width, height, rgba, image_hash);
             return;
         }
-        if let Some((tree, viewport)) = find_svg_by_hash(doc, image_hash) {
-            let transform =
-                image_transform(&viewport, f64::from(rect.width), f64::from(rect.height));
-            self.paint_svg_tree_mapped(rect, tree, transform);
+        if let Some(image) = find_svg_by_hash(doc, image_hash) {
+            self.paint_image_data(rect, image);
         }
     }
 
@@ -1903,21 +1913,14 @@ fn find_raster_by_hash(doc: &WaveDoc, hash: u64) -> Option<(u32, u32, &Arc<Vec<u
     None
 }
 
-fn find_svg_by_hash(doc: &WaveDoc, hash: u64) -> Option<(&usvg::Tree, SvgViewport)> {
-    for image in doc.image_cache.values().chain(doc.images.values()) {
-        if let CoreImageData::Svg {
-            hash: image_hash,
-            tree,
-            viewport,
-            ..
-        } = image
-        {
-            if *image_hash == hash {
-                return Some((tree.as_ref(), *viewport));
-            }
-        }
-    }
-    None
+fn find_svg_by_hash(doc: &WaveDoc, hash: u64) -> Option<&CoreImageData> {
+    let mut images = doc.image_cache.values().chain(doc.images.values());
+    images.find(|image| match image {
+        CoreImageData::Svg {
+            hash: image_hash, ..
+        } => *image_hash == hash,
+        CoreImageData::Raster { .. } => false,
+    })
 }
 
 fn svg_tree_sizes(rect: PhysicalRect, tree: &usvg::Tree) -> Option<(f64, f64, f64, f64)> {
