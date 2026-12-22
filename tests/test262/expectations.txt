@@ -16,6 +16,7 @@ F test/annexB/language/expressions/strict-does-not-equals/emulates-undefined.js
 F test/annexB/language/expressions/strict-equals/emulates-undefined.js
 F test/annexB/language/expressions/yield/star-iterable-return-emulates-undefined-throws-when-called.js
 F test/annexB/language/expressions/yield/star-iterable-throw-emulates-undefined-throws-when-called.js
+F test/annexB/language/function-code/block-decl-func-skip-arguments.js
 F test/annexB/language/statements/class/subclass/superclass-emulates-undefined.js
 F test/annexB/language/statements/class/subclass/superclass-prototype-emulates-undefined.js
 F test/annexB/language/statements/const/dstr/array-pattern-emulates-undefined.js
@@ -263,14 +264,8 @@ F test/staging/sm/extensions/arguments-property-access-in-function.js
 F test/staging/sm/extensions/string-literal-getter-setter-decompilation.js
 F test/staging/sm/generators/runtime.js
 F test/staging/sm/generators/yield-star-throw-htmldda.js
-F test/staging/sm/lexical-environment/block-scoped-functions-annex-b-arguments.js
-F test/staging/sm/lexical-environment/block-scoped-functions-annex-b-label.js
-F test/staging/sm/lexical-environment/block-scoped-functions-deprecated-redecl.js
-F test/staging/sm/lexical-environment/block-scoped-functions-hoisted-tdz.js
-F test/staging/sm/lexical-environment/var-in-catch-body-annex-b-eval.js
 F test/staging/sm/regress/regress-541455.js
 F test/staging/sm/regress/regress-559438.js
 F test/staging/sm/regress/regress-584355.js
-F test/staging/sm/regress/regress-602621.js
 F test/staging/source-phase-imports/import-source-source-text-module.js
 F test/staging/source-phase-imports/module-source-prototype-chain.js
