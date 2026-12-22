@@ -7,12 +7,12 @@
 
 use core::ops::BitOr;
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::value::{ObjectId, ShapeId};
+use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 
 mod dict;
 pub use dict::{DictEntry, DictObject};
@@ -230,8 +230,17 @@ impl Shape {
 pub struct ShapeTable {
     shapes: Vec<Shape>,
     names: Vec<HashMap<Atom, PropSlot, FxBuildHasher>>,
+    /// The symbols that name a property in any shape. They live as long as the shapes do, which
+    /// is forever: another symbol with the id of a freed one would find its property.
+    symbols: HashSet<SymbolId, FxBuildHasher>,
     proto_epochs: [u32; PROTO_EPOCH_BUCKETS],
     global_proto_epoch: u64,
+}
+
+/// The symbol a property is named by, if the collector could free it.
+pub(crate) fn collectable_symbol(name: Atom) -> Option<SymbolId> {
+    name.symbol_id()
+        .filter(|id| id.is_gc_managed() && !crate::vm::is_private_atom(name))
 }
 
 impl Default for ShapeTable {
@@ -250,6 +259,7 @@ impl ShapeTable {
         Self {
             shapes,
             names: Vec::new(),
+            symbols: HashSet::default(),
             proto_epochs: [0; PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
         }
@@ -271,6 +281,11 @@ impl ShapeTable {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.shapes.len() <= ShapeId::FIRST_DYNAMIC as usize
+    }
+
+    /// The symbols that name a property in any shape, as roots for the collector.
+    pub(crate) fn symbols(&self) -> impl Iterator<Item = Value> + '_ {
+        self.symbols.iter().copied().map(Value::from_symbol)
     }
 
     /// Visits every atom referenced by the shape tree.
@@ -446,6 +461,7 @@ impl ShapeTable {
             lookup,
         });
         self.record_transition(parent, atom, flags, id);
+        self.symbols.extend(collectable_symbol(atom));
         if flags.invalidates_prototype_ic() {
             self.bump_all_proto_epochs();
         }
