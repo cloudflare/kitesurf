@@ -144,6 +144,7 @@ const FLAG_IS_INLINE_LEVEL: u32 = 1 << 15;
 const FLAG_SKIPS_CONTENTS: u32 = 1 << 16;
 const FLAG_ANCHOR_ZERO_X: u32 = 1 << 17;
 const FLAG_ANCHOR_ZERO_Y: u32 = 1 << 18;
+const FLAG_LINE_BASELINE: u32 = 1 << 19;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -270,6 +271,12 @@ impl Fragment {
     pub fn set_last_baseline(&mut self, value: Option<f32>) {
         self.last_baseline = value.unwrap_or(f32::NAN);
     }
+
+    #[inline]
+    pub fn line_baseline(&self) -> bool { self.flags & FLAG_LINE_BASELINE != 0 }
+
+    #[inline]
+    pub fn set_line_baseline(&mut self, value: bool) { self.set_flag(FLAG_LINE_BASELINE, value); }
 
     #[inline]
     pub fn is_stacking_context(&self) -> bool {
@@ -536,6 +543,7 @@ pub struct FragmentInit {
     scroll_overflow: Option<PhysicalSize>,
     first_baseline: Option<f32>,
     last_baseline: Option<f32>,
+    line_baseline: bool,
     z_index: Option<i32>,
     is_stacking_context: bool,
     is_positioned: bool,
@@ -560,6 +568,7 @@ impl FragmentInit {
             scroll_overflow: None,
             first_baseline: None,
             last_baseline: None,
+            line_baseline: false,
             z_index: None,
             is_stacking_context: false,
             is_positioned: false,
@@ -605,6 +614,12 @@ impl FragmentInit {
     pub fn baselines(mut self, first: Option<f32>, last: Option<f32>) -> Self {
         self.first_baseline = first;
         self.last_baseline = last;
+        self
+    }
+
+    #[inline]
+    pub fn line_baseline(mut self, value: bool) -> Self {
+        self.line_baseline = value;
         self
     }
 
@@ -734,6 +749,7 @@ impl FragmentTree {
         let mut fragment = Fragment::new(init.box_id, init.node_id, init.border_rect);
         fragment.set_first_baseline(init.first_baseline);
         fragment.set_last_baseline(init.last_baseline);
+        fragment.set_line_baseline(init.line_baseline);
         fragment.set_stacking_context(init.is_stacking_context);
         fragment.set_positioned(init.is_positioned);
         fragment.set_float(init.is_float);

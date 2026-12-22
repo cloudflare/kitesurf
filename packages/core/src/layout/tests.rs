@@ -84,6 +84,7 @@ mod nested_inline_abspos;
 mod nested_svg_rect;
 mod nowrap_leading_inline_box;
 mod offset_parent_fixed;
+mod orphan_space;
 mod orthogonal_contribution;
 mod position_inline_cb;
 mod positioned_grids;

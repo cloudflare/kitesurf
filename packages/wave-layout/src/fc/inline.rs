@@ -1049,7 +1049,9 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             if orthogonal || !overflow_visible {
                 fallback
             } else {
-                last_baseline.or(first_baseline).unwrap_or(if empty_control { content_bottom } else { fallback })
+                let line = ctx.fragments.get(fragment).is_some_and(|f| f.line_baseline());
+                let default = if empty_control { content_bottom } else { fallback };
+                if line { last_baseline.or(first_baseline).unwrap_or(default) } else { default }
             }
         } else {
             first_baseline.or(last_baseline).unwrap_or(fallback)
@@ -1294,6 +1296,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             .margin(edges.margin)
             .scroll_overflow(scroll)
             .baselines(first_baseline, last_baseline)
+            .line_baseline(first_baseline.is_some())
             .z_index(style.z_index)
             .stacking_context(stacking)
             .positioned(style.position != PositionKind::Static)

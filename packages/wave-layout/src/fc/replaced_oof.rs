@@ -999,7 +999,14 @@ pub fn record_sticky_constraint_in(
     let kind = ctx.boxes.get(box_id).map(|node| node.kind);
     let table_part = matches!(
         kind,
-        Some(BoxKind::TableCell | BoxKind::Table | BoxKind::TableRow)
+        Some(
+            BoxKind::TableCell
+                | BoxKind::Table
+                | BoxKind::TableRow
+                | BoxKind::TableRowGroup
+                | BoxKind::TableHeaderGroup
+                | BoxKind::TableFooterGroup
+        )
     );
     let fallback_scroll = scroll_container.filter(|&sc| Some(sc) != ctx.fragments.root());
     let vertical_box = ancestor_scroll_container_box(ctx, box_id, false);

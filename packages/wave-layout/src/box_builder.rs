@@ -965,12 +965,16 @@ impl Builder<'_> {
             {
                 i += 1;
             }
-            let run = self.trim_collapsible_table_whitespace(&children[start..i]);
+            let run: Vec<BoxId> = children[start..i]
+                .iter()
+                .copied()
+                .filter(|&child| !self.is_collapsible_table_whitespace(child))
+                .collect();
             if run.is_empty() {
                 continue;
             }
             let cell = self.alloc_anonymous(BoxKind::TableCell, style);
-            for &child in run {
+            for &child in &run {
                 self.inline_invalid_replaced(child);
             }
             let children = self.wrap_orphan_table_children(run.to_vec(), style, BoxKind::TableCell);
@@ -1043,8 +1047,8 @@ impl Builder<'_> {
                 i += 1;
                 continue;
             }
-            // Merge orphan table internals across collapsible whitespace between them,
-            // but keep trailing whitespace after the last orphan (CSS 2.1 §17.2.1).
+            // Merge orphan table internals across collapsible whitespace between them; the
+            // loop also skips the run after the last orphan, which is dropped with the group.
             let start = i;
             let mut last_orphan = i;
             i += 1;
@@ -1059,7 +1063,6 @@ impl Builder<'_> {
                     break;
                 }
             }
-            i = last_orphan + 1;
             let display = if inline_parent {
                 DisplayMode::InlineTable
             } else {
@@ -3840,7 +3843,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_parent_wraps_orphan_cells_as_inline_table_preserving_outer_space() {
+    fn inline_parent_drops_space_after_orphan_cells() {
         let doc = parse_resolved(
             "<span id=\"host\"><span>a</span> \
              <span style=\"display:table-cell\">b</span> \
@@ -3855,7 +3858,6 @@ mod tests {
                 BoxKind::Inline,
                 BoxKind::Text,
                 BoxKind::Table,
-                BoxKind::Text,
                 BoxKind::Inline,
             ]
         );
@@ -3872,7 +3874,7 @@ mod tests {
     }
 
     #[test]
-    fn table_row_preserves_interior_and_pre_whitespace() {
+    fn table_row_drops_collapsible_space_but_keeps_pre() {
         let doc = parse_resolved(
             "<div id=\"r1\" style=\"display:table-row\"> \
              <span>a</span> <span>b</span> </div>\
@@ -3884,10 +3886,7 @@ mod tests {
         let tree = build_box_tree(&doc);
         let r1 = box_for(&tree, &doc, "r1");
         let c1 = expect_child(&tree, r1, BoxKind::TableCell);
-        assert_eq!(
-            child_kinds(&tree, c1),
-            [BoxKind::Inline, BoxKind::Text, BoxKind::Inline]
-        );
+        assert_eq!(child_kinds(&tree, c1), [BoxKind::Inline, BoxKind::Inline]);
         let r2 = box_for(&tree, &doc, "r2");
         let r2_cells: Vec<_> = tree.children(r2).collect();
         assert_eq!(r2_cells.len(), 3);

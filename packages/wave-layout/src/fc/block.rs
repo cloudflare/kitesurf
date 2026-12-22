@@ -10,7 +10,7 @@ use crate::context::{
     OofStaticPosition,
 };
 use crate::fc::LayoutCtx;
-use crate::fragment::{FragmentInit, FragmentMark};
+use crate::fragment::{Fragment, FragmentInit, FragmentMark};
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
     PhysicalRect, PhysicalSize, WritingMode,
@@ -513,6 +513,7 @@ mod inner {
             parent_margin_bottom: margin_block_end_initial,
             bfc_inline_offset, bfc_block_offset, bfc_container_inline,
             first_baseline: None, last_baseline: None,
+            first_line_baseline: false, last_line_baseline: false,
             ink: PhysicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
             max_x: 0.0, max_y: 0.0, min_x: 0.0, min_y: 0.0, intrinsic: IntrinsicAccum::default(),
             has_solid_child: false,
@@ -522,7 +523,7 @@ mod inner {
         let legend_layout = rendered_legend.and_then(|legend| walker.lay_out_legend(legend, border[0], padding[0]));
         walker.walk(box_id);
         walker.finish_marker();
-        let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, prev_gap, .. } = walker;
+        let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, first_line_baseline, last_line_baseline, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, prev_gap, .. } = walker;
         if ctx.boxes.has_ruby() && prev_gap > 0.0 {
             ctx.fragments.set_inline_bottom_gap(fragment_id, prev_gap);
         }
@@ -664,6 +665,7 @@ mod inner {
             fragment.border_rect = border_rect;
             fragment.set_first_baseline(first_baseline);
             fragment.set_last_baseline(last_baseline);
+            fragment.set_line_baseline(if first_baseline.is_some() { first_line_baseline } else { last_line_baseline });
         }
         if multicol_spec.is_some() {
             crate::fc::multicol::update_baselines(&mut *ctx.fragments, fragment_id, style);
@@ -732,6 +734,17 @@ mod inner {
         mirrored: bool,
     }
 
+    // A table's baseline is not a line; flex, grid and inline-block baselines are.
+    fn child_line_baseline(boxes: &BoxTree, fragment: &Fragment) -> bool {
+        let kind = boxes.get(fragment.box_id).map(|node| node.kind);
+        let table = matches!(kind, Some(BoxKind::Table | BoxKind::AnonymousTableWrapper));
+        let block_container = matches!(
+            kind,
+            Some(BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::TableCell | BoxKind::TableCaption)
+        );
+        !table && (fragment.line_baseline() || !block_container)
+    }
+
     struct Walker<'a, 'b> {
         marker: Option<BoxId>,
         ctx: &'a mut LayoutCtx<'b>, exclusions: &'a mut ExclusionSpace, space: &'a ConstraintSpace,
@@ -751,6 +764,7 @@ mod inner {
         parent_margin_bottom: f32,
         bfc_inline_offset: f32, bfc_block_offset: f32, bfc_container_inline: f32,
         first_baseline: Option<f32>, last_baseline: Option<f32>,
+        first_line_baseline: bool, last_line_baseline: bool,
         ink: PhysicalRect, max_x: f32, max_y: f32, min_x: f32, min_y: f32, intrinsic: IntrinsicAccum,
         has_solid_child: bool,
         skip_child: Option<BoxId>,
@@ -1390,23 +1404,33 @@ mod inner {
         }
 
         fn update_baselines(&mut self, fragment_id: FragmentId, block_offset: f32) {
+            let boxes = self.ctx.boxes;
             if self.mode.is_vertical() {
                 let probed = self.ctx.measure_fragment(fragment_id);
                 let base = probed.block_baseline(self.mode, false);
                 let last = probed.block_baseline(self.mode, true);
+                let line = self.ctx.fragments.get(fragment_id).is_some_and(|f| child_line_baseline(boxes, f));
                 let offset = self.border_start.block + self.logical_padding.block_start + block_offset;
                 if let Some(base) = base {
-                    if self.first_baseline.is_none() { self.first_baseline = Some(offset + base); }
+                    if self.first_baseline.is_none() {
+                        self.first_baseline = Some(offset + base);
+                        self.first_line_baseline = line;
+                    }
                     self.last_baseline = last.map(|value| offset + value);
+                    self.last_line_baseline = line;
                 }
                 return;
             }
-            let Some((base, last, y)) = self.ctx.fragments.get(fragment_id).map(|f| {
-                (f.first_baseline().or(f.last_baseline()), f.last_baseline().or(f.first_baseline()), f.border_rect.y)
+            let Some((base, last, y, line)) = self.ctx.fragments.get(fragment_id).map(|f| {
+                (f.first_baseline().or(f.last_baseline()), f.last_baseline().or(f.first_baseline()), f.border_rect.y, child_line_baseline(boxes, f))
             }) else { return };
             if let Some(base) = base {
-                if self.first_baseline.is_none() { self.first_baseline = Some(y + base); }
+                if self.first_baseline.is_none() {
+                    self.first_baseline = Some(y + base);
+                    self.first_line_baseline = line;
+                }
                 self.last_baseline = last.map(|value| y + value);
+                self.last_line_baseline = line;
             }
         }
 

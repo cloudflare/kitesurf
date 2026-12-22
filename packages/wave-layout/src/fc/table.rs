@@ -1094,13 +1094,13 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
     IntrinsicSizes { min_content: min, max_content: max.max(min) }
 }
 #[rustfmt::skip]
-fn table_is_flex_item(boxes: &BoxTree, box_id: BoxId) -> bool {
+fn table_is_flex_or_grid_item(boxes: &BoxTree, box_id: BoxId) -> bool {
     let mut current = box_id;
     for _ in 0..8 {
         let Some(parent) = boxes.get(current).and_then(|node| node.parent) else { return false };
         let Some(parent_node) = boxes.get(parent) else { return false };
         match parent_node.kind {
-            BoxKind::Flex => return true,
+            BoxKind::Flex | BoxKind::Grid => return true,
             BoxKind::AnonymousTableWrapper => current = parent,
             _ => return false,
         }
@@ -1169,7 +1169,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     };
     let avail = space.fixed_inline.unwrap_or(space.available.inline).max(0.0);
     let imposed_width = space.used_inline.filter(|_| {
-        matches!(style.width, LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }) || table_is_flex_item(boxes, box_id)
+        matches!(style.width, LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }) || table_is_flex_or_grid_item(boxes, box_id)
     });
     let definite_width = imposed_width.is_some() || width_is_definite(style.width);
     let probe_cols = run.columns(&st, collapsed.as_ref(), basis, false, sx);
@@ -1517,7 +1517,11 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 apply_cell_vertical_align(run.ctx, boxes, frag, va, cell_content_h, laid[idx].natural, cell_pb, row_baseline, baseline, cell_mode);
             }
             let row_style = st.rows[r].0.and_then(|id| style_of(boxes, id));
-            let group_style = st.rows[r].1.and_then(|id| style_of(boxes, id));
+            // A sticky row or group moves its own box, which carries the cells inside it.
+            if let (Some(id), Some(frag), Some(rs)) = (st.rows[r].0, parts.row_frags[r], row_style.filter(|s| s.position == PositionKind::Sticky)) {
+                let scroll = run.ctx.scroll_container_fragment(id);
+                record_sticky(run.ctx, frag, rs, parts.group_for_row[r].unwrap_or(table_frag), parts.group_rects[r], scroll);
+            }
             for &idx in &row_cells[r] {
                 let Some(frag) = laid[idx].frag else { continue };
                 let cell_id = laid[idx].cell.box_id;
@@ -1525,11 +1529,6 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let cb_rect = table_padding_rect(border, border_box_width, grid_border_h);
                 if let Some(cs) = style_of(boxes, cell_id).filter(|s| s.position == PositionKind::Sticky) {
                     record_sticky(run.ctx, frag, cs, table_frag, cb_rect, scroll);
-                } else if let Some(rs) = row_style.filter(|s| s.position == PositionKind::Sticky) {
-                    let cb_frag = parts.group_for_row[r].unwrap_or(table_frag);
-                    record_sticky(run.ctx, frag, rs, cb_frag, parts.group_rects[r], scroll);
-                } else if let Some(gs) = group_style.filter(|s| s.position == PositionKind::Sticky) {
-                    record_sticky(run.ctx, frag, gs, table_frag, cb_rect, scroll);
                 }
             }
             if row_style.is_some_and(|s| s.is_abs_cb()) {
@@ -1537,6 +1536,10 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
             }
         }
         if let Some(gid) = gid {
+            if let (Some(frag), Some(gs)) = (parts.group_for_row[row_idx], style_of(boxes, gid).filter(|s| s.position == PositionKind::Sticky)) {
+                let scroll = run.ctx.scroll_container_fragment(gid);
+                record_sticky(run.ctx, frag, gs, table_frag, table_padding_rect(border, border_box_width, grid_border_h), scroll);
+            }
             if style_of(boxes, gid).is_some_and(|s| s.is_abs_cb()) {
                 let area = parts.group_rects.get(row_idx).copied().unwrap_or_default();
                 claim_oof(&mut run, &mut claimed, group_oof_mark, table_frag, area, space);

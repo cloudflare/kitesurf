@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Sticky table parts: a cell is constrained by the table, and a sticky row
-//! shifts its cells because the row itself has no box.
+//! moves its own box together with the cells inside it.
 
 #![cfg(test)]
 
@@ -63,16 +63,25 @@ td > div { width: 50px; height: 50px }
 <tr><td><div></div></td></tr><tr><td><div></div></td></tr><tr><td><div></div></td></tr>
 </tbody></table><div class="post"></div></div>"#;
 
+fn top(dom: &DomHandle, selector: &str) -> f32 {
+    let node = query_selector_id(dom, selector);
+    let node = dom.resolve_node_id(node).expect("live node");
+    let doc = dom.doc_for_test().borrow();
+    wave_layout::query::bounding_client_rect(doc.layout.fragments(), node, doc.layout.scroll())
+        .expect("box")
+        .y
+}
+
 #[test]
-fn a_sticky_row_shifts_its_cells_inside_the_row_group() {
-    let dom = laid_out(STICKY_TR);
-    let scroller = query_selector_id(&dom, "#sc");
-    assert!(
-        dom.write_scroll_offset(scroller, 0.0, 250.0).is_some(),
-        "scroll offset writes"
-    );
-    dom.resolve_layout();
-    let cell = query_selector_id(&dom, "#s td");
-    let shift = dom.sticky_shift(cell);
-    assert_eq!(shift[1], 150.0);
+fn a_sticky_row_moves_once_with_its_cells() {
+    for cell in ["<td>", "<td class=\"sticky\">"] {
+        let html = STICKY_TR.replacen("<td>", cell, 1);
+        let dom = laid_out(&html);
+        let scroller = query_selector_id(&dom, "#sc");
+        assert!(dom.write_scroll_offset(scroller, 0.0, 250.0).is_some());
+        dom.resolve_layout();
+        assert_eq!(pin(&dom, "#s"), (0.0, 150.0), "{cell}");
+        assert_eq!(top(&dom, "#s"), 0.0, "{cell}");
+        assert_eq!(top(&dom, "#s td"), 0.0, "{cell}");
+    }
 }
