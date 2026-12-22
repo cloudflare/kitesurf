@@ -7,10 +7,11 @@
 import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import { dropUnwrappedSubtrees } from "./node-base.js";
 import {
-  adoptedWrapperIds,
+  adoptedWrappers,
   cache,
   hostIdToDoc,
   postMutationHooks,
+  weakAdoptedWrappers,
   weakWrappers,
 } from "./registries.js";
 import { DOCUMENT_ID, dom } from "./state.js";
@@ -18,10 +19,17 @@ import { DOCUMENT_ID, dom } from "./state.js";
 // A live member keeps every cached wrapper in its detached tree alive as a group.
 type Group = { root: number; members: Set<object> };
 type Scheduler = (callback: () => void, ms: number) => unknown;
+type WrapperStore = { held: Map<number, object>; weak: Map<number, WeakRef<object>> };
 
 const SWEEP_DELAY_MS = 1000;
 const DEMOTED_ROOTS_CLEAR_THRESHOLD = 50_000;
 
+// One node can have a different wrapper in each store. Both join its tree's group, so a script that
+// holds one of them also keeps the other, with whatever state it has.
+const stores: WrapperStore[] = [
+  { held: cache, weak: weakWrappers },
+  { held: adoptedWrappers, weak: weakAdoptedWrappers },
+];
 const groupOf = new WeakMap<object, Group>();
 const demotedRoots = new Set<number>();
 const registry =
@@ -64,8 +72,8 @@ function rootsOf(ids: number[]): number[] {
 export function sweepDetachedWrappers(): number {
   if (!registry) return 0;
   const ids: number[] = [];
-  for (const id of cache.keys()) {
-    if (id >= 0 && id !== DOCUMENT_ID && !adoptedWrapperIds.has(id)) ids.push(id);
+  for (const { held } of stores) {
+    for (const id of held.keys()) if (id >= 0 && id !== DOCUMENT_ID) ids.push(id);
   }
   if (ids.length === 0) return 0;
   let roots: number[];
@@ -89,20 +97,22 @@ export function sweepDetachedWrappers(): number {
     // DetachedDocument owns this host even though it has no parent in the main tree.
     if (hostIdToDoc.has(root)) continue;
     const id = ids[i];
-    const w = cache.get(id);
-    if (!w) continue;
-    let g = groups.get(root);
-    if (!g) {
-      g = { root, members: new Set() };
-      groups.set(root, g);
-      registry.register(g, root);
-      demotedRoots.add(root);
+    for (const { held, weak } of stores) {
+      const w = held.get(id);
+      if (!w) continue;
+      let g = groups.get(root);
+      if (!g) {
+        g = { root, members: new Set() };
+        groups.set(root, g);
+        registry.register(g, root);
+        demotedRoots.add(root);
+      }
+      g.members.add(w);
+      groupOf.set(w, g);
+      held.delete(id);
+      weak.set(id, new WeakRef(w));
+      moved++;
     }
-    g.members.add(w);
-    groupOf.set(w, g);
-    cache.delete(id);
-    weakWrappers.set(id, new WeakRef(w));
-    moved++;
   }
   stats.demoted += moved;
   return moved;
@@ -139,24 +149,26 @@ function revive(nodeId: number): void {
     stats.failures++;
   }
   for (const id of strongIds) {
-    const ref = weakWrappers.get(id);
-    if (!ref) continue;
-    weakWrappers.delete(id);
-    const w = ref.deref();
-    if (w === undefined) continue;
-    cache.set(id, w);
-    stats.revived++;
-    const g = groupOf.get(w);
-    if (g) {
-      g.members.delete(w);
-      groupOf.delete(w);
+    for (const { held, weak } of stores) {
+      const ref = weak.get(id);
+      if (!ref) continue;
+      weak.delete(id);
+      const w = ref.deref();
+      if (w === undefined) continue;
+      held.set(id, w);
+      stats.revived++;
+      const g = groupOf.get(w);
+      if (g) {
+        g.members.delete(w);
+        groupOf.delete(w);
+      }
     }
   }
 }
 
 function mayHoldWeak(nodeId: number): boolean {
-  if (weakWrappers.size === 0) return false;
-  if (weakWrappers.has(nodeId)) return true;
+  if (weakWrappers.size === 0 && weakAdoptedWrappers.size === 0) return false;
+  if (weakWrappers.has(nodeId) || weakAdoptedWrappers.has(nodeId)) return true;
   if (demotedRoots.size === 0) return false;
   try {
     return demotedRoots.has(rootsOf([nodeId])[0]);

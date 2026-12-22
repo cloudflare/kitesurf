@@ -6,7 +6,7 @@
 
 import { getInternalState } from "../internal-state.js";
 import { ksInternals } from "../internals.js";
-import { adoptedWrapperIds, liveWrapper, postMutationHooks } from "../registries.js";
+import { liveAdoptedWrapper, liveWrapper, postMutationHooks } from "../registries.js";
 
 /** Mutation categories let post-mutation hooks skip unrelated caches and work. */
 export type MutationHint =
@@ -26,7 +26,7 @@ export function bumpMutationSeq(hint?: MutationHint, attrsUnchanged = false): vo
   if (typeof hint === "object" && typeof hint.node === "number") {
     const wrapper = liveWrapper(hint.node);
     if (wrapper) wrapper._attrFlatCache = null;
-    else if (adoptedWrapperIds.has(hint.node)) cs.attrSeq = (cs.attrSeq | 0) + 1;
+    else if (liveAdoptedWrapper(hint.node)) cs.attrSeq = (cs.attrSeq | 0) + 1;
   } else if (
     hint !== "text" &&
     hint !== "data" &&

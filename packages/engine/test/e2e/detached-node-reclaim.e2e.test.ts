@@ -94,6 +94,77 @@ test("removed subtrees nothing references are freed", { timeout: 90_000 }, async
   expect(after.domNodes - before, "nodes left in the tree after GC").toBeLessThan(2000);
 });
 
+const PARSED_ROWS = 200;
+const PARSED_TREE_NODES = 1 + 2 * PARSED_ROWS;
+const SWAP_PAGE =
+  PAGE +
+  `<script>
+  globalThis.__swapParsed = (rounds) => {
+    const markup = "<section>" + "<p>row</p>".repeat(${PARSED_ROWS}) + "</section>";
+    for (let i = 0; i < rounds; i++) {
+      const parsed = new DOMParser().parseFromString(markup, "text/html");
+      feed.textContent = "";
+      feed.appendChild(parsed.body.firstChild);
+    }
+    return 1;
+  };
+</script>`;
+
+test(
+  "swapping in parsed trees brings the node count back to its baseline",
+  { timeout: 90_000 },
+  async ({ page }) => {
+    await setContent(page, SWAP_PAGE);
+    await page.evaluate("__swapParsed(1)");
+    const before = (await stats(page)).domNodes;
+    await page.evaluate("__swapParsed(10)");
+    expect((await stats(page)).domNodes - before).toBeGreaterThan(9 * PARSED_TREE_NODES);
+    const after = await pressureUntil(page, (s) => s.domNodes <= before);
+    expect(after.domNodes, "nodes left in the tree after GC").toBeLessThanOrEqual(before);
+  },
+);
+
+test(
+  "a held node of a removed parsed tree keeps the tree and its wrappers",
+  { timeout: 90_000 },
+  async ({ page }) => {
+    await setContent(page, PAGE);
+    await page.evaluate(() => {
+      const markup = "<section><b>child</b></section>";
+      const parsed = new DOMParser().parseFromString(markup, "text/html");
+      const feed = document.getElementById("feed")!;
+      const section = feed.appendChild(parsed.body.firstChild!);
+      Reflect.set(section, "note", "kept");
+      Reflect.set(globalThis, "heldChild", section.firstChild);
+      feed.removeChild(section);
+      return 1;
+    });
+    await pressureUntil(page, (s) => s.wrappers.demoted > 0);
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      await pressure(page);
+    }
+    const got = await page.evaluate(() => {
+      const child = Reflect.get(globalThis, "heldChild") as Element;
+      const section = child.parentElement!;
+      const feed = document.getElementById("feed")!;
+      feed.appendChild(section);
+      return {
+        note: Reflect.get(section, "note"),
+        same: feed.lastChild === section,
+        sameChild: section.firstChild === child,
+        html: feed.innerHTML,
+      };
+    });
+    expect(got).toEqual({
+      note: "kept",
+      same: true,
+      sameChild: true,
+      html: "<section><b>child</b></section>",
+    });
+  },
+);
+
 test(
   "a held detached node keeps its identity and expandos through a sweep",
   { timeout: 90_000 },
