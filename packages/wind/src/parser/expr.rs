@@ -24,6 +24,10 @@ enum LogicalMask {
     Nullish,
 }
 
+/// The test and value of each `a ? b :` in a row. Nearly all have only one, and a vector would
+/// allocate for it.
+type ConditionalArms = smallvec::SmallVec<[(ExprId, ExprId); 1]>;
+
 #[derive(Clone, Copy)]
 enum PrefixOp {
     Unary(UnaryOp, u32),
@@ -135,7 +139,7 @@ impl Parser<'_> {
     }
 
     fn parse_conditional_chain(&mut self, first_test: ExprId) -> Result<ExprId, JsError> {
-        let mut arms: Vec<(ExprId, ExprId)> = Vec::new();
+        let mut arms: ConditionalArms = smallvec::SmallVec::new();
         let mut test = first_test;
         loop {
             self.bump()?;
@@ -156,11 +160,7 @@ impl Parser<'_> {
         }
     }
 
-    fn build_conditional_chain(
-        &mut self,
-        arms: Vec<(ExprId, ExprId)>,
-        alternate: ExprId,
-    ) -> ExprId {
+    fn build_conditional_chain(&mut self, arms: ConditionalArms, alternate: ExprId) -> ExprId {
         let mut acc = alternate;
         for (test, consequent) in arms.into_iter().rev() {
             let start = self.arena.expr(test).span.start;

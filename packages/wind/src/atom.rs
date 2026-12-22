@@ -240,7 +240,23 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 
 #[inline]
 fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
-    a == b
+    // Comparing slices is a call to `memcmp`, which reads one byte at a time in Wasm. Most names
+    // have four to eight bytes, and two words that may overlap cover those.
+    if a.len() != b.len() {
+        return false;
+    }
+    match a.len() {
+        0..4 => a.iter().eq(b),
+        4..=8 => {
+            a.first_chunk::<4>() == b.first_chunk::<4>()
+                && a.last_chunk::<4>() == b.last_chunk::<4>()
+        }
+        _ => {
+            let (words, others) = (a.as_chunks::<8>().0, b.as_chunks::<8>().0);
+            words.iter().zip(others).all(|(word, other)| word == other)
+                && a.last_chunk::<8>() == b.last_chunk::<8>()
+        }
+    }
 }
 
 #[inline]
@@ -493,6 +509,20 @@ impl AtomTable {
 mod tests {
     use super::*;
     use crate::counters::{Event, total};
+
+    #[test]
+    fn names_that_differ_in_one_byte_are_different() {
+        for len in 0..=20 {
+            let name = vec![b'a'; len];
+            assert!(bytes_equal(&name, &name.clone()));
+            assert!(!bytes_equal(&name, &[&name[..], b"a"].concat()));
+            for index in 0..len {
+                let mut other = name.clone();
+                other[index] = b'b';
+                assert!(!bytes_equal(&name, &other), "{len} {index}");
+            }
+        }
+    }
 
     #[test]
     fn known_names_have_their_fixed_atoms() {
