@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 
 use wind::atom::Atom;
+use wind::builtins::promise::Job;
 use wind::error::{ErrorKind, JsError};
 use wind::host::{HostHandle, HostHooks, PropDesc, RejectionOp};
 use wind::value::{ObjectId, StringId, Value};
@@ -254,7 +255,7 @@ pub trait V8HostCallbacks {
         0.0
     }
     /// Schedules one Wind microtask job on the backend's job queue.
-    fn queue_microtask(&mut self, _vm: &mut Vm, _job: Value) -> bool {
+    fn queue_microtask(&mut self, _vm: &mut Vm, _job: Job) -> bool {
         false
     }
     /// Resolves a module specifier against the page import map.
@@ -985,7 +986,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         self.backend.random_f64()
     }
 
-    fn queue_microtask(&mut self, vm: &mut Vm, job: Value) -> Option<()> {
+    fn queue_microtask(&mut self, vm: &mut Vm, job: Job) -> Option<()> {
         self.backend.queue_microtask(vm, job).then_some(())
     }
 

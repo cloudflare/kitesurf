@@ -31,7 +31,7 @@ var __ks_async_func_proto;
   var globalEval = eval;
   var slotGet = __ks_slot_get;
   var slotSet = __ks_slot_set;
-  var intrinsicsKind = 5;
+  var intrinsicsKind = 3;
   function objectTag(v) { return originalToString.call(v); }
   function meta(fn, name, length) {
     originalDefineProperty(fn, "name", {value: name, writable: false, enumerable: false, configurable: true});
@@ -492,7 +492,6 @@ var __ks_async_func_proto;
   }
   var generatorProto = Object.create(proto);
   originalDefineProperty(generatorProto, Symbol.toStringTag, {value: "Generator", writable: false, enumerable: false, configurable: true});
-  function tryCall(fn, thisArg, args) { try { return [true, reflectApply(fn, thisArg, args)]; } catch (e) { return [false, e]; } }
   function tryGet(obj, key) { try { return [true, obj[key]]; } catch (e) { return [false, e]; } }
   function generatorKindTag(v) {
     if (typeof v !== "function") { return 0; }
@@ -540,156 +539,6 @@ var __ks_async_func_proto;
     });
   }, "[Symbol.asyncDispose]", 0);
   var asyncGenProto = Object.create(asyncIterProto);
-  var asyncReturnSentinel = {};
-  var arrayIsArray = Array.isArray;
-  function asyncResolve(value) {
-    try { return __ks_promise_resolve(value); }
-    catch (e) { var cap = __ks_promise_capability(); cap.reject(e); return cap.promise; }
-  }
-  function awaitReaction(value, onFulfilled, onRejected) {
-    __ks_promise_await_reaction(value, onFulfilled, onRejected);
-  }
-  function asyncIsAwait(result) {
-    return arrayIsArray(result);
-  }
-  function asyncComplete(st, req, result) {
-    req.resolve(result);
-    st.busy = false;
-    asyncDrain(st);
-  }
-  function asyncFail(st, req, error) {
-    req.reject(error);
-    st.busy = false;
-    asyncDrain(st);
-  }
-  function asyncReject(st, req, err) {
-    if (err === asyncReturnSentinel) {
-      var value = st.returnValue;
-      st.sentinelActive = false;
-      st.returnValue = undefined;
-      st.state = "completed";
-      asyncComplete(st, req, {value: value, done: true});
-      return;
-    }
-    st.sentinelActive = false;
-    st.returnValue = undefined;
-    st.state = "completed";
-    asyncFail(st, req, err);
-  }
-  function asyncResumeThrow(st, req, err) {
-    var result;
-    try { result = st.sync.throw(err); }
-    catch (e) { asyncReject(st, req, e); return; }
-    asyncResumeStep(st, req, result);
-  }
-  function asyncResumeStep(st, req, result) {
-    if (asyncIsAwait(result)) {
-      awaitReaction(result[0], function(v) {
-        var next;
-        try { next = st.sync.next(v); }
-        catch (e) { asyncReject(st, req, e); return; }
-        asyncResumeStep(st, req, next);
-      }, function(e) {
-        asyncResumeThrow(st, req, e);
-      });
-      return;
-    }
-    if (result.done) {
-      st.sentinelActive = false;
-      st.returnValue = undefined;
-      st.state = "completed";
-      asyncComplete(st, req, {value: result.value, done: true});
-      return;
-    }
-    st.state = "suspendedYield";
-    if (slotGet(result, 4) === true) {
-      asyncComplete(st, req, {value: result.value, done: false});
-      return;
-    }
-    asyncResolve(result.value).then(function(v) {
-      asyncComplete(st, req, {value: v, done: false});
-    }, function(err) {
-      asyncResumeThrow(st, req, err);
-    });
-  }
-  function asyncInjectReturn(st, req, value) {
-    var result;
-    try { result = st.sync.return(value); }
-    catch (e) { asyncReject(st, req, e); return; }
-    asyncResumeStep(st, req, result);
-  }
-  function asyncRunRequest(st, req) {
-    if (req.kind === "next") {
-      if (st.state === "completed") {
-        asyncComplete(st, req, {value: undefined, done: true});
-        return;
-      }
-      var result;
-      try { result = st.sync.next(req.value); }
-      catch (e) { asyncReject(st, req, e); return; }
-      asyncResumeStep(st, req, result);
-      return;
-    }
-    if (req.kind === "return") {
-      if (st.state === "completed" || st.state === "suspendedStart") {
-        st.state = "awaitingReturn";
-        try {
-          awaitReaction(req.value, function(v) {
-            st.state = "completed";
-            asyncComplete(st, req, {value: v, done: true});
-          }, function(err) {
-            st.state = "completed";
-            asyncFail(st, req, err);
-          });
-        } catch (e) { st.state = "completed"; asyncFail(st, req, e); }
-        return;
-      }
-      if (st.state === "suspendedYield") {
-        try {
-          awaitReaction(req.value, function(v) {
-            asyncInjectReturn(st, req, v);
-          }, function(err) {
-            asyncResumeThrow(st, req, err);
-          });
-        } catch (e) { asyncResumeThrow(st, req, e); }
-        return;
-      }
-      asyncFail(st, req, new TypeError("AsyncGenerator is in an invalid state"));
-      return;
-    }
-    if (st.state === "completed" || st.state === "suspendedStart") {
-      st.state = "completed";
-      asyncFail(st, req, req.value);
-      return;
-    }
-    if (st.state === "suspendedYield") {
-      asyncResumeThrow(st, req, req.value);
-      return;
-    }
-    asyncFail(st, req, new TypeError("AsyncGenerator is in an invalid state"));
-  }
-  function asyncDrain(st) {
-    if (st.busy || st.queue.length === 0) { return; }
-    st.busy = true;
-    var req = st.queue.shift();
-    try { asyncRunRequest(st, req); }
-    catch (e) { asyncFail(st, req, e); }
-  }
-  function asyncStep(target, op, arg) {
-    var st = slotGet(target, 2);
-    if (st === undefined) {
-      return new Promise(function(resolve, reject) {
-        reject(new TypeError("AsyncGenerator method called on incompatible receiver"));
-      });
-    }
-    return new Promise(function(resolve, reject) {
-      st.queue.push({kind: op, value: arg, resolve: resolve, reject: reject});
-      asyncDrain(st);
-    });
-  }
-  method(asyncGenProto, "next", function(value) { return asyncStep(this, "next", value); }, 1);
-  method(asyncGenProto, "return", function(value) { return asyncStep(this, "return", value); }, 1);
-  method(asyncGenProto, "throw", function(value) { return asyncStep(this, "throw", value); }, 1);
   originalDefineProperty(asyncGenProto, Symbol.toStringTag, {value: "AsyncGenerator", writable: false, enumerable: false, configurable: true});
   var asyncGenFuncProto = Object.create(Function.prototype);
   function AsyncGeneratorFunction() {
@@ -746,7 +595,7 @@ var __ks_async_func_proto;
     __ks_promise_then(valueWrapper, onFulfilled, onRejected, cap);
   }
   function afsStep(target, op, arg, hasArg) {
-    var rec = slotGet(target, 3);
+    var rec = slotGet(target, 2);
     if (rec === undefined) {
       var bad = __ks_promise_capability();
       bad.reject(new TypeError("AsyncFromSyncIterator method called on incompatible receiver"));
@@ -801,19 +650,12 @@ var __ks_async_func_proto;
   }
   function createAsyncFromSyncIterator(iterator, next) {
     var wrapper = Object.create(asyncFromSyncProto);
-    slotSet(wrapper, 3, {iterator: iterator, next: next, done: false});
+    slotSet(wrapper, 2, {iterator: iterator, next: next, done: false});
     return wrapper;
   }
   method(asyncFromSyncProto, "next", function() { return afsStep(this, "next", arguments[0], arguments.length > 0); }, 1);
   method(asyncFromSyncProto, "return", function() { return afsStep(this, "return", arguments[0], arguments.length > 0); }, 1);
   method(asyncFromSyncProto, "throw", function() { return afsStep(this, "throw", arguments[0], arguments.length > 0); }, 1);
-  function wrapAsyncGen(syncGen, proto) {
-    var target = isObject(proto) ? proto : asyncGenProto;
-    var ag = Object.create(target);
-    var st = {sync: syncGen, queue: [], busy: false, state: "suspendedStart", sentinelActive: false, returnValue: undefined};
-    slotSet(ag, 2, st);
-    return ag;
-  }
   var currentRecord = {
     objectProto: Object.prototype,
     functionProto: Function.prototype,

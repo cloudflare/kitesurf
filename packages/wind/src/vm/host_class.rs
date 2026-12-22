@@ -7,6 +7,7 @@
 
 use crate::atom::Atom;
 use crate::builtins::object::{KeyKind, get_global, own_entry, own_keys};
+use crate::builtins::promise::call_stateful_function;
 use crate::error::JsError;
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
@@ -66,6 +67,7 @@ pub struct NativeFn {
     pub name: Atom,
     pub func: NativeFnPtr,
     pub branded: Option<u8>,
+    pub(crate) has_state: bool,
 }
 
 impl NativeFn {
@@ -74,9 +76,13 @@ impl NativeFn {
         self,
         vm: &mut Vm,
         host: &mut dyn HostHooks<Vm>,
+        callee: ObjectId,
         this: Value,
         args: &[Value],
     ) -> Result<Value, JsError> {
+        if self.has_state {
+            return call_stateful_function(vm, host, callee, args);
+        }
         match (self.func)(vm, host, this, args) {
             Err(error) => self.call_host(vm, host, this, args, error),
             result => result,

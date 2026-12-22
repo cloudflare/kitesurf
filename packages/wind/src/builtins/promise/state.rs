@@ -1,0 +1,241 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Promise objects and their settlement. Errors become rejections in here, so settling a
+//! promise cannot fail and callers do not have to decide where a throwing `then` belongs.
+
+use crate::builtins::number::{is_construct_call, new_target_prototype};
+use crate::builtins::{R, arg, err, with_roots};
+use crate::error::ErrorKind;
+use crate::heap::{
+    ArenaMut, NativeSlots, ObjHeader, ObjectKind, PromiseData, PromiseState, Reaction, SlabClass,
+};
+use crate::host::{HostHooks, RejectionOp};
+use crate::value::{ObjectId, Value};
+use crate::vm::{Vm, caught_value, is_callable};
+
+use super::jobs::{Job, enqueue};
+use super::{functions, protocol};
+
+pub(super) fn promise_id(vm: &Vm, value: Value) -> Option<ObjectId> {
+    value
+        .as_object()
+        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::Promise)
+}
+
+fn data(vm: &Vm, promise: ObjectId) -> Option<&PromiseData> {
+    let (kind, index) = vm.heap.kind_payload_of(promise);
+    if kind != ObjectKind::Promise {
+        return None;
+    }
+    vm.heap.promises.get_raw(index)
+}
+
+/// Reactions are the only buffer of a promise. Their size is counted when the guard that
+/// this returns is dropped, so no caller may keep it while it queues a job.
+fn data_mut(vm: &mut Vm, promise: ObjectId) -> Option<ArenaMut<'_, PromiseData>> {
+    let (kind, index) = vm.heap.kind_payload_of(promise);
+    if kind != ObjectKind::Promise {
+        return None;
+    }
+    vm.heap.promises.get_raw_mut(index)
+}
+
+impl Vm {
+    /// The state and result of a promise of this realm, for embedders. Promises of the
+    /// embedder itself are host objects and answer `None`.
+    pub fn promise_state(&self, value: Value) -> Option<(PromiseState, Value)> {
+        let data = data(self, value.as_object()?)?;
+        Some((data.state, data.result))
+    }
+}
+
+fn alloc_promise(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
+    let index = vm.heap.promises.alloc_raw(PromiseData::default());
+    let mut header = ObjHeader::new(ObjectKind::Promise);
+    header.proto = proto;
+    header.payload = u64::from(index);
+    vm.rooted_alloc_object(SlabClass::Class0, header)
+}
+
+pub(crate) fn new_promise(vm: &mut Vm) -> ObjectId {
+    alloc_promise(vm, vm.intrinsics.promise.proto)
+}
+
+fn settle(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    promise: ObjectId,
+    state: PromiseState,
+    result: Value,
+) {
+    let pending = data_mut(vm, promise).filter(|data| data.state == PromiseState::Pending);
+    let Some((reactions, handled)) = pending.map(|mut data| {
+        data.state = state;
+        data.result = result;
+        (core::mem::take(&mut data.reactions), data.handled)
+    }) else {
+        return;
+    };
+    if state == PromiseState::Rejected && !handled {
+        enqueue(vm, host, Job::report_rejection(promise));
+    }
+    for reaction in reactions {
+        enqueue(vm, host, Job::react(reaction, state, result));
+    }
+}
+
+pub(crate) fn reject_promise(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    promise: ObjectId,
+    reason: Value,
+) {
+    settle(vm, host, promise, PromiseState::Rejected, reason);
+}
+
+/// The caller keeps `promise` and `resolution` alive: reading `then` can run page code,
+/// which can collect.
+pub(crate) fn resolve_promise(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    promise: ObjectId,
+    resolution: Value,
+) {
+    let Some(target) = resolution.as_object() else {
+        return settle(vm, host, promise, PromiseState::Fulfilled, resolution);
+    };
+    if target == promise {
+        let message = "Chaining cycle detected for promise";
+        let reason = caught_value(vm, &err(ErrorKind::TypeError, message));
+        return reject_promise(vm, host, promise, reason);
+    }
+    let then = match protocol::plain_then(vm, target) {
+        Some(then) => then,
+        None => match protocol::get_then(vm, host, resolution) {
+            Ok(then) => then,
+            Err(error) => {
+                let reason = caught_value(vm, &error);
+                return reject_promise(vm, host, promise, reason);
+            }
+        },
+    };
+    if !is_callable(vm, then) {
+        return settle(vm, host, promise, PromiseState::Fulfilled, resolution);
+    }
+    enqueue(vm, host, Job::call_then(promise, resolution, then));
+}
+
+/// `PerformPromiseThen`. The caller keeps `promise` and what `reaction` refers to alive,
+/// because telling the host about a handler can run host code.
+pub(super) fn react_to(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    promise: ObjectId,
+    reaction: Reaction,
+) {
+    let settled = data_mut(vm, promise).and_then(|mut data| {
+        data.handled = true;
+        if data.state == PromiseState::Pending {
+            data.reactions.push(reaction);
+            return None;
+        }
+        let job = Job::react(reaction, data.state, data.result);
+        Some((job, core::mem::take(&mut data.reported)))
+    });
+    let Some((job, was_reported)) = settled else {
+        return;
+    };
+    if was_reported {
+        host.on_promise_rejection(vm, promise, RejectionOp::Handle);
+    }
+    enqueue(vm, host, job);
+}
+
+/// Whether the host still has to hear about this rejection; asking marks it as reported.
+/// A handler can arrive between the rejection and the job that wants to report it.
+pub(super) fn note_unhandled(vm: &mut Vm, promise: ObjectId) -> bool {
+    data_mut(vm, promise).is_some_and(|mut data| {
+        let unhandled = data.state == PromiseState::Rejected && !data.handled && !data.reported;
+        data.reported |= unhandled;
+        unhandled
+    })
+}
+
+/// Creates the pair that an executor or a thenable gets, and leaves both rooted.
+/// The caller has opened a root frame that holds `promise`.
+pub(super) fn resolving_functions(vm: &mut Vm, promise: ObjectId) -> (Value, Value) {
+    let uses = data(vm, promise).map_or(0, |data| data.uses);
+    let [resolve, reject] = [false, true].map(|rejects| {
+        let slots = NativeSlots::Resolving {
+            promise,
+            uses,
+            rejects,
+        };
+        let function = functions::alloc(vm, slots, 1);
+        vm.root_temp(function);
+        function
+    });
+    (resolve, reject)
+}
+
+/// Uses up the pair that was created at `uses`. False means that one of the two already
+/// ran, so the call that asks has no effect.
+pub(super) fn use_resolving_functions(vm: &mut Vm, promise: ObjectId, uses: u32) -> bool {
+    match data_mut(vm, promise) {
+        Some(mut data) if data.uses == uses => {
+            data.uses = uses.wrapping_add(1);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Calls page code that receives resolving functions. Its error rejects the promise unless
+/// it used one of the functions before it threw.
+pub(super) fn call_with_resolving_functions(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    promise: ObjectId,
+    callee: Value,
+    this: Value,
+) {
+    let uses = data(vm, promise).map_or(0, |data| data.uses);
+    let (resolve, reject) = resolving_functions(vm, promise);
+    let Err(error) = vm.call_value(callee, this, &[resolve, reject], host) else {
+        return;
+    };
+    let reason = caught_value(vm, &error);
+    if use_resolving_functions(vm, promise, uses) {
+        reject_promise(vm, host, promise, reason);
+    }
+}
+
+pub(super) fn promise_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    if !is_construct_call(vm, this, promise_ctor) {
+        return Err(err(ErrorKind::TypeError, "Promise requires new"));
+    }
+    let executor = arg(args, 0);
+    if !is_callable(vm, executor) {
+        return Err(err(ErrorKind::TypeError, "executor is not a function"));
+    }
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        vm.root_temp(executor);
+        let proto = new_target_prototype(vm, host, this, vm.intrinsics.promise.proto)?;
+        if let Some(proto) = proto {
+            vm.root_temp(Value::from_object(proto));
+        }
+        let promise = alloc_promise(vm, proto);
+        let value = Value::from_object(promise);
+        vm.root_temp(value);
+        call_with_resolving_functions(vm, host, promise, executor, Value::UNDEFINED);
+        Ok(value)
+    })
+}

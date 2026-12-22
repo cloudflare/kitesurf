@@ -11,7 +11,7 @@ pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;
 pub(crate) use call_cold::context_new_target;
 pub(crate) use call_cold::mark_new_target_prototype_read;
-pub(crate) use call_cold::is_private_atom;
+pub(crate) use call_cold::{is_private_atom, value_is_constructor};
 pub(crate) mod cold_ops;
 pub(crate) use cold_ops::sync_global_definition;
 #[macro_use]
@@ -20,6 +20,7 @@ mod dispatch;
 mod dispatch_cold;
 pub(crate) mod eval_scope;
 mod exception;
+pub(crate) use exception::{caught_value, thrown_error};
 mod fast_ops;
 mod frame;
 mod global_cache;
@@ -57,7 +58,11 @@ pub use property::{
     delete_property, get_element, get_own_property_desc, get_property, has_property,
     own_enumerable_keys, set_element, set_property,
 };
-pub(crate) use property::{atom_key_value, typed_array_get};
+pub(crate) use property::{atom_key_value, define_data_property, typed_array_get};
+pub(crate) use iter::{
+    async_generator_next, async_generator_return, async_generator_throw, get_iterator,
+    protocol_step, resume_async_fn, resume_async_generator,
+};
 pub use reflect_api::{
     define_own_property, delete_element, has_element, is_extensible, own_property_keys,
     prevent_extensions,
@@ -244,6 +249,9 @@ pub struct Vm {
     pub chunks: ChunkArena,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
+    pub(crate) atom_constructor: Atom,
+    pub(crate) atom_then: Atom,
+    pub(crate) intact_promise_protocol: Option<(u64, ObjectId)>,
     pub regs: Vec<Value>,
     pub frames: Vec<CallFrame>,
     pub cold_frames: Vec<CallFrameCold>,
@@ -268,9 +276,9 @@ pub struct Vm {
     pub native_objects: Vec<Value>,
     // Jobs belong to the realm, not to its replaceable Promise constructor.
     // A ring buffer reuses drained slots even when jobs continuously enqueue more.
-    pub(crate) microtasks: std::collections::VecDeque<Value>,
+    pub(crate) microtasks: std::collections::VecDeque<crate::builtins::promise::Job>,
     // Jobs accepted by the embedder's queue; its callback pops them in order.
-    pub(crate) host_microtasks: std::collections::VecDeque<Value>,
+    pub(crate) host_microtasks: std::collections::VecDeque<crate::builtins::promise::Job>,
     pub pending_error: Option<JsError>,
     pub pending_throw: Option<Value>,
     pub(crate) pending_thrown_value: Option<Value>,
@@ -309,6 +317,9 @@ impl Vm {
             chunks: ChunkArena::new(),
             intrinsics: Intrinsics::default(),
             atom_prototype: Atom::PROTOTYPE,
+            atom_constructor: Atom::CONSTRUCTOR,
+            atom_then: Atom::THEN,
+            intact_promise_protocol: None,
             regs: Vec::new(),
             frames: Vec::new(),
             cold_frames: Vec::new(),
@@ -367,6 +378,7 @@ impl Vm {
             name,
             func,
             branded: None,
+            has_state: false,
         });
         let mut header = ObjHeader::new(ObjectKind::NativeFn);
         header.aux_u32 = index;
@@ -395,31 +407,6 @@ impl Vm {
     pub(crate) fn end_job(&mut self) {
         self.kept_targets.clear();
         self.job_epoch = self.job_epoch.wrapping_add(1);
-    }
-
-    /// Queues a microtask accepted by the embedder's own queue.
-    pub fn push_host_microtask(&mut self, job: Value) {
-        self.host_microtasks.push_back(job);
-    }
-
-    /// Pops the oldest accepted microtask for the embedder callback to run.
-    pub fn pop_host_microtask(&mut self) -> Option<Value> {
-        let job = self.host_microtasks.pop_front();
-        if self.host_microtasks.is_empty() && self.host_microtasks.capacity() > 1024 {
-            self.host_microtasks.shrink_to_fit();
-        }
-        job
-    }
-
-    /// Drops the newest accepted job when the embedder could not schedule it.
-    pub fn drop_last_host_microtask(&mut self, job: Value) {
-        if self
-            .host_microtasks
-            .back()
-            .is_some_and(|queued| queued.to_bits() == job.to_bits())
-        {
-            self.host_microtasks.pop_back();
-        }
     }
 
     /// Allocates a native V8 host object or callable host function wrapper.
@@ -599,13 +586,11 @@ impl Vm {
         {
             visit(value);
         }
-        for &value in self
-            .native_objects
-            .iter()
-            .chain(&self.microtasks)
-            .chain(&self.host_microtasks)
-        {
+        for &value in &self.native_objects {
             visit(value);
+        }
+        for job in self.microtasks.iter().chain(&self.host_microtasks) {
+            job.visit(visit);
         }
         for upvalue in &self.open_upvals {
             if let Some(&value) = self.regs.get(upvalue.slot as usize) {
@@ -934,6 +919,7 @@ pub struct VmRunGuard<'a> {
     vm: &'a mut Vm,
     frames_len: usize,
     handle_len: usize,
+    owns_top_frame: bool,
     armed: bool,
 }
 
@@ -945,8 +931,19 @@ impl<'a> VmRunGuard<'a> {
             vm,
             frames_len,
             handle_len,
+            owns_top_frame: true,
             armed: true,
         }
+    }
+
+    /// Runs `f` so that a panic in it leaves no frames behind. Embedders keep the VM after a
+    /// panic, and frames that never finish would stop every later microtask checkpoint.
+    pub(crate) fn run<T>(vm: &'a mut Vm, f: impl FnOnce(&mut Vm) -> T) -> T {
+        let mut guard = Self::new(vm);
+        guard.owns_top_frame = false;
+        let result = f(guard.vm);
+        guard.armed = false;
+        result
     }
 
     fn run_loop(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
@@ -977,7 +974,8 @@ impl Drop for VmRunGuard<'_> {
         while self.vm.frames.len() > self.frames_len {
             call::pop_frame_after_panic(self.vm);
         }
-        if let Some(frame) = self.vm.frames.last().copied()
+        if self.owns_top_frame
+            && let Some(frame) = self.vm.frames.last().copied()
             && (frame.is_entry() || frame.is_invoke())
         {
             call::pop_frame_after_panic(self.vm);

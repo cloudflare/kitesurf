@@ -482,8 +482,8 @@ fn import_conversions_keep_active_host() {
     let url = get(&mut r.vm, ns, "url");
     assert_eq!(as_text(&r.vm, url), "dir/dep");
     let pending = get(&mut r.vm, ns, "pending");
-    assert_eq!(get(&mut r.vm, pending, "__ks_state").as_i32(), Some(1));
-    let dep = get(&mut r.vm, pending, "__ks_value");
+    let (state, dep) = r.vm.promise_state(pending).expect("promise");
+    assert_eq!(state, crate::heap::PromiseState::Fulfilled);
     assert_eq!(get(&mut r.vm, dep, "value").as_i32(), Some(7));
 }
 
@@ -502,7 +502,7 @@ fn functions_import_relative_to_their_module_after_it_has_run() {
     r.vm.native_objects.push(pending);
     assert_eq!(host.queue[0].referrer.as_deref(), Some("dir/main"));
     drive(&mut rt, &mut r, &mut l, &mut host).expect("the import settles");
-    let dep = get(&mut r.vm, pending, "__ks_value");
+    let (_, dep) = r.vm.promise_state(pending).expect("promise");
     assert_eq!(get(&mut r.vm, dep, "value").as_i32(), Some(7));
 }
 

@@ -23,7 +23,7 @@ use wind::error::{ErrorKind, JsError};
 use wind::host::{CodeStore, HostHooks, RejectionOp};
 use wind::realm::RealmSnapshot;
 use wind::value::{ChunkId, ObjectId, Value};
-use wind::vm::{Vm, get_property};
+use wind::vm::Vm;
 
 const MAX_PENDING_REJECTIONS: usize = 256;
 
@@ -141,7 +141,8 @@ impl HostHooks<Vm> for RuntimeHost {
     fn on_promise_rejection(&mut self, vm: &mut Vm, promise: ObjectId, op: RejectionOp) {
         let unhandled = op == RejectionOp::Reject;
         let reason = if unhandled {
-            promise_reason(vm, promise)
+            let state = vm.promise_state(Value::from_object(promise));
+            state.map_or(Value::UNDEFINED, |(_, reason)| reason)
         } else {
             Value::UNDEFINED
         };
@@ -153,12 +154,6 @@ impl HostHooks<Vm> for RuntimeHost {
         };
         self.rejections.borrow_mut().push(event);
     }
-}
-
-fn promise_reason(vm: &mut Vm, promise: ObjectId) -> Value {
-    let atom = vm.intern("__ks_value");
-    let mut host = DefaultHost;
-    get_property(vm, &mut host, Value::from_object(promise), atom).unwrap_or(Value::UNDEFINED)
 }
 
 #[derive(Default)]

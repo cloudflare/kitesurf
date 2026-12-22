@@ -8,11 +8,11 @@ use std::thread::LocalKey;
 
 use js_sys::{Array, Function, Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
-use wind::DefaultHost;
+use wind::builtins::promise::Job;
 use wind::error::{ErrorKind, JsError};
 use wind::host::{BufferViewSpec, HostHandle, PropDesc, RejectionOp};
 use wind::value::{ObjectId, StringId, Value};
-use wind::vm::{Vm, get_property};
+use wind::vm::Vm;
 
 use super::convert::{host_object_for_slot, v8_to_wind, wind_to_v8, wind_to_v8_in, with_nested_host};
 use super::handles::{Shared, SharedRef, VmSwap, crossing_error};
@@ -868,11 +868,11 @@ impl V8HostCallbacks for V8Host {
 
     fn on_promise_rejection(&mut self, vm: &mut Vm, promise: ObjectId, op: RejectionOp) {
         let unhandled = op == RejectionOp::Reject;
-        let atom = vm.atoms.intern("__ks_value");
-        let reason = get_property(vm, &mut DefaultHost, Value::from_object(promise), atom)
-            .unwrap_or(Value::UNDEFINED);
+        let promise = Value::from_object(promise);
+        let state = vm.promise_state(promise);
+        let reason = state.map_or(Value::UNDEFINED, |(_, reason)| reason);
         let reason_v8 = wind_to_v8(vm, &self.shared, reason);
-        let promise_v8 = wind_to_v8(vm, &self.shared, Value::from_object(promise));
+        let promise_v8 = wind_to_v8(vm, &self.shared, promise);
         let kind = if unhandled { "unhandled" } else { "handled" };
         let shared = self.shared.clone();
         super::runtime::fire_rejection(vm, &shared, kind, promise_v8, reason_v8);
@@ -917,7 +917,7 @@ impl V8HostCallbacks for V8Host {
             .ok_or_else(|| type_error("import() did not return a promise"))
     }
 
-    fn queue_microtask(&mut self, vm: &mut Vm, job: Value) -> bool {
+    fn queue_microtask(&mut self, vm: &mut Vm, job: Job) -> bool {
         let (queue, callback) = {
             let shared = self.shared.borrow();
             (

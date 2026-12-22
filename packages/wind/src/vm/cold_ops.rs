@@ -8,7 +8,7 @@ use crate::atom::Atom;
 use crate::builtins::bigint_ops;
 use crate::compiler::bytecode::{DEFINE_FUNCTION_NAME, ExtOp};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_IS_PROTO, ObjectKind};
+use crate::heap::{FLAG_IS_PROTO, ObjectKind, PromiseState};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, Value};
@@ -179,54 +179,29 @@ fn holder_array_values(vm: &Vm, holder: Value) -> Vec<Value> {
         .collect()
 }
 
+/// An `await` outside async functions has no frame to suspend, so it runs the queue until
+/// the promise settles. Without anything left to run, the value stays unknown.
 fn await_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Value, JsError> {
     if !value.is_object() {
         return Ok(value);
     }
-    let promise_atom = vm.atoms.intern("Promise");
-    let Some(binding) = vm.global_binding(promise_atom) else {
-        return Ok(value);
-    };
-    let resolve_atom = vm.atoms.intern("resolve");
-    let resolve = property::get_property(vm, host, binding.value, resolve_atom)?;
-    if !property::is_callable(vm, resolve) {
-        return Ok(value);
-    }
-    let base = vm.enter_roots();
-    vm.root_temp(value);
-    vm.root_temp(binding.value);
-    vm.root_temp(resolve);
-    let outcome = (|| -> Result<Value, JsError> {
-        let promise = vm.call_value(resolve, binding.value, &[value], host)?;
-        if !promise.is_object() {
-            return Ok(promise);
-        }
-        vm.root_temp(promise);
-        let state_atom = vm.atoms.intern("__ks_state");
-        let value_atom = vm.atoms.intern("__ks_value");
-        for _ in 0..1024 {
-            let state = property::get_property(vm, host, promise, state_atom)?;
-            match state.as_i32() {
-                Some(1) => return property::get_property(vm, host, promise, value_atom),
-                Some(2) => {
-                    let reason = property::get_property(vm, host, promise, value_atom)?;
+    crate::builtins::with_roots(vm, |vm| {
+        vm.root_temp(value);
+        let promise = crate::builtins::promise::resolve_intrinsic(vm, host, value)?;
+        for _ in 0..=1024 {
+            match vm.promise_state(promise) {
+                Some((PromiseState::Fulfilled, value)) => return Ok(value),
+                Some((PromiseState::Rejected, reason)) => {
                     return Err(exception::thrown_to_error(vm, host, reason));
                 }
                 _ => {}
             }
-            let drained = crate::builtins::promise::drain_microtasks(vm, host, 1024)?;
-            if drained == 0 {
+            if crate::builtins::promise::drain_microtasks(vm, host, 1024)? == 0 {
                 break;
             }
         }
-        let state = property::get_property(vm, host, promise, state_atom)?;
-        if state.as_i32() == Some(1) {
-            return property::get_property(vm, host, promise, value_atom);
-        }
         Ok(Value::UNDEFINED)
-    })();
-    vm.exit_roots(base);
-    outcome
+    })
 }
 
 /// Executes one extended opcode from its pre-decoded header and payload words.

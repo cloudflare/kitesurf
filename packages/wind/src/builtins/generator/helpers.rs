@@ -13,7 +13,10 @@ use crate::heap::{FLAG_CALLABLE, FLAG_CTOR};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{SymbolId, Value};
-use crate::vm::{GenOp, NativeFnPtr, Vm, generator_method};
+use crate::vm::{
+    GenOp, NativeFnPtr, Vm, async_generator_next, async_generator_return, async_generator_throw,
+    generator_method,
+};
 
 const METHOD_FLAGS: PropertyFlags =
     PropertyFlags(PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0);
@@ -94,9 +97,6 @@ impl_wrapper!(symbol_dispose, "__ks_iter_impl_symbol_dispose");
 generator_wrapper!(gen_next, GenOp::Next);
 generator_wrapper!(gen_return, GenOp::Return);
 generator_wrapper!(gen_throw, GenOp::Throw);
-impl_wrapper!(async_gen_next, "__ks_iter_impl_async_gen_next");
-impl_wrapper!(async_gen_return, "__ks_iter_impl_async_gen_return");
-impl_wrapper!(async_gen_throw, "__ks_iter_impl_async_gen_throw");
 impl_wrapper!(async_from_sync_next, "__ks_iter_impl_async_from_sync_next");
 impl_wrapper!(
     async_from_sync_return,
@@ -365,17 +365,15 @@ pub(super) fn install_iterator_natives(
                 JsError::new(ErrorKind::InternalError, "async generator proto missing")
             })?;
         vm.root_temp(async_gen_proto);
-        install_group(
-            vm,
-            host,
-            async_gen_proto,
-            "async_gen_",
-            &[
-                ("next", async_gen_next, 1),
-                ("return", async_gen_return, 1),
-                ("throw", async_gen_throw, 1),
-            ],
-        )?;
+        let async_methods: [(&str, NativeFnPtr); 3] = [
+            ("next", async_generator_next),
+            ("return", async_generator_return),
+            ("throw", async_generator_throw),
+        ];
+        for (name, method) in async_methods {
+            let key = vm.atoms.intern(name);
+            define_method(vm, async_gen_proto, key, "", name, method, 1)?;
+        }
         let async_from_sync_proto =
             crate::builtins::object::get_global(vm, "__ks_async_from_sync_proto").ok_or_else(
                 || JsError::new(ErrorKind::InternalError, "async from sync proto missing"),

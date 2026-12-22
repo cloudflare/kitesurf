@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use wind::atom::Atom;
+use wind::builtins::promise::Job;
 use wind::error::JsError;
 use wind::gc::GrayGraphSnapshot;
 use wind::heap::Heap;
@@ -190,7 +191,7 @@ impl<H: HostHooks<Vm>> HostHooks<Vm> for CycleHost<H> {
         self.inner.random_f64()
     }
 
-    fn queue_microtask(&mut self, vm: &mut Vm, job: Value) -> Option<()> {
+    fn queue_microtask(&mut self, vm: &mut Vm, job: Job) -> Option<()> {
         self.inner.queue_microtask(vm, job)
     }
 

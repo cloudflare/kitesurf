@@ -15,7 +15,7 @@ pub struct Atom(pub u32);
 
 /// Names the engine looks up while a page runs. A VM interns them first and in this order,
 /// so each one has a fixed atom and needs no lookup by text.
-const KNOWN_NAMES: [&str; 10] = [
+const KNOWN_NAMES: [&str; 11] = [
     "prototype",
     "length",
     "name",
@@ -26,6 +26,7 @@ const KNOWN_NAMES: [&str; 10] = [
     "value",
     "return",
     "\0ks_fields",
+    "then",
 ];
 
 impl Atom {
@@ -42,6 +43,7 @@ impl Atom {
     pub(crate) const RETURN: Self = Self(8);
     /// Hidden property of a class prototype: the function that sets the fields of an instance.
     pub(crate) const FIELD_INIT: Self = Self(9);
+    pub(crate) const THEN: Self = Self(10);
 
     /// Sentinel for an absent atom.
     pub const INVALID: Self = Self(u32::MAX);
@@ -366,6 +368,7 @@ mod tests {
             (Atom::VALUE, "value"),
             (Atom::RETURN, "return"),
             (Atom::FIELD_INIT, "\0ks_fields"),
+            (Atom::THEN, "then"),
         ];
         let mut table = AtomTable::with_known_names();
         assert_eq!(known.len(), KNOWN_NAMES.len());

@@ -567,6 +567,7 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
             name: empty_atom,
             func: function_proto_noop,
             branded: None,
+            has_state: false,
         });
         let mut proto_header = vm.heap.header(function_proto);
         proto_header.kind = ObjectKind::NativeFn;

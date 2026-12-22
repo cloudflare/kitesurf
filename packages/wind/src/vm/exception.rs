@@ -177,6 +177,23 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
     propagate(vm, instruction_pc)
 }
 
+/// The value that a `catch` around the failed call would bind. It is no longer rooted by the
+/// VM afterwards, so callers root it before they allocate.
+pub(crate) fn caught_value(vm: &mut Vm, error: &JsError) -> Value {
+    match vm.take_thrown_value(error) {
+        Some(value) => value,
+        None => make_error_value(vm, error),
+    }
+}
+
+/// Makes native code throw `value` itself. The text is only seen if no caller looks for the
+/// value, and reading a better one from it could run a getter of the page.
+pub(crate) fn thrown_error(vm: &mut Vm, value: Value) -> JsError {
+    let error = JsError::new(ErrorKind::Error, "a rejected promise was passed on");
+    vm.record_thrown_value(error.clone(), value);
+    error
+}
+
 /// Throws an arbitrary JavaScript value at `instruction_pc`.
 pub(crate) fn raise_throw(vm: &mut Vm, instruction_pc: u32, value: Value) -> OpResult {
     vm.clear_pending_thrown();

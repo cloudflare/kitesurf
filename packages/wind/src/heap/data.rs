@@ -136,29 +136,6 @@ pub struct RegExpData {
     pub flags_bits: u32,
 }
 
-/// Promise settlement state.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum PromiseState {
-    /// Not yet settled.
-    #[default]
-    Pending,
-    /// Fulfilled with a value.
-    Fulfilled,
-    /// Rejected with a reason.
-    Rejected,
-}
-
-/// Promise state, result, and reaction capabilities.
-#[derive(Clone, Debug, Default)]
-pub struct PromiseData {
-    /// Settlement state.
-    pub state: PromiseState,
-    /// Settlement value or reason.
-    pub result: Value,
-    /// Reactive promise objects waiting on this promise.
-    pub reactions: Vec<ObjectId>,
-}
-
 /// Generator execution state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum GeneratorState {
@@ -182,6 +159,27 @@ pub struct GeneratorData {
     pub saved: Vec<Value>,
     /// Upvalues captured by the frame, paired with their register offsets.
     pub saved_upvalues: Vec<(u16, UpvalId)>,
+    /// Set for async generators only. Boxed because every generator and suspended async
+    /// function has one of these records, and few of them ever queue a call.
+    pub(crate) queue: Option<Box<super::promise::AsyncQueue>>,
+}
+
+impl GeneratorData {
+    /// Visits what the frame needs once it goes on. Captured variables live in their cells,
+    /// so a collector that only read the registers would miss them.
+    pub(super) fn visit(&self, cells: &super::Arena<UpvalueCell>, visit: &mut dyn FnMut(Value)) {
+        for &value in &self.saved {
+            visit(value);
+        }
+        for &(_, upvalue) in &self.saved_upvalues {
+            if let Some(cell) = cells.get_raw(upvalue.raw()) {
+                visit(cell.value);
+            }
+        }
+        if let Some(queue) = &self.queue {
+            queue.visit(visit);
+        }
+    }
 }
 
 /// Mapping cells of a mapped `arguments` object, indexed by element index.
@@ -259,16 +257,12 @@ impl super::arena::BufferBytes for ProxyData {}
 
 impl super::arena::BufferBytes for RegExpData {}
 
-impl super::arena::BufferBytes for PromiseData {
-    fn buffer_bytes(&self) -> usize {
-        self.reactions.capacity() * core::mem::size_of::<ObjectId>()
-    }
-}
-
 impl super::arena::BufferBytes for GeneratorData {
     fn buffer_bytes(&self) -> usize {
+        let queue = self.queue.as_deref();
         self.saved.capacity() * core::mem::size_of::<Value>()
             + self.saved_upvalues.capacity() * core::mem::size_of::<(u16, UpvalId)>()
+            + queue.map_or(0, super::promise::AsyncQueue::bytes)
     }
 }
 

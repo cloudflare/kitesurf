@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use crate::builtins::install_bootstrap_realm;
 use crate::error::JsError;
 use crate::host::HostHooks;
-use crate::value::{ObjectId, Value};
+use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{HostClassIds, Vm};
 
 /// `TypedArrayData::kind` for `Int8Array`.
@@ -97,6 +97,21 @@ pub struct Intrinsics {
     pub error_stack_getter: Option<ObjectId>,
     pub error_stack_setter: Option<ObjectId>,
     pub host_classes: HostClassIds,
+    pub promise: PromiseIntrinsics,
+}
+
+/// The originals that engine code uses whatever the page does to the globals, and that a
+/// promise is compared with to find out whether its protocol was changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PromiseIntrinsics {
+    pub ctor: Option<ObjectId>,
+    pub proto: Option<ObjectId>,
+    pub then: Option<ObjectId>,
+    pub resolve: Option<ObjectId>,
+    pub species: Option<ObjectId>,
+    pub aggregate_error_proto: Option<ObjectId>,
+    pub function_shape: Option<ShapeId>,
+    pub function_index: u32,
 }
 
 struct BootstrapHost;

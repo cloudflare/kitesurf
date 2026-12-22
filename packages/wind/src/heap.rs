@@ -10,18 +10,23 @@ pub mod data;
 mod elements;
 pub(crate) mod external;
 mod ordered;
+pub mod promise;
 #[cfg(test)]
 mod tests;
 
 pub use arena::{Arena, ArenaMut, ArenaMutFixed, BufferBytes};
 pub use data::{
     ArgumentsData, ArrayBufferData, ClosureData, FinalizationRegistration,
-    FinalizationRegistryData, GeneratorData, GeneratorState, PromiseData, PromiseState, ProxyData,
-    RegExpData, StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData,
-    WeakSetData,
+    FinalizationRegistryData, GeneratorData, GeneratorState, ProxyData, RegExpData, StackTraceData,
+    SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
 };
 pub use elements::{ElementsArena, ElementsKind, SparseElements};
 pub(crate) use ordered::{Entry, MapData, SetData};
+pub(crate) use promise::{
+    AsyncQueue, AsyncRequest, AsyncStage, AsyncState, CombinatorKind, Completion, ElementOutcome,
+    NativeSlots, Reaction, ReactionTarget,
+};
+pub use promise::{PromiseData, PromiseState};
 
 use num_bigint::BigInt;
 use rustc_hash::FxHashMap;
@@ -322,6 +327,7 @@ pub struct Heap {
     pub(crate) proxies: Arena<ProxyData>,
     pub(crate) regexps: Arena<RegExpData>,
     pub(crate) promises: Arena<PromiseData>,
+    pub(crate) native_slots: Arena<NativeSlots>,
     pub(crate) generators: Arena<GeneratorData>,
     pub(crate) arguments: Arena<ArgumentsData>,
     pub(crate) stack_traces: Arena<StackTraceData>,
@@ -373,6 +379,7 @@ impl Heap {
             proxies: Arena::new(),
             regexps: Arena::new(),
             promises: Arena::new(),
+            native_slots: Arena::new(),
             generators: Arena::new(),
             arguments: Arena::new(),
             stack_traces: Arena::new(),
@@ -906,17 +913,17 @@ impl Heap {
             }
             ObjectKind::Promise => {
                 if let Some(promise) = self.promises.get_raw(index) {
-                    visit(promise.result);
-                    for &reaction in &promise.reactions {
-                        visit(Value::from_object(reaction));
-                    }
+                    promise.visit(visit);
+                }
+            }
+            ObjectKind::NativeFn if header.flags & FLAG_EXOTIC != 0 => {
+                if let Some(slots) = self.native_slots.get_raw(index) {
+                    slots.visit(visit);
                 }
             }
             ObjectKind::Generator => {
                 if let Some(generator) = self.generators.get_raw(index) {
-                    for &value in &generator.saved {
-                        visit(value);
-                    }
+                    generator.visit(&self.upvalues, visit);
                 }
             }
             ObjectKind::Arguments => {

@@ -617,7 +617,7 @@ fn no_microtasks_run_while_delegation_starts() {
 }
 
 #[test]
-fn forced_collection_keeps_delegation_awaited_value_delegate_and_next_alive() {
+fn forced_collection_keeps_delegate_and_next_but_not_the_awaited_thenable() {
     let mut engine = Engine::new().expect("engine");
     let mut host = DefaultHost;
     engine
@@ -651,7 +651,7 @@ fn forced_collection_keeps_delegation_awaited_value_delegate_and_next_alive() {
                 "[weakIter.deref() !== undefined, weakNext.deref() !== undefined, weakWait.deref() !== undefined].join(',')"
             )
             .expect("live"),
-        "true,true,true"
+        "true,true,false"
     );
     engine
         .eval_script("resumeWait({ value: 'ok', done: true }); 'resuming'")
@@ -663,7 +663,7 @@ fn forced_collection_keeps_delegation_awaited_value_delegate_and_next_alive() {
 }
 
 #[test]
-fn forced_collection_keeps_state_while_return_result_awaits() {
+fn forced_collection_keeps_delegate_while_return_result_awaits() {
     let mut engine = Engine::new().expect("engine");
     let mut host = DefaultHost;
     engine
@@ -706,7 +706,7 @@ fn forced_collection_keeps_state_while_return_result_awaits() {
                 "[weakIter.deref() !== undefined, weakNext.deref() !== undefined, weakWait.deref() !== undefined].join(',')"
             )
             .expect("live"),
-        "true,true,true"
+        "true,true,false"
     );
     engine
         .eval_script("resumeWait({ value: 'rv', done: true }); 'resuming'")

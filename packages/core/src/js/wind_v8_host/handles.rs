@@ -576,7 +576,7 @@ fn run_host_microtask(weak: &Weak<RefCell<Shared>>) -> Result<(), JsValue> {
         let Some(job) = vm.pop_host_microtask() else {
             return Ok(());
         };
-        match vm.call_value(job, Value::UNDEFINED, &[], host) {
+        match wind::builtins::promise::run_job(vm, host, job) {
             Ok(_) => {
                 let _ = wind::end_microtask_job(vm, host);
                 Ok(())

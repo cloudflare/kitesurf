@@ -5,6 +5,7 @@
 //! Host seam traits implemented by embedders and the Kitesurf V8 bridge.
 
 use crate::atom::Atom;
+use crate::builtins::promise::Job;
 use crate::error::{ErrorKind, JsError};
 use crate::value::{ObjectId, Value};
 
@@ -365,7 +366,7 @@ pub trait HostHooks<V = ()> {
     }
 
     /// Schedules a microtask on the embedder's queue. `None` keeps the VM queue.
-    fn queue_microtask(&mut self, _vm: &mut V, _job: Value) -> Option<()> {
+    fn queue_microtask(&mut self, _vm: &mut V, _job: Job) -> Option<()> {
         None
     }
 

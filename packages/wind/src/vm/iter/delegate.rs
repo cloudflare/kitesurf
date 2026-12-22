@@ -149,25 +149,17 @@ pub(super) fn suspend_await(
     phase: DelegatePhase,
     value: Value,
 ) -> Result<Result<Value, Value>, JsError> {
-    let base = vm.enter_roots();
-    vm.root_temp(value);
-    let outcome = {
-        let marker = array_from_values(vm, &[value]);
-        vm.root_temp(marker);
-        if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
-            if data.saved.len() < GEN_META {
-                data.saved.resize(GEN_META, Value::UNDEFINED);
-            }
-            data.state = GeneratorState::SuspendedYield;
-            data.saved[META_YIELDED] = value;
-            data.saved[META_AWAIT] = encode_await(phase, true);
-            data.saved[META_INITIAL] = Value::FALSE;
-            data.saved[META_YIELDSTAR] = Value::TRUE;
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
+        if data.saved.len() < GEN_META {
+            data.saved.resize(GEN_META, Value::UNDEFINED);
         }
-        Ok(Ok(marker))
-    };
-    vm.exit_roots(base);
-    outcome
+        data.state = GeneratorState::SuspendedYield;
+        data.saved[META_YIELDED] = value;
+        data.saved[META_AWAIT] = encode_await(phase, true);
+        data.saved[META_INITIAL] = Value::FALSE;
+        data.saved[META_YIELDSTAR] = Value::TRUE;
+    }
+    Ok(Ok(Value::UNDEFINED))
 }
 
 fn process_result(
@@ -254,7 +246,7 @@ fn finish_return(
 ) -> Result<Result<Value, Value>, JsError> {
     if meta.reg & YIELD_RETURN_PATH == 0 {
         complete_generator(vm, payload);
-        return gen_result(vm, value, true).map(Ok);
+        return Ok(Ok(value));
     }
     meta.pc += 1;
     resume_generator_body(
@@ -276,24 +268,17 @@ fn yield_delegate(
     payload: u32,
     value: Value,
 ) -> Result<Result<Value, Value>, JsError> {
-    let base = vm.enter_roots();
-    vm.root_temp(value);
-    let outcome = (|| {
-        let result = delegate_yield_result(vm, value)?;
-        if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
-            if data.saved.len() < GEN_META {
-                data.saved.resize(GEN_META, Value::UNDEFINED);
-            }
-            data.state = GeneratorState::SuspendedYield;
-            data.saved[META_YIELDED] = result;
-            data.saved[META_AWAIT] = Value::FALSE;
-            data.saved[META_INITIAL] = Value::FALSE;
-            data.saved[META_YIELDSTAR] = Value::TRUE;
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
+        if data.saved.len() < GEN_META {
+            data.saved.resize(GEN_META, Value::UNDEFINED);
         }
-        Ok(Ok(result))
-    })();
-    vm.exit_roots(base);
-    outcome
+        data.state = GeneratorState::SuspendedYield;
+        data.saved[META_YIELDED] = value;
+        data.saved[META_AWAIT] = Value::FALSE;
+        data.saved[META_INITIAL] = Value::FALSE;
+        data.saved[META_YIELDSTAR] = Value::TRUE;
+    }
+    Ok(Ok(Value::UNDEFINED))
 }
 
 #[allow(clippy::too_many_arguments)]

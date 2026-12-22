@@ -302,5 +302,5 @@ pub(super) const ITERATOR_PRELUDE_SEQUENCING: &str = r#"
   method(Iterator, "zipKeyed", function(iterables, options) {
     return makeZipIterator(iterables, options, true);
   }, 1);
-  return [Iterator, proto, generatorProto, asyncGenProto, asyncFromSyncProto, AsyncGeneratorFunction, wrapAsyncGen, tryCall, tryGet, meta, asyncReturnSentinel, createAsyncFromSyncIterator];
+  return [Iterator, proto, generatorProto, asyncGenProto, asyncFromSyncProto, AsyncGeneratorFunction, tryGet, meta, createAsyncFromSyncIterator];
 })()"#;
