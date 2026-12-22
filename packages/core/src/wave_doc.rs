@@ -24,7 +24,7 @@ use style::font_face::{
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::properties::ComputedValues;
-use crate::style_change::{classify_style_change, StyleChange};
+use crate::style_change::{classify_style_change, compare_styles, StyleChange};
 use style::selector_parser::PseudoElement;
 use url::Url;
 use wave_dom::element::{ImageResourceState, NamespaceId, ReplacedData, SvgSnapshot};
@@ -972,7 +972,7 @@ impl WaveDoc {
             let filter_reach = filter_reach(&new_all);
             if filter_reach > 0.0 {
                 self.filter_reaches.insert(id, filter_reach);
-            } else {
+            } else if !self.filter_reaches.is_empty() {
                 self.filter_reaches.remove(&id);
             }
             let Some(old) = old_all.get_primary() else {
@@ -1002,7 +1002,11 @@ impl WaveDoc {
             }
             paints_outside_boxes |= pseudo == PseudoChange::Far;
             moves |= old.get_svg().clip_path != new.get_svg().clip_path;
-            let (change, mut effect) = style_change(old, new);
+            let RestyledLook {
+                change,
+                mut effect,
+                changes_effects,
+            } = style_change(old, new);
             if self.layout.is_resized_by_paint(id, old, new) {
                 effect = RestyleEffect::Layout;
             }
@@ -1016,8 +1020,7 @@ impl WaveDoc {
                     effects_need_layout = true;
                 }
             }
-            let is_repaint = matches!(change, StyleChange::Paint | StyleChange::Ink);
-            if is_repaint && !keeps_effects(old, new) {
+            if changes_effects {
                 let is_full_frame = fills_screen(self, id);
                 let outside = (!is_full_frame).then(|| placed_outside(&self.dom, id));
                 let outside = outside.flatten();
@@ -4138,7 +4141,8 @@ fn pseudo_change(
         (Some(old), Some(new)) => (old, new),
         _ => return PseudoChange::Layout,
     };
-    match style_change(old, new) {
+    let RestyledLook { change, effect, .. } = style_change(old, new);
+    match (change, effect) {
         (StyleChange::None, _) => PseudoChange::None,
         (StyleChange::Paint | StyleChange::Ink, RestyleEffect::None) => {
             if is_near_pseudo(origin, new) {
@@ -4161,15 +4165,6 @@ pub(crate) fn is_near_pseudo(origin: &ComputedValues, pseudo: &ComputedValues) -
     }
 }
 
-/// Whether two styles differ in nothing that also applies to boxes placed outside of the element.
-/// Those are drawn with its opacity and clip, and move if it starts to have a transform.
-fn keeps_effects(old: &ComputedValues, new: &ComputedValues) -> bool {
-    old.get_box() == new.get_box()
-        && old.get_effects() == new.get_effects()
-        && old.get_position() == new.get_position()
-        && old.get_svg() == new.get_svg()
-}
-
 /// Whether an element of an inline SVG goes into its source the same way with either style.
 /// Attributes there can use custom properties, which no other property shows.
 fn draws_alike(old: &ElementStyles, new: &ElementStyles) -> bool {
@@ -4182,27 +4177,34 @@ fn draws_alike(old: &ElementStyles, new: &ElementStyles) -> bool {
 
 /// How a restyle shows, and what it changes in boxes and fragments. One that counts as a layout
 /// is not compared any further.
-fn style_change(old: &ComputedValues, new: &ComputedValues) -> (StyleChange, RestyleEffect) {
-    let change = classify_style_change(old, new);
+fn style_change(old: &ComputedValues, new: &ComputedValues) -> RestyledLook {
+    let (change, structs) = compare_styles(old, new);
     let is_repaint = matches!(change, StyleChange::Paint | StyleChange::Ink);
-    if !is_repaint || keeps_box_values(old, new) {
-        return (change, RestyleEffect::None);
+    let changes_effects = is_repaint && structs.effects;
+    // Everything in a recolored element inherits the color, and extracting all their box styles
+    // takes long.
+    if !is_repaint || !structs.box_values {
+        let effect = RestyleEffect::None;
+        return RestyledLook {
+            change,
+            effect,
+            changes_effects,
+        };
     }
     #[cfg(test)]
     BOX_STYLE_COMPARISONS.set(BOX_STYLE_COMPARISONS.get() + 1);
-    (change, RestyleEffect::between(old, new))
+    let effect = RestyleEffect::between(old, new);
+    RestyledLook {
+        change,
+        effect,
+        changes_effects,
+    }
 }
 
-/// Of the values that boxes hold, a repaint can only change some in these structs. Everything in
-/// a recolored element inherits the color, and extracting all their box styles takes long.
-fn keeps_box_values(old: &ComputedValues, new: &ComputedValues) -> bool {
-    old.get_box() == new.get_box()
-        && old.get_effects() == new.get_effects()
-        && old.get_position() == new.get_position()
-        && old.get_inherited_box() == new.get_inherited_box()
-        && old.get_inherited_ui() == new.get_inherited_ui()
-        && old.get_svg() == new.get_svg()
-        && old.get_text() == new.get_text()
+struct RestyledLook {
+    change: StyleChange,
+    effect: RestyleEffect,
+    changes_effects: bool,
 }
 
 fn looks_like_svg(url: &str, bytes: &[u8]) -> bool {
