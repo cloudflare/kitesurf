@@ -1281,9 +1281,13 @@ function buildWindow(document: DocumentImpl) {
   // These setters stand in for writable data members and assign the page global itself, so an
   // heir's write must not reach them: it lands on the heir, as a data member's would.
   const globalSetters = new WeakSet<object>();
-  for (const name of ["requestAnimationFrame", "cancelAnimationFrame"]) {
-    const set = Reflect.getOwnPropertyDescriptor(windowObj, name)?.set;
-    if (set) globalSetters.add(set);
+  // The getters of those members and of fetch. Their descriptors read as the data members they are
+  // in a browser, because an heir's write in evaluated code follows the descriptor.
+  const dataMemberGetters = new WeakSet<object>();
+  for (const name of ["fetch", "requestAnimationFrame", "cancelAnimationFrame"]) {
+    const member = Reflect.getOwnPropertyDescriptor(windowObj, name);
+    if (member?.set) globalSetters.add(member.set);
+    if (member?.get) dataMemberGetters.add(member.get);
   }
   // A transparent Proxy over the window is no heir: its writes still land on the window itself.
   // The walk is bounded because a prototype chain through a Proxy can be cyclic.
@@ -1380,6 +1384,10 @@ function buildWindow(document: DocumentImpl) {
     },
     getOwnPropertyDescriptor(t, prop) {
       const own = Object.getOwnPropertyDescriptor(t, prop);
+      if (own?.get && dataMemberGetters.has(own.get)) {
+        const { enumerable, configurable } = own;
+        return { value: Reflect.get(window, prop), writable: true, enumerable, configurable };
+      }
       if (own) return own;
       const el = namedAccess(prop);
       if (el !== undefined) {

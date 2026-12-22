@@ -38,8 +38,8 @@ fn set_on_host_proto(
         vm.heap.header(proto).host_handle(),
         atom_key_value(vm, atom),
     );
-    // The page global stands in for the window behind it. Window accepts writes to its own
-    // getter-only properties, such as fetch, so its [[Set]] decides instead of the descriptor.
+    // The page global stands in for the window behind it, so a write belongs on the window. Window
+    // also accepts writes to getters such as innerWidth, so its [[Set]] decides about those.
     let is_window_of_global =
         vm.global_object == Some(id) && vm.heap.header(id).proto == Some(proto);
     if let Some(desc) = host.host_get_own_prop_desc(vm, handle, key)? {
@@ -61,7 +61,7 @@ fn set_on_host_proto(
             } else {
                 Ok(Some(Inherited::Refused))
             };
-        } else {
+        } else if !is_window_of_global {
             return Ok(Some(Inherited::Absent));
         }
     }

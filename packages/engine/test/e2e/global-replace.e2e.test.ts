@@ -30,6 +30,23 @@ const SOURCE = `(function () {
     try { (function () { "use strict"; globalThis[name] = globalThis[name]; })(); return "ok"; }
     catch (e) { return name + ":" + e.message; }
   }).join();
+  ["getComputedStyle", "requestAnimationFrame", "setTimeout", "alert"].forEach(function (name) {
+    var before = window[name], next = function () {};
+    globalThis[name] = next;
+    out[name] = [globalThis[name] === next, window[name] === next].join();
+    globalThis[name] = before;
+  });
+  ["fetch", "requestAnimationFrame", "getComputedStyle", "outerWidth"].forEach(function (name) {
+    var heir = Object.create(window), before = window[name], next = function () {};
+    try {
+      (function () { "use strict"; heir[name] = next; })();
+      out["heir " + name] = [
+        Object.prototype.hasOwnProperty.call(heir, name), heir[name] === next, window[name] === before
+      ].join();
+    } catch (e) { out["heir " + name] = e.name; }
+  });
+  var member = Object.getOwnPropertyDescriptor(window, "fetch");
+  out.descriptor = [member.value === window.fetch, member.writable, member.enumerable, member.configurable].join();
   Object.defineProperty(window, "pageOnly", { get: function () { return 1; }, configurable: true });
   try { (function () { "use strict"; pageOnly = 2; })(); out.pageGetter = "written"; }
   catch (e) { out.pageGetter = e.name + ":" + pageOnly; }
@@ -44,6 +61,15 @@ const EXPECTED = {
   reflect: "true,true,true",
   restored: true,
   strict: "ok,ok,ok,ok,ok",
+  getComputedStyle: "true,true",
+  requestAnimationFrame: "true,true",
+  setTimeout: "true,true",
+  alert: "true,true",
+  "heir fetch": "true,true,true",
+  "heir requestAnimationFrame": "true,true,true",
+  "heir getComputedStyle": "true,true,true",
+  "heir outerWidth": "TypeError",
+  descriptor: "true,true,true,true",
   pageGetter: "TypeError:1",
 };
 

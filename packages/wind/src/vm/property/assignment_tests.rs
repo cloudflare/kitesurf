@@ -111,11 +111,12 @@ fn array_length_assignment_converts_and_stops_at_nonconfigurable_indices() {
     ]);
 }
 
-/// A window whose `fetch` has only a getter but whose own rules accept a write to it.
+/// A window whose `fetch` has only a getter, or is a writable value, and that accepts writes.
 #[derive(Default)]
 struct WindowHost {
     writes: Vec<f64>,
     refuse: bool,
+    is_value: bool,
 }
 
 impl HostHooks<Vm> for WindowHost {
@@ -125,10 +126,14 @@ impl HostHooks<Vm> for WindowHost {
         _handle: HostHandle,
         _key: Value,
     ) -> Result<Option<PropDesc>, JsError> {
-        Ok(Some(PropDesc {
-            get: Some(Value::UNDEFINED),
-            ..PropDesc::default()
-        }))
+        let mut desc = PropDesc::default();
+        if self.is_value {
+            desc.value = Some(Value::NULL);
+            desc.writable = Some(true);
+        } else {
+            desc.get = Some(Value::UNDEFINED);
+        }
+        Ok(Some(desc))
     }
 
     fn host_set_prop(
@@ -145,7 +150,7 @@ impl HostHooks<Vm> for WindowHost {
 }
 
 #[test]
-fn the_window_decides_about_global_writes_to_its_getters() {
+fn global_writes_go_to_the_window_and_heir_writes_stay_on_the_heir() {
     let mut engine = crate::Engine::new().expect("engine");
     let vm = &mut engine.realm_mut().vm;
     let window = vm.alloc_host_object(HostHandle::new(5), false);
@@ -175,4 +180,11 @@ fn the_window_decides_about_global_writes_to_its_getters() {
     vm.heap.set_header(child_id, &header);
     assert!(write(vm, &mut host, child, true).is_err());
     assert_eq!(host.writes.len(), 3);
+
+    host.is_value = true;
+    host.refuse = false;
+    assert!(write(vm, &mut host, target, true).expect("global"));
+    assert_eq!(host.writes.len(), 4);
+    assert!(write(vm, &mut host, child, true).expect("heir"));
+    assert_eq!(host.writes.len(), 4);
 }
