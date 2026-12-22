@@ -718,7 +718,7 @@ impl<'a> Compiler<'a> {
         let idx = self.intern_const(value)?;
         let sub = spec as u8 | if const_left { BINARY_CONST_LEFT } else { 0 };
         self.emit_abc(Opcode::BinaryConst, dst, reg, sub, span);
-        self.emit(idx as u32, span);
+        self.emit(idx, span);
         Ok(())
     }
 

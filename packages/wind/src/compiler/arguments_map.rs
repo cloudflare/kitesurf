@@ -73,7 +73,7 @@ impl Compiler<'_> {
             .collect();
         let string = self.heap.strings.intern_latin1(&bytes);
         let index = self.intern_const(crate::value::Value::from_string(string))?;
-        Ok((u32::from(index) << 1) | 1)
+        Ok((index << 1) | 1)
     }
 }
 

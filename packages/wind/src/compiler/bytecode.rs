@@ -226,6 +226,8 @@ impl ExtOp {
             77 => Self::VariableScope,
             79 => Self::CheckObject,
             78 => Self::GetTemplate,
+            80 => Self::LoadConstWide,
+            81 => Self::NewRegExpRegs,
             _ => return None,
         })
     }
@@ -379,6 +381,8 @@ pub enum ExtOp {
     VariableScope = 77,
     CheckObject = 79,
     GetTemplate = 78,
+    LoadConstWide = 80,
+    NewRegExpRegs = 81,
 }
 
 /// Immediate operand tags for `Opcode::LoadPrim`.

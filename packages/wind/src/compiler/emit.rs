@@ -67,7 +67,7 @@ pub(crate) struct FuncCtx {
     pub code: Vec<u32>,
     pub spans: Vec<Span>,
     pub consts: Vec<Value>,
-    pub const_map: FxHashMap<u64, u16>,
+    pub const_map: FxHashMap<u64, u32>,
     pub chunk_atoms: Vec<Atom>,
     pub atom_map: FxHashMap<Atom, u16>,
     pub ics: Vec<InlineCache>,
@@ -500,26 +500,26 @@ impl<'a> Compiler<'a> {
     }
 
     /// Allocates a constant pool slot, deduplicating by value bits.
-    pub(crate) fn intern_const(&mut self, value: Value) -> Result<u16, JsError> {
+    pub(crate) fn intern_const(&mut self, value: Value) -> Result<u32, JsError> {
         let bits = value.to_bits();
         let f = self.ctx_mut();
         if f.consts.len() < SMALL_MAP_LIMIT {
             if let Some(idx) = f.consts.iter().position(|v| v.to_bits() == bits) {
-                return Ok(idx as u16);
+                return Ok(idx as u32);
             }
         } else if let Some(&idx) = f.const_map.get(&bits) {
             return Ok(idx);
         }
-        if f.consts.len() >= u16::MAX as usize {
+        if f.consts.len() >= u32::MAX as usize {
             return Err(JsError::new(
                 ErrorKind::InternalError,
                 "constant pool overflow",
             ));
         }
-        let idx = f.consts.len() as u16;
+        let idx = f.consts.len() as u32;
         if idx as usize == SMALL_MAP_LIMIT && f.const_map.is_empty() {
             for (i, entry) in f.consts.iter().enumerate() {
-                f.const_map.insert(entry.to_bits(), i as u16);
+                f.const_map.insert(entry.to_bits(), i as u32);
             }
         }
         f.consts.push(value);
@@ -536,7 +536,10 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let idx = self.intern_const(value)?;
-        self.emit_abx(Opcode::LoadConst, dst, idx, span);
+        match u16::try_from(idx) {
+            Ok(bx) => self.emit_abx(Opcode::LoadConst, dst, bx, span),
+            Err(_) => self.emit_ext(ExtOp::LoadConstWide, u16::from(dst), idx, span),
+        }
         Ok(())
     }
 

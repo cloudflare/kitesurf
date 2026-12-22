@@ -552,7 +552,9 @@ impl<'a> Compiler<'a> {
             text.push_str(&format!("{}={encoded_slot}={flags}", entry.name));
         }
         let value = Value::from_string(self.heap.strings.intern_str(&text));
-        self.intern_const(value)
+        let index = self.intern_const(value)?;
+        u16::try_from(index)
+            .map_err(|_| JsError::new(ErrorKind::InternalError, "constant pool overflow"))
     }
 
     pub(crate) fn store_static_name(

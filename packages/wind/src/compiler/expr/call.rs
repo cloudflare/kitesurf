@@ -140,16 +140,29 @@ impl<'a> Compiler<'a> {
         items: &[ArrayElem],
         span: Span,
     ) -> Result<(), JsError> {
+        const SMI_INDEX_LIMIT: usize = 32_768;
         let mark = self.temp_mark();
         let target = self.array_target_reg(dst, span)?;
         self.emit_empty_array(target, span)?;
-        for (index, elem) in items.iter().enumerate() {
+        for (index, elem) in items.iter().take(SMI_INDEX_LIMIT).enumerate() {
             let elem_mark = self.temp_mark();
             let value = self.array_elem_reg(elem, span)?;
             let key = self.alloc_temp(span)?;
             self.emit_number(key, index as f64, span)?;
             self.emit_abc(Opcode::SetElem, target, key, value, span);
             self.free_temps(elem_mark);
+        }
+        if items.len() > SMI_INDEX_LIMIT {
+            let key = self.alloc_temp(span)?;
+            self.emit_number(key, 32767.0, span)?;
+            self.emit_abci(Opcode::AddIntImm, key, key, 1, span);
+            for elem in &items[SMI_INDEX_LIMIT..] {
+                let elem_mark = self.temp_mark();
+                let value = self.array_elem_reg(elem, span)?;
+                self.emit_abc(Opcode::SetElem, target, key, value, span);
+                self.emit_abci(Opcode::AddIntImm, key, key, 1, span);
+                self.free_temps(elem_mark);
+            }
         }
         self.emit_mov(dst, target, span);
         self.free_temps(mark);

@@ -206,22 +206,22 @@ impl<'a> SinglePass<'a> {
                 return Ok(idx as u16);
             }
         } else if let Some(&idx) = f.const_map.get(&bits) {
-            return Ok(idx);
+            return u16::try_from(idx).map_err(|_| ());
         }
         if f.consts.len() >= u16::MAX as usize {
             return Err(());
         }
-        let idx = f.consts.len() as u16;
+        let idx = f.consts.len() as u32;
         if idx as usize == 8 && f.const_map.is_empty() {
             for (i, entry) in f.consts.iter().enumerate() {
-                f.const_map.insert(entry.to_bits(), i as u16);
+                f.const_map.insert(entry.to_bits(), i as u32);
             }
         }
         f.consts.push(value);
         if idx as usize >= 8 {
             f.const_map.insert(bits, idx);
         }
-        Ok(idx)
+        Ok(idx as u16)
     }
 
     pub(super) fn emit_const_value(&mut self, dst: u8, value: Value, span: Span) -> R<()> {

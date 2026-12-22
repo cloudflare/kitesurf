@@ -10,6 +10,7 @@ mod assignment_aliasing;
 mod boa_cases;
 mod class_scope;
 mod completion;
+mod const_pool;
 mod derived_this;
 mod dynamic_scope;
 mod eval_scope;

@@ -30,6 +30,7 @@ pub(crate) mod property_cold;
 mod reclaim;
 mod reflect_api;
 mod upvalue;
+mod wide_ops;
 #[cfg(test)]
 mod tests;
 

@@ -346,6 +346,18 @@ fn verify_ext(
             check_index(payload & 0xFFFF, body.consts.len(), "const")?;
             check_index(payload >> 16, body.consts.len(), "const")?;
         }
+        ExtOp::LoadConstWide => {
+            if arg0 >= 256 {
+                return Err(invalid("wide const operand out of range"));
+            }
+            check_reg(arg0 as u8, max)?;
+            check_index(payload, body.consts.len(), "const")?;
+        }
+        ExtOp::NewRegExpRegs => {
+            check_reg(arg0 as u8, max)?;
+            check_reg((arg0 >> 8) as u8, max)?;
+            check_reg(b0, max)?;
+        }
         ExtOp::Throw | ExtOp::CheckTdz | ExtOp::CheckObject => {
             check_reg(arg0 as u8, max)?;
         }

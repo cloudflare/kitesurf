@@ -665,6 +665,16 @@ fn run_ext(
                 Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
+        ExtOp::LoadConstWide => match super::wide_ops::load_const(vm, base, args.arg0, payload) {
+            Ok(()) => ExtOutcome::Continue,
+            Err(error) => error_outcome(vm, instr_pc, error),
+        },
+        ExtOp::NewRegExpRegs => {
+            match super::wide_ops::new_regexp_regs(vm, base, args.arg0, payload) {
+                Ok(()) => ExtOutcome::Continue,
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
         ExtOp::Throw => {
             let value = read_reg(vm, base, args.reg0());
             let result = exception::throw_from_finally(vm, instr_pc, value);

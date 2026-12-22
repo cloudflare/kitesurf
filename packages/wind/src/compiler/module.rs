@@ -533,8 +533,19 @@ impl<'a> Compiler<'a> {
         let flag_id = self.heap.strings.intern_utf16(&flag_units);
         let pat_idx = self.intern_const(Value::from_string(pattern_id))?;
         let flag_idx = self.intern_const(Value::from_string(flag_id))?;
-        let payload = pat_idx as u32 | ((flag_idx as u32) << 16);
-        self.emit_ext(ExtOp::NewRegExp, dst as u16, payload, span);
+        if let (Ok(pat), Ok(fl)) = (u16::try_from(pat_idx), u16::try_from(flag_idx)) {
+            let payload = u32::from(pat) | (u32::from(fl) << 16);
+            self.emit_ext(ExtOp::NewRegExp, dst as u16, payload, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let pat = self.alloc_temp(span)?;
+        let fl = self.alloc_temp(span)?;
+        self.emit_const_value(pat, Value::from_string(pattern_id), span)?;
+        self.emit_const_value(fl, Value::from_string(flag_id), span)?;
+        let arg0 = u16::from(dst) | (u16::from(pat) << 8);
+        self.emit_ext(ExtOp::NewRegExpRegs, arg0, u32::from(fl), span);
+        self.free_temps(mark);
         Ok(())
     }
 
