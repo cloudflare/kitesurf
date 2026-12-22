@@ -15,6 +15,7 @@ pub(crate) use call_cold::mark_new_target_prototype_read;
 pub(crate) use call_cold::{is_private_atom, value_is_constructor};
 pub(crate) mod cold_ops;
 pub(crate) use cold_ops::sync_global_definition;
+mod code;
 #[macro_use]
 mod compare_jumps;
 mod dispatch;
@@ -114,7 +115,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, encode_abx};
 use crate::error::JsError;
-use crate::gc::GcStats;
 use crate::heap::{ClosureData, Heap, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::realm::Intrinsics;
@@ -379,9 +379,12 @@ impl Vm {
         self.atoms.intern(name)
     }
 
-    /// Registers a compiled chunk and returns its id.
+    /// Registers a compiled chunk and returns its id. The caller can run it at any time, so it
+    /// is never freed.
     pub fn register_chunk(&mut self, body: ChunkBody) -> ChunkId {
-        self.chunks.push(body)
+        let id = self.chunks.push(body);
+        self.chunks.hold(id);
+        id
     }
 
     /// Registers a native function and returns its callable object value.
@@ -557,7 +560,14 @@ impl Vm {
         }
     }
 
+    /// All roots of a collection that does not look at code. Then every chunk counts as alive,
+    /// and so do its constants.
     fn visit_roots(&self, visit: &mut impl FnMut(Value)) {
+        self.visit_data_roots(visit);
+        self.chunks.visit_constants(visit);
+    }
+
+    fn visit_data_roots(&self, visit: &mut impl FnMut(Value)) {
         for &value in &self.regs {
             visit(value);
         }
@@ -643,7 +653,6 @@ impl Vm {
         {
             visit(Value::from_object(id));
         }
-        self.chunks.visit_constants(visit);
     }
 
     /// Collects all VM roots for an explicit GC pass.
@@ -653,13 +662,6 @@ impl Vm {
         );
         self.visit_roots(&mut |value| roots.push(value));
         roots
-    }
-
-    /// Runs a full mark-sweep collection rooted at VM state.
-    pub fn collect_garbage(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
-        host.before_gc(self);
-        let roots = self.collect_roots();
-        crate::gc::collect(&mut self.heap, &roots, host)
     }
 
     /// Looks up a global binding by atom.
@@ -725,7 +727,8 @@ impl Vm {
         source: &str,
         url: Option<&str>,
     ) -> Result<Value, JsError> {
-        let first = self.chunks.len();
+        self.collect_if_due(host);
+        let first = self.chunks.mark();
         let chunk = crate::vm::lazy::compile_script_chunk(self, source)?;
         if let Some(url) = url {
             self.chunks.set_source_url(first, url);

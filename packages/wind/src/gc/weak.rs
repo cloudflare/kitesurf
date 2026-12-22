@@ -23,11 +23,12 @@ pub(super) fn take_ephemeron_visits() -> usize {
 /// map is read once, because the values of keys that turn up later wait in `Work::waiting`.
 pub(super) fn mark_all(heap: &mut Heap, work: &mut Work) {
     #[cfg(test)]
-    take_ephemeron_visits();
+    if work.maps_read == 0 {
+        take_ephemeron_visits();
+    }
     drain(heap, work);
-    let mut read = 0;
-    while let Some(&raw) = work.weak_maps.get(read) {
-        read += 1;
+    while let Some(&raw) = work.weak_maps.get(work.maps_read) {
+        work.maps_read += 1;
         read_map(heap, work, raw);
         drain(heap, work);
     }

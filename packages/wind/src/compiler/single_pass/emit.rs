@@ -347,10 +347,10 @@ impl<'a> SinglePass<'a> {
         let Some(child) = self.last_closure_chunk else {
             return false;
         };
-        let Some(index) = child.0.get().checked_sub(self.base_chunk + 1) else {
-            return false;
-        };
-        let Some(body) = self.built.get_mut(index as usize) else {
+        // Most of the time it is the function that was finished last.
+        // Numbers cannot be turned into positions, because freed ones are used again.
+        let mut built = self.built.iter_mut().enumerate().rev();
+        let Some((_, body)) = built.find(|&(index, _)| self.chunks.upcoming(index) == child) else {
             return false;
         };
         body.name = name;

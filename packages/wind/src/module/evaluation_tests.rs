@@ -540,3 +540,44 @@ fn functions_resolve_the_variables_of_their_module_once() {
     assert_eq!(eval_text_simple(&mut r, &mut host, "run()"), "210");
     assert_eq!(total(Event::GlobalMiss) - before, 1);
 }
+
+/// Every module waits until the ones before it have run, and a deferred one can wait for ever.
+/// Until then only the graph knows its code, and no collection sees the graph.
+#[test]
+fn modules_that_have_not_run_yet_keep_their_code() {
+    fn collect(
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        _this: Value,
+        _args: &[Value],
+    ) -> Result<Value, JsError> {
+        vm.collect_garbage(host);
+        Ok(Value::UNDEFINED)
+    }
+    let sources = [
+        (
+            "first",
+            "churn(); export let a = 1; export const read = () => a; a = await Promise.resolve(2); churn();",
+        ),
+        ("late", "churn(); export const c = (() => 5)();"),
+        (
+            "entry",
+            "import { a, read } from './first'; import defer * as late from './late'; churn();\
+             const own = () => a + read(); out.push(own()); churn(); out.push(late.c, own());",
+        ),
+        (
+            "next",
+            "import { read } from './first'; churn(); out.push(read());",
+        ),
+    ];
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    let atom = r.vm.intern("collect");
+    let value = r.vm.register_native(atom, collect);
+    r.vm.declare_global(atom, value, true);
+    let churn = "globalThis.out = []; function churn() { collect(); \
+        for (let i = 0; i < 12; i++) new Function('return (() => {})()')(); collect() }";
+    r.eval_value(churn, &mut host).expect("helper");
+    host.load(&mut r, "entry").expect("entry");
+    assert_eq!(host.output(&mut r), "4,5,4");
+    assert_eq!(host.run(&mut r, "churn(); import('./next');"), "4,5,4,2");
+}

@@ -152,7 +152,7 @@ fn eval_direct(
     if !is_module {
         return vm.eval_source_named(host, source, url);
     }
-    let first_chunk = vm.chunks.len();
+    let first_chunk = vm.chunks.mark();
     let this = vm
         .global_object
         .map_or(Value::UNDEFINED, Value::from_object);

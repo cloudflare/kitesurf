@@ -19,7 +19,6 @@ use crate::error::Span;
 use crate::shape::PropertyFlags;
 
 pub(super) const PROLOGUE_CHUNK_FLAG: u16 = 1 << 15;
-const PROLOGUE_CACHE_GLOBAL: &str = "__ksGeneratorPrologueCache";
 
 pub(crate) fn collect_window_values(vm: &Vm, base: usize, start: u8, count: u8) -> Vec<Value> {
     let mut values = Vec::with_capacity(usize::from(count));
@@ -444,53 +443,21 @@ fn build_prologue_chunk(
     Ok(id)
 }
 
-fn chunk_id_from_value(value: Value) -> Option<ChunkId> {
-    let raw = u32::try_from(value.as_i32()?).ok()?;
-    core::num::NonZeroU32::new(raw).map(ChunkId::new)
-}
-
-/// Returns a cached chunk that executes only the generator parameter prologue.
+/// Returns a chunk that executes only the generator parameter prologue. The generator remembers
+/// it, so that both are freed together and neither number is used for something else before.
 pub(super) fn cached_prologue_chunk(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
     original: ChunkId,
     prefix_end: usize,
 ) -> Result<ChunkId, JsError> {
-    let key = i32::try_from(original.0.get())
-        .map_err(|_| JsError::new(ErrorKind::InternalError, "generator chunk id out of range"))?;
-    let atom = vm.atoms.intern(PROLOGUE_CACHE_GLOBAL);
-    let base = vm.enter_roots();
-    let cache = match vm.global_binding(atom).map(|binding| binding.value) {
-        Some(value) if value.is_object() => value,
-        _ => {
-            let created = array_from_values(vm, &[]);
-            vm.root_temp(created);
-            vm.declare_global(atom, created, true);
-            created
-        }
-    };
-    vm.root_temp(cache);
-    let outcome = (|| -> Result<ChunkId, JsError> {
-        let existing = property::get_element(vm, host, cache, Value::from_i32(key))?;
-        if let Some(id) = chunk_id_from_value(existing) {
-            return Ok(id);
-        }
-        let built = build_prologue_chunk(vm, original, prefix_end)?;
-        let built_key = i32::try_from(built.0.get()).map_err(|_| {
-            JsError::new(ErrorKind::InternalError, "prologue chunk id out of range")
-        })?;
-        property::set_element(
-            vm,
-            host,
-            cache,
-            Value::from_i32(key),
-            Value::from_i32(built_key),
-            false,
-        )?;
-        Ok(built)
-    })();
-    vm.exit_roots(base);
-    outcome
+    if let Some(id) = vm.chunks.get(original).and_then(|entry| entry.prologue) {
+        return Ok(id);
+    }
+    let id = build_prologue_chunk(vm, original, prefix_end)?;
+    if let Some(entry) = vm.chunks.get_mut(original) {
+        entry.prologue = Some(id);
+    }
+    Ok(id)
 }
 
 /// Runs a generator parameter prologue to its marker yield or completion.

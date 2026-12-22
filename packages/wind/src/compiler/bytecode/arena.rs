@@ -1,0 +1,398 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! The table of compiled code. Freed numbers are given out again, so whatever remembers the
+//! number of a chunk must be known to `gc::code`, or it would run other code later.
+
+use core::mem::{replace, size_of, size_of_val};
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
+
+use super::{
+    Chunk, ChunkBody, ChunkFlags, ChunkStorage, ExceptionHandler, InlineCache, SwappedChunk,
+    UpvalueDesc,
+};
+use crate::atom::Atom;
+use crate::compiler::lazy_store::LazyStore;
+use crate::error::Span;
+use crate::gc::ReachedCode;
+use crate::heap::trim_list;
+use crate::host::CodeStore;
+use crate::value::{ChunkId, Value};
+
+/// A moment before a compilation, to find the chunks that it added. Their numbers need not
+/// follow each other. It means nothing after a collection, so no script may run in between.
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkMark(usize);
+
+/// Owned arena of compiled chunks indexed by 1-based `ChunkId`.
+#[derive(Clone, Debug, Default)]
+pub struct ChunkArena {
+    chunks: Vec<Chunk>,
+    builtin_len: usize,
+    fast_regs: FxHashMap<ChunkId, u16>,
+    /// Places in the middle of the table that are free. The last one is used first.
+    /// Free places at the end of the table are cut off instead.
+    free: Vec<ChunkId>,
+    /// What was compiled since the last collection, in this order.
+    /// A `ChunkMark` is a position in it.
+    recent: Vec<ChunkId>,
+    /// Chunks that something outside the VM knows by number.
+    /// No collection can see that, so they stay for good.
+    held: Vec<ChunkId>,
+    /// Stored code of chunks that are gone. A collection has no access to the store, so the
+    /// next call that has it passes these on.
+    unwanted: Vec<(u64, u32)>,
+    body_bytes: usize,
+    text_bytes: usize,
+}
+
+impl ChunkArena {
+    /// Creates an empty chunk arena.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a resident `ChunkBody` and returns its `ChunkId`.
+    pub fn push(&mut self, body: ChunkBody) -> ChunkId {
+        let chunk = Chunk::resident(body);
+        self.body_bytes += chunk.bytes();
+        let id = self.upcoming(0);
+        self.free.pop();
+        match self.chunks.get_mut(id.index()) {
+            Some(place) => *place = chunk,
+            None => self.chunks.push(chunk),
+        }
+        self.recent.push(id);
+        id
+    }
+
+    /// The number that a chunk gets when `count` others are added before it. The single-pass
+    /// compiler refers to its functions before it knows whether it can keep them.
+    pub(crate) fn upcoming(&self, count: usize) -> ChunkId {
+        match self.free.len().checked_sub(count + 1) {
+            Some(place) => self.free[place],
+            None => ChunkId::from_index(self.chunks.len() + count - self.free.len()),
+        }
+    }
+
+    /// Keeps a chunk whose number is remembered outside the VM.
+    /// Its code can then run at any time.
+    pub(crate) fn hold(&mut self, id: ChunkId) {
+        self.held.push(id);
+    }
+
+    /// The chunks of the engine itself. Natives and the realm find some of them in ways that no
+    /// collection knows, so all of them stay.
+    pub(crate) fn builtins(&self) -> impl Iterator<Item = ChunkId> + use<> {
+        (0..self.builtin_len).map(ChunkId::from_index)
+    }
+
+    pub(crate) fn held(&self) -> &[ChunkId] {
+        &self.held
+    }
+
+    pub fn mark(&self) -> ChunkMark {
+        ChunkMark(self.recent.len())
+    }
+
+    pub(crate) fn since(&self, mark: ChunkMark) -> &[ChunkId] {
+        self.recent.get(mark.0..).unwrap_or(&[])
+    }
+
+    pub(crate) fn update_since(&mut self, mark: ChunkMark, mut update: impl FnMut(&mut Chunk)) {
+        for id in self.recent.get(mark.0..).unwrap_or(&[]) {
+            if let Some(chunk) = self.chunks.get_mut(id.index()) {
+                update(chunk);
+            }
+        }
+    }
+
+    /// Drops the chunks that were added after `mark`. The numbers go back in reverse, so that
+    /// the next attempt gets the same ones.
+    pub(crate) fn truncate(&mut self, mark: ChunkMark) {
+        while self.recent.len() > mark.0
+            && let Some(id) = self.recent.pop()
+        {
+            let bytes = self.get(id).map_or(0, Chunk::bytes);
+            self.body_bytes = self.body_bytes.saturating_sub(bytes);
+            self.fast_regs.remove(&id);
+            self.give_back(id);
+        }
+    }
+
+    fn give_back(&mut self, id: ChunkId) {
+        if id.index() + 1 == self.chunks.len() {
+            self.chunks.pop();
+        } else if let Some(place) = self.chunks.get_mut(id.index()) {
+            *place = Chunk::with_storage(ChunkStorage::Freed(Atom::INVALID));
+            self.free.push(id);
+        }
+    }
+
+    /// Frees the code that a full collection did not reach, and returns how many chunks it was.
+    /// Those that a stack trace mentions only keep their name and URL.
+    pub(crate) fn sweep(&mut self, reached: &ReachedCode, lazy: &mut LazyStore) -> usize {
+        self.free.clear();
+        // Both are only needed while something is being compiled, and it never is during a
+        // collection. The first compilation of a page would leave a lot of memory in them.
+        self.recent = Vec::new();
+        self.fast_regs = FxHashMap::default();
+        self.body_bytes = reached.bytes();
+        let mut freed = 0;
+        reached.each_unreached(self.chunks.len(), |id| {
+            freed += usize::from(self.strip(id, lazy));
+            if !reached.is_named(id) {
+                self.give_back(id);
+            }
+        });
+        self.trim();
+        lazy.trim();
+        freed
+    }
+
+    /// A burst of code leaves room behind like one of objects does. The table itself ends at the
+    /// last chunk that is alive already, but numbers in front of it cannot change.
+    fn trim(&mut self) {
+        trim_list(&mut self.chunks);
+        trim_list(&mut self.free);
+        trim_list(&mut self.held);
+        trim_list(&mut self.unwanted);
+    }
+
+    /// The memory of the table and its lists, in use or not.
+    /// The code itself is not part of it.
+    #[cfg(all(test, not(feature = "gc_zeal")))]
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        let ids = self.free.capacity() + self.recent.capacity() + self.held.capacity();
+        self.chunks.capacity() * size_of::<Chunk>()
+            + ids * size_of::<ChunkId>()
+            + self.unwanted.capacity() * size_of::<(u64, u32)>()
+            + self.fast_regs.capacity() * size_of::<(ChunkId, u16)>()
+    }
+
+    /// Drops everything but what a stack trace shows, and returns whether there was more.
+    /// The entry of a function that was never called goes with its stub.
+    fn strip(&mut self, id: ChunkId, lazy: &mut LazyStore) -> bool {
+        let Some(chunk) = self.get_mut(id) else {
+            return false;
+        };
+        let name = chunk.name();
+        let text = chunk.text.take();
+        chunk.prologue = None;
+        match replace(&mut chunk.storage, ChunkStorage::Freed(name)) {
+            ChunkStorage::Freed(_) => return false,
+            ChunkStorage::Swapped(meta) => self.unwanted.push((meta.key, meta.byte_len)),
+            ChunkStorage::Resident(body) => {
+                if let Some(id) = body.lazy_id() {
+                    lazy.forget(id);
+                }
+            }
+        }
+        // All functions of a script share its text, and it is counted once. The entries of the
+        // lazy store have it too, which is why they go first.
+        if let Some((text, _)) = text
+            && Arc::strong_count(&text) == 1
+        {
+            self.text_bytes = self.text_bytes.saturating_sub(text.len());
+        }
+        true
+    }
+
+    pub(crate) fn drop_unwanted(&mut self, store: &dyn CodeStore) {
+        for (key, len) in self.unwanted.drain(..) {
+            if let Ok(key) = u32::try_from(key) {
+                store.release(key, len as usize);
+            }
+        }
+    }
+
+    /// Memory of the code that the page has added. Between two collections this leaves out what
+    /// caches add and what eviction saves. The builtins are the same for every page.
+    pub(crate) fn page_bytes(&self) -> usize {
+        if self.builtin_len == 0 {
+            return 0;
+        }
+        self.body_bytes + self.text_bytes
+    }
+
+    /// Records the text of a script that was just compiled. Without functions, nothing asks for
+    /// it later, and then it is not kept.
+    pub(crate) fn add_source(&mut self, mark: ChunkMark, source: &Arc<str>) {
+        let holders = Arc::strong_count(source);
+        self.set_source_text(mark, source);
+        if Arc::strong_count(source) > holders {
+            self.text_bytes += source.len();
+        }
+    }
+
+    /// Marks every chunk compiled so far as engine code. Builtins written in JS
+    /// must not show their helper functions in the page's stack traces.
+    pub(crate) fn mark_builtins(&mut self) {
+        self.builtin_len = self.chunks.len();
+        // Code of the page in one of these places would count as engine code.
+        // That code may read the hidden globals.
+        self.free.clear();
+        self.recent = Vec::new();
+        self.body_bytes = 0;
+        self.text_bytes = 0;
+    }
+
+    pub(crate) fn is_builtin(&self, id: ChunkId) -> bool {
+        id.0.get() as usize <= self.builtin_len
+    }
+
+    /// Records the fast-register high-water mark used while compiling `id`.
+    pub(crate) fn set_fast_regs(&mut self, id: ChunkId, high: u16) {
+        self.fast_regs.insert(id, high);
+    }
+
+    /// Replaces a stub chunk in place with the newly compiled root, which was added last. The
+    /// closures of the function refer to the stub, so its number has to stay.
+    pub(crate) fn replace_lazy_chunk(&mut self, target: ChunkId, root: ChunkId) -> bool {
+        if target != root {
+            if self.recent.last() != Some(&root) || self.get(target).is_none() {
+                return false;
+            }
+            let Some(chunk) = self.get_mut(root) else {
+                return false;
+            };
+            let storage = replace(&mut chunk.storage, ChunkStorage::Freed(Atom::INVALID));
+            self.recent.pop();
+            self.give_back(root);
+            if let Some(value) = self.fast_regs.remove(&root) {
+                self.fast_regs.insert(target, value);
+            }
+            if let Some(stub) = self.get_mut(target) {
+                stub.storage = storage;
+            }
+        }
+        if let Some(body) = self.get_mut(target).and_then(|c| c.as_resident_mut()) {
+            body.flags.0 |= ChunkFlags::HAS_RUN;
+        }
+        true
+    }
+
+    /// Assigns `url` to every chunk that was added after `mark`.
+    pub fn set_source_url(&mut self, mark: ChunkMark, url: &str) {
+        self.update_since(mark, |chunk| chunk.source_url = Some(url.to_owned()));
+    }
+
+    /// Returns the fast-register high-water mark for chunk `id`, when known.
+    pub(crate) fn fast_regs(&self, id: ChunkId) -> Option<u16> {
+        self.fast_regs.get(&id).copied()
+    }
+
+    /// Returns a shared reference to `id`.
+    #[inline]
+    pub fn get(&self, id: ChunkId) -> Option<&Chunk> {
+        self.chunks.get(id.index())
+    }
+
+    /// Returns a mutable reference to `id`.
+    #[inline]
+    pub fn get_mut(&mut self, id: ChunkId) -> Option<&mut Chunk> {
+        self.chunks.get_mut(id.index())
+    }
+
+    /// Returns the size of the table, which is also the highest number of a chunk.
+    /// Some places can be free.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Returns `true` when empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// Returns the number of places in the table that are in use.
+    /// That includes the names which stack traces still need.
+    pub fn used_len(&self) -> usize {
+        self.chunks.len() - self.free.len()
+    }
+
+    pub(crate) fn resident_mut(&mut self) -> impl Iterator<Item = &mut ChunkBody> {
+        self.chunks.iter_mut().filter_map(Chunk::as_resident_mut)
+    }
+
+    /// Visits the constants of all chunks, also of those that nothing can run any more. Only a
+    /// full collection finds out which ones these are.
+    pub(crate) fn visit_constants(&self, visit: &mut impl FnMut(Value)) {
+        for chunk in &self.chunks {
+            for &value in chunk.constants() {
+                visit(value);
+            }
+        }
+    }
+
+    pub(crate) fn visit_atoms(&self, mut visit: impl FnMut(Atom)) {
+        for chunk in &self.chunks {
+            match &chunk.storage {
+                ChunkStorage::Resident(body) => body.referenced_atoms().for_each(&mut visit),
+                ChunkStorage::Swapped(meta) => meta.atoms.iter().copied().for_each(&mut visit),
+                ChunkStorage::Freed(name) => visit(*name),
+            }
+        }
+    }
+
+    /// Aggregates resident bytecode and metadata counters across all chunks.
+    pub fn code_stats(&self) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
+        let mut blocks_run = 0usize;
+        let mut source_bytes = 0usize;
+        let mut packed_bytes = 0usize;
+        let mut expanded_bytes = 0usize;
+        let mut ic_bytes = 0usize;
+        let mut source_map_bytes = 0usize;
+        let mut other_bytes = 0usize;
+        for chunk in &self.chunks {
+            let body = match &chunk.storage {
+                ChunkStorage::Resident(body) => body,
+                ChunkStorage::Swapped(meta) => {
+                    other_bytes += size_of::<SwappedChunk>()
+                        + size_of_val(&*meta.roots)
+                        + size_of_val(&*meta.atoms)
+                        + size_of_val(&*meta.children);
+                    continue;
+                }
+                ChunkStorage::Freed(_) => continue,
+            };
+            let code_bytes = body.code.len() * size_of::<u32>();
+            if body.flags.has(ChunkFlags::HAS_RUN) {
+                blocks_run += 1;
+                expanded_bytes += code_bytes;
+            } else {
+                packed_bytes += code_bytes;
+            }
+            if body.source_span.end != u32::MAX {
+                source_bytes +=
+                    body.source_span.end.saturating_sub(body.source_span.start) as usize;
+            }
+            ic_bytes += body.ics.len() * size_of::<InlineCache>();
+            source_map_bytes += body.spans.len() * size_of::<Span>();
+            other_bytes += body.consts.len() * size_of::<Value>()
+                + body.atoms.len() * size_of::<Atom>()
+                + body.upvalues.len() * size_of::<UpvalueDesc>()
+                + body.handlers.len() * size_of::<ExceptionHandler>()
+                + body.child_chunks.len() * size_of::<ChunkId>();
+        }
+        (
+            self.used_len(),
+            blocks_run,
+            source_bytes,
+            packed_bytes,
+            expanded_bytes,
+            ic_bytes,
+            source_map_bytes,
+            other_bytes,
+        )
+    }
+}
+
+#[cfg(test)]
+#[path = "arena_tests.rs"]
+mod tests;

@@ -139,8 +139,8 @@ fn install_error_accessor(vm: &mut Vm, id: ObjectId) {
     let _ = define_accessor(vm, id, atom, get, set, false, true);
 }
 
-/// Marks `id` as an error and keeps the running frames on it. Chunk ids are never reused and
-/// their names and URLs outlive eviction, so an error nobody inspects costs no text.
+/// Marks `id` as an error and keeps the running frames on it. The names and URLs of chunks that
+/// a trace mentions outlive their code, so an error nobody inspects costs no text.
 pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
     let mut header = vm.heap.header(id);
     header.flags |= FLAG_ERROR;

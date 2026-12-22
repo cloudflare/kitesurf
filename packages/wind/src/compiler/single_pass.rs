@@ -75,7 +75,6 @@ pub(super) struct SinglePass<'a> {
     pub heap: &'a mut Heap,
     pub atoms: &'a mut AtomTable,
     pub chunks: &'a mut ChunkArena,
-    base_chunk: u32,
     pub built: Vec<ChunkBody>,
     pub lex: Lexer<'a>,
     pub cur: Token,
@@ -128,13 +127,11 @@ impl<'a> SinglePass<'a> {
         let mut ident_cache = IdentCache::new();
         let mut lex = Lexer::new(source);
         let cur = lex.lex(atoms, &mut ident_cache)?;
-        let base_chunk = chunks.len() as u32;
         let built_cap = (source.len() / 96).clamp(8, 4096);
         Ok(Self {
             heap,
             atoms,
             chunks,
-            base_chunk,
             built: Vec::with_capacity(built_cap),
             lex,
             cur,
@@ -176,6 +173,7 @@ impl<'a> SinglePass<'a> {
         for body in self.built.drain(..) {
             self.chunks.push(body);
         }
+        self.heap.external.set_code_bytes(self.chunks.page_bytes());
         Ok(root)
     }
 
@@ -715,8 +713,7 @@ impl<'a> SinglePass<'a> {
         };
         super::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
         super::verify::verify_chunk_inner(&body).map_err(|_| ())?;
-        let raw = self.base_chunk + self.built.len() as u32 + 1;
-        let id = ChunkId::new(core::num::NonZeroU32::new(raw).ok_or(())?);
+        let id = self.chunks.upcoming(self.built.len());
         self.built.push(body);
         Ok(id)
     }

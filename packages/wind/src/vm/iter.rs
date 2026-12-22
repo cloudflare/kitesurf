@@ -442,7 +442,7 @@ pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<V
         let gen_value = create_generator(vm, closure, argc, empty_meta(prologue_end as u32), GeneratorState::SuspendedStart, &regs, None)?;
         let gen_id = gen_value.as_object().ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator value is not an object"))?;
         vm.root_temp(gen_value);
-        let prologue_chunk = super::iter_gen::cached_prologue_chunk(vm, host, chunk, prologue_end)?;
+        let prologue_chunk = super::iter_gen::cached_prologue_chunk(vm, chunk, prologue_end)?;
         super::iter_gen::run_prologue_frame(vm, host, closure, prologue_chunk, Some(gen_id), this, args, guarded)?;
         if async_gen {
             let proto = async_generator_proto(vm, host, closure);

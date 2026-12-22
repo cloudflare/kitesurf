@@ -27,14 +27,16 @@ pub(super) fn compile_or_spill<T>(
     chunks: &mut ChunkArena,
     mut compile: impl FnMut(&mut Heap, &mut AtomTable, &mut ChunkArena, bool) -> Result<T, PError>,
 ) -> Result<T, PError> {
-    let start = chunks.len();
-    match compile(heap, atoms, chunks, false) {
+    let start = chunks.mark();
+    let result = match compile(heap, atoms, chunks, false) {
         Err(error) if error.is_register_limit() => {
             chunks.truncate(start);
             compile(heap, atoms, chunks, true)
         }
         result => result,
-    }
+    };
+    heap.external.set_code_bytes(chunks.page_bytes());
+    result
 }
 
 impl Compiler<'_> {

@@ -734,7 +734,7 @@ fn swap_preserves_heap_constants_across_collection() {
     let store = MemStore::new(1);
     let text = vm.heap.strings.intern_str("swapped literal");
     let integer = vm.heap.alloc_bigint(123.into());
-    let id = vm.chunks.push(ChunkBody {
+    let id = vm.register_chunk(ChunkBody {
         consts: vec![Value::from_string(text), Value::from_bigint(integer)],
         ..ChunkBody::default()
     });
