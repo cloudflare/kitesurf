@@ -789,11 +789,7 @@ export function noteNavigateText(dom: ScriptTextProbe): void {
 }
 
 export function demandFacesForScriptText(dom: ScriptTextProbe): void {
-  if (
-    !dom.nonLatinTextWrites ||
-    (!dom.textUsesCodepoints && !dom.textUsesCodepointGroups)
-  )
-    return;
+  if (!dom.nonLatinTextWrites || (!dom.textUsesCodepoints && !dom.textUsesCodepointGroups)) return;
   const writes = dom.nonLatinTextWrites();
   const svgWrites = dom.svgNonLatinTextWrites?.() ?? 0;
   const needsSvgUpgrade =
