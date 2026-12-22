@@ -15,12 +15,12 @@ pub(super) const MAX_ITEMS: usize = 1_000_000;
 
 /// Returns `None` when an index could be missing from the elements, because the value may then
 /// come from a getter, a prototype or a proxy. The caller reads those one property at a time.
-pub(super) fn copy_elements(vm: &mut Vm, value: Value) -> Option<Vec<Value>> {
+pub(crate) fn copy_elements<L: FromIterator<Value>>(vm: &mut Vm, value: Value) -> Option<L> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
     let length = stored_length(vm, id, header)?;
     if length == 0 {
-        return Some(Vec::new());
+        return Some(L::from_iter([]));
     }
     if length > MAX_ITEMS {
         return None;
@@ -29,7 +29,7 @@ pub(super) fn copy_elements(vm: &mut Vm, value: Value) -> Option<Vec<Value>> {
         ElementsKind::PackedValues(data) => {
             let items = data.get(..length)?;
             let complete = items.iter().all(|item| !item.is_empty());
-            complete.then(|| items.to_vec())
+            complete.then(|| items.iter().copied().collect())
         }
         ElementsKind::PackedI32(data) => {
             let items = data.get(..length)?;

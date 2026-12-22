@@ -42,7 +42,8 @@ pub(crate) fn push_closure_fast(
     let checked = entry.checked;
     let body = entry.as_resident_mut()?;
     let flags = body.flags.0;
-    if flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC) != 0 || !(checked || ends_safely(body)) {
+    const OTHER: u16 = ChunkFlags::GENERATOR | ChunkFlags::ASYNC | BOUND_CHUNK_FLAG;
+    if flags & OTHER != 0 || !(checked || ends_safely(body)) {
         return None;
     }
     let new_base = caller_base + usize::from(a) + 1;

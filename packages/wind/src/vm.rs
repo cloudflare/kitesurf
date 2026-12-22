@@ -794,6 +794,8 @@ impl Vm {
 
     /// Runs the tier-up trampoline until the current entry completes.
     pub fn run_to_completion(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::NestedRun);
         self.clear_pending_thrown();
         let mut guard = VmRunGuard::new(self);
         let run = std::panic::catch_unwind(AssertUnwindSafe(|| guard.run_loop(host)));

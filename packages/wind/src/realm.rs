@@ -57,6 +57,9 @@ pub const fn typed_elem_size(kind: u8) -> usize {
 pub struct Intrinsics {
     pub object_proto: Option<ObjectId>,
     pub function_proto: Option<ObjectId>,
+    pub function_call: Option<ObjectId>,
+    pub function_apply: Option<ObjectId>,
+    pub bound_template: Option<ObjectId>,
     pub array_proto: Option<ObjectId>,
     pub string_proto: Option<ObjectId>,
     pub number_proto: Option<ObjectId>,
